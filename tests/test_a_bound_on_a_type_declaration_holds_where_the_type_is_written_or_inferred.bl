@@ -1,0 +1,437 @@
+// A bound on a type declaration restricts the type at each place a program writes `S[X]` or
+// inference gives `S` an argument (section 3.6, "Bounds on a Type Declaration"). A type
+// parameter of the enclosing item as the argument has rules of its own, which this file does
+// not hold.
+
+import compile_test_helpers.{compile_and_capture, compile_xmod_capture, expect_compiles_clean}
+
+// The one statement of how a failed bound on a type declaration reports.
+let SEVERITY = "error"
+
+let PRE = "trait Tr \{ fn m(self) -> Int \}\ntype Good \{ x: Int \}\nimpl Tr for Good \{ fn m(self) -> Int \{ self.x \} \}\ntype Bad \{ x: Int \}\ntype S[T: Tr] \{ v: T \}\ntype E[T: Tr] \{ L(T), N \}\ntype Ph[T: Tr] \{ n: Int \}\n"
+// A row of a program starts on this line, after PRE.
+let ROW = 8
+let MAIN = "fn main() \{ io.println(\"hi\") \}\n"
+
+fn count(out: Str, code: Str) -> Int {
+    out.split("\"code\":\"{code}\"").len() - 1
+}
+
+fn line_at(out: Str, code: Str, line: Int, col: Int) -> Str {
+    for l in out.split("\n") {
+        if l.contains("\"code\":\"{code}\"") && l.contains("\"line\":{line},\"col\":{col}") { return l }
+    }
+    ""
+}
+
+// The program's only report is `code`, at this place, with the declared severity.
+fn expect_one_at(out: Str, code: Str, line: Int, col: Int) {
+    assert_eq(count(out, code), 1, out)
+    assert_eq(out.split("\"severity\":\"{SEVERITY}\"").len() - 1, 1, out)
+    let l = line_at(out, code, line, col)
+    assert(l != "", out)
+    assert(l.contains("\"severity\":\"{SEVERITY}\""), out)
+}
+
+fn written(row: Str, tag: Str, col: Int) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_and_capture("{PRE}{row}\n{MAIN}", tag)
+    expect_one_at(out, "E0306", ROW, col)
+    assert(out.contains("`Bad` does not satisfy the Tr bound on type parameter T of "), out)
+    assert(out.contains(" declares `T: Tr` at "), out)
+    assert(out.contains("use a type that implements Tr, or write `impl Tr for Bad`"), out)
+}
+
+test "an annotation is checked, at the type argument, with one report for its literal" {
+    written("let d: S[Bad] = S \{ v: Bad \{ x: 1 \} \}", "_b_ann", 10)
+}
+
+test "an annotation in a function body is checked" {
+    let out = compile_and_capture("{PRE}fn main() \{\n    let d: S[Bad] = S \{ v: Bad \{ x: 1 \} \}\n    io.println(\"\{d.v.x\}\")\n\}\n", "_b_ann_body")
+    expect_one_at(out, "E0306", ROW + 1, 14)
+}
+
+test "an annotation with no value that holds the argument is checked" {
+    written("let e: E[Bad] = E.N", "_b_ann_variant", 10)
+}
+
+test "a phantom parameter has the bound too" {
+    written("let p: Ph[Bad] = Ph \{ n: 1 \}", "_b_phantom", 11)
+}
+
+test "a parameter type of a function that no code calls is checked" {
+    written("fn f1(s: S[Bad]) -> Int \{ s.v.x \}", "_b_param", 12)
+}
+
+test "a return type is checked" {
+    written("fn f3(b: Bad) -> S[Bad] \{ S \{ v: b \} \}", "_b_ret", 20)
+}
+
+test "a field type is checked" {
+    written("type W \{ s: S[Bad] \}", "_b_field", 15)
+}
+
+test "a variant payload type is checked" {
+    written("type V \{ A(S[Bad]), B \}", "_b_payload", 14)
+}
+
+test "an alias target is checked at the alias, and a use of the alias does not report again" {
+    written("type A = S[Bad]\nfn a1(a: A) -> Int \{ 1 \}", "_b_alias", 12)
+}
+
+test "the bound of a generic alias is checked where the alias is applied" {
+    let out = compile_and_capture("{PRE}type A2[X: Tr] = S[X]\nfn a2(a: A2[Bad]) -> Int \{ 1 \}\n{MAIN}", "_b_generic_alias")
+    expect_one_at(out, "E0306", ROW + 1, 13)
+}
+
+test "an alias that writes no bound is judged at the type it stands for where it is applied" {
+    let out = compile_and_capture("{PRE}type A3[X] = S[X]\nfn a3(a: A3[Bad]) -> Int \{ 1 \}\nfn a4(a: A3[Good]) -> Int \{ 1 \}\n{MAIN}", "_b_unbounded_alias")
+    let l = line_at(out, "E0306", ROW + 1, 10)
+    assert(l != "", out)
+    assert(l.contains("`Bad` does not satisfy the Tr bound on type parameter T of S"), out)
+    assert(l.contains("T := Bad"), out)
+    assert(line_at(out, "E0306", ROW + 2, 10) == "", out)
+}
+
+test "an impl header is checked" {
+    let out = compile_and_capture("{PRE}trait Q \{ fn q(self) -> Int \}\nimpl Q for S[Bad] \{ fn q(self) -> Int \{ 1 \} \}\n{MAIN}", "_b_impl_header")
+    // This receiver shape has a restriction of its own, E0908, so the program has a second report.
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(line_at(out, "E0306", ROW + 1, 14) != "", out)
+}
+
+test "the trait arguments and the associated types of an impl are checked" {
+    let args = compile_and_capture("{PRE}trait Q[X] \{ fn q(self) -> Int \}\nimpl Q[S[Bad]] for Good \{ fn q(self) -> Int \{ 1 \} \}\n{MAIN}", "_b_impl_trait_arg")
+    expect_one_at(args, "E0306", ROW + 1, 10)
+    let assoc = compile_and_capture("{PRE}trait A \{\n    type O\n    fn a(self) -> Int\n\}\nimpl A for Good \{\n    type O = S[Bad]\n    fn a(self) -> Int \{ 1 \}\n\}\n{MAIN}", "_b_impl_assoc")
+    expect_one_at(assoc, "E0306", ROW + 5, 16)
+}
+
+test "a type argument nested in another type is checked" {
+    written("let n: List[S[Bad]] = []", "_b_nested_list", 15)
+    written("fn o(x: S[Bad]?) -> Int \{ 1 \}", "_b_nested_option", 11)
+    written("fn t(x: (Int, S[Bad])) -> Int \{ 1 \}", "_b_nested_tuple", 17)
+    written("fn c(f: fn(S[Bad]) -> Int) -> Int \{ 1 \}", "_b_nested_fn_param", 14)
+    written("fn c(f: fn(Int) -> S[Bad]) -> Int \{ 1 \}", "_b_nested_fn_ret", 22)
+}
+
+test "a type argument written at a call is checked" {
+    let out = compile_and_capture("{PRE}fn pick[X]() -> Int \{ 1 \}\nfn main() \{\n    io.println(\"\{pick[S[Bad]]()\}\")\n\}\n", "_b_call_type_arg")
+    expect_one_at(out, "E0306", ROW + 2, 25)
+}
+
+test "a trait method signature is checked" {
+    written("trait Mk \{ fn mk(self) -> S[Bad] \}", "_b_trait_ret", 29)
+    written("trait Mk \{ fn mk(self, s: S[Bad]) -> Int \}", "_b_trait_param", 29)
+    written("trait Mk \{ fn mk(self, s: S[Bad]) -> Int \{ 1 \} \}", "_b_trait_default", 29)
+}
+
+test "a supertrait argument is checked" {
+    let out = compile_and_capture("{PRE}trait Q[X] \{ fn q(self) -> Int \}\ntrait R: Q[S[Bad]] \{ fn r(self) -> Int \}\n{MAIN}", "_b_supertrait")
+    expect_one_at(out, "E0306", ROW + 1, 14)
+}
+
+test "an effect operation signature is checked" {
+    written("effect Lg \{ effect A \{ fn g(s: S[Bad]) -> Int \} \}", "_b_effect_param", 34)
+    written("effect Lg \{ effect A \{ fn g() -> S[Bad] \} \}", "_b_effect_ret", 36)
+}
+
+test "a literal whose argument comes from inference reports at its head, with what fixed the argument" {
+    let out = compile_and_capture("{PRE}let b = S \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_lit")
+    expect_one_at(out, "E0306", ROW, 9)
+    assert(out.contains("T := Bad"), out)
+    assert(out.contains("`S` declares `T: Tr` at "), out)
+    assert(out.contains("_b_lit.bl:5:8"), out)
+    assert(out.contains("`T` is fixed by this field"), out)
+    assert(out.contains("use a type that implements Tr, or write `impl Tr for Bad`"), out)
+}
+
+test "a variant constructor whose argument comes from inference reports at its head" {
+    let out = compile_and_capture("{PRE}let c = E.L(Bad \{ x: 1 \})\n{MAIN}", "_b_ctor")
+    expect_one_at(out, "E0306", ROW, 9)
+    assert(out.contains("T := Bad"), out)
+    assert(out.contains("`E` declares `T: Tr` at "), out)
+    assert(out.contains("`T` is fixed by this field"), out)
+}
+
+test "a bare variant constructor and a struct-style variant are checked" {
+    let bare = compile_and_capture("{PRE}let c = L(Bad \{ x: 1 \})\n{MAIN}", "_b_ctor_bare")
+    expect_one_at(bare, "E0306", ROW, 9)
+    let braced = compile_and_capture("{PRE}type F[T: Tr] \{ K \{ a: T \}, O \}\nlet c = F.K \{ a: Bad \{ x: 1 \} \}\n{MAIN}", "_b_ctor_braced")
+    expect_one_at(braced, "E0306", ROW + 1, 9)
+}
+
+test "a literal in a function body and in an expression with no binding is checked" {
+    let out = compile_and_capture("{PRE}fn main() \{\n    let _ = S \{ v: Bad \{ x: 1 \} \}.v.x\n    io.println(\"hi\")\n\}\n", "_b_lit_expr")
+    expect_one_at(out, "E0306", ROW + 1, 13)
+}
+
+test "two fields that share a parameter have the head, and no field label" {
+    let out = compile_and_capture("{PRE}type P2[T: Tr] \{ a: T, b: T \}\nlet q = P2 \{ a: Bad \{ x: 1 \}, b: Bad \{ x: 2 \} \}\n{MAIN}", "_b_two_fields")
+    expect_one_at(out, "E0306", ROW + 1, 9)
+    assert(out.contains("T := Bad"), out)
+    assert(!out.contains("is fixed by this field"), out)
+}
+
+test "an impl written after the use counts" {
+    let src = "{PRE}impl Tr for Bad \{ fn m(self) -> Int \{ 2 \} \}\n"
+    let out = compile_and_capture("trait Tr \{ fn m(self) -> Int \}\ntype S[T: Tr] \{ v: T \}\nlet b = S \{ v: Bad \{ x: 1 \} \}\nfn u(s: S[Bad]) -> Int \{ s.v.m() \}\ntype Bad \{ x: Int \}\nimpl Tr for Bad \{ fn m(self) -> Int \{ self.x \} \}\n{MAIN}", "_b_impl_later")
+    expect_compiles_clean(out, "the impl comes after each use")
+    expect_compiles_clean(compile_and_capture("{src}let b = S \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_impl_before"), "the impl comes before the use")
+}
+
+test "a concrete argument reports at each site" {
+    let out = compile_and_capture("{PRE}fn f1(s: S[Bad]) -> Int \{ 1 \}\nfn f2(s: S[Bad]) -> Int \{ 2 \}\nlet b = S \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_each_site")
+    assert_eq(count(out, "E0306"), 3, out)
+}
+
+test "a literal passed to a parameter with the written type does not report again" {
+    let out = compile_and_capture("{PRE}fn f1(s: S[Bad]) -> Int \{ s.v.x \}\nlet z = f1(S \{ v: Bad \{ x: 1 \} \})\n{MAIN}", "_b_one_param")
+    expect_one_at(out, "E0306", ROW, 12)
+}
+
+test "a literal and a bounded parameter of the callee fail from one cause, with one report at the literal" {
+    let out = compile_and_capture("{PRE}fn g[V: Tr](s: S[V]) -> Int \{ s.v.m() \}\nlet z = g(S \{ v: Bad \{ x: 1 \} \})\n{MAIN}", "_b_one_call")
+    expect_one_at(out, "E0306", ROW + 1, 11)
+    assert(out.contains("T := Bad"), out)
+}
+
+test "an argument that inference never fixes is E0301 and no E0306" {
+    let out = compile_and_capture("{PRE}let u = E.N\n{MAIN}", "_b_unfixed")
+    assert_eq(count(out, "E0306"), 0, out)
+    assert_eq(count(out, "E0301"), 1, out)
+}
+
+test "a method that the bound would give is still an error, after the bound's report" {
+    let out = compile_and_capture("{PRE}fn h(s: S[Bad]) -> Int \{ s.v.m() \}\n{MAIN}", "_b_no_recovery")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(count(out, "E0505"), 1, out)
+    assert(out.split("\"code\":\"E0306\"").get(0).unwrap().contains("E0505") == false, out)
+}
+
+
+test "a Display bound reports E0523 in the same places" {
+    let dis = "type Label[T: Display] \{ v: T \}\n"
+    let ann = compile_and_capture("{PRE}{dis}let l: Label[Bad] = Label \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_display_ann")
+    expect_one_at(ann, "E0523", ROW + 1, 14)
+    assert_eq(count(ann, "E0306"), 0, ann)
+    assert(ann.contains("`Label` declares `T: Display` at "), ann)
+    let lit = compile_and_capture("{PRE}{dis}let l = Label \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_display_lit")
+    expect_one_at(lit, "E0523", ROW + 1, 9)
+    assert(lit.contains("T := Bad"), lit)
+}
+
+test "a Display bound at a call reports E0523, and a call's report names the declaration of the bound" {
+    let d = compile_and_capture("{PRE}fn show[T: Display](x: T) -> Str \{ \"\{x\}\" \}\nlet z = show(Bad \{ x: 1 \})\n{MAIN}", "_b_call_display")
+    expect_one_at(d, "E0523", ROW + 1, 14)
+    assert(d.contains("`show` declares `T: Display` at "), d)
+    assert(d.contains("_b_call_display.bl:{ROW}:9"), d)
+    let o = compile_and_capture("fn max[T: Ord](a: T, b: T) -> T \{ a \}\ntype Bad \{ x: Int \}\nlet z = max(Bad \{ x: 1 \}, Bad \{ x: 2 \})\n{MAIN}", "_b_call_ord")
+    assert_eq(count(o, "E0306"), 1, o)
+    assert(o.contains("`max` declares `T: Ord` at "), o)
+    assert(o.contains("_b_call_ord.bl:1:8"), o)
+    let u = compile_and_capture("{PRE}fn g[V: Tr](v: V) -> Int \{ v.m() \}\nlet z = g(Bad \{ x: 1 \})\n{MAIN}", "_b_call_user")
+    expect_one_at(u, "E0306", ROW + 1, 9)
+    assert(u.contains("`g` declares `V: Tr` at "), u)
+}
+
+test "a compiler-known bound on a declaration is judged" {
+    let out = compile_and_capture("type Sorted[T: Ord] \{ v: T \}\ntype Bad \{ x: Int \}\nfn f(s: Sorted[Bad]) -> Int \{ 1 \}\n{MAIN}", "_b_known")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("`Sorted` declares `T: Ord` at "), out)
+}
+
+test "a bound that a user trait's arguments write is read at the written arguments" {
+    let pre = "trait Conv[X] \{ fn conv(self) -> X \}\ntype A \{ x: Int \}\nimpl Conv[Int] for A \{ fn conv(self) -> Int \{ self.x \} \}\ntype C[T: Conv[Int]] \{ v: T \}\ntype D[T: Conv[Str]] \{ v: T \}\n"
+    expect_compiles_clean(compile_and_capture("{pre}fn ok(c: C[A]) -> Int \{ c.v.conv() \}\n{MAIN}", "_b_conv_ok"), "A has Conv[Int]")
+    let out = compile_and_capture("{pre}fn no(d: D[A]) -> Int \{ 1 \}\n{MAIN}", "_b_conv_no")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("`D` declares `T: Conv[Str]` at "), out)
+}
+
+test "the forms that meet the bound pass" {
+    let rows = [
+        "let a = S \{ v: Good \{ x: 1 \} \}",
+        "let c = E.L(Good \{ x: 1 \})",
+        "let d: S[Good] = S \{ v: Good \{ x: 1 \} \}",
+        "fn f2(s: S[Good]) -> Int \{ s.v.m() \}",
+        "fn k2[U: Tr](s: S[U]) -> Int \{ 1 \}",
+        "type W3[T: Tr] \{ s: S[T] \}",
+        "type A2[X: Tr] = S[X]",
+        "type R[T: Tr] \{ next: Option[R[T]] \}",
+        "trait Q \{ fn q(self) -> Int \}\nimpl[T: Tr] Q for S[T] \{ fn q(self) -> Int \{ 1 \} \}",
+    ]
+    let mut i = 0
+    for r in rows {
+        expect_compiles_clean(compile_and_capture("{PRE}{r}\n{MAIN}", "_b_pass_{i}"), r)
+        i = i + 1
+    }
+    let good_recv = compile_and_capture("{PRE}trait Q \{ fn q(self) -> Int \}\nimpl Q for S[Good] \{ fn q(self) -> Int \{ 1 \} \}\n{MAIN}", "_b_pass_impl_good")
+    assert_eq(count(good_recv, "E0306"), 0, good_recv)
+    expect_compiles_clean(compile_and_capture("@derive(Eq) type X \{ a: Int \}\ntype D[T: Eq] \{ v: T \}\nfn f(d: D[X]) -> Int \{ 1 \}\n{MAIN}", "_b_pass_derive"), "a derive meets the bound")
+    expect_compiles_clean(compile_and_capture("type Sorted[T: Ord] \{ v: T \}\nfn f(s: Sorted[Int]) -> Int \{ 1 \}\n{MAIN}", "_b_pass_builtin"), "Int meets the bound")
+    let push = "{PRE}fn main() \{\n    let mut xs = []\n    xs.push(S \{ v: Good \{ x: 1 \} \})\n    io.println(\"\{xs.len()\}\")\n\}\n"
+    expect_compiles_clean(compile_and_capture(push, "_b_pass_push"), "inference fixes T := Good")
+}
+
+// A rejected package name prints plain text, which a check for a JSON error does not see.
+fn expect_builds(out: Str) {
+    assert(!out.contains("error"), out)
+}
+
+test "an impl in another module counts, and the bound reads in the module that declares it" {
+    let helper = "pub trait Tr \{ fn m(self) -> Int \}\npub type S[T: Tr] \{ v: T \}\npub type Good \{ x: Int \}\nimpl Tr for Good \{ fn m(self) -> Int \{ self.x \} \}\n"
+    let entry = "import b_x_helper.\{S, Good\}\nfn f(s: S[Good]) -> Int \{ 1 \}\n{MAIN}"
+    expect_builds(compile_xmod_capture(entry, "b_x_helper", helper, "b_x_ok"))
+    let own = "import b_x_helper.\{S, Good\}\ntype Tr \{ a: Int \}\nfn f(s: S[Good]) -> Int \{ 1 \}\n{MAIN}"
+    expect_builds(compile_xmod_capture(own, "b_x_helper", helper, "b_x_namesake"))
+    let bad = "import b_x_helper.\{S\}\ntype Own \{ a: Int \}\nfn f(s: S[Own]) -> Int \{ 1 \}\n{MAIN}"
+    let out = compile_xmod_capture(bad, "b_x_helper", helper, "b_x_bad")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("b_x_helper.bl:2:12"), out)
+}
+
+test "an effect operation in an imported module reads its bound in that module" {
+    let helper = "pub trait Tr \{ fn m(self) -> Int \}\npub type S[T: Tr] \{ v: T \}\ntype Hb \{ x: Int \}\npub effect Lg \{ effect A \{ fn g(s: S[Hb]) -> Int \} \}\n"
+    let entry = "import b_x_eff_helper.\{S\}\ntype Tr \{ a: Int \}\nfn f(n: Int) -> Int \{ n \}\n{MAIN}"
+    let out = compile_xmod_capture(entry, "b_x_eff_helper", helper, "b_x_eff")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("b_x_eff_helper.bl"), out)
+}
+
+test "an impl for a built-in container meets the bound, and its own bound still counts" {
+    let list = "impl[X] Tr for List[X] \{ fn m(self) -> Int \{ 1 \} \}\n"
+    expect_compiles_clean(compile_and_capture("{PRE}{list}let a: S[List[Int]] = S \{ v: [1] \}\n{MAIN}", "_b_list_written"), "the impl covers List[Int]")
+    expect_compiles_clean(compile_and_capture("{PRE}{list}fn g[T: Tr](t: T) -> Int \{ t.m() \}\nfn main() \{ io.println(\"\{g([1])\}\") \}\n", "_b_list_call"), "the impl covers a call")
+    let bounded = "impl[X: Tr] Tr for List[X] \{ fn m(self) -> Int \{ 1 \} \}\n"
+    expect_compiles_clean(compile_and_capture("{PRE}{bounded}fn f(a: S[List[Good]]) -> Int \{ 1 \}\n{MAIN}", "_b_list_good"), "X := Good meets the impl's bound")
+    expect_one_at(compile_and_capture("{PRE}{bounded}fn f(a: S[List[Bad]]) -> Int \{ 1 \}\n{MAIN}", "_b_list_bad"), "E0306", ROW + 1, 11)
+}
+
+test "a bound on an impl's binder holds at the argument, in a written type and at a call" {
+    let bx = "type Bx[X] \{ v: X \}\nimpl[X: Tr] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\n"
+    let lit = compile_and_capture("{PRE}{bx}let a: S[Bx[Bad]] = S \{ v: Bx \{ v: Bad \{ x: 1 \} \} \}\n{MAIN}", "_b_binder_lit")
+    expect_one_at(lit, "E0306", ROW + 2, 10)
+    expect_compiles_clean(compile_and_capture("{PRE}{bx}let a: S[Bx[Good]] = S \{ v: Bx \{ v: Good \{ x: 1 \} \} \}\n{MAIN}", "_b_binder_good"), "X := Good meets it")
+    let call = compile_and_capture("{PRE}{bx}fn g[T: Tr](t: T) -> Int \{ t.m() \}\nfn main() \{ io.println(\"\{g(Bx \{ v: Bad \{ x: 1 \} \})\}\") \}\n", "_b_binder_call")
+    assert_eq(count(call, "E0306"), 1, call)
+}
+
+test "an impl that exists but whose own bound fails is named, and the help writes no impl that would overlap it" {
+    let bx = "type Bx[X] \{ v: X \}\nimpl[X: Tr] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\n"
+    let out = compile_and_capture("{PRE}{bx}fn f(a: S[Bx[Bad]]) -> Int \{ 1 \}\n{MAIN}", "_b_binder_help")
+    expect_one_at(out, "E0306", ROW + 2, 11)
+    assert(out.contains("a bound on its impl of Tr does not hold"), out)
+    assert(out.contains("meet the bounds on its impl of Tr"), out)
+    assert(!out.contains("write `impl Tr for"), out)
+    // An impl at other trait arguments does not stop another impl from being written.
+    let at = "trait Cn[A] \{ fn c(self) -> Int \}\ntype WC[T: Cn[Str]] \{ v: T \}\ntype By[X] \{ v: X \}\nimpl[X: Tr] Cn[Int] for By[X] \{ fn c(self) -> Int \{ 1 \} \}\n"
+    let other = compile_and_capture("{PRE}{at}fn f(a: WC[By[Bad]]) -> Int \{ 1 \}\n{MAIN}", "_b_binder_other_args")
+    assert_eq(count(other, "E0306"), 1, other)
+    assert(other.contains("write `impl Cn[Str] for By[Bad]`"), other)
+}
+
+test "a supertrait's head is a trait, and only its arguments are types" {
+    let head = compile_and_capture("{PRE}type Into[T: Tr] \{ v: T \}\ntrait Q: Into[Bad] \{ fn q(self) -> Int \}\n{MAIN}", "_b_super_head")
+    assert_eq(count(head, "E0306"), 0, head)
+    let arg = compile_and_capture("{PRE}trait Cn[T] \{ fn c(self) -> T \}\ntrait Q: Cn[S[Bad]] \{ fn q(self) -> Int \}\n{MAIN}", "_b_super_arg")
+    expect_one_at(arg, "E0306", ROW + 1, 15)
+}
+
+test "Never has Display, and a bound it fails names no impl for it" {
+    expect_compiles_clean(compile_and_capture("type WD[T: Display] \{ v: T \}\nfn f(a: WD[Never]) -> Int \{ 1 \}\n{MAIN}", "_b_never_written"), "Never has Display")
+    // Nothing fixes T, and an argument only `Never` fills is still open (section 3.4).
+    let call = compile_and_capture("fn g[T: Display](t: T) -> Int \{ 1 \}\nfn f() -> Int \{ g(panic(\"x\")) \}\n{MAIN}", "_b_never_call")
+    assert_eq(count(call, "E0301"), 1, call)
+    assert_eq(count(call, "E0523"), 0, call)
+    let lit = compile_and_capture("{PRE}fn a() -> Int \{\n    let s = S \{ v: panic(\"x\") \}\n    1\n\}\n{MAIN}", "_b_never_lit")
+    assert_eq(count(lit, "E0301"), 1, lit)
+    assert_eq(count(lit, "E0306"), 0, lit)
+    let user = compile_and_capture("{PRE}fn f(a: S[Never]) -> Int \{ 1 \}\n{MAIN}", "_b_never_user")
+    assert_eq(count(user, "E0306"), 1, user)
+    assert(user.contains("`Never` has seven impls"), user)
+    assert(!user.contains("for Never"), user)
+    let sealed = compile_and_capture("type WA[T: Add] \{ v: T \}\nfn f(a: WA[Never]) -> Int \{ 1 \}\n{MAIN}", "_b_never_modeled")
+    assert_eq(count(sealed, "E0306"), 1, sealed)
+    assert(sealed.contains("`Never` has seven impls"), sealed)
+    assert(!sealed.contains("for Never"), sealed)
+}
+
+test "an impl header reads a compiler-known name as the builtin where no declaration here takes it" {
+    let helper = "pub trait Ta \{ fn t(self) -> Int \}\npub type Option[T: Ta] \{ v: T \}\n"
+    let entry = "import b_x_known_helper\ntype Bad \{ x: Int \}\ntrait Q \{ fn q(self) -> Int \}\nimpl Q for Option[Bad] \{ fn q(self) -> Int \{ 1 \} \}\n{MAIN}"
+    let out = compile_xmod_capture(entry, "b_x_known_helper", helper, "b_x_known")
+    assert_eq(count(out, "E0306"), 0, out)
+}
+
+test "a call in a field default is refused, and its literal is not judged" {
+    // A field default allows no call (section 2.21), so no call there fixes an argument.
+    let out = compile_and_capture("{PRE}fn g[T](s: S[T]) -> Int \{ 1 \}\ntype W \{ a: Int = g(S \{ v: Bad \{ x: 1 \} \}) \}\n{MAIN}", "_b_field_default")
+    assert_eq(count(out, "E0533"), 1, out)
+    assert_eq(count(out, "E0306"), 0, out)
+    let typed = compile_and_capture("{PRE}type W \{ a: Option[S[Bad]] = None \}\n{MAIN}", "_b_field_default_type")
+    expect_one_at(typed, "E0306", ROW, 22)
+}
+
+test "a derived static is checked against the bound on its type" {
+    // No written `Box[N]`: only the call of the derived `from_json` fixes `T`.
+    let out = compile_and_capture("trait Nm \{ fn nm(self) -> Str \}\n@derive(Deserialize)\ntype N \{ a: Int \}\n@derive(Deserialize)\ntype Box[T: Nm] \{ v: T \}\nfn use_n(n: N) -> Int \{ n.a \}\nfn main() \{\n    let r = Box.from_json(#\"\{\"v\":\{\"a\":1\}\}\"#)\n    let b = r.unwrap()\n    io.println(\"\{use_n(b.v)\}\")\n\}\n", "_b_derived_static")
+    expect_one_at(out, "E0306", 8, 13)
+    assert(out.contains("`N` does not satisfy the Nm bound"), out)
+    assert(out.contains("`Box` declares `T: Nm` at "), out)
+}
+
+test "a written type that JSON refuses gets the help a call gives" {
+    let out = compile_and_capture("type W[T: Serialize] \{ v: T \}\nfn h(a: W[Map[Int, Int]]) -> Int \{ 1 \}\nfn main() \{ io.println(\"hi\") \}\n", "_b_json_help")
+    expect_one_at(out, "E0306", 2, 11)
+    assert(out.contains("JSON has no form for a `Map`"), out)
+}
+
+test "a foreign function's parameter is checked" {
+    let out = compile_and_capture("{PRE}@ffi(\"c\", \"f\") fn ff(a: S[Bad]) -> Int\n{MAIN}", "_b_ffi_param")
+    assert_eq(count(out, "E0306"), 1, out)
+}
+
+test "a literal that inference fixes reports though another place writes the same type" {
+    let out = compile_and_capture("{PRE}fn other(a: S[Bad]) -> Int \{ 1 \}\nfn main() \{\n    let mut xs = []\n    xs.push(S \{ v: Bad \{ x: 1 \} \})\n    io.println(\"\{xs.len()\}\")\n\}\n", "_b_spelled_elsewhere")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert(line_at(out, "E0306", ROW, 15) != "", out)
+    assert(line_at(out, "E0306", ROW + 3, 13) != "", out)
+}
+
+test "a literal whose head is an alias of a rejected type does not report again" {
+    let out = compile_and_capture("{PRE}type BS = S[Bad]\nlet a = BS \{ v: Bad \{ x: 1 \} \}\n{MAIN}", "_b_alias_head")
+    expect_one_at(out, "E0306", ROW, 13)
+}
+
+test "a mismatch against a written instance reports the mismatch, not the argument it infers" {
+    let wrong = compile_and_capture("{PRE}let x: S[U8] = S \{ v: 1 \}\n{MAIN}", "_b_mismatch_written")
+    assert_eq(count(wrong, "E0306"), 1, wrong)
+    assert(line_at(wrong, "E0306", ROW, 10) != "", wrong)
+    let never = compile_and_capture("{PRE}fn a() -> S[Good] \{ S \{ v: panic(\"x\") \} \}\n{MAIN}", "_b_mismatch_never")
+    assert_eq(count(never, "E0306"), 0, never)
+    let through = compile_and_capture("{PRE}fn foo[T](x: T) -> S[Good] \{ S \{ v: Good \{ x: 1 \} \} \}\nlet a: S[Good] = foo(S \{ v: Bad \{ x: 1 \} \})\n{MAIN}", "_b_hint_through_call")
+    assert_eq(count(through, "E0306"), 1, through)
+}
+
+test "a written argument with a missing argument of its own reports only that" {
+    let out = compile_and_capture("{PRE}fn f(a: S[List]) -> Int \{ 1 \}\n{MAIN}", "_b_arity_hole")
+    assert_eq(count(out, "E0303"), 1, out)
+    assert_eq(count(out, "E0306"), 0, out)
+}
+
+test "a field value that runs past its line states no end in its label" {
+    let out = compile_and_capture("{PRE}let a = S \{\n    v: Bad \{\n        x: 1,\n    \},\n\}\n{MAIN}", "_b_label_end")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("is fixed by this field"), out)
+    assert(!out.contains("\"end_col\":0"), out)
+}
+
+test "the declared-bound note names the bound that failed" {
+    let two = "trait Cv[X] \{ fn c(self) -> X \}\nimpl Cv[Int] for Bad \{ fn c(self) -> Int \{ 1 \} \}\ntype D2[T: Cv[Int] + Cv[Str]] \{ v: T \}\n"
+    let out = compile_and_capture("{PRE}{two}fn f(a: D2[Bad]) -> Int \{ 1 \}\n{MAIN}", "_b_note_bound")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(out.contains("declares `T: Cv[Str]` at "), out)
+    let held = compile_and_capture("{PRE}{two}fn need[T: Cv[Str]](t: T) -> Int \{ 1 \}\nfn h[U: Cv[Int]](u: U) -> Int \{ need(u) \}\n{MAIN}", "_b_note_held")
+    assert_eq(count(held, "E0306"), 1, held)
+    assert(held.contains("declares `T: Cv[Str]` at "), held)
+}
