@@ -1,0 +1,178 @@
+// A test block is a root, as `main` is: a user effect that reaches its body with no `with` that
+// discharges it is UnhandledEffect (E0539), and the header names the test (sections/02_syntax.md
+// §2.20, sections/04_effects.md §4.6 *Unhandled user effects*). Every build checks test blocks,
+// so a plain compile reports it.
+
+import compile_test_helpers
+
+fn ee_head() -> Str {
+    #"effect Ee {
+    effect Op { fn op(x: Int) -> Int }
+}
+
+fn use_it() -> Int ! Ee.Op {
+    ee.op(1)
+}
+
+fn main() {}
+
+"#
+}
+
+fn ee_src(test_src: Str) -> Str {
+    ee_head().concat(test_src)
+}
+
+// The output is JSON, so the quotes around a test name in a message come escaped.
+test "a user effect in a test block with no handler is E0539" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"test "unhandled user effect" {
+    assert_eq(use_it(), 1)
+}
+"#), "unhandled_test_call")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Ee.Op` in test \\\"unhandled user effect\\\"", "the header names the effect and the test")
+    compile_test_helpers.expect_contains(out, "user-declared effects have no root handler", "the help says a root has no handler for it")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0539\""), 1)
+}
+
+test "an operation of a user effect called in a test block with no handler is E0539" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"test "unhandled op" {
+    assert_eq(ee.op(1), 1)
+}
+"#), "unhandled_test_op")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Ee.Op` in test \\\"unhandled op\\\"", "a direct op call is charged to the test")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0539\""), 1)
+}
+
+test "a closure with a user effect passed to a ! _ param under a with is clean" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"fn run(f: fn() -> Int ! _) -> Int ! _ {
+    f()
+}
+
+test "closure passed under a handler" {
+    let f = fn() -> Int { ee.op(2) }
+    with handler Ee.Op { fn op(x: Int) -> Int { x + 1 } } {
+        assert_eq(run(f), 3)
+    }
+}
+"#), "test_closure_pass")
+    compile_test_helpers.expect_compiles_clean(out, "the closure is charged where it is passed, under the handler")
+}
+
+test "a closure with a user effect passed to a ! _ param with no handler is E0539" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"fn run(f: fn() -> Int ! _) -> Int ! _ {
+    f()
+}
+
+test "closure passed with no handler" {
+    let f = fn() -> Int { ee.op(2) }
+    assert_eq(run(f), 3)
+}
+"#), "test_closure_pass_unhandled")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Ee.Op` in test \\\"closure passed with no handler\\\"", "the pass charges the closure row")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E1100\""), 0)
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0539\""), 1)
+}
+
+test "a closure written outside a with and called inside it is clean in a test" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"test "closure called under a handler" {
+    let f = fn(x: Int) -> Int { ee.op(x) }
+    with handler Ee.Op { fn op(x: Int) -> Int { x + 1 } } {
+        assert_eq(f(1), 2)
+    }
+}
+"#), "test_closure_called_inside")
+    compile_test_helpers.expect_compiles_clean(out, "a closure is charged at its call, not where it is written (§4.15.4)")
+}
+
+test "a closure written outside a with and called outside it is E0539 at the call" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"test "closure called with no handler" {
+    let f = fn(x: Int) -> Int { ee.op(x) }
+    with handler Ee.Op { fn op(x: Int) -> Int { x + 1 } } {
+        assert_eq(f(1), 2)
+    }
+    assert_eq(f(2), 3)
+}
+"#), "test_closure_called_outside")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Ee.Op` in test \\\"closure called with no handler\\\"", "the call outside the with is charged")
+    compile_test_helpers.expect_contains(out, "in the closure `f`", "a note names the closure binding")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0539\""), 1)
+}
+
+test "a with that installs a handler discharges the effect in a test" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"test "handled user effect" {
+    with handler Ee.Op { fn op(x: Int) -> Int { x * 10 } } {
+        assert_eq(use_it(), 10)
+    }
+}
+"#), "test_with_discharge")
+    compile_test_helpers.expect_compiles_clean(out, "the with discharges Ee.Op")
+}
+
+// State is charged only to an @pure fn, so this proves that a test may write module state, not
+// which effects its root holds.
+test "a test block may write module state" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"let mut hits = 0
+
+fn bump() {
+    hits = hits + 1
+}
+
+test "module state" {
+    bump()
+    assert_eq(hits, 1)
+}
+"#), "test_state_held")
+    compile_test_helpers.expect_compiles_clean(out, "§2.20 gives every test State")
+}
+
+// §2.20: a test block holds every built-in effect that `main`'s root holds.
+test "a built-in effect in a test block is not E0539" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"fn roll() -> Int ! Rand {
+    rand.int(1..6)
+}
+
+test "built-in effects" {
+    assert(roll() >= 1)
+    fs.write("/dev/null", "x").unwrap()
+    assert(env.var("PATH").is_some())
+}
+"#), "test_builtin_held")
+    compile_test_helpers.expect_compiles_clean(out, "a test root holds the built-in effects")
+}
+
+test "a with item whose close needs a user effect is E0539 in a test" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"type Res { id: Int }
+impl Closeable for Res {
+    fn close(self) ! Ee.Op { let _ = use_it() }
+}
+
+test "closeable item" {
+    with Res { id: 1 } as r {
+        assert_eq(r.id, 1)
+    }
+}
+"#), "test_closeable_item")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Ee.Op` in test \\\"closeable item\\\"", "close runs at the test root with no Ee.Op handler")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+}
+
+test "a let-held handler whose clause calls an effect nothing handles is E0539 in a test" {
+    let out = compile_test_helpers.compile_and_capture(ee_src(#"effect Lg {
+    effect Out { fn note(s: Str) }
+}
+
+test "handler value" {
+    let h = handler Ee.Op {
+        fn op(x: Int) -> Int {
+            lg.note("op")
+            x
+        }
+    }
+    with h {
+        assert_eq(use_it(), 1)
+    }
+}
+"#), "test_let_handler_unhandled")
+    compile_test_helpers.expect_contains(out, "unhandled effect `Lg.Out` in test \\\"handler value\\\"", "the clause row of h is charged at its with in the test")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+}
