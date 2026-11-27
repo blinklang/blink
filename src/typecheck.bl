@@ -3743,6 +3743,9 @@ type CallFacts {
     infer_at: Int
     // The owner each static call's head names. Its spelling may not say it, as `Self` does not.
     static_owners: Map[Int, Str]
+    // The type parameter each `T.f(..)` call's head names, as its typevar. Codegen has no
+    // type-parameter scope, and each instance reads its own type argument from this.
+    tparam_heads: Map[Int, Int]
     // The target each `Self` head of a variant read names, by the head's node. Codegen runs
     // after the impl is closed, so it reads the target here and not through the name.
     self_heads: Map[Int, Int]
@@ -3860,7 +3863,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -20500,6 +20503,11 @@ pub fn tc_owner_head_tid(owner: Str) -> Int {
     tc_enum_base_tid(resolve_alias_tid(tc_owner_tid(owner)))
 }
 
+// The typevar a `T.f(..)` call's head names, or -1 when its head is no type parameter.
+pub fn tc_tparam_head_tid(node: Int) -> Int {
+    tc_calls.tparam_heads.get(node) ?? -1
+}
+
 // The owner typecheck read for the static call `node`. A head such as `Self` means a type
 // only in the impl it is written in, and a head's spelling can mean another type in another
 // module, so codegen reads the answer and not the spelling.
@@ -36878,12 +36886,9 @@ fn tc_refuse_unlicensed_self_method(node: Int, obj_t: Int, method: Str) -> Bool 
     true
 }
 
-// `Self.f(..)` in a trait default body. `Self` there is the trait's type parameter, so the
-// trait's guarantee set answers the call from its declared signature, as it answers `self.f(..)`.
-// -1 when the head is not that `Self`.
-fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if head != "Self" || tc_current_self_trait == "" || type_kind(tc_current_self_tid) != TyKind.Typevar { return -1 }
-    let traits = tc_tparam_bound_traits("Self")
+// The traits of a bound (`traits`, pipe-joined) that declare `method`, each once, and the
+// signature pool index of the first, or -1 when none does.
+fn tc_bound_trait_owners(traits: Str, method: Str) -> (Int, List[Str]) {
     let mut found = -1
     let mut owners: List[Str] = []
     for i in 0..tc_tmsig_pool.len() {
@@ -36893,6 +36898,16 @@ fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) ->
             owners.push(tm.trait_name)
         }
     }
+    (found, owners)
+}
+
+// `Self.f(..)` in a trait default body. `Self` there is the trait's type parameter, so the
+// trait's guarantee set answers the call from its declared signature, as it answers `self.f(..)`.
+// -1 when the head is not that `Self`.
+fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if head != "Self" || tc_current_self_trait == "" || type_kind(tc_current_self_tid) != TyKind.Typevar { return -1 }
+    let traits = tc_tparam_bound_traits("Self")
+    let (found, owners) = tc_bound_trait_owners(traits, method)
     if owners.len() >= 2 {
         diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous call: `Self.{method}` is defined in multiple traits `Self` holds ({tc_traits_shown(owners.join(" and "))})", node, "name the trait: `Trait.{method}(..)`")
         return tc_error_recovery_tid()
@@ -36908,6 +36923,73 @@ fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) ->
     let tm = tc_tmsig_pool.get(found).unwrap()
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
     tc_bound_method_call("Self.{method}", found, node, args_sl, 0, tc_bound_call_binds(tc_current_self_tid, found, []))
+}
+
+// `T.f(..)` where T is a type parameter in scope. T's bound licenses the call and answers it from
+// the declared signature, as it answers `x.f(..)` on a value of type T, and each instance runs
+// the impl of its own type argument. None when the head names no type parameter.
+fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let head = node_name(head_node)
+    if tc_name_is_tparam_in_scope(head) == 0 { return None }
+    let tv = make_typevar(head)
+    tc_calls.tparam_heads.insert(node, tv)
+    // A bound that names a type was refused where it is written (E0740), and it licenses nothing.
+    if tc_tparam_has_type_bound(head) {
+        tc_method_calls.hard.insert(node, 1)
+        return Some(tc_error_recovery_tid())
+    }
+    let traits = tc_tparam_bound_traits(head)
+    let (found, owners) = tc_bound_trait_owners(traits, method)
+    if owners.len() >= 2 {
+        tc_method_calls.hard.insert(node, 1)
+        let mut insts: List[Str] = []
+        for k in owners { insts.push(tc_trait_shown(k)) }
+        let lines = tc_impl_qualified_calls(owners, insts, head, method, false)
+        diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous call: `{head}.{method}` is defined in multiple traits that bound type parameter `{head}` ({tc_traits_shown(owners.join(" and "))})", node, "use an impl-qualified call to choose one: {lines.join(" or ")}")
+        return Some(tc_error_recovery_tid())
+    }
+    if found < 0 { return Some(tc_report_tparam_head_member_unknown(node, head, method, traits)) }
+    let tm = tc_tmsig_pool.get(found).unwrap()
+    nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
+    let binder = tc_tid_binder(tv)
+    let insts = tc_bound_trait_instances(binder, tm.trait_name)
+    if insts.len() >= 2 { return Some(tc_bound_instance_ambiguity(node, "{head}.{method}", head, tm.trait_name, method, insts)) }
+    let bound_args = tc_bound_trait_arg_tids(binder, tm.trait_name)
+    if bound_args.len() > 0 { tc_method_calls.bound_args.insert(node, bound_args) }
+    let binds = tc_bound_call_binds(tv, found, bound_args)
+    Some(tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, tc_mc_call_args(node), 0, binds))
+}
+
+// E0505 for `T.f(..)` when no trait of T's bound declares `f`. A bound whose method lists are not
+// all known cannot say `f` is absent, and the error that hid them is the one report.
+fn tc_report_tparam_head_member_unknown(node: Int, head: Str, method: Str, traits: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
+    tc_method_calls.hard.insert(node, 1)
+    let joined = tc_pipe_joined(traits)
+    if joined == "" {
+        let owners = tc_traits_declaring(method)
+        let example = if owners.len() == 1 { ", such as `[{head}: {tc_trait_shown(owners.get(0).unwrap())}]`" } else { "" }
+        diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "type parameter `{head}` has no bound, so it has no member `{method}`", node, "add a bound whose trait declares `{method}`{example}")
+    } else if tc_guarantee_lists_all_methods(traits) {
+        diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "type parameter `{head}` is bounded by {tc_traits_shown(joined)}, and none of them declares `{method}`", node, "correct the name, or add a bound whose trait declares `{method}`")
+    } else if tc_bound_lists_known_or_unsigned(traits) {
+        diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "type parameter `{head}` is bounded by {tc_traits_shown(joined)}, which declares no signature for `{method}` that a call through `{head}` can use", node, "call `{method}` on a concrete type")
+    }
+    tc_error_recovery_tid()
+}
+
+// A bound whose every trait has a known method list or is one the compiler reads by name with
+// no declared signature (Deserialize's static from_json). An undeclared trait was reported
+// where it is written, and that report stays the one.
+fn tc_bound_lists_known_or_unsigned(traits: Str) -> Bool {
+    let mut any = false
+    for t in traits.split("|") {
+        if t.is_empty() { continue }
+        if tc_trait_key_poisoned(t) { return false }
+        let listed = tc_trait_node_idx.contains_key(t) || !builtin_trait_methods(t).is_empty()
+        if !listed && !tc_undeclared_trait_names().contains(t) && !tc_derive_names().contains(t) { return false }
+        any = true
+    }
+    any
 }
 
 // `x.method(..)` on a type parameter whose bound licenses no method of that name, refused in the
@@ -40043,7 +40125,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_method_calls.hard.insert(node, 1)
                 return tc_error_recovery_tid()
             }
-            if tc_report_tparam_head_not_value(obj_node) { tc_method_calls.receiver_failed.insert(node, 1) }
+            match tc_tparam_static_call(node, obj_node, method) {
+                Some(t) => return t
+                None => {}
+            }
         }
 
         // A sealed ops trait's qualified call `StrOps.len(s)` is the same call as `s.len()`
@@ -50805,6 +50890,8 @@ fn tc_stamp_name_child_in(n: Int, module: Str, items: Map[Str, Int]) -> Int {
     // `old` in an @ensures snapshot names the snapshot form, not a value or an item, and
     // `range_bounds` names the std-only intrinsic.
     if tc_intrinsic_calls.contains_key(n) { return c }
+    // The head of `T.f(..)` names a type parameter, which is a type and carries none.
+    if tc_calls.tparam_heads.contains_key(n) { return c }
     // The scope is asked first, through the record inference left behind. A binding shadows
     // an item of the same name, so what the item tables say about the SPELLING settles
     // nothing once something is bound under it: the position holds a value, and a value

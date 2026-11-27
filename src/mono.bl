@@ -33,7 +33,7 @@ import typecheck.{
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_is_never_value, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
-    tc_call_declared_name, tc_call_decl_node, tc_static_head_binders, tc_call_trait, tc_call_reaches_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
+    tc_call_declared_name, tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
     tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_trait_of, tc_conversion_target_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_is_sealed_list_hof, tc_is_list_generic_adapter, tc_map_generic_adapter, tc_map_generic_adapter_module, tc_list_generic_module, iterator_route_name, tc_resolve,
     tc_ret_mint_at, tc_tid_child, tc_tid_child_count,
@@ -1447,17 +1447,58 @@ fn conversion_method_of(im: Int) -> Int {
     -1
 }
 
+// A user trait may name a method `from`; the trait the call reached decides, not the spelling.
+fn call_may_convert(node: Int) -> Bool {
+    !tc_call_reaches_trait_method(node) || tc_is_into_method(node_method(node)) || tc_is_conversion_trait(tc_call_trait(node) ?? "")
+}
+
+// `T.f(..)` with T a type parameter: the instance's type argument picks the impl, by the rule
+// codegen lowers the call through. The head is no receiver and no module, so the call
+// reaches none of the receiver or module rungs. A call on a bound is no edge of the
+// declaration check.
+fn discover_tparam_static_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
+    if tc_is_conversion_trait(tc_call_trait(node) ?? "") {
+        discover_conversion_call(ctx, node, obj)
+        return
+    }
+    if ctx < 0 || decl_check.walking >= 0 { return }
+    let owner = tid_in_instance(ctx, tc_tparam_head_tid(node))
+    if owner < 0 || tid_is_open(owner) { return }
+    let method = node_method(node)
+    let key = match tc_call_trait(node) {
+        Some(t) => "{t}.{method}"
+        None => method
+    }
+    if discover_poly_user_at(ctx, node, owner, key, true) { return }
+    match poly_methods.by_qualified.get(key) {
+        Some(m) => {
+            register_poly_elem(ctx, m, owner, node, true)
+            return
+        }
+        None => {}
+    }
+    let m = own_generic_method_for(ctx, node, method, owner, tc_call_trait(node))
+    if m < 0 { return }
+    let binds = solve_call_binds(ctx, m, node, [], node_args(node))
+    note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node, binds)))
+}
+
 // A perform instantiates nothing, and its handle may be spelled like an imported module,
 // so it must not reach the module call's by-name generic lookup.
 fn discover_method_call(ctx: Int, node: Int) ! Diag.Report {
     let obj = node_obj(node)
     if obj == -1 { return }
     if tc_call_user_effect(node) >= 0 { return }
+    // A type parameter hides a module of its spelling, as it does in codegen.
+    if tc_tparam_head_tid(node) >= 0 {
+        discover_tparam_static_call(ctx, node, obj)
+        return
+    }
     if node_kind(obj) == NodeKind.Ident && tc_mc_obj_is_value(node) == 0 && is_import_module_name(node_name(obj)) != 0 {
         discover_module_call(ctx, node)
         return
     }
-    discover_conversion_call(ctx, node, obj)
+    if call_may_convert(node) { discover_conversion_call(ctx, node, obj) }
     discover_own_generic_method_call(ctx, node, obj)
     if discover_static_head_call(ctx, node, obj) { return }
     discover_poly_impl_call(ctx, node, obj)
