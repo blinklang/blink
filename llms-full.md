@@ -775,8 +775,8 @@ fn fill(mut b: Bytes) -> Int ! Async {
 | `.to_lower()` | Str | Lowercase |
 | `.replace(old, new)` | Str | Replace all occurrences |
 | `.to_int()` | Int | Leading digits as an integer (lax) |
-| `.parse_int()` | Result[Int, ConversionError] | Optional `-` then digits; `Err` on any other text or overflow |
-| `.parse_float()` | Result[Float, ConversionError] | `-? DIGITS ('.' DIGITS)? ('e' '-'? DIGITS)?`, `NaN`, `inf`, `-inf`; correctly rounded |
+| `.parse_int()` | Result[Int, ConversionError] | Optional `+` or `-`, then digits; `"+007"` is `Ok(7)`; `Err` on any other text (whitespace too: call `.trim()` first) or overflow |
+| `.parse_float()` | Result[Float, ConversionError] | `[+-]? DIGITS ('.' DIGITS)? ([eE] [+-]? DIGITS)?`, or a sign and `nan`, `inf` or `infinity` in any ASCII case; correctly rounded; `.5`, `1.` and a value that overflows (`1e999`) are `Err`; the `Err` message names whitespace, an unexpected character, missing digits or out of range |
 | `.char_at(idx)` | Option[Char] | Char at codepoint index, `None` if out of range |
 | `.byte_len()` | Int | Length in bytes (O(1)) |
 | `.byte_at(idx)` | U8 | Raw byte at byte offset; panics when out of bounds |

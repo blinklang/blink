@@ -105,27 +105,80 @@ fn conversion_error(target: Str, message: Str) -> ConversionError {
     ConversionError { message: message, source_type: "Str", target_type: target }
 }
 
-/// Backing function for the codegen-routed `Str.parse_int` method: an optional `-`, then
-/// one or more ASCII digits, nothing before or after.
-fn str_parse_int(s: Str) -> Result[Int, ConversionError] {
+// The four cause classes of §3.2.1 *Errors*. Every Err message of str_parse_int and
+// str_parse_float comes from one of these, so each names exactly one class. No message
+// quotes the input, so its size never grows with the input.
+fn err_whitespace(target: Str) -> ConversionError {
+    conversion_error(target, "surrounding whitespace: call .trim() first")
+}
+
+fn err_unexpected(target: Str, at: Int) -> ConversionError {
+    conversion_error(target, "unexpected character at byte {at}")
+}
+
+fn err_missing(target: Str, where_: Str) -> ConversionError {
+    conversion_error(target, "missing digit {where_}")
+}
+
+fn err_range(target: Str) -> ConversionError {
+    conversion_error(target, "value out of range for {target}")
+}
+
+fn is_ascii_space(b: Int) -> Bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+fn is_digit_at(s: Str, i: Int) -> Bool {
+    let b = s.byte_at(i).to_int()
+    b >= 48 && b <= 57
+}
+
+// The whitespace class wins over the others: " 1x" is a trim problem first.
+fn shape_error(s: Str, target: Str) -> Option[ConversionError] {
     let slen = s.byte_len()
-    let mut i = 0
-    let negative = slen > 0 && s.byte_at(0).to_int() == 45
-    if negative { i = 1 }
-    if i == slen { return Err(conversion_error("Int", "invalid integer text")) }
+    if slen == 0 { return Some(err_missing(target, "in empty text")) }
+    if is_ascii_space(s.byte_at(0).to_int()) || is_ascii_space(s.byte_at(slen - 1).to_int()) {
+        return Some(err_whitespace(target))
+    }
+    None
+}
+
+// parse_int and parse_float share one sign: `+` or `-`.
+fn sign_len(s: Str) -> Int {
+    let b = s.byte_at(0).to_int()
+    if b == 43 || b == 45 { 1 } else { 0 }
+}
+
+/// Backing function for the codegen-routed `Str.parse_int` method: `sign? digits`, nothing
+/// before or after (§3.2.1 *Parsing*).
+fn str_parse_int(s: Str) -> Result[Int, ConversionError] {
+    match shape_error(s, "Int") {
+        Some(e) => return Err(e)
+        None => {}
+    }
+    let slen = s.byte_len()
+    let start = sign_len(s)
+    let negative = s.byte_at(0).to_int() == 45
+    if start == slen { return Err(err_missing("Int", "after the sign")) }
+    // Check the whole text first, so text that is both too long and malformed is malformed.
+    let mut j = start
+    while j < slen {
+        if !is_digit_at(s, j) { return Err(err_unexpected("Int", j)) }
+        j = j + 1
+    }
     // Accumulate as a negative number: Int.MIN has no positive counterpart.
     let mut acc = 0
+    let mut i = start
     while i < slen {
         let d = s.byte_at(i).to_int() - 48
-        if d < 0 || d > 9 { return Err(conversion_error("Int", "invalid integer text")) }
         if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
-            return Err(conversion_error("Int", "value out of Int range"))
+            return Err(err_range("Int"))
         }
         acc = acc * 10 - d
         i = i + 1
     }
     if negative { return Ok(acc) }
-    if acc == -9223372036854775807 - 1 { return Err(conversion_error("Int", "value out of Int range")) }
+    if acc == -9223372036854775807 - 1 { return Err(err_range("Int")) }
     Ok(0 - acc)
 }
 
@@ -144,51 +197,88 @@ fn strtod_digits(text: Str) -> Float {
 // and the fraction shift below cannot bring it back into range.
 let PARSE_FLOAT_EXP_CAP: Int = 1000000000000000
 
+// True when the text from `start` to its end is `word` with ASCII A-Z folded to a-z.
+// `word` is lower-case ASCII.
+fn folds_to(s: Str, start: Int, word: Str) -> Bool {
+    let n = word.byte_len()
+    if s.byte_len() - start != n { return false }
+    let mut k = 0
+    while k < n {
+        let mut b = s.byte_at(start + k).to_int()
+        if b >= 65 && b <= 90 { b = b + 32 }
+        if b != word.byte_at(k).to_int() { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn is_ascii_letter(b: Int) -> Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
 /// Backing function for the codegen-routed `Str.parse_float` method. It accepts
-/// `-? DIGITS ('.' DIGITS)? ('e' '-'? DIGITS)?`, `NaN`, `inf` and `-inf` (§3.6 *Float Text Form*),
-/// and rounds to nearest, ties to even.
+/// `sign? (digits ('.' digits)? (('e' | 'E') sign? digits)? | nan | inf | infinity)`, with the
+/// specials in any ASCII case (§3.2.1 *Parsing*), and rounds to nearest, ties to even.
 fn str_parse_float(s: Str) -> Result[Float, ConversionError] {
-    if s == "NaN" { return Ok(0.0 / 0.0) }
-    if s == "inf" { return Ok(1.0 / 0.0) }
-    if s == "-inf" { return Ok(-1.0 / 0.0) }
-    let invalid = conversion_error("Float", "invalid float text")
+    match shape_error(s, "Float") {
+        Some(e) => return Err(e)
+        None => {}
+    }
     let slen = s.byte_len()
-    let mut i = 0
-    let negative = slen > 0 && s.byte_at(0).to_int() == 45
-    if negative { i = 1 }
+    let mut i = sign_len(s)
+    let negative = s.byte_at(0).to_int() == 45
+    if i == slen { return Err(err_missing("Float", "after the sign")) }
+    if is_ascii_letter(s.byte_at(i).to_int()) {
+        let mut special = 0.0
+        if folds_to(s, i, "nan") {
+            special = 0.0 / 0.0
+        } else if folds_to(s, i, "inf") || folds_to(s, i, "infinity") {
+            special = 1.0 / 0.0
+        } else {
+            return Err(err_unexpected("Float", i))
+        }
+        if negative { return Ok(0.0 - special) }
+        return Ok(special)
+    }
     // strtod reads the digits with the decimal point removed and the exponent lowered by
     // the count of fraction digits, so the radix character of the locale never matters.
     let mut digits = StringBuilder.new()
     if negative { digits.write("-") }
     let int_start = i
-    while i < slen && s.byte_at(i).to_int() >= 48 && s.byte_at(i).to_int() <= 57 { i = i + 1 }
-    if i == int_start { return Err(invalid) }
+    while i < slen && is_digit_at(s, i) { i = i + 1 }
+    if i == int_start {
+        if s.byte_at(i).to_int() == 46 { return Err(err_missing("Float", "before `.`")) }
+        return Err(err_unexpected("Float", i))
+    }
     digits.write(s.byte_slice(int_start, i))
     let mut frac_len = 0
     if i < slen && s.byte_at(i).to_int() == 46 {
         i = i + 1
         let frac_start = i
-        while i < slen && s.byte_at(i).to_int() >= 48 && s.byte_at(i).to_int() <= 57 { i = i + 1 }
-        if i == frac_start { return Err(invalid) }
+        while i < slen && is_digit_at(s, i) { i = i + 1 }
+        if i == frac_start { return Err(err_missing("Float", "after `.`")) }
         digits.write(s.byte_slice(frac_start, i))
         frac_len = i - frac_start
     }
     let mut exp = 0
-    if i < slen && s.byte_at(i).to_int() == 101 {
+    if i < slen && (s.byte_at(i).to_int() == 101 || s.byte_at(i).to_int() == 69) {
         i = i + 1
-        let exp_negative = i < slen && s.byte_at(i).to_int() == 45
-        if exp_negative { i = i + 1 }
+        let mut exp_negative = false
+        if i < slen && (s.byte_at(i).to_int() == 43 || s.byte_at(i).to_int() == 45) {
+            exp_negative = s.byte_at(i).to_int() == 45
+            i = i + 1
+        }
         let exp_start = i
-        while i < slen && s.byte_at(i).to_int() >= 48 && s.byte_at(i).to_int() <= 57 {
+        while i < slen && is_digit_at(s, i) {
             if exp < PARSE_FLOAT_EXP_CAP { exp = exp * 10 + (s.byte_at(i).to_int() - 48) }
             i = i + 1
         }
-        if i == exp_start { return Err(invalid) }
+        if i == exp_start { return Err(err_missing("Float", "after the exponent mark")) }
         if exp_negative { exp = 0 - exp }
     }
-    if i != slen { return Err(invalid) }
+    if i != slen { return Err(err_unexpected("Float", i)) }
     digits.write("e{exp - frac_len}")
     let v = strtod_digits(digits.to_str())
-    if v == 1.0 / 0.0 || v == -1.0 / 0.0 { return Err(conversion_error("Float", "value out of Float range")) }
+    if v == 1.0 / 0.0 || v == -1.0 / 0.0 { return Err(err_range("Float")) }
     Ok(v)
 }
