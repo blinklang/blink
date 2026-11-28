@@ -630,6 +630,21 @@ BLINK_UNUSED static void __blink_test_rec_printf(const char* fmt, ...) {
     __blink_test_rec_len += (size_t)n;
 }
 
+/* A duration as JSON number text, in the Float text form (sections/03_types.md §3.6
+ * *One form everywhere*). A duration is finite, so the text is always a JSON number. */
+typedef struct { char s[33]; } __blink_test_ms_text;
+BLINK_UNUSED static __blink_test_ms_text __blink_test_ms(double ms) {
+    __blink_test_ms_text t;
+    int64_t n = blink_float_text(t.s, ms);
+    t.s[n] = 0;
+    return t;
+}
+
+BLINK_UNUSED static void __blink_test_rec_duration(double ms) {
+    __blink_test_rec_puts(",\"duration_ms\":");
+    __blink_test_rec_puts(__blink_test_ms(ms).s);
+}
+
 /* Write `s` to the record as one JSON string, quotes included. Every string a user wrote
  * (a test name, a tag, a message, a path) reaches the report through this: one quote,
  * backslash or byte below 0x20 written raw makes the whole document unparseable. It
@@ -870,7 +885,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_reset();
                 __blink_test_rec_printf("{\"name\":"); __blink_test_print_json_str(tests[i].name);
                 __blink_test_rec_printf(",\"status\":\"skipped\"");
-                __blink_test_rec_printf(",\"duration_ms\":%g", 0.0);
+                __blink_test_rec_duration(0.0);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_xfail_json(&tests[i]);
                 __blink_test_rec_printf("}");
@@ -962,7 +977,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 if (__blink_test_skip_reason[0]) {
                     __blink_test_rec_printf(",\"reason\":"); __blink_test_print_json_str(__blink_test_skip_reason);
                 }
-                __blink_test_rec_printf(",\"duration_ms\":%g", dur_ms);
+                __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
                 __blink_test_print_case_records_json();
@@ -990,7 +1005,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                     __blink_test_rec_printf(",\"case\":"); __blink_test_print_json_str(__blink_test_case_label);
                 }
                 __blink_test_rec_printf(",\"message\":"); __blink_test_print_json_str(__blink_test_fail_msg);
-                __blink_test_rec_printf(",\"duration_ms\":%g", dur_ms);
+                __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
                 __blink_test_print_case_records_json();
@@ -1044,7 +1059,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                     __blink_test_print_json_str(__blink_test_fail_file);
                     __blink_test_rec_printf(",\"line\":%d,\"col\":%d}", __blink_test_fail_line, __blink_test_fail_col);
                 }
-                __blink_test_rec_printf(",\"duration_ms\":%g", dur_ms);
+                __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
                 __blink_test_print_case_records_json();
@@ -1092,7 +1107,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_reset();
                 __blink_test_rec_printf("{\"name\":"); __blink_test_print_json_str(tests[i].name);
                 __blink_test_rec_printf(",\"status\":\"passed\"");
-                __blink_test_rec_printf(",\"duration_ms\":%g", dur_ms);
+                __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
                 __blink_test_print_case_records_json();
@@ -1114,8 +1129,8 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
     }
 
     if (json_output) {
-        printf("],\"summary\":{\"total\":%d,\"passed\":%d,\"failed\":%d,\"panicked\":%d,\"skipped\":%d,\"duration_ms\":%g}}\n",
-               total, pass, fail, panicked, skip, total_ms);
+        printf("],\"summary\":{\"total\":%d,\"passed\":%d,\"failed\":%d,\"panicked\":%d,\"skipped\":%d,\"duration_ms\":%s}}\n",
+               total, pass, fail, panicked, skip, __blink_test_ms(total_ms).s);
     } else if (human) {
         printf("\n%d passed, %d failed", pass, fail);
         if (panicked > 0) printf(", %d panicked", panicked);
@@ -1123,8 +1138,8 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         printf(" (of %d)\n", total);
     }
     __blink_test_rec_reset();
-    __blink_test_rec_printf("{\"summary\":{\"total\":%d,\"passed\":%d,\"failed\":%d,\"panicked\":%d,\"skipped\":%d,\"duration_ms\":%g}}",
-                            total, pass, fail, panicked, skip, total_ms);
+    __blink_test_rec_printf("{\"summary\":{\"total\":%d,\"passed\":%d,\"failed\":%d,\"panicked\":%d,\"skipped\":%d,\"duration_ms\":%s}}",
+                            total, pass, fail, panicked, skip, __blink_test_ms(total_ms).s);
     __blink_test_report_record("end");
     /* Dev knob: a signal after the end line, so a test can prove that blink test calls a
      * binary that ends by a signal aborted even when its report is whole. */

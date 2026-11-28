@@ -2870,12 +2870,229 @@ BLINK_RT_FN void blink_sb_write_int(blink_sb* sb, int64_t val) {
 }
 #endif
 
+/* Float Text Form (sections/03_types.md §3.6): the shortest digits that read back to the
+ * same binary64, nearest to the exact value, ties to the even digit. The digits come from
+ * the free-format method of Steele & White as Burger & Dybvig give it, on exact big
+ * integers, so the text needs no table, no printf and no locale. Every place that writes a
+ * Float as text calls blink_float_text or blink_float_to_str, so no two places disagree. */
+/* Writes the text form of v to buf (32 bytes or more, no NUL) and returns its length. */
+BLINK_RT_FN int64_t blink_float_text(char* buf, double v);
+BLINK_RT_FN const char* blink_float_to_str(double v);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+#define BLINK_FT_LIMBS 48
+
+typedef struct { uint32_t w[BLINK_FT_LIMBS]; int n; } blink_ft_big;
+
+static void blink_ft_set(blink_ft_big* a, uint64_t v) {
+    a->n = 0;
+    while (v) { a->w[a->n++] = (uint32_t)v; v >>= 32; }
+}
+
+static void blink_ft_mul_small(blink_ft_big* a, uint32_t m) {
+    uint64_t carry = 0;
+    for (int i = 0; i < a->n; i++) {
+        uint64_t t = (uint64_t)a->w[i] * m + carry;
+        a->w[i] = (uint32_t)t;
+        carry = t >> 32;
+    }
+    if (carry) a->w[a->n++] = (uint32_t)carry;
+}
+
+static void blink_ft_shl(blink_ft_big* a, int bits) {
+    if (a->n == 0) return;
+    int words = bits / 32, rem = bits % 32;
+    int n = a->n + words + 1;
+    for (int i = n - 1; i >= 0; i--) {
+        int src = i - words;
+        uint64_t hi = (src >= 0 && src < a->n) ? a->w[src] : 0;
+        uint64_t lo = (src - 1 >= 0 && src - 1 < a->n) ? a->w[src - 1] : 0;
+        a->w[i] = rem ? (uint32_t)((hi << rem) | (lo >> (32 - rem))) : (uint32_t)hi;
+    }
+    a->n = n;
+    while (a->n > 0 && a->w[a->n - 1] == 0) a->n--;
+}
+
+static int blink_ft_cmp(const blink_ft_big* a, const blink_ft_big* b) {
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    for (int i = a->n - 1; i >= 0; i--) {
+        if (a->w[i] != b->w[i]) return a->w[i] < b->w[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+/* a + b compared with c, without building a + b in a or b. */
+static int blink_ft_cmp_sum(const blink_ft_big* a, const blink_ft_big* b, const blink_ft_big* c) {
+    blink_ft_big s;
+    int n = a->n > b->n ? a->n : b->n;
+    uint64_t carry = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t t = carry + (i < a->n ? a->w[i] : 0) + (i < b->n ? b->w[i] : 0);
+        s.w[i] = (uint32_t)t;
+        carry = t >> 32;
+    }
+    s.n = n;
+    if (carry) s.w[s.n++] = (uint32_t)carry;
+    return blink_ft_cmp(&s, c);
+}
+
+/* a -= b, with a >= b. */
+static void blink_ft_sub(blink_ft_big* a, const blink_ft_big* b) {
+    int64_t borrow = 0;
+    for (int i = 0; i < a->n; i++) {
+        int64_t t = (int64_t)a->w[i] - (i < b->n ? b->w[i] : 0) - borrow;
+        borrow = t < 0;
+        a->w[i] = (uint32_t)(t + (borrow ? ((int64_t)1 << 32) : 0));
+    }
+    while (a->n > 0 && a->w[a->n - 1] == 0) a->n--;
+}
+
+static void blink_ft_mul_pow10(blink_ft_big* a, int p) {
+    while (p >= 9) { blink_ft_mul_small(a, 1000000000u); p -= 9; }
+    static const uint32_t small[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
+    if (p > 0) blink_ft_mul_small(a, small[p]);
+}
+
+/* Writes the digits of the finite, non-zero |v| to digits (no NUL) and returns their count.
+ * *exp10 gets k of d1.d2...dn x 10^k. */
+static int blink_ft_shortest(double v, char* digits, int* exp10) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    uint64_t frac = bits & 0xFFFFFFFFFFFFFull;
+    int bexp = (int)((bits >> 52) & 0x7FF);
+    uint64_t f;
+    int e;
+    if (bexp == 0) { f = frac; e = -1074; } else { f = frac | (1ull << 52); e = bexp - 1075; }
+    /* Round-to-nearest-even reads an endpoint of the interval back to v only when f is even. */
+    int inclusive = (f & 1) == 0;
+    /* At a power of two above the smallest normal, the gap below v is half the gap above. */
+    int lower_closer = (frac == 0 && bexp > 1);
+
+    blink_ft_big r, s, mp, mm;
+    blink_ft_set(&r, f);
+    blink_ft_set(&s, 1);
+    blink_ft_set(&mp, 1);
+    blink_ft_set(&mm, 1);
+    if (e >= 0) {
+        blink_ft_shl(&r, e + (lower_closer ? 2 : 1));
+        blink_ft_shl(&s, lower_closer ? 2 : 1);
+        blink_ft_shl(&mp, e + (lower_closer ? 1 : 0));
+        blink_ft_shl(&mm, e);
+    } else {
+        blink_ft_shl(&r, lower_closer ? 2 : 1);
+        blink_ft_shl(&s, -e + (lower_closer ? 2 : 1));
+        if (lower_closer) blink_ft_shl(&mp, 1);
+    }
+
+    /* An estimate of k from the bit length, at most one low; the loops below settle it. */
+    int bitlen = 64 - __builtin_clzll(f);
+    int k = (int)((double)(e + bitlen - 1) * 0.30102999566398114);
+    if (k >= 0) {
+        blink_ft_mul_pow10(&s, k);
+    } else {
+        blink_ft_mul_pow10(&r, -k);
+        blink_ft_mul_pow10(&mp, -k);
+        blink_ft_mul_pow10(&mm, -k);
+    }
+    for (;;) {
+        int c = blink_ft_cmp_sum(&r, &mp, &s);
+        if (inclusive ? c >= 0 : c > 0) { blink_ft_mul_small(&s, 10); k++; } else break;
+    }
+    for (;;) {
+        blink_ft_big r10 = r, mp10 = mp;
+        blink_ft_mul_small(&r10, 10);
+        blink_ft_mul_small(&mp10, 10);
+        int c = blink_ft_cmp_sum(&r10, &mp10, &s);
+        if (inclusive ? c < 0 : c <= 0) {
+            r = r10; mp = mp10; blink_ft_mul_small(&mm, 10); k--;
+        } else break;
+    }
+    /* Now v < 10^k (or v <= 10^k at an inclusive endpoint) and each digit is below 10. */
+    int n = 0;
+    for (;;) {
+        blink_ft_mul_small(&r, 10);
+        blink_ft_mul_small(&mp, 10);
+        blink_ft_mul_small(&mm, 10);
+        int d = 0;
+        while (blink_ft_cmp(&r, &s) >= 0) { blink_ft_sub(&r, &s); d++; }
+        int c1 = blink_ft_cmp(&r, &mm);
+        int c2 = blink_ft_cmp_sum(&r, &mp, &s);
+        int low = inclusive ? c1 <= 0 : c1 < 0;
+        int high = inclusive ? c2 >= 0 : c2 > 0;
+        if (!low && !high) { digits[n++] = (char)('0' + d); continue; }
+        if (low && high) {
+            int c = blink_ft_cmp_sum(&r, &r, &s);
+            if (c > 0 || (c == 0 && (d & 1))) d++;
+        } else if (high) {
+            d++;
+        }
+        digits[n++] = (char)('0' + d);
+        break;
+    }
+    *exp10 = k - 1;
+    return n;
+}
+
+BLINK_RT_FN int64_t blink_float_text(char* buf, double v) {
+    if (v != v) { memcpy(buf, "NaN", 3); return 3; }
+    int len = 0;
+    if (v < 0) { buf[len++] = '-'; v = -v; }
+    if (v == 0) { memcpy(buf, "0.0", 3); return 3; }
+    if (v > 1.7976931348623157e308) { memcpy(buf + len, "inf", 3); return len + 3; }
+    char digits[20];
+    int k;
+    int n = blink_ft_shortest(v, digits, &k);
+    if (k >= -4 && k < 16) {
+        if (k < 0) {
+            buf[len++] = '0';
+            buf[len++] = '.';
+            for (int i = -1; i > k; i--) buf[len++] = '0';
+            memcpy(buf + len, digits, (size_t)n);
+            len += n;
+        } else {
+            for (int i = 0; i <= k; i++) buf[len++] = i < n ? digits[i] : '0';
+            buf[len++] = '.';
+            if (n > k + 1) {
+                memcpy(buf + len, digits + k + 1, (size_t)(n - k - 1));
+                len += n - k - 1;
+            } else {
+                buf[len++] = '0';
+            }
+        }
+        return len;
+    }
+    buf[len++] = digits[0];
+    buf[len++] = '.';
+    if (n > 1) {
+        memcpy(buf + len, digits + 1, (size_t)(n - 1));
+        len += n - 1;
+    } else {
+        buf[len++] = '0';
+    }
+    buf[len++] = 'e';
+    int x = k;
+    if (x < 0) { buf[len++] = '-'; x = -x; }
+    char rev[4];
+    int m = 0;
+    do { rev[m++] = (char)('0' + x % 10); x /= 10; } while (x);
+    while (m) buf[len++] = rev[--m];
+    return len;
+}
+
+BLINK_RT_FN const char* blink_float_to_str(double v) {
+    char buf[32];
+    int64_t len = blink_float_text(buf, v);
+    char* s = blink_str_alloc(len);
+    memcpy(s, buf, (size_t)len);
+    blink_str_set_cps(s, len);
+    return s;
+}
+#endif
+
 BLINK_RT_FN void blink_sb_write_float(blink_sb* sb, double val);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_sb_write_float(blink_sb* sb, double val) {
-    char buf[64];
-    int len = snprintf(buf, sizeof(buf), "%g", val);
-    blink_sb_write_n(sb, buf, (int64_t)len);
+    char buf[32];
+    blink_sb_write_n(sb, buf, blink_float_text(buf, val));
 }
 #endif
 

@@ -998,6 +998,17 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 
 `Float` has a total order: `==`, `<` and sort treat `NaN` as equal to itself and above all numbers, and `-0.0` as equal to `0.0`. Use `ieee_eq` for IEEE comparison. No `Float` equality tells `-0.0` from `0.0`; to test the sign, use `x.is_sign_negative()`. A comparison with a written `-0.0` operand (`x == -0.0`, `x < -0.0`, `x.ieee_eq(-0.0)`, `assert_eq(x, -0.0)`) gives the same result for `0.0` and warns `NegativeZeroComparison` (W0706). To test for negative zero, use `x == 0.0 && x.is_sign_negative()`. Equal bits imply `==`, but `==` does not imply equal bits. `to_bits`, `from_bits` and `is_sign_negative` need no import. `Float.INF` is positive infinity (`-Float.INF` is negative infinity) and `Float.NAN` is a NaN with no fixed sign or payload; both need no import. `x == Float.NAN` is `true` for every NaN, so test for NaN with `x.is_nan()`, and for a finite value with `x.is_finite()`.
 
+A `Float` shows as the shortest decimal that reads back to the same value (§3.6 *Float Text Form*). `display()`, `debug()`, `to_string()`, a `"{x}"` hole, `sb.write(x)`, derived `Debug`, and assert messages all write this one text. A finite value always has a `.`, so it never reads as an `Int`. The plain form holds from `0.0001` to below `1.0e16`; outside it the text is `d.ddde<k>`. `-0.0` shows as `0.0`, every NaN as `NaN`, and the infinities as `inf` and `-inf`.
+
+```blink
+0.1.display()          // "0.1"
+(0.1 + 0.2).display()  // "0.30000000000000004"
+3.0.display()          // "3.0"
+0.00001.display()      // "1.0e-5"
+10000000000000000.0.display()  // "1.0e16"
+[1.0, 2.5].debug()     // "[1.0, 2.5]"
+```
+
 ## Option[T] Methods
 
 | Method | Returns | Purpose |
