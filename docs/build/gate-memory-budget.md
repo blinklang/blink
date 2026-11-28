@@ -51,6 +51,11 @@ multi-byte character in a C unit crosses byte 4096. It is not a memory problem.
 
 `pids.peak` counts threads as well as processes.
 
+On 2026-11-28 (commit 57afef8d), `task ci` at `CORPUS_JOBS=12` passed in 486 s, with a peak
+of 5.74 GiB `memory.current` in the slice. Its corpus ran 3188 rows in 442 s on 5097 s of CPU.
+The same ci at `CORPUS_JOBS=6` took about 735 s. Thus the gate keeps the default of
+`scripts/default_jobs.sh` (12 in the slice), and a gate command does not set `CORPUS_JOBS`.
+
 The largest single process in a corpus run was `cc1` at about 500 MB RSS. Next were a
 `blink daemon` test (400 MB) and `blink build src/cli.bl` (300 MB).
 
