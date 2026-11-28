@@ -2431,7 +2431,7 @@ pub fn write_bytes(fd: Int, data: Bytes) -> Result[Int, Errno] ! IO.Print, IO.Lo
     // the closure inherits the region of the @trusted body
     let rc = data.with_ptr(fn(p) -> I64 { c_write(fd.to_i32(), p, data.len().to_u64()) })
     if rc < 0 {
-        return Err(Errno { code: c_errno() })
+        return Err(Errno(-rc))   // c_write returns the count or -errno
     }
     Ok(rc)
 }

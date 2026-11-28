@@ -443,17 +443,16 @@ BLINK_RT_FN void blink_unix_close_fd(int64_t fd) {
 }
 #endif
 
-/* One line without its "\n" or "\r\n". The status of the last call on this thread is
-   0 for a line, -1 for end of stream with no bytes left, or the errno. Bytes are peeked
+/* One line without its "\n" or "\r\n", pushed onto `out`. Returns 0 for a line, -1 for
+   end of stream with no bytes left, or the errno; `out` gets the line only on 0, so no
+   thread state links this call to a later read of its status. Bytes are peeked
    and only those up to the newline consumed, so what follows the line stays for the next
    call. A last line with no newline is a line; the call after it gives end of stream.
    Out of memory stops the process, as it does for io.read_line: an Err would have to drop
    the bytes already taken from the socket. */
-BLINK_RT_FN const char* blink_unix_read_line(int64_t fd);
-BLINK_RT_FN int64_t blink_unix_read_line_status(void);
+BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static __thread int64_t blink_unix_read_line_last;
-BLINK_RT_FN const char* blink_unix_read_line(int64_t fd) {
+BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out) {
     size_t cap = 8192;
     size_t len = 0;
     char* buf = (char*)malloc(cap);
@@ -491,13 +490,9 @@ BLINK_RT_FN const char* blink_unix_read_line(int64_t fd) {
         len--;
         if (len > 0 && buf[len - 1] == '\r') len--;
     }
-    blink_unix_read_line_last = status;
-    const char* s = blink_str_from_bytes_gc(buf, (int64_t)len);
+    if (status == 0) blink_list_push(out, (void*)blink_str_from_bytes_gc(buf, (int64_t)len));
     free(buf);
-    return s;
-}
-BLINK_RT_FN int64_t blink_unix_read_line_status(void) {
-    return blink_unix_read_line_last;
+    return status;
 }
 #endif
 
