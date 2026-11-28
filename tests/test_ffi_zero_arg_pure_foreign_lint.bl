@@ -1,0 +1,90 @@
+// An `@ffi` decl with no params, a non-Void return type and the row `! ()` claims to return
+// a constant. A function that reads hidden C state has this shape, so it gets the warning
+// ZeroArgPureForeign (W0817, §9.1). `@allow` suppresses it and `[lints]` sets its level, as
+// for other lints. `@trusted` does not suppress it, because every `@ffi` decl carries one.
+
+import std.fs
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, lint_set_override, ZERO_ARG_PURE_FOREIGN, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+
+fn lint_probe(path: Str, src: Str, level: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        // compile_to_program resets the [lints] levels, so the level goes in after it.
+        if level != "" { lint_set_override("ZeroArgPureForeign", level) }
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// The W0817 rows reported in the probe file, one per line: severity, code, name,
+// line:col-end_col, message and help, and a `fix` mark when the row carries a fix.
+fn w0817_in(path: Str) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.code == ZERO_ARG_PURE_FOREIGN && d.file == path {
+            let fix = if d.fix_action != "" { " fix" } else { "" }
+            out = out.concat("{d.severity} {d.code} {d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | help: {d.help}{fix}\n")
+        }
+    }
+    out
+}
+
+let STAT_SIZE = "@ffi(\"shim\", \"shim_fs_stat_size\")\n@trusted(audit: \"SHIM-STAT-SIZE\")\nfn c_fs_stat_size() -> Int ! ()\n"
+let HELP = "add `State` to the row, or have the producer return the value\nif the value is a real constant, write `@allow(ZeroArgPureForeign)` on the decl"
+
+test "a zero-arg @ffi decl with a return value and the row `! ()` is ZeroArgPureForeign" {
+    let path = "/tmp/zz_zapf_warns.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "")
+    let got = w0817_in(path)
+    let want = "warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 3:1-32: foreign function `c_fs_stat_size` has no params and the row `! ()` | help: {HELP}\n"
+    assert(got == want, "want:\n{want}got:\n{got}")
+}
+
+test "@allow(ZeroArgPureForeign) on the decl suppresses the warning" {
+    let path = "/tmp/zz_zapf_allow.bl"
+    // The unmarked decl at line 7 shows the lint ran on this file.
+    let src = "@allow(ZeroArgPureForeign)\n@ffi(\"c\", \"getpagesize\")\n@trusted(audit: \"LIBC-GETPAGESIZE\")\nfn c_pagesize() -> Int ! ()\n".concat(STAT_SIZE).concat("fn main() \{ }\n")
+    lint_probe(path, src, "")
+    let got = w0817_in(path)
+    assert(got.starts_with("warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 7:1") && got.split("ZeroArgPureForeign ").len() == 2,
+        "a real constant with @allow gets no warning, got: {got}")
+}
+
+test "an @allow of another lint does not suppress the warning" {
+    let path = "/tmp/zz_zapf_other_allow.bl"
+    lint_probe(path, "@allow(UnusedVariable)\n".concat(STAT_SIZE).concat("fn main() \{ }\n"), "")
+    let got = w0817_in(path)
+    assert(got.contains("ZeroArgPureForeign 4:1"), "only its own name suppresses it, got: {got}")
+}
+
+test "a Void return, a param or a non-empty row gives no warning" {
+    let path = "/tmp/zz_zapf_other_shapes.bl"
+    let src = "@ffi(\"GC_gcollect\")\n@trusted(audit: \"GC-COLLECT\")\nfn c_collect() ! ()\n@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn c_strlen(s: Ptr[U8]) -> Int ! ()\n@ffi(\"shim\", \"shim_fs_stat_kind\")\n@trusted(audit: \"SHIM-STAT-KIND\")\nfn c_fs_stat_kind() -> Int ! State\n".concat(STAT_SIZE).concat("fn main() \{ }\n")
+    lint_probe(path, src, "")
+    let got = w0817_in(path)
+    // Only the control decl at line 12 warns.
+    assert(got.starts_with("warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 12:1") && got.split("ZeroArgPureForeign ").len() == 2,
+        "only the zero-arg, non-Void, `! ()` shape warns, got: {got}")
+}
+
+test "the [lints] level `error` makes the warning an error" {
+    let path = "/tmp/zz_zapf_level_error.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "error")
+    let got = w0817_in(path)
+    assert(got.starts_with("error {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 3:1"), "the level applies, got: {got}")
+}
+
+test "the [lints] level `off` removes the warning" {
+    let path = "/tmp/zz_zapf_level_off.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "off")
+    let got = w0817_in(path)
+    assert(got == "", "the level applies, got: {got}")
+}
