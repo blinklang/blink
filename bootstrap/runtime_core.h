@@ -3942,35 +3942,14 @@ BLINK_RT_FN int64_t blink_str_cp_index_of(const char* s, const char* needle) {
 
 /* ── File I/O ───────────────────────────────────────────────────────── */
 
-/* ── Filesystem error side-channel ──────────────────────────────────────
-   The raw fs syscalls record errno here (0 on success) instead of exiting,
-   so a Blink Result[T, FsError] wrapper can turn a failure into Err. */
-#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
-  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
-    __thread int64_t blink_fs_errno = 0;
-  #else
-    extern __thread int64_t blink_fs_errno;
-  #endif
-#else
-BLINK_UNUSED static __thread int64_t blink_fs_errno = 0;
-#endif
-
-BLINK_RT_FN int64_t blink_fs_errno_get(void);
+/* The raw fs calls std.fs_ops binds. Each returns errno (0 on success) and hands a value
+   back through an `out` the caller owns, so a Blink Result[T, FsError] wrapper can turn a
+   failure into Err with no C state left between calls. */
+BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_fs_errno_get(void) {
-    return blink_fs_errno;
-}
-#endif
-
-BLINK_RT_FN const char* blink_read_file(const char* path);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_read_file(const char* path) {
+BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out) {
     FILE* f = fopen(path, "rb");
-    if (!f) {
-        blink_fs_errno = (int64_t)errno;
-        return BLINK_STR_EMPTY;
-    }
-    blink_fs_errno = 0;
+    if (!f) return (int64_t)errno;
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -3982,31 +3961,25 @@ BLINK_RT_FN const char* blink_read_file(const char* path) {
     const char* nul = got > 0 ? (const char*)memchr(buf, 0, got) : NULL;
     blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : (int64_t)got);
     blink_str_count_and_set_cps(buf);
-    return buf;
+    blink_list_push(out, (void*)buf);
+    return 0;
 }
 #endif
 
-BLINK_RT_FN void blink_write_file(const char* path, const char* content);
+BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_write_file(const char* path, const char* content) {
+BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content) {
     FILE* f = fopen(path, "wb");
-    if (!f) {
-        blink_fs_errno = (int64_t)errno;
-        return;
-    }
+    if (!f) return (int64_t)errno;
     size_t len = strlen(content);
     size_t wrote = fwrite(content, 1, len, f);
     if (wrote != len) {
         int e = errno;
         fclose(f);
-        blink_fs_errno = (int64_t)(e != 0 ? e : EIO);
-        return;
+        return (int64_t)(e != 0 ? e : EIO);
     }
-    if (fclose(f) != 0) {
-        blink_fs_errno = (int64_t)errno;
-        return;
-    }
-    blink_fs_errno = 0;
+    if (fclose(f) != 0) return (int64_t)errno;
+    return 0;
 }
 #endif
 
@@ -4034,24 +4007,19 @@ BLINK_RT_FN blink_list* blink_env_args(void) {
 }
 #endif
 
-BLINK_RT_FN blink_list* blink_list_dir(const char* path);
+BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_list* blink_list_dir(const char* path) {
-    blink_list* result = blink_list_new();
+BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out) {
     DIR* d = opendir(path);
-    if (!d) {
-        blink_fs_errno = (int64_t)errno;
-        return result;
-    }
-    blink_fs_errno = 0;
+    if (!d) return (int64_t)errno;
     struct dirent* entry;
     while ((entry = readdir(d)) != NULL) {
         if (entry->d_name[0] == '.' && (entry->d_name[1] == '\0' ||
             (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) continue;
-        blink_list_push(result, (void*)blink_str_from_cstr_gc(entry->d_name));
+        blink_list_push(out, (void*)blink_str_from_cstr_gc(entry->d_name));
     }
     closedir(d);
-    return result;
+    return 0;
 }
 #endif
 
@@ -4708,15 +4676,16 @@ BLINK_RT_FN blink_fs_vtable* blink_fs_vtable_promote(blink_promote_ctx* ctx, bli
 BLINK_RT_FN const char* blink_fs_default_read(void* __self, const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN const char* blink_fs_default_read(void* __self, const char* path) {
-    return blink_read_file(path);
+    blink_list* out = blink_list_new();
+    if (blink_read_file(path, out) != 0) return BLINK_STR_EMPTY;
+    return (const char*)blink_list_get(out, 0);
 }
 #endif
 
 BLINK_RT_FN int blink_fs_default_write(void* __self, const char* path, const char* content);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_fs_default_write(void* __self, const char* path, const char* content) {
-    blink_write_file(path, content);
-    return 0;
+    return blink_write_file(path, content) == 0 ? 0 : -1;
 }
 #endif
 
@@ -4727,14 +4696,10 @@ BLINK_RT_FN int blink_fs_default_delete(void* __self, const char* path) {
 }
 #endif
 
-BLINK_RT_FN void blink_fs_remove(const char* path);
+BLINK_RT_FN int64_t blink_fs_remove(const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_fs_remove(const char* path) {
-    if (unlink(path) != 0) {
-        blink_fs_errno = (int64_t)errno;
-    } else {
-        blink_fs_errno = 0;
-    }
+BLINK_RT_FN int64_t blink_fs_remove(const char* path) {
+    return unlink(path) != 0 ? (int64_t)errno : 0;
 }
 #endif
 
@@ -4796,7 +4761,7 @@ BLINK_RT_FN int blink_net_default_listen(void* __self, const char* addr, int por
 #endif
 
 /* A Str slot never holds NULL: reading its length panics. The empty Str is the
-   no-result value, as in blink_read_file. */
+   no-result value, as in blink_fs_default_read. */
 BLINK_RT_FN const char* blink_net_default_dns(void* __self, const char* hostname);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN const char* blink_net_default_dns(void* __self, const char* hostname) {

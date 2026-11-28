@@ -39,13 +39,49 @@ BLINK_RT_FN const char* blink_strerror(int64_t code) {
 
 // Portable errno read. glibc spells the thread-local accessor __errno_location()
 // and macOS spells it __error(), so no single @ffi symbol names it on both.
-// std.libc binds this instead; read it right after the failing call.
+// The compiler binds this where it reads errno; read it right after the failing call.
 #include <errno.h>
 
 BLINK_RT_FN int64_t blink_errno_get(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_errno_get(void) {
     return (int64_t)errno;
+}
+#endif
+
+// The fd and entropy calls std.libc binds. Each returns its count (0 for getentropy) or
+// -errno, so the code comes back in the call's own result and no later read of errno, a
+// value that any libc call in between may change, is needed.
+#include <unistd.h>
+#include <sys/socket.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
+
+BLINK_RT_FN int64_t blink_read(int32_t fd, void* buf, uint64_t count);
+BLINK_RT_FN int64_t blink_write(int32_t fd, const void* buf, uint64_t count);
+BLINK_RT_FN int64_t blink_recv(int32_t fd, void* buf, uint64_t len, int32_t flags);
+BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_t flags);
+BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int64_t blink_read(int32_t fd, void* buf, uint64_t count) {
+    ssize_t n = read(fd, buf, (size_t)count);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+BLINK_RT_FN int64_t blink_write(int32_t fd, const void* buf, uint64_t count) {
+    ssize_t n = write(fd, buf, (size_t)count);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+BLINK_RT_FN int64_t blink_recv(int32_t fd, void* buf, uint64_t len, int32_t flags) {
+    ssize_t n = recv(fd, buf, (size_t)len, flags);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_t flags) {
+    ssize_t n = send(fd, buf, (size_t)len, flags);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen) {
+    return getentropy(buf, (size_t)buflen) == 0 ? 0 : -(int32_t)errno;
 }
 #endif
 

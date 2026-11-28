@@ -1,0 +1,122 @@
+// A foreign call that fails hands back its errno in its own return value, as -errno or as an
+// Int code. A separate zero-arg reader of the last errno reads C state that no row shows, so
+// it looks like a constant (§9.1 *Hidden C State — Which Row*).
+
+import std.libc
+import std.fs.{FsErrorExt}
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import parser.{node_count, node_kind, node_name, node_params, node_is_mut, node_args, node_return_type, get_annotation, positional_str_arg, sublist_get, sublist_length, Parse}
+import ast.{NodeKind}
+import diagnostics.{diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+
+fn load_std() ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "/tmp/zz_foreign_errno_in_result_std.bl"
+        fs.write(path, "import std.libc\nfn main() \{ let _ = fs.read(\"/\") }\n").unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each fn decl named `name`, as "<C symbol>(<params>) -> <ret>", a param with a `mut ` mark.
+fn decls(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut idx = 0
+    let n = node_count()
+    while idx < n {
+        if node_kind(idx) == NodeKind.FnDef && node_name(idx) == name {
+            let mut names: List[Str] = []
+            let ps = node_params(idx)
+            let count = if ps == -1 { 0 } else { sublist_length(ps) }
+            for i in 0..count {
+                let p = sublist_get(ps, i)
+                names.push(if node_is_mut(p) != 0 { "mut {node_name(p)}" } else { node_name(p) })
+            }
+            let ann = if get_annotation(idx, "runtime") != -1 { get_annotation(idx, "runtime") } else { get_annotation(idx, "ffi") }
+            let sym = if ann == -1 { "" } else { positional_str_arg(node_args(ann), 0) }
+            out.push("{sym}({names.join(", ")}) -> {node_return_type(idx)}")
+        }
+        idx = idx + 1
+    }
+    out
+}
+
+test "the libc fd and entropy calls bind shims that return -errno" {
+    load_std()
+    assert_eq(decls("c_read").join(" "), "blink_read(fd, buf, count) -> I64")
+    assert_eq(decls("c_write").join(" "), "blink_write(fd, buf, count) -> I64")
+    assert_eq(decls("c_recv").join(" "), "blink_recv(fd, buf, len, flags) -> I64")
+    assert_eq(decls("c_send").join(" "), "blink_send(fd, buf, len, flags) -> I64")
+    assert_eq(decls("c_getentropy").join(" "), "blink_getentropy(buf, buflen) -> I32")
+}
+
+test "no zero-arg reader of the last errno is left in std" {
+    load_std()
+    // The std module is loaded, so an empty c_errno list is not a failed load.
+    assert_eq(decls("c_read").len(), 1)
+    assert_eq(decls("c_errno").len(), 0)
+}
+
+test "the fs raw ops return the errno and fill a mut out" {
+    load_std()
+    assert_eq(decls("c_read_file").join(" "), "blink_read_file(path, mut out) -> Int")
+    assert_eq(decls("c_list_dir").join(" "), "blink_list_dir(path, mut out) -> Int")
+    assert_eq(decls("c_write_file").join(" "), "blink_write_file(path, content) -> Int")
+    assert_eq(decls("c_fs_remove").join(" "), "blink_fs_remove(path) -> Int")
+}
+
+test "a read of a closed fd is Err with EBADF" {
+    match libc.read_bytes(-1, 4) {
+        Ok(_) => assert(false, "fd -1 has no bytes")
+        Err(Errno(c)) => assert_eq(c, libc.ERR_BADF)
+    }
+    match libc.write_bytes(-1, Bytes.from_str("x")) {
+        Ok(_) => assert(false, "fd -1 takes no bytes")
+        Err(Errno(c)) => assert_eq(c, libc.ERR_BADF)
+    }
+    match libc.recv_bytes(-1, 4) {
+        Ok(_) => assert(false, "fd -1 is no socket")
+        Err(Errno(c)) => assert_eq(c, libc.ERR_BADF)
+    }
+    match libc.send_bytes(-1, Bytes.from_str("x")) {
+        Ok(_) => assert(false, "fd -1 is no socket")
+        Err(Errno(c)) => assert_eq(c, libc.ERR_BADF)
+    }
+}
+
+test "getentropy fills the buffer, and a request over 256 bytes is Err" {
+    assert_eq(libc.getentropy_bytes(16).unwrap().len(), 16)
+    match libc.getentropy_bytes(257) {
+        Ok(_) => assert(false, "getentropy caps one call at 256 bytes")
+        Err(Errno(c)) => assert(c > 0, "the code is a positive errno")
+    }
+}
+
+test "each fs op on a missing path is a not_found Err" {
+    let dir = "/tmp/zz_foreign_errno_missing"
+    assert(fs.read("{dir}/a").unwrap_err().not_found(), "read")
+    assert(fs.list_dir(dir).unwrap_err().not_found(), "list_dir")
+    assert(fs.delete("{dir}/a").unwrap_err().not_found(), "delete")
+    assert(fs.write("{dir}/a", "x").unwrap_err().not_found(), "write")
+}
+
+test "fs.read and fs.list_dir hand back the value the raw op put in out" {
+    let dir = "/tmp/zz_foreign_errno_dir"
+    let file = "{dir}/one"
+    let _ = fs.delete(file)
+    let _ = process.run("rmdir", [dir])
+    let _ = process.run("mkdir", ["-p", dir])
+    fs.write(file, "abc").unwrap()
+    let text = fs.read(file).unwrap()
+    let names = fs.list_dir(dir).unwrap()
+    let _ = fs.delete(file)
+    let _ = process.run("rmdir", [dir])
+    assert_eq(text, "abc")
+    assert_eq(names.join(","), "one")
+}

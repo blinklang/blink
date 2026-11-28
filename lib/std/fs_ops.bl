@@ -1,10 +1,9 @@
 // The Result[T, FsError] surface for filesystem operations. Each wrapper calls a
-// raw fs op — which records errno via fs.errno() (0 = success) instead of
-// exiting — and turns a nonzero errno into Err(FsError{op, path, code}), the same
-// way http_do_request turns a raw socket failure into Err(NetError). The public
-// fs.read/write/list_dir/stat/delete surface redirects codegen here; the wrappers call
-// the runtime through the private @ffi bindings below, so the redirect does not recurse
-// back through the signed methods.
+// raw fs op, which returns errno (0 = success) instead of exiting, and turns a nonzero
+// errno into Err(FsError{op, path, code}), the same way http_do_request turns a raw
+// socket failure into Err(NetError). The public fs.read/write/list_dir/stat/delete
+// surface redirects codegen here; the wrappers call the runtime through the private
+// @ffi bindings below, so the redirect does not recurse back through the signed methods.
 // The wrappers are private: a user call of one would skip every Handler[FS] (§4.7.1).
 // The compiler reaches them as the default slots of the FS vtable.
 import std.fs_error.{FsError, FsOp}
@@ -27,40 +26,39 @@ pub type FileInfo {
 
 // stat(2) through the blink_fs_stat shim (bootstrap/runtime_core.h). The shim appends the
 // fields to `out`, which the caller owns, so no C state links one stat to a later read.
-@ffi("blink_fs_stat")
+@runtime("blink_fs_stat")
 @trusted(audit: "Calls stat(2) on a GC string path. On success appends kind (0 File, 1 Dir, 2 Other), st_size and st_mtim in nanoseconds to out as three little-endian int64 values; on failure leaves out unchanged. Returns errno; keeps no state.")
-fn c_fs_stat(path: Str, mut out: Bytes) -> Int ! FS.Read {}
+fn c_fs_stat(path: Str, mut out: Bytes) -> Int ! FS.Read
 
-// The raw reads and writes. Each records errno for fs.errno() (0 = success) and answers
-// an empty value on failure; the wrappers below turn that errno into an FsError.
+// The raw reads and writes. Each returns errno (0 = success) and hands a value back
+// through `out`, which the caller owns, so no C state links a call to a later read.
 @runtime("blink_read_file")
-@trusted(audit: "Reads a whole file into a fresh GC string through fopen/fread; a NUL byte ends the string. Sets the thread's fs errno; returns the empty string on failure.")
-fn c_read_file(path: Str) -> Str ! FS.Read
+@trusted(audit: "Reads a whole file into a fresh GC string through fopen/fread; a NUL byte ends the string. On success pushes the string onto out; on failure leaves out unchanged. Returns errno; keeps no state.")
+fn c_read_file(path: Str, mut out: List[Str]) -> Int ! FS.Read
 
 @runtime("blink_write_file")
-@trusted(audit: "Writes the bytes of a GC string to a file through fopen/fwrite/fclose, replacing what was there. Sets the thread's fs errno; keeps no pointer to the arguments.")
-fn c_write_file(path: Str, content: Str) ! FS.Write
+@trusted(audit: "Writes the bytes of a GC string to a file through fopen/fwrite/fclose, replacing what was there. Returns errno; keeps no pointer to the arguments.")
+fn c_write_file(path: Str, content: Str) -> Int ! FS.Write
 
 @runtime("blink_list_dir")
-@trusted(audit: "Reads a directory with opendir/readdir into a fresh GC list of GC strings, without . and ... Sets the thread's fs errno; returns an empty list on failure.")
-fn c_list_dir(path: Str) -> List[Str] ! FS.Read
+@trusted(audit: "Reads a directory with opendir/readdir and pushes a fresh GC string per entry onto out, without . and ... Returns errno; keeps no state.")
+fn c_list_dir(path: Str, mut out: List[Str]) -> Int ! FS.Read
 
 @runtime("blink_fs_remove")
-@trusted(audit: "Removes one directory entry with unlink(2). Sets the thread's fs errno; keeps no pointer to the argument.")
-fn c_fs_remove(path: Str) ! FS.Delete
+@trusted(audit: "Removes one directory entry with unlink(2). Returns errno; keeps no pointer to the argument.")
+fn c_fs_remove(path: Str) -> Int ! FS.Delete
 
 fn fs_do_read(path: Str) -> Result[Str, FsError] ! FS.Read {
-    let content = c_read_file(path)
-    let code = fs.errno()
+    let mut out: List[Str] = []
+    let code = c_read_file(path, out)
     if code != 0 {
         return Err(FsError { op: FsOp.Read, path: path, code: Errno(code) })
     }
-    Ok(content)
+    Ok(out.get(0).unwrap())
 }
 
 fn fs_do_write(path: Str, content: Str) -> Result[Void, FsError] ! FS.Write {
-    c_write_file(path, content)
-    let code = fs.errno()
+    let code = c_write_file(path, content)
     if code != 0 {
         return Err(FsError { op: FsOp.Write, path: path, code: Errno(code) })
     }
@@ -68,8 +66,8 @@ fn fs_do_write(path: Str, content: Str) -> Result[Void, FsError] ! FS.Write {
 }
 
 fn fs_do_list_dir(path: Str) -> Result[List[Str], FsError] ! FS.Read {
-    let entries = c_list_dir(path)
-    let code = fs.errno()
+    let mut entries: List[Str] = []
+    let code = c_list_dir(path, entries)
     if code != 0 {
         return Err(FsError { op: FsOp.ListDir, path: path, code: Errno(code) })
     }
@@ -77,8 +75,7 @@ fn fs_do_list_dir(path: Str) -> Result[List[Str], FsError] ! FS.Read {
 }
 
 fn fs_do_delete(path: Str) -> Result[Void, FsError] ! FS.Delete {
-    c_fs_remove(path)
-    let code = fs.errno()
+    let code = c_fs_remove(path)
     if code != 0 {
         return Err(FsError { op: FsOp.Delete, path: path, code: Errno(code) })
     }
