@@ -1,0 +1,83 @@
+// fs.stat reads one stat(2) through a foreign producer. A producer that keeps its result in
+// C state for zero-arg readers to fetch later hides that state from every row, so the readers
+// look like constants (§9.1 *Hidden C State — Which Row*). The producer instead writes the
+// fields into a `mut out: Bytes` its caller owns, and no zero-arg reader is left.
+
+import std.fs.{FileKind, FsErrorExt}
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import parser.{node_count, node_kind, node_name, node_params, node_is_mut, sublist_get, sublist_length, Parse}
+import ast.{NodeKind}
+import diagnostics.{diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+
+fn load_std() ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "/tmp/zz_fs_stat_producer_std.bl"
+        fs.write(path, "fn main() \{ let _ = fs.stat(\"/\") }\n").unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each fn decl named `name`, as its params: the name of each, with a `mut ` mark.
+fn decl_params(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut idx = 0
+    let n = node_count()
+    while idx < n {
+        if node_kind(idx) == NodeKind.FnDef && node_name(idx) == name {
+            let mut names: List[Str] = []
+            let ps = node_params(idx)
+            let count = if ps == -1 { 0 } else { sublist_length(ps) }
+            for i in 0..count {
+                let p = sublist_get(ps, i)
+                names.push(if node_is_mut(p) != 0 { "mut {node_name(p)}" } else { node_name(p) })
+            }
+            out.push("({names.join(", ")})")
+        }
+        idx = idx + 1
+    }
+    out
+}
+
+test "the stat producer writes its fields into a mut out param" {
+    load_std()
+    assert_eq(decl_params("c_fs_stat").join(" "), "(path, mut out)")
+}
+
+test "no zero-arg reader of the last stat is left" {
+    load_std()
+    assert_eq(decl_params("c_fs_stat_kind").len(), 0)
+    assert_eq(decl_params("c_fs_stat_size").len(), 0)
+    assert_eq(decl_params("c_fs_stat_mtime_ns").len(), 0)
+}
+
+test "fs.stat decodes the kind, size and mtime of a file and of a dir" {
+    let dir = "/tmp/zz_fs_stat_producer_dir"
+    let file = "{dir}/five"
+    let _ = fs.delete(file)
+    let _ = process.run("rmdir", [dir])
+    let _ = process.run("mkdir", ["-p", dir])
+    fs.write(file, "12345").unwrap()
+    let a = fs.stat(file).unwrap()
+    let b = fs.stat(dir).unwrap()
+    let _ = fs.delete(file)
+    let _ = process.run("rmdir", [dir])
+    assert(a.kind == FileKind.File, "the file is a File")
+    assert_eq(a.size, 5)
+    assert(a.mtime.nanos > 0, "the file has an mtime")
+    assert(b.kind == FileKind.Dir, "the dir is a Dir")
+}
+
+test "a stat of a missing path is a not_found Err" {
+    let r = fs.stat("/tmp/zz_fs_stat_producer_missing/nothing")
+    match r {
+        Ok(_) => assert(false, "a missing path has no FileInfo")
+        Err(e) => assert(e.not_found(), "the error is not_found")
+    }
+}
