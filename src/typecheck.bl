@@ -45315,13 +45315,9 @@ fn tc_tm_check_closures_run(node: Int, inside: Set[Int], assigns: Map[Int, List[
                 tc_tm_report(node, "`msg` runs {shown}, which has a row", ["{shown} {why}"])
                 return
             }
-            let mut seen: Set[Str] = Set()
-            let mut todo: List[TmBody] = []
-            let mut reads: List[Str] = []
-            let mut writes: List[Str] = []
-            tc_tm_touch_closure(c, cb, 0, seen, todo)
-            tc_tm_touch_drain(seen, todo, reads, writes, assigns, kids)
-            let t = tc_tm_touch_result(reads, writes)
+            let w = tc_tm_walk_new(false)
+            tc_tm_touch_closure(c, cb, 0, w.seen, w.todo)
+            let t = tc_tm_walk_touch(w, assigns)
             if t.name != "" {
                 let how = if t.writes { "writes" } else { "reads" }
                 let ran = if named { "calls `{node_name(c)}`" } else { "runs {shown}" }
@@ -45439,10 +45435,9 @@ fn tc_tm_check_with_item(item: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Re
                 let w0 = writes.len()
                 // Each method walks from depth 0 on its own: a fn another method met at the
                 // depth cap had its callees cut there.
-                let mut seen: Set[Str] = Set()
-                let mut todo: List[TmBody] = []
-                tc_tm_touch_fn(m, mb, 0, seen, todo)
-                tc_tm_touch_drain(seen, todo, reads, writes, assigns, kids)
+                let w = TmWalk { seen: Set(), todo: [], reads: reads, writes: writes, kids: kids, all: false, sites: [], vias: [] }
+                tc_tm_touch_fn(m, mb, 0, w.seen, w.todo)
+                tc_tm_touch_drain(w, assigns)
                 if first_read == "" && reads.len() > r0 { first_read = node_name(m) }
                 if first_write == "" && writes.len() > w0 { first_write = node_name(m) }
             }
@@ -45714,14 +45709,44 @@ type TmTouch {
 // still stands for every impl names no body. A closure body counts only where it runs
 // (tc_tm_touch_closures), and a nested fn or a trace.log msg adds no State.
 fn tc_tm_touch(call: Int, assigns: Map[Int, List[Int]]) -> TmTouch ! TypeCheck.Resolve, Diag.Report {
-    let mut seen: Set[Str] = Set()
-    let mut todo: List[TmBody] = []
-    let mut reads: List[Str] = []
-    let mut writes: List[Str] = []
-    let mut kids: List[Int] = []
-    tc_tm_touch_call(call, tc_no_binds, 0, seen, todo)
-    tc_tm_touch_drain(seen, todo, reads, writes, assigns, kids)
-    tc_tm_touch_result(reads, writes)
+    let w = tc_tm_walk_new(false)
+    tc_tm_touch_call(call, tc_no_binds, 0, w.seen, w.todo)
+    tc_tm_walk_touch(w, assigns)
+}
+
+// One walk of the module state that bodies touch. A walk stops at its first write, which is all
+// a yes or no check needs. A walk with `all` on goes on, and keeps in `sites` each touch with the
+// node of the root body that leads to it, which E0552 names in its notes.
+type TmWalk {
+    seen: Set[Str]
+    todo: List[TmBody]
+    reads: List[Str]
+    writes: List[Str]
+    kids: List[Int]
+    all: Bool
+    sites: List[TmSite]
+    // The node of the root body that leads to each body in `todo`, at the same index: None for a root.
+    vias: List[Option[Int]]
+}
+
+// A read or write of the module `let mut` `name` at `node`, or for `name` "" a call at `node`
+// of the fn `decl` whose row has State. `via` is the call or with block of the root body that
+// leads to it, or None when `node` is in the root body.
+type TmSite {
+    name: Str
+    writes: Bool
+    node: Int
+    decl: Int
+    via: Option[Int]
+}
+
+fn tc_tm_walk_new(all: Bool) -> TmWalk {
+    TmWalk { seen: Set(), todo: [], reads: [], writes: [], kids: [], all: all, sites: [], vias: [] }
+}
+
+fn tc_tm_walk_touch(w: TmWalk, assigns: Map[Int, List[Int]]) -> TmTouch ! TypeCheck.Resolve, Diag.Report {
+    tc_tm_touch_drain(w, assigns)
+    tc_tm_touch_result(w.reads, w.writes)
 }
 
 fn tc_tm_touch_result(reads: List[Str], writes: List[Str]) -> TmTouch {
@@ -45778,14 +45803,25 @@ type TmBody {
 // So within one drain the binding a label names is the one nearest to msg, and the walk order
 // picks between two at one depth. A with item in msg drains each method in turn, and msg drains
 // the closures of a binding in turn, so across drains the earlier one names it.
-fn tc_tm_touch_drain(seen: Set[Str], todo: List[TmBody], reads: List[Str], writes: List[Str], assigns: Map[Int, List[Int]], kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+fn tc_tm_touch_drain(w: TmWalk, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    tc_tm_walk_vias(w, None)
     let mut i = 0
-    while i < todo.len() && writes.len() == 0 {
-        let b = todo.get(i).unwrap()
-        tc_tm_touch_walk(b.node, b.binds, b.depth, seen, todo, reads, writes, assigns, kids)
+    while i < w.todo.len() && (w.all || w.writes.len() == 0) {
+        let b = w.todo.get(i).unwrap()
+        tc_tm_touch_walk(b.node, b.binds, b.depth, w.vias.get(i) ?? None, w, assigns)
         i = i + 1
     }
-    todo.clear()
+    w.todo.clear()
+    w.vias.clear()
+}
+
+// Gives each body queued since the last call the root body node `via` that leads to it.
+fn tc_tm_walk_vias(w: TmWalk, via: Option[Int]) {
+    while w.vias.len() < w.todo.len() { w.vias.push(via) }
+}
+
+fn tc_tm_walk_site(w: TmWalk, name: Str, writes: Bool, node: Int, decl: Int, via: Option[Int]) {
+    if w.all { w.sites.push(TmSite { name: name, writes: writes, node: node, decl: decl, via: via }) }
 }
 
 // Whether the walk has yet to meet this fn or closure at these binds. A generic fn that calls
@@ -45805,47 +45841,60 @@ fn tc_tm_first_visit(id: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str]) 
     true
 }
 
-fn tc_tm_touch_walk(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str], todo: List[TmBody], reads: List[Str], writes: List[Str], assigns: Map[Int, List[Int]], kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
-    if node < 0 || writes.len() > 0 { return }
+fn tc_tm_touch_walk(node: Int, binds: Map[Str, Int], depth: Int, via: Option[Int], w: TmWalk, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    if node < 0 || (!w.all && w.writes.len() > 0) { return }
     let k = node_kind(node)
     if k == NodeKind.FnDef || k == NodeKind.Closure || k == NodeKind.HandlerExpr { return }
     if k == NodeKind.MethodCall && tc_trace_log_msg(node) >= 0 {
-        tc_tm_touch_walk(sublist_get(node_args(node), 0), binds, depth, seen, todo, reads, writes, assigns, kids)
+        tc_tm_touch_walk(sublist_get(node_args(node), 0), binds, depth, via, w, assigns)
         return
     }
+    // A body a call or with block of a root body queues is reached through that node.
+    let lead = Some(via ?? node)
     if k == NodeKind.Ident || k == NodeKind.FieldAccess || k == NodeKind.MethodCall {
         let shown = tc_tm_module_mut(node)
-        if shown != "" { reads.push(shown) }
+        if shown != "" {
+            w.reads.push(shown)
+            tc_tm_walk_site(w, shown, false, node, -1, via)
+        }
     }
     if k == NodeKind.Assignment || k == NodeKind.CompoundAssign {
         let shown = tc_tm_module_root(node_target(node))
         if shown != "" {
-            writes.push(shown)
+            w.writes.push(shown)
+            tc_tm_walk_site(w, shown, true, node, -1, via)
             return
         }
     }
     if k == NodeKind.Call || k == NodeKind.MethodCall {
-        if k == NodeKind.MethodCall && tc_tm_call_writes_receiver(node, tc_call_decl_node(node)) {
+        let decl = if k == NodeKind.MethodCall || w.all { tc_call_decl_node(node) } else { -1 }
+        if k == NodeKind.MethodCall && tc_tm_call_writes_receiver(node, decl) {
             let shown = tc_tm_module_root(node_obj(node))
             if shown != "" {
-                writes.push(shown)
+                w.writes.push(shown)
+                tc_tm_walk_site(w, shown, true, node, -1, via)
                 return
             }
         }
-        tc_tm_touch_call(node, binds, depth + 1, seen, todo)
-        tc_tm_touch_closures(node, binds, depth + 1, seen, todo, assigns)
+        if w.all && decl >= 0 && tc_er_fn_row(decl).contains("State") { tc_tm_walk_site(w, "", false, node, decl, via) }
+        tc_tm_touch_call(node, binds, depth + 1, w.seen, w.todo)
+        tc_tm_touch_closures(node, binds, depth + 1, w.seen, w.todo, assigns)
+        tc_tm_walk_vias(w, lead)
     }
-    if k == NodeKind.WithBlock { tc_tm_touch_with(node, binds, depth, seen, todo) }
-    let base = kids.len()
-    node_push_value_child_ids(node, kids)
-    let end = kids.len()
+    if k == NodeKind.WithBlock {
+        tc_tm_touch_with(node, binds, depth, w.seen, w.todo)
+        tc_tm_walk_vias(w, lead)
+    }
+    let base = w.kids.len()
+    node_push_value_child_ids(node, w.kids)
+    let end = w.kids.len()
     let mut i = base
     while i < end {
-        tc_tm_touch_walk(kids.get(i).unwrap(), binds, depth, seen, todo, reads, writes, assigns, kids)
+        tc_tm_touch_walk(w.kids.get(i).unwrap(), binds, depth, via, w, assigns)
         i = i + 1
     }
-    while kids.len() > base {
-        let _ = kids.pop()
+    while w.kids.len() > base {
+        let _ = w.kids.pop()
     }
 }
 
@@ -53739,11 +53788,7 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
     if args == -1 || sublist_length(args) != 1 { return }
     let v = sublist_get(args, 0)
     let cs = tc_tm_closures_of([v], assigns)
-    let mut seen: Set[Str] = Set()
-    let mut todo: List[TmBody] = []
-    let mut reads: List[Str] = []
-    let mut writes: List[Str] = []
-    let mut kids: List[Int] = []
+    let w = tc_tm_walk_new(false)
     let mut declared = false
     if cs.len() == 0 {
         declared = tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))).contains("State")
@@ -53751,13 +53796,12 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
     for c in cs {
         if node_kind(c) == NodeKind.FnDef {
             if tc_er_fn_row(c).contains("State") { declared = true }
-            tc_tm_touch_fn(c, tc_no_binds, 0, seen, todo)
+            tc_tm_touch_fn(c, tc_no_binds, 0, w.seen, w.todo)
         } else {
-            tc_tm_touch_closure(c, tc_no_binds, 0, seen, todo)
+            tc_tm_touch_closure(c, tc_no_binds, 0, w.seen, w.todo)
         }
     }
-    tc_tm_touch_drain(seen, todo, reads, writes, assigns, kids)
-    let t = tc_tm_touch_result(reads, writes)
+    let t = tc_tm_walk_touch(w, assigns)
     if t.name == "" && !declared { return }
     let why = if t.name == "" { "the row has State" } else if t.writes { "writes {t.name}" } else { "reads {t.name}" }
     let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
@@ -53846,14 +53890,9 @@ fn tc_er_check_impl_state(program: Int, assigns: Map[Int, List[Int]]) ! TypeChec
                 let tm = tc_er_impl_method(tr, node_name(m))
                 let rt = if tm != -1 { tc_er_fn_row(tm) } else { ["_"] }
                 if !rt.contains("_") && !rt.contains("State") && !tc_er_fn_row(m).contains("State") {
-                    let mut seen: Set[Str] = Set()
-                    let mut todo: List[TmBody] = []
-                    let mut reads: List[Str] = []
-                    let mut writes: List[Str] = []
-                    let mut kids: List[Int] = []
-                    tc_tm_touch_fn(m, tc_no_binds, 0, seen, todo)
-                    tc_tm_touch_drain(seen, todo, reads, writes, assigns, kids)
-                    let t = tc_tm_touch_result(reads, writes)
+                    let w = tc_tm_walk_new(false)
+                    tc_tm_touch_fn(m, tc_no_binds, 0, w.seen, w.todo)
+                    let t = tc_tm_walk_touch(w, assigns)
                     if t.name != "" {
                         let verb = if t.writes { "writes" } else { "reads" }
                         let tshown = "{node_name(tr)}.{node_name(m)}"
@@ -53872,6 +53911,144 @@ fn tc_er_check_impl_state(program: Int, assigns: Map[Int, List[Int]]) ! TypeChec
         }
         i = i + 1
     }
+}
+
+// A boundary fn that touches module state declares State: each pub fn and each method of a
+// trait impl (§4.16.1). A pub method is the third kind, but the parser takes no method outside
+// a trait impl yet. UndeclaredModuleState (E0552) reports nothing yet: each fn it
+// would reject is a line on the trace channel `blink.state_undeclared`, until src and lib/std
+// declare State where they need it. The walk costs a drain per boundary fn, so it runs only
+// while that channel is on.
+fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    if !trace_gate_on("blink.state_undeclared") { return }
+    let fns = node_params(program)
+    if fns != -1 {
+        let mut i = 0
+        while i < sublist_length(fns) {
+            let f = sublist_get(fns, i)
+            // The program's entry point has no caller to tell.
+            if node_is_pub(f) != 0 && node_name(f) != "main" { tc_su_check_fn(f, node_name(f), assigns) }
+            i = i + 1
+        }
+    }
+    let impls = node_methods(program)
+    if impls == -1 { return }
+    let mut n = 0
+    while n < sublist_length(impls) {
+        let im = sublist_get(impls, n)
+        let tr = tc_trait_node_idx.get(tc_impl_trait_id(im)) ?? -1
+        let ms = node_methods(im)
+        if ms != -1 && !impl_provided_by_closeable(im) {
+            let mut j = 0
+            while j < sublist_length(ms) {
+                let m = sublist_get(ms, j)
+                let tm = if tr != -1 { tc_er_impl_method(tr, node_name(m)) } else { -1 }
+                let rt = if tm != -1 { tc_er_fn_row(tm) } else { ["_"] }
+                // Under a trait row that admits no State, the fix is not to declare State, and
+                // tc_er_check_impl_state gives E0904 for the touch.
+                if rt.contains("_") || rt.contains("State") {
+                    tc_su_check_fn(m, "{tc_impl_target_name(im)}.{node_name(m)}", assigns)
+                }
+                j = j + 1
+            }
+        }
+        n = n + 1
+    }
+}
+
+fn tc_su_check_fn(f: Int, shown: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    // A @pure fn that touches module state is E1307 already.
+    if node_kind(f) != NodeKind.FnDef || has_annotation(f, "pure") != 0 || tc_er_fn_row(f).contains("State") { return }
+    let w = tc_tm_walk_new(true)
+    tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
+    let _ = tc_tm_walk_touch(w, assigns)
+    let notes = tc_su_notes(w.sites)
+    if notes.len() == 0 { return }
+    let name_col = tc_clause_name_col(f)
+    let at = "{diag_file_for_node(f)}:{node_line(f)}:{if name_col > 0 { name_col } else { node_col(f) }}"
+    let edit = tc_su_fix(f)
+    let fix_at = "{diag_file_for_node(f)}:{edit.line}:{edit.col}"
+    trace.log("blink.state_undeclared", "{at} `{shown}`: {notes.join("; ")}; fix: insert `{edit.text}` at {fix_at}")
+}
+
+// The edit that adds State to the row of `f`: at the head of a row it has, else before its body.
+fn tc_su_fix(f: Int) -> BoundEdit {
+    let effs = node_effects(f)
+    if effs != -1 && sublist_length(effs) > 0 {
+        let e = sublist_get(effs, 0)
+        return BoundEdit { line: node_line(e), col: node_col(e), text: "State, " }
+    }
+    let b = node_body(f)
+    BoundEdit { line: node_line(b), col: node_col(b), text: "! State " }
+}
+
+// The notes of E0552 (§4.16.1), in walk order: one for each module `let mut` the walk touched,
+// at its first write or else its first read, and one for each fn reached whose row has State
+// through a call that leads to no such binding.
+// A touch in a callee or a `with` names the call or `with` of the fn's own body that leads to it.
+fn tc_su_notes(sites: List[TmSite]) -> List[Str] {
+    let mut first: Map[Str, Int] = Map()
+    let mut order: List[Str] = []
+    let mut decls: Set[Int] = Set()
+    // A call that leads to a binding the notes name needs no note for the State row it reaches.
+    let mut leads: Set[Int] = Set()
+    for s in sites {
+        match s.via {
+            Some(v) => if s.name != "" { leads.insert(v) }
+            None => {}
+        }
+    }
+    let mut i = 0
+    while i < sites.len() {
+        let s = sites.get(i).unwrap()
+        let key = if s.name != "" { s.name } else { "#{s.decl}" }
+        if s.name == "" && (decls.contains(s.decl) || leads.contains(s.via ?? s.node)) {
+            i = i + 1
+            continue
+        }
+        if s.name == "" { decls.insert(s.decl) }
+        match first.get(key) {
+            Some(j) => {
+                if s.writes && !sites.get(j).unwrap().writes { first.insert(key, i) }
+            }
+            None => {
+                first.insert(key, i)
+                order.push(key)
+            }
+        }
+        i = i + 1
+    }
+    let mut notes: List[Str] = []
+    for key in order {
+        let s = sites.get(first.get(key) ?? 0).unwrap()
+        let lead = tc_su_through(s.via)
+        if s.name != "" {
+            let verb = if s.writes { "writes" } else { "reads" }
+            notes.push(if lead == "" { "{verb} `{s.name}` at {tc_su_at(s.node)}" } else { "{verb} `{s.name}` {lead}" })
+        } else {
+            let callee = tc_tm_callee_shown(s.node, s.decl)
+            notes.push(if lead == "" { "calls `{callee}` at {tc_su_at(s.node)}, whose row has `State`" } else { "reaches `{callee}`, whose row has `State`, {lead}" })
+        }
+    }
+    notes
+}
+
+// How a touch in a callee or a `with` is reached from the fn's own body, or "" for none.
+fn tc_su_through(lead: Option[Int]) -> Str {
+    let via = match lead {
+        Some(v) => v
+        None => return ""
+    }
+    if node_kind(via) == NodeKind.WithBlock { return "through the `with` at {tc_su_at(via)}" }
+    let decl = tc_call_decl_node(via)
+    // A built-in method, such as `for_each`, has no decl to name.
+    let callee = if decl >= 0 { tc_tm_callee_shown(via, decl) } else if node_kind(via) == NodeKind.MethodCall { node_method(via) } else { "" }
+    if callee == "" { return "through the call at {tc_su_at(via)}" }
+    "through the call to `{callee}` at {tc_su_at(via)}"
+}
+
+fn tc_su_at(node: Int) -> Str {
+    "{diag_file_for_node(node)}:{node_line(node)}:{node_col(node)}"
 }
 
 fn tc_er_check_impl_row(program: Int, m: Int, tm: Int, trait_name: Str) ! Diag.Report {
@@ -54030,6 +54207,7 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
     tc_er_walk_methods(program, node_arms(program), msg_ran, assigns, hook, kids)
     tc_er_check_impl_rows(program)
     tc_er_check_impl_state(program, assigns)
+    tc_su_check(program, assigns)
     // A derived body runs at the call site, and that call needs only the effect that declares
     // the operation, so the body holds that effect and nothing more.
     for op in effect_derived_ops(program) {
