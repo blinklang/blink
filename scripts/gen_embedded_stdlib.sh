@@ -35,7 +35,7 @@ trap 'rm -f "$TMP"' EXIT
         echo "const embedded_${ns}_${base}: Str = #embed(\"../$f\")"
     done
     echo ""
-    echo "pub fn init_embedded_stdlib() {"
+    echo "pub fn init_embedded_stdlib() ! State {"
     for f in $FILES; do
         ns=${f#lib/}; ns=${ns%%/*}
         base=$(basename "$f" .bl)
