@@ -884,9 +884,19 @@ static int blink_cg_supported(int kind) {
     return 0;
 }
 
-/* Moves every process in D to the leaf and turns on the controllers. A fork that lands in D
- * meanwhile makes the controller write fail with EBUSY, so it tries again a bounded number
- * of times. */
+/* A test replaces the two writes of the move, as no test can make the kernel give EBUSY. */
+#ifndef BLINK_CG_MOVE_WRITE
+#define BLINK_CG_MOVE_WRITE blink_cg_write
+#endif
+
+/* Moves every process in D to the leaf and turns on the controllers. The controller write
+ * fails with EBUSY while D still holds a process: a fork that landed there meanwhile, or a
+ * child this program reaped, which the kernel can count for a short time after cgroup.procs
+ * no longer lists it. So EBUSY is tried again for about 2 s, in 50 ms steps. */
+#ifndef BLINK_CG_MOVE_TRY_NS
+#define BLINK_CG_MOVE_TRY_NS 2000000000LL
+#endif
+#define BLINK_CG_MOVE_STEP_NS 50000000L
 static int blink_cg_move_now(void) {
     char leaf[BLINK_CG_PATH], leaf_procs[BLINK_CG_PATH], d_procs[BLINK_CG_PATH], subtree[BLINK_CG_PATH];
     if (blink_cg_file(leaf, blink_cg.dir, "blink.self") != 0 || blink_cg_file(leaf_procs, leaf, "cgroup.procs") != 0
@@ -898,7 +908,8 @@ static int blink_cg_move_now(void) {
     const char* enable = blink_cg.memory_ok && blink_cg.pids_ok ? "+memory +pids"
         : (blink_cg.memory_ok ? "+memory" : "+pids");
     pid_t self = getpid();
-    for (int round = 0; round < 100; round++) {
+    int64_t stop_at = blink_limits_now() + BLINK_CG_MOVE_TRY_NS;
+    for (;;) {
         /* All or nothing: a process that is not ours, found half way, would leave this
          * program in the leaf with the controllers off. */
         if (!blink_cg_all_ours(blink_cg.dir)) return EBUSY;
@@ -918,25 +929,36 @@ static int blink_cg_move_now(void) {
             if (ours == 0) { free(procs); return EBUSY; }
             char num[32];
             snprintf(num, sizeof(num), "%ld", pid);
-            int e = blink_cg_write(leaf_procs, num);
+            int e = BLINK_CG_MOVE_WRITE(leaf_procs, num);
             if (e != 0 && e != ESRCH) { free(procs); return e; }
-            moved = 1;
+            /* A gone pid can stay listed in D for a short time, so ESRCH is no progress:
+             * the controller write then waits for it in steps. */
+            if (e == 0) moved = 1;
         }
         free(procs);
-        if (moved) continue;
-        int e = blink_cg_write(subtree, enable);
+        if (moved) {
+            if (blink_limits_now() >= stop_at) return EBUSY;
+            continue;
+        }
+        int e = BLINK_CG_MOVE_WRITE(subtree, enable);
         if (e != EBUSY) return e;
+        if (blink_limits_now() >= stop_at) return EBUSY;
+        struct timespec step = { 0, BLINK_CG_MOVE_STEP_NS };
+        while (nanosleep(&step, &step) != 0 && errno == EINTR) {}
     }
-    return EBUSY;
 }
 
 /* The move happens once. A failed move is kept, so each later memory or processes limit
- * gives the same errno and the program is not moved half way twice. Caller holds
- * blink_limits.mu. */
+ * gives the same errno and the program is not moved half way twice, except EBUSY: D held a
+ * process at that time, which can leave it, so the next limit tries again. A process the
+ * failed move put in the leaf is no longer in D, so the next move does not move it twice.
+ * Caller holds blink_limits.mu. */
 static int blink_cg_move_locked(void) {
     if (blink_cg.move == 0) {
         int e = blink_cg_move_now();
-        blink_cg.move = e == 0 ? 1 : e;
+        if (e == 0) blink_cg.move = 1;
+        else if (e != EBUSY) blink_cg.move = e;
+        return e;
     }
     return blink_cg.move == 1 ? 0 : blink_cg.move;
 }
