@@ -654,35 +654,9 @@ pub fn json_obj_child_at(parent: Int, i: Int) -> Int {
 
 // ── Serialization ──────────────────────────────────────────────────
 
-fn escape_json_str(s: Str) -> Str {
+fn quote_json_str(s: Str) -> Str {
     let sb = StringBuilder.new()
-    // Unescaped bytes are copied a run at a time: a run ends only at an ASCII byte, so it
-    // never cuts a multi-byte codepoint.
-    let mut run = 0
-    let mut i = 0
-    while i < s.byte_len() {
-        let c = s.byte_at(i).to_int()
-        let esc = if c == CH_DQUOTE {
-            "\\\""
-        } else if c == CH_BACKSLASH {
-            "\\\\"
-        } else if c == CH_NEWLINE {
-            "\\n"
-        } else if c == CH_TAB {
-            "\\t"
-        } else if c == CH_CR {
-            "\\r"
-        } else {
-            ""
-        }
-        if esc != "" {
-            sb.write(s.byte_slice(run, i))
-            sb.write(esc)
-            run = i + 1
-        }
-        i = i + 1
-    }
-    sb.write(s.byte_slice(run, s.byte_len()))
+    write_escaped(sb, s)
     sb.to_str()
 }
 
@@ -704,8 +678,7 @@ fn json_serialize_leaf(idx: Int, ntype: Int) -> Str {
         return json_float_vals.get(idx).unwrap()
     }
     if ntype == JSON_STRING {
-        let v = escape_json_str(json_str_vals.get(idx).unwrap())
-        return "\"{v}\""
+        return quote_json_str(json_str_vals.get(idx).unwrap())
     }
     ""
 }
@@ -745,10 +718,8 @@ pub fn json_serialize(idx: Int) -> Str {
                 if found > 0 {
                     result = result.concat(",")
                 }
-                let k = escape_json_str(json_keys.get(scan).unwrap())
-                result = result.concat("\"")
-                result = result.concat(k)
-                result = result.concat("\":")
+                result = result.concat(quote_json_str(json_keys.get(scan).unwrap()))
+                result = result.concat(":")
                 result = result.concat(json_serialize(scan))
                 found = found + 1
             }
@@ -820,11 +791,9 @@ fn json_serialize_pretty_inner(idx: Int, indent: Int, depth: Int) -> Str {
                 if found > 0 {
                     result = result.concat(",\n")
                 }
-                let k = escape_json_str(json_keys.get(scan).unwrap())
                 result = result.concat(child_indent)
-                result = result.concat("\"")
-                result = result.concat(k)
-                result = result.concat("\": ")
+                result = result.concat(quote_json_str(json_keys.get(scan).unwrap()))
+                result = result.concat(": ")
                 result = result.concat(json_serialize_pretty_inner(scan, indent, depth + 1))
                 found = found + 1
             }
@@ -986,4 +955,619 @@ pub fn json_push(arr: Int, val: Int) {
 /// Encode node tree to a JSON string
 pub fn json_encode(idx: Int) -> Str {
     json_serialize(idx)
+}
+
+// ── JsonValue ──────────────────────────────────────────────────────
+// The JSON data model (sections/03_types.md §3.6.2). A value owns its children, so no
+// call shares or clears state that another caller holds.
+
+pub type JsonValue {
+    Null
+    Bool(value: Bool)
+    Int(value: Int)
+    Float(value: Float)
+    Str(value: Str)
+    Array(items: List[JsonValue])
+    Object(fields: List[(Str, JsonValue)])
+}
+
+pub type JsonError {
+    message: Str
+    path: Str
+}
+
+// Each level of nesting costs C stack frames, so with no cap a short input such as
+// 100000 `[` overflows the stack.
+let MAX_DEPTH = 512
+
+// A message quotes at most this many bytes of the input.
+let MAX_EXCERPT = 32
+
+type Got { value: JsonValue, pos: Int }
+type GotStr { text: Str, pos: Int }
+type GotCode { cp: Int, pos: Int }
+
+/// Parse JSON text (RFC 8259). An error has `path: ""` and a message that gives the line
+/// and the byte column of the fault.
+pub fn parse(input: Str) -> Result[JsonValue, JsonError] {
+    let got = read_value(input, skip_ws(input, 0), 0)?
+    let end = skip_ws(input, got.pos)
+    if end < input.byte_len() {
+        return Err(syntax_error(input, end, "expected the end of the input, got {describe_at(input, end)}"))
+    }
+    Ok(got.value)
+}
+
+fn syntax_error(s: Str, pos: Int, what: Str) -> JsonError {
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    while i < pos && i < s.byte_len() {
+        if peek(s, i) == CH_NEWLINE {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+        i = i + 1
+    }
+    JsonError { message: "{what} at line {line}, column {col}", path: "" }
+}
+
+fn excerpt(text: Str) -> Str {
+    if text.byte_len() <= MAX_EXCERPT { return text }
+    "{text.byte_slice(0, MAX_EXCERPT)}..."
+}
+
+fn utf8_len(lead: Int) -> Int {
+    if lead < 128 { return 1 }
+    if lead >= 240 { return 4 }
+    if lead >= 224 { return 3 }
+    2
+}
+
+// A space, a control character or a non-ASCII character can be invisible between backticks,
+// so the message names it by its code point.
+fn describe_at(s: Str, pos: Int) -> Str {
+    if pos >= s.byte_len() { return "the end of the input" }
+    let c = peek(s, pos)
+    if c > CH_SPACE && c < 127 { return "`{s.byte_slice(pos, pos + 1)}`" }
+    code_point_name(code_point_at(s, pos))
+}
+
+// `pos` is always at the start of a character: the reader leaves a string only at an
+// ASCII quote, so it never stops inside a multi-byte character.
+fn code_point_at(s: Str, pos: Int) -> Int {
+    let c = peek(s, pos)
+    let n = utf8_len(c)
+    let mut cp = if n == 1 { c } else if n == 2 { c - 192 } else if n == 3 { c - 224 } else { c - 240 }
+    let mut k = 1
+    while k < n {
+        cp = cp * 64 + (peek(s, pos + k) - 128)
+        k = k + 1
+    }
+    cp
+}
+
+fn code_point_name(cp: Int) -> Str {
+    let digits = "0123456789ABCDEF"
+    let mut text = ""
+    let mut v = cp
+    while v > 0 || text.byte_len() < 4 {
+        let d = v % 16
+        text = "{digits.byte_slice(d, d + 1)}{text}"
+        v = v / 16
+    }
+    "U+{text}"
+}
+
+fn is_letter(c: Int) -> Bool {
+    (c >= CH_a && c <= 122) || (c >= CH_A && c <= 90)
+}
+
+fn skip_digits(s: Str, from: Int) -> Int {
+    let mut p = from
+    while is_digit(peek(s, p)) {
+        p = p + 1
+    }
+    p
+}
+
+fn read_value(s: Str, p: Int, depth: Int) -> Result[Got, JsonError] {
+    if p >= s.byte_len() {
+        return Err(syntax_error(s, p, "expected a value, got the end of the input"))
+    }
+    let c = peek(s, p)
+    if c == CH_DQUOTE {
+        let got = read_str(s, p)?
+        return Ok(Got { value: JsonValue.Str(value: got.text), pos: got.pos })
+    }
+    if c == CH_LBRACKET { return read_array(s, p, depth + 1) }
+    if c == CH_LBRACE { return read_object(s, p, depth + 1) }
+    if is_digit(c) || (c == CH_MINUS && is_digit(peek(s, p + 1))) { return read_number(s, p) }
+    if is_letter(c) || c == CH_MINUS { return read_word(s, p) }
+    Err(syntax_error(s, p, "expected a value, got {describe_at(s, p)}"))
+}
+
+fn read_word(s: Str, p: Int) -> Result[Got, JsonError] {
+    if is_word_at(s, p, "true") { return Ok(Got { value: JsonValue.Bool(value: true), pos: p + 4 }) }
+    if is_word_at(s, p, "false") { return Ok(Got { value: JsonValue.Bool(value: false), pos: p + 5 }) }
+    if is_word_at(s, p, "null") { return Ok(Got { value: JsonValue.Null, pos: p + 4 }) }
+    let mut e = p
+    if peek(s, e) == CH_MINUS { e = e + 1 }
+    while is_letter(peek(s, e)) {
+        e = e + 1
+    }
+    if e == p + 1 && peek(s, p) == CH_MINUS {
+        return Err(syntax_error(s, e, "expected a digit after `-`, got {describe_at(s, e)}"))
+    }
+    let word = s.byte_slice(p, e)
+    let lower = word.to_lower()
+    if lower == "nan" || lower == "infinity" || lower == "-infinity" {
+        return Err(syntax_error(s, p, "{word} is not valid JSON, because JSON has no NaN or Infinity"))
+    }
+    Err(syntax_error(s, p, "expected a value, got `{excerpt(word)}`"))
+}
+
+// `truex` is one bad word, not `true` and then garbage.
+fn is_word_at(s: Str, p: Int, word: Str) -> Bool {
+    word_at(s, p, word) && !is_letter(peek(s, p + word.byte_len()))
+}
+
+// RFC 8259 number grammar first; `parse_int`/`parse_float` only give the value
+// (sections/03_types.md §3.2.1, law *One number reader*).
+fn read_number(s: Str, start: Int) -> Result[Got, JsonError] {
+    let mut p = start
+    if peek(s, p) == CH_MINUS { p = p + 1 }
+    if peek(s, p) == CH_0 {
+        p = p + 1
+        if is_digit(peek(s, p)) {
+            return Err(syntax_error(s, p, "a JSON number has no leading zero"))
+        }
+    } else {
+        p = skip_digits(s, p)
+    }
+    let mut integral = true
+    if peek(s, p) == CH_DOT {
+        integral = false
+        p = p + 1
+        if !is_digit(peek(s, p)) {
+            return Err(syntax_error(s, p, "expected a digit after `.`, got {describe_at(s, p)}"))
+        }
+        p = skip_digits(s, p)
+    }
+    let ec = peek(s, p)
+    if ec == CH_e || ec == CH_E {
+        integral = false
+        p = p + 1
+        let sc = peek(s, p)
+        if sc == CH_PLUS || sc == CH_MINUS { p = p + 1 }
+        if !is_digit(peek(s, p)) {
+            return Err(syntax_error(s, p, "expected a digit in the exponent, got {describe_at(s, p)}"))
+        }
+        p = skip_digits(s, p)
+    }
+    let text = s.byte_slice(start, p)
+    // An integer outside the Int range falls through to a lossy Float (§3.6.2 Numbers).
+    if integral {
+        match text.parse_int() {
+            Ok(n) => return Ok(Got { value: JsonValue.Int(value: n), pos: p })
+            Err(_) => {}
+        }
+    }
+    match text.parse_float() {
+        Ok(f) => Ok(Got { value: JsonValue.Float(value: f), pos: p })
+        Err(_) => Err(syntax_error(s, start, "the number {excerpt(text)} is out of the Float range"))
+    }
+}
+
+fn simple_escape(c: Int) -> Str {
+    if c == CH_DQUOTE { return "\"" }
+    if c == CH_BACKSLASH { return "\\" }
+    if c == CH_SLASH { return "/" }
+    if c == CH_n { return "\n" }
+    if c == CH_t { return "\t" }
+    if c == CH_r { return "\r" }
+    if c == CH_b { return "\b" }
+    if c == CH_f { return "\f" }
+    ""
+}
+
+// `p` is at the backslash of `\uXXXX`. A surrogate must come as a high-low pair, because a
+// lone one is not a code point and a Str holds only UTF-8.
+fn read_u_escape(s: Str, p: Int) -> Result[GotCode, JsonError] {
+    let hi = parse_hex4(s, p + 2)
+    if hi < 0 {
+        return Err(syntax_error(s, p, "expected four hex digits after `\\u`"))
+    }
+    if hi >= 56320 && hi <= 57343 {
+        return Err(syntax_error(s, p, "a low surrogate escape must follow a high surrogate escape"))
+    }
+    if hi < 55296 || hi > 56319 {
+        return Ok(GotCode { cp: hi, pos: p + 6 })
+    }
+    if peek(s, p + 6) == CH_BACKSLASH && peek(s, p + 7) == CH_u {
+        let lo = parse_hex4(s, p + 8)
+        if lo >= 56320 && lo <= 57343 {
+            return Ok(GotCode { cp: (hi - 55296) * 1024 + (lo - 56320) + 65536, pos: p + 12 })
+        }
+    }
+    Err(syntax_error(s, p, "a high surrogate escape must have a low surrogate escape after it"))
+}
+
+fn read_str(s: Str, start: Int) -> Result[GotStr, JsonError] {
+    let mut p = skip_plain(s, start + 1)
+    if peek(s, p) == CH_DQUOTE {
+        return Ok(GotStr { text: s.byte_slice(start + 1, p), pos: p + 1 })
+    }
+    let sb = StringBuilder.new()
+    sb.write(s.byte_slice(start + 1, p))
+    while p < s.byte_len() {
+        let c = peek(s, p)
+        if c == CH_DQUOTE {
+            return Ok(GotStr { text: sb.to_str(), pos: p + 1 })
+        }
+        if c < CH_SPACE {
+            return Err(syntax_error(s, p, "a control character in a string must be written as an escape"))
+        }
+        if c == CH_BACKSLASH {
+            let e = peek(s, p + 1)
+            if e == CH_u {
+                let got = read_u_escape(s, p)?
+                if got.cp == 0 {
+                    return Err(syntax_error(s, p, "the escape `\\u0000` is valid JSON, but U+0000 cannot become a Str, because a Str cannot hold NUL"))
+                }
+                sb.write(str_from_code_point(got.cp))
+                p = got.pos
+            } else {
+                let esc = simple_escape(e)
+                if esc == "" {
+                    return Err(syntax_error(s, p, "invalid escape, got {describe_at(s, p + 1)} after `\\`"))
+                }
+                sb.write(esc)
+                p = p + 2
+            }
+        } else {
+            let run = p
+            p = skip_plain(s, p)
+            sb.write(s.byte_slice(run, p))
+        }
+    }
+    Err(syntax_error(s, start, "a string has no closing quote"))
+}
+
+// A run ends only at an ASCII byte, so it never cuts a multi-byte character.
+fn skip_plain(s: Str, from: Int) -> Int {
+    let mut p = from
+    while p < s.byte_len() && peek(s, p) != CH_DQUOTE && peek(s, p) != CH_BACKSLASH && peek(s, p) >= CH_SPACE {
+        p = p + 1
+    }
+    p
+}
+
+fn too_deep(s: Str, start: Int) -> JsonError {
+    syntax_error(s, start, "the value nests arrays and objects deeper than {MAX_DEPTH} levels")
+}
+
+type Sep { closed: Bool, pos: Int }
+
+// Reads what follows an entry: `close` ends the container, `,` starts the next entry.
+fn read_sep(s: Str, from: Int, close: Int, close_text: Str) -> Result[Sep, JsonError] {
+    let p = skip_ws(s, from)
+    let c = peek(s, p)
+    if c == close { return Ok(Sep { closed: true, pos: p + 1 }) }
+    if c != CH_COMMA {
+        return Err(syntax_error(s, p, "expected `,` or `{close_text}`, got {describe_at(s, p)}"))
+    }
+    Ok(Sep { closed: false, pos: skip_ws(s, p + 1) })
+}
+
+fn read_array(s: Str, start: Int, depth: Int) -> Result[Got, JsonError] {
+    if depth > MAX_DEPTH { return Err(too_deep(s, start)) }
+    let mut items: List[JsonValue] = []
+    let mut p = skip_ws(s, start + 1)
+    if peek(s, p) == CH_RBRACKET {
+        return Ok(Got { value: JsonValue.Array(items: items), pos: p + 1 })
+    }
+    loop {
+        let got = read_value(s, p, depth)?
+        items.push(got.value)
+        let sep = read_sep(s, got.pos, CH_RBRACKET, "]")?
+        if sep.closed {
+            return Ok(Got { value: JsonValue.Array(items: items), pos: sep.pos })
+        }
+        p = sep.pos
+    }
+}
+
+fn read_object(s: Str, start: Int, depth: Int) -> Result[Got, JsonError] {
+    if depth > MAX_DEPTH { return Err(too_deep(s, start)) }
+    let mut fields: List[(Str, JsonValue)] = []
+    let mut p = skip_ws(s, start + 1)
+    if peek(s, p) == CH_RBRACE {
+        return Ok(Got { value: JsonValue.Object(fields: fields), pos: p + 1 })
+    }
+    loop {
+        if peek(s, p) != CH_DQUOTE {
+            return Err(syntax_error(s, p, "expected a string key, got {describe_at(s, p)}"))
+        }
+        let key = read_str(s, p)?
+        p = skip_ws(s, key.pos)
+        if peek(s, p) != CH_COLON {
+            return Err(syntax_error(s, p, "expected `:` after the key, got {describe_at(s, p)}"))
+        }
+        let got = read_value(s, skip_ws(s, p + 1), depth)?
+        fields.push((key.text, got.value))
+        let sep = read_sep(s, got.pos, CH_RBRACE, "\}")?
+        if sep.closed {
+            return Ok(Got { value: JsonValue.Object(fields: fields), pos: sep.pos })
+        }
+        p = sep.pos
+    }
+}
+
+// ── Writing ────────────────────────────────────────────────────────
+
+/// Write a value as compact JSON text. A NaN or infinite Float writes as `null`, because
+/// JSON has no token for it (sections/03_types.md §3.6.2).
+pub fn stringify(value: JsonValue) -> Str {
+    let sb = StringBuilder.new()
+    write_value(sb, value, false, 0)
+    sb.to_str()
+}
+
+/// Write a value as JSON text with one entry per line and two spaces of indent per level.
+pub fn pretty(value: JsonValue) -> Str {
+    let sb = StringBuilder.new()
+    write_value(sb, value, true, 0)
+    sb.to_str()
+}
+
+fn is_finite(f: Float) -> Bool {
+    // `x - x` is NaN for NaN and for an infinity, and 0.0 for every finite `x`.
+    (f - f).ieee_eq(0.0)
+}
+
+fn write_value(sb: StringBuilder, v: JsonValue, indented: Bool, depth: Int) {
+    match v {
+        JsonValue.Null => sb.write("null")
+        JsonValue.Bool(b) => sb.write(if b { "true" } else { "false" })
+        JsonValue.Int(n) => sb.write("{n}")
+        JsonValue.Float(f) => sb.write(if is_finite(f) { f.display() } else { "null" })
+        JsonValue.Str(t) => write_escaped(sb, t)
+        JsonValue.Array(items) => {
+            if items.len() == 0 {
+                sb.write("[]")
+            } else {
+                sb.write("[")
+                let mut i = 0
+                for item in items {
+                    write_entry_start(sb, i, indented, depth + 1)
+                    write_value(sb, item, indented, depth + 1)
+                    i = i + 1
+                }
+                write_close(sb, "]", indented, depth)
+            }
+        }
+        JsonValue.Object(fields) => {
+            if fields.len() == 0 {
+                sb.write("\{}")
+            } else {
+                sb.write("\{")
+                let mut i = 0
+                for field in fields {
+                    write_entry_start(sb, i, indented, depth + 1)
+                    write_escaped(sb, field.0)
+                    sb.write(if indented { ": " } else { ":" })
+                    write_value(sb, field.1, indented, depth + 1)
+                    i = i + 1
+                }
+                write_close(sb, "}", indented, depth)
+            }
+        }
+    }
+}
+
+fn write_indent(sb: StringBuilder, depth: Int) {
+    let mut i = 0
+    while i < depth {
+        sb.write("  ")
+        i = i + 1
+    }
+}
+
+fn write_entry_start(sb: StringBuilder, index: Int, indented: Bool, depth: Int) {
+    if index > 0 { sb.write(",") }
+    if indented {
+        sb.write("\n")
+        write_indent(sb, depth)
+    }
+}
+
+fn write_close(sb: StringBuilder, close: Str, indented: Bool, depth: Int) {
+    if indented {
+        sb.write("\n")
+        write_indent(sb, depth)
+    }
+    sb.write(close)
+}
+
+fn hex_digit(d: Int) -> Str {
+    "0123456789abcdef".byte_slice(d, d + 1)
+}
+
+fn escape_of(c: Int) -> Str {
+    if c == CH_DQUOTE { return "\\\"" }
+    if c == CH_BACKSLASH { return "\\\\" }
+    if c == CH_NEWLINE { return "\\n" }
+    if c == CH_TAB { return "\\t" }
+    if c == CH_CR { return "\\r" }
+    if c == 8 { return "\\b" }
+    if c == 12 { return "\\f" }
+    "\\u00{hex_digit(c / 16)}{hex_digit(c % 16)}"
+}
+
+// RFC 8259 requires an escape for `"`, `\` and every byte below 0x20.
+fn write_escaped(sb: StringBuilder, s: Str) {
+    sb.write("\"")
+    // A run ends only at an ASCII byte, so it never cuts a multi-byte character.
+    let mut run = 0
+    let mut i = 0
+    while i < s.byte_len() {
+        let c = peek(s, i)
+        if c == CH_DQUOTE || c == CH_BACKSLASH || c < CH_SPACE {
+            sb.write(s.byte_slice(run, i))
+            sb.write(escape_of(c))
+            run = i + 1
+        }
+        i = i + 1
+    }
+    sb.write(s.byte_slice(run, s.byte_len()))
+    sb.write("\"")
+}
+
+// ── Navigation ─────────────────────────────────────────────────────
+
+/// The navigation, projection and type-test methods of JsonValue (sections/03_types.md
+/// §3.6.3). A method needs a trait, because Blink has no inherent methods (§3c).
+pub trait JsonValueOps {
+    /// The value of the first entry with `key`, or None when `self` is not an object.
+    fn get(self, key: Str) -> Option[JsonValue]
+    fn at(self, index: Int) -> Option[JsonValue]
+    /// The child count of an array or an object; 0 for any other value.
+    fn len(self) -> Int
+    /// The key of each entry in order, duplicates too; empty when `self` is not an object.
+    fn keys(self) -> List[Str]
+    fn as_str(self) -> Option[Str]
+    fn as_int(self) -> Option[Int]
+    /// Reads an Int too, so a JSON `20` reads as `20.0`.
+    fn as_float(self) -> Option[Float]
+    fn as_bool(self) -> Option[Bool]
+    fn is_null(self) -> Bool
+    fn is_str(self) -> Bool
+    fn is_int(self) -> Bool
+    fn is_float(self) -> Bool
+    fn is_bool(self) -> Bool
+    fn is_array(self) -> Bool
+    fn is_object(self) -> Bool
+}
+
+impl JsonValueOps for JsonValue {
+    fn get(self, key: Str) -> Option[JsonValue] {
+        match self {
+            JsonValue.Object(fields) => {
+                for field in fields {
+                    if field.0 == key { return Some(field.1) }
+                }
+                None
+            }
+            _ => None
+        }
+    }
+
+    fn at(self, index: Int) -> Option[JsonValue] {
+        match self {
+            JsonValue.Array(items) => items.get(index)
+            _ => None
+        }
+    }
+
+    fn len(self) -> Int {
+        match self {
+            JsonValue.Array(items) => items.len()
+            JsonValue.Object(fields) => fields.len()
+            _ => 0
+        }
+    }
+
+    fn keys(self) -> List[Str] {
+        let mut out: List[Str] = []
+        match self {
+            JsonValue.Object(fields) => {
+                for field in fields {
+                    out.push(field.0)
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn as_str(self) -> Option[Str] {
+        match self {
+            JsonValue.Str(value) => Some(value)
+            _ => None
+        }
+    }
+
+    fn as_int(self) -> Option[Int] {
+        match self {
+            JsonValue.Int(value) => Some(value)
+            _ => None
+        }
+    }
+
+    fn as_float(self) -> Option[Float] {
+        match self {
+            JsonValue.Float(value) => Some(value)
+            JsonValue.Int(value) => Some(value.to_float())
+            _ => None
+        }
+    }
+
+    fn as_bool(self) -> Option[Bool] {
+        match self {
+            JsonValue.Bool(value) => Some(value)
+            _ => None
+        }
+    }
+
+    fn is_null(self) -> Bool {
+        match self {
+            JsonValue.Null => true
+            _ => false
+        }
+    }
+
+    fn is_str(self) -> Bool {
+        match self {
+            JsonValue.Str(_) => true
+            _ => false
+        }
+    }
+
+    fn is_int(self) -> Bool {
+        match self {
+            JsonValue.Int(_) => true
+            _ => false
+        }
+    }
+
+    fn is_float(self) -> Bool {
+        match self {
+            JsonValue.Float(_) => true
+            _ => false
+        }
+    }
+
+    fn is_bool(self) -> Bool {
+        match self {
+            JsonValue.Bool(_) => true
+            _ => false
+        }
+    }
+
+    fn is_array(self) -> Bool {
+        match self {
+            JsonValue.Array(_) => true
+            _ => false
+        }
+    }
+
+    fn is_object(self) -> Bool {
+        match self {
+            JsonValue.Object(_) => true
+            _ => false
+        }
+    }
 }
