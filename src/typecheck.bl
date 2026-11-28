@@ -45353,7 +45353,7 @@ fn tc_tm_row_call_in(node: Int, walked: Set[Int], assigns: Map[Int, List[Int]], 
         let mut i = 0
         while items != -1 && i < sublist_length(items) {
             let it0 = sublist_get(items, i)
-            let it = if node_kind(it0) == NodeKind.WithResource { node_value(it0) } else { it0 }
+            let it = tc_with_item_value(it0)
             let tid = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(it)))
             if (node_kind(it0) != NodeKind.Ident || node_name(it0) != "arena") && tid >= 0 && tc_tid_is_no_info(tid) == 0 {
                 let mut ran: List[Str] = []
@@ -45398,7 +45398,7 @@ fn tc_tm_check_with(node: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve
     while i < sublist_length(items) {
         let it = sublist_get(items, i)
         if node_kind(it) != NodeKind.Ident || node_name(it) != "arena" {
-            tc_tm_check_with_item(if node_kind(it) == NodeKind.WithResource { node_value(it) } else { it }, assigns)
+            tc_tm_check_with_item(tc_with_item_value(it), assigns)
         }
         i = i + 1
     }
@@ -45435,7 +45435,7 @@ fn tc_tm_check_with_item(item: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Re
                 let w0 = writes.len()
                 // Each method walks from depth 0 on its own: a fn another method met at the
                 // depth cap had its callees cut there.
-                let w = TmWalk { seen: Set(), todo: [], reads: reads, writes: writes, kids: kids, all: false, sites: [], vias: [] }
+                let w = TmWalk { seen: Set(), todo: [], reads: reads, writes: writes, kids: kids, all: false, sites: [], vias: [], withs: Set() }
                 tc_tm_touch_fn(m, mb, 0, w.seen, w.todo)
                 tc_tm_touch_drain(w, assigns)
                 if first_read == "" && reads.len() > r0 { first_read = node_name(m) }
@@ -45727,6 +45727,8 @@ type TmWalk {
     sites: List[TmSite]
     // The node of the root body that leads to each body in `todo`, at the same index: None for a root.
     vias: List[Option[Int]]
+    // The `with` items among `vias`.
+    withs: Set[Int]
 }
 
 // A read or write of the module `let mut` `name` at `node`, or for `name` "" a call at `node`
@@ -45741,7 +45743,7 @@ type TmSite {
 }
 
 fn tc_tm_walk_new(all: Bool) -> TmWalk {
-    TmWalk { seen: Set(), todo: [], reads: [], writes: [], kids: [], all: all, sites: [], vias: [] }
+    TmWalk { seen: Set(), todo: [], reads: [], writes: [], kids: [], all: all, sites: [], vias: [], withs: Set() }
 }
 
 fn tc_tm_walk_touch(w: TmWalk, assigns: Map[Int, List[Int]]) -> TmTouch ! TypeCheck.Resolve, Diag.Report {
@@ -45882,8 +45884,16 @@ fn tc_tm_touch_walk(node: Int, binds: Map[Str, Int], depth: Int, via: Option[Int
         tc_tm_walk_vias(w, lead)
     }
     if k == NodeKind.WithBlock {
-        tc_tm_touch_with(node, binds, depth, w.seen, w.todo)
-        tc_tm_walk_vias(w, lead)
+        // Each item leads to its own methods, so a note names the item that runs the touch.
+        let items = node_handlers(node)
+        let mut ii = 0
+        while items != -1 && ii < sublist_length(items) {
+            let it = sublist_get(items, ii)
+            tc_tm_touch_with_item(it, binds, depth, w.seen, w.todo)
+            if via.is_none() { w.withs.insert(it) }
+            tc_tm_walk_vias(w, Some(via ?? it))
+            ii = ii + 1
+        }
     }
     let base = w.kids.len()
     node_push_value_child_ids(node, w.kids)
@@ -46148,24 +46158,18 @@ fn tc_tm_value_walk(exprs: List[Int], assigns: Map[Int, List[Int]], leaves: List
 }
 
 // What the with items of `node` run through their enter and exit, or close.
-fn tc_tm_touch_with(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str], todo: List[TmBody]) ! TypeCheck.Resolve, Diag.Report {
-    let items = node_handlers(node)
-    if items == -1 { return }
-    let mut i = 0
-    while i < sublist_length(items) {
-        let it = sublist_get(items, i)
-        if node_kind(it) != NodeKind.Ident || node_name(it) != "arena" {
-            let vn = if node_kind(it) == NodeKind.WithResource { node_value(it) } else { it }
-            let tid = resolve_alias_tid(tc_resolve(substitute_typevar_tid(tc_lookup_node_tid(vn), binds)))
-            if tid >= 0 && tc_tid_is_no_info(tid) == 0 && tc_tid_kind(tid) != TyKind.Typevar {
-                let im = tc_er_scoped_impl(tid)
-                if im >= 0 {
-                    for m in tc_tm_with_methods(im) { tc_tm_touch_fn(m, tc_impl_binds_for_instance(im, tid), depth + 1, seen, todo) }
-                }
-            }
-        }
-        i = i + 1
-    }
+fn tc_tm_touch_with_item(it: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str], todo: List[TmBody]) ! TypeCheck.Resolve, Diag.Report {
+    if node_kind(it) == NodeKind.Ident && node_name(it) == "arena" { return }
+    let tid = resolve_alias_tid(tc_resolve(substitute_typevar_tid(tc_lookup_node_tid(tc_with_item_value(it)), binds)))
+    if tid < 0 || tc_tid_is_no_info(tid) != 0 || tc_tid_kind(tid) == TyKind.Typevar { return }
+    let im = tc_er_scoped_impl(tid)
+    if im < 0 { return }
+    for m in tc_tm_with_methods(im) { tc_tm_touch_fn(m, tc_impl_binds_for_instance(im, tid), depth + 1, seen, todo) }
+}
+
+// The value a `with` item gives: the expression of an `expr as name` item, else the item.
+fn tc_with_item_value(it: Int) -> Int {
+    if node_kind(it) == NodeKind.WithResource { node_value(it) } else { it }
 }
 
 // The module `let mut` this ident, `module.name` access or `module.name(args)` call reads, as
@@ -52626,23 +52630,26 @@ fn tc_er_default_body_help(owner: Str) -> Str {
     "a default body runs for each impl that does not override `{owner}`, and a call through that impl is charged no row for it; perform impl-chosen effects in each impl's own `{owner}`"
 }
 
+// State is never declared below the roots: the compiler adds it to each caller's row
+// (§4.16.1). Only a @pure fn may not hold it.
+fn tc_er_pure_state(owner: ErOwner, site: Int) ! Diag.Report {
+    if owner.decl < 0 || has_annotation(owner.decl, "pure") == 0 { return }
+    diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION,
+        "`@pure` function `{owner.name}` has the effect `State`", site,
+        "remove `@pure`, or pass the value in as an argument")
+}
+
 fn tc_er_require(program: Int, site: Int, held: List[Str], owner: ErOwner, callee: Str, req: Str) ! Diag.Report {
     if tc_er_satisfied(program, held, req) { return }
     if owner.collect {
         tc_fr_note_missed(owner, req)
         return
     }
-    // State is never declared below the roots: the compiler adds it to each caller's row
-    // (§4.16.1). Only a @pure fn may not hold it. The @pure body check (pp_walk) reports each
-    // plain call of a known fn in the body already, so this reports the rest, such as a method.
+    // The @pure body check (pp_walk) reports each plain call of a known fn in the body
+    // already, so this reports the rest, such as a method.
     if req == "State" {
-        let pure = owner.decl >= 0 && has_annotation(owner.decl, "pure") != 0
         let pp_reported = node_kind(site) == NodeKind.Call && lookup_fnsig(tc_call_declared_name(site)) != -1
-        if pure && !pp_reported {
-            diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION,
-                "`@pure` function `{owner.name}` has the effect `State`", site,
-                "remove `@pure`, or pass the value in as an argument")
-        }
+        if !pp_reported { tc_er_pure_state(owner, site) }
         return
     }
     if req == "_" && owner.default_body {
@@ -53582,7 +53589,9 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         let req = missing.get(k).unwrap()
         let ms_text = methods.get(k).unwrap()
         let verb = if ms_text.contains(" and ") { "need" } else { "needs" }
-        if req == "_" && owner.default_body {
+        if req == "State" {
+            tc_er_pure_state(owner, item)
+        } else if req == "_" && owner.default_body {
             diag_error_at("UndeclaredEffect", UNDECLARED_EFFECT,
                 "with item of type `{tname}` runs {ms_text}, which the default body of `{owner.name}` may not perform", item,
                 tc_er_default_body_help(owner.name))
@@ -53632,7 +53641,7 @@ fn tc_er_with_row(program: Int, node: Int, held: List[Str], owner: ErOwner, kids
         if ik == NodeKind.Ident && node_name(it) == "arena" {
             row = tc_er_row_with(row, "Arena")
         } else {
-            let vn = if ik == NodeKind.WithResource { node_value(it) } else { it }
+            let vn = tc_with_item_value(it)
             tc_er_walk(program, vn, row, owner, kids)
             if owner.hook >= 0 && vn == owner.hook { tc_er_charge_panic_hook(program, vn, row, owner) }
             let vt = resolve_alias_tid(tc_lookup_node_tid(vn))
@@ -53962,31 +53971,45 @@ fn tc_su_check_fn(f: Int, shown: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.
     let w = tc_tm_walk_new(true)
     tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
     let _ = tc_tm_walk_touch(w, assigns)
-    let notes = tc_su_notes(w.sites)
+    let notes = tc_su_notes(w.sites, w.withs)
     if notes.len() == 0 { return }
     let name_col = tc_clause_name_col(f)
     let at = "{diag_file_for_node(f)}:{node_line(f)}:{if name_col > 0 { name_col } else { node_col(f) }}"
     let edit = tc_su_fix(f)
     let fix_at = "{diag_file_for_node(f)}:{edit.line}:{edit.col}"
-    trace.log("blink.state_undeclared", "{at} `{shown}`: {notes.join("; ")}; fix: insert `{edit.text}` at {fix_at}")
+    let fix = if edit.old == "" { "insert `{edit.text}` at {fix_at}" } else { "replace `{edit.old}` at {fix_at} with `{edit.text}`" }
+    trace.log("blink.state_undeclared", "{at} `{shown}`: {notes.join("; ")}; fix: {fix}")
 }
 
-// The edit that adds State to the row of `f`: at the head of a row it has, else before its body.
-fn tc_su_fix(f: Int) -> BoundEdit {
+// The edit that adds State to the row of `f`: `old` at line:col becomes `text`, and an empty
+// `old` is an insert.
+type SuFix { line: Int, col: Int, old: Str, text: Str }
+
+// At the head of a row `f` has, else before its body. An empty row `! ()` is the one row that
+// takes no name beside it, so State goes in its place.
+fn tc_su_fix(f: Int) -> SuFix {
     let effs = node_effects(f)
     if effs != -1 && sublist_length(effs) > 0 {
         let e = sublist_get(effs, 0)
-        return BoundEdit { line: node_line(e), col: node_col(e), text: "State, " }
+        return SuFix { line: node_line(e), col: node_col(e), old: "", text: "State, " }
+    }
+    let row_line = node_empty_row_line(f)
+    if row_line != -1 {
+        let col = node_empty_row_col(f)
+        let src = diag_source_line(diag_file_for_node(f), row_line)
+        let end = node_empty_row_end_col(f)
+        let old = if end > col && end - 1 <= src.byte_len() { src.byte_slice(col - 1, end - 1) } else { "! ()" }
+        return SuFix { line: row_line, col: col, old: old, text: "! State" }
     }
     let b = node_body(f)
-    BoundEdit { line: node_line(b), col: node_col(b), text: "! State " }
+    SuFix { line: node_line(b), col: node_col(b), old: "", text: "! State " }
 }
 
 // The notes of E0552 (§4.16.1), in walk order: one for each module `let mut` the walk touched,
 // at its first write or else its first read, and one for each fn reached whose row has State
 // through a call that leads to no such binding.
 // A touch in a callee or a `with` names the call or `with` of the fn's own body that leads to it.
-fn tc_su_notes(sites: List[TmSite]) -> List[Str] {
+fn tc_su_notes(sites: List[TmSite], withs: Set[Int]) -> List[Str] {
     let mut first: Map[Str, Int] = Map()
     let mut order: List[Str] = []
     let mut decls: Set[Int] = Set()
@@ -54021,7 +54044,7 @@ fn tc_su_notes(sites: List[TmSite]) -> List[Str] {
     let mut notes: List[Str] = []
     for key in order {
         let s = sites.get(first.get(key) ?? 0).unwrap()
-        let lead = tc_su_through(s.via)
+        let lead = tc_su_through(s.via, withs)
         if s.name != "" {
             let verb = if s.writes { "writes" } else { "reads" }
             notes.push(if lead == "" { "{verb} `{s.name}` at {tc_su_at(s.node)}" } else { "{verb} `{s.name}` {lead}" })
@@ -54034,12 +54057,12 @@ fn tc_su_notes(sites: List[TmSite]) -> List[Str] {
 }
 
 // How a touch in a callee or a `with` is reached from the fn's own body, or "" for none.
-fn tc_su_through(lead: Option[Int]) -> Str {
+fn tc_su_through(lead: Option[Int], withs: Set[Int]) -> Str {
     let via = match lead {
         Some(v) => v
         None => return ""
     }
-    if node_kind(via) == NodeKind.WithBlock { return "through the `with` at {tc_su_at(via)}" }
+    if withs.contains(via) { return "through the `with` at {tc_su_at(tc_with_item_value(via))}" }
     let decl = tc_call_decl_node(via)
     // A built-in method, such as `for_each`, has no decl to name.
     let callee = if decl >= 0 { tc_tm_callee_shown(via, decl) } else if node_kind(via) == NodeKind.MethodCall { node_method(via) } else { "" }
