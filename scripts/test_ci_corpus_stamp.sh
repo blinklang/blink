@@ -3,7 +3,8 @@
 # corpus reads has changed: any tracked or new file edit busts the stamp, an
 # edit under the doc-only paths does not, a stamp never covers a tree edited
 # mid-run, a rewrite of an output file by another corpus run busts it, and so
-# does a child cap knob.
+# does a child cap knob. A sweep with a failing row never earns a stamp, so
+# the next ci runs it again and does not read the old failure.
 # Runs an unmodified copy of the script in a throwaway git repo, so it takes
 # seconds and never touches this checkout's build/.
 set -u
@@ -17,6 +18,18 @@ fail=0
 R="$WORK/repo"
 mkdir -p "$R/scripts" "$R/src" "$R/sections" "$R/decisions" "$R/docs" "$R/build"
 cp "$SCRIPT" "$R/scripts/" 2>/dev/null
+# Stand-ins for the two output checks: each passes when its output reports
+# every row passed, and the slice check also needs ci's slice list argument.
+cat > "$R/scripts/corpus_check.sh" <<'EOF'
+#!/bin/bash
+cd "$(dirname "$0")/.." && jq -e '.total > 0 and .passed == .total' build/corpus.json
+EOF
+cat > "$R/scripts/corpus_per_module_check.sh" <<'EOF'
+#!/bin/bash
+[ "$*" = "--slice scripts/corpus_per_module_slice.txt" ] || exit 2
+cd "$(dirname "$0")/.." && jq -e '.total > 0 and .passed == .total' build/corpus_per_module_slice.json
+EOF
+chmod +x "$R/scripts/corpus_check.sh" "$R/scripts/corpus_per_module_check.sh"
 cd "$R" || exit 2
 git init -q .
 git config user.email t@t
@@ -36,16 +49,21 @@ git commit -q -m init
 
 S=./scripts/ci_corpus_stamp.sh
 
-fresh() {
+PASSED='{"total":2,"passed":2,"files":[]}'
+
+# sweep CORPUS_JSON SLICE_JSON: begin, write the outputs, commit.
+sweep() {
     rm -f build/ci_corpus.stamp build/ci_corpus.pending
     $S begin >/dev/null 2>&1
     # The sweep writes its outputs between begin and commit.
     sleep 0.02
-    echo '{}' > build/corpus.json
-    echo '{}' > build/corpus_per_module_slice.json
+    printf '%s\n' "$1" > build/corpus.json
+    printf '%s\n' "$2" > build/corpus_per_module_slice.json
     sleep 0.02
     $S commit >/dev/null 2>&1
 }
+
+fresh() { sweep "$PASSED" "$PASSED"; }
 
 expect() {
     # expect pass|fail "label"
@@ -164,6 +182,21 @@ if BLINK_CHILD_TIMEOUT=5 $S check >/dev/null 2>&1; then
 else
     echo "FAIL: BLINK_CHILD_TIMEOUT busts the stamp"; fail=1
 fi
+
+# 11: a full sweep exits 0 with failing rows; only the output checks fail on them.
+sweep '{"total":2,"passed":1,"files":[]}' "$PASSED"
+rc=$?
+[ "$rc" = 0 ] || { echo "FAIL: commit after a failed check exits $rc"; fail=1; }
+if [ -e build/ci_corpus.pending ]; then
+    echo "FAIL: commit after a failed check left the pending file"; fail=1
+fi
+expect fail "corpus check failed -> no stamp"
+sweep "$PASSED" '{"total":2,"passed":1,"files":[]}'
+expect fail "per-module slice check failed -> no stamp"
+sweep '{"total":2,' "$PASSED"
+expect fail "malformed corpus.json -> no stamp"
+fresh
+expect pass "passing sweep after a failed one -> stamp"
 
 # override outputs
 fresh

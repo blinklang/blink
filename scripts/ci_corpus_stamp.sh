@@ -8,7 +8,10 @@
 #   key     print the sha256 of every input
 #   begin   drop the stamp, record the key before the sweep
 #   commit  keep that key as the stamp only if the tree is unchanged since
-#           begin, so an edit made mid-run never earns a stamp
+#           begin, so an edit made mid-run never earns a stamp, and the checks
+#           ci runs on the outputs pass. A sweep with failing rows still exits
+#           0 (corpus-check fails on them later), and a failure can come from
+#           the machine, not the tree, so it must run again next time
 #   check   exit 0 only if the stamp matches the key now and no output file
 #           was rewritten after it (another corpus run does that)
 #
@@ -44,6 +47,12 @@ key() {
     } | sha256sum | cut -d' ' -f1
 }
 
+# The same checks __ci runs after the sweep, so a stamp means ci passed them.
+outputs_pass() {
+    ./scripts/corpus_check.sh >/dev/null 2>&1 &&
+        ./scripts/corpus_per_module_check.sh --slice scripts/corpus_per_module_slice.txt >/dev/null 2>&1
+}
+
 case "${1:-}" in
     key)
         key
@@ -54,13 +63,16 @@ case "${1:-}" in
         key > "$PENDING"
         ;;
     commit)
-        if [ -f "$PENDING" ] && [ "$(cat "$PENDING")" = "$(key)" ]; then
+        if ! [ -f "$PENDING" ] || [ "$(cat "$PENDING")" != "$(key)" ]; then
+            rm -f "$PENDING" "$STAMP"
+            echo "ci_corpus_stamp: tree changed during the run, no stamp written"
+        elif ! outputs_pass; then
+            rm -f "$PENDING" "$STAMP"
+            echo "ci_corpus_stamp: the corpus checks failed, no stamp written"
+        else
             # The sweep wrote the outputs after begin; the stamp must be newer.
             mv "$PENDING" "$STAMP"
             touch "$STAMP"
-        else
-            rm -f "$PENDING" "$STAMP"
-            echo "ci_corpus_stamp: tree changed during the run, no stamp written"
         fi
         exit 0
         ;;

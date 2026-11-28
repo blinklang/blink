@@ -18,6 +18,11 @@ R="$WORK/repo"
 mkdir -p "$R/scripts" "$R/src" "$R/sections" "$R/build/gen1" "$R/tests"
 cp "$SRC/suites_in_corpus.sh" "$SRC/ci_corpus_stamp.sh" "$R/scripts/"
 cd "$R" || exit 2
+# The stamp's commit runs ci's output checks; this test's sweeps all pass them.
+for f in corpus_check.sh corpus_per_module_check.sh; do
+    printf '#!/bin/bash\nexit 0\n' > "scripts/$f"
+    chmod +x "scripts/$f"
+done
 cat > scripts/rewrite_suite_list.sh <<'EOF'
 #!/bin/bash
 echo tests/test_b.bl > build/rewrite_suite_list.txt
