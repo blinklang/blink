@@ -22,9 +22,19 @@
 # `build/native-cache`. Each file therefore runs with its own working directory
 # that carries symlinks to the real `tests/`, `src/`, `lib/` and `blink.toml`,
 # and a private `build/` whose `blink`/`blinkc` point at the compiler under
-# test. A private `build/` also means a private object cache, so concurrent
-# files cannot poison each other's cache entries. BLINK_ROOT is never exported:
-# `blink` finds its archive from realpath(argv[0]).
+# test. BLINK_ROOT is never exported: `blink` finds its archive from
+# realpath(argv[0]).
+#
+# Object cache: all builds of the sweep share the one cache that corpus.sh names
+# in BLINK_CORPUS_OBJ_CACHE. This includes the row's build and each build that
+# its test starts. Most rows compile the same std units, so a shared cache
+# saves those compiles. corpus.sh empties the cache at the start of the sweep,
+# so its size stays small. Sharing is safe for these reasons. A build uses an
+# entry only when the key and the recorded reads of the entry agree with its
+# inputs. A build compiles from a private copy of its C. A store is a rename,
+# so two rows that race on one key store the same bytes. A test that needs a
+# cold cache sets BLINK_CACHE_DIR to a dir of its own. With no
+# BLINK_CORPUS_OBJ_CACHE (a row run alone), the cache is off.
 #
 # A test's own scratch files go under $TMPDIR (compile_test_helpers.scratch_root).
 # Each file gets a TMPDIR of its own, removed when the file's row ends, so the
@@ -74,6 +84,8 @@
 #                         a build that imports the modules it holds links it
 #   BLINK_PER_MODULE      1 in the per-module mode, for the row's build and
 #                         every build its test starts through the CLI
+#   BLINK_CORPUS_OBJ_CACHE  absolute path of the sweep's object cache; each
+#                         build gets it as BLINK_CACHE_DIR (unset: cache off)
 set -u
 
 file="$1"
@@ -98,6 +110,7 @@ case "$mode" in
         ;;
     *) echo "corpus_one: unknown mode $mode" >&2; exit 2 ;;
 esac
+export BLINK_CACHE_DIR="${BLINK_CORPUS_OBJ_CACHE:-}"
 build_timeout="${CORPUS_BUILD_TIMEOUT:-900}"
 run_timeout="${CORPUS_RUN_TIMEOUT:-600}"
 
@@ -226,7 +239,6 @@ first_error=""
 (
     cd "$work" || exit 2
     unset BLINK_ROOT BLINK_BIN
-    export BLINK_CACHE_DIR=""
     export PATH="$ccdir:$PATH"
     child "$build_timeout" "$build_log.limit" "$blink_bin" "$build_cmd" "tests/$base.bl" -o "build/$base" --debug
 ) > "$build_log" 2>&1
@@ -253,8 +265,7 @@ else
     (
         cd "$work" || exit 2
         unset BLINK_ROOT BLINK_BIN
-        export BLINK_CACHE_DIR=""
-        child "$run_timeout" "$run_log.limit" "./build/$base"
+            child "$run_timeout" "$run_log.limit" "./build/$base"
     ) > "$run_log" 2>&1
     run_rc=$?
     run_limit=$(limit_line "$run_log.limit")
@@ -280,8 +291,7 @@ if [ "$status" = pass ]; then
         (
             cd "$work" || exit 2
             unset BLINK_ROOT BLINK_BIN
-            export BLINK_CACHE_DIR=""
-            child "$run_timeout" "$report.limit" "./build/$base" --test-json
+                    child "$run_timeout" "$report.limit" "./build/$base" --test-json
         ) > "$report" 2>/dev/null
         json_rc=$?
         rm -f "$report.limit"

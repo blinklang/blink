@@ -97,6 +97,13 @@ elif grep -q SELFTEST_DEBUG_INFO "$src"; then
     printf 'int main(void) { return 0; }\n' > "$out.c"
     cc -pipe -g -O0 -DBLINK_DEBUG -o "$out" "$out.c" || exit 1
     readelf -S "$out" > "$out.sections"
+elif grep -q SELFTEST_OBJ_CACHE "$src"; then
+    # The cache dir and cc --version line the build sees, then those the test
+    # binary sees, which a build the test starts would get.
+    stale=fresh
+    [ -e "${BLINK_CACHE_DIR:-/nonexistent}/stale" ] && stale=stale
+    echo "build ${BLINK_CACHE_DIR-unset} $stale $(cc --version | head -1)" >> "$SELFTEST_CACHE_OUT"
+    printf '#!/bin/sh\necho "run ${BLINK_CACHE_DIR-unset} $(cc --version | head -1)" >> "$SELFTEST_CACHE_OUT"\nexit 0\n' > "$out"
 elif grep -q SELFTEST_ENV "$src"; then
     printf '#!/bin/sh\necho "${BLINK_JOBS:-unset} ${GC_MARKERS:-unset}" >> "$SELFTEST_ENV_OUT"\nexit 0\n' > "$out"
 else
@@ -455,6 +462,39 @@ for run in "plain 0 1" "per-module 1 1" "slice 0 2 --per-module-slice $WORK/env.
         fail=1
     fi
 done
+# Every build of a sweep shares one object cache, emptied at the start of the
+# sweep; a row run alone has the cache off. The row's build runs the cc that
+# drops -g, and its --version line differs from the real cc's, so its objects
+# never serve a --debug build that a test starts with the real cc.
+echo '// SELFTEST_OBJ_CACHE' > "$R/tests/test_selftest_obj_cache.bl"
+printf 'tests/test_selftest_obj_cache.bl\n' > "$WORK/obj_cache.txt"
+real_cc_line=$(cc --version | head -1)
+cache="$(cd "$R" && pwd)/build/corpus/obj-cache"
+mkdir -p "$cache" && : > "$cache/stale"
+: > "$WORK/cache.out"
+(cd "$R" && SELFTEST_CACHE_OUT="$WORK/cache.out" CORPUS_COMPILER=fakec CORPUS_JOBS=2 \
+    ./scripts/corpus.sh --only "$WORK/obj_cache.txt" --no-lint) > "$WORK/out.log" 2>&1
+want_cache=$(printf 'build %s fresh corpus cc without -g: %s\nrun %s %s' "$cache" "$real_cc_line" "$cache" "$real_cc_line")
+got_cache=$(cat "$WORK/cache.out")
+if [ "$got_cache" = "$want_cache" ]; then
+    echo "PASS sweep-shares-one-fresh-obj-cache"
+else
+    echo "FAIL sweep-shares-one-fresh-obj-cache: saw [$got_cache], want [$want_cache]"
+    sed 's/^/    /' "$WORK/out.log"
+    fail=1
+fi
+: > "$WORK/cache.out"
+(cd "$R" && env -u BLINK_CORPUS_OBJ_CACHE BLINK_CACHE_DIR=/somewhere SELFTEST_CACHE_OUT="$WORK/cache.out" \
+    ./scripts/corpus_one.sh tests/test_selftest_obj_cache.bl fakec "$WORK/alone") > "$WORK/out.log" 2>&1
+want_cache=$(printf 'build  fresh corpus cc without -g: %s\nrun  %s' "$real_cc_line" "$real_cc_line")
+got_cache=$(cat "$WORK/cache.out")
+if [ "$got_cache" = "$want_cache" ]; then
+    echo "PASS row-alone-has-obj-cache-off"
+else
+    echo "FAIL row-alone-has-obj-cache-off: saw [$got_cache], want [$want_cache]"
+    sed 's/^/    /' "$WORK/out.log"
+    fail=1
+fi
 (cd "$R" && CORPUS_PER_MODULE=yes CORPUS_COMPILER=fakec ./scripts/corpus.sh --only "$WORK/all_pass.txt" --no-lint) > "$WORK/out.log" 2>&1
 expect "per-module-bad-value" 2 $?
 
