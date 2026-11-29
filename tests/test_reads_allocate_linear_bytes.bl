@@ -1,0 +1,343 @@
+// A read that loops until a file, a line, the input or n bytes are complete must cost bytes in
+// proportion to what it reads. The collector counts every byte it hands out, which bounds the
+// cost without timing the read. The rows at and around the 64 KB
+// read size, and the ones through a fifo, check the bytes against digests stored here.
+
+import sha256.{sha256_file_hex}
+import build_fs
+import std.io.{read_fully}
+import std.process.{Child, ChildLimits, SIGKILL}
+import std.time.{Duration}
+
+@ffi("GC_get_total_bytes", header: "gc.h")
+@trusted(audit: "Reads the collector's count of bytes allocated so far; takes no arguments and returns a size_t.")
+fn gc_total_bytes() -> U64 ! FFI {}
+
+@ffi("open", header: "fcntl.h")
+@trusted(audit: "Opens the test's fifo read-only; path is a NUL-terminated copy from ffi.scope() and flags is O_RDONLY, 0 on every host.")
+fn t_open(path: Ptr[U8], flags: I32) -> I32 ! FFI {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "Closes the fd t_open returned.")
+fn t_close(fd: I32) -> I32 ! FFI {}
+
+// Runs cmd and tells whether it succeeded. It never asserts, so a row whose setup fails still
+// gets to remove its directory before its asserts run.
+fn sh(cmd: Str) -> Bool ! Process.Spawn, IO.Eprint {
+    match process.run("sh", ["-c", cmd]) {
+        Ok(r) => {
+            if !r.success() { io.eprintln("{cmd}\n{r.err_out}") }
+            r.success()
+        }
+        Err(e) => {
+            io.eprintln("{cmd}\n{e}")
+            false
+        }
+    }
+}
+
+fn fresh_dir() -> Str ! Process.Spawn, IO.Eprint {
+    let r = process.run("mktemp", ["-d", "/tmp/blink_reads_linear.XXXXXX"]).unwrap()
+    assert(r.success())
+    r.out.trim()
+}
+
+fn remove(dir: Str) ! Process.Spawn, IO.Eprint {
+    assert(sh("rm -rf {dir}"))
+}
+
+// The first size bytes of the decimal numbers from 1 up, one per line: the same bytes on
+// every host, so their digests are stored below.
+fn counted_file(dir: Str, size: Int) -> Str ! Process.Spawn, IO.Eprint {
+    let path = "{dir}/counted_{size}.bin"
+    let _ = sh("seq 1 9999999 | head -c {size} > {path}")
+    path
+}
+
+fn counted_digest(size: Int) -> Str {
+    match size {
+        65535 => "edf99df45cc5c380ca3400807b5ac84867401c922466cd2b082bf469d1c4e4f7"
+        65536 => "0136344a2c720245d024fd969cb1051e9a577c5b64d91b881c4d9c658cf489b7"
+        65537 => "74dd8a92f6f1ba00d6b639a2280ff0e92385c828c384163e8347ba5ca7e7691d"
+        131072 => "dbcfc320cde24ed8649644d904e49b0be26aa7851ea3a859e146d350a9e22d57"
+        16777216 => "b58a985a2280d31732f24d3421a50ffda79ff6c747650ecaee350ff91cbce8f2"
+        _ => panic("no stored digest for {size} bytes")
+    }
+}
+
+fn random_file(dir: Str, size: Int) -> Str ! Process.Spawn, IO.Eprint {
+    let path = "{dir}/random.bin"
+    let _ = sh("head -c {size} /dev/urandom > {path}")
+    path
+}
+
+// The writer and the guard that feed one fifo read. The read's open waits for a writer; if
+// the writer dies before it opens the fifo, the guard opens it late and the read ends at once
+// in place of waiting forever. Both have a deadline, so neither outlives a stuck test.
+type Feeders {
+    writer: Child?
+    guard: Child?
+}
+
+fn feed_fifo(fifo: Str, write_cmd: Str) -> Feeders ! Process.Spawn {
+    let limit = ChildLimits { timeout: Some(Duration.seconds(30)), grace: Duration.seconds(0) }
+    // exec puts the command in place of its sh, so the kill in stop reaches the process that
+    // holds the fifo.
+    let writer = match process.spawn("sh", ["-c", "exec {write_cmd} > {fifo}"], limits: limit) {
+        Ok(c) => Some(c)
+        Err(_) => None
+    }
+    // The guard's sleep outlives the kill of its sh. With its output on /dev/null, it holds no
+    // pipe that the wait in stop reads to the end.
+    let guard_cmd = "exec </dev/null >/dev/null 2>&1; sleep 20 && : > {fifo}"
+    let guard = match process.spawn("sh", ["-c", guard_cmd], limits: limit) {
+        Ok(c) => Some(c)
+        Err(_) => None
+    }
+    Feeders { writer: writer, guard: guard }
+}
+
+// Kills the writer too, not only the guard: if the read stopped early, the writer blocks on a
+// full pipe and its wait would hang.
+fn stop(f: Feeders) ! Process.Spawn, Process.Signal {
+    for c in [f.writer, f.guard] {
+        match c {
+            Some(child) => {
+                let _ = process.signal(child, SIGKILL)
+                let _ = process.wait(child)
+            }
+            None => {}
+        }
+    }
+}
+
+// A chunked read that grows its result with push allocates 4x to 6x what it reads: each
+// 64 KB chunk, its trimmed copy, and the result buffer, whose doublings sum to 2x its final
+// capacity. That capacity is 2x the size just past a power of two, as in the 4 MB + 1 row.
+// A read whose cost grows as the square of the size passes 8x by 16 MB. Pipe reads give a few KB each, so the fifo rows check the bytes and not the
+// bytes allocated.
+let LINEAR_BOUND = 8
+
+// A regular file is read in one read of its stat size, which allocates the buffer and its
+// trimmed copy, 2x the file, plus one 64 KB chunk that finds the end. Each build hashes the
+// 7 MB blink binary, so the 4x of the chunked read is real time in every build.
+let REGULAR_BOUND = 3
+
+test "a file of 16 MB plus one byte is read and hashed with bytes allocated linear in its size" {
+    let dir = fresh_dir()
+    let size = 16 * 1048576 + 1
+    let path = random_file(dir, size)
+    let before = gc_total_bytes().to_int()
+    let all = build_fs.read_all(path)
+    let read_used = gc_total_bytes().to_int() - before
+    let digest = sha256_file_hex(path)
+    let hash_used = gc_total_bytes().to_int() - before - read_used
+    remove(dir)
+    let got = match all {
+        Some(b) => b.len()
+        None => -1
+    }
+    assert_eq(got, size)
+    assert(digest.is_some())
+    assert(read_used <= REGULAR_BOUND * size)
+    assert(hash_used <= REGULAR_BOUND * size)
+}
+
+test "a file of 16 MB plus one byte is read from an offset with bytes allocated linear in its size" {
+    let dir = fresh_dir()
+    let size = 16 * 1048576 + 1
+    let path = random_file(dir, size)
+    let before = gc_total_bytes().to_int()
+    let got = build_fs.read_from(path, 1)
+    let used = gc_total_bytes().to_int() - before
+    remove(dir)
+    assert_eq(got.len(), size - 1)
+    assert(used <= REGULAR_BOUND * size)
+}
+
+test "files just under, at, just past and at twice the 64 KB read size read whole" {
+    for size in [65535, 65536, 65537, 131072] {
+        let dir = fresh_dir()
+        let path = counted_file(dir, size)
+        let digest = sha256_file_hex(path)
+        let whole = build_fs.read_from(path, 0)
+        let all = build_fs.read_all(path)
+        let tail = build_fs.read_from(path, size - 1)
+        remove(dir)
+        assert_eq(digest, Some(counted_digest(size)))
+        assert_eq(whole.len(), size)
+        assert_eq(all, Some(whole))
+        assert_eq(tail.len(), 1)
+        assert_eq(tail.get(0), whole.get(size - 1))
+    }
+}
+
+// A /proc file is regular, but stat gives its size as 0, so its bytes all come from the reads
+// past the stat size. The same reads take the rest of a file that grew after its stat.
+test "a regular file whose stat size is short of its bytes reads whole" {
+    let status = build_fs.read_all("/proc/self/status")
+    let got = match status {
+        Some(b) => b.len()
+        None => -1
+    }
+    assert(got > 0)
+    assert(status.unwrap().to_str().unwrap().starts_with("Name:"))
+}
+
+test "an empty file and an offset at or past the end read as no bytes" {
+    let dir = fresh_dir()
+    let made = sh(": > {dir}/empty.bin && printf 0123456789 > {dir}/small.bin")
+    let digest = sha256_file_hex("{dir}/empty.bin")
+    let empty = build_fs.read_from("{dir}/empty.bin", 0).len()
+    let at_end = build_fs.read_from("{dir}/small.bin", 10).len()
+    let past_end = build_fs.read_from("{dir}/small.bin", 11).len()
+    remove(dir)
+    assert(made)
+    assert_eq(digest, Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+    assert_eq(empty, 0)
+    assert_eq(at_end, 0)
+    assert_eq(past_end, 0)
+}
+
+test "a negative offset reads as no bytes, not from the start" {
+    let dir = fresh_dir()
+    let made = sh("printf 0123456789 > {dir}/small.bin")
+    let got = build_fs.read_from("{dir}/small.bin", -1).len()
+    remove(dir)
+    assert(made)
+    assert_eq(got, 0)
+}
+
+test "a fifo, which has no size, reads whole" {
+    let dir = fresh_dir()
+    let size = 16777216
+    let src = counted_file(dir, size)
+    let fifo = "{dir}/pipe"
+    let made = sh("mkfifo {fifo}")
+    let mut got: Bytes? = None
+    if made {
+        let f = feed_fifo(fifo, "cat {src}")
+        // With no guard, a writer that never opens the fifo would leave the read waiting.
+        if f.guard.is_some() { got = build_fs.read_all(fifo) }
+        stop(f)
+    }
+    let digest = sha256_file_hex(src)
+    let want = build_fs.read_all(src)
+    remove(dir)
+    assert(made)
+    assert_eq(digest, Some(counted_digest(size)))
+    assert(want.is_some())
+    assert_eq(got, want)
+}
+
+test "a directory has no digest and no bytes" {
+    let dir = fresh_dir()
+    let digest = sha256_file_hex(dir)
+    let all = build_fs.read_all(dir)
+    let from = build_fs.read_from(dir, 0).len()
+    remove(dir)
+    assert_eq(digest, None)
+    assert_eq(all, None)
+    assert_eq(from, 0)
+}
+
+test "a missing file has no digest and no bytes" {
+    let dir = fresh_dir()
+    let digest = sha256_file_hex("{dir}/no_such_file")
+    let all = build_fs.read_all("{dir}/no_such_file")
+    let from = build_fs.read_from("{dir}/no_such_file", 0).len()
+    remove(dir)
+    assert_eq(digest, None)
+    assert_eq(all, None)
+    assert_eq(from, 0)
+}
+
+// A read_bytes clause over `data`. The position lives in a closure because a handler
+// operation cannot yet assign a captured `let mut`.
+fn reader_of(data: Bytes) -> Handler[IO.Read] {
+    let mut pos = 0
+    let next = fn(n: Int) -> Bytes {
+        let left = data.len() - pos
+        let take = if n < left { n } else { left }
+        let out = data.slice(pos, pos + take)
+        pos = pos + take
+        out
+    }
+    handler IO.Read {
+        fn read_bytes(n: Int) -> Bytes { next(n) }
+    }
+}
+
+fn filled(size: Int, byte: Int) -> Bytes {
+    let mut b = Bytes.new()
+    let mut i = 0
+    while i < size {
+        b.push(byte)
+        i += 1
+    }
+    b
+}
+
+// Each one-byte read through the handler allocates its own small value, so the read_line
+// bound allows a fixed cost per byte. Concat growth needs about n * n / 2 bytes.
+let PER_BYTE_BOUND = 256
+
+test "the derived read_line reads a 64 KB line with bytes allocated linear in its length" {
+    let size = 65536
+    let mut data = filled(size, 97)
+    data.push(10)
+    let mut used = 0
+    let mut got = 0
+    with reader_of(data) {
+        let before = gc_total_bytes().to_int()
+        let line = io.read_line()
+        used = gc_total_bytes().to_int() - before
+        got = line.unwrap().len()
+    }
+    assert_eq(got, size)
+    assert(used <= PER_BYTE_BOUND * size)
+}
+
+test "the derived read_all reads 4 MB plus one byte with bytes allocated linear in its length" {
+    let size = 4 * 1048576 + 1
+    let data = filled(size, 98)
+    let mut used = 0
+    let mut got = 0
+    with reader_of(data) {
+        let before = gc_total_bytes().to_int()
+        let all = io.read_all()
+        used = gc_total_bytes().to_int() - before
+        got = all.len()
+    }
+    assert_eq(got, size)
+    assert(used <= LINEAR_BOUND * size)
+}
+
+test "read_fully reads 16 MB whole through a fifo's short reads" {
+    let size = 16 * 1048576
+    let dir = fresh_dir()
+    let fifo = "{dir}/pipe"
+    let made = sh("mkfifo {fifo}")
+    let mut fd = -1
+    let mut got = -1
+    if made {
+        let f = feed_fifo(fifo, "head -c {size} /dev/zero")
+        if f.guard.is_some() {
+            with ffi.scope() as scope {
+                fd = t_open(scope.cstr(fifo), 0.to_i32()).to_int()
+            }
+        }
+        if fd >= 0 {
+            got = match read_fully(fd, size) {
+                Ok(b) => b.len()
+                Err(_) => -1
+            }
+            let _ = t_close(fd.to_i32())
+        }
+        stop(f)
+    }
+    remove(dir)
+    assert(made)
+    assert(fd >= 0)
+    assert_eq(got, size)
+}

@@ -471,57 +471,70 @@ pub fn same_bytes(a: Str, b: Str) -> Bool ! IO, FS.Read {
     }
 }
 
-// The whole file as bytes: a Str read would stop at the first NUL byte.
-fn read_all(path: Str) -> Option[Bytes] ! IO, FS.Read {
+// The whole file as bytes, or None when it cannot be opened or read. A Str read would stop at
+// the first NUL byte.
+pub fn read_all(path: Str) -> Option[Bytes] ! IO, FS.Read {
     let mut fd = -1
     with ffi.scope() as scope {
         fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
     }
     if fd < 0 { return None }
-    let mut all = Bytes.new()
-    let mut ok = true
-    let mut done = false
-    while ok && !done {
-        match read_bytes(fd, 1048576) {
-            Ok(b) => {
-                if b.len() == 0 {
-                    done = true
-                } else {
-                    all = all.concat(b)
-                }
-            }
-            Err(_) => { ok = false }
-        }
-    }
+    let (all, ok) = read_rest(fd, regular_size(path))
     let _ = bfs_close(fd.to_i32())
     if ok { Some(all) } else { None }
 }
 
-// The bytes of the file at path from offset on, or none when it cannot be opened. A reader
-// that tails a file another process appends to reads only what is new since its last read.
+// The bytes of the file at path from offset on. They are empty when the file cannot be opened,
+// when offset is negative or past the end, or when the seek fails. A reader that tails a file
+// another process appends to reads only what is new since its last read.
 pub fn read_from(path: Str, offset: Int) -> Bytes ! IO, FS.Read {
     let mut fd = -1
     with ffi.scope() as scope {
         fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
     }
-    let mut all = Bytes.new()
-    if fd < 0 { return all }
+    if fd < 0 { return Bytes.new() }
     // 0 is SEEK_SET on Linux and macOS.
-    let mut done = bfs_lseek(fd.to_i32(), offset, 0.to_i32()) != offset
-    while !done {
-        match read_bytes(fd, 1048576) {
-            Ok(b) => {
-                if b.len() == 0 {
-                    done = true
-                } else {
-                    all = all.concat(b)
-                }
-            }
-            Err(_) => { done = true }
-        }
+    let all = if offset >= 0 && bfs_lseek(fd.to_i32(), offset, 0.to_i32()) == offset {
+        read_rest(fd, regular_size(path) - offset).0
+    } else {
+        Bytes.new()
     }
     let _ = bfs_close(fd.to_i32())
     all
+}
+
+// The size stat gives for path when it names a regular file, else 0. Only a regular file has
+// a size that says how many bytes a read gives; a directory's size does not, and a fifo has
+// none.
+fn regular_size(path: Str) -> Int ! FS.Read {
+    match fs.stat(path) {
+        Ok(info) => if info.kind == FileKind.File { info.size } else { 0 }
+        Err(_) => 0
+    }
+}
+
+// The bytes from fd's position to the end, and false when a read failed (the bytes are then
+// those read before it). A hint above 0 is the size stat gave: one read of that size allocates
+// 2x the file, where 64 KB chunks allocate 4x, because read_bytes zeroes the size it asks for.
+// The chunk loop takes what the hint missed, such as a file that grew after its stat. push
+// doubles the capacity, so the loop stays linear in the size.
+fn read_rest(fd: Int, hint: Int) -> (Bytes, Bool) ! IO, FS.Read {
+    let mut all = Bytes.new()
+    if hint > 0 {
+        match read_bytes(fd, hint) {
+            Ok(first) => { all = first }
+            Err(_) => { return (all, false) }
+        }
+    }
+    loop {
+        match read_bytes(fd, 65536) {
+            Ok(chunk) => {
+                if chunk.len() == 0 { return (all, true) }
+                for c in chunk { all.push(c.to_int()) }
+            }
+            Err(_) => { return (all, false) }
+        }
+    }
 }
 
 // The path execvp runs for name, or "" when it finds none. An empty PATH entry is the working

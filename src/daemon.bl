@@ -7,7 +7,7 @@ import std.path.{path_join, path_dirname}
 import lexer.{Lex}
 import parser.{Parse, parser_want_interface_text, parser_defer_interface_text}
 import typecheck.{TypeCheck}
-import std.libc.{Pollfd, poll, read_bytes}
+import std.libc.{Pollfd, poll}
 import check_pipeline.{FrontEndReport, check_source_reporting, check_source_once, checked_inputs_changed, checked_inputs_reset, checked_probes_changed, checked_input_files, check_exit_code, check_status_line}
 import std_cache_key.{sorted_strs}
 import build_fs
@@ -285,21 +285,9 @@ fn daemon_input_stats() -> List[Int] ! IO, FS.Read {
     let mut stats: List[Int] = []
     for p in checked_input_files() {
         stats.push(build_fs.mtime_ms(p))
-        stats.push(daemon_file_size(p))
+        stats.push(build_fs.file_size(p))
     }
     stats
-}
-
-fn daemon_file_size(path: Str) -> Int ! IO, FS.Read {
-    let mut size = -1
-    with ffi.scope() as scope {
-        let file = daemon_open_read(scope.cstr(path), 0.to_i32()).to_int()
-        if file >= 0 {
-            size = daemon_lseek(file.to_i32(), 0, 2.to_i32())
-            unix_socket_close(file)
-        }
-    }
-    size
 }
 
 // ── Access ──────────────────────────────────────────────────────────
@@ -418,7 +406,7 @@ pub fn daemon_proc_identity(compiler: Str) -> Option[Str] ! IO, FS.Read, Net.Con
         Some(s) => s
         None => return None
     }
-    let environ = match daemon_read_all("/proc/self/environ") {
+    let environ = match build_fs.read_all("/proc/self/environ") {
         Some(b) => b
         None => return None
     }
@@ -441,7 +429,7 @@ pub fn daemon_proc_identity(compiler: Str) -> Option[Str] ! IO, FS.Read, Net.Con
         i = i + 1
     }
     let mut sb = StringBuilder.new()
-    sb.write("{image} {daemon_file_size("/proc/self/exe")} {build_fs.mtime_ms("/proc/self/exe")}\n")
+    sb.write("{image} {build_fs.file_size("/proc/self/exe")} {build_fs.mtime_ms("/proc/self/exe")}\n")
     for v in sorted_strs(vars) {
         sb.write("{v.byte_len()}\n{v}\n")
     }
@@ -457,7 +445,7 @@ fn daemon_shell_own_var(v: Str) -> Bool {
 
 // "<dev> <inode>" of the file mapped at offset 0 from path, from /proc/self/maps.
 fn daemon_mapped_image(path: Str) -> Option[Str] ! IO, FS.Read {
-    let maps = match daemon_read_all("/proc/self/maps") {
+    let maps = match build_fs.read_all("/proc/self/maps") {
         Some(b) => b
         None => return None
     }
@@ -485,32 +473,6 @@ fn daemon_mapped_image(path: Str) -> Option[Str] ! IO, FS.Read {
         }
     }
     None
-}
-
-// The whole of a file whose size stat does not give, as for a file under /proc.
-fn daemon_read_all(path: Str) -> Option[Bytes] ! IO, FS.Read {
-    let mut file = -1
-    with ffi.scope() as scope {
-        file = daemon_open_read(scope.cstr(path), 0.to_i32()).to_int()
-    }
-    if file < 0 {
-        return None
-    }
-    let mut all = Bytes.new()
-    loop {
-        match read_bytes(file, 65536) {
-            Ok(b) => {
-                if b.len() == 0 { break }
-                all = all.concat(b)
-            }
-            Err(_) => {
-                unix_socket_close(file)
-                return None
-            }
-        }
-    }
-    unix_socket_close(file)
-    Some(all)
 }
 
 // Why the daemon does not serve the client whose request root names this identity and these
@@ -630,11 +592,6 @@ fn daemon_gc_collect() ! FFI {}
 @trusted(audit: "Wraps waitpid(2). status is one I32 cell from ffi.scope(); options is fixed to WNOHANG, 1 on every host.")
 fn daemon_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 ! Process.Spawn {}
 
-// open(2) is bound twice so that a caller that only reads does not need the write row.
-@ffi("open", header: "fcntl.h")
-@trusted(audit: "Wraps open(2) with no mode. path is a NUL-terminated copy from ffi.scope(); flags is O_RDONLY, 0 on every host.")
-fn daemon_open_read(path: Ptr[U8], flags: I32) -> I32 ! FS.Read {}
-
 @ffi("open", header: "fcntl.h")
 @trusted(audit: "Wraps open(2) with no mode. path is a NUL-terminated copy from ffi.scope(); flags is O_WRONLY, 1 on every host.")
 fn daemon_open_write(path: Ptr[U8], flags: I32) -> I32 ! FS.Read, FS.Write {}
@@ -663,10 +620,6 @@ fn daemon_stream_peer_uid(fd: Int) -> Int ! Net.Connect {}
 @ffi("getuid", header: "unistd.h")
 @trusted(audit: "Wraps getuid(2). It takes nothing and can not fail.")
 fn daemon_getuid() -> U32 ! Env.Read {}
-
-@ffi("lseek", header: "unistd.h")
-@trusted(audit: "Wraps lseek(2). fd is one daemon_open_read returned; whence is fixed to SEEK_END, 2 on every host.")
-fn daemon_lseek(fd: I32, offset: Int, whence: I32) -> Int ! FS.Read {}
 
 @ffi("dup", header: "unistd.h")
 @trusted(audit: "Wraps dup(2). fd is 1 or 2, which the daemon holds open.")
