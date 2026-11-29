@@ -1,0 +1,1434 @@
+// How the checker treats closures, fn values and fn types. The sections share one file so that
+// the corpus builds and links the compiler front end once for all of them.
+
+import typecheck.{check_types, tc_lookup_node_tid, tc_resolve, tc_type_str, TypeCheck}
+import parser.{node_count, node_kind, node_name, Parse}
+import ast.{NodeKind}
+import compiler.{compile_to_program}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import lexer.{Lex}
+import typecheck_probe_helpers.{
+    typecheck_program, param_node_of, assert_param_type, messages_reported, typecheck_source,
+    problems_reported, line_of, errors_on_line, all_errors, probe_diag_names, assert_names,
+}
+import std.fs
+import std.io
+import compile_test_helpers
+
+// A generic call binds its type parameters from the whole argument list, not from the
+// arguments that happen to come first. `zz_sib_generic(closure, 7)` binds T to Int from
+// argument 1, so the closure's parameter at the T position has an answer — it is only
+// written down after the argument the answer comes from has been read.
+//
+// The spec asks for Hindley-Milner with bidirectional flow (sections/03_types.md 3.3) and
+// fixes no order on argument inference, so the same program must typecheck whichever side of
+// the call the closure is written on. Neither order worked: the closure argument claimed the
+// type parameter with the open position it had just been given, which then blocked the real
+// type the other argument carried.
+//
+// The control is the shape that genuinely has no answer: a type parameter no argument
+// binds. That one is still under-determined and is still reported (E0301), because the fix
+// must not settle a variable by inventing a type the program never named.
+
+fn assert_unreported(name: Str) ! IO.Print {
+    let msgs = messages_reported()
+    if msgs.contains(name) { io.println("FAIL: '{name}' is reported: {msgs}") }
+    assert(!msgs.contains(name))
+}
+
+fn assert_reported(name: Str) ! IO.Print {
+    let msgs = messages_reported()
+    if !msgs.contains(name) { io.println("FAIL: '{name}' is not reported; reports were: {msgs}") }
+    assert(msgs.contains(name))
+}
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn sibling_src() -> Str {
+    #"fn zz_sib_generic[T](f: fn(T, Str, Bool) -> Int, a: T) -> Int {
+    f(a, "s", true)
+}
+
+fn zz_sib_reverse[T](a: T, f: fn(T, Str, Bool) -> Int) -> Int {
+    f(a, "s", true)
+}
+
+fn zz_sib_middle[K](a: Str, f: fn(K, Bool) -> Int, b: K) -> Int {
+    f(b, true)
+}
+
+fn zz_sib_nested[T](f: fn(T, Str) -> Int, a: List[T]) -> Int {
+    f(a.get(0).unwrap(), "s")
+}
+
+fn zz_sib_unbound[T](f: fn(T) -> Int) -> Int {
+    9
+}
+
+type ZzSibHolder { n: Int }
+
+trait ZzSibRunner {
+    fn zz_run[T](self, f: fn(T, Str) -> Int, a: T) -> Int
+}
+
+impl ZzSibRunner for ZzSibHolder {
+    fn zz_run[T](self, f: fn(T, Str) -> Int, a: T) -> Int {
+        f(a, "s")
+    }
+}
+
+fn main() {
+    let _g = zz_sib_generic(fn(zzpa, zzpb, zzpc) -> Int { zzpb.len() }, 7)
+    let _r = zz_sib_reverse(7, fn(zzra, zzrb, zzrc) -> Int { zzrb.len() })
+    let _m = zz_sib_middle("x", fn(zzma, zzmb) -> Int { 1 }, true)
+    let _n = zz_sib_nested(fn(zzna, zznb) -> Int { zznb.len() }, ["a"])
+    let _u = zz_sib_unbound(fn(zzua) -> Int { 4 })
+    let zzh = ZzSibHolder { n: 1 }
+    let _q = zzh.zz_run(fn(zzqa, zzqb) -> Int { zzqb.len() }, 7)
+}
+"#
+}
+
+// The defect. T is bound to Int by argument 1, so the closure parameter at the T position
+// is Int and nothing about it is undetermined.
+test "a closure written before the argument that binds the type parameter is still inferred" {
+    let _p = typecheck_program("build/closure_sibling_first.bl", sibling_src())
+
+    assert_param_type("zzpa", "Int")
+}
+
+// The order that already worked. It stays working: the fix adds a second chance, it does
+// not move the first one.
+test "a closure written after the argument that binds the type parameter is inferred" {
+    let _p = typecheck_program("build/closure_sibling_second.bl", sibling_src())
+
+    assert_param_type("zzra", "Int")
+}
+
+// The binding argument may be on either side of the closure, so the rule cannot be
+// "look at the argument before" or "look at the argument after".
+test "the binding argument may sit past the closure in the list" {
+    let _p = typecheck_program("build/closure_sibling_middle.bl", sibling_src())
+
+    assert_param_type("zzma", "Bool")
+}
+
+// The type parameter reaches the later argument through a container. The binds a call
+// collects are structural, so the closure position gets the same answer.
+test "a type parameter bound through a later container argument reaches the closure" {
+    let _p = typecheck_program("build/closure_sibling_nested.bl", sibling_src())
+
+    assert_param_type("zzna", "Str")
+}
+
+// The positions the signature spells out are unaffected either way.
+test "the declared positions beside the type parameter keep their declared types" {
+    let _p = typecheck_program("build/closure_sibling_declared.bl", sibling_src())
+
+    assert_param_type("zzpb", "Str")
+    assert_param_type("zzpc", "Bool")
+    assert_param_type("zzmb", "Bool")
+}
+
+// A parameter with an answer is not a parameter the front end could not infer.
+test "an inferable closure parameter is not reported as under-determined" {
+    let _p = typecheck_program("build/closure_sibling_quiet.bl", sibling_src())
+
+    assert_unreported("zzpa")
+    assert_unreported("zzma")
+    assert_unreported("zzna")
+}
+
+// A method that declares its own type parameter is read the same way. The receiver answers
+// the impl's binders, never the method's, so the closure argument depends on the same
+// whole-list binds a free function's does.
+test "a generic method reads its closure argument from the whole argument list too" {
+    let _p = typecheck_program("build/closure_sibling_method.bl", sibling_src())
+
+    assert_param_type("zzqa", "Int")
+    assert_param_type("zzqb", "Str")
+    assert_unreported("zzqa")
+}
+
+// The control. No argument binds T here, so the closure parameter really is
+// under-determined and the fix must leave that report standing.
+test "a closure parameter no argument can bind is still reported as under-determined" {
+    let _p = typecheck_program("build/closure_sibling_unbound.bl", sibling_src())
+
+    assert_reported("zzua")
+}
+
+// A closure written as an argument takes its parameter types from the function type the
+// context declares. Where that declared type belongs to a generic that the call has not
+// substituted yet, only SOME of its positions name a type parameter: `fn(T, Str, Bool)`
+// says nothing about position 0 and says everything about positions 1 and 2.
+//
+// The seed was all-or-nothing, so one type parameter anywhere threw the whole signature
+// away and every position was left open. The closure's parameters then reached the body
+// walk with no type at all, which is an under-determined binding the front end reports,
+// and the reports name parameters the declaration had already spelled out.
+//
+// Every position is independent. A position that names a real type is published; a
+// position that names a type parameter is left open for inference, because a bare type
+// variable is invisible to the metavar machinery and could never be solved later.
+
+// A position the declaration left as a type parameter is open, not absent: it is bound and
+// stamped, and what it is stamped with is something inference can still settle.
+fn assert_param_stamped(name: Str) ! IO.Print {
+    let p = param_node_of(name)
+    let tid = tc_lookup_node_tid(p)
+    if tid < 0 { io.println("FAIL: parameter '{name}' carries no type at all") }
+    assert(tid >= 0)
+}
+
+
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn closure_src() -> Str {
+    #"fn zz_take_concrete(f: fn(Int, Str, Bool) -> Int) -> Int {
+    f(1, "s", true)
+}
+
+fn zz_take_six(f: fn(Int, Str, Bool, Int, Str, Bool) -> Int) -> Int {
+    f(1, "s", true, 2, "t", false)
+}
+
+fn zz_take_generic[T](f: fn(T, Str, Bool) -> Int, a: T) -> Int {
+    f(a, "s", true)
+}
+
+fn zz_take_generic_six[T](f: fn(T, Str, Bool, Int, Str, Bool) -> Int, a: T) -> Int {
+    f(a, "s", true, 2, "t", false)
+}
+
+fn main() {
+    let _c = zz_take_concrete(fn(zzca, zzcb, zzcc) -> Int { zzcb.len() })
+    let _a = zz_take_concrete(fn(zzaa: Int, zzab: Str, zzac: Bool) -> Int { zzab.len() })
+    let _s = zz_take_six(fn(zzsa, zzsb, zzsc, zzsd, zzse, zzsf) -> Int { zzsb.len() })
+    let _k: fn(Int, Str, Bool) -> Int = fn(zzka, zzkb, zzkc) -> Int { zzkb.len() }
+    let _g = zz_take_generic(fn(zzga, zzgb, zzgc) -> Int { zzgb.len() }, 7)
+    let _x = zz_take_generic_six(fn(zzxa, zzxb, zzxc, zzxd, zzxe, zzxf) -> Int { zzxb.len() }, 7)
+}
+"#
+}
+
+test "a closure argument takes every position of a declared function type" {
+    let _p = typecheck_program("build/closure_params_concrete.bl", closure_src())
+
+    assert_param_type("zzca", "Int")
+    assert_param_type("zzcb", "Str")
+    assert_param_type("zzcc", "Bool")
+}
+
+test "a closure that annotates its own parameters keeps those annotations" {
+    let _p = typecheck_program("build/closure_params_annotated.bl", closure_src())
+
+    assert_param_type("zzaa", "Int")
+    assert_param_type("zzab", "Str")
+    assert_param_type("zzac", "Bool")
+}
+
+// The old hint ladder read positions 0 and 1 and dropped the rest. Nothing may cap the
+// arity, so a six-parameter closure is stamped to its last position.
+test "no position is out of reach however many parameters a closure has" {
+    let _p = typecheck_program("build/closure_params_six.bl", closure_src())
+
+    assert_param_type("zzsa", "Int")
+    assert_param_type("zzsb", "Str")
+    assert_param_type("zzsc", "Bool")
+    assert_param_type("zzsd", "Int")
+    assert_param_type("zzse", "Str")
+    assert_param_type("zzsf", "Bool")
+}
+
+test "a closure under a function-typed let annotation takes every position" {
+    let _p = typecheck_program("build/closure_params_let.bl", closure_src())
+
+    assert_param_type("zzka", "Int")
+    assert_param_type("zzkb", "Str")
+    assert_param_type("zzkc", "Bool")
+}
+
+// The defect. `fn(T, Str, Bool)` names a type parameter at position 0 only, so positions 1
+// and 2 are as declared as any other signature's and must be published.
+test "a type parameter at one position does not erase the positions beside it" {
+    let _p = typecheck_program("build/closure_params_generic.bl", closure_src())
+
+    assert_param_type("zzgb", "Str")
+    assert_param_type("zzgc", "Bool")
+}
+
+test "the position that names a type parameter is left open rather than unbound" {
+    let _p = typecheck_program("build/closure_params_generic_open.bl", closure_src())
+
+    assert_param_stamped("zzga")
+}
+
+// Positions past the type parameter are declared too, so the arity rule and the type
+// parameter rule hold at the same time.
+test "a type parameter does not cap how far a generic signature is read" {
+    let _p = typecheck_program("build/closure_params_generic_six.bl", closure_src())
+
+    assert_param_type("zzxb", "Str")
+    assert_param_type("zzxc", "Bool")
+    assert_param_type("zzxd", "Int")
+    assert_param_type("zzxe", "Str")
+    assert_param_type("zzxf", "Bool")
+}
+
+// A parameter whose type the declaration spelled out cannot be reported as one the front
+// end could not infer; the declaration is where the answer was.
+test "no declared position is reported as impossible to infer" {
+    let _p = typecheck_program("build/closure_params_no_reports.bl", closure_src())
+
+    assert_unreported("zzgb")
+    assert_unreported("zzgc")
+    assert_unreported("zzxf")
+}
+
+// A `map` / `flat_map` closure with no `-> U` produces the type its body computes
+// (sections/03_types.md, closure inference). The rest of the expression that holds the call
+// reads that type, so a misuse of it is the same error as when the result is first bound to a
+// name: `xs.map(fn(v) { "{v}" }).get(0).unwrap() + 1` adds to a Str, wherever it is written.
+
+fn problem_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity != "warning" { n = n + 1 }
+    }
+    n
+}
+
+fn in_main(stmt: Str) -> Str {
+    let head = #"type Pt {
+    x: Int
+}
+
+fn named(v: Int) -> Result[Str, Str] {
+    Ok("n")
+}
+
+fn main() {
+    "#
+    head.concat(stmt).concat("\n}\n")
+}
+
+// The let-split form of each row reports this one problem.
+fn expect_only(path: Str, stmt: Str, want: Str) ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source(path, in_main(stmt))
+    let p = problems_reported()
+    assert(p.contains(want), "expected `{want}`, got:\n{p}")
+    assert(problem_count() == 1, "expected one problem, got:\n{p}")
+}
+
+test "an iterator chain's Str element added to an Int is refused" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_iter.bl", #"let _q = [1, 2].into_iter().map(fn(v) { "{v}" }).collect().get(0).unwrap() + 1"#,
+        "StrPlusUnsupported")
+}
+
+test "a List chain's Str element added to an Int is refused" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_list.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1"#, "StrPlusUnsupported")
+}
+
+test "a Str element is not a numeric operand of minus" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_minus.bl", in_main(#"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() - 1"#))
+    let p = problems_reported()
+    assert(p.contains("arithmetic `-` requires numeric operand, got Str"), "expected the Str operand refused, got:\n{p}")
+}
+
+test "a Str element compared with an Int names both types" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_eq.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() == 1"#,
+        "binary `==`: incompatible types Str and Int")
+}
+
+test "a Str element ordered against an Int names both types" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_lt.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() < 1"#,
+        "binary `<`: incompatible types Str and Int")
+}
+
+test "a method the Str element lacks is unresolved on Str" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_abs.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap().abs()"#,
+        "unresolved method `.abs` on type Str")
+}
+
+test "a field the Str element lacks is a missing field, not an untyped node" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_field.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap().x"#,
+        "`Str` has no field `x`")
+}
+
+test "a template hole reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_hole.bl", #"let _q = "{[1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1}""#, "StrPlusUnsupported")
+}
+
+test "a flat_map result reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_fmap.bl", #"let _q = [1, 2].flat_map(fn(v) { ["{v}"] }).get(0).unwrap() + 1"#, "StrPlusUnsupported")
+}
+
+test "a filter over a map result reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_filter.bl", #"let _q = [1, 2].map(fn(v) { "{v}" }).filter(fn(s) { s.len() > 0 }).get(0).unwrap() + 1"#,
+        "StrPlusUnsupported")
+}
+
+test "a map nested in a map reads the inner element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_nest.bl", #"let _q = [[1], [2]].map(fn(r) { r.map(fn(v) { "{v}" }) }).get(0).unwrap().get(0).unwrap() + 1"#,
+        "StrPlusUnsupported")
+}
+
+test "a closure's tail reads the element type of a map inside it" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_tail.bl", #"let _q = [[1], [2]].map(fn(r) { r.map(fn(v) { "{v}" }).get(0).unwrap() + 1 })"#,
+        "StrPlusUnsupported")
+}
+
+test "a statement-position call argument reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_stmt.bl", #"io.println("{[1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1}")"#, "StrPlusUnsupported")
+}
+
+test "an assigned value reads the element type" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_assign.bl", in_main(#"let mut z = 0
+    z = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1
+    io.println("{z}")"#))
+    let p = problems_reported()
+    assert(p.contains("StrPlusUnsupported"), "expected the Str `+` refused, got:\n{p}")
+}
+
+test "a returned value reads the element type" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_return.bl", in_main(#"let _q = 0
+}
+
+fn f() -> Int {
+    return [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1"#))
+    let p = problems_reported()
+    assert(p.contains("StrPlusUnsupported"), "expected the Str `+` refused, got:\n{p}")
+}
+
+test "an effectful closure's result reads its element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_eff.bl", #"let _q = [1, 2].map(fn(v) {
+        io.println("e")
+        "{v}"
+    }).get(0).unwrap() + 1"#, "StrPlusUnsupported")
+}
+
+test "a question mark on a Result element reads its Ok type" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_try.bl", in_main(#"let _q = 0
+}
+
+fn g() -> Result[Int, Str] {
+    let n = [1, 2].map(fn(v) { named(v) }).get(0).unwrap()? + 1
+    Ok(n)"#))
+    let p = problems_reported()
+    assert(p.contains("StrPlusUnsupported"), "expected the Str `+` refused, got:\n{p}")
+}
+
+test "an if condition reads the element type" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_if.bl", in_main(#"if [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1 > 0 { io.println("y") }"#))
+    let p = problems_reported()
+    assert(p.contains("StrPlusUnsupported"), "expected the Str `+` refused, got:\n{p}")
+    assert(p.contains("binary `>`: incompatible types Str and Int"), "expected the compare refused, got:\n{p}")
+}
+
+test "a while condition reads the element type" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_while.bl", in_main(#"while [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1 > 5 { io.println("y") }"#))
+    let p = problems_reported()
+    assert(p.contains("StrPlusUnsupported"), "expected the Str `+` refused, got:\n{p}")
+    assert(p.contains("binary `>`: incompatible types Str and Int"), "expected the compare refused, got:\n{p}")
+}
+
+test "a for iterable reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_for.bl", #"for c in [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1 { io.println("{c}") }"#,
+        "StrPlusUnsupported")
+}
+
+test "a match scrutinee reads the element type" {
+    expect_only("{compile_test_helpers.scratch_root()}/_tc_cord_match.bl", #"match [1, 2].map(fn(v) { "{v}" }).get(0).unwrap() + 1 {
+        _ => io.println("y")
+    }"#, "StrPlusUnsupported")
+}
+
+test "an error in the closure body is reported once" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_once.bl", in_main(#"let _q = [1, 2].map(fn(v) { v.nope() }).get(0).unwrap() + 1"#))
+    let mut n = 0
+    for d in diag_entries {
+        if d.message.contains("`.nope`") { n = n + 1 }
+    }
+    assert(n == 1, "expected `.nope` reported once, got:\n{problems_reported()}")
+}
+
+test "a well-typed closure result read in its own expression has no problems" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/_tc_cord_ok.bl", in_main(#"let a = [1, 2].map(fn(v) { v * 10 }).get(0).unwrap() + 1
+    let b = [1, 2].map(fn(v) { "{v}" }).get(0).unwrap().len() == 1
+    let c = [1, 2].map(fn(v) { Pt { x: v } }).get(1).unwrap().x < 3
+    io.println("{a} {b} {c}")"#))
+    let p = problems_reported()
+    assert(p == "", "expected no problems, got:\n{p}")
+}
+
+// A declared function type says what a closure's parameters are. That answer has to reach
+// the closure wherever the value is written, not only when the closure is the value itself.
+//
+// Two shapes put a node between the declaration and the closure. An `if`/`else` hands the
+// same expectation to both branch tails, and a List literal hands the element type to each
+// element. Both already distribute the expectation that way for every other kind of value;
+// the closure seed was simply not one of the things they handed down, so each closure
+// parameter was reported as impossible to infer even though the annotation spelled it out.
+//
+// The controls are the shapes that still have nothing to say: a closure in a branch under no
+// expectation at all, and a List literal with no annotation. Those parameters are genuinely
+// under-determined and are still reported (E0301).
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn nested_src() -> Str {
+    #"fn zz_nest_take(f: fn(Int, Str, Bool) -> Int) -> Int {
+    f(1, "s", true)
+}
+
+fn main() {
+    let zzpick = true
+    let _b: fn(Int, Str, Bool) -> Int = if zzpick {
+        fn(zzea, zzeb, zzec) -> Int { zzeb.len() }
+    } else {
+        fn(zzfa, zzfb, zzfc) -> Int { zzfb.len() }
+    }
+    let _l: List[fn(Int, Str, Bool) -> Int] = [fn(zzda, zzdb, zzdc) -> Int { zzdb.len() }]
+    let _m: List[fn(Int, Str, Bool) -> Int] = [
+        fn(zzga, zzgb, zzgc) -> Int { zzgb.len() },
+        fn(zzha, zzhb, zzhc) -> Int { zzhb.len() },
+    ]
+    let _n: List[fn(Int, Str, Bool) -> Int] = if zzpick {
+        [fn(zzia, zzib, zzic) -> Int { zzib.len() }]
+    } else {
+        []
+    }
+    let _a = zz_nest_take(if zzpick {
+        fn(zzja, zzjb, zzjc) -> Int { zzjb.len() }
+    } else {
+        fn(zzka, zzkb, zzkc) -> Int { zzkb.len() }
+    })
+    let _u = if zzpick {
+        fn(zzua) -> Int { 4 }
+    } else {
+        fn(zzva) -> Int { 5 }
+    }
+    let _w = [fn(zzwa) -> Int { 6 }]
+}
+"#
+}
+
+// MVCE A. Both branch tails are the value the annotation describes, so both closures take
+// every position the annotation names.
+test "an fn-typed annotation reaches a closure in each branch of an if" {
+    let _p = typecheck_program("build/closure_nested_if.bl", nested_src())
+
+    assert_param_type("zzea", "Int")
+    assert_param_type("zzeb", "Str")
+    assert_param_type("zzec", "Bool")
+    assert_param_type("zzfa", "Int")
+    assert_param_type("zzfb", "Str")
+    assert_param_type("zzfc", "Bool")
+}
+
+// MVCE B. The element type of the annotation is what each element is measured against.
+test "a List annotation reaches a closure written as an element" {
+    let _p = typecheck_program("build/closure_nested_list.bl", nested_src())
+
+    assert_param_type("zzda", "Int")
+    assert_param_type("zzdb", "Str")
+    assert_param_type("zzdc", "Bool")
+}
+
+// Every element, not only the first: the element type belongs to the list, not to a position.
+test "a List annotation reaches every closure element" {
+    let _p = typecheck_program("build/closure_nested_list_many.bl", nested_src())
+
+    assert_param_type("zzga", "Int")
+    assert_param_type("zzhb", "Str")
+    assert_param_type("zzhc", "Bool")
+}
+
+// The two shapes compose, because each one hands the expectation down to what it contains.
+test "an expectation reaches a closure inside a List inside a branch" {
+    let _p = typecheck_program("build/closure_nested_both.bl", nested_src())
+
+    assert_param_type("zzia", "Int")
+    assert_param_type("zzib", "Str")
+}
+
+// The expectation an argument position carries is the same expectation, so it descends the
+// same way.
+test "a parameter's declared function type reaches a closure in each branch of an argument" {
+    let _p = typecheck_program("build/closure_nested_arg.bl", nested_src())
+
+    assert_param_type("zzja", "Int")
+    assert_param_type("zzkb", "Str")
+}
+
+// A parameter the annotation spelled out cannot be reported as one nothing could infer.
+test "a closure parameter a nested expectation names is not reported as under-determined" {
+    let _p = typecheck_program("build/closure_nested_quiet.bl", nested_src())
+
+    assert_unreported("zzeb")
+    assert_unreported("zzdb")
+    assert_unreported("zzib")
+    assert_unreported("zzjb")
+}
+
+// The controls. Nothing declares these, so the parameters are genuinely under-determined and
+// the reports must stay.
+test "a closure in a branch under no expectation is still reported as under-determined" {
+    let _p = typecheck_program("build/closure_nested_control_if.bl", nested_src())
+
+    // The report lands on the binding and on the second branch: one report per inference
+    // root, and the first branch's parameter shares the binding's root.
+    assert_reported("_u")
+    assert_reported("zzva")
+}
+
+test "a closure in an unannotated List literal is still reported as under-determined" {
+    let _p = typecheck_program("build/closure_nested_control_list.bl", nested_src())
+
+    assert_reported("zzwa")
+}
+
+// A declared function type is a contract, and a closure written against it may spell its own
+// parameter types. When the two disagree the program says two different things about one
+// position, and only one of them can be true. The declaration wins, because it is what every
+// caller reads, so the closure's annotation is the error.
+//
+// Until this check existed the annotation was accepted in silence: the seed published the
+// declared signature, the closure's own mint spelled something else, and nothing ever compared
+// them. The parameter then carried the written type while every caller passed the declared one.
+//
+// The three positions that can hold the closure are all covered, because the declaration
+// reaches them by three different routes: written straight at the binding, carried into a
+// branch tail, and carried into a match arm.
+//
+// The controls are what must not change. An annotation that agrees reports nothing, and a
+// position the closure leaves unwritten still receives the declared type rather than a
+// complaint — the check is about contradiction, not about silence.
+
+fn assert_error_contains(want: Str) ! IO.Print {
+    let msgs = messages_reported()
+    if !msgs.contains(want) { io.println("FAIL: no error contains '{want}'; errors were: {msgs}") }
+    assert(msgs.contains(want))
+}
+
+fn assert_no_error_contains(want: Str) ! IO.Print {
+    let msgs = messages_reported()
+    if msgs.contains(want) { io.println("FAIL: an error contains '{want}': {msgs}") }
+    assert(!msgs.contains(want))
+}
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn contradiction_src() -> Str {
+    #"fn main() {
+    let ynpick = true
+    let _plain: fn(Int, Str) -> Int = fn(ynpa: Str, ynpb: Str) -> Int { ynpb.len() }
+    let _branch: fn(Int, Str) -> Int = if ynpick {
+        fn(ynia: Str, ynib: Str) -> Int { ynib.len() }
+    } else {
+        fn(ynja, ynjb) -> Int { ynjb.len() }
+    }
+    let _arm: fn(Int, Str) -> Int = match ynpick {
+        true => fn(ynma: Str, ynmb: Str) -> Int { ynmb.len() }
+        false => fn(ynna, ynnb) -> Int { ynnb.len() }
+    }
+    let _ok: fn(Int, Str) -> Int = fn(ynoa: Int, ynob: Str) -> Int { ynob.len() }
+    let _mix: fn(Int, Str) -> Int = fn(ynxa, ynxb: Str) -> Int { ynxb.len() }
+    let _ret: fn(Int, Str) -> Int = fn(ynra: Int, ynrb: Str) -> Str { ynrb }
+    let _sink = [_plain, _branch, _arm, _ok, _mix]
+    let _keep = _ret
+}
+"#
+}
+
+test "a closure parameter annotation contradicting the declared fn type is reported" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_error_contains("parameter 1 `ynpa`: declared type Int but written Str")
+}
+
+test "the contradiction is reported through an if branch" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_error_contains("parameter 1 `ynia`: declared type Int but written Str")
+}
+
+test "the contradiction is reported through a match arm" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_error_contains("parameter 1 `ynma`: declared type Int but written Str")
+}
+
+test "a closure return annotation contradicting the declared fn type is reported" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_error_contains("return type: declared type Int but written Str")
+}
+
+// An annotation that agrees with the declaration is the ordinary way to write this, and it
+// must stay silent — including the second position, which agrees in every row above too.
+test "a closure parameter annotation agreeing with the declared fn type is accepted" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_no_error_contains("`ynoa`")
+    assert_no_error_contains("`ynob`")
+    assert_no_error_contains("`ynpb`")
+    assert_param_type("ynoa", "Int")
+    assert_param_type("ynob", "Str")
+}
+
+// Leaving a position unwritten is not a contradiction. Those parameters still take the
+// declared type, which is the behaviour this check must not disturb.
+test "an unwritten closure parameter still receives the declared type" {
+    let _program = typecheck_program("build/tc_closure_param_ann_src.bl", contradiction_src())
+    assert_param_type("ynja", "Int")
+    assert_param_type("ynna", "Int")
+    assert_param_type("ynxa", "Int")
+    assert_param_type("ynxb", "Str")
+    assert_no_error_contains("`ynja`")
+    assert_no_error_contains("`ynna`")
+    assert_no_error_contains("`ynxa`")
+}
+
+// A declared function type says what a closure's parameters are, and a `match` used as a value
+// answers from its arms exactly as an `if` answers from its branch tails. The expectation
+// therefore owes every arm the same descent it already gives a branch.
+//
+// Both arm spellings are covered, because they reach the value differently. A braced arm body
+// is a Block, whose tail the descent already understood. A braceless arm body is an ExprStmt
+// wrapping the expression, and that wrapper is what used to stop the descent: it read the
+// wrapper as the value, found no closure there, and published nothing.
+//
+// Both positions are covered too. In value position the declaration is the binding's
+// annotation; in argument position it is the parameter's declared type, which additionally
+// needs the arm walked as a body, or the parameters are left carrying no type at all.
+//
+// The controls are the two things that must not change. An arm that answers with something
+// other than the declared type is still rejected, and a closure in an arm under no declaration
+// at all is still reported as impossible to infer.
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn match_src() -> Str {
+    #"fn zm_take(f: fn(Int, Str) -> Int) -> Int {
+    f(1, "s")
+}
+
+fn main() {
+    let zmpick = true
+    let _braced: fn(Int, Str) -> Int = match zmpick {
+        true => { fn(zmba, zmbb) -> Int { zmbb.len() } }
+        false => { fn(zmca, zmcb) -> Int { zmcb.len() } }
+    }
+    let _bare: fn(Int, Str) -> Int = match zmpick {
+        true => fn(zmda, zmdb) -> Int { zmdb.len() }
+        false => fn(zmea, zmeb) -> Int { zmeb.len() }
+    }
+    let _arg = zm_take(match zmpick {
+        true => { fn(zmfa, zmfb) -> Int { zmfb.len() } }
+        false => { fn(zmga, zmgb) -> Int { zmgb.len() } }
+    })
+    let zmwrong: fn(Int, Str) -> Int = match zmpick {
+        true => { 5 }
+        false => { fn(zmha, zmhb) -> Int { zmhb.len() } }
+    }
+    let zmfree = match zmpick {
+        true => { fn(zmua, zmub) -> Int { 4 } }
+        false => { fn(zmuc, zmud) -> Int { 5 } }
+    }
+    let _sink = [_braced, _bare, zmwrong]
+    let _keep = _arg
+    let _held = zmfree
+}
+"#
+}
+
+test "a declared fn type reaches a closure in a braced match arm" {
+    let _program = typecheck_program("build/tc_match_arm_closure_src.bl", match_src())
+    assert_param_type("zmba", "Int")
+    assert_param_type("zmbb", "Str")
+    assert_param_type("zmca", "Int")
+    assert_param_type("zmcb", "Str")
+}
+
+test "a declared fn type reaches a closure in a braceless match arm" {
+    let _program = typecheck_program("build/tc_match_arm_closure_src.bl", match_src())
+    assert_param_type("zmda", "Int")
+    assert_param_type("zmdb", "Str")
+    assert_param_type("zmea", "Int")
+    assert_param_type("zmeb", "Str")
+}
+
+test "a declared parameter type reaches a closure in a match arm in argument position" {
+    let _program = typecheck_program("build/tc_match_arm_closure_src.bl", match_src())
+    assert_param_type("zmfa", "Int")
+    assert_param_type("zmfb", "Str")
+    assert_param_type("zmga", "Int")
+    assert_param_type("zmgb", "Str")
+}
+
+// The descent hands the arms an expectation; it does not make them satisfy it.
+test "a match arm answering with the wrong type is still rejected" {
+    let _program = typecheck_program("build/tc_match_arm_closure_src.bl", match_src())
+    assert_reported("zmwrong")
+}
+
+// With no declaration anywhere there is nothing to hand down, and the parameters really are
+// under-determined. The report lands on the binding and on the second arm: one report per
+// inference root, and the first arm's parameters share the binding's root.
+test "a closure in a match arm under no declaration is still under-determined" {
+    let _program = typecheck_program("build/tc_match_arm_closure_src.bl", match_src())
+    assert_reported("zmfree")
+    assert_reported("zmuc")
+    assert_unreported("zmba")
+    assert_unreported("zmda")
+    assert_unreported("zmfa")
+}
+
+// A function type names the arity, the parameter types and the return type of every value that
+// may sit in that position. A closure or a named function placed there must have all three, or
+// the callee calls it with arguments it cannot take and reads back a value of the wrong type.
+//
+// Each site where a declared fn type meets a function value is covered for each way the two can
+// disagree: a call argument, a typed `let`, a struct-literal field, a return value, an
+// assignment to a typed `let mut`, and a list element under a declared element type. Named
+// functions and closures reach these sites by different routes, so both are probed.
+//
+// The controls are what must not change: a value that fits reports nothing, a generic function
+// named as a value is solved against the expected type (§3.3), a closure that leaves its
+// parameter types to the context still takes them from it, and keyword labels are erased in a
+// function type (§3.3).
+//
+// A rejected binding takes its declared type, so a later call through it is checked against
+// the declaration and reports nothing more.
+
+fn assert_mismatch_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(mismatch_src(), marker)
+    let msgs = errors_on_line(line)
+    if !msgs.contains(want) {
+        io.println("FAIL: no error on line {line} ({marker}) contains '{want}'; errors were:\n{all_errors()}")
+    }
+    assert(msgs.contains(want))
+}
+
+// A closure that writes a parameter type the slot contradicts is reported once, by the
+// closure check at the parameter, and not again by the position the closure sits in.
+fn assert_one_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(mismatch_src(), marker)
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.line == line { n = n + 1 }
+    }
+    if n != 1 { io.println("FAIL: line {line} ({marker}) must report one error, got {n}: {errors_on_line(line)}") }
+    assert_eq(n, 1)
+    assert_mismatch_error_at(marker, want)
+}
+
+fn assert_mismatch_clean_at(marker: Str) ! IO.Print {
+    let line = line_of(mismatch_src(), marker)
+    let msgs = errors_on_line(line)
+    if msgs != "" { io.println("FAIL: line {line} ({marker}) must report nothing, got: {msgs}") }
+    assert_eq(msgs, "")
+}
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn mismatch_src() -> Str {
+    #"type FvBox { f: fn(Int) -> () }
+
+fn fvapply(f: fn(Int) -> ()) { f(1) }
+fn fvapply_int(f: fn(Int) -> Int) -> Int { f(1) }
+fn fvapply_two(f: fn(Int, Int) -> Int) -> Int { f(1, 2) }
+fn fvtakes_str(s: Str) { let _ = s }
+fn fvstr_to_int(s: Str) -> Int { s.len() }
+fn fvint_to_str(i: Int) -> Str { "{i}" }
+fn fvint_to_int(i: Int) -> Int { i + 1 }
+fn fvtwo_ints(a: Int, b: Int) -> Int { a + b }
+fn fvidentity[T](x: T) -> T { x }
+fn fvlabelled(a: Int, -- b: Int) -> Int { a + b }
+
+fn fvret_named() -> fn(Int) -> Int { fvstr_to_int }  // R_RET_NAMED_PARAM
+fn fvret_arity() -> fn(Int) -> Int { fn(a: Int, b: Int) -> Int { a + b } }  // R_RET_CLOSURE_ARITY
+fn fvret_ok() -> fn(Int) -> Int { fvint_to_int }  // R_RET_OK
+
+fn main() {
+    fvapply(fn(a: Int, b: Int, c: Str) { let _ = c })  // R_ARG_CLOSURE_ARITY
+    fvapply(fvtakes_str)  // R_ARG_NAMED_PARAM
+    let _ = fvapply_int(fvint_to_str)  // R_ARG_NAMED_RETURN
+    let _ = fvapply_int(fvtwo_ints)  // R_ARG_NAMED_ARITY
+    let _ = fvapply_two(fn(a: Int) -> Int { a })  // R_ARG_CLOSURE_TOO_FEW
+    fvapply(fn(s: Str) { let _ = s })  // R_ARG_CLOSURE_PARAM
+
+    let fvg: fn(Int) -> Int = fvstr_to_int  // R_LET_NAMED_PARAM
+    let _ = fvg(1)  // R_LET_NO_CASCADE
+    let _fvh: fn(Int) -> Int = fvtwo_ints  // R_LET_NAMED_ARITY
+    let _fvi: fn(Int) -> Int = fvint_to_str  // R_LET_NAMED_RETURN
+    let _fvj: fn(Int) -> Int = fn(a: Int, b: Int) -> Int { a + b }  // R_LET_CLOSURE_ARITY
+
+    let _b1 = FvBox { f: fn(s: Str) { let _ = s } }  // R_FIELD_CLOSURE_PARAM
+    let _b2 = FvBox { f: fvtakes_str }  // R_FIELD_NAMED_PARAM
+    let _b3 = FvBox { f: fn(a: Int, b: Int) { let _ = a + b } }  // R_FIELD_CLOSURE_ARITY
+
+    let mut fvm: fn(Int) -> Int = fvint_to_int
+    fvm = fvstr_to_int  // R_ASSIGN_NAMED_PARAM
+    fvm = fn(i: Int) { i * 3 }  // R_OK_ASSIGN_CLOSURE
+    let _ = fvm(1)
+
+    let _fvl: List[fn(Int) -> Int] = [fvint_to_int, fvstr_to_int]  // R_LIST_NAMED_PARAM
+
+    let _ = fvapply_int(fvint_to_int)  // R_OK_NAMED
+    let _ = fvapply_int(fn(i: Int) -> Int { i * 2 })  // R_OK_CLOSURE
+    let _ = fvapply_int(fvidentity)  // R_OK_GENERIC
+    let _ = fvapply_int(fn(i) { i + 3 })  // R_OK_INFERRED_PARAM
+    let fvlet = fn(i: Int) { i + 4 }
+    let _ = fvapply_int(fvlet)  // R_OK_LET_BOUND_CLOSURE
+    let _ = fvapply_two(fvlabelled)  // R_OK_LABELS_ERASED
+    let _fvk: fn(Str) -> Str = fvidentity  // R_OK_GENERIC_LET
+    let _fvb = FvBox { f: fn(i: Int) { let _ = i } }  // R_OK_FIELD
+    let _fvn = [fvint_to_int, fn(i: Int) { i + 5 }]  // R_OK_LIST_CLOSURE_AFTER_NAMED
+    let fvc = true
+    let _fvo = if fvc { fvint_to_int } else { fn(i: Int) { i + 6 } }  // R_OK_IF_CLOSURE_AFTER_NAMED
+    let _ = fvret_named()
+    let _ = fvret_arity()
+    let _ = fvret_ok()
+}
+"#
+}
+
+test "a closure with the wrong arity is rejected as a call argument" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_ARG_CLOSURE_ARITY", "expects 1 parameter, got 3")
+    assert_mismatch_error_at("R_ARG_CLOSURE_TOO_FEW", "expects 2 parameters, got 1")
+}
+
+test "a closure parameter type the slot contradicts is reported once" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_one_error_at("R_ARG_CLOSURE_PARAM", "closure parameter 1 `s`: declared type Int but written Str")
+    assert_one_error_at("R_FIELD_CLOSURE_PARAM", "closure parameter 1 `s`: declared type Int but written Str")
+}
+
+test "a named fn with the wrong signature is rejected as a call argument" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_ARG_NAMED_PARAM", "parameter 1 expects Int, got Str")
+    assert_mismatch_error_at("R_ARG_NAMED_RETURN", "return type expects Int, got Str")
+    assert_mismatch_error_at("R_ARG_NAMED_ARITY", "expects 1 parameter, got 2")
+}
+
+test "a typed let rejects a function value with the wrong signature" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_LET_NAMED_PARAM", "parameter 1 expects Int, got Str")
+    assert_mismatch_error_at("R_LET_NAMED_ARITY", "expects 1 parameter, got 2")
+    assert_mismatch_error_at("R_LET_NAMED_RETURN", "return type expects Int, got Str")
+    assert_mismatch_error_at("R_LET_CLOSURE_ARITY", "expects 1 parameter, got 2")
+}
+
+test "a rejected typed let takes its declared type" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_clean_at("R_LET_NO_CASCADE")
+}
+
+test "a struct-literal field rejects a function value with the wrong signature" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_FIELD_CLOSURE_PARAM", "Int")
+    assert_mismatch_error_at("R_FIELD_NAMED_PARAM", "parameter 1 expects Int, got Str")
+    assert_mismatch_error_at("R_FIELD_CLOSURE_ARITY", "expects 1 parameter, got 2")
+}
+
+test "a return value must match the declared fn return type" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_RET_NAMED_PARAM", "parameter 1 expects Int, got Str")
+    assert_mismatch_error_at("R_RET_CLOSURE_ARITY", "expects 1 parameter, got 2")
+}
+
+test "assignment to a typed let mut rejects a function value with the wrong signature" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_ASSIGN_NAMED_PARAM", "parameter 1 expects Int, got Str")
+}
+
+test "a list element under a declared fn element type must match it" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_error_at("R_LIST_NAMED_PARAM", "parameter 1 expects Int, got Str")
+}
+
+test "function values that fit the expected type report nothing" {
+    let _p = typecheck_program("build/tc_fn_value_src.bl", mismatch_src())
+    assert_mismatch_clean_at("R_OK_NAMED")
+    assert_mismatch_clean_at("R_OK_CLOSURE")
+    assert_mismatch_clean_at("R_OK_GENERIC")
+    assert_mismatch_clean_at("R_OK_INFERRED_PARAM")
+    assert_mismatch_clean_at("R_OK_LET_BOUND_CLOSURE")
+    assert_mismatch_clean_at("R_OK_LABELS_ERASED")
+    assert_mismatch_clean_at("R_OK_GENERIC_LET")
+    assert_mismatch_clean_at("R_OK_FIELD")
+    assert_mismatch_clean_at("R_OK_ASSIGN_CLOSURE")
+    assert_mismatch_clean_at("R_OK_LIST_CLOSURE_AFTER_NAMED")
+    assert_mismatch_clean_at("R_OK_IF_CLOSURE_AFTER_NAMED")
+    assert_mismatch_clean_at("R_RET_OK")
+}
+
+// A closure that leaves out `-> R` still has a return type. Where a position declares the fn
+// type the closure must have, that declaration states R, and the body is held to it exactly as
+// a named fn's body is held to its own `-> R`: the tail, every `return e`, and a body with no
+// tail value at all.
+//
+// Before this check the body was held to the Void default of an omitted arrow, so a closure
+// whose body yields () passed where `fn(Int) -> Int` was expected, and the callee read back a
+// value nothing had written.
+//
+// With no declared type, the return comes from the body: a closure in a list literal is a
+// function that returns what its body computes, not a function that returns Void.
+//
+// The controls are what must not change. A tail that fits reports nothing; a diverging tail
+// fits any return (§3.3); a declared `()` return drops the tail value, as a named
+// `fn f() -> () { 42 }` does (§3.5 *Discarded copies*: the last statement of a function that
+// returns nothing drops its result); and the stdlib closure positions keep working.
+
+fn assert_closure_return_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(probe_src(), marker)
+    let msgs = errors_on_line(line)
+    if !msgs.contains(want) {
+        io.println("FAIL: no error on line {line} ({marker}) contains '{want}'; errors were:\n{all_errors()}")
+    }
+    assert(msgs.contains(want))
+}
+
+fn assert_closure_return_clean_at(marker: Str) ! IO.Print {
+    let line = line_of(probe_src(), marker)
+    let msgs = errors_on_line(line)
+    if msgs != "" { io.println("FAIL: line {line} ({marker}) must report nothing, got: {msgs}") }
+    assert_eq(msgs, "")
+}
+
+// The type typecheck gave the binder `name` (a `let` binding or a parameter).
+fn binder_type(name: Str) -> Str ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        let k = node_kind(i)
+        if (k == NodeKind.LetBinding || k == NodeKind.Param) && node_name(i) == name {
+            let tid = tc_lookup_node_tid(i)
+            if tid < 0 { return "<none>" }
+            return tc_type_str(tc_resolve(tid))
+        }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no binder '{name}'")
+    assert(false)
+    ""
+}
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn probe_src() -> Str {
+    #"type UcBox { f: fn(Int) -> Int }
+
+fn ucapply(f: fn(Int) -> Int) -> Int { f(1) }
+fn ucapply_unit(f: fn(Int) -> ()) { f(1) }
+fn ucapply_str(f: fn(Int) -> Str) -> Str { f(1) }
+fn ucident(i: Int) -> Int { i }
+
+fn main() {
+    let _ = ucapply(fn(i: Int) { let _ = i })  // R_UNIT_BODY
+    let _ = ucapply(fn(i) { let _ = i })  // R_UNIT_BODY_INFERRED_PARAM
+    let _ = ucapply(fn(i: Int) { "{i}" })  // R_TAIL_WRONG
+    let _ = ucapply(fn(i: Int) {
+        if i > 0 { return "pos" }  // R_RETURN_WRONG
+        i
+    })
+    let _ = ucapply(fn(i: Int) { if i > 0 { "a" } else { "b" } })  // R_IF_TAIL_WRONG
+    let _ = ucapply(fn(i: Int) {
+        match i {  // R_MATCH_TAIL_WRONG
+            0 => "zero"
+            _ => "other"
+        }
+    })
+    let _ = ucapply(fn(i: Int) { { "{i}" } })  // R_BLOCK_TAIL_WRONG
+    let _ = ucapply_str(fn(i: Int) { i })  // R_STR_EXPECTED_INT_TAIL
+    let _ucf: fn(Int) -> Int = fn(i: Int) { let _ = i }  // R_LET_UNIT_BODY
+    let _ucb = UcBox { f: fn(i: Int) { let _ = i } }  // R_FIELD_UNIT_BODY
+    let _ucl1 = [ucident, fn(i: Int) { "{i}" }]  // R_LIST_NAMED_THEN_CLOSURE
+    let _ucl2 = [fn(i: Int) { "{i}" }, ucident]  // R_LIST_CLOSURE_THEN_NAMED
+    let _ucl3 = [
+        fn(i: Int) { i },
+        fn(i: Int) { "{i}" },  // R_LIST_TWO_CLOSURES
+    ]
+    let _uci = if true { ucident } else { fn(i: Int) { "{i}" } }  // R_IF_NAMED_ELSE_CLOSURE
+
+    let _ = ucapply(fn(i: Int) { i + 1 })  // R_OK_TAIL
+    let _ = ucapply(fn(i) { i + 1 })  // R_OK_TAIL_INFERRED_PARAM
+    let _ = ucapply(fn(i: Int) {
+        if i > 0 { return i }  // R_OK_RETURN
+        0
+    })
+    let _ = ucapply(fn(i: Int) { if i > 0 { i } else { 0 } })  // R_OK_IF_TAIL
+    let _ = ucapply(fn(i: Int) { if i > 0 { return i } loop { } })  // R_OK_NEVER_TAIL
+    ucapply_unit(fn(i: Int) { i + 1 })  // R_OK_UNIT_DROPS_INT_TAIL
+    ucapply_unit(fn(i: Int) { let _ = i })  // R_OK_UNIT_BODY
+    let _ucg: fn(Int) -> Int = fn(i: Int) { i * 2 }  // R_OK_LET
+    let _ucc = UcBox { f: fn(i: Int) { i * 3 } }  // R_OK_FIELD
+    let ucxs = [1, 2, 3]
+    let _ucm = ucxs.map(fn(x) { x + 1 })  // R_OK_MAP
+    let _ucfl = ucxs.filter(fn(x) { x > 1 })  // R_OK_FILTER
+    ucxs.for_each(fn(x) { let _ = x })  // R_OK_FOR_EACH
+    ucxs.for_each(fn(x) { x + 1 })  // R_OK_FOR_EACH_DROPS_TAIL
+    let _ucs = ucxs.fold(0, fn(a, x) { a + x })  // R_OK_FOLD
+
+    let _ucl4 = [ucident, fn(i: Int) { i + 1 }]  // R_OK_LIST_MIXED
+    let _ucl5 = [fn(i: Int) { i }, fn(i: Int) { i * 2 }]  // R_OK_LIST_CLOSURES
+    let _uci2 = if true { ucident } else { fn(i: Int) { i + 1 } }  // R_OK_IF_MIXED
+    let uclist = [fn(i: Int) { i }]
+    let ucfirst = uclist.get(0).unwrap()
+    let ucn = ucfirst(1)
+    let _ = ucn
+}
+"#
+}
+
+test "a body that yields () is rejected where the declared return is Int" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_error_at("R_UNIT_BODY", "declared return type Int but body returns")
+    assert_closure_return_error_at("R_UNIT_BODY_INFERRED_PARAM", "declared return type Int but body returns")
+    assert_closure_return_error_at("R_LET_UNIT_BODY", "declared return type Int but body returns")
+    assert_closure_return_error_at("R_FIELD_UNIT_BODY", "declared return type Int but body returns")
+}
+
+test "a tail of the wrong type is rejected against the declared return" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_error_at("R_TAIL_WRONG", "return value type Str does not match function `closure` return type Int")
+    assert_closure_return_error_at("R_IF_TAIL_WRONG", "Str")
+    assert_closure_return_error_at("R_MATCH_TAIL_WRONG", "Str")
+    assert_closure_return_error_at("R_BLOCK_TAIL_WRONG", "Str")
+    assert_closure_return_error_at("R_STR_EXPECTED_INT_TAIL", "return value type Int does not match function `closure` return type Str")
+}
+
+test "closures that share one type with their neighbours must return what those return" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_error_at("R_LIST_NAMED_THEN_CLOSURE", "Str")
+    assert_closure_return_error_at("R_LIST_CLOSURE_THEN_NAMED", "Str")
+    assert_closure_return_error_at("R_LIST_TWO_CLOSURES", "Str")
+    assert_closure_return_error_at("R_IF_NAMED_ELSE_CLOSURE", "Str")
+    assert_closure_return_clean_at("R_OK_LIST_MIXED")
+    assert_closure_return_clean_at("R_OK_LIST_CLOSURES")
+    assert_closure_return_clean_at("R_OK_IF_MIXED")
+    assert_eq(binder_type("_ucl5"), "List[Fn(Int) -> Int]")
+}
+
+test "a return of the wrong type is rejected against the declared return" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_error_at("R_RETURN_WRONG", "return value type Str does not match function `closure` return type Int")
+}
+
+test "bodies that fit the declared return report nothing" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_clean_at("R_OK_TAIL")
+    assert_closure_return_clean_at("R_OK_TAIL_INFERRED_PARAM")
+    assert_closure_return_clean_at("R_OK_RETURN")
+    assert_closure_return_clean_at("R_OK_IF_TAIL")
+    assert_closure_return_clean_at("R_OK_NEVER_TAIL")
+    assert_closure_return_clean_at("R_OK_LET")
+    assert_closure_return_clean_at("R_OK_FIELD")
+}
+
+test "a declared () return drops the tail value" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_clean_at("R_OK_UNIT_DROPS_INT_TAIL")
+    assert_closure_return_clean_at("R_OK_UNIT_BODY")
+    assert_closure_return_clean_at("R_OK_FOR_EACH_DROPS_TAIL")
+}
+
+test "stdlib closure positions keep their inferred returns" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_closure_return_clean_at("R_OK_MAP")
+    assert_closure_return_clean_at("R_OK_FILTER")
+    assert_closure_return_clean_at("R_OK_FOR_EACH")
+    assert_closure_return_clean_at("R_OK_FOLD")
+    assert_eq(binder_type("_ucm"), "List[Int]")
+}
+
+test "a closure with no declared type returns what its body computes" {
+    let _p = typecheck_program("build/tc_uc_ret_src.bl", probe_src())
+    assert_eq(binder_type("uclist"), "List[Fn(Int) -> Int]")
+    assert_eq(binder_type("ucn"), "Int")
+}
+
+// A type name nothing declares is `error[UnknownType]` in every position that writes a type.
+// Name resolution walked function signatures, bodies and type declarations, but not a
+// closure's own parameter and return annotations, so the same undeclared name was refused in
+// a declaration and lowered to a free type variable in a closure, where it unifies with
+// anything.
+//
+// A reserved builtin name that the type lowering cannot place is the same hole from the other
+// side: name resolution accepted it as known, lowering made it a free type variable, and a
+// `Str` passed to an `F32` parameter type checked. Whatever such a name turns out to be, a
+// `Str` argument to it must be refused.
+//
+// F32 is a built-in the spec names and the compiler does not build yet, and F64 is claimed by
+// the compiler without a spec entry. Calling either "unknown" would be false, so their report
+// says the name is reserved and not yet supported. When F32 lands, its row flips on purpose.
+//
+// The report also names the line of the annotation, so the writer can find it.
+
+fn unknown_type_reports(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "UnknownType" && d.message.contains(name) { n = n + 1 }
+    }
+    n
+}
+
+fn unknown_type_line(name: Str) -> Int {
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "UnknownType" && d.message.contains(name) { return d.line }
+    }
+    -1
+}
+
+fn errors_naming(text: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.message.contains(text) { n = n + 1 }
+    }
+    n
+}
+
+fn report_names() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        out = out.concat("[{d.severity}] {d.name} at {d.line}: {d.message}\n")
+    }
+    out
+}
+
+fn assert_unknown_type_reported(label: Str, name: Str) ! IO.Print {
+    if unknown_type_reports(name) < 1 {
+        io.println("FAIL: {label}: no UnknownType names '{name}'. Reports:\n{report_names()}")
+    }
+    assert(unknown_type_reports(name) >= 1)
+}
+
+fn assert_not_reported(label: Str, name: Str) ! IO.Print {
+    if unknown_type_reports(name) != 0 {
+        io.println("FAIL: {label}: UnknownType names '{name}' and must not. Reports:\n{report_names()}")
+    }
+    assert_eq(unknown_type_reports(name), 0)
+}
+
+fn assert_line(label: Str, name: Str, line: Int) ! IO.Print {
+    if unknown_type_line(name) != line {
+        io.println("FAIL: {label}: UnknownType for '{name}' is not on line {line}. Reports:\n{report_names()}")
+    }
+    assert_eq(unknown_type_line(name), line)
+}
+
+fn unknown_type_says(name: Str, text: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "UnknownType" && d.message.contains(name) && d.message.contains(text) { n = n + 1 }
+    }
+    n
+}
+
+fn assert_says(label: Str, name: Str, text: Str) ! IO.Print {
+    if unknown_type_says(name, text) < 1 {
+        io.println("FAIL: {label}: no UnknownType for '{name}' says '{text}'. Reports:\n{report_names()}")
+    }
+    assert(unknown_type_says(name, text) >= 1)
+}
+
+fn assert_refused(label: Str, text: Str) ! IO.Print {
+    if errors_naming(text) < 1 {
+        io.println("FAIL: {label}: no error names '{text}'. Reports:\n{report_names()}")
+    }
+    assert(errors_naming(text) >= 1)
+}
+
+// One probe, compiled once: the typecheck name tables are process-global and are not reset
+// between compiles, so a second probe would read the first one's declarations. The line
+// numbers the rows below assert are the probe's own: line 1 is the signature, line 16 the
+// first closure.
+fn compile_the_probe() ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        let path = "build/unknown_type_in_closure_probe.bl"
+        let src = "fn zq_located(p: ZqMissingParam) -> Int \{ 1 \}\n\ntype ZqDeclared \{\n    x: Int\n\}\n\nfn zq_takes_f32(x: F32) -> F32 \{ x \}\nfn zq_takes_f64(x: F64) -> F64 \{ x \}\n\nfn zq_generic[T](v: T) -> T \{\n    let k = fn(y: T) -> T \{ y \}\n    k(v)\n\}\n\nfn main() \{\n    let a = fn(x: ZqMissingClosureParam) -> Int \{ 1 \}\n    let b = fn(x: Int) -> ZqMissingClosureRet \{ x \}\n    let c = fn(d: ZqDeclared) -> Int \{ d.x \}\n    let _f = zq_takes_f32(\"s\")\n    let _g = zq_takes_f64(\"s\")\n    let _h = zq_generic(1)\n    let _n = a(1) + c(ZqDeclared \{ x: 2 \})\n    let _m = b(3)\n\}\n"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        let _ = fs.delete(path)
+        check_types(program)
+    }
+}
+
+test "an undeclared type in a closure parameter annotation is reported" {
+    compile_the_probe()
+    assert_unknown_type_reported("closure parameter", "ZqMissingClosureParam")
+}
+
+test "an undeclared type in a closure return annotation is reported" {
+    compile_the_probe()
+    assert_unknown_type_reported("closure return", "ZqMissingClosureRet")
+}
+
+test "an undeclared type is reported on the line of its annotation" {
+    compile_the_probe()
+    assert_line("fn parameter", "ZqMissingParam", 1)
+    assert_line("closure parameter", "ZqMissingClosureParam", 16)
+}
+
+test "a Str argument to an F32 parameter is refused" {
+    compile_the_probe()
+    assert_refused("F32 parameter", "F32")
+}
+
+test "a Str argument to an F64 parameter is refused" {
+    compile_the_probe()
+    assert_refused("F64 parameter", "F64")
+}
+
+test "a declared type and an enclosing binder in a closure are not undeclared" {
+    compile_the_probe()
+    assert_not_reported("declared type in closure", "ZqDeclared")
+    assert_not_reported("enclosing binder in closure", "`T`")
+}
+
+test "an F32 annotation is reported as reserved and not yet supported" {
+    compile_the_probe()
+    assert_says("F32 parameter", "F32", "not yet supported")
+}
+
+test "an F64 annotation is reported as reserved and not yet supported" {
+    compile_the_probe()
+    assert_says("F64 parameter", "F64", "not yet supported")
+}
+
+// `map` and `flat_map` with a closure that names no `-> U` type the call from what the
+// closure's body computes (sections/03_types.md, forward inference from the body), never from
+// the receiver's element. A body whose type nothing can determine is reported, not defaulted
+// (decisions/under-determined-types.md).
+
+fn str_map_then_add_int_src() -> Str {
+    #"fn main() {
+    let xs = [1, 2, 3]
+    let s = xs.map(fn(v: Int) { "{v}" })
+    let y = s.get(0).unwrap()
+    let _z = y + 1
+}
+"#
+}
+
+fn iter_map_collect_then_add_int_src() -> Str {
+    #"fn main() {
+    let it = [1, 2].into_iter().map(fn(v) { "{v}" }).collect()
+    let _q = it.get(0).unwrap() + 1
+}
+"#
+}
+
+fn annotated_let_disagrees_src() -> Str {
+    #"fn main() {
+    let s: List[Str] = [1].map(fn(v) { v })
+    io.println("{s.len()}")
+}
+"#
+}
+
+fn join_on_int_map_src() -> Str {
+    #"fn main() {
+    let s = [1].map(fn(v) { v })
+    io.println(s.join(","))
+}
+"#
+}
+
+fn int_annotation_on_str_map_src() -> Str {
+    #"fn main() {
+    let s: List[Int] = [1].map(fn(v) { "{v}" })
+    io.println("{s.len()}")
+}
+"#
+}
+
+fn join_on_str_map_src() -> Str {
+    #"fn main() {
+    io.println([1, 2].map(fn(v) { "{v}" }).join(","))
+}
+"#
+}
+
+fn join_on_int_map_same_expression_src() -> Str {
+    #"fn main() {
+    io.println([1].map(fn(v) { v }).join(","))
+}
+"#
+}
+
+fn flat_map_closure_returns_option_src() -> Str {
+    #"fn main() {
+    let s = [1].flat_map(fn(v) { Some(v) })
+    io.println("{s.len()}")
+}
+"#
+}
+
+fn undetermined_body_src() -> Str {
+    #"fn main() {
+    let s = [1, 2].map(fn(v) { [] })
+    io.println("{s.len()}")
+}
+"#
+}
+
+fn tuple_map_destructure_src() -> Str {
+    #"fn main() {
+    let pairs = ["a", "b"].map(fn(w) { (w, 1) })
+    for (word, count) in pairs { io.println("{word} {count}") }
+}
+"#
+}
+
+fn named_fn_map_src() -> Str {
+    #"fn chars2(s: Str) -> List[Str] { [s] }
+fn main() {
+    for row in ["ab"].map(chars2) { for (i, c) in row.enumerate() { io.println("{i}{c}") } }
+}
+"#
+}
+
+test "a Str-producing map closure types the call List[Str]" {
+    assert_names("Str + Int after map", probe_diag_names("tc_lmr_str", str_map_then_add_int_src()), "StrPlusUnsupported")
+}
+
+test "an Iterator map closure types the collected list from its body" {
+    assert_names("collect then + 1", probe_diag_names("tc_lmr_iter", iter_map_collect_then_add_int_src()), "StrPlusUnsupported")
+}
+
+test "a let annotation that disagrees with the closure body is reported" {
+    assert_names("List[Str] = Int map", probe_diag_names("tc_lmr_ann", annotated_let_disagrees_src()), "TypeError")
+}
+
+test "join on a map whose closure returns Int is reported" {
+    assert_names("join on List[Int]", probe_diag_names("tc_lmr_join", join_on_int_map_src()), "TypeError")
+}
+
+test "a List[Int] annotation on a Str-producing map is reported" {
+    assert_names("List[Int] = Str map", probe_diag_names("tc_lmr_ann_int", int_annotation_on_str_map_src()), "TypeError")
+}
+
+test "join reads a Str-producing map in the same expression as List[Str]" {
+    assert_names("map then join", probe_diag_names("tc_lmr_join_str", join_on_str_map_src()), "")
+}
+
+test "join in the same expression as an Int-producing map is reported" {
+    assert_names("map then join on Int", probe_diag_names("tc_lmr_join_int", join_on_int_map_same_expression_src()), "TypeError")
+}
+
+test "an unannotated flat_map closure that returns no List is reported" {
+    assert_names("flat_map to Some", probe_diag_names("tc_lmr_fm_opt", flat_map_closure_returns_option_src()), "TypeError")
+}
+
+test "a closure body with no determinable type is CannotInferType" {
+    assert_names("map to []", probe_diag_names("tc_lmr_ud", undetermined_body_src()), "CannotInferType")
+}
+
+test "a tuple-producing map closure destructures in a for loop" {
+    assert_names("tuple map", probe_diag_names("tc_lmr_tuple", tuple_map_destructure_src()), "")
+}
+
+test "a named fn passed to map types the call from its return" {
+    assert_names("map(chars2)", probe_diag_names("tc_lmr_named", named_fn_map_src()), "")
+}
