@@ -1,0 +1,2481 @@
+// How cname spells C symbols: functions, types, mono instances, impl methods, locals, string
+// literals, effect slots, carrier tags and runtime names, and why no two of them collide. The
+// sections share one file so that the corpus builds and links the compiler front end once for all
+// of them.
+
+import builtin_effects.{
+    builtin_effect_tree_roots, builtin_effect_children, builtin_ev_roots, builtin_ev_slot,
+    builtin_op_roots, builtin_op_place, is_builtin_op_root, builtin_op_root_of_handle,
+    builtin_vector_performing_roots, builtin_root_has_handler_ops, is_builtin_effect_handle,
+    builtin_effect_handle,
+}
+import cname.{
+    c_builtin_effect_roots, c_ev_field_name, c_typedef_name, c_seg_top, c_seg_inner,
+    cname_mark_runtime_owned, cname_mark_transparent_newtype, c_ev_param_name, c_ev_current,
+    c_builtin_effect_slot, c_ffi_symbol, c_fn_decl_name, c_global_name, c_mono_fn_name,
+    c_promote_walker_name, c_impl_method_symbol, c_impl_method_name, c_impl_method_name_q,
+    c_display_dispatch_name, c_local_name, c_field_name, c_string_literal, c_container_ctor,
+    c_runtime_helper, c_sited_fault_symbol, c_overflow_builtin, c_int_min_macro, c_int_literal,
+    c_panic_dispatcher, c_mint_local, c_is_minted_temp, c_cell_name, cname_reset,
+    c_ensures_result_name, c_old_snapshot_name, c_mono_type_c_name, c_decl_for_tid,
+    c_capture_cell_fill_name, c_capture_table_name, c_capture_word_walker_name,
+    c_promote_closure_walker_name, c_range_debug_name, c_range_clone_name, c_vtable_type_name,
+    c_effect_default_op_name, c_builtin_derived_op_name, c_kops_table_name,
+    cname_is_transparent_newtype, cname_is_runtime_owned, c_str_const, c_str_cps_plus1,
+    c_tid_derive_method_name, c_enum_tag_member, c_enum_payload_member, c_tuple_member,
+    c_type_decl_name, c_type_decl_tag, c_derive_method_name, c_variant_discriminant,
+    c_variant_member_name, c_variant_field_path, td_guard_name, td_guard_open_lines,
+    td_guard_close_line, td_forward_guard_name, td_forward_decl_lines, c_module_header_guard,
+    c_module_header_name, c_module_private_header_guard, c_module_private_header_name,
+    c_program_types_header_guard, c_program_types_header_name, c_values_eq_name,
+}
+import typecheck.{
+    tc_builtin_effect_paths, is_builtin_namespace, builtin_op_rows, make_handler_type,
+    tc_type_decl_nodes, make_fn_type, make_metavar, make_list_type, make_set_type,
+    make_iterator_type, make_channel_type, make_handle_type, make_ptr_type, make_map_type,
+    make_typevar, make_tuple_type, tc_impl_instance_stem, tc_impl_method_stem, TyKind,
+    check_types, TypeCheck, make_struct_instance_type, make_option_type, lookup_named_type,
+    TYPE_INT, TYPE_STR, tc_enum_has_payload, make_result_type,
+}
+import cname_test_helpers.{
+    assert_eq_str, find_decl, tid_of, compile_probe, compile_pkg_probe, find_impl, harvest_tids,
+    probe_complaint_since,
+}
+import compiler.{compile_to_program, reset_compiler_state}
+import ast.{NodeKind}
+import diagnostics.{
+    diag_is_ice_seg, ICE_SEG_UNSOLVED_TYPEVAR, Diag, diag_entry_count, diag_truncate,
+    ICE_SEG_UNHANDLED_KIND, ICE_SEG_TID_OUT_OF_RANGE,
+}
+import std.str.{str_from_code_point}
+import lexer.{Lex}
+import parser.{Parse, node_fields, sublist_get, node_name, sublist_length}
+import layout.{
+    layout_of, Position, c_type_of, layout_reset, enum_tag_tid, ensure_typedef_for,
+    layout_take_typedefs,
+}
+import std.io
+import compile_test_helpers
+
+// Every list of built-in effect roots comes from the one table in src/builtin_effects.bl.
+// The rows below pin each list to its contents and order, and hold the lists to each other,
+// so a row that moves, or a column that one list reads and another does not, fails here.
+
+// The lists themselves are compared; the joined text only names a mismatch.
+fn assert_list(label: Str, got: List[Str], want: List[Str]) ! IO.Print {
+    if got != want { assert_eq_str(label, got.join(" | "), want.join(" | ")) }
+    assert_eq(got, want)
+}
+
+// The number of tree roots whose value in a column is not -1.
+fn count_placed(places: List[Int]) -> Int {
+    let mut n = 0
+    for p in places {
+        if p >= 0 { n = n + 1 }
+    }
+    n
+}
+
+// The archive is compiled against a shorter evidence vector than a user unit sees, so these
+// eight stay first and in this order; a new root may only follow them.
+test "the evidence vector order is the archive's prefix" {
+    let prefix = ["IO", "FS", "Net", "Crypto", "Rand", "Time", "Env", "Process"]
+    let ev = builtin_ev_roots()
+    assert(ev.len() >= prefix.len())
+    assert_list("ev prefix", ev.slice(0, prefix.len()), prefix)
+    assert_list("cname reads the table", c_builtin_effect_roots(), ev)
+}
+
+// A gap in a column would drop the roots after it from the generated order, and a repeat
+// would put two roots at one place; both fail here.
+test "each column numbers its roots 0, 1, 2 with no gap and no repeat" {
+    let mut slots: List[Int] = []
+    let mut places: List[Int] = []
+    for root in builtin_effect_tree_roots() {
+        slots.push(builtin_ev_slot(root))
+        places.push(builtin_op_place(root))
+    }
+    let ev = builtin_ev_roots()
+    assert_eq(ev.len(), count_placed(slots))
+    let mut i = 0
+    while i < ev.len() {
+        assert_eq(builtin_ev_slot(ev.get(i).unwrap()), i)
+        i = i + 1
+    }
+    let ops = builtin_op_roots()
+    assert_eq(ops.len(), count_placed(places))
+    i = 0
+    while i < ops.len() {
+        assert_eq(builtin_op_place(ops.get(i).unwrap()), i)
+        assert(is_builtin_op_root(ops.get(i).unwrap()))
+        i = i + 1
+    }
+}
+
+test "a name that is no built-in effect finds nothing" {
+    assert_eq(builtin_ev_slot("Nope"), -1)
+    assert_eq(builtin_op_place("Nope"), -1)
+    assert(!is_builtin_op_root("Nope"))
+    assert(builtin_effect_children("Nope").is_none())
+    assert(!builtin_root_has_handler_ops("Nope"))
+    assert_eq(builtin_effect_handle("Nope"), "")
+    assert(!is_builtin_effect_handle("Nope"))
+    assert(!is_builtin_effect_handle(""))
+    assert_eq(builtin_op_root_of_handle(""), "")
+    assert_eq(builtin_op_root_of_handle("nope"), "")
+    assert_eq(builtin_ev_slot("Arena"), -1)
+}
+
+test "the effect tree keeps the order of section 4.3" {
+    assert_list("tree roots", builtin_effect_tree_roots(), ["Arena", "FS", "Net", "DB", "IO", "Env", "Time", "Rand", "Crypto", "Process", "State", "Async"])
+    assert_list("paths", tc_builtin_effect_paths(), [
+        "Arena",
+        "FS", "FS.Read", "FS.Write", "FS.Delete", "FS.Watch",
+        "Net", "Net.Connect", "Net.Listen", "Net.DNS",
+        "DB", "DB.Read", "DB.Write",
+        "IO", "IO.Print", "IO.Eprint", "IO.Log", "IO.Read",
+        "Env", "Env.Read", "Env.Write", "Env.Exit",
+        "Time", "Time.Read", "Time.Sleep",
+        "Rand",
+        "Crypto", "Crypto.Hash", "Crypto.Sign", "Crypto.Encrypt", "Crypto.Decrypt",
+        "Process", "Process.Spawn", "Process.Signal",
+        "State",
+        "Async",
+    ])
+    assert_list("leaf", builtin_effect_children("Rand") ?? ["none"], [])
+}
+
+// The compiler emits the default bodies and vtables of these roots in this order, and loads
+// their operation modules by handle.
+test "the roots with compiler-laid-out operations keep their order" {
+    assert_list("op roots", builtin_op_roots(), ["FS", "Process", "Rand"])
+    assert_eq(builtin_op_root_of_handle("fs"), "FS")
+    assert_eq(builtin_op_root_of_handle("process"), "Process")
+    assert_eq(builtin_op_root_of_handle("rand"), "Rand")
+    assert_eq(builtin_op_root_of_handle("io"), "")
+}
+
+test "the roots with handler operations and the roots that perform through the vector" {
+    let mut with_ops: List[Str] = []
+    for root in builtin_effect_tree_roots() {
+        if builtin_root_has_handler_ops(root) { with_ops.push(root) }
+    }
+    assert_list("handler ops", with_ops, ["FS", "IO", "Env", "Time", "Rand", "Process"])
+    assert_list("vector", builtin_vector_performing_roots(), ["IO", "FS", "Time", "Env", "Process"])
+}
+
+test "the handles of the built-in effects" {
+    let mut handles: List[Str] = []
+    for root in builtin_effect_tree_roots() {
+        let h = builtin_effect_handle(root)
+        if h != "" { handles.push(h) }
+    }
+    assert_list("handles", handles, ["fs", "net", "io", "env", "time", "rand", "process", "async"])
+    for h in handles {
+        assert(is_builtin_effect_handle(h))
+        assert_eq(is_builtin_namespace(h), 1)
+    }
+    assert(!is_builtin_effect_handle("trace"))
+}
+
+test "the lists agree with each other" {
+    assert_eq(builtin_op_roots().len(), 3)
+    for root in builtin_op_roots() {
+        assert(builtin_ev_slot(root) >= 0)
+        assert(builtin_root_has_handler_ops(root))
+        assert(builtin_op_rows(root).len() > 0)
+        assert_eq(builtin_op_root_of_handle(builtin_effect_handle(root)), root)
+    }
+    assert_eq(builtin_vector_performing_roots().len(), 5)
+    for root in builtin_vector_performing_roots() {
+        assert(builtin_ev_slot(root) >= 0)
+        assert_eq_str("field of {root}", c_ev_field_name(make_handler_type(root)), builtin_effect_handle(root))
+    }
+}
+
+// Golden names for the Option/Result/Tuple carrier typedefs and the segment
+// spellers behind them. A segment at TOP position (a mono argument) spells
+// Pascal case; at INNER position (inside a carrier) it spells the lowercase C
+// tag. Expected bytes come from the pinned compiler's C, except the rows labelled
+// "unmarked": those pin cname's default before the owner sets a mark, a state the
+// pinned compiler never emits because it decides by type name.
+
+fn single_probe_src_carrier_tags() -> Str {
+    #"import std.traits.{ConversionError}
+type Point { x: Int, y: Int }
+type Box[T] { v: T }
+type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+type Tree[T] {
+    Leaf
+    Node(v: T)
+}
+fn tree_len(t: Tree[Int]) -> Int { 0 }
+fn map_len(mp: Map[Str, Int]) -> Int { 0 }
+effect Ctx { }
+fn tpl_len(tp: Template[Point]) -> Option[Template[Point]] { Some(tp) }
+fn ctx_len(tp: Template[Ctx]) -> Int { tp.count() }
+type Errno {
+    Errno(code: Int)
+}
+type Pid {
+    Pid(v: Int)
+}
+fn main() {
+    let b: Box[Int] = Box { v: 1 }
+    let t: Tree[Int] = Tree.Node(1)
+    let _tl = tree_len(t)
+    let o: Option[Int] = Some(1)
+    let os: Option[Str] = Some("s")
+    let oc: Option[Char] = Some('a')
+    let r: Result[Int, Str] = Ok(1)
+    let rv: Result[Void, Str] = Ok(())
+    let rc: Result[I8, ConversionError] = Ok(1)
+    let op: Option[Point] = Some(Point { x: 1, y: 2 })
+    let oo: Option[Option[Int]] = Some(Some(1))
+    let ob: Option[Box[Int]] = Some(b)
+    let ol: Option[List[Int]] = Some([1])
+    let om: Option[Map[Str, Int]] = None
+    let _ml = map_len(Map())
+    let ot: Option[Tree[Int]] = Some(t)
+    let rs: Result[Shape, Point] = Ok(Shape.Circle(1))
+    let tu: (Int, Str) = (1, "a")
+    let tu2: (Point, Bool, Float) = (Point { x: 1, y: 2 }, true, 1.0)
+    let tu3: ((Int, Int), Char) = ((1, 2), 'a')
+    let tuo: (Option[Int], Result[Int, Str]) = (Some(1), Ok(1))
+    let te: (Errno, Int) = (Errno.Errno(1), 2)
+    let tpid: (Pid, Int) = (Pid.Pid(1), 2)
+    let oe: Option[Errno] = Some(Errno.Errno(1))
+    let re: Result[Int, Errno] = Err(Errno.Errno(1))
+    io.println("{tu.0} {te.1} {tpid.1}")
+}
+"#
+}
+
+fn mymod_src_carrier_tags() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Box2[T] { v: T }
+pub type Kind {
+    Aa
+    Bb(v: Int)
+}
+"#
+}
+
+fn pkg_main_src_carrier_tags() -> Str {
+    #"import mymod.{Ngx, Box2, Kind}
+fn main() {
+    let n = Ngx { n: 1 }
+    let b: Box2[Int] = Box2 { v: 1 }
+    let on: Option[Ngx] = Some(n)
+    let ok: Option[Kind] = Some(Kind.Bb(1))
+    let ob: Option[Box2[Int]] = Some(b)
+    let rn: Result[Ngx, Str] = Ok(n)
+    let tn: (Ngx, Int) = (n, 1)
+    io.println("{tn.1}")
+}
+"#
+}
+
+test "Option carrier over scalars, containers and structs" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    assert_eq_str("Option[Int]", c_typedef_name(tid_of(m, "Option[Int]")), "blink_Option_int")
+    assert_eq_str("Option[Str]", c_typedef_name(tid_of(m, "Option[Str]")), "blink_Option_str")
+    assert_eq_str("Option[Char]", c_typedef_name(tid_of(m, "Option[Char]")), "blink_Option_char")
+    assert_eq_str("Option[List[Int]]", c_typedef_name(tid_of(m, "Option[List[Int]]")), "blink_Option_list")
+    assert_eq_str("Option[Map[Str, Int]]", c_typedef_name(tid_of(m, "Option[Map[Str, Int]]")), "blink_Option_map")
+    assert_eq_str("Option[Point]", c_typedef_name(tid_of(m, "Option[Point]")), "blink_Option_4Point")
+    assert_eq_str("Option[Option[Int]]", c_typedef_name(tid_of(m, "Option[Option[Int]]")), "blink_Option_Option_int")
+    assert_eq_str("Option[Box[Int]]", c_typedef_name(tid_of(m, "Option[Box[Int]]")), "blink_Option_4Box_0Int")
+    assert_eq_str("Option[Tree[Int]]", c_typedef_name(tid_of(m, "Option[Tree[Int]]")), "blink_Option_4Tree_0Int")
+}
+
+test "Result carrier: Result_<ok>_<err>, Void spells void" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    assert_eq_str("Result[Int, Str]", c_typedef_name(tid_of(m, "Result[Int, Str]")), "blink_Result_int_str")
+    assert_eq_str("Result[Void, Str]", c_typedef_name(tid_of(m, "Result[(), Str]")), "blink_Result_void_str")
+    assert_eq_str("Result[Shape, Point]", c_typedef_name(tid_of(m, "Result[Shape, Point]")), "blink_Result_4Shape_4Point")
+    let ce = tc_type_decl_nodes.get("ConversionError") ?? -1
+    cname_mark_runtime_owned(ce)
+    assert_eq_str("Result[I8, ConversionError]", c_typedef_name(tid_of(m, "Result[I8, ConversionError]")), "blink_Result_i8_ConversionError")
+}
+
+test "tuple carrier: Tuple<n>_<inner tags>" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    assert_eq_str("(Int, Str)", c_typedef_name(tid_of(m, "(Int, Str)")), "blink_Tuple2_int_str")
+    assert_eq_str("(Point, Bool, Float)", c_typedef_name(tid_of(m, "(Point, Bool, Float)")), "blink_Tuple3_4Point_bool_double")
+    assert_eq_str("((Int, Int), Char)", c_typedef_name(tid_of(m, "((Int, Int), Char)")), "blink_Tuple2_Tuple2_int_int_char")
+    assert_eq_str("(Option[Int], Result[Int, Str])", c_typedef_name(tid_of(m, "(Option[Int], Result[Int, Str])")), "blink_Tuple2_Option_int_Result_int_str")
+}
+
+test "a marked transparent newtype spells int inside a tuple only" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    assert_eq_str("(Pid, Int) unmarked", c_typedef_name(tid_of(m, "(Pid, Int)")), "blink_Tuple2_4Pid_int")
+    assert_eq_str("(Errno, Int) unmarked", c_typedef_name(tid_of(m, "(Errno, Int)")), "blink_Tuple2_4Errno_int")
+    cname_mark_transparent_newtype(find_decl(NodeKind.TypeDef, "Errno", ""))
+    assert_eq_str("(Errno, Int) marked", c_typedef_name(tid_of(m, "(Errno, Int)")), "blink_Tuple2_int_int")
+    assert_eq_str("Option[Errno]", c_typedef_name(tid_of(m, "Option[Errno]")), "blink_Option_4Errno")
+    assert_eq_str("Result[Int, Errno]", c_typedef_name(tid_of(m, "Result[Int, Errno]")), "blink_Result_int_4Errno")
+}
+
+test "module structs keep their module inside a carrier" {
+    let m = compile_pkg_probe("cname_carrier_tags", "cnamecarrier", mymod_src_carrier_tags(), pkg_main_src_carrier_tags())
+    assert_eq_str("Option[Ngx]", c_typedef_name(tid_of(m, "Option[Ngx]")), "blink_Option_5mymod_Ngx")
+    assert_eq_str("Option[Kind]", c_typedef_name(tid_of(m, "Option[Kind]")), "blink_Option_5mymod_Kind")
+    assert_eq_str("Option[Box2[Int]]", c_typedef_name(tid_of(m, "Option[Box2[Int]]")), "blink_Option_5mymod_Box2_0Int")
+    assert_eq_str("Result[Ngx, Str]", c_typedef_name(tid_of(m, "Result[Ngx, Str]")), "blink_Result_5mymod_Ngx_str")
+    assert_eq_str("(Ngx, Int)", c_typedef_name(tid_of(m, "(Ngx, Int)")), "blink_Tuple2_5mymod_Ngx_int")
+    assert_eq_str("bare Ngx", c_typedef_name(tid_of(m, "Ngx")), "blink_5mymod_Ngx")
+}
+
+test "segment position: TOP is Pascal, INNER is the lowercase C tag" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    assert_eq_str("Int top", c_seg_top(tid_of(m, "Int")), "Int")
+    assert_eq_str("Int inner", c_seg_inner(tid_of(m, "Int")), "int")
+    assert_eq_str("Float inner", c_seg_inner(tid_of(m, "Float")), "double")
+    assert_eq_str("Str inner", c_seg_inner(tid_of(m, "Str")), "str")
+    assert_eq_str("Map top", c_seg_top(tid_of(m, "Map[Str, Int]")), "Map")
+    assert_eq_str("Map inner", c_seg_inner(tid_of(m, "Map[Str, Int]")), "map")
+    assert_eq_str("Option top", c_seg_top(tid_of(m, "Option[Int]")), "Option_int")
+    assert_eq_str("Option inner", c_seg_inner(tid_of(m, "Option[Int]")), "Option_int")
+    assert_eq_str("Point top", c_seg_top(tid_of(m, "Point")), "4Point")
+    assert_eq_str("Box[Int] top", c_seg_top(tid_of(m, "Box[Int]")), "4Box_0Int")
+    // The pinned compiler emits blink_Option_template for an Option over a Template.
+    assert_eq_str("Template inner", c_seg_inner(tid_of(m, "Template[Point]")), "template")
+    assert_eq_str("Option[Template] typedef", c_typedef_name(tid_of(m, "Option[Template[Point]]")), "blink_Option_template")
+    // A context names a type or an effect (section 3b.5), and either one is a closed segment.
+    assert_eq_str("Template[Point] top", c_seg_top(tid_of(m, "Template[Point]")), "Template_4Point")
+    assert_eq_str("Template[Ctx] top", c_seg_top(tid_of(m, "Template[Ctx]")), "Template1_Ctx")
+}
+
+test "a fn type is a closure inside a carrier and a mono argument spells its signature" {
+    let m = compile_probe("cname_carrier_tags", single_probe_src_carrier_tags())
+    let f = make_fn_type(tid_of(m, "Int"), [tid_of(m, "Int")])
+    let g = make_fn_type(tid_of(m, "Int"), [tid_of(m, "Str")])
+    assert_eq_str("fn inner", c_seg_inner(f), "closure")
+    assert_eq_str("fn top", c_seg_top(f), "Fn1_int_int")
+    assert_eq_str("other fn top", c_seg_top(g), "Fn1_str_int")
+}
+
+// End to end: a generic fn over Result[Void, Str] carries the Void ok arm as an int64_t
+// placeholder, because a `void` member is not legal C.
+test "a generic fn over Result[Void, Str] compiles, runs, and lowers the Void ok arm" {
+    let src = "fn identity[T](x: T) -> T \{ x \}\nfn main() \{\n    let v: Result[Void, Str] = Ok(())\n    let r = identity(v)\n    assert(r.is_ok())\n}\n"
+    let c_src = compile_test_helpers.compile_and_emit_c(src, "cname_result_void_generic")
+    compile_test_helpers.expect_contains(c_src, "union \{ int64_t ok; const char* err; \}; \} blink_Result_void_str;", "the Void ok arm is an int64_t placeholder")
+    compile_test_helpers.expect_contains(c_src, "blink_2identity_0Result_1void_1str(", "the mono symbol spells the Void ok arm")
+    let r = compile_test_helpers.compile_and_run(src, "cname_result_void_generic_run")
+    assert_eq(r.exit_code, 0)
+}
+
+// The names an effect perform prints around the evidence vector: the parameter every
+// effectful C function takes, the global the program installs into, and the runtime
+// vtable slot a builtin caller name reaches. Expected bytes come from the pinned
+// compiler's C and from the runtime's blink_io_vtable and blink_env_vtable.
+
+test "the vector parameter and the running task's vector have fixed names" {
+    assert_eq_str("param", c_ev_param_name(), "__ev")
+    assert_eq_str("current", c_ev_current(), "(*__blink_ev_cur)")
+}
+
+test "io caller names reach the runtime's print slots" {
+    assert_eq_str("println", c_builtin_effect_slot("io", "println"), "print")
+    assert_eq_str("print", c_builtin_effect_slot("io", "print"), "print_no_nl")
+    assert_eq_str("eprintln", c_builtin_effect_slot("io", "eprintln"), "eprint")
+    assert_eq_str("eprint", c_builtin_effect_slot("io", "eprint"), "eprint_no_nl")
+    assert_eq_str("log", c_builtin_effect_slot("io", "log"), "log")
+}
+
+test "the raw io writes reach slots of their own name" {
+    assert_eq_str("print_raw", c_builtin_effect_slot("io", "print_raw"), "print_raw")
+    assert_eq_str("print_raw_bytes", c_builtin_effect_slot("io", "print_raw_bytes"), "print_raw_bytes")
+    assert_eq_str("eprint_raw", c_builtin_effect_slot("io", "eprint_raw"), "eprint_raw")
+}
+
+test "env caller names reach the runtime's env slots" {
+    assert_eq_str("args", c_builtin_effect_slot("env", "args"), "args")
+    assert_eq_str("var", c_builtin_effect_slot("env", "var"), "var")
+    assert_eq_str("vars", c_builtin_effect_slot("env", "vars"), "vars")
+    assert_eq_str("set_var", c_builtin_effect_slot("env", "set_var"), "set_var")
+    assert_eq_str("remove_var", c_builtin_effect_slot("env", "remove_var"), "remove_var")
+    assert_eq_str("cwd", c_builtin_effect_slot("env", "cwd"), "cwd")
+    assert_eq_str("exit", c_builtin_effect_slot("env", "exit"), "exit")
+    assert_eq_str("pid", c_builtin_effect_slot("env", "pid"), "pid")
+    let old = c_builtin_effect_slot("env", "read")
+    if !diag_is_ice_seg(old) { io.println("FAIL: env.read answered '{old}'") }
+    assert(diag_is_ice_seg(old))
+}
+
+test "a name outside the runtime's tables answers an ICE segment, never a guess" {
+    let unknown_op = c_builtin_effect_slot("io", "write")
+    if !diag_is_ice_seg(unknown_op) { io.println("FAIL: io.write answered '{unknown_op}'") }
+    assert(diag_is_ice_seg(unknown_op))
+    let unknown_ns = c_builtin_effect_slot("fs", "read")
+    if !diag_is_ice_seg(unknown_ns) { io.println("FAIL: fs.read answered '{unknown_ns}'") }
+    assert(diag_is_ice_seg(unknown_ns))
+    let cased = c_builtin_effect_slot("IO", "println")
+    if !diag_is_ice_seg(cased) { io.println("FAIL: IO.println answered '{cased}'") }
+    assert(diag_is_ice_seg(cased))
+}
+
+// A one-element container that erases its element in the C type (one blink_list* serves
+// every List) still must not spell a name around an unsolved element. The name would be a
+// legal C identifier, so an unsolved type would reach codegen with no diagnostic. A solved
+// element keeps the erased base spelling.
+
+fn probe_src_erased_container() -> Str {
+    #"fn main() {
+    let i: Int = 7
+    assert(i == 7)
+}
+"#
+}
+
+fn erased_unsolved_top(label: Str, tid: Int) ! IO.Print {
+    assert_eq_str("{label}[metavar] top", c_seg_top(tid), ICE_SEG_UNSOLVED_TYPEVAR)
+}
+
+fn erased_unsolved_inner(label: Str, tid: Int) ! IO.Print {
+    assert_eq_str("{label}[metavar] inner", c_seg_inner(tid), ICE_SEG_UNSOLVED_TYPEVAR)
+}
+
+test "List over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("List", make_list_type(make_metavar()))
+}
+
+test "List over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("List", make_list_type(make_metavar()))
+}
+
+test "Set over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("Set", make_set_type(make_metavar()))
+}
+
+test "Set over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("Set", make_set_type(make_metavar()))
+}
+
+test "Iterator over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("Iterator", make_iterator_type(make_metavar()))
+}
+
+test "Iterator over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("Iterator", make_iterator_type(make_metavar()))
+}
+
+test "Channel over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("Channel", make_channel_type(make_metavar()))
+}
+
+test "Channel over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("Channel", make_channel_type(make_metavar()))
+}
+
+test "Handle over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("Handle", make_handle_type(make_metavar()))
+}
+
+test "Handle over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("Handle", make_handle_type(make_metavar()))
+}
+
+test "Ptr over an unbound metavariable fails closed at top" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("Ptr", make_ptr_type(make_metavar()))
+}
+
+test "Ptr over an unbound metavariable fails closed at inner" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_inner("Ptr", make_ptr_type(make_metavar()))
+}
+
+test "every erased container over a solved element keeps its base spelling" {
+    let m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    let i = tid_of(m, "Int")
+    assert_eq_str("List[Int] top", c_seg_top(make_list_type(i)), "List")
+    assert_eq_str("List[Int] inner", c_seg_inner(make_list_type(i)), "list")
+    assert_eq_str("Set[Int] top", c_seg_top(make_set_type(i)), "Set")
+    assert_eq_str("Set[Int] inner", c_seg_inner(make_set_type(i)), "set")
+    assert_eq_str("Iterator[Int] top", c_seg_top(make_iterator_type(i)), "Iterator")
+    assert_eq_str("Iterator[Int] inner", c_seg_inner(make_iterator_type(i)), "iter")
+    assert_eq_str("Channel[Int] top", c_seg_top(make_channel_type(i)), "Channel")
+    assert_eq_str("Channel[Int] inner", c_seg_inner(make_channel_type(i)), "channel")
+    assert_eq_str("Handle[Int] top", c_seg_top(make_handle_type(i)), "Handle")
+    assert_eq_str("Handle[Int] inner", c_seg_inner(make_handle_type(i)), "handle")
+    assert_eq_str("Ptr[Int] top", c_seg_top(make_ptr_type(i)), "Ptr")
+    assert_eq_str("Ptr[Int] inner", c_seg_inner(make_ptr_type(i)), "ptr")
+    assert_eq_str("Map[Int, Int] top", c_seg_top(make_map_type(i, i)), "Map")
+    assert_eq_str("Map[Int, Int] inner", c_seg_inner(make_map_type(i, i)), "map")
+}
+
+test "Map over an unbound key or value fails closed at top and inner" {
+    let m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    let i = tid_of(m, "Int")
+    erased_unsolved_top("Map key", make_map_type(make_metavar(), i))
+    erased_unsolved_inner("Map key", make_map_type(make_metavar(), i))
+    erased_unsolved_top("Map value", make_map_type(i, make_metavar()))
+    erased_unsolved_inner("Map value", make_map_type(i, make_metavar()))
+}
+
+// A type parameter left unsubstituted is as unsolved as a metavariable: its `<tv>` segment
+// is refused where it would be spelled, so it must not pass where it is dropped.
+test "an erased container over an unsubstituted type parameter fails closed" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("List[T]", make_list_type(make_typevar("T")))
+    erased_unsolved_inner("List[T]", make_list_type(make_typevar("T")))
+    erased_unsolved_top("Map[T, T]", make_map_type(make_typevar("T"), make_typevar("T")))
+}
+
+// A nested erased container is the same hole one level down.
+test "a List of a List over an unbound metavariable fails closed" {
+    let _m = compile_probe("cname_erased_unsolved", probe_src_erased_container())
+    erased_unsolved_top("List[List]", make_list_type(make_list_type(make_metavar())))
+    erased_unsolved_inner("List[List]", make_list_type(make_list_type(make_metavar())))
+}
+
+// Golden names for the function and global forms cname.bl produces.
+//
+// Every expected string below was read from the C the pinned compiler emits
+// (`blink build --emit c`) for the same probe source. The rows prove that
+// cname.bl, reading only the declaration node and the type ids, spells the
+// same bytes. A probe is compiled per row group so a row never depends on
+// which other row ran first.
+
+fn single_probe_src_fn_names() -> Str {
+    #"type Point { x: Int, y: Int }
+type Box[T] { v: T }
+type My_Box[T] { v: T }
+type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+type Tree[T] {
+    Leaf
+    Node(v: T)
+}
+fn tree_len(t: Tree[Int]) -> Int { 0 }
+let counter: Int = 5
+fn helper(a: Int) -> Int { a + 1 }
+fn identity[T](x: T) -> T { x }
+fn my_fn[T](x: T) -> T { x }
+@trusted(audit: "TEST-CNAME-FN-NAMES")
+@ffi("libc", "getpid")
+fn getpid() -> Int ! Env.Read
+@trusted(audit: "TEST-CNAME-FN-NAMES")
+@ffi("blink_str_len")
+fn short_form(s: Str) -> Int ! ()
+fn main() {
+    let b: Box[Int] = Box { v: 1 }
+    let mb: My_Box[Int] = My_Box { v: 1 }
+    let bo: Box[Option[Int]] = Box { v: Some(1) }
+    let t: Tree[Int] = Tree.Node(1)
+    let _tl = tree_len(t)
+    let o: Option[Int] = Some(1)
+    let tu: (Int, Str) = (1, "a")
+    let tu3: ((Int, Int), Char) = ((1, 2), 'a')
+    let f: Float = 1.5
+    let bl: Bool = true
+    let s = Shape.Rect(1, 2)
+    let i1 = identity(1)
+    let m1 = my_fn(1)
+    io.println("{helper(counter)} {i1} {m1} {getpid()}")
+}
+"#
+}
+
+fn mymod_src_fn_names() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Box2[T] { v: T }
+pub type My_Box2[T] { v: T }
+pub type Kind {
+    Aa
+    Bb(v: Int)
+}
+pub let mod_counter: Int = 3
+pub fn ping(a: Int) -> Int { a }
+pub fn wrap[T](x: T) -> T { x }
+"#
+}
+
+fn pkg_main_src_fn_names() -> Str {
+    #"import mymod.{Ngx, Box2, My_Box2, Kind, ping, wrap, mod_counter}
+fn main() {
+    let n = Ngx { n: 1 }
+    let b: Box2[Int] = Box2 { v: 1 }
+    let mb: My_Box2[Str] = My_Box2 { v: "s" }
+    let k = Kind.Bb(1)
+    let w1 = wrap(1)
+    io.println("{ping(1)} {mod_counter} {w1}")
+}
+"#
+}
+
+test "main-module fn is blink_u_<name>; main stays blink_main" {
+    let _m = compile_probe("cname_fn_names", single_probe_src_fn_names())
+    assert_eq_str("helper", c_fn_decl_name(find_decl(NodeKind.FnDef, "helper", "")), "blink_2helper")
+    assert_eq_str("main", c_fn_decl_name(find_decl(NodeKind.FnDef, "main", "")), "blink_main")
+}
+
+test "@ffi fn keeps its bare symbol under blink_" {
+    let _m = compile_probe("cname_fn_names", single_probe_src_fn_names())
+    assert_eq_str("getpid", c_fn_decl_name(find_decl(NodeKind.FnDef, "getpid", "")), "blink_2getpid")
+}
+
+// The foreign symbol is the fact the wrapper decision turns on, so it has one producer.
+// Two-argument `@ffi("library", "symbol")` names the symbol second; the short form names
+// it first; a function that is no binding at all answers "".
+test "c_ffi_symbol reads the bound symbol out of the annotation" {
+    let _m = compile_probe("cname_fn_names", single_probe_src_fn_names())
+    assert_eq_str("getpid", c_ffi_symbol(find_decl(NodeKind.FnDef, "getpid", "")), "getpid")
+    assert_eq_str("short_form", c_ffi_symbol(find_decl(NodeKind.FnDef, "short_form", "")), "blink_str_len")
+    assert_eq_str("helper", c_ffi_symbol(find_decl(NodeKind.FnDef, "helper", "")), "")
+}
+
+test "module fn is blink_<module>_<name>" {
+    let _m = compile_pkg_probe("cname_fn_names", "cnamefn", mymod_src_fn_names(), pkg_main_src_fn_names())
+    assert_eq_str("ping", c_fn_decl_name(find_decl(NodeKind.FnDef, "ping", "mymod")), "blink_3mymod_ping")
+}
+
+// A global takes the same form as every other module-scope symbol. A bare name would put
+// the Blink identifier into the C global namespace, where a name the preprocessor already
+// owns stops the unit compiling, and two modules' same-named private globals become one.
+test "top-level let carries the module the way a function does" {
+    let _m = compile_probe("cname_fn_names", single_probe_src_fn_names())
+    assert_eq_str("counter", c_global_name(find_decl(NodeKind.LetBinding, "counter", "")), "blink_2counter")
+    let _p = compile_pkg_probe("cname_fn_names", "cnamefn", mymod_src_fn_names(), pkg_main_src_fn_names())
+    assert_eq_str("mod_counter", c_global_name(find_decl(NodeKind.LetBinding, "mod_counter", "mymod")), "blink_3mymod_mod_1counter")
+}
+
+test "mono fn instance: escaped base, _0 per arg, TOP-position segments" {
+    let m = compile_probe("cname_fn_names", single_probe_src_fn_names())
+    let id = find_decl(NodeKind.FnDef, "identity", "")
+    let myfn = find_decl(NodeKind.FnDef, "my_fn", "")
+    let int_t = tid_of(m, "Int")
+    assert_eq_str("identity[Int]", c_mono_fn_name(id, make_tuple_type([int_t])), "blink_2identity_0Int")
+    assert_eq_str("identity[Str]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Str")])), "blink_2identity_0Str")
+    assert_eq_str("identity[Float]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Float")])), "blink_2identity_0Float")
+    assert_eq_str("identity[Bool]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Bool")])), "blink_2identity_0Bool")
+    assert_eq_str("my_fn[Int]", c_mono_fn_name(myfn, make_tuple_type([int_t])), "blink_2my_1fn_0Int")
+    assert_eq_str("identity[Box[Int]]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Box[Int]")])), "blink_2identity_04Box_10Int")
+    assert_eq_str("identity[My_Box[Int]]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "My_Box[Int]")])), "blink_2identity_04My_11Box_10Int")
+    assert_eq_str("identity[Option[Int]]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Option[Int]")])), "blink_2identity_0Option_1int")
+    assert_eq_str("identity[Shape]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Shape")])), "blink_2identity_04Shape")
+    assert_eq_str("identity[Tree[Int]]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "Tree[Int]")])), "blink_2identity_04Tree_10Int")
+    assert_eq_str("identity[(Int, Str)]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "(Int, Str)")])), "blink_2identity_0Tuple2_1int_1str")
+    assert_eq_str("identity[((Int, Int), Char)]", c_mono_fn_name(id, make_tuple_type([tid_of(m, "((Int, Int), Char)")])), "blink_2identity_0Tuple2_1Tuple2_1int_1int_1char")
+}
+
+test "mono fn instance of a module fn carries the module, and so does every struct arg" {
+    let m = compile_pkg_probe("cname_fn_names", "cnamefn", mymod_src_fn_names(), pkg_main_src_fn_names())
+    let wrap = find_decl(NodeKind.FnDef, "wrap", "mymod")
+    assert_eq_str("wrap[Int]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Int")])), "blink_3mymod_wrap_0Int")
+    assert_eq_str("wrap[Ngx]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Ngx")])), "blink_3mymod_wrap_05mymod_1Ngx")
+    assert_eq_str("wrap[Kind]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Kind")])), "blink_3mymod_wrap_05mymod_1Kind")
+    assert_eq_str("wrap[Box2[Int]]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Box2[Int]")])), "blink_3mymod_wrap_05mymod_1Box2_10Int")
+    assert_eq_str("wrap[My_Box2[Str]]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "My_Box2[Str]")])), "blink_3mymod_wrap_05mymod_1My_11Box2_10Str")
+}
+
+// Every effect's handler is its own C vtable type, so a name built for a symbol keeps the
+// effect. Without it, two effects' instances of one generic declaration share one symbol.
+
+fn probe_src_handler_symbol() -> Str {
+    #"effect Ping {
+    effect Ask {
+        fn ping() -> Int
+    }
+}
+
+effect Log {
+    effect Info {
+        fn info() -> Int
+    }
+    effect Warn {
+        fn warn() -> Int
+    }
+}
+
+fn main() {
+    let p: Handler[Ping] = handler Ping {
+        fn ping() -> Int { 1 }
+    }
+    let i: Handler[Log.Info] = handler Log.Info {
+        fn info() -> Int { 2 }
+    }
+    let w: Handler[Log.Warn] = handler Log.Warn {
+        fn warn() -> Int { 3 }
+    }
+    let ps: List[Handler[Ping]] = [p]
+    assert(ps.len() == 1)
+    let _keep = [i]
+    let _keep2 = [w]
+}
+"#
+}
+
+test "a handler's symbol name keeps its effect" {
+    let m = compile_probe("cname_handler_symbol", probe_src_handler_symbol())
+    assert_eq_str("ping", c_promote_walker_name(tid_of(m, "Handler[Ping]")), "blink_9promote_Handler1_Ping")
+    assert_eq_str("list of ping", c_promote_walker_name(tid_of(m, "List[Handler[Ping]]")), "blink_9promote_List_handler1_Ping")
+}
+
+test "two sub-effects of one root get two symbol names" {
+    let m = compile_probe("cname_handler_sub_effects", probe_src_handler_symbol())
+    assert_eq_str("info", c_promote_walker_name(tid_of(m, "Handler[Log.Info]")), "blink_9promote_Handler2_Log_Info")
+    assert_eq_str("warn", c_promote_walker_name(tid_of(m, "Handler[Log.Warn]")), "blink_9promote_Handler2_Log_Warn")
+}
+
+// The C symbol of a trait impl's method must be injective over (module of the impl, type,
+// trait key, method): two methods that spell one symbol are one C function, so the C compiler
+// refuses the program or the linker keeps one body for both. A trait key is the trait's name,
+// or `Name@module` when more than one module declares the name. Each name below holds `_` in
+// a spot where a bare `_` join would let it pass for a joiner, or holds `_` before a digit
+// where an escape or a marker could be faked, and the pool takes every combination, so a
+// later change to one segment cannot trade one collision for another. The method of an impl
+// of a generic trait (From[U8], Conv[Int], Pair[Int, Str]) takes the trait's arguments too,
+// and must not meet any other impl method's stem.
+
+fn modules() -> List[Str] { ["", "a", "a_b", "b", "b_c", "m", "x"] }
+
+fn types() -> List[Str] { ["b", "C", "b_C", "T", "C_m", "Tr", "Ticker", "b_", "T_2x", "_A", "T_0Int"] }
+
+fn trait_keys() -> List[Str] {
+    [
+        "Tr", "m", "C", "Tr_a", "Tr_a_b", "Tr_x", "C_m", "Tr_", "Tr_2a", "from", "to", "From", "TryFrom",
+        "Tr@a", "Tr@a_b", "Tr@x", "C@m", "m@a", "Tr_a@b", "Tr@b_c", "Tr_@a", "Tr@a_2b", "From@m",
+    ]
+}
+
+fn methods() -> List[Str] { ["go", "m_go", "a_go", "Tr_go", "go_", "m_2go", "from", "try_from", "json", "Int"] }
+
+test "distinct (module, type, trait, method) tuples spell distinct symbols" {
+    let mut seen: Map[Str, Str] = Map()
+    let mut clashes = 0
+    for m in modules() {
+        for t in types() {
+            for k in trait_keys() {
+                for meth in methods() {
+                    let row = "({m}, {t}, {k}, {meth})"
+                    let sym = c_impl_method_symbol(m, t, k, meth)
+                    match seen.get(sym) {
+                        Some(other) => {
+                            io.println("FAIL: {other} and {row} both spell '{sym}'")
+                            clashes = clashes + 1
+                        }
+                        None => seen.insert(sym, row)
+                    }
+                }
+            }
+        }
+    }
+    assert(clashes == 0)
+}
+
+test "a generic trait instance's stem never meets another impl method's stem" {
+    let mut seen: Map[Str, Str] = Map()
+    let mut clashes = 0
+    for t in types() {
+        for k in trait_keys() {
+            for meth in methods() {
+                seen.insert(tc_impl_method_stem(t, k, meth), "({t}, {k}, {meth})")
+            }
+        }
+    }
+    let mut instances: List[(Str, Str, Str, List[Str])] = []
+    for t in types() {
+        for head in [("From", "from"), ("TryFrom", "try_from"), ("Tr", "go"), ("Tr@a", "m_go")] {
+            for a in types() {
+                instances.push((t, head.0, head.1, [a]))
+                for b in types() { instances.push((t, head.0, head.1, [a, b])) }
+            }
+        }
+    }
+    for inst in instances {
+        let row = "({inst.0}, {inst.1}[{inst.3.join(", ")}], {inst.2})"
+        let stem = tc_impl_instance_stem(inst.0, inst.1, inst.2, inst.3)
+        match seen.get(stem) {
+            Some(other) => {
+                io.println("FAIL: {other} and {row} both spell '{stem}'")
+                clashes = clashes + 1
+            }
+            None => seen.insert(stem, row)
+        }
+    }
+    assert(clashes == 0)
+}
+
+// Golden names for impl-method symbols: the trait-qualified form, the
+// From/TryFrom source-typed form and the synthesized Display dispatcher, in
+// the main module and in a named module. Expected bytes come from the pinned
+// compiler's C.
+
+fn single_probe_src_impl_methods() -> Str {
+    #"type Point { x: Int, y: Int }
+trait Greet {
+    fn greet(self) -> Str
+}
+impl Greet for Point {
+    fn greet(self) -> Str { "p" }
+}
+impl Display for Point {
+    fn fmt(self, sb: StringBuilder) { sb.write("({self.x}, {self.y})") }
+}
+impl From[Int] for Point {
+    fn from(v: Int) -> Point { Point { x: v, y: v } }
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    io.println("{p.greet()} {p.display()} {Point.from(3).x}")
+}
+"#
+}
+
+fn mymod_src_impl_methods() -> Str {
+    #"pub type Ngx { n: Int }
+pub trait Greet2 {
+    fn greet2(self) -> Str
+}
+impl Greet2 for Ngx {
+    fn greet2(self) -> Str { "n" }
+}
+impl Display for Ngx {
+    fn fmt(self, sb: StringBuilder) { sb.write("{self.n}") }
+}
+impl From[Int] for Ngx {
+    fn from(v: Int) -> Ngx { Ngx { n: v } }
+}
+"#
+}
+
+fn pkg_main_src_impl_methods() -> Str {
+    #"import mymod.{Ngx, Greet2}
+fn main() {
+    let n = Ngx { n: 1 }
+    io.println("{n.greet2()} {n.display()} {Ngx.from(2).n}")
+}
+"#
+}
+
+test "trait-qualified impl method: blink_<Type>_<Trait>_<method>" {
+    let _m = compile_probe("cname_impl_methods", single_probe_src_impl_methods())
+    let greet = find_impl("Point", "Greet", "")
+    let disp = find_impl("Point", "Display", "")
+    assert_eq_str("greet", c_impl_method_name(greet, "greet"), "blink_6Point_Greet_greet")
+    assert_eq_str("fmt", c_impl_method_name(disp, "fmt"), "blink_6Point_Display_fmt")
+    assert_eq_str("q form", c_impl_method_name_q(greet, "Greet", "greet"), "blink_6Point_Greet_greet")
+}
+
+test "From impl method: blink_<Target>_<method>_<Source>" {
+    let _m = compile_probe("cname_impl_methods", single_probe_src_impl_methods())
+    let from = find_impl("Point", "From", "")
+    assert_eq_str("from", c_impl_method_name(from, "from"), "blink_6Point_From_from_0Int")
+}
+
+test "synthesized Display dispatcher: blink_<Type>_Display_display" {
+    let _m = compile_probe("cname_impl_methods", single_probe_src_impl_methods())
+    let disp = find_impl("Point", "Display", "")
+    assert_eq_str("display", c_display_dispatch_name(disp), "blink_6Point_Display_display")
+}
+
+test "impl methods in a module carry the impl's module prefix" {
+    let _m = compile_pkg_probe("cname_impl_methods", "cnameimpl", mymod_src_impl_methods(), pkg_main_src_impl_methods())
+    let greet = find_impl("Ngx", "Greet2", "mymod")
+    let disp = find_impl("Ngx", "Display", "mymod")
+    let from = find_impl("Ngx", "From", "mymod")
+    assert_eq_str("greet2", c_impl_method_name(greet, "greet2"), "blink_7mymod_Ngx_Greet2_greet2")
+    assert_eq_str("fmt", c_impl_method_name(disp, "fmt"), "blink_7mymod_Ngx_Display_fmt")
+    assert_eq_str("display", c_display_dispatch_name(disp), "blink_7mymod_Ngx_Display_display")
+    assert_eq_str("from", c_impl_method_name(from, "from"), "blink_7mymod_Ngx_From_from_0Int")
+}
+
+// The C tokens carried over from Blink source: a local's name, a field's name, a string
+// constant, and the runtime and compiler symbols a lowered expression can need.
+
+fn src_local_literal() -> Str {
+    #"type Box { width: Int, default: Int }
+fn main() {
+    let _b = Box { width: 1, default: 2 }
+    let l = [1]
+    let m: Map[Str, Int] = Map()
+    let s: Set[Int] = Set()
+    let o: Option[Int] = None
+    let _k = [l.len(), m.len(), s.len()]
+    let _k2 = [o]
+}
+"#
+}
+
+// No list of the names C, libc or a header owns is complete, so every local takes the
+// prefix, owned or not.
+test "every local takes the Blink prefix, whether C owns the name or not" {
+    assert_eq_str("plain", c_local_name("count"), "b_count")
+    assert_eq_str("keyword", c_local_name("register"), "b_register")
+    assert_eq_str("libc", c_local_name("stdout"), "b_stdout")
+    assert_eq_str("main", c_local_name("main"), "b_main")
+    assert_eq_str("macro", c_local_name("EINVAL"), "b_EINVAL")
+}
+
+test "a field of a type this compiler emits follows the same rule as a local name" {
+    let m = compile_probe("cname_lowering_names", src_local_literal())
+    let box = tid_of(m, "Box")
+    assert_eq_str("plain", c_field_name(box, "width"), "b_width")
+    assert_eq_str("keyword", c_field_name(box, "default"), "b_default")
+}
+
+test "a string constant is quoted and escaped for C" {
+    assert_eq_str("plain", c_string_literal("hi"), #""hi""#)
+    assert_eq_str("quote", c_string_literal(#"a"b"#), #""a\"b""#)
+    assert_eq_str("empty", c_string_literal(""), #""""#)
+}
+
+test "a per cent sign is data to C and is not escaped by the literal producer" {
+    assert_eq_str("percent", c_string_literal("100%"), #""100%""#)
+}
+
+test "each runtime container names its own constructor and nothing else does" {
+    let m = compile_probe("cname_lowering_names", src_local_literal())
+    assert_eq_str("list", c_container_ctor(tid_of(m, "List[Int]")), "blink_list_new")
+    assert_eq_str("map", c_container_ctor(tid_of(m, "Map[Str, Int]")), "blink_map_new")
+    assert_eq_str("set", c_container_ctor(tid_of(m, "Set[Int]")), "blink_set_new")
+    assert(diag_is_ice_seg(c_container_ctor(tid_of(m, "Option[Int]"))))
+}
+
+test "a runtime helper is named by its operation, with the prefix added here" {
+    assert_eq_str("format", c_runtime_helper("str_format"), "blink_str_format")
+    assert_eq_str("compare", c_runtime_helper("str_cmp"), "blink_str_cmp")
+    assert(diag_is_ice_seg(c_runtime_helper("")))
+}
+
+// A method call and a call of the declaration it stands for reach the same entry, so both
+// take the sited form from this one table.
+test "an entry that faults on a bad index or kind has a sited form that takes the call site" {
+    assert_eq_str("list set", c_sited_fault_symbol(c_runtime_helper("list_set")), "blink_list_set_at")
+    assert_eq_str("bytes set", c_sited_fault_symbol(c_runtime_helper("bytes_set")), "blink_bytes_set_at")
+    assert_eq_str("template", c_sited_fault_symbol(c_runtime_helper("template_get_str")), "blink_template_get_str_at")
+    assert_eq_str("no fault", c_sited_fault_symbol(c_runtime_helper("str_format")), "")
+    assert_eq_str("not runtime", c_sited_fault_symbol("list_set"), "")
+}
+
+// The runtime defines the dispatcher under this one name, and it must never return.
+test "a panic is handed to the runtime's panic dispatcher" {
+    assert_eq_str("dispatcher", c_panic_dispatcher(), "__blink_panic_dispatch_at")
+}
+
+test "each checked operator names its own builtin, and an operator with no check declines" {
+    assert_eq_str("add", c_overflow_builtin("+"), "__builtin_add_overflow")
+    assert_eq_str("sub", c_overflow_builtin("-"), "__builtin_sub_overflow")
+    assert_eq_str("mul", c_overflow_builtin("*"), "__builtin_mul_overflow")
+    assert(diag_is_ice_seg(c_overflow_builtin("/")))
+    assert(diag_is_ice_seg(c_overflow_builtin("")))
+}
+
+test "each signed type names its own minimum, and a type with no negative range declines" {
+    assert_eq_str("I8", c_int_min_macro(TyKind.I8), "INT8_MIN")
+    assert_eq_str("I16", c_int_min_macro(TyKind.I16), "INT16_MIN")
+    assert_eq_str("I32", c_int_min_macro(TyKind.I32), "INT32_MIN")
+    assert_eq_str("Int", c_int_min_macro(TyKind.Int), "INT64_MIN")
+    assert(diag_is_ice_seg(c_int_min_macro(TyKind.U8)))
+    assert(diag_is_ice_seg(c_int_min_macro(TyKind.Float)))
+}
+
+test "a U64 literal is an unsigned constant, and every other kind keeps its digits" {
+    assert_eq_str("U64 above Int max", c_int_literal(TyKind.U64, "9223372036854775808"),
+        "UINT64_C(9223372036854775808)")
+    assert_eq_str("U64 small", c_int_literal(TyKind.U64, "5"), "UINT64_C(5)")
+    assert_eq_str("Int", c_int_literal(TyKind.Int, "9223372036854775807"), "9223372036854775807")
+    assert_eq_str("U32", c_int_literal(TyKind.U32, "4294967295"), "4294967295")
+    assert_eq_str("I8", c_int_literal(TyKind.I8, "127"), "127")
+}
+
+test "a literal's leading zeros never reach C, where they would mean octal" {
+    assert_eq_str("Int 010", c_int_literal(TyKind.Int, "010"), "10")
+    assert_eq_str("Int 09", c_int_literal(TyKind.Int, "09"), "9")
+    assert_eq_str("U64 007", c_int_literal(TyKind.U64, "007"), "UINT64_C(7)")
+    assert_eq_str("zero", c_int_literal(TyKind.Int, "000"), "0")
+}
+
+test "a control byte becomes a three digit octal escape, which a digit cannot extend" {
+    let one = str_from_code_point(1)
+    assert_eq_str("octal", c_string_literal("a".concat(one).concat("7")), "\"a\\0017\"")
+}
+
+// The two C tokens carried over from Blink source: the identifier of a local and the
+// spelling of a string constant. Both are lexical questions about C, answered once here
+// so a binder and every read of it cannot disagree.
+
+// No list of the names C, libc or a header owns is complete, so every local takes the
+// prefix, owned or not.
+test "every local takes the Blink prefix, whether C owns the name or not, in the token probe" {
+    assert_eq_str("plain", c_local_name("count"), "b_count")
+    assert_eq_str("keyword", c_local_name("register"), "b_register")
+    assert_eq_str("libc", c_local_name("stdout"), "b_stdout")
+    assert_eq_str("main", c_local_name("main"), "b_main")
+    assert_eq_str("macro", c_local_name("EINVAL"), "b_EINVAL")
+}
+
+// open and sleep were in one of the two lists an older producer replaced and not the
+// other, so a local named either was declared under one spelling and read under another.
+test "a libc name that only one of the old lists held is prefixed" {
+    assert_eq_str("open", c_local_name("open"), "b_open")
+    assert_eq_str("sleep", c_local_name("sleep"), "b_sleep")
+}
+
+test "a string constant is quoted and escaped for C, in the token probe" {
+    assert_eq_str("plain", c_string_literal("hi"), #""hi""#)
+    assert_eq_str("quote", c_string_literal(#"a"b"#), #""a\"b""#)
+    assert_eq_str("empty", c_string_literal(""), #""""#)
+}
+
+test "a per cent sign is data to C and is not escaped by the literal producer, in the token probe" {
+    assert_eq_str("percent", c_string_literal("100%"), #""100%""#)
+}
+
+test "a control byte becomes a three digit octal escape, which a digit cannot extend, in the token probe" {
+    let one = str_from_code_point(1)
+    assert_eq_str("octal", c_string_literal("a".concat(one).concat("7")), "\"a\\0017\"")
+}
+
+// The compiler mints locals that no Blink source named: the temp an expression is
+// materialised into, the holder a tuple destructure binds through, the bound a loop
+// tests against. One counter mints them all, so two stages cannot hand back the same
+// identifier for two different values.
+
+// The stem is a hint for the reader of the C, not an identity. Two stems drawing on one
+// counter is the point: a minted name is unique across the whole unit, not merely within
+// the stage that asked for it.
+test "two stems never mint the same identifier" {
+    cname_reset()
+    let a = c_mint_local("tmp")
+    let b = c_mint_local("scrut")
+    let c = c_mint_local("tmp")
+    assert(a != b)
+    assert(a != c)
+    assert(b != c)
+}
+
+test "the unit reset restarts the counter" {
+    cname_reset()
+    let first = c_mint_local("tmp")
+    let second = c_mint_local("tmp")
+    assert(first != second)
+    cname_reset()
+    assert_eq_str("after reset", c_mint_local("tmp"), first)
+}
+
+// A minted name must not collide with a name a program wrote. An underscore starts a
+// legal Blink identifier, so a program can write the very spelling the minter produces
+// and the minted prefix on its own guarantees nothing. The Blink prefix on every name a
+// program wrote is what keeps the two apart.
+test "a user name in the minted namespace is moved away from the minted name" {
+    cname_reset()
+    let minted = c_mint_local("tmp")
+    assert(minted.starts_with("_cg_"))
+    assert(c_local_name(minted) != minted)
+}
+
+// The prefix has to be injective or it only moves the collision. `b_` also starts a legal
+// Blink identifier, so a program can write the exact name the prefix produces for another
+// name; that name must take the prefix again rather than land on the other's answer.
+test "a user name cannot be aimed at another name's prefixed spelling" {
+    assert(c_local_name("b_int") != c_local_name("int"))
+    assert(c_local_name("_blink_int") != c_local_name("int"))
+}
+
+// Two fields of one struct with one member name would be the same collision inside the
+// struct, so the field producer needs the injective rule too.
+test "two field names cannot reach one member name" {
+    let m = compile_probe("cname_minted_fields", "type Pair \{ b_int: Int, int: Int }\nfn main() \{ let _p = Pair \{ b_int: 1, int: 2 } }\n")
+    let pair = tid_of(m, "Pair")
+    assert(c_field_name(pair, "b_int") != c_field_name(pair, "int"))
+}
+
+// A contract check's return temp and old() snapshot keep their own stems, so they draw on
+// the one counter, and no name a program wrote can reach those stems, as it cannot reach
+// the minted prefix.
+test "a contract temp is unique and a user name cannot land on it" {
+    cname_reset()
+    let rv = c_ensures_result_name()
+    let old = c_old_snapshot_name()
+    let tmp = c_mint_local("tmp")
+    assert(rv.starts_with("__ens_rv_"))
+    assert(old.starts_with("__old_"))
+    assert(rv != old && rv != tmp && old != tmp)
+    assert(c_local_name(rv) != rv)
+    assert(c_local_name(old) != old)
+}
+
+// A reader may name a minted temp again instead of copying it, because only the construct
+// that minted it assigns it. A name the program wrote, and a cell, which is
+// a mutable binding the program named, must not pass for one.
+test "only a minted temp counts as one" {
+    cname_reset()
+    let minted = c_mint_local("u")
+    assert(c_is_minted_temp(minted))
+    assert(!c_is_minted_temp(c_local_name("x")))
+    assert(!c_is_minted_temp(c_local_name(minted)))
+    assert(!c_is_minted_temp(c_cell_name("x")))
+    assert(!c_is_minted_temp(c_cell_name(minted)))
+}
+
+// A mono symbol must name one thing. Two modules may each declare a generic fn with the
+// same bare name, and each may declare a type the other also declares. The fn's own module
+// and every struct argument's module therefore ride the symbol: without them the two
+// instances collapse onto one C name and the unit defines one symbol twice.
+//
+// The TOP and INNER positions must agree on this. A struct argument spelled bare at TOP and
+// module-qualified inside a carrier is two answers to the same question, and the position a
+// type happens to land in is not a fact about the type.
+
+fn moda_src() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Box[T] { v: T }
+pub fn wrap[T](x: T) -> T { x }
+"#
+}
+
+fn modb_src() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Box[T] { v: T }
+pub fn wrap[T](x: T) -> T { x }
+"#
+}
+
+fn main_src() -> Str {
+    #"import moda
+import modb
+
+fn main() {
+    let na = moda.Ngx { n: 1 }
+    let nb = modb.Ngx { n: 2 }
+    let ba = moda.Box { v: 1 }
+    let bb = modb.Box { v: 2 }
+    io.println("{na.n} {nb.n} {ba.v} {bb.v}")
+}
+"#
+}
+
+// compile_pkg_probe stages exactly one module; these rows need two that declare the same
+// names, so the package is staged here.
+fn compile_twin_module_probe() -> Map[Str, Int] ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let root = "build/cname_twin_modules_pkg"
+        let _clean = process.run("rm", ["-rf", root]).unwrap()
+        let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+        fs.write("{root}/blink.toml", "[package]\nname = \"cnametwinmods\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{root}/src/moda.bl", moda_src()).unwrap()
+        fs.write("{root}/src/modb.bl", modb_src()).unwrap()
+        let path = "{root}/src/main.bl"
+        fs.write(path, main_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        cname_reset()
+        let m = harvest_tids()
+        let _rm = process.run("rm", ["-rf", root]).unwrap()
+        m
+    }
+}
+
+test "a generic fn two modules declare gives two mono symbols" {
+    let m = compile_twin_module_probe()
+    let wrap_a = find_decl(NodeKind.FnDef, "wrap", "moda")
+    let wrap_b = find_decl(NodeKind.FnDef, "wrap", "modb")
+    assert(wrap_a != wrap_b)
+    let args = make_tuple_type([tid_of(m, "Int")])
+    assert_eq_str("moda.wrap[Int]", c_mono_fn_name(wrap_a, args), "blink_3moda_wrap_0Int")
+    assert_eq_str("modb.wrap[Int]", c_mono_fn_name(wrap_b, args), "blink_3modb_wrap_0Int")
+}
+
+test "a struct argument two modules declare gives two mono symbols" {
+    let m = compile_twin_module_probe()
+    let wrap_a = find_decl(NodeKind.FnDef, "wrap", "moda")
+    let ngx_a = make_tuple_type([tid_of(m, "moda.Ngx")])
+    let ngx_b = make_tuple_type([tid_of(m, "modb.Ngx")])
+    assert_eq_str("moda.wrap[moda.Ngx]", c_mono_fn_name(wrap_a, ngx_a), "blink_3moda_wrap_05moda_1Ngx")
+    assert_eq_str("moda.wrap[modb.Ngx]", c_mono_fn_name(wrap_a, ngx_b), "blink_3moda_wrap_05modb_1Ngx")
+}
+
+// The same claim one layer down: the segment itself, not the symbol built from it.
+test "a bare struct spells its module at TOP as it already does at INNER" {
+    let m = compile_twin_module_probe()
+    let a = tid_of(m, "moda.Ngx")
+    let b = tid_of(m, "modb.Ngx")
+    assert_eq_str("moda.Ngx TOP", c_seg_top(a), "5moda_Ngx")
+    assert_eq_str("modb.Ngx TOP", c_seg_top(b), "5modb_Ngx")
+    assert_eq_str("moda.Ngx INNER", c_seg_inner(a), "5moda_Ngx")
+    assert_eq_str("modb.Ngx INNER", c_seg_inner(b), "5modb_Ngx")
+}
+
+test "a generic type two modules declare already spells its own module" {
+    let m = compile_twin_module_probe()
+    assert_eq_str("moda.Box[Int]", c_mono_type_c_name(tid_of(m, "moda.Box[Int]")), "blink_5moda_Box_0Int")
+    assert_eq_str("modb.Box[Int]", c_mono_type_c_name(tid_of(m, "modb.Box[Int]")), "blink_5modb_Box_0Int")
+}
+
+// A mono instance's C name must be injective over (base, arguments): two distinct
+// instances that spell one name are one typedef or function, and the `#ifndef BLINK_TD_`
+// guard drops the second definition. A declared name escapes each `_` to `_1`, and a mono
+// name joins its arguments with `_0` after it escapes each argument once more,
+// so an underscore in a base or an argument cannot fake a separator.
+// Each row compares whole names; a pinned spelling alone would not catch a collision.
+
+fn probe_src_mono_names() -> Str {
+    #"type A { n: Int }
+type B { n: Int }
+type C { n: Int }
+type D { n: Int }
+type A_B { n: Int }
+type B_C { n: Int }
+type C_D { n: Int }
+type _Int { n: Int }
+type Box[T] { v: T }
+type Box_[T] { v: T }
+type Box_0A { n: Int }
+fn a[T](x: T) -> T { x }
+fn a_b[T](x: T) -> T { x }
+fn box[T](x: T) -> T { x }
+fn box_[T](x: T) -> T { x }
+fn main() {
+    let a0 = A { n: 1 }
+    let ba: Box[A] = Box { v: a0 }
+    let bab: Box[A_B] = Box { v: A_B { n: 1 } }
+    let bba: Box[Box[A]] = Box { v: ba }
+    let b0a = Box_0A { n: 1 }
+    let bb0a: Box[Box_0A] = Box { v: b0a }
+    let b_a: Box_[A] = Box_ { v: a0 }
+    let _b = B { n: 1 }
+    let _c = C { n: 1 }
+    let _d = D { n: 1 }
+    let _bc = B_C { n: 1 }
+    let _cd = C_D { n: 1 }
+    let _i = _Int { n: 1 }
+    let _r = a(1)
+    let _s = a_b(1)
+    let _t = box(1)
+    let _u = box_(1)
+    io.println("{bab.v.n} {bba.v.v.n} {bb0a.v.n} {b_a.v.n}")
+}
+"#
+}
+
+fn assert_all_distinct(label: Str, names: List[Str]) ! IO.Print {
+    let mut i = 0
+    while i < names.len() {
+        let mut j = i + 1
+        while j < names.len() {
+            let ni = names.get(i).unwrap()
+            let nj = names.get(j).unwrap()
+            if ni == nj { io.println("FAIL: {label}: rows {i} and {j} both spell '{ni}'") }
+            assert(ni != nj)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// The arity mismatch is on purpose: the producer reads the argument list off the tuple,
+// and these four lists all joined to `A_B_C_D` under a bare `_` separator.
+fn underscore_split_names(m: Map[Str, Int]) -> List[Str] ! IO.Print {
+    let fa = find_decl(NodeKind.FnDef, "a", "")
+    let fab = find_decl(NodeKind.FnDef, "a_b", "")
+    let b = tid_of(m, "B")
+    let c = tid_of(m, "C")
+    let d = tid_of(m, "D")
+    [
+        c_mono_fn_name(fa, make_tuple_type([b, c, d])),
+        c_mono_fn_name(fab, make_tuple_type([c, d])),
+        c_mono_fn_name(fa, make_tuple_type([tid_of(m, "B_C"), d])),
+        c_mono_fn_name(fa, make_tuple_type([b, tid_of(m, "C_D")])),
+    ]
+}
+
+// An underscore on each side of the base/argument boundary. Under a doubling escape both
+// spelled `box___Int`.
+fn boundary_names(m: Map[Str, Int]) -> List[Str] ! IO.Print {
+    [
+        c_mono_fn_name(find_decl(NodeKind.FnDef, "box_", ""), make_tuple_type([tid_of(m, "Int")])),
+        c_mono_fn_name(find_decl(NodeKind.FnDef, "box", ""), make_tuple_type([tid_of(m, "_Int")])),
+    ]
+}
+
+fn type_instance_names(m: Map[Str, Int]) -> List[Str] ! IO.Print {
+    [
+        c_mono_type_c_name(tid_of(m, "Box[A]")),
+        c_mono_type_c_name(tid_of(m, "Box[A_B]")),
+        c_mono_type_c_name(tid_of(m, "Box[Box[A]]")),
+        c_mono_type_c_name(tid_of(m, "Box_[A]")),
+    ]
+}
+
+test "an underscore inside a base or an argument never reads as an argument separator" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let names = underscore_split_names(m)
+    assert_eq_str("a[B, C, D]", names.get(0).unwrap(), "blink_2a_04B_04C_04D")
+    assert_eq_str("a_b[C, D]", names.get(1).unwrap(), "blink_2a_1b_04C_04D")
+    assert_eq_str("a[B_C, D]", names.get(2).unwrap(), "blink_2a_04B_11C_04D")
+    assert_eq_str("a[B, C_D]", names.get(3).unwrap(), "blink_2a_04B_04C_11D")
+    assert_all_distinct("underscore split", names)
+}
+
+test "an underscore at the base/argument boundary stays on its own side" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let names = boundary_names(m)
+    assert_eq_str("box_[Int]", names.get(0).unwrap(), "blink_2box_1_0Int")
+    assert_eq_str("box[_Int]", names.get(1).unwrap(), "blink_2box_04_11Int")
+    assert_all_distinct("boundary", names)
+}
+
+test "struct instances over underscore and nested arguments spell distinct names" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let names = type_instance_names(m)
+    assert_eq_str("Box[A]", names.get(0).unwrap(), "blink_4Box_04A")
+    assert_eq_str("Box[A_B]", names.get(1).unwrap(), "blink_4Box_04A_11B")
+    assert_eq_str("Box[Box[A]]", names.get(2).unwrap(), "blink_4Box_04Box_104A")
+    assert_eq_str("Box_[A]", names.get(3).unwrap(), "blink_4Box_1_04A")
+    assert_all_distinct("type instances", names)
+}
+
+// Every row above in one pool: a later escape change can trade a collision in one group
+// for a collision across groups.
+test "every mono name in the probe is distinct from every other" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let mut all: List[Str] = []
+    for n in underscore_split_names(m) { all.push(n) }
+    for n in boundary_names(m) { all.push(n) }
+    for n in type_instance_names(m) { all.push(n) }
+    assert_all_distinct("all", all)
+}
+
+// A user type spelled like an instance stem escapes its own `_`, so it cannot take that
+// stem's C name.
+test "a bare type named like an instance stem does not share the instance's C name" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let bare = c_typedef_name(tid_of(m, "Box_0A"))
+    let inst = c_mono_type_c_name(tid_of(m, "Box[A]"))
+    assert(bare != inst, "Box_0A and Box[A] both spell '{bare}'")
+}
+
+test "an argument named like an instance stem does not share the nested instance's C name" {
+    let m = compile_probe("cname_mono_injective", probe_src_mono_names())
+    let flat = c_mono_type_c_name(tid_of(m, "Box[Box_0A]"))
+    let nested = c_mono_type_c_name(tid_of(m, "Box[Box[A]]"))
+    assert(flat != nested, "Box[Box_0A] and Box[Box[A]] both spell '{flat}'")
+}
+
+// Golden names for monomorphized struct and enum instances. The instance's
+// type id is the sole input: the base declaration comes from the tid and the
+// arguments from its slots. Expected bytes come from the pinned compiler's C.
+
+fn single_probe_src_mono_types() -> Str {
+    #"type Point { x: Int, y: Int }
+type Box[T] { v: T }
+type My_Box[T] { v: T }
+type Tree[T] {
+    Leaf
+    Node(v: T)
+}
+fn tree_len(t: Tree[Int]) -> Int { 0 }
+type Errno {
+    Errno(code: Int)
+}
+type Wrap[T] { v: T }
+fn ident[T](x: T) -> T { x }
+fn main() {
+    let b: Box[Int] = Box { v: 1 }
+    let bs: Box[Str] = Box { v: "s" }
+    let mb: My_Box[Int] = My_Box { v: 1 }
+    let bb: Box[Box[Int]] = Box { v: b }
+    let bo: Box[Option[Int]] = Box { v: Some(1) }
+    let bt: Box[(Int, Str)] = Box { v: (1, "a") }
+    let t: Tree[Int] = Tree.Node(1)
+    let _tl = tree_len(t)
+    let tp: Tree[Point] = Tree.Node(Point { x: 1, y: 2 })
+    let we: Wrap[Errno] = Wrap { v: Errno.Errno(1) }
+    io.println("{b.v} {bs.v} {mb.v}")
+}
+"#
+}
+
+// Both modules declare a generic `Box`. The typecheck key carries the declaring
+// module, so each instance tid reaches its own declaration and its own C name.
+fn twin_mymod_src() -> Str {
+    #"pub type Box[T] { v: T }
+pub fn mk(x: Int) -> Box[Int] { Box { v: x } }
+"#
+}
+
+fn twin_main_src() -> Str {
+    #"import mymod.{mk}
+type Box[T] { v: T }
+fn main() {
+    let b: Box[Str] = Box { v: "s" }
+    let _a = mk(1)
+    io.println("{b.v}")
+}
+"#
+}
+
+fn mymod_src_mono_types() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Box2[T] { v: T }
+pub type My_Box2[T] { v: T }
+"#
+}
+
+fn pkg_main_src_mono_types() -> Str {
+    #"import mymod.{Ngx, Box2, My_Box2}
+fn main() {
+    let n = Ngx { n: 1 }
+    let b: Box2[Int] = Box2 { v: 1 }
+    let mb: My_Box2[Str] = My_Box2 { v: "s" }
+    let bn: Box2[Ngx] = Box2 { v: n }
+    io.println("{b.v} {mb.v}")
+}
+"#
+}
+
+test "struct instance: blink_<escaped base>_0<escaped TOP arg> per slot" {
+    let m = compile_probe("cname_mono_types", single_probe_src_mono_types())
+    assert_eq_str("Box[Int]", c_mono_type_c_name(tid_of(m, "Box[Int]")), "blink_4Box_0Int")
+    assert_eq_str("Box[Str]", c_mono_type_c_name(tid_of(m, "Box[Str]")), "blink_4Box_0Str")
+    assert_eq_str("My_Box[Int]", c_mono_type_c_name(tid_of(m, "My_Box[Int]")), "blink_4My_1Box_0Int")
+    assert_eq_str("Box[Box[Int]]", c_mono_type_c_name(tid_of(m, "Box[Box[Int]]")), "blink_4Box_04Box_10Int")
+    assert_eq_str("Box[Option[Int]]", c_mono_type_c_name(tid_of(m, "Box[Option[Int]]")), "blink_4Box_0Option_1int")
+    assert_eq_str("Box[(Int, Str)]", c_mono_type_c_name(tid_of(m, "Box[(Int, Str)]")), "blink_4Box_0Tuple2_1int_1str")
+    assert_eq_str("Wrap[Errno]", c_mono_type_c_name(tid_of(m, "Wrap[Errno]")), "blink_4Wrap_04Errno")
+}
+
+test "enum instance spells like a struct instance" {
+    let m = compile_probe("cname_mono_types", single_probe_src_mono_types())
+    assert_eq_str("Tree[Int]", c_mono_type_c_name(tid_of(m, "Tree[Int]")), "blink_4Tree_0Int")
+    assert_eq_str("Tree[Point]", c_mono_type_c_name(tid_of(m, "Tree[Point]")), "blink_4Tree_04Point")
+}
+
+test "module instance: the base and every struct arg carry the module" {
+    let m = compile_pkg_probe("cname_mono_types", "cnamemono", mymod_src_mono_types(), pkg_main_src_mono_types())
+    assert_eq_str("Box2[Int]", c_mono_type_c_name(tid_of(m, "Box2[Int]")), "blink_5mymod_Box2_0Int")
+    assert_eq_str("My_Box2[Str]", c_mono_type_c_name(tid_of(m, "My_Box2[Str]")), "blink_5mymod_My_1Box2_0Str")
+    assert_eq_str("Box2[Ngx]", c_mono_type_c_name(tid_of(m, "Box2[Ngx]")), "blink_5mymod_Box2_05mymod_1Ngx")
+}
+
+test "the declaration behind a struct tid, bare or instance" {
+    let m = compile_probe("cname_mono_types", single_probe_src_mono_types())
+    let box_decl = find_decl(NodeKind.TypeDef, "Box", "")
+    let point_decl = find_decl(NodeKind.TypeDef, "Point", "")
+    assert_eq(c_decl_for_tid(tid_of(m, "Box[Int]")), box_decl)
+    assert_eq(c_decl_for_tid(tid_of(m, "Point")), point_decl)
+    assert_eq(c_decl_for_tid(tid_of(m, "Int")), -1)
+}
+
+test "an unsolved type parameter never rides a mono or carrier name" {
+    let m = compile_probe("cname_mono_types", single_probe_src_mono_types())
+    let tv = tid_of(m, "T")
+    let boxed_tv = make_struct_instance_type("Box", [tv])
+    let name = c_mono_type_c_name(boxed_tv)
+    if !diag_is_ice_seg(name) { io.println("FAIL: Box[T] spelled '{name}'") }
+    assert(diag_is_ice_seg(name))
+    let opt = c_typedef_name(make_option_type(tv))
+    if !diag_is_ice_seg(opt) { io.println("FAIL: Option[T] spelled '{opt}'") }
+    assert(diag_is_ice_seg(opt))
+}
+
+test "an instance of a bare name two modules declare spells per declaration" {
+    let m = compile_pkg_probe("cname_mono_types", "cnametwin", twin_mymod_src(), twin_main_src())
+    let main_box = find_decl(NodeKind.TypeDef, "Box", "")
+    let mymod_box = find_decl(NodeKind.TypeDef, "Box", "mymod")
+    assert(main_box != mymod_box)
+    let main_tid = tid_of(m, "Box[Str]")
+    let mymod_tid = tid_of(m, "mymod.Box[Int]")
+    assert_eq(c_decl_for_tid(main_tid), main_box)
+    assert_eq(c_decl_for_tid(mymod_tid), mymod_box)
+    assert_eq_str("main Box[Str]", c_mono_type_c_name(main_tid), "blink_4Box_0Str")
+    assert_eq_str("mymod Box[Int]", c_mono_type_c_name(mymod_tid), "blink_5mymod_Box_0Int")
+}
+
+// The cname probes compile a source in-process and then harvest the type ids out of the
+// node arena. A probe the front end REFUSES still yields a program node, and the harvest
+// reads that wreckage as though it were the probe's: the types the test names are simply
+// absent. What the reader then sees is `probe has no type 'Foo'` from a row about naming,
+// which sends them to the naming code when the fault is a broken probe source.
+//
+// So the compile is the harness's own gate. This proves the gate's predicate, which is what
+// compile_probe asserts on; the rest of the cname suite is the other half of the proof,
+// since every probe in it now runs through that gate and still passes.
+
+fn bad_import_src() -> Str {
+    #"import std.zznotastdlibmodule
+
+type ZzHarnessBad { a: Int }
+
+fn main() {
+    let _keep = ZzHarnessBad { a: 1 }
+}
+"#
+}
+
+fn good_src() -> Str {
+    #"type ZzHarnessGood { a: Int }
+
+fn main() {
+    let _keep = ZzHarnessGood { a: 1 }
+}
+"#
+}
+
+// The probe is compiled the way compile_probe compiles it, minus the assertion, so the row
+// reads the same predicate the harness gates on. The diagnostics are rolled back afterwards
+// because this binary's later rows share the buffer.
+//
+// A refused compile leaves the parser part-way through recovery, so each probe resets the
+// compiler state first and the row after a refusal measures its own probe, not the leftover.
+fn complaint_for(stem: Str, src: Str) -> Str ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        reset_compiler_state()
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        let before = diag_entry_count()
+        let _program = compile_to_program(path, 1)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        let said = probe_complaint_since(before)
+        diag_truncate(before)
+        said
+    }
+}
+
+test "a probe whose import names no module is caught at the harness" {
+    let said = complaint_for("cname_harness_bad_import", bad_import_src())
+
+    if said == "" { io.println("FAIL: a probe that does not compile left the harness nothing to refuse") }
+    assert(said != "")
+    if !said.contains("ModuleNotFound") { io.println("FAIL: the complaint does not name the fault: {said}") }
+    assert(said.contains("ModuleNotFound"))
+}
+
+// The other direction. A gate that refused everything would take the whole suite with it,
+// so a probe that compiles has to leave the harness with nothing to say.
+test "a probe that compiles leaves the harness nothing to refuse" {
+    let said = complaint_for("cname_harness_good", good_src())
+
+    assert_eq_str("clean probe", said, "")
+}
+
+// A value leaves an arena through a walker named from its type. Two element types need
+// two bodies, so the name has to keep the element type, not only the container.
+
+fn probe_src_promote_walker() -> Str {
+    #"fn main() {
+    let a: List[Int] = [1]
+    let b: List[Str] = ["x"]
+    let f = fn(i: Int) -> Int { i + a.len() }
+    assert(a.len() == b.len() && f(0) == 1)
+}
+"#
+}
+
+test "a promotion walker's name keeps the element type" {
+    let m = compile_probe("cname_promote_walker", probe_src_promote_walker())
+    assert_eq_str("ints", c_promote_walker_name(tid_of(m, "List[Int]")), "blink_9promote_List_int")
+    assert_eq_str("strs", c_promote_walker_name(tid_of(m, "List[Str]")), "blink_9promote_List_str")
+}
+
+// A capture moves through an entry its descriptor names. A word and a `let mut` cell of one
+// type are moved by different bodies, so the two names differ, and each keeps the type.
+test "a capture's word walker and cell fill are named per type" {
+    let m = compile_probe("cname_capture_walkers", probe_src_promote_walker())
+    let ints = tid_of(m, "List[Int]")
+    assert_eq_str("word", c_capture_word_walker_name(ints), "blink_9captureword_List_int")
+    assert_eq_str("cell", c_capture_cell_fill_name(ints), "blink_9capturecell_List_int")
+    assert_eq_str("other element", c_capture_cell_fill_name(tid_of(m, "List[Str]")), "blink_9capturecell_List_str")
+}
+
+// Every closure of one signature is promoted by one walker over its own descriptors, and
+// each closure literal has its own table, named after the thunk it describes.
+test "a closure walker is named per signature and a descriptor table per thunk" {
+    let m = compile_probe("cname_closure_walker", probe_src_promote_walker())
+    assert_eq_str("closure walker", c_promote_closure_walker_name(tid_of(m, "Fn(Int) -> Int")), "blink_9promoteclosure_Fn1_int_int")
+    assert_eq_str("table", c_capture_table_name("_cg_closure20"), "_cg_closure20_descs")
+}
+
+// Golden names for the functions codegen builds on demand for a range. Each expected string
+// was read from the C the compiler emits (`blink build --emit c`) for a program that calls
+// the method on a range of the same bound type. The name keeps the bound type, so two bound
+// types get two bodies.
+
+fn probe_src_range_fn() -> Str {
+    #"@derive(Eq, Ord)
+type Pt { x: Int }
+impl Clone for Pt {
+    fn clone(self) -> Pt { Pt { x: self.x } }
+}
+fn main() {
+    let r = 1..3
+    let s = "a"..="b"
+    let p = Pt { x: 1 }..Pt { x: 2 }
+}
+"#
+}
+
+test "a range's debug function is named for its bound type" {
+    let m = compile_probe("cname_range_fn_names", probe_src_range_fn())
+    assert_eq_str("Range[Int]", c_range_debug_name(tid_of(m, "Range[Int]")), "blink_9rangedebug_Range_int")
+    assert_eq_str("Range[Str]", c_range_debug_name(tid_of(m, "Range[Str]")), "blink_9rangedebug_Range_str")
+}
+
+test "a range's clone function is named for its bound type" {
+    let m = compile_probe("cname_range_fn_names", probe_src_range_fn())
+    assert_eq_str("Range[Pt]", c_range_clone_name(tid_of(m, "Range[Pt]")), "blink_9rangeclone_Range_4Pt")
+}
+
+// Golden names for the runtime symbols cname.bl spells from a tid: the handler
+// vtable struct and the key-operations table. Expected bytes come from the pinned
+// compiler's C and from runtime_core.h.
+
+fn probe_src_runtime_symbols() -> Str {
+    #"@derive(Hash, Eq)
+type Key { id: Int }
+type Point { x: Int, y: Int }
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn use_cf(c: Option[CFile]) -> Int { 1 }
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+fn main() {
+    let k = Key { id: 1 }
+    let p = Point { x: 1, y: 2 }
+    let i: Int = 1
+    let s: Str = "s"
+    let c: Char = 'c'
+    let u: U8 = 1
+    let h: Handler[IO] = handler IO { fn print(_m: Str) {} }
+    let hm: Handler[Metrics] = handler Metrics {
+        fn counter(_name: Str) {}
+    }
+    let l: List[Int] = []
+    let tp: (Int, Str) = (1, "a")
+    let tn: ((Int, Str), Bool) = (tp, true)
+    io.println("{k.id} {p.x} {i} {s} {c} {u} {l.len()}")
+}
+"#
+}
+
+test "builtin effect handlers share the runtime vtable of their root effect" {
+    let m = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    assert_eq_str("IO", c_vtable_type_name(tid_of(m, "Handler[IO]")), "blink_io_vtable")
+    assert_eq_str("Metrics", c_vtable_type_name(tid_of(m, "Handler[Metrics]")), "blink_9ue_Metrics_vtable")
+    assert(diag_is_ice_seg(c_vtable_type_name(tid_of(m, "Int"))))
+}
+
+// The body a vtable slot points at when nobody handles the effect. The symbol is static in
+// every unit that defines it, so it is named from the root and the operation alone: a second
+// unit that spelled it differently would leave one of the two vtables naming nothing.
+test "a default operation body is named from its root effect and its operation" {
+    let m = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    assert_eq_str("Metrics.counter",
+        c_effect_default_op_name(tid_of(m, "Handler[Metrics]"), "counter"),
+        "blink_9ue_Metrics_default_counter")
+    assert(diag_is_ice_seg(c_effect_default_op_name(tid_of(m, "Int"), "counter")))
+    assert(diag_is_ice_seg(c_effect_default_op_name(tid_of(m, "Handler[IO]"), "print")))
+}
+
+// The body an omitted derived operation of a builtin effect runs. Like a default body it is
+// static in every unit that defines it, so it is named from the root and the operation alone.
+// A user effect has no derived operations, so the speller declines.
+test "a derived operation body is named from its builtin root and its operation" {
+    let m = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    assert_eq_str("IO.read_line",
+        c_builtin_derived_op_name(tid_of(m, "Handler[IO]"), "read_line"),
+        "blink_io_derived_read_line")
+    assert_eq_str("IO.read_all",
+        c_builtin_derived_op_name(tid_of(m, "Handler[IO]"), "read_all"),
+        "blink_io_derived_read_all")
+    assert(diag_is_ice_seg(c_builtin_derived_op_name(tid_of(m, "Handler[Metrics]"), "counter")))
+    assert(diag_is_ice_seg(c_builtin_derived_op_name(tid_of(m, "Int"), "read_line")))
+}
+
+test "kops tables: runtime table per scalar, kops_<C name> per nominal" {
+    let m = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    assert_eq_str("Int", c_kops_table_name(tid_of(m, "Int")), "blink_kops_i64")
+    assert_eq_str("Str", c_kops_table_name(tid_of(m, "Str")), "blink_kops_str")
+    assert_eq_str("Char", c_kops_table_name(tid_of(m, "Char")), "blink_kops_char")
+    assert_eq_str("U8", c_kops_table_name(tid_of(m, "U8")), "blink_kops_u8")
+    assert_eq_str("Key", c_kops_table_name(tid_of(m, "Key")), "kops_blink_4Key")
+    assert_eq_str("Point", c_kops_table_name(tid_of(m, "Point")), "kops_blink_4Point")
+    assert(diag_is_ice_seg(c_kops_table_name(tid_of(m, "List[Int]"))))
+}
+
+// A tuple key hashes through a table named after its typedef, the same stem every other
+// tuple symbol embeds. An opaque handle's C name is a pointer, so it can never be a table
+// stem: the table takes the stem the handle's derived methods take, with no `*` in it.
+test "kops tables: kops_<typedef> for a tuple key; an opaque handle takes its derived-method stem" {
+    let m = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    assert_eq_str("(Int, Str)", c_kops_table_name(tid_of(m, "(Int, Str)")), "kops_blink_Tuple2_int_str")
+    assert_eq_str("nested", c_kops_table_name(tid_of(m, "((Int, Str), Bool)")), "kops_blink_Tuple2_Tuple2_int_str_bool")
+    let cfile = c_kops_table_name(lookup_named_type("CFile"))
+    assert_eq_str("CFile", cfile, "kops_blink_4CFile")
+    assert(!cfile.contains("*"))
+}
+
+test "marks read back and clear with cname_reset" {
+    let _ = compile_probe("cname_runtime_symbols", probe_src_runtime_symbols())
+    let td = tc_type_decl_nodes.get("Point") ?? -1
+    assert(td >= 0)
+    assert(!cname_is_transparent_newtype(td))
+    assert(!cname_is_runtime_owned(td))
+    cname_mark_transparent_newtype(td)
+    cname_mark_runtime_owned(td)
+    assert(cname_is_transparent_newtype(td))
+    assert(cname_is_runtime_owned(td))
+    cname_reset()
+    assert(!cname_is_transparent_newtype(td))
+    assert(!cname_is_runtime_owned(td))
+}
+
+// A Str constant in the emitted C is its 16-byte length header and its text in one C
+// array, with the expression pointing past the header. The header is the byte length,
+// little-endian over eight bytes, then the codepoint count plus one, little-endian over
+// four bytes, then the magic 0x9E3779B1, also little-endian, which the runtime checks
+// before it trusts the length.
+
+let MAGIC: Str = #"\261\171\067\236"#
+
+test "the empty Str has a zero length header" {
+    assert_eq_str("empty", c_str_const(""),
+        "(\"".concat(#"\000\000\000\000\000\000\000\000"#).concat(#"\001\000\000\000"#).concat(MAGIC).concat(#"" "" + 16)"#))
+}
+
+test "the header holds the byte length and the text keeps its escapes" {
+    assert_eq_str("plain", c_str_const("hi"),
+        "(\"".concat(#"\002\000\000\000\000\000\000\000"#).concat(#"\003\000\000\000"#).concat(MAGIC).concat(#"" "hi" + 16)"#))
+    assert_eq_str("escaped", c_str_const("a\nb"),
+        "(\"".concat(#"\003\000\000\000\000\000\000\000"#).concat(#"\004\000\000\000"#).concat(MAGIC).concat(#"" "a\nb" + 16)"#))
+}
+
+test "the length counts bytes, not characters" {
+    assert_eq_str("two byte", c_str_const("café"),
+        "(\"".concat(#"\005\000\000\000\000\000\000\000"#).concat(#"\005\000\000\000"#).concat(MAGIC).concat("\" \"café\" + 16)"))
+}
+
+test "a length past one byte spreads over the low bytes first" {
+    let sb = StringBuilder.new()
+    let mut i = 0
+    while i < 300 {
+        sb.write("a")
+        i = i + 1
+    }
+    let text = sb.to_str()
+    // 300 is 0x012C: 054 then 001 in octal. The count plus one, 301, is 055 then 001.
+    assert_eq_str("long", c_str_const(text),
+        "(\"".concat(#"\054\001\000\000\000\000\000\000"#).concat(#"\055\001\000\000"#).concat(MAGIC).concat("\" \"").concat(text).concat("\" + 16)"))
+}
+
+test "the codepoint count field counts characters, not bytes" {
+    // café is 5 bytes and 4 characters; the euro sign is 3 bytes and the emoji 4.
+    assert_eq(c_str_cps_plus1(""), 1)
+    assert_eq(c_str_cps_plus1("café"), 5)
+    assert_eq(c_str_cps_plus1("€😀"), 3)
+    assert_eq(c_str_cps_plus1("aé€😀"), 5)
+}
+
+test "the codepoint count comes from the decoded text, not the source escapes" {
+    // Each escape is two source characters but one decoded character.
+    assert_eq(c_str_cps_plus1("\t\n\\\"\{\}é"), 8)
+    assert_eq_str("escapes", c_str_const("\té"),
+        "(\"".concat(#"\003\000\000\000\000\000\000\000"#).concat(#"\003\000\000\000"#).concat(MAGIC).concat("\" \"\\t").concat("é\" + 16)"))
+}
+
+// Every class of byte the C string-literal producer handles, and the joins between plain
+// runs and escapes, so a producer that copies plain bytes in runs cannot drop or repeat a
+// byte at a boundary.
+
+test "each named escape is written as its C escape" {
+    assert_eq_str("backslash", c_string_literal(#"a\b"#), #""a\\b""#)
+    assert_eq_str("newline", c_string_literal("a\nb"), #""a\nb""#)
+    assert_eq_str("return", c_string_literal("a\rb"), #""a\rb""#)
+    assert_eq_str("tab", c_string_literal("a\tb"), #""a\tb""#)
+    assert_eq_str("backspace", c_string_literal("a\bb"), #""a\bb""#)
+    assert_eq_str("form feed", c_string_literal("a\fb"), #""a\fb""#)
+}
+
+// A bare `??` followed by some characters is a trigraph to an old C compiler.
+test "a question mark is escaped so it cannot start a trigraph" {
+    assert_eq_str("trigraph", c_string_literal("??="), #""\?\?=""#)
+}
+
+test "DEL and a low control byte become octal escapes" {
+    let del = str_from_code_point(127)
+    assert_eq_str("del", c_string_literal("x".concat(del)), #""x\177""#)
+    let unit_sep = str_from_code_point(31)
+    assert_eq_str("unit separator", c_string_literal(unit_sep), #""\037""#)
+}
+
+test "a multi-byte character passes through unchanged" {
+    assert_eq_str("two byte", c_string_literal("café"), "\"café\"")
+    assert_eq_str("three byte", c_string_literal("a→b"), "\"a→b\"")
+    assert_eq_str("four byte", c_string_literal("😀"), "\"😀\"")
+}
+
+test "escapes at the edges and next to each other keep every plain byte" {
+    assert_eq_str("leading escape", c_string_literal("\nab"), #""\nab""#)
+    assert_eq_str("trailing escape", c_string_literal("ab\n"), #""ab\n""#)
+    assert_eq_str("adjacent escapes", c_string_literal("a\n\tb"), #""a\n\tb""#)
+    assert_eq_str("only escapes", c_string_literal("\"\\\n"), #""\"\\\n""#)
+    assert_eq_str("one plain byte", c_string_literal("z"), #""z""#)
+    assert_eq_str("plain after octal", c_string_literal(str_from_code_point(2).concat("9")), #""\0029""#)
+}
+
+test "a long string with escapes throughout comes out whole" {
+    let input = StringBuilder.new()
+    let want = StringBuilder.new()
+    want.write("\"")
+    let mut i = 0
+    while i < 20000 {
+        input.write("ab\"c\n")
+        want.write(#"ab\"c\n"#)
+        i = i + 1
+    }
+    want.write("\"")
+    let got = c_string_literal(input.to_str())
+    assert_eq(got.byte_len(), want.len())
+    assert_eq(got, want.to_str())
+}
+
+// A tuple has no declaration to name its derived methods from, so they are named from its
+// typedef name instead. The key-operations table a Map or a Set binds is spelled from that
+// same name, so the two symbols and the table that holds them agree by construction rather
+// than by two readers spelling one name the same way.
+
+fn probe_src_structural_key() -> Str {
+    #"fn main() {
+    let mut m: Map[(Str, Int), Int] = Map()
+    let k = ("a", 1)
+    m.insert(k, 7)
+    let inner = (1, "b")
+    let mut n: Map[(Int, (Int, Str)), Int] = Map()
+    n.insert((2, inner), 3)
+    assert(m.len() == 1)
+    assert(n.len() == 1)
+}
+"#
+}
+
+test "a tuple's derived method symbols are spelled from its typedef name" {
+    let m = compile_probe("cname_structural_key", probe_src_structural_key())
+    let pair = tid_of(m, "(Str, Int)")
+    assert_eq_str("hash", c_tid_derive_method_name(pair, "hash"), "blink_8Tuple2_str_int_hash")
+    assert_eq_str("eq", c_tid_derive_method_name(pair, "eq"), "blink_8Tuple2_str_int_eq")
+    assert_eq_str("stem", c_typedef_name(pair), "blink_Tuple2_str_int")
+    assert_eq_str("table", layout_of(pair, Position.Param).kops_table, "kops_blink_Tuple2_str_int")
+}
+
+// An element that is a tuple is compared and hashed by its own pair of methods, so the
+// inner name has to be reachable from the inner type alone.
+test "a nested tuple element is named from its own typedef name" {
+    let m = compile_probe("cname_structural_key", probe_src_structural_key())
+    let inner = tid_of(m, "(Int, Str)")
+    assert_eq_str("inner hash", c_tid_derive_method_name(inner, "hash"), "blink_8Tuple2_int_str_hash")
+    assert_eq_str("inner eq", c_tid_derive_method_name(inner, "eq"), "blink_8Tuple2_int_str_eq")
+}
+
+// A tagged enum's C shape has three facts: what the tag member is called, what the payload
+// union is called, and what type the tag is. Each is written in more than one module today,
+// so this pins the one producer of each. The tag is a 32-bit signed integer, which is what
+// the typedef declares; the machine-word type is a different width and is not it.
+
+fn probe_src_tagged_enum() -> Str {
+    #"type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+fn main() {
+    let s: Shape = Shape.Circle(1)
+    match s {
+        Shape.Circle(r) => assert(r == 1)
+        Shape.Rect(w, h) => assert(w == h)
+    }
+}
+"#
+}
+
+fn load_tagged_enum() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    compile_probe("cname_tagged_enum_members", probe_src_tagged_enum())
+    layout_reset()
+}
+
+test "the tag member of a tagged enum is named by one producer" {
+    assert_eq_str("tag member", c_enum_tag_member(), "tag")
+}
+
+test "the payload union of a tagged enum is named by one producer" {
+    assert_eq_str("payload member", c_enum_payload_member(), "data")
+}
+
+test "the tag of a tagged enum is a 32-bit signed integer" {
+    load_tagged_enum()
+    assert_eq_str("tag spelling", c_type_of(enum_tag_tid(), Position.Field), "int32_t")
+}
+
+test "the machine-word type is not what the tag declares" {
+    load_tagged_enum()
+    assert_eq_str("machine word", c_type_of(TYPE_INT, Position.Field), "int64_t")
+}
+
+// One runtime struct holds every template, but a template of each context is its own
+// type, so a name built for a symbol keeps the context. Without it, two contexts'
+// instances of one generic declaration share one symbol.
+
+fn probe_src_template_symbol() -> Str {
+    #"effect Sql {
+    effect Query {
+        fn query(t: Template[Sql]) -> Int
+    }
+}
+
+effect Shell {
+    effect Run {
+        fn run(t: Template[Shell]) -> Int
+    }
+}
+
+type Point {
+    x: Int
+    y: Int
+}
+
+fn db(t: Template[Sql]) -> Int { t.count() }
+
+fn sh(t: Template[Shell]) -> Int { t.count() }
+
+fn pt(t: Template[Point]) -> Int { t.count() }
+
+fn dbs(ts: List[Template[Sql]]) -> Int { ts.len() }
+
+fn main() {
+    let n = 1
+    assert(db("n={n}") + sh("n={n}") + pt("n={n}") == 3)
+}
+"#
+}
+
+test "a template's symbol name keeps its effect context" {
+    let m = compile_probe("cname_template_symbol", probe_src_template_symbol())
+    assert_eq_str("db", c_promote_walker_name(tid_of(m, "Template[Sql]")), "blink_9promote_Template1_Sql")
+    assert_eq_str("shell", c_promote_walker_name(tid_of(m, "Template[Shell]")), "blink_9promote_Template1_Shell")
+    assert_eq_str("list of db", c_promote_walker_name(tid_of(m, "List[Template[Sql]]")), "blink_9promote_List_template1_Sql")
+}
+
+test "a template over a struct context keeps the struct" {
+    let m = compile_probe("cname_template_struct_context", probe_src_template_symbol())
+    assert_eq_str("point", c_promote_walker_name(tid_of(m, "Template[Point]")), "blink_9promote_Template_4Point")
+}
+
+// The C member name of a tuple slot is written on two sides that must agree: the typedef
+// that declares the struct, and every access that reads a slot out of it. Three modules
+// spelled it independently, so a change to one would have left the typedef and the access
+// disagreeing. cc catches that only when the two slots differ in width; two same-width
+// neighbours swap silently and the program answers the wrong element.
+//
+// So the rows below do not merely check a string. The second one emits a real tuple typedef
+// and reads the member names back out of it, which is the side of the agreement the string
+// alone cannot prove.
+
+fn probe_src_tuple_member() -> Str {
+    #"fn main() {
+    let t = (1, "a")
+    let n = t.0
+}
+"#
+}
+
+fn load_tuple_member() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    compile_probe("cname_tuple_member", probe_src_tuple_member())
+    layout_reset()
+}
+
+test "the member name of a tuple slot comes from one producer" {
+    assert_eq_str("slot 0", c_tuple_member(0), "_0")
+    assert_eq_str("slot 7", c_tuple_member(7), "_7")
+}
+
+test "the typedef declares the members the producer names" {
+    load_tuple_member()
+    let tup = make_tuple_type([TYPE_INT, TYPE_STR])
+    let _ = ensure_typedef_for(tup)
+    let mut body = ""
+    for td in layout_take_typedefs() {
+        if td.contains("typedef struct") && td.contains(" _0;") { body = td }
+    }
+    assert(body != "", "expected a tuple typedef to be emitted")
+    assert(body.contains(" {c_tuple_member(0)};"), "slot 0 missing from {body}")
+    assert(body.contains(" {c_tuple_member(1)};"), "slot 1 missing from {body}")
+    assert(!body.contains(" {c_tuple_member(2)};"), "a two-slot tuple declared a third: {body}")
+}
+
+// Golden names for the type-owned forms cname.bl produces: the struct/enum C
+// name, its carrier tag, the derive method symbol, the variant tag macro and
+// the typedef guard lines. Expected bytes come from the pinned compiler's C.
+
+fn single_probe_src_type_names() -> Str {
+    #"@derive(Eq)
+type Point { x: Int, y: Int }
+type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+type Tree[T] {
+    Leaf
+    Node(v: T)
+}
+fn tree_len(t: Tree[Int]) -> Int { 0 }
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn main() {
+    let t: Tree[Int] = Tree.Node(1)
+    let _tl = tree_len(t)
+    let oc: Option[CFile] = None
+    let r: Result[I8, ConversionError] = Ok(1)
+    let p = Point { x: 1, y: 2 }
+    let sh: Shape = Shape.Circle(1)
+    io.println("{p == p}")
+}
+"#
+}
+
+fn mymod_src_type_names() -> Str {
+    #"pub type Ngx { n: Int }
+pub type Kind {
+    Aa
+    Bb(v: Int)
+}
+"#
+}
+
+fn pkg_main_src_type_names() -> Str {
+    #"import mymod.{Ngx, Kind}
+type Ngx2 { n: Int }
+fn main() {
+    let n = Ngx { n: 1 }
+    let k = Kind.Bb(1)
+    let n2 = Ngx2 { n: 2 }
+    io.println("{n.n} {n2.n}")
+}
+"#
+}
+
+test "main-module struct and enum are blink_4<name>; tag is the name without blink_" {
+    let _m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let point = find_decl(NodeKind.TypeDef, "Point", "")
+    let shape = find_decl(NodeKind.TypeDef, "Shape", "")
+    assert_eq_str("Point", c_type_decl_name(point), "blink_4Point")
+    assert_eq_str("Shape", c_type_decl_name(shape), "blink_4Shape")
+    assert_eq_str("Point tag", c_type_decl_tag(point), "4Point")
+}
+
+test "module type is blink_5<module>_<name>; tag keeps the module" {
+    let _m = compile_pkg_probe("cname_type_names", "cnametype", mymod_src_type_names(), pkg_main_src_type_names())
+    let ngx = find_decl(NodeKind.TypeDef, "Ngx", "mymod")
+    let kind = find_decl(NodeKind.TypeDef, "Kind", "mymod")
+    let ngx2 = find_decl(NodeKind.TypeDef, "Ngx2", "")
+    assert_eq_str("Ngx", c_type_decl_name(ngx), "blink_5mymod_Ngx")
+    assert_eq_str("Kind", c_type_decl_name(kind), "blink_5mymod_Kind")
+    assert_eq_str("Ngx2", c_type_decl_name(ngx2), "blink_4Ngx2")
+    assert_eq_str("Ngx tag", c_type_decl_tag(ngx), "5mymod_Ngx")
+}
+
+test "@ffi.opaque type is the bare C pointer; its tag is the class digit and the Blink name" {
+    let _m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let cfile = find_decl(NodeKind.TypeDef, "CFile", "")
+    assert_eq_str("CFile", c_type_decl_name(cfile), "FILE*")
+    assert_eq_str("CFile tag", c_type_decl_tag(cfile), "4CFile")
+}
+
+test "a runtime-owned stdlib type drops its module prefix once marked" {
+    let _m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let ce = tc_type_decl_nodes.get("ConversionError") ?? -1
+    assert(ce >= 0)
+    // Not a golden byte: the pinned compiler never emits the unmarked spelling.
+    assert_eq_str("unmarked", c_type_decl_name(ce), "blink_5std_1traits_ConversionError")
+    cname_mark_runtime_owned(ce)
+    assert_eq_str("marked", c_type_decl_name(ce), "blink_ConversionError")
+    assert_eq_str("marked tag", c_type_decl_tag(ce), "ConversionError")
+}
+
+// The runtime header declares a runtime-owned type's struct, so its members keep the
+// header's spelling; a member of a type this compiler emits takes the Blink prefix.
+test "a member is prefixed unless the runtime header declares its type" {
+    let m = compile_probe("cname_type_names", single_probe_src_type_names())
+    assert_eq_str("Point.x", c_field_name(tid_of(m, "Point"), "x"), "b_x")
+    let ce = tc_type_decl_nodes.get("ConversionError") ?? -1
+    let ce_tid = tid_of(m, "ConversionError")
+    assert_eq_str("unmarked", c_field_name(ce_tid, "message"), "b_message")
+    cname_mark_runtime_owned(ce)
+    assert_eq_str("marked", c_field_name(ce_tid, "message"), "message")
+}
+
+test "a variant payload path prefixes the variant and its named field, not a slot" {
+    let m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let shape_tid = tid_of(m, "Shape")
+    assert_eq_str("named", c_variant_field_path(shape_tid, "Circle", "r"), "data.b_Circle.b_r")
+    assert_eq_str("slot", c_variant_field_path(shape_tid, "Circle", "_0"), "data.b_Circle._0")
+    assert_eq_str("generic", c_variant_member_name(tid_of(m, "Tree[Int]"), "Node"), "b_Node")
+}
+
+test "derived method symbol hangs off the identifier stem of the type" {
+    let _m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let point = find_decl(NodeKind.TypeDef, "Point", "")
+    assert_eq_str("Point eq", c_derive_method_name(point, "eq"), "blink_84Point_eq")
+    let _p = compile_pkg_probe("cname_type_names", "cnametype", mymod_src_type_names(), pkg_main_src_type_names())
+    let ngx = find_decl(NodeKind.TypeDef, "Ngx", "mymod")
+    assert_eq_str("Ngx eq", c_derive_method_name(ngx, "eq"), "blink_85mymod_Ngx_eq")
+}
+
+// An opaque type's C name is a pointer, so composing a symbol from it spells FILE*_eq,
+// which no C compiler will take. The stem exists for exactly this reason.
+test "a derived method symbol for an opaque type is still a C identifier" {
+    let _m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let cfile = find_decl(NodeKind.TypeDef, "CFile", "")
+    assert_eq_str("CFile eq", c_derive_method_name(cfile, "eq"), "blink_84CFile_eq")
+}
+
+test "variant tag macro: <type C name>_<Variant>_TAG, for bare and mono enums" {
+    let m = compile_probe("cname_type_names", single_probe_src_type_names())
+    let shape = find_decl(NodeKind.TypeDef, "Shape", "")
+    let circle = sublist_get(node_fields(shape), 0)
+    let rect = sublist_get(node_fields(shape), 1)
+    let shape_tid = tid_of(m, "Shape")
+    assert_eq_str("Circle", c_variant_discriminant(shape_tid, circle), "blink_4Shape_Circle_TAG")
+    assert_eq_str("Rect", c_variant_discriminant(shape_tid, rect), "blink_4Shape_Rect_TAG")
+    assert_eq_str("Circle member", c_variant_member_name(shape_tid, "Circle"), "b_Circle")
+    assert_eq_str("Rect member", c_variant_member_name(shape_tid, "Rect"), "b_Rect")
+    let tree = find_decl(NodeKind.TypeDef, "Tree", "")
+    let leaf = sublist_get(node_fields(tree), 0)
+    assert_eq_str("Tree[Int].Leaf", c_variant_discriminant(tid_of(m, "Tree[Int]"), leaf), "blink_4Tree_0Int_Leaf_TAG")
+    let p = compile_pkg_probe("cname_type_names", "cnametype", mymod_src_type_names(), pkg_main_src_type_names())
+    let kind = find_decl(NodeKind.TypeDef, "Kind", "mymod")
+    let bb = sublist_get(node_fields(kind), 1)
+    assert_eq_str("Kind.Bb", c_variant_discriminant(tid_of(p, "Kind"), bb), "blink_5mymod_Kind_Bb_TAG")
+}
+
+test "typedef guard lines" {
+    assert_eq_str("guard", td_guard_name("blink_Point"), "BLINK_TD_blink_Point")
+    let open = td_guard_open_lines("blink_Point")
+    assert_eq(open.len(), 2)
+    assert_eq_str("ifndef", open.get(0).unwrap(), "#ifndef BLINK_TD_blink_Point")
+    assert_eq_str("define", open.get(1).unwrap(), "#define BLINK_TD_blink_Point")
+    assert_eq_str("endif", td_guard_close_line(), "#endif")
+}
+
+test "a forward declaration names the struct tag the typedef body carries, under its own guard" {
+    assert_eq_str("guard", td_forward_guard_name("blink_Node"), "BLINK_FWD_blink_Node")
+    let lines = td_forward_decl_lines("blink_Node")
+    assert_eq(lines.len(), 4)
+    assert_eq_str("ifndef", lines.get(0).unwrap(), "#ifndef BLINK_FWD_blink_Node")
+    assert_eq_str("define", lines.get(1).unwrap(), "#define BLINK_FWD_blink_Node")
+    assert_eq_str("typedef", lines.get(2).unwrap(), "typedef struct blink_Node blink_Node;")
+    assert_eq_str("endif", lines.get(3).unwrap(), "#endif")
+}
+
+// A per-module build writes every header into one directory, and a unit includes headers by
+// name, so two headers with one name would make a unit read the wrong declarations. Each
+// header also has its own guard: a unit includes a module's two headers and the types header
+// together, and one guard shared by two of them would drop the second.
+
+fn all_distinct(xs: List[Str]) -> Bool {
+    let mut seen: Map[Str, Int] = Map()
+    for x in xs {
+        if seen.contains_key(x) { return false }
+        seen.insert(x, 1)
+    }
+    true
+}
+
+// Module keys that come closest to the fixed names: a key is a C identifier, so it can
+// spell every part of them except the dot.
+fn keys() -> List[Str] {
+    ["blink", "blink_types", "_blink_types", "types", "priv", "__main__", "std_str"]
+}
+
+test "no module header is named like another module's header or the types header" {
+    let mut names = [c_program_types_header_name()]
+    for k in keys() {
+        names.push(c_module_header_name(k))
+        names.push(c_module_private_header_name(k))
+    }
+    assert(all_distinct(names), "names: {names.join(",")}")
+    assert_eq(c_module_header_name("shapes"), "shapes.h")
+    assert_eq(c_module_private_header_name("shapes"), "shapes.priv.h")
+}
+
+test "every unit header has its own include guard" {
+    let mut guards = [c_program_types_header_guard()]
+    for k in keys() {
+        guards.push(c_module_header_guard(k))
+        guards.push(c_module_private_header_guard(k))
+    }
+    assert(all_distinct(guards), "guards: {guards.join(",")}")
+}
+
+// `==` on a type with no equality method of its own calls a function built from the type.
+// Two element types need two bodies, so the name keeps the element type, and a tuple's
+// name must differ from the derived eq a tuple key's table names.
+
+fn probe_src_values_eq() -> Str {
+    #"fn main() {
+    let a: List[Int] = [1]
+    let b: List[Str] = ["x"]
+    let t = (1, "a")
+    assert(a == [1] && b == ["x"] && t == (1, "a"))
+}
+"#
+}
+
+test "a values equality function's name keeps the element type" {
+    let m = compile_probe("cname_values_eq", probe_src_values_eq())
+    assert_eq_str("ints", c_values_eq_name(tid_of(m, "List[Int]")), "blink_9eq_List_int")
+    assert_eq_str("strs", c_values_eq_name(tid_of(m, "List[Str]")), "blink_9eq_List_str")
+}
+
+test "a tuple's values equality function is not its key table's derived eq" {
+    let m = compile_probe("cname_values_eq", probe_src_values_eq())
+    let pair = tid_of(m, "(Int, Str)")
+    assert(c_values_eq_name(pair) != c_tid_derive_method_name(pair, "eq"))
+}
+
+// A variant's discriminant is a C name, and which C name it is depends on two facts the
+// caller does not hold. A payload-less enum is emitted as a plain C enum, so its variants
+// are enumerators and no `_TAG` macro is ever declared beside them; a payload enum is
+// emitted as a tagged union, which declares the macro instead. And a generic enum's tags
+// belong to the instance, because two instances declare two typedefs. Five sites named a
+// discriminant and none of them asked both questions, so each could spell a name the
+// typedef never declared. This pins the one producer that asks both.
+
+fn probe_src_variant_discriminant() -> Str {
+    #"type Color {
+    Red
+    Green
+}
+type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+type Status {
+    Idle
+    Busy(n: Int)
+}
+type Tree[T] {
+    Leaf
+    Node(v: T)
+}
+fn depth(t: Tree[Int]) -> Int { 0 }
+fn main() {
+    let c: Color = Color.Green
+    let s: Shape = Shape.Circle(1)
+    let st: Status = Status.Idle
+    let t: Tree[Int] = Tree.Node(1)
+    let _d = depth(t)
+    match c {
+        Color.Red => assert(true)
+        Color.Green => assert(true)
+    }
+}
+"#
+}
+
+fn load_variant_discriminant() -> Map[Str, Int] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    compile_probe("cname_variant_discriminant", probe_src_variant_discriminant())
+}
+
+fn variant_of(tid: Int, name: Str) -> Int ! IO.Print {
+    let decl = c_decl_for_tid(tid)
+    let vs = node_fields(decl)
+    if vs != -1 {
+        let mut i = 0
+        while i < sublist_length(vs) {
+            let v = sublist_get(vs, i)
+            if node_name(v) == name { return v }
+            i = i + 1
+        }
+    }
+    io.println("FAIL: probe enum has no variant '{name}'")
+    assert(false)
+    -1
+}
+
+fn discriminant(m: Map[Str, Int], owner: Str, variant: Str) -> Str ! IO.Print {
+    let tid = tid_of(m, owner)
+    c_variant_discriminant(tid, variant_of(tid, variant))
+}
+
+test "a payload-less enum's variant is the enumerator its typedef declares" {
+    let m = load_variant_discriminant()
+    assert_eq_str("Color.Red", discriminant(m, "Color", "Red"), "blink_4Color_Red")
+    assert_eq_str("Color.Green", discriminant(m, "Color", "Green"), "blink_4Color_Green")
+}
+
+test "a payload enum's variant is the tag macro its typedef declares" {
+    let m = load_variant_discriminant()
+    assert_eq_str("Shape.Circle", discriminant(m, "Shape", "Circle"), "blink_4Shape_Circle_TAG")
+    assert_eq_str("Shape.Rect", discriminant(m, "Shape", "Rect"), "blink_4Shape_Rect_TAG")
+}
+
+test "one payload variant makes the whole enum tagged, so its bare variant is tagged too" {
+    let m = load_variant_discriminant()
+    assert_eq_str("Status.Idle", discriminant(m, "Status", "Idle"), "blink_4Status_Idle_TAG")
+    assert_eq_str("Status.Busy", discriminant(m, "Status", "Busy"), "blink_4Status_Busy_TAG")
+}
+
+test "a generic enum's variant is named from the instance, not from the declaration" {
+    let m = load_variant_discriminant()
+    assert_eq_str("Tree[Int].Node", discriminant(m, "Tree[Int]", "Node"), "blink_4Tree_0Int_Node_TAG")
+    assert_eq_str("Tree[Int].Leaf", discriminant(m, "Tree[Int]", "Leaf"), "blink_4Tree_0Int_Leaf_TAG")
+}
+
+test "the payload question is asked of the enum, not of the variant" {
+    let m = load_variant_discriminant()
+    assert(!tc_enum_has_payload(tid_of(m, "Color")))
+    assert(tc_enum_has_payload(tid_of(m, "Shape")))
+    assert(tc_enum_has_payload(tid_of(m, "Status")))
+    assert(tc_enum_has_payload(tid_of(m, "Tree[Int]")))
+}
+
+// `Void` is an ordinary inhabited type, and an unsolved metavariable is not a type at
+// all, so the two must never share a spelling. A speller that meets a metavariable or a
+// tid outside the pool answers an ICE_SEG_* sentinel, and a carrier around such a slot
+// answers the bare sentinel: interpolated into a longer name it would no longer start
+// with the prefix diag_is_ice_seg looks for, and would compile as a legal C identifier.
+
+fn probe_src_void_erasure() -> Str {
+    #"fn ident[T](x: T) -> T { x }
+fn main() {
+    let u: Void = ()
+    let r: Result[Void, Str] = Ok(())
+    let i: Int = ident(7)
+    assert(r.is_ok())
+    assert(i == 7)
+}
+"#
+}
+
+fn assert_true(label: Str, got: Bool) ! IO.Print {
+    if !got { io.println("FAIL: {label}: got false want true") }
+    assert(got)
+}
+
+fn assert_false(label: Str, got: Bool) ! IO.Print {
+    if got { io.println("FAIL: {label}: got true want false") }
+    assert(!got)
+}
+
+fn ident_symbol(arg: Int) -> Str ! IO.Print {
+    c_mono_fn_name(find_decl(NodeKind.FnDef, "ident", ""), make_tuple_type([arg]))
+}
+
+test "a genuine Void spells Void at every position and is never a sentinel" {
+    let m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let v = tid_of(m, "()")
+    assert_eq_str("Void top", c_seg_top(v), "Void")
+    assert_eq_str("Void inner", c_seg_inner(v), "void")
+    assert_eq_str("ident[Void]", ident_symbol(v), "blink_2ident_0Void")
+    assert_false("Void top is not a sentinel", diag_is_ice_seg(c_seg_top(v)))
+    assert_false("Void inner is not a sentinel", diag_is_ice_seg(c_seg_inner(v)))
+    assert_eq_str("Result[Void, Str]", c_typedef_name(tid_of(m, "Result[(), Str]")), "blink_Result_void_str")
+}
+
+test "an unbound metavariable spells the unsolved sentinel, not void" {
+    let _m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let mv = make_metavar()
+    assert_eq_str("metavar top", c_seg_top(mv), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("metavar inner", c_seg_inner(mv), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("ident[metavar]", ident_symbol(mv), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_false("metavar inner is not void", c_seg_inner(mv) == "void")
+    assert_false("metavar top is not Void", c_seg_top(mv) == "Void")
+}
+
+test "Option over an unbound metavariable collapses to the bare sentinel" {
+    let _m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let opt = make_option_type(make_metavar())
+    assert_eq_str("Option[metavar] top", c_seg_top(opt), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("Option[metavar] inner", c_seg_inner(opt), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("Option[metavar] typedef", c_typedef_name(opt), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_false("never buried inside Option_", c_typedef_name(opt).contains("Option_"))
+}
+
+// Each slot on its own: a sound ok slot must not let an unsolved err slot through.
+test "Result over an unbound metavariable collapses whichever slot holds it" {
+    let m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let v = tid_of(m, "()")
+    let bad_ok = make_result_type(make_metavar(), v)
+    let bad_err = make_result_type(v, make_metavar())
+    assert_eq_str("Result[metavar, Void] typedef", c_typedef_name(bad_ok), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("Result[Void, metavar] typedef", c_typedef_name(bad_err), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("Result[Void, metavar] inner", c_seg_inner(bad_err), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_false("never buried inside Result_void_", c_typedef_name(bad_err).contains("Result_void_"))
+}
+
+// A sound element before the unsolved one must not leave a partial tag behind.
+test "a tuple with one unbound-metavariable element collapses the whole tag" {
+    let m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let tup = make_tuple_type([tid_of(m, "()"), make_metavar()])
+    assert_eq_str("(Void, metavar) typedef", c_typedef_name(tup), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("(Void, metavar) inner", c_seg_inner(tup), ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_false("never partly spelled as Tuple2_void", c_typedef_name(tup).contains("Tuple2"))
+}
+
+// A symbol spells a Map's key and value, so an unsolved slot reaches the speller there.
+test "a Map over an unbound metavariable collapses a mono symbol, key or value" {
+    let m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let v = tid_of(m, "()")
+    let bad_key = ident_symbol(make_map_type(make_metavar(), v))
+    let bad_val = ident_symbol(make_map_type(v, make_metavar()))
+    assert_eq_str("ident[Map[metavar, Void]]", bad_key, ICE_SEG_UNSOLVED_TYPEVAR)
+    assert_eq_str("ident[Map[Void, metavar]]", bad_val, ICE_SEG_UNSOLVED_TYPEVAR)
+}
+
+test "a Map over an unbound metavariable collapses at the carrier positions" {
+    let m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let mp = make_map_type(make_metavar(), tid_of(m, "()"))
+    let inner = c_seg_inner(mp)
+    let top = c_seg_top(mp)
+    assert(inner == ICE_SEG_UNSOLVED_TYPEVAR, "Map[metavar, Void] inner spells '{inner}'")
+    assert(top == ICE_SEG_UNSOLVED_TYPEVAR, "Map[metavar, Void] top spells '{top}'")
+}
+
+test "a tid outside the pool spells the out-of-range sentinel, not Void" {
+    let _m = compile_probe("cname_void_erasure", probe_src_void_erasure())
+    let id = find_decl(NodeKind.FnDef, "ident", "")
+    assert_eq_str("top -1", c_seg_top(-1), ICE_SEG_TID_OUT_OF_RANGE)
+    assert_eq_str("inner past the pool", c_seg_inner(1000000000), ICE_SEG_TID_OUT_OF_RANGE)
+    assert_eq_str("typedef -1", c_typedef_name(-1), ICE_SEG_TID_OUT_OF_RANGE)
+    assert_eq_str("mono type -1", c_mono_type_c_name(-1), ICE_SEG_TID_OUT_OF_RANGE)
+    assert_eq_str("mono fn args -1", c_mono_fn_name(id, -1), ICE_SEG_TID_OUT_OF_RANGE)
+    assert_false("out of range is not Void", c_seg_top(-1) == "Void")
+    assert_false("out of range is not void", c_seg_inner(-1) == "void")
+}
+
+// Each sentinel names a different repair, so no two may share a string, and the detector
+// must not fire on any real name.
+test "diag_is_ice_seg holds for every sentinel and for no real name" {
+    assert_true("unsolved typevar", diag_is_ice_seg(ICE_SEG_UNSOLVED_TYPEVAR))
+    assert_true("unhandled kind", diag_is_ice_seg(ICE_SEG_UNHANDLED_KIND))
+    assert_true("tid out of range", diag_is_ice_seg(ICE_SEG_TID_OUT_OF_RANGE))
+    assert_false("unsolved != unhandled", ICE_SEG_UNSOLVED_TYPEVAR == ICE_SEG_UNHANDLED_KIND)
+    assert_false("unsolved != out of range", ICE_SEG_UNSOLVED_TYPEVAR == ICE_SEG_TID_OUT_OF_RANGE)
+    assert_false("unhandled != out of range", ICE_SEG_UNHANDLED_KIND == ICE_SEG_TID_OUT_OF_RANGE)
+    assert_false("Void", diag_is_ice_seg("Void"))
+    assert_false("void", diag_is_ice_seg("void"))
+    assert_false("Int", diag_is_ice_seg("Int"))
+    assert_false("Result_void_str", diag_is_ice_seg("Result_void_str"))
+    assert_false("empty", diag_is_ice_seg(""))
+}

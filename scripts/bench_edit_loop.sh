@@ -148,7 +148,7 @@ chmod +x "$work/.bench/bin/cc"
 export PATH="$work/.bench/bin:$PATH"
 
 # Target table: tgt_<field>_<target>. warm() checks each file and fn, so a rename fails loudly.
-tgt_dir_cli=.;                 tgt_src_cli=src/cli.bl;  tgt_test_cli=tests/test_cname_mono_types.bl
+tgt_dir_cli=.;                 tgt_src_cli=src/cli.bl;  tgt_test_cli=tests/test_cname_c_symbol_names.bl
 tgt_body_cli="src/cname.bl:strip_blink src/typecheck.bl:tc_variant_enum_decl_node"
 tgt_pub_cli="src/cname.bl src/typecheck.bl"
 tgt_testblock_cli=src/cname.bl
