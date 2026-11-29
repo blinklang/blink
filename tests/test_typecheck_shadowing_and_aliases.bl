@@ -1,0 +1,972 @@
+// How the checker treats shadowing and type aliases. The sections share one file so that the
+// corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, TypeCheck, tc_lookup_node_tid, tc_type_str, tc_tid_kind, tc_tid_binder,
+    lookup_named_type, NO_BINDER_NODE, TyKind,
+}
+import diagnostics.{diag_entries, diag_entry_text, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, node_kind, node_name, node_value, node_body, node_source_module,
+    node_params, node_type_params, sublist_get, sublist_length,
+}
+import ast.{NodeKind}
+import typecheck_probe_helpers.{
+    typecheck_source, sh, error_messages, assert_no_errors, typecheck_program, line_of,
+    errors_on_line, all_errors,
+}
+import std.fs
+import std.io
+import compiler { compile_to_program }
+import typecheck { check_types, tc_lookup_node_tid, tc_tid_is_concrete, tc_stamp_name_child, tc_name_is_item, TYPE_INT }
+import parser { node_count, node_kind, node_name, node_obj, node_left, node_method }
+import ast { NodeKind }
+import diagnostics { diag_count, diag_ice_count, diag_reset }
+import embedded_stdlib_registry { init_embedded_stdlib }
+
+// A type alias whose expansion reaches itself is CyclicTypeAlias (E0327), one error for each
+// strongly connected component of aliases (sections/03_types.md §3.4, "A cycle of aliases").
+// The walk goes through aliases, type arguments, tuples, fn types and generic aliases, and
+// stops at a struct or enum name. The error sits on the first alias of the component by path,
+// then position, at the reference that leads round the cycle. Each alias in or leading into
+// the cycle has the poison type: a use gets no second error, and an impl on it is dropped.
+
+let CYCLIC_ALIAS_PROBE: Str = "build/test_typecheck_a_cyclic_type_alias_probe.bl"
+
+
+// Each error as "name code line:col: message | label | help | notes", in report order.
+fn full_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source(CYCLIC_ALIAS_PROBE, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | {d.label} | {d.help} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+fn all_full_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    full_errors_of(src).join(" || ")
+}
+
+fn error_names(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source(CYCLIC_ALIAS_PROBE, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push(d.name) }
+    }
+    out.join(", ")
+}
+
+let NO_STRUCT_HELP: Str = "an alias gives a second name to a type; point one alias in the chain at a type that is not in the chain"
+
+fn struct_help(form: Str) -> Str {
+    "an alias creates no type, so it cannot hold itself; to make a recursive type, declare a struct: `{form}`"
+}
+
+fn cyclic(line: Int, col: Int, alias: Str, label: Str, help: Str, chain: Str) -> Str {
+    "CyclicTypeAlias E0327 {line}:{col}: type alias `{alias}` expands to itself | {label} | {help} | the chain is {chain}"
+}
+
+// One link of a chain note, in the probe file.
+fn link(name: Str, line: Int) -> Str {
+    "`{name}` ({CYCLIC_ALIAS_PROBE}:{line})"
+}
+
+test "an alias that names itself is e0327 at the reference, and a use gets no second error" {
+    let src = "type A = A\nfn f(x: A) -> Int \{ x.len() }\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 10, "A", "`A` names `A`", NO_STRUCT_HELP, "{link("A", 1)} -> `A`"))
+}
+
+test "two aliases that name each other give one error, on the first of them" {
+    let src = "type B = C\ntype C = B\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 10, "B", "`B` names `C`", NO_STRUCT_HELP, "{link("B", 1)} -> {link("C", 2)} -> `B`"))
+}
+
+test "the first alias by position holds the error, not the first one the walk meets" {
+    let src = "type C = B\ntype B = C\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 10, "C", "`C` names `B`", NO_STRUCT_HELP, "{link("C", 1)} -> {link("B", 2)} -> `C`"))
+}
+
+test "an alias inside a list type argument is e0327 with the struct help" {
+    let src = "type L = List[L]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 15, "L", "`L` names `L`, inside `List[...]`", struct_help("type L \{ items: List[L] }"), "{link("L", 1)} -> `L`"))
+}
+
+test "an alias inside an option is e0327 with the struct help" {
+    let src = "type O = O?\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 10, "O", "`O` names `O`, inside `Option[...]`", struct_help("type O \{ value: O? }"), "{link("O", 1)} -> `O`"))
+}
+
+test "an alias in its own fn type is e0327 with the struct help" {
+    let src = "type F = fn(Int) -> F\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 21, "F", "`F` names `F`", struct_help("type F \{ value: fn(Int) -> F }"), "{link("F", 1)} -> `F`"))
+}
+
+test "an alias through a generic alias is e0327 and the label names the generic alias" {
+    let src = "type Pair[T] = (T, T)\ntype PP = Pair[PP]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(2, 16, "PP", "`PP` names `PP`, through the generic alias `Pair`", struct_help("type PP \{ value: Pair[PP] }"), "{link("PP", 2)} -> `PP`"))
+}
+
+test "a generic alias that grows its own argument is e0327 and not e0324" {
+    let src = "type G[T] = G[List[T]]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 13, "G", "`G` names `G`", NO_STRUCT_HELP, "{link("G", 1)} -> `G`"))
+}
+
+test "a generic alias inside a list of itself is e0327 and not e0324" {
+    let src = "type H[T] = List[H[T]]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 18, "H", "`H` names `H`, inside `List[...]`", struct_help("type H[T] \{ items: List[H[T]] }"), "{link("H", 1)} -> `H`"))
+}
+
+test "an alias inside a tuple inside a list keeps the list in the label" {
+    let src = "type M = List[(Int, M)]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 21, "M", "`M` names `M`, inside `List[...]`", struct_help("type M \{ items: List[(Int, M)] }"), "{link("M", 1)} -> `M`"))
+}
+
+test "the struct help joins a right-hand side written over two lines" {
+    let src = "type L = List[(Int,\n    L)]\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(2, 5, "L", "`L` names `L`, inside `List[...]`", struct_help("type L \{ items: List[(Int, L)] }"), "{link("L", 1)} -> `L`"))
+}
+
+test "a cyclic alias as the map key in its own right-hand side gets no second error" {
+    assert_eq(error_names("type K = Map[K, Int]\ntype E2 = Map[Str, Map[E2, Int]]\nfn main() \{}\n"), "CyclicTypeAlias, CyclicTypeAlias")
+}
+
+test "a component of three aliases gives one error with the chain of one cycle" {
+    let src = "type A = (B, C)\ntype B = A\ntype C = A\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(1, 11, "A", "`A` names `B`", struct_help("type A \{ value: (B, C) }"), "{link("A", 1)} -> {link("B", 2)} -> `A`"))
+}
+
+test "an alias that leads into a cycle gets no error of its own, and a use of it gets none" {
+    let src = "type C = A\ntype A = B\ntype B = A\nfn f(x: C) -> Int \{ x.len() }\nfn main() \{}\n"
+    assert_eq(all_full_errors(src), cyclic(2, 10, "A", "`A` names `B`", NO_STRUCT_HELP, "{link("A", 2)} -> {link("B", 3)} -> `A`"))
+}
+
+// The `--json` line of the one error, from its `"edges"` key on.
+fn json_edges(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source(CYCLIC_ALIAS_PROBE, src)
+    let mut out = ""
+    let mut i = 0
+    while i < diag_entries.len() {
+        if diag_entries.get(i).unwrap().severity == "error" { out = diag_entry_text(i, 1) }
+        i = i + 1
+    }
+    let parts = out.split("\"edges\":")
+    if parts.len() < 2 { "" } else { "\"edges\":{parts.get(1).unwrap()}" }
+}
+
+test "the json form holds one edge for each alias of the cycle, with the alias, the name and its span" {
+    let got = json_edges("type A = (Int, B)\ntype B = List[A]\nfn main() \{}\n")
+    let a = "\{\"alias\":\"A\",\"names\":\"B\",\"span\":\{\"file\":\"{CYCLIC_ALIAS_PROBE}\",\"line\":1,\"col\":16,\"end_line\":1,\"end_col\":17}}"
+    let b = "\{\"alias\":\"B\",\"names\":\"A\",\"span\":\{\"file\":\"{CYCLIC_ALIAS_PROBE}\",\"line\":2,\"col\":15,\"end_line\":2,\"end_col\":16}}"
+    assert(got.starts_with("\"edges\":[{a},{b}]"), got)
+}
+
+test "an unused cyclic alias is still e0327" {
+    assert_eq(error_names("type A = A\nfn main() \{}\n"), "CyclicTypeAlias")
+}
+
+test "an impl on a cyclic alias is dropped with no error and nothing reaches the build" {
+    let src = "trait Sh \{ fn n(self) -> Int }\ntype A = A2\ntype A2 = A\nimpl Sh for A \{ fn n(self) -> Int \{ 1 } }\n\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(all_full_errors(src), cyclic(2, 10, "A", "`A` names `A2`", NO_STRUCT_HELP, "{link("A", 2)} -> {link("A2", 3)} -> `A`"))
+}
+
+test "a method call on a value of a cyclic alias gets no second error" {
+    let src = "trait Sh \{ fn n(self) -> Int }\ntype A = A\nimpl Sh for A \{ fn n(self) -> Int \{ 1 } }\nfn g(a: A) -> Int \{ a.n() }\nfn main() \{}\n"
+    assert_eq(error_names(src), "CyclicTypeAlias")
+}
+
+test "the cyclic-alias poison does not hide an unrelated error at a use" {
+    let src = "type A = A\nfn f(x: A, y: Int) -> Int \{ y }\nfn main() \{ let _ = f(1) }\n"
+    let names = error_names(src)
+    assert(names.starts_with("CyclicTypeAlias, "))
+    assert_eq(names.split(", ").len(), 2)
+}
+
+test "a generic alias used at itself as an argument is legal" {
+    assert_eq(all_full_errors("type P[X] = List[X]\nfn main() \{\n    let grid: P[P[Int]] = [[1, 2], [3]]\n    io.println(\"\{grid.len()}\")\n}\n"), "")
+}
+
+test "a struct stops the walk, so an alias of a list of that struct is legal" {
+    assert_eq(all_full_errors("type Node \{ kids: Kids }\ntype Kids = List[Node]\nfn main() \{}\n"), "")
+}
+
+test "a generic enum stops the walk" {
+    assert_eq(all_full_errors("type Tree[T] \{ Leaf(v: T), Branch(kids: Forest[T]) }\ntype Forest[T] = List[Tree[T]]\nfn main() \{}\n"), "")
+}
+
+test "an alias chain with no cycle is legal" {
+    assert_eq(all_full_errors("type A = B\ntype B = List[C]\ntype C = Int\nfn main() \{}\n"), "")
+}
+
+
+// The errors of a package whose modules geo and road name each other's alias, each as
+// "file line:col: label | notes", with the file relative to the package. main imports road
+// first, so the primary alias is picked by path, not by load order.
+fn package_errors(geo: Str, road: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_cyclic_alias.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/geo.bl", geo).unwrap()
+        fs.write("{dir}/src/road.bl", road).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, "import road\nimport geo\n\nfn f(x: geo.B, y: road.A) -> Int \{ 0 }\n\nfn main() \{}\n").unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" {
+                out.push("{d.file.replace("{dir}/", "")} {d.line}:{d.col}: {d.label} | {d.notes.join("; ").replace("{dir}/", "")}")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out.join(" || ")
+    }
+}
+
+test "a cycle across modules is one error on the first file by path, with qualified names" {
+    let got = package_errors("import road\n\npub type B = road.A\n", "import geo\n\npub type A = geo.B\n")
+    assert_eq(got, "src/geo.bl 3:14: `B` names `road.A` | the chain is `B` (src/geo.bl:3) -> `road.A` (src/road.bl:3) -> `B`")
+}
+
+// An alias whose right-hand side does not resolve to a type has the poison type
+// (sections/03_types.md §3.4, "Poison"; ERROR_CATALOG.md E0507). `type A = Nope` is one
+// UnknownType (E0507), at `Nope`, and a use of `A` gets no second error. The same holds for
+// an unknown type inside a type argument or a tuple, for an alias that leads into the bad
+// one, and for a generic alias. An impl on such an alias is dropped with no error. The poison
+// hides no unrelated error at a use. An alias of a trait names that trait and is not poison.
+
+let UNKNOWN_ALIAS_PROBE: Str = "build/test_typecheck_an_alias_of_an_unknown_type_probe.bl"
+
+fn typecheck_probe(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(UNKNOWN_ALIAS_PROBE, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(UNKNOWN_ALIAS_PROBE, 1)
+        check_types(program)
+        let _ = fs.delete(UNKNOWN_ALIAS_PROBE)
+    }
+}
+
+// Each error as "name code line:col: message", in report order, joined with " || ".
+fn joined_errors_of(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_probe(src)
+    reported_errors()
+}
+
+fn reported_errors() -> Str {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}")
+        }
+    }
+    out.join(" || ")
+}
+
+
+// The errors of a package whose src/lib.bl is `lib_src` and whose src/main.bl is `main_src`.
+fn package_errors_of(lib_src: Str, main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_alias_poison.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", lib_src).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        let got = reported_errors()
+        let _ = sh("rm -rf {dir}")
+        got
+    }
+}
+
+fn unknown(line: Int, col: Int, name: Str) -> Str {
+    "UnknownType E0507 {line}:{col}: unknown type `{name}`"
+}
+
+test "an alias of an unknown type is one e0507 at the name, and a use gets no second error" {
+    let src = "type A = Nope\nfn f(x: A) -> Int \{ x.len() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 10, "Nope"))
+}
+
+test "an unknown type argument poisons the alias for a method call, a map key and an impl" {
+    let src = "type A = List[Nope]\nfn f(x: A) -> Int \{ x.len() }\nfn g(m: Map[A, Int]) -> Int \{ m.len() }\ntrait Sh \{ fn n(self) -> Int }\nimpl Sh for A \{ fn n(_self) -> Int \{ 1 } }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 15, "Nope"))
+}
+
+test "an unknown type in a tuple poisons the alias" {
+    let src = "type A = (Int, Nope)\nfn f(x: A) -> Int \{ x.len() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 16, "Nope"))
+}
+
+test "an alias that leads into a bad alias gets no error of its own" {
+    let src = "type B = A\ntype A = Nope\nfn f(x: B) -> Int \{ x.len() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(2, 10, "Nope"))
+}
+
+test "a generic alias with an unknown type is poison at each use" {
+    let src = "type P[T] = (T, Nope)\nfn f(x: P[Int]) -> Int \{ x.len() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 17, "Nope"))
+}
+
+test "a method call through an impl on a bad alias gets no second error" {
+    let src = "trait Sh \{ fn n(self) -> Int }\ntype A = Nope\nimpl Sh for A \{ fn n(_self) -> Int \{ 1 } }\nfn g(a: A) -> Int \{ a.n() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(2, 10, "Nope"))
+}
+
+test "the unknown-type poison does not hide an unrelated error at a use" {
+    let src = "type A = Nope\nfn f(x: A, y: Int) -> Int \{ y }\nfn main() \{ let _ = f(1) }\n"
+    assert_eq(joined_errors_of(src), "{unknown(1, 10, "Nope")} || TypeError E0300 3:21: function `f` expects 2 argument(s), got 1")
+}
+
+test "an alias of a known type in the same program keeps its methods" {
+    let src = "type A = Nope\ntype G = List[Int]\nfn f(x: G) -> Int \{ x.len() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 10, "Nope"))
+    let missing = "type G = List[Int]\nfn f(x: G) -> Int \{ x.nope() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(missing), "UnresolvedMethod E0505 2:21: unresolved method `.nope` on type List[Int]")
+}
+
+test "an alias of a trait is not poison" {
+    let src = "trait Html \{ fn h(self) -> Int }\ntype H = Html\nfn take(t: Template[H]) -> Int \{ t.count() }\nfn main() \{ io.println(\"\{take(\"a\")}\") }\n"
+    assert_eq(joined_errors_of(src), "")
+    let missing = "trait Html \{ fn h(self) -> Int }\ntype H = Html\nfn bad(t: Template[H]) -> Int \{ t.nope() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(missing), "UnresolvedMethod E0505 3:33: unresolved method `.nope` on type Template[Html]")
+}
+
+test "an alias of a trait named through its module is not poison" {
+    let lib = "pub trait Html \{ fn h(self) -> Int }\n"
+    let main = "import lib\n\ntype H = lib.Html\n\nfn take(t: Template[H]) -> Int \{ t.count() }\n\nfn main() \{ io.println(\"\{take(\"a\")}\") }\n"
+    assert_eq(package_errors_of(lib, main), "")
+}
+
+test "an alias of a compiler-known trait that names no type is poison" {
+    let src = "type H = Serialize\nfn f(t: H) -> Int \{ t.zz() }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), unknown(1, 10, "Serialize"))
+}
+
+test "an unknown type in a trait signature has its caret on the name" {
+    let src = "trait T \{ fn f(self) -> Nope }\nfn main() \{ io.println(\"x\") }\n"
+    assert_eq(joined_errors_of(src), "UnknownType E0507 1:25: unknown type `Nope` in method `f` of trait `T`")
+}
+
+// A block-shaped value — a `with` block, a match arm, a bare block — whose tail names a
+// binding the block itself introduces takes THAT binding's type. When the name also exists
+// outside the block, the speculative inference that runs before the block's scope exists
+// resolves the outer one and answers confidently. The answer is wrong, and the block's own
+// tid must not keep it: the in-scope walk has since typed the tail, and that answer wins.
+
+// The one let binding named `name`. -2 marks an ambiguous measurement.
+fn let_named(name: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.LetBinding && node_name(i) == name {
+            hits = hits + 1
+            found = i
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+fn tid_str(n: Int) -> Str {
+    if n < 0 { return "<no node>" }
+    let t = tc_lookup_node_tid(n)
+    if t < 0 { return "<unset>" }
+    tc_type_str(t)
+}
+
+fn assert_tid_str(label: Str, n: Int, want: Str) ! IO.Print {
+    let got = tid_str(n)
+    if got != want { io.println("FAIL: {label}: tid is {got}, want {want}") }
+    assert(got == want)
+}
+
+fn with_src() -> Str {
+    #"
+import std.io
+fn main() ! IO {
+    let v = 1
+    let x = with arena {
+        let mut v: List[Str] = []
+        v.push("a")
+        v.push("b")
+        v
+    }
+    io.println("outer={v} inner_len={x.len()} first={x.get(0).unwrap()}")
+}
+"#
+}
+
+test "a with-block tail naming a block-local keeps the block-local's type" {
+    typecheck_source("build/tc_shadow_tail_with.bl", with_src())
+    assert_no_errors("with tail")
+    let lx = let_named("x")
+    assert(lx >= 0)
+    let w = node_value(lx)
+    assert(node_kind(w) == NodeKind.WithBlock)
+    assert_tid_str("with node", w, "List[Str]")
+    assert_tid_str("with body block", node_body(w), "List[Str]")
+    assert_tid_str("binding x", lx, "List[Str]")
+}
+
+fn match_src() -> Str {
+    #"
+fn main() {
+    let v = 1
+    let x = match v {
+        _ => {
+            let v = "s"
+            v
+        }
+    }
+    let _n = x.len()
+}
+"#
+}
+
+test "a match arm naming an arm-local gives the match the arm-local's type" {
+    typecheck_source("build/tc_shadow_tail_match.bl", match_src())
+    assert_no_errors("match arm tail")
+    let lx = let_named("x")
+    assert(lx >= 0)
+    let m = node_value(lx)
+    assert(node_kind(m) == NodeKind.MatchExpr)
+    assert_tid_str("match node", m, "Str")
+    assert_tid_str("binding x", lx, "Str")
+}
+
+fn block_src() -> Str {
+    #"
+fn main() {
+    let v = 1
+    let x = {
+        let v = "s"
+        v
+    }
+    let _n = x.len()
+}
+"#
+}
+
+test "a let whose value block names a block-local binds the block-local's type" {
+    typecheck_source("build/tc_shadow_tail_block.bl", block_src())
+    assert_no_errors("block value tail")
+    let lx = let_named("x")
+    assert(lx >= 0)
+    assert_tid_str("binding x", lx, "Str")
+    assert_tid_str("value block", node_value(lx), "Str")
+}
+
+fn if_src() -> Str {
+    #"
+fn main() {
+    let v = 1
+    let c = true
+    let x = if c {
+        let v = "s"
+        v
+    } else {
+        let v = "t"
+        v
+    }
+    let _n = x.len()
+}
+"#
+}
+
+test "an if branch naming a branch-local gives the if the branch-local's type" {
+    typecheck_source("build/tc_shadow_tail_if.bl", if_src())
+    assert_no_errors("if branch tail")
+    let lx = let_named("x")
+    assert(lx >= 0)
+    let f = node_value(lx)
+    assert(node_kind(f) == NodeKind.IfExpr)
+    assert_tid_str("if node", f, "Str")
+    assert_tid_str("binding x", lx, "Str")
+}
+
+// The one node of `kind` in the probe file. -2 marks an ambiguous measurement. The
+// stdlib modules the probe loads hold nodes of every kind too, so a count over the
+// whole pool measures lib/std, not the probe.
+fn only_node_of_kind(kind: NodeKind) -> Int {
+    let end = probe_node_end()
+    if end < 0 { return -2 }
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < end {
+        if node_kind(i) == kind {
+            hits = hits + 1
+            found = i
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+// One past the last node of the probe file. Only top-level declarations carry a
+// source module; a node inside them gets an id before its parent's. So the probe
+// file's nodes are the ids up to its last declaration, and -1 marks a pool where a
+// stdlib declaration falls inside that range.
+fn probe_node_end() -> Int {
+    let mut last_main = -1
+    let mut first_other = -1
+    let mut i = 0
+    while i < node_count() {
+        let m = node_source_module(i)
+        if m == "__main__" {
+            last_main = i
+        } else if m != "" && first_other < 0 {
+            first_other = i
+        }
+        i = i + 1
+    }
+    if last_main < 0 { return -1 }
+    if first_other >= 0 && first_other < last_main { return -1 }
+    last_main + 1
+}
+
+fn fn_tail_src() -> Str {
+    #"
+fn build() -> List[Str] {
+    let v = 1
+    let _u = v
+    with arena {
+        let mut v: List[Str] = []
+        v.push("a")
+        v
+    }
+}
+fn main() {
+    let _n = build().len()
+}
+"#
+}
+
+test "a with-block that is a fn's tail keeps the type its own walk gave it" {
+    typecheck_source("build/tc_shadow_tail_fn_tail.bl", fn_tail_src())
+    assert_no_errors("fn-tail with")
+    let w = only_node_of_kind(NodeKind.WithBlock)
+    assert(w >= 0)
+    assert_tid_str("fn-tail with node", w, "List[Str]")
+    assert_tid_str("fn-tail with body block", node_body(w), "List[Str]")
+}
+
+// A callee or qualifier written as a bare Ident is a NAME, not a value, and the total-stamp
+// pass excuses it from carrying a type on exactly that ground. Which spellings are names is
+// decided against the item tables, and those tables know nothing about scope: a local
+// binding whose name also names a type, a module or a function is spelled the same way and
+// was being excused too. That excuse is the alignment guarantee for the whole pass, so a
+// binding that wrongly falls under it un-guards a real hole wherever one appears later.
+//
+// The rows below fix the boundary from both sides. A local that shadows an item name stands
+// in a value position whatever the item tables say, and the qualifier of a genuine item call
+// is still a name.
+//
+// Read at the pass's own seam rather than through a diagnostic, because the excuse is what
+// changed: a node that carries a type is not reported either way, so a row keyed on the
+// report would pass without the fix.
+
+fn shadow_probe(
+    path: Str,
+    src: Str
+) -> Int ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, FS, Env.Exit, Env.Read, IO {
+    init_embedded_stdlib()
+    fs.write(path, src).unwrap()
+    diag_reset()
+    let program = compile_to_program(path, 1)
+    check_types(program)
+    let _ = fs.delete(path)
+    diag_count + diag_ice_count
+}
+
+// The one MethodCall whose receiver is the bare Ident `recv`. The node arena holds the whole
+// program, the stdlib included, so a bare method name matches hundreds of instance calls and
+// the receiver is what makes the measurement exact. -2 marks an ambiguous one anyway, so a
+// row fails rather than reading whichever came last.
+fn only_method_call_on(recv: Str, method: Str) -> Int {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            let o = node_obj(i)
+            if o != -1 && node_kind(o) == NodeKind.Ident && node_name(o) == recv {
+                if hit != -1 {
+                    return -2
+                }
+                hit = i
+            }
+        }
+        i = i + 1
+    }
+    hit
+}
+
+// The one Call whose callee is the bare Ident `callee`.
+fn only_call_to(callee: Str) -> Int {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call {
+            let c = node_left(i)
+            if c != -1 && node_kind(c) == NodeKind.Ident && node_name(c) == callee {
+                if hit != -1 {
+                    return -2
+                }
+                hit = i
+            }
+        }
+        i = i + 1
+    }
+    hit
+}
+
+// The one FieldAccess whose object is the bare Ident `obj`.
+fn only_field_access_on(obj: Str, field: Str) -> Int {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FieldAccess && node_name(i) == field {
+            let o = node_obj(i)
+            if o != -1 && node_kind(o) == NodeKind.Ident && node_name(o) == obj {
+                if hit != -1 {
+                    return -2
+                }
+                hit = i
+            }
+        }
+        i = i + 1
+    }
+    hit
+}
+
+// Every Ident node spelled `nm`, so a row can say something about all of them at once.
+fn idents_named(nm: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Ident && node_name(i) == nm {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn name_position_src() -> Str {
+    "type ZzHue \{\n    Red\n    Green\n\}\n\ntype ZzBox \{\n    width: Int\n\}\n\nfn zzhelper(n: Int) -> Int \{\n    n + 1\n\}\n\nfn zzshadows() -> Int ! IO.Print \{\n    let ZzHue = [1, 2]\n    let zzhelper = \"ab\"\n    let ZzBox = ZzBox \{ width: 4 \}\n    io.println(\"\{ZzHue.len()\}\")\n    zzhelper.len() + ZzBox.width\n\}\n\nfn main() \{\n    let _ = zzshadows()\n\}\n"
+}
+
+fn plain_src() -> Str {
+    "fn zzplain() ! IO.Print \{\n    io.println(\"plain\")\n\}\n\nfn main() \{\n    zzplain()\n\}\n"
+}
+
+test "a local shadowing an item name is not excused from carrying a type" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        assert(shadow_probe("build/shadow_name_position.bl", name_position_src()) == 0)
+        // All three names are in the item tables, so the ladder that reads those tables alone
+        // still answers `item` for each. That answer is exactly what the name position must no
+        // longer take on its own.
+        assert(tc_name_is_item("ZzHue") != 0)
+        assert(tc_name_is_item("ZzBox") != 0)
+        assert(tc_name_is_item("zzhelper") != 0)
+        let mc = only_method_call_on("ZzHue", "len")
+        assert(mc >= 0)
+        assert(tc_stamp_name_child(mc) == -1)
+        let cl = only_method_call_on("zzhelper", "len")
+        assert(cl >= 0)
+        assert(tc_stamp_name_child(cl) == -1)
+        let fa = only_field_access_on("ZzBox", "width")
+        assert(fa >= 0)
+        assert(tc_stamp_name_child(fa) == -1)
+    }
+}
+
+test "the shadowed receiver carries the local's type, and the interpolation reads it" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        assert(shadow_probe("build/shadow_receiver_type.bl", name_position_src()) == 0)
+        // Every `ZzHue` written as a value stands for the list, not the enum. The declaration
+        // spells its name in a type position, which is not an Ident node, so the list below
+        // holds value reads only.
+        let reads = idents_named("ZzHue")
+        assert(reads.len() > 0)
+        for r in reads {
+            assert(tc_tid_is_concrete(tc_lookup_node_tid(r)) != 0)
+        }
+        // The interpolation is one of those reads and is typed like any other.
+        let mc = only_method_call_on("ZzHue", "len")
+        assert(mc >= 0)
+        assert(tc_lookup_node_tid(mc) == TYPE_INT)
+    }
+}
+
+test "the qualifier of a genuine item call is still a name" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        assert(shadow_probe("build/shadow_item_still_name.bl", plain_src()) == 0)
+        // Nothing shadows `io` or `zzplain`, so both keep the excuse the pass gives a spelling,
+        // and neither carries a type.
+        let pr = only_method_call_on("io", "println")
+        assert(pr >= 0)
+        let pq = tc_stamp_name_child(pr)
+        assert(pq != -1)
+        assert(node_name(pq) == "io")
+        assert(tc_tid_is_concrete(tc_lookup_node_tid(pq)) == 0)
+        let cl = only_call_to("zzplain")
+        assert(cl >= 0)
+        let cc = tc_stamp_name_child(cl)
+        assert(cc != -1)
+        assert(node_name(cc) == "zzplain")
+        assert(tc_tid_is_concrete(tc_lookup_node_tid(cc)) == 0)
+    }
+}
+
+// A type parameter is a binding occurrence. Inside the declaration that binds it, the
+// parameter's spelling names the parameter, not whatever type outside happens to share the
+// letter. `fn ident[Shape](x: Shape)` takes any type and returns it; it does not take the
+// struct `Shape`, even where a struct `Shape` is declared beside it.
+//
+// The declaration has to keep working both ways: the same spelling names the struct again
+// as soon as the parameter's scope ends.
+
+fn find_fn(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn param_tid(fn_name: Str, idx: Int) -> Int {
+    let f = find_fn(fn_name)
+    if f < 0 { return -1 }
+    let ps = node_params(f)
+    if ps == -1 { return -1 }
+    if idx >= sublist_length(ps) { return -1 }
+    tc_lookup_node_tid(sublist_get(ps, idx))
+}
+
+// The type parameter's own declaration node, so a parameter's binder can be checked
+// against the declaration that actually binds it rather than against "not nothing".
+fn tparam_node(fn_name: Str, idx: Int) -> Int {
+    let f = find_fn(fn_name)
+    if f < 0 { return -1 }
+    let tps = node_type_params(f)
+    if tps == -1 { return -1 }
+    if idx >= sublist_length(tps) { return -1 }
+    sublist_get(tps, idx)
+}
+
+fn tparam_src() -> Str {
+    let mut s = "type Zshape \{ n: Int }\n"
+    s = s.concat("fn zzident[Zshape](x: Zshape) -> Zshape \{ x }\n")
+    s = s.concat("fn zztake(s: Zshape) -> Int \{ s.n }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    assert(zzident(3) == 3)\n")
+    s = s.concat("    assert(zztake(Zshape \{ n: 7 }) == 7)\n")
+    s = s.concat("}\n")
+    s
+}
+
+test "a type parameter shadows a type of the same name inside its own declaration" {
+    typecheck_source("build/zz_tparam_shadow.bl", tparam_src())
+    assert_no_errors("type parameter beside a struct of the same name")
+}
+
+test "the shadowed parameter resolves to the parameter, not to the struct" {
+    typecheck_source("build/zz_tparam_shadow.bl", tparam_src())
+    let pt = param_tid("zzident", 0)
+    assert(pt >= 0)
+    assert(tc_tid_kind(pt) == TyKind.Typevar)
+    assert(tc_type_str(pt) == "Zshape")
+    assert(pt != lookup_named_type("Zshape"))
+}
+
+// The parameter is bound by this function's own declaration of it. Any other binder, and
+// the spelling was resolved somewhere other than the scope that introduced it.
+test "the shadowed parameter is bound by the declaration that introduced it" {
+    typecheck_source("build/zz_tparam_shadow.bl", tparam_src())
+    let pt = param_tid("zzident", 0)
+    assert(tc_tid_binder(pt) != NO_BINDER_NODE)
+    assert(tc_tid_binder(pt) == tparam_node("zzident", 0))
+}
+
+// Shadowing ends with the scope. A sibling function that never declared the parameter
+// still means the struct by that spelling.
+test "the same spelling outside the binding scope is still the struct" {
+    typecheck_source("build/zz_tparam_shadow.bl", tparam_src())
+    let st = param_tid("zztake", 0)
+    assert(st >= 0)
+    assert(tc_tid_kind(st) == TyKind.Struct)
+    assert(st == lookup_named_type("Zshape"))
+}
+
+// A type parameter is identified by the binder that declares it. Its spelling carries no
+// meaning at all, so a multi-letter parameter is a parameter on exactly the same terms as
+// a one-letter one. Name resolution used to honour only single-letter binders and reject
+// every longer name as an unknown type, which made the letter load-bearing.
+test "a type parameter of more than one letter is still a type parameter" {
+    let mut s = "fn zzlong[Elem](x: Elem) -> Elem \{ x }\n"
+    s = s.concat("fn main() \{ assert(zzlong(3) == 3) }\n")
+    typecheck_source("build/zz_tparam_long.bl", s)
+    assert_no_errors("a multi-letter type parameter")
+    let pt = param_tid("zzlong", 0)
+    assert(pt >= 0)
+    assert(tc_tid_kind(pt) == TyKind.Typevar)
+    assert(tc_tid_binder(pt) == tparam_node("zzlong", 0))
+}
+
+// `panic` is a built-in by resolution, not a reserved name (§2.20): a user fn or a local named
+// `panic` shadows it under the normal scoping rules, and a call then gets that binding's own
+// signature. A local binding shadows any built-in fn this way, as codegen already reads it.
+
+fn assert_panic_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(panic_probe_src(), marker)
+    let msgs = errors_on_line(line)
+    if !msgs.contains(want) {
+        io.println("FAIL: no error on line {line} ({marker}) contains '{want}'; errors were:\n{all_errors()}")
+    }
+    assert(msgs.contains(want))
+}
+
+fn assert_panic_clean_between(from: Str, to: Str) ! IO.Print {
+    let a = line_of(panic_probe_src(), from)
+    let b = line_of(panic_probe_src(), to)
+    let mut msgs = ""
+    let mut l = a
+    while l <= b {
+        msgs = msgs.concat(errors_on_line(l))
+        l = l + 1
+    }
+    if msgs != "" { io.println("FAIL: lines {a}..{b} ({from}..{to}) must report nothing, got: {msgs}") }
+    assert_eq(msgs, "")
+}
+
+fn panic_probe_src() -> Str {
+    #"fn panic(code: Int) -> Int { code + 1 }
+
+// OK_BEGIN
+fn user_fn() -> Int { panic(3) }
+
+fn local_closure() -> Str {
+    let panic = fn(s: Str) -> Str { s }
+    panic("not the built-in")
+}
+
+fn local_exit() -> Str {
+    let exit = fn(c: Int) -> Str { "{c}" }
+    exit(3)
+}
+// OK_END
+
+fn user_fn_is_int() -> Str { panic(4) }  // E_USER_INT
+
+fn user_fn_takes_int() -> Int { panic("s") }  // E_USER_ARG
+
+fn main() {
+    let _ = user_fn()
+}
+"#
+}
+
+test "a user fn named panic replaces the built-in" {
+    let _p = typecheck_program("build/tc_user_panic_src.bl", panic_probe_src())
+    assert_panic_clean_between("OK_BEGIN", "OK_END")
+    assert_panic_error_at("E_USER_INT", "Int")
+    assert_panic_error_at("E_USER_ARG", "argument 1 of `panic` expects Int, got Str")
+}
+
+// `todo` and `unreachable` are built-ins by resolution, not reserved names (§2.20): a user fn
+// or a local named either shadows it under the normal scoping rules, and a call then gets
+// that binding's own signature. TodoInCode (W0703) keys on resolution to the built-in, so a
+// call of a user `todo` gets no warning.
+
+fn assert_todo_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(todo_probe_src(), marker)
+    let msgs = errors_on_line(line)
+    if !msgs.contains(want) {
+        io.println("FAIL: no error on line {line} ({marker}) contains '{want}'; errors were:\n{all_errors()}")
+    }
+    assert(msgs.contains(want))
+}
+
+fn assert_todo_clean_between(from: Str, to: Str) ! IO.Print {
+    let a = line_of(todo_probe_src(), from)
+    let b = line_of(todo_probe_src(), to)
+    let mut msgs = ""
+    let mut l = a
+    while l <= b {
+        msgs = msgs.concat(errors_on_line(l))
+        l = l + 1
+    }
+    if msgs != "" { io.println("FAIL: lines {a}..{b} ({from}..{to}) must report nothing, got: {msgs}") }
+    assert_eq(msgs, "")
+}
+
+fn todo_probe_src() -> Str {
+    #"fn todo(code: Int) -> Int { code + 1 }
+
+fn unreachable(a: Int, b: Int) -> Int { a + b }
+
+// OK_BEGIN
+fn user_todo() -> Int { todo(3) }
+
+fn user_unreachable() -> Int { unreachable(1, 2) }
+
+fn local_todo() -> Str {
+    let todo = fn(s: Str, n: Int) -> Str { "{s}{n}" }
+    todo("not the built-in", 2)
+}
+
+test "user todo in a test" {
+    assert_eq(todo(1), 2)
+}
+// OK_END
+
+fn user_todo_is_int() -> Str { todo(4) }  // E_USER_INT
+
+fn user_todo_takes_int() -> Int { todo("s") }  // E_USER_ARG
+
+fn user_unreachable_arity() -> Int { unreachable() }  // E_USER_ARITY
+
+fn main() {
+    let _ = user_todo()
+}
+"#
+}
+
+test "a user fn named todo or unreachable replaces the built-in" {
+    let _p = typecheck_program("build/tc_user_todo_src.bl", todo_probe_src())
+    assert_todo_clean_between("OK_BEGIN", "OK_END")
+    assert_todo_error_at("E_USER_INT", "Int")
+    assert_todo_error_at("E_USER_ARG", "argument 1 of `todo` expects Int, got Str")
+    assert_todo_error_at("E_USER_ARITY", "unreachable")
+}
+
+test "a call of a user todo gets no TodoInCode" {
+    let _p = typecheck_program("build/tc_user_todo_src.bl", todo_probe_src())
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == "TodoInCode" {
+            io.println("FAIL: TodoInCode on line {d.line}: {d.message}")
+            hits = hits + 1
+        }
+    }
+    assert_eq(hits, 0)
+}
