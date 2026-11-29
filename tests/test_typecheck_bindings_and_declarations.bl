@@ -1,0 +1,3840 @@
+// How the checker treats bindings, assignment targets and declarations. The sections share one
+// file so that the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, tc_hints, TypeCheck, tc_global_decl_node, lookup_named_type, tc_tid_decl_node,
+    DECL_NODE_AMBIGUOUS, tc_stamp_walk, tc_lookup_node_tid, tc_type_str, tc_tid_child,
+    tc_tid_child_count,
+}
+import diagnostics.{diag_entries, diag_reset, Diag, DiagEntry, diag_file_for_node, diag_fix_edits}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, node_kind, node_name, node_line, node_source_module, node_body,
+    node_method, node_elements, sublist_length, node_type_name, node_fields, node_pattern,
+    sublist_get, node_target, node_value, node_left,
+}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import ast.{NodeKind}
+import cname.{c_mono_type_c_name}
+import fix_edits.{FixEdit, fix_plan, fix_apply, fix_byte_offset}
+import std.process.{ProcessResult, ChildEnd}
+import typecheck_probe_helpers.{
+    typecheck_source, error_messages, compile_only, typecheck_program, sh, assert_no_errors,
+}
+import std.fs
+import compile_test_helpers
+import std.io
+
+// A block, `if` or `match` value whose tail names a binding the block declares has the type
+// of that tail, so a consumer checks it as it checks the binding written in its place: a U64
+// where a U8 goes is a TypeError at the same place, and not a value that passes unchecked.
+
+fn typecheck_in_scratch(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "{compile_test_helpers.scratch_root()}/{name}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn errors_at_position() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}")
+        }
+    }
+    out
+}
+
+// The errors are exactly `want`, in order.
+fn expect(label: Str, want: List[Str]) ! IO.Print {
+    let got = errors_at_position()
+    let mut ok = got.len() == want.len()
+    let mut i = 0
+    while ok && i < got.len() {
+        if got.get(i).unwrap() != want.get(i).unwrap() { ok = false }
+        i = i + 1
+    }
+    if !ok {
+        io.println("FAIL: {label}: got:")
+        for e in got { io.println("  {e}") }
+    }
+    assert(ok)
+}
+
+test "a block value into a U8 field or a U8 assignment is a TypeError" {
+    typecheck_in_scratch("block_own_local_field_assign", "type Box \{ v: U8 }\nfn main() \{\n    let q: U64 = 300\n    let b = Box \{ v: \{\n        let h = q\n        h\n    } }\n    let mut x: U8 = 0\n    x = \{\n        let g = q\n        g\n    }\n    io.println(\"\{b.v} \{x}\")\n}\n")
+    expect("field and assign", [
+        "TypeError E0300 4:22: field `v` of `Box`: declared type U8 but got U64",
+        "TypeError E0300 9:5: assignment: cannot assign U64 to U8",
+    ])
+}
+
+test "a block value added into a U8 is a TypeError, not a run-time overflow" {
+    typecheck_in_scratch("block_own_local_compound", "fn main() \{\n    let q: U64 = 300\n    let mut x: U8 = 1\n    x += \{\n        let h = q\n        h\n    }\n    io.println(\"\{x}\")\n}\n")
+    expect("compound assign", ["TypeError E0300 4:5: assignment: cannot assign U64 to U8"])
+}
+
+test "an operator checks a block operand as it checks the binding the block names" {
+    typecheck_in_scratch("block_own_local_operators", "fn main() \{\n    let q: U64 = 3\n    let x: U32 = 1\n    let y: U8 = 1\n    let s = x << \{ let a = q\n        a }\n    let c = \{ let h = y\n        h } == 300\n    let t = y + \{ let g = q\n        g }\n    io.println(\"\{s} \{c} \{t}\")\n}\n")
+    expect("operators", [
+        "TypeError E0300 5:15: shift `<<` amount must be U32, got U64",
+        "IntLiteralOutOfRange E0318 8:16: 300 does not fit in U8 (0 to 255)",
+        "TypeError E0300 9:15: binary `+`: incompatible types U8 and U64",
+    ])
+}
+
+test "an if or match argument whose branch block names its own local is checked" {
+    typecheck_in_scratch("block_own_local_branch_arg", "fn n8(x: U8) -> U8 \{ x }\nfn main() \{\n    let q: U64 = 300\n    let c = true\n    let r = n8(if c \{\n        let h = q\n        h\n    } else \{ 1 })\n    let r2 = n8(match c \{\n        true => \{\n            let h = q\n            h\n        }\n        false => 1\n    })\n    io.println(\"\{r} \{r2}\")\n}\n")
+    expect("if and match argument", [
+        "TypeError E0300 5:16: if branches have incompatible types: U64 vs U8",
+        "TypeError E0300 5:16: argument 1 of `n8` expects U8, got U64",
+        "TypeError E0300 14:18: match arms have incompatible types: U64 vs U8",
+        "TypeError E0300 9:17: argument 1 of `n8` expects U8, got U64",
+    ])
+}
+
+test "a keyword argument error stays on its label" {
+    typecheck_in_scratch("block_own_local_keyword_arg", "fn f(a: Int, -- b: U8) -> Int \{ a + b.to_int() }\nfn main() \{\n    let q: U64 = 3\n    let r = f(1, b: \{\n        let h = q\n        h\n    })\n    let r2 = f(1, b: q)\n    io.println(\"\{r} \{r2}\")\n}\n")
+    expect("keyword argument", [
+        "TypeError E0300 4:18: argument 2 of `f` expects U8, got U64",
+        "TypeError E0300 8:19: argument 2 of `f` expects U8, got U64",
+    ])
+}
+
+test "branch blocks whose tails name their own locals compare by those tails" {
+    typecheck_in_scratch("block_own_local_branch_agree", "fn q() -> U64 \{ 7 }\nfn main() \{\n    let c = true\n    let d: U64 = if c \{\n        let h = q()\n        h * 2\n    } else \{ 1 }\n    io.println(\"\{d}\")\n}\n")
+    expect("agreeing branches", [])
+    typecheck_in_scratch("block_own_local_branch_disagree", "fn q() -> U64 \{ 7 }\nfn main() \{\n    let c = true\n    let a = if c \{\n        let h = q()\n        h + 1\n    } else \{\n        let s = \"x\"\n        s\n    }\n    io.println(\"\{a}\")\n}\n")
+    expect("disagreeing branches", ["TypeError E0300 4:13: if branches have incompatible types: U64 vs Str"])
+}
+
+test "a block value nested many levels deep is checked against its consumer" {
+    typecheck_in_scratch("block_own_local_deep", "fn n8(x: U8) -> U8 \{ x }\nfn main() \{\n    let q: U64 = 300\n    let c = true\n    let d = n8(\{\n        let _a = 1\n        \{ \{ \{ \{ \{ \{ \{ \{ \{ q } } } } } } } } }\n    })\n    let e: U8 = \{\n        let h = q\n        if c \{ if c \{ if c \{ if c \{ h } else \{ h } } else \{ h } } else \{ h } } else \{ h }\n    }\n    io.println(\"\{d} \{e}\")\n}\n")
+    expect("deep nest", [
+        "TypeError E0300 5:16: argument 1 of `n8` expects U8, got U64",
+        "TypeError E0300 9:5: variable `e`: declared type U8 but got U64",
+    ])
+}
+
+test "a block whose tail is a mismatched if reports the if and its consumer" {
+    typecheck_in_scratch("block_own_local_tail_if_mismatch", "fn n8(x: U8) -> U8 \{ x }\nfn main() \{\n    let c = true\n    let q: U64 = 300\n    let v = n8(\{\n        let _a = 1\n        if c \{ q } else \{ 1 }\n    })\n    io.println(\"\{v}\")\n}\n")
+    expect("tail if mismatch", [
+        "TypeError E0300 7:9: if branches have incompatible types: U64 vs U8",
+        "TypeError E0300 5:16: argument 1 of `n8` expects U8, got U64",
+    ])
+}
+
+test "a block value argument is walked once, so its error is reported once" {
+    typecheck_in_scratch("block_own_local_walked_once", "fn takes(xs: List[Int]) -> Int \{ xs.len() }\nfn main() \{\n    let mut l = []\n    let n = takes(\{\n        let k = l\n        let z: Str = k\n        k\n    })\n    io.println(\"\{n}\")\n}\n")
+    let mut z_errors = 0
+    for e in errors_at_position() {
+        if e.contains("variable `z`") { z_errors = z_errors + 1 }
+    }
+    if z_errors != 1 { io.println("FAIL: walked once: got {z_errors} errors for `z`") }
+    assert(z_errors == 1)
+}
+
+test "a let inside a block value gets one inlay hint" {
+    typecheck_in_scratch("block_own_local_one_hint", "fn main() \{\n    let q: U64 = 3\n    let s = \{\n        let a = \{\n            let deep_b = q\n            deep_b\n        }\n        a\n    }\n    io.println(\"\{s}\")\n}\n")
+    // The name is one no stdlib module declares, since tc_hints holds every module's lets.
+    let mut b_hints = 0
+    for h in tc_hints {
+        if h.name == "deep_b" { b_hints = b_hints + 1 }
+    }
+    if b_hints != 1 { io.println("FAIL: one hint: got {b_hints} hints for `deep_b`") }
+    assert(b_hints == 1)
+}
+
+test "a closure result with an unresolved method reports only that method" {
+    typecheck_in_scratch("block_own_local_closure_cascade", "fn take(v: Int) -> Int \{ v }\nfn main() \{\n    let b = Bytes.from_str(\"hi\")\n    let t = async.scope \{ take(async.spawn(fn() \{ let q = b.nope3()  q.addr() }).await) }\n    let v = take(b.with_ptr(fn(_p) \{ let q = b.nope5()  q.addr() }))\n    let w = b.with_ptr(fn(_p) \{ let q = b.nope6()  q.addr() }) + 1\n    let s = async.scope \{ async.spawn(fn() \{ let q = b.nope7()  q.addr() }).await + 1 }\n    let d = b.with_ptr(fn(_p) \{ b.nope8().addr() })\n    let e = d + 1\n    io.println(\"\{t} \{v} \{w} \{s} \{d} \{e}\")\n}\n")
+    expect("closure cascade", [
+        "UnresolvedMethod E0505 4:59: unresolved method `.nope3` on type Bytes",
+        "UnresolvedMethod E0505 5:46: unresolved method `.nope5` on type Bytes",
+        "UnresolvedMethod E0505 6:41: unresolved method `.nope6` on type Bytes",
+        "UnresolvedMethod E0505 7:54: unresolved method `.nope7` on type Bytes",
+        "UnresolvedMethod E0505 8:33: unresolved method `.nope8` on type Bytes",
+    ])
+}
+
+// The help text of the one FfiScopeNotWithResource error.
+fn ffi_scope_help() -> Str {
+    for d in diag_entries {
+        if d.name == "FfiScopeNotWithResource" { return d.help }
+    }
+    ""
+}
+
+test "an ffi scope inside a block value names the binding that holds it" {
+    typecheck_in_scratch("block_own_local_ffi_inner", "fn main() \{\n    let total = \{\n        let _junk = 1\n        ffi.scope()\n        5\n    }\n    io.println(\"\{total}\")\n}\n")
+    let inner = ffi_scope_help()
+    typecheck_in_scratch("block_own_local_ffi_arg", "fn f(x: Int) -> Int \{ x }\nfn main() \{\n    let total = f(\{\n        let _junk = 1\n        ffi.scope()\n        5\n    })\n    io.println(\"\{total}\")\n}\n")
+    let arg = ffi_scope_help()
+    typecheck_in_scratch("block_own_local_ffi_tail", "fn main() \{\n    let total = \{\n        let _junk = 1\n        ffi.scope()\n    }\n    io.println(\"x\")\n}\n")
+    let tail = ffi_scope_help()
+    let ok = inner.contains("as <name>") && arg.contains("as <name>") && tail.contains("as total")
+    if !ok { io.println("FAIL: ffi binder: inner `{inner}` arg `{arg}` tail `{tail}`") }
+    assert(ok)
+}
+
+// Section 2.21 names a closed set of const expressions and three things that are outside it:
+// function calls, method calls, and references to a `let` binding. Nothing in the tree read
+// that rule, so `const X = some_fn()` compiled. A const is substituted at every use site, so
+// a right-hand side the compiler cannot evaluate has no value to substitute.
+
+fn errors_named(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" && d.name == name { out.push(d.message) }
+    }
+    out
+}
+
+
+fn assert_refused(label: Str) ! IO.Print {
+    let hits = errors_named("NonConstExpr")
+    if hits.len() != 1 {
+        io.println("FAIL: {label}: NonConstExpr raised {hits.len()} time(s), want 1")
+        for m in error_messages() { io.println("  {m}") }
+    }
+    assert(hits.len() == 1)
+}
+
+fn assert_accepted(label: Str) ! IO.Print {
+    let hits = error_messages()
+    if hits.len() != 0 {
+        io.println("FAIL: {label}: accepted form drew {hits.len()} error(s):")
+        for m in hits { io.println("  {m}") }
+    }
+    assert(hits.len() == 0)
+}
+
+fn wrap(decl: Str) -> Str {
+    "const ZZ_BASE = 5\nlet zz_runtime = 7\nfn zz_fn() -> Int \{ 3 }\n{decl}\nfn main() \{ let _ = 1 }\n"
+}
+
+test "a function call on the right of a const is refused" {
+    typecheck_source("build/tc_const_call.bl", wrap("const ZZ_X = zz_fn()"))
+    assert_refused("function call")
+}
+
+// The spec calls this out on its own, because a method reads as a property of a value rather
+// than as the call it is.
+test "a method call on the right of a const is refused" {
+    typecheck_source("build/tc_const_method.bl", wrap(#"const ZZ_X = "hello".len()"#))
+    assert_refused("method call")
+}
+
+test "naming a let binding on the right of a const is refused" {
+    typecheck_source("build/tc_const_let_ref.bl", wrap("const ZZ_X = zz_runtime"))
+    assert_refused("reference to a let binding")
+}
+
+// A collection constructor allocates, so it is a call like any other and is named separately
+// in the section only because it does not look like one.
+test "a collection constructor on the right of a const is refused" {
+    typecheck_source("build/tc_const_collection.bl", wrap("const ZZ_X = Map()"))
+    assert_refused("collection constructor")
+}
+
+test "literals stand as const expressions" {
+    typecheck_source("build/tc_const_literals.bl", wrap("const ZZ_I = 42\nconst ZZ_F = 3.14\nconst ZZ_S = \"hi\"\nconst ZZ_B = true\nconst ZZ_C = 'x'"))
+    assert_accepted("literals")
+}
+
+test "arithmetic over literals and other consts stands as a const expression" {
+    typecheck_source("build/tc_const_arith.bl", wrap("const ZZ_X = 1024 * 64\nconst ZZ_Y = ZZ_BASE * 2\nconst ZZ_Z = -ZZ_BASE"))
+    assert_accepted("arithmetic")
+}
+
+test "boolean and comparison operators stand as const expressions" {
+    typecheck_source("build/tc_const_bool.bl", wrap("const ZZ_X = true && !false\nconst ZZ_Y = ZZ_BASE > 0"))
+    assert_accepted("boolean and comparison")
+}
+
+fn struct_src() -> Str {
+    #"
+const ZZ_BASE = 5
+type ZzConfig {
+    host: Str = "0.0.0.0"
+    port: Int = 8080
+}
+const ZZ_CFG = ZzConfig { host: "localhost", port: 3000 }
+fn main() { let _ = 1 }
+"#
+}
+
+test "a struct literal whose fields are const stands as a const expression" {
+    typecheck_source("build/tc_const_struct.bl", struct_src())
+    assert_accepted("struct literal")
+}
+
+fn enum_src() -> Str {
+    #"
+type ZzLevel {
+    Debug
+    Info
+}
+const ZZ_LEVEL = ZzLevel.Info
+const ZZ_SOME = Some(42)
+fn main() { let _ = 1 }
+"#
+}
+
+test "an enum variant with const payload stands as a const expression" {
+    typecheck_source("build/tc_const_enum.bl", enum_src())
+    assert_accepted("enum variant")
+}
+
+fn default_src() -> Str {
+    #"
+let zz_runtime = 7
+fn zzf(-- x: Int = zz_runtime) -> Int { x }
+fn main() { let _ = zzf(x: 1) }
+"#
+}
+
+// The same rule reaches parameter defaults, which is where a const-expression predicate
+// already existed and accepted any bare name because it could not tell a const from a let.
+test "naming a let binding as a keyword parameter default is refused" {
+    typecheck_source("build/tc_const_default.bl", default_src())
+    let hits = errors_named("NonConstParamDefault")
+    if hits.len() != 1 {
+        io.println("FAIL: parameter default: NonConstParamDefault raised {hits.len()} time(s), want 1")
+        for m in error_messages() { io.println("  {m}") }
+    }
+    assert(hits.len() == 1)
+}
+
+// A field default reaches every value built without that field, so a default of the wrong type
+// truncates or fails in cc when nothing checks it against the field.
+
+const PATH = "build/test_field_default_probe.bl"
+
+fn front_errors(src: Str) -> List[DiagEntry] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(PATH, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(PATH, 1)
+        check_types(program)
+        let _ = fs.delete(PATH)
+        let mut out: List[DiagEntry] = []
+        for d in diag_entries {
+            if d.severity == "error" { out.push(d) }
+        }
+        out
+    }
+}
+
+fn expect_rejected(decl: Str, msg: Str) ! FS, Env.Exit, Env.Read, IO {
+    let errs = front_errors("{decl}\nfn main() \{\n    let t = T \{\}\n    let _ = t.v\n\}\n")
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert_eq(e.code, "E0300")
+    if !e.message.contains(msg) { io.println("FAIL: want '{msg}', got '{e.message}'") }
+    assert(e.message.contains(msg))
+    assert_eq(e.line, decl.split("\n").len())
+}
+
+test "a default of a wider integer type does not narrow into the field" {
+    expect_rejected("const Q: U64 = 300\ntype T \{ v: U8 = Q * 2 \}", "declared type U8 but got U64")
+}
+
+test "a default of an unrelated type is rejected" {
+    expect_rejected("type T \{ v: U8 = \"a\" \}", "declared type U8 but got Str")
+    expect_rejected("type T \{ v: Str = 1 \}", "declared type Str but got Int")
+    expect_rejected("type T \{ v: Option[Int] = Some(\"a\") \}", "declared type Option[Int] but got Option[Str]")
+}
+
+test "defaults that fit stay legal" {
+    let src = "type T[A] \{\n    o: Option[A] = None\n    u: U8 = 3\n    f: Float = 1.5\n    xs: List[Int] = []\n    b: Bool = true\n\}\nfn main() \{\n    let t: T[Str] = T \{\}\n    io.println(\"\{t.u\}\")\n\}\n"
+    let errs = front_errors(src)
+    for e in errs { io.println("FAIL: {e.line}:{e.col}: {e.message}") }
+    assert_eq(errs.len(), 0)
+}
+
+// A closure is not const, so its default is E0533. Its param still takes the field's type, so
+// that refusal is the only error.
+test "a closure default that fits is refused only as non-const" {
+    let errs = front_errors("type T \{\n    g: fn(Int) -> Int = fn(x) \{ x \}\n\}\nfn main() \{\n    let t = T \{\}\n    io.println(\"\{(t.g)(1)\}\")\n\}\n")
+    assert_eq(errs.len(), 1)
+    assert_eq(errs.get(0).unwrap().code, "E0533")
+}
+
+// Which declaration a bare global read reaches is decided once, by name resolution, using
+// the reading file's own import list. The spelling does not carry the answer: two modules
+// may each declare a private global under one name, and a stage that searches every
+// declaration by the spelling finds both. Picking by table order is a guess, and it reads
+// the wrong module's value with no diagnostic at all.
+//
+// Typecheck records the declaration against the ident node, the way it already does for a
+// call. These rows fix what is recorded for each class of read.
+
+fn alpha_src() -> Str {
+    #"let ZZG_PIN: Int = 7
+
+pub fn zzg_alpha_read() -> Int { ZZG_PIN }
+"#
+}
+
+fn beta_src() -> Str {
+    #"let ZZG_PIN: Int = 9
+
+pub fn zzg_beta_read() -> Int { ZZG_PIN }
+"#
+}
+
+fn sig_src() -> Str {
+    #"pub let ZZG_HUP: Int = 1
+"#
+}
+
+fn shadow_src() -> Str {
+    #"let ZZG_DIM: Int = 2
+
+pub fn zzg_shadowed() -> Int {
+    let ZZG_DIM = 5
+    ZZG_DIM
+}
+
+pub fn zzg_plain() -> Int {
+    let zzg_only_local = 6
+    zzg_only_local
+}
+"#
+}
+
+fn main_src() -> Str {
+    #"import zzg_alpha.{zzg_alpha_read}
+import zzg_beta.{zzg_beta_read}
+import zzg_sig.{ZZG_HUP}
+import zzg_shadow.{zzg_shadowed, zzg_plain}
+
+let ZZG_PIN: Int = 48
+
+fn main() {
+    let _ = ZZG_PIN + ZZG_HUP + zzg_alpha_read() + zzg_beta_read() + zzg_shadowed() + zzg_plain()
+}
+"#
+}
+
+let ZZG_DIR: Str = "/tmp/zz_global_decl_probe"
+
+fn build_probe() ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        process.run("sh", ["-c", "rm -rf {ZZG_DIR} && mkdir -p {ZZG_DIR}/src"]).unwrap()
+        fs.write("{ZZG_DIR}/blink.toml", "[package]\nname = \"zzglobals\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{ZZG_DIR}/src/zzg_alpha.bl", alpha_src()).unwrap()
+        fs.write("{ZZG_DIR}/src/zzg_beta.bl", beta_src()).unwrap()
+        fs.write("{ZZG_DIR}/src/zzg_sig.bl", sig_src()).unwrap()
+        fs.write("{ZZG_DIR}/src/zzg_shadow.bl", shadow_src()).unwrap()
+        fs.write("{ZZG_DIR}/src/main.bl", main_src()).unwrap()
+        diag_reset()
+        let program = compile_to_program("{ZZG_DIR}/src/main.bl", 1)
+        check_types(program)
+        assert_probe_clean()
+    }
+}
+
+fn assert_probe_clean() {
+    let mut errs = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { errs = errs.concat("  {d.name}: {d.message}\n") }
+    }
+    assert(errs == "", "probe reported diagnostics:\n{errs}")
+}
+
+fn decl_spelling(d: Int) -> Str {
+    if d < 0 { return "(none)" }
+    "{node_name(d)}@{diag_file_for_node(d)}:{node_line(d)}"
+}
+
+// The ident spelled `name` written on one line of one probe file. An import list spells the
+// names it selects the same way a read does, so a row about a read says which line it means.
+fn read_at(file: Str, name: Str, line: Int) -> Int {
+    let mut n = 0
+    while n < node_count() {
+        if node_kind(n) == NodeKind.Ident && node_name(n) == name {
+            if diag_file_for_node(n) == "{ZZG_DIR}/src/{file}" && node_line(n) == line { return n }
+        }
+        n = n + 1
+    }
+    -1
+}
+
+fn assert_read(label: Str, file: Str, name: Str, line: Int, want: Str) ! IO.Print {
+    let r = read_at(file, name, line)
+    if r < 0 { io.println("FAIL: {label}: no read of '{name}' at {file}:{line}") }
+    assert(r >= 0)
+    let got = decl_spelling(tc_global_decl_node(r))
+    if got != want { io.println("FAIL: {label}: read of '{name}' at {file}:{line} resolved to {got}, want {want}") }
+    assert(got == want)
+}
+
+// The case the record exists for. Three modules declare a private `ZZG_PIN` and all three
+// are live in one program. Only each reading file's own module says which one its read
+// means, and a search by the spelling finds all three.
+test "a read of a global resolves to the reader's own module's declaration" {
+    build_probe()
+    assert_read("main", "main.bl", "ZZG_PIN", 9, "ZZG_PIN@{ZZG_DIR}/src/main.bl:6")
+    assert_read("alpha", "zzg_alpha.bl", "ZZG_PIN", 3, "ZZG_PIN@{ZZG_DIR}/src/zzg_alpha.bl:1")
+    assert_read("beta", "zzg_beta.bl", "ZZG_PIN", 3, "ZZG_PIN@{ZZG_DIR}/src/zzg_beta.bl:1")
+}
+
+// A selective import is a resolved binding, not a fallback: the importer named one module
+// and name resolution accepted it, so the read reaches that module's declaration.
+test "a read of a selectively imported global resolves to the declaring module" {
+    build_probe()
+    assert_read("imported", "main.bl", "ZZG_HUP", 9, "ZZG_HUP@{ZZG_DIR}/src/zzg_sig.bl:1")
+}
+
+// A local binder of the same spelling holds a value, not a declaration. The read is of the
+// local, so nothing is recorded and the reading stage must not reach for the global.
+test "a read of a local that shadows a global records no declaration" {
+    build_probe()
+    assert_read("shadowed", "zzg_shadow.bl", "ZZG_DIM", 5, "(none)")
+}
+
+// A plain local no global shares a name with records nothing either, so the absence above
+// is about shadowing and not about the module happening to hold a global at all.
+test "a read of a plain local records no declaration" {
+    build_probe()
+    assert_read("plain local", "zzg_shadow.bl", "zzg_only_local", 10, "(none)")
+}
+
+// A std type the runtime backs still reaches codegen through its declaration.
+// `process.run` answers ProcessResult whether or not the file writes `import std.process`.
+// Every reader past typecheck -- layout for the shape, cname for the symbol -- reaches a
+// struct through its declaration node, so a tid with none has no C answer and the backend
+// reports an internal error against the call site.
+//
+// The rows walk both states of the file: no import, and an import of the module that
+// declares the type. In both, the one declaration lib/std writes must answer alone; a second
+// declaration would make the name ambiguous and lose the real one.
+
+fn assert_has_decl(label: Str, tname: Str) ! IO.Print {
+    let tid = lookup_named_type(tname)
+    if tid < 0 {
+        io.println("FAIL: {label}: typecheck knows no type named '{tname}'")
+    }
+    assert(tid >= 0)
+    let decl = tc_tid_decl_node(tid)
+    if decl == DECL_NODE_AMBIGUOUS {
+        io.println("FAIL: {label}: '{tname}' resolves to two declarations")
+    }
+    assert(decl != DECL_NODE_AMBIGUOUS)
+    if decl < 0 {
+        io.println("FAIL: {label}: '{tname}' (tid {tid}) has no declaration node")
+    }
+    assert(decl >= 0)
+}
+
+fn assert_decl_module(label: Str, tname: Str, want: Str) ! IO.Print {
+    let got = node_source_module(tc_tid_decl_node(lookup_named_type(tname)))
+    if got != want {
+        io.println("FAIL: {label}: '{tname}' is declared in '{got}', want '{want}'")
+    }
+    assert(got == want)
+}
+
+// Which blink_ name cname picks depends on a marking pass layout runs later, so the claim
+// here is only that cname has an answer at all: an identifier, not a refusal segment.
+fn assert_c_name_is_an_identifier(label: Str, tname: Str) ! IO.Print {
+    let tid = lookup_named_type(tname)
+    assert(tid >= 0)
+    let got = c_mono_type_c_name(tid)
+    if !got.starts_with("blink_") {
+        io.println("FAIL: {label}: cname refused '{tname}' with {got}")
+    }
+    assert(got.starts_with("blink_"))
+}
+
+test "a runtime-backed std type a handle op answers with no import carries its declaration" {
+    compile_only("rt_backed_unimported", "fn main() ! IO, Process.Spawn \{\n    let r = process.run(\"echo\", [\"hi\"]).unwrap()\n    io.println(\"\{r.out}\")\n}\n")
+    assert_has_decl("process.run return", "ProcessResult")
+    assert_decl_module("process.run return", "ProcessResult", "std_process")
+    assert_c_name_is_an_identifier("process.run return", "ProcessResult")
+}
+
+test "the declaration lib/std writes still answers alone when the module is imported" {
+    compile_only("rt_backed_declared", "import std.process\n\nfn main() ! IO, Process.Spawn \{\n    let r = process.run(\"echo\", [\"hi\"]).unwrap()\n    io.println(\"\{r.out}\")\n}\n")
+    assert_has_decl("imported ProcessResult", "ProcessResult")
+    assert_c_name_is_an_identifier("imported ProcessResult", "ProcessResult")
+}
+
+// The total-stamp pass asserts over one descent of the tree. The descent reaches each node once,
+// skips an `@ffi` body (it is never checked, so no node in it was given a type), and leaves the
+// shared `seen` buffer clear for the next walk.
+
+fn probe_src() -> Str {
+    #"@ffi("blink_stamp_probe_open")
+@trusted(audit: "TEST-TYPECHECK-STAMP-PASS-DESCENDS-ONCE")
+fn stamp_probe_open(path: Str) -> Int ! () {}
+
+let STAMP_PROBE_BASE = 1
+
+fn stamp_probe_outer(n: Int) -> Int {
+    let seed = n + STAMP_PROBE_BASE
+    let bump = fn(a: Int) -> Int { a + seed }
+    bump(seed)
+}
+
+test "a test body the stamp pass walks" {
+    let t = stamp_probe_outer(2)
+    assert_eq(t > 0, true)
+}
+"#
+}
+
+fn node_named(kind: NodeKind, nm: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == kind && node_name(i) == nm { return i }
+        i = i + 1
+    }
+    -1
+}
+
+test "one descent reaches each node once" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = typecheck_program("build/stamp_descends_once_probe.bl", probe_src())
+        let order = tc_stamp_walk(program, [])
+        assert(order.len() > 20)
+        let mut hits: List[Int] = []
+        while hits.len() < node_count() { hits.push(0) }
+        let mut twice = 0
+        for n in order {
+            if hits.get(n).unwrap() != 0 { twice = twice + 1 }
+            hits.set(n, 1)
+        }
+        assert_eq(twice, 0)
+    }
+}
+
+test "the walk reaches a test block body and a closure body" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = typecheck_program("build/stamp_reaches_bodies_probe.bl", probe_src())
+        let order = tc_stamp_walk(program, [])
+        let mut tb = -1
+        let mut closure = -1
+        for n in 0..node_count() {
+            if tb == -1 && node_kind(n) == NodeKind.TestBlock { tb = n }
+            if closure == -1 && node_kind(n) == NodeKind.Closure { closure = n }
+        }
+        assert(tb != -1)
+        assert(closure != -1)
+        assert(order.contains(node_body(tb)))
+        assert(order.contains(node_body(closure)))
+    }
+}
+
+test "an ffi body is absent from the walk while the declaration itself is in it" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = typecheck_program("build/stamp_ffi_body_absent_probe.bl", probe_src())
+        let order = tc_stamp_walk(program, [])
+        let ffi_fn = node_named(NodeKind.FnDef, "stamp_probe_open")
+        assert(ffi_fn != -1)
+        assert(order.contains(ffi_fn))
+        let ffi_body = node_body(ffi_fn)
+        assert(ffi_body != -1)
+        assert(order.contains(ffi_body) == false)
+    }
+}
+
+// The walks share one seen buffer, as the program walk shares it with the field-default and
+// @where walks its recovery runs, so a mark one walk leaves behind would hide a node from the next.
+test "a later walk over the same seen buffer sees every node again" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = typecheck_program("build/stamp_rewalk_probe.bl", probe_src())
+        let mut seen: List[Int] = []
+        let all = tc_stamp_walk(program, seen)
+        let mut marked = 0
+        for m in seen { marked = marked + m }
+        assert_eq(marked, 0)
+        let outer = node_named(NodeKind.FnDef, "stamp_probe_outer")
+        assert(outer != -1)
+        let once = tc_stamp_walk(outer, seen)
+        let twice = tc_stamp_walk(outer, seen)
+        assert(once.len() > 5)
+        assert(once.len() < all.len())
+        assert_eq(twice.len(), once.len())
+        assert_eq(tc_stamp_walk(program, seen).len(), all.len())
+    }
+}
+
+// A function signature writes the type of each parameter (sections/03_types.md §3.3 Type
+// Inference): a free fn, a generic fn, an impl method, a trait method with or without a default
+// body, an `@ffi` fn and an effect operation. Each parameter with no type is MissingParamType
+// (E0328) at its name, once. A method's first parameter `self` is sugar for `self: Self` and
+// stays legal, and so does `_self` there; `self` anywhere else is E0328. A closure is a body
+// expression, so its parameters stay inferred. A refused parameter takes the error type, so its
+// uses and its call sites report nothing more, and it gets no UnusedVariable.
+
+// Each error, internal error and warning as "name line:col-end: message | help", in report order.
+fn reports_of(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    reports_at_least(src, true)
+}
+
+// As reports_of, with warnings left out when `warnings` is false.
+fn reports_at_least(src: Str, warnings: Bool) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_signature_parameter_with_no_type_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" || (warnings && d.severity == "warning") {
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help}")
+        }
+    }
+    out.join(" || ")
+}
+
+// The error E0328 reports for the parameter `name` at line:col, as reports_of formats it.
+fn refused(name: Str, line: Int, col: Int) -> Str {
+    "MissingParamType {line}:{col}-{col + name.byte_len()}: parameter `{name}` has no type | write its type: `{name}: Type`"
+}
+
+test "a free fn parameter with no type is e0328 at its name" {
+    let src = "fn f(x) -> Int \{ 1 }\nfn main() \{\n    let _n = f(1)\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 6))
+}
+
+test "a parameter with no type that the body reads reports nothing more" {
+    let src = "fn f(x) -> Int \{ x + 1 }\nfn main() \{\n    let _n = f(\"a\")\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 6))
+}
+
+test "a parameter with no type in an interpolation reports nothing more" {
+    let src = "fn f(x) ! IO \{ io.println(\"\{x}\") }\nfn main() ! IO \{\n    f(1)\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 6))
+}
+
+test "each parameter with no type gets its own error" {
+    let src = "fn f(a, b: Int, c) -> Int \{ b }\nfn main() \{\n    let _n = f(1, 2, 3)\n}\n"
+    assert_eq(reports_of(src), "{refused("a", 1, 6)} || {refused("c", 1, 17)}")
+}
+
+test "a generic fn parameter with no type is e0328" {
+    let src = "fn f[T](a: T, x) -> T \{ a }\nfn main() \{\n    let _n = f(1, 2)\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 15))
+}
+
+test "a mut parameter with no type is e0328 at its name" {
+    let src = "fn f(mut x) -> Int \{ 1 }\nfn main() \{\n    let _n = f(1)\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 10))
+}
+
+test "a keyword parameter with no type is e0328" {
+    let src = "fn f(a: Int, -- k) -> Int \{ a }\nfn main() \{\n    let _n = f(1, k: 2)\n}\n"
+    assert_eq(reports_of(src), refused("k", 1, 17))
+}
+
+test "a keyword parameter with a default and no type is e0328" {
+    let src = "fn f(a: Int, -- k = 3) -> Int \{ a }\nfn main() \{\n    let _n = f(1)\n}\n"
+    assert_eq(reports_of(src), refused("k", 1, 17))
+}
+
+test "an impl method parameter with no type is e0328" {
+    let src = "trait Tr \{ fn m(self, x: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn m(self, x) -> Int \{ self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.m(2)\n}\n"
+    assert_eq(reports_of(src), refused("x", 3, 28))
+}
+
+test "a trait method with no body and a parameter with no type is e0328" {
+    let src = "trait Tr \{ fn g(self, y) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, y: Int) -> Int \{ y + self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), refused("y", 1, 23))
+}
+
+test "a trait method with a default body and a parameter with no type is e0328 once" {
+    let src = "trait Tr \{ fn g(self, y) -> Int \{ 1 } }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, y: Int) -> Int \{ y + self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), refused("y", 1, 23))
+}
+
+// The warning an unaudited foreign function gets is not under test here.
+test "an ffi fn parameter with no type is e0328" {
+    let src = "@ffi(\"c\", \"labs\")\nfn f(x) -> Int ! ()\nfn main() \{\n    let _n = f(-1)\n}\n"
+    assert_eq(reports_at_least(src, false), refused("x", 2, 6))
+}
+
+test "an effect operation parameter with no type is e0328" {
+    let src = "effect Ee \{ effect Op \{ fn op(x) -> Int } }\nfn go() -> Int ! Ee.Op \{ ee.op(1) }\nfn main() \{\n    with handler Ee.Op \{ fn op(x: Int) -> Int \{ x } } \{\n        let _n = go()\n    }\n}\n"
+    assert_eq(reports_of(src), refused("x", 1, 31))
+}
+
+test "self with no type and closures with untyped parameters report nothing" {
+    let src = "trait Tr \{ fn g(self, y: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, y: Int) -> Int \{ y + self.a } }\nfn main() \{\n    let xs = [1, 2].map(fn(n) \{ n + 1 })\n    let f = fn(x) \{ x }\n    let _n = f(1) + xs.len() + P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), "")
+}
+
+test "a method receiver spelled _self with no type reports nothing" {
+    let src = "trait Tr \{ fn g(self, y: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(_self, y: Int) -> Int \{ y } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), "")
+}
+
+test "a free fn parameter spelled _self with no type is e0328" {
+    let src = "fn f(_self) -> Int \{ 1 }\nfn main() \{\n    let _n = f(1)\n}\n"
+    assert_eq(reports_of(src), refused("_self", 1, 6))
+}
+
+test "a method parameter after the receiver spelled _self with no type is e0328" {
+    let src = "trait Tr \{ fn g(self, y: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, _self) -> Int \{ self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), refused("_self", 3, 28))
+}
+
+test "a free fn parameter spelled self with no type is e0328" {
+    let src = "fn f(self) -> Int \{ 1 }\nfn main() \{\n    let _n = f(1)\n}\n"
+    assert_eq(reports_of(src), refused("self", 1, 6))
+}
+
+test "a trait method parameter self after the first with no type is e0328" {
+    let src = "trait T3 \{ fn g(a: Int, self) -> Int \{ 1 } }\nfn main() \{\n}\n"
+    assert_eq(reports_of(src), refused("self", 1, 25))
+}
+
+test "an impl method parameter self after the first with no type is e0328" {
+    let src = "trait Tr \{ fn g(a: Int, s: Self) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(a: Int, self) -> Int \{ a } }\nfn main() \{\n}\n"
+    assert_eq(reports_of(src), refused("self", 3, 30))
+}
+
+test "an effect operation parameter spelled self with no type is e0328" {
+    let src = "effect Ee \{ effect Op \{ fn o(self) -> Int } }\nfn main() \{\n}\n"
+    assert_eq(reports_of(src), refused("self", 1, 30))
+}
+
+test "a trait method receiver spelled _self with no type and no body reports nothing" {
+    let src = "trait Tr \{ fn g(_self, y: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, y: Int) -> Int \{ y + self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), "")
+}
+
+test "a trait method receiver spelled _self with no type and a default body reports nothing" {
+    let src = "trait Tr \{ fn g(_self, y: Int) -> Int \{ y } }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(self, y: Int) -> Int \{ y + self.a } }\nfn main() \{\n    let _n = P \{ a: 1 }.g(2)\n}\n"
+    assert_eq(reports_of(src), "")
+}
+
+test "a method first parameter with another name and no type is e0328" {
+    let src = "trait Tr \{ fn g(self, y: Int) -> Int }\ntype P \{ a: Int }\nimpl Tr for P \{ fn g(other, y: Int) -> Int \{ y } }\nfn main() \{\n}\n"
+    assert_eq(reports_of(src), refused("other", 3, 22))
+}
+
+// A plain `=` to a name with no binding is a typo for a variable, the same as a read of
+// that name, so it reports E0506. Name resolution walked only the value of such an
+// assignment, so the target reached the end of typechecking with no type and stopped as
+// an internal compiler error.
+
+fn reported(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/tc_assign_undeclared_{name}.bl", src)
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out = out.concat("{d.code} {d.message}\n") }
+    }
+    io.println("{name}: {out}")
+    out
+}
+
+test "assigning a name with no binding reports E0506" {
+    assert_eq(reported("bare", "fn main() \{\n    zz = 1\n}\n"), "E0506 undefined variable `zz`\n")
+}
+
+test "a misspelled accumulator in a loop body reports E0506 for the misspelling" {
+    let src = "fn total() -> Int \{\n    let mut acc = 0\n    for v in [1, 2] \{\n        aScc = acc + v\n    }\n    acc\n}\n\nfn main() \{\n    io.println(\"\{total()}\")\n}\n"
+    assert_eq(reported("loop", src), "E0506 undefined variable `aScc`\n")
+}
+
+test "a compound assignment to a name with no binding reports E0506" {
+    assert_eq(reported("compound", "fn main() \{\n    zz += 1\n}\n"), "E0506 undefined variable `zz`\n")
+}
+
+test "assigning a declared local reports nothing" {
+    assert_eq(reported("local", "fn main() \{\n    let mut x = 0\n    x = 1\n    io.println(\"\{x}\")\n}\n"), "")
+}
+
+test "assigning a module-level mutable global reports nothing" {
+    assert_eq(reported("global", "let mut count = 0\n\nfn main() \{\n    count = 1\n    io.println(\"\{count}\")\n}\n"), "")
+}
+
+// An assignment target is a declared type, exactly as a let annotation is. The arena
+// allocators read the type expected of the call to learn what they point at, and that
+// channel had a let site and no assignment site — so `p = scope.alloc_n(4)` could not see
+// the `Ptr[I64]` that `p` was declared with, one line up. The allocation then had no
+// pointee at all: first it was sized from `sizeof(void)`, four bytes for four 8-byte cells,
+// and since the under-determined-type decision it is a refusal to compile valid code.
+
+fn diag_names() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push(d.name) }
+    }
+    out
+}
+
+fn assert_no_error_names(label: Str) ! IO.Print {
+    let names = diag_names()
+    if names.len() != 0 {
+        io.println("FAIL: {label}: unexpected diagnostics:")
+        for n in names { io.println("  {n}") }
+    }
+    assert(names.len() == 0)
+}
+
+// The one MethodCall naming `method`. -2 marks an ambiguous measurement.
+fn only_method_call(method: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            hits = hits + 1
+            found = i
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+fn type_str_or_unset(t: Int) -> Str {
+    if t < 0 { return "<unset>" }
+    tc_type_str(t)
+}
+
+fn assert_tid(label: Str, t: Int, want: Str) ! IO.Print {
+    let got = type_str_or_unset(t)
+    if got != want { io.println("FAIL: {label}: tid is {got}, want {want}") }
+    assert(got == want)
+}
+
+fn alloc_n_assign_src() -> Str {
+    #"
+@trusted(audit: "x")
+fn go() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[I64] = scope.alloc()
+        p.write(5)
+        p = scope.alloc_n(4)
+        p.write(1)
+    }
+}
+fn main() { go() }
+"#
+}
+
+test "an assignment target's declared type names the pointee of an alloc_n on its right" {
+    typecheck_source("build/tc_assign_alloc_n.bl", alloc_n_assign_src())
+    assert_no_error_names("alloc_n in assignment position")
+    let c = only_method_call("alloc_n")
+    assert(c >= 0)
+    let t = tc_lookup_node_tid(c)
+    // Ptr[Int], not Ptr[I64]: `I64` is a spelling of `Int` that name resolution collapses, so
+    // there is no distinct I64 tid for the pointee to be. The row below carries a width that
+    // does stay distinct, which is where "the pointee is carried, not defaulted" is proved.
+    assert_tid("alloc_n call", t, "Ptr[Int]")
+    // The head being right is not the claim. The pointee is what sizes the allocation.
+    assert(tc_tid_child_count(t) == 1)
+    assert_tid("pointee", tc_tid_child(t, 0), "Int")
+}
+
+fn alloc_assign_src() -> Str {
+    #"
+@trusted(audit: "x")
+fn go() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[U8] = scope.alloc()
+        p = scope.alloc()
+        p.write(7)
+    }
+}
+fn main() { go() }
+"#
+}
+
+// alloc reads the same channel as alloc_n, so the seed has to serve both or the fix is
+// specific to one method name rather than to the missing channel.
+test "the same assignment seed answers a plain alloc on the right" {
+    typecheck_source("build/tc_assign_alloc.bl", alloc_assign_src())
+    assert_no_error_names("alloc in assignment position")
+    let mut i = 0
+    let mut hits = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == "alloc" {
+            assert_tid("alloc call", tc_lookup_node_tid(i), "Ptr[U8]")
+            hits = hits + 1
+        }
+        i = i + 1
+    }
+    // The let's allocator and the assignment's, both typed.
+    assert(hits == 2)
+}
+
+fn mismatch_src() -> Str {
+    #"
+@trusted(audit: "x")
+fn go() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[I64] = scope.alloc()
+        let mut q: Ptr[U8] = scope.alloc()
+        p = q
+        p.write(1)
+    }
+}
+fn main() { go() }
+"#
+}
+
+// The seed must not become a way to pass an assignment that disagrees. A hint says what is
+// expected of a value that has no type of its own; it does not overwrite one that has.
+test "seeding the target type still rejects an assignment between unlike pointers" {
+    typecheck_source("build/tc_assign_ptr_mismatch.bl", mismatch_src())
+    let mut hits = 0
+    for n in diag_names() {
+        if n == "TypeError" { hits = hits + 1 }
+    }
+    assert(hits >= 1)
+}
+
+fn both_positions_src() -> Str {
+    #"
+@trusted(audit: "x")
+fn go() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[U8] = scope.alloc_n(2)
+        let mut q: Ptr[U8] = scope.alloc()
+        q = scope.alloc_n(3)
+        p.write(1)
+        q.write(2)
+    }
+}
+fn main() { go() }
+"#
+}
+
+// The claim of the fix is that the two positions are the same channel, not that assignment
+// grew a channel of its own that happens to work. Measured as an equality between the two
+// calls rather than against a written-out type, so the row keeps its meaning if the
+// spelling of the pointee ever changes.
+test "an alloc_n on the right of an assignment carries the same type as one in a let" {
+    typecheck_source("build/tc_assign_alloc_n_both.bl", both_positions_src())
+    assert_no_error_names("alloc_n in both positions")
+    let mut found: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == "alloc_n" {
+            found.push(tc_lookup_node_tid(i))
+        }
+        i = i + 1
+    }
+    assert(found.len() == 2)
+    let in_let = found.get(0).unwrap()
+    let in_assign = found.get(1).unwrap()
+    if in_let != in_assign {
+        io.println("FAIL: let says {type_str_or_unset(in_let)}, assignment says {type_str_or_unset(in_assign)}")
+    }
+    assert(in_let == in_assign)
+    assert_tid("alloc_n in a let", in_let, "Ptr[U8]")
+}
+
+fn empty_list_src() -> Str {
+    #"
+fn go() {
+    let ys: List[Str] = []
+    let mut xs: List[Int] = [1, 2]
+    xs = []
+    let _ = xs.len()
+    let _ = ys.len()
+}
+fn main() { go() }
+"#
+}
+
+// The arena allocators are not the only reader of the expected type at an assignment's
+// right. A container literal with nothing in it has no element type of its own and can only
+// take the one the target was declared with, so it fails the same way when that channel is
+// missing.
+test "an empty list on the right of an assignment takes the target's element type" {
+    typecheck_source("build/tc_assign_empty_list.bl", empty_list_src())
+    assert_no_error_names("empty list in assignment position")
+    // The pool holds the whole prelude too, and it writes empty lists of its own.
+    let mut found: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.ListLit && sublist_length(node_elements(i)) == 0 && diag_file_for_node(i) == "build/tc_assign_empty_list.bl" {
+            found.push(i)
+        }
+        i = i + 1
+    }
+    assert(found.len() == 2)
+    // Written in this order: the let's empty list, then the assignment's. Both are here so
+    // the row says the two positions agree, and the two element types differ so neither can
+    // pass by reading the other's.
+    let in_let = tc_lookup_node_tid(found.get(0).unwrap())
+    let in_assign = tc_lookup_node_tid(found.get(1).unwrap())
+    assert_tid("empty list in a let", in_let, "List[Str]")
+    assert_tid("empty list in an assignment", in_assign, "List[Int]")
+    assert(tc_tid_child_count(in_assign) == 1)
+    assert_tid("element", tc_tid_child(in_assign, 0), "Int")
+}
+
+// `=` or `op=` whose path takes a step through a `Ptr` is `error[NotAPlace]` (E0611,
+// sections/02_syntax.md §2.22 *Writes that are not to a place*, case 1;
+// sections/07_trust_modules_metadata.md §9.1.3). A field behind a `Ptr` is written with
+// `.write()`. The case comes first, so the root kind does not matter: a `let`, a `let mut` and
+// a parameter all give E0611 and nothing else. The fix calls `.write()` on the same path.
+// `p.f.write(rhs)` reads `p` before `rhs` runs and `p.f = rhs` reads it after, so the fix writes
+// `rhs` in place only when it runs no code; any other `rhs` of a statement in a block moves to a
+// `let` on the line before. Anywhere else, and for `op=`, it is help only. A temporary root,
+// case 2, is E0611 too, with help only. The build must report the same error, never an
+// internal compiler error.
+
+fn errors_with_label_and_fix() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | label: {d.label} | help: {d.help} | notes: {d.notes.join(\"; \")} | fix: {d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}")
+        }
+    }
+    out
+}
+
+fn show_with_label_and_fix(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for e in errors_with_label_and_fix() { io.println("  {e}") }
+}
+
+// One error, and it is E0611 at line:col with this label and help, the not-a-place note
+// plus `extra_note` when it is not empty, and a fix that puts `fix` in place of the statement
+// from line:col on, or no fix when `fix` is empty.
+fn expect_e0611(label: Str, line: Int, col: Int, ptr_label: Str, help: Str, extra_note: Str, fix: Str) ! IO.Print {
+    let mut ok = errors_with_label_and_fix().len() == 1
+    for d in diag_entries {
+        if d.severity == "error" {
+            if d.name != "NotAPlace" || d.code != "E0611" { ok = false }
+            if d.message != "cannot assign through a `Ptr`" { ok = false }
+            if d.line != line || d.col != col { ok = false }
+            if d.label != ptr_label || d.help != help { ok = false }
+            if !d.notes.contains("a field behind a `Ptr` is not a place; write it with `.write()`") { ok = false }
+            if extra_note != "" && !d.notes.contains(extra_note) { ok = false }
+            if fix == "" {
+                if d.fix_action != "" || d.fix_text != "" { ok = false }
+            } else if d.fix_action != WRITE_FIX || d.fix_text != fix || d.fix_line != line || d.fix_col != col {
+                ok = false
+            }
+        }
+    }
+    if !ok { show_with_label_and_fix(label) }
+    assert(ok)
+}
+
+let WRITE_FIX = "call `.write()`"
+
+let IOVEC = "@ffi.struct(header: \"sys/uio.h\", name: \"iovec\")\npub type IoVec \{ iov_base: Ptr[U8], iov_len: U64 }\n\n"
+
+let NOT_ATOMIC = "this is a read and then a write, not one atomic step"
+
+let OWN_LINE = "the right side runs before `p` is read, so the fix keeps it on its own line"
+
+test "a write through a Ptr held by a plain let is E0611" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_let.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = 4\n    }\n}\n")
+    expect_e0611("let", 7, 9, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(4)`", "", "p.iov_len.write(4)")
+}
+
+test "a write through a Ptr held by a let mut is E0611, not a mutability error" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_let_mut.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let mut p = s.alloc[IoVec]()\n        p.iov_len = 4\n        p = s.alloc[IoVec]()\n    }\n}\n")
+    expect_e0611("let mut", 7, 9, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(4)`", "", "p.iov_len.write(4)")
+}
+
+test "a write through a Ptr parameter is E0611, not a parameter error" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_param.bl", "{IOVEC}@trusted(audit: \"ptr-place-param\")\nfn set_len(p: Ptr[IoVec], n: U64) \{\n    p.iov_len = n\n}\n\nfn main() \{}\n")
+    expect_e0611("param", 6, 5, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(n)`", "", "p.iov_len.write(n)")
+}
+
+test "a write through a Ptr reached through a field of a plain let is E0611, not a mutability error" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_mid_path.bl", "{IOVEC}type Holder \{ v: Ptr[IoVec] }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let h = Holder \{ v: s.alloc[IoVec]() }\n        h.v.iov_len = 4\n    }\n}\n")
+    expect_e0611("mid path", 9, 9, "`h.v` is a `Ptr[IoVec]`", "`h.v.iov_len.write(4)`", "", "h.v.iov_len.write(4)")
+}
+
+test "a write to a field nested in the pointee of a Ptr is E0611" {
+    let src = "@ffi.struct(header: \"geo.h\", name: \"inner\")\ntype Inner \{ b: Int, c: Int }\n\n@ffi.struct(header: \"geo.h\", name: \"outer\")\ntype Outer \{ a: Inner, n: Int }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p: Ptr[Outer] = s.alloc()\n        p.a.b = 5\n    }\n}\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_nested.bl", src)
+    expect_e0611("nested", 10, 9, "`p` is a `Ptr[Outer]`", "`p.a.b.write(5)`", "", "p.a.b.write(5)")
+}
+
+// The write check covers an embedded path too: the field type `Int` refuses a Str, both in
+// the assignment and in the `.write()` the help points to.
+test "a wrong-typed value on a path nested in the pointee is E0611 and a TypeError, and its write is a TypeError" {
+    let head = "@ffi.struct(header: \"geo.h\", name: \"inner\")\ntype Inner \{ b: Int, c: Int }\n\n@ffi.struct(header: \"geo.h\", name: \"outer\")\ntype Outer \{ a: Inner, n: Int }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p: Ptr[Outer] = s.alloc()\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_nested_wrong_type.bl", "{head}        p.a.b = \"x\"\n    }\n}\n")
+    let mut codes: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { codes.push("{d.code} {d.line}:{d.col}") }
+    }
+    let ok = ptr_entry_fix() == "" && codes == ["E0611 10:9", "E0300 10:9"]
+    if !ok { show_with_label_and_fix("p.a.b = \"x\"") }
+    assert(ok)
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_nested_write_wrong_type.bl", "{head}        p.a.b.write(\"x\")\n    }\n}\n")
+    let errs = errors_with_label_and_fix()
+    let ok2 = errs.len() == 1 && errs.get(0).unwrap().starts_with("TypeError E0300 10:21: argument 1 of `p.a.b.write` expects Int, got Str |")
+    if !ok2 { show_with_label_and_fix("p.a.b.write(\"x\")") }
+    assert(ok2)
+}
+
+test "a compound write through a Ptr is E0611 with a read-then-write help" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_compound.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len += 1\n    }\n}\n")
+    expect_e0611("op=", 7, 9, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(p.iov_len.read() + 1)`", NOT_ATOMIC, "")
+}
+
+test "a write through a Ptr with a right side that runs code keeps the right side on its own line" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_effectful_rhs.bl", "{IOVEC}fn next() -> U64 \{ 9 }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = next()\n    }\n}\n")
+    expect_e0611("call rhs", 9, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len: U64 = next()`, then `p.iov_len.write(iov_len)`", OWN_LINE, "let iov_len: U64 = next()\n        p.iov_len.write(iov_len)")
+}
+
+test "build reports E0611 for a write through a Ptr, never an internal error" {
+    let out = compile_test_helpers.compile_and_capture("{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = 4\n    }\n}\n", "ptr_place_build")
+    compile_test_helpers.expect_error(out, "E0611", "build gives E0611")
+    let no_ice = !out.contains("\"severity\":\"ice\"")
+    if !no_ice { io.println("FAIL: build ICE: {out}") }
+    assert(no_ice)
+}
+
+test "a field written and read through a Ptr with write and read runs" {
+    let src = "import std.io\n\n{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len.write(4)\n        p.iov_len.write(p.iov_len.read() + 1)\n        io.println(\"\{p.iov_len.read()}\")\n    }\n}\n"
+    let r = compile_test_helpers.compile_and_run(src, "ptr_place_write_runs")
+    if r.exit_code != 0 { io.println("FAIL: run: {r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), "5")
+}
+
+// One error, and it is NoSuchField (E0525) at line:col: a field the pointee lacks is reported
+// as missing, with no `.write()` help for a field that does not exist.
+fn expect_no_such_field(label: Str, line: Int, col: Int, message: Str) ! IO.Print {
+    let mut ok = errors_with_label_and_fix().len() == 1
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            if d.name != "NoSuchField" || d.code != "E0525" { ok = false }
+            if d.message != message { ok = false }
+            if d.line != line || d.col != col { ok = false }
+        }
+    }
+    if !ok { show_with_label_and_fix(label) }
+    assert(ok)
+}
+
+test "a write through a Ptr to a field the pointee lacks reports the missing field" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_missing_field.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.nope = 4\n    }\n}\n")
+    expect_no_such_field("missing field write", 7, 9, "`IoVec` has no field `nope`")
+}
+
+test "a read and a write call through a Ptr on a field the pointee lacks report the missing field" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_missing_field_read.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        let y = p.nope\n        let _ = y\n    }\n}\n")
+    expect_no_such_field("missing field read", 7, 17, "`IoVec` has no field `nope`")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_missing_field_write_call.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.nope.write(4)\n    }\n}\n")
+    expect_no_such_field("missing field write call", 7, 9, "`IoVec` has no field `nope`")
+}
+
+test "a field through a Ptr to a type with no fields reports the missing field" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_scalar_pointee.bl", "fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[I32]()\n        p.x = 4\n    }\n}\n")
+    expect_no_such_field("scalar pointee write", 4, 9, "`Ptr[I32]` has no field `x`")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_scalar_pointee_read.bl", "fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[I32]()\n        let y = p.x\n        let _ = y\n    }\n}\n")
+    expect_no_such_field("scalar pointee read", 4, 17, "`Ptr[I32]` has no field `x`")
+}
+
+test "build reports a missing field through a Ptr, never an internal error" {
+    let out = compile_test_helpers.compile_and_capture("{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        let y = p.nope\n        let _ = y\n    }\n}\n", "ptr_place_missing_field_build")
+    compile_test_helpers.expect_error(out, "E0525", "build gives E0525")
+    let no_ice = !out.contains("\"severity\":\"ice\"")
+    if !no_ice { io.println("FAIL: build ICE: {out}") }
+    assert(no_ice)
+}
+
+test "the name the help binds is not one already in scope" {
+    let node = "@ffi.struct(header: \"node.h\", name: \"node\")\ntype Node \{ p: Int, n: Int }\n\nfn next() -> Int \{ 9 }\n\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_help_name_root.bl", "{node}fn main() \{\n    with ffi.scope() as s \{\n        let p: Ptr[Node] = s.alloc()\n        p.p = next()\n    }\n}\n")
+    expect_e0611("name is the root", 9, 9, "`p` is a `Ptr[Node]`", "`let p_1: Int = next()`, then `p.p.write(p_1)`", OWN_LINE, "let p_1: Int = next()\n        p.p.write(p_1)")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_help_name_local.bl", "{node}fn main() \{\n    let n = 1\n    let n_1 = 2\n    with ffi.scope() as s \{\n        let p: Ptr[Node] = s.alloc()\n        p.n = next() + n + n_1\n    }\n}\n")
+    expect_e0611("name is a local", 11, 9, "`p` is a `Ptr[Node]`", "`let n_2: Int = next() + n + n_1`, then `p.n.write(n_2)`", OWN_LINE, "let n_2: Int = next() + n + n_1\n        p.n.write(n_2)")
+}
+
+test "a right side the help cannot quote still gets the write help" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_unquoted_rhs.bl", "{IOVEC}fn main() \{\n    let c = true\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = if c \{ 1 } else \{ 2 }\n    }\n}\n")
+    expect_e0611("unquoted rhs", 8, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len: U64 = if c \{ 1 } else \{ 2 }`, then `p.iov_len.write(iov_len)`", OWN_LINE, "let iov_len: U64 = if c \{ 1 } else \{ 2 }\n        p.iov_len.write(iov_len)")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_unquoted_rhs_compound.bl", "{IOVEC}fn main() \{\n    let c = true\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len += if c \{ 1 } else \{ 2 }\n    }\n}\n")
+    expect_e0611("unquoted rhs op=", 8, 9, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(p.iov_len.read() + ...)`", NOT_ATOMIC, "")
+}
+
+// The fix's `let` names the field type (§2.22 *The type of the new name*): `.write(v)` checks
+// `v` against the field, and a bare `let` of a literal would be an Int.
+test "the applied fix for a U64 field checks clean" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_fixed_sized.bl", "{IOVEC}fn main() \{\n    let c = true\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        let iov_len: U64 = if c \{ 1 } else \{ 2 }\n        p.iov_len.write(iov_len)\n    }\n}\n")
+    let ok = errors_with_label_and_fix().len() == 0
+    if !ok { show_with_label_and_fix("applied fix") }
+    assert(ok)
+}
+
+test "a write through a Ptr in a match arm with no braces gets a fix only for an inert right side" {
+    let head = "{IOVEC}fn next() -> U64 \{ 9 }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        let k = 1\n        match k \{\n"
+    let tail = "            _ => \{}\n        }\n    }\n}\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_arm_inert.bl", "{head}            1 => p.iov_len = 4\n{tail}")
+    expect_e0611("arm inert", 11, 18, "`p` is a `Ptr[IoVec]`", "`p.iov_len.write(4)`", "", "p.iov_len.write(4)")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_arm_call.bl", "{head}            1 => p.iov_len = next()\n{tail}")
+    expect_e0611("arm call", 11, 18, "`p` is a `Ptr[IoVec]`", "`let iov_len: U64 = next()`, then `p.iov_len.write(iov_len)`", OWN_LINE, "")
+}
+
+test "a right side over several lines moves whole to the let" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_multiline_rhs.bl", "{IOVEC}fn add(a: U64, b: U64) -> U64 \{ a + b }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = add(\n            1,\n            2)\n    }\n}\n")
+    expect_e0611("multi-line rhs", 9, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len: U64 = add(1, 2)`, then `p.iov_len.write(iov_len)`", OWN_LINE, "let iov_len: U64 = add(\n            1,\n            2)\n        p.iov_len.write(iov_len)")
+}
+
+test "a Ptr field of a temporary is the Ptr case, and the fix keeps the call" {
+    let src = "{IOVEC}type H \{ p: Ptr[IoVec] }\n\n@trusted(audit: \"ptr-place-temp-mk\")\nfn mkh(p: Ptr[IoVec]) -> H \{ H \{ p: p } }\n\n@trusted(audit: \"ptr-place-temp\")\nfn f(p: Ptr[IoVec]) \{\n    mkh(p).p.iov_len = 5\n}\n\nfn main() \{}\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_temp_root.bl", src)
+    expect_e0611("temporary holds the Ptr", 11, 5, "`mkh(p).p` is a `Ptr[IoVec]`", "`mkh(p).p.iov_len.write(5)`", "", "mkh(p).p.iov_len.write(5)")
+}
+
+// One error, and it is E0611 for a temporary root at line:col, with the label on the root,
+// this help, and no fix.
+fn expect_temporary(label: Str, line: Int, col: Int, help: Str) ! IO.Print {
+    let mut ok = errors_with_label_and_fix().len() == 1
+    for d in diag_entries {
+        if d.severity == "error" {
+            if d.name != "NotAPlace" || d.code != "E0611" { ok = false }
+            if d.message != "cannot assign to a temporary value" { ok = false }
+            if d.line != line || d.col != col { ok = false }
+            if d.label != "no name holds this value, so the store is lost" || d.help != help { ok = false }
+            if d.fix_action != "" || d.fix_text != "" { ok = false }
+        }
+    }
+    if !ok { show_with_label_and_fix(label) }
+    assert(ok)
+}
+
+let TEMP_TYPES = "type Pt \{ x: Int }\n\ntype Box \{ pt: Pt }\n\ntrait Again \{\n    fn again(self) -> Self\n}\n\nimpl Again for Pt \{\n    fn again(self) -> Pt \{ self }\n}\n\nfn mk() -> Pt \{ Pt \{ x: 1 } }\n\nfn mkb() -> Box \{ Box \{ pt: mk() } }\n\n"
+
+test "a write to a field of a call result is E0611 with a bind-it-first help" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_call.bl", "{TEMP_TYPES}fn main() \{\n    mk().x = 5\n}\n")
+    expect_temporary("call", 18, 5, "bind it first: `let mut p = mk()`, then `p.x = 5`")
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_nested.bl", "{TEMP_TYPES}fn main() \{\n    mkb().pt.x = 6\n}\n")
+    expect_temporary("nested", 18, 5, "bind it first: `let mut b = mkb()`, then `b.pt.x = 6`")
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_compound.bl", "{TEMP_TYPES}fn main() \{\n    mk().x += 1\n}\n")
+    expect_temporary("op=", 18, 5, "bind it first: `let mut p = mk()`, then `p.x += 1`")
+}
+
+test "a write to a field of a method result is E0611, and the help names a free name" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_method.bl", "{TEMP_TYPES}fn main() \{\n    let p = mk()\n    p.again().x = 2\n    let _ = p\n}\n")
+    expect_temporary("method", 19, 5, "bind it first: `let mut p_1 = p.again()`, then `p_1.x = 2`")
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_deref.bl", "{IOVEC}@trusted(audit: \"temp-root-deref\")\nfn f(p: Ptr[IoVec]) \{\n    p.deref().iov_len = 4\n}\n\nfn main() \{}\n")
+    expect_temporary("deref", 6, 5, "bind it first: `let mut i = p.deref()`, then `i.iov_len = 4`")
+}
+
+test "build reports E0611 for a write to a temporary, never an internal error" {
+    let out = compile_test_helpers.compile_and_capture("{TEMP_TYPES}fn main() \{\n    mk().x = 5\n}\n", "temp_root_build")
+    compile_test_helpers.expect_error(out, "E0611", "build gives E0611")
+    let no_ice = !out.contains("\"severity\":\"ice\"")
+    if !no_ice { io.println("FAIL: build ICE: {out}") }
+    assert(no_ice)
+}
+
+// The NotAPlace entry for the write through a `Ptr`, and how many errors there are in all.
+fn ptr_entry_fix() -> Str {
+    let mut fix = "none"
+    for d in diag_entries {
+        if d.severity == "error" && d.message == "cannot assign through a `Ptr`" { fix = d.fix_text }
+    }
+    fix
+}
+
+test "a write through a Ptr whose right side is wrong gets no fix, so the error stays in sight" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_rhs_type_error.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = 1.5\n    }\n}\n")
+    let ok = ptr_entry_fix() == "" && errors_with_label_and_fix().len() == 2
+    if !ok { show_with_label_and_fix("rhs type error") }
+    assert(ok)
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_rhs_out_of_range.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = -1\n    }\n}\n")
+    let ok2 = ptr_entry_fix() == "" && errors_with_label_and_fix().len() == 2
+    if !ok2 { show_with_label_and_fix("rhs out of range") }
+    assert(ok2)
+}
+
+test "a fix inside the right side of a write through a Ptr goes first, and the outer one waits" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_rhs_inner_mut.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = \{\n            let t: U64 = 1\n            t = 2\n            t\n        }\n    }\n}\n")
+    let mut inner = false
+    for d in diag_entries {
+        if d.name == "MutationRequiresMut" && d.fix_text == "let mut" { inner = true }
+    }
+    let ok = inner && ptr_entry_fix() == "" && errors_with_label_and_fix().len() == 2
+    if !ok { show_with_label_and_fix("inner E0610") }
+    assert(ok)
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_rhs_inner_ptr.bl", "{IOVEC}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        let q = s.alloc[IoVec]()\n        p.iov_len = \{\n            let c = fn() \{ q.iov_len = 7 }\n            c()\n            4\n        }\n    }\n}\n")
+    let mut fixes: List[Str] = []
+    for d in diag_entries {
+        if d.fix_action == WRITE_FIX { fixes.push(d.fix_text) }
+    }
+    let ok2 = fixes.len() == 1 && fixes.contains("q.iov_len.write(7)") && errors_with_label_and_fix().len() == 2
+    if !ok2 { show_with_label_and_fix("inner Ptr write") }
+    assert(ok2)
+}
+
+test "a write through a Ptr in a statement the parser could not read gets no fix" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_parse_error.bl", "{IOVEC}fn next(n: U64) -> U64 \{ n + 1 }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = match 1 \{ 0 => next(6), _ => next(7) }\n        p.iov_len = 9\n    }\n}\n")
+    let mut ok = true
+    for d in diag_entries {
+        if d.fix_action == WRITE_FIX {
+            for e in diag_entries {
+                let after_start = e.line > d.fix_line || (e.line == d.fix_line && e.col >= d.fix_col)
+                let before_end = e.line < d.fix_end_line || (e.line == d.fix_end_line && e.col < d.fix_end_col)
+                if e.severity == "error" && e.message != d.message && after_start && before_end { ok = false }
+            }
+        }
+    }
+    if !ok { show_with_label_and_fix("parse error") }
+    assert(ok)
+}
+
+test "a write through a Ptr in a test block gets the same fix as in a function" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_test_block.bl", "{IOVEC}fn next(n: U64) -> U64 \{ n + 1 }\n\ntest \"t\" \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = next(1)\n    }\n}\n\nfn main() \{}\n")
+    expect_e0611("test block", 9, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len: U64 = next(1)`, then `p.iov_len.write(iov_len)`", OWN_LINE, "let iov_len: U64 = next(1)\n        p.iov_len.write(iov_len)")
+}
+
+test "the name a Ptr fix binds is not a module or a builtin namespace the code reads" {
+    let w = "@ffi.struct(header: \"sys/uio.h\", name: \"iovec\")\npub type W \{ io: U64, fs: U64 }\n\nfn next(n: U64) -> U64 \{ n + 1 }\n\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_name_module.bl", "import std.io\n\n{w}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[W]()\n        p.io = next(1)\n        io.println(\"x\")\n    }\n}\n")
+    expect_e0611("module name", 11, 9, "`p` is a `Ptr[W]`", "`let io_1: U64 = next(1)`, then `p.io.write(io_1)`", OWN_LINE, "let io_1: U64 = next(1)\n        p.io.write(io_1)")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_name_namespace.bl", "{w}fn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[W]()\n        p.fs = next(1)\n    }\n}\n")
+    expect_e0611("namespace name", 9, 9, "`p` is a `Ptr[W]`", "`let fs_1: U64 = next(1)`, then `p.fs.write(fs_1)`", OWN_LINE, "let fs_1: U64 = next(1)\n        p.fs.write(fs_1)")
+}
+
+test "the name a Ptr fix binds is not one a later let in the same block binds" {
+    let head = "{IOVEC}fn next(n: U64) -> U64 \{ n + 1 }\n\nfn main() \{\n    with ffi.scope() as s \{\n        let p = s.alloc[IoVec]()\n        p.iov_len = next(4)\n"
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_name_later_let.bl", "{head}        let iov_len = 7\n        let _ = iov_len\n    }\n}\n")
+    expect_e0611("later let", 9, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len_1: U64 = next(4)`, then `p.iov_len.write(iov_len_1)`", OWN_LINE, "let iov_len_1: U64 = next(4)\n        p.iov_len.write(iov_len_1)")
+    typecheck_source("{compile_test_helpers.scratch_root()}/ptr_place_name_later_pattern.bl", "{head}        let (iov_len, z) = (7, 8)\n        let _ = iov_len + z\n    }\n}\n")
+    expect_e0611("later pattern let", 9, 9, "`p` is a `Ptr[IoVec]`", "`let iov_len_1: U64 = next(4)`, then `p.iov_len.write(iov_len_1)`", OWN_LINE, "let iov_len_1: U64 = next(4)\n        p.iov_len.write(iov_len_1)")
+}
+
+test "a write to a whole temporary is E0611, never an internal error" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_whole_call.bl", "{TEMP_TYPES}fn main() \{\n    let c = mk()\n    mk() = c\n}\n")
+    expect_temporary("whole call", 19, 5, "")
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_whole_literal.bl", "fn main() \{\n    1 = 2\n}\n")
+    expect_temporary("whole literal", 2, 5, "")
+    let out = compile_test_helpers.compile_and_capture("{TEMP_TYPES}fn main() \{\n    let c = mk()\n    mk() = c\n}\n", "temp_root_whole_build")
+    compile_test_helpers.expect_error(out, "E0611", "build gives E0611")
+    let no_ice = !out.contains("\"severity\":\"ice\"")
+    if !no_ice { io.println("FAIL: build ICE: {out}") }
+    assert(no_ice)
+}
+
+test "a temporary root under a step that is already an error gets no second report" {
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_under_index.bl", "{TEMP_TYPES}fn mkl() -> List[Pt] \{ [mk()] }\n\nfn main() \{\n    mkl()[0].x = 5\n}\n")
+    let ok = errors_with_label_and_fix().len() == 1 && errors_with_label_and_fix().get(0).unwrap().starts_with("NoIndexOperator")
+    if !ok { show_with_label_and_fix("index step") }
+    assert(ok)
+    typecheck_source("{compile_test_helpers.scratch_root()}/temp_root_missing_field.bl", "{TEMP_TYPES}fn main() \{\n    mk().nosuch = 5\n}\n")
+    let ok2 = errors_with_label_and_fix().len() == 1 && errors_with_label_and_fix().get(0).unwrap().starts_with("NoSuchField")
+    if !ok2 { show_with_label_and_fix("missing field") }
+    assert(ok2)
+}
+
+// `=` or `op=` whose root is a parameter, `self` included, is ParamAssign (E0612,
+// sections/02_syntax.md §2.22 *Writes that are not to a place*, case 3; sections/03_types.md
+// §3.6 *Mutable Parameters*). A parameter holds the callee's own copy, so the write never
+// reaches the caller. A bare name and a field path share one check, with or without `mut`,
+// for every kind of parameter. A `Ptr` step comes first (E0611), and a `let` that shadows the
+// parameter is judged as a `let`. Before 1.0 ParamAssign is an error in the first release that
+// has it (§3.6 *Rollout*, sections/06_tooling.md §8.16.1), so check and build both refuse it.
+
+fn entries() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity != "info" {
+            out.push("{d.severity} {d.name} {d.code} {d.line}:{d.col}: {d.message} | label: {d.label} | help: {d.help} | notes: {d.notes.join(\"; \")} | fix: {d.fix_action} `{d.fix_text}`")
+        }
+    }
+    out
+}
+
+fn show_with_spans(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for e in entries() { io.println("  {e}") }
+    for d in diag_entries { io.println("  span {d.name} {d.line}:{d.col}-{d.end_col}") }
+}
+
+fn error_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { n = n + 1 }
+    }
+    n
+}
+
+fn param_assign_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == "ParamAssign" || d.code == "E0612" { n = n + 1 }
+    }
+    n
+}
+
+let NOTE = "a write to a parameter changes only this function's copy"
+let FIELD_NOTE = "a write to a parameter changes only this function's copy; to give the caller the new value, return it"
+let SELF_HELP = "build a new value and return it"
+
+fn shadow_help(name: Str) -> Str { "shadow it at the top of the body: `let mut {name} = {name}`" }
+
+// One ParamAssign and no other error: an error at line:col..end_col, under the whole target,
+// with the spec's message, label, help and note.
+fn expect_e0612(label: Str, line: Int, col: Int, end_col: Int, name: Str, help: Str, note: Str) ! IO.Print {
+    let mut ok = param_assign_count() == 1 && error_count() == 1
+    for d in diag_entries {
+        if d.name == "ParamAssign" {
+            if d.severity != "error" || d.code != "E0612" { ok = false }
+            if d.message != "cannot assign to parameter `{name}`" { ok = false }
+            if d.line != line || d.col != col || d.end_col != end_col { ok = false }
+            if d.label != "`{name}` is a parameter" { ok = false }
+            if d.help != help { ok = false }
+            if d.notes != [note] { ok = false }
+        }
+    }
+    if !ok { show_with_spans(label) }
+    assert(ok)
+}
+
+fn expect_no_e0612(label: Str) ! IO.Print {
+    let ok = param_assign_count() == 0
+    if !ok { show_with_spans(label) }
+    assert(ok)
+}
+
+test "a field write to self in a by-value method is E0612" {
+    typecheck_source("build/param_assign_self.bl", #"
+trait Advance {
+    fn step(self) -> Int
+}
+
+type Counter { at: Int }
+
+impl Advance for Counter {
+    fn step(self) -> Int {
+        let v = self.at
+        self.at = self.at + 1
+        v
+    }
+}
+
+fn main() {
+    let c = Counter { at: 0 }
+    let _ = c.step()
+}
+"#)
+    expect_e0612("self.at", 11, 9, 16, "self", SELF_HELP, FIELD_NOTE)
+}
+
+test "a field write to a plain parameter is E0612" {
+    typecheck_source("build/param_assign_field.bl", #"
+type Counter { at: Int }
+
+fn bump(c: Counter) {
+    c.at = 5
+}
+
+fn main() { bump(Counter { at: 0 }) }
+"#)
+    expect_e0612("c.at", 5, 5, 9, "c", shadow_help("c"), FIELD_NOTE)
+}
+
+test "a nested field, a tuple field and a compound write to a parameter are E0612" {
+    typecheck_source("build/param_assign_nested.bl", #"
+type Inner { v: Int }
+type Counter { inner: Inner }
+
+fn deep(c: Counter) {
+    c.inner.v = 1
+}
+
+fn main() { deep(Counter { inner: Inner { v: 0 } }) }
+"#)
+    expect_e0612("c.inner.v", 6, 5, 14, "c", shadow_help("c"), FIELD_NOTE)
+    typecheck_source("build/param_assign_tuple.bl", #"
+type Counter { pair: (Int, Int) }
+
+fn tup(c: Counter) {
+    c.pair.0 = 1
+}
+
+fn main() { tup(Counter { pair: (0, 0) }) }
+"#)
+    expect_e0612("c.pair.0", 5, 5, 13, "c", shadow_help("c"), FIELD_NOTE)
+    typecheck_source("build/param_assign_compound.bl", #"
+type Counter { at: Int }
+
+fn comp(c: Counter) {
+    c.at += 1
+}
+
+fn main() { comp(Counter { at: 0 }) }
+"#)
+    expect_e0612("c.at += 1", 5, 5, 9, "c", shadow_help("c"), FIELD_NOTE)
+}
+
+test "a bare write and a compound write to a parameter are E0612, and the help keeps the name" {
+    typecheck_source("build/param_assign_bare.bl", #"
+fn bump(a: Int, b: Int) -> Int {
+    a = b
+    a
+}
+
+fn main() { let _ = bump(1, 2) }
+"#)
+    expect_e0612("a = b", 3, 5, 6, "a", shadow_help("a"), NOTE)
+    typecheck_source("build/param_assign_bare_x.bl", #"
+fn bump(x: Int) -> Int {
+    x += 1
+    x
+}
+
+fn main() { let _ = bump(1) }
+"#)
+    expect_e0612("x += 1", 3, 5, 6, "x", shadow_help("x"), NOTE)
+}
+
+test "a mut parameter and mut self are still E0612" {
+    typecheck_source("build/param_assign_mut.bl", #"
+type Counter { at: Int }
+
+fn reset(mut c: Counter) {
+    c.at = 0
+}
+
+fn main() { reset(Counter { at: 1 }) }
+"#)
+    expect_e0612("mut c", 5, 5, 9, "c", shadow_help("c"), FIELD_NOTE)
+    typecheck_source("build/param_assign_mut_self.bl", #"
+type Counter { at: Int }
+
+trait Reset {
+    fn reset(mut self)
+}
+
+impl Reset for Counter {
+    fn reset(mut self) {
+        self.at = 0
+    }
+}
+
+fn main() {
+    let mut c = Counter { at: 1 }
+    c.reset()
+}
+"#)
+    expect_e0612("mut self", 10, 9, 16, "self", SELF_HELP, FIELD_NOTE)
+}
+
+test "a closure parameter, and a parameter a closure captures, are E0612" {
+    typecheck_source("build/param_assign_closure.bl", #"
+type Counter { at: Int }
+
+fn main() {
+    let f = fn(k: Counter) { k.at = 2 }
+    f(Counter { at: 0 })
+}
+"#)
+    expect_e0612("closure param", 5, 30, 34, "k", shadow_help("k"), FIELD_NOTE)
+    typecheck_source("build/param_assign_captured.bl", #"
+type Counter { at: Int }
+
+fn outer(c: Counter) {
+    let f = fn() { c.at = 2 }
+    f()
+}
+
+fn main() { outer(Counter { at: 0 }) }
+"#)
+    expect_e0612("captured param", 5, 20, 24, "c", shadow_help("c"), FIELD_NOTE)
+}
+
+test "a parameter of a handler method is E0612" {
+    typecheck_source("build/param_assign_handler.bl", #"
+import std.io
+
+fn make() -> Handler[IO] {
+    handler IO {
+        fn print(msg: Str) {
+            msg = "x"
+            let _ = msg
+        }
+    }
+}
+
+fn main() { let _ = make() }
+"#)
+    expect_e0612("handler param", 7, 13, 16, "msg", shadow_help("msg"), NOTE)
+}
+
+test "a parameter of a generic fn and of a trait default method is E0612" {
+    typecheck_source("build/param_assign_generic.bl", #"
+fn pick[T](t: T, u: T) -> T {
+    t = u
+    t
+}
+
+fn main() { let _ = pick(1, 2) }
+"#)
+    expect_e0612("generic param", 3, 5, 6, "t", shadow_help("t"), NOTE)
+    typecheck_source("build/param_assign_default.bl", #"
+trait Doubler {
+    fn dbl(self, n: Int) -> Int {
+        n = n * 2
+        n
+    }
+}
+
+fn main() { }
+"#)
+    expect_e0612("trait default param", 4, 9, 10, "n", shadow_help("n"), NOTE)
+}
+
+test "a let that shadows a parameter is judged as a let" {
+    typecheck_source("build/param_assign_shadow_let.bl", #"
+type Counter { at: Int }
+
+fn shadow(c: Counter) {
+    let c = c
+    c.at = 3
+}
+
+fn main() { shadow(Counter { at: 0 }) }
+"#)
+    let mut ok = param_assign_count() == 0 && error_count() == 1
+    for d in diag_entries {
+        if d.severity == "error" && (d.code != "E0610" || d.line != 6) { ok = false }
+    }
+    if !ok { show_with_spans("let shadow") }
+    assert(ok)
+    typecheck_source("build/param_assign_shadow_let_mut.bl", #"
+type Counter { at: Int }
+
+fn shadow(c: Counter) -> Int {
+    let mut d = c
+    d.at = 3
+    d.at
+}
+
+fn main() { let _ = shadow(Counter { at: 0 }) }
+"#)
+    expect_no_e0612("let mut copy")
+    let clean = error_count() == 0
+    if !clean { show_with_spans("let mut copy errors") }
+    assert(clean)
+}
+
+test "a mutating call on a mut parameter is not E0612" {
+    typecheck_source("build/param_assign_mut_call.bl", #"
+type Server { routes: List[Str] }
+
+fn add(mut srv: Server, r: Str) {
+    srv.routes.push(r)
+}
+
+fn grow(mut xs: List[Int]) {
+    xs.push(1)
+}
+
+fn main() {
+    add(Server { routes: [] }, "/")
+    grow([])
+}
+"#)
+    expect_no_e0612("mut call")
+    let clean = error_count() == 0
+    if !clean { show_with_spans("mut call errors") }
+    assert(clean)
+}
+
+test "a write through a Ptr parameter is E0611, not E0612" {
+    typecheck_source("build/param_assign_ptr.bl", #"
+@ffi.struct(header: "sys/uio.h", name: "iovec")
+pub type IoVec { iov_base: Ptr[U8], iov_len: U64 }
+
+@trusted(audit: "param-assign-ptr")
+fn set_len(p: Ptr[IoVec], n: U64) {
+    p.iov_len = n
+}
+
+fn main() { }
+"#)
+    let mut ok = param_assign_count() == 0 && error_count() == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.code != "E0611" { ok = false }
+    }
+    if !ok { show_with_spans("ptr param") }
+    assert(ok)
+}
+
+let MVCE = "trait Advance \{\n    fn step(self) -> Int\n}\n\ntype Counter \{ at: Int }\n\nimpl Advance for Counter \{\n    fn step(self) -> Int \{\n        let v = self.at\n        self.at = self.at + 1\n        v\n    }\n}\n\nfn main() \{\n    let c = Counter \{ at: 0 }\n    let a = c.step()\n    let b = c.step()\n    io.println(\"a=\{a} b=\{b}\")\n}\n"
+
+// The JSON line that names E0612 with each `"file":"..."` taken out, since check and build
+// write the source to different paths. "" when no line names E0612.
+fn e0612_line(out: Str) -> Str {
+    for line in out.split("\n") {
+        if line.contains("\"code\":\"E0612\"") {
+            let mut rest = line
+            let mut kept = ""
+            while rest.contains("\"file\":\"") {
+                let at = rest.byte_index_of("\"file\":\"", 0).unwrap()
+                kept = kept.concat(rest.byte_slice(0, at))
+                let after = rest.byte_slice(at + 8, rest.byte_len())
+                let close = after.byte_index_of("\"", 0) ?? after.byte_len()
+                rest = after.byte_slice(close + 1, after.byte_len())
+            }
+            return kept.concat(rest)
+        }
+    }
+    ""
+}
+
+// §3.6 *Rollout*: before 1.0 there is no warning release, so check and build give the same
+// error and the build stops before code generation.
+test "check and build both report E0612 as an error" {
+    let chk = compile_test_helpers.check_via_cli(MVCE, "param_assign_check")
+    let built = compile_test_helpers.compile_and_capture(MVCE, "param_assign_build")
+    let chk_line = e0612_line(chk)
+    let ok = chk_line.contains("\"severity\":\"error\"") && chk_line == e0612_line(built)
+    if !ok { io.println("FAIL: check: {chk}\nbuild: {built}") }
+    assert(ok)
+    let no_ice = !built.contains("\"severity\":\"ice\"")
+    if !no_ice { io.println("FAIL: build ICE: {built}") }
+    assert(no_ice)
+}
+
+// Lowering cannot build a closure that captures a parameter the body then writes, so check
+// must stop the write first.
+test "a write to a parameter that a closure captures is E0612 at check" {
+    typecheck_source("build/param_assign_captured_then_written.bl", #"
+fn f(mut a: Int) -> Int {
+    let g = fn() -> Int { a }
+    a = 5
+    g()
+}
+
+fn main() { let _ = f(1) }
+"#)
+    expect_e0612("captured then written", 4, 5, 6, "a", shadow_help("a"), NOTE)
+}
+
+// A write inside assert_panics to a closure's own parameter is a write to a parameter like any
+// other: check stops it before lowering.
+test "a write to a parameter inside assert_panics is E0612" {
+    typecheck_source("build/param_assign_in_assert_panics.bl", #"
+fn boom() -> Int {
+    let r: Result[Int, Str] = Err("b")
+    r.unwrap()
+}
+
+test "t" {
+    let f = fn(mut mq: Int) -> Int {
+        assert_panics {
+            mq = 9
+            let _ = boom()
+        }
+        mq
+    }
+    assert_eq(f(0), 9)
+}
+"#)
+    expect_e0612("assert_panics int", 10, 13, 15, "mq", shadow_help("mq"), NOTE)
+    typecheck_source("build/param_assign_in_assert_panics_ptr.bl", #"
+fn boom() -> Int {
+    let r: Result[Int, Str] = Err("b")
+    r.unwrap()
+}
+
+test "t" {
+    let mut b = Bytes.new()
+    b.push(1)
+    let r = b.with_ptr(fn(mut wp) {
+        assert_panics {
+            wp = wp
+            let _ = boom()
+        }
+        wp.is_null()
+    })
+    assert_eq(r, false)
+}
+"#)
+    expect_e0612("assert_panics ptr", 12, 13, 15, "wp", shadow_help("wp"), NOTE)
+}
+
+// §3.6: in `Scoped.enter()` a local copy never reaches `exit()`, so the note and help say to
+// build the value in the `with` item.
+test "a field write to self in Scoped.enter() gets the with-item help" {
+    typecheck_source("build/param_assign_scoped_enter.bl", #"
+type Timer { start: Int }
+
+impl BlockHandler for Timer {
+    type Context = Int
+    fn enter(self) -> Int {
+        self.start = 5
+        self.start
+    }
+    fn exit(self, ok: Bool) { }
+}
+
+fn main() {
+    with Timer { start: 0 } as t {
+        let _ = t
+    }
+}
+"#)
+    expect_e0612("Scoped.enter", 7, 9, 19, "self", "set `start` when the value is built, and build it in the `with` item (§4.7.2)", "`exit()` receives the value the `with` item built, not this copy")
+    assert_eq(fix_actions(), [""])
+}
+
+// §3.6 *The fix*: `src` after `blink fix` applies the fix of every E0612 of the last probe, the
+// way cmd_fix plans and applies them (§8.6).
+fn fixed(label: Str, src: Str) -> Str ! IO.Print {
+    let mut edits: List[FixEdit] = []
+    let mut i = 0
+    for d in diag_entries {
+        if d.code == "E0612" {
+            for e in diag_fix_edits(d) {
+                edits.push(FixEdit { file: "a.bl", start: fix_byte_offset(src, e.line, e.col), end: fix_byte_offset(src, e.end_line, e.end_col), text: e.text, diag: i, rank: e.rank })
+            }
+        }
+        i = i + 1
+    }
+    let plan = fix_plan(edits)
+    if plan.conflicts.len() != 0 { show_with_spans(label) }
+    assert_eq(plan.conflicts.len(), 0)
+    fix_apply(src, plan.applied)
+}
+
+// The fixed text is `want`, and it checks with no error and no W0603.
+fn expect_fixed(label: Str, path: Str, src: Str, want: Str) ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source(path, src)
+    let got = fixed(label, src)
+    if got != want { io.println("FAIL: {label}: fixed text:\n{got}\nwant:\n{want}") }
+    assert_eq(got, want)
+    typecheck_source(path, got)
+    let mut ok = error_count() == 0
+    for d in diag_entries {
+        if d.code == "W0603" { ok = false }
+    }
+    if !ok { show_with_spans("{label} after the fix") }
+    assert(ok)
+}
+
+// The fix action of each ParamAssign of the last probe, "" for one with no fix.
+fn fix_actions() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.code == "E0612" { out.push(d.fix_action) }
+    }
+    out
+}
+
+let GCD = #"
+fn gcd(a: Int, b: Int) -> Int {
+    while b != 0 {
+        let t = b
+        b = a % b
+        a = t
+    }
+    a
+}
+
+fn main() { let _ = gcd(12, 18) }
+"#
+
+let GCD_FIXED = #"
+fn gcd(a: Int, b: Int) -> Int {
+    let mut a = a
+    let mut b = b
+    while b != 0 {
+        let t = b
+        b = a % b
+        a = t
+    }
+    a
+}
+
+fn main() { let _ = gcd(12, 18) }
+"#
+
+// `b` is written first, yet `a` gets its line first: two lines at one place come in parameter
+// order, never in the order of the diagnostics.
+test "the fix copies each written parameter once, in parameter order" {
+    expect_fixed("gcd", "build/param_assign_fix_gcd.bl", GCD, GCD_FIXED)
+    typecheck_source("build/param_assign_fix_gcd.bl", GCD)
+    assert_eq(fix_actions(), ["shadow `b` at the top of the body", "shadow `a` at the top of the body"])
+}
+
+test "the fix for a field write copies the parameter, and a body on one line keeps its column" {
+    expect_fixed("field", "build/param_assign_fix_field.bl", #"
+type Counter { at: Int }
+
+fn bump(c: Counter) -> Counter {
+    c.at = c.at + 1
+    c
+}
+
+fn reset(c: Counter) { c.at = 0 }
+
+fn main() {
+    let _ = bump(Counter { at: 0 })
+    reset(Counter { at: 0 })
+}
+"#, #"
+type Counter { at: Int }
+
+fn bump(c: Counter) -> Counter {
+    let mut c = c
+    c.at = c.at + 1
+    c
+}
+
+fn reset(c: Counter) { let mut c = c
+                       c.at = 0 }
+
+fn main() {
+    let _ = bump(Counter { at: 0 })
+    reset(Counter { at: 0 })
+}
+"#)
+}
+
+test "the fix for a closure's own parameter goes in the closure body, for an outer one in the function body" {
+    expect_fixed("closure", "build/param_assign_fix_closure.bl", #"
+fn run(base: Int) -> Int {
+    let add = fn(step: Int) -> Int {
+        step = step + base
+        step
+    }
+    add(1)
+}
+
+fn count(n: Int) -> Int {
+    let bump = fn() { n = n + 1 }
+    bump()
+    n
+}
+
+fn main() {
+    let _ = run(1)
+    let _ = count(1)
+}
+"#, #"
+fn run(base: Int) -> Int {
+    let add = fn(step: Int) -> Int {
+        let mut step = step
+        step = step + base
+        step
+    }
+    add(1)
+}
+
+fn count(n: Int) -> Int {
+    let mut n = n
+    let bump = fn() { n = n + 1 }
+    bump()
+    n
+}
+
+fn main() {
+    let _ = run(1)
+    let _ = count(1)
+}
+"#)
+}
+
+// The parser puts a binary operation at its operator, so the place of the copy comes from the
+// text after `{`: here the operator is on the second line of the first statement.
+test "the copy goes above the first line of the body, past a comment and a blank line" {
+    expect_fixed("first line", "build/param_assign_fix_first_line.bl", #"
+fn same(n: Int) -> Bool { true }
+
+fn twice(n: Int) -> Int {
+    same(n) ==
+        same(n)
+    n = n * 2
+    n
+}
+
+fn halve(n: Int) -> Int { // the comment stays on the line of `{`
+
+	n = n / 2
+	n
+}
+
+fn main() {
+    let _ = twice(1)
+    let _ = halve(4)
+}
+"#, #"
+fn same(n: Int) -> Bool { true }
+
+fn twice(n: Int) -> Int {
+    let mut n = n
+    same(n) ==
+        same(n)
+    n = n * 2
+    n
+}
+
+fn halve(n: Int) -> Int { // the comment stays on the line of `{`
+	let mut n = n
+
+	n = n / 2
+	n
+}
+
+fn main() {
+    let _ = twice(1)
+    let _ = halve(4)
+}
+"#)
+}
+
+// `self` is no legal `let` name, and in `Scoped.enter()` a copy never reaches `exit()`, so
+// neither gets the fix.
+test "a write to self or a field of self has help and no fix" {
+    typecheck_source("build/param_assign_self_no_fix.bl", MVCE)
+    assert_eq(fix_actions(), [""])
+    typecheck_source("build/param_assign_self_bare_no_fix.bl", #"
+type Counter { at: Int }
+
+trait Reset {
+    fn reset(self) -> Counter
+}
+
+impl Reset for Counter {
+    fn reset(self) -> Counter {
+        self = Counter { at: 0 }
+        self
+    }
+}
+
+fn main() {
+    let c = Counter { at: 1 }
+    let _ = c.reset()
+}
+"#)
+    assert_eq(fix_actions(), [""])
+}
+
+
+test "blink fix writes the copies, and the fixed file checks clean with no W0603" {
+    let dir = sh("mktemp -d /tmp/blink_fix_e0612.XXXXXX").out.trim()
+    fs.write("{dir}/gcd.bl", GCD).unwrap()
+    let fix = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B fix gcd.bl")
+    let after = fs.read("{dir}/gcd.bl").unwrap()
+    if after != GCD_FIXED { io.println("FAIL: blink fix: {fix.out}{fix.err_out}\ngot:\n{after}") }
+    assert_eq(after, GCD_FIXED)
+    let chk = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check gcd.bl")
+    let clean = chk.end == ChildEnd.Exited(0) && !chk.out.contains("W0603") && !chk.err_out.contains("ShadowedVariable")
+    if !clean { io.println("FAIL: check after fix: {chk.out}{chk.err_out}") }
+    assert(clean)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "E0612 has a catalog entry and explain text" {
+    compile_test_helpers.verify_catalog_entry("E0612", "ParamAssign")
+}
+
+// A mutation whose root is a pattern binder with no `mut` is `error[E0610]
+// MutationRequiresMut` (sections/03_types.md §3.5 *Mutable Binders*; §3.2.2 *Construction and
+// Mutability*; sections/02_syntax.md §2.22 *Writes that are not to a place*, case 4). That is
+// `=`, `op=` or a mutating method call, through a name of a destructuring `let`, a `for`
+// pattern, a match arm or the name before `as`. For a local binder the fix inserts `mut`
+// before the binder where the pattern declares it, and the help shows the pattern after the
+// edit. A leaf of a module-level destructuring `let` and the name after `with ... as` get help
+// only.
+
+fn errors_with_help_and_fix() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | help: {d.help} | notes: {d.notes.join(\"; \")} | fix: {d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}")
+        }
+    }
+    out
+}
+
+fn show_with_help_and_fix(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for e in errors_with_help_and_fix() { io.println("  {e}") }
+}
+
+fn e0610_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0610" { n += 1 }
+    }
+    n
+}
+
+// `n` E0610 errors and no other error, each with `message`, a help that shows `edited`, and a
+// fix that replaces `name` at line:col with `mut name`.
+fn expect_binder(label: Str, n: Int, message: Str, edited: Str, name: Str, line: Int, col: Int) ! IO.Print {
+    let mut ok = e0610_count() == n && errors_with_help_and_fix().len() == n
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0610" {
+            if d.name != "MutationRequiresMut" || d.message != message { ok = false }
+            if !d.help.contains("`{edited}`") { ok = false }
+            if d.fix_action != "insert `mut`" || d.fix_text != "mut {name}" { ok = false }
+            if d.fix_line != line || d.fix_col != col { ok = false }
+            if d.fix_end_line != line || d.fix_end_col != col + name.byte_len() { ok = false }
+            if !d.notes.join("\n").contains("declared here") { ok = false }
+        }
+    }
+    if !ok { show_with_help_and_fix(label) }
+    assert(ok)
+}
+
+// One E0610 and no other error, with help only: no fix.
+fn expect_help_only(label: Str, message: Str, help_part: Str) ! IO.Print {
+    let mut ok = e0610_count() == 1 && errors_with_help_and_fix().len() == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0610" {
+            if d.message != message || !d.help.contains(help_part) { ok = false }
+            if d.fix_action != "" || d.fix_text != "" { ok = false }
+        }
+    }
+    if !ok { show_with_help_and_fix(label) }
+    assert(ok)
+}
+
+fn expect_clean(label: Str) ! IO.Print {
+    if errors_with_help_and_fix().len() != 0 { show_with_help_and_fix(label) }
+    assert_eq(errors_with_help_and_fix().len(), 0)
+}
+
+test "a name of a destructuring let given a new value is E0610 with a fix at the binder" {
+    typecheck_source("build/pbind_let.bl", #"
+fn main() {
+    let (a, b) = (1, 2)
+    a = 5
+    let _ = a + b
+}
+"#)
+    expect_binder("a = 5", 1, "cannot assign to `a`, which is not `mut`", "let (mut a, b)", "a", 3, 10)
+}
+
+test "a compound assignment to a field of a destructured name is E0610" {
+    typecheck_source("build/pbind_let_field.bl", #"
+type Pt { x: Int }
+
+fn main() {
+    let (p, n) = (Pt { x: 1 }, 2)
+    p.x += n
+    let _ = p.x
+}
+"#)
+    expect_binder("p.x += n", 1, "cannot assign to `p.x`, whose root `p` is not `mut`", "let (mut p, n)", "p", 5, 10)
+}
+
+test "a name of a nested destructuring let is E0610" {
+    typecheck_source("build/pbind_let_nested.bl", #"
+fn main() {
+    let ((a, b), c) = ((1, 2), 3)
+    b -= c
+    let _ = a + b
+}
+"#)
+    expect_binder("b -= c", 1, "cannot assign to `b`, which is not `mut`", "let ((a, mut b), c)", "b", 3, 14)
+}
+
+test "a name of a for pattern is E0610 and the help shows the for line" {
+    typecheck_source("build/pbind_for_tuple.bl", #"
+fn main() {
+    let pairs = [(1, 2)]
+    for (k, v) in pairs {
+        v += k
+        let _ = v
+    }
+}
+"#)
+    expect_binder("v += k", 1, "cannot assign to `v`, which is not `mut`", "for (k, mut v) in pairs", "v", 4, 13)
+}
+
+test "the simple for binder is E0610" {
+    typecheck_source("build/pbind_for_simple.bl", #"
+fn main() {
+    for i in [1, 2] {
+        i = i * 2
+        let _ = i
+    }
+}
+"#)
+    expect_binder("i = i * 2", 1, "cannot assign to `i`, which is not `mut`", "for mut i in [1, 2]", "i", 3, 9)
+}
+
+test "a match arm binder is E0610 and the help shows the arm pattern" {
+    typecheck_source("build/pbind_match.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    match o {
+        Some(n) => {
+            n *= 2
+            let _ = n
+        }
+        None => {}
+    }
+}
+"#)
+    expect_binder("n *= 2", 1, "cannot assign to `n`, which is not `mut`", "Some(mut n)", "n", 5, 14)
+}
+
+test "a renamed struct field binder is E0610" {
+    typecheck_source("build/pbind_struct_renamed.bl", #"
+type Point { x: Int, y: Int }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { x: px, .. } => {
+            px = 0
+            let _ = px
+        }
+    }
+}
+"#)
+    expect_binder("px = 0", 1, "cannot assign to `px`, which is not `mut`", #"Point { x: mut px, .. }"#, "px", 7, 20)
+}
+
+test "a punned struct field binder is E0610 and the fix puts mut before the field name" {
+    typecheck_source("build/pbind_struct_punned.bl", #"
+type Point { x: Int, y: Int }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { x, .. } => {
+            x = 0
+            let _ = x
+        }
+    }
+}
+"#)
+    expect_binder("x = 0", 1, "cannot assign to `x`, which is not `mut`", #"Point { mut x, .. }"#, "x", 7, 17)
+}
+
+test "a punned field of a variant struct pattern is E0610" {
+    typecheck_source("build/pbind_variant_struct.bl", #"
+type Shape {
+    Circle(Int)
+    Rect { w: Int, h: Int }
+}
+
+fn main() {
+    let s = Shape.Rect { w: 1, h: 2 }
+    match s {
+        Shape.Rect { w, h } => {
+            w += h
+            let _ = w
+        }
+        Shape.Circle(_) => {}
+    }
+}
+"#)
+    expect_binder("w += h", 1, "cannot assign to `w`, which is not `mut`", #"Shape.Rect { mut w, h }"#, "w", 10, 22)
+}
+
+test "the name before as is E0610" {
+    typecheck_source("build/pbind_as.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    match o {
+        whole as Some(q) => {
+            whole = None
+            let _ = whole
+            let _ = q
+        }
+        None => {}
+    }
+}
+"#)
+    expect_binder("whole = None", 1, "cannot assign to `whole`, which is not `mut`", "mut whole as Some(q)", "whole", 5, 9)
+}
+
+test "two writes to one binder give the same edit" {
+    typecheck_source("build/pbind_two_writes.bl", #"
+fn main() {
+    let (n, m) = (0, 1)
+    n = 1
+    n += m
+    let _ = n
+}
+"#)
+    expect_binder("n = 1; n += m", 2, "cannot assign to `n`, which is not `mut`", "let (mut n, m)", "n", 3, 10)
+}
+
+test "a closure that assigns to a captured binder is E0610 with a capture label" {
+    typecheck_source("build/pbind_closure.bl", #"
+fn main() {
+    for t in [1] {
+        let add = fn(n: Int) {
+            t = t + n
+        }
+        add(1)
+        let _ = t
+    }
+}
+"#)
+    expect_binder("t = t + n", 1, "cannot assign to `t`, which is not `mut`", "for mut t in [1]", "t", 3, 9)
+    let mut captured = false
+    for d in diag_entries {
+        if d.code == "E0610" && d.label == "captured here" { captured = true }
+    }
+    if !captured { show_with_help_and_fix("captured here") }
+    assert(captured)
+}
+
+test "a mutating method call on a pattern binder is E0610 with the same fix" {
+    typecheck_source("build/pbind_method.bl", #"
+fn main() {
+    let lists = [[1], [2]]
+    for l in lists {
+        l.push(3)
+    }
+    let pair: (List[Int], Int) = ([1], 2)
+    let (xs, n) = pair
+    xs.push(n)
+}
+"#)
+    let mut ok = e0610_count() == 2 && errors_with_help_and_fix().len() == 2
+    let mut seen: List[Str] = []
+    for d in diag_entries {
+        if d.code == "E0610" {
+            seen.push("{d.message} | {d.fix_text} {d.fix_line}:{d.fix_col}")
+            if d.fix_action != "insert `mut`" { ok = false }
+        }
+    }
+    if seen.len() != 2 { ok = false }
+    if ok {
+        if seen.get(0).unwrap() != "cannot call mutating method `.push` on immutable binding `l` | mut l 4:9" { ok = false }
+        if seen.get(1).unwrap() != "cannot call mutating method `.push` on immutable binding `xs` | mut xs 8:10" { ok = false }
+    }
+    if !ok { show_with_help_and_fix("l.push(3); xs.push(n)") }
+    assert(ok)
+}
+
+test "a leaf of a module-level destructuring let gets help only, naming State" {
+    typecheck_source("build/pbind_module_let.bl", #"
+let (ga, gb) = (1, 2)
+
+fn main() {
+    ga = gb
+}
+"#)
+    expect_help_only("ga = gb", "cannot assign to `ga`, which is not `mut`", "`State`")
+}
+
+test "the name after with as gets help only: bind a new let mut name" {
+    typecheck_source("build/pbind_with.bl", #"
+import std.traits
+
+type Res { n: Int }
+
+impl Closeable for Res {
+    fn close(self) {}
+}
+
+fn main() {
+    with Res { n: 1 } as r {
+        r = Res { n: 2 }
+        let _ = r.n
+    }
+}
+"#)
+    expect_help_only("r = Res", "cannot assign to `r`, which is not `mut`", "bind a new `let mut` name inside the block")
+}
+
+test "mut binders given new values stay clean" {
+    typecheck_source("build/pbind_clean.bl", #"
+type Point { x: Int, y: Int }
+
+fn main() {
+    let (mut c, d) = (1, 2)
+    c = d
+    let (mut e, mut f) = (1, 2)
+    e = f
+    f += 1
+    let pairs = [(1, 2)]
+    for (k, mut v) in pairs {
+        v += k
+        let _ = v
+    }
+    for mut i in [1] {
+        i = 2
+        let _ = i
+    }
+    let o: Int? = Some(1)
+    match o {
+        Some(mut n) => {
+            n = 2
+            let _ = n
+        }
+        None => {}
+    }
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { mut x, y: mut py } => {
+            x = 0
+            py = 0
+            let _ = x + py
+        }
+    }
+    let lists = [[1]]
+    for mut l in lists {
+        l.push(2)
+    }
+    let _ = c + e + f
+}
+"#)
+    expect_clean("mut binders")
+}
+
+test "a binder that an E0613 fix marks mut gets no E0610 as well" {
+    typecheck_source("build/pbind_after_e0613.bl", #"
+fn main() {
+    let (mut (a, b), c) = ((1, 2), 3)
+    a = b + c
+    let _ = a
+}
+"#)
+    let mut ok = e0610_count() == 0 && errors_with_help_and_fix().len() == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.code != "E0613" { ok = false }
+    }
+    if !ok { show_with_help_and_fix("mut (a, b)") }
+    assert(ok)
+}
+
+test "a binder that is only read is clean" {
+    typecheck_source("build/pbind_read_only.bl", #"
+fn main() {
+    let (a, b) = (1, 2)
+    for (k, v) in [(a, b)] {
+        let _ = k + v
+    }
+}
+"#)
+    expect_clean("read only")
+}
+
+// Each alternative of an OR-pattern binds the name, so one `mut` would not make it mutable:
+// the fix puts `mut` before the binder in every alternative.
+test "a write in an OR-pattern arm is E0610 with `mut` in every alternative" {
+    typecheck_source("build/pbind_or.bl", #"
+type Shape { Circle(Int), Rect(Int, Int) }
+
+fn main() {
+    let s = Shape.Circle(1)
+    match s {
+        Shape.Circle(r) | Shape.Rect(r, _) => { r = 9 }
+    }
+}
+"#)
+    let mut ok = errors_with_help_and_fix().len() == 1 && e0610_count() == 1
+    for d in diag_entries {
+        if d.name == "MutationRequiresMut" {
+            if d.fix_action != "insert `mut`" || d.fix_text != "mut r) | Shape.Rect(mut r" { ok = false }
+            if d.fix_line != 7 || d.fix_col != 22 || d.fix_end_line != 7 || d.fix_end_col != 39 { ok = false }
+            if !d.help.contains("`Shape.Circle(mut r) | Shape.Rect(mut r, _)`") { ok = false }
+        }
+    }
+    if !ok { show_with_help_and_fix("OR-pattern") }
+    assert(ok)
+}
+
+// `=` or `op=` whose root is a plain `let` is `error[E0610] MutationRequiresMut`
+// (sections/02_syntax.md §2.22 *Writes that are not to a place*, case 4; sections/03_types.md
+// §3.2.2 *Construction and Mutability*). A local `let` gets a fix that turns its `let` into
+// `let mut`, and every write to that root gets the same edit. A module-level `let` and an
+// imported `pub let` get help only. A `Ptr` step, a temporary root and a parameter root are
+// other cases, so none of them is E0610 here. A pattern binder is E0610 with its own fix, which
+// the pattern binder section of this file covers.
+
+// `n` E0610 errors and no other error, each with `message`, its help containing `help_part`,
+// and its fix turning the `let` at let_line:let_col into `let mut`.
+fn expect_local(label: Str, n: Int, message: Str, help_part: Str, let_line: Int, let_col: Int) ! IO.Print {
+    let mut ok = e0610_count() == n && errors_with_help_and_fix().len() == n
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0610" {
+            if d.name != "MutationRequiresMut" || d.message != message { ok = false }
+            if !d.help.contains(help_part) { ok = false }
+            if d.fix_text != "let mut" || d.fix_action == "" { ok = false }
+            if d.fix_line != let_line || d.fix_col != let_col { ok = false }
+            if d.fix_end_line != let_line || d.fix_end_col != let_col + 3 { ok = false }
+            if !d.notes.join("\n").contains("declared here") { ok = false }
+        }
+    }
+    if !ok { show_with_help_and_fix(label) }
+    assert(ok)
+}
+
+
+fn expect_no_e0610(label: Str) ! IO.Print {
+    if e0610_count() != 0 { show_with_help_and_fix(label) }
+    assert_eq(e0610_count(), 0)
+}
+
+
+test "a scalar let given a new value is E0610 with a let mut fix" {
+    typecheck_source("build/asg_imm_scalar.bl", #"
+fn main() {
+    let a = 5
+    a = 6
+    let _ = a
+}
+"#)
+    expect_local("a = 6", 1, "cannot assign to `a`, which is not `mut`", "declare it `let mut a`", 3, 5)
+}
+
+test "a field of a struct let given a new value is E0610" {
+    typecheck_source("build/asg_imm_field.bl", #"
+type Pt { x: Int }
+
+fn main() {
+    let p = Pt { x: 1 }
+    p.x = 5
+    let _ = p.x
+}
+"#)
+    expect_local("p.x = 5", 1, "cannot assign to `p.x`, whose root `p` is not `mut`", "declare it `let mut p`", 5, 5)
+}
+
+test "a collection let given a new list is E0610" {
+    typecheck_source("build/asg_imm_list.bl", #"
+fn main() {
+    let xs: List[Int] = [1]
+    xs = [7, 8, 9]
+    let _ = xs.len()
+}
+"#)
+    expect_local("xs = [7, 8, 9]", 1, "cannot assign to `xs`, which is not `mut`", "declare it `let mut xs`", 3, 5)
+}
+
+test "a compound assignment to a let is E0610" {
+    typecheck_source("build/asg_imm_compound.bl", #"
+fn main() {
+    let x = 1
+    x += 1
+    let _ = x
+}
+"#)
+    expect_local("x += 1", 1, "cannot assign to `x`, which is not `mut`", "declare it `let mut x`", 3, 5)
+}
+
+test "a compound assignment to a nested field of a let is E0610" {
+    typecheck_source("build/asg_imm_nested.bl", #"
+type In { n: Int }
+type Out { inner: In }
+
+fn main() {
+    let o = Out { inner: In { n: 1 } }
+    o.inner.n -= 1
+    let _ = o.inner.n
+}
+"#)
+    expect_local("o.inner.n -= 1", 1, "cannot assign to `o.inner.n`, whose root `o` is not `mut`", "declare it `let mut o`", 6, 5)
+}
+
+// An index is not a place (§2.22), so a store through brackets is NoIndexOperator and the
+// four cases for writes that are not to a place do not reach it.
+test "a tuple field of a let is E0610, and a store through brackets is E0313 alone" {
+    typecheck_source("build/asg_imm_tuple_index.bl", #"
+fn main() {
+    let t = (1, 2)
+    t.0 = 5
+    let xs = [1, 2]
+    xs[0] = 5
+    let _ = t.0 + xs.len()
+}
+"#)
+    let mut ok = e0610_count() == 1 && errors_with_help_and_fix().len() == 2
+    let mut lines: List[Int] = []
+    let mut e0313_line = 0
+    for d in diag_entries {
+        if d.code == "E0610" {
+            lines.push(d.fix_line)
+            if d.fix_text != "let mut" { ok = false }
+        }
+        if d.code == "E0313" { e0313_line = d.line }
+    }
+    if lines.len() != 1 || lines.get(0).unwrap() != 3 || e0313_line != 6 { ok = false }
+    if !ok { show_with_help_and_fix("t.0 and xs[0]") }
+    assert(ok)
+}
+
+test "two writes to one let give the same edit" {
+    typecheck_source("build/asg_imm_two_writes.bl", #"
+fn main() {
+    let n = 0
+    n = 1
+    n += 2
+    let _ = n
+}
+"#)
+    expect_local("n = 1; n += 2", 2, "cannot assign to `n`, which is not `mut`", "declare it `let mut n`", 3, 5)
+}
+
+test "a closure that assigns to a captured let is E0610 with a capture label and the fix at the let" {
+    typecheck_source("build/asg_imm_closure.bl", #"
+fn main() {
+    let total = 0
+    let add = fn(n: Int) {
+        total = total + n
+    }
+    add(1)
+    let _ = total
+}
+"#)
+    expect_local("total = total + n", 1, "cannot assign to `total`, which is not `mut`", "declare it `let mut total`", 3, 5)
+    let mut captured = false
+    for d in diag_entries {
+        if d.code == "E0610" && d.line == 5 && d.label == "captured here" { captured = true }
+    }
+    if !captured { show_with_help_and_fix("captured here") }
+    assert(captured)
+}
+
+test "a module-level let gets help only, naming State, and a closure does not capture it" {
+    typecheck_source("build/asg_imm_module_let.bl", #"
+let g = 1
+
+fn main() {
+    let set = fn() {
+        g = 2
+    }
+    set()
+}
+"#)
+    expect_help_only("g = 2", "cannot assign to `g`, which is not `mut`", "`State`")
+    // A closure reaches a global without capturing it.
+    for d in diag_entries {
+        if d.code == "E0610" { assert(d.label != "captured here") }
+    }
+}
+
+test "an imported pub let gets help only, naming E1013" {
+    typecheck_source("build/asg_imm_pub_let.bl", #"
+import std.toml.{TOML_STRING}
+
+fn main() {
+    TOML_STRING = 5
+}
+"#)
+    expect_help_only("TOML_STRING = 5", "cannot assign to `TOML_STRING`, which is not `mut`", "E1013")
+}
+
+test "let mut given new values stays clean" {
+    typecheck_source("build/asg_imm_let_mut.bl", #"
+type Pt { x: Int }
+
+fn main() {
+    let mut a = 5
+    a = 6
+    a += 1
+    let mut p = Pt { x: 1 }
+    p.x = 5
+    let mut xs = [1]
+    xs = [2, 3]
+    xs.set(0, 4)
+    let add = fn(n: Int) {
+        a = a + n
+    }
+    add(1)
+    let _ = a + p.x + xs.len()
+}
+"#)
+    expect_clean("let mut")
+}
+
+test "a write through a Ptr is not E0610" {
+    typecheck_source("build/asg_imm_ptr.bl", #"
+@ffi.struct(header: "poll.h", name: "pollfd")
+type Pollfd { fd: I32, events: I16, revents: I16 }
+
+@trusted(audit: "asg-imm-ptr-test")
+fn go() {
+    with ffi.scope() as scope {
+        let p: Ptr[Pollfd] = scope.alloc()
+        p.fd = 9
+    }
+}
+
+fn main() {
+    go()
+}
+"#)
+    expect_no_e0610("p.fd = 9 through a Ptr")
+}
+
+test "a write to a field of a temporary is not E0610" {
+    typecheck_source("build/asg_imm_temporary.bl", #"
+type Pt { x: Int }
+
+fn mk() -> Pt { Pt { x: 1 } }
+
+fn main() {
+    mk().x = 5
+}
+"#)
+    expect_no_e0610("mk().x = 5")
+}
+
+test "a write to a parameter or self is not E0610" {
+    typecheck_source("build/asg_imm_param.bl", #"
+type Pt { x: Int }
+
+impl Pt {
+    fn reset(self) {
+        self.x = 0
+    }
+}
+
+fn f(p: Pt, n: Int) -> Int {
+    p.x = 2
+    n = 3
+    p.x + n
+}
+
+fn main() {
+    let _ = f(Pt { x: 1 }, 1)
+    Pt { x: 1 }.reset()
+}
+"#)
+    expect_no_e0610("parameter roots")
+}
+
+test "a write to a pattern binder is E0610 with a fix at the binder, not at a let" {
+    typecheck_source("build/asg_imm_pattern.bl", #"
+fn main() {
+    let (a, b) = (1, 2)
+    a = 3
+    for x in [1, 2] {
+        x = 5
+    }
+    let o: Int? = Some(1)
+    match o {
+        Some(v) => { v = 2 }
+        None => {}
+    }
+    let _ = a + b
+}
+"#)
+    let mut fixes: List[Str] = []
+    for d in diag_entries {
+        if d.code == "E0610" { fixes.push("{d.fix_text} {d.fix_line}:{d.fix_col}") }
+    }
+    let ok = errors_with_help_and_fix().len() == 3 && fixes.join(", ") == "mut a 3:10, mut x 5:9, mut v 10:14"
+    if !ok { show_with_help_and_fix("pattern binders") }
+    assert(ok)
+}
+
+test "a mutating method call on a let is still one E0610" {
+    typecheck_source("build/asg_imm_method.bl", #"
+fn main() {
+    let xs = [1]
+    xs.push(2)
+}
+"#)
+    assert_eq(e0610_count(), 1)
+}
+
+// Every module's globals share one scope in name resolution, so the newest spelling of a name
+// may be another module's. Each write must be judged against the declaration its own module
+// sees: dep's `let mut count` stays writable in dep, and the probe's own `let count` does not.
+test "a write is judged by the global its own module sees, not a namesake in another module" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let pkg = "build/asg_imm_namesake_pkg"
+        let _mk = process.run("mkdir", ["-p", "{pkg}/src"]).unwrap()
+        fs.write("{pkg}/blink.toml", "[package]\nname = \"asgimmnamesake\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{pkg}/src/dep.bl", "let mut count = 0\n\npub fn bump() -> Int \{\n    count += 1\n    count\n\}\n").unwrap()
+        fs.write("{pkg}/src/probe.bl", "import dep.\{bump\}\n\nlet count = 5\n\nfn main() \{\n    count = 6\n    let _ = bump() + count\n\}\n").unwrap()
+        diag_reset()
+        let program = compile_to_program("{pkg}/src/probe.bl", 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-rf", pkg]).unwrap()
+        let mut ok = e0610_count() == 1 && errors_with_help_and_fix().len() == 1
+        for d in diag_entries {
+            if d.code == "E0610" && (d.line != 6 || !d.file.contains("probe.bl")) { ok = false }
+        }
+        if !ok { show_with_help_and_fix("namesake globals") }
+        assert(ok)
+    }
+}
+
+test "an error at the let does not take the let mut fix away" {
+    typecheck_source("build/asg_imm_let_has_error.bl", #"
+fn main() {
+    let x: Int = "a"
+    x = 5
+    let _ = x
+}
+"#)
+    let mut ok = e0610_count() == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0610" {
+            if d.fix_text != "let mut" || d.fix_action == "" || d.fix_line != 3 || d.fix_col != 5 { ok = false }
+        }
+    }
+    if !ok { show_with_help_and_fix("x = 5 after a mistyped let") }
+    assert(ok)
+}
+
+// A struct pattern decomposes a value of a GENERIC struct at the instance the scrutinee
+// carries. A field declared with the struct's own type parameter therefore binds that
+// instance's argument, not the parameter: destructuring a `Box[Str]` binds `v` at Str.
+// The qualified enum-variant pattern already substitutes this way; the struct pattern is
+// the same rule on the other spelling, in both its shorthand and its named form.
+
+// The one struct pattern written against `tname`. -2 marks an ambiguous measurement.
+fn struct_pattern_for(tname: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.StructPattern && node_type_name(i) == tname {
+            hits = hits + 1
+            found = i
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+// The pattern's field node named `fname`: the node the shorthand form binds on.
+fn pattern_field(pat: Int, fname: Str) -> Int {
+    if pat < 0 { return -1 }
+    let flds = node_fields(pat)
+    if flds == -1 { return -1 }
+    let mut i = 0
+    while i < sublist_length(flds) {
+        let f = sublist_get(flds, i)
+        if node_name(f) == fname { return f }
+        i = i + 1
+    }
+    -1
+}
+
+fn node_type_str(n: Int) -> Str {
+    if n < 0 { return "<no node>" }
+    let t = tc_lookup_node_tid(n)
+    if t < 0 { return "<unset>" }
+    tc_type_str(t)
+}
+
+fn assert_tid_str(label: Str, n: Int, want: Str) ! IO.Print {
+    let got = node_type_str(n)
+    if got != want { io.println("FAIL: {label}: tid is {got}, want {want}") }
+    assert(got == want)
+}
+
+fn shorthand_src() -> Str {
+    #"
+type Box[T] { v: T, tag: Str }
+
+fn main() {
+    let b = Box { v: "hello", tag: "t1" }
+    match b {
+        Box { v, tag } => {
+            let _n = v.len() + tag.len()
+        }
+    }
+}
+"#
+}
+
+test "a shorthand struct-pattern binder takes the instance argument, not the type parameter" {
+    typecheck_source("build/tc_gsp_shorthand.bl", shorthand_src())
+    assert_no_errors("shorthand binder")
+    let pat = struct_pattern_for("Box")
+    assert(pat >= 0)
+    assert_tid_str("shorthand v", pattern_field(pat, "v"), "Str")
+    assert_tid_str("shorthand tag", pattern_field(pat, "tag"), "Str")
+}
+
+fn named_src() -> Str {
+    #"
+type Box[T] { v: T, tag: Str }
+
+fn main() {
+    let b = Box { v: "hello", tag: "t1" }
+    match b {
+        Box { v: inner, tag: tg } => {
+            let _n = inner.len() + tg.len()
+        }
+    }
+}
+"#
+}
+
+test "a named struct-pattern binder takes the instance argument, not the type parameter" {
+    typecheck_source("build/tc_gsp_named.bl", named_src())
+    assert_no_errors("named binder")
+    let pat = struct_pattern_for("Box")
+    assert(pat >= 0)
+    assert_tid_str("named inner", node_pattern(pattern_field(pat, "v")), "Str")
+    assert_tid_str("named tg", node_pattern(pattern_field(pat, "tag")), "Str")
+}
+
+fn nested_src() -> Str {
+    #"
+type Box[T] { v: T, tag: Str }
+
+fn main() {
+    let b = Box { v: [1, 2], tag: "t1" }
+    match b {
+        Box { v, tag } => {
+            let _n = v.len() + tag.len()
+        }
+    }
+}
+"#
+}
+
+test "a struct-pattern binder over a container instance argument takes the whole container" {
+    typecheck_source("build/tc_gsp_nested.bl", nested_src())
+    assert_no_errors("nested binder")
+    let pat = struct_pattern_for("Box")
+    assert(pat >= 0)
+    assert_tid_str("nested v", pattern_field(pat, "v"), "List[Int]")
+}
+
+fn let_destructure_src() -> Str {
+    #"
+type Box[T] { v: T, tag: Str }
+
+fn main() {
+    let b = Box { v: "hello", tag: "t1" }
+    match b {
+        Box { v: inner, .. } => {
+            let _n = inner.len()
+        }
+    }
+}
+"#
+}
+
+// A pattern with `..` names a subset of the fields and must type the ones it names the same
+// way: the instance argument reaches the binder however many siblings are left out.
+test "a partial struct pattern still substitutes the field it names" {
+    typecheck_source("build/tc_gsp_partial.bl", let_destructure_src())
+    assert_no_errors("partial binder")
+    let pat = struct_pattern_for("Box")
+    assert(pat >= 0)
+    assert_tid_str("partial inner", node_pattern(pattern_field(pat, "v")), "Str")
+}
+
+// A plain assignment's target is read the same way a bare read is: nr_check_node's
+// Assignment/CompoundAssign handling only re-walks the target through the Ident branch (the
+// branch that calls nr_note_global_decl) for a CompoundAssign. A plain `=` took a separate
+// path that marked the name used and written but never recorded which declaration it
+// reaches, so tc_global_decl_node answered -1 for a plain assignment's own target even
+// though the exact same fact is already recorded for every read of that name and for a
+// `+=` target. This is the record cg_stmt.bl's lower_target reads to build the target's
+// lvalue, so the gap silently poisoned the target rather than reporting anything here.
+
+// The target node of the one Assignment (never CompoundAssign) in the probe.
+fn plain_assign_target() -> Int {
+    let mut n = 0
+    while n < node_count() {
+        if node_kind(n) == NodeKind.Assignment { return node_target(n) }
+        n = n + 1
+    }
+    -1
+}
+
+test "a plain assignment to a module-level global stamps the same declaration a read would" {
+    compile_only("tc_global_assign_target", #"let mut pos: Int = 0
+
+fn advance() {
+    pos = 0
+}
+
+fn main() { advance() }
+"#)
+    assert_no_errors("plain assignment to a module-level global")
+    let target = plain_assign_target()
+    assert(target >= 0)
+    assert(tc_global_decl_node(target) >= 0)
+}
+
+// `mut` before a pattern that binds no name is `error[E0613] MutOnPattern`
+// (sections/03_types.md §3.5 *Mutable Binders*, §2.18 *Rules*). Each form gives exactly one
+// E0613, with help for its case and a fix that replaces the span `mut ...` with the text below.
+// Before a tuple, struct, list or constructor the fix puts `mut` on each name inside it, and
+// the compiler reads those names as `mut` from then on, so the one E0613 brings no mutation
+// error after it. Elsewhere the fix removes `mut`.
+
+fn errors_with_fix_text() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.name} {d.code}: {d.message} | help: {d.help} | fix: {d.fix_action} `{d.fix_text}`") }
+    }
+    out
+}
+
+fn show_with_fix_text(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for e in errors_with_fix_text() { io.println("  {e}") }
+}
+
+fn e0613_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.code == "E0613" { n += 1 }
+    }
+    n
+}
+
+// The one E0613, its help containing `help_part` and its fix replacing the span with `fix`.
+fn expect_e0613(label: Str, help_part: Str, fix: Str) ! IO.Print {
+    let mut ok = e0613_count() == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "UnexpectedToken" { ok = false }
+        if d.severity == "error" && d.code == "E0613" {
+            if d.name != "MutOnPattern" { ok = false }
+            if !d.help.contains(help_part) { ok = false }
+            if d.fix_action == "" || d.fix_text != fix { ok = false }
+        }
+    }
+    if !ok { show_with_fix_text(label) }
+    assert(ok)
+}
+
+fn expect_only_e0613(label: Str, help_part: Str, fix: Str) ! IO.Print {
+    expect_e0613(label, help_part, fix)
+    let errs = errors_with_fix_text()
+    if errs.len() != 1 { show_with_fix_text(label) }
+    assert_eq(errs.len(), 1)
+}
+
+fn copy_helps() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.name == "DiscardedCollectionCopy" { out.push(d.help) }
+    }
+    out
+}
+
+test "mut before a nested tuple pattern puts mut on each name inside it" {
+    typecheck_source("build/mut_on_pattern_tuple.bl", #"
+fn main() {
+    let (mut (a, b), c) = ((1, 2), 3)
+    let _ = a + b + c
+}
+"#)
+    expect_only_e0613("mut (a, b)", "put `mut` on each name in the pattern: `(mut a, mut b)`", "(mut a, mut b)")
+}
+
+test "mut before a for tuple pattern puts mut on each name inside it" {
+    typecheck_source("build/mut_on_pattern_for_tuple.bl", #"
+fn main() {
+    for mut (a, b) in [(1, 2)] {
+        let _ = a + b
+    }
+}
+"#)
+    expect_only_e0613("for mut (a, b)", "`(mut a, mut b)`", "(mut a, mut b)")
+}
+
+test "mut before a wildcard is removed" {
+    typecheck_source("build/mut_on_pattern_wildcard.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    match o {
+        Some(mut _) => {}
+        None => {}
+    }
+}
+"#)
+    expect_only_e0613("mut _", "remove `mut`", "_")
+}
+
+test "mut before the wildcard of a for loop is removed" {
+    typecheck_source("build/mut_on_pattern_for_wildcard.bl", #"
+fn main() {
+    for mut _ in [1, 2] {}
+}
+"#)
+    expect_only_e0613("for mut _", "remove `mut`", "_")
+}
+
+test "mut before a literal and a range is removed" {
+    typecheck_source("build/mut_on_pattern_literal.bl", #"
+fn main() {
+    let n = 3
+    let s = match n {
+        mut 1 => "one"
+        _ => "other"
+    }
+    let _ = s
+}
+"#)
+    expect_only_e0613("mut 1", "remove `mut`", "1")
+    typecheck_source("build/mut_on_pattern_range.bl", #"
+fn main() {
+    let n = 3
+    let s = match n {
+        mut 1..5 => "low"
+        _ => "other"
+    }
+    let _ = s
+}
+"#)
+    expect_only_e0613("mut 1..5", "remove `mut`", "1..5")
+}
+
+test "mut before None is removed" {
+    typecheck_source("build/mut_on_pattern_none.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    let n = match o {
+        mut None => 0
+        Some(v) => v
+    }
+    let _ = n
+}
+"#)
+    expect_only_e0613("mut None", "remove `mut`", "None")
+}
+
+test "mut before a variant of a user enum is removed, bare or qualified" {
+    typecheck_source("build/mut_on_pattern_user_variant.bl", #"
+type Color { Red, Green }
+fn main() {
+    let c = Color.Red
+    let n = match c {
+        mut Red => 0
+        Green => 1
+    }
+    let _ = n
+}
+"#)
+    expect_only_e0613("mut Red", "remove `mut`", "Red")
+    typecheck_source("build/mut_on_pattern_qualified_variant.bl", #"
+type Color { Red, Green }
+fn main() {
+    let c = Color.Red
+    let n = match c {
+        mut Color.Red => 0
+        Color.Green => 1
+    }
+    let _ = n
+}
+"#)
+    expect_only_e0613("mut Color.Red", "remove `mut`", "Color.Red")
+}
+
+test "mut before a constructor puts mut on the names inside it" {
+    typecheck_source("build/mut_on_pattern_constructor.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    let n = match o {
+        mut Some(v) => v
+        None => 0
+    }
+    let _ = n
+}
+"#)
+    expect_only_e0613("mut Some(v)", "`Some(mut v)`", "Some(mut v)")
+}
+
+test "a constructor that binds no name loses its mut" {
+    typecheck_source("build/mut_on_pattern_constructor_no_name.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    let n = match o {
+        mut Some(_) => 1
+        None => 0
+    }
+    let _ = n
+}
+"#)
+    expect_only_e0613("mut Some(_)", "remove `mut`", "Some(_)")
+}
+
+test "mut before a struct pattern puts mut on each punned field" {
+    typecheck_source("build/mut_on_pattern_struct.bl", #"
+type Point {
+    x: Int
+    y: Int
+}
+fn main() {
+    let o: Point? = Some(Point { x: 1, y: 2 })
+    match o {
+        Some(mut Point { x, y }) => { let _ = x + y }
+        None => {}
+    }
+}
+"#)
+    expect_only_e0613(#"mut Point { x, y }"#, #"`Point { mut x, mut y }`"#, #"Point { mut x, mut y }"#)
+}
+
+test "mut before a list pattern puts mut on each name inside it" {
+    typecheck_source("build/mut_on_pattern_list.bl", #"
+fn main() {
+    let xs = [1, 2]
+    match xs {
+        mut [a, b] => { let _ = a + b }
+        _ => {}
+    }
+}
+"#)
+    expect_only_e0613("mut [a, b]", "`[mut a, mut b]`", "[mut a, mut b]")
+}
+
+test "mut before a field label moves after the colon" {
+    typecheck_source("build/mut_on_pattern_field_label.bl", #"
+type Point {
+    x: Int
+    y: Int
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { mut x: px, .. } => { let _ = px }
+    }
+}
+"#)
+    expect_only_e0613("mut x: px", "`x: mut px`", "x: mut px")
+}
+
+test "mut before the name after as in with is removed" {
+    typecheck_source("build/mut_on_pattern_with.bl", #"
+import std.traits
+type Res { n: Int }
+impl Closeable for Res {
+    fn close(self) {}
+}
+fn main() {
+    with Res { n: 1 } as mut r {
+        let _ = r.n
+    }
+}
+"#)
+    expect_only_e0613("with ... as mut r", "`close()` runs on the value that `with` acquired", "r")
+}
+
+test "mut before a variant inside a tuple gives one error and spares the variant" {
+    typecheck_source("build/mut_on_pattern_none_in_tuple.bl", #"
+fn main() {
+    let p: (Int?, Int) = (None, 1)
+    match p {
+        mut (None, n) => { let _ = n }
+        _ => {}
+    }
+}
+"#)
+    expect_only_e0613("mut (None, n)", "`(None, mut n)`", "(None, mut n)")
+    typecheck_source("build/mut_on_pattern_user_variant_in_tuple.bl", #"
+type Color { Red, Green }
+fn main() {
+    let p = (Color.Red, 1)
+    match p {
+        mut (Red, n) => { let _ = n }
+        _ => {}
+    }
+}
+"#)
+    if e0613_count() != 1 || errors_with_fix_text().len() != 1 { show_with_fix_text("mut (Red, n)") }
+    assert_eq(e0613_count(), 1)
+    assert_eq(errors_with_fix_text().len(), 1)
+}
+
+test "after E0613 the names inside read as mut and a later error still shows" {
+    typecheck_source("build/mut_on_pattern_recovery.bl", #"
+fn main() {
+    let o: List[Int]? = Some([2, 1])
+    match o {
+        mut Some(xs) => xs.sort()
+        None => {}
+    }
+    let bad: Int = "text"
+}
+"#)
+    expect_e0613("mut Some(xs)", "`Some(mut xs)`", "Some(mut xs)")
+    let mut mismatch = false
+    for e in errors_with_fix_text() {
+        if e.contains("E0613") { continue }
+        if e.contains("Int") && e.contains("Str") { mismatch = true }
+    }
+    if !mismatch { show_with_fix_text("later error") }
+    assert(mismatch)
+    let helps = copy_helps()
+    if helps.len() != 1 { show_with_fix_text("recovery") }
+    assert_eq(helps.len(), 1)
+    assert(helps.get(0).unwrap().contains("`xs = xs.sort()`"))
+}
+
+test "after E0613 on a for tuple and a field label the names inside read as mut" {
+    typecheck_source("build/mut_on_pattern_recovery_for.bl", #"
+fn main() {
+    for mut (k, v) in [([1], [2])] {
+        k.sort()
+        v.sort()
+    }
+}
+"#)
+    expect_only_e0613("for mut (k, v)", "`(mut k, mut v)`", "(mut k, mut v)")
+    let helps = copy_helps()
+    if helps.len() != 2 { show_with_fix_text("recovery for") }
+    assert_eq(helps.len(), 2)
+    assert(helps.get(0).unwrap().contains("`k = k.sort()`"))
+    assert(helps.get(1).unwrap().contains("`v = v.sort()`"))
+    typecheck_source("build/mut_on_pattern_recovery_label.bl", #"
+type Bag {
+    items: List[Int]
+}
+fn main() {
+    let b = Bag { items: [2, 1] }
+    match b {
+        Bag { mut items: xs } => xs.sort()
+    }
+}
+"#)
+    expect_only_e0613("mut items: xs", "`items: mut xs`", "items: mut xs")
+    let label_helps = copy_helps()
+    assert_eq(label_helps.len(), 1)
+    assert(label_helps.get(0).unwrap().contains("`xs = xs.sort()`"))
+}
+
+test "let mut before a tuple pattern puts mut on each name inside it" {
+    typecheck_source("build/mut_on_pattern_let_tuple.bl", #"
+fn main() {
+    let pair = (1, 2)
+    let mut (x, y) = pair
+    let _ = x + y
+}
+"#)
+    expect_only_e0613("let mut (x, y)", "put `mut` on each name in the pattern: `(mut x, mut y)`", "(mut x, mut y)")
+    for d in diag_entries {
+        if d.code == "E0613" {
+            assert_eq(d.message, "`mut` must come before a name, not a tuple pattern")
+            assert_eq(d.col, 9)
+            assert_eq(d.end_col, 19)
+        }
+    }
+}
+
+test "let mut before a nested tuple pattern puts mut on every name inside it" {
+    typecheck_source("build/mut_on_pattern_let_nested.bl", #"
+fn main() {
+    let mut ((a, b), c) = ((1, 2), 3)
+    let _ = a + b + c
+}
+"#)
+    expect_only_e0613("let mut ((a, b), c)", "`((mut a, mut b), mut c)`", "((mut a, mut b), mut c)")
+}
+
+test "let mut before a struct pattern puts mut on each punned field" {
+    // Only the E0613 is checked: a `let` with a struct pattern does not bind its names yet.
+    typecheck_source("build/mut_on_pattern_let_struct.bl", #"
+type Point {
+    x: Int
+    y: Int
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let mut Point { x, y } = p
+}
+"#)
+    expect_e0613(#"let mut Point { x, y }"#, #"`Point { mut x, mut y }`"#, #"Point { mut x, mut y }"#)
+}
+
+test "let mut before the wildcard is removed" {
+    typecheck_source("build/mut_on_pattern_let_wildcard.bl", #"
+fn main() {
+    let mut _ = 5
+}
+"#)
+    expect_only_e0613("let mut _", "remove `mut`", "_")
+}
+
+test "after E0613 on a let tuple the names inside take writes with no E0610" {
+    typecheck_source("build/mut_on_pattern_recovery_let.bl", #"
+fn main() {
+    let mut (k, v) = ([2, 1], 0)
+    k.sort()
+    k.push(3)
+    v = 4
+    v += 1
+    let _ = v
+}
+"#)
+    expect_only_e0613("let mut (k, v)", "`(mut k, mut v)`", "(mut k, mut v)")
+    let helps = copy_helps()
+    if helps.len() != 1 { show_with_fix_text("recovery let") }
+    assert_eq(helps.len(), 1)
+    assert(helps.get(0).unwrap().contains("`k = k.sort()`"))
+}
+
+test "let mut before a name is still not an error" {
+    typecheck_source("build/mut_on_pattern_let_mut_name.bl", #"
+fn main() {
+    let mut xs = [1]
+    xs.push(2)
+    let (mut a, b) = (1, 2)
+    a += b
+    let _ = a
+}
+"#)
+    let errs = errors_with_fix_text()
+    if errs.len() != 0 { show_with_fix_text("let mut xs") }
+    assert_eq(errs.len(), 0)
+}
+
+// `mut` in a pattern marks the one name after it (sections/03_types.md §3.5 *Mutable
+// Binders*). The name resolver records each binder's own mutability, which the W0606 fix
+// text reads back: a mutable binder gets `v = v.sort()`, an immutable one gets a new `let`.
+// A `mut` that stands before anything but a name the pattern binds, `let mut (a, b)`
+// included, is `error[E0613] MutOnPattern`.
+
+fn error_names_and_messages() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.name}: {d.message}") }
+    }
+    out
+}
+
+
+fn expect_no_errors(label: Str) ! IO.Print {
+    let errs = error_names_and_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: {label}: want no errors, got:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+fn expect_error_containing(label: Str, want: Str) ! IO.Print {
+    let errs = error_names_and_messages()
+    let mut found = false
+    for e in errs {
+        if e.contains(want) { found = true }
+    }
+    if !found {
+        io.println("FAIL: {label}: want an error containing `{want}`, got:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(found)
+}
+
+test "for mut i parses as a mutable binder, not a name spelled mut" {
+    typecheck_source("build/mut_binder_for_simple.bl", #"
+fn main() {
+    let mut total = 0
+    for mut i in [1, 2] {
+        i += 1
+        total += i
+    }
+    let _ = total
+}
+"#)
+    expect_no_errors("for mut i")
+}
+
+test "let mut before a tuple pattern is MutOnPattern" {
+    typecheck_source("build/mut_binder_let_mut_tuple.bl", #"
+fn main() {
+    let mut (a, b) = ([1], [2])
+    a.push(3)
+    b.push(4)
+    a = b
+    let _ = a
+}
+"#)
+    expect_error_containing("let mut (a, b)", "MutOnPattern: `mut` must come before a name, not a tuple pattern")
+}
+
+test "only the leaf written mut is a mutable binder" {
+    typecheck_source("build/mut_binder_one_leaf.bl", #"
+fn main() {
+    let (k, mut v) = ([3, 1], [2, 1])
+    v.sort()
+    k.sort()
+}
+"#)
+    expect_no_errors("(k, mut v)")
+    let helps = copy_helps()
+    assert_eq(helps.len(), 2)
+    assert(helps.get(0).unwrap().contains("`v = v.sort()`"))
+    assert(helps.get(1).unwrap().contains("`let "))
+}
+
+test "a mut binder in a for pattern and a match arm is mutable and its sibling is not" {
+    typecheck_source("build/mut_binder_for_and_match.bl", #"
+fn main() {
+    for (k, mut v) in [([1], [2])] {
+        v.sort()
+        k.sort()
+    }
+    let o: List[Int]? = Some([2, 1])
+    match o {
+        Some(mut xs) => xs.sort()
+        None => {}
+    }
+}
+"#)
+    expect_no_errors("for and match")
+    let helps = copy_helps()
+    assert_eq(helps.len(), 3)
+    assert(helps.get(0).unwrap().contains("`v = v.sort()`"))
+    assert(helps.get(1).unwrap().contains("`let "))
+    assert(helps.get(2).unwrap().contains("`xs = xs.sort()`"))
+}
+
+test "mut before a nested pattern is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_nested.bl", #"
+fn main() {
+    let (mut (a, b), c) = ((1, 2), 3)
+    let _ = a + b + c
+}
+"#)
+    expect_error_containing("mut (a, b)", "MutOnPattern: `mut` must come before a name, not a tuple pattern")
+}
+
+test "mut before a wildcard is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_wildcard.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    match o {
+        Some(mut _) => {}
+        None => {}
+    }
+}
+"#)
+    expect_error_containing("mut _", "MutOnPattern: `mut` must come before a name, not `_`")
+}
+
+test "mut before a for tuple pattern is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_for_tuple.bl", #"
+fn main() {
+    for mut (a, b) in [(1, 2)] {
+        let _ = a + b
+    }
+}
+"#)
+    expect_error_containing("for mut (a, b)", "MutOnPattern: `mut` must come before a name, not a tuple pattern")
+}
+
+test "mut before a field label is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_field_label.bl", #"
+type Point {
+    x: Int
+    y: Int
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { mut x: px, .. } => { let _ = px }
+    }
+}
+"#)
+    expect_error_containing("mut x: px", "MutOnPattern: `mut` must come before a name, not the field label `x`")
+}
+
+test "mut before a variant name is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_variant.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    let n = match o {
+        mut None => 0
+        Some(v) => v
+    }
+    let _ = n
+}
+"#)
+    expect_error_containing("mut None", "MutOnPattern: `mut` must come before a name, not the variant `None`")
+}
+
+test "mut before a constructor is MutOnPattern" {
+    typecheck_source("build/mut_binder_bad_constructor.bl", #"
+fn main() {
+    let o: Int? = Some(1)
+    let n = match o {
+        mut Some(v) => v
+        None => 0
+    }
+    let _ = n
+}
+"#)
+    expect_error_containing("mut Some(v)", "MutOnPattern: `mut` must come before a name, not a constructor pattern")
+}
+
+// `let _ = e` discards the value. The parser stored that as an ordinary binder whose NAME
+// is the one-character string "_", so every later pass had to recognise the discard by
+// spelling it. A pass that forgets the compare defines a variable called "_" and a pass
+// that makes it reads a name no source line can name.
+//
+// A match pattern already had the structural answer: `_` inside a pattern mints a
+// NodeKind.WildcardPattern node and carries no name at all. The let form now does the
+// same. The binder node goes in the slot a destructuring `let` already uses for its
+// pattern, and the name slot is empty, so a pass asks the node what it is instead of
+// asking how it is spelled.
+
+fn typecheck_stem_program(stem: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        program
+    }
+}
+
+// Every error and ice the probe drew, joined, so a row states the whole answer.
+fn probe_diag_names() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out = "{out}{d.name} " }
+    }
+    out.trim()
+}
+
+// The `let` whose initializer calls `callee`. The stdlib the prelude pulls in has
+// discarding lets of its own, so a row finds ITS let by the call it binds, never by being
+// the only one of its kind in the program.
+fn let_binding_calling(callee: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.LetBinding {
+            let val = node_value(i)
+            if val != -1 && node_kind(val) == NodeKind.Call {
+                let target = node_left(val)
+                if target != -1 && node_kind(target) == NodeKind.Ident && node_name(target) == callee {
+                    return i
+                }
+            }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no let binding whose initializer calls '{callee}'")
+    assert(false)
+    -1
+}
+
+fn single_discard_src() -> Str {
+    #"fn zzwl_one() -> Int { 7 }
+
+fn main() {
+    let _ = zzwl_one()
+    assert(true)
+}
+"#
+}
+
+fn two_discards_src() -> Str {
+    #"fn zzwl_first() -> Int { 1 }
+
+fn zzwl_second() -> Int { 2 }
+
+fn main() {
+    let _ = zzwl_first()
+    let _ = zzwl_second()
+    assert(true)
+}
+"#
+}
+
+fn annotated_discard_src() -> Str {
+    #"fn zzwl_annotated() -> Int { 3 }
+
+fn main() {
+    let _: Int = zzwl_annotated()
+    assert(true)
+}
+"#
+}
+
+// A discard between a binder and a later use of that binder. The name-resolution walk
+// records the initializer's type on the scope entry the `let` just defined, and a discard
+// defines none -- so the entry on top belongs to the binder BEFORE it, and a walk that
+// wrote there anyway retyped `h` as the discarded report and lost its method.
+fn discard_between_uses_src() -> Str {
+    #"type ZzwlHandle { id: Int }
+
+type ZzwlReport { code: Int }
+
+trait ZzwlOps {
+    fn stop(self) -> Int
+}
+
+impl ZzwlOps for ZzwlHandle {
+    fn stop(self) -> Int { self.id }
+}
+
+fn zzwl_report(h: ZzwlHandle) -> ZzwlReport { ZzwlReport { code: h.id } }
+
+fn main() {
+    let h = ZzwlHandle { id: 5 }
+    let _ = zzwl_report(h)
+    let rc = h.stop()
+    assert(rc == 5)
+}
+"#
+}
+
+fn named_binder_src() -> Str {
+    #"fn zzwl_named() -> Int { 4 }
+
+fn main() {
+    let kept = zzwl_named()
+    assert(kept == 4)
+}
+"#
+}
+
+test "a discarding let carries a wildcard binder node and no name" {
+    let _p = typecheck_stem_program("tc_wildcard_let_one", single_discard_src())
+    assert_eq(probe_diag_names(), "")
+    let nd = let_binding_calling("zzwl_one")
+    assert_eq(node_name(nd), "")
+    let binder = node_elements(nd)
+    assert(binder != -1, "the discarding let carries no binder node")
+    assert_eq(node_kind(binder), NodeKind.WildcardPattern)
+    assert_eq(node_name(binder), "")
+}
+
+// Two discards in one scope. A binder that still took a name would define the same name
+// twice here, and the second would report a redefinition.
+test "two discarding lets in one scope both typecheck" {
+    let _p = typecheck_stem_program("tc_wildcard_let_two", two_discards_src())
+    assert_eq(probe_diag_names(), "")
+    let first = let_binding_calling("zzwl_first")
+    let second = let_binding_calling("zzwl_second")
+    assert(first != second, "both discards resolved to one node")
+    assert_eq(node_kind(node_elements(first)), NodeKind.WildcardPattern)
+    assert_eq(node_kind(node_elements(second)), NodeKind.WildcardPattern)
+}
+
+// The type annotation is read after the binder, so a row pins that the annotated form
+// reaches the same binder node and is still checked against the initializer.
+test "a discarding let with a type annotation carries the same binder node" {
+    let _p = typecheck_stem_program("tc_wildcard_let_ann", annotated_discard_src())
+    assert_eq(probe_diag_names(), "")
+    let nd = let_binding_calling("zzwl_annotated")
+    assert_eq(node_name(nd), "")
+    assert_eq(node_kind(node_elements(nd)), NodeKind.WildcardPattern)
+}
+
+test "a discard does not retype the binder that came before it" {
+    let _p = typecheck_stem_program("tc_wildcard_let_between", discard_between_uses_src())
+    assert_eq(probe_diag_names(), "")
+}
+
+// The control: an ordinary binder keeps its name in the name slot and mints no pattern
+// node, so the discard's structure does not leak into every other let.
+test "a named let keeps its name and carries no binder node" {
+    let _p = typecheck_stem_program("tc_wildcard_let_named", named_binder_src())
+    assert_eq(probe_diag_names(), "")
+    let nd = let_binding_calling("zzwl_named")
+    assert_eq(node_name(nd), "kept")
+    assert_eq(node_elements(nd), -1)
+}
