@@ -4,12 +4,14 @@
 # edit under the doc-only paths does not, a stamp never covers a tree edited
 # mid-run, a rewrite of an output file by another corpus run busts it, and so
 # does a child cap knob. A sweep with a failing row never earns a stamp, so
-# the next ci runs it again and does not read the old failure.
+# the next ci runs it again and does not read the old failure, while a sweep
+# whose only failures are test.failing rows still earns one.
 # Runs an unmodified copy of the script in a throwaway git repo, so it takes
 # seconds and never touches this checkout's build/.
 set -u
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/ci_corpus_stamp.sh"
+REAL_CHECK="$PWD/scripts/corpus_check.sh"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -197,6 +199,27 @@ sweep '{"total":2,' "$PASSED"
 expect fail "malformed corpus.json -> no stamp"
 fresh
 expect pass "passing sweep after a failed one -> stamp"
+
+# 12: the real corpus_check.sh, so a change to its verdict on test.failing rows
+# cannot leave ci rerunning the corpus every time with nothing failing.
+cp scripts/corpus_check.sh "$WORK/corpus_check.stand_in"
+cp "$REAL_CHECK" scripts/corpus_check.sh
+mkdir -p tests
+echo a > tests/test_a.bl
+echo a > tests/test_b.bl
+echo 1 > scripts/corpus_compiler_archive_floor.txt
+KNOWN='{"total":2,"passed":2,"files":[
+ {"file":"tests/test_a.bl","status":"pass","known_failures":3,"compiler_archive":true},
+ {"file":"tests/test_b.bl","status":"pass","known_failures":0,"compiler_archive":false}]}'
+sweep "$KNOWN" "$PASSED"
+expect pass "real corpus check, only known failures -> stamp"
+FAILED='{"total":2,"passed":1,"files":[
+ {"file":"tests/test_a.bl","status":"pass","known_failures":3,"compiler_archive":true},
+ {"file":"tests/test_b.bl","status":"run_fail","known_failures":0,"compiler_archive":false}]}'
+sweep "$FAILED" "$PASSED"
+expect fail "real corpus check, a failing file -> no stamp"
+cp "$WORK/corpus_check.stand_in" scripts/corpus_check.sh
+rm -r tests scripts/corpus_compiler_archive_floor.txt
 
 # override outputs
 fresh
