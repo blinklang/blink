@@ -1,0 +1,1227 @@
+// How the checker treats imports and visibility. The sections share one file so that the corpus
+// builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import lexer.{Lex}
+import parser.{Parse}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import std.toml.{TOML_STRING}
+import typecheck_probe_helpers.{
+    error_messages, typecheck_source, compile_only, assert_no_errors, problems_reported,
+}
+import std.io
+import std.fs
+
+// A `pub import` re-export forwards only the pub items of its source module, and a renaming
+// selective import does not change which declaration a name reaches. The qualified
+// privacy check asked only whether the facade module itself kept the name private, and a
+// facade declares nothing, so `facade.private_fn()` passed while name resolution followed the
+// re-export to the private declaration.
+
+fn probe_facade_path(path: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program(path, 1))
+    }
+}
+
+
+fn has_error_naming(name: Str, subject: Str) -> Bool {
+    for e in error_messages() {
+        if e.starts_with("{name}: ") && e.contains(subject) { return true }
+    }
+    false
+}
+
+fn expect_facade_private(path: Str) ! FS, IO, Env.Exit, Env.Read {
+    probe_facade_path(path)
+    if !has_error_naming("PrivateItemAccess", "zzfp_secret") {
+        io.println("FAIL: no PrivateItemAccess for 'zzfp_secret' in {path}; got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(has_error_naming("PrivateItemAccess", "zzfp_secret"))
+}
+
+test "a private function called through a facade's qualifier is E1003" {
+    expect_facade_private("tests/zzfp_facade_private/src/main_facade_private.bl")
+}
+
+test "a private function called through a facade over a facade is E1003" {
+    expect_facade_private("tests/zzfp_facade_private/src/main_two_hop_private.bl")
+}
+
+test "a bare private function with only the facade imported is E1003, not a facade suggestion" {
+    expect_facade_private("tests/zzfp_facade_private/src/main_facade_bare_private.bl")
+    for e in error_messages() { assert(!e.contains("zzfp_facade.zzfp_secret")) }
+}
+
+test "a private type named through a facade's qualifier is E1003" {
+    probe_facade_path("tests/zzfp_facade_private/src/main_facade_private_type.bl")
+    if !has_error_naming("PrivateItemAccess", "ZzfpHidden") {
+        io.println("FAIL: no PrivateItemAccess for 'ZzfpHidden'; got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(has_error_naming("PrivateItemAccess", "ZzfpHidden"))
+}
+
+test "a private function renamed by a selective import is E1003 at each use" {
+    probe_facade_path("tests/zzfp_facade_private/src/main_alias_private.bl")
+    let mut hits = 0
+    for e in error_messages() {
+        if e.starts_with("PrivateItemAccess: ") && e.contains("zzfp_secret") { hits = hits + 1 }
+    }
+    if hits != 2 {
+        io.println("FAIL: expected 2 PrivateItemAccess for 'zzfp_secret', got {hits}:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(hits == 2)
+}
+
+test "a pub function renamed by a selective import still resolves" {
+    probe_facade_path("tests/zzfp_facade_private/src/main_alias_pub.bl")
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: a renamed pub item reported:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+test "a pub function called through a facade still resolves" {
+    probe_facade_path("tests/zzfp_facade_private/src/main_facade_pub.bl")
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: a pub item through a facade reported:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+// Privacy belongs to one declaration in one module. A pub item of the same name in another
+// module must not make a private one reachable, in any use form, and a private item must not
+// make its pub namesake unreachable. For a built-in op's default body the first direction is a
+// sandbox escape: a user module with a pub `read_all` or `fs_do_write` must not open std's.
+
+let PUB_NAMESAKE_DIR: Str = "tests/zzpn_pub_namesake/src"
+
+fn probe_namesake_file(file: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{PUB_NAMESAKE_DIR}/{file}", 1))
+    }
+}
+
+
+
+fn expect_namesake_private(file: Str, subject: Str) ! FS, IO, Env.Exit, Env.Read {
+    probe_namesake_file(file)
+    if !has_error_naming("PrivateItemAccess", subject) {
+        io.println("FAIL: no PrivateItemAccess for '{subject}' in {file}; got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(has_error_naming("PrivateItemAccess", subject))
+}
+
+fn expect_error(file: Str, name: Str, subject: Str) ! FS, IO, Env.Exit, Env.Read {
+    probe_namesake_file(file)
+    if !has_error_naming(name, subject) {
+        io.println("FAIL: no {name} for '{subject}' in {file}; got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(has_error_naming(name, subject))
+}
+
+fn expect_clean(file: Str) ! FS, IO, Env.Exit, Env.Read {
+    probe_namesake_file(file)
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: {file} reported:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+test "a qualified call of a private function with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_qual_call.bl", "zzpn_f")
+}
+
+test "a qualified private function taken as a value with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_qual_value.bl", "zzpn_f")
+}
+
+test "a qualified private let with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_qual_let.bl", "ZZPN_K")
+}
+
+test "a qualified private type with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_qual_type.bl", "ZzpnT")
+}
+
+test "a selected private function with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_sel_call.bl", "zzpn_f")
+}
+
+test "a selected private function taken as a value with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_sel_value.bl", "zzpn_f")
+}
+
+test "a selected private let with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_sel_let.bl", "ZZPN_K")
+}
+
+test "a selected private type with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_sel_type.bl", "ZzpnT")
+}
+
+test "a selected private trait with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_sel_trait.bl", "ZzpnTr")
+}
+
+test "a renamed private function with a pub namesake elsewhere is E1003" {
+    expect_namesake_private("main_hide_alias.bl", "zzpn_f")
+}
+
+test "a user pub read_all does not open the qualified io_derived.read_all default body" {
+    expect_namesake_private("main_hide_std_qual.bl", "`read_all` is the default body of `io.read_all`")
+}
+
+test "a user pub fs_do_write does not open the selected fs_ops default body" {
+    expect_namesake_private("main_hide_std_sel.bl", "`fs_do_write` is the default body of `fs.write`")
+}
+
+// A bare name that no import selects resolves to no declaration, so the check asks every
+// declaration of the spelling: with only private ones, the use is E1003.
+test "a bare unselected name that only a private item declares is E1003" {
+    expect_namesake_private("main_bare_unselected_only.bl", "zzpn_only")
+}
+
+// The same bare use where a pub namesake exists: the file did not select the pub one, so the
+// error is ImportNotSelected naming it, and the private one is never offered.
+test "a bare unselected name with a private and a pub declaration points at the pub one" {
+    probe_namesake_file("main_bare_unselected_namesake.bl")
+    if !has_error_naming("ImportNotSelected", "zzpn_open.zzpn_f") {
+        io.println("FAIL: no ImportNotSelected naming zzpn_open.zzpn_f; got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(has_error_naming("ImportNotSelected", "zzpn_open.zzpn_f"))
+    for e in error_messages() { assert(!e.contains("zzpn_hidden.zzpn_f")) }
+}
+
+test "a qualified call of a pub function with a private namesake elsewhere resolves" {
+    expect_clean("main_open_qual_call.bl")
+}
+
+test "a qualified pub let with a private namesake elsewhere resolves" {
+    expect_clean("main_open_qual_let.bl")
+}
+
+test "a qualified pub type with a private namesake elsewhere resolves" {
+    expect_clean("main_open_qual_type.bl")
+}
+
+test "a selected pub function with a private namesake elsewhere resolves" {
+    expect_clean("main_open_sel_call.bl")
+}
+
+test "a selected pub function taken as a value with a private namesake elsewhere resolves" {
+    expect_clean("main_open_sel_value.bl")
+}
+
+test "a selected pub let with a private namesake elsewhere resolves" {
+    expect_clean("main_open_sel_let.bl")
+}
+
+test "a selected pub type with a private namesake elsewhere resolves" {
+    expect_clean("main_open_sel_type.bl")
+}
+
+test "a selected pub trait with a private namesake elsewhere resolves" {
+    expect_clean("main_open_sel_trait.bl")
+}
+
+test "a renamed pub function with a private namesake elsewhere resolves" {
+    expect_clean("main_open_alias.bl")
+}
+
+test "a selected user read_all and fs_do_write are not the std default bodies" {
+    expect_clean("main_open_std_namesake.bl")
+}
+
+// A variant is as private as its enum, whatever module the use is in.
+test "a bare payload-less variant of a private enum is E1003" {
+    expect_namesake_private("main_hide_var_bare_value.bl", "ZzpnNoKey")
+}
+
+test "a bare variant call of a private enum is E1003" {
+    expect_namesake_private("main_hide_var_bare_call.bl", "ZzpnKey")
+}
+
+test "a selected variant of a private enum is E1003" {
+    expect_namesake_private("main_hide_var_sel.bl", "ZzpnKey")
+}
+
+test "the bare variants of a pub enum resolve" {
+    expect_clean("main_open_var_bare.bl")
+}
+
+test "a module-qualified variant call of a private enum is E1003" {
+    expect_namesake_private("main_hide_var_qual_call.bl", "ZzpnKey")
+}
+
+test "a module-qualified payload-less variant of a private enum is E1003" {
+    expect_namesake_private("main_hide_var_qual_value.bl", "ZzpnNoKey")
+}
+
+test "a selected private enum written as Enum.Variant is E1003" {
+    expect_namesake_private("main_hide_var_enum_qual.bl", "private type `ZzpnSecret`")
+}
+
+test "a selected pub enum written as Enum.Variant resolves" {
+    expect_clean("main_open_var_enum_qual.bl")
+}
+
+// One spelling in the type and the value namespace of one module: each keeps its own
+// visibility.
+test "a qualified pub type beside a private variant of its spelling resolves" {
+    expect_clean("main_open_space_type_qual.bl")
+}
+
+test "a selected pub type beside a private variant of its spelling resolves" {
+    expect_clean("main_open_space_type_sel.bl")
+}
+
+test "a qualified pub type beside a private value of its spelling resolves" {
+    expect_clean("main_open_space_type_beside_value.bl")
+}
+
+test "a qualified pub value beside a private type of its spelling resolves" {
+    expect_clean("main_open_space_value_beside_type.bl")
+}
+
+test "a bare pub variant beside a private type of its spelling resolves" {
+    expect_clean("main_open_space_variant_beside_type.bl")
+}
+
+test "a qualified private type beside a pub value of its spelling is E1003" {
+    expect_namesake_private("main_hide_space_type_beside_value.bl", "ZzpnPt")
+}
+
+test "a qualified private value beside a pub type of its spelling is E1003" {
+    expect_namesake_private("main_hide_space_value_beside_type.bl", "ZzpnTv")
+}
+
+test "a qualified private type beside a pub variant of its spelling is E1003" {
+    expect_namesake_private("main_hide_space_type_beside_variant.bl", "ZzpnNeg")
+}
+
+// An expression `m.X` names the type X where m declares no value X, so the private type is what
+// it reaches, and the E1003 text names a type, not the pub variant of that spelling.
+test "a qualified private type in an expression beside a pub variant of its spelling is E1003" {
+    expect_namesake_private("main_hide_space_type_expr.bl", "private type `ZzpnNeg`")
+}
+
+test "a struct literal of a qualified private type beside a pub value of its spelling is E1003" {
+    expect_namesake_private("main_hide_space_type_lit.bl", "private type `ZzpnPt`")
+}
+
+test "a struct literal of a qualified pub type beside a private value of its spelling is clean" {
+    expect_clean("main_open_space_type_lit.bl")
+}
+
+// A renamed import binds the spelling, so neither a private declaration of it in one imported
+// module nor a pub one in another makes the use unselected, in either import order.
+test "a renamed import beside a private and a pub namesake resolves" {
+    expect_clean("main_open_rename_beside_private.bl")
+}
+
+test "a renamed import beside a pub and a private namesake resolves" {
+    expect_clean("main_open_rename_beside_private_swapped.bl")
+}
+
+// A dotted head reads the declaration this file binds. A private let of the spelling in a module
+// the file does not import is not a reading of the head, so it cannot hide the pub enum.
+test "a selected pub enum heading a dotted path beside a private let elsewhere resolves" {
+    expect_clean("main_open_head_type_beside_value.bl")
+}
+
+test "a selected pub enum heading a variant call beside a private let elsewhere resolves" {
+    expect_clean("main_open_head_call_beside_value.bl")
+}
+
+// A type position asks the type namespace of the module, so a function there is no answer,
+// whether it is private or pub.
+test "a qualified type that names only a private function is UnknownType" {
+    expect_error("main_unknown_qual_type_private_fn.bl", "UnknownType", "zzpn_only")
+}
+
+test "a qualified type that names only a pub function is UnknownType" {
+    expect_error("main_unknown_qual_type_pub_fn.bl", "UnknownType", "zzpn_f")
+}
+
+// Through a facade the call still means the function, so the E1003 text names a function.
+test "a call through a facade of a private function beside a pub type names a function" {
+    expect_namesake_private("main_hide_facade_fn_beside_type.bl", "private function `ZzpnFv`")
+}
+
+// A whole import binds only its qualifier (sections/07), so a bare call of a name that a
+// selective import brings means the selected item, even where the wholly imported module
+// declares a generic function of the same name.
+
+let WHOLE_IMPORT_DIR: Str = "tests/zzwi_whole_import/src"
+
+fn whole_import_errors_of(file: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{WHOLE_IMPORT_DIR}/{file}", 1))
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+        }
+        out
+    }
+}
+
+test "a selected shuffle wins over the shuffle of a whole import of std.random" {
+    assert_eq(whole_import_errors_of("main_selected_shuffle.bl"), [])
+}
+
+test "a selected map_merge wins over the map_merge of a whole import of std.map" {
+    assert_eq(whole_import_errors_of("main_selected_map_merge.bl"), [])
+}
+
+// A bare name that a whole import's module declares but the file does not select is
+// ImportNotSelected, and its help names qualified access through that import
+// (sections/07_trust_modules_metadata.md). Two modules declare `shuffle` here: the file
+// imports zzns_b_cards, and zzns_a_cards is reached only through another file's import, so
+// the help names zzns_b_cards whatever the order of the loads. A module the file imports that
+// keeps its `shuffle` private (zzns_p_cards) offers no qualified form, so it never takes the
+// help from the pub one. A facade the file imports that re-exports `shuffle` (zzns_f_facade)
+// is a module the file imports too.
+
+let NAMESAKE_DIR: Str = "tests/zzns_namesake/src"
+
+fn not_selected_help(file: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{NAMESAKE_DIR}/{file}", 1))
+        let mut out = ""
+        for d in diag_entries {
+            if d.name == "ImportNotSelected" { out = "{d.line}:{d.col} {d.message}" }
+        }
+        out
+    }
+}
+
+test "the help names the module the file imports when a helper load is the last declaration" {
+    let got = not_selected_help("main_helper_call.bl")
+    assert(got.starts_with("5:13 "))
+    assert(got.contains("zzns_b_cards.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+test "the help names the module the file imports when another import loads the other one last" {
+    let got = not_selected_help("main_import_order.bl")
+    assert(got.starts_with("5:13 "))
+    assert(got.contains("zzns_b_cards.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+test "a private namesake in a whole import imported first does not take the help" {
+    let got = not_selected_help("main_private_first.bl")
+    assert(got.starts_with("6:13 "))
+    assert(got.contains("zzns_b_cards.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+test "a private namesake in a whole import imported last does not take the help" {
+    let got = not_selected_help("main_private_last.bl")
+    assert(got.starts_with("6:13 "))
+    assert(got.contains("zzns_b_cards.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+test "a facade the file imports with a selective import takes the help" {
+    let got = not_selected_help("main_facade_selective.bl")
+    assert(got.starts_with("5:13 "))
+    assert(got.contains("zzns_f_facade.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+test "a facade the file imports with a whole import takes the help" {
+    let got = not_selected_help("main_facade_whole.bl")
+    assert(got.starts_with("5:13 "))
+    assert(got.contains("zzns_f_facade.shuffle"))
+    assert(!got.contains("zzns_a_cards"))
+}
+
+// The help for a bare name the file does not select offers the qualified form through the
+// qualifier this file binds. After `import M as b` that is `b`, not the leaf of the module
+// path (sections/07, Import Aliases). A leaf the file binds to another module is not one.
+
+test "the help after a whole import with an alias names the alias" {
+    let got = not_selected_help("main_alias.bl")
+    assert(got.starts_with("4:13 "))
+    assert(got.contains("`b.shuffle`"))
+    assert(!got.contains("zzns_b_cards"))
+}
+
+test "the help after a selective import with an alias names the alias" {
+    let got = not_selected_help("main_alias_selective.bl")
+    assert(got.starts_with("4:13 "))
+    assert(got.contains("`b.shuffle`"))
+    assert(!got.contains("zzns_b_cards"))
+}
+
+test "the help never names a leaf the file binds to another module" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{NAMESAKE_DIR}/main_alias_takes_a_leaf.bl", 1))
+        for d in diag_entries {
+            assert(!d.message.contains("zzns_a_cards.shuffle"))
+        }
+    }
+}
+
+// `@ffi` binds a C symbol to a module-level function only (sections/07_trust_modules_metadata.md
+// §9.1 *`@ffi` Binds a Module-Level Function*). On a function in an `impl` or `trait` block, with
+// or without a receiver and with or without a body, it is error[UnexpectedAnnotation] at the
+// `@ffi`, in `blink check`, with the help to declare a module-level `@ffi fn` and call it from the
+// method. Before, an impl method passed the check and the build passed the receiver struct to
+// the C symbol, or gave a generic impl's method an empty C body. A module-level `@ffi fn` that a
+// method wraps checks clean.
+
+// Each error as "name at line:col: message | help: help".
+fn ffi_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_ffi_binds_a_module_level_fn_only_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} at {d.line}:{d.col}: {d.message} | help: {d.help}")
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+fn refusal_at(at: Str) -> Str {
+    "UnexpectedAnnotation at {at}: `@ffi` does not apply to a method | help: declare a module-level `@ffi fn` and call it from the method"
+}
+
+// The program has exactly one error, the refusal at `at`.
+fn refused_at(src: Str, at: Str) ! FS, Env.Exit, Env.Read, IO {
+    let errs = ffi_errors_of(src)
+    assert_eq(errs.len(), 1)
+    assert_eq(errs.get(0).unwrap(), refusal_at(at))
+}
+
+let TR = "trait FbTr \{ fn m(self) -> Int }\ntype FbFoo \{ a: Int }\n"
+
+test "@ffi on an impl method with a receiver and no body is refused at the @ffi" {
+    refused_at("{TR}impl FbTr for FbFoo \{\n    @ffi(\"c\", \"labs\")\n    @trusted(audit: \"LIBC-LABS\")\n    fn m(self) -> Int ! ()\n}\nfn main() \{ io.println(\"\{FbFoo \{ a: 1 }.m()}\") }\n", "4:5")
+}
+
+test "@ffi on an impl method with an empty body is refused at the @ffi" {
+    refused_at("{TR}impl FbTr for FbFoo \{\n    @ffi(\"labs\")\n    @trusted(audit: \"LIBC-LABS\")\n    fn m(self) -> Int ! () \{}\n}\nfn main() \{ io.println(\"\{FbFoo \{ a: 1 }.m()}\") }\n", "4:5")
+}
+
+test "@ffi on an impl fn with no receiver is refused at the @ffi" {
+    refused_at("trait FbAbs \{ fn abs(x: Int) -> Int }\ntype FbFoo \{ a: Int }\nimpl FbAbs for FbFoo \{\n    @trusted(audit: \"LIBC-LABS\")\n    @ffi(\"c\", \"labs\")\n    fn abs(x: Int) -> Int ! ()\n}\nfn main() \{ io.println(\"\{FbFoo.abs(-3)}\") }\n", "5:5")
+}
+
+test "@ffi on a method of a generic impl is refused at the @ffi" {
+    refused_at("type FbBox[T] \{ v: T }\ntrait FbPid \{ fn pid(self) -> I32 }\nimpl[T] FbPid for FbBox[T] \{\n    @ffi(\"__libc_current_sigrtmin\")\n    @trusted(audit: \"LIBC-SIGRT\")\n    fn pid(self) -> I32 ! ()\n}\nfn main() \{ io.println(\"\{FbBox \{ v: 1 }.pid()}\") }\n", "4:5")
+}
+
+test "@ffi on a trait method declaration is refused at the @ffi" {
+    refused_at("trait FbAbs \{\n    @ffi(\"c\", \"labs\")\n    fn abs(x: Int) -> Int ! ()\n}\nfn main() \{ }\n", "2:5")
+}
+
+test "@ffi on a trait method with a default body is refused at the @ffi" {
+    refused_at("trait FbAbs \{\n    @ffi(\"c\", \"labs\")\n    fn abs(self) -> Int ! () \{}\n}\nfn main() \{ }\n", "2:5")
+}
+
+test "a method that wraps a module-level @ffi fn checks clean" {
+    let errs = ffi_errors_of("{TR}@ffi(\"c\", \"labs\")\n@trusted(audit: \"LIBC-LABS\")\nfn fb_labs(x: Int) -> Int ! ()\nimpl FbTr for FbFoo \{\n    fn m(self) -> Int \{ fb_labs(self.a) }\n}\nfn main() \{ io.println(\"\{FbFoo \{ a: -1 }.m()}\") }\n")
+    assert_eq(errs.len(), 0)
+}
+
+// A private declaration in a loaded module is visible only inside that module. It must not
+// take part in resolving another module's bare name, and no diagnostic may suggest reaching
+// it through a qualifier, because that access is not legal either. Three stdlib modules
+// each hold a private `CH_0` let and a private `is_digit` fn, so importing them stands in
+// for any loaded module with a private name that the reader also declares.
+
+fn messages_named(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.name == name { out.push(d.message) }
+    }
+    out
+}
+
+
+
+fn assert_one_message_containing(label: Str, name: Str, want: Str) ! IO.Print {
+    let msgs = messages_named(name)
+    let mut hits = 0
+    for m in msgs {
+        if m.contains(want) { hits = hits + 1 }
+    }
+    if hits != 1 {
+        io.println("FAIL: {label}: want one {name} containing '{want}', got:")
+        for m in msgs { io.println("  {m}") }
+    }
+    assert(hits == 1)
+}
+
+fn assert_no_message_containing(label: Str, want: Str) ! IO.Print {
+    for d in diag_entries {
+        if d.message.contains(want) {
+            io.println("FAIL: {label}: a diagnostic offers '{want}': {d.name}: {d.message}")
+            assert(false)
+        }
+    }
+}
+
+fn src_own_let() -> Str {
+    #"import std.json
+
+let CH_0 = 1
+
+fn main() {
+    let read = CH_0 + 0
+    let _keep = [read]
+}
+"#
+}
+
+fn src_own_fn() -> Str {
+    #"import std.json
+import std.toml
+
+fn is_digit(c: Str) -> Bool { c == "1" }
+
+fn main() {
+    let yes = is_digit("1")
+    let _keep = [yes]
+}
+"#
+}
+
+fn src_foreign_private_fn() -> Str {
+    #"import std.json
+
+fn main() {
+    let yes = is_digit(49)
+    let _keep = [yes]
+}
+"#
+}
+
+fn src_foreign_pub_fn_unselected() -> Str {
+    #"import std.json
+
+fn main() {
+    let v = parse("1")
+    let _keep = [v]
+}
+"#
+}
+
+test "the reader's own top-level let wins over a private let of the same name in an imported module" {
+    compile_only("tc_own_let_vs_foreign_private", src_own_let())
+    assert_no_errors("own let CH_0")
+}
+
+test "the reader's own fn wins over private fns of the same name in imported modules" {
+    compile_only("tc_own_fn_vs_foreign_private", src_own_fn())
+    assert_no_errors("own fn is_digit")
+}
+
+test "a bare call to another module's private fn is a private-access error, never a qualified suggestion" {
+    compile_only("tc_foreign_private_fn_bare", src_foreign_private_fn())
+    assert_one_message_containing("private is_digit", "PrivateItemAccess", "cannot access private function `is_digit`")
+    assert_no_message_containing("private is_digit", "json.is_digit")
+    assert(messages_named("ImportNotSelected").len() == 0)
+}
+
+test "a pub fn the import did not select still needs the import list or a qualifier" {
+    compile_only("tc_foreign_pub_fn_unselected", src_foreign_pub_fn_unselected())
+    assert_one_message_containing("unselected parse", "ImportNotSelected", "qualified access `json.parse`")
+}
+
+// A selective import says which of a module's exported names this file means by their bare
+// spelling. It says nothing about a local binding that happens to be spelled the same: a
+// parameter or a `let` holds a value, and no import list can put it out of scope. Resolving
+// the module member first rejected every read of such a local while still accepting its
+// declaration, so the diagnostic contradicted the program it was reading.
+//
+// What the module exports the name AS does not change the rule. An exported function and an
+// exported module-level value are both declarations the import list did not select, and
+// neither can reach a local spelled the same way.
+
+let PKG = "build/tc_shadow_unselected_pkg"
+
+fn compile_probe(probe_src: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let _mk = process.run("mkdir", ["-p", "{PKG}/src"]).unwrap()
+        fs.write("{PKG}/blink.toml", "[package]\nname = \"tcshadowunsel\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{PKG}/src/tok.bl", "pub fn at(i: Int) -> Int \{ i \}\npub fn other() -> Int \{ 1 \}\npub let mut pos: Int = 0\npub fn bump() \{ pos = pos + 1 \}\n").unwrap()
+        fs.write("{PKG}/src/probe.bl", probe_src).unwrap()
+        diag_reset()
+        let program = compile_to_program("{PKG}/src/probe.bl", 1)
+        check_types(program)
+    }
+}
+
+fn cleanup() ! Process.Spawn {
+    let _rm = process.run("rm", ["-rf", PKG]).unwrap()
+}
+
+fn count_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == name { n = n + 1 }
+    }
+    n
+}
+
+
+fn assert_no_error_messages(label: Str) ! IO.Print {
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: {label}: unexpected diagnostics:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+test "a parameter spelled like an unselected module member is in scope" {
+    compile_probe("import tok.\{other}\n\nfn use_at(at: Int) -> Int \{ at + other() \}\n\nfn main() \{ let _n = use_at(1) \}\n")
+    assert_no_error_messages("parameter")
+    cleanup()
+}
+
+test "a let spelled like an unselected module member is in scope" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ let at = 3 at + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    assert_no_error_messages("let")
+    cleanup()
+}
+
+test "a let mut spelled like an unselected module member is in scope" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ let mut at = 3 at = at + 1 at + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    assert_no_error_messages("let mut")
+    cleanup()
+}
+
+// The rule is about a local binding, not about the name. With no binding the import list is
+// still the only thing that answers for `at`, and it does not list it.
+test "the same name with no local binding is still not selected" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ at(3) + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    let n = count_named("ImportNotSelected")
+    if n != 1 {
+        io.println("FAIL: unbound: ImportNotSelected raised {n} time(s), want 1")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(n == 1)
+    cleanup()
+}
+
+test "the qualified spelling resolves whether or not a local shadows it" {
+    compile_probe("import tok.\{other}\n\nfn use_at(at: Int) -> Int \{ tok.at(at) + other() \}\n\nfn main() \{ let _n = use_at(1) \}\n")
+    assert_no_error_messages("qualified")
+    cleanup()
+}
+
+// The same rule for a name the module exports as a VALUE rather than as a function. An
+// exported `pub let mut` is reached through a different lookup than an exported `pub fn`, so
+// it needs its own rows.
+test "a let spelled like an unselected module-level value is in scope" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ let pos = 3 pos + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    assert_no_error_messages("value let")
+    cleanup()
+}
+
+test "a let mut spelled like an unselected module-level value is in scope" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ let mut pos = 3 pos = pos + 1 pos + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    assert_no_error_messages("value let mut")
+    cleanup()
+}
+
+test "a parameter spelled like an unselected module-level value is in scope" {
+    compile_probe("import tok.\{other}\n\nfn use_pos(pos: Int) -> Int \{ pos + other() \}\n\nfn main() \{ let _n = use_pos(1) \}\n")
+    assert_no_error_messages("value parameter")
+    cleanup()
+}
+
+// String interpolation reads the name through its own path, and it is the spelling this was
+// first found through, so it is pinned rather than assumed to follow.
+test "a local spelled like an unselected module-level value is in scope inside an interpolation" {
+    compile_probe("import tok.\{other}\n\nfn shown() -> Str \{ let pos = 3 let _o = other() \"at \{pos}\" \}\n\nfn main() \{ let _s = shown() \}\n")
+    assert_no_error_messages("value interpolation")
+    cleanup()
+}
+
+// The control for the value case, matching the function case above: with no local binding the
+// import list is the only thing that answers for the name, and it does not list it.
+test "an unselected module-level value with no local binding is still not selected" {
+    compile_probe("import tok.\{other}\n\nfn run() -> Int \{ pos + other() \}\n\nfn main() \{ let _n = run() \}\n")
+    let n = count_named("ImportNotSelected")
+    if n != 1 {
+        io.println("FAIL: unbound value: ImportNotSelected raised {n} time(s), want 1")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(n == 1)
+    cleanup()
+}
+
+// A module-level `let` is typechecked at its own site, exactly as a `let` in a function body
+// is. Four properties, one row each: an annotation naming no known type is reported; an
+// initializer may call any function the module declares, in either order; a destructuring
+// binder registers every leaf with the leaf's own type; and a declared type that the
+// initializer contradicts is reported with the wording a function body already produces.
+//
+// Every row goes through a probe rather than declaring the shape in this file. The shapes
+// under test are module-scope declarations, so this file cannot hold them, and the pinned
+// reference compiler that builds this file accepts three of the four in silence. The probe is
+// checked by the compiler in this tree.
+
+fn assert_one_message_containing_or_dump(label: Str, name: Str, want: Str) ! IO.Print {
+    let msgs = messages_named(name)
+    let mut hits = 0
+    for m in msgs {
+        if m.contains(want) { hits = hits + 1 }
+    }
+    if hits != 1 {
+        io.println("FAIL: {label}: want one {name} containing '{want}', got:")
+        for d in diag_entries { io.println("  {d.name}: {d.message}") }
+    }
+    assert(hits == 1)
+}
+
+fn only_message(label: Str, name: Str) -> Str ! IO.Print {
+    let msgs = messages_named(name)
+    if msgs.len() != 1 {
+        io.println("FAIL: {label}: want exactly one {name}, got {msgs.len()}:")
+        for d in diag_entries { io.println("  {d.name}: {d.message}") }
+    }
+    assert(msgs.len() == 1)
+    msgs.get(0).unwrap()
+}
+
+test "a module-global annotation naming no known type is reported" {
+    let src = #"let g: Nope = [1, 2]
+
+fn main() {
+    let n = g.len()
+    let _ = n
+}
+"#
+    compile_only("mod_global_unknown_type", src)
+    assert_one_message_containing_or_dump("unknown global annotation", "UnknownType", "Nope")
+}
+
+test "a module-global initializer calls a fn the module declares, in either order" {
+    let src = #"let early: Int = mk()
+
+fn mk() -> Int { 7 }
+
+let late: Int = mk()
+
+fn main() {
+    let n = early + late
+    let _ = n
+}
+"#
+    compile_only("mod_global_calls_toplevel_fn", src)
+    assert_no_errors("global initializer calls a top-level fn")
+}
+
+test "a module-level destructuring let binds every leaf with the leaf's own type" {
+    let src = #"let (ga, gb): (Int, Str) = (1, "x")
+
+fn main() {
+    let n = ga + gb.len()
+    let _ = n
+}
+"#
+    compile_only("mod_global_tuple_destructure", src)
+    assert_no_errors("module-level tuple destructure")
+}
+
+test "a module-global whose initializer contradicts its annotation reports as a fn body does" {
+    let at_module = #"let g: Int = "x"
+
+fn main() {
+    let n = g
+    let _ = n
+}
+"#
+    compile_only("mod_global_type_mismatch", at_module)
+    let module_msg = only_message("module-scope mismatch", "TypeError")
+
+    let in_body = #"fn main() {
+    let g: Int = "x"
+    let n = g
+    let _ = n
+}
+"#
+    compile_only("fn_body_type_mismatch", in_body)
+    let body_msg = only_message("fn-body mismatch", "TypeError")
+
+    assert_eq(module_msg, body_msg)
+}
+
+// A name written in a file binds only through that file's own imports (sections/07 §10.1):
+// a bare name through a selection or the file's own module, a qualified name through a module
+// the file imports, whose `pub` item it names. A module another file imports is loaded into
+// the program, but its qualifier binds nothing in a file that does not import it.
+
+fn imports_module_probe(name: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        diag_reset()
+        check_types(compile_to_program("tests/zzin_imports/src/{name}.bl", 1))
+    }
+}
+
+
+test "selected and qualified names of an imported module check clean" {
+    imports_module_probe("main_clean")
+    let p = problems_reported()
+    assert(p == "", "expected the selected and qualified forms to resolve, got:\n{p}")
+}
+
+test "an impl header naming a trait the import list does not select is reported" {
+    imports_module_probe("main_impl_unselected")
+    let p = problems_reported()
+    assert(p.contains("ImportNotSelected") && p.contains("ZiOther"), "expected ImportNotSelected naming ZiOther, got:\n{p}")
+}
+
+test "a type qualifier naming no imported module is reported in every type position" {
+    for form in ["param", "return", "field", "bound"] {
+        imports_module_probe("main_{form}_unimported_qualifier")
+        let p = problems_reported()
+        assert(p.contains("nomod"), "expected the {form} form to report `nomod`, got:\n{p}")
+    }
+}
+
+test "a value qualifier naming no imported module is reported" {
+    imports_module_probe("main_value_unimported_qualifier")
+    let p = problems_reported()
+    let mut count = 0
+    for line in p.split("\n") {
+        if line.contains("nomod") { count = count + 1 }
+    }
+    assert(count == 3, "expected the call, the literal and the variant to each report `nomod`, got:\n{p}")
+}
+
+test "a qualifier another file imports binds nothing in this file" {
+    for form in ["type", "call", "literal"] {
+        imports_module_probe("main_{form}_through_another_files_import")
+        let p = problems_reported()
+        assert(p.contains("zzin_lib"), "expected the {form} form to report `zzin_lib`, got:\n{p}")
+    }
+}
+
+test "a qualified type naming a private type of that module is reported" {
+    imports_module_probe("main_qualified_private_type")
+    let p = problems_reported()
+    assert(p.contains("PrivateItemAccess") && p.contains("ZiPriv"), "expected a private-access error naming ZiPriv, got:\n{p}")
+}
+
+test "a qualified type naming a type its module does not declare is reported" {
+    imports_module_probe("main_qualifier_module_lacks_type")
+    let p = problems_reported()
+    assert(p.contains("UnknownType") && p.contains("zzin_helper.ZiPt"), "expected an unknown-type error naming zzin_helper.ZiPt, got:\n{p}")
+}
+
+// A prelude trait is in every module's scope (section 10.6), so importing the module that
+// declares it does not narrow it to a selection.
+test "a prelude trait stays in scope when its module is imported whole" {
+    imports_module_probe("main_prelude_trait_with_its_module_imported")
+    let p = problems_reported()
+    assert(p == "", "expected the prelude trait to resolve at the impl header and the bound, got:\n{p}")
+}
+
+// A module's private top-level binding is not a candidate for another file's bare name.
+// Items are module-private by default (§10.2), so a reader's own top-level `let` of the same
+// spelling binds, and the private name draws no unselected-import report: neither adding a
+// private name to an import list nor reaching it through a qualifier is legal, so neither is
+// a fix the reader could apply (§10.5). A pub name is unchanged — the import list governs it.
+//
+// The own-declaration rows go through a probe instead of declaring the name in this file.
+// This file is built by the pinned reference compiler, which still binds such a bare name to
+// the imported module's private binding; the probe is checked by the compiler in this tree.
+
+// src/ir.bl holds a private `let SPREAD_MISPLACED`, so importing it stands in for any loaded
+// module that uses a name behind its own wall. The compiler import rides along because the
+// lexer and parser read trace globals that compiler.bl owns.
+fn src_own_let_in_fn() -> Str {
+    #"import ir.{ir_reset}
+import compiler.{compile_to_program}
+
+let SPREAD_MISPLACED = "mine"
+
+fn main() {
+    let read = SPREAD_MISPLACED
+    let _keep = [read]
+}
+"#
+}
+
+fn src_own_let_in_test_block() -> Str {
+    #"import ir.{ir_reset}
+import compiler.{compile_to_program}
+
+let SPREAD_MISPLACED = "mine"
+
+test "reads its own binding" {
+    ir_reset()
+    assert_eq(SPREAD_MISPLACED, "mine")
+}
+"#
+}
+
+fn src_foreign_private_let() -> Str {
+    #"import ir.{ir_reset}
+import compiler.{compile_to_program}
+
+fn main() {
+    let read = SPREAD_MISPLACED
+    let _keep = [read]
+}
+"#
+}
+
+fn src_own_let_vs_unselected_pub_let() -> Str {
+    #"import std.toml
+
+let TOML_STRING = 7
+
+fn main() {
+    let read = TOML_STRING + 0
+    let _keep = [read]
+}
+"#
+}
+
+fn src_pub_let_unselected() -> Str {
+    #"import std.toml
+
+fn main() {
+    let read = TOML_STRING
+    let _keep = [read]
+}
+"#
+}
+
+fn src_pub_let_selected() -> Str {
+    #"import std.toml.{TOML_STRING}
+
+fn main() {
+    let read = TOML_STRING
+    let _keep = [read]
+}
+"#
+}
+
+test "a file's own top-level let wins over a private let of the same name in an imported module" {
+    compile_only("own_let_vs_foreign_private_let", src_own_let_in_fn())
+    assert_no_errors("own let SPREAD_MISPLACED")
+}
+
+test "the reader's own top-level let also wins when a test block is what reads it" {
+    compile_only("own_let_read_from_test_block", src_own_let_in_test_block())
+    assert_no_errors("own let read from a test block")
+}
+
+test "another module's private let is a private-access error, never an unselected import" {
+    compile_only("foreign_private_let_bare", src_foreign_private_let())
+    assert_one_message_containing("private SPREAD_MISPLACED", "PrivateItemAccess", "SPREAD_MISPLACED")
+    assert(messages_named("ImportNotSelected").len() == 0)
+    assert_no_message_containing("private SPREAD_MISPLACED", "ir.SPREAD_MISPLACED")
+}
+
+test "a file's own top-level let wins over an unselected pub let of the same name" {
+    compile_only("own_let_vs_unselected_pub_let", src_own_let_vs_unselected_pub_let())
+    assert_no_errors("own let TOML_STRING")
+}
+
+test "a pub let the import did not select still needs the import list or a qualifier" {
+    compile_only("pub_let_unselected", src_pub_let_unselected())
+    assert_one_message_containing("unselected TOML_STRING", "ImportNotSelected", "qualified access `toml.TOML_STRING`")
+}
+
+test "a selected pub let resolves and carries the value its own module gave it" {
+    compile_only("pub_let_selected", src_pub_let_selected())
+    assert_no_errors("selected TOML_STRING")
+    assert_eq(TOML_STRING, 0)
+}
+
+// A module-global whose type never settles must be refused here, because the only global
+// seam in the backend asks layout for a spelling and an unsettled tid has none. That refusal
+// is an internal error naming no global, so it blames the compiler for what is a program
+// error. Typecheck therefore has to close every route to it.
+//
+// The rows walk the two ways a global type fails to settle: nothing determines it, and the
+// annotation names something that does not exist, including inside a container where the
+// outer kind is perfectly good. Two settled shapes keep the file from passing vacuously.
+
+fn assert_reports(label: Str, name: Str) ! IO.Print {
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == name { hits = hits + 1 }
+    }
+    if hits == 0 {
+        io.println("FAIL: {label}: want a {name}, got:")
+        for e in error_messages() { io.println("  {e}") }
+    }
+    assert(hits > 0)
+}
+
+
+fn global_src(decl: Str) -> Str {
+    "{decl}\nfn main() \{ assert(true) }\n"
+}
+
+test "a module-global nothing determines the type of is refused" {
+    compile_only("global_settle_emptylist", global_src("let g = []"))
+    assert_reports("empty list", "CannotInferType")
+
+    compile_only("global_settle_none", global_src("let g = None"))
+    assert_reports("bare None", "CannotInferType")
+
+    compile_only("global_settle_emptymap", global_src("let g = Map()"))
+    assert_reports("empty map", "CannotInferType")
+
+    compile_only("global_settle_generic", global_src("fn zz_ident[T](x: T) -> T \{ x }\nlet g = zz_ident(None)"))
+    assert_reports("unbindable generic call", "CannotInferType")
+}
+
+test "a module-global annotation naming no known type is refused at every depth" {
+    compile_only("global_settle_bare", global_src("let g: Nope = 1"))
+    assert_reports("bare annotation", "UnknownType")
+
+    compile_only("global_settle_list", global_src("let g: List[Nope] = []"))
+    assert_reports("inside a list", "UnknownType")
+
+    compile_only("global_settle_map", global_src("let g: Map[Str, Nope] = Map()"))
+    assert_reports("inside a map", "UnknownType")
+
+    compile_only("global_settle_option", global_src("let g: Option[Nope] = None"))
+    assert_reports("inside an option", "UnknownType")
+
+    compile_only("global_settle_tuple", global_src("let g: (Int, Nope) = (1, 2)"))
+    assert_reports("inside a tuple", "UnknownType")
+}
+
+// A type parameter is a name a function signature binds. Module scope binds none, so an
+// annotation spelling one names nothing, and the global is refused like any other.
+test "a module-global annotated with a type parameter name is refused" {
+    compile_only("global_settle_tparam", global_src("let g: T = 1"))
+    assert_reports("type parameter at module scope", "UnknownType")
+}
+
+test "a module-global whose annotation names real types is accepted" {
+    compile_only("global_settle_ok_list", global_src("let g: List[Int] = []"))
+    assert_no_errors("annotated list")
+
+    compile_only("global_settle_ok_option", global_src("let g: Option[Int] = None"))
+    assert_no_errors("annotated option")
+}
+
+// A trait is the declaration a name resolves to, not its spelling (sections/03_types.md §3.4,
+// sections/07 §10.6 *Shadowing a Prelude Trait*). A written trait name resolves through the
+// file's own scope: its module's traits, then its imports, then the compiler-known trait. So a
+// trait named like a prelude trait changes `Eq` only where it is declared or selected, and two
+// modules may each declare a trait `Tr` with its own contract.
+
+fn traits_module_probe(name: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        diag_reset()
+        check_types(compile_to_program("tests/zzti_traits/src/{name}.bl", 1))
+    }
+}
+
+
+fn warnings_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "warning" && d.name == name { n = n + 1 }
+    }
+    n
+}
+
+fn assert_clean(name: Str) ! FS, Env.Exit, Env.Read, IO {
+    traits_module_probe(name)
+    let p = problems_reported()
+    assert(p == "", "expected {name} to check clean, got:\n{p}")
+}
+
+fn assert_reported(name: Str, words: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    traits_module_probe(name)
+    let p = problems_reported()
+    for w in words { assert(p.contains(w), "expected {name} to report '{w}', got:\n{p}") }
+}
+
+test "a file that imports a shadowing module without selecting the shadow means the prelude Eq" {
+    assert_clean("main_core_eq_beside_a_shadow")
+}
+
+test "the shadow warning prints once for its declaration" {
+    traits_module_probe("main_core_eq_beside_a_shadow")
+    let n = warnings_named("ShadowedPreludeName")
+    assert(n == 1, "expected one ShadowedPreludeName warning, got {n}")
+}
+
+test "two modules may each declare a trait of one name with its own contract" {
+    assert_clean("main_two_traits_named_tr")
+}
+
+test "a file that selects the shadow checks its impl against the shadow's contract" {
+    assert_reported("main_selected_shadow_contract", ["TraitContract", "expected `Int`"])
+}
+
+test "an impl of the shadow does not make == legal, since == needs the prelude Eq" {
+    assert_reported("main_shadow_impl_is_not_core_eq", ["`Q` does not implement `Eq (blink.core)`"])
+}
+
+test "a derived prelude Eq does not satisfy a bound on the shadow" {
+    assert_reported("main_core_eq_does_not_meet_shadow_bound", ["TraitBoundNotSatisfied", "`P`"])
+}
+
+test "a bound naming a trait the file never imports is reported" {
+    assert_reported("main_bound_on_unimported_trait", ["Tr"])
+}
+
+test "a program's own TryFrom leaves the stdlib's TryFrom impls alone" {
+    assert_clean("main_user_tryfrom")
+}
+
+test "a program's own Display leaves the stdlib's Display impls alone" {
+    assert_clean("main_user_display")
+}
+
+test "a bound on a program's own trait named like an operator trait reads that trait" {
+    assert_clean("main_user_sub_bound")
+}
+
+test "a qualified call names the trait its own file declares when the type holds both Eqs" {
+    assert_clean("main_local_and_core_eq_on_one_type")
+}
+
+test "a qualified call names the trait its own file declares when the type holds both Displays" {
+    assert_clean("main_local_and_core_display_on_one_type")
+}
+
+test "two traits named Tr on one type keep their own method signatures" {
+    assert_clean("main_two_traits_named_tr_on_one_type")
+}
+
+test "two traits named Tr on one generic type keep their own method signatures" {
+    assert_clean("main_two_traits_named_tr_on_one_generic_type")
+}
