@@ -1,0 +1,2490 @@
+// How the lowered IR builds, reads back, dumps and verifies its nodes: every kind, kids and
+// slots, source marks, the inline rule and what the verifier rejects. The sections share one file
+// so that the corpus builds and links the compiler front end once for all of them.
+
+import ir.{
+    ir_reset, ir_verify, ir_const, ir_var_ref, ir_unary, ir_expr_stmt, ir_let, ir_kind,
+    ir_kind_name, ir_c_name, ir_capture_descs, ir_promoter, ir_kid_count, ir_dump, ir_parse,
+    ir_closure_new, ir_kops_table, ir_container_new, IrKind, ir_new, ir_kind_is_value,
+    ir_c_spelling, ir_tid, ir_slot_form, ir_slot_form_name, ir_container_spread, ir_binary,
+    ir_call_runtime, ir_kid, ir_node_count, ir_mark_materialize, ir_kids, ir_must_materialize,
+    ir_carrier_wrap, ir_carrier_unwrap, ir_field_get, ir_assign, ir_return, ir_if, ir_loop,
+    ir_break, ir_block, ir_switch, ir_unreachable, ir_kind_from_name, ir_global_ref,
+    ir_effect_perform, ir_evidence_vector, ir_call_direct, ir_node, ir_span, ir_all_kinds,
+    ir_select, ir_cast, ir_field_set, ir_struct_new, ir_tuple_new, ir_enum_new, ir_decl, ir_box,
+    ir_box_into, ir_unbox, ir_carrier_tag, ir_call_indirect, ir_call_closure, ir_call_virtual,
+    ir_sized_alloc, ir_heap_alloc, ir_evidence_address, ir_arena_target, ir_promote_ctx,
+    ir_promote_ctx_param, ir_handler_install, ir_panic_hook, ir_cell_let, ir_volatile_let,
+    ir_cell_ref, ir_continue, ir_with_scope, ir_arena_scope, ir_panic, ir_panic_at,
+    ir_panic_catch, ir_panic_catch_exit, ir_trace_frame, ir_col, ir_line, ir_note_source,
+    ir_sources_read, ir_track_sources, ir_line_text, ir_pos_begin, ir_pos_take,
+    ir_verify_in_frame, ir_begin_body, ir_operand_stable, ir_does_work, ir_binds_statement,
+    ir_kind_is_name, ir_sources_pause, ir_sources_resume, ir_tag_member, ir_payload_member,
+    ir_gc_layout, ir_with_first_kid,
+}
+import layout.{SlotForm, pointer_spelling, layout_reset}
+// lexer and parser read the trace globals that compiler.bl owns, so a test that imports
+// typecheck through layout must load compiler as well.
+// lexer and parser read the trace globals compiler.bl owns, so a test reaching
+// typecheck through layout must load compiler as well.
+import compiler.{compile_to_program}
+import lower_test_helpers.{probe, fn_decl_of}
+import parser.{
+    node_count, node_line, node_col, node_kind, node_name, node_params, sublist_get,
+    sublist_length, Parse,
+}
+import typecheck.{check_types, TypeCheck}
+import mono.{run_mono}
+import ast.{NodeKind}
+import diagnostics.{diag_reset, Diag}
+import cg_stmt.{cg_stmt_reset, lower_fn}
+import cname.{c_local_name, c_enum_tag_member, c_enum_payload_member}
+import lexer.{Lex}
+import cg_print.{print_reset, print_expr}
+import std.io
+import std.fs
+
+// A Unary '&' node answers an address, so its spelling is the pointer form of its
+// operand's spelling. A node spelled by what the address points at states something
+// false about itself, and the verifier names it.
+
+fn assert_rejects_address_spelled(label: Str, root: Int, needle: Str) ! IO.Print {
+    let errs = ir_verify(root)
+    let mut hit = 0
+    for e in errs { if e.contains(needle) { hit += 1 } }
+    if hit == 0 { io.println("FAIL: {label}: no error contains '{needle}'; got: {errs.join(" | ")}") }
+    assert(hit > 0)
+}
+
+fn assert_valid_address_spelled(label: Str, root: Int) ! IO.Print {
+    let errs = ir_verify(root)
+    if errs.len() > 0 { io.println("FAIL: {label}: {errs.join(" | ")}") }
+    assert_eq(errs.len(), 0)
+}
+
+fn int_var_address_spelled(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+
+// The rule compares against layout's one producer of the star, so what it demands is
+// exactly what address_layout_of hands a lowering.
+test "the verifier holds an address to layout's pointer spelling" {
+    ir_reset()
+    assert_eq(pointer_spelling("int64_t"), "int64_t*")
+    assert_valid_address_spelled("&k", ir_expr_stmt(0, ir_unary(1, 0, pointer_spelling("int64_t"), "&", int_var_address_spelled("k"))))
+}
+
+// An operand outside the arena is the kid-range walk's report, not a crash here.
+test "an address whose operand is outside the arena is reported, not read" {
+    ir_reset()
+    let stray = ir_unary(1, 0, "int64_t*", "&", 999)
+    assert_rejects_address_spelled("&<999>", ir_expr_stmt(0, stray), "kid 0 id 999 out of range")
+}
+
+test "an address spelled by its pointee is rejected" {
+    ir_reset()
+    let lie = ir_unary(1, 0, "int64_t", "&", int_var_address_spelled("k"))
+    assert_rejects_address_spelled("&k spelled int64_t", ir_expr_stmt(0, lie), "address spelled `int64_t`, the pointer form of its operand's `int64_t` is `int64_t*`")
+}
+
+test "an address spelled as a pointer to its operand's spelling verifies" {
+    ir_reset()
+    assert_valid_address_spelled("&k", ir_expr_stmt(0, ir_unary(1, 0, "int64_t*", "&", int_var_address_spelled("k"))))
+    let pt = ir_var_ref(2, 0, "blink_Point", "p", SlotForm.Inline)
+    assert_valid_address_spelled("&p", ir_expr_stmt(0, ir_unary(2, 0, "blink_Point*", "&", pt)))
+    let held = ir_var_ref(3, 0, "double*", "f", SlotForm.PointerBoxed)
+    assert_valid_address_spelled("&f of a boxed slot", ir_expr_stmt(0, ir_unary(3, 0, "double**", "&", held)))
+}
+
+test "a wrong pointer spelling on an address is rejected, not only the bare pointee" {
+    ir_reset()
+    let wrong = ir_unary(1, 0, "void*", "&", int_var_address_spelled("k"))
+    assert_rejects_address_spelled("&k spelled void*", ir_expr_stmt(0, wrong), "address spelled `void*`")
+    let two = ir_unary(1, 0, "int64_t**", "&", int_var_address_spelled("k"))
+    assert_rejects_address_spelled("&k spelled int64_t**", ir_expr_stmt(0, two), "is `int64_t*`")
+}
+
+test "every other unary operator keeps its operand's spelling" {
+    ir_reset()
+    assert_valid_address_spelled("-x", ir_expr_stmt(0, ir_unary(1, 0, "int64_t", "-", int_var_address_spelled("x"))))
+    assert_valid_address_spelled("!b", ir_expr_stmt(0, ir_unary(4, 0, "bool", "!", ir_var_ref(4, 0, "bool", "b", SlotForm.InlineWord))))
+    assert_valid_address_spelled("~x", ir_expr_stmt(0, ir_unary(1, 0, "int64_t", "~", int_var_address_spelled("x"))))
+}
+
+test "the address rule reads the operand, so a let over an address is held to it too" {
+    ir_reset()
+    let good = ir_let(1, 0, "int64_t*", "kp", SlotForm.InlineWord, ir_unary(1, 0, "int64_t*", "&", int_var_address_spelled("k")))
+    assert_valid_address_spelled("let kp = &k", good)
+    let bad = ir_let(1, 0, "int64_t*", "kp", SlotForm.InlineWord, ir_unary(1, 0, "int64_t", "&", int_var_address_spelled("k")))
+    assert_rejects_address_spelled("let kp = &k with the lie", bad, "address spelled")
+}
+
+fn assert_eq_str(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got '{got}' want '{want}'") }
+    assert_eq(got, want)
+}
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn cap() -> Int { ir_var_ref(1, 0, "int64_t", "n", SlotForm.InlineWord) }
+
+fn capturing_closure() -> Int {
+    ir_closure_new(9, 0, "blink_closure*", "__closure_0", "__closure_0_descs", "__closure_0_promote", [cap()])
+}
+
+// A closure is promoted into an arena by walking its captures, so it must carry both what
+// each capture is and the function that does the walking. Neither is derivable from the
+// body symbol, so the node names them.
+test "a closure names the descriptor table and the promoter its captures are moved with" {
+    ir_reset()
+    let cl = capturing_closure()
+    assert_eq_str("the body symbol stays in c_name", ir_c_name(cl), "__closure_0")
+    assert_eq_str("descriptors", ir_capture_descs(cl), "__closure_0_descs")
+    assert_eq_str("promoter", ir_promoter(cl), "__closure_0_promote")
+    assert_eq_int("the captures stay the kids", ir_kid_count(cl), 1)
+    assert_eq_int("it verifies", ir_verify(cl).len(), 0)
+}
+
+// A closure that captures nothing has nothing to describe, and one that is never promoted
+// has no promoter, so each slot stands on its own.
+test "a closure can name a promoter and no descriptors" {
+    ir_reset()
+    let cl = ir_closure_new(9, 0, "blink_closure*", "__closure_1", "", "__closure_1_promote", [])
+    assert_eq_str("no descriptors", ir_capture_descs(cl), "")
+    assert_eq_str("promoter", ir_promoter(cl), "__closure_1_promote")
+    let plain = ir_closure_new(9, 0, "blink_closure*", "__closure_2", "", "", [])
+    assert_eq_str("neither", "{ir_capture_descs(plain)}|{ir_promoter(plain)}", "|")
+    assert_eq_int("both verify", ir_verify(cl).len() + ir_verify(plain).len(), 0)
+}
+
+test "the descriptor table and the promoter round-trip through dump and parse" {
+    ir_reset()
+    let text = ir_dump(capturing_closure())
+    let back = ir_parse(text)
+    assert_eq_int("parsed", if back >= 0 { 1 } else { 0 }, 1)
+    assert_eq_str("kind survives", ir_kind_name(ir_kind(back)), "ClosureNew")
+    assert_eq_str("descriptors survive", ir_capture_descs(back), "__closure_0_descs")
+    assert_eq_str("promoter survives", ir_promoter(back), "__closure_0_promote")
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+}
+
+test "a closure that names neither dumps no slot" {
+    ir_reset()
+    let plain = ir_closure_new(9, 0, "blink_closure*", "__closure_2", "", "", [])
+    assert_eq_str("plain", ir_dump(plain), "(ClosureNew 9 0 InlineWord 0 \"blink_closure*\" \"__closure_2\")")
+    let promoted = ir_closure_new(9, 0, "blink_closure*", "__closure_1", "", "__closure_1_promote", [])
+    assert_eq_str("promoter only", ir_dump(promoted), "(ClosureNew 9 0 InlineWord 0 \"blink_closure*\" \"__closure_1\" promoter=\"__closure_1_promote\")")
+}
+
+fn int_const_container_new(text: Str) -> Int { ir_const(1, 0, "int64_t", text) }
+
+fn map_literal() -> Int {
+    ir_container_new(12, 0, "blink_map*", "blink_map_new", "blink_kops_int", [int_const_container_new("1"), int_const_container_new("2")])
+}
+
+// A key-operations table is what a hashed container needs to compare and hash its keys.
+// The node names the table layout resolved; nothing downstream spells the symbol itself.
+test "a map names the key-operations table its keys are compared with" {
+    ir_reset()
+    let m = map_literal()
+    assert_eq_str("the constructor stays in c_name", ir_c_name(m), "blink_map_new")
+    assert_eq_str("the table has a slot of its own", ir_kops_table(m), "blink_kops_int")
+    assert_eq_int("the elements stay the kids", ir_kid_count(m), 2)
+    assert_eq_int("it verifies", ir_verify(m).len(), 0)
+}
+
+test "a set names a table and a list names none" {
+    ir_reset()
+    let st = ir_container_new(13, 0, "blink_set*", "blink_set_new", "blink_kops_str", [])
+    assert_eq_str("set table", ir_kops_table(st), "blink_kops_str")
+    let xs = ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [int_const_container_new("7")])
+    assert_eq_str("a list compares no keys, so it names no table", ir_kops_table(xs), "")
+    assert_eq_int("both verify", ir_verify(st).len() + ir_verify(xs).len(), 0)
+}
+
+test "the key-operations table round-trips through dump and parse" {
+    ir_reset()
+    let text = ir_dump(map_literal())
+    let back = ir_parse(text)
+    assert_eq_int("parsed", if back >= 0 { 1 } else { 0 }, 1)
+    assert_eq_str("kind survives", ir_kind_name(ir_kind(back)), "ContainerNew")
+    assert_eq_str("table survives", ir_kops_table(back), "blink_kops_int")
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+}
+
+// The slot is written only where there is something to write, so a list dumps exactly the
+// text it dumped before the slot existed.
+test "a container that names no table dumps no slot" {
+    ir_reset()
+    let xs = ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [])
+    assert_eq_str("list", ir_dump(xs), "(ContainerNew 4 0 InlineWord 0 \"blink_list*\" \"blink_list_new\")")
+    let m = ir_container_new(12, 0, "blink_map*", "blink_map_new", "blink_kops_int", [])
+    assert_eq_str("map", ir_dump(m), "(ContainerNew 12 0 InlineWord 0 \"blink_map*\" \"blink_map_new\" kops=\"blink_kops_int\")")
+}
+
+fn assert_rejects(label: Str, root: Int, needle: Str) ! IO.Print {
+    let errs = ir_verify(root)
+    let mut hit = 0
+    for e in errs { if e.contains(needle) { hit += 1 } }
+    if hit == 0 { io.println("FAIL: {label}: no error contains '{needle}'; got: {errs.join(" | ")}") }
+    assert_eq_int("{label} reports '{needle}'", if hit > 0 { 1 } else { 0 }, 1)
+}
+
+fn assert_valid(label: Str, root: Int) ! IO.Print {
+    let errs = ir_verify(root)
+    if errs.len() > 0 { io.println("FAIL: {label}: {errs.join(" | ")}") }
+    assert_eq_int("{label} verifies", errs.len(), 0)
+}
+
+fn int_const(text: Str) -> Int { ir_const(1, 0, "int64_t", text) }
+fn list_var_container_spread(name: Str) -> Int { ir_var_ref(4, 0, "blink_list*", name, SlotForm.InlineWord) }
+fn spread_of(name: Str) -> Int { ir_container_spread(4, 0, "blink_list*", "blink_list_extend", list_var_container_spread(name)) }
+
+// `[..nums, 9]`: the spread is one kid of the literal's ContainerNew, so the destination
+// it extends is the container the printer is building, and no other node has to name it.
+test "a ContainerSpread is a value kid of ContainerNew that names the extend symbol" {
+    ir_reset()
+    let sp = spread_of("nums")
+    assert_eq_str("kind", ir_kind_name(ir_kind(sp)), "ContainerSpread")
+    assert_eq_int("is a value", if ir_kind_is_value(IrKind.ContainerSpread) { 1 } else { 0 }, 1)
+    assert_eq_int("one source kid", ir_kid_count(sp), 1)
+    assert_eq_int("tid is the source container", ir_tid(sp), 4)
+    assert_eq_str("spelling", ir_c_spelling(sp), "blink_list*")
+    assert_eq_str("extend symbol", ir_c_name(sp), "blink_list_extend")
+    assert_eq_str("slot", ir_slot_form_name(ir_slot_form(sp)), "InlineWord")
+    let lit = ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [sp, int_const("9")])
+    assert_valid("spread then element", ir_expr_stmt(0, lit))
+    let both = ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [int_const("1"), spread_of("a"), spread_of("b")])
+    assert_valid("element then two spreads", ir_expr_stmt(0, both))
+}
+
+test "a ContainerSpread anywhere but directly under ContainerNew is rejected" {
+    ir_reset()
+    let needle = "ContainerSpread outside a ContainerNew"
+    assert_rejects("as a Let initialiser", ir_let(4, 0, "blink_list*", "xs", SlotForm.InlineWord, spread_of("nums")), needle)
+    assert_rejects("as a Binary operand", ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "+", spread_of("nums"), int_const("1"))), needle)
+    assert_rejects("as a runtime call argument", ir_expr_stmt(0, ir_call_runtime(1, 0, "int64_t", "blink_list_len", SlotForm.InlineWord, [spread_of("nums")])), needle)
+    assert_rejects("as the root", spread_of("nums"), needle)
+    let nested = ir_container_spread(4, 0, "blink_list*", "blink_list_extend", spread_of("inner"))
+    assert_rejects("as the source of another spread", ir_expr_stmt(0, ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [nested])), needle)
+}
+
+test "a ContainerSpread needs exactly one source kid and a symbol" {
+    ir_reset()
+    let no_source = ir_new(IrKind.ContainerSpread, 4, 0, "blink_list*", "blink_list_extend", SlotForm.InlineWord, [])
+    assert_rejects("no source", ir_expr_stmt(0, ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [no_source])), "expects 1 kid")
+    let two = ir_new(IrKind.ContainerSpread, 4, 0, "blink_list*", "blink_list_extend", SlotForm.InlineWord, [list_var_container_spread("a"), list_var_container_spread("b")])
+    assert_rejects("two sources", ir_expr_stmt(0, ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [two])), "expects 1 kid")
+    let unnamed = ir_new(IrKind.ContainerSpread, 4, 0, "blink_list*", "", SlotForm.InlineWord, [list_var_container_spread("a")])
+    assert_rejects("no extend symbol", ir_expr_stmt(0, ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [unnamed])), "empty c_name")
+    let stmt_source = ir_new(IrKind.ContainerSpread, 4, 0, "blink_list*", "blink_list_extend", SlotForm.InlineWord, [ir_expr_stmt(0, int_const("1"))])
+    assert_rejects("statement source", ir_expr_stmt(0, ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [stmt_source])), "statement where a value is required")
+}
+
+test "a ContainerNew holding a spread round-trips through dump and parse" {
+    ir_reset()
+    let lit = ir_container_new(4, 3, "blink_list*", "blink_list_new", "", [spread_of("nums"), int_const("9")])
+    let text = ir_dump(lit)
+    let want = [
+        "(ContainerNew 4 3 InlineWord 0 \"blink_list*\" \"blink_list_new\"",
+        "  (ContainerSpread 4 0 InlineWord 0 \"blink_list*\" \"blink_list_extend\"",
+        "    (VarRef 4 0 InlineWord 0 \"blink_list*\" \"nums\"))",
+        "  (Const 1 0 InlineWord 0 \"int64_t\" \"9\"))",
+    ].join("\n")
+    assert_eq_str("dump", text, want)
+    let back = ir_parse(text)
+    assert_eq_int("parses", if back >= 0 { 1 } else { 0 }, 1)
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    assert_valid("parsed tree verifies", ir_expr_stmt(0, back))
+}
+
+fn assert_eq_str_dump_round(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}:\n--- got\n{got}\n--- want\n{want}") }
+    assert_eq(got, want)
+}
+
+
+fn int_var(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+
+
+test "a leaf dumps as one line with every field in a fixed order" {
+    ir_reset()
+    let c = ir_const(1, 7, "int64_t", "42")
+    assert_eq_str_dump_round("leaf", ir_dump(c), "(Const 1 7 InlineWord 0 \"int64_t\" \"42\")")
+}
+
+test "a tree dumps with kids indented by two spaces per depth" {
+    ir_reset()
+    let sum = ir_binary(1, 9, "int64_t", "+", ir_const(1, 7, "int64_t", "1"), ir_var_ref(1, 8, "int64_t", "x", SlotForm.InlineWord))
+    let l = ir_let(1, 10, "int64_t", "y", SlotForm.InlineWord, sum)
+    let want = [
+        "(Let 1 10 InlineWord 0 \"int64_t\" \"y\"",
+        "  (Binary 1 9 InlineWord 0 \"int64_t\" \"+\"",
+        "    (Const 1 7 InlineWord 0 \"int64_t\" \"1\")",
+        "    (VarRef 1 8 InlineWord 0 \"int64_t\" \"x\")))",
+    ].join("\n")
+    assert_eq_str_dump_round("tree", ir_dump(l), want)
+}
+
+test "quotes, backslashes and newlines in a literal are escaped and restored" {
+    ir_reset()
+    let s = ir_const(2, 1, "blink_str*", "\"a\\b\"\n")
+    let text = ir_dump(s)
+    assert_eq_str_dump_round("escaped", text, "(Const 2 1 InlineWord 0 \"blink_str*\" \"\\\"a\\\\b\\\"\\n\")")
+    let back = ir_parse(text)
+    assert_eq_str_dump_round("literal restored", ir_c_name(back), "\"a\\b\"\n")
+    assert_eq_str_dump_round("re-dump is stable", ir_dump(back), text)
+}
+
+test "2-, 3- and 4-byte characters in a literal round-trip, escaped or not" {
+    ir_reset()
+    let s = ir_const(2, 1, "blink_str*", "é\"€\\😀\n")
+    let text = ir_dump(s)
+    let back = ir_parse(text)
+    assert_eq_str_dump_round("literal restored", ir_c_name(back), "é\"€\\😀\n")
+    assert_eq_str_dump_round("re-dump is stable", ir_dump(back), text)
+    // a backslash keeps the whole character after it, not only its first byte
+    let hand = ir_parse("(Const 2 1 InlineWord 0 \"blink_str*\" \"\\é\\€\\😀\")")
+    assert_eq_str_dump_round("escaped characters restored", ir_c_name(hand), "é€😀")
+}
+
+fn build_fn_body() -> Int {
+    let opt = ir_var_ref(8, 20, "blink_Option_int", "o", SlotForm.Inline)
+    ir_mark_materialize(opt)
+    let tag = ir_carrier_wrap(8, 21, "blink_Option_int", "value", int_const("1"), int_const("5"))
+    let l = ir_let(8, 22, "blink_Option_int", "o", SlotForm.Inline, tag)
+    let un = ir_carrier_unwrap(1, 23, "int64_t", "value", SlotForm.InlineWord, opt)
+    let p = ir_var_ref(5, 24, "blink_Point*", "p", SlotForm.PointerBoxed)
+    let fx = ir_field_get(1, 25, "int64_t", "x", SlotForm.InlineWord, p)
+    let arm0 = ir_block(0, [ir_assign(26, int_var("r"), ir_binary(1, 27, "int64_t", "+", un, fx))])
+    let arm1 = ir_block(0, [ir_expr_stmt(28, ir_call_runtime(9, 28, "void", "blink_gc_collect", SlotForm.InlineWord, []))])
+    let sw = ir_switch(29, ir_field_get(1, 29, "int", "tag", SlotForm.InlineWord, opt), [int_const("0"), arm0, int_const("1"), arm1], ir_block(0, [ir_unreachable(30)]))
+    let lp = ir_loop(31, ir_block(0, [ir_if(32, ir_binary(3, 32, "int", "<", int_var("r"), int_const("10")), ir_block(0, [ir_break(33)]), -1), sw]))
+    ir_block(0, [ir_let(1, 34, "int64_t", "r", SlotForm.InlineWord, int_const("0")), l, lp, ir_return(35, int_var("r"))])
+}
+
+test "a hand-built function body round-trips through dump and parse" {
+    ir_reset()
+    let root = build_fn_body()
+    assert_eq_int("source verifies", ir_verify(root).len(), 0)
+    let text = ir_dump(root)
+    let before = ir_node_count()
+    let back = ir_parse(text)
+    assert_eq_int("parse allocates fresh nodes", if back >= before { 1 } else { 0 }, 1)
+    assert_eq_str_dump_round("parsed root kind", ir_kind_name(ir_kind(back)), "Block")
+    assert_eq_int("parsed root kids", ir_kid_count(back), 4)
+    assert_eq_int("parsed tree verifies", ir_verify(back).len(), 0)
+    assert_eq_str_dump_round("dump(parse(dump(t))) == dump(t)", ir_dump(back), text)
+}
+
+test "the dump is stable across arenas: the same tree built twice dumps the same text" {
+    ir_reset()
+    let a = ir_dump(build_fn_body())
+    ir_reset()
+    ir_const(1, 0, "int64_t", "pad")
+    let b = ir_dump(build_fn_body())
+    assert_eq_str_dump_round("independent of node ids", a, b)
+}
+
+test "a shared node stays one node across the round trip: the dump labels it" {
+    ir_reset()
+    let shared = int_var("s")
+    ir_mark_materialize(shared)
+    let e = ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "*", shared, shared))
+    let text = ir_dump(e)
+    assert_eq_str_dump_round("labelled once, referenced once", text,
+        "(ExprStmt -1 0 Inline 0 \"\" \"\"\n  (Binary 1 0 InlineWord 0 \"int64_t\" \"*\"\n    (VarRef #0 1 0 InlineWord 1 \"int64_t\" \"s\")\n    #0))")
+    let back = ir_parse(text)
+    let binary = ir_kid(back, 0)
+    assert_eq_int("both kids are the same node", if ir_kid(binary, 0) == ir_kid(binary, 1) { 1 } else { 0 }, 1)
+    assert_eq_int("flag on the parsed kid", ir_must_materialize(ir_kid(binary, 0)), 1)
+    assert_eq_int("parsed tree verifies", ir_verify(back).len(), 0)
+    assert_eq_str_dump_round("dump(parse(dump(t))) == dump(t)", ir_dump(back), text)
+}
+
+test "a dump of a malformed tree terminates and names the defect" {
+    ir_reset()
+    assert_eq_str_dump_round("root out of range", ir_dump(7), "(out-of-range 7)")
+    let self_loop = ir_new(IrKind.Block, -1, 0, "", "", SlotForm.Inline, [ir_node_count()])
+    assert_eq_str_dump_round("a cycle dumps as a label reference", ir_dump(self_loop), "(Block #0 -1 0 Inline 0 \"\" \"\"\n  #0)")
+    let dangling = ir_new(IrKind.Block, -1, 0, "", "", SlotForm.Inline, [99])
+    assert_eq_str_dump_round("a kid out of range is named", ir_dump(dangling), "(Block -1 0 Inline 0 \"\" \"\"\n  (out-of-range 99))")
+    assert_eq_int("a forward label reference is malformed", ir_parse("(Block #0 -1 0 Inline 0 \"\" \"\"\n  #0)"), -1)
+}
+
+// An effect perform is a virtual call through the evidence vector: kid 0 reads the
+// handler out of the vector's slot for that effect, the rest are the arguments, and
+// c_name is the vtable slot the runtime declares. The vector itself is a value node
+// with no Blink type, so it is the one value kind that carries no tid.
+
+fn assert_rejects_effect_perform(label: Str, root: Int, needle: Str) ! IO.Print {
+    let errs = ir_verify(root)
+    let mut hit = 0
+    for e in errs {
+        if e.contains(needle) { hit = 1 }
+    }
+    if hit == 0 { io.println("FAIL: {label}: no message contains '{needle}': {errs.join(" | ")}") }
+    assert_eq_int("{label} rejected", hit, 1)
+}
+
+fn ev_param() -> Int { ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed) }
+fn ev_global() -> Int { ir_evidence_vector(0, "blink_ev", "__blink_ev", SlotForm.Inline) }
+fn io_slot(ev: Int) -> Int { ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev) }
+fn msg() -> Int { ir_const(2, 0, "const char*", "\"hi\"") }
+
+test "EvidenceVector is a value kind with no tid, no kids and a fixed name" {
+    ir_reset()
+    let ev = ev_param()
+    assert_eq_str("kind", ir_kind_name(ir_kind(ev)), "EvidenceVector")
+    assert_eq_int("is a value", if ir_kind_is_value(IrKind.EvidenceVector) { 1 } else { 0 }, 1)
+    assert_eq_int("no kids", ir_kid_count(ev), 0)
+    assert_eq_int("no tid", ir_tid(ev), -1)
+    assert_eq_str("spelling", ir_c_spelling(ev), "blink_ev*")
+    assert_eq_str("name", ir_c_name(ev), "__ev")
+    assert_eq_str("param is held by pointer", ir_slot_form_name(ir_slot_form(ev)), "PointerBoxed")
+    assert_eq_str("global is held inline", ir_slot_form_name(ir_slot_form(ev_global())), "Inline")
+    match ir_kind_from_name("EvidenceVector") {
+        Some(k) => assert_eq_str("name round-trips", ir_kind_name(k), "EvidenceVector")
+        None => assert_eq_str("name resolves", "missing", "EvidenceVector")
+    }
+}
+
+test "a perform prepends the handler slot read to its arguments and verifies" {
+    ir_reset()
+    let say = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, io_slot(ev_param()), [msg()])
+    assert_eq_str("kind", ir_kind_name(ir_kind(say)), "EffectPerform")
+    assert_eq_int("handler + one arg", ir_kid_count(say), 2)
+    assert_eq_str("kid 0 reads the slot", ir_kind_name(ir_kind(ir_kid(say, 0))), "FieldGet")
+    assert_eq_str("slot field", ir_c_name(ir_kid(say, 0)), "io")
+    assert_eq_str("vtable op", ir_c_name(say), "print")
+    assert_valid("perform through the param vector", ir_expr_stmt(0, say))
+    let read = ir_effect_perform(3, 0, "blink_str*", "read", SlotForm.PointerBoxed,
+        ir_field_get(31, 0, "blink_env_vtable*", "env", SlotForm.PointerBoxed, ev_global()), [msg()])
+    assert_eq_int("no arguments beyond the handler is fine", ir_kid_count(
+        ir_effect_perform(3, 0, "blink_str*", "cwd", SlotForm.PointerBoxed, io_slot(ev_param()), [])), 1)
+    assert_valid("perform through the global vector", ir_expr_stmt(0, read))
+}
+
+test "the vector may stand as a plain argument of a direct call" {
+    ir_reset()
+    let call = ir_call_direct(1, 0, "int64_t", "main_helper", SlotForm.InlineWord, [ir_const(1, 0, "int64_t", "1"), ev_param()])
+    assert_valid("trailing vector argument", ir_expr_stmt(0, call))
+}
+
+test "the verifier holds the vector to its shape" {
+    ir_reset()
+    assert_rejects_effect_perform("empty name", ir_expr_stmt(0, ir_evidence_vector(0, "blink_ev*", "", SlotForm.PointerBoxed)), "empty c_name")
+    assert_rejects_effect_perform("empty spelling", ir_expr_stmt(0, ir_evidence_vector(0, "", "__ev", SlotForm.PointerBoxed)), "empty c_spelling")
+    let typed = ir_new(IrKind.EvidenceVector, 7, 0, "blink_ev*", "__ev", SlotForm.PointerBoxed, [])
+    assert_rejects_effect_perform("a tid", ir_expr_stmt(0, typed), "the vector has no Blink type")
+    let with_kid = ir_new(IrKind.EvidenceVector, -1, 0, "blink_ev*", "__ev", SlotForm.PointerBoxed, [msg()])
+    assert_rejects_effect_perform("a kid", ir_expr_stmt(0, with_kid), "expects 0 kids")
+    assert_rejects_effect_perform("VarRef still needs a tid", ir_expr_stmt(0, ir_var_ref(-1, 0, "int64_t", "x", SlotForm.InlineWord)), "without a tid")
+}
+
+test "the verifier holds a perform to a handler read off the vector" {
+    ir_reset()
+    let bare = ir_new(IrKind.EffectPerform, 0, 0, "void", "print", SlotForm.Inline, [])
+    assert_rejects_effect_perform("no handler", ir_expr_stmt(0, bare), "expects at least 1 kid")
+    let var_handler = ir_var_ref(30, 0, "blink_io_vtable*", "h", SlotForm.PointerBoxed)
+    let from_var = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, var_handler, [msg()])
+    assert_valid("handler is a local held by pointer", ir_expr_stmt(0, from_var))
+    let obj = ir_var_ref(5, 0, "blink_Point*", "p", SlotForm.PointerBoxed)
+    let field_of_var = ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, obj)
+    let from_field = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, field_of_var, [msg()])
+    assert_rejects_effect_perform("handler is a field of a struct", ir_expr_stmt(0, from_field), "kid 0 must read a handler slot of the EvidenceVector")
+    let by_value = ir_field_get(30, 0, "blink_io_vtable", "io", SlotForm.Inline, ev_param())
+    let inline_handler = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, by_value, [msg()])
+    assert_rejects_effect_perform("handler slot held by value", ir_expr_stmt(0, inline_handler), "handler slot must be held by pointer")
+    let unnamed = ir_effect_perform(0, 0, "void", "", SlotForm.Inline, io_slot(ev_param()), [msg()])
+    assert_rejects_effect_perform("no vtable op", ir_expr_stmt(0, unnamed), "empty c_name")
+    let stmt_arg = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, io_slot(ev_param()), [ir_expr_stmt(0, msg())])
+    assert_rejects_effect_perform("statement argument", ir_expr_stmt(0, stmt_arg), "statement where a value is required")
+}
+
+test "a perform inside an operation body reaches the outer handler, a file-static name" {
+    ir_reset()
+    let outer = ir_global_ref(30, 0, "blink_io_vtable*", "__blink_io_outer", SlotForm.PointerBoxed)
+    let again = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, outer, [msg()])
+    assert_valid("outer handler read as a global", ir_expr_stmt(0, again))
+    let by_value = ir_global_ref(30, 0, "blink_io_vtable", "__blink_io_outer", SlotForm.Inline)
+    let flat = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, by_value, [msg()])
+    assert_rejects_effect_perform("outer handler held by value", ir_expr_stmt(0, flat), "handler slot must be held by pointer")
+}
+
+test "a perform tree dumps with the vector as a tid -1 leaf and parses back" {
+    ir_reset()
+    let say = ir_effect_perform(0, 4, "void", "print", SlotForm.Inline, io_slot(ev_param()), [msg()])
+    let want = [
+        "(EffectPerform 0 4 Inline 0 \"void\" \"print\"",
+        "  (FieldGet 30 0 PointerBoxed 0 \"blink_io_vtable*\" \"io\"",
+        "    (EvidenceVector -1 0 PointerBoxed 0 \"blink_ev*\" \"__ev\"))",
+        "  (Const 2 0 InlineWord 0 \"const char*\" \"\\\"hi\\\"\"))",
+    ].join("\n")
+    let text = ir_dump(say)
+    assert_eq_str("dump", text, want)
+    let back = ir_parse(text)
+    assert_eq_str("parsed kind", ir_kind_name(ir_kind(back)), "EffectPerform")
+    assert_eq_int("parsed vector tid", ir_tid(ir_kid(ir_kid(back, 0), 0)), -1)
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    assert_valid("parsed tree", ir_expr_stmt(0, back))
+}
+
+fn assert_kind(id: Int, want: IrKind, kids: Int) ! IO.Print {
+    assert_eq_str("kind", ir_kind_name(ir_kind(id)), ir_kind_name(want))
+    assert_eq_int("{ir_kind_name(want)} kids", ir_kid_count(id), kids)
+}
+
+
+test "the kind set is exactly the 53 kinds of the schema, each with a unique name" {
+    let kinds = ir_all_kinds()
+    assert_eq_int("kind count", kinds.len(), 53)
+    let mut seen: Map[Str, Int] = Map()
+    for k in kinds {
+        let name = ir_kind_name(k)
+        assert_eq_int("{name} unique", if seen.contains_key(name) { 1 } else { 0 }, 0)
+        seen.insert(name, 1)
+        match ir_kind_from_name(name) {
+            Some(back) => assert_eq_str("{name} round-trips", ir_kind_name(back), name)
+            None => assert_eq_str("{name} resolves", "missing", name)
+        }
+    }
+    assert_eq_int("unknown name", match ir_kind_from_name("Nope") { Some(_k) => 1 None => 0 }, 0)
+}
+
+test "values and statements partition the kinds 32 to 21" {
+    let mut values = 0
+    let mut stmts = 0
+    for k in ir_all_kinds() {
+        if ir_kind_is_value(k) { values += 1 } else { stmts += 1 }
+    }
+    assert_eq_int("values", values, 32)
+    assert_eq_int("statements", stmts, 21)
+    assert_eq_int("Const is a value", if ir_kind_is_value(IrKind.Const) { 1 } else { 0 }, 1)
+    assert_eq_int("Block is a statement", if ir_kind_is_value(IrKind.Block) { 1 } else { 0 }, 0)
+    assert_eq_int("Switch is a statement", if ir_kind_is_value(IrKind.Switch) { 1 } else { 0 }, 0)
+}
+
+test "every value kind is constructible with the documented kids and verifies" {
+    ir_reset()
+    let c = int_const("1")
+    assert_kind(c, IrKind.Const, 0)
+    assert_eq_str("Const literal", ir_c_name(c), "1")
+    assert_eq_int("Const tid", ir_tid(c), 1)
+    let v = int_var("x")
+    assert_kind(v, IrKind.VarRef, 0)
+    // A read of a shared mutable binding. It names the cell, not the binding's C local,
+    // because the local spells the value and the cell is where the value lives.
+    let cref = ir_cell_ref(1, 0, "int64_t", "b_x", SlotForm.InlineWord)
+    assert_kind(cref, IrKind.CellRef, 0)
+    assert_eq_str("CellRef names the cell", ir_c_name(cref), "_cg_cell_b_x")
+    assert_eq_str("CellRef carries the value spelling", ir_c_spelling(cref), "int64_t")
+    let g = ir_global_ref(1, 0, "int64_t", "counter", SlotForm.InlineWord)
+    assert_kind(g, IrKind.GlobalRef, 0)
+    let u = ir_unary(1, 0, "int64_t", "-", int_const("2"))
+    assert_kind(u, IrKind.Unary, 1)
+    let b = ir_binary(1, 0, "int64_t", "+", int_const("1"), int_var("y"))
+    assert_kind(b, IrKind.Binary, 2)
+    assert_eq_str("Binary op", ir_c_name(b), "+")
+    let cast = ir_cast(2, 0, "double", int_var("z"))
+    assert_kind(cast, IrKind.Cast, 1)
+    let sel = ir_select(1, 0, "int64_t", SlotForm.InlineWord, int_var("ok"), int_const("1"), int_const("0"))
+    assert_kind(sel, IrKind.Select, 3)
+    let obj = ir_var_ref(5, 0, "blink_Point*", "p", SlotForm.PointerBoxed)
+    let fg = ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, obj)
+    assert_kind(fg, IrKind.FieldGet, 1)
+    let sn = ir_struct_new(5, 0, "blink_Point", [int_const("1"), int_const("2")])
+    assert_kind(sn, IrKind.StructNew, 2)
+    let tn = ir_tuple_new(6, 0, "blink_Tuple_int_int", [int_const("1"), int_const("2")])
+    assert_kind(tn, IrKind.TupleNew, 2)
+    // Shape only: the enum verifier rules need a real enum tid and declaration, which
+    // tests/test_ir_enum_new_names_the_variant_arm.bl builds from a compiled probe.
+    let en = ir_enum_new(11, 0, "blink_Shape", 42, "Circle", ir_const(1, 0, "int", "blink_Shape_Circle_TAG"), [int_const("2")])
+    assert_kind(en, IrKind.EnumNew, 2)
+    assert_eq_int("EnumNew decl", ir_decl(en), 42)
+    assert_eq_int("other kinds carry no decl", ir_decl(tn), -1)
+    let cn = ir_container_new(7, 0, "blink_list*", "blink_list_new", "", [int_const("1")])
+    assert_kind(cn, IrKind.ContainerNew, 1)
+    let bx = ir_box(6, 0, "blink_Point*", "blink_Point", sn)
+    assert_kind(bx, IrKind.Box, 1)
+    assert_eq_str("Box slot", ir_slot_form_name(ir_slot_form(bx)), "PointerBoxed")
+    assert_eq_str("Box pointee", ir_c_name(bx), "blink_Point")
+    let bxi = ir_box_into(6, 0, "blink_Point*", "blink_Point", sn, ir_arena_target(0, "target"))
+    assert_kind(bxi, IrKind.Box, 2)
+    assert_valid("a box into a named arena", bxi)
+    let ub = ir_unbox(5, 0, "blink_Point", SlotForm.Inline, obj)
+    assert_kind(ub, IrKind.Unbox, 1)
+    let some = ir_carrier_wrap(8, 0, "blink_Option_int", "value", int_const("1"), int_const("9"))
+    assert_kind(some, IrKind.CarrierWrap, 2)
+    let none = ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const("0"), -1)
+    assert_kind(none, IrKind.CarrierWrap, 1)
+    let cu = ir_carrier_unwrap(1, 0, "int64_t", "value", SlotForm.InlineWord, some)
+    assert_kind(cu, IrKind.CarrierUnwrap, 1)
+    let ct = ir_carrier_tag(1, 0, "int", none)
+    assert_kind(ct, IrKind.CarrierTag, 1)
+    let cd = ir_call_direct(1, 0, "int64_t", "main_add", SlotForm.InlineWord, [int_const("1"), int_const("2")])
+    assert_kind(cd, IrKind.CallDirect, 2)
+    let fp = ir_var_ref(9, 0, "int64_t (*)(int64_t)", "f", SlotForm.InlineWord)
+    let ci = ir_call_indirect(1, 0, "int64_t", SlotForm.InlineWord, fp, [int_const("3")])
+    assert_kind(ci, IrKind.CallIndirect, 2)
+    let clo = ir_var_ref(10, 0, "blink_closure*", "cl", SlotForm.InlineWord)
+    let cc = ir_call_closure(1, 0, "int64_t", "int64_t (*)(blink_closure*, int64_t)", SlotForm.InlineWord, clo, [int_const("4")])
+    assert_kind(cc, IrKind.CallClosure, 2)
+    let cv = ir_call_virtual(1, 0, "int64_t", "counter", SlotForm.InlineWord, obj, [])
+    assert_kind(cv, IrKind.CallVirtual, 1)
+    let cr = ir_call_runtime(1, 0, "int64_t", "blink_list_len", SlotForm.InlineWord, [cn])
+    assert_kind(cr, IrKind.CallRuntime, 1)
+    assert_eq_str("CallRuntime symbol", ir_c_name(cr), "blink_list_len")
+    let nc = ir_closure_new(10, 0, "blink_closure*", "main_lambda_0", "", "", [int_var("cap")])
+    assert_kind(nc, IrKind.ClosureNew, 1)
+    let sa = ir_sized_alloc(12, 0, "blink_Point*", "blink_Point", ir_var_ref(13, 0, "blink_list*", "s", SlotForm.PointerBoxed), int_const("4"))
+    assert_kind(sa, IrKind.SizedAlloc, 2)
+    assert_eq_str("SizedAlloc element", ir_c_name(sa), "blink_Point")
+    let ha = ir_heap_alloc(12, 0, "blink_Point*", "blink_Point")
+    assert_kind(ha, IrKind.HeapAlloc, 0)
+    assert_eq_str("HeapAlloc element", ir_c_name(ha), "blink_Point")
+    let ev = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+    assert_kind(ev, IrKind.EvidenceVector, 0)
+    assert_eq_int("EvidenceVector has no tid", ir_tid(ev), -1)
+    let eva = ir_evidence_address(0, ir_evidence_vector(0, "blink_ev", "__blink_ev", SlotForm.Inline))
+    assert_kind(eva, IrKind.EvidenceAddress, 1)
+    assert_eq_int("EvidenceAddress has no tid", ir_tid(eva), -1)
+    assert_eq_str("EvidenceAddress is the pointer form", ir_c_spelling(eva), "blink_ev*")
+    let at = ir_arena_target(0, "target")
+    assert_kind(at, IrKind.ArenaTarget, 0)
+    assert_eq_int("ArenaTarget has no tid", ir_tid(at), -1)
+    assert_eq_str("ArenaTarget is an arena pointer", ir_c_spelling(at), "blink_arena_t*")
+    let pc = ir_promote_ctx(0, ir_arena_target(0, "target"))
+    assert_kind(pc, IrKind.PromoteCtx, 1)
+    assert_eq_int("PromoteCtx has no tid", ir_tid(pc), -1)
+    assert_eq_str("PromoteCtx is a ctx pointer", ir_c_spelling(pc), "blink_promote_ctx*")
+    let pcp = ir_promote_ctx_param(0, "ctx")
+    assert_kind(pcp, IrKind.PromoteCtx, 0)
+    assert_eq_str("a walker's ctx is its parameter", ir_c_name(pcp), "ctx")
+    let slot = ir_field_get(12, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+    let ep = ir_effect_perform(1, 0, "int64_t", "print", SlotForm.InlineWord, slot, [int_const("5")])
+    assert_kind(ep, IrKind.EffectPerform, 2)
+    assert_eq_str("EffectPerform slot", ir_c_name(ep), "print")
+    assert_valid("value tree", ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "*", b, cd)))
+    assert_valid("perform tree", ir_expr_stmt(0, ep))
+    assert_valid("address tree", ir_expr_stmt(0, eva))
+}
+
+test "every statement kind is constructible with the documented kids and verifies" {
+    ir_reset()
+    let l = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("1"))
+    assert_kind(l, IrKind.Let, 1)
+    let l0 = ir_let(1, 0, "int64_t", "y", SlotForm.InlineWord, -1)
+    assert_kind(l0, IrKind.Let, 0)
+    let clet = ir_cell_let(1, 0, "int64_t", "b_x", SlotForm.InlineWord, int_const("1"))
+    assert_kind(clet, IrKind.CellLet, 1)
+    // The declaration is the allocation, so the node is the pointer while its one kid is
+    // the value the cell is seeded with.
+    assert_eq_str("CellLet declares a pointer", ir_c_spelling(clet), "int64_t*")
+    assert_eq_str("CellLet names the cell", ir_c_name(clet), "_cg_cell_b_x")
+    let clet0 = ir_cell_let(1, 0, "int64_t", "b_y", SlotForm.InlineWord, -1)
+    assert_kind(clet0, IrKind.CellLet, 0)
+    let vlet = ir_volatile_let(1, 0, "int64_t", "v", SlotForm.InlineWord, int_const("1"))
+    assert_kind(vlet, IrKind.VolatileLet, 1)
+    assert_eq_str("VolatileLet keeps the plain spelling", ir_c_spelling(vlet), "int64_t")
+    let vlet0 = ir_volatile_let(1, 0, "int64_t", "w", SlotForm.InlineWord, -1)
+    assert_kind(vlet0, IrKind.VolatileLet, 0)
+    let a = ir_assign(0, ir_cell_ref(1, 0, "int64_t", "b_x", SlotForm.InlineWord), int_const("2"))
+    assert_kind(a, IrKind.Assign, 2)
+    let obj = ir_var_ref(5, 0, "blink_Point*", "p", SlotForm.PointerBoxed)
+    let fs = ir_field_set(0, "x", obj, int_const("3"))
+    assert_kind(fs, IrKind.FieldSet, 2)
+    let es = ir_expr_stmt(0, ir_call_runtime(9, 0, "void", "blink_gc_collect", SlotForm.InlineWord, []))
+    assert_kind(es, IrKind.ExprStmt, 1)
+    let r = ir_return(0, int_var("x"))
+    assert_kind(r, IrKind.Return, 1)
+    let r0 = ir_return(0, -1)
+    assert_kind(r0, IrKind.Return, 0)
+    let brk = ir_break(0)
+    assert_kind(brk, IrKind.Break, 0)
+    let cont = ir_continue(0)
+    assert_kind(cont, IrKind.Continue, 0)
+    let cond = ir_binary(3, 0, "int", "<", int_var("x"), int_const("10"))
+    let i2 = ir_if(0, cond, ir_block(0, [brk]), -1)
+    assert_kind(i2, IrKind.If, 2)
+    let i3 = ir_if(0, ir_var_ref(3, 0, "int", "ok", SlotForm.InlineWord), ir_block(0, [a]), ir_block(0, [cont]))
+    assert_kind(i3, IrKind.If, 3)
+    let lp = ir_loop(0, ir_block(0, [i2, i3]))
+    assert_kind(lp, IrKind.Loop, 1)
+    let sw = ir_switch(0, ir_var_ref(1, 0, "int64_t", "tag", SlotForm.InlineWord),
+        [int_const("0"), ir_block(0, [fs]), int_const("1"), ir_block(0, [es])], ir_block(0, [ir_unreachable(0)]))
+    assert_kind(sw, IrKind.Switch, 6)
+    let sw0 = ir_switch(0, int_var("tag"), [int_const("0"), ir_block(0, [])], -1)
+    assert_kind(sw0, IrKind.Switch, 3)
+    let ws = ir_with_scope(0, "blink_arena_pop", -1, ir_block(0, []))
+    assert_kind(ws, IrKind.WithScope, 1)
+    let ws2 = ir_with_scope(0, "main_File_close", int_var("f"), ir_block(0, []))
+    assert_kind(ws2, IrKind.WithScope, 2)
+    let asc = ir_arena_scope(0, "arena_prev", ir_block(0, []))
+    assert_kind(asc, IrKind.WithScope, 1)
+    assert_eq_str("an arena scope names the arena it was entered from", ir_c_name(asc), "arena_prev")
+    let pn = ir_panic(0, ir_const(2, 0, "blink_str*", "\"boom\""))
+    assert_kind(pn, IrKind.Panic, 1)
+    let pa = ir_panic_at(0, ir_const(2, 0, "blink_str*", "\"boom\""), ir_const(2, 0, "blink_str*", "\"t.bl\""), int_const("7"))
+    assert_kind(pa, IrKind.Panic, 3)
+    let un = ir_unreachable(0)
+    assert_kind(un, IrKind.Unreachable, 0)
+    let tf = ir_trace_frame(0)
+    assert_kind(tf, IrKind.TraceFrame, 0)
+    let hi = ir_handler_install(0, "metrics", ir_var_ref(11, 0, "blink_Metrics_vtable*", "h", SlotForm.InlineWord), ir_block(0, [r0]))
+    assert_kind(hi, IrKind.HandlerInstall, 2)
+    let ph = ir_panic_hook(0, "__blink_main_panic_hook", ir_var_ref(9, 0, "blink_closure*", "f", SlotForm.PointerBoxed), ir_block(0, [ir_unreachable(0)]))
+    assert_kind(ph, IrKind.PanicHook, 2)
+    let body = ir_block(0, [tf, l, l0, clet, clet0, lp, sw, sw0, ws, ws2, hi, ph, pn, pa, un, r])
+    assert_kind(body, IrKind.Block, 16)
+    assert_valid("statement tree", body)
+    let ap_at = [ir_const(2, 0, "const char*", "\"t.bl\""), int_const("3"), int_const("5")]
+    let pce = ir_panic_catch_exit(0, "ap_1")
+    assert_kind(pce, IrKind.PanicCatchExit, 0)
+    assert_eq_str("exit names its frame", ir_c_name(pce), "ap_1")
+    let pc = ir_panic_catch(0, "ap_1", ap_at.get(0).unwrap(), ap_at.get(1).unwrap(), ap_at.get(2).unwrap(), -1,
+        ir_block(0, [ir_if(0, int_var("a"), ir_block(0, [pce]), -1)]))
+    assert_kind(pc, IrKind.PanicCatch, 4)
+    assert_valid("frame with no matcher", pc)
+    let pcm = ir_panic_catch(0, "ap_2", ir_const(2, 0, "const char*", "\"t.bl\""), int_const("4"), int_const("5"),
+        ir_var_ref(2, 0, "const char*", "m", SlotForm.InlineWord), ir_block(0, []))
+    assert_kind(pcm, IrKind.PanicCatch, 5)
+    assert_valid("frame with a matcher", pcm)
+}
+
+test "the arena hands out dense ids, and the record view agrees with the accessors" {
+    ir_reset()
+    assert_eq_int("empty arena", ir_node_count(), 0)
+    let c = ir_const(4, 17, "double", "1.5")
+    let v = ir_var_ref(4, 18, "double", "d", SlotForm.InlineWord)
+    let b = ir_binary(4, 19, "double", "*", c, v)
+    assert_eq_int("ids are dense", b, 2)
+    assert_eq_int("count", ir_node_count(), 3)
+    let n = ir_node(b)
+    assert_eq_str("record kind", ir_kind_name(n.kind), "Binary")
+    assert_eq_int("record tid", n.tid, 4)
+    assert_eq_int("record span", n.span, 19)
+    assert_eq_str("record spelling", n.c_spelling, "double")
+    assert_eq_str("record name", n.c_name, "*")
+    assert_eq_int("record kids", n.kids.len(), 2)
+    assert_eq_int("kid 0", ir_kid(b, 0), c)
+    assert_eq_int("kid 1", ir_kids(b).get(1).unwrap(), v)
+    assert_eq_int("span accessor", ir_span(c), 17)
+    assert_eq_str("spelling accessor", ir_c_spelling(v), "double")
+    assert_eq_int("fresh node is inline", ir_must_materialize(b), 0)
+    ir_mark_materialize(b)
+    assert_eq_int("marked node", ir_must_materialize(b), 1)
+    assert_eq_int("mark is visible through the record", ir_node(b).must_materialize, 1)
+}
+
+// The address of the evidence vector is a node of its own, not a Unary `&`. The vector has
+// no Blink type, so neither does its address; a Unary carrying it would be a value node
+// with no tid, which the verifier rejects by the rule that keeps every other value typed.
+// The kid is the vector it takes the address of, so the pointer-spelling rule reads the
+// operand's spelling exactly as it does for `&`.
+
+fn int_var_evidence_address(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+
+test "the address of the vector is a value kind with no tid and a pointer spelling" {
+    ir_reset()
+    let addr = ir_evidence_address(0, ev_global())
+    assert_eq_str("kind", ir_kind_name(ir_kind(addr)), "EvidenceAddress")
+    assert_eq_int("is a value", if ir_kind_is_value(IrKind.EvidenceAddress) { 1 } else { 0 }, 1)
+    assert_eq_int("one kid", ir_kid_count(addr), 1)
+    assert_eq_str("the kid is the vector", ir_kind_name(ir_kind(ir_kid(addr, 0))), "EvidenceVector")
+    assert_eq_int("no tid", ir_tid(addr), -1)
+    assert_eq_str("spelling", ir_c_spelling(addr), pointer_spelling("blink_ev"))
+    assert_eq_str("the vector owns the name", ir_c_name(addr), "")
+    assert_eq_str("a pointer held inline", ir_slot_form_name(ir_slot_form(addr)), "InlineWord")
+    match ir_kind_from_name("EvidenceAddress") {
+        Some(k) => assert_eq_str("name round-trips", ir_kind_name(k), "EvidenceAddress")
+        None => assert_eq_str("name resolves", "missing", "EvidenceAddress")
+    }
+}
+
+test "the address of the global vector stands where a value is required" {
+    ir_reset()
+    assert_valid("expression statement", ir_expr_stmt(0, ir_evidence_address(0, ev_global())))
+    let call = ir_call_direct(1, 0, "int64_t", "main_work", SlotForm.InlineWord,
+        [ir_const(1, 0, "int64_t", "1"), ir_evidence_address(0, ev_global())])
+    assert_valid("trailing vector argument", ir_expr_stmt(0, call))
+}
+
+test "the verifier holds the address of the vector to its shape" {
+    ir_reset()
+    let typed = ir_new(IrKind.EvidenceAddress, 7, 0, "blink_ev*", "", SlotForm.InlineWord, [ev_global()])
+    assert_rejects_effect_perform("a tid", ir_expr_stmt(0, typed), "no Blink type")
+    let lying = ir_new(IrKind.EvidenceAddress, -1, 0, "blink_ev", "", SlotForm.InlineWord, [ev_global()])
+    assert_rejects_effect_perform("spelled as the vector itself", ir_expr_stmt(0, lying),
+        "the pointer form of its operand's `blink_ev` is `blink_ev*`")
+    let unspelled = ir_new(IrKind.EvidenceAddress, -1, 0, "", "", SlotForm.InlineWord, [ev_global()])
+    assert_rejects_effect_perform("no spelling", ir_expr_stmt(0, unspelled), "empty c_spelling")
+    let bare = ir_new(IrKind.EvidenceAddress, -1, 0, "blink_ev*", "", SlotForm.InlineWord, [])
+    assert_rejects_effect_perform("no operand", ir_expr_stmt(0, bare), "expects 1")
+    let of_local = ir_new(IrKind.EvidenceAddress, -1, 0, "int64_t*", "", SlotForm.InlineWord, [int_var_evidence_address("k")])
+    assert_rejects_effect_perform("operand is a local", ir_expr_stmt(0, of_local), "kid 0 must be the EvidenceVector")
+    let of_param = ir_new(IrKind.EvidenceAddress, -1, 0, "blink_ev**", "", SlotForm.InlineWord, [ev_param()])
+    assert_rejects_effect_perform("operand is the vector parameter", ir_expr_stmt(0, of_param), "already held by pointer")
+}
+
+test "the address of the vector dumps and parses back" {
+    ir_reset()
+    let addr = ir_evidence_address(4, ev_global())
+    let want = [
+        "(EvidenceAddress -1 4 InlineWord 0 \"blink_ev*\" \"\"",
+        "  (EvidenceVector -1 0 Inline 0 \"blink_ev\" \"__blink_ev\"))",
+    ].join("\n")
+    let text = ir_dump(addr)
+    assert_eq_str("dump", text, want)
+    let back = ir_parse(text)
+    assert_eq_str("parsed kind", ir_kind_name(ir_kind(back)), "EvidenceAddress")
+    assert_eq_int("parsed tid", ir_tid(back), -1)
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    assert_valid("parsed tree", ir_expr_stmt(0, back))
+}
+
+fn int_var_inline_rule(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+fn call_f_inline_rule() -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, []) }
+
+
+// The printer prints a value node inline into its parent unless must_materialize is set, so a
+// node the tree reaches twice would be evaluated twice. Lowering must flag it, and the verifier
+// holds lowering to that.
+// The binary flags its left operand so it runs before the right one, so the shared call sits
+// under a negation there to stay unflagged.
+test "a value node reached twice without the flag is rejected" {
+    ir_reset()
+    let shared = call_f_inline_rule()
+    let e = ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "+", ir_unary(1, 0, "int64_t", "-", shared), shared))
+    assert_rejects("shared call", e, "reached twice")
+}
+
+test "a value node reached twice with the flag is accepted" {
+    ir_reset()
+    let shared = call_f_inline_rule()
+    ir_mark_materialize(shared)
+    let e = ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "+", shared, shared))
+    assert_valid("materialised shared call", e)
+}
+
+test "a fresh node is inline by default and a mark is idempotent" {
+    ir_reset()
+    let c = int_const("1")
+    assert_eq_int("default", ir_must_materialize(c), 0)
+    ir_mark_materialize(c)
+    ir_mark_materialize(c)
+    assert_eq_int("marked once", ir_must_materialize(c), 1)
+}
+
+test "sharing across two statements is the same defect as sharing inside one expression" {
+    ir_reset()
+    let shared = int_var_inline_rule("x")
+    let l = ir_let(1, 0, "int64_t", "y", SlotForm.InlineWord, shared)
+    let r = ir_return(0, shared)
+    assert_rejects("shared across statements", ir_block(0, [l, r]), "reached twice")
+    ir_mark_materialize(shared)
+    assert_valid("flagged across statements", ir_block(0, [l, r]))
+}
+
+test "a statement node reached twice is rejected even when flagged" {
+    ir_reset()
+    let stmt = ir_expr_stmt(0, call_f_inline_rule())
+    let cond = ir_var_ref(3, 0, "int", "ok", SlotForm.InlineWord)
+    let blk = ir_block(0, [stmt])
+    let i = ir_if(0, cond, blk, blk)
+    assert_rejects("shared branch block", i, "reached twice")
+    ir_mark_materialize(blk)
+    assert_rejects("flag does not rescue a statement", i, "reached twice")
+}
+
+test "a tree with one use per node needs no flags" {
+    ir_reset()
+    let x = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, call_f_inline_rule())
+    let y = ir_let(1, 0, "int64_t", "y", SlotForm.InlineWord, ir_binary(1, 0, "int64_t", "*", int_var_inline_rule("x"), int_var_inline_rule("x")))
+    let a = ir_assign(0, int_var_inline_rule("y"), ir_binary(1, 0, "int64_t", "-", int_var_inline_rule("y"), int_const("1")))
+    assert_valid("separate VarRef nodes per use", ir_block(0, [x, y, a, ir_return(0, int_var_inline_rule("y"))]))
+}
+
+// A unit's C carries the line and column of nodes in other sources, and a body edit there
+// moves them without changing that source's interface. So each read through ir_line and
+// ir_col, and each ir_note_source, marks the node's source as one the unit read.
+
+fn src_two_fns() -> Str {
+    #"fn first_fn() -> Int { 1 }
+
+fn second_fn() -> Int { 2 }
+
+fn main() {
+    let _v = first_fn() + second_fn()
+}
+"#
+}
+
+// The two fns as source ranges: first_fn's node starts range 0, second_fn's starts range 1.
+fn track_two_fns() -> (Int, Int) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let _p = probe("line_col_marks", src_two_fns())
+    let a = fn_decl_of("first_fn")
+    let b = fn_decl_of("second_fn")
+    assert(a < b)
+    ir_reset()
+    ir_track_sources([a, b], [b, node_count()])
+    assert_eq(ir_sources_read().len(), 0)
+    (a, b)
+}
+
+test "ir_line marks the source of the node it reads" {
+    let (_a, b) = track_two_fns()
+    assert_eq(ir_line(b), node_line(b))
+    assert_eq(ir_sources_read(), [1])
+    ir_track_sources([], [])
+    ir_reset()
+}
+
+test "ir_col marks the source of the node it reads" {
+    let (a, _b) = track_two_fns()
+    assert_eq(ir_col(a), node_col(a))
+    assert_eq(ir_sources_read(), [0])
+    ir_track_sources([], [])
+    ir_reset()
+}
+
+test "ir_note_source marks the source of the node it names" {
+    let (_a, b) = track_two_fns()
+    ir_note_source(b)
+    assert_eq(ir_sources_read(), [1])
+    ir_track_sources([], [])
+    ir_reset()
+}
+
+// A file of a split unit reads each line from its module's table, so that a line added above
+// a function changes the table and not each chunk below the edit. ir_line_text gives such a
+// file the next index of the table and records the line there; outside a split file it
+// gives the line as a number. The table holds through ir_reset, which a file's emit calls
+// for each body.
+
+fn two_fns() -> (Int, Int) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let _p = probe("line_text_table", src_two_fns())
+    (fn_decl_of("first_fn"), fn_decl_of("second_fn"))
+}
+
+test "outside a split file a line is written as its number" {
+    let (a, _b) = two_fns()
+    assert_eq(ir_line_text(a), "{node_line(a)}")
+    assert_eq(ir_pos_take(), [])
+}
+
+test "in a split file each line takes the next index of the table" {
+    let (a, b) = two_fns()
+    ir_pos_begin("__blink_pos_m_head")
+    assert_eq(ir_line_text(b), "__blink_pos_m_head[0]")
+    ir_reset()
+    assert_eq(ir_line_text(a), "__blink_pos_m_head[1]")
+    assert_eq(ir_line_text(b), "__blink_pos_m_head[2]")
+    assert_eq(ir_pos_take(), [node_line(b), node_line(a), node_line(b)])
+    assert_eq(ir_line_text(a), "{node_line(a)}")
+}
+
+// The scope rule is worth nothing unless a real tree is held to it. The statement
+// stage lowers whole function bodies, so each body is verified in the frame its
+// parameters provide: every VarRef the stage emits must resolve to an enclosing Let
+// or to one of those parameters, under the C name the signature declares.
+//
+// A body that reads a name nothing declares is how a dropped Let or an undrained
+// buffer reaches the printer, and this is where that shows up first.
+
+fn probe_src() -> Str {
+    #"type Point { x: Int, y: Int }
+type Shape { Circle { r: Int }, Dot }
+fn add(a: Int, b: Int) -> Int {
+    let s = a + b
+    s
+}
+fn loops(n: Int) -> Int {
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let step = i * 2
+        acc = acc + step
+        i = i + 1
+    }
+    if acc > 3 {
+        let big = acc
+        return big
+    }
+    acc
+}
+fn iterate(xs: List[Int]) -> Int {
+    let mut total = 0
+    for x in xs {
+        total = total + x
+    }
+    for j in 0..3 {
+        total = total + j
+    }
+    total
+}
+fn matches(sh: Shape, p: Point) -> Int {
+    let m = match sh {
+        Shape.Circle { r } => r
+        Shape.Dot => p.x
+    }
+    let t = (1, 2)
+    match t {
+        (l, r) => l + r + m
+    }
+}
+fn scoped_res(path: Str) -> Int {
+    let mut seen = 0
+    with ffi.scope() as sc {
+        let cell: Ptr[Int] = sc.alloc()
+        seen = 1
+    }
+    seen
+}
+fn main() {
+    assert(add(1, 2) == 3)
+    assert(loops(3) >= 0)
+    assert(iterate([1, 2]) == 6)
+    assert(matches(Shape.Dot, Point { x: 1, y: 2 }) >= 0)
+    assert(scoped_res("p") == 1)
+}
+"#
+}
+
+fn find_fn(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn param_names(f: Int) -> List[Str] {
+    let ps = node_params(f)
+    let mut out: List[Str] = []
+    if ps == -1 { return out }
+    let mut i = 0
+    while i < sublist_length(ps) {
+        out.push(c_local_name(node_name(sublist_get(ps, i))))
+        i = i + 1
+    }
+    out
+}
+
+fn var_ref_count(dump: Str) -> Int {
+    let mut n = 0
+    let mut rest = dump
+    while rest.contains("VarRef") {
+        n = n + 1
+        rest = rest.byte_slice(rest.byte_index_of("VarRef", 0).unwrap() + 6, rest.byte_len())
+    }
+    n
+}
+
+fn compile_probe(path: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        ir_reset()
+        layout_reset()
+        cg_stmt_reset()
+        diag_reset()
+        fs.write(path, probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+    }
+}
+
+test "every lowered body reads only names its own lets or its parameters declare" {
+    with handler Diag {} {
+        compile_probe("build/ir_lowered_frame_probe.bl")
+        let mut reads = 0
+        for name in ["add", "loops", "iterate", "matches", "scoped_res", "main"] {
+            let f = find_fn(name)
+            assert(f >= 0)
+            let root = lower_fn(f)
+            let errs = ir_verify_in_frame(root, param_names(f))
+            if errs.len() > 0 {
+                io.println("FAIL: {name}: {errs.join(" | ")}")
+                io.println(ir_dump(root))
+            }
+            assert_eq(errs.len(), 0)
+            reads = reads + var_ref_count(ir_dump(root))
+        }
+        // A stage that emitted no VarRef at all would satisfy the rule by saying nothing,
+        // so the count is part of the claim.
+        if reads < 10 { io.println("FAIL: only {reads} VarRef nodes lowered; the scope rule went unexercised") }
+        assert(reads >= 10)
+    }
+}
+
+// A node's kids and its named slots are copied into the arena when the node is built, and a
+// body's storage is released when the next body starts. Whatever shape that storage takes,
+// each node must read back exactly what it was built with: no caller list it was built from,
+// no node built after it, and no node of a released body may change what it reads.
+
+fn int_const_node_kids(n: Int) -> Int { ir_const(1, 0, "int64_t", "{n}") }
+
+// Every way a reader can see a node's kids must agree with the list it was built from.
+fn assert_kids(label: Str, id: Int, want: List[Int]) ! IO.Print {
+    assert_eq_int("{label} count", ir_kid_count(id), want.len())
+    let copied = ir_kids(id)
+    let record = ir_node(id).kids
+    assert_eq_int("{label} ir_kids len", copied.len(), want.len())
+    assert_eq_int("{label} record len", record.len(), want.len())
+    let mut i = 0
+    while i < want.len() {
+        let w = want.get(i).unwrap()
+        assert_eq_int("{label} kid {i}", ir_kid(id, i), w)
+        assert_eq_int("{label} ir_kids {i}", copied.get(i).unwrap(), w)
+        assert_eq_int("{label} record {i}", record.get(i).unwrap(), w)
+        i += 1
+    }
+}
+
+// The kids of node k: k leaves, so the counts cross every small size and the growth of any
+// fixed-size storage.
+fn build_wide(k: Int) -> List[Int] {
+    let mut kids: List[Int] = []
+    let mut j = 0
+    while j < k {
+        kids.push(int_const_node_kids(k * 100 + j))
+        j += 1
+    }
+    kids
+}
+
+test "the kids of many nodes of every width read back after later nodes are built" {
+    ir_reset()
+    ir_begin_body()
+    let mut parents: List[Int] = []
+    let mut wants: List[List[Int]] = []
+    let mut k = 0
+    while k < 20 {
+        let kids = build_wide(k)
+        parents.push(ir_block(0, kids))
+        wants.push(kids)
+        k += 1
+    }
+    let mut i = 0
+    while i < parents.len() {
+        assert_kids("width {i}", parents.get(i).unwrap(), wants.get(i).unwrap())
+        i += 1
+    }
+}
+
+test "every constructor shape keeps its kids in order" {
+    ir_reset()
+    ir_begin_body()
+    let a = int_const_node_kids(1)
+    let b = int_const_node_kids(2)
+    let c = int_const_node_kids(3)
+    let d = int_const_node_kids(4)
+    assert_kids("indirect call", ir_call_indirect(1, 0, "int64_t", SlotForm.InlineWord, a, [b, c]), [a, b, c])
+    assert_kids("enum", ir_enum_new(1, 0, "E", 77, "V", a, [b, c, d]), [a, b, c, d])
+    assert_kids("switch with default", ir_switch(0, a, [b, c], d), [a, b, c, d])
+    assert_kids("switch without default", ir_switch(0, a, [b, c], -1), [a, b, c])
+    assert_kids("catch with matcher", ir_panic_catch(0, "f", a, b, c, d, a), [a, b, c, d, a])
+    assert_kids("catch without matcher", ir_panic_catch(0, "f", a, b, c, -1, d), [a, b, c, d])
+    assert_kids("if with else", ir_if(0, a, b, c), [a, b, c])
+    assert_kids("if without else", ir_if(0, a, b, -1), [a, b])
+}
+
+test "a scratch list reused for two nodes does not rewrite the first" {
+    ir_reset()
+    ir_begin_body()
+    let a = int_const_node_kids(1)
+    let b = int_const_node_kids(2)
+    let c = int_const_node_kids(3)
+    let mut scratch: List[Int] = [a, b]
+    let first = ir_call_direct(1, 0, "int64_t", "f", SlotForm.InlineWord, scratch)
+    scratch.set(0, c)
+    scratch.push(a)
+    let second = ir_call_direct(1, 0, "int64_t", "g", SlotForm.InlineWord, scratch)
+    scratch.clear()
+    scratch.push(b)
+    assert_kids("first", first, [a, b])
+    assert_kids("second", second, [c, b, a])
+}
+
+test "a list returned by ir_kids is the caller's own" {
+    ir_reset()
+    ir_begin_body()
+    let a = int_const_node_kids(1)
+    let b = int_const_node_kids(2)
+    let blk = ir_block(0, [a, b])
+    let mut got = ir_kids(blk)
+    got.set(0, b)
+    got.push(a)
+    assert_kids("block", blk, [a, b])
+}
+
+test "pinned nodes and the current body read right across many body releases" {
+    ir_reset()
+    let p1 = int_const_node_kids(1)
+    let p2 = int_const_node_kids(2)
+    let pinned = ir_block(0, [p1, p2])
+    let pinned_closure = ir_closure_new(1, 0, "blink_closure*", "f_pinned", "descs_p", "promote_p", [p1])
+    let mut round = 0
+    while round < 6 {
+        ir_begin_body()
+        let kids = build_wide(round + 3)
+        let blk = ir_block(0, kids)
+        // A body bigger than the one before it, so storage kept from an earlier body grows.
+        let more = build_wide(round * 5)
+        let blk2 = ir_block(0, more)
+        assert_kids("round {round} block", blk, kids)
+        assert_kids("round {round} second block", blk2, more)
+        assert_kids("round {round} pinned", pinned, [p1, p2])
+        assert_eq_str("round {round} pinned descs", ir_capture_descs(pinned_closure), "descs_p")
+        round += 1
+    }
+    assert_kids("pinned after the bodies", pinned, [p1, p2])
+    assert_eq_str("pinned promoter", ir_promoter(pinned_closure), "promote_p")
+}
+
+test "a node of a later body does not inherit the slots of the node a released body put at its index" {
+    ir_reset()
+    ir_begin_body()
+    let e = ir_enum_new(1, 0, "E", 42, "V", int_const_node_kids(0), [])
+    let m = ir_container_new(1, 0, "blink_map*", "blink_map_new", "kops_t", [])
+    let cl = ir_closure_new(1, 0, "blink_closure*", "f", "descs_t", "promote_t", [])
+    ir_mark_materialize(m)
+    assert_eq_int("enum decl", ir_decl(e), 42)
+    assert_eq_str("map kops", ir_kops_table(m), "kops_t")
+    assert_eq_int("map mark", ir_must_materialize(m), 1)
+    ir_begin_body()
+    let mut fresh: List[Int] = []
+    let mut i = 0
+    while i < 6 {
+        fresh.push(int_const_node_kids(i))
+        i += 1
+    }
+    for id in fresh {
+        assert_eq_int("fresh {id} decl", ir_decl(id), -1)
+        assert_eq_str("fresh {id} kops", ir_kops_table(id), "")
+        assert_eq_str("fresh {id} descs", ir_capture_descs(id), "")
+        assert_eq_str("fresh {id} promoter", ir_promoter(id), "")
+        assert_eq_int("fresh {id} mark", ir_must_materialize(id), 0)
+        assert_eq_int("fresh {id} kids", ir_kid_count(id), 0)
+    }
+    assert_eq_str("closure c_name was its own", ir_c_name(fresh.get(2).unwrap()), "2")
+    assert(cl < fresh.get(0).unwrap())
+}
+
+test "a slot set on one node leaves its neighbours alone" {
+    ir_reset()
+    ir_begin_body()
+    let before = int_const_node_kids(1)
+    let m = ir_container_new(1, 0, "blink_map*", "blink_map_new", "kops_t", [before])
+    let after = int_const_node_kids(2)
+    ir_mark_materialize(m)
+    assert_eq_str("before kops", ir_kops_table(before), "")
+    assert_eq_str("after kops", ir_kops_table(after), "")
+    assert_eq_int("before mark", ir_must_materialize(before), 0)
+    assert_eq_int("after mark", ir_must_materialize(after), 0)
+    assert_kids("container", m, [before])
+}
+
+test "reading the kids of a released node is an internal compiler error" {
+    ir_reset()
+    ir_begin_body()
+    let old = ir_block(0, [int_const_node_kids(1)])
+    ir_begin_body()
+    let _ = ir_block(0, [int_const_node_kids(2), int_const_node_kids(3)])
+    assert_panics(matching: "released") {
+        let _ = ir_kid_count(old)
+    }
+    assert_panics(matching: "released") {
+        let _ = ir_kid(old, 0)
+    }
+    assert_panics(matching: "released") {
+        let _ = ir_kids(old)
+    }
+}
+
+test "a kid index past a node's kids stops instead of reading the next node's" {
+    ir_reset()
+    ir_begin_body()
+    let a = int_const_node_kids(1)
+    let first = ir_block(0, [a])
+    let _ = ir_block(0, [int_const_node_kids(2), int_const_node_kids(3)])
+    assert_panics(matching: "out of bounds") {
+        let _ = ir_kid(first, 1)
+    }
+    assert_panics(matching: "out of bounds") {
+        let _ = ir_kid(first, -1)
+    }
+}
+
+test "a raw node keeps kids the per-kind constructors would refuse" {
+    ir_reset()
+    ir_begin_body()
+    let raw = ir_new(IrKind.Block, -1, 0, "", "", SlotForm.Inline, [5, -3, 99])
+    assert_kids("raw", raw, [5, -3, 99])
+}
+
+// C leaves the order of a call's arguments and of an operator's operands unspecified, and
+// Blink evaluates them left to right (§2.22). The IR constructors flag an operand that must
+// run before a sibling, and ir_operand_stable says which values read the same wherever
+// among their siblings they run. ir_does_work says which may call code at all.
+
+fn int_global(name: Str) -> Int { ir_global_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+fn call_f_operand_order(args: List[Int]) -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, args) }
+
+test "a constant, a local and arithmetic over them are stable" {
+    ir_reset()
+    assert(ir_operand_stable(int_const("1")))
+    assert(ir_operand_stable(int_var_inline_rule("a")))
+    assert(ir_operand_stable(ir_binary(1, 0, "int64_t", "+", int_var_inline_rule("a"), int_const("1"))))
+}
+
+test "a call, a global and a dereference are not stable" {
+    ir_reset()
+    assert(!ir_operand_stable(call_f_operand_order([])))
+    assert(!ir_operand_stable(int_global("g")))
+    assert(!ir_operand_stable(ir_unary(1, 0, "int64_t", "*", int_var_inline_rule("p"))))
+    assert(ir_operand_stable(ir_unary(1, 0, "int64_t", "-", int_var_inline_rule("a"))))
+}
+
+test "two calls as arguments flag the first so it runs first" {
+    ir_reset()
+    let first = call_f_operand_order([])
+    let second = call_f_operand_order([])
+    let _outer = call_f_operand_order([first, second])
+    assert_eq(ir_must_materialize(first), 1)
+    assert_eq(ir_must_materialize(second), 0)
+}
+
+test "a global read before a call is flagged so the call cannot change it first" {
+    ir_reset()
+    let read = int_global("g")
+    let work = call_f_operand_order([])
+    let _outer = call_f_operand_order([read, work])
+    assert_eq(ir_must_materialize(read), 1)
+    assert_eq(ir_must_materialize(work), 0)
+}
+
+test "a local beside a call stays inline" {
+    ir_reset()
+    let local = int_var_inline_rule("a")
+    let work = call_f_operand_order([])
+    let _outer = ir_binary(1, 0, "int64_t", "+", local, work)
+    assert_eq(ir_must_materialize(local), 0)
+    assert_eq(ir_must_materialize(work), 0)
+}
+
+test "the right side of a short circuit is not an operand" {
+    ir_reset()
+    let left = call_f_operand_order([])
+    let right = call_f_operand_order([])
+    let _outer = ir_binary(1, 0, "bool", "&&", left, right)
+    assert_eq(ir_must_materialize(left), 0)
+}
+
+test "a call anywhere inside a statement is work, and a read alone is not" {
+    ir_reset()
+    assert(!ir_does_work(ir_let(1, 0, "int64_t", "t", SlotForm.InlineWord, int_global("g"))))
+    assert(ir_does_work(ir_let(1, 0, "int64_t", "t", SlotForm.InlineWord, ir_binary(1, 0, "int64_t", "+", int_var_inline_rule("a"), call_f_operand_order([])))))
+}
+
+// The driver releases each body's IR nodes once that body is printed, and keeps the nodes
+// lowered before the first body (the deferred global initializers) for the whole unit.
+// A read of a released id must stop the compiler; reading the node the next body put in
+// that place instead would print the wrong C without a word.
+
+fn call_f_released_body() -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, []) }
+fn body_of(value: Int) -> Int { ir_block(0, [ir_expr_stmt(0, call_f_released_body()), ir_return(0, value)]) }
+
+
+test "reading a node of a released body is an internal compiler error" {
+    ir_reset()
+    ir_begin_body()
+    let old = int_const("1")
+    ir_begin_body()
+    let _ = int_const("2")
+    assert_panics(matching: "released") {
+        let _ = ir_kind(old)
+    }
+}
+
+test "an id is not reused by the body after the one that released it" {
+    ir_reset()
+    ir_begin_body()
+    let old = int_const("1")
+    ir_begin_body()
+    let fresh = int_const("2")
+    assert(fresh > old)
+    assert_eq(ir_c_name(fresh), "2")
+}
+
+test "nodes built before the first body outlive every body of the unit" {
+    ir_reset()
+    let pinned = int_const("7")
+    let mut i = 0
+    while i < 5 {
+        ir_begin_body()
+        assert_valid_address_spelled("body {i}", body_of(int_const("{i}")))
+        i += 1
+    }
+    assert_eq(ir_c_name(pinned), "7")
+    // A tree built after the bodies may still name the pinned node, as the global init
+    // function names the deferred initializers.
+    assert_valid_address_spelled("late tree over a pinned node", ir_block(0, [ir_return(0, pinned)]))
+}
+
+test "the verifier reports a kid of a released body instead of reading it" {
+    ir_reset()
+    ir_begin_body()
+    let old = int_const("1")
+    ir_begin_body()
+    // Built raw: a per-kind constructor reads its kids, and the point is what the verifier does.
+    let ret = ir_new(IrKind.Return, -1, 0, "", "", SlotForm.Inline, [old])
+    let root = ir_new(IrKind.Block, -1, 0, "", "", SlotForm.Inline, [ret])
+    let errs = ir_verify(root)
+    assert(errs.len() > 0)
+    assert(errs.get(0).unwrap().contains("out of range"))
+}
+
+test "a reset starts the ids again from zero" {
+    ir_reset()
+    ir_begin_body()
+    let _ = int_const("1")
+    ir_begin_body()
+    ir_reset()
+    assert_eq(ir_node_count(), 0)
+    assert_eq(int_const("3"), 0)
+}
+
+// A read that answers a carrier has to say "absent" with something the value cannot say:
+// a map slot holding 0 is the same null the runtime answers for a key it does not hold.
+// The runtime already separates the two questions, so the read is a probe and a value, and
+// what was missing between them was a conditional. Select is that conditional and nothing
+// more: it names no container, so the same node carries a bounds-checked list read.
+
+fn map_var() -> Int { ir_var_ref(20, 0, "blink_map*", "m", SlotForm.PointerBoxed) }
+fn key_var() -> Int { ir_var_ref(3, 0, "const char*", "k", SlotForm.InlineWord) }
+
+// `blink_map_has(m, k)`: the present test, which the value it guards cannot supply.
+fn slot_probe() -> Int {
+    ir_call_runtime(1, 0, "int64_t", "blink_map_has", SlotForm.InlineWord, [map_var(), key_var()])
+}
+
+// The shape a keyed read lowers to, with the carrier arms stood in for by constants so the
+// row measures the conditional and not the carrier.
+fn keyed_read() -> Int {
+    ir_select(1, 0, "int64_t", SlotForm.InlineWord, slot_probe(), ir_const(1, 0, "int64_t", "1"), ir_const(1, 0, "int64_t", "0"))
+}
+
+test "a conditional between two values is a kind of its own" {
+    ir_reset()
+    let s = keyed_read()
+    assert_eq_str("kind", ir_kind_name(ir_kind(s)), "Select")
+    assert_eq_int("it is a value", if ir_kind_is_value(IrKind.Select) { 1 } else { 0 }, 1)
+    assert_eq_int("the name resolves back", match ir_kind_from_name("Select") { Some(_k) => 1 None => 0 }, 1)
+    let mut listed = 0
+    for k in ir_all_kinds() {
+        if ir_kind_name(k) == "Select" { listed += 1 }
+    }
+    assert_eq_int("listed once in the kind table", listed, 1)
+}
+
+test "a conditional holds its test and its two answers in that order" {
+    ir_reset()
+    let s = keyed_read()
+    assert_eq_int("test and both answers", ir_kid_count(s), 3)
+    assert_eq_str("the test comes first", ir_kind_name(ir_kind(ir_kid(s, 0))), "CallRuntime")
+    assert_eq_str("spelled at the type it answers", ir_c_spelling(s), "int64_t")
+    assert_eq_str("held as the answer is held", ir_slot_form_name(ir_slot_form(s)), "InlineWord")
+    assert_eq_int("it verifies", ir_verify(s).len(), 0)
+}
+
+test "the arity table admits three kids and nothing else" {
+    ir_reset()
+    let two = ir_new(IrKind.Select, 1, 0, "int64_t", "", SlotForm.InlineWord, [slot_probe(), ir_const(1, 0, "int64_t", "1")])
+    let errs = ir_verify(ir_expr_stmt(0, two))
+    let mut hit = 0
+    for e in errs { if e.contains("expects 3 kids") { hit += 1 } }
+    if hit == 0 { io.println("FAIL: a two-kid conditional was accepted; got: {errs.join(" | ")}") }
+    assert_eq_int("a two-kid conditional is rejected", if hit > 0 { 1 } else { 0 }, 1)
+}
+
+test "a conditional prints as a C conditional over its three kids" {
+    with handler Diag {} {
+        ir_reset()
+        print_reset()
+        assert_eq_str("print shape", print_expr(keyed_read()), "(blink_map_has(m, k) ? 1 : 0)")
+    }
+}
+
+// C's `?:` skips the answer it does not take, and a statement the printer binds for that
+// answer is written before the operator and runs regardless. This is the rule `&&` and
+// `||` already carry; a conditional reaches one of two answers, so both are guarded.
+test "an answer that binds a statement is rejected because the conditional skips it" {
+    ir_reset()
+    let heavy = ir_container_new(20, 0, "blink_list*", "blink_list_new", "", [ir_const(1, 0, "int64_t", "1")])
+    let taken = ir_select(20, 0, "blink_list*", SlotForm.PointerBoxed, slot_probe(), heavy, ir_var_ref(20, 0, "blink_list*", "e", SlotForm.PointerBoxed))
+    let errs = ir_verify(taken)
+    let mut hit = 0
+    for e in errs { if e.contains("binds a statement the conditional cannot skip") { hit += 1 } }
+    if hit == 0 { io.println("FAIL: an answer binding a statement was accepted; got: {errs.join(" | ")}") }
+    assert_eq_int("the taken answer is guarded", if hit > 0 { 1 } else { 0 }, 1)
+
+    ir_reset()
+    let marked = ir_call_runtime(1, 0, "int64_t", "blink_len", SlotForm.InlineWord, [])
+    ir_mark_materialize(marked)
+    let untaken = ir_select(1, 0, "int64_t", SlotForm.InlineWord, slot_probe(), ir_const(1, 0, "int64_t", "1"), marked)
+    let errs2 = ir_verify(untaken)
+    let mut hit2 = 0
+    for e in errs2 { if e.contains("binds a statement the conditional cannot skip") { hit2 += 1 } }
+    if hit2 == 0 { io.println("FAIL: the untaken answer was left unguarded; got: {errs2.join(" | ")}") }
+    assert_eq_int("the untaken answer is guarded too", if hit2 > 0 { 1 } else { 0 }, 1)
+}
+
+// The exception the short-circuit rule carries: a mark on a NAME says the tree reads that
+// node twice, and the temporary the printer takes for it copies a name, which runs the
+// same whichever answer the conditional reaches.
+test "a marked name may be either answer: reading it runs nothing" {
+    ir_reset()
+    let marked = ir_var_ref(1, 0, "int64_t", "z", SlotForm.InlineWord)
+    ir_mark_materialize(marked)
+    let both = ir_select(1, 0, "int64_t", SlotForm.InlineWord, slot_probe(), marked, marked)
+    let errs = ir_verify(both)
+    let mut hit = 0
+    for e in errs { if e.contains("binds a statement the conditional cannot skip") { hit += 1 } }
+    if hit > 0 { io.println("FAIL: a marked name was refused; got: {errs.join(" | ")}") }
+    assert_eq_int("a marked name is accepted on both sides", hit, 0)
+}
+
+test "a conditional round-trips through dump and parse" {
+    ir_reset()
+    let text = ir_dump(keyed_read())
+    let back = ir_parse(text)
+    assert_eq_int("parsed", if back >= 0 { 1 } else { 0 }, 1)
+    assert_eq_str("kind survives", ir_kind_name(ir_kind(back)), "Select")
+    assert_eq_int("all three kids survive", ir_kid_count(back), 3)
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+}
+
+// C's && and || skip their right operand, but a node the printer binds to a temporary
+// (a Box, a filled ContainerNew or ClosureNew, or anything but a name marked to
+// materialise) writes its statements before the operator, so they run whether or not the
+// test passes. A
+// lowering that meets one on the right of a short-circuit operator must guard it with a
+// temp and an `if`; a Binary that still holds one is a tree the printer cannot order.
+
+fn bool_var(name: Str) -> Int { ir_var_ref(2, 0, "int", name, SlotForm.InlineWord) }
+fn boxed_int() -> Int { ir_box(1, 0, "int64_t*", "int64_t", int_const("7")) }
+
+fn errors_of(root: Int) -> Str { ir_verify(root).join(" | ") }
+
+fn assert_rejected(label: Str, root: Int, saying: Str) ! IO.Print {
+    let got = errors_of(root)
+    if !got.contains(saying) { io.println("FAIL: {label}: errors '{got}' do not say '{saying}'") }
+    assert(got.contains(saying))
+}
+
+fn assert_verifies(label: Str, root: Int) ! IO.Print {
+    let got = errors_of(root)
+    if got != "" { io.println("FAIL: {label}: unexpected errors '{got}'") }
+    assert_eq(got, "")
+}
+
+test "a Box binds a statement and a Const or VarRef does not" {
+    ir_reset()
+    assert(ir_binds_statement(boxed_int()))
+    assert(!ir_binds_statement(int_const("1")))
+    assert(!ir_binds_statement(bool_var("a")))
+}
+
+test "a Box anywhere below the node counts, not only at the top" {
+    ir_reset()
+    let under = ir_binary(2, 0, "int", "==", boxed_int(), int_const("0"))
+    assert(ir_binds_statement(under))
+}
+
+test "a filled container or closure binds, an empty one does not" {
+    ir_reset()
+    assert(ir_binds_statement(ir_container_new(3, 0, "blink_list*", "blink_list_new", "", [int_const("1")])))
+    assert(!ir_binds_statement(ir_container_new(3, 0, "blink_list*", "blink_list_new", "", [])))
+    assert(ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", "", "", [bool_var("c")])))
+    assert(!ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", "", "", [])))
+}
+
+test "a node marked to materialise binds" {
+    ir_reset()
+    let call = ir_call_runtime(1, 0, "int64_t", "blink_len", SlotForm.InlineWord, [])
+    assert(!ir_binds_statement(call))
+    ir_mark_materialize(call)
+    assert(ir_binds_statement(call))
+}
+
+// A name is already produced, so the temporary the printer takes for it copies a name and
+// runs the same on either side of the operator. The mark is there to tell the verifier the
+// tree reads the node twice, which a lowering that binds an operand once and then reads it
+// both to test and to report has to say.
+test "a mark on a name binds nothing, and the operator still takes it on the right" {
+    ir_reset()
+    let name = bool_var("pa_r")
+    ir_mark_materialize(name)
+    assert(!ir_binds_statement(name))
+    assert_verifies("marked name on the right of ||", ir_binary(2, 0, "int", "||", bool_var("pa_l"), name))
+    let call = ir_call_runtime(2, 0, "int", "blink_ready", SlotForm.InlineWord, [])
+    ir_mark_materialize(call)
+    assert_rejected("marked call on the right of ||", ir_binary(2, 0, "int", "||", bool_var("pa_l"), call),
+        "right operand of `||` binds a statement the operator cannot skip")
+}
+
+test "a short-circuit operator whose right operand binds a statement is rejected" {
+    ir_reset()
+    let rhs = ir_binary(2, 0, "int", "==", boxed_int(), int_const("0"))
+    let and = ir_binary(2, 0, "int", "&&", bool_var("a"), rhs)
+    assert_rejected("&&", and, "right operand of `&&` binds a statement the operator cannot skip")
+    let or = ir_binary(2, 0, "int", "||", bool_var("a"), boxed_int())
+    assert_rejected("||", or, "right operand of `||` binds a statement the operator cannot skip")
+}
+
+test "the left operand may bind a statement: it always runs" {
+    ir_reset()
+    let lhs = ir_binary(2, 0, "int", "==", boxed_int(), int_const("0"))
+    assert_verifies("box on the left", ir_binary(2, 0, "int", "&&", lhs, bool_var("b")))
+}
+
+test "an operator that does not short-circuit takes a binding operand on either side" {
+    ir_reset()
+    assert_verifies("+", ir_binary(1, 0, "int64_t", "+", int_const("1"), ir_binary(1, 0, "int64_t", "*", boxed_int(), int_const("2"))))
+    assert_verifies("==", ir_binary(2, 0, "int", "==", int_const("1"), boxed_int()))
+}
+
+test "a cyclic right operand is reported as a cycle, the walk does not recurse without end" {
+    ir_reset()
+    let lhs = int_const("1")
+    let self_id = ir_node_count()
+    let cyclic = ir_binary(2, 0, "int", "==", lhs, self_id)
+    assert(cyclic == self_id)
+    assert(!ir_binds_statement(cyclic))
+    assert_rejected("cycle under &&", ir_binary(2, 0, "int", "&&", bool_var("a"), cyclic), "cycle")
+}
+
+// The name exception has one answer for the three stages that ask it: this rule, the
+// printer before it binds a value it reads twice, and the operator seam before it binds an
+// operand a guard must also read.
+test "a name is the two kinds that print as one, and nothing else" {
+    ir_reset()
+    assert(ir_kind_is_name(ir_kind(bool_var("nm_a"))))
+    assert(ir_kind_is_name(IrKind.GlobalRef))
+    assert(!ir_kind_is_name(ir_kind(int_const("7"))))
+    assert(!ir_kind_is_name(ir_kind(boxed_int())))
+    assert(!ir_kind_is_name(IrKind.Binary))
+}
+
+fn scope_var() -> Int { ir_var_ref(14, 0, "blink_list*", "s", SlotForm.PointerBoxed) }
+
+// `scope.alloc()`: room for one cell.
+fn one_cell() -> Int { ir_sized_alloc(15, 0, "int64_t*", "int64_t", scope_var(), ir_const(1, 0, "int64_t", "1")) }
+
+// `scope.alloc_n(n)`: room for as many cells as the count says.
+fn n_cells() -> Int {
+    ir_sized_alloc(15, 0, "blink_Pollfd*", "blink_Pollfd", scope_var(), ir_var_ref(1, 0, "int64_t", "n", SlotForm.InlineWord))
+}
+
+test "a sized allocation is a kind of its own, not a Box" {
+    ir_reset()
+    let a = one_cell()
+    assert_eq_str("kind", ir_kind_name(ir_kind(a)), "SizedAlloc")
+    assert_eq_int("it is a value", if ir_kind_is_value(IrKind.SizedAlloc) { 1 } else { 0 }, 1)
+    assert_eq_int("the name resolves back", match ir_kind_from_name("SizedAlloc") { Some(_k) => 1 None => 0 }, 1)
+    let mut listed = 0
+    for k in ir_all_kinds() {
+        if ir_kind_name(k) == "SizedAlloc" { listed += 1 }
+    }
+    assert_eq_int("listed once in the kind table", listed, 1)
+}
+
+test "a sized allocation names the element it takes room for and the scope that frees it" {
+    ir_reset()
+    let a = one_cell()
+    assert_eq_str("the value is held as a pointer", ir_slot_form_name(ir_slot_form(a)), "PointerBoxed")
+    assert_eq_str("spelled at its own pointer type", ir_c_spelling(a), "int64_t*")
+    assert_eq_str("the element is the sizeof operand", ir_c_name(a), "int64_t")
+    assert_eq_int("scope and count", ir_kid_count(a), 2)
+    assert_eq_str("the scope comes first", ir_c_name(ir_kid(a, 0)), "s")
+    assert_eq_str("the count comes second", ir_c_name(ir_kid(a, 1)), "1")
+    assert_eq_int("it verifies", ir_verify(a).len(), 0)
+}
+
+// One node shape serves both spellings: an array differs from a single cell in the count
+// operand and in nothing else, so nothing downstream has to know which one was written.
+test "an array allocation differs from a single cell only in the count operand" {
+    ir_reset()
+    let many = n_cells()
+    assert_eq_str("same kind", ir_kind_name(ir_kind(many)), "SizedAlloc")
+    assert_eq_int("same kid count", ir_kid_count(many), 2)
+    assert_eq_str("the count is the operand the call gave", ir_c_name(ir_kid(many, 1)), "n")
+    assert_eq_int("it verifies", ir_verify(many).len(), 0)
+}
+
+test "a sized allocation round-trips through dump and parse" {
+    ir_reset()
+    let text = ir_dump(n_cells())
+    let back = ir_parse(text)
+    assert_eq_int("parsed", if back >= 0 { 1 } else { 0 }, 1)
+    assert_eq_str("kind survives", ir_kind_name(ir_kind(back)), "SizedAlloc")
+    assert_eq_str("element survives", ir_c_name(back), "blink_Pollfd")
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+}
+
+// A lowering whose answer its caller keys on directly, and then throws away, must mark no
+// source as read by the unit: between ir_sources_pause and ir_sources_resume a node built in
+// any range marks nothing, and resume brings back the record as it was, with the marks made
+// before the pause, so marks go on after it.
+
+test "ir_sources_pause marks no source until ir_sources_resume brings the record back" {
+    ir_reset()
+    ir_track_sources([0, 10, 20], [10, 20, 30])
+    let _a = ir_const(0, 3, "int64_t", "1")
+    let track = ir_sources_pause()
+    let _b = ir_const(0, 12, "int64_t", "2")
+    let _c = ir_const(0, 25, "int64_t", "3")
+    assert_eq(ir_sources_read().len(), 0)
+    ir_sources_resume(track)
+    assert_eq(ir_sources_read(), [0])
+    let _d = ir_const(0, 27, "int64_t", "4")
+    assert_eq(ir_sources_read(), [0, 2])
+    ir_track_sources([], [])
+    ir_reset()
+}
+
+// ir_sources_read names each source range a node built since ir_track_sources spans, and no
+// other: not a range no node spans, and not one for a span outside every range. An arena
+// reset keeps the record, since a unit's emit resets the arena many times; a new
+// ir_track_sources starts it again.
+
+test "ir_sources_read names each range a node spans and keeps it over a reset" {
+    ir_reset()
+    ir_track_sources([0, 10, 20, 40], [10, 20, 30, 50])
+    let _a = ir_const(0, 12, "int64_t", "1")
+    let _b = ir_const(0, 29, "int64_t", "2")
+    let _c = ir_const(0, 35, "int64_t", "3")
+    let _d = ir_const(0, -1, "int64_t", "4")
+    assert_eq(ir_sources_read(), [1, 2])
+    ir_reset()
+    let _e = ir_const(0, 40, "int64_t", "5")
+    assert_eq(ir_sources_read(), [1, 2, 3])
+    ir_track_sources([0, 10], [10, 20])
+    assert_eq(ir_sources_read().len(), 0)
+    let _f = ir_const(0, 0, "int64_t", "6")
+    assert_eq(ir_sources_read(), [0])
+    ir_track_sources([], [])
+    ir_reset()
+}
+
+fn an_enum() -> Int {
+    ir_enum_new(12, 0, "blink_Shape", 0, "Rect", int_const_container_new("blink_Shape_Rect_TAG"), [int_const_container_new("1")])
+}
+
+fn a_some() -> Int {
+    ir_carrier_wrap(8, 0, "blink_Option_int", "value", int_const_container_new("1"), int_var_evidence_address("a"))
+}
+
+fn a_none() -> Int {
+    ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const_container_new("0"), -1)
+}
+
+// The printer may not ask a type question, so a node that prints one of the two fixed
+// designators has to carry what that designator is called. The value comes from cname
+// when the node is built, which is why no build site spells it and no two can disagree.
+test "a node that prints a tagged designator carries what the member is called" {
+    ir_reset()
+    assert_eq_str("EnumNew tag", ir_tag_member(an_enum()), c_enum_tag_member())
+    assert_eq_str("EnumNew payload", ir_payload_member(an_enum()), c_enum_payload_member())
+    assert_eq_str("CarrierWrap tag", ir_tag_member(a_some()), c_enum_tag_member())
+    assert_eq_str("None tag", ir_tag_member(a_none()), c_enum_tag_member())
+    assert_eq_str("CarrierTag tag", ir_tag_member(ir_carrier_tag(5, 0, "int", int_var_evidence_address("o"))),
+        c_enum_tag_member())
+}
+
+// A carrier's payload lands in a plain field, not in the union, so a carrier node that
+// claimed a payload member would be claiming a member its typedef does not declare.
+test "a carrier names no payload union because its typedef declares none" {
+    ir_reset()
+    assert_eq_str("CarrierWrap payload", ir_payload_member(a_some()), "")
+    assert_eq_str("None payload", ir_payload_member(a_none()), "")
+    assert_eq_str("CarrierTag payload", ir_payload_member(ir_carrier_tag(5, 0, "int", int_var_evidence_address("o"))), "")
+}
+
+// Every other kind prints no designator of its own, so carrying a member name would
+// invite a reader to print one where the C shape has none.
+test "a node that prints no tagged designator carries no member name" {
+    ir_reset()
+    let plain = [
+        int_const_container_new("1"),
+        int_var_evidence_address("a"),
+        ir_struct_new(9, 0, "blink_Point", [int_const_container_new("1"), int_const_container_new("2")]),
+        ir_tuple_new(10, 0, "blink_tuple_int_int", [int_const_container_new("1"), int_const_container_new("2")]),
+        ir_carrier_unwrap(1, 0, "int64_t", "value", SlotForm.InlineWord, a_some()),
+    ]
+    for p in plain {
+        assert_eq_str("{ir_kind_name(ir_kind(p))} tag", ir_tag_member(p), "")
+        assert_eq_str("{ir_kind_name(ir_kind(p))} payload", ir_payload_member(p), "")
+    }
+}
+
+// The dump writes no member name, because which designator a kind prints is a property of
+// the kind and not of the node. A tree read back therefore has to be stamped the same way
+// a built one is, or the printer would refuse a tree that dumped and parsed cleanly.
+test "a tree read back from a dump names its members again" {
+    ir_reset()
+    let text = ir_dump(ir_expr_stmt(0, an_enum()))
+    assert_eq_str("the dump carries no member name", if text.contains(c_enum_payload_member()) { "yes" } else { "no" }, "no")
+    ir_reset()
+    let arm = ir_kid(ir_parse(text), 0)
+    assert_eq_str("parsed tag", ir_tag_member(arm), c_enum_tag_member())
+    assert_eq_str("parsed payload", ir_payload_member(arm), c_enum_payload_member())
+}
+
+test "a well-formed tree verifies with no errors" {
+    ir_reset()
+    let l = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, ir_binary(1, 0, "int64_t", "+", int_const("1"), int_const("2")))
+    assert_valid("let of a sum", ir_block(0, [l, ir_return(0, int_var("x"))]))
+}
+
+test "a value node without a tid is rejected, and tid 0 is a real tid" {
+    ir_reset()
+    let neg = ir_var_ref(-1, 3, "int64_t", "x", SlotForm.InlineWord)
+    assert_rejects("VarRef tid -1", ir_expr_stmt(0, neg), "without a tid")
+    assert_valid("tid 0 is the first interned type, not unset", ir_expr_stmt(0, ir_const(0, 3, "int64_t", "1")))
+    assert_valid("a statement carries no tid", ir_block(0, [ir_break(0)]))
+}
+
+test "a value node with an empty c_spelling is rejected" {
+    ir_reset()
+    let bad = ir_const(1, 3, "", "1")
+    assert_rejects("Const spelling", ir_expr_stmt(0, bad), "empty c_spelling")
+    let call = ir_call_direct(1, 0, "", "f", SlotForm.InlineWord, [])
+    assert_rejects("CallDirect spelling", ir_expr_stmt(0, call), "empty c_spelling")
+    let l = ir_let(1, 0, "", "x", SlotForm.InlineWord, int_const("1"))
+    assert_rejects("Let spelling", l, "empty c_spelling")
+}
+
+test "an empty c_name is rejected only where the kind names something" {
+    ir_reset()
+    assert_rejects("VarRef name", ir_expr_stmt(0, ir_var_ref(1, 0, "int64_t", "", SlotForm.InlineWord)), "empty c_name")
+    assert_rejects("Binary op", ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "", int_const("1"), int_const("2"))), "empty c_name")
+    assert_rejects("CallDirect symbol", ir_expr_stmt(0, ir_call_direct(1, 0, "int64_t", "", SlotForm.InlineWord, [])), "empty c_name")
+    assert_rejects("Let name", ir_let(1, 0, "int64_t", "", SlotForm.InlineWord, -1), "empty c_name")
+    let none = ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const("0"), -1)
+    assert_valid("None has no member name", ir_expr_stmt(0, none))
+    assert_valid("a WithScope arena has no cleanup symbol", ir_with_scope(0, "", -1, ir_block(0, [])))
+}
+
+test "a kid id outside the arena is rejected" {
+    ir_reset()
+    let bad = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1"), 999])
+    assert_rejects("kid 999", ir_expr_stmt(0, bad), "out of range")
+    let neg = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [-1])
+    assert_rejects("kid -1", neg, "out of range")
+}
+
+test "the kid count must match the kind's arity" {
+    ir_reset()
+    let one = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1")])
+    assert_rejects("Binary with one kid", ir_expr_stmt(0, one), "expects 2 kids")
+    let leaf = ir_new(IrKind.Const, 1, 0, "int64_t", "1", SlotForm.InlineWord, [int_const("2")])
+    assert_rejects("Const with a kid", ir_expr_stmt(0, leaf), "expects 0 kids")
+    let four = ir_new(IrKind.If, 0, 0, "", "", SlotForm.Inline, [int_const("1"), ir_block(0, []), ir_block(0, []), ir_block(0, [])])
+    assert_rejects("If with four kids", four, "expects 2 or 3 kids")
+    let empty = ir_new(IrKind.CallIndirect, 1, 0, "int64_t", "", SlotForm.InlineWord, [])
+    assert_rejects("CallIndirect without a callee", ir_expr_stmt(0, empty), "expects at least 1 kid")
+}
+
+test "a statement where a value is required is rejected" {
+    ir_reset()
+    let stmt = ir_break(0)
+    let bad = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1"), stmt])
+    assert_rejects("Break as an operand", ir_expr_stmt(0, bad), "statement where a value is required")
+    let bad_let = ir_new(IrKind.Let, 1, 0, "int64_t", "x", SlotForm.InlineWord, [ir_block(0, [])])
+    assert_rejects("Block as a Let initialiser", bad_let, "statement where a value is required")
+    let bad_ret = ir_new(IrKind.Return, 0, 0, "", "", SlotForm.Inline, [ir_unreachable(0)])
+    assert_rejects("Unreachable as a return value", bad_ret, "statement where a value is required")
+}
+
+test "a value where a statement is required is rejected, and a branch must be a Block" {
+    ir_reset()
+    let bare = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [int_const("1")])
+    assert_rejects("Const inside a Block", bare, "value where a statement is required")
+    let no_block = ir_new(IrKind.If, 0, 0, "", "", SlotForm.Inline, [int_const("1"), ir_break(0)])
+    assert_rejects("Break as an If branch", no_block, "must be a Block")
+    let loop_bad = ir_new(IrKind.Loop, 0, 0, "", "", SlotForm.Inline, [ir_expr_stmt(0, int_const("1"))])
+    assert_rejects("ExprStmt as a Loop body", loop_bad, "must be a Block")
+    let hi = ir_new(IrKind.HandlerInstall, 0, 0, "", "ev", SlotForm.Inline, [int_var("h"), ir_break(0)])
+    assert_rejects("Break as a handler body", hi, "must be a Block")
+}
+
+test "a Switch must be a discriminant, Const-Block pairs, and at most one default Block" {
+    ir_reset()
+    let good = ir_switch(0, int_var("t"), [int_const("0"), ir_block(0, []), int_const("1"), ir_block(0, [ir_break(0)])], ir_block(0, [ir_unreachable(0)]))
+    assert_valid("two arms and a default", good)
+    let no_default = ir_switch(0, int_var("t"), [int_const("0"), ir_block(0, [])], -1)
+    assert_valid("one arm, no default", no_default)
+    let default_only = ir_switch(0, int_var("t"), [], ir_block(0, [ir_unreachable(0)]))
+    assert_valid("a default and no arms", default_only)
+    let empty = ir_new(IrKind.Switch, 0, 0, "", "", SlotForm.Inline, [])
+    assert_rejects("no discriminant", empty, "expects at least 1 kid")
+    let stmt_scrut = ir_new(IrKind.Switch, 0, 0, "", "", SlotForm.Inline, [ir_break(0), int_const("0"), ir_block(0, [])])
+    assert_rejects("statement discriminant", stmt_scrut, "statement where a value is required")
+    let var_case = ir_new(IrKind.Switch, 0, 0, "", "", SlotForm.Inline, [int_var("t"), int_var("k"), ir_block(0, [])])
+    assert_rejects("VarRef as a case label", var_case, "case label must be a Const")
+    let no_body = ir_new(IrKind.Switch, 0, 0, "", "", SlotForm.Inline, [int_var("t"), int_const("0"), ir_break(0)])
+    assert_rejects("Break as an arm body", no_body, "must be a Block")
+    let two_defaults = ir_new(IrKind.Switch, 0, 0, "", "", SlotForm.Inline, [int_var("t"), int_const("0"), ir_block(0, []), ir_block(0, []), ir_block(0, [])])
+    assert_rejects("Block where a case label goes", two_defaults, "case label must be a Const")
+}
+
+test "a CarrierWrap tag kid must be a Const and an Assign target must be an lvalue" {
+    ir_reset()
+    let wrap = ir_new(IrKind.CarrierWrap, 8, 0, "blink_Option_int", "value", SlotForm.Inline, [int_var("t"), int_const("1")])
+    assert_rejects("VarRef as a carrier tag", ir_expr_stmt(0, wrap), "tag must be a Const")
+    let no_member = ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const("1"), int_const("5"))
+    assert_rejects("payload without a member name", ir_expr_stmt(0, no_member), "empty c_name")
+    assert_valid("None needs no member name", ir_expr_stmt(0, ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const("0"), -1)))
+    let bad = ir_assign(0, int_const("1"), int_const("2"))
+    assert_rejects("Const as an assign target", bad, "target must be an lvalue")
+    let obj = ir_var_ref(5, 0, "blink_Point*", "p", SlotForm.PointerBoxed)
+    assert_valid("FieldGet as an assign target", ir_assign(0, ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, obj), int_const("2")))
+}
+
+// A kid id equal to the next arena id names the node under construction, so a cycle is
+// buildable through the raw constructor and the verifier must stop instead of recursing forever.
+test "a cycle is rejected instead of looping" {
+    ir_reset()
+    let self_loop = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [ir_node_count()])
+    assert_rejects("self cycle", self_loop, "cycle")
+    let body = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [ir_node_count() + 1])
+    let lp = ir_new(IrKind.Loop, 0, 0, "", "", SlotForm.Inline, [body])
+    assert_rejects("two-node cycle", lp, "cycle")
+}
+
+test "the root itself is checked" {
+    ir_reset()
+    assert_rejects("root out of range", 42, "out of range")
+    assert_rejects("negative root", -1, "out of range")
+}
+
+test "a node keeps its own kid list: neither the caller's list nor ir_kids can rewrite it" {
+    ir_reset()
+    let mut scratch: List[Int] = [int_const("1")]
+    let first = ir_block(0, [ir_expr_stmt(0, ir_binary(1, 0, "int64_t", "+", int_const("2"), int_const("3")))])
+    let mut stmts: List[Int] = [first]
+    let blk = ir_block(0, stmts)
+    stmts.push(ir_break(0))
+    assert_eq_int("a later push to the caller's list is not seen", ir_kid_count(blk), 1)
+    let mut leaked = ir_kids(blk)
+    leaked.push(ir_break(0))
+    assert_eq_int("a push to the returned list is not seen", ir_kid_count(blk), 1)
+    scratch.push(int_const("4"))
+    assert_eq_int("scratch is a plain list", scratch.len(), 2)
+}
+
+fn catch_frame(name: Str, body: List[Int]) -> Int {
+    ir_panic_catch(0, name, ir_const(2, 0, "const char*", "\"t.bl\""), int_const("1"), int_const("1"), -1, ir_block(0, body))
+}
+
+// A jump out of a PanicCatch body that is not its exit leaves the frame armed with a dead
+// catch point, and the next panic longjmps into it.
+test "a Return, Break or Continue that leaves a PanicCatch body is rejected" {
+    ir_reset()
+    assert_rejects("return in a frame", catch_frame("ap_r", [ir_return(0, -1)]), "leaves PanicCatch frame `ap_r`")
+    assert_rejects("break of a loop outside the frame",
+        ir_loop(0, ir_block(0, [catch_frame("ap_b", [ir_break(0)])])), "leaves PanicCatch frame `ap_b`")
+    assert_rejects("continue of a loop outside the frame",
+        ir_loop(0, ir_block(0, [catch_frame("ap_c", [ir_continue(0)])])), "leaves PanicCatch frame `ap_c`")
+    assert_rejects("return nested in an if in a frame",
+        catch_frame("ap_i", [ir_if(0, int_var("a"), ir_block(0, [ir_return(0, -1)]), -1)]), "leaves PanicCatch frame `ap_i`")
+    assert_valid("break of a loop inside the frame", catch_frame("ap_l", [ir_loop(0, ir_block(0, [ir_break(0)]))]))
+    assert_valid("return outside any frame", ir_block(0, [ir_return(0, -1)]))
+}
+
+test "a PanicCatchExit must name the innermost frame that encloses it" {
+    ir_reset()
+    assert_valid("exit of its own frame", catch_frame("ap_ok", [ir_panic_catch_exit(0, "ap_ok")]))
+    assert_rejects("exit with no frame", ir_block(0, [ir_panic_catch_exit(0, "ap_z")]), "no frame encloses it")
+    assert_rejects("exit of an outer frame",
+        catch_frame("ap_o", [catch_frame("ap_n", [ir_panic_catch_exit(0, "ap_o")])]), "the innermost frame is `ap_n`")
+    assert_rejects("exit of another frame", catch_frame("ap_a", [ir_panic_catch_exit(0, "ap_b")]), "the innermost frame is `ap_a`")
+}
+
+// The catch returns through longjmp, which leaves a changed local that is not volatile
+// indeterminate, so a binding written inside a frame it was declared outside must be one.
+test "a plain Let declared outside a PanicCatch and assigned inside its body is rejected" {
+    ir_reset()
+    assert_rejects("assign across the frame",
+        ir_block(0, [ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("1")),
+            catch_frame("ap_w", [ir_assign(0, int_var("x"), int_const("2"))])]),
+        "writes `x` inside a PanicCatch body")
+    let p = ir_var_ref(5, 0, "blink_P", "p", SlotForm.Inline)
+    assert_rejects("field write across the frame",
+        ir_block(0, [ir_let(5, 0, "blink_P", "p", SlotForm.Inline, -1),
+            catch_frame("ap_f", [ir_assign(0, ir_field_get(1, 0, "int64_t", "n", SlotForm.InlineWord, p), int_const("2"))])]),
+        "writes `p` inside a PanicCatch body")
+    assert_rejects("assign across a nested frame",
+        catch_frame("ap_o", [ir_let(1, 0, "int64_t", "y", SlotForm.InlineWord, int_const("1")),
+            catch_frame("ap_n", [ir_assign(0, int_var("y"), int_const("2"))])]),
+        "writes `y` inside a PanicCatch body")
+}
+
+test "a VolatileLet, a CellLet or a Let of the frame's own body may be assigned inside it" {
+    ir_reset()
+    assert_valid("volatile across the frame",
+        ir_block(0, [ir_volatile_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("1")),
+            catch_frame("ap_v", [ir_assign(0, int_var("x"), int_const("2"))])]))
+    assert_valid("cell across the frame",
+        ir_block(0, [ir_cell_let(1, 0, "int64_t", "c", SlotForm.InlineWord, int_const("1")),
+            catch_frame("ap_c", [ir_assign(0, ir_cell_ref(1, 0, "int64_t", "c", SlotForm.InlineWord), int_const("2"))])]))
+    assert_valid("let inside the frame",
+        catch_frame("ap_i", [ir_let(1, 0, "int64_t", "z", SlotForm.InlineWord, int_const("1")),
+            ir_assign(0, int_var("z"), int_const("2"))]))
+    assert_valid("an outer let shadowed by a let of the frame body",
+        ir_block(0, [ir_let(1, 0, "int64_t", "s", SlotForm.InlineWord, int_const("1")),
+            catch_frame("ap_s", [ir_let(1, 0, "int64_t", "s", SlotForm.InlineWord, int_const("1")),
+                ir_assign(0, int_var("s"), int_const("2"))])]))
+}
+
+// A pointer to a volatile object is not a pointer any callee parameter is spelled to take,
+// so the address of one would have to be cast, and the cast drops the qualifier.
+test "the address of a VolatileLet is rejected" {
+    ir_reset()
+    assert_rejects("address of a volatile local",
+        ir_block(0, [ir_volatile_let(1, 0, "int64_t", "v", SlotForm.InlineWord, int_const("1")),
+            ir_expr_stmt(0, ir_unary(9, 0, "int64_t*", "&", int_var("v")))]),
+        "takes the address of VolatileLet `v`")
+}
+
+// Every verifier error starts with the node it was found at, as `node <id> (<Kind>)`, and a
+// defect in a kid's position names the parent that holds the kid. These cases pin the whole
+// text of each error, not a fragment, so a change to how the verifier builds that name shows.
+
+fn assert_errors(label: Str, root: Int, want: Str) ! IO.Print {
+    let got = ir_verify(root).join(" | ")
+    if got != want { io.println("FAIL: {label}:\n  got:  {got}\n  want: {want}") }
+    assert(got == want)
+}
+
+test "an arity defect names the node and its kind" {
+    ir_reset()
+    let one = int_const_container_new("1")
+    let add = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [one])
+    assert_errors("Binary with one kid", ir_expr_stmt(0, add), "node 1 (Binary): expects 2 kids, has 1")
+}
+
+test "a field defect names the node and its kind" {
+    ir_reset()
+    let bad = ir_const(1, 0, "", "1")
+    assert_errors("Const without a spelling", ir_expr_stmt(0, bad), "node 0 (Const): empty c_spelling")
+}
+
+test "a kid in the wrong position is named by its parent" {
+    ir_reset()
+    let brk = ir_break(0)
+    assert_errors("Break as an operand", ir_expr_stmt(0, brk),
+        "node 1 (ExprStmt): kid 0 is a statement where a value is required")
+}
+
+test "a cycle names the node that contains itself" {
+    ir_reset()
+    let self_loop = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [0])
+    assert_errors("self cycle", self_loop, "node 0 (Block): cycle, the node contains itself")
+}
+
+test "a value reached twice is named at its second reach" {
+    ir_reset()
+    let shared = int_const_container_new("7")
+    let root = ir_block(0, [ir_expr_stmt(0, shared), ir_return(0, shared)])
+    assert_errors("shared const", root, "node 0 (Const): value reached twice without must_materialize")
+}
+
+test "a flagged value reached from a second block names both blocks" {
+    ir_reset()
+    let shared = int_const_container_new("7")
+    ir_mark_materialize(shared)
+    let arm = ir_block(0, [ir_expr_stmt(0, shared)])
+    let cond = int_const_container_new("1")
+    let root = ir_block(0, [ir_if(0, cond, arm, -1), ir_return(0, shared)])
+    assert_errors("flagged const shared with the if arm", root,
+        "node 0 (Const): reached from a second block, the temporary bound in block 2 is out of scope in block 6")
+}
+
+// The printer binds a flagged value once, at the point it is first reached, and remembers
+// the C temporary for every later reach. The temporary lives in the braces of the Block
+// that held the first reach, so a second reach from another Block names a local that is
+// not in scope there and the C does not compile.
+//
+// A flagged value therefore belongs to exactly one Block. Lowering satisfies that by
+// putting the value in its own Let and reading the Let from each place.
+
+fn ic() -> Int { ir_const(1, 0, "int64_t", "1") }
+fn iv_verify_materialize(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+
+fn flagged_call() -> Int {
+    let c = ir_call_direct(1, 0, "int64_t", "work", SlotForm.InlineWord, [])
+    ir_mark_materialize(c)
+    c
+}
+
+fn plain_call() -> Int {
+    ir_call_direct(1, 0, "int64_t", "work", SlotForm.InlineWord, [])
+}
+
+
+fn assert_no_reason(label: Str, root: Int, needle: Str) ! IO.Print {
+    let errs = ir_verify(root)
+    let mut hit = 0
+    for e in errs { if e.contains(needle) { hit += 1 } }
+    if hit > 0 { io.println("FAIL: {label}: unexpected '{needle}' in: {errs.join(" | ")}") }
+    assert_eq(hit, 0)
+}
+
+
+test "a flagged value reached from a second block is a named verifier failure" {
+    ir_reset()
+    let call = flagged_call()
+    let arm = ir_block(0, [ir_expr_stmt(0, call)])
+    let root = ir_block(0, [ir_if(0, ic(), arm, -1), ir_return(0, call)])
+    assert_rejects_address_spelled("call shared with the if arm", root, "reached from a second block")
+    assert_rejects_address_spelled("call shared with the if arm", root, "bound in block {arm}")
+}
+
+test "a flagged value reached twice inside one block is bound and read in the same scope" {
+    ir_reset()
+    let call = flagged_call()
+    let root = ir_block(0, [ir_expr_stmt(0, call), ir_return(0, call)])
+    assert_valid_address_spelled("call reached twice in one block", root)
+}
+
+test "a flagged value reached twice with no enclosing block at all is one scope" {
+    ir_reset()
+    let call = flagged_call()
+    let root = ir_loop(0, ir_block(0, [ir_expr_stmt(0, call), ir_expr_stmt(0, call)]))
+    assert_valid_address_spelled("call reached twice under one loop body", root)
+}
+
+test "the block rule keys on the flag and leaves an unflagged shared value to the flag rule" {
+    ir_reset()
+    let call = plain_call()
+    let arm = ir_block(0, [ir_expr_stmt(0, call)])
+    let root = ir_block(0, [ir_if(0, ic(), arm, -1), ir_return(0, call)])
+    // An unflagged value reached twice is already a failure for a reason of its own; the
+    // block rule must not also claim it, or the report names a cause that is not the cure.
+    assert_no_reason("unflagged shared call", root, "reached from a second block")
+    assert_rejects_address_spelled("unflagged shared call", root, "value reached twice without must_materialize")
+}
+
+test "a flagged value in its own Let is read from another block through a VarRef" {
+    ir_reset()
+    let bind = ir_let(1, 0, "int64_t", "t", SlotForm.InlineWord, flagged_call())
+    let arm = ir_block(0, [ir_expr_stmt(0, iv_verify_materialize("t"))])
+    let root = ir_block(0, [bind, ir_if(0, ic(), arm, -1), ir_return(0, iv_verify_materialize("t"))])
+    assert_valid_address_spelled("call bound to a Let and read twice", root)
+}
+
+test "a flagged value first reached in an outer block is still in scope in a nested one" {
+    ir_reset()
+    let call = flagged_call()
+    let arm = ir_block(0, [ir_return(0, call)])
+    let root = ir_block(0, [ir_expr_stmt(0, call), ir_if(0, ic(), arm, -1)])
+    // The braces of the nested block sit inside the braces that hold the temporary, so the
+    // name it binds is in scope at the second reach and the C compiles. The rule is about
+    // reach, not about counting blocks, so this tree passes.
+    assert_valid_address_spelled("call shared with a nested block", root)
+}
+
+test "a flagged value first reached in a switch scrutinee is in scope in its arms" {
+    ir_reset()
+    let call = flagged_call()
+    let arm0 = ir_block(0, [ir_expr_stmt(0, call)])
+    let arm1 = ir_block(0, [ir_expr_stmt(0, ic())])
+    let sw = ir_switch(0, call, [ic(), arm0, ic(), arm1], ir_block(0, []))
+    assert_valid_address_spelled("scrutinee read again inside an arm", ir_block(0, [sw]))
+}
+
+// A perform prints its handler twice: once to reach the slot and once to pass the slot's
+// userdata word. So the handler must be a read with no effect of its own, or the C would
+// run it twice. A read off the vector, a global and a local are such reads; a call is not.
+//
+// A local is how an operation body reaches the handler it was copied from, which it reads
+// out of its own userdata word into a local before the body runs.
+
+fn assert_rejects_verify_perform(label: Str, root: Int, needle: Str) ! IO.Print {
+    let errs = ir_verify(root)
+    let mut hit = 0
+    for e in errs {
+        if e.contains(needle) { hit = 1 }
+    }
+    if hit == 0 { io.println("FAIL: {label}: no message contains '{needle}': {errs.join(" | ")}") }
+    assert_eq(hit, 1)
+}
+
+fn perform_through(recv: Int) -> Int {
+    ir_expr_stmt(0, ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, recv, [msg()]))
+}
+
+test "a perform through a local handler verifies" {
+    ir_reset()
+    let outer = ir_var_ref(30, 0, "blink_io_vtable*", "outer", SlotForm.PointerBoxed)
+    assert_valid_address_spelled("handler in a local", perform_through(outer))
+}
+
+test "a local handler must still be held by pointer" {
+    ir_reset()
+    let flat = ir_var_ref(30, 0, "blink_io_vtable", "outer", SlotForm.Inline)
+    assert_rejects_verify_perform("local handler held by value", perform_through(flat), "handler slot must be held by pointer")
+}
+
+test "a perform through a handler a call answers is refused" {
+    ir_reset()
+    let made = ir_call_runtime(30, 0, "blink_io_vtable*", "blink_io_handler", SlotForm.PointerBoxed, [])
+    assert_rejects_verify_perform("handler from a runtime call", perform_through(made), "kid 0")
+    ir_reset()
+    let direct = ir_call_direct(30, 0, "blink_io_vtable*", "main_make", SlotForm.PointerBoxed, [])
+    assert_rejects_verify_perform("handler from a direct call", perform_through(direct), "kid 0")
+}
+
+test "a slot read off a vector a call answers is refused" {
+    ir_reset()
+    let ev = ir_call_runtime(31, 0, "blink_ev*", "blink_ev_current", SlotForm.PointerBoxed, [])
+    let slot = ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+    assert_rejects_verify_perform("vector from a call", perform_through(slot), "kid 0")
+}
+
+test "a slot read off the vector still verifies" {
+    ir_reset()
+    let ev = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+    let slot = ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+    assert_valid_address_spelled("slot of the vector", perform_through(slot))
+}
+
+// The driver verifies every body of a unit with node ids that keep counting up across
+// bodies, so the verifier's bookkeeping (which nodes it has reached, which are on the walk, which block
+// first reached each) belongs to one call and keys on node id. These cases build bodies the
+// way a unit does: after many earlier nodes, and after earlier calls to the verifier.
+
+fn call_f_verify_rejects() -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, []) }
+
+// Earlier bodies of the unit: valid, verified, and left in the arena.
+fn earlier_bodies(count: Int) ! IO.Print {
+    let mut i = 0
+    while i < count {
+        let body = ir_block(0, [ir_expr_stmt(0, call_f_verify_rejects()), ir_return(0, int_const("{i}"))])
+        assert_valid("earlier body {i}", body)
+        i += 1
+    }
+}
+
+test "a later body with a value reached twice is rejected after many verified bodies" {
+    ir_reset()
+    earlier_bodies(500)
+    let shared = call_f_verify_rejects()
+    let root = ir_block(0, [ir_expr_stmt(0, shared), ir_return(0, shared)])
+    assert_rejects("late shared call", root, "reached twice")
+}
+
+test "a later body with a statement reached twice is rejected after many verified bodies" {
+    ir_reset()
+    earlier_bodies(500)
+    let stmt = ir_expr_stmt(0, call_f_verify_rejects())
+    let root = ir_block(0, [stmt, stmt])
+    assert_rejects("late shared statement", root, "statement reached twice")
+}
+
+test "a later body with a cycle is rejected after many verified bodies" {
+    ir_reset()
+    earlier_bodies(500)
+    let self_loop = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [ir_node_count()])
+    assert_rejects("late self cycle", self_loop, "cycle")
+}
+
+test "a later flagged value reached from a second block is rejected after many verified bodies" {
+    ir_reset()
+    earlier_bodies(500)
+    let call = call_f_verify_rejects()
+    ir_mark_materialize(call)
+    let arm = ir_block(0, [ir_expr_stmt(0, call)])
+    let root = ir_block(0, [ir_if(0, int_const("1"), arm, -1), ir_return(0, call)])
+    assert_rejects("late call shared with the if arm", root, "reached from a second block")
+}
+
+test "a node reached by an earlier verified body is not reached twice in a later one" {
+    ir_reset()
+    let call = call_f_verify_rejects()
+    let first = ir_block(0, [ir_expr_stmt(0, call)])
+    assert_valid("first body reaches the call", first)
+    let second = ir_block(0, [ir_return(0, call)])
+    assert_valid("second body reaches the same call once", second)
+}
+
+test "verifying the same bad body twice reports the same errors both times" {
+    ir_reset()
+    earlier_bodies(50)
+    let shared = call_f_verify_rejects()
+    let root = ir_block(0, [ir_expr_stmt(0, shared), ir_return(0, shared)])
+    let once = ir_verify(root)
+    let twice = ir_verify(root)
+    assert_eq_int("error count on the second run", twice.len(), once.len())
+    assert_eq_int("first run reports an error", if once.len() > 0 { 1 } else { 0 }, 1)
+    let mut i = 0
+    while i < once.len() {
+        assert(once.get(i).unwrap() == twice.get(i).unwrap())
+        i += 1
+    }
+}
+
+test "a cycle left by an earlier call does not mark nodes of a later body" {
+    ir_reset()
+    let self_loop = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [ir_node_count()])
+    assert_rejects("self cycle", self_loop, "cycle")
+    let body = ir_block(0, [ir_expr_stmt(0, call_f_verify_rejects()), ir_return(0, int_const("0"))])
+    assert_valid("body after the cycle", body)
+}
+
+// A VarRef names a C local, so the tree must say where that local comes from: an
+// enclosing Let, or the frame the verifier is handed (parameters and module globals).
+// A reference to a name nothing declares is how an undrained buffer or a dropped Let
+// reaches the printer, so the verifier names it instead of passing the tree.
+//
+// ir_verify judges shape alone, because a fragment handed to it has no frame at all.
+// A caller holding a whole function body passes that frame and gets the scope check.
+
+let NO_FRAME: List[Str] = []
+
+fn iv_verify_varref(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+fn ilet(name: Str) -> Int { ir_let(1, 0, "int64_t", name, SlotForm.InlineWord, ic()) }
+
+fn assert_rejects_verify_varref(label: Str, root: Int, frame: List[Str], needle: Str) ! IO.Print {
+    let errs = ir_verify_in_frame(root, frame)
+    let mut hit = 0
+    for e in errs { if e.contains(needle) { hit += 1 } }
+    if hit == 0 { io.println("FAIL: {label}: no error contains '{needle}'; got: {errs.join(" | ")}") }
+    assert(hit > 0)
+}
+
+fn assert_valid_verify_varref(label: Str, root: Int, frame: List[Str]) ! IO.Print {
+    let errs = ir_verify_in_frame(root, frame)
+    if errs.len() > 0 { io.println("FAIL: {label}: {errs.join(" | ")}") }
+    assert_eq(errs.len(), 0)
+}
+
+test "a VarRef no Let and no frame declares is a named verifier failure" {
+    ir_reset()
+    let root = ir_block(0, [ir_expr_stmt(0, iv_verify_varref("x"))])
+    assert_rejects_verify_varref("read of x", root, NO_FRAME, "reads `x`")
+    assert_rejects_verify_varref("read of x", root, NO_FRAME, "no enclosing Let, parameter or global declares it")
+}
+
+test "a VarRef declared in a sibling block is out of scope" {
+    ir_reset()
+    let sibling = ir_block(0, [ilet("y"), ir_expr_stmt(0, iv_verify_varref("y"))])
+    let reader = ir_block(0, [ir_expr_stmt(0, iv_verify_varref("y"))])
+    assert_rejects_verify_varref("y across siblings", ir_block(0, [sibling, reader]), NO_FRAME, "reads `y`")
+}
+
+test "a VarRef declared in an enclosing block is in scope" {
+    ir_reset()
+    let inner = ir_block(0, [ir_expr_stmt(0, iv_verify_varref("z"))])
+    assert_valid_verify_varref("z from the enclosing block", ir_block(0, [ilet("z"), inner]), NO_FRAME)
+}
+
+test "a Let is in scope for the statements after it, not for its own initialiser" {
+    ir_reset()
+    let after = ir_block(0, [ilet("a"), ir_expr_stmt(0, iv_verify_varref("a"))])
+    assert_valid_verify_varref("read after the let", after, NO_FRAME)
+    ir_reset()
+    let selfref = ir_block(0, [ir_let(1, 0, "int64_t", "b", SlotForm.InlineWord, iv_verify_varref("b"))])
+    assert_rejects_verify_varref("let b = b", selfref, NO_FRAME, "reads `b`")
+}
+
+test "a name the frame declares is in scope, which is how a parameter resolves" {
+    ir_reset()
+    assert_valid_verify_varref("parameter n", ir_block(0, [ir_expr_stmt(0, iv_verify_varref("n"))]), ["n"])
+    ir_reset()
+    assert_rejects_verify_varref("another parameter's name", ir_block(0, [ir_expr_stmt(0, iv_verify_varref("n"))]), ["m"], "reads `n`")
+}
+
+test "a GlobalRef carries its own declaration, so no frame entry is needed" {
+    ir_reset()
+    let g = ir_global_ref(1, 0, "int64_t", "blink_counter", SlotForm.InlineWord)
+    assert_valid_verify_varref("global read", ir_block(0, [ir_expr_stmt(0, g)]), NO_FRAME)
+}
+
+test "the scope rule reaches an assignment target, a condition and a loop body" {
+    ir_reset()
+    assert_rejects_verify_varref("assign to c", ir_block(0, [ir_assign(0, iv_verify_varref("c"), ic())]), NO_FRAME, "reads `c`")
+    ir_reset()
+    let branch = ir_if(0, iv_verify_varref("d"), ir_block(0, []), -1)
+    assert_rejects_verify_varref("if on d", ir_block(0, [branch]), NO_FRAME, "reads `d`")
+    ir_reset()
+    let body = ir_loop(0, ir_block(0, [ir_expr_stmt(0, iv_verify_varref("e"))]))
+    assert_rejects_verify_varref("loop over e", ir_block(0, [body]), NO_FRAME, "reads `e`")
+    ir_reset()
+    let ok = ir_loop(0, ir_block(0, [ir_expr_stmt(0, iv_verify_varref("f"))]))
+    assert_valid_verify_varref("loop over an outer f", ir_block(0, [ilet("f"), ok]), NO_FRAME)
+}
+
+test "a closure capture is a read in the enclosing frame" {
+    ir_reset()
+    let cl = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", "", "", [iv_verify_varref("g")])
+    assert_rejects_verify_varref("capture of g", ir_block(0, [ir_expr_stmt(0, cl)]), NO_FRAME, "reads `g`")
+    ir_reset()
+    let cl2 = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", "", "", [iv_verify_varref("h")])
+    assert_valid_verify_varref("capture of a declared h", ir_block(0, [ilet("h"), ir_expr_stmt(0, cl2)]), NO_FRAME)
+}
+
+test "ir_verify judges shape alone, so a fragment with a bare VarRef still verifies" {
+    ir_reset()
+    let errs = ir_verify(ir_expr_stmt(0, iv_verify_varref("loose")))
+    if errs.len() > 0 { io.println("FAIL: bare fragment: {errs.join(" | ")}") }
+    assert_eq(errs.len(), 0)
+}
+
+fn list_var_with_first(name: Str) -> Int { ir_var_ref(4, 0, "blink_list*", name, SlotForm.InlineWord) }
+
+// A stage that moves a wrapper's operand into a temp rebuilds the wrapper around the temp.
+// A box made for a promotion carries the promotion as its second kid; losing it would
+// allocate the copy in the arena that is about to die.
+test "a promotion box keeps its promotion kid when its value is swapped" {
+    ir_reset()
+    let ctx = int_var_inline_rule("ctx")
+    let boxed = ir_box_into(7, 3, "Foo*", "Foo", int_var_inline_rule("a"), ctx)
+    let held = int_var_inline_rule("held")
+    let again = ir_with_first_kid(boxed, held)
+    assert_eq_str("kind", if ir_kind(again) == IrKind.Box { "Box" } else { "other" }, "Box")
+    assert_eq_int("kid count", ir_kid_count(again), 2)
+    assert_eq_int("value kid", ir_kid(again, 0), held)
+    assert_eq_int("promotion kid", ir_kid(again, 1), ctx)
+    assert_eq_int("tid", ir_tid(again), 7)
+    assert_eq_int("span", ir_span(again), 3)
+    assert_eq_str("spelling", ir_c_spelling(again), "Foo*")
+    assert_eq_str("pointee", ir_c_name(again), "Foo")
+    assert_eq_str("slot", ir_slot_form_name(ir_slot_form(again)), "PointerBoxed")
+}
+
+test "a box keeps its gc layout and its materialize mark when its value is swapped" {
+    ir_reset()
+    let boxed = ir_box(7, 0, "Foo*", "Foo", int_var_inline_rule("a"))
+    ir_mark_materialize(boxed)
+    let again = ir_with_first_kid(boxed, int_var_inline_rule("held"))
+    assert_eq_str("gc layout", ir_gc_layout(again), ir_gc_layout(boxed))
+    assert_eq_int("mark", ir_must_materialize(again), 1)
+}
+
+test "a spread keeps its extend symbol when its source is swapped" {
+    ir_reset()
+    let sp = ir_container_spread(4, 0, "blink_list*", "blink_list_extend", list_var_with_first("xs"))
+    let held = list_var_with_first("held")
+    let again = ir_with_first_kid(sp, held)
+    assert_eq_int("one kid", ir_kid_count(again), 1)
+    assert_eq_int("source kid", ir_kid(again, 0), held)
+    assert_eq_str("extend symbol", ir_c_name(again), "blink_list_extend")
+    assert_eq_int("unmarked", ir_must_materialize(again), 0)
+}
