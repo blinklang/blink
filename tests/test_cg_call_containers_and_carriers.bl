@@ -1,0 +1,3136 @@
+// How codegen lowers calls on lists, maps, sets, iterators, Option and Result carriers, and
+// static constructors. The sections share one file so that the corpus builds and links the
+// compiler front end once for all of them.
+
+import cname.{c_str_const}
+import lower_test_helpers.{
+    probe, probe_but, rhs_of, assert_eq_str, assert_shape, assert_verifies, assert_ice_saying,
+    ident_node_of, assert_kind, let_node_of, fn_decl_of, ice_count, assert_refused_saying,
+}
+import ir.{
+    ir_c_name, ir_kid, ir_c_spelling, IrKind, ir_kind, ir_kind_name, ir_node_count,
+    ir_kops_table, ir_kid_count,
+}
+import cg_expr.{lower_expr, cg_expr_take_pending, cg_expr_pending_count}
+import diagnostics.{Diag, diag_entries}
+import layout.{layout_of, tid_of_node, Position, container_slot_spelling, layout_take_typedefs}
+import typecheck.{TYPE_STR, TYPE_INT, tc_type_str, TYPE_U8}
+import cg_call.{
+    lower_display_of_value, lower_element_read, ForInStrategy, ForInIteration,
+    for_in_iteration_of,
+}
+import parser.{node_count, node_kind, node_method}
+import ast.{NodeKind}
+import mono.{run_mono}
+import cg_stmt.{lower_fn}
+import cg_print.{print_reset, print_take, print_expr, print_stmt}
+import cg_promote.{cg_promote_reset, cg_promote_print_walkers}
+import std.io
+
+// A method call whose receiver is an Option or a Result.
+//
+// These six methods read a carrier the compiler builds and no program declares a body
+// for. Four of them answer a Bool from the tag alone, so each is one comparison and
+// nothing precedes it. `unwrap` answers the payload, which only one of the two arms
+// holds, so it guards the read with the tag and panics when the other arm is the one in
+// hand. What these tests pin is which tag each predicate is true for, that the guard runs
+// before the read and reads the same temp the read does, and the exact sentence the panic
+// carries: a program that catches a panic reads that sentence.
+
+// The statements the lowered expression hoisted, with the count pinned first: a test that
+// indexes past the end of the buffer reports the wrong failure.
+fn hoisted_stmts(label: Str, want: Int) -> List[Int] ! IO.Print {
+    let stmts = cg_expr_take_pending(0)
+    assert_eq_str("{label} statement count", "{stmts.len()}", "{want}")
+    stmts
+}
+
+// The panic a guard raises. The guard is the second hoisted statement, its then block holds
+// the panic, and the panic holds the message, the file and the line.
+fn panic_of_second_stmt(stmts: List[Int]) -> Int {
+    ir_kid(ir_kid(stmts.get(1).unwrap(), 1), 0)
+}
+
+fn panic_text(stmts: List[Int]) -> Str {
+    ir_c_name(ir_kid(panic_of_second_stmt(stmts), 0))
+}
+
+// An Option over a word-sized inner: the member holds the value itself.
+fn src_option() -> Str {
+    #"fn main() {
+    let o: Option[Int] = Some(1)
+    let v = o.unwrap()
+    let s = o.is_some()
+    let n = o.is_none()
+    let _keep = [s, n]
+    let _also = v
+}
+"#
+}
+
+// A Result over two word-sized arms.
+fn src_result() -> Str {
+    #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+    let e = r.unwrap_err()
+    let k = r.is_ok()
+    let b = r.is_err()
+    let _keep = [k, b]
+    let _also = [v, e.len()]
+}
+"#
+}
+
+// An inner wider than the word. layout answers PointerBoxed for the member, so the value
+// sits behind a pointer and the read follows it.
+fn src_boxed_inner() -> Str {
+    #"type Point {
+    x: Int
+    y: Int
+}
+
+fn main() {
+    let o: Option[Point] = Some(Point { x: 1, y: 2 })
+    let p = o.unwrap()
+    let _keep = p.x
+}
+"#
+}
+
+// An Option over an @ffi.opaque handle. layout answers InlineWord for the carrier itself:
+// the handle pointer IS the carrier, None is the null pointer, and there is no tag member
+// and no value member to read.
+fn src_opaque_inner() -> Str {
+    #"@ffi.opaque(header: "stdio.h", name: "probe_handle")
+type Conn
+
+@ffi("probe_open")
+@trusted(audit: "TEST-CG-CALL-CARRIER-METHODS")
+fn open_handle() -> Option[Conn] ! () {}
+
+fn main() {
+    let o: Option[Conn] = open_handle()
+    let s = o.is_some()
+    let n = o.is_none()
+    let v = o.unwrap()
+    let _keep = [s, n]
+    let _also = v
+}
+"#
+}
+
+// A method written with an argument it does not take. Typecheck accepts this, so the
+// count is checked here or the argument is dropped without ever being evaluated.
+fn src_long_unwrap() -> Str {
+    #"fn main() {
+    let o: Option[Int] = Some(1)
+    let v = o.unwrap(1)
+    let _keep = v
+}
+"#
+}
+
+test "unwrap reads the carrier's value member" {
+    with handler Diag {} {
+        probe("cm_uw", src_option())
+        let built = lower_expr(rhs_of("v"))
+        assert_shape("read", built, "CarrierUnwrap(VarRef)")
+        assert_eq_str("member", ir_c_name(built), "value")
+        assert_verifies("unwrap", built)
+    }
+}
+
+// The receiver is bound once and both the guard and the read name that binding. Reading
+// the carrier twice would evaluate the expression that produced it twice, and a call in
+// that position would run twice.
+test "unwrap binds the receiver once and guards it before reading" {
+    with handler Diag {} {
+        probe("cm_uwg", src_option())
+        let built = lower_expr(rhs_of("v"))
+        let stmts = hoisted_stmts("unwrap", 2)
+        assert_shape("bind", stmts.get(0).unwrap(), "Let(VarRef)")
+        assert_shape("guard", stmts.get(1).unwrap(),
+            "If(Binary(CarrierTag(VarRef), Const), Block(Panic(Const, Const, Const)))")
+        assert_shape("read", built, "CarrierUnwrap(VarRef)")
+    }
+}
+
+// The tag the guard panics on is None's, not Some's. Comparing against the wrong one
+// would panic on every value that holds something and read the empty arm of the rest.
+test "unwrap panics on the None tag" {
+    with handler Diag {} {
+        probe("cm_uwt", src_option())
+        let _built = lower_expr(rhs_of("v"))
+        let stmts = hoisted_stmts("unwrap", 2)
+        let cond = ir_kid(stmts.get(1).unwrap(), 0)
+        assert_eq_str("tag", ir_c_name(ir_kid(cond, 1)), "0")
+    }
+}
+
+// The words a caught panic reads, the file it names and the line it names, each its own
+// value; the runtime joins them into the released sentence, so a program that matches on
+// it keeps working.
+test "unwrap's panic carries the released sentence and the call's own line" {
+    with handler Diag {} {
+        probe("cm_uwm", src_option())
+        let _built = lower_expr(rhs_of("v"))
+        let stmts = hoisted_stmts("unwrap", 2)
+        assert_eq_str("message", panic_text(stmts), c_str_const("unwrap called on None"))
+        assert_eq_str("file", ir_c_name(ir_kid(panic_of_second_stmt(stmts), 1)), c_str_const("build/cm_uwm_probe.bl"))
+        assert_eq_str("line", ir_c_name(ir_kid(panic_of_second_stmt(stmts), 2)), "3")
+    }
+}
+
+test "is_some is true for the tag Some writes" {
+    with handler Diag {} {
+        probe("cm_is", src_option())
+        let built = lower_expr(rhs_of("s"))
+        assert_shape("test", built, "Binary(CarrierTag(VarRef), Const)")
+        assert_eq_str("tag", ir_c_name(ir_kid(built, 1)), "1")
+        let _none = hoisted_stmts("is_some", 0)
+        assert_verifies("is_some", built)
+    }
+}
+
+test "is_none is true for the tag None writes" {
+    with handler Diag {} {
+        probe("cm_in", src_option())
+        let built = lower_expr(rhs_of("n"))
+        assert_shape("test", built, "Binary(CarrierTag(VarRef), Const)")
+        assert_eq_str("tag", ir_c_name(ir_kid(built, 1)), "0")
+        assert_verifies("is_none", built)
+    }
+}
+
+// Ok is tag 0 and Err is tag 1, the other way round from Option. A predicate that read
+// Option's tags would answer every Result backwards.
+test "is_ok is true for the tag Ok writes" {
+    with handler Diag {} {
+        probe("cm_ik", src_result())
+        let built = lower_expr(rhs_of("k"))
+        assert_shape("test", built, "Binary(CarrierTag(VarRef), Const)")
+        assert_eq_str("tag", ir_c_name(ir_kid(built, 1)), "0")
+        assert_verifies("is_ok", built)
+    }
+}
+
+test "is_err is true for the tag Err writes" {
+    with handler Diag {} {
+        probe("cm_ie", src_result())
+        let built = lower_expr(rhs_of("b"))
+        assert_shape("test", built, "Binary(CarrierTag(VarRef), Const)")
+        assert_eq_str("tag", ir_c_name(ir_kid(built, 1)), "1")
+        assert_verifies("is_err", built)
+    }
+}
+
+// An inner the member holds behind a pointer is read through it. Answering the pointer
+// itself would hand the caller an address where it reads a value.
+test "an inner wider than the word is read out of the box" {
+    with handler Diag {} {
+        probe("cm_ub", src_boxed_inner())
+        let built = lower_expr(rhs_of("p"))
+        assert_shape("read", built, "Unbox(CarrierUnwrap(VarRef))")
+        assert_verifies("boxed unwrap", built)
+    }
+}
+
+// Each of the two panicking Result methods reads one arm and panics on the other. Reading
+// the wrong arm is the mistake that costs nothing at compile time and hands the caller
+// another type's bytes at run time, so the arm each one reads is pinned by name. What the
+// panic says about the arm it did not read is pinned where the rendering is.
+test "unwrap on a Result reads the arm Ok writes" {
+    with handler Diag {} {
+        probe("cm_ru", src_result())
+        let built = lower_expr(rhs_of("v"))
+        assert_shape("read", built, "CarrierUnwrap(VarRef)")
+        assert_eq_str("arm", ir_c_name(built), "ok")
+        assert_verifies("result unwrap", built)
+    }
+}
+
+test "unwrap_err on a Result reads the arm Err writes" {
+    with handler Diag {} {
+        probe("cm_re", src_result())
+        let built = lower_expr(rhs_of("e"))
+        assert_shape("read", built, "CarrierUnwrap(VarRef)")
+        assert_eq_str("arm", ir_c_name(built), "err")
+        assert_verifies("unwrap_err", built)
+    }
+}
+
+// The argument is written, so it is evaluated or it is not. Building the call without it
+// drops an expression the program wrote, side effects and all.
+test "a carrier method written with an argument it does not take is refused" {
+    with handler Diag {} {
+        probe_but("cm_la", src_long_unwrap(), "TypeError")
+        let built = lower_expr(rhs_of("v"))
+        assert_ice_saying("long unwrap", built, "IntrinsicArityWrong", "takes 0 argument(s)")
+    }
+}
+
+// A bare-handle Option has no tag member. Reading one would name a field the C type does
+// not declare, so the test is the null check the handle itself answers.
+test "a predicate on a bare-handle Option tests the handle, not a tag" {
+    with handler Diag {} {
+        probe("cm_oq", src_opaque_inner())
+        let built = lower_expr(rhs_of("s"))
+        assert_shape("test", built, "Binary(VarRef, Const)")
+        assert_eq_str("null", ir_c_name(ir_kid(built, 1)), "0")
+        assert_eq_str("op", ir_c_name(built), "!=")
+        assert_verifies("opaque is_some", built)
+    }
+}
+
+// The two directions are one operator apart, so each is pinned: answering is_none with the
+// test is_some asks reports every handle backwards.
+test "is_none on a bare-handle Option is the null test" {
+    with handler Diag {} {
+        probe("cm_oqn", src_opaque_inner())
+        let built = lower_expr(rhs_of("n"))
+        assert_shape("test", built, "Binary(VarRef, Const)")
+        assert_eq_str("op", ir_c_name(built), "==")
+        assert_verifies("opaque is_none", built)
+    }
+}
+
+// The handle IS the payload, so the read is the carrier itself. Reading a value member
+// would name a field the C type does not declare.
+test "unwrap on a bare-handle Option answers the handle itself" {
+    with handler Diag {} {
+        probe("cm_oqu", src_opaque_inner())
+        let built = lower_expr(rhs_of("v"))
+        let stmts = hoisted_stmts("opaque unwrap", 2)
+        assert_shape("guard", stmts.get(1).unwrap(),
+            "If(Binary(VarRef, Const), Block(Panic(Const, Const, Const)))")
+        assert_eq_str("guard op", ir_c_name(ir_kid(stmts.get(1).unwrap(), 0)), "==")
+        assert_shape("read", built, "Cast(VarRef)")
+        assert_verifies("opaque unwrap", built)
+    }
+}
+
+// The panic a carrier read leaves behind when the arm it is about to read is not the arm
+// the value holds.
+//
+// An Option read has nothing to say about the value: None carries none. A Result read does.
+// `unwrap` panics on Err and `unwrap_err` panics on Ok, and in both the message names the
+// value it panicked on, so the program that catches one is told which error it was and not
+// merely that there was one.
+//
+// Naming that value is a rendering, and the only rendering this compiler has is the one an
+// interpolation hole performs: a conversion layout answers for the type, or, for a type no
+// conversion prints, its Display impl. These tests hold the panic path to that same route.
+// `.unwrap()` does not require a showable arm, so a type with no conversion and no impl is
+// named by the placeholder `<TypeName>`, or `<error>` when the type has no name.
+
+// A carrier read leaves two statements: it binds the receiver once, then guards that
+// binding. The guard is the second, and a read that left any other number of statements
+// has stopped being the shape these tests are about.
+fn guard_after(mark: Int) -> Int ! IO.Print {
+    let stmts = cg_expr_take_pending(mark)
+    if stmts.len() != 2 {
+        io.println("FAIL: a carrier read left {stmts.len()} statements, want 2")
+        assert(false)
+        return -1
+    }
+    stmts.get(1).unwrap()
+}
+
+// The guard is `If(cond, Block(Panic(message, file, line)))`, so the panic is two kids in
+// and the message is its first kid.
+fn panic_of_guard(guard: Int) -> Int {
+    ir_kid(ir_kid(guard, 1), 0)
+}
+
+fn message_of(guard: Int) -> Int {
+    ir_kid(panic_of_guard(guard), 0)
+}
+
+// The format the panic is built from, and the value it renders into it. Reading them as a
+// pair keeps every test from spelling the same two descents.
+fn format_of(message: Int) -> Str { ir_c_name(ir_kid(message, 0)) }
+fn rendered_of(message: Int) -> Int { ir_kid(message, 1) }
+
+// The tag the guard tests for. The condition is `CarrierTag(u) == <tag>`, so the number it
+// is compared against is the second kid.
+fn panicked_tag_of(guard: Int) -> Str { ir_c_name(ir_kid(ir_kid(guard, 0), 1)) }
+
+// The whole read, with the statements it hoisted left in place for the caller to count.
+fn lower_counting(name: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(name))
+        let left = cg_expr_pending_count() - mark
+        if built < 0 {
+            assert_eq_str("a refusal hoists nothing", "{left}", "0")
+        }
+        let _drop = cg_expr_take_pending(mark)
+        built
+    }
+}
+
+fn lower_guarded(name: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(name))
+        assert(built >= 0)
+        guard_after(mark)
+    }
+}
+
+// ── The message names the value ───────────────────────────────────────────
+
+test "an unwrap panics on Err and renders the Err value into the message" {
+    probe("panic_err_str", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    let message = message_of(lower_guarded("v"))
+    assert_eq_str("built by the formatter", ir_c_name(message), "blink_str_format")
+    assert_eq_str("names the arm it panicked on and renders its value",
+        format_of(message), c_str_const("unwrap called on Err: %s"))
+}
+
+test "an unwrap_err panics on Ok and renders the Ok value into the message" {
+    probe("panic_ok_int", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let e = r.unwrap_err()
+}
+"#)
+    let message = message_of(lower_guarded("e"))
+    assert_eq_str("names the arm it panicked on and renders its value",
+        format_of(message), c_str_const("unwrap_err called on Ok: %lld"))
+}
+
+// The value the message renders and the value the read answers come out of one binding, so
+// an expression that produced the carrier runs once however the read turns out.
+test "the rendered value is read out of the binding the read itself reads" {
+    with handler Diag {} {
+        probe("panic_one_binding", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("v"))
+        let guard = guard_after(mark)
+        let rendered = rendered_of(message_of(guard))
+        assert_shape("rendered from the binding", rendered, "CarrierUnwrap(VarRef)")
+        assert_eq_str("the same binding the read reads",
+            ir_c_name(ir_kid(rendered, 0)), ir_c_name(ir_kid(built, 0)))
+    }
+}
+
+// ── The conversion comes from layout, and the promotion with it ───────────
+
+test "an Int payload is promoted to the width the conversion it is written with names" {
+    probe("panic_promote", #"fn main() {
+    let r: Result[Str, Int] = Ok("a")
+    let v = r.unwrap()
+}
+"#)
+    let message = message_of(lower_guarded("v"))
+    assert_eq_str("the conversion an Int is printed by",
+        format_of(message), c_str_const("unwrap called on Err: %lld"))
+    assert_shape("promoted across the varargs boundary", rendered_of(message),
+        "Cast(CarrierUnwrap(VarRef))")
+}
+
+test "the file and the line travel as values, so a path is never read as a conversion" {
+    probe("panic_path_is_a_value", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    let panic = panic_of_guard(lower_guarded("v"))
+    assert_shape("the message renders the value alone, and the file and the line follow it", panic,
+        "Panic(CallRuntime(Const, CarrierUnwrap(VarRef)), Const, Const)")
+    assert_verifies("verifies", panic)
+}
+
+// ── A payload no conversion prints ────────────────────────────────────────
+
+test "a payload with a Display impl renders through that impl's dispatcher" {
+    probe("panic_display", #"type Fault { code: Int }
+impl Display for Fault {
+    fn fmt(self, sb: StringBuilder) { sb.write("fault {self.code}") }
+}
+fn main() {
+    let r: Result[Int, Fault] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    let message = message_of(lower_guarded("v"))
+    assert_eq_str("rendered as the string the impl answers",
+        format_of(message), c_str_const("unwrap called on Err: %s"))
+    let rendered = rendered_of(message)
+    assert_eq_str("spelled as a string",
+        ir_c_spelling(rendered), layout_of(TYPE_STR, Position.Local).c_spelling)
+    // The carrier holds a struct arm in a box, and what the impl is given is the value, so
+    // the box is followed first. The read of the same arm follows it the same way.
+    assert_shape("called on the value the box holds", rendered, "CallDirect(Unbox(CarrierUnwrap(VarRef)))")
+}
+
+fn assert_said_outright(label: Str, message: Int, want: Str) ! IO.Print {
+    assert_shape(label, message, "Const")
+    let said = ir_c_name(message)
+    if !said.contains(want) {
+        io.println("FAIL: {label}: the panic says {said}, want {want}")
+    }
+    assert(said.contains(want))
+}
+
+test "a payload with no conversion and no Display impl is named by its type" {
+    probe("panic_no_display", #"type Fault { code: Int }
+fn main() {
+    let r: Result[Int, Fault] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    assert_said_outright("no impl to render it", message_of(lower_guarded("v")),
+        "unwrap called on Err: <Fault>")
+}
+
+test "a payload with no name and no conversion is named by the placeholder" {
+    probe("panic_structural", #"fn main() {
+    let r: Result[Int, List[Int]] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    assert_said_outright("no name to give", message_of(lower_guarded("v")),
+        "unwrap called on Err: <error>")
+}
+
+// A Bool is written with the conversion strings are written with and is not a string, so
+// its text has to be built first. Building it takes a statement, and a guard holds one
+// expression, so this stage refuses rather than hoisting a statement into a panic.
+test "a Bool payload, whose text needs a statement, is refused under its own name" {
+    with handler Diag {} {
+        probe("panic_bool", #"fn main() {
+    let r: Result[Int, Bool] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+        assert_ice_saying("text form built elsewhere", lower_expr(rhs_of("v")),
+            "PanicPayloadTextFormNotBuilt", "into text")
+    }
+}
+
+// ── The Option half is unchanged ──────────────────────────────────────────
+
+test "an Option unwrap keeps the sentence that names no value" {
+    probe("panic_none", #"fn main() {
+    let o: Option[Int] = Some(1)
+    let v = o.unwrap()
+}
+"#)
+    let message = message_of(lower_guarded("v"))
+    assert_shape("said outright, with nothing to render", message, "Const")
+    let said = ir_c_name(message)
+    if !said.contains("unwrap called on None") {
+        io.println("FAIL: a None read panics saying {said}")
+    }
+    assert(said.contains("unwrap called on None"))
+}
+
+// ── The guard tests the arm the read is not given ─────────────────────────
+//
+// Reading the arm the value does not hold is the mistake that costs nothing at compile
+// time and hands the caller the other arm's bytes at run time. Option and Result disagree
+// on which arm is numbered 1, so the number each read guards against is pinned here for
+// both of the Result methods. Without these two, swapping the arms leaves every other test
+// in this file green.
+
+test "an unwrap guards against the tag Err writes" {
+    probe("panic_tag_u", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    assert_eq_str("tag", panicked_tag_of(lower_guarded("v")), "1")
+}
+
+test "an unwrap_err guards against the tag Ok writes" {
+    probe("panic_tag_ue", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let e = r.unwrap_err()
+}
+"#)
+    assert_eq_str("tag", panicked_tag_of(lower_guarded("e")), "0")
+}
+
+// The message reads the arm the read did not answer. Reading the other one would render
+// the value the caller is about to be handed, and say it was the reason for the panic.
+// Both arms are written the same here, so what the test sees is the arm and not the
+// conversion the arm's type chose.
+test "the message reads the arm the read did not answer" {
+    probe("panic_arm_u", #"fn main() {
+    let r: Result[Str, Str] = Ok("a")
+    let v = r.unwrap()
+}
+"#)
+    assert_eq_str("arm", ir_c_name(rendered_of(message_of(lower_guarded("v")))), "err")
+}
+
+test "an unwrap_err message reads the Ok arm it did not answer" {
+    probe("panic_arm_ue", #"fn main() {
+    let r: Result[Str, Str] = Ok("a")
+    let e = r.unwrap_err()
+}
+"#)
+    assert_eq_str("arm", ir_c_name(rendered_of(message_of(lower_guarded("e")))), "ok")
+}
+
+// The file and the line are two different values. Passing the file twice, or a line no node
+// answered, still builds a panic with three kids in it.
+test "the file and the line the message carries are the call's own" {
+    probe("panic_where", #"fn main() {
+    let r: Result[Int, Str] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    let panic = panic_of_guard(lower_guarded("v"))
+    assert_eq_str("file", ir_c_name(ir_kid(panic, 1)), c_str_const("build/panic_where_probe.bl"))
+    assert_eq_str("line", ir_c_name(ir_kid(panic, 2)), "3")
+}
+
+// ── What a refusal costs ──────────────────────────────────────────────────
+//
+// A refusal answers -1, and the caller drops what it was building. Anything already hoisted
+// is not dropped with it: the pending buffer is spliced into the enclosing block whole, so
+// a statement left there is emitted next to an expression that was never built. Every
+// refusal this stage can reach has to be settled before the receiver is bound.
+
+test "a refused read hoists nothing" {
+    probe("panic_cost", #"fn main() {
+    let r: Result[Int, Bool] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    assert(lower_counting("v") < 0)
+}
+
+// ── Payloads the message can and cannot name ──────────────────────────────
+
+// A Char is one code point, and the string conversion it is written with needs it turned
+// into text first. That is a pure expression, so the guard can hold it.
+test "a Char payload is turned into text and rendered" {
+    probe("panic_char", #"fn main() {
+    let r: Result[Int, Char] = Ok(1)
+    let v = r.unwrap()
+}
+"#)
+    let message = message_of(lower_guarded("v"))
+    assert_eq_str("rendered as text", format_of(message),
+        c_str_const("unwrap called on Err: %s"))
+    assert_shape("turned into text first", rendered_of(message),
+        "CallRuntime(CarrierUnwrap(VarRef))")
+}
+
+// An arm holding no value has nothing for the message to name, whichever carrier it is on.
+test "a Void arm keeps the sentence that names no value" {
+    probe("panic_void", #"fn work() -> Result[Void, Str] { Ok(()) }
+fn main() {
+    let r = work()
+    let e = r.unwrap_err()
+}
+"#)
+    assert_shape("said outright", message_of(lower_guarded("e")), "Const")
+}
+
+// ── The entry a value already built is rendered through ───────────────────
+//
+// The panic path has a value and no expression to lower, and so does a test body's `?`.
+// One entry answers both; a second would be a second answer to how this compiler shows a
+// value.
+test "a value the caller already built renders through the Display entry" {
+    with handler Diag {} {
+        probe("panic_entry", #"type Fault { code: Int }
+impl Display for Fault {
+    fn fmt(self, sb: StringBuilder) { sb.write("fault {self.code}") }
+}
+fn main() {
+    let f = Fault { code: 1 }
+    let s = "{f}"
+}
+"#)
+        let value = lower_expr(ident_node_of("f"))
+        assert(value >= 0)
+        let shown = lower_display_of_value(ident_node_of("f"), tid_of_node(ident_node_of("f")), value)
+        assert_shape("called on the value it was given", shown, "CallDirect(VarRef)")
+        assert_eq_str("answers a string", ir_c_spelling(shown),
+            layout_of(TYPE_STR, Position.Local).c_spelling)
+    }
+}
+
+// Reading one element out of a container.
+//
+// The runtime slot is one machine word. An element that fits the word travels through that
+// word as an integer of the word's own width and is cast home to its own type after. An
+// element that is already a pointer is the word's width to begin with and needs no word. An
+// element that does not fit, and a double that must not be punned through an integer, live
+// behind a pointer instead: the slot holds the address, so the read casts to the pointer
+// type and then dereferences it.
+//
+// Blink has no index operator, so the one element read is `.get(i)`, which tests the bounds
+// and answers an Option. The element a read takes out of the slot is the payload of that
+// Option's Some arm, so the rows below read that payload.
+
+fn src_element_reads() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let at = 0
+    let ints = [1, 2, 3]
+    let int_read = ints.get(at)
+    let words = ["a", "b"]
+    let word_read = words.get(at)
+    let reals = [1.5, 2.5]
+    let real_read = reals.get(at)
+    let points = [Point { x: 1, y: 2 }]
+    let point_read = points.get(at)
+    let opts = [Some(1), None]
+    let opt_read = opts.get(at)
+    let counted = words.len()
+    let _keep = [int_read.unwrap(), real_read.unwrap().to_int(), point_read.unwrap().x]
+    let _keep2 = [word_read.unwrap().len(), opt_read.unwrap().unwrap(), counted]
+}
+"#
+}
+
+// A free type variable is the element type that still refuses. The Option over it is
+// spelled first, so the refusal names the read's own result.
+fn src_unbuilt_read() -> Str {
+    #"fn first[T](xs: List[T]) -> T {
+    let looked = xs.get(0)
+    looked.unwrap()
+}
+
+fn main() {
+    let _keep = first([1, 2])
+}
+"#
+}
+
+// What one checked read hoists: however many statements the guard needs, the last of
+// them is the `if` that fills the carrier, and the value the caller reads back is a
+// VarRef naming it.
+type CheckedReadLowered { answer: Int  branch: Int }
+
+fn cc_probe_checked(anchor: Str) -> CheckedReadLowered ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_element_read(rhs_of(anchor))
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() == 0 {
+            io.println("FAIL: '{anchor}' hoisted no statements")
+            assert(false)
+        }
+        CheckedReadLowered { answer: built, branch: stmts.get(stmts.len() - 1).unwrap() }
+    }
+}
+
+fn checked_arm_value(branch: Int, which: Int) -> Int {
+    ir_kid(ir_kid(ir_kid(branch, which), 0), 1)
+}
+
+// The element the Some arm carries: the carrier's second kid, beside the tag.
+fn checked_element_of(anchor: Str) -> Int ! IO.Print {
+    let low = cc_probe_checked(anchor)
+    assert_verifies(anchor, low.branch)
+    ir_kid(checked_arm_value(low.branch, 1), 1)
+}
+
+// ── A refusal builds neither operand ─────────────────────────────────────
+
+// The read resolves before it lowers anything, so an element it cannot spell builds no node
+// at all. The count is the whole claim: the refused read answers -1 either way, and the
+// node count is the only record of the difference. It measures the order, not emitted C.
+// A node no answer names is never printed, because the printer reaches a node only through
+// the kids of a root it is given; the statements that would reach C go to the pending
+// buffer, which lower_expr already takes back on any refusal.
+test "a read this stage cannot build lowers neither of its operands" {
+    with handler Diag {} {
+        probe("cg_call_orphan", src_unbuilt_read())
+        let before = ir_node_count()
+        assert_ice_saying("generic element", lower_expr(rhs_of("looked")),
+            "UnspellableCallType", "call result has no C layout")
+        assert_eq_str("nodes built", "{ir_node_count() - before}", "0")
+    }
+}
+
+// ── Elements that fit the runtime's word ─────────────────────────────────
+
+test "an Int element takes the word, so the read is a cast off the word and a cast home" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("int_read")
+    assert_kind("kind", id, IrKind.Cast)
+    assert_shape("shape", id, "Cast(Cast(CallRuntime(VarRef, VarRef)))")
+    assert_eq_str("cast type", ir_c_spelling(id), "int64_t")
+}
+
+test "a Str element is a pointer that fits the word, so it too is one cast" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("word_read")
+    assert_shape("shape", id, "Cast(CallRuntime(VarRef, VarRef))")
+    assert_eq_str("cast type", ir_c_spelling(id), "const char*")
+}
+
+// The runtime call itself always answers the container's own void* cell -- that is the one
+// C signature every container helper shares, whatever element type the caller asked for.
+// The two casts above it are what carry the element's own type home; the call node beneath
+// them must keep the cell's type, not borrow the element's, because a statement that hoists
+// this call into a temp of its own reads this node's own label to declare that temp, and a
+// void* returned into a variable declared int64_t is not a conversion C performs on its own.
+test "the runtime call under the casts is labelled with the cell it returns, not the element" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("int_read")
+    let raw = ir_kid(ir_kid(id, 0), 0)
+    assert_eq_str("kind", ir_kind_name(ir_kind(raw)), "CallRuntime")
+    assert_eq_str("call type", ir_c_spelling(raw), container_slot_spelling())
+}
+
+// ── Elements the slot holds behind a pointer ─────────────────────────────
+
+// A double punned through the runtime's integer word would come back as a different
+// number, so the slot holds its address. The cast names the pointer type layout gives for
+// the slot, and the dereference names the element's own type.
+test "a Float element is read by casting to the pointer type and dereferencing it" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("real_read")
+    assert_kind("kind", id, IrKind.Unbox)
+    assert_shape("shape", id, "Unbox(Cast(CallRuntime(VarRef, VarRef)))")
+    assert_eq_str("cast type", ir_c_spelling(ir_kid(id, 0)), "double*")
+    assert_eq_str("element type", ir_c_spelling(id), "double")
+}
+
+// An aggregate cannot fit a word at all, so its slot holds the address as a double's does.
+// The Some arm holds such an element by pointer too, so the read hands the slot's pointer
+// over as it stands and opens no box.
+test "a struct element is read through the slot's pointer and handed over unopened" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("point_read")
+    assert_kind("kind", id, IrKind.Cast)
+    assert_shape("shape", id, "Cast(CallRuntime(VarRef, VarRef))")
+    assert_eq_str("cast type", ir_c_spelling(id), "blink_4Point*")
+}
+
+// ── A carrier element ────────────────────────────────────────────────────
+
+// `.get(i)` on a container of Option elements answers an Option of an Option. The element
+// in the Some arm is the inner Option, read out of its slot like any other element.
+test "a carrier element is read out of its slot as the payload of the outer Some" {
+    probe("cg_call_element", src_element_reads())
+    let id = checked_element_of("opt_read")
+    assert_shape("shape", id, "Cast(CallRuntime(VarRef, VarRef))")
+    assert_eq_str("cast type", ir_c_spelling(id), "blink_Option_int*")
+}
+
+// `.get(i)` tests the bounds and answers a carrier: the receiver and the index are read
+// once, a guard compares the index against the container's own length, and one of two
+// arms fills the carrier -- Some with the element, None with nothing.
+fn src_checked() -> Str {
+    #"fn main() {
+    let ints = [1, 2, 3]
+    let at = 0
+    let missing = 9
+    let neg = 0 - 1
+    let in_bounds = ints.get(at)
+    let past_end = ints.get(missing)
+    let negative = ints.get(neg)
+}
+"#
+}
+
+test "an in-bounds index answers a carrier, and the answer is a plain read of it" {
+    probe("cg_call_checked_read", src_checked())
+    let low = cc_probe_checked("in_bounds")
+    assert_shape("answer", low.answer, "VarRef")
+    assert_verifies("answer", low.answer)
+}
+
+test "the in-bounds arm carries the element as Some" {
+    probe("cg_call_checked_read", src_checked())
+    let low = cc_probe_checked("in_bounds")
+    let some = checked_arm_value(low.branch, 1)
+    assert_eq_str("member", ir_c_name(some), "value")
+    assert_eq_str("tag", ir_c_name(ir_kid(some, 0)), "1")
+}
+
+test "an out-of-bounds index answers the None arm" {
+    probe("cg_call_checked_read", src_checked())
+    let low = cc_probe_checked("past_end")
+    let none = checked_arm_value(low.branch, 2)
+    assert_eq_str("member", ir_c_name(none), "")
+    assert_eq_str("tag", ir_c_name(ir_kid(none, 0)), "0")
+}
+
+// A negative index is never one of the container's own slots, so the guard must be a
+// real range test (an index at least zero and below the length), not a check that only
+// happens to reject the values a runtime error code would use. Reusing the runtime's own
+// blink_list_in_bounds is what keeps this row honest: an index of -1 has to fail that
+// call's own range test, not a sign bit this stage guessed at on its own.
+test "a negative index answers the None arm, through the same range test" {
+    probe("cg_call_checked_read", src_checked())
+    let low = cc_probe_checked("negative")
+    let none = checked_arm_value(low.branch, 2)
+    assert_eq_str("member", ir_c_name(none), "")
+    assert_eq_str("tag", ir_c_name(ir_kid(none, 0)), "0")
+}
+
+test "the whole checked read, with the statements it hoists, is a well-formed tree" {
+    probe("cg_call_checked_read", src_checked())
+    let low = cc_probe_checked("in_bounds")
+    assert_verifies("branch", low.branch)
+    assert_verifies("answer", low.answer)
+}
+
+// The seam is reached from the checked-read arm of the caller's dispatch and from nowhere
+// else. Any other node is a wrong arm, not a shape this stage has yet to build, so it is
+// named as the caller's fault and not as a gap here.
+test "a node that is not a checked read is refused as a wrong dispatch, not as a gap" {
+    with handler Diag {} {
+        probe("cg_call_element", src_element_reads())
+        assert_ice_saying("not a read", lower_element_read(rhs_of("at")),
+            "NotAnElementRead", "is not an element read")
+    }
+}
+
+// `.get(i)` is the checked read, and no other method is. A seam that took any method call
+// for a checked read would answer that refusal for `.len()` too, which names the wrong
+// gap: the length of a container is not an element of it.
+test "a method that is not the checked read is a wrong dispatch, not a bounds test" {
+    with handler Diag {} {
+        probe("cg_call_element", src_element_reads())
+        assert_ice_saying("other method", lower_element_read(rhs_of("counted")),
+            "NotAnElementRead", "is not an element read")
+    }
+}
+
+// An element moving between its own type and the container's slot.
+//
+// A container slot is one pointer-wide cell. An element that fits a machine word goes into
+// that cell as an integer of the cell's own width and comes back out the same way, and
+// layout spells that integer. An element that is already a pointer needs no integer
+// between: the slot holds the pointer itself. An element that does not fit at all is
+// copied to the heap, and the slot holds the address of the copy.
+//
+// The two directions are one fact read twice. A store that converted one way while a read
+// converted the other would put a value in the cell that comes back as a different value,
+// and nothing between them could tell. So every test here pins BOTH ends of the same
+// element type, and the conversions are read off one layout answer.
+
+// What every store's outermost conversion has to name. Reading it from the same producer
+// the lowering reads it from is the point: a test that spelled the cell for itself would
+// still pass if the two ever disagreed, which is the one thing worth catching here.
+fn assert_reaches_the_cell(label: Str, built: Int) ! IO.Print {
+    assert_eq_str(label, ir_c_spelling(built), container_slot_spelling())
+}
+
+// A call written as a statement binds no name, so it is found by walking forward from the
+// binding above it: a statement parses after that binding, so its node id is higher.
+fn call_after(anchor: Str, method: Str) -> Int ! IO.Print {
+    let mut i = let_node_of(anchor)
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call of '{method}' after '{anchor}'")
+    assert(false)
+    -1
+}
+
+// A read is `.get(i)`, which answers an Option, so the element read out of the slot is the
+// payload of the Some arm in the last statement the read hoists.
+fn hoisted_element_of(anchor: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(anchor))
+        assert(built >= 0)
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() == 0 {
+            io.println("FAIL: '{anchor}' hoisted no statements")
+            assert(false)
+        }
+        let branch = stmts.get(stmts.len() - 1).unwrap()
+        assert_verifies(anchor, branch)
+        ir_kid(ir_kid(ir_kid(ir_kid(branch, 1), 0), 1), 1)
+    }
+}
+
+// The five element types that separate the three ways a slot can hold one: two integer
+// widths, an unsigned one that takes a different word, a pointer that takes no word, and a
+// value too wide for the word at all.
+fn src_slot_word_reads() -> Str {
+    #"fn main() {
+    let at = 0
+    let ints: List[Int] = [1]
+    let int_read = ints.get(at)
+    let narrows: List[I32] = [1.to_i32()]
+    let narrow_read = narrows.get(at)
+    let wides: List[U64] = [1.to_u64()]
+    let wide_read = wides.get(at)
+    let words: List[Str] = ["a"]
+    let word_read = words.get(at)
+    let reals: List[Float] = [1.5]
+    let real_read = reals.get(at)
+    let _keep = [int_read.unwrap(), narrow_read.unwrap().to_int(), wide_read.unwrap().to_int()]
+    let _keep2 = [word_read.unwrap().len(), real_read.unwrap().to_int()]
+}
+"#
+}
+
+fn src_stores() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let mut ints: List[Int] = []
+    let n = 5
+    ints.push(n)
+    ints.set(0, n)
+    let mut narrows: List[I32] = []
+    let s = 5.to_i32()
+    narrows.push(s)
+    let mut wides: List[U64] = []
+    let u = 5.to_u64()
+    wides.push(u)
+    let mut words: List[Str] = []
+    let w = "a"
+    words.push(w)
+    let mut pts: List[Point] = []
+    let p = Point { x: 1, y: 2 }
+    pts.push(p)
+    let _keep = [ints.len(), narrows.len(), wides.len(), words.len(), pts.len()]
+}
+"#
+}
+
+// ── Out of the slot ──────────────────────────────────────────────────────
+
+// The element's own width is not the cell's width, so the value is read back at the cell's
+// width first and narrowed second. Reading it straight at its own width would ask C to
+// change the size of a pointer in one step, which is what the middle cast exists to avoid.
+test "an Int element is read back through the pointer-wide word" {
+    probe("sw_ri", src_slot_word_reads())
+    let id = hoisted_element_of("int_read")
+    assert_shape("shape", id, "Cast(Cast(CallRuntime(VarRef, VarRef)))")
+    assert_eq_str("element", ir_c_spelling(id), "int64_t")
+    assert_eq_str("word", ir_c_spelling(ir_kid(id, 0)), "intptr_t")
+    assert_verifies("verify", id)
+}
+
+// The narrow element is the case the middle cast is FOR. Without it the read asks C for a
+// pointer at half the width of a pointer, which is a diagnosable conversion and not a
+// value the runtime ever stored.
+test "a narrow element is read back at the cell's width before it is narrowed" {
+    probe("sw_rn", src_slot_word_reads())
+    let id = hoisted_element_of("narrow_read")
+    assert_shape("shape", id, "Cast(Cast(CallRuntime(VarRef, VarRef)))")
+    assert_eq_str("element", ir_c_spelling(id), "int32_t")
+    assert_eq_str("word", ir_c_spelling(ir_kid(id, 0)), "intptr_t")
+    assert_verifies("verify", id)
+}
+
+// A U64 above the signed maximum read back through a SIGNED word is sign-extended and
+// comes out as a different number. The unsigned word is what keeps the round trip whole,
+// so which word this element takes is asserted and not assumed to be the other one.
+test "a U64 element takes the unsigned word, not the signed one" {
+    probe("sw_rw", src_slot_word_reads())
+    let id = hoisted_element_of("wide_read")
+    assert_eq_str("element", ir_c_spelling(id), "uint64_t")
+    assert_eq_str("word", ir_c_spelling(ir_kid(id, 0)), "uintptr_t")
+    assert_verifies("verify", id)
+}
+
+// A pointer element is already the width of the cell, so an integer between the two would
+// be a conversion that changes nothing and names a type the value never has.
+test "a pointer element is read back with no integer between" {
+    probe("sw_rp", src_slot_word_reads())
+    let id = hoisted_element_of("word_read")
+    assert_shape("shape", id, "Cast(CallRuntime(VarRef, VarRef))")
+    assert_eq_str("element", ir_c_spelling(id), "const char*")
+    assert_verifies("verify", id)
+}
+
+// A value too wide for the cell is not punned at all: the cell holds the address of a heap
+// copy. The word belongs to the values that fit, so this read must not grow one.
+test "an element held behind a pointer is read through that pointer alone" {
+    probe("sw_rb", src_slot_word_reads())
+    let id = hoisted_element_of("real_read")
+    assert_shape("shape", id, "Unbox(Cast(CallRuntime(VarRef, VarRef)))")
+    assert_eq_str("slot", ir_c_spelling(ir_kid(id, 0)), "double*")
+    assert_verifies("verify", id)
+}
+
+// ── Into the slot ────────────────────────────────────────────────────────
+
+// The mirror of the read. The value goes up to the cell's width as an integer and then
+// becomes the cell's own pointer type, because the entry point takes a pointer and C will
+// not make one out of an integer on its own.
+test "an Int element enters the slot through the pointer-wide word" {
+    with handler Diag {} {
+        probe("sw_si", src_stores())
+        let id = lower_expr(call_after("n", "push"))
+        assert_shape("shape", id, "CallRuntime(VarRef, Cast(Cast(VarRef)))")
+        let stored = ir_kid(id, 1)
+        assert_reaches_the_cell("slot", stored)
+        assert_eq_str("word", ir_c_spelling(ir_kid(stored, 0)), "intptr_t")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a narrow element widens to the cell's word before it enters the slot" {
+    with handler Diag {} {
+        probe("sw_sn", src_stores())
+        let id = lower_expr(call_after("s", "push"))
+        let stored = ir_kid(id, 1)
+        assert_reaches_the_cell("slot", stored)
+        assert_eq_str("word", ir_c_spelling(ir_kid(stored, 0)), "intptr_t")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a U64 element enters the slot on the unsigned word it leaves on" {
+    with handler Diag {} {
+        probe("sw_sw", src_stores())
+        let id = lower_expr(call_after("u", "push"))
+        let stored = ir_kid(id, 1)
+        assert_reaches_the_cell("slot", stored)
+        assert_eq_str("word", ir_c_spelling(ir_kid(stored, 0)), "uintptr_t")
+        assert_verifies("verify", id)
+    }
+}
+
+// A pointer element needs the cell's type and nothing else. A second conversion here would
+// put an integer in the middle of a pointer's journey for no reason.
+test "a pointer element enters the slot with one conversion" {
+    with handler Diag {} {
+        probe("sw_sp", src_stores())
+        let id = lower_expr(call_after("w", "push"))
+        assert_shape("shape", id, "CallRuntime(VarRef, Cast(VarRef))")
+        assert_reaches_the_cell("slot", ir_kid(id, 1))
+        assert_verifies("verify", id)
+    }
+}
+
+// `set` writes the element second, not first. Converting the wrong argument would send the
+// position through the word and hand the runtime a pointer where it reads an index.
+test "set converts the element it writes and leaves the position alone" {
+    with handler Diag {} {
+        probe("sw_ss", src_stores())
+        let id = lower_expr(call_after("n", "set"))
+        assert_shape("shape", id, "CallRuntime(VarRef, Const, Cast(Cast(VarRef)), Const, Const)")
+        assert_reaches_the_cell("slot", ir_kid(id, 2))
+        assert_verifies("verify", id)
+    }
+}
+
+// A value too wide for the word is copied to the heap, and the address it leaves behind is
+// already the cell's width. Casting a box through an integer would be the read's mirror of
+// a journey the value never took.
+test "an element too wide for the word is boxed and takes no word" {
+    with handler Diag {} {
+        probe("sw_sb", src_stores())
+        let id = lower_expr(call_after("p", "push"))
+        assert_shape("shape", id, "CallRuntime(VarRef, Box(VarRef))")
+        assert_verifies("verify", id)
+    }
+}
+
+// ── Beside a key ─────────────────────────────────────────────────────────
+
+// A map stores a value in the same kind of cell a list does, so the value travels on the
+// same word. What is different is only that a key travels beside it.
+test "a map stores its value through the same word a list element takes" {
+    with handler Diag {} {
+        probe("sw_mi", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let v = 1
+    m.insert("k", v)
+    let _keep = m.len()
+}
+"#)
+        let id = lower_expr(call_after("v", "insert"))
+        assert_shape("shape", id, "CallRuntime(VarRef, Const, Cast(Cast(VarRef)))")
+        let stored = ir_kid(id, 2)
+        assert_reaches_the_cell("slot", stored)
+        assert_eq_str("word", ir_c_spelling(ir_kid(stored, 0)), "intptr_t")
+        assert_verifies("verify", id)
+    }
+}
+
+// The read out of a map composes into one expression: a Select choosing between a present
+// carrier and an absent one. The present arm reads the value back through the same
+// pointer-wide word every other Int read in this file uses — the key travels differently,
+// but the value cell is the one fact this whole file pins.
+test "a map read comes back through the same word every other read uses" {
+    with handler Diag {} {
+        probe("sw_mg", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let v = m.get("k")
+    let _keep = v.is_some()
+}
+"#)
+        let built = lower_expr(rhs_of("v"))
+        assert_shape("shape", built,
+            "Select(Binary(VarRef, Const), CarrierWrap(Const, Cast(Cast(CallRuntime(VarRef, VarRef)))), CarrierWrap(Const))")
+        let some_arm = ir_kid(built, 1)
+        let outer_cast = ir_kid(some_arm, 1)
+        let inner_cast = ir_kid(outer_cast, 0)
+        assert_eq_str("word", ir_c_spelling(inner_cast), "intptr_t")
+        assert_verifies("verify", built)
+    }
+}
+
+// A bare `Map()`/`Set()` and a qualified `Map.new()`/`Set.new()` are two spellings of the
+// same construction: typecheck already resolves both to the same tid, so codegen builds
+// them the same way, reading the runtime constructor and the key's operations table off
+// that tid rather than off which spelling the call was written with.
+//
+// The table is chosen from the key type alone (layout.lo_kops_of): a table it has is baked
+// into the IR node ContainerNew already carries a slot for, and a key type that has none is
+// refused by name -- not silently, and not by falling through to the generic no-such-callee
+// refusal a container constructor used to reach before this table was read at all.
+
+fn src_keyed_ctors() -> Str {
+    #"fn main() {
+    let bare_map: Map[Str, Int] = Map()
+    let bare_set: Set[Int] = Set()
+    let mut qual_map = Map.new()
+    qual_map.insert("a", 1)
+    let mut qual_set = Set.new()
+    qual_set.insert(7)
+    let _keep = [bare_map.len(), bare_set.len(), qual_map.len(), qual_set.len()]
+}
+"#
+}
+
+test "a bare Map() builds the runtime constructor with the key's operations table" {
+    with handler Diag {} {
+        probe("ctor_kops_bare_map", src_keyed_ctors())
+        let built = lower_expr(rhs_of("bare_map"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_map_new")
+        assert_eq_str("kops", ir_kops_table(built), "blink_kops_str")
+        assert_verifies("bare_map", built)
+    }
+}
+
+test "a bare Set() builds the runtime constructor with the element's operations table" {
+    with handler Diag {} {
+        probe("ctor_kops_bare_set", src_keyed_ctors())
+        let built = lower_expr(rhs_of("bare_set"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_set_new")
+        assert_eq_str("kops", ir_kops_table(built), "blink_kops_i64")
+        assert_verifies("bare_set", built)
+    }
+}
+
+test "a qualified Map.new() builds the same way a bare Map() does" {
+    with handler Diag {} {
+        probe("ctor_kops_qual_map", src_keyed_ctors())
+        let built = lower_expr(rhs_of("qual_map"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_map_new")
+        assert_eq_str("kops", ir_kops_table(built), "blink_kops_str")
+        assert_verifies("qual_map", built)
+    }
+}
+
+test "a qualified Set.new() builds the same way a bare Set() does" {
+    with handler Diag {} {
+        probe("ctor_kops_qual_set", src_keyed_ctors())
+        let built = lower_expr(rhs_of("qual_set"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_set_new")
+        assert_eq_str("kops", ir_kops_table(built), "blink_kops_i64")
+        assert_verifies("qual_set", built)
+    }
+}
+
+// A generic function's own type parameter is a free type variable, not yet a concrete
+// type Hash could be derived for or refused on (layout.lo_kops_decline_of declines any
+// TyKind.Typevar by name): probing the un-monomorphised body reaches codegen with a key
+// tid that provably has no table, the same way a bare constructor over any other untabled
+// key must, rather than reaching the generic no-such-callee refusal.
+fn src_declines() -> Str {
+    #"fn f[T: Hash]() -> Int {
+    let bad: Map[T, Int] = Map()
+    bad.len()
+}
+
+fn main() {
+    let _keep = 0
+}
+"#
+}
+
+test "a bare Map() with a key type that has no operations table still refuses by name" {
+    with handler Diag {} {
+        probe("ctor_kops_bare_decline", src_declines())
+        assert_ice_saying("bad", lower_expr(rhs_of("bad")),
+            "ContainerCtorNeedsKeyOps",
+            "`Map.new` answers a container whose key operations are chosen from the key type")
+    }
+}
+
+// A method call whose receiver is a Map or a Set.
+//
+// These two receivers share one rule: the runtime compares and hashes their keys through a
+// table baked into the value when it was constructed, so a method never passes one and the
+// key type decides only how the key argument TRAVELS to the runtime. That is what these
+// tests split on. A Str key is passed as written, because the runtime reads the slot's
+// pointer as the string itself. Any other key is passed as an address, because the runtime
+// copies the key's bytes out of one.
+//
+// The standard library declares most of these methods on a `key: Str` parameter while
+// typecheck answers them for every key type, so a call with a non-Str key that reached
+// those declarations would pass an integer where the declaration says pointer. Reaching
+// the runtime directly is what keeps the two honest, and several of these tests exist to
+// pin that the call no longer names a declared symbol at all.
+
+// A row that hands back what the runtime entry point answered has to be spelled by the type
+// typecheck recorded for the call, not by a type this stage picked for itself.
+fn assert_spelled_as_the_call(label: Str, built: Int, call: Int) ! IO.Print {
+    with handler Diag {} {
+        assert_eq_str("{label} spelled as the call",
+            ir_c_spelling(built), layout_of(tid_of_node(call), Position.Local).c_spelling)
+    }
+}
+
+
+// ── Map, read through a Str key ───────────────────────────────────────────
+
+test "a Str-keyed membership test reaches the runtime and answers a truth value" {
+    with handler Diag {} {
+        probe("map_has_str", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let hit = m.contains_key("k")
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Const), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_map_has")
+        assert_eq_str("compared against zero", ir_c_name(built), "!=")
+        assert_verifies("verifies", built)
+    }
+}
+
+test "the alias membership test names the same runtime entry point" {
+    with handler Diag {} {
+        probe("map_contains_str", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let hit = m.contains("k")
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_map_has")
+    }
+}
+
+// A removal moves the value out of the slot beside the key, so it answers the Option a
+// store returns rather than a presence test: the entry point's own return says whether the
+// key was held, and a cell passed by address holds what it found there, and the two are
+// wrapped into the carrier together. Four statements do it: the cell is declared, the
+// entry point is called, the carrier is declared, and one test fills it.
+type RemoveLowered { answer: Int  cell: Int  called: Int  declared: Int  branch: Int }
+
+fn cc_probe_remove(anchor: Str) -> RemoveLowered ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(anchor))
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() != 4 {
+            io.println("FAIL: the call left {stmts.len()} statements, want 4")
+            assert(false)
+        }
+        RemoveLowered {
+            answer: built,
+            cell: stmts.get(0).unwrap(),
+            called: stmts.get(1).unwrap(),
+            declared: stmts.get(2).unwrap(),
+            branch: stmts.get(3).unwrap(),
+        }
+    }
+}
+
+fn removal_arm_value(branch: Int, which: Int) -> Int {
+    ir_kid(ir_kid(ir_kid(branch, which), 0), 1)
+}
+
+test "a removal calls the entry point with the key and the address of an out cell" {
+    probe("map_remove_str", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let gone = m.remove("k")
+}
+"#)
+    let low = cc_probe_remove("gone")
+    assert_shape("out cell", low.cell, "Let")
+    assert_shape("entry point", low.called, "Let(CallRuntime(VarRef, Const, Unary(VarRef)))")
+    assert_eq_str("symbol", ir_c_name(ir_kid(low.called, 0)), "blink_map_remove")
+}
+
+test "the carrier is declared without a value, because a condition chooses the value" {
+    probe("map_remove_str", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let gone = m.remove("k")
+}
+"#)
+    let low = cc_probe_remove("gone")
+    assert_shape("declaration", low.declared, "Let")
+    assert_shape("answer", low.answer, "VarRef")
+    assert_eq_str("the answer names the carrier the test filled",
+        ir_c_name(low.answer), ir_c_name(low.declared))
+}
+
+test "the test reads whether the entry point held the key" {
+    probe("map_remove_str", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let gone = m.remove("k")
+}
+"#)
+    let low = cc_probe_remove("gone")
+    let cond = ir_kid(low.branch, 0)
+    assert_eq_str("operator", ir_c_name(cond), "!=")
+    assert_eq_str("compared against zero", ir_c_name(ir_kid(cond, 1)), "0")
+    assert_eq_str("reads what the entry point answered",
+        ir_c_name(ir_kid(cond, 0)), ir_c_name(low.called))
+}
+
+test "the held arm carries the value out of the cell, and the absent arm carries none" {
+    probe("map_remove_str", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let gone = m.remove("k")
+}
+"#)
+    let low = cc_probe_remove("gone")
+    let some = removal_arm_value(low.branch, 1)
+    assert_eq_str("member", ir_c_name(some), "value")
+    assert_eq_str("tag", ir_c_name(ir_kid(some, 0)), "1")
+    let none = removal_arm_value(low.branch, 2)
+    assert_eq_str("member", ir_c_name(none), "")
+    assert_eq_str("tag", ir_c_name(ir_kid(none, 0)), "0")
+}
+
+test "the whole removal, with the statements it hoists, is a well-formed tree" {
+    probe("map_remove_str", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    let gone = m.remove("k")
+}
+"#)
+    let low = cc_probe_remove("gone")
+    assert_verifies("cell", low.cell)
+    assert_verifies("called", low.called)
+    assert_verifies("declaration", low.declared)
+    assert_verifies("test", low.branch)
+    assert_verifies("answer", low.answer)
+}
+
+// A Set keeps the row it always had: remove is still a presence test, because a set holds
+// no value beside the key for a removal to hand back.
+test "removing from a set still answers whether anything was removed" {
+    with handler Diag {} {
+        probe("set_remove", #"fn main() {
+    let mut s: Set[Str] = Set.new()
+    let gone = s.remove("k")
+}
+"#)
+        let built = lower_expr(rhs_of("gone"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Const), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_set_remove")
+        assert_verifies("verifies", built)
+    }
+}
+
+test "a length is the runtime count itself and an emptiness test compares it to zero" {
+    with handler Diag {} {
+        probe("map_len", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let n = m.len()
+    let none = m.is_empty()
+}
+"#)
+        let count = lower_expr(rhs_of("n"))
+        assert_shape("count shape", count, "CallRuntime(VarRef)")
+        assert_eq_str("count symbol", ir_c_name(count), "blink_map_len")
+        assert_spelled_as_the_call("count", count, rhs_of("n"))
+        let empty = lower_expr(rhs_of("none"))
+        assert_shape("empty shape", empty, "Binary(CallRuntime(VarRef), Const)")
+        assert_eq_str("empty symbol", ir_c_name(ir_kid(empty, 0)), "blink_map_len")
+        assert_eq_str("compared against zero", ir_c_name(empty), "==")
+        assert_verifies("verifies", empty)
+    }
+}
+
+test "the two projections name the runtime entry point that builds each list" {
+    with handler Diag {} {
+        probe("map_proj", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let ks = m.keys()
+    let vs = m.values()
+}
+"#)
+        let keys = lower_expr(rhs_of("ks"))
+        assert_shape("keys shape", keys, "CallRuntime(VarRef)")
+        assert_eq_str("keys symbol", ir_c_name(keys), "blink_map_keys")
+        assert_spelled_as_the_call("keys", keys, rhs_of("ks"))
+        let values = lower_expr(rhs_of("vs"))
+        assert_eq_str("values symbol", ir_c_name(values), "blink_map_values")
+        assert_verifies("verifies", values)
+    }
+}
+
+test "emptying a map is one runtime call written as a statement" {
+    with handler Diag {} {
+        probe("map_clear", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    m.clear()
+}
+"#)
+        let built = lower_expr(call_after("m", "clear"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_map_clear")
+        assert_verifies("verifies", built)
+    }
+}
+
+// ── Map, read through a key the runtime copies ────────────────────────────
+
+// The address is taken of a NAME, not of the argument written at the call. The name is a
+// local bound ahead of the call, and it is declared by the spelling the KEY type is given
+// rather than by the spelling the argument carries, which is what makes the bytes behind
+// the address the width the table was built to read.
+test "an Int key travels as the address of a local declared by the key's own spelling" {
+    with handler Diag {} {
+        probe("map_has_int", #"fn main() {
+    let m: Map[Int, Int] = Map.new()
+    let hit = m.contains_key(7)
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Unary(VarRef)), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_map_has")
+        let addr = ir_kid(ir_kid(built, 0), 1)
+        assert_eq_str("passed by address", ir_c_name(addr), "&")
+        assert_eq_str("declared as the key is",
+            ir_c_spelling(ir_kid(addr, 0)), layout_of(TYPE_INT, Position.Local).c_spelling)
+        assert_eq_str("the address is spelled as a pointer to it", ir_c_spelling(addr), "int64_t*")
+        assert_verifies("verifies", built)
+    }
+}
+
+// The local the address is taken of is bound as a statement the expression around the call
+// can see. That is what keeps it under a guard that was written to skip the call: a local
+// left for the printer to bind on its own would be written out ahead of the test, and the
+// key expression would run whether the guard held or not. A guarded operand answers as a
+// name here, because the statements the operand needed moved into the guarded arm.
+test "a key bound for an address stays inside the guard written around the call" {
+    with handler Diag {} {
+        probe("map_has_guarded", #"fn main() {
+    let m: Map[Int, Int] = Map.new()
+    let n = 1
+    let hit = n > 0 && m.contains_key(n)
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_shape("guarded", built, "VarRef")
+    }
+}
+
+// ── A key wider than a word ───────────────────────────────────────────────
+//
+// A key the slot cannot hold inline splits the rows by what the entry point does with the
+// key after it answers. A lookup has finished with it, so it reads a local and allocates
+// nothing. A store leaves the key where the container keeps reading it, so what it is
+// given has to outlive the call and is copied to the heap.
+
+test "a lookup over a wide key reads a local and allocates nothing" {
+    with handler Diag {} {
+        probe("map_has_struct", #"@derive(Hash)
+type Point { x: Int  y: Int }
+
+fn main() {
+    let m: Map[Point, Int] = Map.new()
+    let p = Point { x: 1, y: 2 }
+    let hit = m.contains_key(p)
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Unary(VarRef)), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_map_has")
+        assert_eq_str("passed by address", ir_c_name(ir_kid(ir_kid(built, 0), 1)), "&")
+        assert_verifies("verifies", built)
+    }
+}
+
+test "a store of a wide key copies it where the container can keep reading it" {
+    with handler Diag {} {
+        probe("set_ins_struct", #"@derive(Hash)
+type Point { x: Int  y: Int }
+
+fn main() {
+    let mut s: Set[Point] = Set.new()
+    let p = Point { x: 1, y: 2 }
+    let fresh = s.insert(p)
+}
+"#)
+        let built = lower_expr(rhs_of("fresh"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Box(VarRef)), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_set_insert")
+        assert_verifies("verifies", built)
+    }
+}
+
+// ── Set ───────────────────────────────────────────────────────────────────
+
+test "adding to a Str set answers whether the set grew" {
+    with handler Diag {} {
+        probe("set_ins_str", #"fn main() {
+    let mut s: Set[Str] = Set.new()
+    let fresh = s.insert("a")
+}
+"#)
+        let built = lower_expr(rhs_of("fresh"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Const), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_set_insert")
+        assert_verifies("verifies", built)
+    }
+}
+
+test "a set membership test over an Int element travels by address" {
+    with handler Diag {} {
+        probe("set_has_int", #"fn main() {
+    let s: Set[Int] = Set.new()
+    let hit = s.contains(3)
+}
+"#)
+        let built = lower_expr(rhs_of("hit"))
+        assert_shape("shape", built, "Binary(CallRuntime(VarRef, Unary(VarRef)), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(built, 0)), "blink_set_contains")
+    }
+}
+
+test "a set removal and a set length name their own runtime entry points" {
+    with handler Diag {} {
+        probe("set_rest", #"fn main() {
+    let mut s: Set[Str] = Set.new()
+    let gone = s.remove("a")
+    let n = s.len()
+}
+"#)
+        let removed = lower_expr(rhs_of("gone"))
+        assert_eq_str("remove symbol", ir_c_name(ir_kid(removed, 0)), "blink_set_remove")
+        let count = lower_expr(rhs_of("n"))
+        assert_eq_str("len symbol", ir_c_name(count), "blink_set_len")
+    }
+}
+
+// A union takes another SET, not a key, so its argument is lowered as written and no
+// address is taken of it. Keying the argument off the method rather than off the arity is
+// what separates this call from the three that take one key.
+test "a union passes the other set as written" {
+    with handler Diag {} {
+        probe("set_union", #"fn main() {
+    let s: Set[Int] = Set.new()
+    let t: Set[Int] = Set.new()
+    let both = s.union(t)
+}
+"#)
+        let built = lower_expr(rhs_of("both"))
+        assert_shape("shape", built, "CallRuntime(VarRef, VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_set_union")
+        assert_verifies("verifies", built)
+    }
+}
+
+// ── What is not lowered ───────────────────────────────────────────────────
+
+// Both of these move a value through the slot the map stores beside the key, and only one
+// of them is built. Reaching the slot is the whole of what a store does, so a store is
+// finished by it. A read is not: it hands the value back in a carrier, and filling one takes
+// statements this stage does not hoist. So the read keeps refusing under its own name, which
+// is what stops the count from claiming that the slot word finished it.
+test "a store into a map goes into the slot beside the key" {
+    with handler Diag {} {
+        probe("map_insert", #"fn main() {
+    let mut m: Map[Str, Int] = Map.new()
+    m.insert("k", 1)
+}
+"#)
+        let built = lower_expr(call_after("m", "insert"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_map_set")
+        assert_shape("shape", built, "CallRuntime(VarRef, Const, Cast(Cast(Const)))")
+        assert_verifies("insert", built)
+    }
+}
+
+// A map store is the only call that carries a key AND a value, so it is the only place the
+// two rules can be read as one. The key follows the rule every other keyed call follows,
+// and the value follows the slot rule a list element follows. These two pin that neither
+// rule is applied to the other's argument.
+test "a map store passes a narrow key by address and its value by the slot word" {
+    with handler Diag {} {
+        probe("map_ins_int", #"fn main() {
+    let mut m: Map[Int, Int] = Map.new()
+    m.insert(7, 1)
+}
+"#)
+        let built = lower_expr(call_after("m", "insert"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_map_set")
+        assert_shape("shape", built, "CallRuntime(VarRef, Unary(VarRef), Cast(Cast(Const)))")
+        assert_eq_str("key by address", ir_c_name(ir_kid(built, 1)), "&")
+        assert_verifies("insert", built)
+    }
+}
+
+// A wide key outlives the call that wrote it, because the container keeps reading the bytes
+// it was handed. A copy is what makes that safe, and a store that passed the local's own
+// address would leave the map pointing at a dead frame.
+test "a map store copies a wide key where the container can keep reading it" {
+    with handler Diag {} {
+        probe("map_ins_struct", #"@derive(Hash)
+type Point { x: Int  y: Int }
+
+fn main() {
+    let mut m: Map[Point, Int] = Map.new()
+    let p = Point { x: 1, y: 2 }
+    m.insert(p, 1)
+}
+"#)
+        let built = lower_expr(call_after("p", "insert"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_map_set")
+        assert_shape("shape", built, "CallRuntime(VarRef, Box(VarRef), Cast(Cast(Const)))")
+        assert_verifies("insert", built)
+    }
+}
+
+// A read out of a map has no statement left to fill: the present test and the value read
+// are each one expression, and the choice between them is a third. Both read the one slot
+// a single lookup answered, so the three statements this leaves are the locals that let the
+// map, the key and that slot, not any part of the carrier.
+type SlotLowered { answer: Int  recv_let: Int  key_let: Int  slot_let: Int }
+
+fn cc_probe_slot(anchor: Str) -> SlotLowered ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(anchor))
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() != 3 {
+            io.println("FAIL: the call left {stmts.len()} statements, want 3")
+            assert(false)
+        }
+        SlotLowered {
+            answer: built, recv_let: stmts.get(0).unwrap(), key_let: stmts.get(1).unwrap(), slot_let: stmts.get(2).unwrap(),
+        }
+    }
+}
+
+// The lookup's own call is what the slot local is let to; the value read's own call sits
+// two kids down the present arm of the Select.
+fn slot_lookup_call(low: SlotLowered) -> Int { ir_kid(low.slot_let, 0) }
+fn slot_value_call(answer: Int) -> Int { ir_kid(ir_kid(ir_kid(answer, 1), 1), 0) }
+
+test "a read out of a map is a Select choosing between a present carrier and an absent one" {
+    probe("map_get", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let v = m.get("k")
+}
+"#)
+    let low = cc_probe_slot("v")
+    assert_shape("map bound once", low.recv_let, "Let(VarRef)")
+    assert_shape("key bound once", low.key_let, "Let(Const)")
+    assert_shape("slot looked up once", low.slot_let, "Let(CallRuntime(VarRef, VarRef))")
+    assert_shape("answer", low.answer,
+        "Select(Binary(VarRef, Const), CarrierWrap(Const, Cast(Cast(CallRuntime(VarRef, VarRef)))), CarrierWrap(Const))")
+    assert_eq_str("the lookup reaches the runtime's own find", ir_c_name(slot_lookup_call(low)), "blink_map_find")
+    assert_eq_str("value read reaches the slot the lookup answered", ir_c_name(ir_kid(slot_value_call(low.answer), 0)), "blink_map_slot_value")
+    assert_verifies("answer", low.answer)
+}
+
+// A struct value is already a pointer where it sits in the slot, and the carrier holds it
+// the same way, so nothing between the runtime's read and the carrier's payload narrows or
+// widens it: one cast spells the pointer as the value's own type, not the value itself.
+test "a struct value out of a map keeps its own pointer through the carrier" {
+    probe("map_get_struct", #"type Point { x: Int  y: Int }
+
+fn main() {
+    let mut m: Map[Str, Point] = Map.new()
+    m.insert("p", Point { x: 1, y: 2 })
+    let v = m.get("p")
+}
+"#)
+    let low = cc_probe_slot("v")
+    assert_shape("answer", low.answer,
+        "Select(Binary(VarRef, Const), CarrierWrap(Const, Cast(CallRuntime(VarRef, VarRef))), CarrierWrap(Const))")
+    assert_verifies("answer", low.answer)
+}
+
+// The eager List adapters `.skip/.enumerate/.zip/.find/.flat_map` (§3c). Typecheck types
+// these straight on TyKind.List, not through the sealed HOF table that the higher-order list
+// call section covers, but their bodies are ordinary generics in lib/std/list.bl all the
+// same, so each call reaches list_<m> the same way a sealed HOF call reaches
+// list_map/list_filter/etc.
+//
+// A probe stops at typecheck, and a call of a generic names the instance registered for it,
+// so each of these runs the monomorphisation pass over the probe's own program first. That
+// is the pass the symbol comes from: without it the call has no instance to name and the
+// row would measure the harness rather than the route.
+
+fn src_adapters() -> Str {
+    #"fn main() {
+    let xs = [1, 2, 3]
+    let ys = ["a", "b"]
+    let sk = xs.skip(1)
+    let en = xs.enumerate()
+    let zp = xs.zip(ys)
+    let fd = xs.find(fn(fv: Int) -> Bool { fv > 1 })
+    let fm = xs.flat_map(fn(mv: Int) -> List[Int] { [mv, mv] })
+    let _keep = [sk.len(), en.len(), zp.len(), fm.len()]
+    let _also = fd ?? -1
+}
+"#
+}
+
+// Every member of the family reaches its own generic, not just the one read first. A
+// member left out would fall through to the generic "not built" report.
+test "the whole generic-adapter family reaches its own generic" {
+    with handler Diag {} {
+        run_mono(probe("adapt_f", src_adapters()))
+        assert_eq_str("skip", ir_c_name(lower_expr(rhs_of("sk"))), "blink_3std_1list_list_1skip_0Int")
+        assert_eq_str("enumerate", ir_c_name(lower_expr(rhs_of("en"))), "blink_3std_1list_list_1enumerate_0Int")
+        assert_eq_str("zip", ir_c_name(lower_expr(rhs_of("zp"))), "blink_3std_1list_list_1zip_0Int_0Str")
+        assert_eq_str("find", ir_c_name(lower_expr(rhs_of("fd"))), "blink_3std_1list_list_1find_0Int")
+        assert_eq_str("flat_map", ir_c_name(lower_expr(rhs_of("fm"))), "blink_3std_1list_list_1flat_1map_0Int_0Int")
+    }
+}
+
+// The receiver travels ahead of the written arguments, exactly as it does for a sealed HOF
+// call: `xs.skip(1)` and `list_skip(xs, 1)` are one call written two ways.
+test "the receiver travels ahead of the written argument in a list adapter call" {
+    with handler Diag {} {
+        run_mono(probe("adapt_r", src_adapters()))
+        let built = lower_expr(rhs_of("sk"))
+        assert_eq_str("receiver", ir_c_name(ir_kid(built, 0)), "b_xs")
+        assert_eq_str("then the written argument", ir_kind_name(ir_kind(ir_kid(built, 1))), "Const")
+    }
+}
+
+// find's closure argument is a second parameter, positioned after the receiver exactly as
+// a HOF's closure is.
+test "find carries its receiver then its closure in that order" {
+    with handler Diag {} {
+        run_mono(probe("adapt_d", src_adapters()))
+        let built = lower_expr(rhs_of("fd"))
+        assert_eq_str("receiver", ir_c_name(ir_kid(built, 0)), "b_xs")
+        assert_eq_str("then the closure", ir_kind_name(ir_kind(ir_kid(built, 1))), "ClosureNew")
+    }
+}
+
+// A higher-order method over a List.
+//
+// Every one of these already has a body: `lib/std/list.bl` declares list_map, list_filter,
+// list_fold, list_any, list_all and list_for_each as ordinary generic functions, and a
+// loop emitted here would be a second answer to what each of them means. So the call
+// reaches the generic rather than being built a second time.
+//
+// The receiver is the generic's first parameter. `xs.map(f)` and `list_map(xs, f)` are one
+// call written two ways, so the receiver travels ahead of the written arguments and the
+// symbol is the instance mono registered for the element types this call uses.
+//
+// A probe stops at typecheck, and a call of a generic names the instance registered for it,
+// so each of these runs the monomorphisation pass over the probe's own program first. That
+// is the pass the symbol comes from: without it the call has no instance to name and the
+// row would measure the harness rather than the route.
+
+fn src_hofs() -> Str {
+    #"fn main() {
+    let xs = [1, 2, 3]
+    let m = xs.map(fn(mv: Int) -> Int { mv * 2 })
+    let f = xs.filter(fn(fv: Int) -> Bool { fv > 1 })
+    let d = xs.fold(0, fn(da: Int, db: Int) -> Int { da + db })
+    let a = xs.any(fn(av: Int) -> Bool { av > 1 })
+    let l = xs.all(fn(lv: Int) -> Bool { lv > 0 })
+    let _keep = [m.len(), f.len(), d]
+    let _also = [a, l]
+}
+"#
+}
+
+// The call reaches the generic's instance, and it is a direct call: the callee is a name
+// the compiler emits, not a value read at run time.
+test "a List higher-order method reaches the standard library generic" {
+    with handler Diag {} {
+        run_mono(probe("hof_m", src_hofs()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("m"))), "blink_3std_1list_list_1map_0Int_0Int")
+    }
+}
+
+// The receiver is the generic's first parameter, ahead of everything written in the
+// parentheses. Passing it anywhere else would call the body with its arguments crossed.
+test "the receiver travels ahead of the closure in a higher-order list call" {
+    with handler Diag {} {
+        run_mono(probe("hof_r", src_hofs()))
+        let built = lower_expr(rhs_of("m"))
+        assert_eq_str("receiver", ir_c_name(ir_kid(built, 0)), "b_xs")
+        assert_eq_str("then the closure", ir_kind_name(ir_kind(ir_kid(built, 1))), "ClosureNew")
+    }
+}
+
+// Every method of the family reaches its own generic, not just the one read first. A member
+// left out would fall through to the generic "not built" report.
+test "the whole higher-order family reaches its own generic" {
+    with handler Diag {} {
+        run_mono(probe("hof_f", src_hofs()))
+        assert_eq_str("filter", ir_c_name(lower_expr(rhs_of("f"))), "blink_3std_1list_list_1filter_0Int")
+        assert_eq_str("fold", ir_c_name(lower_expr(rhs_of("d"))), "blink_3std_1list_list_1fold_0Int_0Int")
+        assert_eq_str("any", ir_c_name(lower_expr(rhs_of("a"))), "blink_3std_1list_list_1any_0Int")
+        assert_eq_str("all", ir_c_name(lower_expr(rhs_of("l"))), "blink_3std_1list_list_1all_0Int")
+    }
+}
+
+// for_each is the one member of the family that answers Void, so it is written as a
+// statement rather than as the right side of a binding, and it reaches the same seam by the
+// statement stage instead of by a read of a bound name. A member reachable only that way is
+// the one a table is most likely to be missing, so it is pinned through the path it takes.
+fn src_for_each() -> Str {
+    #"fn main() {
+    let xs = [1, 2, 3]
+    xs.for_each(fn(ev: Int) { })
+}
+"#
+}
+
+test "a statement-position for_each reaches its generic" {
+    with handler Diag {} {
+        run_mono(probe("hof_e", src_for_each()))
+        let before = ice_count()
+        let _b = lower_fn(fn_decl_of("main"))
+        if ice_count() != before {
+            io.println("FAIL: a statement-position for_each recorded an internal error")
+            assert(false)
+        }
+    }
+}
+
+
+// fold is the member where a misplaced receiver actually crosses arguments: it takes an
+// initial value as well as a closure, so all three operands are distinct and their order is
+// readable. The symbol alone does not prove the order, so the operands are read one by one.
+test "fold carries its receiver, its initial value and its closure in that order" {
+    with handler Diag {} {
+        run_mono(probe("hof_d", src_hofs()))
+        let built = lower_expr(rhs_of("d"))
+        assert_eq_str("receiver", ir_c_name(ir_kid(built, 0)), "b_xs")
+        assert_eq_str("then the initial value", ir_kind_name(ir_kind(ir_kid(built, 1))), "Const")
+        assert_eq_str("then the closure", ir_kind_name(ir_kind(ir_kid(built, 2))), "ClosureNew")
+    }
+}
+
+// The generic takes the list and one closure, so a call written without the closure builds
+// a call of two parameters from one argument. Typecheck checks the argument count of some
+// of this family and not the rest, so the count is checked here: a call built short reaches
+// the C compiler, where the error can no longer name a line of Blink.
+fn src_no_closure() -> Str {
+    #"fn main() {
+    let xs = [1, 2, 3]
+    let m = xs.map()
+    let _keep = m.len()
+}
+"#
+}
+
+test "a higher-order method written without its closure is refused" {
+    with handler Diag {} {
+        run_mono(probe_but("hof_n", src_no_closure(), "TypeError"))
+        let before = ice_count()
+        let built = lower_expr(rhs_of("m"))
+        if built >= 0 {
+            io.println("FAIL: a map written without its closure built a call")
+            assert(false)
+        }
+        if ice_count() == before {
+            io.println("FAIL: a map written without its closure recorded no internal error")
+            assert(false)
+        }
+    }
+}
+
+// A method call whose receiver is a List.
+//
+// These tests split the eight List methods the way the lowering does: by what answers the
+// call. Three reach a function the standard library declares, two reach a runtime
+// primitive, one is a scan built as a loop, two -- get and pop -- are length- or
+// bounds-tested reads that hoist their own statements, and one is refused under its own
+// name. What each test pins is the symbol the call names, the shape of the built node, and
+// for the stores which argument was the element that went into the slot.
+
+// Whether anything queued the typedef that a spelling names. The queue is drained here, so
+// this is asked once per probe.
+fn queued(spelling: Str) -> Str {
+    for t in layout_take_typedefs() {
+        if t.contains(spelling) { return "queued" }
+    }
+    "missing"
+}
+
+
+// The three methods the standard library declares a function for. `append` and `slice`
+// are foreign bindings, so each spells the symbol its annotation names; `join` is written
+// in Blink and spells the module it was written in.
+fn src_list_declared() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1, 2]
+    let ys: List[Int] = [3]
+    let both = xs.append(ys)
+    let part = xs.slice(0, 1)
+    let words: List[Str] = ["a", "b"]
+    let sentence = words.join(",")
+    let _keep = [both.len(), part.len(), sentence.len(), words.len(), ys.len()]
+}
+"#
+}
+
+// An element that fits the word. Nothing is boxed: the value goes in as the slot's own word.
+fn src_word_elem() -> Str {
+    #"fn main() {
+    let mut xs: List[Int] = []
+    let n = 5
+    xs.push(n)
+    xs.set(0, n)
+    let _keep = xs.len()
+}
+"#
+}
+
+// An element wider than the word. layout answers PointerBoxed for a struct in a container
+// slot, so the value is copied to the heap and the slot holds the pointer.
+fn src_boxed_elem() -> Str {
+    #"type Point {
+    x: Int
+    y: Int
+}
+
+fn main() {
+    let mut pts: List[Point] = []
+    let p = Point { x: 1, y: 2 }
+    pts.push(p)
+    let q = Point { x: 3, y: 4 }
+    pts.set(0, q)
+    let _keep = pts.len()
+}
+"#
+}
+
+// An element whose C spelling is a carrier typedef. layout spells it, but nothing has
+// emitted the typedef that spelling names, so the call would reach C naming a type the
+// unit does not declare.
+fn src_carrier_elem() -> Str {
+    #"fn main() {
+    let mut opts: List[Option[Int]] = []
+    let o: Option[Int] = Some(1)
+    opts.push(o)
+    let _keep = opts.len()
+}
+"#
+}
+
+// `join` reads every slot as a string pointer, so the element type decides whether the
+// call is buildable at all. Typecheck refuses a join on any List but List[Str], a generic
+// body's `List[T]` included, so no program that type-checks reaches the lowering guard; it
+// stays as defence in depth. This probe lowers a refused program to keep that guard tested.
+fn src_join_int() -> Str {
+    #"fn nums[T](xs: List[T]) -> Str {
+    let xs_joined = xs.join(",")
+    xs_joined
+}
+
+fn main() {
+    let ints: List[Int] = [1, 2]
+    let text = nums(ints)
+    let _keep = text.len()
+}
+"#
+}
+
+// `get` and `pop` both answer an Option, which is a carrier filled by statements a guard
+// hoists ahead of it -- a bounds test for `get`, a length test for `pop`.
+fn src_list_refused() -> Str {
+    #"fn main() {
+    let mut xs: List[Int] = [1]
+    let g = xs.get(0)
+    let p = xs.pop()
+    let _keep = [g.is_some(), p.is_some()]
+}
+"#
+}
+
+// A Str is a pointer, so its elements compare through the runtime's byte comparison
+// rather than C's `==`, which would compare addresses.
+fn src_scan_str_elem() -> Str {
+    #"fn main() {
+    let words: List[Str] = ["a", "b"]
+    let hit = words.contains("a")
+    let _keep = hit
+}
+"#
+}
+
+// A word-sized Int is its own whole value, so its elements compare with C's `==`.
+fn src_scan_word_elem() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1, 2]
+    let hit = xs.contains(2)
+    let _keep = hit
+}
+"#
+}
+
+// A Float compares through the runtime's total-order equality, which says NaN equals NaN,
+// as C's `==` does not.
+fn src_scan_float_elem() -> Str {
+    #"fn main() {
+    let xs: List[Float] = [1.0, 2.0]
+    let hit = xs.contains(2.0)
+    let _keep = hit
+}
+"#
+}
+
+// A payload-free enum is `Eq` with no derive, and is one ordinal word.
+fn src_scan_enum_elem() -> Str {
+    #"type Suit { Clubs, Diamonds, Hearts, Spades }
+
+fn main() {
+    let suits: List[Suit] = [Suit.Clubs]
+    let hit = suits.contains(Suit.Clubs)
+    let _keep = hit
+}
+"#
+}
+
+// A struct that derives Eq compares through its derived method. It derives Hash as well,
+// so it also carries a key table, and the scan must not read that table: the table is for
+// a keyed container's slot, and the element type's own `==` is what `contains` means.
+fn src_scan_struct_with_table_elem() -> Str {
+    #"@derive(Eq, Hash)
+type HashPoint {
+    x: Int
+    y: Int
+}
+
+fn main() {
+    let pts: List[HashPoint] = [HashPoint { x: 1, y: 2 }]
+    let hit = pts.contains(HashPoint { x: 1, y: 2 })
+    let _keep = hit
+}
+"#
+}
+
+// A method written with more arguments than it takes.
+fn src_long_push() -> Str {
+    #"fn main() {
+    let mut xs: List[Int] = []
+    xs.push(1, 2)
+    let _keep = xs.len()
+}
+"#
+}
+
+test "append names the standard library's list concatenation" {
+    with handler Diag {} {
+        probe("lm_app", src_list_declared())
+        let built = lower_expr(rhs_of("both"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_concat")
+        assert_verifies("append", built)
+    }
+}
+
+test "slice names the standard library's list slice" {
+    with handler Diag {} {
+        probe("lm_sl", src_list_declared())
+        let built = lower_expr(rhs_of("part"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_slice")
+        assert_verifies("slice", built)
+    }
+}
+
+test "join names the string function that joins a list of strings" {
+    with handler Diag {} {
+        probe("lm_join", src_list_declared())
+        let built = lower_expr(rhs_of("sentence"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_3std_1str_str_1join")
+        assert_verifies("join", built)
+    }
+}
+
+// A word-sized element reaches the same two runtime entry points a boxed one does. It gets
+// there differently, by riding the slot's own word rather than by leaving a heap copy
+// behind, and that difference is the whole of what separates these two tests from the two
+// below. Which symbol each store names does not depend on it.
+test "a word-sized element push names the runtime append and leaves nothing on the heap" {
+    with handler Diag {} {
+        probe("lm_pw", src_word_elem())
+        let built = lower_expr(call_after("n", "push"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_push")
+        assert_shape("shape", built, "CallRuntime(VarRef, Cast(Cast(VarRef)))")
+        assert_verifies("push word", built)
+    }
+}
+
+test "a word-sized element set names the runtime write and leaves nothing on the heap" {
+    with handler Diag {} {
+        probe("lm_sw", src_word_elem())
+        let built = lower_expr(call_after("n", "set"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_set_at")
+        assert_shape("shape", built, "CallRuntime(VarRef, Const, Cast(Cast(VarRef)), Const, Const)")
+        assert_verifies("set word", built)
+    }
+}
+
+test "an element wider than the word is boxed before it is pushed" {
+    with handler Diag {} {
+        probe("lm_pb", src_boxed_elem())
+        let built = lower_expr(call_after("p", "push"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_push")
+        assert_shape("shape", built, "CallRuntime(VarRef, Box(VarRef))")
+        assert_verifies("push boxed", built)
+    }
+}
+
+// `set` writes the element second, not first. Boxing the wrong argument would put the
+// index on the heap and hand the runtime a pointer where it reads a position, so which
+// argument IS the element is asserted and not assumed.
+test "an element wider than the word is boxed before it is set, and the index is not" {
+    with handler Diag {} {
+        probe("lm_sb", src_boxed_elem())
+        let built = lower_expr(call_after("q", "set"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_set_at")
+        assert_shape("shape", built, "CallRuntime(VarRef, Const, Box(VarRef), Const, Const)")
+        assert_verifies("set boxed", built)
+    }
+}
+
+// A boxed element is allocated and dereferenced by its own C spelling. For a carrier that
+// spelling names a typedef, so the store has to queue it: a call naming a type the unit
+// never declares does not compile, and this stage is the only one that knows the element
+// went into a slot.
+test "a carrier element is boxed and its typedef is queued" {
+    with handler Diag {} {
+        probe("lm_pc", src_carrier_elem())
+        let built = lower_expr(call_after("o", "push"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_list_push")
+        assert_shape("shape", built, "CallRuntime(VarRef, Box(VarRef))")
+        let pointee = ir_c_name(ir_kid(built, 1))
+        assert_eq_str("typedef", queued(pointee), "queued")
+        assert_verifies("push carrier", built)
+    }
+}
+
+test "a join is refused by name unless the element is Str" {
+    with handler Diag {} {
+        probe_but("lm_ji", src_join_int(), "TypeError")
+        let built = lower_expr(rhs_of("xs_joined"))
+        assert_ice_saying("join", built, "JoinElementNotStr", "joining a List of")
+    }
+}
+
+test "a get answering a carrier is a bounds-tested read, not a refusal" {
+    with handler Diag {} {
+        probe("lm_get", src_list_refused())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("g"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        assert_verifies("answer", built)
+        let guard = stmts.get(2).unwrap()
+        assert_eq_str("guard symbol", ir_c_name(ir_kid(guard, 0)), "blink_list_in_bounds")
+        let branch = stmts.get(stmts.len() - 1).unwrap()
+        let some = ir_kid(ir_kid(ir_kid(branch, 1), 0), 1)
+        let payload = ir_kid(some, 1)
+        assert_eq_str("some symbol", ir_c_name(ir_kid(ir_kid(payload, 0), 0)), "blink_list_get")
+    }
+}
+
+// `pop` takes no index, so it hoists one fewer statement than `get`: a length test stands
+// in for the bounds test, and the runtime's own blink_list_pop -- which removes the tail
+// and answers it, and panics on an empty list the same way blink_list_get panics on an
+// out-of-bounds index -- is called only from the Some arm the length test has already
+// guarded.
+test "a pop answering a carrier is a length-tested read, not a refusal" {
+    with handler Diag {} {
+        probe("lm_pop", src_list_refused())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("p"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        assert_verifies("answer", built)
+        let guard = stmts.get(1).unwrap()
+        assert_eq_str("guard symbol", ir_c_name(ir_kid(guard, 0)), "blink_list_len")
+        let branch = stmts.get(stmts.len() - 1).unwrap()
+        let some = ir_kid(ir_kid(ir_kid(branch, 1), 0), 1)
+        let payload = ir_kid(some, 1)
+        assert_eq_str("some symbol", ir_c_name(ir_kid(ir_kid(payload, 0), 0)), "blink_list_pop")
+    }
+}
+
+// The loop `contains` builds hoists every one of its statements ahead of the expression
+// that reads its answer, through the same pending-statement mark the two carrier reads
+// above hoist through. The loop itself is always the last of them, and the `if` that sets
+// the answer and breaks is always the last statement in the loop's own body, whichever of
+// the two ways an element travels put anything else in front of either.
+fn contains_loop_and_match(stmts: List[Int]) -> Int {
+    let scan_loop = stmts.get(stmts.len() - 1).unwrap()
+    let body = ir_kid(scan_loop, 0)
+    ir_kid(body, ir_kid_count(body) - 1)
+}
+
+// The comparison the `if` branches on, as its node kind and the name it carries: the
+// operator for a Binary, the function for a call.
+fn contains_compare(matched: Int) -> Str {
+    let cmp = ir_kid(matched, 0)
+    "{ir_kind_name(ir_kind(cmp))} {ir_c_name(cmp)}"
+}
+
+test "a contains over Str elements compares bytes, not addresses" {
+    with handler Diag {} {
+        probe("lm_cs", src_scan_str_elem())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("hit"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        assert_eq_str("compare", contains_compare(contains_loop_and_match(stmts)), "CallRuntime blink_str_eq")
+        assert_verifies("contains str", built)
+    }
+}
+
+test "a contains over word-sized elements compares with C's ==" {
+    with handler Diag {} {
+        probe("lm_ci", src_scan_word_elem())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("hit"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        assert_eq_str("compare", contains_compare(contains_loop_and_match(stmts)), "Binary ==")
+        assert_verifies("contains word", built)
+    }
+}
+
+test "a contains over Float elements compares through the total-order equality helper" {
+    with handler Diag {} {
+        probe("lm_cf", src_scan_float_elem())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("hit"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        let matched = contains_loop_and_match(stmts)
+        assert_eq_str("helper", ir_c_name(ir_kid(matched, 0)), "blink_float_eq")
+        assert_verifies("contains float", built)
+    }
+}
+
+test "a contains over a payload-free enum compares the ordinal with C's ==" {
+    with handler Diag {} {
+        probe("lm_ce", src_scan_enum_elem())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("hit"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        assert_eq_str("compare", contains_compare(contains_loop_and_match(stmts)), "Binary ==")
+        assert_verifies("contains enum", built)
+    }
+}
+
+test "a contains over a struct that derives Eq calls its derived eq, not its key table" {
+    with handler Diag {} {
+        probe("lm_ct", src_scan_struct_with_table_elem())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of("hit"))
+        let stmts = cg_expr_take_pending(mark)
+        assert_shape("answer", built, "VarRef")
+        let compare = contains_compare(contains_loop_and_match(stmts))
+        if !compare.starts_with("CallDirect ") || !compare.contains("HashPoint") || !compare.contains("eq") {
+            io.println("FAIL: contains struct compares through '{compare}'")
+        }
+        assert(compare.starts_with("CallDirect ") && compare.contains("HashPoint") && compare.contains("eq"))
+        assert_verifies("contains struct", built)
+    }
+}
+
+test "a runtime-backed method called with too many arguments is refused by name" {
+    with handler Diag {} {
+        probe_but("lm_long", src_long_push(), "TypeError")
+        let built = lower_expr(call_after("xs", "push"))
+        assert_ice_saying("long", built, "IntrinsicArityWrong", "takes 1 argument(s)")
+    }
+}
+
+// A Map read hashes its key and walks the probe chain once. The runtime answers the slot the
+// key sits in, or -1 when it holds no such key, and both the present test and the value read
+// come from that one answer. A present test followed by a value read would hash and compare
+// the same key twice, and a value read alone cannot say "absent": a slot holding 0 is the
+// same word the runtime would answer for a key it does not hold.
+
+fn count_of(text: Str, needle: Str) -> Int { text.split(needle).len() - 1 }
+
+// Every probe of the table the C makes, by entry point.
+fn assert_one_find(label: Str, text: Str) ! IO.Print {
+    let finds = count_of(text, "blink_map_find(")
+    let has = count_of(text, "blink_map_has(")
+    let gets = count_of(text, "blink_map_get(")
+    if finds != 1 || has != 0 || gets != 0 {
+        io.println("FAIL: {label}: find {finds}, has {has}, get {gets} in:\n{text}")
+    }
+    assert_eq(finds, 1)
+    assert_eq(has, 0)
+    assert_eq(gets, 0)
+}
+
+// The C of one read: the statements it hoists, then the expression that answers it.
+fn read_c(anchor: Str) -> Str ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(anchor))
+        let stmts = cg_expr_take_pending(mark)
+        assert_verifies(anchor, built)
+        print_reset()
+        for s in stmts { print_stmt(s) }
+        let hoisted = print_take()
+        let answer = print_expr(built)
+        "{hoisted}\n{answer}"
+    }
+}
+
+test "a map read through a Str key probes the table once" {
+    probe("one_probe_str", #"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    let v = m.get("k")
+}
+"#)
+    let text = read_c("v")
+    assert_one_find("Str key", text)
+    // The value comes out of the slot the lookup answered, not out of a second lookup.
+    assert(text.contains("blink_map_slot_value("))
+}
+
+test "a map read through a struct key probes the table once" {
+    probe("one_probe_struct", #"@derive(Hash)
+type Point { x: Int  y: Int }
+
+fn main() {
+    let m: Map[Point, Str] = Map.new()
+    let v = m.get(Point { x: 1, y: 2 })
+}
+"#)
+    assert_one_find("struct key", read_c("v"))
+}
+
+test "a map read under ?? probes the table once" {
+    probe("one_probe_default", #"fn main() {
+    let m: Map[Int, Int] = Map.new()
+    let v = m.get(3) ?? 0
+}
+"#)
+    assert_one_find("??", read_c("v"))
+}
+
+// Equality looks each key of the left map up in the right one and compares the values. The
+// lookup that says the key is there is also the one the right value is read through.
+test "map equality probes the right map once per key" {
+    with handler Diag {} {
+        probe("one_probe_eq", #"fn main() {
+    let a: Map[Str, Int] = Map.new()
+    let b: Map[Str, Int] = Map.new()
+    let same = a == b
+}
+"#)
+        cg_promote_reset()
+        let built = lower_expr(rhs_of("same"))
+        assert(built >= 0)
+        print_reset()
+        cg_promote_print_walkers()
+        let text = print_take()
+        assert_one_find("equality", text)
+        assert(text.contains("blink_map_slot_value("))
+    }
+}
+
+// A checked read out of a container answers an Option over the element. Over an opaque
+// handle that Option is the handle pointer itself, with NULL for None, so it has no tag and
+// no member. Every read that fills the carrier in two arms must build both arms that way.
+
+fn src_opaque_reads() -> Str {
+    #"@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+
+fn reads(xs: List[CFile], m: Map[Str, CFile]) {
+    let mut ys = xs
+    let mut n = m
+    let at = 0
+    let got = xs.get(at)
+    let popped = ys.pop()
+    let looked = n.get("k")
+    let gone = n.remove("k")
+    let _keep = [got.is_none(), popped.is_none(), looked.is_none(), gone.is_none()]
+}
+
+fn main() {}
+"#
+}
+
+type OpaqueRead { answer: Int  last: Int }
+
+fn cc_probe_opaque(anchor: Str) -> OpaqueRead ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe("cg_call_opaque_read", src_opaque_reads())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(anchor))
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() == 0 {
+            io.println("FAIL: '{anchor}' hoisted no statements")
+            assert(false)
+        }
+        OpaqueRead { answer: built, last: stmts.get(stmts.len() - 1).unwrap() }
+    }
+}
+
+// The value one arm of the filling `if` assigns: the arm's block, its one assignment, and
+// the assignment's right side.
+fn filled_arm(branch: Int, which: Int) -> Int {
+    ir_kid(ir_kid(ir_kid(branch, which), 0), 1)
+}
+
+fn assert_some_is_the_handle(label: Str, some: Int) ! IO.Print {
+    assert_kind("{label} Some kind", some, IrKind.Cast)
+    assert_eq_str("{label} Some spelling", ir_c_spelling(some), "FILE*")
+}
+
+fn assert_none_is_null(label: Str, none: Int) ! IO.Print {
+    assert_kind("{label} None kind", none, IrKind.Const)
+    assert_eq_str("{label} None value", ir_c_name(none), "0")
+    assert_eq_str("{label} None spelling", ir_c_spelling(none), "FILE*")
+}
+
+test "a checked list read over an opaque handle fills the carrier with the handle or NULL" {
+    let low = cc_probe_opaque("got")
+    assert_some_is_the_handle("get", filled_arm(low.last, 1))
+    assert_none_is_null("get", filled_arm(low.last, 2))
+    assert_verifies("get branch", low.last)
+    assert_verifies("get answer", low.answer)
+}
+
+test "a list pop over an opaque handle fills the carrier with the handle or NULL" {
+    let low = cc_probe_opaque("popped")
+    assert_some_is_the_handle("pop", filled_arm(low.last, 1))
+    assert_none_is_null("pop", filled_arm(low.last, 2))
+    assert_verifies("pop branch", low.last)
+}
+
+test "a map read over an opaque handle selects between the handle and NULL" {
+    let low = cc_probe_opaque("looked")
+    assert_kind("map get kind", low.answer, IrKind.Select)
+    assert_some_is_the_handle("map get", ir_kid(low.answer, 1))
+    assert_none_is_null("map get", ir_kid(low.answer, 2))
+    assert_verifies("map get answer", low.answer)
+}
+
+test "a map removal over an opaque handle fills the carrier with the handle or NULL" {
+    let low = cc_probe_opaque("gone")
+    assert_some_is_the_handle("remove", filled_arm(low.last, 1))
+    assert_none_is_null("remove", filled_arm(low.last, 2))
+    assert_verifies("remove branch", low.last)
+}
+
+// The runtime symbol producer a for-in loop over a container or iterator needs.
+//
+// cg_stmt's lower_for_in lowers a range with no help from the runtime, and refuses
+// everything else outright: no producer names a runtime symbol for any other iterable
+// yet. This is that producer, kept apart from cg_stmt so the loop shape it eventually
+// drives stays a wiring question for whoever owns that file, not this one.
+//
+// Every kind here reads its element type from tc_tid_iter_elem, the one place typecheck's
+// own ForIn arm already reads an iterable's element from -- reusing it instead of asking
+// layout the same question twice is what keeps a loop variable's declared type and this
+// producer's element_tid from ever being two different answers to one fact.
+//
+// List, Bytes and Set all keep their elements where a runtime symbol can read one by
+// position: List and Bytes read the container itself, and Set materializes to a List
+// first because a hash table's buckets are addressed by hash, not by position. A Map
+// pairs two such materializations, keys and values, read at the same position. An
+// Iterator names no runtime symbol at all: it holds a recipe closure, and the loop calls
+// that recipe for a cursor, then pulls one element at a time until the cursor says None.
+// A Str has no position a reader can index by character: UTF-8 spends one to four bytes on
+// each Unicode scalar value, so a len/get pair would split multi-byte text. Its element is a
+// Char (sections/03c_protocols.md), and the loop steps through it instead -- one runtime call
+// per turn answers the next character and moves a byte position past it.
+
+fn src_iterables() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1, 2, 3]
+    let bs: Bytes = Bytes.new()
+    let s: Set[Int] = Set.new()
+    let m: Map[Int, Str] = Map.new()
+    let st: Str = "hi"
+    let it = xs.into_iter()
+    let ch: Channel[Int] = channel.new[Int](buffer: 4)
+    let chs: Channel[Str] = channel.new[Str](buffer: 4)
+    let n: Int = 5
+    let _keep = [n]
+}
+"#
+}
+
+fn ice_count_exactly_here(name: Str, message: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" && d.name == name && d.message == message { n = n + 1 }
+    }
+    n
+}
+
+// The sentinel shape unlikely to answer any covered kind: symbols empty, element_tid -1.
+fn assert_refused(label: Str, r: ForInIteration, want_name: Str, marker: Str) ! IO.Print {
+    if r.element_tid != -1 {
+        io.println("FAIL: {label}: answered element_tid {r.element_tid} instead of refusing")
+    }
+    assert_eq(r.element_tid, -1)
+    let mut found = ""
+    let mut found_msg = ""
+    for d in diag_entries {
+        if d.severity == "ice" && d.name == want_name && d.message.contains(marker) {
+            found = d.name
+            found_msg = d.message
+        }
+    }
+    if found != want_name {
+        io.println("FAIL: {label}: no ICE named '{want_name}' saying '{marker}' was recorded")
+    }
+    assert_eq_str(label, found, want_name)
+    let n = ice_count_exactly_here(want_name, found_msg)
+    if n != 1 {
+        io.println("FAIL: {label}: this refusal was recorded {n} times, want exactly one")
+    }
+    assert_eq(n, 1)
+}
+
+test "List reads by position through the runtime's own len and get" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_list", src_iterables())
+        let tid = tid_of_node(rhs_of("xs"))
+        let r = for_in_iteration_of(tid, rhs_of("xs"))
+        assert_eq(r.strategy == ForInStrategy.Indexed, true)
+        assert_eq_str("List len symbol", r.len_symbol, "blink_list_len")
+        assert_eq_str("List get symbol", r.get_symbol, "blink_list_get_at")
+        assert_eq_str("List get takes the loop site", "{r.get_takes_site}", "true")
+        assert_eq_str("List element", tc_type_str(r.element_tid), "Int")
+    }
+}
+
+test "Bytes reads by position through the runtime's own len and get" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_bytes", src_iterables())
+        let tid = tid_of_node(rhs_of("bs"))
+        let r = for_in_iteration_of(tid, rhs_of("bs"))
+        assert_eq(r.strategy == ForInStrategy.Indexed, true)
+        assert_eq_str("Bytes len symbol", r.len_symbol, "blink_bytes_len")
+        assert_eq_str("Bytes get symbol", r.get_symbol, "blink_bytes_get")
+        assert_eq_str("Bytes get takes no site", "{r.get_takes_site}", "false")
+        assert_eq(r.element_tid, TYPE_U8)
+    }
+}
+
+test "Set materializes to a List first, then reads that List by position" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_set", src_iterables())
+        let tid = tid_of_node(rhs_of("s"))
+        let r = for_in_iteration_of(tid, rhs_of("s"))
+        assert_eq(r.strategy == ForInStrategy.Materialized, true)
+        assert_eq_str("Set materialize symbol", r.materialize_symbol, "blink_set_to_list")
+        assert_eq_str("Set len symbol", r.len_symbol, "blink_list_len")
+        assert_eq_str("Set get symbol", r.get_symbol, "blink_list_get")
+        assert_eq_str("Set pair symbol", r.pair_symbol, "")
+        assert_eq(r.element_tid, TYPE_INT)
+    }
+}
+
+test "Map materializes keys and values as two parallel Lists, paired by position" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_map", src_iterables())
+        let tid = tid_of_node(rhs_of("m"))
+        let r = for_in_iteration_of(tid, rhs_of("m"))
+        assert_eq(r.strategy == ForInStrategy.Materialized, true)
+        assert_eq_str("Map materialize symbol", r.materialize_symbol, "blink_map_keys")
+        assert_eq_str("Map pair symbol", r.pair_symbol, "blink_map_values")
+        assert_eq_str("Map len symbol", r.len_symbol, "blink_list_len")
+        assert_eq_str("Map get symbol", r.get_symbol, "blink_list_get")
+        assert_eq_str("Map element", tc_type_str(r.element_tid), "(Int, Str)")
+    }
+}
+
+test "Channel drains by receive until closed, never counts a length up front" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_channel", src_iterables())
+        let tid = tid_of_node(rhs_of("ch"))
+        let r = for_in_iteration_of(tid, rhs_of("ch"))
+        assert_eq(r.strategy == ForInStrategy.Drained, true)
+        assert_eq_str("Channel recv symbol", r.recv_symbol, "blink_channel_recv_value")
+        assert_eq(r.element_tid, TYPE_INT)
+    }
+}
+
+test "Channel[Str] answers a Str element through the same recv symbol" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_channel_str", src_iterables())
+        let tid = tid_of_node(rhs_of("chs"))
+        let r = for_in_iteration_of(tid, rhs_of("chs"))
+        assert_eq(r.strategy == ForInStrategy.Drained, true)
+        assert_eq_str("Channel[Str] recv symbol", r.recv_symbol, "blink_channel_recv_value")
+        assert_eq_str("Channel[Str] element", tc_type_str(r.element_tid), "Str")
+    }
+}
+
+test "Str steps one Char at a time through the runtime, never by position" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_str", src_iterables())
+        let tid = tid_of_node(rhs_of("st"))
+        let r = for_in_iteration_of(tid, rhs_of("st"))
+        assert_eq(r.strategy == ForInStrategy.Stepped, true)
+        assert_eq_str("Str step symbol", r.step_symbol, "blink_str_next_char")
+        assert_eq_str("Str len symbol", r.len_symbol, "")
+        assert_eq_str("Str get symbol", r.get_symbol, "")
+        assert_eq_str("Str element", tc_type_str(r.element_tid), "Char")
+    }
+}
+
+test "Iterator pulls from a cursor of its recipe and names no runtime symbol" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_iterator", src_iterables())
+        let tid = tid_of_node(rhs_of("it"))
+        let r = for_in_iteration_of(tid, rhs_of("it"))
+        assert_eq(r.strategy == ForInStrategy.Cursor, true)
+        assert_eq_str("Iterator len symbol", r.len_symbol, "")
+        assert_eq_str("Iterator get symbol", r.get_symbol, "")
+        assert_eq_str("Iterator recv symbol", r.recv_symbol, "")
+        assert_eq(r.element_tid, TYPE_INT)
+    }
+}
+
+test "a kind this producer does not cover refuses the same way, never guesses a symbol" {
+    with handler Diag {} {
+        let _program = probe("for_in_iter_scalar", src_iterables())
+        let tid = tid_of_node(rhs_of("n"))
+        let r = for_in_iteration_of(tid, rhs_of("n"))
+        assert_refused("Int", r, "UnhandledIterable", "for-in over this iterable has no lowering yet")
+    }
+}
+
+// A call whose left of the dot names a TYPE, not a value.
+//
+// Blink has no inherent methods (sections/03c_protocols.md:758), so `Duration.seconds(2)`
+// is not a method on anything: it is the free function `Duration_seconds` written under a
+// qualifier. That is the rule these calls follow, and it is the rule typecheck already
+// follows to give them a type, so codegen resolves the same declaration rather than
+// re-deciding the answer from the two spellings.
+//
+// Three kinds reach that rule and one does not. A builtin type declares no Blink function
+// at all, so its constructors are calls the runtime publishes and the register of runtime
+// names answers for them. A declared type answers through the declaration itself. A variant
+// constructor answers with the arm it fills, which is read from the enum's declaration.
+// Against those, a container constructor needs a table of key operations chosen from the key
+// type, which no written argument supplies, so it is refused by name here and what is
+// missing stays legible and countable.
+
+// The five constructors of a builtin type. Each one is a call the runtime publishes, and
+// each is written with the arity its runtime call takes.
+fn src_builtin() -> Str {
+    #"fn main() {
+    let cap = 16
+    let text = "hi"
+    let builder = StringBuilder.new()
+    let sized = StringBuilder.with_capacity(cap)
+    let empty = Bytes.new()
+    let filled = Bytes.from_str(text)
+    let zeros = Bytes.zeroed(cap)
+    let _keep = [empty.len(), filled.len(), zeros.len()]
+    let _also = builder
+    let _more = sized
+}
+"#
+}
+
+// A constructor of a builtin type written with the wrong number of arguments. Typecheck
+// lets this through today, so the call arrives here to be refused rather than built.
+fn src_wrong_arity() -> Str {
+    #"fn main() {
+    let zeros = Bytes.zeroed()
+    let _keep = zeros.len()
+}
+"#
+}
+
+// A type the program declares, with the associated function the qualifier names. The
+// declaration is an ordinary free function; the qualified spelling is the only thing that
+// makes it associated. A second declaration is written under the builtin buffer's own
+// constructor name, to prove the compiler's table still wins there.
+fn src_static_declared() -> Str {
+    #"type Meters {
+    v: Int
+}
+
+fn Meters_of(n: Int) -> Meters {
+    Meters { v: n }
+}
+
+fn Bytes_new() -> Bytes {
+    Bytes.from_str("shadowed")
+}
+
+fn main() {
+    let width = 3
+    let m = Meters.of(width)
+    let fresh = Bytes.new()
+    let _keep = m.v
+    let _also = fresh.len()
+}
+"#
+}
+
+// The two container constructors that are refused, and a variant constructor that is not.
+// Each is written once, so a test that lowers one reads exactly one answer. A free function
+// spelled like the variant is declared beside it, because typecheck reads a qualified variant
+// above the whole static ladder and the free function must not take it over. The two
+// containers are given an element so their types are pinned; an unpinned container is a
+// different error, reported before codegen.
+// A generic function's own type parameter is a free type variable, not yet a concrete type
+// a key-operations table could be chosen for, so a Map or Set keyed by it reaches codegen
+// (typecheck's own concrete-key Hash gate does not see it) still lacking a table.
+fn src_static_refused() -> Str {
+    #"type Shape {
+    Circle(Int)
+    Rect(Int, Int)
+}
+
+fn Shape_Circle(n: Int) -> Int {
+    n
+}
+
+fn f[T: Hash]() -> Int {
+    let table: Map[T, Int] = Map.new()
+    let seen: Set[T] = Set.new()
+    table.len() + seen.len()
+}
+
+fn main() {
+    let radius = 2
+    let round = Shape.Circle(radius)
+    let _keep = round
+}
+"#
+}
+
+// A conversion written as a trait impl over the target type. Blink keys these SOURCE-TYPED,
+// `{Target}_{method}_{Source}`, because one target can carry a conversion from several
+// sources; so the qualifier and the method name alone do not spell the declaration, and the
+// argument's own type is the third of the key. Two sources are written, so selecting one
+// takes more than the qualifier and the method name.
+fn src_impl_static() -> Str {
+    #"type Inches {
+    v: Int
+}
+
+type Feet {
+    v: Int
+}
+
+type Centimetres {
+    v: Int
+}
+
+impl From[Inches] for Centimetres {
+    fn from(inch: Inches) -> Self {
+        Centimetres { v: inch.v }
+    }
+}
+
+impl From[Feet] for Centimetres {
+    fn from(foot: Feet) -> Self {
+        Centimetres { v: foot.v }
+    }
+}
+
+fn main() {
+    let small = Inches { v: 2 }
+    let tall = Feet { v: 6 }
+    let near = Centimetres.from(small)
+    let far = Centimetres.from(tall)
+    let _keep = [near.v, far.v]
+}
+"#
+}
+
+// Two traits that both declare the same associated function, both written over one type.
+// The qualifier and the method name spell both impls, and the call takes no argument to
+// tell them apart, so there is no key that names one. Typecheck accepts this today.
+fn src_ambiguous_impl() -> Str {
+    #"trait Alpha {
+    fn make() -> Self
+}
+
+trait Beta {
+    fn make() -> Self
+}
+
+type Widget {
+    v: Int
+}
+
+impl Alpha for Widget {
+    fn make() -> Self {
+        Widget { v: 1 }
+    }
+}
+
+impl Beta for Widget {
+    fn make() -> Self {
+        Widget { v: 2 }
+    }
+}
+
+fn main() {
+    let w = Widget.make()
+    let _keep = w.v
+}
+"#
+}
+
+// A conversion and a free function of the bare name, both written for one target. The bare
+// name is the higher rung, so the free function is what this call reaches; the conversion is
+// keyed source-typed and is never consulted.
+fn src_bare_over_conversion() -> Str {
+    #"type Yards {
+    v: Int
+}
+
+type Metres {
+    v: Int
+}
+
+impl From[Yards] for Metres {
+    fn from(yard: Yards) -> Self {
+        Metres { v: yard.v }
+    }
+}
+
+fn Metres_from(y: Yards) -> Metres {
+    Metres { v: y.v }
+}
+
+fn main() {
+    let len = Yards { v: 4 }
+    let near = Metres.from(len)
+    let _keep = near.v
+}
+"#
+}
+
+// A method written in an impl of an ordinary trait, and a free function of the bare name.
+// An impl method is keyed trait-qualified and is the higher rung, so the impl wins here,
+// which is the opposite of the conversion above. The method answers with a concrete type
+// rather than `Self`, which is a shape the front end still gives a typevar.
+fn src_impl_over_bare() -> Str {
+    #"trait Spawn {
+    fn make(n: Int) -> Int
+}
+
+type Gadget {
+    v: Int
+}
+
+impl Spawn for Gadget {
+    fn make(n: Int) -> Int {
+        n
+    }
+}
+
+fn Gadget_make(k: Int) -> Int {
+    k
+}
+
+fn main() {
+    let size = 5
+    let g = Gadget.make(size)
+    let _keep = g
+}
+"#
+}
+
+test "StringBuilder.new reaches the runtime builder constructor with no argument" {
+    with handler Diag {} {
+        probe("cg_call_sb_new", src_builtin())
+        let built = lower_expr(rhs_of("builder"))
+        assert_kind("kind", built, IrKind.CallRuntime)
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_sb_new")
+        assert_verifies("sb_new", built)
+    }
+}
+
+test "StringBuilder.with_capacity passes its capacity to the runtime constructor" {
+    with handler Diag {} {
+        probe("cg_call_sb_cap", src_builtin())
+        let built = lower_expr(rhs_of("sized"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_sb_with_capacity")
+        assert_verifies("sb_with_capacity", built)
+    }
+}
+
+test "Bytes.new reaches the runtime buffer constructor with no argument" {
+    with handler Diag {} {
+        probe("cg_call_bytes_new", src_builtin())
+        let built = lower_expr(rhs_of("empty"))
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_new")
+        assert_verifies("bytes_new", built)
+    }
+}
+
+test "Bytes.from_str passes its text to the runtime buffer constructor" {
+    with handler Diag {} {
+        probe("cg_call_bytes_from_str", src_builtin())
+        let built = lower_expr(rhs_of("filled"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_from_str")
+        assert_verifies("bytes_from_str", built)
+    }
+}
+
+test "Bytes.zeroed passes its length to the runtime buffer constructor" {
+    with handler Diag {} {
+        probe("cg_call_bytes_zeroed", src_builtin())
+        let built = lower_expr(rhs_of("zeros"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_zeroed")
+        assert_verifies("bytes_zeroed", built)
+    }
+}
+
+test "an associated call reaches the free function the qualifier and the method name spell" {
+    with handler Diag {} {
+        probe("cg_call_assoc", src_static_declared())
+        let built = lower_expr(rhs_of("m"))
+        assert_kind("kind", built, IrKind.CallDirect)
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_2Meters_1of")
+        assert_verifies("assoc", built)
+    }
+}
+
+test "Map.new refuses because its key operations are chosen from the key type" {
+    with handler Diag {} {
+        probe("cg_call_map_new", src_static_refused())
+        assert_ice_saying("Map.new", lower_expr(rhs_of("table")),
+            "ContainerCtorNeedsKeyOps",
+            "`Map.new` answers a container whose key operations are chosen from the key type")
+    }
+}
+
+test "Set.new refuses because its key operations are chosen from the element type" {
+    with handler Diag {} {
+        probe("cg_call_set_new", src_static_refused())
+        assert_ice_saying("Set.new", lower_expr(rhs_of("seen")),
+            "ContainerCtorNeedsKeyOps",
+            "`Set.new` answers a container whose key operations are chosen from the key type")
+    }
+}
+
+// The arm carries the tag its own typedef defines, ahead of the payload. The enum is written
+// with its payload fields unnamed, which is the spelling that reaches the payload by position
+// rather than by field name.
+test "a qualified variant constructor builds the arm it fills" {
+    with handler Diag {} {
+        probe("cg_call_variant_ctor", src_static_refused())
+        let built = lower_expr(rhs_of("round"))
+        assert_kind("kind", built, IrKind.EnumNew)
+        assert_shape("shape", built, "EnumNew(Const, VarRef)")
+        assert_eq_str("tag", ir_c_name(ir_kid(built, 0)), "blink_4Shape_Circle_TAG")
+        assert_verifies("variant ctor", built)
+    }
+}
+
+// A qualified variant is read above the whole static ladder, so a free function written
+// under the name the qualifier and the variant spell does not take the constructor over.
+test "a free function spelled like the variant does not take over the constructor" {
+    with handler Diag {} {
+        probe("cg_call_variant_ctor_shadowed", src_static_refused())
+        assert_kind("kind", lower_expr(rhs_of("round")), IrKind.EnumNew)
+    }
+}
+
+test "a declared namesake does not take over a builtin type's own constructor" {
+    with handler Diag {} {
+        probe("cg_call_shadowed_ctor", src_static_declared())
+        let built = lower_expr(rhs_of("fresh"))
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_new")
+        assert_verifies("shadowed", built)
+    }
+}
+
+test "a constructor given the wrong number of arguments refuses instead of building a call" {
+    with handler Diag {} {
+        probe("cg_call_ctor_arity", src_wrong_arity())
+        assert_ice_saying("Bytes.zeroed", lower_expr(rhs_of("zeros")),
+            "RuntimeCtorArityWrong",
+            "`Bytes.zeroed` takes 1 argument(s), and this call was given 0")
+    }
+}
+
+test "a conversion reaches the impl written for the source type it is given" {
+    with handler Diag {} {
+        probe("cg_call_impl_static", src_impl_static())
+        let built = lower_expr(rhs_of("near"))
+        assert_kind("kind", built, IrKind.CallDirect)
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_6Centimetres_From_from_04Inches")
+        assert_verifies("impl static", built)
+    }
+}
+
+test "a second conversion to the same target is told from the first by its argument type" {
+    with handler Diag {} {
+        probe("cg_call_impl_static_second", src_impl_static())
+        let built = lower_expr(rhs_of("far"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_6Centimetres_From_from_04Feet")
+        assert_verifies("impl static second", built)
+    }
+}
+
+test "an associated function two impls both declare refuses instead of guessing one" {
+    with handler Diag {} {
+        probe_but("cg_call_impl_static_ambiguous", src_ambiguous_impl(), "AmbiguousMethodCall")
+        assert_ice_saying("Widget.make", lower_expr(rhs_of("w")),
+            "StaticImplAmbiguous",
+            "more than one impl over `Widget` declares `make` and the argument names neither")
+    }
+}
+
+test "a free function of the bare name is read above a conversion impl" {
+    with handler Diag {} {
+        probe("cg_call_bare_over_conversion", src_bare_over_conversion())
+        let built = lower_expr(rhs_of("near"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_2Metres_1from")
+        assert_verifies("bare over conversion", built)
+    }
+}
+
+test "an impl method is read above a free function of the bare name" {
+    with handler Diag {} {
+        probe("cg_call_impl_over_bare", src_impl_over_bare())
+        let built = lower_expr(rhs_of("g"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_6Gadget_Spawn_make")
+        assert_verifies("impl over bare", built)
+    }
+}
