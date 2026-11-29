@@ -1,0 +1,2804 @@
+// How the checker treats variants and type paths. The sections share one file so that the corpus
+// builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag, diag_count, diag_explain, NO_INDEX_OPERATOR}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+import std.process.{ProcessResult, ChildEnd}
+import typecheck_probe_helpers.{typecheck_source, sh, typecheck_program, errors_reported}
+import std.fs
+import compile_test_helpers
+import std.io
+
+// A static function of a built-in type named with no call is a function value with the type a
+// call gives it (sections/03_types.md §3.4 "A type-scoped or associated function named as a
+// value"). A generic one opens its element types at the reference, so when no expected type and
+// no later use fixes them, the reference is CannotInferType (E0301), as an unfixed generic
+// function's name is. Type arguments with no call stay E0314, and an expected function type of
+// another shape is a mismatch at the binding.
+
+// Each error as "name line:col-end: message | help | label | fix | notes", in report order.
+// The fix reads "action `text` at line:col-end_line:end_col", or "-" when there is none.
+fn errors_with_label_and_fix_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_builtin_static_value_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "`{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {d.label} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The one error a source gets, or every error when it gets another count, so a failed assert
+// shows them.
+fn only_error_with_label_and_fix(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = errors_with_label_and_fix_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+fn no_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    errors_with_label_and_fix_of(src).join(" || ")
+}
+
+test "an unannotated List.new that nothing fixes is e0301 at the reference" {
+    let got = only_error_with_label_and_fix("fn main() \{\n    let _f = List.new\n}\n")
+    assert(got.starts_with("CannotInferType 2:14-"), got)
+}
+
+test "an unannotated Map.new that nothing fixes is e0301 at the reference" {
+    let got = only_error_with_label_and_fix("fn main() \{\n    let _f = Map.new\n}\n")
+    assert(got.starts_with("CannotInferType 2:14-"), got)
+}
+
+test "an unannotated Set.new and List.with_capacity that nothing fixes are e0301" {
+    let got = errors_with_label_and_fix_of("fn main() \{\n    let _f = Set.new\n    let _g = List.with_capacity\n}\n")
+    assert_eq(got.len(), 2)
+    for e in got { assert(e.starts_with("CannotInferType "), e) }
+}
+
+test "type arguments on a built-in static with no call stay e0314" {
+    let got = only_error_with_label_and_fix("fn main() \{\n    let _f = List.new[Int]\n}\n")
+    assert(got.starts_with("TypeArgsWithoutCall "), got)
+}
+
+test "an expected function type of another shape is a mismatch and not an internal error" {
+    let got = only_error_with_label_and_fix("fn main() \{\n    let _f: fn(Int) -> Char = Char.from_code_point\n}\n")
+    assert(got.starts_with("TypeMismatch ") || got.starts_with("TypeError "), got)
+}
+
+test "a later use that fixes the element leaves no error" {
+    assert_eq(no_errors("fn main() \{\n    let f = List.with_capacity\n    let _xs: List[Int] = f(4)\n    let g = Map.new\n    let mut m = g()\n    m.insert(\"a\", 1)\n}\n"), "")
+}
+
+test "a built-in static value passed where a function is expected checks clean" {
+    assert_eq(no_errors("fn main() \{\n    let _cs = [65, 66].map(Char.from_code_point)\n    let _bs = [1, 2].map(Bytes.zeroed)\n}\n"), "")
+}
+
+test "a built-in type's one From or TryFrom impl names its fn as a value" {
+    let src = "fn main() \{\n    let _f = Float.from\n    let _c = Char.try_from\n    let _i = I32.try_from\n    let _u: fn(Int) -> Result[U64, ConversionError] = U64.try_from\n    let _fs = [1, 2].map(Float.from)\n}\n"
+    assert_eq(no_errors(src), "")
+}
+
+test "an expected function type of another shape for Float.from is a mismatch" {
+    let got = only_error_with_label_and_fix("fn main() \{\n    let _f: fn(Str) -> Float = Float.from\n}\n")
+    assert(got.starts_with("TypeError 2:") && got.contains("parameter 1 expects Str, got Int"), got)
+}
+
+// Two or more declared instances give the name, so the value is E0522 at the reference
+// (§3.4 "A name that two impls give"). The help prints the impl-qualified closures that
+// §3c.4 "Impl-Qualified Calls" gives; the reflexive impl is not one of them.
+test "a built-in type with several declared conversion impls is e0522 at the value" {
+    let got = errors_with_label_and_fix_of("fn main() \{\n    let _g = U8.try_from\n    let _h: fn(U8) -> Int = Int.from\n}\n")
+    assert_eq(got.len(), 2)
+    assert_eq(got.get(0).unwrap(), "AmbiguousMethodCall 2:14-0: ambiguous function value: `try_from` is in `TryFrom[Int]` and `TryFrom[U64]` and `TryFrom[U32]` and `TryFrom[U16]` for `U8` | write a closure that names one impl: `fn(value) \{ (TryFrom[Int] for U8).try_from(value) }` or `fn(value) \{ (TryFrom[U64] for U8).try_from(value) }` or `fn(value) \{ (TryFrom[U32] for U8).try_from(value) }` or `fn(value) \{ (TryFrom[U16] for U8).try_from(value) }` |  | - | ")
+    assert_eq(got.get(1).unwrap(), "AmbiguousMethodCall 3:29-0: ambiguous function value: `from` is in `From[I8]` and `From[I16]` and `From[I32]` and `From[U8]` and `From[U16]` and `From[U32]` for `Int` | write a closure that names one impl: `fn(value) \{ (From[I8] for Int).from(value) }` or `fn(value) \{ (From[I16] for Int).from(value) }` or `fn(value) \{ (From[I32] for Int).from(value) }` or `fn(value) \{ (From[U8] for Int).from(value) }` or `fn(value) \{ (From[U16] for Int).from(value) }` or `fn(value) \{ (From[U32] for Int).from(value) }` |  | - | ")
+}
+
+// A call such as `rand.shuffle(deck)` loads std.random so that its fix can check the call
+// with the helper's signature (sections/04_effects.md §4.4.7). The file did not import the
+// module, so the load binds no name in it and adds no diagnostic of its own.
+
+let HELPER_LOAD_DIR: Str = "tests/zzhl_helper_load/src"
+
+fn severity_diags_of(file: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{HELPER_LOAD_DIR}/{file}", 1))
+        let mut out: List[Str] = []
+        for d in diag_entries { out.push("{d.severity} {d.name} {d.line}:{d.col}") }
+        out
+    }
+}
+
+test "a selected shuffle of another module stays the bare call's callee" {
+    assert_eq(severity_diags_of("main_selected.bl"), ["error UnresolvedMethod 4:5"])
+}
+
+test "a bare helper call is an undefined function, not a missing selection" {
+    assert_eq(severity_diags_of("main_bare.bl"), ["error UndefinedFunction 2:13", "error UnresolvedMethod 3:5"])
+}
+
+test "a bare helper call is checked against no signature" {
+    assert_eq(severity_diags_of("main_bare_typed.bl"), ["error UndefinedFunction 2:18", "error UnresolvedMethod 4:5"])
+}
+
+test "a bare helper name read as a value has no type" {
+    assert_eq(severity_diags_of("main_bare_value.bl"), ["error UndefinedVariable 2:13", "error UnresolvedMethod 4:5"])
+}
+
+// The unknown qualifier is the cause, so its call gets no second report.
+test "the helper's qualifier with no import is an unknown name, with no signature or module" {
+    assert_eq(severity_diags_of("main_unbound_qualifier.bl"), ["error UndefinedVariable 2:18", "error UnresolvedMethod 4:5"])
+}
+
+// A whole import binds only its qualifier, so the bare call names the module that declares it,
+// and the helper of the same spelling takes no part.
+test "a name a whole import declares beside a helper names that import" {
+    assert_eq(severity_diags_of("main_whole_namesake.bl"), ["error UnresolvedMethod 4:24", "error ImportNotSelected 5:5"])
+    let mut help = ""
+    for d in diag_entries {
+        if d.name == "ImportNotSelected" { help = d.message }
+    }
+    assert(help.contains("zzhl_cards.shuffle"))
+}
+
+// A paren payload constructs only a variant declared with `( )` (sections/03_types.md §3.4 *The
+// payload form of a construction*). On a variant declared with `{ }` it is TypeError (E0300),
+// whether its arguments are positional, labelled or mixed, at any count, and `K.A()` on `A {}`
+// too. The span is the parentheses, and the payload gets this one error. The message names the
+// declared form, the note lists the fields in order (or says that the variant declares none),
+// and the help writes the brace literal from the arguments: one by position fills the field at
+// its index, and a label fills the field it names. The fix is machine-applicable only when each
+// argument fills exactly one field. The call has the poison type, so later uses of its binding
+// report nothing more. A bare head (`At(1, 2)`) is not this rule's site (§3.4 *Resolving a bare
+// name*).
+
+// Each error as "name line:col-end: message | help | fix | notes", in report order. The fix
+// reads "action `text` at line:col-line:col", or "-" when there is none.
+fn brace_variant_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_paren_payload_on_a_brace_variant_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "{d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The one error a source gets, or every error when it gets another count, so a failed assert
+// shows them.
+fn only_brace_variant_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = brace_variant_errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+let SHAPE = "type Shape \{\n    At \{ x: Int, y: Int }\n    Pair(Int, Int)\n}\n"
+let BRACE_K = "type K \{\n    A \{}\n    B\n}\n"
+let AT_MSG = "variant `At` is declared with braces, and the payload uses parentheses"
+let AT_NOTE = "fields of `Shape.At`, in order: x (Int), y (Int)"
+let A_MSG = "variant `A` is declared with braces, and the payload uses parentheses"
+let A_NOTE = "`K.A` declares no fields"
+
+fn in_main(decls: Str, line: Str) -> Str {
+    "{decls}fn main() \{\n    {line}\n}\n"
+}
+
+test "a positional paren payload on a brace variant is E0300 with a machine fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(1, 2)")),
+        "TypeError 6:22-28: {AT_MSG} | write `Shape.At \{ x: 1, y: 2 }` | write a brace literal `Shape.At \{ x: 1, y: 2 }` at 6:14-6:28 | {AT_NOTE}")
+}
+
+test "a labelled paren payload in declared order is E0300 with a machine fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(x: 1, y: 2)")),
+        "TypeError 6:22-34: {AT_MSG} | write `Shape.At \{ x: 1, y: 2 }` | write a brace literal `Shape.At \{ x: 1, y: 2 }` at 6:14-6:34 | {AT_NOTE}")
+}
+
+// A literal runs its fields in written order (sections/02_syntax.md §2.22), so the fix keeps
+// the order of the arguments and does not reorder the calls in them.
+test "a labelled paren payload out of declared order keeps the written order in the fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(y: 2, x: 1)")),
+        "TypeError 6:22-34: {AT_MSG} | write `Shape.At \{ y: 2, x: 1 }` | write a brace literal `Shape.At \{ y: 2, x: 1 }` at 6:14-6:34 | {AT_NOTE}")
+}
+
+// The form is the one error: a positional argument after a label is no PositionalAfterKeyword
+// here. The position fills the field at its index.
+test "a mixed paren payload on a brace variant gets only the form error" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(x: 1, 2)")),
+        "TypeError 6:22-31: {AT_MSG} | write `Shape.At \{ x: 1, y: 2 }` | write a brace literal `Shape.At \{ x: 1, y: 2 }` at 6:14-6:31 | {AT_NOTE}")
+}
+
+test "the help copies each argument as written" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(1 + 2, \"ab\".len())")),
+        "TypeError 6:22-41: {AT_MSG} | write `Shape.At \{ x: 1 + 2, y: \"ab\".len() }` | write a brace literal `Shape.At \{ x: 1 + 2, y: \"ab\".len() }` at 6:14-6:41 | {AT_NOTE}")
+}
+
+test "too few arguments get the form error, and the help has no fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(1)")),
+        "TypeError 6:22-25: {AT_MSG} | write `Shape.At \{ x: 1, y: ... }` | - | {AT_NOTE}")
+}
+
+test "too many arguments get the form error, and the help has no fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(1, 2, 3)")),
+        "TypeError 6:22-31: {AT_MSG} | write `Shape.At \{ x: 1, y: 2 }` | - | {AT_NOTE}")
+}
+
+test "two arguments that fill one field get the form error, and the help has no fix" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(1, x: 2)")),
+        "TypeError 6:22-31: {AT_MSG} | write `Shape.At \{ x: 1, y: ... }` | - | {AT_NOTE}")
+}
+
+test "a label that names no field gets the form error and no NoSuchField" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At(z: 1, y: 2)")),
+        "TypeError 6:22-34: {AT_MSG} | write `Shape.At \{ y: 2, x: ... }` | - | {AT_NOTE}")
+}
+
+// The help names each field that no argument fills, as `name: ...`, so it is never a fix.
+test "empty parentheses on a brace variant with fields get the form error, and the help names each field" {
+    assert_eq(only_brace_variant_error(in_main(SHAPE, "let _v = Shape.At()")),
+        "TypeError 6:22-24: {AT_MSG} | write `Shape.At \{ x: ..., y: ... }` | - | {AT_NOTE}")
+}
+
+test "empty parentheses on a variant declared with empty braces are E0300 with a fix" {
+    assert_eq(only_brace_variant_error(in_main(BRACE_K, "let _v = K.A()")),
+        "TypeError 6:17-19: {A_MSG} | write `K.A \{ }` | write a brace literal `K.A \{ }` at 6:14-6:19 | {A_NOTE}")
+}
+
+test "an argument on a variant declared with empty braces gets the form error and no fix" {
+    assert_eq(only_brace_variant_error(in_main(BRACE_K, "let _v = K.A(1)")),
+        "TypeError 6:17-20: {A_MSG} | write `K.A \{ }` | - | {A_NOTE}")
+}
+
+test "through a type alias the help writes the alias and the note the enum" {
+    assert_eq(only_brace_variant_error(in_main("{SHAPE}type SA = Shape\n", "let _v = SA.At(1, 2)")),
+        "TypeError 7:19-25: {AT_MSG} | write `SA.At \{ x: 1, y: 2 }` | write a brace literal `SA.At \{ x: 1, y: 2 }` at 7:14-7:25 | {AT_NOTE}")
+}
+
+test "a brace variant of a generic enum gets the form error" {
+    let g = "type G[T] \{\n    Rec \{ v: T }\n    Nil\n}\n"
+    assert_eq(only_brace_variant_error(in_main(g, "let _v: G[Int] = G.Rec(1)")),
+        "TypeError 6:27-30: variant `Rec` is declared with braces, and the payload uses parentheses | write `G.Rec \{ v: 1 }` | write a brace literal `G.Rec \{ v: 1 }` at 6:22-6:30 | fields of `G.Rec`, in order: v (T)")
+}
+
+test "empty parentheses on a generic variant declared with empty braces are E0300" {
+    let opt = "type Opt[T] \{\n    No \{}\n    Yes(T)\n}\n"
+    assert_eq(only_brace_variant_error(in_main(opt, "let _v: Opt[Int] = Opt.No()")),
+        "TypeError 6:30-32: variant `No` is declared with braces, and the payload uses parentheses | write `Opt.No \{ }` | write a brace literal `Opt.No \{ }` at 6:24-6:32 | `Opt.No` declares no fields")
+}
+
+test "the binding of a paren payload on a brace variant is poison and its uses report nothing" {
+    let src = "{SHAPE}fn main() \{\n    let v = Shape.At(1, 2)\n    let _n: Int = v\n    io.println(\"\{match v \{ Shape.At \{ x, .. } => x\n Shape.Pair(a, _) => a }}\")\n}\n"
+    assert_eq(only_brace_variant_error(src),
+        "TypeError 6:21-27: {AT_MSG} | write `Shape.At \{ x: 1, y: 2 }` | write a brace literal `Shape.At \{ x: 1, y: 2 }` at 6:13-6:27 | {AT_NOTE}")
+}
+
+// The payload is the one form error; a value in it is still checked as any expression is.
+test "an undefined name in an argument is still reported" {
+    let got = brace_variant_errors_of(in_main(SHAPE, "let _v = Shape.At(nope, 2)"))
+    assert_eq(got.len(), 2)
+    assert(got.join(" || ").contains("UndefinedVariable 6:23-"), got.join(" || "))
+    assert(got.join(" || ").contains("TypeError 6:22-31: {AT_MSG}"), got.join(" || "))
+}
+
+test "a paren payload on a variant declared with parentheses is still legal" {
+    assert_eq(brace_variant_errors_of(in_main(SHAPE, "let _v = Shape.Pair(1, 2)")), [])
+}
+
+test "a labelled paren payload on a variant declared with parentheses and names is still legal" {
+    let named = "type Fig \{\n    Circle(radius: Float, tag: Int)\n}\n"
+    assert_eq(brace_variant_errors_of(in_main(named, "let _v = Fig.Circle(radius: 1.0, tag: 3)")), [])
+}
+
+let BRACE_VARIANT_DIR = "{compile_test_helpers.scratch_root()}/paren_payload_on_brace_variant_check_build"
+
+
+test "check and build stop at the same E0300 for parentheses on a brace variant, with no internal error" {
+    let _mk = sh("rm -rf {BRACE_VARIANT_DIR} && mkdir -p {BRACE_VARIANT_DIR}")
+    fs.write("{BRACE_VARIANT_DIR}/main.bl", "type K \{\n    A \{}\n    B\n}\nfn main() \{\n    let v = K.A()\n    io.println(\"\{match v \{ K.A \{ } => 0\n K.B => 1 }}\")\n}\n").unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let check = sh("B=$(pwd)/build/blink; cd {BRACE_VARIANT_DIR} && {env_of} $B check main.bl < /dev/null")
+    let build = sh("B=$(pwd)/build/blink; cd {BRACE_VARIANT_DIR} && {env_of} $B build main.bl < /dev/null")
+    let _rm = sh("rm -rf {BRACE_VARIANT_DIR}")
+    let head = "error[TypeError]: {A_MSG}"
+    assert_eq(check.end, ChildEnd.Exited(1))
+    assert(check.out.concat(check.err_out).contains(head), check.out.concat(check.err_out))
+    assert_eq(build.end, ChildEnd.Exited(1))
+    let built = build.out.concat(build.err_out)
+    assert(built.contains(head), built)
+    assert(!built.contains("internal compiler error"), built)
+}
+
+// A unit variant takes no paren payload (sections/03_types.md §3.4 *The payload form of a
+// construction*), not even `()`, so `K.A()` and `K.A(1)` are count errors. The spec code of a
+// count error is VariantArgumentCount (E0321). `()` gets the help only: the E0321 catalog entry
+// gives a machine fix only for `Ok()`.
+
+// Each error as "name line:col-end: message | help | fix | notes", in report order. The fix
+// reads "action `text` at col-end", or "-" when there is none.
+fn unit_variant_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_paren_payload_on_a_unit_variant_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "{d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The one error a source gets, or every error when it gets another count, so a failed assert
+// shows them.
+fn only_unit_variant_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = unit_variant_errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+let UNIT_K = "type K \{\n    A\n    B\n}\n"
+
+test "empty parentheses on a qualified unit variant are a count error" {
+    let src = "{UNIT_K}fn main() \{\n    let _v = K.A()\n}\n"
+    assert_eq(only_unit_variant_error(src), "VariantArgumentCount 6:17-19: variant `A` takes no arguments | remove the parentheses | - | ")
+}
+
+test "empty parentheses on a unit variant at a typed place are a count error" {
+    let src = "{UNIT_K}fn main() \{\n    let _v: K = K.A()\n}\n"
+    assert_eq(only_unit_variant_error(src), "VariantArgumentCount 6:20-22: variant `A` takes no arguments | remove the parentheses | - | ")
+}
+
+test "empty parentheses through a type alias are a count error" {
+    let src = "{UNIT_K}type KA = K\nfn main() \{\n    let _v = KA.A()\n}\n"
+    assert_eq(only_unit_variant_error(src), "VariantArgumentCount 7:18-20: variant `A` takes no arguments | remove the parentheses | - | ")
+}
+
+test "empty parentheses on a unit variant of a generic enum are one error, and the call has the poison type" {
+    let src = "type Opt[T] \{\n    Yes(T)\n    No\n}\nfn main() \{\n    let _f = Opt.No()\n}\n"
+    assert_eq(only_unit_variant_error(src), "VariantArgumentCount 6:20-22: variant `No` takes no arguments | remove the parentheses | - | ")
+}
+
+test "an argument to a unit variant is a count error" {
+    let src = "{UNIT_K}fn main() \{\n    let _v = K.A(1)\n}\n"
+    assert_eq(only_unit_variant_error(src), "VariantArgumentCount 6:14-0: variant `A` takes no arguments, got 1 | remove the parentheses | - | ")
+}
+
+let UNIT_VARIANT_DIR = "{compile_test_helpers.scratch_root()}/unit_variant_parens_check_build"
+
+
+test "check and build stop at the same count error for parentheses on a unit variant, with no internal error" {
+    let _mk = sh("rm -rf {UNIT_VARIANT_DIR} && mkdir -p {UNIT_VARIANT_DIR}")
+    fs.write("{UNIT_VARIANT_DIR}/main.bl", "type K \{ A\n B }\nfn main() \{ let v = K.A()\n io.println(\"\{match v \{ K.A => 0\n K.B => 1 }}\") }\n").unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let check = sh("B=$(pwd)/build/blink; cd {UNIT_VARIANT_DIR} && {env_of} $B check main.bl < /dev/null")
+    let build = sh("B=$(pwd)/build/blink; cd {UNIT_VARIANT_DIR} && {env_of} $B build main.bl < /dev/null")
+    let _rm = sh("rm -rf {UNIT_VARIANT_DIR}")
+    let head = "error[VariantArgumentCount]: variant `A` takes no arguments"
+    assert_eq(check.end, ChildEnd.Exited(1))
+    assert(check.out.concat(check.err_out).contains(head), check.out.concat(check.err_out))
+    assert_eq(build.end, ChildEnd.Exited(1))
+    let built = build.out.concat(build.err_out)
+    assert(built.contains(head), built)
+    assert(!built.contains("internal compiler error"), built)
+}
+
+// The subject of an impl's `where` constraint is a type, not only a binder name (§3.6, "The
+// `Self` Type"): `where Sw[T]: Sh` and `where Bx[T]: Sh` are bounds on those types. A use that
+// reaches the impl holds the bound at the instance, and a miss is E0306 there. A subject that is
+// a type gives its trait in the impl's body, at that type only. A subject that names
+// no type is an unknown name, and a binder that only the where clause names is still E0909.
+
+fn messages_reported() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.code} {d.message}") }
+    }
+    out
+}
+
+// The program shares one prelude, so the body under test starts on line 10.
+fn errors_for(name: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let src = [
+        "trait Sh \{ fn sh(self) -> Int }",
+        "type Sw[T] \{ v: T }",
+        "impl[T: Eq] Sh for Sw[T] \{ fn sh(self) -> Int \{ 1 } }",
+        "type Bx[T] \{ v: T }",
+        "impl[T: Eq] Sh for Bx[T] \{ fn sh(self) -> Int \{ 2 } }",
+        "trait Mk \{ fn mk(s: Self) -> Int }",
+        "trait Tot \{ fn tot(self) -> Int }",
+        "type NoEq \{ a: Int }",
+        "trait Ck \{ fn chk(self) -> Int }",
+        body,
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    let _ = typecheck_program("build/tc_where_subject_type_{name}.bl", src)
+    errors_reported()
+}
+
+fn messages_for(name: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let _ = errors_for(name, body)
+    messages_reported()
+}
+
+// The impl's own type as the subject.
+
+test "a where clause on the impl's own type parses and checks" {
+    assert_eq(errors_for("own_parses", [
+        "impl[T] Mk for Sw[T] where Sw[T]: Sh \{ fn mk(_s: Self) -> Int \{ 2 } }",
+        "fn k() -> Int \{ Sw.mk(Sw \{ v: 1 }) }",
+    ].join("\n")), [])
+}
+
+test "a where clause on the impl's own type is E0306 at a call whose type misses it" {
+    assert_eq(errors_for("own_missed", [
+        "impl[T] Tot for Sw[T] where Sw[T]: Sh \{ fn tot(_self) -> Int \{ 2 } }",
+        "fn k() -> Int \{ Sw \{ v: NoEq \{ a: 1 } }.tot() }",
+    ].join("\n")), ["E0306 11:17 | add `@derive(Eq)` to `type NoEq`"])
+}
+
+test "a where clause on the impl's own type is E0306 at a use through a generic bound" {
+    assert_eq(errors_for("own_missed_generic", [
+        "impl[T] Tot for Sw[T] where Sw[T]: Sh \{ fn tot(_self) -> Int \{ 2 } }",
+        "fn f[U: Tot](u: U) -> Int \{ u.tot() }",
+        "fn k() -> Int \{ f(Sw \{ v: NoEq \{ a: 1 } }) }",
+    ].join("\n")), ["E0306 12:17 | add `@derive(Eq)` to `type NoEq`"])
+}
+
+test "a where clause on the impl's own type gives its trait in the impl's body" {
+    assert_eq(errors_for("own_given", [
+        "impl[T] Tot for Sw[T] where Sw[T]: Sh \{ fn tot(self) -> Int \{ self.sh() } }",
+        "impl[T] Ck for Sw[T] where Sw[T]: Sh \{ fn chk(self) -> Int \{ self.tot() + self.sh() } }",
+    ].join("\n")), [])
+}
+
+test "a where clause on the impl's own type gives nothing at another type in the body" {
+    assert_eq(errors_for("own_given_other", [
+        "impl[T] Tot for Sw[T] where Sw[T]: Sh \{ fn tot(_self) -> Int \{ 2 } }",
+        "impl[T] Ck for Sw[T] where Sw[T]: Sh \{ fn chk(_self) -> Int \{ Sw \{ v: NoEq \{ a: 1 } }.tot() } }",
+    ].join("\n")), ["E0306 11:63 | add `@derive(Eq)` to `type NoEq`"])
+}
+
+// Another type as the subject.
+
+test "a where clause on another type that the instance meets checks" {
+    assert_eq(errors_for("other_met", [
+        "impl[T] Ck for Sw[T] where Bx[T]: Sh \{ fn chk(_self) -> Int \{ 1 } }",
+        "fn k() -> Int \{ Sw \{ v: 1 }.chk() }",
+    ].join("\n")), [])
+}
+
+test "a where clause on another type is E0306 at a call whose instance misses it" {
+    assert_eq(errors_for("other_missed", [
+        "impl[T] Ck for Sw[T] where Bx[T]: Sh \{ fn chk(_self) -> Int \{ 1 } }",
+        "fn k() -> Int \{ Sw \{ v: NoEq \{ a: 1 } }.chk() }",
+    ].join("\n")), ["E0306 11:17 | add `@derive(Eq)` to `type NoEq`"])
+}
+
+test "a where clause on another type gives its trait at that type in the impl's body" {
+    assert_eq(errors_for("other_given", "impl[T] Ck for Sw[T] where Bx[T]: Sh \{ fn chk(self) -> Int \{ Bx \{ v: self.v }.sh() } }"), [])
+}
+
+test "a where clause on another type gives nothing at a third type in the body" {
+    assert_eq(errors_for("other_given_other", "impl[T] Ck for Sw[T] where Bx[T]: Sh \{ fn chk(self) -> Int \{ Sw \{ v: self.v }.sh() } }"),
+        ["E0306 10:62 | write the bound on the binder: `[T: Eq]`"])
+}
+
+test "an E0306 on a where clause names the subject as written" {
+    assert_eq(messages_for("other_missed_text", [
+        "impl[T] Ck for Sw[T] where Bx[T]: Hash \{ fn chk(_self) -> Int \{ 1 } }",
+        "fn k() -> Int \{ Sw \{ v: 1 }.chk() }",
+    ].join("\n")), ["E0306 `Bx[Int]` does not satisfy the Hash bound on `Bx[T]` of `Sw`'s impl of Ck"])
+}
+
+// A binder subject, as before.
+
+test "a where clause on a binder is judged as before" {
+    assert_eq(errors_for("binder", [
+        "impl[T] Ck for Sw[T] where T: Eq \{ fn chk(_self) -> Int \{ 1 } }",
+        "fn k() -> Int \{ Sw \{ v: NoEq \{ a: 1 } }.chk() }",
+    ].join("\n")), ["E0306 11:17 | add `@derive(Eq)` to `type NoEq`"])
+}
+
+// Refused at the declaration.
+
+test "a where subject that names no type is an unknown type" {
+    assert_eq(errors_for("unknown", "impl[T] Ck for Sw[T] where Nope[T]: Sh \{ fn chk(_self) -> Int \{ 1 } }"),
+        ["E0507 10:28 | "])
+}
+
+test "a where subject refused at the declaration adds no error at a use" {
+    assert_eq(errors_for("refused_subject", [
+        "impl[T] Ck for Sw[T] where Sw[T, T]: Sh \{ fn chk(_self) -> Int \{ 1 } }",
+        "fn k() -> Int \{ Sw \{ v: 1 }.chk() }",
+    ].join("\n")), ["E0303 10:36 | remove the extra type argument(s); `Sw` takes exactly 1"])
+}
+
+test "a binder that only a where subject names is still E0909" {
+    let mut e0909: List[Str] = []
+    for e in errors_for("unused_binder", "impl[T] Ck for NoEq where Bx[T]: Sh \{ fn chk(_self) -> Int \{ 1 } }") {
+        if e.starts_with("E0909") { e0909.push(e) }
+    }
+    assert_eq(e0909, ["E0909 10:1 | use `T` in the trait's or the receiver's type arguments, or remove the binder"])
+}
+
+// No open type leaves the type check (section 6.7, and the rule for under-determined types). A
+// node whose type is open below its top, or names a type parameter outside the declaration that
+// binds it, cannot be laid out by the build, so a clean `blink check` must not pass it. In a
+// program with no other error the fault is the compiler's, so the report is internal error I0024.
+// A type parameter is closed wherever the declaration that binds it holds the node: in its own
+// body, in a field default of its type, in a trait's default argument, and, through a projection
+// `S.Item`, wherever S is.
+
+fn ices() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "ice" { out.push("{d.code} {d.line}:{d.col} {d.message}") }
+    }
+    out
+}
+
+// A closure that matches a generic variant under a pattern types the variant's payload inside
+// the parameter's open type, so the later call closes it and no declaration's own `T` leaks.
+test "a closure that matches a generic variant under Some is closed at check" {
+    let mut s = "type E[T] \{\n    L(T)\n    N\n}\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let f = fn(p) \{\n")
+    s = s.concat("        match p \{\n")
+    s = s.concat("            Some(E.L(a)) => a\n")
+    s = s.concat("            _ => 0\n")
+    s = s.concat("        }\n")
+    s = s.concat("    }\n")
+    s = s.concat("    io.println(\"\{f(Some(E.L(3)))}\")\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_open_type_option_pattern.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+test "the same closure under a list pattern is closed at check" {
+    let mut s = "type E[T] \{\n    L(T)\n    N\n}\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let f = fn(p) \{\n")
+    s = s.concat("        match p \{\n")
+    s = s.concat("            [E.L(a), E.N] => a\n")
+    s = s.concat("            _ => 0\n")
+    s = s.concat("        }\n")
+    s = s.concat("    }\n")
+    s = s.concat("    io.println(\"\{f([E.L(3), E.N])}\")\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_open_type_list_pattern.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+// `Self` in an impl header is E0569, so its open type never reaches the end of check.
+test "Self as the type of an impl is E0569 at check, with no internal error" {
+    let mut s = "trait Tr \{ fn f(self) -> Int }\n"
+    s = s.concat("impl Tr for Self \{ fn f(self) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ io.println(\"ok\") }\n")
+    typecheck_source("build/tc_open_type_self_impl.bl", s)
+    let mut errors: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { errors.push("{d.code} {d.line}:{d.col}") }
+    }
+    assert_eq(errors, ["E0569 2:13"])
+    assert_eq(ices(), [])
+}
+
+test "a parameter in its own body, an impl's body and a method's own body is closed" {
+    let mut s = "type Bx[T] \{ v: T }\n"
+    s = s.concat("trait Holds \{\n    fn size(self) -> Int\n    fn pair[U](self, u: U) -> Int\n}\n")
+    s = s.concat("impl[T] Holds for Bx[T] \{\n")
+    s = s.concat("    fn size(self) -> Int \{\n        let xs: List[T] = [self.v]\n        xs.len()\n    }\n")
+    s = s.concat("    fn pair[U](self, u: U) -> Int \{\n        let t: (T, U) = (self.v, u)\n        let (_a, _b) = t\n        2\n    }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn wrap[T](x: T) -> List[Option[T]] \{ [Some(x), None] }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let b = Bx \{ v: 2 }\n")
+    s = s.concat("    io.println(\"\{b.size()} \{b.pair(\"s\")} \{wrap(1).len()}\")\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_open_type_own_body.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+test "a field default and a trait default argument of a parameter are closed" {
+    let mut s = "type Cell[T] \{\n    v: Option[T] = None\n}\n"
+    s = s.concat("trait Tr[T] \{\n    fn has(self, -- d: Option[T] = None) -> Bool\n}\n")
+    s = s.concat("trait Maker \{\n    fn same(self, -- other: Option[Self] = None) -> Bool\n}\n")
+    s = s.concat("type Pt \{ x: Int }\n")
+    s = s.concat("impl Tr[Int] for Pt \{\n    fn has(self, -- d: Option[Int] = None) -> Bool \{ d.is_some() }\n}\n")
+    s = s.concat("impl Maker for Pt \{\n    fn same(self, -- other: Option[Self] = None) -> Bool \{ other.is_none() }\n}\n")
+    s = s.concat("fn has_through[U: Tr[Int]](u: U) -> Bool \{ u.has() }\n")
+    s = s.concat("fn same_through[T: Maker](v: T) -> Bool \{ v.same() }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let c: Cell[Int] = Cell \{}\n")
+    s = s.concat("    let p = Pt \{ x: 1 }\n")
+    s = s.concat("    io.println(\"\{c.v.is_none()} \{has_through(p)} \{same_through(p)}\")\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_open_type_defaults.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+test "a projection of a bounded parameter is closed in the body that binds it" {
+    let mut s = "trait Shape \{\n    type Item\n    fn first(self) -> Self.Item\n}\n"
+    s = s.concat("type Sq \{ s: Int }\n")
+    s = s.concat("impl Shape for Sq \{\n    type Item = Int\n    fn first(self) -> Int \{ self.s }\n}\n")
+    s = s.concat("fn in_list[S: Shape](s: S) -> Int \{\n")
+    s = s.concat("    let xs = [s.first(), s.first()]\n")
+    s = s.concat("    xs.len()\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ io.println(\"\{in_list(Sq \{ s: 3 })}\") }\n")
+    typecheck_source("build/tc_open_type_projection.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+// A contract and a refinement sit outside the braces of their declaration but are part of it.
+test "a contract on a generic fn and on a method's own parameter is closed" {
+    let mut s = "@requires(xs.len() > 0)\n@ensures(result.len() == xs.len())\n@verify(fallback: \"runtime\")\n"
+    s = s.concat("fn dup[T](xs: List[T]) -> List[T] \{ xs }\n")
+    s = s.concat("type Bx[T] \{ v: T }\n")
+    s = s.concat("trait Pu \{ fn put[U](self, u: List[U]) -> Int }\n")
+    s = s.concat("impl[T] Pu for Bx[T] \{\n")
+    s = s.concat("    @requires(u.len() >= 0)\n    @verify(fallback: \"runtime\")\n")
+    s = s.concat("    fn put[U](self, u: List[U]) -> Int \{ u.len() }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ io.println(\"\{dup([1, 2]).len()} \{Bx \{ v: 1 }.put([2])}\") }\n")
+    typecheck_source("build/tc_open_type_contract.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+test "the refinement of a generic alias is closed" {
+    let mut s = "type NonEmpty[T] = List[T] @where(self.len() > 0)\n"
+    s = s.concat("fn main() \{\n    let x: NonEmpty[Int] = [1]\n    io.println(\"\{x.len()}\")\n}\n")
+    typecheck_source("build/tc_open_type_refinement.bl", s)
+    assert_eq(diag_count, 0)
+    assert_eq(ices(), [])
+}
+
+// A sub-effect gives no type (section 3b.5), so `Template[Rd.Read]` is E0536 at each site that
+// writes it, and no open type is left for an internal error.
+test "a template context named by a sub-effect is E0536 at each site, with no internal error" {
+    let mut s = "pub effect Rd \{\n    effect Read \{\n        fn read(t: Template[Rd.Read]) -> Str\n    }\n}\n"
+    s = s.concat("fn parts(t: Template[Rd.Read]) -> Int \{ t.count() }\n")
+    s = s.concat("fn main() \{\n    let n = 7\n    io.println(\"\{parts(\"a \{n} b\")}\")\n}\n")
+    typecheck_source("build/tc_open_type_sub_effect_template.bl", s)
+    let mut errors: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { errors.push("{d.code} {d.line}:{d.col}") }
+    }
+    assert_eq(errors.sort(), ["E0536 3:29", "E0536 6:22"])
+    assert_eq(ices(), [])
+}
+
+// A clause parameter with no type is the fault, and E0328 at its name is the one report. The
+// open type it leaves spreads to what reads it, and that is not a second report.
+test "an open type read from a node with no type is not a second report" {
+    let mut s = "effect Ee \{ effect Op \{ fn op(x: Int) -> Int } }\n"
+    s = s.concat("fn main() \{\n    with handler Ee.Op \{\n        fn op(x) -> Int \{\n")
+    s = s.concat("            let ys = [x]\n            let zs = ys\n            zs.len()\n        }\n")
+    s = s.concat("    } \{ io.println(\"x\") }\n}\n")
+    typecheck_source("build/tc_open_type_after_no_type.bl", s)
+    let mut errors: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { errors.push("{d.code} {d.line}:{d.col}") }
+    }
+    assert_eq(errors, ["E0328 4:15"])
+    assert_eq(ices(), [])
+}
+
+// An empty `[]`, a `Map()` or a struct literal whose type parameter nothing reaches is
+// under-determined wherever its value goes, not only at a `let` (sections/03_types.md §3.4
+// *Under-Determined Types*: "The judgment is a property of the type, not of the syntactic
+// position"). When no binding holds the value, as for a statement, `let _`, a temporary
+// receiver or field base, an operand, an argument or an interpolation hole, the error is one
+// E0301 at the open value, and the help is an annotated binding for it. A value that a later
+// use fills, or that an annotation, a parameter or a return type types, stays accepted.
+//
+// Each row checks the exact set of diagnostics a program gets, so an extra error, a missing
+// one or an internal error fails it as surely as a wrong message.
+
+// Every error, warning and internal error the program gets: span, code, message and help.
+fn open_value_diags_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_open_value_no_binding_src.bl"
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            out.push("{d.line}:{d.col}-{d.end_col}: {d.code} {d.message} | help: {d.help}")
+        }
+        out
+    }
+}
+
+fn line_of(src: Str, marker: Str) -> Int ! IO.Eprint {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains(marker) { return i + 1 }
+        i = i + 1
+    }
+    io.eprintln("FAIL: probe has no line marked '{marker}'")
+    assert(false)
+    -1
+}
+
+// "line:col-0" at the first `word` on the line marked `marker`: the caret is a point at the
+// start of the open value, since an expression node records no end column.
+fn span(src: Str, marker: Str, word: Str) -> Str ! IO.Eprint {
+    let line = line_of(src, marker)
+    let col = src.split("\n").get(line - 1).unwrap().index_of(word).unwrap() + 1
+    "{line}:{col}-0"
+}
+
+fn assert_open_value_diags(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    let got = open_value_diags_of(src)
+    let mut ok = got.len() == want.len()
+    for w in want {
+        if !got.contains(w) { ok = false }
+    }
+    if !ok {
+        io.eprintln("FAIL: want:")
+        for w in want { io.eprintln("    {w}") }
+        io.eprintln("  got:")
+        for g in got { io.eprintln("    {g}") }
+    }
+    assert(ok)
+}
+
+fn open_at(src: Str, marker: Str, word: Str, hint: Str) -> Str ! IO.Eprint {
+    "{span(src, marker, word)}: E0301 cannot infer a type for this value: it is left under-determined | help: add a type annotation on a binding for this value, e.g. `let x{hint} = ...` (replace each placeholder with the intended type)"
+}
+
+test "an empty list statement is E0301 at the list" {
+    let src = #"fn main() {
+    []  // STMT
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "STMT", "[]", ": List[T]")])
+}
+
+test "an empty list bound to the wildcard is E0301 at the list" {
+    let src = #"fn main() {
+    let _ = []  // WILD
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "WILD", "[]", ": List[T]")])
+}
+
+test "a Map construction statement is E0301 at the construction" {
+    let src = #"fn main() {
+    Map()  // STMT
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "STMT", "Map()", ": Map[K, V]")])
+}
+
+test "a Map construction bound to the wildcard is E0301 at the construction" {
+    let src = #"fn main() {
+    let _ = Map()  // WILD
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "WILD", "Map()", ": Map[K, V]")])
+}
+
+test "a Map construction as a temporary receiver is E0301 at the construction" {
+    let src = #"fn main() {
+    let k = Map().len()  // RECV
+    io.println("{k}")
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "RECV", "Map()", ": Map[K, V]")])
+}
+
+test "an empty list in a tuple whose other field is read is E0301 at the list" {
+    let src = #"fn main() {
+    let k = ([], 1).1  // TUPLE
+    io.println("{k}")
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "TUPLE", "[]", ": List[T]")])
+}
+
+test "an empty list in a tuple bound to the wildcard is E0301 at the list" {
+    let src = #"fn main() {
+    let _ = ([], 1)  // TUPLE
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "TUPLE", "[]", ": List[T]")])
+}
+
+test "an empty list beside a Map construction in a tuple is one E0301 at the list" {
+    let src = #"fn main() {
+    let _ = ([], Map())  // TUPLE
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "TUPLE", "[]", ": List[T]")])
+}
+
+test "two empty lists in a tuple are one E0301 at the first" {
+    let src = #"fn main() {
+    let _ = ([], [])  // TUPLE
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "TUPLE", "[]", ": List[T]")])
+}
+
+test "an empty list in a nested tuple is E0301 at the list" {
+    let src = #"fn main() {
+    let _ = (1, ([], 2))  // NESTED
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "NESTED", "[]", ": List[T]")])
+}
+
+test "an empty list in a tuple statement is E0301 at the list" {
+    let src = #"fn main() {
+    ([], 1)  // STMT
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "STMT", "[]", ": List[T]")])
+}
+
+test "an empty list in Some bound to the wildcard is E0301 at the list" {
+    let src = #"fn main() {
+    let _ = Some([])  // SOME
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "SOME", "[]", ": List[T]")])
+}
+
+// The one E0301 a destructuring `let` gets: at the `let`, naming the pattern as written, with
+// the whole pattern annotated as the repair. No internal binder name reaches the text.
+fn assert_pattern_open(src: Str, marker: Str, pattern: Str, ann: Str) ! FS, Env.Exit, Env.Read, IO {
+    let line = line_of(src, marker)
+    let got = open_value_diags_of(src).filter(fn(d) { d.contains(" E0301 ") })
+    let want = "E0301 cannot infer a type for the pattern `{pattern}`: it is never given one by an annotation or a later use | help: add a type annotation, e.g. `let {pattern}: {ann} = ...` (replace each placeholder with the intended type)"
+    let ok = got.len() == 1 && got.get(0).unwrap().starts_with("{line}:5-") && got.get(0).unwrap().ends_with(want)
+    if !ok {
+        io.eprintln("FAIL: want {line}:5-..: {want}")
+        for g in got { io.eprintln("  got: {g}") }
+    }
+    assert(ok)
+}
+
+test "an empty list in a destructured tuple is one E0301 at the let that names the pattern" {
+    let src = #"fn main() {
+    let (_, b) = ([], 1)  // LET
+    io.println("{b}")
+}
+"#
+    assert_eq(open_value_diags_of(src).len(), 1)
+    assert_pattern_open(src, "LET", "(_, b)", "(List[T], Int)")
+}
+
+test "a nested destructured tuple names the nested pattern and the nested annotation" {
+    let src = #"fn main() {
+    let (a, (_b, c)) = (1, ([], 2))  // LET
+    io.println("{a} {c}")
+}
+"#
+    assert_eq(open_value_diags_of(src).len(), 1)
+    assert_pattern_open(src, "LET", "(a, (_b, c))", "(Int, (List[T], Int))")
+}
+
+test "an open Map and an open list in one destructured tuple get distinct placeholders" {
+    let src = #"fn main() {
+    let ((_a, _b), c) = (([], Map()), 1)  // LET
+    io.println("{c}")
+}
+"#
+    assert_eq(open_value_diags_of(src).len(), 1)
+    assert_pattern_open(src, "LET", "((_a, _b), c)", "((List[T], Map[K, V]), Int)")
+}
+
+test "a mutable binder keeps its mut in the annotated pattern" {
+    let src = #"fn main() {
+    let (mut _a, b) = ([], 1)  // LET
+    io.println("{b}")
+}
+"#
+    assert_eq(open_value_diags_of(src).len(), 1)
+    assert_pattern_open(src, "LET", "(mut _a, b)", "(List[T], Int)")
+}
+
+test "a destructured None and a destructured struct literal no field types name their own slots" {
+    let none_src = #"fn main() {
+    let (_, b) = (None, 1)  // LET
+    io.println("{b}")
+}
+"#
+    assert_eq(open_value_diags_of(none_src).len(), 1)
+    assert_pattern_open(none_src, "LET", "(_, b)", "(Option[T], Int)")
+    let w_src = #"type W[T] { n: Int }
+
+fn main() {
+    let (_w, b) = (W { n: 1 }, 1)  // LET
+    io.println("{b}")
+}
+"#
+    assert_eq(open_value_diags_of(w_src).len(), 1)
+    assert_pattern_open(w_src, "LET", "(_w, b)", "(W[T], Int)")
+}
+
+test "a destructured struct literal with an open field and a pointer name their own slots" {
+    let box_src = #"type Box[T] { v: Option[T] }
+
+fn main() {
+    let (_bx, n) = (Box { v: None }, 1)  // LET
+    io.println("{n}")
+}
+"#
+    assert_eq(open_value_diags_of(box_src).len(), 1)
+    assert_pattern_open(box_src, "LET", "(_bx, n)", "(Box[T], Int)")
+    let ptr_src = #"fn main() {
+    let (_p, q) = (null_ptr(), 1)  // LET
+    io.println("{q}")
+}
+"#
+    assert_eq(open_value_diags_of(ptr_src).len(), 1)
+    assert_pattern_open(ptr_src, "LET", "(_p, q)", "(Ptr[T], Int)")
+}
+
+test "a destructured value whose whole type is open gets a placeholder in the pattern's own shape" {
+    let src = #"fn mk[T]() -> T { panic("never") }
+
+fn main() {
+    let (_a, (_b, _c)) = mk()  // LET
+}
+"#
+    assert_eq(open_value_diags_of(src).len(), 1)
+    assert_pattern_open(src, "LET", "(_a, (_b, _c))", "(T, (T, T))")
+}
+
+// A pattern the value's type cannot take gets no annotation on the pattern: the repair binds the
+// whole value to one name.
+fn assert_pattern_unfit(src: Str, marker: Str, pattern: Str, name: Str, ty: Str) ! FS, Env.Exit, Env.Read, IO {
+    let line = line_of(src, marker)
+    let got = open_value_diags_of(src).filter(fn(d) { d.contains(" E0301 ") })
+    let want = "E0301 cannot infer a type for the pattern `{pattern}`: it is never given one by an annotation or a later use | help: the pattern does not fit a value of type `{ty}`; bind the value to one name with an annotation, e.g. `let {name}: {ty} = ...` (replace each placeholder with the intended type)"
+    let ok = got.len() == 1 && got.get(0).unwrap().starts_with("{line}:5-") && got.get(0).unwrap().ends_with(want)
+    if !ok {
+        io.eprintln("FAIL: want {line}:5-..: {want}")
+        for g in got { io.eprintln("  got: {g}") }
+    }
+    assert(ok)
+}
+
+test "a tuple pattern over a value that is not a tuple of its arity gets no annotation on the pattern" {
+    let opt = #"fn main() {
+    let (_x, _y) = (None, 1).0  // LET
+}
+"#
+    assert_pattern_unfit(opt, "LET", "(_x, _y)", "value", "Option[T]")
+    let list = #"fn main() {
+    let (_e, _f) = List.new()  // LET
+}
+"#
+    assert_pattern_unfit(list, "LET", "(_e, _f)", "value", "List[T]")
+    let paren = #"fn main() {
+    let (_b) = []  // LET
+}
+"#
+    assert_pattern_unfit(paren, "LET", "(_b)", "_b", "List[T]")
+    let nested = #"fn main() {
+    let ((_c)) = []  // LET
+}
+"#
+    assert_pattern_unfit(nested, "LET", "((_c))", "_c", "List[T]")
+}
+
+test "a parse error in a destructuring let is the one report on that let" {
+    let src = #"fn main() {
+    let (_a,) = ([],)
+    let (_d, ..) = ([], 1)
+}
+"#
+    let got = open_value_diags_of(src)
+    assert(got.len() > 0)
+    for d in got { assert(!d.contains(" E0301 "), d) }
+}
+
+test "a report after a parse error names the pattern, never an internal binder" {
+    let src = #"fn main() {
+    let S { x, y } = 3
+    let ((a1, _), mut c): (Int, Int) = ((1, 2), 3)
+}
+"#
+    let got = open_value_diags_of(src)
+    assert(got.filter(fn(d) { d.contains("the pattern `((a1, _), mut c)`: declared type (Int, Int) but got ((Int, Int), Int)") }).len() == 1)
+    for d in got { assert(!d.contains("_destructure"), d) }
+}
+
+test "a module-level destructuring let names its pattern in a mismatch and an ffi scope report" {
+    let mismatch = #"let (ga, gb): (Int, Int) = ("s", 1)
+
+fn main() { }
+"#
+    let got = open_value_diags_of(mismatch)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().contains("the pattern `(ga, gb)`: declared type (Int, Int) but got (Str, Int)"), got.get(0).unwrap())
+    let scope_src = #"import blink.ffi
+
+let (gc, gd) = (ffi.scope(), 1)
+
+fn main() { }
+"#
+    let scoped = open_value_diags_of(scope_src).filter(fn(d) { d.contains(" E0819 ") })
+    assert_eq(scoped.len(), 1)
+    assert(scoped.get(0).unwrap().contains("`with ffi.scope() as <name> \{ ... \}`"), scoped.get(0).unwrap())
+    for d in [..got, ..open_value_diags_of(scope_src)] { assert(!d.contains("_destructure"), d) }
+}
+
+test "mut before a destructured tuple is one E0613 and no E0301 over the rewritten pattern" {
+    let src = #"fn main() {
+    let mut (_a, b) = ([], 1)  // LET
+    io.println("{b}")
+}
+"#
+    let got = open_value_diags_of(src)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().contains(" E0613 "), got.get(0).unwrap())
+}
+
+test "other reports on a destructuring let name the pattern, never an internal binder" {
+    let mismatch = #"fn main() {
+    let (a, b): (Int, Int) = ("s", 1)  // LET
+    io.println("{a}{b}")
+}
+"#
+    let got = open_value_diags_of(mismatch)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().contains("the pattern `(a, b)`: declared type (Int, Int) but got (Str, Int)"), got.get(0).unwrap())
+    let scope_src = #"import blink.ffi
+
+fn main() {
+    let (_s, x) = (ffi.scope(), 1)
+    io.println("{x}")
+}
+"#
+    let scoped = open_value_diags_of(scope_src).filter(fn(d) { d.contains(" E0819 ") })
+    assert_eq(scoped.len(), 1)
+    assert(scoped.get(0).unwrap().contains("`with ffi.scope() as <name> \{ ... \}`"), scoped.get(0).unwrap())
+    for d in [..got, ..open_value_diags_of(scope_src)] { assert(!d.contains("_destructure"), d) }
+}
+
+test "a tuple binding that nothing types gets the tuple annotation, open slots only" {
+    let src = #"fn main() {
+    let t = ([], 1)  // LET
+}
+"#
+    let line = line_of(src, "LET")
+    let got = open_value_diags_of(src).filter(fn(d) { d.contains(" E0301 ") })
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("{line}:5-"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().contains("E0301 cannot infer a type for `t`"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().contains("e.g. `let t: (List[T], Int) = ...`"), got.get(0).unwrap())
+}
+
+test "a struct literal no field reaches the type parameter of is E0301 when a field is read" {
+    let src = #"type W[T] { n: Int }
+
+fn main() {
+    let k = W { n: 1 }.n  // FIELD
+    io.println("{k}")
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "FIELD", "W", ": W[...]")])
+}
+
+test "a struct literal statement no field reaches the type parameter of is E0301" {
+    let src = #"type W[T] { n: Int }
+
+fn main() {
+    W { n: 1 }  // STMT
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "STMT", "W", ": W[...]")])
+}
+
+test "a struct literal no field reaches the type parameter of is reported once, at its binding" {
+    let src = #"type W[T] { n: Int }
+
+fn main() {
+    let w = W { n: 1 }  // LET
+    io.println("{w.n}")
+}
+"#
+    let line = line_of(src, "LET")
+    let got = open_value_diags_of(src)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("{line}:5-"))
+    assert(got.get(0).unwrap().contains("E0301 cannot infer a type for `w`"))
+}
+
+test "an empty list field read through a temporary struct is E0301 at the list" {
+    let src = #"type B[X] { xs: List[X] }
+
+fn main() {
+    io.println("{B { xs: [] }.xs.len()}")  // FIELD
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "FIELD", "[]", ": List[T]")])
+}
+
+test "the length of an empty list in a hole is E0301 at the list" {
+    let src = #"fn main() {
+    io.println("{[].len()}")  // HOLE
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "HOLE", "[]", ": List[T]")])
+}
+
+test "two empty lists compared are one E0301 at the first" {
+    let src = #"fn main() {
+    io.println("{[] == []}")  // EQ
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "EQ", "[]", ": List[T]")])
+}
+
+test "two Map constructions compared are one E0301 at the first" {
+    let src = #"fn main() {
+    io.println("{Map() == Map()}")  // EQ
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "EQ", "Map()", ": Map[K, V]")])
+}
+
+test "an empty list passed to a method of an empty list is one E0301 at the receiver" {
+    let src = #"fn main() {
+    io.println("{[].contains([])}")  // ARG
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "ARG", "[]", ": List[T]")])
+}
+
+test "a struct with an empty list field in a hole whose Display impl has a bound is E0301 at the list" {
+    let src = #"trait Tag { fn tag(self) -> Int }
+impl Tag for Int { fn tag(self) -> Int { self } }
+type Cx[T] { v: T }
+impl[T: Tag] Display for Cx[T] { fn fmt(self, sb: StringBuilder) { sb.write("cx{self.v.tag()}") } }
+
+fn main() {
+    io.println("{Cx { v: [] }}")  // HOLE
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "HOLE", "[]", ": List[T]")])
+}
+
+test "the length of an empty list is E0301 although it reads no element" {
+    let src = #"fn main() {
+    let n = [].len()  // LEN
+    let e = [].is_empty()  // EMPTY
+    io.println("{n} {e}")
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "LEN", "[]", ": List[T]"), open_at(src, "EMPTY", "[]", ": List[T]")])
+}
+
+test "an empty List.new or List.with_capacity no binding holds is E0301 at the construction" {
+    let src = #"fn main() {
+    List.new()  // STMT
+    let _ = List.new()  // WILD
+    let n = List.new().len()  // LEN
+    let e = List.new().is_empty()  // EMPTY
+    let k = (List.new(), 1).1  // TUPLE
+    let c = List.with_capacity(4).len()  // CAP
+    io.println("{n} {e} {k} {c}")
+}
+"#
+    let h = ": List[T]"
+    assert_open_value_diags(src, [open_at(src, "STMT", "List", h), open_at(src, "WILD", "List", h), open_at(src, "LEN", "List", h),
+        open_at(src, "EMPTY", "List", h), open_at(src, "TUPLE", "List", h), open_at(src, "CAP", "List", h)])
+}
+
+test "a struct literal inside a struct literal that reaches no type parameter is E0301 at the inner literal" {
+    let src = #"type W[T] { n: Int }
+type O[T] { w: W[T] }
+
+fn main() {
+    let k = O { w: W { n: 2 } }.w.n  // NESTED
+    io.println("{k}")
+    O { w: W { n: 3 } }.w.n  // STMT
+}
+"#
+    assert_open_value_diags(src, [open_at(src, "NESTED", "W", ": W[...]"), open_at(src, "STMT", "W", ": W[...]")])
+}
+
+test "a struct literal passed where a generic parameter names its type parameter is one E0301" {
+    let src = #"type W[T] { n: Int }
+
+fn f[T](w: W[T]) -> Int { w.n }
+
+fn main() {
+    io.println("{f(W { n: 1 })}")  // ARG
+}
+"#
+    let line = line_of(src, "ARG")
+    let got = open_value_diags_of(src)
+    if got.len() != 1 { for g in got { io.eprintln("got: {g}") } }
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("{line}:"))
+    assert(got.get(0).unwrap().contains("E0301"))
+}
+
+test "a method no type answers is one E0505 for an open receiver or argument" {
+    for body in ["let a = [].foo()", "let a = Map().foo()", "let a = [1].concat([])", "let a = 3.trim([])", "let a = 3.concat(None)"] {
+        let got = open_value_diags_of("fn main() \{\n    {body}\n    io.println(\"\{a\}\")\n\}\n")
+        if got.len() != 1 { for g in got { io.eprintln("{body}: {g}") } }
+        assert_eq(got.len(), 1)
+        assert(got.get(0).unwrap().contains("E0505 unresolved method"))
+    }
+}
+
+test "the note on an open value names what would fix it" {
+    let _ = open_value_diags_of(#"fn main() {
+    let _ = []
+}
+"#)
+    assert_eq(diag_entries.len(), 1)
+    assert_eq(diag_entries.get(0).unwrap().notes, ["no annotation, parameter type or return type gives this value its type"])
+}
+
+test "an empty list that a later push fills is not E0301" {
+    assert_open_value_diags(#"fn main() {
+    let mut xs = []
+    xs.push(1)
+    let mut m = Map()
+    m.insert("k", 1)
+    io.println("{xs.len()} {m.len()}")
+}
+"#, [])
+}
+
+test "an empty list that an annotation, a parameter or a return type types is not E0301" {
+    assert_open_value_diags(#"fn empty_ints() -> List[Int] { [] }
+
+fn count(xs: List[Int]) -> Int { xs.len() }
+
+fn main() {
+    let typed: List[Int] = []
+    io.println("{typed == []} {[] == typed} {empty_ints().len()} {count([])}")
+}
+"#, [])
+}
+
+test "an empty list argument the receiver types is not E0301" {
+    assert_open_value_diags(#"fn main() {
+    let nested: List[List[Int]] = [[1]]
+    io.println("{nested.contains([])}")
+}
+"#, [])
+}
+
+test "an empty list in a tuple that a later use or an annotation types is not E0301" {
+    assert_open_value_diags(#"fn main() {
+    let (mut a, b) = ([], 1)
+    a.push(2)
+    let t = ([], 1)
+    let x: List[Int] = t.0
+    let (c, d): (List[Str], Int) = ([], 3)
+    let e: (List[Int], Int) = ([], 4)
+    io.println("{a.len()} {b} {x.len()} {c.len()} {d} {e.1}")
+}
+"#, [])
+}
+
+test "an empty List.new or List.with_capacity a later push fills is not E0301" {
+    assert_open_value_diags(#"fn main() {
+    let mut l = List.new()
+    l.push(1)
+    let mut c = List.with_capacity(4)
+    c.push("a")
+    io.println("{l.len()} {c.len()}")
+}
+"#, [])
+}
+
+test "a struct literal whose type parameter another argument of a generic call fills is not E0301" {
+    assert_open_value_diags(#"type W[T] { n: Int }
+
+fn f[T](_w: W[T], x: T) -> T { x }
+
+fn usew[T](w: W[T]) -> Int { w.n }
+
+fn main() {
+    let w: W[Int] = W { n: 2 }
+    io.println("{f(W { n: 1 }, 5)} {usew(w)}")
+}
+"#, [])
+}
+
+test "a Map construction with its type arguments written is not E0301" {
+    assert_open_value_diags(#"fn main() {
+    io.println("{Map[Str, Int]().len()} {Map.new[Str, Int]().len()}")
+}
+"#, [])
+}
+
+test "a struct literal an annotation or a return type types is not E0301" {
+    assert_open_value_diags(#"type W[T] { n: Int }
+type B[X] { xs: List[X] }
+
+fn wint() -> W[Int] { W { n: 4 } }
+
+fn main() {
+    let w: W[Str] = W { n: 2 }
+    let mut b = B { xs: [] }
+    let c: B[Int] = b
+    io.println("{w.n} {wint().n} {c.xs.len()}")
+}
+"#, [])
+}
+
+test "a hole a later push fills is not E0301 when its Display bound is inline, in a where clause or through a supertrait" {
+    assert_open_value_diags(#"trait Tag { fn tag(self) -> Int }
+impl Tag for Int { fn tag(self) -> Int { self * 2 } }
+trait Tag2: Tag { fn two(self) -> Int }
+impl Tag2 for Int { fn two(self) -> Int { self } }
+type Cx[T] { v: List[T] }
+impl[T: Tag] Display for Cx[T] { fn fmt(self, sb: StringBuilder) { sb.write("cx{self.v.get(0).unwrap().tag()}") } }
+type Cw[T] { v: List[T] }
+impl[T] Display for Cw[T] where T: Tag { fn fmt(self, sb: StringBuilder) { sb.write("cw{self.v.get(0).unwrap().tag()}") } }
+type Cs[T] { v: List[T] }
+impl[T: Tag2] Display for Cs[T] { fn fmt(self, sb: StringBuilder) { sb.write("cs{self.v.get(0).unwrap().two()}") } }
+
+fn main() {
+    let mut xs = []
+    let mut ys = []
+    let mut zs = []
+    let mut out = ""
+    for i in 0..2 {
+        if i > 0 {
+            out = "{Cx { v: xs }} {Cw { v: ys }} {Cs { v: zs }}"
+        }
+        xs.push(1)
+        ys.push(2)
+        zs.push(3)
+    }
+    io.println(out)
+}
+"#, [])
+}
+
+// A variant construction that leaves a type parameter open is under-determined wherever its
+// value goes, not only at a `let` (sections/03_types.md §3.4 *Under-Determined Types*: "The
+// judgment is a property of the type, not of the syntactic position"). When no binding holds
+// the value, as for a method receiver, a call argument, a statement, or `let _`, the error is
+// E0301 at the open constructor, and the help is an annotated binding for the value.
+//
+// Each row checks the exact set of errors a program gets, so an extra error, a missing one or
+// an internal error fails it as surely as a wrong message.
+
+// Every error, warning and internal error the program gets: span, code, message and help.
+fn open_variant_diags_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_open_variant_no_binding_src.bl"
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            out.push("{d.line}:{d.col}-{d.end_col}: {d.code} {d.message} | help: {d.help}")
+        }
+        out
+    }
+}
+
+
+
+fn assert_open_variant_diags(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    let got = open_variant_diags_of(src)
+    let mut ok = got.len() == want.len()
+    for w in want {
+        if !got.contains(w) { ok = false }
+    }
+    if !ok {
+        io.eprintln("FAIL: want:")
+        for w in want { io.eprintln("    {w}") }
+        io.eprintln("  got:")
+        for g in got { io.eprintln("    {g}") }
+    }
+    assert(ok)
+}
+
+
+test "an Ok whose error type nothing fixes is E0301 at the Ok when it is a method receiver" {
+    let src = #"fn main() {
+    let x = Ok(2).unwrap()  // RECV
+    io.println("{x}")
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "RECV", "Ok(2)", ": Result[T, E]")])
+}
+
+test "an open Ok as the receiver of a call argument is E0301 at the Ok" {
+    let src = #"fn add(a: Int, b: Int) -> Int { a + b }
+
+fn main() {
+    io.println("{add(1, Ok(2).unwrap())}")  // ARG
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "ARG", "Ok(2)", ": Result[T, E]")])
+}
+
+test "a unit Ok whose error type nothing fixes is E0301 at the Ok" {
+    let src = #"fn main() {
+    let b = Ok(()).is_ok()  // UNIT
+    io.println("{b}")
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "UNIT", "Ok(())", ": Result[T, E]")])
+}
+
+test "a variant statement that leaves a type parameter open is E0301 at the variant" {
+    let src = #"type Pick[T, U] {
+    A(T)
+    B(U)
+}
+
+fn main() {
+    Pick.A(1)  // STMT
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "STMT", "Pick.A(1)", ": Pick[...]")])
+}
+
+test "a variant bound to the wildcard that leaves a type parameter open is E0301 at the variant" {
+    let src = #"type Pick[T, U] {
+    A(T)
+    B(U)
+}
+
+fn main() {
+    let _ = Pick.A(2)  // WILD
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "WILD", "Pick.A(2)", ": Pick[...]")])
+}
+
+test "a nullary variant statement of a generic enum is E0301 at the variant" {
+    let src = #"type Tree[T] {
+    Empty
+    Leaf(T)
+}
+
+fn main() {
+    Tree.Empty  // NULLARY
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "NULLARY", "Tree.Empty", ": Tree[...]")])
+}
+
+test "a None statement is E0301 at the None" {
+    let src = #"fn main() {
+    None  // NONE
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "NONE", "None", ": T?")])
+}
+
+test "an open variant a binding holds is reported once, at the binding" {
+    let src = #"fn main() {
+    let _r = Ok(3)  // LET
+}
+"#
+    let line = line_of(src, "LET")
+    let got = open_variant_diags_of(src)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("{line}:5-"))
+    assert(got.get(0).unwrap().contains("E0301 cannot infer a type for `_r`"))
+}
+
+test "the error type of an Ok under a question mark comes from the enclosing return type" {
+    let src = #"fn get(x: Int) -> Result[Int, Str] {
+    let y = Ok(x)?
+    Ok(y + 1)
+}
+
+fn main() {
+    io.println("{get(4).unwrap()}")
+}
+"#
+    assert_open_variant_diags(src, [])
+}
+
+test "a fixed Ok receiver is not E0301" {
+    let src = #"fn main() {
+    let r: Result[Int, Str] = Ok(2)
+    let x = r.unwrap()
+    io.println("{x}")
+}
+"#
+    assert_open_variant_diags(src, [])
+}
+
+// The names of the errors a program gets, in report order.
+fn error_names_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_open_variant_no_binding_src.bl"
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" { out.push(d.name) }
+        }
+        out
+    }
+}
+
+fn assert_errors(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    let got = error_names_of(src)
+    if got != want {
+        let w = want.join(", ")
+        let g = got.join(", ")
+        io.eprintln("FAIL: want [{w}], got [{g}] for:\n{src}")
+    }
+    assert_eq(got, want)
+}
+
+test "an error already reported at a construction is not followed by E0301 for it" {
+    assert_errors(#"fn f() -> Int {
+    let y = Ok(1)?
+    y
+}
+
+fn main() { io.println("{f()}") }
+"#, ["QuestionMarkResultInNonResult"])
+    assert_errors(#"fn main() {
+    let r: Result[Int, Str] = Ok(1).nope()
+}
+"#, ["UnresolvedMethod"])
+    assert_errors(#"fn main() {
+    let mut xs: List[Int?] = []
+    xs.pussh(None)
+}
+"#, ["UnresolvedMethod"])
+    assert_errors(#"fn main() {
+    undefined_fn(Ok(1))
+}
+"#, ["UndefinedFunction"])
+    assert_errors(#"fn main() {
+    io.println("{Ok(1)}")
+}
+"#, ["MissingDisplayImpl"])
+    assert_errors(#"fn main() {
+    let o: Int? = Some(1)
+    let v = o ?? None
+    io.println("{v}")
+}
+"#, ["TypeError"])
+}
+
+test "a question mark under a return type that does not resolve adds no E0301" {
+    assert_errors(#"fn f() -> Bogus {
+    let y = Ok(1)?
+    y
+}
+
+fn main() { f() }
+"#, ["UnknownType", "QuestionMarkResultInNonResult"])
+}
+
+test "an open if a binding holds is reported once, at the binding" {
+    let src = #"type Pick[T, U] {
+    L(T)
+    R(U)
+}
+
+fn main() {
+    let c = true
+    let _x = if c { Pick.L(1) } else { Pick.L(2) }  // IF
+}
+"#
+    let line = line_of(src, "IF")
+    let got = open_variant_diags_of(src)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("{line}:5-"))
+    assert(got.get(0).unwrap().contains("E0301 cannot infer a type for `_x`"))
+}
+
+test "an open variant in a field default is E0301 at the variant" {
+    let src = #"type Cfg {
+    n: Bool = Ok(1) == Ok(2)  // FIELD
+}
+
+fn main() {
+    let c = Cfg {}
+    io.println("{c.n}")
+}
+"#
+    assert_open_variant_diags(src, [open_at(src, "FIELD", "Ok(2)", ": Result[T, E]")])
+}
+
+test "the note on an open variant names what would fix it" {
+    let src = #"type Pick[T, U] {
+    A(T)
+    B(U)
+}
+
+fn main() {
+    Pick.A(1)
+}
+"#
+    let _ = open_variant_diags_of(src)
+    assert_eq(diag_entries.len(), 1)
+    assert_eq(diag_entries.get(0).unwrap().notes, ["no annotation, parameter type or return type gives this value its type"])
+}
+
+test "an open variant a spawned closure returns is fixed by the await" {
+    assert_errors(#"fn main() ! Async {
+    async.scope {
+        let h = async.spawn(fn() { None })
+        let x: Int? = h.await
+        io.println("{x.is_none()}")
+    }
+}
+"#, [])
+    assert_errors(#"fn main() ! Async {
+    async.scope {
+        let _h = async.spawn(fn() { None })
+    }
+}
+"#, ["CannotInferType"])
+}
+
+// A lowercase member `K.zed` that the type `K` does not declare is E0505, as a read and as a
+// call, with the head "no member `zed` on type `K`" and the span on the member
+// (sections/03_types.md §3.4 *An unknown member of a type path*). A module path `m.nope` has
+// the same head shape and span (§10.5 *Import Errors*). The help names the one nearest
+// function, constant or variant; the fix is machine-applicable only when the rewritten site
+// type-checks, the payload forms agree and one candidate is nearest. A struct field is never a
+// candidate and gets a note. An uppercase member stays E0547, and its candidates include the
+// type-scoped constants. The binding of a failed site has the poison type, so later uses of it
+// report nothing more.
+
+// Each error as "name line:col-end: message | help | label | fix | notes", in report order.
+// The fix reads "action `text` at col-end", or "-" when there is none.
+fn member_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_unknown_member_of_a_type_path_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "{d.fix_action} `{d.fix_text}` at {d.fix_col}-{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {d.label} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The head, help and fix of the one error a source gets, or every error when it gets another
+// count, so a failed assert shows them.
+fn only_member_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = member_errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+let LEVEL = "type Level \{ Low, High }\nfn Level_parse(s: Str) -> Level \{\n    if s == \"hi\" \{ Level.High } else \{ Level.Low }\n}\n"
+
+test "a lowercase read of a variant name gets the variant as a machine-applicable fix" {
+    let src = "{LEVEL}fn main() \{\n    let _a = Level.high\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-24: no member `high` on type `Level` | did you mean the variant `Level.High`? | `Level` has no member `high` | rename to `High` at 20-24 | ")
+}
+
+test "a variant candidate whose type the site does not want gets the help and no fix" {
+    let src = "{LEVEL}fn main() \{\n    let _f: fn() -> Level = Level.high\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:35-39: no member `high` on type `Level` | did you mean the variant `Level.High`? | `Level` has no member `high` | - | ")
+}
+
+test "a call of a unit variant name gets the help and no fix" {
+    let src = "{LEVEL}fn main() \{\n    let _b = Level.high(1)\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-24: no member `high` on type `Level` | did you mean the variant `Level.High`? | `Level` has no member `high` | - | ")
+}
+
+test "a misspelt type-scoped function whose call type-checks gets the function as a fix" {
+    let src = "{LEVEL}fn main() \{\n    let _b = Level.parsr(\"hi\")\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-25: no member `parsr` on type `Level` | did you mean the function `Level.parse`? | `Level` has no member `parsr` | rename to `parse` at 20-25 | ")
+}
+
+test "a misspelt type-scoped function whose arguments do not fit gets the help and no fix" {
+    let src = "{LEVEL}fn main() \{\n    let _b = Level.parsr(1)\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-25: no member `parsr` on type `Level` | did you mean the function `Level.parse`? | `Level` has no member `parsr` | - | ")
+}
+
+test "a field named through the struct type is no candidate and gets a note" {
+    let src = "type Point \{ x: Int, y: Int }\nfn main() \{\n    let _v = Point.x\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 3:20-21: no member `x` on type `Point` |  | `Point` has no member `x` | - | `x` is a field of `Point`; read it on a value, such as `p.x`")
+}
+
+test "two equally near variants give no suggestion and the help lists the members" {
+    let src = "type Dir \{ Left, Lift }\nfn main() \{\n    let _a = Dir.lxft\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 3:18-22: no member `lxft` on type `Dir` | `Dir` declares: variants Left, Lift | `Dir` has no member `lxft` | - | ")
+}
+
+test "the help lists the functions and the variants of a type with no near member" {
+    let src = "{LEVEL}fn main() \{\n    let _a = Level.zzzzzz\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-26: no member `zzzzzz` on type `Level` | `Level` declares: functions parse; variants Low, High | `Level` has no member `zzzzzz` | - | ")
+}
+
+test "an uppercase member near a type-scoped constant is E0547 with the constant in the help" {
+    let src = "fn main() \{\n    let _m = Float.MAXX\n}\n"
+    let got = only_member_error(src)
+    assert(got.starts_with("NoSuchVariant 2:20-24: "), got)
+    assert(got.contains(" | did you mean the constant `Float.MAX`? | "), got)
+}
+
+test "an unknown member of a type alias names the alias" {
+    let src = "{LEVEL}type LevelAlias = Level\nfn main() \{\n    let _a = LevelAlias.high\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 7:25-29: no member `high` on type `LevelAlias` | did you mean the variant `LevelAlias.High`? | `LevelAlias` has no member `high` | rename to `High` at 25-29 | ")
+}
+
+test "an unknown static call on a built-in type is E0505 on the member" {
+    let src = "fn main() \{\n    let _a = Bytes.nope(1)\n}\n"
+    let got = only_member_error(src)
+    assert(got.starts_with("UnresolvedMethod 2:20-24: no member `nope` on type `Bytes` | "), got)
+}
+
+// The member `nope` of a body on the 4-space-indented line `line`: "line:start-end".
+fn nope_span(line: Int, body: Str) -> Str {
+    let col = body.index_of(".nope").unwrap() + 6
+    "{line}:{col}-{col + 4}"
+}
+
+test "an unknown static call on a built-in type is E0505 on the member, bound to the wildcard or as a statement" {
+    for ty in ["List", "Map", "Set", "Str", "Int", "Option"] {
+        for body in ["let _ = {ty}.nope()", "{ty}.nope()"] {
+            let got = only_member_error("fn main() \{\n    {body}\n}\n")
+            assert(got.starts_with("UnresolvedMethod {nope_span(2, body)}: no member `nope` on type `{ty}` | "), "{body}: {got}")
+        }
+    }
+}
+
+test "an unknown static call on a user struct or enum is E0505 on the member, bound to the wildcard or as a statement" {
+    for ty in ["P", "E"] {
+        for body in ["let _ = {ty}.nope()", "{ty}.nope()"] {
+            let got = only_member_error("type P \{ x: Int }\ntype E \{ A, B }\nfn main() \{\n    {body}\n}\n")
+            assert(got.starts_with("UnresolvedMethod {nope_span(4, body)}: no member `nope` on type `{ty}` | "), "{body}: {got}")
+        }
+    }
+}
+
+test "the binding of an unknown member is poison and its later uses report nothing" {
+    let src = "type K \{ A(Int), B }\nfn main() \{\n    let k = K.zed\n    let _n: Int = k\n    let _m = k.anything()\n    let c = K.zed(1)\n    let _s: Str = c\n}\n"
+    let got = member_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("UnresolvedMethod 3:15-18: no member `zed` on type `K` | "), got.join(" || "))
+    assert(got.get(1).unwrap().starts_with("UnresolvedMethod 6:15-18: no member `zed` on type `K` | "), got.join(" || "))
+}
+
+test "an unknown call and an unknown uppercase member in one function get a report each" {
+    let src = "type Point \{ x: Int, y: Int }\nfn Point_make(n: Int) -> Point \{\n    Point \{ x: n, y: n }\n}\nfn main() \{\n    let _a = Point.mak(1)\n    let _b = Point.NOPE\n}\n"
+    let got = member_errors_of(src)
+    assert_eq(got.len(), 2)
+    // The uppercase member is reported as the function is walked, and the call after it.
+    assert(got.get(0).unwrap().starts_with("NoSuchVariant 7:20-24: "), got.join(" || "))
+    assert(got.get(1).unwrap().starts_with("UnresolvedMethod 6:20-23: no member `mak` on type `Point` | did you mean the function `Point.make`? | "), got.join(" || "))
+}
+
+test "a declared member, a variant and a binder that shadows a type read with no report" {
+    let src = "{LEVEL}type W \{ a: Int }\nfn W_make() -> W \{\n    W \{ a: 1 }\n}\nfn main() \{\n    let _a = Level.High\n    let _b = Level.parse(\"hi\")\n    let _m = W.make\n    let W = W \{ a: 2 }\n    let _x = W.a\n}\n"
+    assert_eq(member_errors_of(src), [])
+}
+
+// These members exist, so check reports nothing, the same as before the unknown-member report.
+// Each read is a function value (sections/03_types.md §3.4), so the build ends with no
+// internal error and the program runs.
+test "a type-scoped function or a library static read as a value has no report from check, and builds" {
+    let src = "import std.time.\{Duration}\ntype W \{ a: Int }\nfn W_make() -> W \{\n    W \{ a: 1 }\n}\nfn main() \{\n    let _m = W.make\n    let _d = Duration.ms\n    io.println(\"built\")\n}\n"
+    assert_eq(member_errors_of(src), [])
+    let dir = "{UNKNOWN_MEMBER_DIR}_value"
+    let _mk = sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/main.bl", src).unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let run = sh("B=$(pwd)/build/blink; cd {dir} && {env_of} $B run main.bl < /dev/null")
+    let _rm = sh("rm -rf {dir}")
+    let ran = run.out.concat(run.err_out)
+    assert_eq(run.end, ChildEnd.Exited(0))
+    assert(ran.contains("built"), ran)
+    assert(!ran.contains("internal compiler error") && !ran.contains("NoTypeForNode"), ran)
+}
+
+// The built-in method `abs` takes a receiver, so `Int.abs` names no member of the type path:
+// its read is E0567, not E0505.
+test "a receiver method read through a built-in type path is E0567 on the member" {
+    let src = "fn main() \{\n    let _a = Int.abs\n}\n"
+    assert_eq(only_member_error(src), "MethodThroughTypeName 2:18-21: `abs` is a method of `Int`, not a function of the type | use a closure: `fn(x: Int) \{ x.abs() }` | `abs` takes its receiver before the dot | - | ")
+}
+
+// A trait method that takes `self` is not a member of the type path: its read is E0567, not
+// E0505, and it is no candidate for a misspelt call.
+test "a receiver trait method read through its type is E0567 and is no candidate" {
+    let src = "trait Shape \{\n    fn area(self) -> Int\n}\ntype K \{ x: Int }\nimpl Shape for K \{\n    fn area(self) -> Int \{ self.x }\n}\nfn main() \{\n    let _a = K.area\n    let _b = K.arae(K \{ x: 1 })\n}\n"
+    let got = member_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert_eq(got.get(0).unwrap(), "MethodThroughTypeName 9:16-20: `area` is a method of `K`, not a function of the type | use a closure: `fn(k: K) \{ k.area() }`\nor name the trait: `Shape.area` | `area` takes its receiver before the dot | - | ")
+    assert_eq(got.get(1).unwrap(), "UnresolvedMethod 10:16-20: no member `arae` on type `K` |  | `K` has no member `arae` | - | ")
+}
+
+test "a function and a variant of one name tie, so the help lists the members" {
+    let src = "type Level \{ Low, High }\nfn Level_high() -> Level \{\n    Level.High\n}\nfn main() \{\n    let _a = Level.hihg\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:20-24: no member `hihg` on type `Level` | `Level` declares: functions high; variants Low, High | `Level` has no member `hihg` | - | ")
+}
+
+test "an unknown member of a module path is E0505 on the member, as a read and as a call" {
+    let src = "import std.random\nfn main() ! Rand \{\n    let _f = random.shufle\n    random.shufle([1, 2])\n}\n"
+    let got = member_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("UnresolvedMethod 3:21-27: no member `shufle` on module `random` | did you mean `random.shuffle`? | `random` has no member `shufle` | "), got.join(" || "))
+    assert(got.get(1).unwrap().starts_with("UnresolvedMethod 4:12-18: no member `shufle` on module `random` | did you mean `random.shuffle`? | `random` has no member `shufle` | "), got.join(" || "))
+}
+
+test "a variant candidate where the place sets no type and does not bind the value gets no fix" {
+    let src = "{LEVEL}fn main() \{\n    let x = Level.Low\n    let _c = x == Level.high\n    let _s = \"\{Level.high}\"\n}\n"
+    let got = member_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("UnresolvedMethod 7:25-29: no member `high` on type `Level` | did you mean the variant `Level.High`? | `Level` has no member `high` | - | "), got.join(" || "))
+    assert(got.get(1).unwrap().starts_with("UnresolvedMethod 8:22-26: no member `high` on type `Level` | did you mean the variant `Level.High`? | `Level` has no member `high` | - | "), got.join(" || "))
+}
+
+test "a misspelt call whose result is dropped gets the function as a fix" {
+    let src = "{LEVEL}fn main() \{\n    Level.parsr(\"hi\")\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:11-16: no member `parsr` on type `Level` | did you mean the function `Level.parse`? | `Level` has no member `parsr` | rename to `parse` at 11-16 | ")
+}
+
+test "an unknown call through Self names the members of the impl's type" {
+    let src = "type K \{ x: Int }\nfn K_make() -> K \{\n    K \{ x: 1 }\n}\ntrait Mk \{\n    fn mk() -> Self\n}\nimpl Mk for K \{\n    fn mk() -> K \{\n        Self.mak()\n    }\n}\nfn main() \{\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 10:14-17: no member `mak` on type `K` | `K` declares: functions make, mk | `K` has no member `mak` | - | ")
+}
+
+test "a field read through Self in an impl gets the field note" {
+    let src = "type K \{ x: Int }\ntrait Mk \{\n    fn mk() -> Self\n}\nimpl Mk for K \{\n    fn mk() -> K \{\n        let _v = Self.x\n        K \{ x: 1 }\n    }\n}\nfn main() \{\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 7:23-24: no member `x` on type `K` | `K` declares: functions mk | `K` has no member `x` | - | `x` is a field of `K`; read it on a value, such as `k.x`")
+}
+
+test "a member that a trait declares and the type does not implement gets a note naming the trait" {
+    let src = "trait Shape \{\n    fn area(self) -> Int\n}\ntype K \{ x: Int }\nfn main() \{\n    let _a = K.area(K \{ x: 1 })\n}\n"
+    assert_eq(only_member_error(src), "UnresolvedMethod 6:16-20: no member `area` on type `K` |  | `K` has no member `area` | - | trait `Shape` declares `area`, and `K` does not implement it")
+}
+
+test "a type that shadows a built-in one gets the shadow note and none of the built-in statics" {
+    let src = "type List \{ n: Int }\nfn main() \{\n    let _a = List.nw\n}\n"
+    let got = only_member_error(src)
+    assert(got.starts_with("UnresolvedMethod 3:19-21: no member `nw` on type `List` | "), got)
+    assert(got.contains("import blink.core.\{List as CoreList}"), got)
+    assert(got.contains("`List` here is `type List`"), got)
+    assert(!got.contains("Map.new") && !got.contains("`List.new`"), got)
+}
+
+test "the built-in statics of a built-in type read with no report" {
+    let src = "fn main() \{\n    let _a = StringBuilder.with_capacity\n    let _b = Char.from_code_point\n    let _c = Float.from_bits\n    let _d = Bytes.zeroed\n}\n"
+    assert_eq(member_errors_of(src), [])
+}
+
+test "a built-in static read as a value and then called checks clean" {
+    let mut src = "fn main() \{\n    let a = StringBuilder.with_capacity\n    let mut sb = a(4)\n    sb.write(\"hi\")\n"
+    src = src.concat("    let b = Char.from_code_point\n    let c = Float.from_bits\n    let d = Bytes.zeroed\n")
+    src = src.concat("    io.println(\"\{sb.to_str()} \{b(65).unwrap()} \{c(0)} \{d(3).len()}\")\n}\n")
+    assert_eq(member_errors_of(src), [])
+}
+
+let UNKNOWN_MEMBER_DIR = "{compile_test_helpers.scratch_root()}/unknown_member_check_build"
+
+
+test "check and build stop at the same report for an unknown member read, with no internal error" {
+    let _mk = sh("rm -rf {UNKNOWN_MEMBER_DIR} && mkdir -p {UNKNOWN_MEMBER_DIR}")
+    fs.write("{UNKNOWN_MEMBER_DIR}/main.bl", "type K \{ A(Int), B }\nfn main() \{\n    let k = K.zed\n    io.println(\"built\")\n}\n").unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let check = sh("B=$(pwd)/build/blink; cd {UNKNOWN_MEMBER_DIR} && {env_of} $B check main.bl < /dev/null")
+    let build = sh("B=$(pwd)/build/blink; cd {UNKNOWN_MEMBER_DIR} && {env_of} $B build main.bl < /dev/null")
+    let _rm = sh("rm -rf {UNKNOWN_MEMBER_DIR}")
+    let head = "error[UnresolvedMethod]: no member `zed` on type `K`"
+    assert_eq(check.end, ChildEnd.Exited(1))
+    assert(check.out.concat(check.err_out).contains(head), check.out.concat(check.err_out))
+    assert_eq(build.end, ChildEnd.Exited(1))
+    let built = build.out.concat(build.err_out)
+    assert(built.contains(head), built)
+    assert(!built.contains("internal compiler error") && !built.contains("NoTypeForNode"), built)
+}
+
+test "check and build stop at the same report for an unknown static call on a built-in type, with no internal error" {
+    let _mk = sh("rm -rf {UNKNOWN_MEMBER_DIR}_builtin && mkdir -p {UNKNOWN_MEMBER_DIR}_builtin")
+    fs.write("{UNKNOWN_MEMBER_DIR}_builtin/main.bl", "fn main() \{\n    let _ = List.nope()\n    io.println(\"built\")\n}\n").unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let check = sh("B=$(pwd)/build/blink; cd {UNKNOWN_MEMBER_DIR}_builtin && {env_of} $B check main.bl < /dev/null")
+    let build = sh("B=$(pwd)/build/blink; cd {UNKNOWN_MEMBER_DIR}_builtin && {env_of} $B build main.bl < /dev/null")
+    let _rm = sh("rm -rf {UNKNOWN_MEMBER_DIR}_builtin")
+    let head = "error[UnresolvedMethod]: no member `nope` on type `List`"
+    let checked = check.out.concat(check.err_out)
+    assert_eq(check.end, ChildEnd.Exited(1))
+    assert(checked.contains(head) && !checked.contains("UnknownMethod"), checked)
+    assert_eq(build.end, ChildEnd.Exited(1))
+    let built = build.out.concat(build.err_out)
+    assert(built.contains(head), built)
+    assert(!built.contains("internal compiler error") && !built.contains("NoTypeForNode"), built)
+}
+
+// Blink has no index operator (sections/03_types.md §3.4 *Postfix Brackets That Are Not a Type
+// Application*, §2.22 *Assignment places*). A postfix `[...]` whose item is a value is
+// `error[NoIndexOperator]` (E0313), whether the brackets are read, written to, or called. The
+// first help is picked from the receiver's type. A read gets help only, since `.get()` answers
+// an Option and would change the type in place; a tuple read gets its field as a fix. A store
+// gets `.set` or `.insert` as a fix, and `op=` gets one only when the receiver is a plain
+// binding and the index can be written twice. A name in the brackets that resolves nowhere gets its name-resolution error alone, and
+// the initializer of a rejected read draws no further error.
+
+fn all_diag_lines() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        out.push("{d.severity} {d.name} {d.code} {d.line}:{d.col}: {d.message} | help: {d.help} | notes: {d.notes.join(\"; \")} | fix: {d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}")
+    }
+    out
+}
+
+fn show(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for e in all_diag_lines() { io.println("  {e}") }
+}
+
+fn error_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { n += 1 }
+    }
+    n
+}
+
+fn code_count(code: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.code == code { n += 1 }
+    }
+    n
+}
+
+fn warning_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "warning" && d.name == name { n += 1 }
+    }
+    n
+}
+
+// Exactly one error, and it is E0313 at line:col with `help`, no note, and no fix.
+fn expect_help_only(label: Str, line: Int, col: Int, help: Str) ! IO.Print {
+    let mut ok = error_count() == 1 && code_count("E0313") == 1
+    for d in diag_entries {
+        if d.code == "E0313" {
+            if d.name != "NoIndexOperator" || d.message != "Blink has no index operator" { ok = false }
+            if d.line != line || d.col != col { ok = false }
+            if d.help != help { ok = false }
+            if d.fix_action != "" || d.fix_text != "" { ok = false }
+        }
+    }
+    if !ok { show(label) }
+    assert(ok)
+}
+
+// Exactly one error, and it is E0313 whose help contains `help_part`, whose notes contain
+// `note_part`, and that has no fix.
+fn expect_note(label: Str, help_part: Str, note_part: Str) ! IO.Print {
+    let mut ok = error_count() == 1 && code_count("E0313") == 1
+    for d in diag_entries {
+        if d.code == "E0313" {
+            if !d.help.contains(help_part) { ok = false }
+            if !d.notes.join("\n").contains(note_part) { ok = false }
+            if d.fix_action != "" || d.fix_text != "" { ok = false }
+        }
+    }
+    if !ok { show(label) }
+    assert(ok)
+}
+
+// Exactly one error, and it is E0313 whose help contains `help_part` and whose fix writes
+// `fix` over line:col to line:end_col.
+fn expect_fix(label: Str, help_part: Str, fix: Str, line: Int, col: Int, end_col: Int) ! IO.Print {
+    let mut ok = error_count() == 1 && code_count("E0313") == 1
+    for d in diag_entries {
+        if d.code == "E0313" {
+            if !d.help.contains(help_part) { ok = false }
+            if d.fix_action == "" || d.fix_text != fix { ok = false }
+            if d.fix_line != line || d.fix_col != col || d.fix_end_line != line || d.fix_end_col != end_col { ok = false }
+        }
+    }
+    if !ok { show(label) }
+    assert(ok)
+}
+
+test "a List read through brackets is E0313 with .get help and no fix" {
+    typecheck_source("build/noidx_list_read.bl", #"
+fn main() {
+    let xs = [10, 20, 30]
+    let x = xs[1]
+    let _ = x
+}
+"#)
+    expect_help_only("xs[1]", 4, 13, "`xs.get(1)` returns `Option[Int]`")
+}
+
+test "a Map read with a Str key is E0313 with .get help" {
+    typecheck_source("build/noidx_map_read.bl", #"
+fn main() {
+    let mut ages: Map[Str, Int] = Map()
+    ages.insert("bob", 41)
+    let a = ages["bob"]
+    let _ = a
+}
+"#)
+    expect_help_only("ages[\"bob\"]", 5, 13, "`ages.get(\"bob\")` returns `Option[Int]`")
+}
+
+test "a read whose result is called is E0313 with a note and no fix" {
+    typecheck_source("build/noidx_call_lit.bl", #"
+fn main() {
+    let fns = [fn(x: Int) -> Int { x + 1 }]
+    let v = fns[0](3)
+    let _ = v
+}
+"#)
+    expect_note("fns[0](3)", "", "`fns.get(0)` returns an `Option`")
+}
+
+test "a read by a local whose result is called is E0313 and the local is read" {
+    typecheck_source("build/noidx_call_local.bl", #"
+fn main() {
+    let fns = [fn(x: Int) -> Int { x + 1 }]
+    let i = 0
+    let v = fns[i](3)
+    let _ = v
+}
+"#)
+    expect_note("fns[i](3)", "", "`fns.get(i)` returns an `Option`")
+    assert_eq(warning_named("UnusedVariable"), 0)
+}
+
+test "a read by a computed index whose result is called is E0313" {
+    typecheck_source("build/noidx_call_expr.bl", #"
+fn main() {
+    let fns = [fn(x: Int) -> Int { x + 1 }]
+    let i = 0
+    let v = fns[i + 0](3)
+    let _ = v
+}
+"#)
+    expect_note("fns[i + 0](3)", "", "`fns.get(i + 0)` returns an `Option`")
+}
+
+test "an uppercase const in the brackets is a value" {
+    typecheck_source("build/noidx_const.bl", #"
+const MAX = 2
+
+fn main() {
+    let xs = [10, 20, 30]
+    let c = xs[MAX]
+    let _ = c
+}
+"#)
+    expect_help_only("xs[MAX]", 6, 13, "`xs.get(MAX)` returns `Option[Int]`")
+}
+
+test "a tuple read is E0313 with the field as its fix" {
+    typecheck_source("build/noidx_tuple.bl", #"
+fn main() {
+    let pair = (1, "a")
+    let t = pair[0]
+    let _ = t
+}
+"#)
+    expect_fix("pair[0]", "a tuple field is `pair.0`", "pair.0", 4, 13, 20)
+}
+
+test "a name in the brackets that resolves nowhere gets only its own error" {
+    typecheck_source("build/noidx_unresolved.bl", #"
+fn main() {
+    let xs = [10, 20, 30]
+    let a = xs[nope]
+    let _ = a
+}
+"#)
+    let ok = code_count("E0313") == 0 && error_count() == 1
+    if !ok { show("xs[nope]") }
+    assert(ok)
+}
+
+test "a store into a List is E0313 with a .set fix" {
+    typecheck_source("build/noidx_list_store.bl", #"
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs[0] = 5
+    let _ = xs.len()
+}
+"#)
+    expect_fix("xs[0] = 5", "`xs.set(0, 5)`", "xs.set(0, 5)", 4, 5, 14)
+}
+
+test "a store into a List that is not mut is E0313 alone" {
+    typecheck_source("build/noidx_list_store_imm.bl", #"
+fn main() {
+    let xs = [10, 20, 30]
+    xs[0] = 5
+    let _ = xs.len()
+}
+"#)
+    expect_fix("xs[0] = 5 on a let", "`xs.set(0, 5)`", "xs.set(0, 5)", 4, 5, 14)
+}
+
+test "a store into a Map is E0313 with an .insert fix" {
+    typecheck_source("build/noidx_map_store.bl", #"
+fn main() {
+    let mut ages: Map[Str, Int] = Map()
+    ages["bob"] = 41
+    let _ = ages.len()
+}
+"#)
+    expect_fix("ages[\"bob\"] = 41", "`ages.insert(\"bob\", 41)`", "ages.insert(\"bob\", 41)", 4, 5, 21)
+}
+
+test "a compound store with a local index has a fix that panics out of bounds" {
+    typecheck_source("build/noidx_compound_local.bl", #"
+fn main() {
+    let mut xs = [10, 20, 30]
+    let i = 1
+    xs[i] += 1
+    let _ = xs.len()
+}
+"#)
+    expect_fix("xs[i] += 1", "panics when `i` is out of bounds", "xs.set(i, xs.get(i).unwrap() + 1)", 5, 5, 15)
+}
+
+test "a compound store with a literal index has a fix" {
+    typecheck_source("build/noidx_compound_lit.bl", #"
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs[2] *= 3
+    let _ = xs.len()
+}
+"#)
+    expect_fix("xs[2] *= 3", "`xs.set(2, xs.get(2).unwrap() * 3)`", "xs.set(2, xs.get(2).unwrap() * 3)", 4, 5, 15)
+}
+
+test "a compound store with a call for its index has a note and no fix" {
+    typecheck_source("build/noidx_compound_call.bl", #"
+fn pick() -> Int { 1 }
+
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs[pick()] += 1
+    let _ = xs.len()
+}
+"#)
+    expect_note("xs[pick()] += 1", ".set(","bind the index with `let`")
+}
+
+test "a compound store through a field path has a note and no fix" {
+    typecheck_source("build/noidx_compound_field.bl", #"
+type Bag { items: List[Int] }
+
+fn main() {
+    let mut bag = Bag { items: [10, 20, 30] }
+    bag.items[0] += 1
+    let _ = bag.items.len()
+}
+"#)
+    expect_note("bag.items[0] += 1", ".set(", "bind the index with `let`")
+}
+
+test "a store whose receiver type is not known names both verbs and has no fix" {
+    typecheck_source("build/noidx_unknown_store.bl", #"
+fn main() {
+    let mut xs = nothing_declares_this()
+    xs[0] = 5
+}
+"#)
+    let mut ok = code_count("E0313") == 1
+    for d in diag_entries {
+        if d.code == "E0313" {
+            if !d.help.contains(".set(0, 5)") || !d.help.contains(".insert(0, 5)") { ok = false }
+            if !d.help.contains("List") || !d.help.contains("Map") { ok = false }
+            if d.fix_action != "" || d.fix_text != "" { ok = false }
+        }
+    }
+    if !ok { show("unknown receiver store") }
+    assert(ok)
+}
+
+test "a rejected read draws no inference error from its binding" {
+    typecheck_source("build/noidx_no_follow_on.bl", #"
+fn main() {
+    let xs: List[List[Int]] = []
+    let row = xs[0]
+    let n = row.len()
+    let _ = n
+}
+"#)
+    let ok = error_count() == 1 && code_count("E0313") == 1 && code_count("E0300") == 0 && code_count("E0301") == 0
+    if !ok { show("no follow-on") }
+    assert(ok)
+}
+
+test "the explanation names the code and the method repairs" {
+    let text = diag_explain(NO_INDEX_OPERATOR)
+    assert(text.contains("E0313 -- NoIndexOperator"))
+    assert(text.contains(".get("))
+    assert(text.contains(".set("))
+    assert(text.contains(".insert("))
+}
+
+// NoSuchVariant (E0547, sections/03_types.md §3.5 Pattern Forms and §3.4 Variant
+// Construction). A variant pattern, or a qualified variant construction, must name a variant
+// its enum declares. The span is the variant name; the help is the nearest-name suggestion
+// over the enum's variants, or else the list of them; the rename is a machine fix only when
+// the payload forms agree. A qualified pattern of another enum, or a struct pattern of another
+// struct, is TypeError (E0300). Binders under a bad pattern have the poison type, so nothing
+// cascades from them, and an unguarded bad arm turns off NonExhaustiveMatch (E0004).
+//
+// Each row checks the exact set of errors a program gets, so an extra or a missing error
+// fails it as surely as a wrong message.
+
+// Every error and internal error the program gets: span, code, message, help, notes, fix.
+fn variant_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    variant_diags_of(src, false)
+}
+
+// As errors_of, with warnings too when `all`, so a row can prove that nothing cascades.
+fn variant_diags_of(src: Str, all: Bool) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_no_such_variant_src.bl"
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if all || d.severity == "error" || d.severity == "ice" {
+                let fix = if d.fix_action == "" { "" } else { "{d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_col}" }
+                out.push("{d.line}:{d.col}-{d.end_col}: {d.code} {d.message} | help: {d.help} | notes: {d.notes.join("; ")} | fix: {fix}")
+            }
+        }
+        out
+    }
+}
+
+
+// "line:col-end_col" of the first `word` on the line marked `marker`.
+fn span_to_word_end(src: Str, marker: Str, word: Str) -> Str ! IO.Eprint {
+    let line = line_of(src, marker)
+    let col = src.split("\n").get(line - 1).unwrap().index_of(word).unwrap() + 1
+    "{line}:{col}-{col + word.byte_len()}"
+}
+
+fn assert_same_errors(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    assert_same(variant_errors_of(src), want)
+}
+
+// The exact set of diagnostics of every severity.
+fn assert_same_diags(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    assert_same(variant_diags_of(src, true), want)
+}
+
+// The codes of every diagnostic, in any order, when the exact text of some is not the point.
+fn assert_codes(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    let got = variant_diags_of(src, true)
+    let mut codes: List[Str] = []
+    for g in got { codes.push(g.split(" ").get(1).unwrap()) }
+    codes = codes.sort()
+    let sorted = want.sort()
+    if codes != sorted { for g in got { io.eprintln("got: {g}") } }
+    assert_eq(codes, sorted)
+}
+
+fn assert_same(got: List[Str], want: List[Str]) ! IO.Eprint {
+    let mut ok = got.len() == want.len()
+    for w in want {
+        if !got.contains(w) { ok = false }
+    }
+    if !ok {
+        io.eprintln("FAIL: want:")
+        for w in want { io.eprintln("    {w}") }
+        io.eprintln("  got:")
+        for g in got { io.eprintln("    {g}") }
+    }
+    assert(ok)
+}
+
+fn nsv(at: Str, message: Str, help: Str, notes: Str, fix: Str) -> Str {
+    "{at}: E0547 {message} | help: {help} | notes: {notes} | fix: {fix}"
+}
+
+// EnumPatternNeedsEnumScrutinee (E0308): the type at the position is not an enum.
+fn not_enum(at: Str, message: Str) -> Str {
+    "{at}: E0308 {message} | help:  | notes:  | fix: "
+}
+
+fn rename(src: Str, marker: Str, word: Str, to: Str) -> Str ! IO.Eprint {
+    let line = line_of(src, marker)
+    let col = src.split("\n").get(line - 1).unwrap().index_of(word).unwrap() + 1
+    "rename to `{to}` at {line}:{col}-{col + word.byte_len()}"
+}
+
+test "a misspelled Some in a match on Option[Int] is one E0547 with a machine rename" {
+    // Before E0547 this gave two internal errors and no user error.
+    let src = #"fn get(x: Option[Int]) -> Int {
+    match x {
+        Somee(v) => v  // BAD
+        None => 0
+    }
+}
+
+fn main() { let _ = get(None) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "BAD", "Somee"), "`Option` has no variant `Somee`", "did you mean `Some`?", "", rename(src, "BAD", "Somee", "Some"))])
+}
+
+test "the spec example: a bare and a qualified misspelling each get E0547" {
+    let src = #"type Shape { Circle(Float), Square(Float), Dot }
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circel(r) => 3.14159 * r * r  // CIRCEL
+        Shape.Square(w) => w * w
+        Shape.Dott => 0.0  // DOTT
+    }
+}
+
+fn main() { let _ = area(Shape.Dot) }
+"#
+    assert_same_errors(src, [
+        nsv(span_to_word_end(src, "CIRCEL", "Circel"), "`Shape` has no variant `Circel`", "did you mean `Circle`?", "", rename(src, "CIRCEL", "Circel", "Circle")),
+        nsv(span_to_word_end(src, "DOTT", "Dott"), "`Shape` has no variant `Dott`", "did you mean `Dot`?", "", rename(src, "DOTT", "Dott", "Dot"))
+    ])
+}
+
+test "a variant of exactly one other enum gets a note, the variant list, and no fix" {
+    // `takes_str(n)` would be an error if the note typed `n` from `Expr.Lit(Int)`: it must not.
+    let src = #"type Token { Num(Int), Plus }
+type Expr { Lit(Int), Add }
+
+fn takes_str(s: Str) -> Int { s.len() }
+
+fn value(t: Token) -> Int {
+    match t {
+        Lit(n) => takes_str(n)  // LIT
+        Plus => 0
+    }
+}
+
+fn main() { let _ = value(Token.Plus) let _ = Expr.Add }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "LIT", "Lit"), "`Token` has no variant `Lit`", "`Token` declares: Num, Plus", "`Lit` is a variant of `Expr`, not of `Token`; a pattern for `t` can name only variants of `Token`", "")])
+}
+
+test "a bad pattern nested in a good one is checked against the payload type" {
+    let src = #"fn get(x: Option[Option[Int]]) -> Int {
+    match x {
+        Some(Somee(v)) => v  // NESTED
+        Some(None) => 1
+        None => 0
+    }
+}
+
+fn main() { let _ = get(None) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "NESTED", "Somee"), "`Option` has no variant `Somee`", "did you mean `Some`?", "", rename(src, "NESTED", "Somee", "Some"))])
+}
+
+test "a qualified pattern naming no variant of its own enum is E0547 at the variant name" {
+    let src = #"type K { A, B }
+
+fn f(k: K) -> Int {
+    match k {
+        K.A => 1
+        K.Zed => 2  // ZED
+        _ => 3
+    }
+}
+
+fn main() { let _ = f(K.A) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "ZED", "Zed"), "`K` has no variant `Zed`", "`K` declares: A, B", "", "")])
+}
+
+test "a rename across payload forms is suggested but is not a machine fix" {
+    let src = #"type Shape { Circle(Float), Dot }
+
+fn area(s: Shape) -> Float {
+    match s {
+        Dott(x) => x  // DOTT
+        Shape.Circle(r) => r
+    }
+}
+
+fn main() { let _ = area(Shape.Dot) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "DOTT", "Dott"), "`Shape` has no variant `Dott`", "did you mean `Dot`?", "", "")])
+}
+
+test "a variant another arm already matches stays a candidate" {
+    let src = #"type K { Alpha(Int), Beta }
+
+fn f(k: K) -> Int {
+    match k {
+        K.Alpha(n) => n
+        Alpa(n) => n  // ALPA
+        K.Beta => 0
+    }
+}
+
+fn main() { let _ = f(K.Beta) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "ALPA", "Alpa"), "`K` has no variant `Alpa`", "did you mean `Alpha`?", "", rename(src, "ALPA", "Alpa", "Alpha"))])
+}
+
+test "a payload pattern on a struct, a tuple or a type parameter is E0308 and says the type has no variants" {
+    let src = #"type Point { x: Int, y: Int }
+
+fn on_struct(p: Point) -> Int {
+    match p {
+        Zed(v) => v  // STRUCT
+    }
+}
+
+fn on_tuple(t: (Int, Int)) -> Int {
+    match t {
+        Zed(v) => v  // TUPLE
+    }
+}
+
+fn on_param[T](t: T) -> Int {
+    match t {
+        Zed(v) => 0  // PARAM
+        _ => 1
+    }
+}
+
+fn main() {
+    let _ = on_struct(Point { x: 1, y: 2 })
+    let _ = on_tuple((1, 2))
+    let _ = on_param(1)
+}
+"#
+    assert_same_errors(src, [
+        not_enum(span_to_word_end(src, "STRUCT", "Zed"), "`Point` is a struct; it has no variants"),
+        not_enum(span_to_word_end(src, "TUPLE", "Zed"), "`(Int, Int)` is a tuple; it has no variants"),
+        not_enum(span_to_word_end(src, "PARAM", "Zed"), "`T` is a type parameter; it has no variants")
+    ])
+}
+
+test "an unknown qualifier is UnknownType and stops there" {
+    let src = #"type K { A, B }
+
+fn f(k: K) -> Int {
+    match k {
+        Nope.Foo => 1  // NOPE
+        _ => 2
+    }
+}
+
+fn main() { let _ = f(K.A) }
+"#
+    let got = variant_errors_of(src)
+    let line = line_of(src, "NOPE")
+    let mut ok = got.len() == 1
+    for g in got {
+        if !g.starts_with("{line}:") || !g.contains(" E0507 ") { ok = false }
+    }
+    if !ok { for g in got { io.eprintln("got: {g}") } }
+    assert(ok)
+}
+
+test "another enum's variant with no such variant of its own is one E0547 and no E0300" {
+    let src = #"type T { A(Int), Q(Int) }
+type Other { Q(Int) }
+
+fn f(x: T) -> Int {
+    match x {
+        Other.Zed(v) => v  // OZED
+        _ => 0
+    }
+}
+
+fn main() { let _ = f(T.A(1)) let _ = Other.Q(1) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "OZED", "Zed"), "`Other` has no variant `Zed`", "`Other` declares: Q", "", "")])
+}
+
+test "a qualified variant of another enum is E0300 over the whole path with the swap fix" {
+    let src = #"type T { A(Int), Q(Int) }
+type Other { Q(Int) }
+
+fn f(x: T) -> Int {
+    match x {
+        Other.Q(v) => v  // OQ
+        T.A(v) => v
+    }
+}
+
+fn main() { let _ = f(T.A(1)) let _ = Other.Q(1) }
+"#
+    let at = span_to_word_end(src, "OQ", "Other.Q")
+    let fix = "rename to `T.Q` at {at.split(":").get(0).unwrap()}:{at.split(":").get(1).unwrap()}"
+    assert_same_errors(src, ["{at}: E0300 pattern of type `Other` used on a value of type `T` | help: write `T.Q`; `T` declares: A, Q | notes:  | fix: {fix}"])
+}
+
+test "another enum's variant that the expected type lacks gets the list and no fix" {
+    let src = #"type T { A(Int), B }
+type Other { Q(Int) }
+
+fn f(x: T) -> Int {
+    match x {
+        Other.Q(v) => v  // OQ
+        T.A(v) => v
+        T.B => 0
+    }
+}
+
+fn main() { let _ = f(T.B) let _ = Other.Q(1) }
+"#
+    assert_same_errors(src, ["{span_to_word_end(src, "OQ", "Other.Q")}: E0300 pattern of type `Other` used on a value of type `T` | help: `T` declares: A, B | notes:  | fix: "])
+}
+
+test "a struct pattern of another struct is E0300 over the type name" {
+    let src = #"type P { x: Int, y: Int }
+type Q { y: Int }
+
+fn f(p: P) -> Int {
+    match p {
+        Q { y } => y  // QP
+    }
+}
+
+fn main() { let _ = f(P { x: 1, y: 2 }) let _ = Q { y: 1 } }
+"#
+    assert_same_errors(src, ["{span_to_word_end(src, "QP", "Q")}: E0300 pattern of type `Q` used on a value of type `P` | help:  | notes:  | fix: "])
+}
+
+test "binders under a bad pattern have the poison type, so their uses report nothing" {
+    let src = #"fn takes(s: Str) -> Int { s.len() }
+
+fn get(x: Option[Int]) -> Int {
+    match x {
+        Somee(v) => {  // BAD
+            let w = v + 1
+            let s: Str = v
+            takes(v) + w + s.len()
+        }
+        None => 0
+    }
+}
+
+fn main() { let _ = get(None) }
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "BAD", "Somee"), "`Option` has no variant `Somee`", "did you mean `Some`?", "", rename(src, "BAD", "Somee", "Some"))])
+}
+
+test "an unguarded bad arm turns off E0004, and the arm after it is checked as usual" {
+    let src = #"type T { A(Int), B }
+
+fn f(x: T) -> Int {
+    match x {
+        Q(v) => v  // BAD
+        B => nope  // LATER
+    }
+}
+
+fn main() { let _ = f(T.B) }
+"#
+    let got = variant_errors_of(src)
+    let bad = nsv(span_to_word_end(src, "BAD", "Q"), "`T` has no variant `Q`", "`T` declares: A, B", "", "")
+    let later = "{span_to_word_end(src, "LATER", "nope").split("-").get(0).unwrap()}-"
+    let mut ok = got.len() == 2 && got.contains(bad)
+    for g in got {
+        if g != bad && !(g.starts_with(later) && g.contains("undefined variable `nope`")) { ok = false }
+    }
+    if !ok { for g in got { io.eprintln("got: {g}") } }
+    assert(ok)
+}
+
+test "a guarded bad arm leaves E0004 on" {
+    let src = #"type T { A(Int), B }
+
+fn f(x: T) -> Int {
+    match x {  // MATCH
+        Q(v) if v > 0 => v  // BAD
+        B => 0
+    }
+}
+
+fn main() { let _ = f(T.B) }
+"#
+    let got = variant_errors_of(src)
+    let bad = nsv(span_to_word_end(src, "BAD", "Q"), "`T` has no variant `Q`", "`T` declares: A, B", "", "")
+    let mut e0004 = 0
+    for g in got {
+        if g.contains(" E0004 non-exhaustive match: missing pattern `A`") { e0004 = e0004 + 1 }
+    }
+    if got.len() != 2 || !got.contains(bad) || e0004 != 1 {
+        for g in got { io.eprintln("got: {g}") }
+    }
+    assert_eq(got.len(), 2)
+    assert(got.contains(bad))
+    assert_eq(e0004, 1)
+}
+
+test "a qualified construction naming no variant is E0547, and its binding is poison" {
+    let src = #"type Level { Low, High }
+type K { A(Int), B { n: Int } }
+
+fn main() {
+    let x = Level.Hgh  // HGH
+    let y = x
+    let z: Int = x
+    let a = K.Zed(1)  // ZPAREN
+    let b = K.Zedd { n: 1 }  // ZBRACE
+    let _ = (y, z, a, b)
+}
+"#
+    assert_same_diags(src, [
+        nsv(span_to_word_end(src, "HGH", "Hgh"), "`Level` has no variant `Hgh`", "did you mean `High`?", "", rename(src, "HGH", "Hgh", "High")),
+        nsv(span_to_word_end(src, "ZPAREN", "Zed"), "`K` has no variant `Zed`", "`K` declares: A, B", "", ""),
+        nsv(span_to_word_end(src, "ZBRACE", "Zedd"), "`K` has no variant `Zedd`", "`K` declares: A, B", "", "")
+    ])
+}
+
+test "a variant pattern on a builtin scalar stays E0308" {
+    let src = #"fn f(x: Int) -> Int {
+    match x {
+        Some(v) => v  // BARE
+        _ => 0
+    }
+}
+
+fn main() { let _ = f(1) }
+"#
+    let got = variant_errors_of(src)
+    let line = line_of(src, "BARE")
+    let mut ok = got.len() == 1
+    for g in got {
+        if !g.starts_with("{line}:") || !g.contains(" E0308 ") { ok = false }
+    }
+    if !ok { for g in got { io.eprintln("got: {g}") } }
+    assert(ok)
+}
+
+test "a struct pattern through an alias of the matched struct is clean" {
+    let src = #"type Point { x: Int, y: Int }
+type P2 = Point
+
+fn f(p: P2) -> Int {
+    match p {
+        P2 { x, y } => x + y
+    }
+}
+
+fn main() { let _ = f(Point { x: 1, y: 2 }) }
+"#
+    assert_same_diags(src, [])
+}
+
+test "a construction through an alias or a prelude carrier names its variants too" {
+    let src = #"type K { A(Int), B { n: Int } }
+type KA = K
+type MO = Option[Int]
+
+fn main() {
+    let a = KA.Zed(1)  // KP
+    let b = KA.Zedd { n: 1 }  // KB
+    let c = KA.Zeds  // KU
+    let d = Option.Somee(1)  // OS
+    let e = Option.Nonee  // ON
+    let f = Result.Okk(1)  // RO
+    let g = MO.Somee(1)  // MOS
+    let _ = (a, b, c, d, e, f, g)
+}
+"#
+    assert_same_diags(src, [
+        nsv(span_to_word_end(src, "KP", "Zed"), "`K` has no variant `Zed`", "`K` declares: A, B", "", ""),
+        nsv(span_to_word_end(src, "KB", "Zedd"), "`K` has no variant `Zedd`", "`K` declares: A, B", "", ""),
+        nsv(span_to_word_end(src, "KU", "Zeds"), "`K` has no variant `Zeds`", "`K` declares: A, B", "", ""),
+        nsv(span_to_word_end(src, "OS", "Somee"), "`Option` has no variant `Somee`", "did you mean `Some`?", "", rename(src, "OS", "Somee", "Some")),
+        nsv(span_to_word_end(src, "ON", "Nonee"), "`Option` has no variant `Nonee`", "did you mean `None`?", "", rename(src, "ON", "Nonee", "None")),
+        nsv(span_to_word_end(src, "RO", "Okk"), "`Result` has no variant `Okk`", "did you mean `Ok`?", "", rename(src, "RO", "Okk", "Ok")),
+        nsv(span_to_word_end(src, "MOS", "Somee"), "`Option` has no variant `Somee`", "did you mean `Some`?", "", rename(src, "MOS", "Somee", "Some"))
+    ])
+}
+
+test "a variant pattern on a parameter of an unknown type adds nothing to E0507" {
+    let src = #"type Shape { Circle(Int), Dot }
+
+fn f(s: Shap) -> Int {
+    match s {
+        Circle(r) => r
+        _ => 0
+    }
+}
+
+fn main() { let _ = f(Shape.Dot) }
+"#
+    assert_codes(src, ["E0507"])
+}
+
+test "an arm whose qualifier is no type is not a bad arm, so E0004 still holds" {
+    let src = #"type Color { Red, Green }
+
+fn f(c: Color) -> Int {
+    match c {
+        Colr.Red => 1
+    }
+}
+
+fn main() { let _ = f(Color.Red) }
+"#
+    assert_codes(src, ["E0507", "E0004"])
+}
+
+test "a variant whose name starts with an underscore is still looked up" {
+    let src = #"type K { A(Int), _Hidden }
+
+fn main() {
+    let a = K._Hiddn  // HID
+    let _ = a
+}
+"#
+    assert_same_errors(src, [nsv(span_to_word_end(src, "HID", "_Hiddn"), "`K` has no variant `_Hiddn`", "did you mean `_Hidden`?", "", rename(src, "HID", "_Hiddn", "_Hidden"))])
+}
+
+test "a construction split over two lines gets no machine fix" {
+    let src = #"type K { Alpha, Beta }
+
+fn main() {
+    let a = K
+        .Alpa
+    let _ = a
+}
+"#
+    let got = variant_errors_of(src)
+    if got.len() != 1 { for g in got { io.eprintln("got: {g}") } }
+    assert_eq(got.len(), 1)
+    let g = got.get(0).unwrap()
+    if !g.contains(" E0547 `K` has no variant `Alpa` | help: did you mean `Alpha`?") || !g.ends_with("| fix: ") { io.eprintln("got: {g}") }
+    assert(g.contains(" E0547 `K` has no variant `Alpa` | help: did you mean `Alpha`?"))
+    assert(g.ends_with("| fix: "))
+}
+
+test "a wrong-type pattern on an enum its module declares twice adds nothing to E1016" {
+    let src = #"type E { A, B }
+type E { C(Str), D }
+type Other { C(Str) }
+
+fn f(e: E) -> Int {
+    match e {
+        Other.C(s) => s.len()
+        _ => 0
+    }
+}
+
+fn main() { let _ = f(E.A) let _ = Other.C("x") }
+"#
+    assert_codes(src, ["E1016"])
+}
