@@ -1,0 +1,834 @@
+// How the compiler checks @ffi declarations: the empty effect row, scope allocation pointees, the
+// zero-arg pure lint and the C compiler probes that spell an @ffi.struct name. The sections share
+// one file so that the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck, tc_lookup_node_tid, tc_type_str}
+import diagnostics.{
+    diag_entries, diag_reset, diag_explain, EMPTY_ROW_OUTSIDE_FFI, EFFECTS_ANNOTATION_REMOVED,
+    FFI_NO_EFFECTS, TRUSTED_REQUIRES_AUDIT, Diag, lint_set_override, ZERO_ARG_PURE_FOREIGN,
+}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse, node_count, node_kind, node_method}
+import ast.{NodeKind}
+import cname.{is_c_identifier}
+import foreign_const_probe.{
+    SpellingAsk, SPELLING_PROBE_FILE, is_cc_error_line, mirrors_named, probe_has_foreign_error,
+    spelling_ask, spelling_probe_of, typedef_names,
+}
+import std.process.{ChildEnd, ProcessResult, ChildLimits}
+import std.time.{Duration}
+import std.fs
+import std.io
+import compile_test_helpers
+
+// `! ()` is the empty effect row written out (§4.2). An `@ffi` decl must carry a row, so a
+// foreign function with no effects states that claim with `! ()`; everywhere else an omitted
+// row already means pure, so `! ()` is `EmptyRowOutsideFfi`. There is no `@effects`
+// annotation: on any function it is `EffectsAnnotationRemoved`, and on an `@ffi` decl with no
+// row that one error replaces E0802 (§9.1). No fix for any of them is machine-applicable,
+// because a row on an `@ffi` decl is a claim about foreign code.
+
+fn row_probe(path: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// The errors reported in the probe file itself, one per line: code, name, line:col-end_col,
+// message and help, and a `fix` mark when the error carries a machine-applicable fix.
+fn errors_in(path: Str) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" && d.file == path {
+            let fix = if d.fix_action != "" { " fix" } else { "" }
+            out = out.concat("{d.code} {d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | help: {d.help}{fix}\n")
+        }
+    }
+    out
+}
+
+fn count_code(got: Str, code: Str) -> Int {
+    let mut n = 0
+    for ln in got.split("\n") {
+        if ln.starts_with(code) { n = n + 1 }
+    }
+    n
+}
+
+let STRLEN_DECL = "@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn zz_strlen(s: Ptr[U8]) -> Int ! ()\n"
+
+test "an @ffi decl with the empty row parses and checks" {
+    let path = "/tmp/zz_empty_row_ffi_decl.bl"
+    row_probe(path, STRLEN_DECL.concat("fn main() \{ }\n"))
+    let got = errors_in(path)
+    assert(got == "", "`! ()` on an @ffi decl is the pure claim, got: {got}")
+}
+
+test "an @ffi fn with the empty row checks where a fn type with no row is expected" {
+    let path = "/tmp/zz_empty_row_as_value.bl"
+    let src = STRLEN_DECL.concat("@trusted(audit: \"ZZ-TAKE\")\nfn zz_take(f: fn(Ptr[U8]) -> Int) -> Int \{ 0 }\nfn main() \{\n    let n = zz_take(zz_strlen)\n    let _ = n\n}\n")
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(got == "", "`! ()` and no row are the same row, got: {got}")
+}
+
+test "the empty row cannot be combined with an effect name" {
+    let path = "/tmp/zz_empty_row_with_name.bl"
+    let src = "@ffi(\"c\", \"getpid\")\n@trusted(audit: \"LIBC-GETPID\")\nfn zz_getpid() -> Int ! (), IO\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(got.contains("UnexpectedToken"), "`! (), IO` is a parse error, got: {got}")
+    assert(got.starts_with("E1100 UnexpectedToken 3:27"), "the error is at the comma after `()`, got: {got}")
+}
+
+test "the empty row on a plain fn is EmptyRowOutsideFfi with the spec's span and help" {
+    let path = "/tmp/zz_empty_row_plain_fn.bl"
+    let src = "\nfn add(a: Int, b: Int) -> Int ! () \{\n    a + b\n}\nfn main() \{ let _ = add(1, 2) }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, EMPTY_ROW_OUTSIDE_FFI) == 1, "expected one {EMPTY_ROW_OUTSIDE_FFI}, got: {got}")
+    let want = "{EMPTY_ROW_OUTSIDE_FFI} EmptyRowOutsideFfi 2:31-35: `! ()` is only for `@ffi` declarations | help: remove `! ()`; it is required only on an `@ffi` decl whose foreign code has no effects (§9.1)\n"
+    assert(got == want, "want: {want}got: {got}")
+}
+
+test "the empty row on a trait method signature is EmptyRowOutsideFfi" {
+    let path = "/tmp/zz_empty_row_trait_sig.bl"
+    let src = "trait Zz \{\n    fn zz_size(self) -> Int ! ()\n}\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, EMPTY_ROW_OUTSIDE_FFI) == 1, "expected one {EMPTY_ROW_OUTSIDE_FFI}, got: {got}")
+    assert(got.contains("2:29-33"), "the caret covers `! ()`, got: {got}")
+    assert(!got.contains("UnexpectedToken"), "a trait signature admits `! ()` in the grammar, got: {got}")
+}
+
+test "the empty row on an impl method is EmptyRowOutsideFfi" {
+    let path = "/tmp/zz_empty_row_impl_method.bl"
+    let src = "type Zz \{ n: Int }\nimpl Zz \{\n    fn zz_get(self) -> Int ! () \{ self.n }\n}\nfn main() \{ let _ = Zz \{ n: 1 }.zz_get() }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, EMPTY_ROW_OUTSIDE_FFI) == 1, "expected one {EMPTY_ROW_OUTSIDE_FFI}, got: {got}")
+}
+
+test "@effects on an @ffi decl with no row is EffectsAnnotationRemoved and not E0802" {
+    let path = "/tmp/zz_effects_ann_ffi.bl"
+    let src = "@ffi(\"c\", \"getpid\")\n@effects(IO)\n@trusted(audit: \"LIBC-GETPID\")\nfn zz_getpid() -> Int\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, FFI_NO_EFFECTS) == 0, "the removed annotation is the one error, got: {got}")
+    let want = "{EFFECTS_ANNOTATION_REMOVED} EffectsAnnotationRemoved 2:1-13: `@effects` is not an annotation | help: remove `@effects(IO)` and write the row after the return type: `-> Int ! IO`; on an `@ffi` decl with no effects, write `! ()`\n"
+    assert(got == want, "want: {want}got: {got}")
+}
+
+test "@effects on an @ffi decl that has a row is EffectsAnnotationRemoved" {
+    let path = "/tmp/zz_effects_ann_ffi_row.bl"
+    let src = "@ffi(\"c\", \"getpid\")\n@effects(IO)\n@trusted(audit: \"LIBC-GETPID\")\nfn zz_getpid() -> Int ! IO\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, EFFECTS_ANNOTATION_REMOVED) == 1, "expected one {EFFECTS_ANNOTATION_REMOVED}, got: {got}")
+    assert(count_code(got, FFI_NO_EFFECTS) == 0, "the decl has a row, got: {got}")
+}
+
+test "@effects on a plain fn is EffectsAnnotationRemoved" {
+    let path = "/tmp/zz_effects_ann_plain.bl"
+    let src = "@effects()\nfn zz_one() -> Int \{ 1 }\nfn main() \{ let _ = zz_one() }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    let want = "{EFFECTS_ANNOTATION_REMOVED} EffectsAnnotationRemoved 1:1-11: `@effects` is not an annotation | help: remove `@effects()` and write the row after the return type: `-> Int ! IO`; on an `@ffi` decl with no effects, write `! ()`\n"
+    assert(got == want, "want: {want}got: {got}")
+}
+
+test "@effects on an impl method is EffectsAnnotationRemoved" {
+    let path = "/tmp/zz_effects_ann_method.bl"
+    let src = "type Zz \{ n: Int }\nimpl Zz \{\n    @effects(IO)\n    fn zz_get(self) -> Int \{ self.n }\n}\nfn main() \{ let _ = Zz \{ n: 1 }.zz_get() }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, EFFECTS_ANNOTATION_REMOVED) == 1, "expected one {EFFECTS_ANNOTATION_REMOVED}, got: {got}")
+}
+
+test "an @ffi decl with no row gets E0802 with the real-row-or-empty-row help" {
+    let path = "/tmp/zz_ffi_no_row.bl"
+    let src = "@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn zz_strlen(s: Ptr[U8]) -> Int\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    let want = "{FFI_NO_EFFECTS} FfiNoEffects 3:1-32: foreign function `zz_strlen` has no effect row | help: write the effects the foreign code has (`IO`, `FS`, `Net`, ...) after the return type (`-> Int ! IO`); `State` if it changes process-wide C state no argument reaches (the fd table, errno, a C global); or `! ()` (the empty effect row) if it has none. `! ()` also claims no hidden state between calls\n"
+    assert(got == want, "want: {want}got: {got}")
+}
+
+test "the explainers name the empty row and never the FFI effect or @effects" {
+    let e0802 = diag_explain(FFI_NO_EFFECTS)
+    assert(e0802.contains("! ()"), "E0802 explain must name the empty row, got: {e0802}")
+    assert(!e0802.contains("! FFI"), "FFI is not an effect, got: {e0802}")
+    let e0836 = diag_explain(TRUSTED_REQUIRES_AUDIT)
+    assert(!e0836.contains("@effects"), "E0836 explain must not use @effects, got: {e0836}")
+    let empty = diag_explain(EMPTY_ROW_OUTSIDE_FFI)
+    assert(empty.contains("EmptyRowOutsideFfi"), "explain names the diagnostic, got: {empty}")
+    let removed = diag_explain(EFFECTS_ANNOTATION_REMOVED)
+    assert(removed.contains("EffectsAnnotationRemoved"), "explain names the diagnostic, got: {removed}")
+    for code in ["W0800", "E0801", "E0803", "E0810"] {
+        let text = diag_explain(code)
+        assert(!text.contains("! FFI"), "{code} explain must not use the FFI effect, got: {text}")
+    }
+}
+
+test "a fn decl cut off at the end of the file is a parse error with no crash" {
+    let path = "/tmp/zz_fn_decl_cut_off.bl"
+    row_probe(path, "fn main() \{\n}\n\nfn broken(\n")
+    let got = errors_in(path)
+    assert(got.contains("E1"), "a cut-off decl is a parse error, got: {got}")
+}
+
+test "an annotation cut off at the end of the file is a parse error with no crash" {
+    let path = "/tmp/zz_annotation_cut_off.bl"
+    row_probe(path, "fn main() \{\n}\n@ffi(")
+    let got = errors_in(path)
+    assert(got.contains("E1"), "a cut-off annotation is a parse error, got: {got}")
+}
+
+test "an empty row with no closing paren is one parse error" {
+    let path = "/tmp/zz_empty_row_unclosed.bl"
+    row_probe(path, "fn zz_one() -> Int ! (\n\{ 1 }\nfn main() \{ let _ = zz_one() }\n")
+    let got = errors_in(path)
+    assert(got.contains("UnexpectedToken"), "the missing `)` is a parse error, got: {got}")
+    assert(count_code(got, EMPTY_ROW_OUTSIDE_FFI) == 0, "a broken row is not also `! ()`, got: {got}")
+    assert(count_code(got, "E") == 1, "the missing `)` is the one error, got: {got}")
+}
+
+test "the E0802 span on an @ffi decl with a body ends at the signature" {
+    let path = "/tmp/zz_ffi_no_row_bodied.bl"
+    let src = "@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn zz_strlen(s: Ptr[U8]) -> Int \{ 0 }\nfn main() \{ }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(count_code(got, FFI_NO_EFFECTS) == 1, "expected one {FFI_NO_EFFECTS}, got: {got}")
+    assert(got.contains("{FFI_NO_EFFECTS} FfiNoEffects 3:1-32:"), "the span is the signature, not the body, got: {got}")
+}
+
+test "the EffectsAnnotationRemoved help quotes the annotation as written" {
+    let path = "/tmp/zz_effects_ann_as_written.bl"
+    let src = "@effects(IO, \"net\")\nfn zz_one() -> Int \{ 1 }\nfn main() \{ let _ = zz_one() }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(got.contains("help: remove `@effects(IO, \"net\")` and"), "the help quotes the source text, got: {got}")
+}
+
+test "a bare @effects is quoted bare in the help" {
+    let path = "/tmp/zz_effects_ann_bare.bl"
+    let src = "@effects\nfn zz_one() -> Int \{ 1 }\nfn main() \{ let _ = zz_one() }\n"
+    row_probe(path, src)
+    let got = errors_in(path)
+    assert(got.contains("EffectsAnnotationRemoved 1:1-9:"), "the caret covers `@effects`, got: {got}")
+    assert(got.contains("help: remove `@effects` and"), "the help quotes the source text, got: {got}")
+}
+
+// `scope.alloc()` and `scope.alloc_n(n)` cannot name their own pointee: the spec writes it
+// at the call site (`scope.alloc[T]()`, sections/07_trust_modules_metadata.md:311;
+// `scope.alloc_n[T](n)`, :564), and the parser does not accept that spelling on a method
+// call. What is left is the type expected of the call, so that is what the node must carry.
+//
+// Without an expectation there is no pointee to give, and the call stays untyped rather than
+// guessing one. That case is pinned below, because a guess here would be a wrong allocation
+// size, not a missing one.
+
+fn typecheck_probe(path: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 0)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn method_call_count(name: Str) -> Int {
+    let mut n = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall {
+            if node_method(i) == name { n = n + 1 }
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn stamped_method_call_count(name: Str) -> Int {
+    let mut n = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall {
+            if node_method(i) == name {
+                if tc_lookup_node_tid(i) >= 0 { n = n + 1 }
+            }
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn first_method_call_type_str(name: Str) -> Str {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall {
+            if node_method(i) == name {
+                return tc_type_str(tc_lookup_node_tid(i))
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn check_all_stamped(name: Str, expect_total: Int) ! IO.Print {
+    let total = method_call_count(name)
+    let stamped = stamped_method_call_count(name)
+    if total != expect_total { io.println("FAIL {name}: probe produced {total} calls, expected {expect_total}") }
+    assert(total == expect_total)
+    if stamped < total { io.println("FAIL {name}: {stamped}/{total} '.{name}' calls stamped with a tid") }
+    assert(stamped == total)
+}
+
+let ALLOC_SRC: Str = #"fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[Float] = scope.alloc()
+        p.write(1.5)
+        let _v: Float = p.deref()
+    }
+}
+"#
+
+let ALLOC_N_SRC: Str = #"type Pollfd {
+    fd: I32
+    events: I16
+    revents: I16
+}
+
+fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[Pollfd] = scope.alloc_n(3)
+        let cell = p.offset(0)
+        cell.fd.write(7)
+    }
+}
+"#
+
+// Several calls on one binder in one block, which is the shape the census row came from.
+let MANY_SRC: Str = #"fn main() {
+    with ffi.scope() as scope {
+        let a: Ptr[Int] = scope.alloc()
+        let b: Ptr[Int] = scope.alloc()
+        let c: Ptr[U8] = scope.cstr("hi")
+        a.write(1)
+        b.write(2)
+        let _n = c.addr()
+    }
+}
+"#
+
+// No annotation, so nothing anywhere carries the pointee. TYPE_UNKNOWN stays the honest
+// answer — the stamp must come from the declared type and must not be invented.
+let UNANNOTATED_SRC: Str = #"fn main() {
+    with ffi.scope() as scope {
+        let p = scope.alloc()
+        let _q = p
+    }
+}
+"#
+
+// The allocator nested inside `scope.take`, whose own result is the identity on its argument.
+// Stamping the inner call makes the outer one resolvable too.
+let TAKE_SRC: Str = #"fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[Int] = scope.take(scope.alloc())
+        p.write(3)
+    }
+}
+"#
+
+test "an annotated scope.alloc carries the annotation's pointer type" {
+    typecheck_probe("build/ffi_alloc_tid_alloc.bl", ALLOC_SRC)
+    check_all_stamped("alloc", 1)
+    assert_eq(first_method_call_type_str("alloc"), "Ptr[Float]")
+}
+
+test "an annotated scope.alloc_n carries the annotation's pointer type" {
+    typecheck_probe("build/ffi_alloc_tid_allocn.bl", ALLOC_N_SRC)
+    check_all_stamped("alloc_n", 1)
+    assert_eq(first_method_call_type_str("alloc_n"), "Ptr[Pollfd]")
+}
+
+test "every allocator call on one with-binder is stamped" {
+    typecheck_probe("build/ffi_alloc_tid_many.bl", MANY_SRC)
+    check_all_stamped("alloc", 2)
+    check_all_stamped("cstr", 1)
+    assert_eq(first_method_call_type_str("alloc"), "Ptr[Int]")
+    assert_eq(first_method_call_type_str("cstr"), "Ptr[U8]")
+}
+
+test "an unannotated scope.alloc stays untyped rather than guessing" {
+    typecheck_probe("build/ffi_alloc_tid_bare.bl", UNANNOTATED_SRC)
+    assert_eq(method_call_count("alloc"), 1)
+    assert_eq(stamped_method_call_count("alloc"), 0)
+}
+
+test "scope.take over an annotated scope.alloc stamps both calls" {
+    typecheck_probe("build/ffi_alloc_tid_take.bl", TAKE_SRC)
+    check_all_stamped("alloc", 1)
+    check_all_stamped("take", 1)
+    assert_eq(first_method_call_type_str("alloc"), "Ptr[Int]")
+    assert_eq(first_method_call_type_str("take"), "Ptr[Int]")
+}
+
+// A header can declare an @ffi.struct mirror's name as a struct tag, as a typedef name, or
+// as both. The build asks the target's C compiler with two probe lines per name, and reads
+// its errors back: only a name whose tag line fails and whose typedef line compiles is a
+// typedef name. The tag wins when both compile, and a name for which neither compiles keeps
+// the default spelling.
+
+fn names() -> List[Str] {
+    ["tag_only", "typedef_only", "both", "neither"]
+}
+
+// A unit's C as codegen writes it: the prefix, then one block per mirror name.
+fn unit_c(prefix: List[Str], mirror_names: List[Str]) -> Str {
+    let mut lines = prefix
+    for n in mirror_names {
+        lines.push("#ifndef BLINK_FFI_STRUCT_{n}")
+        lines.push("#define BLINK_FFI_STRUCT_{n} struct {n}")
+        lines.push("#endif")
+    }
+    lines.push("")
+    lines.push("int blink_main(void);")
+    lines.join("\n").concat("\n")
+}
+
+fn verdict_ask() -> SpellingAsk {
+    spelling_ask(unit_c(["#include \"runtime.h\"", "", "#include <stdlib.h>"], names())).unwrap()
+}
+
+fn line_of(text: Str, n: Int) -> Str {
+    text.split("\n").get(n - 1) ?? ""
+}
+
+// The probe's own lines report under the marker file from line 1, after the prefix.
+fn probe_line(text: Str, n: Int) -> Str {
+    let at = text.byte_index_of("#line 1 \"{SPELLING_PROBE_FILE}\"\n", 0) ?? 0
+    line_of(text.byte_slice(at, text.byte_len()), n + 1)
+}
+
+test "the probe has a tag line and a typedef line per name, after the prefix" {
+    let p = spelling_probe_of(verdict_ask())
+    assert(p.text.starts_with("#include \"runtime.h\"\n#include <stdlib.h>\n#line 1 \"{SPELLING_PROBE_FILE}\"\n"), "got: {p.text}")
+    assert(probe_line(p.text, p.first_line).contains("sizeof(struct tag_only)"))
+    assert(probe_line(p.text, p.first_line + 1).contains("typedef tag_only "))
+    assert(probe_line(p.text, p.first_line + 6).contains("sizeof(struct neither)"))
+    assert(probe_line(p.text, p.first_line + 7).contains("typedef neither "))
+}
+
+// A per-module unit writes its own prototypes between the headers. They name no C type, and
+// each unit has others, so the units would not share one probe if the prefix kept them.
+test "the prefix keeps each preprocessor line in order and drops the other lines" {
+    let c = unit_c([
+        "#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1",
+        "#include \"libblink_std.h\"",
+        "#include \"blink.types.h\"",
+        "int64_t blink_3std_1libc_c_1read(int32_t fd);",
+        "",
+        "#include <stddef.h>",
+        "  #include <poll.h>",
+    ], ["div_t"])
+    let a = spelling_ask(c).unwrap()
+    assert_eq(a.prefix, "#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1\n#include \"libblink_std.h\"\n#include \"blink.types.h\"\n#include <stddef.h>\n  #include <poll.h>\n")
+    assert_eq(a.names, ["div_t"])
+}
+
+test "a preprocessor line keeps its continuation lines" {
+    let a = spelling_ask(unit_c(["#define WIDE(x) \\", "    ((x) + 1)", "int skipped;"], ["div_t"])).unwrap()
+    assert_eq(a.prefix, "#define WIDE(x) \\\n    ((x) + 1)\n")
+}
+
+test "a name the block spells twice is asked once, in block order" {
+    let a = spelling_ask(unit_c([], ["b_t", "a_t", "b_t"])).unwrap()
+    assert_eq(a.names, ["b_t", "a_t"])
+    assert_eq(a.prefix, "")
+}
+
+// The struct block is the only sign that the unit needs a probe, so a C with none runs none.
+test "a C with no struct block asks nothing" {
+    assert(spelling_ask("#include \"runtime.h\"\nint main(void) \{ return 0; }\n").is_none())
+    assert(spelling_ask("").is_none())
+}
+
+test "only a name whose tag line fails and whose typedef line compiles is a typedef name" {
+    let p = spelling_probe_of(verdict_ask())
+    let f = p.first_line
+    let err = [
+        "{SPELLING_PROBE_FILE}:{f + 1}:9: error: unknown type name 'tag_only'",
+        "{SPELLING_PROBE_FILE}:{f + 2}:30: error: invalid application of 'sizeof' to incomplete type 'struct typedef_only'",
+        "{SPELLING_PROBE_FILE}:{f + 6}:30: error: invalid application of 'sizeof' to incomplete type 'struct neither'",
+        "{SPELLING_PROBE_FILE}:{f + 7}:9: error: unknown type name 'neither'",
+    ].join("\n")
+    let got = typedef_names(names(), p, err, SPELLING_PROBE_FILE)
+    assert_eq(got.len(), 1)
+    assert_eq(got.get(0) ?? "", "typedef_only")
+}
+
+test "an error in a header or in another file names no probe line" {
+    let p = spelling_probe_of(verdict_ask())
+    let f = p.first_line
+    let err = [
+        "/usr/include/stdlib.h:{f + 2}:1: error: something in the header",
+        "/tmp/x/other_probe.c:{f + 2}:1: error: something in another file",
+        "/tmp/x/app.c:{f + 2}:1: error: something in the unit's own header",
+    ].join("\n")
+    assert(typedef_names(names(), p, err, SPELLING_PROBE_FILE).is_empty())
+}
+
+// A compile that stopped at its error limit did not read the later lines, and a line it
+// did not read looks as if it compiled.
+test "a compile that stopped at its error limit answers no typedef name" {
+    let p = spelling_probe_of(verdict_ask())
+    let f = p.first_line
+    let err = [
+        "{SPELLING_PROBE_FILE}:{f + 2}:30: error: invalid application of 'sizeof' to incomplete type 'struct typedef_only'",
+        "fatal error: too many errors emitted, stopping now [-ferror-limit=]",
+    ].join("\n")
+    assert(typedef_names(names(), p, err, SPELLING_PROBE_FILE).is_empty())
+}
+
+// Only a C identifier can be a macro name or a typedef name, so only such a name gets a probe
+// line and a BLINK_FFI_STRUCT_ macro.
+test "only a C identifier gets a spelling macro" {
+    assert(is_c_identifier("div_t"))
+    assert(is_c_identifier("_Tag9"))
+    assert(!is_c_identifier(""))
+    assert(!is_c_identifier("9lives"))
+    assert(!is_c_identifier("struct div_t"))
+    assert(!is_c_identifier("a-b"))
+}
+
+// A unit's C names only the program's mirrors, so the layout check maps each name back to a
+// declaration. A name with none must come back as an error, for the build to report as an
+// internal error, and never drop out of the check.
+test "a mirror name with no declaration is an error, not a skip" {
+    match mirrors_named(["div_t"], []) {
+        Ok(_) => assert(false, "a name with no mirror mapped")
+        Err(n) => assert_eq(n, "div_t")
+    }
+    assert(mirrors_named([], []).is_ok())
+}
+
+// gcc and clang quote the source line under a diagnostic, indented or, with no line-number
+// gutter, from column 0. A quoted line that holds the text ": error:" is not an error in a
+// header, so it must not stop the layout check.
+test "a quoted source line is not an error in another file" {
+    let warned = [
+        "/usr/include/widget.h:4:5: warning: unused variable 's'",
+        "    4 |   char *s = \"x: error: y\";",
+        "char *s = \"x: error: y\";",
+    ].join("\n")
+    assert(!probe_has_foreign_error(warned, SPELLING_PROBE_FILE))
+    assert(probe_has_foreign_error("/usr/include/widget.h:4:5: error: unknown type name 'wat'", SPELLING_PROBE_FILE))
+}
+
+test "an error line names a file position or a tool" {
+    assert(is_cc_error_line("a.c:3:1: error: x"))
+    assert(is_cc_error_line("a.c:3: error: x"))
+    assert(is_cc_error_line("/my dir/a.h:3:1: fatal error: b.h: No such file or directory"))
+    assert(is_cc_error_line("clang: error: unknown argument: '-ferror-limit=0'"))
+    assert(!is_cc_error_line("char *s = \"x: error: y\";"))
+    assert(!is_cc_error_line("    4 |   char *s = \"x: error: y\";"))
+    assert(!is_cc_error_line("return f(\"bind_error: %s\");"))
+    assert(!is_cc_error_line("    4 |   puts(\"a.c:3:1: error: y\");"))
+    assert(!is_cc_error_line("  puts(\"t.c:3: error: y\");"))
+    assert(!is_cc_error_line("#define E \"a.c:3: error: x\""))
+    assert(!is_cc_error_line("a.c:x: error: y"))
+    assert(!is_cc_error_line(": error: y"))
+}
+
+// The spelling probe of an `@ffi.struct` name (§9.1.3) asks the C compiler about the names and
+// headers the unit's C holds, as the unit compile reads them. A mirror in a lib/std module is in
+// the unit's C as a program's own mirror is, and the header of a foreign function is not in it.
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd], limits: ChildLimits { timeout: Some(Duration.seconds(300)) }).unwrap()
+}
+
+fn diag(r: ProcessResult) -> Str {
+    "exit {r.end}\nstdout:\n{r.out}\nstderr:\n{r.err_out}"
+}
+
+// The corpus exports module filters that make each build one unit, so the run drops them:
+// --per-module must reach the per-module path.
+let CLEAN_ENV = "env -u BLINK_PER_MODULE -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+
+// A root at `tree` with bin/blink, share/ and lib/std of the compiler that runs the test, plus
+// `module` as lib/std/zz_div.bl. The install root comes from realpath(argv[0]).
+fn std_tree(tree: Str, module: Str) ! Process.Spawn, FS.Write {
+    let blink = sh("readlink -f build/blink").out.trim()
+    let bindir = sh("dirname {blink}").out.trim()
+    let home = sh("dirname {bindir}").out.trim()
+    let _ = sh("rm -rf {tree} && mkdir -p {tree}/bin {tree}/lib/std {tree}/app")
+    let _ = sh("cp {blink} {tree}/bin/blink")
+    // The archive and runtime.h sit in share/blink of an install, or beside the binary in a dev build/.
+    let _ = sh("if [ -d {home}/share ]; then cp -rL {home}/share {tree}/share; else mkdir -p {tree}/share/blink && for f in runtime.h libblink_std.a libblink_std.h skip_modules.txt .archive-id monolith.c; do [ -e {bindir}/$f ] && cp -L {bindir}/$f {tree}/share/blink/$f; done; fi")
+    // Every shipped std module is on disk, so none comes from the embedded copy.
+    let lib = sh("if [ -d {home}/lib/std ]; then echo {home}/lib; else echo $(pwd)/lib; fi").out.trim()
+    let _ = sh("for f in {lib}/std/*; do ln -s $(readlink -f $f) {tree}/lib/std/; done")
+    let _ = sh("[ -e {lib}/pkg ] && ln -s $(readlink -f {lib}/pkg) {tree}/lib/pkg")
+    fs.write("{tree}/lib/std/zz_div.bl", module).unwrap()
+    fs.write("{tree}/app/main.bl", APP_DIV).unwrap()
+}
+
+// The std module holds only the type: the binding and the call are the app's.
+let STD_DIV = #"@ffi.struct(header: "stdlib.h", name: "div_t")
+pub type DivT { quot: I32, rem: I32 }
+"#
+
+let APP_DIV = #"import std.zz_div
+
+@ffi("div", header: "stdlib.h")
+fn c_div(a: I32, b: I32) -> zz_div.DivT ! () {}
+
+fn main() {
+    let d = c_div(7, 2)
+    io.println("{d.quot} {d.rem}")
+}
+"#
+
+// div_t is a typedef of an untagged struct, so `struct div_t` names no type: the unit needs the
+// define, whichever module holds the mirror.
+test "a lib/std mirror of a typedef-only C struct builds and runs on both build paths" {
+    let tree = "{compile_test_helpers.scratch_root()}/ffi_struct_std_mirror_tree"
+    std_tree(tree, STD_DIV)
+    let pm = sh("cd {tree}/app && {CLEAN_ENV} BLINK_ROOT={tree} BLINK_CACHE_DIR={tree}/cache ../bin/blink run --per-module main.bl < /dev/null")
+    let one = sh("cd {tree}/app && {CLEAN_ENV} BLINK_ROOT={tree} BLINK_CACHE_DIR={tree}/cache ../bin/blink run --no-per-module main.bl < /dev/null")
+    let _ = sh("rm -rf {tree}")
+    assert_eq(pm.end, ChildEnd.Exited(0), "--per-module: {diag(pm)}")
+    assert_eq(pm.out.trim(), "3 1", "--per-module: {diag(pm)}")
+    assert_eq(one.end, ChildEnd.Exited(0), "--no-per-module: {diag(one)}")
+    assert_eq(one.out.trim(), "3 1", "--no-per-module: {diag(one)}")
+}
+
+// quot is a C int, so an I64 field has the wrong size. The layout check reads the mirrors the
+// unit's C names, a lib/std one too, and reports the field at the std module's mirror.
+test "a lib/std mirror is in the layout check" {
+    let tree = "{compile_test_helpers.scratch_root()}/ffi_struct_std_mirror_layout_tree"
+    std_tree(tree, #"@ffi.struct(header: "stdlib.h", name: "div_t")
+pub type DivT { quot: I64, rem: I32 }
+"#)
+    let pm = sh("cd {tree}/app && {CLEAN_ENV} BLINK_ROOT={tree} BLINK_CACHE_DIR={tree}/cache ../bin/blink build --per-module main.bl < /dev/null")
+    let one = sh("cd {tree}/app && {CLEAN_ENV} BLINK_ROOT={tree} BLINK_CACHE_DIR={tree}/cache ../bin/blink build --no-per-module main.bl < /dev/null")
+    let _ = sh("rm -rf {tree}")
+    for (label, r) in [("--per-module", pm), ("--no-per-module", one)] {
+        assert_eq(r.end, ChildEnd.Exited(101), "{label}: {diag(r)}")
+        assert(r.err_out.contains("GeneratedCDidNotCompile"), "{label}: {diag(r)}")
+        assert(r.err_out.contains("field `quot` has a different size"), "{label}: {diag(r)}")
+        assert(r.err_out.contains("zz_div.bl:1:"), "{label}: not at the std mirror: {diag(r)}")
+    }
+}
+
+fn project(source: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_ffi_spelling_unit_c.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/main.bl", source).unwrap()
+    dir
+}
+
+fn traced_build(dir: Str, mode: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && {CLEAN_ENV} -u BLINK_ROOT BLINK_CACHE_DIR={dir}/cache BLINK_TRACE_CHANNELS=blink.build.units BLINK_BIN=$B $B build {mode} src/main.bl -o out/app < /dev/null")
+}
+
+// The spelling trace lines of a build: one for each probe it ran.
+fn spelling_lines(r: ProcessResult) -> List[Str] {
+    let mut out: List[Str] = []
+    for line in r.err_out.split("\n") {
+        if line.contains("[trace:blink.build.units] spelling ") { out.push(line) }
+    }
+    out
+}
+
+// The mirror names stdio.h, which declares no glob_t; only glob.h, the header of the foreign
+// function, does. The unit reads stdio.h and not glob.h, so a define would give it a type name
+// it has no declaration for. The build keeps `struct glob_t`, and the layout check reports that
+// stdio.h declares no such name.
+test "a typedef that only a foreign function's header declares gets no define" {
+    let dir = project(#"
+@ffi.struct(header: "stdio.h", name: "glob_t")
+type GlobT { gl_pathc: U64, gl_pathv: U64, gl_offs: U64 }
+
+@ffi("globfree", header: "glob.h")
+fn c_globfree(g: Ptr[GlobT]) ! () {}
+
+fn main() {
+    with ffi.scope() as s {
+        c_globfree(s.alloc[GlobT]())
+    }
+}
+"#)
+    let r = traced_build(dir, "--no-per-module")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(101), diag(r))
+    assert(!r.err_out.contains("BLINK_FFI_STRUCT_glob_t=glob_t"), diag(r))
+    assert(r.err_out.contains("`stdio.h` declares no complete struct tag and no complete typedef name `glob_t`"), diag(r))
+    assert_eq(spelling_lines(r).len(), 1, diag(r))
+}
+
+let TWO_MODULES = #"
+import std.libc
+
+@ffi.struct(header: "stdlib.h", name: "div_t")
+type DivT { quot: I32, rem: I32 }
+
+@ffi("div", header: "stdlib.h")
+fn c_div(a: I32, b: I32) -> DivT ! () {}
+
+fn main() {
+    let d = c_div(7, 2)
+    io.println("{d.quot} {d.rem} {libc.ERR_INVAL > 0}")
+}
+"#
+
+// Each unit of a per-module build includes the program types header, which holds the
+// mirrors and the headers before them, so the build asks the C compiler once and not once
+// per unit.
+test "a per-module build runs one spelling probe, not one per unit" {
+    let dir = project(TWO_MODULES)
+    let r = traced_build(dir, "--per-module")
+    let run = sh("cd {dir} && ./out/app < /dev/null")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    assert_eq(run.out.trim(), "3 1 true", diag(run))
+    let mut compiles = 0
+    for line in r.err_out.split("\n") {
+        if line.contains("[trace:blink.build.units] compile ") { compiles = compiles + 1 }
+    }
+    assert(compiles >= 2, "the build must have two units: {diag(r)}")
+    let lines = spelling_lines(r)
+    assert_eq(lines.len(), 1, diag(r))
+    assert(lines.get(0).unwrap().ends_with(" -DBLINK_FFI_STRUCT_div_t=div_t"), diag(r))
+}
+
+// Two mirrors can name one header. The probe copies the include lines of the C it asks, so it
+// reads that header once, as the unit does.
+test "a header that two mirrors name is in the probe once" {
+    let dir = project(#"@ffi.struct(header: "stdlib.h", name: "div_t")
+type DivT { quot: I32, rem: I32 }
+@ffi.struct(header: "stdlib.h", name: "ldiv_t")
+type LDivT { quot: I64, rem: I64 }
+
+@ffi("div", header: "stdlib.h")
+fn c_div(a: I32, b: I32) -> DivT ! () {}
+
+fn main() {
+    let d = c_div(7, 2)
+    io.println("{d.quot} {d.rem}")
+}
+"#)
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && {CLEAN_ENV} -u BLINK_ROOT BLINK_CACHE_DIR={dir}/cache $B build --no-per-module --emit c src/main.bl -o out/app < /dev/null")
+    let c = match fs.read("{dir}/out/app.c") {
+        Ok(t) => t
+        Err(_) => ""
+    }
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    let ask = match spelling_ask(c) {
+        Some(a) => a
+        None => {
+            assert(false, "the C has no struct block: {diag(r)}")
+            return
+        }
+    }
+    assert_eq(ask.names, ["div_t", "ldiv_t"])
+    let text = spelling_probe_of(ask).text
+    assert_eq(text.split("#include <stdlib.h>\n").len(), 2, "got: {text}")
+}
+
+// An `@ffi` decl with no params, a non-Void return type and the row `! ()` claims to return
+// a constant. A function that reads hidden C state has this shape, so it gets the warning
+// ZeroArgPureForeign (W0817, §9.1). `@allow` suppresses it and `[lints]` sets its level, as
+// for other lints. `@trusted` does not suppress it, because every `@ffi` decl carries one.
+
+fn lint_probe(path: Str, src: Str, level: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        // compile_to_program resets the [lints] levels, so the level goes in after it.
+        if level != "" { lint_set_override("ZeroArgPureForeign", level) }
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// The W0817 rows reported in the probe file, one per line: severity, code, name,
+// line:col-end_col, message and help, and a `fix` mark when the row carries a fix.
+fn w0817_in(path: Str) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.code == ZERO_ARG_PURE_FOREIGN && d.file == path {
+            let fix = if d.fix_action != "" { " fix" } else { "" }
+            out = out.concat("{d.severity} {d.code} {d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | help: {d.help}{fix}\n")
+        }
+    }
+    out
+}
+
+let STAT_SIZE = "@ffi(\"shim\", \"shim_fs_stat_size\")\n@trusted(audit: \"SHIM-STAT-SIZE\")\nfn c_fs_stat_size() -> Int ! ()\n"
+let HELP = "add `State` to the row, or have the producer return the value\nif the value is a real constant, write `@allow(ZeroArgPureForeign)` on the decl"
+
+test "a zero-arg @ffi decl with a return value and the row `! ()` is ZeroArgPureForeign" {
+    let path = "/tmp/zz_zapf_warns.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "")
+    let got = w0817_in(path)
+    let want = "warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 3:1-32: foreign function `c_fs_stat_size` has no params and the row `! ()` | help: {HELP}\n"
+    assert(got == want, "want:\n{want}got:\n{got}")
+}
+
+test "@allow(ZeroArgPureForeign) on the decl suppresses the warning" {
+    let path = "/tmp/zz_zapf_allow.bl"
+    // The unmarked decl at line 7 shows the lint ran on this file.
+    let src = "@allow(ZeroArgPureForeign)\n@ffi(\"c\", \"getpagesize\")\n@trusted(audit: \"LIBC-GETPAGESIZE\")\nfn c_pagesize() -> Int ! ()\n".concat(STAT_SIZE).concat("fn main() \{ }\n")
+    lint_probe(path, src, "")
+    let got = w0817_in(path)
+    assert(got.starts_with("warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 7:1") && got.split("ZeroArgPureForeign ").len() == 2,
+        "a real constant with @allow gets no warning, got: {got}")
+}
+
+test "an @allow of another lint does not suppress the warning" {
+    let path = "/tmp/zz_zapf_other_allow.bl"
+    lint_probe(path, "@allow(UnusedVariable)\n".concat(STAT_SIZE).concat("fn main() \{ }\n"), "")
+    let got = w0817_in(path)
+    assert(got.contains("ZeroArgPureForeign 4:1"), "only its own name suppresses it, got: {got}")
+}
+
+test "a Void return, a param or a non-empty row gives no warning" {
+    let path = "/tmp/zz_zapf_other_shapes.bl"
+    let src = "@ffi(\"GC_gcollect\")\n@trusted(audit: \"GC-COLLECT\")\nfn c_collect() ! ()\n@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn c_strlen(s: Ptr[U8]) -> Int ! ()\n@ffi(\"shim\", \"shim_fs_stat_kind\")\n@trusted(audit: \"SHIM-STAT-KIND\")\nfn c_fs_stat_kind() -> Int ! State\n".concat(STAT_SIZE).concat("fn main() \{ }\n")
+    lint_probe(path, src, "")
+    let got = w0817_in(path)
+    // Only the control decl at line 12 warns.
+    assert(got.starts_with("warning {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 12:1") && got.split("ZeroArgPureForeign ").len() == 2,
+        "only the zero-arg, non-Void, `! ()` shape warns, got: {got}")
+}
+
+test "the [lints] level `error` makes the warning an error" {
+    let path = "/tmp/zz_zapf_level_error.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "error")
+    let got = w0817_in(path)
+    assert(got.starts_with("error {ZERO_ARG_PURE_FOREIGN} ZeroArgPureForeign 3:1"), "the level applies, got: {got}")
+}
+
+test "the [lints] level `off` removes the warning" {
+    let path = "/tmp/zz_zapf_level_off.bl"
+    lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "off")
+    let got = w0817_in(path)
+    assert(got == "", "the level applies, got: {got}")
+}
