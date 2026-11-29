@@ -1,0 +1,3170 @@
+// How the expression stage of codegen lowers values: literals, names, operators, aggregates,
+// carriers, interpolation, value blocks and its refusals. The sections share one file so that the
+// corpus builds and links the compiler front end once for all of them.
+
+import lower_test_helpers.{
+    probe, rhs_of, assert_kind, assert_eq_str, assert_shape, assert_verifies, assert_ice,
+    assert_ice_saying, ice_count, probe_but, assert_refused_saying, shape, last_ice,
+    last_ice_code,
+}
+import ir.{
+    IrKind, ir_c_name, ir_c_spelling, ir_kid, ir_node_count, ir_kops_table, ir_tid,
+    ir_kid_count, ir_reset, ir_expr_stmt,
+}
+import cg_expr.{
+    lower_expr, cg_expr_pending_count, cg_expr_take_pending, cg_expr_set_return_type,
+    cg_expr_register_value, cg_expr_reset, cg_expr_push_pending, lower_value_as_text,
+    cg_expr_is_registered, cg_expr_value_count, cg_expr_drop_values,
+}
+import layout.{
+    layout_take_typedefs, container_slot_spelling, tid_of_node, layout_reset, bind_binder,
+    binder_scope_pop, binder_scope_push, binder_scope_push_detached, current_binder_scope,
+}
+import diagnostics.{Diag, diag_entries, diag_reset}
+import mono.{run_mono}
+import cname.{cname_reset, c_str_const, c_test_propagate_name}
+import cg_print.{print_reset, print_take, print_block_body}
+import cg_reg.{cg_reg_reset, cg_reg_build}
+import cg_decl.{cg_decl_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{
+    cg_probe_compile, cg_ice_count, cg_report_ices, cg_text_occurrences, cg_probe_ices_named,
+}
+import cg_eff.{cg_eff_pending_thunks}
+import typecheck.{tc_type_str, TYPE_INT}
+import parser.{
+    node_obj, node_elements, node_args, sublist_get, node_count, node_kind, node_name,
+    node_body,
+}
+import ast.{NodeKind}
+import cg_stmt.{cg_stmt_reset, lower_fn, lower_block}
+import std.fs
+import std.io
+
+// Tuples, structs, lists and the ways a value is read out of them.
+
+fn src_aggregates() -> Str {
+    #"type Point { x: Int, y: Int }
+type Sized { w: Int, h: Int = 7 }
+type Colour { Red, Green }
+fn main() {
+    let tup = (1, "a")
+    let first = tup.0
+    let second = tup.1
+    let p = Point { y: 2, x: 1 }
+    let px = p.x
+    let d = Sized { w: 3 }
+    let list = [1, 2, 3]
+    let floats = [1.5, 2.5]
+    let texts = ["a", "b"]
+    let red = Colour.Red
+    let base = Point { x: 1, y: 2 }
+    let moved = Point { x: 9, ..base }
+    let sbase = Sized { w: 3, h: 4 }
+    let scopy = Sized { w: 5, ..sbase }
+    let _keep = [first]
+    let _keep2 = [second]
+    let _keep3 = [px, d.w, list.len(), floats.len(), texts.len()]
+    let _keep5 = [red, Colour.Green]
+    let _keep6 = [moved.y, scopy.h]
+}
+"#
+}
+
+test "a tuple literal writes its elements in order into the tuple typedef" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("tup"))
+        assert_kind("kind", id, IrKind.TupleNew)
+        assert_shape("shape", id, "TupleNew(Const, Const)")
+        assert_verifies("verify", id)
+        assert(layout_take_typedefs().len() > 0)
+    }
+}
+
+test "a tuple index reads the positional member of its own element type" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let first = lower_expr(rhs_of("first"))
+        assert_kind("kind", first, IrKind.FieldGet)
+        assert_eq_str("member", ir_c_name(first), "_0")
+        assert_eq_str("type", ir_c_spelling(first), "int64_t")
+        let second = lower_expr(rhs_of("second"))
+        assert_eq_str("member", ir_c_name(second), "_1")
+        assert_eq_str("type", ir_c_spelling(second), "const char*")
+    }
+}
+
+test "a struct literal is written in declaration order, not in source order" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("p"))
+        assert_kind("kind", id, IrKind.StructNew)
+        assert_shape("shape", id, "StructNew(Const, Const)")
+        assert_eq_str("x first", ir_c_name(ir_kid(id, 0)), "1")
+        assert_eq_str("y second", ir_c_name(ir_kid(id, 1)), "2")
+    }
+}
+
+test "a field the literal leaves out takes the declared default" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("d"))
+        assert_shape("shape", id, "StructNew(Const, Const)")
+        assert_eq_str("default", ir_c_name(ir_kid(id, 1)), "7")
+    }
+}
+
+test "a struct field read names the field on the receiver" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("px"))
+        assert_kind("kind", id, IrKind.FieldGet)
+        assert_eq_str("member", ir_c_name(id), "b_x")
+        assert_shape("shape", id, "FieldGet(VarRef)")
+    }
+}
+
+test "a list literal gives its elements to the runtime constructor" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("list"))
+        assert_kind("kind", id, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(id), "blink_list_new_atomic")
+        // Each element enters a slot, and a slot is one pointer-wide cell. An Int is word sized
+        // and is not a pointer, so it is spelled as an integer of the cell's width and then as
+        // the cell. The stage that owns that form is the one a push and a read ask.
+        assert_shape("shape", id,
+            "ContainerNew(Cast(Cast(Const)), Cast(Cast(Const)), Cast(Cast(Const)))")
+        assert_eq_str("the cell", ir_c_spelling(ir_kid(id, 0)), container_slot_spelling())
+        assert_eq_str("the word", ir_c_spelling(ir_kid(ir_kid(id, 0), 0)), "intptr_t")
+    }
+}
+
+test "a float element is copied to the heap, because a double must not be punned through the cell" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("floats"))
+        assert_kind("kind", id, IrKind.ContainerNew)
+        assert_shape("shape", id, "ContainerNew(Box(Const), Box(Const))")
+        assert_eq_str("the address", ir_c_spelling(ir_kid(id, 0)), "double*")
+    }
+}
+
+test "a pointer element takes the cell and no word, because it is already the cell's width" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("texts"))
+        assert_kind("kind", id, IrKind.ContainerNew)
+        assert_shape("shape", id, "ContainerNew(Cast(Const), Cast(Const))")
+        assert_eq_str("the cell", ir_c_spelling(ir_kid(id, 0)), container_slot_spelling())
+    }
+}
+
+test "an ordinal variant is a constant, not a field read" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("red"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("tag", ir_c_name(id), "blink_4Colour_Red")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+test "a spread fills every field the literal does not name, reading the source once" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("moved"))
+        assert_kind("kind", id, IrKind.StructNew)
+        assert_shape("shape", id, "StructNew(Const, FieldGet(VarRef))")
+        assert_eq_str("named field wins", ir_c_name(ir_kid(id, 0)), "9")
+        assert_eq_str("the rest comes from the source", ir_c_name(ir_kid(id, 1)), "b_y")
+        assert_eq(cg_expr_pending_count(), 1)
+    }
+}
+
+test "a spread outranks a field default, because the source's value is the one asked for" {
+    with handler Diag {} {
+        probe("cg_expr_agg", src_aggregates())
+        let id = lower_expr(rhs_of("scopy"))
+        assert_shape("shape", id, "StructNew(Const, FieldGet(VarRef))")
+        assert_eq_str("h read from the source", ir_c_name(ir_kid(id, 1)), "b_h")
+    }
+}
+
+// Option and Result: the tag, the member, the box, and the two propagating operators.
+
+fn src_carriers() -> Str {
+    #"type Big { a: Int, b: Int, c: Int }
+fn opt_chain() -> Option[Int] {
+    let inner: Option[Int] = Some(1)
+    let got = inner?
+    Some(got)
+}
+fn res_chain() -> Result[Int, Str] {
+    let inner2: Result[Int, Str] = Ok(1)
+    let got2 = inner2?
+    Ok(got2)
+}
+fn touch() {
+}
+fn main() {
+    let none: Option[Int] = None
+    let some: Option[Int] = Some(1)
+    let ok: Result[Int, Str] = Ok(2)
+    let err: Result[Int, Str] = Err("bad")
+    let big: Option[Big] = Some(Big { a: 1, b: 2, c: 3 })
+    let _keep = [none, some]
+    let _keep2 = [ok, err]
+    let _keep3 = [big]
+    let _keep4 = [opt_chain()]
+    let unit: Result[Void, Str] = Ok(())
+    let acted: Result[Void, Str] = Ok(touch())
+    let _keep5 = [res_chain()]
+    let _keep6 = [unit, acted]
+}
+"#
+}
+
+test "None writes the tag alone, with no member" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("none"))
+        assert_kind("kind", id, IrKind.CarrierWrap)
+        assert_eq_str("member", ir_c_name(id), "")
+        assert_shape("shape", id, "CarrierWrap(Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "Some writes tag one into the value member" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("some"))
+        assert_kind("kind", id, IrKind.CarrierWrap)
+        assert_eq_str("member", ir_c_name(id), "value")
+        assert_shape("shape", id, "CarrierWrap(Const, Const)")
+        assert_eq_str("tag", ir_c_name(ir_kid(id, 0)), "1")
+    }
+}
+
+test "Ok writes tag zero into the ok member and Err tag one into the err member" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let ok = lower_expr(rhs_of("ok"))
+        assert_eq_str("ok member", ir_c_name(ok), "ok")
+        assert_eq_str("ok tag", ir_c_name(ir_kid(ok, 0)), "0")
+        let err = lower_expr(rhs_of("err"))
+        assert_eq_str("err member", ir_c_name(err), "err")
+        assert_eq_str("err tag", ir_c_name(ir_kid(err, 0)), "1")
+    }
+}
+
+test "an Option payload too wide for a word is boxed on the heap" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("big"))
+        assert_shape("shape", id, "CarrierWrap(Const, Box(StructNew(Const, Const, Const)))")
+        assert_eq_str("box type", ir_c_spelling(ir_kid(id, 1)), "blink_4Big*")
+        assert_verifies("verify", id)
+    }
+}
+
+// The help text of the refusal named, read from the record rather than from a seam, so
+// the two owners it must name stay pinned.
+fn help_of_ice(name: Str) -> Str {
+    let mut found = ""
+    for d in diag_entries {
+        if d.severity == "ice" && d.name == name { found = d.help }
+    }
+    found
+}
+
+// A body is told its result before it lowers, and the teller is whichever stage owns the
+// body. Naming one of them in the refusal sends a reader who hit this inside a closure to
+// read the function the closure sits in, which is not the body that was missing a result.
+test "a question mark with no result set for the body names both stages that set one" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("got"))
+        assert_ice_saying("refusal", id, "TryWithoutReturnType", "the body being lowered")
+        let help = help_of_ice("TryWithoutReturnType")
+        assert(help.contains("statement stage"))
+        assert(help.contains("closure thunk"))
+    }
+}
+
+test "the question operator returns None early and answers the payload" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let node = rhs_of("got")
+        cg_expr_set_return_type(tid_of_node(rhs_of("inner")))
+        let id = lower_expr(node)
+        assert_kind("value", id, IrKind.CarrierUnwrap)
+        assert_eq_str("member", ir_c_name(id), "value")
+        let pending = cg_expr_take_pending(0)
+        assert_eq(pending.len(), 2)
+        assert_shape("guard", pending.get(1).unwrap(),
+            "If(Binary(CarrierTag(VarRef), Const), Block(Return(CarrierWrap(Const))))")
+    }
+}
+
+test "the question operator on a Result carries the error arm into the caller's carrier" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let node = rhs_of("got2")
+        cg_expr_set_return_type(tid_of_node(rhs_of("inner2")))
+        let id = lower_expr(node)
+        assert_eq_str("member", ir_c_name(id), "ok")
+        let pending = cg_expr_take_pending(0)
+        assert_shape("guard", pending.get(1).unwrap(),
+            "If(Binary(CarrierTag(VarRef), Const), Block(Return(CarrierWrap(Const, CarrierUnwrap(VarRef)))))")
+    }
+}
+
+test "the unit success writes the ok member and its tag" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("unit"))
+        assert_kind("kind", id, IrKind.CarrierWrap)
+        assert_eq_str("member", ir_c_name(id), "ok")
+        assert_shape("shape", id, "CarrierWrap(Const, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "the unit value is the placeholder word, not a compound literal with no members" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("unit"))
+        assert_shape("shape", id, "CarrierWrap(Const, Const)")
+        assert_eq_str("placeholder", ir_c_name(ir_kid(id, 1)), "0")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+test "a Void payload still runs, because the expression that produced it may act" {
+    with handler Diag {} {
+        probe("cg_expr_carrier", src_carriers())
+        let id = lower_expr(rhs_of("acted"))
+        assert_shape("wrap", id, "CarrierWrap(Const, Const)")
+        let pending = cg_expr_take_pending(0)
+        assert_eq(pending.len(), 1)
+        assert_shape("hoisted call", pending.get(0).unwrap(), "ExprStmt(CallDirect)")
+    }
+}
+
+// `channel.new[T](buffer: n)` parses to its own node, not a Call, and no expression arm
+// lowered it. It is the runtime channel constructor with the buffer and the element's size,
+// because the ring holds each element inline, so each construction in the unit is one call
+// to that constructor.
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got {got} want {want}")
+    }
+    assert_eq(got, want)
+}
+
+fn probe_src() -> Str {
+    #"fn main() {
+    let ch = channel.new[Int](buffer: 4)
+    let n = 2
+    let names = channel.new[Str](buffer: n)
+}
+"#
+}
+
+fn standalone_cfg_channel_new() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn unit_text() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Codegen {}, handler Diag {} {
+        let path = "build/cg_expr_channel_new_probe.bl"
+        let program = cg_probe_compile(path, probe_src())
+        let _ = fs.delete(path)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        generate(program, standalone_cfg_channel_new())
+    }
+}
+
+test "each channel construction is one call to the sized runtime constructor" {
+    let text = unit_text()
+    cg_report_ices("generate")
+    assert_eq_int("ICEs while generating the unit", cg_ice_count(), 0)
+    assert_eq_int("runtime constructor calls", cg_text_occurrences(text, "blink_channel_new_sized(4, sizeof(int64_t))"), 1)
+    assert_eq_int("constructor calls of any argument", cg_text_occurrences(text, "blink_channel_new_sized("), 2)
+    assert_eq_int("unsized constructor calls", cg_text_occurrences(text, "blink_channel_new("), 0)
+}
+
+// A closure literal reaching the expression stage. The record and the thunk behind it are
+// the effect stage's to build; this file is about the one step before that, which is that a
+// closure in expression position is routed there at all rather than refused.
+//
+// Every test starts at lower_expr, the entry a statement reaches. A test that called the
+// effect stage directly would pass whether or not the dispatch arm exists, which is the
+// only thing this file is here to prove.
+
+fn src_closures() -> Str {
+    #"fn main() {
+    let plain = fn(x: Int) -> Int { x + 1 }
+    let held = 1.5
+    let capturing = fn(y: Float) -> Float { y + held }
+    let _keep = plain(1)
+    let _kept = capturing(2.0)
+}
+"#
+}
+
+test "a closure literal in expression position lowers to a closure record" {
+    with handler Diag {} {
+        probe("cg_expr_closure", src_closures())
+        let id = lower_expr(rhs_of("plain"))
+        assert_kind("closure value", id, IrKind.ClosureNew)
+        assert_verifies("verify", id)
+    }
+}
+
+// The record names a function the IR does not carry, so the definition has to be waiting
+// somewhere for the driver to print. One literal is one definition: a stage that queued
+// none would name a function nothing defines, and one that queued two would define it twice.
+test "lowering a closure literal queues exactly one thunk for the driver" {
+    with handler Diag {} {
+        probe("cg_expr_closure", src_closures())
+        let before = cg_eff_pending_thunks()
+        let id = lower_expr(rhs_of("plain"))
+        assert_kind("closure value", id, IrKind.ClosureNew)
+        assert_eq(cg_eff_pending_thunks(), before + 1)
+    }
+}
+
+// This probe lowers one expression, so nothing recorded whether the captured binding can
+// be assigned, and a capture that might be shared is refused. Routing a closure to the
+// stage that builds it must carry that refusal through rather than turn an unbuildable
+// closure into a record with a capture list it cannot spell. Nothing may be queued for it
+// either: a queued definition for a record no expression produced is a definition whoever
+// drains the queue would have to print for a caller that does not exist.
+test "a closure refused for its capture carries the refusal through and queues no thunk" {
+    with handler Diag {} {
+        probe("cg_expr_closure", src_closures())
+        let before = cg_eff_pending_thunks()
+        assert_ice_saying("capture", lower_expr(rhs_of("capturing")),
+            "CaptureMutabilityNotRecorded", "records no mutability")
+        assert_eq(cg_eff_pending_thunks(), before)
+    }
+}
+
+// What a container literal puts in each slot. A slot is one pointer-wide cell, and an
+// element enters it in one of three forms. A value that is already a pointer is spelled as
+// the cell and nothing more. A word-sized value that is not a pointer is first spelled as an
+// integer of the cell's width, then as the cell, because C converts a kind or a width in one
+// step and not both. Anything else is copied to the heap and the cell holds the address.
+//
+// The literal is not a second way into that cell. A push writes the same slot and a read
+// takes the value out of it, so all three ask the layout layer and none of them decides for
+// itself. A literal that converted where the read does not would fill a list whose elements
+// give back other values than the ones written, and no stage between the two could detect it.
+
+// The outermost conversion of every element. It is read from the producer the lowering
+// reads it from, because a test that spelled the cell for itself would still pass if the
+// two ever disagreed, which is the one failure worth catching here.
+fn assert_reaches_the_cell(label: Str, built: Int) ! IO.Print {
+    assert_eq_str(label, ir_c_spelling(built), container_slot_spelling())
+}
+
+fn src_slots() -> Str {
+    #"type Point { x: Int, y: Int }
+type Colour { Red, Green }
+fn main() {
+    let ints = [1, 2, 3]
+    let words = ["a", "b"]
+    let reals = [1.5, 2.5]
+    let flags = [true, false]
+    let hues = [Colour.Red, Colour.Green]
+    let points = [Point { x: 1, y: 2 }]
+    let opts = [Some(1), None]
+    let empty: List[Int] = []
+    let _keep = [ints.len(), words.len(), reals.len(), flags.len()]
+    let _keep2 = [hues.len(), points.len(), opts.len(), empty.len()]
+}
+"#
+}
+
+// An Int is the width of a pointer on every target this compiler builds for, but it is an
+// integer and the cell is a pointer. The integer of the cell's width separates the two
+// conversions.
+test "an integer element is spelled as the cell's own integer before the cell" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let id = lower_expr(rhs_of("ints"))
+        assert_kind("kind", id, IrKind.ContainerNew)
+        assert_shape("shape", id, "ContainerNew(Cast(Cast(Const)), Cast(Cast(Const)), Cast(Cast(Const)))")
+        let first = ir_kid(id, 0)
+        assert_reaches_the_cell("the cell", first)
+        assert_eq_str("the width between", ir_c_spelling(ir_kid(first, 0)), "intptr_t")
+        assert_eq_str("the element", ir_c_name(ir_kid(ir_kid(first, 0), 0)), "1")
+        assert_verifies("verify", id)
+    }
+}
+
+// A Str is a pointer and is already the cell's width, so an integer between the two would
+// convert a pointer to an integer and back to no effect.
+test "a pointer element is spelled as the cell once, with no integer between" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let id = lower_expr(rhs_of("words"))
+        assert_shape("shape", id, "ContainerNew(Cast(Const), Cast(Const))")
+        assert_reaches_the_cell("the cell", ir_kid(id, 0))
+        assert_verifies("verify", id)
+    }
+}
+
+// A double read back through an integer is a different number, so layout answers a pointer
+// for a Float and the literal copies the value to the heap.
+test "a float element is copied to the heap and the address enters the slot" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let id = lower_expr(rhs_of("reals"))
+        assert_shape("shape", id, "ContainerNew(Box(Const), Box(Const))")
+        assert_eq_str("the slot's pointer", ir_c_spelling(ir_kid(id, 0)), "double*")
+        assert_verifies("verify", id)
+    }
+}
+
+// A struct is wider than one cell. The form is the one a Float takes, for the other reason:
+// a Float is word-sized and a struct is not.
+test "a struct element too wide for one cell is copied to the heap" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let id = lower_expr(rhs_of("points"))
+        assert_shape("shape", id, "ContainerNew(Box(StructNew(Const, Const)))")
+        assert_eq_str("the slot's pointer", ir_c_spelling(ir_kid(id, 0)), "blink_4Point*")
+        assert_verifies("verify", id)
+    }
+}
+
+// An Option over an Int holds a tag and a payload, which is wider than one cell. An Option
+// is not boxed for being an Option: one over an opaque handle is the handle itself and is
+// word-sized, so the form is read from the layout and not from the kind.
+test "a carrier element wider than one cell is copied to the heap" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let id = lower_expr(rhs_of("opts"))
+        assert_shape("shape", id, "ContainerNew(Box(CarrierWrap(Const, Const)), Box(CarrierWrap(Const)))")
+        assert_eq_str("the slot's pointer", ir_c_spelling(ir_kid(id, 0)), "blink_Option_int*")
+        assert_verifies("verify", id)
+    }
+}
+
+// A Bool and an ordinal variant are word-sized values that are not pointers, so both take
+// the integer. Naming them pins the form to the slot and not to the Int type.
+test "a bool and an ordinal variant take the same integer an Int takes" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let flags = lower_expr(rhs_of("flags"))
+        assert_shape("bools", flags, "ContainerNew(Cast(Cast(Const)), Cast(Cast(Const)))")
+        assert_eq_str("the width between", ir_c_spelling(ir_kid(ir_kid(flags, 0), 0)), "intptr_t")
+        assert_verifies("verify bools", flags)
+        let hues = lower_expr(rhs_of("hues"))
+        assert_shape("ordinals", hues, "ContainerNew(Cast(Cast(Const)), Cast(Cast(Const)))")
+        assert_eq_str("the width between", ir_c_spelling(ir_kid(ir_kid(hues, 0), 0)), "intptr_t")
+        assert_verifies("verify ordinals", hues)
+    }
+}
+
+// A literal with no elements names the element type and fills no slot. The constructor is
+// still built, and it refuses nothing: a slot that is never filled cannot decline.
+test "an empty literal converts nothing and refuses nothing" {
+    with handler Diag {} {
+        probe("cg_expr_slots", src_slots())
+        let before = ice_count()
+        let id = lower_expr(rhs_of("empty"))
+        assert_kind("kind", id, IrKind.ContainerNew)
+        assert_shape("shape", id, "ContainerNew")
+        assert_eq(ice_count(), before)
+        assert_verifies("verify", id)
+    }
+}
+
+fn src_unspellable_element() -> Str {
+    #"fn hold[T](v: T) -> Int {
+    let xs = [v]
+    xs.len()
+}
+fn main() {
+    let _keep = hold(1)
+}
+"#
+}
+
+// An element whose type never resolved has no layout to enter a slot by, so the literal
+// refuses by the name of that gap rather than filling the cell in the form the raw value
+// happens to carry. The name is the one the read route refuses under, because the gap is the
+// same one: neither route can shape a slot the layout layer declined.
+//
+// The count of arena nodes does not move. The slot is shaped before the element is lowered,
+// so a refusal leaves no operand behind that nothing names.
+test "an element with no slot form is refused by name and strands no node" {
+    with handler Diag {} {
+        probe("cg_expr_slots_unspellable", src_unspellable_element())
+        let before = ir_node_count()
+        assert_ice_saying("refused", lower_expr(rhs_of("xs")),
+            "UnspellableElementType", "container element has no C layout")
+        assert_eq(ir_node_count(), before)
+    }
+}
+
+fn src_two_unspellable_elements() -> Str {
+    #"fn hold[T](v: T) -> Int {
+    let xs = [v, v]
+    xs.len()
+}
+fn main() {
+    let _keep = hold(1)
+}
+"#
+}
+
+// Every element of one literal has the same type, so every element after the first would
+// report the same gap for the same reason. One cause is one refusal: the loop stops at the
+// first element it cannot build. A reader given the same sentence once per element cannot
+// tell one gap from several.
+test "a literal with two unspellable elements refuses once, not once per element" {
+    with handler Diag {} {
+        probe("cg_expr_slots_two_unspellable", src_two_unspellable_elements())
+        assert_ice_saying("refused once", lower_expr(rhs_of("xs")),
+            "UnspellableElementType", "container element has no C layout")
+    }
+}
+
+// Where the expression stage stops owning a shape and the call stage takes it. Every test
+// here starts at lower_expr, the entry a statement actually reaches, and asserts the tree
+// cg_call builds. A test that called the seam directly would pass with the wiring absent.
+
+fn src_calls() -> Str {
+    #"import std.io
+
+@derive(Eq)
+type Point { x: Int, y: Int }
+
+trait Shown { fn shown(self) -> Int }
+
+impl Shown for Point {
+    fn shown(self) -> Int { self.x }
+}
+
+fn twice(n: Int) -> Int { n + n }
+
+fn counted() -> Int ! IO { 1 }
+
+fn effectful() -> Int ! IO {
+    let raised = counted()
+    raised
+}
+
+fn main() {
+    let plain = twice(3)
+    let one = Point { x: 1, y: 2 }
+    let two = Point { x: 1, y: 3 }
+    let viewed = one.shown()
+    let same = one == two
+    let differs = one != two
+    let nums = [1, 2, 3]
+    let copied = [..nums, 9]
+    let boxed = fn() -> Int { 1 }
+    let called = boxed()
+    assert(called >= 0)
+    let bare_map: Map[Int, Int] = Map()
+    let _keep = [plain, viewed, called]
+    let _keep2 = [same, differs]
+    let _keep3 = [copied.len(), two.y, bare_map.len()]
+}
+"#
+}
+
+fn src_display() -> Str {
+    #"import std.traits
+
+type Wrapped { n: Int }
+
+impl Display for Wrapped {
+    fn fmt(self, sb: StringBuilder) { sb.write("w") }
+}
+
+fn main() {
+    let shown_once = Wrapped { n: 1 }
+    let text = "{shown_once}"
+    let pair = (1, 2)
+    let paired = "{pair}"
+    let _keep = [text, paired]
+}
+"#
+}
+
+test "a free call lowered as an expression is the direct call the call stage builds" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let id = lower_expr(rhs_of("plain"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_2twice")
+        assert_shape("shape", id, "CallDirect(Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a method call lowered as an expression passes the receiver as the first argument" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let id = lower_expr(rhs_of("viewed"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6Point_Shown_shown")
+        assert_shape("shape", id, "CallDirect(VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a struct equality reaches the derived eq method with both operands lowered" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let id = lower_expr(rhs_of("same"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_84Point_eq")
+        assert_shape("shape", id, "CallDirect(VarRef, VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a struct inequality reaches the same derived method under a negation" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let id = lower_expr(rhs_of("differs"))
+        assert_kind("kind", id, IrKind.Unary)
+        assert_shape("shape", id, "Unary(CallDirect(VarRef, VarRef))")
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_84Point_eq")
+        assert_verifies("verify", id)
+    }
+}
+
+test "an interpolation hole with no printf form reaches its own display dispatcher" {
+    with handler Diag {} {
+        probe("cg_expr_delegates_display", src_display())
+        let id = lower_expr(rhs_of("text"))
+        assert_shape("shape", id, "CallRuntime(Const, CallDirect(VarRef))")
+        assert_eq_str("hole", ir_c_name(ir_kid(id, 1)), "blink_6Wrapped_Display_display")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a spread element of a container literal is built by the stage that owns the copy" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let built = lower_expr(rhs_of("copied"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_kind("spread kid", ir_kid(built, 0), IrKind.ContainerSpread)
+        assert_eq_str("extend", ir_c_name(ir_kid(built, 0)), "blink_list_extend")
+        assert_verifies("copied", built)
+    }
+}
+
+
+// The claim was that the REFUSAL is delegated too: this stage hands the call over and lets
+// the call stage build or name what it cannot finish, rather than reporting a shape of its
+// own. A bare `Map()` used to be the standing example (is_builtin_fn knows the name, but
+// the call stage had no runtime-ctor row for it); it now builds, reading the runtime
+// constructor and the key's operations table off the same tid a qualified `Map.new()`
+// would, so this test instead pins that the BUILD was delegated: the tree this stage's own
+// lower_expr answers for a bare `Map()` is the call stage's ContainerNew, not a shape
+// lower_expr assembled itself.
+test "a call this stage hands over is built by the call stage, not assembled here" {
+    with handler Diag {} {
+        probe("cg_expr_delegates", src_calls())
+        let built = lower_expr(rhs_of("bare_map"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_map_new")
+        assert(ir_kops_table(built) != "")
+        assert_verifies("bare_map", built)
+        let mut refusals = 0
+        for d in diag_entries {
+            let is_stage_gap = d.severity == "ice" && d.name == "CodegenStageNotBuilt"
+            let mentions_this_call = d.message.contains("free call") || d.message.contains("Map()")
+            if is_stage_gap && mentions_this_call { refusals = refusals + 1 }
+        }
+        assert_eq(refusals, 0)
+    }
+}
+
+// A tuple has no impl for the call stage to call, so this stage renders it from its
+// elements and hands nothing over.
+test "a hole typecheck shows structurally, with no impl to call, is rendered by this stage" {
+    with handler Diag {} {
+        probe("cg_expr_delegates_display", src_display())
+        let id = lower_expr(rhs_of("paired"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%s"))
+        let shown = ir_kid(id, 1)
+        assert_kind("tuple text", shown, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(shown), "blink_str_format")
+        assert_eq_str("tuple format", ir_c_name(ir_kid(shown, 0)), c_str_const("(%lld, %lld)"))
+        assert_verifies("verify", id)
+    }
+}
+
+// `#embed` is a compile-time file read. The bytes become one string constant, so nothing
+// about the file survives into the generated program: no array declaration, no runtime
+// read, no name for a later stage to declare.
+//
+// The thing that is easy to get wrong and is pinned here is the path: it is written
+// relative to the source file that holds the `#embed`, not to the directory the compiler
+// runs in, because the stdlib registry writes every one of its paths that way.
+
+let data_path = "../tests/test_embed_data.txt"
+
+fn src_embed() -> Str {
+    "fn main() \{\n    let text = #embed(\"{data_path}\")\n\}\n"
+}
+
+fn sibling_src() -> Str {
+    "fn main() \{\n    let sib = #embed(\"cg_expr_embed_sibling.txt\")\n\}\n"
+}
+
+test "an embedded file is one string constant holding the file's bytes" {
+    with handler Diag {} {
+        probe("cg_expr_embed", src_embed())
+        let id = lower_expr(rhs_of("text"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+        assert_eq_str("text", ir_c_name(id), c_str_const("Hello from embedded file!\nLine 2 with \"quotes\" and \{braces\}.\n"))
+        assert_verifies("verify", id)
+    }
+}
+
+test "the path is read relative to the file holding the #embed, not the process directory" {
+    with handler Diag {} {
+        fs.write("build/cg_expr_embed_sibling.txt", "sibling\n").unwrap()
+        probe("cg_expr_embed_sibling", sibling_src())
+        let id = lower_expr(rhs_of("sib"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), c_str_const("sibling\n"))
+    }
+}
+
+// A path that names no file is proved in
+// tests/test_diagnostics_loader_reports_a_missing_embed_target.bl. The loader reports it
+// and stops, so a probe never reaches the lowering stage's own check of the same path.
+
+// A spread over a GENERIC struct instance. The field the literal does not name is copied
+// from the source, and the copy has to carry the field's type AT THIS INSTANCE — Int for a
+// ZzHold[Int] — not the declaration's type parameter.
+//
+// The declared reader normalises an instance tid back to the base declaration on purpose,
+// because binding a spread's parameters needs the un-substituted form. Codegen needs the
+// opposite answer: a FieldGet stamped with a bare type parameter names no C type, so the
+// emitted read has no width and mono never sees an instance to register.
+
+fn src_spread_field() -> Str {
+    #"type ZzHold[T] { value: T, tag: Int }
+type ZzFlat { value: Int, tag: Int }
+fn zzsource() -> ZzHold[Int] { ZzHold { value: 7, tag: 1 } }
+fn zzflat() -> ZzFlat { ZzFlat { value: 7, tag: 1 } }
+fn main() {
+    let zzbase = zzsource()
+    let zzmoved = ZzHold { tag: 2, ..zzbase }
+    let zzfbase = zzflat()
+    let zzfmoved = ZzFlat { tag: 2, ..zzfbase }
+    let _keep = [zzmoved.value, zzfmoved.value]
+}
+"#
+}
+
+// The FieldGet the spread produced for `value`. Fields come out in declaration order and
+// the literal names only `tag`, so the first field of the StructNew is the spread's copy.
+fn spread_copy_of(binding: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let id = lower_expr(rhs_of(binding))
+        assert_kind("kind", id, IrKind.StructNew)
+        assert_shape("shape", id, "StructNew(FieldGet(VarRef), Const)")
+        assert_eq_str("the copied field", ir_c_name(ir_kid(id, 0)), "b_value")
+        ir_kid(id, 0)
+    }
+}
+
+test "a spread over a generic instance copies the field at the instance type" {
+    probe("cg_expr_gen_spread", src_spread_field())
+    let got = ir_tid(spread_copy_of("zzmoved"))
+    assert_eq_str("field type", tc_type_str(got), tc_type_str(TYPE_INT))
+    assert_eq(got, TYPE_INT)
+}
+
+test "the non-generic twin copies the same field the same way" {
+    probe("cg_expr_gen_spread", src_spread_field())
+    assert_eq(ir_tid(spread_copy_of("zzfmoved")), TYPE_INT)
+}
+
+// What lowering refuses. Every miss here is an internal error with a name and a node; none
+// of them is a guess, a default type or a placeholder value.
+
+fn src_ice() -> Str {
+    #"type Colour { Red, Green }
+fn wrap[T](v: T) -> Option[T] {
+    let held = Some(v)
+    held
+}
+fn plus(first: Int, -- step: Int) -> Int { first + step }
+fn same[T: Eq](a: T, b: T) -> Bool {
+    let alike = a == b
+    alike
+}
+fn main() {
+    let red = Colour.Red
+    let list = [1, 2, 3]
+    let at = 0
+    let looked = list.get(at)
+    let f = fn(x: Int) -> Int { x + 1 }
+    let called = f(1)
+    assert(called >= 0)
+    let m = at.to_str()
+    let bare_map: Map[Int, Int] = Map()
+    let branch = if called > 0 { 1 } else { 2 }
+    let span = 1..3
+    let named = plus(1, step: 2)
+    let copied = [..list, 4]
+    let _keep = [red, Colour.Green]
+    let _keep2 = [at, branch, named]
+    let _keep6 = [span]
+    let _keep3 = [copied.len(), bare_map.len()]
+    let _keep4 = [m]
+    let _keep5 = [looked.is_some()]
+}
+"#
+}
+
+test "an expression carrying no type refuses to lower" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let type_name = node_obj(rhs_of("red"))
+        assert_ice_saying("bare type name", lower_expr(type_name), "NoTypeForNode",
+            "reached layout with no recorded type")
+    }
+}
+
+test "a carrier whose payload is still a type parameter refuses to lower" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        assert_ice_saying("generic Some", lower_expr(rhs_of("held")), "UnspellableExprType",
+            "no C layout")
+    }
+}
+
+// This file's other tests say a gap is refused out loud. This one says the opposite of the
+// same rule: a read that IS built answers a value and records nothing, because a stage that
+// quietly recorded an internal error and answered anyway would read as built from outside.
+test "a built element read answers a value and records no internal error" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let before = ice_count()
+        let id = lower_expr(rhs_of("looked"))
+        assert_kind("element read", id, IrKind.VarRef)
+        assert_eq(ice_count(), before)
+    }
+}
+
+// The other half of this file's rule, as for the element read above: a stage that quietly
+// recorded an internal error and answered anyway would read as built from outside.
+test "a built closure value answers a record and records no internal error" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let before = ice_count()
+        let id = lower_expr(rhs_of("f"))
+        assert_kind("closure value", id, IrKind.ClosureNew)
+        assert_eq(ice_count(), before)
+    }
+}
+
+// The method here has to be one no impl block declares, and one no seam claims by name. A
+// method a stdlib impl declares, `len` among them, now reaches the body that impl writes,
+// `get` is the name the checked element read answers to, and `contains` is the name the
+// element scan answers to, so any of them would stop measuring the refusal this test is
+// about. Map and Set both have a table arm now, so their methods no longer measure it
+// either. `Int.to_str` is the stable choice: how a scalar renders itself is held open by a
+// spec question, so no slice can claim it until that question is answered.
+//
+// The free call used to be a bare `Map()`: is_builtin_fn knows the name, but the
+// runtime-ctor table this stage reads a bare constructor from carried no row for it. It now
+// builds, reading the runtime constructor and the key's operations table off the same tid a
+// qualified `Map.new()` would, so this half of the test instead pins that the build was
+// delegated to the call stage rather than assembled here. `assert` no longer measures this
+// either: it now answers its own named refusal instead of the generic one, and a closure
+// value now calls through its own `fn_ptr` rather than refusing.
+test "a call this build delegates is built, and a method call it cannot dispatch is refused" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let built = lower_expr(rhs_of("bare_map"))
+        assert_kind("free call", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_map_new")
+        assert(ir_kops_table(built) != "")
+        assert_verifies("bare_map", built)
+        let mut refusals = 0
+        for d in diag_entries {
+            let is_stage_gap = d.severity == "ice" && d.name == "CodegenStageNotBuilt"
+            let mentions_this_call = d.message.contains("free call") || d.message.contains("Map()")
+            if is_stage_gap && mentions_this_call { refusals = refusals + 1 }
+        }
+        assert_eq(refusals, 0)
+        assert_ice_saying("method call", lower_expr(rhs_of("m")), "CodegenStageNotBuilt",
+            "methods")
+    }
+}
+
+test "an if in value position is refused unless the statement stage claimed its temp" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        assert_ice_saying("unmaterialised if", lower_expr(rhs_of("branch")), "UnmaterialisedValueExpr",
+            "in value position was not materialised")
+    }
+}
+
+// A named argument is unwrapped by the call stage, so lower_expr has no arm for one.
+test "an expression kind with no arm is named, not silently dropped" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let arg = sublist_get(node_args(rhs_of("named")), 1)
+        assert_ice_saying("named argument", lower_expr(arg), "UnhandledExprKind",
+            "has no lowering")
+    }
+}
+
+test "a range in value position is built as the tuple it is held as" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let before = ice_count()
+        let id = lower_expr(rhs_of("span"))
+        assert_kind("range value", id, IrKind.TupleNew)
+        assert_verifies("span", id)
+        assert_eq(ice_count(), before)
+    }
+}
+
+test "a spread with no container around it is refused: no literal names its destination" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let element = sublist_get(node_elements(rhs_of("copied")), 0)
+        assert_ice_saying("bare spread", lower_expr(element), "SpreadElementNotLowered",
+            "no container to copy into")
+    }
+}
+
+test "a materialised value registered without a type is refused, not read untyped" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        let branch = rhs_of("branch")
+        cg_expr_register_value(branch, "_t1", -1)
+        assert_ice_saying("typeless temp", lower_expr(branch), "MaterialisedValueHasNoType",
+            "registered without a type")
+    }
+}
+
+test "an operand with no C layout is named as unspellable, not as needing dispatch" {
+    with handler Diag {} {
+        probe("cg_expr_ice", src_ice())
+        assert_ice_saying("typevar operand", lower_expr(rhs_of("alike")), "UnspellableExprType",
+            "no C layout")
+    }
+}
+
+// `xs[i]` with a value in the brackets. Blink has no index operator (sections/03_types.md
+// §3.4), so typecheck reports every such read as NoIndexOperator (E0313) and names the
+// `.get` call that reads the element instead. Codegen holds no lowering for the read: an
+// IndexExpr that reaches lower_expr anyway is an internal error, not a value. Every test of
+// that refusal starts at lower_expr, the entry a statement reaches.
+
+fn src_reads() -> Str {
+    #"fn main() {
+    let nums = [1, 2, 3]
+    let at = 1
+    let literal_read = nums[0]
+    let named_read = nums[at]
+    let compound_read = nums[at + 1]
+    let past_end = nums[99]
+    let words = ["a", "b"]
+    let word_read = words[at]
+    let reals = [1.5, 2.5]
+    let real_read = reals[at]
+    let opts = [Some(1), None]
+    let opt_read = opts[at]
+    let _keep = [literal_read, named_read, compound_read, past_end]
+    let _keep2 = [word_read.len(), real_read.to_int(), opt_read.unwrap()]
+}
+"#
+}
+
+// Exactly one NoIndexOperator says `help`, so each row pins the read it names.
+fn assert_help(label: Str, help: Str) ! IO.Print {
+    let mut found = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "NoIndexOperator" && d.help == help { found = found + 1 }
+    }
+    if found != 1 {
+        io.println("FAIL: {label}: {found} NoIndexOperator errors with help '{help}', want 1:")
+        for d in diag_entries {
+            if d.severity == "error" { io.println("  {d.name}: {d.message} | help: {d.help}") }
+        }
+    }
+    assert_eq(found, 1)
+}
+
+test "a literal index is NoIndexOperator, and the help names the .get read" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_refused_saying("one per read", "Blink has no index operator", 7)
+    assert_help("literal", "`nums.get(0)` returns `Option[Int]`")
+}
+
+test "a named index is NoIndexOperator, and the help names it as the .get argument" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("named", "`nums.get(at)` returns `Option[Int]`")
+}
+
+test "a compound index is NoIndexOperator, and the help keeps the whole index" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("compound", "`nums.get(at + 1)` returns `Option[Int]`")
+}
+
+// The compiler does not know the list's length, so an index past the end is refused for the
+// same reason as any other, and not for its value.
+test "an index past the end is NoIndexOperator like any other constant index" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("past the end", "`nums.get(99)` returns `Option[Int]`")
+}
+
+fn src_str_index() -> Str {
+    #"fn main() {
+    let nums = [1, 2, 3]
+    let key = "one"
+    let refused = nums[key]
+    let _keep = [refused]
+}
+"#
+}
+
+// A read is refused before its index type is checked, so a Str index gets the one report
+// and no TypeError beside it.
+test "an index that is not an Int is NoIndexOperator alone" {
+    probe_but("cg_expr_index_str", src_str_index(), "NoIndexOperator")
+    assert_refused_saying("str index", "index must be an Int", 0)
+    assert_help("str index", "`nums.get(key)` returns `Option[Int]`")
+}
+
+test "a Str element read is NoIndexOperator, and the help names its Option" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("word", "`words.get(at)` returns `Option[Str]`")
+}
+
+test "a Float element read is NoIndexOperator, and the help names its Option" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("real", "`reals.get(at)` returns `Option[Float]`")
+}
+
+// An element that is itself an Option comes back wrapped once more, and the help says so
+// rather than naming the element type alone.
+test "an element whose own type is a carrier gets help that names the nested Option" {
+    probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+    assert_help("opt", "`opts.get(at)` returns `Option[Option[Int]]`")
+}
+
+// The refusal must not build an operand before it refuses, or the operand is stranded in the
+// arena with no statement that names it.
+test "an index read that reaches lower_expr is an internal error and leaves no node behind" {
+    with handler Diag {} {
+        probe_but("cg_expr_index", src_reads(), "NoIndexOperator")
+        let before = ir_node_count()
+        assert_ice_saying("index read", lower_expr(rhs_of("named_read")),
+            "IndexExprReachedCodegen", "an index expression reached codegen")
+        assert_eq(ir_node_count(), before)
+    }
+}
+
+fn src_generic_element() -> Str {
+    #"fn pick[T](xs: List[T]) -> T {
+    let got = xs[0]
+    got
+}
+fn main() {
+    let nums = [1, 2, 3]
+    let _keep = [pick(nums)]
+}
+"#
+}
+
+test "an index read in a generic body is NoIndexOperator before any instance is built" {
+    probe_but("cg_expr_index_generic", src_generic_element(), "NoIndexOperator")
+    assert_refused_saying("generic", "Blink has no index operator", 1)
+    assert_help("generic", "`xs.get(0)` returns `Option[T]`")
+}
+
+// Interpolation: one runtime format call, with the conversion and the promotion that each
+// hole's type requires.
+
+fn src_interpolation() -> Str {
+    #"fn main() {
+    let n = 7
+    let w: U8 = 3
+    let f = 1.5
+    let s = "x"
+    let c = 'q'
+    let b = true
+    let ints = "n is {n}"
+    let mixed = "{s}/{f}"
+    let narrow = "{w}"
+    let chars = "{c}"
+    let bools = "{b}"
+    let pct = "100% of {n}"
+    let _keep = [ints, mixed, narrow, chars, bools, pct]
+}
+"#
+}
+
+test "an Int hole is one format call whose argument is promoted to the varargs width" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("ints"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_str_format")
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("n is %lld"))
+        assert_kind("promotion", ir_kid(id, 1), IrKind.Cast)
+        assert_eq_str("width", ir_c_spelling(ir_kid(id, 1)), "long long")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a Str hole passes through and a Float hole takes its runtime text" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("mixed"))
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%s/%s"))
+        assert_kind("str arg", ir_kid(id, 1), IrKind.VarRef)
+        assert_kind("float arg", ir_kid(id, 2), IrKind.CallRuntime)
+        assert_eq_str("float text", ir_c_name(ir_kid(id, 2)), "blink_float_to_str")
+    }
+}
+
+test "a narrow unsigned hole takes the unsigned conversion and width" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("narrow"))
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%llu"))
+        assert_eq_str("width", ir_c_spelling(ir_kid(id, 1)), "unsigned long long")
+    }
+}
+
+test "a Char hole is rendered by the runtime, because a code point is not a string" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("chars"))
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%s"))
+        assert_kind("arg", ir_kid(id, 1), IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 1)), "blink_char_to_str")
+    }
+}
+
+test "a Bool hole becomes a text temp an if fills, since C has no conditional node here" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("bools"))
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%s"))
+        assert_kind("arg", ir_kid(id, 1), IrKind.VarRef)
+        let pending = cg_expr_take_pending(0)
+        assert_eq(pending.len(), 2)
+        assert_kind("temp", pending.get(0).unwrap(), IrKind.Let)
+        assert_shape("branch", pending.get(1).unwrap(), "If(VarRef, Block(Assign(VarRef, Const)))")
+    }
+}
+
+test "a per cent sign in literal text is doubled so the formatter reads it as data" {
+    with handler Diag {} {
+        probe("cg_expr_interp", src_interpolation())
+        let id = lower_expr(rhs_of("pct"))
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("100%% of %lld"))
+        assert_eq(ir_kid_count(id), 2)
+    }
+}
+
+// The leaf expressions: the five literal forms, a string with no holes, and a read of a
+// binder in scope. Each lowers to one IR value node carrying the tid's C spelling.
+//
+// A value this stage cannot produce must stop the caller rather than answer something that
+// would print as wrong C. The two refusal tests below are that proof, for the two ways it
+// happens: a name with no binder, which this stage decides, and a shape a stage below
+// refuses, whose refusal this stage has to carry rather than swallow.
+
+fn src_leaf() -> Str {
+    #"fn main() {
+    let i = 42
+    let f = 1.5
+    let b = true
+    let c = 'q'
+    let s = "hi"
+    let esc = "a\"b\n"
+    let again = i
+    let fold = fn(n: Int) -> Int { n }
+    let caught = fn(k: Float) -> Float { k + f }
+}
+"#
+}
+
+test "an int literal is one constant carrying the literal text and the Int spelling, in the leaf value probe" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("i"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "42")
+        assert_eq_str("type", ir_c_spelling(id), "int64_t")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a float literal keeps its written form, in the leaf value probe" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("f"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "1.5")
+        assert_eq_str("type", ir_c_spelling(id), "double")
+    }
+}
+
+test "a bool literal is 1 or 0, not a C keyword, in the leaf value probe" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("b"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "1")
+        assert_eq_str("type", ir_c_spelling(id), "int")
+    }
+}
+
+test "a char literal is its code point at the Char spelling, in the leaf value probe" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("c"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "113")
+        assert_eq_str("type", ir_c_spelling(id), "int32_t")
+    }
+}
+
+test "a string with no holes is one quoted constant, not a runtime call" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("s"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), c_str_const("hi"))
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+    }
+}
+
+test "a quote and a newline in a string are escaped once, by the name producer" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let id = lower_expr(rhs_of("esc"))
+        assert_eq_str("text", ir_c_name(id), c_str_const("a\"b\n"))
+    }
+}
+
+test "a name bound in scope is a variable read at the binder's C spelling" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let rhs = rhs_of("again")
+        let scope = binder_scope_push()
+        bind_binder(scope, "i", tid_of_node(rhs))
+        let id = lower_expr(rhs)
+        binder_scope_pop()
+        assert_kind("kind", id, IrKind.VarRef)
+        // The harness bound `i` once already, so this binder is the second of its name.
+        assert_eq_str("name", ir_c_name(id), "b_1_i")
+        assert_eq_str("type", ir_c_spelling(id), "int64_t")
+        assert_eq(ir_tid(id), tid_of_node(rhs))
+    }
+}
+
+// A default is lowered at the use that leaves it out, but no local there is in its scope.
+test "a name bound outside a detached frame is refused inside it and read again after it" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        let rhs = rhs_of("again")
+        let scope = binder_scope_push()
+        bind_binder(scope, "i", tid_of_node(rhs))
+        let _ = binder_scope_push_detached()
+        assert_ice("inside the detached frame", lower_expr(rhs), "NameNotBound")
+        binder_scope_pop()
+        assert_kind("after the detached frame", lower_expr(rhs), IrKind.VarRef)
+        binder_scope_pop()
+    }
+}
+
+// The harness opens one frame and binds the probe's locals, which is what the statement
+// stage does for a real body. Closing it leaves a name with nothing to resolve against.
+test "a name with no binder in scope is refused, not spelled as a local" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        binder_scope_pop()
+        assert_eq(current_binder_scope(), -1)
+        assert_ice("out of scope", lower_expr(rhs_of("again")), "NameNotBound")
+    }
+}
+
+// The stage reads the open frame rather than keeping a scope stack of its own, so the
+// two cannot disagree about which names are in scope.
+test "the frame lowering is inside is the one the statement stage last opened" {
+    probe("cg_expr_leaf", src_leaf())
+    let base = current_binder_scope()
+    let outer = binder_scope_push()
+    assert_eq(current_binder_scope(), outer)
+    let inner = binder_scope_push()
+    assert_eq(current_binder_scope(), inner)
+    binder_scope_pop()
+    assert_eq(current_binder_scope(), outer)
+    binder_scope_pop()
+    assert_eq(current_binder_scope(), base)
+}
+
+test "a refusal from the stage below stops the caller here, it is not swallowed" {
+    with handler Diag {} {
+        probe("cg_expr_leaf", src_leaf())
+        assert_ice_saying("capturing closure", lower_expr(rhs_of("caught")),
+            "CaptureMutabilityNotRecorded", "records no mutability")
+    }
+}
+
+// Literals, names and the string that has no holes: the shapes that lower to one IR leaf.
+
+fn src_literals() -> Str {
+    #"fn main() {
+    let i = 42
+    let f = 1.5
+    let b = true
+    let c = 'q'
+    let s = "hi"
+    let esc = "a\"b\n"
+    let again = i
+    let _keep = [f, 2.0]
+    let _keep2 = [b, false]
+    let _keep3 = [c, 'z']
+    let _keep4 = [s, esc, "{again}"]
+}
+"#
+}
+
+test "an int literal is one constant carrying the literal text and the Int spelling" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("i"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "42")
+        assert_eq_str("type", ir_c_spelling(id), "int64_t")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a float literal keeps its written form" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("f"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "1.5")
+        assert_eq_str("type", ir_c_spelling(id), "double")
+    }
+}
+
+test "a bool literal is 1 or 0, not a C keyword" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("b"))
+        assert_eq_str("text", ir_c_name(id), "1")
+        assert_eq_str("type", ir_c_spelling(id), "int")
+    }
+}
+
+test "a char literal is its code point at the Char spelling" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("c"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), "113")
+        assert_eq_str("type", ir_c_spelling(id), "int32_t")
+    }
+}
+
+test "a string with no holes is one quoted constant, no runtime call" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("s"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("text", ir_c_name(id), c_str_const("hi"))
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+test "a quote, a backslash and a newline are escaped for C" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let id = lower_expr(rhs_of("esc"))
+        assert_eq_str("text", ir_c_name(id), c_str_const("a\"b\n"))
+    }
+}
+
+test "a name reads the local of the same spelling at its own tid" {
+    with handler Diag {} {
+        probe("cg_expr_lit", src_literals())
+        let src_node = rhs_of("again")
+        let id = lower_expr(src_node)
+        assert_kind("kind", id, IrKind.VarRef)
+        assert_eq_str("name", ir_c_name(id), "b_i")
+        assert_eq(ir_tid(id), tid_of_node(src_node))
+        assert_verifies("verify", id)
+    }
+}
+
+// Names are resolved against the scopes a body opens, which is why the same spelling can
+// mean a local in one block and a module global in the next.
+fn src_names() -> Str {
+    #"import std.process
+let COUNT = 5
+fn main() {
+    let read = COUNT + 0
+    let sig = process.SIGKILL
+    let gone = process.SIGTERM
+    let _keep = [read, sig, gone]
+}
+"#
+}
+
+// `NAME + 0` is checked (sections/03_types.md:781), so its value is the result temp and
+// the name is read once, as the first operand of the overflow test.
+fn read_in_check(label: Str, node: Int) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let id = lower_expr(node)
+        let pre = cg_expr_take_pending(mark)
+        assert_kind("{label}: value", id, IrKind.VarRef)
+        assert_eq(pre.len(), 3)
+        let check = pre.get(2).unwrap()
+        assert_kind("{label}: check", check, IrKind.If)
+        ir_kid(check, 0)
+    }
+}
+
+test "a module global is read by its own symbol where no local shadows it" {
+    probe("cg_expr_names", src_names())
+    assert_shape("global", read_in_check("global", rhs_of("read")), "CallRuntime(GlobalRef, VarRef, Unary(VarRef))")
+}
+
+test "a local outranks a module global of the same name, and only inside its scope" {
+    with handler Diag {} {
+        probe("cg_expr_names", src_names())
+        let scope = binder_scope_push()
+        bind_binder(scope, "COUNT", tid_of_node(rhs_of("read")))
+        assert_shape("shadowed", read_in_check("shadowed", rhs_of("read")), "CallRuntime(VarRef, VarRef, Unary(VarRef))")
+        binder_scope_pop()
+        assert_shape("scope closed", read_in_check("scope closed", rhs_of("read")), "CallRuntime(GlobalRef, VarRef, Unary(VarRef))")
+    }
+}
+
+test "a module-qualified name reads the other module's global" {
+    with handler Diag {} {
+        probe("cg_expr_names", src_names())
+        let id = lower_expr(rhs_of("sig"))
+        assert_kind("kind", id, IrKind.GlobalRef)
+        assert_eq_str("type", ir_c_spelling(id), "int64_t")
+    }
+}
+
+// The declaration registry is the only list of module globals, so a name it cannot answer
+// is refused. Guessing the C symbol from the written name would emit a call to something
+// no translation unit declares.
+test "a module global the registry cannot answer is refused, not spelled by guess" {
+    with handler Diag {} {
+        probe("cg_expr_names", src_names())
+        cg_reg_reset()
+        assert_ice("unbound", lower_expr(rhs_of("gone")), "ModuleGlobalNotBound")
+    }
+}
+
+// Two library modules each declare a private module-level `CH_0`, and so does the reader.
+// Each is its own C symbol, so the read has to reach the reader's own one; picking by
+// registry order reads another module's value and says nothing. The program is legal, so
+// refusing it as ambiguous is not the answer either.
+fn src_colliding_global() -> Str {
+    #"import std.toml
+import std.json
+let CH_0 = 1
+fn main() {
+    let read = CH_0 + 0
+}
+"#
+}
+
+// A module's own top-level declaration is what its bare name means here, so the read
+// reaches this module's own symbol and not the one a library module declares privately
+// under the same spelling.
+test "a global whose name other modules also declare privately reads the reader's own" {
+    probe("cg_expr_collide", src_colliding_global())
+    let id = read_in_check("collision", rhs_of("read"))
+    assert_shape("collision", id, "CallRuntime(GlobalRef, VarRef, Unary(VarRef))")
+    assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_2CH_10")
+}
+
+// Operators: what C can write inline, what needs the runtime, and what needs a statement.
+
+fn src_operators() -> Str {
+    #"fn main() {
+    let a = 1 + 2
+    let lt = a < 3
+    let s = "x"
+    let eq = s == "y"
+    let ne = s != "y"
+    let ord = s < "y"
+    let both = lt && eq
+    let either = lt || eq
+    let neg = -a
+    let not = !lt
+    let opt: Option[Int] = Some(a)
+    let dflt = opt ?? 0
+    let fa = 1.5
+    let fsum = 1.5 + 2.5
+    let fneg = -fa
+    let feq = fa == 2.5
+    let fne = fa != 2.5
+    let flt = fa < 2.5
+    let fieee = fa.ieee_eq(2.5)
+    let _keep = [both, either, not, ne, ord, feq, fne, flt, fieee]
+    let _keep2 = [neg, dflt]
+    let _keep3 = [fsum, fneg]
+}
+"#
+}
+
+// Integer arithmetic is checked (sections/03_types.md:781) and has rows of its own; Float
+// arithmetic is not, so it is the operator that stays one C binary.
+test "Float arithmetic is one C binary at the result tid, printed inline; Int is checked per 03_types.md:781" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("fsum"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("op", ir_c_name(id), "+")
+        assert_eq_str("type", ir_c_spelling(id), "double")
+        assert_shape("shape", id, "Binary(Const, Const)")
+        assert_eq(cg_expr_pending_count(), 0)
+        assert_verifies("verify", id)
+    }
+}
+
+test "a comparison answers Bool, not the operand type" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("lt"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("op", ir_c_name(id), "<")
+        assert_eq_str("type", ir_c_spelling(id), "int")
+    }
+}
+
+test "string equality is a runtime call, because C compares pointers" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("eq"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_str_eq")
+        assert_shape("shape", id, "CallRuntime(VarRef, Const)")
+    }
+}
+
+test "string inequality negates the one equality call" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("ne"))
+        assert_kind("kind", id, IrKind.Unary)
+        assert_eq_str("op", ir_c_name(id), "!")
+        assert_shape("shape", id, "Unary(CallRuntime(VarRef, Const))")
+    }
+}
+
+test "string ordering compares the runtime answer against zero" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("ord"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("op", ir_c_name(id), "<")
+        assert_shape("shape", id, "Binary(CallRuntime(VarRef, Const), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_str_cmp")
+    }
+}
+
+// sections/03_types.md "Float Total Ordering": NaN equals NaN and sorts above every other
+// value, and C's own operators say neither, so a Float comparison goes to the runtime.
+test "Float equality is the runtime's total-order call" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("feq"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_float_eq")
+        assert_shape("shape", id, "CallRuntime(VarRef, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "Float inequality negates the one equality call" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("fne"))
+        assert_kind("kind", id, IrKind.Unary)
+        assert_eq_str("op", ir_c_name(id), "!")
+        assert_shape("shape", id, "Unary(CallRuntime(VarRef, Const))")
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_float_eq")
+    }
+}
+
+test "Float ordering compares the runtime's total-order answer against zero" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("flt"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("op", ir_c_name(id), "<")
+        assert_eq_str("type", ir_c_spelling(id), "int")
+        assert_shape("shape", id, "Binary(CallRuntime(VarRef, Const), Const)")
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_float_cmp")
+    }
+}
+
+// ieee_eq is the IEEE 754 escape from the total order, so it alone is C's own `==`.
+test "ieee_eq is one C equality, the IEEE 754 comparison" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("fieee"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("op", ir_c_name(id), "==")
+        assert_eq_str("type", ir_c_spelling(id), "int")
+        assert_shape("shape", id, "Binary(VarRef, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "and and or stay C operators while neither side needs a statement" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let both = lower_expr(rhs_of("both"))
+        assert_eq_str("and", ir_c_name(both), "&&")
+        assert_eq(cg_expr_pending_count(), 0)
+        let either = lower_expr(rhs_of("either"))
+        assert_eq_str("or", ir_c_name(either), "||")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+test "Float negation and logical not are one C unary each; Int negation is checked per 03_types.md:781" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let neg = lower_expr(rhs_of("fneg"))
+        assert_kind("neg kind", neg, IrKind.Unary)
+        assert_eq_str("neg op", ir_c_name(neg), "-")
+        let not = lower_expr(rhs_of("not"))
+        assert_eq_str("not op", ir_c_name(not), "!")
+    }
+}
+
+test "the Option default operator binds the carrier once and branches on its tag" {
+    with handler Diag {} {
+        probe("cg_expr_ops", src_operators())
+        let id = lower_expr(rhs_of("dflt"))
+        assert_kind("kind", id, IrKind.VarRef)
+        let pending = cg_expr_take_pending(0)
+        assert_eq(pending.len(), 3)
+        assert_kind("carrier temp", pending.get(0).unwrap(), IrKind.Let)
+        assert_kind("result temp", pending.get(1).unwrap(), IrKind.Let)
+        assert_shape("branch", pending.get(2).unwrap(),
+            "If(Binary(CarrierTag(VarRef), Const), Block(Assign(VarRef, CarrierUnwrap(VarRef))), Block(Assign(VarRef, Const)))")
+    }
+}
+
+// A refusal in this stage must leave behind neither a built node nor a hoisted statement.
+//
+// The two cost different things. The printer reaches a node only by following the kids of a
+// root it is given, so a node with no parent is dead weight in the arena and is never
+// printed; the count is pinned because it is the cheapest proof that the seam resolved
+// before it lowered, which is the rule these seams follow. A hoisted statement is the one
+// that reaches emitted C: the pending buffer is spliced into the enclosing block whole, so a
+// statement left in it runs for an expression nothing lowered.
+//
+// Each test pins a count as well as the refusal, because a refusal that reports correctly
+// and still leaves something behind is identical from the answer alone.
+
+// An ordering operator over a struct. `@derive(Ord)` is what makes this a program, and
+// the operator seam lowers it to the derived cmp. Kept beside the refusals because the
+// equality refusal below is the one operator refusal typecheck still lets reach this seam.
+fn src_ordering() -> Str {
+    #"@derive(Ord)
+type Point { x: Int, y: Int }
+
+fn main() {
+    let one = Point { x: 1, y: 2 }
+    let two = Point { x: 1, y: 3 }
+    let ranked = one < two
+    let _keep = [ranked]
+}
+"#
+}
+
+// Two impls of one trait for one type. Typecheck rejects the overlap, so the probe has to let
+// that one rejection through; the hole still passes its Display gate and the call seam is the
+// first stage to see that the impl is unresolvable. That overlap is the only way in: a hole
+// whose type has no impl at all is refused with no symbol to name at all.
+fn src_ambiguous_display() -> Str {
+    #"type Wrapped { n: Int }
+
+impl Display for Wrapped {
+    fn fmt(self, sb: StringBuilder) { sb.write("a") }
+}
+
+impl Display for Wrapped {
+    fn fmt(_self, sb2: StringBuilder) { sb2.write("b") }
+}
+
+fn main() {
+    let w = Wrapped { n: 1 }
+    let text = "{w}"
+    let _keep = [text]
+}
+"#
+}
+
+// A struct that carries no equality at all. The equality operator resolves further than the
+// ordering one does: it reaches the operand declaration and asks for a symbol, and refuses
+// only when the declaration has neither a derive nor an impl. That later refusal point is a
+// separate count, because it is the one the operands sit closest to.
+fn src_no_equality() -> Str {
+    #"type Plain { x: Int }
+
+fn main() {
+    let p1 = Plain { x: 1 }
+    let p2 = Plain { x: 2 }
+    let asked = p1 == p2
+    let _keep = [asked]
+}
+"#
+}
+
+// One string with a Bool hole in front of a hole that refuses. A Bool hole has no printf
+// conversion, so it becomes a Str temp that an `if` fills, and that `if` goes to the pending
+// buffer. The second hole then refuses and the whole call answers nothing. The buffer is
+// spliced into the enclosing block, so a statement left in it is emitted C for an
+// expression nothing lowered.
+fn src_hoisting_hole_before_refusal() -> Str {
+    #"type Wrapped { n: Int }
+
+impl Display for Wrapped {
+    fn fmt(self, sb: StringBuilder) { sb.write("a") }
+}
+
+impl Display for Wrapped {
+    fn fmt(_self, sb2: StringBuilder) { sb2.write("b") }
+}
+
+fn main() {
+    let flag = true
+    let w = Wrapped { n: 1 }
+    let text = "{flag} {w}"
+    let _keep = [text]
+}
+"#
+}
+
+test "an ordering over a derived Ord struct lowers to its cmp" {
+    with handler Diag {} {
+        probe("cg_expr_orphan_ordering", src_ordering())
+        let id = lower_expr(rhs_of("ranked"))
+        assert_eq(ice_count(), 0)
+        assert_kind("ordering", id, IrKind.Binary)
+    }
+}
+
+// Typecheck rejects a comparison over a type that carries no equality, so no accepted
+// program reaches this refusal and the probe has to let that one rejection through.
+test "a refused equality operator leaves neither of its operands in the unit" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_equality", src_no_equality(), "TypeError")
+        let before = ir_node_count()
+        assert_ice_saying("no equality method", lower_expr(rhs_of("asked")),
+            "EqualityMethodNotFound", "`Plain` has neither")
+        assert_eq_str("nodes built", "{ir_node_count() - before}", "0")
+    }
+}
+
+test "a refused display hole leaves the value it would have shown out of the unit" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_display", src_ambiguous_display(), "OverlappingImpls")
+        let before = ir_node_count()
+        assert_ice_saying("ambiguous display", lower_expr(rhs_of("text")),
+            "ImplAmbiguous", "more than one impl over Struct declares the trait `Display`")
+        assert_eq_str("nodes built", "{ir_node_count() - before}", "0")
+    }
+}
+
+test "a refused interpolation leaves no statement its earlier holes hoisted" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_interp", src_hoisting_hole_before_refusal(), "OverlappingImpls")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("ambiguous display", lower_expr(rhs_of("text")),
+            "ImplAmbiguous", "more than one impl over Struct declares the trait `Display`")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+// A short-circuit whose left operand hoists and whose right operand then refuses. The coalesce
+// on the left lowers cleanly and leaves a carrier temp, a result temp and an `if` behind. The
+// equality on the right refuses, so the whole operator answers nothing and all three have to
+// come back out.
+fn src_short_circuit_hoist_then_refusal() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let opt: Option[Bool] = None
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    let joined = (opt ?? true) && (p == q)
+    let _keep = [joined]
+}
+"#
+}
+
+// Two coalesces, one inside the other's fallback. Each binds a carrier temp and a result temp
+// before it lowers that fallback, so four statements stand in the buffer when the innermost
+// comparison refuses. The refusal has to travel out through both frames.
+fn src_coalesce_hoist_then_refusal() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let maybe: Option[Bool] = None
+    let opt: Option[Bool] = None
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    let chosen = maybe ?? (opt ?? (p == q))
+    let _keep = [chosen]
+}
+"#
+}
+
+test "a refused short-circuit operand leaves no statement the other operand hoisted" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_short_circuit", src_short_circuit_hoist_then_refusal(), "TypeError")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("equality", lower_expr(rhs_of("joined")),
+            "EqualityMethodNotFound", "`Point` has neither")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+test "a refused coalesce fallback leaves no statement it hoisted" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_coalesce", src_coalesce_hoist_then_refusal(), "TypeError")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("equality", lower_expr(rhs_of("chosen")),
+            "EqualityMethodNotFound", "`Point` has neither")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+// A tuple literal lowers every element before it reads any answer, so a later element that
+// refuses finds an earlier element's statements already in the buffer. Nothing in the tuple
+// seam takes them back, which is why the rule belongs at the expression seam all of them
+// reach rather than in each seam that hoists.
+fn src_tuple_element_hoist_then_refusal() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let opt: Option[Bool] = None
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    let pair = (opt ?? true, p == q)
+    let _keep = [pair]
+}
+"#
+}
+
+test "a refused tuple element leaves no statement an earlier element hoisted" {
+    with handler Diag {} {
+        probe_but("cg_expr_orphan_tuple", src_tuple_element_hoist_then_refusal(), "TypeError")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("equality", lower_expr(rhs_of("pair")),
+            "EqualityMethodNotFound", "`Point` has neither")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+// `Colour.Red` written without parentheses. Which C value that is depends on the shape of
+// the enum it names, and the enum's layout record is what says which: an enum whose
+// variants all carry nothing is one ordinal word, so the bare tag macro IS the value; an
+// enum where any variant carries a field is a tagged struct, so the value is a struct
+// holding that tag and no payload. Reading the tag macro as the whole value of a tagged
+// struct assigns an int to a struct, which no C compiler accepts.
+//
+// The call spelling `Colour.Red()` already builds the struct. Both spellings name one
+// value, so both must lower to the same thing.
+
+fn find_fn(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn probe_fn_payloadless(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        let path = "build/{stem}_probe.bl"
+        let program = cg_probe_compile(path, src)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        run_mono(program)
+        layout_reset()
+        ir_reset()
+        cg_expr_reset()
+        cg_stmt_reset()
+        diag_reset()
+        let f = find_fn(name)
+        assert(f >= 0)
+        lower_fn(f)
+    }
+}
+
+// Shade carries a field, so Shade is a tagged struct and every one of its variants is
+// built as one, the payload-less arms included.
+fn tagged_src() -> Str {
+    #"type Shade { Red, Green(name: Str) }
+fn pick() -> Shade {
+    let s: Shade = Shade.Red
+    s
+}
+"#
+}
+
+// Plain carries nothing anywhere, so it stays one ordinal word and the macro is the value.
+fn ordinal_src() -> Str {
+    #"type Plain { Red, Green }
+fn pick() -> Plain {
+    let p: Plain = Plain.Red
+    p
+}
+"#
+}
+
+test "a payload-less variant of a data-carrying enum is built as a tagged struct" {
+    let body = probe_fn_payloadless("cg_expr_variant_tagged", tagged_src(), "pick")
+    assert_eq_str("block shape", shape(body), "Block(Let(EnumNew(Const)), Return(VarRef))")
+}
+
+test "a variant of an enum that carries nothing anywhere stays the bare ordinal" {
+    let body = probe_fn_payloadless("cg_expr_variant_ordinal", ordinal_src(), "pick")
+    assert_eq_str("block shape", shape(body), "Block(Let(Const), Return(VarRef))")
+}
+
+// The pending buffer is how a lowered expression asks for statements to run before it.
+// The call stage owns shapes this stage cannot lower, materialises each into a temp, and
+// needs the same buffer for the statements that fill those temps. It cannot import this
+// stage's private cell, so the push is a seam.
+
+fn src_pending() -> Str {
+    #"fn main() {
+    let one = 1
+}
+"#
+}
+
+// Order is the contract: the caller emits the list front to back, so a statement pushed
+// first must run first. A buffer that answered in reverse would still pass a count test.
+test "pushed statements come back in the order they were pushed" {
+    with handler Diag {} {
+        probe("cg_expr_pending", src_pending())
+        let a = ir_expr_stmt(rhs_of("one"), lower_expr(rhs_of("one")))
+        let b = ir_expr_stmt(rhs_of("one"), lower_expr(rhs_of("one")))
+        let before = cg_expr_pending_count()
+        cg_expr_push_pending(rhs_of("one"), a)
+        cg_expr_push_pending(rhs_of("one"), b)
+        assert_eq(cg_expr_pending_count(), before + 2)
+        let out = cg_expr_take_pending(0)
+        assert_eq(out.len(), before + 2)
+        assert_eq(out.get(out.len() - 2).unwrap(), a)
+        assert_eq(out.get(out.len() - 1).unwrap(), b)
+    }
+}
+
+// Taking the buffer empties it, so one unit's statements cannot be emitted twice or
+// leak into the next expression the caller lowers.
+test "taking the pending statements empties the buffer" {
+    with handler Diag {} {
+        probe("cg_expr_pending", src_pending())
+        cg_expr_push_pending(rhs_of("one"), ir_expr_stmt(rhs_of("one"), lower_expr(rhs_of("one"))))
+        let _ = cg_expr_take_pending(0)
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+// A poisoned statement means the caller reported its own failure and carried on instead
+// of stopping. Buffering it would put a node that does not exist in front of the
+// expression that reads the temp it was meant to fill, and the printer would read the
+// buffered id as a real node. The seam crosses a module boundary, so it cannot assume
+// the caller's poison discipline and has to check.
+test "a poisoned statement is refused rather than buffered" {
+    with handler Diag {} {
+        probe("cg_expr_pending", src_pending())
+        cg_expr_reset()
+        cg_expr_push_pending(rhs_of("one"), -1)
+        assert_eq_str("poisoned push", last_ice(), "PendingStatementNotLowered")
+        assert_eq_str("poisoned push code", last_ice_code(), "I0005")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+// Node id 0 is a real node, so the guard must test for negative and not for falsy. A
+// guard written as `if stmt == 0` or `if !stmt` would refuse the first node the unit
+// ever built.
+test "statement id zero is a real statement and is buffered" {
+    with handler Diag {} {
+        probe("cg_expr_pending", src_pending())
+        cg_expr_reset()
+        cg_expr_push_pending(rhs_of("one"), 0)
+        assert_eq(cg_expr_pending_count(), 1)
+        let out = cg_expr_take_pending(0)
+        assert_eq(out.len(), 1)
+        assert_eq(out.get(0).unwrap(), 0)
+    }
+}
+
+// A caller that lost the statement may have lost the expression too. The node readers
+// exit the process on an id that is not in the pool, so blaming the node without first
+// checking it would turn a recorded internal error into a silent hard exit, which is the
+// one outcome the driver cannot see, report or count.
+test "a poisoned statement with no expression to blame still reports" {
+    with handler Diag {} {
+        probe("cg_expr_pending", src_pending())
+        cg_expr_reset()
+        cg_expr_push_pending(-1, -1)
+        assert_eq_str("no span to blame", last_ice(), "PendingStatementNotLowered")
+        assert_eq_str("no span to blame code", last_ice_code(), "I0005")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+// `Shape.Rect { width: 3, height: 4 }` names an enum variant, not a struct.
+//
+// A variant declared `Rect { width: Int, height: Int }` and one declared
+// `Rect(width: Int, height: Int)` hold the same fields, so `Shape.Rect { width: 3, height: 4 }`
+// on the first and `Shape.Rect(3, 4)` on the second must lower to one construct: the enum's
+// tagged struct, with the tag of that variant and the payload written in the order the
+// variant DECLARES its fields.
+//
+// What makes this worth a test of its own is where the field order comes from. A struct
+// literal takes it from the declaration the literal's tid points at. For a struct-style
+// variant that tid is the ENUM, and an enum declaration's fields are its VARIANTS, so a
+// stage that reads the order the same way for both walks Rect and Point as though they
+// were fields of a struct and asks the literal for a value for each. Neither is a field
+// and neither has a default, so the answer is one refusal per variant.
+//
+// The order rows matter for the same reason they matter on a struct: C fills a compound
+// literal positionally, so a literal that writes its fields in another order than the
+// declaration would otherwise put each value in the wrong member.
+
+fn probe_fn_struct_variant(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        let path = "build/{stem}_probe.bl"
+        let program = cg_probe_compile(path, src)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        run_mono(program)
+        cg_reg_build(program)
+        layout_reset()
+        ir_reset()
+        cg_expr_reset()
+        cg_stmt_reset()
+        print_reset()
+        diag_reset()
+        let f = find_fn(name)
+        assert(f >= 0)
+        lower_fn(f)
+    }
+}
+
+// Point carries nothing, so the enum is a tagged struct and Rect's payload rides in it.
+fn declared_order_src() -> Str {
+    #"type Shape {
+    Rect { width: Int, height: Int }
+    Point
+}
+fn make() -> Shape {
+    let s: Shape = Shape.Rect { width: 3, height: 4 }
+    s
+}
+"#
+}
+
+// The same variant, written in the other order. The construct must not change.
+fn written_order_src() -> Str {
+    #"type Shape {
+    Rect { width: Int, height: Int }
+    Point
+}
+fn make() -> Shape {
+    let s: Shape = Shape.Rect { height: 4, width: 3 }
+    s
+}
+"#
+}
+
+// The control. A declared struct is still a struct literal, and its own field order still
+// comes from its declaration.
+fn plain_struct_src() -> Str {
+    #"type Box {
+    w: Int
+    h: Int
+}
+fn make() -> Box {
+    let b: Box = Box { w: 3, h: 4 }
+    b
+}
+"#
+}
+
+// The bare spelling of the same variant. The annotation is what names the enum, so the
+// literal's own head carries the variant name alone and nothing before a dot.
+fn bare_order_src() -> Str {
+    #"type Shape {
+    Rect { width: Int, height: Int }
+    Point
+}
+fn make() -> Shape {
+    let s: Shape = Rect { width: 3, height: 4 }
+    s
+}
+"#
+}
+
+// A generic enum. The literal's tid is the INSTANCE, which carries none of the variant
+// entries, so the arm can only be read from the enum's declaration. Nil is there to keep
+// a tag beside the payload: a lone one-field variant would be a transparent newtype and
+// would lower to the wrapped value instead of to an arm.
+fn generic_variant_src() -> Str {
+    #"type Tree[T] {
+    Leaf { value: T }
+    Nil
+}
+fn make() -> Tree[Int] {
+    let t: Tree[Int] = Tree.Leaf { value: 7 }
+    t
+}
+"#
+}
+
+// The same fields declared with `( )`, built with a paren payload. A paren payload on the
+// `{ }` declaration is E0300 (section 3.4), so this arm is the standard the brace literal is
+// held to rather than a shape written out by hand here.
+fn call_spelling_src() -> Str {
+    #"type Shape {
+    Rect(width: Int, height: Int)
+    Point
+}
+fn make() -> Shape {
+    let s: Shape = Shape.Rect(3, 4)
+    s
+}
+"#
+}
+
+fn generic_call_spelling_src() -> Str {
+    #"type Tree[T] {
+    Leaf(value: T)
+    Nil
+}
+fn make() -> Tree[Int] {
+    let t: Tree[Int] = Tree.Leaf(7)
+    t
+}
+"#
+}
+
+test "a struct-style variant literal builds the enum, not a struct of the enum's variants" {
+    let body = probe_fn_struct_variant("cg_expr_ssv_declared", declared_order_src(), "make")
+    if cg_ice_count() != 0 { cg_report_ices("the literal was refused") }
+    assert_eq(cg_ice_count(), 0)
+    assert(body >= 0)
+    assert_eq_str("block shape", shape(body), "Block(Let(EnumNew(Const, Const, Const)), Return(VarRef))")
+}
+
+test "the payload is written in declared order, whatever order the literal names it in" {
+    with handler Diag {} {
+        let declared = probe_fn_struct_variant("cg_expr_ssv_a", declared_order_src(), "make")
+        assert(declared >= 0)
+        print_reset()
+        print_block_body(declared)
+        let a = print_take()
+        let written = probe_fn_struct_variant("cg_expr_ssv_b", written_order_src(), "make")
+        assert(written >= 0)
+        print_reset()
+        print_block_body(written)
+        let b = print_take()
+        assert_eq_str("either order lowers to the same C", a, b)
+        // Both halves would also agree on a lowering that dropped the payload, so the values
+        // themselves are named: each is written exactly once, and width's comes first.
+        assert(cg_text_occurrences(a, #"{3, "#) == 1)
+        assert(cg_text_occurrences(a, #", 4}"#) == 1)
+        assert((a.byte_index_of(#"{3, "#, 0) ?? -1) < (a.byte_index_of(#", 4}"#, 0) ?? -1))
+    }
+}
+
+test "the bare spelling of a struct-style variant builds the same arm as the qualified one" {
+    with handler Diag {} {
+        let qualified = probe_fn_struct_variant("cg_expr_ssv_q", declared_order_src(), "make")
+        assert(qualified >= 0)
+        print_reset()
+        print_block_body(qualified)
+        let q = print_take()
+        let bare = probe_fn_struct_variant("cg_expr_ssv_bare", bare_order_src(), "make")
+        if cg_ice_count() != 0 { cg_report_ices("the bare literal was refused") }
+        assert_eq(cg_ice_count(), 0)
+        assert(bare >= 0)
+        print_reset()
+        print_block_body(bare)
+        assert_eq_str("both spellings lower to the same C", print_take(), q)
+    }
+}
+
+test "a generic enum's struct-style variant builds the arm of its instance" {
+    let body = probe_fn_struct_variant("cg_expr_ssv_generic", generic_variant_src(), "make")
+    if cg_ice_count() != 0 { cg_report_ices("the generic literal was refused") }
+    assert_eq(cg_ice_count(), 0)
+    assert(body >= 0)
+    assert_eq_str("block shape", shape(body), "Block(Let(EnumNew(Const, Const)), Return(VarRef))")
+}
+
+test "a brace literal on a brace variant lowers to the same C as a paren payload on a paren variant with the same fields" {
+    with handler Diag {} {
+        let called = probe_fn_struct_variant("cg_expr_ssv_call", call_spelling_src(), "make")
+        assert(called >= 0)
+        print_reset()
+        print_block_body(called)
+        let c = print_take()
+        let braced = probe_fn_struct_variant("cg_expr_ssv_brace", declared_order_src(), "make")
+        if cg_ice_count() != 0 { cg_report_ices("the brace spelling was refused") }
+        assert_eq(cg_ice_count(), 0)
+        assert(braced >= 0)
+        print_reset()
+        print_block_body(braced)
+        assert_eq_str("brace literal matches the paren payload", print_take(), c)
+    }
+}
+
+test "on a generic enum, a brace variant and a paren variant with the same fields lower to the same C" {
+    with handler Diag {} {
+        let called = probe_fn_struct_variant("cg_expr_ssv_gcall", generic_call_spelling_src(), "make")
+        assert(called >= 0)
+        print_reset()
+        print_block_body(called)
+        let c = print_take()
+        let braced = probe_fn_struct_variant("cg_expr_ssv_gbrace", generic_variant_src(), "make")
+        if cg_ice_count() != 0 { cg_report_ices("the generic brace spelling was refused") }
+        assert_eq(cg_ice_count(), 0)
+        assert(braced >= 0)
+        print_reset()
+        print_block_body(braced)
+        assert_eq_str("brace literal matches the paren payload", print_take(), c)
+    }
+}
+
+test "a declared struct is still lowered as a struct literal" {
+    let body = probe_fn_struct_variant("cg_expr_ssv_control", plain_struct_src(), "make")
+    assert(body >= 0)
+    assert_eq_str("block shape", shape(body), "Block(Let(StructNew(Const, Const)), Return(VarRef))")
+}
+
+// Where a `?` in a test body goes. A test body is a third propagation mode beside a
+// function with a Result result and a function with an Option result, and it is not a
+// return type: the C body is declared `void (*)(void)`, so a return with a carrier in it
+// does not compile. The body calls the runtime instead. The call records the message, the
+// error type name and the source position. The body then returns with no value, which runs
+// the cleanup destructor of every in-scope `with` binding. A longjmp would skip them.
+//
+// The three message arms come from the released compiler, not from this stage's own
+// reasoning. Each pinned line below was read out of the C that compiler emits for the
+// same source.
+
+fn assert_has(text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: output has no '{needle}'\n--- output ---\n{text}")
+    }
+    assert(text.contains(needle))
+}
+
+fn assert_lacks(text: Str, needle: Str) ! IO.Print {
+    if text.contains(needle) {
+        io.println("FAIL: output must not have '{needle}'\n--- output ---\n{text}")
+    }
+    assert(!text.contains(needle))
+}
+
+fn build_probe(src: Str, name: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The symbol the emitted call must name, read from the one producer of it rather than
+// spelled again here: a test that spells its own copy passes while the two disagree.
+fn propagate_call() -> Str {
+    "{c_test_propagate_name()}("
+}
+
+fn standalone_cfg_test_body() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map(),
+        test_build: 1 }
+}
+
+// A Str error is already the text the runtime wants, so it is passed straight through.
+// The `?` is at line 6, column 13.
+fn str_error_src() -> Str {
+    #"fn ok42() -> Result[Int, Str] {
+    Ok(42)
+}
+
+test "a Str error propagates its own text" {
+    let v = ok42()?
+    assert_eq(v, 42)
+}
+"#
+}
+
+// An Option carries no error value at all, so the message is a fixed word and the error
+// type's name is the carrier's. The inner type is never asked for a Display: this probe's
+// inner type has none, and it still lowers.
+// The `?` is at line 10, column 13.
+fn option_src() -> Str {
+    #"type Row {
+    n: Int
+}
+
+fn found() -> Option[Row] {
+    Some(Row { n: 9 })
+}
+
+test "an Option propagates the None literal" {
+    let v = found()?
+    assert_eq(v.n, 9)
+}
+"#
+}
+
+// Any other error type is shown by calling its Display impl on the err payload. The
+// payload is a struct, which the carrier holds behind a pointer, so the call reads
+// through that pointer.
+// The `?` is at line 16, column 13.
+fn display_error_src() -> Str {
+    #"type Boom {
+    msg: Str
+}
+
+impl Display for Boom {
+    fn fmt(self, sb: StringBuilder) {
+        sb.write(self.msg)
+    }
+}
+
+fn risky() -> Result[Int, Boom] {
+    Ok(5)
+}
+
+test "a struct error renders through Display" {
+    let v = risky()?
+    assert_eq(v, 5)
+}
+"#
+}
+
+// A function body, not a test body. Nothing here changes: `?` returns the carrier the
+// function declares.
+fn plain_fn_src() -> Str {
+    #"fn ok42() -> Result[Int, Str] {
+    Ok(42)
+}
+
+fn caller() -> Result[Int, Str] {
+    let v = ok42()?
+    Ok(v + 1)
+}
+
+fn main() {
+    let _ = caller()
+}
+"#
+}
+
+// A closure written inside a test body. The closure is its own enclosing function for the
+// `?` in it, so the arm belongs to what the closure returns and not to the test block
+// around it. A stage that read the test-body mode here would call the runtime out of a
+// thunk that has a carrier to return.
+fn closure_in_test_src() -> Str {
+    #"fn find() -> Option[Int] {
+    Some(3)
+}
+
+test "a closure keeps its own propagation" {
+    let run = fn() -> Option[Int] {
+        let v = find()?
+        Some(v)
+    }
+    match run() {
+        Some(v) => assert_eq(v, 3)
+        None => assert_eq(0, 1)
+    }
+}
+"#
+}
+
+// Two test blocks in one unit. The mode is set for each body and cleared after it, so a
+// block with no `?` in it is not left in the mode the block before it was lowered under.
+fn two_bodies_src() -> Str {
+    #"fn ok42() -> Result[Int, Str] {
+    Ok(42)
+}
+
+test "the first body propagates" {
+    let v = ok42()?
+    assert_eq(v, 42)
+}
+
+test "the second body propagates nothing" {
+    assert_eq(1, 1)
+}
+"#
+}
+
+// A scalar error type. It is neither a Str nor a type with a Display impl, so rendering it
+// is refused by name. Typecheck accepts the program, so this stage is the first to see it.
+// The `?` is at line 6, column 13.
+fn scalar_error_src() -> Str {
+    #"fn ok42() -> Result[Int, Int] {
+    Ok(42)
+}
+
+test "a scalar error has no rendering" {
+    let v = ok42()?
+    assert_eq(v, 42)
+}
+"#
+}
+
+// A closure and a `?` in one test body, with the `?` written after the closure. The thunk
+// the closure queues lowers after the whole body, so clearing the mode for that thunk must
+// not reach the `?` before it.
+fn closure_then_try_src() -> Str {
+    #"fn find() -> Option[Int] {
+    Some(3)
+}
+
+test "a ? after a closure still propagates" {
+    let run = fn() -> Option[Int] {
+        let v = find()?
+        Some(v)
+    }
+    let _ = run()
+    let w = find()?
+    assert_eq(w, 3)
+}
+"#
+}
+
+// The producer names a function the runtime declares, so the two have to agree. The test
+// reads the header rather than spelling the symbol a second time: a spelling written here
+// would agree with the producer and with nothing else.
+test "the runtime declares the function the producer names" {
+    let header = fs.read("bootstrap/runtime_test.h").unwrap()
+    assert_has(header, "BLINK_RT_FN void {c_test_propagate_name()}(")
+}
+
+test "a Str error in a test body passes the err binder to the runtime" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(str_error_src(), "cg_try_test_str")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        assert_has(text, propagate_call())
+        assert_has(text, ".err, ".concat(c_str_const("Str")).concat(", ")
+            .concat(c_str_const("build/cg_try_test_str.bl")).concat(", 6, 13);"))
+        assert_eq_int("one propagation call",
+            cg_text_occurrences(text, propagate_call()), 1)
+    }
+}
+
+test "a Str error's propagation is followed by a bare return" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(str_error_src(), "cg_try_test_str_return")
+        let text = generate(program, standalone_cfg_test_body())
+        // The bare return is what runs the cleanup destructors of in-scope `with` bindings.
+        assert_has(text, c_str_const("build/cg_try_test_str_return.bl").concat(", 6, 13);\n        return;"))
+    }
+}
+
+test "a test body's propagation builds no carrier to return" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(str_error_src(), "cg_try_test_str_no_carrier")
+        let text = generate(program, standalone_cfg_test_body())
+        // The other arm reads the enclosing return type to build the carrier it returns. A test
+        // body has no return type, so that arm refuses by this name. Silence proves the arm was
+        // never entered, which a check for the absence of a returned carrier cannot prove: the
+        // binder is minted and its spelling is not fixed here.
+        assert_eq_int("the carrier arm was not entered",
+            cg_probe_ices_named("TryResultInNonResultFn"), 0)
+        assert_has(text, propagate_call())
+    }
+}
+
+test "an Option in a test body propagates the fixed None message" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(option_src(), "cg_try_test_option")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        assert_has(text, propagate_call().concat(c_str_const("None")).concat(", ")
+            .concat(c_str_const("Option")).concat(", ")
+            .concat(c_str_const("build/cg_try_test_option.bl")).concat(", 10, 13);"))
+    }
+}
+
+test "an Option in a test body asks its inner type for no Display" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(option_src(), "cg_try_test_option_display")
+        let _ = generate(program, standalone_cfg_test_body())
+        // Row carries no Display impl. The Option arm must never reach the lookup.
+        assert_eq_int("no Display impl was looked for",
+            cg_probe_ices_named("DisplayImplNotFound"), 0)
+    }
+}
+
+test "a struct error in a test body renders through its Display impl" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(display_error_src(), "cg_try_test_display")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        assert_has(text, "{propagate_call()}blink_6Boom_Display_display(")
+        assert_has(text, ", ".concat(c_str_const("Boom")).concat(", ")
+            .concat(c_str_const("build/cg_try_test_display.bl")).concat(", 16, 13);"))
+    }
+}
+
+test "a function body's ? still returns the carrier it declares" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(plain_fn_src(), "cg_try_fn_body")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        assert_eq_int("the runtime is not called out of a function body",
+            cg_text_occurrences(text, propagate_call()), 0)
+    }
+}
+
+test "a closure inside a test body propagates on its own account" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(closure_in_test_src(), "cg_try_closure_in_test")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        assert_eq_int("the thunk returns its own None, it does not call the runtime",
+            cg_text_occurrences(text, propagate_call()), 0)
+    }
+}
+
+test "a scalar error in a test body is refused for want of a rendering" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(scalar_error_src(), "cg_try_test_scalar")
+        let _ = generate(program, standalone_cfg_test_body())
+        // An Int error is neither the text itself nor a type that can render itself, so the
+        // Display route refuses it rather than printing a placeholder.
+        assert_eq_int("the missing Display impl is reported once",
+            cg_probe_ices_named("DisplayImplNotFound"), 1)
+    }
+}
+
+test "a ? written after a closure in the same test body still propagates" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(closure_then_try_src(), "cg_try_closure_then_try")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("no ? refused for want of a return type",
+            cg_probe_ices_named("TryWithoutReturnType"), 0)
+        // The closure's own `?` returns its carrier; only the body's `?` calls the runtime.
+        assert_eq_int("the body's ? calls the runtime and the closure's does not",
+            cg_text_occurrences(text, propagate_call()), 1)
+    }
+}
+
+test "the test-body mode is cleared between two bodies" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe(two_bodies_src(), "cg_try_two_bodies")
+        let text = generate(program, standalone_cfg_test_body())
+        assert_eq_int("only the body that wrote a ? calls the runtime",
+            cg_text_occurrences(text, propagate_call()), 1)
+    }
+}
+
+// The one way a value becomes text. An interpolation hole already knows how to render every
+// type this compiler can print, and a print argument needs the same answer, so the print
+// asks this seam rather than growing a second renderer that can drift from the first.
+
+fn src_as_text() -> Str {
+    #"type Row {
+    id: Int
+    label: Str
+}
+
+impl Display for Row {
+    fn fmt(self, sb: StringBuilder) { sb.write(self.label) }
+}
+
+fn main() {
+    let n = 7
+    let f = 1.5
+    let b = true
+    let c = 'q'
+    let s = "x"
+    let r = Row { id: 1, label: "y" }
+    let _keep = [n, f.to_int(), c.to_int()]
+    let _keep2 = [s, r.label]
+    let _keep3 = [b]
+    let pair = (n, s)
+    let nest = (n, (b, c))
+    let shown = (r, f)
+    let _keep4 = [pair.0, nest.0, shown.0.id]
+}
+"#
+}
+
+test "a number is rendered by one format call carrying its own conversion" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("n"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_str_format")
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("%lld"))
+        assert_eq_str("promotion", ir_c_spelling(ir_kid(id, 1)), "long long")
+        assert_verifies("verify", id)
+    }
+}
+
+// The runtime's text is the answer, so no format call copies it again.
+test "a float is the runtime float text, not a printf conversion" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("f"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_float_to_str")
+        assert_verifies("verify", id)
+    }
+}
+
+// The next three already answer text where they are rendered. Formatting text through a
+// "%s" a second time would copy the string to say nothing about it.
+
+test "a bool is already text, so it is not formatted a second time" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("b"))
+        assert_kind("kind", id, IrKind.VarRef)
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+    }
+}
+
+test "a char is rendered by the runtime and not formatted again" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("c"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_char_to_str")
+    }
+}
+
+test "a struct renders through its own Display impl and is not formatted again" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("r"))
+        assert_kind("kind", id, IrKind.CallDirect)
+    }
+}
+
+test "a string is already the answer and is passed through untouched" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("s"))
+        assert_kind("kind", id, IrKind.Const)
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+    }
+}
+
+
+// What the caller has to do with the answer. Every render that can name its value outright
+// leaves the buffer as it found it, so a caller holding no buffer of its own can ask.
+test "a render that needs no temp leaves the pending buffer as it found it" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let _n = lower_value_as_text(rhs_of("n"))
+        let _f = lower_value_as_text(rhs_of("f"))
+        let _c = lower_value_as_text(rhs_of("c"))
+        let _r = lower_value_as_text(rhs_of("r"))
+        let _s = lower_value_as_text(rhs_of("s"))
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+// A bool is the one render here that cannot be written as an expression: C has no literal
+// that is one of two strings on a condition, so the value is a temp a statement fills. The
+// answer names that temp, which is only a value once the two statements run, so a caller
+// that drops the buffer emits a read of a variable nothing declared.
+test "a bool renders through a temp and leaves the statements that fill it to the caller" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("b"))
+        assert_kind("kind", id, IrKind.VarRef)
+        let stmts = cg_expr_take_pending(0)
+        assert_eq(stmts.len(), 2)
+        assert_kind("declaration", stmts.get(0).unwrap(), IrKind.Let)
+        assert_kind("fill", stmts.get(1).unwrap(), IrKind.If)
+        assert_eq_str("the answer names the temp the declaration binds",
+            ir_c_name(id), ir_c_name(stmts.get(0).unwrap()))
+        for s in stmts { assert_verifies("pending", s) }
+    }
+}
+
+// A tuple has no Display impl of its own: it shows its elements, each the way a hole of
+// that element's type shows, between parentheses and joined by a comma. The value is read
+// once into a temp, since each element is a read of it and the expression may have effects.
+test "a tuple renders its elements through one format call" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("pair"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_str_format")
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("(%lld, %s)"))
+        assert_eq_str("promotion", ir_c_spelling(ir_kid(id, 1)), "long long")
+        assert_kind("element read", ir_kid(id, 2), IrKind.FieldGet)
+        let stmts = cg_expr_take_pending(0)
+        assert_eq(stmts.len(), 1)
+        assert_kind("the tuple is bound once", stmts.get(0).unwrap(), IrKind.Let)
+        assert_verifies("verify", id)
+        for st in stmts { assert_verifies("pending", st) }
+    }
+}
+
+test "a nested tuple renders through the same element renderer" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("nest"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("(%lld, %s)"))
+        let inner = ir_kid(id, 2)
+        assert_kind("inner kind", inner, IrKind.CallRuntime)
+        assert_eq_str("inner symbol", ir_c_name(inner), "blink_str_format")
+        assert_eq_str("inner format", ir_c_name(ir_kid(inner, 0)), c_str_const("(%s, %s)"))
+        assert_kind("a bool element is the temp its if fills", ir_kid(inner, 1), IrKind.VarRef)
+        assert_eq_str("a char element is rendered by the runtime", ir_c_name(ir_kid(inner, 2)), "blink_char_to_str")
+        assert_verifies("verify", id)
+        for st in cg_expr_take_pending(0) { assert_verifies("pending", st) }
+    }
+}
+
+test "a struct element renders through its own Display impl" {
+    with handler Diag {} {
+        probe("cg_expr_text", src_as_text())
+        let id = lower_value_as_text(rhs_of("shown"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("format", ir_c_name(ir_kid(id, 0)), c_str_const("(%s, %s)"))
+        assert_kind("struct element", ir_kid(id, 1), IrKind.CallDirect)
+        assert_verifies("verify", id)
+    }
+}
+
+fn src_ambiguous_element() -> Str {
+    #"type Wrapped { n: Int }
+
+impl Display for Wrapped {
+    fn fmt(self, sb: StringBuilder) { sb.write("a") }
+}
+
+impl Display for Wrapped {
+    fn fmt(_self, sb2: StringBuilder) { sb2.write("b") }
+}
+
+fn main() {
+    let w = Wrapped { n: 1 }
+    let paired = (1, w)
+    let _keep = [paired.0]
+}
+"#
+}
+
+// An element that cannot be shown refuses the whole tuple before any of it is built, so
+// neither the tuple temp nor the elements read ahead of it are left in the unit.
+test "a tuple whose element cannot be shown is refused before anything is built" {
+    with handler Diag {} {
+        probe_but("cg_expr_text_refused_element", src_ambiguous_element(), "OverlappingImpls")
+        let before = ir_node_count()
+        assert_ice_saying("ambiguous element", lower_value_as_text(rhs_of("paired")),
+            "ImplAmbiguous", "declares the trait `Display`")
+        assert_eq_str("nodes built", "{ir_node_count() - before}", "0")
+        assert_eq(cg_expr_pending_count(), 0)
+    }
+}
+
+// A block and a `with` block written where a value is wanted.
+//
+// Both are statements in C: a block ends in a statement, and a `with` block wraps its body
+// in a scope no C expression can hold. So both reach their reader the same way an `if` in
+// value position does — the statement stage declares a temp, lowers the body's tail into an
+// assignment to it, and names the temp to the expression stage, which answers a read of it.
+//
+// What is pinned here is that one temp carries the value, that the body's own statements
+// stand in front of the reader rather than inside it, and that a body whose tail is not a
+// value expression still binds: its type is `()`, which carries one value and a
+// representation, so the temp holds that value and the body runs for its effect.
+
+fn lowered_program(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        let path = "build/{stem}_probe.bl"
+        let program = cg_probe_compile(path, src)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        run_mono(program)
+        layout_reset()
+        ir_reset()
+        cg_expr_reset()
+        cg_stmt_reset()
+        diag_reset()
+        let f = find_fn(name)
+        assert(f >= 0)
+        f
+    }
+}
+
+fn probe_fn_value_blocks(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        lower_fn(lowered_program(stem, src, name))
+    }
+}
+
+// lower_fn turns a stopped body into an empty block, so a refusal is only visible through
+// the block seam, which answers -1.
+fn probe_body(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        lower_block(node_body(lowered_program(stem, src, name)))
+    }
+}
+
+let UNIT_CALL_TAIL_SHAPE = "Block(Let(Const), Block(ExprStmt(EffectPerform(FieldGet(EvidenceVector), Const))), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))"
+let LET_TAIL_SHAPE = "Block(Let(Const), Block(Let(Const)), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))"
+let UNIT_WITH_SHAPE = "Block(Let(Const), Let(Const), WithScope(Block(Let(Const), Let, If(CallRuntime(VarRef, VarRef, Unary(VarRef)), Block(Panic(CallRuntime(Const, Cast(VarRef), Cast(VarRef)), Const, Const))), Assign(VarRef, VarRef))), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))"
+
+test "a block in value position fills a temp and its reader reads that temp" {
+    let body = probe_fn_value_blocks("cg_expr_value_block", #"fn main() {
+    let n = 1
+    let picked = {
+        let p = 5
+        p + n
+    }
+    let _keep = [picked]
+}
+"#, "main")
+    assert_eq_str("block shape", shape(body),
+        "Block(Let(Const), Let, Block(Let(Const), Let, If(CallRuntime(VarRef, VarRef, Unary(VarRef)), Block(Panic(CallRuntime(Const, Cast(VarRef), Cast(VarRef)), Const, Const))), Assign(VarRef, VarRef)), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))")
+}
+
+test "the buffer is empty once a block in value position is materialised" {
+    let _body = probe_fn_value_blocks("cg_expr_value_block_empty", #"fn main() {
+    let n = 1
+    let picked = {
+        let p = 5
+        p + n
+    }
+    let _keep = [picked]
+}
+"#, "main")
+    assert_eq_str("statements left", "{cg_expr_pending_count()}", "0")
+}
+
+test "a with-arena block in value position fills a temp from its body's tail" {
+    let body = probe_fn_value_blocks("cg_expr_value_with", #"fn main() {
+    let n = 1
+    let got = with arena {
+        n + 1
+    }
+    let _keep = [got]
+}
+"#, "main")
+    assert_eq_str("block shape", shape(body),
+        "Block(Let(Const), Let, WithScope(Block(Let(Const), Let, If(CallRuntime(VarRef, VarRef, Unary(VarRef)), Block(Panic(CallRuntime(Const, Cast(VarRef), Cast(VarRef)), Const, Const))), Assign(VarRef, VarRef))), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))")
+}
+
+// `()` is an ordinary inhabited type with one value and a representation, so a block whose
+// tail is a call answering `()` binds that one value. The body runs for its effect and the
+// temp holds the unit constant.
+test "a block whose tail answers unit binds the unit value" {
+    let body = probe_fn_value_blocks("cg_expr_value_block_unit", #"fn main() {
+    let picked = {
+        io.println("a")
+    }
+    let _keep = [picked]
+}
+"#, "main")
+    assert_eq_str("block shape", shape(body), UNIT_CALL_TAIL_SHAPE)
+}
+
+// A block ending in a `let` produces no value expression, so its type is `()` and the same
+// unit value is bound. The `let` still runs, because the body is lowered as statements.
+test "a block whose tail binds a name binds the unit value" {
+    let body = probe_fn_value_blocks("cg_expr_value_block_let_tail", #"fn main() {
+    let picked = {
+        let p = 5
+    }
+    let _keep = [picked]
+}
+"#, "main")
+    assert_eq_str("block shape", shape(body), LET_TAIL_SHAPE)
+}
+
+// A `with` whose body ends in an assignment answers `()` the same way, and the scope it
+// opens still wraps the body.
+test "a with block whose body ends in an assignment binds the unit value" {
+    let body = probe_fn_value_blocks("cg_expr_value_with_unit", #"fn main() {
+    let mut acc = 0
+    let got = with arena {
+        acc = acc + 1
+    }
+    let _keep = [got]
+}
+"#, "main")
+    assert_eq_str("block shape", shape(body), UNIT_WITH_SHAPE)
+}
+
+// A non-unit construct still has to fill the temp on every path that reaches the read. One
+// arm carries the type and the other is a loop no break leaves, which has type Never, so
+// that path never reaches the read and owes the temp nothing.
+test "an if whose else arm is a loop no break leaves fills the temp from the other arm" {
+    let body = probe_body("cg_expr_value_if_unfilled", #"fn main() {
+    let c = 1
+    let picked = if c > 0 {
+        10
+    } else {
+        loop {
+        }
+    }
+    let _keep = [picked]
+}
+"#, "main")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+    assert_eq_str("block shape", shape(body),
+        "Block(Let(Const), Let, If(Binary(VarRef, Const), Block(Assign(VarRef, Const)), Block(Loop(Block))), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))")
+}
+
+// A block in the right operand of a short-circuit runs only when the left one decided
+// nothing, so a temp filled in front of the statement would run it every time. Its temp
+// is filled inside the branch that runs the right operand instead.
+test "a block in the right operand of a short-circuit fills its temp where it runs" {
+    let body = probe_body("cg_expr_value_block_short_circuit", #"fn main() {
+    let c = 1
+    let held = c > 0 && { let p = 1
+        p > 0 }
+    let _keep = [held]
+}
+"#, "main")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+    assert_eq_str("block shape", shape(body),
+        "Block(Let(Const), Let(Binary(VarRef, Const)), If(VarRef, Block(Let, Block(Let(Const), Assign(VarRef, Binary(VarRef, Const))), Assign(VarRef, VarRef))), Let(VarRef), Let(ContainerNew(Cast(Cast(VarRef)))))")
+}
+
+// A statement that stops drops the statements its value needed, so the temps those
+// statements declared are never declared in C. The rows naming those temps used to
+// outlive the drop, and a later reader would find a name for a temp nothing declares.
+// The rows roll back to a mark, the same way the statements do.
+
+fn src_rollback() -> Str {
+    #"fn main() {
+    let one = 1
+    let two = 2
+}
+"#
+}
+
+test "a row named past the mark is gone after the rollback" {
+    probe("cg_expr_value_rollback", src_rollback())
+    cg_expr_reset()
+    let mark = cg_expr_value_count()
+    cg_expr_register_value(rhs_of("one"), "t_one", 0)
+    assert(cg_expr_is_registered(rhs_of("one")))
+    cg_expr_drop_values(mark)
+    assert(!cg_expr_is_registered(rhs_of("one")))
+}
+
+// The mark is per statement, not per unit: an enclosing statement that already named a
+// temp keeps it when a statement inside it stops.
+test "a row named before the mark survives the rollback" {
+    probe("cg_expr_value_rollback", src_rollback())
+    cg_expr_reset()
+    cg_expr_register_value(rhs_of("one"), "t_one", 0)
+    let mark = cg_expr_value_count()
+    cg_expr_register_value(rhs_of("two"), "t_two", 0)
+    cg_expr_drop_values(mark)
+    assert(cg_expr_is_registered(rhs_of("one")))
+    assert(!cg_expr_is_registered(rhs_of("two")))
+}
+
+// The count is what a caller marks with, so it has to move with the rows. A count that
+// stood still would make every mark read zero and every rollback a whole-unit clear.
+test "naming a temp raises the count and the rollback lowers it" {
+    probe("cg_expr_value_rollback", src_rollback())
+    cg_expr_reset()
+    let before = cg_expr_value_count()
+    cg_expr_register_value(rhs_of("one"), "t_one", 0)
+    cg_expr_register_value(rhs_of("two"), "t_two", 0)
+    assert_eq(cg_expr_value_count(), before + 2)
+    cg_expr_drop_values(before)
+    assert_eq(cg_expr_value_count(), before)
+}
+
+// A node named twice keeps its row when only the second naming rolls back. The statement
+// stage asks cg_expr_is_registered before it names a node again, so this defends the rule
+// rather than a live caller; a rollback that removed the row would strand the first namer.
+test "a node named on both sides of the mark keeps its row" {
+    probe("cg_expr_value_rollback", src_rollback())
+    cg_expr_reset()
+    cg_expr_register_value(rhs_of("one"), "t_one", 0)
+    let mark = cg_expr_value_count()
+    cg_expr_register_value(rhs_of("one"), "t_one_again", 0)
+    cg_expr_drop_values(mark)
+    assert(cg_expr_is_registered(rhs_of("one")))
+}
+
+// The unit-wide clear and the mark-based rollback share the rows, so the clear has to
+// empty both halves. A count left behind would mark the next unit above its own rows.
+test "the reset empties the rows and the count" {
+    probe("cg_expr_value_rollback", src_rollback())
+    cg_expr_register_value(rhs_of("one"), "t_one", 0)
+    cg_expr_reset()
+    assert_eq(cg_expr_value_count(), 0)
+    assert(!cg_expr_is_registered(rhs_of("one")))
+}
