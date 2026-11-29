@@ -1336,8 +1336,12 @@ fn verify_root(root: Int, declared: List[Str], scoped: Bool) -> List[Str] {
     // -1 is the scope outside every Block. A body is always a Block, so it is only ever the
     // frame a bare fragment sits in, and it encloses everything.
     let mut blocks: List[Int] = [-1]
-    let mut scope: List[Str] = []
-    verify_node(root, blocks, errs, scope, declared, scoped)
+    let mut count: Map[Str, Int] = Map()
+    if scoped {
+        for name in declared { count.insert(name, 1) }
+    }
+    let scope = VerifyScope { stack: [], count: count }
+    verify_node(root, blocks, errs, scope, scoped)
     // Both forms run it, as a fragment can hold a PanicCatch too. The walk needs a tree
     // without cycles, which the pass above proved.
     if errs.len() == 0 {
@@ -1500,7 +1504,17 @@ let SPREAD_MISPLACED: Str = "ContainerSpread outside a ContainerNew, it extends 
 let VARREF_UNDECLARED: Str = "no enclosing Let, parameter or global declares it"
 let MATERIALIZE_SECOND_BLOCK: Str = "reached from a second block"
 
-fn verify_node(id: Int, blocks: List[Int], errs: List[Str], scope: List[Str], declared: List[Str], scoped: Bool) {
+// The names a read may resolve to: the frame's names and the locals the enclosing Lets
+// declare. `stack` holds only the locals, so a Block can drop its own. The verifier reaches
+// every read of every body, so a read is one probe of `count`, not a scan of the stack. A
+// name declared again counts once more and stays in scope until each declaration leaves. A
+// frame name starts at 1 and is never on the stack, so it never leaves.
+type VerifyScope {
+    stack: List[Str]
+    count: Map[Str, Int]
+}
+
+fn verify_node(id: Int, blocks: List[Int], errs: List[Str], scope: VerifyScope, scoped: Bool) {
     let kind = ir_kind(id)
     let block = blocks.get(blocks.len() - 1).unwrap()
     if mark_on_walk(id) {
@@ -1521,11 +1535,11 @@ fn verify_node(id: Int, blocks: List[Int], errs: List[Str], scope: List[Str], de
     verify_marks.words.set(2 * arena_index(id), 2 * verify_marks.epoch)
     verify_marks.words.set(2 * arena_index(id) + 1, block)
     verify_fields(id, kind, errs)
-    if scoped && reads_a_name(kind) && !in_scope(ir_c_name(id), scope, declared) {
+    if scoped && reads_a_name(kind) && !in_scope(ir_c_name(id), scope) {
         errs.push("{node_label(id)}: reads `{ir_c_name(id)}`, {VARREF_UNDECLARED}")
     }
     let n = ir_kid_count(id)
-    let block_mark = scope.len()
+    let block_mark = scope.stack.len()
     // A Block is the braces the printer writes, so it is the C scope a temporary lives in.
     let opens_block = kind == IrKind.Block
     if opens_block { blocks.push(id) }
@@ -1538,7 +1552,7 @@ fn verify_node(id: Int, blocks: List[Int], errs: List[Str], scope: List[Str], de
                 errs.push("{node_label(id)}: kid {i} id {kid} out of range (arena holds {ir_node_count()})")
             } else {
                 verify_kid_shape(id, kind, i, n, kid, errs)
-                verify_node(kid, blocks, errs, scope, declared, scoped)
+                verify_node(kid, blocks, errs, scope, scoped)
             }
             i += 1
         }
@@ -1547,7 +1561,11 @@ fn verify_node(id: Int, blocks: List[Int], errs: List[Str], scope: List[Str], de
     if kind == IrKind.Block { drop_to(scope, block_mark) }
     // A Let declares its name only after its own initialiser is verified, so `let b = b`
     // reads a name that is not in scope yet, exactly as the C it prints would.
-    if scoped && declares_a_name(kind) { scope.push(ir_c_name(id)) }
+    if scoped && declares_a_name(kind) {
+        let name = ir_c_name(id)
+        scope.stack.push(name)
+        scope.count.insert(name, (scope.count.get(name) ?? 0) + 1)
+    }
     verify_marks.words.set(2 * arena_index(id), 2 * verify_marks.epoch + 1)
 }
 
@@ -1566,15 +1584,16 @@ fn reads_a_name(kind: IrKind) -> Bool {
     kind == IrKind.VarRef || kind == IrKind.CellRef
 }
 
-fn in_scope(name: Str, scope: List[Str], declared: List[Str]) -> Bool {
-    scope.contains(name) || declared.contains(name)
+fn in_scope(name: Str, scope: VerifyScope) -> Bool {
+    (scope.count.get(name) ?? 0) > 0
 }
 
 // A Block owns the names its statements declare, so they leave scope with it. That is
 // what keeps a sibling block's Let from answering this block's read.
-fn drop_to(scope: List[Str], mark: Int) {
-    while scope.len() > mark {
-        let _ = scope.pop()
+fn drop_to(scope: VerifyScope, mark: Int) {
+    while scope.stack.len() > mark {
+        let name = scope.stack.pop().unwrap()
+        scope.count.insert(name, (scope.count.get(name) ?? 1) - 1)
     }
 }
 
