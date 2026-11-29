@@ -1,0 +1,323 @@
+// How the parser keeps the child slots and kind column beside its node pool in step with the
+// pool, and hands back a node kind as a NodeKind. The sections share one file so that the corpus
+// builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import parser.{
+    node_at, node_count, node_push, node_pop, node_kind, node_name, node_left, node_args,
+    node_set_right, node_set_args, node_value_child_ids, node_spell_child_ids, sublist_of,
+    sublist_get, sublist_length, parser_reset, Parse, node_set_name, node_value,
+}
+import ast.{AstNode, NodeKind, node_children, nk_tag, node_kind_name}
+import diagnostics.{diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import std.fs
+import std.io
+
+// A child walk reads a node's children from slots kept beside the node pool, so the walk does
+// not run the per-kind child table again for every visit. The slots are right only if every
+// write to the pool writes them too: a setter that swaps a child, a pop then a push of another
+// shape at the same id, a reset, and every node a real parse and typecheck make. A sublist
+// stays a sublist in the slots, so a member the typecheck appends after the owner exists, the
+// way a keyword default fills an omitted argument, must show up as well.
+
+fn expand(refs: List[Int], lists: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    for r in refs { out.push(r) }
+    for sl in lists {
+        let mut k = 0
+        while k < sublist_length(sl) {
+            let m = sublist_get(sl, k)
+            if m != -1 { out.push(m) }
+            k = k + 1
+        }
+    }
+    out
+}
+
+fn same(a: List[Int], b: List[Int]) -> Bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0
+    while i < a.len() {
+        if a.get(i).unwrap() != b.get(i).unwrap() { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn agrees_at(i: Int) -> Bool {
+    let kids = node_children(node_at(i))
+    same(node_value_child_ids(i), expand(kids.refs, kids.lists)) && same(node_spell_child_ids(i), expand(kids.spell_refs, kids.spell_lists))
+}
+
+fn slots_agree() -> Bool {
+    let mut i = 0
+    while i < node_count() {
+        if !agrees_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "a pushed node reads back its children" {
+    let a = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let b = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let bin = node_push(AstNode { kind: NodeKind.BinOp, left: a, right: b, line: 1, col: 1 })
+    assert(same(node_value_child_ids(bin), [a, b]))
+    assert(slots_agree())
+    node_pop()
+    node_pop()
+    node_pop()
+}
+
+test "a setter that swaps a child reads the new child" {
+    let a = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let b = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let bin = node_push(AstNode { kind: NodeKind.BinOp, left: a, right: a, line: 1, col: 1 })
+    node_set_right(bin, b)
+    assert(same(node_value_child_ids(bin), [a, b]))
+    assert(slots_agree())
+    node_pop()
+    node_pop()
+    node_pop()
+}
+
+test "a setter that swaps a sublist reads the new members" {
+    let callee = node_push(AstNode { kind: NodeKind.Ident, name: "f", line: 1, col: 1 })
+    let x = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let y = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let call = node_push(AstNode { kind: NodeKind.Call, left: callee, args: sublist_of([x]), line: 1, col: 1 })
+    assert(same(node_value_child_ids(call), [callee, x]))
+    node_set_args(call, sublist_of([y, x]))
+    assert(same(node_value_child_ids(call), [callee, y, x]))
+    assert(slots_agree())
+    node_pop()
+    node_pop()
+    node_pop()
+    node_pop()
+}
+
+test "a pop then a push of another shape at the same id reads the new children" {
+    let a = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let first = node_push(AstNode { kind: NodeKind.UnaryOp, left: a, line: 1, col: 1 })
+    assert(same(node_value_child_ids(first), [a]))
+    node_pop()
+    let second = node_push(AstNode { kind: NodeKind.Ident, name: "x", line: 1, col: 1 })
+    assert_eq(second, first)
+    assert_eq(node_value_child_ids(second).len(), 0)
+    assert(slots_agree())
+    node_pop()
+    node_pop()
+}
+
+test "a reset empties the slots with the pool" {
+    let a = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let _ = node_push(AstNode { kind: NodeKind.UnaryOp, left: a, line: 1, col: 1 })
+    parser_reset()
+    assert_eq(node_count(), 0)
+    let b = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let neg = node_push(AstNode { kind: NodeKind.UnaryOp, left: b, line: 1, col: 1 })
+    assert_eq(neg, 1)
+    assert(same(node_value_child_ids(neg), [b]))
+    assert(slots_agree())
+    parser_reset()
+}
+
+test "every node a parse and a typecheck make reads back its children" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "build/child_slots_parse_probe.bl"
+        fs.write(path, #"type Shape {
+    Circle(r: Int)
+    Square(s: Int)
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Circle(r) => r * r * 3
+        Square(x) => x * x
+    }
+}
+
+fn zzscaled(n: Int, -- zzby: Int = 7) -> Int { n * zzby }
+
+fn main() {
+    let shapes: List[Shape] = [Circle(1), Square(2)]
+    for s in shapes { io.println("{zzscaled(area(s))}") }
+}
+"#).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        assert(node_count() > 50)
+        assert(slots_agree())
+
+        // The call omits `zzby`, so the typecheck appended the default to the call's argument
+        // sublist after the call node was pushed. The walk must see that appended argument.
+        let mut found = 0
+        let mut i = 0
+        while i < node_count() {
+            if node_kind(i) == NodeKind.Call && node_kind(node_left(i)) == NodeKind.Ident && node_name(node_left(i)) == "zzscaled" {
+                assert_eq(sublist_length(node_args(i)), 2)
+                let kids = node_value_child_ids(i)
+                assert_eq(kids.len(), 3)
+                assert_eq(kids.get(2).unwrap(), sublist_get(node_args(i), 1))
+                found = found + 1
+            }
+            i = i + 1
+        }
+        assert_eq(found, 1)
+    }
+}
+
+// node_kind answers from a column of kinds kept beside the node pool, so a walk that asks only
+// for kinds never loads the wide node. The column is right only if every write to the pool
+// writes it too: a pop then a push of another kind at the same id, a reset, and every node a
+// real parse makes must all leave node_kind(i) equal to the kind the pool holds at i.
+
+fn column_agrees() -> Bool {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) != node_at(i).kind { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "a pushed node reads back its kind" {
+    let id = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    assert_eq(id, node_count() - 1)
+    assert_eq(nk_tag(node_kind(id)), nk_tag(NodeKind.IntLit))
+    assert(column_agrees())
+    node_pop()
+}
+
+test "a pop then a push of another kind at the same id reads the new kind" {
+    let first = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    assert_eq(nk_tag(node_kind(first)), nk_tag(NodeKind.IntLit))
+    node_pop()
+    assert_eq(node_count(), first)
+    let second = node_push(AstNode { kind: NodeKind.Ident, name: "x", line: 1, col: 1 })
+    assert_eq(second, first)
+    assert_eq(nk_tag(node_kind(second)), nk_tag(NodeKind.Ident))
+    assert(column_agrees())
+    node_pop()
+}
+
+test "a setter keeps the kind the column holds" {
+    let id = node_push(AstNode { kind: NodeKind.Ident, name: "before", line: 1, col: 1 })
+    node_set_name(id, "after")
+    assert_eq(nk_tag(node_kind(id)), nk_tag(NodeKind.Ident))
+    assert(column_agrees())
+    node_pop()
+}
+
+test "a reset empties the column with the pool" {
+    let _ = node_push(AstNode { kind: NodeKind.IntLit, line: 1, col: 1 })
+    let _ = node_push(AstNode { kind: NodeKind.Ident, name: "y", line: 1, col: 1 })
+    parser_reset()
+    assert_eq(node_count(), 0)
+    let id = node_push(AstNode { kind: NodeKind.Block, line: 1, col: 1 })
+    assert_eq(id, 0)
+    assert_eq(nk_tag(node_kind(0)), nk_tag(NodeKind.Block))
+    assert(column_agrees())
+    parser_reset()
+}
+
+test "every node a parse and a typecheck make reads back its kind" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "build/node_kind_column_parse_probe.bl"
+        fs.write(path, #"type Shape {
+    Circle(r: Int)
+    Square(s: Int)
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Circle(r) => r * r * 3
+        Square(x) => x * x
+    }
+}
+
+fn main() {
+    let shapes = [Circle(1), Square(2)]
+    for s in shapes { io.println("{area(s)}") }
+}
+"#).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        assert(node_count() > 50)
+        assert(column_agrees())
+    }
+}
+
+// The parser stores a node's kind as a NodeKind, and node_kind hands back that value, not
+// an Int tag. An enum is nominally distinct from Int (sections/03_types.md), so a kind held
+// as an Int could be matched only through a catch-all, and a new kind would compile with no
+// arm. These rows read kinds back as NodeKind and match them with no catch-all.
+
+fn probe(stem: Str, text: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, text).unwrap()
+        let _program = compile_to_program(path, 1)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+    }
+}
+
+fn literal_kind_name(k: NodeKind) -> Str {
+    match k {
+        NodeKind.IntLit => "int"
+        NodeKind.InterpString => "str"
+        NodeKind.BoolLit => "bool"
+        _ => "other"
+    }
+}
+
+// The last binding of this name: the pool keeps earlier probes' nodes, and each probe's own
+// nodes come last.
+fn binding_value(name: Str) -> Int {
+    let mut i = node_count() - 1
+    while i >= 0 {
+        if node_kind(i) == NodeKind.LetBinding && node_name(i) == name { return node_value(i) }
+        i = i - 1
+    }
+    -1
+}
+
+test "a parsed literal reads back as its NodeKind" {
+    probe("nk_lits", "fn main() \{\n    let _nk_probe_a = 1\n    let _nk_probe_b = \"s\"\n    let _nk_probe_c = true\n}\n")
+    let a: NodeKind = node_kind(binding_value("_nk_probe_a"))
+    let b: NodeKind = node_kind(binding_value("_nk_probe_b"))
+    let c: NodeKind = node_kind(binding_value("_nk_probe_c"))
+    assert_eq(literal_kind_name(a), "int")
+    assert_eq(literal_kind_name(b), "str")
+    assert_eq(literal_kind_name(c), "bool")
+}
+
+test "every parsed node names a real kind" {
+    probe("nk_all", "type P \{ n: Int }\nfn f(p: P) -> Int \{ match p.n \{ 0 => 1\n _ => p.n + 2 } }\nfn main() \{ let _x = f(P \{ n: 3 }) }\n")
+    let mut i = 0
+    let mut bad = 0
+    while i < node_count() {
+        let k: NodeKind = node_kind(i)
+        if k == NodeKind.KindCount {
+            io.println("FAIL: node {i} reads back the KindCount sentinel")
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+    assert(node_count() > 0)
+}
+
+test "a node's kind spells its name with no tag in between" {
+    probe("nk_name", "fn main() \{\n    let _nk_probe_a = 1\n}\n")
+    assert_eq(node_kind_name(node_kind(binding_value("_nk_probe_a"))), "IntLit")
+}
