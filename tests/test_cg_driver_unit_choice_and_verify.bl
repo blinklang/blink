@@ -1,0 +1,468 @@
+// How the codegen driver picks the unit that writes each derived method and generic instance, and
+// verifies the IR before it prints C. The sections share one file so that the corpus builds and
+// links the compiler front end once for all of them.
+
+import layout.{Position, layout_of, layout_reset, SlotForm}
+import cname.{c_derive_method_name, cname_reset}
+import cg_test_helpers.{cg_probe_compile}
+import cg.{
+    CgConfig, generate, generate_types_header, generate_module_object, Codegen,
+    generate_archive_header, generate_module_headers, verify_lowered_unit,
+}
+import cg_reg.{cg_reg_tid_for_decl, cg_reg_type_decls, cg_reg_fn_decls}
+import mono.{run_mono, instances}
+import parser.{node_name}
+import diagnostics.{Diag, diag_reset, diag_ice_count, POISONED_IR_AT_SEAM, UNVERIFIED_IR_AT_PRINT}
+import ir.{
+    IrKind, ir_reset, ir_new, ir_node_count, ir_block, ir_const, ir_let, ir_return, ir_var_ref,
+    ir_expr_stmt,
+}
+import lower_test_helpers.{assert_eq_str, last_ice, last_ice_code, last_ice_message}
+import cg_print.{print_reset, print_take, print_fn}
+// lexer and parser read the trace globals that compiler.bl owns, so a test that imports
+// typecheck through layout must load compiler as well.
+import std.fs
+import std.io
+
+// The driver's side of @derive: a derived method is a body no source declares, so the
+// unit that emits it is chosen here and nowhere else. Two things are proved: a unit that
+// emits definitions emits the derived ones too, and it emits only the ones its own module
+// declared. The second is what keeps a per-module build from defining one symbol twice.
+
+fn assert_has(text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: output has no '{needle}'\n--- output ---\n{text}")
+    }
+    assert(text.contains(needle))
+}
+
+fn assert_lacks(text: Str, needle: Str) ! IO.Print {
+    if text.contains(needle) {
+        io.println("FAIL: output must not have '{needle}'\n--- output ---\n{text}")
+    }
+    assert(!text.contains(needle))
+}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// The symbol and the parameter spelling both come from the producers the emitter reads,
+// so this proves the driver emitted the method and not one particular spelling of it.
+fn derive_decl_of(type_name: Str) -> Int {
+    for d in cg_reg_type_decls() { if node_name(d) == type_name { return d } }
+    -1
+}
+
+fn eq_signature(type_name: Str) -> Str {
+    let decl = derive_decl_of(type_name)
+    assert(decl >= 0)
+    let spelling = layout_of(cg_reg_tid_for_decl(decl), Position.Param).c_spelling
+    "int {c_derive_method_name(decl, "eq")}({spelling} b_self, {spelling} b_other)"
+}
+
+fn single_file_probe(stem: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{stem}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn eq_src() -> Str {
+    #"@derive(Eq)
+type Point { x: Int, y: Int }
+
+fn main() {
+    let a = Point { x: 1, y: 2 }
+    let b = Point { x: 1, y: 2 }
+    let _same = a == b
+}
+"#
+}
+
+test "a whole-program unit defines the methods @derive asked for" {
+    with handler Codegen {}, handler Diag {} {
+        let program = single_file_probe("cg_drv_derive_one", eq_src())
+        let text = generate(program, standalone_cfg())
+        assert_has(text, "{eq_signature("Point")} \{")
+    }
+}
+
+test "the derived method a body calls is declared before the body that calls it" {
+    with handler Codegen {}, handler Diag {} {
+        let program = single_file_probe("cg_drv_derive_decl", eq_src())
+        let text = generate(program, standalone_cfg())
+        let sig = eq_signature("Point")
+        let decl = text.byte_index_of("{sig};", 0) ?? -1
+        let body = text.byte_index_of("{sig} \{", 0) ?? -1
+        if decl < 0 { io.println("FAIL: no prototype for the derived method\n--- output ---\n{text}") }
+        assert(decl >= 0)
+        assert(decl < body)
+    }
+}
+
+// A derived method belongs to the module its type was declared in, the same rule every
+// other definition follows. Emitting it wherever the type is merely used would define one
+// symbol in two objects, which the linker rejects.
+fn pkg_probe_derived(stem: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        let root = "build/{stem}_pkg"
+        let _clean = process.run("rm", ["-rf", root]).unwrap()
+        let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+        fs.write("{root}/blink.toml", "[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{root}/src/mymod.bl", #"@derive(Eq)
+pub type Point { x: Int, y: Int }
+"#).unwrap()
+        let path = "{root}/src/probe.bl"
+        let program = cg_probe_compile(path, #"import mymod.{Point}
+
+fn main() {
+    let a = Point { x: 1, y: 2 }
+    let b = Point { x: 1, y: 2 }
+    let _same = a == b
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _rm = process.run("rm", ["-rf", root]).unwrap()
+        program
+    }
+}
+
+test "the module that declared the type is the one module that defines its derived method" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_derived("cg_drv_derive_scope")
+        let owner = generate_module_object(program, "mymod", "mymod.h", standalone_cfg())
+        let sig = eq_signature("Point")
+        assert_has(owner, "{sig} \{")
+        let user = generate_module_object(program, "__main__", "probe.h", standalone_cfg())
+        assert_lacks(user, "{sig} \{")
+    }
+}
+
+// The caller's unit still has to know the name it calls, so the declaration half is not
+// scoped the way the definition half is.
+test "a module that only uses a derived method still sees its declaration" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_derived("cg_drv_derive_seen")
+        // Every module header includes the types header, which declares each derived method.
+        let header = generate_types_header(program, standalone_cfg())
+        assert_has(header, "{eq_signature("Point")};")
+    }
+}
+
+// Where the monomorphized instances of a generic are written.
+//
+// Inside one program the unit that declares the generic writes them, and another unit
+// calls them through that unit's header. A generic already compiled into the stdlib
+// archive cannot be homed that way: the archive was built before this program existed, so
+// its own monomorphization pass never saw the type this program instantiates the generic
+// at. The unit that needs such an instance writes its own copy, with internal linkage,
+// because the archive may define the same name for its own use.
+
+// The unit the archive is linked against: the generic's module is already compiled, so
+// this unit declares that module rather than compiling it again.
+fn user_tu_cfg() -> CgConfig {
+    let mut skip: Map[Str, Int] = Map()
+    skip.insert("mymod", 1)
+    CgConfig { skip_modules: skip, user_tu_mode: 1, ..standalone_cfg() }
+}
+
+// A package whose library module declares a generic and whose entry module instantiates
+// it at a type only the entry module declares. That is the instance the archive could not
+// have built: the type it is over did not exist when the archive was compiled.
+fn pkg_probe_instances(stem: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    with handler Diag {} {
+        let root = "build/{stem}_pkg"
+        let _clean = process.run("rm", ["-rf", root]).unwrap()
+        let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+        fs.write("{root}/blink.toml", "[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{root}/src/mymod.bl", #"pub fn ident[T](x: T) -> T { x }
+"#).unwrap()
+        let path = "{root}/src/probe.bl"
+        let program = cg_probe_compile(path, #"import mymod.{ident}
+
+type Wrap { v: Int }
+
+fn main() {
+    let w = Wrap { v: 1 }
+    let _r = ident(w)
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _rm = process.run("rm", ["-rf", root]).unwrap()
+        program
+    }
+}
+
+// The symbol comes from the monomorphization pass that chose it, so these tests prove the
+// driver wrote the instance rather than that one spelling of its name survived.
+fn instance_name(base: Str) -> Str ! IO.Print {
+    let mut decl = -1
+    for f in cg_reg_fn_decls() {
+        if node_name(f) == base { decl = f }
+    }
+    if decl < 0 {
+        io.println("FAIL: no generic named '{base}' in the registry")
+    }
+    assert(decl >= 0)
+    for mi in instances() {
+        if mi.base_decl_node == decl { return mi.c_name }
+    }
+    io.println("FAIL: the mono pass registered no instance of '{base}'")
+    assert(false)
+    ""
+}
+
+// A declaration is written at file scope, so its line is unindented; a call to the same
+// symbol sits inside a body and is indented. Taking the reference line from the emitter
+// itself keeps the signature out of this file, where it would be a second spelling of it.
+fn top_level_line(text: Str, needle: Str, tail: Str) -> Str {
+    for l in text.split("\n") {
+        if l.starts_with(" ") { continue }
+        if l.contains(needle) && l.ends_with(tail) { return l }
+    }
+    ""
+}
+
+test "the unit that needs an instance of an archive generic writes it" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_instances("cg_drv_inst_need")
+        let whole = generate(program, standalone_cfg())
+        let iname = instance_name("ident")
+        let proto = top_level_line(whole, iname, ");")
+        let body = top_level_line(whole, iname, #"{"#)
+        assert(proto != "")
+        assert(body != "")
+        let user = generate(program, user_tu_cfg())
+        assert_has(user, proto)
+        assert_has(user, body)
+    }
+}
+
+// Two definitions of one external symbol do not link. The archive defines the instances
+// its own sources asked for, under names chosen the same way, so a unit that adds its own
+// must keep them to itself.
+test "an instance of an archive generic has internal linkage" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_instances("cg_drv_inst_linkage")
+        let whole = generate(program, standalone_cfg())
+        let iname = instance_name("ident")
+        let proto = top_level_line(whole, iname, ");")
+        let body = top_level_line(whole, iname, #"{"#)
+        assert_lacks(whole, "static {proto}")
+        let user = generate(program, user_tu_cfg())
+        assert_has(user, "static {proto}")
+        assert_has(user, "static {body}")
+    }
+}
+
+// The archive cannot offer an instance to the units linked against it: which instances a
+// program needs follows from that program's call sites, and the archive was compiled
+// without them. Declaring one would also collide with the copy the user's unit writes.
+test "the archive header exports no instance" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_instances("cg_drv_inst_header")
+        let _whole = generate(program, standalone_cfg())
+        let iname = instance_name("ident")
+        let header = generate_archive_header(program, standalone_cfg())
+        assert_lacks(header, iname)
+    }
+}
+
+// Inside one program nothing is compiled ahead of the call sites, so the ordinary rule
+// holds and an instance keeps one home: the unit that declares the generic.
+test "inside one program an instance keeps one home" {
+    with handler Codegen {}, handler Diag {} {
+        let program = pkg_probe_instances("cg_drv_inst_home")
+        let whole = generate(program, standalone_cfg())
+        let iname = instance_name("ident")
+        let body = top_level_line(whole, iname, #"{"#)
+        assert(body != "")
+        let owner = generate_module_object(program, "mymod", "mymod.h", standalone_cfg())
+        assert_has(owner, body)
+        let user = generate_module_object(program, "__main__", "probe.h", standalone_cfg())
+        assert_lacks(user, body)
+        // The instance is the owner's to define, so its own private header declares it.
+        let owner_header = generate_module_headers(program, "mymod", standalone_cfg()).internal
+        assert_has(owner_header, top_level_line(whole, iname, ");"))
+    }
+}
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn int_const(text: Str) -> Int { ir_const(1, 0, "int64_t", text) }
+
+// A body the verifier accepts: one binding and a return that reads it.
+fn good_unit() -> Int {
+    let l = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("1"))
+    ir_block(0, [l, ir_return(0, ir_var_ref(1, 0, "int64_t", "x", SlotForm.InlineWord))])
+}
+
+test "a unit the verifier accepts passes through and raises nothing" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let unit = good_unit()
+        assert_eq_int("the driver answers the tree it was given", verify_lowered_unit(unit, -1, []), unit)
+        assert_eq_int("raises nothing", diag_ice_count, 0)
+    }
+}
+
+// The printer reads a tree by position, so a defect it is handed becomes C that nothing
+// later can tell is wrong. The driver has to refuse the unit before the printer reads it.
+test "a unit with a defect is refused before the printer reads it" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let short = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1")])
+        let unit = ir_block(0, [ir_expr_stmt(0, short)])
+        let _ = verify_lowered_unit(unit, -1, [])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert_eq_str("under the unverified-IR name", last_ice(), "UnverifiedIrAtPrint")
+        assert_eq_str("under the unverified-IR code", last_ice_code(), UNVERIFIED_IR_AT_PRINT)
+        assert(last_ice_message().contains("expects 2 kids"), "the report names the defect: {last_ice_message()}")
+    }
+}
+
+// A tree that contains itself is the one defect a reader of the tree cannot survive, so
+// the refusal has to come from the verifier rather than from the printer's own walk.
+test "a cyclic unit is refused" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let unit = ir_new(IrKind.Block, 0, 0, "", "", SlotForm.Inline, [ir_node_count()])
+        let _ = verify_lowered_unit(unit, -1, [])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("cycle"), "the report names the cycle: {last_ice_message()}")
+    }
+}
+
+// The message names ONE defect. A tree that lost its shape has many, and a report that
+// listed them all would bury the first, which is the one lowering got wrong.
+test "the report names the first defect and no other" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let bad_a = ir_new(IrKind.Const, 1, 0, "int64_t", "1", SlotForm.InlineWord, [int_const("2")])
+        let bad_b = ir_new(IrKind.Binary, 1, 0, "", "", SlotForm.InlineWord, [int_const("3"), int_const("4")])
+        let unit = ir_block(0, [ir_expr_stmt(0, bad_a), ir_expr_stmt(0, bad_b)])
+        let _ = verify_lowered_unit(unit, -1, [])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("expects 0 kids"), "names the first defect: {last_ice_message()}")
+        assert(!last_ice_message().contains("empty c_spelling"), "and not the second: {last_ice_message()}")
+    }
+}
+
+// A stage that already reported gave up partway, so the tree it left behind is expected to
+// be short of what the shape rules ask for. A second report would bury the first.
+test "a unit lowered after an internal error is not reported a second time" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let first = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1")])
+        let _ = verify_lowered_unit(ir_block(0, [ir_expr_stmt(0, first)]), -1, [])
+        assert_eq_int("the first defect is reported", diag_ice_count, 1)
+        let second = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("2")])
+        let unit = ir_block(0, [ir_expr_stmt(0, second)])
+        assert_eq_int("the tree still passes through", verify_lowered_unit(unit, -1, []), unit)
+        assert_eq_int("and raises nothing further", diag_ice_count, 1)
+    }
+}
+
+// A body that could not be lowered at all is a negative id. Nothing reported it here, so
+// the driver names it rather than handing the printer a node the pool does not hold.
+test "a unit that never lowered is refused" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let _ = verify_lowered_unit(-1, -1, [])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("out of range"), "names the missing root: {last_ice_message()}")
+    }
+}
+
+// A body reads its parameters, which its signature declares and the tree does not. The
+// driver checks the body against that frame, so a read of a local nothing declares is
+// refused here and not left for the C compiler.
+test "a unit that reads a local its frame does not declare is refused" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let read = ir_block(0, [ir_return(0, ir_var_ref(1, 0, "int64_t", "p", SlotForm.InlineWord))])
+        assert_eq_int("the tree passes through", verify_lowered_unit(read, -1, ["p"]), read)
+        assert_eq_int("a parameter in the frame raises nothing", diag_ice_count, 0)
+        let stray = ir_block(0, [ir_return(0, ir_var_ref(1, 0, "int64_t", "q", SlotForm.InlineWord))])
+        let _ = verify_lowered_unit(stray, -1, ["p"])
+        assert_eq_int("a read outside the frame raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("reads `q`"), "names the read: {last_ice_message()}")
+    }
+}
+
+// Two binders of one Blink name in one C function each take their own C local, so a
+// second declaration of one C name is a lowering defect, in a nested block too.
+test "a unit that declares one local twice is refused" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let first = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("1"))
+        let second = ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, int_const("2"))
+        let _ = verify_lowered_unit(ir_block(0, [first, ir_block(0, [second])]), -1, [])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("declares `x`"), "names the local: {last_ice_message()}")
+    }
+}
+
+test "a unit that declares a local its frame already declares is refused" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        let shadow = ir_let(1, 0, "int64_t", "p", SlotForm.InlineWord, int_const("1"))
+        let _ = verify_lowered_unit(ir_block(0, [shadow]), -1, ["p"])
+        assert_eq_int("raises one internal error", diag_ice_count, 1)
+        assert(last_ice_message().contains("the frame declares"), "names the frame: {last_ice_message()}")
+    }
+}
+
+// A stopped lowering answers -1, not a tree. The printer must never print it as an empty
+// body: C would take that for a function that returns garbage.
+test "the printer refuses a stopped body nothing reported" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        print_reset()
+        print_fn(true, "int64_t", "stopped_fn", [], false, -1)
+        let c = print_take()
+        if !c.contains("BLINK_I0005_body_not_lowered;") { io.println("FAIL: no poison token in:\n{c}") }
+        assert(c.contains("BLINK_I0005_body_not_lowered;"))
+        assert_eq_int("an unreported stop raises one internal error", diag_ice_count, 1)
+        assert_eq_str("under the body-not-lowered name", last_ice(), "BodyNotLowered")
+        assert_eq_str("under the poisoned-seam code", last_ice_code(), POISONED_IR_AT_SEAM)
+    }
+}
+
+test "a stopped body that a stage reported prints the token and adds no second report" {
+    with handler Diag {} {
+        diag_reset()
+        ir_reset()
+        print_reset()
+        let short = ir_new(IrKind.Binary, 1, 0, "int64_t", "+", SlotForm.InlineWord, [int_const("1")])
+        let _ = verify_lowered_unit(ir_block(0, [ir_expr_stmt(0, short)]), -1, [])
+        assert_eq_int("the first report", diag_ice_count, 1)
+        print_fn(true, "int64_t", "stopped_fn", [], false, -1)
+        assert(print_take().contains("BLINK_I0005_body_not_lowered;"))
+        assert_eq_int("no second report", diag_ice_count, 1)
+    }
+}
