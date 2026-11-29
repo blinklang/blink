@@ -1,0 +1,2773 @@
+// How codegen lowers effects: performs, handler installs and literals, the evidence argument,
+// effect slot names, resource cleanup, thunk drains and closure values. The sections share one
+// file so that the corpus builds and links the compiler front end once for all of them.
+
+import cname_test_helpers.{find_decl, find_impl, compile_probe, tid_of}
+import cg_test_helpers.{
+    cg_probe_compile, cg_text_occurrences, cg_ice_count, cg_ices_mentioning, cg_report_ices,
+    cg_probe_ices_named, cg_ices_named, cg_ices_saying, cg_probe_compile_but,
+}
+import ast.{NodeKind}
+import parser.{
+    node_value, node_params, node_body, node_kind, node_stmts, sublist_get, sublist_length,
+    node_handlers, node_value_child_ids,
+}
+import typecheck.{TYPE_INT, TYPE_STR, make_handler_type, tc_resolve, tc_tid_handler_effect}
+import layout.{
+    Position, bind_binder_mut, binder_scope_pop, binder_scope_push, layout_of, layout_reset,
+    tid_of_node, current_binder_scope, tid_of_binder, pointer_spelling, SlotForm,
+}
+import ir.{
+    ir_reset, IrKind, ir_c_name, ir_kid_count, ir_kind, ir_verify, ir_c_spelling, ir_expr_stmt,
+    ir_kid, ir_tid, ir_block, ir_const, ir_effect_perform, ir_evidence_vector, ir_field_get,
+    ir_userdata_member,
+}
+import cname.{
+    c_impl_method_name, cname_reset, c_local_name, c_local_name_nth, c_param_name, c_str_const,
+    c_ev_field_name, c_effect_vtable_slot_name, c_vtable_type_name, c_vtable_userdata_member,
+    c_vtable_promoter_name, c_ev_type_name, c_ev_current,
+}
+import cg_reg.{cg_reg_build}
+import cg_print.{print_reset, print_take, print_expr, print_effect_vtable_typedef}
+import cg_expr.{cg_expr_reset, cg_expr_pending_count, cg_expr_take_pending, lower_expr}
+import cg_stmt.{cg_stmt_reset, lower_block_returning}
+import cg_eff.{
+    CleanupProtocol, cg_eff_block_handler_calls, cg_eff_block_handler_impl,
+    cg_eff_lower_closure, cg_eff_pending_thunks, cg_eff_print_thunk, cg_eff_reset,
+    cg_eff_resource_cleanup, cg_eff_thunk_body_node, cg_eff_thunk_close, cg_eff_thunk_open,
+    cg_eff_thunk_symbol, cg_eff_thunk_params, cg_eff_thunk_ret, cg_eff_thunks_drained,
+    cg_eff_lower_builtin_perform, cg_eff_lower_user_perform, cg_eff_ev_argument,
+    cg_eff_lower_handler_install, cg_eff_lower_handler_expr,
+}
+import diagnostics.{diag_entries, diag_reset, Diag, diag_is_ice_seg}
+import lower_test_helpers.{probe, rhs_of, assert_kind, assert_eq_str, assert_shape, assert_verifies}
+import cg_call.{lower_call}
+import cg_emit.{em_reset, em_take}
+import mono.{run_mono}
+import cg.{CgConfig, generate, Codegen}
+import std.fs
+import std.io
+
+// What a Closeable item runs on the way out of a `with` block.
+//
+// A Closeable type is a scoped value: the parser writes it an `impl BlockHandler` whose
+// Context is the value itself, whose enter returns self and whose exit calls close
+// (sections/04_effects.md §4.7.2). So a Closeable item takes the block handler path like
+// any other BlockHandler, and the resource path never sees it. The symbols are read from the producer the definitions are
+// spelled with: a literal repeated here would pass while the definition moved.
+//
+// The resource path still refuses a BlockHandler that reaches it, because its binder
+// holds the Context that `enter` answers rather than the resource itself, and a silent
+// plain answer would leave a value whose exit never runs.
+
+fn probe_src_closeable() -> Str {
+    #"import std.traits
+
+type Sock { fd: Int }
+
+impl Closeable for Sock {
+    fn close(self) {}
+}
+
+type Guarded { fd: Int }
+
+impl BlockHandler for Guarded {
+    type Context = Int
+    fn enter(self) -> Int { self.fd }
+    fn exit(self, _ok: Bool) {}
+}
+
+fn capturing() -> Int {
+    let n = 7
+    let g_cap = fn(x: Int) -> Int { x + n }
+    g_cap(1)
+}
+
+fn main() {
+    let h = Sock { fd: 3 }
+    let g = Guarded { fd: 4 }
+    with h as sock { io.println("{sock.fd}") }
+    with g as guarded { io.println("{guarded}") }
+    io.println("{capturing()}")
+}
+"#
+}
+
+fn ices() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" { n = n + 1 }
+    }
+    n
+}
+
+fn ices_saying(marker: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" && d.message.contains(marker) { n = n + 1 }
+    }
+    n
+}
+
+fn report_ices_closeable(label: Str) ! IO.Print {
+    io.println("FAIL: {label}")
+    for d in diag_entries {
+        if d.severity == "ice" { io.println("  ICE {d.name} {d.message}") }
+    }
+}
+
+// Every stage this file drives keeps process globals, so each test rebuilds the probe
+// rather than reading what the test before it left behind.
+fn setup_closeable() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    print_reset()
+    layout_reset()
+    cname_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    let path = "build/cg_eff_closeable_cleanup_symbol_probe.bl"
+    let program = cg_probe_compile(path, probe_src_closeable())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+}
+
+fn item_closeable(binder: Str) -> Int ! IO.Print {
+    let n = find_decl(NodeKind.WithResource, binder, "")
+    assert(n >= 0)
+    n
+}
+
+// The C type the guard's state struct has to store the resource in, read the way every
+// other stage reads a tid's C type rather than written out here.
+fn resource_spelling(binder: Str) -> Str ! IO.Print {
+    with handler Diag {} {
+        layout_of(tid_of_node(node_value(item_closeable(binder))), Position.Local).c_spelling
+    }
+}
+
+// The impl the parser writes is an ordinary impl block, so the with stage finds it the way
+// it finds one the user wrote.
+test "a Closeable item's expression answers the BlockHandler impl the parser wrote for it" {
+    with handler Diag {} {
+        setup_closeable()
+        let bh = find_impl("Sock", "BlockHandler", "")
+        assert(bh >= 0)
+        let got = cg_eff_block_handler_impl(node_value(item_closeable("sock")))
+        if got != bh || ices() != 0 {
+            report_ices_closeable("a Closeable item does not answer its BlockHandler impl")
+        }
+        assert_eq(got, bh)
+        assert_eq(ices(), 0)
+    }
+}
+
+test "a Closeable item's exit is the exit method of that impl, spelled as its definition is" {
+    with handler Diag {} {
+        setup_closeable()
+        let bh = find_impl("Sock", "BlockHandler", "")
+        let expr = node_value(item_closeable("sock"))
+        let calls = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_closeable("sock"))
+        assert_eq(calls.impl_block, bh)
+        assert_eq(calls.exit_symbol, c_impl_method_name(bh, "exit"))
+        assert_eq(ices(), 0)
+    }
+}
+
+// Context = Self, so the binder holds the value itself, at the spelling the value has at
+// the with-item: a binder spelled another way would not compile against the item.
+test "a Closeable item's Context is the resource itself, at the spelling the resource has" {
+    with handler Diag {} {
+        setup_closeable()
+        let bh = find_impl("Sock", "BlockHandler", "")
+        let expr = node_value(item_closeable("sock"))
+        let calls = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_closeable("sock"))
+        assert_eq(layout_of(calls.context_tid, Position.Local).c_spelling, resource_spelling("sock"))
+        assert_eq(ices(), 0)
+    }
+}
+
+test "the guard support for a Closeable stores the resource at the spelling the resource value has" {
+    with handler Diag {} {
+        setup_closeable()
+        let spelling = resource_spelling("sock")
+        let bh = find_impl("Sock", "BlockHandler", "")
+        let _ = cg_eff_block_handler_calls(bh, tid_of_node(node_value(item_closeable("sock"))), item_closeable("sock"))
+        let text = print_take()
+        if cg_text_occurrences(text, "{spelling} resource;") != 1 {
+            io.println("FAIL: no '{spelling} resource;' in the guard state\n--- output ---\n{text}")
+        }
+        assert_eq(cg_text_occurrences(text, "{spelling} resource;"), 1)
+        assert_eq(ices(), 0)
+    }
+}
+
+test "asking twice for one Closeable type writes the guard support once" {
+    with handler Diag {} {
+        setup_closeable()
+        let spelling = resource_spelling("sock")
+        let bh = find_impl("Sock", "BlockHandler", "")
+        let expr = node_value(item_closeable("sock"))
+        let _ = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_closeable("sock"))
+        let _ = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_closeable("sock"))
+        let text = print_take()
+        assert_eq(cg_text_occurrences(text, "{spelling} resource;"), 1)
+        assert_eq(ices(), 0)
+    }
+}
+
+// The resource path has no guard for a Closeable type. Asked about one, it reports the
+// routing miss and writes no guard support at all.
+test "the resource path asked about a Closeable writes no guard support and reports the miss" {
+    with handler Diag {} {
+        setup_closeable()
+        let spelling = resource_spelling("sock")
+        let rc = cg_eff_resource_cleanup(item_closeable("sock"))
+        let text = print_take()
+        assert_eq(rc.protocol, CleanupProtocol.BlockHandler)
+        assert_eq(cg_text_occurrences(text, "{spelling} resource;"), 0)
+        assert_eq(ices_saying("BlockHandler"), 1)
+    }
+}
+
+// The binder of a BlockHandler resource holds what `enter` answers, not the resource, so
+// the guard cannot store it the way it stores a Closeable. This slice does not build it,
+// and a silent Plain answer here would leave a resource whose exit never runs.
+test "a BlockHandler resource still reports the stage that would build it" {
+    with handler Diag {} {
+        setup_closeable()
+        let rc = cg_eff_resource_cleanup(item_closeable("guarded"))
+        assert_eq(rc.protocol, CleanupProtocol.BlockHandler)
+        assert_eq(ices_saying("BlockHandler"), 1)
+    }
+}
+
+// The thunk queue carries closure bodies and nothing else. A capture is read back out of
+// __self by the prologue the printer puts in front of the body, and a cleanup that
+// arrived through this queue would need that prologue suppressed. Nothing arrives through
+// it, so the prologue stays unconditional and this row is what says so.
+test "a captured closure's thunk still prints the prologue that binds its capture" {
+    with handler Diag {} {
+        setup_closeable()
+        let binding = find_decl(NodeKind.LetBinding, "g_cap", "")
+        assert(binding >= 0)
+        // A name is a capture only against a frame that binds it, which is the enclosing
+        // function's frame at the literal's site.
+        let outer = binder_scope_push()
+        bind_binder_mut(outer, "n", TYPE_INT, false)
+        let _ = cg_eff_lower_closure(node_value(binding))
+        binder_scope_pop()
+        assert_eq(cg_eff_pending_thunks(), 1)
+        let symbol = cg_eff_thunk_symbol(0)
+        assert(cg_eff_thunk_open(0) >= 0)
+        let body = lower_block_returning(cg_eff_thunk_body_node(0))
+        cg_eff_thunk_close()
+        assert(body >= 0)
+        cg_eff_print_thunk(0, body)
+        let text = print_take()
+        if cg_text_occurrences(text, "closure_get_capture") != 1 {
+            report_ices_closeable("the thunk printed no capture prologue")
+            io.println(text)
+        }
+        assert_eq(cg_text_occurrences(text, "{symbol}("), 1)
+        assert_eq(cg_text_occurrences(text, "closure_get_capture"), 1)
+    }
+}
+
+// A closure literal lowered as a value, and the thunk it leaves behind.
+//
+// A closure literal is two things at once: a value at its own site, and a function
+// definition somewhere else. The IR carries no definition, so the value is a closure
+// record and the definition is queued for the driver to drain. The thunk is a function
+// like any other — its parameters are binders at their own types, and its body is lowered
+// through the statement stage — so the only thing new here is where those binders come
+// from and where the definition waits.
+//
+// A thunk reads its parameters and its captures and nothing else. Captures need a C word
+// that every captured type can be punned into and read back out of, which is a layout
+// question no stage answers yet, so a closure that reads a local of its enclosing function
+// records an internal error instead of a record with a capture it cannot spell. That makes
+// the capture set the substance of this file: every name a closure body binds for itself
+// must stay out of it, or a closure that captures nothing would be refused.
+
+// Every closure is bound to a `let` of its own name, so a case can name the one it means.
+// The bodies are written to bind, between them, every form that introduces a name: a
+// block-local `let`, a `for` binder, a match arm's payload, a `with`-`as` binder and a
+// nested closure's parameter. `reads_enclosing` is the one body that reads a name it does
+// not bind, and `shadows_enclosing` reads a name of the same spelling that it does bind.
+fn probe_src_closures() -> Str {
+    #"import std.io
+import std.traits
+
+type Held { v: Int }
+
+impl Closeable for Held {
+    fn close(self) {}
+}
+
+fn plain_closure() -> Int {
+    let g_plain = fn(x: Int) -> Int { x + 1 }
+    g_plain(1)
+}
+
+fn body_local() -> Int {
+    let g_local = fn(x: Int) -> Int {
+        let y = x + 1
+        y * 2
+    }
+    g_local(2)
+}
+
+fn body_for_loop() -> Int {
+    let g_for = fn(x: Int) -> Int {
+        let mut t = 0
+        for i in 0..x { t = t + i }
+        t
+    }
+    g_for(3)
+}
+
+fn body_match() -> Int {
+    let g_match = fn(x: Option[Int]) -> Int {
+        match x {
+            Some(v) => v
+            None => 0
+        }
+    }
+    g_match(Some(4))
+}
+
+fn body_with() -> Int {
+    let g_with = fn(x: Int) -> Int {
+        with Held { v: x } as held {
+            held.v + 1
+        }
+    }
+    g_with(5)
+}
+
+fn body_nested() -> Int {
+    let g_nested = fn(x: Int) -> Int {
+        let inner = fn(y: Int) -> Int { y * 2 }
+        inner(x)
+    }
+    g_nested(6)
+}
+
+fn two_params() -> Int {
+    let g_two = fn(a: Int, b: Str) -> Int { a + b.len() }
+    g_two(7, "ab")
+}
+
+fn blank_params() -> Int {
+    let g_blanks = fn(_: Int, _: Int) -> Int { 9 }
+    g_blanks(1, 2)
+}
+
+fn no_result() -> Int ! IO.Print {
+    let g_void = fn(x: Int) { io.println("{x}") }
+    g_void(8)
+    0
+}
+
+fn reads_enclosing() -> Int {
+    let n = 5
+    let g_cap = fn(x: Int) -> Int { x + n }
+    g_cap(9)
+}
+
+fn shadows_enclosing() -> Int {
+    let n = 5
+    let g_shadow = fn(x: Int) -> Int {
+        let n = 1
+        x + n
+    }
+    g_shadow(n)
+}
+
+fn literal_spelled_like_local() -> Int {
+    let n = 5
+    let g_lit = fn(x: Int) -> Str { "n is {x}" }
+    let _ = g_lit(n)
+    n
+}
+
+fn main() {
+    io.println("{plain_closure()}")
+    io.println("{body_local()}")
+    io.println("{body_for_loop()}")
+    io.println("{body_match()}")
+    io.println("{body_with()}")
+    io.println("{body_nested()}")
+    io.println("{two_params()}")
+    io.println("{blank_params()}")
+    io.println("{no_result()}")
+    io.println("{reads_enclosing()}")
+    io.println("{shadows_enclosing()}")
+    io.println("{literal_spelled_like_local()}")
+}
+"#
+}
+
+// The probe is compiled once per test: the registry, the binder frames and the
+// diagnostics list are process globals, so a test reading another test's leftovers would
+// not be reading its own.
+fn setup_closures() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    let path = "build/cg_eff_closure_values_probe.bl"
+    let program = cg_probe_compile(path, probe_src_closures())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+}
+
+// The closure literal a `let` of this name is initialized with. Every closure probe reads
+// its subject this way, out of a binding the probe source really wrote, rather than out of
+// a node the test built for itself. It is not in cg_test_helpers because that harness would
+// then import cname_test_helpers for find_decl, and a name reachable through an import of
+// an import counts as in scope, which makes assert_eq_str ambiguous in every suite file
+// that also imports lower_test_helpers.
+fn closure_of(let_name: Str) -> Int ! IO.Print {
+    let binding = find_decl(NodeKind.LetBinding, let_name, "")
+    assert(binding >= 0)
+    node_value(binding)
+}
+
+// Lowers one closure with `names` bound in an enclosing frame, and answers its value node.
+// A body that binds a name for itself must not report it as a capture even when the
+// enclosing function binds the same spelling, which is what the enclosing frame is for.
+fn lower_under(let_name: Str, names: List[Str]) -> Int ! IO.Print {
+    with handler Diag {} {
+        let outer = binder_scope_push()
+        for nm in names { bind_binder_mut(outer, nm, TYPE_INT, false) }
+        let v = cg_eff_lower_closure(closure_of(let_name))
+        binder_scope_pop()
+        v
+    }
+}
+
+fn assert_no_capture(let_name: Str, names: List[Str]) ! IO.Print {
+    let v = lower_under(let_name, names)
+    if v < 0 || cg_ice_count() != 0 {
+        io.println("FAIL: {let_name} reported a capture it does not have:")
+        cg_report_ices("the closure reported")
+    }
+    assert(v >= 0)
+    assert_eq(cg_ice_count(), 0)
+    // A capture word is what a capture becomes, so counting the words is what keeps these
+    // rows honest now that a real capture builds instead of being refused.
+    assert_eq(ir_kid_count(v), 0)
+}
+
+test "a closure that captures nothing lowers to a closure record with no capture words" {
+    with handler Diag {} {
+        setup_closures()
+        let v = cg_eff_lower_closure(closure_of("g_plain"))
+        assert(v >= 0)
+        assert(ir_kind(v) == IrKind.ClosureNew)
+        assert_eq(ir_kid_count(v), 0)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "each closure literal is queued as a thunk under its own symbol" {
+    with handler Diag {} {
+        setup_closures()
+        let a = cg_eff_lower_closure(closure_of("g_plain"))
+        let b = cg_eff_lower_closure(closure_of("g_local"))
+        assert_eq(cg_eff_pending_thunks(), 2)
+        assert(cg_eff_thunk_symbol(0) != "")
+        assert(cg_eff_thunk_symbol(0) != cg_eff_thunk_symbol(1))
+        // The record names the function it points at, so the value and the queued definition
+        // cannot drift apart.
+        assert_eq_str("first", ir_c_name(a), cg_eff_thunk_symbol(0))
+        assert_eq_str("second", ir_c_name(b), cg_eff_thunk_symbol(1))
+    }
+}
+
+test "a drained queue starts the next body's thunks from zero" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        assert_eq(cg_eff_pending_thunks(), 1)
+        cg_eff_thunks_drained(1)
+        assert_eq(cg_eff_pending_thunks(), 0)
+        // A thunk queued after the drain is not the one that was already printed.
+        let c = cg_eff_lower_closure(closure_of("g_local"))
+        assert_eq(cg_eff_pending_thunks(), 1)
+        assert_eq_str("requeued", ir_c_name(c), cg_eff_thunk_symbol(0))
+    }
+}
+
+// A thunk body can queue a nested closure while the driver is draining. A driver that
+// fixed its count before the loop would print too few and leave a record pointing at a
+// function nothing defines, so the queue refuses to go until the counts agree.
+test "a queue is not drained until every queued thunk was printed" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        let _ = cg_eff_lower_closure(closure_of("g_local"))
+        cg_eff_thunks_drained(1)
+        assert_eq(cg_eff_pending_thunks(), 2)
+        assert(cg_ices_mentioning("queued") > 0)
+    }
+}
+
+test "the queued thunk carries the closure's own body" {
+    with handler Diag {} {
+        setup_closures()
+        let closure = closure_of("g_plain")
+        let _ = cg_eff_lower_closure(closure)
+        assert_eq(cg_eff_pending_thunks(), 1)
+        assert(cg_eff_thunk_body_node(0) >= 0)
+        assert(cg_eff_thunk_body_node(0) != closure)
+    }
+}
+
+test "a closure parameter is bound at its own type inside the thunk frame" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_two"))
+        let scope = cg_eff_thunk_open(0)
+        assert(scope >= 0)
+        assert_eq(tid_of_binder(scope, "a"), TYPE_INT)
+        let b = tid_of_binder(scope, "b")
+        assert(b >= 0)
+        assert(b != TYPE_INT)
+        cg_eff_thunk_close()
+    }
+}
+
+test "a thunk frame is never opened inside another function's frame" {
+    with handler Diag {} {
+        // Layout parents a new frame to whatever frame is open. A thunk opened inside the
+        // enclosing function's frame would resolve that function's locals, and the body would
+        // then read C identifiers the thunk never declares.
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        let outer = binder_scope_push()
+        bind_binder_mut(outer, "n", TYPE_INT, false)
+        let scope = cg_eff_thunk_open(0)
+        binder_scope_pop()
+        assert_eq(scope, -1)
+        assert(cg_ices_mentioning("frame") > 0)
+    }
+}
+
+test "the thunk body lowers with its parameters in scope" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        let scope = cg_eff_thunk_open(0)
+        assert(scope >= 0)
+        let body = lower_block_returning(cg_eff_thunk_body_node(0))
+        cg_eff_thunk_close()
+        if body < 0 || cg_ice_count() != 0 {
+            io.println("FAIL: the thunk body did not lower:")
+            cg_report_ices("the thunk body reported")
+        }
+        assert(body >= 0)
+        assert_eq(ir_verify(body).len(), 0)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a thunk body that binds its own local lowers inside the thunk frame" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_local"))
+        assert(cg_eff_thunk_open(0) >= 0)
+        let body = lower_block_returning(cg_eff_thunk_body_node(0))
+        cg_eff_thunk_close()
+        if body < 0 || cg_ice_count() != 0 {
+            io.println("FAIL: the thunk body did not lower:")
+            cg_report_ices("the thunk body reported")
+        }
+        assert(body >= 0)
+        assert_eq(ir_verify(body).len(), 0)
+        assert_eq(cg_ice_count(), 0)
+        assert_eq(current_binder_scope(), -1)
+    }
+}
+
+test "closing a thunk that is not open is a driver error" {
+    with handler Diag {} {
+        setup_closures()
+        cg_eff_thunk_close()
+        assert(cg_ices_mentioning("none is open") > 0)
+    }
+}
+
+test "closing a thunk under a frame its body left open is a driver error" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        let scope = cg_eff_thunk_open(0)
+        assert(scope >= 0)
+        let inner = binder_scope_push()
+        cg_eff_thunk_close()
+        assert(cg_ices_mentioning("still open") > 0)
+        // The thunk's frame was not taken: the inner frame is still the top.
+        assert_eq(current_binder_scope(), inner)
+        binder_scope_pop()
+        cg_eff_thunk_close()
+        assert_eq(current_binder_scope(), -1)
+    }
+}
+
+test "the thunk signature is spelled from the closure's own type" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_two"))
+        assert_eq_str("return", cg_eff_thunk_ret(0), "int64_t")
+        let ps = cg_eff_thunk_params(0)
+        assert_eq(ps.len(), 2)
+        // The body reads a parameter through the expression stage, which spells a local one
+        // way only, so the declaration has to spell it the same way.
+        assert_eq_str("first param", ps.get(0).unwrap(), "int64_t {c_local_name("a")}")
+        assert_eq_str("second param", ps.get(1).unwrap(), "const char* {c_local_name("b")}")
+    }
+}
+
+test "each underscore parameter of a thunk takes a C local of its own" {
+    with handler Diag {} {
+        setup_closures()
+        let lit = closure_of("g_blanks")
+        let _ = cg_eff_lower_closure(lit)
+        let ps = cg_eff_thunk_params(0)
+        assert_eq(ps.len(), 2)
+        // `_` binds no name the body reads, but C declares each parameter, and one name twice
+        // is a redefinition.
+        assert_eq_str("first blank", ps.get(0).unwrap(), "int64_t {c_local_name("_")}")
+        assert_eq_str("second blank", ps.get(1).unwrap(), "int64_t {c_local_name_nth("_", 1)}")
+        assert_eq_str("the name the binder takes", c_param_name(node_params(lit), 1), c_local_name_nth("_", 1))
+    }
+}
+
+test "a closure that declares no result returns nothing" {
+    with handler Diag {} {
+        setup_closures()
+        let _ = cg_eff_lower_closure(closure_of("g_void"))
+        assert_eq_str("return", cg_eff_thunk_ret(0), "void")
+        assert_eq(cg_eff_thunk_params(0).len(), 1)
+    }
+}
+
+test "a block local of the closure body is not a capture" {
+    setup_closures()
+    assert_no_capture("g_local", ["y"])
+}
+
+test "a for binder of the closure body is not a capture" {
+    setup_closures()
+    assert_no_capture("g_for", ["t", "i"])
+}
+
+test "a match arm payload of the closure body is not a capture" {
+    setup_closures()
+    assert_no_capture("g_match", ["v"])
+}
+
+test "a with-as binder of the closure body is not a capture" {
+    setup_closures()
+    assert_no_capture("g_with", ["held"])
+}
+
+test "a nested closure's own parameter is not a capture of the outer closure" {
+    setup_closures()
+    assert_no_capture("g_nested", ["inner", "y"])
+}
+
+test "a closure local that shadows an enclosing name is not a capture" {
+    setup_closures()
+    assert_no_capture("g_shadow", ["n"])
+}
+
+test "a closure that reads a local of its enclosing function captures it" {
+    // The control every no-capture row above is measured against. If a read of a genuine
+    // enclosing local did not build a word either, those rows would pass for the wrong
+    // reason and the free-name walk could answer nothing at all.
+    setup_closures()
+    let v = lower_under("g_cap", ["n"])
+    assert(v >= 0)
+    assert_eq(ir_kid_count(v), 1)
+    assert_eq(cg_ice_count(), 0)
+}
+
+test "a string chunk spelled like an enclosing local is not a capture" {
+    setup_closures()
+    assert_no_capture("g_lit", ["n"])
+}
+
+// An effect operation is a virtual call through the evidence vector: the vector's field
+// for the effect's root holds a vtable pointer, and the operation is one slot of it.
+//
+// Both halves of the address are producers' answers, never spellings made here: the field
+// is cname's for the handler tid, the slot is cname's for a builtin pair or the member name
+// of a user operation. The vector read is the program's global instance, which every
+// handler install writes in place, so the read is exact wherever the perform sits.
+//
+// What this stage cannot yet build it refuses by name: a print of a value that is not text
+// and has no Display impl, and a user operation whose answer the vtable slot erases to a
+// different C type than the call site holds.
+
+// One perform per function, so a case names the perform it means by the function around it.
+// Arguments are literals: the seam under test lowers them through the expression stage, and
+// a binder would need a scope this probe does not open.
+fn probe_src_perform() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn count(name: Str, n: Int)
+        fn peek(name: Str) -> Int
+    }
+}
+
+type Row {
+    id: Int
+    label: Str
+}
+
+impl Display for Row {
+    fn fmt(self, sb: StringBuilder) { sb.write(self.label) }
+}
+
+effect Store {
+    effect Find {
+        fn find(name: Str) -> Option[Row]
+    }
+}
+
+fn say_text() ! IO.Print { io.println("hi") }
+fn say_no_nl() ! IO.Print { io.print("a") }
+fn say_err() ! IO.Eprint { io.eprintln("e") }
+fn say_log() ! IO.Log { io.log("l") }
+fn say_number() ! IO.Print { io.println(3) }
+fn say_row() ! IO.Print { io.println(Row { id: 1, label: "x" }) }
+fn say_flag() ! IO.Print { io.println(true) }
+fn read_home() -> Option[Str] ! Env.Read { env.var("HOME") }
+fn where_am_i() -> Str ! Env.Read { env.cwd() }
+fn set_it() ! Env.Write { env.set_var("A", "b") }
+fn drop_it() ! Env.Write { env.remove_var("A") }
+fn leave() ! Env.Exit { env.exit(1) }
+fn count_it() ! Metrics.Emit { metrics.count("w", 2) }
+fn peek_it() -> Int ! Metrics.Emit { metrics.peek("w") }
+fn find_it() -> Option[Row] ! Store.Find { store.find("w") }
+
+fn main() {
+    say_text()
+    say_no_nl()
+    say_err()
+    say_log()
+    say_number()
+    say_row()
+    say_flag()
+    let _h = read_home()
+    let _w = where_am_i()
+    set_it()
+    drop_it()
+    // A user effect has no root handler (§4.6).
+    let m = handler Metrics.Emit {
+        fn count(_name: Str, _n: Int) {}
+        fn peek(_name: Str) -> Int { 0 }
+    }
+    let st = handler Store.Find { fn find(_name: Str) -> Option[Row] { None } }
+    with m, st {
+        count_it()
+        let _p = peek_it()
+        let _f = find_it()
+        if _p > 99 { leave() }
+    }
+}
+"#
+}
+
+
+fn report_ices_perform() ! IO.Print {
+    for d in diag_entries {
+        if d.severity == "ice" { io.println("  ICE {d.name} {d.message}") }
+    }
+}
+
+// The registry, the IR table and the diagnostics list are process globals, so each test
+// compiles the probe for itself.
+fn setup_perform() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    print_reset()
+    let path = "build/cg_eff_effect_perform_probe.bl"
+    let program = cg_probe_compile(path, probe_src_perform())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+}
+
+// The one method call in the named function's body: the single statement, or the tail
+// expression when the body has no statement wrapper around it.
+fn perform_of(fn_name: Str) -> Int ! IO.Print {
+    let f = find_decl(NodeKind.FnDef, fn_name, "")
+    assert(f >= 0)
+    let stmts = node_stmts(node_body(f))
+    assert_eq(sublist_length(stmts), 1)
+    let s = sublist_get(stmts, 0)
+    let call = if node_kind(s) == NodeKind.ExprStmt { node_value(s) } else { s }
+    assert(node_kind(call) == NodeKind.MethodCall)
+    call
+}
+
+fn builtin(fn_name: Str, ns: Str, method: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        cg_eff_lower_builtin_perform(perform_of(fn_name), ns, method)
+    }
+}
+
+fn user(fn_name: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        cg_eff_lower_user_perform(perform_of(fn_name))
+    }
+}
+
+// The vector field a perform reads and the vector it reads it off.
+fn field_of(perform: Int) -> Int {
+    assert(ir_kind(perform) == IrKind.EffectPerform)
+    let read = ir_kid(perform, 0)
+    assert(ir_kind(read) == IrKind.FieldGet)
+    read
+}
+
+fn vector_of(perform: Int) -> Int {
+    let read = field_of(perform)
+    let ev = ir_kid(read, 0)
+    assert(ir_kind(ev) == IrKind.EvidenceVector)
+    ev
+}
+
+fn assert_perform_verifies(perform: Int) ! IO.Print {
+    let problems = ir_verify(ir_expr_stmt(perform, perform))
+    for p in problems { io.println("  verify: {p}") }
+    assert_eq(problems.len(), 0)
+}
+
+test "io.println is a perform through the io field's print slot" {
+    with handler Diag {} {
+        setup_perform()
+        let p = builtin("say_text", "io", "println")
+        report_ices_perform()
+        assert_eq(ices(), 0)
+        assert(p >= 0)
+        assert_eq(ir_c_name(p), "print")
+        assert_eq(ir_c_name(field_of(p)), "io")
+        assert_eq(ir_c_name(vector_of(p)), "(*__blink_ev_cur)")
+        assert_eq(ir_kid_count(p), 2)
+        assert_perform_verifies(p)
+        assert_eq(print_expr(p), "((*__blink_ev_cur).io)->print(((*__blink_ev_cur).io)->__userdata_print, ".concat(c_str_const("hi")).concat(")"))
+    }
+}
+
+test "the other io print names reach their own slots" {
+    setup_perform()
+    let no_nl = builtin("say_no_nl", "io", "print")
+    let err = builtin("say_err", "io", "eprintln")
+    let log = builtin("say_log", "io", "log")
+    report_ices_perform()
+    assert_eq(ices(), 0)
+    assert_eq(ir_c_name(no_nl), "print_no_nl")
+    assert_eq(ir_c_name(err), "eprint")
+    assert_eq(ir_c_name(log), "log")
+    assert_eq(ir_c_name(field_of(err)), "io")
+}
+
+test "a print of a struct renders it through its Display impl" {
+    setup_perform()
+    let p = builtin("say_row", "io", "println")
+    report_ices_perform()
+    assert_eq(ices(), 0)
+    assert(p >= 0)
+    assert_eq(ir_kid_count(p), 2)
+    assert(ir_kind(ir_kid(p, 1)) == IrKind.CallDirect)
+    assert_eq(ir_tid(ir_kid(p, 1)), TYPE_STR)
+    assert_perform_verifies(p)
+}
+
+// The io slot takes text, and a number becomes text the same way a "{n}" hole does: one
+// format call carrying the conversion its own type asks for.
+test "a print of a number renders it through the same seam an interpolation hole uses" {
+    setup_perform()
+    let p = builtin("say_number", "io", "println")
+    report_ices_perform()
+    assert_eq(ices(), 0)
+    assert(p >= 0)
+    assert_eq(ir_kid_count(p), 2)
+    let text = ir_kid(p, 1)
+    assert(ir_kind(text) == IrKind.CallRuntime)
+    assert_eq(ir_tid(text), TYPE_STR)
+    assert_perform_verifies(p)
+}
+
+// A bool is the one printable value C cannot spell as an expression, so its render is a
+// temp two statements fill. The perform names that temp, and the statements ride the
+// pending buffer to the statement stage that emits them in front of the call. Dropping
+// them would print a variable nothing declared.
+test "a print of a bool names a temp and leaves the statements that fill it pending" {
+    setup_perform()
+    let p = builtin("say_flag", "io", "println")
+    report_ices_perform()
+    assert_eq(ices(), 0)
+    assert(p >= 0)
+    assert_eq(ir_kid_count(p), 2)
+    let text = ir_kid(p, 1)
+    assert(ir_kind(text) == IrKind.VarRef)
+    assert_eq(ir_tid(text), TYPE_STR)
+    let stmts = cg_expr_take_pending(0)
+    assert_eq(stmts.len(), 2)
+    for s in stmts {
+        let problems = ir_verify(s)
+        for q in problems { io.println("  verify: {q}") }
+        assert_eq(problems.len(), 0)
+    }
+}
+
+test "env.var is a direct perform: the var slot answers the Option itself" {
+    with handler Diag {} {
+        setup_perform()
+        let v = builtin("read_home", "env", "var")
+        report_ices_perform()
+        assert_eq(ices(), 0)
+        assert(v >= 0)
+        assert(ir_kind(v) == IrKind.EffectPerform)
+        assert_eq(ir_c_spelling(v), "blink_Option_str")
+        assert_eq(cg_expr_pending_count(), 0)
+        assert_eq(ir_c_name(v), "var")
+        assert_eq(print_expr(v), "((*__blink_ev_cur).env)->var(((*__blink_ev_cur).env)->__userdata_var, ".concat(c_str_const("HOME")).concat(")"))
+        assert_perform_verifies(v)
+    }
+}
+
+test "the other env names are direct performs too" {
+    with handler Diag {} {
+        setup_perform()
+        let cwd = builtin("where_am_i", "env", "cwd")
+        let set = builtin("set_it", "env", "set_var")
+        let drop = builtin("drop_it", "env", "remove_var")
+        let leave = builtin("leave", "env", "exit")
+        report_ices_perform()
+        assert_eq(ices(), 0)
+        assert_eq(cg_expr_pending_count(), 0)
+        assert_eq(ir_c_name(cwd), "cwd")
+        assert_eq(ir_tid(cwd), TYPE_STR)
+        assert_eq(ir_c_name(set), "set_var")
+        assert_eq(ir_c_name(drop), "remove_var")
+        assert_eq(ir_c_name(leave), "exit")
+        assert_eq(ir_c_name(field_of(set)), "env")
+        assert_eq(print_expr(set), "((*__blink_ev_cur).env)->set_var(((*__blink_ev_cur).env)->__userdata_set_var, ".concat(c_str_const("A")).concat(", ").concat(c_str_const("b")).concat(")"))
+        assert_eq(print_expr(leave), "((*__blink_ev_cur).env)->exit(((*__blink_ev_cur).env)->__userdata_exit, 1)")
+        assert_perform_verifies(cwd)
+    }
+}
+
+test "a builtin pair the runtime has no slot for is refused by name" {
+    setup_perform()
+    let p = builtin("say_text", "io", "write")
+    assert_eq(p, -1)
+    assert_eq(cg_probe_ices_named("BuiltinEffectOpNotASlot"), 1)
+    assert_eq(ices(), 1)
+}
+
+test "a user operation is a perform through the user prefix field and its member slot" {
+    with handler Diag {} {
+        setup_perform()
+        let p = user("count_it")
+        report_ices_perform()
+        assert_eq(ices(), 0)
+        assert(p >= 0)
+        assert_eq(ir_c_name(p), "b_count")
+        assert_eq(ir_c_name(field_of(p)), "ue_Metrics")
+        assert_eq(ir_kid_count(p), 3)
+        assert_perform_verifies(p)
+        assert_eq(print_expr(p), "((*__blink_ev_cur).ue_Metrics)->b_count(((*__blink_ev_cur).ue_Metrics)->__userdata_b_count, ".concat(c_str_const("w")).concat(", 2)"))
+    }
+}
+
+test "a user operation's answer takes the call's type" {
+    setup_perform()
+    let p = user("peek_it")
+    report_ices_perform()
+    assert_eq(ices(), 0)
+    assert_eq(ir_tid(p), TYPE_INT)
+    assert_eq(ir_c_spelling(p), "int64_t")
+}
+
+test "a user operation answering an Option over a struct reads its slot in the declared carrier" {
+    with handler Diag {} {
+        setup_perform()
+        let p = user("find_it")
+        report_ices_perform()
+        assert_eq(ices(), 0)
+        assert(p >= 0)
+        assert_eq(ir_c_spelling(p), "blink_Option_4Row")
+        assert_perform_verifies(p)
+        assert_eq(print_expr(p), "((*__blink_ev_cur).ue_Store)->b_find(((*__blink_ev_cur).ue_Store)->__userdata_b_find, ".concat(c_str_const("w")).concat(")"))
+    }
+}
+
+// The effect vector slot a handler installs into, named from the handler's tid.
+//
+// Two names come off one fact, the ROOT effect: the blink_ev field the install writes and
+// the vtable struct the handler value points at. A sub-effect shares its root's slot, so
+// the sub-effect rides neither name. The eight builtin roots come first in blink_ev and
+// in a fixed order, because the archive is compiled against a shorter blink_ev than the
+// user unit sees. A user effect takes a slot behind a prefix, so no user name can take a
+// builtin field.
+//
+// Expected bytes come from the pinned compiler's C: builtin fields `io fs net crypto rand
+// time env process`, user fields `ue_<effect name lowercased>`, vtables `blink_<root>_
+// vtable` (FS: `blink_fs_ops_vtable`, Rand: `blink_rand_ops_vtable`, Process:
+// `blink_process_ops_vtable`) and
+// `blink_9ue_<root>_vtable`.
+
+fn probe_src_slot_names() -> Str {
+    #"effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+effect Journal {
+    effect Write {
+        fn put(line: Str)
+    }
+}
+fn main() {
+    let hm: Handler[Metrics] = handler Metrics {
+        fn counter(_name: Str) {}
+    }
+    let hi: Handler[Journal] = handler Journal {
+        fn put(_line: Str) {}
+    }
+    let h: Handler[IO] = handler IO { fn print(_m: Str) {} }
+    io.println("ok")
+}
+"#
+}
+
+// The probe registers the user effects; a handler type for an effect nobody declared owns
+// no slot, so these tests must compile a program rather than mint tids on their own.
+//
+// A probe that does not compile registers no effect, and every user-effect case below
+// would then pass for the wrong reason, so the compile itself is asserted.
+fn setup_slot_names() -> Map[Str, Int] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    let m = compile_probe("cg_eff_effect_slot_names", probe_src_slot_names())
+    let mut errs = 0
+    for d in diag_entries {
+        if d.severity == "error" {
+            io.println("FAIL: probe does not compile: {d.code} {d.message}")
+            errs = errs + 1
+        }
+    }
+    assert_eq(errs, 0)
+    m
+}
+
+// The FS, Rand and Process vtables are laid out by this compiler from the std.fs_ops,
+// std.rand_ops and std.process defaults, so each takes a name the runtime header's own
+// struct does not.
+test "each builtin effect root names its own blink_ev field" {
+    let _ = setup_slot_names()
+    for row in [["IO", "io", "blink_io_vtable"], ["FS", "fs", "blink_fs_ops_vtable"],
+                ["Net", "net", "blink_net_vtable"], ["Crypto", "crypto", "blink_crypto_vtable"],
+                ["Rand", "rand", "blink_rand_ops_vtable"], ["Time", "time", "blink_time_vtable"],
+                ["Env", "env", "blink_env_vtable"], ["Process", "process", "blink_process_ops_vtable"]] {
+        let root = row.get(0).unwrap()
+        assert_eq_str(root, c_ev_field_name(make_handler_type(root)), row.get(1).unwrap())
+        assert_eq_str(root, c_vtable_type_name(make_handler_type(root)), row.get(2).unwrap())
+    }
+}
+
+test "a sub-effect installs into its root's field and shares its root's vtable" {
+    let _ = setup_slot_names()
+    assert_eq_str("IO.Print", c_ev_field_name(make_handler_type("IO.Print")), "io")
+    assert_eq_str("FS.Write", c_ev_field_name(make_handler_type("FS.Write")), "fs")
+    assert_eq_str("Time.Sleep", c_ev_field_name(make_handler_type("Time.Sleep")), "time")
+    // The deleted emitter listed sub-effect names by hand and had none for Rand, so a
+    // Rand sub-effect resolved to no field at all. Reading the root fixes that; nobody
+    // should restore the hand-written list.
+    assert_eq_str("Rand.Bytes", c_ev_field_name(make_handler_type("Rand.Bytes")), "rand")
+    assert_eq_str("IO.Eprint", c_vtable_type_name(make_handler_type("IO.Eprint")), "blink_io_vtable")
+}
+
+test "a declared user effect takes a field behind a prefix a builtin cannot reach" {
+    let _ = setup_slot_names()
+    assert_eq_str("Metrics", c_ev_field_name(make_handler_type("Metrics")), "ue_Metrics")
+    assert_eq_str("Metrics.Emit", c_ev_field_name(make_handler_type("Metrics.Emit")), "ue_Metrics")
+    assert_eq_str("Metrics", c_vtable_type_name(make_handler_type("Metrics")), "blink_9ue_Metrics_vtable")
+    assert_eq_str("Journal", c_ev_field_name(make_handler_type("Journal")), "ue_Journal")
+    assert_eq_str("Journal.Write", c_ev_field_name(make_handler_type("Journal.Write")), "ue_Journal")
+}
+
+test "an effect nobody declared owns no slot and no vtable" {
+    let _ = setup_slot_names()
+    assert(diag_is_ice_seg(c_ev_field_name(make_handler_type("Undeclared"))))
+    assert(diag_is_ice_seg(c_vtable_type_name(make_handler_type("Undeclared"))))
+}
+
+// Arena is a Handler type that escape analysis consumes, not a dispatched effect: it has
+// no blink_ev field and no vtable in the runtime. Naming `ue_arena` here would compile to
+// a field no translation unit defines.
+test "the arena marker effect owns no slot and no vtable" {
+    let _ = setup_slot_names()
+    assert(diag_is_ice_seg(c_ev_field_name(make_handler_type("Arena"))))
+    assert(diag_is_ice_seg(c_vtable_type_name(make_handler_type("Arena"))))
+}
+
+// The third name off the root: the vtable member one operation of a handler writes.
+//
+// A builtin root's vtable is a hand-written runtime struct, so the runtime owns the
+// spelling of every member and an operation names its member verbatim. Prefixing it would
+// move `log` to `b_log`, which that struct does not declare.
+test "a builtin root's operation names the member the runtime struct declares" {
+    let _ = setup_slot_names()
+    assert_eq_str("IO.print", c_effect_vtable_slot_name(make_handler_type("IO"), "print"), "print")
+    assert_eq_str("IO.log", c_effect_vtable_slot_name(make_handler_type("IO"), "log"), "log")
+    // A sub-effect writes its root's struct, so it reads the same member.
+    assert_eq_str("IO.Print", c_effect_vtable_slot_name(make_handler_type("IO.Print"), "log"), "log")
+}
+
+// FS's vtable is emitted by this compiler, not the runtime, so its members take the
+// prefix a user effect's do, and a sub-effect reads its root's member.
+test "an FS operation takes the prefixed member name of the compiler-emitted vtable" {
+    let _ = setup_slot_names()
+    assert_eq_str("FS.read", c_effect_vtable_slot_name(make_handler_type("FS"), "read"), "b_read")
+    assert_eq_str("FS.write", c_effect_vtable_slot_name(make_handler_type("FS"), "write"), "b_write")
+    assert_eq_str("FS.Read.read", c_effect_vtable_slot_name(make_handler_type("FS.Read"), "read"), "b_read")
+    assert_eq_str("FS.stat", c_effect_vtable_slot_name(make_handler_type("FS"), "stat"), "b_stat")
+}
+
+// A user effect's vtable is emitted by this compiler, so a member of it is a C name this
+// compiler owns and it takes the prefix every other member takes. The struct emitter and
+// the perform site read the same rule, so all three agree.
+test "a user effect's operation takes the prefixed member name" {
+    let _ = setup_slot_names()
+    assert_eq_str("Metrics.counter",
+        c_effect_vtable_slot_name(make_handler_type("Metrics"), "counter"), "b_counter")
+    assert_eq_str("Metrics.log",
+        c_effect_vtable_slot_name(make_handler_type("Metrics"), "log"), "b_log")
+    assert_eq_str("Journal.write", c_effect_vtable_slot_name(make_handler_type("Journal"), "write"), "b_write")
+}
+
+// Each slot has its own capture word beside it, named from the slot as C spells it. The
+// builtin structs in the runtime header use the same rule, so the slot is not prefixed again.
+test "an operation's capture word is named from its slot" {
+    let _ = setup_slot_names()
+    assert_eq_str("get", c_vtable_userdata_member("get"), "__userdata_get")
+    assert_eq_str("prefixed log", c_vtable_userdata_member("b_log"), "__userdata_b_log")
+    assert_eq_str("builtin print", c_vtable_userdata_member("print"), "__userdata_print")
+}
+
+// The runtime declares a builtin root's vtable and promotes it with a function under the
+// struct. A user root's vtable, and a builtin one this compiler lays out (FS, Rand, Process), is
+// emitted here with its own walker, so it names none.
+test "only a builtin root names a runtime vtable promoter" {
+    let _ = setup_slot_names()
+    assert_eq_str("IO", c_vtable_promoter_name(make_handler_type("IO")), "blink_io_vtable_promote")
+    assert_eq_str("IO.Print", c_vtable_promoter_name(make_handler_type("IO.Print")), "blink_io_vtable_promote")
+    assert_eq_str("Env", c_vtable_promoter_name(make_handler_type("Env")), "blink_env_vtable_promote")
+    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("FS"))))
+    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Rand"))))
+    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Process"))))
+    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Metrics"))))
+    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Arena"))))
+}
+
+test "a root with no vtable names no member" {
+    let m = setup_slot_names()
+    assert(diag_is_ice_seg(c_effect_vtable_slot_name(make_handler_type("Undeclared"), "op")))
+    assert(diag_is_ice_seg(c_effect_vtable_slot_name(make_handler_type("Arena"), "op")))
+    assert(diag_is_ice_seg(c_effect_vtable_slot_name(make_handler_type(""), "op")))
+    assert(diag_is_ice_seg(c_effect_vtable_slot_name(tid_of(m, "Int"), "op")))
+}
+
+test "a tid that is not a handler answers an ICE segment, never a field" {
+    let m = setup_slot_names()
+    assert(diag_is_ice_seg(c_ev_field_name(tid_of(m, "Int"))))
+    assert(diag_is_ice_seg(c_ev_field_name(tid_of(m, "Str"))))
+    assert(diag_is_ice_seg(c_ev_field_name(-1)))
+    assert(diag_is_ice_seg(c_ev_field_name(1 << 40)))
+    assert(diag_is_ice_seg(c_vtable_type_name(tid_of(m, "Int"))))
+}
+
+test "a handler type naming no effect answers an ICE segment" {
+    let _ = setup_slot_names()
+    assert(diag_is_ice_seg(c_ev_field_name(make_handler_type(""))))
+    assert(diag_is_ice_seg(c_vtable_type_name(make_handler_type(""))))
+}
+
+// A callee that carries an effect row receives the evidence vector as a trailing
+// `blink_ev*` parameter, so every call to one appends the address of the program's one
+// vector as its last argument. That address is exact at every call site, including inside
+// an effectful function, because a handler install writes the one vector in place and
+// restores it on the way out, so there is never a second vector to choose between.
+//
+// The argument comes from one producer in the effect stage, and the call stage reaches it
+// from every path that can resolve an effectful callee. What these tests pin is that the
+// argument is the same on all of those paths, that it lands LAST so it matches the
+// position the callee declares, and that a callee with no row appends nothing.
+
+fn src_effectful_callees() -> Str {
+    #"import std.io
+
+type Meter { n: Int }
+
+trait Ticks { fn tick(self) -> Int ! IO }
+
+impl Ticks for Meter {
+    fn tick(self) -> Int ! IO { self.n }
+}
+
+fn counted() -> Int ! IO { 1 }
+
+fn pure_twice(n: Int) -> Int { n + n }
+
+fn effectful() -> Int ! IO {
+    let meter = Meter { n: 2 }
+    let freed = counted()
+    let ticked = meter.tick()
+    let qualified = Ticks.tick(meter)
+    let plain = pure_twice(3)
+    freed + ticked + qualified + plain
+}
+
+fn main() {
+    let _k = effectful()
+}
+"#
+}
+
+// The producer reads through cname for both spellings, so the argument cannot drift from
+// the vector it takes the address of.
+test "the evidence argument is the address of the one vector, spelled as a pointer" {
+    with handler Diag {} {
+        probe("cg_eff_ev_argument", src_effectful_callees())
+        let id = cg_eff_ev_argument(rhs_of("freed"))
+        assert_kind("kind", id, IrKind.EvidenceAddress)
+        assert_shape("shape", id, "EvidenceAddress(EvidenceVector)")
+        assert_eq_str("spelling", ir_c_spelling(id), pointer_spelling(c_ev_type_name()))
+        assert_eq_str("vector", ir_c_name(ir_kid(id, 0)), c_ev_current())
+        assert_verifies("verify", id)
+    }
+}
+
+// Last, because that is the position the callee declares the parameter in. A free call
+// writes no receiver, so the vector's address is its only argument.
+test "a free call to an effectful function appends the address last" {
+    with handler Diag {} {
+        probe("cg_eff_ev_argument", src_effectful_callees())
+        let id = lower_call(rhs_of("freed"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(EvidenceAddress(EvidenceVector))")
+        assert_verifies("verify", id)
+    }
+}
+
+// The receiver travels first and the vector last, so an effectful method call proves the
+// two ends do not trade places.
+test "a method call on an effectful impl method appends the address after the receiver" {
+    with handler Diag {} {
+        probe("cg_eff_ev_argument", src_effectful_callees())
+        let id = lower_call(rhs_of("ticked"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(VarRef, EvidenceAddress(EvidenceVector))")
+        assert_eq_str("receiver", ir_c_name(ir_kid(id, 0)), "b_meter")
+        assert_verifies("verify", id)
+    }
+}
+
+// Written under the trait rather than on the value, the same body is reached, so the
+// argument list has to come out the same as the method call's above.
+test "a trait-qualified call to an effectful impl method appends the address too" {
+    with handler Diag {} {
+        probe("cg_eff_ev_argument", src_effectful_callees())
+        let id = lower_call(rhs_of("qualified"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(VarRef, EvidenceAddress(EvidenceVector))")
+        assert_verifies("verify", id)
+    }
+}
+
+// The argument belongs to the callee's row, so a callee without one appends nothing. A
+// gate that asked something else would hand this call a vector it never declared.
+test "a call to a function with no effect row appends nothing" {
+    with handler Diag {} {
+        probe("cg_eff_ev_argument", src_effectful_callees())
+        let id = lower_call(rhs_of("plain"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+// A handler install: one slot of the effect vector replaced for the length of a body.
+//
+// The slot is a fact about the handler's TYPE, not about the handler expression: a `with`
+// whose item is an inline `handler E { ... }`, a local of type Handler[E] or a call that
+// answers one all install into the same field, because the field is read off the tid the
+// typecheck stamped on the item. A sub-effect installs into its root's field, since the
+// runtime keeps one vtable per root. The handler value and the body are lowered by the
+// stages that own them and handed in already lowered, so this stage adds exactly one fact:
+// which field.
+//
+// An item whose stamp is not a handler is a typecheck bug that must surface here as an
+// internal error, never as an install into a guessed field.
+
+// One `with` per function, so a case names the install it means by the function around it.
+fn probe_src_install() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+
+fn builtin_root() {
+    with handler IO { fn print(_m: Str) {} } {
+        io.println("hidden")
+    }
+}
+
+fn sub_effect() {
+    let h: Handler[IO.Print] = handler IO.Print { fn print(_m: Str) {} }
+    with h {
+        io.println("x")
+    }
+}
+
+fn user_effect() ! IO.Print {
+    with handler Metrics { fn counter(_name: Str) {} } {
+        io.println("a")
+    }
+}
+
+fn arena_marker() ! IO.Print {
+    with arena {
+        io.println("z")
+    }
+}
+
+fn not_a_handler() -> Int {
+    let n = 5
+    n
+}
+
+fn main() {
+    builtin_root()
+    sub_effect()
+    user_effect()
+    arena_marker()
+    io.println("{not_a_handler()}")
+}
+"#
+}
+
+// The registry, the IR table and the diagnostics list are process globals, so each test
+// compiles the probe for itself.
+fn setup_install() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    let path = "build/cg_eff_handler_install_probe.bl"
+    let program = cg_probe_compile(path, probe_src_install())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+}
+
+// The single with-item of the one `with` in the named function's body.
+fn with_item_of(fn_name: Str) -> Int ! IO.Print {
+    let f = find_decl(NodeKind.FnDef, fn_name, "")
+    assert(f >= 0)
+    let stmts = node_stmts(node_body(f))
+    let mut i = 0
+    while i < sublist_length(stmts) {
+        let s = sublist_get(stmts, i)
+        if node_kind(s) == NodeKind.WithBlock {
+            let items = node_handlers(s)
+            assert_eq(sublist_length(items), 1)
+            return sublist_get(items, 0)
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no with block in {fn_name}")
+    -1
+}
+
+// A stand-in for the lowered handler value and the lowered body: the install carries
+// them and reads nothing off them.
+fn handler_stand_in(item: Int) -> Int {
+    with handler Diag {} {
+        ir_const(tid_of_node(item), item, "void*", "0")
+    }
+}
+
+fn body_stand_in(item: Int) -> Int { ir_block(item, []) }
+
+fn install_of(fn_name: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let item = with_item_of(fn_name)
+        cg_eff_lower_handler_install(item, handler_stand_in(item), body_stand_in(item))
+    }
+}
+
+test "an inline handler for a builtin root installs into that root's field" {
+    setup_install()
+    let inst = install_of("builtin_root")
+    cg_report_ices("the install reported")
+    assert_eq(cg_ice_count(), 0)
+    assert(inst >= 0)
+    assert(ir_kind(inst) == IrKind.HandlerInstall)
+    assert_eq(ir_c_name(inst), "io")
+}
+
+test "a local of a sub-effect handler type installs into its root's field" {
+    setup_install()
+    let inst = install_of("sub_effect")
+    cg_report_ices("the install reported")
+    assert_eq(cg_ice_count(), 0)
+    assert_eq(ir_c_name(inst), "io")
+}
+
+test "a user effect handler installs behind the user prefix" {
+    setup_install()
+    let inst = install_of("user_effect")
+    cg_report_ices("the install reported")
+    assert_eq(cg_ice_count(), 0)
+    assert_eq(ir_c_name(inst), "ue_Metrics")
+}
+
+test "the install carries the handler value first and the body second" {
+    with handler Diag {} {
+        setup_install()
+        let item = with_item_of("builtin_root")
+        let hv = handler_stand_in(item)
+        let body = body_stand_in(item)
+        let inst = cg_eff_lower_handler_install(item, hv, body)
+        assert_eq(cg_ice_count(), 0)
+        assert_eq(ir_kid_count(inst), 2)
+        assert_eq(ir_kid(inst, 0), hv)
+        assert_eq(ir_kid(inst, 1), body)
+    }
+}
+
+test "the install is a well-formed statement inside a block" {
+    with handler Diag {} {
+        setup_install()
+        let item = with_item_of("user_effect")
+        let inst = cg_eff_lower_handler_install(item, handler_stand_in(item), body_stand_in(item))
+        let problems = ir_verify(ir_block(item, [inst]))
+        for p in problems { io.println("  verify: {p}") }
+        assert_eq(problems.len(), 0)
+    }
+}
+
+test "a with-item whose type is not a handler is a compiler error, not a guessed field" {
+    with handler Diag {} {
+        setup_install()
+        let binding = find_decl(NodeKind.LetBinding, "n", "")
+        let item = node_value(binding)
+        assert_eq(tid_of_node(item), TYPE_INT)
+        let inst = cg_eff_lower_handler_install(item, ir_const(TYPE_INT, item, "int64_t", "5"), body_stand_in(item))
+        assert_eq(inst, -1)
+        assert_eq(cg_ice_count(), 1)
+        assert_eq(cg_ices_named("WithItemNotAHandler"), 1)
+    }
+}
+
+// `with arena` is typed as a handler like its siblings, but Arena is a marker effect with no
+// effect vector field: cg_stmt routes it to a scope before any install is asked for. An
+// install asked for anyway must fail loudly, since the field it would write does not exist.
+test "a handler type whose effect owns no field is a compiler error, not a guessed field" {
+    with handler Diag {} {
+        setup_install()
+        let item = with_item_of("arena_marker")
+        let inst = cg_eff_lower_handler_install(item, handler_stand_in(item), body_stand_in(item))
+        cg_report_ices("the install reported")
+        assert_eq(inst, -1)
+        assert_eq(cg_ice_count(), 1)
+        assert_eq(cg_ices_named("EffectSlotUnnamed"), 1)
+    }
+}
+
+// A caller that already recorded an error hands in -1; recording it again would make one
+// bug read as two.
+test "a poisoned handler value or body answers -1 without a second report" {
+    with handler Diag {} {
+        setup_install()
+        let item = with_item_of("builtin_root")
+        assert_eq(cg_eff_lower_handler_install(item, -1, body_stand_in(item)), -1)
+        assert_eq(cg_eff_lower_handler_install(item, handler_stand_in(item), -1), -1)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// A handler literal lowered as a value, and the operation definitions it leaves behind.
+//
+// `handler E { fn op(..) {..} }` is two things at once, the same way a closure literal is:
+// a value at its own site and a set of function definitions somewhere else. The value is a
+// vtable for E — a copy of the vtable installed for E's root when the literal runs, with
+// one slot replaced per operation the literal writes — so an operation the literal omits
+// still answers, through the handler the copy was taken from. The definitions ride the
+// same queue a closure thunk rides, because they are functions like any other.
+//
+// An operation body runs OUTSIDE the handler it belongs to. That is what makes a handler
+// for an effect the body itself performs terminate: `handler IO { fn print(m) {
+// io.println(m) } }` reaches the enclosing handler, not itself. So a perform of the root
+// the operation handles reads the copied-from handler, and a perform of any other root
+// reads the effect vector as everywhere else.
+//
+// An operation's captures ride the vtable's per-operation userdata word, as the words of
+// the operation's own closure object; the operation userdata section pins that shape.
+
+// One handler literal per function, so a case names the literal it means by the function
+// around it. `metrics_two` carries two operations and a value-returning one; `io_none`
+// writes no operation at all, which is a complete handler that delegates everything.
+fn probe_src_handler_literal() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+        fn total() -> Int
+    }
+}
+
+fn io_one() -> Handler[IO] {
+    handler IO {
+        fn print(msg: Str) {
+            io.println("[H] {msg}")
+        }
+    }
+}
+
+fn io_none() -> Handler[IO] {
+    handler IO {
+    }
+}
+
+fn metrics_two() -> Handler[Metrics] ! IO.Print {
+    handler Metrics {
+        fn counter(name: Str) {
+            io.println("[M] {name}")
+        }
+        fn total() -> Int {
+            7
+        }
+    }
+}
+
+fn io_log() -> Handler[IO] {
+    handler IO {
+        fn log(msg: Str) {
+            io.println("[L] {msg}")
+        }
+    }
+}
+
+fn io_capturing() -> Handler[IO] {
+    let tag = "T"
+    handler IO {
+        fn print(msg: Str) {
+            io.println("{tag} {msg}")
+        }
+    }
+}
+
+fn main() {
+    with io_one() {
+        io.println("a")
+    }
+    with io_none() {
+        io.println("b")
+    }
+    with metrics_two() {
+        metrics.counter("c")
+    }
+    with io_capturing() {
+        io.println("d")
+    }
+    with io_log() {
+        io.println("e")
+    }
+}
+"#
+}
+
+
+fn ices_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" && d.name == name { n = n + 1 }
+    }
+    n
+}
+
+fn report_ices_handler_literal() ! IO.Print {
+    for d in diag_entries {
+        if d.severity == "ice" { io.println("  ICE {d.code} {d.message}") }
+    }
+}
+
+// The registry, the IR table and the diagnostics list are process globals, so each test
+// compiles the probe for itself.
+fn setup_handler_literal() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    let path = "build/cg_eff_handler_literal_probe.bl"
+    let program = cg_probe_compile(path, probe_src_handler_literal())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+}
+
+// The handler literal written inside the named function.
+fn handler_in(fn_name: Str) -> Int ! IO.Print {
+    let f = find_decl(NodeKind.FnDef, fn_name, "")
+    assert(f >= 0)
+    let h = find_handler(node_body(f))
+    if h < 0 { io.println("FAIL: no handler literal in {fn_name}") }
+    assert(h >= 0)
+    h
+}
+
+fn find_handler(node: Int) -> Int {
+    if node < 0 { return -1 }
+    if node_kind(node) == NodeKind.HandlerExpr { return node }
+    for kid in node_value_child_ids(node) {
+        let hit = find_handler(kid)
+        if hit >= 0 { return hit }
+    }
+    -1
+}
+
+// The first perform in a lowered tree, in printing order, so a row can ask what its
+// receiver reads.
+fn find_perform(id: Int) -> Int {
+    if id < 0 { return -1 }
+    if ir_kind(id) == IrKind.EffectPerform { return id }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        let hit = find_perform(ir_kid(id, i))
+        if hit >= 0 { return hit }
+        i = i + 1
+    }
+    -1
+}
+
+// One operation's body lowered inside the operation's own frame, which is where a perform
+// in it decides what to read.
+fn lower_op_body(i: Int) -> Int {
+    with handler Diag {} {
+        let scope = cg_eff_thunk_open(i)
+        if scope < 0 { return -1 }
+        let body = lower_block_returning(cg_eff_thunk_body_node(i))
+        cg_eff_thunk_close()
+        body
+    }
+}
+
+test "a handler literal lowers to a value at the handler's own type" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let node = handler_in("io_one")
+        let v = cg_eff_lower_handler_expr(node)
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(v >= 0)
+        assert_eq_str("effect", tc_tid_handler_effect(tc_resolve(ir_tid(v))), "IO")
+    }
+}
+
+test "the expression stage answers a handler literal with that value" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let node = handler_in("io_one")
+        let v = lower_expr(node)
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(v >= 0)
+        assert_eq_str("effect", tc_tid_handler_effect(tc_resolve(ir_tid(v))), "IO")
+    }
+}
+
+test "the value a handler literal lowers to is what the install takes" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let node = handler_in("metrics_two")
+        let v = cg_eff_lower_handler_expr(node)
+        assert(v >= 0)
+        let inst = cg_eff_lower_handler_install(node, v, ir_block(node, []))
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(inst >= 0)
+        assert(ir_kind(inst) == IrKind.HandlerInstall)
+        assert_eq_str("field", ir_c_name(inst), "ue_Metrics")
+    }
+}
+
+// The builder writes one vtable member per operation the literal carries. A builtin
+// root's vtable is a hand-written runtime struct, so the member is spelled as that struct
+// declares it. `log` is a C library name, and escaping it to `_blink_log` names a member
+// blink_io_vtable does not have, which C rejects at the assignment.
+test "the builder writes the member name the runtime's vtable declares" {
+    with handler Diag {} {
+        setup_handler_literal()
+        em_reset()
+        let v = cg_eff_lower_handler_expr(handler_in("io_log"))
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(v >= 0)
+        let text = em_take()
+        if cg_text_occurrences(text, "__h->log = ") != 1 { io.println("FAIL: builder wrote\n{text}") }
+        assert_eq(cg_text_occurrences(text, "__h->log = "), 1)
+        assert_eq(cg_text_occurrences(text, "_blink_log"), 0)
+    }
+}
+
+test "a handler literal that writes no operation still lowers to a value" {
+    with handler Diag {} {
+        // A partial handler is a complete handler: the omitted operations answer through the
+        // handler this one was copied from. A literal with nothing written is the limit case,
+        // and refusing it would make "write one operation" a rule the language does not have.
+        setup_handler_literal()
+        let v = cg_eff_lower_handler_expr(handler_in("io_none"))
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(v >= 0)
+        assert_eq(cg_eff_pending_thunks(), 0)
+    }
+}
+
+test "the lowered handler value is a well-formed value in a block" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let node = handler_in("io_one")
+        let v = cg_eff_lower_handler_expr(node)
+        assert(v >= 0)
+        let problems = ir_verify(ir_block(node, [cg_eff_lower_handler_install(node, v, ir_block(node, []))]))
+        for p in problems { io.println("  verify: {p}") }
+        assert_eq(problems.len(), 0)
+    }
+}
+
+test "each operation of a handler literal is queued under its own symbol" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let v = cg_eff_lower_handler_expr(handler_in("metrics_two"))
+        assert(v >= 0)
+        assert_eq(cg_eff_pending_thunks(), 2)
+        assert(cg_eff_thunk_symbol(0) != "")
+        assert(cg_eff_thunk_symbol(0) != cg_eff_thunk_symbol(1))
+    }
+}
+
+test "a queued operation carries the operation's own body" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let node = handler_in("io_one")
+        let v = cg_eff_lower_handler_expr(node)
+        assert(v >= 0)
+        assert_eq(cg_eff_pending_thunks(), 1)
+        let body = cg_eff_thunk_body_node(0)
+        assert(body >= 0)
+        assert(body != node)
+    }
+}
+
+test "an operation's signature is spelled from its own declaration" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let v = cg_eff_lower_handler_expr(handler_in("metrics_two"))
+        assert(v >= 0)
+        assert_eq_str("counter result", cg_eff_thunk_ret(0), "void")
+        assert_eq(cg_eff_thunk_params(0).len(), 1)
+        assert_eq_str("total result", cg_eff_thunk_ret(1), "int64_t")
+        assert_eq(cg_eff_thunk_params(1).len(), 0)
+    }
+}
+
+// An operation body runs outside the handler that holds it, so a perform of the root that
+// handler covers must reach the handler the copy was taken from. Reading the effect vector
+// there would reach this very operation, and the program would recurse until the stack ran
+// out — silently, because the C is well-formed.
+test "a perform of the handled root inside an operation does not read the effect vector" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let v = cg_eff_lower_handler_expr(handler_in("io_one"))
+        assert(v >= 0)
+        let body = lower_op_body(0)
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(body >= 0)
+        let perform = find_perform(body)
+        assert(perform >= 0)
+        assert(ir_kind(ir_kid(perform, 0)) != IrKind.FieldGet)
+    }
+}
+
+// The other half of the row above: an operation that performs a DIFFERENT root reads the
+// vector like every other perform, or a handler installed around this one would be missed.
+test "a perform of another root inside an operation reads the effect vector" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let v = cg_eff_lower_handler_expr(handler_in("metrics_two"))
+        assert(v >= 0)
+        let body = lower_op_body(0)
+        report_ices_handler_literal()
+        assert_eq(ices(), 0)
+        assert(body >= 0)
+        let perform = find_perform(body)
+        assert(perform >= 0)
+        assert(ir_kind(ir_kid(perform, 0)) == IrKind.FieldGet)
+    }
+}
+
+// A capture rides the operation's userdata word, so the literal is built with the capture
+// rather than refused, and its one operation is queued.
+test "an operation that reads a local of the enclosing function is built, not refused" {
+    with handler Diag {} {
+        setup_handler_literal()
+        let outer = binder_scope_push()
+        bind_binder_mut(outer, "tag", TYPE_STR, false)
+        let v = cg_eff_lower_handler_expr(handler_in("io_capturing"))
+        binder_scope_pop()
+        report_ices_handler_literal()
+        assert(v >= 0)
+        assert_eq(ices_named("HandlerCaptureNotLowered"), 0)
+        assert_eq(cg_eff_pending_thunks(), 1)
+    }
+}
+
+// A handler operation carries its captures in its vtable's userdata word.
+//
+// Each operation the literal writes is built at the literal's site as a closure object: word
+// 0 is the handler the literal was copied from, read when the literal runs, and the words
+// after it are the locals the operation reads. The builder stores that object in the
+// operation's `__userdata_<slot>` member, and a perform passes the member back as the
+// operation's first argument, so the operation reads its captures the way a closure does.
+//
+// Reading the copied-from handler out of the operation's own word, not out of a file-static,
+// is what makes each handler value keep the handler it was built over.
+
+fn probe_src_userdata() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+        fn total() -> Int
+    }
+}
+
+fn io_one() -> Handler[IO] {
+    handler IO {
+        fn print(msg: Str) {
+            io.println("[H] {msg}")
+        }
+    }
+}
+
+fn io_capturing() -> Handler[IO] {
+    let tag = "T"
+    handler IO {
+        fn print(msg: Str) {
+            io.println("{tag} {msg}")
+        }
+    }
+}
+
+fn metrics_capturing() -> Handler[Metrics] ! IO.Print {
+    let n = 7
+    handler Metrics {
+        fn counter(name: Str) {
+            io.println("[M] {name}")
+        }
+        fn total() -> Int {
+            n
+        }
+    }
+}
+
+fn main() {
+    with io_one() {
+        io.println("a")
+    }
+    with io_capturing() {
+        io.println("b")
+    }
+    with metrics_capturing() {
+        metrics.counter("c")
+    }
+}
+"#
+}
+
+
+fn report_ices_userdata() ! IO.Print {
+    for d in diag_entries {
+        if d.severity == "ice" { io.println("  ICE {d.code} {d.name} {d.message}") }
+    }
+}
+
+fn setup_userdata() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    ir_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+    let path = "build/cg_eff_handler_op_userdata_probe.bl"
+    let program = cg_probe_compile(path, probe_src_userdata())
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+    diag_reset()
+    // Registration prints too, and a row reads only what the literal's lowering printed.
+    print_reset()
+}
+
+
+
+
+// The literal lowered inside a frame that binds the locals the enclosing function declares,
+// which is what makes them captures rather than module names.
+fn lower_in_frame(fn_name: Str, names: List[Str], tids: List[Int]) -> Int ! IO.Print {
+    with handler Diag {} {
+        let outer = binder_scope_push()
+        let mut i = 0
+        while i < names.len() {
+            bind_binder_mut(outer, names.get(i).unwrap(), tids.get(i).unwrap(), false)
+            i = i + 1
+        }
+        let v = cg_eff_lower_handler_expr(handler_in(fn_name))
+        binder_scope_pop()
+        v
+    }
+}
+
+
+// The C text of operation i's definition.
+fn printed_op(i: Int) -> Str {
+    with handler Diag {} {
+        let body = lower_op_body(i)
+        assert(body >= 0)
+        print_reset()
+        cg_eff_print_thunk(i, body)
+        print_take()
+    }
+}
+
+// Lines that declare a variable at file scope: `static` with no parameter list.
+fn file_scope_variables(text: Str) -> Int {
+    let mut n = 0
+    for line in text.split("\n") {
+        if line.starts_with("static ") && !line.contains("(") { n = n + 1 }
+    }
+    n
+}
+
+test "an operation that reads a local of the enclosing function lowers to a handler value" {
+    setup_userdata()
+    let v = lower_in_frame("io_capturing", ["tag"], [TYPE_STR])
+    report_ices_userdata()
+    assert_eq(ices(), 0)
+    assert(v >= 0)
+    assert_eq(cg_eff_pending_thunks(), 1)
+}
+
+test "each operation the literal writes is built at the literal's site as a closure object" {
+    setup_userdata()
+    let v = lower_in_frame("metrics_capturing", ["n"], [TYPE_INT])
+    report_ices_userdata()
+    assert(v >= 0)
+    assert_eq(ir_kid_count(v), 2)
+    assert(ir_kind(ir_kid(v, 0)) == IrKind.ClosureNew)
+    assert(ir_kind(ir_kid(v, 1)) == IrKind.ClosureNew)
+}
+
+test "the builder stores each operation's object in that operation's userdata member" {
+    setup_userdata()
+    let v = lower_in_frame("io_capturing", ["tag"], [TYPE_STR])
+    assert(v >= 0)
+    let text = print_take()
+    if cg_text_occurrences(text, "__h->__userdata_print = ") != 1 { io.println("FAIL: builder wrote\n{text}") }
+    assert_eq(cg_text_occurrences(text, "__h->__userdata_print = "), 1)
+    assert_eq(cg_text_occurrences(text, "__h->print = "), 1)
+}
+
+// A file-scope variable holds one handler for every value the literal ever builds, so the
+// second build over another handler redirects the first value's delegation.
+test "the literal's site declares no variable at file scope" {
+    setup_userdata()
+    let v = lower_in_frame("io_one", [], [])
+    assert(v >= 0)
+    let text = print_take()
+    if file_scope_variables(text) != 0 { io.println("FAIL: literal site wrote\n{text}") }
+    assert_eq(file_scope_variables(text), 0)
+}
+
+test "an operation takes its userdata word in front of its own parameters" {
+    setup_userdata()
+    let v = lower_in_frame("io_one", [], [])
+    assert(v >= 0)
+    let decl = print_take()
+    if cg_text_occurrences(decl, "(void* __self, ") != 1 { io.println("FAIL: declaration\n{decl}") }
+    assert_eq(cg_text_occurrences(decl, "(void* __self, "), 1)
+    let def = printed_op(0)
+    report_ices_userdata()
+    if cg_text_occurrences(def, "(void* __self, ") != 1 { io.println("FAIL: definition\n{def}") }
+    assert_eq(cg_text_occurrences(def, "(void* __self, "), 1)
+}
+
+test "an operation with no parameters still takes its userdata word" {
+    setup_userdata()
+    let v = lower_in_frame("metrics_capturing", ["n"], [TYPE_INT])
+    assert(v >= 0)
+    let def = printed_op(1)
+    report_ices_userdata()
+    assert_eq(ices(), 0)
+    if cg_text_occurrences(def, "(void* __self)") != 1 { io.println("FAIL: definition\n{def}") }
+    assert_eq(cg_text_occurrences(def, "(void* __self)"), 1)
+}
+
+// The handler a perform of the handled root reaches is read out of the operation's own word
+// into a local, so each handler value answers through the handler it was built over.
+test "a perform of the handled root reads the copied-from handler from a local" {
+    setup_userdata()
+    let v = lower_in_frame("io_one", [], [])
+    assert(v >= 0)
+    let body = lower_op_body(0)
+    report_ices_userdata()
+    assert_eq(ices(), 0)
+    let perform = find_perform(body)
+    assert(perform >= 0)
+    assert(ir_kind(ir_kid(perform, 0)) == IrKind.VarRef)
+}
+
+test "each captured local adds one read of the operation's own word" {
+    setup_userdata()
+    let plain = lower_in_frame("io_one", [], [])
+    assert(plain >= 0)
+    let plain_def = printed_op(0)
+    setup_userdata()
+    let v = lower_in_frame("io_capturing", ["tag"], [TYPE_STR])
+    assert(v >= 0)
+    let def = printed_op(0)
+    report_ices_userdata()
+    assert_eq(ices(), 0)
+    let reads = cg_text_occurrences(def, "blink_closure_get_capture")
+    if reads != cg_text_occurrences(plain_def, "blink_closure_get_capture") + 1 {
+        io.println("FAIL: capturing operation\n{def}\nplain operation\n{plain_def}")
+    }
+    assert_eq(reads, cg_text_occurrences(plain_def, "blink_closure_get_capture") + 1)
+}
+
+test "a perform passes the handler's userdata word for that slot as its first argument" {
+    with handler Diag {} {
+        ir_reset()
+        print_reset()
+        let ev = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+        let slot = ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+        let msg = ir_const(2, 0, "const char*", "\"hi\"")
+        let say = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, slot, [msg])
+        assert_eq(print_expr(say), "(__ev->io)->print((__ev->io)->__userdata_print, \"hi\")")
+        let ev2 = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+        let slot2 = ir_field_get(30, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev2)
+        let bare = ir_effect_perform(0, 0, "const char*", "cwd", SlotForm.InlineWord, slot2, [])
+        assert_eq(print_expr(bare), "(__ev->io)->cwd((__ev->io)->__userdata_cwd)")
+    }
+}
+
+// The node carries the member, so the printer never spells it; a node of another kind has
+// no capture word to pass.
+test "a perform node names its slot's userdata member and no other node does" {
+    ir_reset()
+    let ev = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+    let slot = ir_field_get(30, 0, "blink_ue_cnt_vtable*", "ue_cnt", SlotForm.PointerBoxed, ev)
+    let get = ir_effect_perform(0, 0, "int64_t", "_blink_log", SlotForm.Inline, slot, [])
+    assert_eq(ir_userdata_member(get), "__userdata__blink_log")
+    assert_eq(ir_userdata_member(slot), "")
+    assert_eq(ir_userdata_member(ev), "")
+}
+
+test "a vtable slot takes the userdata word in front of the operation's parameters" {
+    with handler Diag {} {
+        print_reset()
+        print_effect_vtable_typedef("", "blink_ue_x_vtable", ["get", "put"], ["__userdata_get", "__userdata_put"], ["int64_t", "void"], [["int64_t a"], []])
+        let c = print_take()
+        if !c.contains("    int64_t (*get)(void* __self, int64_t a);\n    void (*put)(void* __self);") {
+            io.println("FAIL: typedef\n{c}")
+        }
+        assert(c.contains("    int64_t (*get)(void* __self, int64_t a);\n    void (*put)(void* __self);"))
+    }
+}
+
+// The thunk queue on its way out: one definition per queued closure, and an empty queue
+// at the start of every unit.
+//
+// A closure literal leaves its definition in a queue for the driver to print after the
+// enclosing body. This file proves the two ends of that protocol the driver relies on:
+// one queued thunk prints as exactly one definition and then leaves the queue with no
+// report, and a unit begun after another one starts from an empty queue, so a thunk of a
+// program that is no longer current can never be printed into the next unit.
+
+fn closure_src() -> Str {
+    #"fn plain_closure() -> Int {
+    let g_plain = fn(x: Int) -> Int { x + 1 }
+    g_plain(1)
+}
+
+fn main() { let x = 1 }
+"#
+}
+
+// A unit with no closure of its own. The prelude's closures take no argument, so a thunk
+// with an Int parameter found in its output can only be the stale one.
+fn plain_src() -> Str {
+    #"fn plain(a: Int) -> Int { a }
+fn main() { let x = 1 }
+"#
+}
+
+fn reset_stages() {
+    diag_reset()
+    ir_reset()
+    print_reset()
+    layout_reset()
+    cg_stmt_reset()
+    cg_expr_reset()
+    cg_eff_reset()
+}
+
+fn probe_program(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    let program = cg_probe_compile(path, src)
+    let _ = fs.delete(path)
+    program
+}
+
+fn setup_closure_program() -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    reset_stages()
+    let program = probe_program("cg_eff_thunk_drain_closure_probe", closure_src())
+    cg_reg_build(program)
+    diag_reset()
+    program
+}
+
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// The same steps the driver takes for one queued thunk: open its frame, lower its body
+// through the statement stage, close the frame, print the definition.
+fn drain_one(i: Int) {
+    with handler Diag {} {
+        assert(cg_eff_thunk_open(i) >= 0)
+        let body = lower_block_returning(cg_eff_thunk_body_node(i))
+        cg_eff_thunk_close()
+        assert(body >= 0)
+        cg_eff_print_thunk(i, body)
+    }
+}
+
+test "one non-capturing closure prints exactly one thunk definition and the drain records nothing" {
+    with handler Diag {} {
+        let _ = setup_closure_program()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        assert_eq(cg_eff_pending_thunks(), 1)
+        let symbol = cg_eff_thunk_symbol(0)
+        drain_one(0)
+        let text = print_take()
+        if cg_text_occurrences(text, "{symbol}(") != 1 || cg_ice_count() != 0 {
+            io.println("FAIL: expected one definition of {symbol}:")
+            cg_report_ices("the drain reported")
+            io.println(text)
+        }
+        assert_eq(cg_text_occurrences(text, "{symbol}("), 1)
+        assert_eq(cg_text_occurrences(text, "{symbol}(const blink_closure* __self, int64_t"), 1)
+        cg_eff_thunks_drained(1)
+        assert_eq(cg_eff_pending_thunks(), 0)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "two emits in one process start the second with an empty queue" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = setup_closure_program()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        let stale = cg_eff_thunk_symbol(0)
+        assert_eq(cg_eff_pending_thunks(), 1)
+        let plain = probe_program("cg_eff_thunk_drain_plain_probe", plain_src())
+        run_mono(plain)
+        let text = generate(plain, standalone_cfg())
+        let stale_head = "{stale}(const blink_closure* __self, int64_t"
+        if cg_eff_pending_thunks() != 0 || text.contains(stale_head) {
+            io.println("FAIL: the stale thunk {stale} survived into the next unit:")
+            cg_report_ices("the second unit reported")
+        }
+        assert_eq(cg_eff_pending_thunks(), 0)
+        assert(!text.contains(stale_head))
+        assert_eq(cg_ices_named("ThunkQueueNotDrained"), 0)
+        assert_eq(cg_ices_named("NoSuchThunk"), 0)
+        assert_eq(cg_ices_named("ThunkFrameNested"), 0)
+        assert_eq(cg_ices_named("UnspellableThunkSlot"), 0)
+        assert_eq(cg_ices_named("ClosureTypeHasNoSlot"), 0)
+    }
+}
+
+test "a drain count that does not match the queue is an internal error and keeps the queue" {
+    with handler Diag {} {
+        let _ = setup_closure_program()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        cg_eff_thunks_drained(0)
+        assert_eq(cg_ices_saying("ThunkQueueNotDrained", "the driver printed 0 thunks but 1 are queued"), 1)
+        assert_eq(cg_ice_count(), 1)
+        assert_eq(cg_eff_pending_thunks(), 1)
+    }
+}
+
+test "printing a thunk the queue does not hold is an internal error and prints nothing" {
+    with handler Diag {} {
+        let _ = setup_closure_program()
+        let _ = cg_eff_lower_closure(closure_of("g_plain"))
+        drain_one(0)
+        let _ = print_take()
+        cg_eff_print_thunk(1, 0)
+        assert_eq(cg_ices_saying("NoSuchThunk", "thunk 1 is not in the queue of 1"), 1)
+        assert_eq(cg_ice_count(), 1)
+        assert_eq(cg_text_occurrences(print_take(), "closure"), 0)
+    }
+}
+
+// A call written on the handle of a declared effect is a perform, not a method on a value.
+// The handle binds nothing, so the call stage has to read the left of the dot as a
+// qualifier the same way it reads a namespace, a module, a type and a trait name, and send
+// the call to the effect stage rather than looking for an impl over the handle's type.
+//
+// A binder wins over every other reading of the same spelling, so a local named like a
+// handle is a value again and its method call is an ordinary impl call. That is the case
+// these tests exist to keep apart: the two lower to different things from the same text.
+//
+// The two live in separate probes on purpose. One binder frame holds every local of a
+// probe, so a probe that declared the shadowing local would bind the handle's spelling for
+// its perform as well, and the perform case would pass for the wrong reason.
+
+fn src_performs() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn count(name: Str, n: Int) -> Int
+    }
+}
+
+fn performed() -> Int ! Metrics.Emit {
+    let counted = metrics.count("w", 2)
+    counted
+}
+
+fn main() {
+    // A user effect has no root handler (§4.6).
+    with handler Metrics.Emit { fn count(_name: Str, n: Int) -> Int { n } } {
+        let _a = performed()
+    }
+}
+"#
+}
+
+// A user effect whose handle is `term`, the spelling of a builtin namespace that is not an
+// effect, next to a call on that namespace. The two readings of `term` are told apart by
+// order alone. A handle spelled like a builtin effect's is E0559 at the declaration.
+fn src_namespace_collision() -> Str {
+    #"import std.io
+
+effect Term {
+    effect Emit {
+        fn shout(name: Str) -> Int
+    }
+}
+
+fn printed() -> Int ! IO {
+    let shouted = term.width()
+    let _keep = [shouted]
+    1
+}
+
+fn main() {
+    let _a = printed()
+}
+"#
+}
+
+// The same effect, and a type whose impl declares a method of the same name. The local
+// binds the handle's spelling, which is what makes the call a method again.
+fn src_shadowed() -> Str {
+    #"import std.io
+
+effect Metrics {
+    effect Emit {
+        fn count(name: Str, n: Int) -> Int
+    }
+}
+
+type Row { id: Int }
+
+trait Tally {
+    fn count(self, name: Str, n: Int) -> Int
+}
+
+impl Tally for Row {
+    fn count(self, name: Str, n: Int) -> Int { self.id + n }
+}
+
+fn shadowed() -> Int {
+    let metrics = Row { id: 1 }
+    let tallied = metrics.count("w", 2)
+    tallied
+}
+
+fn main() {
+    let _a = shadowed()
+}
+"#
+}
+
+test "a call on the handle of a declared effect lowers to a perform through the vector" {
+    with handler Diag {} {
+        probe("cg_eff_user_perform", src_performs())
+        let id = lower_call(rhs_of("counted"))
+        assert_kind("kind", id, IrKind.EffectPerform)
+        assert_eq_str("slot", ir_c_name(id), "b_count")
+        assert_shape("shape", id, "EffectPerform(FieldGet(EvidenceVector), Const, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+// The handler slot the perform reads is the root effect's field of the vector, not the
+// sub-effect's: a handler is installed for a root, and the operation is one member of it.
+// The field sits behind `ue_`, which is what keeps a user effect off a builtin's slot.
+test "the perform reads the root effect's handler slot off the vector" {
+    with handler Diag {} {
+        probe("cg_eff_user_perform", src_performs())
+        let id = lower_call(rhs_of("counted"))
+        assert_eq_str("field", ir_c_name(ir_kid(id, 0)), "ue_Metrics")
+    }
+}
+
+// A builtin namespace is read before a handle, so an effect whose handle is spelled like a
+// namespace cannot take that namespace over. Without the order, `term.width` here would go
+// looking for an operation named `width` on a user effect that declares no such thing.
+test "a builtin namespace outranks a user handle spelled the same" {
+    with handler Diag {} {
+        probe("cg_eff_user_perform_term", src_namespace_collision())
+        let id = lower_call(rhs_of("shouted"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_term_width")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a local named like a handle is a value, so its method call is an impl call" {
+    with handler Diag {} {
+        probe("cg_eff_user_perform_shadowed", src_shadowed())
+        let id = lower_call(rhs_of("tallied"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6Row_Tally_count")
+        assert_verifies("verify", id)
+    }
+}
+
+// Which cleanup protocol a `with <expr> as <name>` resource gets, answered from the
+// resource's tid.
+//
+// Three answers. A type that implements BlockHandler hands the block its context and takes
+// an exit(ok) on every path; a Closeable type is one, through the impl the parser writes
+// for it (sections/04_effects.md §4.7.2). An FFI scope frees its arena. Anything else is a
+// plain binding that runs nothing on the way out; typecheck refuses such an item (E0839),
+// so the plain answer is proved on a probe compiled with that error expected, and is the
+// answer codegen gives if that gate ever relaxes.
+//
+// The FFI scope carries the symbol the guard local runs on the way out: the runtime's own.
+// A BlockHandler must also call enter(), which no resource does, so the with stage lowers
+// it through cg_eff_block_handler_calls and never asks this seam. Asked anyway, the seam
+// answers the protocol with no symbol and one internal error, never a guessed symbol.
+
+fn probe_src_with_resource() -> Str {
+    #"import std.traits
+
+type Logged { n: Int }
+type Guarded { fd: Int }
+type Latch { Open, Closed }
+
+impl Closeable for Logged {
+    fn close(self) {}
+}
+
+impl Closeable for Latch {
+    fn close(self) {}
+}
+
+impl BlockHandler for Guarded {
+    type Context = Int
+    fn enter(self) -> Int { self.fd }
+    fn exit(self, _ok: Bool) {}
+}
+
+fn main() {
+    let l = Logged { n: 2 }
+    let g = Guarded { fd: 3 }
+    let h = Latch.Open
+    with l as logged { io.println("{logged.n}") }
+    with g as guarded { io.println("{guarded}") }
+    with h as latch { io.println("{latch.to_int()}") }
+    with ffi.scope() as scope { let _p = scope.alloc[Int]() }
+}
+"#
+}
+
+// Items that are neither a handler nor a scoped value: typecheck refuses each (E0839).
+fn refused_probe_src() -> Str {
+    #"type Plainish { v: Int }
+type Boxed[T] { v: T }
+
+fn hold[T](r: T) -> Int {
+    with r as unsubstituted {
+        0
+    }
+}
+
+fn main() {
+    let p = Plainish { v: 1 }
+    let bx = Boxed { v: 5 }
+    with p as plain { io.println("{plain.v}") }
+    with bx as boxed { io.println("{boxed.v}") }
+    io.println("{hold(1)}")
+}
+"#
+}
+
+// A generic receiver written with type arguments claims ONE instance, and every instance
+// shares the generic's declaration node, so the declaration alone cannot tell `Boxed[Int]`
+// from `Boxed[Str]`. E0908 rejects the shape at typecheck today, which is why this probe
+// is compiled on its own and its errors are expected: the point is that cg_eff does not
+// answer the wrong protocol if that gate ever relaxes.
+fn illegal_probe_src() -> Str {
+    #"import std.traits
+
+type Boxed[T] { v: T }
+
+impl Closeable for Boxed[Int] {
+    fn close(self) {}
+}
+
+fn main() {
+    let a = Boxed { v: 1 }
+    let b = Boxed { v: "s" }
+    with a as ai { io.println("{ai.v}") }
+    with b as bs { io.println("{bs.v}") }
+}
+"#
+}
+
+// The same instance impl written as a BlockHandler, which goes to the impl matcher itself.
+fn instance_block_handler_src() -> Str {
+    #"import std.traits
+
+type Boxed[T] { v: T }
+
+impl BlockHandler for Boxed[Int] {
+    type Context = Int
+    fn enter(self) -> Int { 0 }
+    fn exit(self, _ok: Bool) {}
+}
+
+fn main() {
+    let a = Boxed { v: 1 }
+    let b = Boxed { v: "s" }
+    with a as ai { io.println("{ai}") }
+    with b as bs { io.println("{bs}") }
+}
+"#
+}
+
+fn compile(stem: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{stem}.bl"
+    let program = cg_probe_compile(path, src)
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+}
+
+// The same for a probe whose source the front end rejects by one named error, which the
+// probe expects and which must still be recorded.
+fn compile_expecting(stem: Str, src: Str, expected: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{stem}.bl"
+    let program = cg_probe_compile_but(path, src, expected)
+    let _ = fs.delete(path)
+    cg_reg_build(program)
+}
+
+// The probe is compiled once per test: the registry and the diagnostics list are process
+// globals, so a test that read another test's leftovers would not be reading its own.
+fn setup_with_resource() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    compile("cg_eff_with_resource_cleanup_probe", probe_src_with_resource())
+}
+
+fn setup_refused() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    diag_reset()
+    compile_expecting("cg_eff_with_resource_refused_probe", refused_probe_src(), "NonHandlerWithItem")
+}
+
+// One `with <expr> as <name>` item of the probe, named by the binder it introduces. The
+// seam takes the item, so every case below asks it about a resource a program really
+// wrote rather than about a type id assembled by hand.
+fn item_with_resource(binder: Str) -> Int ! IO.Print {
+    find_decl(NodeKind.WithResource, binder, "")
+}
+
+test "a type that implements no protocol is a plain binding that runs nothing" {
+    with handler Diag {} {
+        setup_refused()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("plain"))
+        assert(rc.protocol == CleanupProtocol.Plain)
+        assert_eq(rc.impl_block, -1)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// A generic type's instance shares its declaration with every other instance, and no impl
+// claims it, so this is the plain answer reached the long way: through the impl scan.
+test "an instance of a generic type with no impl is a plain binding" {
+    with handler Diag {} {
+        setup_refused()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("boxed"))
+        assert(rc.protocol == CleanupProtocol.Plain)
+        assert_eq(rc.impl_block, -1)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a Closeable struct takes the block handler protocol through the impl the parser writes" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Logged", "BlockHandler", "")
+        assert(bh >= 0)
+        assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource("logged"))), bh)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// An enum carries a declaration an impl block can be written for, exactly as a struct
+// does, so the protocol cannot be keyed on structs alone.
+test "a Closeable enum takes the block handler protocol through the impl the parser writes" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Latch", "BlockHandler", "")
+        assert(bh >= 0)
+        assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource("latch"))), bh)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// The binder of a BlockHandler resource holds the handler's Context, which for this probe
+// is `Int`. Reading the binder's type instead of the resource's would answer a plain
+// binding and never run exit(), so the seam takes the item and reads the resource itself.
+test "a BlockHandler resource takes the enter and exit protocol, not its Context's answer" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("guarded"))
+        assert(rc.protocol == CleanupProtocol.BlockHandler)
+        assert_eq(rc.impl_block, find_impl("Guarded", "BlockHandler", ""))
+    }
+}
+
+// The with stage asks this of every item's expression before choosing a path, so an FFI
+// scope answering an impl here would lose its own cleanup.
+test "a BlockHandler item's expression answers its impl, and a resource's answers none" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Guarded", "BlockHandler", "")
+        assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource("guarded"))), bh)
+        assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource("scope"))), -1)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a BlockHandler's calls name its exit method and type its Context from enter" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Guarded", "BlockHandler", "")
+        let expr = node_value(item_with_resource("guarded"))
+        let calls = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_with_resource("guarded"))
+        assert_eq(calls.impl_block, bh)
+        assert_eq(calls.exit_symbol, c_impl_method_name(bh, "exit"))
+        assert_eq(calls.context_tid, TYPE_INT)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "an FFI scope resource takes the scope protocol, not a plain binding" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("scope"))
+        assert(rc.protocol == CleanupProtocol.FfiScope)
+        assert_eq(rc.impl_block, -1)
+    }
+}
+
+// A BlockHandler reaching this seam means the with stage failed to route it. It travels
+// with its impl block and one internal error, rather than degrading to a plain binding
+// that would never run exit().
+test "a BlockHandler resource reports exactly one internal error, naming what is missing" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("guarded"))
+        assert(rc.protocol == CleanupProtocol.BlockHandler)
+        assert_eq(rc.exit_symbol, "")
+        if cg_ice_count() != 1 {
+            io.println("FAIL: guarded: {cg_ice_count()} internal errors, want 1")
+        }
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+// A Closeable's exit is the exit method of the impl the parser writes, and its Context is
+// the value itself. Both probes are checked, because a struct and an enum reach it by
+// different declaration shapes. The expected symbol is built by the producer the
+// definition is spelled with, never written out, so a rename moves both.
+test "a Closeable struct names the impl's exit symbol and takes itself as Context" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Logged", "BlockHandler", "")
+        let expr = node_value(item_with_resource("logged"))
+        let calls = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_with_resource("logged"))
+        assert_eq(calls.exit_symbol, c_impl_method_name(bh, "exit"))
+        assert_eq(calls.context_tid, tid_of_node(expr))
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a Closeable enum names the impl's exit symbol and takes itself as Context" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let bh = find_impl("Latch", "BlockHandler", "")
+        let expr = node_value(item_with_resource("latch"))
+        let calls = cg_eff_block_handler_calls(bh, tid_of_node(expr), item_with_resource("latch"))
+        assert_eq(calls.exit_symbol, c_impl_method_name(bh, "exit"))
+        assert_eq(calls.context_tid, tid_of_node(expr))
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// FfiScope is the one protocol here with a runner of its own: the runtime's
+// blink_ffi_scope_cleanup, so it reports no internal error.
+test "an FFI scope resource reports no internal error" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("scope"))
+        assert_eq(rc.protocol, CleanupProtocol.FfiScope)
+        assert_eq(rc.exit_symbol, "blink_ffi_scope_cleanup")
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+// An unsubstituted binder cannot be asked which protocol it takes. Answering Plain would
+// leave a scoped value never exited with nothing said about it.
+test "an unsubstituted typevar resource is an internal error, not a plain binding" {
+    with handler Diag {} {
+        setup_refused()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(item_with_resource("unsubstituted"))
+        assert(rc.protocol == CleanupProtocol.Plain)
+        assert(cg_ices_mentioning("unsubstituted") > 0)
+    }
+}
+
+// The seam reads the resource expression off the item it is given, so a node that is not
+// a with-resource has no resource to read. It reports rather than answering the plain
+// binding, which would drop a cleanup that a real resource needed.
+test "a node that is not a with-resource item is an internal error, not a plain binding" {
+    with handler Diag {} {
+        setup_with_resource()
+        diag_reset()
+        let rc = cg_eff_resource_cleanup(find_decl(NodeKind.WithBlock, "", ""))
+        assert(rc.protocol == CleanupProtocol.Plain)
+        assert(cg_ice_count() > 0)
+    }
+}
+
+// A receiver written with type arguments matches the generic's declaration, so the
+// scoped-value selector would hand `Boxed[Str]` the impl written for `Boxed[Int]`. It reports
+// instead, and reports for `Boxed[Int]` too: the two are indistinguishable here. The parser
+// gives the Closeable impl a BlockHandler impl for the same instance, so the report is the
+// one an instance BlockHandler impl gets. E0908 rejects the shape at typecheck today, so the
+// probe is compiled on its own with that error expected.
+test "a Closeable impl written for one instance of a generic type is reported, not matched" {
+    with handler Diag {} {
+        diag_reset()
+        compile_expecting("cg_eff_generic_recv_probe", illegal_probe_src(), "PolyImplUnsupported")
+        let what = "one instance of a generic type"
+        for binder in ["ai", "bs"] {
+            diag_reset()
+            assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource(binder))), -2)
+            if cg_ices_mentioning(what) != 1 {
+                io.println("FAIL: {binder}: {cg_ices_mentioning(what)} internal errors")
+            }
+            assert_eq(cg_ices_mentioning(what), 1)
+        }
+    }
+}
+
+test "a BlockHandler impl written for one instance of a generic type is reported, not matched" {
+    with handler Diag {} {
+        diag_reset()
+        compile_expecting("cg_eff_instance_bh_probe", instance_block_handler_src(), "PolyImplUnsupported")
+        let what = "one instance of a generic type"
+        for binder in ["ai", "bs"] {
+            diag_reset()
+            assert_eq(cg_eff_block_handler_impl(node_value(item_with_resource(binder))), -2)
+            if cg_ices_mentioning(what) != 1 {
+                io.println("FAIL: {binder}: {cg_ices_mentioning(what)} internal errors")
+            }
+            assert_eq(cg_ices_mentioning(what), 1)
+        }
+    }
+}
