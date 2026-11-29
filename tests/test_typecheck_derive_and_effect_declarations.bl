@@ -1,0 +1,855 @@
+// How the checker treats @derive, effect declarations and effect handles. The sections share one
+// file so that the corpus builds and links the compiler front end once for all of them.
+
+import lower_test_helpers.{probe, probe_but}
+import typecheck.{tc_decl_derives, tc_type_decl_nodes, check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import compiler.{compile_to_program}
+import lexer.{Lex}
+import parser.{Parse}
+import std.io
+import compile_test_helpers
+
+// sections/03_types.md "Supertrait Auto-Derivation": Ord requires Eq and Hash requires
+// Eq, and the compiler auto-derives a supertrait the author did not list. So a type that
+// derives Hash alone has an Eq impl, and the front end must admit `==`, `.eq()` and an
+// Eq-deriving field of that type. Nothing obliges Ord, so Hash alone still does not order.
+
+fn hash_only_src() -> Str {
+    #"@derive(Hash)
+type Key { x: Int }
+@derive(Ord)
+type Rank { n: Int }
+type Plain { p: Int }
+@derive(Eq)
+type Holder { k: Key }
+fn main() {
+    let a = Key { x: 1 }
+    let b = Key { x: 2 }
+    assert((a == b) == false)
+    assert(a.eq(a) == true)
+    let h = Holder { k: a }
+    assert(h.eq(h) == true)
+    let mut m: Map[Key, Int] = Map()
+    m.insert(a, 7)
+    assert(m.len() == 1)
+    let r = Rank { n: 1 }
+    assert(r.n == 1)
+    let p = Plain { p: 2 }
+    assert(p.p == 2)
+}
+"#
+}
+
+fn relational_src() -> Str {
+    #"@derive(Hash)
+type Key { x: Int }
+fn main() {
+    let a = Key { x: 1 }
+    let b = Key { x: 2 }
+    assert((a < b) == false)
+}
+"#
+}
+
+test "deriving Hash admits ==, .eq() and an Eq-deriving field of that type" {
+    let program = probe("typecheck_hash_implies_eq", hash_only_src())
+    assert(program >= 0)
+}
+
+test "Hash alone still does not order its type" {
+    let program = probe_but("typecheck_hash_not_ord", relational_src(), "TypeError")
+    assert(program >= 0)
+}
+
+// The declaration node the typechecker recorded for `tname`. Keyed by the written name,
+// with the module-qualified spelling as the fallback the registry may hold instead.
+fn decl_of(tname: Str) -> Int ! IO.Print {
+    let bare = tc_type_decl_nodes.get(tname) ?? -1
+    if bare != -1 { return bare }
+    let q = tc_type_decl_nodes.get("__main__.{tname}") ?? -1
+    if q == -1 { io.println("FAIL: no declaration node for '{tname}'") }
+    assert(q != -1)
+    q
+}
+
+test "a derive that obliges Eq answers to Eq, and one that does not answers 0" {
+    let program = probe("typecheck_hash_eq_reader", hash_only_src())
+    assert_eq(tc_decl_derives(decl_of("Key"), "Eq"), 1)
+    assert_eq(tc_decl_derives(decl_of("Rank"), "Eq"), 1)
+    assert_eq(tc_decl_derives(decl_of("Holder"), "Eq"), 1)
+    assert_eq(tc_decl_derives(decl_of("Plain"), "Eq"), 0)
+    assert(program >= 0)
+}
+
+test "the supertrait walk runs one way only: nothing obliges Hash or Ord but itself" {
+    let program = probe("typecheck_hash_ord_reader", hash_only_src())
+    assert_eq(tc_decl_derives(decl_of("Key"), "Ord"), 0)
+    assert_eq(tc_decl_derives(decl_of("Rank"), "Hash"), 0)
+    assert_eq(tc_decl_derives(decl_of("Holder"), "Hash"), 0)
+    assert_eq(tc_decl_derives(decl_of("Key"), "Hash"), 1)
+    assert_eq(tc_decl_derives(decl_of("Rank"), "Ord"), 1)
+    assert(program >= 0)
+}
+
+// What @derive checks a field against is the type the field's name resolves to, not the
+// name itself. An alias stands for its target everywhere else in the type system, so a
+// field written as an alias of a derivable type derives, and one written as an alias of
+// a type the trait rejects is still rejected. The message names what the author wrote,
+// because that is the text they can change.
+
+fn src_alias_of_derivable() -> Str {
+    #"type Id = Int
+@derive(Eq)
+type Rec { i: Id }
+fn main() { }
+"#
+}
+
+// A List is Eq when its element is, so the alias reaches a type with no Eq through it.
+fn src_alias_of_rejected() -> Str {
+    #"type Widget { w: Int }
+type Names = List[Widget]
+@derive(Eq)
+type Rec { n: Names }
+fn main() { }
+"#
+}
+
+fn src_opaque_handle() -> Str {
+    #"@derive(Eq)
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn main() { }
+"#
+}
+
+// The message for the most recent E1401, or "".
+fn last_non_derivable_message() -> Str {
+    let mut found = ""
+    let mut i = 0
+    while i < diag_entries.len() {
+        let d = diag_entries.get(i).unwrap()
+        if d.code == "E1401" { found = d.message }
+        i = i + 1
+    }
+    found
+}
+
+test "a field whose type is an alias of a derivable type is accepted" {
+    let _p = probe("tc_derive_alias_ok", src_alias_of_derivable())
+}
+
+test "a field whose type is an alias of a type the trait rejects is still rejected" {
+    let _p = probe_but("tc_derive_alias_rejected", src_alias_of_rejected(), "NonDerivableTrait")
+}
+
+test "the rejection names the type the author wrote, not the one it resolves to" {
+    let _p = probe_but("tc_derive_alias_named", src_alias_of_rejected(), "NonDerivableTrait")
+    assert(last_non_derivable_message().contains("`Names`"))
+}
+
+test "a derive on a handle that exposes no fields is refused while the types are checked" {
+    let _p = probe_but("tc_derive_opaque", src_opaque_handle(), "NonDerivableTrait")
+}
+
+// Two top-level effects of one module whose lowercase names are equal give one handle, so the
+// second declaration is EffectHandleCollision (E0562) at its name, with a note at the first
+// (sections/04_effects.md §4.12 *Two effects of one module with one handle*). It is a rule
+// about declarations, so it holds with no use of the handle.
+
+fn clash_rows(stem: Str, source: Str) -> List[Str] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let program = probe_but(stem, source, "EffectHandleCollision")
+    assert(program >= 0)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity != "error" { continue }
+        out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}")
+    }
+    out
+}
+
+fn notes_of(code: Str) -> List[Str] {
+    for d in diag_entries {
+        if d.code == code { return d.notes }
+    }
+    []
+}
+
+test "a second effect of one module with the same handle is E0562 at its name" {
+    let got = clash_rows("handle_clash_pair", #"effect Ab { effect Go { fn ping() -> Int } }
+effect AB { effect Go { fn pong() -> Int } }
+fn main() {}
+"#)
+    assert_eq(got, ["EffectHandleCollision E0562 2:8: `AB` has the handle `ab`, the handle of `Ab`"])
+    let notes = notes_of("E0562")
+    assert(notes.len() == 1)
+    assert(notes.get(0).unwrap().contains("`Ab` is declared here"))
+    assert(notes.get(0).unwrap().contains(":1:8"))
+}
+
+test "two effects whose names differ only in case and op set clash" {
+    let got = clash_rows("handle_clash_metrics", #"effect Metrics { effect Emit { fn counter(name: Str) } }
+effect METRICS { effect Emit { fn counter(name: Str) } }
+fn main() {}
+"#)
+    assert_eq(got, ["EffectHandleCollision E0562 2:8: `METRICS` has the handle `metrics`, the handle of `Metrics`"])
+}
+
+test "an effect with its own handle beside a clashing pair is not reported" {
+    let got = clash_rows("handle_clash_beside", #"effect Ab { effect Go { fn ping() -> Int } }
+effect AB { effect Go { fn ping() -> Int } }
+effect Cd { effect Go { fn ping() -> Int } }
+fn main() {}
+"#)
+    assert_eq(got, ["EffectHandleCollision E0562 2:8: `AB` has the handle `ab`, the handle of `Ab`"])
+}
+
+// sections/07_trust_modules_metadata.md, §9.1.3: a `Ptr[T]` pointee must be one of the
+// FFI-compatible types, and a C record reaches Blink only as an `@ffi.struct`. The typed
+// field pair `p.field.read()` / `p.field.write(v)` is given to `Ptr[@ffi.struct T]` alone.
+//
+// E0810 already says that, but only a parameter or a return type was ever measured
+// against it, so a `let` annotation named any pointee at all. A plain struct behind a
+// pointer then typed `p.f` at the field's own type, which put `read` and `write` on an
+// Int, and the front end passed a program no back end can lower.
+
+fn plain_pointee_let_src() -> Str {
+    #"type Zs { zf: Int }
+
+@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let zp: Ptr[Zs] = scope.alloc()
+        zp.zf.write(9)
+        io.println("{zp.zf.read()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn ffi_struct_pointee_let_src() -> Str {
+    #"@ffi.struct(header: "poll.h", name: "pollfd")
+type Pollfd { fd: I32, events: I16, revents: I16 }
+
+@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[Pollfd] = scope.alloc()
+        p.fd.write(7)
+        io.println("{p.fd.read()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn scalar_pointee_let_src() -> Str {
+    #"@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[U8] = scope.alloc_n(4)
+        let q: Ptr[Void] = scope.alloc()
+        io.println("{p.is_null()} {q.is_null()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn plain_pointee_param_src() -> Str {
+    #"type Zs { zf: Int }
+
+@ffi("zs_peek")
+@trusted(audit: "ptr-pointee-test")
+fn zs_peek(p: Ptr[Zs]) -> Int ! () { }
+
+fn main() { }
+"#
+}
+
+fn plain_pointee_nested_let_src() -> Str {
+    #"type Zs { zf: Int }
+
+@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let zs: List[Ptr[Zs]] = []
+        io.println("{zs.len()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+test "a let annotation whose pointee is a plain struct is refused" {
+    let program = probe_but("tc_ptr_pointee_plain_let", plain_pointee_let_src(), "InvalidPtrTypeParam")
+    assert(program >= 0)
+}
+
+test "a let annotation whose pointee is an ffi.struct is accepted with its field pair" {
+    let program = probe("tc_ptr_pointee_ffi_struct_let", ffi_struct_pointee_let_src())
+    assert(program >= 0)
+}
+
+test "a let annotation whose pointee is a scalar or Void is accepted" {
+    let program = probe("tc_ptr_pointee_scalar_let", scalar_pointee_let_src())
+    assert(program >= 0)
+}
+
+test "a parameter whose pointee is a plain struct is still refused" {
+    let program = probe_but("tc_ptr_pointee_plain_param", plain_pointee_param_src(), "InvalidPtrTypeParam")
+    assert(program >= 0)
+}
+
+// The annotation is walked, not matched at its head: a pointer named inside another type
+// carries the same pointee rule.
+test "a plain struct pointee nested inside a let annotation is refused" {
+    let program = probe_but("tc_ptr_pointee_plain_nested", plain_pointee_nested_let_src(), "InvalidPtrTypeParam")
+    assert(program >= 0)
+}
+
+// Every place a type can be written resolves its annotation the same way, so the pointee rule
+// holds at each of them, and not only where a declaration happened to ask for it.
+fn plain_decl_src(decl: Str) -> Str {
+    "type Zs \{ zf: Int }\n\n".concat(decl).concat("\nfn main() \{ }\n")
+}
+
+fn ffi_decl_src(decl: Str) -> Str {
+    let ffi = #"@ffi.struct(header: "poll.h", name: "pollfd")
+type Zs { fd: I32, events: I16, revents: I16 }
+"#
+    ffi.concat("\n").concat(decl).concat("\nfn main() \{ }\n")
+}
+
+// The declaration comes after its uses, so the check cannot rely on source order.
+fn ffi_decl_after_src(decl: Str) -> Str {
+    let ffi = #"@ffi.struct(header: "poll.h", name: "pollfd")
+type Zs { fd: I32, events: I16, revents: I16 }
+"#
+    decl.concat("\n").concat(ffi).concat("\nfn main() \{ }\n")
+}
+
+fn alias_decl() -> Str { "type ZP = Ptr[Zs]\n" }
+fn field_decl() -> Str { "type W \{ p: Ptr[Zs] }\n" }
+fn named_payload_decl() -> Str { "type E \{ A(p: Ptr[Zs]), B }\n" }
+fn payload_decl() -> Str { "type E \{ A(Ptr[Zs]), B }\n" }
+fn global_decl() -> Str { "let zg: List[Ptr[Zs]] = []\n" }
+fn trait_sig_decl() -> Str { "trait Zt \{\n    fn peek(self, p: Ptr[Zs]) -> Int\n}\n" }
+
+fn closure_param_decl() -> Str {
+    #"@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    let f = fn(p: Ptr[Zs]) -> Bool { p.is_null() }
+    io.println("x")
+}
+"#
+}
+
+fn closure_return_decl() -> Str {
+    #"@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    let f = fn(q: Ptr[Zs]) -> Ptr[Zs] { q }
+    io.println("x")
+}
+"#
+}
+
+fn impl_method_decl() -> Str {
+    #"type Hz { n: Int }
+trait Zt {
+    fn put(self, q: Ptr[Zs]) -> Int
+}
+impl Zt for Hz {
+    fn put(self, q: Ptr[Zs]) -> Int { self.n }
+}
+"#
+}
+
+fn effect_op_decl() -> Str {
+    #"effect Zeff {
+    effect Op {
+        fn put(p: Ptr[Zs])
+    }
+}
+"#
+}
+
+fn effect_op_ret_decl() -> Str {
+    #"effect Zeff {
+    effect Op {
+        fn get() -> Ptr[Zs]
+    }
+}
+"#
+}
+
+fn nested_let_decl() -> Str {
+    #"@trusted(audit: "ptr-pointee-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let zp: Ptr[Ptr[Zs]] = scope.alloc()
+        io.println("{zp.is_null()}")
+    }
+}
+"#
+}
+
+fn nested_param_decl() -> Str {
+    #"@ffi("zs_pp")
+@trusted(audit: "ptr-pointee-test")
+fn zs_pp(p: Ptr[Ptr[Zs]]) -> Int ! () { }
+"#
+}
+
+test "a type alias whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_alias", plain_decl_src(alias_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "a struct field whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_field", plain_decl_src(field_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "an enum payload whose pointee is a plain struct is refused, named or positional" {
+    assert(probe_but("tc_ptr_pointee_named_payload", plain_decl_src(named_payload_decl()), "InvalidPtrTypeParam") >= 0)
+    assert(probe_but("tc_ptr_pointee_payload", plain_decl_src(payload_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "a closure parameter or return whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_closure_param", plain_decl_src(closure_param_decl()), "InvalidPtrTypeParam") >= 0)
+    assert(probe_but("tc_ptr_pointee_closure_ret", plain_decl_src(closure_return_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "a trait or impl method signature whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_trait_sig", plain_decl_src(trait_sig_decl()), "InvalidPtrTypeParam") >= 0)
+    assert(probe_but("tc_ptr_pointee_impl_sig", plain_decl_src(impl_method_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "an effect operation whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_effect_param", plain_decl_src(effect_op_decl()), "InvalidPtrTypeParam") >= 0)
+    assert(probe_but("tc_ptr_pointee_effect_ret", plain_decl_src(effect_op_ret_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "a top-level let whose pointee is a plain struct is refused" {
+    assert(probe_but("tc_ptr_pointee_global", plain_decl_src(global_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+// A pointer to a pointer is legal, and the rule applies again to what the inner one points at.
+test "a plain struct behind a pointer to a pointer is refused" {
+    assert(probe_but("tc_ptr_pointee_nested_ptr_let", plain_decl_src(nested_let_decl()), "InvalidPtrTypeParam") >= 0)
+    assert(probe_but("tc_ptr_pointee_nested_ptr_param", plain_decl_src(nested_param_decl()), "InvalidPtrTypeParam") >= 0)
+}
+
+test "an ffi.struct pointee is accepted in declarations, before or after its own declaration" {
+    for decl in [alias_decl(), field_decl(), named_payload_decl(), payload_decl(), nested_param_decl()] {
+        assert(probe("tc_ptr_pointee_ffi_decl", ffi_decl_src(decl)) >= 0)
+        assert(probe("tc_ptr_pointee_ffi_decl_after", ffi_decl_after_src(decl)) >= 0)
+    }
+}
+
+// A type parameter is not a pointee yet: what it stands for is known only per instantiation.
+fn generic_struct_decl() -> Str { "type GS[T] \{ p: Ptr[T] }\n" }
+fn generic_enum_decl() -> Str { "type GE[T] \{ V \{ p: Ptr[T] } Nil }\n" }
+fn generic_fn_decl() -> Str {
+    #"@trusted(audit: "p")
+fn hold[T]() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[T] = scope.alloc()
+        io.println("{p.is_null()}")
+    }
+}
+"#
+}
+
+test "a type parameter pointee is not judged where it is declared" {
+    for decl in [generic_struct_decl(), generic_enum_decl(), generic_fn_decl()] {
+        assert(probe("tc_ptr_pointee_typevar", plain_decl_src(decl)) >= 0)
+    }
+}
+
+// The operations under one root effect share a single vtable, so their names must be
+// unique across the sub-effects. Codegen carries an ICE backstop for the collision;
+// the declaration itself is what is wrong, so typecheck rejects it first.
+
+fn repeated_src() -> Str {
+    #"effect Zzdup {
+    effect A { fn zzsame() }
+    effect B { fn zzsame() }
+}
+fn main() {
+    assert(true)
+}
+"#
+}
+
+fn distinct_src() -> Str {
+    #"effect Zzok {
+    effect A { fn zzfirst() }
+    effect B { fn zzsecond() }
+}
+fn main() {
+    assert(true)
+}
+"#
+}
+
+test "two sub-effects of one effect declaring one operation name is rejected" {
+    let program = probe_but("typecheck_effect_op_repeated", repeated_src(), "DuplicateEffectOperation")
+    assert(program >= 0)
+}
+
+test "sub-effects of one effect declaring distinct operation names are accepted" {
+    let program = probe("typecheck_effect_op_distinct", distinct_src())
+    assert(program >= 0)
+}
+
+// A top-level effect may not take the name of a built-in effect, and the compare is on the
+// lowercase form, because the handle is the lowercase form of the name (sections/04_effects.md
+// §4.3). A sub-effect and a type may take such a name. Arena is built in but not reserved
+// (§5.2), so a file may declare an effect Arena, and its bare name is the file's own.
+
+fn reserved_name_rows(stem: Str, source: Str) -> List[Str] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let program = probe_but(stem, source, "ReservedEffectName")
+    assert(program >= 0)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity != "error" { continue }
+        out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}")
+    }
+    out
+}
+
+test "an effect with a built-in effect's name is E0559 at its name" {
+    let got = reserved_name_rows("reserved_exact", #"effect Time {
+    effect Now { fn now() -> Int }
+}
+fn main() {}
+"#)
+    assert_eq(got, ["ReservedEffectName E0559 1:8: effect `Time` is a built-in effect name"])
+}
+
+test "an effect whose lowercase name is a built-in handle is E0559 that names the handle" {
+    let got = reserved_name_rows("reserved_case", #"effect Io {
+    effect Say { fn say(msg: Str) }
+}
+effect TIME {
+    effect Now { fn now() -> Int }
+}
+fn main() {}
+"#)
+    assert_eq(got, [
+        "ReservedEffectName E0559 1:8: the handle `io` is reserved for the built-in effect `IO`",
+        "ReservedEffectName E0559 4:8: the handle `time` is reserved for the built-in effect `Time`",
+    ])
+}
+
+// The declaration is dropped, so `io` stays the built-in handle and `io.println` checks.
+test "a rejected effect leaves its handle to the built-in" {
+    let got = reserved_name_rows("reserved_handle_stays", #"import std.io
+
+effect Io {
+    effect Say { fn say(msg: Str) }
+}
+fn main() {
+    io.println("x")
+}
+"#)
+    assert_eq(got, ["ReservedEffectName E0559 3:8: the handle `io` is reserved for the built-in effect `IO`"])
+}
+
+test "a sub-effect, a type and Arena may take a built-in effect name" {
+    let program = probe("reserved_free", #"effect Clock {
+    effect Time { fn now() -> Int }
+}
+effect Arena {
+    effect Grow { fn grow() -> Int }
+}
+type Fs { t: Int }
+fn stamp() -> Int ! Clock.Time { clock.now() }
+fn more() -> Int ! Arena.Grow { arena.grow() }
+fn main() {}
+"#)
+    assert(program >= 0)
+}
+
+test "E0559 has a help to rename and a help to replace the built-in in a test" {
+    let out = compile_test_helpers.compile_and_capture(#"effect Time {
+    effect Now { fn now() -> Int }
+}
+fn main() {}
+"#, "reserved_helps")
+    compile_test_helpers.expect_contains(out, "\"help\":\"rename the effect; its handle is the lowercase form of its name\\nto replace `Time` in a test, write `handler Time", "two helps")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the reserved handles are fs, net, db, io", "handles note")
+}
+
+// @derive names a trait the compiler synthesizes. A name outside that set is the author's
+// mistake, and it has to be named where the author can still see the annotation: while the
+// types are checked. Reporting it from the derive stage of codegen means a program that
+// never reaches codegen keeps the misspelling, and the failure then arrives as a missing
+// method far from the line that asked for it.
+
+fn src_unknown_derive() -> Str {
+    #"@derive(Eqq)
+type Point {
+    x: Int
+}
+
+fn main() {
+    let p = Point { x: 1 }
+    let _keep = p.x
+}
+"#
+}
+
+fn src_known_derive() -> Str {
+    #"@derive(Eq)
+type Point {
+    x: Int
+}
+
+fn main() {
+    let p = Point { x: 1 }
+    let _keep = p.x
+}
+"#
+}
+
+test "a misspelled derive name is rejected while the types are checked" {
+    let _p = probe_but("tc_unknown_derive", src_unknown_derive(), "NotDerivable")
+}
+
+test "a derive name the compiler synthesizes is accepted" {
+    let _p = probe("tc_known_derive", src_known_derive())
+}
+
+// A user effect's handle reaches only the operations its effect declares, and only through a
+// call (sections/04_effects.md §4.4, sections/03c_protocols.md §3c.4 *Effect Handle
+// Operations*). A call of a name the effect does not declare is E0505, also when the name is a
+// sub-effect or the effect itself. The handle is not a value (sections/03_types.md), so a read
+// of it, or of a member of it, with no call is E0506, as it is for the built-in handles. Each
+// shape stops at check: none of them may reach codegen with a node that has no type.
+
+fn unknown_member_rows(stem: Str, source: Str, expected: Str) -> List[Str] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let program = probe_but(stem, source, expected)
+    assert(program >= 0)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity != "error" { continue }
+        out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | help: {d.help} | notes: {d.notes.join(\"; \")}")
+    }
+    out
+}
+
+let DECL = #"effect Tag {
+    effect Read { fn tag() -> Str }
+    effect Write { fn set_tag(name: Str, n: Int) }
+}
+"#
+
+fn src(body: Str) -> Str { DECL.concat(body).concat("\nfn main() \{}\n") }
+
+let OPS = "`Tag` operations are `tag`, `set_tag`"
+
+fn unknown(col: Int, name: Str, help: Str) -> Str {
+    "UnresolvedMethod E0505 6:{col}: `{name}` is not an operation of effect `Tag` | help: {help} | notes: {OPS}"
+}
+
+fn not_a_value(col: Int, help: Str) -> Str {
+    "UndefinedVariable E0506 6:{col}: undefined variable `tag` | help: {help} | notes: "
+}
+
+let CALL_ONE = "`tag` is the handle of effect `Tag`, not a value: call one of its operations, such as `tag.tag()`"
+
+test "a call of a name the effect does not declare is E0505 and lists the operations" {
+    let got = unknown_member_rows("eh_unknown_op", src("fn f() -> Bool ! Tag \{\n    let z: Bool = tag.nosuchthing(1)\n    z\n}"), "UnresolvedMethod")
+    assert_eq(got, [unknown(19, "nosuchthing", "")])
+}
+
+test "an unknown operation whose answer is never read is E0505" {
+    let got = unknown_member_rows("eh_unknown_op_stmt", src("fn f() ! Tag \{\n    tag.nosuchthing(1)\n}"), "UnresolvedMethod")
+    assert_eq(got, [unknown(5, "nosuchthing", "")])
+}
+
+test "a call of a sub-effect name through the handle is E0505" {
+    let got = unknown_member_rows("eh_sub_effect_call", src("fn f() -> Str ! Tag \{\n    tag.Read()\n}"), "UnresolvedMethod")
+    assert_eq(got, [unknown(5, "Read", "`Read` is a sub-effect of `Tag`, not an operation: call one of its operations, such as `tag.tag()`")])
+}
+
+test "a call of the effect's own name through the handle is E0505" {
+    let got = unknown_member_rows("eh_root_effect_call", src("fn f() -> Str ! Tag \{\n    tag.Tag()\n}"), "UnresolvedMethod")
+    assert_eq(got, [unknown(5, "Tag", "`Tag` is the effect of the handle `tag`, not an operation: call one of its operations, such as `tag.tag()`")])
+}
+
+test "an operation called with the wrong number of arguments is an error at check" {
+    let program = probe_but("eh_op_wrong_arity", src("fn f() -> Str ! Tag \{\n    tag.tag(1)\n}"), "TypeError")
+    assert(program >= 0)
+}
+
+test "a read of an unknown member of the handle with no call is E0506" {
+    let got = unknown_member_rows("eh_unknown_member_read", src("fn f() -> Str ! Tag \{\n    let _z = tag.nosuchthing\n    \"\"\n}"), "UndefinedVariable")
+    assert_eq(got, [not_a_value(14, CALL_ONE)])
+}
+
+test "a read of an operation with no call is E0506 and shows the call" {
+    let got = unknown_member_rows("eh_op_read_no_call", src("fn f() -> Str ! Tag \{\n    let _z = tag.set_tag\n    \"\"\n}"), "UndefinedVariable")
+    assert_eq(got, [not_a_value(14, "`tag` is the handle of effect `Tag`, not a value: call the operation, as in `tag.set_tag(name, n)`")])
+}
+
+test "the handle bound to a name is E0506" {
+    let got = unknown_member_rows("eh_handle_as_value", src("fn f() ! Tag \{\n    let _z = tag\n}"), "UndefinedVariable")
+    assert_eq(got, [not_a_value(14, CALL_ONE)])
+}
+
+test "a call through a sub-effect read off the handle is one E0506 at the handle" {
+    let got = unknown_member_rows("eh_sub_effect_path_call", src("fn f() -> Str ! Tag \{\n    tag.Read.tag()\n}"), "UndefinedVariable")
+    assert_eq(got, [not_a_value(5, CALL_ONE)])
+}
+
+test "an operation called through the handle still checks clean" {
+    let program = probe("eh_known_op", src("fn f() -> Str ! Tag \{\n    tag.set_tag(\"a\", 1)\n    tag.tag()\n}"))
+    assert(program >= 0)
+}
+
+test "an effect with many operations does not list them" {
+    let many = #"effect Wide {
+    effect A {
+        fn a1()
+        fn a2()
+        fn a3()
+        fn a4()
+        fn a5()
+        fn a6()
+        fn a7()
+        fn a8()
+        fn a9()
+    }
+}
+fn f() ! Wide {
+    wide.nope()
+}
+fn main() {}
+"#
+    let got = unknown_member_rows("eh_unknown_op_many", many, "UnresolvedMethod")
+    assert_eq(got, ["UnresolvedMethod E0505 15:5: `nope` is not an operation of effect `Wide` | help:  | notes: "])
+}
+
+test "a module imported under the handle's name keeps its calls in a fn that does not declare the effect" {
+    let shared_name = #"import std.random
+
+effect Random {
+    effect Roll { fn roll() -> Int }
+}
+fn deal(deck: List[Int]) -> List[Int] ! Rand {
+    random.shuffle(deck)
+}
+fn main() {}
+"#
+    let program = probe("eh_module_named_like_handle", shared_name)
+    assert(program >= 0)
+}
+
+test "a user effect whose handle is spelled like a built-in namespace leaves the built-in members to it" {
+    let term_named = #"effect Term {
+    effect Write { fn put(line: Str) }
+}
+fn main() {
+    let _w = term.width()
+}
+"#
+    let program = probe("eh_handle_named_like_builtin", term_named)
+    assert(program >= 0)
+}
+
+// A binding of the handle's spelling holds a value, so its fields and methods are its own.
+let SHADOW_DECL = #"effect Tag {
+    effect Read { fn tag() -> Str }
+}
+type P { x: Int }
+trait Measured {
+    fn size(self) -> Int
+}
+impl Measured for P {
+    fn size(self) -> Int { self.x }
+}
+"#
+
+fn shadow_src(body: Str) -> Str { SHADOW_DECL.concat(body).concat("\nfn main() \{}\n") }
+
+test "a parameter named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_param", shadow_src("fn f(tag: P) -> Int \{ tag.x + tag.size() }"))
+    assert(program >= 0)
+}
+
+test "a let named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_let", shadow_src("fn f() -> Int \{\n    let tag = P \{ x: 2 }\n    tag.x + tag.size()\n}"))
+    assert(program >= 0)
+}
+
+test "a let in an inner block named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_inner_let", shadow_src("fn f(on: Bool) -> Int \{\n    if on \{\n        let tag = P \{ x: 2 }\n        return tag.x + tag.size()\n    }\n    0\n}"))
+    assert(program >= 0)
+}
+
+test "a closure that captures a parameter named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_capture", shadow_src("fn f(tag: P) -> Int \{\n    let g = fn() \{ tag.x + tag.size() }\n    g()\n}"))
+    assert(program >= 0)
+}
+
+test "a closure parameter named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_closure_param", shadow_src("fn f() -> Int \{\n    let g = fn(tag: P) \{ tag.x + tag.size() }\n    g(P \{ x: 1 })\n}"))
+    assert(program >= 0)
+}
+
+test "a for binder named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_for", shadow_src("fn f(items: List[P]) -> Int \{\n    let mut n = 0\n    for tag in items \{ n = n + tag.x + tag.size() }\n    n\n}"))
+    assert(program >= 0)
+}
+
+test "a match binder named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_match", shadow_src("fn f(o: Option[P]) -> Int \{\n    match o \{\n        Some(tag) => tag.x + tag.size()\n        None => 0\n    }\n}"))
+    assert(program >= 0)
+}
+
+test "a module-level let named like the handle keeps its fields and methods" {
+    let program = probe("eh_shadow_global", shadow_src("let tag = P \{ x: 1 }\nfn f() -> Int \{ tag.x + tag.size() }"))
+    assert(program >= 0)
+}
+
+let MODULES = "tests/zzeh_effect_handle/src"
+
+fn module_errors(file: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        check_types(compile_to_program("{MODULES}/{file}", 1))
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity != "error" { continue }
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | help: {d.help}")
+        }
+        out
+    }
+}
+
+test "a binder in another module than the effect keeps the fields of its value" {
+    assert_eq(module_errors("main_binder_elsewhere.bl"), [])
+}
+
+// Only a function whose row names the effect reserves the handle, so a module of the same
+// spelling is the qualifier elsewhere, and the handle hides it in that function
+// (sections/04_effects.md §4.12 *A handle wins over a module qualifier*).
+test "a module bound under the handle's name is the qualifier in a function that does not declare the effect" {
+    assert_eq(module_errors("main_qualifier.bl"), ["UndefinedVariable E0506 7:14: undefined variable `ledger` | help: `ledger` is a module qualifier, not a value: write `ledger.y`"])
+}
+
+test "the handle hides a module of its spelling in a function that declares the effect" {
+    let handle_help = "`ledger` is the handle of effect `Ledger`, not a value: call one of its operations, such as `ledger.entries()`"
+    assert_eq(module_errors("main_qualifier_hidden.bl"), [
+        "UndefinedVariable E0506 7:14: undefined variable `ledger` | help: {handle_help}",
+        "UndefinedVariable E0506 10:14: undefined variable `ledger` | help: {handle_help}",
+    ])
+}
