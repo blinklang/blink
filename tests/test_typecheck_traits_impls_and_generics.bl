@@ -1,0 +1,3195 @@
+// How the checker treats traits, impls and generic bodies. The sections share one file so that
+// the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, TypeCheck, tc_lookup_node_tid, tc_tid_child, tc_tid_child_count, tc_type_str,
+    tc_call_decl_node, tc_impl_recv_tid, tc_tid_kind, lookup_named_type, TyKind,
+}
+import diagnostics.{diag_entries, diag_reset, Diag, diag_count, diag_ice_count}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, nodes, node_kind, node_method, node_name, node_obj, node_type_name,
+    node_methods, sublist_length, sublist_get, node_trait_name, node_params, node_type_ann,
+    node_body,
+}
+import std.process.{ProcessResult}
+import layout.{layout_of, layout_reset, Position}
+import ast.{NodeKind}
+import typecheck_probe_helpers.{
+    typecheck_source, sh, typecheck_program, line_of, probe_diag_names, error_messages,
+    assert_no_errors,
+}
+import std.fs
+import std.io
+
+// A method of a sealed built-in trait named with no argument list is a function value of type
+// `fn(Self, P2, ..., Pn) -> R`, as a method of any other trait is (sections/03_types.md §3.4
+// *A trait-qualified method named as a value*). For `Sized` the expected type fixes `Self`;
+// when nothing fixes it, it is error[CannotInferType] at the reference, and when `Self` does
+// not implement `Sized` it is error[TraitBoundNotSatisfied] at the reference. This compiler
+// builds no such value for the other sealed traits, so each one stops the check with the
+// internal error CodegenStageNotBuilt at the reference, and with no error that calls the
+// program wrong.
+
+// Each error as "name at line:col: message | note | help: help".
+fn sealed_value_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_sealed_trait_method_value_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name} at {d.line}:{d.col}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            line = "{line} | help: {d.help}"
+            out.push(line)
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+// The declarations take lines 1-2, so the first statement of `main` is line 4.
+let DECLS = "type SvNoEq \{ n: Int }\ntype SvBox \{ n: Int }\n"
+
+fn with_main(stmts: Str) -> Str {
+    "{DECLS}fn main() \{\n{stmts}}\n"
+}
+
+fn clean(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    assert_eq(sealed_value_errors_of(src).len(), 0)
+}
+
+fn one_sealed_value_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = sealed_value_errors_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+test "the expected type of a binding fixes Self of a Sized value" {
+    clean(with_main("    let h: fn(Str) -> Int = Sized.len\n    let e: fn(List[Int]) -> Bool = Sized.is_empty\n    let _ = h(\"a\")\n    let _ = e([])\n"))
+}
+
+test "the receiver of an unannotated map fixes Self of a Sized value" {
+    clean(with_main("    let ns = [\"ab\"].map(Sized.len)\n    let n: Int = ns.get(0).unwrap()\n    let _ = n\n"))
+}
+
+test "a later call fixes Self of a Sized value with no expected type" {
+    clean(with_main("    let g = Sized.len\n    let _ = g(\"a\")\n"))
+}
+
+test "a Sized value with nothing to fix Self is refused at the reference" {
+    let e = one_sealed_value_error(with_main("    let f = Sized.len\n"))
+    assert(e.starts_with("CannotInferType at 4:13: "), e)
+    assert(e.contains("Sized.len"), e)
+}
+
+test "a user type as Self of Sized is refused at the reference" {
+    let e = one_sealed_value_error(with_main("    let h: fn(SvBox) -> Int = Sized.len\n    let _ = h\n"))
+    assert(e.starts_with("TraitBoundNotSatisfied at 4:31: "), e)
+    assert(e.contains("SvBox"), e)
+    assert(e.contains("Sized"), e)
+}
+
+test "a user type as Self of Sized through a map is refused at the reference" {
+    let e = one_sealed_value_error(with_main("    let ns: List[Int] = [SvBox \{ n: 1 }].map(Sized.len)\n    let _ = ns\n"))
+    assert(e.starts_with("TraitBoundNotSatisfied at 4:46: "), e)
+}
+
+test "a Sized value in a generic body is judged by the bounds of its type parameter" {
+    clean("fn size[T: Sized](x: T) -> Int \{\n    let h: fn(T) -> Int = Sized.len\n    h(x)\n}\nfn main() \{\n    let _ = size(\"a\")\n}\n")
+    let e = one_sealed_value_error("fn size[T](x: T) -> Int \{\n    let h: fn(T) -> Int = Sized.len\n    h(x)\n}\nfn main() \{\n    let _ = size(\"a\")\n}\n")
+    assert(e.starts_with("TraitBoundNotSatisfied at 2:27: "), e)
+}
+
+// The one report for a value of a sealed trait other than `Sized`: an internal error at the
+// reference that names the method and says the program is valid.
+fn expect_not_built(src: Str, at: Str, shown: Str) ! FS, Env.Exit, Env.Read, IO {
+    let e = one_sealed_value_error(src)
+    assert(e.starts_with("CodegenStageNotBuilt at {at}: `{shown}` named as a value is not built in this compiler"), e)
+    assert(e.contains("the program is valid"), e)
+}
+
+test "a declared StrOps method named as a value stops the check as a compiler limit" {
+    expect_not_built(with_main("    let t: fn(Str) -> Str = StrOps.trim\n    let _ = t\n"), "4:29", "StrOps.trim")
+}
+
+test "a ListOps method that traits.bl does not declare stops the check as a compiler limit" {
+    expect_not_built(with_main("    let s: fn(List[Int]) -> List[Int] = ListOps.sort\n    let _ = s\n"), "4:41", "ListOps.sort")
+}
+
+test "a sealed value with nothing to fix Self gets no CannotInferType beside the limit" {
+    expect_not_built(with_main("    let f = StrOps.to_upper\n    let _ = f\n"), "4:13", "StrOps.to_upper")
+    expect_not_built(with_main("    let ps = [[1]].map(ListOps.pop)\n    let _ = ps\n"), "4:24", "ListOps.pop")
+}
+
+test "a sealed value at a type the trait does not cover gets no bound error beside the limit" {
+    expect_not_built(with_main("    let k: fn(Set[Int]) -> List[Int] = MapOps.keys\n    let _ = k\n"), "4:40", "MapOps.keys")
+    expect_not_built(with_main("    let c: fn(List[SvNoEq], SvNoEq) -> Bool = Contains.contains\n    let _ = c\n"), "4:47", "Contains.contains")
+    expect_not_built(with_main("    let j: fn(List[Int], Str) -> Str = Joinable.join\n    let _ = j\n"), "4:40", "Joinable.join")
+}
+
+test "a sealed method the type does not answer yet stops the check as a compiler limit" {
+    expect_not_built(with_main("    let g: fn(Map[Str, Int], Str, Int) -> Int = MapOps.get_or_default\n    let _ = g\n"), "4:49", "MapOps.get_or_default")
+}
+
+// In an impl body `Self` is the target type, so a value path or a pattern that `Self` heads
+// gets the same error that the type name gets (sections/03_types.md, `Self` as the head of a
+// value path or a pattern): `Self.Blue` on a `Color` with no `Blue` is E0547, as `Color.Blue`
+// is. Each row checks the `Self` text against the type-name text, and pins where the error
+// points in the `Self` text.
+
+// Each error as "name: message | help | notes", in report order.
+fn error_texts(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_self_path_the_target_refuses_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name}: {d.message} | {d.help} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// Each error as "name line:col-end", in report order.
+fn error_sites(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_self_path_the_target_refuses_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}")
+        }
+    }
+    out
+}
+
+
+// Each error of a package whose src/main.bl is `main_src` and whose src/shapes.bl is
+// `shapes_src`, as "name: message", in report order.
+fn package_errors(shapes_src: Str, main_src: Str) -> List[Str] ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    let mut out: List[Str] = []
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_self_path_target.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/shapes.bl", shapes_src).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+        }
+        let _ = sh("rm -rf {dir}")
+    }
+    out
+}
+
+fn self_path_decls() -> Str {
+    "type Color \{\n    Red\n    Rgb(Int)\n}\n\ntype Point \{\n    x: Int\n    y: Int\n}\n\ntrait Mk \{\n    fn make(n: Int) -> Self\n}\n\n"
+}
+
+// A generic struct and one impl over it, whose `again` has `body` after it binds `x: T`. The
+// body starts at line 12.
+fn generic_box_src(body: Str) -> Str {
+    "type Box[T] \{\n    v: T\n}\n\ntrait Again \{\n    fn again(self) -> Self\n}\n\nimpl[T] Again for Box[T] \{\n    fn again(self) -> Self \{\n        let x = self.v\n{body}\n    }\n}\n\nfn main() \{}\n"
+}
+
+// A generic enum and one impl over it, whose `again` has `body` in the arm that binds `x: T`.
+// The body starts at line 15.
+fn generic_enum_src(body: Str) -> Str {
+    "type Opt[T] \{\n    Just(T)\n    Nothing\n    Pair \{ a: T }\n}\n\ntrait Again \{\n    fn again(self) -> Self\n}\n\nimpl[T] Again for Opt[T] \{\n    fn again(self) -> Self \{\n        match self \{\n            Opt.Just(x) => \{\n{body}\n            }\n            _ => self\n        }\n    }\n}\n\nfn main() \{}\n"
+}
+
+// `decls` and one impl of Mk for `target`, whose `make` has `body`. The impl starts at line 15.
+fn impl_src(target: Str, body: Str) -> Str {
+    "{self_path_decls()}impl Mk for {target} \{\n    fn make(n: Int) -> Self \{\n{body}\n    }\n}\n\nfn main() \{}\n"
+}
+
+test "a Self.V the target enum lacks is the e0547 of the type name" {
+    let with_self = impl_src("Color", "        let _k = n\n        Self.Blue")
+    let with_name = impl_src("Color", "        let _k = n\n        Color.Blue")
+    assert_eq(error_texts(with_self), error_texts(with_name))
+    assert_eq(error_texts(with_self), ["NoSuchVariant: `Color` has no variant `Blue` | `Color` declares: Red, Rgb | "])
+    assert_eq(error_sites(with_self), ["NoSuchVariant 18:14-18"])
+}
+
+test "a Self.V(..) the target enum lacks is the error of the type name" {
+    let with_self = impl_src("Color", "        Self.Hsv(n)")
+    let with_name = impl_src("Color", "        Color.Hsv(n)")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+test "a Self struct build with a field the target lacks is the e0525 of the type name" {
+    let with_self = impl_src("Point", "        Self \{ x: n, y: n, z: n }")
+    let with_name = impl_src("Point", "        Point \{ x: n, y: n, z: n }")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("NoSuchField: `Point` has no field `z`"))
+    assert_eq(error_sites(with_self), ["NoSuchField 17:28-0"])
+}
+
+test "a Self struct build that leaves out a field is the error of the type name" {
+    let with_self = impl_src("Point", "        Self \{ x: n }")
+    let with_name = impl_src("Point", "        Point \{ x: n }")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+test "a call of Self on a struct target is the e0504 of the type name, at Self" {
+    let with_self = impl_src("Point", "        Self(n)")
+    let with_name = impl_src("Point", "        Point(n)")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("UndefinedFunction: "))
+    let sites = error_sites(with_self)
+    assert_eq(sites.len(), 1)
+    assert(sites.get(0).unwrap().starts_with("UndefinedFunction 17:9-"))
+}
+
+test "a Self.V pattern the target enum lacks is the error of the type name" {
+    let body = "        match Color.Red \{\n            Self.Blue => Color.Red\n            _ => Color.Rgb(n)\n        }"
+    let with_self = impl_src("Color", body)
+    let with_name = impl_src("Color", body.replace("Self.Blue", "Color.Blue"))
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+test "a Self struct pattern with a field the target lacks is the error of the type name" {
+    let body = "        let p = Point \{ x: n, y: n }\n        match p \{\n            Self \{ x, z } => Point \{ x: x, y: z }\n        }"
+    let with_self = impl_src("Point", body)
+    let with_name = impl_src("Point", body.replace("Self \{ x, z }", "Point \{ x, z }"))
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+test "a static call through Self of a fn the target lacks is the error of the type name" {
+    let with_self = impl_src("Color", "        Self.nope(n)")
+    let with_name = impl_src("Color", "        Color.nope(n)")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+test "Self and the type name in one impl body are both legal" {
+    let src = impl_src("Color", "        if n == 0 \{ Self.Red } else \{ Color.Rgb(n) }")
+    assert_eq(error_texts(src), [])
+}
+
+test "in a generic impl Self is the target at its own type parameters, so a field of T refuses an Int" {
+    let src = generic_box_src("        let _x = x\n        Self \{ v: 1 }")
+    let texts = error_texts(src)
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("TypeError: field `v` of `Box[T]`: declared type T but got Int"))
+    assert_eq(error_sites(src), ["TypeError 13:19-0"])
+}
+
+test "in a generic impl a Self struct build from a value of T passes" {
+    assert_eq(error_texts(generic_box_src("        Self \{ v: x }")), [])
+}
+
+test "a Self.V on a struct target is the no-variants error of the type name" {
+    let with_self = impl_src("Point", "        let _k = n\n        Self.Zed")
+    let with_name = impl_src("Point", "        let _k = n\n        Point.Zed")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("NoSuchVariant: `Point` is a struct; it has no variants"))
+}
+
+test "a Self.V(..) on a struct target is the no-variants error of the type name" {
+    let with_self = impl_src("Point", "        Self.Zed(n)")
+    let with_name = impl_src("Point", "        Point.Zed(n)")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert(texts.get(0).unwrap().starts_with("NoSuchVariant: `Point` is a struct; it has no variants"))
+}
+
+test "a Self.V on a builtin scalar target is the not-an-enum error of the type name" {
+    let with_self = impl_src("Int", "        let _k = n\n        Self.Zed")
+    let with_name = impl_src("Int", "        let _k = n\n        Int.Zed")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("NoSuchVariant: `Int` is not an enum; it has no variants"))
+}
+
+test "a Self.V pattern on a struct target is the no-variants error of the type name" {
+    let body = "        let p = Point \{ x: n, y: n }\n        match p \{\n            Self.Zed => p\n            _ => p\n        }"
+    let with_self = impl_src("Point", body)
+    let with_name = impl_src("Point", body.replace("Self.Zed", "Point.Zed"))
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("NoSuchVariant: `Point` is a struct; it has no variants"))
+}
+
+test "a method called through Self in an impl is the e0567 of the type name" {
+    let src = "{self_path_decls()}trait Code \{\n    fn code(self) -> Int\n    fn twice(self) -> Int\n}\n\nimpl Code for Color \{\n    fn code(self) -> Int \{ 1 }\n    fn twice(self) -> Int \{ Self.code(self) * 2 }\n}\n\nfn main() \{}\n"
+    let texts = error_texts(src)
+    assert_eq(texts, error_texts(src.replace("Self.code(self)", "Color.code(self)")))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("MethodThroughTypeName: `code` is a method of `Color`, not a function of the type"))
+}
+
+test "a Self target that another module also declares is shown as its own module writes it" {
+    let shapes = "pub type Point \{\n    x: Int\n    y: Int\n}\n\npub trait Mk \{\n    fn make(n: Int) -> Self\n}\n\nimpl Mk for Point \{\n    fn make(n: Int) -> Self \{\n        Self(n)\n    }\n}\n"
+    let main = "import shapes\n\ntype Point \{\n    z: Int\n}\n\nfn main() \{\n    let _p = Point \{ z: 1 }\n}\n"
+    let texts = package_errors(shapes, main)
+    assert_eq(texts, package_errors(shapes.replace("Self(n)", "Point(n)"), main))
+    assert_eq(texts, ["UndefinedFunction: undefined function `Point`"])
+    let variant = shapes.replace("Self(n)", "let _k = n\n        Self.Zed")
+    let vtexts = package_errors(variant, main)
+    assert_eq(vtexts, package_errors(variant.replace("Self.Zed", "Point.Zed"), main))
+    assert_eq(vtexts.len(), 1)
+}
+
+test "in a generic impl Self.V(..) is the target at its own type parameters, so a payload of T refuses an Int" {
+    let texts = error_texts(generic_enum_src("                let _y = x\n                Self.Just(1)"))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("TypeError: "))
+}
+
+test "in a generic impl a Self.V(..) build from a value of T passes" {
+    assert_eq(error_texts(generic_enum_src("                Self.Just(x)")), [])
+}
+
+test "in a generic impl Self.V is the target at its own type parameters, so it is no Opt of Int" {
+    let texts = error_texts(generic_enum_src("                let _y = x\n                let _c: Opt[Int] = Self.Nothing\n                self"))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("TypeError: "))
+}
+
+test "in a generic impl Self.V with fields is the target at its own type parameters, so a field of T refuses an Int" {
+    let texts = error_texts(generic_enum_src("                let _y = x\n                Self.Pair \{ a: 1 }"))
+    assert_eq(texts.len(), 1)
+    assert(texts.get(0).unwrap().starts_with("TypeError: "))
+}
+
+test "in a generic impl a Self.V with fields built from a value of T passes" {
+    assert_eq(error_texts(generic_enum_src("                Self.Pair \{ a: x }")), [])
+}
+
+test "in a generic impl the bare type name still builds a fresh instance" {
+    assert_eq(error_texts(generic_enum_src("                let _y = x\n                let _c: Opt[Int] = Opt.Just(1)\n                self")), [])
+}
+
+test "a Self.V(..) with a payload of the wrong type is the error of the type name" {
+    let with_self = impl_src("Color", "        let _k = n\n        Self.Rgb(\"x\")")
+    let with_name = impl_src("Color", "        let _k = n\n        Color.Rgb(\"x\")")
+    let texts = error_texts(with_self)
+    assert_eq(texts, error_texts(with_name))
+    assert_eq(texts.len(), 1)
+}
+
+// In a trait default body `Self` is the trait's type parameter, so `Self.f(..)` is answered from
+// the signature the trait, or a supertrait it names, declares for `f`, as `self.f(..)` is
+// (sections/03c_protocols.md). Its arguments and its result are checked against that signature,
+// and a name no trait in that set declares is UnlicensedSelfOperation (E0305).
+
+// Each error and internal error as "name line:col: message", in report order.
+fn joined_static_self_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_static_self_in_trait_body_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.line}:{d.col}: {d.message}")
+        }
+    }
+    out.join(" || ")
+}
+
+test "Self.f in a trait default body is answered from the trait's own signature" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn one() -> Self \{ Self.mk(1) }\n}\nfn main() \{}\n"
+    assert_eq(joined_static_self_errors(src), "")
+}
+
+test "Self.f in a trait default body is answered from a supertrait's signature" {
+    let src = "trait Base \{\n    fn mk(side: Int) -> Self\n}\ntrait Mk: Base \{\n    fn one() -> Self \{ Self.mk(1) }\n    fn two() -> Int \{\n        let _s: Self = Self.mk(2)\n        0\n    }\n}\nfn main() \{}\n"
+    assert_eq(joined_static_self_errors(src), "")
+}
+
+test "an argument of Self.f is checked against the trait's signature" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn one() -> Self \{ Self.mk(\"x\") }\n}\nfn main() \{}\n"
+    assert_eq(joined_static_self_errors(src), "TypeError 3:32: argument 1 of `Self.mk` expects Int, got Str")
+}
+
+test "the result of Self.f is the trait's Self" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn one() -> Int \{ Self.mk(1) }\n}\nfn main() \{}\n"
+    assert_eq(joined_static_self_errors(src), "TypeError 3:23: return value type Self does not match function `one` return type Int")
+}
+
+test "Self.f that no trait in the guarantee set declares is e0305" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn one() -> Self \{ Self.nope(1) }\n}\nfn main() \{}\n"
+    assert_eq(joined_static_self_errors(src), "UnlicensedSelfOperation 3:24: `Self.nope` is not licensed by `Mk`")
+}
+
+// A type parameter that only Never values reach is an open slot (sections/03_types.md §3.2):
+// inference never chooses Never for it. An annotation, the expected type or a later use fills
+// it, as for `[]`; with none of them it is E0301 CannotInferType at the place a repair goes
+// (§3.4): the `let` when the result carries the parameter, else the call.
+
+fn errors_on_line(line: Int) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" && d.line == line { out = out.concat("{d.code} {d.message} | help: {d.help}\n") }
+    }
+    out
+}
+
+fn all_coded_errors() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat("{d.line}: {d.code} {d.message} | help: {d.help}\n") }
+    }
+    out
+}
+
+fn assert_error_at(marker: Str, want: Str) ! IO.Print {
+    let line = line_of(never_reach_src(), marker)
+    let msgs = errors_on_line(line)
+    if !msgs.contains(want) {
+        io.println("FAIL: no error on line {line} ({marker}) contains '{want}'; errors were:\n{all_coded_errors()}")
+    }
+    assert(msgs.contains(want))
+}
+
+// No error from the first line holding `from` through the line holding `to`.
+fn assert_clean_between(from: Str, to: Str) ! IO.Print {
+    let a = line_of(never_reach_src(), from)
+    let b = line_of(never_reach_src(), to)
+    let mut msgs = ""
+    let mut l = a
+    while l <= b {
+        msgs = msgs.concat(errors_on_line(l))
+        l = l + 1
+    }
+    if msgs != "" { io.println("FAIL: lines {a}..{b} ({from}..{to}) must report nothing, got: {msgs}") }
+    assert_eq(msgs, "")
+}
+
+// One probe holds every shape. Typecheck's named-type map is not reset between compiles in
+// one binary, so a second probe would be measuring the first one's leftovers.
+fn never_reach_src() -> Str {
+    #"type Box[T] {
+    v: T
+}
+
+type Opt1[T] {
+    Has(T)
+    Empty
+}
+
+fn pick[T](_a: T, b: T) -> T { b }
+
+fn wrap[T](a: T) -> List[T] { [a] }
+
+fn count[T](_a: T) -> Int { 1 }
+
+// OK_BEGIN
+fn filled_by_annotation() -> Int {
+    let l: List[Int] = wrap(todo())
+    let b: Box[Int] = Box { v: panic("x") }
+    let _e: Opt1[Int] = Opt1.Has(panic("x"))
+    let x: Int = pick(todo(), todo())
+    l.len() + b.v + x
+}
+
+fn filled_by_return_type() -> List[Int] {
+    wrap(todo())
+}
+
+fn filled_by_later_use() -> Int {
+    let mut xs = wrap(todo())
+    xs.push(1)
+    xs.len()
+}
+
+fn filled_by_type_arguments() -> Int {
+    count[Int](todo())
+}
+
+fn never_with_no_type_parameter_stays_never() -> Int {
+    let x = todo()
+    x
+}
+// OK_END
+
+fn open_struct_field() {
+    let q = Box { v: panic("x") }  // E_STRUCT
+}
+
+fn open_variant_payload() {
+    let q = Opt1.Has(panic("x"))  // E_VARIANT
+}
+
+fn open_result_of_a_call() {
+    let x = pick(todo(), todo())  // E_CALL_RESULT
+}
+
+fn open_parameter_the_result_does_not_carry() -> Int {
+    count(todo())  // E_CALL_ARGS
+}
+
+fn main() {
+}
+"#
+}
+
+test "an annotation, the expected type, a later use or type arguments fill a parameter only Never values reach" {
+    let _p = typecheck_program("build/tc_never_open_slot_src.bl", never_reach_src())
+    assert_clean_between("OK_BEGIN", "OK_END")
+}
+
+test "a parameter only Never values reach, with nothing to fill it, is E0301 where the repair goes" {
+    let _p = typecheck_program("build/tc_never_open_slot_src.bl", never_reach_src())
+    assert_error_at("E_STRUCT", "E0301 cannot infer a type for `q`")
+    assert_error_at("E_VARIANT", "E0301 cannot infer a type for `q`")
+    assert_error_at("E_CALL_RESULT", "E0301 cannot infer a type for `x`")
+    assert_error_at("E_CALL_ARGS", "E0301 type parameter `T` of `count` is unbound at this call")
+}
+
+// A trait method named as a value with no call (`Sized.len`) is a read of the trait's
+// function (section 3.4). Where nothing fixes Self, or Self does not hold the trait, the program
+// is wrong (sections 3.4 and 3c.4), so `blink check` must not pass it: a clean check promises
+// the build. Each row asserts only that check reports, so it holds whether the report is the
+// program's own error or an internal error at a node the checker left with no type.
+
+test "Sized.len as a value with nothing to fix Self does not pass check" {
+    let mut s = "fn main() \{\n"
+    s = s.concat("    let f = Sized.len\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_trait_fn_value_open_self.bl", s)
+    assert(diag_count + diag_ice_count > 0)
+}
+
+test "Sized.len as a value where Self has no Sized does not pass check" {
+    let mut s = "type Bites \{ v: Int }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let bs = [Bites \{ v: 3 }]\n")
+    s = s.concat("    let ns: List[Int] = bs.map(Sized.len)\n")
+    s = s.concat("    io.println(\"\{ns.len()}\")\n")
+    s = s.concat("}\n")
+    typecheck_source("build/tc_trait_fn_value_no_impl.bl", s)
+    assert(diag_count + diag_ice_count > 0)
+}
+
+// A built-in type that has a std trait by the spec, but whose method the compiler cannot build
+// yet, is refused at check with a TypeError that says so: at a method call on the value and at
+// a bound that would call the method. A type without the trait is refused as an unmet trait,
+// which names the part that lacks it (sections/03_types.md *Clone Semantics*, *Built-in Trait
+// Implementations*).
+
+// Each error as "name: message | note | note | help: help".
+fn unbuilt_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_an_unbuilt_std_trait_method_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            out.push("{line} | help: {d.help}")
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+fn main_after_decls(decls: Str, stmts: Str) -> Str {
+    "{decls}fn main() \{\n{stmts}}\n"
+}
+
+fn one_unbuilt_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = unbuilt_errors_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+let BOUNDS = "fn ub_dup[T: Clone](x: T) -> T \{\n    x.clone()\n}\nfn ub_show[T: Debug](x: T) -> Str \{\n    x.debug()\n}\nfn ub_order[T: Ord](a: T, b: T) -> Ordering \{\n    a.cmp(b)\n}\n"
+
+let WRITTEN_CLONE = "type UbWritten \{\n    a: Int\n}\nimpl Clone for UbWritten \{\n    fn clone(self) -> UbWritten \{ UbWritten \{ a: self.a } }\n}\n"
+
+test "the debug text of a tuple is not built yet" {
+    let e = one_unbuilt_error(main_after_decls("", "    let _ = (1, 2).debug()\n"))
+    assert(e.starts_with("TypeError: "), e)
+    assert(e.contains("`debug` on `(Int, Int)` is not built yet: the compiler cannot write the debug text of a tuple"), e)
+}
+
+test "the debug text of a Result or a Set is not built yet" {
+    let ok = one_unbuilt_error(main_after_decls("", "    let r: Result[Int, Str] = Ok(1)\n    let _ = r.debug()\n"))
+    assert(ok.contains("`debug` on `Result[Int, Str]` is not built yet: the compiler cannot write the debug text of a Result"), ok)
+    let set = one_unbuilt_error(main_after_decls("", "    let s: Set[Int] = Set()\n    let _ = s.debug()\n"))
+    assert(set.contains("`debug` on `Set[Int]` is not built yet: the compiler cannot write the debug text of a Set"), set)
+}
+
+test "the debug text of a Bytes is built, on its own value and through a bound" {
+    assert_eq(unbuilt_errors_of(main_after_decls("", "    let b = Bytes.new()\n    let _ = b.debug()\n")).len(), 0)
+    assert_eq(unbuilt_errors_of(main_after_decls(BOUNDS, "    let _ = ub_show(Bytes.new())\n")).len(), 0)
+    assert_eq(unbuilt_errors_of(main_after_decls(BOUNDS, "    let _ = ub_show([Some(Bytes.new())])\n")).len(), 0)
+}
+
+test "the debug text of a list of tuples is not built yet" {
+    let e = one_unbuilt_error(main_after_decls("", "    let _ = [(1, 2)].debug()\n"))
+    assert(e.contains("`debug` on `List[(Int, Int)]` is not built yet: the compiler cannot write the debug text of a tuple"), e)
+}
+
+test "a Debug bound at a tuple is not built yet" {
+    let e = one_unbuilt_error(main_after_decls(BOUNDS, "    let _ = ub_show((1, 2))\n"))
+    assert(e.starts_with("TypeError: "), e)
+    assert(e.contains("the Debug bound on type parameter T is not built yet for `(Int, Int)`: the compiler cannot write the debug text of a tuple"), e)
+}
+
+test "a list of a type with no Debug does not implement Debug" {
+    let decls = "type UbNoDebug \{\n    a: Int\n}\n"
+    let direct = one_unbuilt_error(main_after_decls(decls, "    let _ = [UbNoDebug \{ a: 1 }].debug()\n"))
+    assert(direct.contains("`List[UbNoDebug]` does not implement `Debug`"), direct)
+    let bound = one_unbuilt_error(main_after_decls("{decls}{BOUNDS}", "    let _ = ub_show([UbNoDebug \{ a: 1 }])\n"))
+    assert(bound.contains("TraitBoundNotSatisfied"), bound)
+    assert(bound.contains("`List[UbNoDebug]` does not satisfy the Debug bound on type parameter T"), bound)
+}
+
+test "the clone of a Bytes is not built yet" {
+    let e = one_unbuilt_error(main_after_decls("", "    let b = Bytes.new()\n    let _ = b.clone()\n"))
+    assert(e.contains("`clone` on `Bytes` is not built yet: the compiler cannot copy a Bytes"), e)
+    let bound = one_unbuilt_error(main_after_decls(BOUNDS, "    let _ = ub_dup(Bytes.new())\n"))
+    assert(bound.contains("the Clone bound on type parameter T is not built yet for `Bytes`"), bound)
+}
+
+test "the clone of an option of a written Clone is not built yet" {
+    let e = one_unbuilt_error(main_after_decls(WRITTEN_CLONE, "    let _ = Some(UbWritten \{ a: 1 }).clone()\n"))
+    assert(e.contains("`clone` on `Option[UbWritten]` is not built yet: the compiler cannot call the written `clone` of `UbWritten` inside another value"), e)
+    let bound = one_unbuilt_error(main_after_decls("{WRITTEN_CLONE}{BOUNDS}", "    let _ = ub_dup((UbWritten \{ a: 1 }, 2))\n"))
+    assert(bound.contains("the Clone bound on type parameter T is not built yet for `(UbWritten, Int)`"), bound)
+}
+
+test "a written Clone is called on its own value and through a bound" {
+    assert_eq(unbuilt_errors_of(main_after_decls(WRITTEN_CLONE, "    let _ = UbWritten \{ a: 1 }.clone()\n")).len(), 0)
+    assert_eq(unbuilt_errors_of(main_after_decls("{WRITTEN_CLONE}{BOUNDS}", "    let _ = ub_dup(UbWritten \{ a: 1 })\n")).len(), 0)
+}
+
+test "a tuple whose elements all have Hash has a hash method" {
+    assert_eq(unbuilt_errors_of(main_after_decls("", "    let _ = (1, \"a\").hash()\n")).len(), 0)
+    assert_eq(unbuilt_errors_of(main_after_decls("", "    let _ = Hash.hash((1, (2, 'c')))\n")).len(), 0)
+    let bound = "fn ub_hash[T: Hash](x: T) -> U64 \{\n    x.hash()\n}\n"
+    assert_eq(unbuilt_errors_of(main_after_decls(bound, "    let _ = ub_hash((1, 2))\n")).len(), 0)
+}
+
+test "a tuple with an element that has no Hash has no hash method" {
+    let f = one_unbuilt_error(main_after_decls("", "    let _ = (1, 2.0).hash()\n"))
+    assert(f.starts_with("UnresolvedMethod: no method `hash` on `(Int, Float)`"), f)
+    let q = one_unbuilt_error(main_after_decls("", "    let _ = Hash.hash((1, [2]))\n"))
+    assert(q.starts_with("TypeError: `(Int, List[Int])` does not implement `Hash`"), q)
+    let bound = "fn ub_hash[T: Hash](x: T) -> U64 \{\n    x.hash()\n}\n"
+    let b = one_unbuilt_error(main_after_decls(bound, "    let _ = ub_hash((1, Some(2)))\n"))
+    assert(b.contains("`(Int, Option[Int])` does not satisfy the Hash bound on type parameter T"), b)
+}
+
+test "a tuple of a type parameter has Hash only through a Hash bound on that parameter" {
+    let dotted = one_unbuilt_error("fn tp_dot[T](x: T) -> U64 \{\n    (x, 1).hash()\n}\n{main_after_decls("", "    let _ = tp_dot(1.5)\n")}")
+    assert(dotted.starts_with("UnresolvedMethod: no method `hash` on `(T, Int)`"), dotted)
+    let qualified = one_unbuilt_error("fn tp_q[T](x: T) -> U64 \{\n    Hash.hash((1, x))\n}\n{main_after_decls("", "    let _ = tp_q([2])\n")}")
+    assert(qualified.starts_with("TypeError: `(Int, T)` does not implement `Hash`"), qualified)
+    let bound = "fn tp_want[T: Hash](x: T) -> U64 \{\n    x.hash()\n}\nfn tp_pass[U: Eq](y: U) -> U64 \{\n    tp_want((y, 1))\n}\n"
+    let b = one_unbuilt_error(main_after_decls(bound, "    let _ = tp_pass(1.5)\n"))
+    assert(b.contains("`(U, Int)` does not satisfy the Hash bound on type parameter T"), b)
+    let held = "fn tp_ok[T: Hash](x: T) -> Bool \{\n    (x, 1).hash() == Hash.hash((1, x))\n}\nfn tp_fwd[U: Hash](y: U) -> Bool \{\n    tp_ok((y, 2))\n}\n"
+    assert_eq(unbuilt_errors_of(main_after_decls(held, "    let _ = tp_fwd(\"a\")\n")).len(), 0)
+}
+
+test "a tuple of a type parameter used as a Map key needs the Hash bound, and the call is judged by it" {
+    let keyed = "fn tp_keyed[T: Hash](k: T) -> Int \{\n    let mut m: Map[(T, Int), Int] = Map.new()\n    m.insert((k, 1), 2)\n    m.len()\n}\n"
+    assert_eq(unbuilt_errors_of(main_after_decls(keyed, "    let _ = tp_keyed(\"a\")\n")).len(), 0)
+    let refused = one_unbuilt_error(main_after_decls(keyed, "    let _ = tp_keyed(1.5)\n"))
+    assert(refused.contains("Float"), refused)
+    let unbounded = one_unbuilt_error(main_after_decls(keyed.replace("tp_keyed[T: Hash]", "tp_keyed[T]"), "    let _ = tp_keyed(\"a\")\n"))
+    assert(unbounded.contains("MapKeyNotHashable"), unbounded)
+}
+
+test "a type with no Hash impl has no hash method" {
+    let f = one_unbuilt_error(main_after_decls("", "    let _ = 1.5.hash()\n"))
+    assert(f.starts_with("UnresolvedMethod: no method `hash` on `Float`"), f)
+    assert(f.contains("`Float` does not implement `Hash`"), f)
+    let l = one_unbuilt_error(main_after_decls("", "    let _ = [1].hash()\n"))
+    assert(l.starts_with("UnresolvedMethod: no method `hash` on `List[Int]`"), l)
+    assert(l.contains("`List[Int]` does not implement `Hash`"), l)
+    let q = one_unbuilt_error(main_after_decls("", "    let _ = Hash.hash(1.5)\n"))
+    assert(q.starts_with("TypeError: `Float` does not implement `Hash`"), q)
+}
+
+test "the order of a tuple is not built yet" {
+    let e = one_unbuilt_error(main_after_decls("", "    let _ = (1, 2).cmp((1, 3))\n"))
+    assert(e.contains("`cmp` on `(Int, Int)` is not built yet: the compiler cannot order a tuple"), e)
+    let bound = one_unbuilt_error(main_after_decls(BOUNDS, "    let _ = ub_order((1, 2), (1, 3))\n"))
+    assert(bound.contains("the Ord bound on type parameter T is not built yet for `(Int, Int)`: the compiler cannot order a tuple"), bound)
+}
+
+test "a std trait method on a built-in value takes the trait's argument count" {
+    let e = one_unbuilt_error(main_after_decls("", "    let _ = 7.clone(1)\n"))
+    assert(e.contains("clone"), e)
+    let eq = one_unbuilt_error(main_after_decls("", "    let _ = [1].eq()\n"))
+    assert(eq.contains("eq"), eq)
+}
+
+test "eq takes a value of the receiver's own type" {
+    let e = one_unbuilt_error(main_after_decls("", "    let _ = [1].eq([\"a\"])\n"))
+    assert(e.contains("eq"), e)
+}
+
+test "the clone of a carrier or a tuple of a type parameter is not built yet in a generic body" {
+    let opt = one_unbuilt_error("fn ub_wrap[T: Clone](x: T) -> Option[T] \{\n    Some(x).clone()\n}\nfn main() \{\n    let _ = ub_wrap(1)\n}\n")
+    assert(opt.contains("`clone` on `Option[T]` is not built yet: the compiler cannot copy a type parameter inside another value"), opt)
+    let pair = one_unbuilt_error("fn ub_pair[T: Clone](x: T) -> (T, Int) \{\n    (x, 1).clone()\n}\nfn main() \{\n    let _ = ub_pair(1)\n}\n")
+    assert(pair.contains("`clone` on `(T, Int)` is not built yet: the compiler cannot copy a type parameter inside another value"), pair)
+    let qual = one_unbuilt_error("fn ub_qual[T: Clone](x: T) -> Option[T] \{\n    Clone.clone(Some(x))\n}\nfn main() \{\n    let _ = ub_qual(1)\n}\n")
+    assert(qual.contains("`clone` on `Option[T]` is not built yet"), qual)
+    let forwarded = one_unbuilt_error("fn ub_dup[U: Clone](u: U) -> U \{\n    u.clone()\n}\nfn ub_fwd[T: Clone](x: T) -> Option[T] \{\n    ub_dup(Some(x))\n}\nfn main() \{\n    let _ = ub_fwd(1)\n}\n")
+    assert(forwarded.contains("not built yet"), forwarded)
+}
+
+test "the debug text of a carrier of a type parameter is built in a generic body" {
+    assert_eq(unbuilt_errors_of("fn ub_some[T: Debug](x: T) -> Str \{\n    Some(x).debug()\n}\nfn main() \{\n    let _ = ub_some(1)\n}\n").len(), 0)
+}
+
+let IMPL_BOUND = "trait UbShow \{\n    fn show(self) -> Str\n}\ntype UbWrap[T] \{\n    v: T\n}\nimpl[T: Debug] UbShow for UbWrap[T] \{\n    fn show(self) -> Str \{ self.v.debug() }\n}\nfn ub_via[T: UbShow](x: T) -> Str \{\n    x.show()\n}\n"
+
+test "an impl bound at a type whose method is not built is refused" {
+    let direct = one_unbuilt_error(main_after_decls(IMPL_BOUND, "    let _ = UbWrap \{ v: (1, 2) }.show()\n"))
+    assert(direct.contains("(Int, Int)"), direct)
+    assert(direct.contains("not built yet"), direct)
+    let bound = one_unbuilt_error(main_after_decls(IMPL_BOUND, "    let _ = ub_via(UbWrap \{ v: (1, 2) })\n"))
+    assert(bound.contains("(Int, Int)"), bound)
+    assert(bound.contains("not built yet"), bound)
+    assert_eq(unbuilt_errors_of(main_after_decls(IMPL_BOUND, "    let _ = UbWrap \{ v: 1 }.show()\n    let _ = ub_via(UbWrap \{ v: 1 })\n")).len(), 0)
+}
+
+test "a function or a unit value does not implement Debug" {
+    let decls = "fn ub_inc(x: Int) -> Int \{\n    x + 1\n}\n"
+    let f = one_unbuilt_error(main_after_decls(decls, "    let _ = [ub_inc].debug()\n"))
+    assert(f.contains("does not implement `Debug`"), f)
+    let unit = one_unbuilt_error(main_after_decls("", "    let _ = [()].debug()\n"))
+    assert(unit.contains("does not implement `Debug`"), unit)
+    let bound = one_unbuilt_error(main_after_decls("{decls}{BOUNDS}", "    let _ = ub_show(Some(ub_inc))\n"))
+    assert(bound.contains("TraitBoundNotSatisfied"), bound)
+}
+
+test "a std trait method on a value of no known type cannot infer it" {
+    let empty = one_unbuilt_error(main_after_decls("", "    let _ = [].debug()\n"))
+    assert(empty.starts_with("CannotInferType: "), empty)
+    let map = one_unbuilt_error(main_after_decls("", "    let _ = Debug.debug(Map())\n"))
+    assert(map.starts_with("CannotInferType: "), map)
+    let eq = one_unbuilt_error(main_after_decls("", "    let _ = [].eq([])\n"))
+    assert(eq.starts_with("CannotInferType: "), eq)
+}
+
+test "a std trait method on a built-in value checks its argument labels" {
+    let wrong = one_unbuilt_error(main_after_decls("", "    let _ = Eq.eq(1, wrong: 2)\n"))
+    assert(wrong.starts_with("InvalidKeywordArg: "), wrong)
+    let method = one_unbuilt_error(main_after_decls("", "    let _ = [1].eq(zzz: [1])\n"))
+    assert(method.starts_with("InvalidKeywordArg: "), method)
+    let recv = one_unbuilt_error(main_after_decls("", "    let _ = Eq.eq(x: 1, other: 1)\n"))
+    assert(recv.starts_with("InvalidKeywordArg: "), recv)
+}
+
+// An annotated let whose declared type names a type parameter -- `let mut r: Map[K, V] =
+// Map()` inside `fn f[K, V]()` -- left the constructor's own element slots unbound
+// metavariables. The declared type sat right there and the annotation is the only thing
+// that says what the container holds, so nothing else could ever fill them: the
+// metavariables reach codegen unbound, and a container constructor chooses its key
+// operations from the key type.
+//
+// The rows read the decline layout reports, because that is the reading codegen makes: an
+// UNBOUND METAVARIABLE is the defect, while a FREE TYPE VARIABLE is the correct answer
+// inside a generic body and becomes concrete through monomorphisation.
+//
+// A container's own layout is one pointer whatever it holds, so the defect never shows on
+// the constructor node's own type -- it shows one slot down, which is where the constructor
+// reads the key operations from. The walk therefore descends every slot of every typed
+// node rather than reading the node's own answer alone.
+
+// The worst decline anywhere in `tid` or under it, or "" when every slot has a layout.
+fn decline_under(tid: Int, depth: Int) -> Str {
+    if tid < 0 || depth > 8 { return "" }
+    if layout_of(tid, Position.Local).decline_reason == "unbound metavariable" {
+        return tc_type_str(tid)
+    }
+    let n = tc_tid_child_count(tid)
+    let mut i = 0
+    while i < n {
+        let under = decline_under(tc_tid_child(tid, i), depth + 1)
+        if under != "" { return under }
+        i = i + 1
+    }
+    ""
+}
+
+fn probe_let_pin(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_generic_let_pin_{name}.bl"
+        fs.write(path, src).unwrap()
+        // The node pool is a whole-process table, so one probe's nodes stay behind for the next one.
+        // The rows below each answer about their own source, which is the nodes this call adds.
+        let first = node_count()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut worst = ""
+        let mut idx = first
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                let under = decline_under(tid, 0)
+                if under != "" {
+                    if worst == "" { worst = "{tc_type_str(tid)} (slot {under})" }
+                }
+            }
+            idx = idx + 1
+        }
+        worst
+    }
+}
+
+fn assert_let_pinned(label: Str, name: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let worst = probe_let_pin(name, src)
+    if worst != "" {
+        io.println("FAIL: {label}: a node still has no layout, rendered '{worst}'")
+    }
+    assert_eq(worst, "")
+}
+
+test "an annotated let pins a type-parameter Map key inside a generic body" {
+    assert_let_pinned("Map[K, V]", "mapkv", #"
+fn fresh[K, V]() -> Map[K, V] {
+    let mut r: Map[K, V] = Map()
+    r
+}
+fn main() { let m: Map[Str, Int] = fresh() assert(m.len() == 0) }
+"#)
+}
+
+test "an annotated let pins a type-parameter Map value inside a generic body" {
+    assert_let_pinned("Map[Int, V]", "mapval", #"
+fn fresh[V]() -> Map[Int, V] {
+    let mut r: Map[Int, V] = Map()
+    r
+}
+fn main() { let m: Map[Int, Str] = fresh() assert(m.len() == 0) }
+"#)
+}
+
+test "an annotated let pins a type-parameter Set element inside a generic body" {
+    assert_let_pinned("Set[T]", "setelem", #"
+fn grow[T](x: T) -> Set[T] {
+    let mut s: Set[T] = Set()
+    s.insert(x)
+    s
+}
+fn main() { assert(grow(3).len() == 1) }
+"#)
+}
+
+// The type parameter reached through a container the annotation also names, so the pin has
+// to descend the declared type rather than match its head alone.
+test "an annotated let pins a type parameter nested under the declared element" {
+    assert_let_pinned("Map[Str, List[T]]", "nested", #"
+fn fresh[T]() -> Map[Str, List[T]] {
+    let mut r: Map[Str, List[T]] = Map()
+    r
+}
+fn main() { let m: Map[Str, List[Int]] = fresh() assert(m.len() == 0) }
+"#)
+}
+
+// A carrier annotation names one slot and the value fills the other. Inside a generic body
+// the named slot is a type parameter, which is the same shape as the containers above.
+test "an annotated let pins a type-parameter Option payload inside a generic body" {
+    assert_let_pinned("Option[T]", "optpayload", #"
+fn nothing[T]() -> Option[T] {
+    let o: Option[T] = None
+    o
+}
+fn main() { let x: Option[Int] = nothing() assert(x.is_none()) }
+"#)
+}
+
+// The shape that always worked, kept as the control: a fully concrete annotation pins the
+// same constructor, so a row above failing while this one passes says the defect is the
+// type parameter in the declared type and nothing else.
+test "a concrete annotated let still pins its container element" {
+    assert_let_pinned("Map[Str, Int]", "concrete", #"
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    m.insert("a", 1)
+    assert(m.len() == 1)
+}
+"#)
+}
+
+// The excluded case, pinned so the widened pin cannot quietly reach it. A concrete element
+// that derives no Hash has no key-operations table and never will, and that is a typecheck
+// diagnostic naming the rule. Turning it into a pin would move the report to the C
+// compiler, which is the failure mode the exclusion exists to prevent.
+test "a let of a set whose concrete element derives no Hash still reports the rule" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_generic_let_pin_nohash.bl"
+        fs.write(path, #"
+type QB { id: Int }
+fn main() {
+    let s: Set[QB] = Set()
+    assert(s.len() == 0)
+}
+"#).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut named = 0
+        for d in diag_entries {
+            if d.name == "MapKeyNotHashable" { named = named + 1 }
+        }
+        if named == 0 {
+            io.println("FAIL: a Set element deriving no Hash was accepted with no rule named")
+        }
+        assert(named > 0)
+    }
+}
+
+// Inside `fn f[S: Shape](s: S)`, a call through the bound such as `s.first()` that the trait
+// declares as `-> Self.Item` gives a value of the associated type `S.Item`. A generic body is
+// typed once, at its definition (§6.7.5), and Blink has no syntax to bound an associated
+// type, so `S.Item` has no methods, no fields and no operators (§6.3.3). Each use is refused
+// in the generic body, whether or not a caller reaches it, and whatever impl a caller picks.
+// The value can still be bound, passed to a generic function, and given back to a method of
+// the trait that takes `Self.Item`.
+
+fn probe_assoc(stem: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "/tmp/zz_assocproj_{stem}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" {
+                out = out.concat("{d.code} {d.name}: {d.message}\n")
+            }
+        }
+        out
+    }
+}
+
+fn assert_has(stem: Str, errs: Str, want: Str) ! IO.Print {
+    if !errs.contains(want) { io.println("FAIL: {stem}: want '{want}', got:\n{errs}") }
+    assert(errs.contains(want))
+}
+
+fn assert_accepted(stem: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let errs = probe_assoc(stem, src)
+    if errs != "" { io.println("FAIL: {stem}: unexpected diagnostics:\n{errs}") }
+    assert(errs == "")
+}
+
+fn assoc_decls() -> Str {
+    #"type Pt { x: Int }
+
+trait Shape {
+    type Item
+    fn first(self) -> Self.Item
+    fn show(self, it: Self.Item) -> Str
+    fn area(self) -> Int
+}
+
+type Sq { s: Int }
+
+impl Shape for Sq {
+    type Item = Int
+    fn first(self) -> Int { self.s }
+    fn show(self, it: Int) -> Str { "sq{it}" }
+    fn area(self) -> Int { self.s * self.s }
+}
+
+type Dot { s: Int }
+
+impl Shape for Dot {
+    type Item = Pt
+    fn first(self) -> Pt { Pt { x: self.s } }
+    fn show(self, it: Pt) -> Str { "dot{it.x}" }
+    fn area(self) -> Int { 0 }
+}
+
+fn keep[T](x: T) -> T { x }
+
+"#
+}
+
+fn with_body(ret: Str, body: Str, call: Bool) -> Str {
+    let main_body = if call { "    let _r = f(Sq \{ s: 2 })\n    let _d = f(Dot \{ s: 3 })\n" } else { "    io.println(\"x\")\n" }
+    "{assoc_decls()}fn f[S: Shape](s: S) -> {ret} \{\n    let it = s.first()\n    {body}\n}\n\nfn main() \{\n{main_body}}\n"
+}
+
+test "a method on an associated type of a type parameter is E0505" {
+    let errs = probe_assoc("method", with_body("Int", "it.area()", true))
+    assert_has("method", errs, "E0505 UnresolvedMethod: `S.Item` is an associated type of type parameter `S`, and nothing bounds it, so it has no method `area`")
+}
+
+test "a method on an associated type is E0505 in a generic function that no code calls" {
+    let errs = probe_assoc("method_uncalled", with_body("Int", "it.area()", false))
+    assert_has("method_uncalled", errs, "E0505 UnresolvedMethod: `S.Item` is an associated type of type parameter `S`, and nothing bounds it, so it has no method `area`")
+}
+
+test "a field read on an associated type of a type parameter is refused" {
+    let errs = probe_assoc("field", with_body("Int", "it.x", true))
+    assert_has("field", errs, "NoSuchField: `S.Item` is an associated type of type parameter `S`, and nothing bounds it, so it has no field `x`")
+}
+
+test "an operator on an associated type of a type parameter is refused" {
+    let errs = probe_assoc("op", with_body("Int", "it + 1", true))
+    assert_has("op", errs, "`S.Item` is an associated type of type parameter `S`, and nothing bounds it, so arithmetic `+` is not defined on it")
+}
+
+test "an interpolation of an associated type of a type parameter is refused" {
+    let errs = probe_assoc("interp", with_body("Str", "\"\{it}\"", true))
+    assert_has("interp", errs, "MissingDisplayImpl: type `S.Item` does not implement `Display`")
+}
+
+test "a comparison of an associated type of a type parameter is refused" {
+    let errs = probe_assoc("eq", with_body("Bool", "it == it", true))
+    assert_has("eq", errs, "`S.Item` is an associated type of type parameter `S`, and nothing bounds it, so comparison `==` is not defined on it")
+}
+
+test "an associated type value can be bound, passed to a generic function and given back to the trait" {
+    assert_accepted("pass", with_body("Str", "s.show(keep(it))", true))
+}
+
+test "the bounds of a type parameter do not reach its associated type" {
+    let src = "{assoc_decls()}fn f[S: Shape + Display](s: S) -> Str \{\n    \"\{s.first()}\"\n}\n\nfn main() \{\n    io.println(\"x\")\n}\n"
+    let errs = probe_assoc("held_display", src)
+    assert_has("held_display", errs, "MissingDisplayImpl: type `S.Item` does not implement `Display`")
+}
+
+test "an associated type does not meet the bound of a generic callee" {
+    let src = "{assoc_decls()}fn g[T: Shape](x: T) -> Int \{ x.area() }\n\nfn f[S: Shape](s: S) -> Int \{\n    g(s.first())\n}\n\nfn main() \{\n    io.println(\"x\")\n}\n"
+    let errs = probe_assoc("held_bound", src)
+    assert_has("held_bound", errs, "TraitBoundNotSatisfied: `S.Item` does not satisfy the Shape bound on type parameter T of g")
+}
+
+test "two type parameters keep their associated types apart" {
+    let src = "{assoc_decls()}fn f[A: Shape, B: Shape](a: A, b: B) -> Str \{\n    a.show(b.first())\n}\n\nfn main() \{\n    io.println(f(Sq \{ s: 1 }, Sq \{ s: 2 }))\n}\n"
+    let errs = probe_assoc("apart", src)
+    assert_has("apart", errs, "B.Item")
+}
+
+test "a concrete receiver reads the impl's associated type" {
+    assert_accepted("concrete", "{assoc_decls()}fn main() \{\n    let n: Int = Sq \{ s: 2 }.first()\n    let p = Dot \{ s: 4 }.first()\n    io.println(\"\{n + p.x}\")\n}\n")
+}
+
+// A builtin use that needs a bound gives an associated type the verdict of an unbounded `T`.
+test "assert_eq on an associated type needs Eq" {
+    let errs = probe_assoc("assert_eq", with_body("Int", "assert_eq(it, it)\n    1", true))
+    assert_has("assert_eq", errs, "TraitBoundNotSatisfied: `S.Item` does not implement `Eq`")
+}
+
+test "contains on a list of an associated type is refused" {
+    let errs = probe_assoc("contains", with_body("Bool", "[it].contains(it)", true))
+    assert_has("contains", errs, "UnresolvedMethod: unresolved method `.contains` on type List[S.Item]")
+}
+
+test "index_of on a list of an associated type is refused" {
+    let errs = probe_assoc("index_of", with_body("Int", "[it].index_of(it) ?? 0", true))
+    assert_has("index_of", errs, "UnresolvedMethod: unresolved method `.index_of` on type List[S.Item]")
+}
+
+test "a comparison of Options of an associated type needs Eq" {
+    let errs = probe_assoc("opt_eq", with_body("Bool", "Some(it) == Some(it)", true))
+    assert_has("opt_eq", errs, "`Option[S.Item]` does not implement `Eq`")
+}
+
+test "sort on a list of an associated type needs Ord" {
+    let errs = probe_assoc("sort", with_body("Int", "let mut l = [it, it]\n    l.sort()\n    1", true))
+    assert_has("sort", errs, "TraitBoundNotSatisfied: `S.Item` does not implement `Ord`")
+}
+
+test "debug on a list of an associated type needs Debug" {
+    let errs = probe_assoc("debug", with_body("Str", "[it].debug()", true))
+    assert_has("debug", errs, "`List[S.Item]` does not implement `Debug`")
+}
+
+test "a trait-qualified call on an associated type is refused" {
+    let errs = probe_assoc("qualified", with_body("Int", "Shape.area(it)", true))
+    assert_has("qualified", errs, "`S.Item` is an associated type of type parameter `S`, and nothing bounds it, so it does not implement `Shape`")
+}
+
+// Only a call result has the type `S.Item`; Blink has no syntax that names it.
+test "a written S.Item is an unknown type" {
+    let ret = probe_assoc("written_ret", "{assoc_decls()}fn f[S: Shape](s: S) -> S.Item \{ s.first() }\n\nfn main() \{\n    io.println(\"x\")\n}\n")
+    assert_has("written_ret", ret, "UnknownType: unknown type `S.Item`")
+    let ann = probe_assoc("written_let", with_body("Int", "let x: S.Item = s.first()\n    1", true))
+    assert_has("written_let", ann, "UnknownType: unknown type `S.Item`")
+}
+
+fn deeper() -> Str {
+    "trait Deeper: Shape \{\n    fn deep(self) -> Int\n}\n\nimpl Deeper for Sq \{\n    fn deep(self) -> Int \{ 9 }\n}\n\n"
+}
+
+test "an associated type a supertrait declares has no bound" {
+    let src = "{assoc_decls()}{deeper()}fn f[S: Deeper](s: S) -> Int \{\n    let it = s.first()\n    it.area()\n}\n\nfn main() \{\n    io.println(\"x\")\n}\n"
+    let errs = probe_assoc("super_method", src)
+    assert_has("super_method", errs, "`S.Item` is an associated type of type parameter `S`, and nothing bounds it, so it has no method `area`")
+}
+
+test "an associated type a supertrait declares can be passed back to the trait" {
+    assert_accepted("super_pass", "{assoc_decls()}{deeper()}fn f[S: Deeper](s: S) -> Str \{ s.show(keep(s.first())) }\n\nfn main() \{\n    io.println(f(Sq \{ s: 3 }))\n}\n")
+}
+
+test "two bounds that declare one associated type name name the trait" {
+    let other = "trait Other \{\n    type Item\n    fn get(self) -> Self.Item\n}\n\nimpl Other for Sq \{\n    type Item = Str\n    fn get(self) -> Str \{ \"o\" }\n}\n\n"
+    let src = "{assoc_decls()}{other}fn f[S: Shape + Other](s: S) -> Str \{ s.show(s.get()) }\n\nfn main() \{\n    io.println(f(Sq \{ s: 1 }))\n}\n"
+    let errs = probe_assoc("namesake", src)
+    assert_has("namesake", errs, "expects S.Item (of Shape), got S.Item (of Other)")
+}
+
+test "a with-as binder over a BlockHandler type parameter has the Context type" {
+    let src = "type Tx \{ tag: Str }\n\ntype Conn \{ id: Int }\n\nimpl BlockHandler for Conn \{\n    type Context = Tx\n    fn enter(self) -> Tx \{ Tx \{ tag: \"t\" } }\n    fn exit(self, _ok: Bool) \{}\n}\n\nfn f[H: BlockHandler](h: H) ! _ \{\n    with h as c \{\n        let _k = c.tag\n    }\n}\n\nfn main() \{\n    f(Conn \{ id: 1 })\n}\n"
+    let errs = probe_assoc("with_as_field", src)
+    assert_has("with_as_field", errs, "`H.Context` is an associated type of type parameter `H`, and nothing bounds it, so it has no field `tag`")
+}
+
+fn other_put() -> Str {
+    "trait Other \{\n    type Item\n    fn get(self) -> Self.Item\n    fn put(self, it: Self.Item) -> Str\n}\n\nimpl Other for Sq \{\n    type Item = Str\n    fn get(self) -> Str \{ \"o\" }\n    fn put(self, it: Str) -> Str \{ it }\n}\n\n"
+}
+
+test "two bounds that declare one associated type name each go back to their own trait" {
+    assert_accepted("namesake_ok", "{assoc_decls()}{other_put()}fn f[S: Shape + Other](s: S) -> Str \{ \"\{s.show(s.first())}\{s.put(s.get())}\" }\n\nfn main() \{\n    io.println(f(Sq \{ s: 1 }))\n}\n")
+}
+
+test "two bounds that declare one associated type name each refuse a use on their own" {
+    let src = "{assoc_decls()}{other_put()}fn f[S: Shape + Other](s: S) -> Int \{\n    let a = s.first()\n    let b = s.get()\n    a.area() + b.len()\n}\n\nfn main() \{\n    io.println(\"x\")\n}\n"
+    let errs = probe_assoc("namesake_each", src)
+    assert_has("namesake_each", errs, "`S.Item (of Shape)` is an associated type of type parameter `S`, and nothing bounds it, so it has no method `area`")
+    assert_has("namesake_each", errs, "`S.Item (of Other)` is an associated type of type parameter `S`, and nothing bounds it, so it has no method `len`")
+}
+
+test "two bounds that declare one associated type name do not cross over" {
+    let src = "{assoc_decls()}{other_put()}fn f[S: Shape + Other](s: S) -> Str \{ s.put(s.first()) }\n\nfn main() \{\n    io.println(f(Sq \{ s: 1 }))\n}\n"
+    let errs = probe_assoc("namesake_cross", src)
+    assert_has("namesake_cross", errs, "expects S.Item (of Other), got S.Item (of Shape)")
+}
+
+// A derived method on a generic type is declared over the type's own parameters, so the
+// type a call answers with is the declaration read at the receiver's instance. A clone of a
+// `Box[Int]` is a `Box[Int]`, and not the bare declaration that has no C shape.
+
+// The type of the last call to `method` in the node table, which is the most recent probe's.
+fn call_tid_str(method: Str) -> Str {
+    let mut found = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { found = i }
+        i = i + 1
+    }
+    if found < 0 { return "<no call>" }
+    let t = tc_lookup_node_tid(found)
+    if t < 0 { return "<unset>" }
+    tc_type_str(t)
+}
+
+fn assert_call_type(src: Str, method: Str, want: Str) ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/tc_derived_generic_{method}.bl", src)
+    let got = call_tid_str(method)
+    if got != want { io.println("FAIL: .{method}() is {got}, want {want}") }
+    assert(got == want)
+}
+
+test "a derived clone of a generic instance is that instance" {
+    assert_call_type(#"@derive(Clone)
+type Box[T] { v: T }
+fn main() {
+    let b: Box[Int] = Box { v: 5 }
+    let _c = b.clone()
+}
+"#, "clone", "Box[Int]")
+}
+
+test "a derived clone of a generic enum instance is that instance" {
+    assert_call_type(#"@derive(Clone)
+type Opt[T] { Has(v: T), Empty }
+fn main() {
+    let o: Opt[Str] = Opt.Has(v: "a")
+    let _c = o.clone()
+}
+"#, "clone", "Opt[Str]")
+}
+
+test "a derived clone of a monomorphic type is still that type" {
+    assert_call_type(#"@derive(Clone)
+type Rec { v: Int }
+fn main() {
+    let r = Rec { v: 5 }
+    let _c = r.clone()
+}
+"#, "clone", "Rec")
+}
+
+// An annotation that names a generic struct or enum with a type parameter, such as
+// `let b: Box[T] = ...` inside `fn mk[T]`, typed the let as the bare `Box`. A bare head
+// has no slot for monomorphisation to fill, so layout declines it and codegen stops. The
+// same literal with no annotation already keeps its `[T]`, and so must the annotation.
+//
+// The rows read every let's type and each slot under it, because the bare head also hides
+// one level down, as the element of `List[Box[T]]` or the value of `Map[Str, Box[T]]`.
+
+fn bare_under(tid: Int, depth: Int) -> Str {
+    if tid < 0 || depth > 8 { return "" }
+    if layout_of(tid, Position.Local).decline_reason.contains("un-monomorphised generic") {
+        return tc_type_str(tid)
+    }
+    let n = tc_tid_child_count(tid)
+    let mut i = 0
+    while i < n {
+        let under = bare_under(tc_tid_child(tid, i), depth + 1)
+        if under != "" { return under }
+        i = i + 1
+    }
+    ""
+}
+
+fn probe_generic_ann(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_generic_ann_{name}.bl"
+        fs.write(path, src).unwrap()
+        // The node pool is a whole-process table, so each probe reads only the nodes it adds.
+        let first = node_count()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut idx = first
+        let n = node_count()
+        while idx < n {
+            if node_kind(idx) == NodeKind.LetBinding {
+                let tid = tc_lookup_node_tid(idx)
+                let under = bare_under(tid, 0)
+                if under != "" { return "{tc_type_str(tid)} (slot {under})" }
+            }
+            idx = idx + 1
+        }
+        ""
+    }
+}
+
+fn assert_keeps_args(label: Str, name: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let bare = probe_generic_ann(name, src)
+    if bare != "" {
+        io.println("FAIL: {label}: a let is typed with a bare generic head, rendered '{bare}'")
+    }
+    assert_eq(bare, "")
+}
+
+test "a generic struct annotation keeps its type parameter" {
+    assert_keeps_args("Box[T]", "box", #"
+type Box[T] { value: T }
+fn mk[T](v: T) -> Box[T] {
+    let b: Box[T] = Box { value: v }
+    b
+}
+fn main() { assert(mk(3).value == 3) }
+"#)
+}
+
+test "a generic enum annotation keeps its type parameter" {
+    assert_keeps_args("Tree[T]", "tree", #"
+type Tree[T] { Leaf(T), Empty }
+fn leaf[T](v: T) -> Tree[T] {
+    let t: Tree[T] = Tree.Leaf(v)
+    t
+}
+fn main() { let _ = leaf(4) }
+"#)
+}
+
+test "a generic struct element of a list annotation keeps its type parameter" {
+    assert_keeps_args("List[Box[T]]", "listbox", #"
+type Box[T] { value: T }
+fn wrap[T](v: T) -> List[Box[T]] {
+    let xs: List[Box[T]] = [Box { value: v }]
+    xs
+}
+fn main() { assert(wrap(1).len() == 1) }
+"#)
+}
+
+test "a generic struct value of a map annotation keeps its type parameter" {
+    assert_keeps_args("Map[Str, Box[T]]", "mapbox", #"
+type Box[T] { value: T }
+fn wrap[T](v: T) -> Map[Str, Box[T]] {
+    let mut m: Map[Str, Box[T]] = Map()
+    m.insert("k", Box { value: v })
+    m
+}
+fn main() { assert(wrap(7).len() == 1) }
+"#)
+}
+
+test "a generic struct payload of an option annotation keeps its type parameter" {
+    assert_keeps_args("Option[Box[T]]", "optbox", #"
+type Box[T] { value: T }
+fn some_box[T](v: T) -> Option[Box[T]] {
+    let o: Option[Box[T]] = Some(Box { value: v })
+    o
+}
+fn main() { assert(some_box(2).is_some()) }
+"#)
+}
+
+test "a generic struct nested in a generic struct annotation keeps its type parameter" {
+    assert_keeps_args("Box[Box[T]]", "boxbox", #"
+type Box[T] { value: T }
+fn twice[T](v: T) -> Box[Box[T]] {
+    let b: Box[Box[T]] = Box { value: Box { value: v } }
+    b
+}
+fn main() { assert(twice(5).value.value == 5) }
+"#)
+}
+
+// The control: a concrete annotation always kept its arguments, so a row above failing
+// while this passes says the defect is the type parameter in the annotation.
+test "a concrete generic struct annotation keeps its type argument" {
+    assert_keeps_args("Box[Int]", "concrete", #"
+type Box[T] { value: T }
+fn main() {
+    let b: Box[Int] = Box { value: 3 }
+    assert(b.value == 3)
+}
+"#)
+}
+
+// A monomorphized enum instance is a different type per argument, and the surface rendering
+// has to say so. Rendered bare, `ZzTree[Int]` and `ZzTree[Str]` are one word, which makes a
+// mismatch between them read "declared type ZzTree but got ZzTree" — a line that contradicts
+// itself and names no repair. A struct instance has always rendered its args; an enum
+// instance is the same kind of type and is now rendered the same way.
+//
+// The rows read the rendering directly and then read one diagnostic built from it, because
+// the rendering is a lens on the type and the diagnostic is what it is for.
+
+// The type of the one Ident read spelled `nm`, rendered. The declaration spells its name in
+// a type position, which is not an Ident node, so a read is what this finds. -2 marks an
+// ambiguous one, so a row fails rather than reading whichever came last.
+fn rendered_type_of_read(nm: Str) -> Str {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Ident && node_name(i) == nm {
+            if hit != -1 { return "<ambiguous>" }
+            hit = i
+        }
+        i = i + 1
+    }
+    if hit == -1 { return "<absent>" }
+    tc_type_str(tc_lookup_node_tid(hit))
+}
+
+// The rendered type of the one MethodCall whose receiver is spelled `nm`. A variant
+// constructor is written as one, so this reads the type the constructor itself answers,
+// which is not the same node as the binding it is assigned to. -2 marks an ambiguous one.
+fn rendered_type_of_call_on(nm: Str) -> Str {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall {
+            let o = node_obj(i)
+            if o != -1 {
+                if node_kind(o) == NodeKind.Ident && node_name(o) == nm {
+                    if hit != -1 { return "<ambiguous>" }
+                    hit = i
+                }
+            }
+        }
+        i = i + 1
+    }
+    if hit == -1 { return "<absent>" }
+    tc_type_str(tc_lookup_node_tid(hit))
+}
+
+// The rendered type of the one StructLit whose name starts with `nm`. The field-named
+// variant construction is a StructLit, not a MethodCall, so it needs its own reader.
+fn rendered_type_of_structlit(nm: Str) -> Str {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.StructLit && node_type_name(i).starts_with(nm) {
+            if hit != -1 { return "<ambiguous>" }
+            hit = i
+        }
+        i = i + 1
+    }
+    if hit == -1 { return "<absent>" }
+    tc_type_str(tc_lookup_node_tid(hit))
+}
+
+fn errors_saying(text: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.message.contains(text) { n = n + 1 }
+    }
+    n
+}
+
+fn instances_src() -> Str {
+    #"type ZzTree[T] {
+    Leaf
+    Node(v: T)
+}
+
+fn zzreads() -> Int {
+    let zzint: ZzTree[Int] = ZzTree.Node(1)
+    let zzstr: ZzTree[Str] = ZzTree.Node("x")
+    let zzintread = zzint
+    let zzstrread = zzstr
+    match zzintread {
+        ZzTree.Node(v) => v
+        ZzTree.Leaf => 0
+    }
+}
+
+fn main() {
+    let _ = zzreads()
+}
+"#
+}
+
+fn mismatch_src() -> Str {
+    #"type ZzTree[T] {
+    Leaf
+    Node(v: T)
+}
+
+fn zzmismatch() ! IO.Print {
+    let zzint: ZzTree[Int] = ZzTree.Node(1)
+    let zzwrong: ZzTree[Str] = zzint
+    io.println("{zzwrong}")
+}
+
+fn main() {
+    zzmismatch()
+}
+"#
+}
+
+fn hint_src() -> Str {
+    #"type ZzSide[L, R] {
+    Left(l: L)
+    Right(r: R)
+}
+
+fn zzhint() -> Int {
+    let zzpicked: ZzSide[Int, Str] = ZzSide.Left(7)
+    match zzpicked {
+        ZzSide.Left(l) => l
+        ZzSide.Right(r) => r.len()
+    }
+}
+
+fn main() {
+    let _ = zzhint()
+}
+"#
+}
+
+fn untouched_src() -> Str {
+    #"type ZzBox[T] {
+    Full(value: T)
+    Empty(sentinel: Int)
+}
+
+fn zzempty() -> Int {
+    let zzbare: ZzBox[Int] = ZzBox.Empty(0)
+    match zzbare {
+        ZzBox.Full(v) => v
+        ZzBox.Empty(s) => s
+    }
+}
+
+fn main() {
+    let _ = zzempty()
+}
+"#
+}
+
+fn untouched_fieldform_src() -> Str {
+    #"type ZzCrate[T] {
+    Full(value: T)
+    Empty(sentinel: Int)
+}
+
+fn zzempty() -> Int {
+    let zzbare: ZzCrate[Int] = ZzCrate.Empty { sentinel: 0 }
+    match zzbare {
+        ZzCrate.Full(v) => v
+        ZzCrate.Empty(s) => s
+    }
+}
+
+fn main() {
+    let _ = zzempty()
+}
+"#
+}
+
+fn unannotated_src() -> Str {
+    #"type ZzPail[T] {
+    Full(value: T)
+    Empty(sentinel: Int)
+}
+
+fn zzempty() -> Int {
+    let zzbare = ZzPail.Empty(0)
+    match zzbare {
+        ZzPail.Full(_) => 1
+        ZzPail.Empty(s) => s
+    }
+}
+
+fn main() {
+    let _ = zzempty()
+}
+"#
+}
+
+test "a generic enum instance renders its type arguments" {
+    typecheck_source("build/generic_enum_render.bl", instances_src())
+
+    // Two instances of the same enum, distinct types, and the rendering now says which is
+    // which. Rendered bare, both of these read "ZzTree".
+    assert_eq(rendered_type_of_read("zzint"), "ZzTree[Int]")
+    assert_eq(rendered_type_of_read("zzstr"), "ZzTree[Str]")
+}
+
+test "a mismatch between two instances of one enum names both sides apart" {
+    typecheck_source("build/generic_enum_mismatch.bl", mismatch_src())
+
+    // The whole point of the rendering: before this, the line read "declared type ZzTree but
+    // got ZzTree", which states no difference and asks for no repair.
+    assert_eq(errors_saying("declared type ZzTree[Str] but got ZzTree[Int]"), 1)
+    assert_eq(errors_saying("declared type ZzTree but got ZzTree"), 0)
+}
+
+// A variant that writes only one of the enum's parameters leaves the rest to the enclosing
+// annotation, and that hint is matched to the enum by BASE name. The rendering is not that
+// name once an instance spells its arguments, so a hint read through the rendering stops
+// matching the enum it pins and the untouched parameter is left unfilled. The pool holds the
+// base name whatever the rendering does, and that is what the match reads.
+test "an annotation still pins the parameter a variant leaves untouched" {
+    typecheck_source("build/generic_enum_hint.bl", hint_src())
+
+    // The binding takes its type from its own annotation either way, so it is the
+    // CONSTRUCTOR that shows whether the hint reached the untouched parameter. Read
+    // through the rendering, the hint stops matching and this answers ZzSide[Int, R].
+    assert_eq(rendered_type_of_call_on("ZzSide"), "ZzSide[Int, Str]")
+    assert_eq(rendered_type_of_read("zzpicked"), "ZzSide[Int, Str]")
+}
+
+// The row above pins the parameter a variant leaves untouched while a SIBLING argument
+// binds another one. A variant whose whole payload mentions none of the enum's parameters
+// binds nothing at all, and the annotation is then the only place those parameters can come
+// from. The constructor used to answer the bare head, which names no instance and has no C
+// layout, so a program that builds one could not be lowered.
+test "an annotation pins the parameters when no argument touches any of them" {
+    typecheck_source("build/generic_enum_untouched.bl", untouched_src())
+
+    assert_eq(rendered_type_of_call_on("ZzBox"), "ZzBox[Int]")
+    assert_eq(rendered_type_of_read("zzbare"), "ZzBox[Int]")
+}
+
+// The same construction written with field names reaches a different builder, which carried
+// the same bare-head fallback.
+test "the field-named form of that constructor is pinned the same way" {
+    typecheck_source("build/generic_enum_untouched_fieldform.bl", untouched_fieldform_src())
+
+    assert_eq(rendered_type_of_structlit("ZzCrate"), "ZzCrate[Int]")
+    assert_eq(rendered_type_of_read("zzbare"), "ZzCrate[Int]")
+}
+
+// With nothing to read the parameter from, the construction leaves it open and the binding
+// is under-determined (E0301). The annotation is what pins it, so removing the annotation
+// must not leave the fix inventing one, and the bare head names no instance to lower.
+test "with no annotation the same constructor leaves the parameter open" {
+    typecheck_source("build/generic_enum_unannotated.bl", unannotated_src())
+
+    assert_eq(rendered_type_of_call_on("ZzPail"), "ZzPail[?]")
+    assert_eq(errors_saying("cannot infer a type for `zzbare`"), 1)
+}
+
+// An empty Map()/Set() written straight at a struct-literal field left the literal's own
+// instance argument an unbound metavariable, so the literal had no C layout at all. The
+// same constructor hoisted into an annotated let always worked, which is what says this is
+// a missing pin and not a missing capability.
+//
+// The rows read the decline layout reports, because that is the reading codegen makes: an
+// UNBOUND METAVARIABLE is the defect, while a FREE TYPE VARIABLE is the correct answer
+// inside a generic body and becomes concrete through monomorphisation.
+
+fn probe_field_pin(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_generic_field_pin_{name}.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut worst = ""
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                let rec = layout_of(tid, Position.Local)
+                if rec.decline_reason == "unbound metavariable" {
+                    if worst == "" { worst = "{tc_type_str(tid)}" }
+                }
+            }
+            idx = idx + 1
+        }
+        worst
+    }
+}
+
+fn assert_field_pinned(label: Str, name: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let worst = probe_field_pin(name, src)
+    if worst != "" {
+        io.println("FAIL: {label}: a node still has no layout, rendered '{worst}'")
+    }
+    assert_eq(worst, "")
+}
+
+test "an empty Map at a generic field pins a type-parameter key" {
+    assert_field_pinned("Map key T", "mapkey", #"
+type Bag[T] { seen: Map[T, Int] }
+fn empty_bag[T]() -> Bag[T] { Bag { seen: Map() } }
+fn main() { let b: Bag[Int] = empty_bag() assert(b.seen.len() == 0) }
+"#)
+}
+
+test "an empty Map at a generic field pins a type-parameter value" {
+    assert_field_pinned("Map value T", "mapval", #"
+type Bag[T] { seen: Map[Int, T] }
+fn empty_bag[T]() -> Bag[T] { Bag { seen: Map() } }
+fn main() { let b: Bag[Int] = empty_bag() assert(b.seen.len() == 0) }
+"#)
+}
+
+test "an empty Set at a generic field pins a type-parameter element" {
+    assert_field_pinned("Set elem T", "setelem", #"
+type Bag[T] { seen: Set[T] }
+fn empty_bag[T]() -> Bag[T] { Bag { seen: Set() } }
+fn main() { let b: Bag[Int] = empty_bag() assert(b.seen.len() == 0) }
+"#)
+}
+
+// The shape that always worked. It is the proof that the pinned tid is one mono can finish,
+// so it must keep working after the pin moves to the field itself.
+test "the same constructor hoisted into an annotated let still pins" {
+    assert_field_pinned("hoisted let", "hoisted", #"
+type Bag[T] { seen: Map[T, Int] }
+fn empty_bag[T]() -> Bag[T] {
+    let s: Map[T, Int] = Map()
+    Bag { seen: s }
+}
+fn main() { let b: Bag[Int] = empty_bag() assert(b.seen.len() == 0) }
+"#)
+}
+
+// A concrete element needs no pin from the field and must not acquire one.
+test "a concrete element at a generic field is untouched" {
+    assert_field_pinned("concrete Set[Int]", "concrete", #"
+type Bag[T] { seen: Set[Int], tag: T }
+fn empty_bag[T](t: T) -> Bag[T] { Bag { seen: Set(), tag: t } }
+fn main() { let b = empty_bag(7) assert(b.seen.len() == 0) }
+"#)
+}
+
+// The excluded case, pinned so the pin above cannot quietly widen onto it. A concrete
+// element that derives no Hash has no key-operations table and never will, and that is a
+// typecheck diagnostic naming the rule. Turning it into a pin would move the report to the
+// C compiler, which is the failure mode the exclusion exists to prevent.
+test "a field set whose concrete element derives no Hash still reports the rule" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_generic_field_pin_nohash.bl"
+        fs.write(path, #"
+type QB { id: Int }
+type GT { s: Set[QB] }
+fn make() -> GT { GT { s: Set() } }
+fn main() { let g = make() assert(g.s.len() == 0) }
+"#).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut named = 0
+        for d in diag_entries {
+            if d.name == "MapKeyNotHashable" { named = named + 1 }
+        }
+        if named == 0 {
+            io.println("FAIL: a Set element deriving no Hash was accepted with no rule named")
+        }
+        assert(named > 0)
+    }
+}
+
+// sections/03c_protocols.md, "No Inherent Methods": a type-specific operation is written as
+// a trait and an impl, and the section's own example is `impl Parse for Str` — a user trait
+// on a builtin receiver. "Built-in Type Method Dispatch" seals the compiler-known surfaces
+// of Str/List/Map/Set/Bytes/StringBuilder/Instant/Duration/Iterator against reimplementation;
+// it does not withhold a NEW trait from a builtin, and Int is not in that list at all.
+//
+// So typecheck is right to accept the call. What it did not do is say WHICH declaration the
+// call reached: nr_note_call_decl had two callers, a bare call and a module-qualified call,
+// and an instance method resolved through an impl recorded nothing. A later stage handed a
+// method name and a receiver kind cannot re-derive the answer, because the same method name
+// may be implemented for several receivers.
+
+// lower_test_helpers' probe binds every local of the probe source in ONE frame, and two
+// impls each bind `self`. So the source is compiled and checked directly here: this test
+// reads what type checking recorded, and needs no lowering frame at all.
+fn probe_impl_on_builtin(stem: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" {
+                io.println("FAIL: {stem}: unexpected {d.severity}: {d.name}: {d.message}")
+                assert(false)
+            }
+        }
+        program
+    }
+}
+
+
+fn two_impls_src() -> Str {
+    #"trait Doubler {
+    fn dbl(self) -> Int
+}
+
+impl Doubler for Int {
+    fn dbl(self) -> Int { self * 2 }
+}
+
+impl Doubler for Float {
+    fn dbl(self) -> Int { 7 }
+}
+
+fn main() {
+    let x = 21
+    let f = 1.5
+    let a = x.dbl()
+    let b = f.dbl()
+    io.println("{a} {b}")
+}
+"#
+}
+
+// The result is bound to a Str. The impl returns Int, so the binding is wrong and has to be
+// refused. A call that reached no arm is typed as unknown instead, and unknown satisfies every
+// annotation, so this same source is accepted — which is the shape of the whole divergence.
+fn result_bound_to_wrong_type_src() -> Str {
+    #"trait Doubler {
+    fn dbl(self) -> Int
+}
+
+impl Doubler for Int {
+    fn dbl(self) -> Int { self * 2 }
+}
+
+fn main() {
+    let x = 21
+    let a: Str = x.dbl()
+    io.println("{a}")
+}
+"#
+}
+
+fn len_call_src() -> Str {
+    #"fn main() {
+    let s = "abc"
+    let n = s.len()
+    io.println("{n}")
+}
+"#
+}
+
+// The method call whose receiver is the local named `recv`.
+fn call_on(recv: Str, method: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            let obj = node_obj(i)
+            if obj != -1 && node_kind(obj) == NodeKind.Ident && node_name(obj) == recv { return i }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+// The method named `method` declared by the impl whose target type is `target`.
+fn impl_method_of(program: Int, target: Str, method: Str) -> Int {
+    let impls_sl = node_methods(program)
+    if impls_sl == -1 { return -1 }
+    let mut i = 0
+    while i < sublist_length(impls_sl) {
+        let im = sublist_get(impls_sl, i)
+        if node_name(im) == target {
+            let ms = node_methods(im)
+            if ms != -1 {
+                let mut j = 0
+                while j < sublist_length(ms) {
+                    let m = sublist_get(ms, j)
+                    if node_name(m) == method { return m }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn assert_records(label: Str, call: Int, want: Int) ! IO.Print {
+    if call < 0 { io.println("FAIL: {label}: no call node found") }
+    assert(call >= 0)
+    if want < 0 { io.println("FAIL: {label}: the probe declares no such impl method") }
+    assert(want >= 0)
+    let got = tc_call_decl_node(call)
+    if got != want {
+        io.println("FAIL: {label}: call records declaration {got}, want {want}")
+    }
+    assert(got == want)
+}
+
+test "a call through an impl on a builtin records that impl's method declaration" {
+    let program = probe_impl_on_builtin("tc_impl_builtin_decl", two_impls_src())
+    assert(program >= 0)
+    assert_records("Int", call_on("x", "dbl"), impl_method_of(program, "Int", "dbl"))
+}
+
+// The same method name is implemented for two builtins. The receiver is the only thing that
+// tells the two declarations apart, so a record keyed on the name alone would answer one of
+// them for both calls.
+test "a second impl of the same method name records its own declaration" {
+    let program = probe_impl_on_builtin("tc_impl_builtin_decl_two", two_impls_src())
+    assert(program >= 0)
+    assert_records("Float", call_on("f", "dbl"), impl_method_of(program, "Float", "dbl"))
+}
+
+// The recorded answer is a DECLARATION. A sealed builtin surface is not one, so it stays -1
+// and a reader can still tell "resolved to a declaration" from "resolved elsewhere".
+test "a sealed builtin method records no declaration" {
+    let program = probe_impl_on_builtin("tc_impl_builtin_len", len_call_src())
+    assert(program >= 0)
+    let call = call_on("s", "len")
+    assert(call >= 0)
+    let got = tc_call_decl_node(call)
+    if got != -1 { io.println("FAIL: len records declaration {got}, want -1") }
+    assert(got == -1)
+}
+
+// The declaration record is the mechanism; the return type is what a program sees. The same
+// arm produces both, so this reads the half a program can observe.
+test "a call through an impl on a builtin is typed by that impl's return type" {
+    let names = probe_diag_names("tc_impl_builtin_ret", result_bound_to_wrong_type_src())
+    if names != "TypeError" { io.println("FAIL: wrong-type binding drew '{names}', want 'TypeError'") }
+    assert(names == "TypeError")
+}
+
+// An impl block extends one receiver type. Typecheck resolves that receiver once, while it
+// checks the impl header, and records the tid on the impl node. Codegen keys impl lookup on
+// that recorded tid, not on the receiver's written name: a user `type List` and the builtin
+// `List` share a name but never a tid.
+//
+// The reader is pure. It answers -1 for a node that is not an impl block and for an impl
+// header with no `for` clause, and it never re-resolves the header.
+
+fn assert_only_error(label: Str, name: Str, want: Str) ! IO.Print {
+    let errs = error_messages()
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == name && d.message == want { hits = hits + 1 }
+    }
+    if hits != 1 || errs.len() != 1 {
+        io.println("FAIL: {label}: want exactly one {name} '{want}', got:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(hits == 1)
+    assert(errs.len() == 1)
+}
+
+// The one impl block whose trait is `trait_name`. Trait names below carry a `Zz` prefix so
+// no stdlib impl shares them. -2 marks an ambiguous measurement.
+fn impl_for_trait(trait_name: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.ImplBlock && node_trait_name(i) == trait_name {
+            hits = hits + 1
+            found = i
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+// The tid parameter `idx` of the impl's first method was bound to. Index 0 is the receiver
+// parameter, the fact the recorded receiver tid must agree with. A later parameter annotated
+// with the receiver's own spelling (`peers: List[T]`) goes through the annotation path, so it
+// is a second, independent measurement of the same type.
+fn first_method_param_tid(im: Int, idx: Int) -> Int {
+    let ms = node_methods(im)
+    if ms == -1 || sublist_length(ms) == 0 { return -3 }
+    let ps = node_params(sublist_get(ms, 0))
+    if ps == -1 || sublist_length(ps) <= idx { return -3 }
+    let p = sublist_get(ps, idx)
+    if idx == 0 && node_name(p) != "self" && node_name(p) != "_self" { return -3 }
+    tc_lookup_node_tid(p)
+}
+
+fn main_fn_node() -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == "main" { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn recv_str(im: Int) -> Str {
+    with handler Diag {} {
+        let t = tc_impl_recv_tid(im)
+        if t < 0 { return "<none>" }
+        tc_type_str(t)
+    }
+}
+
+fn struct_src() -> Str {
+    let mut s = "type Bag \{ n: Int }\n"
+    s = s.concat("trait Zzsz \{ fn zzsz(self) -> Int }\n")
+    s = s.concat("impl Zzsz for Bag \{ fn zzsz(self) -> Int \{ self.n } }\n")
+    s = s.concat("fn main() \{ assert(Bag \{ n: 2 }.zzsz() == 2) }\n")
+    s
+}
+
+test "a struct impl records the struct's own tid as its receiver" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_struct.bl", struct_src())
+        assert_no_errors("struct impl")
+        let im = impl_for_trait("Zzsz")
+        assert(im >= 0)
+        if recv_str(im) != "Bag" { io.println("FAIL: struct receiver recorded as {recv_str(im)}, want Bag") }
+        assert(recv_str(im) == "Bag")
+        assert(tc_impl_recv_tid(im) == lookup_named_type("Bag"))
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 0))
+        assert(tc_tid_kind(tc_impl_recv_tid(im)) == TyKind.Struct)
+    }
+}
+
+fn enum_src() -> Str {
+    let mut s = "type Sig \{\n    On\n    Off\n}\n"
+    s = s.concat("trait Zzsz \{ fn zzsz(self) -> Int }\n")
+    s = s.concat("impl Zzsz for Sig \{ fn zzsz(_self) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ assert(Sig.On.zzsz() == 1) }\n")
+    s
+}
+
+test "an enum impl records the enum's own tid as its receiver" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_enum.bl", enum_src())
+        assert_no_errors("enum impl")
+        let im = impl_for_trait("Zzsz")
+        assert(im >= 0)
+        if recv_str(im) != "Sig" { io.println("FAIL: enum receiver recorded as {recv_str(im)}, want Sig") }
+        assert(recv_str(im) == "Sig")
+        assert(tc_impl_recv_tid(im) == lookup_named_type("Sig"))
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 0))
+        assert(tc_tid_kind(tc_impl_recv_tid(im)) == TyKind.Enum)
+    }
+}
+
+fn container_src() -> Str {
+    let mut s = "trait Zztally[T] \{ fn zztally(self, base: Int, peers: List[T]) -> Int }\n"
+    s = s.concat("impl[T] Zztally[T] for List[T] \{ fn zztally(self, base: Int, peers: List[T]) -> Int \{ base + self.len() + peers.len() } }\n")
+    s = s.concat("fn main() \{ assert([1, 2].zztally(4, [7]) == 7) }\n")
+    s
+}
+
+// A poly impl over a builtin container records the structural receiver with its binder
+// slot, the same fact the receiver parameter is bound to.
+test "a builtin container impl records the container tid with its binder slot" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_container.bl", container_src())
+        assert_no_errors("container impl")
+        let im = impl_for_trait("Zztally")
+        assert(im >= 0)
+        if recv_str(im) != "List[T]" { io.println("FAIL: container receiver recorded as {recv_str(im)}, want List[T]") }
+        assert(recv_str(im) == "List[T]")
+        assert(tc_tid_kind(tc_impl_recv_tid(im)) == TyKind.List)
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 0))
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 2))
+    }
+}
+
+fn shadowed_list_src() -> Str {
+    let mut s = "import blink.core.\{List as CoreList}\n"
+    s = s.concat("type List \{ n: Int }\n")
+    s = s.concat("trait Zztally[T] \{ fn zztally(self, base: Int, peers: CoreList[T]) -> Int }\n")
+    s = s.concat("impl[T] Zztally[T] for CoreList[T] \{ fn zztally(self, base: Int, peers: CoreList[T]) -> Int \{ base + peers.len() } }\n")
+    s = s.concat("trait Zzown \{ fn zzown(self) -> Int }\n")
+    s = s.concat("impl Zzown for Bag \{ fn zzown(self) -> Int \{ self.n } }\n")
+    s = s.concat("type Bag \{ n: Int }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let ys = [1, 2, 3]\n")
+    s = s.concat("    let tallied = ys.zztally(4, [9])\n")
+    s = s.concat("    let p = List \{ n: 1 }\n")
+    s = s.concat("    let _keep = [tallied, p.n, Bag \{ n: 2 }.zzown()]\n")
+    s = s.concat("}\n")
+    s
+}
+
+// A user `type List` shares the builtin's name. The recorded receiver of `impl[T] .. for
+// CoreList[T]` is the builtin container, and it is not the tid of any user struct: the name
+// key cannot tell these apart, the tid can.
+test "a container impl beside a user type of the same name records the container, not the struct" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_shadowed.bl", shadowed_list_src())
+        assert_no_errors("shadowed List")
+        let im = impl_for_trait("Zztally")
+        assert(im >= 0)
+        if recv_str(im) != "List[T]" { io.println("FAIL: shadowed receiver recorded as {recv_str(im)}, want List[T]") }
+        assert(recv_str(im) == "List[T]")
+        assert(tc_tid_kind(tc_impl_recv_tid(im)) == TyKind.List)
+        let own = impl_for_trait("Zzown")
+        assert(own >= 0)
+        assert(tc_tid_kind(tc_impl_recv_tid(own)) == TyKind.Struct)
+        assert(tc_impl_recv_tid(own) != tc_impl_recv_tid(im))
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 0))
+        assert(tc_impl_recv_tid(im) == first_method_param_tid(im, 2))
+    }
+}
+
+test "a node that is not an impl block has no receiver" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_not_impl.bl", struct_src())
+        assert_no_errors("not an impl")
+        let f = main_fn_node()
+        assert(f >= 0)
+        assert(tc_impl_recv_tid(f) == -1)
+        assert(tc_impl_recv_tid(-1) == -1)
+    }
+}
+
+fn no_for_src() -> Str {
+    let mut s = "trait Zzsz \{ fn zzsz(self) -> Int }\n"
+    s = s.concat("impl Zzsz \{ fn zzsz(self) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    s
+}
+
+// A header with no `for` clause names no receiver at all; the reader says so with -1 rather
+// than a type nobody wrote.
+test "an impl header with no for clause has no receiver" {
+    with handler Diag {} {
+        typecheck_source("build/tc_impl_recv_no_for.bl", no_for_src())
+        let im = impl_for_trait("Zzsz")
+        assert(im >= 0)
+        assert(tc_impl_recv_tid(im) == -1)
+    }
+}
+
+fn unknown_recv_src() -> Str {
+    let mut s = "trait Zzsz \{ fn zzsz(self) -> Int }\n"
+    s = s.concat("impl Zzsz for Nope \{ fn zzsz(_self) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    s
+}
+
+// The receiver is a type position, so an unknown name there is an unknown type, reported
+// once against the impl header.
+test "an impl whose receiver names no type is one UnknownType error" {
+    typecheck_source("build/tc_impl_recv_unknown.bl", unknown_recv_src())
+    assert_only_error("unknown receiver", "UnknownType", "unknown type `Nope` in receiver of impl `Zzsz`")
+}
+
+fn sentinel_recv_src() -> Str {
+    let mut s = "trait Zzsz \{ fn zzsz(self) -> Int }\n"
+    s = s.concat("impl Zzsz for Self \{ fn zzsz(_self) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    s
+}
+
+// `Self` is a builtin name that lowers to an open type variable. The unknown-receiver check
+// judges the written name, not the shape it lowered to, so this is not an unknown type.
+test "a builtin sentinel receiver is not an unknown type" {
+    typecheck_source("build/tc_impl_recv_sentinel.bl", sentinel_recv_src())
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == "UnknownType" { hits = hits + 1 }
+    }
+    assert(hits == 0)
+}
+
+// `Self` inside an impl block is a type alias for the receiver (sections/03_types.md
+// §"The `Self` Type": "`Self` refers to the type being implemented"). typecheck lowered it
+// through resolve_type_parts' final fall-through to make_typevar("Self"), so the tid stamped
+// on an impl method's `-> Self` annotation node was a FREE TYPE VARIABLE, not the receiver.
+// The tid-native reading layer declines a free typevar (ICE NoCSpellingForType), which the
+// old codegen hid with a string substitution of the receiver's name.
+//
+// RED before the fix: each impl return-annotation tid below reads "Self", and the two
+// diagnostic tests report nothing at all.
+//
+// `Self` stays abstract inside a TRAIT — there is no receiver there yet — which the trait
+// default-body test pins so the fix cannot over-reach.
+
+// The tid stamped on the return annotation of the impl method named `fname`. A trait
+// declares the same method name, so a body is what tells the impl's copy apart. Returns -2
+// when the name is ambiguous: under first-match-wins a later case could silently measure a
+// different node than the one it names.
+fn ret_ann_tid(fname: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == fname && node_body(i) != -1 {
+            hits = hits + 1
+            let ann = node_type_ann(i)
+            if ann != -1 { found = tc_lookup_node_tid(ann) }
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+// The tid the receiver parameter of the impl method `fname` was bound to. `Self` and `self`
+// name the same type, so this is what a `-> Self` must agree with — whatever convention the
+// receiver's own tid follows.
+fn self_param_tid(fname: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == fname && node_body(i) != -1 {
+            hits = hits + 1
+            let ps = node_params(i)
+            if ps != -1 && sublist_length(ps) > 0 {
+                let p0 = sublist_get(ps, 0)
+                // Only param 0 of an impl method can be the receiver, but a STATIC impl
+                // method has an ordinary param there. `_self` marks an unused receiver and
+                // is still the receiver. -3 keeps a non-receiver from reading as one.
+                if node_name(p0) == "self" || node_name(p0) == "_self" {
+                    found = tc_lookup_node_tid(p0)
+                } else {
+                    found = -3
+                }
+            }
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+fn ret_ann_str(fname: Str) -> Str {
+    let t = ret_ann_tid(fname)
+    // Distinct from "<unstamped>": an ambiguous name is the measurement failure the
+    // hits-count guard exists to make visible, not a missing stamp.
+    if t == -2 { return "<ambiguous>" }
+    if t < 0 { return "<unstamped>" }
+    tc_type_str(t)
+}
+
+fn plain_src() -> Str {
+    let mut s = "trait Wrap[T] \{\n"
+    s = s.concat("    fn zzwrap(v: T) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Holder \{ v: Int }\n")
+    s = s.concat("impl Wrap[Int] for Holder \{\n")
+    s = s.concat("    fn zzwrap(v: Int) -> Self \{ Holder \{ v: v } }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let h = Holder.zzwrap(1)\n")
+    s = s.concat("    assert(h.v == 1)\n")
+    s = s.concat("}\n")
+    s
+}
+
+test "an impl method's bare -> Self return annotation is stamped with the receiver tid" {
+    typecheck_source("build/tc_impl_self_ret_plain.bl", plain_src())
+    if ret_ann_str("zzwrap") != "Holder" {
+        io.println("FAIL: `-> Self` stamped as {ret_ann_str(\"zzwrap\")}, want Holder")
+    }
+    assert(ret_ann_str("zzwrap") == "Holder")
+    assert(ret_ann_tid("zzwrap") == lookup_named_type("Holder"))
+}
+
+// `Self` is a type, so it is legal wherever a type is — including under a container.
+// The container arms of resolve_type_parts recurse into resolve_type_ann, so a fix at the
+// `Self` lowering site reaches them; a fix that only rewrote the top-level return tid would
+// leave these carrying a free typevar INSIDE the carrier, which the reading layer declines
+// just as hard.
+fn nested_src() -> Str {
+    let mut s = "trait Zzholder \{\n"
+    s = s.concat("    fn zzopt(self) -> Option[Self]\n")
+    s = s.concat("    fn zzlist(self) -> List[Self]\n")
+    s = s.concat("    fn zzpair(self, other: Self) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Cell \{ n: Int }\n")
+    s = s.concat("impl Zzholder for Cell \{\n")
+    s = s.concat("    fn zzopt(self) -> Option[Self] \{ Some(self) }\n")
+    s = s.concat("    fn zzlist(self) -> List[Self] \{ [self] }\n")
+    s = s.concat("    fn zzpair(self, other: Self) -> Self \{ other }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let c = Cell \{ n: 1 }\n")
+    s = s.concat("    assert(c.zzlist().len() == 1)\n")
+    s = s.concat("}\n")
+    s
+}
+
+test "Self under a carrier or list return annotation resolves to the receiver" {
+    typecheck_source("build/tc_impl_self_ret_nested.bl", nested_src())
+    if ret_ann_str("zzopt") != "Option[Cell]" {
+        io.println("FAIL: `-> Option[Self]` stamped as {ret_ann_str(\"zzopt\")}, want Option[Cell]")
+    }
+    assert(ret_ann_str("zzopt") == "Option[Cell]")
+    if ret_ann_str("zzlist") != "List[Cell]" {
+        io.println("FAIL: `-> List[Self]` stamped as {ret_ann_str(\"zzlist\")}, want List[Cell]")
+    }
+    assert(ret_ann_str("zzlist") == "List[Cell]")
+    assert(ret_ann_str("zzpair") == "Cell")
+}
+
+// A generic impl's receiver over its own binders is the instance over those binders: each
+// instance of the type is checked and emitted on its own, so `Self` is `Box[T]`, not the bare
+// base. `Self` has to land on exactly the tid the receiver got.
+fn zzid_src() -> Str {
+    let mut s = "trait Zzid[T] \{\n"
+    s = s.concat("    fn zzid(self) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Box[T] \{ item: T }\n")
+    s = s.concat("impl[T] Zzid[T] for Box[T] \{\n")
+    s = s.concat("    fn zzid(self) -> Self \{ self }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let b = Box[Int] \{ item: 3 }\n")
+    s = s.concat("    assert(b.zzid().item == 3)\n")
+    s = s.concat("}\n")
+    s
+}
+
+test "Self in a generic impl agrees with the receiver parameter, not a free typevar" {
+    typecheck_source("build/tc_impl_self_ret_generic.bl", zzid_src())
+    // Pinned by name as well as by agreement: both reads go through the same stamping
+    // channel, so agreement alone would still hold if `Self` and `self` moved together to
+    // some third type. "Self" is the pre-fix reading of this annotation.
+    if ret_ann_str("zzid") != "Box[T]" {
+        io.println("FAIL: generic `-> Self` stamped as {ret_ann_str(\"zzid\")}, want Box[T]")
+    }
+    assert(ret_ann_str("zzid") == "Box[T]")
+    if ret_ann_tid("zzid") != self_param_tid("zzid") {
+        io.println("FAIL: `-> Self` is {ret_ann_str(\"zzid\")} but `self` is bound to a different tid")
+    }
+    assert(ret_ann_tid("zzid") == self_param_tid("zzid"))
+    assert(self_param_tid("zzid") >= 0)
+}
+
+// A receiver written with CONCRETE type arguments takes the other branch of the receiver
+// producer: an instance with a non-typevar argument IS interned, so `Self` must be that
+// structural instance and not the bare base the all-typevar case above lands on. Without
+// this case a fix that resolved `Self` to the base for every generic impl would still pass.
+fn concrete_instance_src() -> Str {
+    let mut s = "trait Zzci[T] \{\n"
+    s = s.concat("    fn zzci(self) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Crate[T] \{ item: T }\n")
+    s = s.concat("impl Zzci[Int] for Crate[Int] \{\n")
+    s = s.concat("    fn zzci(self) -> Self \{ self }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let c = Crate[Int] \{ item: 5 }\n")
+    s = s.concat("    assert(c.zzci().item == 5)\n")
+    s = s.concat("}\n")
+    s
+}
+
+test "Self for a concrete generic receiver is the applied instance, not the bare base" {
+    typecheck_source("build/tc_impl_self_ret_concrete.bl", concrete_instance_src())
+    if ret_ann_str("zzci") != "Crate[Int]" {
+        io.println("FAIL: `-> Self` stamped as {ret_ann_str(\"zzci\")}, want Crate[Int]")
+    }
+    assert(ret_ann_str("zzci") == "Crate[Int]")
+    assert(ret_ann_tid("zzci") == self_param_tid("zzci"))
+}
+
+// The guard rail. A trait declaration has no receiver, so `Self` there must stay the abstract
+// type variable that subst_trait_type_tid binds per impl — "inside a trait's default method
+// body, `self` has the abstract type `Self`" (sections/03_types.md §"The `Self` Type").
+//
+// A trait's DEFAULT BODY is what this pins, not a bodiless declaration: a declaration's
+// annotation is never stamped at all, so it proves nothing about the stamping path. A default
+// body reaches the same stamping code an impl method does, so it is the one place inside a
+// trait where an over-reaching fix would show up.
+fn trait_default_src() -> Str {
+    let mut s = "trait Zzmaker \{\n"
+    s = s.concat("    fn zzdflt(self) -> Self \{ self }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ assert(1 == 1) }\n")
+    s
+}
+
+test "Self in a trait default body stays abstract" {
+    typecheck_source("build/tc_impl_self_ret_trait.bl", trait_default_src())
+    if ret_ann_str("zzdflt") != "Self" {
+        io.println("FAIL: trait default `-> Self` resolved to {ret_ann_str(\"zzdflt\")}; a trait has no receiver")
+    }
+    assert(ret_ann_str("zzdflt") == "Self")
+}
+
+// The stamped tid and the tid the BODY is checked against must be the same type, or the fix
+// trades a loud decline for a quiet one. An impl method's signature is registered before any
+// receiver is in scope, so its recorded return is still the abstract `Self`; types_compatible
+// short-circuits on a typevar, which made every `-> Self` body's return check vacuous. With the
+// annotation node now stamped with the receiver, a body that returns something else would emit
+// a receiver-returning C function around an int64_t tail — a C error with no Blink span.
+//
+// RED before the fix: no diagnostic at all.
+fn bad_ret_src() -> Str {
+    let mut s = "trait Zzdup \{\n"
+    s = s.concat("    fn zzdup(self) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Foo \{ x: Int }\n")
+    s = s.concat("impl Zzdup for Foo \{\n")
+    s = s.concat("    fn zzdup(self) -> Self \{ 42 }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ assert(1 == 1) }\n")
+    s
+}
+
+// How many reported errors are `dname` AND name `subject`. Keyed on the diagnostic's
+// identity, not on its wording alone: `Self` and a method name are short, common tokens, and
+// a different check reporting a different problem about the same name would otherwise stand
+// in for the one under test.
+fn errors_named(dname: Str, subject: Str) -> Int {
+    let mut n = 0
+    let mut i = 0
+    while i < diag_entries.len() {
+        let e = diag_entries.get(i).unwrap()
+        if e.severity == "error" && e.name == dname && e.message.contains(subject) { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+test "an impl method whose -> Self body returns another type is reported" {
+    typecheck_source("build/tc_impl_self_ret_badbody.bl", bad_ret_src())
+    // TypeError, specifically: the trait-contract check reports the same method name for a
+    // different comparison, and it must not stand in for the body's declared-return check.
+    if errors_named("TypeError", "zzdup") == 0 {
+        io.println("FAIL: `-> Self \{ 42 }` was accepted; the return check is vacuous")
+    }
+    assert(errors_named("TypeError", "zzdup") >= 1)
+}
+
+// `Self` names the receiver and takes no type arguments of its own. The `Self` arm resolves
+// to the receiver and ignores the argument list entirely, so left unchecked `Self[Int]` is
+// SILENTLY ACCEPTED as the bare receiver, arguments dropped. An annotation the language has
+// no meaning for has to be reported, not quietly reinterpreted.
+//
+// RED before the fix: no diagnostic.
+fn self_applied_src() -> Str {
+    let mut s = "trait Zzap \{\n"
+    s = s.concat("    fn zzap(self) -> Self\n")
+    s = s.concat("}\n")
+    s = s.concat("type Bar \{ x: Int }\n")
+    s = s.concat("impl Zzap for Bar \{\n")
+    s = s.concat("    fn zzap(self) -> Self[Int] \{ self }\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ assert(1 == 1) }\n")
+    s
+}
+
+test "applying type arguments to Self is reported, not silently dropped" {
+    typecheck_source("build/tc_impl_self_ret_applied.bl", self_applied_src())
+    if errors_named("TypeArgArity", "Self") == 0 {
+        io.println("FAIL: `-> Self[Int]` was accepted with no arity diagnostic")
+    }
+    assert(errors_named("TypeArgArity", "Self") >= 1)
+}
+
+// A Range has no public bound accessor. The stdlib reads a range's bounds through a compiler
+// intrinsic that only lib/std modules resolve, so a user call is the usual undefined-function
+// error, and a user function of the same name is an ordinary function.
+
+fn range_bound_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_range_bounds_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+test "a user call of range_bounds is undefined" {
+    let src = "fn main() \{\n    let (lo, hi, inc) = range_bounds(0..3)\n    io.println(\"\{lo} \{hi} \{inc}\")\n}\n"
+    let errs = range_bound_errors_of(src)
+    assert(errs.len() >= 1)
+    assert(errs.get(0).unwrap().contains("range_bounds"), errs.join("; "))
+    assert(errs.get(0).unwrap().contains("UndefinedFunction"), errs.join("; "))
+}
+
+test "a program that uses rand still cannot call range_bounds" {
+    let src = "fn main() ! IO, Rand \{\n    io.println(\"\{rand.int(0..3)}\")\n    let (lo, hi, inc) = range_bounds(0..3)\n    io.println(\"\{lo} \{hi} \{inc}\")\n}\n"
+    let errs = range_bound_errors_of(src)
+    assert_eq(errs.len(), 1)
+    assert(errs.get(0).unwrap().contains("UndefinedFunction"), errs.join("; "))
+}
+
+test "a user function named range_bounds is an ordinary function" {
+    let src = "fn range_bounds(n: Int) -> Int \{ n + 1 }\nfn main() \{\n    io.println(\"\{range_bounds(2)}\")\n}\n"
+    assert_eq(range_bound_errors_of(src).len(), 0)
+}
+
+test "a user function named range_bounds leaves the std reads of a range alone" {
+    let src = "fn range_bounds(n: Int) -> Int \{ n + 1 }\nfn main() ! IO, Rand \{\n    io.println(\"\{range_bounds(2)} \{rand.int(0..3)} \{(0..3).into_iter().count()}\")\n}\n"
+    assert_eq(range_bound_errors_of(src).len(), 0)
+}
+
+test "a pub user function named range_bounds leaves the std reads of a range alone" {
+    let src = "pub fn range_bounds(n: Int) -> Int \{ n + 1 }\nfn main() ! IO, Rand \{\n    io.println(\"\{range_bounds(2)} \{rand.int(0..3)} \{(0..3).into_iter().count()}\")\n}\n"
+    assert_eq(range_bound_errors_of(src).len(), 0)
+}
+
+// A type error inside an argument of a sealed ops trait's qualified call is reported on
+// that argument, not on the call. The build later rewrites the call into its method form;
+// the error must name the position the programmer wrote either way.
+
+// `1 + "x"` spans columns 37 to 43 of line 4; the call itself starts at column 14.
+fn sealed_ops_arg_src() -> Str {
+    #"import std.traits.{StrOps}
+
+fn main() {
+    let ok = StrOps.contains("abc", 1 + "x")
+    assert(ok)
+}
+"#
+}
+
+test "the error inside the second argument is reported on that argument" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/sealed_ops_arg_error_span_probe.bl"
+        fs.write(path, sealed_ops_arg_src()).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut errors = 0
+        let mut on_arg = 0
+        for d in diag_entries {
+            if d.severity == "error" {
+                errors = errors + 1
+                io.println("[error] {d.name} at {d.line}:{d.col}: {d.message}")
+                if d.line == 4 && d.col >= 37 && d.col <= 43 { on_arg = on_arg + 1 }
+            }
+        }
+        assert(errors >= 1)
+        assert_eq(on_arg, errors)
+    }
+}
+
+// The `Self` of an impl binds at the `{` of its body, so every `Self` in the header is
+// SelfOutsideTraitOrImpl (E0569), one error at each `Self` token (sections/03_types.md, `Self`
+// in an impl header). The header is the trait, the target type, the type arguments of both,
+// the binders with their bounds and the `where` clause. The error has the header label, and
+// its help writes what to put in place of `Self`. The refused `Self` gets no second error. A
+// trait header and an impl body keep `Self`.
+
+// Each error as "name line:col-end: message | help | label", in report order.
+fn self_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_self_outside_a_trait_or_impl_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {d.label}")
+        }
+    }
+    out
+}
+
+fn all_self_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    self_errors_of(src).join(" || ")
+}
+
+// Four lines that every program below starts with, so its impl is on line 5.
+fn prelude() -> Str {
+    "trait Tr \{ fn m(self) -> Int }\ntrait Tg[T] \{ fn g(self) -> Int }\ntype Point \{ x: Int }\ntype Box[T] \{ v: T }\n"
+}
+
+fn with_impl(header: Str, body: Str) -> Str {
+    "{prelude()}{header} \{ {body} }\nfn main() \{}\n"
+}
+
+// The error E0569 reports at line:col for a `Self` in an impl header, with `help`.
+fn refused_in_impl_header_at(line: Int, col: Int, help: Str) -> Str {
+    "SelfOutsideTraitOrImpl {line}:{col}-{col + 4}: `Self` in an impl header | {help} | an impl header names its type, so `Self` is not bound here"
+}
+
+fn for_target() -> Str { "write the type the impl is for in place of `Self`" }
+
+fn write_type(text: Str) -> Str { "write the type: `{text}`" }
+
+test "a Self target is e0569 at the Self token and nothing more" {
+    let src = with_impl("impl Tr for Self", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 13, for_target()))
+}
+
+test "a Self type argument of the target is e0569" {
+    let src = with_impl("impl Tr for Box[Self]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 17, for_target()))
+}
+
+test "each Self token in a nested target gets its own error" {
+    let src = with_impl("impl Tr for Map[Self, List[Self]]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), "{refused_in_impl_header_at(5, 17, for_target())} || {refused_in_impl_header_at(5, 28, for_target())}")
+}
+
+test "a Self target on its own line is reported at that line" {
+    let src = "{prelude()}impl Tr\n    for Self \{ fn m(self) -> Int \{ 1 } }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(6, 9, for_target()))
+}
+
+test "a Self trait name is e0569 and not an undefined trait" {
+    let src = with_impl("impl Self for Point", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 6, "write the name of the trait the impl implements"))
+}
+
+// Blink has no inherent impls, so the name after `impl` is a trait.
+test "a Self impl with no for is e0569 and its help asks for a trait" {
+    let src = with_impl("impl Self", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 6, "write the name of the trait the impl implements"))
+}
+
+test "a Self trait with a Self type argument gets no help that writes Self again" {
+    let src = with_impl("impl Self[Self] for Point", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), "{refused_in_impl_header_at(5, 6, "write the name of the trait the impl implements")} || {refused_in_impl_header_at(5, 11, for_target())}")
+}
+
+// The rewrite the help gives overlaps the provided `impl From[T] for T`, and that is the
+// program's own error, not a second error for the refused `Self`.
+test "a Self type argument of the trait is e0569 and its help writes the target" {
+    let src = with_impl("impl From[Self] for Point", "fn from(p: Point) -> Point \{ p }")
+    let overlap = "OverlappingImpls 5:1-0: impl of `From` for `Point` overlaps the compiler-provided `impl From[T] for T`; Blink does not support specialization | a type already converts to itself; narrow the source so it can never be the receiver | "
+    assert_eq(all_self_errors(src), "{refused_in_impl_header_at(5, 11, write_type("From[Point]"))} || {overlap}")
+}
+
+test "a Self argument of a user trait is e0569" {
+    let src = with_impl("impl Tg[Self] for Point", "fn g(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 9, write_type("Tg[Point]")))
+}
+
+test "a Self inside a function type argument is e0569" {
+    let src = with_impl("impl Tg[fn(Self) -> Int] for Point", "fn g(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 12, write_type("Tg[fn(Point) -> Int]")))
+}
+
+test "a Self as a function type's return is e0569" {
+    let src = with_impl("impl Tg[fn() -> Self] for Point", "fn g(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 17, write_type("Tg[fn() -> Point]")))
+}
+
+test "a Self that qualifies a name is e0569 at the Self token" {
+    let src = with_impl("impl Tg[Self.Item] for Point", "fn g(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 9, "write a type in place of `Self.Item`"))
+}
+
+test "a Self with type arguments of its own gets a help with no rewrite" {
+    let src = with_impl("impl Tg[Self[Int]] for Point", "fn g(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 9, for_target()))
+}
+
+test "a Self where subject is e0569 and its help writes the clause" {
+    let src = with_impl("impl Tr for Point where Self: Eq", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 25, write_type("where Point: Eq")))
+}
+
+test "a Self where subject of a generic impl writes the target with its binder" {
+    let src = with_impl("impl[T] Tr for Box[T] where Self: Eq", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 29, write_type("where Box[T]: Eq")))
+}
+
+test "a Self inside a where subject is e0569 and its help writes the clause" {
+    let src = with_impl("impl[T] Tr for Box[T] where Box[Self]: Eq", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 33, write_type("where Box[Box[T]]: Eq")))
+}
+
+test "a Self in the bound of a type subject writes the subject in its help" {
+    let src = with_impl("impl[T] Tr for Box[T] where Box[T]: Tg[Self]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 40, write_type("where Box[T]: Tg[Box[T]]")))
+}
+
+test "a Self in a where bound is e0569" {
+    let src = with_impl("impl[T] Tr for Box[T] where T: Tg[Self]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 35, write_type("where T: Tg[Box[T]]")))
+}
+
+test "a Self that qualifies a name in a where bound gets a help with no rewrite" {
+    let src = with_impl("impl[T] Tr for Box[T] where T: Tg[Self.Item]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 35, "write a type in place of `Self.Item`"))
+}
+
+test "a Self in a binder bound is e0569" {
+    let src = with_impl("impl[T: Tg[Self]] Tr for Box[T]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 12, write_type("[T: Tg[Box[T]]]")))
+}
+
+// The target is a type, so it cannot stand where a trait goes.
+test "a Self that is a binder bound asks for a trait" {
+    let src = with_impl("impl[T: Self] Tr for Box[T]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 9, "write the name of a trait in place of `Self`"))
+}
+
+test "a Self that is a where bound asks for a trait" {
+    let src = with_impl("impl Tr for Point where Point: Self", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 32, "write the name of a trait in place of `Self`"))
+}
+
+test "a binder named Self is e0569 and so is its use in the target" {
+    let src = with_impl("impl[Self] Tr for Box[Self]", "fn m(self) -> Int \{ 1 }")
+    assert_eq(all_self_errors(src), "{refused_in_impl_header_at(5, 6, "give the binder another name, such as `T`")} || {refused_in_impl_header_at(5, 23, for_target())}")
+}
+
+test "an impl whose Self has a known target is checked at that target" {
+    let src = "{prelude()}impl Tg[Self] for Point \{ fn g(self) -> Int \{ self.x } }\nfn main() \{\n    let _n = Point \{ x: 1 }.g()\n}\n"
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 9, write_type("Tg[Point]")))
+}
+
+test "an impl whose Self has a known target still reports an error in its body" {
+    let src = with_impl("impl Tg[Self] for Point", "fn g(self) -> Int \{ self.y }")
+    let no_field = "NoSuchField 5:47-0: `Point` has no field `y` | use a declared field, or add the field to the type | "
+    assert_eq(all_self_errors(src), "{refused_in_impl_header_at(5, 9, write_type("Tg[Point]"))} || {no_field}")
+}
+
+// The parser gives a Closeable impl a BlockHandler impl with copies of its binders.
+test "a Closeable impl with a known target is checked at that target with no second error" {
+    let src = "{prelude()}impl[T: Tg[Self]] Closeable for Box[T] \{ fn close(self) \{} }\nimpl Tg[Box[Int]] for Int \{ fn g(self) -> Int \{ 1 } }\nfn main() \{\n    with Box \{ v: 1 } as _b \{}\n}\n"
+    assert_eq(all_self_errors(src), refused_in_impl_header_at(5, 12, write_type("[T: Tg[Box[T]]]")))
+}
+
+test "a trait header keeps Self in its supertrait clause" {
+    let src = "trait Tg[T] \{ fn g(self) -> Int }\ntrait Sb2: Tg[Self] \{ fn s(self) -> Int }\ntype Point \{ x: Int }\nimpl Tg[Point] for Point \{ fn g(self) -> Int \{ self.x } }\nimpl Sb2 for Point \{ fn s(self) -> Int \{ self.x + 1 } }\nfn main() \{\n    let p = Point \{ x: 1 }\n    let _n = p.s() + p.g()\n}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+test "an impl body keeps Self in its signatures and its locals" {
+    let src = "{prelude()}impl Tr for Point \{\n    fn m(self) -> Int \{\n        let q: Self = self\n        q.x\n    }\n}\nimpl From[Int] for Point \{ fn from(x: Int) -> Self \{ Point \{ x: x } } }\nfn main() \{\n    let p = Point.from(4)\n    let _n = p.m()\n}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+// `Self` names the implementing type, so it is valid only in a trait declaration and in an impl
+// block (sections/03_types.md, The `Self` Type). Every other `Self` is SelfOutsideTraitOrImpl
+// (E0569), with one error at each `Self` token: in a type position (a signature, a local, a
+// field, a payload, an alias, an effect operation, a bound, a type argument) and in a value path
+// (`Self.x`, `Self(..)`, `Self { .. }`, a `Self.V` pattern). The refused `Self` takes the error
+// type, so no second error follows it.
+
+// The error E0569 reports at line:col, as errors_of formats it.
+fn refused_outside_at(line: Int, col: Int) -> Str {
+    "SelfOutsideTraitOrImpl {line}:{col}-{col + 4}: `Self` outside trait or impl |  | `Self` is only valid inside trait declarations and impl blocks"
+}
+
+test "a free fn return type of Self is e0569 at the Self token" {
+    let src = "fn zzclone() -> Self \{ 42 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 17))
+}
+
+test "each Self token in a free fn signature gets its own error" {
+    let src = "fn two(a: Self) -> Self \{ a }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "{refused_outside_at(1, 11)} || {refused_outside_at(1, 20)}")
+}
+
+test "a local annotated Self is e0569 and its use reports nothing more" {
+    let src = "fn main() \{\n    let a: Self = 1\n    let _b = a == 1\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(2, 12))
+}
+
+test "a parameter of type Self compared with itself reports only e0569" {
+    let src = "fn f(a: Self) -> Bool \{ a == a }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 9))
+}
+
+test "a Self value path in a free fn is e0569" {
+    let src = "fn main() \{\n    let _s = Self.len\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(2, 14))
+}
+
+test "a static call on a Self head in a free fn is e0569" {
+    let src = "fn main() \{\n    let _s = Self.len()\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(2, 14))
+}
+
+test "a call of Self in a free fn is e0569" {
+    let src = "fn main() \{\n    let _s = Self(1)\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(2, 14))
+}
+
+test "a Self struct literal in a free fn is e0569" {
+    let src = "type P \{ a: Int }\nfn main() \{\n    let _p = Self \{ a: 1 }\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 14))
+}
+
+test "a Self pattern in a free fn is e0569" {
+    let src = "type R \{ A, B }\nfn main() \{\n    let r = R.A\n    match r \{\n        Self.A => io.println(\"a\")\n        _ => io.println(\"b\")\n    }\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(5, 9))
+}
+
+test "a Self struct pattern in a free fn is e0569 and nothing more" {
+    let src = "type Pt \{ x: Int }\nfn main() \{\n    let p = Pt \{ x: 1 }\n    match p \{\n        Self \{ x } => io.println(\"\{x}\")\n    }\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(5, 9))
+}
+
+test "a Self key of a Map or a Set in a free fn is e0569 and nothing more" {
+    let src = "fn f(m: Map[Self, Int], s: Set[Self]) -> Int \{ 1 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "{refused_outside_at(1, 13)} || {refused_outside_at(1, 32)}")
+}
+
+test "a Self associated type outside a trait or impl is e0569" {
+    let src = "fn f(a: Self.Item) -> Int \{ 1 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 9))
+}
+
+test "a Self value path in a global is e0569" {
+    let src = "let g = Self.foo\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 9))
+}
+
+test "an effect operation parameter of type Self is e0569" {
+    let src = "effect Store \{\n    effect Put \{\n        fn put(x: Self) -> Int\n    }\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 19))
+}
+
+test "a Self in a fn type parameter is e0569" {
+    let src = "fn p(a: fn() -> Self) -> Int \{ 1 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 17))
+}
+
+test "a Self in a fn type nested in a generic argument is e0569" {
+    let src = "fn q(a: List[fn() -> Self]) -> Int \{ 1 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 22))
+}
+
+test "a top-level type alias of Self is e0569" {
+    let src = "type Al = Self\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 11))
+}
+
+test "a struct field of type Self is e0569" {
+    let src = "type S \{ a: Self }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 13))
+}
+
+test "an enum payload of type Self is e0569" {
+    let src = "type E \{ A(Self), B }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 12))
+}
+
+test "a local annotated Self in a test block is e0569" {
+    let src = "fn main() \{}\ntest \"t\" \{\n    let a: Self = 1\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 12))
+}
+
+test "a closure parameter of type Self in a free fn is e0569" {
+    let src = "fn main() \{\n    let _f = fn(a: Self) -> Int \{ 1 }\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(2, 20))
+}
+
+test "a Self type argument of a call in a free fn is e0569" {
+    let src = "fn id[T](x: T) -> T \{ x }\nfn main() \{\n    let _a = id[Self](1)\n}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 17))
+}
+
+test "a Self argument of a bound on a free fn type parameter is e0569" {
+    let src = "trait Tr[X] \{\n    fn t(self, x: X) -> Int\n}\nfn h[T: Tr[Self]](t: T) -> Int \{ 1 }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(4, 12))
+}
+
+test "a Self argument of a bound on a type's type parameter is e0569" {
+    let src = "trait Tr[X] \{\n    fn t(self, x: X) -> Int\n}\ntype K[T: Tr[Self]] \{ v: T }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(4, 14))
+}
+
+test "a global annotated Self is e0569" {
+    let src = "let g: Self = 1\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(1, 8))
+}
+
+test "a Self field type that ends its line is e0569 at the Self token" {
+    let src = "type S \{\n    a: Int,\n    b: Self\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 8))
+}
+
+test "a Self parameter type that ends its line is e0569 at the Self token" {
+    let src = "fn f(\n    a: Int,\n    b: Self\n) -> Int \{ a }\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), refused_outside_at(3, 8))
+}
+
+// Guards: `Self` in a trait declaration and in an impl block stays legal.
+
+test "Self in a trait signature and a trait default body reports nothing" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn twice(self, other: Self) -> Self \{\n        let o: Self = other\n        o\n    }\n    fn one() -> Self \{ Self.mk(1) }\n}\ntype Sq \{ side: Int }\nimpl Mk for Sq \{\n    fn mk(side: Int) -> Sq \{ Sq \{ side: side } }\n    fn twice(self, other: Self) -> Self \{ other }\n    fn one() -> Self \{ Self.mk(1) }\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+test "Self in an impl signature, local, closure and static call reports nothing" {
+    let src = "trait Mk \{\n    fn mk(side: Int) -> Self\n    fn grow(self) -> Self\n}\ntype Sq \{ side: Int }\nimpl Mk for Sq \{\n    fn mk(side: Int) -> Self \{ Sq \{ side: side } }\n    fn grow(self) -> Self \{\n        let x: Self = Self.mk(self.side + 1)\n        let pick = fn(a: Self, b: Self) -> Self \{ if a.side > b.side \{ a } else \{ b } }\n        let fs: List[fn() -> Self] = []\n        let _n = fs.len()\n        pick(x, self)\n    }\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+test "Self in a generic impl and a trait with a supertrait reports nothing" {
+    let src = "trait Base \{\n    fn base(self) -> Self\n}\ntrait Wrap: Base \{\n    fn wrap(self) -> Self\n}\ntype Bx[T] \{ v: T }\nimpl[T] Base for Bx[T] \{\n    fn base(self) -> Self \{ self }\n}\nimpl[T] Wrap for Bx[T] \{\n    fn wrap(self) -> Self \{\n        let s: Self = self.base()\n        s\n    }\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+test "a Self variant pattern in an impl on an enum reports nothing" {
+    let src = "type Color \{ Red, Rgb(Int) }\ntrait Shown \{\n    fn shown(self) -> Str\n}\nimpl Shown for Color \{\n    fn shown(self) -> Str \{\n        match self \{\n            Self.Red => \"red\"\n            Self.Rgb(n) => \"rgb \{n}\"\n        }\n    }\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+test "a Self associated type in a trait signature reports nothing" {
+    let src = "trait Bag \{\n    fn first(self) -> Self.Item\n}\nfn main() \{}\n"
+    assert_eq(all_self_errors(src), "")
+}
+
+// `Self { .. }` in an impl is refused by its own rule (Self is not a constructor), and a
+// `Self { x }` struct pattern has its own open question; neither may be E0569.
+test "a Self struct literal and a Self struct pattern in an impl are not e0569" {
+    let lit = "trait Mk \{\n    fn mk(side: Int) -> Self\n}\ntype Sq \{ side: Int }\nimpl Mk for Sq \{\n    fn mk(side: Int) -> Self \{ Self \{ side: side } }\n}\nfn main() \{}\n"
+    let lit_errors = all_self_errors(lit)
+    assert(!lit_errors.contains("SelfOutsideTraitOrImpl"), lit_errors)
+    let pat = "type Pt \{ x: Int }\ntrait Shown \{\n    fn shown(self) -> Str\n}\nimpl Shown for Pt \{\n    fn shown(self) -> Str \{\n        match self \{\n            Self \{ x } => \"pt \{x}\"\n        }\n    }\n}\nfn main() \{}\n"
+    let pat_errors = all_self_errors(pat)
+    assert(!pat_errors.contains("SelfOutsideTraitOrImpl"), pat_errors)
+}
+
+// In a trait default body `Self` is abstract: the trait does not know the fields or the
+// variants of the type that implements it (sections/03_types.md, `Self` as the head of a value
+// path or a pattern). So a build form or a pattern that `Self` heads is SelfShapeInDefaultBody
+// (E0570), with one error at the `Self` token and no second error after it. A static call
+// `Self.f()` follows the guarantee set: legal when the trait declares `f`, else E0305.
+//
+// The traits here have no impl: an impl must write each default method today, and these
+// rows test only the check of the default body at the trait.
+
+// Each error as "name line:col-end: message | help | label | notes", in report order.
+fn self_shape_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_self_shape_in_a_trait_default_body_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {d.label} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+fn all_self_shape_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    self_shape_errors_of(src).join(" || ")
+}
+
+// The error E0570 reports at line:col, as errors_of formats it.
+fn shape_refused_at(line: Int, col: Int) -> Str {
+    "SelfShapeInDefaultBody {line}:{col}-{col + 4}: `Self` is abstract in a trait default body | declare `fn make() -> Self` in the trait and call `Self.make()` | `Self` is abstract in a trait default body; it has no fields or variants to build or match | the same form compiles in an impl body, where `Self` is the target type"
+}
+
+// A trait over a fieldless enum shape, with `body` as the default method `go`.
+fn with_default(body: Str) -> Str {
+    "trait Mk \{\n    fn make() -> Self\n{body}\n}\n\nfn main() \{}\n"
+}
+
+test "a payload-less variant build Self.V in a default body is e0570 at Self" {
+    let src = with_default("    fn origin() -> Self \{ Self.Low }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(3, 27))
+}
+
+test "a variant build with a payload Self.V(..) in a default body is e0570 at Self" {
+    let src = with_default("    fn high() -> Self \{ Self.High(2) }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(3, 25))
+}
+
+test "a struct build with labels in a default body is e0570 at Self" {
+    let src = with_default("    fn pair() -> Self \{ Self \{ x: 0 } }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(3, 25))
+}
+
+test "a struct build with no labels in a default body is e0570 at Self" {
+    let src = with_default("    fn blank() -> Self \{ Self \{} }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(3, 26))
+}
+
+test "a call of Self in a default body is e0570 at Self" {
+    let src = with_default("    fn wrap() -> Self \{ Self(1) }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(3, 25))
+}
+
+test "a Self.V pattern in a default body is e0570 and the match reports nothing more" {
+    let src = with_default("    fn is_low(self) -> Bool \{\n        match self \{\n            Self.Low => true\n            _ => false\n        }\n    }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(5, 13))
+}
+
+test "a Self.V(..) pattern in a default body is e0570 and its binder reports nothing more" {
+    let src = with_default("    fn level(self) -> Int \{\n        match self \{\n            Self.High(k) => k + 1\n            _ => 0\n        }\n    }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(5, 13))
+}
+
+test "a Self struct pattern in a match of a default body is e0570" {
+    let src = with_default("    fn has_x(self) -> Bool \{\n        match self \{\n            Self \{ x } => x == 0\n        }\n    }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(5, 13))
+}
+
+test "a Self build inside a closure of a default body is e0570" {
+    let src = with_default("    fn later() -> Self \{\n        let f = fn() -> Self \{ Self.Low }\n        f()\n    }")
+    assert_eq(all_self_shape_errors(src), shape_refused_at(4, 32))
+}
+
+test "each Self build in one default body gets its own error" {
+    let src = with_default("    fn both(n: Int) -> Self \{ if n == 0 \{ Self.Low } else \{ Self.High(n) } }")
+    assert_eq(all_self_shape_errors(src), "{shape_refused_at(3, 43)} || {shape_refused_at(3, 61)}")
+}
+
+test "a static call of a trait fn through Self in a default body is legal" {
+    let src = with_default("    fn twice() -> List[Self] \{ [Self.make(), Self.make()] }")
+    assert_eq(all_self_shape_errors(src), "")
+}
+
+test "a static call of a fn the trait does not declare is still e0305" {
+    let src = with_default("    fn other() -> Self \{ Self.nope() }")
+    let errors = self_shape_errors_of(src)
+    assert_eq(errors.len(), 1)
+    assert(errors.get(0).unwrap().starts_with("UnlicensedSelfOperation 3:26"))
+}
+
+test "a Self build in a free fn is still e0569, not e0570" {
+    let src = "fn main() \{\n    let _l = Self.Low\n}\n"
+    let errors = self_shape_errors_of(src)
+    assert_eq(errors.len(), 1)
+    assert(errors.get(0).unwrap().starts_with("SelfOutsideTraitOrImpl 2:14-18"))
+}
+
+test "a path through an associated type of Self in a default body is no e0570" {
+    let src = "trait Bag \{\n    type Item\n    fn mk(self) -> Self.Item \{ Self.Item.default() }\n}\n\nfn main() \{}\n"
+    for e in self_shape_errors_of(src) { assert(!e.starts_with("SelfShapeInDefaultBody")) }
+}
+
+// Two types that print the same are still two types. A type parameter is identified by the
+// binder that declares it, so an impl binder spelled like a declared type gives the contract
+// check an actual and an expected whose renderings are identical. Reported as-is the sentence
+// reads "has type Zt, expected Zt", which tells the programmer nothing.
+//
+// The repair is in the diagnostic, not in the rendering: type_to_str keeps one string per
+// type identity, and the message adds where each type comes from only when the two strings
+// collide.
+
+fn first_message(name: Str) -> Str {
+    for d in diag_entries {
+        if d.name == name { return d.message }
+    }
+    ""
+}
+
+// A declared struct and an impl type parameter that share a spelling. The trait names the
+// struct; the impl names its own binder.
+fn collide_src() -> Str {
+    let mut s = "type Zt \{ n: Int }\n"
+    s = s.concat("trait Zzsame \{ fn zzsame(self, p: Zt) -> Int }\n")
+    s = s.concat("impl[Zt] Zzsame for List[Zt] \{ fn zzsame(self, p: Zt) -> Int \{ 0 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    s
+}
+
+test "a contract mismatch between two types of the same spelling is still reported" {
+    typecheck_source("build/zz_contract_same.bl", collide_src())
+    let m = first_message("TraitContractParamMismatch")
+    if m == "" {
+        io.println("FAIL: no TraitContractParamMismatch diagnostic for a same-spelling mismatch")
+        for d in diag_entries { io.println("  {d.name}: {d.message}") }
+    }
+    assert(m != "")
+}
+
+test "the two types are told apart in the message" {
+    typecheck_source("build/zz_contract_same2.bl", collide_src())
+    let m = first_message("TraitContractParamMismatch")
+    if m.contains("has type `Zt`, expected `Zt`") {
+        io.println("FAIL: the two types render the same and the message adds nothing:")
+        io.println("  {m}")
+    }
+    assert(m.contains("has type `Zt`, expected `Zt`") == false)
+}
+
+test "the message says which of the two is the type parameter" {
+    typecheck_source("build/zz_contract_same3.bl", collide_src())
+    let m = first_message("TraitContractParamMismatch")
+    if m.contains("type parameter") == false {
+        io.println("FAIL: the message does not name the type parameter:")
+        io.println("  {m}")
+    }
+    assert(m.contains("type parameter"))
+}
+
+// The qualifier is added only where it is needed. An ordinary mismatch between two types
+// that already print differently keeps the plain sentence.
+test "a mismatch between types that already read differently is left alone" {
+    let mut s = "trait Zzplain \{ fn zzplain(self, p: Int) -> Int }\n"
+    s = s.concat("impl Zzplain for Str \{ fn zzplain(self, p: Str) -> Int \{ 0 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_contract_plain.bl", s)
+    let m = first_message("TraitContractParamMismatch")
+    if m.contains("has type `Str`, expected `Int`") == false {
+        io.println("FAIL: plain mismatch sentence changed:")
+        io.println("  {m}")
+    }
+    assert(m.contains("has type `Str`, expected `Int`"))
+    assert(m.contains("type parameter") == false)
+}
+
+// A trait whose signature names an unknown type is reported once at the trait, and its
+// impls are spared a contract error measured against the salvaged signature. That record
+// belongs to one check. A long-lived process (the daemon, the LSP) checks many programs,
+// and a record left over from an earlier one silenced a real contract error in a later
+// program that declares a well-formed trait under the same name.
+
+fn contract_errors(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.name == name { n = n + 1 }
+    }
+    n
+}
+
+fn report_names() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        out = out.concat("[{d.severity}] {d.name}: {d.message}\n")
+    }
+    out
+}
+
+test "a parameter contract error is reported after an earlier check poisoned a same-named trait" {
+    typecheck_source("build/trait_poison_param_a.bl", "trait Qpz \{ fn qpz(self, p: Zt) -> Int }\nfn main() \{ }\n")
+    let mut s = "trait Qpz \{ fn qpz(self, p: Int) -> Int }\n"
+    s = s.concat("type Qw \{ n: Int }\n")
+    s = s.concat("impl Qpz for Qw \{ fn qpz(self, p: Str) -> Int \{ 1 } }\n")
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/trait_poison_param_b.bl", s)
+    assert(contract_errors("TraitContractParamMismatch") == 1, "want one TraitContractParamMismatch, got:\n{report_names()}")
+}
+
+test "a return contract error is reported after an earlier check poisoned a same-named trait" {
+    typecheck_source("build/trait_poison_ret_a.bl", "trait Qpr \{ fn qpr(self) -> Zt }\nfn main() \{ }\n")
+    let mut s = "trait Qpr \{ fn qpr(self) -> Int }\n"
+    s = s.concat("type Qv \{ n: Int }\n")
+    s = s.concat("impl Qpr for Qv \{ fn qpr(self) -> Str \{ \"x\" } }\n")
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/trait_poison_ret_b.bl", s)
+    assert(contract_errors("TraitContractReturnMismatch") == 1, "want one TraitContractReturnMismatch, got:\n{report_names()}")
+}
+
+// A trait method signature is a written type position like any other, so a name in it must
+// resolve to something. An undeclared name used to be minted as a free type variable in
+// silence, which gave the trait a parameter no caller could ever solve and let an impl
+// satisfy the contract by accident.
+//
+// The acceptance set is the one the impl header already uses, plus what only a trait has:
+// `Self`, the trait's own type parameters, an associated type reached through `Self`, and
+// the method's own type parameters. An effect name written as a phantom context is not a
+// type and is not read as one.
+
+// Exactly one error, of `name`, whose message names `needle`. The message text itself is
+// not pinned here: this proves the name is reported, not how the sentence reads.
+fn assert_one_error_naming(label: Str, name: Str, needle: Str) ! IO.Print {
+    let errs = error_messages()
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == name && d.message.contains(needle) { hits = hits + 1 }
+    }
+    if hits != 1 || errs.len() != 1 {
+        io.println("FAIL: {label}: want exactly one {name} naming '{needle}', got:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(hits == 1)
+    assert(errs.len() == 1)
+}
+
+test "an undeclared name inside a container in a trait parameter is an unknown type" {
+    let mut s = "trait Zzuk \{ fn zzuk(self, peers: List[Zt]) -> Int }\n"
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_trait_unknown_a.bl", s)
+    assert_one_error_naming("List[Zt] in a trait parameter", "UnknownType", "Zt")
+}
+
+test "a bare undeclared name in a trait parameter is an unknown type" {
+    let mut s = "trait Zzuk \{ fn zzuk(self, peer: Zt) -> Int }\n"
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_trait_unknown_b.bl", s)
+    assert_one_error_naming("bare Zt in a trait parameter", "UnknownType", "Zt")
+}
+
+test "an undeclared name in a trait return type is an unknown type" {
+    let mut s = "trait Zzuk \{ fn zzuk(self) -> Zt }\n"
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_trait_unknown_c.bl", s)
+    assert_one_error_naming("Zt in a trait return", "UnknownType", "Zt")
+}
+
+// The accidental pass this closes: nothing binds the trait's `T`, so the impl matched it
+// only because every `T` in the program was one type. The error must arrive at the trait,
+// where the name is undeclared, and not as a contract mismatch at the impl.
+test "an impl no longer covers for an undeclared name in the trait it implements" {
+    let mut s = "trait Zzuk \{ fn zzuk(self, peers: List[Zt]) -> Int }\n"
+    s = s.concat("impl[Zt] Zzuk for List[Zt] \{ fn zzuk(self, peers: List[Zt]) -> Int \{ peers.len() } }\n")
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_trait_unknown_d.bl", s)
+    assert_one_error_naming("undeclared T covered by the impl binder", "UnknownType", "Zt")
+}
+
+// Everything a trait signature is allowed to name, in one trait, so a fix that reports the
+// undeclared name cannot pay for it by rejecting the legal set.
+test "a trait signature may name its own parameters, Self, an associated type, and declared types" {
+    let mut s = "type Zbag \{ n: Int }\n"
+    s = s.concat("trait Zzok[T] \{\n")
+    s = s.concat("    type Out\n")
+    s = s.concat("    fn zzok(self, a: T, b: Zbag, c: Int, d: List[T], e: Map[Str, Zbag]) -> Self\n")
+    s = s.concat("    fn zzout(self) -> Self.Out\n")
+    s = s.concat("    fn zzown[U](self, u: U) -> Int\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ }\n")
+    typecheck_source("build/zz_trait_unknown_e.bl", s)
+    assert_no_errors("the legal set of names in a trait signature")
+}
