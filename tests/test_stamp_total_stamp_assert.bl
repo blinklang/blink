@@ -1,0 +1,441 @@
+// How the total-stamp assert decides which nodes must carry a type, by name position, module and
+// scope, and what it reports. The sections share one file so that the corpus builds and links the
+// compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, tc_stamp_program, TypeCheck, tc_name_position_is_value, tc_lookup_node_tid,
+    tc_tid_is_concrete,
+}
+import parser.{
+    node_count, node_push, node_kind, node_name, node_body, node_stmts, sublist_push,
+    new_sublist, finalize_sublist, Parse, node_value_child_ids,
+}
+import ast.{NodeKind, AstNode}
+import diagnostics.{diag_count, diag_ice_count, diag_reset, diag_entries, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import std.fs
+
+// Whether a name position holds an item depends on the module the position sits in: two
+// modules may each declare a type `ZzHue`, and a third module that neither declares nor
+// imports one has no item under that spelling. The stamp assert may answer the item-table
+// half once per spelling only within one module. Each row grafts an untyped `ZzHue` qualifier
+// into bodies of those modules and pins the exact report.
+//
+// The pass reports the first offending node per kind, so a row with two grafts shows only the
+// first one the walk reaches. The two-graft rows therefore run under both import orders of the
+// main file, which flips the order the walk reaches the modules in: an answer carried from the
+// declaring module to the other one excuses the hole in at least one of them.
+//
+// The holes are grafted, because a hole in clean source is what the pass exists to make
+// impossible; the section on a spelling that repeats says more.
+
+fn hue_module(variant_a: Str, variant_b: Str, f: Str, n: Int) -> Str {
+    let mut s = "pub type ZzHue \{\n    {variant_a}\n    {variant_b}\n}\n\n"
+    s = s.concat("pub fn {f}() -> Int \{\n    let zzh = ZzHue.{variant_a}\n    match zzh \{\n")
+    s = s.concat("        {variant_a} => {n}\n        {variant_b} => 0\n    }\n}\n")
+    s
+}
+
+fn compile_probe_type_name(dir: Str, gamma_first: Bool) -> Int ! FS, Process, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let _ = process.run("rm", ["-rf", dir]).unwrap()
+        let _ = process.run("mkdir", ["-p", "{dir}/src"]).unwrap()
+        fs.write("{dir}/src/zzalpha.bl", hue_module("ZzRed", "ZzGreen", "zzmake_a", 1)).unwrap()
+        fs.write("{dir}/src/zzbeta.bl", hue_module("ZzBlue", "ZzGray", "zzmake_b", 3)).unwrap()
+        fs.write("{dir}/src/zzgamma.bl", "pub fn zzmake_c() -> Int \{\n    5\n}\n").unwrap()
+        let declaring = "import zzalpha.\{zzmake_a}\nimport zzbeta.\{zzmake_b}\n"
+        let other = "import zzgamma.\{zzmake_c}\n"
+        let mut main = if gamma_first { "{other}{declaring}\n" } else { "{declaring}{other}\n" }
+        main = main.concat("fn main() \{\n    io.println(\"\{zzmake_a()} \{zzmake_b()} \{zzmake_c()}\")\n}\n")
+        fs.write("{dir}/src/main.bl", main).unwrap()
+        diag_reset()
+        let program = compile_to_program("{dir}/src/main.bl", 1)
+        check_types(program)
+        assert_eq(diag_count, 0)
+        let _ = process.run("rm", ["-rf", dir]).unwrap()
+        program
+    }
+}
+
+fn body_of(f: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == f { return node_body(i) }
+        i = i + 1
+    }
+    -1
+}
+
+// `ZzHue.zzfield` on line `line`, the untyped qualifier at column 5 and the untyped access at
+// column 9. Above an excused qualifier the access is a hole of its own and reports as a
+// FieldAccess; these rows pin only the qualifier's report.
+fn access_on_type_name(line: Int) -> Int {
+    let q = node_count()
+    node_push(AstNode { kind: NodeKind.Ident, name: "ZzHue", line: line, col: 5 })
+    let n = node_count()
+    node_push(AstNode { kind: NodeKind.FieldAccess, name: "zzfield", obj: q, line: line, col: 9 })
+    n
+}
+
+// One graft: the access at `line`, appended to the body of the function `f`.
+type Graft { f: Str  line: Int }
+
+// Graft each access in order, run the pass, and answer the internal errors it raised against
+// an Ident as "<message> @<line>:<col>" in report order.
+fn ices_with_type_name(program: Int, grafts: List[Graft]) -> List[Str] {
+    with handler Diag {}, handler Parse {}, handler TypeCheck {} {
+        // sublist_push guards on an open sublist, which only the parser normally holds.
+        let scratch = new_sublist()
+        for g in grafts {
+            let body = body_of(g.f)
+            assert(body != -1)
+            sublist_push(node_stmts(body), access_on_type_name(g.line))
+        }
+        finalize_sublist(scratch)
+        diag_reset()
+        tc_stamp_program(program)
+        assert_eq(diag_count, 0)
+        let mut out: List[Str] = []
+        let mut ices = 0
+        for d in diag_entries {
+            if d.severity == "ice" {
+                ices = ices + 1
+                if d.message.contains("a Ident node") { out.push("{d.name} {d.code}: {d.message} @{d.line}:{d.col}") }
+            }
+        }
+        assert_eq(ices, diag_ice_count)
+        out
+    }
+}
+
+fn ice_type_name(line: Int) -> Str {
+    "NodeCarriesNoType I0001: a Ident node reached the end of type checking with no type @{line}:5"
+}
+
+test "a type name position in a module that declares the type is excused" {
+    let program = compile_probe_type_name("build/stamp_module_declaring", false)
+    let got = ices_with_type_name(program, [Graft { f: "zzmake_a", line: 951 }])
+    assert_eq(got, [])
+}
+
+test "a type name position in a module with no such type in scope reports" {
+    let program = compile_probe_type_name("build/stamp_module_undeclaring", false)
+    let got = ices_with_type_name(program, [Graft { f: "zzmake_c", line: 952 }])
+    assert_eq(got, [ice_type_name(952)])
+}
+
+test "each declaring module excuses its own namesake type name" {
+    let program = compile_probe_type_name("build/stamp_module_both_declaring", false)
+    let got = ices_with_type_name(program, [Graft { f: "zzmake_a", line: 961 }, Graft { f: "zzmake_b", line: 962 }])
+    assert_eq(got, [])
+}
+
+test "an excuse in the declaring module does not carry to a module without the type, either order" {
+    for gamma_first in [false, true] {
+        let program = compile_probe_type_name("build/stamp_module_mixed", gamma_first)
+        let got = ices_with_type_name(program, [Graft { f: "zzmake_a", line: 971 }, Graft { f: "zzmake_c", line: 972 }])
+        assert_eq(got, [ice_type_name(972)])
+    }
+}
+
+// One spelling can stand in many name positions of a program, and the stamp assert may answer
+// the item-table half of the question once per spelling. The scope half it may not: a binding
+// shadows an item at ONE position, so the same spelling is an excused item name in one place
+// and a value that must carry a type in another. Each row puts the same item spelling in two
+// name positions of one check, one of them bound as a value, and pins the exact report. Rows
+// run in both walk orders, so an answer carried from the first position to the second is wrong
+// in at least one of them.
+//
+// The holes are grafted onto the body of `main`, because a hole in clean source is what the
+// pass exists to make impossible. Inference records a shadowing binding per node; the graft
+// writes the same record by hand, as inference never sees the grafted nodes.
+
+fn clean_src() -> Str {
+    let mut s = "type ZzShape \{ zzw: Int }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let zzs = ZzShape \{ zzw: 1 }\n")
+    s = s.concat("    io.println(\"\{zzs.zzw}\")\n")
+    s = s.concat("}\n")
+    s
+}
+
+fn compile_probe(path: Str) -> Int ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, clean_src()).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn main_body() -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == "main" { return node_body(i) }
+        i = i + 1
+    }
+    -1
+}
+
+// `<nm>.zzfield` on line `line`, the untyped qualifier at column 5 and the untyped access at
+// column 9. The access is a cascade only from a qualifier that is a hole; above an excused name
+// it reports on its own.
+fn access_on_name_scope(nm: Str, line: Int) -> Int {
+    let q = node_count()
+    node_push(AstNode { kind: NodeKind.Ident, name: nm, line: line, col: 5 })
+    let n = node_count()
+    node_push(AstNode { kind: NodeKind.FieldAccess, name: "zzfield", obj: q, line: line, col: 9 })
+    n
+}
+
+// The same access, with its qualifier recorded as a value: a local bound under `nm` stands
+// between the spelling and the item.
+fn shadowed_access_on(nm: Str, line: Int) -> Int {
+    let n = access_on_name_scope(nm, line)
+    let q = n - 1
+    while tc_name_position_is_value.len() <= q { tc_name_position_is_value.push(0) }
+    tc_name_position_is_value.set(q, 1)
+    n
+}
+
+// Append `stmts` to the body of `main`, run the pass, and answer the internal errors it raised
+// as "<message> @<line>:<col>" in report order.
+fn ices_with(program: Int, stmts: List[Int]) -> List[Str] {
+    with handler Diag {}, handler Parse {}, handler TypeCheck {} {
+        let body = main_body()
+        assert(body != -1)
+        // sublist_push guards on an open sublist, which only the parser normally holds.
+        let scratch = new_sublist()
+        for s in stmts { sublist_push(node_stmts(body), s) }
+        finalize_sublist(scratch)
+        diag_reset()
+        tc_stamp_program(program)
+        assert_eq(diag_count, 0)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "ice" { out.push("{d.name} {d.code}: {d.message} @{d.line}:{d.col}") }
+        }
+        assert_eq(out.len(), diag_ice_count)
+        out
+    }
+}
+
+fn ice(kind: Str, line: Int, col: Int) -> Str {
+    "NodeCarriesNoType I0001: a {kind} node reached the end of type checking with no type @{line}:{col}"
+}
+
+// The walk pops the LAST statement first, so walk order runs the statements backwards.
+
+test "a type name reached first as an item does not excuse a later shadowed one" {
+    let program = compile_probe("build/stamp_scope_type_item_first.bl")
+    let got = ices_with(program, [shadowed_access_on("ZzShape", 951), access_on_name_scope("ZzShape", 952)])
+    assert_eq(got, [ice("FieldAccess", 952, 9), ice("Ident", 951, 5)])
+}
+
+test "a type name reached first as a shadowed value reports, and the later item stays excused" {
+    let program = compile_probe("build/stamp_scope_type_value_first.bl")
+    let got = ices_with(program, [access_on_name_scope("ZzShape", 961), shadowed_access_on("ZzShape", 962)])
+    assert_eq(got, [ice("Ident", 962, 5), ice("FieldAccess", 961, 9)])
+}
+
+test "a module name reached first as an item does not excuse a later shadowed one" {
+    let program = compile_probe("build/stamp_scope_module_item_first.bl")
+    let got = ices_with(program, [shadowed_access_on("io", 971), access_on_name_scope("io", 972)])
+    assert_eq(got, [ice("FieldAccess", 972, 9), ice("Ident", 971, 5)])
+}
+
+test "every position of one spelling is asked on its own: items between shadowed ones" {
+    let program = compile_probe("build/stamp_scope_interleaved.bl")
+    let got = ices_with(program, [
+        access_on_name_scope("ZzShape", 981),
+        shadowed_access_on("ZzShape", 982),
+        access_on_name_scope("ZzShape", 983),
+        shadowed_access_on("ZzShape", 984),
+        access_on_name_scope("ZzShape", 985),
+    ])
+    assert_eq(got, [ice("FieldAccess", 985, 9), ice("Ident", 984, 5)])
+}
+
+test "the shadowed positions alone, with no item position of the spelling, all go unexcused" {
+    let program = compile_probe("build/stamp_scope_all_shadowed.bl")
+    let got = ices_with(program, [shadowed_access_on("ZzShape", 991), shadowed_access_on("ZzShape", 992)])
+    assert_eq(got, [ice("Ident", 992, 5)])
+}
+
+// The total-stamp assert reports a node that denotes a value and carries no type, once per
+// node kind, against the first such node in walk order. A bare Ident in a NAME position (the
+// qualifier of a field access or method call, a callee) is excused when its spelling names an
+// item and nothing is bound under it: it has no value for a type to describe. The same
+// spelling anywhere else, and any other spelling in that position, is a value and reports.
+// An excused name is not a hole, so the untyped access above it is not a cascade from it: the
+// access reports on its own.
+//
+// The holes are grafted onto the body of `main`, because a hole in clean source is what the
+// pass exists to make impossible. Each row pins the exact internal-error text and the order of
+// the reports, so a pass that excuses too much, reports a later node of a kind, or skips a
+// kind turns a row red.
+
+// An untyped literal on line `line`.
+fn lit_at(line: Int) -> Int {
+    let n = node_count()
+    node_push(AstNode { kind: NodeKind.IntLit, line: line, col: 5 })
+    n
+}
+
+// An untyped bare Ident spelled `nm` on line `line`.
+fn ident_at(nm: Str, line: Int) -> Int {
+    let n = node_count()
+    node_push(AstNode { kind: NodeKind.Ident, name: nm, line: line, col: 5 })
+    n
+}
+
+// `<nm>.zzfield` on line `line`, the qualifier at column 5 and the access at column 9; neither
+// carries a type. The access is a cascade only when its qualifier is a hole, that is when the
+// qualifier is not excused as a name.
+fn access_on_untyped_node(nm: Str, line: Int) -> Int {
+    let q = ident_at(nm, line)
+    let n = node_count()
+    node_push(AstNode { kind: NodeKind.FieldAccess, name: "zzfield", obj: q, line: line, col: 9 })
+    n
+}
+
+
+
+test "the clean program raises nothing" {
+    let program = compile_probe("build/stamp_first_per_kind_clean.bl")
+    assert_eq(diag_count, 0)
+    assert_eq(diag_ice_count, 0)
+    assert_eq(ices_with(program, []).len(), 0)
+}
+
+test "an untyped value node reports once, against the first of its kind in walk order" {
+    let program = compile_probe("build/stamp_first_per_kind_lits.bl")
+    // The walk pops the LAST statement first, so walk order runs the statements backwards.
+    let got = ices_with(program, [lit_at(901), lit_at(902), lit_at(903)])
+    assert_eq(got, [ice("IntLit", 903, 5)])
+}
+
+test "a name-position qualifier that names an item is excused, and the access above it reports" {
+    let program = compile_probe("build/stamp_first_per_kind_items.bl")
+    let got = ices_with(program, [access_on_untyped_node("io", 911), access_on_untyped_node("ZzShape", 912)])
+    assert_eq(got, [ice("FieldAccess", 912, 9)])
+}
+
+test "a name-position qualifier with nothing behind its spelling reports as an Ident" {
+    let program = compile_probe("build/stamp_first_per_kind_unbound.bl")
+    let got = ices_with(program, [access_on_untyped_node("zzunbound", 921), access_on_untyped_node("zzother", 922)])
+    assert_eq(got, [ice("Ident", 922, 5)])
+}
+
+test "an item spelling outside a name position is a value and reports" {
+    let program = compile_probe("build/stamp_first_per_kind_bare_item.bl")
+    let got = ices_with(program, [ident_at("io", 931)])
+    assert_eq(got, [ice("Ident", 931, 5)])
+}
+
+test "each kind reports its own first node, in walk order, and excused names stay excused" {
+    let program = compile_probe("build/stamp_first_per_kind_mixed.bl")
+    let got = ices_with(program, [
+        lit_at(941),
+        access_on_untyped_node("zzunbound", 942),
+        access_on_untyped_node("io", 943),
+        lit_at(944),
+        access_on_untyped_node("ZzShape", 945),
+        access_on_untyped_node("zzother", 946),
+        lit_at(947),
+    ])
+    assert_eq(got, [ice("IntLit", 947, 5), ice("Ident", 946, 5), ice("FieldAccess", 945, 9)])
+}
+
+// The total-stamp pass asserts that every block carries a type. A block whose tail is a loop
+// gets its type from that loop, which the row below pins.
+
+fn compile_probe_block_loop(path: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn fn_body_of(nm: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == nm { return node_body(i) }
+        i = i + 1
+    }
+    -1
+}
+
+// Blocks under `root`, and the subset of them carrying no concrete type. The second count is
+// the claim; the first is its non-vacuity guard.
+fn blocks_in(root: Int) -> Int {
+    if root == -1 { return -1 }
+    let mut found = 0
+    let mut stack: List[Int] = [root]
+    while stack.len() > 0 {
+        let n = stack.pop().unwrap()
+        if node_kind(n) == NodeKind.Block { found = found + 1 }
+        let kids = node_value_child_ids(n)
+        let mut i = 0
+        while i < kids.len() {
+            stack.push(kids.get(i).unwrap())
+            i = i + 1
+        }
+    }
+    found
+}
+
+fn untyped_blocks_in(root: Int) -> Int {
+    if root == -1 { return -1 }
+    let mut bad = 0
+    let mut stack: List[Int] = [root]
+    while stack.len() > 0 {
+        let n = stack.pop().unwrap()
+        if node_kind(n) == NodeKind.Block {
+            if tc_tid_is_concrete(tc_lookup_node_tid(n)) == 0 { bad = bad + 1 }
+        }
+        let kids = node_value_child_ids(n)
+        let mut i = 0
+        while i < kids.len() {
+            stack.push(kids.get(i).unwrap())
+            i = i + 1
+        }
+    }
+    bad
+}
+
+// A block whose last statement is a loop produces no value, so the block holds `()`. §2.11: a
+// `for` and a `while` each evaluate to `()`. The tail is accepted as a value-bearing statement
+// by the block-tail rule, and its kind carries no type, so reading a type off it answered
+// "unknown" and left every enclosing block untyped.
+fn loop_tail_src() -> Str {
+    let mut s = "fn zzloopy(zzn: Int) -> Int \{\n"
+    s = s.concat("    let mut zzacc = 0\n")
+    s = s.concat("    match zzn \{\n")
+    s = s.concat("        0 => \{ while zzacc < 3 \{ zzacc = zzacc + 1 } }\n")
+    s = s.concat("        _ => \{ for zzi in [1, 2] \{ zzacc = zzacc + zzi } }\n")
+    s = s.concat("    }\n")
+    s = s.concat("    zzacc\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ let _ = zzloopy(0) }\n")
+    s
+}
+
+test "a block whose tail is a loop carries the unit type" {
+    let _program = compile_probe_block_loop("build/stamp_loop_tail.bl", loop_tail_src())
+    assert(diag_count == 0)
+    assert(diag_ice_count == 0)
+    assert(untyped_blocks_in(fn_body_of("zzloopy")) == 0)
+    assert(blocks_in(fn_body_of("zzloopy")) > 2)
+}
