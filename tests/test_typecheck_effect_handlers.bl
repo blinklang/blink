@@ -1,0 +1,2880 @@
+// How the checker treats effect handlers. The sections share one file so that the corpus builds
+// and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program, check_unused_imports}
+import typecheck.{check_types, TypeCheck, tc_lookup_node_tid, tc_type_str, lookup_named_type}
+import diagnostics.{
+    diag_entries, diag_reset, Diag, DiagEntry, diag_fix_edits, lint_set_override, diag_explain,
+    UNKNOWN_EFFECT,
+}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, node_kind, node_name, node_params, node_methods, node_elements,
+    node_type_ann, sublist_get, sublist_length,
+}
+import ast.{NodeKind}
+import fix_edits.{FixEdit, fix_apply, fix_byte_offset}
+import typecheck_probe_helpers.{sh, typecheck_program, typecheck_source, error_messages}
+import std.fs
+import std.io
+
+// An effect name in `Template[C]` denotes that effect's type (sections/03b_contracts.md §3b.5
+// "The Context Parameter C"). Two contexts are the same only when they name the same
+// declaration: `Template[Shell]` is not `Template[Store]`, one context parameter cannot take both,
+// and a module qualifier or a selective alias names the declared effect.
+
+let LIB: Str = "pub effect Log \{ }\n\npub effect Q \{ }\n\neffect Secret \{ }\n\npub fn cnt(t: Template[Log]) -> Int \{ t.count() }\n"
+
+// Only src/main.bl's reports, and only errors, internal errors and unused imports, so a row
+// reads as the one diagnostic it pins. Each is "code name line:col: message".
+fn main_reports(main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_template_context.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", LIB).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        check_unused_imports()
+        let mut out = ""
+        for d in diag_entries {
+            if d.file == main_path && (d.severity == "error" || d.severity == "ice" || d.name == "UnusedImport") {
+                out = out.concat("{d.code} {d.name} {d.line}:{d.col}: {d.message}\n")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+test "a template of one effect context passed where another is expected is a type error" {
+    let got = main_reports("effect Store \{ }\neffect Shell \{ }\n\nfn sink(t: Template[Store]) -> Int \{ t.count() }\n\nfn cross(t: Template[Shell]) -> Int \{ sink(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 6:44: argument 1 of `sink` expects Template[Store], got Template[Shell]\n")
+}
+
+test "one context parameter given two effect contexts is a type error at the second" {
+    let got = main_reports("effect Store \{ }\neffect Shell \{ }\n\nfn both[C](a: Template[C], b: Template[C]) -> Int \{ a.count() + b.count() }\n\nfn run(x: Template[Store], y: Template[Shell]) -> Int \{ both(x, y) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 6:65: argument 2 of `both` expects Template[Store], got Template[Shell]\n")
+}
+
+test "a template that one use sets to a context is a type error at a use of another" {
+    let got = main_reports("effect Store \{ }\neffect Shell \{ }\n\nfn ident[C](t: Template[C]) -> Template[C] \{ t }\n\nfn take(t: Template[Store]) -> Int \{ t.count() }\n\nfn shell(t: Template[Shell]) -> Int \{ t.count() }\n\nfn main() \{\n    let t = ident(\"a \{1}\")\n    let n = take(t) + shell(t)\n    let _ = n\n}\n")
+    assert_eq(got, "E0300 TypeError 12:29: argument 1 of `shell` expects Template[Shell], got Template[Store]\n")
+}
+
+test "a context named through the module qualifier is the declared effect" {
+    let got = main_reports("import lib\n\nfn take(t: Template[lib.Log]) -> Int \{ lib.cnt(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "an import used only in a Template context is used" {
+    let got = main_reports("import lib\n\nfn take(t: Template[lib.Q]) -> Int \{ t.count() }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a context named by a selective import alias is the declared effect" {
+    let got = main_reports("import lib\nimport lib.\{Log as L}\n\nfn q(t: Template[lib.Log]) -> Template[lib.Log] \{ t }\n\nfn main() \{\n    let t = q(\"x \{1}\")\n    let u: Template[L] = t\n    let _ = lib.cnt(u)\n}\n")
+    assert_eq(got, "")
+}
+
+test "a context named through the qualifier is not another module's effect of a different name" {
+    let got = main_reports("import lib\n\nfn take(t: Template[lib.Q]) -> Int \{ lib.cnt(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 3:46: argument 1 of `lib.cnt` expects Template[lib.Log], got Template[lib.Q]\n")
+}
+
+test "a context that names no declaration is UnknownType" {
+    let got = main_reports("fn take(t: Template[Usr]) -> Int \{ t.count() }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0507 UnknownType 1:21: unknown type `Usr`\n")
+}
+
+test "a context that names a sub-effect the effect does not declare is UnknownType" {
+    let got = main_reports("fn take(t: Template[IO.Bogus]) -> Int \{ t.count() }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0507 UnknownType 1:21: unknown type `IO.Bogus`: `IO` has no sub-effect `Bogus`\n")
+}
+
+test "a private effect named through the module qualifier stays a context" {
+    let got = main_reports("import lib\n\nfn take(t: Template[lib.Secret]) -> Int \{ t.count() }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a context named through the qualifier is that module's effect when the file declares one of that name" {
+    let got = main_reports("import lib\n\neffect Log \{ }\n\nfn theirs(t: Template[lib.Log]) -> Int \{ lib.cnt(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a selective alias names the other module's effect when the file declares one of that name" {
+    let got = main_reports("import lib\nimport lib.\{Log as L}\n\neffect Log \{ }\n\nfn a(t: Template[L]) -> Int \{ lib.cnt(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a context named by the file's own effect is not another module's effect of that name" {
+    let got = main_reports("import lib\n\neffect Log \{ }\n\nfn mine(t: Template[Log]) -> Template[Log] \{ t }\n\nfn main() \{\n    let t = mine(\"x \{1}\")\n    let _ = lib.cnt(t)\n}\n")
+    assert_eq(got, "E0300 TypeError 9:21: argument 1 of `lib.cnt` expects Template[lib.Log], got Template[Log]\n")
+}
+
+test "a bare context that names another module's effect with no import of it is UnknownType" {
+    let got = main_reports("import lib\n\nfn take(t: Template[Q]) -> Int \{ t.count() }\n\nfn main() \{\n    let _ = lib.cnt(\"a\")\n}\n")
+    assert_eq(got, "E0507 UnknownType 3:21: unknown type `Q`\n")
+}
+
+test "a bare context that names another module's private effect is UnknownType" {
+    let got = main_reports("import lib\n\nfn take(t: Template[Secret]) -> Int \{ t.count() }\n\nfn main() \{\n    let _ = lib.cnt(\"a\")\n}\n")
+    assert_eq(got, "E0507 UnknownType 3:21: unknown type `Secret`\n")
+}
+
+test "a sub-effect of the file's own effect is SubEffectAsType when another module declares that name too" {
+    let got = main_reports("import lib\n\neffect Log \{\n    effect W \{ }\n}\n\nfn take(t: Template[Log.W]) -> Int \{ t.count() }\n\nfn main() \{\n    let _ = lib.cnt(\"a\")\n}\n")
+    assert_eq(got, "E0536 SubEffectAsType 7:21: `Log.W` is a sub-effect, which gives no type\n")
+}
+
+test "an operation's own template context names the effect it is declared in" {
+    let got = main_reports("pub effect Tpl \{\n    effect Go \{\n        fn run(t: Template[Tpl]) -> Int\n    }\n}\n\nfn use_it() -> Int ! Tpl \{\n    tpl.run(\"x \{1}\")\n}\n\nfn main() \{\n    let n = with handler Tpl \{\n        fn run(t: Template[Tpl]) -> Int \{ t.count() }\n    } \{\n        use_it()\n    }\n    io.println(\"\{n}\")\n}\n")
+    assert_eq(got, "")
+}
+
+test "a template of one trait context passed where another trait context is expected is a type error" {
+    let got = main_reports("trait Html \{ fn h(self) -> Int }\ntrait Other \{ fn o(self) -> Int }\n\nfn sink(t: Template[Other]) -> Int \{ t.count() }\n\nfn cross(t: Template[Html]) -> Int \{ sink(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 6:43: argument 1 of `sink` expects Template[Other], got Template[Html]\n")
+}
+
+test "a trait context is not an effect context of the same spelling in another module" {
+    let got = main_reports("import lib\n\ntrait Log \{ fn l(self) -> Int }\n\nfn take(t: Template[Log]) -> Int \{ lib.cnt(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 5:44: argument 1 of `lib.cnt` expects Template[lib.Log], got Template[Log]\n")
+}
+
+test "a compiler-known trait context is spelt by its name in a type error" {
+    let got = main_reports("fn want(t: Template[Eq]) -> Int \{ t.count() }\n\nfn take(t: Template[Display]) -> Int \{ want(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 3:45: argument 1 of `want` expects Template[Eq], got Template[Display]\n")
+}
+
+test "a trait context implements no trait, so a bound on the context is not met" {
+    let got = main_reports("trait Html \{ fn h(self) -> Int }\n\nfn need[C: Eq](t: Template[C]) -> Int \{ t.count() }\n\nfn take(t: Template[Html]) -> Int \{ need(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0306 TraitBoundNotSatisfied 5:37: `Html` does not satisfy the Eq bound on type parameter C\n")
+}
+
+test "a trait written as a context type argument is checked as that context" {
+    let got = main_reports("trait Html \{ fn h(self) -> Int }\n\ntrait Css \{ fn c(self) -> Int }\n\nfn ident[C](t: Template[C]) -> Template[C] \{ t }\n\nfn want(t: Template[Css]) -> Int \{ t.count() }\n\nfn main() \{ let _ = want(ident[Html](\"a \{1}\")) }\n")
+    assert_eq(got, "E0300 TypeError 9:26: argument 1 of `want` expects Template[Css], got Template[Html]\n")
+}
+
+test "an alias of a trait is that trait's context, not any context" {
+    let got = main_reports("trait Html \{ fn h(self) -> Int }\n\ntrait Css \{ fn c(self) -> Int }\n\ntype H = Html\n\nfn bad(t: Template[Css]) -> Int \{ t.count() }\n\nfn take(t: Template[H]) -> Int \{ bad(t) }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0300 TypeError 9:38: argument 1 of `bad` expects Template[Css], got Template[Html]\n")
+}
+
+// A with-item on an instance of a generic Closeable type runs the impl's close at that
+// instance (§5.5, §4.7.2), and a polymorphic impl covers only the instances that meet its
+// bounds (§3.6, Polymorphic Trait Implementations). An instance that does not meet them is
+// reported at the item, with the code a failed bound has at a call: E0306, or E0523 for Display.
+// A trait-qualified call to the BlockHandler methods the impl provides is judged the same way.
+// The provided BlockHandler impl copies the receiver, so an error in the receiver is reported
+// once, on the Closeable impl the author wrote, and never names BlockHandler.
+
+// The code and line of each error.
+fn coded_error_lines() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.code} line {d.line}") }
+    }
+    out
+}
+
+// The message of each error.
+fn plain_error_messages() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push(d.message) }
+    }
+    out
+}
+
+fn closeable_errors_of(name: Str, lines: List[Str]) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let text = lines.join("\n")
+    let _ = typecheck_program("build/tc_with_generic_closeable_{name}.bl", "{text}\n")
+    coded_error_lines()
+}
+
+fn names_block_handler(messages: List[Str]) -> Bool {
+    for m in messages {
+        if m.contains("BlockHandler") { return true }
+    }
+    false
+}
+
+fn errors_for(name: Str, impl_head: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let src = [
+        "trait Tag \{ fn tag(self) -> Int }",
+        "impl Tag for Int \{ fn tag(self) -> Int \{ self } }",
+        "type Plain \{ n: Int }",
+        "type Bx[T] \{ v: T }",
+        "{impl_head} \{ fn close(self) \{ } }",
+        "fn main() \{",
+        body,
+        "}",
+        "",
+    ].join("\n")
+    let _ = typecheck_program("build/tc_with_generic_closeable_{name}.bl", src)
+    coded_error_lines()
+}
+
+test "a with-item at an instance that misses a user trait bound of the impl is E0306" {
+    assert_eq(errors_for("user_as", "impl[T: Tag] Closeable for Bx[T]", "    with Bx \{ v: Plain \{ n: 1 } } as b \{ let _n = b.v.n }"), ["E0306 line 7"])
+}
+
+test "a with-item without as at an instance that misses a bound of the impl is reported" {
+    assert_eq(errors_for("user_bare", "impl[T: Tag] Closeable for Bx[T]", "    with Bx \{ v: Plain \{ n: 1 } } \{ let _n = 0 }"), ["E0306 line 7"])
+}
+
+test "a with-item at an instance that misses a where bound of the impl is reported" {
+    assert_eq(errors_for("user_where", "impl[T] Closeable for Bx[T] where T: Tag", "    with Bx \{ v: Plain \{ n: 1 } } as b \{ let _n = b.v.n }"), ["E0306 line 7"])
+}
+
+test "a with-item at an instance that misses a Display bound of the impl is E0523" {
+    assert_eq(errors_for("display", "impl[T: Display] Closeable for Bx[T]", "    with Bx \{ v: Plain \{ n: 1 } } as b \{ let _n = b.v.n }"), ["E0523 line 7"])
+}
+
+test "a with-item at an instance that meets the bounds of the impl is clean" {
+    assert_eq(errors_for("met", "impl[T: Tag] Closeable for Bx[T]", "    with Bx \{ v: 1 } as b \{ let _n = b.v.tag() }"), [])
+}
+
+test "BlockHandler.exit at an instance that misses an Eq bound of the impl is one E0306" {
+    assert_eq(errors_for("exit_eq", "impl[T: Eq] Closeable for Bx[T]", "    BlockHandler.exit(Bx \{ v: Plain \{ n: 1 } }, true)"), ["E0306 line 7"])
+}
+
+test "BlockHandler.enter at an instance that misses an Eq bound of the impl is one E0306" {
+    assert_eq(errors_for("enter_eq", "impl[T: Eq] Closeable for Bx[T]", "    let _b = BlockHandler.enter(Bx \{ v: Plain \{ n: 1 } })"), ["E0306 line 7"])
+}
+
+test "BlockHandler.exit at an instance that misses a Display bound of the impl is one E0523" {
+    assert_eq(errors_for("exit_display", "impl[T: Display] Closeable for Bx[T]", "    BlockHandler.exit(Bx \{ v: Plain \{ n: 1 } }, true)"), ["E0523 line 7"])
+}
+
+test "BlockHandler.enter at an instance that misses a Display bound of the impl is one E0523" {
+    assert_eq(errors_for("enter_display", "impl[T: Display] Closeable for Bx[T]", "    let _b = BlockHandler.enter(Bx \{ v: Plain \{ n: 1 } })"), ["E0523 line 7"])
+}
+
+test "BlockHandler.exit at an instance that meets the bounds of the impl is clean" {
+    assert_eq(errors_for("exit_met", "impl[T: Tag] Closeable for Bx[T]", "    BlockHandler.exit(Bx \{ v: 1 }, true)"), [])
+}
+
+test "a receiver with too many type arguments is reported once, on the Closeable impl" {
+    let errs = closeable_errors_of("arity", [
+        "type Sh[T] \{ v: T }",
+        "impl[T, U] Closeable for Sh[T, U] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0303 line 2"])
+    assert(!names_block_handler(plain_error_messages()))
+}
+
+test "a receiver with a repeated binder and too many type arguments is reported on the Closeable impl" {
+    let errs = closeable_errors_of("arity_repeat", [
+        "type Bx[T] \{ v: T }",
+        "impl[T] Closeable for Bx[T, T] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0303 line 2", "E0908 line 2"])
+    assert(!names_block_handler(plain_error_messages()))
+}
+
+test "a type argument on a receiver that takes none is reported once, on the Closeable impl" {
+    let errs = closeable_errors_of("arity_none", [
+        "type Nb \{ v: Int }",
+        "impl[T] Closeable for Nb[T] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0303 line 2"])
+    assert(!names_block_handler(plain_error_messages()))
+}
+
+test "an unknown type constructor in the receiver is reported once, on the Closeable impl" {
+    let errs = closeable_errors_of("bad_ctor", [
+        "type Sh[T] \{ v: T }",
+        "impl[T] Closeable for Sh[Lst[T]] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0507 line 2", "E0908 line 2"])
+    assert(!names_block_handler(plain_error_messages()))
+}
+
+test "an unknown type argument in the receiver is reported once, on the Closeable impl" {
+    let errs = closeable_errors_of("bad_arg", [
+        "type Bx[T] \{ v: T }",
+        "impl[T] Closeable for Bx[Nope] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0909 line 2", "E0507 line 2", "E0908 line 2"])
+    assert(!names_block_handler(plain_error_messages()))
+}
+
+test "a generic Closeable impl and a BlockHandler impl on one type overlap" {
+    let errs = closeable_errors_of("overlap", [
+        "type Bx[T] \{ v: T }",
+        "impl[T] Closeable for Bx[T] \{",
+        "    fn close(self) \{ }",
+        "}",
+        "impl[T] BlockHandler for Bx[T] \{",
+        "    type Context = Int",
+        "    fn enter(self) -> Int \{ 1 }",
+        "    fn exit(self, ok: Bool) \{ let _o = ok }",
+        "}",
+        "fn main() \{ }",
+    ])
+    assert_eq(errs, ["E0526 line 5"])
+}
+
+test "a with-item at an instance that misses a bound of a written BlockHandler impl is E0306" {
+    let errs = closeable_errors_of("block_handler_bound", [
+        "trait Tag \{ fn tag(self) -> Int }",
+        "type Plain \{ n: Int }",
+        "type Hd[T] \{ v: T }",
+        "impl[T: Tag] BlockHandler for Hd[T] \{",
+        "    type Context = Int",
+        "    fn enter(self) -> Int \{ self.v.tag() }",
+        "    fn exit(self, ok: Bool) \{ let _o = ok }",
+        "}",
+        "fn main() \{",
+        "    with Hd \{ v: Plain \{ n: 1 } } as c \{ let _c = c }",
+        "}",
+    ])
+    assert_eq(errs, ["E0306 line 10"])
+}
+
+// @allow(Name) on a function silences that warning inside it (spec 4.16.8). Two warnings are
+// raised on the way OUT of a scope, by the name-resolution walk, and that walk never armed
+// the allow set — it was filled by a later walk, long after these had been written down. So
+// the two warnings a reader is most likely to want silenced were the two @allow could not
+// reach, and the annotation looked broken rather than unimplemented.
+
+// Every warning of one name raised anywhere in the run, by the variable it names.
+fn warned_vars(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "warning" && d.name == name { out.push(d.message) }
+    }
+    out
+}
+
+fn assert_silent(label: Str, name: Str) ! IO.Print {
+    let hits = warned_vars(name)
+    if hits.len() != 0 {
+        io.println("FAIL: {label}: {name} was raised {hits.len()} time(s):")
+        for m in hits { io.println("  {m}") }
+    }
+    assert(hits.len() == 0)
+}
+
+fn assert_raised(label: Str, name: Str, want: Int) ! IO.Print {
+    let hits = warned_vars(name)
+    if hits.len() != want {
+        io.println("FAIL: {label}: {name} raised {hits.len()} time(s), want {want}")
+        for m in hits { io.println("  {m}") }
+    }
+    assert(hits.len() == want)
+}
+
+fn unused_allowed_src() -> Str {
+    #"
+@allow(UnusedVariable)
+fn zza() -> Int {
+    let leftover = 1
+    2
+}
+fn main() { let _ = zza() }
+"#
+}
+
+test "an allow of UnusedVariable on a function silences it inside that function" {
+    typecheck_source("build/tc_allow_unused.bl", unused_allowed_src())
+    assert_silent("allow of UnusedVariable", "UnusedVariable")
+}
+
+fn set_unread_allowed_src() -> Str {
+    #"
+@allow(SetButNotRead)
+fn zzb() -> Int {
+    let mut v = 1
+    let _ = v
+    v = 2
+    3
+}
+fn main() { let _ = zzb() }
+"#
+}
+
+// The other warning raised from the same place. Both have to be covered or the fix is a
+// special case for one name rather than the walk being armed.
+test "an allow of SetButNotRead on a function silences it inside that function" {
+    typecheck_source("build/tc_allow_set_unread.bl", set_unread_allowed_src())
+    assert_silent("allow of SetButNotRead", "SetButNotRead")
+}
+
+fn unrelated_allow_src() -> Str {
+    #"
+@allow(SetButNotRead)
+fn zzc() -> Int {
+    let unrelated = 1
+    2
+}
+fn main() { let _ = zzc() }
+"#
+}
+
+// An allow names ONE warning. Arming the set must not turn into silencing whatever the
+// function happens to carry an annotation about.
+test "an allow of a different warning leaves an unused variable reported" {
+    typecheck_source("build/tc_allow_unrelated.bl", unrelated_allow_src())
+    assert_raised("allow of an unrelated name", "UnusedVariable", 1)
+}
+
+fn scoped_allow_src() -> Str {
+    #"
+@allow(UnusedVariable)
+fn zzd() -> Int {
+    let silenced = 1
+    2
+}
+fn zze() -> Int {
+    let reported = 1
+    2
+}
+fn main() { let _ = zzd() + zze() }
+"#
+}
+
+// The set is armed per function, so it has to be disarmed per function too. A set left
+// standing would silence every function checked after the annotated one.
+test "an allow on one function does not reach the next function" {
+    typecheck_source("build/tc_allow_scoped.bl", scoped_allow_src())
+    assert_raised("allow scoped to its own function", "UnusedVariable", 1)
+    let hits = warned_vars("UnusedVariable")
+    let m = hits.get(0).unwrap()
+    if m.contains("silenced") { io.println("FAIL: the annotated function's variable was the one reported") }
+    assert(m.contains("reported"))
+}
+
+// An effect operation is a function signature with no body. The stamp that fills a function's
+// param and return slots runs over a body, so nothing fills an operation's slots unless the
+// declaration path does it. Codegen reads an operation's signature through the same node-tid
+// channel it reads a function's, so an unfilled slot is a vtable written with no types in it.
+//
+// What this file pins is that an operation's param nodes and its return annotation node carry
+// the type the declaration gives, down to every level of a nested carrier, and that an
+// operation and a free function of one signature come out with the same types in one order.
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got {got} want {want}")
+    }
+    assert_eq(got, want)
+}
+
+fn assert_eq_str(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got '{got}' want '{want}'")
+    }
+    assert(got == want)
+}
+
+
+// The one operation of the given name, wherever under an effect declaration it appears.
+// Operations sit under the sub-effects of a root, so the walk is the one the registration
+// path takes. -1 marks absent and -2 marks a name written twice.
+fn op_named(want: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut n = 0
+    while n < node_count() {
+        if node_kind(n) == NodeKind.EffectDecl {
+            let children = node_elements(n)
+            let mut ci = 0
+            while children != -1 && ci < sublist_length(children) {
+                let ops = node_methods(sublist_get(children, ci))
+                let mut oi = 0
+                while ops != -1 && oi < sublist_length(ops) {
+                    let op = sublist_get(ops, oi)
+                    if node_name(op) == want {
+                        hits = hits + 1
+                        found = op
+                    }
+                    oi = oi + 1
+                }
+                ci = ci + 1
+            }
+        }
+        n = n + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+fn param_tid(op: Int, idx: Int) -> Int {
+    let ps = node_params(op)
+    if ps == -1 || sublist_length(ps) <= idx { return -3 }
+    tc_lookup_node_tid(sublist_get(ps, idx))
+}
+
+fn ret_tid(op: Int) -> Int {
+    let ann = node_type_ann(op)
+    if ann == -1 { return -3 }
+    tc_lookup_node_tid(ann)
+}
+
+fn error_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { n = n + 1 }
+    }
+    n
+}
+
+fn logger_src() -> Str {
+    #"type Row { n: Int }
+effect Zzlogger {
+    effect Write { fn zzemit(msg: Str, row: Row) }
+    effect Read { fn zzpeek() -> Int }
+}
+fn main() { assert(true) }
+"#
+}
+
+test "an operation's parameters carry the types its declaration gives them" {
+    typecheck_source("build/tc_effect_op_params.bl", logger_src())
+    let op = op_named("zzemit")
+    assert(op >= 0)
+    assert_eq_int("two parameters", sublist_length(node_params(op)), 2)
+    assert_eq_str("first parameter", tc_type_str(param_tid(op, 0)), "Str")
+    assert_eq_str("second parameter", tc_type_str(param_tid(op, 1)), "Row")
+    assert(param_tid(op, 1) == lookup_named_type("Row"))
+}
+
+test "an operation's return annotation carries the type its declaration gives it" {
+    typecheck_source("build/tc_effect_op_ret.bl", logger_src())
+    let op = op_named("zzpeek")
+    assert(op >= 0)
+    assert_eq_str("return annotation", tc_type_str(ret_tid(op)), "Int")
+}
+
+// Nothing follows the operation's parameters, so there is no annotation node to carry a
+// type. The slot has to stay empty: a type put here would be one the program does not have.
+test "an operation that returns nothing has no return annotation to carry a type" {
+    typecheck_source("build/tc_effect_op_void.bl", logger_src())
+    let op = op_named("zzemit")
+    assert(op >= 0)
+    assert_eq_int("no return annotation", node_type_ann(op), -1)
+}
+
+fn carrier_src() -> Str {
+    #"type Row { n: Int }
+effect Zzstore {
+    effect Fetch { fn zzget(key: Str) -> Result[Option[Row], Str] }
+}
+fn main() { assert(true) }
+"#
+}
+
+// A carrier two deep is the case the flat signature fields cannot hold, so it is the one
+// that proves the slot carries the whole written type and not its head.
+test "a nested carrier return keeps every level of its declared type" {
+    typecheck_source("build/tc_effect_op_carrier.bl", carrier_src())
+    let op = op_named("zzget")
+    assert(op >= 0)
+    assert_eq_str("nested carrier return", tc_type_str(ret_tid(op)), "Result[Option[Row], Str]")
+}
+
+fn twin_src() -> Str {
+    #"type Row { n: Int }
+effect Zztwin {
+    effect Op { fn zzop(msg: Str, row: Row) -> Result[Option[Row], Str] }
+}
+fn zzfree(msg: Str, row: Row) -> Result[Option[Row], Str] { Ok(None) }
+fn main() { assert(true) }
+"#
+}
+
+fn fn_named(want: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == want { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// An operation and a free function declared with one signature must end up
+// with the same types in the same slots. Codegen reads the two through one reader, so two
+// resolutions here would let the same written signature come out as two different vtable
+// entries depending on which path filled the slot.
+test "an operation and a function of the same signature carry the same types" {
+    typecheck_source("build/tc_effect_op_twin.bl", twin_src())
+    let op = op_named("zzop")
+    let fr = fn_named("zzfree")
+    assert(op >= 0)
+    assert(fr >= 0)
+    assert_eq_int("first parameter", param_tid(op, 0), param_tid(fr, 0))
+    assert_eq_int("second parameter", param_tid(op, 1), param_tid(fr, 1))
+    assert_eq_int("return annotation", ret_tid(op), ret_tid(fr))
+    assert_eq_str("the shared return type", tc_type_str(ret_tid(op)), "Result[Option[Row], Str]")
+}
+
+// The declaration of an effect is where its operation types are validated. Registering the
+// signatures must not add an error of its own on a program that is correct.
+test "recording an operation's types reports nothing on a correct program" {
+    typecheck_source("build/tc_effect_op_clean.bl", logger_src())
+    if error_count() != 0 {
+        for d in diag_entries { io.println("  {d.severity} {d.name}: {d.message}") }
+    }
+    assert_eq_int("no diagnostics", error_count(), 0)
+}
+
+// A handler clause matches the header of the operation it names: the same count of parameters,
+// the same type at each place after alias expansion, and no default on a parameter
+// (sections/04_effects.md §4.7 *Clause signatures*). A clause that differs is
+// error[HandlerClauseMismatch] (E0548) in `blink check`, and the message names the part that
+// differs. Before, such a clause checked clean, and then the build stopped in the C compiler or
+// the program ignored the default. The rule is the same for a builtin effect.
+//
+// Two fixes are machine-applicable: delete a default, and add the one missing parameter when
+// only one place fits it and its name is not free in the clause body. Each other row has the
+// help only.
+
+const HEADER_MATCH_PATH = "build/tc_handler_clause_header_matches_operation_src.bl"
+
+// Each error and each internal error of the program.
+fn header_front_errors(src: Str) -> List[DiagEntry] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(HEADER_MATCH_PATH, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(HEADER_MATCH_PATH, 1)
+        check_types(program)
+        let _ = fs.delete(HEADER_MATCH_PATH)
+        let mut out: List[DiagEntry] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push(d) }
+        }
+        for d in out { io.println("  diag: {d.name} at {d.line}:{d.col}: {d.message} | help: {d.help}") }
+        out
+    }
+}
+
+fn header_apply_fix(src: Str, d: DiagEntry) -> Str {
+    let mut edits: List[FixEdit] = []
+    for e in diag_fix_edits(d) {
+        edits.push(FixEdit { file: HEADER_MATCH_PATH, start: fix_byte_offset(src, e.line, e.col), end: fix_byte_offset(src, e.end_line, e.end_col), text: e.text, diag: 0 })
+    }
+    fix_apply(src, edits)
+}
+
+// The effects the rows handle, on lines 1 to 7. A row's code starts on line 8.
+const HEADER_EFF = "type Count = Int\nconst x = 5\neffect Ee \{\n    effect Op \{ fn op(x: Int) -> Int }\n    effect Two \{ fn two(a: Int, s: Str) -> Int }\n    effect Pair \{ fn pair(a: Int, b: Int) -> Int }\n}\n"
+
+// The program has one error, E0548 on line 8, with `message` and the help that prints
+// `header`. It returns the error so a row can test its fix.
+fn header_mismatch(code: Str, message: Str, header: Str) -> DiagEntry ! FS, Env.Exit, Env.Read, IO {
+    let errs = header_front_errors("{HEADER_EFF}{code}")
+    assert_eq(errs.len(), 1)
+    let d = errs.get(0).unwrap()
+    assert_eq(d.name, "HandlerClauseMismatch")
+    assert_eq(d.code, "E0548")
+    assert_eq(d.line, 8)
+    assert_eq(d.message, message)
+    assert_eq(d.help, "write the header of the operation: `{header}`")
+    d
+}
+
+// The error has no fix.
+fn header_help_only(code: Str, message: Str, header: Str) ! FS, Env.Exit, Env.Read, IO {
+    let d = header_mismatch(code, message, header)
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+// The fix of the error writes `want` in the clause, and the fixed file checks clean.
+fn header_fixed_by(code: Str, message: Str, header: Str, want: Str) ! FS, Env.Exit, Env.Read, IO {
+    let d = header_mismatch(code, message, header)
+    assert(diag_fix_edits(d).len() > 0)
+    let fixed = header_apply_fix("{HEADER_EFF}{code}", d)
+    assert(fixed.contains(want))
+    assert_eq(header_front_errors(fixed).len(), 0)
+}
+
+fn header_clean(code: Str) ! FS, Env.Exit, Env.Read, IO {
+    assert_eq(header_front_errors("{HEADER_EFF}{code}").len(), 0)
+}
+
+test "a clause with an extra parameter is E0548 on the count" {
+    header_help_only("fn main() \{ with handler Ee.Op \{ fn op(x: Int, y: Int) -> Int \{ x + y } } \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "handler clause `op` takes 2 parameters, but `Ee.Op.op` takes 1", "fn op(x: Int) -> Int")
+}
+
+test "a clause with a parameter missing gets the parameter when one place fits it" {
+    header_fixed_by("fn main() \{ with handler Ee.Op \{ fn op() -> Int \{ 7 } } \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "handler clause `op` takes 0 parameters, but `Ee.Op.op` takes 1", "fn op(x: Int) -> Int", "fn op(x: Int) -> Int \{ 7 }")
+    header_fixed_by("fn main() \{ with handler Ee.Two \{ fn two(s: Str) -> Int \{ s.byte_len() } } \{ io.println(\"\{ee.two(1, \"ab\")}\") } }\n",
+        "handler clause `two` takes 1 parameter, but `Ee.Two.two` takes 2", "fn two(a: Int, s: Str) -> Int", "fn two(a: Int, s: Str) -> Int \{ s.byte_len() }")
+}
+
+test "a missing last parameter goes after the parameters the clause writes" {
+    header_fixed_by("fn main() \{ with handler Ee.Two \{ fn two(a: Int) -> Int \{ a } } \{ io.println(\"\{ee.two(1, \"ab\")}\") } }\n",
+        "handler clause `two` takes 1 parameter, but `Ee.Two.two` takes 2", "fn two(a: Int, s: Str) -> Int", "fn two(a: Int, s: Str) -> Int \{ a }")
+}
+
+test "a missing parameter whose place is not clear has the help only" {
+    header_help_only("fn main() \{ with handler Ee.Pair \{ fn pair(a: Int) -> Int \{ a } } \{ io.println(\"\{ee.pair(1, 2)}\") } }\n",
+        "handler clause `pair` takes 1 parameter, but `Ee.Pair.pair` takes 2", "fn pair(a: Int, b: Int) -> Int")
+}
+
+test "a missing parameter whose name the body reads has the help only" {
+    header_help_only("fn main() \{ with handler Ee.Op \{ fn op() -> Int \{ x } } \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "handler clause `op` takes 0 parameters, but `Ee.Op.op` takes 1", "fn op(x: Int) -> Int")
+    header_help_only("fn main() \{ with handler Ee.Two \{ fn two(s: Str) -> Int \{ let f = fn() -> Int \{ a() } \n f() + s.byte_len() } } \{ io.println(\"\{ee.two(1, \"ab\")}\") } }\nfn a() -> Int \{ 1 }\n",
+        "handler clause `two` takes 1 parameter, but `Ee.Two.two` takes 2", "fn two(a: Int, s: Str) -> Int")
+}
+
+test "a clause parameter of another type is E0548 on that parameter" {
+    header_help_only("fn main() \{ with handler Ee.Op \{ fn op(x: Str) -> Int \{ x.byte_len() } } \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "parameter 1 of handler clause `op` is `Str`, but `Ee.Op.op` takes `Int`", "fn op(x: Int) -> Int")
+    header_help_only("fn main() \{ with handler Ee.Two \{ fn two(a: Int, s: Float) -> Int \{ a } } \{ io.println(\"\{ee.two(1, \"ab\")}\") } }\n",
+        "parameter 2 of handler clause `two` is `Float`, but `Ee.Two.two` takes `Str`", "fn two(a: Int, s: Str) -> Int")
+}
+
+test "a default on a clause parameter is E0548, and the fix deletes it" {
+    header_fixed_by("fn main() \{ with handler Ee.Op \{ fn op(x: Int = 3) -> Int \{ x } } \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "parameter 1 of handler clause `op` writes a default; a default applies at the call site only", "fn op(x: Int) -> Int", "fn op(x: Int) -> Int \{ x }")
+}
+
+test "a clause header in a handler a factory returns is checked the same way" {
+    header_help_only("fn mk() -> Handler[Ee.Op] \{ handler Ee.Op \{ fn op(x: Int, y: Int) -> Int \{ x + y } } }\nfn main() \{ with mk() \{ io.println(\"\{ee.op(1)}\") } }\n",
+        "handler clause `op` takes 2 parameters, but `Ee.Op.op` takes 1", "fn op(x: Int) -> Int")
+}
+
+test "a builtin effect's clause is checked the same way" {
+    header_help_only("fn main() \{ with handler IO.Print \{ fn print(_s: Int) \{ } } \{ io.println(\"x\") } }\n",
+        "parameter 1 of handler clause `print` is `Int`, but `IO.Print.print` takes `Str`", "fn print(msg: Str)")
+    header_fixed_by("fn main() \{ with handler IO.Print \{ fn print() \{ } } \{ io.println(\"x\") } }\n",
+        "handler clause `print` takes 0 parameters, but `IO.Print.print` takes 1", "fn print(msg: Str)", "fn print(msg: Str) \{ }")
+}
+
+test "a clause that renames a parameter or writes an alias of its type checks clean" {
+    header_clean("fn main() \{ with handler Ee.Op \{ fn op(n: Count) -> Int \{ n } } \{ io.println(\"\{ee.op(1)}\") } }\n")
+    header_clean("fn main() \{ with handler Ee.Two \{ fn two(n: Int, t: Str) -> Int \{ n + t.byte_len() } } \{ io.println(\"\{ee.two(1, \"ab\")}\") } }\n")
+}
+
+test "only the first clause for an operation is matched against its header" {
+    let errs = header_front_errors("{HEADER_EFF}fn main() \{ with handler Ee.Op \{\n fn op(x: Int) -> Int \{ x }\n fn op(x: Str) -> Int \{ 0 }\n } \{ io.println(\"\{ee.op(1)}\") } }\n")
+    assert_eq(errs.len(), 1)
+    assert_eq(errs.get(0).unwrap().code, "E0550")
+}
+
+// Each clause of a handler names one operation of the handled effect, and no two clauses name
+// the same one (sections/04_effects.md §4.7 *Clause signatures*). A clause that names no
+// operation is error[UnknownHandlerOp] (E0549), and its note lists the operations of the
+// effect. A second or later clause for one operation is error[DuplicateHandlerClause] (E0550),
+// with a note at the first clause. Before, such a handler checked clean: an unknown clause of a
+// user effect stopped the build later, and of two clauses for one operation the last one won.
+// The rule is the same for a builtin effect.
+//
+// The rename to the nearest operation is machine-applicable only when the clause already
+// matches the header of that operation and no other clause names it. E0550 has no fix.
+
+const NAMES_ONE_PATH = "build/tc_handler_clause_names_one_operation_src.bl"
+
+// Each error and each internal error of the program.
+fn names_one_front_errors(src: Str) -> List[DiagEntry] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(NAMES_ONE_PATH, src).unwrap()
+        diag_reset()
+        let compiled = compile_to_program(NAMES_ONE_PATH, 1)
+        check_types(compiled)
+        let _ = fs.delete(NAMES_ONE_PATH)
+        let mut out: List[DiagEntry] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push(d) }
+        }
+        for d in out { io.println("  diag: {d.name} at {d.line}:{d.col}: {d.message} | help: {d.help} | notes: {d.notes.join(" / ")}") }
+        out
+    }
+}
+
+fn names_one_apply_fix(src: Str, d: DiagEntry) -> Str {
+    let mut edits: List[FixEdit] = []
+    for e in diag_fix_edits(d) {
+        edits.push(FixEdit { file: NAMES_ONE_PATH, start: fix_byte_offset(src, e.line, e.col), end: fix_byte_offset(src, e.end_line, e.end_col), text: e.text, diag: 0 })
+    }
+    fix_apply(src, edits)
+}
+
+// The effect the rows handle, on lines 1 to 4. A row's code starts on line 5, and its clauses
+// start on line 7.
+const NAMES_ONE_EFF = "effect Ee \{\n    effect Op \{ fn op(x: Int) -> Int }\n    effect Two \{ fn two(a: Int, s: Str) -> Int }\n}\n"
+
+// A program whose handler for `eff` has the clauses `clauses`, one per line from line 7.
+fn clause_program(eff: Str, clauses: List[Str], body: Str) -> Str {
+    "{NAMES_ONE_EFF}fn main() \{\n    with handler {eff} \{\n{clauses.join("\n")}\n    } \{ {body} }\n}\n"
+}
+
+fn op_clause_program(clauses: List[Str]) -> Str {
+    clause_program("Ee.Op", clauses, "io.println(\"\{ee.op(1)}\")")
+}
+
+// The one error of the program, with `code` on line `line`.
+fn only_clause_error(src: Str, code: Str, line: Int) -> DiagEntry ! FS, Env.Exit, Env.Read, IO {
+    let errs = names_one_front_errors(src)
+    assert_eq(errs.len(), 1)
+    let d = errs.get(0).unwrap()
+    assert_eq(d.code, code)
+    assert_eq(d.line, line)
+    d
+}
+
+test "a clause that names no operation is E0549 and its note lists the operations" {
+    let d = only_clause_error(op_clause_program(["        fn nope(x: Int) -> Int \{ x }"]), "E0549", 7)
+    assert_eq(d.name, "UnknownHandlerOp")
+    assert_eq(d.message, "effect `Ee.Op` has no operation `nope`")
+    assert_eq(d.col, 12)
+    assert_eq(d.notes, ["`Ee.Op` declares: op"])
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+test "a clause of the parent effect lists the operations of every sub-effect" {
+    let d = only_clause_error(clause_program("Ee", ["        fn nope(x: Int) -> Int \{ x }"], "io.println(\"\{ee.op(1)}\")"), "E0549", 7)
+    assert_eq(d.message, "effect `Ee` has no operation `nope`")
+    assert_eq(d.notes, ["`Ee` declares: op, two"])
+}
+
+test "a clause for an operation of another sub-effect names that sub-effect" {
+    let d = only_clause_error(op_clause_program(["        fn two(a: Int, s: Str) -> Int \{ a }"]), "E0549", 7)
+    assert_eq(d.message, "effect `Ee.Op` has no operation `two`")
+    assert_eq(d.help, "`two` is an operation of `Ee.Two`")
+}
+
+test "the rename to the nearest operation is a machine fix when the clause matches its header" {
+    let src = op_clause_program(["        fn opp(x: Int) -> Int \{ x }"])
+    let d = only_clause_error(src, "E0549", 7)
+    assert_eq(d.help, "did you mean `op`?")
+    assert_eq(diag_fix_edits(d).len(), 1)
+    let fixed = names_one_apply_fix(src, d)
+    assert(fixed.contains("        fn op(x: Int) -> Int \{ x }"))
+    assert_eq(names_one_front_errors(fixed).len(), 0)
+}
+
+test "the rename is no fix when the clause differs from the header, and no E0548 fires" {
+    let d = only_clause_error(op_clause_program(["        fn opp(x: Str) -> Int \{ 0 }"]), "E0549", 7)
+    assert_eq(d.help, "did you mean `op`?")
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+test "the rename is no fix when another clause names the operation" {
+    let d = only_clause_error(op_clause_program(["        fn op(x: Int) -> Int \{ x }", "        fn opp(x: Int) -> Int \{ x }"]), "E0549", 8)
+    assert_eq(d.help, "did you mean `op`?")
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+test "a second clause for one operation is E0550 with a note at the first" {
+    let d = only_clause_error(op_clause_program(["        fn op(x: Int) -> Int \{ x }", "        fn op(x: Int) -> Int \{ x + 1 }"]), "E0550", 8)
+    assert_eq(d.name, "DuplicateHandlerClause")
+    assert_eq(d.col, 12)
+    assert_eq(d.message, "`op` already has a clause in this handler")
+    assert_eq(d.notes.len(), 1)
+    assert(d.notes.get(0).unwrap().starts_with("the first clause for `op` is at "))
+    assert(d.notes.get(0).unwrap().contains(":7:"))
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+test "each later clause for one operation is E0550 and none of them is matched against the header" {
+    let errs = names_one_front_errors(op_clause_program([
+        "        fn op(x: Int) -> Int \{ x }",
+        "        fn op(x: Str) -> Int \{ 0 }",
+        "        fn op(x: Int) \{ }",
+    ]))
+    assert_eq(errs.len(), 2)
+    for d in errs { assert_eq(d.code, "E0550") }
+    assert_eq(errs.get(0).unwrap().line, 8)
+    assert_eq(errs.get(1).unwrap().line, 9)
+}
+
+test "two clauses with one name that is no operation are E0549 each and not E0550" {
+    let errs = names_one_front_errors(op_clause_program([
+        "        fn op(x: Int) -> Int \{ x }",
+        "        fn nope(x: Int) -> Int \{ x }",
+        "        fn nope(x: Int) -> Int \{ x }",
+    ]))
+    assert_eq(errs.len(), 2)
+    for d in errs { assert_eq(d.code, "E0549") }
+}
+
+test "a builtin effect refuses a clause that names none of its operations" {
+    let io = only_clause_error(clause_program("IO", ["        fn printlnx(msg: Str) \{ }"], "io.println(\"x\")"), "E0549", 7)
+    assert_eq(io.message, "effect `IO` has no operation `printlnx`")
+    let time = only_clause_error(clause_program("Time", ["        fn nope() -> Int \{ 1 }"], "io.println(\"x\")"), "E0549", 7)
+    assert_eq(time.notes, ["`Time` declares: read, monotonic, sleep"])
+    let fs_read = only_clause_error(clause_program("FS.Read", ["        fn delete(path: Str) \{ }"], "io.println(\"x\")"), "E0549", 7)
+    assert_eq(fs_read.help, "`delete` is an operation of `FS.Delete`")
+}
+
+test "a clause of an Env handler is held to the Env operations of section 4.4.3" {
+    let d = only_clause_error(clause_program("Env", ["        fn nope() -> Int \{ 1 }"], "io.println(\"x\")"), "E0549", 7)
+    assert_eq(d.message, "effect `Env` has no operation `nope`")
+    assert_eq(d.notes, ["`Env` declares: args, var, vars, cwd, pid, set_var, remove_var, exit"])
+    let read = only_clause_error(clause_program("Env.Read", ["        fn set_var(name: Str, value: Str) \{ }"], "io.println(\"x\")"), "E0549", 7)
+    assert_eq(read.help, "`set_var` is an operation of `Env.Write`")
+}
+
+test "the raw IO operations are operations of IO" {
+    for d in names_one_front_errors(clause_program("IO", ["        fn print_raw(s: Str) \{ }"], "io.println(\"x\")")) { assert(d.code != "E0549") }
+}
+
+test "a second clause for a builtin operation is E0550" {
+    let d = only_clause_error(clause_program("IO", ["        fn print(msg: Str) \{ }", "        fn print(msg: Str) \{ }"], "io.println(\"x\")"), "E0550", 8)
+    assert_eq(d.message, "`print` already has a clause in this handler")
+}
+
+// A handler clause is a signature (sections/04_effects.md §4.7 *Clause signatures*), so each
+// of its parameters writes its type. An untyped clause parameter is error[MissingParamType]
+// (E0328) at its name, in `blink check`, and not E0548. The compiler does not take the type from
+// the operation, as it does for a closure, but the fix writes that type, and the fix is
+// machine-applicable. A clause has no receiver, so a clause parameter named `self` is covered
+// too. Before, the clause stopped the check with an internal error, or took its type from use
+// and passed. Each row has exactly one error, and applying the fix leaves a file that checks.
+
+const PARAM_TYPE_PATH = "build/tc_handler_clause_param_needs_type_src.bl"
+
+// Each error and each internal error of the program.
+fn param_front_errors(src: Str) -> List[DiagEntry] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(PARAM_TYPE_PATH, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(PARAM_TYPE_PATH, 1)
+        check_types(program)
+        let _ = fs.delete(PARAM_TYPE_PATH)
+        let mut out: List[DiagEntry] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push(d) }
+        }
+        for d in out { io.println("  diag: {d.name} at {d.line}:{d.col}: {d.message} | help: {d.help}") }
+        out
+    }
+}
+
+fn param_apply_fix(src: Str, d: DiagEntry) -> Str {
+    let mut edits: List[FixEdit] = []
+    for e in diag_fix_edits(d) {
+        edits.push(FixEdit { file: PARAM_TYPE_PATH, start: fix_byte_offset(src, e.line, e.col), end: fix_byte_offset(src, e.end_line, e.end_col), text: e.text, diag: 0 })
+    }
+    fix_apply(src, edits)
+}
+
+// The 1-based column of the parameter `name` in the clause that `marker` starts on `line`.
+fn param_col(src: Str, line: Int, marker: Str, name: Str) -> Int {
+    let text = src.split("\n").get(line - 1).unwrap()
+    let at = text.byte_index_of(marker, 0) ?? -1
+    (text.byte_index_of(name, at + marker.byte_len()) ?? -1) + 1
+}
+
+// The effects the rows handle, on lines 1 to 5. A row's code starts on line 6.
+const PARAM_EFF = "effect Ee \{\n    effect Op \{ fn op(x: Int) -> Int }\n    effect Two \{ fn two(a: Str, n: Int) -> Int }\n    effect Note \{ fn note(msg: Str) }\n}\n"
+
+// The program has one error, E0328 at `name` in the clause `marker` on line 6, with the help
+// `write its type: `{want}``. Its fix writes `want`, and the fixed file checks clean.
+fn untyped_param_at(code: Str, marker: Str, name: Str, want: Str) ! FS, Env.Exit, Env.Read, IO {
+    let src = "{PARAM_EFF}{code}"
+    let errs = param_front_errors(src)
+    assert_eq(errs.len(), 1)
+    let d = errs.get(0).unwrap()
+    assert_eq(d.name, "MissingParamType")
+    assert_eq(d.code, "E0328")
+    assert_eq(d.line, 6)
+    assert_eq(d.col, param_col(src, 6, marker, name))
+    assert_eq(d.message, "parameter `{name}` has no type")
+    assert_eq(d.help, "write the type the operation gives it: `{want}`")
+    let fixed = param_apply_fix(src, d)
+    assert(fixed.contains(want))
+    assert_eq(param_front_errors(fixed).len(), 0)
+}
+
+test "an untyped parameter of a with-handler clause is E0328 at its name" {
+    untyped_param_at("fn main() \{ with handler Ee.Op \{ fn op(x) -> Int \{ x + 1 } } \{ io.println(\"\{ee.op(1)}\") } }\n", "fn op(", "x", "x: Int")
+}
+
+test "an untyped parameter of a handler expression a factory returns is E0328" {
+    untyped_param_at("fn mk() -> Handler[Ee.Two] \{ handler Ee.Two \{ fn two(a, n: Int) -> Int \{ a.byte_len() + n } } }\nfn main() \{ with mk() \{ io.println(\"\{ee.two(\"ab\", 1)}\") } }\n", "fn two(", "a", "a: Str")
+}
+
+test "an untyped second parameter after a typed one is E0328 at the second" {
+    untyped_param_at("fn main() \{ with handler Ee.Two \{ fn two(a: Str, n) -> Int \{ a.byte_len() + n } } \{ io.println(\"\{ee.two(\"ab\", 1)}\") } }\n", "fn two(a: Str, ", "n", "n: Int")
+}
+
+test "an untyped mut parameter of a clause is E0328" {
+    untyped_param_at("fn main() \{ with handler Ee.Op \{ fn op(mut x) -> Int \{ x + 1 } } \{ io.println(\"\{ee.op(1)}\") } }\n", "fn op(mut ", "x", "x: Int")
+}
+
+test "an untyped parameter the body never reads is E0328" {
+    untyped_param_at("fn main() \{ with handler Ee.Note \{ fn note(_msg) \{ } } \{ ee.note(\"hi\") } }\n", "fn note(", "_msg", "_msg: Str")
+}
+
+test "a clause parameter named self with no type is E0328, since a clause has no receiver" {
+    untyped_param_at("fn main() \{ with handler Ee.Op \{ fn op(self) -> Int \{ self + 1 } } \{ io.println(\"\{ee.op(1)}\") } }\n", "fn op(", "self", "self: Int")
+}
+
+test "an untyped parameter of a builtin effect's clause is E0328 with the operation's type" {
+    untyped_param_at("fn main() \{ with handler IO.Print \{ fn print(_s) \{ } } \{ io.println(\"x\") } }\n", "fn print(", "_s", "_s: Str")
+}
+
+test "an untyped parameter of a clause that names no operation has no fix" {
+    let src = "{PARAM_EFF}fn main() \{ with handler Ee.Op \{ fn op(x: Int) -> Int \{ x }\n fn nope(y) -> Int \{ 0 } } \{ io.println(\"\{ee.op(1)}\") } }\n"
+    let errs = param_front_errors(src)
+    let mut seen = 0
+    for d in errs {
+        assert(d.severity != "ice")
+        if d.code == "E0328" {
+            seen = seen + 1
+            assert_eq(d.line, 7)
+            assert_eq(d.help, "write its type: `y: Type`")
+            assert_eq(diag_fix_edits(d).len(), 0)
+        }
+    }
+    assert_eq(seen, 1)
+}
+
+test "a clause whose parameters write their types checks clean" {
+    let errs = param_front_errors("{PARAM_EFF}fn main() \{ with handler Ee.Two \{ fn two(a: Str, n: Int) -> Int \{ a.byte_len() + n } } \{ io.println(\"\{ee.two(\"ab\", 1)}\") } }\n")
+    assert_eq(errs.len(), 0)
+}
+
+// A handler clause's result type equals the result type of the operation it names, after alias
+// expansion (sections/04_effects.md §4.7 *Clause signatures*). A clause that leaves out `-> R`
+// has the result type `()`, as any fn does, so for an operation with another result type,
+// `-> Never` included, it is error[HandlerClauseMismatch] (E0548) in `blink check`, with the
+// operation's header in the help. Before, such a clause checked clean and the build stopped in
+// the C compiler. A written result that differs is E0548 too; an alias of the right type, and
+// an omitted result for an operation that has none, check clean.
+
+const RESULT_MATCH_PATH = "build/tc_handler_clause_result_matches_operation_src.bl"
+
+// Each error and each internal error of the program.
+fn result_front_errors(src: Str) -> List[DiagEntry] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(RESULT_MATCH_PATH, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(RESULT_MATCH_PATH, 1)
+        check_types(program)
+        let _ = fs.delete(RESULT_MATCH_PATH)
+        let mut out: List[DiagEntry] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push(d) }
+        }
+        for d in out { io.println("  diag: {d.name} at {d.line}:{d.col}: {d.message} | help: {d.help}") }
+        out
+    }
+}
+
+// The effects the rows handle, on lines 1 to 7. A row's code starts on line 8.
+const RESULT_EFF = "type Count = Int\neffect Ee \{\n    effect Op \{ fn op(x: Int) -> Int }\n    effect Cnt \{ fn cnt() -> Count }\n    effect Stop \{ fn stop(code: Int) -> Never }\n    effect Note \{ fn note(msg: Str) }\n}\n"
+
+// The program has one error, E0548 on line 8, whose message says the clause `op` gives `got`
+// where the operation `Ee.{sub}.{op}` gives `want`, and whose help prints `header`. The fix is
+// not machine-applicable, so the error carries none.
+fn result_mismatch(code: Str, sub: Str, op: Str, got: Str, want: Str, header: Str) ! FS, Env.Exit, Env.Read, IO {
+    let errs = result_front_errors("{RESULT_EFF}{code}")
+    assert_eq(errs.len(), 1)
+    let d = errs.get(0).unwrap()
+    assert_eq(d.name, "HandlerClauseMismatch")
+    assert_eq(d.code, "E0548")
+    assert_eq(d.line, 8)
+    assert_eq(d.message, "handler clause `{op}` returns `{got}`, but `Ee.{sub}.{op}` returns `{want}`")
+    assert_eq(d.help, "write the header of the operation: `{header}`")
+    assert_eq(diag_fix_edits(d).len(), 0)
+}
+
+fn result_clean(code: Str) ! FS, Env.Exit, Env.Read, IO {
+    assert_eq(result_front_errors("{RESULT_EFF}{code}").len(), 0)
+}
+
+test "a clause with no result for an operation that returns Int is E0548" {
+    result_mismatch("fn main() \{ with handler Ee.Op \{ fn op(_x: Int) \{ } } \{ io.println(\"\{ee.op(1)}\") } }\n", "Op", "op", "()", "Int", "fn op(x: Int) -> Int")
+}
+
+test "a clause that writes a result other than the operation's is E0548" {
+    result_mismatch("fn main() \{ with handler Ee.Op \{ fn op(x: Int) -> Str \{ \"\{x}\" } } \{ io.println(\"\{ee.op(1)}\") } }\n", "Op", "op", "Str", "Int", "fn op(x: Int) -> Int")
+}
+
+test "a clause with no result for a Never operation is E0548" {
+    result_mismatch("fn main() \{ with handler Ee.Stop \{ fn stop(_code: Int) \{ } } \{ ee.stop(1) } }\n", "Stop", "stop", "()", "Never", "fn stop(code: Int) -> Never")
+}
+
+test "a Never clause for an operation that returns Int is E0548" {
+    result_mismatch("fn main() \{ with handler Ee.Op \{ fn op(x: Int) -> Never \{ panic(\"\{x}\") } } \{ io.println(\"\{ee.op(1)}\") } }\n", "Op", "op", "Never", "Int", "fn op(x: Int) -> Int")
+}
+
+test "a clause result in a handler a factory returns is checked the same way" {
+    result_mismatch("fn mk() -> Handler[Ee.Op] \{ handler Ee.Op \{ fn op(_x: Int) \{ } } }\nfn main() \{ with mk() \{ io.println(\"\{ee.op(1)}\") } }\n", "Op", "op", "()", "Int", "fn op(x: Int) -> Int")
+}
+
+test "a clause whose result is an alias of the operation's checks clean" {
+    result_clean("fn main() \{ with handler Ee.Op \{ fn op(x: Int) -> Count \{ x } } \{ io.println(\"\{ee.op(1)}\") } }\n")
+    result_clean("fn main() \{ with handler Ee.Cnt \{ fn cnt() -> Int \{ 3 } } \{ io.println(\"\{ee.cnt()}\") } }\n")
+}
+
+test "a Never clause for a Never operation checks clean" {
+    result_clean("fn main() \{ with handler Ee.Stop \{ fn stop(code: Int) -> Never \{ panic(\"\{code}\") } } \{ ee.stop(1) } }\n")
+}
+
+test "a clause may leave out the result of an operation that has none" {
+    result_clean("fn main() \{ with handler Ee.Note \{ fn note(_msg: Str) \{ } } \{ ee.note(\"hi\") } }\n")
+    result_clean("fn main() \{ with handler Ee.Op \{ fn op(x: Int) -> Int \{ x + 1 } } \{ io.println(\"\{ee.op(1)}\") } }\n")
+}
+
+// W0545 PartialHandler on the builtin `Time` effect (sections/04_effects.md §4.3, §4.7.1).
+// The stdlib marks `Time` `@handle_all`, since its operations read one clock, but `Time` has no
+// declaration in source: the compiler knows its operations. So the check reads the marked
+// builtin roots and their operations from the compiler's own table, and the warning, the note
+// and the fix are the same as for a declared effect. `Time` is marked at the root, so a handler
+// for `Time` counts every primitive operation of every sub-effect, and a handler for
+// `Time.Read` or `Time.Sleep` counts only the operations of that sub-effect.
+
+fn probe_time(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        // A path per row: the fix reads the handler's source lines, and they are cached by path.
+        let path = "build/w0545_time_{name}.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn partial_warnings() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            out.push("{d.severity} {d.code} {d.line}:{d.col} {d.message} | {d.help} | {d.notes.join(" / ")}")
+        }
+    }
+    out
+}
+
+fn errors() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.name}: {d.message}") }
+    }
+    out
+}
+
+fn expect(label: Str, want: Int) -> List[Str] ! IO.Eprint {
+    let errs = errors()
+    if errs.len() != 0 {
+        io.eprintln("FAIL: {label}: the probe has errors:")
+        for e in errs { io.eprintln("  {e}") }
+    }
+    assert(errs.len() == 0)
+    let hits = partial_warnings()
+    if hits.len() != want {
+        io.eprintln("FAIL: {label}: PartialHandler raised {hits.len()} time(s), want {want}")
+        for m in hits { io.eprintln("  {m}") }
+    }
+    assert(hits.len() == want)
+    hits
+}
+
+fn expect_eq(label: Str, got: Str, want: Str) ! IO.Eprint {
+    if got != want {
+        io.eprintln("FAIL: {label}:\n  got:  {got}\n  want: {want}")
+    }
+    assert(got == want)
+}
+
+fn expect_fix(label: Str, text: Str, line: Int, col: Int) ! IO.Eprint {
+    let mut seen = 0
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            seen = seen + 1
+            expect_eq("{label} fix text", d.fix_text, text)
+            assert_eq(d.fix_line, line)
+            assert_eq(d.fix_col, col)
+            assert_eq(d.fix_end_line, line)
+            assert_eq(d.fix_end_col, col)
+        }
+    }
+    assert_eq(seen, 1)
+}
+
+test "a Time handler that omits sleep warns with the spec's text and a fix" {
+    probe_time("no_sleep", #"import std.time
+
+fn frozen() -> Handler[Time] {
+    handler Time {
+        fn read() -> Instant { Instant.from_epoch_secs(0) }
+        fn monotonic() -> Monotonic { Monotonic.from_offset(Duration.nanos(0)) }
+    }
+}
+"#)
+    let hits = expect("sleep omitted", 1)
+    expect_eq("sleep omitted", hits.get(0).unwrap(), "warning W0545 4:5 handler for `Time` does not implement `sleep` | implement it, or forward on purpose: `fn sleep(d: Duration) \{ default.sleep(d) }` | `Time` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    expect_fix("sleep omitted", "    fn sleep(d: Duration) \{ default.sleep(d) }\n    ", 7, 5)
+}
+
+test "a Time handler that omits read warns with the spec's text and a fix" {
+    probe_time("no_read", #"fn no_wait() -> Handler[Time] {
+    handler Time {
+        fn monotonic() -> Monotonic { default.monotonic() }
+        fn sleep(d: Duration) { }
+    }
+}
+"#)
+    let hits = expect("read omitted", 1)
+    expect_eq("read omitted", hits.get(0).unwrap(), "warning W0545 2:5 handler for `Time` does not implement `read` | implement it, or forward on purpose: `fn read() -> Instant \{ default.read() }` | `Time` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    expect_fix("read omitted", "    fn read() -> Instant \{ default.read() }\n    ", 5, 5)
+}
+
+test "a Time handler that omits monotonic warns with the spec's text and a fix" {
+    probe_time("no_monotonic", #"import std.time
+
+fn fixed_clock() -> Handler[Time] {
+    handler Time {
+        fn read() -> Instant { Instant.from_epoch_secs(0) }
+        fn sleep(d: Duration) { }
+    }
+}
+"#)
+    let hits = expect("monotonic omitted", 1)
+    expect_eq("monotonic omitted", hits.get(0).unwrap(), "warning W0545 4:5 handler for `Time` does not implement `monotonic` | implement it, or forward on purpose: `fn monotonic() -> Monotonic \{ default.monotonic() }` | `Time` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    expect_fix("monotonic omitted", "    fn monotonic() -> Monotonic \{ default.monotonic() }\n    ", 7, 5)
+}
+
+test "an empty Time handler names every op in declaration order" {
+    probe_time("empty", #"fn nothing() -> Handler[Time] {
+    handler Time { }
+}
+"#)
+    let hits = expect("empty", 1)
+    let got = hits.get(0).unwrap()
+    assert(got.contains("handler for `Time` does not implement `read`, `monotonic`, `sleep` |"))
+    assert(got.contains("| implement them, or forward on purpose: `fn read() -> Instant \{ default.read() }` |"))
+}
+
+test "a Time sub-effect handler counts only the ops of its own sub-effect" {
+    probe_time("subs", #"fn reader() -> Handler[Time.Read] {
+    handler Time.Read { }
+}
+
+fn sleeper() -> Handler[Time.Sleep] {
+    handler Time.Sleep { }
+}
+
+fn whole_reader() -> Handler[Time.Read] {
+    handler Time.Read {
+        fn read() -> Instant { default.read() }
+        fn monotonic() -> Monotonic { default.monotonic() }
+    }
+}
+"#)
+    let hits = expect("sub-effects", 2)
+    assert(hits.get(0).unwrap().contains("warning W0545 2:5 handler for `Time.Read` does not implement `read`, `monotonic` |"))
+    assert(hits.get(0).unwrap().contains("| `Time` is marked `@handle_all` / "))
+    assert(hits.get(1).unwrap().contains("warning W0545 6:5 handler for `Time.Sleep` does not implement `sleep` |"))
+}
+
+test "a Time.Read handler that answers only read warns for monotonic" {
+    probe_time("reader_no_monotonic", #"fn wall_reader() -> Handler[Time.Read] {
+    handler Time.Read {
+        fn read() -> Instant { default.read() }
+    }
+}
+"#)
+    let hits = expect("Time.Read without monotonic", 1)
+    assert(hits.get(0).unwrap().contains("warning W0545 2:5 handler for `Time.Read` does not implement `monotonic` |"))
+    expect_fix("Time.Read without monotonic", "    fn monotonic() -> Monotonic \{ default.monotonic() }\n    ", 4, 5)
+}
+
+test "a whole Time handler gets no warning" {
+    probe_time("whole", #"import std.time
+
+fn frozen() -> Handler[Time] {
+    handler Time {
+        fn read() -> Instant { Instant.from_epoch_secs(0) }
+        fn monotonic() -> Monotonic { Monotonic.from_offset(Duration.nanos(0)) }
+        fn sleep(d: Duration) { default.sleep(d) }
+    }
+}
+"#)
+    let _ = expect("whole", 0)
+}
+
+test "@allow(PartialHandler) silences it on a Time handler" {
+    probe_time("allow", #"import std.time
+
+@allow(PartialHandler)
+fn frozen() -> Handler[Time] {
+    handler Time {
+        fn read() -> Instant { Instant.from_epoch_secs(0) }
+    }
+}
+"#)
+    let _ = expect("allow", 0)
+}
+
+test "a builtin effect that is not marked never warns" {
+    probe_time("unmarked", #"fn quiet() -> Handler[IO] {
+    handler IO {
+        fn print(msg: Str) { }
+    }
+}
+"#)
+    let _ = expect("unmarked builtin", 0)
+}
+
+test "a file with its own Duration gets the warning with no fix" {
+    probe_time("own_duration", #"type Duration {
+    x: Int
+}
+
+fn frozen() -> Handler[Time] {
+    handler Time {
+        fn read() -> Instant { default.read() }
+        fn monotonic() -> Monotonic { default.monotonic() }
+    }
+}
+"#)
+    let hits = expect("own Duration", 1)
+    assert(hits.get(0).unwrap().contains("handler for `Time` does not implement `sleep` |"))
+    for d in diag_entries {
+        if d.name == "PartialHandler" { expect_eq("own Duration fix text", d.fix_text, "") }
+    }
+}
+
+// W0545 PartialHandler on the builtin `IO.Read` sub-effect (sections/04_effects.md §4.4.9,
+// §4.7.1). The stdlib marks `IO.Read` `@handle_all`, and the mark covers that sub-effect only,
+// never `IO.Print` or the other sub-effects of `IO`. `read_bytes` is the one primitive
+// operation; `read_line` and `read_all` are derived, so they never count. A handler for
+// `IO.Read` counts `read_bytes`. A handler for the unmarked parent `IO` counts it only when it
+// writes one or more `IO.Read` operations, derived ones included: one that writes only `print`
+// stays clean, and one that writes `read_line` but not `read_bytes` warns.
+
+fn probe_io_read(name: Str, src: Str, lint: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        // A path per row: the fix reads the handler's source lines, and they are cached by path.
+        let path = "build/w0545_io_read_{name}.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        // After compile_to_program, which resets the [lints] table it loads from the manifest.
+        if lint != "" { lint_set_override(lint, "off") }
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+
+
+
+
+
+let READ_BYTES_HELP = "implement it, or forward on purpose: `fn read_bytes(n: Int) -> Bytes \{ default.read_bytes(n) }`"
+
+test "an IO.Read handler with no read_bytes warns with the spec's text and a fix" {
+    probe_io_read("no_read_bytes", #"fn one_line() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_line() -> Option[Str] { Some("x") }
+    }
+}
+"#, "")
+    let hits = expect("read_bytes omitted", 1)
+    expect_eq("read_bytes omitted", hits.get(0).unwrap(), "warning W0545 2:5 handler for `IO.Read` does not implement `read_bytes` | {READ_BYTES_HELP} | `IO.Read` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    expect_fix("read_bytes omitted", "    fn read_bytes(n: Int) -> Bytes \{ default.read_bytes(n) }\n    ", 4, 5)
+}
+
+test "an empty IO.Read handler names read_bytes only" {
+    probe_io_read("empty", #"fn nothing() -> Handler[IO.Read] {
+    handler IO.Read { }
+}
+"#, "")
+    let hits = expect("empty", 1)
+    assert(hits.get(0).unwrap().contains("handler for `IO.Read` does not implement `read_bytes` |"))
+}
+
+test "an IO.Read handler that writes only read_bytes is clean, as derived ops never count" {
+    probe_io_read("only_read_bytes", #"fn none() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_bytes(_n: Int) -> Bytes { Bytes.new() }
+    }
+}
+"#, "")
+    let _ = expect("only read_bytes", 0)
+}
+
+test "writing read_bytes with any body silences it" {
+    probe_io_read("forward", #"fn upper() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_bytes(n: Int) -> Bytes { default.read_bytes(n) }
+        fn read_line() -> Option[Str] { None }
+    }
+}
+"#, "")
+    let _ = expect("forward", 0)
+}
+
+test "an IO handler that writes only print is clean" {
+    probe_io_read("print_only", #"fn quiet() -> Handler[IO] {
+    handler IO {
+        fn print(_msg: Str) { }
+    }
+}
+"#, "")
+    let _ = expect("print only", 0)
+}
+
+test "an IO handler that writes read_line but not read_bytes warns, naming read_bytes" {
+    probe_io_read("parent_read_line", #"fn one_line() -> Handler[IO] {
+    handler IO {
+        fn print(_msg: Str) { }
+        fn read_line() -> Option[Str] { None }
+    }
+}
+"#, "")
+    let hits = expect("parent read_line", 1)
+    expect_eq("parent read_line", hits.get(0).unwrap(), "warning W0545 2:5 handler for `IO` does not implement `read_bytes` | {READ_BYTES_HELP} | `IO.Read` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    expect_fix("parent read_line", "    fn read_bytes(n: Int) -> Bytes \{ default.read_bytes(n) }\n    ", 5, 5)
+}
+
+test "an IO handler that writes read_all but not read_bytes warns" {
+    probe_io_read("parent_read_all", #"fn all() -> Handler[IO] {
+    handler IO {
+        fn read_all() -> Str { "" }
+    }
+}
+"#, "")
+    let hits = expect("parent read_all", 1)
+    assert(hits.get(0).unwrap().contains("handler for `IO` does not implement `read_bytes` |"))
+}
+
+test "an IO handler that writes read_bytes is clean" {
+    probe_io_read("parent_read_bytes", #"fn none() -> Handler[IO] {
+    handler IO {
+        fn print(_msg: Str) { }
+        fn read_bytes(_n: Int) -> Bytes { Bytes.new() }
+    }
+}
+"#, "")
+    let _ = expect("parent read_bytes", 0)
+}
+
+test "a handler of another IO sub-effect is clean" {
+    probe_io_read("print_sub", #"fn quiet() -> Handler[IO.Print] {
+    handler IO.Print {
+        fn print(_msg: Str) { }
+    }
+}
+"#, "")
+    let _ = expect("IO.Print", 0)
+}
+
+test "a factory, a bound handler and a handler argument of IO.Read each warn once, at the expression" {
+    probe_io_read("forms", #"fn one_line() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_line() -> Option[Str] { Some("f") }
+    }
+}
+
+fn run_with(h: Handler[IO.Read]) -> Str {
+    with h { io.read_all() }
+}
+
+fn main() {
+    with one_line() { io.println(io.read_line() ?? "") }
+    with one_line() { io.println(io.read_line() ?? "") }
+    let bound = handler IO.Read {
+        fn read_all() -> Str { "b" }
+    }
+    with bound { io.println(io.read_all()) }
+    io.println(run_with(handler IO {
+        fn read_line() -> Option[Str] { None }
+    }))
+}
+"#, "")
+    let hits = expect("factory, bound, argument", 3)
+    assert(hits.get(0).unwrap().contains("warning W0545 2:5 handler for `IO.Read` does not implement `read_bytes` |"))
+    assert(hits.get(1).unwrap().contains("warning W0545 14:17 handler for `IO.Read` does not implement `read_bytes` |"))
+    assert(hits.get(2).unwrap().contains("warning W0545 18:25 handler for `IO` does not implement `read_bytes` |"))
+}
+
+test "a file with its own Bytes gets the warning with no fix" {
+    probe_io_read("own_bytes", #"type Bytes {
+    x: Int
+}
+
+fn one_line() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_line() -> Option[Str] { None }
+    }
+}
+"#, "")
+    let hits = expect("own Bytes", 1)
+    assert(hits.get(0).unwrap().contains("handler for `IO.Read` does not implement `read_bytes` |"))
+    for d in diag_entries {
+        if d.name == "PartialHandler" { expect_eq("own Bytes fix text", d.fix_text, "") }
+    }
+}
+
+fn io_read_allow_src() -> Str {
+    #"@allow(PartialHandler)
+fn one_line() -> Handler[IO.Read] {
+    handler IO.Read {
+        fn read_line() -> Option[Str] { None }
+    }
+}
+"#
+}
+
+test "@allow(PartialHandler) on the enclosing fn silences it on an IO.Read handler" {
+    probe_io_read("allow", io_read_allow_src(), "")
+    let _ = expect("allow", 0)
+}
+
+fn io_read_lint_src() -> Str {
+    #"fn one_line() -> Handler[IO] {
+    handler IO {
+        fn read_line() -> Option[Str] { None }
+    }
+}
+"#
+}
+
+test "the lint table silences it by name and by code on an IO.Read handler" {
+    probe_io_read("lint_name", io_read_lint_src(), "PartialHandler")
+    let _ = expect("lint off by name", 0)
+    probe_io_read("lint_code", io_read_lint_src(), "W0545")
+    let _ = expect("lint off by code", 0)
+}
+
+// W0545 PartialHandler (sections/04_effects.md §4.7.1 *Whole-handler effects*). An effect
+// marked `@handle_all` has operations that are views of one resource, so a handler expression
+// for it that omits a primitive operation mixes two resources. The warning sits on the handler
+// expression, so a literal, a factory and a handler bound to a value all warn once, wherever
+// the handler is later installed. A derived operation never counts. A sub-effect handler
+// counts only its own operations. A handler for a marked root counts every operation of every
+// sub-effect; a handler for an unmarked parent counts a marked sub-effect only once it
+// implements one of its operations. Writing the operation, `@allow(PartialHandler)` and the
+// [lints] table each silence it. `@handle_all` attaches to an effect declaration only.
+
+fn probe_dice(name: Str, src: Str, lint: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        // A path per row: the fix reads the handler's source lines, and they are cached by path.
+        let path = "build/w0545_{name}.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        // After compile_to_program, which resets the [lints] table it loads from the manifest.
+        if lint != "" { lint_set_override(lint, "off") }
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+
+
+fn expect_printed(label: Str, want: Int) -> List[Str] ! IO.Print {
+    let errs = errors()
+    if errs.len() != 0 {
+        io.println("FAIL: {label}: the probe has errors:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+    let hits = partial_warnings()
+    if hits.len() != want {
+        io.println("FAIL: {label}: PartialHandler raised {hits.len()} time(s), want {want}")
+        for m in hits { io.println("  {m}") }
+    }
+    assert(hits.len() == want)
+    hits
+}
+
+fn expect_eq_printed(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}:\n  got:  {got}\n  want: {want}")
+    }
+    assert(got == want)
+}
+
+fn dice_src(body: Str) -> Str {
+    #"@handle_all
+effect Dice {
+    effect Roll {
+        fn roll(sides: Int) -> Int
+        fn coin() -> Bool
+        fn pick(xs: List[Str]) -> Option[Str]
+        fn twice(sides: Int) -> Int {
+            dice.roll(sides) + dice.roll(sides)
+        }
+    }
+}
+
+"#.concat(body)
+}
+
+test "a handler that omits one primitive op warns with the spec's text and a fix" {
+    probe_dice("one", dice_src(#"fn fixed() -> Handler[Dice.Roll] {
+    handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+        fn pick(xs: List[Str]) -> Option[Str] { xs.get(0) }
+    }
+}
+"#), "")
+    let hits = expect_printed("one omitted", 1)
+    expect_eq_printed("one omitted", hits.get(0).unwrap(), "warning W0545 14:5 handler for `Dice.Roll` does not implement `coin` | implement it, or forward on purpose: `fn coin() -> Bool \{ default.coin() }` | `Dice` is marked `@handle_all` / omitted operations go to the enclosing handler")
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            expect_eq_printed("one omitted fix action", d.fix_action, "add the omitted operation")
+            expect_eq_printed("one omitted fix text", d.fix_text, "    fn coin() -> Bool \{ default.coin() }\n    ")
+            assert_eq(d.fix_line, 17)
+            assert_eq(d.fix_col, 5)
+            assert_eq(d.fix_end_line, 17)
+            assert_eq(d.fix_end_col, 5)
+        }
+    }
+}
+
+test "every omitted op is named once, in declaration order, and the fix adds them in that order" {
+    probe_dice("several", dice_src(#"fn main() {
+    let h = handler Dice.Roll {
+        fn coin() -> Bool { true }
+    }
+    with h { io.println("{dice.coin()}") }
+}
+"#), "")
+    let hits = expect_printed("several omitted", 1)
+    let got = hits.get(0).unwrap()
+    assert(got.contains("handler for `Dice.Roll` does not implement `roll`, `pick` |"))
+    assert(got.contains("| implement them, or forward on purpose: `fn roll(sides: Int) -> Int \{ default.roll(sides) }` |"))
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            expect_eq_printed("several fix action", d.fix_action, "add the omitted operations")
+            expect_eq_printed("several fix text", d.fix_text, "    fn roll(sides: Int) -> Int \{ default.roll(sides) }\n        fn pick(xs: List[Str]) -> Option[Str] \{ default.pick(xs) }\n    ")
+        }
+    }
+}
+
+test "a derived op left out never counts" {
+    probe_dice("derived", dice_src(#"fn main() {
+    with handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+        fn coin() -> Bool { true }
+        fn pick(xs: List[Str]) -> Option[Str] { None }
+    } {
+        io.println("{dice.twice(6)}")
+    }
+}
+"#), "")
+    let _ = expect_printed("derived omitted", 0)
+}
+
+test "writing the op with any body silences it" {
+    probe_dice("any_body", dice_src(#"fn main() {
+    with handler Dice.Roll {
+        fn roll(sides: Int) -> Int { default.roll(sides) }
+        fn coin() -> Bool { false }
+        fn pick(xs: List[Str]) -> Option[Str] { None }
+    } {
+        io.println("{dice.coin()}")
+    }
+}
+"#), "")
+    let _ = expect_printed("every op written", 0)
+}
+
+fn kv_src(root_mark: Str, get_mark: Str, body: Str) -> Str {
+    "{root_mark}effect Kv \{\n    {get_mark}effect Get \{\n        fn get(k: Str) -> Int\n        fn has(k: Str) -> Bool\n    }\n    effect Put \{\n        fn put(k: Str, v: Int)\n        fn drop_all()\n    }\n}\n\n{body}"
+}
+
+test "a sub-effect handler counts only the ops of its own sub-effect" {
+    probe_dice("sub_only", kv_src("@handle_all\n", "", #"fn reader() -> Handler[Kv.Get] {
+    handler Kv.Get {
+        fn get(k: Str) -> Int { 1 }
+        fn has(k: Str) -> Bool { true }
+    }
+}
+
+fn writer() -> Handler[Kv.Put] {
+    handler Kv.Put {
+        fn put(k: Str, v: Int) { }
+    }
+}
+"#), "")
+    let hits = expect_printed("sub-effect", 1)
+    assert(hits.get(0).unwrap().contains("handler for `Kv.Put` does not implement `drop_all` |"))
+}
+
+test "a parent handler counts a marked sub-effect only once it implements one of its ops" {
+    // Only Kv.Get is marked; this handler touches Kv.Put alone.
+    probe_dice("parent_untouched", kv_src("", "@handle_all\n    ", #"fn writer() -> Handler[Kv] {
+    handler Kv {
+        fn put(k: Str, v: Int) { }
+    }
+}
+"#), "")
+    let _ = expect_printed("parent, marked sub-effect untouched", 0)
+
+    probe_dice("parent_touched", kv_src("", "@handle_all\n    ", #"fn half() -> Handler[Kv] {
+    handler Kv {
+        fn get(k: Str) -> Int { 1 }
+        fn put(k: Str, v: Int) { }
+    }
+}
+"#), "")
+    let hits = expect_printed("parent, marked sub-effect touched", 1)
+    let got = hits.get(0).unwrap()
+    assert(got.contains("handler for `Kv` does not implement `has` |"))
+    // The mark sits on the sub-effect, so the note names the sub-effect.
+    assert(got.contains("| `Kv.Get` is marked `@handle_all` / "))
+}
+
+test "a handler for a marked root counts every op of every sub-effect" {
+    // The handler is for the marked effect itself, so no sub-effect waits to be touched.
+    probe_dice("parent_root_marked", kv_src("@handle_all\n", "", #"fn reader() -> Handler[Kv] {
+    handler Kv {
+        fn get(k: Str) -> Int { 1 }
+        fn has(k: Str) -> Bool { true }
+    }
+}
+
+fn empty() -> Handler[Kv] {
+    handler Kv { }
+}
+"#), "")
+    let hits = expect_printed("root marked", 2)
+    assert(hits.get(0).unwrap().contains("handler for `Kv` does not implement `put`, `drop_all` |"))
+    assert(hits.get(0).unwrap().contains("| `Kv` is marked `@handle_all` / "))
+    assert(hits.get(1).unwrap().contains("handler for `Kv` does not implement `get`, `has`, `put`, `drop_all` |"))
+}
+
+test "an effect without the mark never warns" {
+    probe_dice("unmarked", kv_src("", "", #"fn reader() -> Handler[Kv.Get] {
+    handler Kv.Get {
+        fn get(k: Str) -> Int { 1 }
+    }
+}
+"#), "")
+    let _ = expect_printed("unmarked", 0)
+}
+
+test "a factory, a bound handler and a handler argument each warn once, at the expression" {
+    probe_dice("forms", dice_src(#"fn always_four() -> Handler[Dice.Roll] {
+    handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+        fn pick(xs: List[Str]) -> Option[Str] { None }
+    }
+}
+
+fn run_with(h: Handler[Dice.Roll]) -> Bool {
+    with h { dice.coin() }
+}
+
+fn main() {
+    with always_four() { io.println("{dice.roll(6)}") }
+    with always_four() { io.println("{dice.roll(6)}") }
+    let bound = handler Dice.Roll {
+        fn coin() -> Bool { true }
+        fn pick(xs: List[Str]) -> Option[Str] { None }
+    }
+    with bound { io.println("{dice.coin()}") }
+    let r = run_with(handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 1 }
+        fn coin() -> Bool { false }
+    })
+    io.println("{r}")
+}
+"#), "")
+    let hits = expect_printed("factory, bound, argument", 3)
+    assert(hits.get(0).unwrap().contains("warning W0545 14:5 handler for `Dice.Roll` does not implement `coin` |"))
+    assert(hits.get(1).unwrap().contains("warning W0545 27:17 handler for `Dice.Roll` does not implement `roll` |"))
+    assert(hits.get(2).unwrap().contains("warning W0545 32:22 handler for `Dice.Roll` does not implement `pick` |"))
+}
+
+test "a handler in a test block warns like any other" {
+    probe_dice("in_test", dice_src(#"test "rolls" {
+    with handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+    } {
+        assert_eq(dice.roll(6), 4)
+    }
+}
+"#), "")
+    let hits = expect_printed("in a test", 1)
+    assert(hits.get(0).unwrap().contains("does not implement `coin`, `pick` |"))
+}
+
+fn dice_allow_src() -> Str {
+    dice_src(#"@allow(PartialHandler)
+fn always_four() -> Handler[Dice.Roll] {
+    handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+    }
+}
+
+fn main() {
+    with always_four() { io.println("{dice.roll(6)}") }
+}
+"#)
+}
+
+test "@allow(PartialHandler) on the enclosing fn silences it" {
+    probe_dice("allow", dice_allow_src(), "")
+    let _ = expect_printed("allow", 0)
+}
+
+fn dice_lint_src() -> Str {
+    dice_src(#"fn always_four() -> Handler[Dice.Roll] {
+    handler Dice.Roll {
+        fn roll(sides: Int) -> Int { 4 }
+    }
+}
+"#)
+}
+
+test "the lint table silences it by name and by code" {
+    probe_dice("lint_name", dice_lint_src(), "PartialHandler")
+    let _ = expect_printed("lint off by name", 0)
+    probe_dice("lint_code", dice_lint_src(), "W0545")
+    let _ = expect_printed("lint off by code", 0)
+}
+
+test "the fix spells each op signature as the effect declares it" {
+    probe_dice("sigs", #"@handle_all
+effect Store {
+    effect Ops {
+        fn find(keys: List[Str], pred: fn(Int) -> Bool) -> Option[(Int, Str)]
+        fn load(path: Str, limit: Int) -> Result[Map[Str, Int], Str]
+        fn reset()
+    }
+}
+
+fn main() {
+    let h = handler Store.Ops { fn reset() { } }
+    with h { store.reset() }
+}
+"#, "")
+    let _ = expect_printed("signatures", 1)
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            // The handler's `}` shares its line with a clause, so it moves to a line of its own.
+            expect_eq_printed("signature fix", d.fix_text, "\n        fn find(keys: List[Str], pred: fn(Int) -> Bool) -> Option[(Int, Str)] \{ default.find(keys, pred) }\n        fn load(path: Str, limit: Int) -> Result[Map[Str, Int], Str] \{ default.load(path, limit) }\n    ")
+        }
+    }
+}
+
+fn errors_named(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.name == name { out.push("{d.code} {d.line}:{d.col} {d.message}") }
+    }
+    out
+}
+
+test "@handle_all on anything but an effect is an UnexpectedAnnotation" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        fs.write("build/w0545_misplaced.bl", #"@handle_all
+fn f() -> Int { 1 }
+
+@handle_all
+type Point { x: Int }
+
+fn main() {
+    io.println("{f()}")
+}
+"#).unwrap()
+        let _ = compile_to_program("build/w0545_misplaced.bl", 1)
+        let _ = fs.delete("build/w0545_misplaced.bl")
+        let hits = errors_named("UnexpectedAnnotation")
+        if hits.len() != 2 {
+            for h in hits { io.println("  {h}") }
+        }
+        assert_eq(hits.len(), 2)
+        expect_eq_printed("on a fn", hits.get(0).unwrap(), "E1110 1:1 @handle_all is only allowed on an effect declaration")
+        expect_eq_printed("on a type", hits.get(1).unwrap(), "E1110 4:1 @handle_all is only allowed on an effect declaration")
+    }
+}
+
+test "an annotation inside an effect body must precede a sub-effect" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        fs.write("build/w0545_dangling.bl", #"effect Kv {
+    effect Get {
+        fn get(k: Str) -> Int
+    }
+    @handle_all
+}
+
+fn main() { }
+"#).unwrap()
+        let _ = compile_to_program("build/w0545_dangling.bl", 1)
+        let _ = fs.delete("build/w0545_dangling.bl")
+        let hits = errors_named("UnexpectedAnnotation")
+        assert_eq(hits.len(), 1)
+        expect_eq_printed("dangling", hits.get(0).unwrap(), "E1110 5:5 @handle_all in effect `Kv` is not followed by a sub-effect")
+    }
+}
+
+fn fix_of(label: Str) -> Str ! IO.Print {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.name == "PartialHandler" { out.push("{d.fix_action}|{d.fix_text}") }
+    }
+    if out.len() != 1 { io.println("FAIL: {label}: {out.len()} PartialHandler fixes") }
+    assert_eq(out.len(), 1)
+    out.get(0).unwrap()
+}
+
+test "the fix leaves a parameter's default out, as it applies at the call site only" {
+    probe_dice("dflt", #"@handle_all
+effect Kv {
+    effect S {
+        fn get(key: Str, n: Int = 5) -> Int
+        fn put(key: Str)
+    }
+}
+
+fn main() {
+    with handler Kv.S {
+        fn put(key: Str) { }
+    } {
+        io.println("{kv.get("a", 5)}")
+    }
+}
+"#, "")
+    let _ = expect_printed("default value", 1)
+    expect_eq_printed("default value fix", fix_of("default value"), "add the omitted operation|    fn get(key: Str, n: Int) -> Int \{ default.get(key, n) }\n    ")
+}
+
+test "the fix renames a parameter named default, which would hide the forward" {
+    probe_dice("default_param", #"@handle_all
+effect Kv {
+    effect S {
+        fn put(default: Int, default_: Int) -> Int
+        fn size() -> Int
+    }
+}
+
+fn main() {
+    with handler Kv.S {
+        fn size() -> Int { 0 }
+    } {
+        io.println("{kv.size()}")
+    }
+}
+"#, "")
+    let hits = expect_printed("default param", 1)
+    let stub = "fn put(default__: Int, default_: Int) -> Int \{ default.put(default__, default_) }"
+    assert(hits.get(0).unwrap().contains("forward on purpose: `{stub}` |"))
+    expect_eq_printed("default param fix", fix_of("default param"), "add the omitted operation|    {stub}\n    ")
+}
+
+test "an effect the parser had to recover from gets no check and no fix" {
+    probe_dice("recovered", #"@handle_all
+effect Dice {
+    effect Roll {
+        fn roll(sides: Int) -> Int
+        fn coin() -> Bool ! IO
+    }
+}
+
+fn main() ! IO.Print {
+    with handler Dice.Roll { fn roll(sides: Int) -> Int { sides } } {
+        io.println("{dice.roll(2)}")
+    }
+}
+"#, "")
+    assert(errors().len() > 0)
+    assert_eq(partial_warnings().len(), 0)
+}
+
+test "the fix indents with tabs in a file indented with tabs" {
+    probe_dice("tabs", dice_src("fn main() \{\n\tlet h = handler Dice.Roll \{\n\t\tfn coin() -> Bool \{ true }\n\t}\n\twith h \{ io.println(\"\{dice.coin()}\") }\n}\n"), "")
+    let _ = expect_printed("tabs", 1)
+    expect_eq_printed("tabs fix", fix_of("tabs"), "add the omitted operations|\tfn roll(sides: Int) -> Int \{ default.roll(sides) }\n\t\tfn pick(xs: List[Str]) -> Option[Str] \{ default.pick(xs) }\n\t")
+
+    probe_dice("tabs_shared", dice_src("fn main() \{\n\tlet h = handler Dice.Roll \{ fn coin() -> Bool \{ true } }\n\twith h \{ io.println(\"\{dice.coin()}\") }\n}\n"), "")
+    let _ = expect_printed("tabs, shared line", 1)
+    expect_eq_printed("tabs shared fix", fix_of("tabs, shared line"), "add the omitted operations|\n\t\tfn roll(sides: Int) -> Int \{ default.roll(sides) }\n\t\tfn pick(xs: List[Str]) -> Option[Str] \{ default.pick(xs) }\n\t")
+}
+
+test "the caret ends at the end of the effect name, however far it is from handler" {
+    probe_dice("spaced", dice_src(#"fn main() {
+    let h = handler   Dice.Roll {
+        fn coin() -> Bool { true }
+        fn pick(xs: List[Str]) -> Option[Str] { None }
+    }
+    with h { io.println("{dice.coin()}") }
+}
+"#), "")
+    let _ = expect_printed("spaced", 1)
+    for d in diag_entries {
+        if d.name == "PartialHandler" {
+            assert_eq(d.col, 13)
+            // `handler` at 13, three spaces, then `Dice.Roll` at 23..31.
+            assert_eq(d.end_col, 32)
+        }
+    }
+}
+
+test "an annotation where no annotation belongs in an effect body is one UnexpectedAnnotation" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        fs.write("build/w0545_op_ann.bl", #"effect Kv {
+    effect Get {
+        @handle_all
+        fn get(k: Str) -> Int
+        fn has(k: Str) -> Bool
+    }
+    @requires(true)
+    effect Put {
+        fn put(k: Str)
+    }
+}
+
+type Point {
+    @handle_all
+    x: Int
+}
+
+fn main() { }
+
+@handle_all
+"#).unwrap()
+        let _ = compile_to_program("build/w0545_op_ann.bl", 1)
+        let _ = fs.delete("build/w0545_op_ann.bl")
+        let errs = errors()
+        if errs.len() != 4 {
+            for e in errs { io.println("  {e}") }
+        }
+        assert_eq(errs.len(), 4)
+        let hits = errors_named("UnexpectedAnnotation")
+        assert_eq(hits.len(), 4)
+        expect_eq_printed("on an op", hits.get(0).unwrap(), "E1110 3:9 @handle_all is not allowed on an effect operation")
+        expect_eq_printed("on a sub-effect", hits.get(1).unwrap(), "E1110 7:5 @requires is not allowed on a sub-effect")
+        expect_eq_printed("on a field", hits.get(2).unwrap(), "E1110 14:5 @handle_all is only allowed on an effect declaration")
+        expect_eq_printed("at the end of the file", hits.get(3).unwrap(), "E1110 20:1 @handle_all is only allowed on an effect declaration")
+    }
+}
+
+// A `handler Rand` clause implements an operation of Rand: int(lo: Int, hi: Int) -> Int,
+// float() -> Float, bytes(n: Int) -> Bytes (sections/04_effects.md §4.4.7). The wrapper's
+// Range form is not an operation, so a clause written with it is refused, and so is a clause
+// for a name Rand does not have. User code calls the wrapper; the two-Int form does not compile.
+
+fn errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_rand_handler_clause_probe.bl", src)
+    let errs = error_messages()
+    for e in errs { io.println("  diag: {e}") }
+    errs
+}
+
+test "clauses with the op signatures are clean" {
+    let src = #"
+fn main() ! IO, Rand {
+    with handler Rand {
+        fn int(lo: Int, hi: Int) -> Int { default.int(lo, hi) }
+        fn float() -> Float { default.float() }
+        fn bytes(n: Int) -> Bytes { default.bytes(n) }
+    } {
+        io.println("{rand.int(1..=6)} {rand.float()} {rand.bytes(2).len()}")
+    }
+}
+"#
+    assert_eq(errors_of(src).len(), 0)
+}
+
+test "an int clause that takes a range is refused" {
+    let src = #"
+fn main() ! IO, Rand {
+    with handler Rand {
+        fn int(r: Range[Int]) -> Int { 0 }
+    } {
+        io.println("{rand.int(1..=6)}")
+    }
+}
+"#
+    let errs = errors_of(src)
+    assert(errs.len() >= 1)
+    assert(errs.get(0).unwrap().contains("int"), errs.join("; "))
+}
+
+test "a float clause with the wrong return type is refused" {
+    let src = #"
+fn main() ! IO, Rand {
+    with handler Rand {
+        fn float() -> Int { 0 }
+    } {
+        io.println("{rand.float()}")
+    }
+}
+"#
+    assert(errors_of(src).len() >= 1)
+}
+
+test "a clause for a name Rand does not have is refused" {
+    let src = #"
+fn main() ! IO, Rand {
+    with handler Rand {
+        fn shuffle(xs: List[Int]) -> List[Int] { xs }
+    } {
+        io.println("{rand.int(1..=6)}")
+    }
+}
+"#
+    let errs = errors_of(src)
+    assert(errs.len() >= 1)
+    assert(errs.get(0).unwrap().contains("shuffle"), errs.join("; "))
+}
+
+test "user code cannot perform the two-Int op" {
+    let src = #"
+fn main() ! IO, Rand {
+    io.println("{rand.int(0, 10)}")
+}
+"#
+    assert(errors_of(src).len() >= 1)
+}
+
+test "the rand wrappers type as the spec says" {
+    let src = #"
+fn roll() -> Int ! Rand { rand.int(1..=6) }
+fn unit() -> Float ! Rand { rand.float() }
+fn token() -> Bytes ! Rand { rand.bytes(32) }
+fn main() ! IO, Rand {
+    io.println("{roll()} {unit()} {token().len()}")
+}
+"#
+    assert_eq(errors_of(src).len(), 0)
+}
+
+test "a rand call outside a Rand row is an effect error" {
+    let src = #"
+fn roll() -> Int { rand.int(1..=6) }
+fn main() ! IO {
+    io.println("{roll()}")
+}
+"#
+    assert(errors_of(src).len() >= 1)
+}
+
+// A handler of a sub-effect is a type of its own (sections/04_effects.md *Type identity*). A
+// `Handler[Metrics]` projects to a `Handler[Metrics.Emit]` where one is expected (*Effect
+// projection*), and only that way: a `Handler[Metrics.Emit]` where a `Handler[Metrics]` is
+// expected is InsufficientHandlerCoverage, a handler of a sibling sub-effect is a TypeError, and
+// a sub-effect and its parent do not join, because projection is no subtyping.
+
+// Every probe starts with these 27 lines, so a row's line is 27 more than in its own text.
+let HEADER = #"effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+    effect Query {
+        fn get_counter(name: Str) -> Int
+    }
+}
+fn full_h() -> Handler[Metrics] {
+    handler Metrics {
+        fn counter(_name: Str) {}
+        fn get_counter(_name: Str) -> Int { 1 }
+    }
+}
+fn emit_h() -> Handler[Metrics.Emit] {
+    handler Metrics.Emit {
+        fn counter(_name: Str) {}
+    }
+}
+fn query_h() -> Handler[Metrics.Query] {
+    handler Metrics.Query {
+        fn get_counter(_name: Str) -> Int { 2 }
+    }
+}
+fn takes_full(_h: Handler[Metrics]) {}
+fn takes_emit(_h: Handler[Metrics.Emit]) {}
+fn pick[T](a: T, _b: T) -> T { a }
+"#
+
+fn probe_metrics(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/typecheck_sub_effect_handler_probe.bl"
+        fs.write(path, "{HEADER}{src}").unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn show(label: Str) ! IO.Print {
+    io.println("FAIL: {label}: got:")
+    for d in diag_entries {
+        if d.severity != "info" {
+            io.println("  {d.severity} {d.name} {d.code} {d.line}:{d.col}: {d.message} [{d.label}]")
+            for n in d.notes {
+                io.println("    note: {n}")
+            }
+        }
+    }
+}
+
+fn not_info_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity != "info" { n = n + 1 }
+    }
+    n
+}
+
+// Exactly one diagnostic: this name and code at line:col with this message.
+fn is_only_error(name: Str, code: Str, line: Int, col: Int, message: Str) -> Bool {
+    let mut ok = not_info_count() == 1
+    for d in diag_entries {
+        if d.severity != "info" {
+            if d.severity != "error" || d.name != name || d.code != code { ok = false }
+            if d.line != line || d.col != col { ok = false }
+            if d.message != message { ok = false }
+        }
+    }
+    ok
+}
+
+fn expect_type_error(label: Str, line: Int, col: Int, message: Str) ! IO.Print {
+    let ok = is_only_error("TypeError", "E0300", line, col, message)
+    if !ok { show(label) }
+    assert(ok)
+}
+
+// The one InsufficientHandlerCoverage at line:col, with the two notes that name what the
+// expected handler needs and what the given one has.
+fn expect_coverage(label: Str, line: Int, col: Int, want: Str, got: Str) ! IO.Print {
+    let mut ok = is_only_error("InsufficientHandlerCoverage", "E0563", line, col, "insufficient handler coverage")
+    for d in diag_entries {
+        if d.severity == "error" {
+            ok = ok && d.label == "expected `{want}`, found `{got}`"
+            let notes = d.notes
+            ok = ok && notes.len() == 2
+            ok = ok && (notes.get(0) ?? "") == "`Handler[Metrics]` requires operations: counter, get_counter"
+            ok = ok && (notes.get(1) ?? "") == "`Handler[Metrics.Emit]` only provides: counter"
+        }
+    }
+    if !ok { show(label) }
+    assert(ok)
+}
+
+fn expect_clean(label: Str) ! IO.Print {
+    let ok = not_info_count() == 0
+    if !ok { show(label) }
+    assert(ok)
+}
+
+test "a sub-effect handler is refused where its parent's handler is expected, at a call argument" {
+    probe_metrics(#"fn main() {
+    takes_full(emit_h())
+}
+"#)
+    expect_coverage("call argument", 29, 16, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused where its parent's handler is expected, at a method argument" {
+    probe_metrics(#"trait Take {
+    fn take(self, h: Handler[Metrics]) -> Int
+}
+type Taker { n: Int }
+impl Take for Taker {
+    fn take(self, _h: Handler[Metrics]) -> Int { self.n }
+}
+fn main() {
+    let s = Taker { n: 1 }
+    let _ = s.take(emit_h())
+}
+"#)
+    expect_coverage("method argument", 37, 20, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused at an annotated let of its parent's handler" {
+    probe_metrics(#"fn main() {
+    let h: Handler[Metrics] = emit_h()
+    let _ = h
+}
+"#)
+    expect_coverage("let annotation", 29, 31, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused as the tail value of a function that returns its parent's handler" {
+    probe_metrics(#"fn widen() -> Handler[Metrics] {
+    emit_h()
+}
+"#)
+    expect_coverage("return tail", 29, 5, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused at a return of its parent's handler" {
+    probe_metrics(#"fn widen(c: Bool) -> Handler[Metrics] {
+    if c { return emit_h() }
+    full_h()
+}
+"#)
+    expect_coverage("return", 29, 19, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused in a struct field of its parent's handler" {
+    probe_metrics(#"type Holder { h: Handler[Metrics] }
+fn main() {
+    let x = Holder { h: emit_h() }
+    let _ = x
+}
+"#)
+    expect_coverage("struct field", 30, 25, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused in an assignment to a place of its parent's handler" {
+    probe_metrics(#"fn main() {
+    let mut h: Handler[Metrics] = full_h()
+    h = emit_h()
+    let _ = h
+}
+"#)
+    expect_coverage("assignment", 30, 9, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a handler of a sibling sub-effect is a type error" {
+    probe_metrics(#"fn main() {
+    takes_emit(query_h())
+}
+"#)
+    expect_type_error("sibling", 29, 16, "argument 1 of `takes_emit` expects Handler[Metrics.Emit], got Handler[Metrics.Query]")
+}
+
+test "a sub-effect handler and its parent's do not join in a list literal" {
+    probe_metrics(#"fn main() {
+    let xs = [full_h(), emit_h()]
+    io.println("{xs.len()}")
+}
+"#)
+    expect_type_error("list literal", 29, 25, "list element 2 has type Handler[Metrics.Emit] but the list is built from Handler[Metrics]")
+}
+
+test "a sub-effect handler and its parent's do not join at an if" {
+    probe_metrics(#"fn main() {
+    let c = true
+    let x = if c { full_h() } else { emit_h() }
+    let _ = x
+}
+"#)
+    expect_type_error("if", 30, 13, "if branches have incompatible types: Handler[Metrics] vs Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler and its parent's do not join at a generic call" {
+    probe_metrics(#"fn main() {
+    let x = pick(full_h(), emit_h())
+    let _ = x
+}
+"#)
+    expect_type_error("generic call", 29, 28, "argument 2 of `pick` expects Handler[Metrics], got Handler[Metrics.Emit]")
+}
+
+test "a generic call does not join a sub-effect handler with its parent's by projection" {
+    probe_metrics(#"fn main() {
+    let x = pick(emit_h(), full_h())
+    let _ = x
+}
+"#)
+    expect_type_error("generic call, sub first", 29, 28, "argument 2 of `pick` expects Handler[Metrics.Emit], got Handler[Metrics]")
+}
+
+test "projection does not reach a handler inside a type argument" {
+    probe_metrics(#"fn takes_emits(_hs: List[Handler[Metrics.Emit]]) {}
+fn main() {
+    takes_emits([full_h()])
+}
+"#)
+    expect_type_error("type argument", 30, 17, "argument 1 of `takes_emits` expects List[Handler[Metrics.Emit]], got List[Handler[Metrics]]")
+}
+
+test "projection does not reach a handler inside the type argument of an annotated let" {
+    probe_metrics(#"fn main() {
+    let xs: List[Handler[Metrics.Emit]] = [full_h()]
+    let _ = xs
+}
+"#)
+    expect_type_error("let type argument", 29, 5, "variable `xs`: declared type List[Handler[Metrics.Emit]] but got List[Handler[Metrics]]")
+}
+
+test "a parent handler projects to its sub-effect at a let, a return, a struct field and an assignment" {
+    probe_metrics(#"type Holder { h: Handler[Metrics.Emit] }
+fn narrow() -> Handler[Metrics.Emit] {
+    full_h()
+}
+fn narrow_early(c: Bool) -> Handler[Metrics.Emit] {
+    if c { return full_h() }
+    emit_h()
+}
+fn main() {
+    let a: Handler[Metrics.Emit] = full_h()
+    let mut b: Handler[Metrics.Emit] = emit_h()
+    b = full_h()
+    let x = Holder { h: full_h() }
+    takes_emit(a)
+    takes_emit(b)
+    takes_emit(x.h)
+    takes_emit(narrow())
+    takes_emit(narrow_early(true))
+    let mut ys: List[Handler[Metrics.Emit]] = []
+    ys.push(full_h())
+    io.println("{ys.len()}")
+}
+"#)
+    expect_clean("projection at a declared type")
+}
+
+test "a parent handler projects to its sub-effect, and a handler fits its own effect" {
+    probe_metrics(#"trait Take {
+    fn take(self, h: Handler[Metrics.Emit]) -> Int
+}
+type Taker { n: Int }
+impl Take for Taker {
+    fn take(self, _h: Handler[Metrics.Emit]) -> Int { self.n }
+}
+fn main() {
+    takes_emit(full_h())
+    takes_emit(emit_h())
+    takes_full(full_h())
+    let s = Taker { n: 1 }
+    let _ = s.take(full_h())
+    let xs = [emit_h(), emit_h()]
+    let _ = pick(emit_h(), emit_h())
+    io.println("{xs.len()}")
+}
+"#)
+    expect_clean("projection")
+}
+
+test "an IO.Print handler where an IO handler is expected names the operations of each" {
+    probe_metrics(#"fn takes_io(_h: Handler[IO]) {}
+fn main() {
+    takes_io(handler IO.Print { fn print(_msg: Str) {} })
+}
+"#)
+    let mut ok = is_only_error("InsufficientHandlerCoverage", "E0563", 30, 14, "insufficient handler coverage")
+    for d in diag_entries {
+        if d.severity == "error" {
+            let notes = d.notes
+            ok = ok && notes.len() == 2
+            ok = ok && (notes.get(0) ?? "") == "`Handler[IO]` requires operations: print, print_no_nl, print_raw, print_raw_bytes, eprint, eprint_no_nl, eprint_raw, log, read_bytes, read_line, read_all"
+            ok = ok && (notes.get(1) ?? "") == "`Handler[IO.Print]` only provides: print, print_no_nl, print_raw, print_raw_bytes"
+        }
+    }
+    if !ok { show("IO coverage notes") }
+    assert(ok)
+}
+
+test "an IO sub-effect handler may write only the operations of its own sub-effect" {
+    probe_metrics(#"fn main() {
+    let _h = handler IO.Log { fn print(_msg: Str) {} }
+}
+"#)
+    let ok = is_only_error("UnknownHandlerOp", "E0549", 29, 34, "effect `IO.Log` has no operation `print`")
+    if !ok { show("print clause in an IO.Log handler") }
+    assert(ok)
+}
+
+test "an IO handler projects to IO.Print, and each IO sub-effect handler writes its own operations" {
+    probe_metrics(#"fn takes_print(_h: Handler[IO.Print]) {}
+fn main() {
+    let full = handler IO {
+        fn print(_msg: Str) {}
+        fn log(_msg: Str) {}
+    }
+    takes_print(full)
+    let _p = handler IO.Print {
+        fn print(_msg: Str) {}
+        fn print_no_nl(_msg: Str) {}
+    }
+    let _l = handler IO.Log { fn log(_msg: Str) {} }
+    let _e = handler IO.Eprint { fn eprint(_msg: Str) {} }
+}
+"#)
+    expect_clean("IO projection and sub-effect clauses")
+}
+
+test "a parent handler projects to the parameter of a fn value and to a payload written as a handler type" {
+    probe_metrics(#"type Box { f: fn(Handler[Metrics.Emit]) }
+type Slot { One(Handler[Metrics.Emit]) }
+fn use_f(g: fn(Handler[Metrics.Emit])) { g(full_h()) }
+fn main() {
+    let f = fn(_h: Handler[Metrics.Emit]) {}
+    f(full_h())
+    use_f(f)
+    let b = Box { f: f }
+    (b.f)(full_h())
+    let _ = One(full_h())
+}
+"#)
+    expect_clean("projection to a fn value parameter and a variant payload")
+}
+
+test "a sub-effect handler is refused at a closure parameter of its parent's handler" {
+    probe_metrics(#"fn main() {
+    let f = fn(_h: Handler[Metrics]) {}
+    f(emit_h())
+}
+"#)
+    expect_coverage("closure local", 30, 7, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused at a fn-typed parameter of its parent's handler" {
+    probe_metrics(#"fn use_f(g: fn(Handler[Metrics])) { g(emit_h()) }
+"#)
+    expect_coverage("fn-typed parameter", 28, 39, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler is refused at a fn-typed field of its parent's handler" {
+    probe_metrics(#"type Box { f: fn(Handler[Metrics]) }
+fn main() {
+    let b = Box { f: fn(_h: Handler[Metrics]) {} }
+    (b.f)(emit_h())
+}
+"#)
+    expect_coverage("fn-typed field", 31, 11, "Handler[Metrics]", "Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler and its parent's do not join in the fields of a generic struct" {
+    probe_metrics(#"type Pair[T] { a: T, b: T }
+fn main() {
+    let p = Pair { a: emit_h(), b: full_h() }
+    let _ = p
+}
+"#)
+    expect_type_error("struct join, sub first", 30, 36, "field `b` of `Pair[Handler[Metrics.Emit]]`: declared type Handler[Metrics.Emit] but got Handler[Metrics]")
+    probe_metrics(#"type Pair[T] { a: T, b: T }
+fn main() {
+    let p = Pair { a: full_h(), b: emit_h() }
+    let _ = p
+}
+"#)
+    expect_type_error("struct join, parent first", 30, 36, "field `b` of `Pair[Handler[Metrics]]`: declared type Handler[Metrics] but got Handler[Metrics.Emit]")
+}
+
+test "a sub-effect handler and its parent's do not join in the payload of a generic variant" {
+    probe_metrics(#"type Two[T] { Both(T, T) }
+fn main() {
+    let v = Both(emit_h(), full_h())
+    let _ = v
+}
+"#)
+    expect_type_error("variant join, sub first", 30, 28, "argument 2 of `Both` expects Handler[Metrics.Emit], got Handler[Metrics]")
+    probe_metrics(#"type Two[T] { Both(T, T) }
+fn main() {
+    let v = Both(full_h(), emit_h())
+    let _ = v
+}
+"#)
+    expect_type_error("variant join, parent first", 30, 28, "argument 2 of `Both` expects Handler[Metrics], got Handler[Metrics.Emit]")
+}
+
+test "a print clause of an IO.Print handler has the signature of io.print" {
+    probe_metrics(#"fn main() {
+    let _h = handler IO.Print { fn print(_s: Int) {} }
+}
+"#)
+    let ok = is_only_error("HandlerClauseMismatch", "E0548", 29, 49, "parameter 1 of handler clause `print` is `Int`, but `IO.Print.print` takes `Str`")
+    if !ok { show("print clause signature") }
+    assert(ok)
+}
+
+test "an IO.Print handler may not write an operation of IO.Log or IO.Read" {
+    probe_metrics(#"fn main() {
+    let _h = handler IO.Print { fn log(_msg: Str) {} }
+}
+"#)
+    let log_ok = is_only_error("UnknownHandlerOp", "E0549", 29, 36, "effect `IO.Print` has no operation `log`")
+    if !log_ok { show("log clause in an IO.Print handler") }
+    assert(log_ok)
+    probe_metrics(#"fn main() {
+    let _h = handler IO.Print { fn read_line() -> Str { "" } }
+}
+"#)
+    let read_ok = is_only_error("UnknownHandlerOp", "E0549", 29, 36, "effect `IO.Print` has no operation `read_line`")
+    if !read_ok { show("read_line clause in an IO.Print handler") }
+    assert(read_ok)
+}
+
+// Every name in an effect row must name an effect (§4.3 "An effect name must exist"): a
+// built-in one, `Arena` (§5.2), or one the program declares (§4.12). Any other name is
+// `UnknownEffect` (E0538) at the name, and the message says which part failed: the module
+// qualifier, the member of the module, or the sub-effect of the parent. A row names effects,
+// not operations: after a leaf effect the report lists the leaf's operations (§4.12).
+
+// A package of the given (name, source) files, each written to src/<name>.bl, checked from
+// src/main.bl.
+fn package_probe(files: List[(Str, Str)]) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_unknown_effect.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        for f in files {
+            fs.write("{dir}/src/{f.0}.bl", f.1).unwrap()
+        }
+        let main_path = "{dir}/src/main.bl"
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        let got = errors_in(main_path)
+        let _ = sh("rm -rf {dir}")
+        got
+    }
+}
+
+fn probe(src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    package_probe([("main", src)])
+}
+
+// The errors in the probe file, one per line: code, name, line:col-end_col, message, label-free
+// help, and each note.
+fn errors_in(path: Str) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" && d.file == path {
+            let fix = if d.fix_action != "" { " fix" } else { "" }
+            out = out.concat("{d.code} {d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | help: {d.help}{fix}")
+            for n in d.notes { out = out.concat(" | note: {n}") }
+            out = out.concat("\n")
+        }
+    }
+    out
+}
+
+let LOG_LIB: Str = "pub effect Log \{\n    effect Write \{\n        fn log(msg: Str)\n    }\n}\n\neffect Hidden \{\n    effect Sub \{\n        fn h()\n    }\n}\n\npub type Pt \{ x: Int }\n"
+
+// The list gets its own let: a let-initializer call types a tuple that holds a name as `<?>`.
+fn lib_probe(main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    let files = [("lib", LOG_LIB), ("main", main_src)]
+    package_probe(files)
+}
+
+test "a bare name that names no effect is E0538 at the name" {
+    let got = probe("fn f() ! Nope \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 1:10-14: unknown effect `Nope` | help: \n")
+}
+
+test "a sub-effect the built-in parent does not declare is E0538" {
+    let got = probe("fn f() ! IO.Nope \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 1:10-17: unknown effect `IO.Nope` | help: \n")
+}
+
+test "a qualifier no import binds is E0538 at the qualifier" {
+    let got = probe("fn f() ! nosuch.Log \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 1:10-16: unknown module `nosuch` in effect `nosuch.Log` | help: \n")
+}
+
+test "a member the imported module does not declare is E0538" {
+    let got = lib_probe("import lib\n\nfn f() ! lib.Nope \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10-18: module `lib` does not export an effect `Nope` | help: \n")
+}
+
+test "a qualified name that is a type and not an effect is E0538" {
+    let got = lib_probe("import lib\n\nfn f() ! lib.Pt \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10-16: `lib.Pt` is not an effect | help: \n")
+}
+
+test "an effect the imported module does not make pub is E0538" {
+    let got = lib_probe("import lib\n\nfn f() ! lib.Hidden \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10-20: module `lib` does not export an effect `Hidden` | help: mark the effect as `pub` in its module\n")
+}
+
+test "a bare name that is a type and not an effect is E0538" {
+    let got = probe("type Pt \{ x: Int }\n\nfn f() ! Pt \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10-12: `Pt` is not an effect | help: \n")
+}
+
+test "a dotted name whose parent is a type is E0538 at the parent" {
+    let got = probe("type Pt \{ x: Int }\n\nfn f() ! Pt.Read \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10-12: `Pt` is not an effect | help: \n")
+}
+
+test "an unknown name in a method row and in a trait method row is E0538" {
+    let src = "type Pt \{ x: Int }\n\ntrait Show \{\n    fn show(self) ! Nope1\n}\n\nimpl Pt \{\n    fn get(self) -> Int ! Nope2 \{ self.x }\n}\n\nfn main() \{ }\n"
+    let got = probe(src)
+    assert(got.contains("E0538 UnknownEffect 4:21-26: unknown effect `Nope1`"), "trait method row, got: {got}")
+    assert(got.contains("E0538 UnknownEffect 8:27-32: unknown effect `Nope2`"), "impl method row, got: {got}")
+}
+
+test "an unknown name in a handler clause row is E0538" {
+    let got = probe("fn main() \{\n    with handler IO.Log \{\n        fn log(_msg: Str) ! Nope \{ }\n    } \{\n        io.log(\"x\")\n    }\n}\n")
+    assert_eq(got, "E0538 UnknownEffect 3:29-33: unknown effect `Nope` | help: \n")
+}
+
+test "an operation of a leaf effect written as a sub-effect names the whole effect" {
+    let got = probe("fn f() -> Int ! Rand.int \{ 0 }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 1:17-25: unknown effect `Rand.int` | help: write `! Rand` | note: `Rand` is a leaf effect; its operations are `int`, `float` and `bytes`\n")
+}
+
+test "a sub-effect of Arena is E0538 and names the whole effect" {
+    let got = probe("fn f() ! Arena.X \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 1:10-17: unknown effect `Arena.X` | help: write `! Arena` | note: `Arena` is a leaf effect\n")
+}
+
+test "a row name that does not parse is only a parse error" {
+    for src in ["fn f() ! 3 \{ }\n\nfn main() \{ }\n", "fn f() ! IO.3 \{ }\n\nfn main() \{ }\n", "fn f() ! IO.\n\nfn main() \{ }\n", "fn f() ! type \{ }\n\nfn main() \{ }\n"] {
+        let got = probe(src)
+        assert(got != "", "expected a parse error for {src}")
+        assert(!got.contains("E0538"), "a parse error must not also be E0538, got: {got}")
+    }
+}
+
+test "a missing sub-effect of a declared effect is E0538" {
+    let src = "effect Store \{\n    effect Read \{\n        fn get(k: Str) -> Int\n    }\n}\n\nfn f() -> Int ! Store.get \{ 0 }\n\nfn main() \{ }\n"
+    let got = probe(src)
+    assert_eq(got, "E0538 UnknownEffect 7:17-26: unknown effect `Store.get` | help: \n")
+}
+
+test "built-in, Arena, declared, imported and sub-effect names check" {
+    let main_src = "import lib\n\neffect Store \{\n    effect Read \{\n        fn get(k: Str) -> Int\n    }\n}\n\nfn a() ! IO, FS.Read, Net.DNS, Rand, State, Async, Time.Sleep \{ }\nfn b() ! Arena \{ }\nfn c() ! Store, Store.Read \{ }\nfn d() ! lib.Log \{ }\n\nfn main() \{ }\n"
+    let got = lib_probe(main_src)
+    assert(!got.contains("E0538"), "every name here is an effect, got: {got}")
+}
+
+test "FFI is still a known row name" {
+    let got = probe("fn f() ! FFI \{ }\n\nfn main() \{ }\n")
+    assert(!got.contains("E0538"), "got: {got}")
+}
+
+test "the E0538 explainer names the diagnostic and each cause" {
+    let e = diag_explain(UNKNOWN_EFFECT)
+    assert(e.starts_with("E0538 -- UnknownEffect"), "got: {e}")
+    assert(e.contains("nosuch.Log"), "unknown qualifier, got: {e}")
+    assert(e.contains("lib.Nope"), "unexported member, got: {e}")
+    assert(e.contains("lib.Pt"), "not an effect, got: {e}")
+    assert(e.contains("Rand.int"), "leaf operation, got: {e}")
+}
+
+// Section 4.7 gives a with-item two readings: a Handler[E] installs an effect handler and a
+// scoped value (a BlockHandler, which a Closeable also is) wraps the block. Typecheck took
+// any type there, so an Int reached codegen and stopped as an internal error. Any other type
+// is E0839. `as` only binds a name, so an item bound by `as` is checked the same way.
+
+fn messages_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat("{d.code} {d.message}\n") }
+    }
+    out
+}
+
+fn reported_for(name: Str, decls: Str, item: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let src = "{decls}\nfn main() \{\n    with {item} \{\n        io.println(\"in\")\n    }\n}\n"
+    let _ = typecheck_program("build/tc_with_item_{name}.bl", src)
+    let got = messages_reported()
+    io.println("with {item}: {got}")
+    got
+}
+
+fn refusal(type_name: Str) -> Str {
+    "E0839 a with-item must be a Handler[E] or a scoped value, got {type_name}\n"
+}
+
+let block_handler_decls = "type Mark \{\n    tag: Str\n}\n\nimpl BlockHandler for Mark \{\n    type Context = Void\n\n    fn enter(self) \{\n    }\n\n    fn exit(self, ok: Bool) \{\n    }\n}\n\nfn make_mark() -> Mark \{ Mark \{ tag: \"m\" } }\n"
+
+let handler_decls = "fn make_io_handler() -> Handler[IO] \{\n    handler IO \{\n        fn print(msg: Str) \{\n            io.eprintln(msg)\n        }\n    }\n}\n"
+
+test "an Int with-item is refused" {
+    assert_eq(reported_for("int", "fn setup() -> Int \{ 0 }\n", "setup()"), refusal("Int"))
+}
+
+test "a Str with-item is refused" {
+    assert_eq(reported_for("str", "", "\"handler\""), refusal("Str"))
+}
+
+test "a List with-item is refused" {
+    assert_eq(reported_for("list", "", "[1, 2]"), refusal("List[Int]"))
+}
+
+test "a struct with no BlockHandler impl is refused" {
+    let decls = "type Plain \{\n    n: Int\n}\n\nfn make_plain() -> Plain \{ Plain \{ n: 1 } }\n"
+    assert_eq(reported_for("plain_struct", decls, "make_plain()"), refusal("Plain"))
+}
+
+test "a Handler value is accepted" {
+    assert_eq(reported_for("handler", handler_decls, "make_io_handler()"), "")
+}
+
+test "arena is accepted" {
+    assert_eq(reported_for("arena", "", "arena"), "")
+}
+
+test "a BlockHandler is accepted" {
+    assert_eq(reported_for("block_handler", block_handler_decls, "make_mark()"), "")
+}
+
+test "an Int bound by as is refused" {
+    let _ = typecheck_program("build/tc_with_item_int_as.bl",
+        "fn open() -> Int \{ 42 }\nfn main() \{\n    with open() as x \{\n        io.println(\"\{x}\")\n    }\n}\n")
+    assert_eq(messages_reported(), refusal("Int"))
+}
+
+test "a Closeable is accepted" {
+    let decls = "type Res \{\n    n: Int\n}\n\nimpl Closeable for Res \{\n    fn close(self) \{\n    }\n}\n\nfn make_res() -> Res \{ Res \{ n: 1 } }\n"
+    assert_eq(reported_for("closeable", decls, "make_res()"), "")
+}
+
+test "an undefined with-item reports only the undefined name" {
+    assert_eq(reported_for("undefined", "", "nope"), "E0506 undefined variable `nope`\n")
+}
+
+// Section 4.7 reads a with-item as a Handler[E] or a scoped value (a BlockHandler); without
+// `as` any Context is legal and is discarded. A Result around a scoped handler is neither.
+// A Context the with site cannot see is legal too: the item is a scoped value by its bound.
+
+fn errors_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = "{out}{d.code} {d.message} | {d.help}\n" }
+    }
+    out
+}
+
+let SCOPED = "effect Greeter \{\n    effect Ops \{\n        fn greet() -> Str\n    }\n}\ntype Scoped \{ w: Str }\nimpl BlockHandler for Scoped \{\n    type Context = Handler[Greeter]\n    fn enter(self) -> Handler[Greeter] \{\n        let w = self.w\n        handler Greeter \{\n            fn greet() -> Str \{ w }\n        }\n    }\n    fn exit(self, ok: Bool) \{ }\n}\nfn open(w: Str) -> Result[Scoped, Str] \{ Ok(Scoped \{ w: w }) }\n"
+
+fn reported(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let _ = typecheck_program("build/tc_scoped_item_{name}.bl", src)
+    let got = errors_reported()
+    io.println("{name}: {got}")
+    got
+}
+
+test "a scoped effect handler item is accepted" {
+    let src = "{SCOPED}fn main() \{\n    with open(\"a\").unwrap() \{\n        io.println(greeter.greet())\n    }\n}\n"
+    assert_eq(reported("ok", src), "")
+}
+
+test "a scoped effect handler item bound by as is accepted" {
+    let src = "{SCOPED}fn main() \{\n    with open(\"a\").unwrap() as h \{\n        let g: Handler[Greeter] = h\n        with g \{ io.println(greeter.greet()) }\n    }\n}\n"
+    assert_eq(reported("as_ok", src), "")
+}
+
+test "a Result item is refused with a hint to unwrap it" {
+    let src = "{SCOPED}fn main() \{\n    with open(\"a\") \{\n        io.println(\"in\")\n    }\n}\n"
+    let got = reported("result", src)
+    assert(got.starts_with("E0839 "))
+    assert(got.contains("Result[Scoped, Str]"))
+    assert(got.contains("add ? or .unwrap()"))
+}
+
+test "an item whose Context is abstract is accepted" {
+    let src = "fn run[T: BlockHandler](t: T) ! _, IO.Print \{\n    with t \{\n        io.println(\"in\")\n    }\n}\nfn main() \{ }\n"
+    assert_eq(reported("abstract", src), "")
+}
