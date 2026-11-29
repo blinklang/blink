@@ -127,13 +127,9 @@ Each file gets its own work directory under `build/corpus/work/<name>/`.
 That directory holds links to `tests/`, `src/`, `lib/`, `bootstrap/` and
 `blink.toml`, and a private `build/` whose `blink` and `blinkc` point at the
 compiler under test. The compiler writes the objects of a native dependency to
-`build/native-cache/`, so those are private too. This is why the corpus can run in parallel,
-and why a test that calls the relative path `build/blink` reaches the compiler under test.
-
-All builds of one sweep share one object cache, `build/corpus/obj-cache/`, which `corpus.sh`
-empties at the start of the sweep. `corpus_one.sh` says why sharing is safe. The cc that the
-row's build runs drops `-g`, so its `--version` line is not the line of the real cc. Thus its
-objects have keys of their own, and a `--debug` build that a test starts never gets one of them.
+`build/native-cache/`, so those are private too. This is why the corpus can run in parallel: no two
+files share an object cache, and a test that calls the relative path
+`build/blink` reaches the compiler under test.
 
 Test scratch files are not in the work directory. Each file also gets a private
 `TMPDIR` made with `mktemp -d` (inside one root that

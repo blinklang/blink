@@ -234,12 +234,8 @@ slice_total=$(wc -l < "$slice_list" | tr -d ' ')
 [ -f build/gc_unity.c ] || ./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
 
 results="build/corpus/results"
-rm -rf "$results" build/corpus/work build/corpus/native build/corpus/compiler_archive build/corpus/cc build/corpus/pch build/corpus/locks build/corpus/obj-cache
+rm -rf "$results" build/corpus/work build/corpus/native build/corpus/compiler_archive build/corpus/cc build/corpus/pch build/corpus/locks
 mkdir -p "$results" build/corpus
-# One object cache for every build of the sweep, empty at its start: see
-# corpus_one.sh. Absolute, because each row builds in its own sandbox.
-mkdir -p build/corpus/obj-cache
-export BLINK_CORPUS_OBJ_CACHE="$PWD/build/corpus/obj-cache"
 
 # The corpus builds with --debug for debug_assert and the runtime's debug
 # checks. The -g that --debug also passes changes no code, nothing in the
@@ -247,13 +243,9 @@ export BLINK_CORPUS_OBJ_CACHE="$PWD/build/corpus/obj-cache"
 # compiler archive and each file's build run with this cc first on PATH, which
 # drops -g and runs the real cc. It also passes -Winvalid-pch, so a row whose
 # cc drops the PCH below says why in its log.
-# Its --version line differs from the real cc's: an object cache key holds that
-# line and the flags blink passed, -g among them, so without it a build a test
-# runs with the real cc would get an object with no debug info from the
-# sweep's shared cache.
 real_cc="$(command -v cc)" || { echo "corpus: no cc on PATH" >&2; exit 2; }
 mkdir -p build/corpus/cc
-printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\n    [ "$a" = --version ] && printf "corpus cc without -g: "\ndone\nexec %s -Winvalid-pch "$@"\n' "'$real_cc'" > build/corpus/cc/cc
+printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch "$@"\n' "'$real_cc'" > build/corpus/cc/cc
 chmod +x build/corpus/cc/cc
 
 # A file whose program links a vendored native dep compiles that dep's C source
