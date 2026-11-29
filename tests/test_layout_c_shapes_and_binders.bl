@@ -1,0 +1,3714 @@
+// How layout answers the C shape of a type at each position, the typedefs it queues, the binders
+// it tracks and the cases where it declines. The sections share one file so that the corpus
+// builds and links the compiler front end once for all of them.
+
+import typecheck.{
+    tc_type_str, tc_lookup_node_tid, check_types, TypeCheck, TYPE_NEVER, make_metavar,
+    make_ptr_type, make_list_type, TYPE_INT, TYPE_STR, make_struct_instance_type,
+    lookup_named_type, tc_unknown_tid, make_map_type, make_option_type, make_tuple_type,
+    make_fn_type, get_struct_field_tid, tc_type_decl_nodes, make_enum_instance_type, TYPE_VOID,
+}
+import layout.{
+    tid_has_c_shape, layout_reset, layout_of, address_layout_of, pointer_spelling, Position,
+    SlotForm, Slot, child_tid, set_current_inst, tid_of_node, bind_binder, bind_binder_cell,
+    binder_c_local_name, binder_c_name_of, binder_c_names_begin, binder_c_names_resume,
+    binder_scope_pop, binder_scope_push, binder_scope_push_under, BinderMut, bind_binder_mut,
+    binder_is_celled, binder_mutability_of, tid_of_binder, box_gc_layout_of,
+    layout_take_typedefs, c_type_of, carrier_tag_of, nominal_name_of, handle_pointee_spelling,
+    carrier_complete_children, carrier_member_layout, ensure_typedef_for, spawn_pair_spelling,
+    task_entry_spelling, pool_spelling, async_scope_handles_spelling, fn_pointer_spelling_of,
+    closure_self_spelling, lo_kops_decline_of, LayoutRecord, field_layout_of,
+    layout_queued_typedef_tids, layout_typedef_marks, layout_start_from, tid_holds_tag_member,
+    field_embeds_owner, varargs_spelling, format_spec_of,
+}
+import parser.{
+    node_count, Parse, nodes, node_kind, node_name, node_source_module, node_args, node_body,
+    node_condition, node_elements, node_right, node_stmts, node_value, sublist_get,
+    sublist_length, node_params, node_fields,
+}
+import compiler.{compile_to_program}
+import diagnostics.{Diag, diag_ice_count}
+import lexer.{Lex}
+import lower_test_helpers.{
+    probe, rhs_of, fn_decl_of, assert_eq_str, assert_shape, assert_verifies, ident_node_of,
+    last_ice, ice_count, let_node_of, assert_ice_saying,
+}
+import mono.{instances, run_mono}
+import cname.{
+    c_local_name, c_local_name_nth, c_gc_layout_name, c_typedef_name, c_field_name,
+    cname_mark_transparent_newtype, c_pool_global, cname_is_transparent_newtype,
+    cname_is_runtime_owned,
+}
+import cname_test_helpers.{tid_of, compile_probe, find_decl}
+import ir.{ir_reset, ir_box, ir_const, ir_gc_layout, ir_dump, ir_parse, ir_kid, ir_c_spelling}
+import ast.{NodeKind}
+import cg_expr.{cg_expr_pending_count, cg_expr_take_pending}
+import cg_call.{lower_element_read, lower_call}
+import std.fs
+import std.io
+
+// Typecheck reads tid_has_c_shape to decide if an impl body over a built-in type can be one
+// body for every binder value. A pointer container holds any child as one runtime type, but a
+// carrier's C name spells each argument, so a free binder anywhere under one has no shape.
+
+fn probe_src_free_binder() -> Str {
+    #"type Bx[T] { v: T }
+fn f[T](x: T) -> Int {
+    let a: List[T] = [x]
+    let b: Map[Str, T] = Map()
+    let c: Option[T] = Some(x)
+    let d: Option[List[T]] = Some(a)
+    let e: (List[T], Int) = (a, 1)
+    let g: List[Bx[T]] = []
+    let h: Bx[List[T]] = Bx { v: a }
+    let i: Option[Int] = None
+    a.len() + b.len() + g.len() + h.v.len() + e.1
+}
+fn main() {
+    assert(f(1) == 3)
+}
+"#
+}
+
+// The probe is deleted before any assertion so a red row never leaks the file.
+fn harvest_type_tids_free_binder() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_free_binder_shape_probe_src.bl"
+        fs.write(path, probe_src_free_binder()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+fn shape_of(m: Map[Str, Int], key: Str) -> Bool ! IO.Print {
+    let tid = m.get(key) ?? -1
+    if tid == -1 { io.println("FAIL: the probe has no tid for '{key}'") }
+    assert(tid != -1)
+    tid_has_c_shape(tid)
+}
+
+test "a free binder held by a pointer container has one C shape" {
+    let m = harvest_type_tids_free_binder()
+    assert(shape_of(m, "List[T]"))
+    assert(shape_of(m, "Map[Str, T]"))
+    assert(shape_of(m, "List[Bx[T]]"))
+}
+
+test "a free binder anywhere under a carrier or a user type has no C shape" {
+    let m = harvest_type_tids_free_binder()
+    assert(!shape_of(m, "T"))
+    assert(!shape_of(m, "Option[T]"))
+    assert(!shape_of(m, "Option[List[T]]"))
+    assert(!shape_of(m, "(List[T], Int)"))
+    assert(!shape_of(m, "Bx[List[T]]"))
+}
+
+test "a type with no free binder has its C shape" {
+    let m = harvest_type_tids_free_binder()
+    assert(shape_of(m, "Option[Int]"))
+    assert(shape_of(m, "Int"))
+}
+
+// An address is a value of its own: a pointer to where the operand lives. layout is the
+// only module that may write the `*`, so a producer that passes an address asks
+// address_layout_of instead of spelling the pointee and calling it the address.
+
+fn probe_src_address_spelled() -> Str {
+    #"type Point { x: Int, y: Int }
+type Color { Red, Green }
+fn id[T](x: T) -> T { x }
+fn main() {
+    let i: Int = 7
+    let f: Float = 1.5
+    let s: Str = "s"
+    let u: Void = ()
+    let l: List[Int] = []
+    let o: Option[Int] = None
+    let op: Option[Point] = None
+    let r: Result[Int, Str] = Ok(1)
+    let t: (Int, Str) = (1, "a")
+    let p: Point = Point { x: 1, y: 2 }
+    let col: Color = Color.Red
+    with ffi.scope() as scope {
+        let pt: Ptr[Int] = scope.alloc()
+        assert(l.len() == 0)
+    }
+    assert(i == 7)
+}
+"#
+}
+
+fn harvest_type_tids_address_spelled() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_address_probe_src.bl"
+        fs.write(path, probe_src_address_spelled()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+fn expect_tid_address_spelled(m: Map[Str, Int], key: Str) -> Int ! IO.Print {
+    let tid = m.get(key) ?? -1
+    if tid == -1 { io.println("FAIL: harvested map has no tid for rendered type string '{key}'") }
+    assert(tid != -1)
+    tid
+}
+
+fn slot_form_name(f: SlotForm) -> Str {
+    match f {
+        SlotForm.Inline => "Inline"
+        SlotForm.PointerBoxed => "PointerBoxed"
+        SlotForm.InlineWord => "InlineWord"
+    }
+}
+
+// The address of a value is the value's spelling with one more `*`, whatever the
+// value's own form: a word, an aggregate, or a pointer already.
+fn assert_address(label: Str, tid: Int, want: Str) ! IO.Print {
+    let rec = address_layout_of(tid, Position.Local)
+    assert_eq_str("{label} decline", rec.decline_reason, "")
+    assert_eq_str("{label} spelling", rec.c_spelling, want)
+    assert_eq_str("{label} form", slot_form_name(rec.slot_form), "InlineWord")
+    assert_eq_str("{label} agrees with the value", rec.c_spelling, "{layout_of(tid, Position.Local).c_spelling}*")
+}
+
+test "the address of a value is spelled as a pointer to the value's spelling" {
+    let m = harvest_type_tids_address_spelled()
+    assert_address("Int", expect_tid_address_spelled(m, "Int"), "int64_t*")
+    assert_address("Float", expect_tid_address_spelled(m, "Float"), "double*")
+    assert_address("Str", expect_tid_address_spelled(m, "Str"), "const char**")
+    assert_address("Point", expect_tid_address_spelled(m, "Point"), "blink_4Point*")
+    assert_address("Color", expect_tid_address_spelled(m, "Color"), "blink_4Color*")
+    assert_address("List[Int]", expect_tid_address_spelled(m, "List[Int]"), "blink_list**")
+    assert_address("Option[Int]", expect_tid_address_spelled(m, "Option[Int]"), "blink_Option_int*")
+    assert_address("Option[Point]", expect_tid_address_spelled(m, "Option[Point]"), "blink_Option_4Point*")
+    assert_address("Result[Int, Str]", expect_tid_address_spelled(m, "Result[Int, Str]"), "blink_Result_int_str*")
+    assert_address("(Int, Str)", expect_tid_address_spelled(m, "(Int, Str)"), "blink_Tuple2_int_str*")
+    assert_address("Ptr[Int]", expect_tid_address_spelled(m, "Ptr[Int]"), "int64_t**")
+}
+
+// An address is one machine word and carries nothing a container or a carrier reads.
+test "an address record is a bare word: no carrier tag, no key table, no slot word" {
+    let m = harvest_type_tids_address_spelled()
+    let rec = address_layout_of(expect_tid_address_spelled(m, "Point"), Position.Local)
+    assert_eq_str("tag", rec.carrier_tag, "")
+    assert_eq_str("kops", rec.kops_table, "")
+    assert_eq_str("slot word", rec.slot_word, "")
+    assert_eq(rec.is_transparent, 0)
+    assert_eq(rec.kops_inline_key, false)
+}
+
+// The position is the operand's: a Float element sits behind a pointer in a container
+// slot, so its address there is the address of that pointer.
+test "the address follows the operand's position" {
+    let m = harvest_type_tids_address_spelled()
+    let f = expect_tid_address_spelled(m, "Float")
+    assert_eq_str("Float slot", address_layout_of(f, Position.ContainerSlot).c_spelling, "double**")
+    assert_eq_str("Float local", address_layout_of(f, Position.Local).c_spelling, "double*")
+}
+
+// Nothing has an address when the value has no spelling. A unit held as its placeholder
+// word is a place like any other word; where it is spelled void there is nothing to point
+// at, and a Never is never held. Neither of those is guessed as void*.
+test "an address declines when its operand declines or is spelled void" {
+    let m = harvest_type_tids_address_spelled()
+    let void_tid = expect_tid_address_spelled(m, "()")
+    let v = address_layout_of(void_tid, Position.Local)
+    assert_eq_str("Void spelling", v.c_spelling, pointer_spelling(layout_of(void_tid, Position.Local).c_spelling))
+    assert_eq_str("Void local", v.c_spelling, "int64_t*")
+    assert_eq_str("Void reason", v.decline_reason, "")
+    let vr = address_layout_of(void_tid, Position.Return)
+    assert_eq_str("Void return spelling", vr.c_spelling, "")
+    assert(vr.decline_reason.contains("void-like"))
+    let vv = address_layout_of(void_tid, Position.VtableSlot)
+    assert_eq_str("Void vtable spelling", vv.c_spelling, "")
+    assert(vv.decline_reason.contains("void-like"))
+    let positions = [Position.Local, Position.Field, Position.Param, Position.Return,
+        Position.ContainerSlot, Position.VtableSlot, Position.TupleElem]
+    for pos in positions {
+        let nv = address_layout_of(TYPE_NEVER, pos)
+        assert_eq_str("Never spelling", nv.c_spelling, "")
+        assert(nv.decline_reason.contains("void-like"))
+    }
+    let tv = address_layout_of(expect_tid_address_spelled(m, "T"), Position.Local)
+    assert_eq_str("typevar spelling", tv.c_spelling, "")
+    assert_eq_str("typevar reason", tv.decline_reason, layout_of(expect_tid_address_spelled(m, "T"), Position.Local).decline_reason)
+    let mv = address_layout_of(make_metavar(), Position.Local)
+    assert(mv.decline_reason.contains("metavariable"))
+    let neg = address_layout_of(-1, Position.Local)
+    assert(neg.decline_reason != "")
+    // A pointer container never declines, so neither does its address.
+    assert_eq_str("List[T]", address_layout_of(make_list_type(expect_tid_address_spelled(m, "T")), Position.Local).c_spelling, "blink_list**")
+    assert_eq_str("Ptr[?]", address_layout_of(make_ptr_type(make_metavar()), Position.Local).c_spelling, "void**")
+}
+
+// A keyed container's constructor chooses its key operations from the key type, so the
+// constructor node's own tid has to carry the key the program actually builds. Inside a
+// generic body the annotation is the only thing that says what the container holds:
+//
+//     fn fresh[K: Hash, V]() -> Map[K, V] {
+//         let mut r: Map[K, V] = Map()
+//         r
+//     }
+//
+// The rows read the key slot the way the constructor reads it -- through the instance's own
+// tid, then one slot down, then the key operations table on that slot's layout. A key that
+// answers no table is a key the constructor cannot build, whatever the source says.
+
+// The instance numbers of one declaration, in table order. The stdlib graph instantiates
+// generic code of its own, so the table is filtered by the declaration itself.
+fn insts_of(decl: Int) -> List[Int] {
+    let table = instances()
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < table.len() {
+        if table.get(i).unwrap().base_decl_node == decl { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+// The key operations table the container constructor at `let <binder> = ...` would read in
+// every instance of `fn_name`, joined so one row names each instance it saw. A slot with no
+// table renders as the slot's own type inside angle brackets, which is what a reader needs
+// to tell an un-substituted slot from a type that declines a table for a reason.
+fn key_tables(fn_name: Str, binder: Str, slot: Slot) -> Str ! IO.Print {
+    with handler Diag {} {
+        let ctor = rhs_of(binder)
+        let mut out = ""
+        for row in insts_of(fn_decl_of(fn_name)) {
+            set_current_inst(row)
+            let key = child_tid(tid_of_node(ctor), slot)
+            let table = layout_of(key, Position.Local).kops_table
+            let said = if table == "" { "<{tc_type_str(key)}>" } else { table }
+            out = if out == "" { said } else { "{out} {said}" }
+            set_current_inst(-1)
+        }
+        out
+    }
+}
+
+test "a Map annotated with two type parameters carries its instance key" {
+    with handler Diag {} {
+        let program = probe("layout_generic_let_mapkv", #"fn fresh[K: Hash, V]() -> Map[K, V] {
+    let mut probe_kv: Map[K, V] = Map()
+    probe_kv
+}
+fn main() {
+    let _s: Map[Str, Int] = fresh()
+    let _i: Map[Int, Str] = fresh()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        assert_eq_str("Map[K, V] key per instance", key_tables("fresh", "probe_kv", Slot.Inner1),
+            "blink_kops_str blink_kops_i64")
+    }
+}
+
+test "a Map annotated with a concrete key and a type-parameter value keeps the key" {
+    with handler Diag {} {
+        let program = probe("layout_generic_let_mapintv", #"fn fresh[V]() -> Map[Int, V] {
+    let mut probe_intv: Map[Int, V] = Map()
+    probe_intv
+}
+fn main() {
+    let _s: Map[Int, Str] = fresh()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        assert_eq_str("Map[Int, V] key", key_tables("fresh", "probe_intv", Slot.Inner1),
+            "blink_kops_i64")
+    }
+}
+
+test "a Set annotated with a type parameter carries its instance element" {
+    with handler Diag {} {
+        let program = probe("layout_generic_let_sett", #"fn grow[T: Hash](x: T) -> Set[T] {
+    let mut probe_set: Set[T] = Set()
+    probe_set.insert(x)
+    probe_set
+}
+fn main() {
+    let _i = grow(1)
+    let _s = grow("s")
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        assert_eq_str("Set[T] element per instance", key_tables("grow", "probe_set", Slot.Inner1),
+            "blink_kops_i64 blink_kops_str")
+    }
+}
+
+// The control: a concrete annotation in a monomorphic body already carried its key, so a
+// row above failing while this one passes says the defect is the type parameter in the
+// declared type and nothing else. A monomorphic body is its own single walk, which the
+// helper reads as the root rather than as an instance.
+test "a concrete Map in a monomorphic body carries its key" {
+    with handler Diag {} {
+        let program = probe("layout_concrete_let_map", #"fn main() {
+    let mut probe_concrete: Map[Str, Int] = Map()
+    probe_concrete.insert("a", 1)
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        let key = child_tid(tid_of_node(rhs_of("probe_concrete")), Slot.Inner1)
+        assert_eq_str("Map[Str, Int] key", layout_of(key, Position.Local).kops_table, "blink_kops_str")
+    }
+}
+
+// The C local each binder takes. A C function may bind one Blink name many times: a
+// shadow in one block, a nested block, a parameter copy. C refuses a second declaration
+// in one scope and puts a name in scope inside its own initialiser, so each binder takes
+// a C local no other binder of the function takes, in a sibling block too.
+
+fn assert_c_name(label: Str, scope: Int, name: Str, want: Str) ! IO.Print {
+    let got = binder_c_name_of(scope, name)
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+test "the first binder of a name takes the base spelling and each later one its own" {
+    assert_eq(c_local_name_nth("a", 0), c_local_name("a"))
+    assert(c_local_name_nth("a", 1) != c_local_name("a"))
+    assert(c_local_name_nth("a", 1) != c_local_name_nth("a", 2))
+    // A Blink name never starts with a digit, so the count cannot run into the name.
+    assert(c_local_name_nth("a", 11) != c_local_name_nth("a1", 1))
+}
+
+test "a shadow in one frame takes a new C local and the reads after it resolve to it" {
+    layout_reset()
+    let _ = binder_c_names_begin()
+    let s = binder_scope_push()
+    bind_binder(s, "a", BINDER_INT_TID)
+    assert_c_name("first", s, "a", c_local_name("a"))
+    bind_binder(s, "a", BINDER_INT_TID)
+    assert_c_name("shadow", s, "a", c_local_name_nth("a", 1))
+    binder_scope_pop()
+}
+
+test "an inner frame's binder does not reuse a name, and the outer one keeps its own" {
+    layout_reset()
+    let _ = binder_c_names_begin()
+    let outer = binder_scope_push()
+    bind_binder(outer, "a", BINDER_INT_TID)
+    let inner = binder_scope_push()
+    bind_binder(inner, "a", BINDER_INT_TID)
+    assert_c_name("inner", inner, "a", c_local_name_nth("a", 1))
+    assert_c_name("outer while inner is open", outer, "a", c_local_name("a"))
+    binder_scope_pop()
+    let sibling = binder_scope_push()
+    bind_binder(sibling, "a", BINDER_INT_TID)
+    assert_c_name("a sibling frame counts on", sibling, "a", c_local_name_nth("a", 2))
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "a celled binder takes its own C local too" {
+    layout_reset()
+    let _ = binder_c_names_begin()
+    let s = binder_scope_push()
+    bind_binder_cell(s, "a", BINDER_INT_TID)
+    bind_binder_cell(s, "a", BINDER_INT_TID)
+    assert_c_name("second cell", s, "a", c_local_name_nth("a", 1))
+    binder_scope_pop()
+}
+
+test "an unbound name has no C local" {
+    layout_reset()
+    let s = binder_scope_push()
+    assert_c_name("unbound", s, "nope", "")
+    binder_scope_pop()
+}
+
+test "a new C function counts from zero and the one it interrupted resumes its count" {
+    layout_reset()
+    let _ = binder_c_names_begin()
+    let body = binder_scope_push()
+    bind_binder(body, "a", BINDER_INT_TID)
+    binder_scope_pop()
+    let saved = binder_c_names_begin()
+    let thunk = binder_scope_push()
+    bind_binder(thunk, "a", BINDER_INT_TID)
+    assert_c_name("the interrupting function", thunk, "a", c_local_name("a"))
+    binder_scope_pop()
+    binder_c_names_resume(saved)
+    let rest = binder_scope_push()
+    bind_binder(rest, "a", BINDER_INT_TID)
+    assert_c_name("the resumed function", rest, "a", c_local_name_nth("a", 1))
+    binder_scope_pop()
+}
+
+test "a frame pushed under the parameters reads a parameter past a body shadow" {
+    layout_reset()
+    let _ = binder_c_names_begin()
+    let params = binder_scope_push()
+    bind_binder(params, "x", BINDER_INT_TID)
+    let body = binder_scope_push()
+    bind_binder(body, "x", BINDER_INT_TID)
+    let nested = binder_scope_push()
+    bind_binder(nested, "x", BINDER_INT_TID)
+    // A check at a return lowers here: it names the parameter, and the binders it makes go
+    // when it closes.
+    let check = binder_scope_push_under(params)
+    assert_c_name("parameter past both shadows", check, "x", c_local_name("x"))
+    bind_binder(check, "result", BINDER_INT_TID)
+    assert_c_name("the check's own binder", check, "result", c_local_name("result"))
+    binder_scope_pop()
+    assert_c_name("the shadow after the check", nested, "x", c_local_name_nth("x", 2))
+    assert_c_name("the check's binder is gone", nested, "result", "")
+    binder_scope_pop()
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "a local's C name is the one its binder took" {
+    with handler Diag {} {
+        layout_reset()
+        let _ = binder_c_names_begin()
+        let s = binder_scope_push()
+        bind_binder(s, "a", BINDER_INT_TID)
+        bind_binder(s, "a", BINDER_INT_TID)
+        assert_eq(binder_c_local_name(s, "a", -1), c_local_name_nth("a", 1))
+        binder_scope_pop()
+    }
+}
+
+// How a name resolves through the binder frames.
+//
+// The innermost frame on the scope's chain that binds the name wins, and within one frame
+// the newest entry wins. A frame that is not on the chain is never seen, however new its
+// entry is, and a scope whose frame is gone answers nothing.
+
+// Layout stores a binder's tid without reading it, so distinct numbers stand in for types.
+// The typecheck TYPE_ constants are -1 until a check runs, which is also "no entry".
+let BINDER_INT_TID = 10
+let BINDER_STR_TID = 20
+let TYPE_BOOL = 30
+let TYPE_FLOAT = 40
+
+fn assert_tid(label: Str, scope: Int, name: Str, want: Int) ! IO.Print {
+    let got = tid_of_binder(scope, name)
+    if got != want {
+        io.println("FAIL: {label}: got {got} want {want}")
+    }
+    assert_eq(got, want)
+}
+
+test "a second bind of a name in the same frame shadows the first" {
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder(s, "x", BINDER_INT_TID)
+    bind_binder(s, "y", TYPE_BOOL)
+    bind_binder(s, "x", BINDER_STR_TID)
+    assert_tid("newest in frame", s, "x", BINDER_STR_TID)
+    assert_tid("other name", s, "y", TYPE_BOOL)
+    binder_scope_pop()
+}
+
+test "a child frame shadows its parent, and the parent still sees its own" {
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder(outer, "x", BINDER_INT_TID)
+    let inner = binder_scope_push()
+    bind_binder(inner, "x", BINDER_STR_TID)
+    assert_tid("inner", inner, "x", BINDER_STR_TID)
+    assert_tid("outer while inner is open", outer, "x", BINDER_INT_TID)
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "a name bound in an outer frame is seen from every frame inside it" {
+    layout_reset()
+    let a = binder_scope_push()
+    bind_binder(a, "far", BINDER_INT_TID)
+    let b = binder_scope_push()
+    bind_binder(b, "near", TYPE_BOOL)
+    let c = binder_scope_push()
+    assert_tid("two frames up", c, "far", BINDER_INT_TID)
+    assert_tid("one frame up", c, "near", TYPE_BOOL)
+    assert_tid("not on the chain", b, "absent", -1)
+    binder_scope_pop()
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "popping a frame gives the name back to the binder it shadowed" {
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder(outer, "x", BINDER_INT_TID)
+    let inner = binder_scope_push()
+    bind_binder(inner, "x", BINDER_STR_TID)
+    bind_binder(inner, "x", TYPE_BOOL)
+    bind_binder(inner, "only_inner", TYPE_FLOAT)
+    binder_scope_pop()
+    assert_tid("restored", outer, "x", BINDER_INT_TID)
+    assert_tid("gone with its frame", outer, "only_inner", -1)
+    let again = binder_scope_push()
+    assert_tid("a new sibling sees the outer binder", again, "x", BINDER_INT_TID)
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "an innermost frame wins over a newer entry in an outer frame" {
+    // The outer entry is bound after the inner one, so newest-first alone would pick it.
+    layout_reset()
+    let outer = binder_scope_push()
+    let inner = binder_scope_push()
+    bind_binder(inner, "x", BINDER_STR_TID)
+    bind_binder(outer, "x", BINDER_INT_TID)
+    assert_tid("innermost first", inner, "x", BINDER_STR_TID)
+    assert_tid("outer reads its own", outer, "x", BINDER_INT_TID)
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "a sibling frame's entry is not on the chain" {
+    layout_reset()
+    let root = binder_scope_push()
+    bind_binder(root, "x", BINDER_INT_TID)
+    let left = binder_scope_push()
+    bind_binder(left, "x", BINDER_STR_TID)
+    binder_scope_pop()
+    let right = binder_scope_push()
+    assert_tid("sibling", right, "x", BINDER_INT_TID)
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "a scope whose frame is gone answers nothing, even for a name its parent binds" {
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder(outer, "x", BINDER_INT_TID)
+    let inner = binder_scope_push()
+    bind_binder(inner, "y", BINDER_STR_TID)
+    binder_scope_pop()
+    assert_tid("dead scope, parent name", inner, "x", -1)
+    assert_tid("dead scope, own name", inner, "y", -1)
+    let later = binder_scope_push()
+    bind_binder(later, "y", TYPE_BOOL)
+    assert_tid("dead scope after a new frame binds its name", inner, "y", -1)
+    assert_tid("no such scope", 9999, "x", -1)
+    assert_tid("negative scope", -1, "x", -1)
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+test "the type, the mutability and the cell come off the same entry" {
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder_cell(outer, "n", BINDER_INT_TID)
+    let inner = binder_scope_push()
+    bind_binder_mut(inner, "n", BINDER_STR_TID, false)
+    assert_tid("inner tid", inner, "n", BINDER_STR_TID)
+    assert(binder_mutability_of(inner, "n") == BinderMut.Immutable)
+    assert(!binder_is_celled(inner, "n"))
+    assert_tid("outer tid", outer, "n", BINDER_INT_TID)
+    assert(binder_mutability_of(outer, "n") == BinderMut.Mutable)
+    assert(binder_is_celled(outer, "n"))
+    binder_scope_pop()
+    assert(binder_is_celled(outer, "n"))
+    binder_scope_pop()
+}
+
+test "a reset forgets every name bound before it" {
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder(s, "x", BINDER_INT_TID)
+    layout_reset()
+    let fresh = binder_scope_push()
+    assert_eq(fresh, s)
+    assert_tid("after reset", fresh, "x", -1)
+    bind_binder(fresh, "x", BINDER_STR_TID)
+    assert_tid("rebound after reset", fresh, "x", BINDER_STR_TID)
+    binder_scope_pop()
+}
+
+test "each of many names in one frame resolves to its own entry" {
+    layout_reset()
+    let s = binder_scope_push()
+    let mut i = 0
+    while i < 300 {
+        bind_binder(s, "v{i}", 100 + i)
+        i = i + 1
+    }
+    let inner = binder_scope_push()
+    i = 0
+    while i < 300 {
+        assert_tid("many", inner, "v{i}", 100 + i)
+        i = i + 1
+    }
+    binder_scope_pop()
+    binder_scope_pop()
+}
+
+// The binder frame's mutability column.
+//
+// A capture reads a name's type off the binder frame. Whether that same name may be
+// assigned is the other half of the same question, so it is a column of the same entry
+// rather than a second table: one resolution of the name answers both, and the two
+// cannot drift apart the way two lookups can.
+//
+// Three states, not two. A bind site that does not know the answer records Unknown, so a
+// reader that needs it refuses rather than reading Unknown as immutable. That is what
+// makes every bind site not yet switched fail closed.
+
+fn name_of(m: BinderMut) -> Str {
+    match m {
+        BinderMut.Unknown => "unknown"
+        BinderMut.Immutable => "immutable"
+        BinderMut.Mutable => "mutable"
+    }
+}
+
+fn assert_mut(label: Str, scope: Int, name: Str, want: BinderMut) ! IO.Print {
+    let got = binder_mutability_of(scope, name)
+    if got != want {
+        io.println("FAIL: {label}: got {name_of(got)} want {name_of(want)}")
+    }
+    assert(got == want)
+}
+
+test "a binder bound without a mutability reads unknown" {
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder(s, "n", TYPE_INT)
+    assert_mut("plain bind", s, "n", BinderMut.Unknown)
+    binder_scope_pop()
+}
+
+test "a binder bound immutable reads immutable, and one bound mutable reads mutable" {
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder_mut(s, "fixed", TYPE_INT, false)
+    bind_binder_mut(s, "movable", TYPE_INT, true)
+    assert_mut("immutable", s, "fixed", BinderMut.Immutable)
+    assert_mut("mutable", s, "movable", BinderMut.Mutable)
+    binder_scope_pop()
+}
+
+test "a name no frame binds reads unknown rather than a neighbour's answer" {
+    // The absent case and the unrecorded case answer the same thing on purpose: a reader
+    // that refuses on Unknown refuses on both, and neither can be mistaken for immutable.
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder_mut(s, "here", TYPE_INT, true)
+    assert_mut("absent", s, "elsewhere", BinderMut.Unknown)
+    binder_scope_pop()
+}
+
+test "the mutability and the type come off the same entry" {
+    // If the two were resolved separately they could answer for different entries once a
+    // name is bound twice. The later entry owns both answers.
+    layout_reset()
+    let s = binder_scope_push()
+    bind_binder_mut(s, "x", TYPE_INT, true)
+    bind_binder_mut(s, "x", TYPE_STR, false)
+    assert_eq(tid_of_binder(s, "x"), TYPE_STR)
+    assert_mut("rebound", s, "x", BinderMut.Immutable)
+    binder_scope_pop()
+}
+
+test "an inner frame shadows the mutability of the name it shadows" {
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder_mut(outer, "n", TYPE_INT, true)
+    let inner = binder_scope_push()
+    bind_binder_mut(inner, "n", TYPE_INT, false)
+    assert_mut("inner", inner, "n", BinderMut.Immutable)
+    binder_scope_pop()
+    assert_mut("outer after pop", outer, "n", BinderMut.Mutable)
+    binder_scope_pop()
+}
+
+test "popping a frame drops its mutability entries with its types" {
+    // The column is popped with the rest of the entry. A column left behind would answer
+    // for a dead frame, and the next name bound at that index would read it.
+    layout_reset()
+    let outer = binder_scope_push()
+    bind_binder_mut(outer, "kept", TYPE_INT, false)
+    let inner = binder_scope_push()
+    bind_binder_mut(inner, "gone", TYPE_INT, true)
+    binder_scope_pop()
+    assert_eq(tid_of_binder(outer, "gone"), -1)
+    assert_mut("dropped", outer, "gone", BinderMut.Unknown)
+    assert_mut("survivor", outer, "kept", BinderMut.Immutable)
+    binder_scope_pop()
+}
+
+// Bool is a C `int` in every position the emitted C holds one: the runtime's Bool entry
+// points take and return `int`, and every struct field, parameter and return the pinned
+// compiler ever emitted for a Bool is `int`. The key table the runtime hands a Bool-keyed
+// map or set has to copy and hash that same width, so this pins the width the table must match.
+
+fn probe_src_bool_spelled() -> Str {
+    #"fn main() {
+    let b: Bool = true
+    assert(b)
+}
+"#
+}
+
+fn bool_tid() -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    let m = compile_probe("layout_bool_width", probe_src_bool_spelled())
+    layout_reset()
+    tid_of(m, "Bool")
+}
+
+test "a Bool value is an int wherever it is held by value" {
+    let b = bool_tid()
+    assert_eq_str("local", layout_of(b, Position.Local).c_spelling, "int")
+    assert_eq_str("field", layout_of(b, Position.Field).c_spelling, "int")
+    assert_eq_str("param", layout_of(b, Position.Param).c_spelling, "int")
+    assert_eq_str("return", layout_of(b, Position.Return).c_spelling, "int")
+    assert_eq_str("tuple elem", layout_of(b, Position.TupleElem).c_spelling, "int")
+    assert_eq_str("vtable slot", layout_of(b, Position.VtableSlot).c_spelling, "int")
+}
+
+test "a Bool key is a word held inline and its address is a pointer to an int" {
+    let b = bool_tid()
+    let local = layout_of(b, Position.Local)
+    assert(local.slot_form == SlotForm.InlineWord)
+    assert_eq_str("key table", local.kops_table, "blink_kops_bool")
+    assert(local.kops_inline_key)
+    assert_eq_str("key address", address_layout_of(b, Position.Local).c_spelling, "int*")
+}
+
+fn probe_src_box_gc() -> Str {
+    #"type Shade { Red, Green }
+type Mix { id: Int, name: Str, small: I32, tags: List[Str], ratio: Float, nick: Option[Str], shade: Shade, flag: Bool }
+type Words { a: Int, b: Float, c: Bool, d: Shade, e: U8 }
+type Pair[T] { left: T, n: Int, right: T }
+fn main() {
+    let m = Mix { id: 1, name: "a", small: 2, tags: ["x"], ratio: 1.5, nick: None, shade: Shade.Red, flag: true }
+    let w = Words { a: 1, b: 2.0, c: false, d: Shade.Green, e: 3 }
+    let pi: Pair[Int] = Pair { left: 1, n: 2, right: 3 }
+    let ps: Pair[Str] = Pair { left: "l", n: 2, right: "r" }
+    io.println("{m.id} {w.a} {pi.n} {ps.left}")
+}
+"#
+}
+
+fn harvest_type_tids_box_gc() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_box_gc_layout_probe_src.bl"
+        fs.write(path, probe_src_box_gc()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+fn expect_tid(m: Map[Str, Int], key: Str) -> Int ! IO.Print {
+    let tid = m.get(key) ?? -1
+    if tid == -1 {
+        io.println("FAIL: harvested map has no tid for rendered type string '{key}'")
+    }
+    assert(tid != -1)
+    tid
+}
+
+// Answers the one queued definition of the descriptor function `name`.
+fn layout_text(name: Str) -> Str ! IO.Print {
+    let mut found = ""
+    for t in layout_take_typedefs() {
+        if t.contains(" {name}(void)") { found = t }
+    }
+    if found == "" { io.println("FAIL: no queued definition for '{name}'") }
+    assert(found != "")
+    found
+}
+
+fn assert_scans(label: Str, text: Str, owner: Int, field: Str, want: Bool) ! IO.Print {
+    let spelling = c_typedef_name(owner)
+    let got = text.contains("offsetof({spelling}, {c_field_name(owner, field)})")
+    if got != want { io.println("FAIL: {label}: field '{field}' scanned={got} want {want}\n{text}") }
+    assert(got == want)
+}
+
+test "a mixed struct's descriptor marks its pointer fields and leaves out its word fields" {
+    let m = harvest_type_tids_box_gc()
+    let mix = expect_tid(m, "Mix")
+    let sp = c_typedef_name(mix)
+    let name = box_gc_layout_of(mix, sp)
+    assert_eq_str("named for the type", name, c_gc_layout_name(mix))
+    let text = layout_text(name)
+    assert_scans("Mix", text, mix, "name", true)
+    assert_scans("Mix", text, mix, "tags", true)
+    assert_scans("Mix", text, mix, "nick", true)
+    assert_scans("Mix", text, mix, "id", false)
+    assert_scans("Mix", text, mix, "small", false)
+    assert_scans("Mix", text, mix, "ratio", false)
+    assert_scans("Mix", text, mix, "shade", false)
+    assert_scans("Mix", text, mix, "flag", false)
+}
+
+test "a struct of only word fields has a descriptor with no spans" {
+    let m = harvest_type_tids_box_gc()
+    let words = expect_tid(m, "Words")
+    let name = box_gc_layout_of(words, c_typedef_name(words))
+    let text = layout_text(name)
+    assert(!text.contains("offsetof("))
+    assert(text.contains("NULL, 0"))
+}
+
+// The type argument decides whether `left` and `right` hold pointers, so each instance has
+// its own descriptor.
+test "each instance of a generic struct has its own descriptor" {
+    let m = harvest_type_tids_box_gc()
+    let at_int = make_struct_instance_type("Pair", [expect_tid(m, "Int")])
+    let at_str = make_struct_instance_type("Pair", [expect_tid(m, "Str")])
+    let n_int = box_gc_layout_of(at_int, c_typedef_name(at_int))
+    let n_str = box_gc_layout_of(at_str, c_typedef_name(at_str))
+    assert(n_int != "")
+    assert(n_str != "")
+    assert(n_int != n_str)
+    let all = layout_take_typedefs().join("\n")
+    assert_scans("Pair[Str]", all, at_str, "left", true)
+    assert_scans("Pair[Str]", all, at_str, "right", true)
+    assert_scans("Pair[Str]", all, at_str, "n", false)
+    assert(!all.contains("offsetof({c_typedef_name(at_int)},"))
+}
+
+test "a type this does not describe gets no descriptor" {
+    let m = harvest_type_tids_box_gc()
+    let mix = expect_tid(m, "Mix")
+    assert_eq_str("an Int", box_gc_layout_of(expect_tid(m, "Int"), "int64_t"), "")
+    assert_eq_str("an enum", box_gc_layout_of(expect_tid(m, "Shade"), c_typedef_name(expect_tid(m, "Shade"))), "")
+    assert_eq_str("a box sized by another spelling", box_gc_layout_of(mix, "int64_t"), "")
+}
+
+test "a box of a struct names its descriptor and keeps it through dump and parse" {
+    let m = harvest_type_tids_box_gc()
+    let mix = expect_tid(m, "Mix")
+    let sp = c_typedef_name(mix)
+    ir_reset()
+    let b = ir_box(mix, 0, "{sp}*", sp, ir_const(mix, 0, sp, "v"))
+    assert_eq_str("stamped", ir_gc_layout(b), c_gc_layout_name(mix))
+    let text = ir_dump(b)
+    let back = ir_parse(text)
+    assert(back >= 0)
+    assert_eq_str("survives", ir_gc_layout(back), c_gc_layout_name(mix))
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    let plain = ir_box(expect_tid(m, "Int"), 0, "int64_t*", "int64_t", ir_const(expect_tid(m, "Int"), 0, "int64_t", "1"))
+    assert_eq_str("not a struct", ir_gc_layout(plain), "")
+}
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got {got} want {want}")
+    }
+    assert_eq(got, want)
+}
+
+// The transparent-newtype mark is scoped to lib/std, so a probe that declares its own
+// newtype sets the mark by hand to reach the lowering under test.
+fn mark_probe_errno() {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeDef && node_name(i) == "Errno" && node_source_module(i) == "__main__" {
+            cname_mark_transparent_newtype(i)
+        }
+        i = i + 1
+    }
+}
+
+// The probe covers every TyKind a user program can name, so each row below reads a tid
+// that real inference produced and not a hand-built pool entry.
+fn probe_src_c_spelling() -> Str {
+    #"@derive(Hash, Eq)
+type Key { id: Int }
+type Point { x: Int, y: Int }
+type Color { Red, Green }
+@derive(Hash, Eq)
+type Suit { Hearts, Spades }
+@derive(Hash, Eq)
+type Tok { Num { v: Int }, End }
+@derive(Hash, Eq)
+type Phase[T] { On, Off }
+type Shape { Circle { r: Int }, Square { w: Int, h: Int } }
+type Box[T] { val: T }
+@derive(Hash, Eq)
+type Errno { Errno(Int) }
+type Port = Int
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+fn ident[T](x: T) -> T { x }
+fn use_t(t: Template[Point]) -> Int { 1 }
+fn use_h(h: Handle[Int]) -> Int { 1 }
+fn use_cf(c: Option[CFile]) -> Int { 1 }
+fn main() {
+    let i: Int = 7
+    let su: Suit = Suit.Hearts
+    let tk: Tok = Tok.End
+    let ph: Phase[Int] = Phase.On
+    let f: Float = 1.5
+    let b: Bool = true
+    let s: Str = "s"
+    let c: Char = 'c'
+    let a1: I8 = 1
+    let a2: I16 = 1
+    let a3: I32 = 1
+    let a4: U8 = 1
+    let a5: U16 = 1
+    let a6: U32 = 1
+    let a7: U64 = 1
+    let u: Void = ()
+    let l: List[Int] = []
+    let lp: List[Point] = []
+    let o: Option[Int] = None
+    let op: Option[Point] = None
+    let oc: Option[Color] = None
+    let osh: Option[Shape] = None
+    let oe: Option[Errno] = None
+    let ob: Option[Box[Int]] = None
+    let ol: Option[List[Int]] = None
+    let oo: Option[Option[Int]] = None
+    let ot: Option[(Int, Str)] = None
+    let r: Result[Int, Str] = Ok(1)
+    let rss: Result[Str, Str] = Ok("a")
+    let rp: Result[Point, Color] = Ok(Point { x: 1, y: 2 })
+    let rcp: Result[Color, Point] = Ok(Color.Red)
+    let rv: Result[Void, Str] = Ok(())
+    let re: Result[Int, Errno] = Ok(1)
+    let ro: Result[Option[Point], Str] = Ok(None)
+    let m: Map[Str, Int] = Map()
+    let mk: Map[Key, Int] = Map()
+    let st: Set[Int] = Set()
+    let by: Bytes = Bytes()
+    let sb: StringBuilder = StringBuilder.new()
+    let t: (Int, Str) = (1, "a")
+    let tp: (Point, Option[Int]) = (Point { x: 1, y: 2 }, None)
+    let tt: (Int, (Int, Str)) = (1, (1, "a"))
+    let tv: (Void, Int) = ((), 1)
+    let bx: Box[Int] = Box { val: 1 }
+    let bxo: Box[Option[Int]] = Box { val: None }
+    let p: Point = Point { x: 1, y: 2 }
+    let k: Key = Key { id: 1 }
+    let col: Color = Color.Red
+    let sh: Shape = Shape.Circle { r: 1 }
+    let h: Handler[IO] = handler IO { fn print(_m: Str) {} }
+    let hm: Handler[Metrics] = handler Metrics {
+        fn counter(_n: Str) {}
+    }
+    let it: Iterator[Int] = l.into_iter()
+    let ch: Channel[Int] = channel.new[Int](buffer: 1)
+    let e: Errno = Errno(3)
+    let port: Port = 3
+    let te: (Errno, Int) = (Errno(1), 2)
+    let optr: Option[Ptr[Int]] = None
+    let oh: Option[Handler[IO]] = None
+    let ohm: Option[Handler[Metrics]] = None
+    let fnv: fn(Int) -> Int = fn(x: Int) -> Int { x }
+    with ffi.scope() as scope {
+        let pt: Ptr[Int] = scope.alloc()
+        assert(l.len() == 0)
+    }
+    assert(i == 7)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaks the file.
+// check_types resets the type pool, so the layout memo must be reset with it.
+fn harvest_type_tids_c_spelling() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_spell_probe_src.bl"
+        fs.write(path, probe_src_c_spelling()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        mark_probe_errno()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                m.insert(tc_type_str(tid), tid)
+            }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+// Every kind at Position.Local spells the exact C type the runtime headers and the
+// current codegen agree on. Void at Local is the int64_t storage placeholder.
+test "c_type_of spells every concrete kind at Local" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("local Int", c_type_of(expect_tid(m, "Int"), Position.Local), "int64_t")
+    assert_eq_str("local Float", c_type_of(expect_tid(m, "Float"), Position.Local), "double")
+    assert_eq_str("local Bool", c_type_of(expect_tid(m, "Bool"), Position.Local), "int")
+    assert_eq_str("local Str", c_type_of(expect_tid(m, "Str"), Position.Local), "const char*")
+    assert_eq_str("local Char", c_type_of(expect_tid(m, "Char"), Position.Local), "int32_t")
+    assert_eq_str("local I8", c_type_of(expect_tid(m, "I8"), Position.Local), "int8_t")
+    assert_eq_str("local I16", c_type_of(expect_tid(m, "I16"), Position.Local), "int16_t")
+    assert_eq_str("local I32", c_type_of(expect_tid(m, "I32"), Position.Local), "int32_t")
+    assert_eq_str("local U8", c_type_of(expect_tid(m, "U8"), Position.Local), "uint8_t")
+    assert_eq_str("local U16", c_type_of(expect_tid(m, "U16"), Position.Local), "uint16_t")
+    assert_eq_str("local U32", c_type_of(expect_tid(m, "U32"), Position.Local), "uint32_t")
+    assert_eq_str("local U64", c_type_of(expect_tid(m, "U64"), Position.Local), "uint64_t")
+    assert_eq_str("local List[Int]", c_type_of(expect_tid(m, "List[Int]"), Position.Local), "blink_list*")
+    assert_eq_str("local Map[Str, Int]", c_type_of(expect_tid(m, "Map[Str, Int]"), Position.Local), "blink_map*")
+    assert_eq_str("local Set[Int]", c_type_of(expect_tid(m, "Set[Int]"), Position.Local), "blink_set*")
+    assert_eq_str("local Bytes", c_type_of(expect_tid(m, "Bytes"), Position.Local), "blink_bytes*")
+    assert_eq_str("local StringBuilder", c_type_of(expect_tid(m, "StringBuilder"), Position.Local), "blink_sb*")
+    assert_eq_str("local Channel[Int]", c_type_of(expect_tid(m, "Channel[Int]"), Position.Local), "blink_channel*")
+    assert_eq_str("local Handle[Int]", c_type_of(expect_tid(m, "Handle[Int]"), Position.Local), "blink_handle*")
+    assert_eq_str("local Iterator[Int]", c_type_of(expect_tid(m, "Iterator[Int]"), Position.Local), "blink_closure*")
+    assert_eq_str("local FfiScope", c_type_of(expect_tid(m, "FfiScope"), Position.Local), "blink_list*")
+    assert_eq_str("local Fn(Int) -> Int", c_type_of(expect_tid(m, "Fn(Int) -> Int"), Position.Local), "blink_closure*")
+    assert_eq_str("local Template[Point]", c_type_of(expect_tid(m, "Template[Point]"), Position.Local), "blink_template*")
+    assert_eq_str("local Ptr[Int]", c_type_of(expect_tid(m, "Ptr[Int]"), Position.Local), "int64_t*")
+    assert_eq_str("local Handler[IO]", c_type_of(expect_tid(m, "Handler[IO]"), Position.Local), "blink_io_vtable*")
+    assert_eq_str("local Handler[Metrics]", c_type_of(expect_tid(m, "Handler[Metrics]"), Position.Local), "blink_9ue_Metrics_vtable*")
+    assert_eq_str("local Point", c_type_of(expect_tid(m, "Point"), Position.Local), "blink_4Point")
+    assert_eq_str("local Color", c_type_of(expect_tid(m, "Color"), Position.Local), "blink_4Color")
+    assert_eq_str("local Shape", c_type_of(expect_tid(m, "Shape"), Position.Local), "blink_4Shape")
+    assert_eq_str("local Box[Int]", c_type_of(expect_tid(m, "Box[Int]"), Position.Local), "blink_4Box_0Int")
+    assert_eq_str("local Box[Option[Int]]", c_type_of(expect_tid(m, "Box[Option[Int]]"), Position.Local), "blink_4Box_0Option_1int")
+    assert_eq_str("local Errno", c_type_of(expect_tid(m, "Errno"), Position.Local), "int64_t")
+    assert_eq_str("local Option[Int]", c_type_of(expect_tid(m, "Option[Int]"), Position.Local), "blink_Option_int")
+    assert_eq_str("local Option[Point]", c_type_of(expect_tid(m, "Option[Point]"), Position.Local), "blink_Option_4Point")
+    assert_eq_str("local Option[Errno]", c_type_of(expect_tid(m, "Option[Errno]"), Position.Local), "blink_Option_4Errno")
+    assert_eq_str("local Option[CFile]", c_type_of(expect_tid(m, "Option[CFile]"), Position.Local), "FILE*")
+    assert_eq_str("local Result[Int, Str]", c_type_of(expect_tid(m, "Result[Int, Str]"), Position.Local), "blink_Result_int_str")
+    assert_eq_str("local Result[Void, Str]", c_type_of(expect_tid(m, "Result[(), Str]"), Position.Local), "blink_Result_void_str")
+    assert_eq_str("local Result[Option[Point], Str]", c_type_of(expect_tid(m, "Result[Option[Point], Str]"), Position.Local), "blink_Result_Option_4Point_str")
+    assert_eq_str("local (Int, Str)", c_type_of(expect_tid(m, "(Int, Str)"), Position.Local), "blink_Tuple2_int_str")
+    assert_eq_str("local (Point, Option[Int])", c_type_of(expect_tid(m, "(Point, Option[Int])"), Position.Local), "blink_Tuple2_4Point_Option_int")
+    assert_eq_str("local (Int, (Int, Str))", c_type_of(expect_tid(m, "(Int, (Int, Str))"), Position.Local), "blink_Tuple2_int_Tuple2_int_str")
+    assert_eq_str("local (Void, Int)", c_type_of(expect_tid(m, "((), Int)"), Position.Local), "blink_Tuple2_void_int")
+    assert_eq_str("local (Errno, Int)", c_type_of(expect_tid(m, "(Errno, Int)"), Position.Local), "blink_Tuple2_int_int")
+    assert_eq_str("local Option[Ptr[Int]]", c_type_of(expect_tid(m, "Option[Ptr[Int]]"), Position.Local), "blink_Option_ptr")
+    assert_eq_str("local Option[Handler[IO]]", c_type_of(expect_tid(m, "Option[Handler[IO]]"), Position.Local), "blink_Option_handler")
+    assert_eq_str("local Void", c_type_of(expect_tid(m, "()"), Position.Local), "int64_t")
+}
+
+// Param and Field follow Local for every concrete kind; Return is where Void becomes void.
+test "Param, Field and Return agree with Local except Void at Return" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("param Point", c_type_of(expect_tid(m, "Point"), Position.Param), "blink_4Point")
+    assert_eq_str("field Option[Int]", c_type_of(expect_tid(m, "Option[Int]"), Position.Field), "blink_Option_int")
+    assert_eq_str("return Int", c_type_of(expect_tid(m, "Int"), Position.Return), "int64_t")
+    assert_eq_str("return Void", c_type_of(expect_tid(m, "()"), Position.Return), "void")
+    assert_eq_str("param Void", c_type_of(expect_tid(m, "()"), Position.Param), "int64_t")
+    assert_eq_str("field Void", c_type_of(expect_tid(m, "()"), Position.Field), "int64_t")
+    assert_eq_str("tuple elem Void", c_type_of(expect_tid(m, "()"), Position.TupleElem), "int64_t")
+}
+
+// The carrier tag is the segment a carrier name is built from: lowercase for builtin
+// kinds, the nominal C name without blink_ for a struct or enum, the mono stem for an instance.
+test "carrier_tag_of spells the inner segment grammar" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("tag Int", carrier_tag_of(expect_tid(m, "Int")), "int")
+    assert_eq_str("tag Float", carrier_tag_of(expect_tid(m, "Float")), "double")
+    assert_eq_str("tag Bool", carrier_tag_of(expect_tid(m, "Bool")), "bool")
+    assert_eq_str("tag Str", carrier_tag_of(expect_tid(m, "Str")), "str")
+    assert_eq_str("tag Char", carrier_tag_of(expect_tid(m, "Char")), "char")
+    assert_eq_str("tag I8", carrier_tag_of(expect_tid(m, "I8")), "i8")
+    assert_eq_str("tag U64", carrier_tag_of(expect_tid(m, "U64")), "u64")
+    assert_eq_str("tag Void", carrier_tag_of(expect_tid(m, "()")), "void")
+    assert_eq_str("tag List[Int]", carrier_tag_of(expect_tid(m, "List[Int]")), "list")
+    assert_eq_str("tag Map[Str, Int]", carrier_tag_of(expect_tid(m, "Map[Str, Int]")), "map")
+    assert_eq_str("tag Set[Int]", carrier_tag_of(expect_tid(m, "Set[Int]")), "set")
+    assert_eq_str("tag Bytes", carrier_tag_of(expect_tid(m, "Bytes")), "bytes")
+    assert_eq_str("tag StringBuilder", carrier_tag_of(expect_tid(m, "StringBuilder")), "stringbuilder")
+    assert_eq_str("tag Channel[Int]", carrier_tag_of(expect_tid(m, "Channel[Int]")), "channel")
+    assert_eq_str("tag Handle[Int]", carrier_tag_of(expect_tid(m, "Handle[Int]")), "handle")
+    assert_eq_str("tag Iterator[Int]", carrier_tag_of(expect_tid(m, "Iterator[Int]")), "iter")
+    assert_eq_str("tag Fn(Int) -> Int", carrier_tag_of(expect_tid(m, "Fn(Int) -> Int")), "closure")
+    assert_eq_str("tag Template[Point]", carrier_tag_of(expect_tid(m, "Template[Point]")), "template")
+    assert_eq_str("tag Ptr[Int]", carrier_tag_of(expect_tid(m, "Ptr[Int]")), "ptr")
+    assert_eq_str("tag Handler[IO]", carrier_tag_of(expect_tid(m, "Handler[IO]")), "handler")
+    assert_eq_str("tag Point", carrier_tag_of(expect_tid(m, "Point")), "4Point")
+    assert_eq_str("tag Color", carrier_tag_of(expect_tid(m, "Color")), "4Color")
+    assert_eq_str("tag Errno", carrier_tag_of(expect_tid(m, "Errno")), "4Errno")
+    assert_eq_str("tag Box[Int]", carrier_tag_of(expect_tid(m, "Box[Int]")), "4Box_0Int")
+    assert_eq_str("tag Option[Int]", carrier_tag_of(expect_tid(m, "Option[Int]")), "Option_int")
+    assert_eq_str("tag Option[Point]", carrier_tag_of(expect_tid(m, "Option[Point]")), "Option_4Point")
+    assert_eq_str("tag Result[Int, Str]", carrier_tag_of(expect_tid(m, "Result[Int, Str]")), "Result_int_str")
+    assert_eq_str("tag Result[Void, Str]", carrier_tag_of(expect_tid(m, "Result[(), Str]")), "Result_void_str")
+    assert_eq_str("tag (Int, Str)", carrier_tag_of(expect_tid(m, "(Int, Str)")), "Tuple2_int_str")
+    assert_eq_str("tag (Point, Option[Int])", carrier_tag_of(expect_tid(m, "(Point, Option[Int])")), "Tuple2_4Point_Option_int")
+    assert_eq_str("tag Option[Option[Int]]", carrier_tag_of(expect_tid(m, "Option[Option[Int]]")), "Option_Option_int")
+    assert_eq_str("tag (Errno, Int)", carrier_tag_of(expect_tid(m, "(Errno, Int)")), "Tuple2_int_int")
+}
+
+// A struct or enum answers its declared name; an instance answers its base; everything
+// structural answers the empty string.
+test "nominal_name_of names only structs and enums" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("nominal Point", nominal_name_of(expect_tid(m, "Point")), "Point")
+    assert_eq_str("nominal Color", nominal_name_of(expect_tid(m, "Color")), "Color")
+    assert_eq_str("nominal Shape", nominal_name_of(expect_tid(m, "Shape")), "Shape")
+    assert_eq_str("nominal Box[Int]", nominal_name_of(expect_tid(m, "Box[Int]")), "Box")
+    assert_eq_str("nominal Errno", nominal_name_of(expect_tid(m, "Errno")), "Errno")
+    assert_eq_str("nominal Int", nominal_name_of(expect_tid(m, "Int")), "")
+    assert_eq_str("nominal Option[Point]", nominal_name_of(expect_tid(m, "Option[Point]")), "")
+    assert_eq_str("nominal (Int, Str)", nominal_name_of(expect_tid(m, "(Int, Str)")), "")
+    assert_eq_str("nominal List[Point]", nominal_name_of(expect_tid(m, "List[Point]")), "")
+    assert_eq_str("nominal Handler[IO]", nominal_name_of(expect_tid(m, "Handler[IO]")), "")
+    assert_eq_str("nominal Fn(Int) -> Int", nominal_name_of(expect_tid(m, "Fn(Int) -> Int")), "")
+    assert_eq_str("nominal CFile", nominal_name_of(lookup_named_type("CFile")), "CFile")
+    assert_eq_str("alias Port", nominal_name_of(lookup_named_type("Port")), "")
+    assert_eq_str("alias Port local", c_type_of(lookup_named_type("Port"), Position.Local), "int64_t")
+    assert_eq_str("alias Port tag", carrier_tag_of(lookup_named_type("Port")), "int")
+}
+
+// The kops table is chosen by kind for builtins and by @derive(Hash) for user types.
+test "layout_of kops_table follows kind and @derive(Hash)" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("kops Int", layout_of(expect_tid(m, "Int"), Position.ContainerSlot).kops_table, "blink_kops_i64")
+    assert_eq_str("kops Str", layout_of(expect_tid(m, "Str"), Position.ContainerSlot).kops_table, "blink_kops_str")
+    assert_eq_str("kops Bool", layout_of(expect_tid(m, "Bool"), Position.ContainerSlot).kops_table, "blink_kops_bool")
+    assert_eq_str("kops Char", layout_of(expect_tid(m, "Char"), Position.ContainerSlot).kops_table, "blink_kops_char")
+    assert_eq_str("kops I8", layout_of(expect_tid(m, "I8"), Position.ContainerSlot).kops_table, "blink_kops_i8")
+    assert_eq_str("kops I16", layout_of(expect_tid(m, "I16"), Position.ContainerSlot).kops_table, "blink_kops_i16")
+    assert_eq_str("kops I32", layout_of(expect_tid(m, "I32"), Position.ContainerSlot).kops_table, "blink_kops_i32")
+    assert_eq_str("kops U8", layout_of(expect_tid(m, "U8"), Position.ContainerSlot).kops_table, "blink_kops_u8")
+    assert_eq_str("kops U16", layout_of(expect_tid(m, "U16"), Position.ContainerSlot).kops_table, "blink_kops_u16")
+    assert_eq_str("kops U32", layout_of(expect_tid(m, "U32"), Position.ContainerSlot).kops_table, "blink_kops_u32")
+    assert_eq_str("kops U64", layout_of(expect_tid(m, "U64"), Position.ContainerSlot).kops_table, "blink_kops_u64")
+    assert_eq_str("kops Key", layout_of(expect_tid(m, "Key"), Position.ContainerSlot).kops_table, "kops_blink_4Key")
+    assert_eq_str("kops Point", layout_of(expect_tid(m, "Point"), Position.ContainerSlot).kops_table, "")
+    assert_eq_str("kops (Errno, Int)", layout_of(expect_tid(m, "(Errno, Int)"), Position.ContainerSlot).kops_table, "kops_blink_Tuple2_int_int")
+    assert_eq_str("kops CFile", layout_of(lookup_named_type("CFile"), Position.ContainerSlot).kops_table, "")
+    assert_eq_str("kops Float", layout_of(expect_tid(m, "Float"), Position.ContainerSlot).kops_table, "")
+    assert_eq_str("kops List[Int]", layout_of(expect_tid(m, "List[Int]"), Position.ContainerSlot).kops_table, "")
+}
+
+fn inline_of(m: Map[Str, Int], key: Str) -> Int ! IO.Print {
+    if layout_of(expect_tid(m, key), Position.ContainerSlot).kops_inline_key { 1 } else { 0 }
+}
+
+// The runtime stores a key either as its own bytes in the slot (inline) or through a
+// pointer the slot holds. A word-sized key with a table is inline; a struct, data enum or
+// tuple key is not. Str is the runtime's exception: its table reads the pointer itself.
+// A key without a table has no storage choice.
+test "layout_of kops_inline_key says whether the key bytes live in the slot" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_int("inline Int", inline_of(m, "Int"), 1)
+    assert_eq_int("inline Bool", inline_of(m, "Bool"), 1)
+    assert_eq_int("inline Char", inline_of(m, "Char"), 1)
+    assert_eq_int("inline U8", inline_of(m, "U8"), 1)
+    assert_eq_int("inline Str", inline_of(m, "Str"), 0)
+    assert_eq_int("inline Suit", inline_of(m, "Suit"), 1)
+    assert_eq_str("table Suit", layout_of(expect_tid(m, "Suit"), Position.ContainerSlot).kops_table, "kops_blink_4Suit")
+    assert_eq_int("inline Tok", inline_of(m, "Tok"), 0)
+    assert_eq_int("inline phantom-generic ordinal enum", inline_of(m, "Phase[Int]"), 1)
+    assert_eq_str("table Tok", layout_of(expect_tid(m, "Tok"), Position.ContainerSlot).kops_table, "kops_blink_4Tok")
+    assert_eq_int("inline transparent newtype Errno", inline_of(m, "Errno"), 1)
+    assert_eq_int("inline Key", inline_of(m, "Key"), 0)
+    assert_eq_int("inline (Errno, Int)", inline_of(m, "(Errno, Int)"), 0)
+    assert_eq_int("no table Point", inline_of(m, "Point"), 0)
+    assert_eq_int("no table Color", inline_of(m, "Color"), 0)
+    assert_eq_int("no table Float", inline_of(m, "Float"), 0)
+    assert_eq_int("no table List[Int]", inline_of(m, "List[Int]"), 0)
+    assert_eq_int("same answer at Local", if layout_of(expect_tid(m, "Suit"), Position.Local).kops_inline_key { 1 } else { 0 }, 1)
+}
+
+// A runtime handle's Local spelling is already the pointer form; this is the pointee a
+// caller reaches once that pointer is dereferenced. Every other kind answers empty.
+test "handle_pointee_spelling names the pointee of every runtime handle" {
+    let m = harvest_type_tids_c_spelling()
+    assert_eq_str("Bytes pointee", handle_pointee_spelling(expect_tid(m, "Bytes")), "blink_bytes")
+    assert_eq_str("List pointee", handle_pointee_spelling(expect_tid(m, "List[Int]")), "blink_list")
+    assert_eq_str("Map pointee", handle_pointee_spelling(expect_tid(m, "Map[Str, Int]")), "blink_map")
+    assert_eq_str("Set pointee", handle_pointee_spelling(expect_tid(m, "Set[Int]")), "blink_set")
+    assert_eq_str("StringBuilder pointee", handle_pointee_spelling(expect_tid(m, "StringBuilder")), "blink_sb")
+    assert_eq_str("Channel pointee", handle_pointee_spelling(expect_tid(m, "Channel[Int]")), "blink_channel")
+    assert_eq_str("Handle pointee", handle_pointee_spelling(expect_tid(m, "Handle[Int]")), "blink_handle")
+    assert_eq_str("Fn pointee", handle_pointee_spelling(expect_tid(m, "Fn(Int) -> Int")), "blink_closure")
+    assert_eq_str("Template pointee", handle_pointee_spelling(expect_tid(m, "Template[Point]")), "blink_template")
+    assert_eq_str("Int has no pointee", handle_pointee_spelling(expect_tid(m, "Int")), "")
+}
+
+// A handle's Local spelling IS its pointee under `pointer_spelling`. The row above pins the
+// literal text of each pointee; this one pins the derivation, so a pointee name and the
+// pointer star each keep one source and the two answers cannot drift apart. FfiScope is here
+// and not above because it shares List's pointee, which is exactly the pairing a second
+// spelling of the name could break.
+test "every handle's Local spelling is its pointee under pointer_spelling" {
+    let m = harvest_type_tids_c_spelling()
+    let handles: List[Str] = ["List[Int]", "FfiScope", "Map[Str, Int]", "Set[Int]", "Bytes",
+        "StringBuilder", "Channel[Int]", "Handle[Int]", "Fn(Int) -> Int", "Template[Point]"]
+    let mut i = 0
+    while i < handles.len() {
+        let name = handles.get(i) ?? ""
+        let tid = expect_tid(m, name)
+        let pointee = handle_pointee_spelling(tid)
+        assert_eq_str("{name} names a pointee", if pointee != "" { "yes" } else { "no" }, "yes")
+        assert_eq_str("{name} is its pointee starred", c_type_of(tid, Position.Local), pointer_spelling(pointee))
+        i = i + 1
+    }
+    // Iterator holds its recipe closure, so it shares the closure pointee rather than
+    // naming a typedef of its own.
+    assert_eq_str("Iterator names the closure pointee", handle_pointee_spelling(expect_tid(m, "Iterator[Int]")), "blink_closure")
+}
+
+// A carrier typedef is anonymous, so the typedef walk must write every child the carrier
+// holds by value before it. A nominal behind a pointer needs only its name, which a
+// forward declaration gives, so it is left out: that is what lets a pointer close a cycle.
+
+fn probe_src_carrier_complete() -> Str {
+    #"type Point { x: Int, y: Int }
+type Color { Red, Green }
+fn main() {
+    let oi: Option[Int] = None
+    let op: Option[Point] = None
+    let ot: Option[(Int, Str)] = None
+    let rpc: Result[Point, Color] = Ok(Point { x: 1, y: 2 })
+    let rip: Result[Int, Point] = Ok(1)
+    let tp: (Point, Option[Int]) = (Point { x: 1, y: 2 }, None)
+    let lp: List[Point] = []
+    let p = Point { x: 1, y: 2 }
+    assert(lp.len() == 0)
+}
+"#
+}
+
+// The probe is deleted before any assertion so a red row never leaks the file.
+fn harvest_type_tids_carrier_complete() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_carrier_children_probe_src.bl"
+        fs.write(path, probe_src_carrier_complete()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+fn children_of(m: Map[Str, Int], key: Str) -> Str ! IO.Print {
+    let tid = m.get(key) ?? -1
+    if tid == -1 { io.println("FAIL: the probe has no tid for '{key}'") }
+    assert(tid != -1)
+    carrier_complete_children(tid).map(fn(c: Int) -> Str { tc_type_str(c) }).join(", ")
+}
+
+test "an Option needs an inline payload, or a carrier behind its pointer, but never a nominal pointee" {
+    let m = harvest_type_tids_carrier_complete()
+    assert_eq(children_of(m, "Option[Int]"), "Int")
+    assert_eq(children_of(m, "Option[Point]"), "")
+    assert_eq(children_of(m, "Option[(Int, Str)]"), "(Int, Str)")
+}
+
+test "a Result needs its ok value, and its error only when the error sits inline" {
+    let m = harvest_type_tids_carrier_complete()
+    assert_eq(children_of(m, "Result[Point, Color]"), "Point, Color")
+    assert_eq(children_of(m, "Result[Int, Point]"), "Int")
+}
+
+test "a tuple needs every element, and a nominal or a pointer container needs none" {
+    let m = harvest_type_tids_carrier_complete()
+    assert_eq(children_of(m, "(Point, Option[Int])"), "Point, Option[Int]")
+    assert_eq(children_of(m, "Point"), "")
+    assert_eq(children_of(m, "List[Point]"), "")
+}
+
+// A carrier member holds the payload itself or a pointer to it, and layout is the one
+// place that answers which. A checked read fills such a member from a container slot,
+// which holds its own answer to the same question about the same type, and the two
+// answers are NOT the same question: a slot is one machine word, so a double rides
+// behind a pointer there even though it fits a word everywhere else.
+//
+// So the payload the read builds has to be matched to the MEMBER's form, not to the
+// slot's. A member that wants the pointer takes the slot's handle as it stands; only a
+// member that holds the value by itself has the box opened for it. Matching the slot
+// instead assigns a value to a pointer member, or the other way round.
+
+// One element type per form the two producers can disagree about:
+//   Int   fits the word and the member holds it        slot InlineWord    member InlineWord
+//   Point does not fit the word at all                slot PointerBoxed  member PointerBoxed
+//   Float fits the word but must not be punned        slot PointerBoxed  member InlineWord
+fn src_carrier_member() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let at = 0
+    let ints = [1, 2, 3]
+    let of_int = ints.get(at)
+    let points = [Point { x: 1, y: 2 }]
+    let of_point = points.get(at)
+    let reals = [1.5, 2.5]
+    let of_real = reals.get(at)
+    let _keep = [of_int.unwrap(), of_point.unwrap().x, of_real.unwrap().to_int()]
+}
+"#
+}
+
+// The Some arm's payload, out of the `if` the read hoists. The last hoisted statement is
+// that `if`; its first branch's only statement assigns the carrier, and the carrier's
+// second kid is the payload beside the tag.
+fn payload_of_carrier_member(anchor: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_element_read(rhs_of(anchor))
+        assert(built >= 0)
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() == 0 {
+            io.println("FAIL: '{anchor}' hoisted no statements")
+            assert(false)
+        }
+        let branch = stmts.get(stmts.len() - 1).unwrap()
+        let some = ir_kid(ir_kid(ir_kid(branch, 1), 0), 1)
+        assert_verifies(anchor, branch)
+        ir_kid(some, 1)
+    }
+}
+
+fn form_name(f: SlotForm) -> Str {
+    match f {
+        SlotForm.Inline => "Inline"
+        SlotForm.PointerBoxed => "PointerBoxed"
+        SlotForm.InlineWord => "InlineWord"
+    }
+}
+
+fn member_of(anchor: Str) -> Str ! IO.Print {
+    with handler Diag {} {
+        form_name(carrier_member_layout(tid_of_node(rhs_of(anchor)), Slot.Inner1).slot_form)
+    }
+}
+
+test "a carrier member that holds the value by itself has the slot's box opened" {
+    probe("layout_carrier_member_slot", src_carrier_member())
+    assert_eq_str("member form", member_of("of_int"), "InlineWord")
+    // Two casts, not one: an integer rides the void* slot as a pointer-wide integer, so it
+    // is cast out of that width before it is cast home to its own type.
+    assert_shape("payload", payload_of_carrier_member("of_int"), "Cast(Cast(CallRuntime(VarRef, VarRef)))")
+}
+
+test "a carrier member declared as a pointer takes the slot's handle as it stands" {
+    probe("layout_carrier_member_slot", src_carrier_member())
+    assert_eq_str("member form", member_of("of_point"), "PointerBoxed")
+    assert_shape("payload", payload_of_carrier_member("of_point"), "Cast(CallRuntime(VarRef, VarRef))")
+}
+
+// The payload's own spelling is what the member is declared as, so the assignment the
+// printer writes is between two of the same type and not between a value and an address.
+test "the pointer member and the payload entering it are spelled the same" {
+    with handler Diag {} {
+        probe("layout_carrier_member_slot", src_carrier_member())
+        let want = carrier_member_layout(tid_of_node(rhs_of("of_point")), Slot.Inner1).c_spelling
+        assert_eq_str("payload spelling", ir_c_spelling(payload_of_carrier_member("of_point")), want)
+    }
+}
+
+// A double is behind a pointer in the slot and held by the member itself, which is the one
+// place the two answers differ. Reading the member's answer is what keeps this row right:
+// following the slot's would leave the box shut and assign an address to a double.
+test "a double is unboxed for a member that holds it even though its slot is a pointer" {
+    probe("layout_carrier_member_slot", src_carrier_member())
+    assert_eq_str("member form", member_of("of_real"), "InlineWord")
+    assert_shape("payload", payload_of_carrier_member("of_real"), "Unbox(Cast(CallRuntime(VarRef, VarRef)))")
+}
+
+// The probe covers every TyKind a user program can name, so each row below reads a tid
+// that real inference produced and not a hand-built pool entry.
+fn probe_src() -> Str {
+    #"@derive(Hash, Eq)
+type Key { id: Int }
+type Point { x: Int, y: Int }
+type Color { Red, Green }
+type Shape { Circle { r: Int }, Square { w: Int, h: Int } }
+type Box[T] { val: T }
+type Errno { Errno(Int) }
+type Port = Int
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+fn ident[T](x: T) -> T { x }
+fn use_t(t: Template[Point]) -> Int { 1 }
+fn use_h(h: Handle[Int]) -> Int { 1 }
+fn use_cf(c: Option[CFile]) -> Int { 1 }
+fn main() {
+    let i: Int = 7
+    let f: Float = 1.5
+    let b: Bool = true
+    let s: Str = "s"
+    let c: Char = 'c'
+    let a1: I8 = 1
+    let a2: I16 = 1
+    let a3: I32 = 1
+    let a4: U8 = 1
+    let a5: U16 = 1
+    let a6: U32 = 1
+    let a7: U64 = 1
+    let u: Void = ()
+    let l: List[Int] = []
+    let lp: List[Point] = []
+    let o: Option[Int] = None
+    let op: Option[Point] = None
+    let oc: Option[Color] = None
+    let osh: Option[Shape] = None
+    let oe: Option[Errno] = None
+    let ob: Option[Box[Int]] = None
+    let ol: Option[List[Int]] = None
+    let oo: Option[Option[Int]] = None
+    let ot: Option[(Int, Str)] = None
+    let r: Result[Int, Str] = Ok(1)
+    let rss: Result[Str, Str] = Ok("a")
+    let rp: Result[Point, Color] = Ok(Point { x: 1, y: 2 })
+    let rcp: Result[Color, Point] = Ok(Color.Red)
+    let rv: Result[Void, Str] = Ok(())
+    let re: Result[Int, Errno] = Ok(1)
+    let ro: Result[Option[Point], Str] = Ok(None)
+    let m: Map[Str, Int] = Map()
+    let mk: Map[Key, Int] = Map()
+    let st: Set[Int] = Set()
+    let by: Bytes = Bytes()
+    let sb: StringBuilder = StringBuilder.new()
+    let t: (Int, Str) = (1, "a")
+    let tp: (Point, Option[Int]) = (Point { x: 1, y: 2 }, None)
+    let tt: (Int, (Int, Str)) = (1, (1, "a"))
+    let tv: (Void, Int) = ((), 1)
+    let bx: Box[Int] = Box { val: 1 }
+    let bxo: Box[Option[Int]] = Box { val: None }
+    let p: Point = Point { x: 1, y: 2 }
+    let k: Key = Key { id: 1 }
+    let col: Color = Color.Red
+    let sh: Shape = Shape.Circle { r: 1 }
+    let h: Handler[IO] = handler IO { fn print(_m: Str) {} }
+    let hm: Handler[Metrics] = handler Metrics {
+        fn counter(_n: Str) {}
+    }
+    let it: Iterator[Int] = l.into_iter()
+    let ch: Channel[Int] = channel.new[Int](buffer: 1)
+    let e: Errno = Errno(3)
+    let port: Port = 3
+    let te: (Errno, Int) = (Errno(1), 2)
+    let optr: Option[Ptr[Int]] = None
+    let oh: Option[Handler[IO]] = None
+    let ohm: Option[Handler[Metrics]] = None
+    let fnv: fn(Int) -> Int = fn(x: Int) -> Int { x }
+    with ffi.scope() as scope {
+        let pt: Ptr[Int] = scope.alloc()
+        assert(l.len() == 0)
+    }
+    assert(i == 7)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaks the file.
+// check_types resets the type pool, so the layout memo must be reset with it.
+fn harvest_type_tids_children_typedefs() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_child_probe_src.bl"
+        fs.write(path, probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        mark_probe_errno()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                m.insert(tc_type_str(tid), tid)
+            }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+fn type_of_child(tid: Int, slot: Slot) -> Str {
+    let c = child_tid(tid, slot)
+    if c < 0 { return "<none>" }
+    tc_type_str(c)
+}
+
+// Each slot reads one child by role, so a caller never counts positions by hand.
+test "child_tid reads Inner1, Inner2, Param and Elem by role" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("Option inner", type_of_child(expect_tid(m, "Option[Point]"), Slot.Inner1), "Point")
+    assert_eq_str("List inner", type_of_child(expect_tid(m, "List[Point]"), Slot.Inner1), "Point")
+    assert_eq_str("Result ok", type_of_child(expect_tid(m, "Result[Int, Str]"), Slot.Inner1), "Int")
+    assert_eq_str("Result err", type_of_child(expect_tid(m, "Result[Int, Str]"), Slot.Inner2), "Str")
+    assert_eq_str("Map key", type_of_child(expect_tid(m, "Map[Str, Int]"), Slot.Inner1), "Str")
+    assert_eq_str("Map value", type_of_child(expect_tid(m, "Map[Str, Int]"), Slot.Inner2), "Int")
+    assert_eq_str("Channel inner", type_of_child(expect_tid(m, "Channel[Int]"), Slot.Inner1), "Int")
+    assert_eq_str("Ptr pointee", type_of_child(expect_tid(m, "Ptr[Int]"), Slot.Inner1), "Int")
+    assert_eq_str("instance arg 0", type_of_child(expect_tid(m, "Box[Option[Int]]"), Slot.Param(0)), "Option[Int]")
+    assert_eq_str("tuple elem 1", type_of_child(expect_tid(m, "(Point, Option[Int])"), Slot.Elem(1)), "Option[Int]")
+    assert_eq_str("nested tuple elem", type_of_child(expect_tid(m, "(Int, (Int, Str))"), Slot.Elem(1)), "(Int, Str)")
+    assert_eq_str("fn return", type_of_child(expect_tid(m, "Fn(Int) -> Int"), Slot.Inner1), "Int")
+    assert_eq_str("fn param 0", type_of_child(expect_tid(m, "Fn(Int) -> Int"), Slot.Param(0)), "Int")
+}
+
+// A slot a kind does not have answers -1, never a neighbour's child.
+test "child_tid answers -1 for a slot the kind does not have" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("List Inner2", type_of_child(expect_tid(m, "List[Int]"), Slot.Inner2), "<none>")
+    assert_eq_str("Option Param", type_of_child(expect_tid(m, "Option[Int]"), Slot.Param(0)), "<none>")
+    assert_eq_str("tuple out of range", type_of_child(expect_tid(m, "(Int, Str)"), Slot.Elem(2)), "<none>")
+    assert_eq_str("tuple Inner1", type_of_child(expect_tid(m, "(Int, Str)"), Slot.Inner1), "<none>")
+    assert_eq_str("Int Inner1", type_of_child(expect_tid(m, "Int"), Slot.Inner1), "<none>")
+    assert_eq_str("struct Param", type_of_child(expect_tid(m, "Point"), Slot.Param(0)), "<none>")
+    assert_eq_str("fn param out of range", type_of_child(expect_tid(m, "Fn(Int) -> Int"), Slot.Param(1)), "<none>")
+}
+
+fn joined(parts: List[Str]) -> Str {
+    let mut out = ""
+    let mut i = 0
+    while i < parts.len() {
+        out = out.concat(parts.get(i).unwrap()).concat("\n")
+        i = i + 1
+    }
+    out
+}
+
+// A carrier typedef is emitted once, under its guard, with the member shape the current
+// runtime expects. A second request emits nothing and answers the same name.
+test "ensure_typedef_for emits an Option typedef once" {
+    let m = harvest_type_tids_children_typedefs()
+    let tid = expect_tid(m, "Option[Int]")
+    assert_eq_str("name", ensure_typedef_for(tid), "blink_Option_int")
+    let out = layout_take_typedefs()
+    assert_eq_int("one block", out.len(), 1)
+    let text = joined(out)
+    assert(text.contains("#ifndef BLINK_TD_blink_Option_int"))
+    assert(text.contains("#define BLINK_TD_blink_Option_int"))
+    assert(text.contains("typedef struct \{ int tag; int64_t value; } blink_Option_int;"))
+    assert(text.contains("#endif"))
+    assert_eq_str("second name", ensure_typedef_for(tid), "blink_Option_int")
+    assert_eq_int("second emits nothing", layout_take_typedefs().len(), 0)
+}
+
+// An Option stores a struct, a data enum, an instance, a tuple or a carrier through a
+// pointer; a plain enum, a transparent newtype and a pointer-typed inner stay by value.
+test "Option payload boxing follows the inner kind" {
+    let m = harvest_type_tids_children_typedefs()
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Point]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Shape]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Box[Int]]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Color]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Errno]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[List[Int]]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[Option[Int]]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Option[(Int, Str)]"))
+    let text = joined(layout_take_typedefs())
+    assert(text.contains("typedef struct \{ int tag; blink_4Point* value; } blink_Option_4Point;"))
+    assert(text.contains("typedef struct \{ int tag; blink_4Shape* value; } blink_Option_4Shape;"))
+    assert(text.contains("typedef struct \{ int tag; blink_4Box_0Int* value; } blink_Option_4Box_0Int;"))
+    assert(text.contains("typedef struct \{ int tag; blink_4Color value; } blink_Option_4Color;"))
+    assert(text.contains("typedef struct \{ int tag; int64_t value; } blink_Option_4Errno;"))
+    assert(text.contains("typedef struct \{ int tag; blink_list* value; } blink_Option_list;"))
+    assert(text.contains("typedef struct \{ int tag; blink_Option_int* value; } blink_Option_Option_int;"))
+    assert(text.contains("typedef struct \{ int tag; blink_Tuple2_int_str* value; } blink_Option_Tuple2_int_str;"))
+}
+
+// A Result stores its ok arm by value and boxes only a struct-typed err arm; Void arms
+// become an int64_t placeholder. blink_Result_str_str comes from the runtime header.
+test "Result arm shapes follow the current runtime contract" {
+    let m = harvest_type_tids_children_typedefs()
+    let _ = ensure_typedef_for(expect_tid(m, "Result[Int, Str]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Result[Point, Color]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Result[Color, Point]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Result[(), Str]"))
+    let _ = ensure_typedef_for(expect_tid(m, "Result[Int, Errno]"))
+    assert_eq_str("str_str name", ensure_typedef_for(expect_tid(m, "Result[Str, Str]")), "blink_Result_str_str")
+    let text = joined(layout_take_typedefs())
+    assert(text.contains("typedef struct \{ int tag; union \{ int64_t ok; const char* err; }; } blink_Result_int_str;"))
+    assert(text.contains("typedef struct \{ int tag; union \{ blink_4Point ok; blink_4Color err; }; } blink_Result_4Point_4Color;"))
+    assert(text.contains("typedef struct \{ int tag; union \{ blink_4Color ok; blink_4Point* err; }; } blink_Result_4Color_4Point;"))
+    assert(text.contains("typedef struct \{ int tag; union \{ int64_t ok; const char* err; }; } blink_Result_void_str;"))
+    assert(text.contains("typedef struct \{ int tag; union \{ int64_t ok; int64_t err; }; } blink_Result_int_4Errno;"))
+    assert_eq_int("str_str never emitted", if text.contains("blink_Result_str_str;") { 1 } else { 0 }, 0)
+}
+
+// A tuple holds every element by value; an inner carrier or tuple is emitted first so the
+// C compiler has seen the member type.
+test "tuple typedefs hold elements by value and emit inner types first" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("name", ensure_typedef_for(expect_tid(m, "(Point, Option[Int])")), "blink_Tuple2_4Point_Option_int")
+    let _ = ensure_typedef_for(expect_tid(m, "(Int, (Int, Str))"))
+    let _ = ensure_typedef_for(expect_tid(m, "((), Int)"))
+    let out = layout_take_typedefs()
+    let text = joined(out)
+    assert(text.contains("typedef struct \{\n    blink_4Point _0;\n    blink_Option_int _1;\n} blink_Tuple2_4Point_Option_int;"))
+    assert(text.contains("typedef struct \{\n    int64_t _0;\n    blink_Tuple2_int_str _1;\n} blink_Tuple2_int_Tuple2_int_str;"))
+    assert(text.contains("typedef struct \{\n    int64_t _0;\n    int64_t _1;\n} blink_Tuple2_void_int;"))
+    let opt_at = text.byte_index_of("} blink_Option_int;", 0) ?? -1
+    let outer_at = text.byte_index_of("} blink_Tuple2_4Point_Option_int;", 0) ?? -1
+    assert(opt_at >= 0 && outer_at > opt_at)
+    let inner_at = text.byte_index_of("} blink_Tuple2_int_str;", 0) ?? -1
+    let nested_at = text.byte_index_of("} blink_Tuple2_int_Tuple2_int_str;", 0) ?? -1
+    assert(inner_at >= 0 && nested_at > inner_at)
+}
+
+// A Ptr or Handler payload is one void* in the carrier, whatever it points to, so every
+// Option over a pointer shares one typedef under one name.
+test "Option over a Ptr or Handler payload stores void*" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("ptr", ensure_typedef_for(expect_tid(m, "Option[Ptr[Int]]")), "blink_Option_ptr")
+    assert_eq_str("handler io", ensure_typedef_for(expect_tid(m, "Option[Handler[IO]]")), "blink_Option_handler")
+    assert_eq_str("handler metrics", ensure_typedef_for(expect_tid(m, "Option[Handler[Metrics]]")), "blink_Option_handler")
+    let out = layout_take_typedefs()
+    assert_eq_int("two typedefs", out.len(), 2)
+    let text = joined(out)
+    assert(text.contains("typedef struct \{ int tag; void* value; } blink_Option_ptr;"))
+    assert(text.contains("typedef struct \{ int tag; void* value; } blink_Option_handler;"))
+}
+
+// A nested carrier is emitted before the carrier that embeds it.
+test "a Result over an Option emits the Option first" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("name", ensure_typedef_for(expect_tid(m, "Result[Option[Point], Str]")), "blink_Result_Option_4Point_str")
+    let text = joined(layout_take_typedefs())
+    let inner_at = text.byte_index_of("} blink_Option_4Point;", 0) ?? -1
+    let outer_at = text.byte_index_of("} blink_Result_Option_4Point_str;", 0) ?? -1
+    assert(inner_at >= 0 && outer_at > inner_at)
+    assert(text.contains("union \{ blink_Option_4Point ok; const char* err; }"))
+}
+
+// Types with no carrier typedef of their own answer their spelling and emit nothing.
+test "ensure_typedef_for emits nothing for scalars, nominals and niche Options" {
+    let m = harvest_type_tids_children_typedefs()
+    assert_eq_str("Int", ensure_typedef_for(expect_tid(m, "Int")), "int64_t")
+    assert_eq_str("Point", ensure_typedef_for(expect_tid(m, "Point")), "blink_4Point")
+    assert_eq_str("Box[Int]", ensure_typedef_for(expect_tid(m, "Box[Int]")), "blink_4Box_0Int")
+    assert_eq_str("List", ensure_typedef_for(expect_tid(m, "List[Int]")), "blink_list*")
+    assert_eq_str("Option[CFile]", ensure_typedef_for(expect_tid(m, "Option[CFile]")), "FILE*")
+    assert_eq_str("Errno", ensure_typedef_for(expect_tid(m, "Errno")), "int64_t")
+    assert_eq_int("nothing emitted", layout_take_typedefs().len(), 0)
+}
+
+// Binder scopes nest: an inner frame shadows, a miss walks outward, a pop forgets.
+test "tid_of_binder walks nested binder scopes" {
+    let m = harvest_type_tids_children_typedefs()
+    let int_tid = expect_tid(m, "Int")
+    let str_tid = expect_tid(m, "Str")
+    let outer = binder_scope_push()
+    bind_binder(outer, "x", int_tid)
+    bind_binder(outer, "y", str_tid)
+    assert_eq_int("outer x", tid_of_binder(outer, "x"), int_tid)
+    let inner = binder_scope_push()
+    bind_binder(inner, "x", str_tid)
+    assert_eq_int("inner shadows x", tid_of_binder(inner, "x"), str_tid)
+    assert_eq_int("inner sees outer y", tid_of_binder(inner, "y"), str_tid)
+    assert_eq_int("inner miss", tid_of_binder(inner, "z"), -1)
+    binder_scope_pop()
+    assert_eq_int("outer x after pop", tid_of_binder(outer, "x"), int_tid)
+    binder_scope_pop()
+    assert_eq_int("popped scope misses", tid_of_binder(outer, "x"), -1)
+}
+
+// The C names async.spawn's runtime plumbing reads: the submission pair every spawned
+// thunk's task wrapper unpacks its argument through, the function-pointer shape a task
+// entry point is passed as, the pool's own pointer type, the program's one pool global,
+// and an async.scope's own handle list. One producer per name so a spawn call site, its
+// task wrapper, and the pool global's own declaration cannot drift apart.
+
+test "the spawn pair struct has a fixed name" {
+    assert_eq_str("pair", spawn_pair_spelling(), "blink_spawn_pair")
+}
+
+test "a task wrapper's own entry-point type is fixed" {
+    assert_eq_str("task entry", task_entry_spelling(), "void(*)(void*)")
+}
+
+test "the runtime pool's pointer type is fixed" {
+    assert_eq_str("pool type", pool_spelling(), "blink_threadpool*")
+}
+
+test "the program's one pool global has a fixed name" {
+    assert_eq_str("pool global", c_pool_global(), "__blink_pool")
+}
+
+test "an async.scope's own handle list has a fixed name" {
+    assert_eq_str("async scope handles", async_scope_handles_spelling(), "blink_list*")
+}
+
+// Every word kind a slot can hold, integer and pointer, plus the aggregates and Float
+// that the slot boxes.
+fn probe_src_container_slot() -> Str {
+    #"type Point { x: Int, y: Int }
+type Color { Red, Green }
+type Errno { Errno(Int) }
+type Port = Int
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn use_cf(c: Option[CFile]) -> Int { 1 }
+fn use_t(t: Template[Point]) -> Int { 1 }
+fn use_h(h: Handle[Int]) -> Int { 1 }
+fn main() {
+    let i: Int = 7
+    let f: Float = 1.5
+    let b: Bool = true
+    let s: Str = "s"
+    let c: Char = 'c'
+    let a1: I8 = 1
+    let a2: I16 = 1
+    let a3: I32 = 1
+    let a4: U8 = 1
+    let a5: U16 = 1
+    let a6: U32 = 1
+    let a7: U64 = 1
+    let u: Void = ()
+    let l: List[Int] = []
+    let o: Option[Int] = None
+    let r: Result[Int, Str] = Ok(1)
+    let t: (Int, Str) = (1, "a")
+    let m: Map[Str, Int] = Map()
+    let st: Set[Int] = Set()
+    let by: Bytes = Bytes()
+    let sb: StringBuilder = StringBuilder.new()
+    let ch: Channel[Int] = channel.new[Int](buffer: 1)
+    let it: Iterator[Int] = l.into_iter()
+    let p: Point = Point { x: 1, y: 2 }
+    let col: Color = Color.Red
+    let e: Errno = Errno(3)
+    let h: Handler[IO] = handler IO { fn print(_m: Str) {} }
+    let fnv: fn(Int) -> Int = fn(x: Int) -> Int { x }
+    with ffi.scope() as scope {
+        let pt: Ptr[Int] = scope.alloc()
+        assert(l.len() == 0)
+    }
+    assert(i == 7)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaks the file.
+// check_types resets the type pool, so the layout memo must be reset with it.
+fn harvest_type_tids_container_slot() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_slot_word_probe_src.bl"
+        fs.write(path, probe_src_container_slot()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        mark_probe_errno()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                m.insert(tc_type_str(tid), tid)
+            }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+
+fn assert_bridge(label: Str, tid: Int, want_form: SlotForm, want_word: Str) ! IO.Print {
+    let rec = layout_of(tid, Position.ContainerSlot)
+    assert_eq_str("{label} decline", rec.decline_reason, "")
+    assert_eq_str("{label} form", slot_form_name(rec.slot_form), slot_form_name(want_form))
+    assert_eq_str("{label} slot word", rec.slot_word, want_word)
+}
+
+// A list slot is a void*. An integer word cannot become a pointer directly, so it rides
+// through the integer type that is as wide as a pointer: (void*)(intptr_t)x going in,
+// (int64_t)(intptr_t)slot coming out. The same bridge serves store, read and literal fill.
+test "an integer word element bridges the void* slot through intptr_t" {
+    let m = harvest_type_tids_container_slot()
+    assert_bridge("Int", expect_tid(m, "Int"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Bool", expect_tid(m, "Bool"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Char", expect_tid(m, "Char"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("I8", expect_tid(m, "I8"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("I16", expect_tid(m, "I16"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("I32", expect_tid(m, "I32"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("U8", expect_tid(m, "U8"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("U16", expect_tid(m, "U16"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("U32", expect_tid(m, "U32"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Void", expect_tid(m, "()"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Color ordinal", expect_tid(m, "Color"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Errno transparent", expect_tid(m, "Errno"), SlotForm.InlineWord, "intptr_t")
+    assert_bridge("Port alias", lookup_named_type("Port"), SlotForm.InlineWord, "intptr_t")
+}
+
+// An unsigned 64-bit word above INT64_MAX would not survive a signed hop, so it rides the
+// unsigned bridge.
+test "a U64 element bridges the void* slot through uintptr_t" {
+    let m = harvest_type_tids_container_slot()
+    assert_bridge("U64", expect_tid(m, "U64"), SlotForm.InlineWord, "uintptr_t")
+}
+
+// A pointer word is already a pointer: (void*)x is the whole conversion, so no bridge.
+test "a pointer word element needs no bridge into the void* slot" {
+    let m = harvest_type_tids_container_slot()
+    assert_bridge("Str", expect_tid(m, "Str"), SlotForm.InlineWord, "")
+    assert_bridge("List[Int]", expect_tid(m, "List[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Fn", expect_tid(m, "Fn(Int) -> Int"), SlotForm.InlineWord, "")
+    assert_bridge("Handler[IO]", expect_tid(m, "Handler[IO]"), SlotForm.InlineWord, "")
+    assert_bridge("Option[CFile]", expect_tid(m, "Option[CFile]"), SlotForm.InlineWord, "")
+    assert_bridge("Ptr[Int]", expect_tid(m, "Ptr[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Map[Str, Int]", expect_tid(m, "Map[Str, Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Set[Int]", expect_tid(m, "Set[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Bytes", expect_tid(m, "Bytes"), SlotForm.InlineWord, "")
+    assert_bridge("StringBuilder", expect_tid(m, "StringBuilder"), SlotForm.InlineWord, "")
+    assert_bridge("Channel[Int]", expect_tid(m, "Channel[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Iterator[Int]", expect_tid(m, "Iterator[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Handle[Int]", expect_tid(m, "Handle[Int]"), SlotForm.InlineWord, "")
+    assert_bridge("Template[Point]", expect_tid(m, "Template[Point]"), SlotForm.InlineWord, "")
+}
+
+// A boxed element's slot holds the box pointer, which is a pointer already.
+test "a boxed element needs no bridge into the void* slot" {
+    let m = harvest_type_tids_container_slot()
+    assert_bridge("Point", expect_tid(m, "Point"), SlotForm.PointerBoxed, "")
+    assert_bridge("Float", expect_tid(m, "Float"), SlotForm.PointerBoxed, "")
+    assert_bridge("Option[Int]", expect_tid(m, "Option[Int]"), SlotForm.PointerBoxed, "")
+    assert_bridge("Result[Int, Str]", expect_tid(m, "Result[Int, Str]"), SlotForm.PointerBoxed, "")
+    assert_bridge("(Int, Str)", expect_tid(m, "(Int, Str)"), SlotForm.PointerBoxed, "")
+}
+
+// Only a container slot is a void*; every other position holds the element as itself.
+test "positions other than ContainerSlot have no slot word" {
+    let m = harvest_type_tids_container_slot()
+    let tid = expect_tid(m, "Int")
+    assert_eq_str("Local", layout_of(tid, Position.Local).slot_word, "")
+    assert_eq_str("Field", layout_of(tid, Position.Field).slot_word, "")
+    assert_eq_str("Param", layout_of(tid, Position.Param).slot_word, "")
+    assert_eq_str("Return", layout_of(tid, Position.Return).slot_word, "")
+    assert_eq_str("TupleElem", layout_of(tid, Position.TupleElem).slot_word, "")
+    assert_eq_str("VtableSlot", layout_of(tid, Position.VtableSlot).slot_word, "")
+}
+
+// A tid layout cannot spell has no slot word either: the decline is the whole answer.
+test "a declined element has no slot word" {
+    let _ = harvest_type_tids_container_slot()
+    let rec = layout_of(make_metavar(), Position.ContainerSlot)
+    assert(rec.decline_reason != "")
+    assert_eq_str("declined slot word", rec.slot_word, "")
+}
+
+// Which of two answers `tid_of_node` gives. A generic body has one node per source line
+// but one type per instantiation, so the tid of that node depends on which instance the
+// driver says it is walking. Nothing outside layout holds that choice.
+
+// One generic function called at two types. `probe_arg` is spelled nowhere in the stdlib
+// graph, so the only Ident of that name is the body of this function.
+fn src_current_instance() -> Str {
+    #"fn probe_ident[T](probe_arg: T) -> T { probe_arg }
+fn main() {
+    let _i = probe_ident(1)
+    let _s = probe_ident("s")
+}
+"#
+}
+
+
+test "the root walk answers the type typecheck stamped" {
+    with handler Diag {} {
+        probe("layout_inst", src_current_instance())
+        let body = ident_node_of("probe_arg")
+        set_current_inst(-1)
+        assert_eq(tid_of_node(body), tc_lookup_node_tid(body))
+    }
+}
+
+test "an instance answers the substituted type, not the generic stamp" {
+    with handler Diag {} {
+        let program = probe("layout_inst", src_current_instance())
+        run_mono(program)
+        let body = ident_node_of("probe_arg")
+        let insts = insts_of(fn_decl_of("probe_ident"))
+        assert_eq(insts.len(), 2)
+        let mut seen_int = 0
+        let mut seen_str = 0
+        let mut i = 0
+        while i < insts.len() {
+            set_current_inst(insts.get(i).unwrap())
+            let tid = tid_of_node(body)
+            if tid == TYPE_INT { seen_int = seen_int + 1 }
+            if tid == TYPE_STR { seen_str = seen_str + 1 }
+            i = i + 1
+        }
+        set_current_inst(-1)
+        assert_eq(seen_int, 1)
+        assert_eq(seen_str, 1)
+    }
+}
+
+test "a node the current instance never recorded is an internal error, not the raw stamp" {
+    with handler Diag {} {
+        let program = probe("layout_inst", src_current_instance())
+        run_mono(program)
+        let insts = insts_of(fn_decl_of("probe_ident"))
+        assert(insts.len() > 0)
+        // The callee name in `main`, which belongs to no instance body.
+        let outsider = ident_node_of("probe_ident")
+        set_current_inst(insts.get(0).unwrap())
+        let before = ice_count()
+        let answer = tid_of_node(outsider)
+        set_current_inst(-1)
+        assert(answer < 0)
+        assert(ice_count() > before)
+        assert_eq_str("ice", last_ice(), "MonoNodeNotInInstance")
+    }
+}
+
+// Only -1 selects the root walk. A driver that computed an index and got some other
+// negative number must be told, because answering the generic stamp there would be a
+// wrong type nothing reports.
+test "a negative instance number other than -1 is an internal error" {
+    with handler Diag {} {
+        let program = probe("layout_inst", src_current_instance())
+        run_mono(program)
+        let body = ident_node_of("probe_arg")
+        set_current_inst(-2)
+        let before = ice_count()
+        let answer = tid_of_node(body)
+        set_current_inst(-1)
+        assert(answer < 0)
+        assert(ice_count() > before)
+        assert_eq_str("ice", last_ice(), "NoInstanceForIndex")
+    }
+}
+
+test "an instance number past the table is an internal error, not a silent root walk" {
+    with handler Diag {} {
+        let program = probe("layout_inst", src_current_instance())
+        run_mono(program)
+        let body = ident_node_of("probe_arg")
+        set_current_inst(instances().len() + 1)
+        let before = ice_count()
+        let answer = tid_of_node(body)
+        set_current_inst(-1)
+        assert(answer < 0)
+        assert(ice_count() > before)
+        assert_eq_str("ice", last_ice(), "NoInstanceForIndex")
+    }
+}
+
+// Two emits in one process must not see each other's context. A leaked instance would
+// substitute one program's types into the next program's nodes, silently, so the unit
+// reset puts the choice back to the root walk.
+test "the unit reset returns the context to the root walk" {
+    with handler Diag {} {
+        let program = probe("layout_inst", src_current_instance())
+        run_mono(program)
+        let decl = fn_decl_of("probe_ident")
+        let insts = insts_of(decl)
+        assert(insts.len() > 0)
+        set_current_inst(insts.get(0).unwrap())
+        layout_reset()
+        let body = ident_node_of("probe_arg")
+        assert_eq(tid_of_node(body), tc_lookup_node_tid(body))
+    }
+}
+
+// A keyed container's constructor chooses its key operations from the key type, so an empty
+// `Map()` has to learn its key from the declaration standing over it. Slices one and two
+// covered the two positions where the declaration is the value's immediate neighbour: an
+// annotated let, and a struct literal's field. The rows here are the positions where the
+// declaration is one hop further out -- a list element, a variant payload, a field default,
+// a closure's declared return, a coalesce fallback -- and every one of them reaches the
+// constructor with a key that answers no operations table.
+//
+// Each row reads the key the way the constructor reads it: the constructor node's own tid,
+// then one slot down, then the key operations table on that slot's layout. A slot with no
+// table renders as its own type in angle brackets, which tells an unsolved slot apart from a
+// concrete type that declines a table for a reason of its own.
+//
+// Every local and function name is distinct across the rows on purpose: the node table is
+// process-wide, so two rows sharing a name would both read the first row's node.
+
+// The key operations table the container constructor at `ctor` would read.
+fn key_table(ctor: Int, slot: Slot) -> Str {
+    with handler Diag {} {
+        let key = child_tid(tid_of_node(ctor), slot)
+        let table = layout_of(key, Position.Local).kops_table
+        if table == "" { return "<{tc_type_str(key)}>" }
+        table
+    }
+}
+
+// The value a block answers with: its last statement, unwrapped when that statement is an
+// expression wrapper. A declared return reaches the tail through this and nothing else.
+fn block_tail_value(blk: Int) -> Int {
+    if blk == -1 { return -1 }
+    let stmts = node_stmts(blk)
+    if stmts == -1 { return -1 }
+    let n = sublist_length(stmts)
+    if n == 0 { return -1 }
+    let last = sublist_get(stmts, n - 1)
+    if node_kind(last) == NodeKind.ExprStmt { return node_value(last) }
+    last
+}
+
+// The default expression of one declared field, by field name, or -1.
+fn field_default_of(field: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeField && node_name(i) == field {
+            return node_condition(i)
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn nth_arg(call: Int, i: Int) -> Int {
+    let args = node_args(call)
+    if args == -1 { return -1 }
+    if sublist_length(args) <= i { return -1 }
+    sublist_get(args, i)
+}
+
+fn nth_element(lit: Int, i: Int) -> Int {
+    let elems = node_elements(lit)
+    if elems == -1 { return -1 }
+    if sublist_length(elems) <= i { return -1 }
+    sublist_get(elems, i)
+}
+
+test "a list element carries the key its declared element type names" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_list", #"fn main() {
+    let probe_listnest: List[Map[Str, Int]] = [Map()]
+    let _n = probe_listnest.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("List[Map[Str, Int]] element key",
+            key_table(nth_element(rhs_of("probe_listnest"), 0), Slot.Inner1), "blink_kops_str")
+    }
+}
+
+test "a variant payload carries the key the declared return names" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_payload", #"fn nestpos_ret_some() -> Option[Map[Int, Int]] {
+    Some(Map())
+}
+fn main() {
+    let _o = nestpos_ret_some()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        let tail = block_tail_value(node_body(fn_decl_of("nestpos_ret_some")))
+        assert_eq_str("Some(Map()) payload key", key_table(nth_arg(tail, 0), Slot.Inner1),
+            "blink_kops_i64")
+    }
+}
+
+// A field default must be const, so `Map()` cannot stand there (sections/02_syntax.md §2.14).
+// An empty list of maps is const, and its element slot must still carry the declared key.
+test "a field default carries the key its declared field type names" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_default", #"type NestPosD { v: Int, nestpos_mdef: List[Map[Int, Int]] = [] }
+fn main() {
+    let probe_dflt = NestPosD { v: 1 }
+    let _n = probe_dflt.nestpos_mdef.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        let elem = child_tid(tid_of_node(field_default_of("nestpos_mdef")), Slot.Inner1)
+        let key = child_tid(elem, Slot.Inner1)
+        assert_eq_str("NestPosD.nestpos_mdef default element key", layout_of(key, Position.Local).kops_table,
+            "blink_kops_i64")
+    }
+}
+
+test "a closure tail carries the key the closure's declared return names" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_closure", #"fn main() {
+    let probe_clo = fn() -> Map[Int, Str] { Map() }
+    let _m = probe_clo()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        let tail = block_tail_value(node_body(rhs_of("probe_clo")))
+        assert_eq_str("closure return key", key_table(tail, Slot.Inner1), "blink_kops_i64")
+    }
+}
+
+test "a coalesce fallback carries the key the left side's inner type names" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_coalesce", #"fn nestpos_none_map() -> Option[Map[Str, Int]] { None }
+fn main() {
+    let mut probe_coal = nestpos_none_map() ?? Map()
+    probe_coal.insert("a", 1)
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("?? fallback key", key_table(node_right(rhs_of("probe_coal")), Slot.Inner1),
+            "blink_kops_str")
+    }
+}
+
+// The control: the same constructor standing directly under its declaration already carries
+// its key, so a row above failing while this one passes says the defect is the distance
+// between the declaration and the constructor and nothing else.
+test "the same constructor directly under its declaration still carries its key" {
+    with handler Diag {} {
+        let program = probe("layout_nestpos_control", #"fn main() {
+    let mut probe_nestctl: Map[Str, Int] = Map()
+    probe_nestctl.insert("a", 1)
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("annotated let key", key_table(rhs_of("probe_nestctl"), Slot.Inner1),
+            "blink_kops_str")
+    }
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaks the file.
+// check_types resets the type pool, so the layout memo must be reset with it.
+fn harvest_type_tids_declines_never() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_decline_probe_src.bl"
+        fs.write(path, probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                m.insert(tc_type_str(tid), tid)
+            }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+fn assert_declines(label: Str, tid: Int) ! IO.Print {
+    let rec = layout_of(tid, Position.Local)
+    if rec.decline_reason == "" {
+        io.println("FAIL: {label}: expected a decline, got spelling '{rec.c_spelling}'")
+    }
+    assert(rec.decline_reason != "")
+    assert_eq_str("{label} c_spelling empty", rec.c_spelling, "")
+    assert_eq_str("{label} c_type_of empty", c_type_of(tid, Position.Local), "")
+    assert_eq_str("{label} carrier_tag empty", carrier_tag_of(tid), "")
+    assert_eq_str("{label} typedef empty", ensure_typedef_for(tid), "")
+    assert_eq_int("{label} emits nothing", layout_take_typedefs().len(), 0)
+}
+
+// A type that is not yet known has no C answer. Declining is the answer; a guess would be
+// a wrong C type that the C compiler may accept.
+test "a free typevar, an unbound metavar and Unknown decline" {
+    let m = harvest_type_tids_declines_never()
+    assert_declines("typevar T", expect_tid(m, "T"))
+    assert_declines("fresh metavar", make_metavar())
+    assert_declines("Unknown", tc_unknown_tid())
+}
+
+// A carrier over an undetermined child cannot be spelled either: its name embeds the child.
+// The undetermined child is built here rather than harvested. A one-sided constructor now
+// takes the slot it does not name from the expected type, so a well-typed probe leaves no
+// carrier with an unsolved child for the walk to pick up, and the row would read a tid the
+// probe no longer holds.
+test "a carrier or instance over an undetermined child declines" {
+    let m = harvest_type_tids_declines_never()
+    assert_declines("Option[metavar]", make_option_type(make_metavar()))
+    assert_declines("(Point, Option[metavar])",
+        make_tuple_type([expect_tid(m, "Point"), make_option_type(make_metavar())]))
+    assert_declines("Option[T]", make_option_type(expect_tid(m, "T")))
+}
+
+// A generic base that was never monomorphised names no C type.
+test "an un-monomorphised generic base declines" {
+    let m = harvest_type_tids_declines_never()
+    let _ = expect_tid(m, "Box[Int]")
+    let base = lookup_named_type("Box")
+    assert(base >= 0)
+    assert_declines("generic base Box", base)
+    assert_eq_str("base still nominal", nominal_name_of(base), "Box")
+}
+
+// A container is one runtime type whatever its element, so its spelling does not depend
+// on the element being known. The element itself still declines when asked directly.
+test "a pointer container over an undetermined element does not decline" {
+    let m = harvest_type_tids_declines_never()
+    assert_eq_str("List[?]", c_type_of(make_list_type(make_metavar()), Position.Local), "blink_list*")
+    assert_eq_str("List[T]", c_type_of(make_list_type(expect_tid(m, "T")), Position.Local), "blink_list*")
+    assert_eq_str("Ptr[?]", c_type_of(make_ptr_type(make_metavar()), Position.Local), "void*")
+    assert_declines("elem of List[?]", make_metavar())
+}
+
+// An instance argument is part of a mono stem, so a metavar buried under a pointer
+// container inside it still has no stem segment.
+test "an instance argument with a buried unbound metavar declines" {
+    let m = harvest_type_tids_declines_never()
+    let deep = make_struct_instance_type("Box", [make_map_type(make_metavar(), expect_tid(m, "Int"))])
+    assert_declines("Box[Map[?, Int]]", deep)
+    let sound = make_struct_instance_type("Box", [make_map_type(expect_tid(m, "Str"), expect_tid(m, "Int"))])
+    assert_eq_str("Box[Map[Str, Int]]", c_type_of(sound, Position.Local), "blink_4Box_0Map")
+}
+
+// A node with no recorded type is a compiler bug, reported as I0001, never as a default.
+test "tid_of_node raises I0001 on a node with no type" {
+    with handler Diag {} {
+        let m = harvest_type_tids_declines_never()
+        let _ = expect_tid(m, "Int")
+        let mut bare = -1
+        let mut idx = 0
+        while idx < node_count() && bare == -1 {
+            if tc_lookup_node_tid(idx) == -1 { bare = idx }
+            idx = idx + 1
+        }
+        assert(bare != -1)
+        let before = diag_ice_count
+        let got = tid_of_node(bare)
+        assert_eq_int("miss answers -1", got, -1)
+        assert_eq_int("miss counts one ICE", diag_ice_count - before, 1)
+    }
+}
+
+// A stamped node answers its stamp and raises nothing.
+test "tid_of_node answers a stamped node without a diagnostic" {
+    with handler Diag {} {
+        let m = harvest_type_tids_declines_never()
+        let want = expect_tid(m, "Point")
+        let mut node = -1
+        let mut idx = 0
+        while idx < node_count() && node == -1 {
+            if tc_lookup_node_tid(idx) == want { node = idx }
+            idx = idx + 1
+        }
+        assert(node != -1)
+        let before = diag_ice_count
+        assert_eq_int("hit answers stamp", tid_of_node(node), want)
+        assert_eq_int("hit raises nothing", diag_ice_count - before, 0)
+    }
+}
+
+fn probe_src_fn_pointer() -> Str {
+    #"type Point { x: Int, y: Int }
+fn ident[T](g: fn(T) -> T) -> Int { 1 }
+fn main() {
+    let f1: fn(Int) -> Int = fn(a: Int) -> Int { a }
+    let f2: fn(Str, Float) -> Void = fn(s: Str, d: Float) -> Void { }
+    let f0: fn() -> Int = fn() -> Int { 1 }
+    let fp: fn(Point) -> Point = fn(p: Point) -> Point { p }
+    let fo: fn(Int) -> Option[Int] = fn(c: Int) -> Option[Int] { Some(c) }
+    let fb: fn(Bool) -> Bool = fn(b: Bool) -> Bool { b }
+    let n: Int = 1
+    assert(n == 1)
+}
+"#
+}
+
+fn tid_of_let(name: Str) -> Int ! IO.Print {
+    let tid = tc_lookup_node_tid(let_node_of(name))
+    if tid < 0 { io.println("FAIL: no tid on let '{name}'") }
+    assert(tid >= 0)
+    tid
+}
+
+// The tid of the first parameter of `fn <name>`, which is where a bare type variable
+// reaches a Fn type in a program real inference typed.
+fn first_param_tid_of(name: Str) -> Int ! IO.Print {
+    let ps = node_params(fn_decl_of(name))
+    let tid = tc_lookup_node_tid(sublist_get(ps, 0))
+    if tid < 0 { io.println("FAIL: no tid on the first parameter of '{name}'") }
+    assert(tid >= 0)
+    tid
+}
+
+test "a one-parameter Fn spells its result, the receiver word, then the parameter" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_one", probe_src_fn_pointer())
+        assert(program >= 0)
+        let node = let_node_of("f1")
+        assert_eq_str("fn(Int) -> Int", fn_pointer_spelling_of(tid_of_let("f1"), node),
+            "int64_t(*)(const blink_closure*, int64_t)")
+    }
+}
+
+test "the receiver word is spelled as a pointer to the closure record" {
+    assert_eq_str("receiver", closure_self_spelling(), "const blink_closure*")
+}
+
+test "parameters keep declaration order and a Void result spells void" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_two", probe_src_fn_pointer())
+        assert(program >= 0)
+        let node = let_node_of("f2")
+        assert_eq_str("fn(Str, Float) -> Void", fn_pointer_spelling_of(tid_of_let("f2"), node),
+            "void(*)(const blink_closure*, const char*, double)")
+    }
+}
+
+test "a Fn with no parameters still takes the receiver" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_zero", probe_src_fn_pointer())
+        assert(program >= 0)
+        let node = let_node_of("f0")
+        assert_eq_str("fn() -> Int", fn_pointer_spelling_of(tid_of_let("f0"), node),
+            "int64_t(*)(const blink_closure*)")
+    }
+}
+
+test "a nominal, a carrier and a Bool are spelled at their param and return layouts" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_shapes", probe_src_fn_pointer())
+        assert(program >= 0)
+        assert_eq_str("fn(Point) -> Point", fn_pointer_spelling_of(tid_of_let("fp"), let_node_of("fp")),
+            "blink_4Point(*)(const blink_closure*, blink_4Point)")
+        assert_eq_str("fn(Int) -> Option[Int]", fn_pointer_spelling_of(tid_of_let("fo"), let_node_of("fo")),
+            "blink_Option_int(*)(const blink_closure*, int64_t)")
+        assert_eq_str("fn(Bool) -> Bool", fn_pointer_spelling_of(tid_of_let("fb"), let_node_of("fb")),
+            "int(*)(const blink_closure*, int)")
+    }
+}
+
+test "a Fn over a bare type variable is refused by name, never spelled" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_typevar", probe_src_fn_pointer())
+        assert(program >= 0)
+        let before = ice_count()
+        let got = fn_pointer_spelling_of(first_param_tid_of("ident"), fn_decl_of("ident"))
+        assert_eq_str("typevar spelling", got, "")
+        assert_ice_saying("typevar", -1, "UnspellableFnPointer", "free type variable T")
+        assert_eq(ice_count(), before + 1)
+    }
+}
+
+test "a Fn holding an unbound metavariable is refused by name, never spelled" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_metavar", probe_src_fn_pointer())
+        assert(program >= 0)
+        let fn_tid = make_fn_type(make_metavar(), [tid_of_let("n")])
+        let before = ice_count()
+        let got = fn_pointer_spelling_of(fn_tid, let_node_of("n"))
+        assert_eq_str("metavar spelling", got, "")
+        assert_ice_saying("metavar", -1, "UnspellableFnPointer", "unbound metavariable")
+        assert_eq(ice_count(), before + 1)
+    }
+}
+
+test "a tid that is not a Fn is refused by name" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_notfn", probe_src_fn_pointer())
+        assert(program >= 0)
+        let before = ice_count()
+        let got = fn_pointer_spelling_of(tid_of_let("n"), let_node_of("n"))
+        assert_eq_str("Int as Fn", got, "")
+        assert_ice_saying("not a Fn", -1, "NotAFnType", "Int")
+        assert_eq(ice_count(), before + 1)
+    }
+}
+
+test "a parameter that declines is refused even when the result spells" {
+    with handler Diag {} {
+        let program = probe("layout_fnptr_param_metavar", probe_src_fn_pointer())
+        assert(program >= 0)
+        let fn_tid = make_fn_type(tid_of_let("n"), [make_metavar()])
+        let before = ice_count()
+        let got = fn_pointer_spelling_of(fn_tid, let_node_of("n"))
+        assert_eq_str("metavar param spelling", got, "")
+        assert_ice_saying("metavar param", -1, "UnspellableFnPointer", "unbound metavariable")
+        assert_eq(ice_count(), before + 1)
+    }
+}
+
+fn probe_src_kops_decline() -> Str {
+    #"@derive(Hash, Eq)
+type Keyed { id: Int }
+type Plain { x: Int }
+type Box[T] { val: T }
+fn main() {
+    let a: Keyed = Keyed { id: 1 }
+    let b: Plain = Plain { x: 1 }
+    let c: Box[Int] = Box { val: 1 }
+    assert(a.id + b.x + c.val == 3)
+}
+"#
+}
+
+fn load() ! FS.Write, FS.Delete, Env.Exit, Env.Read, FS.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_kops_decline_probe.bl"
+        let _w = fs.write(path, probe_src_kops_decline())
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+    }
+}
+
+// A key that is not a type yet must never reach a table name, and the reason must say
+// which of the two unrelated refusals happened.
+test "a bare type parameter key declines by naming the type variable" {
+    load()
+    let tv = get_struct_field_tid(lookup_named_type("Box"), "val")
+    assert_eq_str("typevar decline", lo_kops_decline_of(tv), "free type variable T")
+}
+
+test "an unsolved metavariable key declines by naming the metavariable" {
+    load()
+    assert_eq_str("metavar decline", lo_kops_decline_of(make_metavar()), "unbound metavariable")
+}
+
+test "a struct without a hash derive declines for a different reason" {
+    load()
+    let plain = lookup_named_type("Plain")
+    assert_eq_str("no-Hash decline", lo_kops_decline_of(plain), "no Hash derive or impl on Plain")
+    let tv = get_struct_field_tid(lookup_named_type("Box"), "val")
+    if lo_kops_decline_of(plain) == lo_kops_decline_of(tv) {
+        io.println("FAIL: a missing Hash derive reads the same as a key that is not a type yet")
+    }
+    assert(lo_kops_decline_of(plain) != lo_kops_decline_of(tv))
+}
+
+test "a declining key never carries a fabricated table name" {
+    load()
+    let tv = get_struct_field_tid(lookup_named_type("Box"), "val")
+    assert_eq_str("typevar table", layout_of(tv, Position.Local).kops_table, "")
+    assert_eq_str("no-Hash table", layout_of(lookup_named_type("Plain"), Position.Local).kops_table, "")
+}
+
+test "a key that has a table does not decline" {
+    load()
+    // lookup_named_type finds only declared types; Keyed.id is the built-in Int.
+    let i = get_struct_field_tid(lookup_named_type("Keyed"), "id")
+    assert_eq_str("Int decline", lo_kops_decline_of(i), "")
+    assert_eq_str("Int table", layout_of(i, Position.Local).kops_table, "blink_kops_i64")
+    assert_eq_str("Keyed decline", lo_kops_decline_of(lookup_named_type("Keyed")), "")
+}
+
+// Removing a key moves the value out of the container's cell and into a carrier member,
+// so the same two answers meet here that meet at a checked read: the cell holds one
+// machine word and answers for a slot, while the member answers for itself. A double
+// rides behind a pointer in the cell and is held by the member, and a struct is behind a
+// pointer in both, so matching the cell's answer instead of the member's opens a box the
+// member wanted shut.
+
+// One value type per form the cell and the member can disagree about:
+//   Int   fits the word and the member holds it     cell InlineWord    member InlineWord
+//   Point does not fit the word at all              cell PointerBoxed  member PointerBoxed
+//   Float fits the word but must not be punned      cell PointerBoxed  member InlineWord
+fn src_map_remove() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let mut ints: Map[Str, Int] = Map()
+    ints.insert("a", 1)
+    let of_int = ints.remove("a")
+    let mut points: Map[Str, Point] = Map()
+    points.insert("a", Point { x: 1, y: 2 })
+    let of_point = points.remove("a")
+    let mut reals: Map[Str, Float] = Map()
+    reals.insert("a", 1.5)
+    let of_real = reals.remove("a")
+    let _keep = [of_int.unwrap(), of_point.unwrap().x, of_real.unwrap().to_int()]
+}
+"#
+}
+
+// The Some arm's payload, out of the `if` the removal hoists. The last hoisted statement
+// is that `if`; its first branch's only statement assigns the carrier, and the carrier's
+// second kid is the payload beside the tag.
+fn payload_of_map_remove(anchor: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_call(rhs_of(anchor))
+        assert(built >= 0)
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() == 0 {
+            io.println("FAIL: '{anchor}' hoisted no statements")
+            assert(false)
+        }
+        let branch = stmts.get(stmts.len() - 1).unwrap()
+        let some = ir_kid(ir_kid(ir_kid(branch, 1), 0), 1)
+        assert_verifies(anchor, branch)
+        ir_kid(some, 1)
+    }
+}
+
+
+
+test "a removed value goes into a member that holds it with the cell's box opened" {
+    probe("layout_map_remove_member", src_map_remove())
+    assert_eq_str("member form", member_of("of_int"), "InlineWord")
+    assert_shape("payload", payload_of_map_remove("of_int"), "Cast(Cast(VarRef))")
+}
+
+test "a removed value goes into a pointer member as the cell holds it" {
+    probe("layout_map_remove_member", src_map_remove())
+    assert_eq_str("member form", member_of("of_point"), "PointerBoxed")
+    assert_shape("payload", payload_of_map_remove("of_point"), "Cast(VarRef)")
+}
+
+// The payload's own spelling is what the member is declared as, so the assignment the
+// printer writes is between two of the same type and not between a value and an address.
+test "the pointer member and the removed value entering it are spelled the same" {
+    with handler Diag {} {
+        probe("layout_map_remove_member", src_map_remove())
+        let want = carrier_member_layout(tid_of_node(rhs_of("of_point")), Slot.Inner1).c_spelling
+        assert_eq_str("payload spelling", ir_c_spelling(payload_of_map_remove("of_point")), want)
+    }
+}
+
+// A double is behind a pointer in the cell and held by the member itself, which is the one
+// place the two answers differ. Reading the member's answer is what keeps this row right:
+// following the cell's would leave the box shut and assign an address to a double.
+test "a removed double is unboxed for a member that holds it" {
+    probe("layout_map_remove_member", src_map_remove())
+    assert_eq_str("member form", member_of("of_real"), "InlineWord")
+    assert_shape("payload", payload_of_map_remove("of_real"), "Unbox(Cast(VarRef))")
+}
+
+// layout_of caches one record per (type, position). A record asked for after a full
+// cache must be the record an empty cache computes: two pairs that shared a cache row
+// would hand the second asker the first one's answer, and only the order of the asks
+// would show it.
+
+fn probe_src_memo_keeps() -> Str {
+    #"type Point {
+    x: Int
+    y: Int
+}
+
+fn main() {
+    let i: Int = 1
+    let f: Float = 2.5
+    let s: Str = "s"
+    let b: Bool = true
+    let p = Point { x: i, y: 2 }
+    let o: Option[Int] = Some(i)
+    let xs: List[Int] = [i]
+    assert(b && f > 0.0 && s.len() == 1 && p.x == 1 && o.is_some() && xs.len() == 1)
+}
+"#
+}
+
+fn every_position() -> List[Position] {
+    [Position.Local, Position.Field, Position.Param, Position.Return,
+        Position.ContainerSlot, Position.VtableSlot, Position.TupleElem]
+}
+
+fn form_name_memo_keeps(f: SlotForm) -> Str {
+    match f {
+        SlotForm.Inline => "inline"
+        SlotForm.PointerBoxed => "boxed"
+        SlotForm.InlineWord => "word"
+    }
+}
+
+fn fingerprint(r: LayoutRecord) -> Str {
+    "{r.c_spelling}|{form_name_memo_keeps(r.slot_form)}|{r.carrier_tag}|{r.is_transparent}|{r.kops_table}|{r.kops_inline_key}|{r.slot_word}|{r.decline_reason}"
+}
+
+fn probe_tids() -> List[Int] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    let m = compile_probe("layout_memo_keys", probe_src_memo_keeps())
+    // The low tids are adjacent, so a key that let one tid run into the next is reached.
+    let mut tids: List[Int] = []
+    let mut t = 0
+    while t < 16 {
+        tids.push(t)
+        t = t + 1
+    }
+    for key in ["Int", "Float", "Str", "Bool", "Point", "Option[Int]", "List[Int]"] {
+        tids.push(tid_of(m, key))
+    }
+    tids
+}
+
+// Each pair is first asked of an empty cache, so its answer cannot come from another row.
+fn fresh_answers(tids: List[Int]) -> List[Str] {
+    let mut out: List[Str] = []
+    for tid in tids {
+        for pos in every_position() {
+            layout_reset()
+            out.push(fingerprint(layout_of(tid, pos)))
+        }
+    }
+    out
+}
+
+test "a full cache answers every type and position as an empty one does" {
+    let tids = probe_tids()
+    let fresh = fresh_answers(tids)
+    layout_reset()
+    let mut i = 0
+    for tid in tids {
+        for pos in every_position() {
+            assert_eq_str("tid {tid} position {i % 7}", fingerprint(layout_of(tid, pos)), fresh.get(i).unwrap())
+            i = i + 1
+        }
+    }
+}
+
+// Asked in the reverse order, a pair that shares a row with an earlier pair shows a
+// different earlier pair's answer, so both orders are checked.
+test "the answers do not depend on the order the pairs are asked in" {
+    let tids = probe_tids()
+    let fresh = fresh_answers(tids)
+    layout_reset()
+    let per = every_position().len()
+    let mut i = tids.len() * per
+    while i > 0 {
+        i = i - 1
+        let tid = tids.get(i / per).unwrap()
+        let pos = every_position().get(i % per).unwrap()
+        assert_eq_str("tid {tid} position {i % per}", fingerprint(layout_of(tid, pos)), fresh.get(i).unwrap())
+    }
+}
+
+// The probe has to reach answers that differ by position, or a cache that ignored the
+// position would pass both rows above.
+test "the probe reaches answers that differ by position" {
+    let tids = probe_tids()
+    let fresh = fresh_answers(tids)
+    let per = every_position().len()
+    let mut differs = false
+    let mut t = 0
+    while t < tids.len() {
+        let base = fresh.get(t * per).unwrap()
+        let mut p = 1
+        while p < per {
+            if fresh.get(t * per + p).unwrap() != base { differs = true }
+            p = p + 1
+        }
+        t = t + 1
+    }
+    assert(differs)
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaks the file.
+// check_types resets the type pool, so the layout memo must be reset with it.
+fn harvest_type_tids_positions_slot() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_slot_probe_src.bl"
+        fs.write(path, probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        mark_probe_errno()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 {
+                m.insert(tc_type_str(tid), tid)
+            }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+
+fn assert_form(label: Str, tid: Int, slot_pos: Position, want: SlotForm, want_c: Str) ! IO.Print {
+    let rec = layout_of(tid, slot_pos)
+    assert_eq_str("{label} decline", rec.decline_reason, "")
+    assert_eq_str("{label} form", slot_form_name(rec.slot_form), slot_form_name(want))
+    assert_eq_str("{label} spelling", rec.c_spelling, want_c)
+}
+
+// A container slot holds one machine word. Anything wider is boxed and the slot holds a
+// pointer to it, so the spelling is the pointer type a reader casts the slot to. Float is
+// word-sized but is not an integer, so it is boxed too rather than punned through the slot.
+test "ContainerSlot boxes aggregates and Float and keeps words inline" {
+    let m = harvest_type_tids_positions_slot()
+    assert_form("slot Point", expect_tid(m, "Point"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_4Point*")
+    assert_form("slot Shape", expect_tid(m, "Shape"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_4Shape*")
+    assert_form("slot Box[Int]", expect_tid(m, "Box[Int]"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_4Box_0Int*")
+    assert_form("slot Option[Int]", expect_tid(m, "Option[Int]"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_Option_int*")
+    assert_form("slot Result[Int, Str]", expect_tid(m, "Result[Int, Str]"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_Result_int_str*")
+    assert_form("slot (Int, Str)", expect_tid(m, "(Int, Str)"), Position.ContainerSlot, SlotForm.PointerBoxed, "blink_Tuple2_int_str*")
+    assert_form("slot Int", expect_tid(m, "Int"), Position.ContainerSlot, SlotForm.InlineWord, "int64_t")
+    assert_form("slot Str", expect_tid(m, "Str"), Position.ContainerSlot, SlotForm.InlineWord, "const char*")
+    assert_form("slot Float", expect_tid(m, "Float"), Position.ContainerSlot, SlotForm.PointerBoxed, "double*")
+    assert_form("slot Color", expect_tid(m, "Color"), Position.ContainerSlot, SlotForm.InlineWord, "blink_4Color")
+    assert_form("slot Errno", expect_tid(m, "Errno"), Position.ContainerSlot, SlotForm.InlineWord, "int64_t")
+    assert_form("slot List[Int]", expect_tid(m, "List[Int]"), Position.ContainerSlot, SlotForm.InlineWord, "blink_list*")
+    assert_form("slot Handler[IO]", expect_tid(m, "Handler[IO]"), Position.ContainerSlot, SlotForm.InlineWord, "blink_io_vtable*")
+    assert_form("slot Option[CFile]", expect_tid(m, "Option[CFile]"), Position.ContainerSlot, SlotForm.InlineWord, "FILE*")
+    assert_form("slot Fn", expect_tid(m, "Fn(Int) -> Int"), Position.ContainerSlot, SlotForm.InlineWord, "blink_closure*")
+}
+
+// By-value positions never box: an aggregate is Inline, a word-sized value is InlineWord.
+test "Local, Param, Field and TupleElem hold aggregates by value" {
+    let m = harvest_type_tids_positions_slot()
+    assert_form("local Point", expect_tid(m, "Point"), Position.Local, SlotForm.Inline, "blink_4Point")
+    assert_form("param Option[Point]", expect_tid(m, "Option[Point]"), Position.Param, SlotForm.Inline, "blink_Option_4Point")
+    assert_form("field (Int, Str)", expect_tid(m, "(Int, Str)"), Position.Field, SlotForm.Inline, "blink_Tuple2_int_str")
+    assert_form("tuple elem Result", expect_tid(m, "Result[Point, Color]"), Position.TupleElem, SlotForm.Inline, "blink_Result_4Point_4Color")
+    assert_form("local Shape", expect_tid(m, "Shape"), Position.Local, SlotForm.Inline, "blink_4Shape")
+    assert_form("local Int", expect_tid(m, "Int"), Position.Local, SlotForm.InlineWord, "int64_t")
+    assert_form("field Str", expect_tid(m, "Str"), Position.Field, SlotForm.InlineWord, "const char*")
+    assert_form("param List", expect_tid(m, "List[Point]"), Position.Param, SlotForm.InlineWord, "blink_list*")
+    assert_form("local Color", expect_tid(m, "Color"), Position.Local, SlotForm.InlineWord, "blink_4Color")
+    assert_form("local Errno", expect_tid(m, "Errno"), Position.Local, SlotForm.InlineWord, "int64_t")
+    assert_form("local Void", expect_tid(m, "()"), Position.Local, SlotForm.InlineWord, "int64_t")
+    assert_form("field Void", expect_tid(m, "()"), Position.Field, SlotForm.InlineWord, "int64_t")
+}
+
+// Return and the vtable slot spell Void as void. Every other position takes the placeholder.
+test "Return spells Void as void and everything else as Local" {
+    let m = harvest_type_tids_positions_slot()
+    assert_form("return Void", expect_tid(m, "()"), Position.Return, SlotForm.Inline, "void")
+    assert_form("return Point", expect_tid(m, "Point"), Position.Return, SlotForm.Inline, "blink_4Point")
+    assert_form("return Option[Int]", expect_tid(m, "Option[Int]"), Position.Return, SlotForm.Inline, "blink_Option_int")
+    assert_form("return Int", expect_tid(m, "Int"), Position.Return, SlotForm.InlineWord, "int64_t")
+}
+
+// An effect vtable slot answers an operation's declared type. An operation takes no type
+// parameters, so every handler of it already shares that one C type and nothing is erased.
+test "VtableSlot keeps an Option over a nominal in its own carrier" {
+    let m = harvest_type_tids_positions_slot()
+    assert_form("vtable Option[Point]", expect_tid(m, "Option[Point]"), Position.VtableSlot, SlotForm.Inline, "blink_Option_4Point")
+    assert_form("vtable Option[Int]", expect_tid(m, "Option[Int]"), Position.VtableSlot, SlotForm.Inline, "blink_Option_int")
+    assert_form("vtable Int", expect_tid(m, "Int"), Position.VtableSlot, SlotForm.InlineWord, "int64_t")
+    assert_form("vtable Point", expect_tid(m, "Point"), Position.VtableSlot, SlotForm.Inline, "blink_4Point")
+}
+
+// A vtable slot holds an operation's answer. An operation that answers nothing takes void
+// there: with the storage placeholder the slot has a return type that a handler function
+// answering nothing cannot be assigned to. Never takes the same rule as Void.
+test "VtableSlot spells Void as void" {
+    let m = harvest_type_tids_positions_slot()
+    assert_form("vtable Void", expect_tid(m, "()"), Position.VtableSlot, SlotForm.Inline, "void")
+}
+
+// Never is the other void-like kind, and one assertion per kind keeps a failure of either
+// readable: a failed assertion stops its own test, so a shared row would hide the second.
+test "VtableSlot spells Never as void" {
+    let _ = harvest_type_tids_positions_slot()
+    assert_form("vtable Never", TYPE_NEVER, Position.VtableSlot, SlotForm.Inline, "void")
+}
+
+// The record carries the transparent flag, the carrier tag and no decline for concrete tids.
+test "layout_of record fields agree with the single-question functions" {
+    let m = harvest_type_tids_positions_slot()
+    let errno = layout_of(expect_tid(m, "Errno"), Position.Local)
+    assert_eq_int("Errno transparent", errno.is_transparent, 1)
+    assert_eq_str("Errno tag", errno.carrier_tag, "4Errno")
+    let point = layout_of(expect_tid(m, "Point"), Position.Local)
+    assert_eq_int("Point not transparent", point.is_transparent, 0)
+    assert_eq_str("Point tag", point.carrier_tag, "4Point")
+    let point_field = field_layout_of(expect_tid(m, "Point"), expect_tid(m, "Int"))
+    assert_eq_str("Point field Int not boxed", slot_form_name(point_field.slot_form), "InlineWord")
+    assert_eq_str("Point field Int spelling", point_field.c_spelling, "int64_t")
+    let opt = layout_of(expect_tid(m, "Option[Point]"), Position.Local)
+    assert_eq_str("Option tag", opt.carrier_tag, "Option_4Point")
+    assert_eq_str("Option no decline", opt.decline_reason, "")
+}
+
+// The memo answers the same record twice; the second read must not change the answer.
+test "layout_of is stable across repeated reads" {
+    let m = harvest_type_tids_positions_slot()
+    let tid = expect_tid(m, "(Point, Option[Int])")
+    let first = layout_of(tid, Position.ContainerSlot)
+    let second = layout_of(tid, Position.ContainerSlot)
+    assert_eq_str("stable spelling", first.c_spelling, second.c_spelling)
+    assert_eq_str("stable form", slot_form_name(first.slot_form), slot_form_name(second.slot_form))
+    assert_eq_str("stable tag", first.carrier_tag, second.carrier_tag)
+}
+
+fn probe_src_queued_typedef() -> Str {
+    #"fn main() {
+    let a: Option[Str] = None
+    let b: (Int, Option[Str]) = (1, None)
+    let c: Option[Int] = Some(1)
+    assert(a.is_none() && b.0 == 1 && c.is_some())
+}
+"#
+}
+
+// The probe is deleted before any assertion so a red row never leaks the file.
+fn harvest_type_tids_queued_typedef() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_queued_typedef_tids_probe_src.bl"
+        fs.write(path, probe_src_queued_typedef()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+fn expect_tid_queued_typedef(m: Map[Str, Int], key: Str) -> Int {
+    let tid = m.get(key) ?? -1
+    assert(tid != -1)
+    tid
+}
+
+// A pass that must have drained the queue reads these to name what it left behind, so each
+// block a tuple queues for its members is named too, in the order the blocks would print.
+test "each queued block is named by its tid, members first" {
+    let m = harvest_type_tids_queued_typedef()
+    let pair = expect_tid_queued_typedef(m, "(Int, Option[Str])")
+    let _ = ensure_typedef_for(pair)
+    let queued = layout_queued_typedef_tids()
+    assert_eq(queued.len(), 2)
+    assert_eq(tc_type_str(queued.get(0).unwrap()), "Option[Str]")
+    assert_eq(queued.get(1).unwrap(), pair)
+    assert_eq(layout_take_typedefs().len(), 2)
+}
+
+test "a drained queue names no tid" {
+    let m = harvest_type_tids_queued_typedef()
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]"))
+    assert_eq(layout_queued_typedef_tids().len(), 1)
+    let _ = layout_take_typedefs()
+    assert_eq(layout_queued_typedef_tids().len(), 0)
+}
+
+test "a reset queue names no tid" {
+    let m = harvest_type_tids_queued_typedef()
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]"))
+    layout_reset()
+    assert_eq(layout_queued_typedef_tids().len(), 0)
+}
+
+// A module header starts from the marks of one walk, and a block still queued there is one
+// the header has to write, so the start names it as the walk did.
+test "a start from marks names the blocks the walk left queued" {
+    let m = harvest_type_tids_queued_typedef()
+    let tid = expect_tid_queued_typedef(m, "Option[Int]")
+    let _ = ensure_typedef_for(tid)
+    let marks = layout_typedef_marks()
+    layout_reset()
+    layout_start_from(marks)
+    assert_eq(layout_queued_typedef_tids(), [tid])
+}
+
+// A consumer that wants a discriminant has two shapes to choose between: read a member, or
+// take the value itself. Which one applies is a fact about the C shape of a tid, so layout
+// answers it. Every stage that chose by kind instead wrote `.tag` against one machine word.
+
+fn assert_holds(label: Str, tid: Int, want: Bool) ! IO.Print {
+    let got = tid_holds_tag_member(tid)
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+
+fn probe_src_says_which() -> Str {
+    #"type Point { x: Int, y: Int }
+type Color { Red, Green }
+type Shape { Circle { r: Int }, Square { w: Int, h: Int } }
+type Errno { Errno(Int) }
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn use_cf(c: Option[CFile]) -> Int { 1 }
+fn main() {
+    let i: Int = 7
+    let s: Str = "s"
+    let l: List[Int] = []
+    let o: Option[Int] = None
+    let op: Option[Point] = None
+    let r: Result[Int, Str] = Ok(1)
+    let t: (Int, Str) = (1, "a")
+    let p: Point = Point { x: 1, y: 2 }
+    let col: Color = Color.Red
+    let sh: Shape = Shape.Circle { r: 1 }
+    let e: Errno = Errno(3)
+    assert(i == 7)
+}
+"#
+}
+
+fn harvest_type_tids_says_which() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_tag_member_probe_src.bl"
+        fs.write(path, probe_src_says_which()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        mark_probe_errno()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        let n = node_count()
+        while idx < n {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+// A carrier over a value wider than a word is a struct of a tag beside its payload, so the
+// discriminant is a member read.
+test "a carrier over a boxed or by-value inner holds its discriminant in a member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Option[Int]", expect_tid_address_spelled(m, "Option[Int]"), true)
+    assert_holds("Option[Point]", expect_tid_address_spelled(m, "Option[Point]"), true)
+    assert_holds("Result[Int, Str]", expect_tid_address_spelled(m, "Result[Int, Str]"), true)
+}
+
+// An enum with a data-carrying variant is a tag beside the union the tag selects.
+test "a data enum holds its discriminant in a member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Shape", expect_tid_address_spelled(m, "Shape"), true)
+}
+
+// An enum whose every variant carries nothing is one ordinal word. The value IS the
+// discriminant, so a consumer that reads a member reads a member C never declared.
+test "a payload-less enum is its own discriminant and holds no member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Color", expect_tid_address_spelled(m, "Color"), false)
+}
+
+// A transparent newtype is spelled as the value it wraps. Nothing wraps it at runtime, so
+// there is no tag beside it either.
+test "a transparent newtype holds no discriminant member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Errno", expect_tid_address_spelled(m, "Errno"), false)
+}
+
+// An Option over an opaque handle is the payload pointer itself, with null standing for
+// None. It is a carrier by kind and one word by shape, and shape decides.
+test "an Option over an opaque handle holds no discriminant member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Option[CFile]", expect_tid_address_spelled(m, "Option[CFile]"), false)
+}
+
+// Nothing outside a carrier or an enum carries a discriminant at all, whatever its width.
+test "a struct, a tuple, a list and a scalar hold no discriminant member" {
+    let m = harvest_type_tids_says_which()
+    assert_holds("Int", expect_tid_address_spelled(m, "Int"), false)
+    assert_holds("Str", expect_tid_address_spelled(m, "Str"), false)
+    assert_holds("Point", expect_tid_address_spelled(m, "Point"), false)
+    assert_holds("(Int, Str)", expect_tid_address_spelled(m, "(Int, Str)"), false)
+    assert_holds("List[Int]", expect_tid_address_spelled(m, "List[Int]"), false)
+}
+
+// Tree and Pair reach themselves (directly and through a tuple); LL is the non-generic
+// shape; Holder embeds the same instances without being recursive itself.
+fn probe_src_selfrec_fields() -> Str {
+    #"type Tree[T] { Leaf(v: T), Node(l: Tree[T], r: Tree[T]) }
+type Pair[T] { One(v: T), Two(p: (Pair[T], Pair[T])) }
+type LL { Nil, Cons(h: Int, t: LL) }
+type Box[T] { inner: T }
+type Holder { t: Tree[Int], p: Pair[Int], l: LL }
+fn main() {
+    let i: Int = 1
+    let ll: LL = LL.Nil
+    let t: Tree[Int] = Tree.Leaf(1)
+    let p: Pair[Int] = Pair.One(2)
+    let bb: Box[Box[Int]] = Box { inner: Box { inner: 7 } }
+    let h = Holder { t: t, p: p, l: ll }
+    io.println("{i} {h.t.is_leaf()} {bb.inner.inner}")
+}
+"#
+}
+
+fn harvest_type_tids_selfrec_fields() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_selfrec_probe_src.bl"
+        fs.write(path, probe_src_selfrec_fields()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+fn assert_field(label: Str, owner_tid: Int, field_tid: Int, want_form: SlotForm, want_spelling: Str) ! IO.Print {
+    let rec = field_layout_of(owner_tid, field_tid)
+    assert_eq_str("{label} decline", rec.decline_reason, "")
+    assert_eq_str("{label} form", slot_form_name(rec.slot_form), slot_form_name(want_form))
+    assert_eq_str("{label} spelling", rec.c_spelling, want_spelling)
+}
+
+// The same instance tid is boxed in its own enum and held by value anywhere else.
+test "a self-recursive generic enum field is boxed only inside its own enum" {
+    let m = harvest_type_tids_selfrec_fields()
+    let tree_int = make_enum_instance_type("Tree", [expect_tid(m, "Int")])
+    assert_field("Tree.Node.l in Tree", tree_int, tree_int, SlotForm.PointerBoxed, "int64_t")
+    assert_field("Holder.t", expect_tid(m, "Holder"), tree_int, SlotForm.Inline, "blink_4Tree_0Int")
+    assert_eq_str("plain Field position is by value", layout_of(tree_int, Position.Field).c_spelling, "blink_4Tree_0Int")
+}
+
+// A non-generic enum follows the same rule on its bare tid.
+test "a self-recursive non-generic enum field is boxed only inside its own enum" {
+    let m = harvest_type_tids_selfrec_fields()
+    let ll = expect_tid(m, "LL")
+    assert_field("LL.Cons.t in LL", ll, ll, SlotForm.PointerBoxed, "int64_t")
+    assert_field("LL.Cons.h in LL", ll, expect_tid(m, "Int"), SlotForm.InlineWord, "int64_t")
+    assert_field("Holder.l", expect_tid(m, "Holder"), ll, SlotForm.Inline, "blink_4LL")
+}
+
+// A tuple that reaches the owner at any depth embeds it by value, so it is boxed too.
+test "a tuple field that reaches its own enum is boxed only inside that enum" {
+    let m = harvest_type_tids_selfrec_fields()
+    let pair_int = make_enum_instance_type("Pair", [expect_tid(m, "Int")])
+    let tup = make_tuple_type([pair_int, pair_int])
+    let nested = make_tuple_type([expect_tid(m, "Int"), tup])
+    assert_field("Pair.Two.p in Pair", pair_int, tup, SlotForm.PointerBoxed, "int64_t")
+    assert_field("nested tuple in Pair", pair_int, nested, SlotForm.PointerBoxed, "int64_t")
+    assert_field("same tuple in Holder", expect_tid(m, "Holder"), tup, SlotForm.Inline, "blink_Tuple2_4Pair_0Int_4Pair_0Int")
+    assert_field("Pair.One.v in Pair", pair_int, expect_tid(m, "Int"), SlotForm.InlineWord, "int64_t")
+}
+
+// Box[Box[Int]] and Box[Int] share one declaration and are two types. The outer one is
+// finite: it holds the inner one, which holds an Int and stops. So the member is held by
+// value, and asking the question of the DECLARATION cannot tell that from real recursion,
+// which is why the owner is named by its own tid.
+test "a member at another instance of the owner's own declaration is held by value" {
+    let m = harvest_type_tids_selfrec_fields()
+    let box_int = make_struct_instance_type("Box", [expect_tid(m, "Int")])
+    let box_box = make_struct_instance_type("Box", [box_int])
+    assert_field("Box[Box[Int]].inner", box_box, box_int, SlotForm.Inline, "blink_4Box_0Int")
+    assert_field("Box[Int].inner", box_int, expect_tid(m, "Int"), SlotForm.InlineWord, "int64_t")
+    assert_field("a box inside itself", box_int, box_int, SlotForm.PointerBoxed, "int64_t")
+}
+
+// The typedef emitter asks the same question to decide when a member's carriers may be
+// written: a member that embeds its owner names the owner by value inside its carrier, so
+// that carrier waits for the owner's typedef. One rule answers both.
+test "field_embeds_owner agrees with the boxed field layout" {
+    let m = harvest_type_tids_selfrec_fields()
+    let pair_int = make_enum_instance_type("Pair", [expect_tid(m, "Int")])
+    let tup = make_tuple_type([pair_int, pair_int])
+    let nested = make_tuple_type([expect_tid(m, "Int"), tup])
+    let holder = expect_tid(m, "Holder")
+    assert(field_embeds_owner(pair_int, tup))
+    assert(field_embeds_owner(pair_int, nested))
+    assert(!field_embeds_owner(holder, tup))
+    assert(!field_embeds_owner(pair_int, expect_tid(m, "Int")))
+    assert(!field_embeds_owner(-1, tup))
+}
+
+// Two codegen facts live on declarations in lib/std and nowhere else: Errno lowers to a
+// bare int64_t, and ConversionError, ProcessResult and the ChildEnd and LimitKind it holds
+// keep the blink_<Name> the runtime header declares. Neither fact is carried by the node or by the tid, so layout marks
+// them on cname once per build.
+//
+// The mark belongs to the DECLARATION, which means the declaring module decides it and
+// the spelling never does. A user type is free to be named Errno or ProcessResult and
+// must keep the ordinary lowering, and the stdlib declaration must keep its fact while
+// that user type exists. Both halves are pinned here together: a gate that only refused
+// the user type could pass by marking nothing at all.
+
+fn assert_mark(label: Str, got: Bool, want: Bool) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn stdlib_only_src() -> Str {
+    #"import std.errno.{Errno}
+import std.process.{ProcessResult, ChildEnd, LimitKind}
+import std.traits.{ConversionError}
+fn main() {
+    let e: Errno = Errno.Errno(1)
+    let _c = e
+}
+"#
+}
+
+// The same three names declared again in the main module, plus Zzcode: a newtype of
+// exactly the shape the Errno mark asks for, under a name lib/std does not use.
+fn shadowing_src() -> Str {
+    #"import std.errno.{Errno}
+import std.process.{ProcessResult}
+import std.traits.{ConversionError}
+type Errno {
+    Errno(code: Int)
+}
+type Zzcode {
+    Zzcode(v: Int)
+}
+type ProcessResult {
+    out: Str
+    code: Int
+}
+type ConversionError {
+    reason: Str
+}
+fn main() {
+    let z = Zzcode.Zzcode(2)
+    let r = ProcessResult { out: "a", code: 0 }
+    let c = ConversionError { reason: "r" }
+    let _u = r.code
+    let _v = c.reason
+    let _w = z
+}
+"#
+}
+
+test "the stdlib declarations carry the two marks" {
+    let _p = compile_probe("layout_marks_stdlib", stdlib_only_src())
+    layout_reset()
+    assert_mark("std.errno Errno transparent", cname_is_transparent_newtype(find_decl(NodeKind.TypeDef, "Errno", "std_errno")), true)
+    assert_mark("std.process ProcessResult runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ProcessResult", "std_process")), true)
+    assert_mark("std.traits ConversionError runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ConversionError", "std_traits")), true)
+    assert_mark("std.process ChildEnd runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ChildEnd", "std_process")), true)
+    assert_mark("std.process LimitKind runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "LimitKind", "std_process")), true)
+}
+
+test "a user type spelled like a marked stdlib type carries no mark" {
+    let _p = compile_probe("layout_marks_user", shadowing_src())
+    layout_reset()
+    assert_mark("user Errno transparent", cname_is_transparent_newtype(find_decl(NodeKind.TypeDef, "Errno", "")), false)
+    assert_mark("user ProcessResult runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ProcessResult", "")), false)
+    assert_mark("user ConversionError runtime-owned", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ConversionError", "")), false)
+}
+
+test "the shape the Errno mark asks for earns nothing under another name" {
+    let _p = compile_probe("layout_marks_shape", shadowing_src())
+    layout_reset()
+    assert_mark("user Zzcode transparent", cname_is_transparent_newtype(find_decl(NodeKind.TypeDef, "Zzcode", "")), false)
+}
+
+// The bare-name index keeps only its last writer, so a user namesake can take the entry
+// the stdlib declaration wrote. Reading the index by bare name therefore marks the user
+// type and leaves the stdlib one bare, which mis-lowers BOTH. The mark must reach the
+// declaration the declaring module names.
+test "a user namesake does not take the mark away from the stdlib declaration" {
+    let _p = compile_probe("layout_marks_shadowed", shadowing_src())
+    layout_reset()
+    assert_mark("std.errno Errno transparent under a namesake", cname_is_transparent_newtype(find_decl(NodeKind.TypeDef, "Errno", "std_errno")), true)
+    assert_mark("std.process ProcessResult runtime-owned under a namesake", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ProcessResult", "std_process")), true)
+    assert_mark("std.traits ConversionError runtime-owned under a namesake", cname_is_runtime_owned(find_decl(NodeKind.TypeDef, "ConversionError", "std_traits")), true)
+}
+
+// A keyed container's constructor chooses its key operations from the key type, so the
+// constructor node's own tid has to carry the key the program builds. A struct literal's
+// declared FIELD type is the only thing that says what an empty container field holds:
+//
+//     type Holder { m: Map[Str, Int] }
+//     let h = Holder { m: Map() }
+//
+// The rows read the key slot the way the constructor reads it -- through the field value's
+// own tid, then one slot down, then the key operations table on that slot's layout. A key
+// that answers no table is a key the constructor cannot build, whatever the source says.
+//
+// Every row names a concrete instance, so the key slot a row reads is the key the program
+// builds.
+
+// The value node of one named field of a struct literal, or -1. The rows name their field,
+// so a literal that gained a field still answers about the one the row means.
+fn field_value_of(lit: Int, field: Str) -> Int {
+    let flds = node_fields(lit)
+    if flds == -1 { return -1 }
+    let n = sublist_length(flds)
+    let mut i = 0
+    while i < n {
+        let f = sublist_get(flds, i)
+        if node_name(f) == field { return node_value(f) }
+        i = i + 1
+    }
+    -1
+}
+
+
+test "a concrete Map field of a monomorphic struct carries its key" {
+    with handler Diag {} {
+        let program = probe("layout_slfield_mono", #"type SLHolder { m: Map[Str, Int] }
+fn main() {
+    let probe_h = SLHolder { m: Map() }
+    let _n = probe_h.m.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("SLHolder.m key", key_table(field_value_of(rhs_of("probe_h"), "m"), Slot.Inner1),
+            "blink_kops_str")
+    }
+}
+
+test "a Map field declared over two type parameters carries the instance key" {
+    with handler Diag {} {
+        let program = probe("layout_slfield_kv", #"type SLKV[K, V] { m: Map[K, V] }
+fn main() {
+    let probe_kv: SLKV[Int, Str] = SLKV { m: Map() }
+    let _n = probe_kv.m.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("SLKV[Int, Str].m key", key_table(field_value_of(rhs_of("probe_kv"), "m"), Slot.Inner1),
+            "blink_kops_i64")
+    }
+}
+
+test "a field whose declared type is the type parameter itself carries its element" {
+    with handler Diag {} {
+        let program = probe("layout_slfield_box", #"type SLBox[T] { v: T }
+fn main() {
+    let probe_box: SLBox[Set[Int]] = SLBox { v: Set() }
+    let _n = probe_box.v.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("SLBox[Set[Int]].v element", key_table(field_value_of(rhs_of("probe_box"), "v"), Slot.Inner1),
+            "blink_kops_i64")
+    }
+}
+
+test "a nested struct literal reads its own field type through the outer field" {
+    with handler Diag {} {
+        let program = probe("layout_slfield_nested", #"type SLInner[T] { s: Set[T] }
+type SLOuter { g: SLInner[Int] }
+fn main() {
+    let probe_outer = SLOuter { g: SLInner { s: Set() } }
+    let _n = probe_outer.g.s.len()
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        let inner = field_value_of(rhs_of("probe_outer"), "g")
+        assert_eq_str("SLOuter.g.s element", key_table(field_value_of(inner, "s"), Slot.Inner1),
+            "blink_kops_i64")
+    }
+}
+
+// The control: the same constructor written as the whole initializer of an annotated let
+// already carries its key, so a row above failing while this one passes says the defect is
+// the struct-literal field position and nothing else.
+test "the same constructor in an annotated let still carries its key" {
+    with handler Diag {} {
+        let program = probe("layout_slfield_control", #"fn main() {
+    let mut probe_direct: Map[Str, Int] = Map()
+    probe_direct.insert("a", 1)
+}
+"#)
+        run_mono(program)
+        layout_reset()
+        set_current_inst(-1)
+        assert_eq_str("annotated let key", key_table(rhs_of("probe_direct"), Slot.Inner1), "blink_kops_str")
+    }
+}
+
+// A tuple has no declaration to carry @derive(Hash), so the key-table decision for a
+// tuple is made from its elements. Section 3.8 derives a tuple's Hash and its Eq from
+// them, which means a tuple keys a Map only when every element can be hashed: a List, a
+// Float and a struct that derives no Hash all leave the pair with no hash to derive.
+//
+// Layout is where that refusal belongs, because layout is what promises the table name.
+// A promise made for every spellable tuple has to be checked again by every reader, and
+// a reader that trusts it emits a reference to a table no stage can write.
+
+// The decline reason for the tuple a `let` binds, read the way a keyed container reads
+// it: through the node's own recorded tid.
+fn decline_of_binder(name: Str) -> Str ! IO.Print {
+    with handler Diag {} {
+        lo_kops_decline_of(tid_of_node(rhs_of(name)))
+    }
+}
+
+fn table_of_binder(name: Str) -> Str ! IO.Print {
+    with handler Diag {} {
+        layout_of(tid_of_node(rhs_of(name)), Position.Param).kops_table
+    }
+}
+
+fn tuple_src() -> Str {
+    #"@derive(Hash, Eq)
+type TkKeyed { id: Int }
+
+type TkPlain { x: Int }
+
+fn main() {
+    let scalars = (1, "two")
+    let holds_list = (1, [2])
+    let holds_float = (1, 2.5)
+    let holds_plain = (1, TkPlain { x: 2 })
+    let holds_keyed = (1, TkKeyed { id: 2 })
+    let nested_bad = (1, (2, [3]))
+    let nested_ok = (1, (2, "three"))
+    assert(scalars.0 + holds_list.0 + holds_float.0 == 3)
+    assert(holds_plain.0 + holds_keyed.0 + nested_bad.0 + nested_ok.0 == 4)
+}
+"#
+}
+
+test "a tuple holding a List declines a key table and says which element refused" {
+    let _p = probe("layout_tuple_kops_list", tuple_src())
+    assert_eq_str("List element", decline_of_binder("holds_list"),
+        "tuple element 1: no key operations for kind List")
+    assert_eq_str("List element table", table_of_binder("holds_list"), "")
+}
+
+test "a tuple holding a Float declines a key table" {
+    let _p = probe("layout_tuple_kops_float", tuple_src())
+    assert_eq_str("Float element", decline_of_binder("holds_float"),
+        "tuple element 1: no key operations for kind Float")
+    assert_eq_str("Float element table", table_of_binder("holds_float"), "")
+}
+
+test "a tuple holding a struct that derives no Hash declines with that struct's reason" {
+    let _p = probe("layout_tuple_kops_plain", tuple_src())
+    assert_eq_str("no-Hash element", decline_of_binder("holds_plain"),
+        "tuple element 1: no Hash derive or impl on TkPlain")
+    assert_eq_str("no-Hash element table", table_of_binder("holds_plain"), "")
+}
+
+test "an unhashable element inside a nested tuple declines the outer tuple too" {
+    let _p = probe("layout_tuple_kops_nested", tuple_src())
+    assert_eq_str("nested element", decline_of_binder("nested_bad"),
+        "tuple element 1: tuple element 1: no key operations for kind List")
+    assert_eq_str("nested element table", table_of_binder("nested_bad"), "")
+}
+
+test "a tuple whose elements can all be hashed keeps its key table" {
+    let _p = probe("layout_tuple_kops_ok", tuple_src())
+    assert_eq_str("scalars decline", decline_of_binder("scalars"), "")
+    assert(table_of_binder("scalars") != "")
+    assert_eq_str("keyed struct element decline", decline_of_binder("holds_keyed"), "")
+    assert(table_of_binder("holds_keyed") != "")
+    assert_eq_str("nested ok decline", decline_of_binder("nested_ok"), "")
+    assert(table_of_binder("nested_ok") != "")
+}
+
+fn probe_src_typedef_marks() -> Str {
+    #"type Point { x: Int, y: Int }
+fn main() {
+    let a: Option[Int] = Some(1)
+    let b: Option[Str] = None
+    let c: Option[Point] = None
+    assert(a.is_some() && b.is_none() && c.is_none())
+}
+"#
+}
+
+// The probe is deleted before any assertion so a red row never leaks the file.
+fn harvest_type_tids_typedef_marks() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/layout_typedef_marks_probe_src.bl"
+        fs.write(path, probe_src_typedef_marks()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        layout_reset()
+        let _ = fs.delete(path)
+        let mut m: Map[Str, Int] = Map()
+        let mut idx = 0
+        while idx < node_count() {
+            let tid = tc_lookup_node_tid(idx)
+            if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+            idx = idx + 1
+        }
+        m
+    }
+}
+
+
+// A module header starts from the marks of one typedef walk instead of walking again, so a
+// typedef the walk wrote must stay written after the reset each header starts with.
+test "a typedef written before the marks is not written again after a start from them" {
+    let m = harvest_type_tids_typedef_marks()
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]"))
+    assert_eq(layout_take_typedefs().len(), 1)
+    let marks = layout_typedef_marks()
+    layout_reset()
+    layout_start_from(marks)
+    assert_eq(ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]")), "blink_Option_int")
+    assert_eq(layout_take_typedefs().len(), 0)
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Str]"))
+    assert_eq(layout_take_typedefs().len(), 1)
+}
+
+// Text the walk queued and nobody drained is part of what it left; a start from the marks
+// queues the same text.
+test "typedef text not yet taken is carried to the start" {
+    let m = harvest_type_tids_typedef_marks()
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Point]"))
+    let marks = layout_typedef_marks()
+    let queued = layout_take_typedefs()
+    assert(queued.len() > 0)
+    layout_reset()
+    layout_start_from(marks)
+    assert_eq(layout_take_typedefs().join("\n"), queued.join("\n"))
+}
+
+// Marks taken after a start hold the typedefs of the start and those written since.
+test "marks taken after a start hold the base and the typedefs written since" {
+    let m = harvest_type_tids_typedef_marks()
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]"))
+    let _ = layout_take_typedefs()
+    let first = layout_typedef_marks()
+    layout_reset()
+    layout_start_from(first)
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Str]"))
+    let _ = layout_take_typedefs()
+    let second = layout_typedef_marks()
+    layout_reset()
+    layout_start_from(second)
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Int]"))
+    let _ = ensure_typedef_for(expect_tid_queued_typedef(m, "Option[Str]"))
+    assert_eq(layout_take_typedefs().len(), 0)
+}
+
+// The unit type is what `()` and an omitted return type both name. The spec calls it
+// ordinary, inhabited and encodable: it has a value and a representation, so it can be
+// returned, stored in a field, and used as a generic argument.
+//
+// Those are two different storage questions about one tid. As a return type the unit
+// carries nothing a caller reads, so the C function answers void. Inside a carrier the
+// unit is a stored member like any other, and it takes the one word the unit constant
+// already emits. A member that declined here would leave `Result[(), Str]` with an Ok
+// side that has no shape to write into.
+
+fn src_unit_type() -> Str {
+    #"fn step() -> Result[(), Str] {
+    Ok(())
+}
+fn done() -> () { }
+fn main() {
+    let r = step()
+    let d = done()
+}
+"#
+}
+
+fn probe_unit_types() -> Map[Str, Int] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    let m = compile_probe("layout_unit", src_unit_type())
+    layout_reset()
+    m
+}
+
+test "the unit type answers C void as a return type" {
+    let _m = probe_unit_types()
+    assert_eq_str("unit return", layout_of(TYPE_VOID, Position.Return).c_spelling, "void")
+}
+
+test "the unit type is stored as one word inside a carrier" {
+    let m = probe_unit_types()
+    let rec = carrier_member_layout(tid_of(m, "Result[(), Str]"), Slot.Inner1)
+    assert_eq_str("ok-side decline", rec.decline_reason, "")
+    assert_eq_str("ok-side spelling", rec.c_spelling, "int64_t")
+    assert(rec.slot_form == SlotForm.InlineWord)
+}
+
+test "the carrier's error side is unchanged beside a unit payload" {
+    let m = probe_unit_types()
+    let rec = carrier_member_layout(tid_of(m, "Result[(), Str]"), Slot.Inner2)
+    assert_eq_str("err-side decline", rec.decline_reason, "")
+    assert_eq_str("err-side spelling", rec.c_spelling, "const char*")
+}
+
+// Two storage questions that are not layout_of: the width a value takes when it crosses
+// C varargs, and the shape of one member inside a carrier.
+
+// The transparent-newtype mark is scoped to lib/std, so a probe that declares its own
+// newtype sets the mark by hand to reach the lowering under test.
+fn mark_probe_errno_varargs_carrier() ! IO.Print {
+    cname_mark_transparent_newtype(find_decl(NodeKind.TypeDef, "Errno", ""))
+}
+
+fn src_varargs_carrier() -> Str {
+    #"type Errno { Errno(Int) }
+type Point { x: Int, y: Int }
+type Big { a: Int, b: Int, c: Int, d: Int, e: Int, f: Str }
+fn main() {
+    let i: Int = 1
+    let f: Float = 1.5
+    let s: Str = "s"
+    let b: Bool = true
+    let c: Char = 'c'
+    let n1: I8 = 1
+    let n2: I32 = 1
+    let u1: U8 = 1
+    let u2: U64 = 1
+    let e: Errno = Errno(1)
+    let l: List[Int] = []
+    let oi: Option[Int] = None
+    let op: Option[Point] = None
+    let ob: Option[Big] = None
+    let rs: Result[Int, Str] = Ok(1)
+    let _k = [i, n2]
+    let _k2 = [f]
+    let _k3 = [s]
+    let _k4 = [b]
+    let _k5 = [c]
+    let _k6 = [n1]
+    let _k7 = [u1]
+    let _k8 = [u2]
+    let _k9 = [e]
+    let _ka = [l]
+    let _kb = [oi]
+    let _kc = [op]
+    let _kd = [ob]
+    let _ke = [rs]
+}
+"#
+}
+
+fn probe_varargs() -> Map[Str, Int] ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Process.Spawn {
+    let m = compile_probe("layout_varargs", src_varargs_carrier())
+    layout_reset()
+    mark_probe_errno_varargs_carrier()
+    m
+}
+
+fn assert_spec(m: Map[Str, Int], key: Str, spec: Str, width: Str) ! IO.Print {
+    let tid = tid_of(m, key)
+    assert_eq_str("{key} conversion", format_spec_of(tid), spec)
+    assert_eq_str("{key} varargs width", varargs_spelling(tid), width)
+}
+
+test "a signed integer is promoted to the widest signed type and printed with lld" {
+    let m = probe_varargs()
+    assert_spec(m, "Int", "%lld", "long long")
+    assert_spec(m, "I8", "%lld", "long long")
+    assert_spec(m, "I32", "%lld", "long long")
+}
+
+test "an unsigned integer keeps its sign across the boundary" {
+    let m = probe_varargs()
+    assert_spec(m, "U8", "%llu", "unsigned long long")
+    assert_spec(m, "U64", "%llu", "unsigned long long")
+}
+
+test "a transparent newtype crosses as the integer it wraps" {
+    let m = probe_varargs()
+    assert_spec(m, "Errno", "%lld", "long long")
+}
+
+fn display_src() -> Str {
+    #"type Errno { Errno(Int) }
+impl Display for Errno {
+    fn fmt(self, sb: StringBuilder) { sb.write("errno") }
+}
+fn main() {
+    let e: Errno = Errno(1)
+    let _k = [e]
+}
+"#
+}
+
+// The integer is the newtype's storage, not its face: once the program says how the type
+// shows itself, no printf conversion may print the raw word instead.
+test "a transparent newtype with its own Display answers no conversion" {
+    let m = compile_probe("layout_varargs_display", display_src())
+    layout_reset()
+    mark_probe_errno_varargs_carrier()
+    assert_eq_str("Errno conversion", format_spec_of(tid_of(m, "Errno")), "")
+    assert_eq_str("Errno varargs width", varargs_spelling(tid_of(m, "Errno")), "long long")
+}
+
+test "a value C already promotes for us names a conversion but no width" {
+    let m = probe_varargs()
+    assert_spec(m, "Float", "%s", "")
+    assert_spec(m, "Str", "%s", "")
+    assert_spec(m, "Bool", "%s", "")
+    assert_spec(m, "Char", "%s", "")
+}
+
+test "a value with no printf conversion names neither" {
+    let m = probe_varargs()
+    assert_spec(m, "List[Int]", "", "")
+    assert_spec(m, "Option[Int]", "", "")
+}
+
+test "a carrier member is spelled from the inner type, by value when it fits a word" {
+    let m = probe_varargs()
+    let rec = carrier_member_layout(tid_of(m, "Option[Int]"), Slot.Inner1)
+    assert_eq_str("payload decline", rec.decline_reason, "")
+    assert_eq_str("payload spelling", rec.c_spelling, "int64_t")
+    assert(rec.slot_form == SlotForm.InlineWord)
+}
+
+test "each side of a Result answers its own slot" {
+    let m = probe_varargs()
+    let tid = tid_of(m, "Result[Int, Str]")
+    assert_eq_str("ok side", carrier_member_layout(tid, Slot.Inner1).c_spelling, "int64_t")
+    assert_eq_str("err side", carrier_member_layout(tid, Slot.Inner2).c_spelling, "const char*")
+}
+
+test "a slot the carrier does not have is declined and not guessed" {
+    let m = probe_varargs()
+    let rec = carrier_member_layout(tid_of(m, "Option[Int]"), Slot.Inner2)
+    assert(rec.decline_reason != "")
+    assert_eq_str("declined spelling is empty", rec.c_spelling, "")
+}
