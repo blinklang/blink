@@ -2276,22 +2276,73 @@ fn program_writes_io_derived_handler() -> Bool {
     false
 }
 
+// What the program's nodes say about each builtin op root, for inject_prelude.
+//
 // std.process holds the default body and the signature of each process.* operation, so a
 // program that performs one or writes a Process handler loads it, import or not. Loading it
 // does not import it: ProcessError and the free functions stay out of scope without one.
-// std.fs_ops is the same for FS and fs.*, and std.rand_ops for Rand and rand.*.
-fn program_names_op_handle(root: Str, handle: Str) -> Bool {
-    let mut i = 0
+// std.fs_ops is the same for FS and fs.*, and std.rand_ops for Rand and rand.*. A root is in
+// `names_handle` when the program does either.
+//
+// A call of a std helper through the handle of a root, as in `rand.shuffle(xs)`, is E0505,
+// and its fix checks the call with the helper's signature (sections/04_effects.md §4.4.7), so
+// the program loads the helper's module, which binds no name in any file. `helper_module`
+// holds, for each root, the module of the first such call.
+//
+// Each module inject_prelude loads adds nodes, and each root's answer must cover every node
+// that exists when inject_prelude asks for it. So one scan serves every root, and each ask
+// first scans only the nodes added since the last one.
+//
+// `roots_by_handle` maps each handle name to the roots it is the handle of, in root order, so
+// a call reads one entry and not the whole table.
+type OpRootUses {
+    upto: Int
+    roots_by_handle: Map[Str, List[Str]]
+    helper_module: Map[Str, Str]
+    names_handle: Set[Str]
+}
+
+fn new_op_root_uses(roots: List[Str]) -> OpRootUses {
+    let mut by_handle: Map[Str, List[Str]] = Map()
+    for root in roots {
+        let handle = builtin_effect_handle(root)
+        let mut held = by_handle.get(handle) ?? []
+        held.push(root)
+        by_handle.insert(handle, held)
+    }
+    OpRootUses { upto: 0, roots_by_handle: by_handle, helper_module: Map(), names_handle: Set() }
+}
+
+// Records the nodes added since `uses.upto` and returns the new count; a callee cannot assign
+// a field of its parameter, so the caller stores it.
+fn scan_op_root_uses(uses: OpRootUses) -> Int {
+    let mut i = uses.upto
     while i < node_count() {
         let k = node_kind(i)
-        if k == NodeKind.HandlerExpr && tc_handler_effect_root(node_name(i)) == root { return true }
-        if k == NodeKind.MethodCall {
-            let obj = node_obj(i)
-            if obj >= 0 && node_kind(obj) == NodeKind.Ident && node_name(obj) == handle && is_intrinsic_method(handle, node_method(i)) != 0 { return true }
+        if k == NodeKind.HandlerExpr {
+            uses.names_handle.insert(tc_handler_effect_root(node_name(i)))
+        } else if k == NodeKind.MethodCall {
+            note_op_root_handle_call(uses, i)
         }
         i = i + 1
     }
-    false
+    i
+}
+
+// A method call on a bare name that is the handle of a root: a std helper call records the
+// helper's module, and an intrinsic method names the handle.
+fn note_op_root_handle_call(uses: OpRootUses, call: Int) {
+    let obj = node_obj(call)
+    if obj < 0 || node_kind(obj) != NodeKind.Ident { return }
+    let name = node_name(obj)
+    let method = node_method(call)
+    for root in uses.roots_by_handle.get(name) ?? [] {
+        if !uses.helper_module.contains_key(root) {
+            let module = builtin_op_helper_module(root, method)
+            if module != "" { uses.helper_module.insert(root, module) }
+        }
+        if is_intrinsic_method(name, method) != 0 { uses.names_handle.insert(root) }
+    }
 }
 
 // A derived from_json reads its text with std.json's parser, and Deserialize is a prelude
@@ -2318,23 +2369,6 @@ fn program_may_derive_deserialize() -> Bool {
         i = i + 1
     }
     false
-}
-
-// The std module of a helper that the program calls through the handle of `root`, as in
-// `rand.shuffle(xs)`, or "". That call is E0505, and its fix checks the call with the helper's
-// signature (sections/04_effects.md §4.4.7), so the program loads the module, which binds no
-// name in any file.
-fn program_calls_op_helper(root: Str, handle: Str) -> Str {
-    let mut i = 0
-    while i < node_count() {
-        if node_kind(i) == NodeKind.MethodCall {
-            let obj = node_obj(i)
-            let module = builtin_op_helper_module(root, node_method(i))
-            if module != "" && obj >= 0 && node_kind(obj) == NodeKind.Ident && node_name(obj) == handle { return module }
-        }
-        i = i + 1
-    }
-    ""
 }
 
 // Accepts either the dotted form ("std.traits") or the mangled module key
@@ -2396,10 +2430,12 @@ pub fn inject_prelude(src_root: Str, all_programs: List[Int]) ! State, Lex.Token
             load_module(json_module, file_path, src_root, all_programs, -1, "prelude")
         }
     }
+    let roots = builtin_op_roots()
+    let mut uses = new_op_root_uses(roots)
     // Before the operation modules: the helper module performs operations of its root.
-    for root in builtin_op_roots() {
-        let handle = builtin_effect_handle(root)
-        let helper_module = program_calls_op_helper(root, handle)
+    for root in roots {
+        uses.upto = scan_op_root_uses(uses)
+        let helper_module = uses.helper_module.get(root) ?? ""
         if helper_module != "" {
             let file_path = resolve_module_path(helper_module, src_root)
             if file_path != "" && is_file_loaded(file_path) == 0 {
@@ -2407,9 +2443,9 @@ pub fn inject_prelude(src_root: Str, all_programs: List[Int]) ! State, Lex.Token
             }
         }
     }
-    for root in builtin_op_roots() {
-        let handle = builtin_effect_handle(root)
-        if program_names_op_handle(root, handle) {
+    for root in roots {
+        uses.upto = scan_op_root_uses(uses)
+        if uses.names_handle.contains(root) {
             let op_module = builtin_op_module(root)
             let file_path = resolve_module_path(op_module, src_root)
             if file_path != "" && is_file_loaded(file_path) == 0 {
