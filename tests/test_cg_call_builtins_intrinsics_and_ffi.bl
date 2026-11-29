@@ -1,0 +1,2933 @@
+// How codegen lowers calls to builtin functions and methods, intrinsics, Ptr operations and FFI
+// bindings. The sections share one file so that the corpus builds and links the compiler front
+// end once for all of them.
+
+import lower_test_helpers.{
+    probe, probe_but, rhs_of, let_node_of, assert_kind, assert_eq_str, assert_shape,
+    assert_verifies, assert_ice_saying, fn_decl_of, ice_count, assert_ice,
+}
+import parser.{
+    node_count, node_kind, node_left, node_name, node_method, node_obj, node_target, node_value,
+}
+import ast.{NodeKind}
+import ir.{IrKind, ir_c_name, ir_kops_table, ir_kid, ir_kid_count, ir_kind, ir_c_spelling, ir_tid}
+import cg_expr.{lower_expr, cg_expr_pending_count, cg_expr_take_pending}
+import diagnostics.{diag_entries, Diag}
+import mono.{run_mono}
+import cg_stmt.{cg_stmt_reset, lower_fn}
+import cname.{c_str_const}
+import layout.{
+    tid_of_node, binder_scope_push, bind_binder, erased_pointer_spelling, current_binder_scope,
+}
+import cg_call.{lower_call, cg_call_channel_take}
+import cg_print.{print_expr}
+import typecheck.{TYPE_INT}
+import std.io
+import compile_test_helpers
+
+// Bare calls to a name the compiler recognises without any Blink declaration behind it.
+//
+// `is_builtin_fn` is the front end's own list of these names. Typecheck and lowering both
+// look for a declared function of the same name first, and a declared function wins, so only
+// a bare call that no declaration answers reaches that list. A removed free function such as
+// `exit` is not on that list, so a bare call to it that no declaration answers is an
+// undefined function. Three shapes reach that list through the ordinary bare-call path
+// (`Ident(args)`): a plain runtime call such as `time_ms`, a builtin type's own constructor
+// spelled bare (`Bytes()`, `Set()`) rather than through its qualified `Type.new()` form, and a
+// name this stage does not lower yet (`assert`), which must keep refusing exactly as it did
+// before.
+
+// A call written as a statement binds no name, so it is found by walking forward from a
+// binding the probe does name: a statement parses after the binding above it, so its node
+// id is higher. The callee is read off the Call node's own left child, not a method name,
+// because a bare call has no qualifier for a method name to sit after.
+fn free_call_after(anchor: Str, name: Str) -> Int ! IO.Print {
+    let mut i = let_node_of(anchor)
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call {
+            let callee = node_left(i)
+            if callee >= 0 && node_kind(callee) == NodeKind.Ident && node_name(callee) == name {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call of '{name}' after '{anchor}'")
+    assert(false)
+    -1
+}
+
+// A plain runtime name, written with the arity its runtime call takes.
+fn src_plain() -> Str {
+    #"fn main() {
+    let now = time_ms()
+    let _keep = [now]
+}
+"#
+}
+
+// Bare `exit` is a removed free function, so the name is free for a program to declare, and
+// a program ends the process through `env.exit` instead.
+fn src_own_exit() -> Str {
+    #"fn exit(c: Int) -> Int {
+    c + 1
+}
+
+fn main() {
+    let code = 0
+    let _r = exit(code)
+    env.exit(code)
+}
+"#
+}
+
+fn method_call_after(anchor: Str, method: Str) -> Int ! IO.Print {
+    let mut i = let_node_of(anchor)
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call of '{method}' after '{anchor}'")
+    assert(false)
+    -1
+}
+
+// `getpid`: a plain runtime name like the ones above, whose runtime call is in
+// bootstrap/runtime_core.h and whose return type typecheck already knows.
+fn src_process() -> Str {
+    #"fn main() {
+    let pid = getpid()
+    let _keep = [pid]
+}
+"#
+}
+
+// A builtin type's own constructor spelled bare, and a channel built the one way the spec
+// allows, `channel.new[T](buffer: n)`. StringBuilder and Channel have no bare form, so each
+// is built through its own constructor.
+fn src_ctors() -> Str {
+    #"fn main() {
+    let cap = 16
+    let text = "hi"
+    let builder = StringBuilder.new()
+    let empty = Bytes()
+    let ch: Channel[Int] = channel.new[Int](buffer: 4)
+    let _keep = [cap.to_str(), text]
+    let _also = ch
+    let _also2 = builder
+    let _also3 = empty
+}
+"#
+}
+
+// A closure value called where a plain name would go, and one bound name shadowing what
+// would otherwise be a builtin's own name. Neither is a free name (cc_is_free_name reads
+// the binder scope before is_builtin_fn is ever asked), so both must keep going through
+// the closure-call path unchanged.
+fn src_closure_arg() -> Str {
+    #"fn main() {
+    let add_one = fn(x: Int) -> Int { x + 1 }
+    let via_binding = add_one(4)
+    let via_iife = (fn(y: Int) -> Int { y * 2 })(3)
+    let _keep = [via_binding, via_iife]
+}
+"#
+}
+
+// `Set()` names a keyed container: typecheck resolves it to the same tid a qualified
+// `Set.new()` would, so codegen builds it the same way, reading the runtime constructor
+// and the element's operations table off that tid rather than off which spelling was
+// written. It no longer falls through to the generic "closure values and compiler-provided
+// calls" refusal every other unbuilt free name still shares.
+fn src_set_ctor() -> Str {
+    #"fn main() {
+    let mut seen = Set()
+    seen.insert(7)
+    let _keep = seen.len()
+}
+"#
+}
+
+// The four assertion builtins are statement-shaped compiler sugar with no value-returning
+// lowering here: each names its own gap now, rather than sharing the generic "closure
+// values and compiler-provided calls" refusal every other unbuilt name still falls into.
+fn src_assert_family() -> Str {
+    #"fn main() {
+    let start = 0
+    assert(1 == 1)
+    assert_eq(1 + 1, 2)
+    assert_ne(1, 2)
+    debug_assert(1 == 1)
+    let _keep = start
+}
+"#
+}
+
+// A wrong-arity call to a plain runtime name. Typecheck does not check the arity of these,
+// so this program still type-checks and the backstop this slice adds is what refuses it.
+fn src_free_arity_wrong() -> Str {
+    #"fn main() {
+    let now = time_ms(1)
+    let _keep = now
+}
+"#
+}
+
+// A `channel.new` with no buffer. Typecheck refuses it as a missing keyword argument, so the
+// probe names that refusal and lowering still has to decline rather than emit a call with no
+// capacity: the ctor-arity backstop the other builtin constructors share.
+fn src_channel_arity_wrong() -> Str {
+    #"fn main() {
+    let ch: Channel[Int] = channel.new[Int]()
+    let _keep = ch
+}
+"#
+}
+
+test "time_ms reaches the runtime clock with no argument" {
+    with handler Diag {} {
+        probe("cg_call_bf_time_ms", src_plain())
+        let built = lower_expr(rhs_of("now"))
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_time_ms")
+        assert_verifies("time_ms", built)
+    }
+}
+
+test "a bare exit calls the program's own fn, not the runtime" {
+    with handler Diag {} {
+        probe("cg_call_bf_own_exit", src_own_exit())
+        let built = lower_expr(rhs_of("_r"))
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_2exit")
+        assert_verifies("own exit", built)
+    }
+}
+
+test "env.exit passes its code to the Env exit slot" {
+    with handler Diag {} {
+        probe("cg_call_bf_env_exit", src_own_exit())
+        let built = lower_expr(method_call_after("_r", "exit"))
+        assert_shape("shape", built, "EffectPerform(FieldGet(EvidenceVector), VarRef)")
+        assert_eq_str("slot", ir_c_name(built), "exit")
+        assert_verifies("env.exit", built)
+    }
+}
+
+test "getpid reaches the runtime call with no argument" {
+    with handler Diag {} {
+        probe("cg_call_bf_getpid", src_process())
+        let built = lower_expr(rhs_of("pid"))
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_getpid")
+        assert_verifies("getpid", built)
+    }
+}
+
+test "StringBuilder.new() reaches the runtime builder constructor" {
+    with handler Diag {} {
+        probe("cg_call_bf_sb_bare", src_ctors())
+        let built = lower_expr(rhs_of("builder"))
+        assert_kind("kind", built, IrKind.CallRuntime)
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_sb_new")
+        assert_verifies("StringBuilder bare", built)
+    }
+}
+
+test "a bare Bytes() reaches the same runtime constructor as Bytes.new()" {
+    with handler Diag {} {
+        probe("cg_call_bf_bytes_bare", src_ctors())
+        let built = lower_expr(rhs_of("empty"))
+        assert_shape("shape", built, "CallRuntime")
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_new")
+        assert_verifies("Bytes bare", built)
+    }
+}
+
+test "channel.new[T](buffer: n) reaches the runtime channel constructor with its capacity and element size" {
+    with handler Diag {} {
+        probe("cg_call_bf_channel_new", src_ctors())
+        let built = lower_expr(rhs_of("ch"))
+        assert_shape("shape", built, "CallRuntime(Const, Const)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_channel_new_sized")
+        assert_verifies("channel.new", built)
+    }
+}
+
+test "a closure value bound to a name is still called through the closure-call path" {
+    with handler Diag {} {
+        probe("cg_call_bf_closure_binding", src_closure_arg())
+        let built = lower_expr(rhs_of("via_binding"))
+        assert_kind("kind", built, IrKind.CallClosure)
+        assert_verifies("closure via binding", built)
+    }
+}
+
+test "an immediately-invoked closure literal is still called through the closure-call path" {
+    with handler Diag {} {
+        probe("cg_call_bf_closure_iife", src_closure_arg())
+        let built = lower_expr(rhs_of("via_iife"))
+        assert_kind("kind", built, IrKind.CallClosure)
+        assert_verifies("closure via iife", built)
+    }
+}
+
+test "a bare Set() builds the runtime constructor with the element's operations table" {
+    with handler Diag {} {
+        probe("cg_call_bf_set_bare", src_set_ctor())
+        let built = lower_expr(rhs_of("seen"))
+        assert_kind("kind", built, IrKind.ContainerNew)
+        assert_eq_str("ctor", ir_c_name(built), "blink_set_new")
+        if ir_kops_table(built) == "" {
+            io.println("FAIL: Set(): built with an empty kops_table")
+        }
+        assert(ir_kops_table(built) != "")
+        assert_verifies("Set() bare", built)
+        let mut refusals = 0
+        for d in diag_entries {
+            let is_stage_gap = d.severity == "ice" && d.name == "CodegenStageNotBuilt"
+            let mentions_this_call = d.message.contains("free call") || d.message.contains("Set()")
+            if is_stage_gap && mentions_this_call { refusals = refusals + 1 }
+        }
+        assert_eq(refusals, 0)
+    }
+}
+
+// Each assertion builtin now names its own gap instead of falling through to the generic
+// refusal every other unbuilt free name still shares. The runtime only exposes fail-path
+// helpers (the two __blink_assert_fail*_user_msg_at, __blink_debug_assert_fail) that
+// imply a conditional built at the call site; composing that conditional from IrKind.If,
+// IrKind.ExprStmt and IrKind.CallRuntime is cg_stmt's shape for the statement-position
+// form the parser fabricates, not a plain call this stage's one-value-producing contract
+// can build alone. This file only covers assert used in expression position, which still
+// refuses here.
+test "assert names its own gap instead of the generic closure-value refusal" {
+    with handler Diag {} {
+        probe("cg_call_bf_assert_family", src_assert_family())
+        assert_ice_saying("assert", lower_expr(free_call_after("start", "assert")),
+            "AssertLoweringNotBuilt", "assert has no lowering")
+    }
+}
+
+test "assert_eq names its own gap instead of the generic closure-value refusal" {
+    with handler Diag {} {
+        probe("cg_call_bf_assert_family", src_assert_family())
+        assert_ice_saying("assert_eq", lower_expr(free_call_after("start", "assert_eq")),
+            "AssertLoweringNotBuilt", "assert_eq has no lowering")
+    }
+}
+
+test "assert_ne names its own gap instead of the generic closure-value refusal" {
+    with handler Diag {} {
+        probe("cg_call_bf_assert_family", src_assert_family())
+        assert_ice_saying("assert_ne", lower_expr(free_call_after("start", "assert_ne")),
+            "AssertLoweringNotBuilt", "assert_ne has no lowering")
+    }
+}
+
+test "debug_assert names its own gap instead of the generic closure-value refusal" {
+    with handler Diag {} {
+        probe("cg_call_bf_assert_family", src_assert_family())
+        assert_ice_saying("debug_assert", lower_expr(free_call_after("start", "debug_assert")),
+            "AssertLoweringNotBuilt", "debug_assert has no lowering")
+    }
+}
+
+test "a wrong-arity plain runtime call refuses rather than emit an uncompilable call" {
+    with handler Diag {} {
+        probe("cg_call_bf_time_ms_arity", src_free_arity_wrong())
+        assert_ice_saying("time_ms(1)", lower_expr(rhs_of("now")),
+            "RuntimeFreeCallArityWrong",
+            "`time_ms` takes 0 argument(s), and this call was given 1")
+    }
+}
+
+test "a channel.new with no buffer refuses through the same ctor-arity backstop" {
+    with handler Diag {} {
+        probe_but("cg_call_bf_channel_arity", src_channel_arity_wrong(), "MissingKeywordArg")
+        assert_ice_saying("channel.new[Int]()", lower_expr(rhs_of("ch")),
+            "RuntimeCtorArityWrong",
+            "`channel.new` takes 1 argument(s), and this call was given 0")
+    }
+}
+
+// `.len()` on a concrete List or Str is the runtime's own length read, not a call into the
+// stdlib archive. The answer still comes from `impl Sized for List[T]` / `impl Sized for Str`:
+// each `len` there only hands `self` to a foreign binding, so the call site calls that
+// binding, which the runtime header defines inline. A method whose body does more is called
+// as written, and so is a user type's own `len`.
+//
+// The first half pins what the methods answer. The second half lowers probe functions and
+// reads which C functions each one calls.
+
+// ── What the methods answer ───────────────────────────────────────────────
+
+fn sized_len[T: Sized](x: T) -> Int { x.len() }
+
+fn sized_empty[T: Sized](x: T) -> Bool { x.is_empty() }
+
+type Bag {
+    items: List[Int]
+}
+
+trait Counted {
+    fn len(self) -> Int
+}
+
+impl Counted for Bag {
+    fn len(self) -> Int { self.items.len() + 100 }
+}
+
+test "an empty list has length zero" {
+    let xs: List[Int] = []
+    assert_eq(xs.len(), 0)
+    assert_eq(xs.count(), 0)
+    assert(xs.is_empty())
+}
+
+test "a list's length counts its elements" {
+    let xs = [4, 5, 6]
+    assert_eq(xs.len(), 3)
+    assert_eq(xs.count(), 3)
+    assert(!xs.is_empty())
+}
+
+test "push and pop move a list's length" {
+    let mut xs: List[Str] = []
+    xs.push("a")
+    xs.push("b")
+    assert_eq(xs.len(), 2)
+    let _top = xs.pop()
+    assert_eq(xs.len(), 1)
+    let _last = xs.pop()
+    assert_eq(xs.len(), 0)
+    assert(xs.is_empty())
+}
+
+test "a length read each turn sees the list the loop body grows" {
+    let mut xs = [1]
+    let mut i = 0
+    while i < xs.len() {
+        if xs.len() < 5 { xs.push(i) }
+        i = i + 1
+    }
+    assert_eq(i, 5)
+}
+
+test "an empty string has length zero" {
+    assert_eq("".len(), 0)
+    assert("".is_empty())
+}
+
+test "an ASCII string's length counts its characters" {
+    let s = "hello"
+    assert_eq(s.len(), 5)
+    assert(!s.is_empty())
+}
+
+// Str.len counts codepoints, and every route to the length gives that count.
+test "a non-ASCII string has one length whichever way it is asked" {
+    let s = "café"
+    assert_eq(s.len(), sized_len(s))
+    assert_eq(s.len(), 4)
+    assert(!s.is_empty())
+}
+
+test "a generic Sized bound reads the same length as the concrete call" {
+    let xs = [1, 2, 3, 4]
+    assert_eq(sized_len(xs), 4)
+    assert_eq(sized_len("abc"), 3)
+    assert(sized_empty(""))
+    let none: List[Int] = []
+    assert(sized_empty(none))
+}
+
+test "a user type's own len is the one called" {
+    let b = Bag { items: [1, 2] }
+    assert_eq(b.len(), 102)
+}
+
+// ── What the call sites call ──────────────────────────────────────────────
+
+fn probe_fn(stem: Str, src: Str, name: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        let program = probe(stem, src)
+        run_mono(program)
+        cg_stmt_reset()
+        lower_fn(fn_decl_of(name))
+    }
+}
+
+// Every C function the tree calls by name, in call order.
+fn called(id: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    collect_called(id, out)
+    out
+}
+
+fn collect_called(id: Int, out: List[Str]) {
+    if id < 0 { return }
+    if ir_kind(id) == IrKind.CallDirect || ir_kind(id) == IrKind.CallRuntime { out.push(ir_c_name(id)) }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        collect_called(ir_kid(id, i), out)
+        i = i + 1
+    }
+}
+
+test "a concrete list's len calls the runtime length read" {
+    let body = probe_fn("cg_call_list_len", #"fn probe_list_len(xs: List[Int]) -> Int { xs.len() }
+"#, "probe_list_len")
+    assert_eq_str("calls", called(body).join(", "), "blink_list_len")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+}
+
+test "a concrete string's len calls the runtime length read" {
+    let body = probe_fn("cg_call_str_len", #"fn probe_str_len(s: Str) -> Int { s.len() }
+"#, "probe_str_len")
+    assert_eq_str("calls", called(body).join(", "), "blink_str_cp_len")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+}
+
+test "a list's count calls the same runtime length read as len" {
+    let body = probe_fn("cg_call_list_count", #"fn probe_list_count(xs: List[Int]) -> Int { xs.count() }
+"#, "probe_list_count")
+    assert_eq_str("calls", called(body).join(", "), "blink_list_len")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+}
+
+// is_empty's body compares a length with zero rather than handing `self` on, so the call
+// site calls the impl method.
+test "a list's is_empty still calls the impl method" {
+    let body = probe_fn("cg_call_list_is_empty", #"fn probe_list_is_empty(xs: List[Int]) -> Bool { xs.is_empty() }
+"#, "probe_list_is_empty")
+    assert_eq_str("calls", called(body).join(", "), "blink_7std_1list_List_Sized_is_1empty")
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+}
+
+test "a user type's own len is called, not a runtime read" {
+    let body = probe_fn("cg_call_user_len", #"type Box { items: List[Int] }
+trait Counted { fn len(self) -> Int }
+impl Counted for Box {
+    fn len(self) -> Int { 7 }
+}
+fn probe_user_len(b: Box) -> Int { b.len() }
+"#, "probe_user_len")
+    let calls = called(body)
+    assert_eq_str("call count", "{calls.len()}", "1")
+    assert(!calls.contains("blink_list_len"))
+    assert(calls.get(0).unwrap().ends_with("_len"))
+    assert_eq_str("refusals recorded", "{ice_count()}", "0")
+}
+
+// A method call whose receiver is a builtin type and whose method no impl answers.
+//
+// Blink has no inherent methods (sections/03c_protocols.md:758). The methods a builtin
+// receiver answers are declared by the sealed, impl-less ops traits in lib/std/traits.bl,
+// so nothing in the program declares a body for them and the impl path cannot resolve
+// them. They are compiler intrinsics: the compiler knows which stdlib function each one
+// means, and typecheck already knows, because it reads its own table of the same shape to
+// give the call a type. This stage reads the twin of that table so the two ends reach ONE
+// declaration.
+//
+// The declaration is the answer, not a symbol. The stdlib is registered whole, so the
+// declaration is always in reach, and every callee family then spells itself: a function
+// written in Blink spells its module into its C name, and a foreign binding spells the
+// symbol its annotation names, which is not always the one its Blink name would give. A
+// table of symbols would have to repeat both rules and could disagree with either.
+//
+// What this stage must NOT do is answer for a method an impl already answers. `len` is
+// written as a real impl over Str, List, Map, Set, Bytes and StringBuilder, so the table
+// is read only after the impl path has declined, and these tests pin that order.
+
+// The two callee families a Str method reaches. `trim` and `index_of` are functions written
+// in Blink, so their C names carry the module they were written in; `substring` is a foreign
+// binding, so its C name is the symbol its annotation gives. `len` and `is_empty` are neither: a real impl
+// answers them. `len` only hands `self` to a foreign binding, so its call names that
+// binding; `is_empty` does more, so its call names the impl method.
+fn src_str() -> Str {
+    #"fn main() {
+    let text = "  hi  "
+    let needle = "h"
+    let tidy = text.trim()
+    let where = text.index_of(needle)
+    let lo = 0
+    let hi = 1
+    let part = text.substring(lo, hi)
+    let size = text.len()
+    let blank = text.is_empty()
+    let _keep = [size, tidy.len(), part.len()]
+    let _found = where
+    let _flag = blank
+}
+"#
+}
+
+// One method of a Bytes offset family. The whole family is declared under the method's own
+// name, so resolving one resolves the rule the other twenty-seven follow.
+fn src_offset() -> Str {
+    #"fn main() {
+    let buf = Bytes.new()
+    let value = 7
+    buf.write_u32_be(value)
+    let _keep = buf.len()
+}
+"#
+}
+
+// A user function written under the very name an intrinsic is declared with. The intrinsic
+// is the one the call means, so the namesake must not take it over.
+fn src_namesake() -> Str {
+    #"fn str_trim(s: Str) -> Str {
+    s
+}
+
+fn main() {
+    let text = "  hi  "
+    let tidy = text.trim()
+    let _keep = tidy.len()
+}
+"#
+}
+
+// A pair this table does not own yet. It has to be one no impl block declares and no seam
+// claims by name, which rules out every container method: a Map or a Set reaches the
+// runtime directly and a List reaches the library. `to_str` on an Int is the pair left
+// unclaimed on purpose, because typecheck answers Str for it while no section of the spec
+// grants it, so nothing here may build a surface for it until the two agree.
+fn src_unowned() -> Str {
+    #"fn main() {
+    let age = 41
+    let names = age.to_str()
+    let _keep = names.len()
+}
+"#
+}
+
+test "a Str method written in Blink names the stdlib function" {
+    with handler Diag {} {
+        probe("bm_str_a", src_str())
+        let built = lower_expr(rhs_of("tidy"))
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_3std_1str_str_1trim")
+        assert_verifies("trim", built)
+    }
+}
+
+test "a Str method bound to a foreign symbol names that symbol" {
+    with handler Diag {} {
+        probe("bm_str_b", src_str())
+        let built = lower_expr(rhs_of("part"))
+        assert_shape("shape", built, "CallDirect(VarRef, VarRef, VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_str_cp_substring")
+        assert_verifies("substring", built)
+    }
+}
+
+test "index_of names the stdlib function that wraps its result in an Option" {
+    with handler Diag {} {
+        probe("bm_str_c", src_str())
+        let built = lower_expr(rhs_of("where"))
+        assert_shape("shape", built, "CallDirect(VarRef, VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_3std_1str_str_1cp_1index_1of")
+        assert_verifies("index_of", built)
+    }
+}
+
+test "the receiver is the call's first argument" {
+    with handler Diag {} {
+        probe("bm_recv", src_str())
+        let built = lower_expr(rhs_of("tidy"))
+        assert_shape("receiver first", built, "CallDirect(VarRef)")
+        assert_verifies("receiver", built)
+    }
+}
+
+test "a method an impl answers is not taken over by the table" {
+    with handler Diag {} {
+        probe("bm_impl", src_str())
+        let built = lower_expr(rhs_of("size"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_str_cp_len")
+        assert_verifies("len", built)
+        let empty = lower_expr(rhs_of("blank"))
+        assert_eq_str("symbol", ir_c_name(empty), "blink_7std_1str_Str_Sized_is_1empty")
+        assert_verifies("is_empty", empty)
+    }
+}
+
+test "a Bytes offset method resolves under the method's own name" {
+    with handler Diag {} {
+        probe("bm_off", src_offset())
+        let built = lower_expr(method_call_after("value", "write_u32_be"))
+        // A `@runtime` binding whose symbol is `blink_<its name>` needs no wrapper, so the call
+        // names the runtime function itself.
+        assert_eq_str("symbol", ir_c_name(built), "blink_bytes_write_u32_be")
+        assert_verifies("write_u32_be", built)
+    }
+}
+
+test "a user function named like an intrinsic does not take it over" {
+    with handler Diag {} {
+        probe("bm_name", src_namesake())
+        let built = lower_expr(rhs_of("tidy"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_3std_1str_str_1trim")
+        assert_verifies("namesake", built)
+    }
+}
+
+test "a receiver this table does not own is refused by name" {
+    with handler Diag {} {
+        probe("bm_unowned", src_unowned())
+        let built = lower_expr(rhs_of("names"))
+        assert_ice_saying("unowned", built, "CodegenStageNotBuilt", "cg_call methods: Int.to_str")
+    }
+}
+
+// Every pair the table owns, written once each. The table names a declaration and the
+// standard library is what declares it, so the two can only be held together by reaching
+// the library itself: a renamed stdlib function turns this red on the day it is renamed,
+// which no refusal test can do.
+fn src_every_row() -> Str {
+    #"fn main() {
+    let pv_text = "  Hi There  "
+    let pv_part = "H"
+    let pv_idx = 0
+    let pv_two = 2
+    let _s_b0 = pv_text.byte_at(pv_idx)
+    let _s_c0 = pv_text.char_at(pv_idx)
+    let _s_has = pv_text.contains(pv_part)
+    let _s_pre = pv_text.starts_with(pv_part)
+    let _s_suf = pv_text.ends_with(pv_part)
+    let _s_at = pv_text.index_of(pv_part)
+    let _s_sub1 = pv_text.substring(pv_idx, pv_two)
+    let _s_cat = pv_text.concat(pv_part)
+    let _s_t0 = pv_text.trim()
+    let _s_t1 = pv_text.trim_left()
+    let _s_t2 = pv_text.trim_right()
+    let _s_up = pv_text.to_upper()
+    let _s_low = pv_text.to_lower()
+    let _s_rep = pv_text.replace(pv_part, pv_part)
+    let _s_parts = pv_text.split(pv_part)
+    let _s_lns = pv_text.lines()
+    let _s_ti = pv_part.to_int()
+    let _s_pi = pv_part.parse_int()
+    let _s_pf = pv_part.parse_float()
+    let pv_buf = Bytes.new()
+    let _b_get = pv_buf.get(pv_idx)
+    pv_buf.push(pv_two)
+    pv_buf.set(pv_idx, pv_two)
+    let pv_bsl = pv_buf.slice(pv_idx, pv_two)
+    let _b_cat = pv_buf.concat(pv_bsl)
+    let _b_hex = pv_buf.to_hex()
+    let _b_str = pv_buf.to_str()
+    let _b_read_u16_be = pv_buf.read_u16_be(pv_idx)
+    let _b_read_u32_be = pv_buf.read_u32_be(pv_idx)
+    let _b_read_i32_be = pv_buf.read_i32_be(pv_idx)
+    let _b_read_i64_be = pv_buf.read_i64_be(pv_idx)
+    let _b_read_u16_le = pv_buf.read_u16_le(pv_idx)
+    let _b_read_u32_le = pv_buf.read_u32_le(pv_idx)
+    let _b_read_i32_le = pv_buf.read_i32_le(pv_idx)
+    let _b_read_i64_le = pv_buf.read_i64_le(pv_idx)
+    pv_buf.write_u16_be(pv_two)
+    pv_buf.write_u32_be(pv_two)
+    pv_buf.write_i32_be(pv_two)
+    pv_buf.write_i64_be(pv_two)
+    pv_buf.write_u16_le(pv_two)
+    pv_buf.write_u32_le(pv_two)
+    pv_buf.write_i32_le(pv_two)
+    pv_buf.write_i64_le(pv_two)
+    let _b_set_u16_be = pv_buf.set_u16_be(pv_idx, pv_two)
+    let _b_set_u32_be = pv_buf.set_u32_be(pv_idx, pv_two)
+    let _b_set_u64_be = pv_buf.set_u64_be(pv_idx, pv_two)
+    let _b_set_i16_be = pv_buf.set_i16_be(pv_idx, pv_two)
+    let _b_set_i32_be = pv_buf.set_i32_be(pv_idx, pv_two)
+    let _b_set_i64_be = pv_buf.set_i64_be(pv_idx, pv_two)
+    let _b_set_u16_le = pv_buf.set_u16_le(pv_idx, pv_two)
+    let _b_set_u32_le = pv_buf.set_u32_le(pv_idx, pv_two)
+    let _b_set_u64_le = pv_buf.set_u64_le(pv_idx, pv_two)
+    let _b_set_i16_le = pv_buf.set_i16_le(pv_idx, pv_two)
+    let _b_set_i32_le = pv_buf.set_i32_le(pv_idx, pv_two)
+    let _b_set_i64_le = pv_buf.set_i64_le(pv_idx, pv_two)
+    let pv_sb = StringBuilder.new()
+    pv_sb.write(pv_part)
+    let _sb_str = pv_sb.to_str()
+    let _sb_cap = pv_sb.capacity()
+    pv_sb.clear()
+}
+"#
+}
+
+// Every method call the probe writes on one of the receivers it binds. The library's nodes
+// are interleaved with the probe's and its bodies call these same methods, so the receiver
+// is what tells the two apart: these names are the probe's own.
+fn probe_calls() -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall {
+            if probe_receiver(node_obj(i)) { out.push(i) }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn probe_receiver(obj: Int) -> Bool {
+    if obj < 0 { return false }
+    if node_kind(obj) != NodeKind.Ident { return false }
+    let n = node_name(obj)
+    n == "pv_text" || n == "pv_part" || n == "pv_buf" || n == "pv_bsl" || n == "pv_sb"
+}
+
+fn ice_names() -> Str {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "ice" { out.push("{d.name}: {d.message}") }
+    }
+    out.join("; ")
+}
+
+test "every pair the table owns reaches a declaration the stdlib has" {
+    with handler Diag {} {
+        probe("bm_rows", src_every_row())
+        let calls = probe_calls()
+        let mut built = 0
+        for c in calls {
+            let id = lower_expr(c)
+            if id >= 0 {
+                built = built + 1
+                assert_verifies(node_method(c), id)
+            }
+        }
+        if built != calls.len() {
+            io.println("FAIL: {built} of {calls.len()} calls lowered: {ice_names()}")
+        }
+        assert_eq(built, calls.len())
+        // 19 over Str, 35 over Bytes, 4 over StringBuilder. The count is asserted so that a
+        // row quietly dropped from the probe cannot pass this test by not being written.
+        assert_eq(calls.len(), 58)
+    }
+}
+
+// A user impl written over a builtin receiver under the very name an intrinsic carries.
+// Typecheck reads its builtin arms ABOVE its user-impl lookup and says so at the seam
+// (src/typecheck.bl:14382), so the intrinsic is what the call is typed as. Reading the
+// impl first here would emit the impl method for a call typed as the stdlib function.
+fn src_impl_namesake() -> Str {
+    #"trait Tidy {
+    fn trim(self) -> Str
+}
+
+impl Tidy for Str {
+    fn trim(self) -> Str {
+        "X"
+    }
+}
+
+fn main() {
+    let text = "  hi  "
+    let tidy = text.trim()
+    let _keep = tidy.len()
+}
+"#
+}
+
+// `StringBuilder.write` takes ANY argument: typecheck leaves it unconstrained on purpose
+// and records that codegen picks the binding from what the argument IS. Four bindings
+// answer it, one per argument type, and each takes that type and no other.
+fn src_sb_write() -> Str {
+    #"fn main() {
+    let sb = StringBuilder.new()
+    let ws = "s"
+    sb.write(ws)
+    let wi = 5
+    sb.write(wi)
+    let wf = 1.5
+    sb.write(wf)
+    let wb = true
+    sb.write(wb)
+    let _keep = sb.to_str()
+}
+"#
+}
+
+// A method written with fewer arguments than its declaration takes. Typecheck refuses the
+// call, so the probe tolerates that error to still reach the lowering backstop this test pins.
+fn src_short_substring_call() -> Str {
+    #"fn main() {
+    let text = "abcdef"
+    let cut = text.substring(0)
+    let _keep = cut.len()
+}
+"#
+}
+
+test "a builtin method wins over a user impl of the same name" {
+    with handler Diag {} {
+        probe("bm_over", src_impl_namesake())
+        let built = lower_expr(rhs_of("tidy"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_3std_1str_str_1trim")
+        assert_verifies("over", built)
+    }
+}
+
+test "a StringBuilder write names the binding its argument's type takes" {
+    with handler Diag {} {
+        probe("bm_sbw", src_sb_write())
+        assert_eq_str("str", ir_c_name(lower_expr(method_call_after("ws", "write"))), "blink_sb_write")
+        assert_eq_str("int", ir_c_name(lower_expr(method_call_after("wi", "write"))), "blink_sb_write_int")
+        assert_eq_str("float", ir_c_name(lower_expr(method_call_after("wf", "write"))), "blink_sb_write_float")
+        assert_eq_str("bool", ir_c_name(lower_expr(method_call_after("wb", "write"))), "blink_sb_write_bool")
+    }
+}
+
+test "an intrinsic called with too few arguments is refused by name" {
+    with handler Diag {} {
+        probe_but("bm_short", src_short_substring_call(), "TypeError")
+        let built = lower_expr(rhs_of("cut"))
+        assert_ice_saying("short", built, "IntrinsicArityWrong", "takes 2 argument(s)")
+    }
+}
+
+// `Char.from_code_point(n)`: the one call that turns a number into a character, and the
+// only static call on a builtin type whose answer is a carrier.
+//
+// Unicode assigns a scalar value to some numbers and not to others, so the call answers
+// `Result[Char, ConversionError]` and which arm it fills is decided while the program runs.
+// The runtime owns that decision: it answers the code point back, or a negative number for
+// one it refuses. Two arms filled from one test is a temp two assignments write, because an
+// `if` is a statement and no IR node holds a value a condition chooses.
+//
+// The error arm carries a value, not a type name: the message, the type converted from and
+// the type converted to. Those three are the fields `ConversionError` declares, and they are
+// written by the names the declaration gives them rather than by position, so a field added
+// or reordered is refused here instead of filling the wrong slot.
+
+fn src_valid() -> Str {
+    #"fn main() {
+    let code = 65
+    let ch = Char.from_code_point(code)
+    let _keep = ch.is_ok()
+}
+"#
+}
+
+// A code point written as a number the runtime does not read. The runtime takes one machine
+// integer, so this pins that a value of another kind is refused rather than handed over.
+fn src_wrong_kind() -> Str {
+    #"fn main() {
+    let code = 65.5
+    let ch = Char.from_code_point(code)
+    let _keep = ch.is_ok()
+}
+"#
+}
+
+fn src_wrong_arity() -> Str {
+    #"fn main() {
+    let ch = Char.from_code_point()
+    let _keep = ch.is_ok()
+}
+"#
+}
+
+// The call hoists three statements and answers the temp the last of them filled: the
+// runtime's verdict is bound, the carrier is declared, and one test fills it.
+type Lowered { answer: Int  checked: Int  declared: Int  branch: Int }
+
+fn cc_probe_call(name: Str) -> Lowered ! IO.Print {
+    with handler Diag {} {
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(rhs_of(name))
+        let stmts = cg_expr_take_pending(mark)
+        if stmts.len() != 3 {
+            io.println("FAIL: the call left {stmts.len()} statements, want 3")
+            assert(false)
+        }
+        Lowered {
+            answer: built,
+            checked: stmts.get(0).unwrap(),
+            declared: stmts.get(1).unwrap(),
+            branch: stmts.get(2).unwrap(),
+        }
+    }
+}
+
+// The value one arm of the test assigns into the carrier. An `If` holds its condition and
+// then one block per arm, and each block holds the one assignment that fills the carrier.
+fn arm_value(branch: Int, which: Int) -> Int {
+    ir_kid(ir_kid(ir_kid(branch, which), 0), 1)
+}
+
+test "the call asks the runtime for its verdict on the code point it was given" {
+    probe("cg_call_from_code_point_check", src_valid())
+    let low = cc_probe_call("ch")
+    assert_shape("verdict", low.checked, "Let(CallRuntime(VarRef))")
+    assert_eq_str("symbol", ir_c_name(ir_kid(low.checked, 0)), "blink_char_validate_code_point")
+}
+
+test "the carrier is declared without a value, because a condition chooses the value" {
+    probe("cg_call_from_code_point_temp", src_valid())
+    let low = cc_probe_call("ch")
+    assert_shape("declaration", low.declared, "Let")
+    assert_shape("answer", low.answer, "VarRef")
+    assert_eq_str("the answer names the carrier the test filled",
+        ir_c_name(low.answer), ir_c_name(low.declared))
+}
+
+test "the test reads the verdict and accepts every number the runtime did not refuse" {
+    probe("cg_call_from_code_point_test", src_valid())
+    let low = cc_probe_call("ch")
+    assert_shape("test", low.branch, "If(Binary(VarRef, Const), Block(Assign(VarRef, CarrierWrap(Const, Cast(VarRef)))), Block(Assign(VarRef, CarrierWrap(Const, Box(StructNew(Const, Const, Const))))))")
+    let cond = ir_kid(low.branch, 0)
+    assert_eq_str("operator", ir_c_name(cond), ">=")
+    assert_eq_str("refused below", ir_c_name(ir_kid(cond, 1)), "0")
+    assert_eq_str("the test reads the verdict", ir_c_name(ir_kid(cond, 0)), ir_c_name(low.checked))
+}
+
+test "the accepted arm holds the code point in the ok member" {
+    probe("cg_call_from_code_point_ok", src_valid())
+    let low = cc_probe_call("ch")
+    let good = arm_value(low.branch, 1)
+    assert_eq_str("member", ir_c_name(good), "ok")
+    assert_eq_str("tag", ir_c_name(ir_kid(good, 0)), "0")
+    assert_eq_str("the ok arm holds the verdict", ir_c_name(ir_kid(ir_kid(good, 1), 0)), ir_c_name(low.checked))
+}
+
+test "the refused arm holds a conversion error naming both types" {
+    probe("cg_call_from_code_point_err", src_valid())
+    let low = cc_probe_call("ch")
+    let bad = arm_value(low.branch, 2)
+    assert_eq_str("member", ir_c_name(bad), "err")
+    assert_eq_str("tag", ir_c_name(ir_kid(bad, 0)), "1")
+    let fault = ir_kid(ir_kid(bad, 1), 0)
+    assert_eq_str("message", ir_c_name(ir_kid(fault, 0)), c_str_const("not a valid Unicode scalar value"))
+    assert_eq_str("source", ir_c_name(ir_kid(fault, 1)), c_str_const("Int"))
+    assert_eq_str("target", ir_c_name(ir_kid(fault, 2)), c_str_const("Char"))
+}
+
+test "the whole call, with the statements it hoists, is a well-formed tree" {
+    probe("cg_call_from_code_point_verify", src_valid())
+    let low = cc_probe_call("ch")
+    assert_verifies("verdict", low.checked)
+    assert_verifies("declaration", low.declared)
+    assert_verifies("test", low.branch)
+    assert_verifies("answer", low.answer)
+}
+
+test "a call written with no code point refuses instead of building a call" {
+    with handler Diag {} {
+        probe("cg_call_from_code_point_arity", src_wrong_arity())
+        assert_ice_saying("Char.from_code_point", lower_expr(rhs_of("ch")),
+            "RuntimeCtorArityWrong",
+            "`Char.from_code_point` takes 1 argument(s), and this call was given 0")
+    }
+}
+
+test "a code point written as a fraction refuses instead of building a call" {
+    with handler Diag {} {
+        probe("cg_call_from_code_point_kind", src_wrong_kind())
+        assert_ice_saying("Char.from_code_point", lower_expr(rhs_of("ch")),
+            "CodePointNotAnInteger",
+            "`Char.from_code_point` reads a code point, and this call was given `Float`")
+    }
+}
+
+// Calls on the `fs` namespace the compiler provides itself.
+//
+// `fs` is also the name of a real stdlib module (std.fs), so what a program writes through
+// it — fs.read, fs.write, fs.list_dir, fs.stat, fs.delete — is the declared, signed
+// Result[T, FsError] surface of sections/04_effects.md §4.4.5. Each of those is an FS
+// operation, so `fs.delete` performs through the `delete` slot of the FS vtable in the
+// evidence vector, and std.fs_ops's fs_do_delete is only that slot's default. A failed raw
+// fs call returns its own errno, so no `fs.errno()` reads it back: that name is no member
+// of `fs` (§4.4, the removed-names table).
+
+test "fs.errno() is no member of fs, and the note and help point to the Err" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.fs
+fn main() {
+    let _ = fs.errno()
+}
+"#, "cg_call_fs_errno_gone")
+    compile_test_helpers.expect_error(out, "E0505", "fs.errno")
+    compile_test_helpers.expect_contains(out, "no member `errno` on module `fs`", "fs.errno head")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`fs` has no operation `errno`\"", "fs.errno label")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the error code is in the `Err` of the `fs` operation that failed\"]", "fs.errno note")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`Err(e) => e.errno.code`\"", "fs.errno help")
+    assert(!out.contains("\"fix"), "fs.errno has no fix")
+}
+
+test "fs.errno() with no import of std.fs gets the same note and help" {
+    let out = compile_test_helpers.compile_and_capture(#"fn last_code() -> Int ! FS.Read {
+    fs.errno()
+}
+fn main() {}
+"#, "cg_call_fs_errno_bare")
+    compile_test_helpers.expect_error(out, "E0505", "bare fs.errno")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`fs` has no operation `errno`\"", "bare fs.errno label")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the error code is in the `Err` of the `fs` operation that failed\"]", "bare fs.errno note")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`Err(e) => e.errno.code`\"", "bare fs.errno help")
+}
+
+fn src_delete() -> Str {
+    #"import std.fs
+fn main() {
+    let deleted = fs.delete("build/cg_call_fs_probe_target")
+    let _keep = deleted
+}
+"#
+}
+
+test "fs.delete performs through the delete slot of the FS vtable" {
+    with handler Diag {} {
+        probe("cg_call_fs_delete", src_delete())
+        let built = lower_expr(rhs_of("deleted"))
+        assert_kind("fs.delete kind", built, IrKind.EffectPerform)
+        assert_eq_str("fs.delete slot", ir_c_name(built), "b_delete")
+        assert_verifies("fs.delete", built)
+    }
+}
+
+test "fs.errno() through an alias of std.fs gets the note and help" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.fs as f
+fn main() {
+    let _ = f.errno()
+}
+"#, "cg_call_fs_errno_alias")
+    compile_test_helpers.expect_error(out, "E0505", "aliased fs.errno")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`f` has no operation `errno`\"", "aliased fs.errno label")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the error code is in the `Err` of the `fs` operation that failed\"]", "aliased fs.errno note")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`Err(e) => e.errno.code`\"", "aliased fs.errno help")
+}
+
+test "fs.errno read as a value gets the same note and help" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.fs
+fn main() {
+    let g = fs.errno
+}
+"#, "cg_call_fs_errno_value")
+    compile_test_helpers.expect_error(out, "E0505", "fs.errno value")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`fs` has no operation `errno`\"", "fs.errno value label")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the error code is in the `Err` of the `fs` operation that failed\"]", "fs.errno value note")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`Err(e) => e.errno.code`\"", "fs.errno value help")
+}
+
+test "a user module named fs with no errno gets the plain E0505, not the std note" {
+    let entry = "import fs\nfn main() \{\n    let _ = fs.errno()\n\}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "fs", "pub fn hi() -> Int \{ 1 \}\n", "cg_call_fs_errno_user_mod")
+    compile_test_helpers.expect_error(out, "E0505", "user fs.errno")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`fs` has no member `errno`\"", "user fs.errno label")
+    assert(!out.contains("operation that failed"), "a user module fs gets no std note")
+    assert(!out.contains("e.errno.code"), "a user module fs gets no std help")
+}
+
+test "bare fs.errno() gets the std note when only another file imports std.fs" {
+    let entry = "import fs_errno_hlp\nfn main() \{\n    let _ = fs_errno_hlp.size()\n    let _ = fs.errno()\n\}\n"
+    let helper = "import std.fs\npub fn size() -> Int \{ 1 \}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "fs_errno_hlp", helper, "cg_call_fs_errno_other_file")
+    compile_test_helpers.expect_error(out, "E0505", "other-file fs.errno")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`fs` has no operation `errno`\"", "other-file fs.errno label")
+    compile_test_helpers.expect_contains(out, "\"notes\":[\"the error code is in the `Err` of the `fs` operation that failed\"]", "other-file fs.errno note")
+}
+
+// Calls on the `io` and `env` namespaces the compiler provides itself.
+//
+// Neither namespace is a module, so neither has a declaration to resolve. What the call
+// reaches is decided from the namespace and the method name alone, the same two spellings
+// typecheck reads to accept the call in the first place.
+//
+// The names divide three ways, and the division is not cosmetic. Eight io operations and
+// every env operation are operations of an EFFECT: each one is a slot of a vtable the
+// evidence vector points at, so a handler installed over the call site replaces it.
+// Calling the runtime's default directly would ignore that handler and print where a test
+// meant to capture, or read the real standard input where a test gave its own. Those names
+// route to the effect stage, which performs through the vector. The two `_raw` names have
+// no slot by design, so they call the runtime's default writer directly, with the value
+// rendered to text first. The last two write the standard output through calls the runtime
+// publishes, so they are built.
+
+// The three IO.Read operations and the two io names that write the standard output with no
+// handler between. Three answer a value and two answer nothing, so the probe writes each in
+// the position its type allows.
+fn src_streams() -> Str {
+    #"fn main() {
+    let count = 4
+    let line = io.read_line()
+    let rest = io.read_all()
+    let buffer = io.read_bytes(count)
+    io.write(rest)
+    io.write_bytes(buffer)
+    let _keep = [line.is_some()]
+}
+"#
+}
+
+// One name from each remaining group: a print, a raw print, an env read
+// whose answer is a carrier, and the argument list. The probe calls each once so a test that
+// lowers one lowers nothing else by accident.
+fn src_other_groups() -> Str {
+    #"fn main() {
+    let home = env.var("HOME")
+    let argv = env.args()
+    io.println("hi")
+    io.print_raw("hi")
+    let _keep = [argv.len()]
+    let _also = home
+}
+"#
+}
+
+// IO.Read is handleable, so each of its operations performs through the io slot of the
+// evidence vector; with no handler installed, that slot holds the runtime's reader.
+test "io.read_line performs through the io slot of the evidence vector" {
+    with handler Diag {} {
+        probe("cg_call_io_read_line", src_streams())
+        let built = lower_expr(rhs_of("line"))
+        assert_kind("read_line kind", built, IrKind.EffectPerform)
+        assert_eq_str("read_line slot", ir_c_name(built), "read_line")
+        assert_verifies("read_line", built)
+    }
+}
+
+test "io.read_all performs through the io slot with no argument" {
+    with handler Diag {} {
+        probe("cg_call_io_read_all", src_streams())
+        let built = lower_expr(rhs_of("rest"))
+        assert_shape("read_all shape", built, "EffectPerform(FieldGet(EvidenceVector))")
+        assert_eq_str("read_all slot", ir_c_name(built), "read_all")
+        assert_verifies("read_all", built)
+    }
+}
+
+// The count passes through the runtime's check first, so a count below one panics before
+// any handler runs.
+test "io.read_bytes performs through the io slot with its count checked first" {
+    with handler Diag {} {
+        probe("cg_call_io_read_bytes", src_streams())
+        let built = lower_expr(rhs_of("buffer"))
+        assert_shape("read_bytes shape", built, "EffectPerform(FieldGet(EvidenceVector), CallRuntime(VarRef, Const, Const))")
+        assert_eq_str("read_bytes slot", ir_c_name(built), "read_bytes")
+        assert_eq_str("read_bytes count check", ir_c_name(ir_kid(built, 1)), "blink_io_read_bytes_count_at")
+        assert_verifies("read_bytes", built)
+    }
+}
+
+test "io.write passes its text to the runtime stream writer" {
+    with handler Diag {} {
+        probe("cg_call_io_write", src_streams())
+        let built = lower_expr(method_call_after("count", "write"))
+        assert_shape("write shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("write symbol", ir_c_name(built), "blink_stdout_write")
+        assert_verifies("write", built)
+    }
+}
+
+test "io.write_bytes passes its buffer to the runtime stream writer" {
+    with handler Diag {} {
+        probe("cg_call_io_write_bytes", src_streams())
+        let built = lower_expr(method_call_after("count", "write_bytes"))
+        assert_shape("write_bytes shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("write_bytes symbol", ir_c_name(built), "blink_stdout_write_bytes")
+        assert_verifies("write_bytes", built)
+    }
+}
+
+test "io.println performs through the io slot of the evidence vector" {
+    with handler Diag {} {
+        probe("cg_call_io_println", src_other_groups())
+        let built = lower_expr(method_call_after("home", "println"))
+        assert_kind("println", built, IrKind.EffectPerform)
+        assert_eq_str("println slot", ir_c_name(built), "print")
+        assert_verifies("println", built)
+    }
+}
+
+test "env.var performs through the var slot, which answers the Option itself" {
+    with handler Diag {} {
+        probe("cg_call_env_var", src_other_groups())
+        let built = lower_expr(rhs_of("home"))
+        assert_kind("env.var", built, IrKind.EffectPerform)
+        assert_eq_str("env.var slot", ir_c_name(built), "var")
+        assert_verifies("env.var", built)
+    }
+}
+
+test "env.args performs through the args slot, so a handler can replace it" {
+    with handler Diag {} {
+        probe("cg_call_env_args", src_other_groups())
+        let built = lower_expr(rhs_of("argv"))
+        assert_kind("env.args", built, IrKind.EffectPerform)
+        assert_eq_str("env.args slot", ir_c_name(built), "args")
+        assert_verifies("env.args", built)
+    }
+}
+
+test "io.print_raw performs through the print_raw slot of the evidence vector" {
+    with handler Diag {} {
+        probe("cg_call_io_print_raw", src_other_groups())
+        let built = lower_expr(method_call_after("home", "print_raw"))
+        assert_kind("print_raw", built, IrKind.EffectPerform)
+        assert_eq_str("print_raw slot", ir_c_name(built), "print_raw")
+        assert_verifies("print_raw", built)
+    }
+}
+
+// io.print_raw and io.print_raw_bytes are operations of IO.Print, and io.eprint_raw is an
+// operation of IO.Eprint (sections/04_effects.md §4.4), so each performs through its own slot
+// of the io vector, which an installed handler fills. print_raw and eprint_raw take a `Str`,
+// so a value is rendered first by an interpolation; print_raw_bytes passes its Bytes as it is.
+
+fn src_raw() -> Str {
+    #"fn main() {
+    let count = 4
+    io.print_raw("text")
+    io.eprint_raw("err")
+    io.print_raw("{count}")
+    io.eprint_raw("n={count}")
+    let buffer = Bytes.from_str("b")
+    io.print_raw_bytes(buffer)
+}
+"#
+}
+
+test "io.print_raw performs through the print_raw slot of the io vector" {
+    with handler Diag {} {
+        probe("cg_call_raw_print", src_raw())
+        let built = lower_expr(method_call_after("count", "print_raw"))
+        assert_kind("kind", built, IrKind.EffectPerform)
+        assert_shape("shape", built, "EffectPerform(FieldGet(EvidenceVector), Const)")
+        assert_eq_str("slot", ir_c_name(built), "print_raw")
+        assert_verifies("print_raw", built)
+    }
+}
+
+test "io.eprint_raw performs through the eprint_raw slot of the io vector" {
+    with handler Diag {} {
+        probe("cg_call_raw_eprint", src_raw())
+        let built = lower_expr(method_call_after("count", "eprint_raw"))
+        assert_kind("kind", built, IrKind.EffectPerform)
+        assert_shape("shape", built, "EffectPerform(FieldGet(EvidenceVector), Const)")
+        assert_eq_str("slot", ir_c_name(built), "eprint_raw")
+        assert_verifies("eprint_raw", built)
+    }
+}
+
+test "io.print_raw passes an interpolation hole as the text it formats" {
+    with handler Diag {} {
+        probe("cg_call_raw_print_int", src_raw())
+        let first = method_call_after("count", "print_raw")
+        let built = lower_expr(call_after_node(first, "print_raw"))
+        assert_eq_str("slot", ir_c_name(built), "print_raw")
+        let text = ir_kid(built, 1)
+        assert_kind("text kind", text, IrKind.CallRuntime)
+        assert_eq_str("text symbol", ir_c_name(text), "blink_str_format")
+        assert_verifies("print_raw int", built)
+    }
+}
+
+test "io.eprint_raw passes an interpolation as the one text it formats" {
+    with handler Diag {} {
+        probe("cg_call_raw_eprint_interp", src_raw())
+        let first = method_call_after("count", "eprint_raw")
+        let built = lower_expr(call_after_node(first, "eprint_raw"))
+        assert_eq_str("slot", ir_c_name(built), "eprint_raw")
+        let text = ir_kid(built, 1)
+        assert_eq_str("text symbol", ir_c_name(text), "blink_str_format")
+        assert_verifies("eprint_raw interp", built)
+    }
+}
+
+test "io.print_raw_bytes passes its Bytes as it is through the print_raw_bytes slot" {
+    with handler Diag {} {
+        probe("cg_call_raw_print_bytes", src_raw())
+        let built = lower_expr(method_call_after("buffer", "print_raw_bytes"))
+        assert_kind("kind", built, IrKind.EffectPerform)
+        assert_shape("shape", built, "EffectPerform(FieldGet(EvidenceVector), VarRef)")
+        assert_eq_str("slot", ir_c_name(built), "print_raw_bytes")
+        assert_verifies("print_raw_bytes", built)
+    }
+}
+
+// The second call of a name: the first match's node id bounds the search from below.
+fn call_after_node(after: Int, method: Str) -> Int ! IO.Print {
+    let mut i = after + 1
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no second call of '{method}'")
+    assert(false)
+    -1
+}
+
+// The net.* and term.* intrinsics the runtime publishes a call for. lower_net_call and
+// lower_term_call (src/cg_call.bl) redirect each by method name to the runtime symbol
+// c_runtime_helper spells, the same table shape lower_fs_call's fs_redirect_fn_name uses.
+//
+// `net.write`, `net.close` and `net.set_timeout` answer Void, so they are written as
+// statements rather than as the right side of a binding, the same reason
+// test_cg_call_list_hof_call.bl's for_each test reaches lower_fn instead of lower_expr.
+
+fn src_net_reads() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    let b = net.listen("localhost", 8080)
+    let c = net.accept(b)
+    let d = net.read(a, 64)
+    let e = net.read_all(a)
+    let f = net.read_bytes(a, 64)
+    let g = net.write_bytes(a, Bytes.new())
+    let _keep = [a, b, c, g]
+    let _also = [d, e]
+    let _bytes = f
+}
+"#
+}
+
+test "net.connect reaches blink_tcp_connect" {
+    with handler Diag {} {
+        run_mono(probe("net_connect", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("a"))), "blink_tcp_connect")
+    }
+}
+
+test "net.listen reaches blink_tcp_listen" {
+    with handler Diag {} {
+        run_mono(probe("net_listen", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("b"))), "blink_tcp_listen")
+    }
+}
+
+test "net.accept reaches blink_tcp_accept" {
+    with handler Diag {} {
+        run_mono(probe("net_accept", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("c"))), "blink_tcp_accept")
+    }
+}
+
+test "net.read reaches blink_tcp_read" {
+    with handler Diag {} {
+        run_mono(probe("net_read", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("d"))), "blink_tcp_read")
+    }
+}
+
+test "net.read_all reaches blink_tcp_read_all" {
+    with handler Diag {} {
+        run_mono(probe("net_read_all", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("e"))), "blink_tcp_read_all")
+    }
+}
+
+test "net.read_bytes reaches blink_tcp_read_bytes" {
+    with handler Diag {} {
+        run_mono(probe("net_read_bytes", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("f"))), "blink_tcp_read_bytes")
+    }
+}
+
+test "net.write_bytes reaches blink_tcp_write_bytes" {
+    with handler Diag {} {
+        run_mono(probe("net_write_bytes", src_net_reads()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("g"))), "blink_tcp_write_bytes")
+    }
+}
+
+fn src_net_write() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    net.write(a, "hello")
+}
+"#
+}
+
+test "a statement-position net.write reaches blink_tcp_write with no internal error" {
+    with handler Diag {} {
+        run_mono(probe("net_write", src_net_write()))
+        let before = ice_count()
+        let _b = lower_fn(fn_decl_of("main"))
+        if ice_count() != before {
+            io.println("FAIL: a statement-position net.write recorded an internal error")
+            assert(false)
+        }
+    }
+}
+
+fn src_net_close() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    net.close(a)
+}
+"#
+}
+
+test "a statement-position net.close reaches blink_tcp_close with no internal error" {
+    with handler Diag {} {
+        run_mono(probe("net_close", src_net_close()))
+        let before = ice_count()
+        let _b = lower_fn(fn_decl_of("main"))
+        if ice_count() != before {
+            io.println("FAIL: a statement-position net.close recorded an internal error")
+            assert(false)
+        }
+    }
+}
+
+fn src_net_set_timeout() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    net.set_timeout(a, 1000)
+}
+"#
+}
+
+test "a statement-position net.set_timeout reaches blink_tcp_set_timeout with no internal error" {
+    with handler Diag {} {
+        run_mono(probe("net_set_timeout", src_net_set_timeout()))
+        let before = ice_count()
+        let _b = lower_fn(fn_decl_of("main"))
+        if ice_count() != before {
+            io.println("FAIL: a statement-position net.set_timeout recorded an internal error")
+            assert(false)
+        }
+    }
+}
+
+fn src_term() -> Str {
+    #"fn main() {
+    let w = term.width()
+    let h = term.height()
+    let t = term.isatty(1)
+    let _keep = [w, h, t]
+}
+"#
+}
+
+test "term.width reaches blink_term_width" {
+    with handler Diag {} {
+        run_mono(probe("term_width", src_term()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("w"))), "blink_term_width")
+    }
+}
+
+test "term.height reaches blink_term_height" {
+    with handler Diag {} {
+        run_mono(probe("term_height", src_term()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("h"))), "blink_term_height")
+    }
+}
+
+test "term.isatty still reaches blink_term_isatty" {
+    with handler Diag {} {
+        run_mono(probe("term_isatty", src_term()))
+        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("t"))), "blink_term_isatty")
+    }
+}
+
+// Bare calls to the unix-socket family: compiler-provided names whose runtime call already
+// exists (bootstrap/runtime_unix_socket.h) and whose return type typecheck already knows.
+// The compiler's own daemon calls them, so each needs a row in the free-call table and the
+// arity backstop that row brings.
+
+// One call per name, each with the arity its runtime call takes. `unix_socket_close` answers
+// nothing and `socket_write` is called for its effect, so they sit as statements.
+fn src_sockets() -> Str {
+    #"fn main() {
+    let path = "/tmp/blink.sock"
+    let listener = unix_socket_listen(path)
+    let client = unix_socket_connect(path)
+    let conn = unix_socket_accept(listener)
+    let timed = unix_socket_accept_timeout(listener, 50)
+    let line = socket_read_line(conn)
+    socket_write(client, line)
+    unix_socket_close(client)
+    let _keep = [timed]
+}
+"#
+}
+
+fn src_accept_timeout_arity_wrong() -> Str {
+    #"fn main() {
+    let timed = unix_socket_accept_timeout(3)
+    let _keep = timed
+}
+"#
+}
+
+test "unix_socket_listen passes its path to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_listen", src_sockets())
+        let built = lower_expr(rhs_of("listener"))
+        assert_kind("kind", built, IrKind.CallRuntime)
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_unix_socket_listen")
+        assert_verifies("unix_socket_listen", built)
+    }
+}
+
+test "unix_socket_connect passes its path to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_connect", src_sockets())
+        let built = lower_expr(rhs_of("client"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_unix_socket_connect")
+        assert_verifies("unix_socket_connect", built)
+    }
+}
+
+test "unix_socket_accept passes its listener to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_accept", src_sockets())
+        let built = lower_expr(rhs_of("conn"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_unix_socket_accept")
+        assert_verifies("unix_socket_accept", built)
+    }
+}
+
+test "unix_socket_accept_timeout passes its listener and timeout to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_accept_timeout", src_sockets())
+        let built = lower_expr(rhs_of("timed"))
+        assert_shape("shape", built, "CallRuntime(VarRef, Const)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_unix_socket_accept_timeout")
+        assert_verifies("unix_socket_accept_timeout", built)
+    }
+}
+
+test "socket_read_line passes its connection to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_read_line", src_sockets())
+        let built = lower_expr(rhs_of("line"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_socket_read_line")
+        assert_verifies("socket_read_line", built)
+    }
+}
+
+test "socket_write passes its connection and text to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_write", src_sockets())
+        let built = lower_expr(free_call_after("line", "socket_write"))
+        assert_shape("shape", built, "CallRuntime(VarRef, VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_socket_write")
+        assert_verifies("socket_write", built)
+    }
+}
+
+test "unix_socket_close passes its handle to the runtime call" {
+    with handler Diag {} {
+        probe("cg_call_sock_close", src_sockets())
+        let built = lower_expr(free_call_after("line", "unix_socket_close"))
+        assert_shape("shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_unix_socket_close")
+        assert_verifies("unix_socket_close", built)
+    }
+}
+
+test "a wrong-arity unix_socket_accept_timeout call refuses rather than emit an uncompilable call" {
+    with handler Diag {} {
+        probe("cg_call_sock_accept_timeout_arity", src_accept_timeout_arity_wrong())
+        assert_ice_saying("unix_socket_accept_timeout(3)", lower_expr(rhs_of("timed")),
+            "RuntimeFreeCallArityWrong",
+            "`unix_socket_accept_timeout` takes 2 argument(s), and this call was given 1")
+    }
+}
+
+// A method call that converts one scalar to another.
+//
+// Every one of these is a single C cast, and the type it casts to is the type the CALL
+// answers, not the type the receiver has: `to_i8` narrows and `to_int` widens from the
+// same receiver, and a cast that spelled the receiver would answer both of them wrong.
+// The spelling is layout's answer for the call's own tid, so nothing here writes a C type
+// and the cast can never disagree with what the value is declared as elsewhere.
+//
+// A conversion that is not one cast is not here. `to_string` calls the standard library
+// function that renders the number, and it is pinned as a call rather than a cast so the
+// two families cannot be confused for one another.
+
+// The conversions that widen, narrow and reinterpret, each written on the receiver the
+// method is declared for.
+fn src_casts() -> Str {
+    #"fn main() {
+    let i = 7
+    let f = 1.5
+    let c: Char = 'q'
+    let w = i.to_float()
+    let t = f.to_int()
+    let n = i.to_i8()
+    let u = i.to_u8()
+    let m = i.to_i32()
+    let b = i.to_u64()
+    let back = m.to_int()
+    let p = c.to_int()
+    let _keep = [t, n.to_int(), u.to_int(), back, p]
+    let _also = [w]
+    let _more = b
+}
+"#
+}
+
+// An unsigned receiver at the widest size, converting both up to Int and down to a byte.
+// U64 is the one sized type whose values do not all fit in the Int it converts to.
+fn src_unsigned() -> Str {
+    #"fn main() {
+    let u: U64 = 9
+    let wide = u.to_int()
+    let narrow = u.to_u8()
+    let _keep = [wide, narrow.to_int()]
+}
+"#
+}
+
+// A receiver that is itself built by a statement. `unwrap` binds the carrier and guards
+// it before reading, so lowering this receiver runs two statements before the value
+// exists.
+fn src_hoisting_receiver() -> Str {
+    #"fn main() {
+    let o: Option[Int] = Some(1)
+    let hv = o.unwrap().to_float()
+    let _keep = hv
+}
+"#
+}
+
+// A conversion written with an argument it does not take. Typecheck accepts this, so the
+// count is checked here or the argument is dropped without ever being evaluated.
+fn src_long_cast() -> Str {
+    #"fn main() {
+    let i = 7
+    let w = i.to_float(1)
+    let _keep = w
+}
+"#
+}
+
+// A Char rendered as text. The character is a code point and a string is bytes, so this
+// one encodes rather than reinterprets.
+fn src_char_to_str() -> Str {
+    #"fn main() {
+    let c: Char = 'q'
+    let s = c.to_str()
+    let _keep = s
+}
+"#
+}
+
+// Rendering a number as text. This is a call into the standard library, not a cast.
+fn src_to_string() -> Str {
+    #"fn main() {
+    let i = 7
+    let f = 1.5
+    let a = i.to_string()
+    let b = f.to_string()
+    let _keep = [a, b]
+}
+"#
+}
+
+// The cast target is read off the call, so a widening conversion answers the wide type.
+test "to_float casts the receiver to the float spelling" {
+    with handler Diag {} {
+        probe("sc_f", src_casts())
+        let built = lower_expr(rhs_of("w"))
+        assert_shape("widen", built, "Cast(VarRef)")
+        assert_eq_str("target", ir_c_spelling(built), "double")
+        assert_verifies("widen", built)
+    }
+}
+
+// Float to Int truncates toward zero, which is what a plain C cast does. What is pinned
+// here is that it IS a plain cast: a rounding helper would answer a different number for
+// every value that is not already whole.
+test "to_int on a Float casts rather than calling a rounding helper" {
+    with handler Diag {} {
+        probe("sc_t", src_casts())
+        let built = lower_expr(rhs_of("t"))
+        assert_shape("truncate", built, "Cast(VarRef)")
+        assert_eq_str("target", ir_c_spelling(built), "int64_t")
+    }
+}
+
+// The narrowing conversions. Each answers its own width, and each is unsigned or signed
+// as its name says: casting to the wrong one of a pair changes what every value above
+// half the range converts to.
+test "each sized conversion casts to its own width and signedness" {
+    with handler Diag {} {
+        probe("sc_n", src_casts())
+        assert_eq_str("to_i8", ir_c_spelling(lower_expr(rhs_of("n"))), "int8_t")
+        assert_eq_str("to_u8", ir_c_spelling(lower_expr(rhs_of("u"))), "uint8_t")
+        assert_eq_str("to_i32", ir_c_spelling(lower_expr(rhs_of("m"))), "int32_t")
+        assert_eq_str("to_u64", ir_c_spelling(lower_expr(rhs_of("b"))), "uint64_t")
+    }
+}
+
+// A sized receiver widening back to Int. The receiver is an I32 here and an Int in the
+// test above, and both answer the call's type: a cast spelled from the receiver would
+// answer int32_t for this one.
+test "to_int on a sized receiver widens to the int spelling" {
+    with handler Diag {} {
+        probe("sc_w", src_casts())
+        let built = lower_expr(rhs_of("back"))
+        assert_shape("widen", built, "Cast(VarRef)")
+        assert_eq_str("target", ir_c_spelling(built), "int64_t")
+    }
+}
+
+// A Char is narrower than an Int, so this conversion widens. It is a cast and not a
+// lookup: a Char holds its own code point.
+test "to_int on a Char widens to the int spelling" {
+    with handler Diag {} {
+        probe("sc_c", src_casts())
+        let built = lower_expr(rhs_of("p"))
+        assert_shape("widen", built, "Cast(VarRef)")
+        assert_eq_str("target", ir_c_spelling(built), "int64_t")
+    }
+}
+
+// A cast is one expression. Nothing is bound and nothing runs before it, so a conversion
+// written inside a condition or an argument cannot move work out of the place it was
+// written in.
+test "a conversion hoists no statement" {
+    with handler Diag {} {
+        probe("sc_h", src_casts())
+        let _built = lower_expr(rhs_of("w"))
+        let stmts = cg_expr_take_pending(0)
+        assert_eq_str("hoisted", "{stmts.len()}", "0")
+    }
+}
+
+// A U64 receiver converts like any other sized integer. Pinned separately because U64 is
+// the only one that reaches `to_int` through the unsigned half of the table.
+test "an unsigned receiver converts both up and down" {
+    with handler Diag {} {
+        probe("sc_u", src_unsigned())
+        assert_eq_str("to_int", ir_c_spelling(lower_expr(rhs_of("wide"))), "int64_t")
+        assert_eq_str("to_u8", ir_c_spelling(lower_expr(rhs_of("narrow"))), "uint8_t")
+    }
+}
+
+// The receiver is lowered once. Lowering it a second time would run the statements it
+// hoists a second time, so a carrier would be bound and guarded twice and any call in the
+// receiver would run twice.
+test "a conversion lowers its receiver once" {
+    with handler Diag {} {
+        probe("sc_r", src_hoisting_receiver())
+        let built = lower_expr(rhs_of("hv"))
+        assert_shape("cast", built, "Cast(CarrierUnwrap(VarRef))")
+        let stmts = cg_expr_take_pending(0)
+        assert_eq_str("hoisted", "{stmts.len()}", "2")
+    }
+}
+
+// Rendering is a call, not a cast. Pinned apart from the casts because the two answer the
+// same question for different types and only one of them evaluates anything.
+test "to_string calls the library function that renders the number" {
+    with handler Diag {} {
+        probe("sc_s", src_to_string())
+        let int_call = lower_expr(rhs_of("a"))
+        let float_call = lower_expr(rhs_of("b"))
+        assert_shape("int", int_call, "CallDirect(VarRef)")
+        assert_shape("float", float_call, "CallDirect(VarRef)")
+        // Which function each reaches, not merely that each reaches one. The two render
+        // different types and the same shape, so a swapped pair would read a double out of an
+        // integer and print whatever those bits spell.
+        assert_eq_str("int renderer", ir_c_name(int_call), "blink_3std_1num_int_1to_1str")
+        assert_eq_str("float renderer", ir_c_name(float_call), "blink_3std_1num_float_1to_1str")
+    }
+}
+
+// Encoding a code point as bytes is the runtime's work: the answer is a string whose
+// length depends on the character, so no cast can produce it.
+test "to_str on a Char calls the runtime encoder" {
+    with handler Diag {} {
+        probe("sc_cs", src_char_to_str())
+        let built = lower_expr(rhs_of("s"))
+        assert_shape("encode", built, "CallRuntime(VarRef)")
+        assert_eq_str("helper", ir_c_name(built), "blink_char_to_str")
+        assert_eq_str("answers", ir_c_spelling(built), "const char*")
+        // The type the node carries is the one typecheck put on the call, not a type this
+        // stage picked. They agree today; pinning them together is what makes a later
+        // disagreement a failing test instead of a silently mistyped node.
+        assert_eq_str("answers the call's own type",
+            "{ir_tid(built)}", "{tid_of_node(rhs_of("s"))}")
+        assert_verifies("encode", built)
+    }
+}
+
+// An argument the method does not take is refused by name. Dropping it would discard
+// whatever the argument evaluates to, and a call written that way would silently do less
+// than it says.
+test "a conversion written with an argument is refused by name" {
+    with handler Diag {} {
+        probe_but("sc_a", src_long_cast(), "TypeError")
+        assert_ice_saying("arity", lower_expr(rhs_of("w")), "IntrinsicArityWrong", "takes 0 argument(s), and this call was given 1")
+    }
+}
+
+// wrapping_add/wrapping_sub/wrapping_mul on a sized int (sections/03_types.md:790-800,870-872).
+//
+// Signed overflow is undefined behavior in C, so the wrap is computed in the unsigned C
+// type at the receiver's own width, where wraparound is well defined, then cast back down
+// to the receiver's own type. One row per width and sign pins that both operands travel
+// through the unsigned type and the result comes back out as the receiver's own type.
+
+fn src_u8() -> Str {
+    #"fn main() {
+    let x: U8 = 255
+    let y = x.wrapping_add(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_i8() -> Str {
+    #"fn main() {
+    let x: I8 = 127
+    let y = x.wrapping_add(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_u32_sub() -> Str {
+    #"fn main() {
+    let x: U32 = 0
+    let y = x.wrapping_sub(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_i32_mul() -> Str {
+    #"fn main() {
+    let x: I32 = 2000000000
+    let y = x.wrapping_mul(2)
+    let _keep = y
+}
+"#
+}
+
+fn src_u16() -> Str {
+    #"fn main() {
+    let x: U16 = 0
+    let y = x.wrapping_sub(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_i16() -> Str {
+    #"fn main() {
+    let x: I16 = 30000
+    let y = x.wrapping_add(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_u64() -> Str {
+    #"fn main() {
+    let x: U64 = 0
+    let y = x.wrapping_add(1)
+    let _keep = y
+}
+"#
+}
+
+fn src_short_wrapping_call() -> Str {
+    #"fn main() {
+    let x: U8 = 1
+    let y = x.wrapping_add()
+    let _keep = y
+}
+"#
+}
+
+// Both operands, and the sum, travel through Cast(...(Binary(Cast, Cast))) - never a bare
+// Binary at the receiver's own (possibly signed) width.
+test "U8.wrapping_add casts through uint8_t and back to uint8_t" {
+    with handler Diag {} {
+        probe("wrap_u8", src_u8())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "uint8_t")
+        assert_eq_str("op", ir_c_name(ir_kid(built, 0)), "+")
+        assert_verifies("u8", built)
+    }
+}
+
+test "I8.wrapping_add casts through uint8_t and back to int8_t" {
+    with handler Diag {} {
+        probe("wrap_i8", src_i8())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "int8_t")
+        assert_verifies("i8", built)
+    }
+}
+
+test "U32.wrapping_sub casts through uint32_t and back to uint32_t" {
+    with handler Diag {} {
+        probe("wrap_u32", src_u32_sub())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "uint32_t")
+        assert_eq_str("op", ir_c_name(ir_kid(built, 0)), "-")
+        assert_verifies("u32", built)
+    }
+}
+
+test "I32.wrapping_mul casts through uint32_t and back to int32_t" {
+    with handler Diag {} {
+        probe("wrap_i32", src_i32_mul())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "int32_t")
+        assert_eq_str("op", ir_c_name(ir_kid(built, 0)), "*")
+        assert_verifies("i32", built)
+    }
+}
+
+test "U16.wrapping_sub casts through uint16_t and back to uint16_t" {
+    with handler Diag {} {
+        probe("wrap_u16", src_u16())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "uint16_t")
+        assert_eq_str("op", ir_c_name(ir_kid(built, 0)), "-")
+        assert_verifies("u16", built)
+    }
+}
+
+test "I16.wrapping_add casts through uint16_t and back to int16_t" {
+    with handler Diag {} {
+        probe("wrap_i16", src_i16())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "int16_t")
+        assert_verifies("i16", built)
+    }
+}
+
+test "U64.wrapping_add casts through uint64_t and back to uint64_t" {
+    with handler Diag {} {
+        probe("wrap_u64", src_u64())
+        let built = lower_expr(rhs_of("y"))
+        assert_shape("shape", built, "Cast(Binary(Cast(VarRef), Cast(Const)))")
+        assert_eq_str("outer type", ir_c_spelling(built), "uint64_t")
+        assert_verifies("u64", built)
+    }
+}
+
+test "wrapping_add called with the wrong argument count is refused by name" {
+    with handler Diag {} {
+        probe_but("wrap_short", src_short_wrapping_call(), "TypeError")
+        let built = lower_expr(rhs_of("y"))
+        assert_ice_saying("short", built, "IntrinsicArityWrong", "takes 1 argument(s)")
+    }
+}
+
+// `Str.as_cstr` is the one Ptr-producing method the spec states outright: a heap copy of
+// the string's bytes, made by a runtime call over the receiver and nothing else. No Blink
+// declaration answers it and no argument travels beside the receiver, so it lowers the
+// same way `scope.cstr` and a Char's `to_str` do: a runtime symbol wrapped around the
+// receiver, spelled at the tid the call itself carries.
+
+fn src_as_cstr() -> Str {
+    #"fn main() {
+    let s = "hello"
+    let raw = s.as_cstr()
+}
+"#
+}
+
+test "s.as_cstr() calls the runtime copy over the receiver, nothing else" {
+    with handler Diag {} {
+        probe("cg_call_str_as_cstr", src_as_cstr())
+        let id = lower_call(rhs_of("raw"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_strdup")
+        assert_shape("shape", id, "CallRuntime(VarRef)")
+        assert_eq_str("receiver", ir_c_name(ir_kid(id, 0)), "b_s")
+        assert_verifies("verify", id)
+    }
+}
+
+test "as_cstr answers a pointer to bytes, which is what its tid says" {
+    with handler Diag {} {
+        probe("cg_call_str_as_cstr", src_as_cstr())
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("raw"))), "uint8_t*")
+    }
+}
+
+// scope.alloc/alloc_n reached through an assignment target (`p = scope.alloc_n(4)`)
+// rather than through a `let` binding. typecheck seeds the assignment target's declared
+// type into the hint that answers the allocation's pointee (tc_infer_assigned_value), so
+// this stage sees the same tid it would see from a `let`, and builds the same SizedAlloc
+// node either way: the assignment writes the node to an existing name, but the node itself
+// does not know or care that it is not the pointer's first value.
+
+// The right-hand side of `<ident> = ...` in the probe. There is exactly one assignment in
+// each probe here, so the first one found is the one under test.
+fn assignment_rhs() -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Assignment {
+            let t = node_target(i)
+            if node_kind(t) == NodeKind.Ident { return node_value(i) }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn find_with_resource(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.WithResource && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+test "scope.alloc_n assigned into an existing pointer builds the same sized allocation as a let" {
+    with handler Diag {} {
+        let program = probe("cg_call_alloc_assign_n", #"
+fn main() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[Int] = scope.alloc()
+        p = scope.alloc_n(4)
+    }
+}
+"#)
+        run_mono(program)
+        bind_binder(binder_scope_push(), "scope", tid_of_node(find_with_resource("scope")))
+        let id = lower_call(assignment_rhs())
+        assert_kind("alloc_n via assignment", id, IrKind.SizedAlloc)
+        assert_eq_str("spelled at its own pointer type", ir_c_spelling(id), "int64_t*")
+        assert_eq_str("element is the sizeof operand", ir_c_name(id), "int64_t")
+    }
+}
+
+test "scope.alloc assigned into an existing pointer builds the same sized allocation as a let" {
+    with handler Diag {} {
+        let program = probe("cg_call_alloc_assign", #"
+fn main() {
+    with ffi.scope() as scope {
+        let mut p: Ptr[Int] = scope.alloc()
+        p = scope.alloc()
+    }
+}
+"#)
+        run_mono(program)
+        bind_binder(binder_scope_push(), "scope", tid_of_node(find_with_resource("scope")))
+        let id = lower_call(assignment_rhs())
+        assert_kind("alloc via assignment", id, IrKind.SizedAlloc)
+        assert_eq_str("spelled at its own pointer type", ir_c_spelling(id), "int64_t*")
+        assert_eq_str("element is the sizeof operand", ir_c_name(id), "int64_t")
+    }
+}
+
+// The two bare pointer constructors, `alloc_ptr[T]()` and `null_ptr[T]()`. Neither spells
+// its pointee in the call the probe writes: typecheck gives both the type `Ptr[?]` and the
+// annotation settles the element, so codegen reads it back off the call's own tid.
+//
+// `alloc_ptr` takes one zeroed cell the collector reclaims (sections/07, Pointer Operations
+// and Standalone alloc_ptr), which is the GC heap, not a scope. `null_ptr` is the pointer
+// type's own zero, cast so the C side sees a pointer and not an int.
+
+fn src_ptrs() -> Str {
+    #"@ffi.struct(header: "pair.h", name: "pair")
+type Pair {
+    a: Int
+    b: Int
+}
+
+fn main() {
+    let cell: Ptr[Int] = alloc_ptr()
+    let pair: Ptr[Pair] = alloc_ptr()
+    let byte: Ptr[U8] = alloc_ptr()
+    let none: Ptr[Int] = null_ptr()
+    let _keep = [cell.addr(), pair.addr(), byte.addr(), none.addr()]
+}
+"#
+}
+
+// No annotation: only the later argument to `take_int` says the pointee is Int.
+fn src_pinned_later() -> Str {
+    #"@ffi("labs")
+@trusted(audit: "TEST-ALLOC-PTR")
+fn take_int(p: Ptr[Int]) -> Int ! () { }
+
+fn main() {
+    let later = alloc_ptr()
+    let _keep = take_int(later)
+}
+"#
+}
+
+fn src_alloc_arity_wrong() -> Str {
+    #"fn main() {
+    let cell: Ptr[Int] = alloc_ptr(4)
+    let _keep = cell.addr()
+}
+"#
+}
+
+fn src_null_arity_wrong() -> Str {
+    #"fn main() {
+    let none: Ptr[Int] = null_ptr(0)
+    let _keep = none.addr()
+}
+"#
+}
+
+test "alloc_ptr takes one zeroed collected cell of the annotated element" {
+    with handler Diag {} {
+        probe("cg_call_alloc_ptr_int", src_ptrs())
+        let built = lower_expr(rhs_of("cell"))
+        assert_kind("kind", built, IrKind.HeapAlloc)
+        assert_shape("shape", built, "HeapAlloc")
+        assert_eq_str("spelled at its own pointer type", ir_c_spelling(built), "int64_t*")
+        assert_eq_str("element is the sizeof operand", ir_c_name(built), "int64_t")
+        assert_verifies("alloc_ptr Int", built)
+        assert_eq_str("printed", print_expr(built), "((int64_t*)blink_alloc(sizeof(int64_t)))")
+    }
+}
+
+test "alloc_ptr of a struct sizes the struct, not a word" {
+    with handler Diag {} {
+        probe("cg_call_alloc_ptr_struct", src_ptrs())
+        let built = lower_expr(rhs_of("pair"))
+        assert_kind("kind", built, IrKind.HeapAlloc)
+        assert_eq_str("pointer to the struct", ir_c_spelling(built), "{ir_c_name(built)}*")
+        assert(ir_c_name(built).contains("Pair"))
+        assert_verifies("alloc_ptr Pair", built)
+    }
+}
+
+test "alloc_ptr of a narrow element sizes that element" {
+    with handler Diag {} {
+        probe("cg_call_alloc_ptr_bracket", src_ptrs())
+        let built = lower_expr(rhs_of("byte"))
+        assert_kind("kind", built, IrKind.HeapAlloc)
+        assert_eq_str("element", ir_c_name(built), "uint8_t")
+        assert_eq_str("pointer", ir_c_spelling(built), "uint8_t*")
+        assert_verifies("alloc_ptr U8", built)
+    }
+}
+
+test "null_ptr is the pointer type's zero, cast to that pointer type" {
+    with handler Diag {} {
+        probe("cg_call_null_ptr", src_ptrs())
+        let built = lower_expr(rhs_of("none"))
+        assert_kind("kind", built, IrKind.Cast)
+        assert_shape("shape", built, "Cast(Const)")
+        assert_eq_str("spelling", ir_c_spelling(built), "int64_t*")
+        assert_verifies("null_ptr", built)
+        assert_eq_str("printed", print_expr(built), "((int64_t*)(0))")
+    }
+}
+
+test "alloc_ptr whose pointee a later use pins sizes the pinned type" {
+    with handler Diag {} {
+        probe("cg_call_alloc_ptr_pinned", src_pinned_later())
+        let built = lower_expr(rhs_of("later"))
+        assert_kind("kind", built, IrKind.HeapAlloc)
+        assert_eq_str("element", ir_c_name(built), "int64_t")
+        assert_eq_str("pointer", ir_c_spelling(built), "int64_t*")
+        assert_verifies("alloc_ptr pinned later", built)
+    }
+}
+
+test "a wrong-arity alloc_ptr call refuses rather than emit an uncompilable call" {
+    with handler Diag {} {
+        probe("cg_call_alloc_ptr_arity", src_alloc_arity_wrong())
+        assert_ice_saying("alloc_ptr(4)", lower_expr(rhs_of("cell")), "RuntimeFreeCallArityWrong",
+            "`alloc_ptr` takes 0 argument(s), and this call was given 1")
+    }
+}
+
+test "a wrong-arity null_ptr call refuses rather than emit an uncompilable call" {
+    with handler Diag {} {
+        probe("cg_call_null_ptr_arity", src_null_arity_wrong())
+        assert_ice_saying("null_ptr(0)", lower_expr(rhs_of("none")), "RuntimeFreeCallArityWrong",
+            "`null_ptr` takes 0 argument(s), and this call was given 1")
+    }
+}
+
+// An `@ffi` binding whose Blink name gives the C name of its symbol has no wrapper, so the
+// call names the symbol itself. A `Ptr[T]` passed to its `Ptr[Void]` parameter must still
+// cross as `void *` (07 *A `Ptr` at an `@ffi` Call*): the call casts that argument, and only
+// that one, to the one spelling layout gives an erased pointer.
+
+fn src_direct() -> Str {
+    #"@ffi("blink_str_count_cps")
+@trusted(audit: "CPS")
+fn str_count_cps(p: Ptr[Void], n: Int) -> Int ! () {}
+
+@trusted(audit: "CPS")
+fn count(c: Ptr[I64]) -> Int {
+    let counted = str_count_cps(c, 8)
+    counted
+}
+
+fn main() {}
+"#
+}
+
+test "a direct @ffi call casts the coerced Ptr argument to the erased pointer spelling" {
+    with handler Diag {} {
+        let _ = probe("cg_call_ffi_direct_erase", src_direct())
+        let call = lower_expr(rhs_of("counted"))
+        assert(call >= 0)
+        assert_verifies("counted", call)
+        assert_kind("counted", call, IrKind.CallDirect)
+        assert_eq(ir_kid_count(call), 2)
+        let p = ir_kid(call, 0)
+        assert_kind("p", p, IrKind.Cast)
+        assert_eq_str("p", ir_c_spelling(p), erased_pointer_spelling())
+        let n = ir_kid(call, 1)
+        assert(n >= 0)
+        assert(ir_c_spelling(n) != erased_pointer_spelling())
+    }
+}
+
+// The FFI surface's calls: the scope a `with` opens, the three operations that put a
+// pointer under it, and the two ways a program reaches into what a pointer addresses.
+//
+// Every one of these is a C-level operation with no Blink body anywhere, so the stage has
+// to build each out of IR nodes and the runtime's own symbols. What decides the shape of
+// each is the tid the call carries: the scope is a runtime handle, `cstr` and `take` are
+// runtime calls over it, pointer arithmetic is arithmetic on the receiver's own pointer
+// type, and a field reached through a pointer is a dereference and then the field.
+//
+// The two allocators take room for a type they never spell themselves: the pointee comes
+// back off the call's own tid, `Ptr[T]`, which typecheck already resolved from whatever
+// expected the call (a `let` annotation here) before codegen runs. `SizedAlloc` is the one
+// IR node built from that tid rather than the written source, carrying the element as the
+// sizeof operand the printer writes and the scope and count as its two kids.
+
+// A call written after `anchor`, named by the method it spells. The stdlib graph spells
+// `ffi.scope` in its own libc module, so a scan from the top of the program could answer
+// with a node this probe did not write; starting at the probe's own binding cannot.
+// The probe source, with the name the `with` binds made visible to the stage. The probe's
+// own frame holds the parameters and the `let`s of each function, and a resource binder is
+// neither, so its name is bound here. The tid is the one the RESOURCE NODE carries, which
+// is the tid the statement stage binds the name at when it opens the block; the tid of the
+// expression the resource evaluates to is a second channel, and for a handler resource the
+// two differ, so binding through that one would make this probe a different program.
+//
+// Two of this probe's lines are programs the front end refuses: `stepped_void` steps a
+// `Ptr[Void]` and `stepped_home` steps a `Ptr[CFile]`, and `offset` needs a pointee C gives
+// a size so the stride is a `sizeof` C can write. That refusal is the same rule the two
+// stride rows below measure in the stage, so the shapes stay where they are and the one
+// expected name is allowed through rather than the rows losing their subject. The stage's
+// own ICE backstop, which those rows assert, is what a tid built by hand still reaches.
+fn probe_ffi() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe_but("cg_call_ffi_scope", src_ffi(), "FfiOffsetUnknownStride")
+        bind_binder(binder_scope_push(), "scope", tid_of_node(with_resource_of("scope")))
+    }
+}
+
+fn with_resource_of(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.WithResource && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe binds no resource named '{name}'")
+    assert(false)
+    -1
+}
+
+
+fn src_ffi() -> Str {
+    #"@ffi.struct(header: "poll.h", name: "pollfd")
+type Pollfd { fd: I32, events: I16, revents: I16 }
+
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+
+@trusted(audit: "cg-call-ffi-test")
+fn go() {
+    let anchor = 1
+    with ffi.scope() as scope {
+        let text = scope.cstr("hello")
+        let kept = scope.take(text)
+        let sized: Ptr[Pollfd] = scope.alloc_n(2)
+        let one: Ptr[Pollfd] = scope.alloc()
+        let next = sized.offset(1)
+        let stepped = kept.offset(1)
+        let blank: Ptr[Void] = null_ptr[Void]()
+        let stepped_void = blank.offset(1)
+        let home: Ptr[CFile] = scope.alloc_n(1)
+        let stepped_home = home.offset(1)
+        let got = next.fd.read()
+        next.fd.write(7)
+        let whole = next.deref()
+        let byte = kept.deref()
+        let plain: Ptr[Int] = scope.alloc()
+        let plain_write = plain.write(9)
+        let _keep = [kept.is_null(), one.is_null(), got.to_int() == 0, next.is_null()]
+    }
+}
+
+@trusted(audit: "cg-call-ffi-test")
+fn peek(b: Bytes) -> Int {
+    let seen = b.with_ptr(fn(p: Ptr[U8]) -> Int {
+        let q = p
+        1
+    })
+    seen
+}
+
+fn main() { go() }
+"#
+}
+
+// ── The scope itself ──────────────────────────────────────────────────────
+
+test "ffi.scope opens the arena with the runtime call that answers one" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(method_call_after("anchor", "scope"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_ffi_scope_new")
+        assert_shape("shape", id, "CallRuntime")
+        assert_verifies("verify", id)
+    }
+}
+
+test "the scope is spelled at the type its own tid carries, not at the pointer it holds" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(method_call_after("anchor", "scope"))
+        assert_eq_str("spelling", ir_c_spelling(id), "blink_list*")
+    }
+}
+
+
+// ── The two operations that put a pointer under the scope ─────────────────
+
+test "scope.cstr copies the text into the arena through the runtime call" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("text"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_ffi_scope_cstr")
+        assert_shape("shape", id, "CallRuntime(VarRef, Const)")
+        assert_eq_str("receiver", ir_c_name(ir_kid(id, 0)), "b_scope")
+        assert_verifies("verify", id)
+    }
+}
+
+test "scope.cstr answers a pointer to bytes, which is what its tid says" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("text"))), "uint8_t*")
+    }
+}
+
+test "scope.take releases the pointer from the arena and answers it back" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("kept"))
+        assert_kind("kind", id, IrKind.CallRuntime)
+        assert_eq_str("symbol", ir_c_name(id), "blink_ffi_scope_take")
+        assert_shape("shape", id, "CallRuntime(VarRef, VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "take keeps the pointee its argument had, so its spelling is the argument's" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("kept"))), "uint8_t*")
+    }
+}
+
+// ── The two allocators ──────────────────────────────────────────────────────
+
+test "scope.alloc_n is a sized allocation of as many cells as its argument says" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("sized"))
+        assert_kind("kind", id, IrKind.SizedAlloc)
+        assert_eq_str("spelled at its own pointer type", ir_c_spelling(id), "blink_4Pollfd*")
+        assert_eq_str("element is the sizeof operand", ir_c_name(id), "blink_4Pollfd")
+        assert_shape("shape", id, "SizedAlloc(VarRef, Const)")
+        assert_eq_str("scope comes first", ir_c_name(ir_kid(id, 0)), "b_scope")
+        assert_eq_str("count is the argument", ir_c_name(ir_kid(id, 1)), "2")
+        assert_verifies("verify", id)
+    }
+}
+
+test "scope.alloc is a sized allocation of exactly one cell" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("one"))
+        assert_kind("kind", id, IrKind.SizedAlloc)
+        assert_eq_str("spelled at its own pointer type", ir_c_spelling(id), "blink_4Pollfd*")
+        assert_eq_str("element is the sizeof operand", ir_c_name(id), "blink_4Pollfd")
+        assert_shape("shape", id, "SizedAlloc(VarRef, Const)")
+        assert_eq_str("count is one cell", ir_c_name(ir_kid(id, 1)), "1")
+        assert_verifies("verify", id)
+    }
+}
+
+// ── Pointer arithmetic ────────────────────────────────────────────────────
+
+test "Ptr.offset is arithmetic on the receiver's own pointer type" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("next"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("operator", ir_c_name(id), "+")
+        assert_shape("shape", id, "Binary(VarRef, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+// C steps a pointer by the size of what it points at, so the pointee is the whole of what
+// makes the arithmetic right. The spelling is pinned to the literal the foreign header
+// declares, not compared with the receiver's: the two come from one tid through one
+// memoized layout, so comparing them is an identity that no wrong spelling can fail.
+test "the step of the arithmetic is the pointee the foreign header declares" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("next"))), "blink_4Pollfd*")
+    }
+}
+
+// The stride is the pointee's size, so a pointer at a type with no size has no stride C
+// can step by. `void*` has none: C refuses the arithmetic or steps by a byte, which is a
+// wrong answer written in the shape of a right one.
+test "Ptr.offset refuses when nothing declares the size of what the pointer addresses" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_ice_saying("stride", lower_call(rhs_of("stepped_void")), "PointerStrideUnknown",
+            "no foreign header lays out")
+    }
+}
+
+// ── Reading through the pointer by itself ─────────────────────────────────
+
+// `p.deref()` reads the pointee with no field to read after: the value the call answers
+// with IS the pointee, so it is the same dereference `p.f` reads through, with nothing
+// wrapped around it.
+test "Ptr.deref reads the pointee by dereferencing the pointer" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("whole"))
+        assert_kind("kind", id, IrKind.Unbox)
+        assert_shape("shape", id, "Unbox(VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+// The pointee's own width, not the pointer's: a foreign struct dereferences to its own
+// unstarred spelling, the same one a field read through it already reads at.
+test "a dereferenced foreign struct is spelled at its own type, not the pointer's" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("whole"))), "blink_4Pollfd")
+    }
+}
+
+// A scalar pointee dereferences the same way: the value answered is the scalar itself,
+// not a pointer to it.
+test "a dereferenced scalar answers the scalar, not a pointer to it" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("byte"))), "uint8_t")
+    }
+}
+
+// `deref` takes no argument (its whole answer comes from the receiver's own tid), so a
+// call written with one is refused twice over: typecheck's own arity table rejects it
+// before codegen ever runs, and codegen declines it by name rather than build it wrong if
+// it were ever reached anyway.
+fn probe_deref_wrong_arity() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe_but("cg_call_ffi_scope_deref_arity", src_deref_wrong_arity(), "TypeError")
+        bind_binder(binder_scope_push(), "scope", tid_of_node(with_resource_of("scope")))
+    }
+}
+
+fn src_deref_wrong_arity() -> Str {
+    #"fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[Int] = scope.alloc()
+        let bad = p.deref(1)
+    }
+}
+"#
+}
+
+test "p.deref with an argument is refused by name, not built silently" {
+    with handler Diag {} {
+        probe_deref_wrong_arity()
+        assert_ice_saying("deref arity", lower_call(rhs_of("bad")), "IntrinsicArityWrong",
+            "takes 0 argument(s)")
+    }
+}
+
+// An @ffi.opaque handle names a C type whose LAYOUT the header withholds, which is the
+// point of declaring it opaque. Typecheck tests the @ffi.struct annotation itself, and this
+// stage has to test the same thing: a type C does not lay out has no size the header fixes,
+// so stepping by it would emit a program different from the one that typechecked. The
+// pointee is spelled opaque rather than as a plain Blink record because a plain record is
+// not an FFI-compatible pointee at all, and the front end now says so first.
+test "a pointer at an opaque handle no header lays out has no stride either" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_ice_saying("opaque stride", lower_call(rhs_of("stepped_home")), "PointerStrideUnknown",
+            "no foreign header lays out")
+    }
+}
+
+// Every accepting call in the family, lowered in one probe, with the internal-error count
+// read before and after. A stage that reaches for a type a node does not carry reports a
+// compiler bug, and a report raised while merely TESTING the shape of a receiver would be
+// a bug the program does not have: the count is what proves no test on this path reports.
+test "lowering the accepted FFI calls reports no internal error" {
+    with handler Diag {} {
+        probe_ffi()
+        let before = ice_count()
+        let _ = lower_call(method_call_after("anchor", "scope"))
+        let _ = lower_call(rhs_of("text"))
+        let _ = lower_call(rhs_of("kept"))
+        let _ = lower_call(rhs_of("sized"))
+        let _ = lower_call(rhs_of("one"))
+        let _ = lower_call(rhs_of("next"))
+        let _ = lower_call(rhs_of("got"))
+        let _ = lower_call(rhs_of("whole"))
+        let _ = lower_call(rhs_of("byte"))
+        let _ = lower_call(rhs_of("plain"))
+        let _ = lower_call(method_call_after("kept", "is_null"))
+        assert_eq_str("ice count", "{ice_count()}", "{before}")
+    }
+}
+
+// ── A field reached through a pointer ─────────────────────────────────────
+
+test "a field read through a pointer dereferences first and reads the field second" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(rhs_of("got"))
+        assert_kind("kind", id, IrKind.FieldGet)
+        assert_eq_str("field", ir_c_name(id), "b_fd")
+        assert_shape("shape", id, "FieldGet(Unbox(VarRef))")
+        assert_verifies("verify", id)
+    }
+}
+
+// The field's own width, not the pointer's and not the machine word's. A read spelled at
+// any other width would take the wrong bytes out of the struct the foreign header laid out.
+test "the read is spelled at the field's declared width" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_eq_str("spelling", ir_c_spelling(lower_call(rhs_of("got"))), "int32_t")
+    }
+}
+
+// A store is a statement. The IR says so itself: it refuses a statement in every slot that
+// asks for a value, and a method call reaches the printer through one of those slots. So a
+// store built here could only ever be C the printer has to reject, and the refusal names
+// the stage that holds the slot a store fits.
+test "a field written through a pointer refuses: a store is a statement, not a value" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_ice_saying("write", lower_call(method_call_after("got", "write")), "FieldStoreNotAValue",
+            "a store is a statement")
+    }
+}
+
+// A plain `p.write(v)` reaches the same offset/is_null dispatch as every other Ptr method,
+// and nothing there answers `write` either: the store itself is built in statement position
+// (test_cg_stmt_ptr_write.bl), so a value slot still has no lowering for it, under the
+// ordinary "not built" refusal rather than a name of its own.
+test "a plain pointer written through a value slot refuses: write has no lowering there either" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_ice_saying("plain write", lower_call(method_call_after("plain", "write")), "CodegenStageNotBuilt",
+            "not built")
+    }
+}
+
+// ── Ptr.is_null ────────────────────────────────────────────────────────────
+
+test "Ptr.is_null compares the pointer against the literal zero" {
+    with handler Diag {} {
+        probe_ffi()
+        let id = lower_call(method_call_after("kept", "is_null"))
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("operator", ir_c_name(id), "==")
+        assert_shape("shape", id, "Binary(VarRef, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "is_null answers Bool regardless of what the pointer points at" {
+    with handler Diag {} {
+        probe_ffi()
+        // Bool's own local spelling is "int" (src/layout.bl:742), not C's `bool` — the same
+        // spelling every other TYPE_BOOL comparison in this codebase carries.
+        assert_eq_str("spelling", ir_c_spelling(lower_call(method_call_after("kept", "is_null"))), "int")
+    }
+}
+
+// ── The one call whose body is inlined, not run through the runtime ───────
+
+// `with_ptr` hands its body a pointer into the buffer and answers what the body computed.
+// There is no closure to build or call back into: the pointer's own let, the destination
+// the body assigns into, and the body itself all go through the pending buffer ahead of
+// this expression, in that order, and the call reads back the destination the body filled.
+test "Bytes.with_ptr binds the pointer, then inlines the body into the destination it reads" {
+    with handler Diag {} {
+        probe_ffi()
+        let before = current_binder_scope()
+        let built = lower_call(rhs_of("seen"))
+        let after = current_binder_scope()
+        let stmts = cg_expr_take_pending(0)
+        assert_eq_str("hoisted count", "{stmts.len()}", "3")
+
+        let bind = stmts.get(0).unwrap()
+        // blink_bytes_ptr is `return b->data;` in the runtime (bootstrap/runtime_core.h), and
+        // that helper landed after gen0 was pinned, so gen1 building against gen0's runtime.h
+        // has no declaration for it. The field is read straight off the receiver instead, but
+        // the receiver's own C type is already the pointer (blink_bytes*), so it is dereferenced
+        // first through handle_pointee_spelling: an unwrapped FieldGet would print '.' where C
+        // needs '->'.
+        assert_shape("pointer bind", bind, "Let(FieldGet(Unbox(VarRef)))")
+        let read = ir_kid(bind, 0)
+        assert_eq_str("accessor", ir_c_name(read), "data")
+        assert_eq_str("accessor spelling", ir_c_spelling(bind), "uint8_t*")
+        assert_eq_str("dereferenced receiver spelling", ir_c_spelling(ir_kid(read, 0)), "blink_bytes")
+
+        let dest_decl = stmts.get(1).unwrap()
+        assert_shape("destination declared, not yet assigned", dest_decl, "Let")
+
+        let body = stmts.get(2).unwrap()
+        assert_shape("body assigns into the destination", body,
+            "Block(Let(VarRef), Assign(VarRef, Const))")
+
+        assert_kind("result", built, IrKind.VarRef)
+        assert_eq_str("result reads the destination the body assigned",
+            ir_c_name(built), ir_c_name(dest_decl))
+        assert_verifies("bind", bind)
+        assert_verifies("body", body)
+        assert_verifies("result", built)
+
+        // The pointer's own binder scope opened and closed around the body: the caller's
+        // scope is what is on top once the call returns, exactly as it was before the call.
+        assert_eq_str("binder scope balanced", "{after}", "{before}")
+    }
+}
+
+// A closure literal is still what is inlined even at the wrong arity, but with_ptr's
+// pointer is the ONLY thing this stage has to bind, so a second parameter has nothing to
+// bind it to. Typecheck reports it first; the stage still refuses it.
+test "Bytes.with_ptr refuses the wrong arity: with_ptr binds exactly one parameter" {
+    with handler Diag {} {
+        probe_but("cg_call_ffi_scope_arity", src_wrong_arity_with_ptr(), "TypeError")
+        assert_ice_saying("with_ptr", lower_call(rhs_of("seen")), "PointerBodyNotLowered",
+            "one-parameter closure literal")
+    }
+}
+
+// ── A call written with its own bracketed type argument ───────────────────
+
+// `scope.alloc[U8]()` carries its pointee in brackets rather than from an annotation, so it
+// is its own probe rather than a new let folded into the shared fixture.
+fn probe_ffi_type_arg() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe("cg_call_ffi_scope_type_arg", src_ffi_type_arg())
+        bind_binder(binder_scope_push(), "scope", tid_of_node(with_resource_of("scope")))
+    }
+}
+
+fn src_ffi_type_arg() -> Str {
+    #"@trusted(audit: "cg-call-ffi-test")
+fn go() {
+    with ffi.scope() as scope {
+        let bracketed = scope.alloc[U8]()
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+test "scope.alloc[U8]() builds the same sized allocation as the annotated form" {
+    with handler Diag {} {
+        probe_ffi_type_arg()
+        assert_kind("bracketed alloc", lower_call(rhs_of("bracketed")), IrKind.SizedAlloc)
+    }
+}
+
+// The plain, unbracketed call takes its pointee from the annotation and must build too.
+test "scope.alloc() with no bracket still builds" {
+    with handler Diag {} {
+        probe_ffi()
+        assert_kind("plain alloc", lower_call(rhs_of("one")), IrKind.SizedAlloc)
+    }
+}
+
+fn src_wrong_arity_with_ptr() -> Str {
+    #"@trusted(audit: "cg-call-ffi-test")
+fn peek(b: Bytes) -> Int {
+    let seen = b.with_ptr(fn(p: Ptr[U8], q: Ptr[U8]) -> Int {
+        let r = p
+        let s = q
+        1
+    })
+    seen
+}
+
+fn main() {}
+"#
+}
+
+// `p.offset(i)` over a primitive pointee is C pointer arithmetic on the receiver's own C
+// type, so C steps by `sizeof` the pointee: `int32_t* + i` moves four bytes a cell. A byte
+// offset, or arithmetic on a pointer spelled as one word, would compute an address C never
+// meant. The step is right exactly when the arithmetic is a `+` spelled at the pointee's
+// own pointer type, so that is what each row pins.
+
+// `void_step` is refused by the front end on purpose (C has no `sizeof(void)`); the stage's
+// own backstop for it is the last row.
+fn probe_steps() ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe_but("cg_call_ptr_offset_primitive", src_steps(), "FfiOffsetUnknownStride")
+        bind_binder(binder_scope_push(), "scope", tid_of_node(with_resource_of("scope")))
+    }
+}
+
+
+fn src_steps() -> Str {
+    #"@trusted(audit: "cg-call-ptr-offset-primitive-test")
+fn go() {
+    with ffi.scope() as scope {
+        let ints: Ptr[I32] = scope.alloc_n(4)
+        let int_step = ints.offset(2)
+        let bytes: Ptr[U8] = scope.alloc_n(4)
+        let byte_step = bytes.offset(2)
+        let wides: Ptr[Int] = scope.alloc_n(4)
+        let wide_step = wides.offset(2)
+        let reals: Ptr[Float] = scope.alloc_n(4)
+        let real_step = reals.offset(2)
+        let ptrs: Ptr[Ptr[I32]] = scope.alloc_n(4)
+        let ptr_step = ptrs.offset(2)
+        let blank: Ptr[Void] = null_ptr[Void]()
+        let void_step = blank.offset(1)
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn assert_steps_at(name: Str, spelling: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        probe_steps()
+        let id = lower_call(rhs_of(name))
+        assert_kind("{name} kind", id, IrKind.Binary)
+        assert_eq_str("{name} operator", ir_c_name(id), "+")
+        assert_shape("{name} shape", id, "Binary(VarRef, Const)")
+        assert_eq_str("{name} spelling", ir_c_spelling(id), spelling)
+        assert_verifies("{name} verify", id)
+    }
+}
+
+test "an I32 offset is arithmetic on int32_t*" {
+    assert_steps_at("int_step", "int32_t*")
+}
+
+test "a U8 offset is arithmetic on uint8_t*" {
+    assert_steps_at("byte_step", "uint8_t*")
+}
+
+test "an Int offset is arithmetic on int64_t*" {
+    assert_steps_at("wide_step", "int64_t*")
+}
+
+test "a Float offset is arithmetic on double*" {
+    assert_steps_at("real_step", "double*")
+}
+
+test "a pointer offset is arithmetic on a pointer to the pointer" {
+    assert_steps_at("ptr_step", "int32_t**")
+}
+
+test "a Void offset that reaches the stage is refused, not stepped by a byte" {
+    with handler Diag {} {
+        probe_steps()
+        assert_ice_saying("void stride", lower_call(rhs_of("void_step")), "PointerStrideUnknown",
+            "no foreign header lays out")
+    }
+}
+
+// A Channel keeps each element inline in its ring, and the runtime answers "closed and
+// empty" through recv's return value, never through the element's bits, so no element needs
+// a box. Send and recv pass the element by address, and recv and the for-in drain share one
+// take, so the three can never disagree about what a slot holds.
+
+fn src_chan() -> Str {
+    #"fn main() {
+    let ch: Channel[Int] = channel.new[Int](buffer: 4)
+    ch.send(0)
+    let got = ch.recv()
+    let _keep = [got]
+}
+"#
+}
+
+test "a send passes the element by address, with the closed-channel panic message, file and line" {
+    with handler Diag {} {
+        probe("cg_call_chan_send_box", src_chan())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(method_call_after("ch", "send"))
+        let pending = cg_expr_take_pending(mark)
+        assert_eq_str("refusals", "{ice_count()}", "0")
+        assert_eq_str("symbol", ir_c_name(built), "blink_channel_send_value_parts")
+        assert_eq_str("pending", "{pending.len()}", "1")
+        assert_shape("element", pending.get(0).unwrap(), "Let(Const)")
+        assert_shape("shape", built, "CallRuntime(VarRef, Unary(VarRef), Const, Const, Const)")
+        assert_verifies("send", built)
+    }
+}
+
+test "recv fills a local, tests the runtime's answer, then builds the Option" {
+    with handler Diag {} {
+        probe("cg_call_chan_recv", src_chan())
+        let mark = cg_expr_pending_count()
+        let built = lower_expr(node_value(let_node_of("got")))
+        let pending = cg_expr_take_pending(mark)
+        assert_eq_str("refusals", "{ice_count()}", "0")
+        assert_eq_str("pending", "{pending.len()}", "3")
+        assert_shape("element", pending.get(0).unwrap(), "Let")
+        assert_shape("held", pending.get(1).unwrap(), "Let")
+        let choose = pending.get(2).unwrap()
+        assert_kind("choose", choose, IrKind.If)
+        assert_shape("test", ir_kid(choose, 0), "CallRuntime(VarRef, Unary(VarRef))")
+        assert_eq_str("symbol", ir_c_name(ir_kid(choose, 0)), "blink_channel_recv_value")
+        assert_kind("answer", built, IrKind.VarRef)
+    }
+}
+
+test "the channel take fills the element local before it tests the answer" {
+    with handler Diag {} {
+        probe("cg_call_chan_take", src_chan())
+        let ch = lower_expr(node_obj(method_call_after("ch", "recv")))
+        let t = cg_call_channel_take(let_node_of("got"), TYPE_INT, ch)
+        assert_shape("take", t.take, "Let")
+        assert_kind("closed", t.closed, IrKind.Unary)
+        assert_shape("closed", t.closed, "Unary(CallRuntime(VarRef, Unary(VarRef)))")
+        assert_shape("element", t.element, "VarRef")
+    }
+}
