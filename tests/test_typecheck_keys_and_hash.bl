@@ -1,0 +1,1878 @@
+// How the checker judges map keys, set elements and Hash. The sections share one file so that
+// the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+import std.process.{ProcessResult}
+import typecheck_probe_helpers.{
+    typecheck_source, expect, report, sh, probe_diag_names, assert_names,
+}
+import std.fs
+import std.io
+import compile_test_helpers
+
+// A tuple is Hash when every element is (sections/03_types.md *Hash Contract and Seeding*), so a
+// derived Hash refuses a tuple field only when an element is not Hash, and names the tuple as
+// written. A generic tuple field is asked at each instance. Eq on the same field reads `==`.
+
+// Each error as "name: message".
+fn printed_errors(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_derived_hash_tuple_field_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+test "a tuple field of Hash elements is a derived Hash field" {
+    let src = "@derive(Eq, Hash)\ntype TupleHashOk \{\n    p: (Int, (Str, Bool))\n}\n@derive(Eq, Hash)\ntype TupleHashOkChoice \{\n    Dot((Int, Char))\n    Empty\n}\nfn main() \{\n}\n"
+    assert_eq(printed_errors(src).len(), 0)
+}
+
+test "a tuple field with a Float element is not a derived Hash field" {
+    let src = "@derive(Eq, Hash)\ntype TupleHashFloat \{\n    p: (Int, Float)\n}\nfn main() \{\n}\n"
+    let errs = printed_errors(src)
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert(e.contains("NonDerivableTrait"), e)
+    assert(e.contains("field `p` has type `(Int, Float)` which does not implement Hash"), e)
+}
+
+test "a variant payload tuple with a List element is not a derived Hash field" {
+    let src = "@derive(Eq, Hash)\ntype TupleHashListChoice \{\n    Many((Int, List[Int]))\n    Empty\n}\nfn main() \{\n}\n"
+    let errs = printed_errors(src)
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert(e.contains("NonDerivableTrait"), e)
+    assert(e.contains("has type `(Int, List[Int])` which does not implement Hash"), e)
+}
+
+test "a derived Eq takes a tuple field with a Float element" {
+    let src = "@derive(Eq)\ntype TupleEqFloat \{\n    p: (Int, Float)\n}\nfn main() \{\n}\n"
+    assert_eq(printed_errors(src).len(), 0)
+}
+
+test "a generic tuple field is judged at each instance" {
+    let head = "@derive(Eq, Hash)\ntype TupleHashOf[T] \{\n    v: (T, Int)\n}\n"
+    assert_eq(printed_errors("{head}fn main() \{\n    let m: Map[TupleHashOf[Str], Int] = Map.new()\n}\n").len(), 0)
+    let errs = printed_errors("{head}fn main() \{\n    let m: Map[TupleHashOf[Float], Int] = Map.new()\n}\n")
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert(e.contains("MapKeyNotHashable"), e)
+    assert(e.contains("`TupleHashOf[Float]` does not implement Hash"), e)
+}
+
+// sections/03_types.md §3.6 "Non-hashable keys and elements in general": a generic body is
+// checked once, from its written bounds, so a fn that keys a Map or Set by its type parameter
+// writes `K: Hash`. A generic fn that passes its own type parameter on to such a fn (bare, in a
+// tuple, or in a @derive(Hash, Eq) type) must then write the bound too: its call is E0306, which
+// names Hash, and its own callers are not judged in its place. This holds through any depth of
+// calls and through recursion, in any declaration order. Each refused row has an accepted
+// control, so a check that refuses every nested key cannot pass.
+
+// Every error as `Name@line: message`, one per line, in report order.
+fn probe(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}@{d.line}: {d.message}") }
+        }
+        out.join("\n")
+    }
+}
+
+
+let generic_call_types = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\n"
+
+let wrap_set = "fn wrap[K: Hash](k: K) -> Int \{\n    let mut s = Set()\n    s.insert(k)\n    s.len()\n}\n"
+let wrap_map = "fn wrap[K: Hash](k: K) -> Int \{\n    let mut m = Map()\n    m.insert(k, 1)\n    m.len()\n}\n"
+let wrap_written = "fn wrap[K: Hash](k: K) -> Int \{\n    let mut s: Set[K] = Set()\n    s.insert(k)\n    s.len()\n}\n"
+
+// The program `fns`, then a last line `main` that calls `outer` with `arg`.
+fn generic_call_src(fns: Str, arg: Str) -> Str {
+    "{generic_call_types}{fns}fn main() \{ assert(outer({arg}) >= 0) }\n"
+}
+
+fn unbound(tp: Str, f: Str) -> Str { "`{tp}` does not satisfy the Hash bound on type parameter K of {f}: `{tp}` has no Hash bound" }
+
+let outer_bare = "fn outer[T](t: T) -> Int \{ wrap(t) }\n"
+let outer_bound = "fn outer[T: Hash](t: T) -> Int \{ wrap(t) }\n"
+
+// `fns` is refused with `want` at any argument; `ok_fns`, with the bound written, is accepted.
+fn refused_at_caller(stem: Str, fns: Str, want: Str, ok_fns: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    expect(stem, probe(stem, generic_call_src(fns, "HWidget \{ id: 1 }")), want)
+    expect("{stem} control", probe("{stem}_ok", generic_call_src(ok_fns, "HWidget \{ id: 1 }")), "")
+}
+
+test "a type parameter passed to an inferred Set element is refused at the outer body's call" {
+    refused_at_caller("tc_nkey_set", "{wrap_set}{outer_bare}", "TraitBoundNotSatisfied@9: {unbound("T", "wrap")}", "{wrap_set}{outer_bound}")
+}
+
+test "a type parameter passed to an inferred Map key is refused at the outer body's call" {
+    refused_at_caller("tc_nkey_map", "{wrap_map}{outer_bare}", "TraitBoundNotSatisfied@9: {unbound("T", "wrap")}", "{wrap_map}{outer_bound}")
+}
+
+test "a type parameter passed to a written Set element is refused at the outer body's call" {
+    refused_at_caller("tc_nkey_written", "{wrap_written}{outer_bare}", "TraitBoundNotSatisfied@9: {unbound("T", "wrap")}", "{wrap_written}{outer_bound}")
+}
+
+test "a Hash bound reaches through three calls in either declaration order" {
+    let mid = "fn mid[U: Hash](u: U) -> Int \{ wrap(u) }\n"
+    let outer = "fn outer[T](t: T) -> Int \{ mid(t) }\n"
+    let outer_ok = "fn outer[T: Hash](t: T) -> Int \{ mid(t) }\n"
+    let want = "`T` does not satisfy the Hash bound on type parameter U of mid: `T` has no Hash bound"
+    refused_at_caller("tc_nkey_depth", "{wrap_set}{mid}{outer}", "TraitBoundNotSatisfied@10: {want}", "{wrap_set}{mid}{outer_ok}")
+    refused_at_caller("tc_nkey_depth_rev", "{outer}{mid}{wrap_set}", "TraitBoundNotSatisfied@4: {want}", "{outer_ok}{mid}{wrap_set}")
+}
+
+test "a type parameter passed in a tuple is refused at the outer body's call" {
+    refused_at_caller("tc_nkey_tuple", "{wrap_set}fn outer[T](t: T) -> Int \{ wrap((t, 1)) }\n", "TraitBoundNotSatisfied@9: `(T, Int)` does not satisfy the Hash bound on type parameter K", "{wrap_set}fn outer[T: Hash](t: T) -> Int \{ wrap((t, 1)) }\n")
+}
+
+test "a type parameter passed in a derived Hash type is refused at the outer body's call" {
+    let boxed = "@derive(Hash, Eq)\ntype Boxed[A] \{ v: A }\n"
+    refused_at_caller("tc_nkey_boxed", "{wrap_set}{boxed}fn outer[T](t: T) -> Int \{ wrap(Boxed \{ v: t }) }\n", "TraitBoundNotSatisfied@11: `Boxed[T]` does not satisfy the Hash bound on type parameter K", "{wrap_set}{boxed}fn outer[T: Hash](t: T) -> Int \{ wrap(Boxed \{ v: t }) }\n")
+}
+
+test "a type parameter passed through a local fn value is refused at the outer body's call" {
+    let outer = "fn outer[T](t: T) -> Int \{\n    let g = wrap\n    g(t)\n}\n"
+    let outer_ok = "fn outer[T: Hash](t: T) -> Int \{\n    let g = wrap\n    g(t)\n}\n"
+    refused_at_caller("tc_nkey_fn_value", "{wrap_set}{outer}", "TraitBoundNotSatisfied@10: {unbound("T", "wrap")}", "{wrap_set}{outer_ok}")
+}
+
+test "a Hash bound reaches a recursive pair in either declaration order" {
+    let ping = "fn outer[A](a: A, n: Int) -> Int \{\n    if n <= 0 \{ return 0 }\n    pong(a, n - 1)\n}\n"
+    let ping_ok = "fn outer[A: Hash](a: A, n: Int) -> Int \{\n    if n <= 0 \{ return 0 }\n    pong(a, n - 1)\n}\n"
+    let pong = "fn pong[B: Hash](b: B, n: Int) -> Int \{\n    let mut s = Set()\n    s.insert(b)\n    s.len() + outer(b, n - 1)\n}\n"
+    let want = "`A` does not satisfy the Hash bound on type parameter B of pong: `A` has no Hash bound"
+    let fwd = "{generic_call_types}{ping}{pong}fn main() \{ assert(outer(HWidget \{ id: 1 }, 3) >= 0) }\n"
+    expect("recursion", probe("tc_nkey_rec", fwd), "TraitBoundNotSatisfied@6: {want}")
+    let rev = "{generic_call_types}{pong}{ping}fn main() \{ assert(outer(HWidget \{ id: 1 }, 3) >= 0) }\n"
+    expect("recursion reversed", probe("tc_nkey_rec_rev", rev), "TraitBoundNotSatisfied@11: {want}")
+    let ok = "{generic_call_types}{ping_ok}{pong}fn main() \{ assert(outer(HWidget \{ id: 1 }, 3) + outer(1, 2) >= 0) }\n"
+    expect("recursion control", probe("tc_nkey_rec_ok", ok), "")
+}
+
+test "a type parameter passed on only as a value is not a key" {
+    let fns = "fn wrap[K: Hash, V](k: K, v: V) -> Int \{\n    let mut m = Map()\n    m.insert(k, v)\n    m.len()\n}\nfn outer[T](t: T) -> Int \{ wrap(1, t) }\n"
+    expect("value", probe("tc_nkey_value", generic_call_src(fns, "Widget \{ id: 1 }")), "")
+}
+
+test "a Hash bound on the outer parameter admits the nested key" {
+    let fns = "{wrap_set}fn outer[T: Hash + Eq](t: T) -> Int \{ wrap(t) }\n"
+    expect("bound", probe("tc_nkey_bound", generic_call_src(fns, "HWidget \{ id: 1 }")), "")
+}
+
+test "scalar, string and tuple arguments build through a nested key" {
+    let src = "{generic_call_types}{wrap_set}{outer_bound}fn main() \{ assert(outer(1) + outer(\"a\") + outer((1, 'c')) == 3) }\n"
+    expect("scalars", probe("tc_nkey_scalars", src), "")
+}
+
+// `import blink.core.{Bytes as CoreBytes}` binds the alias to the compiler-known type
+// (sections/07_trust_modules_metadata.md §10.6), so a Map key or Set element written through the
+// alias is hashable exactly when the builtin is (sections/03_types.md, *Hash Contract and
+// Seeding*: Bytes, StringBuilder and every container have no Hash and cannot gain one, E1400).
+// The key check read the written name, which spells no builtin, no declaration and no alias, so
+// it passed the key and the build then had no key operations for it.
+
+let RENAMED_CORE_PROBE = "build/tc_renamed_core_key_probe.bl"
+
+fn probe_renamed_core(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(RENAMED_CORE_PROBE, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(RENAMED_CORE_PROBE, 1)
+        check_types(program)
+        let _ = fs.delete(RENAMED_CORE_PROBE)
+    }
+}
+
+fn entries() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message} | help: {d.help}")
+        }
+    }
+    out
+}
+
+fn show(label: Str) ! IO.Eprint {
+    io.eprintln("FAIL: {label}: got:")
+    for e in entries() { io.eprintln("  {e}") }
+}
+
+let KEY = "MapKeyNotHashable E1400"
+let ELEM_HELP = "help: use a hashable scalar (Int/sized-int/Bool/Char/Str), a tuple of hashable types, or a struct/enum with Hash and Eq as the element instead"
+let KEY_HELP = "help: use a hashable scalar (Int/sized-int/Bool/Char/Str), a tuple of hashable types, or a struct/enum with Hash and Eq as the key instead"
+
+// Exactly one error: E1400 at line:col, its message names what the source wrote and the builtin
+// it means, and its help is the one the written builtin gets.
+fn expect_one_unhashable_builtin(label: Str, line: Int, col: Int, written: Str, builtin: Str, help: Str) ! IO.Eprint {
+    let errs = entries()
+    let mut ok = errs.len() == 1
+    if ok {
+        let e = errs.get(0).unwrap()
+        let named = e.contains("`{written}` does not implement Hash") && e.contains("{builtin} has no Hash")
+        ok = e.starts_with("{KEY} {line}:{col}: ") && named && e.ends_with(help)
+    }
+    if !ok {
+        io.eprintln("want: {KEY} {line}:{col}: ...`{written}`...{builtin} has no Hash...")
+        show(label)
+    }
+    assert(ok)
+}
+
+fn expect_clean(label: Str) ! IO.Eprint {
+    let ok = entries().len() == 0
+    if !ok { show(label) }
+    assert(ok)
+}
+
+// ── Refused: the builtin the alias names has no Hash ──────────────────────────────────
+
+test "a Set element written through a renamed Bytes import is refused" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nfn main() \{\n    let s: Set[CoreBytes] = Set()\n    io.println(\"\{s.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Set[CoreBytes]", 3, 25, "CoreBytes", "Bytes", ELEM_HELP)
+}
+
+test "a Map key written through a renamed Bytes import is refused" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nfn main() \{\n    let mut m: Map[CoreBytes, Int] = Map()\n    m.insert(CoreBytes.new(), 1)\n    io.println(\"\{m.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Map[CoreBytes, Int]", 3, 29, "CoreBytes", "Bytes", KEY_HELP)
+}
+
+test "a renamed Bytes import inside a tuple key is refused" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nfn main() \{\n    let s: Set[(Int, CoreBytes)] = Set()\n    io.println(\"\{s.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Set[(Int, CoreBytes)]", 3, 31, "CoreBytes", "Bytes", ELEM_HELP)
+}
+
+test "a renamed Option import is refused as a Set element" {
+    probe_renamed_core("import blink.core.\{Option as CoreOption}\nfn main() \{\n    let s: Set[CoreOption[Int]] = Set()\n    io.println(\"\{s.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Set[CoreOption[Int]]", 3, 31, "CoreOption", "Option", ELEM_HELP)
+}
+
+test "a renamed StringBuilder import is refused as a Map key" {
+    probe_renamed_core("import blink.core.\{StringBuilder as SB}\nfn main() \{\n    let m: Map[SB, Int] = Map()\n    io.println(\"\{m.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Map[SB, Int]", 3, 18, "SB", "StringBuilder", KEY_HELP)
+}
+
+test "a renamed List import is refused as a Map key" {
+    probe_renamed_core("import blink.core.\{List as CoreList}\nfn main() \{\n    let m: Map[CoreList[Int], Int] = Map()\n    io.println(\"\{m.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Map[CoreList[Int], Int]", 3, 29, "CoreList", "List", KEY_HELP)
+}
+
+test "a renamed Bytes import is refused in a parameter, a field and a constructor" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nfn f(s: Set[CoreBytes]) -> Int \{ s.len() }\nfn main() \{ io.println(\"x\") }\n")
+    expect_one_unhashable_builtin("fn f(s: Set[CoreBytes])", 2, 22, "CoreBytes", "Bytes", ELEM_HELP)
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\ntype W \{ s: Set[CoreBytes] }\nfn main() \{ io.println(\"x\") }\n")
+    expect_one_unhashable_builtin("type W \{ s: Set[CoreBytes] }", 2, 26, "CoreBytes", "Bytes", ELEM_HELP)
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nfn main() \{\n    let s = Set[CoreBytes]()\n    io.println(\"\{s.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Set[CoreBytes]()", 3, 26, "CoreBytes", "Bytes", ELEM_HELP)
+}
+
+// The alias names the builtin even where the module declares the plain name, so the local
+// declaration does not answer for the key (§10.6 *Shadowing Rules*).
+test "a renamed Bytes import is the builtin next to a local type Bytes" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\n@derive(Hash, Eq)\ntype Bytes \{ x: Int }\nfn main() \{\n    let s: Set[CoreBytes] = Set()\n    let t: Set[Bytes] = Set()\n    io.println(\"\{s.len()} \{t.len()}\")\n}\n")
+    expect_one_unhashable_builtin("Set[CoreBytes] beside a local Bytes", 5, 25, "CoreBytes", "Bytes", ELEM_HELP)
+}
+
+// ── Refused: a renamed Map or Set in a type argument or in a generic declaration ─────
+
+let FLOAT_KEY_HELP = "help: round the key to an Int (or another integer width) before inserting"
+let FLOAT_ELEM = "help: round the value to an Int (or another integer width) before inserting"
+
+// Exactly one error: E1400 at line:col for a Float key, with the written builtin's help.
+fn expect_float(label: Str, line: Int, col: Int, help: Str) ! IO.Eprint {
+    let errs = entries()
+    let mut ok = errs.len() == 1
+    if ok {
+        let e = errs.get(0).unwrap()
+        ok = e.starts_with("{KEY} {line}:{col}: ") && e.contains("`Float` is not hashable") && e.ends_with(help)
+    }
+    if !ok {
+        io.eprintln("want: {KEY} {line}:{col}: ...`Float` is not hashable...")
+        show(label)
+    }
+    assert(ok)
+}
+
+let BOX_MAP = "type Box[T] \{ v: T }\nfn main() \{\n    let b: Box[X[Float, Int]] = Box \{ v: Map() }\n    io.println(\"\{b.v.len()}\")\n}\n"
+let BOX_SET = "type Box[T] \{ v: T }\nfn main() \{\n    let b: Box[X[Float]] = Box \{ v: Set() }\n    io.println(\"\{b.v.len()}\")\n}\n"
+let HOLDER_SET = "type Holder[T] \{ items: X[T] }\nfn main() \{\n    let h: Holder[Float] = Holder \{ items: Set() }\n    io.println(\"\{h.items.len()}\")\n}\n"
+
+test "a renamed Map or Set as a type argument of a user generic is refused" {
+    probe_renamed_core("import blink.core.\{Map as CMap}\n{BOX_MAP.replace("X", "CMap")}")
+    expect_float("Box[CMap[Float, Int]]", 4, 26, FLOAT_KEY_HELP)
+    probe_renamed_core("import blink.core.\{Set as CSet}\n{BOX_SET.replace("X", "CSet")}")
+    expect_float("Box[CSet[Float]]", 4, 26, FLOAT_ELEM)
+}
+
+test "a generic type that holds its parameter in a renamed Map or Set refuses a Float argument" {
+    probe_renamed_core("import blink.core.\{Set as CSet}\n{HOLDER_SET.replace("X", "CSet")}")
+    expect_float("Holder[Float] over items: CSet[T]", 4, 24, FLOAT_ELEM)
+    probe_renamed_core("import blink.core.\{Map as CMap}\ntype MH[T] \{ m: CMap[T, Int] }\nfn main() \{\n    let g: MH[Float] = MH \{ m: Map() }\n    io.println(\"\{g.m.len()}\")\n}\n")
+    expect_float("MH[Float] over m: CMap[T, Int]", 4, 20, FLOAT_KEY_HELP)
+    probe_renamed_core("import blink.core.\{Set as CSet}\ntype W[T] = CSet[T]\nfn main() \{\n    let w: W[Float] = Set()\n    io.println(\"\{w.len()}\")\n}\n")
+    expect_float("W[Float] over type W[T] = CSet[T]", 4, 19, FLOAT_ELEM)
+}
+
+// ── Accepted: a hashable key in a module that renames a core import ───────────────────
+
+test "a renamed core import as a Map value next to a hashable key is clean" {
+    probe_renamed_core("import blink.core.\{Bytes as CoreBytes}\nimport blink.core.\{List as CoreList}\nfn main() \{\n    let mut m: Map[Str, CoreBytes] = Map()\n    m.insert(\"a\", CoreBytes.new())\n    let n: Map[(Int, Str), CoreList[Int]] = Map()\n    io.println(\"\{m.len()} \{n.len()}\")\n}\n")
+    expect_clean("Map[Str, CoreBytes], Map[(Int, Str), CoreList[Int]]")
+}
+
+let BOUNDS = #"
+import blink.core.{Bytes as CoreBytes}
+trait Key: Hash + Eq {}
+impl Key for Str {}
+trait Cnt { fn cnt(self) -> Int }
+type Hold[K] { m: List[K] }
+fn a[K: Hash + Eq](m: Map[K, CoreBytes]) -> Int { m.len() }
+impl[K] Cnt for Hold[K] where K: Hash + Eq {
+    fn cnt(self) -> Int {
+        let s: Map[K, CoreBytes] = Map()
+        s.len()
+    }
+}
+fn c[K: Key](m: Map[K, CoreBytes]) -> Int { m.len() }
+fn main() {
+    let m: Map[Str, CoreBytes] = Map()
+    let h = Hold { m: [1] }
+    io.println("{a(m)} {c(m)} {h.cnt()}")
+}
+"#
+
+test "a key type parameter bound inline, in a where clause or through a supertrait is clean" {
+    probe_renamed_core(BOUNDS)
+    expect_clean("inline, where and supertrait bounds")
+}
+
+// ── Property: the alias gives what the written builtin gives ──────────────────────────
+
+// Each report as name, code, line, message and help; the column is left out because the two
+// spellings differ in length. The alias report reads the builtin's name where it shows the alias.
+fn reports(alias: Str, builtin: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let msg = d.message.replace("`{alias}`", "`{builtin}`")
+            out.push("{d.name} {d.code} {d.line}: {msg} | help: {d.help}")
+        }
+    }
+    out
+}
+
+// `body` is a program with `X` where the type name goes. The written form imports nothing, and
+// the alias form imports on the line a comment fills in the other, so every report has the same
+// line in both. The two must agree, refused or accepted.
+fn same_as_written_in(label: Str, body: Str, alias: Str, builtin: Str) ! FS, Env.Exit, Env.Read, IO {
+    probe_renamed_core("// no import\n{body.replace("X", builtin)}")
+    let written = reports(alias, builtin)
+    probe_renamed_core("import blink.core.\{{builtin} as {alias}}\n{body.replace("X", alias)}")
+    let renamed = reports(alias, builtin)
+    let ok = renamed == written
+    if !ok {
+        io.eprintln("FAIL: {label} with X = {alias} vs {builtin}")
+        io.eprintln("  written:")
+        for e in written { io.eprintln("    {e}") }
+        io.eprintln("  renamed:")
+        for e in renamed { io.eprintln("    {e}") }
+    }
+    assert(ok)
+}
+
+// `ty` is the key type with `X` where the type name goes, as `Set[(Int, X)]`.
+fn same_as_written(ty: Str, alias: Str, builtin: Str) ! FS, Env.Exit, Env.Read, IO {
+    same_as_written_in(ty, "fn main() \{\n    let s: {ty} = {ty}()\n    io.println(\"\{s.len()}\")\n}\n", alias, builtin)
+}
+
+test "a key through a renamed core import gets what the written builtin gets" {
+    same_as_written("Set[X]", "CoreBytes", "Bytes")
+    same_as_written("Set[X[Int]]", "CoreOption", "Option")
+    same_as_written("Map[X, Int]", "SB", "StringBuilder")
+    same_as_written("Set[X]", "CoreNever", "Never")
+    same_as_written("Map[X[Int], Int]", "CoreList", "List")
+    same_as_written("Set[(Int, X)]", "CoreBytes", "Bytes")
+}
+
+// Ordering and ConversionError are declared by the prelude, so the alias reaches that
+// declaration, as the written name does.
+test "a renamed prelude-declared type gets what the written name gets" {
+    same_as_written("Set[X]", "Ord", "Ordering")
+    same_as_written("Map[X, Int]", "CE", "ConversionError")
+}
+
+test "a renamed Map or Set as a type argument gets what the written builtin gets" {
+    same_as_written_in("Box[X[Float, Int]]", BOX_MAP, "CMap", "Map")
+    same_as_written_in("Box[X[Float]]", BOX_SET, "CSet", "Set")
+    same_as_written_in("type Holder[T] \{ items: X[T] }", HOLDER_SET, "CSet", "Set")
+}
+
+// A Map or Set impl whose body binds a value of a binder's type, such as a key in
+// `for k in self.keys()` or `Some(self)`, has C that differs per receiver instance, as a
+// binder in a signature does. Only a List receiver compiles one body per instance today, so
+// check refuses it with E0908 at the impl. A body that passes a binder's type to generic
+// code, such as `cnt(self.keys())`, is refused the same way, since that code is instanced at
+// the binder. A body that names a binder only under a List, Map
+// or Set, such as `self.keys().len()`, keeps one shared body and is admitted.
+
+fn probe_impl_body(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "{compile_test_helpers.scratch_root()}/_tc_body_poly_builtin_{name}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each error as "CODE@line:col".
+fn impl_body_error_positions(name: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_impl_body(name, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.code}@{d.line}:{d.col}") }
+    }
+    out
+}
+
+// The trait on line 1, the impl on line 2.
+fn impl_with_body(recv: Str, binders: Str, body: Str) -> Str {
+    "trait Tr \{ fn n(self) -> Int }\nimpl[{binders}] Tr for {recv} \{ fn n(self) -> Int \{\n{body}\n} }\nfn main() \{}\n"
+}
+
+fn expect_e0908_in_body(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = impl_body_error_positions(name, src)
+    if errs.len() == 1 && errs.get(0).unwrap() == "E0908@2:1" { return "" }
+    "{name}: want one error E0908@2:1, got {errs.len()}:\n  {errs.join("\n  ")}"
+}
+
+fn expect_none_in_body(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = impl_body_error_positions(name, src)
+    if errs.len() == 0 { return "" }
+    "{name}: want no error, got:\n  {errs.join("\n  ")}"
+}
+
+
+test "a Map impl body that binds a key, a value or Some(self) is refused" {
+    report([
+        expect_e0908_in_body("map_key_loop", impl_with_body("Map[K, V]", "K, V", "let mut c = 0\nfor _k in self.keys() \{ c = c + 1 }\nc")),
+        expect_e0908_in_body("map_value_local", impl_with_body("Map[K, V]", "K, V", "let vs = self.values()\nlet v = vs.get(0)\nif v.is_some() \{ 1 } else \{ 0 }")),
+        expect_e0908_in_body("map_some_self", impl_with_body("Map[K, V]", "K, V", "let x = Some(self)\nx.unwrap().len()")),
+        expect_e0908_in_body("map_opt_self", impl_with_body("Map[K, V]", "K, V", "let o: Option[Self] = Some(self)\no.unwrap().len()")),
+    ])
+}
+
+test "a Map or Set impl body that calls generic code at a binder is refused" {
+    let cnt = "fn cnt[U](l: List[U]) -> Int \{ l.len() }\n"
+    report([
+        expect_e0908_in_body("map_generic_keys", "{impl_with_body("Map[K, V]", "K, V", "cnt(self.keys())")}{cnt}"),
+        expect_e0908_in_body("set_generic_id", "{impl_with_body("Set[T]", "T", "id(self).len()")}fn id[U](u: U) -> U \{ u }\n"),
+    ])
+}
+
+test "a Set impl body that binds an element is refused" {
+    report([
+        expect_e0908_in_body("set_loop", impl_with_body("Set[T]", "T", "let mut c = 0\nfor _e in self \{ c = c + 1 }\nc")),
+        expect_e0908_in_body("set_tuple", impl_with_body("Set[T]", "T", "let p = (self, 1)\np.1")),
+    ])
+}
+
+test "a Map or Set impl body that names a binder only under a List, Map or Set is admitted" {
+    report([
+        expect_none_in_body("map_keys_len", impl_with_body("Map[K, V]", "K, V", "self.keys().len()")),
+        expect_none_in_body("map_values_len", impl_with_body("Map[K, V]", "K, V", "let vs = self.values()\nvs.len()")),
+        expect_none_in_body("map_self_local", impl_with_body("Map[K, V]", "K, V", "let s: Self = self\ns.len()")),
+        expect_none_in_body("set_len", impl_with_body("Set[T]", "T", "self.len()")),
+        expect_none_in_body("map_builtin_named_like_list_impl", "{impl_with_body("Map[K, V]", "K, V", "self.keys().take(1).len()")}trait Ext \{ fn take(self, n: Int) -> Option[Self] }\nimpl[T] Ext for List[T] \{ fn take(self, _n: Int) -> Option[Self] \{ Some(self) } }\n"),
+        expect_none_in_body("map_generic_at_int", "{impl_with_body("Map[K, V]", "K, V", "cnt([1, 2]) + self.len()")}fn cnt[U](l: List[U]) -> Int \{ l.len() }\n"),
+    ])
+}
+
+// sections/03_types.md §3.6 "Non-hashable keys and elements in general": a Map key or Set
+// element type that does not implement Hash is E1400 MapKeyNotHashable at type-check. A generic
+// body is checked once, from its written bounds, so a body that keys a Map or Set by an
+// unbounded `T` is refused at that use, whatever a call passes. A body that leaves the key to
+// inference, so that `T` reaches the key through an insert or a lookup, is refused the same way
+// as a written key. The calls into such a body add no second report. Each refused row has an
+// accepted control, so a check that refuses every inferred key cannot pass.
+
+// Lines 1-4. A body starts at line 5.
+let inferred_key_types = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\n@derive(Hash, Eq)\n"
+
+// `body` is the generic fn `f` at lines 5.., then `main` calls it with `arg` on the line after.
+fn generic_fn_src(body: Str, arg: Str) -> Str {
+    "{inferred_key_types}{body}fn main() \{ assert(f({arg}) >= 0) }\n"
+}
+
+fn map_key(ty: Str) -> Str { "Map key type `{ty}` is not known to be hashable — type parameter `T` has no Hash bound" }
+fn set_elem(ty: Str) -> Str { "Set element type `{ty}` is not known to be hashable — type parameter `T` has no Hash bound" }
+
+let by_insert = "fn f[T](it: T) -> Int \{\n    let mut m = Map()\n    m.insert(it, 1)\n    m.len()\n}\n"
+let by_set_insert = "fn f[T](it: T) -> Int \{\n    let mut s = Set()\n    s.insert(it)\n    s.len()\n}\n"
+
+test "a Map key a type parameter fills through an insert is refused in the body" {
+    expect("map", probe("tc_tpkey_map", generic_fn_src(by_insert, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a Set element a type parameter fills through an insert is refused in the body" {
+    expect("set", probe("tc_tpkey_set", generic_fn_src(by_set_insert, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {set_elem("T")}")
+}
+
+test "the written key is refused in the body in the same words" {
+    let written = "fn f[T](it: T) -> Int \{\n    let mut m: Map[T, Int] = Map()\n    m.insert(it, 1)\n    m.len()\n}\n"
+    expect("written", probe("tc_tpkey_written", generic_fn_src(written, "Widget \{ id: 1 }")), "MapKeyNotHashable@6: {map_key("T")}")
+}
+
+test "a Map.new key filled through an insert is refused in the body" {
+    let body = "fn f[T](it: T) -> Int \{\n    let mut m = Map.new()\n    m.insert(it, 1)\n    m.len()\n}\n"
+    expect("new", probe("tc_tpkey_new", generic_fn_src(body, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a Map key a type parameter fills through a lookup is refused in the body" {
+    let body = "fn f[T](it: T) -> Int \{\n    let m = Map()\n    let v: Option[Int] = m.get(it)\n    if m.contains_key(it) \{ 1 } else \{ v ?? 0 }\n}\n"
+    expect("lookup", probe("tc_tpkey_lookup", generic_fn_src(body, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a tuple key that holds a type parameter is refused in the body" {
+    let body = "fn f[T](it: T) -> Int \{\n    let mut m = Map()\n    m.insert((it, 1), 1)\n    m.len()\n}\n"
+    expect("tuple", probe("tc_tpkey_tuple", generic_fn_src(body, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {map_key("(T, Int)")}")
+}
+
+test "a derived Hash instance over a type parameter is refused in the body" {
+    let body = "fn f[T](it: T) -> Int \{\n    let mut s = Set()\n    s.insert(HKeyed \{ v: it })\n    s.len()\n}\n@derive(Hash, Eq)\ntype HKeyed[T] \{ v: T }\n"
+    expect("instance", probe("tc_tpkey_instance", generic_fn_src(body, "Widget \{ id: 1 }")), "MapKeyNotHashable@7: {set_elem("HKeyed[T]")}")
+}
+
+test "a key built in a closure of the body is refused in the body" {
+    let body = "fn f[T](it: T) -> Int \{\n    let mk = fn() -> Int \{\n        let mut s = Set()\n        s.insert(it)\n        s.len()\n    }\n    mk()\n}\n"
+    expect("closure", probe("tc_tpkey_closure", generic_fn_src(body, "Widget \{ id: 1 }")), "MapKeyNotHashable@8: {set_elem("T")}")
+}
+
+test "a call above the body it reaches adds no report" {
+    let src = "{inferred_key_types}fn main() \{ assert(f(Widget \{ id: 1 }) >= 0) }\n{by_insert}"
+    expect("order", probe("tc_tpkey_order", src), "MapKeyNotHashable@8: {map_key("T")}")
+}
+
+test "a call whose argument a later use solves adds no report" {
+    let src = "{inferred_key_types}{by_insert}fn main() \{\n    let mut xs = []\n    let n = f(xs)\n    xs.push(Widget \{ id: 1 })\n    assert(n == 1)\n}\n"
+    expect("later", probe("tc_tpkey_later", src), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a generic fn used as a value adds no report" {
+    let typed = "{inferred_key_types}{by_insert}fn main() \{\n    let h: fn(Widget) -> Int = f\n    assert(h(Widget \{ id: 1 }) == 1)\n}\n"
+    expect("fn value", probe("tc_tpkey_fn_value", typed), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a generic fn passed as a value to a method adds no report" {
+    let mapped = "{inferred_key_types}{by_insert}fn main() \{ assert([Widget \{ id: 1 }].map(f).len() == 1) }\n"
+    expect("map(f)", probe("tc_tpkey_map_fn", mapped), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+// A call is not const, so the default is E0533 too; the key is still reported once.
+test "a call in a field default adds no key report" {
+    let src = "{inferred_key_types}{by_insert}type S \{ n: Int = f(Widget \{ id: 1 }) }\nfn main() \{ assert(S \{}.n == 1) }\n"
+    let non_const = "NonConstExpr@10: the default for field `n` is not a compile-time constant: a field default must be const, because `const X = S \{}` fills it"
+    expect("field default", probe("tc_tpkey_field_default", src), "MapKeyNotHashable@7: {map_key("T")}\n{non_const}")
+}
+
+test "a Float and a container argument add no report" {
+    expect("float", probe("tc_tpkey_float", generic_fn_src(by_insert, "1.5")), "MapKeyNotHashable@7: {map_key("T")}")
+    expect("list", probe("tc_tpkey_list", generic_fn_src(by_set_insert, "[1]")), "MapKeyNotHashable@7: {set_elem("T")}")
+}
+
+test "Hash arguments build through the inferred key of a body with the bound written" {
+    let src = "{inferred_key_types}fn f[T: Hash](it: T) -> Int \{\n    let mut m = Map()\n    m.insert(it, 1)\n    m.len()\n}\nfn g[T: Hash](it: T) -> Int \{\n    let mut s = Set()\n    s.insert(it)\n    s.len()\n}\nfn main() \{ assert(f(HWidget \{ id: 1 }) + f(3) + f(\"a\") + f((1, \"b\")) + g(HWidget \{ id: 2 }) + g('c') == 6) }\n"
+    expect("hash args", probe("tc_tpkey_hash_args", src), "")
+}
+
+test "a Hash bound on the parameter admits the inferred key" {
+    let body = "fn f[T: Hash](it: T) -> Int \{\n    let mut m = Map()\n    m.insert(it, 1)\n    m.len()\n}\n"
+    expect("bound", probe("tc_tpkey_bound", generic_fn_src(body, "HWidget \{ id: 1 }")), "")
+}
+
+test "a body that is never called is still refused" {
+    let src = "{inferred_key_types}{by_insert}fn main() \{ assert(1 == 1) }\n"
+    expect("no call", probe("tc_tpkey_no_call", src), "MapKeyNotHashable@7: {map_key("T")}")
+}
+
+test "a type parameter used only as a value is not a key" {
+    let body = "fn f[T](it: T) -> Int \{\n    let mut m = Map()\n    m.insert(1, it)\n    m.len()\n}\n"
+    expect("value", probe("tc_tpkey_value", generic_fn_src(body, "Widget \{ id: 1 }")), "")
+}
+
+// sections/03_types.md §3.6 "A type parameter as a key or element": a generic body is checked
+// once, from its written bounds. A body that uses a type parameter with no `Hash` bound, or a
+// type that contains one, as a Map key or a Set element is E1400 MapKeyNotHashable at that use,
+// whatever a caller passes. The fix adds `T: Hash` on the binder: the fn, the impl, or for a
+// trait method the trait method, which the impl repeats. A caller that passes a type with no
+// Hash for a `T: Hash` parameter gets E0306 at the call. Each refused row has an accepted
+// control with the bound written, so a check that refuses every generic key cannot pass.
+
+// Each error as `Name@line:col: message | help | fix`, one per line, in report order. The fix
+// is `action @line:col-end_line:end_col "text"`, or empty when the error has none.
+fn probe_with_help_and_fix(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" {
+                let fix = if d.fix_action == "" { "" } else { "{d.fix_action} @{d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col} \"{d.fix_text}\"" }
+                out.push("{d.name}@{d.line}:{d.col}: {d.message} | {d.help} | {fix}")
+            }
+        }
+        out.join("\n")
+    }
+}
+
+
+fn expect_has(label: Str, got: Str, parts: List[Str]) ! IO.Print {
+    for p in parts {
+        if !got.contains(p) { io.println("FAIL: {label}: missing [{p}] in:\n  {got}") }
+        assert(got.contains(p))
+    }
+}
+
+fn unbounded(role: Str, ty: Str, p: Str) -> Str { "{role} type `{ty}` is not known to be hashable — type parameter `{p}` has no Hash bound" }
+
+let count_src = "fn count[T](xs: List[T]) -> Int \{\n    let mut s = Set.new()\n    for x in xs \{ s.insert(x) }\n    s.len()\n}\nfn main() \{ assert(count([1]) == 1) }\n"
+
+test "a fn body that keys an unbounded type parameter is refused at the key" {
+    let got = probe_with_help_and_fix("tc_hk_fn", count_src)
+    expect("fn", got, "MapKeyNotHashable@3:28: {unbounded("Set element", "T", "T")} | write the bound on the binder: `[T: Hash]` | add `T: Hash` @1:11-1:11 \": Hash\"")
+}
+
+test "a fn body with the Hash bound written keys the type parameter" {
+    let ok = "fn count[T: Hash](xs: List[T]) -> Int \{\n    let mut s = Set.new()\n    for x in xs \{ s.insert(x) }\n    s.len()\n}\nfn main() \{ assert(count([1]) == 1) }\n"
+    expect("fn ok", probe_with_help_and_fix("tc_hk_fn_ok", ok), "")
+}
+
+test "a bound whose trait has Hash as a supertrait admits the key" {
+    let ok = "trait Key: Hash \{ }\nimpl Key for Int \{ }\nfn count[T: Key](xs: List[T]) -> Int \{\n    let mut s = Set.new()\n    for x in xs \{ s.insert(x) }\n    s.len()\n}\nfn main() \{ assert(count([1]) == 1) }\n"
+    expect("super", probe_with_help_and_fix("tc_hk_super", ok), "")
+}
+
+test "a where clause Hash bound on an impl admits the key" {
+    let ok = "type Box[T] \{ v: T }\ntrait Cnt \{ fn cnt(self) -> Int }\nimpl[T] Cnt for Box[T] where T: Hash \{\n    fn cnt(self) -> Int \{\n        let mut s = Set.new()\n        s.insert(self.v)\n        s.len()\n    }\n}\nfn main() \{ assert(Box \{ v: 1 }.cnt() == 1) }\n"
+    expect("where", probe_with_help_and_fix("tc_hk_where", ok), "")
+}
+
+test "a binder with other bounds takes Hash at the end of its bound list" {
+    let src = "fn count[T: Eq](xs: List[T]) -> Int \{\n    let mut s = Set.new()\n    for x in xs \{ s.insert(x) }\n    s.len()\n}\nfn main() \{ assert(count([1]) == 1) }\n"
+    expect("bounded", probe_with_help_and_fix("tc_hk_bounded", src), "MapKeyNotHashable@3:28: {unbounded("Set element", "T", "T")} | write ` + Hash` on the bound list of `T` | add `T: Hash` @1:15-1:15 \" + Hash\"")
+}
+
+test "two key uses of one type parameter are one report" {
+    let src = "fn two[T](a: T, b: T) -> Int \{\n    let mut s = Set.new()\n    s.insert(a)\n    let mut m: Map[T, Int] = Map.new()\n    m.insert(b, 1)\n    s.len() + m.len()\n}\nfn main() \{ assert(two(1, 2) == 2) }\n"
+    expect("twice", probe_with_help_and_fix("tc_hk_twice", src), "MapKeyNotHashable@3:14: {unbounded("Set element", "T", "T")} | write the bound on the binder: `[T: Hash]` | add `T: Hash` @1:9-1:9 \": Hash\"")
+}
+
+test "a written tuple key that holds a type parameter is refused" {
+    let src = "fn pairs[K](k: K) -> Int \{\n    let mut m: Map[(K, Int), Int] = Map.new()\n    m.len()\n}\nfn main() \{ assert(pairs(1) == 0) }\n"
+    let got = probe_with_help_and_fix("tc_hk_tuple", src)
+    expect_has("tuple", got, ["MapKeyNotHashable@2:", unbounded("Map key", "(K, Int)", "K"), "add `K: Hash` @1:11-1:11"])
+}
+
+test "an explicit type argument key is refused" {
+    let src = "fn mk[T](x: T) -> Int \{\n    let s = Set.new[T]()\n    s.len()\n}\nfn main() \{ assert(mk(1) == 0) }\n"
+    expect_has("type arg", probe_with_help_and_fix("tc_hk_targ", src), ["MapKeyNotHashable@2:", unbounded("Set element", "T", "T"), "add `T: Hash` @1:8-1:8"])
+}
+
+test "a key method on a Map the signature names is a body use" {
+    let src = "fn add[K, V](m: Map[K, V], k: K, v: V) -> Map[K, V] \{\n    let mut n = m\n    n.insert(k, v)\n    n\n}\nfn main() \{ assert(add(Map.new(), 1, 2).len() == 1) }\n"
+    expect_has("sig map", probe_with_help_and_fix("tc_hk_sigmap", src), ["MapKeyNotHashable@3:14: ", unbounded("Map key", "K", "K"), "add `K: Hash` @1:9-1:9"])
+}
+
+test "a Map the signature names that the body only measures is not a key use" {
+    let ok = "fn size[K, V](m: Map[K, V]) -> Int \{ m.len() }\nfn main() \{ assert(size(Map.new[Int, Int]()) == 0) }\n"
+    expect("size", probe_with_help_and_fix("tc_hk_size", ok), "")
+}
+
+test "a type parameter used only as a Map value is not a key" {
+    let ok = "fn keyed[V](v: V) -> Int \{\n    let mut m = Map.new()\n    m.insert(1, v)\n    m.len()\n}\nfn main() \{ assert(keyed(1.5) == 1) }\n"
+    expect("value", probe_with_help_and_fix("tc_hk_value", ok), "")
+}
+
+test "a key in a closure of the body is refused" {
+    let src = "fn f[T](x: T) -> Int \{\n    let g = fn(z: T) -> Int \{\n        let mut s = Set.new()\n        s.insert(z)\n        s.len()\n    }\n    g(x)\n}\nfn main() \{ assert(f(1) == 1) }\n"
+    expect_has("closure", probe_with_help_and_fix("tc_hk_closure", src), ["MapKeyNotHashable@4:18: ", unbounded("Set element", "T", "T")])
+}
+
+// §3.6 does not yet say whether a Map or Set written in a closure's parameter or return type
+// is a key use; that is an open spec question. Until it is settled these rows pin today's
+// verdict, which accepts each one; only a key use in the closure body (above) is refused.
+test "a Map closure parameter over an unbounded type parameter is accepted for now" {
+    let src = "fn f[K](k: K) -> Int \{\n    let _g = fn(m: Map[K, Int]) -> Int \{ m.len() }\n    1\n}\nfn main() \{ assert(f(1) == 1) }\n"
+    expect("closure param", probe_with_help_and_fix("tc_hk_closure_param", src), "")
+}
+
+test "a Map closure return type over an unbounded type parameter is accepted for now" {
+    let src = "fn f[K](k: K) -> Int \{\n    let _g = fn() -> Map[K, Int] \{ Map() }\n    1\n}\nfn main() \{ assert(f(1) == 1) }\n"
+    expect("closure return", probe_with_help_and_fix("tc_hk_closure_ret", src), "")
+}
+
+test "an Option of a Map closure return type over an unbounded type parameter is accepted for now" {
+    let src = "fn f[K](k: K) -> Int \{\n    let _g = fn() -> Option[Map[K, Int]] \{ None }\n    1\n}\nfn main() \{ assert(f(1) == 1) }\n"
+    expect("closure option return", probe_with_help_and_fix("tc_hk_closure_opt_ret", src), "")
+}
+
+test "a derived Hash instance over a type parameter is refused for that parameter" {
+    let src = "@derive(Hash, Eq)\ntype Box[T] \{ v: T }\nfn f[T](x: T) -> Int \{\n    let mut s = Set.new()\n    s.insert(Box \{ v: x })\n    s.len()\n}\nfn main() \{ assert(f(1) == 1) }\n"
+    expect_has("instance", probe_with_help_and_fix("tc_hk_inst", src), ["MapKeyNotHashable@5:", unbounded("Set element", "Box[T]", "T"), "add `T: Hash` @3:7-3:7"])
+}
+
+let box_src = "type Box[T] \{ v: T }\ntrait Cnt \{ fn cnt(self) -> Int }\n"
+
+test "an impl method that keys the impl's type parameter puts the bound on the impl" {
+    let src = "{box_src}impl[T] Cnt for Box[T] \{\n    fn cnt(self) -> Int \{\n        let mut s = Set.new()\n        s.insert(self.v)\n        s.len()\n    }\n}\nfn main() \{ assert(Box \{ v: 1 }.cnt() == 1) }\n"
+    expect_has("impl", probe_with_help_and_fix("tc_hk_impl", src), ["MapKeyNotHashable@6:18: ", unbounded("Set element", "T", "T"), "write the bound on the binder: `[T: Hash]`", "add `T: Hash` @3:7-3:7"])
+}
+
+test "an impl with the Hash bound written keys its type parameter" {
+    let ok = "{box_src}impl[T: Hash] Cnt for Box[T] \{\n    fn cnt(self) -> Int \{\n        let mut s = Set.new()\n        s.insert(self.v)\n        s.len()\n    }\n}\nfn main() \{ assert(Box \{ v: 1 }.cnt() == 1) }\n"
+    expect("impl ok", probe_with_help_and_fix("tc_hk_impl_ok", ok), "")
+}
+
+test "an impl method that keys its trait method's type parameter names the trait method" {
+    let src = "type Foo \{ a: Int }\ntrait Cnt \{ fn cnt[U](self, u: U) -> Int }\nimpl Cnt for Foo \{\n    fn cnt[U](self, u: U) -> Int \{\n        let mut s = Set.new()\n        s.insert(u)\n        s.len()\n    }\n}\nfn main() \{ assert(Foo \{ a: 1 }.cnt(2) == 1) }\n"
+    expect_has("trait method", probe_with_help_and_fix("tc_hk_tmethod", src), ["MapKeyNotHashable@6:18: ", unbounded("Set element", "U", "U"), "put `U: Hash` on the trait method `Cnt.cnt`"])
+}
+
+test "a trait default body that keys its type parameter is refused" {
+    let src = "type Foo \{ a: Int }\ntrait Cnt \{\n    fn cnt[U](self, u: U) -> Int \{\n        let mut s = Set.new()\n        s.insert(u)\n        s.len()\n    }\n}\nimpl Cnt for Foo \{ }\nfn main() \{ assert(Foo \{ a: 1 }.cnt(2) == 1) }\n"
+    expect_has("default", probe_with_help_and_fix("tc_hk_default", src), ["MapKeyNotHashable@5:18: ", unbounded("Set element", "U", "U"), "add `U: Hash` @3:13-3:13"])
+}
+
+let tr_src = "type Pt \{ x: Int }\ntype Foo \{ a: Int }\ntrait Tr \{ fn m[U: Hash](self, u: U) -> Int }\nimpl Tr for Foo \{\n    fn m[U: Hash](self, u: U) -> Int \{\n        let mut s = Set.new()\n        s.insert(u)\n        s.len() + self.a\n    }\n}\n"
+
+test "a call through a trait bound passes a type with no Hash and is E0306 naming Hash" {
+    let src = "{tr_src}fn outer[X: Tr](x: X) -> Int \{ x.m(Pt \{ x: 1 }) }\nfn main() \{ assert(outer(Foo \{ a: 1 }) == 2) }\n"
+    expect_has("through", probe_with_help_and_fix("tc_hk_through", src), ["TraitBoundNotSatisfied@11:", "`Pt` does not satisfy the Hash bound on type parameter U"])
+}
+
+test "a call through a trait bound passes a Hash type" {
+    let ok = "{tr_src}fn outer[X: Tr](x: X) -> Int \{ x.m(3) }\nfn main() \{ assert(outer(Foo \{ a: 1 }) == 2) }\n"
+    expect("through ok", probe_with_help_and_fix("tc_hk_through_ok", ok), "")
+}
+
+test "a tuple that holds an unbounded parameter does not satisfy a Hash bound and names Hash" {
+    let src = "fn count_ok[T: Hash](xs: List[T]) -> Int \{ xs.len() }\nfn h[U](x: U) -> Int \{ count_ok([(x, 1)]) }\nfn main() \{ assert(h(1) == 1) }\n"
+    expect_has("tuple bound", probe_with_help_and_fix("tc_hk_tuple_bound", src), ["TraitBoundNotSatisfied@2:", "`(U, Int)` does not satisfy the Hash bound on type parameter T"])
+}
+
+// A keyed body reached through a trait method, called on a type with no Hash. The key is in
+// `wrap`, so the report is there, and check refuses the program before a build starts.
+let wrap_src = "type Pt \{ x: Int }\ntype Foo \{ a: Int }\nfn wrap[K](k: K) -> Int \{\n    let mut s = Set.new()\n    s.insert(k)\n    s.len()\n}\ntrait Tr \{ fn m[U](self, u: U) -> Int }\nimpl Tr for Foo \{\n    fn m[U](self, u: U) -> Int \{ wrap(u) + self.a }\n}\nfn outer[X: Tr](x: X) -> Int \{ x.m(Pt \{ x: 1 }) }\nfn main() \{ io.println(\"\{outer(Foo \{ a: 1 })}\") }\n"
+
+test "a keyed body reached through a trait method is refused in that body" {
+    expect("wrap", probe_with_help_and_fix("tc_hk_wrap", wrap_src), "MapKeyNotHashable@5:14: {unbounded("Set element", "K", "K")} | write the bound on the binder: `[K: Hash]` | add `K: Hash` @3:10-3:10 \": Hash\"")
+}
+
+
+test "the keyed body reached through a trait method builds and runs with the bounds written" {
+    let fixed = "type Pt \{ x: Int }\n@derive(Hash, Eq)\ntype Qt \{ x: Int }\ntype Foo \{ a: Int }\nfn wrap[K: Hash](k: K) -> Int \{\n    let mut s = Set.new()\n    s.insert(k)\n    s.len()\n}\ntrait Tr \{ fn m[U: Hash](self, u: U) -> Int }\nimpl Tr for Foo \{\n    fn m[U: Hash](self, u: U) -> Int \{ wrap(u) + self.a }\n}\nfn outer[X: Tr](x: X) -> Int \{ x.m(Qt \{ x: 1 }) }\nfn main() \{ io.println(\"\{outer(Foo \{ a: 1 })}\") }\n"
+    let path = "build/tc_hk_wrap_run.bl"
+    fs.write(path, fixed).unwrap()
+    let r = sh("timeout 120 build/blink run {path} < /dev/null")
+    let _rm = sh("rm -f {path}")
+    if r.out != "2\n" { io.println("FAIL: run: ended {r.end}, printed [{r.out}]\n{r.err_out}") }
+    assert_eq(r.out, "2\n")
+}
+
+// A type alias names the same type as its target (sections/03_types.md, "A type alias is not a
+// newtype"), so a Map key or Set element written as an alias is hashable exactly when the
+// aliased type is (sections/03_types.md, *Hash Contract and Seeding*: "a tuple is hashable if and
+// only if every one of its elements is", and a Float or any type containing one is E1400).
+//
+// The key check read the written NAME. A tuple alias does not resolve to a name that carries its
+// elements, so the check stopped at the alias's own name and asked whether that name derives
+// Hash. A `@derive(Hash, Eq)` on the alias then admitted `(Float, Float)` as a key, and an alias
+// with no derive was refused even for `(Int, Str)`, with help to add a derive to the alias.
+// Each row runs with and without a derive on the alias: the derive must change nothing.
+
+let ALIAS_KEY_PROBE = "build/tc_alias_key_hash_probe.bl"
+
+fn probe_alias_key(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(ALIAS_KEY_PROBE, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(ALIAS_KEY_PROBE, 1)
+        check_types(program)
+        let _ = fs.delete(ALIAS_KEY_PROBE)
+    }
+}
+
+
+
+// The first line of every probe: the alias that follows carries a derive, or it does not. A
+// comment in its place keeps every later line number the same.
+fn alias_head(derived: Bool) -> Str {
+    if derived { "@derive(Hash, Eq)" } else { "// no derive" }
+}
+
+// Exactly one error: `code` at line:col, its message holds `names`, and its help does not tell
+// the author to derive on the alias.
+fn expect_one_code(label: Str, code: Str, line: Int, col: Int, names: Str) ! IO.Eprint {
+    let errs = entries()
+    let mut ok = errs.len() == 1
+    if ok {
+        let e = errs.get(0).unwrap()
+        ok = e.starts_with("{code} {line}:{col}: ") && e.contains(names) && !e.contains("to the `")
+    }
+    if !ok {
+        io.eprintln("want: {code} {line}:{col}: ...{names}...")
+        show(label)
+    }
+    assert(ok)
+}
+
+
+let FLOAT_KEY_CODE = "MapKeyNotHashable E1400"
+let NOT_DERIVABLE = "NonDerivableTrait E1401"
+let CYCLIC_ALIAS = "CyclicTypeAlias E0327"
+
+fn float_pair_key_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype Pair = (Float, Float)\nfn main() \{\n    let m: Map[Pair, Int] = Map.new()\n    io.println(\"\{m.len()}\")\n}\n"
+}
+
+fn option_pair_key_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype P = (Int, Option[Int])\nfn main() \{\n    let m: Map[P, Int] = Map.new()\n    io.println(\"\{m.len()}\")\n}\n"
+}
+
+fn list_elem_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype L = List[Int]\nfn main() \{\n    let s: Set[L] = Set.new()\n    io.println(\"\{s.len()}\")\n}\n"
+}
+
+fn nested_alias_src(derived: Bool) -> Str {
+    "type Pair = (Float, Float)\n{alias_head(derived)}\ntype P2 = Pair\nfn main() \{\n    let s: Set[P2] = Set.new()\n    io.println(\"\{s.len()}\")\n}\n"
+}
+
+fn generic_alias_src(derived: Bool, arg: Str) -> Str {
+    "{alias_head(derived)}\ntype G[T] = (T, Int)\nfn main() \{\n    let s: Set[G[{arg}]] = Set.new()\n    io.println(\"\{s.len()}\")\n}\n"
+}
+
+fn written_tuple_holds_alias_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype Pair = (Float, Float)\nfn main() \{\n    let m: Map[(Pair, Int), Int] = Map.new()\n    io.println(\"\{m.len()}\")\n}\n"
+}
+
+fn type_arg_src(derived: Bool, target: Str) -> Str {
+    "{alias_head(derived)}\ntype Pair = {target}\ntype Holder[T] \{\n    items: Set[T]\n}\nfn main() \{\n    let h: Holder[Pair] = Holder \{ items: Set.new() }\n    io.println(\"\{h.items.len()}\")\n}\n"
+}
+
+fn derive_field_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype Pair = (Float, Float)\n@derive(Hash, Eq)\ntype S \{\n    p: Pair\n}\nfn main() \{\n    let s = S \{ p: (1.0, 2.0) }\n    io.println(\"\{s.p.0}\")\n}\n"
+}
+
+fn ord_list_field_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype L = List[Int]\n@derive(Eq, Ord)\ntype S \{\n    xs: L\n}\nfn main() \{\n    let s = S \{ xs: [1] }\n    io.println(\"\{s.xs.len()}\")\n}\n"
+}
+
+fn ctor_key_src(derived: Bool, target: Str) -> Str {
+    "{alias_head(derived)}\ntype Pair = {target}\nfn main() \{\n    let m = Map[Pair, Int]()\n    let s = Set[Pair]()\n    io.println(\"\{m.len()} \{s.len()}\")\n}\n"
+}
+
+fn cyclic_alias_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype A = (Int, B)\ntype B = (Int, A)\nfn main() \{\n    let s: Set[A] = Set.new()\n    io.println(\"\{s.len()}\")\n}\n"
+}
+
+fn hashable_pair_key_src(derived: Bool) -> Str {
+    "{alias_head(derived)}\ntype K = (Int, Str)\nfn main() \{\n    let mut m: Map[K, Int] = Map.new()\n    m.insert((1, \"a\"), 10)\n    io.println(\"\{m.get((1, \"a\")) ?? 0}\")\n}\n"
+}
+
+// ── Rejected: the aliased type has no Hash ────────────────────────────────────────────
+
+test "an alias of a Float tuple is not a Map key" {
+    for derived in [true, false] {
+        probe_alias_key(float_pair_key_src(derived))
+        expect_one_code("Map[Pair, Int], derive {derived}", FLOAT_KEY_CODE, 4, 20, "`Float` is not hashable")
+    }
+}
+
+test "an alias of a tuple holding an Option is not a Map key" {
+    for derived in [true, false] {
+        probe_alias_key(option_pair_key_src(derived))
+        expect_one_code("Map[P, Int], derive {derived}", FLOAT_KEY_CODE, 4, 17, "Option has no Hash")
+    }
+}
+
+test "an alias of a List is not a Set element" {
+    for derived in [true, false] {
+        probe_alias_key(list_elem_src(derived))
+        expect_one_code("Set[L], derive {derived}", FLOAT_KEY_CODE, 4, 17, "List has no Hash")
+    }
+}
+
+test "an alias of an alias of a Float tuple is not a Set element" {
+    for derived in [true, false] {
+        probe_alias_key(nested_alias_src(derived))
+        expect_one_code("Set[P2], derive {derived}", FLOAT_KEY_CODE, 5, 18, "`Float` is not hashable")
+    }
+}
+
+test "a generic tuple alias given a Float is not a Set element" {
+    for derived in [true, false] {
+        probe_alias_key(generic_alias_src(derived, "Float"))
+        expect_one_code("Set[G[Float]], derive {derived}", FLOAT_KEY_CODE, 4, 24, "`Float` is not hashable")
+    }
+}
+
+test "an alias inside a written tuple key is judged by its target" {
+    for derived in [true, false] {
+        probe_alias_key(written_tuple_holds_alias_src(derived))
+        expect_one_code("Map[(Pair, Int), Int], derive {derived}", FLOAT_KEY_CODE, 4, 21, "`Float` is not hashable")
+    }
+}
+
+test "an alias of a Float tuple is not a type argument a Set element takes" {
+    for derived in [true, false] {
+        probe_alias_key(type_arg_src(derived, "(Float, Float)"))
+        expect_one_code("Holder[Pair], derive {derived}", FLOAT_KEY_CODE, 7, 23, "`Float` is not hashable")
+    }
+}
+
+// A derived Hash hashes each field, so a field of the alias type needs what a key needs.
+test "a derive on the alias does not make its Float tuple a Hash field" {
+    for derived in [true, false] {
+        probe_alias_key(derive_field_src(derived))
+        expect_one_code("S.p: Pair, derive {derived}", NOT_DERIVABLE, 5, 12, "field `p` has type `Pair`")
+    }
+}
+
+test "an alias of a Float tuple is not a key a constructor's type arguments name" {
+    for derived in [true, false] {
+        probe_alias_key(ctor_key_src(derived, "(Float, Float)"))
+        let errs = entries()
+        let map_err = errs.get(0) ?? ""
+        let set_err = errs.get(1) ?? ""
+        let map_ok = map_err.starts_with("{FLOAT_KEY_CODE} 4:21: Map key type `Float` is not hashable")
+        let set_ok = set_err.starts_with("{FLOAT_KEY_CODE} 5:21: Set element type `Float` is not hashable")
+        let ok = errs.len() == 2 && map_ok && set_ok
+        if !ok { show("Map[Pair, Int]() and Set[Pair](), derive {derived}") }
+        assert(ok)
+    }
+}
+
+// Two tuple aliases that name each other are a cycle of aliases (sections/03_types.md, "A cycle
+// of aliases"): one E0327 on the first alias, and the cycle poisons A, so the Set element check
+// adds nothing.
+test "tuple aliases that name each other are one E0327 and no Set element error" {
+    for derived in [true, false] {
+        probe_alias_key(cyclic_alias_src(derived))
+        expect_one_code("Set[A], A = (Int, B), B = (Int, A), derive {derived}", CYCLIC_ALIAS, 2, 16, "type alias `A` expands to itself")
+    }
+}
+
+// The same reading for Ord: a List has no order, behind an alias or not.
+test "an alias of a List is not an Ord field" {
+    for derived in [true, false] {
+        probe_alias_key(ord_list_field_src(derived))
+        expect_one_code("S.xs: L, derive {derived}", NOT_DERIVABLE, 5, 10, "field `xs` has type `L` which does not implement Ord")
+    }
+}
+
+// ── Accepted: the aliased type is Hash ────────────────────────────────────────────────
+
+test "an alias of a tuple of hashable types is a Map key" {
+    for derived in [true, false] {
+        probe_alias_key(hashable_pair_key_src(derived))
+        expect_clean("Map[K, Int], derive {derived}")
+    }
+}
+
+test "a generic tuple alias given hashable arguments is a Set element" {
+    for derived in [true, false] {
+        probe_alias_key(generic_alias_src(derived, "Str"))
+        expect_clean("Set[G[Str]], derive {derived}")
+    }
+}
+
+test "an alias of a tuple of hashable types is a key a constructor's type arguments name" {
+    for derived in [true, false] {
+        probe_alias_key(ctor_key_src(derived, "(Int, Str)"))
+        expect_clean("Map[Pair, Int]() and Set[Pair](), derive {derived}")
+    }
+}
+
+test "an alias of a tuple of hashable types is a type argument a Set element takes" {
+    for derived in [true, false] {
+        probe_alias_key(type_arg_src(derived, "(Int, Str)"))
+        expect_clean("Holder[Pair], derive {derived}")
+    }
+}
+
+// sections/03_types.md §3.6 "Non-hashable keys and elements in general": a generic body is
+// checked once, from its written bounds. An impl method that keys a Map or Set by a type
+// parameter of its impl (`impl[T] Cnt for Box[T]`) with no Hash bound is refused at that key
+// use, as a generic fn is, whatever a call passes. This holds for a written or an inferred key,
+// bare, in a tuple, or in a @derive(Hash, Eq) type, for a binder a later use fills, for an
+// associated fn and a conversion. With `T: Hash` written on the impl, a call that passes a type
+// with no Hash is E0306, which names Hash, and a generic fn or another impl that reaches the
+// method with its own unbounded parameter is E0306 at that call. Each refused row has an
+// accepted control, so a check that refuses every impl key cannot pass.
+
+let impl_key_types = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\ntype Box[T] \{ v: T }\ntrait Cnt \{ fn cnt(self) -> Int }\n"
+
+// The impl of Cnt for Box[T] whose body is `body`.
+fn cnt_impl(body: Str) -> Str { "impl[T] Cnt for Box[T] \{\n    fn cnt(self) -> Int \{\n{body}    }\n}\n" }
+
+let set_inferred = cnt_impl("        let mut s = Set()\n        s.insert(self.v)\n        s.len()\n")
+let set_written = cnt_impl("        let mut s: Set[T] = Set()\n        s.insert(self.v)\n        s.len()\n")
+let map_inferred = cnt_impl("        let mut m = Map()\n        m.insert(self.v, 1)\n        m.len()\n")
+let map_written = cnt_impl("        let mut m: Map[T, Int] = Map()\n        m.insert(self.v, 1)\n        m.len()\n")
+
+// The program `decls`, then a last line `main` that asserts on `call`, where `ARG` in `call`
+// reads as the argument.
+fn impl_call_src(decls: Str, call: Str, arg: Str) -> Str {
+    "{impl_key_types}{decls}fn main() \{ assert({call.replace("ARG", arg)} >= 0) }\n"
+}
+
+// The line of `main` in `src_of`, which is the last.
+fn main_line(src: Str) -> Int { src.lines().len() }
+
+fn body_words(ty: Str, tp: Str, set: Bool) -> Str {
+    let role = if set { "Set element" } else { "Map key" }
+    "{role} type `{ty}` is not known to be hashable — type parameter `{tp}` has no Hash bound"
+}
+
+let direct = "Box \{ v: ARG }.cnt()"
+
+fn with_hash_bound(decls: Str) -> Str { decls.replace("impl[T] ", "impl[T: Hash] ") }
+
+// The body of `decls` is refused at line `line` whatever `call` passes; with `T: Hash` on the
+// impl, a Hash argument is accepted.
+fn refused_in_impl_body(stem: Str, decls: Str, call: Str, line: Int, words: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    expect(stem, probe(stem, impl_call_src(decls, call, "HWidget \{ id: 1 }")), "MapKeyNotHashable@{line}: {words}")
+    expect("{stem} control", probe("{stem}_ok", impl_call_src(with_hash_bound(decls), call, "HWidget \{ id: 1 }")), "")
+}
+
+test "an impl type parameter as an inferred Set element is refused in the body" {
+    refused_in_impl_body("tc_ikey_set", set_inferred, direct, 9, body_words("T", "T", true))
+}
+
+test "an impl type parameter as a written Set element is refused in the body" {
+    refused_in_impl_body("tc_ikey_set_written", set_written, direct, 8, body_words("T", "T", true))
+}
+
+test "an impl type parameter as an inferred Map key is refused in the body" {
+    refused_in_impl_body("tc_ikey_map", map_inferred, direct, 9, body_words("T", "T", false))
+}
+
+test "an impl type parameter as a written Map key is refused in the body" {
+    refused_in_impl_body("tc_ikey_map_written", map_written, direct, 8, body_words("T", "T", false))
+}
+
+test "an impl type parameter in a tuple key is refused in the body" {
+    let decls = cnt_impl("        let mut s = Set()\n        s.insert((self.v, 1))\n        s.len()\n")
+    refused_in_impl_body("tc_ikey_tuple", decls, direct, 9, body_words("(T, Int)", "T", true))
+}
+
+test "an impl type parameter in a derived Hash key is refused in the body" {
+    let w = "@derive(Hash, Eq)\ntype W[A] \{ a: A }\n"
+    let decls = "{w}{cnt_impl("        let mut s = Set()\n        s.insert(W \{ a: self.v })\n        s.len()\n")}"
+    refused_in_impl_body("tc_ikey_derived", decls, direct, 11, body_words("W[T]", "T", true))
+}
+
+test "an impl type parameter passed on to a keyed generic fn is refused at that call" {
+    let inferred = "fn wrap[K: Hash](k: K) -> Int \{\n    let mut s = Set()\n    s.insert(k)\n    s.len()\n}\n"
+    let written = "fn wrap[K: Hash](k: K) -> Int \{\n    let mut s: Set[K] = Set()\n    s.insert(k)\n    s.len()\n}\n"
+    let body = cnt_impl("        wrap(self.v)\n")
+    let want = "TraitBoundNotSatisfied@13: `T` does not satisfy the Hash bound on type parameter K of wrap: `T` has no Hash bound"
+    for wrap in [inferred, written] {
+        expect("wrap", probe("tc_ikey_wrap", impl_call_src("{wrap}{body}", direct, "HWidget \{ id: 1 }")), want)
+        expect("wrap control", probe("tc_ikey_wrap_ok", impl_call_src(with_hash_bound("{wrap}{body}"), direct, "HWidget \{ id: 1 }")), "")
+    }
+}
+
+test "a trait-qualified call adds no report to the body's" {
+    refused_in_impl_body("tc_ikey_qualified", set_inferred, "Cnt.cnt(Box \{ v: ARG })", 9, body_words("T", "T", true))
+}
+
+let impl_bound_words = "`Widget` does not satisfy the Hash bound on type parameter T of `Box`'s impl of Cnt"
+
+test "a call that passes a type with no Hash to a bounded impl is refused naming Hash" {
+    let src = impl_call_src(with_hash_bound(set_inferred), direct, "Widget \{ id: 1 }")
+    expect("bound call", probe("tc_ikey_bound_call", src), "TraitBoundNotSatisfied@{main_line(src)}: {impl_bound_words}")
+    let q = impl_call_src(with_hash_bound(set_inferred), "Cnt.cnt(Box \{ v: ARG })", "Widget \{ id: 1 }")
+    expect("bound qualified", probe("tc_ikey_bound_qualified", q), "TraitBoundNotSatisfied@{main_line(q)}: {impl_bound_words}")
+}
+
+test "a generic fn that calls a bounded impl's method on its own parameter needs the bound" {
+    let outer = "fn outer[U](b: Box[U]) -> Int \{ b.cnt() }\n"
+    let outer_ok = "fn outer[U: Hash](b: Box[U]) -> Int \{ b.cnt() }\n"
+    for decls in [with_hash_bound(set_inferred), with_hash_bound(map_written)] {
+        let src = impl_call_src("{decls}{outer}", "outer(Box \{ v: ARG })", "HWidget \{ id: 1 }")
+        expect("outer", probe("tc_ikey_outer", src), "TraitBoundNotSatisfied@{main_line(src) - 1}: `U` does not satisfy the Hash bound on type parameter T of `Box`'s impl of Cnt: `U` has no Hash bound")
+        expect("outer control", probe("tc_ikey_outer_ok", impl_call_src("{decls}{outer_ok}", "outer(Box \{ v: ARG })", "HWidget \{ id: 1 }")), "")
+    }
+}
+
+test "an impl method that calls a bounded impl's method needs the bound on its own impl" {
+    let two = "trait Two \{ fn two(self) -> Int }\nimpl[T] Two for Box[T] \{\n    fn two(self) -> Int \{ self.cnt() + 1 }\n}\n"
+    let two_ok = "trait Two \{ fn two(self) -> Int }\nimpl[T: Hash] Two for Box[T] \{\n    fn two(self) -> Int \{ self.cnt() + 1 }\n}\n"
+    let want = "`T` does not satisfy the Hash bound on type parameter T of `Box`'s impl of Cnt: `T` has no Hash bound"
+    let fwd = impl_call_src("{with_hash_bound(set_inferred)}{two}", "Box \{ v: ARG }.two()", "HWidget \{ id: 1 }")
+    expect("two", probe("tc_ikey_two", fwd), "TraitBoundNotSatisfied@{main_line(fwd) - 2}: {want}")
+    let rev = impl_call_src("{two}{with_hash_bound(set_written)}", "Box \{ v: ARG }.two()", "HWidget \{ id: 1 }")
+    expect("two reversed", probe("tc_ikey_two_rev", rev), "TraitBoundNotSatisfied@8: {want}")
+    expect("two control", probe("tc_ikey_two_ok", impl_call_src("{with_hash_bound(set_inferred)}{two_ok}", "Box \{ v: ARG }.two()", "HWidget \{ id: 1 }")), "")
+}
+
+test "an associated fn whose impl type parameter is a key is refused in the body" {
+    let mk = "trait Mk \{ fn mk(n: Int) -> Self }\nimpl[T] Mk for Box[T] \{\n    fn mk(n: Int) -> Box[T] \{\n        let s: Set[T] = Set()\n        panic(\"\{s.len() + n}\")\n    }\n}\nfn first[T](b: Box[T]) -> Int \{ 0 }\n"
+    let src = "{impl_key_types}{mk}fn main() \{\n    let b: Box[Widget] = Box.mk(1)\n    assert(first(b) >= 0)\n}\n"
+    expect("assoc", probe("tc_ikey_assoc", src), "MapKeyNotHashable@9: {body_words("T", "T", true)}")
+    let ok = "{impl_key_types}{with_hash_bound(mk)}fn main() \{\n    let b: Box[HWidget] = Box.mk(1)\n    assert(first(b) >= 0)\n}\n"
+    expect("assoc control", probe("tc_ikey_assoc_ok", ok), "")
+}
+
+test "a Hash bound on the impl type parameter admits the key and refuses a type without Hash" {
+    let decls = "impl[T: Hash + Eq] Cnt for Box[T] \{\n    fn cnt(self) -> Int \{\n        let mut s = Set()\n        s.insert(self.v)\n        s.len()\n    }\n}\n"
+    expect("bound", probe("tc_ikey_bound", impl_call_src(decls, direct, "HWidget \{ id: 1 }")), "")
+    let bad = impl_call_src(decls, direct, "Widget \{ id: 1 }")
+    expect("bound refused", probe("tc_ikey_bound_bad", bad), "TraitBoundNotSatisfied@{main_line(bad)}: {impl_bound_words}")
+}
+
+test "an impl type parameter used only as a Map value is not a key" {
+    let decls = cnt_impl("        let mut m = Map()\n        m.insert(1, self.v)\n        m.len()\n")
+    expect("value", probe("tc_ikey_value", impl_call_src(decls, direct, "Widget \{ id: 1 }")), "")
+}
+
+test "a method of the impl that keys nothing adds no report to its sibling's" {
+    let decls = "trait Two \{ fn two(self) -> Int }\n{set_inferred}impl[T] Two for Box[T] \{\n    fn two(self) -> Int \{ 2 }\n}\n"
+    expect("sibling", probe("tc_ikey_sibling", impl_call_src(decls, "Box \{ v: ARG }.two()", "Widget \{ id: 1 }")), "MapKeyNotHashable@10: {body_words("T", "T", true)}")
+}
+
+test "scalar, string and tuple arguments pass a bounded impl key" {
+    let src = "{impl_key_types}{with_hash_bound(set_inferred)}fn main() \{ assert(Box \{ v: 1 }.cnt() + Box \{ v: \"a\" }.cnt() + Box \{ v: (1, 'c') }.cnt() == 3) }\n"
+    expect("scalars", probe("tc_ikey_scalars", src), "")
+}
+
+test "an impl type parameter a later use fills is judged in the body" {
+    let lst = "trait Cnt \{ fn cnt(self) -> Int }\nimpl[T] Cnt for List[T] \{\n    fn cnt(self) -> Int \{\n        let mut s\{ANN} = Set()\n        for x in self \{ s.insert(x) }\n        s.len()\n    }\n}\n"
+    let tys = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\n"
+    for row in [("", 8), (": Set[T]", 7)] {
+        let decls = "{tys}{lst.replace("\{ANN}", row.0)}"
+        let src = "{decls}fn main() \{\n    let mut l = []\n    assert(l.cnt() >= 0)\n    l.push(HWidget \{ id: 1 })\n}\n"
+        expect("open {row.0}", probe("tc_ikey_open", src), "MapKeyNotHashable@{row.1}: {body_words("T", "T", true)}")
+        let ok = "{with_hash_bound(decls)}fn main() \{\n    let mut l = []\n    assert(l.cnt() >= 0)\n    l.push(HWidget \{ id: 1 })\n}\n"
+        expect("open {row.0} control", probe("tc_ikey_open_ok", ok), "")
+    }
+}
+
+test "a method type parameter and an impl type parameter that both key are each refused" {
+    let decls = "trait Pick \{ fn pick[U](self, u: U) -> Int }\nimpl[T] Pick for Box[T] \{\n    fn pick[U](self, u: U) -> Int \{\n        let mut s: Set[U] = Set()\n        s.insert(u)\n        let mut t = Set()\n        t.insert(self.v)\n        s.len() + t.len()\n    }\n}\n"
+    let h = "HWidget \{ id: 1 }"
+    let src = impl_call_src(decls, "Box \{ v: {h} }.pick(ARG)", h)
+    expect("pick", probe("tc_ikey_pick", src), "MapKeyNotHashable@9: {body_words("U", "U", true)}\nMapKeyNotHashable@12: {body_words("T", "T", true)}")
+    let ok = with_hash_bound(decls.replace("pick[U]", "pick[U: Hash]"))
+    expect("pick control", probe("tc_ikey_pick_ok", impl_call_src(ok, "Box \{ v: {h} }.pick(ARG)", h)), "")
+}
+
+test "a derived Hash receiver as a key needs Hash of the impl type parameter" {
+    let tys = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\n@derive(Hash, Eq)\ntype Box[T] \{ v: T }\ntrait Cnt \{ fn cnt(self) -> Int }\n"
+    let decls = cnt_impl("        let mut s = Set()\n        s.insert(self)\n        s.len()\n")
+    let src = "{tys}{decls}fn main() \{ assert(Box \{ v: HWidget \{ id: 1 } }.cnt() >= 0) }\n"
+    expect("self", probe("tc_ikey_self", src), "MapKeyNotHashable@10: {body_words("Box[T]", "T", true)}")
+    let ok = "{tys}{with_hash_bound(decls)}fn main() \{ assert(Box \{ v: HWidget \{ id: 1 } }.cnt() >= 0) }\n"
+    expect("self control", probe("tc_ikey_self_ok", ok), "")
+}
+
+test "a conversion whose impl type parameter is a key is refused in the body" {
+    let conv = "type Wr[T] \{ n: Int }\nimpl[T] From[List[T]] for Wr[T] \{\n    fn from(l: List[T]) -> Wr[T] \{\n        let mut s = Set()\n        for x in l \{ s.insert(x) }\n        Wr \{ n: s.len() }\n    }\n}\n"
+    let src = "{impl_key_types}{conv}fn main() \{\n    let w: Wr[HWidget] = Wr.from([HWidget \{ id: 1 }])\n    assert(w.n >= 0)\n}\n"
+    expect("conv", probe("tc_ikey_conv", src), "MapKeyNotHashable@10: {body_words("T", "T", true)}")
+    let ok = "{impl_key_types}{with_hash_bound(conv)}fn main() \{\n    let w: Wr[HWidget] = Wr.from([HWidget \{ id: 1 }])\n    let v: Wr[Int] = [1, 2].into()\n    assert(w.n + v.n >= 0)\n}\n"
+    expect("conv control", probe("tc_ikey_conv_ok", ok), "")
+}
+
+// §2.21 lists the const expressions as a closed set, and the same set governs a `const`, a
+// keyword default and a struct field default. A module `let` named through its module, a list
+// literal with elements, an operator on a user type, and a call to a fn spelled like a variant
+// are outside it in all three places: NonConstExpr (E0533) for a `const` and a field default,
+// NonConstParamDefault (E0532) for a keyword default. `[]` is const only in a default.
+
+const ROOT: Str = "build/zz_cset"
+
+// Seven lines, so the form under test is always on line 8. `Exited` shares its spelling with
+// the variant `process.ChildEnd.Exited`, but here it names a fn.
+const PRELUDE: Str = "import alpha\nimport std.process\n@derive(Eq)\ntype W \{ x: Int }\ntype Lv \{ Lo, Hi }\nconst A = W \{ x: 1 }\nfn Exited(n: Int) -> Int \{ n }\n"
+
+const ALPHA: Str = "pub let seed = 5\npub let mut ms = 9\npub const K = 3\npub type Mode \{ Fast, Slow }\npub const FAST = Fast\n"
+
+fn probe_const_set_package(tag: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let root = "{ROOT}_{tag}"
+        let _clean = process.run("rm", ["-rf", root]).unwrap()
+        let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+        fs.write("{root}/blink.toml", "[package]\nname = \"zzcset\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{root}/src/alpha.bl", ALPHA).unwrap()
+        let path = "{root}/src/main.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-rf", root]).unwrap()
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" && d.file == path {
+                out = out.concat("{d.code} {d.name} {d.line}:{d.col}: {d.message}\n")
+            }
+        }
+        out
+    }
+}
+
+// The form as a const, a keyword default and a field default, each on line 8 of its own file.
+// Each must be refused there with the code of that place, and by no second const error.
+fn assert_refused_everywhere(tag: Str, ty: Str, form: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let places = [
+        ("const", "const C: {ty} = {form}\n\nfn main() \{ let _ = C }\n", "E0533 NonConstExpr 8:"),
+        ("kw", "fn f(-- v: {ty} = {form}) -> Int \{ 0 }\n\nfn main() \{ let _ = f() }\n", "E0532 NonConstParamDefault 8:"),
+        ("field", "type S \{ v: {ty} = {form} }\n\nfn main() \{ let _ = S \{} }\n", "E0533 NonConstExpr 8:"),
+    ]
+    for p in places {
+        let got = probe_const_set_package("{tag}_{p.0}", "{PRELUDE}{p.1}")
+        assert(got.starts_with(p.2), "{tag} as a {p.0}: want a first line that starts with {p.2}\ngot: {got}")
+        let const_errors = got.split("\n").filter(fn(l: Str) -> Bool { l.contains("E0533") || l.contains("E0532") }).len()
+        assert(const_errors == 1, "{tag} as a {p.0}: want one const error, got: {got}")
+    }
+}
+
+test "a module let named through its module is outside the const set" {
+    assert_refused_everywhere("qual_let", "Int", "alpha.seed")
+}
+
+test "an operator over a module let named through its module is outside the const set" {
+    assert_refused_everywhere("qual_let_op", "Int", "alpha.ms + 1")
+}
+
+test "a list literal with elements is outside the const set" {
+    assert_refused_everywhere("list", "List[Int]", "[1, alpha.K]")
+}
+
+test "an equality on a struct is outside the const set" {
+    assert_refused_everywhere("struct_eq", "Bool", "W \{ x: 1 } == W \{ x: 2 }")
+}
+
+test "an equality on a const of a user type is outside the const set" {
+    assert_refused_everywhere("const_eq", "Bool", "A == A")
+}
+
+// `FAST` is `Fast` in alpha, a name main does not see, so the operand is judged where it is
+// written.
+test "an equality on another module's const of a user type is outside the const set" {
+    assert_refused_everywhere("module_const_eq", "Bool", "alpha.FAST == alpha.FAST")
+}
+
+test "an inequality on an enum is outside the const set" {
+    assert_refused_everywhere("enum_ne", "Bool", "Lv.Lo != Lv.Hi")
+}
+
+test "a call to a fn spelled like a variant of another type is outside the const set" {
+    assert_refused_everywhere("variant_spelled_fn", "Int", "Exited(3)")
+}
+
+test "an empty list in a const is NonConstExpr that names the two places it is allowed" {
+    let got = probe_const_set_package("empty_const", "{PRELUDE}const E: List[Int] = []\n\nfn main() \{ let _ = E }\n")
+    let want = "E0533 NonConstExpr 8:22: `[]` is a const expression only in a keyword default or a struct field default\n"
+    assert(got == want, "want: {want}got: {got}")
+}
+
+test "an empty list inside a struct literal in a const is NonConstExpr" {
+    let got = probe_const_set_package("empty_nested", "{PRELUDE}type Bag \{ xs: List[Int] }\nconst E = Bag \{ xs: [] }\n\nfn main() \{ let _ = E }\n")
+    assert(got.starts_with("E0533 NonConstExpr 9:11: `[]` is a const expression only in a keyword default or a struct field default"), "got: {got}")
+}
+
+test "the forms inside the set check clean in all three places" {
+    let forms = [
+        ("Int", "alpha.K"),
+        ("Int", "alpha.K + 1"),
+        ("Option[Int]", "Some(alpha.K)"),
+        ("Lv", "Lv.Lo"),
+        ("W", "A"),
+        ("Bool", "alpha.K == 3"),
+        ("Option[Bool]", "Some(alpha.K < 3)"),
+        ("Bool", "Some(alpha.K) == Some(3)"),
+        ("Bool", "Some(Lv.Lo) == None"),
+    ]
+    for f in forms {
+        let src = "{PRELUDE}const C: {f.0} = {f.1}\nfn g(-- v: {f.0} = {f.1}) -> Int \{ 0 }\ntype S \{ v: {f.0} = {f.1} }\n\nfn main() \{ let _ = C\n let _ = g()\n let _ = S \{} }\n"
+        let got = probe_const_set_package("legal", src)
+        assert(got == "", "{f.1} is const, got: {got}")
+    }
+}
+
+test "an empty list checks clean as a keyword default and a field default" {
+    let got = probe_const_set_package("empty_default", "{PRELUDE}fn g(-- v: List[Int] = []) -> Int \{ v.len() }\ntype S \{ v: List[Int] = [] }\n\nfn main() \{ let _ = g()\n let _ = S \{} }\n")
+    assert(got == "", "got: {got}")
+}
+
+// A range is never `Hash` and never `Ord` (sections/03_types.md §3.6 *Traits of Range[T]*), so
+// a derived Hash or Ord over a range field is NonDerivableTrait, the same answer a List field
+// gets, and a derived Eq over one is accepted.
+
+// Each error as "name: message | note | note".
+fn errors_with_notes(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_derive_range_field_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            out.push(line)
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+test "a derived Hash rejects a range field" {
+    let src = "@derive(Eq, Hash)\ntype RangeHashHolder \{\n    span: Range[Int]\n}\nfn main() \{\n}\n"
+    let errs = errors_with_notes(src)
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert(e.contains("NonDerivableTrait"), e)
+    assert(e.contains("field `span` has type `Range[Int]` which does not implement Hash"), e)
+}
+
+test "a derived Ord rejects a range field" {
+    let src = "@derive(Eq, Ord)\ntype RangeOrdHolder \{\n    span: Range[Int]\n}\nfn main() \{\n}\n"
+    let errs = errors_with_notes(src)
+    assert_eq(errs.len(), 1)
+    let e = errs.get(0).unwrap()
+    assert(e.contains("NonDerivableTrait"), e)
+    assert(e.contains("field `span` has type `Range[Int]` which does not implement Ord"), e)
+}
+
+test "a derived Hash rejects a range in an enum variant" {
+    let src = "@derive(Eq, Hash)\ntype RangeHashChoice \{\n    Span(Range[Int])\n    Empty\n}\nfn main() \{\n}\n"
+    let errs = errors_with_notes(src)
+    assert_eq(errs.len(), 1)
+    assert(errs.get(0).unwrap().contains("NonDerivableTrait"), errs.get(0).unwrap())
+}
+
+test "a derived Eq accepts a range field" {
+    let src = "@derive(Eq)\ntype RangeEqHolder \{\n    span: Range[Int]\n}\nfn main() \{\n}\n"
+    assert_eq(errors_with_notes(src).len(), 0)
+}
+
+// sections/03_types.md:1940 — only builtin scalars, all-hashable tuples and user types that
+// carry @derive(Hash, Eq) may be a Set element or a Map key; anything else is E1400
+// MapKeyNotHashable at type-check.
+//
+// The obligation sits on the substituted type, not on the generic declaration: Holder[T]
+// with a Set[T] field is a legal declaration, and Holder[Point] is where the rule applies.
+// A check that reads only a written Set[X] never sees Point there, so the program passed
+// type-check and codegen stopped on an internal error. Each refused row has a control that
+// is accepted, so a fix that rejects every generic Set field cannot pass.
+//
+// A generic fn body is checked once, from its written bounds (§3.6): its Set[T] needs
+// `T: Hash`, and with the bound written a call that passes a type with no Hash is E0306.
+
+fn holder_src(arg: Str) -> Str {
+    let mut s = "type Holder[T] \{ items: Set[T] }\n"
+    s = s.concat("type Point \{ x: Int }\n")
+    s = s.concat("@derive(Hash, Eq)\ntype HPoint \{ x: Int }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let h: Holder[{arg}] = Holder \{ items: Set() }\n")
+    s = s.concat("    io.println(\"\{h.items.len()}\")\n")
+    s.concat("}\n")
+}
+
+fn index_src(key: Str) -> Str {
+    let mut s = "type Index[K, V] \{ m: Map[K, V] }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let i: Index[{key}, Str] = Index \{ m: Map() }\n")
+    s = s.concat("    io.println(\"\{i.m.len()}\")\n")
+    s.concat("}\n")
+}
+
+fn count_one_src(arg: Str) -> Str {
+    let mut s = "fn count_one[T: Hash](x: T) -> Int \{\n"
+    s = s.concat("    let mut s: Set[T] = Set()\n")
+    s = s.concat("    s.insert(x)\n")
+    s = s.concat("    s.len()\n")
+    s = s.concat("}\n")
+    s = s.concat("type Point \{ x: Int }\n")
+    s = s.concat("@derive(Hash, Eq)\ntype HPoint \{ x: Int }\n")
+    s = s.concat("fn main() \{ io.println(\"\{count_one({arg})}\") }\n")
+    s
+}
+
+fn param_src(arg: Str) -> Str {
+    let mut s = "type Holder[T] \{ items: Set[T] }\n"
+    s = s.concat("type Point \{ x: Int }\n")
+    s = s.concat("@derive(Hash, Eq)\ntype HPoint \{ x: Int }\n")
+    s = s.concat("fn size(h: Holder[{arg}]) -> Int \{ h.items.len() }\n")
+    s = s.concat("fn main() \{ io.println(\"ok\") }\n")
+    s
+}
+
+fn outer_src(arg: Str) -> Str {
+    let mut s = "type Holder[T] \{ items: Set[T] }\n"
+    s = s.concat("type Outer[U] \{ h: Holder[U] }\n")
+    s = s.concat("type Point \{ x: Int }\n")
+    s = s.concat("@derive(Hash, Eq)\ntype HPoint \{ x: Int }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let o: Outer[{arg}] = Outer \{ h: Holder \{ items: Set() } }\n")
+    s = s.concat("    io.println(\"\{o.h.items.len()}\")\n")
+    s.concat("}\n")
+}
+
+fn alias_src(arg: Str) -> Str {
+    let mut s = "type Bag[T] = Set[T]\n"
+    s = s.concat("type Point \{ x: Int }\n")
+    s = s.concat("@derive(Hash, Eq)\ntype HPoint \{ x: Int }\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let b: Bag[{arg}] = Set()\n")
+    s = s.concat("    io.println(\"\{b.len()}\")\n")
+    s.concat("}\n")
+}
+
+test "a struct without the Hash derive is refused as a Set element reached through a field type arg" {
+    assert_names("Holder[Point]", probe_diag_names("tc_hasharg_struct", holder_src("Point")),
+        "MapKeyNotHashable")
+}
+
+test "a struct with the Hash derive is accepted as a Set element reached through a field type arg" {
+    assert_names("Holder[HPoint]", probe_diag_names("tc_hasharg_struct_ok", holder_src("HPoint")), "")
+}
+
+test "a tuple with a non-hashable element is refused through a field type arg" {
+    assert_names("Holder[(Int, Option[Str])]",
+        probe_diag_names("tc_hasharg_tuple", holder_src("(Int, Option[Str])")), "MapKeyNotHashable")
+}
+
+test "a tuple of hashable elements is accepted through a field type arg" {
+    assert_names("Holder[(Int, Str)]",
+        probe_diag_names("tc_hasharg_tuple_ok", holder_src("(Int, Str)")), "")
+}
+
+test "a container is refused as a Map key reached through a field type arg" {
+    assert_names("Index[List[Int], Str]",
+        probe_diag_names("tc_hasharg_mapkey", index_src("List[Int]")), "MapKeyNotHashable")
+}
+
+test "a scalar is accepted as a Map key reached through a field type arg" {
+    assert_names("Index[Str, Str]", probe_diag_names("tc_hasharg_mapkey_ok", index_src("Str")), "")
+}
+
+test "a struct without the Hash derive is refused at the call of a generic fn whose Set element is bounded by Hash" {
+    assert_names("count_one(Point)",
+        probe_diag_names("tc_hasharg_fn", count_one_src("Point \{ x: 1 }")), "TraitBoundNotSatisfied")
+}
+
+test "a struct with the Hash derive is accepted at the call of a generic fn whose Set element is bounded by Hash" {
+    assert_names("count_one(HPoint)",
+        probe_diag_names("tc_hasharg_fn_ok", count_one_src("HPoint \{ x: 1 }")), "")
+}
+
+test "a type written only in a signature is refused when its type arg is not hashable" {
+    assert_names("size(Holder[Point])", probe_diag_names("tc_hasharg_sig", param_src("Point")),
+        "MapKeyNotHashable")
+}
+
+test "a type written only in a signature is accepted when its type arg is hashable" {
+    assert_names("size(Holder[HPoint])", probe_diag_names("tc_hasharg_sig_ok", param_src("HPoint")), "")
+}
+
+test "a parameter obliged through another generic type is refused two levels down" {
+    assert_names("Outer[Point]", probe_diag_names("tc_hasharg_twohop", outer_src("Point")),
+        "MapKeyNotHashable")
+}
+
+test "a parameter obliged through another generic type is accepted with a hashable arg" {
+    assert_names("Outer[HPoint]", probe_diag_names("tc_hasharg_twohop_ok", outer_src("HPoint")), "")
+}
+
+test "a generic alias over a Set refuses a non-hashable type arg" {
+    assert_names("Bag[Point]", probe_diag_names("tc_hasharg_alias", alias_src("Point")),
+        "MapKeyNotHashable")
+}
+
+test "a generic alias over a Set accepts a hashable type arg" {
+    assert_names("Bag[HPoint]", probe_diag_names("tc_hasharg_alias_ok", alias_src("HPoint")), "")
+}
+
+test "a Float is refused at the call of a generic fn whose Set element is bounded by Hash" {
+    assert_names("count_one(1.5)", probe_diag_names("tc_hasharg_fn_float", count_one_src("1.5")),
+        "TraitBoundNotSatisfied")
+}
+
+test "a tuple holding a List is refused at the call of a generic fn whose Set element is bounded by Hash" {
+    assert_names("count_one((1, [2]))",
+        probe_diag_names("tc_hasharg_fn_tuple", count_one_src("(1, [2])")), "TraitBoundNotSatisfied")
+}
+
+test "a tuple of hashable elements is accepted at the call of a generic fn whose Set element is bounded by Hash" {
+    assert_names("count_one((1, \"a\"))",
+        probe_diag_names("tc_hasharg_fn_tuple_ok", count_one_src("(1, \"a\")")), "")
+}
+
+test "a generic fn body whose Set element has no Hash bound is refused in the body" {
+    let src = count_one_src("HPoint \{ x: 1 }").replace("count_one[T: Hash]", "count_one[T]")
+    assert_names("count_one[T]", probe_diag_names("tc_hasharg_fn_unbounded", src), "MapKeyNotHashable")
+}
+
+// sections/03_types.md §3.6 "Non-hashable keys and elements in general": a Map key or Set
+// element type that does not implement Hash is E1400 MapKeyNotHashable at type-check. The rule
+// is on the type, not on how it is spelled, so a key that inference finds from an insert, a
+// function return, a closure argument or a generic call is judged as a written one is. Before,
+// only the written form was judged, and an inferred key passed `blink check` and stopped codegen
+// with an internal error. Each refused row has an accepted control, so a check that refuses
+// every inferred key cannot pass.
+
+let keyed_types = "type Widget \{ id: Int }\n@derive(Hash, Eq)\ntype HWidget \{ id: Int }\n@derive(Hash, Eq)\ntype Keyed[T] \{ v: T }\n"
+
+fn main_src(body: Str) -> Str {
+    "{keyed_types}fn main() \{\n{body}}\n"
+}
+
+let widget_map = "Map key type `Widget` does not implement Hash — user types used as Map keys must implement Hash and Eq, by @derive(Hash, Eq) or by written impls"
+let widget_set = "Set element type `Widget` does not implement Hash — user types used as Set elements must implement Hash and Eq, by @derive(Hash, Eq) or by written impls"
+
+test "a Map key found from its inserts is refused once, at the construction" {
+    let src = main_src("    let mut m = Map()\n    m.insert(Widget \{ id: 1 }, 1)\n    m.insert(Widget \{ id: 2 }, 2)\n    assert(m.len() == 2)\n")
+    expect("insert", probe("tc_inferkey_insert", src), "MapKeyNotHashable@7: {widget_map}")
+}
+
+test "a Map key found from its inserts is accepted when it derives Hash" {
+    let src = main_src("    let mut m = Map()\n    m.insert(HWidget \{ id: 1 }, 1)\n    assert(m.len() == 1)\n")
+    expect("insert ok", probe("tc_inferkey_insert_ok", src), "")
+}
+
+test "a Set element at an instance whose argument lacks Hash is refused" {
+    let src = main_src("    let mut s = Set()\n    s.insert(Keyed \{ v: Widget \{ id: 1 } })\n    assert(s.len() == 1)\n")
+    expect("instance", probe("tc_inferkey_instance", src),
+        "MapKeyNotHashable@7: Set element type `Keyed[Widget]` does not implement Hash — a derived Hash holds only where each type argument its fields use is Hash")
+}
+
+test "a Set element at an instance whose argument has Hash is accepted" {
+    let src = main_src("    let mut s = Set()\n    s.insert(Keyed \{ v: HWidget \{ id: 1 } })\n    let mut t = Set()\n    t.insert(Keyed \{ v: 3 })\n    assert(s.len() + t.len() == 2)\n")
+    expect("instance ok", probe("tc_inferkey_instance_ok", src), "")
+}
+
+test "a Map key found from a function return is refused" {
+    let src = "{keyed_types}fn key() -> Widget \{ Widget \{ id: 1 } }\nfn main() \{\n    let mut m = Map.new()\n    m.insert(key(), 1)\n    assert(m.len() == 1)\n}\n"
+    expect("return", probe("tc_inferkey_return", src), "MapKeyNotHashable@8: {widget_map}")
+}
+
+test "a Set element found from a closure argument is refused" {
+    let src = main_src("    let mut s = Set()\n    let add = fn(w: Widget) \{ s.insert(w) }\n    add(Widget \{ id: 1 })\n    assert(s.len() == 1)\n")
+    expect("closure", probe("tc_inferkey_closure", src), "MapKeyNotHashable@7: {widget_set}")
+}
+
+test "a Float key found from a literal is refused with the Float text" {
+    let src = main_src("    let mut m = Map()\n    m.insert(1.5, 1)\n    assert(m.len() == 1)\n")
+    expect("float", probe("tc_inferkey_float", src),
+        "MapKeyNotHashable@7: Map key type `Float` is not hashable — Float/Double values cannot serve as Map keys (NaN-inequality and bit-equality hazards)")
+}
+
+test "a container element found from a literal is refused with the container text" {
+    let src = main_src("    let mut s = Set()\n    s.insert([1])\n    assert(s.len() == 1)\n")
+    expect("list", probe("tc_inferkey_list", src),
+        "MapKeyNotHashable@7: Set element type `List[Int]` does not implement Hash — List has no Hash implementation and cannot gain one (containers, ranges, Bytes, StringBuilder, and fn types cannot be Set elements)")
+}
+
+test "a tuple key is refused for its first element that lacks Hash" {
+    let src = main_src("    let mut m = Map()\n    m.insert((1, 2.5), 1)\n    assert(m.len() == 1)\n")
+    expect("tuple", probe("tc_inferkey_tuple", src),
+        "MapKeyNotHashable@7: Map key type `Float` is not hashable — Float/Double values cannot serve as Map keys (NaN-inequality and bit-equality hazards)")
+}
+
+test "a tuple key of hashable elements is accepted" {
+    let src = main_src("    let mut m = Map()\n    m.insert((1, \"a\", HWidget \{ id: 1 }), 1)\n    assert(m.len() == 1)\n")
+    expect("tuple ok", probe("tc_inferkey_tuple_ok", src), "")
+}
+
+test "a written key is reported once, by the written form" {
+    let src = main_src("    let m: Map[Float, Int] = Map()\n    assert(m.len() == 0)\n")
+    expect("written", probe("tc_inferkey_written", src),
+        "MapKeyNotHashable@7: Map key type `Float` is not hashable — Float/Double values cannot serve as Map keys (NaN-inequality and bit-equality hazards)")
+}
+
+test "a generic call whose key parameter a later insert solves is refused at the call" {
+    let src = "{keyed_types}fn mk[K]() -> Map[K, Int] \{ Map() }\nfn main() \{\n    let mut m = mk()\n    m.insert(Widget \{ id: 1 }, 1)\n    assert(m.len() == 1)\n}\n"
+    expect("generic", probe("tc_inferkey_generic", src),
+        "MapKeyNotHashable@8: `Widget` does not implement Hash — `mk` uses its type parameter K as a Map key")
+}
+
+test "a generic call whose key parameter a later insert solves is accepted at a Hash type" {
+    let src = "{keyed_types}fn mk[K]() -> Map[K, Int] \{ Map() }\nfn main() \{\n    let mut m = mk()\n    m.insert(HWidget \{ id: 1 }, 1)\n    assert(m.len() == 1)\n}\n"
+    expect("generic ok", probe("tc_inferkey_generic_ok", src), "")
+}
+
+test "a Float argument does not satisfy a Hash bound" {
+    let src = "fn keyed[K: Hash](k: K) -> Int \{ 0 }\nfn main() \{ assert(keyed(1.5) == 0) }\n"
+    expect("bound", probe("tc_inferkey_bound", src),
+        "TraitBoundNotSatisfied@2: `Float` does not satisfy the Hash bound on type parameter K")
+}
+
+test "an Int argument satisfies a Hash bound" {
+    let src = "fn keyed[K: Hash](k: K) -> Int \{ 0 }\nfn main() \{ assert(keyed(1) == 0) }\n"
+    expect("bound ok", probe("tc_inferkey_bound_ok", src), "")
+}
+
+test "a generic key whose known part lacks Hash is refused while another part is still open" {
+    let src = "fn mk[K](k: K) -> Map[K, Int] \{ Map() }\nfn main() \{\n    let mut m = mk((1.5, []))\n    m.insert((2.5, [1]), 1)\n    assert(m.len() == 1)\n}\n"
+    expect("partly open", probe("tc_inferkey_partly_open", src),
+        "MapKeyNotHashable@3: `(Float, List[?])` does not implement Hash — `mk` uses its type parameter K as a Map key")
+}
+
+test "an inferred Iterator element is refused as the written one is" {
+    let src = "fn main() \{\n    let mut s = Set()\n    s.insert([1, 2].into_iter())\n    assert(s.len() == 1)\n}\n"
+    expect("iterator", probe("tc_inferkey_iterator", src),
+        "MapKeyNotHashable@2: Set element type `Iterator[Int]` does not implement Hash — Iterator has no Hash implementation and cannot gain one (containers, ranges, Bytes, StringBuilder, and fn types cannot be Set elements)")
+}
+
+// A range is Eq (§3.6 *Traits of Range[T]*), so the text names only the Hash it lacks.
+test "a range key is refused for its Hash alone, written or inferred" {
+    let src = "fn main() \{\n    let m: Map[Range[Int], Str] = Map()\n    let mut s = Set()\n    s.insert(0..3)\n    assert(m.len() + s.len() == 1)\n}\n"
+    expect("range", probe("tc_inferkey_range", src),
+        "MapKeyNotHashable@2: Map key type `Range` does not implement Hash — Range has no Hash implementation and cannot gain one (containers, ranges, Bytes, StringBuilder, and fn types cannot be Map keys)\nMapKeyNotHashable@3: Set element type `Range[Int]` does not implement Hash — Range has no Hash implementation and cannot gain one (containers, ranges, Bytes, StringBuilder, and fn types cannot be Set elements)")
+}
+
+test "a key written as a constructor type argument is refused with the written text" {
+    let src = "fn main() \{\n    let m = Map[Float, Int]()\n    let s = Set[List[Int]]()\n    let ok = Map[Int, Int]()\n    assert(m.len() + s.len() + ok.len() == 0)\n}\n"
+    expect("type args", probe("tc_inferkey_type_args", src),
+        "MapKeyNotHashable@2: Map key type `Float` is not hashable — Float/Double values cannot serve as Map keys (NaN-inequality and bit-equality hazards)\nMapKeyNotHashable@3: Set element type `List` does not implement Hash — List has no Hash implementation and cannot gain one (containers, ranges, Bytes, StringBuilder, and fn types cannot be Set elements)")
+}
+
+test "a trait method is named as written in the generic call report" {
+    let src = "trait Pick \{ fn pick[K](self, k: K) -> Set[K] }\ntype B \{ x: Int }\nimpl Pick for B \{ fn pick[K](self, k: K) -> Set[K] \{ Set() } }\nfn main() \{\n    let s = B \{ x: 1 }.pick(1.5)\n    assert(s.len() == 0)\n}\n"
+    expect("trait method", probe("tc_inferkey_trait_method", src),
+        "MapKeyNotHashable@5: `Float` does not implement Hash — `pick` uses its type parameter K as a Set element")
+}
+
+// sections/03_types.md:1229 — a type parameter is a binder, and a binder shadows a type of
+// the same name for the length of its scope. lib/std/map.bl declares every signature as
+// `fn map_has[K, V](m: Map[K, V], ...)`, so inside those signatures K names the parameter.
+//
+// The Map-key Hash check did not see that. It asked named_type_map whether the written key
+// name is a declared user type and, finding one, rejected the annotation. So a program that
+// happens to declare a type called K drew E1400 MapKeyNotHashable on every signature in
+// lib/std/map.bl — stdlib source the author never wrote, for a key type that is not theirs.
+// The obligation belongs at the call site, on the substituted key type, never on the
+// generic declaration; the check's own comment already said generic parameters are deferred
+// to later phases, and this is the scope it was missing.
+//
+// The rule it must not weaken is the one that check exists for: a declared user type
+// without @derive(Hash, Eq) used as a real key is still refused. Both rows below, so a fix
+// that simply stops rejecting cannot pass.
+
+// A user type whose name is the same letter lib/std/map.bl binds as its key parameter.
+fn shadowing_type_src() -> Str {
+    #"@derive(Eq)
+type K { x: Int }
+
+fn main() {
+    let k = K { x: 1 }
+    io.println("{k.x}")
+}
+"#
+}
+
+// The same name, now used as a real key. The type carries no Hash, so the rule still bites.
+fn real_key_src() -> Str {
+    #"@derive(Eq)
+type K { x: Int }
+
+fn main() {
+    let m: Map[K, Int] = Map()
+    io.println("{m.len()}")
+}
+"#
+}
+
+// A key that does carry the derive is accepted, so the rule is not simply off.
+fn hashable_key_src() -> Str {
+    #"@derive(Hash, Eq)
+type K { x: Int }
+
+fn main() {
+    let m: Map[K, Int] = Map()
+    io.println("{m.len()}")
+}
+"#
+}
+
+// lib/std/set.bl binds T, so a Set carries the same hazard through the same check.
+fn shadowing_set_type_src() -> Str {
+    #"@derive(Eq)
+type T { x: Int }
+
+fn main() {
+    let t = T { x: 1 }
+    io.println("{t.x}")
+}
+"#
+}
+
+fn real_set_elem_src() -> Str {
+    #"@derive(Eq)
+type T { x: Int }
+
+fn main() {
+    let s: Set[T] = Set()
+    io.println("{s.len()}")
+}
+"#
+}
+
+
+// The premise the first row rests on. If lib/std/map.bl stops binding K as a parameter the
+// row proves nothing, so it is read from disk rather than assumed.
+test "lib/std/map.bl binds K as a type parameter" {
+    let text = fs.read("lib/std/map.bl").unwrap()
+    assert(text.contains("map_has[K, V]"))
+}
+
+test "a user type named K does not make lib/std/map.bl's own signatures unhashable" {
+    assert_names("shadowing type", probe_diag_names("tc_mapkey_shadow", shadowing_type_src()), "")
+}
+
+test "a declared type with no Hash derive is still refused as a real key" {
+    assert_names("real key", probe_diag_names("tc_mapkey_real", real_key_src()),
+        "MapKeyNotHashable")
+}
+
+test "lib/std/set.bl binds T as a type parameter" {
+    let text = fs.read("lib/std/set.bl").unwrap()
+    assert(text.contains("set_has[T]"))
+}
+
+test "a user type named T does not make lib/std/set.bl's own signatures unhashable" {
+    assert_names("shadowing set type",
+        probe_diag_names("tc_setelem_shadow", shadowing_set_type_src()), "")
+}
+
+test "a declared type with no Hash derive is still refused as a real Set element" {
+    assert_names("real element", probe_diag_names("tc_setelem_real", real_set_elem_src()),
+        "MapKeyNotHashable")
+}
+
+test "a declared type with the Hash derive is accepted as a key" {
+    assert_names("hashable key", probe_diag_names("tc_mapkey_ok", hashable_key_src()), "")
+}
+
+// `Self` in a method signature of `impl[..] Tr for Map[K, V]` or `for Set[T]` names the impl's
+// binders, since `Self` is the receiver (sections/03_types.md *The `Self` Type*). Such an impl
+// has one body per receiver instance, which only a List receiver compiles today, so check
+// refuses it with E0908 as it refuses the same signature that spells the binders out. A
+// signature that names neither a binder nor `Self` keeps one shared body and is admitted.
+
+fn probe_impl_signature(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "{compile_test_helpers.scratch_root()}/_tc_self_poly_builtin_{name}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each error as "CODE@line:col".
+fn impl_signature_error_positions(name: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_impl_signature(name, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.code}@{d.line}:{d.col}") }
+    }
+    out
+}
+
+// The trait on line 1, the impl on line 2.
+fn impl_with_signature(sig: Str, recv: Str, binders: Str, body: Str) -> Str {
+    spelled(sig, sig, recv, binders, body)
+}
+
+// The impl writes the receiver where the trait writes `Self`.
+fn spelled(trait_sig: Str, impl_sig: Str, recv: Str, binders: Str, body: Str) -> Str {
+    "trait Tr \{ {trait_sig} }\nimpl[{binders}] Tr for {recv} \{ {impl_sig} \{ {body} } }\nfn main() \{}\n"
+}
+
+// A method binder bound that names `Self` or a binder; `Cv` sits after the impl.
+fn impl_with_cv_bounds(trait_bound: Str, impl_bound: Str, recv: Str, binders: Str) -> Str {
+    let sig = "fn m[U: Cv[{trait_bound}]](self, u: U) -> Int"
+    let impl_sig = "fn m[U: Cv[{impl_bound}]](self, u: U) -> Int"
+    "{spelled(sig, impl_sig, recv, binders, "self.len()")}trait Cv[X] \{ fn cv(self) -> X }\n"
+}
+
+fn expect_e0908_in_signature(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = impl_signature_error_positions(name, src)
+    if errs.len() == 1 && errs.get(0).unwrap() == "E0908@2:1" { return "" }
+    "{name}: want one error E0908@2:1, got {errs.len()}:\n  {errs.join("\n  ")}"
+}
+
+fn expect_none_in_signature(name: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = impl_signature_error_positions(name, src)
+    if errs.len() == 0 { return "" }
+    "{name}: want no error, got:\n  {errs.join("\n  ")}"
+}
+
+
+test "Self in a Map impl signature is refused as its binders are" {
+    report([
+        expect_e0908_in_signature("map_param", impl_with_signature("fn same(self, -- other: Option[Self] = None) -> Bool", "Map[K, V]", "K, V", "other.is_none()")),
+        expect_e0908_in_signature("map_ret", impl_with_signature("fn me(self) -> Option[Self]", "Map[K, V]", "K, V", "Some(self)")),
+        expect_e0908_in_signature("map_bare", impl_with_signature("fn me(self) -> Self", "Map[K, V]", "K, V", "self")),
+        expect_e0908_in_signature("map_binders", spelled("fn me(self) -> Option[Self]", "fn me(self) -> Option[Map[K, V]]", "Map[K, V]", "K, V", "Some(self)")),
+    ])
+}
+
+test "Self in a Set impl signature is refused as its binder is" {
+    report([
+        expect_e0908_in_signature("set_tuple", impl_with_signature("fn tagged(self) -> (Self, Int)", "Set[T]", "T", "(self, self.len())")),
+        expect_e0908_in_signature("set_list", impl_with_signature("fn twice(self) -> List[Self]", "Set[T]", "T", "[self, self]")),
+        expect_e0908_in_signature("set_binder", spelled("fn me(self) -> Self", "fn me(self) -> Set[T]", "Set[T]", "T", "self")),
+    ])
+}
+
+test "Self or a binder in a method binder bound of a Map or Set impl is refused" {
+    report([
+        expect_e0908_in_signature("set_bound_self", impl_with_cv_bounds("Self", "Self", "Set[T]", "T")),
+        expect_e0908_in_signature("set_bound_binder", impl_with_cv_bounds("Self", "Set[T]", "Set[T]", "T")),
+        expect_e0908_in_signature("map_bound_self", impl_with_cv_bounds("Option[Self]", "Option[Self]", "Map[K, V]", "K, V")),
+        expect_e0908_in_signature("map_bound_binder", impl_with_cv_bounds("Option[Self]", "Option[Map[K, V]]", "Map[K, V]", "K, V")),
+    ])
+}
+
+test "a Map or Set impl whose signatures name no binder and no Self is admitted" {
+    report([
+        expect_none_in_signature("map_agnostic", impl_with_signature("fn n(self) -> Int", "Map[K, V]", "K, V", "self.len()")),
+        expect_none_in_signature("set_agnostic", impl_with_signature("fn n(self) -> Int", "Set[T]", "T", "self.len()")),
+        expect_none_in_signature("set_bound_agnostic", impl_with_cv_bounds("Int", "Int", "Set[T]", "T")),
+    ])
+}
+
+test "Self in a List impl signature is admitted" {
+    report([
+        expect_none_in_signature("list_param", impl_with_signature("fn same(self, -- other: Option[Self] = None) -> Bool", "List[T]", "T", "other.is_none()")),
+        expect_none_in_signature("list_ret", impl_with_signature("fn me(self) -> Option[Self]", "List[T]", "T", "Some(self)")),
+    ])
+}
