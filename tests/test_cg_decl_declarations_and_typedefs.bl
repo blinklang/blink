@@ -1,0 +1,2990 @@
+// How the declaration stage of codegen spells C names, typedefs, function signatures, globals,
+// effect vtables and FFI declarations. The sections share one file so that the corpus builds and
+// links the compiler front end once for all of them.
+
+import layout.{
+    layout_reset, Position, c_type_of, enum_tag_tid, ensure_typedef_for, layout_take_typedefs,
+}
+import cname.{
+    cname_reset, c_display_dispatch_name, c_impl_method_name, c_effect_default_op_name,
+    c_effect_vtable_slot_name, c_ev_type_name, c_vtable_type_name, td_guard_name, c_field_name,
+    c_type_decl_name, c_variant_discriminant, c_enum_tag_member, c_enum_payload_member,
+    c_str_const, c_module_init_globals_name, c_local_name, c_builtin_effect_roots,
+    c_ev_field_name,
+}
+import cg_print.{print_reset, print_take}
+import cg_reg.{
+    cg_reg_build, cg_reg_fn_decls, cg_reg_impl_methods, cg_reg_module_of, cg_reg_reset,
+    cg_reg_impl_of, cg_reg_type_decls, cg_reg_tid_for_decl, cg_reg_global_decls,
+}
+import cg_decl.{
+    cg_decl_c_name, cg_decl_emit_fn_decls, cg_decl_emit_impl_method_decls, cg_decl_reset,
+    cg_decl_require_spelling, cg_decl_emit_fn_def, cg_decl_emit_ev, cg_decl_emit_typedefs,
+    cg_decl_emit_prologue, cg_decl_emit_globals, cg_decl_emit_epilogue,
+    cg_decl_emit_ev_owned_by_archive,
+}
+import cg_test_helpers.{
+    cg_probe_compile, cg_text_occurrences, cg_probe_compile_but, cg_probe_ices_named,
+    cg_probe_errors_named, cg_ice_count, cg_report_ices, cg_probe_errors,
+}
+import parser.{
+    node_name, node_count, nodes, node_trait_name, node_fields, sublist_get, sublist_length,
+    node_value,
+}
+import diagnostics.{Diag, diag_ice_count, diag_entries}
+import typecheck.{
+    tc_lookup_node_tid, tc_type_str, make_metavar, tc_unknown_tid, make_option_type,
+    builtin_op_rows, make_handler_type, TyKind, tc_resolve, tc_tid_kind, tc_tid_child,
+    tc_tid_child_count,
+}
+import cg_stmt.{lower_fn, lower_global_init}
+import mono.{run_mono}
+import cg.{
+    CgConfig, generate, Codegen, generate_archive_header, generate_module_headers,
+    generate_module_object,
+}
+import cname_test_helpers.{harvest_tids, tid_of}
+import std.fs
+import std.io
+
+// The C name a declaration carries. The declaration half writes the prototype under it and
+// the definition half writes the body's header under it, so it has one producer and these
+// tests hold it to that.
+//
+// The rule turns on where a declaration was written, not on the call that reaches it. Two
+// traits can declare the same method name for one receiver, and then the trait is the only
+// thing that keeps their two C names apart.
+//
+// These tests cover the declaration side only. Nothing here lowers a call.
+
+// Two traits declaring the same method name, both implemented for one type, plus a free
+// function. The two methods share a receiver and a name, so nothing but the trait keeps
+// their C names apart, and both are reached through the static call shape, which from the
+// outside is indistinguishable from a free call.
+fn probe_src_c_name() -> Str {
+    #"type Dial {
+    ticks: Int
+}
+
+trait Wound {
+    fn turn(self) -> Int
+}
+
+trait Spring {
+    fn turn(self) -> Int
+}
+
+impl Wound for Dial {
+    fn turn(self) -> Int {
+        self.ticks + 1
+    }
+}
+
+impl Spring for Dial {
+    fn turn(self) -> Int {
+        self.ticks + 2
+    }
+}
+
+fn spin(d: Dial) -> Int {
+    Wound.turn(d) + Spring.turn(d)
+}
+
+fn main() {
+    let d = Dial { ticks: 1 }
+    assert(spin(d) == 5)
+}
+"#
+}
+
+fn build_probe_c_name() -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/cg_decl_c_name_probe.bl"
+    let program = cg_probe_compile(path, probe_src_c_name())
+    let _ = fs.delete(path)
+    layout_reset()
+    cname_reset()
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+    program
+}
+
+fn assert_has(text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: output has no '{needle}'\n--- output ---\n{text}")
+    }
+    assert(text.contains(needle))
+}
+
+fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got {got} want {want}")
+    }
+    assert_eq(got, want)
+}
+
+fn find_named(decls: List[Int], name: Str) -> Int {
+    let mut i = 0
+    while i < decls.len() {
+        if node_name(decls.get(i).unwrap()) == name { return decls.get(i).unwrap() }
+        i = i + 1
+    }
+    -1
+}
+
+// The declarations the probe's own module contributes. The registry also holds every
+// standard-library declaration the probe reached, and the unit writes a prototype for a
+// declaration only when its body belongs to this unit, so sweeping the whole registry
+// would count a library function the unit deliberately left to the archive.
+fn probe_module_decls(all: List[Int], module_key: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < all.len() {
+        let d = all.get(i).unwrap()
+        if cg_reg_module_of(d) == module_key { out.push(d) }
+        i = i + 1
+    }
+    out
+}
+
+fn count_unwritten(decls: List[Int], text: Str) -> Int ! IO.Print {
+    let mut missing = 0
+    let mut i = 0
+    while i < decls.len() {
+        let name = cg_decl_c_name(decls.get(i).unwrap())
+        if name == "" || cg_text_occurrences(text, "{name}(") == 0 {
+            io.println("FAIL: no declaration written under '{name}'")
+            missing = missing + 1
+        }
+        i = i + 1
+    }
+    missing
+}
+
+test "every declaration this unit writes is written under the name the seam answers" {
+    with handler Diag {} {
+        // Not a hand-listed name, but every declaration the probe's module contributes, checked
+        // against the seam. A prototype under a name the seam does not answer is a prototype
+        // nothing will call.
+        let _ = build_probe_c_name()
+        let spin = find_named(cg_reg_fn_decls(), "spin")
+        assert(spin >= 0)
+        let module_key = cg_reg_module_of(spin)
+        let fns = probe_module_decls(cg_reg_fn_decls(), module_key)
+        let ms = probe_module_decls(cg_reg_impl_methods(), module_key)
+        assert_eq_int("the probe contributes both free functions", fns.len(), 2)
+        assert_eq_int("the probe contributes both trait methods", ms.len(), 2)
+        cg_decl_emit_fn_decls()
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        let missing = count_unwritten(fns, text) + count_unwritten(ms, text)
+        if missing > 0 { io.println("--- output ---\n{text}") }
+        assert_eq_int("declarations written under a name the seam does not answer", missing, 0)
+    }
+}
+
+test "two traits declaring one method name for one receiver get two C names" {
+    // The trait is the only thing separating them. A namer that took the receiver and the
+    // method name and stopped would answer once for both, and the second definition would
+    // redefine the first.
+    let _ = build_probe_c_name()
+    let ms = cg_reg_impl_methods()
+    let mut seen: Map[Str, Int] = Map()
+    let mut turns = 0
+    let mut i = 0
+    while i < ms.len() {
+        let m = ms.get(i).unwrap()
+        if node_name(m) == "turn" {
+            turns = turns + 1
+            let name = cg_decl_c_name(m)
+            if name == "" { io.println("FAIL: a written method has no C name") }
+            assert(name != "")
+            seen.insert(name, 1)
+        }
+        i = i + 1
+    }
+    assert_eq_int("both same-named trait methods were registered", turns, 2)
+    assert_eq_int("the two same-named trait methods share one C name", seen.len(), 2)
+}
+
+test "a free function's name is not spelled as if it lived in an impl" {
+    // The other side of the same rule. `spin` is in no impl block, so its name carries its
+    // module and no receiver. A seam that reached for a receiver anyway would answer a name
+    // with the type in it, or an empty one.
+    let _ = build_probe_c_name()
+    let spin = find_named(cg_reg_fn_decls(), "spin")
+    assert(spin >= 0)
+    let name = cg_decl_c_name(spin)
+    if name.contains("Dial") || name == "" {
+        io.println("FAIL: a free function was named through a receiver: '{name}'")
+    }
+    assert(!name.contains("Dial"))
+    assert(name != "")
+}
+
+test "the emitted prototype and the seam agree on the free function" {
+    with handler Diag {} {
+        // Ties the seam to the text rather than to another reader of the same rule. If the
+        // declaration half stopped asking the seam, this is what would notice.
+        let _ = build_probe_c_name()
+        let spin = find_named(cg_reg_fn_decls(), "spin")
+        assert(spin >= 0)
+        let name = cg_decl_c_name(spin)
+        cg_decl_emit_fn_decls()
+        assert_has(print_take(), "{name}(")
+    }
+}
+
+fn assert_eq_str(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want {
+        io.println("FAIL: {label}: got '{got}' want '{want}'")
+    }
+    assert_eq(got, want)
+}
+
+fn probe_src_declined() -> Str {
+    #"type Point { x: Int, y: Int }
+fn ident[T](x: T) -> T { x }
+fn main() {
+    let p: Point = Point { x: 1, y: 2 }
+    assert(ident(p.x) == 1)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn harvest_type_tids() -> Map[Str, Int] ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/cg_decl_decline_probe_src.bl"
+    let program = cg_probe_compile(path, probe_src_declined())
+    layout_reset()
+    let _ = fs.delete(path)
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+    let mut m: Map[Str, Int] = Map()
+    let mut idx = 0
+    while idx < node_count() {
+        let tid = tc_lookup_node_tid(idx)
+        if tid >= 0 { m.insert(tc_type_str(tid), tid) }
+        idx = idx + 1
+    }
+    m
+}
+
+fn expect_tid(m: Map[Str, Int], key: Str) -> Int ! IO.Print {
+    let tid = m.get(key) ?? -1
+    if tid == -1 {
+        io.println("FAIL: harvested map has no tid for rendered type string '{key}'")
+    }
+    assert(tid != -1)
+    tid
+}
+
+// A type the reading layer declines has no C spelling. The declaration layer turns the
+// decline into I0001 and writes nothing: a default spelling would be a wrong C type that
+// the C compiler is happy to accept.
+fn assert_ices(label: Str, tid: Int) ! IO.Print {
+    with handler Diag {} {
+        let _drained = print_take()
+        let before = diag_ice_count
+        let got = cg_decl_require_spelling(tid, Position.Local)
+        assert_eq_str("{label} spells nothing", got, "")
+        assert_eq_int("{label} raises one ICE", diag_ice_count - before, 1)
+        assert_eq_int("{label} prints nothing", print_take().trim().len(), 0)
+    }
+}
+
+test "an unbound metavar declines into an ICE instead of a spelling" {
+    let _m = harvest_type_tids()
+    assert_ices("fresh metavar", make_metavar())
+}
+
+test "an Unknown type declines into an ICE instead of a spelling" {
+    let _m = harvest_type_tids()
+    assert_ices("Unknown", tc_unknown_tid())
+}
+
+test "a free type parameter declines into an ICE instead of a spelling" {
+    let m = harvest_type_tids()
+    assert_ices("typevar T", expect_tid(m, "T"))
+}
+
+test "a carrier over an undetermined child declines into an ICE" {
+    let _m = harvest_type_tids()
+    assert_ices("Option[metavar]", make_option_type(make_metavar()))
+}
+
+// A type the reading layer can spell is answered with no diagnostic at all.
+test "a determined type answers its spelling and raises nothing" {
+    with handler Diag {} {
+        let m = harvest_type_tids()
+        let before = diag_ice_count
+        assert_eq_str("Point", cg_decl_require_spelling(expect_tid(m, "Point"), Position.Local), "blink_4Point")
+        assert_eq_str("Int", cg_decl_require_spelling(expect_tid(m, "Int"), Position.Local), "int64_t")
+        assert_eq_int("raises nothing", diag_ice_count - before, 0)
+    }
+}
+
+// Void is a value everywhere but a return type, where C spells it `void`.
+test "the return position answers the C return spelling"  {
+    with handler Diag {} {
+        let m = harvest_type_tids()
+        let before = diag_ice_count
+        assert_eq_str("Point returned", cg_decl_require_spelling(expect_tid(m, "Point"), Position.Return), "blink_4Point")
+        assert_eq_int("raises nothing", diag_ice_count - before, 0)
+    }
+}
+
+// A user `impl Display` writes one method, `fmt`, which fills a StringBuilder and answers
+// nothing. Nothing can render a value from that alone, so every renderer calls a second
+// function beside it: one that makes the builder, runs `fmt` and hands back the built Str.
+//
+// That second function has no declaration in the source, so this unit writes it. It is
+// written wherever the `fmt` half is written, which is what keeps the two together in one
+// translation unit: a prelude type's impl is compiled into every unit that uses it, and a
+// unit that emitted the call but not the definition does not link. So the rule is read off
+// the same walk that writes `fmt`, and never off a list of type names.
+//
+// The name is cname's, read here and at the call site from the same producer, so the
+// definition and the caller can not spell it apart.
+
+fn assert_has_display(label: Str, text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: {label}: output has no '{needle}'\n--- output ---\n{text}")
+    }
+    assert(text.contains(needle))
+}
+
+fn probe_src_display() -> Str {
+    #"type Temp { degrees: Int }
+
+impl Display for Temp {
+    fn fmt(self, sb: StringBuilder) { sb.write("{self.degrees}C") }
+}
+
+fn main() {
+    let t = Temp { degrees: 21 }
+    assert(t.display() == "21C")
+}
+"#
+}
+
+fn build_probe_display() ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/cg_decl_display_dispatch_probe_src.bl"
+    let program = cg_probe_compile(path, probe_src_display())
+    let _ = fs.delete(path)
+    layout_reset()
+    cname_reset()
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+}
+
+// Every `fmt` this unit writes, found the way the emitter finds it: through the registry of
+// impl methods, not by walking the source a second time. The probe declares one of its own
+// and the prelude brings others, and the rule is the same for all of them.
+fn fmt_methods() -> List[Int] ! IO.Print {
+    let mut out: List[Int] = []
+    for m in cg_reg_impl_methods() {
+        let im = cg_reg_impl_of(m)
+        if im >= 0 && node_trait_name(im) == "Display" && node_name(m) == "fmt" { out.push(m) }
+    }
+    if out.len() == 0 {
+        io.println("FAIL: the probe registered no Display fmt method at all")
+        assert(false)
+    }
+    out
+}
+
+// The probe's own type is named so a reader can see the user half is covered; the count
+// above is what proves the prelude half is covered by the same walk.
+fn owns_temp(methods: List[Int]) -> Bool {
+    for m in methods { if node_name(cg_reg_impl_of(m)) == "Temp" { return true } }
+    false
+}
+
+test "the walk that writes fmt sees the probe's own impl and the prelude's" {
+    build_probe_display()
+    let methods = fmt_methods()
+    assert(owns_temp(methods))
+    assert(methods.len() >= 2)
+}
+
+test "every Display impl this unit writes declares its dispatcher" {
+    with handler Diag {} {
+        build_probe_display()
+        let methods = fmt_methods()
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        for m in methods {
+            assert_has_display("declaration", text, "{c_display_dispatch_name(cg_reg_impl_of(m))}(")
+        }
+    }
+}
+
+test "every Display impl this unit writes defines its dispatcher" {
+    with handler Diag {} {
+        build_probe_display()
+        for m in fmt_methods() {
+            cg_decl_emit_fn_def(m, false, lower_fn(m))
+            assert_has_display("definition", print_take(), "{c_display_dispatch_name(cg_reg_impl_of(m))}(")
+        }
+    }
+}
+
+// The wrapper exists to call `fmt`, and both names come from cname, so the body names the
+// half it wraps under the very spelling that half is defined with.
+test "a dispatcher body calls the fmt half by its own C name" {
+    with handler Diag {} {
+        build_probe_display()
+        for m in fmt_methods() {
+            let im = cg_reg_impl_of(m)
+            cg_decl_emit_fn_def(m, false, lower_fn(m))
+            let text = print_take()
+            let start = text.byte_index_of("{c_display_dispatch_name(im)}(", 0) ?? -1
+            assert_has_display("dispatcher", text, "{c_display_dispatch_name(im)}(")
+            assert_has_display("wrapped call", text.byte_slice(start, text.byte_len()), "{c_impl_method_name(im, "fmt")}(")
+        }
+    }
+}
+
+// The C an effect declaration turns into. A user effect gets one vtable struct, one default
+// body per operation, and one default instance of that struct. The evidence vector points at
+// the default instance, so a program that installs no handler calls something defined.
+//
+// The vtable is per ROOT effect and holds every operation of every sub-effect. A handler for
+// a sub-effect copies the whole struct and overwrites only the slots it names, so a vtable
+// sized to one sub-effect would drop the rest. Each operation also owns a capture word of its
+// own, because an operation an inner handler did not name must keep reading the outer
+// handler's captures.
+//
+// The names come from cname and the shape from cg_print. What this file pins is which names
+// are asked for and in what order they are written.
+
+fn assert_lacks(text: Str, needle: Str) ! IO.Print {
+    if text.contains(needle) {
+        io.println("FAIL: output must not have '{needle}'\n--- output ---\n{text}")
+    }
+    assert(!text.contains(needle))
+}
+
+fn emitted(src: Str, name: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    let program = cg_probe_compile(path, src)
+    emitted_from(program, path)
+}
+
+fn emitted_but(src: Str, name: Str, expected: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    let program = cg_probe_compile_but(path, src, expected)
+    emitted_from(program, path)
+}
+
+fn emitted_from(program: Int, path: Str) -> Str ! FS.Delete {
+    with handler Diag {} {
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_ev("")
+        print_take()
+    }
+}
+
+// Two sub-effects under one root, one operation each, one returning a value and one not.
+fn two_ops_src() -> Str {
+    #"effect Logger {
+    effect Write { fn emit(msg: Str) }
+    effect Read { fn peek() -> Int }
+}
+fn main() { assert(true) }
+"#
+}
+
+// `log` is a name C already owns, so the slot, its capture word and its default body all
+// have to move off it together.
+fn reserved_op_src() -> Str {
+    #"effect Logger {
+    effect Write { fn log(msg: Str) }
+}
+fn main() { assert(true) }
+"#
+}
+
+fn bare_src() -> Str {
+    #"effect Bare {
+    effect Nothing { }
+}
+fn main() { assert(true) }
+"#
+}
+
+fn logger_vtable() -> Str { c_vtable_type_name(make_handler_type("Logger")) }
+fn bare_vtable() -> Str { c_vtable_type_name(make_handler_type("Bare")) }
+fn logger_default(op: Str) -> Str { c_effect_default_op_name(make_handler_type("Logger"), op) }
+
+// The perform site reads a slot by the name cname gives the operation, so the struct must
+// carry one function pointer under that name for every operation the root declares.
+test "one vtable carries the operations of every sub-effect under its root" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_two_ops_probe")
+    assert_has(text, "typedef struct \{\n    void (*b_emit)(void* __self, const char* b_msg);\n    int64_t (*b_peek)(void* __self);")
+    assert_has(text, "} {logger_vtable()};")
+    assert_eq_int("one vtable, not one per sub-effect",
+        cg_text_occurrences(text, "} {logger_vtable()};"), 1)
+    assert_lacks(text, "blink_9ue_Write_vtable")
+    assert_lacks(text, "blink_9ue_Read_vtable")
+}
+
+// An inner handler copies the vtable and overwrites only the slots it names. One shared
+// capture word would let an operation it did not name read the inner handler's data.
+test "the capture words come after every function pointer, one for each operation" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_captures_probe")
+    assert_has(text, "    void* __userdata_b_emit;\n    void* __userdata_b_peek;\n} {logger_vtable()};")
+}
+
+// C rejects a struct with no members, so an effect that declares no operation keeps one word.
+test "an effect with no operations keeps one word so the struct is never empty" {
+    let text = emitted(bare_src(), "cg_decl_effect_bare_probe")
+    assert_has(text, "typedef struct \{\n    void* __userdata;\n} {bare_vtable()};")
+    assert_lacks(text, "__userdata_")
+}
+
+// The default instance names a body per slot. A slot left null would be called through by a
+// program that installs no handler for the effect.
+test "every operation has a default body the default instance names" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_defaults_probe")
+    assert_has(text, "static void {logger_default("emit")}(void* __self, const char* b_msg) \{")
+    assert_has(text, "static int64_t {logger_default("peek")}(void* __self) \{")
+    assert_has(text, "static {logger_vtable()} {logger_vtable()}_default = \{\n    {logger_default("emit")},\n    {logger_default("peek")},\n    NULL,\n    NULL,\n};")
+}
+
+// A default body gives back a zero of the operation's own return type rather than a value
+// read from memory nobody wrote. The zero is spelled once, so it holds for a struct return as
+// well as for a number.
+test "a value-returning default body gives back a zero of its own type" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_zero_probe")
+    assert_has(text, "static int64_t {logger_default("peek")}(void* __self) \{\n    return (int64_t)\{0};\n}")
+}
+
+// An operation that returns nothing has nothing to give back, so its body is empty.
+test "a default body for an operation that returns nothing is empty" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_void_probe")
+    assert_has(text, "static void {logger_default("emit")}(void* __self, const char* b_msg) \{\n}")
+}
+
+// An effect with no operations has no body to name, and the instance keeps one null to match
+// the one word of the struct.
+test "an effect with no operations has no default body and one null" {
+    let text = emitted(bare_src(), "cg_decl_effect_bare_default_probe")
+    assert_lacks(text, "_default_")
+    assert_has(text, "static {bare_vtable()} {bare_vtable()}_default = \{\n    NULL,\n};")
+}
+
+// A slot, its capture word and its default body all name the same operation. cname prefixes
+// a user operation's name, and all three have to agree or the vtable names a slot
+// that no body fills.
+test "an operation is spelled the same in every place it is written" {
+    let text = emitted(reserved_op_src(), "cg_decl_effect_reserved_probe")
+    let slot = c_effect_vtable_slot_name(make_handler_type("Logger"), "log")
+    assert(slot != "log")
+    assert_has(text, "    void (*{slot})(void* __self, const char* b_msg);")
+    assert_has(text, "    void* __userdata_{slot};")
+    assert_has(text, "static void {logger_default("log")}(void* __self, const char* b_msg) \{")
+    assert_has(text, "    {logger_default("log")},")
+}
+
+// The vector holds a pointer to the vtable, so C must have read the vtable typedef first.
+test "the vtable typedef is written before the evidence vector that points at it" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_order_probe")
+    let vtable_at = text.byte_index_of("} {logger_vtable()};", 0) ?? -1
+    let ev_at = text.byte_index_of("} {c_ev_type_name()};", 0) ?? -1
+    assert(vtable_at >= 0)
+    assert(ev_at >= 0)
+    assert(vtable_at < ev_at)
+}
+
+// The typedef is written once per unit, so a unit that already read it must not read a second
+// copy under the same name.
+test "the vtable typedef carries its own guard" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_guard_probe")
+    assert_has(text, "#ifndef {td_guard_name(logger_vtable())}\n#define {td_guard_name(logger_vtable())}\ntypedef struct \{")
+}
+
+// The declaration half writes C. A gap reported here would stop a program whose effect this
+// stage can already spell. The handler value and the perform site are a separate stage and
+// report gaps of their own.
+test "a user-declared effect emits its vtable rather than reporting an unbuilt stage" {
+    let text = emitted(two_ops_src(), "cg_decl_effect_no_gap_probe")
+    assert_has(text, "} {logger_vtable()};")
+    assert_eq_int("no unbuilt stage from the declaration half",
+        cg_probe_ices_named("CodegenStageNotBuilt"), 0)
+}
+
+// The value an unhandled operation gives back has to be one the caller can act on. A zero of
+// the whole carrier is Ok, because tag 0 is Ok, so a program with no handler reads a success
+// holding a payload nobody wrote. The error side is the answer.
+fn result_op_src() -> Str {
+    #"effect Zzstore {
+    effect Fetch { fn zzget() -> Result[Int, Str] }
+}
+fn main() { assert(true) }
+"#
+}
+
+test "an unhandled operation that answers a Result gives back the error side" {
+    let c = emitted(result_op_src(), "cg_decl_ev_result_probe")
+    assert_has(c, "    return (blink_Result_int_str)\{ .tag = 1 };")
+    assert_lacks(c, "(blink_Result_int_str)\{0}")
+}
+
+// The tag the row above pins is a literal, and a literal proves nothing by itself. The
+// convention it has to agree with is the runtime's: blink_bytes_to_str_result, the one Result
+// builder written out in the runtime header, assigns tag 1 beside the error payload and tag 0
+// beside the ok payload. This row reads that builder, so a reader can see where the 1 comes
+// from and a change of convention reports here.
+//
+// The compiler holds the same pair as TAG_OK and TAG_ERR, but both copies are module-private
+// and the default-body emitter spells the literal by hand. When one public home for them
+// exists, this row should import TAG_ERR and the emitter should interpolate it.
+test "the runtime Result builder pairs the error tag with the error payload" {
+    let rt = fs.read("bootstrap/runtime_core.h").unwrap().replace(" ", "").replace("\n", "")
+    assert_has(rt, "r.tag=1;r.err=")
+    assert_has(rt, "r.tag=0;r.ok=")
+}
+
+// A list handle is a pointer the caller reads through at once. A zero of it is NULL, so the
+// first read of an unhandled operation's list would read address zero. An empty list is the
+// value that carries the same meaning and can be read.
+fn list_op_src() -> Str {
+    #"effect Zzfeed {
+    effect All { fn zzall() -> List[Int] }
+}
+fn main() { assert(true) }
+"#
+}
+
+test "an unhandled operation that answers a list gives back an empty list" {
+    let c = emitted(list_op_src(), "cg_decl_ev_list_probe")
+    assert_has(c, "    return blink_list_new();")
+    assert_lacks(c, "(blink_list*)\{0}")
+}
+
+// A slot that answers an Option over a nominal is written with that Option's own carrier. The
+// perform site and the handler thunk spell the same type, so a slot erased to the pointer
+// carrier would be a different C type from both.
+fn option_struct_op_src() -> Str {
+    #"type Zzitem { name: Str }
+effect Zzlookup {
+    effect Find { fn zzfind() -> Option[Zzitem] }
+}
+fn main() { assert(true) }
+"#
+}
+
+test "a slot that answers an Option over a nominal keeps that Option's own carrier" {
+    let c = emitted(option_struct_op_src(), "cg_decl_ev_option_probe")
+    assert_has(c, "blink_Option_4Zzitem (*b_zzfind)(void* __self);")
+    assert_lacks(c, "blink_Option_ptr (*b_zzfind)")
+}
+
+// Two sub-effects under one root share the one vtable, so two operations of one name would be
+// two members of that name and two definitions of one static. Typecheck names the declaration
+// first, so the probe has to let that one rejection through; the report here stays as the
+// backstop for anything that reaches this stage without passing the front end.
+fn duplicate_op_src() -> Str {
+    #"effect Zzdup {
+    effect A { fn zzsame() }
+    effect B { fn zzsame() }
+}
+fn main() { assert(true) }
+"#
+}
+
+test "two operations of one name under a root effect report a gap rather than writing C" {
+    let _ = emitted_but(duplicate_op_src(), "cg_decl_ev_dup_probe", "DuplicateEffectOperation")
+    assert_eq_int("one gap for the repeated name",
+        cg_probe_ices_named("EffectOperationNameRepeated"), 1)
+}
+
+fn fs_vtable() -> Str { c_vtable_type_name(make_handler_type("FS")) }
+
+// FS's vtable is laid out from std.fs_ops. A program that never loads it can name no
+// FsError, so it performs no FS operation and its FS vtable keeps the one word.
+test "a program that never loads std.fs_ops has an FS vtable of one word" {
+    let text = emitted(two_ops_src(), "cg_decl_fs_slots_without_import_probe")
+    assert_has(text, "typedef struct \{\n    void* __userdata;\n} {fs_vtable()};")
+}
+
+// A layout read off which fs.* calls one unit reaches would differ between the units of one
+// program, and the evidence vector is one ABI across them. So a program that loads std.fs_ops
+// lays out every operation of the table, whatever it calls.
+test "a program that loads std.fs_ops lays out every FS operation" {
+    let text = emitted("import std.fs\nfn main() \{ assert(true) }\n", "cg_decl_fs_slots_with_import_probe")
+    let at = text.byte_index_of("} {fs_vtable()};", 0) ?? -1
+    if at < 0 { io.println("FAIL: no {fs_vtable()} typedef\n--- output ---\n{text}") }
+    assert(at >= 0)
+    for row in builtin_op_rows("FS") {
+        let slot = "(*{c_effect_vtable_slot_name(make_handler_type("FS"), row.op)})("
+        let found = text.byte_index_of(slot, 0) ?? -1
+        if found < 0 || found > at { io.println("FAIL: no FS slot '{slot}'\n--- output ---\n{text}") }
+        assert(found >= 0 && found < at)
+    }
+}
+
+fn process_vtable() -> Str { c_vtable_type_name(make_handler_type("Process")) }
+
+// Process's vtable is laid out from std.process the same way, and a program that never names
+// a process operation or a Process handler does not load it.
+test "a program that never loads std.process has a Process vtable of one word" {
+    let text = emitted(two_ops_src(), "cg_decl_process_slots_without_import_probe")
+    assert_has(text, "typedef struct \{\n    void* __userdata;\n} {process_vtable()};")
+}
+
+test "a program that loads std.process lays out every Process operation" {
+    let text = emitted("import std.process\nfn main() \{ assert(true) }\n", "cg_decl_process_slots_with_import_probe")
+    let at = text.byte_index_of("} {process_vtable()};", 0) ?? -1
+    if at < 0 { io.println("FAIL: no {process_vtable()} typedef\n--- output ---\n{text}") }
+    assert(at >= 0)
+    for row in builtin_op_rows("Process") {
+        let slot = "(*{c_effect_vtable_slot_name(make_handler_type("Process"), row.op)})("
+        let found = text.byte_index_of(slot, 0) ?? -1
+        if found < 0 || found > at { io.println("FAIL: no Process slot '{slot}'\n--- output ---\n{text}") }
+        assert(found >= 0 && found < at)
+    }
+}
+
+// Grade carries no payload anywhere, so it is an ordinal. Shape mixes payload-carrying
+// and payload-less variants, which is the case a union member per variant gets wrong.
+// Odd names two fields after C keywords, which are legal Blink and illegal C.
+fn probe_src_field_spellings() -> Str {
+    #"type Grade { Pass, Fail }
+type Shape { Circle(radius: Int), Dot, Rect(width: Int, height: Int) }
+type Odd { default: Int, register: Int }
+fn main() {
+    let g: Grade = Grade.Pass
+    let s: Shape = Shape.Dot
+    let o: Odd = Odd { default: 1, register: 2 }
+    assert(o.default + o.register == 3)
+    match g {
+        Grade.Pass => assert(true)
+        Grade.Fail => assert(false)
+    }
+    match s {
+        Shape.Circle(r) => assert(r == 0)
+        Shape.Dot => assert(true)
+        Shape.Rect(w, h) => assert(w == h)
+    }
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn typedef_text_field_spellings() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_enum_keyword_probe_src.bl"
+        let program = cg_probe_compile(path, probe_src_field_spellings())
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+fn assert_has_field_spellings(text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: typedef output has no '{needle}'")
+    }
+    assert(text.contains(needle))
+}
+
+fn assert_lacks_field_spellings(text: Str, needle: Str) ! IO.Print {
+    if text.contains(needle) {
+        io.println("FAIL: typedef output must not have '{needle}'")
+    }
+    assert(!text.contains(needle))
+}
+
+// An enum whose every variant is payload-less is a C ordinal enum, not a tagged union.
+test "a payload-less enum lowers to a C enum of its variant ordinals" {
+    let text = typedef_text_field_spellings()
+    assert_has_field_spellings(text, "typedef enum \{ blink_4Grade_Pass, blink_4Grade_Fail } blink_4Grade;")
+}
+
+// A payload-less variant of a data enum rides the tag alone: an empty struct member is
+// not C, and the variants that do carry data still need theirs.
+test "a data enum gives a union member only to the variants that carry data" {
+    let text = typedef_text_field_spellings()
+    assert_has_field_spellings(text, "} b_Circle;")
+    assert_has_field_spellings(text, "} b_Rect;")
+    assert_lacks_field_spellings(text, "} b_Dot;")
+    assert_lacks_field_spellings(text, "} Dot;")
+    assert_has_field_spellings(text, "} blink_4Shape;")
+}
+
+// The two fixed members of a tagged union and the type of its tag are one fact each,
+// spelled by a producer. A needle written out here would prove only that this file agrees
+// with itself, so each is built from what the producer answers.
+test "the tagged union declares the tag and payload members the producers spell" {
+    let text = typedef_text_field_spellings()
+    assert_has_field_spellings(text, "    {c_type_of(enum_tag_tid(), Position.Field)} {c_enum_tag_member()};")
+    assert_has_field_spellings(text, "    } {c_enum_payload_member()};")
+}
+
+// The tag of a variant is its declaration index, counting the payload-less ones.
+test "every variant gets a tag macro numbered by declaration order" {
+    let text = typedef_text_field_spellings()
+    assert_has_field_spellings(text, "#define blink_4Shape_Circle_TAG 0")
+    assert_has_field_spellings(text, "#define blink_4Shape_Dot_TAG 1")
+    assert_has_field_spellings(text, "#define blink_4Shape_Rect_TAG 2")
+}
+
+// A field named after a C keyword takes the Blink prefix where it is declared.
+test "a field named after a C keyword is prefixed in the typedef" {
+    let text = typedef_text_field_spellings()
+    assert_has_field_spellings(text, " b_default;")
+    assert_has_field_spellings(text, " b_register;")
+}
+
+test "a name C already accepts takes the same prefix as a keyword" {
+    let _ = typedef_text_field_spellings()
+    let odd = cg_reg_tid_for_decl(type_decl_named("Odd"))
+    let shape = cg_reg_tid_for_decl(type_decl_named("Shape"))
+    assert_eq_str("plain name", c_field_name(shape, "radius"), "b_radius")
+    assert_eq_str("keyword", c_field_name(odd, "default"), "b_default")
+}
+
+// The enumerator a payload-less enum declares is the same name a switch over that enum
+// reads, and cname spells it. Writing the spelling down a second time here would prove
+// only that this file agrees with itself, so the needle is built from that producer.
+fn type_decl_named(want: Str) -> Int {
+    for d in cg_reg_type_decls() { if node_name(d) == want { return d } }
+    -1
+}
+
+fn variants_of(decl: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let vars = node_fields(decl)
+    if vars == -1 { return out }
+    let mut i = 0
+    while i < sublist_length(vars) {
+        out.push(sublist_get(vars, i))
+        i += 1
+    }
+    out
+}
+
+test "a payload-less enum declares the enumerators cname spells" {
+    let text = typedef_text_field_spellings()
+    let decl = type_decl_named("Grade")
+    assert(decl >= 0)
+    let vs = variants_of(decl)
+    assert_eq(vs.len(), 2)
+    let tid = cg_reg_tid_for_decl(decl)
+    let first = c_variant_discriminant(tid, vs.get(0).unwrap())
+    let second = c_variant_discriminant(tid, vs.get(1).unwrap())
+    assert_has_field_spellings(text, "typedef enum \{ {first}, {second} } {c_type_decl_name(decl)};")
+}
+
+fn build_probe_ffi_binding(src: Str, name: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    let program = cg_probe_compile(path, src)
+    layout_reset()
+    cname_reset()
+    let _ = fs.delete(path)
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+    program
+}
+
+fn ffi_src() -> Str {
+    #"@ffi("blink_bytes_len")
+@trusted(audit: "TEST-CG-DECL-FFI-BINDING-DECLARATIONS")
+fn bytes_len(b: Bytes) -> Int ! () {}
+
+@ffi("foreign_thing")
+@trusted(audit: "TEST-CG-DECL-FFI-BINDING-DECLARATIONS")
+fn wrapped(x: Int) -> Int ! () {}
+
+@ffi("blink_set_contains")
+@trusted(audit: "TEST-CG-DECL-FFI-BINDING-DECLARATIONS")
+fn set_has[T](s: Set[T], key: Str) -> Int ! () {}
+
+fn main() { assert(true) }
+"#
+}
+
+// A binding whose wrapper would carry the foreign symbol's own name is not a wrapper:
+// the call goes straight to the foreign function, and the header that declares it owns
+// the prototype. Writing a second prototype from the Blink signature guesses at
+// qualifiers the real header has, and C rejects the mismatch.
+test "a binding that needs no wrapper is not declared" {
+    with handler Diag {} {
+        let _ = build_probe_ffi_binding(ffi_src(), "cg_decl_ffi_probe")
+        cg_decl_emit_fn_decls()
+        let text = print_take()
+        assert_lacks(text, "blink_bytes_len(")
+        assert_has(text, "int64_t blink_2wrapped(int64_t b_x);")
+    }
+}
+
+// A foreign symbol has one address, so a binding over it has one wrapper however many
+// binders its Blink signature carries. Nothing here is monomorphized: the binders only
+// reach types whose C spelling does not depend on them.
+test "a generic foreign binding is declared once" {
+    with handler Diag {} {
+        let _ = build_probe_ffi_binding(ffi_src(), "cg_decl_ffi_generic_probe")
+        cg_decl_emit_fn_decls()
+        let text = print_take()
+        assert_has(text, "int64_t blink_2set_1has(blink_set* b_s, const char* b_key);")
+    }
+}
+
+// A foreign type is declared by the header its annotation names, so the unit has to read
+// that header before any typedef or assert spells the type. An @ffi.struct mirror also
+// claims a layout, and C is the only authority on that layout: one sizeof and one offsetof
+// assert per field let the C compiler refuse a mirror that has drifted from its header.
+
+fn count_of(text: Str, needle: Str) -> Int {
+    let mut n = 0
+    let mut rest = text
+    while true {
+        let i = rest.byte_index_of(needle, 0) ?? -1
+        if i < 0 { break }
+        n = n + 1
+        rest = rest.byte_slice(i + needle.byte_len(), rest.byte_len())
+    }
+    n
+}
+
+// The prologue and the typedefs in the order the driver writes them. The probe is deleted
+// BEFORE any assertion so a red row never leaves the file behind.
+fn unit_head_of(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+fn pollfd_src() -> Str {
+    #"@ffi.struct(header: "poll.h", name: "pollfd")
+pub type Pollfd { fd: I32, events: I16, revents: I16 }
+fn main() { }
+"#
+}
+
+// Two mirrors from one header, and an opaque handle from another.
+fn two_headers_src() -> Str {
+    #"@ffi.struct(header: "poll.h", name: "pollfd")
+pub type Pollfd { fd: I32, events: I16, revents: I16 }
+@ffi.struct(header: "poll.h", name: "pollfd")
+pub type PollfdAgain { fd: I32, events: I16, revents: I16 }
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+fn hold(f: CFile) -> CFile { f }
+fn main() { }
+"#
+}
+
+// The runtime header sets the feature-test macros, and a system header read before it
+// fixes its declarations without them, so the foreign include follows the runtime one.
+test "an @ffi.struct header is included after the runtime header" {
+    let text = unit_head_of("cg_decl_ffi_struct_include_probe", pollfd_src())
+    assert_has(text, "#include <poll.h>\n")
+    assert((text.byte_index_of("#include \"runtime.h\"", 0) ?? -1) < (text.byte_index_of("#include <poll.h>", 0) ?? -1))
+}
+
+test "an @ffi.opaque header is included" {
+    let text = unit_head_of("cg_decl_ffi_opaque_include_probe", two_headers_src())
+    assert_has(text, "#include <stdio.h>\n")
+}
+
+// A header is a fact about the unit, not about one type, so it is read once however many
+// declarations name it.
+test "a header named by two declarations is included once" {
+    let text = unit_head_of("cg_decl_ffi_include_once_probe", two_headers_src())
+    assert(count_of(text, "#include <poll.h>\n") == 1)
+}
+
+// Each foreign type has to be complete where its assert names it, so the includes come
+// before every typedef.
+test "the foreign includes come before the first typedef" {
+    let text = unit_head_of("cg_decl_ffi_include_before_typedef_probe", pollfd_src())
+    assert((text.byte_index_of("#include <poll.h>", 0) ?? -1) < (text.byte_index_of("} blink_4Pollfd;", 0) ?? -1))
+}
+
+// The spec places the asserts right after the mirror's typedef, where the mirror is
+// complete, and before anything else can spell it.
+test "an @ffi.struct asserts its size against the C struct right after its typedef" {
+    let text = unit_head_of("cg_decl_ffi_struct_sizeof_probe", pollfd_src())
+    let size = "_Static_assert(sizeof(blink_4Pollfd) == sizeof(BLINK_FFI_STRUCT_pollfd)"
+    assert_has(text, size)
+    assert((text.byte_index_of("} blink_4Pollfd;", 0) ?? -1) < (text.byte_index_of(size, 0) ?? -1))
+}
+
+// C expands no macro in a string, so the message names the C struct as the user wrote it.
+test "an @ffi.struct size assert names the C struct by its written name" {
+    let text = unit_head_of("cg_decl_ffi_struct_message_probe", pollfd_src())
+    assert_has(text, "\"blink_4Pollfd size mismatch with C pollfd\");")
+}
+
+test "an @ffi.struct asserts one offset per field against the C struct" {
+    let text = unit_head_of("cg_decl_ffi_struct_offsetof_probe", pollfd_src())
+    assert_has(text, "offsetof(blink_4Pollfd, b_fd) == offsetof(BLINK_FFI_STRUCT_pollfd, fd)")
+    assert_has(text, "offsetof(blink_4Pollfd, b_events) == offsetof(BLINK_FFI_STRUCT_pollfd, events)")
+    assert_has(text, "offsetof(blink_4Pollfd, b_revents) == offsetof(BLINK_FFI_STRUCT_pollfd, revents)")
+}
+
+// A header can declare a mirror's name as a struct tag or as a typedef name, and only the
+// target's C compiler can tell which. Each unit spells the original as a macro that is the
+// struct tag unless the build defines it first, after the headers and before any assert.
+test "an @ffi.struct original is a macro that is the struct tag unless the build defines it" {
+    let text = unit_head_of("cg_decl_ffi_struct_spelling_probe", pollfd_src())
+    let default = "#ifndef BLINK_FFI_STRUCT_pollfd\n#define BLINK_FFI_STRUCT_pollfd struct pollfd\n#endif\n"
+    assert_has(text, default)
+    assert((text.byte_index_of("#include <poll.h>", 0) ?? -1) < (text.byte_index_of(default, 0) ?? -1))
+    assert((text.byte_index_of(default, 0) ?? -1) < (text.byte_index_of("_Static_assert(sizeof(blink_4Pollfd)", 0) ?? -1))
+}
+
+// One macro serves every mirror of one C name.
+test "two mirrors of one C name share one spelling macro" {
+    let text = unit_head_of("cg_decl_ffi_struct_spelling_once_probe", two_headers_src())
+    assert(count_of(text, "#define BLINK_FFI_STRUCT_pollfd ") == 1)
+}
+
+// offsetof is a stddef.h macro and the runtime header does not promise it.
+test "a unit with an @ffi.struct includes stddef.h for offsetof" {
+    let text = unit_head_of("cg_decl_ffi_struct_stddef_probe", pollfd_src())
+    assert_has(text, "#include <stddef.h>\n")
+}
+
+// An opaque pointee is incomplete by design, so there is no size to assert.
+test "an @ffi.opaque handle asserts no size or offset" {
+    let text = unit_head_of("cg_decl_ffi_opaque_no_assert_probe", two_headers_src())
+    assert_lacks(text, "sizeof(FILE)")
+    assert_lacks(text, "offsetof(struct FILE")
+}
+
+// A program with no foreign type reads no foreign header.
+test "a program with no foreign type includes no foreign header" {
+    let text = unit_head_of("cg_decl_ffi_no_include_probe", "fn main() \{ }\n")
+    assert_lacks(text, "#include <")
+}
+
+fn sqlite_src() -> Str {
+    #"import std.db_sqlite.{sqlite_open, sqlite_close}
+fn main() {
+    let h = sqlite_open(":memory:")
+    let _ = sqlite_close(h)
+}
+"#
+}
+
+// A native dependency ships its header with it and the runtime reads that header only
+// under the dependency's gate. std.db_sqlite's handles point at boxes the runtime shim
+// declares, so the unit sets the gate and leaves the header to the runtime. Read
+// unconditionally, the header would reach every unit that includes the archive header.
+test "a native dependency's unit sets its gate and reads its header only through the runtime" {
+    let text = unit_head_of("cg_decl_ffi_sqlite_gate_probe", sqlite_src())
+    assert_has(text, "#define BLINK_USE_SQLITE 1\n#include \"runtime.h\"\n")
+    assert(count_of(text, "#include <sqlite3.h>") == 0)
+}
+
+// A mirror with no name has no C original to compare against, and a guessed one would
+// name a type the header never declared, so check refuses it with E1134 before any unit.
+test "an @ffi.struct with no name is refused at check" {
+    let src = "@ffi.struct(header: \"poll.h\")\npub type Pollfd \{ fd: I32, events: I16, revents: I16 }\nfn main() \{ }\n"
+    let path = "build/cg_decl_ffi_struct_unnamed_probe.bl"
+    let _ = cg_probe_compile_but(path, src, "AnnotationArguments")
+    let _ = fs.delete(path)
+    assert_eq(cg_probe_errors_named("AnnotationArguments"), 1)
+}
+
+// `plain` takes an effect-free signature, `talks` carries one, `main` is the entry point
+// the runtime calls, and the two globals cover a scalar and a container.
+fn probe_src_signatures() -> Str {
+    #"let counter: Int = 0
+let names: List[Str] = []
+let seat: Option[Int] = None
+fn plain(a: Int, b: Str) -> Int { a }
+fn noargs() { }
+fn talks(x: Int) -> Int ! IO { x }
+fn carries(o: Option[Int]) -> Result[Int, Str] { Ok(o ?? 0) }
+fn main() ! IO {
+    let _t = talks(counter)
+    noargs()
+    let _p = plain(1, "x")
+    assert(names.len() == 0)
+}
+"#
+}
+
+fn probe_program() -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/cg_decl_fn_globals_probe_src.bl"
+    let program = cg_probe_compile(path, probe_src_signatures())
+    layout_reset()
+    let _ = fs.delete(path)
+    program
+}
+
+fn fn_decl_text() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let program = probe_program()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_fn_decls()
+        print_take()
+    }
+}
+
+// Mirrors cg.bl's own lower_global_inits: every global with an initializer, lowered
+// through the same expression seam the driver uses, keyed by the global's node.
+fn global_inits() -> Map[Int, Int] {
+    with handler Diag {} {
+        let mut out: Map[Int, Int] = Map()
+        for g in cg_reg_global_decls() {
+            let init = node_value(g)
+            if init < 0 { continue }
+            out.insert(g, lower_global_init(g))
+        }
+        out
+    }
+}
+
+fn global_text(is_extern: Bool) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let program = probe_program()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        let inits = if is_extern { Map() } else { global_inits() }
+        let _ = cg_decl_emit_globals(is_extern, cg_reg_global_decls(), inits)
+        print_take()
+    }
+}
+
+
+test "a function declaration spells its return and parameters from the type graph" {
+    assert_has(fn_decl_text(), "int64_t blink_2plain(int64_t b_a, const char* b_b);")
+}
+
+// A function that declares no effect takes no evidence pointer, and a C function of no
+// parameters must say void or it declares an unchecked parameter list.
+test "an effect-free function of no parameters declares void" {
+    assert_has(fn_decl_text(), "void blink_2noargs(void);")
+}
+
+// The evidence vector rides last, after the declared parameters.
+test "a function that declares an effect takes the evidence vector last" {
+    assert_has(fn_decl_text(), "int64_t blink_2talks(int64_t b_x, blink_ev* __ev);")
+}
+
+// main is the entry point the shim calls, so it keeps the runtime name and always
+// takes the evidence vector.
+test "the entry point keeps its runtime name" {
+    assert_has(fn_decl_text(), "void blink_main(blink_ev* __ev);")
+}
+
+// A top-level let is a C global under the same module-carrying name every other
+// module-scope symbol takes, so it cannot collide with a name C itself owns.
+test "a global carries the module in its C name" {
+    let text = global_text(false)
+    assert_has(text, "int64_t blink_2counter = 0;")
+    assert_has(text, "blink_list* blink_2names;")
+}
+
+// A header declares the globals another translation unit defines.
+test "a header declares the globals extern" {
+    let text = global_text(true)
+    assert_has(text, "extern int64_t blink_2counter;")
+    assert_has(text, "extern blink_list* blink_2names;")
+}
+
+fn find_at(text: Str, needle: Str) -> Int ! IO.Print {
+    let i = text.byte_index_of(needle, 0) ?? -1
+    if i < 0 {
+        io.println("FAIL: output has no '{needle}'\n--- output ---\n{text}")
+    }
+    assert(i >= 0)
+    i
+}
+
+// A carrier type has no declaration of its own: the only thing that asks for it is the
+// signature that names it. The reading layer records the typedef when it spells the
+// type, and it has to land before the declaration that reads it.
+test "a signature carrier is typedefed before the declaration that names it" {
+    let text = fn_decl_text()
+    let typedef = find_at(text, "} blink_Option_int;")
+    let decl = find_at(text, "blink_2carries(blink_Option_int b_o);")
+    assert(typedef < decl)
+    let ok_typedef = find_at(text, "} blink_Result_int_str;")
+    assert(ok_typedef < decl)
+}
+
+// A global names a carrier the same way, and nothing else in the unit declares it.
+test "a global carrier is typedefed before the global that names it" {
+    let text = global_text(false)
+    let typedef = find_at(text, "} blink_Option_int;")
+    let global = find_at(text, "blink_Option_int blink_2seat;")
+    assert(typedef < global)
+}
+
+// A let annotated `Box[T]` inside a generic function carries the type parameter itself,
+// so its tid is an instance whose argument is still open. Only the instances the function
+// is called at have a C shape: the open one must never reach a typedef, and neither may
+// the bare template. Called at Int and Str, the unit has exactly those two Box typedefs.
+
+fn probe_src_annotation() -> Str {
+    #"type Box[T] { value: T }
+fn keep[T](v: T) -> T {
+    let b: Box[T] = Box { value: v }
+    b.value
+}
+fn main() {
+    assert(keep(3) == 3)
+    assert(keep("s") == "s")
+}
+"#
+}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn unit_text() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Codegen {}, handler Diag {} {
+        let path = "build/cg_decl_generic_annotation_typedef_probe.bl"
+        let program = cg_probe_compile(path, probe_src_annotation())
+        let _ = fs.delete(path)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        generate(program, standalone_cfg())
+    }
+}
+
+test "a typevar annotation in a generic body types each instance and no open one" {
+    let text = unit_text()
+    cg_report_ices("generate")
+    assert_eq_int("ICEs while generating the unit", cg_ice_count(), 0)
+    assert_eq_int("one Box[Int] typedef", cg_text_occurrences(text, "} blink_4Box_0Int;"), 1)
+    assert_eq_int("one Box[Str] typedef", cg_text_occurrences(text, "} blink_4Box_0Str;"), 1)
+    assert_eq_int("Box typedefs of any spelling", cg_text_occurrences(text, "} blink_4Box"), 2)
+}
+
+// A module-scope `let` is a C global, and until now it took the Blink name unchanged.
+// That puts a user name straight into the translation unit's global namespace, where it
+// collides with anything the C preprocessor already owns: `let SIGHUP = 1` lands beside
+// <signal.h>'s own SIGHUP and the unit no longer compiles. Every other module-scope
+// symbol a Blink program emits already carries the module in its C name, and a global is
+// no different, so the same form governs it: `blink_<module>_<name>`, or `blink_2<name>`
+// for the program's own module, each `_` of the name written `_1`.
+//
+// The prefix also makes two modules' same-named private globals two distinct symbols,
+// which is the second thing the bare name could not express.
+
+// `SIGHUP` is a macro <signal.h> defines, `CH_0` is the name three stdlib modules each
+// declare privately, and `helper_flag` crosses a module boundary under a selective import.
+fn helper_src() -> Str {
+    #"let CH_0: Int = 7
+
+pub let helper_flag: Int = CH_0 + 42
+"#
+}
+
+fn entry_src() -> Str {
+    #"import cg_decl_gname_helper.{helper_flag}
+
+let SIGHUP: Int = 1
+let CH_0: Int = 48
+
+test "read the globals" {
+    assert_eq(SIGHUP, 1)
+    assert_eq(CH_0, 48)
+    assert_eq(helper_flag, 49)
+}
+"#
+}
+
+fn build_probe_mangling(entry_path: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let helper_path = "src/cg_decl_gname_helper.bl"
+        fs.write(helper_path, helper_src()).unwrap()
+        let program = cg_probe_compile(entry_path, entry_src())
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(entry_path)
+        let _ = fs.delete(helper_path)
+        program
+    }
+}
+
+fn full_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map(),
+        test_build: 1 }
+}
+
+fn decl_text(entry_path: Str, is_extern: Bool) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let program = build_probe_mangling(entry_path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        let _ = cg_decl_emit_globals(is_extern, cg_reg_global_decls(), Map())
+        print_take()
+    }
+}
+
+
+fn assert_missing(text: Str, needle: Str) ! IO.Print {
+    if text.contains(needle) {
+        io.println("FAIL: output unexpectedly has '{needle}'\n--- output ---\n{text}")
+    }
+    assert(!text.contains(needle))
+}
+
+fn assert_count(label: Str, text: Str, needle: Str, want: Int) ! IO.Print {
+    let got = cg_text_occurrences(text, needle)
+    if got != want {
+        io.println("FAIL: {label}: '{needle}' appears {got} times, want {want}\n--- output ---\n{text}")
+    }
+    assert_eq(got, want)
+}
+
+// The program's own module has no name of its own, so it takes the same `u_` guard a
+// function in it takes.
+test "a global in the program's own module carries the u prefix" {
+    let text = decl_text("build/cg_decl_gname_own.bl", false)
+    assert_has(text, "int64_t blink_2SIGHUP;")
+    assert_has(text, "int64_t blink_2CH_10;")
+}
+
+// A named module rides its own name, the same way its functions and its types do.
+test "a global in a named module carries that module's name" {
+    let text = decl_text("build/cg_decl_gname_mod.bl", false)
+    assert_has(text, "int64_t blink_3cg_1decl_1gname_1helper_helper_1flag;")
+    assert_has(text, "int64_t blink_3cg_1decl_1gname_1helper_CH_10;")
+}
+
+// This is the failure the prefix exists to stop: <signal.h> defines SIGHUP, so a global
+// spelled bare is a redeclaration of a macro expansion and the unit will not compile.
+test "a global whose name the C preprocessor owns is never emitted bare" {
+    let text = decl_text("build/cg_decl_gname_macro.bl", false)
+    assert_missing(text, "int64_t SIGHUP;")
+    assert_missing(text, " SIGHUP =")
+}
+
+// The header another unit reads must name the same symbol the owning unit defines, or
+// the reader declares one variable and links against another.
+test "a header declares the global under the same mangled name" {
+    let text = decl_text("build/cg_decl_gname_extern.bl", true)
+    assert_has(text, "extern int64_t blink_2SIGHUP;")
+    assert_has(text, "extern int64_t blink_3cg_1decl_1gname_1helper_helper_1flag;")
+    assert_missing(text, "extern int64_t SIGHUP;")
+}
+
+// Two modules each declaring a private global of one name are two variables, and the
+// prefix is what lets the unit hold both. Nothing in the emitted C may spell them alike.
+test "two modules declaring one global name emit two distinct symbols" {
+    let text = decl_text("build/cg_decl_gname_two.bl", false)
+    assert_has(text, "blink_2CH_10")
+    assert_has(text, "blink_3cg_1decl_1gname_1helper_CH_10")
+}
+
+// A reference is the other half of the contract: the reader must spell what the
+// definition declared. The entry module reads its own CH_0, so the name it emits is the
+// entry's, never the helper module's same-named private one.
+test "a read of a global spells the definition in the reader's own module" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe_mangling("build/cg_decl_gname_read.bl")
+        let text = generate(program, full_cfg())
+        assert_count("own CH_0 defined and read", text, "blink_2CH_10", 2)
+        assert_has(text, "blink_2SIGHUP")
+    }
+}
+
+// A read across a module boundary resolves to the module that declares it, which is what
+// keeps a selective import working once the name is no longer global to the program.
+test "a read of an imported global spells the declaring module's name" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe_mangling("build/cg_decl_gname_cross.bl")
+        let text = generate(program, full_cfg())
+        assert_has(text, "blink_3cg_1decl_1gname_1helper_helper_1flag")
+    }
+}
+
+// The archive header is the surface every user unit compiles against, so a stdlib global
+// reaching it bare would put the collision in every program, not only the one that
+// declared the name.
+test "the archive header declares globals under the mangled name" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe_mangling("build/cg_decl_gname_archive.bl")
+        let text = generate_archive_header(program, full_cfg())
+        assert_missing(text, "extern int64_t SIGHUP;")
+    }
+}
+
+fn assert_precedes(text: Str, first: Str, second: Str) ! IO.Print {
+    let a = text.byte_index_of(first, 0) ?? -1
+    let b = text.byte_index_of(second, 0) ?? -1
+    if a < 0 || b < 0 || a >= b {
+        io.println("FAIL: '{first}' must come before '{second}'\n--- output ---\n{text}")
+    }
+    assert(a >= 0)
+    assert(b >= 0)
+    assert(a < b)
+}
+
+fn build_probe_impl_methods(src: Str, name: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    // The probe declares `impl[T] Sz for Box[T]` on purpose: the test below is that a
+    // generic impl block gets no C declaration.
+    let program = cg_probe_compile(path, src)
+    layout_reset()
+    cname_reset()
+    let _ = fs.delete(path)
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+    program
+}
+
+fn impl_src() -> Str {
+    #"type Point { x: Int, y: Int }
+
+type Box[T] { v: T }
+
+trait Shown { fn show(self) -> Str }
+
+trait Shifted { fn shifted(self, d: Int) -> Point }
+
+trait Held { fn held(self) -> Option[Int] }
+
+trait Sz { fn sz(self) -> Int }
+
+trait Booted { fn main(self) -> Int }
+
+impl Shown for Point {
+    fn show(self) -> Str { "p" }
+}
+
+impl Shown for Int {
+    fn show(self) -> Str { "i" }
+}
+
+impl Shifted for Point {
+    fn shifted(self, d: Int) -> Point { Point { x: self.x + d, y: self.y } }
+}
+
+impl Held for Point {
+    fn held(self) -> Option[Int] { Some(self.x) }
+}
+
+impl[T] Sz for Box[T] {
+    fn sz(self) -> Int { 1 }
+}
+
+impl Booted for Point {
+    fn main(self) -> Int { 0 }
+}
+
+fn main() { assert(true) }
+"#
+}
+
+// An impl method is a C function whose name carries the receiver type and the trait, and
+// whose first parameter is the receiver. Both facts come from what typecheck already
+// stamped: the `self` parameter node carries the receiver's type id like any other
+// parameter, so the receiver needs no separate spelling path.
+test "an impl method is declared under its trait-qualified name" {
+    with handler Diag {} {
+        let _ = build_probe_impl_methods(impl_src(), "cg_decl_impl_probe")
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        assert_has(text, "const char* blink_6Point_Shown_show(blink_4Point b_self);")
+        assert_has(text, "const char* blink_6Int_Shown_show(int64_t b_self);")
+        assert_has(text, "blink_4Point blink_6Point_Shifted_shifted(blink_4Point b_self, int64_t b_d);")
+    }
+}
+
+// A generic impl block is a template. Its methods have a C spelling only once a concrete
+// receiver is chosen, and that is the monomorphizer's output, not this one's.
+test "a generic impl block declares no method" {
+    with handler Diag {} {
+        let _ = build_probe_impl_methods(impl_src(), "cg_decl_impl_poly_probe")
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        assert_lacks(text, "_Sz_sz")
+    }
+}
+
+// A carrier named by a method signature has no declaration of its own, so the signature
+// is the only thing that asks for its typedef. It must be written before the declaration
+// that reads it.
+test "a carrier in an impl method signature is typedefed before the declaration" {
+    with handler Diag {} {
+        let _ = build_probe_impl_methods(impl_src(), "cg_decl_impl_carrier_probe")
+        cg_decl_emit_typedefs()
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        assert_precedes(text, "} blink_Option_int;", "blink_6Point_Held_held(")
+    }
+}
+
+// The program's entry point is the one the registry found among the top-level functions,
+// not every node that happens to be spelled `main`. A trait may declare a method of that
+// name, and a method is never handed the program's evidence vector.
+test "a method named main is not the entry point" {
+    with handler Diag {} {
+        let _program = build_probe_impl_methods(impl_src(), "cg_decl_impl_main_probe")
+        cg_decl_emit_typedefs()
+        cg_decl_emit_impl_method_decls()
+        let text = print_take()
+        assert_has(text, "blink_6Point_Booted_main(blink_4Point b_self);")
+        assert_lacks(text, "blink_ev")
+    }
+}
+
+// A module-scope global (`let`/`const`/`pub let` at top level) must not sit as a bare C
+// declaration with no initializer: a reader that runs before anything explicitly sets it
+// sees garbage. A value the front end already knows at compile time (an int, bool, char,
+// float, or plain string literal) goes straight on the definition line. Anything else
+// (a struct literal, a call, a container constructor) keeps a bare declaration and is
+// assigned once, in declaration order, by a generated init function the shim runs before
+// any test or main dispatch. An extern (header) declaration never carries an initializer
+// either way.
+
+fn build_full_probe(path: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+
+
+
+
+fn literal_probe_src() -> Str {
+    #"const answer: Int = 42
+const flag: Bool = true
+const grade: Char = 'A'
+const ratio: Float = 1.5
+const label: Str = "hi"
+
+test "read the literal globals" {
+    assert_eq(answer, 42)
+    assert(flag)
+    assert_eq(grade, 'A')
+    assert_eq(ratio, 1.5)
+    assert_eq(label, "hi")
+}
+"#
+}
+
+test "an int global gets its literal inlined on the definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_int.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_has(text, "int64_t blink_2answer = 42;")
+    }
+}
+
+test "a bool global gets its literal inlined on the definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_bool.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_has(text, "int blink_2flag = 1;")
+    }
+}
+
+test "a char global gets its literal inlined on the definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_char.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_has(text, "int32_t blink_2grade = 65;")
+    }
+}
+
+test "a float global gets its literal inlined on the definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_float.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_has(text, "double blink_2ratio = 1.5;")
+    }
+}
+
+test "a string-literal global gets its literal inlined on the definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_str.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_has(text, "const char* blink_2label = ".concat(c_str_const("hi")).concat(";"))
+    }
+}
+
+fn struct_probe_src() -> Str {
+    #"type Point { x: Int, y: Int }
+
+let origin: Point = Point { x: 1, y: 2 }
+
+test "read the struct global" {
+    assert_eq(origin.x, 1)
+    assert_eq(origin.y, 2)
+}
+"#
+}
+
+// A non-constant initializer (here, a struct literal) cannot sit on the definition line
+// in C, so the definition stays bare and the value is assigned by the deferred init
+// function instead.
+test "a struct-literal global keeps a bare declaration, not an inline initializer" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_struct_decl.bl", struct_probe_src())
+        let text = generate(program, full_cfg())
+        // A bare `name;` declaration proves the definition line carries no initializer; if
+        // one had been folded in, the text at this point would read `name = ...;` instead
+        // and this exact needle would not match. The value still has to land somewhere —
+        // the two tests below cover that it does, and in the right place.
+        let _decl = find_at(text, " blink_2origin;")
+    }
+}
+
+// The deferred value still has to land somewhere: the generated init function's body
+// names the global it assigns.
+test "a struct-literal global is assigned inside the generated init function" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_struct_init.bl", struct_probe_src())
+        let text = generate(program, full_cfg())
+        let start = find_at(text, "__blink_init_globals")
+        let after_init = text.byte_slice(start, text.byte_len())
+        assert(after_init.contains("origin"))
+    }
+}
+
+// The shim must run the deferred init function before it hands control to the test runner,
+// or a global a test reads is still unset when the test runs.
+test "the deferred init function runs before test dispatch" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_struct_order.bl", struct_probe_src())
+        let text = generate(program, full_cfg())
+        let init_call = find_at(text, "__blink_init_globals();")
+        let run_tests = find_at(text, "__blink_run_tests(argc")
+        assert(init_call < run_tests)
+    }
+}
+
+fn main_probe_src() -> Str {
+    #"type Point { x: Int, y: Int }
+
+let origin: Point = Point { x: 1, y: 2 }
+
+fn main() {
+    io.println("{origin.x}")
+}
+"#
+}
+
+test "the deferred init function runs before main in a build that is not a test build" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_struct_main_order.bl", main_probe_src())
+        let text = generate(program, CgConfig { test_build: 0, ..full_cfg() })
+        let init_call = find_at(text, "__blink_init_globals();")
+        let main_call = find_at(text, "blink_main(&__blink_ev);")
+        assert(init_call < main_call)
+    }
+}
+
+// A program with no non-constant global needs no deferred init function at all.
+test "no deferred init function is generated when every global is a literal" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_no_deferred.bl", literal_probe_src())
+        let text = generate(program, full_cfg())
+        assert_missing(text, "__blink_init_globals")
+    }
+}
+
+// An extern (header) declaration never carries an initializer, constant or not.
+test "the archive header declares every global extern with no initializer" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_header.bl", literal_probe_src())
+        let text = generate_archive_header(program, full_cfg())
+        assert_has(text, "extern int64_t blink_2answer;")
+        assert_missing(text, "answer = 42")
+        assert_missing(text, "__blink_init_globals")
+    }
+}
+
+test "the archive header declares a non-constant global extern with no deferred call" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_header_struct.bl", struct_probe_src())
+        let text = generate_archive_header(program, full_cfg())
+        assert_has(text, "extern")
+        assert_missing(text, "origin = ")
+        assert_missing(text, "__blink_init_globals")
+    }
+}
+
+// Classification is purely by the lowered IR kind, never by re-inspecting the source
+// shape. A minus written on an int literal lowers to one negative Const, because a
+// type's own minimum must be a value and not a checked negation that overflows, so the
+// global takes the inline path of every other literal.
+test "a negated int literal is one constant and inlines on its definition line" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_neg.bl", #"const neg: Int = -5
+
+test "read neg" { assert_eq(neg, -5) }
+"#)
+        let text = generate(program, full_cfg())
+        assert_has(text, "int64_t blink_2neg = -5;")
+        assert_missing(text, "__blink_init_globals")
+    }
+}
+
+fn cross_module_helper_src() -> Str {
+    #"pub let helper_base: Int = compute_helper_base()
+
+fn compute_helper_base() -> Int { 10 }
+"#
+}
+
+fn cross_module_main_src() -> Str {
+    #"import cg_decl_globals_cross_helper.{helper_base}
+
+let derived: Int = helper_base + 1
+
+test "cross-module derived value" {
+    assert_eq(derived, 11)
+}
+"#
+}
+
+// The deferred-init order is declaration order within a module, and modules in the
+// order enumerate_program_modules yields them (first-seen, never re-sorted). An
+// imported module is merged ahead of the importing module (merge_programs appends the
+// entry module's own declarations last), so a global whose initializer reads an
+// imported module's global proves the order rather than assuming it: if the entry
+// module's assignment ran first, `derived` would read helper_base before it is set.
+//
+// A call-initialized global cannot take its value on the declaration line — the call
+// itself has to run, which only the init function's own body may do — so both finds
+// are scoped to after the init function starts. A looser find_at over the whole text
+// would match an inline `= 0` fallback the same as a genuine deferred assignment.
+test "a deferred initializer runs in module order: an imported module's global before the importing module's own" {
+    with handler Codegen {}, handler Diag {} {
+        let helper_path = "src/cg_decl_globals_cross_helper.bl"
+        fs.write(helper_path, cross_module_helper_src()).unwrap()
+        let program = build_full_probe("build/cg_decl_globals_cross_main.bl", cross_module_main_src())
+        let _ = fs.delete(helper_path)
+        let text = generate(program, full_cfg())
+        assert_missing(text, "int64_t blink_3cg_1decl_1globals_1cross_1helper_helper_1base = ")
+        let start = find_at(text, "__blink_init_globals")
+        let after_init = text.byte_slice(start, text.byte_len())
+        let helper_assign = find_at(after_init, "helper_1base = ")
+        let derived_assign = find_at(after_init, "derived = ")
+        assert(helper_assign < derived_assign)
+    }
+}
+
+// A unit linked against the stdlib archive declares a skipped module's globals nowhere:
+// the archive header already promises every one of them extern, so a second declaration
+// here is at best redundant and at worst (a non-const global) a second definition the
+// linker rejects. The importing module's own global is unaffected — the fix is scoped to
+// the skipped module's own declarations, not to every global the unit can see.
+fn user_tu_skip_cfg(skip: Map[Str, Int]) -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: skip, user_tu_mode: 1, blink_ev_extern_only: 1, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+test "a unit linked against the archive defines no global from a skipped module" {
+    with handler Codegen {}, handler Diag {} {
+        let helper_path = "src/cg_decl_globals_cross_helper.bl"
+        fs.write(helper_path, cross_module_helper_src()).unwrap()
+        let program = build_full_probe("build/cg_decl_globals_skip_main.bl", cross_module_main_src())
+        let _ = fs.delete(helper_path)
+        let mut skip: Map[Str, Int] = Map()
+        skip.insert("cg_decl_globals_cross_helper", 1)
+        let text = generate(program, user_tu_skip_cfg(skip))
+        // Neither a bare declaration nor a defined value for the skipped module's global. The
+        // importing module's own deferred assignment still names it by symbol — that is a
+        // reference to the archive's extern definition, not a second declaration of it — so
+        // the needle here is the declaration/definition forms, not the bare identifier.
+        assert_missing(text, " blink_3cg_1decl_1globals_1cross_1helper_helper_1base;")
+        assert_missing(text, "blink_3cg_1decl_1globals_1cross_1helper_helper_1base = ")
+        let start = find_at(text, "__blink_init_globals")
+        let after_init = text.byte_slice(start, text.byte_len())
+        // No assignment TO the skipped global — it still appears on the right-hand side of
+        // `derived`'s own assignment, which is a reference to the archive's copy, not a
+        // second assignment to a global this unit does not own.
+        assert_missing(after_init, "helper_1base = ")
+        // The importing module's own global is untouched by the filter.
+        assert(after_init.contains("derived = "))
+    }
+}
+
+test "a unit with an empty skip list still defines every global, unaffected by user_tu_mode alone" {
+    with handler Codegen {}, handler Diag {} {
+        let helper_path = "src/cg_decl_globals_cross_helper.bl"
+        fs.write(helper_path, cross_module_helper_src()).unwrap()
+        let program = build_full_probe("build/cg_decl_globals_noskip_main.bl", cross_module_main_src())
+        let _ = fs.delete(helper_path)
+        let text = generate(program, user_tu_skip_cfg(Map()))
+        let start = find_at(text, "__blink_init_globals")
+        let after_init = text.byte_slice(start, text.byte_len())
+        let helper_assign = find_at(after_init, "helper_1base = ")
+        let derived_assign = find_at(after_init, "derived = ")
+        assert(helper_assign < derived_assign)
+    }
+}
+
+// An empty inits map answers no IrKind.Const for any global, so cg_decl_emit_globals
+// must fall back to a bare declaration and no initializer at all, never a type-based
+// zero default. This pins the invariant a scalar-zero fallback would otherwise mask.
+test "an empty inits map yields a bare declaration and no initializer" {
+    with handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_empty_inits.bl", literal_probe_src())
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        let _ = cg_decl_emit_globals(false, cg_reg_global_decls(), Map())
+        let text = print_take()
+        let _decl = find_at(text, " blink_2answer;")
+        assert_missing(text, "answer = ")
+    }
+}
+
+// Each global is registered once (cg_reg_global_decls walks the top-level statement list
+// with no de-duplication of its own), so the fix must not emit its initializer twice.
+test "a global's initializer is emitted exactly once" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_once.bl", #"pub let shared: Int = 7
+
+test "read shared" { assert_eq(shared, 7) }
+"#)
+        let text = generate(program, full_cfg())
+        assert_eq(cg_text_occurrences(text, "shared = 7"), 1)
+    }
+}
+
+// ── Per-module generator ──────────────────────────────────────────────────────
+//
+// The per-module mode compiles each module to its own object, so the module that
+// declares a global is the only one allowed to define it: two objects defining the same
+// C symbol is a link error, not a codegen detail. A non-const global's deferred
+// assignment can only run from the module that owns it, so that module needs an init
+// function callable from outside its own translation unit, declared in its own header
+// and called by the entry unit's shim alongside its own.
+
+fn pm_helper_src() -> Str {
+    #"pub let helper_const: Int = 5
+pub let helper_dynamic: Int = compute_helper_dynamic()
+
+fn compute_helper_dynamic() -> Int { 9 }
+"#
+}
+
+fn pm_main_src() -> Str {
+    #"import cg_decl_globals_pm_helper.{helper_const, helper_dynamic}
+
+let main_dynamic: Int = helper_dynamic + helper_const
+
+test "read them" {
+    assert_eq(main_dynamic, 14)
+}
+"#
+}
+
+fn build_pm_probe(entry_path: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let helper_path = "src/cg_decl_globals_pm_helper.bl"
+    fs.write(helper_path, pm_helper_src()).unwrap()
+    let program = build_full_probe(entry_path, pm_main_src())
+    let _ = fs.delete(helper_path)
+    program
+}
+
+test "per-module: the entry module's object does not redefine a global another module owns" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_a.bl")
+        let text = generate_module_object(program, "__main__", "_blink_all.h", full_cfg())
+        assert_missing(text, "helper_1const = 5")
+        assert_missing(text, " blink_3cg_1decl_1globals_1pm_1helper_helper_1dynamic;")
+    }
+}
+
+test "per-module: a non-entry module's own object still inlines its own const global" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_b.bl")
+        let text = generate_module_object(program, "cg_decl_globals_pm_helper", "_blink_all.h", full_cfg())
+        assert_has(text, "helper_1const = 5")
+    }
+}
+
+test "per-module: a non-entry module's own non-const global stays a bare declaration in its own object" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_c.bl")
+        let text = generate_module_object(program, "cg_decl_globals_pm_helper", "_blink_all.h", full_cfg())
+        let _decl = find_at(text, " blink_3cg_1decl_1globals_1pm_1helper_helper_1dynamic;")
+    }
+}
+
+test "per-module: a non-entry module's own object defines a non-static init function for its own deferred global" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_d.bl")
+        let text = generate_module_object(program, "cg_decl_globals_pm_helper", "_blink_all.h", full_cfg())
+        assert_missing(text, "static void __blink_init_globals_cg_decl_globals_pm_helper")
+        let start = find_at(text, "__blink_init_globals_cg_decl_globals_pm_helper(")
+        let after = text.byte_slice(start, text.byte_len())
+        assert(after.contains("helper_1dynamic"))
+    }
+}
+
+test "per-module: a non-entry module's own header declares its init function's prototype" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_e.bl")
+        // Only the entry unit calls an init function, and it includes the private header of each
+        // module whose init function it names.
+        let text = generate_module_headers(program, "cg_decl_globals_pm_helper", full_cfg()).internal
+        let init_fn = c_module_init_globals_name("cg_decl_globals_pm_helper")
+        assert_has(text, "void {init_fn}(void);")
+    }
+}
+
+test "per-module: the entry module's shim calls the imported module's init function before its own" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_f.bl")
+        let text = generate_module_object(program, "__main__", "_blink_all.h", full_cfg())
+        let helper_call = find_at(text, "__blink_init_globals_cg_decl_globals_pm_helper();")
+        let main_call = find_at(text, "__blink_init_globals___main__();")
+        assert(helper_call < main_call)
+    }
+}
+
+test "per-module: the shim calls every module's init function before test dispatch" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_pm_probe("build/cg_decl_globals_pm_main_g.bl")
+        let text = generate_module_object(program, "__main__", "_blink_all.h", full_cfg())
+        let main_call = find_at(text, "__blink_init_globals___main__();")
+        let run_tests = find_at(text, "__blink_run_tests(argc")
+        assert(main_call < run_tests)
+    }
+}
+
+test "per-module: no init-fn prototype is declared when every global in that module is a literal" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_pm_all_const_h.bl", literal_probe_src())
+        let hs = generate_module_headers(program, "__main__", full_cfg())
+        assert_missing(hs.surface, "__blink_init_globals")
+        assert_missing(hs.internal, "__blink_init_globals")
+    }
+}
+
+test "per-module: no init-fn call is emitted for a module whose globals are all literals" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_full_probe("build/cg_decl_globals_pm_all_const_o.bl", literal_probe_src())
+        let text = generate_module_object(program, "__main__", "_blink_all.h", full_cfg())
+        assert_missing(text, "__blink_init_globals")
+    }
+}
+
+// A generic type declaration is a template with no C shape of its own, so this unit writes
+// no typedef for it. Its instances are the types that have a shape, and each of them needs
+// a typedef of its own before anything names it: a struct member spelled `blink_4Box_0Int`
+// is an incomplete type at that point unless the instance's own typedef came first.
+//
+// The instances are not written down anywhere in the source, so the list of them is the
+// monomorphization pass's answer and the order of them is the type graph's answer. Neither
+// one is the order the pass discovered them in, because a member of one instance can be
+// another instance the pass happened to reach later.
+
+// Box is instantiated at two arguments, one of which is the other instance, so no single
+// discovery order puts both in a usable order by luck. Slot embeds an instance the source
+// never names on its own. Uses is monomorphic and embeds all four by value, so every
+// instance typedef has a later use to come before.
+fn probe_src_mono_typedefs() -> Str {
+    #"type Box[T] { inner: T }
+type Slot[T] { held: Box[T] }
+type Maybe[T] {
+    Nothing
+    Just(v: T)
+}
+type Uses { b: Box[Int], n: Box[Box[Int]], s: Slot[Int], m: Maybe[Int] }
+fn main() {
+    let u = Uses {
+        b: Box { inner: 1 },
+        n: Box { inner: Box { inner: 2 } },
+        s: Slot { held: Box { inner: 3 } },
+        m: Just(4),
+    }
+    assert(u.b.inner == 1)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn typedef_text_mono_typedefs() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_mono_instance_typedefs_probe_src.bl"
+        let program = cg_probe_compile(path, probe_src_mono_typedefs())
+        let _ = fs.delete(path)
+        run_mono(program)
+        layout_reset()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+fn at(text: Str, needle: Str) -> Int ! IO.Print {
+    let i = text.byte_index_of(needle, 0) ?? -1
+    if i < 0 {
+        io.println("FAIL: typedef output has no '{needle}'")
+    }
+    assert(i >= 0)
+    i
+}
+
+fn assert_before(text: Str, first: Str, second: Str) ! IO.Print {
+    let a = at(text, first)
+    let b = at(text, second)
+    if a >= b {
+        io.println("FAIL: '{first}' at {a} must come before '{second}' at {b}")
+    }
+    assert(a < b)
+}
+
+test "every instance the mono pass registered gets a typedef" {
+    let text = typedef_text_mono_typedefs()
+    assert_eq_int("one Box[Int] typedef", cg_text_occurrences(text, "} blink_4Box_0Int;"), 1)
+    assert_eq_int("one Box[Box[Int]] typedef", cg_text_occurrences(text, "} blink_4Box_04Box_10Int;"), 1)
+    assert_eq_int("one Slot[Int] typedef", cg_text_occurrences(text, "} blink_4Slot_0Int;"), 1)
+    assert_eq_int("one Maybe[Int] typedef", cg_text_occurrences(text, "} blink_4Maybe_0Int;"), 1)
+}
+
+// A template has no C shape: writing one under the base name would give the members the
+// type of a free type variable, which has no spelling at all.
+test "the generic base itself gets no typedef" {
+    let text = typedef_text_mono_typedefs()
+    assert_eq_int("no bare Box typedef", cg_text_occurrences(text, "} blink_4Box;"), 0)
+    assert_eq_int("no bare Slot typedef", cg_text_occurrences(text, "} blink_4Slot;"), 0)
+    assert_eq_int("no bare Maybe typedef", cg_text_occurrences(text, "} blink_4Maybe;"), 0)
+}
+
+// A member is named by the instance's own arguments, not by the declaration's binders.
+// Slot is the case that separates the two: its member is written `Box[T]`, and only the
+// instance's argument says that the C type there is blink_4Box_0Int.
+test "an instance member is spelled at the instance arguments" {
+    let text = typedef_text_mono_typedefs()
+    let box_int = at(text, "} blink_4Box_0Int;")
+    assert(text.byte_slice(0, box_int).contains("int64_t b_inner"))
+    let slot = at(text, "} blink_4Slot_0Int;")
+    assert(text.byte_slice(0, slot).contains("blink_4Box_0Int b_held"))
+}
+
+// Boxing exists so a self-recursive type has a size. Box[Box[Int]] is not self-recursive:
+// its member is Box[Int], a different and finite C type, so the member belongs in the
+// typedef by value. The reading layer decides per DECLARATION, not per instance, so it
+// boxes this one too and the member is a bare machine word.
+// Box[Box[Int]] holds Box[Int] by value: the two are separate types, so the outer one is
+// finite and the member is spelled as the inner struct, not as a boxed word.
+test "a member at a different instance of the owner's declaration is held by value" {
+    let text = typedef_text_mono_typedefs()
+    let nested = at(text, "} blink_4Box_04Box_10Int;")
+    assert(text.byte_slice(0, nested).contains("blink_4Box_0Int b_inner"))
+}
+
+// The member instance must be complete where the embedding typedef names it, and the
+// embedding one can be discovered first, so the order is read off the type graph.
+test "an instance embedded in another instance is emitted first" {
+    let text = typedef_text_mono_typedefs()
+    assert_before(text, "} blink_4Box_0Int;", "} blink_4Box_04Box_10Int;")
+    assert_before(text, "} blink_4Box_0Int;", "} blink_4Slot_0Int;")
+}
+
+// A monomorphic type that embeds instances by value is the first use of each of them.
+test "every instance is emitted before the monomorphic type that embeds it" {
+    let text = typedef_text_mono_typedefs()
+    assert_before(text, "} blink_4Box_0Int;", "} blink_4Uses;")
+    assert_before(text, "} blink_4Box_04Box_10Int;", "} blink_4Uses;")
+    assert_before(text, "} blink_4Slot_0Int;", "} blink_4Uses;")
+    assert_before(text, "} blink_4Maybe_0Int;", "} blink_4Uses;")
+}
+
+// The names here straddle the sets a C name can be measured against: `read` and `time`
+// are libc symbols but not C keywords, `asm` is a C keyword but not a libc symbol,
+// `default` is both, and `radius` is neither. Each takes the same prefix.
+fn probe_src_reader_names() -> Str {
+    #"type Odd { read: Int, time: Int, asm: Int, default: Int, radius: Int }
+type Ev { Tick(read: Int, asm: Int), Tock }
+fn scan(open: Int, radius: Int) -> Int { open + radius }
+fn main() {
+    let o = Odd { read: 1, time: 2, asm: 3, default: 4, radius: 5 }
+    assert(o.read + o.time + o.asm + o.default + o.radius == 15)
+    let e: Ev = Ev.Tock
+    match e {
+        Ev.Tick(a, b) => assert(a == b)
+        Ev.Tock => assert(true)
+    }
+    assert(scan(1, 2) == 3)
+}
+"#
+}
+
+// The tid of a type the probe declares, read after emit_text compiled the probe.
+fn probe_tid(name: Str) -> Int ! IO.Print { tid_of(harvest_tids(), name) }
+
+fn emit_text(want_fns: Bool) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_reader_names_probe_src.bl"
+        let program = cg_probe_compile(path, probe_src_reader_names())
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        if want_fns { cg_decl_emit_fn_decls() } else { cg_decl_emit_typedefs() }
+        print_take()
+    }
+}
+
+
+
+// A struct member is written once and read wherever a field access is lowered. The reader
+// asks c_field_name for the spelling, so the declaration must ask the same producer: a
+// member declared under one answer and read under another is an undeclared identifier in C.
+test "a struct member is declared under the name a field read spells" {
+    let text = emit_text(false)
+    let odd = probe_tid("Odd")
+    assert_has(text, " {c_field_name(odd, \"read\")};")
+    assert_has(text, " {c_field_name(odd, \"time\")};")
+    assert_has(text, " {c_field_name(odd, \"asm\")};")
+    assert_has(text, " {c_field_name(odd, \"default\")};")
+    assert_has(text, " {c_field_name(odd, \"radius\")};")
+}
+
+// A variant payload is a struct member of the union arm and is read the same way, so the
+// same producer governs it.
+test "a variant payload field is declared under the name a field read spells" {
+    let text = emit_text(false)
+    let ev = probe_tid("Ev")
+    assert_has(text, " {c_field_name(ev, \"read\")};")
+    assert_has(text, " {c_field_name(ev, \"asm\")};")
+}
+
+// A parameter is a local inside the body, and the body reads it through c_local_name.
+test "a parameter is declared under the name a local read spells" {
+    let text = emit_text(true)
+    assert_has(text, " {c_local_name(\"open\")},")
+    assert_has(text, " {c_local_name(\"radius\")})")
+}
+
+// The prefix has to move every name C itself owns, keyword or library symbol. `asm` and
+// `typeof` are keywords GCC and Clang both take, so a declaration that keeps either
+// spelling is not C a compiler accepts.
+test "a C keyword takes the prefix" {
+    let _ = emit_text(false)
+    assert_eq_str("asm", c_field_name(probe_tid("Odd"), "asm"), "b_asm")
+    assert_eq_str("typeof", c_local_name("typeof"), "b_typeof")
+}
+
+// A name C accepts today can be a macro in the next header a unit includes, so it takes
+// the prefix too; keeping it bare would need a list of every name a header can define.
+test "a name C already accepts takes the prefix too" {
+    let _ = emit_text(false)
+    assert_eq_str("field", c_field_name(probe_tid("Odd"), "radius"), "b_radius")
+    assert_eq_str("local", c_local_name("radius"), "b_radius")
+}
+
+fn build_probe_prologue(src: Str, name: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    let path = "build/{name}.bl"
+    let program = cg_probe_compile(path, src)
+    layout_reset()
+    let _ = fs.delete(path)
+    print_reset()
+    cg_reg_reset()
+    cg_reg_build(program)
+    cg_decl_reset()
+    program
+}
+
+fn plain_src() -> Str {
+    #"fn main() { assert(true) }
+"#
+}
+
+// A standalone unit owns the runtime outright.
+test "a standalone unit includes the runtime header and no archive header" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_plain_probe")
+        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        let text = print_take()
+        assert_has(text, "#include \"runtime.h\"")
+        assert_lacks(text, "libblink_std.h")
+        assert_lacks(text, "BLINK_USE_EXTERN_RUNTIME_STORAGE")
+    }
+}
+
+// User code linked against the archive shares the archive's runtime storage rather than
+// defining a second copy of it.
+test "a unit linked against the archive shares the archive storage" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_user_probe")
+        cg_decl_emit_prologue(true, false, false, false, "", "", false)
+        let text = print_take()
+        assert_has(text, "#include \"libblink_std.h\"")
+        assert_has(text, "#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1")
+        assert_lacks(text, "#define BLINK_RUNTIME_STORAGE_DEFINE 1")
+    }
+}
+
+test "the archive itself defines the runtime storage" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_archive_probe")
+        cg_decl_emit_prologue(false, false, true, false, "", "", false)
+        let text = print_take()
+        assert_has(text, "#define BLINK_RUNTIME_STORAGE_DEFINE 1")
+    }
+}
+
+// A header is included more than once, so it carries an include guard.
+test "a header opens and closes its include guard" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_header_probe")
+        cg_decl_emit_prologue(false, false, false, false, "BLINK_STD_H", "", false)
+        cg_decl_emit_epilogue("BLINK_STD_H")
+        let text = print_take()
+        assert_has(text, "#ifndef BLINK_STD_H")
+        assert_has(text, "#define BLINK_STD_H")
+        assert_has(text, "#endif")
+    }
+}
+
+
+// runtime_sqlite.h declares the sqlite shims and includes <sqlite3.h> only under the
+// gate, and the link line pulls in the vendored sqlite only when the unit defines it. The
+// runtime header reads it, so it must come before the include.
+test "a program that uses std.db_sqlite defines the sqlite gate before the runtime include" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_probe")
+        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        let text = print_take()
+        let gate = text.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1
+        assert_has(text, "#define BLINK_USE_SQLITE 1\n")
+        assert(gate < (text.byte_index_of("#include \"runtime.h\"", 0) ?? -1))
+    }
+}
+
+// Every unit of a program carries every typedef, and a sqlite handle is spelled `sqlite3*`
+// in them, so a header and a module object need the gate as much as the entry unit does.
+test "a header and a unit linked against the archive both define the sqlite gate" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_header_probe")
+        cg_decl_emit_prologue(false, false, false, false, "BLINK_MOD_H", "", false)
+        let header = print_take()
+        assert((header.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1) > (header.byte_index_of("#define BLINK_MOD_H", 0) ?? -1))
+        cg_decl_emit_prologue(true, false, false, false, "", "", false)
+        let user = print_take()
+        assert(user.contains("#define BLINK_USE_SQLITE 1\n"))
+        assert((user.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1) < (user.byte_index_of("#include \"libblink_std.h\"", 0) ?? -1))
+    }
+}
+
+// No archive holds a native dep's shims, so one unit of the program defines them and the
+// rest read prototypes. The marker must come before the runtime include that reads it.
+test "a unit that is not the entry declares the sqlite shims and does not define them" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_decls_probe")
+        cg_decl_emit_prologue(true, false, false, false, "", "mod.h", true)
+        let unit = print_take()
+        let marker = unit.byte_index_of("#define BLINK_NATIVE_SHIMS_DECLS_ONLY 1\n", 0) ?? -1
+        assert(marker >= 0)
+        assert(marker < (unit.byte_index_of("#include \"libblink_std.h\"", 0) ?? -1))
+        cg_decl_emit_prologue(true, false, false, false, "", "main.h", false)
+        assert_lacks(print_take(), "BLINK_NATIVE_SHIMS_DECLS_ONLY")
+    }
+}
+
+test "a program with no native dep writes no shim marker" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_no_shims_probe")
+        cg_decl_emit_prologue(true, false, false, false, "", "mod.h", true)
+        assert_lacks(print_take(), "BLINK_NATIVE_SHIMS_DECLS_ONLY")
+    }
+}
+
+test "a program that does not use sqlite defines no sqlite gate" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_no_sqlite_probe")
+        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        assert_lacks(print_take(), "BLINK_USE_SQLITE")
+    }
+}
+
+// The builtin roots in evidence-vector order. The archive ABI fixes it, so the test writes
+// it down rather than reading it back from cname.
+fn builtin_roots() -> List[Str] { ["IO", "FS", "Net", "Crypto", "Rand", "Time", "Env", "Process"] }
+
+// A builtin field as the vector declares it. FS's vtable is compiler-emitted and the rest
+// are runtime structs, so the type comes from cname.
+fn builtin_field(root: Str) -> Str {
+    let tid = make_handler_type(root)
+    "{c_vtable_type_name(tid)}* {c_ev_field_name(tid)};"
+}
+
+// The archive is compiled against a shorter evidence vector than a user unit sees, so the
+// builtin fields must stay first and in this order forever.
+test "the evidence vector keeps the builtin fields first and in order" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_ev_probe")
+        cg_decl_emit_ev("")
+        let text = print_take()
+        assert_eq(c_builtin_effect_roots(), builtin_roots())
+        let mut prev = -1
+        for root in builtin_roots() {
+            let f = builtin_field(root)
+            let at = text.byte_index_of(f, 0) ?? -1
+            if at < 0 { io.println("FAIL: no field '{f}'\n--- output ---\n{text}") }
+            assert(at > prev)
+            prev = at
+        }
+        assert_has(text, "} {c_ev_type_name()};")
+        assert_has(text, "{c_ev_type_name()} blink_ev_default(void)")
+    }
+}
+
+// A unit that only refers to the vector declares it and defines no default, so the
+// program keeps exactly one definition.
+test "a referring unit declares the evidence vector extern" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(plain_src(), "cg_decl_ev_extern_probe")
+        cg_decl_emit_ev("extern ")
+        let text = print_take()
+        assert_has(text, "extern {c_ev_type_name()} __blink_ev;")
+        assert_lacks(text, "blink_ev_default(void)")
+    }
+}
+
+fn user_effect_src() -> Str {
+    #"effect Logger {
+    effect Write {
+        fn log(msg: Str)
+    }
+}
+fn main() { assert(true) }
+"#
+}
+
+// A user effect adds a vtable and an evidence field, and this stage writes both. A vector
+// missing the field would miscompile every handler for that effect.
+test "a user-declared effect reports no unbuilt stage" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(user_effect_src(), "cg_decl_ev_user_effect_probe")
+        cg_decl_emit_ev("")
+        assert_eq_int("the probe's own effect reports no unbuilt stage",
+            cg_probe_ices_named("CodegenStageNotBuilt"), 0)
+    }
+}
+
+fn logger_field() -> Str { c_ev_field_name(make_handler_type("Logger")) }
+
+// A handler install writes one field of the vector, so an effect with no field of its own
+// has nowhere to install to.
+test "a user-declared effect gets a field of its own in the evidence vector" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(user_effect_src(), "cg_decl_ev_user_field_probe")
+        cg_decl_emit_ev("")
+        let text = print_take()
+        assert_has(text, "{logger_vtable()}* {logger_field()};")
+    }
+}
+
+// The archive is compiled against a vector that stops after the builtin fields, so a user
+// field that moved ahead of one of them would read the archive's slot as its own.
+test "a user field sits after every builtin field" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(user_effect_src(), "cg_decl_ev_user_order_probe")
+        cg_decl_emit_ev("")
+        let text = print_take()
+        let at = text.byte_index_of("{logger_vtable()}* {logger_field()};", 0) ?? -1
+        assert(at >= 0)
+        for root in builtin_roots() {
+            let b = text.byte_index_of(builtin_field(root), 0) ?? -1
+            assert(b >= 0)
+            assert(b < at)
+        }
+    }
+}
+
+// Every field of the vector starts at its default, or an effect nobody handles is read
+// through a pointer the program never set.
+test "the default vector initializes the user field too" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(user_effect_src(), "cg_decl_ev_user_default_probe")
+        cg_decl_emit_ev("")
+        let text = print_take()
+        assert_has(text, "ev.{logger_field()} = &{logger_vtable()}_default;")
+    }
+}
+
+// A program that links the archive layered over the stdlib archive calls the archive's
+// default, so the archive defines it external, from the vtables its own bodies use.
+test "the layered archive defines the default vector external and the vector extern" {
+    with handler Diag {} {
+        let _ = build_probe_prologue(user_effect_src(), "cg_decl_ev_layered_default_probe")
+        cg_decl_emit_ev_owned_by_archive()
+        let text = print_take()
+        assert_has(text, "{logger_vtable()}* {logger_field()};")
+        assert_has(text, "\n{c_ev_type_name()} blink_ev_default(void)")
+        assert_lacks(text, "static {c_ev_type_name()} blink_ev_default")
+        assert_has(text, "ev.{logger_field()} = &{logger_vtable()}_default;")
+        assert_has(text, "extern {c_ev_type_name()} __blink_ev;")
+    }
+}
+
+// A Map or Set binds a key-operations table at construction, and the table is named
+// from the key type. Every other key kind has a declaration to hang that table on: a
+// struct or an enum carries @derive(Hash), and the derive walk reaches it because the
+// driver hands it the declarations of the unit. A TUPLE has no declaration. It is a
+// structural type, so nothing in the source owns it, and the derive walk cannot reach
+// it -- while layout still answers with the table's name, because per section 3.8 a
+// tuple's Hash and Eq are derived whenever its elements have them.
+//
+// So the name is spelled and the definition is never written, and the unit fails at the
+// C compiler on an undeclared identifier. These rows pin the missing half: the table,
+// and the two adapters it points at, must be in the emitted unit.
+
+fn assert_has_tuple_key(text: Str, needle: Str) ! IO.Print {
+    if !text.contains(needle) {
+        io.println("FAIL: output has no '{needle}'")
+    }
+    assert(text.contains(needle))
+}
+
+fn assert_eq_int_tuple_key(label: Str, got: Int, want: Int) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+
+fn build_probe_tuple_key(src: Str, name: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn map_tuple_key_src() -> Str {
+    #"fn main() {
+    let mut m: Map[(Str, Int), Int] = Map()
+    let k = ("a", 1)
+    m.insert(k, 7)
+    assert(m.get(k).unwrap() == 7)
+}
+"#
+}
+
+fn set_tuple_elem_src() -> Str {
+    #"fn main() {
+    let mut s: Set[(Str, Int)] = Set()
+    let e = ("a", 1)
+    s.insert(e)
+    assert(s.contains(e))
+}
+"#
+}
+
+test "a tuple used as a Map key has its key-operations table in the unit" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe_tuple_key(map_tuple_key_src(), "cg_decl_tuple_map_key_probe")
+        let text = generate(program, standalone_cfg())
+        assert_eq_int_tuple_key("the probe itself reports nothing", cg_probe_errors(), 0)
+        assert_eq_int_tuple_key("and raises no internal error", cg_ice_count(), 0)
+        assert_has_tuple_key(text, "hash_kops_blink_Tuple2_str_int")
+        assert_has_tuple_key(text, "eq_kops_blink_Tuple2_str_int")
+        assert_has_tuple_key(text, "blink_kops kops_blink_Tuple2_str_int = \{")
+    }
+}
+
+test "a tuple used as a Set element has its key-operations table in the unit" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe_tuple_key(set_tuple_elem_src(), "cg_decl_tuple_set_elem_probe")
+        let text = generate(program, standalone_cfg())
+        assert_eq_int_tuple_key("the probe itself reports nothing", cg_probe_errors(), 0)
+        assert_eq_int_tuple_key("and raises no internal error", cg_ice_count(), 0)
+        assert_has_tuple_key(text, "blink_kops kops_blink_Tuple2_str_int = \{")
+    }
+}
+
+// Holder and Outer are written BEFORE the Leaf they embed, so an emitter that follows
+// source order or first-writer-wins puts Leaf last and the C compiler sees an incomplete
+// member. Only an order computed from the type graph puts Leaf first.
+fn probe_src_typedef_order() -> Str {
+    #"type Holder { pair: (Option[Int], Leaf) }
+type Outer { inner: Leaf }
+type Leaf { n: Int }
+fn main() {
+    let h: Holder = Holder { pair: (None, Leaf { n: 1 }) }
+    let o: Outer = Outer { inner: Leaf { n: 2 } }
+    assert(o.inner.n == 2)
+    match h.pair.0 {
+        Some(v) => assert(v == 0)
+        None => assert(true)
+    }
+}
+"#
+}
+
+// A handler field holds a pointer to its root effect's vtable, so that typedef is a
+// dependency of the embedding struct exactly as a nominal member is. The operation takes a
+// struct by value, which makes the graph run through the effect in both directions: Point
+// must be complete where the vtable names it, and the vtable must be complete where Env
+// names it.
+fn handler_field_src() -> Str {
+    #"type Point {
+    x: Int
+    y: Int
+}
+effect Metrics {
+    effect Emit {
+        fn at(p: Point)
+    }
+}
+type Env {
+    m: Handler[Metrics]
+}
+fn mk() -> Handler[Metrics] ! IO.Print {
+    handler Metrics {
+        fn at(p: Point) {
+            io.println("{p.x},{p.y}")
+        }
+    }
+}
+fn main() {
+    let e: Env = Env { m: mk() }
+    with e.m {
+        metrics.at(Point { x: 1, y: 2 })
+    }
+}
+"#
+}
+
+// Each enum reaches itself through a tuple payload, directly, nested one tuple deeper, and
+// at a generic instance. The field is boxed, but its tuple carrier holds the enum by
+// value, so that carrier can only follow the enum's own typedef.
+fn selfrec_tuple_src() -> Str {
+    #"type Box { Pair(p: (Box, Box)), Leaf(v: Int) }
+type Nest { Node(p: (Int, (Nest, Nest))), End(v: Int) }
+type Gen[T] { Two(p: (Gen[T], Gen[T])), One(v: T) }
+fn main() {
+    let b: Box = Box.Pair((Box.Leaf(1), Box.Leaf(2)))
+    let n: Nest = Nest.Node((9, (Nest.End(3), Nest.End(4))))
+    let g: Gen[Int] = Gen.Two((Gen.One(5), Gen.One(6)))
+    match b {
+        Box.Pair(p) => assert(true)
+        Box.Leaf(v) => assert(v == 0)
+    }
+    match n {
+        Nest.Node(p) => assert(p.0 == 9)
+        Nest.End(v) => assert(v == 0)
+    }
+    match g {
+        Gen.Two(p) => assert(true)
+        Gen.One(v) => assert(v == 0)
+    }
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn typedefs_of(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+// A generic type has no typedef of its own. Its instances are what mono finds, so a probe
+// that asks about an instance runs mono first, as the driver does.
+fn mono_typedefs_of(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        run_mono(program)
+        layout_reset()
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+// The whole declaration half in the order `emit_declarations` writes it: the typedefs, then
+// the evidence vector the effect declarations feed. A unit is what a C compiler reads, so a
+// typedef written once by the graph walk and once again by the vector is measured here.
+fn declaration_half_of(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        cg_decl_emit_ev("")
+        print_take()
+    }
+}
+
+fn typedef_text_typedef_order() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    typedefs_of("cg_decl_typedef_order_probe_src", probe_src_typedef_order())
+}
+
+
+
+
+// A member's type must be complete where the embedding typedef names it, so the emission
+// order is the dependency order of the type graph, not the order the declarations were
+// written in.
+test "a struct over a tuple over an Option emits its members first" {
+    let text = typedef_text_typedef_order()
+    assert_before(text, "} blink_Option_int;", "} blink_Tuple2_Option_int_4Leaf;")
+    assert_before(text, "} blink_4Leaf;", "} blink_Tuple2_Option_int_4Leaf;")
+    assert_before(text, "} blink_Tuple2_Option_int_4Leaf;", "} blink_4Holder;")
+}
+
+// A struct embedding another struct by value follows the same rule, even when the embedded
+// declaration is written later in the file.
+test "an embedded struct declared later still emits first" {
+    let text = typedef_text_typedef_order()
+    assert_before(text, "} blink_4Leaf;", "} blink_4Outer;")
+}
+
+// Each typedef is written once, under its guard, however many members reach it.
+test "a shared member type is emitted once under one guard" {
+    let text = typedef_text_typedef_order()
+    assert_eq_int("one Leaf typedef", count_of(text, "} blink_4Leaf;"), 1)
+    assert_eq_int("one Leaf guard", count_of(text, "#ifndef BLINK_TD_blink_4Leaf\n"), 1)
+    assert_eq_int("one Holder typedef", count_of(text, "} blink_4Holder;"), 1)
+}
+
+
+// A struct field of handler type names the root effect's vtable by pointer, and C must have
+// read that typedef where the field names it. The vtable is written by the effect
+// declarations, so the graph walk has to reach it from the member the same way it reaches a
+// nominal struct.
+test "a struct with a handler field emits the effect vtable typedef first" {
+    let text = typedefs_of("cg_decl_handler_field_probe_src", handler_field_src())
+    assert_before(text, "} blink_9ue_Metrics_vtable;", "} blink_4Env;")
+}
+
+// The dependency runs the other way through the operation's signature: a parameter taken by
+// value is named inside the vtable typedef, so its own typedef comes first.
+test "an operation parameter taken by value is complete where the vtable names it" {
+    let text = typedefs_of("cg_decl_handler_param_probe_src", handler_field_src())
+    assert_before(text, "} blink_4Point;", "} blink_9ue_Metrics_vtable;")
+}
+
+// One vtable typedef per unit, whichever half of the declaration pass reaches the effect
+// first. The evidence vector names the same type, and a second typedef of it would be a
+// redefinition in the unit that carries both.
+test "the declaration half writes one vtable typedef however it is reached" {
+    let text = declaration_half_of("cg_decl_handler_unit_probe_src", handler_field_src())
+    assert_eq_int("one vtable typedef", count_of(text, "} blink_9ue_Metrics_vtable;"), 1)
+    assert_eq_int("one vtable guard", count_of(text, "#ifndef BLINK_TD_blink_9ue_Metrics_vtable\n"), 1)
+    assert_before(text, "} blink_9ue_Metrics_vtable;", "} blink_4Env;")
+}
+
+// A payload field that reaches its own enum is stored boxed, so the enum typedef needs no
+// complete carrier. The carrier holds the enum by value, so it is the one that waits.
+test "a tuple payload that reaches its own enum follows the enum typedef" {
+    let text = typedefs_of("cg_decl_selfrec_tuple_probe_src", selfrec_tuple_src())
+    assert_before(text, "} blink_4Box;", "} blink_Tuple2_4Box_4Box;")
+}
+
+// The inner tuple embeds the enum by value and the outer tuple embeds the inner one, so
+// both carriers wait for the enum.
+test "a nested tuple payload that reaches its own enum follows the enum typedef" {
+    let text = typedefs_of("cg_decl_selfrec_nested_probe_src", selfrec_tuple_src())
+    assert_before(text, "} blink_4Nest;", "} blink_Tuple2_4Nest_4Nest;")
+    assert_before(text, "} blink_Tuple2_4Nest_4Nest;", "} blink_Tuple2_int_Tuple2_4Nest_4Nest;")
+}
+
+// A generic instance follows the same rule at its own tid.
+test "a tuple payload that reaches its own generic instance follows that instance" {
+    let text = mono_typedefs_of("cg_decl_selfrec_generic_probe_src", selfrec_tuple_src())
+    assert_before(text, "} blink_4Gen_0Int;", "} blink_Tuple2_4Gen_0Int_4Gen_0Int;")
+    assert_eq_int("one carrier typedef", count_of(text, "} blink_Tuple2_4Gen_0Int_4Gen_0Int;"), 1)
+}
+
+// A carrier or tuple that no declaration owns still needs a C typedef, and the only thing
+// that decides it needs one is that some position in the program spells it. Today the
+// typedef walk enumerates declarations, so a carrier reached only through a local
+// annotation, a match scrutinee or a binder is never reached at all.
+//
+// The use sites do ask for it: cg_stmt calls ensure_typedef_for, which builds the block
+// into layout's buffer. Nothing drains that buffer -- print_typedef_blocks has one caller,
+// inside the declaration walk -- so the block is built and thrown away, and the emitted C
+// names a type it never defined. That is the whole "unknown type name" bucket.
+//
+// The rows below name the carriers by their C spelling, because that spelling is what the
+// C compiler looks up and fails to find.
+
+fn assert_has_spelled_carrier(text: Str, needle: Str) ! IO.Print {
+    let i = text.byte_index_of(needle, 0) ?? -1
+    if i < 0 { io.println("FAIL: typedef output has no '{needle}'") }
+    assert(i >= 0)
+}
+
+// Every carrier and tuple here is spelled ONLY inside a function body: a local's type
+// annotation, or the scrutinee of a match. None of them is a field of any declaration and
+// none appears in a signature, so the declaration walk cannot reach one.
+fn probe_src_spelled_carrier() -> Str {
+    #"type Point { x: Int, y: Int }
+
+fn main() {
+    let nested: Result[Result[Int, Str], Str] = Ok(Ok(5))
+    match nested {
+        Ok(inner) => assert(inner.is_ok())
+        Err(e) => assert(e == "")
+    }
+    let pair: (Point, Int) = (Point { x: 1, y: 2 }, 3)
+    match pair {
+        (p, n) => assert(p.x + n == 4)
+    }
+    let maybe: Option[Point] = Some(Point { x: 9, y: 9 })
+    match maybe {
+        Some(p) => assert(p.y == 9)
+        None => assert(false)
+    }
+}
+"#
+}
+
+// A generic function's body spells Option[T] and (T, Int), and main instantiates it at Int.
+// Neither template carrier has a C shape, and the instance carriers do.
+fn generic_src() -> Str {
+    #"fn hold[T](v: T) -> Int {
+    let box: Option[T] = Some(v)
+    let pair: (T, Int) = (v, 1)
+    match box {
+        Some(_) => assert(true)
+        None => assert(false)
+    }
+    match pair {
+        (_, n) => assert(n == 1)
+    }
+    1
+}
+
+fn main() {
+    let r = hold(7)
+    assert(r == 1)
+}
+"#
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn typedef_text_of(stem: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_{stem}_probe_src.bl"
+        let program = cg_probe_compile(path, src)
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+// The probe is deleted BEFORE any assertion so a red row never leaves the file behind.
+fn typedef_text_spelled_carrier() -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_spelled_carrier_probe_src.bl"
+        let program = cg_probe_compile(path, probe_src_spelled_carrier())
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        print_take()
+    }
+}
+
+// A carrier whose payload is another carrier. The inner one is a runtime type and is
+// already emitted; the outer one exists only because this local spells it.
+test "a carrier over a carrier spelled by a local annotation is emitted" {
+    assert_has_spelled_carrier(typedef_text_spelled_carrier(), "} blink_Result_Result_int_str_str;")
+}
+
+// A tuple is structural, so nothing declares it. Its element being a user struct is what
+// makes the missing typedef fatal rather than merely absent.
+test "a tuple over a user struct spelled by a local annotation is emitted" {
+    assert_has_spelled_carrier(typedef_text_spelled_carrier(), "} blink_Tuple2_4Point_int;")
+}
+
+test "a carrier over a user struct spelled by a local annotation is emitted" {
+    assert_has_spelled_carrier(typedef_text_spelled_carrier(), "} blink_Option_4Point;")
+}
+
+// The member a structural carrier names must be complete where the carrier names it, the
+// same rule the declaration walk already follows.
+test "the struct a spelled carrier names is emitted before the carrier" {
+    let text = typedef_text_spelled_carrier()
+    let leaf = text.byte_index_of("} blink_4Point;", 0) ?? -1
+    let outer = text.byte_index_of("} blink_Option_4Point;", 0) ?? -1
+    if leaf < 0 || outer < 0 || leaf >= outer {
+        io.println("FAIL: Point at {leaf} must come before Option_4Point at {outer}")
+    }
+    assert(leaf >= 0 && outer >= 0 && leaf < outer)
+}
+
+// cg_stmt asks for a carrier typedef in eight places and nothing drains what those calls
+// build. That is only safe if they build nothing, so the sweep above must have left
+// layout's guard holding every carrier the program spells. Asking a second time for all of
+// them must produce no blocks at all; a block produced here is a block that reaches no
+// output, which is the bug this slice removes rather than a copy of it.
+fn blocks_built_by_a_second_ask() -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        let path = "build/cg_decl_spelled_carrier_idem_src.bl"
+        let program = cg_probe_compile(path, probe_src_spelled_carrier())
+        layout_reset()
+        let _ = fs.delete(path)
+        print_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        cg_decl_reset()
+        cg_decl_emit_typedefs()
+        let _ = print_take()
+        let mut n = 0
+        let mut built = 0
+        while n < node_count() {
+            let tid = tc_lookup_node_tid(n)
+            if tid >= 0 {
+                let k = tc_tid_kind(tc_resolve(tid))
+                if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple {
+                    let _ = ensure_typedef_for(tid)
+                    built = built + layout_take_typedefs().len()
+                }
+            }
+            n = n + 1
+        }
+        built
+    }
+}
+
+test "asking a second time for every carrier the program spells builds nothing" {
+    let built = blocks_built_by_a_second_ask()
+    if built != 0 { io.println("FAIL: a second ask built {built} blocks that nothing drains") }
+    assert(built == 0)
+}
+
+// Carriers the probe stamped whose child is a bare type parameter. A row that asserts
+// nothing was emitted for a template proves nothing unless a template carrier was stamped.
+fn template_carriers_stamped() -> Int {
+    let mut n = 0
+    let mut found = 0
+    while n < node_count() {
+        let tid = tc_lookup_node_tid(n)
+        if tid >= 0 {
+            let r = tc_resolve(tid)
+            let k = tc_tid_kind(r)
+            if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple {
+                let mut i = 0
+                while i < tc_tid_child_count(r) {
+                    if tc_tid_kind(tc_resolve(tc_tid_child(r, i))) == TyKind.Typevar { found = found + 1 }
+                    i = i + 1
+                }
+            }
+        }
+        n = n + 1
+    }
+    found
+}
+
+fn ice_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" { n = n + 1 }
+    }
+    n
+}
+
+// A template carrier has no C shape, and the walk must answer that by emitting nothing
+// rather than by guessing a name or by raising. layout already decides this on the child's
+// kind, so the sweep needs no skip of its own and this row is what keeps that true.
+test "a carrier spelled only inside a generic body emits no typedef and does not raise" {
+    let text = typedef_text_of("generic", generic_src())
+    let templates = template_carriers_stamped()
+    if templates == 0 { io.println("FAIL: the probe stamped no carrier over a type parameter") }
+    assert(templates > 0)
+    let ices = ice_count()
+    if ices != 0 { io.println("FAIL: the sweep raised {ices} times over a template carrier") }
+    assert(ices == 0)
+    if text.contains("Option_T;") { io.println("FAIL: a typedef names the type parameter:\n{text}") }
+    assert(!text.contains("Option_T;"))
+    assert(!text.contains("Tuple2_T"))
+    // The walk ran rather than stopping at the template: a carrier with a shape still came out.
+    assert_has_spelled_carrier(text, "} blink_Option_int;")
+}
