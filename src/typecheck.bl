@@ -245,7 +245,28 @@ type TcStructField {
     name: Str
     type_id: Int
 }
-let mut sfield_pool: List[TcStructField] = []
+// Every declared struct field, and the slots of `fields` for each base struct tid in pool
+// order. A field lookup scanned the whole pool, which grows with the program, so it reads
+// `by_base` now. tc_add_struct_field is the only writer, and init_types replaces the whole
+// pool, so the index cannot miss a field that the pool holds.
+type StructFieldPool {
+    fields: List[TcStructField]
+    by_base: Map[Int, List[Int]]
+}
+let mut sfield_pool: StructFieldPool = StructFieldPool { fields: [], by_base: Map() }
+
+fn tc_add_struct_field(sf: TcStructField) ! State {
+    let slot = sfield_pool.fields.len()
+    // The map holds the list itself, so a push through `get` updates the index in place.
+    match sfield_pool.by_base.get(sf.struct_id) {
+        Some(slots) => {
+            let mut held = slots
+            held.push(slot)
+        }
+        None => { sfield_pool.by_base.insert(sf.struct_id, [slot]) }
+    }
+    sfield_pool.fields.push(sf)
+}
 
 type EnumVariantEntry {
     enum_id: Int
@@ -6191,9 +6212,9 @@ fn fs_error_tid() -> Int {
     // -1 that lookup_named_type returns on a miss, so no -1 escapes as a field-type answer.
     let fsop_tid = lookup_named_type("FsOp")
     let errno_tid = lookup_named_type("Errno")
-    sfield_pool.push(TcStructField { struct_id: tid, name: "op", type_id: if fsop_tid != -1 { fsop_tid } else { TYPE_UNKNOWN } })
-    sfield_pool.push(TcStructField { struct_id: tid, name: "path", type_id: TYPE_STR })
-    sfield_pool.push(TcStructField { struct_id: tid, name: "code", type_id: if errno_tid != -1 { errno_tid } else { TYPE_UNKNOWN } })
+    tc_add_struct_field(TcStructField { struct_id: tid, name: "op", type_id: if fsop_tid != -1 { fsop_tid } else { TYPE_UNKNOWN } })
+    tc_add_struct_field(TcStructField { struct_id: tid, name: "path", type_id: TYPE_STR })
+    tc_add_struct_field(TcStructField { struct_id: tid, name: "code", type_id: if errno_tid != -1 { errno_tid } else { TYPE_UNKNOWN } })
     fs_error_runtime_tid_cache = tid
     tid
 }
@@ -6241,13 +6262,9 @@ pub fn get_struct_field_tid(struct_tid: Int, fname: Str) -> Int ! State {
     // or field lookups on any instance-typed value return -1. tc_struct_base_tid
     // is a no-op for a bare tid.
     let base = tc_struct_base_tid(struct_tid)
-    let mut i = 0
-    while i < sfield_pool.len() {
-        let sf = sfield_pool.get(i).unwrap()
-        if sf.struct_id == base && sf.name == fname {
-            return sf.type_id
-        }
-        i = i + 1
+    for slot in sfield_pool.by_base.get(base) ?? [] {
+        let sf = sfield_pool.fields.get(slot).unwrap()
+        if sf.name == fname { return sf.type_id }
     }
     -1
 }
@@ -6270,18 +6287,11 @@ pub fn get_struct_field_tid(struct_tid: Int, fname: Str) -> Int ! State {
 // entries is an under-resolved handle (an inferred element), not a known-empty shape —
 // return 0 (cannot prove).
 fn tc_sfield_shape_provably_absent(obj_t: Int, fname: Str) -> Int {
-    let base = tc_struct_base_tid(obj_t)
-    let mut found_any = 0
-    let mut i = 0
-    while i < sfield_pool.len() {
-        let sf = sfield_pool.get(i).unwrap()
-        if sf.struct_id == base {
-            found_any = 1
-            if sf.name == fname { return 0 }
-        }
-        i = i + 1
+    let slots = sfield_pool.by_base.get(tc_struct_base_tid(obj_t)) ?? []
+    if slots.len() == 0 { return 0 }
+    for slot in slots {
+        if sfield_pool.fields.get(slot).unwrap().name == fname { return 0 }
     }
-    if found_any == 0 { return 0 }
     1
 }
 
@@ -6457,25 +6467,27 @@ pub fn tc_field_tid_at_instance(recv_tid: Int, fname: Str) -> Int ! State {
 // second shape authority, so codegen asks here. A slot is an index into the pool, handed back so a caller reads
 // each entry once instead of rescanning the pool per field.
 
+// A copy: the index holds the list itself, and a caller that kept it would see later fields
+// and could write the index.
 pub fn tc_struct_field_slots(struct_tid: Int) -> List[Int] ! State {
-    let base = tc_struct_base_tid(struct_tid)
     let mut out: List[Int] = []
-    let mut i = 0
-    while i < sfield_pool.len() {
-        if sfield_pool.get(i).unwrap().struct_id == base { out.push(i) }
-        i = i + 1
-    }
+    for slot in sfield_pool.by_base.get(tc_struct_base_tid(struct_tid)) ?? [] { out.push(slot) }
     out
 }
 
+pub fn tc_sfield_struct(slot: Int) -> Int ! State {
+    if slot < 0 || slot >= sfield_pool.fields.len() { return -1 }
+    sfield_pool.fields.get(slot).unwrap().struct_id
+}
+
 pub fn tc_sfield_name(slot: Int) -> Str ! State {
-    if slot < 0 || slot >= sfield_pool.len() { return "" }
-    sfield_pool.get(slot).unwrap().name
+    if slot < 0 || slot >= sfield_pool.fields.len() { return "" }
+    sfield_pool.fields.get(slot).unwrap().name
 }
 
 pub fn tc_sfield_tid(slot: Int) -> Int ! State {
-    if slot < 0 || slot >= sfield_pool.len() { return -1 }
-    sfield_pool.get(slot).unwrap().type_id
+    if slot < 0 || slot >= sfield_pool.fields.len() { return -1 }
+    sfield_pool.fields.get(slot).unwrap().type_id
 }
 
 pub fn tc_enum_variant_slots(enum_tid: Int) -> List[Int] ! State {
@@ -17844,7 +17856,7 @@ fn resolve_struct_fields(td: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.
             // `Buf` has no type to resolve to yet; E0822 is the whole answer for the field.
             let is_buf_field = is_ffi_struct != 0 && tc_compiler_known_type_meant(ftype_ann_name, ftype_ann) == "Buf"
             let ftype_id = if is_buf_field { TYPE_UNKNOWN } else { resolve_type_ann(ftype_ann) }
-            sfield_pool.push(TcStructField { struct_id: tid, name: fname, type_id: ftype_id })
+            tc_add_struct_field(TcStructField { struct_id: tid, name: fname, type_id: ftype_id })
             if is_buf_field {
                 diag_error_at("BufOutsideFfiSurface", BUF_OUTSIDE_FFI_SURFACE, "@ffi.struct field `{fname}` names `Buf` — a `Buf` is a `blink_buf_t*`, not the C pointer the field declares", f, "use `Ptr[T]` for a C pointer field")
             } else if is_ffi_struct != 0 {
@@ -22530,7 +22542,7 @@ fn init_types() ! TypeCheck.Register {
     tc_in_ensures_predicate = 0
     tc_trait_sig_poisoned.clear()
     tc_aliases = AliasFacts { underlying: Map(), poisoned: Set(), bad_refs: 0 }
-    sfield_pool.clear()
+    sfield_pool = StructFieldPool { fields: [], by_base: Map() }
     evar_pool.clear()
     evar_decl_nodes.clear()
     evar_slots_by_name.clear()

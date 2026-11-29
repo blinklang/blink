@@ -5,7 +5,9 @@ import compiler.{compile_to_program}
 import typecheck.{
     check_types, TypeCheck, tc_lookup_node_tid, tc_tid_child, tc_tid_child_count, tc_type_str,
     tc_call_decl_node, tc_impl_recv_tid, tc_tid_kind, lookup_named_type, TyKind,
+    get_struct_field_tid, tc_struct_field_slots, tc_sfield_struct, tc_sfield_name, tc_sfield_tid,
 }
+import cname_test_helpers.{assert_eq_str, compile_probe}
 import diagnostics.{diag_entries, diag_reset, Diag, diag_count, diag_ice_count}
 import embedded_stdlib_registry.{init_embedded_stdlib}
 import lexer.{Lex}
@@ -3192,4 +3194,135 @@ test "a trait signature may name its own parameters, Self, an associated type, a
     s = s.concat("fn main() \{ }\n")
     typecheck_source("build/zz_trait_unknown_e.bl", s)
     assert_no_errors("the legal set of names in a trait signature")
+}
+
+// Field lookups read an index of typecheck's field pool by struct, not the pool itself. Each writer
+// of the pool must also write the index, or a field goes missing from lookups while the pool still
+// holds it. These tests scan the whole pool and check that the index gives back every slot of each
+// struct, in pool order, and that a field lookup finds the first slot with that name. The probe
+// fills the pool from both places that add a field: declared structs (plain and generic), and the
+// FsError carrier the fs.* surface makes when no file imports std.fs. Each compile resets the pool,
+// so a reset that missed the index leaves slots of the last program.
+
+fn sfield_probe_src() -> Str {
+    #"type Point {
+    x: Int
+    y: Int
+}
+
+type Pair[A, B] {
+    first: A
+    second: B
+}
+
+type Line {
+    from: Point
+    to: Point
+    label: Str
+}
+
+fn main() {
+    let p = Pair { first: 1, second: "s" }
+    let l = Line { from: Point { x: 0, y: 0 }, to: Point { x: 1, y: 2 }, label: "l" }
+    assert(p.first + l.to.y == 3 && p.second.len() == 1 && l.label.len() == 1)
+}
+"#
+}
+
+// Slot numbers are dense from 0, and every field has a name.
+fn sfield_pool_len() -> Int {
+    let mut n = 0
+    while tc_sfield_name(n) != "" { n = n + 1 }
+    n
+}
+
+fn sfield_other_src() -> Str {
+    #"type Wide {
+    a: Int
+    b: Int
+    c: Int
+    d: Str
+}
+
+type Tall {
+    w: Wide
+    n: Int
+}
+
+fn main() {
+    let t = Tall { w: Wide { a: 1, b: 2, c: 3, d: "d" }, n: 4 }
+    assert(t.w.a + t.n == 5 && t.w.d.len() == 1)
+}
+"#
+}
+
+// The slots of `base`, read by a scan of the whole pool.
+fn scanned_slots(base: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < sfield_pool_len() {
+        if tc_sfield_struct(i) == base { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+fn slots_str(slots: List[Int]) -> Str {
+    let mut parts: List[Str] = []
+    for s in slots { parts.push("{s}") }
+    parts.join(",")
+}
+
+fn assert_index_matches_scan() ! IO.Print {
+    assert(sfield_pool_len() > 0)
+    let mut i = 0
+    while i < sfield_pool_len() {
+        let base = tc_sfield_struct(i)
+        assert_eq_str("slots of struct tid {base}", slots_str(tc_struct_field_slots(base)), slots_str(scanned_slots(base)))
+        i = i + 1
+    }
+}
+
+fn sfield_pool_names() -> Str {
+    let mut names: List[Str] = []
+    let mut i = 0
+    while i < sfield_pool_len() {
+        names.push(tc_sfield_name(i))
+        i = i + 1
+    }
+    names.join(",")
+}
+
+test "the index gives back every pool slot of each struct, in pool order" {
+    compile_probe("typecheck_sfield_index", sfield_probe_src())
+    assert_index_matches_scan()
+    // Both places that add a field ran: declared structs and the FsError carrier.
+    let all = sfield_pool_names()
+    assert(all.contains("first,second"))
+    assert(all.contains("from,to,label"))
+    assert(all.contains("op,path,code"))
+}
+
+test "a compile after another program's compile starts the index empty" {
+    compile_probe("typecheck_sfield_index", sfield_probe_src())
+    let fresh = sfield_pool_names()
+    compile_probe("typecheck_sfield_index_other", sfield_other_src())
+    compile_probe("typecheck_sfield_index", sfield_probe_src())
+    assert_eq_str("pool after a second program", sfield_pool_names(), fresh)
+    assert_index_matches_scan()
+}
+
+test "a field lookup finds the type of the first pool slot with that name" {
+    compile_probe("typecheck_sfield_index", sfield_probe_src())
+    let mut i = 0
+    while i < sfield_pool_len() {
+        let base = tc_sfield_struct(i)
+        let name = tc_sfield_name(i)
+        let mut want = -1
+        for s in scanned_slots(base) {
+            if want == -1 && tc_sfield_name(s) == name { want = tc_sfield_tid(s) }
+        }
+        assert_eq_str("type of field {name} on struct tid {base}", tc_type_str(get_struct_field_tid(base, name)), tc_type_str(want))
+        i = i + 1
+    }
 }
