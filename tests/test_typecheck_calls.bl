@@ -1,0 +1,4007 @@
+// How the checker judges calls: their arguments, labels and arity. The sections share one file so
+// that the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, TypeCheck, tc_call_decl_node, tc_stamp_program, tc_lookup_node_tid,
+    tc_tid_is_concrete, tc_unclaimed_call_tid, tc_unresolved_call_count,
+    tc_report_unclaimed_left, tc_type_str, TYPE_INT,
+}
+import diagnostics.{
+    diag_entries, diag_reset, Diag, diag_file_for_node, diag_explain, TYPE_ARG_ARITY,
+    TYPE_ARGS_WITHOUT_CALL, lint_set_override, diag_count, diag_ice_count, MISSING_KEYWORD_ARG,
+}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, node_kind, node_left, node_obj, node_method, node_name, node_line,
+    node_body, node_value_child_ids, node_value, node_params, node_args, sublist_get,
+    sublist_length,
+}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import std.process.{ProcessResult, ChildEnd}
+import ast.{NodeKind}
+import typecheck_probe_helpers.{
+    typecheck_source, sh, probe_diag_names, assert_names, error_messages, typecheck_program,
+    problems_reported, messages_reported,
+}
+import std.io
+import std.fs
+import compile_test_helpers
+
+// A label on an io print call is InvalidKeywordArg (E0511) at check (§2.13).
+//
+// The io print family (println, print, print_raw, eprintln, eprint, eprint_raw, log) declares
+// no keyword parameter (§4.4), and a label resolves only in a callee's keyword parameters. A
+// label that names the operation's positional parameter is the spec's `transfer(amount: 300)`
+// case; any other label names nothing. Each call is one mistake, so it gets one error and no
+// arity error on top. Without the check, the call checked clean and the build stopped on a
+// NamedArg node that the lowering cannot take.
+
+fn probe_main_body(stem: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, "fn main() \{\n    {body}\n}\n").unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message} | {d.help}") }
+        }
+        out
+    }
+}
+
+fn expect_one_labelled_error(label: Str, got: List[Str], want: Str) ! IO.Print {
+    let ok = got.len() == 1 && got.get(0).unwrap() == want
+    if !ok { io.println("FAIL: {label}: drew {got.join(" ; ")}, want [{want}]") }
+    assert(ok)
+}
+
+test "a label naming the positional parameter of an io print call is refused" {
+    expect_one_labelled_error("print_raw(s:)", probe_main_body("tc_lio_raw", #"io.print_raw(s: "k")"#),
+        "InvalidKeywordArg: `s` is a positional parameter of `io.print_raw` | pass it without a label")
+    expect_one_labelled_error("eprint_raw(s:)", probe_main_body("tc_lio_eraw", #"io.eprint_raw(s: "k")"#),
+        "InvalidKeywordArg: `s` is a positional parameter of `io.eprint_raw` | pass it without a label")
+    expect_one_labelled_error("println(msg:)", probe_main_body("tc_lio_ln", #"io.println(msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.println` | pass it without a label")
+    expect_one_labelled_error("print(msg:)", probe_main_body("tc_lio_p", #"io.print(msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.print` | pass it without a label")
+    expect_one_labelled_error("eprintln(msg:)", probe_main_body("tc_lio_eln", #"io.eprintln(msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.eprintln` | pass it without a label")
+    expect_one_labelled_error("eprint(msg:)", probe_main_body("tc_lio_ep", #"io.eprint(msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.eprint` | pass it without a label")
+    expect_one_labelled_error("log(msg:)", probe_main_body("tc_lio_log", #"io.log(msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.log` | pass it without a label")
+}
+
+test "a label naming no parameter of an io print call is refused" {
+    expect_one_labelled_error("println(zz:)", probe_main_body("tc_lio_zz", #"io.println(zz: "k")"#),
+        "InvalidKeywordArg: `zz` names no keyword parameter of `io.println` | `io.println` declares no keyword parameters")
+}
+
+test "a labelled io print call with a second argument is one error" {
+    expect_one_labelled_error("println(\"a\", msg:)", probe_main_body("tc_lio_two", #"io.println("a", msg: "k")"#),
+        "InvalidKeywordArg: `msg` is a positional parameter of `io.println` | pass it without a label")
+}
+
+test "a mistake inside a labelled argument is still reported" {
+    let got = probe_main_body("tc_lio_inner", #"io.println(msg: nope)"#)
+    let names = got.map(fn(e: Str) -> Str { e.split(":").get(0).unwrap() })
+    if names != ["UndefinedVariable", "InvalidKeywordArg"] { io.println("FAIL: inner: drew {got.join(" ; ")}") }
+    assert(names == ["UndefinedVariable", "InvalidKeywordArg"])
+}
+
+test "an io print call without a label stays clean" {
+    let got = probe_main_body("tc_lio_clean", #"io.println("k")"#)
+    if got.len() != 0 { io.println("FAIL: clean: drew {got.join(" ; ")}") }
+    assert(got.len() == 0)
+}
+
+// A call `T.m(recv, args)`, where `m` is a method that takes `self` and that some owner gives
+// `T`, is MethodThroughTypeName (E0567) on every type: a built-in type, a user type and a type
+// parameter (sections/03_types.md §3.4 *A method called through its type name*). The head is
+// "`m` is a method of `T`, not a function of the type" and the span is the method name. The fix
+// writes `recv.m(rest)`, and it is machine-applicable only when a first argument exists, its
+// type is `T`, and one owner gives the method. With one owner the help names a trait only when a
+// program can write it and it is not sealed; with two or more owners the help lists the
+// qualified call of every owner and there is no fix. Each failed lowercase `T.name` gets E0567
+// or E0505, never both: an exact method name is E0567 and no nearest-name search runs for it.
+// The trait-qualified call stays legal, with the bound written inline, in a where clause or
+// through a supertrait.
+
+// Each error as "name line:col-end: message | help | label | fix | notes", in report order.
+// The fix reads "action `text` at line:col-end_line:end_col", or "-" when there is none.
+fn errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_method_through_type_name_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "`{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | {d.help} | {d.label} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The one error a source gets, or every error when it gets another count, so a failed assert
+// shows them.
+fn only_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+fn no_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    errors_of(src).join(" || ")
+}
+
+let SHOUT = "type Level \{ n: Int }\ntrait Shout \{\n    fn shout(self) -> Str\n}\nimpl Shout for Level \{\n    fn shout(self) -> Str \{ \"L\" }\n}\nfn Level_parse(s: Str) -> Level \{ Level \{ n: s.len() } }\nfn Level_shouts() -> Level \{ Level \{ n: 0 } }\n"
+
+let MEASURE = "trait Measure \{\n    fn len(self) -> Int\n}\n@allow(SealedMethodNameCollision)\nimpl Measure for Str \{\n    fn len(self) -> Int \{ 0 }\n}\n"
+
+test "a built-in method called through its type is e0567 with the receiver moved before the dot" {
+    let src = "fn main() \{\n    let _n = Int.abs(-3)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `abs` is a method of `Int`, not a function of the type | call the method on the value: `(-3).abs()` | `abs` takes its receiver before the dot | `(-3).abs()` at 2:14-2:25 | ")
+}
+
+test "a receiver that is not a primary expression gets parentheses and the other arguments stay" {
+    let src = "fn main() \{\n    let a = 1\n    let b = 2\n    let c = 3\n    let _n = Int.max(a + b, c)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 5:18-21: `max` is a method of `Int`, not a function of the type | call the method on the value: `(a + b).max(c)` | `max` takes its receiver before the dot | `(a + b).max(c)` at 5:14-5:31 | ")
+}
+
+test "a method one sealed trait gives a built-in type has the fix and names no trait" {
+    let src = "fn main() \{\n    let _n = Str.len(\"abc\")\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `len` is a method of `Str`, not a function of the type | call the method on the value: `\"abc\".len()` | `len` takes its receiver before the dot | `\"abc\".len()` at 2:14-2:28 | ")
+}
+
+test "a method of a generic built-in type takes any instance as its receiver" {
+    let src = "fn main() \{\n    let xs = [1, 2]\n    let _n = List.len(xs)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:19-22: `len` is a method of `List`, not a function of the type | call the method on the value: `xs.len()` | `len` takes its receiver before the dot | `xs.len()` at 3:14-3:26 | ")
+}
+
+test "a method that a sealed trait and a user trait both give lists both owners and has no fix" {
+    let src = "{MEASURE}fn main() \{\n    let _n = Str.len(\"abc\")\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 9:18-21: `len` is a method of `Str`, not a function of the type | use qualified syntax to choose an owner:\n  Sized.len(\"abc\")\n  Measure.len(\"abc\") | `len` takes its receiver before the dot | - | `len` is a built-in `Sized` method of `Str` and is also defined by `Measure`")
+}
+
+test "a method that two user traits give lists both owners in place of e0522" {
+    let src = "trait Shape \{ fn size(self) -> Int }\ntrait Box2 \{ fn size(self) -> Int }\ntype K \{ x: Int }\nimpl Shape for K \{ fn size(self) -> Int \{ 1 } }\nimpl Box2 for K \{ fn size(self) -> Int \{ 2 } }\nfn main() \{\n    let k = K \{ x: 1 }\n    let _q = K.size(k)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 8:16-20: `size` is a method of `K`, not a function of the type | use qualified syntax to choose an owner:\n  Shape.size(k)\n  Box2.size(k) | `size` takes its receiver before the dot | - | ")
+}
+
+test "a derived method called through its type has the fix and the trait line" {
+    let src = "@derive(Clone)\ntype P \{ v: Int }\nfn main() \{\n    let a = P \{ v: 1 }\n    let _b = P.clone(a)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 5:16-21: `clone` is a method of `P`, not a function of the type | call the method on the value: `a.clone()`\nor name the trait: `Clone.clone(a)` | `clone` takes its receiver before the dot | `a.clone()` at 5:14-5:24 | ")
+}
+
+test "an exact method name is e0567 and its help does not name a near type-scoped function" {
+    let src = "{SHOUT}fn main() \{\n    let u = Level.parse(\"hi\")\n    let _a = Level.shout(u)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 12:20-25: `shout` is a method of `Level`, not a function of the type | call the method on the value: `u.shout()`\nor name the trait: `Shout.shout(u)` | `shout` takes its receiver before the dot | `u.shout()` at 12:14-12:28 | ")
+}
+
+test "a name that is no method of the type stays e0505 with its nearest-name search" {
+    let src = "{SHOUT}fn main() \{\n    let _b = Level.parsr(\"hi\")\n}\n"
+    assert_eq(only_error(src), "UnresolvedMethod 11:20-25: no member `parsr` on type `Level` | did you mean the function `Level.parse`? | `Level` has no member `parsr` | `parse` at 11:20-11:25 | ")
+}
+
+test "a first argument of another type gets a note and no fix" {
+    let src = "fn main() \{\n    let xs = [1, 2, 3]\n    let _n = Str.len(xs)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:18-21: `len` is a method of `Str`, not a function of the type | call the method on a `Str` value, as `s.len()` | `len` takes its receiver before the dot | - | the first argument `xs` has type `List[Int]`, not `Str`")
+}
+
+test "a call with no argument has no receiver to move and gets the form with no fix" {
+    let src = "fn main() \{\n    let _n = Int.abs()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `abs` is a method of `Int`, not a function of the type | call the method on an `Int` value, as `x.abs()` | `abs` takes its receiver before the dot | - | ")
+}
+
+test "the help names the type with the article it is spoken with" {
+    let src = "trait Sz \{ fn sz(self) -> Int }\nimpl Sz for U8 \{ fn sz(self) -> Int \{ 1 } }\nimpl Sz for F64 \{ fn sz(self) -> Int \{ 2 } }\nfn main() \{\n    let _a = U8.sz()\n    let _b = F64.sz()\n}\n"
+    let got = no_errors(src)
+    assert(got.contains("call the method on a `U8` value, as `x.sz()`"), got)
+    assert(got.contains("call the method on an `F64` value, as `x.sz()`"), got)
+}
+
+test "a string literal of another type is written in the note as the source has it" {
+    let src = "fn main() \{\n    let _n = Int.abs(\"s\")\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `abs` is a method of `Int`, not a function of the type | call the method on an `Int` value, as `x.abs()` | `abs` takes its receiver before the dot | - | the first argument `\"s\"` has type `Str`, not `Int`")
+}
+
+test "a receiver written with escaped quotes inside an interpolation keeps them in the fix" {
+    let src = "fn main() \{\n    io.println(\"\{Str.len(\\\"ab\\\")}\")\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:22-25: `len` is a method of `Str`, not a function of the type | call the method on the value: `\\\"ab\\\".len()` | `len` takes its receiver before the dot | `\\\"ab\\\".len()` at 2:18-2:33 | ")
+}
+
+test "a method of a type parameter bound inline is e0567 with the fix" {
+    let src = "fn dup[T: Clone](x: T) -> T \{\n    T.clone(x)\n}\nfn main() \{\n    let _a = dup(1)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:7-12: `clone` is a method of `T`, not a function of the type | call the method on the value: `x.clone()`\nor name the trait: `Clone.clone(x)` | `clone` takes its receiver before the dot | `x.clone()` at 2:5-2:15 | ")
+}
+
+test "a method of a type parameter bound in a where clause is e0567 with the fix" {
+    let src = "trait Dupe \{\n    fn dupe(self) -> Self\n}\ntype Bx[T] \{ v: T }\nimpl[T] Dupe for Bx[T] where T: Clone \{\n    fn dupe(self) -> Bx[T] \{\n        let w = self.v\n        Bx \{ v: T.clone(w) }\n    }\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 8:19-24: `clone` is a method of `T`, not a function of the type | call the method on the value: `w.clone()`\nor name the trait: `Clone.clone(w)` | `clone` takes its receiver before the dot | `w.clone()` at 8:17-8:27 | ")
+}
+
+test "a method a supertrait of the bound gives a type parameter is e0567 with the fix" {
+    let src = "trait Named \{\n    fn name(self) -> Str\n}\ntrait Greeter: Named \{\n    fn greet(self) -> Str\n}\nfn hi[T: Greeter](x: T) -> Str \{\n    T.name(x)\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 8:7-11: `name` is a method of `T`, not a function of the type | call the method on the value: `x.name()`\nor name the trait: `Named.name(x)` | `name` takes its receiver before the dot | `x.name()` at 8:5-8:14 | ")
+}
+
+test "a method called through Self in an impl is e0567 with the fix" {
+    let src = "{SHOUT}trait Twice \{\n    fn twice(self) -> Str\n}\nimpl Twice for Level \{\n    fn twice(self) -> Str \{ Self.shout(self) }\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 14:34-39: `shout` is a method of `Level`, not a function of the type | call the method on the value: `self.shout()`\nor name the trait: `Shout.shout(self)` | `shout` takes its receiver before the dot | `self.shout()` at 14:29-14:45 | ")
+}
+
+test "the trait-qualified call stays legal for a built-in, a user and a derived method" {
+    let src = "{SHOUT}{MEASURE}@derive(Clone)\ntype P \{ v: Int }\nfn main() \{\n    let u = Level.parse(\"hi\")\n    let _a = Shout.shout(u)\n    let _n = Sized.len(\"abc\")\n    let _m = Measure.len(\"abc\")\n    let _c = Clone.clone(P \{ v: 1 })\n    let _l = Level.shouts()\n}\n"
+    assert_eq(no_errors(src), "")
+}
+
+test "the trait-qualified call stays legal on a type parameter bound inline, in a where clause or through a supertrait" {
+    let src = "trait Named \{\n    fn name(self) -> Str\n}\ntrait Greeter: Named \{\n    fn greet(self) -> Str\n}\nfn a[T: Clone](x: T) -> T \{ Clone.clone(x) }\ntype Bx[T] \{ v: T }\ntrait Dupe \{\n    fn dupe(self) -> Self\n}\nimpl[T] Dupe for Bx[T] where T: Clone \{\n    fn dupe(self) -> Bx[T] \{ Bx \{ v: Clone.clone(self.v) } }\n}\nfn c[T: Greeter](x: T) -> Str \{ Named.name(x) }\nfn main() \{\n    let _x = a(1)\n    let _y = Bx \{ v: 2 }.dupe()\n}\n"
+    assert_eq(no_errors(src), "")
+}
+
+test "a keyword argument stays in the fix with its label" {
+    let src = "trait Put \{\n    fn put(self, a: Int, -- by: Int = 1) -> Int\n}\ntype P \{ v: Int }\nimpl Put for P \{\n    fn put(self, a: Int, -- by: Int = 1) -> Int \{ self.v + a * by }\n}\nfn main() \{\n    let p = P \{ v: 0 }\n    let _n = P.put(p, 2, by: 3)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 10:16-19: `put` is a method of `P`, not a function of the type | call the method on the value: `p.put(2, by: 3)`\nor name the trait: `Put.put(p, 2, by: 3)` | `put` takes its receiver before the dot | `p.put(2, by: 3)` at 10:14-10:32 | ")
+}
+
+test "a call that is the receiver of another call gets the fix" {
+    let src = "fn main() \{\n    let a = -2\n    let _s = Int.abs(a).to_string()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:18-21: `abs` is a method of `Int`, not a function of the type | call the method on the value: `a.abs()` | `abs` takes its receiver before the dot | `a.abs()` at 3:14-3:24 | ")
+}
+
+test "an alias head takes only a receiver of the type it names" {
+    let src = "type IntList = List[Int]\nfn main() \{\n    let ys = [\"a\"]\n    let _n = IntList.len(ys)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 4:22-25: `len` is a method of `IntList`, not a function of the type | call the method on a `List` value, as `xs.len()` | `len` takes its receiver before the dot | - | the first argument `ys` has type `List[Str]`, not `List[Int]`")
+}
+
+test "a method that two sealed traits give a built-in type is one owner and has the fix" {
+    let src = "fn main() \{\n    let by = Bytes.new()\n    let _n = Bytes.len(by)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:20-23: `len` is a method of `Bytes`, not a function of the type | call the method on the value: `by.len()` | `len` takes its receiver before the dot | `by.len()` at 3:14-3:27 | ")
+}
+
+test "a std trait the file cannot name is no owner of a built-in method" {
+    let src = "fn main() \{\n    let st = Set.new[Int]()\n    let _b = Set.contains(st, 1)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:18-26: `contains` is a method of `Set`, not a function of the type | call the method on the value: `st.contains(1)` | `contains` takes its receiver before the dot | `st.contains(1)` at 3:14-3:33 | ")
+}
+
+test "a method called through Self in a trait default body is e0567 with the fix" {
+    let src = "trait Sh \{\n    fn sh(self) -> Int\n    fn twice(self) -> Int \{ Self.sh(self) * 2 }\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:34-36: `sh` is a method of `Self`, not a function of the type | call the method on the value: `self.sh()`\nor name the trait: `Sh.sh(self)` | `sh` takes its receiver before the dot | `self.sh()` at 3:29-3:42 | ")
+}
+
+test "the fix is labelled with the call on the value alone" {
+    typecheck_source("build/test_typecheck_method_through_type_name_probe.bl", "@derive(Clone)\ntype P \{ v: Int }\nfn main() \{\n    let a = P \{ v: 1 }\n    let _b = P.clone(a)\n}\n")
+    let mut actions: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { actions.push(d.fix_action) }
+    }
+    assert_eq(actions, ["call the method on the value: `a.clone()`"])
+}
+
+test "a string opened by an escaped quote inside an interpolation starts at the backslash" {
+    let src = "fn main() \{\n    let _s = \"\{Str.len(\\\"ab\\\")}\"\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:20-23: `len` is a method of `Str`, not a function of the type | call the method on the value: `\\\"ab\\\".len()` | `len` takes its receiver before the dot | `\\\"ab\\\".len()` at 2:16-2:31 | ")
+}
+
+// The compiler makes `to_int` for every enum and `to_str` for a Str-backed one. Each takes
+// `self`, so a call through the type is E0567 as a written method's is, and no trait is named.
+test "an enum's to_int called through its type is e0567 with the fix" {
+    let src = "type C \{\n    R\n    G\n}\nfn main() \{\n    let _n = C.to_int(C.G)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 6:16-22: `to_int` is a method of `C`, not a function of the type | call the method on the value: `C.G.to_int()` | `to_int` takes its receiver before the dot | `C.G.to_int()` at 6:14-6:27 | ")
+}
+
+test "a Str-backed enum's to_str called through its type is e0567 with the fix" {
+    let src = "type Status \{\n    Open = \"open\"\n}\nfn main() \{\n    let _s = Status.to_str(Status.Open)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 5:21-27: `to_str` is a method of `Status`, not a function of the type | call the method on the value: `Status.Open.to_str()` | `to_str` takes its receiver before the dot | `Status.Open.to_str()` at 5:14-5:40 | ")
+}
+
+test "a Str-backed enum's from_str called through its type stays a static call" {
+    assert_eq(no_errors("type Status \{\n    Open = \"open\"\n}\nfn main() \{\n    let _o = Status.from_str(\"open\")\n}\n"), "")
+}
+
+// A method that takes `self`, named through its type with no argument list (`Str.len`), is no
+// function value: it is MethodThroughTypeName (E0567) with the head and span of the call form
+// (sections/03_types.md §3.4 *A read with no call*). The help writes a closure and there is no
+// fix. The closure's parameter carries the type. For a generic head, an expected function type,
+// as at `map`, types the parameter where the closure is pasted, so the closure has no
+// annotation. Else the closure names the instance a later use gives; when nothing does, it has
+// no annotation and the `let` that holds the read is CannotInferType (E0301). A type-scoped
+// function stays a function value, and a name that is no method stays E0505.
+
+// The name of each error, in report order.
+fn names_of(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Str] = []
+    for e in errors_of(src) { out.push(e.byte_slice(0, e.byte_index_of(" ", 0) ?? e.byte_len())) }
+    out.join(", ")
+}
+
+
+let SH = "@derive(Clone)\ntype P \{ v: Int }\ntrait Sh \{\n    fn sh(self) -> Int\n}\nimpl Sh for P \{\n    fn sh(self) -> Int \{ self.v }\n}\n"
+
+test "a built-in method named through its type is e0567 with a typed closure in the help" {
+    let src = "fn main() \{\n    let _f = Str.len\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `len` is a method of `Str`, not a function of the type | use a closure: `fn(s: Str) \{ s.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+test "a built-in method passed to map through its type is reported once" {
+    let src = "fn main() \{\n    let words = [\"a\", \"bcd\"]\n    let ns = words.map(Str.len)\n    let _n = ns.len()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:28-31: `len` is a method of `Str`, not a function of the type | use a closure: `fn(s: Str) \{ s.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+// The section's own example: each read is reported, and its value has the type of the closure in
+// its help, so no `let` that holds it is reported again.
+test "the reads of the section example are three e0567 and nothing else" {
+    let src = "fn main() ! IO \{\n    let words = [\"a\", \"bcd\"]\n    let f = Str.len               // error[MethodThroughTypeName], help: `fn(s: Str) \{ s.len() }`, no fix\n    let ns = words.map(Str.len)   // error[MethodThroughTypeName], help: `fn(s: Str) \{ s.len() }`, no fix\n    let lens = [[1, 2], [3]].map(List.len)   // error[MethodThroughTypeName], help: `fn(xs) \{ xs.len() }`, no fix\n    io.println(\"\{ns.len()} \{lens.len()} \{f(\"abc\")}\")\n}\n"
+    assert_eq(names_of(src), "MethodThroughTypeName, MethodThroughTypeName, MethodThroughTypeName")
+}
+
+test "a built-in method read into a let and then called is reported once" {
+    let src = "fn main() \{\n    let f = Str.len\n    let _n = f(\"abc\") + 1\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:17-20: `len` is a method of `Str`, not a function of the type | use a closure: `fn(s: Str) \{ s.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+test "a user method passed to map is reported once" {
+    let src = SH.concat("fn main() \{\n    let ss = [P \{ v: 1 }].map(P.sh)\n    let _n = ss.len()\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:33-35: `sh` is a method of `P`, not a function of the type | use a closure: `fn(p: P) \{ p.sh() }`\nor name the trait: `Sh.sh` | `sh` takes its receiver before the dot | - | ")
+}
+
+// The expected function type gives the parameter its type where the closure is pasted, so the
+// closure has no annotation.
+test "a method of a generic type passed to map gets a closure with no annotation" {
+    let src = "fn main() \{\n    let lens = [[1, 2], [3]].map(List.len)\n    let _n = lens.len()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:39-42: `len` is a method of `List`, not a function of the type | use a closure: `fn(xs) \{ xs.len() }` | `len` takes its receiver before the dot | - | ")
+    let pasted = "fn main() \{\n    let lens = [[1, 2], [3]].map(fn(xs) \{ xs.len() })\n    let _n = lens.len()\n}\n"
+    assert_eq(no_errors(pasted), "")
+}
+
+test "a built-in method with no std trait named through its type is e0567 not e0505" {
+    let src = "fn main() \{\n    let xs = [1, -2].map(Int.abs)\n    let _n = xs.len()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:30-33: `abs` is a method of `Int`, not a function of the type | use a closure: `fn(x: Int) \{ x.abs() }` | `abs` takes its receiver before the dot | - | ")
+}
+
+test "a user trait method named through its type is e0567" {
+    let src = SH.concat("fn main() \{\n    let _g = P.sh\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:16-18: `sh` is a method of `P`, not a function of the type | use a closure: `fn(p: P) \{ p.sh() }`\nor name the trait: `Sh.sh` | `sh` takes its receiver before the dot | - | ")
+}
+
+test "a derived method named through its type at an expected function type is e0567" {
+    let src = SH.concat("fn main() \{\n    let _c: fn(P) -> P = P.clone\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:28-33: `clone` is a method of `P`, not a function of the type | use a closure: `fn(p: P) \{ p.clone() }`\nor name the trait: `Clone.clone` | `clone` takes its receiver before the dot | - | ")
+}
+
+test "a method named through a type parameter is e0567" {
+    let src = "fn dup[T: Clone](x: T) -> T \{\n    let c = T.clone\n    c(x)\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:15-20: `clone` is a method of `T`, not a function of the type | use a closure: `fn(x: T) \{ x.clone() }`\nor name the trait: `Clone.clone` | `clone` takes its receiver before the dot | - | ")
+}
+
+test "a type-scoped function named through its type stays a function value" {
+    let src = "type Level \{ n: Int }\nfn Level_parse(s: Str) -> Level \{ Level \{ n: s.len() } }\nfn main() \{\n    let p = Level.parse\n    let _l = p(\"ab\")\n}\n"
+    assert_eq(no_errors(src), "")
+}
+
+test "a name that is no method of the type stays e0505" {
+    let r = no_errors("fn main() \{\n    let _f = Str.lenn\n}\n")
+    assert(!r.contains("MethodThroughTypeName") && r.contains("UnresolvedMethod"), r)
+}
+
+test "another member through a type parameter names no value" {
+    let r = no_errors("fn dup[T: Clone](x: T) -> T \{\n    let _c = T.zork\n    x\n}\nfn main() \{\n}\n")
+    assert_eq(r, "UndefinedVariable 2:14-0: undefined variable `T` |  |  | - | ")
+}
+
+test "a display method the compiler makes from fmt gets a closure" {
+    let src = "type P \{ v: Int }\nimpl Display for P \{\n    fn fmt(self, sb: StringBuilder) \{ sb.write(\"p\") }\n}\nfn main() \{\n    let _d = P.display\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 6:16-23: `display` is a method of `P`, not a function of the type | use a closure: `fn(p: P) \{ p.display() }`\nor name the trait: `Display.display` | `display` takes its receiver before the dot | - | ")
+}
+
+// A built-in method's parameter types live only in the checker's rules for a call, so a
+// built-in with a parameter past `self` gets no closure.
+test "a built-in method with a parameter past self gets a call with the receiver before the dot" {
+    let src = "fn main() \{\n    let _m = Int.max\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `max` is a method of `Int`, not a function of the type | call the method on an `Int` value, as `x.max(...)` | `max` takes its receiver before the dot | - | ")
+    assert_eq(only_error("fn main() \{\n    let _r = Str.replace\n}\n"), "MethodThroughTypeName 2:18-25: `replace` is a method of `Str`, not a function of the type | call the method on a `Str` value, as `s.replace(...)` | `replace` takes its receiver before the dot | - | ")
+}
+
+test "a built-in method with a parameter past self through an alias head gets a call with the receiver before the dot" {
+    let src = "type Ages = Map[Str, Int]\nfn main() \{\n    let _i = Ages.insert\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:19-25: `insert` is a method of `Ages`, not a function of the type | call the method on a `Map` value, as `x.insert(...)` | `insert` takes its receiver before the dot | - | ")
+}
+
+test "a built-in method with a parameter past self at an expected function type gets a call with the receiver before the dot" {
+    let src = "fn use_get(f: fn(List[Int], Int) -> Option[Int]) -> Int \{ 0 }\nfn main() \{\n    let _n = use_get(List.get)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:27-30: `get` is a method of `List`, not a function of the type | call the method on a `List` value, as `xs.get(...)` | `get` takes its receiver before the dot | - | ")
+}
+
+test "a built-in method with a parameter past self on a generic head gets a call with the receiver before the dot" {
+    let src = "fn main() \{\n    let _p = List.push\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:19-23: `push` is a method of `List`, not a function of the type | call the method on a `List` value, as `xs.push(...)` | `push` takes its receiver before the dot | - | ")
+}
+
+test "a built-in parameter that is a function gets a call with the receiver before the dot" {
+    let src = "fn main() \{\n    let _m = List.map\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:19-22: `map` is a method of `List`, not a function of the type | call the method on a `List` value, as `xs.map(...)` | `map` takes its receiver before the dot | - | ")
+}
+
+let PUT = "type P \{ v: Int }\ntrait Put \{\n    fn put(self, a: Int, -- by: Int = 1) -> Int\n}\nimpl Put for P \{\n    fn put(self, a: Int, -- by: Int = 1) -> Int \{ self.v + a * by }\n}\n"
+
+test "a method with parameters past self gets a closure that types each and keeps the keyword labels" {
+    let src = PUT.concat("fn main() \{\n    let _f = P.put\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 9:16-19: `put` is a method of `P`, not a function of the type | use a closure: `fn(p: P, a: Int, by: Int) \{ p.put(a, by: by) }`\nor name the trait: `Put.put` | `put` takes its receiver before the dot | - | ")
+}
+
+test "a user method with parameters past self read into a let and then called is reported once" {
+    let src = PUT.concat("fn main() \{\n    let g = P.put\n    let _n = g(P \{ v: 1 }, 2, 3) + 1\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 9:15-18: `put` is a method of `P`, not a function of the type | use a closure: `fn(p: P, a: Int, by: Int) \{ p.put(a, by: by) }`\nor name the trait: `Put.put` | `put` takes its receiver before the dot | - | ")
+}
+
+// The closure in the help of `read`, which `decls` and then `fn main` around it hold.
+fn help_closure(decls: Str, read: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let e = only_error(decls.concat("fn main() \{\n    let _f = {read}\n}\n"))
+    let head = "use a closure: `"
+    let at = e.byte_index_of(head, 0) ?? -1
+    if at < 0 { return "no closure in: {e}" }
+    let from = at + head.byte_len()
+    let end = e.byte_index_of("`", from) ?? -1
+    if end < 0 { return "no closure in: {e}" }
+    e.byte_slice(from, end)
+}
+
+// Each help closure is taken from the report itself and pasted where the read was, so a change
+// to the help that stops it compiling fails here.
+test "the closure in each help compiles where the read was" {
+    let lst = "type IntList = List[Int]\ntype Ages = Map[Str, Int]\n"
+    let cases = [
+        (PUT, "P.put", "(P \{ v: 1 }, 2, 3)"),
+        (SH, "P.sh", "(P \{ v: 1 })"),
+        (SH, "P.clone", "(P \{ v: 1 })"),
+        ("", "Str.len", "(\"ab\")"),
+        ("", "Int.abs", "(-3)"),
+        ("", "Bytes.len", "(Bytes.new())"),
+        (lst, "IntList.len", "([1, 2])"),
+        (lst, "Ages.len", "(Map())"),
+    ]
+    for c in cases {
+        let (decls, read, args) = c
+        let closure = help_closure(decls, read)
+        let pasted = decls.concat("fn main() \{\n    let f = {closure}\n    let _n = f{args}\n}\n")
+        assert_eq("{read}: {no_errors(pasted)}", "{read}: ")
+    }
+}
+
+// The trait line of the help, `Trait.m`, is taken from the report and pasted where the read was,
+// at the expected function type the program gives it, so a trait line that names no function
+// value fails here.
+fn help_trait_value(decls: Str, read: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let e = only_error(decls.concat("fn main() \{\n    let _f = {read}\n}\n"))
+    let head = "or name the trait: `"
+    let at = e.byte_index_of(head, 0) ?? -1
+    if at < 0 { return "no trait line in: {e}" }
+    let from = at + head.byte_len()
+    let end = e.byte_index_of("`", from) ?? -1
+    if end < 0 { return "no trait line in: {e}" }
+    e.byte_slice(from, end)
+}
+
+test "the trait line in each help is a function value where the read was" {
+    let cases = [
+        (SH, "P.sh", "fn(P) -> Int"),
+        (SH, "P.clone", "fn(P) -> P"),
+        (PUT, "P.put", "fn(P, Int, Int) -> Int"),
+    ]
+    for c in cases {
+        let (decls, read, ty) = c
+        let value = help_trait_value(decls, read)
+        let pasted = decls.concat("fn main() \{\n    let f: {ty} = {value}\n    let _r = f\n}\n")
+        assert_eq("{read}: {value}: {no_errors(pasted)}", "{read}: {value}: ")
+    }
+}
+
+// The trait line follows the owner rule of the call help: one owner, a trait that a program can
+// write, not sealed. A built-in method, a compiler-made enum method and two owners get none.
+test "a read gets no trait line for a sealed owner, a built-in method or two owners" {
+    let reads = [
+        ("", "Str.len"),
+        ("", "Int.abs"),
+        ("type IntList = List[Int]\n", "IntList.len"),
+        (EN, "C.to_int"),
+        ("type P \{ v: Int }\ntrait A1 \{\n    fn nm(self) -> Int\n}\ntrait A2 \{\n    fn nm(self) -> Int\n}\nimpl A1 for P \{\n    fn nm(self) -> Int \{ 1 }\n}\nimpl A2 for P \{\n    fn nm(self) -> Int \{ 2 }\n}\n", "P.nm"),
+    ]
+    for c in reads {
+        let (decls, read) = c
+        let e = only_error(decls.concat("fn main() \{\n    let _f = {read}\n}\n"))
+        assert(e.starts_with("MethodThroughTypeName") && !e.contains("or name the trait"), "{read}: {e}")
+    }
+}
+
+// The spec's own example: `us.map(U.clone)` gets the closure and `Clone.clone`.
+test "a derived clone passed to map through its type gets the closure and the trait line" {
+    let src = "@derive(Clone)\ntype U \{ n: Int }\nfn main() \{\n    let us = [U \{ n: 1 }]\n    let cs = us.map(U.clone)\n    let _n = cs.len()\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 5:23-28: `clone` is a method of `U`, not a function of the type | use a closure: `fn(u: U) \{ u.clone() }`\nor name the trait: `Clone.clone` | `clone` takes its receiver before the dot | - | ")
+    let pasted = "@derive(Clone)\ntype U \{ n: Int }\nfn main() \{\n    let us = [U \{ n: 1 }]\n    let cs = us.map(Clone.clone)\n    let _n = cs.len()\n}\n"
+    assert_eq(no_errors(pasted), "")
+}
+
+test "a parameter typed by a type parameter of the trait gets a call with the receiver before the dot" {
+    let src = "type P \{ v: Int }\ntrait Conv[K] \{\n    fn conv(self, k: K) -> Int\n}\nimpl Conv[Int] for P \{\n    fn conv(self, k: Int) -> Int \{ self.v + k }\n}\nfn main() \{\n    let _f = P.conv\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 9:16-20: `conv` is a method of `P`, not a function of the type | call the method on a `P` value, as `p.conv(...)` | `conv` takes its receiver before the dot | - | ")
+}
+
+test "a generic head that nothing fixes gets a closure with no annotation and its let is e0301" {
+    let src = "fn main() \{\n    let _f = List.len\n}\n"
+    assert_eq(errors_of(src).join(" || "), "CannotInferType 2:5-0: cannot infer a type for `_f`: it is never given one by an annotation or a later use | give the closure's receiver its type, as in `let _f = fn(xs: List[T]) \{ xs.len() }` (replace the placeholder with the intended type) |  | - |  || MethodThroughTypeName 2:19-22: `len` is a method of `List`, not a function of the type | use a closure: `fn(xs) \{ xs.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+// The read takes a function type at the head's fresh arguments, so a later call gives them the
+// instance, and the check reports the read where it used to leave a node with no type.
+test "a generic head that a later call fixes gets a closure on that instance and no other error" {
+    let src = "fn main() \{\n    let f = List.len\n    let _n = f([1, 2])\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:18-21: `len` is a method of `List`, not a function of the type | use a closure: `fn(xs: List[Int]) \{ xs.len() }` | `len` takes its receiver before the dot | - | ")
+    let pasted = "fn main() \{\n    let f = fn(xs: List[Int]) \{ xs.len() }\n    let _n = f([1, 2])\n}\n"
+    assert_eq(no_errors(pasted), "")
+}
+
+test "an alias head names its instance on the closure parameter" {
+    let src = "type IntList = List[Int]\nfn main() \{\n    let _f = IntList.len\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 3:22-25: `len` is a method of `IntList`, not a function of the type | use a closure: `fn(xs: IntList) \{ xs.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+test "a method two traits give gets one closure for each that names its trait" {
+    let src = "type P \{ v: Int }\ntrait A1 \{\n    fn nm(self) -> Int\n}\ntrait A2 \{\n    fn nm(self) -> Int\n}\nimpl A1 for P \{\n    fn nm(self) -> Int \{ 1 }\n}\nimpl A2 for P \{\n    fn nm(self) -> Int \{ 2 }\n}\nfn main() \{\n    let _d = P.nm\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 15:16-18: `nm` is a method of `P`, not a function of the type | use a closure that names the owner:\n  fn(p: P) \{ A1.nm(p) }\n  fn(p: P) \{ A2.nm(p) } | `nm` takes its receiver before the dot | - | ")
+    let pasted = "type P \{ v: Int }\ntrait A1 \{\n    fn nm(self) -> Int\n}\ntrait A2 \{\n    fn nm(self) -> Int\n}\nimpl A1 for P \{\n    fn nm(self) -> Int \{ 1 }\n}\nimpl A2 for P \{\n    fn nm(self) -> Int \{ 2 }\n}\nfn main() \{\n    let f = fn(p: P) \{ A1.nm(p) }\n    let _n = f(P \{ v: 0 })\n}\n"
+    assert_eq(no_errors(pasted), "")
+}
+
+test "a method with type parameters of its own gets a call with the receiver before the dot" {
+    let src = "type P \{ v: Int }\ntrait M \{\n    fn m[U](self) -> Int\n}\nimpl M for P \{\n    fn m[U](self) -> Int \{ 0 }\n}\nfn main() \{\n    let _a = P.m\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 9:16-17: `m` is a method of `P`, not a function of the type | call the method on a `P` value, as `p.m(...)` | `m` takes its receiver before the dot | - | ")
+}
+
+test "a trait static with no self named through its type stays a function value" {
+    assert_eq(no_errors("type P \{ v: Int }\ntrait Mk \{\n    fn mk() -> Self\n}\nimpl Mk for P \{\n    fn mk() -> P \{ P \{ v: 1 } }\n}\nfn main() \{\n    let f = P.mk\n    let _p = f()\n}\n"), "")
+}
+
+test "a local that shadows a type name is a value, not a type head" {
+    let r = no_errors("fn main() \{\n    let Str = 5\n    let _n = Str.len\n}\n")
+    assert(!r.contains("MethodThroughTypeName") && r != "", r)
+}
+
+test "a type parameter head with a parameter past self gets a typed closure" {
+    let src = "trait Ad \{\n    fn add(self, n: Int) -> Int\n}\nfn f[T: Ad](x: T) -> Int \{\n    let _g = T.add\n    x.add(1)\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 5:16-19: `add` is a method of `T`, not a function of the type | use a closure: `fn(x: T, n: Int) \{ x.add(n) }`\nor name the trait: `Ad.add` | `add` takes its receiver before the dot | - | ")
+}
+
+test "a read with spaces around the dot puts the span on the member" {
+    let src = "fn main() \{\n    let _f = Str . len\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 2:20-23: `len` is a method of `Str`, not a function of the type | use a closure: `fn(s: Str) \{ s.len() }` | `len` takes its receiver before the dot | - | ")
+}
+
+test "an alias of a declared type names the alias in the message and on the closure parameter" {
+    let src = SH.concat("type Al = P\nfn main() \{\n    let _g = Al.sh\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 11:17-19: `sh` is a method of `Al`, not a function of the type | use a closure: `fn(p: Al) \{ p.sh() }`\nor name the trait: `Sh.sh` | `sh` takes its receiver before the dot | - | ")
+}
+
+test "a read through Self in an impl names Self on the closure parameter" {
+    let src = "type P \{ v: Int }\ntrait Sh \{\n    fn sh(self) -> Int\n    fn tw(self) -> Int\n}\nimpl Sh for P \{\n    fn sh(self) -> Int \{ self.v }\n    fn tw(self) -> Int \{\n        let g = Self.sh\n        g(self)\n    }\n}\nfn main() \{\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 9:22-24: `sh` is a method of `P`, not a function of the type | use a closure: `fn(p: Self) \{ p.sh() }`\nor name the trait: `Sh.sh` | `sh` takes its receiver before the dot | - | ")
+}
+
+let BX = "type Bx[T] \{ v: T }\ntrait Sz \{\n    fn same(self, o: Self) -> Bool\n}\nimpl[T] Sz for Bx[T] \{\n    fn same(self, _o: Self) -> Bool \{ true }\n}\n"
+
+test "a generic user type that a later call fixes names the instance on a Self parameter too" {
+    let src = BX.concat("fn main() \{\n    let g = Bx.same\n    let _b = g(Bx \{ v: \"a\" }, Bx \{ v: \"b\" })\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 9:16-20: `same` is a method of `Bx`, not a function of the type | use a closure: `fn(b: Bx[Str], o: Bx[Str]) \{ b.same(o) }`\nor name the trait: `Sz.same` | `same` takes its receiver before the dot | - | ")
+    let pasted = BX.concat("fn main() \{\n    let g = fn(b: Bx[Str], o: Bx[Str]) \{ b.same(o) }\n    let _b = g(Bx \{ v: \"a\" }, Bx \{ v: \"b\" })\n}\n")
+    assert_eq(no_errors(pasted), "")
+}
+
+// The compiler writes `to_int` for every enum and `to_str` for a Str-backed one, with no
+// declaration in the source. Each takes `self`, so the read through the type is E0567 as a
+// written method is. A derived static (`from_str`) stays a function value.
+let EN = "type C \{\n    R\n    G\n}\ntype Status \{\n    Open = \"open\"\n    Done = \"done\"\n}\n"
+
+test "an enum's to_int named through its type is e0567" {
+    let src = EN.concat("fn main() \{\n    let _f = C.to_int\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:16-22: `to_int` is a method of `C`, not a function of the type | use a closure: `fn(c: C) \{ c.to_int() }` | `to_int` takes its receiver before the dot | - | ")
+}
+
+test "a Str-backed enum's to_str named through its type is e0567" {
+    let src = EN.concat("fn main() \{\n    let _f = Status.to_str\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:21-27: `to_str` is a method of `Status`, not a function of the type | use a closure: `fn(s: Status) \{ s.to_str() }` | `to_str` takes its receiver before the dot | - | ")
+}
+
+test "a Str-backed enum's to_int named through its type is e0567" {
+    let src = EN.concat("fn main() \{\n    let _f = Status.to_int\n}\n")
+    assert_eq(only_error(src), "MethodThroughTypeName 10:21-27: `to_int` is a method of `Status`, not a function of the type | use a closure: `fn(s: Status) \{ s.to_int() }` | `to_int` takes its receiver before the dot | - | ")
+}
+
+test "an enum's to_int passed to map and its to_str read into a let and called are each reported once" {
+    let src = EN.concat("fn main() \{\n    let ns = [C.R, C.G].map(C.to_int)\n    let g = Status.to_str\n    let _n = ns.len() + g(Status.Open).len()\n}\n")
+    assert_eq(names_of(src), "MethodThroughTypeName, MethodThroughTypeName")
+}
+
+test "the closure in the help of a compiler-made enum method compiles where the read was" {
+    for c in [("C.to_int", "(C.G)"), ("Status.to_str", "(Status.Done)"), ("Status.to_int", "(Status.Open)")] {
+        let (read, args) = c
+        let closure = help_closure(EN, read)
+        let pasted = EN.concat("fn main() \{\n    let f = {closure}\n    let _n = f{args}\n}\n")
+        assert_eq("{read}: {no_errors(pasted)}", "{read}: ")
+    }
+}
+
+test "a Str-backed enum's from_str named through its type stays a function value" {
+    assert_eq(no_errors(EN.concat("fn main() \{\n    let f = Status.from_str\n    let _o = f(\"open\")\n}\n")), "")
+}
+
+test "a generic enum's to_int that a later call fixes gets a closure on that instance" {
+    let src = "type G[T] \{\n    A(T)\n    B\n}\nfn main() \{\n    let f = G.to_int\n    let _n = f(G.A(1))\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName 6:15-21: `to_int` is a method of `G`, not a function of the type | use a closure: `fn(g: G[Int]) \{ g.to_int() }` | `to_int` takes its receiver before the dot | - | ")
+}
+
+test "an enum's to_int named through an alias or through Self is e0567" {
+    let al = EN.concat("type Al = C\nfn main() \{\n    let _f = Al.to_int\n}\n")
+    assert_eq(only_error(al), "MethodThroughTypeName 11:17-23: `to_int` is a method of `Al`, not a function of the type | use a closure: `fn(c: Al) \{ c.to_int() }` | `to_int` takes its receiver before the dot | - | ")
+    let sf = EN.concat("trait Tw \{\n    fn tw(self) -> Int\n}\nimpl Tw for C \{\n    fn tw(self) -> Int \{\n        let g = Self.to_int\n        g(self)\n    }\n}\nfn main() \{\n}\n")
+    assert_eq(only_error(sf), "MethodThroughTypeName 14:22-28: `to_int` is a method of `C`, not a function of the type | use a closure: `fn(c: Self) \{ c.to_int() }` | `to_int` takes its receiver before the dot | - | ")
+}
+
+// A wrong number of arguments in a variant paren payload is VariantArgumentCount (E0321), for
+// Some, Ok, Err, None and user variants alike (sections/03_types.md §3.4 *The payload form of a
+// construction*). `Ok` takes one argument, so `Ok()` is a count error at once, before 1.0
+// (sections/06_tooling.md §8.16.1 *Rollout of a new error*). Each test is one example of those
+// two sections.
+
+// Each error as "name line:col: message | help | fix | notes", in report order. The fix reads
+// "action `text` at line:col-line:col", or "-" when there is none.
+fn variant_count_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_wrong_variant_argument_count_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let fix = if d.fix_action == "" { "-" } else { "{d.fix_action} `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push("{d.name} {d.line}:{d.col}: {d.message} | {d.help} | {fix} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// The one error a source gets, or every error when it gets another count, so a failed assert
+// shows them.
+fn only_variant_count_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = variant_count_errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+fn no_variant_count_errors(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    variant_count_errors_of(src).join(" || ")
+}
+
+let FIGURE = "type Figure \{ Circle(radius: Float, tag: Int) }\n"
+let SHAPE = "type Shape \{ Sq(Float, Float), Dot }\n"
+let CIRCLE_NOTE = "fields of `Figure.Circle`, in order: radius (Float) (given), tag (Int)"
+
+// §3.4: positions, labels, and positions then labels all fill the payload.
+test "a payload that fills each field once by position, by label, or both is not a count error" {
+    let src = "{FIGURE}fn main() \{\n    let a = Figure.Circle(1.0, 2)\n    let b = Figure.Circle(1.5, tag: 2)\n    let c = Figure.Circle(tag: 2, radius: 1.5)\n    let _ = (a, b, c)\n}\n"
+    assert_eq(no_variant_count_errors(src), "")
+}
+
+// §3.4: a payload with a label takes the field rules in place of the count.
+test "a labelled payload reports DuplicateField and MissingField, not a count" {
+    let src = "{FIGURE}fn main() \{\n    let d = Figure.Circle(1.0, radius: 2.0)\n    let _ = d\n}\n"
+    let got = variant_count_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert_eq(got.get(0).unwrap(), "DuplicateField 3:32: field `radius` is given twice | remove one of the two | - | argument 1 filled `radius`: 3:27")
+    assert_eq(got.get(1).unwrap(), "MissingField 3:13: `Figure.Circle` is missing field `tag` (Int) | add `tag: ` and a value | - | {CIRCLE_NOTE}")
+}
+
+// §3.4: a positional argument after a label is E0527, and no count error follows.
+test "a positional argument after a label is PositionalAfterKeyword and not a count" {
+    let src = "{FIGURE}fn main() \{\n    let e = Figure.Circle(tag: 2, 1.0)\n    let _ = e\n}\n"
+    assert_eq(only_variant_count_error(src), "PositionalAfterKeyword 3:35: a payload cannot write a positional argument after a labelled one | label every argument, or write the positional arguments first | - | `tag:` is the first label")
+}
+
+// §3.4: the spec example `Figure.Circle(1.0)`.
+test "too few positional arguments to a user variant is E0321 with the fields note" {
+    let src = "{FIGURE}fn main() \{\n    let f = Figure.Circle(1.0)\n    let _ = f\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 3:13: variant `Circle` takes 2 arguments, got 1 |  | - | {CIRCLE_NOTE}")
+}
+
+test "too many positional arguments to a user variant is E0321" {
+    let src = "{FIGURE}fn main() \{\n    let f = Figure.Circle(1.0, 2, 3)\n    let _ = f\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 3:13: variant `Circle` takes 2 arguments, got 3 |  | - | fields of `Figure.Circle`, in order: radius (Float) (given), tag (Int) (given)")
+}
+
+// §3.4: more positional arguments than fields keeps the count, label or not.
+test "more positional arguments than fields is E0321 even with a label" {
+    let src = "{FIGURE}fn main() \{\n    let f = Figure.Circle(1.0, 2, 3, tag: 4)\n    let _ = f\n}\n"
+    let got = variant_count_errors_of(src)
+    assert(got.len() >= 1, "no error")
+    assert(got.get(0).unwrap().starts_with("VariantArgumentCount 3:13: variant `Circle` takes 2 arguments, got 4 | "), got.join(" || "))
+}
+
+test "a wrong count on a variant with unnamed fields is E0321 with the fields note" {
+    let src = "{SHAPE}fn main() \{\n    let s = Shape.Sq(1.0)\n    let _ = s\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 3:13: variant `Sq` takes 2 arguments, got 1 |  | - | fields of `Shape.Sq`, in order: Float (given), Float")
+}
+
+// §3.4: a variant with no payload says it takes no arguments, has no note, and the help removes
+// the parentheses.
+test "an argument to None is E0321: it takes no arguments" {
+    let src = "fn e() -> Option[Int] \{ None(1) }\nfn main() \{ let _ = e() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:25: variant `None` takes no arguments, got 1 | remove the parentheses | - | ")
+}
+
+test "the spec example Shape.Dot(1.0) is E0321: it takes no arguments" {
+    let src = "{SHAPE}fn d() -> Shape \{ Shape.Dot(1.0) }\nfn main() \{ let _ = d() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 2:19: variant `Dot` takes no arguments, got 1 | remove the parentheses | - | ")
+}
+
+// §3.4: `Ok(())` and `Some(1)` are the forms that build.
+// §3.4: the bare head takes the rule of the qualified one.
+test "a bare variant with no payload and empty parens is E0321: it takes no arguments" {
+    let color = "type Color \{ Red, Green }\nfn main() \{\n    let c: Color = Red()\n    let _ = c\n}\n"
+    assert_eq(only_variant_count_error(color), "VariantArgumentCount 3:23: variant `Red` takes no arguments | remove the parentheses | - | ")
+    let mode = "type Mode \{ Ok, Bad(Int) }\nfn main() \{\n    let m: Mode = Ok()\n    let _ = m\n}\n"
+    assert_eq(only_variant_count_error(mode), "VariantArgumentCount 3:21: variant `Ok` takes no arguments | remove the parentheses | - | ")
+}
+
+test "the unit success Ok(()) and Some(1) are not count errors" {
+    let src = "fn done() -> Result[(), Str] \{ Ok(()) }\nfn one() -> Option[Int] \{ Some(1) }\nfn main() \{ let _ = (done(), one()) }\n"
+    assert_eq(no_variant_count_errors(src), "")
+}
+
+// §3.4 and §8.16.1: `Ok()` at the success type `()` is an error at once, with the machine fix.
+test "Ok() returned at Result[(), Str] is E0321 with the fix Ok(())" {
+    let src = "fn a() -> Result[(), Str] \{ Ok() }\nfn main() \{ let _ = a() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:29: variant `Ok` takes 1 argument, got 0 | write `Ok(())` | write `Ok(())` `Ok(())` at 1:29-1:33 | fields of `Ok`, in order: T")
+}
+
+test "Ok() at a let annotated Result[(), Str] is E0321 with the fix Ok(())" {
+    let src = "fn main() \{\n    let r: Result[(), Str] = Ok()\n    let _ = r\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 2:30: variant `Ok` takes 1 argument, got 0 | write `Ok(())` | write `Ok(())` `Ok(())` at 2:30-2:34 | fields of `Ok`, in order: T")
+}
+
+test "Result.Ok() at the success type () is E0321 with the fix Result.Ok(())" {
+    let src = "fn main() \{\n    let r: Result[(), Str] = Result.Ok()\n    let _ = r\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 2:30: variant `Ok` takes 1 argument, got 0 | write `Result.Ok(())` | write `Result.Ok(())` `Result.Ok(())` at 2:30-2:41 | fields of `Ok`, in order: T")
+}
+
+// The fix rewrites the call, not the parens that wrap it.
+test "Ok() in parens gets a fix that keeps the parens" {
+    let src = "fn a() -> Result[(), Str] \{ ( (Ok() ) ) }\nfn main() \{ let _ = a() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:32: variant `Ok` takes 1 argument, got 0 | write `Ok(())` | write `Ok(())` `Ok(())` at 1:32-1:36 | fields of `Ok`, in order: T")
+}
+
+// Through an alias, the alias names the success type, not the place.
+test "Ok() through an alias of Result[(), Str] gets the fix, and through one of Result[Int, Str] gets none" {
+    let aliases = "type RU = Result[(), Str]\ntype RI = Result[Int, Str]\n"
+    let unit = "{aliases}fn main() \{\n    let a = RU.Ok()\n    let _ = a\n}\n"
+    assert_eq(only_variant_count_error(unit), "VariantArgumentCount 4:13: variant `Ok` takes 1 argument, got 0 | write `RU.Ok(())` | write `RU.Ok(())` `RU.Ok(())` at 4:13-4:20 | fields of `Ok`, in order: T")
+    let int = "{aliases}fn main() \{\n    let b: RU = RI.Ok()\n    let _ = b\n}\n"
+    assert(only_variant_count_error(int).contains("variant `Ok` takes 1 argument, got 0 | "), only_variant_count_error(int))
+    assert(only_variant_count_error(int).contains(" | - | "), only_variant_count_error(int))
+}
+
+// The expected type reaches a closure's declared return and a match arm, so each gets the fix.
+test "Ok() as a closure body at Result[(), Str] is E0321 with the fix Ok(())" {
+    let src = "fn main() \{\n    let f = fn() -> Result[(), Str] \{ Ok() }\n    let _ = f()\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 2:39: variant `Ok` takes 1 argument, got 0 | write `Ok(())` | write `Ok(())` `Ok(())` at 2:39-2:43 | fields of `Ok`, in order: T")
+}
+
+test "Ok() in a match arm at Result[(), Str] is E0321 with the fix Ok(())" {
+    let src = "fn arm(n: Int) -> Result[(), Str] \{\n    match n \{\n        0 => Ok()\n        _ => Err(\"x\")\n    }\n}\nfn main() \{ let _ = arm(0) }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 3:14: variant `Ok` takes 1 argument, got 0 | write `Ok(())` | write `Ok(())` `Ok(())` at 3:14-3:18 | fields of `Ok`, in order: T")
+}
+
+// §3.4 and §8.16.1: `Ok()` at any other success type has no meaning, so it has no fix.
+test "Ok() at Result[Int, Str] is E0321 with no fix" {
+    let src = "fn b() -> Result[Int, Str] \{ Ok() }\nfn main() \{ let _ = b() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:30: variant `Ok` takes 1 argument, got 0 |  | - | fields of `Ok`, in order: T")
+}
+
+test "Some() is E0321 with the fields note" {
+    let src = "fn c() -> Option[Int] \{ Some() }\nfn main() \{ let _ = c() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:25: variant `Some` takes 1 argument, got 0 |  | - | fields of `Some`, in order: T")
+}
+
+test "Err with two arguments is E0321 with the fields note" {
+    let src = "fn j() -> Result[Int, Str] \{ Err(\"a\", \"b\") }\nfn main() \{ let _ = j() }\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 1:30: variant `Err` takes 1 argument, got 2 |  | - | fields of `Err`, in order: E (given)")
+}
+
+// §3.4: a rejected term gives no type to infer from.
+test "let r = Ok() is E0321 only, not CannotInferType" {
+    let src = "fn main() \{\n    let r = Ok()\n    let _ = r\n}\n"
+    assert_eq(only_variant_count_error(src), "VariantArgumentCount 2:13: variant `Ok` takes 1 argument, got 0 |  | - | fields of `Ok`, in order: T")
+}
+
+// §8.16.1: the three lines of the before-1.0 example, through the CLI, with the fix as JSON.
+test "the rollout example: Ok(()) builds, Ok() at () is an error with the fix, Ok() at Int has none" {
+    let src = "fn ok_now() -> Result[(), Str] \{ Ok(()) }\nfn breaks() -> Result[(), Str] \{ Ok() }\nfn never() -> Result[Int, Str] \{ Ok() }\nfn main() \{ let _ = (ok_now(), breaks(), never()) }\n"
+    let out = compile_test_helpers.check_via_cli(src, "variant_count_rollout_{getpid()}")
+    let mut errs: List[Str] = []
+    for line in out.split("\n") {
+        if line.contains("\"severity\":\"error\"") { errs.push(line) }
+    }
+    assert_eq(errs.len(), 2)
+    let breaks = errs.get(0).unwrap()
+    assert(breaks.contains("\"name\":\"VariantArgumentCount\",\"code\":\"E0321\""), breaks)
+    assert(breaks.contains("\"line\":2"), breaks)
+    assert(breaks.contains("\"fix\":\{\"action\":\"write `Ok(())`\""), breaks)
+    let never = errs.get(1).unwrap()
+    assert(never.contains("\"name\":\"VariantArgumentCount\",\"code\":\"E0321\""), never)
+    assert(never.contains("\"line\":3"), never)
+    assert(!never.contains("\"fix\":"), never)
+}
+
+let DIR = "{compile_test_helpers.scratch_root()}/variant_count_fix"
+
+
+// §8.16.1: blink fix writes Ok(()), and the fixed file checks.
+test "blink fix rewrites Ok() at the success type () to Ok(()) and leaves the file clean" {
+    let _mk = sh("rm -rf {DIR} && mkdir -p {DIR}")
+    fs.write("{DIR}/main.bl", "fn breaks() -> Result[(), Str] \{ Ok() }\nfn main() \{ let _ = breaks() }\n").unwrap()
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let _fix = sh("B=$(pwd)/build/blink; cd {DIR} && {env_of} timeout 120 $B fix main.bl < /dev/null")
+    let fixed = fs.read("{DIR}/main.bl").unwrap()
+    let check = sh("B=$(pwd)/build/blink; cd {DIR} && {env_of} timeout 120 $B check main.bl < /dev/null")
+    let _rm = sh("rm -rf {DIR}")
+    assert_eq(fixed, "fn breaks() -> Result[(), Str] \{ Ok(()) }\nfn main() \{ let _ = breaks() }\n")
+    assert_eq(check.end, ChildEnd.Exited(0))
+}
+
+let MODES_DIR = "{compile_test_helpers.scratch_root()}/variant_count_modes"
+
+fn error_lines(out: Str) -> List[Str] {
+    let mut errs: List[Str] = []
+    for line in out.split("\n") {
+        if line.contains("\"severity\":\"error\"") { errs.push(line) }
+    }
+    errs
+}
+
+fn mode_errors(mode: Str) -> List[Str] ! Process.Spawn {
+    let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    error_lines(sh("B=$(pwd)/build/blink; cd {MODES_DIR} && {env_of} timeout 120 $B {mode} --json main.bl 2>&1 < /dev/null").out)
+}
+
+// The error is a typecheck error, so check, a per-module build and a one-unit build report the
+// same errors with the same fixes.
+test "check, a per-module build and a one-unit build report Ok() at () the same way" {
+    let _mk = sh("rm -rf {MODES_DIR} && mkdir -p {MODES_DIR}")
+    fs.write("{MODES_DIR}/main.bl", "fn breaks() -> Result[(), Str] \{ Ok() }\nfn never() -> Result[Int, Str] \{ Ok() }\nfn main() \{ let _ = (breaks(), never()) }\n").unwrap()
+    let check = mode_errors("check")
+    let per_module = mode_errors("build --per-module")
+    let one_unit = mode_errors("build --no-per-module")
+    let _rm = sh("rm -rf {MODES_DIR}")
+    assert_eq(check.len(), 2)
+    assert(check.get(0).unwrap().contains("\"fix\":\{\"action\":\"write `Ok(())`\""), check.join("\n"))
+    assert(!check.get(1).unwrap().contains("\"fix\":"), check.join("\n"))
+    assert_eq(per_module, check)
+    assert_eq(one_unit, check)
+}
+
+// A call whose argument already has an error reports only that error. A type parameter the bad
+// argument would have bound is left open by the error, not by the program, so it gets no second
+// report as under-determined (E0301), at the call or at the binding that holds its result.
+
+fn errors() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            if out != "" { out = out.concat(", ") }
+            out = out.concat("{d.code} {d.line}:{d.col}")
+        }
+    }
+    out
+}
+
+fn with_main(decls: Str, body: Str) -> Str {
+    "{decls}\nfn main() \{\n{body}\n}\n"
+}
+
+test "an argument of the wrong type is the only report" {
+    typecheck_source("build/tc_arg_error_wrong_type.bl", with_main("fn hd[T](xs: List[T]) -> Int \{ xs.len() }", "    let r = hd(5)\n    io.println(\"\{r}\")"))
+    assert_eq(errors(), "E0300 3:16")
+}
+
+test "a missing argument is the only report" {
+    typecheck_source("build/tc_arg_error_arity.bl", with_main("fn two[T, U](x: T, y: U) -> Int \{ 1 }", "    let r = two(1)\n    io.println(\"\{r}\")"))
+    assert_eq(errors(), "E0300 3:13")
+}
+
+test "a missing keyword argument is the only report" {
+    typecheck_source("build/tc_arg_error_missing_kw.bl", with_main("fn kw[U](x: Int, -- m: List[U]) -> List[U] \{ m }", "    let a = kw(1)\n    io.println(\"\{a.len()}\")"))
+    assert_eq(errors(), "E0510 3:13")
+}
+
+test "a label on a positional parameter is the only report" {
+    typecheck_source("build/tc_arg_error_bad_label.bl", with_main("fn ap[T, U](x: T, f: fn(T) -> U) -> U \{ f(x) }", "    let r = ap(f: fn(v) \{ v + 1 }, x: 2)\n    io.println(\"\{r}\")"))
+    assert_eq(errors(), "E0511 3:16")
+}
+
+test "an error in a closure body is the only report" {
+    typecheck_source("build/tc_arg_error_closure_body.bl", with_main("fn mk[U](f: fn() -> List[U]) -> List[U] \{ f() }", "    let r = mk(fn() \{ [1.nope()] })\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors(), "E0505 3:24")
+}
+
+test "an unknown function in a closure body is the only report" {
+    typecheck_source("build/tc_arg_error_closure_unknown_fn.bl", with_main("fn mk[U](f: fn() -> List[U]) -> List[U] \{ f() }", "    let r = mk(fn() \{ [undefined_thing()] })\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors(), "E0504 3:24")
+}
+
+test "a closure where a value is wanted is the only report" {
+    typecheck_source("build/tc_arg_error_not_a_closure.bl", with_main("fn fm[T, U](xs: List[T], f: fn(T) -> List[U]) -> List[U] \{ f(xs.get(0).unwrap()) }", "    let r = fm([1], 7)\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors(), "E0300 3:21")
+}
+
+test "an error in a closure body that returns an Option is the only report" {
+    typecheck_source("build/tc_arg_error_closure_option.bl", with_main("fn wo[T, U](x: T, f: fn(T) -> Option[U]) -> Option[U] \{ f(x) }", "    let r = wo(1, fn(v) \{ Some(v.nope()) })\n    io.println(\"\{r.is_some()}\")"))
+    assert_eq(errors(), "E0505 3:32")
+}
+
+test "an argument of the wrong type to a method is the only report" {
+    typecheck_source("build/tc_arg_error_method.bl", with_main("type Bx \{ v: Int }\ntrait Ml \{ fn mapl[U](self, f: fn(Int) -> List[U]) -> List[U] }\nimpl Ml for Bx \{ fn mapl[U](self, f: fn(Int) -> List[U]) -> List[U] \{ f(self.v) } }", "    let b = Bx \{ v: 1 }\n    let e = b.mapl(5)\n    io.println(\"\{e.len()}\")"))
+    assert_eq(errors(), "E0300 6:20")
+}
+
+test "an unknown function in a list a fn returns is the only report" {
+    typecheck_source("build/tc_arg_error_unknown_fn_list.bl", with_main("fn f() -> List[Int] \{ [undefined_thing()] }", "    io.println(\"\{f().len()}\")"))
+    assert_eq(errors(), "E0504 1:24")
+}
+
+test "an unknown function in a variant a fn returns is the only report" {
+    typecheck_source("build/tc_arg_error_unknown_fn_some.bl", with_main("fn g() -> Option[Int] \{ Some(undefined_thing()) }", "    io.println(\"\{g().is_some()}\")"))
+    assert_eq(errors(), "E0504 1:30")
+}
+
+test "a missing keyword argument of a generic method is the only report" {
+    let decls = "trait Mk \{ fn mk[U](self, x: Int, -- m: List[U]) -> List[U] }\ntype Bx \{ v: Int }\nimpl Mk for Bx \{ fn mk[U](self, x: Int, -- m: List[U]) -> List[U] \{ m } }"
+    typecheck_source("build/tc_arg_error_method_missing_kw.bl", with_main(decls, "    let b = Bx \{ v: 1 }\n    let a = b.mk(1)\n    io.println(\"\{a.len()}\")"))
+    assert_eq(errors(), "E0510 6:13")
+}
+
+test "an error beside a call on its line does not hide the call's own open binder" {
+    typecheck_source("build/tc_arg_error_beside_call.bl", with_main("fn mk[T]() -> List[T] \{ [] }", "    let p = (mk(), 1 + \"s\")\n    io.println(\"\{p.1}\")"))
+    assert_eq(errors().contains("E0301 3:5"), true)
+}
+
+test "a valid generic call has no report" {
+    typecheck_source("build/tc_arg_error_valid_call.bl", with_main("fn hd[T](xs: List[T]) -> Int \{ xs.len() }", "    let r = hd([1, 2])\n    io.println(\"\{r}\")"))
+    assert_eq(errors(), "")
+}
+
+test "an argument error in a call over several lines is the only report" {
+    typecheck_source("build/tc_arg_error_multiline_arg.bl", with_main("fn hd[T](xs: List[T]) -> List[T] \{ xs }", "    let r = hd(\n        5)\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors(), "E0300 4:9")
+}
+
+test "an error in a closure body over several lines is the only report" {
+    typecheck_source("build/tc_arg_error_multiline_closure.bl", with_main("fn mk[U](f: fn() -> List[U]) -> List[U] \{ f() }", "    let r = mk(fn() \{\n        [1.nope()]\n    })\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors(), "E0505 4:10")
+}
+
+test "a binding left open before a call with an error keeps its own report" {
+    let decls = "fn mk[T]() -> List[T] \{ [] }\nfn hd[T](xs: List[T]) -> Int \{ 1 }"
+    typecheck_source("build/tc_arg_error_open_before_call.bl", with_main(decls, "    let a = mk()\n    let n = hd(a, 5)\n    io.println(\"\{n}\")"))
+    assert_eq(errors().contains("E0301 4:5"), true)
+    assert_eq(errors().contains("E0301 5:5"), false)
+}
+
+test "a call with an error leaves its own open binder with no second report" {
+    typecheck_source("build/tc_arg_error_blames_own_binder.bl", with_main("fn hd[T](xs: List[T]) -> List[T] \{ xs }", "    let r = hd(5)\n    io.println(\"\{r.len()}\")"))
+    assert_eq(errors().contains("E0300 3:16"), true)
+    assert_eq(errors().contains("E0301"), false)
+}
+
+// The argument checks of one call read nothing a previous call left behind, and skip no rule
+// when a call has little to check.
+//
+// What a generic call's earlier arguments fix for its type parameters is the call's own: a
+// second call to the same function starts from nothing. A call with no labels against a
+// signature with no keyword parameters has no keyword rule to break, but a label anywhere,
+// or a keyword parameter in the signature, still brings every keyword rule into play, with
+// or without positional arguments and with no arguments at all.
+
+fn first_arg_hints_later_src() -> Str {
+    #"fn first_of[T](a: T, rest: List[T]) -> T { a }
+
+fn main() {
+    io.println("{first_of(1, [])}")
+}
+"#
+}
+
+fn first_arg_fixes_later_src() -> Str {
+    #"fn pick[T](a: T, b: T) -> T { a }
+
+fn main() {
+    io.println("{pick(1, "x")}")
+}
+"#
+}
+
+fn two_instantiations_src() -> Str {
+    #"fn pick[T](a: T, b: T) -> T { a }
+
+fn main() {
+    let n = pick(1, 2)
+    let s = pick("a", "b")
+    io.println("{n} {s}")
+}
+"#
+}
+
+fn keyword_only_src() -> Str {
+    #"fn area(-- width: Int, height: Int) -> Int { width * height }
+
+fn main() {
+    io.println("{area(height: 2, width: 3)}")
+}
+"#
+}
+
+fn no_args_all_defaulted_src() -> Str {
+    #"fn area(-- width: Int = 3, height: Int = 2) -> Int { width * height }
+
+fn main() {
+    io.println("{area()}")
+}
+"#
+}
+
+fn no_args_missing_keyword_src() -> Str {
+    #"fn area(-- width: Int, height: Int = 2) -> Int { width * height }
+
+fn main() {
+    io.println("{area()}")
+}
+"#
+}
+
+fn repeated_label_without_positional_src() -> Str {
+    #"fn area(-- width: Int, height: Int) -> Int { width * height }
+
+fn main() {
+    io.println("{area(width: 1, width: 2, height: 3)}")
+}
+"#
+}
+
+fn label_on_sig_without_keywords_src() -> Str {
+    #"fn double(x: Int) -> Int { x * 2 }
+
+fn main() {
+    io.println("{double(x: 4)}")
+}
+"#
+}
+
+fn generic_with_keyword_src() -> Str {
+    #"fn wrap[T](item: T, -- times: Int) -> List[T] {
+    let mut out: List[T] = []
+    let mut i = 0
+    while i < times {
+        out.push(item)
+        i = i + 1
+    }
+    out
+}
+
+fn main() {
+    let a = wrap(1, times: 2)
+    let b = wrap("x", times: 1)
+    io.println("{a.len()} {b.len()}")
+}
+"#
+}
+
+fn pick[T](a: T, _b: T) -> T { a }
+
+fn first_of[T](a: T, rest: List[T]) -> T {
+    if rest.len() > 0 { return rest.get(0).unwrap() }
+    a
+}
+
+test "an earlier argument's type hints a later empty literal" {
+    assert_names("first_of(1, [])", probe_diag_names("tc_cbc_hint", first_arg_hints_later_src()), "")
+}
+
+test "an earlier argument's type is the one a later argument is checked against" {
+    let got = probe_diag_names("tc_cbc_fixes", first_arg_fixes_later_src())
+    if got == "" { io.println("FAIL: pick(1, \"x\") drew no error") }
+    assert(got != "")
+}
+
+test "a second call to a generic function starts from no bindings" {
+    assert_names("pick twice", probe_diag_names("tc_cbc_twice", two_instantiations_src()), "")
+}
+
+test "keyword arguments with no positional argument are accepted in any order" {
+    assert_names("area(height:, width:)", probe_diag_names("tc_cbc_kwonly", keyword_only_src()), "")
+}
+
+test "a call with no arguments takes every keyword default" {
+    assert_names("area()", probe_diag_names("tc_cbc_dflt", no_args_all_defaulted_src()), "")
+}
+
+test "a call with no arguments still owes a keyword parameter with no default" {
+    assert_names("area() missing width",
+        probe_diag_names("tc_cbc_missing", no_args_missing_keyword_src()), "MissingKeywordArg")
+}
+
+test "a repeated label is reported with no positional argument before it" {
+    assert_names("area(width:, width:, height:)",
+        probe_diag_names("tc_cbc_dup", repeated_label_without_positional_src()), "DuplicateKeywordArg")
+}
+
+test "a label is reported against a signature that declares no keyword parameter" {
+    assert_names("double(x: 4)",
+        probe_diag_names("tc_cbc_nokw", label_on_sig_without_keywords_src()), "InvalidKeywordArg")
+}
+
+test "a generic call with a keyword argument binds afresh each call" {
+    assert_names("wrap twice", probe_diag_names("tc_cbc_gkw", generic_with_keyword_src()), "")
+}
+
+test "generic calls give each call its own instantiation when run" {
+    assert(pick(1, 2) == 1)
+    assert(pick("a", "b") == "a")
+    assert(first_of(5, []) == 5)
+    assert(first_of(5, [7]) == 7)
+}
+
+// Which declaration a call reached is decided once, by name resolution, using the calling
+// file's own import list. The spelling does not carry the answer: two modules may declare
+// one name, and only the importer says which one it reached. A later stage that re-derives
+// the callee from the spelling is therefore guessing, and it guesses wrong in exactly the
+// case the import list exists to settle -- so it refuses a call the front end accepted.
+//
+// Typecheck records the declaration against the call node. These rows fix what is recorded
+// for each class of callee.
+
+fn callee_spelling(n: Int) -> Str {
+    let k = node_kind(n)
+    if k == NodeKind.MethodCall {
+        let o = node_obj(n)
+        let recv = if o >= 0 && node_kind(o) == NodeKind.Ident { node_name(o) } else { "_" }
+        return "{recv}.{node_method(n)}"
+    }
+    let c = node_left(n)
+    if c >= 0 && node_kind(c) == NodeKind.Ident { return node_name(c) }
+    "_"
+}
+
+fn decl_spelling(d: Int) -> Str {
+    if d < 0 { return "(none)" }
+    "{node_name(d)}@{diag_file_for_node(d)}:{node_line(d)}"
+}
+
+// Every call written in the probe file, with the declaration typecheck resolved it to. The
+// pool also holds the whole prelude, whose calls no row here is about, so this reads the
+// probe's own file and nothing else.
+fn resolutions(path: Str) -> Str {
+    let mut out = ""
+    let mut n = 0
+    while n < node_count() {
+        let k = node_kind(n)
+        if k == NodeKind.Call || k == NodeKind.MethodCall {
+            if diag_file_for_node(n) == path {
+                out = out.concat("{callee_spelling(n)} -> {decl_spelling(tc_call_decl_node(n))}\n")
+            }
+        }
+        n = n + 1
+    }
+    out
+}
+
+fn assert_resolved(got: Str, callee: Str, decl: Str) {
+    assert(got.contains("{callee} -> {decl}"), "expected '{callee} -> {decl}', got:\n{got}")
+}
+
+// Already recorded before this change; here so the coverage the later rows add cannot be
+// bought by losing what was covered.
+test "a bare call to a free function records its declaration" {
+    let p = "/tmp/zz_cr_free.bl"
+    typecheck_source(p, "fn zz_target(x: Int) -> Int \{ x }\nfn main() \{ let _ = zz_target(1) }\n")
+    assert_resolved(resolutions(p), "zz_target", "zz_target@{p}:1")
+}
+
+// Every impl in Blink is `impl Trait for Type`, so a static call reaches its declaration
+// through the trait-qualified key. The receiver is absent, which is exactly why the
+// spelling alone cannot answer: `Type.method` names a pair, not a declaration.
+test "a static trait method call records the impl's declaration" {
+    let p = "/tmp/zz_cr_static.bl"
+    let src = "type ZzBox \{ v: Int }\ntrait ZzMake \{\n    fn zz_make(n: Int) -> Self\n}\nimpl ZzMake for ZzBox \{\n    fn zz_make(n: Int) -> ZzBox \{ ZzBox \{ v: n } }\n}\nfn main() \{\n    let _ = ZzBox.zz_make(1)\n}\n"
+    typecheck_source(p, src)
+    assert_resolved(resolutions(p), "ZzBox.zz_make", "zz_make@{p}:6")
+}
+
+// A conversion is keyed by its SOURCE type, because one target carries several of them:
+// `ZzBox.from` names two declarations here and the argument's type picks one. A record
+// keyed on the type and the method name would answer the same declaration for both calls.
+test "a conversion call records the declaration its source type selects" {
+    let p = "/tmp/zz_cr_from.bl"
+    let src = "type ZzBox \{ v: Int }\nimpl From[Int] for ZzBox \{\n    fn from(x: Int) -> ZzBox \{ ZzBox \{ v: x } }\n}\nimpl From[Bool] for ZzBox \{\n    fn from(b: Bool) -> ZzBox \{ ZzBox \{ v: 0 } }\n}\nfn main() \{\n    let _ = ZzBox.from(1)\n    let _ = ZzBox.from(true)\n}\n"
+    typecheck_source(p, src)
+    let got = resolutions(p)
+    assert_resolved(got, "ZzBox.from", "from@{p}:3")
+    assert_resolved(got, "ZzBox.from", "from@{p}:6")
+}
+
+test "a trait method called through its impl records the impl's declaration" {
+    let p = "/tmp/zz_cr_trait.bl"
+    let src = "trait ZzSize \{\n    fn zz_size(self) -> Int\n}\ntype ZzBox \{ v: Int }\nimpl ZzSize for ZzBox \{\n    fn zz_size(self) -> Int \{ self.v }\n}\nfn main() \{\n    let b = ZzBox \{ v: 1 }\n    let _ = b.zz_size()\n}\n"
+    typecheck_source(p, src)
+    assert_resolved(resolutions(p), "b.zz_size", "zz_size@{p}:6")
+}
+
+// The declaration is the generic one. Which instance the call reaches is decided later,
+// from the argument types, and is mono's business; recording an instance here would put
+// the same call under two owners.
+test "a call to a generic function records the generic declaration" {
+    let p = "/tmp/zz_cr_generic.bl"
+    let src = "fn zz_id[T](x: T) -> T \{ x }\nfn main() \{\n    let _ = zz_id(1)\n    let _ = zz_id(\"s\")\n}\n"
+    typecheck_source(p, src)
+    let got = resolutions(p)
+    assert_resolved(got, "zz_id", "zz_id@{p}:1")
+    // Both calls, one declaration.
+    assert_eq(got.contains("zz_id -> (none)"), false)
+}
+
+// The case the record exists for. Two modules declare one name and both declarations are
+// live in the program; only each calling file's own import list says which one its call
+// reached. A later stage that searches every declaration by the spelling finds both and can
+// only refuse -- so this row fixes the fact that stage is meant to read instead.
+test "two modules declaring one name each answer their own importer" {
+    let dir = "/tmp/zz_cr_sel"
+    process.run("sh", ["-c", "rm -rf {dir} && mkdir -p {dir}/src"])?
+    fs.write("{dir}/blink.toml", "[package]\nname = \"zzsel\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/zza.bl", "pub fn zz_parse(x: Int) -> Int \{ x }\n").unwrap()
+    fs.write("{dir}/src/zzb.bl", "pub fn zz_parse(x: Int) -> Int \{ x + 1 }\n").unwrap()
+    fs.write("{dir}/src/zzc.bl", "import zzb.\{zz_parse}\npub fn zz_use(x: Int) -> Int \{ zz_parse(x) }\n").unwrap()
+    let main_p = "{dir}/src/main.bl"
+    typecheck_source(main_p, "import zza.\{zz_parse}\nimport zzc.\{zz_use}\nfn main() \{ let _ = zz_parse(1)\n    let _ = zz_use(2) }\n")
+
+    assert_resolved(resolutions(main_p), "zz_parse", "zz_parse@{dir}/src/zza.bl:1")
+    assert_resolved(resolutions("{dir}/src/zzc.bl"), "zz_parse", "zz_parse@{dir}/src/zzb.bl:1")
+    process.run("sh", ["-c", "rm -rf {dir}"])?
+}
+
+test "an enum variant constructor records the variant's declaration" {
+    let p = "/tmp/zz_cr_variant.bl"
+    let src = "type ZzTag \{\n    ZzA(Int)\n    ZzB\n}\nfn main() \{\n    let _ = ZzTag.ZzA(1)\n}\n"
+    typecheck_source(p, src)
+    assert_resolved(resolutions(p), "ZzTag.ZzA", "ZzA@{p}:2")
+}
+
+// The arm, not the enum. Two enums may declare one variant name, and the record that
+// answers with the enum is first-declared-wins across the whole program -- so it hands both
+// constructors the same answer, which is the confusion a recorded fact exists to end.
+test "two enums sharing a variant name each record their own arm" {
+    let p = "/tmp/zz_cr_variant_shared.bl"
+    let src = "type ZzOne \{\n    ZzShared(Int)\n}\ntype ZzTwo \{\n    ZzShared(Int)\n}\nfn main() \{\n    let _ = ZzOne.ZzShared(1)\n    let _ = ZzTwo.ZzShared(2)\n}\n"
+    typecheck_source(p, src)
+    let got = resolutions(p)
+    assert_resolved(got, "ZzOne.ZzShared", "ZzShared@{p}:2")
+    assert_resolved(got, "ZzTwo.ZzShared", "ZzShared@{p}:5")
+}
+
+// A variant written without its enum reaches the same arm the qualified form reaches. The
+// spec lets a variant name stand alone when it names one arm program-wide, so the two
+// spellings are one construction and the record has to answer the same declaration for
+// both -- a later stage that reads the arm can then build the payload from the declaration
+// it holds, instead of asking a second resolver what the bare name meant.
+test "a bare variant construction records the arm the qualified form records" {
+    let p = "/tmp/zz_cr_variant_bare.bl"
+    let src = "type ZzKind \{\n    ZzOnly(Int)\n    ZzNone\n}\nfn main() \{\n    let _ = ZzOnly(1)\n}\n"
+    typecheck_source(p, src)
+    assert_resolved(resolutions(p), "ZzOnly", "ZzOnly@{p}:2")
+}
+
+// A newtype spells its type and its one arm alike, so the name reaches two declarations at
+// once. The construction is still the arm's: the type declares no callable of that name.
+test "a bare newtype construction records the arm and not the type" {
+    let p = "/tmp/zz_cr_variant_newtype.bl"
+    let src = "type ZzOnce \{\n    ZzOnce(Int)\n}\nfn main() \{\n    let _ = ZzOnce(1)\n}\n"
+    typecheck_source(p, src)
+    assert_resolved(resolutions(p), "ZzOnce", "ZzOnce@{p}:2")
+}
+
+// Brackets after a callee are its type-argument list (03_types.md:1297), so a call that
+// writes them checks clean. A value in the brackets is NoIndexOperator (03_types.md §3.4),
+// and a list the callee has no parameters for is rejected before codegen.
+
+fn count_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            if d.name == name { n = n + 1 }
+        }
+    }
+    n
+}
+
+// Someone who wrote brackets after a value meant indexing, so each of these diagnostics must
+// name the repair that exists for that: element access through `.get(...)`.
+fn help_of(name: Str) -> Str {
+    for d in diag_entries {
+        if d.name == name { return d.help }
+    }
+    ""
+}
+
+fn notes_of(name: Str) -> Str {
+    for d in diag_entries {
+        if d.name == name { return d.notes.join("\n") }
+    }
+    ""
+}
+
+fn report(label: Str) ! IO.Print {
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("  [{label}] diagnostics:")
+        for e in errs { io.println("    {e}") }
+    }
+}
+
+test "a method call carrying bracketed type arguments is accepted" {
+    typecheck_source("build/tc_cs_targs_method.bl", #"import blink.ffi
+fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[U8] = scope.alloc[U8]()
+        let _ = p
+    }
+}
+"#)
+    report("method")
+    assert(error_messages().len() == 0)
+}
+
+test "a free function call carrying bracketed type arguments is accepted" {
+    typecheck_source("build/tc_cs_targs_free.bl", #"fn make[T]() -> Int { 0 }
+fn main() {
+    let v = make[Int]()
+    let _ = v
+}
+"#)
+    report("free fn")
+    assert(error_messages().len() == 0)
+}
+
+test "the same call typed from its annotation instead is accepted" {
+    typecheck_source("build/tc_cs_targs_annotated.bl", #"import blink.ffi
+fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[U8] = scope.alloc()
+        let _ = p
+    }
+}
+"#)
+    report("annotated")
+    assert(count_named("TypeArgArity") == 0)
+    assert(error_messages().len() == 0)
+}
+
+test "a literal in call brackets is NoIndexOperator with a note that names .get" {
+    typecheck_source("build/tc_cs_targs_index.bl", #"fn a() -> Int { 1 }
+fn b() -> Int { 2 }
+fn main() {
+    let fns: List[fn() -> Int] = [a, b]
+    let v = fns[0]()
+    let _ = v
+}
+"#)
+    report("index call")
+    assert(count_named("NoIndexOperator") == 1)
+    assert(error_messages().len() == 1)
+    assert(notes_of("NoIndexOperator").contains("`fns.get(0)` returns an `Option`"))
+}
+
+test "a type name in call brackets names the type even when a local shadows it" {
+    typecheck_source("build/tc_cs_targs_shadow.bl", #"type Slot { n: Int }
+fn a() -> Int { 1 }
+fn main() {
+    let Slot = 0
+    let fns: List[fn() -> Int] = [a]
+    let v = fns[Slot]()
+    let _ = v
+}
+"#)
+    report("shadowed type name")
+    assert(count_named("TypeArgArity") == 1)
+    assert(count_named("UnknownType") == 0)
+    assert(help_of("TypeArgArity").contains("`.get("))
+}
+
+test "the retired code's explanation names the codes that replace it" {
+    let text = diag_explain("E0307")
+    assert(text.contains("retired"))
+    assert(text.contains("TypeArgArity (E0303)"))
+    assert(text.contains("NoIndexOperator (E0313)"))
+    assert(text.contains("TypeArgsWithoutCall (E0314)"))
+}
+
+test "the explanations of E0303 and E0314 describe a list at a call" {
+    let arity = diag_explain(TYPE_ARG_ARITY)
+    assert(arity.contains("At a call head"))
+    assert(arity.contains("decode[Forecast, Str](body)"))
+    let no_call = diag_explain(TYPE_ARGS_WITHOUT_CALL)
+    assert(no_call.contains("let f = identity[Int]"))
+}
+
+// A call `T.name()` of a name that `T` does not declare is E0505 at its own site
+// (sections/05_memory_compile_errors.md §6.3.3). The qualifier names a type, not a value, so
+// it is no poison receiver, and an earlier error in the program does not take the report
+// away. A qualifier that an error left with no type is poison and gets no second report, and
+// so does a call on the result of a failed call: a poison receiver is not an unknown receiver
+// and gets no diagnostic (§6.3.3, §6.3.5).
+
+// Each error as "name line:col: message", in report order.
+fn undeclared_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_undeclared_static_call_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.line}:{d.col}: {d.message}")
+        }
+    }
+    out
+}
+
+// The report is on the member name, after `{ty}.`.
+fn undeclared(at: Str, ty: Str, name: Str) -> Str {
+    "UnresolvedMethod {at}: no member `{name}` on type `{ty}`"
+}
+
+test "two undeclared static calls on two types get a report each" {
+    let src = "fn main() \{\n    let _a = Bytes.nope(1)\n    let _b = Str.other(1)\n}\n"
+    assert_eq(undeclared_errors_of(src), [undeclared("2:20", "Bytes", "nope"), undeclared("3:18", "Str", "other")])
+}
+
+test "two undeclared static calls on one type in two fns get a report each" {
+    let src = "fn first() \{\n    let _a = Bytes.nope(1)\n}\nfn main() \{\n    first()\n    let _b = Bytes.other(1)\n}\n"
+    assert_eq(undeclared_errors_of(src), [undeclared("2:20", "Bytes", "nope"), undeclared("6:20", "Bytes", "other")])
+}
+
+test "an unrelated type error does not take the reports of undeclared static calls away" {
+    let src = "fn main() \{\n    let _a = Bytes.nope(1)\n    let _b = Str.other(1)\n    let _x: Int = \"s\"\n}\n"
+    let got = undeclared_errors_of(src)
+    assert_eq(got.len(), 3)
+    assert(got.contains(undeclared("2:20", "Bytes", "nope")), got.join("; "))
+    assert(got.contains(undeclared("3:18", "Str", "other")), got.join("; "))
+    assert(got.contains("TypeError 4:5: variable `_x`: declared type Int but got Str"), got.join("; "))
+}
+
+test "an undeclared static call on a user type gets a report after another one" {
+    let src = "type StaticK \{\n    a: Int\n}\nfn main() \{\n    let _a = StaticK.zed(1)\n    let _b = StaticK.other(1)\n}\n"
+    let got = undeclared_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("UnresolvedMethod 5:22: "), got.join("; "))
+    assert(got.get(1).unwrap().starts_with("UnresolvedMethod 6:22: "), got.join("; "))
+}
+
+test "a qualifier that names no type gets one report and the next static call gets its own" {
+    let src = "fn main() \{\n    let _a = NoSuchStaticType.nope(1)\n    let _b = Bytes.other(1)\n}\n"
+    assert_eq(undeclared_errors_of(src), ["UndefinedVariable 2:14: undefined variable `NoSuchStaticType`", undeclared("3:20", "Bytes", "other")])
+}
+
+test "a local that hides a type name and holds an error is poison, not a type qualifier" {
+    let src = "fn main() \{\n    let Bytes = undefined_thing\n    let _a = Bytes.nope(1)\n}\n"
+    assert_eq(undeclared_errors_of(src), ["UndefinedVariable 2:17: undefined variable `undefined_thing`"])
+}
+
+test "a method call on the result of an undeclared static call gets no second report" {
+    let src = "fn main() ! IO \{\n    let c = Bytes.from_list([1, 2])\n    io.println(\"\{c.len()}\")\n}\n"
+    assert_eq(undeclared_errors_of(src), [undeclared("2:19", "Bytes", "from_list")])
+}
+
+test "an undeclared static call does not take the report of a later call on a receiver with no known type" {
+    let src = "fn main() \{\n    let _a = Bytes.nope(1)\n    let _n = [].get(0).unwrap().len()\n}\n"
+    assert_eq(undeclared_errors_of(src), ["CannotInferType 3:14: cannot infer a type for this value: it is left under-determined", undeclared("2:20", "Bytes", "nope")])
+}
+
+test "an undeclared static call with an undefined argument gets both reports" {
+    let src = "fn main() \{\n    let _a = Bytes.nope(undefined_arg)\n}\n"
+    let got = undeclared_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.contains("UndefinedVariable 2:25: undefined variable `undefined_arg`"), got.join("; "))
+    assert(got.contains(undeclared("2:20", "Bytes", "nope")), got.join("; "))
+}
+
+test "a type parameter that shares a name with a declared type is not a type qualifier" {
+    let src = "type StaticT \{\n    a: Int\n}\ntrait StaticZero \{\n    fn zero() -> Self\n}\nfn f[StaticT: StaticZero]() -> StaticT \{\n    StaticT.nope()\n}\nfn main() \{\n    let _x: Int = \"s\"\n}\n"
+    let got = undeclared_errors_of(src)
+    assert(got.contains("UnresolvedMethod 8:5: type parameter `StaticT` is bounded by StaticZero, and none of them declares `nope`"), got.join("; "))
+    assert(got.contains("TypeError 11:5: variable `_x`: declared type Int but got Str"), got.join("; "))
+}
+
+test "an undeclared call through a trait name and one through a type name get a report each" {
+    let src = "fn main() \{\n    let _a = Display.nope(1)\n    let _b = Bytes.other(1)\n}\n"
+    assert_eq(undeclared_errors_of(src), ["UnresolvedMethod 2:14: trait `Display` does not define method `nope`", undeclared("3:20", "Bytes", "other")])
+}
+
+test "an undeclared member of a handle and an undeclared static call get a report each" {
+    let src = "fn main() ! IO \{\n    io.nope()\n    let _b = Bytes.other(1)\n}\n"
+    let got = undeclared_errors_of(src)
+    assert_eq(got.len(), 2)
+    assert(got.contains("UnresolvedMethod 2:8: no member `nope` on module `io`"), got.join("; "))
+    assert(got.contains(undeclared("3:20", "Bytes", "other")), got.join("; "))
+}
+
+let PKG = "build/tc_undeclared_static_call_pkg"
+
+test "undeclared static calls in an imported module and in the main module get a report each" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let _mk = process.run("mkdir", ["-p", "{PKG}/src"]).unwrap()
+        fs.write("{PKG}/blink.toml", "[package]\nname = \"tcundeclaredstatic\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{PKG}/src/helper.bl", "pub fn h() -> Int \{\n    let _a = Bytes.nope(1)\n    let _b = Str.other(1)\n    1\n}\n").unwrap()
+        fs.write("{PKG}/src/main.bl", "import helper.\{h}\nfn main() \{\n    let _x = h()\n    let _c = Bytes.third(1)\n}\n").unwrap()
+        init_embedded_stdlib()
+        diag_reset()
+        let program = compile_to_program("{PKG}/src/main.bl", 1)
+        check_types(program)
+        let mut got: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { got.push("{d.name} {d.file}:{d.line}:{d.col}: {d.message}") }
+        }
+        let _rm = process.run("rm", ["-rf", PKG]).unwrap()
+        assert_eq(got.len(), 3)
+        assert(got.contains("UnresolvedMethod {PKG}/src/helper.bl:2:20: no member `nope` on type `Bytes`"), got.join("; "))
+        assert(got.contains("UnresolvedMethod {PKG}/src/helper.bl:3:18: no member `other` on type `Str`"), got.join("; "))
+        assert(got.contains("UnresolvedMethod {PKG}/src/main.bl:4:20: no member `third` on type `Bytes`"), got.join("; "))
+    }
+}
+
+// `List[T].contains` is a linear scan over `==`, so it needs `T: Eq` (sections/03_types.md,
+// *The `Contains` Trait* and *Container Equality*). A struct, enum, nested collection,
+// Option or tuple element is accepted when it is `Eq`, and refused when it is not.
+//
+// The refusal stays in typecheck, at the call, so it names a line of Blink and the element
+// type that has no `==`. A refusal left to codegen would come with no source location worth
+// reading, and an acceptance with no `==` behind it would answer from addresses.
+//
+// The rows below fix both halves: what is refused, and what must keep working.
+
+fn probe_list_contains(stem: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "/tmp/zz_lc_{stem}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out = out.concat("{d.name}: {d.message}\n") }
+        }
+        out
+    }
+}
+
+fn assert_refused(stem: Str, src: Str, want_type: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let errs = probe_list_contains(stem, src)
+    let want = "UnresolvedMethod: unresolved method `.contains` on type {want_type}"
+    if !errs.contains(want) { io.println("FAIL: {stem}: want '{want}', got:\n{errs}") }
+    assert(errs.contains(want))
+}
+
+fn assert_accepted(stem: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    let errs = probe_list_contains(stem, src)
+    if errs != "" { io.println("FAIL: {stem}: unexpected diagnostics:\n{errs}") }
+    assert(errs == "")
+}
+
+fn struct_src() -> Str {
+    #"type Pt { x: Int }
+
+fn main() {
+    let xs: List[Pt] = [Pt { x: 1 }]
+    let hit = xs.contains(Pt { x: 1 })
+    io.println("{hit}")
+}
+"#
+}
+
+fn enum_src() -> Str {
+    #"type Tag {
+    A
+    B
+}
+
+fn main() {
+    let xs: List[Tag] = [Tag.A]
+    let hit = xs.contains(Tag.B)
+    io.println("{hit}")
+}
+"#
+}
+
+fn nested_list_src() -> Str {
+    #"fn main() {
+    let xs: List[List[Int]] = [[1, 2]]
+    let hit = xs.contains([1, 2])
+    io.println("{hit}")
+}
+"#
+}
+
+fn nested_map_src() -> Str {
+    #"fn main() {
+    let m: Map[Str, Int] = Map()
+    let xs: List[Map[Str, Int]] = [m]
+    let hit = xs.contains(m)
+    io.println("{hit}")
+}
+"#
+}
+
+fn nested_set_src() -> Str {
+    #"fn main() {
+    let s: Set[Str] = Set()
+    let xs: List[Set[Str]] = [s]
+    let hit = xs.contains(s)
+    io.println("{hit}")
+}
+"#
+}
+
+fn option_src() -> Str {
+    #"fn main() {
+    let xs: List[Option[Int]] = [Some(1)]
+    let hit = xs.contains(Some(1))
+    io.println("{hit}")
+}
+"#
+}
+
+fn tuple_src() -> Str {
+    #"fn main() {
+    let xs: List[(Int, Int)] = [(1, 2)]
+    let hit = xs.contains((1, 2))
+    io.println("{hit}")
+}
+"#
+}
+
+fn primitives_src() -> Str {
+    #"fn main() {
+    let ints = [1, 2, 3]
+    let bools = [true, false]
+    let strs = ["a", "b"]
+    let floats = [1.5, 2.5]
+    io.println("{ints.contains(2)} {bools.contains(true)} {strs.contains("a")} {floats.contains(1.5)}")
+}
+"#
+}
+
+// The refusal is about List's linear scan over `==`. A Set hashes its elements and a Map
+// looks its key up, so neither is reached by this rule and neither may be broken by it.
+fn other_receivers_src() -> Str {
+    #"type Pt { x: Int }
+
+fn main() {
+    let s: Set[Str] = Set()
+    let m: Map[Str, Int] = Map()
+    let text = "hello"
+    io.println("{s.contains("a")} {m.contains("k")} {text.contains("ell")}")
+}
+"#
+}
+
+fn qualified_src() -> Str {
+    #"type Pt { x: Int }
+
+fn main() {
+    let xs: List[Pt] = [Pt { x: 1 }]
+    let hit = ListOps.contains(xs, Pt { x: 1 })
+    io.println("{hit}")
+}
+"#
+}
+
+fn derived_struct_src() -> Str {
+    #"@derive(Eq)
+type Pt { x: Int }
+
+fn main() {
+    let xs: List[Pt] = [Pt { x: 1 }]
+    let hit = xs.contains(Pt { x: 1 })
+    io.println("{hit}")
+}
+"#
+}
+
+fn nested_struct_src() -> Str {
+    #"type Pt { x: Int }
+
+fn main() {
+    let xs: List[List[Pt]] = [[Pt { x: 1 }]]
+    let hit = xs.contains([Pt { x: 1 }])
+    io.println("{hit}")
+}
+"#
+}
+
+fn payload_enum_src() -> Str {
+    #"type Pt { x: Int }
+
+type Holder {
+    Empty
+    Full(p: Pt)
+}
+
+fn main() {
+    let xs: List[Holder] = [Holder.Empty]
+    let hit = xs.contains(Holder.Empty)
+    io.println("{hit}")
+}
+"#
+}
+
+fn generic_src() -> Str {
+    #"fn has[T](xs: List[T], x: T) -> Bool {
+    xs.contains(x)
+}
+
+fn main() {
+    io.println("{has([1], 1)}")
+}
+"#
+}
+
+fn generic_eq_src() -> Str {
+    #"fn has[T: Eq](xs: List[T], x: T) -> Bool {
+    xs.contains(x)
+}
+
+fn main() {
+    io.println("{has([1], 1)}")
+}
+"#
+}
+
+test "a list of structs with no Eq refuses contains" {
+    assert_refused("struct", struct_src(), "List[Pt]")
+}
+
+test "a list of payload-free enums answers contains" {
+    assert_accepted("enum", enum_src())
+}
+
+test "a list of lists answers contains" {
+    assert_accepted("nested_list", nested_list_src())
+}
+
+test "a list of maps answers contains" {
+    assert_accepted("nested_map", nested_map_src())
+}
+
+test "a list of sets answers contains" {
+    assert_accepted("nested_set", nested_set_src())
+}
+
+test "a list of options answers contains" {
+    assert_accepted("option", option_src())
+}
+
+test "a list of tuples answers contains" {
+    assert_accepted("tuple", tuple_src())
+}
+
+test "a list of structs that derive Eq answers contains" {
+    assert_accepted("derived_struct", derived_struct_src())
+}
+
+// The element is asked through every type it is built from, so a struct with no `Eq`
+// two lists down is still the reason.
+test "a list of lists of structs with no Eq refuses contains" {
+    assert_refused("nested_struct", nested_struct_src(), "List[List[Pt]]")
+}
+
+test "a list of enums whose payload has no Eq refuses contains" {
+    assert_refused("payload_enum", payload_enum_src(), "List[Holder]")
+}
+
+test "a list over a type parameter needs the Eq bound for contains" {
+    assert_refused("generic", generic_src(), "List[T]")
+    assert_accepted("generic_eq", generic_eq_src())
+}
+
+// `ListOps.contains(xs, v)` denotes the same call as `xs.contains(v)`. A rule that only one
+// of the two spellings carries is not a rule; it is a spelling the program picks to opt out.
+test "the qualified spelling refuses the same element types" {
+    assert_refused("qualified", qualified_src(), "List[Pt]")
+}
+
+// The other half of the rule. Widening the element types must not cost the four the spec
+// always allowed.
+test "the four primitive element types still answer contains" {
+    assert_accepted("primitives", primitives_src())
+}
+
+test "Set, Map and Str keep their own contains" {
+    assert_accepted("other_receivers", other_receivers_src())
+}
+
+// A method call is a call against a declared signature, so it owes the signature its argument
+// count exactly as a free function call does (sections/02_syntax.md 2.13, Extent of
+// enforcement: method calls included). The count excludes the receiver, and a keyword
+// parameter with a default may be left out. Each path a method call can resolve through is
+// a row here, because each one used to reach the argument check without the count, and a
+// wrong count then passed `blink check` and broke the build.
+
+// Everything that is not a warning, as `code: message` lines.
+fn coded_problems_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity != "warning" { out = out.concat("{d.code}: {d.message}\n") }
+    }
+    out
+}
+
+fn assert_eq_str(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got '{got}' want '{want}'") }
+    assert_eq(got, want)
+}
+
+fn scale_decls() -> Str {
+    #"trait Sc { fn scale(self, factor: Int, by: Int) -> Int }
+trait Kw { fn kscale(self, factor: Int, -- k: Int, d: Int = 1) -> Int }
+trait Mk { fn make_one(v: Int) -> Self }
+type Box { w: Int }
+impl Sc for Box {
+    fn scale(self, factor: Int, by: Int) -> Int { self.w * factor * by }
+}
+impl Kw for Box {
+    fn kscale(self, factor: Int, -- k: Int, d: Int = 1) -> Int { self.w * factor * k * d }
+}
+impl Mk for Box {
+    fn make_one(v: Int) -> Box { Box { w: v } }
+}
+type Pair[T] { a: T }
+impl[T] Sc for Pair[T] {
+    fn scale(self, factor: Int, by: Int) -> Int {
+        let _ = self.a
+        factor * by
+    }
+}
+impl Sc for Int {
+    fn scale(self, factor: Int, by: Int) -> Int { self * factor * by }
+}
+fn Box_grow(b: Box, n: Int) -> Int { b.w + n }
+fn Box_make(v: Int) -> Box { Box { w: v } }
+effect Lg { effect Put { fn put(s: Str) -> Int } }
+"#
+}
+
+fn check_method_call(name: Str, body: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let _p = typecheck_program("build/mcarity_{name}.bl", scale_decls().concat(body))
+    coded_problems_reported()
+}
+
+fn in_main(stmt: Str) -> Str {
+    "fn main() \{\n    let b = Box \{ w: 2 \}\n    let p = Pair \{ a: 1 \}\n    let x = 3\n    {stmt}\n    let _ = b.w + p.a + x\n\}\n"
+}
+
+fn expect_one(label: Str, got: Str, want: Str) ! IO.Print {
+    assert_eq_str(label, got, "E0300: {want}\n")
+}
+
+test "a trait impl method on a struct receiver checks its count" {
+    expect_one("too few", check_method_call("impl_few", in_main("let _ = b.scale(1)")), "method `Box.scale` expects 2 argument(s), got 1")
+    expect_one("too many", check_method_call("impl_many", in_main("let _ = b.scale(1, 2, 3)")), "method `Box.scale` expects 2 argument(s), got 3")
+}
+
+test "a method of a generic impl checks its count" {
+    expect_one("too few", check_method_call("gen_few", in_main("let _ = p.scale(1)")), "method `Pair.scale` expects 2 argument(s), got 1")
+    expect_one("too many", check_method_call("gen_many", in_main("let _ = p.scale(1, 2, 3)")), "method `Pair.scale` expects 2 argument(s), got 3")
+}
+
+test "a user impl method on a builtin receiver checks its count" {
+    expect_one("too few", check_method_call("int_few", in_main("let _ = x.scale(1)")), "method `Int.scale` expects 2 argument(s), got 1")
+    expect_one("too many", check_method_call("int_many", in_main("let _ = x.scale(1, 2, 3)")), "method `Int.scale` expects 2 argument(s), got 3")
+}
+
+test "a method called through a bounded type parameter checks its count" {
+    let few = "fn g[T: Sc](t: T) -> Int \{ t.scale(1) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    let many = "fn g[T: Sc](t: T) -> Int \{ t.scale(1, 2, 3) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    expect_one("too few", check_method_call("bound_few", few), "method `Sc.scale` expects 2 argument(s), got 1")
+    expect_one("too many", check_method_call("bound_many", many), "method `Sc.scale` expects 2 argument(s), got 3")
+}
+
+test "a Type_method fn called as a method checks its count" {
+    expect_one("too few", check_method_call("tm_few", in_main("let _ = b.grow()")), "method `Box.grow` expects 1 argument(s), got 0")
+    expect_one("too many", check_method_call("tm_many", in_main("let _ = b.grow(1, 2)")), "method `Box.grow` expects 1 argument(s), got 2")
+}
+
+test "a Type_method fn called on the type checks its count" {
+    expect_one("too few", check_method_call("tms_few", in_main("let _ = Box.make()")), "function `Box.make` expects 1 argument(s), got 0")
+    expect_one("too many", check_method_call("tms_many", in_main("let _ = Box.make(1, 2)")), "function `Box.make` expects 1 argument(s), got 2")
+}
+
+test "a trait's associated function called on the type checks its count" {
+    expect_one("too few", check_method_call("assoc_few", in_main("let _ = Box.make_one()")), "function `Box.make_one` expects 1 argument(s), got 0")
+    expect_one("too many", check_method_call("assoc_many", in_main("let _ = Box.make_one(1, 2)")), "function `Box.make_one` expects 1 argument(s), got 2")
+}
+
+test "a qualified trait call checks its count including the receiver" {
+    expect_one("too few", check_method_call("q_few", in_main("let _ = Sc.scale(b, 1)")), "qualified trait call `Sc.scale` expects 3 argument(s) including the receiver, got 2")
+    expect_one("too many", check_method_call("q_many", in_main("let _ = Sc.scale(b, 1, 2, 3)")), "qualified trait call `Sc.scale` expects 3 argument(s) including the receiver, got 4")
+}
+
+test "a qualified trait call on a bounded receiver follows the keyword rules and counts the receiver" {
+    let ok = "fn g[T: Kw](t: T) -> Int \{ Kw.kscale(t, 1, k: 2) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    assert_eq_str("omitted default", check_method_call("qb_ok", ok), "")
+    let few = "fn g[T: Kw](t: T) -> Int \{ Kw.kscale(t, k: 2) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    expect_one("too few", check_method_call("qb_few", few), "qualified trait call `Kw.kscale` expects 4 argument(s) including the receiver, got 2")
+    let miss = "fn g[T: Kw](t: T) -> Int \{ Kw.kscale(t, 1) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    assert_eq_str("missing keyword", check_method_call("qb_miss", miss), "E0510: keyword argument `k` is missing from the call to `Kw.kscale`\n")
+}
+
+test "an effect operation checks its count" {
+    let few = "fn f() -> Int ! Lg.Put \{ lg.put() \}\nfn main() \{ \}\n"
+    let many = "fn f() -> Int ! Lg.Put \{ lg.put(\"a\", \"b\") \}\nfn main() \{ \}\n"
+    expect_one("too few", check_method_call("eff_few", few), "function `lg.put` expects 1 argument(s), got 0")
+    expect_one("too many", check_method_call("eff_many", many), "function `lg.put` expects 1 argument(s), got 2")
+}
+
+test "a keyword-parameter method missing its positional argument is an arity mistake" {
+    expect_one("on the struct", check_method_call("kw_nopos", in_main("let _ = b.kscale(k: 2)")), "method `Box.kscale` expects 3 argument(s), got 1")
+    let bound = "fn g[T: Kw](t: T) -> Int \{ t.kscale(k: 2) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    expect_one("through a bound", check_method_call("kw_bound_nopos", bound), "method `Kw.kscale` expects 3 argument(s), got 1")
+}
+
+test "a missing keyword argument stays a keyword report" {
+    let got = check_method_call("kw_miss", in_main("let _ = b.kscale(1)"))
+    assert_eq_str("on the struct", got, "E0510: keyword argument `k` is missing from the call to `Box.kscale`\n")
+    let bound = "fn g[T: Kw](t: T) -> Int \{ t.kscale(1) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    assert_eq_str("through a bound", check_method_call("kw_bound_miss", bound), "E0510: keyword argument `k` is missing from the call to `Kw.kscale`\n")
+}
+
+test "a call with the exact count, or an omitted defaulted keyword, is accepted" {
+    let body = in_main("let _ = b.scale(1, 2) + p.scale(1, 2) + x.scale(1, 2) + b.kscale(1, k: 2) + b.kscale(1, k: 2, d: 3) + b.grow(1) + Box.make(1).w + Box.make_one(1).w + Sc.scale(b, 1, 2)")
+    assert_eq_str("concrete receivers", check_method_call("exact", body), "")
+    let bound = "fn g[T: Sc + Kw](t: T) -> Int \{ t.scale(1, 2) + t.kscale(1, k: 2) + t.kscale(1, k: 2, d: 3) \}\nfn main() \{ let _ = g(Box \{ w: 1 \}) \}\n"
+    assert_eq_str("through a bound", check_method_call("exact_bound", bound), "")
+    let eff = "fn f() -> Int ! Lg.Put \{ lg.put(\"a\") \}\nfn main() \{ \}\n"
+    assert_eq_str("an effect operation", check_method_call("exact_eff", eff), "")
+}
+
+// A label that names no parameter is its own mistake, and the argument written positionally
+// beside it is still checked against its parameter.
+test "a bogus label on a method call is reported and the positional argument is still checked" {
+    let got = check_method_call("bogus_label", in_main("let _ = b.scale(\"s\", bogus: 1)"))
+    assert(got.contains("E0511: `bogus` names no keyword parameter of `Box.scale`\n"))
+    assert(got.contains("E0300: argument 1 of `Box.scale` expects Int, got Str\n"))
+}
+
+test "a method call whose labels name no parameter of an all-positional signature is E0511" {
+    let src = "trait Scalable \{ fn scale2(self, factor: Int, label: Str) -> Int \}\nimpl Scalable for Box \{\n    fn scale2(self, factor: Int, label: Str) -> Int \{ self.w * factor + label.len() \}\n\}\n".concat(in_main("let _ = b.scale2(nosuch: \"s\", label: \"x\")"))
+    assert_eq_str("whole report", check_method_call("bogus_all_positional", src), "E0511: `nosuch` names no keyword parameter of `Box.scale2`\n")
+}
+
+// Five rules the compiler has always had, reported by the phase that owns them.
+//
+// Each of these was written as an emitter inside the old back end, so a program only heard
+// about the mistake if it got that far, and `blink check` — which stops before codegen —
+// passed it. The back end is gone, and with it went the reports; the diagnostic index still
+// carries all five codes, so `blink explain` describes rules nothing enforced.
+//
+// Every one of them is decidable from the call's shape and the signature it names, which
+// typecheck already has in hand. Nothing here changes which programs are legal: these are the
+// same refusals, moved to the phase that can make them.
+
+fn run_probe(stem: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        0
+    }
+}
+
+// The error names a source draws, joined, so a row states the whole answer instead of
+// asserting one entry sits somewhere among others.
+fn probe_error_names(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let _r = run_probe(stem, src)
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out = "{out}{d.name} " }
+    }
+    out.trim()
+}
+
+fn probe_warning_names(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let _r = run_probe(stem, src)
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "warning" { out = "{out}{d.name} " }
+    }
+    out.trim()
+}
+
+// The help of the first error a source draws. A code alone does not say whether the repair
+// it offers is one the author can write down.
+fn probe_first_help(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let _r = run_probe(stem, src)
+    for d in diag_entries {
+        if d.severity == "error" { return d.help }
+    }
+    ""
+}
+
+
+fn unknown_label_src() -> Str {
+    #"fn greet(name: Str, greeting: Str) -> Str { "{greeting}, {name}" }
+
+fn main() {
+    io.println(greet("ada", salutation: "hello"))
+}
+"#
+}
+
+fn positional_after_named_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, from: 1, 2)}")
+}
+"#
+}
+
+fn repeated_label_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, from: 1, from: 2)}")
+}
+"#
+}
+
+fn keyword_args_in_order_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, to: 2, from: 1)}")
+}
+"#
+}
+
+fn unlabeled_keyword_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, 1, 2)}")
+}
+"#
+}
+
+fn missing_keyword_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, from: 1)}")
+}
+"#
+}
+
+fn unknown_keyword_label_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(300, frm: 1, to: 2)}")
+}
+"#
+}
+
+fn label_on_positional_src() -> Str {
+    #"fn transfer(amount: Int, -- from: Int, to: Int) -> Int { amount + from + to }
+
+fn main() {
+    io.println("{transfer(amount: 300, from: 1, to: 2)}")
+}
+"#
+}
+
+fn method_unlabeled_keyword_src() -> Str {
+    #"trait Transfers {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int
+}
+
+type Bank {
+    total: Int
+}
+
+impl Transfers for Bank {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int { amount + from + to + self.total }
+}
+
+fn main() {
+    let b = Bank { total: 0 }
+    io.println("{b.transfer(300, 1, 2)}")
+}
+"#
+}
+
+fn method_label_on_positional_src() -> Str {
+    #"trait Transfers {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int
+}
+
+type Bank {
+    total: Int
+}
+
+impl Transfers for Bank {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int { amount + from + to + self.total }
+}
+
+fn main() {
+    let b = Bank { total: 0 }
+    io.println("{b.transfer(amount: 300, from: 1, to: 2)}")
+}
+"#
+}
+
+fn struct_literal_field_labels_src() -> Str {
+    #"type Point {
+    x: Int,
+    y: Int
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    io.println("{p.x + p.y}")
+}
+"#
+}
+
+
+fn method_unknown_keyword_label_src() -> Str {
+    #"trait Transfers {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int
+}
+
+type Bank {
+    total: Int
+}
+
+impl Transfers for Bank {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int { amount + from + to + self.total }
+}
+
+fn main() {
+    let b = Bank { total: 0 }
+    io.println("{b.transfer(300, frm: 1, to: 2)}")
+}
+"#
+}
+
+fn method_keyword_args_in_order_src() -> Str {
+    #"trait Transfers {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int
+}
+
+type Bank {
+    total: Int
+}
+
+impl Transfers for Bank {
+    fn transfer(self, amount: Int, -- from: Int, to: Int) -> Int { amount + from + to + self.total }
+}
+
+fn main() {
+    let b = Bank { total: 0 }
+    io.println("{b.transfer(300, to: 2, from: 1)}")
+}
+"#
+}
+
+fn generic_fn_as_value_src() -> Str {
+    #"fn identity[T](x: T) -> T { x }
+
+fn apply(f: fn(Int) -> Int, v: Int) -> Int { f(v) }
+
+fn main() {
+    io.println("{apply(identity, 3)}")
+}
+"#
+}
+
+fn generic_fn_annotated_let_src() -> Str {
+    #"fn identity[T](x: T) -> T { x }
+
+fn main() {
+    let g: fn(Str) -> Str = identity
+    io.println(g("ada"))
+}
+"#
+}
+
+fn generic_fn_unpinned_let_src() -> Str {
+    #"fn identity[T](x: T) -> T { x }
+
+fn main() {
+    let f = identity
+    io.println("bound")
+}
+"#
+}
+
+fn concrete_fn_as_value_src() -> Str {
+    #"fn bump(x: Int) -> Int { x + 1 }
+
+fn apply(f: fn(Int) -> Int, v: Int) -> Int { f(v) }
+
+fn main() {
+    io.println("{apply(bump, 3)}")
+}
+"#
+}
+
+fn ffi_scope_as_let_src() -> Str {
+    #"fn main() {
+    let arena = ffi.scope()
+    io.println("made one")
+}
+"#
+}
+
+fn ffi_scope_as_resource_src() -> Str {
+    #"fn main() {
+    with ffi.scope() as scope {
+        io.println("made one")
+    }
+}
+"#
+}
+
+fn ffi_scope_as_param_src() -> Str {
+    #"fn takes(s: FfiScope) -> Int {
+    1
+}
+
+fn main() {
+    io.println("hi")
+}
+"#
+}
+
+fn ffi_scope_as_return_src() -> Str {
+    #"trait Maker {
+    fn make(self) -> FfiScope
+}
+
+fn main() {
+    io.println("hi")
+}
+"#
+}
+
+fn ffi_scope_as_field_src() -> Str {
+    #"type Holder {
+    s: FfiScope
+}
+
+fn main() {
+    io.println("hi")
+}
+"#
+}
+
+fn ffi_scope_as_type_arg_src() -> Str {
+    #"fn takes(xs: List[FfiScope]) -> Int {
+    xs.len()
+}
+
+fn main() {
+    io.println("hi")
+}
+"#
+}
+
+fn template_raw_src() -> Str {
+    #"fn run(_t: Template[IO]) -> Int {
+    1
+}
+
+fn main() {
+    let table = "items"
+    let n = run("select * from {Raw(table)}")
+    io.println("{n}")
+}
+"#
+}
+
+fn template_raw_trusted_src() -> Str {
+    #"fn run(_t: Template[IO]) -> Int {
+    1
+}
+
+@trusted(audit: "AUDIT-1")
+fn go() -> Int {
+    let table = "items"
+    run("select * from {Raw(table)}")
+}
+
+fn main() {
+    io.println("{go()}")
+}
+"#
+}
+
+fn template_raw_through_binding_src() -> Str {
+    #"fn run(_t: Template[IO]) -> Int {
+    1
+}
+
+fn main() {
+    let table = "items"
+    let marked = Raw(table)
+    let n = run("select * from {marked}")
+    io.println("{n}")
+}
+"#
+}
+
+fn raw_as_str_src() -> Str {
+    #"fn main() {
+    let table = "items"
+    let s: Str = Raw(table)
+    io.println(s)
+}
+"#
+}
+
+fn raw_interpolation_src() -> Str {
+    #"fn main() {
+    let col = "name"
+    let q = "select {Raw(col)} from t"
+    io.println(q)
+}
+"#
+}
+
+fn allow_raw_bypasses_param_src() -> Str {
+    #"fn run(_t: Template[IO]) -> Int {
+    1
+}
+
+@allow(RawBypassesParam)
+fn go() -> Int {
+    let table = "items"
+    run("select * from {Raw(table)}")
+}
+
+fn main() {
+    io.println("{go()}")
+}
+"#
+}
+
+fn allow_unaudited_ffi_src() -> Str {
+    #"@allow(UnauditedFfi)
+fn main() {
+    io.println("ok")
+}
+"#
+}
+
+fn allow_unaudited_ffi_old_spelling_src() -> Str {
+    #"@allow(UnauditedFFI)
+fn main() {
+    io.println("ok")
+}
+"#
+}
+
+fn allow_ordinary_lint_src() -> Str {
+    #"@allow(UnusedVariable)
+fn main() {
+    let unused = 1
+    io.println("ok")
+}
+"#
+}
+
+fn trusted_raw_interpolation_src() -> Str {
+    #"@trusted(audit: "AUDIT-1")
+fn build_query(col: Str) -> Str {
+    "select {Raw(col)} from t"
+}
+
+fn main() {
+    io.println(build_query("name"))
+}
+"#
+}
+
+test "a keyword argument naming no parameter is refused" {
+    assert_names("unknown label", probe_error_names("tc_kw_unknown", unknown_label_src()),
+        "InvalidKeywordArg")
+}
+
+test "a positional argument after a keyword argument is refused" {
+    assert_names("positional after named",
+        probe_error_names("tc_kw_positional_after", positional_after_named_src()),
+        "PositionalAfterKeyword")
+}
+
+// The repeated label leaves another keyword parameter with nothing bound to it, but the
+// repetition is the mistake the author made and the deletion is the repair.
+test "the same label written twice in one call is refused" {
+    assert_names("repeated label", probe_error_names("tc_kw_repeated", repeated_label_src()),
+        "DuplicateKeywordArg")
+}
+
+test "keyword arguments in any order are accepted" {
+    assert_names("keywords in order",
+        probe_error_names("tc_kw_ok", keyword_args_in_order_src()), "")
+}
+
+// The separator exists to make the swap in `transfer(300, bob, alice)` impossible. A value
+// that arrives in a keyword slot without its label is that swap, spelled legally.
+test "a keyword parameter supplied positionally is refused" {
+    assert_names("unlabeled keyword",
+        probe_error_names("tc_kw_unlabeled", unlabeled_keyword_src()),
+        "UnlabeledKeywordArg")
+}
+
+// Opposite condition to the row above: the value is absent, not unlabelled, and the repair
+// inserts an argument rather than annotating one.
+test "a keyword parameter that receives no argument is refused" {
+    assert_names("missing keyword",
+        probe_error_names("tc_kw_missing", missing_keyword_src()),
+        "MissingKeywordArg")
+}
+
+test "a label naming no keyword parameter of the callee is refused" {
+    assert_names("unknown keyword label",
+        probe_error_names("tc_kw_unknown_kw", unknown_keyword_label_src()),
+        "InvalidKeywordArg")
+}
+
+// A label resolves in the keyword-parameter namespace and nothing else, so naming a
+// positional parameter is not a near miss to be allowed through.
+test "a label naming a positional parameter is refused" {
+    assert_names("label on positional",
+        probe_error_names("tc_kw_on_positional", label_on_positional_src()),
+        "InvalidKeywordArg")
+}
+
+// A rule that held for `f(x: 1)` and not for `b.f(x: 1)` would select two behaviours by the
+// receiver's spelling.
+test "a method's keyword parameter supplied positionally is refused" {
+    assert_names("method unlabeled keyword",
+        probe_error_names("tc_kw_method_unlabeled", method_unlabeled_keyword_src()),
+        "UnlabeledKeywordArg")
+}
+
+test "a label naming no keyword parameter of a method is refused" {
+    assert_names("method unknown keyword label",
+        probe_error_names("tc_kw_method_unknown", method_unknown_keyword_label_src()),
+        "InvalidKeywordArg")
+}
+
+test "a method's keyword arguments in any order are accepted" {
+    assert_names("method keywords in order",
+        probe_error_names("tc_kw_method_ok", method_keyword_args_in_order_src()), "")
+}
+
+// The free-fn row above proves a label on a positional parameter is refused. A receiver
+// does not change which namespace a label resolves in.
+test "a label naming a positional parameter of a method is refused" {
+    assert_names("method label on positional",
+        probe_error_names("tc_kw_method_on_positional", method_label_on_positional_src()),
+        "InvalidKeywordArg")
+}
+
+// A struct literal's labels name fields, not keyword parameters, so the keyword rule has
+// no jurisdiction over them.
+test "struct literal field labels are outside the keyword rule" {
+    assert_names("struct literal labels",
+        probe_error_names("tc_kw_struct_literal", struct_literal_field_labels_src()), "")
+}
+
+
+// A generic function's name is a value wherever a function value is expected, and the
+// expected type is what fixes its binders. The refusal this row used to assert distinguished
+// two spellings of one value: `apply(identity, 3)` was refused and `let f = identity;
+// apply(f, 3)` accepted, so one `let` walked past it.
+test "a bare generic function passed where a closure is expected is accepted" {
+    assert_names("generic fn value",
+        probe_error_names("tc_generic_fn_value", generic_fn_as_value_src()), "")
+}
+
+test "an annotated binding fixes a bare generic function's binders" {
+    assert_names("generic fn annotated let",
+        probe_error_names("tc_generic_fn_ann_let", generic_fn_annotated_let_src()), "")
+}
+
+// The repair has to be a form the author can write. An annotation is the only thing that
+// fixes a binder nothing else fixes, and it has to carry the function's shape to be one.
+test "the inference failure names the annotation that would fix it" {
+    assert_names("generic fn unpinned help",
+        probe_first_help("tc_generic_fn_help", generic_fn_unpinned_let_src()),
+        "annotate the binding with its function type, as in `let f: fn(T) -> T = identity` (replace each placeholder with the intended type)")
+}
+
+// The residual the deleted rule used to cover: nothing here says which instantiation the
+// name means, which is a failure of inference and is reported as one.
+test "a bare generic function that nothing fixes is an inference failure" {
+    assert_names("generic fn unpinned let",
+        probe_error_names("tc_generic_fn_unpinned", generic_fn_unpinned_let_src()),
+        "CannotInferType")
+}
+
+test "a bare concrete function passed where a closure is expected is accepted" {
+    assert_names("concrete fn value",
+        probe_error_names("tc_concrete_fn_value", concrete_fn_as_value_src()), "")
+}
+
+// The allocations an ffi scope hands out are freed when its block ends, so a scope with no
+// block would free them at a point no reader can name.
+test "an ffi scope bound outside a with-resource is refused" {
+    assert_names("scope in let", probe_error_names("tc_ffi_scope_let", ffi_scope_as_let_src()),
+        "FfiScopeNotWithResource")
+}
+
+test "an ffi scope used as a with-resource is accepted" {
+    assert_names("scope as resource",
+        probe_error_names("tc_ffi_scope_with", ffi_scope_as_resource_src()), "")
+}
+
+// The rule belongs to the type, so it holds at every position the type can be written, not
+// only at the call that produces one. A scope reachable through a parameter, a return, a
+// field or a type argument outlives the block that frees its arena just as surely.
+test "an ffi scope written as a parameter type is refused" {
+    assert_names("scope as param",
+        probe_error_names("tc_ffi_scope_param", ffi_scope_as_param_src()),
+        "FfiScopeNotWithResource")
+}
+
+test "an ffi scope written as a return type is refused" {
+    assert_names("scope as return",
+        probe_error_names("tc_ffi_scope_ret", ffi_scope_as_return_src()),
+        "FfiScopeNotWithResource")
+}
+
+test "an ffi scope written as a field type is refused" {
+    assert_names("scope as field",
+        probe_error_names("tc_ffi_scope_field", ffi_scope_as_field_src()),
+        "FfiScopeNotWithResource")
+}
+
+test "an ffi scope written as a type argument is refused" {
+    assert_names("scope as type arg",
+        probe_error_names("tc_ffi_scope_targ", ffi_scope_as_type_arg_src()),
+        "FfiScopeNotWithResource")
+}
+
+// A repair a reader can apply names the binding they wrote, and it offers the one plain
+// allocation as the alternative to wrapping the rest of the function in a block.
+test "the repair for a let-bound ffi scope names the binder the author wrote" {
+    let h = probe_first_help("tc_ffi_scope_help", ffi_scope_as_let_src())
+    if !h.contains("as arena") { io.println("FAIL: help was '{h}'") }
+    assert(h.contains("as arena"))
+    assert(h.contains("alloc_ptr[T]()"))
+}
+
+// No fixer can decide where the block ends, so the rewrite is shown and not applied.
+test "the let-to-with rewrite is not offered as a machine-applicable fix" {
+    let _r = run_probe("tc_ffi_scope_fix", ffi_scope_as_let_src())
+    let mut seen = 0
+    for d in diag_entries {
+        if d.name == "FfiScopeNotWithResource" {
+            seen = seen + 1
+            assert(d.fix_action == "")
+        }
+    }
+    assert(seen > 0)
+}
+
+// A `Raw[T]` is the un-parameterized fragment, and the `Template[C]` coercion is the one
+// thing that consumes it. The warning belongs at that coercion and nowhere else.
+test "a Raw folded into a template warns that it bypasses parameterization" {
+    assert_names("raw into template",
+        probe_warning_names("tc_raw_warn", template_raw_src()), "RawBypassesParam")
+}
+
+test "a Raw folded into a template is not itself an error" {
+    assert_names("raw into template errors",
+        probe_error_names("tc_raw_warn_err", template_raw_src()), "")
+}
+
+// The marker rides the binding, which is the whole reason it is a type: writing the wrapper
+// one line earlier is the same bypass and carries the same audit obligation.
+test "a Raw reaching a template through a binding still warns" {
+    assert_names("raw through binding",
+        probe_warning_names("tc_raw_bound", template_raw_through_binding_src()),
+        "RawBypassesParam")
+}
+
+// An ordinary interpolation does not consume a Raw. Reporting E0523 there would prescribe
+// three repairs that are impossible on a compiler-known marker type.
+test "a Raw interpolated into an ordinary string is refused" {
+    assert_names("raw outside template",
+        probe_error_names("tc_raw_outside", raw_interpolation_src()), "RawOutsideTemplate")
+}
+
+test "nothing strips a Raw back to the type it wraps" {
+    assert_names("raw is not str",
+        probe_error_names("tc_raw_not_str", raw_as_str_src()), "TypeError")
+}
+
+test "a Raw folded into a template inside an audited function does not warn" {
+    assert_names("trusted raw",
+        probe_warning_names("tc_raw_trusted", template_raw_trusted_src()), "")
+}
+
+// Q4-supp. A diagnostic on the section 7 list exists to force a record, so a channel that
+// records nothing must not reach it -- and must say so rather than fail quietly. A
+// suppression that silently fails to apply and one that silently succeeds are equally bad:
+// the author cannot tell which happened.
+test "naming an audit-gated warning in @allow is refused" {
+    assert_names("allow names W0310",
+        probe_error_names("tc_allow_raw", allow_raw_bypasses_param_src()),
+        "AuditGatedSuppression")
+}
+
+test "the refused @allow does not suppress the warning it named" {
+    let w = probe_warning_names("tc_allow_raw_w", allow_raw_bypasses_param_src())
+    if !w.contains("RawBypassesParam") { io.println("FAIL: warnings were '{w}'") }
+    assert(w.contains("RawBypassesParam"))
+}
+
+test "the refusal for an audit-gated warning names the channel that does reach it" {
+    let h = probe_first_help("tc_allow_raw_help", allow_raw_bypasses_param_src())
+    if h.contains("@!trusted(audit:") { io.println("FAIL: help was '{h}'") }
+    assert(h.contains("@trusted(audit:"))
+}
+
+test "naming the unaudited-ffi warning in @allow is refused" {
+    assert_names("allow names W0800",
+        probe_error_names("tc_allow_ffi", allow_unaudited_ffi_src()),
+        "AuditGatedSuppression")
+}
+
+// Older compilers printed the warning as UnauditedFFI. An @allow copied from that output
+// matches no name the compiler prints now, so letting it through would suppress nothing
+// while it reads as a suppression.
+test "naming the unaudited-ffi warning by its older spelling is refused too" {
+    assert_names("allow names W0800 old spelling",
+        probe_error_names("tc_allow_ffi_old", allow_unaudited_ffi_old_spelling_src()),
+        "AuditGatedSuppression")
+}
+
+// The list is a turnstile, not a wall, and it is narrow. An ordinary lint keeps the channel
+// it has always had.
+test "naming an ordinary lint in @allow is still accepted" {
+    assert_names("allow names ordinary lint",
+        probe_error_names("tc_allow_ordinary", allow_ordinary_lint_src()), "")
+}
+
+// The second channel. `[lints] RawBypassesParam = "off"` reaches the same override table a
+// whole project wide, so carving `@allow` alone would bolt a door beside an open window.
+test "naming an audit-gated warning under [lints] is refused" {
+    with handler Diag {} {
+        diag_reset()
+        lint_set_override("RawBypassesParam", "off")
+        let mut names = ""
+        for d in diag_entries {
+            if d.severity == "error" { names = "{names}{d.name} " }
+        }
+        assert_names("lints names W0310", names.trim(), "AuditGatedSuppression")
+    }
+}
+
+test "a W-code names the same diagnostic and is refused too" {
+    with handler Diag {} {
+        diag_reset()
+        lint_set_override("W0800", "off")
+        let mut names = ""
+        for d in diag_entries {
+            if d.severity == "error" { names = "{names}{d.name} " }
+        }
+        assert_names("lints names W0800", names.trim(), "AuditGatedSuppression")
+    }
+}
+
+test "an ordinary lint is still settable from [lints]" {
+    with handler Diag {} {
+        diag_reset()
+        lint_set_override("UnusedVariable", "off")
+        let mut names = ""
+        for d in diag_entries {
+            if d.severity == "error" { names = "{names}{d.name} " }
+        }
+        assert_names("lints names ordinary", names.trim(), "")
+        diag_reset()
+    }
+}
+
+// A call of a `Time` operation (sections/04_effects.md §4.3: `time.read() -> Instant`,
+// `time.monotonic() -> Monotonic`, `time.sleep(d: Duration)`) is held to the signature a
+// handler clause answers it with: its argument count and each argument's type. A wrong call
+// is a type error that names the operation and its signature, not a call codegen reads an
+// argument from that is not there.
+
+fn probe_time_op(name: Str, body: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/time_op_args_{name}.bl"
+        fs.write(path, "fn main() \{\n    {body}\n}\n").unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn time_op_errors() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.name} {d.line}:{d.col} {d.message} | {d.help}") }
+    }
+    out
+}
+
+fn expect_one_error(label: Str, want: Str) ! IO.Eprint {
+    let errs = time_op_errors()
+    if errs.len() != 1 || errs.get(0).unwrap() != want {
+        io.eprintln("FAIL: {label}: want the one error\n  {want}\ngot {errs.len()}:")
+        for e in errs { io.eprintln("  {e}") }
+    }
+    assert(errs.len() == 1)
+    assert_eq(errs.get(0).unwrap(), want)
+}
+
+fn expect_no_error(label: Str) ! IO.Eprint {
+    let errs = time_op_errors()
+    if errs.len() != 0 {
+        io.eprintln("FAIL: {label}: want no error, got:")
+        for e in errs { io.eprintln("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+test "time.read with an argument is an error that gives its signature" {
+    probe_time_op("read_extra", "let _ = time.read(1)")
+    expect_one_error("read(1)", "TypeError 2:13 operation `time.read` expects 0 argument(s), got 1 | `time.read` is `fn read() -> Instant`")
+}
+
+test "time.monotonic with an argument is an error that gives its signature" {
+    probe_time_op("monotonic_extra", "let _ = time.monotonic(1)")
+    expect_one_error("monotonic(1)", "TypeError 2:13 operation `time.monotonic` expects 0 argument(s), got 1 | `time.monotonic` is `fn monotonic() -> Monotonic`")
+}
+
+test "time.sleep with no argument is an error that gives its signature" {
+    probe_time_op("sleep_none", "time.sleep()")
+    expect_one_error("sleep()", "TypeError 2:5 operation `time.sleep` expects 1 argument(s), got 0 | `time.sleep` is `fn sleep(d: Duration)`")
+}
+
+test "time.sleep with two arguments is an error that gives its signature" {
+    probe_time_op("sleep_two", "time.sleep(Duration.ms(1), Duration.ms(2))")
+    expect_one_error("sleep(a, b)", "TypeError 2:5 operation `time.sleep` expects 1 argument(s), got 2 | `time.sleep` is `fn sleep(d: Duration)`")
+}
+
+test "time.sleep with an Int is an error that names the Duration it expects" {
+    probe_time_op("sleep_int", "time.sleep(5)")
+    expect_one_error("sleep(5)", "TypeError 2:16 argument 1 of `time.sleep` expects Duration, got Int | ")
+}
+
+test "well-formed Time operation calls have no error" {
+    probe_time_op("well_formed", #"time.sleep(Duration.ms(1))
+    let a = time.monotonic()
+    let w = time.read()
+    io.println("{a.since(a)} {w.to_unix_secs()}")"#)
+    expect_no_error("well formed")
+}
+
+test "blink build reports a time.sleep with no argument and does not reach codegen" {
+    let out = compile_test_helpers.compile_and_capture(#"
+fn main() {
+    time.sleep()
+}
+"#, "time_sleep_no_argument")
+    compile_test_helpers.expect_contains(out, "operation `time.sleep` expects 1 argument(s), got 0", "sleep() is a type error")
+    assert(!out.contains("internal compiler error"))
+    assert(!out.contains("ICE"))
+}
+
+// A method call no arm of inference claimed used to be an absence with no spelling: the node
+// kept -1, which says "nobody has typed this" and nothing more, so a node-keyed side table
+// carried the reason. The reason now lives on the node, in the tid slot itself.
+//
+// The marker is negative, like the -1 it replaces, so every reader that already treats an
+// absence as an absence is untouched; what it adds is a name for WHY the absence is there,
+// which the total-stamp pass reads to decide whose holes it may pass over.
+
+// `.concat` on a List receiver is a name that resolves somewhere in the program, so name
+// resolution lets it pass, and no arm of inference here claims it. `zzclean` shares nothing
+// with it and every call in it is claimed.
+fn probe_src() -> Str {
+    let mut s = "fn zzunres() -> Int \{\n"
+    s = s.concat("    let zzxs: List[Int] = [1]\n")
+    s = s.concat("    let zzys = zzxs.concat([2])\n")
+    s = s.concat("    zzys.len()\n")
+    s = s.concat("}\n")
+    s = s.concat("fn zzclean() -> Int \{\n")
+    s = s.concat("    let zzas: List[Int] = [1, 2]\n")
+    s = s.concat("    zzas.len()\n")
+    s = s.concat("}\n")
+    s = s.concat("fn main() \{ let _ = zzunres() + zzclean() }\n")
+    s
+}
+
+fn compile_probe(path: Str) -> Int ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, probe_src()).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The nodes of one body, so a call is found in the function that holds it and not in a
+// namesake elsewhere in the program.
+fn body_of(nm: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == nm { return node_body(i) }
+        i = i + 1
+    }
+    -1
+}
+
+// Walks the body's own subtree, so a call is found in the function that holds it. An arena
+// scan would not do: `.len()` is called in both probes and node ids say nothing about which
+// body a node belongs to.
+fn call_in(body: Int, method: Str) -> Int {
+    if body == -1 { return -1 }
+    let mut stack: List[Int] = [body]
+    while stack.len() > 0 {
+        let n = stack.pop().unwrap()
+        if node_kind(n) == NodeKind.MethodCall && node_method(n) == method { return n }
+        for kid in node_value_child_ids(n) { stack.push(kid) }
+    }
+    -1
+}
+
+// Section 6.3.5: codegen never runs on an unresolved name, so the call is reported here, and
+// only it: the reads downstream of it stay quiet. A bare count would let any one error pass.
+fn assert_only_the_concat_error() {
+    assert_eq(diag_count, 1)
+    for d in diag_entries {
+        if d.severity == "error" {
+            assert_eq(d.name, "UnresolvedMethod")
+            assert_eq(d.code, "E0505")
+            assert(d.message.contains("`.concat`"))
+        }
+    }
+}
+
+test "a method call no inference arm claimed carries the unclaimed marker in its tid" {
+    let _p = compile_probe("build/tc_unclaimed_marker.bl")
+    assert_only_the_concat_error()
+    let call = call_in(body_of("zzunres"), "concat")
+    assert(call >= 0)
+    if tc_lookup_node_tid(call) != tc_unclaimed_call_tid() {
+        io.println("FAIL: .concat carries tid {tc_lookup_node_tid(call)}, want {tc_unclaimed_call_tid()}")
+    }
+    assert_eq(tc_lookup_node_tid(call), tc_unclaimed_call_tid())
+    // The marker is what the stamp pass counts before it asserts, so the count must see it.
+    assert(tc_unresolved_call_count() > 0)
+}
+
+test "the marker is an absence, so a reader asking for a type still gets none" {
+    let _p = compile_probe("build/tc_unclaimed_absence.bl")
+    let call = call_in(body_of("zzunres"), "concat")
+    assert(call >= 0)
+    assert_eq(tc_tid_is_concrete(tc_lookup_node_tid(call)), 0)
+    assert(tc_lookup_node_tid(call) < 0)
+}
+
+test "a use downstream of an unclaimed call is passed over and not reported as a hole" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = compile_probe("build/tc_unclaimed_downstream.bl")
+        assert_only_the_concat_error()
+        // `zzys` is initialised by the unclaimed call, so the read of it carries nothing either.
+        // The call's own report covers that untyped node, so it is no internal error; asserting it
+        // is untyped keeps the row from passing because the program happened to be clean.
+        let downstream = call_in(body_of("zzunres"), "len")
+        assert(downstream >= 0)
+        assert_eq(tc_tid_is_concrete(tc_lookup_node_tid(downstream)), 0)
+        diag_reset()
+        tc_stamp_program(program)
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a call an inference arm claimed keeps its own type and never the marker" {
+    let _p = compile_probe("build/tc_unclaimed_claimed.bl")
+    let claimed = call_in(body_of("zzclean"), "len")
+    assert(claimed >= 0)
+    assert(tc_lookup_node_tid(claimed) != tc_unclaimed_call_tid())
+    assert_eq(tc_tid_is_concrete(tc_lookup_node_tid(claimed)), 1)
+}
+
+// A method call that no rule of inference answers, in a program with no other error, stops
+// the type check (section 6.7): a clean `blink check` must not hand the build a node with no
+// type. Where the spec gives the call a meaning, the missing rule is the compiler's fault, so
+// the report is an internal error and not an error in the program.
+
+fn check_src(path: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    check_src_lint(path, src, "", "")
+}
+
+// With one [lints] entry in force, as blink.toml would set it.
+fn check_src_lint(path: Str, src: Str, lint: Str, level: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        if lint != "" { lint_set_override(lint, level) }
+        let _program = compile_to_program(path, 1)
+        check_types(_program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn sites(severity: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == severity { out.push("{d.line}:{d.col} {d.message}") }
+    }
+    out
+}
+
+fn codes(severity: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == severity { out.push(d.code) }
+    }
+    out
+}
+
+fn assert_starts(got: List[Str], want: List[Str]) {
+    assert_eq(got.len(), want.len())
+    let mut i = 0
+    while i < want.len() {
+        assert(got.get(i).unwrap().starts_with(want.get(i).unwrap()))
+        i = i + 1
+    }
+}
+
+// The method calls named `method`, in node order.
+fn calls_named(method: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    for n in 0..node_count() {
+        if node_kind(n) == NodeKind.MethodCall && node_method(n) == method { out.push(n) }
+    }
+    out
+}
+
+fn valid_two_calls() -> Str {
+    let mut s = "type P \{ n: Int }\n"
+    s = s.concat("trait Gp \{\n    fn get(self) -> Int\n    fn put(self, k: Int) -> Int\n}\n")
+    s = s.concat("impl Gp for P \{\n    fn get(self) -> Int \{ self.n }\n    fn put(self, k: Int) -> Int \{ self.n + k }\n}\n")
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let p = P \{ n: 1 }\n")
+    s = s.concat("    let v = p.put(p.get())\n")
+    s = s.concat("    io.println(\"\{v}\")\n")
+    s = s.concat("}\n")
+    s
+}
+
+// Every call the spec gives a meaning has a rule of inference now, so no source reaches the
+// reporter for a call no rule answered. These rows hand it calls of a checked program, as the
+// stamp pass would hand it a call that no rule typed.
+test "a call no rule of inference answered is internal error I0023 at the call" {
+    with handler Diag {} {
+        check_src("build/tc_unclaimed_unit_one.bl", valid_two_calls())
+        assert_eq(diag_count, 0)
+        tc_report_unclaimed_left(calls_named("get"))
+        assert_eq(codes("ice"), ["I0023"])
+        assert_starts(sites("ice"), ["12:19 no rule of inference answered the call `get`"])
+    }
+}
+
+test "two unanswered calls, one inside the other, are one I0023 at the first" {
+    with handler Diag {} {
+        check_src("build/tc_unclaimed_unit_nested.bl", valid_two_calls())
+        let mut calls = calls_named("get")
+        for c in calls_named("put") { calls.push(c) }
+        tc_report_unclaimed_left(calls)
+        assert_eq(diag_count, 0)
+        assert_eq(codes("ice"), ["I0023"])
+        assert_starts(sites("ice"), ["12:19 no rule of inference answered the call `get`"])
+    }
+}
+
+test "Sized.len() with no argument is E0505 at check: it has no receiver" {
+    let mut s = "fn main() \{\n"
+    s = s.concat("    let n = Sized.len()\n")
+    s = s.concat("    io.println(\"\{n}\")\n")
+    s = s.concat("}\n")
+    check_src("build/tc_unclaimed_no_receiver.bl", s)
+    assert_eq(diag_ice_count, 0)
+    assert_eq(codes("error"), ["E0505"])
+    assert_starts(sites("error"), ["2:13 `Sized.len` has no receiver"])
+}
+
+// A [lints] level reaches only warnings (section 4.16.8). An E0505 it lowered would let check
+// pass over a call with no type.
+test "UnresolvedMethod set to warn under [lints] stays E0505 on a missing static" {
+    let mut s = "type P \{ n: Int }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let v = P.nope(1)\n")
+    s = s.concat("    io.println(\"\{v}\")\n")
+    s = s.concat("}\n")
+    check_src_lint("build/tc_unclaimed_lint_static.bl", s, "UnresolvedMethod", "warn")
+    assert_eq(codes("error"), ["E0505"])
+    assert_eq(diag_ice_count, 0)
+}
+
+test "UnresolvedMethod set to warn under [lints] stays E0505 on a missing method" {
+    let mut s = "type P \{ n: Int }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let p = P \{ n: 1 }\n")
+    s = s.concat("    let v = p.nope(1)\n")
+    s = s.concat("    io.println(\"\{v}\")\n")
+    s = s.concat("}\n")
+    check_src_lint("build/tc_unclaimed_lint_method.bl", s, "UnresolvedMethod", "warn")
+    assert_eq(codes("error"), ["E0505"])
+    assert_eq(diag_ice_count, 0)
+}
+
+test "UnresolvedMethod set to off under [lints] stays E0505 on a missing static" {
+    let mut s = "type P \{ n: Int }\n"
+    s = s.concat("fn main() \{\n")
+    s = s.concat("    let v = P.nope(1)\n")
+    s = s.concat("    io.println(\"\{v}\")\n")
+    s = s.concat("}\n")
+    check_src_lint("build/tc_unclaimed_lint_off.bl", s, "UnresolvedMethod", "off")
+    assert_eq(codes("error"), ["E0505"])
+    assert_eq(diag_ice_count, 0)
+}
+
+// A user trait that gives a built-in type a method named like a std trait method makes an
+// unqualified call of that name have two owners, so it is AmbiguousMethodCall (E0522). The note
+// names the built-in trait and the help gives the qualified call of each owner. A bound or a
+// qualified call names one owner and resolves, and a type that lacks the std trait leaves the
+// user trait as the one owner (sections/03c_protocols.md *Built-in Type Method Dispatch*).
+
+// Each error as "name: message | note | note | help: help".
+fn ambiguous_errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_std_method_name_with_a_user_owner_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            out.push("{line} | help: {d.help}")
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+fn main_after_decls(decls: Str, stmts: Str) -> Str {
+    "{decls}fn main() \{\n{stmts}}\n"
+}
+
+fn one_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = ambiguous_errors_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+let SHOW = "trait UaShow \{\n    fn debug(self) -> Str\n}\nimpl UaShow for Int \{\n    fn debug(self) -> Str \{ \"mine\" }\n}\nimpl[T] UaShow for List[T] \{\n    fn debug(self) -> Str \{ \"mine\" }\n}\n"
+
+let HASH = "trait UaHash \{\n    fn hash(self) -> U64\n}\nimpl UaHash for Str \{\n    fn hash(self) -> U64 \{ 42 }\n}\nimpl UaHash for Float \{\n    fn hash(self) -> U64 \{ 5 }\n}\n"
+
+fn assert_ambiguous(e: Str, method: Str, tr: Str, user: Str) {
+    assert(e.starts_with("AmbiguousMethodCall: "), e)
+    assert(e.contains("`{method}` is a built-in `{tr}` method and is also defined by `{user}`"), e)
+    assert(e.contains("{tr}.{method}(") && e.contains("{user}.{method}("), e)
+}
+
+test "an unqualified call with a std owner and a user owner is ambiguous" {
+    assert_ambiguous(one_error(main_after_decls(HASH, "    let _ = \"a\".hash()\n")), "hash", "Hash", "UaHash")
+    assert_ambiguous(one_error(main_after_decls(SHOW, "    let _ = 3.debug()\n")), "debug", "Debug", "UaShow")
+    assert_ambiguous(one_error(main_after_decls(SHOW, "    let _ = [1, 2].debug()\n")), "debug", "Debug", "UaShow")
+}
+
+test "the user method's own signature does not take the call from the std owner" {
+    let cmp = "trait UaOrder \{\n    fn cmp(self, other: Int) -> Int\n}\nimpl UaOrder for Int \{\n    fn cmp(self, other: Int) -> Int \{ other }\n}\n"
+    assert_ambiguous(one_error(main_after_decls(cmp, "    let _ = 5.cmp(2)\n")), "cmp", "Ord", "UaOrder")
+    let seed = "trait UaSeed \{\n    fn hash(self, seed: Int) -> Int\n}\nimpl UaSeed for Int \{\n    fn hash(self, seed: Int) -> Int \{ seed }\n}\n"
+    assert_ambiguous(one_error(main_after_decls(seed, "    let a = 3\n    let _ = a.hash(5)\n")), "hash", "Hash", "UaSeed")
+}
+
+test "a call on self inside the user impl is ambiguous too" {
+    let twice = "trait UaTwice \{\n    fn clone(self) -> Int\n}\nimpl UaTwice for Int \{\n    fn clone(self) -> Int \{ self.clone() }\n}\nfn main() \{\n}\n"
+    assert_ambiguous(one_error(twice), "clone", "Clone", "UaTwice")
+}
+
+test "a bound or a qualified call names one owner" {
+    let bounds = "fn ua_show[T: UaShow](x: T) -> Str \{\n    x.debug()\n}\nfn ua_std[T: Debug](x: T) -> Str \{\n    x.debug()\n}\n"
+    assert_eq(ambiguous_errors_of(main_after_decls("{SHOW}{bounds}", "    let _ = ua_show(3)\n    let _ = ua_std(3)\n")).len(), 0)
+    assert_eq(ambiguous_errors_of(main_after_decls("{SHOW}{HASH}", "    let _ = UaShow.debug(3)\n    let _ = Debug.debug(3)\n    let _ = UaHash.hash(\"a\")\n    let _ = Hash.hash(\"a\")\n")).len(), 0)
+}
+
+test "a built-in type without the std trait leaves the user trait as the one owner" {
+    assert_eq(ambiguous_errors_of(main_after_decls(HASH, "    let _ = 1.5.hash()\n")).len(), 0)
+}
+
+// `T.name` with no argument list names a function value (sections/03_types.md §3.4 "A
+// type-scoped or associated function named as a value"). Each refused form is one report at
+// the reference: a binder that nothing fixes is E0301 with a note that names the reference and
+// the binder and a help that shows an annotation; type arguments with no call are E0314; a
+// value where its result was meant is E0300 with the help that calls it; a name that two impls
+// give is E0522 with one closure per owner; and through a generic impl the value holds the
+// impl's bounds, E0306 at the reference. A bound on the binder, in an impl's where clause or
+// through a supertrait meets them. A trace message that calls such a value through a write is
+// E0566.
+
+// Each error as "code line:col-end | message | help | notes", in report order.
+fn errors_reported() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.code} {d.line}:{d.col}-{d.end_col} | {d.message} | {d.help} | {d.notes.join("; ")}")
+        }
+    }
+    out
+}
+
+// Each warning in the same form.
+fn warnings_reported() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "warning" { out.push("{d.code} {d.line}:{d.col}-{d.end_col} | {d.message} | {d.help} | {d.notes.join("; ")}") }
+    }
+    out
+}
+
+fn warnings_for(name: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let _ = errors_for(name, body)
+    warnings_reported()
+}
+
+// The program shares one prelude, so the body under test starts on line 24.
+fn errors_for(name: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let src = [
+        "import std.time.\{Duration}",
+        "type Stack[T] \{ items: List[T] }",
+        "fn Stack_empty[T]() -> Stack[T] \{ Stack \{ items: [] } }",
+        "fn Stack_one[T](x: T) -> Stack[T] \{ Stack \{ items: [x] } }",
+        "trait Alpha \{ fn make(n: Int) -> Self }",
+        "trait Beta \{ fn make(k: Int) -> Self }",
+        "type Widget \{ v: Int }",
+        "impl Alpha for Widget \{ fn make(n: Int) -> Widget \{ Widget \{ v: n } } }",
+        "impl Beta for Widget \{ fn make(k: Int) -> Widget \{ Widget \{ v: k } } }",
+        "trait Wrap[A] \{ fn wrap(a: A) -> Self }",
+        "type Bx[T] \{ v: List[T] }",
+        "impl[T: Eq] Wrap[T] for Bx[T] \{ fn wrap(a: T) -> Bx[T] \{ Bx \{ v: [a] } } }",
+        "type Cx[T] \{ v: T }",
+        "impl[T] Wrap[T] for Cx[T] where T: Eq \{ fn wrap(a: T) -> Cx[T] \{ Cx \{ v: a } } }",
+        "trait Loud: Eq \{ fn loud(self) -> Int }",
+        "trait Conv[A] \{ fn conv(a: A) -> Self }",
+        "type Two \{ n: Int }",
+        "impl Conv[Int] for Two \{ fn conv(a: Int) -> Two \{ Two \{ n: a } } }",
+        "impl Conv[Str] for Two \{ fn conv(a: Str) -> Two \{ Two \{ n: 0 } } }",
+        "type NoEq \{ n: Int }",
+        "trait Mk \{ fn mk(n: Int) -> Self }",
+        "type W \{ v: Int }",
+        "impl Mk for W \{ fn mk(n: Int) -> W \{ W \{ v: n } } }",
+        body,
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    let _ = typecheck_program("build/tc_type_path_fn_value_{name}.bl", src)
+    errors_reported()
+}
+
+// Refused.
+
+test "a binder of a function on a generic type that nothing fixes is E0301 at the reference" {
+    assert_eq(errors_for("unfixed", "fn f() \{ let _e = Stack.empty }"), [
+        "E0301 24:19-0 | type parameter `T` of `Stack.empty` is unbound at this reference and nothing supplies it | annotate the binding with its function type, as in `let f: fn() -> Stack[T] = Stack.empty` (replace each placeholder with the intended type) | ",
+    ])
+}
+
+test "a binder of a generic impl that nothing fixes is E0301 at the reference" {
+    assert_eq(errors_for("impl_unfixed", "fn f() \{ let _g = Bx.wrap }"), [
+        "E0301 24:19-0 | type parameter `T` of `impl Wrap[T] for Bx[T]` is unbound at this reference to `Bx.wrap` and nothing supplies it | annotate the binding with its function type, as in `let f: fn(T) -> Bx[T] = Bx.wrap` (replace each placeholder with the intended type) | ",
+    ])
+}
+
+test "type arguments on a function value with no call are E0314" {
+    assert_eq(errors_for("targs", "fn f() \{ let _e = Stack.empty[Int] }"), [
+        "E0314 24:19-0 | type argument `[Int]` has no call to apply to | type arguments belong to a call, as in `Stack.empty[Int]()`; to keep the function as a value, annotate the binding with its function type | ",
+    ])
+}
+
+test "a function value where its result is declared is E0300 with the help that calls it" {
+    assert_eq(errors_for("call_it", "fn f() \{ let _s: Stack[Int] = Stack.empty }"), [
+        "E0300 24:10-0 | variable `_s`: declared type Stack[Int] but got Fn() -> Stack[?] | call it: `Stack.empty()` | ",
+    ])
+}
+
+test "an associated function that two traits give the type is E0522 with a closure per owner" {
+    assert_eq(errors_for("two_traits", "fn f() \{ let _ws = [1].map(Widget.make) }"), [
+        "E0522 24:28-0 | ambiguous function value: `make` is in `Alpha` and `Beta` for `Widget` | write a closure that names one impl: `fn(n) \{ (Alpha for Widget).make(n) }` or `fn(k) \{ (Beta for Widget).make(k) }` | ",
+    ])
+}
+
+test "an associated function that two impls of one trait give the type is E0522" {
+    assert_eq(errors_for("two_impls", "fn f() \{ let _c = Two.conv }"), [
+        "E0522 24:19-0 | ambiguous function value: `conv` is in `Conv[Int]` and `Conv[Str]` for `Two` | write a closure that names one impl: `fn(a) \{ (Conv[Int] for Two).conv(a) }` or `fn(a) \{ (Conv[Str] for Two).conv(a) }` | ",
+    ])
+}
+
+test "a value through a generic impl at a type that misses its bound is E0306 at the reference" {
+    assert_eq(errors_for("concrete_miss", "fn f() \{ let _w: fn(NoEq) -> Bx[NoEq] = Bx.wrap }"), [
+        "E0306 24:41-0 | `NoEq` does not satisfy the Eq bound on type parameter T of `Bx`'s impl of Wrap | add `@derive(Eq)` to `type NoEq` | `Bx`'s impl of Wrap declares `T: Eq` at build/tc_type_path_fn_value_concrete_miss.bl:12",
+    ])
+}
+
+test "a value through a generic impl is E0306 in a body whose binder lacks the bound" {
+    assert_eq(errors_for("body_miss", "fn h[T](x: T) -> Bx[T] \{ let w: fn(T) -> Bx[T] = Bx.wrap\n w(x) }"), [
+        "E0306 24:50-0 | `T` does not satisfy the Eq bound on type parameter T of `Bx`'s impl of Wrap: `T` has no Eq bound | write the bound on the binder: `[T: Eq]` | `Bx`'s impl of Wrap declares `T: Eq` at build/tc_type_path_fn_value_body_miss.bl:12",
+    ])
+}
+
+test "a value through an impl whose where clause holds the bound is E0306 in a body that lacks it" {
+    assert_eq(errors_for("where_miss", "fn h[T](x: T) -> Cx[T] \{ let w: fn(T) -> Cx[T] = Cx.wrap\n w(x) }"), [
+        "E0306 24:50-0 | `T` does not satisfy the Eq bound on type parameter T of `Cx`'s impl of Wrap: `T` has no Eq bound | write the bound on the binder: `[T: Eq]` | `Cx`'s impl of Wrap declares `T: Eq` at build/tc_type_path_fn_value_where_miss.bl:14",
+    ])
+}
+
+test "binders of an associated function and of its generic impl that nothing fixes are one E0301" {
+    assert_eq(errors_for("both_unfixed", [
+        "trait Wrap2[A] \{ fn wrap2[U](u: U, a: A) -> Self }",
+        "impl[T] Wrap2[T] for Bx[T] \{ fn wrap2[U](u: U, a: T) -> Bx[T] \{ Bx \{ v: [a] } } }",
+        "fn f() \{ let _g = Bx.wrap2 }",
+    ].join("\n")), [
+        "E0301 26:19-0 | type parameters `U` of `Bx.wrap2` and `T` of `impl Wrap2[T] for Bx[T]` are unbound at this reference and nothing supplies them | annotate the binding with its function type, as in `let f: fn(U, T) -> Bx[T] = Bx.wrap2` (replace each placeholder with the intended type) | ",
+    ])
+}
+
+test "a binder of the one conversion impl of a type that nothing fixes is E0301 at the reference" {
+    assert_eq(errors_for("conv_unfixed", [
+        "impl[T] From[List[T]] for Bx[T] \{ fn from(v: List[T]) -> Bx[T] \{ Bx \{ v: v } } }",
+        "fn f() \{ let _b = Bx.from }",
+    ].join("\n")), [
+        "E0301 25:19-0 | type parameter `T` of `impl From[List[T]] for Bx[T]` is unbound at this reference to `Bx.from` and nothing supplies it | annotate the binding with its function type, as in `let f: fn(List[T]) -> Bx[T] = Bx.from` (replace each placeholder with the intended type) | ",
+    ])
+}
+
+test "a binder of a generic conversion impl from the binder itself that nothing fixes is E0301 at the reference" {
+    assert_eq(errors_for("conv_self_unfixed", [
+        "impl[T] From[T] for Bx[T] \{ fn from(v: T) -> Bx[T] \{ Bx \{ v: [v] } } }",
+        "fn f() \{ let _b = Bx.from }",
+    ].join("\n")), [
+        "E0301 25:19-0 | type parameter `T` of `impl From[T] for Bx[T]` is unbound at this reference to `Bx.from` and nothing supplies it | annotate the binding with its function type, as in `let f: fn(T) -> Bx[T] = Bx.from` (replace each placeholder with the intended type) | ",
+    ])
+}
+
+test "an annotation fixes the binder of a generic conversion impl at the reference" {
+    assert_eq(errors_for("conv_self_fixed", [
+        "impl[T] From[T] for Bx[T] \{ fn from(v: T) -> Bx[T] \{ Bx \{ v: [v] } } }",
+        "fn f() \{ let _b: fn(Int) -> Bx[Int] = Bx.from }",
+    ].join("\n")), [])
+}
+
+test "a function value given where its result is an argument is E0300 with the help that calls it" {
+    assert_eq(errors_for("call_it_arg", "fn take(s: Stack[Int]) -> Int \{ s.items.len() }\nfn f() \{ let _n = take(Stack.empty) }"), [
+        "E0300 25:24-0 | argument 1 of `take` expects Stack[Int], got Fn() -> Stack[?] | call it: `Stack.empty()` | ",
+    ])
+}
+
+test "a function value returned where its result is is E0300 with the help that calls it" {
+    assert_eq(errors_for("call_it_ret", "fn g() -> Stack[Int] \{ Stack.empty }"), [
+        "E0300 24:24-0 | return value type Fn() -> Stack[?] does not match function `g` return type Stack[Int] | call it: `Stack.empty()` | ",
+    ])
+}
+
+test "an alias head gives a function value the alias's arguments as the call takes them" {
+    assert_eq(errors_for("alias_agree", [
+        "type IS = Stack[Int]",
+        "fn f() \{ let _a: Stack[Str] = IS.empty()\n let _b: fn() -> Stack[Str] = IS.empty }",
+    ].join("\n")), [
+        "E0300 25:10-0 | variable `_a`: declared type Stack[Str] but got Stack[Int] |  | ",
+        "E0300 26:2-0 | variable `_b`: declared type Fn() -> Stack[Str] but got Fn() -> Stack[Int]: return type expects Stack[Str], got Stack[Int] |  | ",
+    ])
+}
+
+test "a function an alias head names that builds another instance of the type is E0300 at the value as at the call" {
+    assert_eq(errors_for("alias_builds", [
+        "type IS = Stack[Int]",
+        "fn Stack_strs() -> Stack[Str] \{ Stack \{ items: [] } }",
+        "fn f() \{ let _a = IS.strs()\n let _b = IS.strs }",
+    ].join("\n")), [
+        "E0300 26:19-0 | `IS.strs` builds `Stack[Int]`, but its arguments say `Stack[Str]` | change the arguments to match the alias | ",
+        "E0300 27:11-0 | `IS.strs` builds `Stack[Int]`, but it returns `Stack[Str]` | name the function through the type it returns, or change the alias to match it | ",
+    ])
+}
+
+test "a value and a call of an associated function that two traits give name the same impl-qualified calls" {
+    assert_eq(errors_for("value_call_agree", "fn f() \{ let _a = Widget.make\n let _b = Widget.make(1) }"), [
+        "E0522 25:11-0 | ambiguous static call: `Widget.make` is declared by multiple traits implemented by Widget (Alpha and Beta) | use an impl-qualified call to choose one: `(Alpha for Widget).make(n)` or `(Beta for Widget).make(k)` | ",
+        "E0522 24:19-0 | ambiguous function value: `make` is in `Alpha` and `Beta` for `Widget` | write a closure that names one impl: `fn(n) \{ (Alpha for Widget).make(n) }` or `fn(k) \{ (Beta for Widget).make(k) }` | ",
+    ])
+}
+
+// Two impls of From give the name, so an annotated value is E0522 as an unannotated one is.
+test "an associated function that two conversion impls give the type is E0522 at an expected type" {
+    assert_eq(errors_for("two_conv", [
+        "type Cel \{ v: Int }",
+        "impl From[Int] for Cel \{ fn from(v: Int) -> Cel \{ Cel \{ v: v } } }",
+        "impl From[Str] for Cel \{ fn from(v: Str) -> Cel \{ Cel \{ v: 0 } } }",
+        "fn f() \{ let _c: fn(Int) -> Cel = Cel.from }",
+    ].join("\n")), [
+        "E0522 27:35-0 | ambiguous function value: `from` is in `From[Int]` and `From[Str]` for `Cel` | write a closure that names one impl: `fn(value) \{ (From[Int] for Cel).from(value) }` or `fn(value) \{ (From[Str] for Cel).from(value) }` | ",
+    ])
+}
+
+test "a method that two traits give the type is no function value and its report shows no closure over self" {
+    let errs = errors_for("two_self", [
+        "trait Sa \{ fn size(self) -> Int }",
+        "trait Sb \{ fn size(self) -> Int }",
+        "type K \{ n: Int }",
+        "impl Sa for K \{ fn size(self) -> Int \{ 1 } }",
+        "impl Sb for K \{ fn size(self) -> Int \{ 2 } }",
+        "fn f() \{ let _s = K.size }",
+    ].join("\n"))
+    for e in errs { assert(!e.contains("fn(self")) }
+}
+
+test "a deprecated type-scoped function named as a value warns at the reference" {
+    let ws = warnings_for("deprecated", "@deprecated(\"use W.mk\")\nfn W_old(n: Int) -> W \{ W \{ v: n } }\nfn f() \{ let _o = W.old }")
+    assert(ws.contains("W2000 26:19-0 | use of deprecated function `W.old` |  | "))
+}
+
+test "a trace message that calls a type-scoped value through a write is E0566" {
+    assert_eq(errors_for("trace", [
+        "let mut count = 0",
+        "fn W_bump(n: Int) -> W \{ count = count + 1\n W \{ v: n } }",
+        "fn f() \{ let b = W.bump\n trace.log(\"x\", \"\{b(1).v}\") }",
+    ].join("\n")), [
+        "E0566 28:19-0 | `msg` calls `W_bump`, which writes `count` | compute the value before the `trace.log` call, and read it in `msg` | ",
+    ])
+}
+
+// Accepted.
+
+test "a type-scoped function and one on a generic type are values at their expected types" {
+    assert_eq(errors_for("ok_scoped", [
+        "fn f() \{",
+        "    let _d = Duration.ms",
+        "    let _e: fn() -> Stack[Int] = Stack.empty",
+        "    let _ss = [1, 2].map(Stack.one)",
+        "    let _ms = [3].map(W.mk)",
+        "}",
+    ].join("\n")), [])
+}
+
+test "a value through a generic impl at a type that has its bound reports nothing" {
+    assert_eq(errors_for("ok_concrete", "fn f() \{ let _w: fn(Int) -> Bx[Int] = Bx.wrap\n let _xs = [3].map(Bx.wrap) }"), [])
+}
+
+test "a bound written on the binder meets the bound of a generic impl value" {
+    assert_eq(errors_for("ok_inline", "fn h[T: Eq](x: T) -> Bx[T] \{ let w: fn(T) -> Bx[T] = Bx.wrap\n w(x) }"), [])
+}
+
+test "a bound written in the where clause of the enclosing impl meets the bound of a generic impl value" {
+    assert_eq(errors_for("ok_where", [
+        "trait Use[T] \{ fn use_it(self, x: T) -> Int }",
+        "impl[T] Use[T] for List[T] where T: Eq \{ fn use_it(self, x: T) -> Int \{ let w: fn(T) -> Bx[T] = Bx.wrap\n w(x).v.len() } }",
+    ].join("\n")), [])
+}
+
+test "a bound on the binder meets the bound that a generic impl writes in its where clause" {
+    assert_eq(errors_for("ok_impl_where", "fn h[T: Eq](x: T) -> Cx[T] \{ let w: fn(T) -> Cx[T] = Cx.wrap\n w(x) }"), [])
+}
+
+test "a bound given through a supertrait meets the bound of a generic impl value" {
+    assert_eq(errors_for("ok_super", "fn h[T: Loud](x: T) -> Bx[T] \{ let w: fn(T) -> Bx[T] = Bx.wrap\n w(x) }"), [])
+}
+
+test "an alias head and the one conversion impl of a type give function values at their expected types" {
+    assert_eq(errors_for("ok_alias_conv", [
+        "type IS = Stack[Int]",
+        "type Cel \{ v: Int }",
+        "impl From[Int] for Cel \{ fn from(v: Int) -> Cel \{ Cel \{ v: v } } }",
+        "fn f() \{ let _e = IS.empty\n let _s: Stack[Int] = _e()\n let _c: fn(Int) -> Cel = Cel.from }",
+    ].join("\n")), [])
+}
+
+test "Self names the impl's type in an associated function value inside the impl" {
+    assert_eq(errors_for("ok_self", [
+        "type V \{ v: Int }",
+        "impl Mk for V \{ fn mk(n: Int) -> V \{ let f: fn(Int) -> V = Self.mk\n if n > 0 \{ f(n - 1) } else \{ V \{ v: 0 } } } }",
+    ].join("\n")), [])
+}
+
+// Section 4 writes the channel constructor one way: `channel.new[T](buffer: N)`. Typecheck
+// read only the type argument, so a capacity with no label, the wrong label or the wrong
+// type passed the front end, and a name the capacity used was never resolved. Each of those
+// is now the keyword-argument error a declared call reports.
+
+fn coded_messages_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat("{d.code} {d.message}\n") }
+    }
+    out
+}
+
+fn chan_src(args: Str) -> Str {
+    "fn main() \{\n    let ch = channel.new[Int]({args})\n    ch.close()\n}\n"
+}
+
+fn reported_for(name: Str, args: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let _ = typecheck_program("build/tc_channel_new_{name}.bl", chan_src(args))
+    let got = coded_messages_reported()
+    io.println("channel.new[Int]({args}): {got}")
+    got
+}
+
+test "a labelled buffer builds a channel with no error" {
+    assert_eq(reported_for("labelled", "buffer: 4"), "")
+}
+
+test "a labelled buffer takes an Int variable" {
+    let _ = typecheck_program("build/tc_channel_new_var.bl",
+        "fn main() \{\n    let n = 3\n    let ch = channel.new[Str](buffer: n)\n    ch.close()\n}\n")
+    assert_eq(coded_messages_reported(), "")
+}
+
+test "an unlabelled buffer is refused" {
+    let want = "E0529 `buffer` of `channel.new` is a keyword parameter and takes its argument by label\n"
+    assert_eq(reported_for("unlabelled", "4"), want)
+}
+
+test "a missing buffer is refused" {
+    assert_eq(reported_for("missing", ""), "E0510 keyword argument `buffer` is missing from the call to `channel.new`\n")
+}
+
+test "a label other than buffer is refused" {
+    assert_eq(reported_for("wrong_label", "size: 4"), "E0511 `size` names no keyword parameter of `channel.new`\n")
+}
+
+test "a repeated buffer label is refused" {
+    assert_eq(reported_for("repeated", "buffer: 1, buffer: 2"), "E0528 `buffer` is given twice in this call to `channel.new`\n")
+}
+
+test "a buffer that is not an Int is refused" {
+    assert_eq(reported_for("str_buffer", "buffer: \"x\""), "E0300 argument 1 of `channel.new` expects Int, got Str\n")
+}
+
+test "a name the buffer uses is resolved" {
+    assert_eq(reported_for("undefined", "buffer: nope"), "E0506 undefined variable `nope`\n")
+}
+
+// A keyword argument is a label on a value, so its node has the value's type. A closure given
+// by keyword to a built-in method takes its parameter types from the method, as a positional
+// one does; the label must not keep the type the closure had before that.
+
+fn label_types(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "/tmp/blink_keyword_arg_type.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        let mut i = 0
+        while i < node_count() {
+            if node_kind(i) == NodeKind.NamedArg && node_kind(node_value(i)) == NodeKind.Closure {
+                out.push("{tc_type_str(tc_lookup_node_tid(i))} = {tc_type_str(tc_lookup_node_tid(node_value(i)))}")
+            }
+            i = i + 1
+        }
+        out
+    }
+}
+
+test "a closure given by keyword to a built-in method has the type the method gives it" {
+    let got = label_types("fn main() \{\n    let a = [1, 2].map(f: fn(x) \{ \"\{x}\" })\n    let b = [1, 2].fold(0, f: fn(acc, x) \{ acc + x })\n    io.println(\"\{a.len()} \{b}\")\n}\n")
+    for g in got { io.println(g) }
+    assert_eq(got, ["Fn(Int) -> Str = Fn(Int) -> Str", "Fn(Int, Int) -> Int = Fn(Int, Int) -> Int"])
+}
+
+// Section 3.3 decides this, 5-0: keyword labels are not part of a function type. A
+// declaration writes `--` and the type that comes out of it is the plain positional one,
+// so the labels and the defaults that live on those parameters reach a call only through
+// the DECLARATION. A call through a value has the type and nothing else.
+//
+// The refusal is therefore correct and must stay. What was wrong is what the refusal said.
+// The label was dropped and the argument matched against parameter 0 by position, so the
+// call was reported twice: once for an arity the erasure explains, and once for a type
+// mismatch that is an artefact of the silent re-matching. Neither report names the rule,
+// and the second sends the reader to correct a type that is not wrong.
+
+fn codes_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat(d.code).concat(" ") }
+    }
+    out
+}
+
+fn error_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" { n = n + 1 }
+    }
+    n
+}
+
+
+
+
+// The ticket's own shape: one call by name and one through a binding of that name.
+fn through_value_src() -> Str {
+    #"fn zzserve(-- zzhost: Str = "0.0.0.0", zzport: Int) -> Int {
+    zzhost.len() + zzport
+}
+
+fn main() {
+    let zzf = zzserve
+    let _through = zzf(zzport: 8080)
+}
+"#
+}
+
+fn direct_src() -> Str {
+    #"fn zzserve(-- zzhost: Str = "0.0.0.0", zzport: Int) -> Int {
+    zzhost.len() + zzport
+}
+
+fn main() {
+    let _direct = zzserve(zzport: 8080)
+}
+"#
+}
+
+fn positional_through_value_src() -> Str {
+    #"fn zzserve(-- zzhost: Str = "0.0.0.0", zzport: Int) -> Int {
+    zzhost.len() + zzport
+}
+
+fn main() {
+    let zzf = zzserve
+    let _through = zzf("h", 8080)
+}
+"#
+}
+
+fn omitted_through_value_src() -> Str {
+    #"fn zzserve(-- zzhost: Str = "0.0.0.0", zzport: Int) -> Int {
+    zzhost.len() + zzport
+}
+
+fn main() {
+    let zzf = zzserve
+    let _through = zzf(8080)
+}
+"#
+}
+
+fn closure_label_src() -> Str {
+    #"fn main() {
+    let zzf = fn(-- zza: Int = 1) -> Int { zza }
+    let _ = zzf(zza: 2)
+}
+"#
+}
+
+test "a label at a call through a function value is refused under the label rule" {
+    let _p = typecheck_program("build/kwerase_value.bl", through_value_src())
+
+    assert(codes_reported().contains("E0511"))
+}
+
+// The mistake is one mistake. An arity report explains the erasure as a counting error and
+// a per-argument report invents a type problem out of the re-matching, so a call carrying a
+// label must leave exactly one report behind.
+test "the label refusal is the only report the call leaves" {
+    let _p = typecheck_program("build/kwerase_once.bl", through_value_src())
+
+    assert_eq(error_count(), 1)
+    let msgs = messages_reported()
+    if msgs.contains("argument(s), got") { io.println("FAIL: arity reported too: {msgs}") }
+    assert(!msgs.contains("argument(s), got"))
+    if msgs.contains("expects Str, got Int") { io.println("FAIL: positional mismatch reported too: {msgs}") }
+    assert(!msgs.contains("expects Str, got Int"))
+}
+
+// The refusal must name the rule rather than the symptom, because the repair is neither
+// correcting the label nor adding an argument of the type the old report named.
+test "the label refusal says a function type carries no labels" {
+    let _p = typecheck_program("build/kwerase_help.bl", through_value_src())
+
+    let mut help = ""
+    for d in diag_entries {
+        if d.code == "E0511" { help = d.help }
+    }
+    if !help.contains("positional") { io.println("FAIL: help does not name the repair: '{help}'") }
+    assert(help.contains("positional"))
+}
+
+// The other half of the same rule. Erasure is a property of the value, so the declaration
+// keeps both its labels and its defaults and the direct call is still accepted.
+test "the same label at a direct call is still accepted and the default still fills" {
+    let _p = typecheck_program("build/kwerase_direct.bl", direct_src())
+
+    assert_eq_str("no problems", problems_reported(), "")
+}
+
+// Defaults live on keyword parameters, so they are erased with the labels. A value of this
+// type takes two arguments and neither of them may be left out.
+test "a call through a value takes every erased parameter positionally" {
+    let _p = typecheck_program("build/kwerase_positional.bl", positional_through_value_src())
+
+    assert_eq_str("no problems", problems_reported(), "")
+}
+
+test "a call through a value may not omit the parameter the declaration defaulted" {
+    let _p = typecheck_program("build/kwerase_omitted.bl", omitted_through_value_src())
+
+    assert(error_count() > 0)
+    assert(!codes_reported().contains("E0511"))
+}
+
+// A closure literal bound to a name reaches the call the same way, so the rule cannot be
+// one that only functions written with `fn name` obey.
+test "a closure value refuses a label for the same reason" {
+    let _p = typecheck_program("build/kwerase_closure.bl", closure_label_src())
+
+    assert(codes_reported().contains("E0511"))
+}
+
+// Section 2.13 writes keyword parameters with default values, and the parser stopped after
+// the type annotation. A signature the spec spells out and the compiler cannot read teaches
+// a syntax that does not exist, and it also made two normative rules unbreakable for the
+// wrong reason: a default is allowed only after the `--` separator, and its value must be a
+// const expression. Neither rule could be tested while nothing parsed.
+//
+// The call-site rows below cover the other half: a default exists so that a caller may omit
+// the argument, and the omitted argument is filled from the declaration's own expression.
+
+// The default expression node of the parameter spelled `nm`, or -1. A parameter with no
+// default leaves the slot empty, which is the state this whole file is about.
+fn default_of_param(nm: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef {
+            let ps = node_params(i)
+            if ps != -1 {
+                let mut j = 0
+                while j < sublist_length(ps) {
+                    let p = sublist_get(ps, j)
+                    if node_name(p) == nm { return node_value(p) }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    -2
+}
+
+fn keyword_default_src() -> Str {
+    #"fn zzserve(-- zzhost: Str = "0.0.0.0", zzport: Int = 8080) -> Int {
+    zzport
+}
+
+fn main() {
+    let _ = zzserve(zzhost: "h", zzport: 1)
+}
+"#
+}
+
+fn positional_default_src() -> Str {
+    #"fn zzserve(zzhost: Str = "0.0.0.0") -> Int {
+    zzhost.len()
+}
+
+fn main() {
+    let _ = zzserve("h")
+}
+"#
+}
+
+fn computed_default_src() -> Str {
+    #"fn zzpick() -> Int {
+    7
+}
+
+fn zzserve(-- zzport: Int = zzpick()) -> Int {
+    zzport
+}
+
+fn main() {
+    let _ = zzserve(zzport: 1)
+}
+"#
+}
+
+fn arithmetic_default_src() -> Str {
+    #"fn zzserve(-- zzms: Int = 60 * 1000) -> Int {
+    zzms
+}
+
+fn main() {
+    let _ = zzserve(zzms: 1)
+}
+"#
+}
+
+test "a keyword parameter carries the default value the source wrote" {
+    let _p = typecheck_program("build/kwdefault_ok.bl", keyword_default_src())
+
+    // The whole of the parser gap: before this the slot was empty and the text was gone.
+    assert(default_of_param("zzhost") != -1)
+    assert(default_of_param("zzport") != -1)
+}
+
+test "a default on a positional parameter is refused" {
+    let _p = typecheck_program("build/kwdefault_positional.bl", positional_default_src())
+
+    assert(codes_reported().contains("E0531"))
+}
+
+// The default stands in for an argument the caller did not write, and which argument that
+// is must not depend on when the call happens.
+test "a default that is computed at run time is refused" {
+    let _p = typecheck_program("build/kwdefault_computed.bl", computed_default_src())
+
+    assert(codes_reported().contains("E0532"))
+}
+
+// Arithmetic over literals is itself const, so the narrow reading that only a bare literal
+// qualifies would refuse a signature the section calls correct.
+test "arithmetic over literals is accepted as a default" {
+    let _p = typecheck_program("build/kwdefault_arith.bl", arithmetic_default_src())
+
+    assert(!codes_reported().contains("E0532"))
+    assert(!codes_reported().contains("E0531"))
+}
+
+// ── Call sites ────────────────────────────────────────────────────────────
+
+// Every call to `nm` in the probe, in source order.
+fn calls_to(nm: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call {
+            let callee = node_left(i)
+            if callee != -1 && node_kind(callee) == NodeKind.Ident && node_name(callee) == nm {
+                out.push(i)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+// The expression a call passes under the label `label`, or -1 when it passes none.
+fn arg_under_label(call: Int, label: Str) -> Int {
+    let args = node_args(call)
+    if args == -1 { return -1 }
+    let mut i = 0
+    while i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        if node_kind(a) == NodeKind.NamedArg && node_name(a) == label { return node_value(a) }
+        i = i + 1
+    }
+    -1
+}
+
+fn arg_count(call: Int) -> Int {
+    let args = node_args(call)
+    if args == -1 { return 0 }
+    sublist_length(args)
+}
+
+fn omitting_calls_src() -> Str {
+    #"fn zzserve(zzwhat: Str, -- zzport: Int = 8080) -> Int {
+    zzport
+}
+
+fn main() {
+    let _a = zzserve("a")
+    let _b = zzserve("b")
+    let _c = zzserve("c", zzport: 99)
+}
+"#
+}
+
+fn no_default_src() -> Str {
+    #"fn zzserve(-- zzport: Int) -> Int {
+    zzport
+}
+
+fn main() {
+    let _ = zzserve()
+}
+"#
+}
+
+// The point of a default: the caller may leave the argument out.
+test "a call that omits a defaulted keyword argument is accepted" {
+    let _p = typecheck_program("build/kwdefault_omit.bl", omitting_calls_src())
+
+    // Not just "no E0510": the filled argument is a node minted after the per-node tables
+    // were sized, and one left outside them reaches the end of inference with no type. That
+    // is an internal error under its own name, which a check for one code would walk past.
+    assert_eq_str("no problems", problems_reported(), "")
+}
+
+fn method_default_src() -> Str {
+    #"type ZzHolder { zzhost: Str }
+
+trait ZzServing {
+    fn zzserve(self, -- zzport: Int = 8080) -> Int
+}
+
+impl ZzServing for ZzHolder {
+    fn zzserve(self, -- zzport: Int = 8080) -> Int {
+        self.zzhost.len() + zzport
+    }
+}
+
+fn main() {
+    let zzh = ZzHolder { zzhost: "h" }
+    let _a = zzh.zzserve()
+    let _b = zzh.zzserve(zzport: 99)
+}
+"#
+}
+
+// Every method belongs to a trait (sections/03c_protocols.md), and a trait method's signature
+// is registered the same way a free function's is, so it carries defaults the same way. The
+// receiver shifts every parameter index by one, which is the part that can be got wrong
+// without any free-function row noticing.
+test "a method call omitting a defaulted keyword argument is accepted" {
+    let _p = typecheck_program("build/kwdefault_method.bl", method_default_src())
+
+    assert_eq_str("no problems", problems_reported(), "")
+}
+
+// A const expression has no identity, so one node serves every site. This is the same shape
+// a struct field default already uses, and it is what makes the fill free of a per-call copy.
+test "two calls omitting the same default share one expression and one type" {
+    let _p = typecheck_program("build/kwdefault_share.bl", omitting_calls_src())
+
+    let cs = calls_to("zzserve")
+    assert_eq(cs.len(), 3)
+    let first = arg_under_label(cs.get(0).unwrap(), "zzport")
+    let second = arg_under_label(cs.get(1).unwrap(), "zzport")
+    assert(first != -1)
+    assert_eq(first, second)
+    assert_eq(first, default_of_param("zzport"))
+    assert_eq(tc_lookup_node_tid(first), TYPE_INT)
+    assert_eq(tc_lookup_node_tid(second), TYPE_INT)
+}
+
+// The written argument stands; the fill is only for what is absent.
+test "a call that writes the argument keeps its own expression" {
+    let _p = typecheck_program("build/kwdefault_written.bl", omitting_calls_src())
+
+    let cs = calls_to("zzserve")
+    let written = arg_under_label(cs.get(2).unwrap(), "zzport")
+    assert(written != -1)
+    assert(written != default_of_param("zzport"))
+    assert_eq(arg_count(cs.get(2).unwrap()), 2)
+}
+
+// The fill appends to the call's own argument list, so a second pass over the same program
+// must find the argument already there rather than append a duplicate.
+test "checking twice does not fill the same default twice" {
+    with handler Diag {}, handler TypeCheck {} {
+        let program = typecheck_program("build/kwdefault_twice.bl", omitting_calls_src())
+
+        let cs = calls_to("zzserve")
+        let before = arg_count(cs.get(0).unwrap())
+        assert_eq(before, 2)
+        check_types(program)
+        assert_eq(arg_count(cs.get(0).unwrap()), before)
+    }
+}
+
+// A keyword parameter without a default is still required. The fill must not turn every
+// omission into an accepted call.
+test "a keyword parameter with no default still requires an argument" {
+    let _p = typecheck_program("build/kwdefault_required.bl", no_default_src())
+
+    assert(codes_reported().contains("E0510"))
+}
+
+// The missing-argument rule now has two repairs, and the one a reader reaches for depends on
+// whether the value is the same at most call sites. An explainer that names only the first
+// sends every reader to the wrong one.
+test "the missing keyword argument rule offers a default as the other repair" {
+    let text = diag_explain(MISSING_KEYWORD_ARG)
+
+    assert(text.contains("default"))
+    assert(text.contains("E0531"))
+    assert(text.contains("E0532"))
+}
+
+
+fn closure_default_src() -> Str {
+    #"fn zzq() -> Int {
+    3
+}
+
+fn main() {
+    let zzf = fn(zza: Int = 1, -- zzb: Int = zzq()) -> Int { zza + zzb }
+    let _ = zzf(1, zzb: 2)
+}
+"#
+}
+
+// A closure declares parameters with the same syntax a function does, so it inherits the two
+// rules. Before the parser read a default at all the syntax could not be written here either;
+// leaving the closure out would make the same spelling legal in one place and refused in the
+// other.
+test "both default rules reach a closure parameter" {
+    let _p = typecheck_program("build/kwdefault_closure.bl", closure_default_src())
+
+    assert(codes_reported().contains("E0531"))
+    assert(codes_reported().contains("E0532"))
+}
+
+// A trait method declares its parameters with the same syntax a function does, and a call
+// through a bound fills its default from the trait's declaration. So the declaration is where
+// all three rules are read: a body-less method has no body check to reach them otherwise, and
+// a wrong default would surface at whichever call first left the argument out.
+fn trait_default_src() -> Str {
+    #"trait Zzpos {
+    fn zza(self, zzx: Int = 1) -> Int
+}
+
+fn zzpick() -> Int {
+    7
+}
+
+trait Zzrun {
+    fn zzb(self, -- zzy: Int = zzpick()) -> Int
+}
+
+trait Zzty {
+    fn zzc(self, -- zzz: Int = "x") -> Int
+}
+
+fn main() {
+}
+"#
+}
+
+test "every default rule reaches a trait method parameter" {
+    let _p = typecheck_program("build/kwdefault_trait.bl", trait_default_src())
+
+    assert(codes_reported().contains("E0531"))
+    assert(codes_reported().contains("E0532"))
+    assert(problems_reported().contains("argument 1 of `Zzty.zzc` expects Int, got Str"))
+}
