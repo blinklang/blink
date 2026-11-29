@@ -1,0 +1,1233 @@
+// How the C printer turns lowered IR into C text: every IR kind, function shapes, the inline
+// rule, key-ops tables, resource guards, container spreads and a full hello-world build. The
+// sections share one file so that the corpus builds and links the compiler front end once for all
+// of them.
+
+import std.process.{ProcessResult, ChildEnd}
+import cg_test_helpers.{tree_share_dir}
+import cg_print.{
+    print_reset, print_take, print_prologue, print_fn, print_expr, print_resource_guard_support,
+    print_stmt, print_block_body, print_struct_typedef, print_simple_enum_typedef,
+    print_tagged_enum_typedef, print_effect_vtable_typedef, print_effect_default_vtable,
+    print_ev, print_ev_with_external_default, print_ev_default_decl, print_ev_storage,
+    print_main_shim, print_panic_hook_ev_fns, print_fn_decl, print_closure_thunk_decl,
+    print_closure_thunk, print_typedef_blocks, print_scope_restore_support,
+    print_vtable_slot_fn_decl, print_vtable_slot_fn, print_kops_table, print_kops_table_decl,
+}
+import ir.{
+    ir_var_ref, ir_const, ir_block, ir_expr_stmt, ir_let, ir_call_runtime, ir_container_new,
+    ir_container_spread, IrKind, ir_new, ir_reset, ir_verify, ir_all_kinds, ir_kind_name,
+    ir_kind_is_value, ir_kind, ir_held_by_pointer, ir_global_ref, ir_unary, ir_binary, ir_cast,
+    ir_select, ir_field_get, ir_struct_new, ir_tuple_new, ir_enum_new, ir_box, ir_box_into,
+    ir_unbox, ir_carrier_wrap, ir_carrier_unwrap, ir_carrier_tag, ir_call_direct,
+    ir_call_indirect, ir_call_closure, ir_call_virtual, ir_closure_new, ir_sized_alloc,
+    ir_heap_alloc, ir_effect_perform, ir_evidence_vector, ir_evidence_address, ir_arena_target,
+    ir_promote_ctx, ir_promote_ctx_param, ir_field_set, ir_handler_install, ir_panic_hook,
+    ir_cell_let, ir_cell_ref, ir_assign, ir_return, ir_if, ir_loop, ir_break, ir_continue,
+    ir_switch, ir_with_scope, ir_panic, ir_panic_at, ir_unreachable, ir_panic_catch,
+    ir_panic_catch_exit, ir_volatile_let, ir_trace_frame, ir_mark_materialize,
+}
+import layout.{SlotForm}
+// lexer and parser read the trace globals that compiler.bl owns, so a test that imports
+// typecheck through layout must load compiler as well.
+import diagnostics.{diag_reset, diag_ice_count, Diag}
+import cname.{c_cell_name, c_enum_tag_member, c_enum_payload_member}
+import std.io
+
+// The C a `[..xs, y]` gets: a ContainerSpread kid of a ContainerNew prints as the runtime's
+// extend call on the container being built, in the position the kid holds, so elements
+// land in source order. The printer never sees a spread anywhere else; a bare one is the
+// misplaced-kind ICE.
+
+fn trimmed_lines_of(c: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for l in c.split("\n") { if l != "" { out.push(l.trim()) } }
+    out
+}
+
+fn scratch_dir() -> Str ! Env.Read, Process.Spawn {
+    let d = env.var("BLINK_TEST_SCRATCH") ?? "build/cg_print_scratch"
+    process.run("sh", ["-c", "mkdir -p {d}"]).unwrap()
+    d
+}
+
+fn cc_and_run(tag: Str, c_text: Str) -> ProcessResult ! IO, Process.Spawn, FS.Read, FS.Write, Env.Read {
+    let share = tree_share_dir()
+    if share == "" {
+        io.println("FAIL[{tag}]: build/gen1/share/blink not found from the working directory")
+        assert(false)
+    }
+    let dir = scratch_dir()
+    let c_path = "{dir}/{tag}.c"
+    let bin = "{dir}/{tag}"
+    fs.write(c_path, c_text).unwrap()
+    let cc = process.run("cc", ["-o", bin, c_path, "-I{share}", "{share}/libblink_std.a", "-lm", "-lgc", "-pthread", "-Wl,--gc-sections"]).unwrap()
+    if !cc.success() {
+        io.println("FAIL[{tag}] cc {cc.end}\n{cc.err_out}{cc.out}")
+        return cc
+    }
+    process.run(bin, []).unwrap()
+}
+
+fn word_const(s: Str) -> Int { ir_const(1, 0, "void*", "(void*)(intptr_t){s}") }
+fn list_var(name: Str) -> Int { ir_var_ref(4, 0, "blink_list*", name, SlotForm.PointerBoxed) }
+fn spread_of(name: Str) -> Int { ir_container_spread(4, 0, "blink_list*", "blink_list_extend", list_var(name)) }
+fn list_of(kids: List[Int]) -> Int { ir_container_new(4, 0, "blink_list*", "blink_list_new", "", kids) }
+
+test "a spread kid prints as an extend on the container under construction, in kid order" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        let text = print_expr(list_of([int_const("1"), spread_of("xs"), int_const("2"), spread_of("ys")]))
+        let ls = trimmed_lines_of(print_take())
+        assert_eq(text, "_c0")
+        assert_eq(ls.len(), 5)
+        assert_eq(ls.get(0).unwrap(), "blink_list* _c0 = blink_list_new();")
+        assert_eq(ls.get(1).unwrap(), "blink_list_push(_c0, 1);")
+        assert_eq(ls.get(2).unwrap(), "blink_list_extend(_c0, xs);")
+        assert_eq(ls.get(3).unwrap(), "blink_list_push(_c0, 2);")
+        assert_eq(ls.get(4).unwrap(), "blink_list_extend(_c0, ys);")
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a list that is only a spread still binds a fresh container and extends it" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        let text = print_expr(list_of([spread_of("xs")]))
+        let ls = trimmed_lines_of(print_take())
+        assert_eq(ls.len(), 2)
+        assert_eq(ls.get(0).unwrap(), "blink_list* {text} = blink_list_new();")
+        assert_eq(ls.get(1).unwrap(), "blink_list_extend({text}, xs);")
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a spread whose source is an expression evaluates the source once, in the extend call" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        let src = ir_call_runtime(4, 0, "blink_list*", "blink_list_slice", SlotForm.PointerBoxed, [list_var("xs"), int_const("0"), int_const("1")])
+        print_expr(list_of([ir_container_spread(4, 0, "blink_list*", "blink_list_extend", src)]))
+        let c = print_take()
+        assert(c.contains("blink_list_extend(_c0, blink_list_slice(xs, 0, 1));"))
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a spread outside a ContainerNew is a misplaced-kind ICE with a visible marker" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        let text = print_expr(spread_of("xs"))
+        assert(text.contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+        assert(!print_take().contains("blink_list_extend"))
+    }
+}
+
+test "the extended list holds the source elements in order between the pushed ones" {
+    with handler Diag {} {
+        print_reset()
+        print_prologue(true, false, false, "", "", [], false)
+        let prologue = print_take()
+        let built = list_of([word_const("1"), spread_of("xs"), word_const("4")])
+        let body = ir_block(0, [
+            ir_let(4, 0, "blink_list*", "out", SlotForm.PointerBoxed, built),
+            ir_expr_stmt(0, ir_call_runtime(-1, 0, "void", "show", SlotForm.Inline, [list_var("out")])),
+        ])
+        print_fn(true, "void", "probe", ["blink_list* xs"], false, body)
+        let fns = print_take()
+        let head = "static void show(blink_list* l) \{ for (int64_t i = 0; i < l->len; i++) printf(\"%lld \", (long long)(intptr_t)l->items[i]); puts(\"\"); }\n"
+        let main_body = "    blink_list* xs = blink_list_new();\n    blink_list_push(xs, (void*)(intptr_t)2);\n    blink_list_push(xs, (void*)(intptr_t)3);\n    probe(xs);\n    probe(blink_list_new());\n"
+        let r = cc_and_run("cg_print_container_spread", "{prologue}{head}{fns}int main(void) \{\n    GC_INIT();\n{main_body}    return 0;\n}\n")
+        if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+        assert_eq(r.end, ChildEnd.Exited(0))
+        assert_eq(r.out, "1 2 3 4 \n1 4 \n")
+    }
+}
+
+fn int_const(text: Str) -> Int { ir_const(1, 0, "int64_t", text) }
+fn int_var(name: Str) -> Int { ir_var_ref(1, 0, "int64_t", name, SlotForm.InlineWord) }
+fn s_var() -> Int { ir_var_ref(6, 0, "blink_S", "s", SlotForm.Inline) }
+fn sp_var() -> Int { ir_var_ref(7, 0, "blink_S*", "sp", SlotForm.PointerBoxed) }
+fn opt_var() -> Int { ir_var_ref(8, 0, "blink_Option_int", "o", SlotForm.Inline) }
+fn cl_var() -> Int { ir_var_ref(9, 0, "blink_closure*", "cl", SlotForm.PointerBoxed) }
+
+fn spread_sample() -> Int { ir_container_spread(4, 0, "blink_list*", "blink_list_extend", ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed)) }
+
+// One node of every value kind, as a `(kind, node)` pair, in the same order as ir_all_kinds.
+fn value_sample(k: IrKind) -> Int {
+    match k {
+        IrKind.Const => int_const("1")
+        IrKind.VarRef => int_var("a")
+        IrKind.CellRef => ir_cell_ref(1, 0, "int64_t", "a", SlotForm.InlineWord)
+        IrKind.GlobalRef => ir_global_ref(1, 0, "int64_t", "g", SlotForm.InlineWord)
+        IrKind.Unary => ir_unary(1, 0, "int64_t", "-", int_var("a"))
+        IrKind.Binary => ir_binary(1, 0, "int64_t", "+", int_var("a"), int_const("2"))
+        IrKind.Cast => ir_cast(5, 0, "double", int_var("a"))
+        IrKind.Select => ir_select(1, 0, "int64_t", SlotForm.InlineWord, int_var("ok"), int_const("1"), int_const("0"))
+        IrKind.FieldGet => ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, sp_var())
+        IrKind.StructNew => ir_struct_new(6, 0, "blink_S", [int_const("1"), int_const("2")])
+        IrKind.TupleNew => ir_tuple_new(10, 0, "blink_Tuple_int_int", [int_const("1"), int_const("2")])
+        IrKind.EnumNew => ir_enum_new(12, 0, "blink_Shape", 0, "Rect", ir_const(5, 0, "int", "blink_Shape_Rect_TAG"), [int_const("1"), int_var("a")])
+        IrKind.ContainerNew => ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [int_var("a"), spread_sample()])
+        IrKind.ContainerSpread => spread_sample()
+        IrKind.Box => ir_box(7, 0, "blink_S*", "blink_S", s_var())
+        IrKind.Unbox => ir_unbox(6, 0, "blink_S", SlotForm.Inline, sp_var())
+        IrKind.CarrierWrap => ir_carrier_wrap(8, 0, "blink_Option_int", "value", int_const("1"), int_var("a"))
+        IrKind.CarrierUnwrap => ir_carrier_unwrap(1, 0, "int64_t", "value", SlotForm.InlineWord, opt_var())
+        IrKind.CarrierTag => ir_carrier_tag(5, 0, "int", opt_var())
+        IrKind.CallDirect => ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, [int_var("a")])
+        IrKind.CallIndirect => ir_call_indirect(1, 0, "int64_t", SlotForm.InlineWord, ir_var_ref(11, 0, "int64_t (*)(int64_t)", "fp", SlotForm.InlineWord), [int_var("a")])
+        IrKind.CallClosure => ir_call_closure(1, 0, "int64_t", "int64_t(*)(const blink_closure*, int64_t)", SlotForm.InlineWord, cl_var(), [int_var("a")])
+        IrKind.CallVirtual => ir_call_virtual(1, 0, "int64_t", "get", SlotForm.InlineWord, sp_var(), [int_var("a")])
+        IrKind.CallRuntime => ir_call_runtime(1, 0, "int64_t", "blink_list_len", SlotForm.InlineWord, [ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed)])
+        IrKind.ClosureNew => ir_closure_new(9, 0, "blink_closure*", "__closure_0", "__closure_0_descs", "__closure_0_promote", [sp_var()])
+        IrKind.EvidenceVector => ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+        IrKind.EvidenceAddress => ir_evidence_address(0, ir_evidence_vector(0, "blink_ev", "__blink_ev", SlotForm.Inline))
+        IrKind.ArenaTarget => ir_arena_target(0, "target")
+        IrKind.PromoteCtx => ir_promote_ctx(0, ir_arena_target(0, "target"))
+        IrKind.SizedAlloc => ir_sized_alloc(14, 0, "blink_Pollfd*", "blink_Pollfd", ir_var_ref(15, 0, "blink_list*", "sc", SlotForm.PointerBoxed), int_var("n"))
+        IrKind.HeapAlloc => ir_heap_alloc(14, 0, "blink_Pollfd*", "blink_Pollfd")
+        IrKind.EffectPerform => ir_effect_perform(1, 0, "int64_t", "get", SlotForm.InlineWord,
+            ir_field_get(12, 0, "blink_ue_x_vtable*", "ue_x", SlotForm.PointerBoxed, ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)), [int_var("a")])
+        _ => -1
+    }
+}
+
+fn stmt_sample(k: IrKind) -> Int {
+    match k {
+        IrKind.FieldSet => ir_field_set(0, "x", sp_var(), int_const("3"))
+        IrKind.HandlerInstall => ir_handler_install(0, "ue_x", ir_var_ref(12, 0, "blink_ue_x_vtable*", "hv", SlotForm.PointerBoxed), ir_block(0, []))
+        IrKind.PanicHook => ir_panic_hook(0, "__blink_main_panic_hook", cl_var(), ir_block(0, []))
+        IrKind.Let => ir_let(1, 0, "int64_t", "b", SlotForm.InlineWord, int_const("4"))
+        IrKind.CellLet => ir_cell_let(1, 0, "int64_t", "c", SlotForm.InlineWord, int_const("6"))
+        IrKind.VolatileLet => ir_volatile_let(4, 0, "blink_list*", "vs", SlotForm.PointerBoxed, ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed))
+        IrKind.Assign => ir_assign(0, int_var("a"), int_const("5"))
+        IrKind.ExprStmt => ir_expr_stmt(0, ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, []))
+        IrKind.Return => ir_return(0, int_var("a"))
+        IrKind.If => ir_if(0, int_var("a"), ir_block(0, []), ir_block(0, []))
+        IrKind.Loop => ir_loop(0, ir_block(0, [ir_break(0)]))
+        IrKind.Break => ir_loop(0, ir_block(0, [ir_break(0)]))
+        IrKind.Continue => ir_loop(0, ir_block(0, [ir_continue(0)]))
+        IrKind.Block => ir_block(0, [])
+        IrKind.Switch => ir_switch(0, int_var("a"), [int_const("1"), ir_block(0, [])], ir_block(0, []))
+        IrKind.WithScope => ir_with_scope(0, "blink_file_close", ir_var_ref(13, 0, "blink_file*", "f", SlotForm.PointerBoxed), ir_block(0, []))
+        IrKind.Panic => ir_panic(0, ir_const(2, 0, "const char*", "\"boom\""))
+        IrKind.Unreachable => ir_unreachable(0)
+        IrKind.TraceFrame => ir_trace_frame(0)
+        IrKind.PanicCatch => panic_catch_sample("ap_m", ir_var_ref(2, 0, "const char*", "m", SlotForm.InlineWord), ir_block(0, []))
+        // An exit prints only inside the frame it names, so its sample is that frame.
+        IrKind.PanicCatchExit => panic_catch_sample("ap_x", -1, ir_block(0, [ir_panic_catch_exit(0, "ap_x")]))
+        _ => -1
+    }
+}
+
+fn panic_catch_sample(frame: Str, matcher: Int, body: Int) -> Int {
+    ir_panic_catch(0, frame, ir_const(2, 0, "const char*", "\"t.bl\""), int_const("3"), int_const("5"), matcher, body)
+}
+
+fn expect_c(label: Str, got: Str, needle: Str) ! IO.Print {
+    if !got.contains(needle) { io.println("FAIL: {label}: want '{needle}' in:\n{got}") }
+    assert(got.contains(needle))
+}
+
+// ContainerSpread is the one value kind that never prints on its own: its ContainerNew
+// writes it, so it is left out here and checked as an ICE below.
+test "every value kind prints in value position without an ICE" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        let mut seen = 0
+        for k in ir_all_kinds() {
+            if !ir_kind_is_value(k) || k == IrKind.ContainerSpread { continue }
+            let n = value_sample(k)
+            assert(n >= 0)
+            assert_eq(ir_kind(n), k)
+            print_reset()
+            let text = print_expr(n)
+            let pre = print_take()
+            assert(text != "")
+            assert(!text.contains("I0003"))
+            assert(!pre.contains("I0003"))
+            seen += 1
+        }
+        assert_eq(seen, 31)
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+// The WithScope sample names a Closeable exit whose guard support the TU must define first.
+fn with_scope_support() {
+    with handler Diag {} { print_resource_guard_support("blink_file_close", "blink_file*", false, false) }
+}
+
+test "every statement kind prints in statement position without an ICE" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        let mut seen = 0
+        for k in ir_all_kinds() {
+            if ir_kind_is_value(k) { continue }
+            let n = stmt_sample(k)
+            assert(n >= 0)
+            let errs = ir_verify(n)
+            if errs.len() > 0 { io.println("FAIL verify {ir_kind_name(k)}: {errs.join(" | ")}") }
+            assert_eq(errs.len(), 0)
+            print_reset()
+            with_scope_support()
+            let _ = print_take()
+            print_stmt(n)
+            let c = print_take()
+            assert(!c.contains("I0003"))
+            seen += 1
+        }
+        assert_eq(seen, 21)
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+// The printer repeats the word the node carries. A node built raw carries neither name,
+// so a printer that spelled either one itself would print a correct designator here; it
+// reports an internal error instead, which is what a designator with nothing after the
+// dot deserves.
+test "a tagged value the constructors did not build names no member" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let raw = ir_new(IrKind.CarrierTag, 5, 0, "int", "", SlotForm.InlineWord, [opt_var()])
+        let text = print_expr(raw)
+        assert_eq(diag_ice_count, 1)
+        assert(!text.contains("o.{c_enum_tag_member()}"))
+        assert(text.contains("BLINK_I0003"))
+    }
+}
+
+test "each kind prints its documented C form" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        expect_c("Unary", print_expr(value_sample(IrKind.Unary)), "(-a)")
+        expect_c("Binary", print_expr(value_sample(IrKind.Binary)), "(a + 2)")
+        expect_c("Cast", print_expr(value_sample(IrKind.Cast)), "((double)(a))")
+        expect_c("Select", print_expr(value_sample(IrKind.Select)), "(ok ? 1 : 0)")
+        expect_c("FieldGet through pointer", print_expr(value_sample(IrKind.FieldGet)), "sp->x")
+        expect_c("StructNew", print_expr(value_sample(IrKind.StructNew)), "((blink_S)\{1, 2})")
+        expect_c("TupleNew", print_expr(value_sample(IrKind.TupleNew)), "((blink_Tuple_int_int)\{1, 2})")
+        expect_c("EnumNew", print_expr(value_sample(IrKind.EnumNew)), "((blink_Shape)\{.tag = blink_Shape_Rect_TAG, .data.Rect = \{1, a}})")
+        expect_c("EnumNew payload-less", print_expr(ir_enum_new(12, 0, "blink_Shape", 0, "", ir_const(5, 0, "int", "blink_Shape_Empty_TAG"), [])), "((blink_Shape)\{.tag = blink_Shape_Empty_TAG})")
+        expect_c("Unbox", print_expr(value_sample(IrKind.Unbox)), "(*(sp))")
+        expect_c("CarrierWrap", print_expr(value_sample(IrKind.CarrierWrap)), "((blink_Option_int)\{.tag = 1, .value = a})")
+        expect_c("CarrierUnwrap", print_expr(value_sample(IrKind.CarrierUnwrap)), "o.value")
+        expect_c("CarrierTag", print_expr(value_sample(IrKind.CarrierTag)), "o.tag")
+        expect_c("CallDirect", print_expr(value_sample(IrKind.CallDirect)), "main_f(a)")
+        expect_c("CallIndirect", print_expr(value_sample(IrKind.CallIndirect)), "(fp)(a)")
+        expect_c("CallClosure", print_expr(value_sample(IrKind.CallClosure)), "((int64_t(*)(const blink_closure*, int64_t))cl->fn_ptr)(cl, a)")
+        expect_c("CallVirtual", print_expr(value_sample(IrKind.CallVirtual)), "(sp)->get(a)")
+        expect_c("CallRuntime", print_expr(value_sample(IrKind.CallRuntime)), "blink_list_len(xs)")
+        expect_c("EvidenceVector", print_expr(value_sample(IrKind.EvidenceVector)), "__ev")
+        expect_c("ArenaTarget", print_expr(value_sample(IrKind.ArenaTarget)), "target")
+        expect_c("PromoteCtx", print_expr(value_sample(IrKind.PromoteCtx)), "BLINK_PROMOTE_CTX(target)")
+        expect_c("PromoteCtx parameter", print_expr(ir_promote_ctx_param(0, "ctx")), "ctx")
+        expect_c("EffectPerform", print_expr(value_sample(IrKind.EffectPerform)), "(__ev->ue_x)->get((__ev->ue_x)->__userdata_get, a)")
+        expect_c("SizedAlloc", print_expr(value_sample(IrKind.SizedAlloc)), "((blink_Pollfd*)blink_ffi_scope_track(sc, calloc((size_t)(n), sizeof(blink_Pollfd))))")
+        expect_c("HeapAlloc", print_expr(value_sample(IrKind.HeapAlloc)), "((blink_Pollfd*)blink_alloc(sizeof(blink_Pollfd)))")
+        let box_tmp = print_expr(value_sample(IrKind.Box))
+        let cont_tmp = print_expr(value_sample(IrKind.ContainerNew))
+        let cl_tmp = print_expr(value_sample(IrKind.ClosureNew))
+        let pre = print_take()
+        expect_c("Box alloc", pre, "blink_S* {box_tmp} = (blink_S*)blink_alloc(sizeof(blink_S));")
+        expect_c("Box store", pre, "*{box_tmp} = s;")
+        let into_tmp = print_expr(ir_box_into(7, 0, "blink_S*", "blink_S", s_var(), ir_promote_ctx_param(0, "ctx")))
+        expect_c("Box into the promotion target", print_take(), "blink_S* {into_tmp} = (blink_S*)blink_promote_ctx_alloc(ctx, sizeof(blink_S));")
+        expect_c("ContainerNew ctor", pre, "blink_list* {cont_tmp} = blink_list_new();")
+        expect_c("ContainerNew push", pre, "blink_list_push({cont_tmp}, a);")
+        expect_c("ContainerSpread", pre, "blink_list_extend({cont_tmp}, xs);")
+        expect_c("ClosureNew", pre, "blink_closure* {cl_tmp} = blink_closure_new_typed((void*)__closure_0, ")
+        expect_c("ClosureNew descriptors and promoter", pre, ", __closure_0_descs, 1, __closure_0_promote);")
+
+        print_reset()
+        with_scope_support()
+        let _ = print_take()
+        for k in ir_all_kinds() {
+            if !ir_kind_is_value(k) { print_stmt(stmt_sample(k)) }
+        }
+        // A panic the compiler raises carries its file and line as values of their own.
+        print_stmt(ir_panic_at(0, ir_const(2, 0, "const char*", "\"bang\""), ir_const(2, 0, "const char*", "\"t.bl\""), int_const("7")))
+        let c = print_take()
+        expect_c("FieldSet", c, "sp->x = 3;")
+        expect_c("HandlerInstall", c, "__blink_ev_cur->ue_x = hv;")
+        expect_c("HandlerInstall fresh ev", c, "blink_ev* __ev = &_evw")
+        // The runtime runs the hook on a private copy of the vector at the `with`.
+        expect_c("PanicHook copy of the vector", c, "blink_ev _phev")
+        expect_c("PanicHook install", c, " __attribute__((cleanup(__blink_panic_hook_leave))) = \{0};")
+        expect_c("PanicHook enter", c, "__blink_panic_hook_enter_ev(&")
+        expect_c("PanicHook enter fns", c, ", __blink_main_panic_hook_ev_run, ")
+        expect_c("PanicHook enter copy", c, ", cl, (const void*)&_phev")
+        expect_c("PanicHook enter size", c, ", sizeof(blink_ev));")
+        expect_c("Let", c, "int64_t b = 4;")
+        // The cell is the storage, so one statement declares the pointer and the next seeds it.
+        expect_c("CellLet allocates", c, "int64_t* {c_cell_name("c")} = (int64_t*)blink_alloc(sizeof(*{c_cell_name("c")}));")
+        expect_c("CellLet seeds", c, "*{c_cell_name("c")} = 6;")
+        // The qualifier binds to the pointer the local holds, not to the list it points at.
+        expect_c("VolatileLet", c, "blink_list* volatile vs = xs;")
+        expect_c("Assign", c, "a = 5;")
+        expect_c("ExprStmt", c, "main_f();")
+        expect_c("Return", c, "return a;")
+        expect_c("If", c, "if (a) \{")
+        expect_c("Else", c, "else \{")
+        expect_c("Loop", c, "while (1) \{")
+        expect_c("Break", c, "break;")
+        expect_c("Continue", c, "continue;")
+        expect_c("Switch", c, "if (a == 1) \{")
+        expect_c("WithScope resource", c, "__attribute__((cleanup(__blink_rs_cleanup_blink_file_close))) = \{ .resource = f, .ok = 0, .done = 0 };")
+        expect_c("Panic", c, "__blink_panic_dispatch(\"boom\");")
+        expect_c("Panic with its file and line", c, "__blink_panic_dispatch_at(\"bang\", \"t.bl\", 7);")
+        expect_c("Unreachable", c, "__builtin_unreachable();")
+        expect_c("TraceFrame", c, "__attribute__((cleanup(blink_trace_fn_close))) = 0;")
+        expect_c("PanicCatch record", c, "__blink_panic_frame ap_m;")
+        expect_c("PanicCatch enter", c, "__blink_panic_frame_enter(&ap_m);")
+        expect_c("PanicCatch setjmp", c, "if (setjmp(__blink_panic_jmp) == 0) \{")
+        expect_c("PanicCatch returned", c, "__blink_assert_panics_returned(\"t.bl\", 3, 5);")
+        expect_c("PanicCatch matcher", c, "if (!strstr(__blink_panic_msg, m)) \{ __blink_assert_panics_mismatch(m, __blink_panic_msg, \"t.bl\", 3, 5); }")
+        expect_c("PanicCatch leave", c, "__blink_panic_frame_leave(&ap_m);")
+        expect_c("PanicCatchExit", c, "goto ap_x_returned;")
+        expect_c("PanicCatchExit label", c, "ap_x_returned: __attribute__((unused));")
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "the hook's adapter runs with the vector pointer on the copy, which is set back after the adapter" {
+    print_reset()
+    print_panic_hook_ev_fns("__blink_main_panic_hook")
+    let c = print_take()
+    expect_c("run fn", c, "static void __blink_main_panic_hook_ev_run(void* __ev, struct blink_closure_* __hook, const char* __message, const char* __file, int64_t __line) \{")
+    expect_c("run on the copy", c, "blink_ev* __ev_saved = __blink_ev_cur;\n    __blink_ev_cur = (blink_ev*)__ev;\n    __blink_main_panic_hook(__hook, __message, __file, __line);\n    __blink_ev_cur = __ev_saved;\n")
+}
+
+test "a statement kind in value position is an ICE, not a silent skip" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let text = print_expr(ir_break(0))
+        assert(text.contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+    }
+}
+
+test "a ContainerSpread reached on its own is an ICE, it prints only through its ContainerNew" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let sp = ir_container_spread(4, 0, "blink_list*", "blink_list_extend", ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.InlineWord))
+        assert(print_expr(sp).contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+    }
+}
+
+test "a value kind in statement position is an ICE, not a silent skip" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        print_stmt(int_const("1"))
+        let c = print_take()
+        assert(c.contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+    }
+}
+
+test "a non-Block where a Block is required is an ICE with a visible marker" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        print_block_body(ir_break(0))
+        assert(print_take().contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+    }
+}
+
+test "a map or set is constructed with the key-operations table its node names" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let st = ir_container_new(13, 0, "blink_set*", "blink_set_new", "blink_kops_str", [])
+        expect_c("empty set", print_expr(st), "blink_set_new(&blink_kops_str)")
+        let m = ir_container_new(12, 0, "blink_map*", "blink_map_new", "blink_kops_int", [int_var("k"), int_var("v")])
+        let tmp = print_expr(m)
+        let pre = print_take()
+        expect_c("map construction", pre, "blink_map* {tmp} = blink_map_new(&blink_kops_int);")
+        expect_c("map entry", pre, "blink_map_set({tmp}, k, v);")
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a map that names no key-operations table is an ICE" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let m = ir_container_new(12, 0, "blink_map*", "blink_map_new", "", [int_var("k"), int_var("v")])
+        assert(print_expr(m).contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+        let st = ir_container_new(13, 0, "blink_set*", "blink_set_new", "", [])
+        assert(print_expr(st).contains("I0003"))
+        assert_eq(diag_ice_count, 2)
+    }
+}
+
+test "a typedef helper given lists of unequal length is an ICE with a visible marker" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_effect_vtable_typedef("", "blink_ue_y_vtable", ["get"], ["__userdata_get"], [], [[]])
+        print_ev("", ["blink_ue_y_vtable"], [], "")
+        let c = print_take()
+        assert(c.contains("I0003"))
+        assert_eq(diag_ice_count, 2)
+    }
+}
+
+test "the effect vector takes the storage class the driver names" {
+    with handler Diag {} {
+        print_reset()
+        print_ev("", [], [], "static ")
+        let a = print_take()
+        assert(a.contains("static blink_ev __blink_ev;"))
+        assert(a.contains("blink_ev_default(void)"))
+        print_reset()
+        print_ev("", [], [], "extern ")
+        let b = print_take()
+        assert(b.contains("extern blink_ev __blink_ev;"))
+        assert(!b.contains("blink_ev_default"))
+    }
+}
+
+// The archive layered over the stdlib archive defines the default that a unit linking it
+// calls, so the archive's copy is external and the unit's is a declaration; the unit still
+// owns the vector itself.
+test "the layered archive defines the vector's default and a unit that links it defines only the vector" {
+    with handler Diag {} {
+        print_reset()
+        print_ev_with_external_default("", [], [])
+        let a = print_take()
+        assert(a.contains("\nblink_ev blink_ev_default(void) \{"), a)
+        assert(!a.contains("static blink_ev blink_ev_default"), a)
+        assert(a.contains("extern blink_ev __blink_ev;"), a)
+        print_reset()
+        print_ev_default_decl()
+        assert_eq(print_take(), "blink_ev blink_ev_default(void);\n")
+        print_reset()
+        print_ev_storage("")
+        assert_eq(print_take(), "blink_ev __blink_ev;\n__thread blink_ev* __blink_ev_cur = &__blink_ev;\n")
+    }
+}
+
+test "main initialises the runtime trace only when the driver asks" {
+    print_reset()
+    print_main_shim(true, false, false, false, true, 0, [])
+    let a = print_take()
+    assert(a.contains("blink_trace_init(argc, argv);"))
+    print_reset()
+    print_main_shim(true, false, false, false, false, 0, [])
+    assert(!print_take().contains("blink_trace_init"))
+}
+
+test "each typedef helper prints its documented form inside the guard it is given" {
+    with handler Diag {} {
+        print_reset()
+        print_struct_typedef("BLINK_TD_blink_S", "blink_S", ["int64_t x", "const char* name"])
+        print_struct_typedef("", "blink_Bare", ["int64_t x"])
+        print_simple_enum_typedef("BLINK_TD_blink_Color", "blink_Color", ["blink_Color_Red", "blink_Color_Blue"])
+        print_tagged_enum_typedef("BLINK_TD_blink_Shape", "blink_Shape", "int32_t", "tag", "data", ["Dot", "Line"], [[], ["int64_t _0"]], ["BLINK_TAG_Shape_Dot", "BLINK_TAG_Shape_Line"])
+        print_effect_vtable_typedef("BLINK_TD_blink_ue_x_vtable", "blink_ue_x_vtable", ["get", "put"], ["__userdata_get", "__userdata_put"], ["int64_t", "void"], [["int64_t a"], []])
+        print_effect_vtable_typedef("", "blink_ue_bare_vtable", [], [], [], [])
+        print_effect_default_vtable("blink_ue_x_vtable", ["blink_ue_x_default_get", "blink_ue_x_default_put"])
+        let c = print_take()
+        expect_c("struct guard", c, "#ifndef BLINK_TD_blink_S\n#define BLINK_TD_blink_S\ntypedef struct blink_S \{\n    int64_t x;\n    const char* name;\n} blink_S;\n#endif")
+        expect_c("an empty guard prints none", c, "} blink_Bare;\n#ifndef BLINK_TD_blink_Color")
+        expect_c("simple enum", c, "typedef enum \{ blink_Color_Red, blink_Color_Blue } blink_Color;")
+        expect_c("tagged enum head names its tag", c, "typedef struct blink_Shape \{\n    int32_t tag;\n    union \{")
+        expect_c("tagged enum variant", c, "        struct \{\n            int64_t _0;\n        } Line;")
+        expect_c("tagged enum data", c, "    } data;\n} blink_Shape;")
+        expect_c("tag macro", c, "#ifndef BLINK_TAG_Shape_Line\n#define BLINK_TAG_Shape_Line 1\n#endif")
+        expect_c("vtable slots then capture words", c, "    int64_t (*get)(void* __self, int64_t a);\n    void (*put)(void* __self);\n    void* __userdata_get;\n    void* __userdata_put;\n} blink_ue_x_vtable;")
+        expect_c("bare vtable is never empty", c, "typedef struct \{\n    void* __userdata;\n} blink_ue_bare_vtable;")
+        expect_c("default vtable order", c, "blink_ue_x_vtable_default = \{\n    blink_ue_x_default_get,\n    blink_ue_x_default_put,\n    NULL,\n    NULL,\n};")
+    }
+}
+
+test "field access spells -> through a pointer-held object and . through an inline one" {
+    with handler Diag {} {
+        ir_reset()
+        print_reset()
+        let sp = sp_var()
+        let sv = s_var()
+        assert(ir_held_by_pointer(sp))
+        assert(!ir_held_by_pointer(sv))
+        assert_eq(print_expr(ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, sp)), "sp->x")
+        assert_eq(print_expr(ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, sv)), "s.x")
+        assert_eq(print_expr(ir_call_virtual(1, 0, "int64_t", "get", SlotForm.InlineWord, sp, [])), "(sp)->get()")
+        assert_eq(print_expr(ir_call_virtual(1, 0, "int64_t", "get", SlotForm.InlineWord, sv, [])), "(s).get()")
+    }
+}
+
+// The builtin fields of the vector, spelled with the runtime header's vtables. The printer
+// writes whatever list it is given; this program defines no vtable of its own for FS.
+fn runtime_builtin_vtables() -> List[Str] {
+    ["blink_io_vtable", "blink_fs_vtable", "blink_net_vtable", "blink_crypto_vtable",
+     "blink_rand_vtable", "blink_time_vtable", "blink_env_vtable"]
+}
+
+fn runtime_builtin_fields() -> List[Str] { ["io", "fs", "net", "crypto", "rand", "time", "env"] }
+
+
+
+fn str_const(text: Str) -> Int { ir_const(2, 0, "const char*", "\"{text}\"") }
+fn word(v: Int) -> Int { ir_cast(3, 0, "void*", ir_cast(1, 0, "intptr_t", v)) }
+
+fn ev_param() -> Int { ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed) }
+
+fn io_print(arg: Int) -> Int {
+    let io_slot = ir_field_get(20, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev_param())
+    ir_expr_stmt(0, ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, io_slot, [arg]))
+}
+
+fn log_perform(arg: Int) -> Int {
+    let log_slot = ir_field_get(14, 0, "blink_ue_log_vtable*", "ue_log", SlotForm.PointerBoxed, ev_param())
+    ir_expr_stmt(0, ir_effect_perform(0, 0, "void", "log", SlotForm.Inline, log_slot, [arg]))
+}
+
+fn fmt_int(v: Int, fmt: Str) -> Int {
+    ir_call_runtime(2, 0, "const char*", "blink_str_format", SlotForm.InlineWord,
+        [str_const(fmt), ir_cast(1, 0, "long long", v)])
+}
+
+// fn first_pos(xs: List[Int]) -> Option[Int]: a loop, an if, a Break, an early Return of
+// Some and a final None.
+fn first_pos_body() -> Int {
+    let n = ir_let(1, 0, "int64_t", "n", SlotForm.InlineWord,
+        ir_call_runtime(1, 0, "int64_t", "blink_list_len", SlotForm.InlineWord, [ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed)]))
+    let i0 = ir_let(1, 0, "int64_t", "i", SlotForm.InlineWord, int_const("0"))
+    let done = ir_if(0, ir_binary(5, 0, "int", ">=", int_var("i"), int_var("n")), ir_block(0, [ir_break(0)]), -1)
+    let got = ir_call_runtime(3, 0, "void*", "blink_list_get", SlotForm.InlineWord,
+        [ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed), int_var("i")])
+    let v = ir_let(1, 0, "int64_t", "v", SlotForm.InlineWord, ir_cast(1, 0, "int64_t", ir_cast(1, 0, "intptr_t", got)))
+    let some = ir_carrier_wrap(8, 0, "blink_Option_int", "value", int_const("1"), int_var("v"))
+    let hit = ir_if(0, ir_binary(5, 0, "int", ">", int_var("v"), int_const("0")), ir_block(0, [ir_return(0, some)]), -1)
+    let step = ir_assign(0, int_var("i"), ir_binary(1, 0, "int64_t", "+", int_var("i"), int_const("1")))
+    let lp = ir_loop(0, ir_block(0, [done, v, hit, step]))
+    let none = ir_carrier_wrap(8, 0, "blink_Option_int", "", int_const("0"), -1)
+    ir_block(0, [n, i0, lp, ir_return(0, none)])
+}
+
+// The closure thunk adds its argument to the x field of a captured, boxed Point.
+fn closure_body() -> Int {
+    let cap = ir_call_runtime(3, 0, "void*", "blink_closure_get_capture", SlotForm.InlineWord,
+        [ir_var_ref(9, 0, "const blink_closure*", "__self", SlotForm.PointerBoxed), int_const("0")])
+    let pt = ir_unbox(6, 0, "blink_Point", SlotForm.Inline, ir_cast(7, 0, "blink_Point*", cap))
+    let x = ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, pt)
+    ir_block(0, [ir_return(0, ir_binary(1, 0, "int64_t", "+", int_var("a"), x))])
+}
+
+// The handler for Log.log writes through the io slot of the global vector, which a plain
+// vtable function reaches through the global vector itself. A virtual call passes every
+// argument the slot takes, so the slot's userdata word is written out as the first one.
+fn global_io_slot() -> Int {
+    let ev = ir_evidence_vector(0, "blink_ev", "(*__blink_ev_cur)", SlotForm.Inline)
+    ir_field_get(10, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+}
+
+fn handler_body() -> Int {
+    let recv = global_io_slot()
+    let ud_recv = global_io_slot()
+    let ud = ir_field_get(3, 0, "void*", "__userdata_print", SlotForm.InlineWord, ud_recv)
+    let msg = ir_call_runtime(2, 0, "const char*", "blink_str_format", SlotForm.InlineWord,
+        [str_const("[log] %s"), ir_var_ref(2, 0, "const char*", "msg", SlotForm.InlineWord)])
+    ir_block(0, [ir_expr_stmt(0, ir_call_virtual(0, 0, "void", "print", SlotForm.Inline, recv, [ud, msg]))])
+}
+
+fn blink_main_body() -> Int {
+    let xs = ir_let(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed,
+        ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [word(int_const("0")), word(int_const("-3")), word(int_const("7"))]))
+    let o = ir_let(8, 0, "blink_Option_int", "o", SlotForm.Inline,
+        ir_call_direct(8, 0, "blink_Option_int", "first_pos", SlotForm.Inline,
+            [ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed), ir_var_ref(11, 0, "blink_ev*", "__ev", SlotForm.PointerBoxed)]))
+    let o_ref = ir_var_ref(8, 0, "blink_Option_int", "o", SlotForm.Inline)
+    let found = io_print(fmt_int(ir_carrier_unwrap(1, 0, "int64_t", "value", SlotForm.InlineWord, o_ref), "found %lld"))
+    let sw = ir_switch(0, ir_carrier_tag(5, 0, "int", o_ref), [int_const("1"), ir_block(0, [found])], ir_block(0, [io_print(str_const("none"))]))
+
+    let p = ir_let(6, 0, "blink_Point", "p", SlotForm.Inline, ir_struct_new(6, 0, "blink_Point", [int_const("7"), int_const("9")]))
+    let pb = ir_let(7, 0, "blink_Point*", "pb", SlotForm.PointerBoxed,
+        ir_box(7, 0, "blink_Point*", "blink_Point", ir_var_ref(6, 0, "blink_Point", "p", SlotForm.Inline)))
+    let add = ir_let(9, 0, "blink_closure*", "add", SlotForm.PointerBoxed,
+        ir_closure_new(9, 0, "blink_closure*", "__closure_0", "", "", [ir_var_ref(7, 0, "blink_Point*", "pb", SlotForm.PointerBoxed)]))
+    let r = ir_let(1, 0, "int64_t", "r", SlotForm.InlineWord,
+        ir_call_closure(1, 0, "int64_t", "int64_t(*)(const blink_closure*, int64_t)", SlotForm.InlineWord,
+            ir_var_ref(9, 0, "blink_closure*", "add", SlotForm.PointerBoxed), [int_const("4")]))
+    let show_r = io_print(fmt_int(int_var("r"), "%lld"))
+
+    let hv = ir_let(12, 0, "blink_ue_log_vtable", "hv", SlotForm.Inline,
+        ir_struct_new(12, 0, "blink_ue_log_vtable", [ir_global_ref(13, 0, "void*", "handler_log", SlotForm.InlineWord), ir_const(3, 0, "void*", "NULL")]))
+    let log_call = log_perform(str_const("from handler"))
+    let install = ir_handler_install(0, "ue_log",
+        ir_unary(14, 0, "blink_ue_log_vtable*", "&", ir_var_ref(12, 0, "blink_ue_log_vtable", "hv", SlotForm.Inline)),
+        ir_block(0, [log_call]))
+    let silent = log_perform(str_const("dropped by default"))
+    let arena = ir_with_scope(0, "", -1, ir_block(0, [io_print(str_const("in arena"))]))
+    ir_block(0, [xs, o, sw, p, pb, add, r, show_r, hv, install, silent, arena])
+}
+
+fn print_program() -> Str {
+    with handler Diag {} {
+        print_reset()
+        print_prologue(true, false, false, "", "", [], false)
+        print_struct_typedef("BLINK_TD_blink_Point", "blink_Point", ["int64_t x", "int64_t y"])
+        print_typedef_blocks(["#ifndef BLINK_TD_blink_Option_int\n#define BLINK_TD_blink_Option_int\ntypedef struct \{ int tag; int64_t value; } blink_Option_int;\n#endif"])
+        print_effect_vtable_typedef("BLINK_TD_blink_ue_log_vtable", "blink_ue_log_vtable", ["log"], ["__userdata_log"], ["void"], [["const char* msg"]])
+        print_vtable_slot_fn("void", "blink_ue_log_default_log", ["const char* msg"], ir_block(0, []))
+        print_effect_default_vtable("blink_ue_log_vtable", ["blink_ue_log_default_log"])
+        let mut vtables = runtime_builtin_vtables()
+        vtables.push("blink_ue_log_vtable")
+        let mut fields = runtime_builtin_fields()
+        fields.push("ue_log")
+        print_ev("BLINK_TD_blink_ev", vtables, fields, "")
+        print_scope_restore_support()
+        print_fn_decl(true, "blink_Option_int", "first_pos", ["blink_list* xs"], true)
+        print_closure_thunk_decl("int64_t", "__closure_0", ["int64_t a"])
+        print_vtable_slot_fn_decl("void", "handler_log", ["const char* msg"])
+        print_fn_decl(false, "void", "blink_main", [], true)
+        print_fn(true, "blink_Option_int", "first_pos", ["blink_list* xs"], true, first_pos_body())
+        print_closure_thunk("int64_t", "__closure_0", ["int64_t a"], closure_body())
+        print_vtable_slot_fn("void", "handler_log", ["const char* msg"], handler_body())
+        print_fn(false, "void", "blink_main", [], true, blink_main_body())
+        print_main_shim(true, false, false, false, false, 0, ["__blink_init_stdlib_globals"])
+        print_take()
+    }
+}
+
+test "a program with Option, List, struct, closure and effect handler compiles and runs" {
+    ir_reset()
+    let c_text = print_program()
+    fs.write("{scratch_dir()}/cg_print_fn_shapes.c", c_text).unwrap()
+    assert(c_text.contains("static blink_Option_int first_pos(blink_list* xs, blink_ev* __ev) \{"))
+    assert(c_text.contains("static int64_t __closure_0(const blink_closure* __self, int64_t a) \{"))
+    assert(c_text.contains("return ((blink_Option_int)\{.tag = 1, .value = v});"))
+    assert(c_text.contains("return ((blink_Option_int)\{.tag = 0});"))
+    assert(c_text.contains("blink_list_push(_c0, ((void*)(((intptr_t)(0)))));"))
+    assert(c_text.contains(" = o.tag;"))
+    assert(c_text.contains(" == 1) \{"))
+    assert(c_text.contains(" = (blink_Point*)blink_alloc(sizeof(blink_Point));"))
+    assert(c_text.contains("blink_closure_new_typed((void*)__closure_0, _caps"))
+    assert(c_text.contains("((int64_t(*)(const blink_closure*, int64_t))add->fn_ptr)(add, 4);"))
+    assert(c_text.contains("((*__blink_ev_cur).io)->print((*__blink_ev_cur).io->__userdata_print, blink_str_format(\"[log] %s\", msg));"))
+    assert(c_text.contains("__blink_ev_cur->ue_log = (&hv);"))
+    assert(c_text.contains("(__ev->ue_log)->log((__ev->ue_log)->__userdata_log, \"from handler\");"))
+    assert(c_text.contains("__attribute__((cleanup(__blink_arena_restore)))"))
+
+    let r = cc_and_run("cg_print_fn_shapes", c_text)
+    if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert_eq(r.out, "found 7\n11\n[log] from handler\nin arena\n")
+}
+
+// blink_main prints one literal through the io effect slot. This is the smallest program
+// that proves the prologue, effect vector, function signature, effect perform and main shim
+// agree with the archive.
+test "hand-built IR for hello world compiles against the tree's runtime and runs" {
+    with handler Diag {} {
+        ir_reset()
+        print_reset()
+        let msg = ir_const(2, 0, "const char*", "\"hello world\"")
+        let ev = ir_evidence_vector(0, "blink_ev*", "__ev", SlotForm.PointerBoxed)
+        let io_slot = ir_field_get(12, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
+        let say = ir_effect_perform(0, 0, "void", "print", SlotForm.Inline, io_slot, [msg])
+        let body = ir_block(0, [ir_expr_stmt(0, say)])
+        let errs = ir_verify(body)
+        if errs.len() > 0 { io.println("FAIL verify: {errs.join(" | ")}") }
+        assert_eq(errs.len(), 0)
+
+        print_prologue(true, false, false, "", "", [], false)
+        print_ev("BLINK_TD_blink_ev", runtime_builtin_vtables(), runtime_builtin_fields(), "")
+        print_fn_decl(false, "void", "blink_main", [], true)
+        print_fn(false, "void", "blink_main", [], true, body)
+        print_main_shim(true, false, false, false, false, 0, ["__blink_init_stdlib_globals"])
+        let c_text = print_take()
+
+        assert(c_text.contains("#include \"libblink_std.h\""))
+        assert(c_text.contains("void blink_main(blink_ev* __ev) \{"))
+        assert(c_text.contains("    (__ev->io)->print((__ev->io)->__userdata_print, \"hello world\");"))
+        assert(c_text.contains("blink_main(&__blink_ev);"))
+
+        let r = cc_and_run("cg_print_hello_world", c_text)
+        if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+        assert_eq(r.end, ChildEnd.Exited(0))
+        assert_eq(r.out, "hello world\n")
+    }
+}
+
+fn call_f(args: List[Int]) -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, args) }
+
+fn print_body(block: Int) -> Str ! IO.Print {
+    with handler Diag {} {
+        let errs = ir_verify(block)
+        if errs.len() > 0 { io.println("FAIL verify: {errs.join(" | ")}") }
+        assert_eq(errs.len(), 0)
+        print_reset()
+        print_block_body(block)
+        print_take()
+    }
+}
+
+fn lines_of(c: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for l in c.split("\n") { if l != "" { out.push(l) } }
+    out
+}
+
+test "an unflagged value tree prints as one nested C expression" {
+    ir_reset()
+    let e = ir_binary(1, 0, "int64_t", "*", ir_binary(1, 0, "int64_t", "+", int_var("a"), call_f([int_const("1")])), int_const("2"))
+    let c = print_body(ir_block(0, [ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, e)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 1)
+    assert_eq(ls.get(0).unwrap(), "int64_t x = ((a + main_f(1)) * 2);")
+}
+
+test "a flagged value is bound to a temporary before the statement that uses it" {
+    ir_reset()
+    let call = call_f([])
+    ir_mark_materialize(call)
+    let e = ir_binary(1, 0, "int64_t", "+", call, int_const("2"))
+    let c = print_body(ir_block(0, [ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, e)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 2)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = main_f();")
+    assert_eq(ls.get(1).unwrap(), "int64_t x = (_t0 + 2);")
+}
+
+test "a shared flagged node is evaluated once and its temporary is reused" {
+    ir_reset()
+    let call = call_f([])
+    ir_mark_materialize(call)
+    let e = ir_binary(1, 0, "int64_t", "+", call, call)
+    let c = print_body(ir_block(0, [ir_return(0, e)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 2)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = main_f();")
+    assert_eq(ls.get(1).unwrap(), "return (_t0 + _t0);")
+}
+
+test "temporaries land in the block that consumes them, before the consuming statement" {
+    ir_reset()
+    let call = call_f([])
+    ir_mark_materialize(call)
+    let inner = ir_block(0, [ir_return(0, ir_binary(1, 0, "int64_t", "-", call, int_const("1")))])
+    let cond = ir_binary(5, 0, "int", ">", int_var("a"), int_const("0"))
+    let c = print_body(ir_block(0, [ir_if(0, cond, inner, -1)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 4)
+    assert_eq(ls.get(0).unwrap(), "if (a > 0) \{")
+    assert_eq(ls.get(1).unwrap(), "    int64_t _t0 = main_f();")
+    assert_eq(ls.get(2).unwrap(), "    return (_t0 - 1);")
+    assert_eq(ls.get(3).unwrap(), "}")
+}
+
+test "a void expression statement prints bare even when flagged" {
+    ir_reset()
+    let call = ir_call_direct(0, 0, "void", "main_g", SlotForm.Inline, [])
+    ir_mark_materialize(call)
+    let c = print_body(ir_block(0, [ir_expr_stmt(0, call)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 1)
+    assert_eq(ls.get(0).unwrap(), "main_g();")
+}
+
+test "a flagged non-void expression statement binds once and a later reach reuses the temporary" {
+    ir_reset()
+    let call = call_f([])
+    ir_mark_materialize(call)
+    let c = print_body(ir_block(0, [ir_expr_stmt(0, call), ir_return(0, call)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 3)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = main_f();")
+    assert_eq(ls.get(1).unwrap(), "(void)_t0;")
+    assert_eq(ls.get(2).unwrap(), "return _t0;")
+}
+
+test "an unflagged expression statement prints bare" {
+    ir_reset()
+    let c = print_body(ir_block(0, [ir_expr_stmt(0, call_f([]))]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 1)
+    assert_eq(ls.get(0).unwrap(), "main_f();")
+}
+
+test "the temp counter restarts at zero for each function" {
+    ir_reset()
+    let call = call_f([])
+    ir_mark_materialize(call)
+    let first = print_body(ir_block(0, [ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, call)]))
+    assert(first.contains("_t0"))
+    let again = call_f([])
+    ir_mark_materialize(again)
+    let second = print_body(ir_block(0, [ir_let(1, 0, "int64_t", "y", SlotForm.InlineWord, again)]))
+    assert(second.contains("int64_t _t0 = main_f();"))
+}
+
+test "a store through a shared flagged lvalue lands in place, never in the temporary" {
+    ir_reset()
+    let p = ir_var_ref(7, 0, "blink_S*", "p", SlotForm.PointerBoxed)
+    let px = ir_field_get(1, 0, "int64_t", "x", SlotForm.InlineWord, p)
+    ir_mark_materialize(px)
+    let sum = ir_binary(1, 0, "int64_t", "+", px, int_const("1"))
+    let c = print_body(ir_block(0, [ir_assign(0, px, sum)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 2)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = p->x;")
+    assert_eq(ls.get(1).unwrap(), "p->x = (_t0 + 1);")
+}
+
+test "two flagged operands bind in source order, left before right" {
+    ir_reset()
+    let f = call_f([])
+    let g = ir_call_direct(1, 0, "int64_t", "main_g", SlotForm.InlineWord, [])
+    ir_mark_materialize(f)
+    ir_mark_materialize(g)
+    let e = ir_binary(1, 0, "int64_t", "+", f, g)
+    let c = print_body(ir_block(0, [ir_let(1, 0, "int64_t", "x", SlotForm.InlineWord, e)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 3)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = main_f();")
+    assert_eq(ls.get(1).unwrap(), "int64_t _t1 = main_g();")
+    assert_eq(ls.get(2).unwrap(), "int64_t x = (_t0 + _t1);")
+}
+
+test "a field store evaluates its value after the target, in source order" {
+    ir_reset()
+    let p = ir_var_ref(7, 0, "blink_S*", "p", SlotForm.PointerBoxed)
+    let v = call_f([])
+    ir_mark_materialize(v)
+    let c = print_body(ir_block(0, [ir_field_set(0, "x", p, v)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 2)
+    assert_eq(ls.get(0).unwrap(), "int64_t _t0 = main_f();")
+    assert_eq(ls.get(1).unwrap(), "p->x = _t0;")
+}
+
+test "a shared flagged void call runs once across two expression statements" {
+    ir_reset()
+    let call = ir_call_direct(0, 0, "void", "main_g", SlotForm.Inline, [])
+    ir_mark_materialize(call)
+    let c = print_body(ir_block(0, [ir_expr_stmt(0, call), ir_expr_stmt(0, call)]))
+    let ls = lines_of(c)
+    assert_eq(ls.len(), 1)
+    assert_eq(ls.get(0).unwrap(), "main_g();")
+}
+
+fn empty_then() -> Int { ir_block(0, [ir_return(0, int_const("1"))]) }
+
+// clang's -Wparentheses-equality flags `if ((a == b))` as a likely `=` typo, so the if
+// prints its condition's own operator form and adds no second pair.
+test "an if over a comparison prints one paren pair" {
+    ir_reset()
+    let cond = ir_binary(5, 0, "int", "==", int_var("a"), int_const("0"))
+    let ls = lines_of(print_body(ir_block(0, [ir_if(0, cond, empty_then(), -1)])))
+    assert_eq(ls.get(0).unwrap(), "if (a == 0) \{")
+}
+
+test "an if over a negation prints one paren pair" {
+    ir_reset()
+    let cond = ir_unary(5, 0, "int", "!", int_var("a"))
+    let ls = lines_of(print_body(ir_block(0, [ir_if(0, cond, empty_then(), -1)])))
+    assert_eq(ls.get(0).unwrap(), "if (!a) \{")
+}
+
+test "an if over a logical and keeps the parens of its operands" {
+    ir_reset()
+    let l = ir_binary(5, 0, "int", ">", int_var("a"), int_const("0"))
+    let r = ir_binary(5, 0, "int", "<", int_var("b"), int_const("9"))
+    let cond = ir_binary(5, 0, "int", "&&", l, r)
+    let ls = lines_of(print_body(ir_block(0, [ir_if(0, cond, empty_then(), -1)])))
+    assert_eq(ls.get(0).unwrap(), "if ((a > 0) && (b < 9)) \{")
+}
+
+test "an if over a flagged comparison reads its temporary" {
+    ir_reset()
+    let cond = ir_binary(5, 0, "int", "==", int_var("a"), int_const("0"))
+    ir_mark_materialize(cond)
+    let ls = lines_of(print_body(ir_block(0, [ir_if(0, cond, empty_then(), -1)])))
+    assert_eq(ls.get(0).unwrap(), "int _t0 = (a == 0);")
+    assert_eq(ls.get(1).unwrap(), "if (_t0) \{")
+}
+
+// The C a Map or Set key type gets: one blink_kops table, with two static adapters that
+// bridge the runtime's `const void*` slots to the type's own hash and eq methods. The
+// printer is handed every name and spelling; it decides only the C text.
+
+test "a key stored through a pointer slot gets adapters that read the whole value" {
+    print_reset()
+    print_kops_table("kops_blink_main_Point", "blink_main_Point", "blink_main_Point_hash", "blink_main_Point_eq", false)
+    let ls = lines_of(print_take())
+    assert_eq(ls.len(), 3)
+    assert_eq(ls.get(0).unwrap(), "static uint64_t hash_kops_blink_main_Point(const void* k) \{ return blink_main_Point_hash(*(blink_main_Point const*)k); }")
+    assert_eq(ls.get(1).unwrap(), "static int eq_kops_blink_main_Point(const void* a, const void* b) \{ return blink_main_Point_eq(*(blink_main_Point const*)a, *(blink_main_Point const*)b); }")
+    assert_eq(ls.get(2).unwrap(), "const blink_kops kops_blink_main_Point = \{ hash_kops_blink_main_Point, eq_kops_blink_main_Point, sizeof(blink_main_Point), 0 };")
+}
+
+test "a key the caller stores inline gets inline_key one and the same adapters" {
+    print_reset()
+    print_kops_table("kops_blink_main_Color", "blink_main_Color", "blink_main_Color_hash", "blink_main_Color_eq", true)
+    let ls = lines_of(print_take())
+    assert_eq(ls.len(), 3)
+    assert_eq(ls.get(0).unwrap(), "static uint64_t hash_kops_blink_main_Color(const void* k) \{ return blink_main_Color_hash(*(blink_main_Color const*)k); }")
+    assert_eq(ls.get(2).unwrap(), "const blink_kops kops_blink_main_Color = \{ hash_kops_blink_main_Color, eq_kops_blink_main_Color, sizeof(blink_main_Color), 1 };")
+}
+
+test "a type named like another type's hash adapter gets its own distinct adapter names" {
+    print_reset()
+    print_kops_table("kops_blink_main_A", "blink_main_A", "blink_main_A_hash", "blink_main_A_eq", false)
+    print_kops_table("kops_blink_main_A_hash", "blink_main_A_hash", "blink_main_A_hash_hash", "blink_main_A_hash_eq", false)
+    let c = print_take()
+    assert(c.contains("static uint64_t hash_kops_blink_main_A(const void* k)"))
+    assert(c.contains("static uint64_t hash_kops_blink_main_A_hash(const void* k)"))
+    assert(c.contains("const blink_kops kops_blink_main_A_hash = \{ hash_kops_blink_main_A_hash,"))
+    assert(!c.contains(" kops_blink_main_A_hash(const void* k)"))
+}
+
+test "a TU that uses a table before its definition declares it extern and defines nothing" {
+    print_reset()
+    print_kops_table_decl("kops_blink_main_Point")
+    let ls = lines_of(print_take())
+    assert_eq(ls.len(), 1)
+    assert_eq(ls.get(0).unwrap(), "extern const blink_kops kops_blink_main_Point;")
+}
+
+// A two-word struct key with hand-written by-value hash and eq methods, the shape a derived
+// key type gets. The table binds through blink_map_new and two equal keys built apart must
+// find each other while an unequal one must miss.
+fn pt_key_program(prologue: Str, table: Str, main_body: Str) -> Str {
+    let head = "typedef struct \{ int64_t x; int64_t y; } Pt;\nstatic uint64_t Pt_hash(Pt s) \{ return blink_kops_mix_u64((uint64_t)s.x * 31u + (uint64_t)s.y); }\nstatic int Pt_eq(Pt a, Pt b) \{ return a.x == b.x && a.y == b.y; }\n"
+    let keys = "    Pt* k1 = (Pt*)blink_alloc(sizeof(Pt)); k1->x = 3; k1->y = 4;\n    Pt* k2 = (Pt*)blink_alloc(sizeof(Pt)); k2->x = 3; k2->y = 4;\n    Pt* k3 = (Pt*)blink_alloc(sizeof(Pt)); k3->x = 3; k3->y = 5;\n"
+    "{prologue}{head}{table}int main(void) \{\n    GC_INIT();\n    blink_map_init_seed(1);\n{keys}{main_body}    return 0;\n}\n"
+}
+
+fn map_probe() -> Str {
+    "    blink_map* m = blink_map_new(&kops_Pt);\n    blink_map_set(m, k1, (void*)\"hit\");\n    const char* got = (const char*)blink_map_get(m, k2);\n    const char* miss = (const char*)blink_map_get(m, k3);\n    printf(\"%s %s %lld\\n\", got ? got : \"null\", miss ? miss : \"null\", (long long)blink_map_len(m));\n"
+}
+
+// The runtime reads the table's four members at the offsets it expects; a member out of
+// place gives a miss or a crash, not a passing run.
+test "an emitted pointer-slot table binds to blink_map_new and round-trips a struct key" {
+    print_reset()
+    print_prologue(true, false, false, "", "", [], false)
+    let prologue = print_take()
+    print_kops_table("kops_Pt", "Pt", "Pt_hash", "Pt_eq", false)
+    let r = cc_and_run("cg_print_kops_table_boxed", pt_key_program(prologue, print_take(), map_probe()))
+    if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert_eq(r.out, "hit null 1\n")
+}
+
+// With inline storage the runtime copies key_size bytes into the slot and hands the adapter
+// the slot itself, so a wrong key_size or a wrong inline_key truncates or misreads the key.
+// Keys that differ only in the second word prove the whole value is stored and compared.
+test "an emitted inline table stores every byte of a two-word struct key" {
+    print_reset()
+    print_prologue(true, false, false, "", "", [], false)
+    let prologue = print_take()
+    print_kops_table("kops_Pt", "Pt", "Pt_hash", "Pt_eq", true)
+    let r = cc_and_run("cg_print_kops_table_inline", pt_key_program(prologue, print_take(), map_probe()))
+    if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert_eq(r.out, "hit null 1\n")
+}
+
+// The C a `with expr as name` resource gets on the way out: a guard local whose cleanup
+// attribute runs the resource's exit method once on every C exit path, and a cleanup-stack
+// entry so an armed panic (assert_panics) runs the same exit through the runtime's longjmp
+// drain. The printer is handed the exit symbol and the resource's C spelling; it decides
+// only the C text.
+
+fn puts_stmt(s: Str) -> Int { ir_expr_stmt(0, ir_call_runtime(-1, 0, "void", "puts", SlotForm.Inline, [str_const(s)])) }
+fn res_ref() -> Int { ir_var_ref(13, 0, "Res", "r", SlotForm.Inline) }
+
+test "an exit that takes no ok flag gets a state typedef, a run-once runner and an attribute cleanup" {
+    with handler Diag {} {
+        print_reset()
+        print_resource_guard_support("Res_close", "Res", false, false)
+        let ls = trimmed_lines_of(print_take())
+        assert_eq(ls.len(), 12)
+        assert_eq(ls.get(0).unwrap(), "typedef struct \{ Res resource; int ok; int done; } __blink_rs_state_Res_close;")
+        assert_eq(ls.get(1).unwrap(), "static void __blink_rs_run_Res_close(void* p, int ok) \{")
+        assert_eq(ls.get(2).unwrap(), "(void)ok;")
+        assert_eq(ls.get(3).unwrap(), "__blink_rs_state_Res_close* st = (__blink_rs_state_Res_close*)p;")
+        assert_eq(ls.get(4).unwrap(), "if (st->done) \{ return; }")
+        assert_eq(ls.get(5).unwrap(), "st->done = 1;")
+        assert_eq(ls.get(6).unwrap(), "Res_close(st->resource);")
+        assert_eq(ls.get(7).unwrap(), "}")
+        assert_eq(ls.get(8).unwrap(), "static void __blink_rs_cleanup_Res_close(__blink_rs_state_Res_close* st) \{")
+        assert_eq(ls.get(9).unwrap(), "__blink_cleanup_pop((void*)st);")
+        assert_eq(ls.get(10).unwrap(), "__blink_rs_run_Res_close((void*)st, st->ok);")
+        assert_eq(ls.get(11).unwrap(), "}")
+    }
+}
+
+test "an exit that takes the ok flag is handed the runner's ok" {
+    with handler Diag {} {
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        let c = print_take()
+        assert(c.contains("Res_exit(st->resource, ok);"))
+        assert(!c.contains("(void)ok;"))
+    }
+}
+
+test "an exit with an effect row is handed the program's effect vector last" {
+    with handler Diag {} {
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, true)
+        let c = print_take()
+        assert(c.contains("Res_exit(st->resource, ok, __blink_ev_cur);"))
+    }
+}
+
+test "support for one exit symbol is defined once per TU however often it is asked for" {
+    with handler Diag {} {
+        print_reset()
+        print_resource_guard_support("Res_close", "Res", false, false)
+        print_resource_guard_support("Res_close", "Res", false, false)
+        let once = print_take()
+        print_reset()
+        print_resource_guard_support("Res_close", "Res", false, false)
+        assert_eq(once, print_take())
+    }
+}
+
+test "a resource scope binds a guard, registers it while armed, and marks ok after the body" {
+    with handler Diag {} {
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        let _ = print_take()
+        print_stmt(ir_with_scope(0, "Res_exit", res_ref(), ir_block(0, [puts_stmt("body")])))
+        let ls = trimmed_lines_of(print_take())
+        assert_eq(ls.len(), 6)
+        assert_eq(ls.get(0).unwrap(), "\{")
+        assert_eq(ls.get(1).unwrap(), "__blink_rs_state_Res_exit _rs0 __attribute__((cleanup(__blink_rs_cleanup_Res_exit))) = \{ .resource = r, .ok = 0, .done = 0 };")
+        assert_eq(ls.get(2).unwrap(), "if (__blink_panic_armed) \{ __blink_cleanup_push((void*)&_rs0, __blink_rs_run_Res_exit, &_rs0.done); }")
+        assert_eq(ls.get(3).unwrap(), "puts(\"body\");")
+        assert_eq(ls.get(4).unwrap(), "_rs0.ok = 1;")
+        assert_eq(ls.get(5).unwrap(), "}")
+    }
+}
+
+// One resource type with an exit method that reports the ok flag it was handed. `probe`
+// leaves its scope by falling through or by an early return; `drain` simulates the armed
+// unwind by asking the runtime to run the cleanup stack while the body is still open.
+fn guard_program(prologue: Str, support: Str, fns: Str) -> Str {
+    let head = "typedef struct \{ int64_t id; } Res;\nstatic void Res_exit(Res r, int ok) \{ printf(\"exit %lld %d\\n\", (long long)r.id, ok); }\n"
+    let main_body = "    Res r = \{ 7 };\n    probe(r, 0);\n    probe(r, 1);\n    __blink_panic_armed = 1;\n    drain(r);\n    __blink_panic_armed = 0;\n    puts(\"end\");\n"
+    "{prologue}{head}{support}{fns}int main(void) \{\n    GC_INIT();\n{main_body}    return 0;\n}\n"
+}
+
+fn early_return() -> Int {
+    ir_if(0, ir_var_ref(1, 0, "int64_t", "early", SlotForm.InlineWord), ir_block(0, [ir_return(0, -1)]), -1)
+}
+
+test "the exit runs exactly once on fall-through, on return and on an armed drain, with the right ok" {
+    with handler Diag {} {
+        print_reset()
+        print_prologue(true, false, false, "", "", [], false)
+        let prologue = print_take()
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        let support = print_take()
+        let probe_body = ir_block(0, [ir_with_scope(0, "Res_exit", res_ref(), ir_block(0, [early_return(), puts_stmt("body")]))])
+        print_fn(true, "void", "probe", ["Res r", "int64_t early"], false, probe_body)
+        let drain_call = ir_expr_stmt(0, ir_call_runtime(-1, 0, "void", "__blink_cleanup_run_to", SlotForm.Inline, [int_const("0")]))
+        let drain_body = ir_block(0, [ir_with_scope(0, "Res_exit", res_ref(), ir_block(0, [drain_call, puts_stmt("after drain")]))])
+        print_fn(true, "void", "drain", ["Res r"], false, drain_body)
+        let r = cc_and_run("cg_print_resource_guard", guard_program(prologue, support, print_take()))
+        if !r.success() { io.println("FAIL run {r.end}\n{r.err_out}{r.out}") }
+        assert_eq(r.end, ChildEnd.Exited(0))
+        assert_eq(r.out, "body\nexit 7 1\nexit 7 0\nexit 7 0\nafter drain\nend\n")
+    }
+}
+
+// The shapes the printer refuses: no exit symbol, an exit symbol whose support this TU never
+// defined, and a resource value spelled unlike the support's state field. Each records an
+// ICE and prints a plain binding, so the TU still compiles and the ICE is the signal.
+test "a resource scope without a defined guard support is an ICE that prints a plain binding" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_stmt(ir_with_scope(0, "Res_exit", res_ref(), ir_block(0, [])))
+        let c = print_take()
+        assert_eq(diag_ice_count, 1)
+        assert(c.contains("Res _rs0 = r;"))
+        assert(!c.contains("__attribute__"))
+    }
+}
+
+test "a resource scope with no exit symbol is an ICE, not a silent guard" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_stmt(ir_with_scope(0, "", res_ref(), ir_block(0, [])))
+        let c = print_take()
+        assert_eq(diag_ice_count, 1)
+        assert(c.contains("Res _rs0 = r;"))
+    }
+}
+
+test "a resource spelled unlike the support's state field is an ICE" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res*", true, false)
+        print_stmt(ir_with_scope(0, "Res_exit", res_ref(), ir_block(0, [])))
+        let c = print_take()
+        assert_eq(diag_ice_count, 1)
+        assert(c.contains("Res _rs0 = r;"))
+    }
+}
+
+test "a second support request that disagrees on the resource spelling is an ICE" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        print_resource_guard_support("Res_exit", "Res*", true, false)
+        assert_eq(diag_ice_count, 1)
+        assert_eq(trimmed_lines_of(print_take()).len(), 11)
+    }
+}
+
+test "a second support request that disagrees on the effect vector is an ICE" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, true)
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        assert_eq(diag_ice_count, 1)
+        assert_eq(trimmed_lines_of(print_take()).len(), 11)
+    }
+}
+
+test "a second support request that disagrees on the ok flag is an ICE" {
+    with handler Diag {} {
+        diag_reset()
+        print_reset()
+        print_resource_guard_support("Res_exit", "Res", true, false)
+        print_resource_guard_support("Res_exit", "Res", false, false)
+        assert_eq(diag_ice_count, 1)
+        assert_eq(trimmed_lines_of(print_take()).len(), 11)
+    }
+}

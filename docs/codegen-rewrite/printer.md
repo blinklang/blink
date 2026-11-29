@@ -151,6 +151,6 @@ into the C so the failure is visible in the output. It never skips the node.
 3. If the kind needs a fixed C form that is not one expression or one statement,
    add a string helper to `cg_emit.bl`. The helper takes strings and reads no node.
 4. Add the kind to `value_sample` or `stmt_sample` in
-   `tests/test_cg_print_every_kind.bl`, and add its C form to the documented-form
+   `tests/test_cg_print_c_printer_output.bl`, and add its C form to the documented-form
    test.
 5. Add a row to the table above.
