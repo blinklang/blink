@@ -1,0 +1,2269 @@
+// What types the checker records on each node, and the stamps it leaves for later stages. The
+// sections share one file so that the corpus builds and links the compiler front end once for all
+// of them.
+
+import lower_test_helpers.{probe, probe_but, assert_eq_str, rhs_of, ice_count}
+import diagnostics.{diag_entries, diag_entry_count, diag_truncate, Diag, diag_reset, DiagEntry}
+import typecheck.{
+    tc_names_a_type, tc_lookup_node_tid, tc_resolve, tc_type_str, check_types, TYPE_INT,
+    TypeCheck, tc_tid_is_concrete, type_kind, TyKind, tc_tid_kind,
+}
+import parser.{
+    node_count, node_kind, node_name, node_value_child_ids, node_obj, node_index, Parse,
+    node_method, node_args, sublist_get,
+}
+import ast.{NodeKind, node_kind_name}
+import compiler.{compile_to_program}
+import lexer.{Lex}
+import mono.{run_mono}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import std.io
+import std.fs
+
+// An unqualified call to a method two traits both declare is ambiguous (§3c "Method
+// Resolution"), and the instance rung has rejected it for a while. The static rung did not:
+// its trait-qualified lookup is gated on exactly one trait owning the method, no bare
+// `{Type}_{method}` signature exists for a trait method, and nothing below either rung
+// answers. So `Widget.make()` resolved to no declaration at all and was accepted anyway.
+//
+// The rows here pin the refusal and the two shapes it must not swallow: a static method one
+// trait owns, and the qualified form of a method that takes a receiver.
+
+fn two_traits_one_static_src() -> Str {
+    #"trait Alpha {
+    fn make() -> Self
+}
+
+trait Beta {
+    fn make() -> Self
+}
+
+type Widget {
+    v: Int
+}
+
+impl Alpha for Widget {
+    fn make() -> Self {
+        Widget { v: 1 }
+    }
+}
+
+impl Beta for Widget {
+    fn make() -> Self {
+        Widget { v: 2 }
+    }
+}
+
+fn main() {
+    let w = Widget.make()
+    io.println("{w.v}")
+}
+"#
+}
+
+// One owner, so the call names one declaration and must still resolve. Without this row the
+// refusal could be written to reject every static trait call and still look green.
+fn one_trait_one_static_src() -> Str {
+    #"trait Alpha {
+    fn make() -> Self
+}
+
+type Widget {
+    v: Int
+}
+
+impl Alpha for Widget {
+    fn make() -> Self {
+        Widget { v: 1 }
+    }
+}
+
+fn main() {
+    let w = Widget.make()
+    io.println("{w.v}")
+}
+"#
+}
+
+// The disambiguation §3c:671 documents, for the methods that can use it:
+// `Trait.method(receiver)` passes the receiver as the first argument. The two traits answer
+// with DIFFERENT types, so the declared type of each binding proves the call reached that
+// trait's own declaration and not the other one.
+//
+// One trait per source, because the probe harness binds every local of a probe in a single
+// frame and refuses a name two functions declare: two impl methods taking a receiver would
+// both bind `self`.
+fn qualified_alpha_src() -> Str {
+    #"trait Alpha {
+    fn tag(self) -> Int
+}
+
+type Widget {
+    v: Int
+}
+
+impl Alpha for Widget {
+    fn tag(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {
+    let w = Widget { v: 3 }
+    let a: Int = Alpha.tag(w)
+    io.println("{a}")
+}
+"#
+}
+
+fn qualified_beta_src() -> Str {
+    #"trait Beta {
+    fn tag(self) -> Str
+}
+
+type Widget {
+    v: Int
+}
+
+impl Beta for Widget {
+    fn tag(self) -> Str {
+        "beta"
+    }
+}
+
+fn main() {
+    let w = Widget { v: 3 }
+    let b: Str = Beta.tag(w)
+    io.println("{b} {w.v}")
+}
+"#
+}
+
+// One trait, several impls: `TryFrom` reaches U8 from Int, U16, U32 and U64, so four impls
+// declare one `try_from` for U8. That is one owner asked about four ways, not four owners,
+// and the source-typed key tells them apart by the argument. Counting rows rather than
+// traits would refuse every conversion in the stdlib.
+fn one_trait_many_impls_src() -> Str {
+    #"fn main() {
+    let big = 300
+    let narrow = U8.try_from(big)
+    let small: U8 = 7
+    let wide: U64 = U64.from(small)
+    match narrow {
+        Ok(v) => { io.println("{v} {wide}") }
+        Err(_e) => { io.println("out of range {wide}") }
+    }
+}
+"#
+}
+
+test "a static method two traits both declare is refused" {
+    let program = probe_but("amb_static_two_traits", two_traits_one_static_src(), "AmbiguousMethodCall")
+    assert(program >= 0)
+}
+
+test "the refusal names both traits that declare the method" {
+    let program = probe_but("amb_static_message", two_traits_one_static_src(), "AmbiguousMethodCall")
+    assert(program >= 0)
+    let mut msg = ""
+    for d in diag_entries {
+        if d.name == "AmbiguousMethodCall" { msg = d.message }
+    }
+    assert_eq_str("message", msg, "ambiguous static call: `Widget.make` is declared by multiple traits implemented by Widget (Alpha and Beta)")
+}
+
+test "a static method one trait declares still resolves" {
+    let program = probe("amb_static_one_trait", one_trait_one_static_src())
+    assert(program >= 0)
+}
+
+test "a qualified call still reaches the first trait's own declaration" {
+    let program = probe("amb_static_qualified_alpha", qualified_alpha_src())
+    assert(program >= 0)
+}
+
+test "a qualified call still reaches the second trait's own declaration" {
+    let program = probe("amb_static_qualified_beta", qualified_beta_src())
+    assert(program >= 0)
+}
+
+test "several impls of one trait are one owner, not an ambiguity" {
+    let program = probe("amb_static_one_trait_many_impls", one_trait_many_impls_src())
+    assert(program >= 0)
+}
+
+// assert_eq and assert_ne are `fn assert_eq[T: Eq + Debug](left: T, right: T, msg: Str = "")`
+// (sections/02_syntax.md, Built-in Assertions): both values have one type. Each argument was
+// inferred on its own, so a U8 and an Int got through and codegen compared them after it
+// narrowed the Int to a byte. The call is now checked against that signature, the same way a
+// user `fn eq[T: Eq](a: T, b: T)` is, and an integer literal still takes its type from the
+// other argument.
+
+fn u8_int_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let n: Int = 456
+    assert_eq(u, n)
+}
+"#
+}
+
+fn ne_u8_int_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let n: Int = 456
+    assert_ne(u, n)
+}
+"#
+}
+
+fn u8_list_elem_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let xs = [456]
+    assert_eq(u, xs.get(0).unwrap())
+}
+"#
+}
+
+fn int_float_src() -> Str {
+    #"fn main() {
+    let n: Int = 1
+    let f: Float = 1.0
+    assert_eq(n, f)
+}
+"#
+}
+
+fn str_int_src() -> Str {
+    #"fn main() {
+    let s = "1"
+    let n: Int = 1
+    assert_eq(s, n)
+}
+"#
+}
+
+fn u16_u32_src() -> Str {
+    #"fn main() {
+    let a: U16 = 3
+    let b: U32 = 3
+    assert_ne(a, b)
+}
+"#
+}
+
+fn with_msg_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let n: Int = 456
+    assert_eq(u, n, "bytes")
+}
+"#
+}
+
+fn literal_adapts_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let a: I32 = -3
+    assert_eq(u, 200)
+    assert_ne(u, 7)
+    assert_eq(a, -3)
+    assert_eq(u, 200, "with a message")
+}
+"#
+}
+
+fn same_type_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    let v: U8 = 200
+    let s = "x"
+    let xs = [1, 2]
+    assert_eq(u, v)
+    assert_ne(s, "y")
+    assert_eq(xs, [1, 2])
+    let r: Result[Int, Str] = Ok(1)
+    assert_eq(r, Ok(1))
+    let o: Option[Int] = None
+    assert_eq(None, o)
+}
+"#
+}
+
+fn no_eq_src() -> Str {
+    #"type P { x: Int }
+
+fn main() {
+    let p = P { x: 1 }
+    assert_eq(p, p)
+}
+"#
+}
+
+fn type_error_message() -> Str {
+    let mut msg = ""
+    for d in diag_entries {
+        if d.name == "TypeError" { msg = d.message }
+    }
+    msg
+}
+
+test "assert_eq refuses a U8 and an Int" {
+    let program = probe_but("aeq_u8_int", u8_int_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_eq` expects U8, got Int")
+}
+
+test "assert_ne refuses a U8 and an Int" {
+    let program = probe_but("aeq_ne_u8_int", ne_u8_int_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_ne` expects U8, got Int")
+}
+
+test "assert_eq refuses a U8 and a List[Int] element" {
+    let program = probe_but("aeq_u8_list_elem", u8_list_elem_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_eq` expects U8, got Int")
+}
+
+test "assert_eq refuses an Int and a Float" {
+    let program = probe_but("aeq_int_float", int_float_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_eq` expects Int, got Float")
+}
+
+test "assert_eq refuses a Str and an Int" {
+    let program = probe_but("aeq_str_int", str_int_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_eq` expects Str, got Int")
+}
+
+test "assert_ne refuses a U16 and a U32" {
+    let program = probe_but("aeq_u16_u32", u16_u32_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_ne` expects U16, got U32")
+}
+
+test "a trailing message does not hide the mismatch" {
+    let program = probe_but("aeq_with_msg", with_msg_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "argument 2 of `assert_eq` expects U8, got Int")
+}
+
+test "an integer literal takes the type of the other argument" {
+    let program = probe("aeq_literal_adapts", literal_adapts_src())
+    assert(program >= 0)
+}
+
+test "two values of one type pass" {
+    let program = probe("aeq_same_type", same_type_src())
+    assert(program >= 0)
+}
+
+test "a type with no Eq is still refused" {
+    let program = probe_but("aeq_no_eq", no_eq_src(), "TraitBoundNotSatisfied")
+    assert(program >= 0)
+}
+
+fn one_arg_src() -> Str {
+    #"fn main() {
+    let u: U8 = 200
+    assert_eq(u)
+}
+"#
+}
+
+test "a call with one value is refused by its count" {
+    let program = probe_but("aeq_one_arg", one_arg_src(), "TypeError")
+    assert(program >= 0)
+    assert_eq_str("message", type_error_message(), "function `assert_eq` expects 2 or 3 argument(s), got 1")
+}
+
+// A bare variant construction resolves in the order of sections/03_types.md §3.4: the
+// expected type first (a binding annotation, a parameter, a return type, the other operand
+// of `==`), then the one enum in the program that declares the name. When two enums declare
+// it and no expected type picks one, the site is AmbiguousConstruction (E0519). This holds
+// for a nullary name, a payload call and a brace literal alike, and for a user enum whose
+// variant is spelled like a prelude one (`Ok`, `Some`, `None`): no path picks the
+// first-declared enum.
+
+fn two_enums() -> Str {
+    #"type JobState { Pending, Running(pct: Int), Done }
+type NetState { Pending, Running(host: Str, port: Int), Closed }
+"#
+}
+
+fn ambiguous_message() -> Str {
+    let mut msg = ""
+    for d in diag_entries {
+        if d.name == "AmbiguousConstruction" { msg = d.message }
+    }
+    msg
+}
+
+fn ambiguous_help() -> Str {
+    let mut help = ""
+    for d in diag_entries {
+        if d.name == "AmbiguousConstruction" { help = d.help }
+    }
+    help
+}
+
+fn ambiguous_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == "AmbiguousConstruction" { n = n + 1 }
+    }
+    n
+}
+
+let HELP = "write the enum before the variant, or give the site an expected type"
+
+test "a nullary name two enums declare, with no expected type, is E0519" {
+    let src = two_enums().concat(#"fn main() {
+    let a = Pending
+    let _ = a
+}
+"#)
+    let program = probe_but("bvc_nullary", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq(ambiguous_count(), 1)
+    assert_eq_str("message", ambiguous_message(), "`Pending` is a variant of both JobState and NetState; qualify as JobState.Pending or NetState.Pending")
+    assert_eq_str("help", ambiguous_help(), HELP)
+}
+
+test "a payload call two enums declare, with no expected type, is E0519" {
+    let src = two_enums().concat(#"fn main() {
+    let b = Running("h", 1)
+    let _ = b
+}
+"#)
+    let program = probe_but("bvc_payload", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq(ambiguous_count(), 1)
+    assert_eq_str("message", ambiguous_message(), "`Running` is a variant of both JobState and NetState; qualify as JobState.Running or NetState.Running")
+}
+
+test "a payload call whose arguments fit only one of the enums is still E0519" {
+    let src = two_enums().concat(#"fn main() {
+    let b = Running(5)
+    let _ = b
+}
+"#)
+    let program = probe_but("bvc_payload_one_arg", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq(ambiguous_count(), 1)
+}
+
+test "a brace literal two enums declare, with no expected type, names both enums" {
+    let src = #"type JobState { Pending { id: Int }, Done }
+type NetState { Pending { port: Int }, Closed }
+fn main() {
+    let s = Pending { id: 1 }
+    let _ = s
+}
+"#
+    let program = probe_but("bvc_brace", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq_str("message", ambiguous_message(), "`Pending` is a variant of both JobState and NetState; qualify as JobState.Pending or NetState.Pending")
+    assert_eq_str("help", ambiguous_help(), HELP)
+}
+
+test "three enums are all named" {
+    let src = #"type A { Pending, X }
+type B { Pending, Y }
+type C { Pending, Z }
+fn main() {
+    let p = Pending
+    let _ = p
+}
+"#
+    let program = probe_but("bvc_three", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq_str("message", ambiguous_message(), "`Pending` is a variant of A, B and C; qualify as A.Pending, B.Pending or C.Pending")
+}
+
+test "the expected type picks each enum's variant" {
+    let src = two_enums().concat(#"fn job(js: JobState) -> Int {
+    match js {
+        Pending => 1
+        Running(p) => p
+        Done => 3
+    }
+}
+fn net(ns: NetState) -> Int {
+    match ns {
+        Pending => 10
+        Running(_, p) => p
+        Closed => 30
+    }
+}
+fn make_net() -> NetState { Pending }
+fn make_job() -> JobState { Running(7) }
+fn main() {
+    let a: JobState = Pending
+    let b: NetState = Pending
+    let c: NetState = Running("h", 80)
+    let d: JobState = Running(5)
+    let total = job(a) + net(b) + net(c) + job(d) + net(Pending) + job(Pending)
+    let e = make_net()
+    let f = make_job()
+    let g = e == Pending
+    let h = f == Running(7)
+    let _ = total
+    let _ = g
+    let _ = h
+}
+"#)
+    let program = probe("bvc_hints", src)
+    assert(program >= 0)
+}
+
+test "a user enum's Ok, Err, Some and None follow the expected type" {
+    let src = #"type Outcome[T, E] { Ok(v: T), Err(e: E) }
+type Opt[T] { Nada, Some(val: T), None }
+fn wrap(w: Opt[Int]) -> Int {
+    match w {
+        Some(v) => v
+        Nada => 0
+        None => -1
+    }
+}
+fn ok_of(k: Int) -> Outcome[Int, Str] { Ok(k) }
+fn main() {
+    let a: Outcome[Int, Str] = Ok(3)
+    let b: Outcome[Int, Str] = Err("x")
+    let o: Opt[Int] = Some(2)
+    let n: Opt[Int] = None
+    let r: Result[Int, Str] = Ok(4)
+    let m: Option[Int] = None
+    let s: Option[Int] = Some(5)
+    let _ = wrap(o) + wrap(n) + wrap(Some(9))
+    let _ = ok_of(1)
+    let _ = a
+    let _ = b
+    let _ = r
+    let _ = m
+    let _ = s
+}
+"#
+    let program = probe("bvc_user_carrier_names", src)
+    assert(program >= 0)
+}
+
+test "an unhinted Ok is E0519 when a user enum also declares Ok" {
+    let src = #"type Outcome { Ok(v: Int), Fail }
+fn main() {
+    let a = Ok(3)
+    let _ = a
+}
+"#
+    let program = probe_but("bvc_unhinted_ok", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq_str("message", ambiguous_message(), "`Ok` is a variant of both Result and Outcome; qualify as Result.Ok or Outcome.Ok")
+}
+
+test "an unhinted None is E0519 when a user enum also declares None" {
+    let src = #"type Slot { None, Full(n: Int) }
+fn main() {
+    let a = None
+    let _ = a
+}
+"#
+    let program = probe_but("bvc_unhinted_none", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq_str("message", ambiguous_message(), "`None` is a variant of both Option and Slot; qualify as Option.None or Slot.None")
+}
+
+test "builtin Some, None, Ok and Err with no user namesake need no hint" {
+    let src = #"fn half(k: Int) -> Result[Int, Str] {
+    if k < 0 { return Err("negative") }
+    Ok(k / 2)
+}
+fn main() {
+    let a = Some(1)
+    let c: Result[Int, Str] = Err("e")
+    let mut d = None
+    d = Some("x")
+    let n = None
+    let h = half(4)
+    let _ = a ?? 0
+    let _ = h
+    let _ = c
+    let _ = d ?? ""
+    let _ = n ?? 3
+}
+"#
+    let program = probe("bvc_builtin_carriers", src)
+    assert(program >= 0)
+}
+
+test "the left operand of == picks Ordering over a user enum that declares Greater" {
+    let src = #"type Tok { Less, Greater, Plus }
+fn bigger(a: Int, b: Int) -> Bool {
+    a.cmp(b) == Greater
+}
+fn main() {
+    let t = Tok.Plus
+    let _ = t
+    let _ = bigger(2, 1)
+}
+"#
+    let program = probe("bvc_eq_operand_ordering", src)
+    assert(program >= 0)
+}
+
+test "the right operand of == picks the enum for a bare name on the left" {
+    let src = two_enums().concat(#"fn main() {
+    let s = NetState.Closed
+    let _ = Pending == s
+}
+"#)
+    let program = probe("bvc_eq_left_operand", src)
+    assert(program >= 0)
+}
+
+test "an unhinted Greater is E0519 when a user enum also declares Greater" {
+    let src = #"type Tok { Less, Greater, Plus }
+fn main() {
+    let g = Greater
+    let _ = g
+}
+"#
+    let program = probe_but("bvc_unhinted_greater", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq_str("message", ambiguous_message(), "`Greater` is a variant of both Ordering and Tok; qualify as Ordering.Greater or Tok.Greater")
+}
+
+test "a name only one enum declares needs no hint" {
+    let src = two_enums().concat(#"fn main() {
+    let d = Done
+    let c = Closed
+    let _ = d
+    let _ = c
+}
+"#)
+    let program = probe("bvc_unique", src)
+    assert(program >= 0)
+}
+
+test "a let annotation and an assignment target reach a bare name in an if branch" {
+    let src = #"type Slot { None, Full(n: Int) }
+fn pick(q: Bool) -> Option[Int] { if q { Some(1) } else { None } }
+fn main() {
+    let c = false
+    let r: Option[Int] = if c { pick(c) } else { None }
+    let mut s = pick(true)
+    s = if c { pick(c) } else { None }
+    let t: Slot = if c { Full(2) } else { None }
+    let _ = r
+    let _ = s
+    let _ = t
+}
+"#
+    let program = probe("bvc_if_branch_hint", src)
+    assert(program >= 0)
+}
+
+test "a bare name in an if branch with no expected type is still E0519" {
+    let src = #"type Slot { None, Full(n: Int) }
+fn pick(q: Bool) -> Option[Int] { if q { Some(1) } else { None } }
+fn main() {
+    let c = false
+    let r = if c { pick(c) } else { None }
+    let _ = r
+}
+"#
+    let program = probe_but("bvc_if_branch_no_hint", src, "AmbiguousConstruction")
+    assert(program >= 0)
+    assert_eq(ambiguous_count(), 1)
+}
+
+// A later stage deciding what the left of a dot names asks typecheck, through the pub
+// register of type names. `Char` has no Blink declaration, so a register built from the
+// declared types alone answers no for it, and a call on it classifies as a call on a VALUE:
+// the bare name `Char` is then asked for its own type, which it does not have, and the
+// report blames typecheck for not stamping a node that was never an expression.
+//
+// So the register has to answer for the types the compiler provides as well as the ones a
+// program declares. These rows pin that answer for Char and the type the call it enables
+// produces.
+
+fn from_code_point_src() -> Str {
+    #"fn main() {
+    let c = Char.from_code_point(65)
+    assert(c.is_ok())
+}
+"#
+}
+
+test "the register of type names answers for a type the compiler provides" {
+    assert(tc_names_a_type("Char"))
+}
+
+test "the register still answers for a declared type and still refuses a bare word" {
+    assert(tc_names_a_type("Str"))
+    assert(!tc_names_a_type("Charcoal"))
+}
+
+// A code point out of range has no character to answer with, so the call answers a
+// Result and the caller reads which it got. The row pins the whole carrier: a bare
+// `Char` here would let a program drop the failure without saying so.
+test "a static call on the provided type is typed as the carrier it answers" {
+    let _p = probe("char_from_code_point", from_code_point_src())
+    let tid = tc_lookup_node_tid(rhs_of("c"))
+    if tid < 0 { io.println("FAIL: Char.from_code_point(65) has no recorded type") }
+    assert(tid >= 0)
+    assert_eq_str("Char.from_code_point(65)", tc_type_str(tc_resolve(tid)), "Result[Char, ConversionError]")
+}
+
+// Section 3 makes an enum distinct from Int and names `.to_int()` as the one total way across:
+// every enum answers it with its tag. Whether a variant carries a payload does not change
+// that, so a unit enum, a payload enum and a one-variant newtype all type the call as Int.
+// Nothing registered the method, so it typed as unknown and any use of the answer passed.
+
+fn unit_enum_src() -> Str {
+    #"type Latch { Open Shut Done }
+
+fn main() {
+    let n: Int = Latch.Done.to_int()
+    io.println("{n}")
+}
+"#
+}
+
+fn payload_enum_src() -> Str {
+    #"type Shape { Dot Circle { r: Int } }
+
+fn main() {
+    let s = Shape.Circle { r: 2 }
+    let n: Int = s.to_int() + Shape.Dot.to_int()
+    io.println("{n}")
+}
+"#
+}
+
+fn newtype_src() -> Str {
+    #"type Code { Code(Int) }
+
+fn main() {
+    let n: Int = Code(5).to_int()
+    io.println("{n}")
+}
+"#
+}
+
+fn answer_is_not_str_src() -> Str {
+    #"type Latch { Open Shut }
+
+fn main() {
+    let s: Str = Latch.Open.to_int()
+    io.println(s)
+}
+"#
+}
+
+fn extra_argument_src() -> Str {
+    #"type Latch { Open Shut }
+
+fn main() {
+    let n = Latch.Open.to_int(1)
+    io.println("{n}")
+}
+"#
+}
+
+// A method the program declares for itself wins over the one every enum is given, the
+// same way a hand-written method wins over a derived one.
+fn declared_wins_src() -> Str {
+    #"type Latch { Open Shut }
+
+trait Named {
+    fn to_int(self) -> Str
+}
+
+impl Named for Latch {
+    fn to_int(self) -> Str { "declared" }
+}
+
+fn main() {
+    let s: Str = Latch.Open.to_int()
+    io.println(s)
+}
+"#
+}
+
+fn error_message() -> Str {
+    let mut msg = ""
+    for d in diag_entries {
+        if d.severity == "error" { msg = d.message }
+    }
+    msg
+}
+
+test "a unit enum's to_int is an Int" {
+    assert(probe("enum_to_int_unit", unit_enum_src()) >= 0)
+}
+
+test "a payload enum's to_int is an Int for either kind of variant" {
+    assert(probe("enum_to_int_payload", payload_enum_src()) >= 0)
+}
+
+test "a one-variant newtype's to_int is an Int" {
+    assert(probe("enum_to_int_newtype", newtype_src()) >= 0)
+}
+
+test "the answer is an Int and not whatever the binding asks for" {
+    assert(probe_but("enum_to_int_not_str", answer_is_not_str_src(), "TypeError") >= 0)
+}
+
+test "to_int takes no argument" {
+    assert(probe_but("enum_to_int_extra_arg", extra_argument_src(), "TypeError") >= 0)
+    assert_eq_str("message", error_message(), "method `Latch.to_int` expects 0 argument(s), got 1")
+}
+
+test "a to_int the program declares is the one that answers" {
+    assert(probe("enum_to_int_declared", declared_wins_src()) >= 0)
+}
+
+// Every pattern MATCHES a value, so every pattern node has a type: the type of the value it
+// is matched against. Codegen reads that type from the same memo it reads every other node
+// from, and a pattern node with nothing in it reached layout as NoTypeForNode -- an internal
+// error, reported against the user's `_`.
+//
+// Four shapes bound no name, so nothing published a type for them: a wildcard `_`, a literal
+// used as a pattern, a range, and a nested variant pattern. The two shapes that DO bind a name
+// published for themselves, which is why the hole was invisible in the patterns tests usually
+// reach for.
+//
+// The claim is exact, not merely present: the type is the value the pattern is matched
+// against, undecomposed. A `_` standing for a Result's Err payload is a Str, not the Result.
+
+fn src_patterns() -> Str {
+    #"type Cmd { Quit, Go }
+
+type Event {
+    KeyPress(key: Cmd)
+    Click(x: Int, y: Int)
+    Quit
+}
+
+fn result_or_zero(r: Result[Int, Str]) -> Int {
+    match r {
+        Ok(n) => n
+        Err(_) => 0
+    }
+}
+
+fn quit_pending(o: Option[Cmd]) -> Int {
+    match o {
+        Some(Cmd.Quit) => 1
+        _ => 0
+    }
+}
+
+fn grade_of(n: Int) -> Int {
+    match n {
+        0 => 10
+        1..5 => 20
+        _ => 30
+    }
+}
+
+fn label_of(s: Str) -> Int {
+    match s {
+        "a" => 1
+        _ => 0
+    }
+}
+
+fn click_sum(e: Event) -> Int {
+    match e {
+        Event.Click(x, y) => x + y
+        Event.KeyPress(key) => 1
+        _ => 0
+    }
+}
+
+fn second_of_pair(t: (Int, Int)) -> Int {
+    match t {
+        (3, y) => y
+        _ => 0
+    }
+}
+"#
+}
+
+// The probe's own declaration of `name`. A walk over every node in the program would also
+// answer for the standard library, whose nodes carry the same unnamed module key as the
+// probe's, so the test descends from a declaration it wrote itself instead of filtering.
+fn probe_fn(name: Str) -> Int ! IO.Print {
+    let mut found = -1
+    let mut seen = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name {
+            found = i
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    if seen != 1 {
+        io.println("FAIL: '{name}' is declared {seen} times, so the test cannot name one")
+        assert(false)
+    }
+    found
+}
+
+// Every node of one kind under `node`, spelled by the type the memo answers for it, in the
+// order a value-position descent reaches them. A `-` means the memo has nothing at all.
+fn stamps_in(node: Int, kind: NodeKind) -> Str {
+    if node == -1 { return "" }
+    let mut out = ""
+    if node_kind(node) == kind {
+        let tid = tc_lookup_node_tid(node)
+        out = if tid < 0 { "-" } else { tc_type_str(tc_resolve(tid)) }
+    }
+    let kids = node_value_child_ids(node)
+    let mut i = 0
+    while i < kids.len() {
+        let sub = stamps_in(kids.get(i).unwrap(), kind)
+        if sub != "" {
+            out = if out == "" { sub } else { out.concat(" ").concat(sub) }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn assert_stamps(fn_name: Str, kind: NodeKind, want: Str) ! IO.Print {
+    assert_eq_str("{node_kind_name(kind)} in {fn_name}", stamps_in(probe_fn(fn_name), kind), want)
+}
+
+test "a wildcard carries the value it stands for, decomposed no further than it stands" {
+    let _p = probe("pattern_node_tids_wildcard", src_patterns())
+    assert_stamps("result_or_zero", NodeKind.WildcardPattern, "Str")
+    assert_stamps("quit_pending", NodeKind.WildcardPattern, "Option[Cmd]")
+    assert_stamps("click_sum", NodeKind.WildcardPattern, "Event")
+    assert_stamps("second_of_pair", NodeKind.WildcardPattern, "(Int, Int)")
+}
+
+test "a literal or a range used as a pattern carries the scrutinee type" {
+    let _p = probe("pattern_node_tids_literal", src_patterns())
+    assert_stamps("grade_of", NodeKind.IntPattern, "Int")
+    assert_stamps("grade_of", NodeKind.RangePattern, "Int")
+    assert_stamps("label_of", NodeKind.StringPattern, "Str")
+    assert_stamps("second_of_pair", NodeKind.IntPattern, "Int")
+}
+
+test "a variant pattern carries the scrutinee, and a nested one the payload it decomposes" {
+    let _p = probe("pattern_node_tids_variant", src_patterns())
+    assert_stamps("result_or_zero", NodeKind.EnumPattern, "Result[Int, Str] Result[Int, Str]")
+    assert_stamps("quit_pending", NodeKind.EnumPattern, "Option[Cmd] Cmd")
+    assert_stamps("click_sum", NodeKind.EnumPattern, "Event Event")
+}
+
+test "a tuple pattern carries the tuple, and a binder its own decomposed type" {
+    let _p = probe("pattern_node_tids_binder", src_patterns())
+    assert_stamps("second_of_pair", NodeKind.TuplePattern, "(Int, Int)")
+    assert_stamps("result_or_zero", NodeKind.IdentPattern, "Int")
+    assert_stamps("click_sum", NodeKind.IdentPattern, "Int Int Cmd")
+}
+
+// `xs[i]` is NoIndexOperator (E0313): Blink has no index operator. Typecheck still infers
+// both operands, so the help can name the receiver's type and a name used only in the
+// brackets draws no second error. The read itself has no settled type, so no other check
+// reports on it.
+
+fn src_index() -> Str {
+    #"fn pick(nums: List[Int], at: Int) -> Int {
+    let elem = nums[at]
+    let first = nums[0]
+    let shifted = nums[at + 1]
+    let words = ["a", "b"]
+    let word = words[at]
+    elem + first + shifted + word.len()
+}
+
+fn main() {
+    let _keep = pick([1, 2, 3], 1)
+}
+"#
+}
+
+fn stamp_of(label: Str, node: Int) -> Int ! IO.Print {
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 { io.println("FAIL: {label} (node {node}) has no recorded type") }
+    assert(tid >= 0)
+    tid
+}
+
+fn assert_index_stamped(name: Str, want_recv: Str) ! IO.Print {
+    let idx = rhs_of(name)
+    assert(node_kind(idx) == NodeKind.IndexExpr)
+    let read = tc_lookup_node_tid(idx)
+    let settled = read >= 0 && tc_type_str(tc_resolve(read)) != "?"
+    if settled { io.println("FAIL: {name}: the rejected read has type {tc_type_str(tc_resolve(read))}") }
+    assert(!settled)
+    let recv = stamp_of("{name}: receiver", node_obj(idx))
+    assert_eq_str("{name}: receiver type", tc_type_str(tc_resolve(recv)), want_recv)
+    let index = stamp_of("{name}: index", node_index(idx))
+    assert(tc_resolve(index) == TYPE_INT)
+}
+
+test "a rejected index read carries no element type, and both operands carry theirs" {
+    let _p = probe_but("index_expr_stamps", src_index(), "NoIndexOperator")
+    assert_index_stamped("elem", "List[Int]")
+    assert_index_stamped("word", "List[Str]")
+}
+
+test "a literal index and a compound index are stamped like a named one" {
+    let _p = probe_but("index_expr_stamps_forms", src_index(), "NoIndexOperator")
+    assert_index_stamped("first", "List[Int]")
+    assert_index_stamped("shifted", "List[Int]")
+}
+
+fn src_str_index() -> Str {
+    #"fn main() {
+    let nums = [1, 2, 3]
+    let key = "one"
+    let _elem = nums[key]
+}
+"#
+}
+
+// Diagnostics this probe adds that name the wanted error. The shared buffer is truncated
+// back afterwards so the entry cannot surface as a failure of a later test in this binary.
+fn count_errors(path: Str, src: Str, name: Str, must_mention: Str) -> Int ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        let before = diag_entry_count()
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut hits = 0
+        let mut i = before
+        while i < diag_entries.len() {
+            let d = diag_entries.get(i).unwrap()
+            if d.name == name && d.severity == "error" && d.message.contains(must_mention) {
+                hits = hits + 1
+            }
+            i = i + 1
+        }
+        diag_truncate(before)
+        hits
+    }
+}
+
+// The read is refused whatever the index type, so a Str index gets no TypeError beside it.
+test "a non-Int index is NoIndexOperator, with no type error on the index operand" {
+    let path = "build/index_expr_str_index.bl"
+    let typed = count_errors(path, src_str_index(), "TypeError", "index must be an Int")
+    if typed != 0 { io.println("FAIL: {typed} TypeError for a Str index") }
+    assert_eq(typed, 0)
+    let refused = count_errors(path, src_str_index(), "NoIndexOperator", "no index operator")
+    if refused != 1 { io.println("FAIL: {refused} NoIndexOperator for a Str index, want 1") }
+    assert_eq(refused, 1)
+}
+
+fn src_open_index() -> Str {
+    #"fn main() {
+    let nums = [1, 2, 3]
+    let mut holder = []
+    let last = holder.pop().unwrap()
+    let picked = nums[last]
+    let _keep = [picked]
+}
+"#
+}
+
+// `holder` is never constrained elsewhere, so the brackets are the only thing that can settle
+// its element type. The help names `.get`, which takes an Int, so the index is pinned to Int;
+// left open it would add an E0301 that the repair does not have.
+test "an index whose type is still open is pinned to Int, with no error beside NoIndexOperator" {
+    let _p = probe_but("index_expr_open_index", src_open_index(), "NoIndexOperator")
+    assert_index_stamped("picked", "List[Int]")
+}
+
+// One field-set check serves every literal that names fields (sections/02_syntax.md §2.14,
+// sections/03_types.md §3.4): a struct literal, generic or not; a variant brace literal named
+// `Enum.Variant`, named bare under an expected type, or named bare by a program-unique
+// variant; and a variant paren payload that writes a label, qualified or bare. Each form must
+// answer an unknown, a repeated and a missing label the same way, so each row names one form
+// and one fault.
+//
+// The last rows hold the nearest-name rule (ERROR_CATALOG Conventions): case, `_` and `-` do
+// not count, and only a unique nearest candidate that is near enough is named.
+
+fn decls() -> Str {
+    #"type Point {
+    x: Float
+    y: Float
+}
+
+type Box[T] {
+    v: T
+    tag: Int
+}
+
+type Figure {
+    Rect { width: Float, height: Float }
+    Circle(radius: Float, tag: Int)
+    Dot
+}
+
+type Tree[T] {
+    Leaf { value: T, depth: Int }
+    Empty
+}
+
+type Account {
+    user_name: Str
+    ab: Int
+    ac: Int
+    balance: Int = 0
+}
+
+type Pair {
+    ab: Int = 0
+    ac: Int = 0
+}
+
+type Spot = Point
+
+type Unnamed {
+    Plain(Int)
+}
+"#
+}
+
+fn with_body(body: Str) -> Str {
+    "{decls()}\nfn main() \{\n{body}\n}\n"
+}
+
+// The one error a row expects: its name, its message and the help it carries.
+fn only(stem: Str, body: Str, name: Str, message: Str, help: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let program = probe_but(stem, with_body(body), name)
+    assert(program >= 0)
+    let mut got: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { got.push("{d.name}: {d.message} | {d.help}") }
+    }
+    assert_eq_str(stem, got.join("\n"), "{name}: {message} | {help}")
+}
+
+fn missing(stem: Str, body: Str, shown: Str, field: Str, ty: Str, local_help: Bool) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let tail = if local_help { "\nor give `{field}` a default in `{shown}`" } else { "" }
+    only(stem, body, "MissingField", "`{shown}` literal is missing field `{field}` ({ty})", "add `{field}: ` and a value{tail}")
+}
+
+// A paren payload is not a literal, so its MissingField says only what is missing (§3.4).
+fn missing_payload(stem: Str, body: Str, shown: Str, field: Str, ty: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    only(stem, body, "MissingField", "`{shown}` is missing field `{field}` ({ty})", "add `{field}: ` and a value")
+}
+
+fn unknown(stem: Str, body: Str, shown: Str, declares: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    only(stem, body, "NoSuchField", "`{shown}` has no field `zzz`", "`{shown}` declares: {declares}\nor add the field to `{shown}`")
+}
+
+fn dup(stem: Str, body: Str, field: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    only(stem, body, "DuplicateField", "field `{field}` is given twice", "remove one of the two")
+}
+
+test "every literal form passes when it gives each field once" {
+    let program = probe("lit_forms_well_formed", with_body(#"    let p = Point { x: 1.0, y: 2.0 }
+    let b = Box { v: 1, tag: 2 }
+    let r = Figure.Rect { width: 1.0, height: 2.0 }
+    let h: Figure = Rect { width: 1.0, height: 2.0 }
+    let g = Rect { width: 3.0, height: 4.0 }
+    let c = Figure.Circle(radius: 1.0, tag: 2)
+    let d = Circle(tag: 3, radius: 4.0)
+    let l = Tree.Leaf { value: 1, depth: 0 }
+    let a = Account { user_name: "n", ab: 1, ac: 2 }
+    let u = Point { x: 9.0, ..p }
+    io.println("{p.x} {b.v} {a.balance} {u.y}")"#))
+    assert(program >= 0)
+}
+
+test "a struct literal" {
+    missing("lit_struct_missing", "    let p = Point \{ x: 1.0 }", "Point", "y", "Float", true)
+    unknown("lit_struct_unknown", "    let p = Point \{ x: 1.0, y: 2.0, zzz: 3.0 }", "Point", "x (given), y (given)")
+    dup("lit_struct_dup", "    let p = Point \{ x: 1.0, y: 2.0, y: 3.0 }", "y")
+}
+
+test "a generic struct literal" {
+    missing("lit_generic_missing", "    let b = Box \{ v: 1 }", "Box", "tag", "Int", true)
+    unknown("lit_generic_unknown", "    let b = Box \{ v: 1, tag: 2, zzz: 3 }", "Box", "v (given), tag (given)")
+    dup("lit_generic_dup", "    let b = Box \{ v: 1, v: 2, tag: 3 }", "v")
+}
+
+test "a qualified variant brace literal" {
+    missing("lit_qual_missing", "    let f = Figure.Rect \{ width: 1.0 }", "Figure.Rect", "height", "Float", false)
+    unknown("lit_qual_unknown", "    let f = Figure.Rect \{ width: 1.0, height: 2.0, zzz: 3.0 }", "Figure.Rect", "width (given), height (given)")
+    dup("lit_qual_dup", "    let f = Figure.Rect \{ width: 1.0, width: 2.0, height: 3.0 }", "width")
+}
+
+test "a bare variant brace literal under an expected type" {
+    missing("lit_hint_missing", "    let f: Figure = Rect \{ width: 1.0 }", "Figure.Rect", "height", "Float", false)
+    unknown("lit_hint_unknown", "    let f: Figure = Rect \{ width: 1.0, height: 2.0, zzz: 3.0 }", "Figure.Rect", "width (given), height (given)")
+    dup("lit_hint_dup", "    let f: Figure = Rect \{ width: 1.0, height: 2.0, height: 3.0 }", "height")
+}
+
+test "a bare variant brace literal named by a program-unique variant" {
+    missing("lit_global_missing", "    let f = Rect \{ height: 1.0 }", "Figure.Rect", "width", "Float", false)
+    unknown("lit_global_unknown", "    let f = Rect \{ width: 1.0, height: 2.0, zzz: 3.0 }", "Figure.Rect", "width (given), height (given)")
+    dup("lit_global_dup", "    let f = Rect \{ width: 1.0, width: 2.0, height: 3.0 }", "width")
+}
+
+test "a generic variant brace literal" {
+    missing("lit_gvar_missing", "    let t = Tree.Leaf \{ value: 1 }", "Tree.Leaf", "depth", "Int", false)
+    unknown("lit_gvar_unknown", "    let t = Tree.Leaf \{ value: 1, depth: 0, zzz: 2 }", "Tree.Leaf", "value (given), depth (given)")
+    dup("lit_gvar_dup", "    let t = Tree.Leaf \{ value: 1, value: 2, depth: 0 }", "value")
+}
+
+test "a labelled qualified variant paren payload" {
+    missing_payload("lit_qparen_missing", "    let f = Figure.Circle(radius: 1.0)", "Figure.Circle", "tag", "Int")
+    unknown("lit_qparen_unknown", "    let f = Figure.Circle(radius: 1.0, tag: 2, zzz: 3)", "Figure.Circle", "radius (given), tag (given)")
+    dup("lit_qparen_dup", "    let f = Figure.Circle(radius: 1.0, tag: 2, tag: 3)", "tag")
+}
+
+test "a labelled bare variant paren payload" {
+    missing_payload("lit_bparen_missing", "    let f = Circle(tag: 1)", "Figure.Circle", "radius", "Float")
+    unknown("lit_bparen_unknown", "    let f = Circle(radius: 1.0, tag: 2, zzz: 3)", "Figure.Circle", "radius (given), tag (given)")
+    dup("lit_bparen_dup", "    let f = Circle(radius: 1.0, radius: 2.0, tag: 3)", "radius")
+}
+
+test "a struct literal through an alias checks the target's fields" {
+    let program = probe("lit_alias_well_formed", with_body("    let s = Spot \{ x: 1.0, y: 2.0 }"))
+    assert(program >= 0)
+    missing("lit_alias_missing", "    let s = Spot \{ x: 1.0 }", "Point", "y", "Float", true)
+}
+
+test "a variant that names only some fields is refused where it is declared, not where it is used" {
+    let src = #"type Mixed {
+    Both(Int, b: Int)
+}
+
+fn main() {
+    let m = Mixed.Both(b: 1)
+}
+"#
+    let program = probe_but("lit_mixed_decl", src, "MixedVariantFields")
+    assert(program >= 0)
+    let mut got: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { got.push("{d.name}: {d.message} | {d.help}") }
+    }
+    assert_eq_str("lit_mixed_decl", got.join("\n"), "MixedVariantFields: variant `Both` declares both named and unnamed fields | name every field or none")
+}
+
+test "a label on a variant with unnamed fields names no field" {
+    only("lit_plain_label", "    let m = Unnamed.Plain(zzz: 1)", "NoSuchField", "`Unnamed.Plain` has no field `zzz`", "`Unnamed.Plain` has no named fields")
+}
+
+test "a field with a default may be left out, and copy-update never misses a field" {
+    let program = probe("lit_default_and_spread", with_body(#"    let a = Account { user_name: "n", ab: 1, ac: 2 }
+    let p = Point { x: 1.0, y: 2.0 }
+    let q = Point { ..p }
+    io.println("{a.balance} {q.x}")"#))
+    assert(program >= 0)
+}
+
+test "the nearest-name rule ignores case and underscores" {
+    only("lit_near_case", "    let p = Point \{ X: 1.0, y: 2.0 }", "NoSuchField", "`Point` has no field `X`", "did you mean `x`?\nor add the field to `Point`")
+    only("lit_near_underscore", #"    let a = Account { username: "n", ab: 1, ac: 2 }"#, "NoSuchField", "`Account` has no field `username`", "did you mean `user_name`?\nor add the field to `Account`")
+}
+
+test "the nearest-name rule names no candidate on a tie or past the threshold" {
+    only("lit_near_tie", "    let p = Pair \{ ad: 1 }", "NoSuchField", "`Pair` has no field `ad`", "`Pair` declares: ab, ac\nor add the field to `Pair`")
+    only("lit_near_far", "    let p = Pair \{ abcdef: 1 }", "NoSuchField", "`Pair` has no field `abcdef`", "`Pair` declares: ab, ac\nor add the field to `Pair`")
+}
+
+test "a suggestion takes the place of the MissingField it would clear" {
+    only("lit_near_converges", #"    let a = Account { user_name: "n", ab: 1, acc: 2 }"#, "NoSuchField", "`Account` has no field `acc`", "did you mean `ac`?\nor add the field to `Account`")
+}
+
+// Whether a bare name names a type is one fact with one owner. Typecheck already decides it
+// for every static call it types, over the compiler's own type names and the program's
+// declarations together, and codegen has to read that decision rather than rebuild a
+// smaller one: a qualifier only half of the readers know is a type is lowered as a value,
+// and a type name is not a value.
+
+fn type_names_src() -> Str {
+    #"type Parsed { n: Int }
+
+type Shape {
+    Circle(Int)
+    Empty
+}
+
+fn helper(n: Int) -> Int { n }
+
+fn main() {
+    let p = Parsed { n: 1 }
+    let s = Shape.Empty
+    let _keep = helper(p.n)
+    let _also = s
+}
+"#
+}
+
+fn expect(name: Str, want: Bool) ! IO.Print {
+    let got = tc_names_a_type(name)
+    if got != want { io.println("FAIL: tc_names_a_type('{name}') answered {got}, want {want}") }
+    assert(got == want)
+}
+
+test "a builtin scalar name is a type" {
+    let _p = probe("names_a_type_builtin", type_names_src())
+    expect("Char", true)
+    expect("Int", true)
+    expect("Str", true)
+    expect("I8", true)
+}
+
+test "a builtin container or carrier name is a type" {
+    let _p = probe("names_a_type_container", type_names_src())
+    expect("Bytes", true)
+    expect("StringBuilder", true)
+    expect("Map", true)
+    expect("Result", true)
+}
+
+test "a declared struct and a declared enum are types" {
+    let _p = probe("names_a_type_declared", type_names_src())
+    expect("Parsed", true)
+    expect("Shape", true)
+}
+
+test "a function, a binding, a variant and an unknown word are not types" {
+    let _p = probe("names_a_type_not", type_names_src())
+    expect("helper", false)
+    expect("p", false)
+    expect("Empty", false)
+    expect("io", false)
+    expect("Nothing", false)
+}
+
+// `let ((x, y), label) = ...` is an irrefutable pattern a `let` accepts (§3.5 lists
+// "Nested irrefutable: let ((x, y), label)" among the patterns a binding may use), but
+// name resolution only walked the top row of the pattern. A leaf inside a nested
+// sub-pattern was never defined, so every read of it reported UndefinedVariable and the
+// program could not be written at all. The type-inference pass had the same flat shape:
+// it decomposed the top row into per-leaf types and left anything nested untyped.
+//
+// These rows read the leaf through two independent answers: the probe is clean, which is
+// name resolution's answer, and the leaf's own pattern node carries a type, which is
+// inference's. A fix to one pass alone leaves the other row red.
+
+// The IdentPattern leaf a destructuring `let` binds. Every probe below picks leaf names
+// nothing in the stdlib graph spells, so the first hit is the probe's own line.
+fn leaf_pattern_of(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.IdentPattern && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no pattern leaf '{name}'")
+    assert(false)
+    -1
+}
+
+fn assert_leaf_type(name: Str, want: Str) ! IO.Print {
+    let leaf = leaf_pattern_of(name)
+    let tid = tc_lookup_node_tid(leaf)
+    if tid < 0 { io.println("FAIL: leaf '{name}' (node {leaf}) carries no type") }
+    assert(tid >= 0)
+    assert_eq_str("leaf '{name}'", tc_type_str(tc_resolve(tid)), want)
+}
+
+fn src_flat() -> Str {
+    #"fn flat() -> (Int, Str) {
+    (3, "p")
+}
+
+fn main() {
+    let (flat_n, flat_label) = flat()
+    let _keep = flat_n + flat_label.len()
+}
+"#
+}
+
+fn src_nested() -> Str {
+    #"fn labeled() -> ((Int, Int), Str) {
+    ((3, 4), "p")
+}
+
+fn main() {
+    let ((tup_x, tup_y), tup_label) = labeled()
+    let _keep = tup_x + tup_y + tup_label.len()
+}
+"#
+}
+
+fn src_deep() -> Str {
+    #"fn deep() -> ((Int, (Int, Str)), Int) {
+    ((1, (2, "q")), 3)
+}
+
+fn main() {
+    let ((deep_a, (deep_b, deep_c)), deep_d) = deep()
+    let _keep = deep_a + deep_b + deep_c.len() + deep_d
+}
+"#
+}
+
+fn src_nested_mut() -> Str {
+    #"fn labeled() -> ((Int, Int), Str) {
+    ((3, 4), "p")
+}
+
+fn main() {
+    let ((mut mut_x, mut mut_y), mut mut_label) = labeled()
+    mut_x = 9
+    let _keep = mut_x + mut_y + mut_label.len()
+}
+"#
+}
+
+fn src_nested_wildcard() -> Str {
+    #"fn labeled() -> ((Int, Int), Str) {
+    ((3, 4), "p")
+}
+
+fn main() {
+    let ((wild_x, _), wild_label) = labeled()
+    let _keep = wild_x + wild_label.len()
+}
+"#
+}
+
+test "a flat destructuring let binds and types its leaves" {
+    let _p = probe("nested_tuple_let_flat", src_flat())
+    assert_leaf_type("flat_n", "Int")
+    assert_leaf_type("flat_label", "Str")
+}
+
+test "a nested tuple let binds and types the leaves of the inner pattern" {
+    let _p = probe("nested_tuple_let_nested", src_nested())
+    assert_leaf_type("tup_x", "Int")
+    assert_leaf_type("tup_y", "Int")
+    assert_leaf_type("tup_label", "Str")
+}
+
+test "a leaf two levels deep is bound and carries its own element type" {
+    let _p = probe("nested_tuple_let_deep", src_deep())
+    assert_leaf_type("deep_a", "Int")
+    assert_leaf_type("deep_b", "Int")
+    assert_leaf_type("deep_c", "Str")
+    assert_leaf_type("deep_d", "Int")
+}
+
+test "mut on a destructuring let reaches a leaf inside a nested pattern" {
+    let _p = probe("nested_tuple_let_mut", src_nested_mut())
+    assert_leaf_type("mut_x", "Int")
+    assert_leaf_type("mut_y", "Int")
+}
+
+test "a wildcard beside a named leaf in a nested pattern binds only the named one" {
+    let _p = probe("nested_tuple_let_wildcard", src_nested_wildcard())
+    assert_leaf_type("wild_x", "Int")
+    assert_leaf_type("wild_label", "Str")
+}
+
+fn src_refutable_leaf() -> Str {
+    #"fn pair() -> (Int, Option[Int]) {
+    (1, Some(2))
+}
+
+fn main() {
+    let (ref_a, Some(ref_x)) = pair()
+    let _keep = ref_a + ref_x
+}
+"#
+}
+
+// A refutable sub-pattern is outside what a `let` accepts, and no pass refuses it yet.
+// Until one does, the two walks have to agree on which names exist: a walk that binds the
+// payload leaf without the walk beside it typing that leaf ends inference with a bound,
+// typeless binder, which is an internal error where an undefined name is a diagnostic the
+// author can act on.
+test "a refutable leaf in a let reports an undefined name and not an internal error" {
+    let _p = probe_but("nested_tuple_let_refutable", src_refutable_leaf(), "UndefinedVariable")
+    if ice_count() != 0 { io.println("FAIL: refutable leaf raised {ice_count()} internal errors") }
+    assert(ice_count() == 0)
+}
+
+// A statement-position namespace-intrinsic call answers a type like any other call: the
+// prelude registers net.write and net.close under one signature table, and the arm that
+// resolves a namespace call reads a return type off that table regardless of what the
+// call's result is used for. This pins that both calls carry a concrete Void tid after
+// typecheck, so a future regression in either the table or the resolving arm shows here
+// first rather than as a codegen-side internal error with no type on the node.
+
+fn qualified_call(qualifier: Str, member: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == member {
+            let obj = node_obj(i)
+            if obj != -1 && node_kind(obj) == NodeKind.Ident && node_name(obj) == qualifier {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn src_net_write() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    net.write(a, "hello")
+}
+"#
+}
+
+test "a statement-position net.write call node carries a concrete Void tid" {
+    with handler Diag {} {
+        run_mono(probe("tc_net_write_stamp", src_net_write()))
+        let call = qualified_call("net", "write")
+        if call < 0 {
+            io.println("FAIL: no net.write call node found")
+            assert(false)
+        }
+        let tid = tc_lookup_node_tid(call)
+        if tc_tid_is_concrete(tid) == 0 {
+            io.println("FAIL: net.write call node has no concrete tid")
+            assert(false)
+        }
+        assert_eq(type_kind(tid), TyKind.Void)
+    }
+}
+
+fn src_net_close() -> Str {
+    #"fn main() {
+    let a = net.connect("localhost", 8080)
+    net.close(a)
+}
+"#
+}
+
+test "a statement-position net.close call node carries a concrete Void tid" {
+    with handler Diag {} {
+        run_mono(probe("tc_net_close_stamp", src_net_close()))
+        let call = qualified_call("net", "close")
+        if call < 0 {
+            io.println("FAIL: no net.close call node found")
+            assert(false)
+        }
+        let tid = tc_lookup_node_tid(call)
+        if tc_tid_is_concrete(tid) == 0 {
+            io.println("FAIL: net.close call node has no concrete tid")
+            assert(false)
+        }
+        assert_eq(type_kind(tid), TyKind.Void)
+    }
+}
+
+// A one-sided carrier constructor names one slot and says nothing about the other. `Ok(v)`
+// says what the Ok side holds; the Err side is named by whatever the expression is expected to
+// be -- the declared return, the annotation, the field, the element position.
+//
+// Minting a fresh metavariable for that slot instead is not merely imprecise. Inference re-runs
+// on the same node and overwrites its stamp each time, so a metavariable minted AFTER the
+// declared type was pinned replaces a solved stamp with an unsolved one, and codegen then asks
+// layout to spell an unbound metavariable.
+//
+// The claim is that at every position that names the other slot, the constructor is stamped
+// with that type and no unsolved slot survives in it.
+
+fn src_carriers() -> Str {
+    #"type Holder {
+    slot: Option[Int]
+}
+
+fn tail_nested() -> Result[Result[Str, Int], Str] {
+    Ok(Ok("hello"))
+}
+
+fn returned_nested() -> Result[Result[Str, Int], Str] {
+    return Ok(Ok("hello"))
+}
+
+fn annotated_let() -> Int {
+    let r: Result[Str, Int] = Ok("hi")
+    0
+}
+
+fn tuple_elem() -> (Result[Str, Int], Int) {
+    (Ok("hi"), 1)
+}
+
+fn field_none() -> Holder {
+    Holder { slot: None }
+}
+
+fn generic_wrap[T](v: T) -> Option[Result[T, Str]] {
+    Some(Ok(v))
+}
+
+fn back_pinned() -> Int {
+    let mut x = Ok(3)
+    x = Err("boom")
+    match x { Ok(v) => v Err(e) => e.len() }
+}
+"#
+}
+
+
+fn carrier_name_of(node: Int) -> Str {
+    let k = node_kind(node)
+    if k == NodeKind.Ident && node_name(node) == "None" { return "None" }
+    if k != NodeKind.Call { return "" }
+    let kids = node_value_child_ids(node)
+    if kids.len() == 0 { return "" }
+    let callee = kids.get(0).unwrap()
+    if node_kind(callee) != NodeKind.Ident { return "" }
+    let n = node_name(callee)
+    if n == "Ok" || n == "Err" || n == "Some" { return n }
+    ""
+}
+
+// Every carrier constructor under `node`, spelled by the type the memo answers for it, in the
+// order a value-position descent reaches them.
+fn carriers_in(node: Int) -> Str {
+    if node == -1 { return "" }
+    let mut out = ""
+    let name = carrier_name_of(node)
+    if name != "" {
+        let tid = tc_lookup_node_tid(node)
+        out = "{name}={if tid < 0 { "-" } else { tc_type_str(tc_resolve(tid)) }}"
+    }
+    let kids = node_value_child_ids(node)
+    let mut i = 0
+    while i < kids.len() {
+        let sub = carriers_in(kids.get(i).unwrap())
+        if sub != "" {
+            out = if out == "" { sub } else { out.concat(" ").concat(sub) }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn assert_carriers(fn_name: Str, want: Str) ! IO.Print {
+    assert_eq_str("carriers in {fn_name}", carriers_in(probe_fn(fn_name)), want)
+}
+
+test "an implicit tail and an explicit return name the same other slot" {
+    let _p = probe("carrier_slot_tail", src_carriers())
+    assert_carriers("tail_nested", "Ok=Result[Result[Str, Int], Str] Ok=Result[Str, Int]")
+    assert_carriers("returned_nested", "Ok=Result[Result[Str, Int], Str] Ok=Result[Str, Int]")
+}
+
+test "an annotation, a tuple element and a struct field each name the other slot" {
+    let _p = probe("carrier_slot_positions", src_carriers())
+    assert_carriers("annotated_let", "Ok=Result[Str, Int]")
+    assert_carriers("tuple_elem", "Ok=Result[Str, Int]")
+    assert_carriers("field_none", "None=Option[Int]")
+}
+
+// The other half of the rule. An expectation that still carries an unsolved slot of its own
+// names nothing, so the constructor must keep minting there: `let mut x = Ok(3)` leaves the err
+// slot open on purpose and `x = Err("boom")` is what closes it. Were the Err side to read its
+// ok slot back out of x, the two sides would already agree, nothing would drive the binding,
+// and the slot would reach the end of the pass unsolved and be reported as uninferable.
+test "an expectation that is not itself solved leaves the slot open for a later use" {
+    let _p = probe("carrier_slot_open", src_carriers())
+    assert_carriers("back_pinned", "Ok=Result[Int, Str] Err=Result[Int, Str]")
+}
+
+test "a type parameter is as good a slot filler as a concrete type" {
+    let _p = probe("carrier_slot_generic", src_carriers())
+    assert_carriers("generic_wrap", "Some=Option[Result[T, Str]] Ok=Result[T, Str]")
+}
+
+// The qualified carrier spellings `Option.Some(x)`, `Option.None`, `Result.Ok(x)` and
+// `Result.Err(e)` are typed by the one path the bare spellings take (sections/03_types.md
+// §3.4), so a wrong payload draws the same TypeError, and the first repair E0519 names for
+// an unhinted bare `None` beside a user enum that declares `None` compiles.
+
+fn message_of(name: Str) -> Str {
+    let mut msg = ""
+    for d in diag_entries {
+        if d.name == name { msg = d.message }
+    }
+    msg
+}
+
+// Every error message type checking records for one source.
+fn error_messages(stem: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" { out.push("{d.name}: {d.message}") }
+        }
+        out
+    }
+}
+
+fn one_error(label: Str, errs: List[Str]) -> Str ! IO.Print {
+    if errs.len() != 1 { io.println("FAIL: {label}: {errs.len()} errors: {errs.join(" | ")}") }
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+fn option_payload_src(ctor: Str) -> Str {
+    "fn main() \{\n    let e: Option[Int] = {ctor}(\"x\")\n    let _ = e\n}\n"
+}
+
+fn result_payload_src(ctor: Str) -> Str {
+    "fn main() \{\n    let r: Result[Int, Str] = {ctor}(1)\n    let _ = r\n}\n"
+}
+
+test "a wrong payload on Option.Some is the TypeError the bare Some gives" {
+    let bare = one_error("bare", error_messages("qcc_bare_some", option_payload_src("Some")))
+    let qualified = one_error("qualified", error_messages("qcc_qual_some", option_payload_src("Option.Some")))
+    assert_eq_str("bare", bare, "TypeError: variable `e`: declared type Option[Int] but got Option[Str]")
+    assert_eq_str("qualified", qualified, bare)
+}
+
+test "a wrong payload on Result.Err is the TypeError the bare Err gives" {
+    let bare = one_error("bare", error_messages("qcc_bare_err", result_payload_src("Err")))
+    let qualified = one_error("qualified", error_messages("qcc_qual_err", result_payload_src("Result.Err")))
+    assert_eq_str("qualified", qualified, bare)
+}
+
+// The qualified carrier constructions in the probe, each with the carrier kind its
+// qualifier names. Returns how many there are and fails a row for each one typecheck did
+// not type at that carrier.
+fn check_qualified_carriers_typed() -> Int ! IO.Print {
+    let mut seen = 0
+    let mut i = 0
+    while i < node_count() {
+        let k = node_kind(i)
+        let variant = if k == NodeKind.MethodCall { node_method(i) } else if k == NodeKind.FieldAccess { node_name(i) } else { "" }
+        let obj = if variant != "" { node_obj(i) } else { -1 }
+        if obj >= 0 && node_kind(obj) == NodeKind.Ident {
+            let want = match node_name(obj) {
+                "Option" => TyKind.Option
+                "Result" => TyKind.Result
+                _ => TyKind.Unknown
+            }
+            if want != TyKind.Unknown {
+                seen = seen + 1
+                let t = tc_lookup_node_tid(i)
+                if t < 0 || tc_tid_kind(t) != want { io.println("FAIL: {node_name(obj)}.{variant} at node {i} typed {t}") }
+                assert(t >= 0)
+                assert(tc_tid_kind(t) == want)
+            }
+        }
+        i = i + 1
+    }
+    seen
+}
+
+test "qualified carriers type in every position" {
+    let src = #"fn take(o: Option[Int]) -> Int { o ?? 0 }
+fn tail(n: Int) -> Result[Int, Str] {
+    if n > 0 { return Result.Ok(n) }
+    Result.Err("neg")
+}
+fn main() {
+    let a: Option[Int] = Option.Some(1)
+    let b = Option.Some("s")
+    let c: Option[Int] = Option.None
+    let d = take(Option.None)
+    let nn: Option[Option[Int]] = None
+    let e: Option[Int] = nn ?? Option.Some(2)
+    let f = fn(k: Int) -> Option[Int] { Option.Some(k) }
+    let _ = a
+    let _ = b
+    let _ = c
+    let _ = d
+    let _ = e
+    let _ = f
+    let _ = tail(1)
+}
+"#
+    assert(probe("qcc_positions", src) >= 0)
+    assert_eq(check_qualified_carriers_typed(), 8)
+}
+
+fn namesake_none() -> Str {
+    "type Mode \{ None, Fast }\nfn take(o: Option[Int]) -> Int \{ o ?? 0 }\n"
+}
+
+test "an unhinted bare None beside a user None is E0519 naming Option.None first" {
+    let src = namesake_none().concat("fn main() \{\n    let m = None\n    let _ = take(m)\n}\n")
+    assert(probe_but("qcc_e0519", src, "AmbiguousConstruction") >= 0)
+    assert_eq_str("message", message_of("AmbiguousConstruction"), "`None` is a variant of both Option and Mode; qualify as Option.None or Mode.None")
+}
+
+test "the first repair E0519 names compiles" {
+    let src = namesake_none().concat("fn main() \{\n    let m = Option.None\n    let _ = take(m)\n}\n")
+    assert(probe("qcc_e0519_option_repair", src) >= 0)
+    assert_eq(check_qualified_carriers_typed(), 1)
+}
+
+test "the second repair E0519 names compiles" {
+    let src = namesake_none().concat("fn main() \{\n    let m = Mode.None\n    let _ = m\n}\n")
+    assert(probe("qcc_e0519_mode_repair", src) >= 0)
+}
+
+// `skip(reason: Str) -> Never` (sections/02_syntax.md, Skipping Tests): the call unwinds to the
+// test runner, so it fits a match arm, a `??` default and a fn tail of any type, in its bare
+// form and as `testing.skip`.
+
+fn arm_src() -> Str {
+    #"import std.testing.{skip}
+
+test "t" {
+    let n = 2
+    let y: Int = match n {
+        1 => 5
+        _ => skip("r")
+    }
+    assert_eq(y, 5)
+}
+"#
+}
+
+fn qualified_arm_src() -> Str {
+    #"import std.testing
+
+test "t" {
+    let n = 2
+    let y = match n {
+        1 => 5
+        _ => testing.skip("r")
+    }
+    assert_eq(y, 5)
+}
+"#
+}
+
+fn default_src() -> Str {
+    #"import std.testing.{skip}
+
+test "t" {
+    let o: Option[Str] = None
+    let s: Str = o ?? skip("no value")
+    assert_eq(s, "x")
+}
+"#
+}
+
+test "a bare skip fits an Int match arm" {
+    assert(probe("skip_never_arm", arm_src()) >= 0)
+}
+
+test "a qualified skip fits a match arm and the arm keeps the other type" {
+    assert(probe("skip_never_qual_arm", qualified_arm_src()) >= 0)
+}
+
+test "a skip fits a ?? default" {
+    assert(probe("skip_never_default", default_src()) >= 0)
+}
+
+// `T.method(args).unwrap()` reads the carrier the static call returns. Codegen lowers the
+// receiver from the same memo it reads every other expression from, so the static-call
+// node must carry the concrete Result tid, whichever spelling reaches it: a builtin
+// static, a user impl static, a trait static through the type, `Type.try_from`, or the
+// qualified escape hatch `Trait.method(receiver)`.
+
+fn unwrap_receiver_src() -> Str {
+    #"type Parsed { n: Int }
+
+fn Parsed_parse(s: Str) -> Result[Parsed, Str] { Ok(Parsed { n: s.len() }) }
+
+trait Build {
+    fn build(n: Int) -> Result[Self, Str]
+}
+
+impl Build for Parsed {
+    fn build(n: Int) -> Result[Parsed, Str] { Ok(Parsed { n: n }) }
+}
+
+trait Conv {
+    fn conv(self) -> Result[Int, Str]
+}
+
+impl Conv for Parsed {
+    fn conv(self) -> Result[Int, Str] { Ok(self.n) }
+}
+
+fn main() {
+    let builtin = Char.from_code_point(65).unwrap()
+    let try_from = Char.try_from(66).unwrap()
+    let assoc_fn = Parsed.parse("ab").unwrap()
+    let trait_static = Parsed.build(3).unwrap()
+    let p = Parsed { n: 4 }
+    let escape = Conv.conv(p).unwrap()
+    io.println("{builtin}{try_from}{assoc_fn.n}{trait_static.n}{escape}")
+}
+"#
+}
+
+fn receiver_of_unwrap(name: Str) -> Int ! IO.Print {
+    let call = rhs_of(name)
+    assert(node_kind(call) == NodeKind.MethodCall)
+    assert_eq_str("{name}: outer call", node_method(call), "unwrap")
+    node_obj(call)
+}
+
+fn assert_receiver_stamped(name: Str, want: Str) ! IO.Print {
+    let recv = receiver_of_unwrap(name)
+    let tid = tc_lookup_node_tid(recv)
+    if tid < 0 { io.println("FAIL: {name}: receiver node {recv} has no recorded type") }
+    assert(tid >= 0)
+    assert_eq_str("{name}: receiver type", tc_type_str(tc_resolve(tid)), want)
+}
+
+test "a builtin static call under unwrap carries its Result" {
+    let _p = probe("static_recv_builtin", unwrap_receiver_src())
+    assert_receiver_stamped("builtin", "Result[Char, ConversionError]")
+}
+
+test "Type.try_from under unwrap carries its Result" {
+    let _p = probe("static_recv_try_from", unwrap_receiver_src())
+    assert_receiver_stamped("try_from", "Result[Char, ConversionError]")
+}
+
+test "a user associated-function call under unwrap carries its Result" {
+    let _p = probe("static_recv_impl", unwrap_receiver_src())
+    assert_receiver_stamped("assoc_fn", "Result[Parsed, Str]")
+}
+
+test "a trait static call through the type under unwrap carries its Result" {
+    let _p = probe("static_recv_trait", unwrap_receiver_src())
+    assert_receiver_stamped("trait_static", "Result[Parsed, Str]")
+}
+
+test "the qualified Trait.method(receiver) call under unwrap carries its Result" {
+    let _p = probe("static_recv_escape", unwrap_receiver_src())
+    assert_receiver_stamped("escape", "Result[Int, Str]")
+}
+
+// `Type.method(args)` reaching a trait impl's static method produces the type the impl is
+// written for. The impl declares `-> Self`, and inside the impl `Self` is that type
+// (sections/03_types.md, "The `Self` Type"), so the call's recorded type is the type name,
+// never the `Self` typevar. A typevar here reaches codegen with no C spelling.
+
+fn trait_impl_static_src() -> Str {
+    #"trait Spawn { fn make(n: Int) -> Self }
+type Gadget { v: Int }
+impl Spawn for Gadget {
+    fn make(a: Int) -> Self { Gadget { v: a } }
+}
+trait Pair { fn twin(n: Int) -> Result[Self, Str] }
+impl Pair for Gadget {
+    fn twin(b: Int) -> Result[Self, Str] { Ok(Gadget { v: b }) }
+}
+fn main() {
+    let g = Gadget.make(5)
+    let t = Gadget.twin(6)
+    let _keep = g.v
+    assert(t.is_ok())
+}
+"#
+}
+
+fn type_of_rhs(name: Str) -> Str ! IO.Print {
+    let tid = tc_lookup_node_tid(rhs_of(name))
+    if tid < 0 { io.println("FAIL: {name}: call node has no recorded type") }
+    assert(tid >= 0)
+    tc_type_str(tc_resolve(tid))
+}
+
+test "a trait static call through the type is typed as the type, not Self" {
+    let _p = probe("typecheck_static_self", trait_impl_static_src())
+    assert_eq_str("Gadget.make(5)", type_of_rhs("g"), "Gadget")
+}
+
+test "a trait static call returning a carrier over Self is typed over the type" {
+    let _p = probe("typecheck_static_self_carrier", trait_impl_static_src())
+    assert_eq_str("Gadget.twin(6)", type_of_rhs("t"), "Result[Gadget, Str]")
+}
+
+// A string literal at a Template[C] parameter is coerced to a template, and codegen reads
+// that from the literal's own stamp. So the coerced literal must carry the parameter's
+// Template tid, a plain interpolation must stay Str, and no later stamp may undo either.
+
+fn src_template_args() -> Str {
+    #"type Q {}
+
+pub effect Rd {
+    effect Read {
+        fn read(t: Template[Q]) -> Int
+    }
+}
+
+fn takes(t: Template[Q]) -> Int {
+    t.count()
+}
+
+fn main() {
+    let a = 1
+    let plain = "a={a}"
+    let by_fn = takes("a={a}")
+    let no_holes = takes("none")
+    with handler Rd {
+        fn read(op_t: Template[Q]) -> Int {
+            op_t.count()
+        }
+    } {
+        let by_op = rd.read("a={a}")
+        io.println("{plain}{by_fn}{no_holes}{by_op}")
+    }
+}
+"#
+}
+
+fn stamp_str(label: Str, node: Int) -> Str ! IO.Print {
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 { io.println("FAIL: {label} (node {node}) has no recorded type") }
+    assert(tid >= 0)
+    tc_type_str(tc_resolve(tid))
+}
+
+fn first_arg(name: Str) -> Int ! IO.Print {
+    sublist_get(node_args(rhs_of(name)), 0)
+}
+
+test "a literal passed to a Template param carries the param's Template tid" {
+    let _p = probe("template_literal_arg_tid", src_template_args())
+    assert_eq_str("fn argument", stamp_str("by_fn arg", first_arg("by_fn")), "Template[Q]")
+    assert_eq_str("literal with no holes", stamp_str("no_holes arg", first_arg("no_holes")), "Template[Q]")
+}
+
+test "a literal passed to an effect operation's Template param carries the same tid" {
+    let _p = probe("template_literal_op_tid", src_template_args())
+    assert_eq_str("operation argument", stamp_str("by_op arg", first_arg("by_op")), "Template[Q]")
+}
+
+test "an interpolation that no Template param takes stays Str" {
+    let _p = probe("template_literal_plain_tid", src_template_args())
+    assert_eq_str("plain interpolation", stamp_str("plain", rhs_of("plain")), "Str")
+}
+
+// The spec calls `()` an ordinary type: section 3 says a block whose tail type is `()`
+// satisfies `-> ()`, and that the success payload of a fallible operation returning
+// nothing is written `Result[(), E]`. The parser read `(` in type position as the start
+// of a tuple and then demanded an element, so neither spelling could be written at all.
+//
+// `()` and the omitted return type name the same type, so these rows compare the tid
+// `()` resolves to against the one the other spellings already produce, rather than
+// against a string alone.
+
+fn unit_return_src() -> Str {
+    #"fn explicit() -> () { }
+fn omitted() { }
+fn main() {
+    let a = explicit()
+    let b = omitted()
+}
+"#
+}
+
+fn unit_carrier_src() -> Str {
+    #"fn step() -> Result[(), Str] {
+    Ok(())
+}
+fn main() {
+    let r = step()
+}
+"#
+}
+
+fn tid_of_let(label: Str, name: Str) -> Int ! IO.Print {
+    let tid = tc_lookup_node_tid(rhs_of(name))
+    if tid < 0 { io.println("FAIL: {label} has no recorded type") }
+    assert(tid >= 0)
+    tid
+}
+
+test "a function may write its unit return type as ()" {
+    let _p = probe("unit_return", unit_return_src())
+    let explicit = tid_of_let("explicit()", "a")
+    assert_eq_str("explicit()", tc_type_str(tc_resolve(explicit)), "()")
+}
+
+test "the explicit unit return type is the type an omitted one already names" {
+    let _p = probe("unit_return_same", unit_return_src())
+    let explicit = tid_of_let("explicit()", "a")
+    let omitted = tid_of_let("omitted()", "b")
+    assert_eq(tc_resolve(explicit), tc_resolve(omitted))
+}
+
+test "the unit type is writable as a generic argument" {
+    let _p = probe("unit_carrier", unit_carrier_src())
+    let carrier = tid_of_let("step()", "r")
+    assert_eq_str("step()", tc_type_str(tc_resolve(carrier)), "Result[(), Str]")
+}
+
+// A module-scope `let`, `let mut`, `const` or `fn` must not take the name of a variant of an
+// enum in the same package or of a prelude enum (sections/02_syntax.md §2.12.1): that pair is
+// DuplicateModuleBinding (E1016), one diagnostic per value declaration, on the value. A local
+// with a variant's name is legal and comes first at a bare use (sections/03_types.md §3.4
+// "Values come first"), in a call as in a read.
+
+fn e1016_entries() -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.code == "E1016" { out.push(d) }
+    }
+    out
+}
+
+fn only_e1016() -> DiagEntry {
+    let es = e1016_entries()
+    assert_eq(es.len(), 1)
+    es.get(0).unwrap()
+}
+
+fn has_note(d: DiagEntry, prefix: Str) -> Bool {
+    for n in d.notes {
+        if n.starts_with(prefix) { return true }
+    }
+    false
+}
+
+test "a fn named like a variant of the same module is E1016 on the fn" {
+    let src = #"type Color { Red, Green }
+
+fn Red() -> Int { 7 }
+
+fn main() {
+    let x = Red()
+    let _ = x
+}
+"#
+    assert(probe_but("vnv_fn_call", src, "DuplicateModuleBinding") >= 0)
+    let d = only_e1016()
+    assert_eq_str("message", d.message, "`Red` collides with variant `Color.Red` (module `main`)")
+    assert_eq_str("help", d.help, "rename the value; a bare `Red` in this package must have one meaning")
+    assert_eq(d.line, 3)
+    assert(has_note(d, "variant `Color.Red` is declared at "))
+}
+
+test "a fn named like a variant and read as a value is one E1016, nothing else" {
+    let src = #"type Color { Red, Green }
+
+fn Red() -> Int { 7 }
+
+fn main() {
+    let c = Red
+    let _ = c
+}
+"#
+    assert(probe_but("vnv_fn_value", src, "DuplicateModuleBinding") >= 0)
+    let d = only_e1016()
+    assert_eq_str("message", d.message, "`Red` collides with variant `Color.Red` (module `main`)")
+}
+
+test "a module let and a const named like a variant are each E1016" {
+    let src = #"type Shade { Dark, Light }
+
+let Dark = 1
+const Light = 2
+
+fn main() {
+    let _ = Dark + Light
+}
+"#
+    assert(probe_but("vnv_let_const", src, "DuplicateModuleBinding") >= 0)
+    let es = e1016_entries()
+    assert_eq(es.len(), 2)
+    assert_eq_str("let", es.get(0).unwrap().message, "`Dark` collides with variant `Shade.Dark` (module `main`)")
+    assert_eq_str("const", es.get(1).unwrap().message, "`Light` collides with variant `Shade.Light` (module `main`)")
+}
+
+test "a value named like a prelude variant is E1016 that names the prelude type" {
+    let src = #"let Ok = 5
+
+fn main() {
+    let _ = Ok
+}
+"#
+    assert(probe_but("vnv_prelude_ok", src, "DuplicateModuleBinding") >= 0)
+    let d = only_e1016()
+    assert_eq_str("message", d.message, "`Ok` collides with variant `Result.Ok` (prelude)")
+    assert_eq_str("help", d.help, "rename the value")
+    assert(has_note(d, "`Ok` is a variant of the prelude type `Result`"))
+    assert(has_note(d, "the variants of a prelude enum count as declared in every module"))
+}
+
+test "a fn named like a prelude Option variant is E1016" {
+    let src = #"fn Some(n: Int) -> Int { n }
+
+fn main() {
+    let _ = Some(1)
+}
+"#
+    assert(probe_but("vnv_prelude_some", src, "DuplicateModuleBinding") >= 0)
+    let d = only_e1016()
+    assert_eq_str("message", d.message, "`Some` collides with variant `Option.Some` (prelude)")
+}
+
+test "a value named like a variant two enums declare is still one E1016" {
+    let src = #"type JobState { Pending, Done }
+type NetState { Pending, Closed }
+
+fn Pending() -> Int { 1 }
+
+fn main() {
+    let _ = Pending()
+}
+"#
+    assert(probe_but("vnv_two_enums", src, "DuplicateModuleBinding") >= 0)
+    let d = only_e1016()
+    assert_eq_str("message", d.message, "`Pending` collides with variant `JobState.Pending` (module `main`)")
+}
+
+test "a local named like a variant is not E1016 and a read of it reads the local" {
+    let src = #"type Color { Red, Green }
+
+fn main() {
+    let Red = 5
+    let x: Int = Red + 1
+    let _ = x
+}
+"#
+    assert(probe("vnv_local_read", src) >= 0)
+    assert_eq(e1016_entries().len(), 0)
+}
+
+test "a call through a local named like a variant calls the local" {
+    let src = #"type Wrap { Leaf(Int), Empty }
+
+fn main() {
+    let Leaf = fn(n: Int) -> Int { n * 10 }
+    let x: Int = Leaf(2)
+    let _ = x
+}
+"#
+    assert(probe("vnv_local_call", src) >= 0)
+}
+
+test "a call through a parameter named like a variant calls the parameter" {
+    let src = #"type Wrap { Leaf(Int), Empty }
+
+fn apply(Leaf: fn(Int) -> Int) -> Int {
+    Leaf(2)
+}
+
+fn main() {
+    let _ = apply(fn(n: Int) -> Int { n })
+}
+"#
+    assert(probe("vnv_param_call", src) >= 0)
+}
