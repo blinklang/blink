@@ -293,7 +293,8 @@ if [ -n "$pch_key" ]; then
 fi
 
 # The roots are the modules the compiler binary imports plus the test helpers
-# that import the codegen; the archive holds their import closure. The helper
+# that drive the compiler (codegen, lowering, C names and the type checker); the
+# archive holds their import closure. The helper
 # every runtime test imports, compile_test_helpers, stays out: it imports no
 # compiler module, and a file that links the archive pays to read its header.
 # No fallback when this fails: a run that quietly built each file in one unit
@@ -305,7 +306,7 @@ else
     roots=$(sed -n 's/^import \([a-z_][a-z_0-9]*\).*/\1/p' src/blinkc_main.bl | grep -vx std | sort -u)
     (trap - INT QUIT; unset BLINK_ROOT BLINK_COMPILER_ARCHIVE; PATH="$(pwd)/build/corpus/cc:$PATH" \
         exec "$comp/blink" __build-compiler-archive "$carchive" \
-        $roots cg_test_helpers lower_test_helpers cname_test_helpers) > build/corpus/compiler_archive.log 2>&1 &
+        $roots cg_test_helpers lower_test_helpers cname_test_helpers typecheck_probe_helpers) > build/corpus/compiler_archive.log 2>&1 &
     archive_pid=$!
     running+=("$archive_pid")
     wait "$archive_pid"

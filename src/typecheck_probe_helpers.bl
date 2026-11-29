@@ -1,0 +1,185 @@
+// Shared harness for the typecheck tests: write a probe source, run the front end and the
+// type checker over it, then read back what the checker reported.
+//
+// Each probe runs inside its own Diag, Lex, Parse and TypeCheck handlers, so a test reads
+// diag_entries after the call, not a value the probe passes up. compile_to_program clears the
+// diagnostics first, so a test sees only those of its own probe.
+
+import std.fs
+import std.io
+import std.process.{ProcessResult}
+import compiler.{compile_to_program}
+import typecheck.{check_types, tc_lookup_node_tid, tc_resolve, tc_type_str, TypeCheck}
+import diagnostics.{diag_entries, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{node_count, node_kind, node_name, Parse}
+import ast.{NodeKind}
+
+// The Program node of the checked probe, for a test that walks the tree after the check.
+pub fn typecheck_program(path: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+pub fn typecheck_source(path: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    let _ = typecheck_program(path, src)
+}
+
+// The same check for a probe named by a stem, at build/<stem>_probe.bl.
+pub fn compile_only(stem: Str, src: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        check_types(program)
+    }
+}
+
+// The diagnostic names a source draws, joined, so a row can state the whole answer rather
+// than assert that one entry is present somewhere among others.
+pub fn probe_diag_names(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out = "{out}{d.name} " }
+        }
+        out.trim()
+    }
+}
+
+pub fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// An ice counts with the errors: a probe that crashes the checker has not passed.
+pub fn error_messages() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+    }
+    out
+}
+
+pub fn assert_no_errors(label: Str) ! IO.Print {
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: {label}: unexpected diagnostics:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+// The code, line, column and help of each error.
+pub fn errors_reported() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push("{d.code} {d.line}:{d.col} | {d.help}") }
+    }
+    out
+}
+
+// Everything the probe reported that is not a warning, as `name: message` lines.
+pub fn problems_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity != "warning" { out = out.concat("{d.name}: {d.message}\n") }
+    }
+    out
+}
+
+pub fn messages_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat(d.message).concat("\n") }
+    }
+    out
+}
+
+pub fn errors_on_line(line: Int) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" && d.line == line { out = out.concat(d.message).concat("\n") }
+    }
+    out
+}
+
+pub fn all_errors() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat("{d.line}: {d.message}\n") }
+    }
+    out
+}
+
+// The 1-based line of the probe that holds marker. A marker that is missing stops the test,
+// so a later assert never reads line -1 as a line with no errors.
+pub fn line_of(src: Str, marker: Str) -> Int ! IO.Print {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains(marker) { return i + 1 }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no line marked '{marker}'")
+    assert(false)
+    -1
+}
+
+pub fn param_node_of(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Param && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no parameter '{name}'")
+    assert(false)
+    -1
+}
+
+pub fn assert_param_type(name: Str, want: Str) ! IO.Print {
+    let p = param_node_of(name)
+    let tid = tc_lookup_node_tid(p)
+    if tid < 0 {
+        io.println("FAIL: parameter '{name}' carries no type at all")
+        assert(false)
+        return
+    }
+    let got = tc_type_str(tc_resolve(tid))
+    if got != want { io.println("FAIL: parameter '{name}': got '{got}' want '{want}'") }
+    assert_eq(got, want)
+}
+
+pub fn expect(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}:\n  got:  {got}\n  want: {want}") }
+    assert(got == want)
+}
+
+pub fn assert_names(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: drew '{got}', want '{want}'") }
+    assert(got == want)
+}
+
+// Prints every problem before the assert, so one failing row does not hide the others.
+pub fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
