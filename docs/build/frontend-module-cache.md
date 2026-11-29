@@ -45,7 +45,8 @@ the compiler archive.
   The static walk is the better figure, about 600 heavy rows. That is well below the
   given 981. This note did not find where 981 comes from.
 
-**One heavy row** (`tests/test_typecheck_an_ffi_scope_read_outside_a_receiver_is_e0819.bl`)
+**One heavy row** (`tests/test_typecheck_an_ffi_scope_read_outside_a_receiver_is_e0819.bl`, now a section of
+`tests/test_typecheck_ffi_ptr_and_trusted.bl`)
 loads 48 sources and 706k tokens. The entry is 1123 of them (0.16%) **[measured]**. So
 nearly all front-end work in a heavy row is on modules that are the same in every row.
 

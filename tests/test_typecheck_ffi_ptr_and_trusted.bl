@@ -1,0 +1,942 @@
+// How the checker treats FFI types, Ptr values and @trusted. The sections share one file so that
+// the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program}
+import typecheck.{
+    check_types, TypeCheck, tc_lookup_node_tid, tc_tid_is_concrete, tc_tid_kind, TyKind,
+    TYPE_VOID,
+}
+import diagnostics.{diag_entries, diag_reset, Diag, diag_explain, TRUSTED_REQUIRES_AUDIT}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{
+    Parse, node_count, node_kind, node_name, node_method, node_body, node_obj,
+    node_value_child_ids,
+}
+import ast.{NodeKind}
+import typecheck_probe_helpers.{report, assert_names, typecheck_program, typecheck_source}
+import std.fs
+import compile_test_helpers
+import std.io
+
+// `@ffi.opaque(header, name)` is the one form of the annotation (§9.1.4, §11.1), in every
+// package. `name` is the C type the handle points at and `header` declares it, so a declaration
+// without either has no C type to lower to. Check refuses it with AnnotationArguments (E1134)
+// at the argument list, or at the annotation name when there is no list, and the help prints
+// the full form. One diagnostic only: a use of the type adds no second error.
+
+fn probe_opaque(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "{compile_test_helpers.scratch_root()}/_tc_opaque_no_header_or_name_{name}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each error as "CODE@line:col-end_col".
+fn opaque_errors_of(name: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_opaque(name, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.code}@{d.line}:{d.col}-{d.end_col}") }
+    }
+    out
+}
+
+// The annotation on line 1, then a type, a fn that takes and returns it, and main.
+fn opaque_decl(ann: Str) -> Str {
+    "{ann}\ntype Op\nfn g(h: Op) -> Op \{ h }\nfn main() \{}\n"
+}
+
+fn expect_opaque_errors(name: Str, src: Str, want: List[Str]) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = opaque_errors_of(name, src)
+    if errs.join(",") == want.join(",") { return "" }
+    "{name}: want [{want.join(", ")}], got [{errs.join(", ")}]"
+}
+
+
+test "an @ffi.opaque with no argument list is E1134 at the annotation name" {
+    report([expect_opaque_errors("bare", opaque_decl("@ffi.opaque"), ["E1134@1:1-12"])])
+}
+
+test "an @ffi.opaque argument list with no name is E1134 at the list" {
+    report([
+        expect_opaque_errors("header_only", opaque_decl("@ffi.opaque(header: \"stdio.h\")"), ["E1134@1:12-31"]),
+        expect_opaque_errors("empty_list", opaque_decl("@ffi.opaque()"), ["E1134@1:12-14"]),
+    ])
+}
+
+// The parser keeps no end for a list over several lines, so the span marks its `(`.
+test "an @ffi.opaque argument list over several lines with no name is E1134 at the list" {
+    report([expect_opaque_errors("multi_line", opaque_decl("@ffi.opaque(\n    header: \"stdio.h\",\n)"), ["E1134@1:12-0"])])
+}
+
+test "an @ffi.opaque enum with no name is E1134" {
+    report([expect_opaque_errors("enum", "@ffi.opaque\ntype Op \{ A, B }\nfn main() \{}\n", ["E1134@1:1-12"])])
+}
+
+test "the E1134 for an @ffi.opaque with no name prints the form of the annotation" {
+    probe_opaque("text", opaque_decl("@ffi.opaque(header: \"stdio.h\")"))
+    let mut seen = 0
+    for d in diag_entries {
+        if d.code == "E1134" {
+            seen = seen + 1
+            assert_eq(d.message, "`@ffi.opaque` needs both `header` and `name`")
+            assert_eq(d.label, "`name` is missing")
+            assert(d.help.contains("@ffi.opaque(header: \"h.h\", name: \"c_type\")"))
+        }
+    }
+    assert_eq(seen, 1)
+}
+
+test "an @ffi.opaque argument list with a name and no header is E1134 at the list" {
+    report([expect_opaque_errors("name_only", opaque_decl("@ffi.opaque(name: \"FILE\")"), ["E1134@1:12-26"])])
+}
+
+test "the E1134 for an @ffi.opaque with no header names the header and prints the form" {
+    probe_opaque("text_header", opaque_decl("@ffi.opaque(name: \"FILE\")"))
+    let mut seen = 0
+    for d in diag_entries {
+        if d.code == "E1134" {
+            seen = seen + 1
+            assert_eq(d.message, "`@ffi.opaque` needs both `header` and `name`")
+            assert_eq(d.label, "`header` is missing")
+            assert(d.help.contains("@ffi.opaque(header: \"h.h\", name: \"c_type\")"))
+        }
+    }
+    assert_eq(seen, 1)
+}
+
+test "the E1134 for an empty @ffi.opaque list names both missing arguments" {
+    probe_opaque("text_both", opaque_decl("@ffi.opaque()"))
+    let mut seen = 0
+    for d in diag_entries {
+        if d.code == "E1134" {
+            seen = seen + 1
+            assert_eq(d.label, "`header` and `name` are missing")
+        }
+    }
+    assert_eq(seen, 1)
+}
+
+test "an @ffi.opaque that names its header and its C type is not E1134" {
+    report([expect_opaque_errors("full", opaque_decl("@ffi.opaque(header: \"stdio.h\", name: \"FILE\")"), [])])
+}
+
+// §9.1.1: an `FfiScope` may occur only as the resource of a `with ... as` block. Inside the
+// block its binder may be the receiver of a scope operation and nothing else: passed, stored,
+// bound by `let` or made a type argument, the value reaches a position the block's arena does
+// not outlive. The rule is over the type, so a binder that reaches a generic constructor is
+// the same mistake as `let s = ffi.scope()`, and must be reported by `blink check` rather
+// than left for the back end, which has no layout for a scope inside another type.
+//
+// Each refusal is one report, at the binder's own read.
+
+fn run_probe(stem: Str, src: Str) -> Int ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/{stem}_probe.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        0
+    }
+}
+
+// Each error as `name@line:col`, joined, so a row states where every report lands and how
+// many there are.
+fn probe_errors(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let _r = run_probe(stem, src)
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out = "{out}{d.name}@{d.line}:{d.col} " }
+    }
+    out.trim()
+}
+
+
+let E0819 = "FfiScopeNotWithResource"
+
+fn in_scope(body: Str) -> Str {
+    "type E[T] \{\n    L(T)\n    N\n\}\n\ntype Box[T] \{ v: T \}\n\nfn id[T](x: T) -> Int \{ 1 \}\n\nfn main() \{\n    with ffi.scope() as s \{\n{body}\n    \}\n\}\n"
+}
+
+// Line 11 is the `with` line, so the first body line is 12.
+
+test "a scope binder passed to a generic variant constructor is E0819 at the binder" {
+    assert_names("variant ctor",
+        probe_errors("tc_fs_ctor", in_scope("        let a = E.L(s)\n        let n = match a \{ E.L(_) => 1\n            E.N => 0 \}\n        io.println(\"\{n\}\")")),
+        "{E0819}@12:21")
+}
+
+test "a scope binder stored in a struct literal field is E0819" {
+    assert_names("struct field",
+        probe_errors("tc_fs_struct", in_scope("        let b = Box \{ v: s \}\n        io.println(\"ok\")")),
+        "{E0819}@12:26")
+}
+
+test "a scope binder passed to a generic function is E0819" {
+    assert_names("generic fn arg",
+        probe_errors("tc_fs_genfn", in_scope("        io.println(\"\{id(s)\}\")")),
+        "{E0819}@12:25")
+}
+
+test "a scope binder wrapped in Some or Ok is E0819" {
+    assert_names("Some",
+        probe_errors("tc_fs_some", in_scope("        let o = Some(s)\n        io.println(\"\{o.is_some()\}\")")),
+        "{E0819}@12:22")
+    assert_names("Ok",
+        probe_errors("tc_fs_ok", in_scope("        let r = if true \{ Ok(s) \} else \{ Err(\"x\") \}\n        io.println(\"\{r.is_ok()\}\")")),
+        "{E0819}@12:30")
+}
+
+test "a scope binder in a list or tuple literal is E0819" {
+    assert_names("list",
+        probe_errors("tc_fs_list", in_scope("        let xs = [s]\n        io.println(\"\{xs.len()\}\")")),
+        "{E0819}@12:19")
+    assert_names("tuple",
+        probe_errors("tc_fs_tuple", in_scope("        let t = (s, 1)\n        io.println(\"\{t.1\}\")")),
+        "{E0819}@12:18")
+}
+
+test "a scope binder passed to a method of another value is E0819" {
+    assert_names("push arg",
+        probe_errors("tc_fs_push", in_scope("        let mut xs = []\n        xs.push(s)\n        io.println(\"\{xs.len()\}\")")),
+        "{E0819}@13:17")
+}
+
+test "a scope binder as a block or branch value that is passed is E0819 once per read" {
+    assert_names("block value",
+        probe_errors("tc_fs_block", in_scope("        io.println(\"\{id(\{ s \})\}\")")),
+        "{E0819}@12:27")
+    assert_names("if branches",
+        probe_errors("tc_fs_if", in_scope("        let n = id(if true \{ s \} else \{ s \})\n        io.println(\"\{n\}\")")),
+        "{E0819}@12:30 {E0819}@12:41")
+}
+
+test "a scope binder bound by let is E0819" {
+    assert_names("let alias",
+        probe_errors("tc_fs_let", in_scope("        let t = s\n        io.println(\"ok\")")),
+        "{E0819}@12:17")
+}
+
+// One mistake, one report: a name a `let` binds to a scope already has its report where the
+// scope reached the `let`, so its later reads do not repeat it.
+test "a let chain from a scope binder is one E0819, at the binder" {
+    assert_names("let chain",
+        probe_errors("tc_fs_let_chain", in_scope("        let t = s\n        let u = t\n        io.println(\"\{id(u)\}\")")),
+        "{E0819}@12:17")
+}
+
+test "a scope bound by let is one E0819, at the call, not again at its read" {
+    assert_names("let scope then read",
+        probe_errors("tc_fs_let_read", "fn id[T](x: T) -> Int \{ 1 \}\n\nfn main() \{\n    let t = ffi.scope()\n    io.println(\"\{id(t)\}\")\n\}\n"),
+        "{E0819}@4:13")
+}
+
+test "a scope binder as a match scrutinee or a block value is E0819" {
+    assert_names("match",
+        probe_errors("tc_fs_match", in_scope("        let n = match s \{ _ => 1 \}\n        io.println(\"\{n\}\")")),
+        "{E0819}@12:23")
+    assert_names("with tail",
+        probe_errors("tc_fs_tail", in_scope("        s")),
+        "{E0819}@12:9")
+}
+
+// The read keeps its own report next to the type error at the same place: each names a
+// different fault.
+test "a scope binder in interpolation is E0819 next to the missing Display" {
+    assert_names("interp",
+        probe_errors("tc_fs_interp", in_scope("        io.println(\"\{s\}\")")),
+        "MissingDisplayImpl@12:22 {E0819}@12:22")
+}
+
+test "a closure that passes a captured scope binder is E0819 at the read" {
+    assert_names("closure arg",
+        probe_errors("tc_fs_clo_arg", in_scope("        let f = fn() -> Int \{ id(s) \}\n        io.println(\"\{f()\}\")")),
+        "{E0819}@12:34")
+}
+
+// Guards: the receiver of a scope operation is the one use the rule leaves open.
+test "a closure that uses a captured scope binder only as a receiver is accepted" {
+    assert_names("closure receiver",
+        probe_errors("tc_fs_clo_recv", in_scope("        let f = fn() -> Int \{\n            let p = s.alloc[Int]()\n            p.write(3)\n            p.deref()\n        \}\n        io.println(\"\{f()\}\")")),
+        "")
+}
+
+test "scope operations on the binder are accepted" {
+    assert_names("receivers",
+        probe_errors("tc_fs_recv", in_scope("        let p = s.alloc[Int]()\n        p.write(41)\n        let q = s.alloc_n[Int](3)\n        q.offset(2).write(7)\n        let c = s.cstr(\"hi\")\n        let k = s.take(s.alloc[Int]())\n        io.println(\"\{p.deref() + q.offset(2).deref()\} \{c.is_null()\} \{k.is_null()\}\")")),
+        "")
+}
+
+test "nested scopes used as receivers are accepted" {
+    assert_names("nested",
+        probe_errors("tc_fs_nested", in_scope("        with ffi.scope() as t \{\n            let p = s.alloc[Int]()\n            let q = t.alloc[Int]()\n            p.write(2)\n            q.write(3)\n            io.println(\"\{p.deref() * q.deref()\}\")\n        \}")),
+        "")
+}
+
+// `@ffi.struct(header, name)` is the one form of the annotation (§9.1.3, §11.1). `header` is the
+// C header that declares the struct and `name` is the C struct, so a mirror without either has
+// no C struct to check its layout against or to copy into. Check refuses it with
+// AnnotationArguments (E1134) at the argument list, or at the annotation name when there is no
+// list. One diagnostic only, even when both are missing.
+
+fn probe_struct(name: Str, src: Str) ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let path = "{compile_test_helpers.scratch_root()}/_tc_struct_args_{name}.bl"
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// Each error as "CODE@line:col-end_col".
+fn struct_errors_of(name: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_struct(name, src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.code}@{d.line}:{d.col}-{d.end_col}") }
+    }
+    out
+}
+
+// The annotation on line 1, then a mirror, a fn that takes and returns it, and main.
+fn struct_decl(ann: Str) -> Str {
+    "{ann}\ntype Q \{ a: I32, b: I32 }\nfn g(q: Q) -> Q \{ q }\nfn main() \{}\n"
+}
+
+fn expect_struct_errors(name: Str, src: Str, want: List[Str]) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let errs = struct_errors_of(name, src)
+    if errs.join(",") == want.join(",") { return "" }
+    "{name}: want [{want.join(", ")}], got [{errs.join(", ")}]"
+}
+
+
+fn e1134_help(name: Str, ann: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_struct(name, struct_decl(ann))
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.code == "E1134" { out.push("{d.message} | {d.help}") }
+    }
+    out
+}
+
+test "an @ffi.struct with no argument list is E1134 at the annotation name" {
+    report([expect_struct_errors("bare", struct_decl("@ffi.struct"), ["E1134@1:1-12"])])
+}
+
+test "an @ffi.struct argument list with no name or no header is E1134 at the list" {
+    report([
+        expect_struct_errors("header_only", struct_decl("@ffi.struct(header: \"stdlib.h\")"), ["E1134@1:12-32"]),
+        expect_struct_errors("name_only", struct_decl("@ffi.struct(name: \"div_t\")"), ["E1134@1:12-27"]),
+        expect_struct_errors("empty_list", struct_decl("@ffi.struct()"), ["E1134@1:12-14"]),
+    ])
+}
+
+test "an empty header or name names nothing, so it is E1134" {
+    report([
+        expect_struct_errors("empty_header", struct_decl("@ffi.struct(header: \"\", name: \"div_t\")"), ["E1134@1:12-39"]),
+        expect_struct_errors("empty_name", struct_decl("@ffi.struct(header: \"stdlib.h\", name: \"\")"), ["E1134@1:12-42"]),
+    ])
+}
+
+test "an @ffi.struct on a sum type with no argument list is E1134 too" {
+    report([expect_struct_errors("on_enum", "@ffi.struct\ntype E \{ A, B }\nfn main() \{}\n", ["E1134@1:1-12"])])
+}
+
+test "an @ffi.struct that names its header and its C struct is not E1134" {
+    report([expect_struct_errors("full", struct_decl("@ffi.struct(header: \"stdlib.h\", name: \"div_t\")"), [])])
+}
+
+test "the E1134 for an @ffi.struct says what is missing and prints the form of the annotation" {
+    let no_name = e1134_help("text_no_name", "@ffi.struct(header: \"stdlib.h\")")
+    assert_eq(no_name.len(), 1)
+    assert(no_name.get(0).unwrap().contains("does not name its C struct"))
+    assert(no_name.get(0).unwrap().contains("@ffi.struct(header, name)"))
+    let no_header = e1134_help("text_no_header", "@ffi.struct(name: \"div_t\")")
+    assert_eq(no_header.len(), 1)
+    assert(no_header.get(0).unwrap().contains("does not name its header"))
+    let neither = e1134_help("text_neither", "@ffi.struct")
+    assert_eq(neither.len(), 1)
+    assert(neither.get(0).unwrap().contains("does not name its header or C struct"))
+}
+
+// sections/07_trust_modules_metadata.md §9.1.3: `p.field` through a `Ptr[T]` is defined for an
+// `@ffi.struct T` alone, and the `.read()` / `.write(v)` pair on it is claimed on that same
+// pointee. Both halves must ask one question, or a `Ptr[plain struct]` that E0810 already
+// refused types its field at the field's own type and puts `read` and `write` on an Int.
+//
+// The opaque and scalar rows pin what the other pointees keep: their methods type as before.
+
+fn ffi_struct_src() -> Str {
+    #"@ffi.struct(header: "poll.h", name: "pollfd")
+type Pollfd { fd: I32, events: I16, revents: I16 }
+
+@trusted(audit: "ptr-field-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[Pollfd] = scope.alloc()
+        p.fd.write(7)
+        let v = p.fd.read()
+        io.println("{v}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn plain_struct_src() -> Str {
+    #"type Zs { zf: Int }
+
+@trusted(audit: "ptr-field-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let zp: Ptr[Zs] = scope.alloc()
+        zp.zf.write(9)
+        let v = zp.zf.read()
+        io.println("{v}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn opaque_src() -> Str {
+    #"@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+
+@trusted(audit: "ptr-field-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[CFile] = scope.alloc()
+        io.println("{p.is_null()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+fn scalar_src() -> Str {
+    #"@trusted(audit: "ptr-field-test")
+fn go() ! IO.Print {
+    with ffi.scope() as scope {
+        let p: Ptr[I32] = scope.alloc()
+        p.write(3)
+        let v = p.deref()
+        io.println("{v} {p.is_null()}")
+    }
+}
+
+fn main() { go() }
+"#
+}
+
+
+fn body_of(nm: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == nm { return node_body(i) }
+        i = i + 1
+    }
+    -1
+}
+
+// Walks the body's own subtree: the prelude calls `read` and `write` too.
+fn call_in(body: Int, method: Str) -> Int {
+    if body == -1 { return -1 }
+    let mut stack: List[Int] = [body]
+    while stack.len() > 0 {
+        let n = stack.pop().unwrap()
+        if node_kind(n) == NodeKind.MethodCall && node_method(n) == method { return n }
+        for kid in node_value_child_ids(n) { stack.push(kid) }
+    }
+    -1
+}
+
+fn error_count() -> Int ! IO.Print {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            io.println("  diag: {d.code} {d.name}: {d.message}")
+            n = n + 1
+        }
+    }
+    n
+}
+
+test "a field through a Ptr to an ffi.struct types at the field type and its pair is claimed" {
+    let _p = typecheck_program("build/tc_ptr_field_ffi_struct.bl", ffi_struct_src())
+    assert_eq(error_count(), 0)
+    let read = call_in(body_of("go"), "read")
+    let write = call_in(body_of("go"), "write")
+    assert(read >= 0 && write >= 0)
+    let field_t = tc_lookup_node_tid(node_obj(read))
+    assert_eq(tc_tid_is_concrete(field_t), 1)
+    assert(tc_tid_kind(field_t) == TyKind.I32)
+    assert_eq(tc_lookup_node_tid(read), field_t)
+    assert_eq(tc_lookup_node_tid(write), TYPE_VOID)
+}
+
+// E0810 already refused the pointee, so the field is poisoned and nothing reads it as an Int.
+test "a field through a Ptr to a plain struct gives the one E0810 and nothing downstream" {
+    let _p = typecheck_program("build/tc_ptr_field_plain_struct.bl", plain_struct_src())
+    assert_eq(error_count(), 1)
+    let d = diag_entries.get(0).unwrap()
+    assert_eq(d.name, "InvalidPtrTypeParam")
+    assert_eq(d.code, "E0810")
+    let read = call_in(body_of("go"), "read")
+    assert(read >= 0)
+    assert(tc_tid_kind(tc_lookup_node_tid(node_obj(read))) == TyKind.Unknown)
+}
+
+test "a Ptr to an ffi.opaque handle keeps its null check" {
+    let _p = typecheck_program("build/tc_ptr_field_opaque.bl", opaque_src())
+    assert_eq(error_count(), 0)
+    let call = call_in(body_of("go"), "is_null")
+    assert(call >= 0)
+    assert(tc_tid_kind(tc_lookup_node_tid(call)) == TyKind.Bool)
+}
+
+test "a Ptr to a scalar keeps deref, write and its null check" {
+    let _p = typecheck_program("build/tc_ptr_field_scalar.bl", scalar_src())
+    assert_eq(error_count(), 0)
+    let deref = call_in(body_of("go"), "deref")
+    let write = call_in(body_of("go"), "write")
+    let is_null = call_in(body_of("go"), "is_null")
+    assert(deref >= 0 && write >= 0 && is_null >= 0)
+    assert(tc_tid_kind(tc_lookup_node_tid(deref)) == TyKind.I32)
+    assert_eq(tc_lookup_node_tid(write), TYPE_VOID)
+    assert(tc_tid_kind(tc_lookup_node_tid(is_null)) == TyKind.Bool)
+}
+
+// `p.write(v)` is `fn write(self, value: T)` (sections/07_trust_modules_metadata.md, the
+// canonical `Ptr[T]` operations table), so `v` is checked against the pointee `T` as an
+// expected type, the same as an annotated `let`. A literal takes `T`: `p.write(7)` on a
+// `Ptr[U8]` stores a U8 7, and `p.write(300)` is the range error `let b: U8 = 300` gives.
+// A value of another type is a TypeError at the argument. Before this check, C got the
+// store as written: 300 wrapped to 44 with only a cc warning, and a Str reached cc as a
+// pointer-to-int conversion with no Blink span.
+//
+// A field address of an `@ffi.struct` pointee (§9.1.3, `p.field.write(v)`) stores the
+// field's type, so the same check runs against the field type.
+
+let PTR_WRITE_PROBE = "build/tc_ptr_write_arg_probe.bl"
+
+// The probe puts the store on line 7, after two lines of struct, two of function head and
+// one `let` of the pointer.
+let HEAD = "@ffi.struct(header: \"poll.h\", name: \"pollfd\")\ntype Pollfd \{ fd: I32, events: I16, revents: I16 }\n@trusted(audit: \"probe\")\nfn go() \{\n    with ffi.scope() as scope \{\n"
+
+fn check(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(PTR_WRITE_PROBE, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(PTR_WRITE_PROBE, 0)
+        check_types(program)
+        let _ = fs.delete(PTR_WRITE_PROBE)
+    }
+}
+
+fn probe_store(body: Str) ! FS, Env.Exit, Env.Read, IO {
+    check("{HEAD}{body}\n    }\n}\nfn main() \{ go() }\n")
+}
+
+fn errors() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}") }
+    }
+    out
+}
+
+// Failures report on stderr: a failing assert aborts, and an abort drops buffered stdout.
+fn show(label: Str, want: Str) ! IO.Eprint {
+    io.eprintln("FAIL: {label}: want [{want}], got:")
+    for e in errors() { io.eprintln("  {e}") }
+}
+
+// Exactly one error, and it is this one.
+fn expect_error(label: Str, want: Str) ! IO.Eprint {
+    let errs = errors()
+    let ok = errs.len() == 1 && errs.get(0).unwrap() == want
+    if !ok { show(label, want) }
+    assert(ok)
+}
+
+fn expect_clean(label: Str) ! IO.Eprint {
+    let ok = errors().len() == 0
+    if !ok { show(label, "") }
+    assert(ok)
+}
+
+// ── A literal takes the pointee type ─────────────────────────────────────────────────
+
+test "an int literal that fits the pointee is stored as the pointee type" {
+    probe_store("        let p: Ptr[U8] = scope.alloc()\n        p.write(7)")
+    expect_clean("Ptr[U8].write(7)")
+}
+
+test "an int literal out of the pointee's range is IntLiteralOutOfRange at the literal" {
+    probe_store("        let p: Ptr[U8] = scope.alloc()\n        p.write(300)")
+    expect_error("Ptr[U8].write(300)", "IntLiteralOutOfRange E0318 7:17: 300 does not fit in U8 (0 to 255)")
+}
+
+test "a negative literal below a signed pointee's range is IntLiteralOutOfRange" {
+    probe_store("        let p: Ptr[I8] = scope.alloc()\n        p.write(-200)")
+    expect_error("Ptr[I8].write(-200)", "IntLiteralOutOfRange E0318 7:17: -200 does not fit in I8 (-128 to 127)")
+}
+
+test "a negative literal into an unsigned pointee is IntLiteralOutOfRange" {
+    probe_store("        let p: Ptr[U32] = scope.alloc()\n        p.write(-1)")
+    expect_error("Ptr[U32].write(-1)", "IntLiteralOutOfRange E0318 7:17: -1 does not fit in U32")
+}
+
+// Past Int's range, so a literal that did not take `T` would be out of range as an Int.
+test "a literal that fits only the U64 pointee is accepted" {
+    probe_store("        let p: Ptr[U64] = scope.alloc()\n        p.write(18446744073709551615)")
+    expect_clean("Ptr[U64].write(18446744073709551615)")
+}
+
+// `let f: Float = 2` is a TypeError, so the store is one too.
+test "an int literal into a Float pointee is a TypeError, as for a let" {
+    probe_store("        let p: Ptr[Float] = scope.alloc()\n        p.write(2)")
+    expect_error("Ptr[Float].write(2)", "TypeError E0300 7:17: argument 1 of `Ptr.write` expects Float, got Int")
+}
+
+// ── A value of another type ──────────────────────────────────────────────────────────
+
+test "a Str into a Ptr[U8] is a TypeError at the argument" {
+    probe_store("        let p: Ptr[U8] = scope.alloc()\n        p.write(\"hi\")")
+    expect_error("Ptr[U8].write(\"hi\")", "TypeError E0300 7:17: argument 1 of `Ptr.write` expects U8, got Str")
+}
+
+test "a Float into a Ptr[Int] is a TypeError" {
+    probe_store("        let p: Ptr[Int] = scope.alloc()\n        p.write(1.5)")
+    expect_error("Ptr[Int].write(1.5)", "TypeError E0300 7:17: argument 1 of `Ptr.write` expects Int, got Float")
+}
+
+// An Int binding is not a literal: it does not narrow to U8.
+test "an Int binding into a Ptr[U8] is a TypeError" {
+    probe_store("        let p: Ptr[U8] = scope.alloc()\n        let n = 5\n        p.write(n)")
+    expect_error("Ptr[U8].write(n: Int)", "TypeError E0300 8:17: argument 1 of `Ptr.write` expects U8, got Int")
+}
+
+test "an Int into a Ptr to an ffi struct is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.write(5)")
+    expect_error("Ptr[Pollfd].write(5)", "TypeError E0300 7:17: argument 1 of `Ptr.write` expects Pollfd, got Int")
+}
+
+test "a struct literal of the pointee type is stored" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.write(Pollfd \{ fd: 1, events: 2, revents: 3 })")
+    expect_clean("Ptr[Pollfd].write(Pollfd \{ .. })")
+}
+
+test "a pointer of another pointee into a Ptr[Ptr[U8]] cell is a TypeError" {
+    probe_store("        let p: Ptr[Ptr[U8]] = scope.alloc()\n        let q: Ptr[I32] = scope.alloc()\n        p.write(q)")
+    expect_error("Ptr[Ptr[U8]].write(Ptr[I32])", "TypeError E0300 8:17: argument 1 of `Ptr.write` expects Ptr[U8], got Ptr[I32]")
+}
+
+test "a pointer of the cell's pointee type is stored" {
+    probe_store("        let p: Ptr[Ptr[U8]] = scope.alloc()\n        let q: Ptr[U8] = scope.alloc()\n        p.write(q)")
+    expect_clean("Ptr[Ptr[U8]].write(Ptr[U8])")
+}
+
+// ── A type parameter pointee ─────────────────────────────────────────────────────────
+
+fn probe_generic(body: Str) ! FS, Env.Exit, Env.Read, IO {
+    check("@trusted(audit: \"probe\")\n{body}\nfn main() \{ }\n")
+}
+
+test "a T value into a Ptr[T] is stored" {
+    probe_generic("fn put[T](p: Ptr[T], v: T) \{ p.write(v) }")
+    expect_clean("Ptr[T].write(v: T)")
+}
+
+// `let y: T = 1` is a TypeError, so the store is one too.
+test "an int literal into a Ptr[T] is a TypeError" {
+    probe_generic("fn put[T](p: Ptr[T]) \{ p.write(1) }")
+    expect_error("Ptr[T].write(1)", "TypeError E0300 2:32: argument 1 of `Ptr.write` expects T, got Int")
+}
+
+// ── A field address stores the field's type ─────────────────────────────────────────
+
+test "a literal into a field address takes the field type" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.events.write(7)")
+    expect_clean("p.events.write(7)")
+}
+
+test "a literal out of the field type's range is IntLiteralOutOfRange" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.events.write(70000)")
+    expect_error("p.events.write(70000)", "IntLiteralOutOfRange E0318 7:24: 70000 does not fit in I16 (-32768 to 32767)")
+}
+
+test "a Str into an I32 field address is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.fd.write(\"x\")")
+    expect_error("p.fd.write(\"x\")", "TypeError E0300 7:20: argument 1 of `p.fd.write` expects I32, got Str")
+}
+
+test "an Int binding into an I16 field address is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        let n = 1\n        p.revents.write(n)")
+    expect_error("p.revents.write(n: Int)", "TypeError E0300 8:25: argument 1 of `p.revents.write` expects I16, got Int")
+}
+
+// A field address takes one argument to store and none to read, as `Ptr.write` and
+// `Ptr.read` do.
+test "a field-address write with no argument is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.fd.write()")
+    expect_error("p.fd.write()", "TypeError E0300 7:9: method `p.fd.write` expects 1 argument(s), got 0")
+}
+
+test "a field-address write with two arguments is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        p.fd.write(1, 2)")
+    expect_error("p.fd.write(1, 2)", "TypeError E0300 7:9: method `p.fd.write` expects 1 argument(s), got 2")
+}
+
+test "a field-address read with an argument is a TypeError" {
+    probe_store("        let p: Ptr[Pollfd] = scope.alloc()\n        let _v = p.fd.read(1)")
+    expect_error("p.fd.read(1)", "TypeError E0300 7:18: method `p.fd.read` expects 0 argument(s), got 1")
+}
+
+// ── A field path through an embedded struct stores the last field's type ────────────
+
+// `o.inner.p` is field `p` of the `InnerS` embedded in `*o` (§9.1.3), one place behind `o`,
+// not a `Ptr[U8]` value to write through.
+let NESTED = "@ffi.struct(header: \"a.h\", name: \"inner_t\")\ntype InnerS \{ p: Ptr[U8], n: I16 }\n@ffi.struct(header: \"a.h\", name: \"outer_t\")\ntype OuterS \{ inner: InnerS }\n@trusted(audit: \"probe\")\nfn go(o: Ptr[OuterS], b: Ptr[U8]) \{\n"
+
+fn probe_nested(body: Str) ! FS, Env.Exit, Env.Read, IO {
+    check("{NESTED}{body}\n}\nfn main() \{ }\n")
+}
+
+test "a pointer into a Ptr field of an embedded struct is stored" {
+    probe_nested("    o.inner.p.write(b)")
+    expect_clean("o.inner.p.write(b)")
+}
+
+test "an Int into a Ptr field of an embedded struct is a TypeError" {
+    probe_nested("    o.inner.p.write(1)")
+    expect_error("o.inner.p.write(1)", "TypeError E0300 7:21: argument 1 of `o.inner.p.write` expects Ptr[U8], got Int")
+}
+
+test "a literal out of an embedded field's range is IntLiteralOutOfRange" {
+    probe_nested("    o.inner.n.write(70000)")
+    expect_error("o.inner.n.write(70000)", "IntLiteralOutOfRange E0318 7:21: 70000 does not fit in I16 (-32768 to 32767)")
+}
+
+// Section 9.1 makes RawBypassesParam audit-gated: `@trusted(audit: K)` on the enclosing
+// function is its only suppression channel, and a channel that records nothing is not one.
+// The gate read the enclosing function, but the walk that raises the warning left that
+// unset, so it saw no function, found no audit, and every audited query still warned.
+
+fn count_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == name { n = n + 1 }
+    }
+    n
+}
+
+fn dump() ! IO.Print {
+    for d in diag_entries {
+        io.println("  {d.severity} {d.code} {d.name}: {d.message}")
+    }
+}
+
+fn src_with(attr: Str) -> Str {
+    "import std.db_sqlite.\{sqlite_handler, sqlite_open, sqlite_close}\n{attr}fn main() ! IO \{\n    let h = sqlite_open(\":memory:\")\n    with sqlite_handler(h) \{\n        let table = \"items\"\n        let rows = db.query(\"SELECT * FROM \{Raw(table)}\")\n        io.println(\"\{rows.unwrap().len()}\")\n    }\n    sqlite_close(h)\n}\n"
+}
+
+test "an unaudited Raw fold warns" {
+    typecheck_source("build/tc_raw_plain.bl", src_with(""))
+    let n = count_named("RawBypassesParam")
+    if n != 1 { io.println("FAIL: unaudited: W0310 raised {n} time(s), want 1") dump() }
+    assert(n == 1)
+}
+
+test "an audited enclosing function silences the Raw fold warning" {
+    typecheck_source("build/tc_raw_audited.bl", src_with("@trusted(audit: \"RAW-001\")\n"))
+    let n = count_named("RawBypassesParam")
+    if n != 0 { io.println("FAIL: audited: W0310 raised {n} time(s), want 0") dump() }
+    assert(n == 0)
+}
+
+// A channel that records nothing is not a channel. A bare `@trusted` is already an error, and
+// it must not also buy the silence the audit identifier is the price of.
+test "a bare trusted is an error and does not silence the Raw fold warning" {
+    typecheck_source("build/tc_raw_bare.bl", src_with("@trusted\n"))
+    let e = count_named("TrustedRequiresAudit")
+    let n = count_named("RawBypassesParam")
+    if e != 1 { io.println("FAIL: bare: TrustedRequiresAudit raised {e} time(s), want 1") dump() }
+    if n != 1 { io.println("FAIL: bare: W0310 raised {n} time(s), want 1") dump() }
+    assert(e == 1)
+    assert(n == 1)
+}
+
+// `@trusted` is the sole channel that suppresses the audit-gated diagnostics of section 9.1,
+// and the audit identifier is the whole reason the channel exists. A bare `@trusted` silences
+// the diagnostic and records nothing, which is the one outcome the annotation is there to
+// prevent. The spec rejects it; the compiler accepted it.
+//
+// The rule is about the annotation, not about FFI: `@trusted` also suppresses the raw-pointer
+// warning on an ordinary function, and a bare one records nothing there either.
+
+// Errors in this file's own probe files. The probes resolve the prelude through the pinned
+// compiler's own lib/std, whose text this worktree cannot change, so a row that reads every
+// reported error would be reading the pinned stdlib's @trusted sites instead of the source
+// under test. Every probe file here is named `zz_*`; the E0836 message does not name the
+// function, so the file is the filter.
+fn errors_reported() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" && d.file.contains("zz_") {
+            out = out.concat("{d.code} {d.name}: {d.message}\n")
+        }
+    }
+    out
+}
+
+test "a bare @trusted on an FFI function is rejected" {
+    let src = "@ffi(\"c\", \"strlen\")\n@trusted\nfn zz_strlen(s: Ptr[U8]) -> Int ! () \{ }\nfn main() \{ }\n"
+    typecheck_source("/tmp/zz_trusted_bare_ffi.bl", src)
+    let got = errors_reported()
+    assert(got.contains(TRUSTED_REQUIRES_AUDIT), "expected {TRUSTED_REQUIRES_AUDIT}, got: {got}")
+    assert(got.contains("TrustedRequiresAudit"), "expected the name TrustedRequiresAudit, got: {got}")
+}
+
+test "an audited @trusted on an FFI function is accepted" {
+    let src = "@ffi(\"c\", \"strlen\")\n@trusted(audit: \"ZZ-001\")\nfn zz_strlen(s: Ptr[U8]) -> Int ! () \{ }\nfn main() \{ }\n"
+    typecheck_source("/tmp/zz_trusted_audited_ffi.bl", src)
+    let got = errors_reported()
+    assert(!got.contains(TRUSTED_REQUIRES_AUDIT), "an audited @trusted must not be rejected, got: {got}")
+}
+
+test "an empty audit identifier is rejected" {
+    let src = "@ffi(\"c\", \"strlen\")\n@trusted(audit: \"\")\nfn zz_strlen(s: Ptr[U8]) -> Int ! () \{ }\nfn main() \{ }\n"
+    typecheck_source("/tmp/zz_trusted_empty_audit.bl", src)
+    let got = errors_reported()
+    assert(got.contains(TRUSTED_REQUIRES_AUDIT), "an empty audit: must be rejected, got: {got}")
+}
+
+// The audit-gated channel is not an FFI-only rule. @trusted suppresses the raw-pointer
+// warning on an ordinary function too, so a bare one there records nothing just the same.
+test "a bare @trusted on a function with no @ffi is rejected" {
+    let src = "@trusted\nfn zz_plain(x: Int) -> Int \{ x }\nfn main() \{ let _ = zz_plain(1) }\n"
+    typecheck_source("/tmp/zz_trusted_bare_plain.bl", src)
+    let got = errors_reported()
+    assert(got.contains(TRUSTED_REQUIRES_AUDIT), "expected {TRUSTED_REQUIRES_AUDIT}, got: {got}")
+}
+
+// A function with no @trusted at all is untouched by the rule.
+test "a function with no @trusted is untouched" {
+    let src = "fn zz_plain(x: Int) -> Int \{ x }\nfn main() \{ let _ = zz_plain(1) }\n"
+    typecheck_source("/tmp/zz_trusted_absent.bl", src)
+    let got = errors_reported()
+    assert(!got.contains(TRUSTED_REQUIRES_AUDIT), "no @trusted means no rule, got: {got}")
+}
+
+test "the explainer names the audit identifier as the repair" {
+    let text = diag_explain(TRUSTED_REQUIRES_AUDIT)
+    assert(text.contains("audit:"), "the explainer must name audit:, got: {text}")
+    assert(text.contains("TrustedRequiresAudit"), "the explainer must name the diagnostic, got: {text}")
+}
+
+// Which pointees give `Ptr.offset(i)` a stride. The spec writes `offset` over any `Ptr[T]`
+// of an `alloc_n` region with the C mapping `ptr + i` (sections/07_trust_modules_metadata.md:481,
+// :1037-1039), so every pointee C gives a size steps by it: the sized integers, `Int`,
+// `Float`, a pointer, and an `@ffi.struct`. E0838 stays for the pointees with no size the
+// spec fixes for a step: `Void` (C has no `sizeof(void)`), an `@ffi.opaque` handle, and a
+// type parameter, which has no C type until an instance names one.
+
+let PTR_OFFSET_PROBE = "build/tc_ptr_offset_stride_kind_probe.bl"
+
+let POLLFD = "@ffi.struct(header: \"poll.h\", name: \"pollfd\")\ntype Pollfd \{ fd: I32, events: I16, revents: I16 }\n"
+
+fn compile_probe(src: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(PTR_OFFSET_PROBE, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(PTR_OFFSET_PROBE, 0)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", PTR_OFFSET_PROBE]).unwrap()
+    }
+}
+
+fn error_lines() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name} {d.code}: {d.message}") }
+    }
+    out
+}
+
+fn count_stride_errors() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == "FfiOffsetUnknownStride" && d.code == "E0838" { n = n + 1 }
+    }
+    n
+}
+
+// Failures report on stderr: a failing assert aborts and drops buffered stdout.
+fn assert_steps(pointee: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    compile_probe("{POLLFD}@trusted(audit: \"probe\")\nfn main() \{ with ffi.scope() as scope \{\n let p: Ptr[{pointee}] = scope.alloc_n(3)\n let c = p.offset(1)\n let _n = c.is_null()\n } }\n")
+    let errs = error_lines()
+    if errs.len() != 0 {
+        io.eprintln("FAIL: offset over Ptr[{pointee}]: unexpected diagnostics:")
+        for e in errs { io.eprintln("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+fn assert_stride_rejected(label: Str, src: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    compile_probe(src)
+    let n = count_stride_errors()
+    if n != 1 {
+        io.eprintln("FAIL: {label}: want exactly one E0838 FfiOffsetUnknownStride, got:")
+        for e in error_lines() { io.eprintln("  {e}") }
+    }
+    assert(n == 1)
+}
+
+test "every sized integer pointee has a stride" {
+    for k in ["I8", "I16", "I32", "U8", "U16", "U32", "U64"] { assert_steps(k) }
+}
+
+test "an Int and a Float pointee have a stride" {
+    assert_steps("Int")
+    assert_steps("Float")
+}
+
+test "a pointer pointee has a stride" {
+    assert_steps("Ptr[I32]")
+    assert_steps("Ptr[Void]")
+}
+
+test "an @ffi.struct pointee still has a stride" {
+    assert_steps("Pollfd")
+}
+
+test "a Void pointee has no stride" {
+    assert_stride_rejected("offset over Ptr[Void]",
+        "@trusted(audit: \"probe\")\nfn main() \{\n let p: Ptr[Void] = null_ptr[Void]()\n let _c = p.offset(1)\n }\n")
+}
+
+test "an @ffi.opaque pointee has no stride" {
+    assert_stride_rejected("offset over Ptr[CFile]",
+        "@ffi.opaque(header: \"stdio.h\", name: \"FILE\")\ntype CFile\n@trusted(audit: \"probe\")\nfn main() \{ with ffi.scope() as scope \{\n let p: Ptr[CFile] = scope.alloc_n(2)\n let _c = p.offset(1)\n } }\n")
+}
+
+test "a type parameter pointee has no stride" {
+    assert_stride_rejected("offset over Ptr[T]",
+        "@trusted(audit: \"probe\")\nfn step[T](p: Ptr[T]) -> Ptr[T] \{ p.offset(1) }\nfn main() \{ }\n")
+}
