@@ -1,0 +1,2367 @@
+// How mono finds the generic instances a program reaches, keys and names each one, and records
+// the node types each instance body reads. The sections share one file so that the corpus builds
+// and links the compiler front end once for all of them.
+
+import lower_test_helpers.{rhs_of, fn_decl_of, assert_eq_str, probe}
+import cg_test_helpers.{cg_probe_compile}
+import mono.{
+    run_mono, instances, tid_in_instance, instance_of_type, node_tid_for_inst, MonoInstance,
+    instance_node_tids, iterator_route_module, instance_for_call, mark_instance_named,
+    named_instance_rows, set_named_instance_rows, program_calls_trace_log, program_spawns,
+    instance_of_poly_method,
+}
+import typecheck.{
+    tc_type_str, tc_call_bound_trait_args, check_types, TypeCheck, make_iterator_type,
+    make_list_type, make_range_type, make_set_type, TYPE_FLOAT, TYPE_INT, TYPE_STR, TYPE_U8,
+    iterator_route_name, lookup_named_type, get_struct_field_tid, tc_lookup_node_tid, type_kind,
+    TyKind, substitute_typevar_tid, tc_binder_key, tc_tid_binder, NO_BINDER_NODE,
+}
+import diagnostics.{Diag, diag_ice_count, diag_entries, diag_reset}
+import layout.{tid_of_node}
+import parser.{
+    node_count, node_kind, node_name, Parse, node_obj, node_methods, node_trait_name,
+    sublist_get, sublist_length, node_source_module, node_method, node_params, node_type_params,
+    node_body, node_left,
+}
+import ast.{NodeKind, NK_ALL, nk_tag, node_kind_name}
+import compiler.{compile_to_program}
+import lexer.{Lex}
+import cname.{c_poly_method_name}
+import std.fs
+import std.io
+
+// A call through a bound on a generic trait keeps the bound's arguments in the generic
+// body's own types (`X: Conv[Y]` keeps `Y`). Each instance of the body reads them at its
+// own type arguments, which is what picks one impl of a type that holds two instances.
+
+fn src_bound_argument() -> Str {
+    #"trait Conv[T] {
+    fn conv(self) -> T
+}
+
+type Foo { n: Int }
+
+impl Conv[Int] for Foo {
+    fn conv(self) -> Int { self.n }
+}
+
+impl Conv[Str] for Foo {
+    fn conv(self) -> Str { "foo {self.n}" }
+}
+
+fn via[Y, X: Conv[Y]](x: X) -> Y {
+    let bound_read = x.conv()
+    bound_read
+}
+
+fn main() {
+    let f = Foo { n: 3 }
+    let a = via[Int, Foo](f)
+    let b = via[Str, Foo](f)
+    let _keep = [a == 3, b == "foo 3"]
+}
+"#
+}
+
+// The bound's first argument, as each instance of `via` reads it, in table order.
+fn bound_arg_per_instance() -> List[Str] ! IO.Print {
+    let call = rhs_of("bound_read")
+    let via = fn_decl_of("via")
+    let args = tc_call_bound_trait_args(call)
+    let mut out: List[Str] = []
+    if args.len() != 1 { return out }
+    let table = instances()
+    let mut row = 0
+    while row < table.len() {
+        if table.get(row).unwrap().base_decl_node == via {
+            out.push(tc_type_str(tid_in_instance(row, args.get(0).unwrap())))
+        }
+        row = row + 1
+    }
+    out
+}
+
+test "each instance reads the bound's argument at its own type" {
+    with handler Diag {} {
+        run_mono(cg_probe_compile("build/mono_bound_arg.bl", src_bound_argument()))
+        let got = bound_arg_per_instance().sort()
+        assert_eq_str("per instance", got.join(" "), "Int Str")
+    }
+}
+
+// A field default is written over its struct's own type parameters, so a literal that
+// leaves the field out lowers it inside the struct's instance at the literal's type. The
+// pass answers which instance a type names; a plain type names none and reads typecheck.
+
+fn src_generic_type() -> Str {
+    #"type Box[T] { v: Option[T] = None }
+
+type Plain { n: Int = 1 }
+
+fn main() {
+    let a: Box[Int] = Box {}
+    let again: Box[Int] = Box {}
+    let b: Box[Str] = Box {}
+    let p = Plain {}
+    let n = 3
+    let _keep = [a.v.is_none(), again.v.is_none(), b.v.is_none(), p.n == n]
+}
+"#
+}
+
+fn instance_named_by(name: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        instance_of_type(tid_of_node(rhs_of(name)))
+    }
+}
+
+test "a generic struct type names the instance registered at its type arguments" {
+    with handler Diag {} {
+        let program = probe("mono_type_instance", src_generic_type())
+        run_mono(program)
+        let idx = instance_named_by("a")
+        assert(idx >= 0)
+        assert_eq_str("instance", tc_type_str(instances().get(idx).unwrap().inst_tid), "Box[Int]")
+    }
+}
+
+test "one generic type at two type arguments names two instances, and at one names one" {
+    with handler Diag {} {
+        let program = probe("mono_type_instance", src_generic_type())
+        run_mono(program)
+        let a = instance_named_by("a")
+        let b = instance_named_by("b")
+        assert(a >= 0)
+        assert(b >= 0)
+        assert(a != b)
+        assert_eq_str("same args", "{instance_named_by("again")}", "{a}")
+    }
+}
+
+test "a plain struct and a scalar name no instance" {
+    with handler Diag {} {
+        let program = probe("mono_type_instance", src_generic_type())
+        run_mono(program)
+        assert_eq_str("plain", "{instance_named_by("p")}", "-1")
+        assert_eq_str("scalar", "{instance_named_by("n")}", "-1")
+    }
+}
+
+// Box[T] declares its own T, and mk[T] declares another T of the same name. The
+// substitution must follow the binder that owns each use, not the spelling.
+fn probe_src_binder_identity() -> Str {
+    #"type Box[T] { val: T }
+fn mk[T](x: T) -> Box[T] { Box { val: x } }
+fn unbox[T](b: Box[T]) -> T { b.val }
+fn main() {
+    let bi = mk(1)
+    let bs = mk("s")
+    assert(unbox(bi) == 1)
+    assert(unbox(bs) == "s")
+}
+"#
+}
+
+fn find_fn(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// The parser numbers a body before the FnDef node that owns it, so the body node of
+// `decl` is the nearest node of `kind` below the declaration's own id.
+fn find_kind_before(kind: NodeKind, decl: Int) -> Int {
+    let mut i = decl - 1
+    while i >= 0 {
+        if node_kind(i) == kind { return i }
+        i = i - 1
+    }
+    -1
+}
+
+fn instances_of(decl: Int) -> List[MonoInstance] {
+    let mut out: List[MonoInstance] = []
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(inst) }
+    }
+    out
+}
+
+fn type_strs(decl: Int, node: Int) -> List[Str] {
+    with handler Diag {} {
+        let mut out: List[Str] = []
+        for inst in instances_of(decl) {
+            out.push(tc_type_str(node_tid_for_inst(inst, node)))
+        }
+        out
+    }
+}
+
+fn has(xs: List[Str], want: Str) -> Bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+test "each mk[T] instance sees Box literal under its own T" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_binder_identity_probe.bl"
+        fs.write(path, probe_src_binder_identity()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let mk = find_fn("mk")
+        assert(mk >= 0)
+        let box_lit = find_kind_before(NodeKind.StructLit, mk)
+        assert(box_lit >= 0)
+        let strs = type_strs(mk, box_lit)
+        if strs.len() != 2 {
+            io.println("FAIL: expected 2 mk instances, got {strs.len()}")
+        }
+        assert_eq(strs.len(), 2)
+        assert(has(strs, "Box[Int]"))
+        assert(has(strs, "Box[Str]"))
+    }
+}
+
+test "unbox[T] field access resolves through Box's own binder" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_binder_identity_probe2.bl"
+        fs.write(path, probe_src_binder_identity()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let unbox = find_fn("unbox")
+        assert(unbox >= 0)
+        let fa = find_kind_before(NodeKind.FieldAccess, unbox)
+        assert(fa >= 0)
+        let strs = type_strs(unbox, fa)
+        assert_eq(strs.len(), 2)
+        assert(has(strs, "Int"))
+        assert(has(strs, "Str"))
+        let mut inst_strs: List[Str] = []
+        for inst in instances_of(unbox) {
+            inst_strs.push(tc_type_str(inst.inst_tid))
+        }
+        assert(has(inst_strs, "Fn(Box[Int]) -> Int"))
+        assert(has(inst_strs, "Fn(Box[Str]) -> Str"))
+    }
+}
+
+// Inside a generic body a field reached through a binder typed by the type parameter
+// has no tid at the definition site: the receiver is an unbound T, which declares no
+// fields, so typecheck stamps nothing and is right not to. The tid exists only once an
+// instance says what T stands for, so the mono walk is what must record it.
+
+fn find_decl(kind: NodeKind, name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == kind && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// The field access `<recv>.<field>`, by the receiver's spelling so a probe that reaches
+// the same field through two binders still names one node.
+fn field_access_on(recv: Str, field: Str) -> Int {
+    let mut hit = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FieldAccess && node_name(i) == field {
+            let o = node_obj(i)
+            if o != -1 {
+                if node_kind(o) == NodeKind.Ident && node_name(o) == recv {
+                    if hit != -1 { return -1 }
+                    hit = i
+                }
+            }
+        }
+        i = i + 1
+    }
+    hit
+}
+
+
+fn one_instance(gname: Str) -> MonoInstance {
+    let decl = find_decl(NodeKind.FnDef, gname)
+    assert(decl >= 0)
+    let insts = instances_of(decl)
+    assert_eq(insts.len(), 1)
+    insts.get(0).unwrap()
+}
+
+fn run_probe(path: Str, src: Str) ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+    }
+}
+
+fn field_type_in(inst: MonoInstance, recv: Str, field: Str) -> Str {
+    with handler Diag {} {
+        let n = field_access_on(recv, field)
+        if n == -1 { return "<no such field access>" }
+        tc_type_str(node_tid_for_inst(inst, n))
+    }
+}
+
+test "the ticket shape: v.x inside handle_result[T] is Int in the SomeStruct instance" {
+    run_probe("build/mono_field_generic_binder_ticket.bl", #"type SomeStruct {
+    x: Int
+}
+
+fn handle_result[T](r: Result[T, Str]) -> Int {
+    match r {
+        Ok(v) => { return v.x }
+        Err(_m) => { return 0 }
+    }
+}
+
+fn main() {
+    let n = handle_result(Ok(SomeStruct { x: 10 }))
+    io.println("{n}")
+}
+"#)
+    let inst = one_instance("handle_result")
+    assert_eq(tc_type_str(inst.arg_tids), "(SomeStruct)")
+    assert_eq(field_type_in(inst, "v", "x"), "Int")
+}
+
+test "the field is read at the instance, so two instances answer two field types" {
+    run_probe("build/mono_field_generic_binder_two.bl", #"type IntBox {
+    v: Int
+}
+
+type StrBox {
+    v: Str
+}
+
+fn unbox[T](b: T) -> Int {
+    let _f = b.v
+    0
+}
+
+fn main() {
+    let _a = unbox(IntBox { v: 1 })
+    let _b = unbox(StrBox { v: "s" })
+    io.println("ok")
+}
+"#)
+    let decl = find_decl(NodeKind.FnDef, "unbox")
+    assert(decl >= 0)
+    let insts = instances_of(decl)
+    assert_eq(insts.len(), 2)
+    let mut seen: List[Str] = []
+    for inst in insts { seen.push(field_type_in(inst, "b", "v")) }
+    assert(seen.contains("Int"))
+    assert(seen.contains("Str"))
+}
+
+test "a generic struct's field is answered at the struct's own arguments" {
+    run_probe("build/mono_field_generic_binder_generic_struct.bl", #"type Cell[E] {
+    e: E
+}
+
+fn peek[T](c: T) -> Int {
+    let _f = c.e
+    0
+}
+
+fn main() {
+    let _a = peek(Cell { e: 7 })
+    io.println("ok")
+}
+"#)
+    let inst = one_instance("peek")
+    assert_eq(field_type_in(inst, "c", "e"), "Int")
+}
+
+test "a field reached on a ground receiver still comes from typecheck's stamp" {
+    run_probe("build/mono_field_generic_binder_ground.bl", #"type Pair {
+    a: Int
+}
+
+fn widen[T](t: T) -> Int {
+    let p = Pair { a: 3 }
+    let _u = t
+    p.a
+}
+
+fn main() {
+    let _n = widen(1)
+    io.println("ok")
+}
+"#)
+    let inst = one_instance("widen")
+    assert_eq(field_type_in(inst, "p", "a"), "Int")
+}
+
+// The declaring type and the using function each spell a binder `T`/`U`, and the using
+// function binds them to different types. A field's type must follow the binder of the
+// type that DECLARES the field, carried through the receiver's type argument -- never the
+// same-spelled binder of the function that reads the field.
+fn probe_src_field_type() -> Str {
+    #"type Box[T] { val: T }
+type Crate[T] { items: List[T] }
+fn field_of[T, U](b: Box[U], x: T) -> U { b.val }
+fn items_of[T, U](c: Crate[U], x: T) -> List[U] { c.items }
+fn id[T](x: T) -> T { x }
+fn id_of[T, U](b: Box[U], x: T) -> U { id(b.val) }
+fn main() {
+    let b = Box { val: "s" }
+    let c = Crate { items: ["s"] }
+    assert(field_of(b, 1) == "s")
+    assert(items_of(c, 1).len() == 1)
+    assert(id_of(b, 1) == "s")
+}
+"#
+}
+
+
+
+fn assert_type(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got '{got}' want '{want}'") }
+    assert_eq(got, want)
+}
+
+fn only_instance_of(decl: Int) -> MonoInstance ! IO.Print {
+    let mut out: List[MonoInstance] = []
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(inst) }
+    }
+    if out.len() != 1 {
+        io.println("FAIL: expected 1 instance of decl {decl}, got {out.len()}")
+    }
+    assert_eq(out.len(), 1)
+    out.get(0).unwrap()
+}
+
+fn build_probe_field_type(path: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, probe_src_field_type()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+test "scalar field reads through the receiver's type argument" {
+    with handler Diag {} {
+        let _ = build_probe_field_type("build/mono_field_binder_scalar_probe.bl")
+        let f = find_fn("field_of")
+        assert(f >= 0)
+        let fa = find_kind_before(NodeKind.FieldAccess, f)
+        assert(fa >= 0)
+        let inst = only_instance_of(f)
+        assert_type("field_of signature", tc_type_str(inst.inst_tid), "Fn(Box[Str], Int) -> Str")
+        assert_type("b.val", tc_type_str(node_tid_for_inst(inst, fa)), "Str")
+    }
+}
+
+test "list-typed field reads through the receiver's type argument" {
+    with handler Diag {} {
+        let _ = build_probe_field_type("build/mono_field_binder_list_probe.bl")
+        let f = find_fn("items_of")
+        assert(f >= 0)
+        let fa = find_kind_before(NodeKind.FieldAccess, f)
+        assert(fa >= 0)
+        let inst = only_instance_of(f)
+        assert_type("items_of signature", tc_type_str(inst.inst_tid), "Fn(Crate[Str], Int) -> List[Str]")
+        assert_type("c.items", tc_type_str(node_tid_for_inst(inst, fa)), "List[Str]")
+    }
+}
+
+// A wrong field type does not stop at the node table: it decides which instance of the
+// callee the argument reaches, so the call would be lowered to a monomorphic function of
+// the wrong type.
+test "a generic call taking the field reaches the field's own instance" {
+    let _ = build_probe_field_type("build/mono_field_binder_callee_probe.bl")
+    let idf = find_fn("id")
+    assert(idf >= 0)
+    let inst = only_instance_of(idf)
+    assert_type("id instance", tc_type_str(inst.inst_tid), "Fn(Str) -> Str")
+}
+
+test "the body's own tid agrees with the instance signature's return" {
+    with handler Diag {} {
+        let _ = build_probe_field_type("build/mono_field_binder_body_probe.bl")
+        let f = find_fn("field_of")
+        let body = find_kind_before(NodeKind.Block, f)
+        assert(body >= 0)
+        let inst = only_instance_of(f)
+        assert_type("field_of body", tc_type_str(node_tid_for_inst(inst, body)), "Str")
+    }
+}
+
+// One program holding every instance shape the pass registers: a generic function
+// instantiated twice, a generic struct reached through it, and a per-element impl on
+// List. An instance is identified by its declaration node together with its argument
+// tuple, and the recorded node types hang off that identity, so two instances of one
+// body must answer the same body node differently.
+fn probe_src_instance_key() -> Str {
+    #"type Box[T] { val: T }
+trait Tagged[T] {
+    fn first_tag(self) -> T
+}
+impl[T] Tagged[T] for List[T] {
+    fn first_tag(self) -> T { self.get(0).unwrap() }
+}
+fn wrap[T](x: T) -> Box[T] { Box { val: x } }
+fn main() {
+    let bi = wrap(1)
+    let bs = wrap("s")
+    assert(bi.val == 1)
+    assert(bs.val == "s")
+    assert([1, 2].first_tag() == 1)
+    assert(["a"].first_tag() == "a")
+}
+"#
+}
+
+
+// The impl block's own method node, which is a different FnDef from the same-named
+// declaration in the trait.
+fn find_impl_method(trait_name: Str, method: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.ImplBlock && node_trait_name(i) == trait_name {
+            let ms = node_methods(i)
+            let mut j = 0
+            while j < sublist_length(ms) {
+                let m = sublist_get(ms, j)
+                if node_name(m) == method { return m }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn find_type_def(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+
+
+
+
+fn build_probe_instance_key() ! FS.Delete, Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_instance_key_probe.bl"
+        fs.write(path, probe_src_instance_key()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+    }
+}
+
+test "no two instances share one declaration-and-arguments identity" {
+    build_probe_instance_key()
+    let all = instances()
+    assert(all.len() >= 5)
+    let mut seen: Map[Str, Int] = Map()
+    for inst in all {
+        let key = "{inst.base_decl_node}/{inst.arg_tids}"
+        if seen.contains_key(key) {
+            io.println("FAIL: two instances share the identity {key}: {inst.c_name}")
+        }
+        assert(!seen.contains_key(key))
+        seen.insert(key, 1)
+    }
+}
+
+test "two instances of one body answer the same node differently" {
+    build_probe_instance_key()
+    let wrap = find_fn("wrap")
+    assert(wrap >= 0)
+    let lit = find_kind_before(NodeKind.StructLit, wrap)
+    assert(lit >= 0)
+    let strs = type_strs(wrap, lit)
+    assert_eq(strs.len(), 2)
+    assert(has(strs, "Box[Int]"))
+    assert(has(strs, "Box[Str]"))
+}
+
+test "a poly-impl method instance is keyed on the method, not the impl's receiver type" {
+    build_probe_instance_key()
+    let m = find_impl_method("Tagged", "first_tag")
+    let box_decl = find_type_def("Box")
+    assert(m >= 0)
+    assert(box_decl >= 0)
+    assert(m != box_decl)
+    let insts = instances_of(m)
+    assert_eq(insts.len(), 2)
+    for inst in insts {
+        assert_eq(inst.base_decl_node, m)
+    }
+    let mut sigs: List[Str] = []
+    for inst in insts {
+        sigs.push(tc_type_str(inst.inst_tid))
+    }
+    assert(has(sigs, "Fn(List[Int]) -> Int"))
+    assert(has(sigs, "Fn(List[Str]) -> Str"))
+}
+
+test "the struct instances reached through the generic body stay separate" {
+    build_probe_instance_key()
+    let box_decl = find_type_def("Box")
+    let insts = instances_of(box_decl)
+    assert_eq(insts.len(), 2)
+    let mut args: List[Str] = []
+    for inst in insts {
+        args.push(tc_type_str(inst.arg_tids))
+    }
+    assert(has(args, "(Int)"))
+    assert(has(args, "(Str)"))
+}
+
+// The pass keeps, for each instance, the type each node of the generic body has at that
+// instance. A reader that writes C from the whole list must get the same list on every
+// build, so the list comes in node order, and each node reads the type of its own instance.
+
+fn src_instance_lists() -> Str {
+    #"fn twice[T](x: T) -> List[T] {
+    let pair = [x, x]
+    pair
+}
+
+fn main() {
+    let _a = twice(1)
+    let _b = twice("s")
+}
+"#
+}
+
+fn instance_at(base: Int, arg: Str) -> Int {
+    let table = instances()
+    let mut row = 0
+    while row < table.len() {
+        let inst = table.get(row).unwrap()
+        if inst.base_decl_node == base && tc_type_str(inst.inst_tid).contains(arg) { return row }
+        row = row + 1
+    }
+    -1
+}
+
+fn tid_listed_for(row: Int, node: Int) -> Int {
+    for (n, tid) in instance_node_tids(row) {
+        if n == node { return tid }
+    }
+    -1
+}
+
+test "an instance lists its nodes in ascending node order" {
+    with handler Diag {} {
+        let program = probe("mono_node_order", src_instance_lists())
+        run_mono(program)
+        let row = instance_at(fn_decl_of("twice"), "Int")
+        assert(row >= 0)
+        let listed = instance_node_tids(row)
+        assert(listed.len() > 0)
+        let mut i = 1
+        while i < listed.len() {
+            let (prev, _) = listed.get(i - 1).unwrap()
+            let (node, _) = listed.get(i).unwrap()
+            assert(prev < node)
+            i = i + 1
+        }
+    }
+}
+
+test "one body node reads the type of each instance it is listed in" {
+    with handler Diag {} {
+        let program = probe("mono_node_order", src_instance_lists())
+        run_mono(program)
+        let base = fn_decl_of("twice")
+        let pair = rhs_of("pair")
+        assert_eq_str("at Int", tc_type_str(tid_listed_for(instance_at(base, "Int"), pair)), "List[Int]")
+        assert_eq_str("at Str", tc_type_str(tid_listed_for(instance_at(base, "Str"), pair)), "List[Str]")
+    }
+}
+
+// A mono instance IS its C name: the name is what the unit defines the instance under, so
+// two instances of one declaration that mangle to one name are one definition emitted
+// twice. A container's element types do not survive mangling -- every Map erases to the
+// same bare `map` -- so two calls whose only difference is the element type reach the same
+// name and must reach the same instance. The pass must key on the name it will emit, not
+// on the argument list it was registered with.
+
+fn wrap_probe_src() -> Str {
+    #"fn pwrap[T](x: T) -> (T, Int) { (x, 1) }
+fn main() {
+    let mut pw_ms: Map[Str, Int] = Map()
+    pw_ms.insert("a", 1)
+    let mut pw_mib: Map[Int, Bool] = Map()
+    pw_mib.insert(1, true)
+    let ts = pwrap(pw_ms)
+    let tib = pwrap(pw_mib)
+    assert(ts.1 + tib.1 == 2)
+}
+"#
+}
+
+fn tuple_probe_src() -> Str {
+    #"fn ptake[T](t: (T, Int)) -> Int { t.1 }
+fn main() {
+    let mut pt_ms: Map[Str, Int] = Map()
+    pt_ms.insert("a", 1)
+    let mut pt_mib: Map[Int, Bool] = Map()
+    pt_mib.insert(1, true)
+    assert(ptake((pt_ms, 1)) + ptake((pt_mib, 2)) == 3)
+}
+"#
+}
+
+fn case_probe_src() -> Str {
+    #"fn qcase[T](x: T) -> Int { 1 }
+fn main() {
+    let qc_li: List[Int] = [1]
+    let qc_lb: List[Bool] = [true]
+    let mut qc_ms: Map[Str, Int] = Map()
+    qc_ms.insert("a", 1)
+    assert(qcase(qc_li) + qcase(qc_lb) + qcase(qc_ms) == 3)
+}
+"#
+}
+
+
+
+// The count of instances that share their C name with an earlier one. Zero is the
+// invariant; anything else is a redefinition in the emitted unit.
+fn duplicate_name_count(insts: List[MonoInstance]) -> Int {
+    let mut seen: List[Str] = []
+    let mut dups = 0
+    for inst in insts {
+        let mut hit = 0
+        for s in seen {
+            if s == inst.c_name { hit = 1 }
+        }
+        if hit == 1 { dups = dups + 1 }
+        seen.push(inst.c_name)
+    }
+    dups
+}
+
+test "two element types that mangle to one name reach one instance" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_name_dedup_wrap_probe.bl"
+        fs.write(path, wrap_probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let decl = find_fn("pwrap")
+        assert(decl >= 0)
+        let insts = instances_of(decl)
+        for inst in insts {
+            io.println("instance {inst.c_name} args={tc_type_str(inst.arg_tids)}")
+        }
+        assert_eq(duplicate_name_count(insts), 0)
+    }
+}
+
+test "a container inside a tuple argument does not split one name in two" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_name_dedup_tuple_probe.bl"
+        fs.write(path, tuple_probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let decl = find_fn("ptake")
+        assert(decl >= 0)
+        let insts = instances_of(decl)
+        for inst in insts {
+            io.println("instance {inst.c_name} args={tc_type_str(inst.arg_tids)}")
+        }
+        assert_eq(duplicate_name_count(insts), 0)
+    }
+}
+
+// The name of the one instance whose arguments spell this tid, or "" when no instance
+// of the declaration has them. Reading the name back by argument list is what lets a
+// row state the whole symbol instead of counting collisions.
+fn name_for_args(decl: Int, args: Str) -> Str {
+    for inst in instances() {
+        if inst.base_decl_node == decl && tc_type_str(inst.arg_tids) == args { return inst.c_name }
+    }
+    ""
+}
+
+fn assert_name(label: Str, got: Str, want: Str) {
+    assert(got == want, "{label}: got '{got}' want '{want}'")
+}
+
+// Two positions, two cases. A container's own tag is spelled the way the outermost tag
+// is spelled, and every element under it the way an inner one is, which is how the
+// symbol keeps the element the C type drops without renaming anything that already
+// exists. The `_1` is the mono escape for a literal underscore, so `_0` stays the one
+// thing that starts an argument: read `_0List_1int` as argument 0, `List_int`.
+test "a symbol spells its container tag at the top case and every element at the inner one" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_name_symbol_case_probe.bl"
+        fs.write(path, case_probe_src()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let decl = find_fn("qcase")
+        assert(decl >= 0)
+        assert_name("List[Int]", name_for_args(decl, "(List[Int])"), "blink_2qcase_0List_1int")
+        assert_name("List[Bool]", name_for_args(decl, "(List[Bool])"), "blink_2qcase_0List_1bool")
+        assert_name("Map[Str, Int]", name_for_args(decl, "(Map[Str, Int])"), "blink_2qcase_0Map_1str_1int")
+    }
+}
+
+// An Iterator method call, and `into_iter` on a List, Set, Str or range, stands for a private
+// fn of std.iter. Mono must register the instance of that generic, found by module and name,
+// so a program's own fn of the same name never takes the route over.
+
+fn find_decl_in(module: Str, name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name && node_source_module(i) == module { return i }
+        i = i + 1
+    }
+    -1
+}
+
+
+
+test "each receiver names its std.iter fn, or nothing" {
+    // The type pool is filled by a typecheck run, so one runs before any tid is made.
+    run_probe("build/mono_iter_route_names.bl", "fn main() \{\n}\n")
+    let it = make_iterator_type(TYPE_INT)
+    let xs = make_list_type(TYPE_INT)
+    assert_eq(iterator_route_module(), "std_iter")
+    assert_eq(iterator_route_name(it, "map"), "iter_map")
+    assert_eq(iterator_route_name(it, "collect"), "iter_collect")
+    assert_eq(iterator_route_name(xs, "into_iter"), "iter_from_list")
+    assert_eq(iterator_route_name(make_set_type(TYPE_INT), "into_iter"), "iter_from_set")
+    assert_eq(iterator_route_name(TYPE_STR, "into_iter"), "iter_from_str")
+    assert_eq(iterator_route_name(it, "into_iter"), "")
+    assert_eq(iterator_route_name(xs, "map"), "")
+    assert_eq(iterator_route_name(it, "push"), "")
+}
+
+test "a range of an integer bound names the one range fn, and a range of any other bound names nothing" {
+    run_probe("build/mono_iter_route_range_names.bl", "fn main() \{\n}\n")
+    assert_eq(iterator_route_name(make_range_type(TYPE_INT), "into_iter"), "iter_from_range")
+    assert_eq(iterator_route_name(make_range_type(TYPE_U8), "into_iter"), "iter_from_range")
+    assert_eq(iterator_route_name(make_range_type(TYPE_FLOAT), "into_iter"), "")
+    assert_eq(iterator_route_name(make_range_type(TYPE_STR), "into_iter"), "")
+    assert_eq(iterator_route_name(make_range_type(TYPE_INT), "map"), "")
+}
+
+test "into_iter on a range registers its walk at the range's bound" {
+    run_probe("build/mono_iter_route_range.bl", #"fn main() {
+    let lo: U8 = 1
+    let _n = (lo..=4).into_iter().count()
+}
+"#)
+    let walk = instances_of(find_decl_in(iterator_route_module(), "iter_from_range"))
+    assert(walk.len() >= 1)
+    let mut shown: List[Str] = []
+    for w in walk { shown.push(tc_type_str(w.arg_tids)) }
+    assert(shown.contains("(U8)"), shown.join(", "))
+}
+
+test "a chain registers one instance of each routed generic" {
+    run_probe("build/mono_iter_route_chain.bl", #"fn main() {
+    let xs = [1, 2, 3]
+    let _n = xs.into_iter().map(fn(v: Int) -> Str { "{v}" }).collect().len()
+}
+"#)
+    let src = instances_of(find_decl_in(iterator_route_module(), "iter_from_list"))
+    assert_eq(src.len(), 1)
+    assert_eq(tc_type_str(src.get(0).unwrap().arg_tids), "(Int)")
+    let map = instances_of(find_decl_in(iterator_route_module(), "iter_map"))
+    assert_eq(map.len(), 1)
+    assert_eq(tc_type_str(map.get(0).unwrap().arg_tids), "(Int, Str)")
+    let out = instances_of(find_decl_in(iterator_route_module(), "iter_collect"))
+    assert_eq(out.len(), 1)
+    assert_eq(tc_type_str(out.get(0).unwrap().arg_tids), "(Str)")
+}
+
+test "a user fn spelled like a routed generic does not take the route" {
+    run_probe("build/mono_iter_route_user_twin.bl", #"fn iter_count[T](xs: List[T]) -> Int { xs.len() + 100 }
+fn main() {
+    let xs = [1, 2]
+    let _n = xs.into_iter().count()
+}
+"#)
+    let routed = instances_of(find_decl_in(iterator_route_module(), "iter_count"))
+    assert_eq(routed.len(), 1)
+    let mut twin = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == "iter_count" && node_source_module(i) != iterator_route_module() { twin = i }
+        i = i + 1
+    }
+    assert(twin >= 0)
+    assert_eq(instances_of(twin).len(), 0)
+}
+
+// A List HOF method call (`xs.map(f)`) resolves to the standard library generic
+// `list_map`; the mono pass must register an instance of that generic for the call,
+// exactly as it does for `fold`, `any`, `all` and `for_each`.
+
+fn method_calls(method: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+
+
+
+test "the ticket shape: xs.map(f) registers one list_map instance over (Int, Int)" {
+    run_probe("build/mono_hof_map_ticket.bl", #"fn main() {
+    let xs = [1, 2, 3]
+    let m = xs.map(fn(v: Int) -> Int { v * 2 })
+    let _k = m.len()
+}
+"#)
+    let inst = one_instance("list_map")
+    assert_eq(tc_type_str(inst.arg_tids), "(Int, Int)")
+    let calls = method_calls("map")
+    assert_eq(calls.len(), 1)
+    let idx = instance_for_call(-1, calls.get(0).unwrap())
+    assert(idx >= 0)
+    assert_eq(instances().get(idx).unwrap().c_name, inst.c_name)
+}
+
+test "map solves U from the closure's return type, not from T" {
+    run_probe("build/mono_hof_map_to_str.bl", #"fn main() {
+    let xs = [1, 2, 3]
+    let s = xs.map(fn(v: Int) -> Str { "{v}" })
+    let _k = s.len()
+}
+"#)
+    let inst = one_instance("list_map")
+    assert_eq(tc_type_str(inst.arg_tids), "(Int, Str)")
+}
+
+test "filter registers one list_filter instance over the element type" {
+    run_probe("build/mono_hof_filter.bl", #"fn main() {
+    let xs = ["a", "bb"]
+    let f = xs.filter(fn(v: Str) -> Bool { v.len() > 1 })
+    let _k = f.len()
+}
+"#)
+    let inst = one_instance("list_filter")
+    assert_eq(tc_type_str(inst.arg_tids), "(Str)")
+}
+
+test "every method of the sealed list HOF family registers its generic" {
+    run_probe("build/mono_hof_family.bl", #"fn main() {
+    let xs = [1, 2, 3]
+    let _m = xs.map(fn(v: Int) -> Int { v + 1 }).len()
+    let _f = xs.filter(fn(v: Int) -> Bool { v > 1 }).len()
+    let _s = xs.fold(0, fn(a: Int, b: Int) -> Int { a + b })
+    let _a = xs.any(fn(v: Int) -> Bool { v > 2 })
+    let _b = xs.all(fn(v: Int) -> Bool { v > 0 })
+    xs.for_each(fn(v: Int) -> Void { let _ = v })
+}
+"#)
+    assert_eq(tc_type_str(one_instance("list_map").arg_tids), "(Int, Int)")
+    assert_eq(tc_type_str(one_instance("list_filter").arg_tids), "(Int)")
+    assert_eq(tc_type_str(one_instance("list_fold").arg_tids), "(Int, Int)")
+    assert_eq(tc_type_str(one_instance("list_any").arg_tids), "(Int)")
+    assert_eq(tc_type_str(one_instance("list_all").arg_tids), "(Int)")
+    assert_eq(tc_type_str(one_instance("list_for_each").arg_tids), "(Int)")
+}
+
+test "two map calls at the same types share one instance, a third type adds one" {
+    run_probe("build/mono_hof_map_dedup.bl", #"fn main() {
+    let xs = [1, 2, 3]
+    let _a = xs.map(fn(v: Int) -> Int { v + 1 }).len()
+    let _b = xs.map(fn(v: Int) -> Int { v + 2 }).len()
+    let _c = xs.map(fn(v: Int) -> Bool { v > 1 }).len()
+}
+"#)
+    let decl = find_decl(NodeKind.FnDef, "list_map")
+    assert(decl >= 0)
+    let insts = instances_of(decl)
+    assert_eq(insts.len(), 2)
+    let mut names: List[Str] = []
+    for inst in insts { names.push(tc_type_str(inst.arg_tids)) }
+    assert(names.contains("(Int, Int)"))
+    assert(names.contains("(Int, Bool)"))
+}
+
+test "a user method named map on a struct receiver registers no list_map instance" {
+    run_probe("build/mono_hof_map_user_struct.bl", #"type Box { v: Int }
+impl Box {
+    fn map(self, f: fn(Int) -> Int) -> Box { Box { v: f(self.v) } }
+}
+fn main() {
+    let b = Box { v: 1 }
+    let _c = b.map(fn(v: Int) -> Int { v + 1 }).v
+}
+"#)
+    let decl = find_decl(NodeKind.FnDef, "list_map")
+    assert(decl >= 0)
+    assert_eq(instances_of(decl).len(), 0)
+}
+
+// Each `Holder { m: Map() }` infers its V through a fresh metavar. The metavar binds
+// later, so the pool holds one `Holder[Map[Key, ?n]]` entry per construction site. The
+// pass must key on the solved type, not on the entry: one instance per printed type.
+fn probe_src_metavar_canon() -> Str {
+    #"@derive(Hash, Eq)
+type Key { id: Int }
+type Holder[V] { m: Map[Key, V] }
+fn main() {
+    let a = Holder { m: Map() }
+    a.m.insert(Key { id: 1 }, "one")
+    let b = Holder { m: Map() }
+    b.m.insert(Key { id: 2 }, "two")
+    let c = Holder { m: Map() }
+    c.m.insert(Key { id: 3 }, "three")
+    let d = Holder { m: Map() }
+    d.m.insert(Key { id: 4 }, 4)
+    assert(a.m.len() + b.m.len() + c.m.len() + d.m.len() == 4)
+}
+"#
+}
+
+fn find_type(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+
+test "metavar-inferred struct args collapse to one instance per solved type" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_metavar_canon_probe.bl"
+        fs.write(path, probe_src_metavar_canon()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let holder = find_type("Holder")
+        assert(holder >= 0)
+        let insts = instances_of(holder)
+        for inst in insts {
+            io.println("instance {inst.c_name} args={tc_type_str(inst.arg_tids)}")
+        }
+        assert_eq(insts.len(), 2)
+        let mut seen_str = 0
+        let mut seen_int = 0
+        for inst in insts {
+            let s = tc_type_str(inst.arg_tids)
+            assert(!s.contains("?"))
+            if s.contains("Str") { seen_str = seen_str + 1 }
+            if s.contains("Int") { seen_int = seen_int + 1 }
+        }
+        assert_eq(seen_str, 1)
+        assert_eq(seen_int, 1)
+    }
+}
+
+// A method inside a polymorphic impl may declare type parameters of its own, on top of the
+// binder the impl header carries. Both are chosen before the body can be emitted — the impl
+// binder by the receiver, the method binders by the call — so the instance the pass records
+// has to carry BOTH, as one argument tuple, under the one name producer that names every
+// poly-impl method. Registering only the element binder left the method's own parameters
+// standing as type variables, which is the same erasure a non-poly impl had.
+
+fn src_one_call() -> Str {
+    #"trait Tagger[T] { fn tag[U](self, label: U, extra: T) -> U }
+
+impl[T] Tagger[T] for List[T] {
+    fn tag[U](_self, label: U, _extra: T) -> U { label }
+}
+
+fn main() {
+    let xs: List[Int] = [1, 2]
+    let a = xs.tag("s", 9)
+    let _keep = a
+}
+"#
+}
+
+fn src_two_receivers() -> Str {
+    #"trait Tagger[T] { fn tag[U](self, label: U, extra: T) -> U }
+
+impl[T] Tagger[T] for List[T] {
+    fn tag[U](_self, label: U, _extra: T) -> U { label }
+}
+
+fn main() {
+    let xs: List[Int] = [1, 2]
+    let ys: List[Str] = ["a"]
+    let a = xs.tag("s", 9)
+    let b = ys.tag(7, "z")
+    let _keep = a
+    let _kept = b
+}
+"#
+}
+
+fn src_never_called_method_own() -> Str {
+    #"trait Tagger[T] { fn tag[U](self, label: U, extra: T) -> U }
+
+impl[T] Tagger[T] for List[T] {
+    fn tag[U](_self, label: U, _extra: T) -> U { label }
+}
+
+fn main() {
+    let xs: List[Int] = [1, 2]
+    let _keep = xs.len()
+}
+"#
+}
+
+fn src_no_own_binder() -> Str {
+    #"trait Sizer[T] { fn measure(self, extra: T) -> Int }
+
+impl[T] Sizer[T] for List[T] {
+    fn measure(_self, _extra: T) -> Int { 1 }
+}
+
+fn main() {
+    let xs: List[Int] = [1, 2]
+    let n = xs.measure(3)
+    let _keep = n
+}
+"#
+}
+
+fn impl_method_method_own(program: Int, mname: Str) -> Int {
+    let impls_sl = node_methods(program)
+    let mut i = 0
+    while i < sublist_length(impls_sl) {
+        let im = sublist_get(impls_sl, i)
+        let ms = node_methods(im)
+        let mut j = 0
+        while j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            if node_name(m) == mname { return m }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn param_named(m: Int, pname: Str) -> Int {
+    let ps = node_params(m)
+    let mut i = 0
+    while i < sublist_length(ps) {
+        let p = sublist_get(ps, i)
+        if node_name(p) == pname { return p }
+        i = i + 1
+    }
+    -1
+}
+
+fn arg_tuples_for(decl: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(tc_type_str(inst.arg_tids)) }
+    }
+    out
+}
+
+fn names_for(decl: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(inst.c_name) }
+    }
+    out
+}
+
+fn instance_for(decl: Int, args: Str) -> Int {
+    let mut i = 0
+    for inst in instances() {
+        if inst.base_decl_node == decl && tc_type_str(inst.arg_tids) == args { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn report(label: Str, decl: Int) ! IO.Print {
+    io.println("FAIL: {label}: instances for the method declaration:")
+    for a in arg_tuples_for(decl) { io.println("  {a}") }
+}
+
+// The element binder comes first because the impl header binds it first; the method's own
+// binders follow in the order the method declares them.
+test "an element binder and a method's own binder register as one argument tuple" {
+    with handler Diag {} {
+        let program = probe("mono_poly_own_tp_one", src_one_call())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "tag")
+        assert(decl != -1)
+        let got = arg_tuples_for(decl)
+        if got.len() != 1 { report("one instance", decl) }
+        assert(got.len() == 1)
+        assert_eq_str("argument tuple", got.get(0).unwrap(), "(Int, Str)")
+    }
+}
+
+test "the instance gives the method's own parameter its substituted type" {
+    with handler Diag {} {
+        let program = probe("mono_poly_own_tp_params", src_one_call())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "tag")
+        let idx = instance_for(decl, "(Int, Str)")
+        if idx < 0 { report("instance present", decl) }
+        assert(idx >= 0)
+        let inst = instances().get(idx).unwrap()
+        assert_eq_str("param label", tc_type_str(node_tid_for_inst(inst, param_named(decl, "label"))), "Str")
+    }
+}
+
+// Two receivers at different elements and different labels are four choices, not two, and
+// every one of them belongs to the key.
+test "two receivers at different elements register two instances" {
+    with handler Diag {} {
+        let program = probe("mono_poly_own_tp_two", src_two_receivers())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "tag")
+        let got = arg_tuples_for(decl)
+        if got.len() != 2 { report("two instances", decl) }
+        assert(got.len() == 2)
+        assert(instance_for(decl, "(Int, Str)") >= 0)
+        assert(instance_for(decl, "(Str, Int)") >= 0)
+    }
+}
+
+// One producer names every instance, so no two instances of one declaration can share a
+// symbol and the element is part of the name as much as the method's own argument is.
+test "each instance is named once and the names differ" {
+    with handler Diag {} {
+        let program = probe("mono_poly_own_tp_names", src_two_receivers())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "tag")
+        let got = names_for(decl)
+        if got.len() != 2 { report("two names", decl) }
+        assert(got.len() == 2)
+        let a = got.get(0).unwrap()
+        let b = got.get(1).unwrap()
+        if a == b { io.println("FAIL: both instances are named '{a}'") }
+        assert(a != b)
+    }
+}
+
+// The control against over-correction: a poly-impl method that declares no binders of its
+// own is keyed by the element alone, as it always was.
+test "a poly-impl method with no binders of its own is still keyed by the element alone" {
+    with handler Diag {} {
+        let program = probe("mono_poly_no_own_tp", src_no_own_binder())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "measure")
+        assert(decl != -1)
+        let got = arg_tuples_for(decl)
+        if got.len() != 1 { report("one instance", decl) }
+        assert(got.len() == 1)
+        assert_eq_str("argument tuple", got.get(0).unwrap(), "(Int)")
+    }
+}
+
+// A template with no call is not a body.
+test "a poly-impl method with its own type parameter and no call registers no instance" {
+    with handler Diag {} {
+        let program = probe("mono_poly_own_tp_none", src_never_called_method_own())
+        run_mono(program)
+        let decl = impl_method_method_own(program, "tag")
+        let got = arg_tuples_for(decl)
+        if got.len() != 0 { report("no instance", decl) }
+        assert(got.len() == 0)
+    }
+}
+
+// The instance table carries one mark per instance: whether the codegen unit being written
+// named it. A unit starts with none marked, a mark is set once however often it is set, and
+// a lowering that is thrown away can put back exactly the marks it found.
+
+fn load_probe(path: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Delete, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, #"fn id[T](x: T) -> T { x }
+fn main() {
+    assert(id(1) == 1)
+    assert(id("a") == "a")
+    assert(id(true))
+}
+"#).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+    }
+}
+
+test "no instance is marked until a unit names one" {
+    load_probe("build/mono_named_marks_none_probe.bl")
+    assert(instances().len() >= 3)
+    assert_eq(named_instance_rows(), [])
+}
+
+test "a mark set twice reads once, and marks read in table order" {
+    load_probe("build/mono_named_marks_order_probe.bl")
+    mark_instance_named(2)
+    mark_instance_named(0)
+    mark_instance_named(2)
+    assert_eq(named_instance_rows(), [0, 2])
+    assert(instances().get(2).unwrap().unit_named)
+    assert(!instances().get(1).unwrap().unit_named)
+}
+
+test "setting the marks replaces them, and setting none clears them" {
+    load_probe("build/mono_named_marks_set_probe.bl")
+    mark_instance_named(0)
+    mark_instance_named(1)
+    set_named_instance_rows([2])
+    assert_eq(named_instance_rows(), [2])
+    set_named_instance_rows([])
+    assert_eq(named_instance_rows(), [])
+}
+
+fn probe_src_node_tid() -> Str {
+    #"fn id[T](x: T) -> T { x }
+fn never_called[T](x: T) -> T { x }
+fn main() {
+    assert(id(1) == 1)
+}
+"#
+}
+
+
+fn first_instance_of(decl: Int) -> MonoInstance ! IO.Print {
+    for inst in instances() {
+        if inst.base_decl_node == decl { return inst }
+    }
+    io.println("FAIL: no instance for decl {decl}")
+    assert(false)
+    instances().get(0).unwrap()
+}
+
+test "node outside the instance's body is an ICE, not a guess" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_node_tid_ice_probe.bl"
+        fs.write(path, probe_src_node_tid()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let id = find_fn("id")
+        let nc = find_fn("never_called")
+        assert(id >= 0)
+        assert(nc >= 0)
+        let inst = first_instance_of(id)
+        let before = diag_ice_count
+        let got = node_tid_for_inst(inst, node_body(nc))
+        assert_eq(got, -1)
+        assert_eq(diag_ice_count, before + 1)
+    }
+}
+
+test "node inside the instance's body answers without an ICE" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_node_tid_ok_probe.bl"
+        fs.write(path, probe_src_node_tid()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let id = find_fn("id")
+        let inst = first_instance_of(id)
+        let before = diag_ice_count
+        let got = node_tid_for_inst(inst, node_body(id))
+        assert(got >= 0)
+        assert_eq(diag_ice_count, before)
+    }
+}
+
+test "the program node itself is outside every instance" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_node_tid_prog_probe.bl"
+        fs.write(path, probe_src_node_tid()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let inst = first_instance_of(find_fn("id"))
+        let before = diag_ice_count
+        let got = node_tid_for_inst(inst, program)
+        assert_eq(got, -1)
+        assert_eq(diag_ice_count, before + 1)
+    }
+}
+
+// One program that produces every NodeKind the parser can build. The pass walks it
+// with no ICE, which is what proves the walk's match has no unhandled arm.
+fn probe_src_nodekind_coverage() -> Str {
+    #"import std.list
+@derive(Eq)
+type Point { x: Int, y: Int }
+type Shape { Circle { r: Int }, Dot }
+type Errno { Errno(Int) }
+trait Show {
+    type Out
+    fn show(self) -> Str
+}
+impl Show for Point {
+    type Out = Str
+    fn show(self) -> Str { "p" }
+}
+effect Metrics {
+    effect Emit {
+        fn counter(name: Str)
+    }
+}
+const banner: Str = #embed("mono_nodekind_embed.txt")
+fn id[T](x: T) -> T { x }
+fn named(-- a: Int, b: Int) -> Int { a + b }
+fn ret_early(x: Int) -> Int {
+    if x > 0 { return 1 }
+    0
+}
+fn main() {
+    let i = 1
+    let f = 1.5
+    let b = true
+    let c = 'c'
+    let s = "s {i}"
+    let t = (1, "a")
+    let l: List[Int] = [1, 2, 3]
+    let p = Point { x: 1, y: 2 }
+    let p2 = Point { x: 3, ..p }
+    let fx = p2.x
+    let ix = l[0]
+    let r = 0..3
+    let mut rn = 0
+    for _x in r { rn = rn + 1 }
+    let neg = -i
+    let nb = !b
+    let v = if b { 1 } else { 2 }
+    let m = match ix {
+        0 => 0
+        1 | 2 => 1
+        3..5 => 2
+        _ => 3
+    }
+    let ms = match s {
+        "s" => 1
+        _ => 0
+    }
+    match t {
+        (a, _) => { assert(a == 1) }
+    }
+    match p {
+        Point { x, y: _ } => { assert(x == 1) }
+    }
+    match Shape.Dot {
+        Shape.Circle { r } => { assert(r == 0) }
+        Shape.Dot => {}
+    }
+    match l {
+        [first, ...] => { assert(first == 1) }
+        _ => {}
+    }
+    let whole = match i {
+        w as 1 => w
+        _ => 0
+    }
+    let add = fn(a: Int) -> Int { a + 1 }
+    let mut acc = 0
+    acc = acc + 1
+    acc += 1
+    for x in l {
+        if x == 2 { continue }
+        acc = acc + x
+    }
+    while acc > 100 { acc = 0 }
+    loop { break }
+    let blk = { let z = 1
+        z }
+    let n = named(a: 1, b: 2)
+    let e = Errno(3)
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let hd = async.spawn(fn() -> Int { 1 })
+        let got = hd.await
+        assert(got == 1)
+    }
+    with ffi.scope() as scope {
+        let pt: Ptr[Int] = scope.alloc()
+    }
+    with handler Metrics {
+        fn counter(_n: Str) {}
+    } {
+        metrics.counter("x")
+    }
+    assert(id(1) == 1)
+    assert(id("s") == "s")
+    assert(add(1) == 2)
+    assert(ret_early(1) == 1)
+    assert(p.show() == "p")
+    assert(f > 1.0 && c == 'c' && nb == false && v == 1 && m == 1 && ms == 1 && whole == 1 && blk == 1 && n == 3 && fx == 3 && neg == -1 && rn == 3 && banner.len() > 0)
+}
+test "panics" {
+    assert_panics { let zero = 0
+        assert(1 / zero == 1) }
+}
+"#
+}
+
+// The parser has no production for the first two, and KindCount is the enum
+// sentinel, so no program can put them in a tree.
+fn unproducible(k: NodeKind) -> Bool {
+    if k == NodeKind.ModBlock { return true }
+    if k == NodeKind.AsyncSpawn { return true }
+    if k == NodeKind.KindCount { return true }
+    false
+}
+
+test "probe covers every producible NodeKind and the pass walks it without an ICE" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_nodekind_probe.bl"
+        fs.write("build/mono_nodekind_embed.txt", "banner\n").unwrap()
+        fs.write(path, probe_src_nodekind_coverage()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let before = diag_ice_count
+        run_mono(program)
+        let _ = fs.delete(path)
+        let _ = fs.delete("build/mono_nodekind_embed.txt")
+        assert_eq(diag_ice_count, before)
+        assert(instances().len() >= 2)
+
+        let total = nk_tag(NodeKind.KindCount)
+        let mut seen: List[Int] = []
+        let mut k = 0
+        while k < total {
+            seen.push(0)
+            k = k + 1
+        }
+        let mut i = 0
+        while i < node_count() {
+            seen.set(nk_tag(node_kind(i)), 1)
+            i = i + 1
+        }
+        let mut missing = 0
+        k = 0
+        while k < total {
+            let nk = NK_ALL.get(k).unwrap()
+            if seen.get(k).unwrap() == 0 && !unproducible(nk) {
+                io.println("FAIL: probe never produced NodeKind {node_kind_name(nk)}")
+                missing = missing + 1
+            }
+            k = k + 1
+        }
+        assert_eq(missing, 0)
+    }
+}
+
+// Two poly From impls on one generic receiver give one `from` per source. The receiver
+// and its type arguments are the same at both calls, so the C name tells them apart only
+// if it spells the source in the `_0` slot. The impl stem is already a symbol stem, so the
+// instance name keeps its `_0List` as written.
+
+fn impl_blocks_for(name: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.ImplBlock && node_name(i) == name { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+
+
+fn only_from_name(im: Int) -> Str {
+    let from = sublist_get(node_methods(im), 0)
+    assert_eq(node_name(from), "from")
+    let insts = instances_of(from)
+    assert_eq(insts.len(), 1)
+    insts.get(0).unwrap().c_name
+}
+
+test "a poly conversion instance symbol spells its source" {
+    run_probe("build/mono_poly_conversion_source_stem.bl", #"type Box[T] { v: List[T] }
+impl[T] From[List[T]] for Box[T] {
+    fn from(xs: List[T]) -> Box[T] { Box { v: xs } }
+}
+impl[T] From[Option[T]] for Box[T] {
+    fn from(o: Option[T]) -> Box[T] { Box { v: [] } }
+}
+fn main() {
+    let a = Box.from([1])
+    let b = Box.from(Some(2))
+    assert(a.v.len() + b.v.len() == 1)
+}
+"#)
+    let ims = impl_blocks_for("Box")
+    assert_eq(ims.len(), 2)
+    let from_list = only_from_name(ims.get(0).unwrap())
+    let from_option = only_from_name(ims.get(1).unwrap())
+    io.println("poly conversion c_names {from_list} {from_option}")
+    assert_eq(from_list, "blink_6Box_From_from_0List_1int_0Int")
+    assert_eq(from_option, "blink_6Box_From_from_0Option_1int_0Int")
+    assert(from_list != from_option)
+}
+
+// A call inside a generic body reaches a different callee for every instance of that body,
+// so the pass records the instance each call reaches under the pair (body, call node).
+// Generic free functions were recorded; poly-impl methods were not, and every poly method
+// call answered -1 no matter which instance was asking.
+
+// A per-element impl: the method signature names the binder, so the C differs per element
+// and the pass registers one instance for each element the program asks for.
+fn src_poly_method() -> Str {
+    #"trait Held[T] { fn first_or(self, d: T) -> T }
+
+impl[T] Held[T] for List[T] {
+    fn first_or(self, d: T) -> T { d }
+}
+
+fn pick[U](xs: List[U], d: U) -> U { xs.first_or(d) }
+
+fn plain() -> Int { 7 }
+
+fn main() {
+    assert(pick([1, 2], 9) == 9)
+    assert(pick(["x"], "y") == "y")
+    assert(plain() == 7)
+}
+"#
+}
+
+fn probe_mono_run(stem: Str) ! Env.Exit, Env.Read, FS.Read, FS.Write, IO {
+    with handler Diag {} {
+        run_mono(cg_probe_compile("build/{stem}.bl", src_poly_method()))
+    }
+}
+
+fn only_method_call(method: Str) -> Int {
+    let mut found = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { found = i }
+        i = i + 1
+    }
+    found
+}
+
+fn only_bare_call(name: Str) -> Int {
+    let mut found = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call {
+            let callee = node_left(i)
+            if callee != -1 && node_kind(callee) == NodeKind.Ident && node_name(callee) == name {
+                found = i
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+// Every instance index whose body is the declaration named `fn_name`.
+fn instance_indexes_of(fn_name: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    for inst in instances() {
+        if node_name(inst.base_decl_node) == fn_name { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+test "a poly method call answers a different instance for each instance of its body" {
+    probe_mono_run("zz_poly_call_target")
+    let call = only_method_call("first_or")
+    if call < 0 { io.println("FAIL: no 'first_or' call node found") }
+    assert(call >= 0)
+
+    let bodies = instance_indexes_of("pick")
+    if bodies.len() != 2 {
+        io.println("FAIL: 'pick' has {bodies.len()} instances, want 2")
+    }
+    assert(bodies.len() == 2)
+
+    let first = instance_for_call(bodies.get(0).unwrap(), call)
+    let second = instance_for_call(bodies.get(1).unwrap(), call)
+    if first < 0 || second < 0 {
+        io.println("FAIL: the call answers {first} and {second}; both must name an instance")
+    }
+    assert(first >= 0)
+    assert(second >= 0)
+    if first == second {
+        io.println("FAIL: both instances of 'pick' reach instance {first}")
+    }
+    assert(first != second)
+}
+
+// A plain function has one body and no instance, so nothing is recorded for a call to it.
+test "a call to a plain function answers no instance" {
+    probe_mono_run("zz_poly_call_target_plain")
+    let call = only_bare_call("plain")
+    if call < 0 { io.println("FAIL: no 'plain' call node found") }
+    assert(call >= 0)
+    let got = instance_for_call(-1, call)
+    if got != -1 { io.println("FAIL: the call to 'plain' answers instance {got}") }
+    assert(got == -1)
+}
+
+// Whether main reads BLINK_TRACE_CHANNELS is a fact of the whole program, so the mono walk
+// decides it: a trace.log in any function the walk reaches or in a module-level initializer
+// counts, and neither a `trace` binding with a `log` method of its own nor a user effect handle
+// `trace` with an operation `log` does.
+
+fn src_trace_in_helper() -> Str {
+    #"fn helper() -> Int {
+    trace.log("c", "in helper")
+    6 * 7
+}
+
+fn main() {
+    let _v = helper()
+}
+"#
+}
+
+fn src_trace_in_global() -> Str {
+    #"let START: Int = {
+    trace.log("c", "at start")
+    1
+}
+
+fn main() {
+    let _v = START
+}
+"#
+}
+
+fn src_trace_binding() -> Str {
+    #"type Logger {
+    n: Int
+}
+
+trait Log {
+    fn log(self, ch: Str, msg: Str) -> Int
+}
+
+impl Log for Logger {
+    fn log(self, ch: Str, msg: Str) -> Int { self.n }
+}
+
+fn main() {
+    let trace = Logger { n: 1 }
+    let _v = trace.log("c", "x")
+}
+"#
+}
+
+fn src_trace_effect_handle() -> Str {
+    #"effect Trace {
+    effect Note {
+        fn log(ch: Str, m: Str)
+    }
+}
+
+fn go() ! Trace.Note {
+    trace.log("a", "b")
+}
+
+fn main() {
+    with handler Trace {
+        fn log(ch: Str, m: Str) { }
+    } {
+        go()
+    }
+}
+"#
+}
+
+test "program_calls_trace_log is true when a function main calls holds a trace.log" {
+    with handler Diag {} {
+        run_mono(probe("trace_log_helper", src_trace_in_helper()))
+        assert(program_calls_trace_log())
+    }
+}
+
+test "program_calls_trace_log is true when a module-level initializer holds a trace.log" {
+    with handler Diag {} {
+        run_mono(probe("trace_log_global", src_trace_in_global()))
+        assert(program_calls_trace_log())
+    }
+}
+
+test "program_calls_trace_log is false when trace is a binding with its own log" {
+    with handler Diag {} {
+        run_mono(probe("trace_log_binding", src_trace_binding()))
+        assert(!program_calls_trace_log())
+    }
+}
+
+test "program_calls_trace_log is false when trace is a user effect handle with an op log" {
+    with handler Diag {} {
+        run_mono(probe("trace_log_effect", src_trace_effect_handle()))
+        assert(!program_calls_trace_log())
+    }
+}
+
+// Whether main starts the thread pool is a fact of the whole program, so the mono walk
+// decides it: a spawn in any function the walk reaches counts, not only one in main.
+
+fn src_spawns_in_helper() -> Str {
+    #"fn helper() -> Int ! Async {
+    let mut r = 0
+    async.scope {
+        let h = async.spawn(fn() { 6 * 7 })
+        r = h.await
+    }
+    r
+}
+
+fn main() {
+    let _v = helper()
+}
+"#
+}
+
+fn src_no_spawn() -> Str {
+    #"fn helper() -> Int { 6 * 7 }
+
+fn main() {
+    let _v = helper()
+}
+"#
+}
+
+test "program_spawns is true when a function main calls spawns" {
+    with handler Diag {} {
+        run_mono(probe("spawns_helper", src_spawns_in_helper()))
+        assert(program_spawns())
+    }
+}
+
+test "program_spawns is false when no function spawns" {
+    with handler Diag {} {
+        run_mono(probe("spawns_none", src_no_spawn()))
+        assert(!program_spawns())
+    }
+}
+
+// `==` on a generic type with a written Eq impl names no method, so no call node leads the
+// pass to the impl's body. An instance of the type registers the impl's method itself, but
+// only where the impl holds: a bounded impl at an argument without the bound has no body.
+
+fn src_registers_operator() -> Str {
+    #"type Widget { id: Int }
+
+type Holder[T] { v: T }
+
+impl[T] Eq for Holder[T] {
+    fn eq(self, other: Holder[T]) -> Bool { true }
+}
+
+type Bounded[T] { v: T }
+
+impl[T: Eq] Eq for Bounded[T] {
+    fn eq(self, other: Bounded[T]) -> Bool { self.v == other.v }
+}
+
+fn main() {
+    let h = Holder { v: Widget { id: 1 } }
+    let g = Bounded { v: 1 }
+    let w = Bounded { v: Widget { id: 2 } }
+    let _keep = [h == h, g == g, w.v.id == 2]
+}
+"#
+}
+
+fn eq_of_impl_for(recv: Str) -> Int {
+    let mut found = -1
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.ImplBlock && node_name(i) == recv {
+            found = sublist_get(node_methods(i), 0)
+        }
+        i = i + 1
+    }
+    found
+}
+
+fn eq_instance_at(recv: Str, local: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        instance_of_poly_method(eq_of_impl_for(recv), tid_of_node(rhs_of(local)))
+    }
+}
+
+test "an unbounded written Eq impl has an instance at an argument with no Eq" {
+    with handler Diag {} {
+        run_mono(cg_probe_compile("build/mono_operator_impl.bl", src_registers_operator()))
+        let row = eq_instance_at("Holder", "h")
+        assert(row >= 0)
+        assert_eq_str("receiver", tc_type_str(instances().get(row).unwrap().arg_tids), "(Widget)")
+    }
+}
+
+test "a bounded written Eq impl has an instance only where its bound holds" {
+    with handler Diag {} {
+        run_mono(cg_probe_compile("build/mono_operator_impl.bl", src_registers_operator()))
+        assert(eq_instance_at("Bounded", "g") >= 0)
+        assert_eq_str("bad argument", "{eq_instance_at("Bounded", "w")}", "-1")
+    }
+}
+
+// A field default is an expression body that no function owns.
+test "a struct field default that calls a generic fn registers the instance" {
+    run_probe("build/mono_root_field_default.bl", #"type Wrap[T] { v: T }
+fn mk[T](x: T) -> Wrap[T] { Wrap { v: x } }
+type Cfg { w: Wrap[Int] = mk(5) }
+fn main() {
+    let c = Cfg {}
+    assert(c.w.v == 5)
+}
+"#)
+    let mk = find_decl(NodeKind.FnDef, "mk")
+    assert(mk >= 0)
+    assert_eq(instances_of(mk).len(), 1)
+}
+
+// `Outer[Int]` names `Wrap[Int]` only through its field type; no root spells it.
+test "a generic type instance reaches the generic types its fields name" {
+    run_probe("build/mono_reach_type_body.bl", #"type Wrap[T] { v: T }
+type Outer[T] { xs: List[Wrap[T]] }
+fn main() {
+    let o: Outer[Int] = Outer { xs: [] }
+    assert(o.xs.len() == 0)
+}
+"#)
+    let wrap = find_decl(NodeKind.TypeDef, "Wrap")
+    assert(wrap >= 0)
+    let insts = instances_of(wrap)
+    assert_eq(insts.len(), 1)
+    assert_eq(tc_type_str(insts.get(0).unwrap().arg_tids), "(Int)")
+}
+
+// The local closure shadows the generic item; the call is a value call.
+test "a local value that shadows a generic fn name is not a generic call" {
+    run_probe("build/mono_shadow_local_callee.bl", #"fn pick[A, B](a: A, b: B) -> A { a }
+fn main() {
+    let pick = fn(x: Int) -> Int { x }
+    assert(pick(1) == 1)
+}
+"#)
+    let pick = find_decl(NodeKind.FnDef, "pick")
+    assert(pick >= 0)
+    assert_eq(instances_of(pick).len(), 0)
+}
+
+// `list` is also the name of a prelude module; the receiver here is a value.
+test "a list HOF on a local named like a module registers the HOF instance" {
+    run_probe("build/mono_hof_on_module_named_local.bl", #"fn main() {
+    let list = [1, 2, 3]
+    assert(list.fold(0, fn(a: Int, b: Int) -> Int { a + b }) == 6)
+}
+"#)
+    let list_fold = find_decl(NodeKind.FnDef, "list_fold")
+    assert(list_fold >= 0)
+    assert_eq(instances_of(list_fold).len(), 1)
+}
+
+// The element segment carries an underscore; cname escapes it so two spellings
+// cannot share a C symbol.
+test "a poly-impl method instance takes its C name from cname" {
+    run_probe("build/mono_poly_method_cname.bl", #"trait Head { fn head(self) -> Option[T] }
+impl[T] Head for List[T] {
+    fn head(self) -> Option[T] { self.get(0) }
+}
+fn main() {
+    let xs: List[Option[Int]] = [Some(1)]
+    assert(xs.head().is_some())
+}
+"#)
+    let im = find_decl(NodeKind.ImplBlock, "List")
+    assert(im >= 0)
+    let head = sublist_get(node_methods(im), 0)
+    assert_eq(node_name(head), "head")
+    let insts = instances_of(head)
+    assert_eq(insts.len(), 1)
+    let inst = insts.get(0).unwrap()
+    assert_eq(inst.c_name, c_poly_method_name(im, "head", inst.arg_tids, []))
+    assert(inst.c_name.contains("_1"))
+    io.println("poly c_name {inst.c_name}")
+}
+
+fn probe_src_set_instances() -> Str {
+    #"type Point { x: Int, y: Int }
+fn f[T](s: Set[T]) -> Int { s.len() }
+fn main() {
+    let a: Set[Int] = Set()
+    let b: Set[Point] = Set()
+    assert(f(a) == 0)
+    assert(f(b) == 0)
+}
+"#
+}
+
+
+
+test "f[Set[Int]] and f[Set[Point]] yield two distinct instances" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_set_distinct_probe.bl"
+        fs.write(path, probe_src_set_instances()).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let f = find_fn("f")
+        assert(f >= 0)
+        let insts = instances_of(f)
+        if insts.len() != 2 {
+            io.println("FAIL: expected 2 instances of f, got {insts.len()}")
+        }
+        assert_eq(insts.len(), 2)
+        let a = insts.get(0).unwrap()
+        let b = insts.get(1).unwrap()
+        assert(a.arg_tids != b.arg_tids)
+        assert(a.inst_tid != b.inst_tid)
+        assert(a.c_name != b.c_name)
+        let mut seen_int = 0
+        let mut seen_point = 0
+        for inst in insts {
+            let s = tc_type_str(inst.arg_tids)
+            if s == "(Int)" || s == "(Int,)" { seen_int = 1 }
+            if s == "(Point)" || s == "(Point,)" { seen_point = 1 }
+        }
+        assert_eq(seen_int, 1)
+        assert_eq(seen_point, 1)
+    }
+}
+
+test "dedup: the same argument tuple registers once" {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/mono_set_dedup_probe.bl"
+        fs.write(path, #"fn g[T](x: T) -> T { x }
+fn main() {
+    assert(g(1) == 1)
+    assert(g(2) == 2)
+    assert(g("a") == "a")
+}
+"#).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        run_mono(program)
+        let _ = fs.delete(path)
+        let g = find_fn("g")
+        assert(g >= 0)
+        assert_eq(instances_of(g).len(), 2)
+    }
+}
+
+// A trait method may declare a type parameter of its own, independent of any binder the
+// impl header carries. That parameter is chosen by the call, exactly as a generic free
+// function's is, so the method is a template and not a body: the pass must register one
+// instance per argument type and give the body's nodes the substituted types. Walking such
+// a method as a root instead left its own parameters standing as type variables, which is
+// how the emitted C came out with `void` where the argument type belonged.
+
+fn src_called_at_int() -> Str {
+    #"trait Combiner { fn combine[U](self, a: U, b: U) -> U }
+
+type Calc { base: Int }
+
+impl Combiner for Calc {
+    fn combine[U](self, a: U, b: U) -> U { a }
+}
+
+fn main() {
+    let c = Calc { base: 0 }
+    let picked = c.combine(2, 3)
+    let _keep = picked
+}
+"#
+}
+
+fn src_called_at_two_types() -> Str {
+    #"trait Combiner { fn combine[U](self, a: U, b: U) -> U }
+
+type Calc { base: Int }
+
+impl Combiner for Calc {
+    fn combine[U](self, a: U, b: U) -> U { a }
+}
+
+fn main() {
+    let c = Calc { base: 0 }
+    let n = c.combine(2, 3)
+    let s = c.combine("a", "b")
+    let _keep = [n]
+    let _kept = [s]
+}
+"#
+}
+
+fn src_never_called_trait_method() -> Str {
+    #"trait Combiner { fn combine[U](self, a: U, b: U) -> U }
+
+type Calc { base: Int }
+
+impl Combiner for Calc {
+    fn combine[U](self, a: U, b: U) -> U { a }
+}
+
+fn main() {
+    let c = Calc { base: 0 }
+    let _keep = c.base
+}
+"#
+}
+
+// The impl method's declaration node, found by the name it is written under. An impl
+// block holds its methods; the trait's own declaration carries no body and is not it.
+fn impl_method_trait_method(program: Int, mname: Str) -> Int {
+    let impls_sl = node_methods(program)
+    let mut i = 0
+    while i < sublist_length(impls_sl) {
+        let im = sublist_get(impls_sl, i)
+        let ms = node_methods(im)
+        let mut j = 0
+        while j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            if node_name(m) == mname && sublist_length(node_type_params(m)) > 0 { return m }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    -1
+}
+
+
+
+
+
+test "a call chooses the method's own type parameter and registers one instance" {
+    with handler Diag {} {
+        let program = probe("mono_own_tp_int", src_called_at_int())
+        run_mono(program)
+        let decl = impl_method_trait_method(program, "combine")
+        assert(decl != -1)
+        let got = arg_tuples_for(decl)
+        if got.len() != 1 { report("one instance", decl) }
+        assert(got.len() == 1)
+        assert_eq_str("argument tuple", got.get(0).unwrap(), "(Int)")
+    }
+}
+
+test "the instance gives the method's own parameters their substituted types" {
+    with handler Diag {} {
+        let program = probe("mono_own_tp_params", src_called_at_int())
+        run_mono(program)
+        let decl = impl_method_trait_method(program, "combine")
+        let idx = instance_for(decl, "(Int)")
+        if idx < 0 { report("instance present", decl) }
+        assert(idx >= 0)
+        let inst = instances().get(idx).unwrap()
+        assert_eq_str("param a", tc_type_str(node_tid_for_inst(inst, param_named(decl, "a"))), "Int")
+        assert_eq_str("param b", tc_type_str(node_tid_for_inst(inst, param_named(decl, "b"))), "Int")
+    }
+}
+
+test "two calls at different types register two instances of the one declaration" {
+    with handler Diag {} {
+        let program = probe("mono_own_tp_two", src_called_at_two_types())
+        run_mono(program)
+        let decl = impl_method_trait_method(program, "combine")
+        let got = arg_tuples_for(decl)
+        if got.len() != 2 { report("two instances", decl) }
+        assert(got.len() == 2)
+        assert(instance_for(decl, "(Int)") >= 0)
+        assert(instance_for(decl, "(Str)") >= 0)
+    }
+}
+
+// A template with no call is not a body. Registering one anyway would emit C for an
+// argument type the program never chose.
+test "a method with its own type parameter and no call registers no instance" {
+    with handler Diag {} {
+        let program = probe("mono_own_tp_none", src_never_called_trait_method())
+        run_mono(program)
+        let decl = impl_method_trait_method(program, "combine")
+        let got = arg_tuples_for(decl)
+        if got.len() != 0 { report("no instance", decl) }
+        assert(got.len() == 0)
+    }
+}
+
+// A type parameter is identified by the declaration that BINDS it, not by how it is
+// spelled. `T` of `type Box[T]` and `T` of `fn pick[T, U]` name two unrelated types that
+// happen to share a letter. While they are one tid, a substitution that reaches the wrong
+// binder cannot be detected: it silently answers the other declaration's argument instead
+// of reporting that it had no bind to apply.
+fn probe_src_typevar_binder() -> Str {
+    #"type Box[T] { val: T }
+type Crate[T] { item: T }
+fn pick[T, U](b: Box[U], x: T) -> U { b.val }
+fn id[T](x: T) -> T { x }
+fn id_of[T, U](b: Box[U], x: T) -> U { id(b.val) }
+fn main() {
+    let b = Box { val: "s" }
+    let r = pick(b, 1)
+    assert(r == "s")
+    assert(id_of(b, 1) == "s")
+}
+"#
+}
+
+
+fn find_let(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.LetBinding && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn param_tid(fn_name: Str, idx: Int) -> Int {
+    let f = find_fn(fn_name)
+    if f < 0 { return -1 }
+    let ps = node_params(f)
+    if ps == -1 { return -1 }
+    if idx >= sublist_length(ps) { return -1 }
+    tc_lookup_node_tid(sublist_get(ps, idx))
+}
+
+fn error_messages() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+    }
+    out
+}
+
+fn assert_no_errors(label: Str) ! IO.Print {
+    let errs = error_messages()
+    if errs.len() != 0 {
+        io.println("FAIL: {label}: unexpected diagnostics:")
+        for e in errs { io.println("  {e}") }
+    }
+    assert(errs.len() == 0)
+}
+
+fn compile_probe(src: Str, stem: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        let path = "build/{stem}.bl"
+        fs.write(path, src).unwrap()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+    }
+}
+
+test "a binder is identified by its declaration, not by its spelling" {
+    compile_probe(probe_src_typevar_binder(), "typevar_binder_identity_probe")
+    let box_t = get_struct_field_tid(lookup_named_type("Box"), "val")
+    let crate_t = get_struct_field_tid(lookup_named_type("Crate"), "item")
+    let pick_t = param_tid("pick", 1)
+    assert(box_t >= 0)
+    assert(crate_t >= 0)
+    assert(pick_t >= 0)
+    assert(type_kind(box_t) == TyKind.Typevar)
+    assert(type_kind(crate_t) == TyKind.Typevar)
+    assert(type_kind(pick_t) == TyKind.Typevar)
+    assert(box_t != crate_t)
+    assert(box_t != pick_t)
+    assert(crate_t != pick_t)
+}
+
+// The call the hardening exists to protect. `pick` returns its own `U`, bound to the
+// receiver's argument, while its `T` is bound to Int by the second argument. An answer of
+// Int here is the leak: it means the substitution followed the spelling `T` into a type
+// that is written in terms of a different declaration's binder.
+test "a call substitutes the binder its own declaration owns" {
+    compile_probe(probe_src_typevar_binder(), "typevar_binder_identity_probe")
+    assert_no_errors("Box[U] beside a same-spelled T")
+    let r = find_let("r")
+    assert(r >= 0)
+    let rt = tc_lookup_node_tid(r)
+    assert(tc_type_str(rt) == "Str")
+}
+
+// Two generic functions, one calling the other, each binding its own `T`. This is the
+// shape the fixed leak had: the inner call is substituted under the caller's binds, so a
+// spelling-keyed substitution reaches the caller's `T` for a type that belongs to the
+// callee. Their tids must differ for the pass to be able to tell.
+test "each generic function owns its binder" {
+    compile_probe(probe_src_typevar_binder(), "typevar_binder_identity_probe")
+    let id_t = param_tid("id", 0)
+    let id_of_t = param_tid("id_of", 1)
+    assert(id_t >= 0)
+    assert(id_of_t >= 0)
+    assert(type_kind(id_t) == TyKind.Typevar)
+    assert(type_kind(id_of_t) == TyKind.Typevar)
+    assert(tc_type_str(id_t) == "T")
+    assert(tc_type_str(id_of_t) == "T")
+    assert(id_t != id_of_t)
+}
+
+// Every binder is a real declaration node, so no type parameter falls back to the
+// unbound key. A typevar left at NO_BINDER_NODE would key on its spelling alone and
+// reopen the leak for every declaration that shares the letter.
+test "a declared type parameter carries its declaration node as its binder" {
+    compile_probe(probe_src_typevar_binder(), "typevar_binder_identity_probe")
+    let box_t = get_struct_field_tid(lookup_named_type("Box"), "val")
+    let pick_t = param_tid("pick", 1)
+    let id_t = param_tid("id", 0)
+    assert(tc_tid_binder(box_t) != NO_BINDER_NODE)
+    assert(tc_tid_binder(pick_t) != NO_BINDER_NODE)
+    assert(tc_tid_binder(id_t) != NO_BINDER_NODE)
+    assert(tc_tid_binder(box_t) != tc_tid_binder(pick_t))
+    assert(tc_tid_binder(id_t) != tc_tid_binder(pick_t))
+}
+
+// The injection. Stamp a type that belongs to `pick` with binds built from `Box`, the
+// mistake the spelling key made on every call. A substitution that answers Int here has
+// silently handed one declaration another's type argument. Answering the typevar
+// unchanged is what lets the unsolved-type-parameter report fire instead.
+test "a foreign binder in a stamp leaves the type parameter unsolved" {
+    compile_probe(probe_src_typevar_binder(), "typevar_binder_identity_probe")
+    let box_t = get_struct_field_tid(lookup_named_type("Box"), "val")
+    let pick_t = param_tid("pick", 1)
+    assert(box_t != pick_t)
+    let mut foreign: Map[Str, Int] = Map()
+    foreign.insert(tc_binder_key(tc_tid_binder(box_t), "T"), TYPE_INT)
+    assert(substitute_typevar_tid(pick_t, foreign) == pick_t)
+    assert(substitute_typevar_tid(pick_t, foreign) != TYPE_INT)
+    let mut own: Map[Str, Int] = Map()
+    own.insert(tc_binder_key(tc_tid_binder(pick_t), "T"), TYPE_INT)
+    assert(substitute_typevar_tid(pick_t, own) == TYPE_INT)
+}
