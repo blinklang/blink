@@ -1,0 +1,1731 @@
+// How the checker resolves names written through a module or a type. The sections share one file
+// so that the corpus builds and links the compiler front end once for all of them.
+
+import compiler.{compile_to_program, check_unused_imports}
+import typecheck.{check_types, TypeCheck, tc_lookup_node_tid, tc_type_str}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse, node_count, node_kind, node_method, node_obj, node_name}
+import ast.{NodeKind}
+import typecheck_probe_helpers.{
+    sh, typecheck_source, compile_only, error_messages, assert_no_errors,
+}
+import std.fs
+import std.io
+
+// A handler type or a handler literal may name its effect through a module qualifier
+// (sections/04_effects.md §4.3 "A qualified effect name"). The type is that of the declared
+// effect: `Handler[lib.Log]` and `Handler[Log]` are one type, a `with` of it provides `Log`, an
+// import used only there is used, and a report spells it the way the reading file writes it.
+
+let LOG_AUDIT_LIB: Str = "pub effect Log \{\n    effect Emit \{\n        fn log(msg: Str)\n    }\n}\n\npub effect Audit \{\n    effect Rec \{\n        fn rec(msg: Str)\n    }\n}\n\n@handle_all\npub effect Meter \{\n    effect Tick \{\n        fn tick()\n        fn warn(msg: Str)\n    }\n}\n\neffect Secret \{\n    effect Hide \{\n        fn hide(msg: Str)\n    }\n}\n\npub fn note() ! Log \{ log.log(\"lib\") }\n\npub fn take(h: Handler[Log]) \{ }\n\npub fn emit_h() -> Handler[Log.Emit] \{ handler Log.Emit \{ fn log(msg: Str) \{ } } }\n"
+
+let LIB2: Str = "pub import lib.\{Log, Audit, take}\n"
+
+fn main_reports(main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    package_reports([("lib", LOG_AUDIT_LIB)], main_src)
+}
+
+// Only src/main.bl's reports, and only the kinds these rows are about, so a row reads as the
+// one diagnostic it pins. Each is "code name line:col: message", and its help when it has one.
+fn package_reports(libs: List[(Str, Str)], main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_qualified_handler.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        for (name, src) in libs { fs.write("{dir}/src/{name}.bl", src).unwrap() }
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        check_unused_imports()
+        let mut out = ""
+        for d in diag_entries {
+            if d.file == main_path && (d.severity == "error" || d.name == "UnusedImport" || d.name == "PartialHandler") {
+                out = out.concat("{d.code} {d.name} {d.line}:{d.col}: {d.message}\n")
+                if d.help != "" { out = out.concat("  help: {d.help}\n") }
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+test "a qualified Handler type and a bare handler literal are one type" {
+    let got = main_reports("import lib\nimport lib.\{Log}\n\nfn main() \{\n    let h: Handler[lib.Log] = handler Log \{ fn log(msg: Str) \{ } }\n    let g: Handler[Log] = handler lib.Log \{ fn log(msg: Str) \{ } }\n    let _ = [h, g]\n}\n")
+    assert_eq(got, "")
+}
+
+test "a with of a qualified Handler param provides the effect a callee needs" {
+    let got = main_reports("import lib\n\nfn run(h: Handler[lib.Log]) \{\n    with h \{ lib.note() }\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a qualified handler projects onto a sub-effect" {
+    let got = main_reports("import lib\nimport lib.\{Log}\n\nfn emit(h: Handler[Log.Emit]) \{ }\n\nfn main() \{\n    emit(handler lib.Log \{ fn log(msg: Str) \{ } })\n}\n")
+    assert_eq(got, "")
+}
+
+test "a Handler type may name the effect by a selective import alias" {
+    let got = main_reports("import lib\nimport lib.\{Log as L}\n\nfn run(h: Handler[L]) \{\n    with h \{ lib.note() }\n}\n\nfn main() \{\n    let h: Handler[L] = handler lib.Log \{ fn log(msg: Str) \{ } }\n    run(h)\n}\n")
+    assert_eq(got, "")
+}
+
+test "an import used only in a Handler type is used" {
+    let got = main_reports("import lib\n\nfn take(h: Handler[lib.Log]) \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "an import alias used only in a Handler type is used" {
+    let got = main_reports("import lib as l\n\ntype H = Handler[l.Log]\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "an import used only in a handler literal is used" {
+    let got = main_reports("import lib\n\nfn main() \{\n    let h = handler lib.Log \{ fn log(msg: Str) \{ } }\n    let _ = h\n}\n")
+    assert_eq(got, "")
+}
+
+test "a selective import used only in a handler literal is used" {
+    let got = main_reports("import lib.\{Log}\n\nfn main() \{\n    let h = handler Log \{ fn log(msg: Str) \{ } }\n    let _ = h\n}\n")
+    assert_eq(got, "")
+}
+
+test "a Handler type written in another module prints through this file's qualifier" {
+    let got = main_reports("import lib\n\nfn main() \{\n    lib.take(handler lib.Audit \{ fn rec(msg: Str) \{ } })\n}\n")
+    assert_eq(got, "E0300 TypeError 4:14: argument 1 of `lib.take` expects Handler[lib.Log], got Handler[lib.Audit]\n")
+}
+
+test "a Handler type written in another module prints by this file's selective alias" {
+    let got = main_reports("import lib.\{Log as L, Audit, take}\n\nfn main() \{\n    take(handler Audit \{ fn rec(msg: Str) \{ } })\n}\n")
+    assert_eq(got, "E0300 TypeError 4:10: argument 1 of `take` expects Handler[L], got Handler[Audit]\n")
+}
+
+test "a Handler type written in another module prints through the module that re-exports it" {
+    let got = package_reports([("lib", LOG_AUDIT_LIB), ("lib2", LIB2)], "import lib2\n\nfn main() \{\n    lib2.take(handler lib2.Audit \{ fn rec(msg: Str) \{ } })\n}\n")
+    assert_eq(got, "E0300 TypeError 4:15: argument 1 of `lib2.take` expects Handler[lib2.Log], got Handler[lib2.Audit]\n")
+}
+
+test "an insufficient handler names the effect it needs the way this file writes it" {
+    let got = main_reports("import lib\n\nfn need_all(h: Handler[lib.Log]) \{ }\n\nfn main() \{\n    need_all(lib.emit_h())\n}\n")
+    assert_eq(got, "E0563 InsufficientHandlerCoverage 6:14: insufficient handler coverage\n  help: use a handler of `lib.Log`, which handles each of its operations\n")
+}
+
+test "a qualified handler of a handle_all effect that leaves out an operation warns" {
+    let got = main_reports("import lib\nimport lib as l\n\nfn main() \{\n    let a = handler lib.Meter \{ fn tick() \{ } }\n    let b = handler l.Meter \{ fn tick() \{ } }\n    let _ = [a, b]\n}\n")
+    assert_eq(got, "W0545 PartialHandler 5:13: handler for `lib.Meter` does not implement `warn`\n  help: implement it, or forward on purpose: `fn warn(msg: Str) \{ default.warn(msg) }`\nW0545 PartialHandler 6:13: handler for `l.Meter` does not implement `warn`\n  help: implement it, or forward on purpose: `fn warn(msg: Str) \{ default.warn(msg) }`\n")
+}
+
+test "a handler cannot name a private effect of another module" {
+    let got = main_reports("import lib\n\nfn f(h: Handler[lib.Secret]) \{\n    with h \{ secret.hide(\"x\") }\n}\n\nfn main() \{\n    f(handler lib.Secret \{ fn hide(msg: Str) \{ } })\n}\n")
+    assert_eq(got, "E0500 UndeclaredEffect 4:14: call to `Secret.hide` needs effect `lib.Secret.Hide`, which `f` does not declare\n  help: add `lib.Secret.Hide` to the `!` list of `f`, or make the call inside a `with` block that provides it\n")
+}
+
+test "an effect dropped as a duplicate declaration is not an effect" {
+    let lib = "pub type Log \{ x: Int }\n\npub effect Log \{\n    effect Emit \{\n        fn log(msg: Str)\n    }\n}\n"
+    let got = package_reports([("lib", lib)], "import lib\n\nfn f() ! lib.Log \{ }\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 3:10: `lib.Log` is not an effect\n")
+}
+
+// A qualified variant `Q.V` where `Q` is a type that is not an enum is NoSuchVariant (E0547),
+// in a pattern and in an expression, whatever the type at the position (sections/03_types.md
+// §3.5 *Qualified names and the wrong type*, step 2, and §3.4 *A variant the enum does not
+// declare*). `Q` declares no variant. The header says what `Q` is, and the span is the
+// variant name. Binders under such a pattern and a `let` of such a value have the poison
+// type, so nothing cascades and no node is left without a type.
+//
+// Each row checks the exact set of errors a program gets, so an extra error, a missing one or
+// an internal error fails it as surely as a wrong message.
+
+// Every error, warning and internal error the program gets: span, code, message and help.
+fn diags_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let path = "build/tc_qualified_variant_no_variants_src.bl"
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            out.push("{d.line}:{d.col}-{d.end_col}: {d.code} {d.message} | help: {d.help}")
+        }
+        out
+    }
+}
+
+fn line_of(src: Str, marker: Str) -> Int ! IO.Eprint {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains(marker) { return i + 1 }
+        i = i + 1
+    }
+    io.eprintln("FAIL: probe has no line marked '{marker}'")
+    assert(false)
+    -1
+}
+
+// "line:col-end_col" of the first `word` on the line marked `marker`.
+fn span(src: Str, marker: Str, word: Str) -> Str ! IO.Eprint {
+    let line = line_of(src, marker)
+    let col = src.split("\n").get(line - 1).unwrap().index_of(word).unwrap() + 1
+    "{line}:{col}-{col + word.byte_len()}"
+}
+
+fn assert_diags(src: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    let got = diags_of(src)
+    let mut ok = got.len() == want.len()
+    for w in want {
+        if !got.contains(w) { ok = false }
+    }
+    if !ok {
+        io.eprintln("FAIL: want:")
+        for w in want { io.eprintln("    {w}") }
+        io.eprintln("  got:")
+        for g in got { io.eprintln("    {g}") }
+    }
+    assert(ok)
+}
+
+fn no_variants(src: Str, marker: Str, message: Str) -> Str ! IO.Eprint {
+    "{span(src, marker, "Zed")}: E0547 {message} | help: "
+}
+
+test "a qualified variant pattern on a builtin type is E0547 and says the type is not an enum" {
+    let src = #"fn on_list(xs: List[Int]) -> Int {
+    match xs {
+        List.Zed(v) => v  // LIST
+        _ => 0
+    }
+}
+
+fn on_int(n: Int) -> Int {
+    match n {
+        Int.Zed => 1  // INT
+        _ => 0
+    }
+}
+
+fn on_str(s: Str) -> Int {
+    match s {
+        Str.Zed => 1  // STR
+        _ => 0
+    }
+}
+
+fn on_map(m: Map[Str, Int]) -> Int {
+    match m {
+        Map.Zed { k } => k  // MAP
+        _ => 0
+    }
+}
+
+fn on_set(s: Set[Int]) -> Int {
+    match s {
+        Set.Zed(v) => v  // SET
+        _ => 0
+    }
+}
+
+fn on_bytes(b: Bytes) -> Int {
+    match b {
+        Bytes.Zed => 1  // BYTES
+        _ => 0
+    }
+}
+
+fn main() {
+    let total = on_list([1]) + on_int(1) + on_str("s") + on_map(Map.new()) + on_set(Set.new()) + on_bytes(Bytes.new())
+    io.println("{total}")
+}
+"#
+    assert_diags(src, [
+        no_variants(src, "LIST", "`List[Int]` is not an enum; it has no variants"),
+        no_variants(src, "INT", "`Int` is not an enum; it has no variants"),
+        no_variants(src, "STR", "`Str` is not an enum; it has no variants"),
+        no_variants(src, "MAP", "`Map[Str, Int]` is not an enum; it has no variants"),
+        no_variants(src, "SET", "`Set[Int]` is not an enum; it has no variants"),
+        no_variants(src, "BYTES", "`Bytes` is not an enum; it has no variants")
+    ])
+}
+
+test "a qualified variant pattern on a struct, a tuple, a fn type or a type parameter is E0547" {
+    let src = #"type Point { x: Int, y: Int }
+type Pair = (Int, Int)
+type Step = fn(Int) -> Int
+
+fn on_struct(p: Point) -> Int {
+    match p {
+        Point.Zed(v) => v  // STRUCT
+        _ => 0
+    }
+}
+
+fn on_tuple(p: Pair) -> Int {
+    match p {
+        Pair.Zed => 1  // TUPLE
+        _ => 0
+    }
+}
+
+fn on_fn(f: Step) -> Int {
+    match f {
+        Step.Zed => 1  // FN
+        _ => 0
+    }
+}
+
+fn on_param[T](t: T) -> Int {
+    match t {
+        T.Zed => 1  // PARAM
+        _ => 0
+    }
+}
+
+fn main() {
+    let total = on_struct(Point { x: 1, y: 2 }) + on_tuple((1, 2)) + on_fn(fn(n: Int) -> Int { n }) + on_param(1)
+    io.println("{total}")
+}
+"#
+    assert_diags(src, [
+        no_variants(src, "STRUCT", "`Point` is a struct; it has no variants"),
+        no_variants(src, "TUPLE", "`Pair` is a tuple; it has no variants"),
+        no_variants(src, "FN", "`Step` is not an enum; it has no variants"),
+        no_variants(src, "PARAM", "`T` is a type parameter; it has no variants")
+    ])
+}
+
+test "the qualifier decides, not the scrutinee: List.Zed on an Int is E0547 for List" {
+    let src = #"type Color { Red, Green }
+
+fn on_int(n: Int) -> Int {
+    match n {
+        List.Zed(v) => v  // LIST
+        _ => 0
+    }
+}
+
+fn on_enum(c: Color) -> Int {
+    match c {
+        Int.Zed => 1  // INT
+        _ => 0
+    }
+}
+
+fn main() { io.println("{on_int(1) + on_enum(Color.Red)}") }
+"#
+    assert_diags(src, [
+        no_variants(src, "LIST", "`List` is not an enum; it has no variants"),
+        no_variants(src, "INT", "`Int` is not an enum; it has no variants")
+    ])
+}
+
+test "a qualified variant value on a type with no variants is E0547 and its binding is poison" {
+    let src = #"type Point { x: Int, y: Int }
+type Pair = (Int, Int)
+type Step = fn(Int) -> Int
+
+fn main() {
+    let a = Int.Zed  // INT
+    let b = List.Zed(1)  // LIST
+    let c = Str.Zed  // STR
+    let d = Point.Zed  // UNIT
+    let e = Point.Zed(1)  // PAREN
+    let f = Point.Zed { x: 1 }  // BRACE
+    let g = Pair.Zed  // TUPLE
+    let h = Step.Zed(1)  // FN
+    let i = Map.Zed  // MAP
+    io.println("{a} {b} {c} {d} {e} {f} {g} {h} {i}")
+}
+"#
+    assert_diags(src, [
+        no_variants(src, "INT", "`Int` is not an enum; it has no variants"),
+        no_variants(src, "LIST", "`List` is not an enum; it has no variants"),
+        no_variants(src, "STR", "`Str` is not an enum; it has no variants"),
+        no_variants(src, "UNIT", "`Point` is a struct; it has no variants"),
+        no_variants(src, "PAREN", "`Point` is a struct; it has no variants"),
+        no_variants(src, "BRACE", "`Point` is a struct; it has no variants"),
+        no_variants(src, "TUPLE", "`Pair` is a tuple; it has no variants"),
+        no_variants(src, "FN", "`Step` is not an enum; it has no variants"),
+        no_variants(src, "MAP", "`Map` is not an enum; it has no variants")
+    ])
+}
+
+test "a misspelled variant of a real enum still gets its nearest-name help" {
+    let src = #"type Color { Red, Green }
+
+fn f(c: Color) -> Int {
+    match c {
+        Color.Gren => 1  // PAT
+        _ => 0
+    }
+}
+
+fn main() {
+    let c = Color.Gren  // VAL
+    io.println("{f(c)}")
+}
+"#
+    let pat = span(src, "PAT", "Gren")
+    let val = span(src, "VAL", "Gren")
+    assert_diags(src, [
+        "{pat}: E0547 `Color` has no variant `Gren` | help: did you mean `Green`?",
+        "{val}: E0547 `Color` has no variant `Gren` | help: did you mean `Green`?"
+    ])
+}
+
+test "the valid neighbors stay clean: a static call and real variants" {
+    let src = #"type Color { Red, Green }
+
+fn main() {
+    let xs: List[Int] = List.new()
+    let c = Color.Green
+    let o = Option.Some(1)
+    let s = match c {
+        Color.Red => "red"
+        Color.Green => "green"
+    }
+    io.println("{xs.len()} {s} {o ?? 0}")
+}
+"#
+    assert_diags(src, [])
+}
+
+// Float declares these constants (sections/03_types.md §3.2.6 *Constants*), so the names are
+// not missing variants, whatever else the compiler does with them today.
+test "a constant that Float declares is not reported as a missing variant" {
+    let src = #"fn main() {
+    let a = Float.NAN
+    let b = Float.MIN_POSITIVE
+    io.println("{a} {b}")
+}
+"#
+    let mut bad: List[Str] = []
+    for d in diags_of(src) {
+        if d.contains(" E0547 ") { bad.push(d) }
+    }
+    for b in bad { io.eprintln("got: {b}") }
+    assert(bad.len() == 0)
+}
+
+// The errors in `diags_of(src)` that contain `part`.
+fn diags_with(src: Str, part: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Str] = []
+    for d in diags_of(src) {
+        if d.contains(part) { out.push(d) }
+    }
+    out
+}
+
+// Inside an impl, `Self` is the impl's type (§3.5): an enum's `Self` has its variants, a
+// struct's `Self` has none, and either one reaches the type's associated fns.
+test "Self in an impl names the impl's type" {
+    let src = #"trait Named {
+    fn Fresh() -> Self
+    fn Again() -> Self
+}
+
+type Color { Red, Green, Rgb(Int) }
+type Point { x: Int }
+
+impl Named for Color {
+    fn Fresh() -> Self { Self.Rgb(7) }
+    fn Again() -> Self { Self.Gren }  // SELFENUM
+}
+
+impl Named for Point {
+    fn Fresh() -> Self { Self.Zed(1) }  // SELFSTRUCT
+    fn Again() -> Self { Self.Fresh() }
+}
+
+fn name(c: Color) -> Str {
+    match c {
+        Color.Red => "red"
+        _ => "other"
+    }
+}
+
+trait Shown {
+    fn shown(self) -> Str
+}
+
+impl Shown for Color {
+    fn shown(self) -> Str {
+        match self {
+            Self.Red => "red"
+            Self.Green => "green"
+            Self.Rgb(n) => "rgb {n}"
+        }
+    }
+}
+
+fn main() {
+    io.println("{name(Color.Fresh())} {Color.Red.shown()} {Point.Again().x}")
+}
+"#
+    let gren = span(src, "SELFENUM", "Gren")
+    assert_diags(src, [
+        "{gren}: E0547 `Color` has no variant `Gren` | help: did you mean `Green`?",
+        no_variants(src, "SELFSTRUCT", "`Point` is a struct; it has no variants")
+    ])
+}
+
+test "an alias of a struct reaches the struct's associated fns" {
+    let src = #"trait Named {
+    fn Fresh() -> Self
+}
+
+type Point { x: Int }
+type P = Point
+
+impl Named for Point {
+    fn Fresh() -> Self { Point { x: 1 } }
+}
+
+fn main() {
+    let p = P.Fresh()
+    io.println("{p.x}")
+}
+"#
+    assert_diags(src, [])
+}
+
+test "a core type imported under another name keeps its variants" {
+    let src = #"import blink.core.{Option as Opt}
+
+fn f(o: Option[Int]) -> Int {
+    match o {
+        Opt.Some(v) => v
+        Opt.None => 0
+    }
+}
+
+fn main() {
+    let a = Opt.Some(3)
+    let b: Option[Int] = Opt.None
+    io.println("{f(a)} {f(b)}")
+}
+"#
+    let bad = diags_with(src, " E0547 ")
+    for b in bad { io.eprintln("got: {b}") }
+    assert(bad.len() == 0)
+}
+
+// The unknown type is reported where the alias names it; the qualifier adds nothing.
+test "a qualifier whose type did not resolve gets no second error" {
+    let src = #"type Bad = Missing
+type Many = List[Missing]
+
+fn f(n: Int) -> Int {
+    match n {
+        Bad.Zed => 1
+        _ => 0
+    }
+}
+
+fn main() {
+    let a = Bad.Zed
+    let c = Many.Zed
+    io.println("{f(1)}")
+}
+"#
+    let bad = diags_with(src, " E0547 ")
+    for b in bad { io.eprintln("got: {b}") }
+    assert(bad.len() == 0)
+}
+
+// F32 and F64 are reserved names the compiler does not build yet, so any use of them is the
+// reserved-type error, a declared constant included.
+test "a member of a reserved float type is the reserved-type error" {
+    let src = #"fn f(n: Int) -> Int {
+    match n {
+        F64.Zed => 1
+        _ => 0
+    }
+}
+
+fn main() {
+    let a = F64.Zed
+    let b = F32.PI
+    io.println("{f(1)}")
+}
+"#
+    let bad = diags_with(src, " E0547 ")
+    let reserved = diags_with(src, "is reserved but not yet supported")
+    for b in bad { io.eprintln("got: {b}") }
+    if reserved.len() != 3 {
+        for d in diags_of(src) { io.eprintln("diag: {d}") }
+    }
+    assert(bad.len() == 0 && reserved.len() == 3)
+}
+
+// `F32` and `F64` are reserved type names the compiler does not build yet. As the qualifier of a
+// static call or of a member read they get the same E0507 as in a type position, at the
+// qualifier, and no other report.
+
+fn reports() -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            if out != "" { out = out.concat(", ") }
+            out = out.concat("{d.code} {d.line}:{d.col} {d.message}")
+        }
+    }
+    out
+}
+
+fn decls_with_main(decls: Str, body: Str) -> Str {
+    "{decls}\nfn main() \{\n{body}\n}\n"
+}
+
+test "a static call on F32 is E0507 at the qualifier" {
+    typecheck_source("build/tc_reserved_qual_f32_call.bl", decls_with_main("", "    let f = F32.from_bits(1)\n    io.println(\"\{f}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported")
+}
+
+test "a static call on F64 is E0507 at the qualifier" {
+    typecheck_source("build/tc_reserved_qual_f64_call.bl", decls_with_main("", "    let f = F64.parse(\"1\")\n    io.println(\"\{f}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F64` is reserved but not yet supported")
+}
+
+test "a static read on F32 with no call is E0507 at the qualifier" {
+    typecheck_source("build/tc_reserved_qual_f32_read.bl", decls_with_main("", "    let f = F32.from_bits\n    io.println(\"\{f(1)}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported")
+}
+
+test "a constant read on F32 is E0507 at the qualifier" {
+    typecheck_source("build/tc_reserved_qual_f32_const.bl", decls_with_main("", "    let f = F32.MAX\n    io.println(\"\{f}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported")
+}
+
+test "a static call on F32 as an argument is one E0507" {
+    typecheck_source("build/tc_reserved_qual_f32_arg.bl", decls_with_main("fn take(x: Int) -> Int \{ x }", "    io.println(\"\{take(F32.from_bits(1))}\")"))
+    assert_eq(reports(), "E0507 3:23 type `F32` is reserved but not yet supported")
+}
+
+test "a trait-qualified call on an F32 static is one E0507" {
+    typecheck_source("build/tc_reserved_qual_f32_sized.bl", decls_with_main("", "    let n = Sized.len(F32.from_bits(1))\n    io.println(\"\{n}\")"))
+    assert_eq(reports(), "E0507 3:23 type `F32` is reserved but not yet supported")
+}
+
+test "a method on the result of an F32 static is one E0507" {
+    typecheck_source("build/tc_reserved_qual_f32_chain.bl", decls_with_main("", "    let b = F32.from_bits(1).to_bits()\n    io.println(\"\{b}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported")
+}
+
+test "a value named F32 is not the reserved type" {
+    typecheck_source("build/tc_reserved_qual_value.bl", decls_with_main("type P \{ n: Int }\ntrait Gt \{\n    fn get(self) -> Int\n}\nimpl Gt for P \{ fn get(self) -> Int \{ self.n } }", "    let F32 = P \{ n: 3 }\n    io.println(\"\{F32.get()}\")"))
+    assert_eq(reports(), "")
+}
+
+test "type arguments on a static call on F32 are not a second report" {
+    typecheck_source("build/tc_reserved_qual_targs.bl", decls_with_main("", "    let f = F32.from_bits[Int](1)\n    io.println(\"\{f}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported")
+}
+
+test "F32 and F64 in one call are one E0507 at each qualifier" {
+    typecheck_source("build/tc_reserved_qual_two_heads.bl", decls_with_main("", "    let f = F32.from_bits(F64.to_bits(1))\n    io.println(\"\{f}\")"))
+    assert_eq(reports(), "E0507 3:13 type `F32` is reserved but not yet supported, E0507 3:27 type `F64` is reserved but not yet supported")
+}
+
+test "a parameter named F32 is not the reserved type" {
+    typecheck_source("build/tc_reserved_qual_param.bl", "fn g(F32: Int) -> Int \{ F32.abs() }\nfn main() \{\n    io.println(\"\{g(1)}\")\n}\n")
+    assert_eq(reports(), "")
+}
+
+test "an import alias named F32 is not the reserved type" {
+    typecheck_source("build/tc_reserved_qual_alias.bl", decls_with_main("import std.num as F32", "    let a = F32.parse_int(\"1\")\n    let f = F32.int_to_str\n    io.println(\"\{a}\{f(2)}\")"))
+    assert_eq(reports(), "")
+}
+
+// A trait-qualified call `Trait.m(recv)` runs the method of the impl of `Trait` for the
+// receiver's type (§3c.4 *Qualified Method Calls*). A sealed trait has an impl only for the
+// built-in types of its §3.2 row, so a receiver of any other type has no method to run. That is
+// E0505 at check, as a user trait's qualified call on a receiver with no impl is, and a type
+// parameter that its bound does not give the trait is E0306. Neither is a clean check that the
+// build then cannot compile. The guard rows are the legal sealed calls.
+
+fn receiver_probe_src(body: Str) -> Str {
+    let head = #"type Bites { v: Int }
+trait Tr { fn m(self) -> Int }
+fn main() {
+    let b = Bites { v: 3 }
+    let m: Map[Str, Int] = Map()
+    let xs: List[Int] = [1]
+    let ws: List[Str] = ["a"]
+    let by = Bytes.new()
+    let sb = StringBuilder.new()
+    let mut st: Set[Int] = Set()
+"#
+    "{head}    let _ = {body}\n    let _ = b.v + m.len() + xs.len() + ws.len() + by.len() + sb.len() + st.len()\n\}\n"
+}
+
+// Every error's name and message, in report order.
+fn errors_at_path_of(path: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message}") }
+        }
+        out
+    }
+}
+
+fn refused_once(call: Str, want: Str) -> Bool ! FS, Env.Exit, Env.Read, IO {
+    let errs = errors_at_path_of("build/tc_sealed_qual_recv_bad.bl", receiver_probe_src(call))
+    let ok = errs.len() == 1 && errs.get(0).unwrap() == want
+    if !ok {
+        io.println("FAIL: {call} wants exactly `{want}`, got:")
+        for e in errs { io.println("  {e}") }
+    }
+    ok
+}
+
+fn accepted(call: Str) -> Bool ! FS, Env.Exit, Env.Read, IO {
+    let errs = errors_at_path_of("build/tc_sealed_qual_recv_ok.bl", receiver_probe_src(call))
+    for e in errs { io.println("FAIL: {call} unexpected: {e}") }
+    errs.len() == 0
+}
+
+test "a sealed trait's qualified call on a user type is E0505 at check" {
+    assert(refused_once("Sized.len(b)", "UnresolvedMethod: unresolved method `.len` on type Bites"))
+    assert(refused_once("Sized.is_empty(b)", "UnresolvedMethod: unresolved method `.is_empty` on type Bites"))
+    assert(refused_once(#"Joinable.join(b, ",")"#, "UnresolvedMethod: unresolved method `.join` on type Bites"))
+}
+
+test "a sealed trait's qualified call on a scalar is E0505 at check" {
+    assert(refused_once("Sized.len(1)", "UnresolvedMethod: unresolved method `.len` on type Int"))
+    assert(refused_once("StrOps.trim(1)", "UnresolvedMethod: unresolved method `.trim` on type Int"))
+}
+
+test "a sealed trait's qualified call on a built-in type outside the trait's row is E0505 at check" {
+    assert(refused_once("ListOps.len(m)", "UnresolvedMethod: unresolved method `.len` on type Map[Str, Int]"))
+    assert(refused_once("StrOps.len(xs)", "UnresolvedMethod: unresolved method `.len` on type List[Int]"))
+    assert(refused_once("Joinable.join(m, \",\")", "UnresolvedMethod: unresolved method `.join` on type Map[Str, Int]"))
+    assert(refused_once(#"Contains.contains("abc", "b")"#, "UnresolvedMethod: unresolved method `.contains` on type Str"))
+    assert(refused_once("BytesOps.to_hex(xs)", "UnresolvedMethod: unresolved method `.to_hex` on type List[Int]"))
+    assert(refused_once("StringBuildOps.len(xs)", "UnresolvedMethod: unresolved method `.len` on type List[Int]"))
+    assert(refused_once("MapOps.get(xs, 0)", "UnresolvedMethod: unresolved method `.get` on type List[Int]"))
+    assert(refused_once("SetOps.union(xs, st)", "UnresolvedMethod: unresolved method `.union` on type List[Int]"))
+    assert(refused_once("Sized.len(true)", "UnresolvedMethod: unresolved method `.len` on type Bool"))
+}
+
+// A qualified call on a Never receiver resolves as the method call does. Never has only its
+// prelude impls (§3.2), so a sealed trait's call gets the method call's report.
+test "a sealed trait's qualified call on a Never receiver is E0505 at check, as the method call is" {
+    assert(refused_once(#"panic("x").len()"#, "UnresolvedMethod: unresolved method `.len` on type Never"))
+    assert(refused_once(#"Sized.len(panic("x"))"#, "UnresolvedMethod: unresolved method `.len` on type Never"))
+    assert(refused_once(#"StrOps.trim(panic("y"))"#, "UnresolvedMethod: unresolved method `.trim` on type Never"))
+}
+
+// This already held before the sealed-trait rows did; it keeps the two kinds of trait in step.
+test "guard: a user trait's qualified call on a Never receiver is E0505 at check, as the method call is" {
+    assert(refused_once(#"Tr.m(panic("z"))"#, "UnresolvedMethod: unresolved method `.m` on type Never"))
+}
+
+test "guard: a receiver that joins a value with Never stays accepted" {
+    assert(accepted(#"Sized.len(if true { "a" } else { panic("x") })"#))
+}
+
+test "guard: the legal sealed qualified calls stay accepted" {
+    assert(accepted(#"Sized.len("abc")"#))
+    assert(accepted("Sized.len([1])"))
+    assert(accepted("Sized.len(m)"))
+    assert(accepted(#"Sized.is_empty("")"#))
+    assert(accepted(#"Joinable.join(ws, ",")"#))
+    assert(accepted("ListOps.get(xs, 0)"))
+    assert(accepted("Sized.len(by)"))
+    assert(accepted("Sized.len(sb)"))
+    assert(accepted("Sized.len(st)"))
+    assert(accepted("Contains.contains(st, 1)"))
+    assert(accepted("Contains.contains(xs, 1)"))
+    assert(accepted(#"Contains.contains(m, "a")"#))
+    assert(accepted("BytesOps.to_hex(by)"))
+    assert(accepted("StringBuildOps.len(sb)"))
+    assert(accepted(#"MapOps.get(m, "a")"#))
+    assert(accepted("SetOps.insert(st, 2)"))
+}
+
+// Every error's name and message for a program whose generic fn `body` makes the call.
+fn generic_errors(path: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    errors_at_path_of(path, "{body}\nfn main() \{\n    let _ = size(\"abc\")\n\}\n")
+}
+
+test "guard: a sealed qualified call on a bounded type parameter stays accepted" {
+    let errs = generic_errors("build/tc_sealed_qual_recv_bound.bl", "fn size[T: Sized](x: T) -> Int \{ Sized.len(x) }")
+    for e in errs { io.println("FAIL: unexpected: {e}") }
+    assert_eq(errs.len(), 0)
+}
+
+test "a sealed qualified call on a type parameter its bound does not name is E0306 at check" {
+    let want = "TraitBoundNotSatisfied: type parameter `T` is not bound by trait `Sized`, so `Sized.len` is not available on it"
+    for head in ["fn size[T](x: T)", "fn size[T: Display](x: T)"] {
+        let errs = generic_errors("build/tc_sealed_qual_recv_tparam.bl", "{head} -> Int \{ Sized.len(x) }")
+        for e in errs { if e != want { io.println("FAIL: {head}: {e}") } }
+        assert_eq(errs, [want])
+    }
+    let errs = generic_errors("build/tc_sealed_qual_recv_tparam.bl", "fn size[T: Sized](x: T) -> Int \{ StrOps.len(x) }")
+    for e in errs { io.println("got: {e}") }
+    assert_eq(errs, ["TraitBoundNotSatisfied: type parameter `T` is not bound by trait `StrOps`, so `StrOps.len` is not available on it"])
+}
+
+test "guard: a user trait's qualified call on a receiver with no impl is E0505 at check" {
+    assert(refused_once("Tr.m(1)", "UnresolvedMethod: unresolved method `.m` on type Int"))
+}
+
+// A user type or trait spelled like a sealed trait is what its qualifier names, so the call is
+// that declaration's own: a user type's static method runs, and a user trait is only E0907.
+test "guard: a qualifier that names a user type spelled like a sealed trait reaches that type" {
+    let src = #"type Sized { n: Int }
+trait Mk { fn mk(n: Int) -> Self }
+impl Mk for Sized { fn mk(n: Int) -> Sized { Sized { n: n } } }
+fn main() {
+    let s = Sized.mk(4)
+    let _ = s.n
+}
+"#
+    let errs = errors_at_path_of("build/tc_sealed_qual_user_type.bl", src)
+    for e in errs { io.println("FAIL: unexpected: {e}") }
+    assert_eq(errs.len(), 0)
+}
+
+test "an impl block named like a sealed trait is E0907 and its qualified call reads the user type" {
+    let src = #"type Joinable { n: Int }
+impl Joinable {
+    fn join(a: Int, b: Str) -> Str { "{a}{b}" }
+}
+fn main() {
+    let _ = Joinable.join(1, "x")
+}
+"#
+    let errs = errors_at_path_of("build/tc_sealed_qual_user_inherent.bl", src)
+    for e in errs { io.println("got: {e}") }
+    assert_eq(errs.len(), 2)
+    assert(errs.get(0).unwrap().starts_with("TraitContractSealedBuiltin: "))
+    // The refused impl leaves the type with no `join`, as for a trait name that is not defined.
+    assert_eq(errs.get(1).unwrap(), "UnresolvedMethod: no member `join` on type `Joinable`")
+}
+
+// A std trait-qualified call `Trait.method(x, ..)` is judged as `x.method(..)` is: a type
+// without the trait is refused, a method the compiler cannot build yet is refused as not built,
+// and the arguments after `x` are checked against the trait's signature
+// (sections/03c_protocols.md *Explicit trait + method*, sections/03_types.md *Built-in Trait
+// Implementations*).
+
+// Each error as "name: message | note | note | help: help".
+fn errors_with_notes_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_std_trait_qualified_call_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            out.push("{line} | help: {d.help}")
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+fn std_trait_call_src(decls: Str, stmts: Str) -> Str {
+    "{decls}fn main() \{\n{stmts}}\n"
+}
+
+fn one_error_with_notes(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = errors_with_notes_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+let PLAIN = "type QjPlain \{\n    a: Int\n}\n"
+
+test "a qualified call is typed by the trait's signature" {
+    let src = std_trait_call_src("@derive(Eq, Debug, Hash, Clone)\ntype QjDerived \{\n    a: Int\n}\n",
+        "    let a: Bool = Eq.eq(1, 2)\n    let b: Str = Debug.debug([1])\n    let c: U64 = Hash.hash(\"x\")\n    let d: QjDerived = Clone.clone(QjDerived \{ a: 1 })\n    let e: Bool = Eq.eq(d, d)\n    let f: Ordering = Ord.cmp(1.5, 2.5)\n    let g: U64 = Hash.hash((1, \"x\"))\n")
+    assert_eq(errors_with_notes_of(src).len(), 0)
+    let wrong = one_error_with_notes(std_trait_call_src("", "    let x: Str = Eq.eq(1, 1)\n"))
+    assert(wrong.contains("Str") && wrong.contains("Bool"), wrong)
+}
+
+test "a qualified call on a type without the trait is refused" {
+    let clone = one_error_with_notes(std_trait_call_src(PLAIN, "    let _ = Clone.clone(QjPlain \{ a: 1 })\n"))
+    assert(clone.contains("QjPlain") && clone.contains("clone"), clone)
+    let eq = one_error_with_notes(std_trait_call_src(PLAIN, "    let _ = Eq.eq(QjPlain \{ a: 1 }, QjPlain \{ a: 1 })\n"))
+    assert(eq.contains("QjPlain") && eq.contains("eq"), eq)
+    let hash = one_error_with_notes(std_trait_call_src("", "    let _ = Hash.hash(1.5)\n"))
+    assert(hash.contains("`Float` does not implement `Hash`"), hash)
+    let debug = one_error_with_notes(std_trait_call_src(PLAIN, "    let _ = Debug.debug([QjPlain \{ a: 1 }])\n"))
+    assert(debug.contains("`List[QjPlain]` does not implement `Debug`"), debug)
+}
+
+test "a qualified call the compiler cannot build yet is refused as not built" {
+    let cmp = one_error_with_notes(std_trait_call_src("", "    let _ = Ord.cmp((1, 2), (1, 3))\n"))
+    assert(cmp.contains("`cmp` on `(Int, Int)` is not built yet: the compiler cannot order a tuple"), cmp)
+    let debug = one_error_with_notes(std_trait_call_src("", "    let _ = Debug.debug((1, 2))\n"))
+    assert(debug.contains("`debug` on `(Int, Int)` is not built yet"), debug)
+}
+
+test "a qualified call checks its argument count and the other value's type" {
+    let few = one_error_with_notes(std_trait_call_src("", "    let _ = Eq.eq(1)\n"))
+    assert(few.contains("`Eq.eq` expects 2 argument(s) including the receiver, got 1"), few)
+    let many = one_error_with_notes(std_trait_call_src("", "    let _ = Clone.clone(1, 2)\n"))
+    assert(many.contains("`Clone.clone` expects 1 argument(s) including the receiver, got 2"), many)
+    let other = one_error_with_notes(std_trait_call_src("", "    let _ = Eq.eq(1, \"a\")\n"))
+    assert(other.contains("Int") && other.contains("Str"), other)
+    let list = one_error_with_notes(std_trait_call_src("", "    let _ = Eq.eq([1], [\"a\"])\n"))
+    assert(list.contains("List[Int]") || list.contains("Int"), list)
+}
+
+// `Trait.method(receiver, args)` gets `Self` from its receiver. A method with no `self` (an
+// associated function) has no receiver, so `Trait.method(..)` cannot say which type's impl to
+// run, and the call is error[AssociatedFnThroughTrait] at check, also when the first argument
+// has a type with an impl of the trait. The name with no call, `From.from`, is the same error at
+// the reference. When the expected type fixes `Self`, the help names the type-scoped form, and
+// it is a fix only when that type has one impl of the name and the rewritten site checks
+// (sections/03c_protocols.md *Impl-Qualified Calls*, sections/03_types.md §3.4 *A
+// trait-qualified method named as a value*).
+
+// Each error as "name: message | note | note | help: help".
+fn errors_with_notes_and_fix_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_trait_qualified_call_with_no_self_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            line = "{line} | help: {d.help}"
+            if d.fix_action != "" { line = "{line} | fix: `{d.fix_text}` at {d.fix_line}:{d.fix_col}-{d.fix_end_line}:{d.fix_end_col}" }
+            out.push(line)
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+
+fn one_error_with_notes_and_fix(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = errors_with_notes_and_fix_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+let MAKER = "trait NsMk \{\n    fn make(_n: Int) -> Int\n}\ntype NsS \{\n    n: Int\n}\nimpl NsMk for NsS \{\n    fn make(_n: Int) -> Int \{ 7 }\n}\nimpl NsMk for Int \{\n    fn make(_n: Int) -> Int \{ 9 }\n}\n"
+
+let NO_ARGS = "trait NsAlpha \{\n    fn make() -> Self\n}\ntype NsW \{\n    v: Int\n}\nimpl NsAlpha for NsW \{\n    fn make() -> Self \{ NsW \{ v: 1 } }\n}\n"
+
+test "an associated function called through its trait is refused" {
+    let e = one_error_with_notes_and_fix(std_trait_call_src(MAKER, "    let _ = NsMk.make(3)\n"))
+    assert(e.starts_with("AssociatedFnThroughTrait: "), e)
+    assert(e.contains("`NsMk.make` takes no `self`, so the call names no type whose impl to run"), e)
+    assert(e.contains("help: call it through the type: `Type.make(..)`"), e)
+}
+
+test "an associated function with no parameters called through its trait is refused" {
+    let e = one_error_with_notes_and_fix(std_trait_call_src(NO_ARGS, "    let _ = NsAlpha.make()\n"))
+    assert(e.contains("`NsAlpha.make` takes no `self`"), e)
+    assert(e.contains("help: call it through the type: `Type.make()`"), e)
+    assert(!e.contains("fix:"), e)
+}
+
+test "the expected type names the type in the help and the fix" {
+    let typed = one_error_with_notes_and_fix(std_trait_call_src(NO_ARGS, "    let _w: NsW = NsAlpha.make()\n"))
+    assert(typed.starts_with("AssociatedFnThroughTrait: `NsAlpha.make` takes no `self`"), typed)
+    assert(typed.contains("help: call it through the type: `NsW.make()` | fix: `NsW` at 11:19-11:26"), typed)
+}
+
+test "a generic associated function called through its trait is refused" {
+    let decls = "trait NsGen \{\n    fn make[U](_u: U) -> Int\n}\nimpl NsGen for Int \{\n    fn make[U](_u: U) -> Int \{ 9 }\n}\n"
+    let e = one_error_with_notes_and_fix(std_trait_call_src(decls, "    let _ = NsGen.make(3)\n"))
+    assert(e.contains("`NsGen.make` takes no `self`"), e)
+}
+
+test "an associated function called through its trait in a generic body is refused" {
+    let decls = "{NO_ARGS}fn ns_build[T: NsAlpha]() -> T \{\n    NsAlpha.make()\n}\n"
+    let e = one_error_with_notes_and_fix(std_trait_call_src(decls, "    let _w: NsW = ns_build()\n"))
+    assert(e.starts_with("AssociatedFnThroughTrait: `NsAlpha.make` takes no `self`"), e)
+    // `T.make()` names the function through the type parameter, which the checker does not
+    // take yet, so the help has no fix.
+    assert(e.contains("help: call it through the type: `T.make()`"), e)
+    assert(!e.contains("fix:"), e)
+}
+
+test "a conversion called through its trait is refused" {
+    let from = one_error_with_notes_and_fix(std_trait_call_src("", "    let _x: Int = From.from(3)\n"))
+    assert(from.starts_with("AssociatedFnThroughTrait: `From.from` takes no `self`"), from)
+    let try_from = one_error_with_notes_and_fix(std_trait_call_src("", "    let _c: Result[U8, ConversionError] = TryFrom.try_from(65)\n"))
+    assert(try_from.starts_with("AssociatedFnThroughTrait: `TryFrom.try_from` takes no `self`"), try_from)
+}
+
+let WRAP = "type NsWr \{\n    v: Int\n}\nimpl From[Int] for NsWr \{\n    fn from(x: Int) -> NsWr \{ NsWr \{ v: x } }\n}\n"
+
+test "a conversion through its trait at a type with one impl gets the fix" {
+    let e = one_error_with_notes_and_fix(std_trait_call_src(WRAP, "    let _w: NsWr = From.from(3)\n"))
+    assert(e.starts_with("AssociatedFnThroughTrait: `From.from` takes no `self`"), e)
+    assert(e.contains("help: call it through the type: `NsWr.from(3)` | fix: `NsWr` at 8:20-8:24"), e)
+}
+
+test "a conversion through its trait at a type with several impls gets no fix" {
+    let decls = "{WRAP}impl From[Str] for NsWr \{\n    fn from(s: Str) -> NsWr \{ NsWr \{ v: s.len() } }\n}\n"
+    let e = one_error_with_notes_and_fix(std_trait_call_src(decls, "    let _w: NsWr = From.from(3)\n"))
+    assert(e.contains("help: call it through the type: `NsWr.from(3)`"), e)
+    assert(!e.contains("fix:"), e)
+}
+
+test "an associated function named through its trait with no call is refused at the reference" {
+    let e = one_error_with_notes_and_fix(std_trait_call_src(WRAP, "    let ws: List[NsWr] = [1, 2].map(From.from)\n    let _ = ws\n"))
+    assert(e.starts_with("AssociatedFnThroughTrait: `From.from` takes no `self`"), e)
+    assert(e.contains("help: name it through the type: `NsWr.from` | fix: `NsWr` at 8:37-8:41"), e)
+    let bare = one_error_with_notes_and_fix(std_trait_call_src(NO_ARGS, "    let f = NsAlpha.make\n    let _ = f\n"))
+    assert(bare.starts_with("AssociatedFnThroughTrait: `NsAlpha.make` takes no `self`"), bare)
+    assert(bare.contains("help: name it through the type: `Type.make`"), bare)
+    assert(!bare.contains("fix:"), bare)
+    let typed = one_error_with_notes_and_fix(std_trait_call_src(NO_ARGS, "    let f: fn() -> NsW = NsAlpha.make\n    let _ = f\n"))
+    assert(typed.contains("help: name it through the type: `NsW.make` | fix: `NsW` at 11:26-11:33"), typed)
+}
+
+test "a method with self called through its trait still checks" {
+    let decls = "trait NsSize \{\n    fn size(self) -> Int\n}\ntype NsBox \{\n    n: Int\n}\nimpl NsSize for NsBox \{\n    fn size(self) -> Int \{ self.n }\n}\n"
+    assert_eq(errors_with_notes_and_fix_of(std_trait_call_src(decls, "    let _s: Int = NsSize.size(NsBox \{ n: 1 })\n")).len(), 0)
+}
+
+// `Trait.m` with no argument list, for a method that takes `self`, is a function value of type
+// `fn(Self, P2, ..., Pn) -> R`. The expected type fixes `Self`, the trait's type parameters and
+// the method's type parameters, and the value is legal exactly where its closure form is legal.
+// When nothing fixes a binder it is error[CannotInferType] at the reference, and when the fixed
+// `Self` has no impl of the trait it is error[TraitBoundNotSatisfied] at the reference
+// (sections/03_types.md §3.4 *A trait-qualified method named as a value*).
+
+// Each error as "name at line:col: message | note | help: help".
+fn errors_at_with_notes_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_typecheck_a_trait_qualified_method_value_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            let mut line = "{d.name} at {d.line}:{d.col}: {d.message}"
+            for n in d.notes { line = "{line} | {n}" }
+            line = "{line} | help: {d.help}"
+            out.push(line)
+        }
+    }
+    for e in out { io.println("  diag: {e}") }
+    out
+}
+
+// The declarations take lines 1-25, so the first statement of `main` is line 27.
+let DECLS = "trait TvSame \{\n    fn same(self, o: Self) -> Bool\n}\nimpl TvSame for Int \{\n    fn same(self, o: Self) -> Bool \{ self == o }\n}\ntrait TvConv[T] \{\n    fn conv(self) -> T\n}\nimpl TvConv[Str] for Int \{\n    fn conv(self) -> Str \{ \"c\{self}\" }\n}\ntrait TvPick \{\n    fn pick[X](self, a: X, b: X) -> X\n}\nimpl TvPick for Bool \{\n    fn pick[X](self, a: X, b: X) -> X \{ if self \{ a } else \{ b } }\n}\n@derive(Clone, Eq)\ntype TvU \{ n: Int }\nimpl Display for TvU \{\n    fn fmt(self, mut sb: StringBuilder) \{ sb.write(\"U\") }\n}\nfn tv_ap[A](f: fn(A) -> TvU) -> Int \{ let _ = f\n 1 }\n"
+
+fn trait_decls_with_main(stmts: Str) -> Str {
+    "{DECLS}fn main() \{\n{stmts}}\n"
+}
+
+fn with_fns(fns: Str, stmts: Str) -> Str {
+    "{DECLS}{fns}fn main() \{\n{stmts}}\n"
+}
+
+fn clean(src: Str) ! FS, Env.Exit, Env.Read, IO {
+    assert_eq(errors_at_with_notes_of(src).len(), 0)
+}
+
+fn one_error_at_with_notes(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let errs = errors_at_with_notes_of(src)
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+test "the expected type of a binding fixes Self of a method value" {
+    clean(trait_decls_with_main("    let f: fn(Int, Int) -> Bool = TvSame.same\n    let _ = f(1, 2)\n"))
+}
+
+test "a parameter type fixes Self of a std trait method value" {
+    clean(trait_decls_with_main("    let xs = [TvU \{ n: 1 }]\n    let _ys: List[TvU] = xs.map(Clone.clone)\n    let _ss: List[Str] = xs.map(Display.display)\n"))
+}
+
+test "std trait method values on a built-in type check" {
+    clean(trait_decls_with_main("    let e: fn(Int, Int) -> Bool = Eq.eq\n    let d: fn(Int) -> Str = Display.display\n    let _ = e(1, 1)\n    let _ = d(1)\n"))
+}
+
+test "a derived Eq is a method value" {
+    clean(trait_decls_with_main("    let e: fn(TvU, TvU) -> Bool = Eq.eq\n    let _ = e(TvU \{ n: 1 }, TvU \{ n: 1 })\n"))
+}
+
+test "a later call fixes Self of a method value with no expected type" {
+    clean(trait_decls_with_main("    let g = TvSame.same\n    let _ = g(2, 2)\n"))
+}
+
+test "a method value with nothing to fix Self is refused at the reference" {
+    let e = one_error_at_with_notes(trait_decls_with_main("    let g = TvSame.same\n"))
+    assert(e.starts_with("CannotInferType at 27:13: "), e)
+    assert(e.contains("TvSame.same"), e)
+}
+
+test "a fixed Self with no impl of the trait is refused at the reference" {
+    let e = one_error_at_with_notes(trait_decls_with_main("    let h: fn(Str, Str) -> Bool = TvSame.same\n    let _ = h\n"))
+    assert(e.starts_with("TraitBoundNotSatisfied at 27:35: "), e)
+    assert(e.contains("Str"), e)
+    assert(e.contains("TvSame"), e)
+}
+
+test "a want that fixes Self through the return slot of the same binder checks" {
+    clean(trait_decls_with_main("    let _ = tv_ap(Clone.clone)\n"))
+}
+
+test "a bounded type parameter fixes Self in a generic body" {
+    let fns = "fn tv_eqs[T: TvSame](a: T, b: T) -> Bool \{\n    let f: fn(T, T) -> Bool = TvSame.same\n    f(a, b)\n}\n"
+    clean(with_fns(fns, "    let _ = tv_eqs(1, 2)\n"))
+}
+
+test "an unbounded type parameter as Self is refused at the reference" {
+    let fns = "fn tv_eqs[T](a: T, b: T) -> Bool \{\n    let f: fn(T, T) -> Bool = TvSame.same\n    f(a, b)\n}\n"
+    let e = one_error_at_with_notes(with_fns(fns, "    let _ = tv_eqs(1, 2)\n"))
+    assert(e.starts_with("TraitBoundNotSatisfied at 27:31: "), e)
+}
+
+test "the expected type fixes the type parameter of the trait" {
+    clean(trait_decls_with_main("    let cv: fn(Int) -> Str = TvConv.conv\n    let _ = cv(4)\n"))
+}
+
+test "a trait type parameter with no impl for Self is refused at the reference" {
+    let e = one_error_at_with_notes(trait_decls_with_main("    let cv: fn(Int) -> Int = TvConv.conv\n    let _ = cv\n"))
+    assert(e.starts_with("TraitBoundNotSatisfied at 27:30: "), e)
+}
+
+test "the expected type fixes the type parameter of the method" {
+    clean(trait_decls_with_main("    let p: fn(Bool, Int, Int) -> Int = TvPick.pick\n    let _ = p(true, 1, 2)\n"))
+}
+
+// A row may name an effect with the qualifier of the module that declares it (§4.3 "A
+// qualified effect name"). `lib.Log`, `l.Log` with `import lib as l`, and `Log` inside lib all
+// name one effect, so a row that spells it one way covers a call that needs it spelled another.
+
+let LOG_FLUSH_AUDIT_LIB: Str = "pub effect Log \{\n    effect Emit \{\n        fn log(msg: Str)\n    }\n    effect Flush \{\n        fn flush()\n    }\n}\n\npub effect Audit \{\n    effect Rec \{\n        fn rec(msg: Str)\n    }\n}\n\npub fn note() ! Log \{ log.log(\"lib\") }\n\npub type R \{ n: Int }\n\nimpl Closeable for R \{\n    fn close(self) ! Log \{ log.log(\"close\") }\n}\n\npub trait Speaker \{\n    fn speak(self) ! Log\n}\n"
+
+// An effect named like lib's, and an effect-free module.
+let OTHER_LIB: Str = "pub effect Log \{\n    effect Emit \{\n        fn log(msg: Str)\n    }\n}\n\npub fn shout() ! Log \{ log.log(\"other\") }\n"
+let PLAIN_LIB: Str = "pub fn calm() -> Int \{ 1 }\n"
+
+fn main_errors(main_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    main_errors_with(main_src, "")
+}
+
+// The errors in src/main.bl of a package of lib (LOG_LIB), plain (PLAIN_LIB), main, and other
+// (`other_src`, when not empty), one per line as "code name line:col: message".
+fn main_errors_with(main_src: Str, other_src: Str) -> Str ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_qualified_row.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", LOG_FLUSH_AUDIT_LIB).unwrap()
+        fs.write("{dir}/src/plain.bl", PLAIN_LIB).unwrap()
+        if other_src != "" { fs.write("{dir}/src/other.bl", other_src).unwrap() }
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" && d.file == main_path {
+                out = out.concat("{d.code} {d.name} {d.line}:{d.col}: {d.message}\n")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+test "a module-qualified row covers a call to a fn whose row spells the effect bare" {
+    let got = main_errors("import lib\n\nfn twice() ! lib.Log \{\n    lib.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a module-qualified row covers an operation of a sub-effect" {
+    let got = main_errors("import lib\n\nfn say() ! lib.Log \{\n    log.log(\"main\")\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "an aliased qualifier names the same effect" {
+    let got = main_errors("import lib as l\n\nfn twice() ! l.Log \{\n    l.note()\n    log.log(\"main\")\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a module-qualified row covers the close of a with item and a call of close" {
+    let got = main_errors("import lib\n\nfn held() ! lib.Log \{\n    with lib.R \{ n: 1 } as _r \{ }\n    lib.R \{ n: 2 }.close()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "an impl method row and a bound call name the trait's effect through the qualifier" {
+    let got = main_errors("import lib\nimport lib.\{Speaker}\n\ntype P \{ n: Int }\n\nimpl Speaker for P \{\n    fn speak(self) ! lib.Log \{ log.log(\"p\") }\n}\n\nfn talk[T: Speaker](t: T) ! lib.Log \{\n    t.speak()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a qualified row covers a call to a fn of the same file whose row is qualified too" {
+    let got = main_errors("import lib\n\nfn inner() ! lib.Log \{\n    lib.note()\n}\n\nfn outer() ! lib.Log \{\n    inner()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a bare row from a selective import covers a call whose row is qualified" {
+    let got = main_errors("import lib\nimport lib.\{Log}\n\nfn inner() ! lib.Log \{\n    lib.note()\n}\n\nfn outer() ! Log \{\n    inner()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a capabilities budget covers a qualified row, spelt bare or qualified" {
+    let fn_f = "\n\nfn f() ! lib.Log \{\n    lib.note()\n}\n\nfn main() \{ }\n"
+    assert_eq(main_errors("@capabilities(Log)\nimport lib\nimport lib.\{Log}{fn_f}"), "")
+    assert_eq(main_errors("@capabilities(lib.Log)\nimport lib{fn_f}"), "")
+}
+
+test "a capabilities report spells the effect the way the file can write it" {
+    let got = main_errors("@capabilities(IO)\nimport lib\n\nfn f() ! lib.Log \{\n    lib.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "E0501 CapabilityBudgetExceeded 4:1: function `f` uses effect `lib.Log` which is not in @capabilities budget\n")
+}
+
+test "a module-qualified row does not cover a call that needs another effect of that module" {
+    let got = main_errors("import lib\n\nfn other() ! lib.Audit \{\n    lib.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "E0500 UndeclaredEffect 4:5: call to `note` needs effect `lib.Log`, which `other` does not declare\n")
+}
+
+test "a report names the effect bare when a selective import binds it" {
+    let got = main_errors("import lib\nimport lib.\{Log}\n\nfn other() ! lib.Audit \{\n    lib.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "E0500 UndeclaredEffect 5:5: call to `note` needs effect `Log`, which `other` does not declare\n")
+}
+
+test "a report names the effect through the alias the file binds" {
+    let got = main_errors("import lib as l\n\nfn other() ! l.Audit \{\n    l.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "E0500 UndeclaredEffect 4:5: call to `note` needs effect `l.Log`, which `other` does not declare\n")
+}
+
+test "a module-qualified row covers the close of a main impl whose row is qualified" {
+    let got = main_errors("import lib\n\ntype R \{ n: Int }\n\nimpl Closeable for R \{\n    fn close(self) ! lib.Log \{ log.log(\"c\") }\n}\n\nfn held() ! lib.Log \{\n    with R \{ n: 1 } as _r \{ }\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a module-qualified row covers a call whose row spells the effect through an alias" {
+    let got = main_errors("import lib\nimport lib as l\n\nfn inner() ! l.Log \{\n    l.note()\n}\n\nfn outer() ! lib.Log \{\n    inner()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "")
+}
+
+test "a row that names one module's effect does not cover an effect of that name from another module" {
+    let got = main_errors_with("import lib\nimport other\n\nfn mixed() ! lib.Log \{\n    other.shout()\n}\n\nfn main() \{ }\n", OTHER_LIB)
+    assert_eq(got, "E0500 UndeclaredEffect 5:5: call to `shout` needs effect `other.Log`, which `mixed` does not declare\n")
+}
+
+test "a qualifier whose module declares no such effect is an unknown effect, and covers nothing" {
+    let got = main_errors("import lib\nimport plain\n\nfn f() ! plain.Log \{\n    lib.note()\n}\n\nfn main() \{ }\n")
+    assert_eq(got, "E0538 UnknownEffect 4:10: module `plain` does not export an effect `Log`\nE0500 UndeclaredEffect 5:5: call to `note` needs effect `lib.Log`, which `f` does not declare\n")
+}
+
+// `Trait.method(v)` names ONE trait (§3c:668-682, and the resolution table at :748 resolves
+// the form by "Explicit trait + method"). On a type-parameter receiver the bound is what
+// licenses the call, so a qualifier the bound does not name licenses nothing: the form whose
+// whole purpose is to select a trait must not fall through to a different one that happens to
+// define the same method name. §3c:677-680 writes the generic shape, so a type-parameter
+// receiver is in scope for the rule.
+//
+// Each row drives a probe, because the rejected row is a compile error and cannot live in this
+// file, and because the pinned reference compiler that builds this file accepts it.
+
+fn assert_one_error_named(label: Str, name: Str, want: Str) ! IO.Print {
+    let mut hits = 0
+    for d in diag_entries {
+        if d.name == name && d.message.contains(want) { hits = hits + 1 }
+    }
+    if hits != 1 {
+        io.println("FAIL: {label}: want one {name} mentioning '{want}', got:")
+        for d in diag_entries { io.println("  {d.name}: {d.message}") }
+    }
+    assert(hits == 1)
+}
+
+// Two traits declare `go`. Pt implements A only, so whichever trait the call names decides
+// both the answer and whether the program is legal at all.
+fn preamble() -> Str {
+    #"type Pt { x: Int }
+
+trait A {
+    fn go(self) -> Int
+}
+
+trait B {
+    fn go(self) -> Str
+}
+
+impl A for Pt {
+    fn go(self) -> Int { self.x }
+}
+
+impl B for Pt {
+    fn go(self) -> Str { "b" }
+}
+
+"#
+}
+
+test "a qualified call naming a trait the bound declares is accepted" {
+    let src = "{preamble()}fn f[T: A](v: T) -> Int \{
+    A.go(v)
+}
+
+fn main() \{
+    let n = f(Pt \{ x: 1 })
+    let _ = n
+}
+"
+    compile_only("qual_bound_names_the_trait", src)
+    assert_no_errors("qualified call inside its own bound")
+}
+
+test "a qualified call naming a trait outside the bound is rejected" {
+    let src = "{preamble()}fn f[T: A](v: T) -> Int \{
+    B.go(v)
+}
+
+fn main() \{
+    let n = f(Pt \{ x: 1 })
+    let _ = n
+}
+"
+    compile_only("qual_trait_outside_bound", src)
+    assert_one_error_named("qualified call outside the bound", "TraitBoundNotSatisfied", "B")
+}
+
+test "both qualifiers are accepted when the parameter is bound by both traits" {
+    let src = "{preamble()}fn f[T: A + B](v: T) -> Int \{
+    let s = B.go(v)
+    A.go(v) + s.len()
+}
+
+fn main() \{
+    let n = f(Pt \{ x: 1 })
+    let _ = n
+}
+"
+    compile_only("qual_two_bounds", src)
+    assert_no_errors("qualified calls under two bounds")
+}
+
+// `Trait.method(recv, args)` is the same call as `recv.method(args)` (§3c.4 Qualified Method
+// Calls), so a sealed ops trait's qualified spelling must draw exactly the report the instance
+// spelling draws: same name, same message, same help. Each row writes one call both ways and
+// compares the whole report. A row that passes because both spellings say nothing would prove
+// nothing, so every row also requires the instance spelling to report something.
+
+type Row {
+    setup: Str
+    inst: Str
+    qual: Str
+}
+
+fn ops_import_probe_src(setup: Str, call: Str) -> Str {
+    let head = #"import std.traits.{StrOps, BytesOps, StringBuildOps, Sized, Contains, ListOps, MapOps, SetOps, Joinable}
+type P { x: Int }
+fn main() {
+"#
+    "{head}    {setup}\n    let _ = {call}\n\}\n"
+}
+
+// Every error's code, message and help, in report order. The span is left out: the two
+// spellings put the call at different columns.
+fn error_report(path: Str, src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" { out.push("{d.name}: {d.message} | {d.help}") }
+        }
+        out
+    }
+}
+
+fn same_report(label: Str, a: List[Str], b: List[Str]) -> Bool ! IO.Print {
+    let mut same = a.len() == b.len()
+    let mut i = 0
+    while same && i < a.len() {
+        if a.get(i).unwrap() != b.get(i).unwrap() { same = false }
+        i = i + 1
+    }
+    if !same {
+        io.println("FAIL: {label}")
+        for e in a { io.println("  instance:  {e}") }
+        for e in b { io.println("  qualified: {e}") }
+    }
+    same
+}
+
+fn check_rows(rows: List[Row]) -> Int ! FS, Env.Exit, Env.Read, IO {
+    let mut bad = 0
+    for r in rows {
+        let inst = error_report("build/tc_ops_qual_same_inst.bl", ops_import_probe_src(r.setup, r.inst))
+        let qual = error_report("build/tc_ops_qual_same_qual.bl", ops_import_probe_src(r.setup, r.qual))
+        if inst.len() == 0 {
+            io.println("FAIL: {r.inst} reports nothing, so the row proves nothing")
+            bad = bad + 1
+        } else if !same_report(r.qual, inst, qual) {
+            bad = bad + 1
+        }
+    }
+    bad
+}
+
+test "Joinable.join refuses a receiver, separator and arity exactly as the instance call does" {
+    let rows: List[Row] = [
+        Row { setup: "let xs: List[Int] = [1, 2]", inst: #"xs.join(",")"#, qual: #"Joinable.join(xs, ",")"# },
+        Row { setup: #"let xs: List[Str] = ["a"]"#, inst: "xs.join(1)", qual: "Joinable.join(xs, 1)" },
+        Row { setup: #"let xs: List[Str] = ["a"]"#, inst: "xs.join()", qual: "Joinable.join(xs)" },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "StrOps calls refuse arguments and arity exactly as the instance call does" {
+    let rows: List[Row] = [
+        Row { setup: #"let s = "abc""#, inst: "s.contains(1)", qual: "StrOps.contains(s, 1)" },
+        Row { setup: #"let s = "abc""#, inst: "s.trim(1)", qual: "StrOps.trim(s, 1)" },
+        Row { setup: #"let s = "abc""#, inst: #"s.byte_index_of("b")"#, qual: #"StrOps.byte_index_of(s, "b")"# },
+        Row { setup: #"let s = "abc""#, inst: #"s.substring("a", 1)"#, qual: #"StrOps.substring(s, "a", 1)"# },
+        Row { setup: #"let s = "abc""#, inst: "s.split(1)", qual: "StrOps.split(s, 1)" },
+        Row { setup: #"let s = "abc""#, inst: #"s.replace(1, "b")"#, qual: #"StrOps.replace(s, 1, "b")"# },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "ListOps and Contains calls refuse arguments, closure bodies and arity exactly as the instance call does" {
+    let rows: List[Row] = [
+        Row { setup: "let mut xs: List[Int] = [1]", inst: #"xs.push("s")"#, qual: #"ListOps.push(xs, "s")"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.get("s")"#, qual: #"ListOps.get(xs, "s")"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.slice("a", 1)"#, qual: #"ListOps.slice(xs, "a", 1)"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.append(["a"])"#, qual: #"ListOps.append(xs, ["a"])"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.map(fn(s: Str) -> Str { s })"#, qual: #"ListOps.map(xs, fn(s: Str) -> Str { s })"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.contains("s")"#, qual: #"Contains.contains(xs, "s")"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: "xs.collect()", qual: "ListOps.collect(xs)" },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.map(fn(x) { x + "a" })"#, qual: #"ListOps.map(xs, fn(x) { x + "a" })"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: #"xs.fold(0, fn(acc, x) { acc + "a" })"#, qual: #"ListOps.fold(xs, 0, fn(acc, x) { acc + "a" })"# },
+        Row { setup: "let xs: List[Int] = [1]", inst: "xs.len(1)", qual: "Sized.len(xs, 1)" },
+        Row { setup: "let xs: List[Int] = [1]", inst: "xs.is_empty(1)", qual: "Sized.is_empty(xs, 1)" },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "MapOps and SetOps calls refuse keys, values and arity exactly as the instance call does" {
+    let rows: List[Row] = [
+        Row { setup: "let mut m: Map[Str, Int] = Map()", inst: "m.get(1)", qual: "MapOps.get(m, 1)" },
+        Row { setup: "let mut m: Map[Str, Int] = Map()", inst: #"m.insert("k", "v")"#, qual: #"MapOps.insert(m, "k", "v")"# },
+        Row { setup: "let mut m: Map[Str, Int] = Map()", inst: "m.contains_key(1)", qual: "MapOps.contains_key(m, 1)" },
+        Row { setup: "let mut m: Map[Str, Int] = Map()", inst: "m.remove(1)", qual: "MapOps.remove(m, 1)" },
+        Row { setup: "let mut m: Map[Str, Int] = Map()", inst: "m.keys(1)", qual: "MapOps.keys(m, 1)" },
+        Row { setup: "let mut st: Set[Int] = Set()", inst: #"st.insert("x")"#, qual: #"SetOps.insert(st, "x")"# },
+        Row { setup: "let mut st: Set[Int] = Set()", inst: "st.union(1)", qual: "SetOps.union(st, 1)" },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "BytesOps and StringBuildOps calls refuse arguments and arity exactly as the instance call does" {
+    let rows: List[Row] = [
+        Row { setup: "let mut b = Bytes.new()", inst: #"b.push("x")"#, qual: #"BytesOps.push(b, "x")"# },
+        Row { setup: "let mut b = Bytes.new()", inst: #"b.get("x")"#, qual: #"BytesOps.get(b, "x")"# },
+        Row { setup: "let mut b = Bytes.new()", inst: #"b.read_u16_be("x")"#, qual: #"BytesOps.read_u16_be(b, "x")"# },
+        Row { setup: "let mut b = Bytes.new()", inst: #"b.slice("x", 1)"#, qual: #"BytesOps.slice(b, "x", 1)"# },
+        Row { setup: "let sb = StringBuilder.new()", inst: #"sb.write_char("x")"#, qual: #"StringBuildOps.write_char(sb, "x")"# },
+        Row { setup: "let sb = StringBuilder.new()", inst: "sb.to_str(1)", qual: "StringBuildOps.to_str(sb, 1)" },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "a qualified mutating call on an immutable binding is refused as the instance call is" {
+    let rows: List[Row] = [
+        Row { setup: "let xs: List[Int] = [1]", inst: "xs.push(2)", qual: "ListOps.push(xs, 2)" },
+        Row { setup: "let m: Map[Str, Int] = Map()", inst: #"m.insert("k", 1)"#, qual: #"MapOps.insert(m, "k", 1)"# },
+    ]
+    assert_eq(check_rows(rows), 0)
+}
+
+test "the well-typed qualified Joinable.join on a List[Str] is accepted" {
+    let src = ops_import_probe_src(#"let xs: List[Str] = ["a", "b"]"#, #"Joinable.join(xs, ",")"#)
+    let errs = error_report("build/tc_ops_qual_join_ok.bl", src)
+    for e in errs { io.println("unexpected: {e}") }
+    assert_eq(errs.len(), 0)
+}
+
+// The sealed built-in ops traits are the spec's disambiguating spelling for a built-in
+// method: `MapOps.get(m, k)` denotes the same call as `m.get(k)`. They declare no impl, so
+// the qualified resolution arm skips them, and the call then had no type at all — its
+// declared type went uncompared and the node reached codegen with nothing to dispatch on.
+//
+// Two claims here, and they are different claims. A method the front end answers must get
+// the same type through the qualified spelling as through the instance one, so a wrong
+// declared type is caught. A method the front end does NOT answer must draw the same
+// refusal through the qualified spelling as through the instance one — `get_or_default` is
+// written in the MapOps trait but nothing implements it, so the
+// instance spelling reports UnresolvedMethod while the qualified spelling used to pass
+// `blink check` with a warning claiming the receiver's type was unknown. It was known, and
+// it was the very thing that refuses the method.
+
+fn error_names() -> List[Str] {
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push(d.name) }
+    }
+    out
+}
+
+fn count_errors(name: Str) -> Int {
+    let mut n = 0
+    for e in error_names() {
+        if e == name { n = n + 1 }
+    }
+    n
+}
+
+fn assert_no_error_names(label: Str) ! IO.Print {
+    let names = error_names()
+    if names.len() != 0 {
+        io.println("FAIL: {label}: unexpected diagnostics:")
+        for n in names { io.println("  {n}") }
+    }
+    assert(names.len() == 0)
+}
+
+// The one MethodCall spelled `trait_name.method(..)`. The node arena holds the whole
+// program, the stdlib included, so a bare method name like `get` matches hundreds of
+// instance calls — the qualifier is what makes the measurement unambiguous. -2 marks an
+// ambiguous one anyway, so the row fails rather than reading whichever came last.
+fn only_qualified_call(trait_name: Str, method: Str) -> Int {
+    let mut found = -1
+    let mut hits = 0
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            let recv = node_obj(i)
+            if recv != -1 && node_kind(recv) == NodeKind.Ident && node_name(recv) == trait_name {
+                hits = hits + 1
+                found = i
+            }
+        }
+        i = i + 1
+    }
+    if hits > 1 { return -2 }
+    found
+}
+
+fn tid_str(t: Int) -> Str {
+    if t < 0 { return "<unset>" }
+    tc_type_str(t)
+}
+
+fn assert_tid(label: Str, t: Int, want: Str) ! IO.Print {
+    let got = tid_str(t)
+    if got != want { io.println("FAIL: {label}: tid is {got}, want {want}") }
+    assert(got == want)
+}
+
+fn wrong_declared_src() -> Str {
+    #"
+import std.traits.{MapOps, ListOps, StrOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    MapOps.insert(m, "k", 42)
+    let xs: List[Int] = [1]
+    let s = "hay"
+    let bad1: Bool = MapOps.get(m, "k")
+    let bad2: Str = ListOps.get(xs, 0)
+    let bad3: Str = StrOps.contains(s, "a")
+}
+"#
+}
+
+test "a qualified sealed-ops call answers with a type, so a wrong declared type is caught" {
+    typecheck_source("build/tc_ops_qual_wrong.bl", wrong_declared_src())
+    // One per binding, and no more: the answer must not also draw a derived error about a
+    // type the program never had.
+    assert(count_errors("TypeError") == 3)
+    assert(count_errors("UnresolvedMethod") == 0)
+}
+
+fn right_declared_src() -> Str {
+    #"
+import std.traits.{MapOps, ListOps, StrOps, SetOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    MapOps.insert(m, "k", 42)
+    let mut xs: List[Int] = [1]
+    ListOps.push(xs, 2)
+    let mut st: Set[Int] = Set()
+    let s = "hay"
+    let ok1: Option[Int] = MapOps.get(m, "k")
+    let ok2: Option[Int] = ListOps.get(xs, 0)
+    let ok3: Bool = StrOps.contains(s, "a")
+    let ok4: List[Str] = MapOps.keys(m)
+    let ok5: Bool = SetOps.insert(st, 3)
+    let ok6: Int = MapOps.len(m)
+}
+"#
+}
+
+test "the well-typed qualified spellings stay accepted across the sealed traits" {
+    typecheck_source("build/tc_ops_qual_right.bl", right_declared_src())
+    assert_no_error_names("well-typed qualified ops calls")
+}
+
+fn map_get_src() -> Str {
+    #"
+import std.traits.{MapOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    MapOps.insert(m, "k", 42)
+    let ok: Option[Int] = MapOps.get(m, "k")
+}
+"#
+}
+
+test "the qualified MapOps.get node carries the receiver's value type inside an Option" {
+    typecheck_source("build/tc_ops_qual_mapget.bl", map_get_src())
+    assert_no_error_names("MapOps.get stamping")
+    let c = only_qualified_call("MapOps", "get")
+    assert(c >= 0)
+    assert_tid("MapOps.get node", tc_lookup_node_tid(c), "Option[Int]")
+}
+
+fn list_get_src() -> Str {
+    #"
+import std.traits.{ListOps}
+fn main() {
+    let xs: List[Str] = ["a"]
+    let ok: Option[Str] = ListOps.get(xs, 0)
+}
+"#
+}
+
+test "the qualified ListOps.get node carries the receiver's element type inside an Option" {
+    typecheck_source("build/tc_ops_qual_listget.bl", list_get_src())
+    assert_no_error_names("ListOps.get stamping")
+    let c = only_qualified_call("ListOps", "get")
+    assert(c >= 0)
+    assert_tid("ListOps.get node", tc_lookup_node_tid(c), "Option[Str]")
+}
+
+fn entries_src() -> Str {
+    #"
+import std.traits.{MapOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    MapOps.insert(m, "k", 42)
+    let bad: Bool = MapOps.entries(m)
+}
+"#
+}
+
+// `entries` is answered, so the qualified spelling is typed as the instance one is: the
+// declared Bool is compared against the list of pairs, not refused as unknown.
+test "a qualified MapOps.entries is typed as a list of pairs" {
+    typecheck_source("build/tc_ops_qual_entries.bl", entries_src())
+    assert(count_errors("UnresolvedMethod") == 0)
+    assert(count_errors("TypeError") == 1)
+    let c = only_qualified_call("MapOps", "entries")
+    assert(c >= 0)
+    assert_tid("MapOps.entries node", tc_lookup_node_tid(c), "List[(Str, Int)]")
+}
+
+fn unanswered_default_src() -> Str {
+    #"
+import std.traits.{MapOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    MapOps.insert(m, "k", 42)
+    let bad: Bool = MapOps.get_or_default(m, "k", 0)
+}
+"#
+}
+
+// `get_or_default` is written in the MapOps trait and implemented nowhere, so the instance
+// spelling is a hard UnresolvedMethod. The qualified spelling has to agree: a warning that
+// let it reach the C compiler is the fail-open this file closes.
+test "a qualified sealed-ops method the front end does not answer is refused, not warned" {
+    typecheck_source("build/tc_ops_qual_getdefault.bl", unanswered_default_src())
+    assert(count_errors("UnresolvedMethod") == 1)
+    // The refusal is the whole report: a poisoned answer must not also draw a declared-type
+    // error about the Bool, which is a type the call never had.
+    assert(count_errors("TypeError") == 0)
+}
+
+fn undetermined_receiver_src() -> Str {
+    #"
+import std.traits.{ListOps}
+fn take(xs: List[Int]) {
+    let _ = ListOps.get(xs, 0)
+}
+fn main() {
+    take([1])
+}
+"#
+}
+
+// The refusal is gated on the receiver's type being determined, the same gate the instance
+// arm uses. A receiver whose type is still open must not be refused: nothing has decided
+// yet what its surface is.
+test "a qualified ops call on a determined receiver of a covered method is left alone" {
+    typecheck_source("build/tc_ops_qual_open.bl", undetermined_receiver_src())
+    assert_no_error_names("covered method on a determined receiver")
+}
+
+fn paired_src() -> Str {
+    #"
+import std.traits.{MapOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    m.insert("k", 1)
+    let inst: Str = m.remove("k")
+    let qual: Str = MapOps.remove(m, "k")
+}
+"#
+}
+
+// The principle behind both claims above, asserted on its own so a future table row that
+// disagrees with the instance arm is caught by something other than reading both tables.
+// The two spellings denote one call, so they answer alike: the same wrong declared type
+// draws the same report through each, naming the same type.
+test "the instance and qualified spellings of one sealed-ops call answer alike" {
+    typecheck_source("build/tc_ops_qual_paired.bl", paired_src())
+    assert(count_errors("TypeError") == 2)
+    let mut both = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.message.contains("got Option[Int]") { both = both + 1 }
+    }
+    assert(both == 2)
+}
+
+fn paired_refusal_src() -> Str {
+    #"
+import std.traits.{MapOps}
+fn main() {
+    let mut m: Map[Str, Int] = Map()
+    m.insert("k", 1)
+    let a = m.get_or_default("k", 0)
+    let b = MapOps.get_or_default(m, "k", 0)
+}
+"#
+}
+
+// And they refuse alike. Before the qualified refusal existed this row read one error, not
+// two: the instance spelling was rejected and the qualified one reached the C compiler.
+test "the instance and qualified spellings of an unanswered sealed-ops call refuse alike" {
+    typecheck_source("build/tc_ops_qual_paired_refuse.bl", paired_refusal_src())
+    assert(count_errors("UnresolvedMethod") == 2)
+    let mut named = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.message.contains("on type Map[Str, Int]") { named = named + 1 }
+    }
+    assert(named == 2)
+}
