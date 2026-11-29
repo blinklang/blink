@@ -1,0 +1,2173 @@
+// How codegen picks the target of a call: variant constructors, trait and derived methods,
+// generic instances and module-qualified names. The sections share one file so that the corpus
+// builds and links the compiler front end once for all of them.
+
+import lower_test_helpers.{
+    probe, rhs_of, assert_eq_str, assert_kind, assert_verifies, assert_shape, assert_ice, shape,
+    ice_count, probe_but, assert_refused_saying, fn_decl_of, let_node_of, assert_ice_saying,
+    ident_node_of, last_ice_code,
+}
+import cg_expr.{lower_expr, cg_expr_pending_count, cg_expr_take_pending, cg_expr_reset}
+import ir.{ir_c_name, ir_kid, IrKind, ir_reset, ir_node_count, ir_c_spelling}
+import diagnostics.{diag_ice_count, Diag, diag_entries, diag_reset}
+import parser.{
+    node_count, node_kind, node_name, node_fields, node_args, sublist_get, sublist_length,
+    node_trait_name, node_obj, node_method, Parse, node_source_module, node_elements,
+}
+import ast.{NodeKind}
+import cname.{c_derive_method_name, c_impl_method_name, c_fn_decl_name}
+import cg_call.{
+    lower_call, cc_enum_variant_construct, lower_operator_method, lower_display_call,
+    lower_spread, lower_element_read,
+}
+import mono.{run_mono, instances, instance_for_call, MonoInstance}
+import layout.{tid_of_node, decl_has_derive, layout_reset, set_current_inst, current_inst}
+import typecheck.{tc_tid_decl_node, check_types, TypeCheck}
+import cg_reg.{cg_reg_impl_decls, cg_reg_reset, cg_reg_build}
+import cg_test_helpers.{cg_probe_begin, cg_probe_front_end_clean}
+import compiler.{compile_to_program}
+import lexer.{Lex}
+import std.io
+
+// A bare call to an ordinary enum variant, `Circle(2)` rather than `Shape.Circle(2)`,
+// where the variant's own name is not shared with its enum (unlike the newtype shape
+// std.errno.Errno covers in the next section). Before typecheck's
+// nr_resolve_bare_decl learned to record the variant arm for this shape, a bare call
+// only ever reached tc_call_decl_node's declined (-1) answer through the two-declarations-
+// at-once collision a same-name newtype causes; an ordinary variant, unique in the program
+// by name, never collided and so never produced a call-site declaration at all. Now that
+// the resolver records the arm for this shape too, tc_call_decl_node answers a real
+// NodeKind.TypeVariant node -- and that answer must route to the same variant-construction
+// path a qualified `Shape.Circle(2)` already takes, not fall through to cc_free_call, which
+// reads the variant node as though it declared a function and reaches for a C symbol no
+// function under that name ever defines.
+
+fn src_shape_variants() -> Str {
+    #"type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+}
+
+fn main() {
+    let ring = Circle(2)
+    let _keep = ring
+}
+"#
+}
+
+test "a bare ordinary variant call builds the same shape as the qualified constructor" {
+    with handler Diag {} {
+        probe("bare_ordinary_variant", src_shape_variants())
+        let built = lower_expr(rhs_of("ring"))
+        assert_kind("kind", built, IrKind.EnumNew)
+        assert_eq_str("member", ir_c_name(built), "b_Circle")
+        let tag = ir_kid(built, 0)
+        assert_kind("tag kind", tag, IrKind.Const)
+        assert_eq_str("tag", ir_c_name(tag), "blink_4Shape_Circle_TAG")
+        assert_verifies("bare ordinary variant", built)
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+// A newtype's single variant shares its name with the type, e.g. `std.errno`'s
+// `pub type Errno { Errno(Int) }`. A caller who imports only `Errno` and writes it bare,
+// `Errno(5)`, names two declarations at once: the type and its own variant. Name
+// resolution's global-unique pass (typecheck's nr_resolve_bare_decl) sees both candidates
+// and declines to pick either, so typecheck.tc_call_decl_node answers -1 for the call --
+// not because the call is wrong, but because two things share the spelling.
+//
+// The spec's variant-construction rule (sections/03_types.md, "Variant Construction") makes
+// this exact shape the point of a newtype: a bare call should resolve to the one enum
+// variant that name matches program-wide. Reading typecheck's decline as "no such callee"
+// instead sends the call to the generic ICE and poisons the value; this newtype is meant to
+// be constructed exactly this way, so the decline must fall back to the same variant-
+// construction path a qualified `Errno.Errno(5)` already takes.
+//
+// Errno is also a transparent newtype: its one variant carries its one Int field with no
+// tag member beside it in its C shape (`long long`, not a tagged struct). The value the
+// call builds is that Int itself, not a struct initializer naming a `.tag` and a union
+// member the type's typedef never declares.
+
+fn src_errno_call() -> Str {
+    #"import std.errno.{Errno}
+
+fn main() {
+    let e = Errno(5)
+    let _keep = e
+}
+"#
+}
+
+test "a bare self-named single-variant call builds the payload, not a tagged struct" {
+    with handler Diag {} {
+        probe("bare_self_named_variant", src_errno_call())
+        let built = lower_expr(rhs_of("e"))
+        assert_kind("kind", built, IrKind.Const)
+        assert_eq_str("value", ir_c_name(built), "5")
+        assert_verifies("errno", built)
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+// A `.clone()` call on a type that only derives Clone, never writes an impl for it.
+//
+// The impl search this stage runs before falling back to "not built" only ever looks at
+// declared impl blocks (cc_impl_with_method / cg_reg_impl_decls). A derive registers no
+// impl block of its own — src/cg_derive.bl writes the C body straight from the type decl
+// under the derive's own symbol (c_derive_method_name) — so a derived method with no
+// hand-written impl beside it has nothing for that search to find, and the call falls
+// through to the same "no method built" refusal an unimplemented trait method would get.
+// This is the same shape cc_equality_symbol already closes for `==`; a `.clone()` call
+// needs the matching fallback in the general method-dispatch path.
+
+fn src_derived_clone() -> Str {
+    #"@derive(Clone)
+type Point { x: Int, y: Int }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let q = p.clone()
+    let _keep = [q.x]
+}
+"#
+}
+
+fn find_type_decl(name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    -1
+}
+
+test "a derived clone with no hand-written impl reaches the symbol the derive emits" {
+    with handler Diag {} {
+        probe("cg_call_derived_clone", src_derived_clone())
+        let id = lower_call(rhs_of("q"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_verifies("verify", id)
+        assert_eq_str("symbol", ir_c_name(id), c_derive_method_name(find_type_decl("Point"), "clone"))
+    }
+}
+
+fn src_derived_json() -> Str {
+    #"import std.json
+@derive(Serialize, Deserialize)
+type Point { x: Int, y: Int }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let text = p.to_json()
+    let back = Point.from_json(text)
+    let _keep = [back.is_ok()]
+}
+"#
+}
+
+// A derived to_json is a method on the value, and a derived from_json is a static call on
+// the type. Neither has an impl block, so both reach the symbols the derive writes.
+test "a derived to_json call reaches the symbol the derive emits" {
+    with handler Diag {} {
+        probe("cg_call_derived_to_json", src_derived_json())
+        let id = lower_call(rhs_of("text"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_verifies("verify", id)
+        assert_eq_str("symbol", ir_c_name(id), c_derive_method_name(find_type_decl("Point"), "to_json"))
+    }
+}
+
+test "a derived from_json static call reaches the symbol the derive emits" {
+    with handler Diag {} {
+        probe("cg_call_derived_from_json", src_derived_json())
+        let id = lower_call(rhs_of("back"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_verifies("verify", id)
+        assert_eq_str("symbol", ir_c_name(id), c_derive_method_name(find_type_decl("Point"), "from_json"))
+    }
+}
+
+fn src_generic_debug() -> Str {
+    #"@derive(Debug)
+type Box[T] { v: T }
+
+fn main() {
+    let b = Box { v: 3 }
+    let text = b.debug()
+    let _keep = [text]
+}
+"#
+}
+
+// A generic type's derive writes one body per instance, named from the instance's typedef,
+// so the call names that instance and never the declaration, which has no body.
+test "a derived method on a generic instance reaches the instance's own symbol" {
+    with handler Diag {} {
+        probe("cg_call_derived_generic_debug", src_generic_debug())
+        let id = lower_call(rhs_of("text"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_verifies("verify", id)
+        assert_eq_str("symbol", ir_c_name(id), "blink_84Box_0Int_debug")
+    }
+}
+
+fn src_derived_cmp_hash() -> Str {
+    #"@derive(Ord, Hash)
+type Box[T] { v: T }
+
+fn main() {
+    let b = Box { v: 3 }
+    let c = Box { v: 4 }
+    let order = b.cmp(c)
+    let digest = b.hash()
+    let _keep = [order == Ordering.Less]
+    let _keep2 = [digest]
+}
+"#
+}
+
+// cmp and hash are derived methods a program may call by name as well as through an
+// operator or a key table, and a call reaches the same per-instance body.
+test "a derived cmp or hash call reaches the instance's own symbol" {
+    with handler Diag {} {
+        probe("cg_call_derived_cmp_hash", src_derived_cmp_hash())
+        let order = lower_call(rhs_of("order"))
+        assert_kind("kind", order, IrKind.CallDirect)
+        assert_verifies("verify", order)
+        assert_eq_str("symbol", ir_c_name(order), "blink_84Box_0Int_cmp")
+        let digest = lower_call(rhs_of("digest"))
+        assert_kind("kind", digest, IrKind.CallDirect)
+        assert_verifies("verify", digest)
+        assert_eq_str("symbol", ir_c_name(digest), "blink_84Box_0Int_hash")
+    }
+}
+
+fn src_str_backed_from_str() -> Str {
+    #"type Status {
+    Open = "open"
+    Done = "done"
+}
+
+fn main() {
+    let got = Status.from_str("open")
+    let _keep = [got.is_some()]
+}
+"#
+}
+
+// A str-backed enum's from_str has no body anywhere: its answer is one string test per
+// variant filling an Option that starts at None, so the call is a temp those tests fill.
+test "a str-backed enum's from_str tests each variant's assigned string" {
+    with handler Diag {} {
+        probe("cg_call_str_backed_from_str", src_str_backed_from_str())
+        let mark = cg_expr_pending_count()
+        let id = lower_call(rhs_of("got"))
+        assert_eq(ice_count(), 0)
+        assert_kind("kind", id, IrKind.VarRef)
+        let stmts = cg_expr_take_pending(mark)
+        let mut tests = 0
+        for st in stmts {
+            if shape(st).starts_with("If(CallRuntime(VarRef, Const)") { tests = tests + 1 }
+        }
+        assert_eq(tests, 2)
+    }
+}
+
+// A variant constructor written as a call: `Shape.Circle(2)`.
+//
+// The value is one arm of a tagged union: a tag beside the union member the tag selects,
+// and the member is a struct with one field per payload element. The type's own typedef
+// emitter lays that shape out, so the constructor reads the same two facts the emitter
+// wrote with: the variant node, in declaration order, and the field layout of each
+// payload field. Reading either of them a second way here would let a value be built in
+// a shape the typedef does not declare.
+
+fn src_shapes() -> Str {
+    #"type Shape {
+    Circle(r: Int)
+    Rect(w: Int, h: Int)
+    Dot
+}
+
+fn main() {
+    let ring = Shape.Circle(2)
+    let slab = Shape.Rect(3, 4)
+    let _keep = [ring, slab]
+}
+"#
+}
+
+// The union member the payload fills is named after the variant, because that is the name
+// the typedef gave the member.
+test "a variant constructor fills the union member the variant names" {
+    with handler Diag {} {
+        probe("enum_ctor_member", src_shapes())
+        let built = lower_expr(rhs_of("ring"))
+        assert_kind("kind", built, IrKind.EnumNew)
+        assert_eq_str("member", ir_c_name(built), "b_Circle")
+    }
+}
+
+// The tag is a constant, and its literal is the macro the type's typedef defines. A number
+// written here instead would be a second answer to which arm is which.
+test "the tag is the macro the type's own typedef defines" {
+    with handler Diag {} {
+        probe("enum_ctor_tag", src_shapes())
+        let tag = ir_kid(lower_expr(rhs_of("ring")), 0)
+        assert_kind("tag kind", tag, IrKind.Const)
+        assert_eq_str("tag", ir_c_name(tag), "blink_4Shape_Circle_TAG")
+    }
+}
+
+// Two payload fields travel in declaration order, after the tag.
+test "the payload travels in declaration order after the tag" {
+    with handler Diag {} {
+        probe("enum_ctor_order", src_shapes())
+        assert_shape("rect", lower_expr(rhs_of("slab")), "EnumNew(Const, Const, Const)")
+    }
+}
+
+// The node is held to its declaration: the tid is the enum, the variant is one the enum
+// declares, and the payload count is the variant's arity.
+test "a variant constructor verifies against its declaration" {
+    with handler Diag {} {
+        probe("enum_ctor_verify", src_shapes())
+        assert_verifies("circle", lower_expr(rhs_of("ring")))
+        assert_verifies("rect", lower_expr(rhs_of("slab")))
+    }
+}
+
+fn src_tree() -> Str {
+    #"type Tree {
+    Leaf(v: Int)
+    Node(kid: Tree)
+}
+
+fn main() {
+    let tip = Tree.Leaf(1)
+    let up = Tree.Node(tip)
+    let _keep = [tip, up]
+}
+"#
+}
+
+// A field that reaches its own enum is stored by pointer, because the enum's typedef is
+// still incomplete where the member is declared: the member itself is a bare word, not a
+// pointer type. The constructor boxes the value at its own (pointer) type, then casts the
+// box back down to that word to write it into the member.
+test "a payload that reaches its own enum is boxed" {
+    with handler Diag {} {
+        probe("enum_ctor_boxed", src_tree())
+        assert_shape("node", lower_expr(rhs_of("up")), "EnumNew(Const, Cast(Box(VarRef)))")
+    }
+}
+
+fn src_side() -> Str {
+    #"type Side[L, R] {
+    Left(l: L)
+    Right(r: R)
+}
+
+fn main() {
+    let picked: Side[Int, Str] = Side.Left(7)
+    let _keep = picked
+}
+"#
+}
+
+// A generic enum's tags belong to the instance, not to the generic declaration: two
+// instances lay out two typedefs and two sets of macros.
+test "a generic enum names the instance's own tag" {
+    with handler Diag {} {
+        run_mono(probe("enum_ctor_generic", src_side()))
+        let tag = ir_kid(lower_expr(rhs_of("picked")), 0)
+        assert_eq_str("tag", ir_c_name(tag), "blink_4Side_0Int_0Str_Left_TAG")
+    }
+}
+
+// A payload may be written by field name, and a name carries its own position: the field it
+// names is the field it fills, whatever order the names are written in. The arm is a struct
+// whose fields are written in the order they were declared, so a payload built in written
+// order would put `h` where `w` is declared and cross the two.
+fn src_named() -> Str {
+    #"type Crate {
+    Box(w: Int, h: Int)
+}
+
+fn main() {
+    let c = Crate.Box(h: 4, w: 3)
+    let _keep = c
+}
+"#
+}
+
+test "a payload written by field name is built in declared order" {
+    with handler Diag {} {
+        probe("enum_named", src_named())
+        let built = lower_expr(rhs_of("c"))
+        assert_shape("arm", built, "EnumNew(Const, Const, Const)")
+        assert_eq_str("the w field first", ir_c_name(ir_kid(built, 1)), "3")
+        assert_eq_str("then the h field", ir_c_name(ir_kid(built, 2)), "4")
+        assert_verifies("arm", built)
+    }
+}
+
+// The declared field this variant names, walking the enum's own TypeVariant list the way
+// cc_variant_node does internally — a struct-style literal will resolve vnode this same
+// way, off the enum's declaration, not off a call's written arguments.
+fn variant_node(decl: Int, name: Str) -> Int {
+    let vars = node_fields(decl)
+    if vars == -1 { return -1 }
+    let mut i = 0
+    while i < sublist_length(vars) {
+        let v = sublist_get(vars, i)
+        if node_kind(v) == NodeKind.TypeVariant && node_name(v) == name { return v }
+        i = i + 1
+    }
+    -1
+}
+
+// cc_enum_variant_construct is the shared core both a call-style constructor and a
+// struct-style variant literal build through: the call spelling resolves its own written
+// arguments to declared order and hands the values down; the literal spelling (cg_expr,
+// not this file) will do the same from its own fields. Calling the entry directly here,
+// bypassing cc_enum_variant_call's own argument resolution, pins that the entry alone
+// builds the identical EnumNew shape a call-style constructor produces — the two surface
+// spellings are meant to converge on exactly this.
+test "cc_enum_variant_construct builds the same shape as a call-style constructor" {
+    with handler Diag {} {
+        probe("enum_ctor_direct_entry", src_shapes())
+        let node = rhs_of("ring")
+        let tid = tid_of_node(node)
+        let decl = tc_tid_decl_node(tid)
+        let vnode = variant_node(decl, "Circle")
+        let args = node_args(node)
+        let mut values: List[Int] = []
+        let mut i = 0
+        while i < sublist_length(args) {
+            values.push(sublist_get(args, i))
+            i = i + 1
+        }
+        let built = cc_enum_variant_construct(node, tid, vnode, "Shape", "Circle", values)
+        assert_kind("kind", built, IrKind.EnumNew)
+        assert_eq_str("member", ir_c_name(built), "b_Circle")
+        let tag = ir_kid(built, 0)
+        assert_kind("tag kind", tag, IrKind.Const)
+        assert_eq_str("tag", ir_c_name(tag), "blink_4Shape_Circle_TAG")
+        assert_verifies("direct entry", built)
+    }
+}
+
+// Which equality method a `==` reaches.
+//
+// A type carries equality either by deriving it or by writing the impl out, and the two
+// emit different C symbols. Typecheck accepts both, so the call stage has to read which
+// one the declaration has: naming the other is a call to a function nothing emits.
+
+fn src_equality() -> Str {
+    #"@derive(Eq)
+type Derived { x: Int }
+
+@derive(Ord)
+type Ranked { x: Int }
+
+type Written { x: Int }
+
+impl Eq for Written {
+    fn eq(self, other: Written) -> Bool { self.x == other.x }
+}
+
+fn main() {
+    let d1 = Derived { x: 1 }
+    let d2 = Derived { x: 2 }
+    let derived_same = d1 == d2
+    let r1 = Ranked { x: 1 }
+    let r2 = Ranked { x: 2 }
+    let ranked_same = r1 == r2
+    let w1 = Written { x: 1 }
+    let w2 = Written { x: 2 }
+    let written_same = w1 == w2
+    let written_differ = w1 != w2
+    let _keep = [derived_same, ranked_same, written_same, written_differ]
+}
+"#
+}
+
+// A type that both derives equality and writes the impl out. It lives in its own probe
+// because the lowering harness opens one binder frame, and a second `self` parameter
+// would need a second.
+fn src_both() -> Str {
+    #"@derive(Eq)
+type Both { x: Int }
+
+impl Eq for Both {
+    fn eq(self, other: Both) -> Bool { self.x == other.x }
+}
+
+fn main() {
+    let b1 = Both { x: 1 }
+    let b2 = Both { x: 2 }
+    let both_same = b1 == b2
+    let _keep = [both_same]
+}
+"#
+}
+
+fn src_no_equality() -> Str {
+    #"type Plain { x: Int }
+
+fn main() {
+    let p1 = Plain { x: 1 }
+    let p2 = Plain { x: 2 }
+    let asked = p1 == p2
+    let _keep = [asked]
+}
+"#
+}
+
+// A probe the front end built. The lowering harness hands back a program whether or not
+// the front end accepted the source, so a probe that does not ask could measure a
+// rejected unit and still report every claim it then makes as proved.
+fn clean_probe(stem: Str, src: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    cg_probe_begin("build/{stem}_probe.bl")
+    let program = probe(stem, src)
+    cg_probe_front_end_clean("the probe source")
+    program
+}
+
+// The comparison bound to `name`, handed over whole the way the expression stage hands it
+// over. The seam lowers the two operands itself once it knows which method it can call.
+fn lower_comparison(name: Str, op: Str) -> Int ! IO.Print {
+    with handler Diag {} {
+        lower_operator_method(rhs_of(name), op)
+    }
+}
+
+fn type_decl_of(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.TypeDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: the probe declares no type '{name}'")
+    assert(false)
+    -1
+}
+
+fn impl_decl_of(type_name: Str, trait_name: Str) -> Int ! IO.Print {
+    for im in cg_reg_impl_decls() {
+        if node_name(im) == type_name && node_trait_name(im) == trait_name { return im }
+    }
+    io.println("FAIL: the probe declares no 'impl {trait_name} for {type_name}'")
+    assert(false)
+    -1
+}
+
+test "a derived equality reaches the method the derive emits" {
+    clean_probe("cg_call_equality", src_equality())
+    let id = lower_comparison("derived_same", "==")
+    assert_kind("kind", id, IrKind.CallDirect)
+    assert_shape("shape", id, "CallDirect(VarRef, VarRef)")
+    assert_verifies("verify", id)
+    assert_eq_str("symbol", ir_c_name(id), c_derive_method_name(type_decl_of("Derived"), "eq"))
+}
+
+test "a written equality reaches the impl method, not the symbol a derive would emit" {
+    clean_probe("cg_call_equality", src_equality())
+    let id = lower_comparison("written_same", "==")
+    assert_kind("kind", id, IrKind.CallDirect)
+    assert_verifies("verify", id)
+    assert_eq_str("symbol", ir_c_name(id), c_impl_method_name(impl_decl_of("Written", "Eq"), "eq"))
+}
+
+test "an ordering derive carries equality, because its derive builds an eq method too" {
+    clean_probe("cg_call_equality", src_equality())
+    let decl = type_decl_of("Ranked")
+    assert(!decl_has_derive(decl, "Eq"))
+    let id = lower_comparison("ranked_same", "==")
+    assert_kind("kind", id, IrKind.CallDirect)
+    assert_verifies("verify", id)
+    assert_eq_str("symbol", ir_c_name(id), c_derive_method_name(decl, "eq"))
+}
+
+// A type may both derive equality and write the impl out. The derive stage emits its own
+// body either way, so both symbols exist and the operator has to choose one; the program
+// said the impl, so the impl is what a comparison reaches.
+test "a type that both derives and writes equality reaches the written impl" {
+    clean_probe("cg_call_equality_both", src_both())
+    let decl = type_decl_of("Both")
+    assert(decl_has_derive(decl, "Eq"))
+    let id = lower_comparison("both_same", "==")
+    assert_kind("kind", id, IrKind.CallDirect)
+    assert_verifies("verify", id)
+    assert_eq_str("symbol", ir_c_name(id), c_impl_method_name(impl_decl_of("Both", "Eq"), "eq"))
+}
+
+test "a written equality does not reach the symbol only a derive emits" {
+    clean_probe("cg_call_equality", src_equality())
+    let id = lower_comparison("written_same", "==")
+    let derived = c_derive_method_name(type_decl_of("Written"), "eq")
+    if ir_c_name(id) == derived {
+        io.println("FAIL: the call names '{derived}', which no derive emits for this type")
+    }
+    assert(ir_c_name(id) != derived)
+}
+
+test "a written inequality negates the same impl method" {
+    clean_probe("cg_call_equality", src_equality())
+    let id = lower_comparison("written_differ", "!=")
+    assert_kind("kind", id, IrKind.Unary)
+    assert_shape("shape", id, "Unary(CallDirect(VarRef, VarRef))")
+    assert_verifies("verify", id)
+}
+
+// Internal errors this probe recorded under one name that also say one thing. A count
+// alone passes on any other break that happens to carry the name, and a phrase alone
+// passes on a report made twice or made about another type, so the claim needs both.
+fn ices_named_saying(name: Str, phrase: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "ice" && d.name == name && d.message.contains(phrase) { n = n + 1 }
+    }
+    n
+}
+
+// Typecheck refuses `==` over a type that carries no equality, so no accepted program
+// reaches this refusal and the probe has to let that one rejection through to put the
+// question to the seam at all. Given an operand whose declaration has neither a derive nor
+// an impl, the seam must refuse rather than name a symbol nothing emits.
+//
+// `probe_but` allows any error under the one name, and every type error carries that same
+// name, so the sentence and the count are read here as well. Without them an unrelated
+// rejection of this fixture would satisfy the allowance and the seam would never be asked.
+test "an operand with neither a derive nor an impl is refused, not given a symbol by guess" {
+    with handler Diag {} {
+        probe_but("cg_call_equality_none", src_no_equality(), "TypeError")
+        assert_refused_saying("the front end's own rejection",
+            "`Plain` does not implement `Eq`", 1)
+        assert_ice("no equality method", lower_operator_method(rhs_of("asked"), "=="),
+            "EqualityMethodNotFound")
+        assert_eq(ices_named_saying("EqualityMethodNotFound", "`Plain` has neither"), 1)
+    }
+}
+
+// Which body a method call reaches. The mono pass writes one body per element for the
+// impls it registers instances of, and one shared body for an impl whose C is the same
+// whatever the element is. A call has to name the body that was actually written, so it
+// asks the same producer the body stage asked rather than re-deciding from the binders:
+// an impl header carries `[T]` in both cases, so the binders cannot tell them apart.
+
+// An impl over `List[T]` that names T nowhere in a signature. Its C reads no element, so
+// one body serves every element and the mono pass registers no instance of it.
+fn src_shared() -> Str {
+    #"trait Tally { fn tally_from(self, base: Int, step: Int) -> Int }
+
+impl[T] Tally for List[T] {
+    fn tally_from(self, base: Int, step: Int) -> Int { base + step }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let counted = xs.tally_from(4, 5)
+    let _keep = counted
+}
+"#
+}
+
+// The same header, but the method signature names T, so the C differs per element and the
+// mono pass writes one body for each element the program asks for.
+fn src_per_element() -> Str {
+    #"trait Held[T] { fn first_or(self, d: T) -> T }
+
+impl[T] Held[T] for List[T] {
+    fn first_or(self, d: T) -> T { d }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let held = xs.first_or(9)
+    let _keep = held
+}
+"#
+}
+
+// A generic free function: a template with no C name until an argument is chosen.
+fn src_generic_free() -> Str {
+    #"fn echo[E](e: E) -> E { e }
+
+fn main() {
+    let kept = echo(3)
+    let _keep = kept
+}
+"#
+}
+
+// The same element-agnostic impl, in a program that also declares a type called `List`. That
+// declaration takes the name in this module, so the header names the container by the alias
+// its home exports it under.
+fn src_list_namesake() -> Str {
+    #"import blink.core.{List as CoreList}
+
+type List { n: Int }
+
+trait Tally { fn tally_from(self, base: Int) -> Int }
+
+impl[T] Tally for CoreList[T] {
+    fn tally_from(self, base: Int) -> Int { base }
+}
+
+fn main() {
+    let ys = [1, 2, 3]
+    let tallied = ys.tally_from(4)
+    let p = List { n: 1 }
+    let _keep = [tallied, p.n]
+}
+"#
+}
+
+// The same header with the call written on the declaration too. The header answers for the
+// container only, so that call has no method behind it.
+fn src_namesake_shadowed_call() -> Str {
+    #"import blink.core.{List as CoreList}
+
+type List { n: Int }
+
+trait Tally { fn tally_from(self, base: Int) -> Int }
+
+impl[T] Tally for CoreList[T] {
+    fn tally_from(self, base: Int) -> Int { base }
+}
+
+fn main() {
+    let p = List { n: 1 }
+    let shadowed = p.tally_from(5)
+    let _keep = shadowed
+}
+"#
+}
+
+// A plain impl over a plain type: one body under the declaration's own name, which is the
+// case that already worked and must keep working.
+fn src_concrete() -> Str {
+    #"type Plain { n: Int }
+
+trait Flat { fn flat(self, k: Int) -> Int }
+
+impl Flat for Plain {
+    fn flat(self, k: Int) -> Int { self.n + k }
+}
+
+fn main() {
+    let p = Plain { n: 1 }
+    let flat = p.flat(2)
+    let _keep = flat
+}
+"#
+}
+
+test "an element-agnostic container method reaches the one body every element shares" {
+    with handler Diag {} {
+        let program = probe("cg_call_shared", src_shared())
+        run_mono(program)
+        let id = lower_call(rhs_of("counted"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6List_Tally_tally_1from")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a container method call carries the receiver and every argument written" {
+    with handler Diag {} {
+        let program = probe("cg_call_shared_args", src_shared())
+        run_mono(program)
+        let id = lower_call(rhs_of("counted"))
+        assert_shape("shape", id, "CallDirect(VarRef, Const, Const)")
+    }
+}
+
+// A per-element method reads the same producer as the free function below, so the call
+// has to name the body written for its own element rather than the template.
+test "a per-element method call names the instance the pass registered for it" {
+    with handler Diag {} {
+        let program = probe("cg_call_per_element", src_per_element())
+        run_mono(program)
+        let id = lower_call(rhs_of("held"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("body written", instance_named("blink_6List_Held_first_1or_0Int_0Int"),
+            "blink_6List_Held_first_1or_0Int_0Int")
+        assert_eq_str("symbol", ir_c_name(id), "blink_6List_Held_first_1or_0Int_0Int")
+        assert_verifies("verify", id)
+    }
+}
+
+// A free function reads the same producer, so the refactor that gave methods their answer
+// has to leave the free side naming its instance rather than its template.
+test "a generic free function call names the instance the pass registered for it" {
+    with handler Diag {} {
+        let program = probe("cg_call_generic_free", src_generic_free())
+        run_mono(program)
+        let id = lower_call(rhs_of("kept"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("body written", instance_named("blink_2echo_0Int"), "blink_2echo_0Int")
+        assert_eq_str("symbol", ir_c_name(id), "blink_2echo_0Int")
+        assert_verifies("verify", id)
+    }
+}
+
+// The c_name of the registered instance, or "". Read by name rather than by index so the
+// claim is about the body that was written and not about how many others were.
+fn instance_named(c_name: Str) -> Str {
+    for inst in instances() {
+        if inst.c_name == c_name { return inst.c_name }
+    }
+    ""
+}
+
+// `impl[T] Tally for CoreList[T]` extends the container whatever the program declares under
+// the name List, so the declaration takes nothing away from the container, and the call still
+// reaches the body written for it, under the container's own C name.
+test "a container method reaches its body while a namesake declaration shares the name" {
+    with handler Diag {} {
+        let program = probe("cg_call_namesake", src_list_namesake())
+        run_mono(program)
+        let id = lower_call(rhs_of("tallied"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6List_Tally_tally_1from")
+        assert_verifies("verify", id)
+    }
+}
+
+// The other half of the same header, and the one that has to refuse: the declaration named
+// `List` has no impl of its own, and the container's body reads a list. Calling it with a
+// struct would compile C that reads the wrong bytes, so type checking refuses the call
+// before codegen sees it (sections/07 §10.6).
+test "a declaration sharing a container's name does not inherit the container's impl" {
+    let _program = probe_but("cg_call_shadowed", src_namesake_shadowed_call(), "UnresolvedMethod")
+    let mut found: List[Str] = []
+    for d in diag_entries {
+        if d.name == "UnresolvedMethod" { found.push("{d.line}:{d.col} {d.message}") }
+    }
+    assert_eq(found.join(" | "), "13:20 unresolved method `.tally_from` on type List")
+}
+
+test "a plain impl method still reaches the body under its own name" {
+    with handler Diag {} {
+        let program = probe("cg_call_concrete", src_concrete())
+        run_mono(program)
+        let id = lower_call(rhs_of("flat"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6Plain_Flat_flat")
+        assert_shape("shape", id, "CallDirect(VarRef, Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+// A module-level global whose name equals an imported module's own name is still a value.
+// Nothing about importing a module of that name takes the global out of scope: typecheck
+// already resolves `tok.push(...)` through its own value namespace and accepts it cleanly.
+// Codegen has to answer the identical question -- is `tok` a value or a module -- and it
+// must answer through the same table typecheck stamped, tc_module_let_decl_node, rather
+// than re-deriving receiver kind from the local binder scope alone. The local scope knows
+// nothing about a module-level global, so it reads the name as free, and free plus "spelled
+// like an import" reads as the module -- which then has no `push` or `len` to offer.
+// The import renames its qualifier, as `import tok.{make}` with a `tok` declaration is E1012.
+
+let PKG = "build/cg_shadow_module_global_pkg"
+
+fn compile_probe() -> Int ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let _mk = process.run("mkdir", ["-p", "{PKG}/src"]).unwrap()
+        fs.write("{PKG}/blink.toml", "[package]\nname = \"cgshadowmod\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{PKG}/src/tok.bl", "pub fn make() -> Int \{ 1 \}\n").unwrap()
+        fs.write("{PKG}/src/probe.bl",
+            "import tok as tok_mod.\{make}\n\npub let mut tok: List[Int] = []\n\nfn run() \{\n    tok.push(make())\n    let _n = tok.len()\n\}\n\nfn main() \{ run() \}\n").unwrap()
+        let path = "{PKG}/src/probe.bl"
+        diag_reset()
+        cg_probe_begin(path)
+        let program = compile_to_program(path, 1)
+        cg_probe_front_end_clean("import resolution")
+        check_types(program)
+        cg_probe_front_end_clean("type checking")
+        layout_reset()
+        ir_reset()
+        cg_expr_reset()
+        cg_reg_reset()
+        cg_reg_build(program)
+        program
+    }
+}
+
+fn cleanup() ! Process.Spawn {
+    let _rm = process.run("rm", ["-rf", PKG]).unwrap()
+}
+
+// The `tok.<method>(...)` call in the probe's `run` function. The probe writes exactly one
+// of each, so the first match is the only one.
+fn tok_call(method: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            let obj = node_obj(i)
+            if obj != -1 && node_kind(obj) == NodeKind.Ident && node_name(obj) == "tok" { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call 'tok.{method}'")
+    assert(false)
+    -1
+}
+
+fn dump_ice() ! IO.Print {
+    for d in diag_entries {
+        if d.severity == "ice" { io.println("  [{d.severity}] {d.name}: {d.message}") }
+    }
+}
+
+test "a module-level global named like an imported module still dispatches its method calls as a value" {
+    with handler Diag {} {
+        let program = compile_probe()
+        run_mono(program)
+        let push_id = lower_call(tok_call("push"))
+        if push_id < 0 {
+            io.println("FAIL: tok.push(...) refused instead of dispatching to List.push")
+            dump_ice()
+        }
+        assert(push_id >= 0)
+        let len_id = lower_call(tok_call("len"))
+        if len_id < 0 {
+            io.println("FAIL: tok.len() refused instead of dispatching to List.len")
+            dump_ice()
+        }
+        assert(len_id >= 0)
+        cleanup()
+    }
+}
+
+// `mod.f(args)` is a free-function call the caller qualified with a module.
+//
+// The parser gives it the shape of a method call, so the call stage has to tell a module
+// qualifier from a receiver: there is no value to lower, and the declaration is the one
+// that module declares rather than whichever module happens to spell the name.
+
+fn src_plain() -> Str {
+    #"import std.num
+
+fn main() {
+    let worded = num.int_to_str(7)
+    let _keep = [worded.len()]
+}
+"#
+}
+
+fn src_generic() -> Str {
+    #"import std.map
+
+fn main() {
+    let left: Map[Str, Int] = Map()
+    let right: Map[Str, Int] = Map()
+    let joined = map.map_merge(left, right)
+    let _keep = [joined.len()]
+}
+"#
+}
+
+fn src_reexport() -> Str {
+    #"import std.http
+
+fn main() {
+    let why = http.status_reason(404)
+    let _keep = [why.len()]
+}
+"#
+}
+
+fn src_shadowing() -> Str {
+    #"import std.num
+
+fn int_to_str(n: Int) -> Str { "mine" }
+
+fn main() {
+    let theirs = num.int_to_str(7)
+    let _keep = [theirs.len()]
+}
+"#
+}
+
+// A probe the front end built. The lowering harness compiles a source and hands back a
+// program whether or not the front end accepted it, so a probe that does not ask could
+// measure a unit whose prelude never arrived and hold every claim it then makes.
+fn clean_probe_after_reset(stem: Str, src: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    diag_reset()
+    let program = probe(stem, src)
+    cg_probe_front_end_clean("the probe source")
+    program
+}
+
+// The probe's own module key. A test about which module a call resolved in has to name
+// both sides of that question, and only the probe's own key is a spelling the test writes
+// down: the library's is derived by the front end and belongs to it.
+let own_module = "__main__"
+
+fn fn_decl_where(name: Str, in_probe: Bool) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name {
+            if (node_source_module(i) == own_module) == in_probe { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no function '{name}' declared where the test expects it")
+    assert(false)
+    -1
+}
+
+fn library_fn_decl(name: Str) -> Int ! IO.Print { fn_decl_where(name, false) }
+
+fn probe_fn_decl(name: Str) -> Int ! IO.Print { fn_decl_where(name, true) }
+
+fn names_for(decl: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(inst.c_name) }
+    }
+    out
+}
+
+fn assert_holds(label: Str, names: List[Str], want: Str) ! IO.Print {
+    if !names.contains(want) { io.println("FAIL: {label}: '{want}' is not a registered instance") }
+    assert(names.contains(want))
+}
+
+test "a module-qualified call of a plain function calls that module's function" {
+    with handler Diag {} {
+        let program = clean_probe_after_reset("cg_call_qualified", src_plain())
+        run_mono(program)
+        let id = lower_call(rhs_of("worded"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_verifies("verify", id)
+        assert_eq_str("symbol", ir_c_name(id), c_fn_decl_name(library_fn_decl("int_to_str")))
+    }
+}
+
+test "a module qualifier is not a receiver, so the call takes only its written arguments" {
+    with handler Diag {} {
+        let program = clean_probe_after_reset("cg_call_qualified", src_plain())
+        run_mono(program)
+        assert_shape("shape", lower_call(rhs_of("worded")), "CallDirect(Const)")
+    }
+}
+
+test "a module-qualified call of a generic function reaches its monomorphised instance" {
+    with handler Diag {} {
+        let program = clean_probe_after_reset("cg_call_qualified_generic", src_generic())
+        run_mono(program)
+        let id = lower_call(rhs_of("joined"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_holds("symbol", names_for(library_fn_decl("map_merge")), ir_c_name(id))
+    }
+}
+
+test "a qualifier that re-exports another module's function still reaches it" {
+    with handler Diag {} {
+        let program = clean_probe_after_reset("cg_call_qualified_reexport", src_reexport())
+        run_mono(program)
+        let id = lower_call(rhs_of("why"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), c_fn_decl_name(library_fn_decl("status_reason")))
+    }
+}
+
+test "the qualifier decides the module, so a same-named function here is not the callee" {
+    with handler Diag {} {
+        let program = clean_probe_after_reset("cg_call_qualified_shadow", src_shadowing())
+        run_mono(program)
+        let id = lower_call(rhs_of("theirs"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), c_fn_decl_name(library_fn_decl("int_to_str")))
+        let mine = c_fn_decl_name(probe_fn_decl("int_to_str"))
+        if ir_c_name(id) == mine { io.println("FAIL: the call reached this file's '{mine}'") }
+        assert(ir_c_name(id) != mine)
+    }
+}
+
+// A call of a generic function reaches one monomorphised instance, chosen per call site.
+//
+// The template has no C name: only an instance does. So the call stage must read which
+// instance the monomorphisation pass registered for this call, and two calls of the same
+// template at different type arguments must reach two different symbols.
+
+fn src_mono() -> Str {
+    #"fn twice[T](x: T) -> T { x }
+
+fn plainly(k: Int) -> Int { k }
+
+fn main() {
+    let first = twice(3)
+    let again = twice(4)
+    let worded = twice("a")
+    let plain = plainly(5)
+    let _keep = [first, again, plain, worded.len()]
+}
+"#
+}
+
+fn src_nested() -> Str {
+    #"fn ident[T](v: T) -> T { v }
+
+fn wrap[U](w: U) -> U {
+    let inner = ident(w)
+    inner
+}
+
+fn main() {
+    let numbered = wrap(1)
+    let lettered = wrap("s")
+    let _keep = [numbered, lettered.len()]
+}
+"#
+}
+
+fn src_uninstanced() -> Str {
+    #"@ffi("blink_probe_len")
+fn probe_len[T](xs: List[T]) -> Int ! () {}
+
+fn shadowed[T](v: T) -> T { v }
+
+fn main() {
+    let counted = probe_len([1, 2, 3])
+    let shadowed = fn(q: Int) -> Int { q }
+    let taken = shadowed(2)
+    let _keep = [counted, taken]
+}
+"#
+}
+
+fn src_renamed() -> Str {
+    #"import std.map.{map_merge as merged}
+
+fn main() {
+    let left: Map[Str, Int] = Map()
+    let right: Map[Str, Int] = Map()
+    let joined = merged(left, right)
+    let _keep = [joined.len()]
+}
+"#
+}
+
+
+
+test "a call of a generic function is a call of its monomorphised instance" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono", src_mono())
+        run_mono(program)
+        let id = lower_call(rhs_of("first"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(Const)")
+        assert_verifies("verify", id)
+        assert_holds("symbol", names_for(fn_decl_of("twice")), ir_c_name(id))
+    }
+}
+
+test "two calls of one template at different type arguments reach different symbols" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono", src_mono())
+        run_mono(program)
+        let num = lower_call(rhs_of("first"))
+        let word = lower_call(rhs_of("worded"))
+        assert_kind("num kind", num, IrKind.CallDirect)
+        assert_kind("word kind", word, IrKind.CallDirect)
+        let names = names_for(fn_decl_of("twice"))
+        assert_eq_str("instances", "{names.len()}", "2")
+        assert_holds("num symbol", names, ir_c_name(num))
+        assert_holds("word symbol", names, ir_c_name(word))
+        if ir_c_name(num) == ir_c_name(word) {
+            io.println("FAIL: both calls reached '{ir_c_name(num)}'")
+        }
+        assert(ir_c_name(num) != ir_c_name(word))
+    }
+}
+
+test "two calls of one template at the same type argument reach one symbol" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono", src_mono())
+        run_mono(program)
+        let one = lower_call(rhs_of("first"))
+        let other = lower_call(rhs_of("again"))
+        assert_kind("first kind", one, IrKind.CallDirect)
+        assert_kind("again kind", other, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(other), ir_c_name(one))
+    }
+}
+
+test "a generic call the current instance does not contain has no instance to name" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono", src_mono())
+        run_mono(program)
+        set_current_inst(0)
+        assert_ice("stale", lower_call(rhs_of("first")), "MonoInstanceNotRegistered")
+        set_current_inst(-1)
+    }
+}
+
+// A method can carry its own type parameter even when its impl names none, and the pass
+// registers one instance per choice of those parameters, keyed by the impl block that
+// gives the symbol its stem. So the call names that instance the same way a generic free
+// call does, rather than a body this stage writes as if it were shared and a symbol that
+// fails to link.
+test "a call of a method with its own type parameter names the instance the pass registered" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono_method", #"
+type Holder { v: Int }
+trait Peek { fn peek[T](self, x: T) -> Int }
+impl Peek for Holder { fn peek[T](self, _x: T) -> Int { self.v } }
+fn main() {
+    let h = Holder { v: 7 }
+    let r = h.peek(3)
+}
+"#)
+        run_mono(program)
+        let call = rhs_of("r")
+        let idx = instance_for_call(-1, call)
+        if idx < 0 { io.println("FAIL: the pass registered no instance for the call") }
+        assert(idx >= 0)
+        let id = lower_call(call)
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), instances().get(idx).unwrap().c_name)
+    }
+}
+
+// The index of every instance of one template, in registration order.
+fn indexes_for(decl: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    for inst in instances() {
+        if inst.base_decl_node == decl { out.push(i) }
+        i = i + 1
+    }
+    out
+}
+
+test "one call inside a generic body reaches one callee instance per instance of that body" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono_nested", src_nested())
+        run_mono(program)
+        let call = rhs_of("inner")
+        let bodies = indexes_for(fn_decl_of("wrap"))
+        assert_eq_str("bodies", "{bodies.len()}", "2")
+        let mut reached: List[Str] = []
+        for body in bodies {
+            set_current_inst(body)
+            assert_eq_str("body", "{current_inst()}", "{body}")
+            let id = lower_call(call)
+            assert_kind("kind", id, IrKind.CallDirect)
+            reached.push(ir_c_name(id))
+        }
+        set_current_inst(-1)
+        let callees = names_for(fn_decl_of("ident"))
+        assert_eq_str("callees", "{callees.len()}", "2")
+        assert_holds("first", callees, reached.get(0).unwrap())
+        assert_holds("second", callees, reached.get(1).unwrap())
+        if reached.get(0).unwrap() == reached.get(1).unwrap() {
+            io.println("FAIL: both bodies reached '{reached.get(0).unwrap()}'")
+        }
+        assert(reached.get(0).unwrap() != reached.get(1).unwrap())
+    }
+}
+
+// ── The two facts the call stage reads ────────────────────────────────────
+
+test "the pass records the instance a generic call reaches and nothing for a plain call" {
+    with handler Diag {} {
+        let program = probe("cg_call_mono", src_mono())
+        run_mono(program)
+        let idx = instance_for_call(-1, rhs_of("first"))
+        assert(idx >= 0)
+        let inst = instances().get(idx).unwrap()
+        assert_eq_str("template", "{inst.base_decl_node}", "{fn_decl_of("twice")}")
+        assert_eq_str("plain", "{instance_for_call(-1, rhs_of("plain"))}", "-1")
+    }
+}
+
+// ── Templates the pass never instantiates ─────────────────────────────────
+
+test "a generic bridged to one C symbol is called by that symbol, not by an instance" {
+    with handler Diag {} {
+        let program = probe("cg_call_uninstanced", src_uninstanced())
+        run_mono(program)
+        let id = lower_call(rhs_of("counted"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_probe_len")
+    }
+}
+
+test "a closure shadowing a generic function calls through the closure, not the template" {
+    with handler Diag {} {
+        let program = probe("cg_call_uninstanced", src_uninstanced())
+        run_mono(program)
+        let id = lower_call(rhs_of("taken"))
+        assert_kind("kind", id, IrKind.CallClosure)
+        assert_shape("shape", id, "CallClosure(VarRef, Const)")
+        assert_eq_str("closure", ir_c_name(ir_kid(id, 0)), "b_shadowed")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call of a generic imported under another name reaches the same instance" {
+    with handler Diag {} {
+        let program = probe("cg_call_renamed", src_renamed())
+        run_mono(program)
+        let id = lower_call(rhs_of("joined"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_holds("symbol", names_for(fn_decl_of("map_merge")), ir_c_name(id))
+    }
+}
+
+// `net` and `term` are builtin namespaces AND real stdlib module names at once. A handful
+// of their methods are compiler intrinsics the runtime answers directly (net.connect,
+// term.isatty); the rest are ordinary functions the net/term modules declare, which happen
+// to call those intrinsics internally (net.tcp_connect, term.is_tty, term.cyan). Both
+// spellings type through the same qualifier, so codegen has to read the method, not just
+// the namespace, to tell which lowering owns the call: an intrinsic method is built here,
+// and every other method falls through to the module dispatch a plain qualified call gets.
+
+// A probe the front end built and mono has walked, which is what a module-dispatched call
+// needs: `lower_call` reads a declaration mono already knows about.
+fn clean_mono_probe(stem: Str, src: Str) -> Int ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    with handler Diag {} {
+        diag_reset()
+        let program = probe(stem, src)
+        cg_probe_front_end_clean("the probe source")
+        run_mono(program)
+        program
+    }
+}
+
+let main_module_name = "__main__"
+
+// The library's own declaration of a name, told apart from a same-named binder the probe
+// itself might write, by which module the front end filed it under.
+fn imported_fn_decl(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name && node_source_module(i) != main_module_name {
+            return i
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no library function '{name}' declared")
+    assert(false)
+    -1
+}
+
+fn call_after(anchor: Str, method: Str) -> Int ! IO.Print {
+    let mut i = let_node_of(anchor)
+    while i < node_count() {
+        if node_kind(i) == NodeKind.MethodCall && node_method(i) == method { return i }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call of '{method}' after '{anchor}'")
+    assert(false)
+    -1
+}
+
+fn src_intrinsics() -> Str {
+    #"fn main() {
+    let host = "localhost"
+    let port = 8080
+    let fd = 1
+    let socket = net.connect(host, port)
+    let tty = term.isatty(fd)
+    let _keep = [socket, tty]
+}
+"#
+}
+
+fn src_module_fns() -> Str {
+    #"import std.net
+import std.term
+
+fn main() {
+    let host = "localhost"
+    let port = 8080
+    let label = "x"
+    let socket = net.tcp_connect(host, port)
+    let is_a_tty = term.is_tty()
+    let painted = term.cyan(label)
+    let _keep = [painted.len()]
+    let _also = socket.is_err()
+    let _tty = is_a_tty
+}
+"#
+}
+
+fn src_still_refused() -> Str {
+    #"fn main() {
+    let fd = 1
+    let line = net.read_line(fd)
+    let _keep = [line.len()]
+}
+"#
+}
+
+test "net.connect reaches the runtime tcp connector with both arguments" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_net_connect", src_intrinsics())
+        let built = lower_call(rhs_of("socket"))
+        assert_kind("net.connect kind", built, IrKind.CallRuntime)
+        assert_shape("net.connect shape", built, "CallRuntime(VarRef, VarRef)")
+        assert_eq_str("net.connect symbol", ir_c_name(built), "blink_tcp_connect")
+        assert_verifies("net.connect", built)
+    }
+}
+
+test "term.isatty reaches the runtime tty check with its descriptor" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_term_isatty", src_intrinsics())
+        let built = lower_call(rhs_of("tty"))
+        assert_kind("term.isatty kind", built, IrKind.CallRuntime)
+        assert_shape("term.isatty shape", built, "CallRuntime(VarRef)")
+        assert_eq_str("term.isatty symbol", ir_c_name(built), "blink_term_isatty")
+        assert_verifies("term.isatty", built)
+    }
+}
+
+test "net.tcp_connect is not the intrinsic; it is the net module's own function" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_net_tcp_connect", src_module_fns())
+        let built = lower_call(rhs_of("socket"))
+        assert_kind("net.tcp_connect kind", built, IrKind.CallDirect)
+        assert_verifies("net.tcp_connect", built)
+        assert_eq_str("net.tcp_connect symbol", ir_c_name(built), c_fn_decl_name(imported_fn_decl("tcp_connect")))
+    }
+}
+
+test "term.is_tty is not the intrinsic; it is the term module's own function" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_term_is_tty", src_module_fns())
+        let built = lower_call(rhs_of("is_a_tty"))
+        assert_kind("term.is_tty kind", built, IrKind.CallDirect)
+        assert_verifies("term.is_tty", built)
+        assert_eq_str("term.is_tty symbol", ir_c_name(built), c_fn_decl_name(imported_fn_decl("is_tty")))
+    }
+}
+
+test "term.cyan is not the intrinsic; it is the term module's own function" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_term_cyan", src_module_fns())
+        let built = lower_call(rhs_of("painted"))
+        assert_kind("term.cyan kind", built, IrKind.CallDirect)
+        assert_verifies("term.cyan", built)
+        assert_eq_str("term.cyan symbol", ir_c_name(built), c_fn_decl_name(imported_fn_decl("cyan")))
+    }
+}
+
+test "net.read_line stays refused by name; the module fallthrough does not widen it" {
+    with handler Diag {} {
+        clean_mono_probe("cg_call_net_read_line_refused", src_still_refused())
+        assert_ice_saying("net.read_line", lower_call(rhs_of("line")),
+            "CodegenStageNotBuilt",
+            "cg_call intrinsic `net.read_line`")
+    }
+}
+
+// Which ordering method `<`, `>`, `<=` and `>=` reach on a struct or enum operand, and
+// what they compare its answer against. C's own operators do not order an aggregate, so the
+// comparison asks the type's cmp and tests the Ordering it answers against one variant.
+
+fn src_ordering() -> Str {
+    #"@derive(Ord)
+type Ranked { x: Int }
+
+@derive(Ord)
+type Box[T] { v: T }
+
+fn main() {
+    let r1 = Ranked { x: 1 }
+    let r2 = Ranked { x: 2 }
+    let lt = r1 < r2
+    let gt = r1 > r2
+    let le = r1 <= r2
+    let ge = r1 >= r2
+    let b1 = Box { v: 1 }
+    let b2 = Box { v: 2 }
+    let boxed_lt = b1 < b2
+    let _keep = [lt, gt, le, ge, boxed_lt]
+}
+"#
+}
+
+
+// The comparison bound to `name`, lowered as the expression stage hands it over, checked
+// to test the cmp call against the variant `answer` with the C operator `op`.
+fn assert_ordering(name: Str, op: Str, test_op: Str, answer: Str) ! IO.Print {
+    with handler Diag {} {
+        let id = lower_operator_method(rhs_of(name), op)
+        assert_kind("kind", id, IrKind.Binary)
+        assert_shape("shape", id, "Binary(CallDirect(VarRef, VarRef), Const)")
+        assert_eq_str("test", ir_c_name(id), test_op)
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_84Ranked_cmp")
+        // The Ordering declaration's own module prefixes the name, so only its tail is pinned.
+        let got = ir_c_name(ir_kid(id, 1))
+        if !got.ends_with("_Ordering_{answer}") { io.println("FAIL: answer: got '{got}', want Ordering.{answer}") }
+        assert(got.ends_with("_Ordering_{answer}"))
+        assert_verifies("verify", id)
+    }
+}
+
+test "a less-than asks the derived cmp whether the answer is Less" {
+    clean_probe("cg_call_ordering", src_ordering())
+    assert_ordering("lt", "<", "==", "Less")
+}
+
+test "a greater-than asks the derived cmp whether the answer is Greater" {
+    clean_probe("cg_call_ordering", src_ordering())
+    assert_ordering("gt", ">", "==", "Greater")
+}
+
+// A non-strict comparison holds whenever the strict opposite does not, so it tests that the
+// answer is not the one variant that would make it false.
+test "a less-or-equal asks the derived cmp whether the answer is anything but Greater" {
+    clean_probe("cg_call_ordering", src_ordering())
+    assert_ordering("le", "<=", "!=", "Greater")
+}
+
+test "a greater-or-equal asks the derived cmp whether the answer is anything but Less" {
+    clean_probe("cg_call_ordering", src_ordering())
+    assert_ordering("ge", ">=", "!=", "Less")
+}
+
+test "an ordering on a generic instance calls that instance's own cmp" {
+    with handler Diag {} {
+        clean_probe("cg_call_ordering", src_ordering())
+        let id = lower_operator_method(rhs_of("boxed_lt"), "<")
+        assert_kind("kind", id, IrKind.Binary)
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_84Box_0Int_cmp")
+        assert_verifies("verify", id)
+    }
+}
+
+// Typecheck refuses an ordering over a type with no cmp, so the lowering is put the question
+// directly: it reports the missing method rather than calling a symbol nothing defines.
+test "an ordering over an operand with no cmp is an internal error, not a call" {
+    with handler Diag {} {
+        clean_probe("cg_call_ordering_none", #"@derive(Eq)
+type Plain { x: Int }
+
+fn main() {
+    let p1 = Plain { x: 1 }
+    let p2 = Plain { x: 2 }
+    let same = p1 == p2
+    let _keep = [same]
+}
+"#)
+        assert_ice("ord", lower_operator_method(rhs_of("same"), "<"), "OrderingMethodNotFound")
+    }
+}
+
+// What a refused call costs.
+//
+// Two costs, and only one of them reaches emitted C. A built IR node is reached only by
+// following the kids of a root, so a node no answer names is never printed. Its count is
+// still worth pinning, because it is the cheapest proof that a seam resolved before it
+// lowered. A hoisted statement is the one that reaches emitted C: the
+// pending buffer is spliced into the enclosing block whole, so a statement left standing
+// runs for a call nothing lowered.
+//
+// The call seam needs no restore of its own. Every operand it lowers goes through
+// lower_expr, which marks the buffer and takes back whatever a refusal left. These tests
+// pin that the rule reaches this seam, which is the claim that would break silently if a
+// seam ever lowered an operand by some other route.
+
+// A method call whose argument compares a type that carries no equality. The call itself
+// resolves: the impl is concrete, the symbol is known and the result type is an Int with a
+// C layout, so the refusal arrives from inside the argument, which is the only way to reach
+// a call seam that has already resolved everything it owns. Typecheck rejects the comparison,
+// so the probe lets that one rejection through.
+fn src_argument_refuses() -> Str {
+    #"type Point { x: Int, y: Int }
+
+trait Tell { fn tell(self, flag: Bool) -> Int }
+
+impl Tell for Point {
+    fn tell(self, flag: Bool) -> Int { if flag { self.x } else { self.y } }
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    let told = p.tell(p == q)
+    let _keep = [told]
+}
+"#
+}
+
+// A hoisting argument in front of a refusing one. The coalesce binds a carrier temp and a
+// result temp and hoists the `if` that fills them, and the equality after it then refuses.
+// Both statements stand in the buffer at that moment, so the buffer is what this measures.
+fn src_argument_hoists_then_refuses() -> Str {
+    #"type Point { x: Int, y: Int }
+
+trait Tell { fn tell(self, first: Bool, second: Bool) -> Int }
+
+impl Tell for Point {
+    fn tell(self, first: Bool, second: Bool) -> Int { if first && second { self.x } else { self.y } }
+}
+
+fn main() {
+    let opt: Option[Bool] = None
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    let told = p.tell(opt ?? true, p == q)
+    let _keep = [told]
+}
+"#
+}
+
+test "a refused call argument leaves no statement standing in the pending buffer" {
+    with handler Diag {} {
+        probe_but("cg_call_cost_argument", src_argument_refuses(), "TypeError")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("equality argument", lower_expr(rhs_of("told")),
+            "EqualityMethodNotFound", "`Point` has neither")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+test "a refused call argument leaves no statement an earlier argument hoisted" {
+    with handler Diag {} {
+        probe_but("cg_call_cost_hoisted", src_argument_hoists_then_refuses(), "TypeError")
+        let before = cg_expr_pending_count()
+        assert_ice_saying("equality argument", lower_expr(rhs_of("told")),
+            "EqualityMethodNotFound", "`Point` has neither")
+        assert_eq_str("statements hoisted", "{cg_expr_pending_count() - before}", "0")
+    }
+}
+
+// The call stage's five seams: a direct call to a free function, an impl method, the
+// operator method an Eq comparison desugars to, the Display call an interpolation hole
+// needs, the container copy a spread performs, and the container element read `.get(i)`.
+
+fn src_calls() -> Str {
+    #"import std.io
+
+@derive(Eq)
+type Point { x: Int, y: Int }
+
+@derive(Eq)
+type Tagged { A(n: Int), B(s: Str) }
+
+trait Shown { fn shown(self) -> Int }
+
+impl Shown for Point {
+    fn shown(self) -> Int { self.x }
+}
+
+fn twice(n: Int) -> Int { n + n }
+
+fn mk() -> fn(Int) -> Int { fn(x: Int) -> Int { x + 1 } }
+
+fn counted() -> Int ! IO { 1 }
+
+fn compare(left: Tagged, right: Tagged) -> Bool {
+    let tagged = left == right
+    tagged
+}
+
+fn effectful() -> Int ! IO {
+    let raised = counted()
+    let printed = io.println("p")
+    let _ignore = printed
+    raised
+}
+
+fn main() {
+    let plain = twice(3)
+    let one = Point { x: 1, y: 2 }
+    let two = Point { x: 1, y: 3 }
+    let viewed = one.shown()
+    let adder = fn(k: Int) -> Int { k + 1 }
+    let called = adder(2)
+    let iife = mk()(41)
+    let built = StringBuilder.new()
+    let same = one == two
+    let differs = one != two
+    let nums = [1, 2, 3]
+    let at = 1
+    let maybe = nums.get(at)
+    let spread = [..nums, 9]
+    let _keep = [plain, viewed, at]
+    let _keep2 = [same, differs]
+    let _keep3 = [spread.len(), two.y]
+    let _keep4 = [maybe]
+    let _keep5 = [called, built.len()]
+    let _keep6 = [iife]
+}
+"#
+}
+
+fn src_trait_args() -> Str {
+    #"type Boxed { n: Int }
+
+trait Holds[T] { fn held(self) -> T }
+
+impl Holds[Int] for Boxed {
+    fn held(self) -> Int { self.n }
+}
+
+fn main() {
+    let boxed = Boxed { n: 1 }
+    let holds = boxed.held()
+    let _keep = [holds]
+}
+"#
+}
+
+fn src_display() -> Str {
+    #"import std.traits
+
+type Wrapped { n: Int }
+
+impl Display for Wrapped {
+    fn fmt(self, sb: StringBuilder) { sb.write("w") }
+}
+
+fn main() {
+    let shown_once = Wrapped { n: 1 }
+    let text = "{shown_once}"
+    let shouted = io.println("p")
+    let _keep = [text]
+    let _keep2 = [shouted]
+}
+"#
+}
+
+test "a call to a free function is a direct call on the function's own C name" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("plain"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_2twice")
+        assert_shape("shape", id, "CallDirect(Const)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "an impl method call passes the receiver as the first argument" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("viewed"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6Point_Shown_shown")
+        assert_shape("shape", id, "CallDirect(VarRef)")
+        assert_eq_str("receiver", ir_c_name(ir_kid(id, 0)), "b_one")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call to an effectful function appends the vector's address as its last argument" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("raised"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(EvidenceAddress(EvidenceVector))")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call on a namespace takes the intrinsic route, not the receiver route" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("printed"))
+        assert_kind("namespace", id, IrKind.EffectPerform)
+        assert_verifies("verify", id)
+    }
+}
+
+test "a struct equality desugars to the derived eq method over both operands" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let node = rhs_of("same")
+        let id = lower_operator_method(node, "==")
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_84Point_eq")
+        assert_shape("shape", id, "CallDirect(VarRef, VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a struct inequality negates the same derived eq method" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let node = rhs_of("differs")
+        let id = lower_operator_method(node, "!=")
+        assert_kind("kind", id, IrKind.Unary)
+        assert_eq_str("op", ir_c_name(id), "!")
+        assert_shape("shape", id, "Unary(CallDirect(VarRef, VarRef))")
+        assert_eq_str("symbol", ir_c_name(ir_kid(id, 0)), "blink_84Point_eq")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a data enum equality desugars to that enum's own derived eq method" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let node = rhs_of("tagged")
+        let id = lower_operator_method(node, "==")
+        assert_eq_str("symbol", ir_c_name(id), "blink_84Tagged_eq")
+        assert_verifies("verify", id)
+    }
+}
+
+// Point derives Eq and not Ord, so an ordering over it has no cmp to call. Typecheck
+// refuses that program; the seam reports the missing method rather than naming a symbol.
+test "an ordering operator on a struct operand with no cmp is refused" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let node = rhs_of("same")
+        assert_ice("ord", lower_operator_method(node, "<"), "OrderingMethodNotFound")
+    }
+}
+
+test "an interpolation hole calls the sealed display dispatcher of its own impl" {
+    with handler Diag {} {
+        probe("cg_call_display", src_display())
+        let part = ident_node_of("shown_once")
+        let id = lower_display_call(part)
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_eq_str("symbol", ir_c_name(id), "blink_6Wrapped_Display_display")
+        assert_eq_str("type", ir_c_spelling(id), "const char*")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a spread element copies its source list through the runtime extend" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let literal = rhs_of("spread")
+        let element = sublist_get(node_elements(literal), 0)
+        let id = lower_spread(element, tid_of_node(literal))
+        assert_kind("kind", id, IrKind.ContainerSpread)
+        assert_eq_str("symbol", ir_c_name(id), "blink_list_extend")
+        assert_eq_str("type", ir_c_spelling(id), "blink_list*")
+        assert_kind("source", ir_kid(id, 0), IrKind.VarRef)
+    }
+}
+
+test "a spread into anything but a list is refused" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let literal = rhs_of("spread")
+        let element = sublist_get(node_elements(literal), 0)
+        assert_ice("spread", lower_spread(element, -1), "SpreadIntoNonList")
+    }
+}
+
+// Blink has no index operator, and typecheck reports `nums[at]` as NoIndexOperator. The seam
+// reads an element only for `.get(i)`, so an index that reaches it anyway is a wrong
+// dispatch and not a read it builds.
+test "an index read reaching the element read seam is refused as a wrong dispatch" {
+    with handler Diag {} {
+        probe_but("cg_call_seams_index", #"fn main() {
+    let nums = [1, 2, 3]
+    let at = 1
+    let elem = nums[at]
+    let _keep = [elem]
+}
+"#, "NoIndexOperator")
+        assert_ice_saying("index", lower_element_read(rhs_of("elem")),
+            "NotAnElementRead", "IndexExpr is not an element read")
+    }
+}
+
+test "an element read answering Option answers a VarRef naming the carrier it hoisted" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_element_read(rhs_of("maybe"))
+        assert_shape("shape", id, "VarRef")
+        assert_verifies("verify", id)
+    }
+}
+
+test "an impl of a trait with type arguments is not a generic template" {
+    with handler Diag {} {
+        probe("cg_call_trait_args", src_trait_args())
+        let id = lower_call(rhs_of("holds"))
+        assert_kind("kind", id, IrKind.CallDirect)
+        assert_shape("shape", id, "CallDirect(VarRef)")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call on a builtin namespace needs no import to reach the intrinsic stage" {
+    with handler Diag {} {
+        probe("cg_call_display", src_display())
+        let id = lower_call(rhs_of("shouted"))
+        assert_kind("builtin", id, IrKind.EffectPerform)
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call of a closure value casts the closure's fn_ptr and calls through it" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("called"))
+        assert_kind("kind", id, IrKind.CallClosure)
+        assert_eq_str("fn_type", ir_c_name(id), "int64_t(*)(const blink_closure*, int64_t)")
+        assert_shape("shape", id, "CallClosure(VarRef, Const)")
+        assert_eq_str("closure", ir_c_name(ir_kid(id, 0)), "b_adder")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call whose callee is itself a call expression calls through the closure it returns" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("iife"))
+        assert_kind("kind", id, IrKind.CallClosure)
+        assert_shape("shape", id, "CallClosure(CallDirect, Const)")
+        assert_eq_str("inner callee", ir_c_name(ir_kid(id, 0)), "blink_2mk")
+        assert_verifies("verify", id)
+    }
+}
+
+test "a call on a type's own name takes the static route, not the receiver route" {
+    with handler Diag {} {
+        probe("cg_call_seams", src_calls())
+        let id = lower_call(rhs_of("built"))
+        assert_kind("static kind", id, IrKind.CallRuntime)
+        assert_eq_str("static symbol", ir_c_name(id), "blink_sb_new")
+        assert_verifies("static", id)
+    }
+}
+
+// What the left of the dot names, when it is a bare name that binds no value.
+//
+// Three readings share that position and only one of them is a receiver. A module name
+// selects another module's function. A type name writes an associated call, which Blink has
+// no inherent methods for (sections/03c_protocols.md:758). A trait name writes the
+// explicit-trait form the resolution table calls "Explicit trait + method" (:773), whose
+// first argument is the receiver.
+//
+// The reading has to be the one typecheck already made, because typecheck stamped the call
+// from it. A narrower reading here leaves the qualifier looking like a value, and a value is
+// asked for its type; a bare type name carries none, so the call is refused for a missing
+// type that was never missing. That is why a type is recognised by the answer typecheck
+// publishes rather than by the declared types alone: a builtin type declares nothing at all,
+// and a trait is registered in neither place.
+
+// A builtin type as the qualifier. `Char` declares nothing, so no declared type answers for
+// it, and the conversion it names is written in the prelude as an impl over that same
+// builtin name.
+fn src_builtin_type() -> Str {
+    #"fn main() {
+    let code = 65
+    let ch = Char.try_from(code)
+    let _keep = ch.is_ok()
+}
+"#
+}
+
+// A trait as the qualifier. Two traits declare a method of one name over one type, which is
+// the case this form exists to tell apart: the type name before the dot names both impls and
+// is refused as ambiguous, and the trait name before the dot names exactly one.
+fn src_trait_qualifier() -> Str {
+    #"trait Sizer {
+    fn size(self) -> Int
+}
+
+trait Weigher {
+    fn size(self) -> Int
+}
+
+type Crate {
+    v: Int
+}
+
+impl Sizer for Crate {
+    fn size(self) -> Int {
+        self.v
+    }
+}
+
+impl Weigher for Crate {
+    fn size(self) -> Int {
+        self.v + 1
+    }
+}
+
+fn main() {
+    let p = Crate { v: 5 }
+    let thin = Sizer.size(p)
+    let dense = Weigher.size(p)
+    let _keep = [thin, dense]
+}
+"#
+}
+
+// A type this module declares under a name a library module also declares. A namesake is
+// resolved against the module doing the reading, and codegen reads it after typecheck has
+// finished, so the row pins which of the two declarations an associated call reaches.
+fn src_ordering_namesake() -> Str {
+    #"type Ordering {
+    v: Int
+}
+
+fn Ordering_of(n: Int) -> Ordering {
+    Ordering { v: n }
+}
+
+fn main() {
+    let width = 3
+    let mine = Ordering.of(width)
+    let _keep = mine.v
+}
+"#
+}
+
+// A value bound under the spelling of a type. A binder outranks every other reading of one
+// name, so this is a method call on that value and not an associated call.
+fn src_shadowed_type() -> Str {
+    #"type Crate {
+    v: Int
+}
+
+fn main() {
+    let Crate = "hi"
+    let held = Crate.len()
+    let _keep = held
+}
+"#
+}
+
+test "a builtin type qualifier reaches the conversion impl written over that type" {
+    with handler Diag {} {
+        probe("cg_call_builtin_type_qualifier", src_builtin_type())
+        let built = lower_expr(rhs_of("ch"))
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_7std_1char_Char_TryFrom_try_1from_0Int")
+        assert_verifies("builtin type qualifier", built)
+    }
+}
+
+test "a trait qualifier reaches the impl of that trait over the argument's type" {
+    with handler Diag {} {
+        probe("cg_call_trait_qualifier", src_trait_qualifier())
+        let built = lower_expr(rhs_of("thin"))
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        assert_eq_str("symbol", ir_c_name(built), "blink_6Crate_Sizer_size")
+        assert_verifies("trait qualifier", built)
+    }
+}
+
+test "a second trait declaring the same method is told from the first by the qualifier" {
+    with handler Diag {} {
+        probe("cg_call_trait_qualifier_second", src_trait_qualifier())
+        let built = lower_expr(rhs_of("dense"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_6Crate_Weigher_size")
+        assert_verifies("trait qualifier second", built)
+    }
+}
+
+test "an associated call on a namesake type reads this module's declaration" {
+    with handler Diag {} {
+        probe("cg_call_namesake_qualifier", src_ordering_namesake())
+        let built = lower_expr(rhs_of("mine"))
+        assert_eq_str("symbol", ir_c_name(built), "blink_2Ordering_1of")
+        assert_verifies("namesake qualifier", built)
+    }
+}
+
+test "a value bound under a type's spelling is a receiver, not a qualifier" {
+    with handler Diag {} {
+        probe("cg_call_shadowed_type_qualifier", src_shadowed_type())
+        let before = ice_count()
+        let built = lower_expr(rhs_of("held"))
+        assert_shape("shape", built, "CallDirect(VarRef)")
+        if ice_count() != before {
+            io.println("FAIL: shadowed type qualifier recorded an internal error")
+            assert(false)
+        }
+        assert_verifies("shadowed type qualifier", built)
+    }
+}
+
+// A method call no arm of inference claimed carries typecheck's unclaimed marker in its
+// own tid (src/typecheck.bl: tc_unclaimed_call_tid, tc_mark_unclaimed_call), and typecheck
+// names the receiver and the method (section 6.3.5), so codegen never runs on such a program.
+// The backstop in lower_call stays as an assertion. A call that reaches it is a compiler bug,
+// because a stop that only a build reports is a defect (section 6.7), so it is the internal
+// error UnresolvedMethodAtCodegen (I0022), and it names the receiver and the method.
+
+// `.concat` is a builtin method name (Str and Bytes both declare one), so name resolution
+// lets it pass, and List declares no method by that name, so no arm of inference claims it.
+// `.append` is what typecheck's own help text points a caller toward instead.
+fn src_unclaimed() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1]
+    let ys = xs.concat([2])
+    let _keep = [xs.len()]
+}
+"#
+}
+
+// The same receiver, a method List does declare. Nothing about the guard this test adds
+// should ever be reached for a call inference already typed.
+fn src_claimed() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1]
+    let n = xs.len()
+    let _keep = [n]
+}
+"#
+}
+
+test "an unclaimed method call is internal error I0022 that names the receiver type and method" {
+    with handler Diag {} {
+        let _program = probe_but("cg_call_unclaimed_concat", src_unclaimed(), "UnresolvedMethod")
+        let id = lower_call(rhs_of("ys"))
+        assert_ice_saying("unclaimed call", id, "UnresolvedMethodAtCodegen", "`.concat` on type List[Int]")
+        assert_eq(last_ice_code(), "I0022")
+        // The one error is the type check's own; the backstop adds no second one.
+        assert_refused_saying("unclaimed call", "unresolved method `.concat` on type List[Int]", 1)
+        assert_refused_saying("unclaimed call", "", 1)
+    }
+}
+
+test "a claimed call is unaffected by the unclaimed-call backstop" {
+    with handler Diag {} {
+        let _program = probe("cg_call_claimed_len", src_claimed())
+        let id = lower_call(rhs_of("n"))
+        if id < 0 { io.println("FAIL: lower_call refused a call inference had already claimed") }
+        assert(id >= 0)
+        assert_eq(ice_count(), 0)
+        assert_refused_saying("claimed call", "unresolved method", 0)
+    }
+}
+
+// `net` is a builtin namespace; `frobnicate` is neither an intrinsic method nor a name any
+// module declares, so no arm of inference claims this call either. The receiver is a
+// namespace qualifier, not a value, so it carries no type of its own: naming "the receiver
+// type" the way the value-receiver backstop above does would have to read a type that does
+// not exist, which is exactly the shape that used to escape as an unrelated, unnamed
+// NoTypeForNode ICE instead of a refusal that names the module and the method.
+fn src_unclaimed_namespace_method() -> Str {
+    #"fn main() {
+    let host = "localhost"
+    let port = 8080
+    let fd = net.frobnicate(host, port)
+    let _keep = [fd]
+}
+"#
+}
+
+test "an unclaimed call over a namespace qualifier names the module and method, never the value-receiver ICE" {
+    with handler Diag {} {
+        let _program = probe_but("cg_call_unclaimed_net_frobnicate", src_unclaimed_namespace_method(), "UnresolvedMethod")
+        let id = lower_call(rhs_of("fd"))
+        assert_ice_saying("unclaimed namespace call", id, "UnresolvedMethodAtCodegen", "`frobnicate` on module `net`")
+        assert_eq(last_ice_code(), "I0022")
+        // The one error is the type check's own; the backstop adds no second one.
+        assert_refused_saying("unclaimed namespace call", "no member `frobnicate` on module `net`", 1)
+        assert_refused_saying("unclaimed namespace call", "", 1)
+    }
+}
