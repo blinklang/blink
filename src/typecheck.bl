@@ -11133,7 +11133,7 @@ fn tc_warn_todo_in_code(fn_name: Str, node: Int) ! Diag.Report {
 // only some of them here would leave the rest with no declared type at all: TYPE_UNKNOWN
 // unifies with anything, so both the declared type and the arguments go unchecked, and a
 // mistyped call escapes to the C compiler or to a silent miscompile
-// (`let bad: Str = net.connect(host, port)` would compile AND RUN).
+// (`let bad: Str = net.listen(host, port)` would compile AND RUN).
 //
 // This is a table, not one arm per method: codegen already carries one per intrinsic, and
 // typecheck reading a table keeps the two from drifting apart method by method. The parameter
@@ -11158,18 +11158,10 @@ fn tc_warn_todo_in_code(fn_name: Str, node: Int) ! Diag.Report {
 fn register_ns_intrinsic_sigs() {
     let bytes_t = new_type(TyKind.Bytes, "Bytes")
 
-    // net.* — fds are bare Int, per lib/std/net_tcp.bl which wraps them.
-    register_intrinsic_fn_sig("net.connect", [TYPE_STR, TYPE_INT], TYPE_INT)
+    // The `net` handle gives out no fd (sections/04_effects.md §4.4.2); sockets are the values
+    // of std.net (§4.4.6). `listen` still returns the fd of the runtime call, not the `Server`
+    // of §4.4.2.
     register_intrinsic_fn_sig("net.listen", [TYPE_STR, TYPE_INT], TYPE_INT)
-    register_intrinsic_fn_sig("net.accept", [TYPE_INT], TYPE_INT)
-    register_intrinsic_fn_sig("net.read", [TYPE_INT, TYPE_INT], TYPE_STR)
-    register_intrinsic_fn_sig("net.read_all", [TYPE_INT], TYPE_STR)
-    register_intrinsic_fn_sig("net.read_line", [TYPE_INT], TYPE_STR)
-    register_intrinsic_fn_sig("net.read_bytes", [TYPE_INT, TYPE_INT], bytes_t)
-    register_intrinsic_fn_sig("net.write", [TYPE_INT, TYPE_STR], TYPE_VOID)
-    register_intrinsic_fn_sig("net.write_bytes", [TYPE_INT, bytes_t], TYPE_INT)
-    register_intrinsic_fn_sig("net.set_timeout", [TYPE_INT, TYPE_INT], TYPE_VOID)
-    register_intrinsic_fn_sig("net.close", [TYPE_INT], TYPE_VOID)
 
     register_intrinsic_fn_sig("io.read_line", [], make_option_type(TYPE_STR))
     // Named as §4.4.9 names it, so the W0545 fix can spell a read_bytes clause.
@@ -45764,7 +45756,7 @@ fn tc_handle_op_row(node: Int) -> List[Str] {
         "rand" => ["Rand"]
         "async" => ["Async"]
         "net" => match op {
-            "connect" | "request" => ["Net.Connect"]
+            "request" => ["Net.Connect"]
             "listen" => ["Net.Listen"]
             _ => []
         }
@@ -51935,6 +51927,10 @@ fn tc_report_no_module_member(node: Int, q: Str, member: Str) ! Diag.Report {
         diag_error_span_label_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, "no member `errno` on module `{q}`", node, node_line(node), start, start + member.byte_len(), "`{q}` has no operation `errno`", "`Err(e) => e.errno.code`", ["the error code is in the `Err` of the `fs` operation that failed"])
         return
     }
+    if tc_is_removed_net_connect(node, q, nr_qualifier_module_in(q, site_module), member) {
+        tc_report_removed_net_connect(node, q, start)
+        return
+    }
     if nr_qualifier_module_in(q, site_module) == "std_term" {
         match tc_removed_term_row(node) {
             Some(row) => {
@@ -52033,6 +52029,42 @@ fn tc_term_isatty_test_text(call: Int) -> Str ! Diag.Report {
         if rest.starts_with("== 1") && !digit_after { return "remove the test `== 1`" }
     }
     "a test of the `Int` result must change"
+}
+
+// `net.connect(h, p)` was the raw connect of the `net` handle, which gave an fd (sections/04_effects.md
+// *Names under `term`, `fs` and `net`*). `imported` is as for tc_is_removed_fs_errno: the bare
+// handle, or `std.net` under any alias. The other raw `net` names have no row.
+fn tc_is_removed_net_connect(node: Int, q: Str, imported: Str, member: Str) -> Bool {
+    if member != "connect" || node_kind(node) != NodeKind.MethodCall { return false }
+    imported == "std_net" || (q == "net" && imported == "")
+}
+
+// The fix is a suggestion, as the row says: `Int` becomes a `Result`, so a test for `-1` must
+// become a `match`. A suggestion has no span, so `blink fix` does not apply it. The callee is
+// the first candidate of the walk in ERROR_CATALOG.md E0505.
+fn tc_report_removed_net_connect(call: Int, q: Str, start: Int) ! Diag.Report {
+    let w = tc_helper_walk(call, "std.net", "tcp_connect")
+    let mut help = "`tcp_connect` is in `std.net`, needs `Net.Connect` and returns `Result[TcpStream, NetError]`; a test for `-1` becomes a `match` on the `Result`"
+    if w.import_at.line > 0 {
+        let what = if w.callee == "tcp_connect" { "import std.net.\{tcp_connect}" } else { "import std.net" }
+        help = help.concat("; add `{what}`")
+    }
+    if w.callee == "" && w.why != "" { help = help.concat(". {w.why}") }
+    let label = if q == "net" && nr_qualifier_module_in(q, tc_site_module(call)) == "" { "`{q}` has no operation `connect`" } else { "`{q}` has no member `connect`" }
+    let mut args: List[Str] = []
+    let mut known = w.callee != ""
+    let list = node_args(call)
+    let n = if list == -1 { 0 } else { sublist_length(list) }
+    let mut i = 0
+    while i < n {
+        let text = tc_written_operand(sublist_get(list, i)).text
+        if text == "" { known = false }
+        args.push(text)
+        i = i + 1
+    }
+    let before = diag_entry_count()
+    diag_error_span_label_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, "no member `connect` on module `{q}`", call, node_line(call), start, start + 7, label, help, [])
+    if known && diag_entry_count() > before { diag_set_last_fix("replace with", "{w.callee}({args.join(", ")})") }
 }
 
 // `fs.errno()` was the raw reader of the last fs errno (section 4.4.5, *No `errno` operation*).
@@ -52480,7 +52512,9 @@ pub fn strip_module_qualifier(name: Str) -> Str ! State {
 // falls to the module-member check, which reports E0505 (sections/04_effects.md §4.4).
 pub fn is_intrinsic_method(namespace: Str, method: Str) -> Int {
     if namespace == "net" {
-        if method == "connect" || method == "close" || method == "read" || method == "write" || method == "read_all" || method == "read_line" || method == "set_timeout" || method == "listen" || method == "accept" || method == "request" || method == "read_bytes" || method == "write_bytes" {
+        // The operations of §4.4.2. The raw fd calls are gone, so `net.read` falls to the
+        // module-member check and is E0505 (§4.4, removed names).
+        if method == "listen" || method == "request" {
             return 1
         }
     }

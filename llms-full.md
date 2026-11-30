@@ -721,15 +721,15 @@ db.rollback()                   // -> Result[(), DBError]
 
 // DBError enum variants: QueryError, ExecError, ConnectionError, NotFound
 
-// Net (effect: Net.Listen for listen/accept, Net.Connect for connect)
+// Net (effect: Net.Listen for listen, Net.Connect for connect)
 net.listen(host, port)          // -> Int (listen fd)
-net.accept(fd)                  // -> Int (connection fd)
-net.read(fd, max_bytes)         // -> Str (read up to max_bytes)
-net.read_all(fd)                // -> Str (read all available data)
-net.write(fd, data)             // -> ()
-net.close(fd)                   // -> ()
-net.connect(host, port)         // -> Int (connection fd)
-net.set_timeout(fd, ms)         // -> () (set read timeout)
+// The handle gives out no other fd. Sockets are std.net values:
+import std.net.{tcp_connect, tcp_listen}
+tcp_connect(host, port)         // -> Result[TcpStream, NetError] (Net.Connect)
+tcp_listen(host, port)          // -> Result[TcpListener, NetError] (Net.Listen)
+listener.accept()               // -> Result[TcpConn, NetError] (Net.Listen)
+stream.read(max_bytes)          // -> Str; also read_all, read_bytes, write, write_bytes, close, set_timeout
+// net.connect, net.read, net.write, net.accept, net.close and the other raw fd calls are E0505
 ```
 
 `rand.float()` is in `[0.0, 1.0)`, but `lo + rand.float() * (hi - lo)` can round up to `hi`. For a
