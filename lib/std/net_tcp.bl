@@ -1,7 +1,15 @@
+// TCP stream sockets (sections/04_effects.md §4.4.6). These are second-tier: std
+// functions and methods with rows, not `net` handle ops, so a sandbox denies them by
+// their rows and no handler can intercept them.
+//
+// Each socket type has one maker and takes that maker's row: TcpListener and TcpConn
+// carry Net.Listen, TcpStream carries Net.Connect. The runtime calls are declared once
+// per row they serve, so that no binding claims a row its caller lacks. No type here
+// gives out its fd, and no function takes a socket as an Int.
 import std.net_error.{NetError}
 
 // TcpHandle points at a box the runtime allocates around the fd. Close takes
-// the fd out of the box, so every copy of a TcpSocket or TcpListener sees the
+// the fd out of the box, so every copy of a socket or listener sees the
 // close, and a second close cannot reach an fd number the OS has reused.
 @runtime("blink_tcp_handle")
 pub type TcpHandle
@@ -20,134 +28,138 @@ fn tcp_handle_fd(h: TcpHandle) -> Int
 /// Clears the handle and returns the fd it held, or -1 if it was closed.
 fn tcp_handle_take(h: TcpHandle) -> Int
 
-pub type TcpSocket {
-    handle: TcpHandle
+// The fd, -1 when the connect failed, -2 when the host did not resolve, -3 on a timeout.
+@runtime("blink_tcp_connect")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect(host: Str, port: Int) -> Int ! Net.Connect
+
+@runtime("blink_tcp_listen")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen(host: Str, port: Int) -> Int ! Net.Listen
+
+@runtime("blink_tcp_accept")
+@trusted(audit: "STD-NET-TCP")
+fn c_accept(fd: Int) -> Int ! Net.Listen
+
+@runtime("blink_tcp_read")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_read(fd: Int, max_bytes: Int) -> Str ! Net.Listen
+
+@runtime("blink_tcp_read")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_read(fd: Int, max_bytes: Int) -> Str ! Net.Connect
+
+@runtime("blink_tcp_read_all")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_read_all(fd: Int) -> Str ! Net.Listen
+
+@runtime("blink_tcp_read_all")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_read_all(fd: Int) -> Str ! Net.Connect
+
+// The bytes read; a length below 0 is a failed read.
+@runtime("blink_tcp_read_bytes")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_read_bytes(fd: Int, max_bytes: Int) -> Bytes ! Net.Listen
+
+@runtime("blink_tcp_read_bytes")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_read_bytes(fd: Int, max_bytes: Int) -> Bytes ! Net.Connect
+
+@runtime("blink_tcp_write")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_write(fd: Int, data: Str) ! Net.Listen
+
+@runtime("blink_tcp_write")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_write(fd: Int, data: Str) ! Net.Connect
+
+// 0 when every byte went out, else -1.
+@runtime("blink_tcp_write_bytes")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_write_bytes(fd: Int, data: Bytes) -> Int ! Net.Listen
+
+@runtime("blink_tcp_write_bytes")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_write_bytes(fd: Int, data: Bytes) -> Int ! Net.Connect
+
+@runtime("blink_tcp_set_timeout")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_set_timeout(fd: Int, ms: Int) ! Net.Listen
+
+@runtime("blink_tcp_set_timeout")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_set_timeout(fd: Int, ms: Int) ! Net.Connect
+
+@runtime("blink_tcp_close")
+@trusted(audit: "STD-NET-TCP")
+fn c_listen_close(fd: Int) ! Net.Listen
+
+@runtime("blink_tcp_close")
+@trusted(audit: "STD-NET-TCP")
+fn c_connect_close(fd: Int) ! Net.Connect
+
+fn closed_error() -> NetError {
+    NetError.IoError("socket is closed")
 }
 
+fn read_bytes_result(b: Bytes) -> Result[Bytes, NetError] {
+    if b.len() < 0 {
+        return Err(NetError.IoError("read failed"))
+    }
+    Ok(b)
+}
+
+fn write_bytes_result(rc: Int) -> Result[(), NetError] {
+    if rc != 0 {
+        return Err(NetError.IoError("write failed"))
+    }
+    Ok(())
+}
+
+/// A socket that `tcp_listen` made. `accept` waits for a client.
 pub type TcpListener {
     handle: TcpHandle
 }
 
-pub trait TcpSocketOps {
-    fn fd(self) -> Int
-    fn read(self, max_bytes: Int) -> Str
-    fn read_all(self) -> Str
-    fn read_bytes(self, max_bytes: Int) -> Result[Bytes, NetError]
-    fn write(self, data: Str)
-    fn write_bytes(self, data: Bytes) -> Result[Void, NetError]
-    fn close(self)
-    fn set_timeout(self, ms: Int)
+/// The server end of a connection, made by `TcpListener.accept`.
+pub type TcpConn {
+    handle: TcpHandle
+}
+
+/// The client end of a connection, made by `tcp_connect`.
+pub type TcpStream {
+    handle: TcpHandle
 }
 
 pub trait TcpListenerOps {
-    fn fd(self) -> Int
-    fn close(self)
+    fn accept(self) -> Result[TcpConn, NetError] ! Net.Listen
+    fn close(self) ! Net.Listen
 }
 
-impl TcpSocketOps for TcpSocket {
-    /// The socket's fd, or -1 once any copy of the socket was closed.
-    fn fd(self) -> Int {
-        tcp_handle_fd(self.handle)
-    }
-
-    /// Returns "" once the socket is closed, as at end of stream.
-    fn read(self, max_bytes: Int) -> Str {
-        let fd = self.fd()
-        if fd < 0 {
-            return ""
-        }
-        net.read(fd, max_bytes)
-    }
-
-    /// Returns "" once the socket is closed, as at end of stream.
-    fn read_all(self) -> Str {
-        let fd = self.fd()
-        if fd < 0 {
-            return ""
-        }
-        net.read_all(fd)
-    }
-
-    fn read_bytes(self, max_bytes: Int) -> Result[Bytes, NetError] {
-        let fd = self.fd()
-        if fd < 0 {
-            return Err(NetError.IoError("socket is closed"))
-        }
-        tcp_read_bytes(fd, max_bytes)
-    }
-
-    /// Does nothing once the socket is closed.
-    fn write(self, data: Str) {
-        let fd = self.fd()
-        if fd < 0 {
-            return
-        }
-        net.write(fd, data)
-    }
-
-    fn write_bytes(self, data: Bytes) -> Result[Void, NetError] {
-        let fd = self.fd()
-        if fd < 0 {
-            return Err(NetError.IoError("socket is closed"))
-        }
-        tcp_write_bytes(fd, data)
-    }
-
-    /// Closing a closed socket does nothing.
-    fn close(self) {
-        let fd = tcp_handle_take(self.handle)
-        if fd >= 0 {
-            net.close(fd)
-        }
-    }
-
-    /// Does nothing once the socket is closed.
-    fn set_timeout(self, ms: Int) {
-        let fd = self.fd()
-        if fd < 0 {
-            return
-        }
-        net.set_timeout(fd, ms)
-    }
+pub trait TcpConnOps {
+    fn read(self, n: Int) -> Str ! Net.Listen
+    fn read_all(self) -> Str ! Net.Listen
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Listen
+    fn write(self, data: Str) ! Net.Listen
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Listen
+    fn set_timeout(self, ms: Int) ! Net.Listen
+    fn close(self) ! Net.Listen
 }
 
-impl TcpListenerOps for TcpListener {
-    /// The listener's fd, or -1 once any copy of the listener was closed.
-    fn fd(self) -> Int {
-        tcp_handle_fd(self.handle)
-    }
-
-    /// Closing a closed listener does nothing.
-    fn close(self) {
-        let fd = tcp_handle_take(self.handle)
-        if fd >= 0 {
-            net.close(fd)
-        }
-    }
+pub trait TcpStreamOps {
+    fn read(self, n: Int) -> Str ! Net.Connect
+    fn read_all(self) -> Str ! Net.Connect
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Connect
+    fn write(self, data: Str) ! Net.Connect
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Connect
+    fn set_timeout(self, ms: Int) ! Net.Connect
+    fn close(self) ! Net.Connect
 }
 
-/// Wrap an fd the caller owns as a TcpSocket. The socket closes the fd on close().
-pub fn tcp_socket_from_fd(fd: Int) -> TcpSocket {
-    TcpSocket { handle: tcp_handle_new(fd) }
-}
-
-/// Wrap an fd the caller owns as a TcpListener. The listener closes the fd on close().
-pub fn tcp_listener_from_fd(fd: Int) -> TcpListener {
-    TcpListener { handle: tcp_handle_new(fd) }
-}
-
-/// Accept an incoming connection on a TcpListener. Returns a TcpSocket.
-pub fn listener_accept(listener: TcpListener) -> Result[TcpSocket, NetError] {
-    let fd = listener.fd()
-    if fd < 0 {
-        return Err(NetError.IoError("listener is closed"))
-    }
-    tcp_accept(fd)
-}
-
-/// Connect to a TCP host:port. Returns a TcpSocket on success.
-pub fn tcp_connect(host: Str, port: Int) -> Result[TcpSocket, NetError] ! Net.Connect {
-    let fd = net.connect(host, port)
+/// Connect to a TCP host:port.
+pub fn tcp_connect(host: Str, port: Int) -> Result[TcpStream, NetError] ! Net.Connect {
+    let fd = c_connect(host, port)
     if fd == -2 {
         return Err(NetError.DnsFailure("DNS resolution failed for {host}"))
     }
@@ -157,68 +169,161 @@ pub fn tcp_connect(host: Str, port: Int) -> Result[TcpSocket, NetError] ! Net.Co
     if fd < 0 {
         return Err(NetError.ConnectionRefused("connection refused"))
     }
-    Ok(tcp_socket_from_fd(fd))
+    Ok(TcpStream { handle: tcp_handle_new(fd) })
 }
 
-/// Bind and listen on host:port. Returns a TcpListener on success.
+/// Bind and listen on host:port.
 pub fn tcp_listen(host: Str, port: Int) -> Result[TcpListener, NetError] ! Net.Listen {
-    let fd = net.listen(host, port)
+    let fd = c_listen(host, port)
     if fd < 0 {
         return Err(NetError.BindError("failed to listen on {host}:{port.to_string()}"))
     }
-    Ok(tcp_listener_from_fd(fd))
+    Ok(TcpListener { handle: tcp_handle_new(fd) })
 }
 
-/// Accept an incoming connection on a listener fd. Returns a TcpSocket.
-pub fn tcp_accept(listener_fd: Int) -> Result[TcpSocket, NetError] {
-    let conn = net.accept(listener_fd)
-    if conn < 0 {
-        return Err(NetError.BindError("accept failed"))
+impl TcpListenerOps for TcpListener {
+    /// Blocks until a client connects. On a closed listener, `IoError("listener is closed")`.
+    fn accept(self) -> Result[TcpConn, NetError] ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return Err(NetError.IoError("listener is closed"))
+        }
+        let conn = c_accept(fd)
+        if conn < 0 {
+            return Err(NetError.BindError("accept failed"))
+        }
+        Ok(TcpConn { handle: tcp_handle_new(conn) })
     }
-    Ok(tcp_socket_from_fd(conn))
-}
 
-/// Read up to max_bytes from a socket. Returns the data read (empty string on EOF).
-pub fn tcp_read(fd: Int, max_bytes: Int) -> Str {
-    net.read(fd, max_bytes)
-}
-
-/// Read all available data from a socket until EOF.
-pub fn tcp_read_all(fd: Int) -> Str {
-    net.read_all(fd)
-}
-
-/// Write data to a socket.
-pub fn tcp_write(fd: Int, data: Str) {
-    net.write(fd, data)
-}
-
-/// Close a socket.
-pub fn tcp_close(fd: Int) {
-    net.close(fd)
-}
-
-/// Set send/receive timeout in milliseconds on a socket.
-pub fn tcp_set_timeout(fd: Int, ms: Int) {
-    net.set_timeout(fd, ms)
-}
-
-/// Read up to max_bytes from a socket as raw bytes. Preserves null bytes and
-/// non-UTF-8 sequences, unlike tcp_read which round-trips through Str.
-/// Single read() call — caller handles partial reads / looping.
-pub fn tcp_read_bytes(fd: Int, max_bytes: Int) -> Result[Bytes, NetError] {
-    let b = net.read_bytes(fd, max_bytes)
-    if b.len() < 0 {
-        return Err(NetError.IoError("read failed on fd {fd.to_string()}"))
+    /// Closing a closed listener does nothing.
+    fn close(self) ! Net.Listen {
+        let fd = tcp_handle_take(self.handle)
+        if fd >= 0 {
+            c_listen_close(fd)
+        }
     }
-    Ok(b)
 }
 
-/// Write all bytes in `data` to the socket. Loops on partial writes.
-pub fn tcp_write_bytes(fd: Int, data: Bytes) -> Result[Void, NetError] {
-    let rc = net.write_bytes(fd, data)
-    if rc != 0 {
-        return Err(NetError.IoError("write failed on fd {fd.to_string()}"))
+impl TcpConnOps for TcpConn {
+    /// Up to `n` bytes; "" at end of stream or once the connection is closed.
+    fn read(self, n: Int) -> Str ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return ""
+        }
+        c_listen_read(fd, n)
     }
-    Ok(())
+
+    /// All data until end of stream; "" once the connection is closed.
+    fn read_all(self) -> Str ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return ""
+        }
+        c_listen_read_all(fd)
+    }
+
+    /// Up to `n` bytes in one read, with null bytes and bytes that are not UTF-8 kept.
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return Err(closed_error())
+        }
+        read_bytes_result(c_listen_read_bytes(fd, n))
+    }
+
+    /// Does nothing once the connection is closed.
+    fn write(self, data: Str) ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd >= 0 {
+            c_listen_write(fd, data)
+        }
+    }
+
+    /// Sends all of `data`.
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return Err(closed_error())
+        }
+        write_bytes_result(c_listen_write_bytes(fd, data))
+    }
+
+    /// The send and receive timeout in milliseconds. Does nothing once the connection is closed.
+    fn set_timeout(self, ms: Int) ! Net.Listen {
+        let fd = tcp_handle_fd(self.handle)
+        if fd >= 0 {
+            c_listen_set_timeout(fd, ms)
+        }
+    }
+
+    /// Closing a closed connection does nothing.
+    fn close(self) ! Net.Listen {
+        let fd = tcp_handle_take(self.handle)
+        if fd >= 0 {
+            c_listen_close(fd)
+        }
+    }
+}
+
+impl TcpStreamOps for TcpStream {
+    /// Up to `n` bytes; "" at end of stream or once the stream is closed.
+    fn read(self, n: Int) -> Str ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return ""
+        }
+        c_connect_read(fd, n)
+    }
+
+    /// All data until end of stream; "" once the stream is closed.
+    fn read_all(self) -> Str ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return ""
+        }
+        c_connect_read_all(fd)
+    }
+
+    /// Up to `n` bytes in one read, with null bytes and bytes that are not UTF-8 kept.
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return Err(closed_error())
+        }
+        read_bytes_result(c_connect_read_bytes(fd, n))
+    }
+
+    /// Does nothing once the stream is closed.
+    fn write(self, data: Str) ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd >= 0 {
+            c_connect_write(fd, data)
+        }
+    }
+
+    /// Sends all of `data`.
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd < 0 {
+            return Err(closed_error())
+        }
+        write_bytes_result(c_connect_write_bytes(fd, data))
+    }
+
+    /// The send and receive timeout in milliseconds. Does nothing once the stream is closed.
+    fn set_timeout(self, ms: Int) ! Net.Connect {
+        let fd = tcp_handle_fd(self.handle)
+        if fd >= 0 {
+            c_connect_set_timeout(fd, ms)
+        }
+    }
+
+    /// Closing a closed stream does nothing.
+    fn close(self) ! Net.Connect {
+        let fd = tcp_handle_take(self.handle)
+        if fd >= 0 {
+            c_connect_close(fd)
+        }
+    }
 }

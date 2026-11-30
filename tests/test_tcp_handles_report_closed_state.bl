@@ -1,16 +1,17 @@
-// A closed TcpSocket or TcpListener keeps its closed state behind the handle: a second
-// close does nothing, so it cannot close the socket the OS gave the same fd number, every
-// copy sees the close, and an op after close returns an error without touching the fd.
-import std.net.{TcpSocket, TcpListener, NetError, tcp_listen, tcp_connect, listener_accept, tcp_socket_from_fd, tcp_listener_from_fd}
+// A closed TcpStream, TcpConn or TcpListener keeps its closed state behind the handle: a
+// second close does nothing, so it cannot close the socket the OS gave the same fd number,
+// every copy sees the close, and an op after close returns an error without touching the fd.
+import std.net.{TcpStream, TcpConn, TcpListener, NetError, tcp_listen, tcp_connect}
 
-@ffi("blinkrt_socketpair_packed")
-@trusted(audit: "TEST-TCP-SOCKET")
-fn socketpair_packed() -> Int ! FFI {}
-
-fn socket_pair() -> (TcpSocket, TcpSocket) {
-    let packed = socketpair_packed()
-    assert(packed >= 0)
-    (tcp_socket_from_fd(packed >> 32), tcp_socket_from_fd(packed & 4294967295))
+// The ports sit below the 32768-60999 ephemeral range: an outbound socket of any
+// process (another corpus test included) can hold an ephemeral port, and the
+// listen then fails.
+fn loopback(port: Int) -> (TcpListener, TcpStream, TcpConn) ! Net.Listen, Net.Connect {
+    let listener = tcp_listen("127.0.0.1", port).unwrap()
+    // A connect completes into the backlog, so this accept does not block.
+    let stream = tcp_connect("127.0.0.1", port).unwrap()
+    let conn = listener.accept().unwrap()
+    (listener, stream, conn)
 }
 
 fn is_closed_error(r: Result[Bytes, NetError]) -> Bool {
@@ -20,26 +21,25 @@ fn is_closed_error(r: Result[Bytes, NetError]) -> Bool {
     }
 }
 
+// The OS hands out the lowest free fd, so the second connection takes the numbers the
+// first one held, and a second close through the first stream must not reach them.
 test "a second close of a socket leaves the socket that reused its fd open" {
-    let (a, a_peer) = socket_pair()
-    let a_fd = a.fd()
+    let (la, a, a_peer) = loopback(29821)
     a.close()
-    let (b, b_peer) = socket_pair()
-    // The OS hands out the lowest free fd, so b takes the number a held.
-    assert_eq(b.fd(), a_fd)
+    a_peer.close()
+    la.close()
+    let (lb, b, b_peer) = loopback(29822)
     a.close()
+    a_peer.close()
     assert(b_peer.write_bytes(Bytes.from_str("hi")).is_ok())
     let got = b.read_bytes(16)
     assert(got.is_ok())
     assert_eq(got.unwrap().len(), 2)
-    a_peer.close()
     b.close()
     b_peer.close()
+    lb.close()
 }
 
-// The ports sit below the 32768-60999 ephemeral range: an outbound socket of any
-// process (another corpus test included) can hold an ephemeral port, and the
-// listen then fails.
 test "a second close of a listener leaves the listener that reused its fd open" {
     let a = tcp_listen("127.0.0.1", 29811).unwrap()
     a.close()
@@ -48,7 +48,7 @@ test "a second close of a listener leaves the listener that reused its fd open" 
     assert(tcp_listen("127.0.0.1", 29812).is_err())
     // A connect completes into the backlog, so this accept does not block.
     let client = tcp_connect("127.0.0.1", 29812).unwrap()
-    let conn = listener_accept(b)
+    let conn = b.accept()
     assert(conn.is_ok())
     conn.unwrap().close()
     client.close()
@@ -56,9 +56,8 @@ test "a second close of a listener leaves the listener that reused its fd open" 
 }
 
 test "an op on a closed socket returns an error" {
-    let (a, peer) = socket_pair()
+    let (listener, a, peer) = loopback(29823)
     a.close()
-    assert_eq(a.fd(), -1)
     assert(is_closed_error(a.read_bytes(16)))
     match a.write_bytes(Bytes.from_str("hi")) {
         Err(NetError.IoError(msg)) => assert_eq(msg, "socket is closed")
@@ -69,24 +68,25 @@ test "an op on a closed socket returns an error" {
     a.write("ignored")
     a.set_timeout(10)
     peer.close()
+    listener.close()
 }
 
 test "a copy of a socket sees the close" {
-    let (a, peer) = socket_pair()
+    let (listener, peer, a) = loopback(29824)
     let b = a
     a.close()
-    assert_eq(b.fd(), -1)
     assert(is_closed_error(b.read_bytes(16)))
+    assert_eq(b.read(16), "")
     b.close()
     peer.close()
+    listener.close()
 }
 
 test "accept on a closed listener returns an error" {
     let a = tcp_listen("127.0.0.1", 29813).unwrap()
     let b = a
     a.close()
-    assert_eq(b.fd(), -1)
-    match listener_accept(b) {
+    match b.accept() {
         Err(NetError.IoError(msg)) => assert_eq(msg, "listener is closed")
         _ => assert(false)
     }
@@ -97,11 +97,12 @@ test "accept on a closed listener returns an error" {
     again.unwrap().close()
 }
 
-test "closing a handle that never held an fd does nothing" {
-    let s = tcp_socket_from_fd(-1)
-    assert_eq(s.fd(), -1)
-    s.close()
-    let l = tcp_listener_from_fd(-1)
-    l.close()
-    assert_eq(l.fd(), -1)
+test "a peer sees end of stream once the other end closes" {
+    let (listener, stream, conn) = loopback(29825)
+    stream.write("bye")
+    stream.close()
+    assert_eq(conn.read_all(), "bye")
+    conn.close()
+    conn.close()
+    listener.close()
 }
