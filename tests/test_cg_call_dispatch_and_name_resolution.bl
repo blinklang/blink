@@ -12,7 +12,7 @@ import ir.{ir_c_name, ir_kid, IrKind, ir_reset, ir_node_count, ir_c_spelling}
 import diagnostics.{diag_ice_count, Diag, diag_entries, diag_reset}
 import parser.{
     node_count, node_kind, node_name, node_fields, node_args, sublist_get, sublist_length,
-    node_trait_name, node_obj, node_method, Parse, node_source_module, node_elements,
+    node_trait_name, node_obj, node_method, Parse, node_source_module, node_elements, node_left,
 }
 import ast.{NodeKind}
 import cname.{c_derive_method_name, c_impl_method_name, c_fn_decl_name}
@@ -1322,13 +1322,14 @@ test "a call of a generic imported under another name reaches the same instance"
     }
 }
 
-// `net` and `term` are builtin namespaces AND real stdlib module names at once. A handful
-// of their methods are compiler intrinsics the runtime answers directly (net.connect,
-// term.isatty); the rest are ordinary functions the net/term modules declare, which happen
-// to call those intrinsics internally (net.tcp_connect, term.is_tty, term.cyan). Both
-// spellings type through the same qualifier, so codegen has to read the method, not just
-// the namespace, to tell which lowering owns the call: an intrinsic method is built here,
-// and every other method falls through to the module dispatch a plain qualified call gets.
+// `net` is a builtin namespace AND a real stdlib module name at once. A handful of its
+// methods are compiler intrinsics the runtime answers directly (net.connect); the rest are
+// ordinary functions the net module declares (net.tcp_connect). Both spellings type through
+// the same qualifier, so codegen has to read the method, not just the namespace, to tell
+// which lowering owns the call: an intrinsic method is built here, and every other method
+// falls through to the module dispatch a plain qualified call gets. `term` is only the
+// module std.term (sections/04_effects.md §4.4.11): each of its functions is the module's
+// own, and reaches the runtime through an @runtime binding the module declares.
 
 // A probe the front end built and mono has walked, which is what a module-dispatched call
 // needs: `lower_call` reads a declaration mono already knows about.
@@ -1374,10 +1375,8 @@ fn src_intrinsics() -> Str {
     #"fn main() {
     let host = "localhost"
     let port = 8080
-    let fd = 1
     let socket = net.connect(host, port)
-    let tty = term.isatty(fd)
-    let _keep = [socket, tty]
+    let _keep = [socket]
 }
 "#
 }
@@ -1420,14 +1419,28 @@ test "net.connect reaches the runtime tcp connector with both arguments" {
     }
 }
 
-test "term.isatty reaches the runtime tty check with its descriptor" {
+// The call the library makes to one of its own bindings, by the binding's name.
+fn library_call_of(callee: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call && node_source_module(i) != main_module_name {
+            let f = node_left(i)
+            if f >= 0 && node_kind(f) == NodeKind.Ident && node_name(f) == callee { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no library call of '{callee}'")
+    assert(false)
+    -1
+}
+
+test "term.is_tty calls the stdout row binding of std.term, not an intrinsic" {
     with handler Diag {} {
-        clean_mono_probe("cg_call_term_isatty", src_intrinsics())
-        let built = lower_call(rhs_of("tty"))
-        assert_kind("term.isatty kind", built, IrKind.CallRuntime)
-        assert_shape("term.isatty shape", built, "CallRuntime(VarRef)")
-        assert_eq_str("term.isatty symbol", ir_c_name(built), "blink_term_isatty")
-        assert_verifies("term.isatty", built)
+        clean_mono_probe("cg_call_term_isatty", src_module_fns())
+        let built = lower_call(library_call_of("c_isatty_stdout"))
+        assert_shape("is_tty binding shape", built, "CallDirect(Const)")
+        assert_eq_str("is_tty binding symbol", ir_c_name(built), c_fn_decl_name(imported_fn_decl("c_isatty_stdout")))
+        assert_verifies("is_tty binding", built)
     }
 }
 

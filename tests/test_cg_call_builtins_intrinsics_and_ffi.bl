@@ -15,7 +15,7 @@ import cg_expr.{lower_expr, cg_expr_pending_count, cg_expr_take_pending}
 import diagnostics.{diag_entries, Diag}
 import mono.{run_mono}
 import cg_stmt.{cg_stmt_reset, lower_fn}
-import cname.{c_str_const}
+import cname.{c_str_const, c_fn_decl_name}
 import layout.{
     tid_of_node, binder_scope_push, bind_binder, erased_pointer_spelling, current_binder_scope,
 }
@@ -1361,8 +1361,8 @@ fn call_after_node(after: Int, method: Str) -> Int ! IO.Print {
     -1
 }
 
-// The net.* and term.* intrinsics the runtime publishes a call for. lower_net_call and
-// lower_term_call (src/cg_call.bl) redirect each by method name to the runtime symbol
+// The net.* intrinsics the runtime publishes a call for. lower_net_call (src/cg_call.bl)
+// redirects each by method name to the runtime symbol
 // c_runtime_helper spells, the same table shape lower_fs_call's fs_redirect_fn_name uses.
 //
 // `net.write`, `net.close` and `net.set_timeout` answer Void, so they are written as
@@ -1494,35 +1494,127 @@ test "a statement-position net.set_timeout reaches blink_tcp_set_timeout with no
     }
 }
 
+// `term` is the module std.term, not a handle (sections/04_effects.md §4.4.11). Each of its
+// functions reaches the runtime through an @runtime binding of its own row, not through a
+// compiler-known `term.*` op.
 fn src_term() -> Str {
-    #"fn main() {
-    let w = term.width()
-    let h = term.height()
-    let t = term.isatty(1)
-    let _keep = [w, h, t]
+    #"import std.term
+fn main() ! IO.Print, IO.Log {
+    let w = term.terminal_width()
+    let h = term.terminal_height()
+    let t = term.is_tty()
+    let e = term.is_stderr_tty()
+    io.println("{w} {h} {t} {e}")
 }
 "#
 }
 
-test "term.width reaches blink_term_width" {
-    with handler Diag {} {
-        run_mono(probe("term_width", src_term()))
-        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("w"))), "blink_term_width")
-    }
+fn term_lib_calls(stem: Str, name: Str) -> Str ! Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    called(probe_fn(stem, src_term(), name)).join(", ")
 }
 
-test "term.height reaches blink_term_height" {
-    with handler Diag {} {
-        run_mono(probe("term_height", src_term()))
-        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("h"))), "blink_term_height")
-    }
+fn term_binding(binding: Str) -> Str ! IO.Print {
+    c_fn_decl_name(fn_decl_of(binding))
 }
 
-test "term.isatty still reaches blink_term_isatty" {
-    with handler Diag {} {
-        run_mono(probe("term_isatty", src_term()))
-        assert_eq_str("symbol", ir_c_name(lower_expr(rhs_of("t"))), "blink_term_isatty")
-    }
+test "terminal_width calls the IO.Print binding of blink_term_width" {
+    assert_eq_str("calls", term_lib_calls("term_width", "terminal_width"), term_binding("c_width"))
+}
+
+test "terminal_height calls the IO.Print binding of blink_term_height" {
+    assert_eq_str("calls", term_lib_calls("term_height", "terminal_height"), term_binding("c_height"))
+}
+
+test "is_tty and is_stderr_tty call the binding of blink_term_isatty for their own row" {
+    assert_eq_str("stdout", term_lib_calls("term_isatty", "is_tty"), term_binding("c_isatty_stdout"))
+    assert_eq_str("stderr", term_lib_calls("term_isatty_err", "is_stderr_tty"), term_binding("c_isatty_stderr"))
+}
+
+// A removed `term.*` name is no member (ERROR_CATALOG E0505, E0506): the row of the §4.4.11
+// table names the std.term function and its effect, and the fix takes the first candidate of
+// the helper walk whose call resolves.
+test "a term call in a file that binds no term is E0506 with the fix that adds the import" {
+    let out = compile_test_helpers.compile_and_capture(#"fn banner() -> Int ! IO.Print {
+    term.width() + 1
+}
+fn main() ! IO.Print { io.println("{banner()}") }
+"#, "cg_call_term_width_no_import")
+    compile_test_helpers.expect_error(out, "E0506", "term.width with no import")
+    compile_test_helpers.expect_contains(out, "undefined variable `term`", "E0506 head")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`terminal_width` is in `std.term` and needs `IO.Print` in the effect row; add `import std.term`\"", "help")
+    compile_test_helpers.expect_contains(out, "\"text\":\"term.terminal_width()\"", "the call")
+    compile_test_helpers.expect_contains(out, "\"text\":\"import std.term", "the import edit")
+    assert(!out.contains("E0505"), "one error, not a second for the member")
+}
+
+test "a term call under import std.term is E0505, and the fix calls through the qualifier" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.term
+fn rows() -> Int ! IO.Print {
+    term.height()
+}
+fn main() ! IO.Print { io.println("{rows()}") }
+"#, "cg_call_term_height_imported")
+    compile_test_helpers.expect_error(out, "E0505", "term.height under import")
+    compile_test_helpers.expect_contains(out, "no member `height` on module `term`", "E0505 head")
+    compile_test_helpers.expect_contains(out, "\"message\":\"`term` has no member `height`\"", "label")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`terminal_height` is in `std.term` and needs `IO.Print` in the effect row\"", "help")
+    compile_test_helpers.expect_contains(out, "\"text\":\"term.terminal_height()\"", "fix")
+    assert(!out.contains("more_edits"), "the file binds the qualifier already")
+}
+
+test "a term call under a selective import of std.term still gets a fix that resolves" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.term.{is_tty}
+fn rows() -> Int ! IO.Print {
+    term.width()
+}
+fn main() ! IO.Print { io.println("{rows()} {is_tty()}") }
+"#, "cg_call_term_width_selective")
+    compile_test_helpers.expect_error(out, "E0505", "term.width under a selective import")
+    compile_test_helpers.expect_contains(out, "\"text\":\"term.terminal_width()\"", "fix")
+}
+
+test "term.isatty(1) and term.isatty(2) give a suggestion that names the Bool function" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.term
+fn color_out() -> Bool ! IO.Print {
+    term.isatty(1) == 1
+}
+fn color_log() -> Bool ! IO.Log {
+    term.isatty(2) == 1
+}
+fn main() ! IO.Print, IO.Log { io.println("{color_out()} {color_log()}") }
+"#, "cg_call_term_isatty_rows")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`is_tty` returns `Bool` and needs `IO.Print`; remove the test `== 1`\"", "stdout help")
+    compile_test_helpers.expect_contains(out, "\"text\":\"term.is_tty()\"", "stdout suggestion")
+    compile_test_helpers.expect_contains(out, "\"help\":\"`is_stderr_tty` returns `Bool` and needs `IO.Log`; remove the test `== 1`\"", "stderr help")
+    compile_test_helpers.expect_contains(out, "\"text\":\"term.is_stderr_tty()\"", "stderr suggestion")
+}
+
+test "a term call with no row has no fix" {
+    let out = compile_test_helpers.compile_and_capture(#"import std.term
+fn a() -> Int ! IO.Print {
+    term.isatty(0) + term.width(1)
+}
+fn main() ! IO.Print { io.println("{a()}") }
+"#, "cg_call_term_no_row")
+    compile_test_helpers.expect_error(out, "E0505", "no row")
+    assert(!out.contains("\"fix"), "no row, no fix")
+}
+
+test "a file's own term binding is that value, and gets no std.term row" {
+    let ok = compile_test_helpers.compile_and_capture(#"fn main() ! IO.Print {
+    let term = [9, 8]
+    io.println("{term.len()}")
+}
+"#, "cg_call_term_own_binding")
+    compile_test_helpers.expect_compiles_clean(ok, "own term binding")
+    let out = compile_test_helpers.compile_and_capture(#"fn main() ! IO.Print {
+    let term = [9, 8]
+    io.println("{term.width()}")
+}
+"#, "cg_call_term_own_binding_width")
+    compile_test_helpers.expect_contains(out, "unresolved method `.width` on type List[Int]", "a method of the value")
+    assert(!out.contains("terminal_width"), "no std.term row for a local term")
+    assert(!out.contains("E0506"), "the local binds term")
 }
 
 // Bare calls to the unix-socket family: compiler-provided names whose runtime call already

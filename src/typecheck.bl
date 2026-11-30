@@ -11231,9 +11231,6 @@ fn register_ns_intrinsic_sigs() {
         None => {}
     }
 
-    register_intrinsic_fn_sig("term.isatty", [TYPE_INT], TYPE_INT)
-    register_intrinsic_fn_sig("term.width", [], TYPE_INT)
-    register_intrinsic_fn_sig("term.height", [], TYPE_INT)
 
     // No row: a trace line is runtime output, not an operation (§8.15.7).
     register_intrinsic_fn_sig("trace.log", [TYPE_STR, TYPE_STR], TYPE_VOID)
@@ -23730,7 +23727,18 @@ fn tc_no_import_edit() -> ImportEdit {
     ImportEdit { line: 0, col: 0, end_line: 0, end_col: 0, text: "" }
 }
 
-fn tc_helper_call_plan(node: Int, root: Str, module: Str, name: Str, arg_tids: List[Int]) -> HelperCallPlan ! Diag.Report {
+// The candidate walk of the fix (ERROR_CATALOG.md E0505) for a call of `name` of `module` at
+// `node`, before any check of the call's types. `callee` is "" when no candidate binds, and
+// `why` then says what blocks each.
+type HelperWalk {
+    callee: Str
+    action: Str
+    import_at: ImportEdit
+    qualifier: Str
+    why: Str
+}
+
+fn tc_helper_walk(node: Int, module: Str, name: Str) -> HelperWalk ! Diag.Report {
     let site = tc_site_module(node)
     let mod_key = module.replace(".", "_")
     let leaf = tc_module_leaf(module)
@@ -23779,8 +23787,16 @@ fn tc_helper_call_plan(node: Int, root: Str, module: Str, name: Str, arg_tids: L
             }
         }
     }
-    let mut help = "`{name}` is a function in module `{module}`; `{node_name(node_obj(node))}` is the handle of `{root}` and `{qualifier}` is the module"
-    if why != "" { help = help.concat(". {why}") }
+    HelperWalk { callee: callee, action: action, import_at: import_at, qualifier: qualifier, why: why }
+}
+
+fn tc_helper_call_plan(node: Int, root: Str, module: Str, name: Str, arg_tids: List[Int]) -> HelperCallPlan ! Diag.Report {
+    let mod_key = module.replace(".", "_")
+    let lines = diag_source_lines(diag_file_for_node(node))
+    let w = tc_helper_walk(node, module, name)
+    let mut callee = w.callee
+    let mut help = "`{name}` is a function in module `{module}`; `{node_name(node_obj(node))}` is the handle of `{root}` and `{w.qualifier}` is the module"
+    if w.why != "" { help = help.concat(". {w.why}") }
     let mut shown = callee
     if callee == "" {
         let alias = tc_helper_free_alias(node)
@@ -23791,7 +23807,7 @@ fn tc_helper_call_plan(node: Int, root: Str, module: Str, name: Str, arg_tids: L
     let check = if sig == -1 { HelperCallCheck { mismatch: "", proven: false } } else { tc_helper_call_check(shown, sig, node_args(node), arg_tids, tc_helper_call_want(node), tc_method_calls.dropped.contains(node)) }
     if !check.proven { callee = "" }
     if check.mismatch != "" { help = help.concat("\n{check.mismatch}") }
-    HelperCallPlan { help: help, callee: callee, action: action, import_at: import_at, sig: sig }
+    HelperCallPlan { help: help, callee: callee, action: w.action, import_at: w.import_at, sig: sig }
 }
 
 // `name` and the binding `b` of it, as the help names a binding that blocks a fix.
@@ -23824,7 +23840,14 @@ fn tc_helper_call_args_text(node: Int, lines: List[Str]) -> Str {
     "(...)"
 }
 
-// E0505 fixes in one file that import helpers of one module would add several import lines of
+// The codes whose fix the helper walk sets: E0505 for a module function called through a handle
+// or a removed `term` call under `import std.term`, and E0506 for a removed `term` call in a
+// file that binds no `term`.
+fn tc_code_has_helper_fix(code: Str) -> Bool {
+    code == "E0505" || code == "E0506"
+}
+
+// E0505 and E0506 fixes in one file that import helpers of one module would add several import lines of
 // that module at one place, and `blink fix` applies each of them (§8.6). When one of them imports
 // by name, each such fix gets the one edit that imports every name the file's fixes need, in name
 // order, so the edits are equal and `blink fix` applies one. That import binds the module's
@@ -23861,23 +23884,23 @@ fn tc_merge_helper_name_imports() {
     }
 }
 
-// The module of the whole-module import that the E0505 fix `d` adds to call a helper through its
+// The module of the whole-module import that the E0505 or E0506 fix `d` adds to call a helper through its
 // qualifier, or "" for any other diagnostic.
 fn tc_helper_module_import_of(d: DiagEntry) -> Str {
     let head = "add `import "
     let tail = "` and call"
-    if d.code != "E0505" || !d.fix_action.starts_with(head) || !d.fix_action.ends_with(tail) { return "" }
+    if !tc_code_has_helper_fix(d.code) || !d.fix_action.starts_with(head) || !d.fix_action.ends_with(tail) { return "" }
     let module = d.fix_action.byte_slice(head.byte_len(), d.fix_action.byte_len() - tail.byte_len())
     if module.contains("\{") || module.contains(" ") { return "" }
     module
 }
 
-// The module and names of the import that the E0505 fix `d` adds to call a helper by name, or
+// The module and names of the import that the E0505 or E0506 fix `d` adds to call a helper by name, or
 // ("", []) for any other diagnostic.
 fn tc_helper_name_import_of(d: DiagEntry) -> (Str, List[Str]) {
     let head = "add `import "
     let tail = "}` and call"
-    if d.code != "E0505" || !d.fix_action.starts_with(head) || !d.fix_action.ends_with(tail) { return ("", []) }
+    if !tc_code_has_helper_fix(d.code) || !d.fix_action.starts_with(head) || !d.fix_action.ends_with(tail) { return ("", []) }
     let path = d.fix_action.byte_slice(head.byte_len(), d.fix_action.byte_len() - tail.byte_len())
     match path.byte_index_of(".\{", 0) {
         Some(at) => {
@@ -25484,7 +25507,6 @@ pub fn is_builtin_namespace(name: Str) -> Int {
     if is_builtin_effect_handle(name) { return 1 }
     if name == "channel" { return 1 }
     if name == "default" { return 1 }
-    if name == "term" { return 1 }
     if name == "ffi" { return 1 }
     if name == "trace" { return 1 }
     0
@@ -34934,7 +34956,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             // A namespace receiver names no value, so the Ident walk has nothing to check on it.
             // Skipping it leaves that walk to report a namespace in a value position.
             let ue_handle_recv = node_kind(obj) == NodeKind.Ident && nr_names_ue_handle(node_name(obj))
-            if !ue_handle_recv && !nr_names_tparam_head(obj) && (node_kind(obj) != NodeKind.Ident || is_builtin_namespace(node_name(obj)) == 0 || (nr_top_index(node_name(obj)) != -1 && !nr_namespace_binding_out_of_scope(node_name(obj)))) {
+            if !ue_handle_recv && nr_report_removed_term_call(node, obj) {
+                tc_method_calls.receiver_failed.insert(node, 1)
+            } else if !ue_handle_recv &&!nr_names_tparam_head(obj) && (node_kind(obj) != NodeKind.Ident || is_builtin_namespace(node_name(obj)) == 0 || (nr_top_index(node_name(obj)) != -1 && !nr_namespace_binding_out_of_scope(node_name(obj)))) {
                 let receiver_diags = diag_entry_count()
                 nr_check_node(obj)
                 if diag_any_errors_since(receiver_diags) > 0 { tc_method_calls.receiver_failed.insert(node, 1) }
@@ -45666,26 +45690,12 @@ fn tc_handle_op_row(node: Int) -> List[Str] {
             "listen" => ["Net.Listen"]
             _ => []
         }
-        "term" => tc_term_op_row(node)
         _ => []
     }
 }
 
 fn tc_op_row(root: Str, sub: Str) -> List[Str] {
     if sub == "" { [] } else { ["{root}.{sub}"] }
-}
-
-// The removed names of §4.4: stdout answers IO.Print and stderr answers IO.Log. The spec gives
-// `term.isatty` on any other fd no row, and a fd that is not a literal could be any of them.
-fn tc_term_op_row(node: Int) -> List[Str] {
-    if node_method(node) != "isatty" { return ["IO.Print"] }
-    let args = node_args(node)
-    if args == -1 || sublist_length(args) != 1 { return [] }
-    match int_lit_node_digits(sublist_get(args, 0)) {
-        "1" => ["IO.Print"]
-        "2" => ["IO.Log"]
-        _ => []
-    }
 }
 
 // What the source spells for a node that suspends the task it runs in and needs `Async`
@@ -51847,10 +51857,104 @@ fn tc_report_no_module_member(node: Int, q: Str, member: Str) ! Diag.Report {
         diag_error_span_label_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, "no member `errno` on module `{q}`", node, node_line(node), start, start + member.byte_len(), "`{q}` has no operation `errno`", "`Err(e) => e.errno.code`", ["the error code is in the `Err` of the `fs` operation that failed"])
         return
     }
+    if nr_qualifier_module_in(q, site_module) == "std_term" {
+        match tc_removed_term_row(node) {
+            Some(row) => {
+                tc_report_removed_term_row(node, row, "UnresolvedMethod", UNRESOLVED_METHOD, "no member `{member}` on module `{q}`", start, start + member.byte_len(), "`{q}` has no member `{member}`")
+                return
+            }
+            None => {}
+        }
+    }
     // A bare effect handle has operations, not members (sections/04_effects.md §4.4).
-    let is_handle = is_builtin_effect_handle(q) && nr_qualifier_module_in(q, site_module) == ""
+    let is_handle =is_builtin_effect_handle(q) && nr_qualifier_module_in(q, site_module) == ""
     let label = if is_handle { "`{q}` has no operation `{member}`" } else { "`{q}` has no member `{member}`" }
     diag_error_span_label_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, "no member `{member}` on module `{q}`", node, node_line(node), start, start + member.byte_len(), label, help, [])
+}
+
+// E0506 for `term.width()` and the other removed `term` calls in a file that binds no `term`
+// (sections/04_effects.md *Names under `term`, `fs` and `net`*): the error carries the fix of
+// the row, as E0505 does under `import std.term`. True when it reported.
+fn nr_report_removed_term_call(call: Int, obj: Int) -> Bool ! TypeCheck.Report, Diag.Report {
+    if node_kind(obj) != NodeKind.Ident || node_name(obj) != "term" { return false }
+    if nr_top_index("term") != -1 || nr_qualifier_module_here("term") != "" { return false }
+    if is_variant_name("term") != 0 || is_known_type("term") != 0 || is_trait_name("term") != 0 || is_builtin_fn("term") != 0 { return false }
+    match tc_removed_term_row(call) {
+        Some(row) => {
+            let message = "undefined variable `term`"
+            tc_errors.push(message)
+            tc_report_removed_term_row(call, row, "UndefinedVariable", UNDEFINED_VARIABLE, message, node_col(obj), node_col(obj) + 4, "not found in this scope")
+            true
+        }
+        None => false
+    }
+}
+
+// A row of sections/04_effects.md *Removed free functions* for a call through `term`, which was
+// a handle and is now the module std.term (§4.4.11). `suggestion` is true when the result
+// changes from `Int` to `Bool`, so the fix only names the call.
+type RemovedTermRow {
+    name: Str
+    row: Str
+    suggestion: Bool
+}
+
+// The `term.isatty` rows are keyed on the literal argument, so `term.isatty(0)` or a call with
+// other arguments has no row.
+fn tc_removed_term_row(call: Int) -> Option[RemovedTermRow] {
+    let args = node_args(call)
+    let n = if args == -1 { 0 } else { sublist_length(args) }
+    let m = node_method(call)
+    if n == 0 && m == "width" { return Some(RemovedTermRow { name: "terminal_width", row: "IO.Print", suggestion: false }) }
+    if n == 0 && m == "height" { return Some(RemovedTermRow { name: "terminal_height", row: "IO.Print", suggestion: false }) }
+    if n != 1 || m != "isatty" { return None }
+    let a = sublist_get(args, 0)
+    if node_kind(a) != NodeKind.IntLit { return None }
+    match node_str_val(a) {
+        "1" => Some(RemovedTermRow { name: "is_tty", row: "IO.Print", suggestion: true })
+        "2" => Some(RemovedTermRow { name: "is_stderr_tty", row: "IO.Log", suggestion: true })
+        _ => None
+    }
+}
+
+// The error for the call `call` that has the row `row`, at the span `col`..`end_col` of its
+// line. The fix is the first candidate of the walk in ERROR_CATALOG.md E0505 that binds, the
+// same walk as a module function called through a handle. The arguments and the result of
+// `term.width()` and `term.height()` stay, so that fix is machine-applicable; an isatty fix is
+// a suggestion, because a test of the `Int` result must change.
+fn tc_report_removed_term_row(call: Int, row: RemovedTermRow, name: Str, code: Str, message: Str, col: Int, end_col: Int, label: Str) ! Diag.Report {
+    let w = tc_helper_walk(call, "std.term", row.name)
+    let mut help = if row.suggestion {
+        "`{row.name}` returns `Bool` and needs `{row.row}`; {tc_term_isatty_test_text(call)}"
+    } else {
+        "`{row.name}` is in `std.term` and needs `{row.row}` in the effect row"
+    }
+    if w.import_at.line > 0 {
+        let what = if w.callee == row.name { "import std.term.\{{row.name}}" } else { "import std.term" }
+        help = help.concat("; add `{what}`")
+    }
+    if w.callee == "" && w.why != "" { help = help.concat(". {w.why}") }
+    let before = diag_entry_count()
+    diag_error_span_label_at_notes(name, code, message, call, node_line(call), col, end_col, label, help, [])
+    if w.callee == "" || diag_entry_count() == before { return }
+    if row.suggestion {
+        diag_set_last_fix("replace with", "{w.callee}()")
+    } else {
+        tc_set_helper_call_fix(call, HelperCallPlan { help: help, callee: w.callee, action: w.action, import_at: w.import_at, sig: -1 })
+    }
+}
+
+// How the help of an isatty row names the test that must change: the `== 1` that follows the
+// call on its line, or any test of the old result.
+fn tc_term_isatty_test_text(call: Int) -> Str ! Diag.Report {
+    let src = diag_source_lines(diag_file_for_node(call)).get(node_line(call) - 1) ?? ""
+    let end_col = node_end_col(call)
+    if node_end_line(call) == node_line(call) && end_col - 1 <= src.byte_len() {
+        let rest = src.byte_slice(end_col - 1, src.byte_len()).trim()
+        let digit_after = rest.byte_len() > 4 && "0123456789".contains(rest.byte_slice(4, 5))
+        if rest.starts_with("== 1") && !digit_after { return "remove the test `== 1`" }
+    }
+    "a test of the `Int` result must change"
 }
 
 // `fs.errno()` was the raw reader of the last fs errno (section 4.4.5, *No `errno` operation*).
@@ -52319,11 +52423,6 @@ pub fn is_intrinsic_method(namespace: Str, method: Str) -> Int {
     }
     if namespace == "rand" {
         if builtin_op_exists("Rand", method) {
-            return 1
-        }
-    }
-    if namespace == "term" {
-        if method == "isatty" || method == "width" || method == "height" {
             return 1
         }
     }
