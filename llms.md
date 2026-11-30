@@ -27,6 +27,7 @@ Key facts:
 - Square bracket generics: `List[T]`, `Map[K, V]`, `Result[T, E]`
 - Error handling: `Result[T, E]` + `?` propagation, `Option[T]` + `??` default
 - Effects: `fn foo() ! IO, DB` — tracked in signatures, provided by handlers
+- A type that stores a callback with a `_` row has one row slot: `type Cleanup[! _] { action: fn() -> Void ! _ }`, used as `Cleanup[! FS.Delete]`; bare `Cleanup` is the empty row. A literal takes the slot from its closures, and a call of the stored closure (or a `with` on the value) is charged the slot. A value never changes its row: a builder such as `server_get` returns a new value. Bad slots are E0551, E0571-E0573
 - `io.println(...)` not `print(...)` — IO goes through effect handles
 - NO `+` or `+=` on strings (E0521) — use interpolation or `.concat()`
 - `mut` goes on each name in a pattern: `let (mut x, y) = pair`, `for (k, mut v) in pairs`, `Some(mut n) =>`. `let mut (x, y)` is `E0613`; `blink fix` rewrites it
