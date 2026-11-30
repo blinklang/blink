@@ -12138,6 +12138,11 @@ fn tc_fn_tid_is_concrete(fn_tid: Int) -> Int {
 // Hints are read off `exp_fn` per POSITION with no special-casing of index 0 and 1: the
 // ladder that hard-coded those two positions dropped every param from index 2 on, which
 // bound it to Void and emitted `void a` as a C parameter.
+// The fn type of closure `cls`: its written row is part of it (§4.15.1).
+fn tc_closure_fn_type(cls: Int, ret: Int, param_types: List[Int]) -> Int {
+    make_fn_type_with_row(ret, param_types, tc_fn_type_ann_row_key(cls))
+}
+
 fn check_closure_body(cls: Int, exp_fn: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     check_closure_body_held_by("", cls, exp_fn)
 }
@@ -12200,7 +12205,7 @@ fn check_closure_body_held_by(held_by: Str, cls: Int, exp_fn: Int) ! TypeCheck.R
             stamp_ret = declared_ret
         }
     }
-    tc_publish_node_tid(cls, make_fn_type(stamp_ret, param_types))
+    tc_publish_node_tid(cls, tc_closure_fn_type(cls, stamp_ret, param_types))
     let returns = tc_check_closure_body_against_own_ret(cls, obligation, held_by)
     if cls_ret_ann != -1 {
         tc_report_values_returned_as_void(cls, obligation, returns)
@@ -12215,7 +12220,7 @@ fn check_closure_body_held_by(held_by: Str, cls: Int, exp_fn: Int) ! TypeCheck.R
     }
     // The slot, not its solution, is published: a later walk reads this tid back as `exp_fn`,
     // and a return the body itself produced must not come back as one the context declared.
-    tc_publish_node_tid(cls, make_fn_type(slot, param_types))
+    tc_publish_node_tid(cls, tc_closure_fn_type(cls, slot, param_types))
     nr_pop_scope()
 }
 
@@ -19637,7 +19642,7 @@ fn check_decl_row_owner(fn_node: Int) ! Diag.Report {
     let row = if names.len() == 0 { "()" } else { names.join(", ") }
     let inner_row = if names.len() == 1 { row } else { "({row})" }
     let rowless = tc_text_without_row(type_ann_text(ret), owner)
-    let name = node_name(fn_node)
+    let who = if node_kind(fn_node) == NodeKind.Closure { "the closure" } else { "`{node_name(fn_node)}`" }
     let (line, col, row_end_line, row_end_col) = node_row_span(owner)
     let mut end_line = row_end_line
     let mut end_col = row_end_col
@@ -19647,18 +19652,28 @@ fn check_decl_row_owner(fn_node: Int) ! Diag.Report {
         end_col = node_end_col(last)
     }
     let to_fn_type = "to give `{row}` to the returned fn type, write `-> ({rowless} ! {inner_row})`"
-    let to_decl = "to give `{row}` to `{name}`, write `-> ({rowless}) ! {row}`"
+    let to_decl = "to give `{row}` to {who}, write `-> ({rowless}) ! {row}`"
     // An `@ffi` decl needs its row on the declaration (§4.15.1).
     let help = if is_ffi { to_decl } else { "{to_fn_type}\n{to_decl}" }
     let msg = "a row after a fn type result has two owners"
     tc_errors.push(msg)
     let before = diag_entry_count()
-    diag_error_span_label_at_notes("RowOwnerAmbiguous", ROW_OWNER_AMBIGUOUS, msg, fn_node, line, col, if end_line == line { end_col } else { 0 }, "`{row}` can belong to `{name}` or to the returned fn type", help, [])
+    diag_error_span_label_at_notes("RowOwnerAmbiguous", ROW_OWNER_AMBIGUOUS, msg, fn_node, line, col, if end_line == line { end_col } else { 0 }, "`{row}` can belong to {who} or to the returned fn type", help, [])
     // Only `@ffi` has one right owner, so only there is the repair machine-applicable.
     if is_ffi && diag_entry_count() > before {
         let (ret_line, ret_col, _, _) = node_written_span(ret)
-        diag_set_last_fix_at("give the row to `{name}`", "({rowless}) ! {row}", ret_line, ret_col, end_line, end_col)
+        diag_set_last_fix_at("give the row to {who}", "({rowless}) ! {row}", ret_line, ret_col, end_line, end_col)
     }
+}
+
+// The row written on closure `cls`: `! ()` is E0564 there as on any fn that is not `@ffi`, and a
+// row after a fn type result has two owners (E1135).
+fn tc_check_closure_row_spelling(cls: Int) ! Diag.Report {
+    let row_line = node_empty_row_line(cls)
+    if row_line != -1 {
+        diag_error_span_label_at_notes("EmptyRowOutsideFfi", EMPTY_ROW_OUTSIDE_FFI, "`! ()` is only for `@ffi` declarations", cls, row_line, node_empty_row_col(cls), node_empty_row_end_col(cls), "the empty row is written only on an `@ffi` decl", "remove `! ()`; a closure with no row takes the row of its body", [])
+    }
+    check_decl_row_owner(cls)
 }
 
 // A row on fn type `t` is `! ()` (E0564), or follows a result that is itself a fn type with no
@@ -35258,6 +35273,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             }
         }
         nr_check_type_ann_visibility(node_type_ann(node))
+        // A closure writes its row as a declaration does, so the same rules hold for it.
+        nr_check_effect_row(node)
+        tc_check_closure_row_spelling(node)
         // Spec §3c.2: a closure body does not inherit the surrounding
         // test-body elaboration. `?` inside the closure must be gated
         // against the closure's own (or enclosing fn's) return type.
@@ -42633,7 +42651,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 i = i + 1
             }
         }
-        let fresh = make_fn_type(ret_t, param_types)
+        let fresh = tc_closure_fn_type(node, ret_t, param_types)
         // check_closure_body may have already published a more-specific signature for this
         // closure — an unannotated param bound from the HOF element type, the return inferred
         // from the body. This arm re-mints from the declaration alone (UNKNOWN params, a VOID
