@@ -37739,6 +37739,52 @@ fn tc_derived_bound_to_json(node: Int, tv_name: Str, args_sl: Int) -> Int ! Type
     derived_to_json_tid()
 }
 
+// Whether `tr` (Serialize or Deserialize) holds at every instance of `tid` in this body. No
+// bound is implied, so a type parameter must name `tr` among its own bounds. A container and
+// a derive hold when each part does, read at the instance.
+fn tc_json_holds_by_bounds(tid0: Int, tr: Str, visiting: List[Int]) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(tid0))
+    match type_kind(t) {
+        TyKind.Typevar => tc_pipe_has(tc_tparam_bound_traits(type_to_str(t)), tr) != 0
+        TyKind.List | TyKind.Option | TyKind.Result => {
+            for part in tc_json_parts(t) {
+                if !tc_json_holds_by_bounds(part, tr, visiting) { return false }
+            }
+            true
+        }
+        TyKind.Struct | TyKind.Enum => {
+            if !tc_tid_base_derives(t, tr) { return false }
+            // The derive check at the declaration judged every field of a type with no arguments.
+            if tc_tid_struct_arg_count(t) == 0 { return true }
+            // A type that holds itself is judged by its other parts. Only an exact repeat ends
+            // the walk here: tc_need_visited also stops at a growing type, which must still be
+            // judged by its arguments.
+            for v in visiting {
+                if tc_tid_same_type(v, t) { return true }
+            }
+            // A type that grows its arguments meets no repeat, so it is judged by its arguments,
+            // as tc_tid_derive_fact judges it: the derive check at the declaration already
+            // judged each field that names no type parameter.
+            let mut parts: List[Int] = []
+            if tc_tid_decl_grows(t) || visiting.len() >= 32 {
+                let mut i = 0
+                while i < tc_tid_struct_arg_count(t) {
+                    parts.push(tc_tid_struct_arg_tid(t, i))
+                    i = i + 1
+                }
+            } else {
+                parts = tc_derived_field_tids_at(t)
+            }
+            let inner = tc_need_visiting(visiting, t)
+            for part in parts {
+                if !tc_json_holds_by_bounds(part, tr, inner) { return false }
+            }
+            true
+        }
+        _ => tc_json_fact(t, tr) == 1
+    }
+}
+
 // The type a derived to_json answers with.
 fn derived_to_json_tid() -> Int {
     TYPE_STR
@@ -41196,6 +41242,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             } else if tc_refuse_tparam_method(node, obj_t, method) {
                 return tc_error_recovery_tid()
             }
+        }
+
+        // §3.6.2: a List, Option or Result is Serialize when each part is, so one of bound type
+        // parameters has the to_json each instance writes, as a bare bound parameter has.
+        if qual_trait == "" && method == "to_json" && (obj_k == TyKind.List || obj_k == TyKind.Option || obj_k == TyKind.Result) && tc_tid_has_bare_typevar(obj_t) != 0 && tc_json_holds_by_bounds(obj_t, "Serialize", []) {
+            return tc_derived_bound_to_json(node, type_to_str(obj_t), args_sl)
         }
 
         // A user `impl Trait for Str` / `for Float` / `for Int` puts a method on a BUILTIN

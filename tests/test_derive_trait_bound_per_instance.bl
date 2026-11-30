@@ -177,6 +177,97 @@ test "to_json through a Serialize bound keeps a short-circuit receiver unrun" {
     assert_eq(r.out.trim(), "false\ng ran\ntrue\ng ran\ng ran\nn=2")
 }
 
+// §3.6.2 *Option[Option[T]]*: `Option[T]` is Serialize for every `T: Serialize`, so `x.to_json()`
+// on a `T?` compiles for every T, an Option T too. Each value line equals the same value written
+// as a derived field. A nested Option is a field `v: T?` of `Box[Int?]`, which the derive allows.
+test "to_json on a T? receiver through a Serialize bound writes an Option as a derived field writes it" {
+    let r = compile_test_helpers.compile_and_run(
+        "@derive(Serialize)\ntype P \{ a: Int }\n\n@derive(Serialize)\ntype Row \{\n    i: Option[Int]\n    s: Option[Str]\n    p: Option[P]\n    l: Option[List[Int]]\n    n: Option[Int]\n}\n\n@derive(Serialize)\ntype Box[T] \{ v: T? }\n\nfn send[T: Serialize](x: T?) -> Str \{ x.to_json() }\n\nfn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let none: Option[Int] = None\n    let inner: Int? = None\n    io.println(send(Some(4)))\n    io.println(send(Some(\"a\\\"b\")))\n    io.println(send(Some(P \{ a: 1 })))\n    io.println(send(Some([1, 2])))\n    io.println(send(none))\n    io.println(enc(Row \{ i: Some(4), s: Some(\"a\\\"b\"), p: Some(P \{ a: 1 }), l: Some([1, 2]), n: none }))\n    io.println(send(Some(inner)))\n    io.println(send(Some(Some(3))))\n    io.println(enc(Box \{ v: Some(inner) }))\n    io.println(enc(Box \{ v: Some(Some(3)) }))\n}\n",
+        "_dtbpi_ser_opt_recv")
+    assert_eq(r.exit_code, 0)
+    let want = ["4", "\"a\\\"b\"", "\{\"a\":1}", "[1,2]", "null"]
+    let names = ["i", "s", "p", "l", "n"]
+    let lines = r.out.trim().split("\n")
+    assert_eq(lines.len(), want.len() + 5)
+    let mut members: List[Str] = []
+    let mut i = 0
+    while i < want.len() {
+        assert_eq(lines.get(i).unwrap(), want.get(i).unwrap())
+        members.push("\"{names.get(i).unwrap()}\":{want.get(i).unwrap()}")
+        i = i + 1
+    }
+    let inner = members.join(",")
+    assert_eq(lines.get(5).unwrap(), "\{{inner}}")
+    // Some(None) and None of an Int?? both give null (the round-trip law states the loss).
+    assert_eq(lines.get(6).unwrap(), "null")
+    assert_eq(lines.get(7).unwrap(), "3")
+    assert_eq(lines.get(8).unwrap(), "\{\"v\":{lines.get(6).unwrap()}}")
+    assert_eq(lines.get(9).unwrap(), "\{\"v\":{lines.get(7).unwrap()}}")
+}
+
+// A List or a Result of bound type parameters is Serialize as an Option of one is, and a T?
+// built in a second generic fn reaches the same writer.
+test "to_json on a List or Result of bound type parameters writes them as derived fields write them" {
+    let r = compile_test_helpers.compile_and_run(
+        "@derive(Serialize)\ntype P \{ a: Int }\n\n@derive(Serialize)\ntype Row \{\n    l: List[Option[P]]\n    r: Result[Int, Str]\n    e: Result[Int, Str]\n    o: Option[Int]\n    b: Option[Box[Int]]\n}\n\n@derive(Serialize)\ntype Box[T] \{ v: T }\n\nfn encb[T: Serialize](x: Option[Box[T]]) -> Str \{ x.to_json() }\n\ntype Maybe[T] = T?\n\nfn enca[T: Serialize](x: Maybe[T]) -> Str \{ x.to_json() }\n\nfn encl[T: Serialize](x: List[T?]) -> Str \{ x.to_json() }\n\nfn encr[T: Serialize, E: Serialize](x: Result[T, E]) -> Str \{ x.to_json() }\n\nfn send[T: Serialize](x: T?) -> Str \{ x.to_json() }\n\nfn wrap[T: Serialize](x: T) -> Str \{ send(Some(x)) }\n\nfn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let ok: Result[Int, Str] = Ok(7)\n    let err: Result[Int, Str] = Err(\"busy\")\n    io.println(encl([Some(P \{ a: 1 }), None]))\n    io.println(encr(ok))\n    io.println(encr(err))\n    io.println(wrap(5))\n    io.println(encb(Some(Box \{ v: 2 })))\n    io.println(enca(Some(6)))\n    io.println(enc(Row \{ l: [Some(P \{ a: 1 }), None], r: ok, e: err, o: Some(5), b: Some(Box \{ v: 2 }) }))\n}\n",
+        "_dtbpi_ser_cont_recv")
+    assert_eq(r.exit_code, 0)
+    let want = ["[\{\"a\":1},null]", "\{\"Ok\":7}", "\{\"Err\":\"busy\"}", "5", "\{\"v\":2}"]
+    let names = ["l", "r", "e", "o", "b"]
+    let lines = r.out.trim().split("\n")
+    assert_eq(lines.len(), want.len() + 2)
+    let mut members: List[Str] = []
+    let mut i = 0
+    while i < want.len() {
+        assert_eq(lines.get(i).unwrap(), want.get(i).unwrap())
+        members.push("\"{names.get(i).unwrap()}\":{want.get(i).unwrap()}")
+        i = i + 1
+    }
+    assert_eq(lines.get(want.len()).unwrap(), "6")
+    let inner = members.join(",")
+    assert_eq(lines.get(want.len() + 1).unwrap(), "\{{inner}}")
+}
+
+// No bound is implied (sections/03_types.md *No implied bounds*): each type parameter in the
+// receiver must name Serialize, or the container has no to_json.
+test "to_json on a container of a type parameter with no Serialize bound is refused" {
+    let out = compile_test_helpers.compile_and_capture(
+        "fn send[T](x: T?) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(send(Some(1)))\n}\n",
+        "_dtbpi_ser_opt_nobound")
+    compile_test_helpers.expect_error(out, "UnresolvedMethod", "T? with no bound has no to_json")
+    let out2 = compile_test_helpers.compile_and_capture(
+        "fn encl[T: Debug](x: List[T]) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(encl([1]))\n}\n",
+        "_dtbpi_ser_list_debug")
+    compile_test_helpers.expect_error(out2, "UnresolvedMethod", "List[T] with T: Debug has no to_json")
+    let out3 = compile_test_helpers.compile_and_capture(
+        "fn encr[T: Serialize, E](x: Result[T, E]) -> Str \{ x.to_json() }\n\nfn main() \{\n    let ok: Result[Int, Str] = Ok(1)\n    io.println(encr(ok))\n}\n",
+        "_dtbpi_ser_res_half")
+    compile_test_helpers.expect_error(out3, "UnresolvedMethod", "Result[T, E] with no bound on E has no to_json")
+    let out4 = compile_test_helpers.compile_and_capture(
+        "@derive(Serialize)\ntype Box[T] \{ v: T }\n\nfn encb[T](x: Option[Box[T]]) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(encb(Some(Box \{ v: 1 })))\n}\n",
+        "_dtbpi_ser_opt_box_nobound")
+    compile_test_helpers.expect_error(out4, "UnresolvedMethod", "Option[Box[T]] with no bound on T has no to_json")
+    let out5 = compile_test_helpers.compile_and_capture(
+        "@derive(Serialize)\ntype G[T] \{\n    v: T\n    next: Option[G[List[T]]]\n}\n\nfn encg[T](x: Option[G[T]]) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(encg(Some(G \{ v: 1, next: None })))\n}\n",
+        "_dtbpi_ser_opt_grow_nobound")
+    compile_test_helpers.expect_error(out5, "UnresolvedMethod", "Option[G[T]] of a type that grows its argument, with no bound on T, has no to_json")
+}
+
+// A derived enum part is judged at the instance as a derived struct part is.
+test "to_json on an Option of a derived enum of a bound type parameter writes it as a derived field writes it" {
+    let r = compile_test_helpers.compile_and_run(
+        "@derive(Serialize)\ntype E[T] \{ One(v: T), Zero }\n\n@derive(Serialize)\ntype Row \{ o: Option[E[Int]] }\n\nfn ence[T: Serialize](x: Option[E[T]]) -> Str \{ x.to_json() }\n\nfn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(ence(Some(E.One(v: 3))))\n    io.println(enc(Row \{ o: Some(E.One(v: 3)) }))\n}\n",
+        "_dtbpi_ser_opt_enum")
+    assert_eq(r.exit_code, 0)
+    let lines = r.out.trim().split("\n")
+    assert_eq(lines.len(), 2)
+    assert_eq(lines.get(1).unwrap(), "\{\"o\":{lines.get(0).unwrap()}}")
+    let out = compile_test_helpers.compile_and_capture(
+        "@derive(Serialize)\ntype E[T] \{ One(v: T), Zero }\n\nfn ence[T](x: Option[E[T]]) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(ence(Some(E.One(v: 3))))\n}\n",
+        "_dtbpi_ser_opt_enum_nobound")
+    compile_test_helpers.expect_error(out, "UnresolvedMethod", "Option[E[T]] with no bound on T has no to_json")
+}
+
 test "a Map fails a Serialize bound at check" {
     let out = compile_test_helpers.compile_and_capture(
         "fn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let m: Map[Str, Int] = Map()\n    io.println(enc(m))\n}\n",
