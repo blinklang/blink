@@ -23,7 +23,7 @@ Pipeline: lexer → parser → typecheck → mono → lowering to IR → C print
 Codegen layer: src/cg.bl (driver, four emit modes) over src/cg_*.bl (stages), src/mono.bl,
 src/layout.bl (C shape of a tid), src/cname.bl (C symbol names), src/ir.bl (typed lowered IR)
 gen0 is pinned to tag gen0-33 (main at 6682f92f, VERSION 0.61.0).
-`task ci` is the gate for each change; `task ci-release` is the release gate
+Three speeds: edit loop (targeted tests, seconds), `task ci` (land gate, once per commit you land), `task ci-release` (release gate). See "Edit loop" below
 Entry points: src/compiler.bl (compiler), src/cli.bl (CLI tool), src/blinkc_main.bl (compiler binary)
 Stdlib: lib/std/. Tests: tests/. Spec: sections/. Decisions: decisions/
 decisions/ holds only the rationale for panel votes (DECISIONS.md links each). Build and codegen design notes go in docs/build/
@@ -41,7 +41,7 @@ Build CLI: `task build-cli` — produces `build/blink` (needs a seeded build/, s
 Test: `task test` — compile+run all test_*.bl in tests/
 Test formatter: `task test-fmt` — golden outputs + idempotency + semantic checks; `task ci` runs the goldens with the semantic check off
 Single test: `task compile-test -- test_name` (needs a seeded build/)
-Gate: `task ci` — gen0 compiles src (gen1) + full corpus passes + lint + fmt goldens + typecheck suite + rewrite unit suite. Run after every change. See docs/codegen-rewrite/harness.md
+Gate: `task ci` — gen0 compiles src (gen1) + full corpus passes + lint + fmt goldens + typecheck suite + rewrite unit suite. Run once before you land a commit, not after each edit. See docs/codegen-rewrite/harness.md
 Gate caps: each heavy task (ci, test, regen, gen1, corpus, ...) re-runs itself in a capped user scope in blink-gates.slice (scripts/capped.sh, MemoryMax 12G, MemorySwapMax 2G, TasksMax 1024), so a gate needs no `systemd-run` wrapper. `BLINK_GATE_CAP=0` opts out. See docs/build/gate-memory-budget.md
 Warning gate: `task warning-gate` — gen1 `blink check --strict --json` on src/cli.bl + src/blinkc_main.bl; any warning in the compiler build fails it and prints each site. `task ci` and `task ci-fast` run it
 Spec-ref gate: `task spec-refs` — every § ref and prose "section N.N" ref in sections/, ERROR_CATALOG.md, llms*.md and src/diagnostics.bl names a numbered heading, the headings nest, and the catalog tables have a valid format; prints each broken site. `task ci` and `task ci-fast` run it
@@ -50,7 +50,9 @@ Corpus: `task corpus` — every tests/test_*.bl compiled+run on its own under ge
 Quick run: `build/blink run <file.bl>` — compiles and runs in one step. Prefer this over manual blinkc+cc. Use `build/gen1/bin/blink` when build/ is not seeded
 Low-level (dev): `build/blinkc <file.bl> <output.c>` then `cc -o <binary> <output.c> -lm`
 Archive-linked (dev): `build/blinkc --link-archive build/libblink_std.h <file.bl> <out.c>` then `cc -o <bin> <out.c> -Ibuild build/libblink_std.a -lm -lgc -pthread -Wl,--gc-sections`
-After modifying compiler sources: `task ci`; `task regen` then `task ci-release` at release points
+Edit loop: while you change code, run only what the change touches. `task gen1`, then `build/gen1/bin/blink test tests/<file>.bl` for each test file near the change (the file you edit or fold a test into, and the files that cover the changed module: `rg -l '<symbol>' tests/`). Use `build/gen1/bin/blink run /tmp/<mvce>.bl` for a probe. `task ci-fast` (fixed corpus sample in place of the full corpus) is the optional middle step before a large land
+Land: `task ci` once when the change is done, before the commit lands on main. A red ci sends you back to the edit loop on the failing rows (`rg -n 'run_fail' build/logs/ci.log`), not to another full ci after each fix
+After modifying compiler sources: edit loop, then `task ci` to land; `task regen` then `task ci-release` at release points
 Quiet gates (Claude): run a gate as `scripts/quiet.sh <task> [-- args]` (for example `scripts/quiet.sh ci`). It prints one PASS line, or up to 40 error lines and one FAIL line, and keeps the exit code. Humans run `task <name>` as before
 Gate failed: read `build/logs/<task>.log` with `rg` or `offset`/`limit`, never whole. Each run overwrites its log
 
