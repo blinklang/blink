@@ -9539,21 +9539,69 @@ fn tc_args_have_label(args_sl: Int, argc: Int) -> Int {
     0
 }
 
+// Each literal's parts that wait for its caller, Raw and F32 alike, held in one value so
+// one reset per check clears them all.
+type HoleParts {
+    raw_nodes: List[Int]
+    raw_interp: List[Int]
+    raw_consumed: Map[Int, Int]
+    f32_nodes: List[Int]
+    f32_interp: List[Int]
+    f32_consumed: Map[Int, Int]
+}
+
+fn new_hole_parts() -> HoleParts {
+    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_consumed: Map() }
+}
+
+let mut tc_holes: HoleParts = new_hole_parts()
+
 // Interpolation parts whose value is a `Raw[T]`. §3b.5 gives a Raw exactly one consumer —
 // the `Template[C]` coercion at an argument position — and that coercion is decided after
 // the literal it sits in has been inferred. So a part is recorded here when it is seen and
 // judged once its caller is known: the bypass warning where a template takes it, E0530 where
 // nothing does. Keyed on the part node, so the several passes that infer one literal record
 // it once.
-let mut tc_raw_part_nodes: List[Int] = []
-let mut tc_raw_part_interp: List[Int] = []
-let mut tc_raw_part_consumed: Map[Int, Int] = Map()
 
 fn tc_raw_note_part(interp: Int, part: Int) {
-    if tc_raw_part_consumed.contains_key(part) { return }
-    tc_raw_part_consumed.insert(part, 0)
-    tc_raw_part_nodes.push(part)
-    tc_raw_part_interp.push(interp)
+    if tc_holes.raw_consumed.contains_key(part) { return }
+    tc_holes.raw_consumed.insert(part, 0)
+    tc_holes.raw_nodes.push(part)
+    tc_holes.raw_interp.push(interp)
+}
+
+// Interpolation parts whose value is an `F32`. A template hole widens one to Float (§3b.5
+// *Template Values*), but F32 has no Display, so the same part in a `Str` literal is E0523.
+// Which of the two the literal is, its caller decides, so a part waits here as a Raw does.
+
+fn tc_f32_note_part(interp: Int, part: Int) {
+    if tc_holes.f32_consumed.contains_key(part) { return }
+    tc_holes.f32_consumed.insert(part, 0)
+    tc_holes.f32_nodes.push(part)
+    tc_holes.f32_interp.push(interp)
+}
+
+fn tc_f32_consume_template(interp: Int) {
+    let mut i = 0
+    while i < tc_holes.f32_nodes.len() {
+        if tc_holes.f32_interp.get(i).unwrap() == interp {
+            tc_holes.f32_consumed.insert(tc_holes.f32_nodes.get(i).unwrap(), 1)
+        }
+        i = i + 1
+    }
+}
+
+// An F32 part that no template took is shown as text, which needs the Display it lacks.
+fn tc_f32_report_unconsumed() ! TypeCheck.Resolve, Diag.Report {
+    let mut i = 0
+    while i < tc_holes.f32_nodes.len() {
+        let part = tc_holes.f32_nodes.get(i).unwrap()
+        if (tc_holes.f32_consumed.get(part) ?? 0) == 0 {
+            tc_errors.push("type `F32` does not implement `Display`")
+            tc_report_missing_display(part, type_f32(), type_f32(), "", [])
+        }
+        i = i + 1
+    }
 }
 
 // The audit identifier recorded on the function the checker is inside, or "" when there is
@@ -9571,11 +9619,11 @@ fn tc_enclosing_audit_id() -> Str {
 // happens. `@trusted(audit: K)` is its one suppression channel (§9.1).
 fn tc_raw_consume_template(interp: Int) ! Diag.Report {
     let mut i = 0
-    while i < tc_raw_part_nodes.len() {
-        if tc_raw_part_interp.get(i).unwrap() == interp {
-            let part = tc_raw_part_nodes.get(i).unwrap()
-            if (tc_raw_part_consumed.get(part) ?? 0) == 0 {
-                tc_raw_part_consumed.insert(part, 1)
+    while i < tc_holes.raw_nodes.len() {
+        if tc_holes.raw_interp.get(i).unwrap() == interp {
+            let part = tc_holes.raw_nodes.get(i).unwrap()
+            if (tc_holes.raw_consumed.get(part) ?? 0) == 0 {
+                tc_holes.raw_consumed.insert(part, 1)
                 // -1 is a body with no enclosing user function — a test body, or the top
                 // level. No function means no audit to find, so the warning stands.
                 if tc_enclosing_audit_id() == "" {
@@ -9608,9 +9656,9 @@ fn tc_raw_call_arg_name(part: Int) -> Str {
 // literal's consumer is a caller that may be checked after the literal itself.
 fn tc_raw_report_unconsumed() ! Diag.Report {
     let mut i = 0
-    while i < tc_raw_part_nodes.len() {
-        let part = tc_raw_part_nodes.get(i).unwrap()
-        if (tc_raw_part_consumed.get(part) ?? 0) == 0 {
+    while i < tc_holes.raw_nodes.len() {
+        let part = tc_holes.raw_nodes.get(i).unwrap()
+        if (tc_holes.raw_consumed.get(part) ?? 0) == 0 {
             tc_raw_report_stranded(part, "drop the wrapper and interpolate the value itself")
         }
         i = i + 1
@@ -9636,7 +9684,7 @@ fn tc_raw_require_str(arg: Int, t: Int) ! Diag.Report {
 // True when the type at a template hole was a Raw[Str] that a template folded, so the
 // fold was seen, and audited, here. Codegen folds only these.
 pub fn tc_raw_part_folded(part: Int) -> Bool ! State {
-    (tc_raw_part_consumed.get(part) ?? 0) == 1
+    (tc_holes.raw_consumed.get(part) ?? 0) == 1
 }
 
 fn tc_raw_report_stranded(node: Int, help: Str) ! Diag.Report {
@@ -10683,6 +10731,7 @@ fn check_one_arg_shape_at(fn_name: Str, idx: Int, arg_node: Int, ptid: Int, proj
         // int-literal one above. See tc_template_arg_ok.
         if tc_template_arg_ok(ptid, arg_node) != 0 {
             tc_raw_consume_template(arg_node)
+            tc_f32_consume_template(arg_node)
             // Codegen builds a template value only where the literal's own stamp says
             // Template, so the coercion is recorded on the node, not only accepted.
             let open_ctx = tc_template_open_context(ptid)
@@ -22884,9 +22933,7 @@ fn init_types() ! TypeCheck.Register {
     fnsig_param_names.clear()
     fnsig_param_kw.clear()
     fnsig_param_default.clear()
-    tc_raw_part_nodes.clear()
-    tc_raw_part_interp.clear()
-    tc_raw_part_consumed = Map()
+    tc_holes = new_hole_parts()
     fnsig_type_param_names.clear()
     fnsig_tparam_nodes.clear()
     fnsig_tparam_ret_only.clear()
@@ -23469,6 +23516,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // A `Raw[T]` whose literal no `Template[C]` took. Last, because the coercion that
     // consumes one is a caller, and a caller may be checked after the literal it calls with.
     tc_raw_report_unconsumed()
+    tc_f32_report_unconsumed()
 
     if trace_mode != "" { phase_trace("typecheck", "done ({tc_errors.len()} errors)") }
     tc_errors.len()
@@ -40108,6 +40156,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let pk = type_kind(ptid)
                     if pk == TyKind.Raw {
                         tc_raw_note_part(node, part)
+                    } else if type_kind(resolve_alias_tid(ptid)) == TyKind.F32 {
+                        tc_f32_note_part(node, part)
                     } else {
                         tc_check_shown_value(part, ptid, "")
                     }
