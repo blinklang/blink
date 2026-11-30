@@ -62,7 +62,10 @@
 #                            columns), outside node_push, node_pop,
 #                            node_replace, parser_reset, parser_rewind (which
 #                            puts back the values node_replace and the writers
-#                            recorded, then cuts the pool to a parse's end), the
+#                            recorded, then cuts the pool to a parse's end),
+#                            parser_detach and parser_attach (a whole-pool swap:
+#                            the columns move as a unit, so no payload can
+#                            disagree with its head word), the
 #                            two plain-field writers and the store, shape, arena
 #                            and child-slot helpers they call; absolute zero gate. A
 #                            plain-field writer writes only a field the child
@@ -227,7 +230,7 @@ pool_writes() {
   p="$root/src/parser.bl"
   if [ -f "$p" ]; then
     n=$(awk '
-      /^(pub )?fn (node_push|node_pop|node_replace|parser_reset|parser_rewind|node_write_plain_int|node_write_plain_str|node_write_int|node_write_str|node_widen|node_store|node_overwrite|node_shape|node_shape_new|node_ints_drop|node_strs_drop|node_drop_child_slots_from)\(/ { inw = 1 }
+      /^(pub )?fn (node_push|node_pop|node_replace|parser_reset|parser_rewind|parser_detach|parser_attach|node_write_plain_int|node_write_plain_str|node_write_int|node_write_str|node_widen|node_store|node_overwrite|node_shape|node_shape_new|node_ints_drop|node_strs_drop|node_drop_child_slots_from)\(/ { inw = 1 }
       !inw { print }
       inw && /^}/ { inw = 0 }' "$p" | rg -o "$POOL_WRITE|$COLUMN_WRITE" | wc -l | tr -d ' ')
     total=$((total + n))
