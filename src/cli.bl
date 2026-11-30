@@ -78,7 +78,7 @@ import foreign_proto_probe.{ForeignPrototypes, foreign_prototypes_in, report_pro
 import foreign_proto_probe
 import ffi_layout_probe.{LayoutMismatch, layout_probe_of, layout_mismatches, layout_mismatch_text}
 import cc_flags.{unit_cc_flags, generated_c_flags, pin_flags, pins_last, cc_error_limit_flag}
-import foreign_const_probe.{ForeignConst, ForeignHeader, ProbeVerdict, SPELLING_PROBE_FILE, ffi_struct_mirrors_in, mirrors_named, spelling_ask, spelling_probe_of, foreign_const_header, foreign_consts_in, foreign_headers_in, own_ffi_note, report_header_not_found, report_header_did_not_compile, is_runtime_lib, report_undeclared_lib, probe_of, probe_verdicts, report_verdicts, text_verdict, triple_of_machine}
+import foreign_const_probe.{ForeignConst, ForeignHeader, ProbeVerdict, SPELLING_PROBE_FILE, ffi_struct_mirrors_in, mirrors_named, spelling_ask, spelling_probe_of, foreign_const_header, foreign_consts_in, foreign_headers_in, own_ffi_note, has_ffi_fn, feature_macro_lines, report_header_not_found, report_header_did_not_compile, is_runtime_lib, report_undeclared_lib, probe_of, probe_verdicts, report_verdicts, text_verdict, triple_of_machine}
 import symbol_index.{collect_effects}
 import query.{query_index_source, query_answer}
 import limit_values.{
@@ -774,6 +774,8 @@ type CompiledText {
     prototypes: ForeignPrototypes
     // Made while the checked program is at hand: the C compile that may need it runs later.
     ffi_note: Str
+    // Whether the build compiles any `@ffi` fn, for the canary note.
+    has_ffi_fn: Bool
     entry: EntryMain
     // The [native-dependencies] entries of the package graph the compile loaded.
     natives: List[GraphNativeDep]
@@ -979,7 +981,7 @@ fn compile_to_text(source_path: Str, debug_mode: Int, strict_mode: Int, test_bui
     }
 
     let prototypes = prototypes_of(final_program, test_build)?
-    Ok(CompiledText { c: c_output, foreign: foreign, headers: foreign_headers_in(final_program), mirrors: ffi_struct_mirrors_in(final_program), prototypes: prototypes, ffi_note: own_ffi_note(final_program), entry: entry_main_of(final_program), natives: natives })
+    Ok(CompiledText { c: c_output, foreign: foreign, headers: foreign_headers_in(final_program), mirrors: ffi_struct_mirrors_in(final_program), prototypes: prototypes, ffi_note: own_ffi_note(final_program), has_ffi_fn: has_ffi_fn(final_program), entry: entry_main_of(final_program), natives: natives })
 }
 
 // Whether the compiler archive's evidence vector has a slot for every effect `program`
@@ -1984,7 +1986,7 @@ fn compile_unit_only(snap: Str, obj: Str, snap_dir: Str, c_path: Str, includes: 
 // tells the two apart: the C did not compile (a compiler bug), or the link did not resolve.
 fn report_link_target_failure(link_output: Str, cached_o: Str, snap: Str, includes: Str, archive: Str, debug_mode: Int, release_mode: Int, target: Str, ffi_note: Str) -> Int ! IO, Process.Spawn, FS.Read, Env.Read {
     if cached_o == "" {
-        let compiled = run_cc_kept("-fsyntax-only {snap}{includes}{archive}", debug_mode, release_mode, target)
+        let compiled = run_cc_kept("-fsyntax-only {generated_c_flags().join(" ")} {snap}{includes}{archive}{pins_last()}", debug_mode, release_mode, target)
         if compiled.rc != 0 {
             return generated_c_failed("compiling the generated C", compiled.output, ffi_note)
         }
@@ -2243,6 +2245,9 @@ let HEADER_ALONE_LINES = 10
 fn headers_alone(dir: Str, todo: List[Str], inc_flags: Str, target: Str, debug_mode: Int, release_mode: Int) -> List[HeaderAlone] ! IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read {
     let mut out: List[HeaderAlone] = []
     let cc = probe_cc_command("-c {unit_cc_flags().join(" ")}", debug_mode, release_mode, target)
+    // The unit sets the feature macros of the libc before any header, so a header alone gets
+    // them too.
+    let macros = feature_macro_lines().join("\n")
     let mut start = 0
     while start < todo.len() {
         let stop = if start + HEADER_ALONE_JOBS < todo.len() { start + HEADER_ALONE_JOBS } else { todo.len() }
@@ -2252,7 +2257,7 @@ fn headers_alone(dir: Str, todo: List[Str], inc_flags: Str, target: Str, debug_m
         while i < stop {
             codes.push(-1)
             let path = "{dir}/alone{i}.c"
-            match fs.write(path, "#include <{todo.get(i).unwrap()}>\n") {
+            match fs.write(path, "{macros}\n#include <{todo.get(i).unwrap()}>\n") {
                 Ok(_) => {
                     let q = foreign_decl_probe.shell_word(path)
                     let o = foreign_decl_probe.shell_word("{path}.o")
@@ -2509,6 +2514,75 @@ fn check_foreign_prototypes(prototypes: ForeignPrototypes, target: Str, tail: St
     1
 }
 
+let POINTER_CANARY_NOTE = "this C compiler accepts a pointer type mismatch, so the prototype test cannot find a wrong pointer type in an `@ffi` declaration"
+
+// The canary (§9.1): a call that passes a pointer to one struct where the prototype takes a
+// pointer to another. A C compiler that follows the pins refuses it.
+let POINTER_CANARY_C = "struct blink_canary_a \{ int a; };\nstruct blink_canary_b \{ int b; };\nvoid blink_canary_take(struct blink_canary_a *p);\nvoid blink_canary_call(struct blink_canary_b *q) \{ blink_canary_take(q); }\n"
+
+fn triples_of(targets: List[Str]) -> List[Str] ! Process.Spawn {
+    let mut out: List[Str] = []
+    for alias in targets { out.push(resolve_target_triple(alias)) }
+    out
+}
+
+// Prints the canary note once when the C compiler of any target compiles the canary and the
+// build compiles an `@ffi` fn. The note is not a diagnostic, so --strict does not fail on it.
+// It goes out before the unit compile, so it also shows when that compile then fails.
+// A `blink test` worker passes false: the runner prints the note once for all its files.
+fn report_pointer_canary(has_ffi_fn: Bool, targets: List[Str], debug_mode: Int, release_mode: Int, output_path: Str, status_mode: Int) ! IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read {
+    if !has_ffi_fn { return }
+    let mut accepts = false
+    for target in targets {
+        if canary_accepted(target, debug_mode, release_mode, output_path) {
+            accepts = true
+            break
+        }
+    }
+    if !accepts { return }
+    io.eprintln("note: {POINTER_CANARY_NOTE}")
+    if status_mode == BUILD_STATUS_JSON {
+        io.eprintln("\{\"severity\":\"note\",\"message\":\"{json_escape(POINTER_CANARY_NOTE)}\"}")
+    }
+}
+
+// Whether the C compiler of target compiles the canary with the flags of the unit, pins last.
+// The verdict is kept by the compile line, the compiler's version text and the file the
+// compiler runs from, so a `cc` on PATH that is a different program gets its own verdict.
+fn canary_accepted(target: Str, debug_mode: Int, release_mode: Int, output_path: Str) -> Bool ! IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read {
+    let cc = probe_cc_command("-c {unit_cc_flags().join(" ")}", debug_mode, release_mode, target)
+    let program = build_fs.find_program(if target == "" { "cc" } else { "zig" })
+    let key = sha256_hex("canary=1\n{cc}{pins_last()}\n{process_cc_id(target)}\n{program} {build_fs.mtime_ms(program)} {build_fs.file_size(program)}\n").byte_slice(0, 16)
+    let use_cache = build_objcache.cache_enabled()
+    let cached = if use_cache { build_fs.read_or_empty("{build_objcache.obj_cache_dir()}/canary-{key}") } else { "" }
+    let verdict = if cached == "accepts\n" || cached == "refuses\n" { cached } else {
+        let mut out_dir = path_dirname(output_path)
+        if out_dir == "" { out_dir = "." }
+        build_fs.reap_dead(out_dir, [".canary"])
+        let dir = build_fs.private_dir(out_dir, ".canary")
+        if dir == "" { return false }
+        let probe = "{dir}/canary.c"
+        if fs.write(probe, POINTER_CANARY_C).is_err() {
+            let _ = build_fs.remove_tree(dir)
+            return false
+        }
+        let ran = foreign_decl_probe.run_probe_cc(cc, "", probe, pins_last())
+        let _ = build_fs.remove_tree(dir)
+        // No verdict when the C compiler did not run or a signal ended it: the unit compile
+        // reports why.
+        let v = match ran {
+            Ok(r) => if r.success() { "accepts\n" } else if r.end == ChildEnd.Exited(1) { "refuses\n" } else { "" }
+            Err(_) => ""
+        }
+        if v != "" && use_cache {
+            build_objcache.ensure_dir()
+            let _ = fs.write("{build_objcache.obj_cache_dir()}/canary-{key}", v)
+        }
+        v
+    }
+    verdict == "accepts\n"
+}
+
 // The one report of a mirror that does not match its C struct (§9.1.3): one diagnostic at
 // each such `@ffi.struct`, then the build stops with the code this answers.
 fn report_ffi_struct_mismatches(mismatches: List[LayoutMismatch], target: Str) -> Int ! IO, Process.Spawn, Diag.Report {
@@ -2656,6 +2730,7 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
         if prc != 0 {
             return prc
         }
+        report_pointer_canary(compiled.has_ffi_fn && !test_build, [target], debug_mode, release_mode, output_path, status_mode)
         let lrc = do_link_target(output_path, c_path, c_source, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, compiler_archive, test_build, compiled.ffi_note, link)
         if lrc != 0 {
             return lrc
@@ -2691,6 +2766,7 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
         }
         target_incs.push(target_inc_flags)
     }
+    report_pointer_canary(compiled.has_ffi_fn && !test_build, triples_of(targets), debug_mode, release_mode, output_path, status_mode)
     if link && status_mode == BUILD_STATUS_JSON {
         io.print_raw("\{\"status\":\"ok\",\"outputs\":[")
     }
@@ -2974,6 +3050,8 @@ type CompiledUnits {
     prototypes: ForeignPrototypes
     // Made while the checked program is at hand: the C compile that may need it runs later.
     ffi_note: Str
+    // Whether the build compiles any `@ffi` fn, for the canary note.
+    has_ffi_fn: Bool
     entry: EntryMain
     // The [native-dependencies] entries of the package graph the compile loaded.
     natives: List[GraphNativeDep]
@@ -3037,7 +3115,7 @@ fn do_compile_units(source_path: Str, dir: Str, last_dir: Str, debug_mode: Int, 
                 let wrc = units_flush_warnings(strict_mode)
                 if wrc != 0 { return Err(wrc) }
                 let prototypes = prototypes_of(program, test_build)?
-                return Ok(CompiledUnits { units: r.units, inputs: inputs, shas: Some(r.shas), recordable: true, order: r.order, header_keys: r.header_keys, entry_key: r.entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), entry: entry_main_of(program), natives: natives })
+                return Ok(CompiledUnits { units: r.units, inputs: inputs, shas: Some(r.shas), recordable: true, order: r.order, header_keys: r.header_keys, entry_key: r.entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
             }
             None => {}
         }
@@ -3192,7 +3270,7 @@ fn do_compile_units(source_path: Str, dir: Str, last_dir: Str, debug_mode: Int, 
     let wrc = units_flush_warnings(strict_mode)
     if wrc != 0 { return Err(wrc) }
     let prototypes = prototypes_of(program, test_build)?
-    Ok(CompiledUnits { units: out, inputs: inputs, shas: shas, recordable: recordable, order: hs.order.join(","), header_keys: hs.keys, entry_key: entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), entry: entry_main_of(program), natives: natives })
+    Ok(CompiledUnits { units: out, inputs: inputs, shas: shas, recordable: recordable, order: hs.order.join(","), header_keys: hs.keys, entry_key: entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
 }
 
 // BLINK_EMIT_REUSE_VERIFY=1 makes each per-module build emit the whole program again and fail
@@ -3532,6 +3610,7 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
         if prc != 0 {
             return prc
         }
+        report_pointer_canary(compiled.has_ffi_fn && !test_build, [target], debug_mode, release_mode, output_path, status_mode)
         let lrc = link_units(output_path, work, units_dir, compiled.units, shas, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, unit_jobs, test_build, compiled.ffi_note, link)
         if lrc != 0 {
             return lrc
@@ -3566,6 +3645,7 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
         }
         target_incs.push(target_inc_flags)
     }
+    report_pointer_canary(compiled.has_ffi_fn && !test_build, triples_of(targets), debug_mode, release_mode, output_path, status_mode)
     if link && status_mode == BUILD_STATUS_JSON {
         io.print_raw("\{\"status\":\"ok\",\"outputs\":[")
     }
@@ -6270,6 +6350,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     let diag_text_format = if json { 1 } else { 0 }
     let mut reported: List[DiagEntry] = []
     let mut prepass: List[List[Str]] = []
+    let mut any_ffi_fn = false
     for tcf in test_files {
         let prog = compile_to_program(tcf, 1)
         exit_if_input_unread()
@@ -6283,6 +6364,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
                 di = di + 1
             }
         } else {
+            if has_ffi_fn(prog) { any_ffi_fn = true }
             for d in diag_entries {
                 reported.push(d)
             }
@@ -6292,6 +6374,12 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     diag_reset()
     diag_prepend(reported)
     diag_flush()
+    // The runner keeps a build worker's stderr, so it prints the note once itself, before any
+    // report. Each worker builds with --debug, so this verdict is the one each worker reads.
+    if any_ffi_fn {
+        let _ = build_fs.mkdir_p("build")
+        report_pointer_canary(true, [""], 1, 0, "build/test", if json { BUILD_STATUS_JSON } else { BUILD_STATUS_HUMAN })
+    }
 
     let blink_bin = resolve_blink_bin()
     let tmp = env.var("TMPDIR") ?? ""

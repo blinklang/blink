@@ -726,3 +726,145 @@ test "a C compiler that cannot read the probe gives no E0861" {
     let _ = sh("rm -rf {dir}")
     assert(!r.err_out.contains("ForeignPrototypeMismatch"), diag(r))
 }
+
+// A C compiler that accepts a pointer type mismatch under the pins makes the prototype test
+// blind to a wrong pointer type, so the build runs one canary call that has one and tells the
+// user when it compiles (section 9.1). A `cc` that puts these flags after the pins accepts it.
+let POINTER_NOTE = "note: this C compiler accepts a pointer type mismatch, so the prototype test cannot find a wrong pointer type in an `@ffi` declaration"
+let LAX = "-Wno-error=incompatible-pointer-types -Wno-incompatible-pointer-types"
+let ABS = "@ffi(\"abs\", header: \"stdlib.h\")\n@trusted(audit: \"test\")\nfn c_abs(x: I32) -> I32 ! ()\n\nfn main() \{\n    io.println(\"\{c_abs(-5)\}\")\n\}\n"
+
+// Runs `$B <cmd>` in dir with a `cc` on PATH that runs the host cc with `before` ahead of its
+// arguments and `after` behind them. Each compile of the canary adds a line to canary.log. The
+// `cc` is written only when it changes: the canary verdict is kept for the file that the C
+// compiler runs from, and a new file can be a different compiler.
+fn blink_with_flags(dir: Str, before: Str, after: Str, cmd: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let real = sh("command -v cc").out.trim()
+    let _ = sh("mkdir -p {dir}/cc")
+    let script = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */.canary.*) echo x >> {dir}/canary.log; break;; esac; done\nexec {real} {before} \"$@\" {after}\n"
+    if sh("cat {dir}/cc/cc 2>/dev/null").out != script {
+        fs.write("{dir}/cc/cc", script).unwrap()
+        let _ = sh("chmod +x {dir}/cc/cc")
+    }
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE CCACHE_DISABLE=1 PATH={dir}/cc:$PATH BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B {cmd}")
+}
+
+fn count_of(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+test "a C compiler that accepts a pointer type mismatch gets one note before built: and exit 0 under --strict" {
+    let dir = project(ABS)
+    let mut fails: List[Str] = []
+    for path in ["--per-module", "--no-per-module"] {
+        let _ = sh("rm -rf {dir}/cache {dir}/build")
+        let r = blink_with_flags(dir, "", LAX, "build --strict {path} src/main.bl 2>&1")
+        if r.end != ChildEnd.Exited(0) || count_of(r.out, POINTER_NOTE) != 1 || !r.out.contains("{POINTER_NOTE}\nbuilt: build/main\n") { fails.push("{path}: {diag(r)}") }
+    }
+    let _ = sh("rm -rf {dir}")
+    assert_eq(fails.join("\n"), "")
+}
+
+// The second build compiles nothing that the first one did not, and the canary verdict is kept
+// for the C compiler and its flags, so the canary compiles once.
+test "the canary compiles once for a C compiler and its flags and each build prints the note" {
+    let dir = project(ABS)
+    let first = blink_with_flags(dir, "", LAX, "build src/main.bl")
+    let second = blink_with_flags(dir, "", LAX, "build src/main.bl")
+    let canaries = count_of(sh("cat {dir}/canary.log").out, "x")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(count_of(first.err_out, POINTER_NOTE), 1, diag(first))
+    assert_eq(count_of(second.err_out, POINTER_NOTE), 1, diag(second))
+    assert_eq(second.end, ChildEnd.Exited(0), diag(second))
+    assert_eq(canaries, 1)
+}
+
+test "blink cache clean removes the kept canary verdict" {
+    let dir = project(ABS)
+    let _ = blink_with_flags(dir, "", LAX, "build src/main.bl")
+    let kept = sh("ls {dir}/cache | grep -c '^canary-'").out.trim()
+    let cleaned = blink_with_flags(dir, "", LAX, "cache clean")
+    let left = sh("ls {dir}/cache | grep -c '^canary-'").out.trim()
+    let _ = sh("rm -rf {dir}")
+    assert_eq(kept, "1")
+    assert_eq(cleaned.end, ChildEnd.Exited(0), diag(cleaned))
+    assert_eq(left, "0")
+}
+
+test "blink run prints the note before the program runs and blink test before its report" {
+    let dir = project(ABS)
+    fs.write("{dir}/tests/abs_test.bl", "@ffi(\"abs\", header: \"stdlib.h\")\n@trusted(audit: \"test\")\nfn c_abs(x: I32) -> I32 ! ()\n\ntest \"abs\" \{\n    assert_eq(c_abs(-5), 5)\n\}\n").unwrap()
+    let run = blink_with_flags(dir, "", LAX, "run src/main.bl 2>&1")
+    let tested = blink_with_flags(dir, "", LAX, "test tests/abs_test.bl 2>&1")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(run.end, ChildEnd.Exited(0), diag(run))
+    assert(run.out.contains("{POINTER_NOTE}\n5\n") && count_of(run.out, POINTER_NOTE) == 1, diag(run))
+    assert_eq(tested.end, ChildEnd.Exited(0), diag(tested))
+    let note_at = tested.out.byte_index_of(POINTER_NOTE, 0) ?? -1
+    let report_at = tested.out.byte_index_of("1 passed", 0) ?? -1
+    assert(note_at >= 0 && note_at < report_at && count_of(tested.out, POINTER_NOTE) == 1, diag(tested))
+}
+
+// A test file whose build fails after the canary: no header declares the symbol, so the unit
+// compile fails. The runner prints the note, and no file report repeats it.
+let NO_LINK_TEST = "@ffi(\"blink_no_such_symbol\")\n@trusted(audit: \"test\")\nfn c_none(x: I32) -> I32 ! ()\n\ntest \"none\" \{\n    assert_eq(c_none(1), 1)\n\}\n"
+
+test "blink test prints the note once when the builds of its files fail" {
+    let dir = project(ABS)
+    fs.write("{dir}/tests/one_test.bl", NO_LINK_TEST).unwrap()
+    fs.write("{dir}/tests/two_test.bl", NO_LINK_TEST).unwrap()
+    let human = blink_with_flags(dir, "", LAX, "test tests/one_test.bl tests/two_test.bl 2>&1")
+    let json = blink_with_flags(dir, "", LAX, "test --json tests/one_test.bl tests/two_test.bl 2>&1")
+    let _ = sh("rm -rf {dir}")
+    assert(human.out.contains("2 files did not build"), diag(human))
+    assert_eq(count_of(human.out, POINTER_NOTE), 1, diag(human))
+    assert_eq(count_of(json.out, "\"severity\":\"note\",\"message\":\"this C compiler accepts"), 1, diag(json))
+}
+
+// Section 5 gives a note under --json as one diagnostics entry with severity "note" and no
+// code or span, and the same text on stderr.
+test "under json the note is one entry with severity note and its text" {
+    let dir = project(ABS)
+    let r = blink_with_flags(dir, "", LAX, "build --json src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    let row = "\{\"severity\":\"note\",\"message\":\"{POINTER_NOTE.byte_slice(6, POINTER_NOTE.byte_len())}\"}"
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    assert(r.err_out.split("\n").contains(row), diag(r))
+    assert_eq(count_of(r.err_out, "{POINTER_NOTE}\n"), 1, diag(r))
+    assert(r.out.contains("\"status\":\"ok\""), diag(r))
+}
+
+test "a C compiler that refuses the canary gets no note" {
+    let dir = project(ABS)
+    let mut fails: List[Str] = []
+    for c in compilers() {
+        let r = build_with(dir, c, "")
+        if r.end != ChildEnd.Exited(0) || r.err_out.contains("pointer type mismatch") { fails.push("{c}: {diag(r)}") }
+    }
+    let _ = sh("rm -rf {dir}")
+    assert_eq(fails.join("\n"), "")
+}
+
+// gcc and clang take the last of two flags that set one warning, and the pins come last.
+test "a flag ahead of the pins that turns one off gives no note and E0861 still fires" {
+    let dir = project(ABS)
+    let ok = blink_with_flags(dir, LAX, "", "build src/main.bl")
+    let _ = sh("rm -rf {dir}/cache {dir}/build")
+    fs.write("{dir}/src/main.bl", POLL).unwrap()
+    let refused = blink_with_flags(dir, LAX, "", "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(ok.end, ChildEnd.Exited(0), diag(ok))
+    assert(!ok.err_out.contains("pointer type mismatch"), diag(ok))
+    assert_eq(prototype_stop_error(refused, "build", 4), "")
+}
+
+// tcc ignores the pins, so it compiles the canary. The unit compile then stops on the runtime
+// header, which tcc cannot read, so the note shows ahead of that error.
+test "under tcc the note shows before the unit compile" {
+    let tcc = sh("command -v tcc").out.trim()
+    if tcc == "" { return }
+    let dir = project(ABS)
+    let r = blink_with_compiler(dir, tcc, "", "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(count_of(r.err_out, "{POINTER_NOTE}\n"), 1, diag(r))
+}
