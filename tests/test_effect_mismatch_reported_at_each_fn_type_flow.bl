@@ -2,7 +2,7 @@
 // `! IO.Print`, and each fn type it flows into is pure, so each flow kind gives one
 // EffectMismatchInFnType (E0574), at its own source line.
 
-import compile_test_helpers.{e0574_sites_via_cli}
+import compile_test_helpers.{e0574_sites_via_cli, expect_compile_error_xmod, expect_no_error}
 
 // The line of each E0574 that `blink check` gives for `src`.
 fn e0574_lines(src: Str, tag: Str) -> List[Int] ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
@@ -78,4 +78,172 @@ fn main() ! IO.Print {
     let at = e0574_lines(src, "fn_row_default_flow_{getpid()}")
     // param default, enum variant field, generic enum variant field, closure into a variant field
     assert_eq(at.sort().debug(), [16, 19, 20, 21].debug())
+}
+
+fn eo_src() -> Str {
+    #"fn say(n: Int) -> Int ! IO.Print {
+    io.println("{n}")
+    n
+}
+
+fn eo() -> Int ! IO.Print { say(1) }
+"#
+}
+
+test "an effect mismatch is reported in a field that holds a fn type in a type argument" {
+    let src = [eo_src(), #"
+type B {
+    o: Option[fn() -> Int]
+    fs: List[fn() -> Int]
+}
+
+fn main() ! IO.Print {
+    let b = B {
+        o: Some(eo),
+        fs: [eo],
+    }
+    io.println("{b.fs.len()}")
+}
+"#].join("")
+    let at = e0574_lines(src, "fn_row_field_parts_{getpid()}")
+    // Some(..) in an Option field, element in a List field
+    assert_eq(at.sort().debug(), [15, 16].debug())
+}
+
+test.failing(
+    "an effect mismatch is reported in a field default",
+    reason: "the fn type row check runs with the effect walk, before the field defaults are typed, so a default is not compared",
+) {
+    let src = [eo_src(), #"
+type D {
+    f: fn() -> Int = eo
+}
+
+fn main() ! IO.Print {
+    let d = D {}
+    io.println("{(d.f)()}")
+}
+"#].join("")
+    assert_eq(e0574_lines(src, "fn_row_field_default_{getpid()}").debug(), [9].debug())
+}
+
+test "an effect whose name holds `_` is compared as a name, not as the wildcard" {
+    let src = #"effect Aud_it {
+    effect Op {
+        fn put(x: Int) -> Int
+    }
+}
+
+fn run(f: fn(Int) -> Int ! Aud_it.Op) -> Int ! Aud_it.Op { f(1) }
+
+fn bad(x: Int) -> Int ! IO.Print {
+    io.println("x")
+    x
+}
+
+fn main() ! IO.Print {
+    with handler Aud_it { fn put(x: Int) -> Int { x } } {
+        let _ = run(bad)
+    }
+}
+"#
+    assert_eq(e0574_lines(src, "fn_row_underscore_name_{getpid()}").debug(), [16].debug())
+    let lib = #"pub effect Log {
+    effect Out {
+        fn put(x: Int) -> Int
+    }
+}
+"#
+    let app = #"import my_lib
+
+fn take(f: fn(Int) -> Int ! my_lib.Log) -> Int ! my_lib.Log { f(1) }
+
+fn bad(x: Int) -> Int ! IO.Print {
+    io.println("x")
+    x
+}
+
+fn main() ! IO.Print {
+    with handler my_lib.Log { fn put(x: Int) -> Int { x } } {
+        let _ = take(bad)
+    }
+}
+"#
+    expect_compile_error_xmod(app, "my_lib", lib, "fn_row_underscore_module_{getpid()}", "E0574")
+}
+
+test "a fn value whose row its fn type accepts is not reported" {
+    let src = #"fn say(n: Int) -> Int ! IO.Print {
+    io.println("{n}")
+    n
+}
+
+fn eo() -> Int ! IO.Print { say(1) }
+
+fn pure_one() -> Int { 1 }
+
+fn quiet() {}
+
+fn hold[T](_x: T, _y: T) -> Int { 0 }
+
+type Wrap[T] {
+    v: T
+}
+
+fn coalesce(maybe: Option[fn() -> () ! IO.Print]) -> (fn() -> () ! IO) {
+    let a: fn() -> () ! IO = maybe ?? quiet
+    a
+}
+
+fn use_factory(mk: fn() -> (fn() -> () ! IO.Log)) ! IO.Log {
+    let f = mk()
+    f()
+}
+
+fn apply_pure(f: fn() -> Int) -> Int { f() }
+
+fn main() ! IO {
+    let p: fn() -> Int = pure_one
+    let _ = hold(p, eo)
+    let _ = hold(eo, p)
+    let w: Wrap[fn() -> Int ! IO.Print] = Wrap { v: pure_one }
+    let m: Option[fn() -> Int ! IO.Print] = Some(pure_one)
+    coalesce(None)()
+    use_factory(fn() -> (fn() -> () ! IO.Log) {
+        fn() { io.log("made, not called by the factory") }
+    })
+    let _ = apply_pure(fn() {
+        let g = fn() { io.log("not called") }
+        let _ = g
+        1
+    })
+    io.println("{(w.v)()}{m.is_some()}")
+}
+"#
+    assert_eq(e0574_lines(src, "fn_row_fits_{getpid()}").len(), 0)
+}
+
+test.failing(
+    "a closure that a fn body only creates does not charge the fn",
+    reason: "the UndeclaredEffect walk charges a closure's body to the fn that writes it, not at its call (sections/04_effects.md 4.15.4)",
+) {
+    let src = #"fn outer() -> Int {
+    let f = fn() -> Int {
+        let g = fn() { io.log("not called") }
+        let _ = g
+        1
+    }
+    f()
+}
+
+fn make_logger(prefix: Str) -> (fn(Str) -> () ! IO.Log) {
+    fn(msg: Str) { io.log("{prefix}{msg}") }
+}
+
+fn main() ! IO.Log {
+    let _ = outer()
+    make_logger("p")("x")
+}
+"#
+    expect_no_error(src, "fn_row_created_closure_{getpid()}", "\"severity\":\"error\"")
 }

@@ -11,28 +11,30 @@ pub type RouteSegment {
     Param(name: Str)
 }
 
-pub type Route {
+pub type Route[! _] {
     method: Str
     pattern: Str
     segments: List[RouteSegment]
-    callback: fn(Request) -> Response
+    callback: fn(Request) -> Response ! _
 }
 
-pub type Hook {
+pub type Hook[! _] {
     name: Str
-    process: fn(Request) -> Request
+    process: fn(Request) -> Request ! _
 }
 
-pub type ErrorHandler {
-    on_error: fn(Request, Str) -> Response
+pub type ErrorHandler[! _] {
+    on_error: fn(Request, Str) -> Response ! _
 }
 
-pub type Server {
+// The row slot is the union of the rows of every handler the server holds, so a handler may
+// do IO and serving it charges that IO (sections/04_effects.md 4.15.5).
+pub type Server[! _] {
     host: Str
     port: Int
-    routes: List[Route]
-    before_hooks: List[Hook]
-    error_handler: ErrorHandler
+    routes: List[Route[! _]]
+    before_hooks: List[Hook[! _]]
+    error_handler: ErrorHandler[! _]
     max_connections: Int
 }
 
@@ -75,57 +77,69 @@ pub fn parse_pattern(pattern: Str) -> List[RouteSegment] {
 }
 
 /// Add a route handler for a method and path pattern
-pub fn server_route(srv: Server, method: Str, pattern: Str, cb: fn(Request) -> Response) -> Server {
+pub fn server_route(srv: Server[! _], method: Str, pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
     let segments = parse_pattern(pattern)
-    let r = Route { method: method, pattern: pattern, segments: segments, callback: cb }
-    srv.routes.push(r)
-    srv
+    // A new list, since the server's row may grow by `cb`'s row.
+    let mut routes: List[Route[! _]] = []
+    for r in srv.routes { routes.push(r) }
+    routes.push(Route { method: method, pattern: pattern, segments: segments, callback: cb })
+    let mut hooks: List[Hook[! _]] = []
+    for h in srv.before_hooks { hooks.push(h) }
+    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: srv.error_handler, max_connections: srv.max_connections }
 }
 
 /// Add a GET route
-pub fn server_get(srv: Server, pattern: Str, cb: fn(Request) -> Response) -> Server {
+pub fn server_get(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
     server_route(srv, "GET", pattern, cb)
 }
 
 /// Add a POST route
-pub fn server_post(srv: Server, pattern: Str, cb: fn(Request) -> Response) -> Server {
+pub fn server_post(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
     server_route(srv, "POST", pattern, cb)
 }
 
 /// Add a PUT route
-pub fn server_put(srv: Server, pattern: Str, cb: fn(Request) -> Response) -> Server {
+pub fn server_put(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
     server_route(srv, "PUT", pattern, cb)
 }
 
 /// Add a DELETE route
-pub fn server_delete(srv: Server, pattern: Str, cb: fn(Request) -> Response) -> Server {
+pub fn server_delete(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
     server_route(srv, "DELETE", pattern, cb)
 }
 
 // ── Middleware API ──────────────────────────────────────────────────
 
 /// Add a middleware hook that transforms requests
-pub fn server_use(srv: Server, name: Str, hook: fn(Request) -> Request) -> Server {
-    let h = Hook { name: name, process: hook }
-    srv.before_hooks.push(h)
-    srv
+pub fn server_use(srv: Server[! _], name: Str, hook: fn(Request) -> Request ! _) -> Server[! _] {
+    // New lists, since the server's row may grow by `hook`'s row.
+    let mut routes: List[Route[! _]] = []
+    for r in srv.routes { routes.push(r) }
+    let mut hooks: List[Hook[! _]] = []
+    for h in srv.before_hooks { hooks.push(h) }
+    hooks.push(Hook { name: name, process: hook })
+    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: srv.error_handler, max_connections: srv.max_connections }
 }
 
 /// Set the maximum number of concurrent connections (0 = unlimited)
-pub fn server_max_connections(srv: Server, max: Int) -> Server {
+pub fn server_max_connections(srv: Server[! _], max: Int) -> Server[! _] {
     Server { host: srv.host, port: srv.port, routes: srv.routes, before_hooks: srv.before_hooks, error_handler: srv.error_handler, max_connections: max }
 }
 
 /// Set the error handler
-pub fn server_on_error(srv: Server, err_fn: fn(Request, Str) -> Response) -> Server {
-    let eh = ErrorHandler { on_error: err_fn }
-    Server { host: srv.host, port: srv.port, routes: srv.routes, before_hooks: srv.before_hooks, error_handler: eh, max_connections: srv.max_connections }
+pub fn server_on_error(srv: Server[! _], err_fn: fn(Request, Str) -> Response ! _) -> Server[! _] {
+    // New lists, since the server's row may grow by `err_fn`'s row.
+    let mut routes: List[Route[! _]] = []
+    for r in srv.routes { routes.push(r) }
+    let mut hooks: List[Hook[! _]] = []
+    for h in srv.before_hooks { hooks.push(h) }
+    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: ErrorHandler { on_error: err_fn }, max_connections: srv.max_connections }
 }
 
 // ── Route matching ──────────────────────────────────────────────────
 
 /// Find the matching route for a method and path, returning index and extracted params
-pub fn match_route(srv: Server, method: Str, path: Str) -> MatchResult {
+pub fn match_route(srv: Server[! _], method: Str, path: Str) -> MatchResult {
     match_route_with(srv.routes, method, path)
 }
 
@@ -291,7 +305,7 @@ pub fn read_http_request(conn: TcpConn) -> Str ! Net.Listen {
     sb.to_str()
 }
 
-fn dispatch_connection(routes: List[Route], hooks: List[Hook], err_fn: fn(Request, Str) -> Response, conn: TcpConn) -> Int ! Net.Listen, IO {
+fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, Str) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
     let raw = read_http_request(conn)
     if raw.len() > 0 {
         let mut req = parse_request(raw)
@@ -322,7 +336,7 @@ fn dispatch_connection(routes: List[Route], hooks: List[Hook], err_fn: fn(Reques
     0
 }
 
-fn match_route_with(routes: List[Route], method: Str, path: Str) -> MatchResult {
+fn match_route_with(routes: List[Route[! _]], method: Str, path: Str) -> MatchResult {
     let path_parts = split_path(path)
     let mut i = 0
     while i < routes.len() {
@@ -340,7 +354,7 @@ fn match_route_with(routes: List[Route], method: Str, path: Str) -> MatchResult 
 }
 
 /// Start the server and listen for connections (single-threaded)
-pub fn server_serve(srv: Server) ! Net.Listen, IO {
+pub fn server_serve(srv: Server[! _]) ! Net.Listen, IO, _ {
     let listen_result = tcp_listen(srv.host, srv.port)
     if listen_result.is_err() {
         io.eprintln("Failed to listen on {srv.host}:{srv.port.to_string()}")
@@ -360,7 +374,7 @@ pub fn server_serve(srv: Server) ! Net.Listen, IO {
 }
 
 /// Start the server with concurrent connection handling via threadpool
-pub fn server_serve_async(srv: Server) ! Net.Listen, IO, Async {
+pub fn server_serve_async(srv: Server[! _]) ! Net.Listen, IO, Async, _ {
     let listen_result = tcp_listen(srv.host, srv.port)
     if listen_result.is_err() {
         io.eprintln("Failed to listen on {srv.host}:{srv.port.to_string()}")

@@ -2724,8 +2724,16 @@ fn tc_fn_type_ann_row_key(ann: Int) -> Str {
 // The row key of a fn type that is written. A written type with no row is pure, and gets a key
 // of its own, because "" is the row of a fn type whose row the checker does not know: a closure
 // with no `!`, or a type that inference gave. A row check reads only a known row, so an unknown
-// one never makes a false EffectMismatchInFnType.
+// one never makes a false EffectMismatchInFnType. The key is part of the intern key, so the
+// pure type and the unknown one are two tids; the C shape of a fn type has no row, so mono still
+// makes one instance for both.
 const FN_ROW_PURE = "!"
+
+// Whether row key `key` holds `_`. An effect name or a module path may hold `_` too, so each
+// name is compared whole.
+fn tc_row_key_has_wild(key: Str) -> Bool {
+    key == "_" || key.split(", ").contains("_")
+}
 
 fn tc_written_fn_row_key(ann: Int) -> Str {
     let key = tc_fn_type_ann_row_key(ann)
@@ -3812,6 +3820,8 @@ type CallFacts {
     fn_row_flows: Map[Int, Int]
     // The slot of each flow in fn_row_flows, which its report names.
     fn_row_slots: Map[Int, FnRowSlot]
+    // The left of `a ?? b`: its flow meets the payload, which is read once, so it is covariant.
+    fn_row_unwrap: Set[Int]
     // The written return type of the fn, method or closure whose body the walk is in, or -1.
     ret_ann: Int
     // Each `if` with no `else` that E0304 reported where a value is needed.
@@ -3908,7 +3918,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -10505,7 +10515,9 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
                 i = i + 1
                 continue
             } else if tc_tid_is_no_info(ptid) == 0 {
-                tc_note_fn_row_flow(arg_node, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx))
+                // A fn type that only a type parameter binds is the type of an earlier
+                // argument, not a slot the callee wrote, so it holds no row to meet.
+                if tc_fr_holds_fn(formal, 0) { tc_note_fn_row_flow(arg_node, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx)) }
                 tc_note_closure_expected_at(arg_node, tc_decl_param_type_ann(fs.decl, pidx), ptid)
                 // A type parameter that an earlier argument fixed joins the two arguments, and
                 // projection is no join; only a parameter written as a handler type projects.
@@ -12343,6 +12355,12 @@ fn tc_note_fn_row_flow(val: Int, expected: Int, slot: FnRowSlot) {
     if val == -1 || expected < 0 { return }
     let v = if node_kind(val) == NodeKind.NamedArg { node_value(val) } else { val }
     if v == -1 { return }
+    if node_kind(v) == NodeKind.BinOp && node_op(v) == "??" {
+        tc_note_fn_row_flow(node_left(v), make_option_type(resolve_alias_tid(tc_resolve(expected))), slot)
+        if tc_calls.fn_row_flows.contains_key(node_left(v)) { tc_calls.fn_row_unwrap.insert(node_left(v)) }
+        tc_note_fn_row_flow(node_right(v), expected, slot)
+        return
+    }
     let parts = tc_expected_parts(v, expected)
     if parts.len() > 0 {
         let elems = if node_kind(v) == NodeKind.ListLit { node_elements(v) } else { -1 }
@@ -16257,8 +16275,11 @@ fn tc_check_struct_lit_field_closures(stid: Int, node: Int) ! TypeCheck.Resolve,
         if v != -1 {
             let vk = node_kind(v)
             let declared = resolve_alias_tid(get_struct_field_tid(stid, node_name(f)))
-            if type_kind(declared) == TyKind.Fn {
+            // A field whose written type is the struct's own parameter holds no row of its own.
+            if tc_fr_holds_fn(get_struct_field_tid(tc_struct_base_tid(stid), node_name(f)), 0) {
                 tc_note_fn_row_flow(v, declared, tc_fr_field_slot(stid, node_name(f)))
+            }
+            if type_kind(declared) == TyKind.Fn {
                 tc_note_closure_expected_at(v, tc_struct_field_type_ann(stid, node_name(f)), declared)
                 if !tc_closure_field_waits(v, declared) { tc_check_struct_lit_fn_field(v, declared) }
             }
@@ -54273,6 +54294,9 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
     if k == NodeKind.MethodCall && !owner.collect { tc_er_check_helper_fix(program, node, held) }
     if k == NodeKind.MethodCall && !owner.collect && tc_is_async_spawn_call(node) { tc_check_spawn_state(node, owner.assigns) }
     if k == NodeKind.Closure && !owner.collect && node_effects(node) != -1 { tc_er_check_closure_row(program, node, owner, kids) }
+    // A collect walk starts at a body, so a closure here is one the body makes. Making a
+    // closure charges nothing; its row is charged where it is called (§4.15.4).
+    if k == NodeKind.Closure && owner.collect { return }
     // One child buffer serves the whole descent: each node appends its children, walks them,
     // and gives the slots back, so a body is walked without a list per node.
     let base = kids.len()
@@ -54804,16 +54828,21 @@ fn tc_fr_check_flows(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int
     let mut vals: List[Int] = []
     for (v, _) in tc_calls.fn_row_flows { vals.push(v) }
     for v in vals.sort() {
-        let want = resolve_alias_tid(tc_resolve(tc_calls.fn_row_flows.get(v) ?? -1))
-        let got = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        let mut want = resolve_alias_tid(tc_resolve(tc_calls.fn_row_flows.get(v) ?? -1))
+        let mut got = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
         if want < 0 || got < 0 || tc_tid_is_no_info(want) != 0 || tc_tid_is_no_info(got) != 0 { continue }
         if tc_tid_kind(want) != tc_tid_kind(got) { continue }
+        if tc_calls.fn_row_unwrap.contains(v) && tc_tid_kind(want) == TyKind.Option {
+            want = resolve_alias_tid(tc_resolve(tc_tid_child(want, 0)))
+            got = resolve_alias_tid(tc_resolve(tc_tid_child(got, 0)))
+            if want < 0 || got < 0 || tc_tid_kind(want) != tc_tid_kind(got) { continue }
+        }
         let slot = tc_calls.fn_row_slots.get(v) ?? tc_fr_slot(FR_SLOT_NONE, "", "", -1, 0)
         if tc_tid_kind(want) == TyKind.Fn {
             // A parameter or return type that differs too is a TypeError, which fires alone.
             if tc_fn_mismatch_detail(want, got) != "" { continue }
             let key = ty_pool.get(want).unwrap().row
-            if key != "" && !key.contains("_") {
+            if key != "" && !tc_row_key_has_wild(key) {
                 let admits = tc_row_key_effects(want)
                 let owner = tc_fr_value_row(program, v, msg_ran, assigns, hook, kids)
                 let mut missing: List[Str] = []
@@ -54856,7 +54885,7 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
     }
     let gk = ty_pool.get(g).unwrap().row
     let wk = ty_pool.get(w).unwrap().row
-    if gk != "" && wk != "" && !gk.contains("_") && !wk.contains("_") {
+    if gk != "" && wk != "" && !tc_row_key_has_wild(gk) && !tc_row_key_has_wild(wk) {
         let ge = tc_row_key_effects(g)
         let we = tc_row_key_effects(w)
         let mut missing: List[Str] = []
