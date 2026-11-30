@@ -17,6 +17,7 @@ import std.fs.{FileKind}
 import std.errno.{Errno}
 import std.process.{ChildEnd, ChildLimits, LimitKind, ProcessError, ProcessOp}
 import std.time.{Duration}
+import std.net.{UnixStream, unix_connect}
 import pkg.audit.{audit_load_baseline, audit_check, audit_report}
 import pkg.lockfile.{lockfile_load}
 import pkg.manifest.{
@@ -96,7 +97,7 @@ import diagnostics.{
     TEST_RESULT_LOST, TEST_BINARY_DID_NOT_RUN, TEST_BUILD_ENDED_WITHOUT_DIAGNOSTIC, GENERATED_C_DID_NOT_COMPILE,
     LINK_FAILED, NATIVE_DEPENDENCY_BUILD_FAILED, diag_panic_exit, diag_passed_check, PASSES_CHECK_NOTE,
 }
-import daemon.{Daemon, DaemonBuild, daemon_start, daemon_socket_path, daemon_send, daemon_proc_identity}
+import daemon.{Daemon, DaemonBuild, daemon_start, daemon_socket_path, daemon_send, daemon_line_of, daemon_proc_identity}
 import docgen.{generate_doc}
 import lsp.{lsp_start}
 import comment_attach.{attach_comments_pass}
@@ -7004,9 +7005,9 @@ fn check_through_daemon(source_path: Str, json_status: Int, diag_json: Int, stri
     if !build_fs.path_exists(sock) {
         return false
     }
-    let fd = unix_socket_connect(sock)
-    if fd < 0 {
-        return false
+    let conn = match unix_connect(sock) {
+        Ok(c) => c
+        Err(_) => return false
     }
     let req = daemon_front_request("check", front_settings(strict_struct_layout))
     json_set(req, "cwd", json_new_str(env.cwd()))
@@ -7014,7 +7015,7 @@ fn check_through_daemon(source_path: Str, json_status: Int, diag_json: Int, stri
     json_set(req, "json", json_new_int(json_status))
     json_set(req, "diag_json", json_new_int(diag_json))
     json_set(req, "strict", json_new_int(strict))
-    let reply = daemon_send(fd, json_encode(req))
+    let reply = daemon_send(conn, json_encode(req))
     json_clear()
     let root = json_parse(reply)
     if root < 0 || json_as_int(json_get(root, "served")) != 1 {
@@ -7158,9 +7159,9 @@ fn build_through_daemon(a: Args, command: Str) -> Bool ! IO, FS.Read, Env.Read, 
         cli_trace.codegen = 1
     }
     let settings = front_settings(args_has(a, "strict-struct-layout"))
-    let fd = unix_socket_connect(sock)
-    if fd < 0 {
-        return false
+    let conn = match unix_connect(sock) {
+        Ok(c) => c
+        Err(_) => return false
     }
     let req = daemon_front_request("build", settings)
     json_set(req, "cwd", json_new_str(env.cwd()))
@@ -7180,7 +7181,7 @@ fn build_through_daemon(a: Args, command: Str) -> Bool ! IO, FS.Read, Env.Read, 
         }
         None => json_set(req, "pwd_set", json_new_int(0))
     }
-    let reply = daemon_send(fd, json_encode(req))
+    let reply = daemon_send(conn, json_encode(req))
     json_clear()
     let root = json_parse(reply)
     if root < 0 || json_as_int(json_get(root, "served")) != 1 {
@@ -7929,9 +7930,9 @@ fn query_through_daemon(a: Args, source_path: Str) -> Bool ! IO, FS.Read, Env.Re
     if !build_fs.path_exists(sock) {
         return false
     }
-    let fd = unix_socket_connect(sock)
-    if fd < 0 {
-        return false
+    let conn = match unix_connect(sock) {
+        Ok(c) => c
+        Err(_) => return false
     }
     // A query reads no flag that the front end reads, so it names the settings of none.
     let req = daemon_front_request("query", front_settings(false))
@@ -7943,7 +7944,7 @@ fn query_through_daemon(a: Args, source_path: Str) -> Bool ! IO, FS.Read, Env.Re
     json_set(req, "effect", json_new_str(args_get(a, "effect")))
     json_set(req, "module", json_new_str(args_get(a, "module")))
     json_set(req, "fn", json_new_str(args_get(a, "fn")))
-    let reply = daemon_send(fd, json_encode(req))
+    let reply = daemon_send(conn, json_encode(req))
     json_clear()
     let root = json_parse(reply)
     if root < 0 || json_as_int(json_get(root, "served")) != 1 {
@@ -8235,34 +8236,35 @@ fn cmd_daemon_start(_p: ArgParser, a: Args) ! Daemon.Serve, IO, Lex.Tokenize, Pa
 }
 
 // A connection to the project's daemon; exits 1 when none answers.
-fn connect_project_daemon() -> Int ! IO, Env.Exit, FS.Read, Env.Read {
+fn connect_project_daemon() -> UnixStream ! IO, Env.Exit, FS.Read, Env.Read, Net.Connect {
     let sp = daemon_socket_path()
     if !build_fs.path_exists(sp) {
         io.println("error: daemon not running (no {sp} found)")
         env.exit(1)
     }
-    let fd = unix_socket_connect(sp)
-    if fd < 0 {
-        io.println("error: daemon not running (could not connect to {sp})")
-        env.exit(1)
+    match unix_connect(sp) {
+        Ok(conn) => conn
+        Err(_) => {
+            io.println("error: daemon not running (could not connect to {sp})")
+            env.exit(1)
+        }
     }
-    fd
 }
 
 // Sends `request` to the project's daemon; exits 1 when the daemon is gone before it is sent.
-fn send_to_project_daemon(fd: Int, request: Str) ! IO, Env.Exit, Env.Read, FS.Read {
-    if socket_write(fd, request) < 0 {
-        unix_socket_close(fd)
+fn send_to_project_daemon(conn: UnixStream, request: Str) ! IO, Env.Exit, Env.Read, FS.Read, Net.Connect {
+    if conn.write(request).is_err() {
+        conn.close()
         io.println("error: daemon not running (could not send to {daemon_socket_path()})")
         env.exit(1)
     }
 }
 
-fn cmd_daemon_status(_p: ArgParser, _a: Args) ! IO, Env.Exit, FS.Read, Env.Read {
-    let fd = connect_project_daemon()
-    send_to_project_daemon(fd, "\{\"type\":\"status\"}\n")
-    let response = socket_read_line(fd)
-    unix_socket_close(fd)
+fn cmd_daemon_status(_p: ArgParser, _a: Args) ! IO, Env.Exit, FS.Read, Env.Read, Net.Connect {
+    let conn = connect_project_daemon()
+    send_to_project_daemon(conn, "\{\"type\":\"status\"}\n")
+    let response = daemon_line_of(conn)
+    conn.close()
     if response == "" {
         io.println("error: daemon closed the connection without a status")
         env.exit(1)
@@ -8270,11 +8272,11 @@ fn cmd_daemon_status(_p: ArgParser, _a: Args) ! IO, Env.Exit, FS.Read, Env.Read 
     io.println(response)
 }
 
-fn cmd_daemon_stop(_p: ArgParser, _a: Args) ! IO, Env.Exit, FS.Read, Env.Read {
-    let fd = connect_project_daemon()
-    send_to_project_daemon(fd, "\{\"type\":\"stop\"}\n")
-    let _response = socket_read_line(fd)
-    unix_socket_close(fd)
+fn cmd_daemon_stop(_p: ArgParser, _a: Args) ! IO, Env.Exit, FS.Read, Env.Read, Net.Connect {
+    let conn = connect_project_daemon()
+    send_to_project_daemon(conn, "\{\"type\":\"stop\"}\n")
+    let _ = conn.read_line()
+    conn.close()
     io.println("Daemon stopped")
 }
 

@@ -5,6 +5,8 @@
 // through a cold check.
 
 import std.process.{ProcessResult}
+import std.net.{UnixConn, unix_listen}
+import std.time.{Duration}
 import compile_test_helpers
 
 let DIR = "{compile_test_helpers.scratch_root()}/check_prints_daemon_reply"
@@ -18,6 +20,14 @@ fn start_client() ! Process.Spawn {
     let _ = sh("B=$(pwd)/build/blink; cd {DIR} && ((timeout 60 $B check main.bl > out.txt 2> err.txt; echo $? > rc.txt) > /dev/null 2>&1 &)")
 }
 
+// The next line on conn, or "" when none came.
+fn line_of(conn: UnixConn) -> Str ! Net.Listen {
+    match conn.read_line() {
+        Ok(Some(line)) => line
+        _ => ""
+    }
+}
+
 fn wait_client() -> Str ! Process.Spawn {
     let r = sh("cd {DIR} && for i in $(seq 1 600); do [ -s rc.txt ] && cat rc.txt && exit 0; sleep 0.05; done; exit 1")
     r.out.trim()
@@ -29,20 +39,23 @@ test "check prints the stdout and stderr of a daemon reply and exits with its co
     // A lock no older than blink.toml keeps "resolving dependencies..." out of every check here.
     fs.write("{DIR}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
     fs.write("{DIR}/main.bl", "fn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
-    let listener = unix_socket_listen("{DIR}/.blink/daemon.sock")
-    assert(listener >= 0)
+    let listener = unix_listen("{DIR}/.blink/daemon.sock").unwrap()
     start_client()
-    let conn = unix_socket_accept_timeout(listener, 20000)
+    let mut came = false
     let mut request = ""
-    if conn >= 0 {
-        request = socket_read_line(conn)
-        socket_write(conn, "\{\"ok\":true,\"served\":1,\"changed\":0,\"exit\":3,\"stdout\":\"from the daemon\\n\",\"stderr\":\"warning: only the daemon says this\\n\"}\n")
-        unix_socket_close(conn)
+    match listener.accept_timeout(Duration.ms(20000)) {
+        Ok(Some(conn)) => {
+            came = true
+            request = line_of(conn)
+            let _ = conn.write("\{\"ok\":true,\"served\":1,\"changed\":0,\"exit\":3,\"stdout\":\"from the daemon\\n\",\"stderr\":\"warning: only the daemon says this\\n\"}\n")
+            conn.close()
+        }
+        _ => {}
     }
-    unix_socket_close(listener)
+    listener.close()
     let rc = wait_client()
 
-    assert(conn >= 0)
+    assert(came)
     assert(request.contains("\"type\":\"check\""))
     assert(request.contains("\"path\":\"main.bl\""))
     assert_eq(rc, "3")
@@ -55,19 +68,22 @@ test "check runs cold when the daemon's reply is cut short" {
     fs.write("{DIR}/blink.toml", "[package]\nname = \"prints_reply\"\nversion = \"0.1.0\"\n").unwrap()
     fs.write("{DIR}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
     fs.write("{DIR}/main.bl", "fn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
-    let listener = unix_socket_listen("{DIR}/.blink/daemon.sock")
-    assert(listener >= 0)
+    let listener = unix_listen("{DIR}/.blink/daemon.sock").unwrap()
     start_client()
-    let conn = unix_socket_accept_timeout(listener, 20000)
-    if conn >= 0 {
-        let _ = socket_read_line(conn)
-        socket_write(conn, "\{\"ok\":true,\"served\":1,\"exit\":3,\"stdo")
-        unix_socket_close(conn)
+    let mut came = false
+    match listener.accept_timeout(Duration.ms(20000)) {
+        Ok(Some(conn)) => {
+            came = true
+            let _ = line_of(conn)
+            let _ = conn.write("\{\"ok\":true,\"served\":1,\"exit\":3,\"stdo")
+            conn.close()
+        }
+        _ => {}
     }
-    unix_socket_close(listener)
+    listener.close()
     let rc = wait_client()
 
-    assert(conn >= 0)
+    assert(came)
     assert_eq(rc, "0")
     assert_eq(fs.read("{DIR}/out.txt").unwrap(), "ok: main.bl\n")
     assert_eq(fs.read("{DIR}/err.txt").unwrap(), "")
