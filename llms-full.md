@@ -609,6 +609,7 @@ fs.stat(path)                   // -> Result[FileInfo, FsError] (follows symlink
 // FsError { op: FsOp, path: Str, errno: Errno } — the error the fs.* surface returns.
 "{err}"                         // Display renders `op path: message`, e.g. `read /etc/app.toml: No such file or directory`
 err.not_found()                 // -> Bool: true only when the failure was ENOENT (file not there)
+// `fs.errno()` does not exist: read the code from the Err, as `e.errno.code`. `io.debug` does not exist either. Both are E0505.
 
 // Environment (effect: Env)
 env.args()                      // -> List[Str] (all CLI args)
@@ -1693,7 +1694,7 @@ show(42)          // "42"
 | `std.random` | Random helpers over the `Rand` effect: `shuffle[T](xs) -> List[T]` (Fisher-Yates, a new list) and `choice[T](xs) -> Option[T]` (`None` for an empty list). Call them by their bare names; `rand.shuffle(xs)` is E0505, and its fix calls the helper through `std.random` and adds the import it needs | `import std.random.{shuffle, choice}` |
 | `std.semver` | Semantic version parsing and constraints | `import std.semver` |
 | `std.testing` | Test helpers: `capture_log`, `capture_print`, `capture_eprint` (handler factories that intercept IO for assertions; `capture_eprint` has type `Handler[IO.Eprint]`, and a panic message does not land in its list); `assert_close(a, b, tol)`, `assert_close_rel(a, b, rel)` (float assertions, panic on NaN / negative tol); `for_each[T](cases: List[(Str, T)], body: fn(T))` (table-driven test helper); `skip(reason: Str)` (skip a test from its body; rejected outside tests as `E0827`); `cleanup(fn: fn())` (register a teardown to run at end of test) | `import std.testing` |
-| `std.term` | Terminal styling and control: ANSI colors (`red`, `green`, `blue`, etc.), text styles (`bold`, `dim`, `italic`, `underline`, `strikethrough`), background colors, TTY detection (`is_tty`, `terminal_width`, `terminal_height`), cursor control (`move_up`, `clear_screen`, `hide_cursor`, etc.) | `import std.term` |
+| `std.term` | Terminal styling and control: ANSI colors (`red`, `green`, `blue`, etc.), text styles (`bold`, `dim`, `italic`, `underline`, `strikethrough`), background colors, TTY detection and size (`is_tty() -> Bool` and `terminal_width() -> Int` and `terminal_height() -> Int` need `IO.Print`; `is_stderr_tty() -> Bool` needs `IO.Log`; `terminal_width()` and `terminal_height()` give 80 and 24 with no terminal; no handler intercepts them; there is no `term` handle, so `term.width()` is E0505, and E0506 without the import), cursor control (`move_up`, `clear_screen`, `hide_cursor`, etc.) | `import std.term` |
 | `std.toml` | TOML parser. `toml_parse_doc(s)` returns a `TomlDoc`: each entry's path segments (`TomlSeg`), value and spans (`TomlEntry`), and each header (`TomlHeader`) | `import std.toml` |
 
 ### Prelude Modules (auto-imported, no `import` needed)
