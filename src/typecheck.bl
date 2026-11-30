@@ -52991,6 +52991,16 @@ type ErOwner {
     // needs that `held` lacks goes to `missed` (tc_fr_value_row).
     collect: Bool
     missed: List[Str]
+    // Each site that misses an effect, so a report can point at the op.
+    misses: List[ErMiss]
+}
+
+// An effect a collect walk found missing, the node that needs it, and the op or callee as
+// the source names it ("" when the walk has no name for it).
+type ErMiss {
+    eff: Str
+    site: Int
+    what: Str
 }
 
 // A root has no row to add an effect to, so the report asks for a handler (§4.6).
@@ -53020,7 +53030,7 @@ fn tc_er_pure_state(owner: ErOwner, site: Int) ! Diag.Report {
 fn tc_er_require(program: Int, site: Int, held: List[Str], owner: ErOwner, callee: Str, req: Str) ! Diag.Report {
     if tc_er_satisfied(program, held, req) { return }
     if owner.collect {
-        tc_fr_note_missed(owner, req)
+        tc_fr_note_missed(owner, req, site, if callee == "" { "" } else { "`{callee}`" })
         return
     }
     // The @pure body check (pp_walk) reports each plain call of a known fn in the body
@@ -53169,7 +53179,7 @@ fn tc_er_require_op(program: Int, site: Int, held: List[Str], owner: ErOwner, op
     }
     if unmet.is_empty() { return }
     if owner.collect {
-        for req in unmet { tc_fr_note_missed(owner, req) }
+        for req in unmet { tc_fr_note_missed(owner, req, site, "`{op}`") }
         return
     }
     let line = node_line(site)
@@ -53910,7 +53920,7 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         let mn = if tc_pipe_has(traits, "Closeable") != 0 { "close" } else if tc_pipe_has(traits, "BlockHandler") != 0 { "enter` and `{tname}.exit" } else { "" }
         if mn == "" { return }
         if owner.collect {
-            tc_fr_note_missed(owner, "_")
+            tc_fr_note_missed(owner, "_", item, "`{tname}.{mn}`")
             return
         }
         if owner.default_body {
@@ -53979,7 +53989,11 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         i = i + 1
     }
     if owner.collect {
-        for req in missing { tc_fr_note_missed(owner, req) }
+        let mut n = 0
+        while n < missing.len() {
+            tc_fr_note_missed(owner, missing.get(n).unwrap(), item, methods.get(n).unwrap())
+            n = n + 1
+        }
         return
     }
     let mut k = 0
@@ -54149,6 +54163,7 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
     }
     if k == NodeKind.MethodCall && !owner.collect { tc_er_check_helper_fix(program, node, held) }
     if k == NodeKind.MethodCall && !owner.collect && tc_is_async_spawn_call(node) { tc_check_spawn_state(node, owner.assigns) }
+    if k == NodeKind.Closure && !owner.collect && node_effects(node) != -1 { tc_er_check_closure_row(program, node, owner, kids) }
     // One child buffer serves the whole descent: each node appends its children, walks them,
     // and gives the slots back, so a body is walked without a list per node.
     let base = kids.len()
@@ -54170,7 +54185,7 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
 fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
     tc_er_check_wild_source(fn_node)
     if tc_is_entry_main(fn_node) {
-        tc_er_walk(program, node_body(fn_node), builtin_effect_tree_roots(), ErOwner { name: node_name(fn_node), decl: fn_node, default_body: false, msg_ran: msg_ran, assigns: assigns, root: true, hook: hook, collect: false, missed: [] }, kids)
+        tc_er_walk(program, node_body(fn_node), builtin_effect_tree_roots(), ErOwner { name: node_name(fn_node), decl: fn_node, default_body: false, msg_ran: msg_ran, assigns: assigns, root: true, hook: hook, collect: false, missed: [], misses: [] }, kids)
         return
     }
     if has_annotation(fn_node, "pure") != 0 { tc_pure_check_state_read(fn_node, node_body(fn_node), kids) }
@@ -54183,7 +54198,7 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
     for e in tc_er_fn_row(fn_node) {
         if !(default_body && e == "_") { held.push(e) }
     }
-    tc_er_walk(program, node_body(fn_node), held, ErOwner { name: node_name(fn_node), decl: fn_node, default_body: default_body, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [] }, kids)
+    tc_er_walk(program, node_body(fn_node), held, ErOwner { name: node_name(fn_node), decl: fn_node, default_body: default_body, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
 }
 
 // Two tasks that touch one module `let mut` race, so a spawned fn value may not have State in
@@ -54643,7 +54658,7 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
     // the operation, so the body holds that effect and nothing more.
     for op in effect_derived_ops(program) {
         match tc_ue.op_root.get(op) {
-            Some(ed) => tc_er_walk(program, node_body(op), [tc_er_op_effect(ed, op)], ErOwner { name: "{tc_er_op_effect(ed, op)}.{node_name(op)}", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [] }, kids)
+            Some(ed) => tc_er_walk(program, node_body(op), [tc_er_op_effect(ed, op)], ErOwner { name: "{tc_er_op_effect(ed, op)}.{node_name(op)}", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
             None => {}
         }
     }
@@ -54682,10 +54697,10 @@ fn tc_fr_check_flows(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int
 // it; a closure's body, which a `with` around the literal does not reach, since the body runs
 // where the closure is called; and for any other value, a parameter or a field, its fn type's.
 fn tc_fr_value_row(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: true, missed: [] }
+    let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: true, missed: [], misses: [] }
     let cs = tc_tm_closures_of([v], assigns)
     if cs.len() == 0 {
-        for e in tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))) { tc_fr_note_missed(owner, e) }
+        for e in tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))) { tc_fr_note_missed(owner, e, v, "") }
         return owner.missed
     }
     for c in cs {
@@ -54698,8 +54713,51 @@ fn tc_fr_value_row(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, Li
     owner.missed
 }
 
-fn tc_fr_note_missed(owner: ErOwner, req: Str) {
+fn tc_fr_note_missed(owner: ErOwner, req: Str, site: Int, what: Str) {
     if !owner.missed.contains(req) { owner.missed.push(req) }
+    for m in owner.misses {
+        if m.site == site && m.eff == req { return }
+    }
+    owner.misses.push(ErMiss { eff: req, site: site, what: what })
+}
+
+// A written row is the closure's signature, so its body may do no more than the row (§4).
+// The body runs where the closure is called, so a `with` around the literal does not reach
+// it: only the row holds. The enclosing fn is still charged where the closure is written.
+fn tc_er_check_closure_row(program: Int, cls: Int, owner: ErOwner, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    let row = tc_er_fn_row(cls)
+    if row.contains("_") { return }
+    let inner = ErOwner { name: "", decl: owner.decl, default_body: false, msg_ran: owner.msg_ran, assigns: owner.assigns, root: false, hook: owner.hook, collect: true, missed: [], misses: [] }
+    tc_er_walk(program, node_body(cls), row, inner, kids)
+    let mut shown_row: List[Str] = []
+    for e in row { shown_row.push(tc_effect_spelling_at(e, owner.decl)) }
+    let note = if shown_row.len() > 0 { "the closure declares `{shown_row.join("`, `")}`" } else { "the closure declares no effects" }
+    // One report per site, as a fn body gets, naming every effect the site misses.
+    let mut sites: List[Int] = []
+    for m in inner.misses {
+        if !sites.contains(m.site) { sites.push(m.site) }
+    }
+    for site in sites {
+        let mut missing: List[Str] = []
+        let mut what = ""
+        for m in inner.misses {
+            // State is never declared below the roots (§4.16.1).
+            if m.site == site && m.eff != "State" {
+                missing.push(tc_effect_spelling_at(m.eff, owner.decl))
+                what = m.what
+            }
+        }
+        if missing.is_empty() { continue }
+        let line = node_line(site)
+        let col = node_col(site)
+        let bare = what.replace("`", "")
+        let end_col = if what != "" && !bare.contains(" ") && tc_source_spells_at(site, bare) { col + bare.byte_len() } else { 0 }
+        let subject = if what == "" { "this call" } else { what }
+        let verb = if what.contains(" and ") { "require" } else { "requires" }
+        let label = if missing.len() == 1 { "{subject} {verb} effect `{missing.get(0) ?? ""}`" } else { "{subject} {verb} effects `{missing.join("`, `")}`" }
+        diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, "insufficient effect capability in the closure", site, line, col, end_col, label,
+            "add `{missing.join(", ")}` to the closure's `!` list", [note])
+    }
 }
 
 // The effects in the row of fn type `t`; none for a type that is no fn type.
