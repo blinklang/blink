@@ -1,0 +1,428 @@
+// Making a closure charges nothing. Its row stays on its type, and a call of the closure
+// charges the row at that call, under the handlers in force there. A pass to a `! _` param
+// charges it at that call too (sections/04_effects.md §4.15.4).
+
+import compile_test_helpers
+
+fn has(out: Str, needle: Str, label: Str) {
+    assert(out.contains(needle), "{label}: want `{needle}` in:\n{out}")
+}
+
+fn lacks(out: Str, needle: Str, label: Str) {
+    assert(!out.contains(needle), "{label}: do not want `{needle}` in:\n{out}")
+}
+
+fn clean(out: Str, label: Str) {
+    assert(!out.contains("\"severity\":\"error\""), "{label}: want a clean compile, got:\n{out}")
+}
+
+// A row that passes on a parse error proves nothing about the charge.
+fn capture(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    assert(!out.contains("UnexpectedToken"), "{tag} does not parse:\n{out}")
+    out
+}
+
+fn count(out: Str, code: Str) -> Int {
+    compile_test_helpers.count_of(out, "\"code\":\"{code}\"")
+}
+
+fn counter_head() -> Str {
+    #"effect Counter {
+    effect Inc { fn inc(n: Int) -> Int }
+}
+"#
+}
+
+test "a closure written outside a with and called inside it runs under that with" {
+    let src = counter_head().concat(#"fn main() {
+    let f = fn(x: Int) -> Int { counter.inc(x) }
+    with handler Counter {
+        fn inc(n: Int) -> Int { n + 10 }
+    } {
+        io.println("{f(5)}")
+    }
+}
+"#)
+    clean(capture(src, "cc_spec_handled"), "the with is in force at the call")
+    let r = compile_test_helpers.compile_and_run(src, "cc_spec_handled_run")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "15\n")
+}
+
+test "a call of a closure a fn returns, at a root with no handler, is E0539 at the call" {
+    let src = counter_head().concat(#"fn unused() {
+    let _f = fn(x: Int) -> Int { counter.inc(x) }
+}
+fn make() -> (fn(Int) -> Int ! Counter.Inc) {
+    fn(x: Int) -> Int { counter.inc(x) }
+}
+fn main() {
+    unused()
+    let g = make()
+    io.println("{g(1)}")
+}
+"#)
+    let out = capture(src, "cc_spec_unhandled")
+    assert_eq(count(out, "E0539"), 1)
+    assert_eq(count(out, "E0500"), 0)
+    has(out, "unhandled effect `Counter.Inc` in `main`", "the header names the effect and the root")
+    has(out, "\"line\":13,\"col\":18", "the error is at the call `g(1)`")
+    has(out, "`g` has the row `! Counter.Inc`", "the label names the closure binding and its row")
+    has(out, "`Counter.Inc` comes from `counter.inc` at", "the note names the op")
+    has(out, ":8:25, in the closure `make` returns", "the note names the op line and the closure")
+}
+
+test "a closure a plain fn returns does not charge that fn" {
+    let out = capture(#"fn mk() -> (fn() -> Void ! IO.Print) {
+    fn() { io.println("hi") }
+}
+fn main() ! IO {
+    let f = mk()
+    f()
+}
+"#, "cc_returned_clean")
+    clean(out, "mk makes the closure and does not call it")
+}
+
+test "a closure made in a handler clause does not charge the clause" {
+    let out = capture(#"effect Mk {
+    effect Op { fn make() -> (fn() -> Void ! IO.Print) }
+}
+fn h() -> Handler[Mk.Op] {
+    handler Mk.Op {
+        fn make() -> (fn() -> Void ! IO.Print) { fn() { io.println("hi") } }
+    }
+}
+fn main() ! IO {
+    with h() {
+        let f = mk.make()
+        f()
+    }
+}
+"#, "cc_handler_clause_clean")
+    clean(out, "the clause makes the closure and does not call it")
+}
+
+test "a call of a fn value param in a fn that lacks its row is E0500 at the call" {
+    let out = capture(#"fn pure_user(g: fn() -> Int ! IO.Print) -> Int {
+    g()
+}
+fn main() ! IO {
+    let _ = pure_user(fn() -> Int ! IO.Print {
+        io.println("x")
+        1
+    })
+}
+"#, "cc_param_call")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "`pure_user` may not perform `IO.Print`", "the header names the fn and the effect")
+    has(out, "\"line\":2,\"col\":5", "the error is at the call `g()`")
+    has(out, "`g` has the row `! IO.Print`", "the label names the param and its row")
+}
+
+test "a call of a module-level fn literal is charged its row" {
+    let with_row = capture(#"let f = fn() -> Int ! IO.Print {
+    io.println("x")
+    1
+}
+fn pure_user() -> Int {
+    f()
+}
+fn main() ! IO {
+    let _ = pure_user()
+}
+"#, "cc_module_lit_row")
+    assert_eq(count(with_row, "E0500"), 1)
+    has(with_row, "\"line\":6,\"col\":5", "the written row is charged at the call")
+    let no_row = capture(#"let f = fn() -> Int {
+    io.println("x")
+    1
+}
+fn pure_user() -> Int {
+    f()
+}
+fn main() ! IO {
+    let _ = pure_user()
+}
+"#, "cc_module_lit_norow")
+    assert_eq(count(no_row, "E0500"), 1)
+    has(no_row, "\"line\":6,\"col\":5", "the body row is charged at the call")
+    has(no_row, "`IO.Print` comes from `io.println` at", "the note names the op in the literal")
+    let alias = capture(#"let f = fn() -> Int ! IO.Print {
+    io.println("x")
+    1
+}
+fn pure_user() -> Int {
+    let g = f
+    g()
+}
+fn main() ! IO {
+    let _ = pure_user()
+}
+"#, "cc_module_lit_alias")
+    assert_eq(count(alias, "E0500"), 1)
+    has(alias, "\"line\":7,\"col\":5", "a call through an alias is charged the row")
+}
+
+test "a call in main of a module-level literal that performs a user effect is E0539" {
+    let out = capture(#"effect Ee {
+    effect Op { fn op(x: Int) -> Int }
+}
+let f = fn() -> Int { ee.op(1) }
+fn main() {
+    io.println("{f()}")
+}
+"#, "cc_module_lit_user_main")
+    assert_eq(count(out, "E0539"), 1)
+    has(out, "unhandled effect `Ee.Op` in `main`", "nothing discharges Ee.Op at the call")
+    has(out, "\"line\":6,\"col\":18", "the error is at the call `f()`")
+}
+
+test "an immediately called literal in a fn that lacks its row is E0500 at the call" {
+    let out = capture(#"fn pure_iife() {
+    (fn() { io.println("x") })()
+}
+fn main() ! IO {
+    pure_iife()
+}
+"#, "cc_iife")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "\"line\":2,\"col\":6", "the error is at the call, not at the op in the literal")
+    lacks(out, "\"line\":2,\"col\":13", "the op inside the literal is not charged where it is written")
+}
+
+test "a closure handed to async.spawn is charged where it is handed over" {
+    let out = capture(#"fn spawner() ! Async {
+    let t = async.spawn(fn() -> Int {
+        io.println("x")
+        1
+    })
+    let _ = t
+}
+fn main() ! IO, Async {
+    spawner()
+}
+"#, "cc_spawn")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "`spawner` may not perform `IO.Print`", "the spawn runs the closure row")
+    has(out, "\"line\":2,\"col\":13", "the error is at the spawn")
+}
+
+test "a fn value got out of a container and then called is charged the element row" {
+    let list = capture(#"fn pure_list(f: fn() -> Int ! IO.Print) -> Int {
+    let fs = [f]
+    fs.get(0).unwrap()()
+}
+fn main() ! IO {
+    let _ = pure_list(fn() -> Int ! IO.Print { 1 })
+}
+"#, "cc_container_list")
+    assert_eq(count(list, "E0500"), 1)
+    has(list, "\"line\":3,\"col\":5", "the call of the list element is charged")
+    let map = capture(#"fn pure_map(m: Map[Str, fn() -> Int ! IO.Print]) -> Int {
+    m.get("a").unwrap()()
+}
+fn main() ! IO {
+    let _ = pure_map(Map())
+}
+"#, "cc_container_map")
+    assert_eq(count(map, "E0500"), 1)
+    has(map, "\"line\":2,\"col\":5", "the call of the map value is charged")
+    let local = capture(#"fn pure_local() -> Int {
+    let f = fn() -> Int {
+        io.println("x")
+        1
+    }
+    let fs = [f]
+    fs.get(0).unwrap()()
+}
+fn main() ! IO {
+    let _ = pure_local()
+}
+"#, "cc_container_local")
+    assert_eq(count(local, "E0500"), 1)
+    has(local, "\"line\":7,\"col\":5", "the element keeps the row of the literal")
+}
+
+test "a closure passed to a built-in callback or a `! _` param is charged at that call" {
+    let out = capture(#"fn bad_caller(items: List[Int]) -> List[Int] {
+    items.map(fn(x) {
+        io.println("{x}")
+        x
+    })
+}
+fn apply(f: fn(Int) -> Int ! _) -> Int ! _ {
+    f(1)
+}
+fn bad2() -> Int {
+    apply(fn(x) {
+        io.println("{x}")
+        x
+    })
+}
+fn main() ! IO {
+    let _ = bad_caller([1])
+    let _ = bad2()
+}
+"#, "cc_callback_and_wild")
+    assert_eq(count(out, "E0500"), 2)
+    has(out, "\"line\":2,\"col\":5", "map is charged the closure row")
+    has(out, "\"line\":11,\"col\":5", "apply is charged the closure row")
+    lacks(out, "\"line\":3,\"col\":9", "the op in the closure is not charged where it is written")
+}
+
+test "a fn value param given to a built-in callback is charged its row" {
+    let out = capture(#"fn pure_map_param(g: fn(Int) -> Int ! IO.Print) -> Int {
+    [1].map(g).len()
+}
+fn main() ! IO {
+    let _ = pure_map_param(fn(x: Int) -> Int ! IO.Print { x })
+}
+"#, "cc_callback_param")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "\"line\":2,\"col\":5", "map runs `g`, so the fn is charged its row")
+}
+
+test "a call through a field with a concrete row is charged that row" {
+    let out = capture(#"type L {
+    action: fn() -> Void ! IO.Log
+}
+fn run(l: L) {
+    (l.action)()
+}
+fn main() ! IO {
+    run(L { action: fn() { io.log("x") } })
+}
+"#, "cc_field_concrete")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "\"line\":5,\"col\":6", "the field call is charged")
+}
+
+test "a closure in a struct literal does not charge the fn that writes it" {
+    let out = capture(#"type Cleanup[! _] {
+    action: fn() -> Void ! _
+}
+fn bye2() ! IO {
+    io.println("bye")
+}
+fn make() -> Cleanup[! IO] {
+    Cleanup { action: fn() { bye2() } }
+}
+fn main() ! IO {
+    let c = make()
+    (c.action)()
+}
+"#, "cc_struct_lit_clean")
+    clean(out, "make stores the closure and does not call it")
+}
+
+test "a fn that makes a std cleanup and does not run it is not charged" {
+    let out = capture(#"import std.testing.{cleanup, Cleanup}
+fn make(path: Str) -> Cleanup[! FS.Delete] {
+    cleanup(fn() { let _ = fs.delete(path) })
+}
+fn user() ! IO {
+    let c = make("/tmp/x")
+    let _ = c
+}
+fn main() ! IO {
+    user()
+}
+"#, "cc_make_cleanup_clean")
+    clean(out, "make holds the closure in a value; the with that runs it is elsewhere")
+}
+
+test "a closure body is still checked for its own nested closures and calls" {
+    let out = capture(#"fn outer() -> Int {
+    let f = fn() -> Int {
+        let g = fn() ! IO.Print { io.log("x") }
+        let _ = g
+        1
+    }
+    f()
+}
+fn main() {
+    let _ = outer()
+}
+"#, "cc_nested_row_checked")
+    assert_eq(count(out, "E0500"), 1)
+    assert_eq(count(out, "E0300"), 0)
+    has(out, "insufficient effect capability in the closure", "the nested written row is checked")
+}
+
+// `g` takes the pure row of its first literal (§4.15.1), so the IO literal assigned to it is
+// E0574 there, and a call of `g` runs only that pure row.
+test "an assignment E0574 rejects does not widen the row a call of the binding runs" {
+    let out = capture(#"fn io_fn() -> Int ! IO { 1 }
+fn widened() -> Int {
+    let mut g = fn() -> Int { 0 }
+    let k = fn() -> Int { g() }
+    g = fn() -> Int { io_fn() }
+    k()
+}
+fn main() ! IO {
+    let _ = widened()
+}
+"#, "cc_rejected_assign_no_widen")
+    assert_eq(count(out, "E0574"), 1)
+    assert_eq(count(out, "E0500"), 0)
+}
+
+// The `_` of a `! _` fn reached through a local or a module `let` is the row of the args this
+// call gives it (§4.15.2, §4.15.3), as for a direct call.
+test "a call of a `! _` fn through a local or a module let charges the rows of its args" {
+    let out = capture(#"fn apply(f: fn() -> Int ! _) -> Int ! _ { f() }
+let ap = apply
+fn loud() -> Int ! IO.Print {
+    io.println("l")
+    1
+}
+fn local_pure() -> Int {
+    let a = apply
+    a(fn() -> Int { 1 })
+}
+fn local_loud() -> Int {
+    let a = apply
+    a(loud)
+}
+fn let_pure() -> Int {
+    ap(fn() -> Int { 2 })
+}
+fn let_loud() -> Int {
+    let c = fn() -> Int {
+        io.println("z")
+        3
+    }
+    ap(c)
+}
+fn main() ! IO {
+    let _ = local_pure() + local_loud() + let_pure() + let_loud()
+}
+"#, "cc_wild_through_value")
+    assert_eq(count(out, "E0500"), 2)
+    lacks(out, "may not perform `_`", "the `_` is resolved from the args")
+    has(out, "`local_loud` may not perform `IO.Print`", "the local call names the arg row")
+    has(out, "`let_loud` may not perform `IO.Print`", "the module let call names the arg row")
+}
+
+// A `T[! _]` arg to a `! _` fn reached through a local is a source of its `_` (§4.15.5).
+test "a call of a `! _` fn through a local charges the slot row of a slotted arg" {
+    let out = capture(#"type Job[! _] {
+    run: fn() -> Int ! _
+}
+fn fire(j: Job[! _]) -> Int ! _ { (j.run)() }
+fn local_fire() -> Int {
+    let f = fire
+    f(Job { run: fn() -> Int {
+        io.println("j")
+        1
+    } })
+}
+fn main() ! IO {
+    let _ = local_fire()
+}
+"#, "cc_wild_slot_through_value")
+    assert_eq(count(out, "E0500"), 1)
+    has(out, "`local_fire` may not perform `IO.Print`", "the slot row of the arg is charged")
+}

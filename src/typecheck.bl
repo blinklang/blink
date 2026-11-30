@@ -46192,7 +46192,7 @@ fn tc_tm_check_runs(node: Int, inside: Set[Int], assigns: Map[Int, List[Int]], f
             }
         }
     }
-    if decl < 0 { tc_tm_check_closures_run(node, inside, assigns) }
+    if decl < 0 || tc_er_call_runs_wild_fn_args(decl) { tc_tm_check_closures_run(node, inside, assigns) }
     if node_kind(node) == NodeKind.MethodCall && tc_tm_call_writes_receiver(node, decl) {
         let shown = tc_tm_written_outside(node_obj(node), inside)
         if shown != "" { tc_tm_report(node, "`msg` writes `{shown}`", []) }
@@ -46210,7 +46210,9 @@ fn tc_tm_check_closures_run(node: Int, inside: Set[Int], assigns: Map[Int, List[
         for c in r.closures {
             if inside.contains(c) { continue }
             let named = node_kind(c) == NodeKind.FnDef
-            let cb = if named { tc_tm_callback_binds(node, c, tc_no_binds) } else { tc_no_binds }
+            // A named fn given as an arg of a call is not called with that call's args: its
+            // binds come from the type the arg has there.
+            let cb = if !named { tc_no_binds } else if r.expr != node && node_kind(node) == NodeKind.Call { tc_tm_value_binds(r.expr, c) } else { tc_tm_callback_binds(node, c, tc_no_binds) }
             if named {
                 let row = tc_tm_callback_row(node, c, cb)
                 if row.len() > 0 {
@@ -46810,9 +46812,9 @@ fn tc_tm_touch_walk(node: Int, binds: Map[Str, Int], depth: Int, via: Option[Int
 }
 
 // The closures a call runs: the closure it calls, and each closure argument of a built-in
-// method such as `map`, which forwards its callback's row with `_` (§4.16.6). A fn type in a
-// declared signature carries no row, so a declared callee runs none of its closure arguments'
-// effects, and a closure that is only returned or stored, as by `push`, runs nowhere here.
+// method such as `map`, which forwards its callback's row with `_` (§4.16.6), and each value
+// given to a `! _` fn parameter of a declared callee. A closure that is only returned or
+// stored, as by `push`, runs nowhere here.
 fn tc_tm_touch_closures(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str], todo: List[TmBody], assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
     for r in tc_tm_closures_run(node, assigns) {
         for c in r.closures {
@@ -46828,6 +46830,14 @@ fn tc_tm_touch_closures(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[S
 // it: the receiver's element, and for fold the init first. A binder left open then takes the
 // result type of the call, which an annotation can fix. A caller's binders in the types the call
 // gives are read off its binds.
+fn tc_tm_value_binds(value: Int, fndef: Int) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
+    let idx = fnsig_by_decl.get(fndef) ?? -1
+    if idx < 0 { return Map() }
+    let mut out: Map[Str, Int] = Map()
+    for (k, v) in tc_er_fn_value_binds(value, fnsig_pool.get(idx).unwrap()) { out.insert(k, tc_resolve(v)) }
+    out
+}
+
 fn tc_tm_callback_binds(call: Int, fndef: Int, binds: Map[Str, Int]) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
     let mut out: Map[Str, Int] = Map()
     let idx = fnsig_by_decl.get(fndef) ?? -1
@@ -46946,7 +46956,40 @@ fn tc_tm_closures_run(node: Int, assigns: Map[Int, List[Int]]) -> List[TmRun] {
         if cs.len() > 0 { out.push(TmRun { expr: node, closures: cs }) }
         return out
     }
-    if node_kind(node) != NodeKind.MethodCall || d >= 0 { return out }
+    // A callee with `_` in its row runs the values its `! _` fn parameters get, so the call
+    // runs their rows (§4.15.4); one with no `_` only stores them (§4.15.5).
+    let args = if d < 0 { tc_tm_callback_args(node) } else if node_kind(d) == NodeKind.FnDef && tc_er_call_runs_wild_fn_args(d) { tc_tm_wild_fn_args(node, d) } else { [] }
+    for a in args {
+        let cs = tc_tm_closures_of([a], assigns)
+        if cs.len() > 0 { out.push(TmRun { expr: a, closures: cs }) }
+    }
+    out
+}
+
+// The values call `node` gives to the `! _` fn parameters of `decl`.
+fn tc_tm_wild_fn_args(node: Int, decl: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let ps = node_params(decl)
+    let args = node_args(node)
+    if ps == -1 || args == -1 { return out }
+    let lead = tc_er_self_lead(node, ps)
+    let mut i = 0
+    while i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let named = node_kind(arg) == NodeKind.NamedArg
+        let pidx = if named { tc_er_param_index(ps, node_name(arg)) } else { i + lead }
+        if pidx >= 0 && pidx < sublist_length(ps) && !tc_is_default_fill(arg) && tc_er_param_is_wild_fn(sublist_get(ps, pidx)) {
+            out.push(if named { node_value(arg) } else { arg })
+        }
+        i = i + 1
+    }
+    out
+}
+
+// The args of a built-in method call that the method runs as callbacks.
+fn tc_tm_callback_args(node: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    if node_kind(node) != NodeKind.MethodCall { return out }
     let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
     if !tc_tm_builtin_runs_callback(tc_tid_kind(recv), node_method(node)) { return out }
     // A method the check could not resolve runs nothing that is known.
@@ -46957,9 +47000,7 @@ fn tc_tm_closures_run(node: Int, assigns: Map[Int, List[Int]]) -> List[TmRun] {
     // types its args by slot, whatever their labels say.
     let mut i = if node_method(node) == "fold" { 1 } else { 0 }
     while i < sublist_length(args) {
-        let a = sublist_get(args, i)
-        let cs = tc_tm_closures_of([a], assigns)
-        if cs.len() > 0 { out.push(TmRun { expr: a, closures: cs }) }
+        out.push(sublist_get(args, i))
         i = i + 1
     }
     out
@@ -54034,8 +54075,16 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
         CallReach.Fn => {
             if f.decl >= 0 && !tc_er_charge_stmt_op(program, node, held, owner, f) { tc_er_require_sig_row(program, node, held, owner, f.decl, -1) }
         }
-        CallReach.LetValue | CallReach.Variant => {
+        CallReach.Variant => {
             if f.decl >= 0 { tc_er_require_sig_row(program, node, held, owner, f.decl, -1) }
+        }
+        // A call of a module `let` runs each value the `let` may hold (§4.15.4).
+        CallReach.LetValue => {
+            if f.decl >= 0 {
+                let exprs = if node_kind(node) == NodeKind.Call { [node_left(node)] } else { tc_tm_let_values(f.decl, owner.assigns) }
+                let shown = if node_kind(node) == NodeKind.Call { tc_er_value_call_shown(node) } else { node_method(node) }
+                tc_er_report_run(program, node, held, owner, shown, "`{shown}` has the row", tc_er_run_misses(program, exprs, owner, node))
+            }
         }
         CallReach.Value => {
             match tc_er_slot_field_call_row(program, node, owner) {
@@ -54044,10 +54093,30 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
                     let shown = tc_er_field_call_shown(node)
                     for req in row { tc_er_require(program, node, held, owner, shown, req) }
                 }
-                // A run of any other fn value is not charged yet; the row of its fn type is still
-                // part of the row of a body that runs it.
-                None => if owner.collect {
-                    for req in tc_fr_type_row_read(program, tc_fr_callee_tid(node)) { tc_er_require(program, node, held, owner, "", req) }
+                // A call of any other fn value runs its row here, under the handlers in force
+                // at the call, not where the value was made (§4.15.4).
+                None => {
+                    let shown = tc_er_value_call_shown(node)
+                    let subject = if shown == "" { "the fn value" } else { "`{shown}`" }
+                    // The row a closure body gives its own type reads the callee's type row: an
+                    // assignment that widens it is already E0574 there, and must not widen this
+                    // row and report again, where the closure is passed or here. The values the
+                    // callee may hold only give the notes for the effects of that row.
+                    let row = tc_fr_type_row_read(program, tc_fr_callee_tid(node))
+                    // A `_` in the type row is the row of the args this call gives the `! _`
+                    // params (§4.15.2), which only the values the callee holds can resolve.
+                    let wild = row.contains("_")
+                    let mut misses: List[ErRunMiss] = []
+                    if node_kind(node) == NodeKind.Call && (wild || !owner.collect) {
+                        for m in tc_er_run_misses(program, [node_left(node)], owner, node) {
+                            if row.contains(m.eff) || (wild && m.eff != FR_ROW_UNKNOWN) { misses.push(m) }
+                        }
+                    }
+                    let resolved = wild && node_kind(node) == NodeKind.Call && !misses.any(fn(m: ErRunMiss) -> Bool { m.eff == "_" })
+                    for e in row {
+                        if !(resolved && e == "_") && !misses.any(fn(m: ErRunMiss) -> Bool { m.eff == e }) { misses.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" }) }
+                    }
+                    tc_er_report_run(program, node, held, owner, shown, "{subject} has the row", misses)
                 }
             }
         }
@@ -54067,12 +54136,16 @@ fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwne
     let mut i = 0
     while i < fs.effects_count {
         let req = fnsig_effect_names.get(fs.effects_start + i).unwrap()
-        // FFI is left out until the owner rules on whether @trusted discharges it; reporting
-        // it now, or making the lib wrappers declare it, would settle that question here.
+        // FFI is not an effect, so no call is charged it.
         if req == "_" {
-            let binds = if value >= 0 { tc_er_fn_value_binds(value, fs) } else { tc_er_call_binds(node, decl) }
-            let wild = tc_er_wild_row(decl, binds, 0)
-            tc_er_push_all(wild, tc_er_slot_arg_rows(program, node, decl, owner, Map()))
+            // A direct call also runs the row of each fn value it gives a `! _` fn param
+            // (§4.15.2 rule 5), which is charged here and not where the value was made.
+            let wild = if value >= 0 { tc_er_wild_row(decl, tc_er_fn_value_binds(value, fs), 0) } else { tc_er_call_wild_row(program, node, decl, owner, Map()) }
+            // A call through a fn value gives `decl` its args as a direct call does.
+            if value >= 0 && node != value {
+                tc_er_push_all(wild, tc_er_slot_arg_rows(program, node, decl, owner, Map()))
+                for v in tc_tm_wild_fn_args(node, decl) { tc_er_push_all(wild, tc_er_held_row(program, v, owner, Map())) }
+            }
             for w in wild {
                 tc_er_require(program, node, held, owner, node_name(decl), w)
             }
@@ -54092,12 +54165,167 @@ fn tc_er_fn_value_binds(value: Int, fs: FnSigEntry) -> Map[Str, Int] {
     binds
 }
 
-// A fn value's type holds no row, so a run of one that names a fn is charged here: the fn
-// runs in this frame. A closure's body is walked where it is written.
+// A built-in that runs a callback runs it in this frame, so the call is charged the callback's
+// row (§4.15.4). async.spawn runs its closure in a task the caller's row covers (§4.13).
 fn tc_er_check_fn_values_run(program: Int, node: Int, held: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
-    for r in tc_tm_closures_run(node, owner.assigns) {
-        for c in r.closures {
-            if node_kind(c) == NodeKind.FnDef { tc_er_require_sig_row(program, node, held, owner, c, r.expr) }
+    let mut args = if tc_call_decl_node(node) >= 0 { [] } else { tc_tm_callback_args(node) }
+    if tc_is_async_spawn_call(node) && node_args(node) != -1 && sublist_length(node_args(node)) > 0 { args.push(sublist_get(node_args(node), 0)) }
+    if args.is_empty() { return }
+    let shown = tc_er_field_call_shown(node)
+    for a in args {
+        let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+        let subject = if node_kind(v) == NodeKind.Ident { "`{node_name(v)}`" } else { "the callback" }
+        tc_er_report_run(program, node, held, owner, shown, "{subject} has the row", tc_er_run_misses(program, [v], owner, v))
+    }
+}
+
+// An effect a run of a fn value needs. `site` and `what` name the op that brings it in and
+// `holder` the closure it is in, for the note; a row read off a type has neither.
+type ErRunMiss {
+    eff: Str
+    site: Int
+    what: Str
+    holder: Str
+}
+
+// The row a run of the fn values `exprs` needs: the row of each named fn and closure they may
+// be, and for any other value, its fn type's row. A closure's row is read through its row atom,
+// which is cached and guards against a closure that reaches itself. `call` is the call that runs
+// them, or the value itself when no call gives args: the `_` of a named fn is the row of the
+// args that call gives it (§4.15.2).
+fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -> List[ErRunMiss] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[ErRunMiss] = []
+    if exprs.is_empty() { return out }
+    let first = exprs.get(0).unwrap()
+    let fk = node_kind(first)
+    let holder = if fk == NodeKind.Ident { "the closure `{node_name(first)}`" } else if fk == NodeKind.Closure { "this closure" } else { "the closure" }
+    let mut leaves: List[Int] = []
+    for s in tc_tm_value_walk(exprs, owner.assigns, leaves) {
+        if node_kind(s) == NodeKind.FnDef {
+            let coll = tc_er_collect_owner(owner)
+            tc_er_require_sig_row(program, call, [], coll, s, first)
+            for e in coll.missed { out.push(ErRunMiss { eff: e, site: s, what: "`{node_name(s)}`", holder: "" }) }
+        } else if node_kind(s) == NodeKind.Closure {
+            tc_er_push_closure_misses(program, s, holder, out)
+        }
+    }
+    for leaf in leaves {
+        for e in tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(leaf)))) {
+            out.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" })
+        }
+        // The type gives the row; a closure literal the called fn returns gives the op for the note.
+        let d = if node_kind(leaf) == NodeKind.Call { tc_call_decl_node(leaf) } else { -1 }
+        if d >= 0 && node_kind(d) == NodeKind.FnDef && node_body(d) >= 0 {
+            let mut notes: List[ErRunMiss] = []
+            for c in tc_tm_value_walk([tc_arm_tail_value_node(node_body(d))], owner.assigns, []) {
+                if node_kind(c) == NodeKind.Closure { tc_er_push_closure_misses(program, c, "the closure `{node_name(d)}` returns", notes) }
+            }
+            // Only the note: the row is the declared return type's.
+            for m in notes {
+                if m.site >= 0 { out.push(m) }
+            }
+        }
+    }
+    out
+}
+
+fn tc_er_collect_owner(owner: ErOwner) -> ErOwner {
+    ErOwner { name: owner.name, decl: owner.decl, default_body: false, msg_ran: owner.msg_ran, assigns: owner.assigns, root: false, hook: owner.hook, collect: true, missed: [], misses: [] }
+}
+
+// A closure runs its written row, or its body's row when it has none, and the module state its
+// body touches, which no written row names (§4.16.1).
+fn tc_er_push_closure_misses(program: Int, c: Int, holder: Str, out: List[ErRunMiss]) ! TypeCheck.Resolve, Diag.Report {
+    let row = tc_fr_atom_row(program, c)
+    // Each closure row tc_fr_atom_row computes stores its misses; no entry means the row is
+    // open. A written row is known without the body, which then gives no note sites; any other
+    // run reads as unknown, never as an empty row.
+    let misses = match tc_calls.fn_row_atom_misses.get(c) {
+        Some(ms) => ms
+        None => {
+            if node_effects(c) == -1 || tc_er_fn_row(c).contains("_") {
+                out.push(ErRunMiss { eff: FR_ROW_UNKNOWN, site: -1, what: "", holder: "" })
+                return
+            }
+            []
+        }
+    }
+    let written = if node_effects(c) != -1 { tc_er_fn_row(c) } else { [] }
+    if node_effects(c) != -1 && !written.contains("_") {
+        for e in written {
+            let mut site = -1
+            let mut what = ""
+            for m in misses {
+                if site < 0 && m.eff == e {
+                    site = m.site
+                    what = m.what
+                }
+            }
+            out.push(ErRunMiss { eff: e, site: site, what: what, holder: holder })
+        }
+        for m in misses {
+            if m.eff == "State" { out.push(ErRunMiss { eff: m.eff, site: m.site, what: m.what, holder: holder }) }
+        }
+        return
+    }
+    if row.contains(FR_ROW_UNKNOWN) { out.push(ErRunMiss { eff: FR_ROW_UNKNOWN, site: -1, what: "", holder: "" }) }
+    for m in misses { out.push(ErRunMiss { eff: m.eff, site: m.site, what: m.what, holder: holder }) }
+}
+
+// Charges `site` with the row of a fn value it runs. A collect walk notes each effect missing;
+// a check reports each at the call, with a note at the op in the closure that brings it in.
+fn tc_er_report_run(program: Int, site: Int, held: List[Str], owner: ErOwner, shown: Str, head: Str, misses: List[ErRunMiss]) ! TypeCheck.Resolve, Diag.Report {
+    let mut unmet: List[Str] = []
+    let mut row: List[Str] = []
+    for m in misses {
+        let e = m.eff
+        if e != FR_ROW_UNKNOWN && e != "FFI" && !e.starts_with("FFI.") {
+            if e != "State" && !row.contains(e) { row.push(e) }
+            if !unmet.contains(e) && !tc_er_satisfied(program, held, e) { unmet.push(e) }
+        }
+    }
+    if unmet.is_empty() { return }
+    if owner.collect {
+        for e in unmet { tc_fr_note_missed(owner, e, site, if shown == "" { "" } else { "`{shown}`" }) }
+        return
+    }
+    let mut rest: List[Str] = []
+    for e in unmet {
+        if e == "State" || (e == "_" && (owner.default_body || owner.root)) { tc_er_require(program, site, held, owner, shown, e) } else { rest.push(e) }
+    }
+    if rest.is_empty() { return }
+    if owner.decl == -1 {
+        tc_er_report_derived_foreign(site, held, owner, rest, 0)
+        return
+    }
+    let mut row_shown: List[Str] = []
+    for e in row.sort() { row_shown.push(tc_effect_spelling_at(e, owner.decl)) }
+    let label = "{head} `! {row_shown.join(", ")}`"
+    let pure = has_annotation(owner.decl, "pure") != 0
+    for e in rest {
+        let x = tc_effect_spelling_at(e, owner.decl)
+        let mut notes: List[Str] = []
+        for m in misses {
+            if m.eff == e && m.site >= 0 && m.what != "" {
+                let what = tc_er_site_spelling(m.site, m.what)
+                let at = "{diag_file_for_node(m.site)}:{node_line(m.site)}:{node_col(m.site)}"
+                let note = if m.holder == "" { "`{x}` comes from the row of {what}, declared at {at}" } else { "`{x}` comes from {what} at {at}, in {m.holder}" }
+                if !notes.contains(note) { notes.push(note) }
+            }
+        }
+        if pure {
+            diag_error_span_label_at_notes("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION,
+                "`@pure` function `{owner.name}` has the effect `{x}`", site, node_line(site), node_col(site), 0, label,
+                "remove `@pure`, or pass the value in as an argument", notes)
+        } else if owner.root {
+            diag_error_span_label_at_notes("UnhandledEffect", UNHANDLED_EFFECT,
+                "unhandled effect `{x}` in `{owner.name}`", site, node_line(site), node_col(site), 0, label,
+                "wrap the call in `with <handler> \{ ... \}` (§4.12)", notes)
+        } else {
+            let help = if e == "_" { "add `! _` to `{owner.name}`: the row of the fn value comes from the values that the caller of `{owner.name}` gives it" } else { "add `{x}` to the row of `{owner.name}`" }
+            diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT,
+                "`{owner.name}` may not perform `{x}`", site, node_line(site), node_col(site), 0, label, help, notes)
+            diag_set_last_fix("add effect", x)
         }
     }
 }
@@ -54512,6 +54740,8 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
     // need one effect give one error.
     let mut missing: List[Str] = []
     let mut methods: List[Str] = []
+    let mut slot_row: List[Str] = []
+    let mut slot_method = ""
     let tname = type_to_str(tid)
     let mut i = 0
     while i < sublist_length(ms) {
@@ -54530,7 +54760,12 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
                 if e == "_" {
                     for w in tc_er_wild_row(m, tc_impl_binds_for_instance(im, tid), 0) { row.push(w) }
                     // An impl for `T[! _]` runs the row the item's slot holds (§4.15.5).
-                    if tc_er_in_wild_slot_impl(m) { tc_er_push_all(row, tc_er_value_slot_row(program, item, owner)) }
+                    if tc_er_in_wild_slot_impl(m) {
+                        let sr = tc_er_value_slot_row(program, item, owner)
+                        tc_er_push_all(row, sr)
+                        tc_er_push_all(slot_row, sr)
+                        if !sr.is_empty() { slot_method = mn }
+                    }
                 } else {
                     row.push(e)
                 }
@@ -54564,12 +54799,15 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         }
         return
     }
+    let mut slot_rest: List[Str] = []
     let mut k = 0
     while k < missing.len() {
         let req = missing.get(k).unwrap()
         let ms_text = methods.get(k).unwrap()
         let verb = if ms_text.contains(" and ") { "need" } else { "needs" }
-        if req == "State" {
+        if slot_row.contains(req) && req != "State" && req != "_" && !owner.root {
+            slot_rest.push(req)
+        } else if req == "State" {
             tc_er_pure_state(owner, item)
         } else if req == "_" && owner.default_body {
             diag_error_at("UndeclaredEffect", UNDECLARED_EFFECT,
@@ -54595,6 +54833,53 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         }
         k = k + 1
     }
+    if slot_rest.is_empty() { return }
+    // The slot row is the row of the closure the item stores, run by its `exit` or `close`
+    // here, so the report names that closure and the op in it (§4.15.5).
+    let mut misses: List[ErRunMiss] = []
+    for e in slot_row {
+        if slot_rest.contains(e) || tc_er_satisfied(program, held, e) { misses.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" }) }
+    }
+    for c in tc_er_item_stored_closures(item, owner) {
+        let mut cm: List[ErRunMiss] = []
+        tc_er_push_closure_misses(program, c, "the stored closure", cm)
+        for m in cm {
+            if slot_rest.contains(m.eff) && m.site >= 0 { misses.push(m) }
+        }
+    }
+    tc_er_report_run(program, item, held, owner, "", "this `with` calls `{slot_method}`; the row of the closure is", misses)
+}
+
+// The closure literals that with item `item` stores: the field values of a struct literal it
+// is, and the arguments of a call that makes it.
+fn tc_er_item_stored_closures(item: Int, owner: ErOwner) -> List[Int] ! TypeCheck.Resolve {
+    let mut out: List[Int] = []
+    let mut parts: List[Int] = []
+    let mut leaves: List[Int] = []
+    for s in tc_tm_value_walk([item], owner.assigns, leaves) {
+        if node_kind(s) == NodeKind.StructLit && node_fields(s) != -1 {
+            let flds = node_fields(s)
+            let mut i = 0
+            while i < sublist_length(flds) {
+                parts.push(node_value(sublist_get(flds, i)))
+                i = i + 1
+            }
+        }
+    }
+    for leaf in leaves {
+        if node_kind(leaf) == NodeKind.Call && node_args(leaf) != -1 {
+            let args = node_args(leaf)
+            let mut i = 0
+            while i < sublist_length(args) {
+                parts.push(sublist_get(args, i))
+                i = i + 1
+            }
+        }
+    }
+    for c in tc_tm_value_walk(parts, owner.assigns, []) {
+        if node_kind(c) == NodeKind.Closure && !out.contains(c) { out.push(c) }
+    }
+    out
 }
 
 // The clause row `R` of a handler item, `Handler[E ! R]` or a Scoped item whose Context is one,
@@ -54682,15 +54967,15 @@ fn tc_er_label_clause_sites(before: Int, item: Int, key: Str, missing: List[Str]
     }
 }
 
-// The row of the hook is charged to the `with` that installs it (§4.6). A closure hook is
-// walked where it is written; a named fn is charged here, as a fn value run is.
+// The row of the hook is charged to the `with` that installs it (§4.6), as a run of the fn
+// value is.
 fn tc_er_charge_panic_hook(program: Int, item: Int, held: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     let args = node_args(item)
     if args == -1 || sublist_length(args) != 1 { return }
     let f = sublist_get(args, 0)
-    for c in tc_tm_closures_of([f], owner.assigns) {
-        if node_kind(c) == NodeKind.FnDef { tc_er_require_sig_row(program, f, held, owner, c, f) }
-    }
+    let shown = if node_kind(f) == NodeKind.Ident { node_name(f) } else { "" }
+    let subject = if shown == "" { "the panic hook" } else { "`{shown}`" }
+    tc_er_report_run(program, f, held, owner, shown, "{subject} has the row", tc_er_run_misses(program, [f], owner, f))
 }
 
 // Items nest left to right, so each item's expression runs under the effects the items
@@ -54815,10 +55100,27 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
     }
     if k == NodeKind.MethodCall && !owner.collect { tc_er_check_helper_fix(program, node, held) }
     if k == NodeKind.MethodCall && !owner.collect && tc_is_async_spawn_call(node) { tc_check_spawn_state(node, owner.assigns) }
-    if k == NodeKind.Closure && !owner.collect && node_effects(node) != -1 { tc_er_check_closure_row(program, node, owner, kids) }
-    // A collect walk starts at a body, so a closure here is one the body makes. Making a
-    // closure charges nothing; its row is charged where it is called (§4.15.4).
+    // Making a closure charges nothing; its row is charged where it is called (§4.15.4). A
+    // collect walk starts at a body, so a closure here is one the body makes.
     if k == NodeKind.Closure && owner.collect { return }
+    if k == NodeKind.Closure {
+        if node_effects(node) != -1 { tc_er_check_closure_row(program, node, owner, kids) }
+        // The body is still walked for the checks inside it, under a row that holds all it
+        // performs, so nothing in it is charged to the fn that writes it.
+        let mut inner: List[Str] = []
+        for e in held { inner.push(e) }
+        for e in tc_er_fn_row(node) { inner.push(e) }
+        for e in tc_fr_atom_row(program, node) { inner.push(e) }
+        match tc_calls.fn_row_atom_misses.get(node) {
+            Some(ms) => for m in ms { inner.push(m.eff) }
+            // The row is open: this walk is inside the walk that computes it, which notes
+            // what the body performs to that same closure.
+            None => {}
+        }
+        inner.push("State")
+        tc_er_walk(program, node_body(node), inner, owner, kids)
+        return
+    }
     // One child buffer serves the whole descent: each node appends its children, walks them,
     // and gives the slots back, so a body is walked without a list per node.
     let base = kids.len()
@@ -55227,6 +55529,14 @@ fn tc_er_wild_sourced(decl: Int) -> Bool {
     tc_er_has_wild_fn_param(decl) || tc_er_wild_params(decl).len() > 0 || tc_er_any_param(decl, tc_er_param_is_wild_slot) || tc_er_in_wild_slot_impl(decl)
 }
 
+// A call charges the row of its callee, and the `_` of that row is the union of the `! _`
+// args (§4.15.2). A callee whose row has no `_` only holds the value it is given: "the pass of a
+// closure to such a fn charges nothing: the value holds the closure, and the charge happens where
+// something calls it" (§4.15.5).
+fn tc_er_call_runs_wild_fn_args(decl: Int) -> Bool {
+    tc_er_has_wild_fn_param(decl) && tc_er_fn_row(decl).contains("_")
+}
+
 fn tc_er_has_wild_fn_param(decl: Int) -> Bool {
     tc_er_any_param(decl, tc_er_param_is_wild_fn)
 }
@@ -55519,10 +55829,12 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
         let mut kids: List[Int] = []
         tc_er_walk(program, node_body(node), [], owner, kids)
-        // State is never declared below the roots (§4.16.1), so no written row holds it.
+        // State is never declared below the roots (§4.16.1), so no written row holds it. A run
+        // of the closure still charges it, and the notes name each op, so the misses are kept.
         for e in owner.missed {
             if e != "State" { row.push(e) }
         }
+        tc_calls.fn_row_atom_misses.insert(node, owner.misses)
     } else {
         row.push(FR_ROW_UNKNOWN)
     }
@@ -56164,11 +56476,11 @@ fn tc_fr_note_missed(owner: ErOwner, req: Str, site: Int, what: Str) {
 
 // A written row is the closure's signature, so its body may do no more than the row (§4).
 // The body runs where the closure is called, so a `with` around the literal does not reach
-// it: only the row holds. The enclosing fn is still charged where the closure is written.
+// it: only the row holds. The enclosing fn is charged where the closure is called (§4.15.4).
 fn tc_er_check_closure_row(program: Int, cls: Int, owner: ErOwner, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
     let row = tc_er_fn_row(cls)
     if row.contains("_") { return }
-    let inner = ErOwner { name: "", decl: owner.decl, default_body: false, msg_ran: owner.msg_ran, assigns: owner.assigns, root: false, hook: owner.hook, collect: true, missed: [], misses: [] }
+    let inner = tc_er_collect_owner(owner)
     tc_er_walk(program, node_body(cls), row, inner, kids)
     let mut shown_row: List[Str] = []
     for e in row { shown_row.push(tc_effect_spelling_at(e, owner.decl)) }
@@ -56663,6 +56975,25 @@ fn tc_er_slot_field_call_row(program: Int, node: Int, owner: ErOwner) -> Option[
     Some(out)
 }
 
+// An op call as the source spells it, `counter.inc` for an op of `Counter`, else `what`.
+fn tc_er_site_spelling(site: Int, what: Str) -> Str {
+    if node_kind(site) != NodeKind.MethodCall { return what }
+    let obj = node_obj(site)
+    if obj < 0 || node_kind(obj) != NodeKind.Ident { return what }
+    let shown = "{node_name(obj)}.{node_method(site)}"
+    if tc_source_spells_at(site, shown) { "`{shown}`" } else { what }
+}
+
+// The name a call of a fn value shows: the binding `g` for `g(1)`, `c.action` for a field,
+// or "" for any other callee.
+fn tc_er_value_call_shown(node: Int) -> Str {
+    let callee = if node_kind(node) == NodeKind.Call { node_left(node) } else { node }
+    let k = node_kind(callee)
+    if k == NodeKind.Ident { return node_name(callee) }
+    if k == NodeKind.FieldAccess || callee == node { return tc_er_field_call_shown(node) }
+    ""
+}
+
 // The name a call through a field shows: `c.action` for `(c.action)()`.
 fn tc_er_field_call_shown(node: Int) -> Str {
     let callee = if node_kind(node) == NodeKind.Call { node_left(node) } else { node }
@@ -56676,19 +57007,7 @@ fn tc_er_field_call_shown(node: Int) -> Str {
 fn tc_er_call_wild_row(program: Int, node: Int, decl: Int, owner: ErOwner, memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let out = tc_er_wild_row(decl, tc_er_call_binds(node, decl), 0)
     tc_er_push_all(out, tc_er_slot_arg_rows(program, node, decl, owner, memo))
-    let ps = node_params(decl)
-    let args = node_args(node)
-    let lead = tc_er_self_lead(node, ps)
-    let mut i = 0
-    while ps != -1 && args != -1 && i < sublist_length(args) {
-        let arg = sublist_get(args, i)
-        let pidx = if node_kind(arg) == NodeKind.NamedArg { tc_er_param_index(ps, node_name(arg)) } else { i + lead }
-        if pidx >= 0 && pidx < sublist_length(ps) && !tc_is_default_fill(arg) && tc_er_param_is_wild_fn(sublist_get(ps, pidx)) {
-            let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
-            tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
-        }
-        i = i + 1
-    }
+    for v in tc_tm_wild_fn_args(node, decl) { tc_er_push_all(out, tc_er_held_row(program, v, owner, memo)) }
     out
 }
 

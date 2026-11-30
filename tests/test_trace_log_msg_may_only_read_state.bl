@@ -1199,7 +1199,9 @@ fn main() {
     assert(blocked.contains("`msg` runs `blocked`, which writes `count`"), blocked)
 }
 
-test "a closure literal in msg that msg does not run is held to the row of the enclosing fn" {
+// A closure is charged where it runs, not where it is written (§4.15.4). `apply` and `map` run
+// their closure in msg, so each body is walked as msg; `d` runs nowhere, so it charges nothing.
+test "a closure literal in msg is walked as msg where a `! _` param or map runs it, and charges nothing where it does not run" {
     let src = #"fn shout() -> Int ! IO {
     io.println("x")
     1
@@ -1221,14 +1223,154 @@ fn main() ! IO {
 }
 "#
     let out = check_via_cli(src, "e0566_msg_literal_row_{env.pid()}")
-    let rows = code_lines(out, "E0500")
-    assert_eq(rows.len(), 2)
-    assert(primary_at(rows.get(0).unwrap(), 9, 42), rows.get(0).unwrap())
-    assert(primary_at(rows.get(1).unwrap(), 11, 31), rows.get(1).unwrap())
+    assert_eq(code_lines(out, "E0500").len(), 0)
+    let found = e0566_lines(out)
+    assert_eq(found.len(), 2)
+    assert_eq(error_count(out), 2)
+    let applied = found.get(0).unwrap()
+    assert(primary_at(applied, 9, 42), applied)
+    assert(applied.contains("`msg` calls `shout`, which has a row"), applied)
+    assert(primary_at(found.get(1).unwrap(), 14, 54), found.get(1).unwrap())
+}
+
+test "a closure or fn declared outside msg that msg gives to a `! _` param is E0566 at the call" {
+    let src = #"fn shout() -> Int ! IO {
+    io.println("x")
+    1
+}
+
+fn apply(f: fn() -> Int ! _) -> Int ! _ { f() }
+
+fn outside() {
+    let c = fn() -> Int { shout() }
+    trace.log("c", "{apply(c)}")
+}
+
+fn named() {
+    trace.log("c", "{apply(shout)}")
+}
+
+fn main() ! IO {
+    outside()
+    named()
+}
+"#
+    let out = check_via_cli(src, "e0566_msg_wild_param_{env.pid()}")
+    assert_eq(code_lines(out, "E0500").len(), 0)
+    let found = e0566_lines(out)
+    assert_eq(found.len(), 2)
+    assert_eq(error_count(out), 2)
+    let ran = found.get(0).unwrap()
+    assert(primary_at(ran, 10, 22), ran)
+    assert(ran.contains("`msg` runs `c`, which has a row"), ran)
+    let called = found.get(1).unwrap()
+    assert(primary_at(called, 14, 22), called)
+    assert(called.contains("`msg` calls `shout`, which has a row"), called)
+}
+
+test "a closure msg gives to a `! _` param of a fn whose row has no `_` is stored, not run, and keeps its own checks" {
+    let src = #"type Job[! _] {
+    run: fn() -> Int ! _
+}
+
+fn job(f: fn() -> Int ! _) -> Job[! _] {
+    Job { run: f }
+}
+
+fn main() ! IO {
+    let f = fn() -> Int {
+        io.println("hi")
+        1
+    }
+    trace.log("c", {
+        let _j = job(f)
+        "made"
+    })
+    trace.log("c", {
+        let _k = job(fn() -> Int {
+            io.println("in")
+            2
+        })
+        "made2"
+    })
+    trace.log("c", {
+        let _w = job(fn() -> Int ! IO.Log {
+            io.println("bad")
+            3
+        })
+        "made3"
+    })
+}
+"#
+    let out = check_via_cli(src, "e0566_msg_wild_store_{env.pid()}")
+    assert_eq(e0566_lines(out).len(), 0)
+    let own = code_lines(out, "E0500")
+    assert_eq(own.len(), 1)
+    assert(primary_at(own.get(0).unwrap(), 27, 13), own.get(0).unwrap())
+    assert_eq(error_count(out), 1)
+}
+
+test "a fn msg calls that stores a state-writing closure through a `! _` param gives no E0566" {
+    let src = #"let mut n = 0
+
+type Job[! _] {
+    run: fn() -> Int ! _
+}
+
+fn job(f: fn() -> Int ! _) -> Job[! _] {
+    Job { run: f }
+}
+
+fn mk() -> Int {
+    let _j = job(fn() -> Int {
+        n = n + 1
+        n
+    })
+    7
+}
+
+fn main() ! IO {
+    trace.log("c", "v={mk()}")
+    io.println("ok")
+}
+"#
+    let out = check_via_cli(src, "e0566_msg_wild_store_touch_{env.pid()}")
+    assert_eq(e0566_lines(out).len(), 0)
+    assert_eq(error_count(out), 0)
+}
+
+test "a generic named fn msg gives to a `! _` param takes its binds from the param type" {
+    let src = #"trait Speak {
+    fn speak(self) -> Int ! _
+}
+
+type Loud {
+    n: Int
+}
+
+impl Speak for Loud {
+    fn speak(self) -> Int ! IO.Print {
+        io.println("loud")
+        self.n
+    }
+}
+
+fn each[T: Speak](x: T) -> Int ! _ { x.speak() }
+
+fn run_on(f: fn(Loud) -> Int ! _, v: Loud) -> Int ! _ { f(v) }
+
+fn main() ! IO {
+    let v = Loud { n: 1 }
+    trace.log("c", "{run_on(each, v)}")
+}
+"#
+    let out = check_via_cli(src, "e0566_msg_wild_generic_named_{env.pid()}")
     let found = e0566_lines(out)
     assert_eq(found.len(), 1)
-    assert_eq(error_count(out), 3)
-    assert(primary_at(found.get(0).unwrap(), 14, 54), found.get(0).unwrap())
+    assert_eq(error_count(out), 1)
+    let hit = found.get(0).unwrap()
+    assert(primary_at(hit, 22, 22), hit)
+    assert(hit.contains("`msg` calls `each`, which has a row"), hit)
 }
 
 test "a msg method call the check cannot resolve gives no E0566" {
@@ -1357,7 +1499,7 @@ fn main() ! IO {
     assert(outer.contains("`msg` calls `io_fn`, which has a row"), outer)
 }
 
-test "a closure literal in a nested trace.log that no msg runs is held to the row of the enclosing fn" {
+test "a closure literal in a nested trace.log that no msg runs charges nothing" {
     let src = #"fn io_fn() -> Int ! IO { 1 }
 
 fn f() -> Int {
@@ -1380,18 +1522,13 @@ fn main() ! IO {
 }
 "#
     let out = check_via_cli(src, "e0566_nested_trace_literal_{env.pid()}")
-    assert_eq(e0566_lines(out).len(), 0)
-    let rows = code_lines(out, "E0500")
-    assert_eq(rows.len(), 2)
-    assert_eq(error_count(out), 2)
-    assert(primary_at(rows.get(0).unwrap(), 6, 35), rows.get(0).unwrap())
-    assert(primary_at(rows.get(1).unwrap(), 10, 35), rows.get(1).unwrap())
+    assert_eq(error_count(out), 0)
 }
 
 // A handler in msg is ordinary code. Its op bodies hold its clause row, which the `with` that
 // installs it is charged for (§4.7.1), so building one charges f nothing. A closure that an op
-// body builds but does not run is not in the clause row, so its body is held to the row of g.
-test "the ops of a handler in msg go in its clause row, and a closure an op builds is held to the enclosing fn" {
+// body builds but does not run is charged nowhere (§4.15.4), so g is charged nothing either.
+test "the ops of a handler in msg go in its clause row, and a closure an op builds but does not run charges nothing" {
     let src = #"effect Ask {
     effect Get {
         fn ask() -> Int
@@ -1427,11 +1564,7 @@ fn main() ! IO {
 }
 "#
     let out = check_via_cli(src, "e0566_msg_handler_row_{env.pid()}")
-    assert_eq(e0566_lines(out).len(), 0)
-    let rows = code_lines(out, "E0500")
-    assert_eq(rows.len(), 1)
-    assert_eq(error_count(out), 1)
-    assert(primary_at(rows.get(0).unwrap(), 21, 39), rows.get(0).unwrap())
+    assert_eq(error_count(out), 0)
 }
 
 test "the closures that a closure of an outer msg runs, when a nested msg runs it, charge no row" {

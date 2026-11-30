@@ -1535,6 +1535,18 @@ with stdin_from("1\n2") { /* code that reads stdin sees "1\n2" */ }
 - Use sites: `Cleanup[! FS.Delete]`, `Job[Int ! IO]`, `Cleanup[! _]` as a parameter (it is a source of `_`, so `fn f(c: Cleanup[! _]) -> Int` is valid). A bare `Cleanup` has the empty row, so its callbacks are pure.
 - A struct literal takes its slot from the rows of the closures in its fields: `Timer { every: 5, tick: fn(n) { io.println("{n}") } }` is a `Timer[! IO.Print]`. A fn with a `! _` parameter may return the slotted type, `fn cleanup(action: fn() -> Void ! _) -> Cleanup[! _]`, and the pass of a closure to it is not a call of the closure.
 - The call of a stored closure charges the slot row at that call: `(t.tick)(1)`, a call of `fn fire(t: Timer[! _]) ! _`, and a `with` on a `Cleanup[! R]` (it runs `exit`) are each charged `R`. So `with cleanup(fn() { let _ = fs.delete(path) })` in a `! IO` fn is `E0500` at the `with`, and a test is charged the `Process.Signal` of a `process.signal` cleanup.
+- A closure effect row is charged where the closure is called, or passed to a `! _` param or a built-in that runs it (`map`, `async.spawn`), never where it is written; the row stays on the closure type. A fn that makes a closure, returns it or stores it is not charged its row. A pass to a `! _` param is charged as the callee's `_`: E0500 "call to `apply` needs effect `IO.Print`, which `f` does not declare". A fn that calls its own `! _` fn param must have `_` in its row; one that only stores it (`fn job(f: fn() ! _) -> Job[! _]`) needs none (§4.15.5). A call of a fn value is E0500 (E0539 at a root such as `main`) at the call, with a label that gives the row and a note that names the closure binding and the op line:
+
+```blink
+fn make() -> (fn(Int) -> Int ! Counter.Inc) {
+    fn(x: Int) -> Int { counter.inc(x) }   // not charged here
+}
+fn main() {
+    let g = make()
+    io.println("{g(1)}")   // E0539 at g(1): `g` has the row `! Counter.Inc`
+}                          // note: `Counter.Inc` comes from `counter.inc` at app.bl:2:25, in the closure `make` returns
+```
+
 - A value never changes its row after it exists, and a list of slotted values never widens in place. A builder that adds a callback returns a new value with the union row: `std.http_server`'s `server_get(s, path, h)` returns a new `Server` with copied route lists, and `s` keeps its old row and its old routes. `server_serve(s)` is charged `Net.Listen, IO` and the slot of `s`, not the row of a route added later.
 - A fn type's row is part of the type. A fn value with an effect that the expected row lacks is `E0574 EffectMismatchInFnType`: `apply(logger, 42)` where `apply` takes `f: fn(Int) -> Int` and `logger` does `IO.Log`. A pure fn fits an effectful fn type, and `_` takes any row. In a parameter of a fn type the rule is reversed, and in a type argument (`List[fn() -> Int ! IO]`) the rows must match exactly. Widen the parameter to `! _` (and give the fn `! _`), give a struct a row slot, or remove the effect from the callback.
 - An impl method's row may not be wider than its trait method's row (`E0904 TraitContractEffectMismatch`). Give the trait method `! _` to let each impl choose.
