@@ -3745,6 +3745,27 @@ static inline int blink_f32_is_sign_negative(float v) {
     return (int)(blink_f32_to_bits(v) >> 31);
 }
 
+/* The total order blink_float_eq and blink_float_cmp give a Float, at binary32. A double
+   parameter would make each call widen its float. */
+static inline int blink_f32_eq(float a, float b) {
+    if (a != a) { return b != b; }
+    if (b != b) { return 0; }
+    return a == b;
+}
+
+static inline int blink_f32_cmp(float a, float b) {
+    int a_nan = (a != a);
+    int b_nan = (b != b);
+    if (a_nan || b_nan) { return a_nan - b_nan; }
+    if (a < b) { return -1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+static inline int blink_f32_is_nan(float v) {
+    return v != v;
+}
+
 BLINK_RT_FN int blink_str_contains(const char* s, const char* needle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_str_contains(const char* s, const char* needle) {
