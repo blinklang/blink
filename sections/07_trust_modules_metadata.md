@@ -5840,7 +5840,7 @@ type K = (Int, Str)
 //   `K` is another name for `(Int, Str)`
 //   help: `(Int, Str)` already has `Hash` and `Eq` (§3.8)
 //   help: for a distinct type, declare a newtype and put `@derive` on it:
-//         type K { key: (Int, Str) }
+//         type K { value: (Int, Str) }
 //   fix: delete the attribute line
 
 type Plain { x: Int }
