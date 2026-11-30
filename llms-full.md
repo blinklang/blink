@@ -170,6 +170,29 @@ pub fn read_line(f: File) -> Result[Str, FileError] {
 
 `Ptr[T]` accepts only FFI-valid pointee types (`E0810` otherwise, also inside aliases, fields, payloads, closure and trait signatures, and nested `Ptr[Ptr[T]]`). `Bool` is not a valid pointee. A field read through a `Ptr` types only when the pointee is an `@ffi.struct`.
 
+#### A `Ptr` at an `@ffi` call
+
+```blink
+@ffi.struct(header: "netinet/in.h", name: "sockaddr_in")
+type SockIn { sin_family: U16, sin_port: U16, sin_addr: U32, sin_zero: I64 }
+
+@ffi("connect", header: "sys/socket.h")
+@trusted(audit: "NET-CONNECT")
+fn c_connect(fd: I32, addr: Ptr[Void], len: U32) -> I32 ! () {}
+
+with ffi.scope() as scope {
+    let a4: Ptr[SockIn] = scope.alloc[SockIn]()
+    c_connect(-1, a4, 16)          // OK: Ptr[T] passes to Ptr[Void] at an @ffi call argument
+    let v: Ptr[Void] = a4          // E0300: a let, a field, a return and a non-@ffi call keep the types apart
+}
+```
+
+- Coercion: only at an argument of an `@ffi` call, one level deep. `Ptr[Ptr[U8]]` passes to `Ptr[Void]`, not to `Ptr[Ptr[Void]]`. E0601 reads the argument's own type.
+- Erase: the C call keeps the pointee type only for an `@ffi.struct` or `@ffi.opaque` pointee (`Ptr[SockIn]` is `struct sockaddr_in *`, `Ptr[Ptr[Sqlite3]]` is `sqlite3 **`). Every other pointee (`Void`, a scalar, a `Ptr` to these) is `void *` at every depth.
+- `name:` is the C type exactly as the header of every target spells it, and the compiler writes it as written. Write `@ffi.opaque(header: "stdio.h", name: "FILE")`, not `struct _IO_FILE` (glibc) or `struct __sFILE` (macOS).
+- E0861 ForeignPrototypeMismatch: `blink build`, `blink test` and `blink run` compile each `@ffi` call against its header's prototype (a `Ptr` to a different named C type, a wrong argument count) before the unit compile; exit 1 at the `@ffi` line. `blink check` does not run it.
+- A scalar or `Void` pointee is not checked: `Ptr[I32]` for a `time_t *` builds and can corrupt memory. `blink audit` marks each such param and result "pointee not checked against the header".
+
 ### @ffi.struct (C struct layout twin)
 
 ```blink

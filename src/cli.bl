@@ -4159,51 +4159,87 @@ fn remove_dep_line(content: Str, dep_name: Str) -> Str {
     sb.to_str()
 }
 
-fn ffi_collect_ptr_params(fn_node: Int) -> Str {
-    let params_sl = node_params(fn_node)
-    if params_sl == -1 {
-        return ""
-    }
-    let mut result = ""
+// The type an annotation writes with every layer, `Ptr[Ptr[U8]]` and not `Ptr[Ptr]`, or
+// `bare` when the node has no annotation.
+fn ffi_ann_text(ann: Int, bare: Str) -> Str {
+    if ann == -1 { return bare }
+    let name = node_name(ann)
+    let elems_sl = node_elements(ann)
+    if elems_sl == -1 || sublist_length(elems_sl) == 0 { return name }
+    let mut parts: List[Str] = []
     let mut i = 0
-    while i < sublist_length(params_sl) {
-        let p = sublist_get(params_sl, i)
-        let ptype = node_type_name(p)
-        if ptype == "Ptr" {
-            if result != "" {
-                result = result.concat(",")
+    while i < sublist_length(elems_sl) {
+        parts.push(ffi_ann_text(sublist_get(elems_sl, i), ""))
+        i = i + 1
+    }
+    "{name}[{parts.join(", ")}]"
+}
+
+// One Ptr param or Ptr result of an @ffi fn, as the audit lists it. `slot` is the param name,
+// or "return" for the result.
+type FfiPointee {
+    slot: Str
+    ty: Str
+    checked: Bool
+}
+
+// Whether the prototype test checks the pointee of the Ptr annotation `ann`. C keeps the
+// pointee type only when the innermost pointee is an @ffi.struct or @ffi.opaque type; every
+// other pointee crosses as `void *`, which C converts to any object pointer (§9.1.1).
+fn ffi_pointee_checked(ann: Int, named: Map[Str, Int]) -> Bool {
+    let mut cur = ann
+    while cur != -1 && node_name(cur) == "Ptr" {
+        let elems_sl = node_elements(cur)
+        if elems_sl == -1 || sublist_length(elems_sl) == 0 { return false }
+        cur = sublist_get(elems_sl, 0)
+    }
+    cur != -1 && named.contains_key(strip_module_qualifier(node_name(cur)))
+}
+
+fn ffi_pointees(fn_node: Int, named: Map[Str, Int]) -> List[FfiPointee] {
+    let mut out: List[FfiPointee] = []
+    let params_sl = node_params(fn_node)
+    if params_sl != -1 {
+        let mut i = 0
+        while i < sublist_length(params_sl) {
+            let p = sublist_get(params_sl, i)
+            if node_type_name(p) == "Ptr" {
+                let ann = node_type_ann(p)
+                out.push(FfiPointee { slot: node_name(p), ty: ffi_ann_text(ann, "Ptr"), checked: ffi_pointee_checked(ann, named) })
             }
-            let pname = node_name(p)
-            let mut full_type = "Ptr"
-            let pta = node_type_ann(p)
-            if pta != -1 {
-                let pelems_sl = node_elements(pta)
-                if pelems_sl != -1 && sublist_length(pelems_sl) > 0 {
-                    let inner = node_name(sublist_get(pelems_sl, 0))
-                    full_type = "Ptr[{inner}]"
-                }
-            }
-            result = result.concat("{pname}:{full_type}")
+            i = i + 1
+        }
+    }
+    if node_return_type(fn_node) == "Ptr" {
+        let ann = node_type_ann(fn_node)
+        out.push(FfiPointee { slot: "return", ty: ffi_ann_text(ann, "Ptr"), checked: ffi_pointee_checked(ann, named) })
+    }
+    out
+}
+
+fn ffi_pointees_json(ps: List[FfiPointee]) -> Str {
+    let mut parts: List[Str] = []
+    for p in ps {
+        parts.push("\{\"slot\":\"{p.slot}\",\"type\":\"{json_escape(p.ty)}\",\"pointee_checked\":{p.checked}}")
+    }
+    "\"pointees\":[{parts.join(",")}]"
+}
+
+// The names of every top-level @ffi.struct and @ffi.opaque type: the pointees that keep their
+// C type at the call.
+fn collect_ffi_named_type_names(program: Int) -> Map[Str, Int] {
+    let mut set: Map[Str, Int] = Map()
+    let types_sl = node_fields(program)
+    if types_sl == -1 { return set }
+    let mut i = 0
+    while i < sublist_length(types_sl) {
+        let td = sublist_get(types_sl, i)
+        if get_annotation(td, "ffi.opaque") != -1 || get_annotation(td, "ffi.struct") != -1 {
+            set.insert(node_name(td), 1)
         }
         i = i + 1
     }
-    result
-}
-
-fn ffi_ptr_return(fn_node: Int) -> Str {
-    let ret = node_return_type(fn_node)
-    if ret == "Ptr" {
-        let ret_ann = node_type_ann(fn_node)
-        if ret_ann != -1 {
-            let relems_sl = node_elements(ret_ann)
-            if relems_sl != -1 && sublist_length(relems_sl) > 0 {
-                let inner = node_name(sublist_get(relems_sl, 0))
-                return "Ptr[{inner}]"
-            }
-        }
-        return "Ptr"
-    }
-    ""
+    set
 }
 
 // Collect the names of every top-level @ffi.opaque handle type in the program.
@@ -4768,6 +4804,8 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
     // that produces (opaque return) or consumes (opaque param) a handle.
     let opaque_set = collect_opaque_type_names(program)
     let mut oc: List[OpaqueCrossing] = []
+    let named_pointees = collect_ffi_named_type_names(program)
+    let mut pointees_list: List[List[FfiPointee]] = []
 
     // @ffi DISCOVERY is intentionally top-level-only: validate_ffi_fn (typecheck)
     // and codegen lower @ffi over top-level fns alone — no path lowers @ffi on an
@@ -4808,13 +4846,22 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
 
             effects_list.push(collect_effects(fn_node))
 
-            let ptrs = ffi_collect_ptr_params(fn_node)
+            let pointees = ffi_pointees(fn_node, named_pointees)
+            pointees_list.push(pointees)
+            let mut ptr_parts: List[Str] = []
+            let mut ptr_ret = ""
+            for pt in pointees {
+                if pt.slot == "return" {
+                    ptr_ret = pt.ty
+                } else {
+                    ptr_parts.push("{pt.slot}:{pt.ty}")
+                }
+            }
+            let ptrs = ptr_parts.join(",")
             ptr_params_list.push(ptrs)
             if ptrs != "" {
                 ptr_param_count = ptr_param_count + 1
             }
-
-            let ptr_ret = ffi_ptr_return(fn_node)
             ptr_returns.push(ptr_ret)
             if ptr_ret != "" {
                 ptr_ret_count = ptr_ret_count + 1
@@ -5020,6 +5067,7 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             if ptr_ret != "" {
                 out = out.concat(",\"ptr_return\":\"{ptr_ret}\"")
             }
+            out = out.concat(",{ffi_pointees_json(pointees_list.get(k).unwrap())}")
             out = out.concat(",\"file\":\"{file}\",\"line\":{line}}")
             k = k + 1
         }
@@ -5085,6 +5133,11 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             }
             if ptr_ret != "" {
                 io.println("    ptr return: {ptr_ret}")
+            }
+            for p in pointees_list.get(k).unwrap() {
+                if !p.checked {
+                    io.println("      {p.slot}: {p.ty}  pointee not checked against the header")
+                }
             }
             io.println("")
             k = k + 1
