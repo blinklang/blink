@@ -3781,6 +3781,9 @@ type CallFacts {
     // The static calls whose head means a compiler-known type in the module that writes them.
     // A later pass cannot ask the name again, as a namesake elsewhere shadows it by module.
     builtin_heads: Set[Int]
+    // The calls through a type parameter's bound that each instance answers with its derive,
+    // for a trait with no declaration to give the call a signature or a row.
+    derived_bound_calls: Set[Int]
     // A built-in static named as a value (`List.new`), as "{owner}.{name}". It has no
     // declaration for tc_global_read_decl to hold.
     builtin_static_reads: Map[Int, Str]
@@ -3890,7 +3893,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -11374,7 +11377,7 @@ fn register_derive_method_sigs(program: Int) {
         if ttid != -1 {
             let self_t = derive_self_tid(td, ttid)
             if tc_decl_derives(td, "Serialize") != 0 {
-                register_derive_method_sig(tname, "to_json", [ttid], TYPE_STR)
+                register_derive_method_sig(tname, "to_json", [ttid], derived_to_json_tid())
             }
             if tc_decl_derives(td, "Deserialize") != 0 {
                 register_derived_static_sig(tname, "from_json", [TYPE_STR], make_result_type(self_t, TYPE_STR), td)
@@ -23165,7 +23168,7 @@ fn tc_flush_unresolved_methods(type_qualified: Bool) ! Diag.Report {
         }
         let before = diag_entry_count()
         let reported_later = tc_unclaimed_receiver_is_named(tc_lookup_node_tid(node_obj(n))) != 0
-        if !reported_later && !tc_call_decl.contains_key(n) && tc_receiver_call_has_no_report(n) == 0 {
+        if !reported_later && !tc_call_decl.contains_key(n) && !tc_calls.derived_bound_calls.contains(n) && tc_receiver_call_has_no_report(n) == 0 {
             let m = node_method(n)
             if type_qualified {
                 tc_report_unknown_type_qualified_call(n, m)
@@ -37724,6 +37727,23 @@ fn tc_trait_method(tr: Str) -> Str {
     }
 }
 
+// `x.to_json()` on a type parameter bounded by Serialize. Serialize has no declaration to give
+// the call a signature, so it is the derived method's, and each instance calls its own derive.
+fn tc_derived_bound_to_json(node: Int, tv_name: Str, args_sl: Int) -> Int ! TypeCheck.Report, Diag.Report {
+    tc_calls.derived_bound_calls.insert(node)
+    let got = if args_sl != -1 { sublist_length(args_sl) } else { 0 }
+    if got != 0 {
+        tc_error_at("method `{tv_name}.to_json` expects 0 argument(s), got {got}", node)
+        return tc_error_recovery_tid()
+    }
+    derived_to_json_tid()
+}
+
+// The type a derived to_json answers with.
+fn derived_to_json_tid() -> Int {
+    TYPE_STR
+}
+
 // The derivable trait whose derive writes `method`, or "".
 fn tc_derived_method_trait(method: Str) -> Str {
     match method {
@@ -41156,6 +41176,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let binds = tc_bound_call_binds(obj_t, found, bound_args)
                     if bound_args.len() > 0 { tc_method_calls.bound_args.insert(node, bound_args) }
                     return tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, args_sl, 1, binds)
+                }
+                if qual_trait == "" && method == "to_json" && tc_pipe_has(tv_traits, "Serialize") != 0 {
+                    return tc_derived_bound_to_json(node, tv_name, args_sl)
                 }
                 // The bound is the whole licence, so a method none of its traits declares is
                 // refused here, in the generic body, not at each instance. Only a guarantee
@@ -53016,6 +53039,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             let tr = tc_call_trait_head(node) ?? (if conv != "" { conv } else if core != "" { core } else { head })
             if tc_trait_is_compiler_known(tr) { return CallReach.BuiltinMethod }
         }
+        if tc_calls.derived_bound_calls.contains(node) { return CallReach.Derived }
         let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(obj)))
         if recv >= 0 && tc_tid_is_no_info(recv) == 0 {
             let rk = tc_tid_kind(recv)
