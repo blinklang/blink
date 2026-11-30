@@ -55388,8 +55388,65 @@ fn tc_er_walk_methods(program: Int, owners: Int, msg_ran: Set[Int], assigns: Map
     }
 }
 
-// Test blocks are not walked: whether a test body holds every effect, as `main` does, is
-// still open with the owner.
+// Code that is not in a fn body has no row of its own to charge, but a closure in it with a
+// written row still has a signature. This walk charges nothing and checks each such closure
+// against its row. A closure with no written row takes its body's row, so the walk only looks
+// inside it for more closures.
+fn tc_er_walk_unrowed(program: Int, node: Int, owner: ErOwner, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    if node < 0 { return }
+    // A default is const, and its declaration checks it.
+    if tc_is_default_fill(node) { return }
+    let k = node_kind(node)
+    // A closure that a trace `msg` runs is checked by the msg rule (§8.15.7), not by its row.
+    if k == NodeKind.Closure && node_effects(node) != -1 && !owner.msg_ran.contains(node) { tc_er_check_closure_row(program, node, owner, kids) }
+    let base = kids.len()
+    node_push_value_child_ids(node, kids)
+    let end = kids.len()
+    let mut i = base
+    while i < end {
+        let c = kids.get(i).unwrap()
+        // An op of a handler literal has the clause row, which is its body's, so it is
+        // searched as a closure with no written row is.
+        if k == NodeKind.HandlerExpr && node_kind(c) == NodeKind.FnDef {
+            tc_er_walk_unrowed(program, node_body(c), owner, kids)
+        } else {
+            tc_er_walk_unrowed(program, c, owner, kids)
+        }
+        i = i + 1
+    }
+    while kids.len() > base {
+        let _ = kids.pop()
+    }
+}
+
+// A test block is a root (§2.20), but the root walk charges a closure where it is written, so
+// a closure written outside a `with` and called inside it would be charged without that
+// `with`. So a test body gets only the closure check.
+fn tc_er_walk_tests(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    let tests = node_captures(program)
+    if tests == -1 { return }
+    let mut t = 0
+    while t < sublist_length(tests) {
+        let tb = sublist_get(tests, t)
+        tc_er_walk_unrowed(program, node_body(tb), ErOwner { name: "test \"{node_str_val(tb)}\"", decl: tb, default_body: false, msg_ran: msg_ran, assigns: assigns, root: true, hook: hook, collect: false, missed: [], misses: [] }, kids)
+        t = t + 1
+    }
+}
+
+// A module-level initializer runs no code (§2.12.1), so it has no row to charge: one that
+// would run code is NonInitExpr (E1129) by that rule, not an effect error. A fn literal in it
+// is checked as any fn is.
+fn tc_er_walk_module_lets(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    let lets = node_stmts(program)
+    if lets == -1 { return }
+    let mut i = 0
+    while i < sublist_length(lets) {
+        let l = sublist_get(lets, i)
+        tc_er_walk_unrowed(program, node_value(l), ErOwner { name: node_name(l), decl: l, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
+        i = i + 1
+    }
+}
+
 fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.Resolve, Diag.Report {
     let mut kids: List[Int] = []
     let assigns = tc_tm_assigns()
@@ -55404,6 +55461,8 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
     }
     tc_er_walk_methods(program, node_methods(program), msg_ran, assigns, hook, kids)
     tc_er_walk_methods(program, node_arms(program), msg_ran, assigns, hook, kids)
+    tc_er_walk_tests(program, msg_ran, assigns, hook, kids)
+    tc_er_walk_module_lets(program, msg_ran, assigns, hook, kids)
     tc_er_check_impl_rows(program)
     tc_er_check_impl_state(program, assigns)
     tc_su_check(program, assigns)

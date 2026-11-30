@@ -437,6 +437,160 @@ test "a closure with no written row takes the row of its body" {
     must_be_clean(out, "a closure with no row")
 }
 
+// A module-level initializer runs nothing, but a fn literal in it is still a fn: its body is
+// checked against its written row as any fn body is (§2.12.1).
+test "a module-level fn literal whose body does more than its written row is E0500" {
+    let out = compile_test_helpers.compile_and_capture(#"let g = fn() -> Int ! IO.Print {
+    let _ = env.var("X")
+    1
+}
+
+fn main() {
+    io.println("{g()}")
+}
+"#, "fn_row_module_literal_over_row")
+    must_hold(out, "\"code\":\"E0500\"", "an op outside the literal's row")
+    must_hold(out, "`env.var` requires effect `Env.Read`", "the label names the op")
+    must_hold(out, "the closure declares `IO.Print`", "the note names the literal's row")
+    must_hold(out, "\"line\":2,\"col\":13", "the error is at the op")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+}
+
+test "a written-row closure nested in a module-level fn literal with no row is checked" {
+    let out = compile_test_helpers.compile_and_capture(#"let g = fn() -> Int {
+    let h = fn() -> Int ! IO.Log {
+        io.println("x")
+        1
+    }
+    h()
+}
+
+fn main() {
+    io.println("{g()}")
+}
+"#, "fn_row_module_literal_nested_over_row")
+    must_hold(out, "\"code\":\"E0500\"", "an op outside the nested closure's row")
+    must_hold(out, "the closure declares `IO.Log`", "the note names the nested row")
+    must_hold(out, "\"line\":3,\"col\":9", "the error is at the op")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+}
+
+// The body of a literal with no row is its row, so the initializer is not charged for it.
+test "a module-level fn literal inside its written row, or with no row, is clean" {
+    let out = compile_test_helpers.compile_and_capture(#"let g = fn() -> Int ! IO.Print, Env.Read {
+    let _ = env.var("X")
+    io.println("x")
+    1
+}
+
+let k = fn() -> Int {
+    io.println("y")
+    2
+}
+
+fn main() {
+    io.println("{g() + k()}")
+}
+"#, "fn_row_module_literal_in_row")
+    must_be_clean(out, "literals that do only what their rows hold")
+}
+
+// A test block holds every built-in effect, but a closure in it with a written row still holds
+// only that row (§2.20).
+test "a closure in a test block whose body does more than its written row is E0500" {
+    let out = compile_test_helpers.compile_and_capture(#"test "over" {
+    let g = fn() -> Int ! IO.Print {
+        let _ = env.var("X")
+        1
+    }
+    assert_eq(g(), 1)
+}
+"#, "fn_row_test_closure_over_row")
+    must_hold(out, "\"code\":\"E0500\"", "an op outside the closure's row")
+    must_hold(out, "`env.var` requires effect `Env.Read`", "the label names the op")
+    must_hold(out, "the closure declares `IO.Print`", "the note names the closure's row")
+    must_hold(out, "\"line\":3,\"col\":17", "the error is at the op")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+}
+
+test "a closure in a handler op in a test block is checked against its written row" {
+    let out = compile_test_helpers.compile_and_capture(#"effect Ee {
+    effect Op { fn op(x: Int) -> Int }
+}
+
+test "op" {
+    with handler Ee.Op {
+        fn op(x: Int) -> Int {
+            let g = fn() -> Int ! IO.Log {
+                io.println("x")
+                x
+            }
+            g()
+        }
+    } {
+        assert_eq(ee.op(1), 1)
+    }
+}
+"#, "fn_row_test_handler_op_closure_over_row")
+    must_hold(out, "\"code\":\"E0500\"", "an op outside the closure's row")
+    must_hold(out, "the closure declares `IO.Log`", "the note names the closure's row")
+    must_hold(out, "\"line\":9,\"col\":17", "the error is at the op")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+}
+
+// The help is code to paste, so it spells an imported effect as the test's module does.
+test "a closure in a test block names an imported effect as the test's module spells it" {
+    let out = compile_test_helpers.compile_xmod_capture(#"import rowlog
+
+test "spelling" {
+    let c = fn() -> Int ! IO.Print {
+        rowlog.go()
+    }
+    assert_eq(c(), 1)
+}
+"#, "rowlog", #"pub effect Logx {
+    effect W { fn w() -> Int }
+}
+
+pub fn go() -> Int ! Logx.W {
+    logx.w()
+}
+"#, "fn_row_test_closure_imported_effect")
+    must_hold(out, "\"code\":\"E0500\"", "an imported effect outside the closure's row")
+    must_hold(out, "requires effect `rowlog.Logx.W`", "the label spells the effect with its module")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+}
+
+// A closure that a trace `msg` runs gets the msg rule's report, not a second one for its row.
+test "a written-row closure that a trace msg in a test block runs is reported once" {
+    let out = compile_test_helpers.compile_and_capture(#"test "msg" {
+    trace.log("ch", "{fn() -> Int ! IO.Print {
+        let _ = env.var("N")
+        1
+    }()}")
+}
+"#, "fn_row_test_trace_msg_closure")
+    assert_eq(count(out, "\"severity\":\"error\""), 1)
+    assert(!out.contains("\"code\":\"E0500\""), "the msg rule reports the site, got {out}")
+}
+
+test "a test block that performs built-in effects, with a closure inside its row, is clean" {
+    let out = compile_test_helpers.compile_and_capture(#"test "in row" {
+    let g = fn() -> Int ! IO.Print, Env.Read {
+        let _ = env.var("X")
+        1
+    }
+    let k = fn() -> Int {
+        let _ = env.var("Y")
+        2
+    }
+    io.println("direct")
+    assert_eq(g() + k(), 3)
+}
+"#, "fn_row_test_closure_in_row")
+    must_be_clean(out, "a test body and closures inside their rows")
+}
+
 // A written `fn() -> Int` keeps a row key of its own, so that a row check can tell it from a
 // type whose row the checker does not know. The key must not split the type.
 test "a written pure fn type and an inferred one share one generic instance" {
