@@ -4021,13 +4021,6 @@ BLINK_RT_FN int64_t blink_fs_stat(const char* path, blink_bytes* out) {
 
 /* ── Process info ───────────────────────────────────────────────────── */
 
-BLINK_RT_FN int64_t blink_getpid(void);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_getpid(void) {
-    return (int64_t)getpid();
-}
-#endif
-
 /* The running executable, absolute, with every symlink resolved; "" when the host does not
    say. Asked of the OS in process: argv[0] can name anything, and `readlink -f` is missing
    on macOS before 12.3. */
@@ -5231,15 +5224,6 @@ BLINK_UNUSED static blink_time_vtable blink_time_vtable_default = {
     blink_time_default_sleep,
     blink_time_default_monotonic
 };
-
-BLINK_RT_FN int64_t blink_time_ms(void);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
-}
-#endif
 
 /* ── Env ────────────────────────────────────────────────────────────── */
 /* One slot per operation of §4.4.3, each typed as the C of a handler clause for it, so a

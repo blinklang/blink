@@ -570,8 +570,8 @@ let text = #"{{x}}"#                    // a lone { is text: "{{x}}"
 | `todo()` | Never | Mark unfinished code; panics; warns `W0703` |
 | `unreachable()` | Never | Mark code that must not run; panics |
 | ~~`arg_count()`~~, ~~`get_arg(idx)`~~ | — | **Removed** — use `env.args()` (effect `Env.Read`), which returns `List[Str]`; a bare call is E0504 |
-| `time_ms()` | Int | Current time in milliseconds |
-| `getpid()` | Int | Process ID. Skips any `Env` handler; use `env.pid()` (effect `Env.Read`). `getpid` will be removed in a later release |
+| ~~`time_ms()`~~ | — | **Removed** — use `time.monotonic()` (effect `Time.Read`), which returns a `Monotonic`; `b.since(a).to_ms()` gives the milliseconds between two readings, and `time.read().to_unix_ms()` a timestamp; a bare call is E0504 |
+| ~~`getpid()`~~ | — | **Removed** — use `env.pid()` (effect `Env.Read`); a bare call is E0504 |
 | `str_from_code_point(n)` | Str | Convert char code to 1-char string (was `str_from_char_code`) |
 | `unix_socket_listen(path)` | Int | Listen on Unix domain socket; -1 on failure, and for a path longer than a socket address holds (107 bytes on Linux) |
 | `unix_socket_connect(path)` | Int | Connect to Unix domain socket; -1 on failure, and for a path longer than a socket address holds |

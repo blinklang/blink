@@ -1,0 +1,74 @@
+// getpid, time_ms and the raw Unix socket free functions are removed free functions
+// (sections/04_effects.md *Removed free functions*): a call to one is E0504 with a fix that names
+// the handle operation or the std.net call and its effect. They must not reach the runtime, because
+// a runtime call skips any installed `Env`, `Time` or `Net` handler. A program's own fn with one
+// of these names still compiles and is called.
+
+import removed_fn_test_helpers.{probe, assert_machine_row, assert_suggestion_row}
+import compile_test_helpers
+
+fn probe_src() -> Str {
+    #"fn calls(p: Str) ! Env, Time, Net {
+    let _ = getpid()  // E_GETPID
+    let _ = time_ms()  // E_TIME_MS
+    let _ = unix_socket_listen(p)  // E_LISTEN
+    let _ = unix_socket_accept(3)  // E_ACCEPT
+    let _ = unix_socket_accept_timeout(3, 50)  // E_ACCEPT_TIMEOUT
+    let _ = unix_socket_connect(p)  // E_CONNECT
+    let _ = socket_read_line(3)  // E_READ_LINE
+    let _ = socket_write(3, "x")  // E_WRITE
+    unix_socket_close(3)  // E_CLOSE
+}
+
+fn main() {}
+"#
+}
+
+let SOCKETS = "a Unix socket is a value of `std.net`, not a file descriptor number (§4.4.6)"
+let STREAM_EFFECTS = "`Net.Connect` (`Net.Listen` on a `UnixConn`)"
+
+test "getpid is E0504 with env.pid as the callee fix" {
+    let _p = probe("build/tc_removed_pid_clock_socket_src.bl", probe_src())
+    assert_machine_row(probe_src(), "E_GETPID", "getpid", 13, "the process id comes from the `env` handle", "env.pid", "`env.pid` needs `Env.Read` in the effect row")
+}
+
+test "time_ms is E0504 with time.monotonic() as a suggestion" {
+    let _p = probe("build/tc_removed_pid_clock_socket_src.bl", probe_src())
+    assert_suggestion_row(probe_src(), "E_TIME_MS", "time_ms", 13, "the clock is read through the `time` handle, and `time.read().to_unix_ms()` gives a timestamp", "time.monotonic()", "`time.monotonic` needs `Time.Read` in the effect row and returns `Monotonic`")
+}
+
+test.failing(
+    "unix_socket_listen and unix_socket_connect are E0504 with the std.net callee fix",
+    reason: "the compiler's daemon still calls these as runtime builtins, and they leave the name table only once it moves to std.net, so a call still resolves to the builtin and is no E0504",
+) {
+    let _p = probe("build/tc_removed_pid_clock_socket_src.bl", probe_src())
+    assert_machine_row(probe_src(), "E_LISTEN", "unix_socket_listen", 13, SOCKETS, "unix_listen", "`unix_listen` needs `Net.Listen` in the effect row and returns `Result[UnixListener, NetError]`")
+    assert_machine_row(probe_src(), "E_CONNECT", "unix_socket_connect", 13, SOCKETS, "unix_connect", "`unix_connect` needs `Net.Connect` in the effect row and returns `Result[UnixStream, NetError]`")
+}
+
+test.failing(
+    "the socket free fns that become methods are E0504 with the method as a suggestion",
+    reason: "the compiler's daemon still calls these as runtime builtins, and they leave the name table only once it moves to std.net, so a call still resolves to the builtin and is no E0504",
+) {
+    let _p = probe("build/tc_removed_pid_clock_socket_src.bl", probe_src())
+    assert_suggestion_row(probe_src(), "E_ACCEPT", "unix_socket_accept", 13, SOCKETS, "listener.accept()", "`UnixListener.accept` needs `Net.Listen` in the effect row and returns `Result[UnixConn, NetError]`")
+    assert_suggestion_row(probe_src(), "E_ACCEPT_TIMEOUT", "unix_socket_accept_timeout", 13, "{SOCKETS}; `-1` after the wait ran out is now `Ok(None)`, so that case needs no `Err` arm", "listener.accept_timeout(Duration.ms(ms))", "`UnixListener.accept_timeout` needs `Net.Listen` in the effect row and returns `Result[UnixConn?, NetError]`")
+    assert_suggestion_row(probe_src(), "E_READ_LINE", "socket_read_line", 13, SOCKETS, "stream.read_line()", "`UnixStream.read_line` needs {STREAM_EFFECTS} in the effect row and returns `Result[Str?, NetError]`")
+    assert_suggestion_row(probe_src(), "E_WRITE", "socket_write", 13, SOCKETS, "stream.write(x)", "`UnixStream.write` needs {STREAM_EFFECTS} in the effect row and returns `Result[(), NetError]`")
+    assert_suggestion_row(probe_src(), "E_CLOSE", "unix_socket_close", 5, SOCKETS, "stream.close()", "`UnixStream.close` needs {STREAM_EFFECTS} in the effect row")
+}
+
+test "a program's own fn getpid, time_ms and socket_write still compile and are called" {
+    let src = #"
+fn getpid() -> Int { 41 }
+fn time_ms() -> Int { 7 }
+fn socket_write(fd: Int, s: Str) -> Int { fd + s.len() }
+
+fn main() ! IO {
+    io.println("{getpid()} {time_ms()} {socket_write(2, "abc")}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "removed_pid_clock_socket_own_fn")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "41 7 5\n")
+}
