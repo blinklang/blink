@@ -1,0 +1,153 @@
+// The handle-op-decls gate of `task ci`: every handle op the compiler knows is an operation of
+// an effect declared in sections/04_effects.md (§4.4, "Every handle op is in a declaration").
+// The op list is read from the compiler and the spec is read as text, so an op that either
+// side adds fails here. The handles come from the compiler's built-in effect table, so a new
+// handle is checked too. `trace.log` and `ffi.scope` belong to no effect, so their handles
+// are not checked.
+//
+// A program and not a corpus test: the spec leads the compiler, so the corpus does not link
+// sections/, and the spec checks run beside it, as spec-refs does.
+//
+//   build/gen1/bin/blink run scripts/check_handle_op_decls.bl   (from the repo root)
+//
+// Exit 0 when every op is declared, 1 when an op is missing or an exception is stale, 2 when
+// the check cannot run (no spec, or too few ops read to vouch for the result).
+
+import typecheck.{intrinsic_method_names, io_caller_op}
+import builtin_effects.{builtin_effect_tree_roots, builtin_effect_handle}
+import std.fs
+
+const SPEC: Str = "sections/04_effects.md"
+
+type KnownGap {
+    site: Str
+    reason: Str
+}
+
+// Ops the spec does not declare yet, each with its open question. An entry that is no longer
+// missing fails the check, so the list cannot outlive its gap.
+fn known_gaps() -> List[KnownGap] {
+    [
+        KnownGap {
+            site: "async.spawn",
+            reason: "Async is a leaf effect with no declared operation; the spec question is open",
+        },
+    ]
+}
+
+// The ops that the spec declares for effect `root` in sections/04_effects.md, in the three
+// forms it uses: a `fn` line inside a top-level `effect Root {` block (a trailing comment is
+// allowed; sub-effect blocks nest in it; the next `}` at column 0 closes it), a `fn` signature
+// in the second cell of a `Root.Sub` table row, and a `handle.op` operation table row as in
+// §4.4.5.
+fn declared_ops(spec: Str, root: Str, handle: Str) -> List[Str] {
+    let mut ops: List[Str] = []
+    let mut inside = false
+    let open = "effect {root} \{"
+    let open_all = "@handle_all {open}"
+    let row_prefix = "| `{handle}."
+    for line in spec.lines() {
+        let code = without_comment(line)
+        if code == open || code == open_all {
+            inside = true
+        } else if inside && line == "}" {
+            inside = false
+        } else if inside {
+            let t = line.trim()
+            if t.starts_with("fn ") { ops.push(op_name(t.substring(3, t.len()))) }
+        } else if line.starts_with("| `{root}.") {
+            let cells = line.split("|")
+            if cells.len() > 2 {
+                let sig = cells.get(2).unwrap().trim()
+                if sig.starts_with("`fn ") { ops.push(op_name(sig.substring(4, sig.len()))) }
+            }
+        } else if line.starts_with(row_prefix) {
+            // Only an operation table row counts: the signature cell spells the same call
+            // and the effect cell names this effect. A caller table or a removed-names table
+            // also has `handle.name` rows, and those names are no operations.
+            let cells = line.split("|")
+            if cells.len() > 3 {
+                let cell = cells.get(1).unwrap().trim()
+                let op = op_name(cell.substring(handle.len() + 2, cell.len()))
+                let sig = cells.get(2).unwrap().trim()
+                let eff = cells.get(3).unwrap().trim()
+                let in_root = eff == "`{root}`" || eff.starts_with("`{root}.")
+                if sig.starts_with("`{handle}.{op}(") && in_root { ops.push(op) }
+            }
+        }
+    }
+    ops
+}
+
+// The line up to a `//` comment, with no trailing space. Column 0 stays, so a nested
+// `effect Time {` (such as a sub-effect of another effect) does not open a block.
+fn without_comment(line: Str) -> Str {
+    match line.index_of("//") {
+        Some(i) => line.substring(0, i).trim_right()
+        None => line
+    }
+}
+
+// The name that a signature or a call starts with, up to its `(` or its closing backtick.
+fn op_name(text: Str) -> Str {
+    let mut end = text.len()
+    match text.index_of("(") {
+        Some(i) => { end = i }
+        None => {}
+    }
+    match text.index_of("`") {
+        Some(i) => { if i < end { end = i } }
+        None => {}
+    }
+    text.substring(0, end)
+}
+
+fn main() {
+    let spec = match fs.read(SPEC) {
+        Ok(s) => s
+        Err(_) => {
+            io.eprintln("handle-op-decls: cannot read {SPEC} (run from the repo root)")
+            env.exit(2)
+        }
+    }
+    let gaps = known_gaps()
+    let mut gap_sites: List[Str] = []
+    for g in gaps { gap_sites.push(g.site) }
+    let mut seen_gaps: List[Str] = []
+    let mut bad = 0
+    let mut checked = 0
+    for root in builtin_effect_tree_roots() {
+        let handle = builtin_effect_handle(root)
+        if handle == "" { continue }
+        let declared = declared_ops(spec, root, handle)
+        for method in intrinsic_method_names(handle) {
+            let op = if handle == "io" { io_caller_op(method) } else { method }
+            checked = checked + 1
+            let site = "{handle}.{method}"
+            if declared.contains(op) { continue }
+            if gap_sites.contains(site) {
+                seen_gaps.push(site)
+            } else {
+                io.println("{SPEC}: {site} (op {op}) -> no declaration under effect {root}")
+                bad = bad + 1
+            }
+        }
+    }
+    for g in gaps {
+        if seen_gaps.contains(g.site) {
+            io.println("known gap: {g.site} -> {g.reason}")
+        } else {
+            io.println("{SPEC}: {g.site} -> stale exception: it is no longer missing; remove it from known_gaps")
+            bad = bad + 1
+        }
+    }
+    if checked <= 20 {
+        io.eprintln("handle-op-decls: read only {checked} ops from the compiler; cannot vouch for the result")
+        env.exit(2)
+    }
+    if bad > 0 {
+        io.println("handle-op-decls: FAIL {bad}")
+        env.exit(1)
+    }
+    io.println("handle-op-decls: ok ({checked} ops)")
+}
