@@ -115,7 +115,7 @@ test "parentheses around one type are grouping, not a 1-tuple" {
     must_be_clean(out, "`(Int)` is `Int`")
 }
 
-test "a row on a fn type does not change which values it accepts yet" {
+test "a rowful fn type in a type argument does not meet a rowless one, since rows there match exactly" {
     let out = compile_test_helpers.compile_and_capture(shout_src(#"type E[T] { L(T), N }
 
 fn take(e: E[fn(Int) -> Int]) -> Int {
@@ -129,8 +129,10 @@ fn main() {
     let a: E[fn(Int) -> Int ! IO.Print] = E.L(double)
     io.println("{take(a)}")
 }
-"#), "fn_row_comparison_off")
-    must_be_clean(out, "a rowful fn type nested in a type argument meets a rowless one")
+"#), "fn_row_comparison_exact")
+    must_hold(out, "\"code\":\"E0574\"", "a rowful fn type nested in a type argument meets a rowless one")
+    must_hold(out, "rows inside a type argument must match", "the label says why")
+    assert_eq(count(out, "\"severity\":\"error\""), 1, out)
 }
 
 test "a comma after a bare row in a parameter list is E1136" {
@@ -433,4 +435,248 @@ test "a closure with no written row takes the row of its body" {
 }
 "#, "fn_row_closure_no_row")
     must_be_clean(out, "a closure with no row")
+}
+
+// A written `fn() -> Int` keeps a row key of its own, so that a row check can tell it from a
+// type whose row the checker does not know. The key must not split the type.
+test "a written pure fn type and an inferred one share one generic instance" {
+    let src = #"fn keep[T](x: T) -> T { x }
+
+fn one() -> Int { 1 }
+
+fn main() {
+    let w: fn() -> Int = one
+    let i = fn() -> Int { 2 }
+    let a = keep(w)
+    let b = keep(i)
+    let c = keep(one)
+    io.println("{a() + b() + c()}")
+}
+"#
+    let c = compile_test_helpers.compile_and_emit_c(src, "fn_row_written_pure_identity_c")
+    let names = compile_test_helpers.mono_fn_names(c, "keep")
+    assert(names.len() == 1, "want one keep instance, got {names.len()}")
+    let r = compile_test_helpers.compile_and_run(src, "fn_row_written_pure_identity")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), "4")
+}
+
+// Each place a fn value meets a fn type compares their rows (§4.15.1): an effectful value in a
+// pure fn type is EffectMismatchInFnType (E0574). A parameter of a fn type runs the other way,
+// and rows inside a type argument must match exactly.
+fn row_src(rest: Str) -> Str {
+    #"fn pure_f() -> Int { 1 }
+
+fn eff_f() -> Int ! IO.Log {
+    io.log("eff")
+    2
+}
+
+fn run_pure(cb: fn() -> Int) -> Int { cb() }
+
+fn run_any(cb: fn() -> Int ! IO.Log) -> Int ! IO.Log { cb() }
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+
+fn take_opt(o: Option[fn() -> Int]) -> Int { 0 }
+
+fn take_tup(t: (fn() -> Int, Int)) -> Int { 0 }
+
+type Box { f: fn() -> Int }
+
+type Act {
+    Run { f: fn() -> Int }
+    Stop
+}
+
+"#.concat(rest)
+}
+
+// `row_src` puts 24 lines before `rest`, so line 25 is the first line of `rest`.
+fn must_be_one_e0574(out: Str, label: Str) {
+    must_hold(out, "\"code\":\"E0574\"", label)
+    assert_eq(count(out, "\"severity\":\"error\""), 1, "{label}: one error, got {out}")
+}
+
+test "an effectful named fn passed to a pure callback parameter is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let logger = fn(n: Int) -> Int ! IO.Log {
+        io.log("got {n}")
+        n
+    }
+    let _ = apply(logger, 42)
+}
+"#), "fn_row_e0574_apply")
+    must_be_one_e0574(out, "a closure with a written row into a pure parameter")
+    must_hold(out, "expected pure `fn(Int) -> Int`, found `fn(Int) -> Int ! IO.Log`", "the label")
+    must_hold(out, "`apply` requires a pure callback", "the note names the callee")
+    must_hold(out, "write `fn apply(f: fn(Int) -> Int ! _, x: Int) -> Int ! _` (§4.15.2)", "the help gives the full signature")
+}
+
+test "an inferred closure row that a pure parameter does not admit is E0574 with the op" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let _ = apply(fn(n) {
+        io.log("got {n}")
+        n
+    }, 42)
+}
+"#), "fn_row_e0574_inferred")
+    must_be_one_e0574(out, "an inferred closure row")
+    must_hold(out, "adds `IO.Log`", "a note names the op that adds the effect")
+}
+
+test "an effectful fn in a pure let annotation is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let g: fn() -> Int = eff_f
+    let _ = g
+}
+"#), "fn_row_e0574_let")
+    must_be_one_e0574(out, "let")
+    must_hold(out, "\"line\":26,\"col\":26", "the error is at the value")
+    must_hold(out, "`g` is declared as pure `fn() -> Int`", "the note names the binding")
+}
+
+test "a fn that calls its callback as pure in a type with an effectful parameter is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let s: fn(fn() -> Int ! IO.Log) -> Int = run_pure
+    let _ = s
+}
+"#), "fn_row_e0574_contra")
+    must_be_one_e0574(out, "a parameter runs the other way")
+    must_hold(out, "calls its callback as pure", "the label says why")
+}
+
+test "an effectful fn in a pure parameter of a fn type is clean" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let a: fn(fn() -> Int) -> Int ! IO.Log = run_any
+    let _ = a
+    let _ = run_any(pure_f)
+}
+"#), "fn_row_e0574_contra_ok")
+    must_be_clean(out, "a pure callback type in a parameter accepts a fn that takes an effectful one")
+}
+
+test "a list of pure fns in a list of effectful fns is E0574, since type args match exactly" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let ps: List[fn() -> Int] = [pure_f]
+    let es: List[fn() -> Int ! IO.Log] = ps
+    let _ = es
+}
+"#), "fn_row_e0574_exact")
+    must_be_one_e0574(out, "rows in a type argument")
+    must_hold(out, "rows inside a type argument must match", "the label says why")
+}
+
+test "a list literal of pure and effectful fns in an effectful element type is clean" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let fs: List[fn() -> Int ! IO.Log] = [pure_f, eff_f]
+    let _ = fs.len()
+}
+"#), "fn_row_e0574_literal_ok")
+    must_be_clean(out, "pure is a subtype of effectful in each element")
+}
+
+test "an effectful fn in a pure list literal element is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let fs: List[fn() -> Int] = [eff_f]
+    let _ = fs
+}
+"#), "fn_row_e0574_elem")
+    must_be_one_e0574(out, "a list element")
+    must_hold(out, "the element type is pure `fn() -> Int`", "the note names the element type")
+}
+
+test "an effectful fn in a pure struct field is E0574 with a row-slot help" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let b = Box { f: eff_f }
+    let _ = b
+}
+"#), "fn_row_e0574_field")
+    must_be_one_e0574(out, "a struct field")
+    must_hold(out, "field `f` of `Box` is pure `fn() -> Int`", "the note names the field")
+    must_hold(out, "type Box[! _] \{ f: fn() -> Int ! _ \}", "the help gives the row slot")
+}
+
+test "an effectful fn in a pure enum variant field is E0574 with no row-slot help" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let a = Act.Run { f: eff_f }
+    let _ = a
+}
+"#), "fn_row_e0574_variant")
+    must_be_one_e0574(out, "an enum variant field")
+    must_hold(out, "field `f` of `Act.Run`", "the note names the variant field")
+    assert(!out.contains("row slot"), "an enum takes no row slot: {out}")
+}
+
+test "an effectful fn as a pure fn result is E0574 at the block tail and at a return" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn make() -> fn() -> Int {
+    eff_f
+}
+
+fn early(b: Bool) -> fn() -> Int {
+    if b { return eff_f }
+    pure_f
+}
+
+fn main() {
+    let _ = make()
+    let _ = early(true)
+}
+"#), "fn_row_e0574_return")
+    assert_eq(count(out, "\"code\":\"E0574\""), 2, out)
+    must_hold(out, "`make` returns pure `fn() -> Int`", "the tail")
+    must_hold(out, "`early` returns pure `fn() -> Int`", "the return")
+}
+
+test "an effectful fn assigned to a pure binding is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let mut g: fn() -> Int = pure_f
+    g = eff_f
+    let _ = g()
+}
+"#), "fn_row_e0574_assign")
+    must_be_one_e0574(out, "an assignment")
+    must_hold(out, "\"line\":27,\"col\":9", "the error is at the value")
+}
+
+test "an effectful fn in a pure module let is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"let G: fn() -> Int = eff_f
+
+fn main() {
+    let _ = G
+}
+"#), "fn_row_e0574_module_let")
+    must_be_one_e0574(out, "a module let")
+    must_hold(out, "`G` is declared as pure `fn() -> Int`", "the note names the module binding")
+}
+
+test "an effectful fn as a pure parameter default is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn run(-- f: fn() -> Int = eff_f) -> Int { f() }
+
+fn main() {
+    let _ = run()
+}
+"#), "fn_row_e0574_default")
+    must_be_one_e0574(out, "a parameter default")
+    must_hold(out, "`run` requires a pure callback", "the note names the fn")
+}
+
+test "an effectful fn inside Some and inside a tuple in a pure fn type is E0574" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let _ = take_opt(Some(eff_f))
+    let _ = take_tup((eff_f, 1))
+}
+"#), "fn_row_e0574_parts")
+    assert_eq(count(out, "\"code\":\"E0574\""), 2, out)
+    assert_eq(count(out, "\"severity\":\"error\""), 2, out)
+}
+
+test "a fn type that differs in shape and row is a type mismatch only" {
+    let out = compile_test_helpers.compile_and_capture(row_src(#"fn main() ! IO.Log {
+    let g: fn(Int) -> Int = eff_f
+    let _ = g
+}
+"#), "fn_row_e0574_shape")
+    must_hold(out, "\"code\":\"E0300\"", "the shape mismatch")
+    assert(!out.contains("E0574"), "no row report on a shape mismatch: {out}")
 }

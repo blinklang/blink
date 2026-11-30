@@ -39,7 +39,7 @@ import diagnostics.{
     UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
     NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
     UNRESOLVED_METHOD, AMBIGUOUS_METHOD_CALL, MISSING_DISPLAY_IMPL,
-    MUTATION_REQUIRES_MUT, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
+    MUTATION_REQUIRES_MUT, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, EFFECT_MISMATCH_IN_FN_TYPE, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
     UNDEFINED_VARIABLE, UNKNOWN_TYPE, QM_RESULT_IN_NON_RESULT,
     QM_OPTION_IN_NON_OPTION, QM_ERROR_MISMATCH,
     QM_TEST_DISPLAY_REQUIRED, TEST_ANNOTATED_RETURN, SKIP_OUTSIDE_TEST,
@@ -2697,10 +2697,11 @@ pub fn make_fn_type(ret_type: Int, param_types: List[Int]) -> Int ! State {
     ty_intern_variadic(TyKind.Fn, "Fn", ret_type, param_types)
 }
 
-// The row of a fn type (TypePoolEntry.row) is not yet compared: tc_tid_same_type and tc_unify
-// read a fn type's shape alone, so a row splits the interned tid and nothing else. Mono's
-// canon_tid rebuilds each fn type through make_fn_type, so mono keys, layout and C names see
-// no row; else one shape would give one C type per row.
+// tc_tid_same_type and tc_unify read a fn type's shape alone, so a row (TypePoolEntry.row)
+// splits the interned tid and nothing else; tc_fr_check_flows compares rows where a value is
+// given to a declared fn type (§4.15.1). Mono's canon_tid rebuilds each fn type through
+// make_fn_type, so mono keys, layout and C names see no row; else one shape would give one C
+// type per row.
 
 // The TypePoolEntry.row key of the row written on fn type annotation `ann`: each name as the
 // effect it names (tc_effect_path_here), sorted, each once, so `! (A, B)` and `! (B, A)` are one
@@ -2718,6 +2719,17 @@ fn tc_fn_type_ann_row_key(ann: Int) -> Str {
         i = i + 1
     }
     names.sort().join(", ")
+}
+
+// The row key of a fn type that is written. A written type with no row is pure, and gets a key
+// of its own, because "" is the row of a fn type whose row the checker does not know: a closure
+// with no `!`, or a type that inference gave. A row check reads only a known row, so an unknown
+// one never makes a false EffectMismatchInFnType.
+const FN_ROW_PURE = "!"
+
+fn tc_written_fn_row_key(ann: Int) -> Str {
+    let key = tc_fn_type_ann_row_key(ann)
+    if key == "" { FN_ROW_PURE } else { key }
 }
 
 // A fn type with effect row `row` (TypePoolEntry.row); "" is no row, which is make_fn_type.
@@ -3794,9 +3806,12 @@ type CallFacts {
     // type of the parameter, `let`, field, assignment target or return that the closure meets.
     // An error on that () points there (sections/03_types.md 3.3).
     closure_expected_at: Map[Int, Int]
-    // Each fn value that meets a fn type at a parameter, `let`, field, assignment or return,
-    // with that type: the flows the fn type row check reads (tc_fr_check_flows).
+    // Each value that meets a type with a fn type in it, at a parameter, `let`, field,
+    // assignment, return or list element, with that type: the flows the fn type row check
+    // reads (tc_fr_check_flows).
     fn_row_flows: Map[Int, Int]
+    // The slot of each flow in fn_row_flows, which its report names.
+    fn_row_slots: Map[Int, FnRowSlot]
     // The written return type of the fn, method or closure whose body the walk is in, or -1.
     ret_ann: Int
     // Each `if` with no `else` that E0304 reported where a value is needed.
@@ -3893,7 +3908,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -10490,7 +10505,7 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
                 i = i + 1
                 continue
             } else if tc_tid_is_no_info(ptid) == 0 {
-                tc_note_fn_row_flow(arg_node, ptid)
+                tc_note_fn_row_flow(arg_node, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx))
                 tc_note_closure_expected_at(arg_node, tc_decl_param_type_ann(fs.decl, pidx), ptid)
                 // A type parameter that an earlier argument fixed joins the two arguments, and
                 // projection is no join; only a parameter written as a handler type projects.
@@ -10658,7 +10673,7 @@ fn check_one_arg_shape_at(fn_name: Str, idx: Int, arg_node: Int, ptid: Int, proj
 @allow(UnrestoredMutation)
 fn check_arg_value(label: Str, arg_idx: Int, expected_t: Int, value_node: Int, projects: Bool) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_tid_is_no_info(expected_t) != 0 { return }
-    tc_note_fn_row_flow(value_node, expected_t)
+    tc_note_fn_row_flow(value_node, expected_t, tc_fr_arg_slot(label, -1, arg_idx))
     tc_seed_expected_into_value(value_node, expected_t)
     let saved_hint = tc_construct_hint
     tc_construct_hint = resolve_alias_tid(expected_t)
@@ -12257,19 +12272,113 @@ fn tc_note_closure_expected_at(val: Int, ann: Int, expected: Int) {
     for p in tc_expected_parts(v, expected) { tc_note_closure_expected_at(p.value, ann, p.expected) }
 }
 
-// `val` takes the type `expected`. Each value in `val` that `expected` gives a fn type
-// (tc_expected_parts) is a flow of a fn value into that type, whose row it must fit. The flows
-// feed only the trace channel, so with the channel off no compile pays for them.
-fn tc_note_fn_row_flow(val: Int, expected: Int) {
-    if val == -1 || expected < 0 || !trace_gate_on("blink.fn_row") { return }
+// The slot a fn value meets, which an EffectMismatchInFnType report names.
+type FnRowSlot {
+    kind: Int
+    // The callee, binding, fn or type that the slot belongs to, as the source names it.
+    owner: Str
+    // The parameter or field name, or "".
+    part: Str
+    // The callee's fn node or the struct's type node; -1 when there is none.
+    decl: Int
+    // The parameter's index, for a parameter with no name.
+    idx: Int
+}
+
+const FR_SLOT_NONE = 0
+const FR_SLOT_ARG = 1
+const FR_SLOT_BIND = 2
+const FR_SLOT_RETURN = 3
+const FR_SLOT_FIELD = 4
+const FR_SLOT_ELEM = 5
+
+fn tc_fr_slot(kind: Int, owner: Str, part: Str, decl: Int, idx: Int) -> FnRowSlot {
+    FnRowSlot { kind: kind, owner: owner, part: part, decl: decl, idx: idx }
+}
+
+// The slot of a `let`, an assignment or a module binding: the place it binds, as written.
+fn tc_fr_bind_slot(target: Int) -> FnRowSlot ! State, Diag.Report {
+    if target == -1 { return tc_fr_slot(FR_SLOT_NONE, "", "", -1, 0) }
+    let shown = if node_kind(target) == NodeKind.Ident { node_name(target) } else { unparse_expr(target) }
+    tc_fr_slot(FR_SLOT_BIND, shown, "", -1, 0)
+}
+
+// The slot of a call argument. `decl` is the callee's fn node, when the call names one.
+fn tc_fr_arg_slot(owner: Str, decl: Int, idx: Int) -> FnRowSlot ! State {
+    let mut part = ""
+    if decl >= 0 {
+        let ps = node_params(decl)
+        if ps != -1 && idx >= 0 && idx < sublist_length(ps) { part = node_name(sublist_get(ps, idx)) }
+    }
+    tc_fr_slot(FR_SLOT_ARG, tc_fr_plain_owner(owner), part, decl, idx)
+}
+
+// A call through a value names its callee as prose ("function `h`", "closure"); a slot keeps
+// only the name, so that each note can quote it once.
+fn tc_fr_plain_owner(label: Str) -> Str {
+    if label == "closure" { return "" }
+    let parts = label.split("`")
+    if parts.len() >= 3 { return parts.get(1) ?? label }
+    label
+}
+
+fn tc_fr_owner_ref(slot: FnRowSlot) -> Str {
+    if slot.owner == "" || slot.owner == "closure" { return "the closure" }
+    "`{slot.owner}`"
+}
+
+fn tc_fr_field_slot(stid: Int, fname: Str) -> FnRowSlot ! State {
+    let base = tc_struct_base_tid(stid)
+    tc_fr_slot(FR_SLOT_FIELD, tc_type_name_shown(tc_tid_struct(base)), fname, tc_tid_decl_node(base), 0)
+}
+
+fn tc_fr_variant_slot(enum_tid: Int, vname: Str, fname: Str) -> FnRowSlot ! State {
+    tc_fr_slot(FR_SLOT_FIELD, "{tc_type_name_shown(tc_tid_struct(tc_resolve(enum_tid)))}.{vname}", fname, -1, 0)
+}
+
+// `val` takes the type `expected`. Each value in `val` that `expected` reaches
+// (tc_expected_parts) and whose expected type holds a fn type is a flow into that type, whose
+// rows the value must fit (tc_fr_check_flows).
+fn tc_note_fn_row_flow(val: Int, expected: Int, slot: FnRowSlot) {
+    if val == -1 || expected < 0 { return }
     let v = if node_kind(val) == NodeKind.NamedArg { node_value(val) } else { val }
     if v == -1 { return }
     let parts = tc_expected_parts(v, expected)
     if parts.len() > 0 {
-        for p in parts { tc_note_fn_row_flow(p.value, p.expected) }
+        let elems = if node_kind(v) == NodeKind.ListLit { node_elements(v) } else { -1 }
+        for p in parts {
+            // An element meets the element type, not the slot that holds the list.
+            let at = if elems != -1 && tc_sublist_holds(elems, p.value) { tc_fr_slot(FR_SLOT_ELEM, "", "", -1, 0) } else { slot }
+            tc_note_fn_row_flow(p.value, p.expected, at)
+        }
         return
     }
-    if tc_tid_kind(resolve_alias_tid(tc_resolve(expected))) == TyKind.Fn { tc_calls.fn_row_flows.insert(v, expected) }
+    if tc_fr_holds_fn(expected, 0) {
+        tc_calls.fn_row_flows.insert(v, expected)
+        tc_calls.fn_row_slots.insert(v, slot)
+    }
+}
+
+fn tc_sublist_holds(sl: Int, node: Int) -> Bool {
+    let mut i = 0
+    while i < sublist_length(sl) {
+        if sublist_get(sl, i) == node { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Whether type `t` is a fn type or holds one in a type argument.
+fn tc_fr_holds_fn(t0: Int, depth: Int) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || depth > 16 || tc_tid_is_no_info(t) != 0 { return false }
+    if tc_tid_kind(t) == TyKind.Fn { return true }
+    let mut i = 0
+    while i < tc_tid_child_count(t) {
+        if tc_fr_holds_fn(tc_tid_child(t, i), depth + 1) { return true }
+        i = i + 1
+    }
+    false
 }
 
 // The one function type written in `ann` that takes `arity` params and returns (): `ann`
@@ -13383,7 +13492,7 @@ fn tc_check_call_against_fn_tid(fn_tid: Int, args_sl: Int, label: Str, node: Int
         // A call argument is expression context (§2.9): an else-less `if` passed as an
         // argument has no value on the false path. Infer in value context.
         if li < expected {
-            tc_note_fn_row_flow(sublist_get(args_sl, li), ty_param_list.get(pstart + li).unwrap())
+            tc_note_fn_row_flow(sublist_get(args_sl, li), ty_param_list.get(pstart + li).unwrap(), tc_fr_arg_slot(label, -1, li))
             tc_seed_expected_into_value(sublist_get(args_sl, li), ty_param_list.get(pstart + li).unwrap())
         }
         let arg_tid = tc_infer_value(sublist_get(args_sl, li))
@@ -15043,7 +15152,7 @@ fn tc_resolve_compiler_known_type(name: Str, elems_sl: Int, ann_node: Int) -> In
                 i = i + 1
             }
         }
-        return make_fn_type_with_row(ret_t, param_types, tc_fn_type_ann_row_key(ann_node))
+        return make_fn_type_with_row(ret_t, param_types, tc_written_fn_row_key(ann_node))
     }
     if name == "Never" { return TYPE_NEVER }
     if name == "StringBuilder" { return type_stringbuilder() }
@@ -16149,7 +16258,7 @@ fn tc_check_struct_lit_field_closures(stid: Int, node: Int) ! TypeCheck.Resolve,
             let vk = node_kind(v)
             let declared = resolve_alias_tid(get_struct_field_tid(stid, node_name(f)))
             if type_kind(declared) == TyKind.Fn {
-                tc_note_fn_row_flow(v, declared)
+                tc_note_fn_row_flow(v, declared, tc_fr_field_slot(stid, node_name(f)))
                 tc_note_closure_expected_at(v, tc_struct_field_type_ann(stid, node_name(f)), declared)
                 if !tc_closure_field_waits(v, declared) { tc_check_struct_lit_fn_field(v, declared) }
             }
@@ -16188,9 +16297,9 @@ fn tc_check_struct_lit_fn_field(v: Int, declared: Int) ! TypeCheck.Resolve, Type
 // item 5). A field declared with the type's own parameter gives no expected type, as a
 // parameter declared with the callee's does (item 4), even when an annotation fixes the
 // parameter at `at_inst`.
-fn tc_seed_declared_field(declared: Int, at_inst: Int, value_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_seed_declared_field(declared: Int, at_inst: Int, value_node: Int, slot: FnRowSlot) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_tid_has_bare_typevar(declared) != 0 { return }
-    tc_note_fn_row_flow(value_node, at_inst)
+    tc_note_fn_row_flow(value_node, at_inst, slot)
     tc_seed_expected_into_value(value_node, at_inst)
 }
 
@@ -16318,7 +16427,7 @@ fn tc_bind_struct_lit_field(bare: Str, f: Int, declared: Int, binds: Map[Str, In
     // declared type, which is the one carrying the parameters a sibling field or a
     // spread may yet determine.
     let at_inst = tc_field_target_hint(bare, declared)
-    tc_seed_declared_field(declared, at_inst, node_value(f))
+    tc_seed_declared_field(declared, at_inst, node_value(f), tc_fr_slot(FR_SLOT_FIELD, bare, node_name(f), -1, 0))
     let ftid = tc_infer_field_value_under(at_inst, node_value(f))
     // A field type still naming the struct's own parameter is only half solved, so the
     // walk must not carry it into the value's tails and pin each arm from it. A value
@@ -30182,7 +30291,7 @@ fn tc_infer_enum_structlit_field_values(enum_tid: Int, vname: Str, flds_sl: Int)
             // A closure or handler value is typed too, so tc_check_lit_field_values can hold it
             // to the field.
             if node_kind(v) == NodeKind.Closure && type_kind(declared) == TyKind.Fn {
-                tc_note_fn_row_flow(v, declared)
+                tc_note_fn_row_flow(v, declared, tc_fr_variant_slot(enum_tid, vname, node_name(f)))
                 tc_check_struct_lit_fn_field(v, declared)
                 let _ = infer_type(v)
             } else if node_kind(v) == NodeKind.HandlerExpr {
@@ -30192,7 +30301,7 @@ fn tc_infer_enum_structlit_field_values(enum_tid: Int, vname: Str, flds_sl: Int)
                 let hint_declared = declared != -1 && tc_tid_is_no_info(declared) == 0
                 let saved_hint = tc_construct_hint
                 tc_construct_hint = if hint_declared { declared } else { saved_hint }
-                if hint_declared { tc_seed_declared_field(raw, declared, v) }
+                if hint_declared { tc_seed_declared_field(raw, declared, v, tc_fr_variant_slot(enum_tid, vname, node_name(f))) }
                 let vt = infer_type(v)
                 tc_construct_hint = saved_hint
                 if hint_declared && tc_tid_has_unbound_metavar(vt) != 0 {
@@ -30227,7 +30336,7 @@ fn tc_enum_structlit_instance_tid(enum_tid: Int, vname: Str, flds_sl: Int) -> In
         let declared = lookup_evfield_type_by_name(var_idx, node_name(f))
         if declared != -1 {
             let at_inst = tc_field_target_hint(tc_instance_base_name(enum_tid), declared)
-            tc_seed_declared_field(declared, at_inst, node_value(f))
+            tc_seed_declared_field(declared, at_inst, node_value(f), tc_fr_variant_slot(enum_tid, vname, node_name(f)))
             let ftid = tc_infer_field_value_under(at_inst, node_value(f))
             unify_value_typevar_binds(declared, ftid, binds)
         } else {
@@ -44343,7 +44452,7 @@ fn tc_check_param_default_types(fn_name: Str, fn_node: Int, sig: Int) ! TypeChec
         if dflt != -1 {
             let ptid = fnsig_param_list.get(fs.params_start + i) ?? -1
             if ptid >= 0 && tc_tid_is_no_info(ptid) == 0 {
-                tc_note_fn_row_flow(dflt, ptid)
+                tc_note_fn_row_flow(dflt, ptid, tc_fr_arg_slot(fn_name, fn_node, i))
                 // A signature records the abstract `Self`, which fixes nothing in the default.
                 let _ = check_one_arg_shape(fn_name, i - receiver, dflt, tc_self_as_receiver(ptid), tc_handler_effect_of(ptid) != "")
             } else {
@@ -47851,7 +47960,7 @@ fn tc_infer_returned_value(val: Int, returns_value: Bool) -> Int ! TypeCheck.Res
     // closure body reads its signature from it while it is walked. Inside a closure
     // body tc_current_fn_ret is that closure's own return (tc_check_closure_body_against_own_ret).
     if returns_value {
-        tc_note_fn_row_flow(val, tc_current_fn_ret)
+        tc_note_fn_row_flow(val, tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", -1, 0))
         tc_note_closure_expected_at(val, tc_calls.ret_ann, tc_current_fn_ret)
         tc_seed_expected_into_value(val, tc_current_fn_ret)
     }
@@ -47895,7 +48004,7 @@ fn tc_check_assignment(node: Int, block: Int, at: Int) ! TypeCheck.Resolve, Type
         let first = diag_entry_count()
         tc_check_assign_root(node, block, at)
         let root_reported = diag_entry_count() > first
-        tc_note_fn_row_flow(val, target_t)
+        tc_note_fn_row_flow(val, target_t, tc_fr_bind_slot(target))
         tc_note_closure_expected_at(val, tc_assign_target_type_ann(target), target_t)
         let val_t = tc_infer_assigned_value(target_t, val)
         if kind == NodeKind.CompoundAssign {
@@ -47967,7 +48076,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             let seed_tail = tc_block_tail_stmt(node)
             if seed_tail != -1 {
                 if tc_block_tail_value(seed_tail) != -1 { hint_tail = seed_tail }
-                tc_note_fn_row_flow(tc_block_tail_value(seed_tail), tc_current_fn_ret)
+                tc_note_fn_row_flow(tc_block_tail_value(seed_tail), tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", -1, 0))
                 tc_note_closure_expected_at(tc_block_tail_value(seed_tail), tc_calls.ret_ann, tc_current_fn_ret)
                 tc_seed_expected_into_value(tc_block_tail_value(seed_tail), tc_current_fn_ret)
             }
@@ -48071,7 +48180,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
 
         let mut inferred_tid = TYPE_UNKNOWN
         if val != -1 {
-            tc_note_fn_row_flow(val, declared_tid)
+            tc_note_fn_row_flow(val, declared_tid, tc_fr_slot(FR_SLOT_BIND, node_name(node), "", -1, 0))
             tc_note_closure_expected_at(val, type_ann, declared_tid)
             tc_seed_expected_into_value(val, declared_tid)
             // With no annotation the value has no expected type: the expectation of the block
@@ -49994,7 +50103,7 @@ fn tc_stamp_annotated_global_init(l: Int, l_val: Int) ! TypeCheck.Resolve, TypeC
     // A binding its module declares twice (E1016) is read as the recovery type, but its own
     // initializer still answers to its own annotation, so an empty `[]` there is not open.
     let declared = if tc_value_decl_poisoned(l) { tc_module_let_written_tid(l) } else { tc_lookup_node_tid(l) }
-    tc_note_fn_row_flow(l_val, declared)
+    tc_note_fn_row_flow(l_val, declared, tc_fr_slot(FR_SLOT_BIND, node_name(l), "", -1, 0))
     tc_seed_expected_into_value(l_val, declared)
     let hint = if tc_tid_is_no_info(declared) == 0 { resolve_alias_tid(declared) } else { tc_construct_hint }
     let v_tid = tc_infer_walked_let_value(l_val, tc_let_binder_name(l), hint)
@@ -50487,7 +50596,7 @@ fn type_to_str(tid0: Int) -> Str {
             i = i + 1
         }
         let row = t.row
-        if row == "" { return "Fn({params}) -> {type_to_str(t.inner1)}" }
+        if row == "" || row == FN_ROW_PURE { return "Fn({params}) -> {type_to_str(t.inner1)}" }
         if row.contains(", ") { return "Fn({params}) -> {type_to_str(t.inner1)} ! ({row})" }
         return "Fn({params}) -> {type_to_str(t.inner1)} ! {row}"
     }
@@ -54666,51 +54775,433 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
 }
 
 // ── Rows of fn types (§4.15.1) ───────────────────────────────────────
-// A fn value may flow into a fn type only if the type's row admits the value's row. The check
-// reports nothing yet: each flow that the row does not admit is a line on the trace channel
-// `blink.fn_row`, until src, lib/std and tests write the rows their fn types need.
+// A fn value may flow into a fn type only if the type's row accepts the value's row, and in a
+// parameter of that type the rule is reversed. Inside a type argument a row must match
+// exactly. A row that is not known ("" key, see FN_ROW_PURE) or that holds `_` is not compared.
+
+const FR_COV = 0
+const FR_CONTRA = 1
+const FR_EXACT = 2
+
+// The first row in a value's type that does not fit the expected type (tc_fr_fit). `steps`
+// is the child path (tc_tid_child) from the top types to `want` and `got`.
+type FrMiss {
+    found: Bool
+    path: Str
+    steps: List[Int]
+    want: Int
+    got: Int
+    missing: List[Str]
+    mode: Int
+}
+
+fn tc_fr_no_miss() -> FrMiss {
+    FrMiss { found: false, path: "", steps: [], want: -1, got: -1, missing: [], mode: FR_COV }
+}
+
 fn tc_fr_check_flows(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int) ! TypeCheck.Resolve, Diag.Report {
     let mut kids: List[Int] = []
     let mut vals: List[Int] = []
     for (v, _) in tc_calls.fn_row_flows { vals.push(v) }
     for v in vals.sort() {
         let want = resolve_alias_tid(tc_resolve(tc_calls.fn_row_flows.get(v) ?? -1))
-        if want < 0 || tc_tid_kind(want) != TyKind.Fn { continue }
-        let admits = tc_fr_type_row(want)
-        // `_` takes the row of the value it is given (§4.15.2).
-        if admits.contains("_") { continue }
-        let got = tc_fr_value_row(program, v, msg_ran, assigns, hook, kids)
-        let mut over = false
-        for e in got {
-            if !tc_er_satisfied(program, admits, e) { over = true }
+        let got = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        if want < 0 || got < 0 || tc_tid_is_no_info(want) != 0 || tc_tid_is_no_info(got) != 0 { continue }
+        if tc_tid_kind(want) != tc_tid_kind(got) { continue }
+        let slot = tc_calls.fn_row_slots.get(v) ?? tc_fr_slot(FR_SLOT_NONE, "", "", -1, 0)
+        if tc_tid_kind(want) == TyKind.Fn {
+            // A parameter or return type that differs too is a TypeError, which fires alone.
+            if tc_fn_mismatch_detail(want, got) != "" { continue }
+            let key = ty_pool.get(want).unwrap().row
+            if key != "" && !key.contains("_") {
+                let admits = tc_row_key_effects(want)
+                let owner = tc_fr_value_row(program, v, msg_ran, assigns, hook, kids)
+                let mut missing: List[Str] = []
+                for e in owner.missed {
+                    if !tc_er_satisfied(program, admits, e) && !missing.contains(e) { missing.push(e) }
+                }
+                if missing.len() > 0 {
+                    let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
+                    let shown = "{type_to_str(want)} <- ! {owner.missed.sort().join(", ")}"
+                    trace.log("blink.fn_row", "{at} {shown}")
+                    tc_fr_report_top(v, want, got, owner, missing, slot, assigns)
+                    continue
+                }
+            }
+        } else if types_compatible(want, got) == 0 {
+            continue
         }
-        if over {
-            let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
-            let shown = type_to_str(want)
-            let row = got.sort().join(", ")
-            trace.log("blink.fn_row", "{at} {shown} <- ! {row}")
-        }
+        let miss = tc_fr_fit(program, got, want, FR_COV, "", [], 0)
+        if miss.found { tc_fr_report_inner(v, want, got, miss, slot) }
     }
 }
 
+// The first row in `g` that does not fit the row at the same place in `w`, by `mode`.
+fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[Int], depth: Int) -> FrMiss ! TypeCheck.Resolve {
+    let g = resolve_alias_tid(tc_resolve(g0))
+    let w = resolve_alias_tid(tc_resolve(w0))
+    if g < 0 || w < 0 || depth > 16 || g == w { return tc_fr_no_miss() }
+    if tc_tid_is_no_info(g) != 0 || tc_tid_is_no_info(w) != 0 { return tc_fr_no_miss() }
+    if tc_tid_kind(g) != tc_tid_kind(w) { return tc_fr_no_miss() }
+    let n = tc_tid_child_count(w)
+    if tc_tid_child_count(g) != n { return tc_fr_no_miss() }
+    if tc_tid_kind(w) != TyKind.Fn {
+        let mut i = 0
+        while i < n {
+            let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), FR_EXACT, path, tc_fr_step(steps, i), depth + 1)
+            if m.found { return m }
+            i = i + 1
+        }
+        return tc_fr_no_miss()
+    }
+    let gk = ty_pool.get(g).unwrap().row
+    let wk = ty_pool.get(w).unwrap().row
+    if gk != "" && wk != "" && !gk.contains("_") && !wk.contains("_") {
+        let ge = tc_row_key_effects(g)
+        let we = tc_row_key_effects(w)
+        let mut missing: List[Str] = []
+        if mode == FR_EXACT {
+            if gk != wk {
+                for e in ge {
+                    if !we.contains(e) { missing.push(e) }
+                }
+                for e in we {
+                    if !ge.contains(e) { missing.push(e) }
+                }
+            }
+        } else {
+            let have = if mode == FR_COV { we } else { ge }
+            let need = if mode == FR_COV { ge } else { we }
+            for e in need {
+                if !tc_er_satisfied(program, have, e) { missing.push(e) }
+            }
+        }
+        if missing.len() > 0 { return FrMiss { found: true, path: path, steps: steps, want: w, got: g, missing: missing, mode: mode } }
+    }
+    // Child 0 of a Fn is its return; the params start at 1.
+    let mut i = 1
+    while i < n {
+        let flipped = if mode == FR_COV { FR_CONTRA } else if mode == FR_CONTRA { FR_COV } else { FR_EXACT }
+        let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), flipped, tc_fr_path(path, "parameter {i}"), tc_fr_step(steps, i), depth + 1)
+        if m.found { return m }
+        i = i + 1
+    }
+    tc_fr_fit(program, tc_tid_child(g, 0), tc_tid_child(w, 0), mode, tc_fr_path(path, "result"), tc_fr_step(steps, 0), depth + 1)
+}
+
+fn tc_fr_step(steps: List[Int], i: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for s in steps { out.push(s) }
+    out.push(i)
+    out
+}
+
+fn tc_fr_path(path: Str, part: Str) -> Str {
+    if path == "" { part } else { "{path}, {part}" }
+}
+
+// ── Text of a type in an EffectMismatchInFnType report ──
+// A fn type reads as the source writes it: `fn(Int) -> Int ! IO.Log`.
+
+fn tc_fr_row_text(effs: List[Str]) -> Str {
+    if effs.len() == 0 { return "" }
+    if effs.len() == 1 { return " ! {effs.get(0) ?? ""}" }
+    " ! ({effs.join(", ")})"
+}
+
+fn tc_fr_text(t: Int) -> Str ! State {
+    tc_fr_text_at(t, [], "", 0)
+}
+
+// The text of type `t`, with the type at child path `steps` written as `sub`, when `sub` is
+// not "".
+fn tc_fr_text_at(t0: Int, steps: List[Int], sub: Str, depth: Int) -> Str ! State {
+    if sub != "" && depth == steps.len() { return sub }
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || depth > 16 { return type_to_str(t0) }
+    let k = tc_tid_kind(t)
+    let n = tc_tid_child_count(t)
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while i < n {
+        let on_path = sub != "" && depth < steps.len() && (steps.get(depth) ?? -1) == i
+        parts.push(tc_fr_text_at(tc_tid_child(t, i), if on_path { steps } else { [] }, if on_path { sub } else { "" }, if on_path { depth + 1 } else { 0 }))
+        i = i + 1
+    }
+    if k == TyKind.Fn {
+        let mut params: List[Str] = []
+        let mut j = 1
+        while j < parts.len() {
+            params.push(parts.get(j) ?? "")
+            j = j + 1
+        }
+        let key = ty_pool.get(t).unwrap().row
+        let row = if key == "_" { " ! _" } else { tc_fr_row_text(tc_row_key_effects(t)) }
+        return tc_fr_fn_text(params, parts.get(0) ?? "", row)
+    }
+    if n == 0 { return type_to_str(t) }
+    if k == TyKind.Tuple { return "({parts.join(", ")})" }
+    if k == TyKind.List { return "List[{parts.join(", ")}]" }
+    if k == TyKind.Option { return "Option[{parts.join(", ")}]" }
+    if k == TyKind.Set { return "Set[{parts.join(", ")}]" }
+    if k == TyKind.Map { return "Map[{parts.join(", ")}]" }
+    if k == TyKind.Result { return "Result[{parts.join(", ")}]" }
+    if k == TyKind.Struct || k == TyKind.Enum { return "{tc_type_name_shown(tc_tid_struct(t))}[{parts.join(", ")}]" }
+    type_to_str(t)
+}
+
+// A bare row after a fn-typed result has two owners (E1135), so such a result is grouped.
+fn tc_fr_fn_text(params: List[Str], ret: Str, row: Str) -> Str {
+    let grouped = ret.starts_with("fn(") && (row != "" || ret.contains(" ! "))
+    let shown = if grouped { "({ret})" } else { ret }
+    "fn({params.join(", ")}) -> {shown}{row}"
+}
+
+// A fn type with its own row replaced by `effs`.
+fn tc_fr_text_with_row(t0: Int, effs: List[Str]) -> Str ! State {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return tc_fr_text(t0) }
+    let mut params: List[Str] = []
+    let mut i = 1
+    while i < tc_tid_child_count(t) {
+        params.push(tc_fr_text(tc_tid_child(t, i)))
+        i = i + 1
+    }
+    tc_fr_fn_text(params, tc_fr_text(tc_tid_child(t, 0)), tc_fr_row_text(effs))
+}
+
+// "pure " before a fn type whose row is known to be empty.
+fn tc_fr_pure_word(t0: Int) -> Str ! State {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return "" }
+    if ty_pool.get(t).unwrap().row == FN_ROW_PURE { "pure " } else { "" }
+}
+
+fn tc_fr_ticks(effs: List[Str]) -> Str {
+    "`{effs.join("`, `")}`"
+}
+
+// The value as a report names it.
+fn tc_fr_value_name(v: Int) -> Str ! State {
+    if node_kind(v) == NodeKind.Ident { return "`{node_name(v)}`" }
+    "the closure"
+}
+
+// The slot as the subject of a "give ... the type" help.
+fn tc_fr_slot_subject(slot: FnRowSlot) -> Str {
+    if slot.kind == FR_SLOT_BIND { return "`{slot.owner}`" }
+    if slot.kind == FR_SLOT_ARG {
+        if slot.part != "" { return "parameter `{slot.part}` of {tc_fr_owner_ref(slot)}" }
+        return "parameter {slot.idx + 1} of {tc_fr_owner_ref(slot)}"
+    }
+    if slot.kind == FR_SLOT_RETURN {
+        if slot.owner == "" || slot.owner == "closure" { return "the return type of the closure" }
+        return "the return type of `{slot.owner}`"
+    }
+    if slot.kind == FR_SLOT_FIELD { return "field `{slot.part}` of `{slot.owner}`" }
+    if slot.kind == FR_SLOT_ELEM { return "the element type" }
+    "the expected type"
+}
+
+// The span of `v` in a report: a name, or the head of a fn literal up to its `{`.
+fn tc_fr_span_end(v: Int) -> Int ! State {
+    if node_kind(v) == NodeKind.Ident {
+        if tc_source_spells_at(v, node_name(v)) { return node_col(v) + node_name(v).byte_len() }
+        return 0
+    }
+    if node_kind(v) == NodeKind.Closure {
+        let b = node_body(v)
+        if b != -1 && node_line(b) == node_line(v) && node_col(b) > node_col(v) { return node_col(b) + 1 }
+    }
+    0
+}
+
+fn tc_fr_error(v: Int, label: Str, help: Str, notes: List[Str]) ! State, Diag.Report {
+    diag_error_span_label_at_notes("EffectMismatchInFnType", EFFECT_MISMATCH_IN_FN_TYPE, "effect mismatch in function type", v, node_line(v), node_col(v), tc_fr_span_end(v), label, help, notes)
+}
+
+// A fn value whose row the slot's fn type does not admit.
+fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    let cs = tc_tm_closures_of([v], assigns)
+    let spell_at = if cs.len() > 0 { cs.get(0) ?? -1 } else { -1 }
+    let mut missing: List[Str] = []
+    for e in missing0 { missing.push(tc_effect_spelling_at(e, spell_at)) }
+    let mut value_row: List[Str] = []
+    for e in owner.missed.sort() { value_row.push(tc_effect_spelling_at(e, spell_at)) }
+    let w_text = tc_fr_text(want)
+    let pure = tc_fr_pure_word(want)
+    let label = "expected {pure}`{w_text}`, found `{tc_fr_text_with_row(got, value_row)}`"
+    let mut notes: List[Str] = []
+    let vname = tc_fr_value_name(v)
+    for c in cs {
+        if node_kind(c) == NodeKind.Closure && node_effects(c) == -1 {
+            // The first op in the body that adds each missing effect.
+            for e in missing0 {
+                for m in owner.misses {
+                    if m.eff == e {
+                        let what = if m.what == "" { "the call" } else { m.what }
+                        let n = "{what} at {node_line(m.site)}:{node_col(m.site)} adds `{tc_effect_spelling_at(e, c)}`"
+                        if !notes.contains(n) { notes.push(n) }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let admits = tc_row_key_effects(want)
+    let mut admits_shown: List[Str] = []
+    for e in admits { admits_shown.push(tc_effect_spelling_at(e, spell_at)) }
+    if slot.kind == FR_SLOT_ARG {
+        let p = if slot.part != "" { "parameter `{slot.part}`" } else { "parameter {slot.idx + 1}" }
+        notes.push(if admits.len() == 0 { "{tc_fr_owner_ref(slot)} requires a pure callback" } else { "{p} of {tc_fr_owner_ref(slot)} allows only {tc_fr_ticks(admits_shown)}" })
+    } else if slot.kind == FR_SLOT_BIND {
+        notes.push("`{slot.owner}` is declared as {pure}`{w_text}`")
+    } else if slot.kind == FR_SLOT_RETURN {
+        let who = if slot.owner == "" || slot.owner == "closure" { "the closure" } else { "`{slot.owner}`" }
+        notes.push("{who} returns {pure}`{w_text}`")
+    } else if slot.kind == FR_SLOT_FIELD {
+        notes.push("field `{slot.part}` of `{slot.owner}` is {pure}`{w_text}`")
+    } else if slot.kind == FR_SLOT_ELEM {
+        notes.push("the element type is {pure}`{w_text}`")
+    }
+    for c in cs {
+        if node_kind(c) != NodeKind.Closure || node_effects(c) != -1 {
+            let at = tc_fr_row_effect_at(c, missing0)
+            if at != -1 {
+                let who = if node_kind(c) == NodeKind.FnDef && node_kind(v) != NodeKind.Ident { "`{node_name(c)}`" } else { vname }
+                notes.push("{who} declares {tc_fr_ticks(missing)} at {node_line(at)}:{node_col(at)}")
+            }
+        }
+    }
+    let mut plus: List[Str] = []
+    for e in admits_shown { plus.push(e) }
+    for e in missing {
+        if !plus.contains(e) { plus.push(e) }
+    }
+    let x = missing.join(", ")
+    let first = tc_fr_top_help(slot, x, tc_fr_text_with_row(want, plus.sort()))
+    let help = if first == "" { "remove `{x}` from the callback" } else { "{first}\nor remove `{x}` from the callback" }
+    tc_fr_error(v, label, help, notes)
+}
+
+// The row entry of fn `c` that declares the first effect of `missing`, or its first entry.
+fn tc_fr_row_effect_at(c: Int, missing: List[Str]) -> Int {
+    let effs = node_effects(c)
+    if effs == -1 || sublist_length(effs) == 0 { return -1 }
+    let mut i = 0
+    while i < sublist_length(effs) {
+        let e = sublist_get(effs, i)
+        if missing.contains(tc_row_effect_name(e)) { return e }
+        i = i + 1
+    }
+    sublist_get(effs, 0)
+}
+
+// The help that widens the slot, or "" when the slot has none to give.
+fn tc_fr_top_help(slot: FnRowSlot, x: Str, wplus: Str) -> Str ! State {
+    if slot.kind == FR_SLOT_ARG { return tc_fr_arg_help(slot) }
+    if slot.kind == FR_SLOT_BIND { return "add `{x}` to the row of `{slot.owner}`'s type: `{wplus}`" }
+    if slot.kind == FR_SLOT_RETURN {
+        if slot.owner == "" || slot.owner == "closure" { return "add `{x}` to the returned fn type of the closure: `{wplus}`" }
+        return "add `{x}` to the returned fn type of `{slot.owner}`: `{wplus}`"
+    }
+    if slot.kind == FR_SLOT_ELEM { return "add `{x}` to the row of the element type: `{wplus}`" }
+    if slot.kind == FR_SLOT_FIELD { return tc_fr_field_help(slot) }
+    ""
+}
+
+// A callee that names its own parameter can take any row with `_` (§4.15.2).
+fn tc_fr_arg_help(slot: FnRowSlot) -> Str ! State {
+    let decl = slot.decl
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef || slot.part == "" { return "" }
+    let ps = node_params(decl)
+    if ps == -1 || slot.idx < 0 || slot.idx >= sublist_length(ps) { return "" }
+    let ann = node_type_ann(sublist_get(ps, slot.idx))
+    if ann == -1 || node_kind(ann) != NodeKind.TypeAnn || node_name(ann) != "Fn" { return "" }
+    let effs = node_effects(decl)
+    // `! ()` is an @ffi row that cannot take `_`.
+    if effs != -1 && sublist_length(effs) == 0 { return "" }
+    let ann_text = type_ann_text(ann)
+    let row = fn_type_row_text(ann)
+    let bare = if row != "" && ann_text.ends_with(row) { ann_text.byte_slice(0, ann_text.byte_len() - row.byte_len()) } else { ann_text }
+    let sig = fn_sig_text(decl, true)
+    let old = "{slot.part}: {ann_text}"
+    if !sig.contains(old) { return "" }
+    let mut new_sig = sig.replace(old, "{slot.part}: {bare} ! _")
+    if effs == -1 {
+        new_sig = "{new_sig} ! _"
+    } else if !tc_er_fn_row(decl).contains("_") {
+        new_sig = "{new_sig}, _"
+    }
+    "to let `{slot.owner}` take an effectful callback, write `{new_sig}` (§4.15.2)"
+}
+
+// A type stores a callback of any row through a row slot (§4.15.5).
+fn tc_fr_field_help(slot: FnRowSlot) -> Str ! State {
+    let decl = slot.decl
+    // An enum has no row slot, and a type that has one already gives its fields `! _`.
+    if slot.owner.contains(".") || (decl >= 0 && node_effects(decl) != -1) { return "" }
+    if decl >= 0 && node_kind(decl) == NodeKind.TypeDef && node_effects(decl) == -1 {
+        let tps = node_type_params(decl)
+        let flds = node_fields(decl)
+        if (tps == -1 || sublist_length(tps) == 0) && flds != -1 && sublist_length(flds) == 1 {
+            let f = sublist_get(flds, 0)
+            let ann = node_value(f)
+            if ann != -1 && node_kind(ann) == NodeKind.TypeAnn && node_name(ann) == "Fn" && fn_type_row_text(ann) == "" {
+                return "give `{slot.owner}` a row slot: `type {slot.owner}[! _] \{ {node_name(f)}: {type_ann_text(ann)} ! _ \}` (§4.15.5)"
+            }
+        }
+    }
+    "give `{slot.owner}` a row slot `[! _]`, and write `! _` on the type of field `{slot.part}` (§4.15.5)"
+}
+
+// A row deeper in the value's type that does not fit: in a type argument, or in a parameter
+// or the result of a fn type.
+fn tc_fr_report_inner(v: Int, want: Int, got: Int, miss: FrMiss, slot: FnRowSlot) ! TypeCheck.Resolve, Diag.Report {
+    let vname = tc_fr_value_name(v)
+    let x = tc_fr_ticks(miss.missing)
+    if miss.mode == FR_EXACT {
+        let subject = if node_kind(v) == NodeKind.Ident { "`{node_name(v)}`" } else { "the value" }
+        tc_fr_error(v, "expected `{tc_fr_text(want)}`, found `{tc_fr_text(got)}`", "give {subject} the type `{tc_fr_text(want)}`", ["rows inside a type argument must match"])
+        return
+    }
+    let label = "{miss.path}: expected {tc_fr_pure_word(miss.want)}`{tc_fr_text(miss.want)}`, found {tc_fr_pure_word(miss.got)}`{tc_fr_text(miss.got)}`"
+    let h = tc_fr_slot_subject(slot)
+    let fix = tc_fr_text_at(want, miss.steps, tc_fr_text(miss.got), 0)
+    if miss.mode == FR_CONTRA {
+        let g_pure = tc_fr_pure_word(miss.got) != ""
+        let calls = if g_pure { "calls its callback as pure" } else { "lets its callback do only {tc_fr_ticks(tc_row_key_effects(miss.got))}" }
+        let note = "{vname} {calls}, and through {h} it would get one that does {x}"
+        let kind = if g_pure { "a pure callback type" } else { "the callback type" }
+        tc_fr_error(v, label, "give {h} {kind}, `{fix}`, or let {vname} take an effectful callback (§4.15.2)", [note])
+        return
+    }
+    let note = "through {h}, {vname} would give out a callback that does {x}"
+    tc_fr_error(v, label, "give {h} the type `{fix}`\nor remove {x} from the callback that {vname} gives out", [note])
+}
+
 // The row a fn value runs: a named fn's declared row, read as a call through the value reads
-// it; a closure's body, which a `with` around the literal does not reach, since the body runs
-// where the closure is called; and for any other value, a parameter or a field, its fn type's.
-fn tc_fr_value_row(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+// it; a closure's written row, or its body when it has none, which a `with` around the literal
+// does not reach, since the body runs where the closure is called; and for any other value, a
+// parameter or a field, its fn type's. The walk records each effect in `missed`, and for a
+// body the op that needs it in `misses`.
+fn tc_fr_value_row(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) -> ErOwner ! TypeCheck.Resolve, Diag.Report {
     let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: true, missed: [], misses: [] }
     let cs = tc_tm_closures_of([v], assigns)
     if cs.len() == 0 {
         for e in tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))) { tc_fr_note_missed(owner, e, v, "") }
-        return owner.missed
+        return owner
     }
     for c in cs {
         if node_kind(c) == NodeKind.FnDef {
             tc_er_require_sig_row(program, v, [], owner, c, v)
+        } else if node_effects(c) != -1 && !tc_er_fn_row(c).contains("_") {
+            for e in tc_er_fn_row(c) { tc_fr_note_missed(owner, e, c, "") }
         } else {
             tc_er_walk(program, node_body(c), [], owner, kids)
         }
     }
-    owner.missed
+    owner
 }
 
 fn tc_fr_note_missed(owner: ErOwner, req: Str, site: Int, what: Str) {
@@ -54769,7 +55260,7 @@ fn tc_fr_type_row(t: Int) -> List[Str] {
 // The effects of the row key of type `t`; [] for the empty row.
 fn tc_row_key_effects(t: Int) -> List[Str] {
     let key = ty_pool.get(t).unwrap().row
-    if key == "" { [] } else { key.split(", ") }
+    if key == "" || key == FN_ROW_PURE { [] } else { key.split(", ") }
 }
 
 // The fn type a call through a value runs: the callee's, or for `s.f()` the field `f`'s.
@@ -55072,7 +55563,7 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, memo: Map[Str, List[Str]
         None => {}
     }
     let mut out: List[Str] = []
-    tc_er_push_all(out, tc_fr_value_row(program, v, owner.msg_ran, owner.assigns, owner.hook, []))
+    tc_er_push_all(out, tc_fr_value_row(program, v, owner.msg_ran, owner.assigns, owner.hook, []).missed)
     if k == NodeKind.IfExpr || k == NodeKind.MatchExpr || k == NodeKind.Block {
         let mut leaves: List[Int] = []
         for x in tc_tm_value_walk([v], owner.assigns, leaves) {

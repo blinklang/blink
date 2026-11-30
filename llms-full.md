@@ -1525,6 +1525,7 @@ with stdin_from("1\n2") { /* code that reads stdin sees "1\n2" */ }
 
 - A `_` in a row needs a source: a type parameter whose bound has a method with a `_` row (`T: Closeable`). Else it is `E0551 UnsourcedEffectWildcard`. A `_` in a trait method declaration needs no source.
 - A row slot is one anonymous `! _` in brackets after the type parameters: `type Cleanup[! _] { run: fn() -> Int ! _ }`. Any other slot, such as `type Cleanup[! E]` or a concrete row, is `E0571 InvalidRowSlot`. `Cleanup[Int]` (a type in the slot) and `Plain[! IO]` (a row on a type with no slot) are `E0572 RowSlotMismatch`. `type Cleanup ! _ {` is `E0573 RowSlotAfterName`; write `type Cleanup[! _] {`.
+- A fn type's row is part of the type. A fn value with an effect that the expected row lacks is `E0574 EffectMismatchInFnType`: `apply(logger, 42)` where `apply` takes `f: fn(Int) -> Int` and `logger` does `IO.Log`. A pure fn fits an effectful fn type, and `_` takes any row. In a parameter of a fn type the rule is reversed, and in a type argument (`List[fn() -> Int ! IO]`) the rows must match exactly. Widen the parameter to `! _` (and give the fn `! _`), give a struct a row slot, or remove the effect from the callback.
 - An impl method's row may not be wider than its trait method's row (`E0904 TraitContractEffectMismatch`). Give the trait method `! _` to let each impl choose.
 - A generic fn that calls `t.close()`, or holds `with t`, through a `Closeable` or `BlockHandler` bound must declare `! _` (E0500).
 
