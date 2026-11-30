@@ -1,5 +1,5 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode}
-import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, is_builtin_effect_handle, is_builtin_op_root}
+import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, is_builtin_effect_handle, is_builtin_op_root}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -24011,6 +24011,102 @@ fn nr_fn_reserves_ue_handle(handle: Str) -> Bool {
     false
 }
 
+// What the left of the dot names. Only a Value is a receiver to lower; each other role is a
+// qualifier, and each keys a different lowering.
+pub type Receiver { Value, Namespace, Module, TypeOwner, TypeParam, TraitOwner, EffectHandle, BuiltinDefault }
+
+pub fn tc_receiver_role(call: Int) -> Option[Receiver] ! State {
+    tc_local_binder.receiver_role.get(call)
+}
+
+// Whether the call `ns.method(..)` reads the module the file binds as `ns`. The spec does not
+// yet settle a site with no role, so the per-method reading decides it: the module, unless
+// the method is a namespace intrinsic the file leaves to the built-in.
+fn tc_head_reads_module(role: Option[Receiver], ns: Str, method: Str) -> Bool {
+    match role {
+        Some(r) => r == Receiver.Module
+        None => is_intrinsic_method(ns, method) == 0 || tc_ns_call_reads_module(ns) != 0
+    }
+}
+
+// The role of the head `x` of the call `x.m(..)`, in the order of the spec: a binding holds a
+// value (§10.1); a handle the fn reserves wins over a module qualifier of its spelling, and
+// outside such a fn the qualifier holds (§4.12 *A handle wins over a module qualifier*); a
+// built-in namespace is what is left when nothing here binds the name. None when `x` can name
+// none of the three, is `default`, which has a reading of its own, or is a user handle at a
+// site the spec leaves open, which keeps its per-method reading.
+fn nr_receiver_role(call: Int, x: Str) -> Option[Receiver] {
+    if x == "default" { return None }
+    let module = nr_qualifier_module_here(x)
+    let namespace = is_builtin_namespace(x) != 0
+    let user_handle = is_user_effect_handle_name(x) != 0 && !namespace
+    if module == "" && !user_handle && !namespace { return None }
+    if nr_top_index(x) != -1 && !nr_namespace_binding_out_of_scope(x) { return Some(Receiver.Value) }
+    let method = node_method(call)
+    if user_handle {
+        if module == "" || !nr_row_decides_site() { return None }
+        let handle_op = nr_module_declares(module, method) == 0 && nr_ue_handle_has_op(x, method)
+        return Some(if nr_fn_reserves_ue_handle(x) || handle_op { Receiver.EffectHandle } else { Receiver.Module })
+    }
+    if module != "" && nr_row_decides_handle(x, module) {
+        let handle_op = nr_module_declares(module, method) == 0 && is_intrinsic_method(x, method) != 0
+        return Some(if nr_fn_reserves_builtin_handle(x) || handle_op { Receiver.Namespace } else { Receiver.Module })
+    }
+    // The spec does not settle these shapes yet, so the per-method reading decides them.
+    if module != "" && tc_head_reads_module(None, x, method) { return Some(Receiver.Module) }
+    if namespace { return Some(Receiver.Namespace) }
+    Some(Receiver.Module)
+}
+
+// Whether an effect that has the handle `handle` here declares the operation `method`.
+fn nr_ue_handle_has_op(handle: Str, method: Str) -> Bool {
+    for ed in tc_ue_handle_decls_here(handle) {
+        if tc_ue_op_named(effect_decl_ops(ed), method) >= 0 { return true }
+    }
+    false
+}
+
+// Whether §4.12 alone settles which of the built-in handle `x` and the user module `module`
+// the head names here: the site is in the body of a fn, outside a closure, and the module is
+// the program's own. The spec leaves open a test block, a closure, a handler, the handles
+// `time` and `rand`, a std module bound to a handle spelling, and a `main`
+// without a row.
+fn nr_row_decides_handle(x: Str, module: Str) -> Bool {
+    if !is_builtin_effect_handle(x) || x == "time" || x == "rand" { return false }
+    if module.starts_with("std_") { return false }
+    // `main` holds every built-in effect with no row (§4.6); whether that row reserves the
+    // handles the spec leaves open.
+    if tc_current_fn_node >= 0 && !nr_walk.in_trait_or_impl && node_effects(tc_current_fn_node) == -1 && tc_is_entry_main(tc_current_fn_node) { return false }
+    nr_row_decides_site()
+}
+
+// Whether the site is in the body of a fn of its own row: not a test block, a closure, a
+// handler clause or the body of a `with` other than `with arena`, which the spec leaves open
+// (§4.12).
+fn nr_row_decides_site() -> Bool {
+    tc_current_fn_node >= 0 && nr_walk.closure_depth == 0 && nr_walk.handler_depth == 0
+}
+
+// Whether the row of the function under check names the built-in effect whose handle is
+// `handle`, or one of its sub-effects (§3c.4).
+fn nr_fn_reserves_builtin_handle(handle: Str) -> Bool {
+    if tc_current_fn_node == -1 { return false }
+    let row = node_effects(tc_current_fn_node)
+    if row == -1 { return false }
+    let mut root = ""
+    for r in builtin_effect_tree_roots() {
+        if builtin_effect_handle(r) == handle { root = r }
+    }
+    if root == "" { return false }
+    let mut i = 0
+    while i < sublist_length(row) {
+        let name = tc_row_effect_name(sublist_get(row, i))
+        if name == root || name.starts_with("{root}.") { return true }
+        i = i + 1
+    }
+    false
+}
+
 // The declared effects the row of `fn_node` names, each once.
 fn tc_row_user_effects(fn_node: Int) -> List[Int] {
     let mut out: List[Int] = []
@@ -27264,8 +27360,13 @@ type LocalBinders {
     // The scrutinee of the match whose arm pattern binds each binder node, so a walk can find
     // what a match binder holds.
     match_scrutinee: Map[Int, Int]
+    // The role name resolution gave the head of each `x.m(..)` call whose `x` could name a
+    // module, a built-in namespace or an effect handle, keyed by the call. Type checking and
+    // codegen read it and do not decide again, so one file's import cannot change what another
+    // file's call reaches.
+    receiver_role: Map[Int, Receiver]
 }
-let mut tc_local_binder: LocalBinders = LocalBinders { of_ident: Map(), match_scrutinee: Map() }
+let mut tc_local_binder: LocalBinders = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map() }
 
 // The node that bound the local, parameter or pattern name this ident reads, or -1 when the
 // ident reads a global, a function, a builtin, or a binder that recorded no node.
@@ -28022,8 +28123,11 @@ type NrWalkContext {
     // The signature parameters MissingParamType refused, so the walk of the body reports
     // nothing more about them.
     untyped_params: Set[Int]
+    // How many handler clauses and `with` bodies enclose the walk; §4.12 decides no site in
+    // either.
+    handler_depth: Int
 }
-let mut nr_walk: NrWalkContext = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set() }
+let mut nr_walk: NrWalkContext = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0 }
 let mut nr_warn_unused: Int = 0
 // The E0301 region-boundary check must run ONLY in the type-inference
 // pass (tc_check_fn/tc_check_body), where annotations are honored (final_tid =
@@ -33305,7 +33409,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     nr_name_top.clear()
     nr_scope_frames = []
     nr_scope_depth = 0
-    nr_walk = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set() }
+    nr_walk = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0 }
     nr_warn_unused = 1
     nr_impl_type_names = []
     nr_impl_method_names = []
@@ -33316,7 +33420,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     nr_forget_answers()
     tc_call_decl = Map()
     tc_global_read_decl = Map()
-    tc_local_binder = LocalBinders { of_ident: Map(), match_scrutinee: Map() }
+    tc_local_binder = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map() }
     tc_ue.row_names = Map()
     nr_read_budget_effects(program)
     nr_push_scope()
@@ -35445,7 +35549,14 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         let mut is_module_qual = 0
         if obj != -1 && node_kind(obj) == NodeKind.Ident {
             let obj_name = node_name(obj)
-            if nr_qualifier_module_here(obj_name) != "" && nr_receiver_is_defined(obj_name) == 0 {
+            let role = nr_receiver_role(node, obj_name)
+            match role {
+                Some(r) => tc_local_binder.receiver_role.insert(node, r)
+                None => {}
+            }
+            // The spec does not settle a head with no role, so a bound qualifier records the
+            // qualified call and later stages decide it per method.
+            if role == Some(Receiver.Module) || (role.is_none() && nr_qualifier_module_here(obj_name) != "" && nr_receiver_is_defined(obj_name) == 0) {
                 is_module_qual = 1
                 nr_record_qualified_call(node, obj_name, node_method(node))
             }
@@ -35804,11 +35915,13 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         let wh_sl = node_handlers(node)
         nr_push_scope()
         let mut has_item_without_as = false
+        let mut installs_handler = false
         if wh_sl != -1 {
             let mut wi = 0
             while wi < sublist_length(wh_sl) {
                 let wh_item = sublist_get(wh_sl, wi)
                 let wh_kind = node_kind(wh_item)
+                if !(wh_kind == NodeKind.Ident && node_name(wh_item) == "arena") { installs_handler = true }
                 if wh_kind == NodeKind.WithResource {
                     if nr_is_builtin_panic_hook_call(node_value(wh_item)) {
                         nr_check_panic_hook_item(node_value(wh_item))
@@ -35834,7 +35947,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         }
         // After the items, so a later item does not get the help for an earlier one.
         if has_item_without_as { nr_scope_push_entry(NR_ITEM_WITHOUT_AS, 0, TYPE_UNKNOWN, -1) }
+        if installs_handler { nr_walk.handler_depth = nr_walk.handler_depth + 1 }
         nr_check_node(node_body(node))
+        if installs_handler { nr_walk.handler_depth = nr_walk.handler_depth - 1 }
         nr_pop_scope()
         return
     }
@@ -35865,7 +35980,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 // in its body names (nr_resolve_default_receiver).
                 if node_name(node) != "" { tc_publish_node_tid(m, make_handler_type(tc_handler_effect_at(node))) }
                 if node_kind(m) == NodeKind.FnDef { nr_refuse_untyped_clause_params(node, m) }
+                nr_walk.handler_depth = nr_walk.handler_depth + 1
                 nr_check_fn(m)
+                nr_walk.handler_depth = nr_walk.handler_depth - 1
                 i = i + 1
             }
         }
@@ -42077,7 +42194,11 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     if dflt_ret != -1 { return dflt_ret }
                 }
             }
-            if nr_receiver_is_defined(obj_written) == 0 && is_user_effect_handle_name(obj_name) != 0 {
+            let head_role = tc_local_binder.receiver_role.get(node)
+            // Outside a fn whose row reserves a user handle, a module qualifier of its spelling
+            // holds (§4.12), so the call is no operation.
+            let ue_hidden = head_role == Some(Receiver.Module) && is_builtin_namespace(obj_name) == 0
+            if nr_receiver_is_defined(obj_written) == 0 && is_user_effect_handle_name(obj_name) != 0 && !ue_hidden {
                 let ue_decls = tc_ue_handle_decls_here(obj_name)
                 let ue_decl = ue_decls.get(0) ?? -1
                 let ue_sig = lookup_fnsig(tc_ue_op_key(ue_decl, method))
@@ -42092,9 +42213,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let _ = check_arg_shapes("{obj_name}.{method}", ue_sig, node_args(node), 0, node)
                     return fnsig_pool.get(ue_sig).unwrap().ret
                 }
-                // A call through a qualifier the handle hides needs the help and fix of §4.4.7,
-                // which this report does not give, so that call still reads the module.
-                if nr_names_ue_handle(obj_name) && nr_qualifier_module_here(obj_name) == "" {
+                // A reserved handle hides a module qualifier of its spelling, so a name that is no
+                // operation is E0505 even where the module has a fn of that name.
+                if head_role == Some(Receiver.EffectHandle) || (head_role.is_none() && nr_names_ue_handle(obj_name) && nr_qualifier_module_here(obj_name) == "") {
                     return tc_report_unknown_ue_op(node, obj_name, ue_decl, method)
                 }
             }
@@ -42125,7 +42246,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // intrinsic needs no import (that is what makes it an intrinsic), and
             // is_intrinsic_method already restricts the namespace. nr_is_defined keeps a
             // local that shadows the namespace spelling on its own receiver-typed arm.
-            if nr_receiver_is_defined(obj_written) == 0 && is_intrinsic_method(obj_name, method) != 0 && tc_ns_call_reads_module(obj_name) == 0 {
+            if nr_receiver_is_defined(obj_written) == 0 && is_intrinsic_method(obj_name, method) != 0 && !tc_head_reads_module(head_role, obj_name, method) {
                 if obj_name == "trace" && method == "log" { tc_intrinsic_calls.insert(node, INTRINSIC_TRACE_LOG) }
                 let surface_root = builtin_op_root_of_handle(obj_name)
                 if surface_root != "" && builtin_op_surface_fn(surface_root, method) != "" {
@@ -42186,7 +42307,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return TYPE_VOID
                 }
             }
-            if tc_site_qualifier_module(obj_name, node) != "" && nr_receiver_is_defined(obj_written) == 0 && (is_intrinsic_method(obj_name, method) == 0 || tc_ns_call_reads_module(obj_name) != 0) {
+            if tc_site_qualifier_module(obj_name, node) != "" && nr_receiver_is_defined(obj_written) == 0 && tc_head_reads_module(head_role, obj_name, method) {
                 return tc_infer_module_qualified_call(node, obj_name, method, obj_t, args_sl)
             }
             // Every path below reads the receiver Ident as a TYPE NAME. A name with
@@ -46225,6 +46346,7 @@ fn tc_call_is_handle_op(node: Int) -> Bool {
     // An effect a file declares itself may take the name `Term`, and then `term` is its handle.
     if tc_call_user_effect(node) >= 0 { return false }
     let ns = node_name(obj)
+    if tc_local_binder.receiver_role.get(node) == Some(Receiver.Module) && !tc_tm_calls_op_wrapper(node, ns) { return false }
     // A `rand.op(..)` call reaches the op through its wrapper declaration, and is still the op.
     if tc_namespace_call_reads_module(node) && !tc_tm_calls_op_wrapper(node, ns) { return false }
     is_intrinsic_method(ns, node_method(node)) != 0

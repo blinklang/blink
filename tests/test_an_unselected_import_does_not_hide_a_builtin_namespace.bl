@@ -53,3 +53,248 @@ test "a pub fn env in an unselected import leaves env.var the built-in" {
     assert(r.success())
     assert_eq(r.out, "set\n3\n")
 }
+
+// A user module spelled like a built-in namespace (§4.12, *A handle wins over a module
+// qualifier*): in a fn that does not declare the effect, `io` is the module qualifier; in a fn
+// that declares IO, `io` is the reserved handle. A file that does not import the module keeps
+// the built-in.
+let USER_IO = #"pub fn println(s: Str) -> Int {
+    s.len()
+}
+
+pub fn greet() -> Int {
+    7
+}
+"#
+
+let NO_IMPORT_FILE = #"pub fn say() ! IO {
+    io.println("from b")
+}
+"#
+
+let USER_IO_MAIN = #"import io
+import b
+
+fn count(s: Str) -> Int {
+    io.println(s)
+}
+
+fn main() ! IO {
+    b.say()
+    io.println("{count("xyz")}")
+}
+"#
+
+let LOCAL_IO_MAIN = #"import io
+
+fn local_len() -> Int {
+    let io = "abcd"
+    io.len()
+}
+
+fn greeting() -> Int {
+    io.greet()
+}
+
+fn main() ! IO {
+    io.println("{local_len()} {greeting()}")
+}
+"#
+
+let HANDLE_IO_MAIN = #"import io
+
+fn greeting() -> Int {
+    io.greet()
+}
+
+fn main() ! IO {
+    let n = greeting()
+    io.println("handle {n}")
+}
+"#
+
+let ROWLESS_MAIN_IO = #"import io
+
+fn greeting() -> Int {
+    io.greet()
+}
+
+fn main() {
+    io.println("main holds IO {greeting()}")
+}
+"#
+
+let METHOD_NAMED_MAIN_IO = #"import io
+
+type Box {
+    n: Int
+}
+
+trait Runner {
+    fn main(self) -> Int
+}
+
+impl Runner for Box {
+    fn main(self) -> Int {
+        io.println("abcd{self.n}")
+    }
+}
+
+fn main() ! IO {
+    let b = Box { n: 1 }
+    io.println("{b.main()}")
+}
+"#
+
+let HANDLE_IO_MODULE_FN_MAIN = #"import io
+
+fn main() ! IO {
+    io.println("{io.greet()}")
+}
+"#
+
+// Builds a package of `files` (name, source) as src/<name>.bl and `entry` as src/main.bl, runs
+// it, and removes it.
+fn build_and_run_pkg(tag: Str, files: List[(Str, Str)], entry: Str) -> ProcessResult ! FS.Write, Process.Spawn, Env.Read {
+    let root = "{compile_test_helpers.scratch_root()}/{tag}"
+    compile_test_helpers.sh("mkdir -p {root}/src")
+    fs.write("{root}/blink.toml", "[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\n").unwrap()
+    for (name, text) in files {
+        fs.write("{root}/src/{name}.bl", text).unwrap()
+    }
+    fs.write("{root}/src/main.bl", entry).unwrap()
+    let bin = "{root}/main_bin"
+    let b = process.run("build/blink", ["build", "{root}/src/main.bl", "-o", bin]).unwrap()
+    assert_eq(b.err_out, "", "{b.out}{b.err_out}")
+    assert(b.success(), "{b.out}{b.err_out}")
+    let r = process.run(bin, []).unwrap()
+    compile_test_helpers.clean_bin(tag)
+    r
+}
+
+test "a user module named like a built-in namespace owns the qualifier in a fn without the effect" {
+    let r = build_and_run_pkg("user_io_module_wins", [("io", USER_IO), ("b", NO_IMPORT_FILE)], USER_IO_MAIN)
+    assert(r.success())
+    assert_eq(r.out, "from b\n3\n")
+}
+
+test "a local named like a built-in namespace hides the user module of that name" {
+    let r = build_and_run_pkg("local_io_hides_module", [("io", USER_IO)], LOCAL_IO_MAIN)
+    assert(r.success())
+    assert_eq(r.out, "4 7\n")
+}
+
+test "in a fn that declares the effect the handle wins over a user module of that name" {
+    let r = build_and_run_pkg("handle_io_wins", [("io", USER_IO)], HANDLE_IO_MAIN)
+    assert(r.success())
+    assert_eq(r.out, "handle 7\n")
+}
+
+// `main` holds every built-in effect without a row (section 4.6), so its `io` is the handle.
+test "a main without a row still reaches the built-in io over a user module of that name" {
+    let r = build_and_run_pkg("rowless_main_io", [("io", USER_IO)], ROWLESS_MAIN_IO)
+    assert(r.success())
+    assert_eq(r.out, "main holds IO 7\n")
+}
+
+test "a method named main without a row reaches the user module, as any rowless fn does" {
+    let r = build_and_run_pkg("method_named_main_io", [("io", USER_IO)], METHOD_NAMED_MAIN_IO)
+    assert(r.success())
+    assert_eq(r.out, "5\n")
+}
+
+test "a user module fn is not reachable through a reserved handle of that spelling" {
+    let out = compile_test_helpers.compile_xmod_capture(HANDLE_IO_MODULE_FN_MAIN, "io", USER_IO, "handle_io_hides_module_fn")
+    assert(out.contains("E0505"), out)
+}
+
+// The same holds for a user effect: `effect Path` has the handle `path`, which `import
+// std.path` also binds.
+let USER_HANDLE_FN_THROUGH_HANDLE = #"import std.path
+
+effect Path {
+    effect Read {
+        fn root() -> Str
+    }
+}
+
+fn root_joined(leaf: Str) -> Str ! Path {
+    path.path_join(path.root(), leaf)
+}
+
+fn main() ! IO {
+    io.println("x")
+}
+"#
+
+let USER_HANDLE_ROWLESS_MODULE = #"import std.path
+
+effect Path {
+    effect Read {
+        fn root() -> Str
+    }
+}
+
+fn joined() -> Str {
+    path.path_join("/a", "b")
+}
+
+fn main() ! IO {
+    io.println(joined())
+}
+"#
+
+test "a module fn is not reachable through a user handle that the fn reserves" {
+    let out = compile_test_helpers.compile_and_capture(USER_HANDLE_FN_THROUGH_HANDLE, "user_handle_hides_module_fn")
+    assert(out.contains("E0505"), out)
+    assert(out.contains("`path_join` is not an operation of effect `Path`"), out)
+}
+
+test "a user handle does not hide its module qualifier in a fn without the effect" {
+    let out = compile_test_helpers.compile_and_capture(USER_HANDLE_ROWLESS_MODULE, "user_handle_rowless_module")
+    assert(!out.contains("error"), out)
+}
+
+// A rowless fn that calls an operation the module lacks gets the effect's report and its fix:
+// adding the row is the change that makes the call work.
+let USER_HANDLE_ROWLESS_OP = #"import std.path
+
+effect Path {
+    effect Read {
+        fn root() -> Str
+    }
+}
+
+fn joined() -> Str {
+    path.root()
+}
+
+fn main() ! IO {
+    io.println(path.path_join("a", "b"))
+}
+"#
+
+let BUILTIN_HANDLE_ROWLESS_OP = #"import io
+
+fn say() {
+    io.print("x")
+}
+
+fn main() ! IO {
+    say()
+}
+"#
+
+test "a user handle op the module lacks, in a fn without the effect, asks for the effect" {
+    let out = compile_test_helpers.compile_and_capture(USER_HANDLE_ROWLESS_OP, "user_handle_rowless_op")
+    assert(out.contains("E0500"), out)
+    assert(out.contains("Path.Read"), out)
+    assert(!out.contains("no member"), out)
+}
+
+test "a built-in handle op the module lacks, in a fn without the effect, asks for the effect" {
+    let out = compile_test_helpers.compile_xmod_capture(BUILTIN_HANDLE_ROWLESS_OP, "io", USER_IO, "builtin_handle_rowless_op")
+    assert(out.contains("E0500"), out)
+    assert(out.contains("IO.Print"), out)
+    assert(!out.contains("no member"), out)
+}
