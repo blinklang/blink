@@ -84,11 +84,16 @@ elif grep -q SELFTEST_STD_PCH "$src"; then
     # The prologue of a user unit and the cc line of `blink build --debug`. The
     # -H trace, kept beside the binary, names each header file cc read. A gated
     # unit defines a macro the header tests before the include, as a native dep
-    # gate does.
+    # gate does. The unit compiles twice: in build/, where the include finds the
+    # sandbox build/libblink_std.h, as a test's own cc of a program does; and in
+    # a dir with no header, where it finds the compiler's, as a real unit does.
     gate=""
     grep -q SELFTEST_STD_PCH_GATED "$src" && gate='#define BLINK_TEST_BUILD 1\n'
     printf "#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1\n${gate}#include \"libblink_std.h\"\nint main(void) { return std_marker() - STD_MARKER; }\n" > "$out.c"
     cc -pipe -g -O0 -DBLINK_DEBUG -H -o "$out" "$out.c" -I"$(dirname "$0")" -Wl,--gc-sections -lm -pthread 2> "$out.trace" || { cat "$out.trace"; exit 1; }
+    mkdir -p "$out.snap"
+    cp "$out.c" "$out.snap/unit.c"
+    cc -pipe -g -O0 -DBLINK_DEBUG -H -c -o "$out.snap/unit.o" "$out.snap/unit.c" -I"$(dirname "$0")" -pthread 2>> "$out.trace" || { cat "$out.trace"; exit 1; }
     cat "$out.trace"
 elif grep -q SELFTEST_DEBUG_INFO "$src"; then
     # The cc line `blink build --debug` runs. The row deletes the binary when
@@ -314,7 +319,11 @@ printf '// SELFTEST_STD_PCH\n' > "$R/tests/test_selftest_std_pch.bl"
 printf '// SELFTEST_STD_PCH SELFTEST_STD_PCH_GATED\n' > "$R/tests/test_selftest_std_pch_gated.bl"
 printf 'tests/test_selftest_std_pch.bl\ntests/test_selftest_std_pch_gated.bl\n' > "$WORK/std_pch.txt"
 pch_trace="$R/build/corpus/work/test_selftest_std_pch/build/test_selftest_std_pch.trace"
-pch_used() { head -1 "$pch_trace" 2>/dev/null | grep -q '^! .*/libblink_std\.h\.gch$'; }
+gated_trace="$R/build/corpus/work/test_selftest_std_pch_gated/build/test_selftest_std_pch_gated.trace"
+# pch_reads <trace>: how many compiles in the trace read a PCH. The PCH is a dir
+# of one PCH per flag set; -H marks the one cc reads with "!".
+pch_reads() { grep -c '^! .*/libblink_std\.h\.gch/[^/]*$' "$1" 2>/dev/null; }
+pch_used() { [ "$(pch_reads "$pch_trace")" -gt 0 ]; }
 # run_pch_row <label> <why>: one row through corpus_one.sh alone, which must
 # pass without reading a PCH.
 run_pch_row() {
@@ -329,20 +338,22 @@ run_pch_row() {
 }
 run_corpus --only "$WORK/std_pch.txt" --no-lint
 expect "std-pch-build" 0 $?
-if pch_used; then
+if [ "$(pch_reads "$pch_trace")" = 2 ]; then
     echo "PASS std-pch-used"
 else
-    echo "FAIL std-pch-used: the row did not read a PCH of libblink_std.h"
+    echo "FAIL std-pch-used: a compile of the row did not read a PCH of libblink_std.h"
     sed 's/^/    /' "$pch_trace" 2>/dev/null | head -5
     fail=1
 fi
 # gcc drops a PCH whose pre-include macros differ and reads the header; the
-# corpus cc warns, so the row's log says why.
-if grep -q 'libblink_std\.h\.gch.*not used because' "$R/build/corpus/logs/test_selftest_std_pch_gated.build.log"; then
+# corpus cc warns, so the row's log says why. The other PCHs in the dir draw a
+# warning too, so the row must also read none.
+if grep -q 'libblink_std\.h\.gch.*not used because' "$R/build/corpus/logs/test_selftest_std_pch_gated.build.log" \
+    && [ -s "$gated_trace" ] && [ "$(pch_reads "$gated_trace")" = 0 ]; then
     echo "PASS std-pch-rejected-warns"
 else
-    echo "FAIL std-pch-rejected-warns: no -Winvalid-pch line in the gated row log"
-    sed 's/^/    /' "$R/build/corpus/logs/test_selftest_std_pch_gated.build.log"
+    echo "FAIL std-pch-rejected-warns: the gated row read a PCH, or its log has no -Winvalid-pch line"
+    sed 's/^/    /' "$R/build/corpus/logs/test_selftest_std_pch_gated.build.log" "$gated_trace"
     fail=1
 fi
 # gcc never compares a PCH with the headers it was built from, so a row whose

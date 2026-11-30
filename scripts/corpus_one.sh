@@ -161,13 +161,18 @@ if [ ! -d "$prelude_lib/std" ]; then
     exit 2
 fi
 ln -s "$(readlink -f "$prelude_lib")" "$work/build/lib"
-# The unit's cc looks for libblink_std.h.gch beside the libblink_std.h it
-# includes. corpus.sh keeps its PCH under a key of the headers it read, and a
+# cc looks for libblink_std.h.gch beside the libblink_std.h it includes.
+# corpus.sh keeps its PCH dir under a key of the headers it read, and a
 # compiler that ships other headers finds none, so its row reads the header.
+# A test's own cc includes the sandbox build/libblink_std.h, so the link serves
+# it. The row's own build includes the header from the compiler's install
+# dir; CORPUS_STD_PCH_DIR makes the corpus cc search the PCH dir first.
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp_dir" | head -1)
-pch="$root/build/corpus/pch/$pch_key/libblink_std.h.gch"
-if [ -n "$pch_key" ] && [ -f "$pch" ]; then
-    ln -s "$pch" "$work/build/libblink_std.h.gch"
+pch_dir="$root/build/corpus/pch/$pch_key"
+pch_inc=""
+if [ -n "$pch_key" ] && [ -d "$pch_dir/libblink_std.h.gch" ]; then
+    ln -s "$pch_dir/libblink_std.h.gch" "$work/build/libblink_std.h.gch"
+    pch_inc="$pch_dir"
 fi
 if [ ! -x "$work/build/blink" ]; then
     echo "corpus_one: no blink binary in $comp_dir" >&2
@@ -208,9 +213,10 @@ limit_line() {
 }
 
 # first_line <log> <ERE>: the first line that matches, skipping capped.sh's
-# own lines: its notices and cap lines say nothing about the test.
+# own lines: its notices and cap lines say nothing about the test. It also
+# skips the corpus cc's line for each std PCH it drops before the one it reads.
 first_line() {
-    grep -v '^capped.sh: ' "$1" | grep -m1 -E "$2"
+    grep -v -e '^capped.sh: ' -e 'libblink_std\.h\.gch/.*not used because' "$1" | grep -m1 -E "$2"
 }
 
 # Only a test build keeps test blocks, and it runs them, never main. A file with a main and
@@ -228,6 +234,7 @@ first_error=""
     unset BLINK_ROOT BLINK_BIN
     export BLINK_CACHE_DIR=""
     export PATH="$ccdir:$PATH"
+    export CORPUS_STD_PCH_DIR="$pch_inc"
     child "$build_timeout" "$build_log.limit" "$blink_bin" "$build_cmd" "tests/$base.bl" -o "build/$base" --debug
 ) > "$build_log" 2>&1
 build_rc=$?

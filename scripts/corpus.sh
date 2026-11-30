@@ -234,18 +234,24 @@ slice_total=$(wc -l < "$slice_list" | tr -d ' ')
 [ -f build/gc_unity.c ] || ./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
 
 results="build/corpus/results"
-rm -rf "$results" build/corpus/work build/corpus/native build/corpus/compiler_archive build/corpus/cc build/corpus/pch build/corpus/locks
+rm -rf "$results" build/corpus/work build/corpus/native build/corpus/compiler_archive build/corpus/cc build/corpus/pch build/corpus/pch.*log build/corpus/locks
 mkdir -p "$results" build/corpus
 
 # The corpus builds with --debug for debug_assert and the runtime's debug
 # checks. The -g that --debug also passes changes no code, nothing in the
 # corpus reads debug info, and it costs cc and link time in every build. The
 # compiler archive and each file's build run with this cc first on PATH, which
-# drops -g and runs the real cc. It also passes -Winvalid-pch, so a row whose
-# cc drops the PCH below says why in its log.
+# drops -g and runs the real cc. It also passes -Winvalid-pch, so when a row's
+# cc reads no PCH, its log says why cc dropped each one.
+#
+# A row's own build includes libblink_std.h from the compiler's install dir,
+# where no PCH is. corpus_one.sh names the PCH dir in CORPUS_STD_PCH_DIR only
+# when its headers are those of the row's compiler, and this cc puts that dir
+# first on the include path. The install dir stays as it is: a .gch in it
+# changes what the compiler itself does.
 real_cc="$(command -v cc)" || { echo "corpus: no cc on PATH" >&2; exit 2; }
 mkdir -p build/corpus/cc
-printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch "$@"\n' "'$real_cc'" > build/corpus/cc/cc
+printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch ${CORPUS_STD_PCH_DIR:+"-I$CORPUS_STD_PCH_DIR"} "$@"\n' "'$real_cc'" > build/corpus/cc/cc
 chmod +x build/corpus/cc/cc
 
 # A file whose program links a vendored native dep compiles that dep's C source
@@ -268,24 +274,43 @@ done
 
 # Each row's unit includes libblink_std.h first, and reading it is about a
 # quarter of a small row's cc. Precompile it once, beside links to the two
-# headers a sandbox links, with the flags of a corpus build: those of
-# `blink build --debug`, less -g, plus the define the unit puts before the
-# include (-pthread defines _REENTRANT, which the header reads). gcc drops a
-# PCH built with other flags or macros and reads the header instead. With no
-# PCH every row still builds, so a failure here costs time only.
+# headers a sandbox links. gcc drops a PCH built with other flags or macros and
+# reads the header instead, so libblink_std.h.gch is a dir of one PCH for each
+# set of flags the corpus compiles the header with. gcc tries them in the order
+# the file system lists them and reads the first that fits. All have the define a unit puts before the include. -pthread
+# defines _REENTRANT, which the header reads.
+#   debug           a row's unit: `blink build --debug`, less -g
+#   debug-nothread  a row's -c compiles with no -pthread: an @ffi.struct probe,
+#                   a per-module unit
+#   nodebug         a test's own cc of a program, with -pthread and no --debug
+# Each PCH builds outside the dir: gcc tries every file in a .gch dir. A PCH
+# that fails to build is left out, and with no PCH every row still builds, so a
+# failure here costs time only.
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp")
 pch_pid=""
 if [ -n "$pch_key" ]; then
     pch_dir="build/corpus/pch/$(sed -n 1p <<< "$pch_key")"
-    mkdir -p "$pch_dir"
+    mkdir -p "$pch_dir/libblink_std.h.gch.tmp"
     ln -s "$(sed -n 2p <<< "$pch_key")" "$pch_dir/libblink_std.h"
     ln -s "$(sed -n 3p <<< "$pch_key")" "$pch_dir/runtime.h"
     (
         trap - INT QUIT
-        if ! cc -pipe -O0 -DBLINK_DEBUG -pthread -DBLINK_USE_EXTERN_RUNTIME_STORAGE=1 -x c-header \
-                -o "$pch_dir/libblink_std.h.gch.tmp" "$pch_dir/libblink_std.h" > build/corpus/pch.log 2>&1 \
-                || ! mv "$pch_dir/libblink_std.h.gch.tmp" "$pch_dir/libblink_std.h.gch"; then
-            echo "corpus: no PCH of libblink_std.h, rows read the header (see build/corpus/pch.log)" >&2
+        # A job sent to the background starts with INT and QUIT ignored again.
+        pch_cc() {
+            trap - INT QUIT
+            local out="$pch_dir/libblink_std.h.gch.tmp/$1"
+            cc -pipe -O0 -DBLINK_USE_EXTERN_RUNTIME_STORAGE=1 "${@:2}" -x c-header \
+                -o "$out" "$pch_dir/libblink_std.h" > "build/corpus/pch.$1.log" 2>&1 && return
+            rm -f "$out"
+            echo "corpus: no $1 PCH of libblink_std.h (see build/corpus/pch.$1.log)" >&2
+        }
+        pch_cc debug -DBLINK_DEBUG -pthread &
+        pch_cc debug-nothread -DBLINK_DEBUG &
+        pch_cc nodebug -pthread &
+        wait
+        if [ -z "$(ls -A "$pch_dir/libblink_std.h.gch.tmp")" ] \
+            || ! mv "$pch_dir/libblink_std.h.gch.tmp" "$pch_dir/libblink_std.h.gch"; then
+            echo "corpus: no PCH of libblink_std.h, rows read the header" >&2
         fi
     ) &
     pch_pid=$!
