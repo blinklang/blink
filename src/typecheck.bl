@@ -15845,6 +15845,254 @@ fn tc_settle_alias_decl(atd: Int) ! TypeCheck.Resolve, Diag.Report {
     nr_current_module = saved_module
 }
 
+// §11.1 *Annotations on a Type Alias*: an alias creates no type, so an annotation that needs a
+// declaration of its own is E1110 on it, one per annotation. Runs once every alias has settled,
+// so the help can name the struct or enum the alias names.
+fn tc_reject_alias_annotations(td: Int) ! TypeCheck.Resolve, Diag.Report {
+    if !tc_is_alias_decl(td) { return }
+    let anns = node_handlers(td)
+    if anns == -1 { return }
+    // Read before the save: a call between the save and the assignment would make the pair
+    // speculative (W0551) rather than a binding.
+    let module = node_module(td)
+    let saved_module = nr_current_module
+    nr_current_module = module
+    let label = "`{node_name(td)}` is another name for `{tc_alias_target_text(td)}`"
+    let mut i = 0
+    while i < sublist_length(anns) {
+        let ann = sublist_get(anns, i)
+        let name = node_name(ann)
+        if name == "derive" || name == "where" || name == "invariant" || name == "ffi.struct" || name == "ffi.opaque" {
+            let (end_line, end_col) = tc_annotation_end(ann)
+            let (help, notes) = match name {
+                "derive" => tc_alias_derive_help(td, ann, end_line, end_col)
+                "where" => (tc_alias_where_help(td, ann, end_line, end_col), [])
+                "invariant" => ("an invariant needs a type of its own; declare a newtype: `{tc_alias_struct_form(td)}`", [])
+                "ffi.struct" => ("a C struct is declared with its fields: `@ffi.struct(...) type {node_name(td)} \{ ... }`", [])
+                _ => ("a C type with no visible fields is declared with no body: `@ffi.opaque(...) type {node_name(td)}`", [])
+            }
+            diag_error_span_label_at_notes("UnexpectedAnnotation", UNEXPECTED_ANNOTATION, "`@{name}` does not apply to a type alias", ann, node_line(ann), node_col(ann), if end_line == node_line(ann) { end_col } else { 0 }, label, help, notes)
+            if name == "derive" { tc_fix_delete_annotation(ann, end_line, end_col) }
+        }
+        i = i + 1
+    }
+    nr_current_module = saved_module
+}
+
+// Where a derive on alias `td` goes: on the struct or enum the alias names when this package
+// declares it. Else the help says what the aliased type already has, and a note says what it
+// cannot gain, since a newtype over it could not derive that either (§3.8).
+fn tc_alias_derive_help(td: Int, ann: Int, end_line: Int, end_col: Int) -> (Str, List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    let spelled = if end_line == node_line(ann) { tc_annotation_source(ann, end_line, end_col) } else { "@derive({tc_annotation_arg_text(ann)})" }
+    let target = tc_aliases.underlying.get(tc_nominal_type_name(td)) ?? -1
+    let decl = tc_derivable_decl_of(target, td)
+    if decl != -1 { return ("put `{spelled}` on `type {node_name(decl)}`", []) }
+    let rhs = tc_alias_target_text(td)
+    let mut has: List[Str] = []
+    let mut lacks: List[Str] = []
+    let mut asked = 0
+    let args = node_args(ann)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        if node_kind(arg) == NodeKind.Ident {
+            asked = asked + 1
+            // What a generic alias's type has depends on its type arguments, so it is not judged.
+            let fact = if target == -1 || node_type_params(td) != -1 { 0 } else { tc_type_satisfies_bound(target, node_name(arg)) }
+            if fact == 1 { has.push(node_name(arg)) }
+            if fact == -1 { lacks.push(node_name(arg)) }
+        }
+        i = i + 1
+    }
+    if lacks.len() > 0 {
+        let why = if lacks.contains("Hash") { ", so `{node_name(td)}` is not a valid `Map` key or `Set` element" } else { "" }
+        return ("", ["`{rhs}` cannot gain {nr_backtick_list(lacks)}{why} (E1400)"])
+    }
+    if asked > 0 && has.len() == asked {
+        return ("`{rhs}` already has {nr_backtick_list(has)} (§3.8)\nfor a distinct type, declare a newtype and put `@derive` on it: `{tc_alias_struct_form(td)}`", [])
+    }
+    ("", [])
+}
+
+// A refinement written above an alias goes after the aliased type, joined to any refinement
+// already there.
+fn tc_alias_where_help(td: Int, ann: Int, end_line: Int, end_col: Int) -> Str ! Diag.Report {
+    let source = if end_line == -1 { "" } else { tc_annotation_source(ann, end_line, end_col) }
+    let open = source.byte_index_of("(", 0) ?? -1
+    let pred = if open == -1 || !source.ends_with(")") { "..." } else { source.byte_slice(open + 1, source.byte_len() - 1).trim() }
+    let cond = node_condition(td)
+    let joined = if cond == -1 { pred } else { "{tc_and_operand(tc_alias_refinement_pred(td))} && {tc_and_operand(pred)}" }
+    "a refinement goes after the aliased type: `type {node_name(td)}{tc_type_param_names(node_type_params(td))} = {tc_alias_rhs_text(td)} @where({joined})`"
+}
+
+// A predicate as one side of `&&`: an `||` binds looser, so it keeps its meaning in parens.
+fn tc_and_operand(pred: Str) -> Str {
+    if pred.contains("||") { return "({pred})" }
+    pred
+}
+
+// The struct or enum declaration `tid` is an instance of, when the package of `from` declares
+// it and so can put a derive on it. -1 otherwise.
+fn tc_derivable_decl_of(tid: Int, from: Int) -> Int {
+    let settled = tc_resolve(tid)
+    if settled < 0 || settled >= ty_pool.len() { return -1 }
+    let t = ty_pool.get(settled).unwrap()
+    let base = if t.kind == TyKind.Struct { tc_struct_base_tid(settled) } else if t.kind == TyKind.Enum { tc_enum_base_tid(settled) } else { -1 }
+    if base < 0 || base >= ty_pool.len() { return -1 }
+    let decl = tc_decl_node_for_type(ty_pool.get(base).unwrap().name)
+    if decl == -1 || node_kind(decl) != NodeKind.TypeDef || node_value(decl) != -1 { return -1 }
+    if !tc_same_package(tc_decl_module(decl), tc_decl_module(from)) { return -1 }
+    decl
+}
+
+// The source of annotation `ann` through (`end_line`, `end_col`), on one line.
+fn tc_annotation_source(ann: Int, end_line: Int, end_col: Int) -> Str ! State {
+    tc_one_line(tc_source_text(diag_file_for_node(ann), node_line(ann), node_col(ann), end_line, end_col))
+}
+
+// Text written over more lines, joined, since a help is one line.
+fn tc_one_line(text: Str) -> Str {
+    let mut parts: List[Str] = []
+    for l in text.split("\n") { parts.push(l.trim()) }
+    parts.join(" ")
+}
+
+// The arguments of a derive, joined. A derive's parser keeps each as a name or a string.
+fn tc_annotation_arg_text(ann: Int) -> Str {
+    let args = node_args(ann)
+    if args == -1 { return "" }
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        parts.push(if node_kind(arg) == NodeKind.Ident { node_name(arg) } else { "..." })
+        i = i + 1
+    }
+    parts.join(", ")
+}
+
+// A fix that deletes annotation `ann`, which ends at (`end_line`, `end_col`): its whole line when
+// nothing else is on it, else only the annotation and the space next to it.
+fn tc_fix_delete_annotation(ann: Int, end_line: Int, end_col: Int) ! State {
+    if end_line == -1 { return }
+    let file = diag_file_for_node(ann)
+    let line = node_line(ann)
+    let first = diag_source_line(file, line)
+    let last = diag_source_line(file, end_line)
+    let before = first.byte_slice(0, node_col(ann) - 1)
+    let after = last.byte_slice(end_col - 1, last.byte_len())
+    if before.trim() == "" && after.trim() == "" {
+        diag_set_last_fix_at("delete the attribute line", "", line, 1, end_line + 1, 1)
+        return
+    }
+    if after.trim() != "" {
+        let gap = after.byte_len() - after.trim_left().byte_len()
+        diag_set_last_fix_at("delete the attribute", "", line, node_col(ann), end_line, end_col + gap)
+        return
+    }
+    let keep = before.trim_right().byte_len()
+    diag_set_last_fix_at("delete the attribute", "", line, keep + 1, end_line, end_col)
+}
+
+// Where annotation `ann` ends: the line and the column after its closing paren. The parser keeps
+// an end only for a one-line annotation, so a longer one is found from its source.
+fn tc_annotation_end(ann: Int) -> (Int, Int) {
+    if node_end_line(ann) == node_line(ann) && node_end_col(ann) > node_col(ann) { return (node_line(ann), node_end_col(ann)) }
+    tc_paren_group_end(diag_file_for_node(ann), node_line(ann), node_col(ann))
+}
+
+// The line and the column after the `)` that closes the first `(` at or after (`line`, `col`),
+// or (-1, -1). A paren in a comment or a string is text, not a group, so the scan steps over
+// comments, strings and the code in a string's `{...}`. `modes` holds what each open string or
+// interpolation is: -1 a string, -2 - h a raw string closed by `"` and h `#`s, and n >= 0 the
+// code of an interpolation with n open `{` of its own.
+fn tc_paren_group_end(file: Str, line: Int, col: Int) -> (Int, Int) {
+    let lines = diag_source_lines(file)
+    let mut l = line
+    let mut c = col - 1
+    let mut depth = 0
+    let mut modes: List[Int] = []
+    while l <= lines.len() {
+        let text = lines.get(l - 1) ?? ""
+        while c < text.byte_len() {
+            let ch = text.byte_slice(c, c + 1)
+            let top = if modes.len() == 0 { -100 } else { modes.get(modes.len() - 1).unwrap() }
+            if top == -1 {
+                if ch == "\\" { c = c + 1 } else if ch == "\"" { let _ = modes.pop() } else if ch == "\{" { modes.push(0) }
+            } else if top <= -2 && top > -100 {
+                if ch == "\"" && tc_hashes_at(text, c + 1) >= -2 - top {
+                    let _ = modes.pop()
+                    c = c - 2 - top
+                }
+            } else if ch == "/" && tc_byte_at(text, c + 1) == "/" {
+                c = text.byte_len()
+            } else if ch == "\"" {
+                modes.push(-1)
+            } else if ch == "#" {
+                let h = tc_hashes_at(text, c)
+                if tc_byte_at(text, c + h) == "\"" {
+                    modes.push(-2 - h)
+                    c = c + h
+                }
+            } else if top >= 0 && ch == "\{" {
+                modes.set(modes.len() - 1, top + 1)
+            } else if top >= 0 && ch == "}" {
+                if top == 0 { let _ = modes.pop() } else { modes.set(modes.len() - 1, top - 1) }
+            } else if top == -100 && ch == "(" {
+                depth = depth + 1
+            } else if top == -100 && ch == ")" {
+                depth = depth - 1
+                if depth == 0 { return (l, c + 2) }
+            }
+            c = c + 1
+        }
+        l = l + 1
+        c = 0
+    }
+    (-1, -1)
+}
+
+// The byte at `i` of `text`, or "" past its end.
+fn tc_byte_at(text: Str, i: Int) -> Str {
+    if i < 0 || i >= text.byte_len() { return "" }
+    text.byte_slice(i, i + 1)
+}
+
+// How many `#` run from byte `i` of `text`.
+fn tc_hashes_at(text: Str, i: Int) -> Int {
+    let mut h = 0
+    while tc_byte_at(text, i + h) == "#" { h = h + 1 }
+    h
+}
+
+// The aliased type of `td` as written, on one line, with no refinement.
+fn tc_alias_rhs_text(td: Int) -> Str ! State {
+    let (line, col, end_line, end_col) = node_written_span(node_value(td))
+    if line == 0 { return type_ann_text(node_value(td)) }
+    tc_one_line(tc_source_text(diag_file_for_node(td), line, col, end_line, end_col))
+}
+
+// The predicate of the refinement written after the aliased type of `td`, or "" when it has none.
+fn tc_alias_refinement_pred(td: Int) -> Str ! State {
+    if node_condition(td) == -1 { return "" }
+    let file = diag_file_for_node(td)
+    let (_, _, rhs_line, rhs_col) = node_written_span(node_value(td))
+    if rhs_line == 0 { return "..." }
+    let (end_line, end_col) = tc_paren_group_end(file, rhs_line, rhs_col)
+    if end_line == -1 { return "..." }
+    let source = tc_one_line(tc_source_text(file, rhs_line, rhs_col, end_line, end_col))
+    let open = source.byte_index_of("(", 0) ?? -1
+    if open == -1 { return "..." }
+    source.byte_slice(open + 1, source.byte_len() - 1).trim()
+}
+
+// The type alias `td` names, as written: the aliased type and any refinement after it.
+fn tc_alias_target_text(td: Int) -> Str ! State {
+    let pred = tc_alias_refinement_pred(td)
+    if pred == "" { return tc_alias_rhs_text(td) }
+    "{tc_alias_rhs_text(td)} @where({pred})"
+}
+
 // One reference in the right-hand side of an alias to an alias. `ctor` decides whether the help
 // offers a struct, and `suffix` is what the label says of the constructor around the reference.
 type AliasEdge {
@@ -16047,13 +16295,8 @@ fn tc_report_alias_cycle(first: Int, edges: Map[Int, List[AliasEdge]], reach: Ma
 
 // The struct that holds what the alias meant, as `type L { items: List[L] }`.
 fn tc_alias_struct_form(decl: Int) -> Str {
-    let rhs = node_value(decl)
-    let (line, col, end_line, end_col) = node_written_span(rhs)
-    // The help is one line, so a right-hand side written over more lines is joined.
-    let mut parts: List[Str] = []
-    for l in tc_source_text(diag_file_for_node(decl), line, col, end_line, end_col).split("\n") { parts.push(l.trim()) }
-    let field = if node_name(rhs) == "List" { "items" } else { "value" }
-    "type {node_name(decl)}{tc_type_param_names(node_type_params(decl))} \{ {field}: {parts.join(" ")} }"
+    let field = if node_name(node_value(decl)) == "List" { "items" } else { "value" }
+    "type {node_name(decl)}{tc_type_param_names(node_type_params(decl))} \{ {field}: {tc_alias_target_text(decl)} }"
 }
 
 // An impl on a poisoned alias is dropped with no error, so its methods leave method lookup (§3.4).
@@ -18047,7 +18290,7 @@ pub fn tc_decl_derive_args(decl: Int) -> List[Int] ! State {
 // Scans EVERY @derive annotation, not just the first. get_annotation returns only the
 // first match, so `@derive(Eq)` + `@derive(Ord)` on separate lines hid the second derive.
 pub fn tc_decl_derives(td: Int, tr: Str) -> Int ! State {
-    // The panel has not ruled on a derive on an alias. This says no until it does, to remove the fault.
+    // A derive on an alias is E1110 (§11.1), so it grants nothing.
     if node_value(td) != -1 { return 0 }
     for a in tc_decl_derive_args(td) {
         if tc_derive_obliges(tc_derive_arg_trait(a), tr) != 0 { return 1 }
@@ -18080,7 +18323,10 @@ fn tc_reject_reserved_decl_name(decl: Int, kw: Str) -> Bool ! Diag.Report {
 
 fn register_struct_type(td: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     if tc_reject_reserved_decl_name(td, "type") { return }
-    tc_reject_unknown_derives(td)
+    // An alias takes none of @derive, @ffi.struct or @ffi.opaque: each is E1110 on it
+    // (tc_reject_alias_annotations), and that is the one diagnostic the annotation gets.
+    let is_alias = node_value(td) != -1
+    if !is_alias { tc_reject_unknown_derives(td) }
     let name = tc_nominal_type_name(td)
     let tid = new_type(TyKind.Struct, name)
     named_type_names.push(name)
@@ -18088,19 +18334,19 @@ fn register_struct_type(td: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.R
     tc_register_type_decl_node(node_name(td), name, tid, td)
     named_type_map.insert(name, tid)
     tc_struct_decl_nodes.insert(name, td)
-    if has_annotation(td, "ffi.struct") != 0 {
+    if !is_alias && has_annotation(td, "ffi.struct") != 0 {
         ffi_struct_type_set.insert(tid, 1)
     }
 
-    if is_handle_type(td) {
+    if !is_alias && is_handle_type(td) {
         ffi_opaque_type_set.insert(tid, 1)
     }
     validate_runtime_handle(td)
     tc_check_row_slot_fields(td)
-    if tc_check_ffi_struct_names_its_header_and_c_struct(td) {
+    if !is_alias && tc_check_ffi_struct_names_its_header_and_c_struct(td) {
         tc_warn_missing_canonical_header(td, "ffi.struct")
     }
-    if tc_check_ffi_opaque_names_its_c_type(td) {
+    if !is_alias && tc_check_ffi_opaque_names_its_c_type(td) {
         tc_warn_missing_canonical_header(td, "ffi.opaque")
     }
 
@@ -18418,6 +18664,13 @@ fn tc_add_debug_derive_help(written: Str) -> Str {
 // second derive on it is no fix.
 fn tc_debug_leaf_help(ann: Int, tid: Int) -> Str {
     if tc_tid_base_derives(tid, "Debug") { return "implement Debug for each type argument of `{type_ann_text(ann)}`, or implement Debug by hand for this field's type" }
+    // A derive on an alias is E1110, so the help names the struct or enum the alias names.
+    let written = tc_decl_node_for_type(node_name(ann))
+    if written != -1 && tc_is_alias_decl(written) {
+        let decl = tc_derivable_decl_of(tid, written)
+        if decl != -1 { return tc_add_debug_derive_help(node_name(decl)) }
+        return "declare a newtype with `@derive(Debug)` for this field's type"
+    }
     tc_add_debug_derive_help(node_name(ann))
 }
 
@@ -23120,6 +23373,12 @@ fn tc_register_type_decls(types_sl: Int) ! TypeCheck.Register, TypeCheck.Resolve
     while j < sublist_length(types_sl) {
         tc_settle_alias_decl(sublist_get(types_sl, j))
         j = j + 1
+    }
+    // After every alias settles, so the help can name the struct or enum an alias names.
+    let mut ra = 0
+    while ra < sublist_length(types_sl) {
+        tc_reject_alias_annotations(sublist_get(types_sl, ra))
+        ra = ra + 1
     }
     // Third pass: resolve enum variant payloads and struct field types.
     // Deferred to here so a payload or field that names an alias

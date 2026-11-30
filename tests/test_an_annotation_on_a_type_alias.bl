@@ -1,0 +1,258 @@
+// A type alias creates no type: it is another name for a type that exists (sections/07 §11.1
+// *Annotations on a Type Alias*). `@derive`, `@where`, `@invariant`, `@ffi.struct` and
+// `@ffi.opaque` need a declaration that creates a type, so each is E1110 on an alias, with one
+// diagnostic per annotation. `@src`, `@deprecated` and `@allow` describe the name and stay
+// legal. A refinement written after the aliased type (§3b.1) is part of that type, not an
+// annotation on the alias.
+
+import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
+
+fn errors(out: Str) -> Int {
+    compile_test_helpers.count_of(out, "\"severity\":\"error\"")
+}
+
+// Exactly one error, it is E1110, it is on `line`, and nothing is an ICE.
+fn one_e1110_at(out: Str, line: Int) {
+    assert_eq(errors(out), 1, "got: {out}")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E1110\""), 1, "got: {out}")
+    assert(out.contains("\"line\":{line},"), "got: {out}")
+    assert(!out.contains("\"severity\":\"ice\""), out)
+}
+
+fn rejected_at(src: Str, tag: Str, line: Int) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    one_e1110_at(out, line)
+    out
+}
+
+test "@derive on an alias of a struct of this package is E1110 and the help names the struct" {
+    let out = rejected_at(#"
+type Plain { x: Int }
+@derive(Debug)
+type A = Plain
+fn main() {
+    let a: A = Plain { x: 1 }
+    io.println("{a.x}")
+}
+"#, "_ann_alias_derive_struct", 3)
+    assert(out.contains("does not apply to a type alias"), out)
+    assert(out.contains("`A` is another name for `Plain`"), out)
+    assert(out.contains("put `@derive(Debug)` on `type Plain`"), out)
+}
+
+test "@derive on an alias of a tuple is E1110" {
+    let out = rejected_at(#"
+@derive(Hash, Eq)
+type K = (Int, Str)
+fn main() {
+    let mut m: Map[K, Int] = Map.new()
+    m.insert((1, "a"), 10)
+    io.println("{m.get((1, "a")) ?? 0}")
+}
+"#, "_ann_alias_derive_tuple", 2)
+    assert(out.contains("`K` is another name for `(Int, Str)`"), out)
+}
+
+test "@derive on an alias of a builtin, a container or a generic alias is E1110" {
+    let _ = rejected_at("@derive(Debug)\ntype I2 = Int\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_int", 1)
+    let _ = rejected_at("@derive(Hash, Eq)\ntype L = List[Int]\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_list", 1)
+    let _ = rejected_at("@derive(Debug)\ntype Pair[T] = (T, T)\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_generic", 1)
+}
+
+test "@derive of a trait it cannot derive on an alias is only the E1110" {
+    let out = rejected_at("@derive(Display)\ntype I2 = Int\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_bad_trait", 1)
+    assert(!out.contains("E1402"), out)
+}
+
+test "@where written above an alias is E1110 and no parse error" {
+    let out = rejected_at(#"
+@where(self > 0)
+type Port = Int
+fn main() {
+    let p: Port = 3
+    io.println("{p}")
+}
+"#, "_ann_alias_where_above", 2)
+    assert(out.contains("type Port = Int @where("), out)
+}
+
+test "@invariant on an alias is E1110 and the help declares a newtype" {
+    let out = rejected_at(#"
+@invariant(self > 0)
+type Count = Int
+fn main() {
+    let c: Count = 3
+    io.println("{c}")
+}
+"#, "_ann_alias_invariant", 2)
+    assert(out.contains("type Count \{ value: Int }"), out)
+}
+
+test "@ffi.struct on an alias is E1110 and nothing else" {
+    let _ = rejected_at(#"
+@ffi.struct(header: "stdio.h", name: "FILE")
+type F = Int
+fn main() {
+    io.println("n")
+}
+"#, "_ann_alias_ffi_struct", 2)
+    let _ = rejected_at("@ffi.struct(\"stdio.h\", \"FILE\")\ntype F = Int\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_ffi_struct_bad_args", 1)
+}
+
+test "@ffi.opaque on an alias is E1110 and nothing else" {
+    let _ = rejected_at(#"
+@ffi.opaque(header: "stdio.h", name: "FILE")
+type F = Int
+fn main() {
+    io.println("n")
+}
+"#, "_ann_alias_ffi_opaque", 2)
+}
+
+test "each rejected annotation on one alias is its own E1110" {
+    let out = compile_test_helpers.compile_and_capture("@derive(Debug)\n@invariant(self > 0)\ntype C = Int\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_two")
+    assert_eq(errors(out), 2, out)
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E1110\""), 2, out)
+}
+
+test "@src, @deprecated and @allow on an alias describe the name and compile" {
+    let r = compile_test_helpers.compile_and_run(#"
+@src(req: "ID-7")
+@deprecated(since: "2026", replacement: "AccountId")
+type UserId = Int
+
+@allow(DeprecatedUsage)
+type Legacy = Int
+
+fn main() {
+    let l: Legacy = 3
+    io.println("{l}")
+}
+"#, "_ann_alias_legal")
+    assert_eq(r.out, "3\n", "{r.out}{r.err_out}")
+    assert_eq(r.exit_code, 0)
+}
+
+test "a refinement after the aliased type is part of the type and compiles" {
+    let r = compile_test_helpers.compile_and_run(#"
+type Port = Int @where(self > 0 && self <= 65535)
+fn main() {
+    let p: Port = 8080
+    io.println("{p}")
+}
+"#, "_ann_alias_trailing_where")
+    assert_eq(r.out, "8080\n", "{r.out}{r.err_out}")
+    assert_eq(r.exit_code, 0)
+}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args}")
+}
+
+test "blink fix deletes the @derive line on an alias, and the fixed file runs" {
+    let dir = sh("mktemp -d /tmp/blink_fix_alias_derive.XXXXXX").out.trim()
+    let before_src = "type Plain \{ x: Int }\n@derive(Debug)\ntype A = Plain\n\nfn main() \{\n    let a: A = Plain \{ x: 1 }\n    io.println(\"\{a.x}\")\n}\n"
+    let fixed_src = "type Plain \{ x: Int }\ntype A = Plain\n\nfn main() \{\n    let a: A = Plain \{ x: 1 }\n    io.println(\"\{a.x}\")\n}\n"
+    fs.write("{dir}/a.bl", before_src).unwrap()
+    let r = blink_in(dir, "fix a.bl")
+    let got = fs.read("{dir}/a.bl").unwrap()
+    if got != fixed_src { io.eprintln("got file:\n{got}\nstdout:\n{r.out}\nstderr:\n{r.err_out}") }
+    assert(got == fixed_src)
+    assert(r.out.contains("1 fix(es) applied"), r.out)
+    let after = blink_in(dir, "run a.bl")
+    assert_eq(after.end, ChildEnd.Exited(0))
+    assert_eq(after.out, "1\n")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "blink fix deletes only the @derive when another annotation shares its line" {
+    let dir = sh("mktemp -d /tmp/blink_fix_alias_derive_shared.XXXXXX").out.trim()
+    let before_src = "@derive(Debug) @src(req: \"ID-7\")\ntype A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    let fixed_src = "@src(req: \"ID-7\")\ntype A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    fs.write("{dir}/a.bl", before_src).unwrap()
+    let r = blink_in(dir, "fix a.bl")
+    let got = fs.read("{dir}/a.bl").unwrap()
+    if got != fixed_src { io.eprintln("got file:\n{got}\nstdout:\n{r.out}\nstderr:\n{r.err_out}") }
+    assert(got == fixed_src)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "blink fix deletes a @derive on an alias written over several lines" {
+    let dir = sh("mktemp -d /tmp/blink_fix_alias_derive_lines.XXXXXX").out.trim()
+    let before_src = "@derive(\n    Debug,\n    Eq\n)\ntype A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    let fixed_src = "type A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    fs.write("{dir}/a.bl", before_src).unwrap()
+    let r = blink_in(dir, "fix a.bl")
+    let got = fs.read("{dir}/a.bl").unwrap()
+    if got != fixed_src { io.eprintln("got file:\n{got}\nstdout:\n{r.out}\nstderr:\n{r.err_out}") }
+    assert(got == fixed_src)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "blink fix ends a @derive over several lines at its own paren, not at one in a comment" {
+    let dir = sh("mktemp -d /tmp/blink_fix_alias_derive_comment.XXXXXX").out.trim()
+    let before_src = "@derive(\n    Debug, // a )\n    Eq\n)\ntype A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    let fixed_src = "type A = Int\n\nfn main() \{\n    let a: A = 1\n    io.println(\"\{a}\")\n}\n"
+    fs.write("{dir}/a.bl", before_src).unwrap()
+    let r = blink_in(dir, "fix a.bl")
+    let got = fs.read("{dir}/a.bl").unwrap()
+    if got != fixed_src { io.eprintln("got file:\n{got}\nstdout:\n{r.out}\nstderr:\n{r.err_out}") }
+    assert(got == fixed_src)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "@where above an alias shows its predicate as written, whatever its form" {
+    let out = rejected_at(#"
+@where(if self > 0 { true } else { false })
+type Q = Int
+fn main() {
+    let q: Q = 3
+    io.println("{q}")
+}
+"#, "_ann_alias_where_if", 2)
+    assert(out.contains("type Q = Int @where(if self > 0 \{ true } else \{ false })"), out)
+}
+
+test "@where above a generic alias keeps the alias's type parameters in the help" {
+    let out = rejected_at("@where(self.len() > 0)\ntype L[T] = List[T]\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_where_generic", 1)
+    assert(out.contains("type L[T] = List[T] @where(self.len() > 0)"), out)
+}
+
+test "@where above an alias that has a refinement joins the two predicates in the help" {
+    let out = rejected_at("@where(self > 0)\ntype N = Int @where(self < 9)\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_where_merge", 1)
+    assert(out.contains("type N = Int @where(self < 9 && self > 0)"), out)
+}
+
+test "the label and the newtype help of a refined alias keep its refinement" {
+    let out = rejected_at("@invariant(self > 1)\ntype P = Int @where(self > 0)\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_refined_label", 1)
+    assert(out.contains("`P` is another name for `Int @where(self > 0)`"), out)
+    assert(out.contains("type P \{ value: Int @where(self > 0) }"), out)
+}
+
+test "@derive of traits the aliased type already has says so" {
+    let out = rejected_at("@derive(Hash, Eq)\ntype K = (Int, Str)\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_has", 1)
+    assert(out.contains("`(Int, Str)` already has `Hash` and `Eq`"), out)
+    assert(out.contains("type K \{ value: (Int, Str) }"), out)
+}
+
+test "@derive of a trait the aliased type cannot gain says so and offers no newtype" {
+    let out = rejected_at("@derive(Hash, Eq)\ntype L = List[Int]\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_cannot", 1)
+    assert(out.contains("`List[Int]` cannot gain `Hash`, so `L` is not a valid `Map` key or `Set` element (E1400)"), out)
+    assert(!out.contains("declare a newtype"), out)
+}
+
+test "@derive on a generic alias makes no claim about what its type has" {
+    let out = rejected_at("@derive(Debug)\ntype Pair[T] = (T, T)\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_derive_generic_no_claim", 1)
+    assert(!out.contains("already has"), out)
+    assert(!out.contains("cannot gain"), out)
+}
+
+test "blink fix names what it deletes when the @derive shares its line" {
+    let out = compile_test_helpers.compile_and_capture("@derive(Debug) @src(req: \"ID-7\")\ntype A = Int\nfn main() \{ io.println(\"n\") \}\n", "_ann_alias_fix_action")
+    assert(out.contains("delete the attribute\""), out)
+}
