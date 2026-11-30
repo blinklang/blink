@@ -9547,11 +9547,13 @@ type HoleParts {
     raw_consumed: Map[Int, Int]
     f32_nodes: List[Int]
     f32_interp: List[Int]
-    f32_consumed: Map[Int, Int]
+    f32_seen: Map[Int, Int]
+    template_interps: Map[Int, Int]
+    hole_interp: Map[Int, Int]
 }
 
 fn new_hole_parts() -> HoleParts {
-    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_consumed: Map() }
+    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map() }
 }
 
 let mut tc_holes: HoleParts = new_hole_parts()
@@ -9573,21 +9575,30 @@ fn tc_raw_note_part(interp: Int, part: Int) {
 // Interpolation parts whose value is an `F32`. A template hole widens one to Float (§3b.5
 // *Template Values*), but F32 has no Display, so the same part in a `Str` literal is E0523.
 // Which of the two the literal is, its caller decides, so a part waits here as a Raw does.
+// A part whose type inference settles only after its caller took the literal is noted at the
+// flush, so the literals a template took are kept apart from the parts.
 
 fn tc_f32_note_part(interp: Int, part: Int) {
-    if tc_holes.f32_consumed.contains_key(part) { return }
-    tc_holes.f32_consumed.insert(part, 0)
+    if tc_holes.f32_seen.contains_key(part) { return }
+    tc_holes.f32_seen.insert(part, 1)
     tc_holes.f32_nodes.push(part)
     tc_holes.f32_interp.push(interp)
 }
 
 fn tc_f32_consume_template(interp: Int) {
-    let mut i = 0
-    while i < tc_holes.f32_nodes.len() {
-        if tc_holes.f32_interp.get(i).unwrap() == interp {
-            tc_holes.f32_consumed.insert(tc_holes.f32_nodes.get(i).unwrap(), 1)
+    tc_holes.template_interps.insert(interp, 1)
+}
+
+// The flush half of a hole whose type was open when its literal was inferred: an F32 there
+// waits for its caller as one known at once does. Answers true when it took the hole.
+fn tc_f32_note_settled_hole(part: Int, tid: Int) -> Bool {
+    if type_kind(resolve_alias_tid(tid)) != TyKind.F32 { return false }
+    match tc_holes.hole_interp.get(part) {
+        Some(interp) => {
+            tc_f32_note_part(interp, part)
+            true
         }
-        i = i + 1
+        None => false
     }
 }
 
@@ -9596,7 +9607,7 @@ fn tc_f32_report_unconsumed() ! TypeCheck.Resolve, Diag.Report {
     let mut i = 0
     while i < tc_holes.f32_nodes.len() {
         let part = tc_holes.f32_nodes.get(i).unwrap()
-        if (tc_holes.f32_consumed.get(part) ?? 0) == 0 {
+        if !tc_holes.template_interps.contains_key(tc_holes.f32_interp.get(i).unwrap()) {
             tc_errors.push("type `F32` does not implement `Display`")
             tc_report_missing_display(part, type_f32(), type_f32(), "", [])
         }
@@ -9822,7 +9833,7 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         match rec.judge {
             Shown(sink) => {
                 let leaf = tc_display_missing_leaf(tid)
-                if leaf >= 0 { tc_report_missing_display(node, tid, leaf, sink, []) }
+                if leaf >= 0 && !(sink == "" && tc_f32_note_settled_hole(node, tid)) { tc_report_missing_display(node, tid, leaf, sink, []) }
             }
             StdMethod(tr, method, self_offset) => {
                 // A call the flush refused gives the call made on its result nothing to judge,
@@ -10328,6 +10339,13 @@ fn tc_report_missing_display(arg: Int, t: Int, leaf: Int, sink: Str, notes: List
         None => { }
     }
     let text = tc_index_text(arg)
+    // F32 has no `debug()` either, so the generic help would name a method that does not exist.
+    if lk == TyKind.F32 {
+        let wide = if text != "" { "{text}.to_float()" } else { ".to_float()" }
+        diag_error_label_at_notes("MissingDisplayImpl", MISSING_DISPLAY_IMPL, msg, arg, label,
+            "`F32` has no `Display`; widen it with `{wide}` to show the `Float` it holds exactly", [])
+        return
+    }
     let shown = if text != "" { "{text}.debug()" } else { ".debug()" }
     let debug_note = "use `{shown}` for structural representation"
     if lk == TyKind.Struct || lk == TyKind.Enum {
@@ -17345,7 +17363,7 @@ fn tc_refuse_unhashable_tid_in(tid0: Int, role: HashRole, node: Int, visiting: L
         return
     }
     let shown = type_to_str(tid)
-    if k == TyKind.Float {
+    if k == TyKind.Float || k == TyKind.F32 {
         tc_report_unhashable(role, HashRefusal.FloatKey, shown, shown, node)
         return
     }
@@ -19102,7 +19120,7 @@ fn tc_ptr_ffi_struct_pointee(ptr_tid: Int) -> Int {
 
 // Does `p.offset(i)` have a stride? The spec maps it to C's `ptr + i` over any `alloc_n`
 // region, so C steps by `sizeof` the pointee, and every pointee C gives a size has one: the
-// sized integers, `Int`, `Float`, a pointer and an `@ffi.struct`. `Void` has no `sizeof`,
+// sized integers, `Int`, `Float`, `F32`, a pointer and an `@ffi.struct`. `Void` has no `sizeof`,
 // an `@ffi.opaque` step is a question the spec has not settled, and a type parameter has no
 // C type until an instance names one. Codegen asks this same question before it emits the
 // arithmetic, so the two passes cannot disagree on which steps exist.
@@ -19113,7 +19131,7 @@ pub fn tc_ptr_offset_stride_known(ptr_tid: Int) -> Int ! State {
     let pointee = tc_resolve(ty_pool.get(pt).unwrap().inner1)
     if pointee < 0 || pointee >= ty_pool.len() { return 0 }
     let k = type_kind(pointee)
-    if k == TyKind.Ptr || k == TyKind.Int || k == TyKind.Float { return 1 }
+    if k == TyKind.Ptr || k == TyKind.Int || k == TyKind.Float || k == TyKind.F32 { return 1 }
     if k == TyKind.I8 || k == TyKind.I16 || k == TyKind.I32 { return 1 }
     if k == TyKind.U8 || k == TyKind.U16 || k == TyKind.U32 || k == TyKind.U64 { return 1 }
     if ffi_struct_type_set.contains_key(pointee) { return 1 }
@@ -39008,6 +39026,7 @@ fn tc_check_shift_literal_amount(node: Int) ! TypeCheck.Report, Diag.Report {
 // an integer, reached through `to_bits()`.
 fn bitwise_operand_help(op: Str, operand_tid: Int) -> Str {
     if type_kind(operand_tid) == TyKind.Float { return "a bitwise operator works on an integer; call `to_bits()` for the Float's U64 bit pattern and `Float.from_bits` to go back" }
+    if type_kind(operand_tid) == TyKind.F32 { return "a bitwise operator works on an integer; call `to_bits()` for the F32's U32 bit pattern and `F32.from_bits` to go back" }
     if type_kind(operand_tid) != TyKind.Bool { return "" }
     if op == "&" { return "for a logical and of two Bool values write `&&`, which skips the right operand when the left is false" }
     if op == "|" { return "for a logical or of two Bool values write `||`, which skips the right operand when the left is true" }
@@ -40159,6 +40178,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     } else if type_kind(resolve_alias_tid(ptid)) == TyKind.F32 {
                         tc_f32_note_part(node, part)
                     } else {
+                        tc_holes.hole_interp.insert(part, node)
                         tc_check_shown_value(part, ptid, "")
                     }
                 }
