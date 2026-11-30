@@ -300,7 +300,11 @@ fn main() {
 // Runs `$B <cmd>` in dir with `{dir}/cc/cc`, made from `cases` (sh case arms on one argument
 // of the cc run), first on PATH.
 fn blink_with_cc(dir: Str, cases: Str, cmd: Str) -> ProcessResult ! FS.Write, Process.Spawn {
-    let real_cc = sh("command -v cc").out.trim()
+    blink_with_compiler(dir, sh("command -v cc").out.trim(), cases, cmd)
+}
+
+// blink_with_cc with a `cc` that runs `real_cc`.
+fn blink_with_compiler(dir: Str, real_cc: Str, cases: Str, cmd: Str) -> ProcessResult ! FS.Write, Process.Spawn {
     let _ = sh("mkdir -p {dir}/cc")
     fs.write("{dir}/cc/cc", "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in {cases} esac; done\nexec {real_cc} \"$@\"\n").unwrap()
     let _ = sh("chmod +x {dir}/cc/cc")
@@ -350,4 +354,332 @@ fn main() {
     }
     let _ = sh("rm -rf {dir}")
     assert_eq(fails.join("\n"), "")
+}
+
+// The text of each E0861 in `err`: the message, `label: ` and the text of each secondary
+// label, then each line under it, one for each line. The source snippets are left out.
+fn e0861_text(err: Str) -> Str {
+    let head = "error[ForeignPrototypeMismatch]: "
+    let mut out: List[Str] = []
+    let mut on = false
+    for l in err.split("\n") {
+        let t = l.trim()
+        if l.starts_with(head) {
+            on = true
+            out.push(l.byte_slice(head.byte_len(), l.byte_len()))
+        } else if on && (l.starts_with("error[") || l.starts_with("warning[") || l.starts_with("internal") || t.ends_with("error(s) found")) {
+            on = false
+        } else if on && t != "" && !t.starts_with("-->") {
+            match t.byte_index_of("|", 0) {
+                Some(bar) => {
+                    let after = t.byte_slice(bar + 1, t.byte_len()).trim()
+                    let mut i = 0
+                    while i < after.byte_len() && after.byte_at(i) == 94 { i = i + 1 }
+                    let label = after.byte_slice(i, after.byte_len()).trim()
+                    if i > 0 && label != "" { out.push("label: {label}") }
+                }
+                None => out.push(t)
+            }
+        }
+    }
+    out.join("\n")
+}
+
+// The C compilers of this host that a row runs under: `cc`, `clang` through a `cc` on PATH,
+// and `zig cc` through `--target` of the host triple.
+fn compilers() -> List[Str] ! Process.Spawn {
+    let mut out = ["cc"]
+    if sh("command -v clang").out.trim() != "" { out.push("clang") }
+    if sh("command -v zig").out.trim() != "" && sh("cc -dumpmachine").out.trim().ends_with("-linux-gnu") { out.push("zig cc") }
+    out
+}
+
+// `$B build <args> src/main.bl` in dir with `compiler`, from an empty cache.
+fn build_with(dir: Str, compiler: Str, args: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let _ = sh("rm -rf {dir}/cache {dir}/build")
+    if compiler == "clang" { return blink_with_compiler(dir, sh("command -v clang").out.trim(), "", "build {args} src/main.bl") }
+    if compiler == "zig cc" {
+        let arch = sh("uname -m").out.trim()
+        return blink_in(dir, "build --target {arch}-linux-gnu {args} src/main.bl")
+    }
+    blink_in(dir, "build {args} src/main.bl")
+}
+
+// Each compiler stops the build of dir with exit 1 and the E0861 text `want`.
+fn assert_e0861_text(dir: Str, want: List[Str]) ! FS.Write, Process.Spawn {
+    let mut fails: List[Str] = []
+    for c in compilers() {
+        let r = build_with(dir, c, "")
+        let got = e0861_text(r.err_out)
+        if r.end != ChildEnd.Exited(1) || got != want.join("\n") { fails.push("{c}: the E0861 text is\n{got}\n{diag(r)}") }
+    }
+    let _ = sh("rm -rf {dir}")
+    assert_eq(fails.join("\n"), "")
+}
+
+let TIMESPEC = "@ffi.struct(header: \"time.h\", name: \"timespec\")\ntype TimeSpec \{ tv_sec: I64, tv_nsec: I64 \}\n\n"
+let TIMEVAL = "@ffi.struct(header: \"sys/time.h\", name: \"timeval\")\ntype TimeVal \{ tv_sec: I64, tv_usec: I64 \}\n\n"
+
+// A source of the declarations `src` and an empty main.
+fn decls(src: Str) -> Str {
+    "{src}fn main() \{\}\n"
+}
+
+test "a slot line names the scalar type that the sign step proves, and the help names its Blink type" {
+    assert_e0861_text(project(PIPE), [
+        "`pipe` does not match its prototype in `unistd.h`",
+        "label: the header takes a pointer to `int`",
+        "parameter 1 `fds`: the header takes a pointer to `int`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `fds: Ptr[I32]`",
+    ])
+}
+
+// The step-one rung of each sign finds the family: under gcc an enum is `unsigned int`, and an
+// `int *` there is an incompatible pointer, not a sign warning.
+test "a pointer to a C enum gets the one sign that passes the sign step" {
+    let dir = project(decls("{SOCK_IN}@ffi(\"ops\", \"set_level\", header: \"h.h\")\n@trusted(audit: \"test\")\nfn c_set_level(p: Ptr[SockIn]) -> I32 ! ()\n\n"))
+    vendor(dir, "enum level \{ LO, HI };\nint set_level(enum level *p) \{ return 0; }\n", [("h.h", "enum level \{ LO, HI };\nint set_level(enum level *p);\n")])
+    assert_e0861_text(dir, [
+        "`set_level` does not match its prototype in `h.h`",
+        "label: the header takes a pointer to `unsigned int`",
+        "parameter 1 `p`: the header takes a pointer to `unsigned int`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `p: Ptr[U32]`",
+    ])
+}
+
+test "of three parameters only the slot that fails gets a line" {
+    assert_e0861_text(project(decls("{SOCK_IN}@ffi(\"readlink\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_readlink(path: Ptr[U8], buf: Ptr[SockIn], n: Int) -> Int ! ()\n\n")), [
+        "`readlink` does not match its prototype in `unistd.h`",
+        "label: the header takes a pointer to `char`",
+        "parameter 2 `buf`: the header takes a pointer to `char`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `buf: Ptr[U8]`",
+    ])
+}
+
+test "two failing slots are two lines of one E0861, each with its own label and help" {
+    assert_e0861_text(project(decls("{SOCK_IN}@ffi(\"readlink\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_readlink(path: Ptr[SockIn], buf: Ptr[SockIn], n: Int) -> Int ! ()\n\n")), [
+        "`readlink` does not match its prototype in `unistd.h`",
+        "label: the header takes a pointer to `char`",
+        "label: the header takes a pointer to `char`",
+        "parameter 1 `path`: the header takes a pointer to `char`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `path: Ptr[U8]`",
+        "parameter 2 `buf`: the header takes a pointer to `char`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `buf: Ptr[U8]`",
+    ])
+}
+
+// An opaque handle is `FILE *` in C, so a Ptr to it is `FILE **`.
+test "a pointer in a slot where the header takes a number gets a line and a note, no help" {
+    assert_e0861_text(project(decls("@ffi.opaque(header: \"stdio.h\", name: \"FILE\")\ntype CFile\n\n@ffi(\"fgets\", header: \"stdio.h\")\n@trusted(audit: \"test\")\nfn c_fgets(buf: Ptr[U8], n: Ptr[CFile], f: CFile) -> Ptr[U8] ! ()\n\n")), [
+        "`fgets` does not match its prototype in `stdio.h`",
+        "label: the header takes a number",
+        "parameter 2 `n`: the header takes a number; this declaration passes `FILE **`",
+        "note: compare `n` with the prototype of `fgets` in `stdio.h`",
+    ])
+}
+
+let NANOSLEEP_REQ = "@ffi(\"nanosleep\", header: \"time.h\")\n@trusted(audit: \"test\")\nfn c_nanosleep(req: Ptr[TimeVal], rem: Ptr[Void]) -> I32 ! ()\n\n"
+
+// The report of a slot where the header takes a pointer to a type that is not a scalar and the
+// help is the two fixes.
+fn two_fixes(sym: Str, header: Str, slot: Int, name: Str, declared: Str) -> List[Str] {
+    let side = "the header takes a pointer to a C type that is not a scalar"
+    [
+        "`{sym}` does not match its prototype in `{header}`",
+        "label: {side}",
+        "parameter {slot} `{name}`: {side}; this declaration passes `{declared}`",
+        "help: declare `{name}: Ptr[T]` with an `@ffi.struct` that mirrors the header's type; if `{sym}` takes more than one struct type here, declare `{name}: Ptr[Void]`",
+    ]
+}
+
+fn nanosleep_two_fixes() -> List[Str] {
+    two_fixes("nanosleep", "time.h", 1, "req", "struct timeval *")
+}
+
+test "the one mirror of the program that passes is the help" {
+    assert_e0861_text(project(decls("{TIMESPEC}{TIMEVAL}@ffi(\"nanosleep\", header: \"time.h\")\n@trusted(audit: \"test\")\nfn c_nanosleep(req: Ptr[TimeVal], rem: Ptr[TimeSpec]) -> I32 ! ()\n\n")), [
+        "`nanosleep` does not match its prototype in `time.h`",
+        "label: the header takes a pointer to `struct timespec`",
+        "parameter 1 `req`: the header takes a pointer to `struct timespec`; this declaration passes `struct timeval *`",
+        "help: declare the parameter `req: Ptr[TimeSpec]`",
+    ])
+}
+
+test "with no mirror that passes the help gives the mirror fix and then Ptr[Void]" {
+    assert_e0861_text(project(decls("{TIMEVAL}{NANOSLEEP_REQ}")), nanosleep_two_fixes())
+}
+
+test "two mirrors that pass give the two fixes and name neither" {
+    let deadline = TIMESPEC.replace("TimeSpec", "Deadline")
+    assert_e0861_text(project(decls("{TIMESPEC}{deadline}{TIMEVAL}{NANOSLEEP_REQ}")), nanosleep_two_fixes())
+}
+
+// The cap is 16 mirrors.
+test "a program with more mirrors than the cap gets the two fixes" {
+    let mut mirrors = ""
+    for i in 0..17 { mirrors = mirrors.concat(TIMEVAL.replace("TimeVal", "TimeVal{i}")) }
+    assert_e0861_text(project(decls("{TIMESPEC}{TIMEVAL}{mirrors}{NANOSLEEP_REQ}")), nanosleep_two_fixes())
+}
+
+// glibc gives the address of connect a transparent union of each sockaddr pointer; musl names
+// `struct sockaddr *`.
+test "Ptr[SockIn] to connect passes on glibc and gets the two fixes on musl" {
+    let src = decls("{SOCK_IN}@ffi(\"connect\", header: \"sys/socket.h\")\n@trusted(audit: \"test\")\nfn c_connect(fd: I32, addr: Ptr[SockIn], len: U32) -> I32 ! ()\n\n")
+    if sh("cc -dumpmachine").out.trim().ends_with("-linux-gnu") {
+        let dir = project(src)
+        let r = blink_in(dir, "build src/main.bl")
+        let _ = sh("rm -rf {dir}")
+        assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    }
+    if sh("command -v zig").out.trim() == "" { return }
+    let dir = project(src)
+    let arch = sh("uname -m").out.trim()
+    let r = blink_in(dir, "build --target {arch}-linux-musl src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1), diag(r))
+    assert_eq(e0861_text(r.err_out), two_fixes("connect", "sys/socket.h", 2, "addr", "struct sockaddr_in *").join("\n"), diag(r))
+}
+
+test "one parameter too many that exactly one drop removes gets the help to remove it" {
+    assert_e0861_text(project(decls("@ffi(\"pipe\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_pipe(fds: Ptr[I32], flags: I32) -> I32 ! ()\n\n")), [
+        "`pipe` takes 1 parameter; this declaration has 2",
+        "help: remove the parameter `flags`",
+    ])
+}
+
+test "one parameter too many that several drops remove keeps the count and gets a note" {
+    assert_e0861_text(project(decls("@ffi(\"dup2\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_dup2(old: I32, new: I32, extra: I32) -> I32 ! ()\n\n")), [
+        "`dup2` takes 2 parameters; this declaration has 3",
+        "note: compare the parameters with the prototype of `dup2` in `unistd.h`",
+    ])
+}
+
+test "a count line has no label" {
+    assert_e0861_text(project(decls("@ffi(\"abs\", header: \"stdlib.h\")\n@trusted(audit: \"test\")\nfn c_abs(a: I32, b: I32, c: I32) -> I32 ! ()\n\n")), [
+        "`abs` takes 1 parameter; this declaration has 3",
+        "note: compare the parameters with the prototype of `abs` in `stdlib.h`",
+    ])
+}
+
+// The exact text waits on the spec: when only the count one past the declared count passes,
+// the probes do not prove "at least". Until the spec says, the message makes no count claim.
+test "a variadic function whose only passing count is one past the declaration gets no count claim" {
+    assert_e0861_text(project(decls("@ffi(\"printf\", header: \"stdio.h\")\n@trusted(audit: \"test\")\nfn c_printf() -> I32 ! State\n\n")), [
+        "`printf` does not match its prototype in `stdio.h`",
+        "note: compare the parameters with the prototype of `printf` in `stdio.h`",
+    ])
+}
+
+// The exact text waits on the spec: a number, a by-value struct and `void` each fail the
+// `const void *` bind of a result, so no probe proves the header side.
+test "a pointer result where the header returns a non-pointer gets a line with no header side" {
+    assert_e0861_text(project(decls("@ffi(\"abs\", header: \"stdlib.h\")\n@trusted(audit: \"test\")\nfn c_abs(x: I32) -> Ptr[U8] ! ()\n\n")), [
+        "`abs` does not match its prototype in `stdlib.h`",
+        "the result: this declaration returns `void *`",
+        "note: compare the result with the prototype of `abs` in `stdlib.h`",
+    ])
+}
+
+test "a number result where the GNU strerror_r returns a char pointer gets the result line" {
+    if !sh("cc -dumpmachine").out.trim().ends_with("-gnu") { return }
+    assert_e0861_text(project(decls("@ffi(\"strerror_r\", header: \"string.h\")\n@trusted(audit: \"test\")\nfn c_strerror_r(code: I32, buf: Ptr[U8], len: Int) -> I32 ! ()\n\n")), [
+        "`strerror_r` does not match its prototype in `string.h`",
+        "label: the header returns a pointer to `char`",
+        "the result: the header returns a pointer to `char`; this declaration returns a number",
+        "help: declare the result `Ptr[U8]`",
+    ])
+}
+
+test "a by-value struct that no count takes gets the fallback text" {
+    assert_e0861_text(project(decls("{SOCK_IN}@ffi(\"inet_ntoa\", header: \"arpa/inet.h\")\n@trusted(audit: \"test\")\nfn c_inet_ntoa(addr: SockIn) -> Ptr[U8] ! ()\n\n")), [
+        "`inet_ntoa` does not match its prototype in `arpa/inet.h`",
+        "help: compare each `Ptr`, by-value struct, the count and the result with the header",
+    ])
+}
+
+test "a binding with no header gets the note that names the header that declares its symbol" {
+    assert_e0861_text(project(decls("{SOCK_IN}@ffi(\"getpid\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_getpid() -> I32 ! State\n\n@ffi(\"pipe\")\n@trusted(audit: \"test\")\nfn c_pipe(fds: Ptr[SockIn]) -> I32 ! ()\n\n")), [
+        "`pipe` does not match its prototype in `unistd.h`",
+        "label: the header takes a pointer to `int`",
+        "parameter 1 `fds`: the header takes a pointer to `int`; this declaration passes `struct sockaddr_in *`",
+        "help: declare the parameter `fds: Ptr[I32]`",
+        "note: `unistd.h` declares `pipe`; this unit reads it because another declaration names it",
+    ])
+}
+
+let FILE_OPAQUE = "@ffi.opaque(header: \"stdio.h\", name: \"FILE\")\ntype CFile\n\n"
+
+// The wrapper binds a result through `const`, and no probe saw that `const`.
+test "a result line shows the declared type without the const of the wrapper" {
+    assert_e0861_text(project(decls("{FILE_OPAQUE}@ffi(\"abs\", header: \"stdlib.h\")\n@trusted(audit: \"test\")\nfn c_abs(x: I32) -> Ptr[CFile] ! ()\n\n")), [
+        "`abs` does not match its prototype in `stdlib.h`",
+        "the result: this declaration returns `FILE **`",
+        "note: compare the result with the prototype of `abs` in `stdlib.h`",
+    ])
+}
+
+test "a binding with no header gets the note that names the header of an opaque type" {
+    assert_e0861_text(project(decls("{FILE_OPAQUE}@ffi(\"fileno\")\n@trusted(audit: \"test\")\nfn c_fileno(f: Ptr[Ptr[CFile]]) -> I32 ! ()\n\n")), [
+        "`fileno` does not match its prototype in `stdio.h`",
+        "label: the header takes a pointer to a C type that is not a scalar",
+        "parameter 1 `f`: the header takes a pointer to a C type that is not a scalar; this declaration passes `FILE ***`",
+        "note: compare `f` with the prototype of `fileno` in `stdio.h`",
+        "note: `stdio.h` declares `fileno`; this unit reads it because another declaration names it",
+    ])
+}
+
+test "a header that does not declare the symbol for the target gets the one help to remove header" {
+    let dir = project(decls("@ffi(\"ops\", \"ops_missing\", header: \"h.h\")\n@trusted(audit: \"test\")\nfn c_m(x: I32) -> I32 ! ()\n\n"))
+    vendor(dir, "int ops_missing(int x) \{ return x; }\n", [("h.h", "int ops_other(int x);\n")])
+    let arch = sh("uname -m").out.trim()
+    assert_e0861_text(dir, [
+        "`h.h` does not declare `ops_missing` for this target ({arch}-linux-gnu)",
+        "note: if the target does not have `ops_missing`, it is not available for this target, and the link step stops instead (E0857)",
+        "help: remove `header:`; the call then uses this declaration's prototype, unchecked",
+    ])
+}
+
+// The layout test runs first: a mirror that fails it gets its own report, and no E0861.
+test "a mirror that fails its layout test stops the build before the prototype test" {
+    let dir = project(decls("@ffi.struct(header: \"time.h\", name: \"timespec\")\ntype TimeSpec \{ tv_sec: I64 \}\n\n@ffi(\"nanosleep\", header: \"time.h\")\n@trusted(audit: \"test\")\nfn c_nanosleep(req: Ptr[TimeSpec], rem: I32) -> I32 ! ()\n\n"))
+    let r = blink_in(dir, "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert(r.end != ChildEnd.Exited(0), diag(r))
+    assert(r.err_out.contains("does not match C struct `timespec`"), diag(r))
+    assert(!r.err_out.contains("ForeignPrototypeMismatch"), diag(r))
+}
+
+// The probes run in parallel; the order in which they end must not change the report.
+test "two builds of the same refused declaration print the same bytes" {
+    let dir = project(decls("{SOCK_IN}{TIMESPEC}@ffi(\"readlink\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_readlink(path: Ptr[SockIn], buf: Ptr[TimeSpec], n: Ptr[U8]) -> Int ! ()\n\n"))
+    let first = build_with(dir, "cc", "")
+    let second = build_with(dir, "cc", "")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(first.end, ChildEnd.Exited(1), diag(first))
+    assert(first.err_out.contains("parameter 3 `n`"), diag(first))
+    assert_eq(second.err_out, first.err_out)
+}
+
+test "under json each failing slot is a related location with its help" {
+    let dir = project(decls("{SOCK_IN}@ffi(\"readlink\", header: \"unistd.h\")\n@trusted(audit: \"test\")\nfn c_readlink(path: Ptr[SockIn], buf: Ptr[SockIn], n: Int) -> Int ! ()\n\n"))
+    let r = blink_in(dir, "build --json src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    let mut row = ""
+    for l in r.err_out.split("\n") {
+        if l.contains("\"code\":\"E0861\"") { row = l }
+    }
+    let path = "\{\"message\":\"parameter 1 `path`: the header takes a pointer to `char`; this declaration passes `struct sockaddr_in *`\",\"span\":\{\"file\":\"src/main.bl\",\"line\":6,\"col\":15,\"end_line\":6,\"end_col\":19},\"help\":\"declare the parameter `path: Ptr[U8]`\"}"
+    let buf = "\{\"message\":\"parameter 2 `buf`: the header takes a pointer to `char`; this declaration passes `struct sockaddr_in *`\",\"span\":\{\"file\":\"src/main.bl\",\"line\":6,\"col\":34,\"end_line\":6,\"end_col\":37},\"help\":\"declare the parameter `buf: Ptr[U8]`\"}"
+    assert(row.contains("\"related\":[{path},{buf}]"), diag(r))
+}
+
+// tcc cannot read the runtime header, so its probes give no verdict and the test reports
+// nothing: the unit compile then gives its own error.
+test "a C compiler that cannot read the probe gives no E0861" {
+    let tcc = sh("command -v tcc").out.trim()
+    if tcc == "" { return }
+    let dir = project(PIPE)
+    let r = blink_with_compiler(dir, tcc, "", "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert(!r.err_out.contains("ForeignPrototypeMismatch"), diag(r))
 }

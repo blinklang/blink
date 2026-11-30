@@ -7,15 +7,19 @@
 // or fail: a compile of all the calls that fails is run again for each call, to find the ones
 // the header refuses. A probe that cannot give a verdict refuses no declaration, and the unit
 // compile reports what is wrong.
+//
+// Only a declaration that the header refuses gets more probes (*The probes*), and each fact
+// that its report prints is the verdict of one of them.
 
-import parser.{get_annotation, get_str_named_arg, node_col, node_kind, node_line, node_name}
+import parser.{get_annotation, get_str_named_arg, handle_c_type_name, node_col, node_end_col, node_end_line, node_kind, node_line, node_name, node_params, node_type_ann, sublist_get, sublist_length}
 import ast.{NodeKind}
-import cname.{c_ffi_symbol}
+import cname.{c_ffi_symbol, c_ffi_struct_macro, c_ffi_struct_original, cname_ffi_struct_mirror}
 import cg_reg.{cg_reg_build}
 import cg_decl.{ForeignCallShape, cg_decl_foreign_call_shape, cg_decl_probe_prologue}
-import foreign_const_probe.{is_header_name, own_ffi_decls}
+import foreign_const_probe.{feature_macro_lines, is_header_name, own_ffi_decls}
 import foreign_decl_probe
-import diagnostics.{Diag, diag_error_span_at_notes, FOREIGN_PROTOTYPE_MISMATCH}
+import unparse
+import diagnostics.{Diag, DiagRelated, diag_add_label_since, diag_entry_count, diag_error_span_at_notes, diag_set_related_since, FOREIGN_PROTOTYPE_MISMATCH}
 
 // One `@ffi` declaration of the program, and the call that its wrapper makes.
 pub type ForeignPrototype {
@@ -25,23 +29,114 @@ pub type ForeignPrototype {
     // The header that the declaration names, or "" for none.
     header: Str
     shape: ForeignCallShape
+    // The name of each parameter.
+    params: List[Str]
 }
 
-// The declarations the test checks, and the C that a unit has before its own declarations.
+// An `@ffi.struct` or `@ffi.opaque` type of the program, as the mirror probe tries it.
+pub type Mirror {
+    decl: Int
+    blink: Str
+    // The C type of a `Ptr` to it.
+    ptr_c: Str
+    // Its own C type, before the build resolves a spelling macro.
+    c: Str
+}
+
+// The declarations the test checks, the C that a unit has before its own declarations, and
+// the mirrors of the program.
 pub type ForeignPrototypes {
     protos: List[ForeignPrototype]
     prologue: Str
+    mirrors: List[Mirror] = []
+    // The headers that the program's own @ffi.struct and @ffi.opaque types name.
+    type_headers: List[Str] = []
+}
+
+// One declaration that the test refuses, and the text of its report.
+pub type Refusal {
+    proto: ForeignPrototype
+    // The header names no declaration of the symbol for the target. The report then has no
+    // other text.
+    undeclared: Bool
+    message: Str
+    help: Str
+    notes: List[Str]
+    lines: List[SlotLine]
+}
+
+// The line of one failing slot. `slot` is the parameter's index, or -1 for the result.
+pub type SlotLine {
+    slot: Int
+    text: Str
+    label: Str
+    help: Str
+    note: Str
 }
 
 // The probe's own lines report under this file name, after a `#line` directive.
 let PROBE_FILE = "__blink_prototype_probe__"
 
+// Writer choices of §9.1, in one place. The nine scalar families of step four, each with the
+// types that step two tries.
+fn scalar_families() -> List[Str] {
+    ["char", "short", "int", "long", "long long", "float", "double", "long double", "_Bool"]
+}
+
+fn family_types(family: Str) -> List[Str] {
+    match family {
+        "char" => ["char", "signed char", "unsigned char"]
+        "short" => ["short", "unsigned short"]
+        "int" => ["int", "unsigned int"]
+        "long" => ["long", "unsigned long"]
+        "long long" => ["long long", "unsigned long long"]
+        _ => [family]
+    }
+}
+
+// The Blink type of a scalar C type whose size does not change with the target, or "" when
+// the size must be probed or there is none.
+fn fixed_blink_type(c: Str) -> Str {
+    match c {
+        "char" => "U8"
+        "unsigned char" => "U8"
+        "signed char" => "I8"
+        "short" => "I16"
+        "unsigned short" => "U16"
+        "int" => "I32"
+        "unsigned int" => "U32"
+        "float" => "F32"
+        "double" => "Float"
+        "_Bool" => "Bool"
+        _ => ""
+    }
+}
+
+// The most mirrors that step five probes. A fixed number keeps the report the same on
+// each host.
+let MIRROR_CAP = 16
+
+// The most probes that run at once.
+let PROBE_JOBS = 16
+
+let FALLBACK_HELP = "compare each `Ptr`, by-value struct, the count and the result with the header"
+
 // The program's own `@ffi` fn declarations whose call the test can write. The stdlib's are
 // part of the compiler. A unit reads the same prologue as a test unit of `test_build` does.
 pub fn foreign_prototypes_in(program: Int, test_build: Bool) -> ForeignPrototypes ! State, Diag.Report {
     let mut fns: List[Int] = []
+    let mut mirrors: List[Mirror] = []
+    let mut type_headers: List[Str] = []
     for d in own_ffi_decls(program) {
         if node_kind(d) == NodeKind.FnDef && get_annotation(d, "ffi") != -1 && c_ffi_symbol(d) != "" { fns.push(d) }
+        if node_kind(d) == NodeKind.TypeDef {
+            let h = type_header_of(d)
+            if is_header_name(h) && !type_headers.contains(h) { type_headers.push(h) }
+            match mirror_of(d) {
+                Some(m) => mirrors.push(m)
+                None => {}
+            }
+        }
     }
     let mut out: List[ForeignPrototype] = []
     if fns.is_empty() { return ForeignPrototypes { protos: out, prologue: "" } }
@@ -52,12 +147,45 @@ pub fn foreign_prototypes_in(program: Int, test_build: Bool) -> ForeignPrototype
         let named = get_str_named_arg(ann, "header")
         let header = if is_header_name(named) { named } else { "" }
         match cg_decl_foreign_call_shape(d) {
-            Some(shape) => out.push(ForeignPrototype { decl: d, annotation: ann, symbol: c_ffi_symbol(d), header: header, shape: shape })
+            Some(shape) => out.push(ForeignPrototype { decl: d, annotation: ann, symbol: c_ffi_symbol(d), header: header, shape: shape, params: param_names(d) })
             None => {}
         }
     }
     if out.is_empty() { return ForeignPrototypes { protos: out, prologue: "" } }
-    ForeignPrototypes { protos: out, prologue: cg_decl_probe_prologue(test_build) }
+    ForeignPrototypes { protos: out, prologue: cg_decl_probe_prologue(test_build), mirrors: mirrors, type_headers: type_headers }
+}
+
+fn type_header_of(d: Int) -> Str {
+    let mirror = get_annotation(d, "ffi.struct")
+    if mirror != -1 { return get_str_named_arg(mirror, "header") }
+    let opaque = get_annotation(d, "ffi.opaque")
+    if opaque != -1 { return get_str_named_arg(opaque, "header") }
+    ""
+}
+
+fn param_names(d: Int) -> List[Str] ! State {
+    let mut out: List[Str] = []
+    let sl = node_params(d)
+    if sl == -1 { return out }
+    let mut i = 0
+    while i < sublist_length(sl) {
+        out.push(node_name(sublist_get(sl, i)))
+        i = i + 1
+    }
+    out
+}
+
+// A mirror that names no C type has no spelling of its own, so no probe can try it.
+fn mirror_of(d: Int) -> Option[Mirror] ! State {
+    if cname_ffi_struct_mirror(d) {
+        let c = c_ffi_struct_original(d)
+        if c == "" { return None }
+        return Some(Mirror { decl: d, blink: node_name(d), ptr_c: "{c}*", c: c })
+    }
+    if get_annotation(d, "ffi.opaque") == -1 { return None }
+    let name = handle_c_type_name(d)
+    if name == "" { return None }
+    Some(Mirror { decl: d, blink: node_name(d), ptr_c: "{name}**", c: "{name} *" })
 }
 
 // The C before the calls: the unit's prologue, then each header that a declaration of
@@ -78,19 +206,32 @@ fn prelude(prologue: Str, protos: List[ForeignPrototype]) -> Str {
 // call: a compile of that tests only the types and the headers. Each local has the reserved
 // `blink_` prefix, so it cannot hide a C symbol of the same name.
 fn call_fn(i: Int, p: ForeignPrototype, call: Bool) -> Str {
-    let mut params: List[Str] = []
     let mut args: List[Str] = []
     let mut j = 0
-    for t in p.shape.args {
-        params.push("{t} blink_probe_a{j}")
+    for _ in p.shape.args {
         args.push("blink_probe_a{j}")
         j = j + 1
     }
-    let head = "void blink_prototype_probe_{i}({if params.is_empty() { "void" } else { params.join(", ") }})"
-    if !call { return "{head} \{\}" }
+    if !call { return "{probe_head(i, p)} \{\}" }
+    probe_call(i, p, args, p.shape.ret)
+}
+
+fn probe_head(i: Int, p: ForeignPrototype) -> Str {
+    let mut params: List[Str] = []
+    let mut j = 0
+    for t in p.shape.args {
+        params.push("{t} blink_probe_a{j}")
+        j = j + 1
+    }
+    "void blink_prototype_probe_{i}({if params.is_empty() { "void" } else { params.join(", ") }})"
+}
+
+// The function of `p` that calls the symbol with `args`, and binds the result to a local of
+// type `bind` unless it is "".
+fn probe_call(i: Int, p: ForeignPrototype, args: List[Str], bind: Str) -> Str {
     let c = "{p.symbol}({args.join(", ")})"
-    let body = if p.shape.ret == "" { "{c};" } else { "{p.shape.ret} blink_probe_r = {c}; (void)blink_probe_r;" }
-    "{head} \{ {body} \}"
+    let body = if bind == "" { "{c};" } else { "{bind} blink_probe_r = {c}; (void)blink_probe_r;" }
+    "{probe_head(i, p)} \{ {body} \}"
 }
 
 fn probe_text(base: Str, fns: List[Str]) -> Str {
@@ -103,6 +244,14 @@ type ProbeEnd {
     // No shell, no C compiler (127), a cc killed by a signal, or a probe that cannot be
     // written.
     NotRun
+}
+
+fn end_word(end: ProbeEnd) -> Str {
+    match end {
+        ProbeEnd.Passes => "passes"
+        ProbeEnd.Fails => "fails"
+        ProbeEnd.NotRun => "not run"
+    }
 }
 
 fn run_probe(path: Str, text: Str, cc: Str, tail: Str) -> ProbeEnd ! FS.Write, FS.Delete, Process.Spawn {
@@ -123,37 +272,33 @@ fn run_probe(path: Str, text: Str, cc: Str, tail: Str) -> ProbeEnd ! FS.Write, F
         }
         Err(_) => ProbeEnd.NotRun
     }
-    let word = match end {
-        ProbeEnd.Passes => "passes"
-        ProbeEnd.Fails => "fails"
-        ProbeEnd.NotRun => "not run"
-    }
-    trace.log("blink.build.prototype", "{path} {word}: {why}\n{text}")
+    trace.log("blink.build.prototype", "{path} {end_word(end)}: {why}\n{text}")
     let _ = fs.delete(path)
     let _ = fs.delete("{path}.o")
     end
 }
 
-// The declarations of `probe` whose call the header refuses, for one target. `dir` holds the
-// probes. `cc` is the compile command up to the probe's own flags, and `tail` follows the
-// probe file, as the includes do on a unit's compile. `limit` lifts the error limit of `cc`.
-// A symbol that no header declares gets the prototype the unit writes, so it has no call to
-// test.
+// The declarations of `probe` that the test refuses, for one target, in the order of the
+// program. `dir` holds the probes. `cc` is the compile command up to the probe's own flags,
+// and `tail` follows the probe file, as the includes do on a unit's compile. `limit` lifts
+// the error limit of `cc`. A symbol that no header declares gets the prototype the unit
+// writes, so it has no call to test.
 //
 // One compile reads every header and holds every call. Two headers that cannot be read
 // together give no verdict there, so each declaration is then tested with only its own
 // header. The unit does not yet include a binding's `header:`, so it compiles with those
 // headers apart; this fallback holds until it does, and then such headers stop the unit.
-pub fn refused(probe: ForeignPrototypes, dir: Str, cc: Str, tail: Str, limit: Str, label: Str) -> List[ForeignPrototype] ! FS.Write, FS.Delete, Process.Spawn {
+pub fn refused(probe: ForeignPrototypes, dir: Str, cc: Str, tail: Str, limit: Str, label: Str) -> List[Refusal] ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
     if probe.protos.is_empty() { return [] }
-    match refused_in(probe.prologue, probe.protos, "{dir}/all", cc, tail, limit, label) {
+    let ctx = ProbeCtx { probe: probe, cc: cc, tail: tail, limit: limit, label: label }
+    match refused_in(ctx, probe.protos, "{dir}/all") {
         Some(out) => return out
         None => {}
     }
-    let mut out: List[ForeignPrototype] = []
+    let mut out: List[Refusal] = []
     let mut i = 0
     for p in probe.protos {
-        match refused_in(probe.prologue, [p], "{dir}/one{i}", cc, tail, limit, label) {
+        match refused_in(ctx, [p], "{dir}/one{i}") {
             Some(r) => { for q in r { out.push(q) } }
             None => {}
         }
@@ -162,23 +307,60 @@ pub fn refused(probe: ForeignPrototypes, dir: Str, cc: Str, tail: Str, limit: St
     out
 }
 
-// The declarations of `protos` that the header refuses, with all their headers read in one
+type ProbeCtx {
+    probe: ForeignPrototypes
+    cc: Str
+    tail: Str
+    limit: Str
+    label: Str
+}
+
+// The compile that the probes of one refused declaration share.
+type Site {
+    base: Str
+    stem: Str
+    cc: Str
+    tail: Str
+}
+
+// The declarations of `protos` that the test refuses, with all their headers read in one
 // compile, or None when the headers or the types give no verdict.
-fn refused_in(prologue: Str, protos: List[ForeignPrototype], stem: Str, cc: Str, tail: Str, limit: Str, label: Str) -> Option[List[ForeignPrototype]] ! FS.Write, FS.Delete, Process.Spawn {
-    let base = prelude(prologue, protos)
+fn refused_in(ctx: ProbeCtx, protos: List[ForeignPrototype], stem: Str) -> Option[List[Refusal]] ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let base = prelude(ctx.probe.prologue, protos)
     let mut symbols: List[Str] = []
     for p in protos {
         if !symbols.contains(p.symbol) { symbols.push(p.symbol) }
     }
-    let guards = foreign_decl_probe.guard_run(stem, base, symbols, cc, tail, limit, label)
+    let guards = foreign_decl_probe.guard_run(stem, base, symbols, ctx.cc, ctx.tail, ctx.limit, ctx.label)
     if guards.unanswered != "" { return None }
     let mut calls: List[Str] = []
     let mut tested: List[ForeignPrototype] = []
     for p in protos {
-        if !guards.declared.contains(p.symbol) { continue }
-        calls.push(call_fn(tested.len(), p, true))
-        tested.push(p)
+        if guards.declared.contains(p.symbol) {
+            calls.push(call_fn(tested.len(), p, true))
+            tested.push(p)
+        }
     }
+    let failed = failed_calls(base, stem, tested, calls, ctx.cc, ctx.tail)?
+    let site = Site { base: base, stem: stem, cc: ctx.cc, tail: ctx.tail }
+    let mut out: List[Refusal] = []
+    let mut i = 0
+    let mut t = 0
+    for p in protos {
+        if guards.declared.contains(p.symbol) {
+            if failed.contains(t) { out.push(explain(ctx, site, p, "{stem}.x{i}")) }
+            t = t + 1
+        } else if p.header != "" {
+            out.push(Refusal { proto: p, undeclared: true, message: "", help: "", notes: [], lines: [] })
+        }
+        i = i + 1
+    }
+    Some(out)
+}
+
+// The positions in `tested` of the calls that fail, or None when the headers or the types give
+// no verdict. Two declarations can bind one symbol, and only the wrong one is refused.
+fn failed_calls(base: Str, stem: Str, tested: List[ForeignPrototype], calls: List[Str], cc: Str, tail: Str) -> Option[List[Int]] ! FS.Write, FS.Delete, Process.Spawn {
     if tested.is_empty() { return Some([]) }
     match run_probe("{stem}.c", probe_text(base, calls), cc, tail) {
         ProbeEnd.Passes => return Some([])
@@ -198,12 +380,12 @@ fn refused_in(prologue: Str, protos: List[ForeignPrototype], stem: Str, cc: Str,
         ProbeEnd.NotRun => return Some([])
         ProbeEnd.Fails => return None
     }
-    if tested.len() == 1 { return Some(tested) }
-    let mut out: List[ForeignPrototype] = []
+    if tested.len() == 1 { return Some([0]) }
+    let mut out: List[Int] = []
     i = 0
-    for p in tested {
-        match run_probe("{stem}.p{i}.c", probe_text(base, [calls.get(i).unwrap()]), cc, tail) {
-            ProbeEnd.Fails => out.push(p)
+    for c in calls {
+        match run_probe("{stem}.p{i}.c", probe_text(base, [c]), cc, tail) {
+            ProbeEnd.Fails => out.push(i)
             _ => {}
         }
         i = i + 1
@@ -211,8 +393,465 @@ fn refused_in(prologue: Str, protos: List[ForeignPrototype], stem: Str, cc: Str,
     Some(out)
 }
 
-pub fn report_prototype_mismatch(p: ForeignPrototype) ! State, Diag.Report {
+// Each of `fns` compiled alone over `site`, with the flags `extra` added. The verdicts are in
+// the order of `fns`, whatever order the compiles end in.
+fn run_batch(site: Site, tag: Str, fns: List[Str], extra: Str) -> List[ProbeEnd] ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let mut ends: List[ProbeEnd] = []
+    let mut start = 0
+    while start < fns.len() {
+        let stop = if start + PROBE_JOBS < fns.len() { start + PROBE_JOBS } else { fns.len() }
+        for e in run_jobs(site, tag, fns, start, stop, extra) { ends.push(e) }
+        start = stop
+    }
+    ends
+}
+
+fn run_jobs(site: Site, tag: Str, fns: List[Str], start: Int, stop: Int, extra: Str) -> List[ProbeEnd] ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let mut lines: List[Str] = []
+    let mut paths: List[Str] = []
+    let mut texts: List[Str] = []
+    let mut codes: List[Int] = []
+    let mut i = start
+    while i < stop {
+        let path = "{site.stem}.{tag}{i}.c"
+        let text = probe_text(site.base, [fns.get(i).unwrap()])
+        paths.push(path)
+        texts.push(text)
+        codes.push(-1)
+        match fs.write(path, text) {
+            Ok(_) => {
+                let q = foreign_decl_probe.shell_word(path)
+                let o = foreign_decl_probe.shell_word("{path}.o")
+                let e = foreign_decl_probe.shell_word("{path}.err")
+                lines.push("(LC_ALL=C {site.cc} -fno-builtin -x c{extra} {q} -o {o} {site.tail} >/dev/null 2>{e}; echo \"{i - start} $?\") &")
+            }
+            Err(_) => {}
+        }
+        i = i + 1
+    }
+    lines.push("wait")
+    let script = "{site.stem}.{tag}{start}.sh"
+    let ran = match fs.write(script, lines.join("\n").concat("\n")) {
+        Ok(_) => match process.run("sh", [script]) {
+            Ok(r) => r.out
+            Err(_) => ""
+        }
+        Err(_) => ""
+    }
+    for line in ran.split("\n") {
+        let words = line.trim().split(" ")
+        if words.len() != 2 { continue }
+        let at = int_or(words.get(0).unwrap(), -1)
+        let code = int_or(words.get(1).unwrap(), -1)
+        if at >= 0 && at < codes.len() { codes.set(at, code) }
+    }
+    let mut ends: List[ProbeEnd] = []
+    let mut k = 0
+    while k < paths.len() {
+        let path = paths.get(k).unwrap()
+        let code = codes.get(k).unwrap()
+        // 127 is a shell that found no C compiler; above 128 is a compiler that a signal ended.
+        let end = if code == 0 { ProbeEnd.Passes } else if code > 0 && code < 126 { ProbeEnd.Fails } else { ProbeEnd.NotRun }
+        let why = match fs.read(foreign_err_path(path)) {
+            Ok(t) => t.trim().split("\n").get(0) ?? ""
+            Err(_) => ""
+        }
+        trace.log("blink.build.prototype", "{path}{extra} {end_word(end)}: {why}\n{texts.get(k).unwrap()}")
+        let _ = fs.delete(path)
+        let _ = fs.delete("{path}.o")
+        let _ = fs.delete(foreign_err_path(path))
+        ends.push(end)
+        k = k + 1
+    }
+    let _ = fs.delete(script)
+    ends
+}
+
+fn int_or(s: Str, other: Int) -> Int {
+    match s.trim().parse_int() {
+        Ok(v) => v
+        Err(_) => other
+    }
+}
+
+fn foreign_err_path(path: Str) -> Str { "{path}.err" }
+
+// The arguments of a call with `k` arguments of `0`, where a by-value struct keeps its
+// declared argument, since `0` cannot replace it.
+fn count_args(p: ForeignPrototype, k: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut j = 0
+    while j < k {
+        out.push(if j < p.shape.by_value.len() && p.shape.by_value.get(j).unwrap() { "blink_probe_a{j}" } else { "0" })
+        j = j + 1
+    }
+    out
+}
+
+// The arguments of a slot probe: `arg` in slot `i`, and `0` or a kept by-value struct in the
+// others. `pad` follows them.
+fn slot_args(p: ForeignPrototype, i: Int, arg: Str, pad: List[Str]) -> List[Str] {
+    let mut out = count_args(p, p.shape.args.len())
+    if i >= 0 && i < out.len() { out.set(i, arg) }
+    for a in pad { out.push(a) }
+    out
+}
+
+fn plural_params(k: Int) -> Str {
+    if k == 1 { "1 parameter" } else { "{k} parameters" }
+}
+
+fn any_not_run(ends: List[ProbeEnd]) -> Bool {
+    for e in ends {
+        match e {
+            ProbeEnd.NotRun => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+fn passing(ends: List[ProbeEnd]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    for e in ends {
+        match e {
+            ProbeEnd.Passes => out.push(i)
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn failing(ends: List[ProbeEnd]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    for e in ends {
+        match e {
+            ProbeEnd.Fails => out.push(i)
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+// What one refused declaration's report says, from the probes of §9.1 *The probes*. Any probe
+// with no verdict gives the fallback text, since its fact is not proved.
+fn explain(ctx: ProbeCtx, site0: Site, p: ForeignPrototype, stem: Str) -> Refusal ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let site = Site { base: site0.base, stem: stem, cc: site0.cc, tail: site0.tail }
+    let mut header = p.header
+    let mut notes: List[Str] = []
+    if header == "" {
+        header = header_that_declares(ctx, p, stem)
+        if header != "" { notes.push("`{header}` declares `{p.symbol}`; this unit reads it because another declaration names it") }
+    }
+    let in_h = if header == "" { "" } else { " in `{header}`" }
+    let first = "`{p.symbol}` does not match its prototype{in_h}"
+    let fallback = Refusal { proto: p, undeclared: false, message: first, help: FALLBACK_HELP, notes: notes, lines: [] }
+    let compare_params = "compare the parameters with the prototype of `{p.symbol}`{in_h}"
+    let n = p.shape.args.len()
+
+    let mut count_fns: List[Str] = []
+    let mut k = 0
+    while k <= n + 1 {
+        count_fns.push(probe_call(0, p, count_args(p, k), ""))
+        k = k + 1
+    }
+    let counts = run_batch(site, "k", count_fns, "")
+    if any_not_run(counts) { return fallback }
+    let takes = passing(counts)
+    if takes.is_empty() { return fallback }
+    let lo = takes.get(0).unwrap()
+    if takes.get(takes.len() - 1).unwrap() - lo + 1 != takes.len() { return fallback }
+    // Only `n + 1` passes: a variadic function that needs one more argument, or a function
+    // that takes exactly one more. The probes cannot tell them apart, so the report makes no
+    // claim on the count.
+    let past_end = takes.len() == 1 && lo == n + 1
+    if !takes.contains(n) && !past_end {
+        if takes.len() != 1 { return fallback }
+        let message = "`{p.symbol}` takes {plural_params(lo)}; this declaration has {n}"
+        if lo == n - 1 {
+            let dropped = drop_one(site, p)
+            if dropped >= 0 {
+                return Refusal { proto: p, undeclared: false, message: message, help: "remove the parameter `{p.params.get(dropped) ?? ""}`", notes: notes, lines: [] }
+            }
+        }
+        let mut count_notes = [compare_params]
+        for x in notes { count_notes.push(x) }
+        return Refusal { proto: p, undeclared: false, message: message, help: "", notes: count_notes, lines: [] }
+    }
+    let pad: List[Str] = if past_end { ["0"] } else { [] }
+
+    let mut slot_fns: List[Str] = []
+    let mut i = 0
+    while i < n {
+        slot_fns.push(probe_call(0, p, slot_args(p, i, "blink_probe_a{i}", pad), ""))
+        i = i + 1
+    }
+    if p.shape.ret != "" { slot_fns.push(probe_call(0, p, slot_args(p, -1, "", pad), p.shape.ret)) }
+    let slots = run_batch(site, "s", slot_fns, "")
+    if any_not_run(slots) { return fallback }
+    let bad = failing(slots)
+    let mut all_notes: List[Str] = []
+    if past_end { all_notes.push(compare_params) }
+    for x in notes { all_notes.push(x) }
+    if bad.is_empty() {
+        if past_end { return Refusal { proto: p, undeclared: false, message: first, help: "", notes: all_notes, lines: [] } }
+        return fallback
+    }
+    if p.shape.ret != "" && bad.len() == n + 1 { return fallback }
+    let mut lines: List[SlotLine] = []
+    for s in bad {
+        match slot_line(ctx, site, p, if s == n { -1 } else { s }, pad, in_h) {
+            Some(l) => lines.push(l)
+            None => return fallback
+        }
+    }
+    Refusal { proto: p, undeclared: false, message: first, help: "", notes: all_notes, lines: lines }
+}
+
+// The one parameter whose drop makes the call pass, or -1 when no drop or more than one
+// passes.
+fn drop_one(site: Site, p: ForeignPrototype) -> Int ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let n = p.shape.args.len()
+    let mut fns: List[Str] = []
+    let mut j = 0
+    while j < n {
+        let mut args: List[Str] = []
+        let mut l = 0
+        while l < n {
+            if l != j { args.push("blink_probe_a{l}") }
+            l = l + 1
+        }
+        fns.push(probe_call(0, p, args, ""))
+        j = j + 1
+    }
+    let ends = run_batch(site, "d", fns, "")
+    if any_not_run(ends) { return -1 }
+    let ok = passing(ends)
+    if ok.len() == 1 { ok.get(0).unwrap() } else { -1 }
+}
+
+// The first header that another declaration names and that declares the symbol of `p`, or ""
+// for none. Each header is read alone, under the feature macros of the unit, so the runtime
+// prologue does not answer for it.
+fn header_that_declares(ctx: ProbeCtx, p: ForeignPrototype, stem: Str) -> Str ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let mut named: List[Str] = []
+    for q in ctx.probe.protos {
+        if q.header != "" && !named.contains(q.header) { named.push(q.header) }
+    }
+    for h in ctx.probe.type_headers {
+        if !named.contains(h) { named.push(h) }
+    }
+    let macros = feature_macro_lines().join("\n")
+    let mut i = 0
+    for h in named {
+        let run = foreign_decl_probe.guard_run("{stem}.h{i}", "{macros}\n#include <{h}>\n", [p.symbol], ctx.cc, ctx.tail, ctx.limit, ctx.label)
+        if run.unanswered == "" && run.declared.contains(p.symbol) { return h }
+        i = i + 1
+    }
+    ""
+}
+
+// The probe function for one slot with `arg` there, or for the result (`slot` -1) bound to
+// a local of type `bind`.
+fn shape_fn(p: ForeignPrototype, slot: Int, arg: Str, bind: Str, pad: List[Str]) -> Str {
+    if slot < 0 { return probe_call(0, p, slot_args(p, -1, "", pad), bind) }
+    probe_call(0, p, slot_args(p, slot, arg, pad), "")
+}
+
+// The line of one failing slot, or None when a probe gave no verdict.
+fn slot_line(ctx: ProbeCtx, site: Site, p: ForeignPrototype, slot: Int, pad: List[Str], in_h: Str) -> Option[SlotLine] ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let is_result = slot < 0
+    let name = if is_result { "" } else { p.params.get(slot) ?? "" }
+    let declared = declared_side(if is_result { p.shape.ret } else { p.shape.args.get(slot) ?? "" }, site.tail)
+    let verb = if is_result { "returns" } else { "takes" }
+    let who = if is_result { "the result" } else { "parameter {slot + 1} `{name}`" }
+    let ours = if is_result { "this declaration returns {declared}" } else { "this declaration passes {declared}" }
+    let note = if is_result { "compare the result with the prototype of `{p.symbol}`{in_h}" } else { "compare `{name}` with the prototype of `{p.symbol}`{in_h}" }
+    let tag = if is_result { "r" } else { "p{slot}_" }
+
+    let shape = run_batch(site, "{tag}v", [shape_fn(p, slot, "(void*)0", "const void*", pad)], "")
+    match shape.get(0) ?? ProbeEnd.NotRun {
+        ProbeEnd.NotRun => return None
+        ProbeEnd.Fails => {
+            // No probe proves what a result that is not a pointer is: a number, a struct or
+            // `void` all fail the bind, so the line has no header side.
+            if is_result { return Some(SlotLine { slot: slot, text: "{who}: {ours}", label: "", help: "", note: note }) }
+            let side = "the header takes a number"
+            return Some(SlotLine { slot: slot, text: "{who}: {side}; {ours}", label: side, help: "", note: note })
+        }
+        ProbeEnd.Passes => {}
+    }
+
+    // Each type of a family is a rung of its own: gcc makes a C enum `unsigned int`, and
+    // there an `int *` is an incompatible pointer, not a sign warning.
+    let families = scalar_families()
+    let mut ladder: List[Str] = []
+    let mut rung_family: List[Int] = []
+    let mut fi = 0
+    for f in families {
+        for t in family_types(f) {
+            ladder.push(shape_fn(p, slot, "({t}*)0", "const {t}*", pad))
+            rung_family.push(fi)
+        }
+        fi = fi + 1
+    }
+    let rungs = run_batch(site, "{tag}f", ladder, "")
+    if any_not_run(rungs) { return None }
+    let mut passed: List[Int] = []
+    for r in passing(rungs) {
+        let f = rung_family.get(r).unwrap()
+        if !passed.contains(f) { passed.push(f) }
+    }
+    let base_side = "the header {verb} a pointer"
+    if passed.len() >= 2 { return Some(SlotLine { slot: slot, text: "{who}: {base_side}; {ours}", label: base_side, help: "", note: note }) }
+    if passed.len() == 1 {
+        let family = families.get(passed.get(0).unwrap()).unwrap()
+        let types = family_types(family)
+        let mut proved: List[Str] = []
+        if types.len() == 1 {
+            proved.push(family)
+        } else {
+            let mut signs: List[Str] = []
+            for t in types { signs.push(shape_fn(p, slot, "({t}*)0", "const {t}*", pad)) }
+            let ends = run_batch(site, "{tag}t", signs, " -Werror=pointer-sign")
+            if any_not_run(ends) { return None }
+            let ok = passing(ends)
+            if ok.len() == 1 { proved.push(types.get(ok.get(0).unwrap()).unwrap()) } else { for t in types { proved.push(t) } }
+        }
+        let side = "the header {verb} a pointer to {or_list(quoted(proved))}"
+        let mut blinks: List[Str] = []
+        let mut known = true
+        for t in proved {
+            let b = blink_type(site, t, "{tag}z")
+            if b == "" { known = false } else if !blinks.contains(b) { blinks.push(b) }
+        }
+        let mut fixes: List[Str] = []
+        for b in blinks { fixes.push(if is_result { "`Ptr[{b}]`" } else { "`{name}: Ptr[{b}]`" }) }
+        let help = if !known || fixes.is_empty() { "" } else if is_result { "declare the result {or_list(fixes)}" } else { "declare the parameter {or_list(fixes)}" }
+        return Some(SlotLine { slot: slot, text: "{who}: {side}; {ours}", label: side, help: help, note: if help == "" { note } else { "" } })
+    }
+    let not_scalar = "the header {verb} a pointer to a C type that is not a scalar"
+    let mirror_decl = if is_result { -1 } else { p.shape.ptr_mirrors.get(slot) ?? -1 }
+    if mirror_decl < 0 { return Some(SlotLine { slot: slot, text: "{who}: {not_scalar}; {ours}", label: not_scalar, help: "", note: note }) }
+    let two_fixes = "declare `{name}: Ptr[T]` with an `@ffi.struct` that mirrors the header's type; if `{p.symbol}` takes more than one struct type here, declare `{name}: Ptr[Void]`"
+    let mirrors = ctx.probe.mirrors
+    if mirrors.len() <= MIRROR_CAP {
+        let mut tries: List[Str] = []
+        for m in mirrors { tries.push(shape_fn(p, slot, "({m.ptr_c})0", "", pad)) }
+        let ends = run_batch(site, "{tag}m", tries, "")
+        if any_not_run(ends) { return None }
+        let ok = passing(ends)
+        if ok.len() == 1 {
+            let m = mirrors.get(ok.get(0).unwrap()).unwrap()
+            let side = "the header takes a pointer to `{c_type_shown(m.c, site.tail)}`"
+            return Some(SlotLine { slot: slot, text: "{who}: {side}; {ours}", label: side, help: "declare the parameter `{name}: Ptr[{m.blink}]`", note: "" })
+        }
+    }
+    Some(SlotLine { slot: slot, text: "{who}: {not_scalar}; {ours}", label: not_scalar, help: two_fixes, note: "" })
+}
+
+fn quoted(xs: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    for x in xs { out.push("`{x}`") }
+    out
+}
+
+// `a`, `a or b`, or `a, b or c`.
+fn or_list(xs: List[Str]) -> Str {
+    if xs.len() <= 1 { return xs.get(0) ?? "" }
+    let mut head: List[Str] = []
+    let mut i = 0
+    while i < xs.len() - 1 {
+        head.push(xs.get(i).unwrap())
+        i = i + 1
+    }
+    "{head.join(", ")} or {xs.get(xs.len() - 1).unwrap()}"
+}
+
+// The Blink integer or float type with the size and sign of the scalar C type `c` on the
+// target, or "" when it has none or its size gives no verdict.
+fn blink_type(site: Site, c: Str, tag: Str) -> Str ! FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let fixed = fixed_blink_type(c)
+    if fixed != "" { return fixed }
+    if c != "long" && c != "unsigned long" && c != "long long" && c != "unsigned long long" { return "" }
+    let ends = run_batch(site, tag, ["_Static_assert(sizeof({c}) == 8, \"\");", "_Static_assert(sizeof({c}) == 4, \"\");"], "")
+    let sign = if c.starts_with("unsigned") { "U" } else { "I" }
+    match ends.get(0) ?? ProbeEnd.NotRun {
+        ProbeEnd.Passes => return "{sign}64"
+        _ => {}
+    }
+    match ends.get(1) ?? ProbeEnd.NotRun {
+        ProbeEnd.Passes => "{sign}32"
+        _ => ""
+    }
+}
+
+// The declaration side of a slot line: the C type that the call uses, with `const` removed,
+// or "a number" for a scalar.
+fn declared_side(c: Str, tail: Str) -> Str {
+    // The wrapper binds a result through `const` at every level, and no probe saw that
+    // `const`, so the line never shows it.
+    let t = " {c.trim()} ".replace("*", " * ").replace(" const ", " ").trim()
+    let mut end = t.byte_len()
+    while end > 0 && (t.byte_at(end - 1) == 42 || t.byte_at(end - 1) == 32) { end = end - 1 }
+    let stars = t.byte_slice(end, t.byte_len()).replace(" ", "")
+    let base = t.byte_slice(0, end).trim()
+    if stars == "" && !base.starts_with(c_ffi_struct_macro("")) { return "a number" }
+    let shown = c_type_shown(base, tail)
+    if stars == "" { "`{shown}`" } else { "`{shown} {stars}`" }
+}
+
+// A C type as the unit's compile reads it: a mirror's spelling macro is the typedef name when
+// the build defines it so, and the struct tag when it does not.
+fn c_type_shown(c: Str, tail: Str) -> Str {
+    let prefix = c_ffi_struct_macro("")
+    if !c.starts_with(prefix) { return c }
+    let n = c.byte_slice(prefix.byte_len(), c.byte_len())
+    if " {tail} ".contains(" -D{c}={n} ") { n } else { "struct {n}" }
+}
+
+// One E0861 for `r`. `triple` names the target, for a header that does not declare the
+// symbol.
+pub fn report_prototype_mismatch(r: Refusal, triple: Str) ! State, Diag.Report {
+    let p = r.proto
     let ann = p.annotation
     let col = node_col(ann)
-    diag_error_span_at_notes("ForeignPrototypeMismatch", FOREIGN_PROTOTYPE_MISMATCH, "the C compiler refused the call of `{p.symbol}` that `{node_name(p.decl)}` gives against the prototype in its header", p.decl, node_line(ann), col, col + 1 + node_name(ann).byte_len(), "", [])
+    let end = col + 1 + node_name(ann).byte_len()
+    if r.undeclared {
+        let message = "`{p.header}` does not declare `{p.symbol}` for this target ({triple})"
+        let note = "if the target does not have `{p.symbol}`, it is not available for this target, and the link step stops instead (E0857)"
+        diag_error_span_at_notes("ForeignPrototypeMismatch", FOREIGN_PROTOTYPE_MISMATCH, message, p.decl, node_line(ann), col, end, "remove `header:`; the call then uses this declaration's prototype, unchecked", [note])
+        return
+    }
+    let before = diag_entry_count()
+    diag_error_span_at_notes("ForeignPrototypeMismatch", FOREIGN_PROTOTYPE_MISMATCH, r.message, p.decl, node_line(ann), col, end, r.help, r.notes)
+    let mut related: List[DiagRelated] = []
+    for l in r.lines {
+        let mut line = node_line(ann)
+        let mut at = col
+        let mut stop = end
+        if l.slot >= 0 {
+            let sl = node_params(p.decl)
+            if sl != -1 && l.slot < sublist_length(sl) {
+                let param = sublist_get(sl, l.slot)
+                line = node_line(param)
+                at = node_col(param)
+                stop = at + node_name(param).byte_len()
+            }
+        } else {
+            let t = node_type_ann(p.decl)
+            if t >= 0 {
+                line = node_line(t)
+                at = node_col(t)
+                stop = if node_end_line(t) == line && node_end_col(t) > at { node_end_col(t) } else { at + unparse.type_ann_text(t).byte_len() }
+            }
+        }
+        if l.label != "" { diag_add_label_since(before, line, at, stop, l.label) }
+        related.push(DiagRelated { message: l.text, line: line, col: at, end_col: stop, help: l.help, note: l.note })
+    }
+    if !related.is_empty() { diag_set_related_since(before, related) }
 }
