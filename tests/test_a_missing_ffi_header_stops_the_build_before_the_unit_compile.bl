@@ -2,6 +2,9 @@
 // declaration of the program names. A header that the C compiler cannot find is
 // ForeignHeaderNotFound (E0859) at the `@ffi` line, exit 1, and the unit compile does not
 // start. `blink check` reads no header, so it gives no error (section 9.1, the header test).
+// A header that is there but does not compile alone, in a unit that holds only its `#include`,
+// is ForeignHeaderDidNotCompile (E0863): one report for each header, exit 1, before the
+// layout and prototype tests, so no E0862 or E0861 shows for it.
 
 import std.process.{ChildEnd, ChildLimits, ProcessResult}
 import std.time.{Duration}
@@ -128,4 +131,218 @@ test "a header test that fails for a reason other than the header gives no E0859
     let r = blink_in(dir, "build -o 'sp ace/main' src/main.bl")
     let _ = sh("rm -rf {dir}")
     assert(!r.err_out.contains("ForeignHeaderNotFound"), diag(r))
+}
+
+// After the header test, each header compiles alone in a unit that holds only its `#include`,
+// with the flags and pins of the unit compile. A header that fails is
+// ForeignHeaderDidNotCompile (E0863), once for each header, at the first `@ffi` line that names
+// it, exit 1, and no later test and no unit compile runs (section 9.1, a header that does not
+// compile alone).
+
+// The pins make this header's own code an error on every supported C compiler.
+let BAD_H = #"static inline int mylib_peek(int *p) { long *q = p; return (int)*q; }
+int mylib_get(void);
+"#
+let OPS_C = #"int mylib_get(void) { return 7; }
+"#
+let GET = #"@ffi("ops", "mylib_get", header: "mylib.h")
+@trusted(audit: "test")
+fn c_get() -> I32 ! State
+
+fn main() {
+    io.println("{c_get()}")
+}
+"#
+let DID_NOT_COMPILE = "error[ForeignHeaderDidNotCompile]: header `mylib.h` does not compile with this C compiler ("
+
+// A project of `source` with a vendored native dependency `ops` whose header `mylib.h` is `h`.
+fn mylib_project(source: Str, h: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = project(source)
+    let _ = sh("mkdir -p {dir}/vendor")
+    fs.write("{dir}/vendor/mylib.h", h).unwrap()
+    fs.write("{dir}/vendor/ops.c", OPS_C).unwrap()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nops = \{ type = \"vendored\", path = \"vendor/ops.c\", headers = [\"mylib.h\"] \}\n").unwrap()
+    dir
+}
+
+// What is wrong with how a build stopped on the header `mylib.h` at the `@ffi` line `line`, or "".
+fn alone_stop_error(r: ProcessResult, what: Str, line: Int) -> Str {
+    if r.end != ChildEnd.Exited(1) { return "{what}: ended with {r.end}, not 1\n{diag(r)}" }
+    if r.err_out.split("error[ForeignHeaderDidNotCompile]").len() != 2 { return "{what}: not one E0863\n{diag(r)}" }
+    if !r.err_out.contains(DID_NOT_COMPILE) { return "{what}: not the E0863 message\n{diag(r)}" }
+    if !r.err_out.contains("--> src/main.bl:{line}:1") { return "{what}: the span is not the @ffi line {line}\n{diag(r)}" }
+    for later in ["GeneratedCDidNotCompile", "ForeignPrototypeMismatch", "ForeignStructMismatch", "does not match C struct", "ForeignHeaderNotFound"] {
+        if r.err_out.contains(later) { return "{what}: {later} shows\n{diag(r)}" }
+    }
+    ""
+}
+
+test "a header that does not compile alone stops build and run with E0863, on both build paths" {
+    let dir = mylib_project(GET, BAD_H)
+    let pm = blink_in(dir, "build --per-module src/main.bl")
+    let one = blink_in(dir, "build --no-per-module src/main.bl")
+    let run = blink_in(dir, "run src/main.bl")
+    let built = sh("test -e {dir}/build/main && echo yes").out.trim()
+    let _ = sh("rm -rf {dir}")
+    assert_eq(alone_stop_error(pm, "build --per-module", 1), "")
+    assert_eq(alone_stop_error(one, "build --no-per-module", 1), "")
+    assert_eq(alone_stop_error(run, "run", 1), "")
+    assert(!run.out.contains("7"), diag(run))
+    assert_eq(built, "")
+}
+
+test "E0863 labels the header argument, copies the C compiler output and gives the two helps" {
+    let dir = mylib_project(GET, BAD_H)
+    let r = blink_in(dir, "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    let err = r.err_out
+    assert(err.contains("^^^^^^^^^^^^^^^^^ this header"), diag(r))
+    assert(err.contains("  note: the C compiler said (first 10 lines):\n        "), diag(r))
+    assert(err.contains("mylib_peek"), diag(r))
+    assert(err.contains("  help: point `header:` at a header of your own that declares only the symbols that you bind\n  help: or remove `header:`; the call then uses the prototype of this declaration, and the compiler does not check it\n"), diag(r))
+    // No other line names the header, so the compiler output is the one note.
+    assert_eq(err.split("  note: ").len(), 2, diag(r))
+}
+
+test "blink check runs no C compiler, so a header that does not compile alone is no error there" {
+    let dir = mylib_project(GET, BAD_H)
+    let r = blink_in(dir, "check src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    assert(!r.err_out.contains("ForeignHeaderDidNotCompile"), diag(r))
+}
+
+test "a header fault that is only a warning passes, and the build says nothing of it" {
+    let dir = mylib_project(GET, "#warning \"mylib.h is old\"\nint mylib_get(void);\n")
+    let r = blink_in(dir, "run src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    assert_eq(r.out.trim(), "7", diag(r))
+    assert(!r.err_out.contains("mylib.h"), diag(r))
+}
+
+let THREE = #"@ffi("ops", "mylib_get", header: "mylib.h")
+@trusted(audit: "test")
+fn c_get() -> I32 ! State
+
+@ffi("ops", "mylib_get", header: "mylib.h")
+@trusted(audit: "test")
+fn c_get2() -> I32 ! State
+
+@ffi.opaque(header: "mylib.h", name: "mylib_thing")
+type Thing
+
+fn main() {
+    io.println("{c_get()} {c_get2()}")
+}
+"#
+
+test "three @ffi lines that name one bad header give one E0863 at the first, with a note of the others" {
+    let dir = mylib_project(THREE, BAD_H)
+    let r = blink_in(dir, "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(alone_stop_error(r, "three lines", 1), "")
+    assert(r.err_out.contains("  note: the other `@ffi` lines that name `mylib.h`: src/main.bl:5:1, src/main.bl:9:1\n  note: the C compiler said (first 10 lines):"), diag(r))
+}
+
+let PAIR = #"@ffi.struct(header: "mylib.h", name: "mylib_pair")
+type Pair { a: I64 }
+
+@ffi("ops", "mylib_get", header: "mylib.h")
+@trusted(audit: "test")
+fn c_get(p: Ptr[Pair]) -> I32 ! ()
+
+fn main() {
+    with ffi.scope() as scope {
+        let p: Ptr[Pair] = scope.alloc[Pair]()
+        io.println("{c_get(p)}")
+    }
+}
+"#
+
+// The layout test and the prototype test would fail for each declaration of the header, so
+// none of them reports: the header is the cause.
+test "no E0862 or E0861 shows for a declaration that names a header that does not compile alone" {
+    let h = "{BAD_H}struct mylib_pair \{ int a; int b; int c; \};\n"
+    let mut fails: List[Str] = []
+    for path in ["--per-module", "--no-per-module"] {
+        let dir = mylib_project(PAIR, h)
+        let r = blink_in(dir, "build {path} src/main.bl")
+        let _ = sh("rm -rf {dir}")
+        let why = alone_stop_error(r, path, 1)
+        if why != "" { fails.push(why) }
+    }
+    assert_eq(fails.join("\n"), "")
+}
+
+test "under json the stop is one E0863 row whose notes hold the C compiler output" {
+    let dir = mylib_project(GET, BAD_H)
+    let r = blink_in(dir, "build --json src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1), diag(r))
+    let mut rows: List[Str] = []
+    for l in r.err_out.split("\n") {
+        if l.contains("\"code\":\"E0863\"") { rows.push(l) }
+    }
+    assert_eq(rows.len(), 1, diag(r))
+    let row = rows.get(0).unwrap()
+    assert(row.contains("\"name\":\"ForeignHeaderDidNotCompile\""), diag(r))
+    assert(row.contains("\"notes\":[\"the C compiler said (first 10 lines):"), diag(r))
+}
+
+test "blink test gives the file the one E0863 diagnostic" {
+    let dir = mylib_project("fn main() \{\}\n", BAD_H)
+    let src = GET.replace("fn main() \{\n    io.println(\"\{c_get()\}\")\n\}\n", "test \"calls it\" \{\n    assert(c_get() == 7)\n\}\n")
+    fs.write("{dir}/tests/test_main.bl", src).unwrap()
+    let r = blink_in(dir, "test --json tests")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1), diag(r))
+    let mut line = ""
+    for l in r.out.split("\n") {
+        if l.contains("\"record\":\"file\"") { line = l }
+    }
+    assert(line.contains("\"outcome\":\"build_failed\""), diag(r))
+    assert(line.contains("\"code\":\"E0863\""), diag(r))
+    assert(!line.contains("I0017"), diag(r))
+}
+
+// Runs `$B <cmd>` in dir with a `cc` on PATH that runs `real_cc`.
+fn blink_with_compiler(dir: Str, real_cc: Str, cmd: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/cc")
+    fs.write("{dir}/cc/cc", "#!/bin/sh\nexec {real_cc} \"$@\"\n").unwrap()
+    let _ = sh("chmod +x {dir}/cc/cc")
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE CCACHE_DISABLE=1 PATH={dir}/cc:$PATH BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B {cmd}")
+}
+
+// gcc as `cc`, clang through a `cc` on PATH, and `zig cc` through `--target` of the host triple.
+test "each supported C compiler of this host stops the build with E0863" {
+    let mut fails: List[Str] = []
+    let clang = sh("command -v clang").out.trim()
+    let zig = sh("command -v zig").out.trim() != "" && sh("cc -dumpmachine").out.trim().ends_with("-linux-gnu")
+    for c in ["cc", "clang", "zig cc"] {
+        if (c == "clang" && clang == "") || (c == "zig cc" && !zig) { continue }
+        let dir = mylib_project(GET, BAD_H)
+        let r = if c == "clang" {
+            blink_with_compiler(dir, clang, "build src/main.bl")
+        } else if c == "zig cc" {
+            blink_in(dir, "build --target {sh("uname -m").out.trim()}-linux-gnu src/main.bl")
+        } else {
+            blink_in(dir, "build src/main.bl")
+        }
+        let _ = sh("rm -rf {dir}")
+        let why = alone_stop_error(r, c, 1)
+        if why != "" { fails.push(why) }
+    }
+    assert_eq(fails.join("\n"), "")
+}
+
+// tcc ignores the pins, so BAD_H passes there. A header with a hard error still fails alone,
+// and E0863 comes before the unit compile, which tcc cannot do for any Blink program.
+test "under tcc a header with a hard error stops the build with E0863 before the unit compile" {
+    let tcc = sh("command -v tcc").out.trim()
+    if tcc == "" { return }
+    let dir = mylib_project(GET, "int mylib_get(void) oops;\n")
+    let r = blink_with_compiler(dir, tcc, "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(alone_stop_error(r, "tcc", 1), "")
 }
