@@ -1,16 +1,15 @@
-// From the deadline on, wait takes one last look at the pipes and returns, so a grandchild
-// that writes on and on cannot hold it. That look must still take all that the child wrote
-// before it ended: the pipe holds it, and a wait that comes late must not change the result
-// (sections/04_effects.md §4.4.8 A deadline holds whether or not anyone waits). The wait
-// comes after timeout + grace.
+// From spawn on, the runtime reads both pipes of a limited child into a buffer of that child,
+// and wait takes it, so a late wait, an early wait and run give the same end and the same
+// output on every host, whatever the size of the pipe (sections/04_effects.md §4.4.8 A late
+// wait on a limited child gives the same result as run).
 
 import compile_test_helpers
-import std.process.{ChildEnd, ChildLimits, LimitKind}
+import std.process.{ChildEnd, ChildLimits, LimitKind, ProcessResult}
 import std.time.{Duration}
 
 // Each row needs this order: the child writes all its bytes (and the rows that expect Exited(0)
 // exit), then the deadline comes, then the wait. The deadline sits far above the time a child
-// takes to write SIZE bytes and exit, even under heavy load. The late wait needs no margin of
+// takes to write its bytes and exit, even under heavy load. The late wait needs no margin of
 // its own: it comes after LATE, and a sleep can run long but never short, so it always starts
 // after timeout + grace + the runtime's 200ms read delay.
 fn lim() -> ChildLimits {
@@ -19,42 +18,142 @@ fn lim() -> ChildLimits {
 
 let LATE = "1.5"
 
-// Nothing reads the pipe before the late wait, so the child can write only what one pipe
-// holds. Linux gives a new pipe only 8192 bytes once the user's pipes pass
-// fs.pipe-user-pages-soft, which a full corpus run does; with more, the child blocks and
-// never exits. SIZE must stay below 8192 and above the 4096 bytes of the wait's first read.
-let SIZE = 6000
+// 6000 fits the smallest Linux pipe (8192 bytes); the others pass the default 64 KiB pipe, so
+// they hold only because the runtime reads the pipes before the wait.
+let SMALL = 6000
+let PAST_ONE_PIPE = 70000
+let ONE_MIB = 1048576
 
-fn big_write() -> Str {
-    "head -c {SIZE} /dev/zero | tr '\\0' x"
+fn write_cmd(n: Int) -> Str {
+    "head -c {n} /dev/zero | tr '\\0' x"
 }
 
-test "a late wait on a child that exited before its deadline keeps all its output" {
-    let child = process.spawn("sh", ["-c", big_write()], limits: lim()).unwrap()
+fn late_wait(cmd: Str) -> ProcessResult ! Process {
+    let child = process.spawn("sh", ["-c", cmd], limits: lim()).unwrap()
     let _ = process.run("sleep", [LATE]).unwrap()
-    let r = process.wait(child).unwrap()
-    assert_eq(r.end, ChildEnd.Exited(0))
-    assert_eq(r.out.len(), SIZE)
+    process.wait(child).unwrap()
+}
+
+fn early_wait(cmd: Str) -> ProcessResult ! Process {
+    let child = process.spawn("sh", ["-c", cmd], limits: lim()).unwrap()
+    process.wait(child).unwrap()
+}
+
+fn same_on_every_path(n: Int) ! Process {
+    let cmd = write_cmd(n)
+    let late = late_wait(cmd)
+    let early = early_wait(cmd)
+    let run = process.run("sh", ["-c", cmd], limits: lim()).unwrap()
+    assert_eq(late.end, ChildEnd.Exited(0))
+    assert_eq(late.out.len(), n)
+    assert_eq(early.end, late.end)
+    assert_eq(early.out.len(), n)
+    assert_eq(run.end, late.end)
+    assert_eq(run.out.len(), n)
+}
+
+test "a late wait on a child that wrote less than the smallest pipe keeps all its output" {
+    same_on_every_path(SMALL)
+}
+
+test "a late wait on a child that wrote 50000 bytes keeps all its output" {
+    same_on_every_path(50000)
+}
+
+test "a late wait on a child that wrote more than the default pipe keeps all its output" {
+    same_on_every_path(PAST_ONE_PIPE)
+}
+
+test "a late wait on a child that wrote 1 MiB keeps all its output" {
+    same_on_every_path(ONE_MIB)
 }
 
 test "a late wait on a child that its deadline ended keeps all it wrote before" {
-    let child = process.spawn("sh", ["-c", "{big_write()}; sleep 30"], limits: lim()).unwrap()
-    let _ = process.run("sleep", [LATE]).unwrap()
-    let r = process.wait(child).unwrap()
+    let r = late_wait("{write_cmd(PAST_ONE_PIPE)}; sleep 30")
     assert_eq(r.end, ChildEnd.Limit(LimitKind.Timeout))
-    assert_eq(r.out.len(), SIZE)
+    assert_eq(r.out.len(), PAST_ONE_PIPE)
 }
 
-test "a late wait keeps all a child wrote to stderr" {
-    let child = process.spawn("sh", ["-c", "{big_write()} >&2"], limits: lim()).unwrap()
-    let _ = process.run("sleep", [LATE]).unwrap()
-    let r = process.wait(child).unwrap()
+test "a late wait keeps all a child wrote to stdout and stderr at once" {
+    let r = late_wait("{write_cmd(PAST_ONE_PIPE)} >&2 & {write_cmd(ONE_MIB)}; wait")
     assert_eq(r.end, ChildEnd.Exited(0))
-    assert_eq(r.err_out.len(), SIZE)
+    assert_eq(r.out.len(), ONE_MIB)
+    assert_eq(r.err_out.len(), PAST_ONE_PIPE)
 }
 
-// setsid puts the writer out of reach of the group signal, and it writes without end. The
-// last look takes a bounded amount, so the wait still returns.
+// The bytes, in order, on each stream: what the runtime read before the wait comes first.
+test "a late wait, an early wait and run give the same bytes on each stream" {
+    let cmd = "seq 1 30000; seq 30001 60000 >&2"
+    let late = late_wait(cmd)
+    let early = early_wait(cmd)
+    let run = process.run("sh", ["-c", cmd], limits: lim()).unwrap()
+    assert_eq(late.end, ChildEnd.Exited(0))
+    assert(late.out.starts_with("1\n2\n3\n"), "stdout does not start with 1 2 3")
+    assert(late.out.ends_with("\n29999\n30000\n"), "stdout does not end with 29999 30000")
+    assert(late.err_out.starts_with("30001\n30002\n"), "stderr does not start with 30001 30002")
+    assert(late.err_out.ends_with("\n60000\n"), "stderr does not end with 60000")
+    assert(late.out == early.out, "the early wait gave other stdout bytes")
+    assert(late.out == run.out, "run gave other stdout bytes")
+    assert(late.err_out == early.err_out, "the early wait gave other stderr bytes")
+    assert(late.err_out == run.err_out, "run gave other stderr bytes")
+    assert_eq(early.end, late.end)
+    assert_eq(run.end, late.end)
+}
+
+// The leader exits at once; a grandchild out of reach of the group signal writes, then holds
+// the pipe open past timeout + grace + the read delay, where every path stops reading.
+test "a pipe that a grandchild holds past the deadline gives the same result on every path" {
+    if !process.run("sh", ["-c", "command -v setsid"]).unwrap().success() {
+        return
+    }
+    let cmd = "setsid sh -c 'yes x | head -c {PAST_ONE_PIPE}; sleep 3' & exit 0"
+    let late = late_wait(cmd)
+    let early = early_wait(cmd)
+    let run = process.run("sh", ["-c", cmd], limits: lim()).unwrap()
+    assert_eq(late.end, ChildEnd.Exited(0))
+    assert_eq(late.out.len(), PAST_ONE_PIPE)
+    assert_eq(early.end, late.end)
+    assert_eq(early.out.len(), PAST_ONE_PIPE)
+    assert_eq(run.end, late.end)
+    assert_eq(run.out.len(), PAST_ONE_PIPE)
+}
+
+// A writer at a bounded rate: `yes` would make the runtime hold hundreds of MB per second,
+// too much for a corpus row. It still writes the whole time, so the pipes are read while the
+// deadline comes.
+let ENDLESS = "while :; do yes x | head -c 4096; done"
+
+test "a deadline ends a child that writes without end on time" {
+    let short = ChildLimits { timeout: Some(Duration.seconds(1)), grace: Duration.nanos(0) }
+    let start = time.read()
+    let child = process.spawn("sh", ["-c", ENDLESS], limits: short).unwrap()
+    let r = process.wait(child).unwrap()
+    let ms = start.elapsed().to_ms()
+    assert_eq(r.end, ChildEnd.Limit(LimitKind.Timeout))
+    assert(r.out.len() > 0, "the wait read nothing")
+    assert(ms < 2500, "the wait took {ms} ms")
+}
+
+// The runtime reads the pipes of the writer while the other child's deadline comes, and that
+// reading must not hold the signal back.
+test "a child that writes without end does not delay the deadline of another child" {
+    let writer_lim = ChildLimits { timeout: Some(Duration.seconds(3)), grace: Duration.nanos(0) }
+    let writer = process.spawn("sh", ["-c", ENDLESS], limits: writer_lim).unwrap()
+    let short = ChildLimits { timeout: Some(Duration.seconds(1)), grace: Duration.nanos(0) }
+    let start = time.read()
+    let sleeper = process.spawn("sleep", ["30"], limits: short).unwrap()
+    let r = process.wait(sleeper).unwrap()
+    let ms = start.elapsed().to_ms()
+    let _ = process.signal(writer, 9)
+    let w = process.wait(writer).unwrap()
+    assert_eq(r.end, ChildEnd.Limit(LimitKind.Timeout))
+    assert(ms < 2500, "the deadline came after {ms} ms")
+    assert(w.out.len() > 0, "nothing read the writer")
+}
+
+// setsid puts the writer out of reach of the group signal, and it writes without end at the
+// bounded rate of ENDLESS. Reads stop at timeout + grace + the read delay and the last look
+// takes a bounded amount, so the wait still returns.
 test "a grandchild that writes without end does not hold a late wait" {
     if !process.run("sh", ["-c", "command -v setsid"]).unwrap().success() {
         return
@@ -63,7 +162,7 @@ test "a grandchild that writes without end does not hold a late wait" {
     process.run("sh", ["-c", "rm -rf {dir}"]).unwrap()
     process.run("sh", ["-c", "mkdir -p {dir}"]).unwrap()
     let pid_file = "{dir}/pid"
-    let script = "setsid sh -c 'echo $$ > \"$0\"; exec yes' \"$0\" & exit 0"
+    let script = "setsid sh -c 'echo $$ > \"$0\"; {ENDLESS}' \"$0\" & exit 0"
     let child = process.spawn("sh", ["-c", script, pid_file], limits: lim()).unwrap()
     let _ = process.run("sleep", [LATE]).unwrap()
     let start = time.read()
@@ -74,4 +173,38 @@ test "a grandchild that writes without end does not hold a late wait" {
     assert_eq(r.end, ChildEnd.Exited(0))
     assert(r.out.len() > 0, "the wait read nothing")
     assert(ms < 10000, "the wait took {ms} ms")
+}
+
+// The fds of this program, from a shell that it runs with no limit, so the shell's parent is
+// this program. -1 where the host has no /proc.
+fn open_fds() -> Int ! Process {
+    let r = process.run("sh", ["-c", "ls /proc/$PPID/fd 2>/dev/null | wc -l"]).unwrap()
+    let n = r.out.trim().to_int()
+    if n == 0 { -1 } else { n }
+}
+
+// Each child leaves a grandchild on its pipes past the deadline, and nobody waits on any of
+// them. At timeout + grace + the read delay the runtime takes its last look and closes both
+// pipes, so the fds of this program do not grow with the children.
+test "children that nobody waits on hold no pipe past the deadline" {
+    if !process.run("sh", ["-c", "command -v setsid"]).unwrap().success() {
+        return
+    }
+    let short = ChildLimits { timeout: Some(Duration.ms(200)), grace: Duration.nanos(0) }
+    // The first limited child starts the runtime's thread and its fds; count after it.
+    let first = process.spawn("true", [], limits: short).unwrap()
+    let _ = process.wait(first).unwrap()
+    let before = open_fds()
+    if before < 0 {
+        return
+    }
+    let children = 50
+    let mut i = 0
+    while i < children {
+        let _ = process.spawn("sh", ["-c", "setsid sleep 3 & exit 0"], limits: short).unwrap()
+        i = i + 1
+    }
+    let _ = process.run("sleep", ["1.2"]).unwrap()
+    let after = open_fds()
+    assert(after - before < 5, "{after - before} fds more after {children} children")
 }

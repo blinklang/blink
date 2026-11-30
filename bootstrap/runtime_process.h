@@ -203,7 +203,8 @@ static void blink_pump_fd(int fd, int* open, struct pollfd* pfd, char** buf, int
  * Used by process.spawn (the Child box below) and by the signal forwarding of cmd_test.
  *
  * A spawned Child holds an int64 handle: gen * BLINK_PID_TABLE_CAP + slot index.
- * The slot owns the OS pid plus stdout/stderr read fds.
+ * The slot owns the OS pid plus stdout/stderr read fds; for a limited child the limits
+ * record holds the fds instead, as the limits thread reads them from spawn on.
  * A slot is claimed and freed only under blink_pid_table_mu, and it is free
  * only once its owner has waited: two spawns at once must never share one.
  * A spawn takes a never-used slot first, then the slot waited longest ago.
@@ -494,13 +495,17 @@ static int blink_limits_poll_ms(int64_t stop_at) {
  * thread for the loop and a SIGPIPE the loop raised is taken back, so no other thread's
  * signal disposition changes. At stop_at (blink_limits_now time; < 0 for never) the loop
  * stops without end of file and keeps what it read. */
-/* Past stop_at the loop still takes all that is in the pipes, up to this many bytes, so a
- * wait that comes late keeps what the child wrote before it ended. Two full pipes at the
- * Linux maximum size fit; a grandchild that writes on and on stops the loop here. */
+/* Past stop_at the loop still takes all that is in the pipes, up to this many bytes, so the
+ * output that the last signals flushed is kept. Two full pipes at the Linux maximum size fit;
+ * a grandchild that writes on and on stops the loop here. */
 #define BLINK_PUMP_DRAIN_BYTES (2 * 1024 * 1024LL)
 
-static void blink_child_pump(int in_fd, const char* in_data, int64_t in_len,
-                             int out_fd, int err_fd, char** out, char** err, int64_t stop_at) {
+/* pre_out and pre_err (pre_out_len, pre_err_len bytes, NULL for none) are what was read
+ * before; the output starts with them. */
+static void blink_child_pump_from(int in_fd, const char* in_data, int64_t in_len,
+                                  int out_fd, int err_fd, const char* pre_out, int64_t pre_out_len,
+                                  const char* pre_err, int64_t pre_err_len,
+                                  char** out, char** err, int64_t stop_at) {
     sigset_t pipe_set, old_mask, pending;
     sigemptyset(&pipe_set);
     sigaddset(&pipe_set, SIGPIPE);
@@ -516,9 +521,12 @@ static void blink_child_pump(int in_fd, const char* in_data, int64_t in_len,
         int fl = fcntl(in_fd, F_GETFL);
         if (fl >= 0) fcntl(in_fd, F_SETFL, fl | O_NONBLOCK);
     }
-    int64_t cap_o = 4096, len_o = 0, cap_e = 4096, len_e = 0;
+    int64_t len_o = pre_out_len, len_e = pre_err_len;
+    int64_t cap_o = len_o + 4096, cap_e = len_e + 4096;
     char* buf_o = (char*)blink_alloc_atomic(cap_o);
     char* buf_e = (char*)blink_alloc_atomic(cap_e);
+    if (len_o > 0) memcpy(buf_o, pre_out, (size_t)len_o);
+    if (len_e > 0) memcpy(buf_e, pre_err, (size_t)len_e);
     int last = 0;
     int64_t drain_end = 0;
     while (open_in || open_out || open_err) {
@@ -568,6 +576,11 @@ static void blink_child_pump(int in_fd, const char* in_data, int64_t in_len,
     pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 }
 
+static void blink_child_pump(int in_fd, const char* in_data, int64_t in_len,
+                             int out_fd, int err_fd, char** out, char** err, int64_t stop_at) {
+    blink_child_pump_from(in_fd, in_data, in_len, out_fd, err_fd, NULL, 0, NULL, 0, out, err, stop_at);
+}
+
 /* waitpid that retries on EINTR. Returns 0 and the status, or the errno. */
 static int blink_child_waitpid(pid_t pid, int* status) {
     while (waitpid(pid, status, 0) < 0) {
@@ -583,7 +596,11 @@ static int blink_child_waitpid(pid_t pid, int* status) {
  * forked a child ends, not the process, so a child that a short-lived async task forked
  * itself would get SIGKILL when the task ended. The same thread keeps every deadline: it
  * polls its wake pipe for the time to the next one, signals the group of the child at the
- * deadline, and again after the grace. It never reaps: run and wait do, as for any child.
+ * deadline, and again after the grace. From spawn on it also reads the pipes of each spawned
+ * child into a buffer of that child until timeout + grace + a short delay, so the child never
+ * blocks in write and a late wait gives what run gives (§4.4.8 A late wait on a limited child
+ * gives the same result as run); wait takes the buffer. It never reaps: run and wait do, as
+ * for any child.
  *
  * Each limited child has a record. rec->mu orders a group signal against the reap: the
  * thread signals only while the leader is not reaped, so its pid, which is the pgid, is
@@ -595,8 +612,8 @@ static int blink_child_waitpid(pid_t pid, int* status) {
 
 #define BLINK_LIMIT_NEVER INT64_MAX
 
-/* Interim choice: how long past timeout + grace run and wait still read the pipes of a
- * child, so the output that the last signals flushed is kept. */
+/* Interim choice: how long past timeout + grace the pipes of a child are still read, so the
+ * output that the last signals flushed is kept. */
 #define BLINK_LIMIT_EOF_DELAY_NS (200 * 1000000LL)
 
 enum { BLINK_LIMIT_WAITING, BLINK_LIMIT_TERMED, BLINK_LIMIT_KILLED };
@@ -623,6 +640,17 @@ typedef struct blink_limit_rec {
     int status;
     int exit_live;      /* the program-exit path still waits for its group */
     int64_t exit_kill_at;
+    /* The pipes of a spawned child, which the thread reads from spawn on (§4.4.8 A late wait
+     * on a limited child gives the same result as run) until a wait takes them, both reach
+     * end of file, or stop_at passes. -1 once closed at end of file or never given. The
+     * buffers are malloc'd: the record is not memory the collector scans. */
+    int out_fd, err_fd;
+    int drain;          /* the thread reads out_fd and err_fd */
+    int64_t stop_at;    /* blink_limits_stop_at of this record, -1 for never */
+    char* out_buf;
+    int64_t out_len, out_cap;
+    char* err_buf;
+    int64_t err_len, err_cap;
 } blink_limit_rec;
 
 /* A fork that a run or spawn asks of the limits thread. It lives on the stack of the
@@ -1173,9 +1201,9 @@ static int64_t blink_limits_add(int64_t a, int64_t b) {
     return a + b;
 }
 
-/* When run or wait stop reading the pipes of a limited child: timeout + grace + a short
- * delay. Before that they wait for end of file, as for a child with no limit. -1 (never)
- * for a box with no limit. */
+/* When the pipes of a limited child stop being read (by run, by wait, or by the limits
+ * thread for a spawned child): timeout + grace + a short delay. Before that the reader waits
+ * for end of file, as for a child with no limit. -1 (never) for a box with no limit. */
 static int64_t blink_limits_stop_at(const struct blink_limit_rec* rec) {
     if (rec == NULL) return -1;
     int64_t at = blink_limits_add(blink_limits_add(rec->deadline, rec->grace), BLINK_LIMIT_EOF_DELAY_NS);
@@ -1258,18 +1286,24 @@ static void blink_cg_events_locked(blink_limit_rec* rec) {
 #endif
 
 /* One pass of the thread over every record: signals what is due, frees what run or wait
- * released, and returns the time of the next thing due. Caller holds blink_limits.mu. */
-static int64_t blink_limits_tick_locked(int64_t now) {
+ * released when free_released is set, and returns the time of the next thing due. The pass
+ * between a poll and its reads keeps every record, as the poll set points at them. Caller
+ * holds blink_limits.mu. */
+static int64_t blink_limits_tick_locked(int64_t now, int free_released) {
     int64_t next = BLINK_LIMIT_NEVER;
     blink_limit_rec** at = &blink_limits.recs;
     while (*at != NULL) {
         blink_limit_rec* rec = *at;
         pthread_mutex_lock(&rec->mu);
-        if (rec->released) {
+        if (rec->released && free_released) {
             *at = rec->next;
 #if defined(__linux__)
             blink_cg_release_locked(rec);
 #endif
+            if (rec->out_fd >= 0) close(rec->out_fd);
+            if (rec->err_fd >= 0) close(rec->err_fd);
+            free(rec->out_buf);
+            free(rec->err_buf);
             pthread_mutex_unlock(&rec->mu);
             pthread_mutex_destroy(&rec->mu);
             free(rec);
@@ -1296,6 +1330,143 @@ static int64_t blink_limits_tick_locked(int64_t now) {
     blink_cg_left_locked();
 #endif
     return next;
+}
+
+/* The most the thread reads from one pipe between two passes of the deadline tick, so a
+ * child that writes without end cannot hold back a signal (§4.4.8: timeout + grace + δ
+ * holds while a child writes without end). */
+#define BLINK_LIMIT_DRAIN_CHUNK (64 * 1024)
+
+/* One read of at most BLINK_LIMIT_DRAIN_CHUNK bytes from *fd into the buffer. At end of file
+ * or on an error the fd is closed and set to -1. 0, or ENOMEM when the buffer cannot grow.
+ * Caller holds the record's mu. The buffer grows before the read, so no byte that was read is
+ * lost to a failed grow, and it starts small, so a child that writes little holds little. */
+static int blink_limits_drain_fd(int* fd, char** buf, int64_t* len, int64_t* cap) {
+    if (*cap - *len < 4096) {
+        int64_t want = *cap < 4096 ? 4096 : *cap * 2;
+        char* grown = (char*)realloc(*buf, (size_t)want);
+        if (grown == NULL) return ENOMEM;
+        *buf = grown;
+        *cap = want;
+    }
+    int64_t room = *cap - *len;
+    if (room > BLINK_LIMIT_DRAIN_CHUNK) room = BLINK_LIMIT_DRAIN_CHUNK;
+    ssize_t rc;
+    do {
+        rc = read(*fd, *buf + *len, (size_t)room);
+    } while (rc < 0 && errno == EINTR);
+    if (rc > 0) {
+        *len += rc;
+    } else if (rc == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+        close(*fd);
+        *fd = -1;
+    }
+    return 0;
+}
+
+/* At stop_at: the last look that run takes too, all that is in the pipes up to
+ * BLINK_PUMP_DRAIN_BYTES, then both pipes close, so a child that nobody waits on holds no fd
+ * past stop_at, even while a grandchild holds its pipe. Caller holds rec->mu. */
+static void blink_limits_drain_last_locked(blink_limit_rec* rec) {
+    int64_t end = rec->out_len + rec->err_len + BLINK_PUMP_DRAIN_BYTES;
+    int e = 0;
+    while (e == 0 && rec->out_len + rec->err_len < end) {
+        int64_t before = rec->out_len + rec->err_len;
+        if (rec->out_fd >= 0) e = blink_limits_drain_fd(&rec->out_fd, &rec->out_buf, &rec->out_len, &rec->out_cap);
+        if (e == 0 && rec->err_fd >= 0) e = blink_limits_drain_fd(&rec->err_fd, &rec->err_buf, &rec->err_len, &rec->err_cap);
+        if (rec->out_len + rec->err_len == before) break;
+    }
+    /* With no memory to grow the buffer, wait takes the last look itself. */
+    if (e != 0) return;
+    if (rec->out_fd >= 0) { close(rec->out_fd); rec->out_fd = -1; }
+    if (rec->err_fd >= 0) { close(rec->err_fd); rec->err_fd = -1; }
+}
+
+/* Whether the thread still reads the pipes of rec at now; clears drain once it is done:
+ * both pipes at end of file, or stop_at passed, where run stops reading too. Caller holds
+ * rec->mu. */
+static int blink_limits_drains_locked(blink_limit_rec* rec, int64_t now) {
+    if (!rec->drain) return 0;
+    if (rec->out_fd < 0 && rec->err_fd < 0) {
+        rec->drain = 0;
+    } else if (rec->stop_at >= 0 && now >= rec->stop_at) {
+        rec->drain = 0;
+        blink_limits_drain_last_locked(rec);
+    }
+    return rec->drain;
+}
+
+/* The pipes in the poll set of the thread, after its wake fd and cgroup fd. rec and which
+ * (0 stdout, 1 stderr) name each one. Only the thread uses these. */
+typedef struct {
+    struct pollfd* pfds;
+    blink_limit_rec** recs;
+    int* which;
+    nfds_t cap;
+} blink_limits_pollset;
+
+static int blink_limits_pollset_fit(blink_limits_pollset* ps, nfds_t n) {
+    if (n <= ps->cap) return 1;
+    nfds_t want = ps->cap == 0 ? 16 : ps->cap;
+    while (want < n) want *= 2;
+    struct pollfd* p = (struct pollfd*)realloc(ps->pfds, want * sizeof(struct pollfd));
+    if (p == NULL) return 0;
+    ps->pfds = p;
+    blink_limit_rec** r = (blink_limit_rec**)realloc(ps->recs, want * sizeof(blink_limit_rec*));
+    if (r == NULL) return 0;
+    ps->recs = r;
+    int* w = (int*)realloc(ps->which, want * sizeof(int));
+    if (w == NULL) return 0;
+    ps->which = w;
+    ps->cap = want;
+    return 1;
+}
+
+/* Adds the pipes that the thread still reads to the poll set from index n on, and returns
+ * the new count. A pipe that does not fit (no memory) waits for a later round. Lowers *next
+ * to the stop_at of each record still read, so the thread wakes for its last look even
+ * when no byte comes. Caller holds blink_limits.mu. */
+static nfds_t blink_limits_pollset_add_pipes_locked(blink_limits_pollset* ps, nfds_t n, int64_t now,
+                                                    int64_t* next) {
+    for (blink_limit_rec* rec = blink_limits.recs; rec != NULL; rec = rec->next) {
+        pthread_mutex_lock(&rec->mu);
+        if (blink_limits_drains_locked(rec, now)) {
+            if (rec->stop_at >= 0 && rec->stop_at < *next) *next = rec->stop_at;
+            int fds[2] = { rec->out_fd, rec->err_fd };
+            for (int w = 0; w < 2; w++) {
+                if (fds[w] < 0 || !blink_limits_pollset_fit(ps, n + 1)) continue;
+                ps->pfds[n].fd = fds[w];
+                ps->pfds[n].events = POLLIN;
+                ps->pfds[n].revents = 0;
+                ps->recs[n] = rec;
+                ps->which[n] = w;
+                n++;
+            }
+        }
+        pthread_mutex_unlock(&rec->mu);
+    }
+    return n;
+}
+
+/* One bounded read from each pipe that the poll found ready, from index first on. A record
+ * that a wait took since the poll, or whose fd closed, is left alone. Caller holds
+ * blink_limits.mu, and no tick has freed a record since the poll set was made. */
+static void blink_limits_drain_ready_locked(blink_limits_pollset* ps, nfds_t first, nfds_t n, int64_t now) {
+    for (nfds_t i = first; i < n; i++) {
+        if (!(ps->pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+        blink_limit_rec* rec = ps->recs[i];
+        pthread_mutex_lock(&rec->mu);
+        int* fd = ps->which[i] == 0 ? &rec->out_fd : &rec->err_fd;
+        if (blink_limits_drains_locked(rec, now) && *fd == ps->pfds[i].fd) {
+            int e = ps->which[i] == 0
+                ? blink_limits_drain_fd(fd, &rec->out_buf, &rec->out_len, &rec->out_cap)
+                : blink_limits_drain_fd(fd, &rec->err_buf, &rec->err_len, &rec->err_cap);
+            /* With no memory to grow the buffer, the child is left to the pipe until wait
+             * reads it, as a child with no limit is. */
+            if (e != 0) rec->drain = 0;
+        }
+        pthread_mutex_unlock(&rec->mu);
+    }
 }
 
 #if defined(__linux__)
@@ -1343,6 +1514,8 @@ static void blink_limits_fork_locked(blink_limit_req* req) {
     if (rec == NULL) { req->err = ENOMEM; return; }
     pthread_mutex_init(&rec->mu, NULL);
     rec->limit = BLINK_LIMIT_NONE;
+    rec->out_fd = -1;
+    rec->err_fd = -1;
     int cg_fd = -1, procs_fd = -1;
 #if defined(__linux__)
     if (req->memory >= 0 || req->processes >= 0) {
@@ -1560,8 +1733,15 @@ static void blink_limits_on_signal(int sig) {
     blink_limits_wake();
 }
 
+/* Each round: serve the forks, tick (signals, then frees), poll the wake fd, the cgroup fd
+ * and the pipes it still reads until the next deadline, then tick again before it reads, so
+ * a signal that came due during the poll goes out first. The reads take one bounded chunk
+ * per ready pipe, so the time from one tick to the next stays short while a child writes
+ * without end. */
 static void* blink_limits_main(void* arg) {
     (void)arg;
+    blink_limits_pollset ps;
+    memset(&ps, 0, sizeof(ps));
     pthread_mutex_lock(&blink_limits.mu);
     for (;;) {
         int sig = blink_limits.pending_sig;
@@ -1578,30 +1758,46 @@ static void* blink_limits_main(void* arg) {
             served = 1;
         }
         if (served) pthread_cond_broadcast(&blink_limits.served);
-        int64_t next = blink_limits_tick_locked(blink_limits_now());
-        struct pollfd pfds[2];
-        nfds_t nfds = 1;
-        pfds[0].fd = blink_limits.wake_rd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
+        int64_t now = blink_limits_now();
+        int64_t next = blink_limits_tick_locked(now, 1);
+        struct pollfd base[2];
+        nfds_t nbase = 1;
+        base[0].fd = blink_limits.wake_rd;
+        base[0].events = POLLIN;
+        base[0].revents = 0;
 #if defined(__linux__)
         /* An event of a child cgroup: the next pass reads the event files of each. */
         if (blink_cg.ino_fd >= 0) {
-            pfds[1].fd = blink_cg.ino_fd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
+            base[1].fd = blink_cg.ino_fd;
+            base[1].events = POLLIN;
+            base[1].revents = 0;
+            nbase = 2;
         }
 #endif
+        nfds_t nfds = nbase;
+        struct pollfd* pfds = base;
+        if (blink_limits_pollset_fit(&ps, nbase)) {
+            memcpy(ps.pfds, base, nbase * sizeof(struct pollfd));
+            nfds = blink_limits_pollset_add_pipes_locked(&ps, nbase, now, &next);
+            pfds = ps.pfds;
+        }
         pthread_mutex_unlock(&blink_limits.mu);
         /* EINTR (the collector stops this thread with a signal) or an early wake just
          * means one more pass. */
-        poll(pfds, nfds, blink_limits_poll_ms(next == BLINK_LIMIT_NEVER ? -1 : next));
+        int pr = poll(pfds, nfds, blink_limits_poll_ms(next == BLINK_LIMIT_NEVER ? -1 : next));
         char drain[4096];
-        for (nfds_t i = 0; i < nfds; i++) {
-            while (read(pfds[i].fd, drain, sizeof(drain)) > 0) {}
+        for (nfds_t i = 0; i < nbase; i++) {
+            if (pfds[i].revents & POLLIN) {
+                while (read(pfds[i].fd, drain, sizeof(drain)) > 0) {}
+            }
         }
         pthread_mutex_lock(&blink_limits.mu);
+        if (pr > 0 && nfds > nbase) {
+            now = blink_limits_now();
+            /* Signals first; a pass with no deadline due would only read cgroup files again. */
+            if (now >= next) blink_limits_tick_locked(now, 0);
+            blink_limits_drain_ready_locked(&ps, nbase, nfds, now);
+        }
     }
     return NULL;
 }
@@ -1967,11 +2163,25 @@ BLINK_RT_FN blink_child_box* blink_child_spawn_limited2(const char* cmd, const b
         box->err = e;
         return box;
     }
+    /* The limits thread reads the pipes from here on, so the child never blocks in write
+     * before a wait; the wait takes them over (§4.4.8). Non-blocking, so a read under rec->mu
+     * cannot hang the thread; where a pipe cannot be made so, only the wait reads it. */
+    int nonblock = 1;
+    for (int i = 0; i < 2; i++) {
+        int fd = i == 0 ? out_pipe[0] : err_pipe[0];
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) nonblock = 0;
+    }
+    pthread_mutex_lock(&rec->mu);
+    rec->out_fd = out_pipe[0];
+    rec->err_fd = err_pipe[0];
+    rec->stop_at = blink_limits_stop_at(rec);
+    rec->drain = nonblock;
+    pthread_mutex_unlock(&rec->mu);
+    blink_limits_wake();
     pthread_mutex_lock(&blink_pid_table_mu);
     slot->pid = rec->pid;
     slot->limited = 1;
-    slot->out_fd = out_pipe[0];
-    slot->err_fd = err_pipe[0];
     pthread_mutex_unlock(&blink_pid_table_mu);
     box->lim = rec;
     box->handle = h;
@@ -2021,9 +2231,40 @@ BLINK_RT_FN int64_t blink_child_wait(blink_child_box* box) {
      * fds and pid are read without the table lock. */
     char* out = (char*)"";
     char* err = (char*)"";
-    blink_child_pump(-1, NULL, 0, slot->out_fd, slot->err_fd, &out, &err, blink_limits_stop_at(box->lim));
+    int out_fd = slot->out_fd, err_fd = slot->err_fd;
     slot->out_fd = -1;
     slot->err_fd = -1;
+    char* pre_out = NULL;
+    char* pre_err = NULL;
+    int64_t pre_out_len = 0, pre_err_len = 0;
+    blink_limit_rec* rec = box->lim;
+    if (rec != NULL) {
+        /* Take the pipes and what the limits thread read from them; it reads them no more,
+         * and the pump goes on where it stopped. */
+        pthread_mutex_lock(&rec->mu);
+        rec->drain = 0;
+        out_fd = rec->out_fd;
+        err_fd = rec->err_fd;
+        rec->out_fd = -1;
+        rec->err_fd = -1;
+        pre_out = rec->out_buf;
+        pre_out_len = rec->out_len;
+        pre_err = rec->err_buf;
+        pre_err_len = rec->err_len;
+        rec->out_buf = NULL;
+        rec->err_buf = NULL;
+        rec->out_len = rec->out_cap = rec->err_len = rec->err_cap = 0;
+        pthread_mutex_unlock(&rec->mu);
+        int fds[2] = { out_fd, err_fd };
+        for (int i = 0; i < 2; i++) {
+            int fl = fds[i] >= 0 ? fcntl(fds[i], F_GETFL) : -1;
+            if (fl >= 0) fcntl(fds[i], F_SETFL, fl & ~O_NONBLOCK);
+        }
+    }
+    blink_child_pump_from(-1, NULL, 0, out_fd, err_fd, pre_out, pre_out_len, pre_err, pre_err_len, &out, &err,
+                          blink_limits_stop_at(rec));
+    free(pre_out);
+    free(pre_err);
     int e = 0;
     siginfo_t info;
     while (waitid(P_PID, (id_t)slot->pid, &info, WEXITED | WNOWAIT) < 0) {

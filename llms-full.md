@@ -1164,6 +1164,11 @@ match r.end {
   `Limit(Timeout)`, even when the child caught SIGTERM and exited 0, so `success()` is false.
 - A limit that ends a child gives `Ok`, not `Err`. From the deadline on, `run` and `wait`
   return by timeout + grace + a short delay; a grandchild that holds a pipe does not hold them.
+- The runtime reads both pipes of a limited child from `spawn` on, so a late `wait`, an early
+  `wait` and `run` give the same `end` and the same `out` and `err_out`. The runtime keeps the
+  output of a child that nobody waited on in memory, with no size bound, until `wait` or until
+  this program exits. Call `wait` on each limited child. A child with
+  no limit gets no early read: when its pipe is full, it blocks in write until `wait`.
 - When the leader of a limited child exits first, the runtime ends the rest of its group (or
   cgroup) with SIGTERM and SIGKILL after `grace`, then reads the pipes and returns. So
   `sh -c "sleep 30 & exit 0"` with a 5 s timeout returns at about 0 s with `Exited(0)` and no
