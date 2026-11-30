@@ -191,6 +191,7 @@ with ffi.scope() as scope {
 - Erase: the C call keeps the pointee type only for an `@ffi.struct` or `@ffi.opaque` pointee (`Ptr[SockIn]` is `struct sockaddr_in *`, `Ptr[Ptr[Sqlite3]]` is `sqlite3 **`). Every other pointee (`Void`, a scalar, a `Ptr` to these) is `void *` at every depth.
 - `name:` is the C type exactly as the header of every target spells it, and the compiler writes it as written. Write `@ffi.opaque(header: "stdio.h", name: "FILE")`, not `struct _IO_FILE` (glibc) or `struct __sFILE` (macOS).
 - E0861 ForeignPrototypeMismatch: `blink build`, `blink test` and `blink run` compile each `@ffi` call against its header's prototype (a `Ptr` to a different named C type, a wrong argument count) before the unit compile; exit 1 at the `@ffi` line. `blink check` does not run it.
+- E0861 prints only what a probe proved: one line and one label for each failing slot ("parameter 1 `fds`: the header takes a pointer to `int`; this declaration passes `struct sockaddr_in *`"), a proved parameter count, and a help only when a probe proves the fix (`Ptr[I32]`, a mirror of the program, `Ptr[Void]`, or a parameter to remove). With no slot proved, the text is "`f` does not match its prototype in `h`" and the help says to compare each `Ptr`, by-value struct, the count and the result with the header. A binding with no `header:` whose symbol another unit header declares is tested too; its note names that header. A named header that does not declare the symbol for this target is E0861 too, with one help: remove `header:`.
 - A scalar or `Void` pointee is not checked: `Ptr[I32]` for a `time_t *` builds and can corrupt memory. `blink audit` marks each such param and result "pointee not checked against the header".
 
 ### @ffi.struct (C struct layout twin)
@@ -1778,6 +1779,7 @@ build/blink check src/main.bl --format json
 # before the unit compile, at the @ffi line, exit 1. blink check reads no header.
 # E0861 a call that an @ffi declaration gives does not compile against the prototype in its header:
 # the build tests each call after the header test, before the unit compile, at the @ffi line, exit 1.
+# It names each failing slot, and gives a help only when a probe proves the fix.
 # I0018: a test build failed and printed no diagnostic. I0021 CompilerPanic: a panic in blink or blinkc (exit 101).
 build/blink test --json
 # Human output: dots, then BUILD FAILED <file> and its diagnostics, ABORTED <file> and how it
