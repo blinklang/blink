@@ -250,7 +250,13 @@ so a new or renamed test moves no other test into or out of the sample. The
 full per-module run in `task ci-release` runs every file, so ci needs only a
 sample of these. A file that imports only the compiler is one program, and in
 units it costs seconds a file, so ci does not run it on the per-module path at
-all. A file the rule picks whose slice row adds nothing has a line `# exclude <path>: <why>` in place of its path. A file
+all. The rule also reads the test body. A file whose every build names its mode,
+by `--per-module` or by an env that sets or drops `BLINK_PER_MODULE`, already
+builds per module in its ordinary row, so the slice leaves it out unless it
+imports a helper module. A file that builds in the default mode and also with
+`--no-per-module` is always in the slice, because only its slice row builds the
+default half per module. A build the reader cannot tie to a mode counts as a
+default-mode build, so a doubtful file stays in. A file the rule picks whose slice row adds nothing has a line `# exclude <path>: <why>` in place of its path. A file
 picked by hand has `# manual` after its path. `task ci` runs
 `scripts/corpus_per_module_slice_drift.sh`, which fails when the rule and the
 list disagree, so a new test the rule picks cannot miss the slice unseen.
@@ -258,7 +264,8 @@ list disagree, so a new test the rule picks cannot miss the slice unseen.
 On the commit that added it, the slice was 157 files, and it added about 13 s
 wall and 164 s CPU to `task ci` under `blink-gates.slice`. It grew to 356
 files; the commit that cut it to the per-module tests and a sample took it to
-191 files, from about 768 s of row time to about 390 s.
+191 files, from about 768 s of row time to about 390 s. The body rules took it
+to 99 files and about 250 s.
 
 ## The corpus sample
 
