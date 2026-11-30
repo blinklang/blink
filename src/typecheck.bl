@@ -2230,10 +2230,7 @@ let mut tc_closure_scope_base: List[Int] = []
 //
 // NOT nr_scope_depth. tc_check_test_block does nr_push_scope / tc_check_body /
 // nr_pop_scope at the SAME depth as a fn body, so a depth discriminator cannot tell
-// the two apart. It installs tc_current_fn_ret = Result[Void, TestError] for a body
-// containing `?` and TYPE_VOID otherwise, so the spurious-E0300 hazard is confined to
-// the `?` bodies — a Void tail compared against Result[Void, TestError]. Those are a
-// minority of the suite, but a depth discriminator has no way to exempt even one.
+// the two apart, and a test body has no tail to check.
 // NOT a tc_check_body parameter either: it is called from every nested-block
 // position in the checker (22 sites today) and the bit is true at exactly one.
 let mut tc_fn_body_block: Int = 0
@@ -12777,10 +12774,11 @@ fn tc_report_value_returned_as_void(r: Int, owner: Int) ! TypeCheck.Resolve, Typ
     if tc_tid_has_unknown(vt) != 0 { return }
     if tc_calls.reported.contains_key(r) { return }
     tc_calls.reported.insert(r, 1)
-    let t = tc_void_return_fix_type(vt)
     // Dropping `return save(x)` whole would also drop the call's effects
     // (sections/03_types.md 3.3).
     let drop = "drop the value (keep a call as its own statement, then write `return`)"
+    if node_kind(owner) == NodeKind.TestBlock { return tc_report_test_body_return_value(r, vt, drop) }
+    let t = tc_void_return_fix_type(vt)
     let is_closure = node_kind(owner) == NodeKind.Closure
     let name = tc_calls.written_names.get(owner) ?? node_name(owner)
     let msg = if is_closure { "return value type {type_to_str(vt)} does not match closure return type ()" } else { "return value type {type_to_str(vt)} does not match function `{name}` return type ()" }
@@ -12803,6 +12801,18 @@ fn tc_report_value_returned_as_void(r: Int, owner: Int) ! TypeCheck.Resolve, Typ
     let w = tc_written_operand(exp)
     let end_col = if w.end_line == w.line && w.end_col > 0 { w.end_col } else { w.col + 1 }
     tc_report_void_return_with_site(cmsg, r, vt, help, exp, w.line, w.col, end_col, "the expected function type `{tc_written_type_text(exp)}` gives the return ()")
+}
+
+// A test body has no signature to repair and no name the program wrote, and its hidden
+// elaborated type must not show (sections/02_syntax.md 2.20 *Hygiene*). An open slot would
+// print as `?`, so an operand type with one is named by its head alone when it has a head
+// name (`Result`, `List`). A tuple or fn type has none and prints whole.
+fn tc_report_test_body_return_value(r: Int, vt: Int, drop: Str) ! TypeCheck.Report, Diag.Report {
+    let head = tc_type_head_name(vt)
+    let shown = if tc_tid_has_unbound_metavar(vt) != 0 && head != "" { head } else { type_to_str(vt) }
+    let msg = "return value type {shown} does not match (), the return type of a test body"
+    tc_errors.push(msg)
+    diag_error_label_at_notes("TypeError", TYPE_ERROR, msg, r, "returns a value of type {shown}", "{drop}; to make the test fail, use `assert` or `panic`", [])
 }
 
 fn tc_written_type_text(ann: Int) -> Str {
@@ -50324,145 +50334,9 @@ fn tc_check_pattern_types(node: Int, subject: Str, poisoned: Bool, refutable: Bo
 //
 // A test body using `?` is implicitly elaborated to return
 // Result[Void, TestError]. The body itself has no surface return-type;
-// any `->` annotation is rejected (E0515). When `?` appears anywhere in
-// the body, tc_current_fn_ret is set to a synthetic Result[Void, TestError]
-// for the duration of the body walk so the QM gate at infer_type accepts
-// it. Otherwise the body remains void.
-
-fn tc_node_contains_question_op(node: Int) -> Int {
-    if node == -1 { return 0 }
-    let kind = node_kind(node)
-    if kind == NodeKind.UnaryOp {
-        if node_op(node) == "?" { return 1 }
-        return tc_node_contains_question_op(node_left(node))
-    }
-    if kind == NodeKind.BinOp {
-        if tc_node_contains_question_op(node_left(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_right(node))
-    }
-    if kind == NodeKind.LetBinding {
-        if tc_node_contains_question_op(node_value(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_target(node))
-    }
-    if kind == NodeKind.ExprStmt {
-        return tc_node_contains_question_op(node_value(node))
-    }
-    if kind == NodeKind.Return {
-        return tc_node_contains_question_op(node_value(node))
-    }
-    if kind == NodeKind.Block {
-        let stmts_sl = node_stmts(node)
-        if stmts_sl == -1 { return 0 }
-        let mut i = 0
-        while i < sublist_length(stmts_sl) {
-            if tc_node_contains_question_op(sublist_get(stmts_sl, i)) != 0 { return 1 }
-            i = i + 1
-        }
-        return 0
-    }
-    if kind == NodeKind.IfExpr {
-        if tc_node_contains_question_op(node_condition(node)) != 0 { return 1 }
-        if tc_node_contains_question_op(node_then_body(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_else_body(node))
-    }
-    if kind == NodeKind.WhileLoop {
-        if tc_node_contains_question_op(node_condition(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_body(node))
-    }
-    if kind == NodeKind.ForIn {
-        if tc_node_contains_question_op(node_iterable(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_body(node))
-    }
-    if kind == NodeKind.LoopExpr {
-        return tc_node_contains_question_op(node_body(node))
-    }
-    if kind == NodeKind.WithBlock {
-        return tc_node_contains_question_op(node_body(node))
-    }
-    if kind == NodeKind.Call {
-        let args_sl = node_args(node)
-        if args_sl != -1 {
-            let mut i = 0
-            while i < sublist_length(args_sl) {
-                if tc_node_contains_question_op(sublist_get(args_sl, i)) != 0 { return 1 }
-                i = i + 1
-            }
-        }
-        return 0
-    }
-    if kind == NodeKind.MethodCall {
-        if tc_node_contains_question_op(node_obj(node)) != 0 { return 1 }
-        let args_sl = node_args(node)
-        if args_sl != -1 {
-            let mut i = 0
-            while i < sublist_length(args_sl) {
-                if tc_node_contains_question_op(sublist_get(args_sl, i)) != 0 { return 1 }
-                i = i + 1
-            }
-        }
-        return 0
-    }
-    if kind == NodeKind.MatchExpr {
-        if tc_node_contains_question_op(node_scrutinee(node)) != 0 { return 1 }
-        let arms_sl = node_arms(node)
-        if arms_sl != -1 {
-            let mut i = 0
-            while i < sublist_length(arms_sl) {
-                if tc_node_contains_question_op(node_body(sublist_get(arms_sl, i))) != 0 { return 1 }
-                i = i + 1
-            }
-        }
-        return 0
-    }
-    if kind == NodeKind.ListLit {
-        let elems_sl = node_elements(node)
-        if elems_sl == -1 { return 0 }
-        let mut i = 0
-        while i < sublist_length(elems_sl) {
-            if tc_node_contains_question_op(sublist_get(elems_sl, i)) != 0 { return 1 }
-            i = i + 1
-        }
-        return 0
-    }
-    if kind == NodeKind.TupleLit {
-        let elems_sl = node_elements(node)
-        if elems_sl == -1 { return 0 }
-        let mut i = 0
-        while i < sublist_length(elems_sl) {
-            if tc_node_contains_question_op(sublist_get(elems_sl, i)) != 0 { return 1 }
-            i = i + 1
-        }
-        return 0
-    }
-    if kind == NodeKind.StructLit {
-        let flds_sl = node_fields(node)
-        if flds_sl == -1 { return 0 }
-        let mut i = 0
-        while i < sublist_length(flds_sl) {
-            if tc_node_contains_question_op(node_value(sublist_get(flds_sl, i))) != 0 { return 1 }
-            i = i + 1
-        }
-        return 0
-    }
-    if kind == NodeKind.IndexExpr {
-        if tc_node_contains_question_op(node_obj(node)) != 0 { return 1 }
-        return tc_node_contains_question_op(node_index(node))
-    }
-    if kind == NodeKind.FieldAccess {
-        return tc_node_contains_question_op(node_obj(node))
-    }
-    if kind == NodeKind.InterpString {
-        let parts_sl = node_elements(node)
-        if parts_sl == -1 { return 0 }
-        let mut i = 0
-        while i < sublist_length(parts_sl) {
-            if tc_node_contains_question_op(sublist_get(parts_sl, i)) != 0 { return 1 }
-            i = i + 1
-        }
-        return 0
-    }
-    0
-}
+// any `->` annotation is rejected (E0515). The checker never shows that
+// type: the QM gate at infer_type keys on tc_in_test_body, and a `return`
+// sees () in every test body.
 
 // Two DIFFERENT questions used to share tc_in_test_body, and they want opposite answers inside
 // a closure:
@@ -50541,16 +50415,9 @@ fn tc_check_test_block(tb: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repo
     tc_current_fn_name = "__test_{sanitized}"
     tc_in_test_body = 1
     tc_in_test_lexical = 1
-
-    if tc_node_contains_question_op(tbody) != 0 {
-        // Elaborate to Result[Void, TestError]. TestError must be visible
-        // (lib/std/testing.bl is loaded transitively for any test build).
-        let test_error_tid = resolve_type_name("TestError")
-        let err_tid = if test_error_tid != -1 { test_error_tid } else { TYPE_UNKNOWN }
-        tc_current_fn_ret = make_result_type(TYPE_VOID, err_tid)
-    } else {
-        tc_current_fn_ret = TYPE_VOID
-    }
+    // A `return` sees (), with `?` in the body or not (sections/02_syntax.md 2.20). The `?`
+    // elaboration keys on tc_in_test_body, and the test lowering owns the hidden Result.
+    tc_current_fn_ret = TYPE_VOID
 
     let prev_boundary = tc_boundary_check_active
     tc_boundary_check_active = 1
@@ -50559,8 +50426,9 @@ fn tc_check_test_block(tb: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repo
     tc_calls.ret_ann = -1
     let mark = tc_returns_mark()
     tc_check_body(tbody)
-    let _ = tc_returns_since(mark)
+    let returns = tc_returns_since(mark)
     tc_calls.ret_ann = prev_ret_ann
+    tc_report_values_returned_as_void(tb, TYPE_VOID, returns)
     tc_flush_deferred_conversions()
     nr_pop_scope()
     tc_boundary_check_active = prev_boundary

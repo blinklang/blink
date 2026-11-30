@@ -1741,6 +1741,7 @@ Run `blink doc --list` to list available modules.
 - Function args separated by commas in calls, but by newlines in multi-line definitions
 - `assert`, `assert_eq`, `assert_ne` only available inside `test` blocks and debug mode
 - `assert_panics { ... }` (and `assert_panics(matching: "substr") { ... }`) is a compiler-recognized, test-only block assertion that passes only if its body panics — valueless and non-nestable
+- A test body returns () for `return`, with or without `?`. `return` and `return ()` end the test as a pass. `return 5`, `return Ok(())` and `return Err("x")` are E0300. `return panic("x")` fails the test. To fail a test, use assert, panic or `?`. A `return` in a closure uses the closure's own type.
 
 ## Build & Run
 
