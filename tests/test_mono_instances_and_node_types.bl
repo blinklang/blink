@@ -15,15 +15,16 @@ import typecheck.{
     make_list_type, make_range_type, make_set_type, TYPE_FLOAT, TYPE_INT, TYPE_STR, TYPE_U8,
     iterator_route_name, lookup_named_type, get_struct_field_tid, tc_lookup_node_tid, type_kind,
     TyKind, substitute_typevar_tid, tc_binder_key, tc_tid_binder, NO_BINDER_NODE,
+    tc_binder_record, tc_binder_record_plant, BinderRecord, tc_tid_resolved,
 }
-import diagnostics.{Diag, diag_ice_count, diag_entries, diag_reset}
+import diagnostics.{Diag, DiagEntry, diag_ice_count, diag_entries, diag_reset}
 import layout.{tid_of_node}
 import parser.{
     node_count, node_kind, node_name, Parse, node_obj, node_methods, node_trait_name,
     sublist_get, sublist_length, node_source_module, node_method, node_params, node_type_params,
     node_body, node_left,
 }
-import ast.{NodeKind, NK_ALL, nk_tag, node_kind_name}
+import ast.{NodeKind, NK_ALL, nk_tag, node_kind_name, agreement_checks_read}
 import compiler.{compile_to_program}
 import lexer.{Lex}
 import cname.{c_poly_method_name}
@@ -2364,4 +2365,171 @@ test "a foreign binder in a stamp leaves the type parameter unsolved" {
     let mut own: Map[Str, Int] = Map()
     own.insert(tc_binder_key(tc_tid_binder(pick_t), "T"), TYPE_INT)
     assert(substitute_typevar_tid(pick_t, own) == TYPE_INT)
+}
+
+// Typecheck keeps the binders it checked each generic reference at, by node, past the flush,
+// and mono solves them again on its own. Each shape of reference below has a record, and with
+// the agreement checks on, mono's answer must match it at every instance.
+
+fn src_binder_record_shapes() -> Str {
+    #"type Box[T] {
+    v: T
+}
+
+trait Getter[T] {
+    fn get(self) -> T
+    fn pair[U](self, u: U) -> (T, U)
+}
+
+impl[T] Getter[T] for Box[T] {
+    fn get(self) -> T { self.v }
+    fn pair[U](self, u: U) -> (T, U) { (self.v, u) }
+}
+
+impl[T] From[List[T]] for Box[T] {
+    fn from(l: List[T]) -> Box[T] { Box { v: l.get(0).unwrap() } }
+}
+
+fn ident[T](x: T) -> T { x }
+fn empty[T]() -> List[T] { [] }
+
+fn wrap[T](w: T) -> Box[T] {
+    let in_body = ident(w)
+    Box { v: in_body }
+}
+
+fn main() {
+    let direct = ident(3)
+    let bracketed = ident[Str]("x")
+    let by_return: List[Int] = empty()
+    let as_value = ident
+    let value_use = as_value(4)
+    let bx = Box { v: 1 }
+    let through_impl = bx.pair("u")
+    let converted = Box.from([2.5])
+    let wrapped = wrap("z")
+    let _keep = [direct == value_use, bracketed == "x", by_return.len() == 0, through_impl.0 == bx.get(), converted.v > 0.0, wrapped.v == "z"]
+}
+"#
+}
+
+fn binder_text(tids: List[Int]) -> Str ! State {
+    let mut parts: List[Str] = []
+    for t in tids { parts.push(if t < 0 { "_" } else { tc_type_str(tc_tid_resolved(t)) }) }
+    parts.join(" ")
+}
+
+fn own_binders_at(name: Str) -> Str ! IO.Print, State {
+    match tc_binder_record(rhs_of(name)) {
+        Some(rec) => binder_text(rec.own)
+        None => "no record"
+    }
+}
+
+fn impl_binders_at(name: Str) -> Str ! IO.Print, State {
+    match tc_binder_record(rhs_of(name)) {
+        Some(rec) => binder_text(rec.impl_tids)
+        None => "no record"
+    }
+}
+
+test "each shape of generic reference keeps the binders typecheck checked it at" {
+    with handler Diag {} {
+        let _ = probe("binder_record_shapes", src_binder_record_shapes())
+        assert_eq_str("direct call", own_binders_at("direct"), "Int")
+        assert_eq_str("bracketed call", own_binders_at("bracketed"), "Str")
+        assert_eq_str("binder only in the return", own_binders_at("by_return"), "Int")
+        assert_eq_str("fn value", own_binders_at("as_value"), "Int")
+        assert_eq_str("method's own binder", own_binders_at("through_impl"), "Str")
+        assert_eq_str("method's impl binder", impl_binders_at("through_impl"), "Int")
+        assert_eq_str("conversion's impl binder", impl_binders_at("converted"), "Float")
+        assert_eq_str("call in a generic body", own_binders_at("in_body"), "T")
+    }
+}
+
+fn ices_named(name: Str) -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.name == name { out.push(d) }
+    }
+    out
+}
+
+test "mono agrees with the binder record at every instance" {
+    with handler Diag {} {
+        let program = probe("binder_record_agree", src_binder_record_shapes())
+        agreement_checks_read("1")
+        let before = diag_ice_count
+        run_mono(program)
+        agreement_checks_read("")
+        assert_eq(diag_ice_count, before)
+        assert_eq(ices_named("MonoBinderRecordDisagrees").len(), 0)
+    }
+}
+
+test "a binder record that mono does not agree with is an internal error that names both lists" {
+    with handler Diag {} {
+        let program = probe("binder_record_disagree", src_binder_record_shapes())
+        let call = rhs_of("direct")
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: [TYPE_STR], im: rec.im, impl_tids: rec.impl_tids })
+        agreement_checks_read("1")
+        let before = diag_ice_count
+        run_mono(program)
+        agreement_checks_read("")
+        assert(diag_ice_count > before)
+        let got = ices_named("MonoBinderRecordDisagrees")
+        assert_eq(got.len(), 1)
+        let msg = got.get(0).unwrap().message
+        assert(msg.contains("as [Int]"))
+        assert(msg.contains("recorded [Str]"))
+    }
+}
+
+test "with the agreement checks off, mono does not read the binder record" {
+    with handler Diag {} {
+        let program = probe("binder_record_off", src_binder_record_shapes())
+        let call = rhs_of("direct")
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: [TYPE_STR], im: rec.im, impl_tids: rec.impl_tids })
+        let before = diag_ice_count
+        run_mono(program)
+        assert_eq(diag_ice_count, before)
+    }
+}
+
+test "an impl binder record that mono does not agree with is an internal error" {
+    with handler Diag {} {
+        let program = probe("binder_record_impl_disagree", src_binder_record_shapes())
+        let call = rhs_of("converted")
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: rec.own, im: rec.im, impl_tids: [TYPE_STR] })
+        agreement_checks_read("1")
+        run_mono(program)
+        agreement_checks_read("")
+        let got = ices_named("MonoBinderRecordDisagrees")
+        assert_eq(got.len(), 1)
+        let msg = got.get(0).unwrap().message
+        assert(msg.contains("impl binders"))
+        assert(msg.contains("as [Float]"))
+        assert(msg.contains("recorded [Str]"))
+    }
+}
+
+test "a binder record for another callee is an internal error that names both callees" {
+    with handler Diag {} {
+        let program = probe("binder_record_other_callee", src_binder_record_shapes())
+        let call = rhs_of("direct")
+        let other = tc_binder_record(rhs_of("by_return")).unwrap()
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { decl: other.decl, own: rec.own, im: rec.im, impl_tids: rec.impl_tids })
+        agreement_checks_read("1")
+        run_mono(program)
+        agreement_checks_read("")
+        let got = ices_named("MonoBinderRecordDisagrees")
+        assert_eq(got.len(), 1)
+        let msg = got.get(0).unwrap().message
+        assert(msg.contains("(`ident`)"))
+        assert(msg.contains("(`empty`)"))
+    }
 }

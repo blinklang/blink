@@ -308,6 +308,24 @@ and the record give the same answer:
 Each check goes away with the old code it compares. Its first job is to
 measure whether the two sides ever disagree.
 
+**Switch.** The checks run only when the compiler starts with
+`BLINK_AGREEMENT_CHECKS=1`; `blinkc` and `blink` read it next to
+`BLINK_TRACE_CHANNELS` (`ast.compiler_gates.agreement_checks`). `task ci` sets it for the
+corpus sweep and `task ci-fast` for the corpus sample (the `AGREEMENT_CHECKS`
+var of `__corpus` and `__corpus-sample`). User builds never run them. A
+different callee, a different impl or different binders is the internal error
+`MonoBinderRecordDisagrees` (I0001), which names both sides. A reference that has no record is not an error while
+some call shapes have none: the channel `blink.binder-record` names each one.
+
+**Binder record today.** `tc_calls.binder_records` (`src/typecheck.bl`), keyed by
+node, holds `BinderRecord { decl, own, im, impl_tids }`: the callee's own
+binders in signature order, and the binders of the impl it reaches in impl
+header order. Its writers are `tc_note_generic_call` (on each walk, not only
+under the boundary check), `tc_explicit_type_binds`,
+`tc_generic_fn_value_tid` and `tc_check_impl_bounds_at_call`. The check runs
+in mono at the end of `binder_args` (own binders), and in
+`register_poly_instance` and `discover_conversion_call` (impl binders).
+
 ### Phase where each slot is readable
 
 | Slot | Readable from | Early readers |

@@ -217,6 +217,20 @@ let mut tc_sealed_ops_rewritten: Map[Int, Int] = Map()
 let mut tc_ret_mint_start: List[Int] = []
 let mut tc_ret_mint_tids: List[Int] = []
 
+// The binder tids each generic reference was checked at, by node, for mono: a generic call, a
+// method call or static call through an impl with binders, and a generic fn named as a value.
+// `own` holds the callee's own binders in the signature's binder order, and `impl_tids` the
+// binders of impl `im` in header order; -1 is a binder the check left without a bind. The tids
+// are inference's, so a reader resolves them, and inside a generic body they may hold that
+// body's binders, which mono substitutes per instance. They live in tc_calls.binder_records,
+// which the finalization flush keeps, unlike tc_calls.open_tids.
+pub type BinderRecord {
+    decl: Int
+    own: List[Int]
+    im: Int
+    impl_tids: List[Int]
+}
+
 // ── Builtin type indices (populated by init_types) ──────────────────
 pub let mut TYPE_INT: Int = -1
 pub let mut TYPE_FLOAT: Int = -1
@@ -3900,6 +3914,8 @@ type CallFacts {
     lost_to_error: Map[Int, Int]
     // The first call the effect walkers could not name, or -1 (tc_report_call_row_unknown).
     row_unknown_at: Int
+    // Each generic reference's BinderRecord, by node.
+    binder_records: Map[Int, BinderRecord]
 }
 // The impl a call reached, the method it ran (-1 for none), its binder tids in header order,
 // the type `Self` reads as (a method call's receiver, a conversion's target), and the fn whose
@@ -3947,7 +3963,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, binder_records: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -4342,6 +4358,45 @@ fn tc_sig_binder_names(sig: Int) -> List[Str] {
     all
 }
 
+// The binds a call gives `fs`'s own binders, in signature order, -1 for a binder with none.
+fn tc_sig_binder_tids(fs: FnSigEntry, binds: Map[Str, Int]) -> List[Int] {
+    let mut tids: List[Int] = []
+    for pi in 0..fs.type_params_count {
+        let nidx = fs.type_params_start + pi
+        let tpn = fnsig_type_param_names.get(nidx).unwrap()
+        let mut tid = -1
+        if nidx < fnsig_tparam_nodes.len() {
+            tid = binds.get(tc_binder_key(fnsig_tparam_nodes.get(nidx).unwrap(), tpn)) ?? -1
+        }
+        if tid == -1 { tid = binds.get(tpn) ?? -1 }
+        tids.push(tid)
+    }
+    tids
+}
+
+// A later walk of the node replaces the list, so the record holds the last walk's binders:
+// the body walk under the boundary check, which runs after any earlier walk. A fn value mints
+// once, so each walk records the same metavariables.
+fn tc_record_own_binders(node: Int, decl: Int, tids: List[Int]) {
+    let rec = tc_calls.binder_records.get(node) ?? BinderRecord { decl: -1, own: [], im: -1, impl_tids: [] }
+    tc_calls.binder_records.insert(node, BinderRecord { decl: decl, own: tids, im: rec.im, impl_tids: rec.impl_tids })
+}
+
+fn tc_record_impl_binders(node: Int, im: Int, tids: List[Int]) {
+    if node < 0 { return }
+    let rec = tc_calls.binder_records.get(node) ?? BinderRecord { decl: -1, own: [], im: -1, impl_tids: [] }
+    tc_calls.binder_records.insert(node, BinderRecord { decl: rec.decl, own: rec.own, im: im, impl_tids: tids })
+}
+
+pub fn tc_binder_record(node: Int) -> Option[BinderRecord] ! State {
+    tc_calls.binder_records.get(node)
+}
+
+// Tests plant a record mono does not agree with, to prove the agreement check reports it.
+pub fn tc_binder_record_plant(node: Int, rec: BinderRecord) ! State {
+    tc_calls.binder_records.insert(node, rec)
+}
+
 // Record an unbracketed generic call's own binder tids for tc_ud_flush_calls. Group
 // layout in tc_calls.open_tids: [sig, self_offset, n, tid..., open..., enclosing fn], -1 for a
 // slot with no bind. In open, 1 marks a key binder still open and not yet refused here, and 2
@@ -4350,28 +4405,19 @@ fn tc_sig_binder_names(sig: Int) -> List[Str] {
 // one was judged at the call. A keyed construction records a group too (see
 // tc_note_open_ctor_key).
 fn tc_note_generic_call(sig: Int, call_node: Int, self_offset: Int, binds: Map[Str, Int]) {
-    if tc_boundary_check_active == 0 || call_node < 0 { return }
+    if call_node < 0 { return }
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.type_params_count == 0 { return }
+    let own = tc_sig_binder_tids(fs, binds)
+    tc_record_own_binders(call_node, fs.decl, own)
+    if tc_boundary_check_active == 0 { return }
     let prev = tc_calls.open_group.get(call_node) ?? -1
     if prev < 0 { tc_calls.open_calls.push(call_node) }
     tc_calls.open_group.insert(call_node, tc_calls.open_tids.len())
     tc_calls.open_tids.push(sig)
     tc_calls.open_tids.push(self_offset)
     tc_calls.open_tids.push(fs.type_params_count)
-    let mut pi = 0
-    while pi < fs.type_params_count {
-        let nidx = fs.type_params_start + pi
-        let tpn = fnsig_type_param_names.get(nidx).unwrap()
-        let mut tid = -1
-        if nidx < fnsig_tparam_nodes.len() {
-            let key = tc_binder_key(fnsig_tparam_nodes.get(nidx).unwrap(), tpn)
-            if binds.contains_key(key) { tid = binds.get(key).unwrap() }
-        }
-        if tid == -1 && binds.contains_key(tpn) { tid = binds.get(tpn).unwrap() }
-        tc_calls.open_tids.push(tid)
-        pi = pi + 1
-    }
+    for tid in own { tc_calls.open_tids.push(tid) }
     let keyed = tc_fn_hash_obligations(sig).len() > 0
     let first = tc_calls.open_tids.len() - fs.type_params_count
     // One call has one set of binders. The body walk infers a call again after its argument
@@ -4551,6 +4597,7 @@ fn tc_impl_has_binders(im: Int) -> Bool {
 // tc_flush_impl_bound_calls when inference may still fill a binder. `sig` is the method the
 // call reached, or -1.
 fn tc_check_impl_bounds_at_call(im: Int, sig: Int, tids: List[Int], self_tid: Int, node: Int) ! TypeCheck.Resolve, Diag.Report {
+    tc_record_impl_binders(node, im, tids)
     tc_check_impl_bounds(im, tc_impl_binds_with_self(im, tids, self_tid), node)
     if !tc_note_impl_bound_call(node, im, sig, tids, self_tid) { tc_check_impl_binder_keys(im, sig, tids, node) }
 }
@@ -7333,6 +7380,7 @@ fn tc_generic_fn_value_tid(node: Int, sig: Int, decl_tid: Int) -> Int {
     }
     let tid = substitute_typevar_tid(decl_tid, binds)
     tc_note_fn_value(node, sig, tid, mints)
+    tc_record_own_binders(node, fs.decl, mints)
     tid
 }
 
@@ -44192,6 +44240,7 @@ fn tc_explicit_type_binds(decl: Int, call_node: Int) -> Map[Str, Int] ! TypeChec
         i = i + 1
     }
     tc_seed_mint_group(call_node, tids)
+    tc_record_own_binders(call_node, decl, tids)
     binds
 }
 
