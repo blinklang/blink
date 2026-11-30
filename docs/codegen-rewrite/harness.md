@@ -239,20 +239,26 @@ holds them to the same rules as `scripts/corpus_per_module_check.sh`, the
 known-failures list included.
 
 `scripts/corpus_per_module_slice_select.sh` prints the files the rule picks;
-its header states the rule. In short: a file joins when it imports a module
-outside std and the compiler, builds a program of more than one module
-through the CLI, runs `blink test` through the CLI, or tests the per-module
-build or the obj cache by name. A file that imports only the compiler is one
-program, and in units it costs seconds a file, so the full run in
-`task ci-release` covers it. A few single-module programs picked by hand
-follow the rule's files in the list, each marked `# manual` after its path.
-A file the rule picks whose slice row adds nothing has a line
-`# exclude <path>: <why>` in place of its path. `task ci` runs
+its header states the rule. In short: the rule picks every file that tests
+the per-module build, its emit or unit reuse, or the obj cache, by name. It
+picks every file that imports a module outside std and the compiler and does
+not use the CLI to build such a program or to run `blink test`: its own row
+builds several units, and costs little. Of the files that build a program of
+more than one module through the CLI, and of the files that run `blink test`
+through the CLI, it picks a fixed sample of each, chosen by a hash of the path,
+so a new or renamed test moves no other test into or out of the sample. The
+full per-module run in `task ci-release` runs every file, so ci needs only a
+sample of these. A file that imports only the compiler is one program, and in
+units it costs seconds a file, so ci does not run it on the per-module path at
+all. A file the rule picks whose slice row adds nothing has a line `# exclude <path>: <why>` in place of its path. A file
+picked by hand has `# manual` after its path. `task ci` runs
 `scripts/corpus_per_module_slice_drift.sh`, which fails when the rule and the
 list disagree, so a new test the rule picks cannot miss the slice unseen.
 
 On the commit that added it, the slice was 157 files, and it added about 13 s
-wall and 164 s CPU to `task ci` under `blink-gates.slice`.
+wall and 164 s CPU to `task ci` under `blink-gates.slice`. It grew to 356
+files; the commit that cut it to the per-module tests and a sample took it to
+191 files, from about 768 s of row time to about 390 s.
 
 ## The corpus sample
 
