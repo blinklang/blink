@@ -236,7 +236,7 @@ sqlite3 = { vendored = "vendor/sqlite3.c" }
 libcurl = { system = true }
 ```
 
-SQLite is itself a registry-resolved native dep: installed binaries ship a default sidecar under `share/blink/native/sqlite3/` and link it statically only when a program imports `std.db_sqlite`. The `sqlite3 = { ... }` entry above is the override path — use it to pin your own build (`vendored`) or force the system shared library (`system`).
+SQLite is itself a registry-resolved native dep: installed binaries ship a default sidecar under `share/blink/native/sqlite3/` and link it statically only when a program uses the SQLite driver. The `sqlite3 = { ... }` entry above is the override path — use it to pin your own build (`vendored`) or force the system shared library (`system`).
 
 ### blink audit
 
@@ -651,22 +651,16 @@ ch.close()                      // a second close does nothing
 for v in ch { ... }             // one recv() per turn; ends on the first None
 let v = ch.recv() ?? 0          // handle the closed case; .unwrap() panics on it
 
-// Database (effect: DB) — stdlib module, requires `import std.db`
-// Connection: effect-handler scoped (no global state)
+// Database (effect: DB) — `import std.db` gives the DB interface and no driver
+// The SQLite driver is the package blinklang/sqlite: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`
+// blink.toml  [dependencies]  blinklang/sqlite = { git = "https://github.com/blinklang/sqlite.git" }  (the line that command writes)
+import blinklang.sqlite
 // The enclosing fn must return a Result whose error takes DBError (`import std.db_error.{DBError}`)
-with db.connect(path)? {        // returns Result[Connection, DBError]; `?` unwraps it. Installs DB handler for scope
+with sqlite.connect(path)? {    // returns Result[sqlite.Connection, DBError]; `?` unwraps it. Installs the DB handler for the scope
     // all db.* operations use this connection within scope
 }
-// Or with explicit imports for more control:
-import std.db_sqlite.{sqlite_connect}
-with sqlite_connect(path) {     // equivalent to db.connect(path)
-    // all db.* operations use this connection within scope
-}
-// Or for handle access (transactions, prepared statements):
-import std.db_sqlite.{db_connect, sqlite_handler}
-with db_connect(path) as conn, sqlite_handler(conn.handle) {
-    // conn.handle available for sqlite_transaction(), sqlite_prepare(), etc.
-}
+// db.connect, db_connect, sqlite_connect, sqlite_handler, std.db_sqlite and std.db_stmt are gone:
+// each is an error whose help names the package
 
 // Queries use Template[DB] for injection safety
 // String interpolation auto-parameterizes:

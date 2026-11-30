@@ -572,7 +572,7 @@ error[UnresolvedMethod]: no member `connect` on module `db`
   |             ^^^^^^^ `db` has no function `connect`
   |
   = note: `std.db` holds the DB interface and no driver
-  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
+  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
 ```
 
 - `std.db` holds the `DB` interface: the effect, `Template[DB]`, `Row`, `DBError` and `Stmt`. It holds no driver, no registry and no Driver trait (§10.7.1).

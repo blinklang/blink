@@ -777,7 +777,7 @@ error[UnresolvedMethod]: no member `connect` on module `db`
   |             ^^^^^^^ `db` has no function `connect`
   |
   = note: `std.db` holds the DB interface and no driver
-  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
+  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
 ```
 
 An import of a removed driver module, `import std.db_sqlite` or `import std.db_stmt`, is E1200 with the same help line:
@@ -789,7 +789,7 @@ error[ModuleNotFound]: module not found: std.db_sqlite
 1 | import std.db_sqlite
   |        ^^^^^^^^^^^^^ no module `std.db_sqlite`
   |
-  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
+  = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
 ```
 
 **Rows for methods of `Child`.** The E0505 help for a handle op finds `child.wait()` by its name, so no row lists it. The help cannot find `child.kill(sig)` or `child.send_signal(sig)`, because the op is named `signal`. Rows keyed by the receiver type `Child` cover them (§3.2 *Removed methods*). The released `kill` method used the signal `0` to mean `SIGKILL`. A literal `0` argument to `kill` becomes `SIGKILL`, and a literal argument other than `0` stays as it is. A `kill` argument that is not a literal gets a suggestion, not a machine-applicable fix, because the argument can be `0`. (Panel vote: 6-0. See [One Call Form for Handle Operations rationale](../decisions/handle-op-call-form.md).)
