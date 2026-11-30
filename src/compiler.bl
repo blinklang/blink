@@ -1,8 +1,8 @@
 import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
-import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
+import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
-import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_is_module_used, tc_main_module_has_duplicates, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name}
+import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_is_module_used, tc_main_module_has_duplicates, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
     diag_set_last_fix, diag_set_last_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
@@ -13,7 +13,7 @@ import diagnostics.{
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, UNKNOWN_MANIFEST_KEY, AUDIT_RECORD_UNKNOWN_KEY,
     CIRCULAR_DEPENDENCY, VERSION_CONFLICT, INVALID_MODULE_ANNOTATION,
     PACKAGE_ENTRY_NOT_FOUND, ORPHAN_FILE, MODULE_NOT_FOUND, UNUSED_IMPORT,
-    FILE_NOT_FOUND, sqlite_driver_help,
+    FILE_NOT_FOUND, sqlite_driver_help, diag_add_help_line, diag_truncate, diag_truncate_cutoffs,
 }
 import pkg.lockfile.{lockfile_load, lockfile_clear, lockfile_find_pkg, lockfile_pkg_count, lock_pkg_sources, lock_pkg_names, lock_pkg_versions}
 import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_issues, ManifestIssueKind, validate_package_name}
@@ -612,6 +612,7 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
     reset_compiler_state()
     diag_reset()
     let src_root = find_src_root(file_path)
+    loaded_inputs.src_root = src_root
     load_lint_overrides(src_root)
     diag_source_file = file_path
 
@@ -759,6 +760,95 @@ pub fn entry_module_name(file_path: Str, src_root: Str) -> Str {
     }
     let no_ext = if pkg_rel.ends_with(".bl") { pkg_rel.byte_slice(0, pkg_rel.byte_len() - 3) } else { pkg_rel }
     no_ext.replace("/", ".")
+}
+
+// The .bl files under `dir`, as paths relative to `root`, in no set order. Each dir it lists
+// is a recorded input: a file added there can change the help.
+fn scan_bl_files(root: Str, rel_dir: Str, out: List[Str]) ! State, FS.Read {
+    let dir = path_join(root, rel_dir)
+    let names = build_fs.list_or_empty(dir)
+    loaded_inputs.scanned_dirs.push(dir)
+    loaded_inputs.scanned_listings.push(names.sort().join("\n"))
+    for name in names.sort() {
+        let rel = if rel_dir == "" { name } else { "{rel_dir}/{name}" }
+        if name.ends_with(".bl") {
+            out.push(rel)
+        } else if !name.starts_with(".") && build_fs.path_is_dir(path_join(root, rel)) {
+            scan_bl_files(root, rel, out)
+        }
+    }
+}
+
+// The text of a package file: the bytes the load read when it read the file, else the disk.
+fn sibling_text(path: Str) -> Option[Str] ! State, FS.Read {
+    let mut i = 0
+    while i < loaded_inputs.source_paths.len() {
+        if loaded_inputs.source_paths.get(i).unwrap() == path { return loaded_inputs.source_texts.get(i) }
+        i = i + 1
+    }
+    match fs.read(path) {
+        Ok(text) => {
+            loaded_inputs.scanned_paths.push(path)
+            loaded_inputs.scanned_texts.push(text)
+            Some(text)
+        }
+        Err(_) => None
+    }
+}
+
+// The module-scope fns of a package file, or None when it does not read or parse. What the
+// lexer and the parser report about it is dropped: the file is not part of the build.
+fn sibling_fn_decls(path: Str, shown: Str) -> Option[List[DetachedFnDecl]] ! State, Lex.Tokenize, Parse, Diag.Report, FS.Read, Env.Read, IO.Eprint {
+    trace.log("blink.sibling_help", "read {shown}")
+    let text = sibling_text(path)?
+    let before = diag_tally()
+    let entry_file = diag_source_file
+    diag_source_file = shown
+    let decls = parse_detached_fn_decls(text)
+    diag_source_file = entry_file
+    if diag_tally() == before { return Some(decls) }
+    diag_truncate(before.get(0).unwrap())
+    diag_truncate_cutoffs(before.get(2).unwrap())
+    None
+}
+
+// The help of each bare call that no scope binds: one line for each other file of the root
+// package that declares a module-scope fn of the name, in the byte order of the paths
+// (sections/05_memory_compile_errors.md *A name that another file declares*). Only a build
+// with such a call reads the other files.
+pub fn add_sibling_decl_help() ! State, Lex.Tokenize, Parse, Diag.Report, FS.Read, Env.Read, IO.Eprint {
+    let calls = tc_unbound_bare_call_list()
+    let root = loaded_inputs.src_root
+    if calls.len() == 0 || root == "" { return }
+    let mut rels: List[Str] = []
+    let mut decls: Map[Str, List[DetachedFnDecl]] = Map()
+    let mut scanned = false
+    for call in calls {
+        let file = diag_file_for_node(call.node)
+        if !file.starts_with(root) { continue }
+        if !scanned {
+            scan_bl_files(root, "", rels)
+            rels = rels.sort()
+            scanned = true
+        }
+        for rel in rels {
+            let path = path_join(root, rel)
+            if path == file { continue }
+            let shown = "src/{rel}"
+            if !decls.contains_key(rel) {
+                decls.insert(rel, sibling_fn_decls(path, shown) ?? [])
+            }
+            for d in decls.get(rel).unwrap() {
+                if d.name == call.name {
+                    let module = rel.byte_slice(0, rel.byte_len() - 3).replace("/", ".")
+                    let import_line = "add `import {module}.\{{call.name}}`"
+                    let repair = if d.is_pub { import_line } else { "make it `pub` there and {import_line}" }
+                    diag_add_help_line(call.entry, "`{call.name}` is declared in {shown} (module `{module}`): {repair}")
+                    break
+                }
+            }
+        }
+    }
 }
 
 fn leaf_module_name(dotted_path: Str) -> Str {
@@ -1587,10 +1677,18 @@ pub type LoadedInputs {
     native_deps: List[GraphNativeDep]
     // The lock package of each file an import found through the lockfile, by its path.
     dep_file_pkgs: Map[Str, Str]
+    // The src/ dir of the entry's package, which the help of an unbound bare call searches.
+    src_root: Str
+    // Each file that help read and not the load, and the text it read; then each dir it
+    // listed, and the names it found there, joined by newlines.
+    scanned_paths: List[Str]
+    scanned_texts: List[Str]
+    scanned_dirs: List[Str]
+    scanned_listings: List[Str]
 }
 
 fn loaded_inputs_empty() -> LoadedInputs {
-    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map() }
+    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
 }
 
 pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()

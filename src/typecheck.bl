@@ -2255,10 +2255,18 @@ let mut depr_type_nodes: Map[Str, Int] = Map()
 // primary span at the struct decl and a secondary span at the enum decl.
 pub let mut tc_struct_decl_nodes: Map[Str, Int] = Map()
 
-// Struct declaration nodes already reported, so a struct that collides with several
-// variants gets one E0518. Keyed by node, not name: namesake structs in two packages are
-// two declarations, and each one's reach is its own package.
-let mut tc_collision_reported: Map[Int, Int] = Map()
+// What a check reported that a later step reads again, cleared with each check.
+type ReportFacts {
+    // Struct declaration nodes already reported, so a struct that collides with several
+    // variants gets one E0518. Keyed by node, not name: namesake structs in two packages are
+    // two declarations, and each one's reach is its own package.
+    collisions: Map[Int, Int]
+    // Each bare call that no scope binds, for the loader's help that names the files that
+    // declare it.
+    unbound_bare_calls: List[UnboundBareCall]
+}
+
+let mut tc_reports: ReportFacts = ReportFacts { collisions: Map(), unbound_bare_calls: [] }
 
 // Tids of @ffi.struct types, so Ptr[T] is allowed for them. Keyed by tid, not by name: a
 // declaration has one type but many spellings, and a name key answers only the spelling that
@@ -19611,8 +19619,8 @@ fn tc_check_name_collisions() ! TypeCheck.Register, Diag.Report {
         let prelude = tc_is_prelude_enum_decl(enum_decl)
         for struct_node in tc_struct_decls_named(vname) {
             let collides = prelude || tc_same_package(node_module(struct_node), emod)
-            if collides && !tc_collision_reported.contains_key(struct_node) {
-                tc_collision_reported.insert(struct_node, 1)
+            if collides && !tc_reports.collisions.contains_key(struct_node) {
+                tc_reports.collisions.insert(struct_node, 1)
                 let vnode = tc_variant_decl_node(i)
                 let at = "{diag_file_for_node(vnode)}:{node_line(vnode)}:{node_col(vnode)}"
                 // A prelude variant is not the user's to rename.
@@ -19658,14 +19666,14 @@ fn tc_check_imported_struct_collisions() ! TypeCheck.Register, Diag.Report {
                     let bound = if alias != "" { alias } else { member }
                     let candidates = variants_named.get(bound) ?? []
                     if candidates.len() == 0 { continue }
-                    if tc_collision_reported.contains_key(name_node) { continue }
+                    if tc_reports.collisions.contains_key(name_node) { continue }
                     let decl = nr_resolve_decl_in_module(source_mod, member, 0)
                     if decl == -1 || !tc_struct_decls_named(member).contains(decl) { continue }
                     if bound == member && tc_same_package(node_module(decl), reader) { continue }
                     for vi in candidates {
                         let enum_decl = evar_pool.get(vi).unwrap().enum_decl
                         if !tc_is_prelude_enum_decl(enum_decl) && !tc_same_package(node_module(enum_decl), reader) { continue }
-                        tc_collision_reported.insert(name_node, 1)
+                        tc_reports.collisions.insert(name_node, 1)
                         let vnode = tc_variant_decl_node(vi)
                         let at = "{diag_file_for_node(vnode)}:{node_line(vnode)}:{node_col(vnode)}"
                         let path = node_str_val(imp_node)
@@ -23737,6 +23745,7 @@ fn init_types() ! TypeCheck.Register {
     tc_type_walks = TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), derive_facts: Map(), std_trait_built: Map() }
     tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
     tc_arg_binds_free.clear()
+    tc_reports = ReportFacts { collisions: Map(), unbound_bare_calls: [] }
     ty_param_list.clear()
     // The method-call facts span all three phases of one check_types, so they are cleared
     // here rather than in resolve_names with the registries that feed them.
@@ -23847,7 +23856,6 @@ fn init_types() ! TypeCheck.Register {
     tc_errors.clear()
     depr_type_nodes.clear()
     tc_struct_decl_nodes.clear()
-    tc_collision_reported.clear()
     ffi_struct_type_set.clear()
     ffi_opaque_type_set.clear()
     tc_symbol_module.clear()
@@ -30014,6 +30022,18 @@ fn tc_removed_free_fn(name: Str) -> Option[RemovedFreeFn] {
     }
 }
 
+// A bare call that no scope binds, by the entry of its E0504. The loader adds the help that
+// names the other files of the package that declare the name: typecheck reads no file.
+pub type UnboundBareCall {
+    entry: Int
+    name: Str
+    node: Int
+}
+
+pub fn tc_unbound_bare_call_list() -> List[UnboundBareCall] ! State {
+    tc_reports.unbound_bare_calls
+}
+
 // E0504 for a call whose bare callee resolves to nothing. A removed free function also says
 // which handle replaces it, and gets the fix that rewrites the callee when the arguments stay.
 fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
@@ -30042,7 +30062,13 @@ fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
                 diag_set_last_fix_at("replace with", row.callee, line, col, line, col + fn_name.byte_len())
             }
         }
-        None => diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, "")
+        None => {
+            let before = diag_entry_count()
+            diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, "")
+            if diag_entry_count() > before {
+                tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
+            }
+        }
     }
 }
 

@@ -1,0 +1,153 @@
+// A bare call `f(x)` that no scope binds is E0504. When other files of the root package declare
+// a module-scope `fn f`, the error gets one more `help:` line for each such file, in the byte
+// order of the package-relative paths. The line names the file and its module, and the repair:
+// `pub` on a private item, and the import. A file that does not parse is left out, and a build
+// with no E0504 reads no other file for it (sections/05_memory_compile_errors.md *A name that
+// another file declares*).
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// A package whose src/ holds each (path, text) pair.
+fn project(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_sibling_help.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src/pg")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for (path, text) in files {
+        fs.write("{dir}/src/{path}", text).unwrap()
+    }
+    dir
+}
+
+fn main_src() -> Str {
+    #"import pg.conn
+
+fn main() {
+    io.println("{conn.run("x")}")
+}
+"#
+}
+
+fn conn_src() -> Str {
+    #"pub fn run(sql: Str) -> Int {
+    helper(sql)
+}
+"#
+}
+
+fn util_private() -> Str { "fn helper(sql: Str) -> Int \{ 1 }\n" }
+fn util_pub() -> Str { "pub fn helper(sql: Str) -> Int \{ 1 }\n" }
+
+let private_help = "help: `helper` is declared in src/pg/util.bl (module `pg.util`): make it `pub` there and add `import pg.util.\{helper}`"
+
+// check and both builds fail with one error, at the call, and each output holds every one of
+// `wants` in that order and none of `nots`.
+fn rejects(files: List[(Str, Str)], wants: List[Str], nots: List[Str]) -> List[Str] ! FS.Write, Process.Spawn {
+    let dir = project(files)
+    let mut bad: List[Str] = []
+    for args in ["check", "build --no-per-module", "build --per-module"] {
+        let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+        let mut wrong: List[Str] = []
+        if !r.out.contains("1 error(s) found") { wrong.push("want 1 error(s)") }
+        if !r.out.contains("error[UndefinedFunction]: undefined function `helper`") { wrong.push("no E0504") }
+        if !r.out.contains("--> src/pg/conn.bl:2:5") { wrong.push("not at the call") }
+        let mut from = 0
+        for w in wants {
+            match r.out.byte_index_of(w, from) {
+                Some(at) => { from = at + w.byte_len() }
+                None => { wrong.push("missing or out of order: {w}") }
+            }
+        }
+        for n in nots {
+            if r.out.contains(n) { wrong.push("unwanted {n}") }
+        }
+        let crashed = r.out.contains("internal compiler error") || r.out.contains("error: cc")
+        if r.success() || wrong.len() > 0 || crashed {
+            bad.push("blink {args}: {r.end}, {wrong.join(", ")}\n{r.out}")
+        }
+    }
+    let _ = sh("rm -rf {dir}")
+    bad
+}
+
+fn expect_none(bad: List[Str]) ! IO.Eprint {
+    for b in bad { io.eprintln(b) }
+    assert(bad.len() == 0)
+}
+
+test "a private fn of another file gets a help that makes it pub and imports it" {
+    expect_none(rejects([("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_private())], [private_help], []))
+}
+
+test "a pub fn of another file gets a help that only imports it" {
+    let help = "help: `helper` is declared in src/pg/util.bl (module `pg.util`): add `import pg.util.\{helper}`"
+    expect_none(rejects([("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_pub())], [help], ["make it `pub`"]))
+}
+
+test "each file that declares the name gets a help line, in the byte order of the paths" {
+    let files = [("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_private()), ("pg/base.bl", util_pub()), ("db.bl", util_private())]
+    let wants = ["help: `helper` is declared in src/db.bl (module `db`)", "help: `helper` is declared in src/pg/base.bl (module `pg.base`)", private_help]
+    expect_none(rejects(files, wants, []))
+}
+
+test "a file that does not parse is left out of the help and adds no error" {
+    let broken = "fn helper(sql: Str) -> Int \{ 1 }\n\nfn (\n"
+    let files = [("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_private()), ("pg/broken.bl", broken)]
+    expect_none(rejects(files, [private_help], ["src/pg/broken.bl"]))
+}
+
+test "a file whose literal runs to its end is left out and mutes no error" {
+    let open = "fn helper(sql: Str) -> Int \{ 1 }\n\nlet s = \"abc\n"
+    let files = [("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/open.bl", open)]
+    expect_none(rejects(files, [], ["is declared in"]))
+}
+
+test "a method of the name in another file is not a module-scope fn" {
+    let method = "pub type Pool \{ n: Int }\n\nimpl Pool \{\n    fn helper(self, sql: Str) -> Int \{ self.n }\n}\n"
+    expect_none(rejects([("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/pool.bl", method)], [], ["is declared in"]))
+}
+
+test "with no file that declares the name, the error is as before" {
+    expect_none(rejects([("main.bl", main_src()), ("pg/conn.bl", conn_src())], [], ["is declared in"]))
+}
+
+test "the JSON form carries the help" {
+    let dir = project([("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_private())])
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check --json src/main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    assert(r.out.contains("\"help\":\"`helper` is declared in src/pg/util.bl (module `pg.util`): make it `pub` there and add `import pg.util.\{helper}`\""), r.out)
+}
+
+// The trace line marks each file the help reads, so a clean build shows none.
+test "a build with no E0504 reads no other file for the help" {
+    let dir = project([("main.bl", "fn main() \{ io.println(\"ok\") }\n"), ("pg/util.bl", util_private())])
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && BLINK_TRACE_CHANNELS=blink.sibling_help timeout 120 $B build src/main.bl < /dev/null 2>&1")
+    let e = project([("main.bl", main_src()), ("pg/conn.bl", conn_src()), ("pg/util.bl", util_private())])
+    let r2 = sh("B=$(pwd)/build/blink; cd {e} && BLINK_TRACE_CHANNELS=blink.sibling_help timeout 120 $B build src/main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir} {e}")
+    assert(r.success(), r.out)
+    assert(!r.out.contains("[trace:blink.sibling_help]"), r.out)
+    assert(r2.out.contains("[trace:blink.sibling_help] read src/pg/util.bl"), r2.out)
+}
+
+// The daemon reuses a check while its inputs stay the same, so the files and dirs the help read
+// are inputs too: a new file that declares the name, and an edit to it, each show in the next
+// check.
+test "a daemon check sees a declaring file added and then edited" {
+    let dir = project([("main.bl", main_src()), ("pg/conn.bl", conn_src())])
+    let started = sh("B=$(pwd)/build/blink; cd {dir} && (timeout 120 $B daemon start src/main.bl > daemon.log 2>&1 &); for i in $(seq 1 400); do [ -S .blink/daemon.sock ] && exit 0; sleep 0.05; done; exit 1")
+    let check = "B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check src/main.bl < /dev/null 2>&1"
+    let first = sh(check).out
+    fs.write("{dir}/src/pg/util.bl", util_private()).unwrap()
+    let added = sh(check).out
+    fs.write("{dir}/src/pg/util.bl", util_pub()).unwrap()
+    let edited = sh(check).out
+    let _ = sh("B=$(pwd)/build/blink; cd {dir} && $B daemon stop; cd / && rm -rf {dir}")
+    assert(started.success(), started.out)
+    assert(first.contains("undefined function `helper`") && !first.contains("is declared in"), first)
+    assert(added.contains(private_help), added)
+    assert(edited.contains("help: `helper` is declared in src/pg/util.bl (module `pg.util`): add `import pg.util.\{helper}`"), edited)
+}
