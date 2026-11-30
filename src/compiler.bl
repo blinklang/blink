@@ -1,11 +1,11 @@
 import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
-import parser.{Parse, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
+import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
 import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_is_module_used, tc_main_module_has_duplicates, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
-    diag_set_last_fix, diag_error_no_loc, diag_warn_at, diag_reset,
+    diag_set_last_fix, diag_set_last_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
     diag_source_file, diag_module_files, embedded_inner_key,
     diag_error_at, diag_file_for_node, diag_warn_in_file_notes, SHADOWED_DEPENDENCY,
     diag_emit_in_file, diag_error_in_file_label_notes, diag_error_no_loc_notes, diag_entries, diag_entry_count, diag_ice_count, diag_cutoff_count,
@@ -637,7 +637,7 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
         if package_root { note_audit_dir(file_path) }
         record_source_nodes("__main__", parsed)
 
-        reject_empty_module_annotation(program)
+        reject_module_annotation(program, source, entry_module_name(file_path, src_root))
 
         collect_root_imports(program)
         current_import_file = file_path
@@ -672,76 +672,93 @@ fn dots_to_slashes(s: Str) -> Str {
     s.replace(".", "/")
 }
 
-fn read_module_ann(anns_sl: Int) -> Option[Str] {
+fn module_ann_in(anns_sl: Int) -> Int ! State {
     if anns_sl == -1 {
-        return None
+        return -1
     }
     let mut ai = 0
     while ai < sublist_length(anns_sl) {
         let ann = sublist_get(anns_sl, ai)
-        let ann_name = node_name(ann)
-        if ann_name == "module" {
-            let ann_args_sl = node_args(ann)
-            if ann_args_sl != -1 && sublist_length(ann_args_sl) > 0 {
-                let arg_nd = sublist_get(ann_args_sl, 0)
-                let arg_parts = node_elements(arg_nd)
-                if arg_parts == -1 || sublist_length(arg_parts) == 0 {
-                    return Some("")
-                }
-                let val = node_name(sublist_get(arg_parts, 0))
-                return Some(val)
-            }
+        if node_name(ann) == "module" {
+            return ann
         }
         ai = ai + 1
     }
-    None
+    -1
 }
 
-pub fn find_module_annotation(prog: Int) -> Option[Str] ! State {
-    // The parser attaches the file-level @module annotation to whichever
-    // top-level declaration comes first. Probe every declaration kind
-    // that can carry a leading annotation so authors aren't constrained
-    // to put a fn or trait first in the file.
-    let result = read_module_ann(node_handlers(prog))
-    if result.is_some() {
-        return result
+// The parser attaches a file-level annotation to whichever top-level declaration comes first,
+// so every declaration kind that can carry one is probed.
+fn find_module_annotation(prog: Int) -> Int ! State {
+    let on_prog = module_ann_in(node_handlers(prog))
+    if on_prog != -1 {
+        return on_prog
     }
-    let fns_sl = node_params(prog)
-    if fns_sl != -1 && sublist_length(fns_sl) > 0 {
-        let r = read_module_ann(node_handlers(sublist_get(fns_sl, 0)))
-        if r.is_some() {
-            return r
+    for sl in [node_params(prog), node_fields(prog), node_arms(prog), node_stmts(prog)] {
+        if sl != -1 && sublist_length(sl) > 0 {
+            let ann = module_ann_in(node_handlers(sublist_get(sl, 0)))
+            if ann != -1 {
+                return ann
+            }
         }
     }
-    let types_sl = node_fields(prog)
-    if types_sl != -1 && sublist_length(types_sl) > 0 {
-        let r = read_module_ann(node_handlers(sublist_get(types_sl, 0)))
-        if r.is_some() {
-            return r
-        }
-    }
-    let traits_sl = node_arms(prog)
-    if traits_sl != -1 && sublist_length(traits_sl) > 0 {
-        let r = read_module_ann(node_handlers(sublist_get(traits_sl, 0)))
-        if r.is_some() {
-            return r
-        }
-    }
-    let lets_sl = node_stmts(prog)
-    if lets_sl != -1 && sublist_length(lets_sl) > 0 {
-        let r = read_module_ann(node_handlers(sublist_get(lets_sl, 0)))
-        if r.is_some() {
-            return r
-        }
-    }
-    None
+    -1
 }
 
-pub fn reject_empty_module_annotation(prog: Int) ! State, Diag.Report {
+fn module_ann_arg(ann: Int) -> Str ! State {
+    let args = node_args(ann)
+    if args == -1 || sublist_length(args) == 0 {
+        return ""
+    }
+    let parts = node_elements(sublist_get(args, 0))
+    if parts == -1 || sublist_length(parts) == 0 {
+        return ""
+    }
+    node_name(sublist_get(parts, 0))
+}
+
+// A file's path names its module, so every `@module` is E1008. The delete is a machine fix
+// only when the argument is the path's last segment: any other argument shows the author
+// wanted a module the file cannot be, and a delete does not give them that.
+pub fn reject_module_annotation(prog: Int, source: Str, module_name: Str) ! State, Diag.Report {
     let ann = find_module_annotation(prog)
-    if ann.is_some() && ann.unwrap() == "" {
-        diag_error_no_loc("InvalidModuleAnnotation", INVALID_MODULE_ANNOTATION, "@module(\"\") is not a valid module name — empty string is not spec-authorized", "remove the @module(\"\") annotation")
+    if ann == -1 {
+        return
     }
+    let line = node_line(ann)
+    let col = node_col(ann)
+    let one_line = node_end_line(ann) == line
+    let end_col = if one_line { node_end_col(ann) } else { 0 }
+    diag_error_span_at_notes("InvalidModuleAnnotation", INVALID_MODULE_ANNOTATION, "`@module` is removed", ann, line, col, end_col, "this file is module `{module_name}`; delete the annotation", [])
+    if !one_line || module_ann_arg(ann) != leaf_module_name(module_name) {
+        return
+    }
+    let text = match source.split("\n").get(line - 1) {
+        Some(t) => t
+        None => return
+    }
+    let before = text.byte_slice(0, col - 1)
+    let after = text.byte_slice(end_col - 1, text.byte_len())
+    if before.trim() == "" && after.trim() == "" {
+        diag_set_last_fix_at("delete the annotation", "", line, 1, line + 1, 1)
+        return
+    }
+    let mut stop = end_col - 1
+    while stop < text.byte_len() && (text.byte_at(stop) == 32 || text.byte_at(stop) == 9) {
+        stop = stop + 1
+    }
+    diag_set_last_fix_at("delete the annotation", "", line, col, line, stop + 1)
+}
+
+// The module an entry file is: its path under src/ with dots for slashes, else its stem.
+pub fn entry_module_name(file_path: Str, src_root: Str) -> Str {
+    let pkg_rel = if src_root != "" && file_path.starts_with(src_root) {
+        file_path.byte_slice(src_root.byte_len(), file_path.byte_len())
+    } else {
+        path_stem(file_path)
+    }
+    let no_ext = if pkg_rel.ends_with(".bl") { pkg_rel.byte_slice(0, pkg_rel.byte_len() - 3) } else { pkg_rel }
+    no_ext.replace("/", ".")
 }
 
 fn leaf_module_name(dotted_path: Str) -> Str {
@@ -857,15 +874,6 @@ fn manifest_path_for_src_root(src_root: Str) -> Str {
         pkg_dir = "."
     }
     path_join(pkg_dir, "blink.toml")
-}
-
-// Given a src_root like "examples/with_deps/mathlib/src/", return the
-// package name from the sibling blink.toml. Returns "" if no manifest.
-fn entry_pkg_for_src_root(src_root: Str) -> Str ! FS.Read, Diag.Report {
-    if src_root == "" {
-        return ""
-    }
-    read_pkg_name_from_toml(manifest_path_for_src_root(src_root))
 }
 
 fn validate_lockfile_versions() ! Diag.Report {
@@ -2041,51 +2049,10 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     diag_source_file = entry_diag_file
     let imported_prog = parsed.program
     diag_register_file_range(parsed.first, parsed.end, display_path)
-    let mut mod_key = tc_module_key_for_path(dotted_path)
+    let mod_key = tc_module_key_for_path(dotted_path)
     let source_mod_key = mod_key
-    let mut qualifier = leaf_module_name(dotted_path)
-    let override_key = find_module_annotation(imported_prog)
-    if override_key.is_some() {
-        let ann_val = override_key.unwrap()
-        if ann_val == "" {
-            let saved_diag = diag_source_file
-            diag_source_file = display_path
-            reject_empty_module_annotation(imported_prog)
-            diag_source_file = saved_diag
-        }
-        if ann_val != "" {
-            let pkg = extract_package(file_path, src_root)
-            if pkg != "" && pkg != "__root__" && ann_val != pkg {
-                let saved_diag = diag_source_file
-                diag_source_file = display_path
-                diag_error_no_loc("InvalidModuleAnnotation", INVALID_MODULE_ANNOTATION, "@module(\"{ann_val}\") is invalid — file is in package `{pkg}`, @module can only use the parent package name `{pkg}`", "use @module(\"{pkg}\") or remove the annotation")
-                diag_source_file = saved_diag
-            } else {
-                // Spec §10.5: the package entry file is <root>/src/<name>.bl.
-                // If this file's basename matches its own package's
-                // [package].name, it IS the entry file — its @module argument
-                // must equal the package name. Non-entry files remain
-                // unconstrained at the root level. Works whether the file is
-                // in the current package (pkg == "__root__") or in a
-                // dependency (pkg == "" because file_path is outside src_root).
-                let own_src_root = find_src_root(file_path)
-                let entry_pkg = entry_pkg_for_src_root(own_src_root)
-                if entry_pkg != "" {
-                    let basename = path_stem(file_path)
-                    if basename == entry_pkg && ann_val != entry_pkg {
-                        let saved_diag = diag_source_file
-                        diag_source_file = display_path
-                        diag_error_no_loc("InvalidModuleAnnotation", INVALID_MODULE_ANNOTATION, "@module(\"{ann_val}\") is invalid — entry file of package `{entry_pkg}` must declare @module(\"{entry_pkg}\") or omit the annotation", "use @module(\"{entry_pkg}\") or remove the annotation")
-                        diag_source_file = saved_diag
-                    }
-                }
-            }
-            qualifier = ann_val
-        } else {
-            qualifier = ""
-        }
-        mod_key = if dotted_path.starts_with("std.") { ann_val } else { tc_module_key_for_path(ann_val) }
-    }
+    let qualifier = leaf_module_name(dotted_path)
+    reject_module_annotation(imported_prog, source, dotted_path)
     // Before collect_imports, whose loads push sources of their own.
     record_source_nodes(mod_key, parsed)
     let saved_import_file = current_import_file

@@ -1,49 +1,50 @@
-// Tests E1008 InvalidModuleAnnotation on the package entry file:
-// when src/<pkg>.bl declares @module(X) where X != [package].name, reject.
+// The entry file of a dependency, src/<pkg>.bl, is module `<pkg>`, and an `@module` there is
+// E1008 like any other (sections/07_trust_modules_metadata.md *A File Cannot Rename Its
+// Module*). The delete is a machine fix when the argument is the package name, the last
+// segment of the file's path.
 
-import compile_test_helpers
+import std.process.{ProcessResult}
 
-fn main() {
-    let base = "{compile_test_helpers.scratch_root()}/_test_entry_module_mismatch"
-    process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-    let blink = "{env.cwd()}/build/blink"
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
 
-    process.run("sh", ["-c", "mkdir -p {base}/mismatchlib/src"]).unwrap()
-    process.run("sh", ["-c", "mkdir -p {base}/app/src"]).unwrap()
-    // [package].name = "mismatchlib" but @module says "wrong"
-    fs.write("{base}/mismatchlib/blink.toml", "[package]\nname = \"mismatchlib\"\nversion = \"0.1.0\"\n").unwrap()
-    fs.write("{base}/mismatchlib/src/mismatchlib.bl", "@module(\"wrong\")\n\npub fn hi() -> Str \{\n    \"hi\"\n}\n").unwrap()
+// An app with a path dependency `lib` whose entry file src/<lib>.bl holds `lib_src`.
+fn app_with_dep(lib: Str, lib_src: Str) -> Str ! FS.Write, Process.Spawn {
+    let base = sh("mktemp -d /tmp/blink_entry_module.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {base}/{lib}/src {base}/app/src")
+    fs.write("{base}/{lib}/blink.toml", "[package]\nname = \"{lib}\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{base}/{lib}/src/{lib}.bl", lib_src).unwrap()
+    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{lib} = \{ path = \"../{lib}\" \}\n").unwrap()
+    fs.write("{base}/app/src/main.bl", "import {lib}.\{hi\}\n\nfn main() \{\n    io.println(hi())\n\}\n").unwrap()
+    base
+}
 
-    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmismatchlib = \{ path = \"../mismatchlib\" \}\n").unwrap()
-    fs.write("{base}/app/src/main.bl", "import mismatchlib.\{hi\}\n\nfn main() \{\n    io.println(hi())\n}\n").unwrap()
+fn check(base: Str, json: Bool) -> ProcessResult ! Process.Spawn {
+    let flag = if json { " --json" } else { "" }
+    sh("B=$(pwd)/build/blink; cd {base}/app && timeout 120 $B check{flag} src/main.bl < /dev/null 2>&1")
+}
 
-    process.run("sh", ["-c", "cd {base}/app && {blink} build src/main.bl -o build/app > err.txt 2>&1; true"]).unwrap()
-    let err = fs.read("{base}/app/err.txt").unwrap()
-    if err.contains("InvalidModuleAnnotation") {
-        io.println("PASS: entry-file @module mismatch with [package].name emits InvalidModuleAnnotation/E1008")
-    } else {
-        io.println("FAIL: expected InvalidModuleAnnotation for entry-file @module mismatch, got: {err}")
-    }
+test "an @module on a dependency's entry file that is not the package name is E1008 with help only" {
+    let base = app_with_dep("mismatchlib", "@module(\"wrong\")\n\npub fn hi() -> Str \{\n    \"hi\"\n\}\n")
+    let r = check(base, false)
+    assert(!r.success(), r.out)
+    assert(r.out.contains("error[InvalidModuleAnnotation]: `@module` is removed"), r.out)
+    assert(r.out.contains("help: this file is module `mismatchlib`; delete the annotation"), r.out)
+    assert(r.out.contains("1 error(s) found"), r.out)
+    let j = check(base, true)
+    assert(!j.out.contains("\"fix\""), j.out)
+    let _ = sh("rm -rf {base}")
+}
 
-    // --- Test 2: matching @module on entry is accepted ---
-    let base2 = "{compile_test_helpers.scratch_root()}/_test_entry_module_match"
-    process.run("sh", ["-c", "rm -rf {base2}"]).unwrap()
-    process.run("sh", ["-c", "mkdir -p {base2}/matchlib/src"]).unwrap()
-    process.run("sh", ["-c", "mkdir -p {base2}/app/src"]).unwrap()
-    fs.write("{base2}/matchlib/blink.toml", "[package]\nname = \"matchlib\"\nversion = \"0.1.0\"\n").unwrap()
-    fs.write("{base2}/matchlib/src/matchlib.bl", "@module(\"matchlib\")\n\npub fn hi() -> Str \{\n    \"hello-match\"\n}\n").unwrap()
-
-    fs.write("{base2}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmatchlib = \{ path = \"../matchlib\" \}\n").unwrap()
-    fs.write("{base2}/app/src/main.bl", "import matchlib.\{hi\}\n\nfn main() \{\n    io.println(hi())\n}\n").unwrap()
-
-    process.run("sh", ["-c", "cd {base2}/app && {blink} build src/main.bl -o build/app > err.txt 2>&1; true"]).unwrap()
-    let err2 = fs.read("{base2}/app/err.txt").unwrap()
-    if err2.contains("InvalidModuleAnnotation") {
-        io.println("FAIL: matching entry @module should not emit InvalidModuleAnnotation, got: {err2}")
-    } else {
-        io.println("PASS: matching entry @module accepted")
-    }
-
-    process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-    process.run("sh", ["-c", "rm -rf {base2}"]).unwrap()
+test "an @module on a dependency's entry file that names the package is E1008 with a machine fix" {
+    let base = app_with_dep("matchlib", "@module(\"matchlib\")\n\npub fn hi() -> Str \{\n    \"hello-match\"\n\}\n")
+    let r = check(base, false)
+    assert(!r.success(), r.out)
+    assert(r.out.contains("error[InvalidModuleAnnotation]: `@module` is removed"), r.out)
+    assert(r.out.contains("help: this file is module `matchlib`; delete the annotation"), r.out)
+    assert(r.out.contains("1 error(s) found"), r.out)
+    let j = check(base, true)
+    assert(j.out.contains("\"fix\":\{\"action\":\"delete the annotation\""), j.out)
+    let _ = sh("rm -rf {base}")
 }

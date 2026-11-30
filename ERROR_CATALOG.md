@@ -485,6 +485,6 @@ The self-hosting compiler (`src/codegen_types.bl`, `src/codegen_expr.bl`) curren
 | E0519 | AmbiguousConstruction | `typecheck.bl` — `tc_report_ambiguous_construction`, when `tc_pick_bare_variant` (or `tc_bare_variant_from_program` for a brace literal) finds two or more enums, a prelude carrier counting, for a bare variant with no expected type: at a nullary name, a payload call and a brace literal |
 | E1004 | VersionConflict | `compiler.bl` — lockfile version conflict validation in `ensure_lockfile_loaded()` |
 | V0003 | ContractUnverifiable | `typecheck.bl` — `tc_check_contract_verifiable`, one error per contract. With no solver, every contract without `@verify` gets it |
-| E1008 | InvalidModuleAnnotation | `compiler.bl` — @module annotation validation in `load_module()` |
+| E1008 | InvalidModuleAnnotation | `compiler.bl` — `reject_module_annotation`, from `load_module()` for an imported file and from the entry load in `compile_entry_to_program` and `blinkc_main.bl` |
 | E1025 | FileReadFailed | Not yet implemented |
 | E1052 | PackageNotDeclared | `compiler.bl` — Tier 2 stdlib import without blink.toml dependency |

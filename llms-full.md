@@ -1408,7 +1408,7 @@ Selective imports (`import mod.{a, b}`) restrict which *unqualified* items are v
 
 | Annotation | Target | Purpose |
 |------------|--------|---------|
-| `@module(name)` | module | Module declaration |
+| `@module(name)` | module | Removed: a file's path names its module. Each `@module` is `E1008 InvalidModuleAnnotation` |
 | `@capabilities(...)` | module | Effect ceiling |
 | `@derive(...)` | type | Auto-generate traits. Accepted names: `Serialize`, `Deserialize`, `Eq`, `Ord`, `Clone`, `Hash`, `Debug`. `Ord` synthesizes a lexicographic `.cmp(other) -> Ordering` and auto-includes `Eq` (`Ord: Eq`); enables `<`/`>`/`<=`/`>=`. Each name resolves by scope: in a module that declares its own `Eq`, `@derive(Eq)` names that trait and is rejected; write `import blink.core.{Eq as CoreEq}` and `@derive(CoreEq)`. Any name that is not a derivable compiler-known trait is `E1402 NotDerivable`. |
 | `@src(req)` | fn | Requirement traceability |

@@ -1,92 +1,143 @@
-import compile_test_helpers
+// A file cannot rename its module: its path under src/ names it, and every `@module(...)` is
+// E1008 InvalidModuleAnnotation, whatever its argument (sections/07_trust_modules_metadata.md
+// *A File Cannot Rename Its Module*). The span is the annotation, and the help names the module
+// the file has. The delete is a machine fix only when the argument is the last segment of the
+// file's path; any other argument shows the author wanted another module, so it is help only.
 
-fn run_cmd(cmd: Str, label: Str) -> Bool ! Process.Spawn, IO.Print {
-    let r = process.run("sh", ["-c", cmd]).unwrap()
-    if !r.success() {
-        io.println("FAIL: {label} ({r.end})")
-        io.println("{r.out}{r.err_out}")
-    }
-    r.success()
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
 }
 
-fn check_build_error(base: Str, blink: Str, src: Str, expected_err: Str, label: Str) ! Process.Spawn, FS.Read, IO {
-    process.run("sh", ["-c", "cd {base}/app && {blink} build {src} -o build/err_test 2>../err.txt; true"]).unwrap()
-    let output = fs.read("{base}/err.txt").unwrap()
-    if output.contains(expected_err) {
-        io.println("PASS: {label}")
-    } else {
-        io.println("FAIL: {label} — expected error containing '{expected_err}', got: {output}")
-    }
+// A package `app` whose src/ holds each (path, text) pair.
+fn project(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_module_annotation.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src/auth")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for (path, text) in files { fs.write("{dir}/src/{path}", text).unwrap() }
+    dir
 }
 
-fn check_output(path: Str, expected: Str, label: Str) ! Process.Spawn, FS.Read, IO {
-    process.run("sh", ["-c", "{path} > {path}_out.txt 2>&1 || true"]).unwrap()
-    let output = fs.read("{path}_out.txt").unwrap()
-    if output.starts_with(expected) {
-        io.println("PASS: {label}")
-    } else {
-        io.println("FAIL: {label} — expected '{expected}', got: {output}")
-    }
+// `blink check --json` of src/main.bl in `dir`.
+fn check_json(dir: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check --json src/main.bl < /dev/null 2>&1")
 }
 
-fn main() {
-    let base = "{compile_test_helpers.scratch_root()}/_test_module_annotation"
-    process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-    let blink = "{env.cwd()}/build/blink"
-
-    process.run("sh", ["-c", "mkdir -p {base}/app/src/auth"]).unwrap()
-    process.run("sh", ["-c", "mkdir -p {base}/app/build"]).unwrap()
-    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
-
-    // --- Test 1: Valid @module matching parent package ---
-    fs.write(
-        "{base}/app/src/auth/login.bl",
-        "@module(\"auth\")\n\npub fn greet() -> Str \{\n    \"hello from auth\"\n}\n"
-    ).unwrap()
-    fs.write(
-        "{base}/app/src/t1.bl",
-        "import auth.login\n\nfn main() \{\n    io.println(auth.greet())\n}\n"
-    ).unwrap()
-    let ok1 = run_cmd("cd {base}/app && {blink} build src/t1.bl -o build/t1 2>&1", "build valid @module(\"auth\")")
-    if ok1 {
-        check_output("{base}/app/build/t1", "hello from auth", "valid @module matches parent package")
+// check and build fail with exactly `count` E1008 and nothing else, and each output holds every
+// one of `wants`.
+fn rejects(dir: Str, count: Int, wants: List[Str]) -> List[Str] ! Process.Spawn {
+    let mut bad: List[Str] = []
+    for args in ["check", "build"] {
+        let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+        let mut wrong: List[Str] = []
+        if !r.out.contains("{count} error(s) found") { wrong.push("want {count} error(s)") }
+        if r.out.split("error[InvalidModuleAnnotation]").len() - 1 != count { wrong.push("want {count} E1008") }
+        for w in wants {
+            if !r.out.contains(w) { wrong.push("missing {w}") }
+        }
+        if r.success() || wrong.len() > 0 || r.out.contains("internal compiler error") {
+            bad.push("blink {args}: {r.end}, {wrong.join(", ")}\n{r.out}")
+        }
     }
+    bad
+}
 
-    // --- Test 2: Invalid @module — billing in auth/ ---
-    fs.write(
-        "{base}/app/src/auth/login.bl",
-        "@module(\"billing\")\n\npub fn greet() -> Str \{\n    \"hello from billing\"\n}\n"
-    ).unwrap()
-    fs.write(
-        "{base}/app/src/t2.bl",
-        "import auth.login\n\nfn main() \{\n    io.println(billing.greet())\n}\n"
-    ).unwrap()
-    check_build_error(base, blink, "src/t2.bl", "InvalidModuleAnnotation", "invalid @module(\"billing\") in auth/ rejected")
+fn expect_none(bad: List[Str]) ! IO.Eprint {
+    for b in bad { io.eprintln(b) }
+    assert(bad.len() == 0)
+}
 
-    // --- Test 3: @module("") is rejected (spec-unauthorized empty string) ---
-    fs.write(
-        "{base}/app/src/auth/helper.bl",
-        "@module(\"\")\n\npub fn help_me() -> Str \{\n    \"helper\"\n}\n"
-    ).unwrap()
-    fs.write(
-        "{base}/app/src/t3.bl",
-        "import auth.helper\n\nfn main() \{\n    io.println(help_me())\n}\n"
-    ).unwrap()
-    check_build_error(base, blink, "src/t3.bl", "InvalidModuleAnnotation", "@module(\"\") rejected as invalid")
+let main_uses_login = #"import auth.login
 
-    // --- Test 4: Root-level file not constrained ---
-    fs.write(
-        "{base}/app/src/rootmod.bl",
-        "@module(\"anything\")\n\npub fn root_fn() -> Str \{\n    \"root\"\n}\n"
-    ).unwrap()
-    fs.write(
-        "{base}/app/src/t4.bl",
-        "import rootmod\n\nfn main() \{\n    io.println(anything.root_fn())\n}\n"
-    ).unwrap()
-    let ok4 = run_cmd("cd {base}/app && {blink} build src/t4.bl -o build/t4 2>&1", "build root-level @module(\"anything\")")
-    if ok4 {
-        check_output("{base}/app/build/t4", "root", "root-level file @module unconstrained")
-    }
+fn main() { io.println(login.greet()) }
+"#
 
-    process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
+test "an @module that names the parent package is E1008 with help only" {
+    let login = #"@module("auth")
+
+pub fn greet() -> Str { "hello from auth" }
+"#
+    let dir = project([("main.bl", main_uses_login), ("auth/login.bl", login)])
+    expect_none(rejects(dir, 1, ["error[InvalidModuleAnnotation]: `@module` is removed", "--> src/auth/login.bl:1:1",
+        "help: this file is module `auth.login`; delete the annotation"]))
+    let j = check_json(dir)
+    assert(j.out.contains("\"code\":\"E1008\""), j.out)
+    assert(!j.out.contains("\"fix\""), j.out)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an @module that names an unrelated module is E1008 with help only" {
+    let login = #"@module("billing")
+
+pub fn greet() -> Str { "hello from billing" }
+"#
+    let dir = project([("main.bl", main_uses_login), ("auth/login.bl", login)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "--> src/auth/login.bl:1:1",
+        "help: this file is module `auth.login`; delete the annotation"]))
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an empty @module is E1008" {
+    let login = #"@module("")
+
+pub fn greet() -> Str { "hello" }
+"#
+    let dir = project([("main.bl", main_uses_login), ("auth/login.bl", login)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "help: this file is module `auth.login`; delete the annotation"]))
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an @module never renames the file: its items stay under the path's module" {
+    let root = #"@module("anything")
+
+pub fn root_fn() -> Str { "root" }
+"#
+    let main = #"import rootmod
+
+fn main() { io.println(rootmod.root_fn()) }
+"#
+    let dir = project([("main.bl", main), ("rootmod.bl", root)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "--> src/rootmod.bl:1:1",
+        "help: this file is module `rootmod`; delete the annotation"]))
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an @module that names the file's last segment has a machine fix that deletes it" {
+    let login = #"@module("login")
+pub fn greet() -> Str { "hello from login" }
+"#
+    let dir = project([("main.bl", main_uses_login), ("auth/login.bl", login)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "--> src/auth/login.bl:1:1",
+        "help: this file is module `auth.login`; delete the annotation"]))
+    let j = check_json(dir)
+    assert(j.out.contains("\"fix\":\{\"action\":\"delete the annotation\",\"text\":\"\""), j.out)
+    assert(j.out.contains("\"line\":1,\"col\":1,\"end_line\":2,\"end_col\":1"), j.out)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "blink fix deletes an @module from the entry file, and the fixed file runs" {
+    let main = #"@module("main")
+fn main() { io.println("fixed") }
+"#
+    let dir = project([("main.bl", main)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "--> src/main.bl:1:1",
+        "help: this file is module `main`; delete the annotation"]))
+    let f = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B fix src/main.bl < /dev/null 2>&1")
+    assert(f.success(), f.out)
+    let text = fs.read("{dir}/src/main.bl").unwrap()
+    assert(!text.contains("@module"), text)
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B run src/main.bl < /dev/null 2>&1")
+    assert(r.success() && r.out.contains("fixed"), r.out)
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an @module on the line of a declaration is E1008 at the annotation" {
+    let main = #"@module("main") fn main() { io.println("x") }
+"#
+    let dir = project([("main.bl", main)])
+    expect_none(rejects(dir, 1, ["`@module` is removed", "--> src/main.bl:1:1"]))
+    let j = check_json(dir)
+    assert(j.out.contains("\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":17"), j.out)
+    let _ = sh("rm -rf {dir}")
 }
