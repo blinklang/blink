@@ -8763,7 +8763,7 @@ fn tc_seed_method_args_at_typed_receiver(call: Int) ! TypeCheck.Resolve, TypeChe
     let want = tc_method_calls.seeded_expected.get(call) ?? -1
     let obj = node_obj(call)
     if want < 0 || obj == -1 { return }
-    let head = node_kind(obj) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj)) == 0
+    let head = node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0
     // A type or module head names no receiver to type: the seed read the type from its name.
     if head && is_trait_name(node_name(obj)) == 0 { return }
     let recv = if head { tc_arg_value_at(node_args(call), 0) } else { obj }
@@ -8771,7 +8771,7 @@ fn tc_seed_method_args_at_typed_receiver(call: Int) ! TypeCheck.Resolve, TypeChe
     let mut root = recv
     while node_kind(root) == NodeKind.FieldAccess { root = node_obj(root) }
     // A path through a module or a type is the arm's to read, not a value to infer here.
-    if node_kind(root) == NodeKind.Ident && nr_receiver_has_binding(node_name(root)) == 0 { return }
+    if node_kind(root) == NodeKind.Ident && nr_has_binding(node_name(root)) == 0 { return }
     // Typed as the arm types it, so the walk keeps one answer for the node.
     let _ = if head { infer_type(recv) } else { tc_infer_receiver(recv) }
     for p in tc_call_arg_parts(call, want) {
@@ -8786,7 +8786,7 @@ fn tc_seed_method_args_at_typed_receiver(call: Int) ! TypeCheck.Resolve, TypeChe
 fn tc_receiver_method_sig(call: Int) -> Int {
     let obj = node_obj(call)
     if obj == -1 { return -1 }
-    if node_kind(obj) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj)) == 0 && is_trait_name(node_name(obj)) != 0 {
+    if node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && is_trait_name(node_name(obj)) != 0 {
         let rt = tc_receiver_tid_so_far(tc_arg_value_at(node_args(call), 0))
         if tc_tid_is_no_info(rt) != 0 { return -1 }
         let r = resolve_alias_tid(tc_resolve(rt))
@@ -24046,7 +24046,7 @@ fn nr_names_ue_handle(name: Str) -> Bool {
     if is_user_effect_handle_name(name) == 0 { return false }
     if is_builtin_namespace(name) != 0 { return false }
     if nr_qualifier_module_here(name) != "" && !nr_fn_reserves_ue_handle(name) { return false }
-    nr_receiver_has_binding(name) == 0
+    nr_has_binding(name) == 0
 }
 
 // Whether the row of the function under check names the user effect whose handle is `handle`,
@@ -26278,7 +26278,6 @@ fn nr_unselected_source(name: Str) -> Str ! Diag.Report {
     // here does not say which namespace it reads, so a private one in any namespace counts.
     if nr_is_private_in("any", name, source_mod) != 0 { return nr_unselected_pub_source(name) }
     if nr_module_decl(source_mod, name) == -1 && nr_reexport_reach("any", source_mod, name, 0) == 1 { return "" }
-    // is_filtered_for_module answers 0 for an empty source, so "" is free to mean "in scope".
     if is_filtered_for_module(name, source_mod, nr_current_module) { return source_mod }
     ""
 }
@@ -26526,8 +26525,19 @@ fn nr_record_program_decls(program: Int) {
         let mut i = 0
         while i < sublist_length(lets_sl) {
             let l = sublist_get(lets_sl, i)
-            nr_record_decl(node_name(l), node_module(l), l)
-            nr_privacy.space.insert(l, "value")
+            let leaves = tc_module_let_leaves(l)
+            if leaves.len() == 0 {
+                nr_record_decl(node_name(l), node_module(l), l)
+                nr_privacy.space.insert(l, "value")
+            }
+            // A destructuring `let` declares each name its pattern binds, so each leaf is a
+            // declaration of its module, filtered and kept private like any other.
+            for leaf in leaves {
+                if node_name(leaf) == "_" || node_name(leaf) == "" { continue }
+                node_set_module(leaf, node_module(l))
+                nr_record_decl(node_name(leaf), node_module(l), leaf)
+                nr_privacy.space.insert(leaf, "value")
+            }
             i = i + 1
         }
     }
@@ -26779,9 +26789,6 @@ fn nr_set_empty_list_fix(c: ImportCollision, action: Str) {
     let qualifier = nr_import_qualifier(c.stmt)
     let used = tc_is_module_used(c.source_mod) != 0 || tc_is_module_used(qualifier) != 0
     if tc_module_key_is_main(c.reader) != 0 && !used {
-        // A module's fn of the qualifier's own name takes `q.y` from the qualifier, so no use is
-        // recorded although the file may have some.
-        if nr_module_declares(c.source_mod, qualifier) != 0 { return }
         // Code may stand before the import or after its list on the line: the import goes and
         // the code stays.
         let keyword_at = nr_import_keyword_at(diag_source_line(file, line).byte_slice(0, node_col(c.stmt) - 1))
@@ -27627,8 +27634,7 @@ fn nr_find_bare_decl(name: Str, consuming_mod: Str) -> Int {
     let mut own = -1
     for c in cands {
         if node_module(c) == consuming_mod {
-            let k = node_kind(c)
-            if k == NodeKind.FnDef || k == NodeKind.LetBinding { return c }
+            if nr_decl_is_value(c) { return c }
             if own == -1 { own = c }
         }
     }
@@ -28472,8 +28478,7 @@ fn nr_index_is_local(idx: Int) -> Bool {
 // inference reaches it, with no node, and those node-less entries of one name are
 // interchangeable; an entry that carries another node belongs to another declaration.
 fn nr_global_index_of_decl(decl: Int) -> Int {
-    let k = node_kind(decl)
-    if k != NodeKind.FnDef && k != NodeKind.LetBinding { return -1 }
+    if !nr_decl_is_value(decl) { return -1 }
     let top = nr_name_top.get(node_name(decl)) ?? -1
     let own = nr_entry_holding(top, decl)
     if own != -1 { return own }
@@ -28502,20 +28507,73 @@ fn nr_alias_decl_here(name: Str) -> Int {
     decl
 }
 
-// Every module's top-level bindings share the outermost frame, so two modules that each
-// declare a private `start` leave two entries there, and the newest belongs to whichever
-// module registered last. The reading module's own declaration is the one its bare spelling
-// means, so a global entry is chosen by the declaration name resolution picks for the
-// current module, never by registration order.
+// Every module's top-level bindings share the outermost frame, but each file has its own
+// binding table (sections/07 §10.5): a global entry is in scope only where the reading module
+// has a value declaration of the spelling in scope. Two modules that each declare a private
+// `start` leave two entries, so the entry is chosen by the declaration the reading module
+// binds, never by registration order.
 fn nr_module_global_index(name: Str, top: Int) -> Int {
-    if nr_scope_prev.get(top).unwrap() == -1 { return top }
     if nr_index_is_global(top) == 0 { return top }
+    if !nr_value_decl_in_scope_here(name) {
+        trace.log("blink.nr.global", "`{name}` in {nr_current_module}: no value declaration in scope")
+        return -1
+    }
     let decl = nr_resolve_bare_decl(name, nr_current_module)
-    if decl < 0 { return top }
+    if decl < 0 || !nr_decl_is_value(decl) { return top }
     let idx = nr_entry_holding(top, decl)
     if idx == -1 { return top }
     if idx != top { trace.log("blink.nr.global", "`{name}` in {nr_current_module}: entry {idx} (decl {decl}), not newest {top}") }
     idx
+}
+
+// Whether the module under check has a value declaration of `name` in scope: its own, another
+// module's pub one its import list reaches, or one a selective import binds to the spelling.
+// Another module's private declaration is never in scope (§10.2).
+fn nr_value_decl_in_scope_here(name: Str) -> Bool {
+    let mut any_value = false
+    for c in nr_decls_by_name.get(name) ?? [] {
+        if !nr_decl_is_value(c) { continue }
+        any_value = true
+        let owner = node_module(c)
+        if owner == nr_current_module { return true }
+        // A single-file program's values carry no module; they are the main module's, which no
+        // other module imports.
+        if owner == "" {
+            if tc_module_key_is_main(nr_current_module) != 0 { return true }
+            continue
+        }
+        if is_filtered_for_module(name, owner, nr_current_module) { continue }
+        if nr_is_private_in("value", name, owner) == 0 { return true }
+    }
+    // A name the compiler binds for itself has no declaration to filter by.
+    if !any_value {
+        trace.log("blink.nr.own", "`{name}` has a global entry and no value declaration")
+        return true
+    }
+    let imported = nr_resolve_imported_decl(name, nr_current_module)
+    if imported != -1 && nr_decl_is_value(imported) { return true }
+    // Imports that disagree are reported once as E1005; a use of the spelling is not a second
+    // error.
+    nr_imports_disagree(nr_current_module, name).0 != ""
+}
+
+// Another module's declaration is not in this file's scope (§10.5), so a bare use of it is
+// undefined here. Reports why, when it is so: the import list does not select it, or it is
+// private. False when nothing explains the miss.
+fn nr_report_value_out_of_scope(name: Str, node: Int) -> Bool ! Diag.Report {
+    if nr_check_selective_access(name, node) != 0 { return true }
+    if is_private_access("value", name) == 0 { return false }
+    nr_report_private_value(name, nr_bare_private_use_decl(name, -1), node, "item")
+    true
+}
+
+// E1003 for a use of another module's private value `name`, which `decl` declares; `what` is
+// the noun the message gives it.
+fn nr_report_private_value(name: Str, decl: Int, node: Int, what: Str) ! Diag.Report {
+    let real = nr_private_use_name(name)
+    if nr_emit_default_body_access(real, decl, node) { return }
+    tc_errors.push("cannot access private {what} `{real}`")
+    diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private {what} `{real}` from another module", node, "mark the {what} as `pub` in its module")
 }
 
 // nr_is_defined's side effects for a binding already looked up.
@@ -28545,10 +28603,7 @@ fn nr_mark_read_at(i: Int) {
 // it would silence the unused-variable warnings for every name it asks about. Same
 // pure-inspection contract as nr_top_binding_is_global below.
 fn nr_has_binding(name: Str) -> Int {
-    if nr_name_top.contains_key(name) { return 1 }
-    // An alias of a function or a module-level binding reads that declaration's entry.
-    if nr_top_index(name) != -1 { return 1 }
-    0
+    if nr_top_index(name) != -1 { 1 } else { 0 }
 }
 
 // Whether the only bindings of `name`, a built-in namespace, are top-level ones outside this
@@ -28568,35 +28623,11 @@ fn nr_decl_is_value(decl: Int) -> Bool {
     (nr_privacy.space.get(decl) ?? "") == "value"
 }
 
-// Whether the only top-level bindings of `name` are values this file cannot read. All modules
-// share the outermost frame, so its entry may be a private let of a module this file does not
-// import, and a type this file selects does not make that let visible. An entry with no recorded
-// declaration is the compiler's own, which each file sees.
-fn nr_value_binding_out_of_scope(name: Str) -> Bool {
-    let idx = nr_top_index(name)
-    if idx == -1 || nr_index_is_local(idx) { return false }
-    if nr_current_module == "" { return false }
-    let cands = nr_decls_by_name.get(name) ?? []
-    if cands.len() == 0 { return false }
-    for c in cands {
-        if !nr_decl_is_value(c) { continue }
-        if node_module(c) == nr_current_module || !is_filtered_for_module(name, node_module(c), nr_current_module) { return false }
-    }
-    let imported = nr_resolve_imported_decl(name, nr_current_module)
-    imported == -1 || !nr_decl_is_value(imported)
-}
-
 // nr_is_defined for a method receiver: a namespace whose bindings are all out of scope here
 // is not defined.
 fn nr_receiver_is_defined(name: Str) -> Int {
     if nr_namespace_binding_out_of_scope(name) { return 0 }
     nr_is_defined(name)
-}
-
-// nr_has_binding for a dotted head: a top-level value out of scope here is no binding of it.
-fn nr_receiver_has_binding(name: Str) -> Int {
-    if nr_value_binding_out_of_scope(name) { return 0 }
-    nr_has_binding(name)
 }
 
 // Whether `name`'s current top binding lives in the global frame (depth 1).
@@ -32503,7 +32534,7 @@ fn tc_report_method_value_no_impl(node: Int, shown: Str, self_tid: Int, trait_sh
 // the name is the type `self_tid` where it is written, one impl gives that type the function,
 // and the place takes the rewritten call or value, by the rule of E0505.
 fn tc_assoc_fn_fix_checks(node: Int, type_name: Str, self_tid: Int, trait_key: Str, name: Str, call: Bool, want: Int, args: Int, arg_tids: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
-    if tc_name_is_tparam_in_scope(type_name) != 0 || nr_receiver_has_binding(type_name) != 0 || !tc_names_a_type(type_name) { return false }
+    if tc_name_is_tparam_in_scope(type_name) != 0 || nr_has_binding(type_name) != 0 || !tc_names_a_type(type_name) { return false }
     let head = tc_static_head(type_name)
     let named = tc_path_head_named_type(head)
     if named < 0 { return false }
@@ -32934,7 +32965,7 @@ fn tc_method_through_type_report(node: Int, qual: Str, name: Str, mt: MethodType
 // Whether `obj` is a type parameter head (`T.clone(x)`, `T.clone`). It is a type path, which
 // typecheck decides once the bounds are known, so name resolution leaves it alone.
 fn nr_names_tparam_head(obj: Int) -> Bool {
-    node_kind(obj) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj)) == 0 && tc_name_is_tparam_in_scope(node_name(obj)) != 0
+    node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && tc_name_is_tparam_in_scope(node_name(obj)) != 0
 }
 
 // Name resolution leaves a type parameter head to typecheck, and a member through it that is
@@ -33536,10 +33567,11 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
         let mut i = 0
         while i < sublist_length(lets_sl_priv) {
             let l = sublist_get(lets_sl_priv, i)
-            let l_name = node_name(l)
             let mod_name = node_module(l)
             if mod_name != "" && node_is_pub(l) == 0 {
-                nr_register_private("value", l_name, mod_name)
+                for l_name in tc_module_let_bound_names(l) {
+                    nr_register_private("value", l_name, mod_name)
+                }
             }
             i = i + 1
         }
@@ -35040,7 +35072,7 @@ fn tc_report_reserved_unbuilt(name: Str, at: Int) -> Int ! Diag.Report {
 // import alias of that name is not the type.
 fn tc_report_reserved_head(head: Int) -> Bool ! Diag.Report {
     let name = node_name(head)
-    if nr_receiver_has_binding(name) != 0 || tc_name_is_tparam_in_scope(name) != 0 { return false }
+    if nr_has_binding(name) != 0 || tc_name_is_tparam_in_scope(name) != 0 { return false }
     if tc_site_qualifier_module(name, head) != "" { return false }
     if diag_has_error_at(UNKNOWN_TYPE, head, node_col(head)) { return true }
     tc_report_reserved_unbuilt(name, head) != 0
@@ -35340,6 +35372,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 }
                 // nr_has_binding, not nr_is_defined: a write must not count as a read.
                 if nr_has_binding(assign_name) == 0 {
+                    if nr_report_value_out_of_scope(assign_name, assign_target) { return }
                     tc_errors.push("undefined variable `{assign_name}`")
                     diag_error_at("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{assign_name}`", assign_target, "")
                     return
@@ -35383,10 +35416,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             nr_note_local_binder_at(node, top)
             let global = nr_index_is_global(top) != 0
             if global && is_private_access("value", name) != 0 {
-                let real = nr_private_use_name(name)
-                if nr_emit_default_body_access(real, nr_bare_private_use_decl(name, nr_resolve_bare_decl(name, nr_current_module)), node) { return }
-                tc_errors.push("cannot access private item `{real}`")
-                diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private item `{real}` from another module", node, "mark the item as `pub` in its module")
+                nr_report_private_value(name, nr_bare_private_use_decl(name, nr_resolve_bare_decl(name, nr_current_module)), node, "item")
                 return
             }
             // A local binder of the same spelling holds a value, not a declaration, so a
@@ -35465,6 +35495,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             diag_error_at("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{name}`", node, "`{name}` is a module qualifier, not a value: write `{name}.y`")
             return
         }
+        if nr_report_value_out_of_scope(name, node) { return }
         tc_errors.push("undefined variable `{name}`")
         let help = if is_import_module_name(name) != 0 {
             nr_missing_import_help(name)
@@ -35534,14 +35565,14 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     if defined { nr_mark_read_at(top) }
                     let global = defined && nr_index_is_global(top) != 0
                     let reached = nr_resolve_bare_call_decl(fn_name, nr_current_module)
-                    if global && is_private_access("value", fn_name) != 0 {
-                        let real = nr_private_use_name(fn_name)
-                        if !nr_emit_default_body_access(real, nr_bare_private_use_decl(fn_name, reached), node) {
-                            // A module-level `let` that holds a closure is a value, not a function.
-                            let what = if reached >= 0 && node_kind(reached) == NodeKind.LetBinding { "item" } else { "function" }
-                            tc_errors.push("cannot access private {what} `{real}`")
-                            diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private {what} `{real}` from another module", node, "mark the {what} as `pub` in its module")
-                        }
+                    // Another module's private declaration is not in this file's scope, so the
+                    // name is undefined here; the help says why.
+                    let hidden_private = !defined && is_builtin_fn(fn_name) == 0 && is_variant_name(fn_name) == 0 && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 && is_private_access("value", fn_name) != 0
+                    if (global && is_private_access("value", fn_name) != 0) || hidden_private {
+                        let private_decl = nr_bare_private_use_decl(fn_name, reached)
+                        // A module-level `let` that holds a closure is a value, not a function.
+                        let what = if private_decl >= 0 && node_kind(private_decl) == NodeKind.LetBinding { "item" } else { "function" }
+                        nr_report_private_value(fn_name, private_decl, node, what)
                     } else if !defined && is_variant_name(fn_name) != 0 && is_private_access("value", fn_name) != 0 {
                         let real = nr_private_use_name(fn_name)
                         tc_errors.push("cannot access private variant `{real}`")
@@ -35674,7 +35705,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     // this wherever the type is known; the flush after inference reports
                     // the rest.
                     tc_method_calls.unresolved.push(node)
-                    if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj)) == 0 && tc_names_a_type(node_name(obj)) {
+                    if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && tc_names_a_type(node_name(obj)) {
                         tc_method_calls.type_qualified.insert(node, -1)
                     }
                 }
@@ -40766,7 +40797,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // it here while scope is live so the mono pass can route it correctly after
         // nr scope is torn down. Monotonic, so a later scope-torn-down re-inference
         // never un-marks it.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj_node)) != 0 {
+        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) != 0 {
             tc_mc_obj_value_marks.set(node, 1)
         }
 
@@ -40874,7 +40905,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
         // `Option.Some(x)` and `Result.Err(e)` name the carrier directly (§3.4 resolution
         // step 1), so neither the expected type nor a user enum's namesake variant is asked.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj_node)) == 0 {
+        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
             if tc_qualified_carrier(node_name(obj_node), method).is_some() {
                 if tc_head_pins_instance(node_name(obj_node)) {
                     return tc_alias_carrier_call_tid(tc_value_head_tid(node_name(obj_node)), "{node_name(obj_node)}.{method}", method, node_args(node), node)
@@ -40890,7 +40921,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // the shadowing variant's enum and `.Variant` fails to resolve.
         if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident {
             let cname = node_name(obj_node)
-            if nr_receiver_has_binding(cname) == 0 {
+            if nr_has_binding(cname) == 0 {
                 let ctor_tid = tc_value_head_tid(cname)
                 if ctor_tid != -1 && type_kind(ctor_tid) == TyKind.Enum {
                     let cvar_idx = get_variant_by_name(tc_enum_base_tid(ctor_tid), method)
@@ -40956,7 +40987,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // `T.m(x)` for a method with `self` is no call the language has (§3.4 *A method called
         // through its type name*). It is decided before the receiver is inferred as a value,
         // where a type parameter's name reads as an undefined variable.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_receiver_has_binding(node_name(obj_node)) == 0 {
+        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
             if tc_report_method_through_type_name(node, node_name(obj_node), method) {
                 // Reported here, so the method-resolution flush adds no second report.
                 tc_method_calls.hard.insert(node, 1)
@@ -42199,7 +42230,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_method_calls.type_qualified.insert(node, tc_current_self_tid)
                 tc_method_calls.type_qualified_module.insert(node, tc_site_module(node))
             }
-            let static_head = if nr_receiver_has_binding(obj_written) != 0 { StaticHead { owner: obj_written, alias: -1, decl: -1, builtin: false, inst: -1 } } else { tc_static_head(obj_written) }
+            let static_head = if nr_has_binding(obj_written) != 0 { StaticHead { owner: obj_written, alias: -1, decl: -1, builtin: false, inst: -1 } } else { tc_static_head(obj_written) }
             let obj_name = static_head.owner
             if tc_report_reserved_head(obj_node) {
                 // The type has no members, so its type arguments name nothing to check.
@@ -42209,7 +42240,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 return tc_error_recovery_tid()
             }
-            if nr_receiver_has_binding(obj_written) == 0 {
+            if nr_has_binding(obj_written) == 0 {
                 tc_calls.static_owners.insert(node, obj_name)
                 if static_head.builtin || is_builtin_name(obj_name) != 0 { tc_calls.builtin_heads.insert(node) }
             }
@@ -42235,7 +42266,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // `nr_is_defined` gates it so a local binding that happens to share the handle's
             // spelling keeps its own type — that variable's receiver arm has already run and
             // fallen through only because the method was genuinely unresolved on it.
-            if obj_name == "default" && nr_receiver_has_binding(obj_written) == 0 {
+            if obj_name == "default" && nr_has_binding(obj_written) == 0 {
                 let dflt_eff = tc_tid_handler_effect(tc_lookup_node_tid(obj_node))
                 if dflt_eff != "" {
                     let dflt_ret = tc_infer_default_perform(node, dflt_eff, method)
@@ -42372,7 +42403,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // above, so a struct/enum receiver has already been through
             // tc_method_resolvable_on_type, and a scalar one falls through to Unknown and
             // the codegen E0505 backstop. The wrong ANSWER is what this removes.
-            let obj_is_value = nr_receiver_has_binding(obj_written)
+            let obj_is_value = nr_has_binding(obj_written)
             // The qualified trait call `Trait.method(receiver, args)` — parsed as
             // MethodCall(obj = Ident(Trait)), and the spec's ONLY way to name one of two
             // traits that define the same method (sections/03c_protocols.md:697-712,
@@ -42724,7 +42755,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if node_kind(obj_node) == NodeKind.Ident {
             let obj_name = node_name(obj_node)
             // A value comes first at a dotted head, so a binder named like a type reads its own field.
-            let head_is_type = nr_receiver_has_binding(obj_name) == 0
+            let head_is_type = nr_has_binding(obj_name) == 0
             if head_is_type && tc_qualified_carrier(obj_name, fname).is_some() {
                 if fname == "None" && tc_head_pins_instance(obj_name) {
                     return tc_note_open_value(node, tc_value_head_tid(obj_name))
@@ -50569,7 +50600,11 @@ fn tc_module_let_bound_names(l: Int) -> List[Str] {
     let leaves = tc_module_let_leaves(l)
     if leaves.len() == 0 { return [node_name(l)] }
     let mut out: List[Str] = []
-    for leaf in leaves { out.push(node_name(leaf)) }
+    // A `_` leaf and a nested pattern's leaf (no name of its own) bind no name.
+    for leaf in leaves {
+        let n = node_name(leaf)
+        if n != "" && n != "_" { out.push(n) }
+    }
     out
 }
 
