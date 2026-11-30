@@ -1,0 +1,331 @@
+// A struct and an enum variant may have one name, at every reach (sections/03_types.md §3.4
+// *Name collisions*). The brace form `Lit { .. }` reads as the struct, a variant carries its
+// enum in an expression, and a pattern finds its variant from the type of the matched value.
+
+import compile_test_helpers.{check_via_cli, compile_and_run, compile_and_emit_c}
+
+fn only_error_line(out: Str) -> Str {
+    let mut found = ""
+    for line in out.split("\n") {
+        if line.contains("\"severity\":\"error\"") {
+            assert_eq(found, "", out)
+            found = line
+        }
+    }
+    found
+}
+
+test "a struct and a brace variant of one name in one module build and run" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn f() -> Hid { Hid.Lit { v: 2 } }
+
+fn main() ! IO {
+    let s = Lit { v: 1 }
+    match f() {
+        Lit { v } => io.println("{s.v} {v}")
+        Other => io.println("o")
+    }
+}
+"#
+    let r = compile_and_run(src, "share_brace_{env.pid()}")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "1 2\n")
+}
+
+test "a struct and a paren variant of one name build and run" {
+    let src = #"type Click { x: Int }
+type Event { Click(Int), Other }
+
+fn main() ! IO {
+    let c = Click { x: 5 }
+    let e = Event.Click(3)
+    match e {
+        Click(n) => io.println("{c.x} {n}")
+        Other => io.println("o")
+    }
+}
+"#
+    let r = compile_and_run(src, "share_paren_{env.pid()}")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "5 3\n")
+}
+
+// The struct `Lit` is its own C type; the variant `Hid.Lit` is a tag and a member of the union
+// of `Hid`. No C name is declared twice.
+test "the struct and the variant of one name do not share a C symbol" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn main() ! IO {
+    let s = Lit { v: 1 }
+    let h = Hid.Lit { v: 2 }
+    match h {
+        Lit { v } => io.println("{s.v} {v}")
+        Other => io.println("o")
+    }
+}
+"#
+    let c = compile_and_emit_c(src, "share_csym_{env.pid()}")
+    assert(c.contains("blink_4Lit b_s = ((blink_4Lit)\{1});"), c)
+    assert(c.contains("(blink_4Hid)\{.tag = blink_4Hid_Lit_TAG, .data.b_Lit = \{2}}"), c)
+    let mut struct_defs = 0
+    let mut tag_defs = 0
+    for line in c.split("\n") {
+        if line.starts_with("typedef struct blink_4Lit ") { struct_defs = struct_defs + 1 }
+        if line.starts_with("#define blink_4Hid_Lit_TAG ") { tag_defs = tag_defs + 1 }
+    }
+    assert_eq(struct_defs, 1)
+    assert_eq(tag_defs, 1)
+}
+
+test "a pattern finds the variant by the matched type with a struct of that name in scope" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn show(h: Hid) -> Int {
+    match h {
+        Lit { v } => v
+        Other => 0
+    }
+}
+
+fn main() ! IO {
+    io.println("{show(Hid.Lit { v: 7 })} {show(Hid.Other)}")
+}
+"#
+    let r = compile_and_run(src, "share_pattern_{env.pid()}")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "7 0\n")
+}
+
+test "a bare paren variant named like a struct in scope is E0554 with a machine fix" {
+    let src = #"type Click { x: Int }
+type Event { Click(Int), Other }
+
+fn main() {
+    let e = Click(3)
+    let _ = e
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0554_paren_{env.pid()}"))
+    assert(e.contains("\"name\":\"UnqualifiedVariant\",\"code\":\"E0554\""), e)
+    assert(e.contains("\"message\":\"variant `Click` needs its enum in an expression\""), e)
+    assert(e.contains("\"help\":\"write `Event.Click(3)`\""), e)
+    assert(e.contains("\"fix\":\{"), e)
+    assert(e.contains("\"text\":\"Event.\""), e)
+}
+
+test "a bare unit variant named like a struct in scope is E0554" {
+    let src = #"type Red { n: Int }
+type Color { Red, Green }
+
+fn main() {
+    let a = Red
+    let _ = a
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0554_unit_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0554\""), e)
+    assert(e.contains("\"message\":\"variant `Red` needs its enum in an expression\""), e)
+    assert(e.contains("\"help\":\"write `Color.Red`\""), e)
+    assert(e.contains("\"fix\":\{"), e)
+}
+
+test "E0554 with two enums that have the variant lists each qualified form and has no fix" {
+    let src = #"type Pending { at: Int }
+type JobState { Pending(Int), Done }
+type NetState { Pending(Int), Closed }
+
+fn main() {
+    let p = Pending(1)
+    let _ = p
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0554_two_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0554\""), e)
+    assert(e.contains("\"help\":\"write `JobState.Pending(1)` or `NetState.Pending(1)`\""), e)
+    assert(!e.contains("\"fix\":\{"), e)
+}
+
+test "a struct literal where its namesake variant is expected gets a machine fix to the variant" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn f() -> Hid { Lit { v: 1 } }
+
+fn main() { let _h = f() }
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0300_fix_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0300\""), e)
+    assert(e.contains("for the variant, write `Hid.Lit \{ v: 1 }`"), e)
+    assert(e.contains("\"fix\":\{"), e)
+    assert(e.contains("\"text\":\"Hid.\""), e)
+}
+
+// The error points at the binding; the fix still goes in front of the literal.
+test "a struct literal under a let annotation of its namesake variant's enum gets the machine fix" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn main() {
+    let h: Hid = Lit { v: 1 }
+    let _ = h
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0300_let_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0300\""), e)
+    assert(e.contains("for the variant, write `Hid.Lit \{ v: 1 }`"), e)
+    assert(e.contains("\"text\":\"Hid.\",\"span\":\{\"file\""), e)
+    assert(e.contains("\"line\":5,\"col\":18,\"end_line\":5,\"end_col\":18"), e)
+}
+
+test "a struct literal whose fields are not the variant's gets the help as a suggestion only" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { w: Int }, Other }
+
+fn f() -> Hid { Lit { v: 1 } }
+
+fn main() { let _h = f() }
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0300_nofix_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0300\""), e)
+    assert(e.contains("for the variant, write `Hid.Lit \{ v: 1 }`"), e)
+    assert(!e.contains("\"fix\":\{"), e)
+}
+
+test "a struct literal where an enum with no such variant is expected has no variant help" {
+    let src = #"type Lit { v: Int }
+type Hid { Other, Last }
+
+fn f() -> Hid { Lit { v: 1 } }
+
+fn main() { let _h = f() }
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0300_none_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0300\""), e)
+    assert(!e.contains("for the variant"), e)
+}
+
+test "a variant head on a closure parameter of no known type is E0301" {
+    let src = #"type Tok { Word(Int), End }
+
+fn main() ! IO {
+    let g = fn(y) {
+        match y {
+            Word(n) => n
+            End => 0
+        }
+    }
+    io.println("{g(Tok.Word(3))}")
+}
+"#
+    let out = check_via_cli(src, "share_closure_e0301_{env.pid()}")
+    let e = only_error_line(out)
+    assert(e.contains("\"code\":\"E0301\""), e)
+    assert(e.contains("the type of `y` is not known here, so `Word` names no variant"), e)
+    assert(e.contains("annotate the parameter: `fn(y: Tok)`"), e)
+}
+
+test "a struct head on a closure parameter of no known type sets the struct type" {
+    let src = #"type Lit { v: Int }
+
+fn main() ! IO {
+    let f = fn(x) {
+        match x {
+            Lit { v } => v
+        }
+    }
+    io.println("{f(Lit { v: 3 })}")
+}
+"#
+    let r = compile_and_run(src, "share_closure_struct_{env.pid()}")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "3\n")
+}
+
+// A brace head that names no struct is a variant head, and the unit arm after it has the same
+// cause, so the match reports once.
+test "a brace variant head on a closure parameter of no known type is E0301 once" {
+    let src = #"type Tok { Word { n: Int }, End }
+
+fn main() ! IO {
+    let g = fn(y) {
+        match y {
+            Word { n } => n
+            End => 0
+        }
+    }
+    io.println("{g(Tok.End)}")
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_closure_brace_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0301\""), e)
+    assert(e.contains("the type of `y` is not known here, so `Word` names no variant"), e)
+    assert(e.contains("annotate the parameter: `fn(y: Tok)`"), e)
+}
+
+test "a prelude carrier head on a closure parameter of no known type sets the carrier type" {
+    let src = #"fn main() ! IO {
+    let f = fn(x) {
+        match x {
+            Some(v) => v
+            None => 0
+        }
+    }
+    io.println("{f(Some(4))}")
+}
+"#
+    let r = compile_and_run(src, "share_closure_carrier_{env.pid()}")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "4\n")
+}
+
+// The site is checked twice; the fix goes on the E0554 entry, never on the entry after it.
+test "the E0554 fix stays on the E0554 entry" {
+    let src = #"type Click { x: Int }
+type Event { Click(Int), Other }
+
+fn main() {
+    let e = Click(3)
+}
+"#
+    let out = check_via_cli(src, "share_e0554_fix_owner_{env.pid()}")
+    let mut fixes = 0
+    for line in out.split("\n") {
+        if line.contains("\"fix\":\{") {
+            assert(line.contains("\"code\":\"E0554\""), line)
+            fixes = fixes + 1
+        }
+    }
+    assert_eq(fixes, 1, out)
+}
+
+test "the E0554 help writes a call with a char literal as written" {
+    let src = #"type Click { x: Int }
+type Event { Click(Char), Other }
+
+fn main() {
+    let e = Click(')')
+    let _ = e
+}
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0554_char_{env.pid()}"))
+    assert(e.contains("\"help\":\"write `Event.Click(')')`\""), e)
+}
+
+// A call argument is inferred twice.
+test "a struct literal passed where its namesake variant is expected gets the help once" {
+    let src = #"type Lit { v: Int }
+type Hid { Lit { v: Int }, Other }
+
+fn take(h: Hid) -> Int { 0 }
+
+fn main() { let _n = take(Lit { v: 2 }) }
+"#
+    let e = only_error_line(check_via_cli(src, "share_e0300_arg_once_{env.pid()}"))
+    assert(e.contains("\"code\":\"E0300\""), e)
+    // Once in the help and once as the action of its fix.
+    assert_eq(e.split("for the variant, write").len(), 3, e)
+}

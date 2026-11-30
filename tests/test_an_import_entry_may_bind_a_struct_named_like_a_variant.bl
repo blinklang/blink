@@ -1,0 +1,127 @@
+// An import entry may bind a struct under the name of a variant, of the importing package or of
+// a prelude enum, with or without an alias (sections/03_types.md §3.4 *Name collisions*): the
+// brace form reads as the struct, and the variant carries its enum.
+
+import compile_test_helpers
+import std.process.{ProcessResult}
+
+fn cleanup(base: Str) ! Process.Spawn {
+    let _ = process.run("rm", ["-rf", base]).unwrap()
+}
+
+fn fail(base: Str, msg: Str) ! IO.Print, Process.Spawn {
+    io.println("FAIL: {msg}")
+    cleanup(base)
+    assert(false)
+}
+
+fn blink_bin() -> Str ! Process.Spawn {
+    let blink_root = process.run("sh", ["-c", "pwd -P"]).unwrap().out.trim_right()
+    "{blink_root}/build/blink"
+}
+
+// A dependency `geo` with a struct `Pt`, and an app whose own enum has a variant `Pt`.
+fn stage(base: Str, main_src: Str) ! Process.Spawn, FS.Write {
+    cleanup(base)
+    let _ = process.run("mkdir", ["-p", "{base}/geo/src", "{base}/app/src"]).unwrap()
+    fs.write("{base}/geo/blink.toml", "[package]\nname = \"geo\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{base}/geo/src/geo.bl", "pub type Pt \{ x: Int \}\n").unwrap()
+    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ngeo = \{ path = \"../geo\" \}\n").unwrap()
+    fs.write("{base}/app/src/main.bl", main_src).unwrap()
+}
+
+fn run_app(base: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "cd {base}/app && {blink_bin()} run src/main.bl 2>&1"]).unwrap()
+}
+
+test "an entry that binds a dependency struct named like a variant of the package runs" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_import_entry_collides_package"
+    stage(base, #"import geo.{Pt}
+
+type Mark { Pt(Int), Blank }
+
+fn main() {
+    let p = Pt { x: 1 }
+    let m = Mark.Pt(3)
+    let n = match m {
+        Pt(v) => v
+        Blank => 0
+    }
+    io.println("entry {p.x} {n}")
+}
+"#)
+    let run = run_app(base)
+    if !run.success() || !run.out.contains("entry 1 3") {
+        fail(base, "expected `entry 1 3`, got ({run.end}): {run.out}")
+        return
+    }
+    cleanup(base)
+}
+
+test "an alias named like a prelude variant runs" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_import_entry_collides_prelude"
+    stage(base, #"import geo.{Pt as Less}
+
+fn main() {
+    let p = Less { x: 1 }
+    io.println("less {p.x}")
+}
+"#)
+    let run = run_app(base)
+    if !run.success() || !run.out.contains("less 1") {
+        fail(base, "expected `less 1`, got ({run.end}): {run.out}")
+        return
+    }
+    cleanup(base)
+}
+
+test "an alias that no variant of the package uses compiles and runs" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_import_entry_collides_alias_ok"
+    stage(base, #"import geo.{Pt as GeoPt}
+
+type Mark { Pt(Int), Blank }
+
+fn main() {
+    let p = GeoPt { x: 2 }
+    let m = Mark.Pt(3)
+    let n = match m {
+        Mark.Pt(v) => v
+        Mark.Blank => 0
+    }
+    io.println("alias {p.x} {n}")
+}
+"#)
+    let run = run_app(base)
+    if !run.success() || !run.out.contains("alias 2 3") {
+        fail(base, "expected `alias 2 3`, got ({run.end}): {run.out}")
+        return
+    }
+    cleanup(base)
+}
+
+test "an entry that binds a same-package struct named like a variant compiles clean" {
+    let helper = "pub type NotFound \{ code: Int }\n"
+    let entry = "import errs.\{NotFound}\n\ntype QueryError \{ NotFound \{ msg: Str } }\n\nfn main() \{ let _ = NotFound \{ code: 1 } }\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "errs", helper, "import_entry_same_package_struct")
+    compile_test_helpers.expect_compiles_clean(out, "same-package struct imported by an entry")
+}
+
+test "an alias that gives a same-package struct the name of a variant compiles clean" {
+    let helper = "pub type Point \{ x: Int }\n"
+    let entry = "import geo.\{Point as Origin}\n\ntype Mark \{ Origin \{ x: Int }, Blank }\n\nfn main() \{ let _ = Origin \{ x: 1 } }\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "geo", helper, "import_entry_same_package_alias")
+    compile_test_helpers.expect_compiles_clean(out, "same-package struct aliased to a variant name")
+}
+
+test "an alias that gives a same-package struct the name of a prelude variant compiles clean" {
+    let helper = "pub type Point \{ x: Int }\n"
+    let entry = "import geo.\{Point as Less}\n\nfn main() \{ let _ = Less \{ x: 1 } }\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "geo", helper, "import_entry_same_package_prelude_alias")
+    compile_test_helpers.expect_compiles_clean(out, "same-package struct aliased to Less")
+}
+
+test "an entry that binds a std struct named like a variant of the module compiles clean" {
+    let src = "import std.time.\{Duration}\n\ntype Mark \{ Duration(Int), Blank }\n\nfn main() \{\n    let m = Mark.Duration(1)\n    let _ = m\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "import_entry_help_full_path")
+    compile_test_helpers.expect_compiles_clean(out, "std.time Duration beside Mark.Duration")
+}
