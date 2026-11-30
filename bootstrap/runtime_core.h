@@ -4410,6 +4410,44 @@ BLINK_RT_FN blink_closure* blink_closure_promote(blink_promote_ctx* ctx, blink_c
 }
 #endif
 
+/* A forward goes to the handler in force where a handler value is installed, not where it
+   was built (§4.7.1). So a handler value leaves NULL each slot it does not write, and word 0
+   of each operation's closure, the handler that operation forwards to. Each install fills a
+   copy from `outer`, the handler in force at the install: an unwritten slot takes the outer
+   slot and its userdata word, and each closure is copied with word 0 set to `outer`. The
+   value itself stays as built, so one value installed in two places forwards to two
+   handlers. A vtable is n slot pointers and then their n userdata words; a slot with no
+   userdata word is the effect's own default body, which forwards nowhere. A value with
+   nothing to fill, such as a default vtable, is installed as it is. */
+BLINK_RT_FN void* blink_handler_fill(void* h, void* outer, int64_t size);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void* blink_handler_fill(void* h, void* outer, int64_t size) {
+    void** in = (void**)h;
+    void** up = (void**)outer;
+    int64_t n = size / (int64_t)(2 * sizeof(void*));
+    int64_t i = 0;
+    while (i < n && in[i] != NULL && in[n + i] == NULL) i++;
+    if (i == n) return h;
+    void** out = (void**)blink_alloc(size);
+    memcpy(out, in, (size_t)size);
+    for (i = 0; i < n; i++) {
+        if (out[i] == NULL) {
+            out[i] = up != NULL ? up[i] : NULL;
+            out[n + i] = up != NULL ? up[n + i] : NULL;
+        } else if (out[n + i] != NULL) {
+            blink_closure* c = (blink_closure*)out[n + i];
+            blink_closure* cc = (blink_closure*)blink_alloc(sizeof(blink_closure));
+            *cc = *c;
+            cc->captures = (void**)blink_alloc((int64_t)(sizeof(void*) * (size_t)c->capture_count));
+            memcpy(cc->captures, c->captures, sizeof(void*) * (size_t)c->capture_count);
+            cc->captures[0] = outer;
+            out[n + i] = cc;
+        }
+    }
+    return out;
+}
+#endif
+
 /* ── Effect handler vtables ──────────────────────────────────────────
  *
  * Each built-in effect (IO, FS, Net, DB, Crypto, Rand, Time, Env,
@@ -4444,12 +4482,13 @@ typedef struct {
     void  (*eprint_raw)(void* __self, const char* s);
     /* One userdata word per op, passed back as the op's first argument. A
      * handler expression stores in it the closure object of each op it
-     * defines: the handler it was copied from, then the op's captures. Per
-     * op so that an inner partial handler, which copies this vtable and
-     * overwrites only its own ops, leaves an inherited op reading the outer
-     * handler's word. The words are LAST so the positional `_default`
-     * initializers below stay aligned and leave them NULL, which the default
-     * bodies never read. User-effect vtables carry the same words. */
+     * defines: the handler it forwards to, filled in at install by
+     * blink_handler_fill, then the op's captures. Per op so that an op a
+     * partial handler omits, which the install fills from the outer
+     * handler, keeps reading the outer handler's word. The words are LAST
+     * so the positional `_default` initializers below stay aligned and
+     * leave them NULL, which the default bodies never read. User-effect
+     * vtables carry the same words. */
     void* __userdata_print;
     void* __userdata_print_no_nl;
     void* __userdata_log;
@@ -4463,7 +4502,7 @@ typedef struct {
     void* __userdata_eprint_raw;
 } blink_io_vtable;
 
-/* A handler value is a heap copy of its root's vtable, so a closure tail of
+/* A handler value is a heap vtable, and so is each copy an install fills, so a closure tail of
    `with arena` that captures one carries it out. The struct is copied once
    and each operation's closure is promoted in place. A vtable outside the
    closing arenas comes back as itself, and may be a static default other

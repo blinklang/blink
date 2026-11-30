@@ -37,7 +37,7 @@ import cname.{
 import ir.{
     ir_block, ir_box, ir_call_direct, ir_call_runtime, ir_cast,
     ir_closure_new, ir_const, ir_effect_perform, ir_evidence_address, ir_evidence_vector,
-    ir_field_get, ir_handler_install, ir_let, ir_struct_new, ir_unbox, ir_var_ref,
+    ir_field_get, ir_handler_install, ir_handler_install_fill, ir_let, ir_struct_new, ir_unbox, ir_var_ref,
     ir_expr_stmt, ir_return, ir_cell_let,
 }
 import cg_print.{
@@ -360,8 +360,8 @@ type PendingThunk {
     // what makes the operation take its signature from its own declaration rather than from
     // its Fn type, and its performs of that root reach outer_name rather than the vector.
     handler_tid: Int
-    // The local an operation's prologue binds the copied-from handler to, out of capture word
-    // 0, or "". Each operation's own words carry it, so each handler value keeps its own.
+    // The local an operation's prologue binds the handler it forwards to, out of capture word
+    // 0, or "". Each install of the value fills that word in its own copy of the operation.
     outer_name: Str
     // "" for a plain closure thunk. For a spawned one, the symbol of the task wrapper that
     // runs on the pool thread and stashes the closure's result into the handle spawn
@@ -425,8 +425,8 @@ type OpenThunk {
     outer_c_names: Map[Str, Int]
 }
 
-// While a handler operation's body lowers: the local its prologue binds the copied-from
-// handler to, and the evidence field of the root that operation handles. Both empty outside
+// While a handler operation's body lowers: the local its prologue binds the handler it
+// forwards to, and the evidence field of the root that operation handles. Both empty outside
 // one, which is what a perform reads to decide whether it is performing its own operation.
 let mut eff_op_outer_name: Str = ""
 let mut eff_op_field: Str = ""
@@ -716,16 +716,15 @@ fn join_names(names: List[Str]) -> Str {
 // ── Handler literals ─────────────────────────────────────────────
 
 // A handler literal `handler E { ... }` is a value at its own site, like a closure literal,
-// and a set of function definitions somewhere else. The value is a vtable for E, a copy of
-// the vtable installed for E's root when the literal runs, with one slot replaced per
-// operation the literal writes. Copying is what makes a partial handler complete: an
-// operation the literal omits keeps the body and userdata word the copied-from handler gave
-// it, and a literal that writes no operation at all delegates everything.
+// and a set of function definitions somewhere else. The value is a vtable for E's root with
+// one slot per operation the literal writes. Every other slot stays NULL, so the value
+// forwards nowhere yet: a forward goes to the handler in force where the value is installed
+// (§4.7.1), and each install fills a copy from that handler (blink_handler_fill).
 //
 // Each operation is a closure object built here, stored in its slot's userdata word: word 0
-// is the copied-from handler, read now, and the words after it are the locals the operation
-// reads. The copy is built by a function of its own because the value stands where C has no
-// statement. The operations ride the thunk queue the closure thunks ride, and each is
+// is the handler the operation forwards to, NULL until an install fills it, and the words
+// after it are the locals the operation reads. The value is built by a function of its own
+// because it stands where C has no statement. The operations ride the thunk queue the closure thunks ride, and each is
 // forward-declared here because the builder names it before the drain defines it.
 pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
     let tid = tc_resolve(tid_of_node(node))
@@ -753,7 +752,7 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
     let outer = c_mint_local("handler_outer")
     let mut built: List[HandlerOpBuild] = []
     for sig in sigs {
-        let b = handler_op_build(tid, node, rec.c_spelling, field, sig)
+        let b = handler_op_build(tid, node, rec.c_spelling, sig)
         if b.descs == "" { return -1 }
         built.push(b)
     }
@@ -777,7 +776,7 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
         symbols.push(b.symbol)
     }
     let symbol = c_mint_local("handler")
-    print_handler_builder(rec.c_spelling, symbol, c_ev_current(), field, slots, userdata, symbols, omitted_derived_ops(tid, ops))
+    print_handler_builder(rec.c_spelling, symbol, slots, userdata, symbols, omitted_derived_ops(tid, ops))
     ir_call_direct(tid, node, rec.c_spelling, symbol, rec.slot_form, words)
 }
 
@@ -806,10 +805,9 @@ fn omitted_io_derived_ops(eff: Str, written: List[Int]) -> List[Str] {
     out
 }
 
-// The derived operations of the effect a literal names that the literal does not write. The
-// copied vtable may hold an enclosing handler's clause for one, and an omitted derived
-// operation runs its declared body instead (§4.7.1), so the builder points each back at its
-// default. A literal for one sub-effect names only that sub-effect's operations; a literal
+// The derived operations of the effect a literal names that the literal does not write. An
+// omitted derived operation runs its declared body (§4.7.1), not the clause of the handler
+// the install fills from, so the builder points each at its default. A literal for one sub-effect names only that sub-effect's operations; a literal
 // for the root names them all.
 fn omitted_derived_ops(tid: Int, written: List[Int]) -> List[DefaultSlot] {
     let mut out: List[DefaultSlot] = []
@@ -842,8 +840,9 @@ fn omitted_derived_ops(tid: Int, written: List[Int]) -> List[DefaultSlot] {
 }
 
 // One operation's closure before anything is queued: its symbol, its capture words and the
-// descriptor table arena promotion copies them by. Word 0 is the handler the literal copies
-// from, so it is described as a capture of the handler's own type. descs is "" after a
+// descriptor table arena promotion copies them by. Word 0 is the handler the operation
+// forwards to, NULL in the value and filled at each install, so it is described as a
+// capture of the handler's own type. descs is "" after a
 // refusal that has recorded its own report.
 type HandlerOpBuild {
     sig: HandlerOpSig
@@ -854,9 +853,9 @@ type HandlerOpBuild {
     descs: Str
 }
 
-fn handler_op_build(tid: Int, node: Int, spelling: Str, field: Str, sig: HandlerOpSig) -> HandlerOpBuild ! Diag.Report {
+fn handler_op_build(tid: Int, node: Int, spelling: Str, sig: HandlerOpSig) -> HandlerOpBuild ! Diag.Report {
     let symbol = c_mint_local("handler_op")
-    let captured = ir_field_get(tid, node, spelling, field, SlotForm.PointerBoxed, ev_read(node))
+    let captured = ir_const(tid, node, spelling, "NULL")
     let tids: List[Int] = []
     let celled: List[Int] = []
     let mut kids: List[Int] = [captured]
@@ -1297,7 +1296,7 @@ fn print_spawn_task_wrapper_for(i: Int, th: PendingThunk, ret: Str) ! Diag.Repor
 
 // The body with one declaration per captured name in front of it, each read back out of
 // __self at the position its word was built at. A handler operation's word 0 is the
-// copied-from handler, so its captures start at 1.
+// handler it forwards to, which its install filled, so its captures start at 1.
 //
 // The body lowered its captures as plain local reads, because that is what they are inside
 // the thunk, so the prologue is what makes those identifiers exist. __self is the closure
@@ -1329,7 +1328,7 @@ fn with_capture_prologue(th: PendingThunk, body: Int) -> Int ! Diag.Report {
     }
     // A handler is not in force while one of its own operations runs (§4.7.1), and that
     // holds for the functions and closures the body calls, which read the vector and not
-    // the outer local. So the body runs with the copied-from handler in the field, and the
+    // the outer local. So the body runs with the forward target in the field, and the
     // install's cleanup puts this one back on return and on panic.
     let field = ev_field_of(th.handler_tid, th.closure)
     if field == "" { return -1 }
@@ -1887,7 +1886,9 @@ pub fn cg_eff_lower_handler_install_of(item: Int, handler_tid: Int, handler_valu
     }
     let field = ev_field_of(tid, item)
     if field == "" { return -1 }
-    ir_handler_install(item, field, handler_value, body)
+    let rec = layout_or_ice(tid, Position.Local, item, "UnspellableHandlerType", "with-item handler")
+    if rec.c_spelling == "" { return -1 }
+    ir_handler_install_fill(item, field, rec.c_spelling, handler_value, body)
 }
 
 // The vector field a handler tid owns. A tid that names none is a compiler bug: an effect
@@ -1937,7 +1938,7 @@ fn slot_read(node: Int, handler_tid: Int) -> Int ! Diag.Report {
     let rec = perform_layout(handler_tid, Position.Local, node)
     if rec.c_spelling == "" { return -1 }
     // Inside a handler operation, a perform of the root that operation handles reaches the
-    // handler this one was copied from. The prologue installs that handler in the field for
+    // handler this one forwards to. The prologue installs that handler in the field for
     // the body, so the vector would answer the same; the local spares the read. Every other
     // root reads the vector, or a handler installed around this one would be missed. Two
     // handler tids of one root own one field, so the field is the comparison the vtable

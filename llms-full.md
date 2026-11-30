@@ -703,14 +703,18 @@ stmt.finalize()                 // free statement (DB.Read); a second finalize d
 // A Stmt used under a handler that did not make it: Err(ExecError("statement belongs to another connection")).
 // A mock DB handler that omits a Stmt op forwards it to the outer handler and gets that Err (§4.4.10).
 Stmt.new()                      // -> Stmt ! State: a new token, == only to its copies; Eq, Hash, Debug "Stmt(fresh)"
-// A mock makes its tokens before the handler, so its clause row stays empty:
+// A mock that makes its tokens before the handler keeps State out of its clause row:
 //   fn mock_db() -> Handler[DB] ! State {
 //       let s1 = Stmt.new()
 //       handler DB { fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) } ... }
 //   }
+// A clause that calls Stmt.new() puts State in the clause row (§4.7.1):
+//   fn fresh_db() -> Handler[DB ! State] {
+//       handler DB { fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Ok(Stmt.new()) } ... }
+//   }
+// Each DB op a mock omits also goes in the clause row: omit step, and the type is Handler[DB ! DB.Write].
 // Write `! State` on each fn that calls Stmt.new(), also a private one: the compiler does not
-// add State for you yet. Do not call Stmt.new() inside a clause yet: the spec form
-// Handler[DB ! State] (§4.7.2) is not built, so make the tokens up front as above.
+// add State for you yet.
 // Not built yet: a Stmt field in a @derive(Debug) type.
 
 // Transactions (effect: DB.Write) — via BlockHandler
@@ -1507,6 +1511,8 @@ with handler Metrics {
 ```
 
 Handlers nest — inner handlers shadow outer ones for the same effect.
+
+**The clause row (§4.7.1).** A handler value has the type `Handler[E ! R]`. `R` holds what its clauses perform outside the handler: each effect a clause calls, each `default.op` call, and each operation the handler omits (it forwards to the enclosing handler). The handler above has `R = IO.Print`. The `with` that installs the handler is charged `R`, so its fn must hold `R` (else `E0500` at the `with`; in `main`, a user effect in `R` that no outer `with` handles is `E0539`). The fn that builds the handler is not charged `R`. A forward goes to the handler in force at the `with`, not where the handler was built. A return type, parameter, field or `let` writes the row: `fn mk() -> Handler[IO ! IO] { handler IO { fn print(msg: Str) { io.println("[H] {msg}") } } }`. `Handler[IO]` there is a type mismatch (E0300), and the fix writes the row. `Handler[E ! _]` is not supported.
 
 A clause is a signature: it writes the type of each parameter, and the types match the operation's. An untyped clause parameter, `fn op(x) -> Int`, is `MissingParamType` (E0328) at `x`; the type is not taken from the operation, and the fix writes it. A clause with no `-> R` returns `()`, as any fn does, so a clause for an operation that returns a value writes `-> R`.
 

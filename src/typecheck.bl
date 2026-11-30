@@ -2858,6 +2858,7 @@ pub fn make_struct_instance_type(base_name: Str, arg_types: List[Int]) -> Int ! 
 pub fn tc_tid_without_row(tid: Int) -> Int ! State {
     if tid < 0 || tid >= ty_pool.len() { return tid }
     let e = ty_pool.get(tid).unwrap()
+    if e.kind == TyKind.Handler && e.row != "" { return make_handler_type(e.name) }
     if e.kind != TyKind.Struct || e.row == "" { return tid }
     if e.params_count == 0 { return named_type_map.get(e.name) ?? tid }
     let mut args: List[Int] = []
@@ -3005,6 +3006,17 @@ pub fn range_repr_tid(range_tid: Int) -> Int ! State {
 // Each effect path is a handler type of its own; see tc_handler_effects_agree.
 pub fn make_handler_type(effect_name: Str) -> Int ! State {
     ty_intern_simple(TyKind.Handler, effect_name, -1, -1)
+}
+
+// A handler type with clause row `row` (§4.7.1), keyed as make_fn_type_with_row keys a fn
+// type's row. The name slot keeps the effect alone, so tc_handler_effects_agree, layout and the
+// C names see one handler type for every row; "" is the row nothing knows, make_handler_type.
+pub fn make_handler_type_with_row(effect_name: Str, row: Str) -> Int ! State {
+    if row == "" { return make_handler_type(effect_name) }
+    let t = ty_intern_variadic_keyed(TyKind.Handler, effect_name, "{effect_name} ! {row}", -1, [])
+    let e = ty_pool.get(t).unwrap()
+    if e.row != row { ty_pool.set(t, TypePoolEntry { row: row, ..e }) }
+    t
 }
 
 // The effect a handler type handles, raw as written (`IO`, `IO.Print`, `Metrics`). "" for any
@@ -3833,6 +3845,8 @@ type CallFacts {
     fn_row_atoms: Map[Int, List[Str]]
     // The atoms whose row is being read, so a cycle reads as unknown.
     fn_row_atoms_open: Set[Int]
+    // The site of each effect in a handler expression's clause row, for the note at its `with`.
+    fn_row_atom_misses: Map[Int, List[ErMiss]]
     // The owner tc_fr_atom_row walks a closure's body under: one, once the effect walk starts.
     fn_row_read_owner: List[ErOwner]
     // The written return type of the fn, method or closure whose body the walk is in, or -1.
@@ -3931,7 +3945,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -12511,7 +12525,7 @@ fn tc_fr_written_bind(formal: Int, bound: Int) -> Bool {
 fn tc_fr_has_atom(t0: Int, depth: Int) -> Bool {
     let t = resolve_alias_tid(tc_resolve(t0))
     if t < 0 || depth > 16 || tc_tid_is_no_info(t) != 0 { return false }
-    if tc_tid_kind(t) == TyKind.Fn {
+    if tc_fr_rowed(t) {
         let key = ty_pool.get(t).unwrap().row
         if key == "" || key.contains("?") { return true }
     }
@@ -12523,17 +12537,24 @@ fn tc_fr_has_atom(t0: Int, depth: Int) -> Bool {
     false
 }
 
-// Whether type `t` is a fn type or holds one in a type argument.
+// Whether type `t` is a fn type or a handler type, or holds one in a type argument.
 fn tc_fr_holds_fn(t0: Int, depth: Int) -> Bool {
     let t = resolve_alias_tid(tc_resolve(t0))
     if t < 0 || depth > 16 || tc_tid_is_no_info(t) != 0 { return false }
-    if tc_tid_kind(t) == TyKind.Fn { return true }
+    if tc_fr_rowed(t) { return true }
     let mut i = 0
     while i < tc_tid_child_count(t) {
         if tc_fr_holds_fn(tc_tid_child(t, i), depth + 1) { return true }
         i = i + 1
     }
     false
+}
+
+// Whether `t` is a type whose row is part of it at the top: a fn type (§4.15.1), or a handler
+// type with its clause row (§4.7.1).
+fn tc_fr_rowed(t: Int) -> Bool {
+    let k = tc_tid_kind(t)
+    k == TyKind.Fn || k == TyKind.Handler
 }
 
 // The one function type written in `ann` that takes `arity` params and returns (): `ann`
@@ -15088,6 +15109,13 @@ fn tc_check_impl_target_slot(im: Int) ! Diag.Report {
 fn tc_check_row_slot_use(n: Str, core: Str, want: Int, got: Int, ann_node: Int) -> Bool ! Diag.Report {
     if ann_node < 0 || core == "Fn" || node_kind(ann_node) != NodeKind.TypeAnn { return false }
     let row = node_effects(ann_node)
+    // The clause row of a handler type (§4.7.1). `_` there needs the `! _` forwarding of a
+    // handler parameter (§4.15.2), which the checker does not have, so it stays an error.
+    if core == "Handler" && row != -1 {
+        if !tc_row_key_has_wild(tc_fn_type_ann_row_key(ann_node)) { return false }
+        diag_error_at("RowSlotMismatch", ROW_SLOT_MISMATCH, "a handler type with the clause row `_` is not supported yet", ann_node, "write the clause row: `Handler[E ! R]`, where `R` is a row such as `IO`")
+        return true
+    }
     // Neither error is possible: most annotations stop here, before the declaration lookup.
     if row == -1 && (want < 0 || got != want + 1) { return false }
     let slot = tc_written_type_slot(n, core)
@@ -15292,7 +15320,8 @@ fn tc_resolve_compiler_known_type(name: Str, elems_sl: Int, ann_node: Int) -> In
     if name == "Handler" {
         if elems_sl != -1 && sublist_length(elems_sl) >= 1 {
             let eff_node = sublist_get(elems_sl, 0)
-            if node_name(eff_node) != "" { return make_handler_type(tc_handler_effect_at(eff_node)) }
+            // A written handler type with no row has the empty clause row (§4.7.1).
+            if node_name(eff_node) != "" { return make_handler_type_with_row(tc_handler_effect_at(eff_node), tc_written_fn_row_key(ann_node)) }
         }
         return make_typevar(name)
     }
@@ -24822,6 +24851,51 @@ fn partial_handler_collect(ops: Int, implemented: Map[Str, Int], missing: List[I
         if node_body(op) == -1 && !implemented.contains_key(node_name(op)) { missing.push(op) }
         i = i + 1
     }
+}
+
+// The effects that the omitted primitive operations of handler expression `he` perform: each
+// forwards to the handler in force at the install, so its effect is in the clause row
+// (§4.7.1). An omitted derived operation runs at the call site and adds nothing.
+fn tc_handler_omitted_effects(he: Int) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let eff = tc_handler_effect_at(he)
+    let root = tc_handler_effect_root(eff)
+    let implemented = partial_handler_implemented(he)
+    let mut out: List[Str] = []
+    let ed = tc_effect_decl_named(root)
+    if ed != -1 {
+        let mut missing: List[Int] = []
+        if eff == root {
+            for o in effect_decl_ops(ed) {
+                if node_body(o) == -1 && !implemented.contains_key(node_name(o)) { missing.push(o) }
+            }
+        } else {
+            let child = partial_handler_child(ed, eff.byte_slice(root.byte_len() + 1, eff.byte_len()))
+            if child == -1 { return out }
+            partial_handler_collect(node_methods(child), implemented, missing)
+        }
+        for o in missing {
+            let e = tc_er_op_effect(ed, o)
+            if !out.contains(e) { out.push(e) }
+        }
+        return out
+    }
+    for op in tc_handler_clause_names(eff) ?? [] {
+        if !implemented.contains_key(op) && builtin_handler_op_primitive(root, op) {
+            let sub = builtin_effect_op_sub(root, op)
+            let e = if sub == "" { root } else { "{root}.{sub}" }
+            if !out.contains(e) { out.push(e) }
+        }
+    }
+    out
+}
+
+// Whether `op` of the builtin `root` has no body in the effect: only IO declares derived ones.
+fn builtin_handler_op_primitive(root: Str, op: Str) -> Bool {
+    if root != "IO" { return true }
+    for row in io_op_rows() {
+        if row.op == op { return row.primitive }
+    }
+    true
 }
 
 fn partial_handler_touches(ops: Int, implemented: Map[Str, Int]) -> Bool {
@@ -40027,7 +40101,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // types as that handler. Either way the parser has reported; an absence here, not a
         // second diagnostic and not a crash.
         if he_eff == "" { return -1 }
-        return make_handler_type(tc_handler_effect_at(node))
+        // The clause row is the bodies' (§4.7.1), which only the effect walk reads, so the
+        // type names the literal, as a closure's fn type does (tc_fr_atom).
+        return make_handler_type_with_row(tc_handler_effect_at(node), tc_fr_atom(node))
     }
 
     if kind == NodeKind.Ident {
@@ -40075,7 +40151,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // handler VALUE. It denotes a handler all the same, so it answers the type its siblings
         // answer. LAST, under every binding and every signature: the effect has no declaration
         // to lose to, so anything a program does declare under the name is the thing it means.
-        if name == "arena" { return make_handler_type("Arena") }
+        if name == "arena" { return make_handler_type_with_row("Arena", FN_ROW_PURE) }
         // An undeclared name is reported as E0506 by the name-resolution pass, so reaching here
         // means the name IS in scope with no type recorded against it — an absence.
         return -1
@@ -42711,7 +42787,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // type never carries an absence into a container the callers then read.
             if tc_tid_has_unknown(then_t) != 0 { return tc_tid_fill_unknowns(then_t, else_t) }
             if tc_tid_has_unknown(else_t) != 0 { return tc_tid_fill_unknowns(else_t, then_t) }
-            return type_merge(then_t, else_t)
+            return tc_fr_join_branches(type_merge(then_t, else_t), [then_t, else_t])
         }
         // §2.9: an else-less `if` used as a value has no value on the false path. infer_type
         // reaches this arm in BOTH contexts — value positions AND the tails of discarded
@@ -42760,7 +42836,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             tc_report_match_arm_mismatch(arm_nodes, arm_types)
             if completes != 0 && tc_tid_is_no_info(merged) == 0 { return TYPE_VOID }
-            return merged
+            return tc_fr_join_branches(merged, arm_types)
         }
         return -1
     }
@@ -43448,12 +43524,13 @@ fn tc_scoped_value_memo(node: Int) -> Int {
         let else_t = tc_scoped_value_memo(else_node)
         if tc_tid_is_no_info(then_t) != 0 { return else_t }
         if tc_tid_is_no_info(else_t) != 0 { return then_t }
-        return type_merge(then_t, else_t)
+        return tc_fr_join_branches(type_merge(then_t, else_t), [then_t, else_t])
     }
     if k == NodeKind.MatchExpr {
         let arms_sl = node_arms(node)
         if arms_sl == -1 { return -1 }
         let mut merged = -1
+        let mut arm_types: List[Int] = []
         let mut completes = 0
         let mut i = 0
         while i < sublist_length(arms_sl) {
@@ -43461,12 +43538,13 @@ fn tc_scoped_value_memo(node: Int) -> Int {
             if tc_tid_is_no_info(arm_t) == 0 {
                 if tc_resolve(arm_t) == TYPE_VOID { completes = 1 }
                 if merged < 0 { merged = arm_t } else { merged = type_merge(merged, arm_t) }
+                arm_types.push(arm_t)
             }
             i = i + 1
         }
         // §3.3: one arm that completes with no value makes the whole match (), as infer_type says.
         if completes != 0 { return TYPE_VOID }
-        return merged
+        return tc_fr_join_branches(merged, arm_types)
     }
     // `.await` has its operand's payload as its type, so a payload settled after the await was
     // inferred is read through.
@@ -46030,8 +46108,12 @@ fn tc_call_is_handle_op(node: Int) -> Bool {
 // a name the spec gives no row: raw `net.read`, `ffi.scope`, `trace.log`.
 fn tc_handle_op_row(node: Int) -> List[Str] {
     if !tc_call_is_handle_op(node) { return [] }
-    let op = node_method(node)
-    match node_name(node_obj(node)) {
+    tc_handle_ns_op_row(node_name(node_obj(node)), node_method(node))
+}
+
+// The row of op `op` of the built-in handle `ns`.
+fn tc_handle_ns_op_row(ns: Str, op: Str) -> List[Str] {
+    match ns {
         "io" => tc_op_row("IO", match op {
             "println" => "Print"
             "eprintln" => "Eprint"
@@ -48125,7 +48207,7 @@ fn tc_infer_returned_value(val: Int, returns_value: Bool) -> Int ! TypeCheck.Res
     // closure body reads its signature from it while it is walked. Inside a closure
     // body tc_current_fn_ret is that closure's own return (tc_check_closure_body_against_own_ret).
     if returns_value {
-        tc_note_fn_row_flow(val, tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", -1, 0))
+        tc_note_fn_row_flow(val, tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", tc_current_fn_node, 0))
         tc_note_closure_expected_at(val, tc_calls.ret_ann, tc_current_fn_ret)
         tc_seed_expected_into_value(val, tc_current_fn_ret)
     }
@@ -48241,7 +48323,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             let seed_tail = tc_block_tail_stmt(node)
             if seed_tail != -1 {
                 if tc_block_tail_value(seed_tail) != -1 { hint_tail = seed_tail }
-                tc_note_fn_row_flow(tc_block_tail_value(seed_tail), tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", -1, 0))
+                tc_note_fn_row_flow(tc_block_tail_value(seed_tail), tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", tc_current_fn_node, 0))
                 tc_note_closure_expected_at(tc_block_tail_value(seed_tail), tc_calls.ret_ann, tc_current_fn_ret)
                 tc_seed_expected_into_value(tc_block_tail_value(seed_tail), tc_current_fn_ret)
             }
@@ -53709,7 +53791,15 @@ fn tc_er_check_call(program: Int, node: Int, held: List[Str], owner: ErOwner) ! 
 
 fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f: ReachedCall) ! TypeCheck.Resolve, Diag.Report {
     match f.kind {
-        CallReach.HandleOp | CallReach.DefaultOp => {
+        CallReach.DefaultOp => {
+            // `default` is the handler in force at the install, so its op is performed outside
+            // the handler, as the op through the effect's handle is (§4.7.1).
+            let root = tc_tid_handler_effect(tc_lookup_node_tid(node_obj(node)))
+            let mut op_row = tc_handle_ns_op_row(root.to_lower(), node_method(node))
+            if op_row.len() == 0 { op_row = [root] }
+            tc_er_require_op(program, node, held, owner, "default.{node_method(node)}", op_row)
+        }
+        CallReach.HandleOp => {
             let op_row = tc_handle_op_row(node)
             // An op the spec gives no row is charged by the declaration it reaches, if any.
             if op_row.len() == 0 {
@@ -54303,6 +54393,91 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
     }
 }
 
+// The clause row `R` of a handler item, `Handler[E ! R]` or a Scoped item whose Context is one,
+// is charged to the `with` that installs it (§4.7.1). `held` is the row before this item joins
+// it, so a handler that forwards to its own effect needs an outer handler of it.
+fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    if vt < 0 { return }
+    let mut ht = tc_resolve(vt)
+    if tc_tid_kind(ht) != TyKind.Handler { ht = tc_resolve(resolve_alias_tid(tc_with_binder_tid(vt))) }
+    if ht < 0 || tc_tid_kind(ht) != TyKind.Handler { return }
+    let key = ty_pool.get(ht).unwrap().row
+    let row = match tc_fr_key_row(program, key) {
+        Some(r) => r
+        // A `_` row is charged by the caller of the fn that takes the handler (§4.15.2).
+        None => return
+    }
+    let mut missing: List[Str] = []
+    for req in row {
+        if req != "FFI" && !req.starts_with("FFI.") && !tc_er_satisfied(program, held, req) { missing.push(req) }
+    }
+    if missing.len() == 0 { return }
+    if owner.collect {
+        for req in missing { tc_fr_note_missed(owner, req, item, "") }
+        return
+    }
+    let mut shown: List[Str] = []
+    let mut rest: List[Str] = []
+    for req in missing {
+        if req == "State" {
+            tc_er_pure_state(owner, item)
+        } else {
+            shown.push(tc_effect_spelling_at(req, owner.decl))
+            rest.push(req)
+        }
+    }
+    if rest.len() == 0 { return }
+    let what = if node_kind(item) == NodeKind.Ident { "handler `{node_name(item)}`" } else { "this handler" }
+    let label = "{what} performs `{shown.join(", ")}` outside the handler"
+    let before = diag_entry_count()
+    if owner.decl == -1 {
+        tc_er_report_derived_foreign(item, held, owner, rest, 0)
+    } else if owner.decl >= 0 && has_annotation(owner.decl, "pure") != 0 {
+        for req in shown {
+            diag_error_span_label_at_notes("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION,
+                "`@pure` function `{owner.name}` has the effect `{req}`", item, node_line(item), node_col(item), 0, label,
+                "remove `@pure`, or pass the value in as an argument", [])
+        }
+    } else if owner.root {
+        diag_error_span_label_at_notes("UnhandledEffect", UNHANDLED_EFFECT,
+            "unhandled effect `{shown.join(", ")}` in `{owner.name}`", item, node_line(item), node_col(item), 0, label,
+            "user-declared effects have no root handler; put this `with` inside a `with` that installs a handler of `{shown.join(", ")}` (§4.12)", [])
+    } else {
+        let declared = if owner.decl >= 0 { tc_er_fn_row(owner.decl) } else { [] }
+        let declares = [if declared.len() > 0 { "function `{owner.name}` declares `{declared.join(", ")}`" } else { "function `{owner.name}` declares no effects" }]
+        diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, "undeclared effect", item, node_line(item), node_col(item), 0, label,
+            "add `{shown.join(", ")}` to the `!` list of `{owner.name}`, or put the `with` inside a `with` block that provides it", declares)
+        diag_set_last_fix("add effect", shown.join(", "))
+    }
+    tc_er_label_clause_sites(before, item, key, rest)
+}
+
+// Points the report made since `before` at the op-body call or the handler head that put each
+// effect of `missing` in the clause row `key`.
+fn tc_er_label_clause_sites(before: Int, item: Int, key: Str, missing: List[Str]) ! State, Diag.Report {
+    // A site misses each effect of the row on its own, so one label per site and text.
+    let mut shown: List[Str] = []
+    for part in key.split(", ") {
+        if tc_fr_is_atom(part) {
+            let he = tc_fr_atom_node(part)
+            let handled = if node_kind(he) == NodeKind.HandlerExpr { tc_handler_effect_at(he) } else { "" }
+            for m in tc_calls.fn_row_atom_misses.get(he) ?? [] {
+                if missing.contains(m.eff) && node_line(m.site) > 0 && diag_file_for_node(m.site) == diag_file_for_node(item) {
+                    let forwards = handled != "" && (m.eff == handled || m.eff.starts_with("{handled}."))
+                    let sk = node_kind(m.site)
+                    let subject = if sk == NodeKind.Call || sk == NodeKind.MethodCall { "this call" } else { "this value" }
+                    let text = if sk == NodeKind.HandlerExpr { "an omitted operation forwards to the enclosing handler" } else if forwards { "{subject} forwards to the enclosing handler" } else { "{subject} performs `{m.eff}` outside the handler" }
+                    let at = "{node_line(m.site)}:{node_col(m.site)}:{text}"
+                    if !shown.contains(at) {
+                        shown.push(at)
+                        diag_add_label_since(before, node_line(m.site), node_col(m.site), 0, text)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The row of the hook is charged to the `with` that installs it (§4.6). A closure hook is
 // walked where it is written; a named fn is charged here, as a fn value run is.
 fn tc_er_charge_panic_hook(program: Int, item: Int, held: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
@@ -54332,6 +54507,7 @@ fn tc_er_with_row(program: Int, node: Int, held: List[Str], owner: ErOwner, kids
             if owner.hook >= 0 && vn == owner.hook { tc_er_charge_panic_hook(program, vn, row, owner) }
             let vt = resolve_alias_tid(tc_lookup_node_tid(vn))
             tc_er_check_with_item(program, vn, vt, row, owner)
+            tc_er_check_with_handler_row(program, vn, vt, row, owner)
             let mut e = tc_tid_handler_effect(vt)
             if e == "" && vt >= 0 { e = tc_tid_handler_effect(resolve_alias_tid(tc_with_binder_tid(vt))) }
             row = tc_er_row_with(row, e)
@@ -54399,18 +54575,16 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
         tc_er_walk(program, node_body(node), tc_er_with_row(program, node, held, owner, kids), owner, kids)
         return
     }
-    // A handler held in a `let` has its clause rows charged where it is written, not at the
-    // `with` that installs it (§4.7.2), so at the root that would refuse a valid program; the
-    // root leaves such a handler unchecked until its rows are charged at install.
-    if owner.root && k == NodeKind.LetBinding {
-        // A `let` with no initializer holds no handler.
-        let v = node_value(node)
-        if v >= 0 && node_kind(v) == NodeKind.HandlerExpr { return }
-    }
+    // Making a handler charges nothing: its clause row is charged at the `with` that
+    // installs it (§4.7.1).
+    if k == NodeKind.HandlerExpr && owner.collect { return }
     if k == NodeKind.HandlerExpr {
-        // An operation body runs over the handler this one was installed on, so its calls
-        // through the effect it handles are answered there (§4.7.1).
-        let row = tc_er_row_with(held, tc_tid_handler_effect(resolve_alias_tid(tc_lookup_node_tid(node))))
+        // The clause row is the row of the operation bodies, so they hold it; what they
+        // perform is charged where the handler is installed (§4.7.1).
+        let mut row: List[Str] = []
+        for h in held { row.push(h) }
+        for e in tc_fr_atom_row(program, node) { row.push(e) }
+        if row.contains(FR_ROW_UNKNOWN) { diag_ice_at("HandlerClauseRowUnread", UNSOLVED_TYPEVAR_AT_CODEGEN, "the clause row of this handler expression was not read", node, "") }
         let ms = node_methods(node)
         if ms != -1 {
             let mut i = 0
@@ -55061,6 +55235,22 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
                 i = i + 1
             }
         }
+    } else if node_kind(node) == NodeKind.HandlerExpr {
+        let t = tc_calls.fn_row_read_owner.get(0).unwrap()
+        let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
+        let mut kids: List[Int] = []
+        let ms = node_methods(node)
+        let mut i = 0
+        while ms != -1 && i < sublist_length(ms) {
+            tc_er_walk(program, node_body(sublist_get(ms, i)), [], owner, kids)
+            i = i + 1
+        }
+        // An omitted primitive op forwards to the handler in force at the install (§4.7.1).
+        for e in tc_handler_omitted_effects(node) { tc_fr_note_missed(owner, e, node, "") }
+        // A handler keeps State in its row: its operations run inside the `with`, whose
+        // enclosing fn declares it (§4.4.10).
+        for e in owner.missed { row.push(e) }
+        tc_calls.fn_row_atom_misses.insert(node, owner.misses)
     } else if node_kind(node) == NodeKind.Closure {
         let t = tc_calls.fn_row_read_owner.get(0).unwrap()
         let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
@@ -55133,6 +55323,16 @@ fn tc_fr_join(ts: List[Int]) -> Int {
     tc_fr_join_at(ts, FR_COV, 0)
 }
 
+// The type of an `if` or `match` whose branches give `merged` (their type_merge) from `ts`. A fn
+// or handler type in it takes the join of the branch rows, as a list literal's element does, so
+// a `with` on the value is charged what any branch may run (§4.7.1).
+fn tc_fr_join_branches(merged: Int, ts: List[Int]) -> Int {
+    if merged < 0 || !tc_fr_holds_fn(merged, 0) { return merged }
+    let mut all: List[Int] = [merged]
+    for t in ts { all.push(t) }
+    tc_fr_join(all)
+}
+
 fn tc_fr_join_at(ts0: List[Int], mode: Int, depth: Int) -> Int {
     let a0 = ts0.get(0).unwrap()
     let a = resolve_alias_tid(tc_resolve(a0))
@@ -55148,6 +55348,7 @@ fn tc_fr_join_at(ts0: List[Int], mode: Int, depth: Int) -> Int {
         if t < 0 || seen.contains(t) || tc_tid_is_no_info(t) != 0 { continue }
         if tc_tid_kind(t) != k || tc_tid_child_count(t) != n { continue }
         if (k == TyKind.Struct || k == TyKind.Enum) && ty_pool.get(t).unwrap().name != ea.name { continue }
+        if k == TyKind.Handler && !tc_handler_effects_agree(ty_pool.get(t).unwrap().name, ea.name) { continue }
         seen.insert(t)
         ts.push(t)
     }
@@ -55178,6 +55379,13 @@ fn tc_fr_join_at(ts0: List[Int], mode: Int, depth: Int) -> Int {
             j = j + 1
         }
         return make_fn_type_with_row(kids.get(0).unwrap(), params, row)
+    }
+    if k == TyKind.Handler {
+        let mut keys: List[Str] = []
+        for t in ts { keys.push(ty_pool.get(t).unwrap().row) }
+        let row = tc_fr_join_keys(keys, mode)
+        if row == ea.row { return a0 }
+        return make_handler_type_with_row(ea.name, row)
     }
     if !changed { return a0 }
     if k == TyKind.List { return make_list_type(kids.get(0).unwrap()) }
@@ -55226,6 +55434,22 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
         if want < 0 || got < 0 || tc_tid_kind(want) != tc_tid_kind(got) { return false }
     }
     let slot = tc_calls.fn_row_slots.get(v) ?? tc_fr_slot(FR_SLOT_NONE, "", "", -1, 0)
+    if tc_tid_kind(want) == TyKind.Handler {
+        // A projected handler is installed whole, so its clause row still runs (§4.7.1).
+        if !tc_handler_effects_agree(ty_pool.get(want).unwrap().name, ty_pool.get(got).unwrap().name) && !tc_handler_projects(want, got) { return false }
+        let wrow = tc_fr_key_row(program, ty_pool.get(want).unwrap().row)
+        let grow = tc_fr_key_row(program, ty_pool.get(got).unwrap().row)
+        if wrow.is_none() || grow.is_none() { return false }
+        let admits = wrow.unwrap()
+        let r = grow.unwrap()
+        let mut missing: List[Str] = []
+        for e in r {
+            if !tc_er_satisfied(program, admits, e) { missing.push(e) }
+        }
+        if missing.len() == 0 { return false }
+        tc_fr_report_handler(v, want, got, admits, r, slot)
+        return true
+    }
     if tc_tid_kind(want) == TyKind.Fn {
         // A parameter or return type that differs too is a TypeError, which fires alone.
         if tc_fn_mismatch_detail(want, got) != "" { return false }
@@ -55262,7 +55486,7 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
     if tc_tid_kind(g) != tc_tid_kind(w) { return tc_fr_no_miss() }
     let n = tc_tid_child_count(w)
     if tc_tid_child_count(g) != n { return tc_fr_no_miss() }
-    if tc_tid_kind(w) != TyKind.Fn {
+    if !tc_fr_rowed(w) {
         let mut i = 0
         while i < n {
             let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), FR_EXACT, path, tc_fr_step(steps, i), depth + 1)
@@ -55295,6 +55519,7 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
         }
         if missing.len() > 0 { return FrMiss { found: true, path: path, steps: steps, want: w, got: g, missing: missing, mode: mode } }
     }
+    if tc_tid_kind(w) == TyKind.Handler { return tc_fr_no_miss() }
     // Child 0 of a Fn is its return; the params start at 1.
     let mut i = 1
     while i < n {
@@ -55576,6 +55801,45 @@ fn tc_fr_field_help(slot: FnRowSlot) -> Str ! State {
         }
     }
     "give `{slot.owner}` a row slot `[! _]`, and write `! _` on the type of field `{slot.part}` (§4.15.5)"
+}
+
+// The text of handler type `effect` with clause row `row`, as the source writes it (§4.7.1).
+fn tc_fr_handler_text(eff: Str, row: List[Str], at: Int) -> Str ! State {
+    let mut shown: List[Str] = []
+    for e in row { shown.push(tc_effect_spelling_at(e, at)) }
+    "Handler[{tc_effect_spelling_at(eff, at)}{tc_fr_row_text(shown)}]"
+}
+
+// A handler value whose clause row `got_row` the expected handler type does not hold: a
+// mismatch of the types, since the row is part of the handler type (§4.7.1). A return type
+// written on the fn is the place to widen, so the report points there.
+fn tc_fr_report_handler(v: Int, want: Int, got: Int, admits: List[Str], got_row: List[Str], slot: FnRowSlot) ! TypeCheck.Resolve, Diag.Report {
+    let eff = ty_pool.get(want).unwrap().name
+    let mut fixed: List[Str] = []
+    for e in admits { fixed.push(e) }
+    for e in got_row {
+        if !fixed.contains(e) { fixed.push(e) }
+    }
+    let w_text = tc_fr_handler_text(eff, admits, v)
+    let g_text = tc_fr_handler_text(ty_pool.get(got).unwrap().name, got_row, v)
+    let fix_text = tc_fr_handler_text(eff, fixed.sort(), v)
+    let mut shown: List[Str] = []
+    for e in got_row { shown.push(tc_effect_spelling_at(e, v)) }
+    let notes = ["the operations of this handler perform `{shown.join(", ")}` outside the handler"]
+    let label = "expected `{w_text}`, found `{g_text}`"
+    let help = "write the clause row in {tc_fr_slot_subject(slot)}: `{fix_text}`"
+    let decl = slot.decl
+    let named = decl >= 0 && node_kind(decl) == NodeKind.FnDef && (node_name(decl) == slot.owner || slot.owner.ends_with("_{node_name(decl)}"))
+    let ann = if slot.kind == FR_SLOT_RETURN && named { node_type_ann(decl) } else { -1 }
+    let (line, col, end_line, end_col) = if ann >= 0 { node_written_span(ann) } else { (0, 0, 0, 0) }
+    // The fix replaces the whole annotation, so it fits only one that is the handler type.
+    let is_handler = line > 0 && diag_source_line(diag_file_for_node(ann), line).byte_slice(col - 1, col + 7) == "Handler["
+    if is_handler {
+        diag_error_span_label_at_notes("TypeError", TYPE_ERROR, "mismatched types", ann, line, col, if end_line == line { end_col } else { 0 }, label, help, notes)
+        diag_set_last_fix_at("write the clause row", fix_text, line, col, end_line, end_col)
+        return
+    }
+    diag_error_span_label_at_notes("TypeError", TYPE_ERROR, "mismatched types", v, node_line(v), node_col(v), 0, label, help, notes)
 }
 
 // A row deeper in the value's type that does not fit: in a type argument, or in a parameter

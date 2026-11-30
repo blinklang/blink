@@ -292,10 +292,11 @@ fn main() {
     compile_test_helpers.expect_contains(out, "`show`", "the diagnostic names the method")
 }
 
-// An operation body runs over the handler it was installed on (§4.7.1), so its calls to the
-// effect it handles reach that outer handler. A handler factory does not declare that effect.
+// A forward in an operation body reaches the handler in force at the `with` (§4.7.1), so the
+// effect goes in the clause row of the handler type, and the `with` is charged for it. The
+// factory only builds the handler, so it declares no effect.
 test "a handler clause may call its own effect without the enclosing fn declaring it" {
-    let src = with_tattle(#"fn doubled() -> Handler[Tattle.Note] {
+    let src = with_tattle(#"fn doubled() -> Handler[Tattle.Note ! Tattle.Note] {
     handler Tattle.Note {
         fn emit() -> Int { default.emit() * 2 }
     }
@@ -312,6 +313,8 @@ fn main() {
     compile_test_helpers.expect_compiles_clean(out, "the clause holds the effect its handler handles")
 }
 
+// The sibling call goes in the clause row too, and the `with` must hold it: a fn whose row
+// has only the handled sub-effect cannot install the handler.
 test "a handler clause calling a sibling sub-effect still needs it declared" {
     let src = #"effect Pair {
     effect Left {
@@ -321,16 +324,19 @@ test "a handler clause calling a sibling sub-effect still needs it declared" {
         fn right() -> Int
     }
 }
-fn lefty() -> Handler[Pair.Left] {
+fn lefty() -> Handler[Pair.Left ! Pair.Right] {
     handler Pair.Left {
         fn left() -> Int { pair.right() }
     }
 }
+fn run() -> Int ! Pair.Left {
+    with lefty() {
+        pair.left()
+    }
+}
 fn main() {
     with handler Pair { fn left() -> Int { 1 } fn right() -> Int { 2 } } {
-        with lefty() {
-            io.println("{pair.left()}")
-        }
+        io.println("{run()}")
     }
 }
 "#
@@ -381,4 +387,289 @@ test "a derived body calling a sibling sub-effect is E0557" {
 test "a derived body calling a fn that declares IO is E0557" {
     let out = compile_test_helpers.compile_and_capture(derived_src("shout()"), "undeclared_effect_derived_io")
     compile_test_helpers.expect_error(out, "E0557", "an op signature declares no effects")
+}
+
+// The clause row of a handler (§4.7.1) holds what its op bodies perform outside the handler:
+// the calls they make, `default.op`, and each primitive op the handler omits. The `with` that
+// installs the handler is charged for that row, and a handler type spells it as `Handler[E ! R]`.
+fn ledger_src(body: Str) -> Str {
+    let head = #"effect Ledger {
+    effect Read {
+        fn get() -> Int
+    }
+    effect Write {
+        fn put(n: Int)
+    }
+}
+"#
+    "{head}{body}"
+}
+
+test "an op the handler omits charges the with that installs it" {
+    let src = ledger_src(#"fn reads_only() -> Int ! Ledger.Read {
+    with handler Ledger { fn get() -> Int { 1 } } {
+        ledger.get()
+    }
+}
+fn main() {
+    with handler Ledger { fn get() -> Int { 1 } fn put(_n: Int) { } } {
+        io.println("{reads_only()}")
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_omitted_op")
+    compile_test_helpers.expect_error(out, "E0500", "the omitted put forwards to Ledger.Write")
+    compile_test_helpers.expect_contains(out, "this handler performs `Ledger.Write` outside the handler", "the with names the row effect")
+    compile_test_helpers.expect_contains(out, "an omitted operation forwards to the enclosing handler", "the head is labelled")
+    compile_test_helpers.expect_contains(out, "\"line\":10", "the report points at the with")
+}
+
+test "a handler whose clauses perform an effect twice is reported once at its with" {
+    let src = ledger_src(#"fn twice() -> Int {
+    with handler Ledger.Read {
+        fn get() -> Int {
+            io.println("a")
+            io.println("b")
+            1
+        }
+    } {
+        ledger.get()
+    }
+}
+fn main() {
+    with handler Ledger { fn get() -> Int { 1 } fn put(_n: Int) { } } {
+        io.println("{twice()}")
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_reported_once")
+    compile_test_helpers.expect_error(out, "E0500", "twice lacks IO.Print")
+    assert_eq(out.split("\"code\":\"E0500\"").len(), 2)
+    assert_eq(out.split("this call performs `IO.Print` outside the handler").len(), 3)
+}
+
+test "a factory whose return type leaves out the clause row is a type error with a fix" {
+    let src = ledger_src(#"fn mk() -> Handler[Ledger.Read] {
+    handler Ledger.Read {
+        fn get() -> Int { default.get() + 1 }
+    }
+}
+fn main() {
+    with handler Ledger { fn get() -> Int { 1 } fn put(_n: Int) { } } {
+        with mk() { io.println("{ledger.get()}") }
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_factory_mismatch")
+    compile_test_helpers.expect_error(out, "E0300", "default.get puts Ledger.Read in the clause row")
+    compile_test_helpers.expect_contains(out, "Handler[Ledger.Read ! Ledger.Read]", "the fix writes the clause row")
+    compile_test_helpers.expect_contains(out, "write the clause row", "the fix is a machine fix")
+}
+
+test "a handler type that spells its clause row builds and runs" {
+    let src = ledger_src(#"fn mk() -> Handler[Ledger.Read ! Ledger.Read] {
+    handler Ledger.Read {
+        fn get() -> Int { default.get() + 1 }
+    }
+}
+fn read_through(h: Handler[Ledger.Read ! Ledger.Read]) -> Int ! Ledger.Read {
+    with h { ledger.get() }
+}
+fn main() {
+    with handler Ledger { fn get() -> Int { 41 } fn put(_n: Int) { } } {
+        io.println("{read_through(mk())}")
+    }
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "clause_row_spelled_runs")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "42\n")
+}
+
+test "a handler type with the clause row _ is an error" {
+    let src = ledger_src(#"fn wild(h: Handler[Ledger ! _]) -> Int ! Ledger {
+    with h { ledger.get() }
+}
+fn main() {
+    with handler Ledger { fn get() -> Int { 1 } fn put(_n: Int) { } } {
+        io.println("{wild(handler Ledger { fn get() -> Int { 2 } fn put(_n: Int) { } })}")
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_wildcard")
+    compile_test_helpers.expect_contains(out, "RowSlotMismatch", "a handler row is never read from a _")
+    compile_test_helpers.expect_contains(out, "a handler type with the clause row `_` is not supported", "the report says why")
+}
+
+test "a handler chosen by an if charges its with for the row of each branch" {
+    let src = ledger_src(#"fn pick(c: Bool) -> Int {
+    let h = if c {
+        handler Ledger.Read { fn get() -> Int { 1 } }
+    } else {
+        handler Ledger.Read {
+            fn get() -> Int {
+                io.println("b")
+                2
+            }
+        }
+    }
+    with h { ledger.get() }
+}
+fn main() {
+    io.println("{pick(true)}")
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_if_join")
+    compile_test_helpers.expect_error(out, "E0500", "the else branch puts IO.Print in the row")
+    compile_test_helpers.expect_contains(out, "handler `h` performs `IO.Print` outside the handler", "the with names the joined row")
+}
+
+test "a handler chosen by a match charges its with for the row of each arm" {
+    let src = ledger_src(#"fn pick(c: Bool) -> Int {
+    let h = match c {
+        true => handler Ledger.Read { fn get() -> Int { 1 } }
+        false => handler Ledger.Read {
+            fn get() -> Int {
+                io.println("b")
+                2
+            }
+        }
+    }
+    with h { ledger.get() }
+}
+fn main() {
+    io.println("{pick(true)}")
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_match_join")
+    compile_test_helpers.expect_error(out, "E0500", "the false arm puts IO.Print in the row")
+}
+
+test "a projected handler keeps its clause row" {
+    let src = ledger_src(#"fn read_with(h: Handler[Ledger.Read]) -> Int ! Ledger.Read {
+    with h { ledger.get() }
+}
+fn main() {
+    let whole = handler Ledger {
+        fn get() -> Int {
+            io.println("get")
+            1
+        }
+        fn put(_n: Int) { }
+    }
+    with handler Ledger { fn get() -> Int { 1 } fn put(_n: Int) { } } {
+        io.println("{read_with(whole)}")
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_projection")
+    compile_test_helpers.expect_error(out, "E0300", "the parameter type drops IO.Print")
+    compile_test_helpers.expect_contains(out, "Handler[Ledger.Read ! IO.Print]", "the help writes the row in the projected type")
+}
+
+test "the clause row fix is offered only where the annotation is the handler type" {
+    let src = ledger_src(#"fn mk() -> Option[Handler[Ledger.Read]] {
+    Some(handler Ledger.Read {
+        fn get() -> Int {
+            io.println("get")
+            1
+        }
+    })
+}
+fn main() {
+    let _ = mk()
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_option_no_fix")
+    compile_test_helpers.expect_error(out, "E0300", "the Option element drops IO.Print")
+    compile_test_helpers.expect_contains(out, "write the clause row in the return type of `mk`: `Handler[Ledger.Read ! IO.Print]`", "the help names the row")
+    assert(!out.contains("\"fix\":"), "a fix would replace the whole Option annotation: {out}")
+}
+
+test "an impl method that builds a handler gets the clause row fix" {
+    let src = ledger_src(#"type Maker { n: Int }
+impl Maker {
+    fn make(self) -> Handler[Ledger.Read] {
+        let n = self.n
+        handler Ledger.Read {
+            fn get() -> Int {
+                io.println("get")
+                n
+            }
+        }
+    }
+}
+fn main() {
+    let _ = Maker { n: 1 }.make()
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_method_fix")
+    compile_test_helpers.expect_error(out, "E0300", "the method return type drops IO.Print")
+    compile_test_helpers.expect_contains(out, "\"action\":\"write the clause row\"", "the method gets the machine fix")
+}
+
+test "each omitted-op label is shown once for a handler that omits several effects" {
+    let src = #"fn quiet() -> Int {
+    with handler IO {
+        fn print(_m: Str) { }
+    } {
+        io.println("x")
+        1
+    }
+}
+fn main() {
+    io.println("{quiet()}")
+}
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_label_once")
+    compile_test_helpers.expect_error(out, "E0500", "the omitted IO ops forward")
+    assert_eq(out.split("an omitted operation forwards to the enclosing handler").len(), 2)
+}
+
+test "a pure fn that installs a handler with a clause row is a purity error" {
+    let src = ledger_src(#"@pure
+fn quiet() -> Int {
+    with handler Ledger.Read {
+        fn get() -> Int {
+            io.println("get")
+            1
+        }
+    } {
+        ledger.get()
+    }
+}
+fn main() {
+    io.println("{quiet()}")
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_pure")
+    compile_test_helpers.expect_error(out, "E1307", "a pure fn may hold no row")
+    assert(!out.contains("\"code\":\"E0500\""), "no add-effect report for a pure fn: {out}")
+}
+
+test "a derived body that installs a handler with a clause row is E0557" {
+    let src = ledger_src(#"effect Shop {
+    effect Q {
+        fn base() -> Int
+        fn twice() -> Int {
+            with handler Ledger.Read {
+                fn get() -> Int {
+                    io.println("get")
+                    1
+                }
+            } {
+                ledger.get() + shop.base()
+            }
+        }
+    }
+}
+fn main() {
+    with handler Shop { fn base() -> Int { 1 } } {
+        io.println("{shop.twice()}")
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "clause_row_derived")
+    compile_test_helpers.expect_error(out, "E0557", "a derived body holds only its own effect")
+    assert(!out.contains("\"code\":\"E0500\""), "no add-effect report for a derived body: {out}")
 }
