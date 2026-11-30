@@ -126,3 +126,74 @@ test "to_json through a Serialize bound takes no arguments" {
         "_dtbpi_ser_call_arity")
     compile_test_helpers.expect_contains(out, "method `T.to_json` expects 0 argument(s), got 1", "to_json through a bound refuses an argument")
 }
+
+// §3.6.2 has one Type Mapping, so a built-in value written through a bound and the same value
+// written as a derived field give the same text. The row line is built from the value lines.
+test "to_json through a Serialize bound writes a built-in value as a derived field writes it" {
+    let r = compile_test_helpers.compile_and_run(
+        "@derive(Serialize)\ntype P \{ a: Int }\n\n@derive(Serialize)\ntype Row \{\n    i: Int\n    f: Float\n    b: Bool\n    s: Str\n    c: Char\n    u: U8\n    o: Option[Int]\n    n: Option[Int]\n    l: List[Int]\n    lp: List[Option[P]]\n    r: Result[Int, Str]\n    e: Result[Int, Str]\n}\n\nfn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let none: Option[Int] = None\n    let u: U8 = 200\n    let ok: Result[Int, Str] = Ok(7)\n    let err: Result[Int, Str] = Err(\"busy\")\n    let lp: List[Option[P]] = [Some(P \{ a: 1 }), None]\n    io.println(enc(5))\n    io.println(enc(1.5))\n    io.println(enc(true))\n    io.println(enc(\"a\\\"b\"))\n    io.println(enc('q'))\n    io.println(enc(u))\n    io.println(enc(Some(1)))\n    io.println(enc(none))\n    io.println(enc([1, 2]))\n    io.println(enc(lp))\n    io.println(enc(ok))\n    io.println(enc(err))\n    io.println(enc(Row \{ i: 5, f: 1.5, b: true, s: \"a\\\"b\", c: 'q', u: u, o: Some(1), n: none, l: [1, 2], lp: lp, r: ok, e: err }))\n}\n",
+        "_dtbpi_ser_builtin")
+    assert_eq(r.exit_code, 0)
+    let want = ["5", "1.5", "true", "\"a\\\"b\"", "\"q\"", "200", "1", "null", "[1,2]", "[\{\"a\":1},null]", "\{\"Ok\":7}", "\{\"Err\":\"busy\"}"]
+    let names = ["i", "f", "b", "s", "c", "u", "o", "n", "l", "lp", "r", "e"]
+    let lines = r.out.trim().split("\n")
+    assert_eq(lines.len(), want.len() + 1)
+    let mut members: List[Str] = []
+    let mut i = 0
+    while i < want.len() {
+        assert_eq(lines.get(i).unwrap(), want.get(i).unwrap())
+        members.push("\"{names.get(i).unwrap()}\":{want.get(i).unwrap()}")
+        i = i + 1
+    }
+    let inner = members.join(",")
+    assert_eq(lines.get(want.len()).unwrap(), "\{{inner}}")
+}
+
+test "to_json through a Serialize bound reaches a built-in value through a second generic fn" {
+    let r = compile_test_helpers.compile_and_run(
+        "fn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn enc2[T: Serialize](x: T) -> Str \{ enc(x) }\n\nfn main() \{\n    io.println(enc2([Some(3), None]))\n    io.println(enc2(Some(Some(4))))\n    let inner: Option[Int] = None\n    io.println(enc2(Some(inner)))\n}\n",
+        "_dtbpi_ser_builtin_fwd")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), "[3,null]\n4\nnull")
+}
+
+// No type here derives Serialize, so nothing but the bound call reaches the string and number
+// writers. The call sits in an if arm, in an interpolation and behind an alias.
+test "to_json through a Serialize bound builds a built-in value in a program with no derive" {
+    let r = compile_test_helpers.compile_and_run(
+        "type Ids = List[Int]\n\nfn pick[T: Serialize](x: T, b: Bool) -> Str \{\n    if b \{ x.to_json() } else \{ \"n\" }\n}\n\nfn twice[T: Serialize](x: T) -> Str \{ \"\{x.to_json()}|\{x.to_json()}\" }\n\nfn main() \{\n    let ids: Ids = [4, 5]\n    let q: List[Result[Int, Option[Str]]] = [Err(None), Err(Some(\"x\\n\")), Ok(-3)]\n    io.println(pick(\"a\\\"b\", true))\n    io.println(pick(2.5, false))\n    io.println(twice('q'))\n    io.println(twice(2.5))\n    io.println(pick(ids, true))\n    io.println(pick(q, true))\n}\n",
+        "_dtbpi_ser_builtin_noderive")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), "\"a\\\"b\"\nn\n\"q\"|\"q\"\n2.5|2.5\n[4,5]\n[\{\"Err\":null},\{\"Err\":\"x\\n\"},\{\"Ok\":-3}]")
+}
+
+// The writer of an Option holds the receiver in a local, so the receiver must still run only
+// where the expression reaches it.
+test "to_json through a Serialize bound keeps a short-circuit receiver unrun" {
+    let r = compile_test_helpers.compile_and_run(
+        "fn g() -> Option[Int] ! IO \{\n    io.println(\"g ran\")\n    Some(1)\n}\n\nfn f[T: Serialize](k: fn() -> T ! IO, b: Bool) -> Bool ! IO \{ b && k().to_json() == \"1\" }\n\nfn w[T: Serialize](k: fn() -> T ! IO) ! IO \{\n    let mut n = 0\n    while n < 2 && k().to_json() == \"1\" \{\n        n = n + 1\n    }\n    io.println(\"n=\{n}\")\n}\n\nfn main() ! IO \{\n    io.println(\"\{f(g, false)}\")\n    io.println(\"\{f(g, true)}\")\n    w(g)\n}\n",
+        "_dtbpi_ser_builtin_order")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), "false\ng ran\ntrue\ng ran\ng ran\nn=2")
+}
+
+test "a Map fails a Serialize bound at check" {
+    let out = compile_test_helpers.compile_and_capture(
+        "fn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let m: Map[Str, Int] = Map()\n    io.println(enc(m))\n}\n",
+        "_dtbpi_ser_map")
+    compile_test_helpers.expect_error(out, "E0306", "Map[Str, Int] fails T: Serialize")
+}
+
+test "a fn value fails a Serialize bound at check" {
+    let out = compile_test_helpers.compile_and_capture(
+        "fn one() -> Int \{ 1 }\n\nfn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    io.println(enc(one))\n}\n",
+        "_dtbpi_ser_fn")
+    compile_test_helpers.expect_error(out, "E0306", "a fn type fails T: Serialize")
+}
+
+test "a U64 fails a Serialize bound at check" {
+    let out = compile_test_helpers.compile_and_capture(
+        "fn enc[T: Serialize](x: T) -> Str \{ x.to_json() }\n\nfn main() \{\n    let h: U64 = 5\n    io.println(enc(h))\n}\n",
+        "_dtbpi_ser_u64")
+    compile_test_helpers.expect_error(out, "E0306", "U64 fails T: Serialize")
+}
