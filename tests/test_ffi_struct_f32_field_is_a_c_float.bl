@@ -1,0 +1,101 @@
+// An F32 is a C float (sections/07 §9.1 *Signature Types*). In an @ffi.struct the field must
+// take four bytes, so the field after it sits where the C struct puts it, and a value written
+// from either side keeps every bit, a signaling NaN included. A double in its place would move
+// the next field and widen the value, which quiets the NaN. Each row builds and runs on both
+// build paths and checks what the program prints.
+import std.process.{ChildEnd, ProcessResult, ChildLimits}
+import std.time.{Duration}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd], limits: ChildLimits { timeout: Some(Duration.seconds(300)) }).unwrap()
+}
+
+let MANIFEST = "[package]\nname = \"fsample\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nsample = \{ type = \"vendored\", path = \"vendor/sample.c\", headers = [\"sample.h\"] \}\n"
+
+let HEADER = "#ifndef SAMPLE_H\n#define SAMPLE_H\n#include <stdint.h>\nstruct sample \{ float gain; int32_t after; };\nint32_t sample_after(struct sample *s);\nuint32_t sample_gain_bits(struct sample *s);\nvoid sample_put_bits(struct sample *s, uint32_t bits);\nfloat sample_gain(struct sample *s);\n#endif\n"
+
+let SOURCE = "#include <string.h>\n#include \"sample.h\"\nint32_t sample_after(struct sample *s) \{ return s->after; }\nuint32_t sample_gain_bits(struct sample *s) \{ uint32_t u; memcpy(&u, &s->gain, 4); return u; }\nvoid sample_put_bits(struct sample *s, uint32_t bits) \{ memcpy(&s->gain, &bits, 4); s->after = 91; }\nfloat sample_gain(struct sample *s) \{ return s->gain; }\n"
+
+fn project(source: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_ffi_f32_field.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src {dir}/vendor")
+    fs.write("{dir}/blink.toml", MANIFEST).unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/vendor/sample.h", HEADER).unwrap()
+    fs.write("{dir}/vendor/sample.c", SOURCE).unwrap()
+    fs.write("{dir}/src/main.bl", source).unwrap()
+    dir
+}
+
+// The corpus exports module filters that make each build one unit, so the run drops them:
+// --per-module must reach the per-module path.
+fn blink_in(dir: Str, cmd: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B {cmd} < /dev/null")
+}
+
+fn diag(r: ProcessResult) -> Str {
+    "exit {r.end}\nstdout:\n{r.out}\nstderr:\n{r.err_out}"
+}
+
+fn runs_and_prints(source: Str, want: Str) ! FS.Write, Process.Spawn, IO.Print {
+    let dir = project(source)
+    let pm = blink_in(dir, "run --per-module src/main.bl")
+    let one = blink_in(dir, "run --no-per-module src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(pm.end, ChildEnd.Exited(0), "--per-module: {diag(pm)}")
+    assert_eq(pm.out.trim(), want, "--per-module: {diag(pm)}")
+    assert_eq(one.end, ChildEnd.Exited(0), "--no-per-module: {diag(one)}")
+    assert_eq(one.out.trim(), want, "--no-per-module: {diag(one)}")
+}
+
+fn bindings() -> Str {
+    #"@ffi.struct(header: "sample.h", name: "sample")
+type Sample { gain: F32, after: I32 }
+
+@ffi("sample", "sample_after", header: "sample.h")
+@trusted(audit: "T1")
+fn sample_after(s: Ptr[Sample]) -> I32 ! () {}
+
+@ffi("sample", "sample_gain_bits", header: "sample.h")
+@trusted(audit: "T1")
+fn sample_gain_bits(s: Ptr[Sample]) -> U32 ! () {}
+
+@ffi("sample", "sample_put_bits", header: "sample.h")
+@trusted(audit: "T1")
+fn sample_put_bits(s: Ptr[Sample], bits: U32) ! () {}
+
+@ffi("sample", "sample_gain", header: "sample.h")
+@trusted(audit: "T1")
+fn sample_gain(s: Ptr[Sample]) -> F32 ! () {}
+"#
+}
+
+// 2141192193 is 0x7FA00001, a binary32 signaling NaN.
+test "an F32 field written in Blink is a C float, and the field after it is where C puts it" {
+    let src = bindings().concat(#"
+fn main() {
+    with ffi.scope() as s {
+        let p = s.alloc[Sample]()
+        let bits: U32 = 2141192193
+        p.gain.write(F32.from_bits(bits))
+        p.after.write(77)
+        io.println("{sample_after(p)} {sample_gain_bits(p)}")
+    }
+}
+"#)
+    runs_and_prints(src, "77 2141192193")
+}
+
+test "an F32 field written in C reads back in Blink with every bit" {
+    let src = bindings().concat(#"
+fn main() {
+    with ffi.scope() as s {
+        let p = s.alloc[Sample]()
+        let bits: U32 = 2141192193
+        sample_put_bits(p, bits)
+        io.println("{p.gain.read().to_bits()} {p.after.read()} {sample_gain(p).to_bits()}")
+    }
+}
+"#)
+    runs_and_prints(src, "2141192193 91 2141192193")
+}

@@ -3727,6 +3727,24 @@ static inline int blink_float_is_sign_negative(double v) {
     return (int)(blink_float_to_bits(v) >> 63);
 }
 
+/* The F32 forms at binary32. A float is never widened to double on the way, since the
+   conversion quiets a signaling NaN. */
+static inline uint32_t blink_f32_to_bits(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+static inline float blink_f32_from_bits(uint32_t u) {
+    float v;
+    memcpy(&v, &u, sizeof v);
+    return v;
+}
+
+static inline int blink_f32_is_sign_negative(float v) {
+    return (int)(blink_f32_to_bits(v) >> 31);
+}
+
 BLINK_RT_FN int blink_str_contains(const char* s, const char* needle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_str_contains(const char* s, const char* needle) {
