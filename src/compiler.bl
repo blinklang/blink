@@ -5,7 +5,7 @@ import builtin_effects.{builtin_effect_handle, builtin_op_roots}
 import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_is_module_used, tc_main_module_has_duplicates, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
-    diag_set_last_fix, diag_set_last_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
+    diag_set_last_fix, diag_set_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
     diag_source_file, diag_module_files, embedded_inner_key,
     diag_error_at, diag_file_for_node, diag_warn_in_file_notes, SHADOWED_DEPENDENCY,
     diag_emit_in_file, diag_error_in_file_label_notes, diag_error_no_loc_notes, diag_entries, diag_entry_count, diag_ice_count, diag_cutoff_count,
@@ -673,37 +673,36 @@ fn dots_to_slashes(s: Str) -> Str {
     s.replace(".", "/")
 }
 
-fn module_ann_in(anns_sl: Int) -> Int ! State {
+fn push_module_anns(anns_sl: Int, out: List[Int]) ! State {
     if anns_sl == -1 {
-        return -1
+        return
     }
     let mut ai = 0
     while ai < sublist_length(anns_sl) {
         let ann = sublist_get(anns_sl, ai)
         if node_name(ann) == "module" {
-            return ann
+            out.push(ann)
         }
         ai = ai + 1
     }
-    -1
 }
 
-// The parser attaches a file-level annotation to whichever top-level declaration comes first,
-// so every declaration kind that can carry one is probed.
-fn find_module_annotation(prog: Int) -> Int ! State {
-    let on_prog = module_ann_in(node_handlers(prog))
-    if on_prog != -1 {
-        return on_prog
-    }
-    for sl in [node_params(prog), node_fields(prog), node_arms(prog), node_stmts(prog)] {
-        if sl != -1 && sublist_length(sl) > 0 {
-            let ann = module_ann_in(node_handlers(sublist_get(sl, 0)))
-            if ann != -1 {
-                return ann
+// Every `@module` of the file, on the program or on any top-level item, in source order.
+fn module_annotations(prog: Int) -> List[Int] ! State {
+    let mut out: List[Int] = []
+    push_module_anns(node_handlers(prog), out)
+    for sl in [node_params(prog), node_fields(prog), node_arms(prog), node_stmts(prog), node_methods(prog), node_args(prog), node_captures(prog)] {
+        if sl != -1 {
+            let mut i = 0
+            while i < sublist_length(sl) {
+                push_module_anns(node_handlers(sublist_get(sl, i)), out)
+                i = i + 1
             }
         }
     }
-    -1
+    out.sort_by(fn(a: Int, b: Int) -> Ordering {
+        if node_line(a) != node_line(b) { node_line(a).cmp(node_line(b)) } else { node_col(a).cmp(node_col(b)) }
+    })
 }
 
 fn module_ann_arg(ann: Int) -> Str ! State {
@@ -722,16 +721,23 @@ fn module_ann_arg(ann: Int) -> Str ! State {
 // only when the argument is the path's last segment: any other argument shows the author
 // wanted a module the file cannot be, and a delete does not give them that.
 pub fn reject_module_annotation(prog: Int, source: Str, module_name: Str) ! State, Diag.Report {
-    let ann = find_module_annotation(prog)
-    if ann == -1 {
-        return
+    for ann in module_annotations(prog) {
+        reject_one_module_annotation(ann, source, module_name)
     }
+}
+
+fn reject_one_module_annotation(ann: Int, source: Str, module_name: Str) ! State, Diag.Report {
     let line = node_line(ann)
     let col = node_col(ann)
     let one_line = node_end_line(ann) == line
     let end_col = if one_line { node_end_col(ann) } else { 0 }
+    let before_count = diag_entry_count()
     diag_error_span_at_notes("InvalidModuleAnnotation", INVALID_MODULE_ANNOTATION, "`@module` is removed", ann, line, col, end_col, "this file is module `{module_name}`; delete the annotation", [])
-    if !one_line || module_ann_arg(ann) != leaf_module_name(module_name) {
+    let arg = module_ann_arg(ann)
+    if !one_line || arg != leaf_module_name(module_name) {
+        if arg != "" && arg != module_name && diag_entry_count() > before_count {
+            diag_add_help_line(before_count, "to put its items in module `{arg}`, re-export them there: `pub import {module_name}`")
+        }
         return
     }
     let text = match source.split("\n").get(line - 1) {
@@ -741,14 +747,14 @@ pub fn reject_module_annotation(prog: Int, source: Str, module_name: Str) ! Stat
     let before = text.byte_slice(0, col - 1)
     let after = text.byte_slice(end_col - 1, text.byte_len())
     if before.trim() == "" && after.trim() == "" {
-        diag_set_last_fix_at("delete the annotation", "", line, 1, line + 1, 1)
+        diag_set_fix_at(before_count, "delete the annotation", "", line, 1, line + 1, 1)
         return
     }
     let mut stop = end_col - 1
     while stop < text.byte_len() && (text.byte_at(stop) == 32 || text.byte_at(stop) == 9) {
         stop = stop + 1
     }
-    diag_set_last_fix_at("delete the annotation", "", line, col, line, stop + 1)
+    diag_set_fix_at(before_count, "delete the annotation", "", line, col, line, stop + 1)
 }
 
 // The module an entry file is: its path under src/ with dots for slashes, else its stem.
@@ -762,19 +768,38 @@ pub fn entry_module_name(file_path: Str, src_root: Str) -> Str {
     no_ext.replace("/", ".")
 }
 
-// The .bl files under `dir`, as paths relative to `root`, in no set order. Each dir it lists
-// is a recorded input: a file added there can change the help.
-fn scan_bl_files(root: Str, rel_dir: Str, out: List[Str]) ! State, FS.Read {
+// Whether `name` can be one segment of an import path: a letter or `_`, then letters, digits
+// and `_`.
+fn is_module_segment(name: Str) -> Bool {
+    if name.byte_len() == 0 { return false }
+    let mut i = 0
+    while i < name.byte_len() {
+        let b = name.byte_at(i).to_int()
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !alpha && (i == 0 || b < 48 || b > 57) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// The .bl files under `dir` that an import can name, as paths relative to `root`, in no set
+// order: the help gives an import, so a file or dir whose name is no module segment is left
+// out. Each dir it lists is a recorded input: a file added there can change the help.
+// `seen` holds the real path of each directory read, so a link back up the tree ends the walk.
+fn scan_bl_files(root: Str, rel_dir: Str, out: List[Str], seen: List[Str]) ! State, FS.Read {
     let dir = path_join(root, rel_dir)
+    let real = build_fs.real_path(dir) ?? dir
+    if seen.contains(real) { return }
+    seen.push(real)
     let names = build_fs.list_or_empty(dir)
     loaded_inputs.scanned_dirs.push(dir)
     loaded_inputs.scanned_listings.push(names.sort().join("\n"))
     for name in names.sort() {
         let rel = if rel_dir == "" { name } else { "{rel_dir}/{name}" }
         if name.ends_with(".bl") {
-            out.push(rel)
-        } else if !name.starts_with(".") && build_fs.path_is_dir(path_join(root, rel)) {
-            scan_bl_files(root, rel, out)
+            if is_module_segment(name.byte_slice(0, name.byte_len() - 3)) { out.push(rel) }
+        } else if is_module_segment(name) && build_fs.path_is_dir(path_join(root, rel)) {
+            scan_bl_files(root, rel, out, seen)
         }
     }
 }
@@ -827,7 +852,7 @@ pub fn add_sibling_decl_help() ! State, Lex.Tokenize, Parse, Diag.Report, FS.Rea
         let file = diag_file_for_node(call.node)
         if !file.starts_with(root) { continue }
         if !scanned {
-            scan_bl_files(root, "", rels)
+            scan_bl_files(root, "", rels, [])
             rels = rels.sort()
             scanned = true
         }
