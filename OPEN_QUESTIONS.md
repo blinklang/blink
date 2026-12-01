@@ -430,6 +430,7 @@ Not blocking v1. Revisit after core language is stable.
 | Information flow tracking | Taint tracking via effect provenance. `Template[C]` covers injection for v1 | v2 roadmap |
 | Row polymorphism | May be needed for effect internals | Effect system battle-tested |
 | Higher-kinded types | Only if needed for effect abstractions | v2 if at all |
+| Operations on `Async` (a handler for spawned tasks) | v1 makes `async.spawn` and `async.scope` core primitives, and `Async` has no handler (E0545). A handler that runs tasks in order or in a test needs four things first: the handler seal at the spawn site, a join operation, operations that can resume, and the move of `async.scope` to a `Scoped` type (§4.7.2). The change breaks no v1 program. See [decisions/async-spawn-core-primitive.md](decisions/async-spawn-core-primitive.md) | v2 roadmap, when the four preconditions exist |
 
 ---
 

@@ -183,7 +183,7 @@ effect Process {
 
 effect State          // reads or writes module-level `let mut` (leaf effect: no operations, no handler, §4.16)
 
-effect Async          // spawn and join concurrent tasks (§4.13)
+effect Async          // suspends, spawns or joins tasks (leaf effect: no operations, no handler in v1, §4.13)
 
 ```
 
@@ -344,8 +344,8 @@ error[UnknownEffect]: unknown effect `Log`
 
 | Kind | Meaning | Built-in effects |
 |---|---|---|
-| Interface effect | Only a handler implements it. No foreign call has it as its effect. | `DB`, `Crypto`, `Async` |
-| World effect | Something outside the program does it: the host, the file system, the network, the clock. | `FS`, `Net`, `IO`, `Env`, `Time`, `Rand`, `Process`, `State`, `Arena` |
+| Interface effect | Only a handler implements it. No foreign call has it as its effect. | `DB`, `Crypto` |
+| World effect | Something outside the program does it: the host, the file system, the network, the clock, the task scheduler. | `FS`, `Net`, `IO`, `Env`, `Time`, `Rand`, `Process`, `State`, `Arena`, `Async` |
 
 A user-declared effect (§4.12) is an interface effect. `Arena` is built in but is not in the reserved list below; §5.2 defines it. The row of an `@ffi` decl names world effects only, because a foreign call does not run through a handler (§4.5, *Proven and assumed rows*). A row that names `DB`, `Crypto`, a child of either, or a user-declared effect gets `ForeignRowNamesRoutingEffect` (W0553, §9.1, *Foreign Rows Inside a Built-in Effect's Handler*).
 
@@ -523,7 +523,8 @@ fn main() ! IO {
 | `Rand` | `rand` | `rand.int(Range[Int])`, `rand.float()`, `rand.bytes(Int)` (§4.4.7) |
 | `Crypto` / `Crypto.*` | `crypto` | `crypto.hash(...)`, `crypto.sign(...)`, `crypto.encrypt(...)`, `crypto.decrypt(...)`; a plain SHA-256 digest is the pure `Sha256.of` in `std.digest` and needs no effect |
 | `Process` / `Process.*` | `process` | `process.run(...)`, `process.spawn(...)`, `process.wait(...)`, `process.signal(...)`, `process.exec(...)`, `process.can_limit(...)` (§4.4.8) |
-| `Async` | `async` | `async.spawn(...)`, `async.scope(...)` (§4.13) |
+
+`State` and `Async` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
 
 The handle is always the lowercase form of the top-level effect name. Sub-effects do not create separate handles -- they control which *methods* on the handle are available. Declaring `! FS.Read` gives you the `fs` handle, but only `fs.read(...)`, `fs.list_dir(...)` and `fs.stat(...)` compile. Calling `fs.write(...)` with only `FS.Read` declared is a compile error:
 
@@ -576,7 +577,34 @@ Handles also enable the handler mechanism (section 4.7). Because all effect oper
 
 Rule 2 permits a second tier: a std function or method that has a row but is not a handle op, such as `udp_bind`, `unix_listen` and `tcp_connect` (§4.4.6), and `terminal_width` (§4.4.11). Rule 3 permits this only when no handle op made the value that the function consumes. The effect row gates a second-tier function as it gates a handle op, but no handler can intercept it (§4.10).
 
-**Every handle op is in a declaration.** Each op of a built-in handle (`io`, `fs`, `net`, `env`, `time`, `process`, `rand`, `crypto` and the others of §4.3) is an operation of an effect declared in §4.4. There is no other handle op, and no list of exceptions. A call `h.name(...)` where the effect of `h` declares no op `name` is E0505, whatever the runtime can do. State that has no declared op reaches a program only through a std function that has a row: the width of the terminal, a raw file descriptor, and the error code of the last call are such state. Std binds the runtime for that function with a foreign declaration (§9.1), and the row of the function is the row of that declaration. The function is second tier. So every handle op has a row that a program can name, also in the clause row of a handler (§4.7.1).
+**Every handle op is in a declaration.** Each op of a built-in handle (the handles of the §4.3 effects in the table above: `io`, `fs`, `db`, `net`, `env`, `time`, `rand`, `crypto` and `process`) is an operation of an effect declared in §4.4. The rule covers the handles of §4.3 effects only. The names in *Compiler-known names that are not handles* below are not handles, so the rule says nothing about them. There is no other handle op, and no list of exceptions. A call `h.name(...)` where the effect of `h` declares no op `name` is E0505, whatever the runtime can do. State that has no declared op reaches a program only through a std function that has a row: the width of the terminal, a raw file descriptor, and the error code of the last call are such state. Std binds the runtime for that function with a foreign declaration (§9.1), and the row of the function is the row of that declaration. The function is second tier. So every handle op has a row that a program can name, also in the clause row of a handler (§4.7.1).
+
+**Compiler-known names that are not handles.** Some compiler-known names use the `name.member(...)` form of a handle but are not handles. This is the full list:
+
+| Name | Forms | Rules |
+|---|---|---|
+| `async` | `async.spawn(f)` and `async.scope { ... }`, with the postfix `.await` on the `Handle[T]` that a spawn returns | §4.13 |
+| `channel` | `channel.new[T](buffer: N)` | §4.13 |
+| `trace` | `trace.log(channel, msg)` | §8.15.7 |
+| `ffi` | `ffi.scope()` and the other compiler-known functions of the `ffi` namespace | §9.1.1 |
+| `default` | `default.op(args)` in the body of a handler operation | §4.7.1 |
+
+The list is closed. A new name goes on it only by a change to this section. For each name on the list:
+
+- It is not a handle. Its forms are not handle ops, no effect declares them, and no handler can intercept them. The rule *Every handle op is in a declaration* does not apply to them.
+- A form is a call form. It is not a value. A read of `async`, `channel`, `trace` or `ffi`, or of one of their forms, with no call is `UndefinedVariable` (E0506), as a read of a handle is (§3c.4). `let f = async.spawn` is an example (§4.13 *A call form only*). `default` follows its own rule (E0544, §4.7.1).
+
+```blink
+fn work() -> Int { 21 * 2 }
+
+fn main() {
+    async.scope {
+        let h = async.spawn(work)    // OK: a call of the form
+        io.println("{h.await}")      // 42
+    }
+    let t = trace.log                // ERROR E0506: `trace` is not a value
+}
+```
 
 **A handle op has one call form.** A program calls a handle op through its handle: `handle.op(value, ...)`, as in `process.wait(child)` and `net.serve(server)`. A value that a handle op made is an argument. It is never the receiver. `v.op(...)` is a method call: it searches traits only (§3c.4 *Trait Method Lookup*) and never reaches a handler, also when `v` holds a value that a handle op made. So `child.wait()` is E0505 (UnresolvedMethod). This rule does not apply to `.await` (§4.13).
 
@@ -3839,9 +3867,9 @@ This is the one normative statement of these rules. §9.1 (*The Effect Row*, *`@
 
 ### 4.6 Effects on `main`
 
-`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State`, and those are the capabilities `main` holds. `main` also holds `State`, which has no handler (§4.16.1). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below).
+`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State` and `Async`, and those are the capabilities `main` holds. `main` also holds `State` and `Async`, which have no handler (§4.16.1, §4.13). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below).
 
-**A root holds the effects that the runtime installs a handler for, plus `State`.** `main` is a root. A test block (§2.20) is the other root. A test block holds every built-in effect that `main`'s root holds, plus `State`, so a test needs no `with` and no effect row for a built-in effect. The runner's seeded `Rand` handler (§8.10.4) is the root `Rand` handler of a test. A `with` in the body of `main` or of a test overrides a root handler for the calls in its block.
+**A root holds the effects that the runtime installs a handler for, plus `State` and `Async`.** `main` is a root. A test block (§2.20) is the other root. A test block holds every built-in effect that `main`'s root holds, plus `State` and `Async`, so a test needs no `with` and no effect row for a built-in effect. The runner's seeded `Rand` handler (§8.10.4) is the root `Rand` handler of a test. A `with` in the body of `main` or of a test overrides a root handler for the calls in its block.
 
 ```blink
 fn main() {
@@ -5422,7 +5450,7 @@ The effect system replaces several ad-hoc features that exist as separate mechan
 | Traditional Feature | Blink Replacement | How |
 |---|---|---|
 | `try`/`catch`/exceptions | `Result[T, E]` + `?` | Errors are values. No invisible control flow. Effect system is orthogonal to error handling. |
-| `async`/`await` | `! Async` effect | Concurrency is an effect. Functions that suspend declare it. Handlers provide the runtime (tokio-like, goroutine-like, etc.). |
+| `async`/`await` | `! Async` effect | Concurrency is an effect. Functions that suspend declare it. The runtime schedules the tasks; in v1 no handler replaces it (§4.13). |
 | Dependency injection | Effect handlers | `with postgres_handler(config) { ... }` replaces constructor injection, service locators, DI containers. |
 | Mocking / test doubles | Test handlers | `with mock_db(fixtures) { ... }` replaces mockito, unittest.mock, testdouble. |
 | IO monads (Haskell) | `! IO.*` effects | Same purity tracking without monadic syntax (`>>=`, `do` notation). Effects compose with `,`, not monad transformers. |
@@ -5698,7 +5726,7 @@ Only the declaration changes. Functions can then narrow their rows to `! Store.R
 
 **Standard library handlers:**
 
-The standard library ships default handlers for built-in effects (real filesystem, real network). It ships no database driver: a driver for `DB` comes from a package (§4.7.2). `State` is the exception: it has no handler, and the roots hold it (§4.16.1). `main` and each test block hold the built-in effects, so neither needs a `with` for one (§4.6, §2.20). User-defined effects have no default handler -- you must provide one. This is intentional: the compiler forces you to explicitly wire up your domain effects, making the architecture visible. A user-defined effect that reaches `main` or a test block with no `with` that discharges it is `UnhandledEffect` (E0539, §4.6 *Unhandled user effects*). No operation answers a default value: an operation that finds no handler at run time panics (§4.7.1 *Completeness and auto-delegation*).
+The standard library ships default handlers for built-in effects (real filesystem, real network). It ships no database driver: a driver for `DB` comes from a package (§4.7.2). `State` and `Async` are the exceptions: they have no handler, and the roots hold them (§4.16.1, §4.13). `main` and each test block hold the built-in effects, so neither needs a `with` for one (§4.6, §2.20). User-defined effects have no default handler -- you must provide one. This is intentional: the compiler forces you to explicitly wire up your domain effects, making the architecture visible. A user-defined effect that reaches `main` or a test block with no `with` that discharges it is `UnhandledEffect` (E0539, §4.6 *Unhandled user effects*). No operation answers a default value: an operation that finds no handler at run time panics (§4.7.1 *Completeness and auto-delegation*).
 
 ```blink
 fn main() {
@@ -5719,9 +5747,11 @@ Without user-defined effects, domain logic bleeds into generic IO. A function th
 
 ### 4.13 Concurrency as an Effect
 
-Concurrency in Blink is not a language keyword or a function color — it is an effect. The `Async` effect declares that a function may suspend, spawn concurrent tasks, or interact with the runtime scheduler. This means concurrency follows all the same rules as every other effect: declared in signatures, propagated through call graphs, swappable via handlers, constrained by module budgets.
+Concurrency in Blink is not a language keyword or a function color — it is an effect. The `Async` effect declares that a function may suspend, spawn concurrent tasks, or interact with the runtime scheduler. This means concurrency follows the row rules of every other effect: declared in signatures, propagated through call graphs, constrained by module budgets. Unlike most effects, `Async` has no handler in v1 (see *`Async` has no handler* below).
 
 **Core primitives:**
+
+These forms are compiler-known. They are not handle ops: `Async` is a leaf effect and declares no operations (§4.3). The `! Async` row gates each form, and no handler intercepts them (§4.4 *Compiler-known names that are not handles*).
 
 | Primitive | Purpose |
 |-----------|---------|
@@ -5746,6 +5776,122 @@ fn load_dashboard(user_id: UserId) -> Dashboard ! Async, Http {
 ```
 
 `async.spawn` returns a `Handle[T]` — an opaque value representing a running task. `handle.await` is a postfix keyword on a `Handle[T]`, not a method call. It is a suspension point: the current task suspends until the spawned task completes, and the expression has the result as its value. The compiler requires `! Async` in the function's effect declaration.
+
+**The type of a spawn.** For `f: fn() -> T ! r`, `async.spawn(f)` has the type `Handle[T]`, and it charges `Async + r` at the spawn site. So the fn that holds the spawn needs `Async` and each effect of `r` in its row, as for a direct call of `f`. If an effect of `r` is not in the row, the spawn is `UndeclaredEffect` (E0500). The rules of §2.8 also apply: a capture of a mutable root is E0650, and an `r` that contains `State` is E0651 (§4.16.6).
+
+```blink
+fn fetch(u: Str) -> Int ! Net { u.len() }
+
+fn count_one(u: Str) -> Int ! Async {
+    async.scope {
+        let h = async.spawn(fn() { fetch(u) })    // ERROR E0500: `Net` is not in the row
+        h.await
+    }
+}
+
+fn count_two(u: Str) -> Int ! Async, Net {
+    async.scope {
+        let h = async.spawn(fn() { fetch(u) })    // OK: `h` is a `Handle[Int]`; the spawn charges `Async + Net`
+        h.await
+    }
+}
+```
+
+```
+error[UndeclaredEffect]: `count_one` may not perform `Net`
+ --> src/count.bl:5:17
+  |
+5 |         let h = async.spawn(fn() { fetch(u) })    // ERROR E0500: `Net` is not in the row
+  |                 ^^^^^^^^^^^ the callback has the row `! Net`
+  |
+  = note: `Net` comes from `fetch` at src/count.bl:5:36, in this closure
+  = help: add `Net` to the row of `count_one`
+```
+
+**A call form only.** `async.spawn` is a call form. It is not a value, so a program cannot bind it, pass it or return it. A read of `async.spawn` with no call is `UndefinedVariable` (E0506), as for each name of §4.4 *Compiler-known names that are not handles*. The message says that `async.spawn` is a call form only. The help shows a closure that calls it. The fix is not machine-applicable, because only the author knows what the task must do.
+
+```blink
+fn fetch(u: Str) -> Int ! Net { u.len() }
+
+fn fetch_all(urls: List[Str]) -> List[Int] ! Async, Net {
+    async.scope {
+        let f = async.spawn              // ERROR E0506: `async.spawn` is a call form only
+        let hs = urls.map(async.spawn)   // ERROR E0506: `async.spawn` is a call form only
+        hs.map(fn(h) { h.await })
+    }
+}
+```
+
+```
+error[UndefinedVariable]: `async.spawn` is a call form only, not a value
+ --> src/fetch.bl:5:17
+  |
+5 |         let f = async.spawn              // ERROR E0506: `async.spawn` is a call form only
+  |                 ^^^^^^^^^^^ a call form cannot be bound, passed or returned
+  |
+  = help: call it in a closure: `fn(g) { async.spawn(g) }`
+
+error[UndefinedVariable]: `async.spawn` is a call form only, not a value
+ --> src/fetch.bl:6:27
+  |
+6 |         let hs = urls.map(async.spawn)   // ERROR E0506: `async.spawn` is a call form only
+  |                           ^^^^^^^^^^^ a call form cannot be bound, passed or returned
+  |
+  = help: call it in a closure: `urls.map(fn(u) { async.spawn(fn() { ... }) })`
+```
+
+The repair calls the form in a closure. The spawns and the awaits stay in one `async.scope`, because a task cannot outlive its scope:
+
+```blink
+fn fetch(u: Str) -> Int ! Net { u.len() }
+
+fn fetch_all(urls: List[Str]) -> List[Int] ! Async, Net {
+    async.scope {
+        let hs = urls.map(fn(u) { async.spawn(fn() { fetch(u) }) })
+        hs.map(fn(h) { h.await })
+    }
+}
+
+fn run_all(gs: List[fn() -> Int]) -> List[Int] ! Async {
+    async.scope {
+        let hs = gs.map(fn(g) { async.spawn(g) })
+        hs.map(fn(h) { h.await })
+    }
+}
+```
+
+**`Async` has no handler.** In v1, `Async` declares no operations. A `handler Async { ... }`, or a `with` that names `Async`, is `EffectNotHandleable` (E0545), as for `State` (§4.16.1). A handler with clauses is E0545 too: the compiler does not check a clause of `handler Async` against the effect, and E0545 takes the place of `UnknownHandlerOp` (E0549). Each such handler gets one E0545. The message names `Async` and says that it has no operations in v1. A `note:` names `async.spawn` and `async.scope` as core primitives. The help says to delete the `with handler` and keep its body, and the fix is machine-applicable.
+
+```blink
+fn main() {
+    with handler Async {
+        fn bogus(x: Int) -> Int { x }
+    } {
+        io.println("hi")
+    }
+}
+```
+
+```
+error[EffectNotHandleable]: `Async` has no handler
+ --> src/main.bl:2:10
+  |
+2 |     with handler Async {
+  |          ^^^^^^^^^^^^^ `Async` has no operations in v1, so a handler has nothing to answer
+  |
+  = note: in v1, `async.spawn` and `async.scope` are core primitives (§4.13), not operations of `Async`
+  = help: delete the `with handler Async { ... }` and keep its body
+```
+
+The repaired program:
+
+```blink
+fn main() {
+    io.println("hi")
+}
+```
+
+A later version can give `Async` operations, so that a handler can run spawned tasks in a different way (for example, in order, in a test). A program that is valid in v1 stays valid after that change.
 
 **Handle[T].** A `Handle[T]` is a synchronized object (§3.6 *Synchronized objects*): a copy names the same task. A second `.await`, on the same handle or on a copy, returns the same result again. It does not run the task again. The shared cells that the result reaches are shared between the two results, as with a bind (§3.6 *Shared cells*).
 
@@ -6709,7 +6855,7 @@ error[UnhandledEffect]: unhandled effect `Counter.Inc` in `main`
 
 In a fn that is not a root, the same call is E0500 at the call, and the `note:` names the same line.
 
-**async.spawn (§4.13):** `async.spawn` takes `fn() -> T ! _` — the spawned task inherits whatever effects the closure declares. The existing E0650 restriction on captures of a mutable root still applies, and so does the freeze of the shared cells its captures reach (§2.8 *Shared cells in a spawned task*). A handler in force at the spawn site whose captures reach a shared cell is homed (§2.8 *Handlers in a spawned task*). A function value whose row contains `State` cannot be spawned (E0651, §4.16.6).
+**async.spawn (§4.13):** For `f: fn() -> T ! r`, `async.spawn(f)` has the type `Handle[T]` and charges `Async + r` at the spawn site (§4.13 *The type of a spawn*). The task's row is part of the row of the fn that spawns it. The existing E0650 restriction on captures of a mutable root still applies, and so does the freeze of the shared cells its captures reach (§2.8 *Shared cells in a spawned task*). A handler in force at the spawn site whose captures reach a shared cell is homed (§2.8 *Handlers in a spawned task*). A function value whose row contains `State` cannot be spawned (E0651, §4.16.6).
 
 #### 4.15.5 A Type That Stores a Callback
 
@@ -6940,10 +7086,28 @@ pub fn next_id() -> Int ! State {    // public: `State` is declared
 
 `State` is not like the other effects:
 
-- **No operations and no handler.** `State` has no handle and no operations. A `handler State { ... }`, or a `with` that names `State`, is `StateNotHandleable` (E0545). Nothing discharges `State`: it stays in the row of every caller up to the root.
+- **No operations and no handler.** `State` has no handle and no operations. A `handler State { ... }`, or a `with` that names `State`, is `EffectNotHandleable` (E0545). Nothing discharges `State`: it stays in the row of every caller up to the root. E0545 covers each built-in effect that has no operations: `State`, and `Async` in v1 (§4.13 *`Async` has no handler*). The message names the effect that the program wrote, and the reason fits that effect. A user-declared effect with no operations is a label (§4.16.5), and E0545 does not apply to it.
 - **The roots hold it.** `main` (§4.6) and each test block (§2.20) hold `State`. `UnhandledEffect` (E0539) never fires for `State`.
 - **Not a capability.** Module capability budgets (§4.8, §4.9) ignore `State`. Module state stays inside its module and does not cross a trust boundary, so a package that declares `capabilities = []` can still use module-level `let mut`.
 - **No run-time cost.** `State` changes no generated code (§4.16.9).
+
+```blink
+fn main() {
+    with handler State {} {
+        io.println("hi")
+    }
+}
+```
+
+```
+error[EffectNotHandleable]: `State` has no handler
+ --> src/main.bl:2:10
+  |
+2 |     with handler State {} {
+  |          ^^^^^^^^^^^^^ nothing discharges `State`: it stays in the row of each caller up to `main` or a test block, which hold it
+  |
+  = help: delete the `with handler State { ... }` and keep its body
+```
 
 **Foreign state.** `State` also covers state that foreign code holds: a C global, a thread-local or a process-wide buffer. The state must be one that no argument of the call reaches and that a later call can see. `State` is the fallback row for such state. When a built-in effect names the resource, the decl uses that effect: the current arena is `Arena` (§5.2), a file is `FS.*` and a socket is `Net.*`. The `@ffi` author writes the row, and the compiler trusts it (§4.5 *Proven and assumed rows*; §9.1 *Hidden C State — Which Row*). E0552 applies to the caller as for any other `State`: a `pub fn` whose body calls a `! State` binding declares `State`.
 

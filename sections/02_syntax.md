@@ -59,7 +59,7 @@ All decided through independent design and cross-team voting. None are revisitab
 | Visibility | `pub` keyword | Public items use `pub`. Everything else is module-private. See [2.12](#212-visibility). |
 | Scoped resources | `with expr as name { }` | Deterministic resource cleanup. `Closeable` trait + LIFO close order. Reuses `with` from effect handlers; the type of the item disambiguates, and `as` only binds a name. 3-0 over `defer`. |
 | Constants | `const NAME = expr` | Compile-time constants. Distinct from `let` (runtime). Literals + arithmetic + boolean ops + references to other consts. See [2.21](#221-const-declarations). |
-| Tests | `test "name" { }` | First-class syntax. A test block is a root: it holds the built-in effects and `State` (a user-declared effect needs `with`). Four built-in assertions. `panic()`, `todo()` and `unreachable()` diverge. Module-scoped tests access private items. `@tags(...)` for filtering. See [2.20](#220-test-blocks). |
+| Tests | `test "name" { }` | First-class syntax. A test block is a root: it holds the built-in effects, `State` and `Async` (a user-declared effect needs `with`). Four built-in assertions. `panic()`, `todo()` and `unreachable()` diverge. Module-scoped tests access private items. `@tags(...)` for filtering. See [2.20](#220-test-blocks). |
 | Spread/rest operator | `..` | General spread/rest sigil. Patterns: `{ name, .. }`, `[first, ..]` (ignore rest). Construction: `{ field: val, ..source }` (copy rest), `[..list1, x, ..list2]` (list spread). See [2.16](#216-spread--rest-operator-). |
 
 **Local bindings.** These forms bind a name in a local scope:
@@ -1029,7 +1029,7 @@ while attempts < max_retries {
         Ok(conn) => return Ok(conn)
         Err(_) => {
             attempts += 1
-            async.sleep(backoff(attempts))
+            time.sleep(backoff(attempts))
         }
     }
 }
@@ -1051,7 +1051,7 @@ loop {
         result = Some(status)
         break
     }
-    async.sleep(poll_interval)
+    time.sleep(poll_interval)
 }
 ```
 
@@ -2395,7 +2395,7 @@ A program from `blink build` has no test runner. `./app --test` runs `main`, and
 
 #### Effect Model: A Test Block Is a Root
 
-A test block is a root, as `main` is (§4.6). A root holds the effects that the runtime installs a handler for, plus `State` (§4.16.1). A test block holds every built-in effect that `main`'s root holds, plus `State`. A test needs no `with` for a built-in effect, and it needs no effect row: a test has no caller, so no row would bind anyone.
+A test block is a root, as `main` is (§4.6). A root holds the effects that the runtime installs a handler for, plus `State` and `Async`, which have no handler (§4.16.1, §4.13). A test block holds every built-in effect that `main`'s root holds, plus `State` and `Async`. A test needs no `with` for a built-in effect, and it needs no effect row: a test has no caller, so no row would bind anyone.
 
 A user-declared effect has no root handler at either root (§4.12). A user-declared effect that reaches a test block with no `with` that discharges it is `UnhandledEffect` (E0539). `main` follows the same rule (§4.6 *Unhandled user effects*).
 
@@ -3790,7 +3790,7 @@ Doc-tests verify that documentation stays in sync with implementation. They are 
 
 - `test` is a keyword — first-class syntax, not a macro or library
 - Test names are static `Str` literals (no interpolation)
-- A test block is a root, as `main` is: it holds every built-in effect that `main` holds, plus `State`. A `with` in the test body overrides a root handler. A user-declared effect needs a `with` (E0539)
+- A test block is a root, as `main` is: it holds every built-in effect that `main` holds, plus `State` and `Async`. A `with` in the test body overrides a root handler. A user-declared effect needs a `with` (E0539)
 - `?` operator is valid inside a test body — the body is implicitly elaborated to `Result[(), TestError]`. `TestError` is sealed; `Display[E]` is required at each `?` site. No annotation form (`test "name" -> Result[...] { }`) exists or will be added
 - Four built-in assertions: `assert`, `assert_eq`, `assert_ne`, `assert_matches`
 - All assertions accept an optional trailing `Str` message for context
@@ -4376,7 +4376,7 @@ These words are **keywords**. The lexer reads each one as a keyword token in eve
 
 `true` and `false` are literals of type `Bool` (§10.6). They are not names, and no position accepts them as a name.
 
-`async` is **not** a keyword. It is an ordinary identifier, the namespace of `async.spawn` and `async.scope` (§4).
+`async` is **not** a keyword. It is an ordinary identifier, the namespace of the core concurrency forms `async.spawn` and `async.scope` (§4.13). It is not an effect handle (§4.4 *Compiler-known names that are not handles*).
 
 `opaque` is **not** a keyword. It is a contextual word: it has meaning only between `pub` and `type` (§2.12.2). In every other position it is an ordinary identifier.
 
