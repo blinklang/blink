@@ -1,0 +1,210 @@
+// When the `with` of a Connection exits, its exit finalizes each Stmt the block left open, then
+// closes the database once. Each row uses a file database and leaves a SELECT stepped to a row,
+// which holds a read lock: a statement nobody finalized keeps the closed database alive as a
+// zombie, so a second connection cannot write. Each exit path of the `with` must release it.
+
+import std.db
+import std.db.{Connection}
+import std.db_error.{DBError}
+import std.db_sqlite.{sqlite_handler, sqlite_open, sqlite_close, sqlite_is_finalized}
+import std.db_stmt.{Stmt, STEP_ROW}
+
+fn fresh_db(name: Str) -> Str ! FS.Delete {
+    let path = "build/{name}.db"
+    let _ = fs.delete(path)
+    let _ = fs.delete("{path}-journal")
+    let c = db.connect(path).unwrap()
+    with c {
+        db.exec("create table t (x int)").unwrap()
+        db.exec("insert into t values (1)").unwrap()
+        db.exec("insert into t values (2)").unwrap()
+    }
+    path
+}
+
+// A read lock held by any statement of another connection makes this insert fail at once.
+fn can_write(path: Str) -> Bool {
+    let c = db.connect(path).unwrap()
+    with c {
+        db.exec("insert into t values (9)").is_ok()
+    }
+}
+
+fn hold_a_row() -> Result[Stmt, DBError] ! DB {
+    let s = db.prepare("select x from t")?
+    assert_eq(s.step()?, STEP_ROW)
+    Ok(s)
+}
+
+fn all_finalized(c: Connection) -> Bool {
+    for (_, raw) in c.stmts {
+        if sqlite_is_finalized(raw) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_closed_err[T](r: Result[T, DBError]) -> Bool {
+    match r {
+        Err(DBError.ConnectionError(msg)) => msg == "connection is closed"
+        _ => false
+    }
+}
+
+fn stop() -> Result[(), DBError] {
+    Err(DBError.ExecError("stop"))
+}
+
+fn exit_by_question_mark(c: Connection) -> Result[(), DBError] {
+    with c {
+        hold_a_row()?
+        stop()?
+    }
+    Ok(())
+}
+
+fn exit_by_return(c: Connection) -> Int {
+    with c {
+        hold_a_row().unwrap()
+        return 1
+    }
+    0
+}
+
+test "the exit at the end of the block finalizes the open Stmt and releases the file" {
+    let path = fresh_db("db_exit_sweep_end")
+    let c = db.connect(path)?
+    with c {
+        hold_a_row()?
+    }
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "the exit by ? finalizes the open Stmt and releases the file" {
+    let path = fresh_db("db_exit_sweep_question_mark")
+    let c = db.connect(path)?
+    assert(exit_by_question_mark(c).is_err())
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "the exit by return finalizes the open Stmt and releases the file" {
+    let path = fresh_db("db_exit_sweep_return")
+    let c = db.connect(path)?
+    assert_eq(exit_by_return(c), 1)
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "the exit by break finalizes the open Stmt and releases the file" {
+    let path = fresh_db("db_exit_sweep_break")
+    let c = db.connect(path)?
+    loop {
+        with c {
+            hold_a_row()?
+            break
+        }
+    }
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "the exit by a caught panic finalizes the open Stmt and releases the file" {
+    let path = fresh_db("db_exit_sweep_caught_panic")
+    let c = db.connect(path)?
+    assert_panics(matching: "boom") {
+        with c {
+            hold_a_row().unwrap()
+            panic("boom")
+        }
+    }
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "every open Stmt is finalized, not only the last one" {
+    let path = fresh_db("db_exit_sweep_many")
+    let c = db.connect(path)?
+    with c {
+        hold_a_row()?
+        hold_a_row()?
+        hold_a_row()?
+    }
+    assert_eq(c.stmts.len(), 3)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+test "a Stmt finalized in the block stays finalized and the exit still closes" {
+    let path = fresh_db("db_exit_sweep_finalized_first")
+    let c = db.connect(path)?
+    with c {
+        let s = hold_a_row()?
+        s.finalize()?
+        assert(s.finalize().is_ok())
+    }
+    assert(all_finalized(c))
+    assert_eq(c.closed.len(), 1)
+    assert(can_write(path))
+}
+
+test "a query that fails at step inside the block leaves no lock after exit" {
+    let path = fresh_db("db_exit_sweep_failed_query")
+    let c = db.connect(path)?
+    with c {
+        assert(db.query("select abs(-9223372036854775807 - 1) from t").is_err())
+    }
+    assert_eq(c.stmts.len(), 0)
+    assert(can_write(path))
+}
+
+test "the closed flag is empty while open and gets one entry when the exit closes" {
+    let path = fresh_db("db_exit_sweep_closed_flag")
+    let c = db.connect(path)?
+    assert(c.closed.is_empty())
+    with c {
+        assert(c.closed.is_empty())
+        hold_a_row()?
+    }
+    assert_eq(c.closed.len(), 1)
+}
+
+@allow(ScopedValueEnteredTwice)
+test "a second with closes nothing again and its prepare and step get the closed error" {
+    let path = fresh_db("db_exit_sweep_twice")
+    let c = db.connect(path)?
+    let mut kept: Option[Stmt] = None
+    with c {
+        kept = Some(hold_a_row()?)
+    }
+    let s = kept.unwrap()
+    with c {
+        assert(is_closed_err(db.prepare("select x from t")))
+        assert(is_closed_err(s.step()))
+        assert(s.finalize().is_ok())
+    }
+    assert_eq(c.closed.len(), 1)
+    assert_eq(c.stmts.len(), 1)
+    assert(all_finalized(c))
+    assert(can_write(path))
+}
+
+// A bare handler is a Handler value with no exit, so the native close is the one point that
+// can finalize its statements.
+test "a bare sqlite_close finalizes a Stmt that a bare handler left open" {
+    let path = fresh_db("db_exit_sweep_bare_close")
+    let h = sqlite_open(path)
+    with sqlite_handler(h) {
+        hold_a_row()?
+    }
+    assert(!can_write(path))
+    sqlite_close(h)
+    assert(can_write(path))
+}

@@ -13,8 +13,8 @@
  * handle sees the closed state and no shim reaches freed sqlite memory. */
 typedef struct blink_sqlite3_stmt blink_sqlite3_stmt;
 
-/* open lists every statement of the connection that is not finalized yet, so close can
- * finalize them all (sections/04_effects.md §4.4.10, *Release*). A Stmt can reach a
+/* open lists every statement of the connection that is not finalized yet, so a bare close
+ * can finalize them all (sections/04_effects.md §4.4.10, *Release*). A Stmt can reach a
  * spawned task, so mu guards db and the list: the sqlite db mutex cannot, as close frees
  * it. mu lives as long as the box and is never destroyed. */
 typedef struct {
@@ -283,17 +283,21 @@ BLINK_RT_FN int64_t blink_sqlite3_last_insert_rowid(blink_sqlite3_conn* c) {
 }
 #endif
 
+BLINK_RT_FN int64_t blink_sqlite3_close_ex(blink_sqlite3_conn* c, int64_t sweep);
 BLINK_RT_FN int64_t blink_sqlite3_close(blink_sqlite3_conn* c);
 #ifndef BLINK_NATIVE_SHIMS_DECLS_ONLY
-/* A second close is a no-op. Close finalizes every statement still open first, so the
- * database really closes and its locks go. close_v2 also frees a statement prepared
- * outside these boxes. */
-BLINK_RT_FN int64_t blink_sqlite3_close(blink_sqlite3_conn* c) {
+/* A second close is a no-op. With sweep set, close finalizes every statement still open
+ * first, so the database really closes and its locks go; a bare handler has no exit, so
+ * this is the one point that finalizes its statements. A Connection's exit finalizes its
+ * own statements in Blink first (sections/04_effects.md §4.7.2) and closes with no sweep,
+ * so a statement it missed keeps the database a zombie that holds its locks, and the miss
+ * shows. close_v2 also frees a statement prepared outside these boxes. */
+BLINK_RT_FN int64_t blink_sqlite3_close_ex(blink_sqlite3_conn* c, int64_t sweep) {
     if (!c) return SQLITE_OK;
     pthread_mutex_lock(&c->mu);
     sqlite3* db = c->db;
     c->db = NULL;
-    while (db && c->open) {
+    while (sweep && db && c->open) {
         blink_sqlite3_stmt* s = c->open;
         sqlite3_stmt* stmt = s->stmt;
         s->stmt = NULL;
@@ -303,6 +307,10 @@ BLINK_RT_FN int64_t blink_sqlite3_close(blink_sqlite3_conn* c) {
     pthread_mutex_unlock(&c->mu);
     if (!db) return SQLITE_OK;
     return (int64_t)sqlite3_close_v2(db);
+}
+
+BLINK_RT_FN int64_t blink_sqlite3_close(blink_sqlite3_conn* c) {
+    return blink_sqlite3_close_ex(c, 1);
 }
 #endif
 

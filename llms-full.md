@@ -715,7 +715,21 @@ stmt.column_int(idx)            // -> Int (DB.Read)
 stmt.column_text(idx)           // -> Str (DB.Read)
 stmt.reset()                    // reset for re-use (DB.Read)
 stmt.finalize()                 // free statement (DB.Read); a second finalize does nothing
-// The connection's `with` finalizes every open Stmt when it exits, also on panic.
+// The connection's `with` finalizes every open Stmt when it exits: at the end of the block, by ?,
+// return or break, and on a panic that a catch frame catches (assert_panics, a for_each case).
+// An uncaught panic skips exit(): the process ends. A Stmt that finalize freed is not finalized again.
+// How a driver does it (§4.7.2): connect makes the map and the flag, so every with of one
+// Connection shares them, and exit sweeps the map, then closes once:
+//   pub type Connection { handle: Sqlite3, stmts: Map[Stmt, Entry], closed: List[Bool] }
+//   fn exit(self, ok: Bool) {
+//       let mut stmts = self.stmts          // Map is a shared cell: the map the handler writes; never clone()
+//       for (s, e) in stmts.entries() {
+//           match e { Open(raw) => { sqlite_finalize(raw); stmts.insert(s, Entry.Finalized) }, Finalized => {} }
+//       }
+//       if self.closed.is_empty() { sqlite_close(self.handle); let mut closed = self.closed; closed.push(true) }
+//   }
+// A second `with c` (W0611) finalizes and closes nothing again; its prepare and step get
+// Err(ConnectionError("connection is closed")).
 // A Stmt used under a handler that did not make it: Err(ExecError("statement belongs to another connection")).
 // A mock DB handler that omits a Stmt op forwards it to the outer handler and gets that Err (§4.4.10).
 Stmt.new()                      // -> Stmt ! State: a new token, == only to its copies; Eq, Hash, Debug "Stmt(fresh)"

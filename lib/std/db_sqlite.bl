@@ -29,10 +29,23 @@ type SqliteResult
 /// Open a SQLite database at the given path. Returns a connection handle.
 pub fn sqlite_open(path: Str) -> Sqlite3 ! FFI {}
 
-@ffi("blink_sqlite3_close")
+@ffi("blink_sqlite3_close_ex")
 @trusted(audit: "STD-DB-SQLITE")
-/// Close a SQLite database handle. Closing a closed handle does nothing and returns 0.
-pub fn sqlite_close(handle: Sqlite3) -> Int ! FFI {}
+/// With sweep 1, finalize every statement of the handle that is still open, then close.
+fn sqlite_close_native(handle: Sqlite3, sweep: Int) -> Int ! FFI {}
+
+/// Close a SQLite database handle, after it finalizes every statement of the handle that is
+/// still open. Closing a closed handle does nothing and returns 0.
+pub fn sqlite_close(handle: Sqlite3) -> Int {
+    sqlite_close_native(handle, 1)
+}
+
+/// Close a SQLite database handle and finalize no statement. The caller finalizes its own
+/// statements first; one left open keeps the database alive, with its locks, until it is
+/// finalized. Closing a closed handle does nothing and returns 0.
+pub fn sqlite_close_db(handle: Sqlite3) -> Int {
+    sqlite_close_native(handle, 0)
+}
 
 @ffi("blink_sqlite3_is_closed")
 @trusted(audit: "STD-DB-SQLITE")
@@ -314,11 +327,20 @@ fn stmt_known(stmts: StmtRecord, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
     }
 }
 
+// The closed flag of a Connection (sections/04_effects.md §4.7.2). The handle check stays
+// too, for a handle closed outside a Connection.
+fn check_open(handle: Sqlite3, closed: List[Bool]) -> Result[(), DBError] {
+    if !closed.is_empty() {
+        return Err(DBError.ConnectionError("connection is closed"))
+    }
+    sqlite_check_open(handle)
+}
+
 // The checks of sections/04_effects.md §4.4.10 for an operation that uses the statement:
-// the connection open, the token in the record, and the statement not finalized. A close
-// finalizes every statement, so the closed check comes first (§4.7.2).
-fn stmt_live(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
-    sqlite_check_open(handle)?
+// the connection open, the token in the record, and the statement not finalized. The exit
+// of a connection finalizes every statement, so the closed check comes first (§4.7.2).
+fn stmt_live(handle: Sqlite3, stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[Sqlite3Stmt, DBError] {
+    check_open(handle, closed)?
     let raw = stmt_known(stmts, s)?
     if sqlite_is_finalized(raw) != 0 {
         return Err(DBError.ExecError("statement is finalized"))
@@ -328,8 +350,8 @@ fn stmt_live(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Sqlite3Stmt,
 
 // The column reads return no Result, so a Stmt that fails a check is a panic, not a
 // made-up value.
-fn stmt_live_for_column(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Sqlite3Stmt {
-    match stmt_live(handle, stmts, s) {
+fn stmt_live_for_column(handle: Sqlite3, stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Sqlite3Stmt {
+    match stmt_live(handle, stmts, closed, s) {
         Ok(raw) => raw
         Err(e) => panic("cannot read a column: {e}")
     }
@@ -342,15 +364,16 @@ fn stmt_rc(handle: Sqlite3, rc: Int) -> Result[(), DBError] {
     Ok(())
 }
 
-fn sqlite_stmt_prepare(handle: Sqlite3, mut stmts: StmtRecord, sql: Template[DB]) -> Result[Stmt, DBError] {
+fn sqlite_stmt_prepare(handle: Sqlite3, mut stmts: StmtRecord, closed: List[Bool], sql: Template[DB]) -> Result[Stmt, DBError] {
+    check_open(handle, closed)?
     let raw = prepare_and_bind(handle, sql)?
     let s = Stmt.new()
     stmts.insert(s, raw)
     Ok(s)
 }
 
-fn sqlite_stmt_step(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Int, DBError] {
-    let rc = sqlite_step(stmt_live(handle, stmts, s)?)
+fn sqlite_stmt_step(handle: Sqlite3, stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[Int, DBError] {
+    let rc = sqlite_step(stmt_live(handle, stmts, closed, s)?)
     if rc != STEP_DONE && rc != STEP_ROW {
         stmt_rc(handle, rc)?
     }
@@ -358,7 +381,7 @@ fn sqlite_stmt_step(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Int, 
 }
 
 // A finalized token stays in the record, so a second finalize does nothing and gives Ok, as
-// does the finalize of a Stmt that the close of the connection already finalized.
+// does the finalize of a Stmt that the exit of the connection already finalized.
 fn sqlite_stmt_finalize(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[(), DBError] {
     stmt_rc(handle, sqlite_finalize(stmt_known(stmts, s)?))
 }
@@ -368,13 +391,14 @@ fn sqlite_stmt_finalize(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[(
 /// Create a DB effect handler backed by a SQLite connection handle, with a record of its own.
 /// Its `prepare` makes each token with `Stmt.new()`, so `State` is in the clause row.
 pub fn sqlite_handler(handle: Sqlite3) -> Handler[DB ! State] {
-    sqlite_handler_for(handle, Map.new())
+    sqlite_handler_for(handle, Map.new(), List.new())
 }
 
 /// The DB handler of a connection that keeps `stmts`, its record of the `Stmt` tokens it
-/// made. Each `with` of the connection passes the same record, so a `Stmt` made under one
-/// `with` is known under the next (sections/04_effects.md §4.7.2).
-pub fn sqlite_handler_for(handle: Sqlite3, stmts: Map[Stmt, Sqlite3Stmt]) -> Handler[DB ! State] {
+/// made, and `closed`, which is not empty once the connection closed. Each `with` of the
+/// connection passes the same record, so a `Stmt` made under one `with` is known under the
+/// next (sections/04_effects.md §4.7.2).
+pub fn sqlite_handler_for(handle: Sqlite3, stmts: Map[Stmt, Sqlite3Stmt], closed: List[Bool]) -> Handler[DB ! State] {
     handler DB {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] {
             sqlite_query(handle, sql)
@@ -383,7 +407,7 @@ pub fn sqlite_handler_for(handle: Sqlite3, stmts: Map[Stmt, Sqlite3Stmt]) -> Han
             sqlite_query_one(handle, sql)
         }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] {
-            sqlite_stmt_prepare(handle, stmts, sql)
+            sqlite_stmt_prepare(handle, stmts, closed, sql)
         }
         fn exec(sql: Template[DB]) -> Result[(), DBError] {
             sqlite_exec_checked(handle, sql)
@@ -401,28 +425,28 @@ pub fn sqlite_handler_for(handle: Sqlite3, stmts: Map[Stmt, Sqlite3Stmt]) -> Han
             sqlite_exec_str(handle, "ROLLBACK")
         }
         fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] {
-            let raw = stmt_live(handle, stmts, s)?
+            let raw = stmt_live(handle, stmts, closed, s)?
             stmt_rc(handle, sqlite_bind_int(raw, idx, val))
         }
         fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] {
-            let raw = stmt_live(handle, stmts, s)?
+            let raw = stmt_live(handle, stmts, closed, s)?
             stmt_rc(handle, sqlite_bind_text(raw, idx, val))
         }
         fn column_int(s: Stmt, idx: Int) -> Int {
-            sqlite_column_int(stmt_live_for_column(handle, stmts, s), idx)
+            sqlite_column_int(stmt_live_for_column(handle, stmts, closed, s), idx)
         }
         fn column_text(s: Stmt, idx: Int) -> Str {
-            sqlite_column_text(stmt_live_for_column(handle, stmts, s), idx)
+            sqlite_column_text(stmt_live_for_column(handle, stmts, closed, s), idx)
         }
         fn reset(s: Stmt) -> Result[(), DBError] {
-            let raw = stmt_live(handle, stmts, s)?
+            let raw = stmt_live(handle, stmts, closed, s)?
             stmt_rc(handle, sqlite_reset(raw))
         }
         fn finalize(s: Stmt) -> Result[(), DBError] {
             sqlite_stmt_finalize(handle, stmts, s)
         }
         fn step(s: Stmt) -> Result[Int, DBError] {
-            sqlite_stmt_step(handle, stmts, s)
+            sqlite_stmt_step(handle, stmts, closed, s)
         }
     }
 }
