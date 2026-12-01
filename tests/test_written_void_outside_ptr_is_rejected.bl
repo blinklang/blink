@@ -1,17 +1,88 @@
 // `()` is the unit type, and `Void` is only the pointee marker of an FFI pointer: a written
 // `Void` outside `Ptr[_]` is E0828 VoidOutsidePtr (sections/03_types.md, "`()` is not
-// `Void`"; sections/07_trust_modules_metadata.md). The parser keeps the two spellings apart,
-// so the check has what it needs, but lib/std still writes `Void` outside `Ptr`, so the
-// diagnostic is not reported yet.
+// `Void`"; sections/07_trust_modules_metadata.md §9.1.1). The two spellings resolve to one
+// type, so the check reads the annotation as written, never the resolved type.
 
+import std.json
+import std.json.{JsonValue}
 import compile_test_helpers
 
-test.failing(
-    "a written Void outside Ptr is E0828",
-    reason: "E0828 VoidOutsidePtr is never reported: lib/std still writes Void outside Ptr, and moving it to () comes first",
-) {
-    let src = "fn main() \{\n    let v: Void = ()\n}\n"
-    compile_test_helpers.expect_compile_error(src, "void_outside_ptr_let", "E0828")
+fn str_field(row: JsonValue, key: Str) -> Str {
+    match row.get(key) {
+        Some(v) => v.as_str() ?? ""
+        None => ""
+    }
+}
+
+fn int_field(row: JsonValue, key: Str) -> Int {
+    match row.get(key) {
+        Some(v) => v.as_int() ?? 0
+        None => 0
+    }
+}
+
+// Each E0828 of `src` as "line:col-end_col", in source order.
+fn e0828_sites(src: Str, tag: Str) -> List[Str] ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let mut out: List[Str] = []
+    for line in compile_test_helpers.compile_and_capture(src, tag).split("\n") {
+        if !line.starts_with("\{\"severity\"") { continue }
+        let row = match json.parse(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        if str_field(row, "code") != "E0828" { continue }
+        let span = row.get("span") ?? JsonValue.Null
+        out.push("{int_field(span, "line")}:{int_field(span, "col")}-{int_field(span, "end_col")}")
+    }
+    out.sort_by(fn(a: Str, b: Str) -> Ordering { site_key(a).cmp(site_key(b)) })
+}
+
+fn site_key(site: Str) -> Int {
+    let parts = site.split(":")
+    let line = (parts.get(0) ?? "0").to_int()
+    let col = ((parts.get(1) ?? "0").split("-").get(0) ?? "0").to_int()
+    line * 10000 + col
+}
+
+// The message, labels, help and notes of each E0828 of `src`, one text per row.
+fn e0828_texts(src: Str, tag: Str) -> List[Str] ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let mut out: List[Str] = []
+    for line in compile_test_helpers.compile_and_capture(src, tag).split("\n") {
+        if !line.starts_with("\{\"severity\"") { continue }
+        let row = match json.parse(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        if str_field(row, "code") != "E0828" { continue }
+        let mut text = "message: {str_field(row, "message")}\nhelp: {str_field(row, "help")}"
+        let notes = row.get("notes") ?? JsonValue.Null
+        for i in 0..notes.len() { text = text.concat("\nnote: {(notes.at(i) ?? JsonValue.Null).as_str() ?? ""}") }
+        let labels = row.get("labels") ?? JsonValue.Null
+        for i in 0..labels.len() { text = text.concat("\nlabel: {str_field(labels.at(i) ?? JsonValue.Null, "message")}") }
+        out.push(text)
+    }
+    out
+}
+
+fn expect_sites(label: Str, src: Str, want: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let got = e0828_sites(src, label)
+    assert_eq(got.join(", "), want.join(", "), "{label}: E0828 sites")
+}
+
+// The one E0828 of `src` holds each of `parts`.
+fn expect_says(label: Str, src: Str, parts: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let texts = e0828_texts(src, label)
+    assert_eq(texts.len(), 1, "{label}: want one E0828, got {texts.len()}")
+    let text = texts.get(0) ?? ""
+    for p in parts {
+        assert(text.contains(p), "{label}: the E0828 does not say `{p}`:\n{text}")
+    }
+}
+
+let FFI = "import blink.ffi \{ Ptr, null_ptr, alloc_ptr }\n"
+
+test "a written Void outside Ptr is E0828" {
+    expect_sites("void_let", "fn main() \{\n    let _v: Void = ()\n}\n", ["2:13-17"])
 }
 
 test "a written () is not E0828" {
@@ -22,4 +93,114 @@ test "a written () is not E0828" {
 test "Ptr[Void] is not E0828" {
     let src = "import blink.ffi \{ Ptr }\n\n@trusted(audit: \"void-pointee-row\")\nfn raw(p: Ptr[Void]) -> Ptr[Void] \{\n    p\n}\n\nfn main() \{}\n"
     compile_test_helpers.expect_no_error(src, "void_pointee_is_not_void_outside_ptr", "E0828")
+}
+
+test "a Void parameter, return, field, alias and const are each E0828" {
+    let src = "type Rec \{ v: Void }\ntype A = Void\nconst C: Void = ()\nfn par(v: Void) \{ let _ = v }\nfn ret() -> Void \{}\nfn main() \{}\n"
+    expect_sites("void_decls", src, ["1:15-19", "2:10-14", "3:10-14", "4:11-15", "5:13-17"])
+}
+
+test "a Void in a fn type, a tuple, a variant payload and a closure is E0828" {
+    let src = "type E \{ V(Void), W }\nfn ft(f: fn(Void) -> Int) \{ let _ = f }\nfn tup(t: (Int, Void)) \{ let _ = t }\nfn main() \{\n    let _c = fn(x: Void) -> Void \{ x }\n}\n"
+    expect_sites("void_shapes", src, ["1:12-16", "2:13-17", "3:17-21", "5:20-24", "5:29-33"])
+}
+
+test "a Void in a trait method and an effect op signature is E0828" {
+    let src = "trait Tr \{\n    fn m(self) -> Void\n}\neffect Eff \{\n    effect Op \{\n        fn op(x: Void) -> Int\n    }\n}\nfn main() \{}\n"
+    expect_sites("void_sigs", src, ["2:19-23", "6:18-22"])
+}
+
+test "a Void as a type argument is E0828 at the argument" {
+    let src = "type Box[T] \{ p: T }\nfn main() \{\n    let _m: Map[Str, Void] = Map()\n    let _o: Option[Void] = None\n    let _b: Box[Void] = Box \{ p: () }\n    let _r: Result[Void, Str] = Ok(())\n}\n"
+    expect_sites("void_type_args", src, ["3:22-26", "4:20-24", "5:17-21", "6:20-24"])
+}
+
+test "a Void as a user type's argument names the parameter and the handle type fix" {
+    let src = "type Box[T] \{ p: T }\nfn main() \{\n    let _b: Box[Void] = Box \{ p: () }\n}\n"
+    expect_says("void_box_text", src, [
+        "message: a type parameter cannot be `Void`",
+        "label: `Void` as the argument of `T` in `Box[T]`",
+        "note: `Void` has no size and no value, so a generic fn or type never takes it",
+        "help: write a handle type with a `Ptr[Void]` field and no type parameter",
+    ])
+}
+
+test "a Void as a built-in type's argument names the parameter and points at ()" {
+    let src = "fn main() \{\n    let _m: Map[Str, Void] = Map()\n}\n"
+    expect_says("void_map_text", src, [
+        "message: a type parameter cannot be `Void`",
+        "label: `Void` as the argument of `V` in `Map[K, V]`",
+        "help: write `()` for a value that carries no information",
+    ])
+}
+
+test "a Void in a value position says it has no value and points at ()" {
+    expect_says("void_let_text", "fn main() \{\n    let _v: Void = ()\n}\n", [
+        "message: `Void` is not a type with a value",
+        "label: `Void` has no value: it names only what a C `void*` points to",
+        "help: write `()` for a value, parameter or return that carries no information",
+        "write `Ptr[Void]` for a C `void*`",
+    ])
+}
+
+test "a written Void type argument of a call is E0828" {
+    let src = "fn gen[T](x: T) -> T \{ x }\nfn main() \{\n    let _g = gen[Void](())\n    let _m = Map[Str, Void]()\n    let _s = Set[Void]()\n    let _l = List.new[Void]()\n}\n"
+    expect_sites("void_call_args", src, ["3:18-22", "4:23-27", "5:18-22", "6:23-27"])
+    expect_says("void_call_text", "fn gen[T](x: T) -> T \{ x }\nfn main() \{\n    let _g = gen[Void](())\n}\n", [
+        "label: `Void` as the argument of `T` in `gen[T]`",
+        "help: call the method on the pointer, such as `vp.is_null()`",
+    ])
+}
+
+test "alloc_ptr[Void] is E0828 because it needs the pointee's size" {
+    let src = "{FFI}\n@trusted(audit: \"P\")\nfn main() \{\n    let _a = alloc_ptr[Void]()\n}\n"
+    expect_sites("void_alloc", src, ["5:24-28"])
+    expect_says("void_alloc_text", src, [
+        "message: a type parameter cannot be `Void`",
+        "label: `alloc_ptr` needs the size of its pointee, and `Void` has none",
+        "help: for a cell that holds a C `void*`, allocate `alloc_ptr[Ptr[Void]]()`",
+    ])
+}
+
+test "scope.alloc[Void] and scope.alloc_n[Void] are E0828, and scope.alloc[Ptr[Void]] is not" {
+    let src = "{FFI}\n@trusted(audit: \"P\")\nfn main() \{\n    with ffi.scope() as s \{\n        let _a = s.alloc[Void]()\n        let _b = s.alloc_n[Void](4)\n        let _c = s.alloc[Ptr[Void]]()\n    }\n}\n"
+    expect_sites("void_scope_alloc", src, ["6:26-30", "7:28-32"])
+    expect_says("void_scope_alloc_n_text", "{FFI}\n@trusted(audit: \"P\")\nfn main() \{\n    with ffi.scope() as s \{\n        let _b = s.alloc_n[Void](4)\n    }\n}\n", [
+        "label: `scope.alloc_n` needs the size of its pointee, and `Void` has none",
+        "allocate `scope.alloc_n[Ptr[Void]](n)`",
+    ])
+}
+
+test "null_ptr[Void] and Ptr[Void] in every type position are not E0828" {
+    let src = "{FFI}\ntype H \{ p: Ptr[Void] }\ntype VP = Ptr[Void]\n@trusted(audit: \"P\")\nfn ok(p: Ptr[Void], q: Ptr[Ptr[Void]], l: List[Ptr[Void]], o: Option[Ptr[Void]], f: fn(Ptr[Void]) -> Ptr[Void], v: VP) -> Ptr[Void] \{\n    let _ = (q, l, o, f, v)\n    p\n}\n@trusted(audit: \"P\")\nfn main() \{\n    let _n = null_ptr[Void]()\n    let _c = alloc_ptr[Ptr[Void]]()\n}\n"
+    expect_sites("void_pointee_ok", src, [])
+}
+
+test "an @ffi signature with Ptr[Void] is not E0828, and one with a bare Void is" {
+    let src = "{FFI}\n@ffi(\"c\", \"free\")\n@trusted(audit: \"P\")\nfn c_free(p: Ptr[Void])\n\n@ffi(\"c\", \"labs\")\n@trusted(audit: \"P\")\nfn c_bad(v: Void) -> Int\n\nfn main() \{}\n"
+    expect_sites("void_ffi_sig", src, ["9:13-17"])
+}
+
+test "a Void trait argument in an impl header or a bound, and channel.new[Void], name the parameter" {
+    let src = "trait Tg[A] \{\n    fn m(self) -> Int\n}\ntype R \{ x: Int }\nimpl Tg[Void] for R \{\n    fn m(self) -> Int \{ 1 }\n}\nfn f[B: Tg[Void]](b: B) -> Int \{ b.m() }\nfn main() \{\n    let _c = channel.new[Void](buffer: 1)\n}\n"
+    expect_sites("void_trait_args", src, ["5:9-13", "8:12-16", "10:26-30"])
+    let texts = e0828_texts(src, "void_trait_args_text")
+    assert_eq(texts.len(), 3, "void_trait_args_text: want three E0828")
+    for t in texts { assert(t.contains("message: a type parameter cannot be `Void`"), "void_trait_args_text:\n{t}") }
+    expect_says("void_impl_trait_arg_text", "trait Tg[A] \{\n    fn m(self) -> Int\n}\ntype R \{ x: Int }\nimpl Tg[Void] for R \{\n    fn m(self) -> Int \{ 1 }\n}\nfn main() \{}\n", [
+        "label: `Void` as the argument of `A` in `Tg[A]`",
+    ])
+    expect_says("void_channel_text", "fn main() \{\n    let _c = channel.new[Void](buffer: 1)\n}\n", [
+        "label: `Void` as the argument of `T` in `Channel[T]`",
+        "help: write `()` for a value that carries no information",
+    ])
+}
+
+test "a Void field of an @ffi.struct or a @derive(Debug) type gets E0828 and no second report" {
+    let ffi_src = "{FFI}\n@ffi.struct(header: \"a.h\", name: \"s_t\")\ntype S \{\n    p: Ptr[Void]\n    q: Void\n}\nfn main() \{}\n"
+    expect_sites("void_ffi_struct_field", ffi_src, ["6:8-12"])
+    compile_test_helpers.expect_no_error(ffi_src, "void_ffi_struct_field_one_report", "E0812")
+    let dbg_src = "@derive(Debug)\ntype A \{ a: Void, b: List[Void] }\nfn main() \{}\n"
+    expect_sites("void_derive_debug_field", dbg_src, ["2:13-17", "2:27-31"])
+    compile_test_helpers.expect_no_error(dbg_src, "void_derive_debug_field_one_report", "E0520")
 }

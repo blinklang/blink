@@ -1428,7 +1428,7 @@ Import only the factory. The controller's methods come from a trait impl in the 
 ```blink
 pub type MockClock {
     time_handler: Handler[Time]
-    advance_fn: fn(Duration) -> Void
+    advance_fn: fn(Duration) -> ()
     elapsed_fn: fn() -> List[Duration]
 }
 
@@ -1503,7 +1503,7 @@ Every `std.testing` mock of a `@handle_all` effect implements every primitive op
 ```blink
 pub type MockEnv {
     env_handler: Handler[Env]
-    set_fn: fn(Str, Str) -> Void
+    set_fn: fn(Str, Str) -> ()
     writes_fn: fn() -> List[(Str, Str)]
 }
 
@@ -1715,7 +1715,7 @@ For tests that want to install a deterministic `Rand` handler in a `with` block 
 pub type MockRand {
     rand_handler: Handler[Rand]
     draws_fn: fn() -> Int
-    reseed_fn: fn(U64) -> Void
+    reseed_fn: fn(U64) -> ()
 }
 
 pub trait MockRandOps {

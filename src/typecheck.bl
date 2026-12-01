@@ -52,7 +52,7 @@ import diagnostics.{
     PTR_OUTSIDE_FFI, FFI_STRUCT_GC_FIELD, BUF_OUTSIDE_FFI_SURFACE, BYTES_GROW_IN_WITH_PTR,
     MISSING_CANONICAL_HEADER, ZERO_ARG_PURE_FOREIGN,
     PINNED_BYTES_ESCAPE, BYTES_PTR_CAST_FORBIDDEN,
-    FFI_OFFSET_ON_SINGLETON, FFI_OFFSET_UNKNOWN_STRIDE, VOID_POINTEE_ACCESS, WITH_ITEM_NOT_A_HANDLER, EFFECT_HANDLE_COLLISION, INSUFFICIENT_HANDLER_COVERAGE,
+    FFI_OFFSET_ON_SINGLETON, FFI_OFFSET_UNKNOWN_STRIDE, VOID_POINTEE_ACCESS, VOID_OUTSIDE_PTR, WITH_ITEM_NOT_A_HANDLER, EFFECT_HANDLE_COLLISION, INSUFFICIENT_HANDLER_COVERAGE,
     TRAIT_CONTRACT_900, TRAIT_CONTRACT_901, TRAIT_CONTRACT_902,
     TRAIT_CONTRACT_903, TRAIT_CONTRACT_904, TRAIT_CONTRACT_905, TRAIT_CONTRACT_906, TYPE_NOT_TRAIT,
     DUPLICATE_TYPE_PARAM, CYCLIC_TYPE_ALIAS, MISSING_PARAM_TYPE, DiagEdge, DiagEdgeKeys, diag_set_edges_since,
@@ -2376,9 +2376,19 @@ type ReportFacts {
     // The E0504 entry of each removed call whose replacement is no code, by its call node. The
     // name walk reports it before the body walk knows whether the call's value is dropped.
     delete_if_dropped: Map[Int, Int]
+    // Each written `Void` (§9.1.1) in the order resolution met it, and what its parent made
+    // of it. Judged after inference: a pointee can resolve before or apart from its `Ptr`, so
+    // the verdict waits until every parent has said what its children are.
+    void_written: List[Int]
+    void_written_seen: Map[Int, Int]
+    void_use: Map[Int, VoidUse]
 }
 
-let mut tc_reports: ReportFacts = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map() }
+fn new_report_facts() -> ReportFacts {
+    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), void_written: [], void_written_seen: Map(), void_use: Map() }
+}
+
+let mut tc_reports: ReportFacts = new_report_facts()
 
 // Tids of @ffi.struct types, so Ptr[T] is allowed for them. Keyed by tid, not by name: a
 // declaration has one type but many spellings, and a name key answers only the spelling that
@@ -16736,7 +16746,9 @@ fn resolve_type_parts_at(name: Str, elems_sl: Int, ann_node: Int, at_context: Bo
     let core = tc_compiler_known_type_meant(name, ann_node)
     if ann_node != -1 {
         tc_check_type_arg_arity(name, core, elems_sl, ann_node)
+        if core == "Void" && !type_ann_is_unit(ann_node) { tc_note_written_void(ann_node) }
     }
+    tc_note_void_type_args(name, core, elems_sl)
     if core != "" {
         let builtin = tc_resolve_compiler_known_type(core, elems_sl, ann_node)
         if builtin != -1 { return builtin }
@@ -19773,7 +19785,8 @@ fn resolve_struct_fields(td: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.
             if is_buf_field {
                 diag_error_at("BufOutsideFfiSurface", BUF_OUTSIDE_FFI_SURFACE, "@ffi.struct field `{fname}` names `Buf` — a `Buf` is a `blink_buf_t*`, not the C pointer the field declares", f, "use `Ptr[T]` for a C pointer field")
             } else if is_ffi_struct != 0 {
-                if ffi_struct_field_type_ok(ftype_ann_name, ftype_id) == 0 {
+                // A written `Void` is E0828 already, and a type gets one report (§9.1.1).
+                if ffi_struct_field_type_ok(ftype_ann_name, ftype_id) == 0 && !tc_ann_writes_void(ftype_ann) {
                     diag_error_at("FfiStructGcField", FFI_STRUCT_GC_FIELD, "@ffi.struct field `{fname}` uses non-FFI type `{ftype_ann_name}` — only sized FFI-compatible types (I8/I16/I32/I64, U8/U16/U32/U64, Int, Float, F32, F64, Bool), `Ptr[T]` and other @ffi.struct types are allowed", f, "use a sized integer/float/bool type, a `Ptr[T]`, or another @ffi.struct type")
                 }
             }
@@ -19914,6 +19927,8 @@ fn tc_check_one_debug_field(f: Int, variant: Int, ftid: Int, tname: Str) ! Diag.
 // parameter is judged at each instance, and a tid the pools hold no entry for is not judged.
 fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what: Str) ! Diag.Report {
     if tid < 0 { return }
+    // A written `Void` is E0828 already, and a type gets one report (§9.1.1).
+    if tc_ann_writes_void(ann) { return }
     let t = resolve_alias_tid(tc_resolve(tid))
     let shown = type_ann_text(ann)
     let need = tc_debug_need(t, [])
@@ -20621,6 +20636,138 @@ fn tc_check_ptr_pointee(pointee: Int, inner: Int) ! Diag.Report {
     if tc_ptr_pointee_is_valid(pointee) != 0 { return }
     let inner_name = node_name(inner)
     diag_error_at("InvalidPtrTypeParam", INVALID_PTR_TYPE, "invalid Ptr type parameter `{inner_name}` — only Void, U8-U64, I8-I64, Int, Float, F32, Ptr, @ffi.struct, or @ffi.opaque types are allowed", inner, "use a valid FFI-compatible type, or annotate the type with @ffi.struct for a known layout or @ffi.opaque for a handle")
+}
+
+// What the parent of a written `Void` made of it. `kind` is VOID_USE_POINTEE (legal: the
+// argument of `Ptr` or of a built-in that takes `Void`), VOID_USE_TYPE_ARG (the argument of
+// `param` in `owner`, a generic type or fn) or VOID_USE_SIZE (the pointee of an allocator,
+// which needs its size). A written `Void` with no entry stands where a type with a value goes.
+type VoidUse {
+    kind: Int
+    param: Str
+    owner: Str
+    owner_is_fn: Bool
+}
+
+const VOID_USE_POINTEE = 0
+const VOID_USE_TYPE_ARG = 1
+const VOID_USE_SIZE = 2
+
+// Whether `ann` writes `Void`. A written `()` resolves to the same type but is the unit type.
+fn tc_ann_writes_void(ann: Int) -> Bool {
+    if ann < 0 || node_kind(ann) != NodeKind.TypeAnn || type_ann_is_unit(ann) { return false }
+    tc_compiler_known_type_meant(node_name(ann), ann) == "Void"
+}
+
+fn tc_note_written_void(ann: Int) {
+    if tc_reports.void_written_seen.contains_key(ann) { return }
+    tc_reports.void_written_seen.insert(ann, 1)
+    tc_reports.void_written.push(ann)
+}
+
+fn tc_note_void_use(ann: Int, use: VoidUse) {
+    if tc_ann_writes_void(ann) { tc_reports.void_use.insert(ann, use) }
+}
+
+fn tc_note_void_pointee(ann: Int) {
+    tc_note_void_use(ann, VoidUse { kind: VOID_USE_POINTEE, param: "", owner: "", owner_is_fn: false })
+}
+
+// The `i`th name in the brackets of a shown generic, `V` for 1 in `Map[K, V]`.
+fn tc_shown_type_param(shown: Str, i: Int) -> Str {
+    let open = shown.byte_index_of("[", 0) ?? -1
+    if open == -1 || !shown.ends_with("]") { return "" }
+    shown.byte_slice(open + 1, shown.byte_len() - 1).split(", ").get(i) ?? ""
+}
+
+// The type arguments of the generic type `name` (written, with its compiler-known meaning
+// `core`): a written `Void` among them is the argument of one of its type parameters.
+fn tc_note_void_type_args(name: Str, core: Str, elems_sl: Int) {
+    if elems_sl == -1 { return }
+    if core == "Ptr" {
+        if sublist_length(elems_sl) >= 1 { tc_note_void_pointee(sublist_get(elems_sl, 0)) }
+        return
+    }
+    // Their children are a value's own types, not type arguments.
+    if core == "Fn" || core == "Tuple" || core == "Handler" { return }
+    // Nearly no type argument is `Void`, and the shown form below costs a lookup and a join.
+    let mut any_void = false
+    let mut vi = 0
+    while !any_void && vi < sublist_length(elems_sl) {
+        any_void = tc_ann_writes_void(sublist_get(elems_sl, vi))
+        vi = vi + 1
+    }
+    if !any_void { return }
+    let mut shown = ""
+    if core != "" {
+        shown = tc_shadowable_type(core).1
+    } else {
+        let mut decl = tc_type_decl_nodes.get(tc_written_type_nominal(name)) ?? -1
+        if decl == -1 { decl = tc_alias_decl_of_written(name) }
+        if decl != -1 && node_type_params(decl) != -1 {
+            shown = "{strip_module_qualifier(name)}{tc_type_param_names(node_type_params(decl))}"
+        }
+    }
+    let mut i = 0
+    while i < sublist_length(elems_sl) {
+        tc_note_void_use(sublist_get(elems_sl, i), VoidUse { kind: VOID_USE_TYPE_ARG, param: tc_shown_type_param(shown, i), owner: shown, owner_is_fn: false })
+        i = i + 1
+    }
+}
+
+// The arguments `args_sl` of the trait `trait_name` in a bound or an impl header: a written
+// `Void` among them is the argument of one of the trait's type parameters.
+fn tc_note_void_trait_args(trait_name: Str, args_sl: Int) {
+    if args_sl == -1 { return }
+    let tr = tc_trait_node_idx.get(trait_name) ?? -1
+    let shown = if tr == -1 { "" } else { "{tc_trait_shown(trait_name)}{tc_type_param_names(node_type_params(tr))}" }
+    let mut i = 0
+    while i < sublist_length(args_sl) {
+        tc_note_void_use(sublist_get(args_sl, i), VoidUse { kind: VOID_USE_TYPE_ARG, param: tc_shown_type_param(shown, i), owner: shown, owner_is_fn: false })
+        i = i + 1
+    }
+}
+
+// E0828 at each written `Void` that is not the argument of `Ptr` or of a built-in that
+// takes it (§9.1.1). The fix for a value with no information is `()`.
+fn tc_report_written_void() ! Diag.Report {
+    for ann in tc_reports.void_written {
+        let use = tc_reports.void_use.get(ann) ?? VoidUse { kind: -1, param: "", owner: "", owner_is_fn: false }
+        if use.kind == VOID_USE_POINTEE { continue }
+        let (line, col, end_line, written_end) = node_written_span(ann)
+        if line == 0 { continue }
+        let end_col = if end_line == line { written_end } else { 0 }
+        let no_size = "`Void` has no size and no value, so a generic fn or type never takes it"
+        if use.kind == VOID_USE_SIZE {
+            let args = if use.owner == "scope.alloc_n" { "(n)" } else { "()" }
+            diag_error_span_label_at_notes("VoidOutsidePtr", VOID_OUTSIDE_PTR, "a type parameter cannot be `Void`", ann, line, col, end_col,
+                "`{use.owner}` needs the size of its pointee, and `Void` has none",
+                "for a cell that holds a C `void*`, allocate `{use.owner}[Ptr[Void]]{args}`\nfor a C struct, declare it with `@ffi.struct` and allocate that type",
+                [no_size])
+            continue
+        }
+        if use.kind == VOID_USE_TYPE_ARG {
+            let label = if use.param != "" { "`Void` as the argument of `{use.param}` in `{use.owner}`" } else { "`Void` as a type argument" }
+            let help = if use.owner_is_fn {
+                "call the method on the pointer, such as `vp.is_null()`\nor write the fn for `Ptr[Void]`"
+            } else if tc_is_shadowable_type_name(tc_shown_type_name(use.owner)) {
+                "write `()` for a value that carries no information"
+            } else {
+                "write a handle type with a `Ptr[Void]` field and no type parameter"
+            }
+            diag_error_span_label_at_notes("VoidOutsidePtr", VOID_OUTSIDE_PTR, "a type parameter cannot be `Void`", ann, line, col, end_col, label, help, [no_size])
+            continue
+        }
+        diag_error_span_label_at_notes("VoidOutsidePtr", VOID_OUTSIDE_PTR, "`Void` is not a type with a value", ann, line, col, end_col,
+            "`Void` has no value: it names only what a C `void*` points to",
+            "write `()` for a value, parameter or return that carries no information\nwrite `Ptr[Void]` for a C `void*`", [])
+    }
+}
+
+// `Map` for `Map[K, V]`.
+fn tc_shown_type_name(shown: Str) -> Str {
+    let open = shown.byte_index_of("[", 0) ?? -1
+    if open == -1 { shown } else { shown.byte_slice(0, open) }
 }
 
 // A type not yet known is not judged: whatever left it unknown reports on its own. A type
@@ -23840,6 +23987,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
             supplied_trait_args = sublist_length(trait_args_sl)
         }
         let mut trait_arg_arity_ok = 1
+        tc_note_void_trait_args(trait_name, trait_args_sl)
         if trait_tparam_count >= 0 && supplied_trait_args != trait_tparam_count {
             trait_arg_arity_ok = 0
             diag_error_at("TraitContract", TRAIT_ARG_ARITY, "impl of trait `{tc_trait_shown(trait_name)}` supplies {supplied_trait_args} type argument(s) but `{tc_trait_shown(trait_name)}` declares {trait_tparam_count}", im, "supply one type argument per trait type parameter: `impl {tc_trait_shown(trait_name)}[...] for {impl_type}`")
@@ -24252,7 +24400,7 @@ fn init_types() ! TypeCheck.Register {
     tc_type_walks = TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), derive_facts: Map(), std_trait_built: Map() }
     tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
     tc_arg_binds_free.clear()
-    tc_reports = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map() }
+    tc_reports = new_report_facts()
     ty_param_list.clear()
     // The method-call facts span all three phases of one check_types, so they are cleared
     // here rather than in resolve_names with the registries that feed them.
@@ -24891,6 +25039,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // Phases 4 and 5: recover the types inference determined but never wrote down, then hold
     // every value node to carrying one.
     tc_stamp_program(program)
+    tc_report_written_void()
 
     // A `Raw[T]` whose literal no `Template[C]` took. Last, because the coercion that
     // consumes one is a caller, and a caller may be checked after the literal it calls with.
@@ -36235,6 +36384,7 @@ fn nr_check_bound_args(bound: Int) ! TypeCheck.Resolve, Diag.Report {
             "write one type argument per trait type parameter: `{strip_module_qualifier(written)}[...]`")
         return
     }
+    tc_note_void_trait_args(trait_name, args_sl)
     let mut i = 0
     while i < got {
         let arg = sublist_get(args_sl, i)
@@ -42730,6 +42880,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
     if kind == NodeKind.ChannelNew {
         tc_check_channel_new_args(node)
         let cn_tps = node_type_params(node)
+        if cn_tps != -1 && sublist_length(cn_tps) >= 1 {
+            tc_note_void_use(sublist_get(cn_tps, 0), VoidUse { kind: VOID_USE_TYPE_ARG, param: "T", owner: "Channel[T]", owner_is_fn: false })
+        }
         if cn_tps != -1 && tc_claim_type_args(node, 1, "channel.new", "write one element type: channel.new[Int](buffer: 8)") != 0 {
             return make_channel_type(resolve_type_ann(sublist_get(cn_tps, 0)))
         }
@@ -46864,6 +47017,9 @@ fn tc_explicit_type_binds(decl: Int, call_node: Int) -> Map[Str, Int] ! TypeChec
     while i < sublist_length(binders) {
         let b = sublist_get(binders, i)
         let arg = sublist_get(targs, i)
+        if tc_ann_writes_void(arg) {
+            tc_reports.void_use.insert(arg, VoidUse { kind: VOID_USE_TYPE_ARG, param: node_name(b), owner: "{node_name(decl)}{tc_type_param_names(binders)}", owner_is_fn: true })
+        }
         // A written argument for a binder the signature uses as a template context reads as
         // that context, as the binder solves when inferred (§3b.5), so `ident[Html](t)` is
         // `ident(t)` at a `Template[Html]`.
@@ -46956,7 +47112,14 @@ fn tc_call_with_type_args(callee: Str, sig: Int, call_node: Int, self_offset: In
 fn tc_ptr_from_type_arg(call_node: Int, callee: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
     let help = "`{callee}` takes one type argument, the pointee, as in `{callee}[U8]()`"
     if tc_claim_type_args(call_node, 1, callee, help) == 0 { return tc_error_recovery_tid() }
-    make_ptr_type(resolve_type_ann(sublist_get(node_type_params(call_node), 0)))
+    let arg = sublist_get(node_type_params(call_node), 0)
+    // `null_ptr` makes a `NULL` and needs nothing of the pointee; an allocator needs its size.
+    if callee == "null_ptr" {
+        tc_note_void_pointee(arg)
+    } else {
+        tc_note_void_use(arg, VoidUse { kind: VOID_USE_SIZE, param: "T", owner: callee, owner_is_fn: true })
+    }
+    make_ptr_type(resolve_type_ann(arg))
 }
 
 // A container given its element types in brackets, as `Map[Str, Int]()`. The written
@@ -46974,6 +47137,12 @@ fn tc_container_ctor_from_type_args(call_node: Int, name: Str) -> Int ! TypeChec
     }
     if tc_claim_type_args(call_node, declared, name, help) == 0 { return tc_error_recovery_tid() }
     let targs = node_type_params(call_node)
+    let shown = if name == "Map" { "Map[K, V]" } else if name == "Set" { "Set[T]" } else { "List[T]" }
+    let mut ti = 0
+    while ti < sublist_length(targs) {
+        tc_note_void_use(sublist_get(targs, ti), VoidUse { kind: VOID_USE_TYPE_ARG, param: tc_shown_type_param(shown, ti), owner: shown, owner_is_fn: false })
+        ti = ti + 1
+    }
     let first = resolve_type_ann(sublist_get(targs, 0))
     if name == "List.new" || name == "List.with_capacity" { return make_list_type(first) }
     // `Set[T]()` and `Map[K, V]()` write the key as a type argument, so it is judged as a

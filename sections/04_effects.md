@@ -3421,12 +3421,12 @@ effect DB {
     effect Read {
         // query, query_one
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError]
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[Void, DBError]
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[Void, DBError]
+        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError]
+        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError]
         fn column_int(s: Stmt, idx: Int) -> Int
         fn column_text(s: Stmt, idx: Int) -> Str
-        fn reset(s: Stmt) -> Result[Void, DBError]
-        fn finalize(s: Stmt) -> Result[Void, DBError]
+        fn reset(s: Stmt) -> Result[(), DBError]
+        fn finalize(s: Stmt) -> Result[(), DBError]
     }
     effect Write {
         // exec, execute, begin, commit, rollback
@@ -3498,7 +3498,7 @@ The error names the method that the code wrote, and says which operation the met
 The other operations need only `DB.Read`. A fn with `! DB.Read` can bind parameters and read columns. A caller that holds `DB.Write` does the `step` between them:
 
 ```blink
-fn bind_user(s: Stmt, id: Int, name: Str) -> Result[Void, DBError] ! DB.Read {
+fn bind_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read {
     s.bind_int(1, id)?
     s.bind_text(2, name)?
     Ok(())
@@ -3508,7 +3508,7 @@ fn current_name(s: Stmt) -> Str ! DB.Read {
     s.column_text(1)
 }
 
-fn insert_user(s: Stmt, id: Int, name: Str) -> Result[Void, DBError] ! DB.Read, DB.Write {
+fn insert_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read, DB.Write {
     bind_user(s, id, name)?
     s.step()?
     s.reset()?
@@ -3607,7 +3607,7 @@ impl Closeable for Stmt {
 `with db.prepare(sql)? as s { }` finalizes `s` at the end of the block on every exit path. The `with` is charged `DB.Read`, the row of `close` (§5.5). The call of `prepare` needs that row already. The binding `s` follows E0601 and E0602 like any other `Closeable` binding. The `with ... as` close and an explicit `finalize` can both run. The second one does nothing. These functions run under the `DB` handler that their caller installs:
 
 ```blink
-fn add_all(xs: List[Int]) -> Result[Void, DBError] ! DB {
+fn add_all(xs: List[Int]) -> Result[(), DBError] ! DB {
     for x in xs {
         with db.prepare("INSERT INTO t VALUES ({x})")? as s {
             s.step()?
@@ -3616,7 +3616,7 @@ fn add_all(xs: List[Int]) -> Result[Void, DBError] ! DB {
     Ok(())
 }
 
-fn finalize_twice() -> Result[Void, DBError] ! DB {
+fn finalize_twice() -> Result[(), DBError] ! DB {
     with db.prepare("INSERT INTO t VALUES (1)")? as s {
         s.step()?
         s.finalize()?
@@ -3635,17 +3635,17 @@ fn scripted_db() -> Handler[DB] ! State {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
         fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[Void, DBError] { Ok(()) }
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[Void, DBError] { Ok(()) }
+        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] { Ok(()) }
+        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] { Ok(()) }
         fn column_int(s: Stmt, idx: Int) -> Int { 7 }
         fn column_text(s: Stmt, idx: Int) -> Str { "ada" }
-        fn reset(s: Stmt) -> Result[Void, DBError] { Ok(()) }
-        fn finalize(s: Stmt) -> Result[Void, DBError] { Ok(()) }
-        fn exec(sql: Template[DB]) -> Result[Void, DBError] { Ok(()) }
+        fn reset(s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
         fn execute(sql: Template[DB]) -> Result[Int, DBError] { Ok(1) }
-        fn begin() -> Result[Void, DBError] { Ok(()) }
-        fn commit() -> Result[Void, DBError] { Ok(()) }
-        fn rollback() -> Result[Void, DBError] { Ok(()) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
         fn step(s: Stmt) -> Result[Int, DBError] { Ok(101) }
     }
 }
@@ -3696,23 +3696,23 @@ fn no_step_db() -> Handler[DB ! DB] ! State {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
         fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[Void, DBError] { Ok(()) }
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[Void, DBError] { Ok(()) }
+        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] { Ok(()) }
+        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] { Ok(()) }
         fn column_int(s: Stmt, idx: Int) -> Int { 7 }
         fn column_text(s: Stmt, idx: Int) -> Str { "ada" }
-        fn reset(s: Stmt) -> Result[Void, DBError] { Ok(()) }
-        fn finalize(s: Stmt) -> Result[Void, DBError] { Ok(()) }
-        fn exec(sql: Template[DB]) -> Result[Void, DBError] { Ok(()) }
+        fn reset(s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
         fn execute(sql: Template[DB]) -> Result[Int, DBError] { Ok(1) }
-        fn begin() -> Result[Void, DBError] { Ok(()) }
-        fn commit() -> Result[Void, DBError] { Ok(()) }
-        fn rollback() -> Result[Void, DBError] { Ok(()) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
         // step is omitted: it forwards to the enclosing handler
     }
 }
 
 // the caller installs a driver's connection; `no_step_db()` forwards `step` to it
-fn run() -> Result[Void, DBError] ! DB, IO {
+fn run() -> Result[(), DBError] ! DB, IO {
     with no_step_db() {
         let s = db.prepare("SELECT 1")?
         match s.step() {
@@ -5095,7 +5095,7 @@ A program adds the package to blink.toml and imports it. The package `org/name` 
 import std.db
 import blinklang.sqlite
 
-fn setup() -> Result[Void, DBError]
+fn setup() -> Result[(), DBError]
     ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
     with sqlite.connect(":memory:")? {
         db.exec(t"CREATE TABLE users (name TEXT)")?
@@ -5109,7 +5109,7 @@ A driver package exports `connect`, and `connect` returns `Result[Connection, DB
 The handler of a driver's connection owns the `Stmt` values that it makes (§4.4.10). It keeps them in a map. `connect` makes the map, `Connection` holds it, and `enter` gives it to the handler. `prepare` makes a token with `Stmt.new()` and adds it to the map. `finalize` keeps the token in the map and marks it as finalized. `prepare` and `step` first check that the connection is open. `step` and `finalize` then look up their token. This part of `sqlite_handler` shows `prepare`, `step` and `finalize`. `sqlite_prepare`, `sqlite_step` and `sqlite_finalize` are private functions of the package:
 
 ```blink
-fn check_open(closed: List[Bool]) -> Result[Void, DBError] {
+fn check_open(closed: List[Bool]) -> Result[(), DBError] {
     if closed.is_empty() { Ok(()) } else { Err(ConnectionError("connection is closed")) }
 }
 
@@ -5131,7 +5131,7 @@ fn sqlite_handler(handle: Sqlite3, mut stmts: Map[Stmt, Entry], closed: List[Boo
                 None => Err(ExecError("statement belongs to another connection"))
             }
         }
-        fn finalize(s: Stmt) -> Result[Void, DBError] {
+        fn finalize(s: Stmt) -> Result[(), DBError] {
             match stmts.get(s) {
                 Some(Open(raw)) => {
                     sqlite_finalize(raw)
@@ -5159,7 +5159,7 @@ When the `with` exits, the driver finalizes every `Stmt` that is still open. A `
 import std.db
 import blinklang.sqlite
 
-fn late(a: Str, b: Str) -> Result[Void, DBError]
+fn late(a: Str, b: Str) -> Result[(), DBError]
     ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, IO {
     let mut kept: Option[Stmt] = None
     with sqlite.connect(a)? {
@@ -5181,7 +5181,7 @@ fn late(a: Str, b: Str) -> Result[Void, DBError]
 A second `with` on the same `Connection` runs `exit()` a second time. The marks and `closed` make that safe. The sweep finds no `Open` entry, `closed` is not empty so the close does not run again, and the handler of the second `with` gives `Err(ConnectionError("connection is closed"))` for a new statement. W0611 (§5.5) still warns about the second `with`:
 
 ```blink
-fn twice(path: Str) -> Result[Void, DBError]
+fn twice(path: Str) -> Result[(), DBError]
     ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, IO {
     let c = sqlite.connect(path)?
     with c {
@@ -6865,12 +6865,12 @@ A type can store a callback in a field. The row of the callback must stay on the
 
 ```blink
 type Cleanup[! _] {
-    action: fn() -> Void ! _
+    action: fn() -> () ! _
 }
 
 type Job[T ! _] {                  // type parameter first, then the slot
     input: T
-    run: fn(T) -> Void ! _
+    run: fn(T) -> () ! _
 }
 ```
 
@@ -6878,7 +6878,7 @@ A type has at most one slot, and the slot is exactly `! _`. These are errors:
 
 ```blink
 type Late {
-    action: fn() -> Void ! _       // ERROR E0551: `_` has no slot (fix: `type Late[! _]`)
+    action: fn() -> () ! _       // ERROR E0551: `_` has no slot (fix: `type Late[! _]`)
 }
 
 type Idle[! _] {
@@ -6886,16 +6886,16 @@ type Idle[! _] {
 }
 
 type Named[! e] {                  // ERROR E0571: named rows are v2 (§4.15.6)
-    action: fn() -> Void ! e
+    action: fn() -> () ! e
 }
 
 type Two[! _, ! _] {               // ERROR E0571: a type has one row slot
-    a: fn() -> Void ! _
-    b: fn() -> Void ! _
+    a: fn() -> () ! _
+    b: fn() -> () ! _
 }
 
 type Cleanup ! _ {                 // ERROR E0573: write the slot in brackets, `type Cleanup[! _] {`
-    action: fn() -> Void ! _
+    action: fn() -> () ! _
 }
 ```
 
@@ -6926,7 +6926,7 @@ A `_` in a parameter type of the form `T[! _]` is a source of `_` for the fn (§
 **Construction.** A struct literal infers the slot from the rows of the closures in the fields. A fn with a `! _` parameter may return the slotted type. The `_` in the return type is the union of the `! _` parameters (§4.15.2). The pass of a closure to such a fn charges nothing: the value holds the closure, and the charge happens where something calls it.
 
 ```blink
-pub fn cleanup(action: fn() -> Void ! _) -> Cleanup[! _] {   // OK: the return slot has a source
+pub fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] {   // OK: the return slot has a source
     Cleanup { action: action }
 }
 
@@ -6941,8 +6941,8 @@ fn make(path: Str) -> Cleanup[! FS.Delete] {
 
 ```blink
 impl Scoped for Cleanup[! _] {
-    type Context = Void
-    fn enter(self) -> Void { let _ = self }
+    type Context = ()
+    fn enter(self) -> () { let _ = self }
     fn exit(self, ok: Bool) ! _ {   // OK: `_` is the slot of `Cleanup[! _]`
         let _ = ok
         (self.action)()
@@ -7026,7 +7026,7 @@ fn bad() ! Net.Listen {
 ```blink
 type Timer[! _] {
     every: Int
-    tick: fn(Int) -> Void ! _
+    tick: fn(Int) -> () ! _
 }
 
 fn fire(t: Timer[! _], n: Int) ! _ {
@@ -7039,7 +7039,7 @@ fn main() ! IO {
 }
 ```
 
-**What stays the same.** A field with a concrete row (`fn() -> Void ! IO.Log`) is legal and needs no slot. Each call through it is charged `IO.Log`. A field with no row is pure. A lazy `iter.map` with an effectful callback is still an error in v1 (§3c.1, §4.15.6).
+**What stays the same.** A field with a concrete row (`fn() -> () ! IO.Log`) is legal and needs no slot. Each call through it is charged `IO.Log`. A field with no row is pure. A lazy `iter.map` with an effectful callback is still an error in v1 (§3c.1, §4.15.6).
 
 #### 4.15.6 What Is Deferred to v2
 
