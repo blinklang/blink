@@ -7706,7 +7706,7 @@ An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[In
 
 1. The type argument of `Ptr[T]` is one that `Ptr` accepts: `error[InvalidPtrTypeParam]` (E0810), §9.1.1 *The `Ptr[T]` Type*.
 
-The list is closed. A new entry is a change to this spec. `T := Void` is not on the list: it is E0828 at the call, written or inferred (§9.1.1), so `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
+The list is closed. A new entry is a change to this spec. `T := Void` is not on the list: a type parameter cannot be `Void`, written or inferred, and the signature alone decides it (E0828, §9.1.1). So `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
 
 ```blink
 @trusted(audit: "RAW-1")
@@ -10145,7 +10145,7 @@ fn log(msg: Str) ! IO {
 // return type is (), omitted by convention
 ```
 
-`()` is **not** `Void`. `Void` (§9.1.1) is the FFI-only marker for C's incomplete `void` pointee type; it has no value representation and is well-formed only as the argument of `Ptr[_]` (`Ptr[Void]` = `void*`). Wherever a value, parameter, or return type carries "no information," write `()`, never `Void` — using `Void` outside `Ptr` is a compile error (E0828).
+`()` is **not** `Void`. `Void` (§9.1.1) is the FFI-only marker for C's incomplete `void` pointee type; it has no value representation and is well-formed only as the argument of `Ptr[_]` (`Ptr[Void]` = `void*`) and of the few built-in operations that §9.1.1 lists, such as `null_ptr[Void]()`. A type parameter of a fn or a type cannot be `Void`. Wherever a value, parameter, or return type carries "no information," write `()`, never `Void` — using `Void` outside `Ptr` is a compile error (E0828).
 
 #### No 1-Tuples
 

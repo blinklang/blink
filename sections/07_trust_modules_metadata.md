@@ -2131,11 +2131,13 @@ fn raw_sqlite3_open(filename: Ptr[U8], db: Ptr[Ptr[Void]]) -> Int ! FS.Read, FS.
 
 // The safe wrapper — this is what application code calls
 pub fn open_database(path: Str) -> Result[Database, DbError] ! FS.Read, FS.Write, FS.Delete {
-    let db_ptr = alloc_ptr[Void]()
-    let rc = raw_sqlite3_open(path.as_cstr(), db_ptr.addr())
-    match rc {
-        0 => Ok(Database.from_ptr(db_ptr))
-        _ => Err(DbError.from_code(rc))
+    with ffi.scope() as scope {
+        let db_ptr = scope.alloc[Ptr[Void]]()   // a Ptr[Ptr[Void]] out-param cell
+        let rc = raw_sqlite3_open(scope.cstr(path), db_ptr)
+        match rc {
+            0 => Ok(Database.from_ptr(scope.take(db_ptr.deref())))
+            _ => Err(DbError.from_code(rc))
+        }
     }
 }
 ```
@@ -2347,17 +2349,39 @@ fn raw_getenv(name: Ptr[U8]) -> Ptr[U8] ! Env
 
 **Nesting:** `Ptr[Ptr[T]]` is allowed and maps to `T**`. This is required for C out-parameters (e.g., `sqlite3_open`'s `sqlite3**` parameter): allocate the cell with `scope.alloc[Ptr[T]]()`, pass it directly to C, then read it back with `.deref()` (which yields `Ptr[T]`).
 
-**The `Void` type:** `Void` is the FFI-only marker for C's incomplete `void` pointee type. It is **well-formed only as the argument of `Ptr[_]`** — `Ptr[Void]` is `void*`. `Void` has no value representation (see *`.deref()` / `.write()` on `Ptr[Void]`* below): it is not a value type, and it may not appear as a standalone type, a function parameter or return type, a field type, or a generic argument anywhere except directly under `Ptr`. Every such non-`Ptr` use is a compile error (**E0828**) whose fix points at the unit type — the type that carries "no meaningful value" for a Blink value, parameter, or return is `()` (the unit type, §3.8), never `Void`.
+**The `Void` type:** `Void` is the FFI-only marker for C's incomplete `void` pointee type. It is **well-formed only as the argument of `Ptr[_]`** — `Ptr[Void]` is `void*`. `Void` has no value representation (see *`.deref()` / `.write()` on `Ptr[Void]`* below): it is not a value type, and it may not appear as a standalone type, a function parameter or return type, a field type, or a type argument of a generic fn or type. The only exceptions are `Ptr[Void]` and the built-in operations marked "yes" in the *`T` may be `Void`* column of the operation tables (*Pointer Operations*, *`FfiScope` operations*). Every other use is a compile error (**E0828**) whose fix points at the unit type — the type that carries "no meaningful value" for a Blink value, parameter, or return is `()` (the unit type, §3.8), never `Void`.
 
-A type parameter bound to `Void` is a generic argument outside `Ptr`, whether the program writes it or the compiler infers it. Both are E0828 at the call. So a generic body never has `T := Void`, and E0825 fires only on a written `Ptr[Void]`:
+**A type parameter cannot be `Void`.** This holds for the type parameters of a fn and of a type, and for `Void` that the program writes or that the compiler infers. The error is E0828 at the place that sets `T := Void`: the written `Void`, or the argument it was inferred from. The signature of the generic decides, and its body is never read. So a body that only tests the pointer is rejected the same as a body that reads through it. A generic body never has `T := Void`, so E0825 fires only on a written `Ptr[Void]`:
 
 ```blink
-fn r[T](p: Ptr[T]) -> T { p.deref() }   // ok: `T` is never `Void`
+type Box[T] {
+    p: Ptr[T]
+}
+
+@trusted(audit: "RAW-1")
+fn r[T](p: Ptr[T]) -> T { p.deref() }                  // ok: `T` is never `Void`
+
+@trusted(audit: "RAW-1")
+fn is_null_any[T](p: Ptr[T]) -> Bool { p.is_null() }   // ok: `T` is never `Void`
+
+@trusted(audit: "RAW-1")
+fn is_null_void(p: Ptr[Void]) -> Bool { p.is_null() }  // ok: not generic
+
+@trusted(audit: "RAW-1")
 fn use_it(vp: Ptr[Void]) {
-    r[Void](vp)                        // E0828 at the call: `Void` as the argument of `T`
-    r(vp)                              // E0828 at the call: `T := Void` is inferred
+    r[Void](vp)                         // E0828 at `Void`
+    r(vp)                               // E0828 at `vp`: `T := Void` is inferred from `vp`
+    is_null_any(vp)                     // E0828 at `vp`: the body of `is_null_any` is not read
+    vp.is_null()                        // ok: the method on `Ptr[Void]`
+    is_null_void(vp)                    // ok
+    let b: Box[Void] = Box { p: vp }    // E0828 at `Void`: a type's parameter follows the same rule
+    let n = null_ptr[Void]()            // ok: a built-in that accepts `Void`
 }
 ```
+
+For a generic helper, the fix is the method on the pointer or a second fn written for `Ptr[Void]`. For a generic type such as `Box[T]`, the fix is a type with a `Ptr[Void]` field and no type parameter. The message never says "outside `Ptr`" when `T` sits under `Ptr`. It names the argument that set `T := Void` and gives the fix (*Diagnostic Integration*, below).
+
+Only built-in operations accept `Void` as a type argument. Each operation table below has a *`T` may be `Void`* column, and the column is the full list. An operation is "yes" only when it needs no size and no value of `T`: `null_ptr[T]()` makes a `NULL`, and `scope.take(ptr)` moves the pointer off the cleanup list. An operation that needs the size of `T` (`alloc_ptr`, `scope.alloc`, `scope.alloc_n`) gives E0828 for `Void`, not E0825: it reads and stores nothing. The list is closed. A new "yes" is a change to this spec.
 
 `()` and `Void` are two different kinds of thing, and the confinement of `Void` to `Ptr[Void]` is its definition, not a restriction bolted onto a general type. `()` is an *inhabited* value type: one value, a representation, usable as a return, a field, or a generic argument (`Result[(), E]`, `Map[Str, ()]`). `Void` mirrors C's incomplete `void` — no value representation, existing only as the thing a `void*` points at. This is exactly why `Ptr[Void].deref()` / `.write()` are rejected (E0825, below): there is no value of type `Void` to read or write.
 
@@ -2477,23 +2501,25 @@ An `@ffi.struct` type with a `Ptr` field, directly or through a nested `@ffi.str
 
 This is the **canonical** `Ptr[T]` operations table. §9.1.3 extends it with `@ffi.struct` field projection (`p.field.read()` / `p.field.write(v)`) and array regions (`scope.alloc_n`); no other section redefines these operations.
 
-| Operation | Signature | C Mapping | Description |
-|-----------|-----------|-----------|-------------|
-| `alloc_ptr[T]()` | `fn alloc_ptr[T]() -> Ptr[T]` | zeroed memory of `sizeof(T)` bytes | Allocate zero-initialized memory for one `T` (freed at an unspecified later time; prefer `scope.alloc`) |
-| `null_ptr[T]()` | `fn null_ptr[T]() -> Ptr[T]` | `NULL` | Construct a null pointer of type `Ptr[T]` — the only way to spell `NULL` in Blink |
-| `.deref()` | `fn deref(self) -> T` | `*ptr` | Read the value behind the pointer. **No null check** — the pointee is an audited premise (see *Nullability*). Rejected on `Ptr[Void]` (E0825) |
-| `.write(value)` | `fn write(self, value: T)` | `*ptr = value` | Write a value through the pointer. Takes plain `self`: a write through a pointer is an effect, not a `mut` mutation (§3.6 *Mutable Parameters*). Rejected on `Ptr[Void]` (E0825) |
-| `.is_null()` | `fn is_null(self) -> Bool` | `ptr == NULL` | Test whether the pointer is null. Defined as shorthand for `p == null_ptr()` |
-| `.addr()` | `fn addr(self) -> Int` | `(intptr_t)ptr` | The pointer's numeric address as an `Int`. **NOT** `&ptr` — an observation, not an out-parameter |
-| `.offset(i)` | `fn offset(self, i: Int) -> Ptr[T]` | `ptr + i` | Pointer to element `i` of an `alloc_n` region (§9.1.3). Rejected on a singleton `alloc[T]()`/`alloc_ptr[T]()` result (E0813) |
-| `.as_cstr()` | `fn as_cstr(self: Str) -> Ptr[U8]` | `strdup(s)` | Convert a Blink `Str` to a null-terminated C string copy (method on `Str`) |
-| `.to_str()` | `fn to_str(self: Ptr[U8]) -> Option[Str]` | null-check + copy | Convert a null-terminated C string to a Blink `Str`. `None` if the pointer is null |
+| Operation | Signature | C Mapping | `T` may be `Void` | Description |
+|-----------|-----------|-----------|-------------------|-------------|
+| `alloc_ptr[T]()` | `fn alloc_ptr[T]() -> Ptr[T]` | zeroed memory of `sizeof(T)` bytes | no: E0828, needs `sizeof(T)` | Allocate zero-initialized memory for one `T` (freed at an unspecified later time; prefer `scope.alloc`) |
+| `null_ptr[T]()` | `fn null_ptr[T]() -> Ptr[T]` | `NULL` | yes | Construct a null pointer of type `Ptr[T]` — the only way to spell `NULL` in Blink |
+| `.deref()` | `fn deref(self) -> T` | `*ptr` | no: E0825 | Read the value behind the pointer. **No null check** — the pointee is an audited premise (see *Nullability*). Rejected on `Ptr[Void]` (E0825) |
+| `.write(value)` | `fn write(self, value: T)` | `*ptr = value` | no: E0825 | Write a value through the pointer. Takes plain `self`: a write through a pointer is an effect, not a `mut` mutation (§3.6 *Mutable Parameters*). Rejected on `Ptr[Void]` (E0825) |
+| `.is_null()` | `fn is_null(self) -> Bool` | `ptr == NULL` | yes | Test whether the pointer is null. Defined as shorthand for `p == null_ptr()` |
+| `.addr()` | `fn addr(self) -> Int` | `(intptr_t)ptr` | yes | The pointer's numeric address as an `Int`. **NOT** `&ptr` — an observation, not an out-parameter |
+| `.offset(i)` | `fn offset(self, i: Int) -> Ptr[T]` | `ptr + i` | no: E0838, needs `sizeof(T)` | Pointer to element `i` of an `alloc_n` region (§9.1.3). Rejected on a singleton `alloc[T]()`/`alloc_ptr[T]()` result (E0813) |
+| `.as_cstr()` | `fn as_cstr(self: Str) -> Ptr[U8]` | `strdup(s)` | n/a | Convert a Blink `Str` to a null-terminated C string copy (method on `Str`) |
+| `.to_str()` | `fn to_str(self: Ptr[U8]) -> Option[Str]` | null-check + copy | n/a | Convert a null-terminated C string to a Blink `Str`. `None` if the pointer is null |
 
-`Ptr[T]` also supports `==` / `!=`; equality against `null_ptr()` is the primitive that `.is_null()` desugars to.
+`Ptr[T]` also supports `==` / `!=`, also on `Ptr[Void]`; equality against `null_ptr()` is the primitive that `.is_null()` desugars to.
+
+In the *`T` may be `Void`* column, "yes" means the operation needs no size and no value of `T`. For a method, `T` is the pointee of the receiver.
 
 **`.deref()` semantics — bare `T`, `Option` is not returned.** `deref` reads the pointee and returns it **unwrapped**. It performs no null check: dereferencing a null or dangling pointer is undefined behaviour, accounted for by the `@ffi`/`@trusted` audit gate (E0811), not by the type. The reason `Option` is *not* returned follows the **"Option must be earned"** principle: an operation returns `Option[T]` only when a failure is observable as a value the operation itself produces (as `.to_str()` observes a null terminator). A load's null-partiality is not recoverable as a value, so no `Option` can honestly model it — wrapping it would advertise a check `deref` does not perform. When you need the null test, spell it: `if p.is_null() { ... }` before the read.
 
-**`.deref()` / `.write()` on `Ptr[Void]` — rejected (E0825).** `Void` has no value representation, so there is no bare `T` for `deref` to return and no value for `write` to store (`*(void*)p` is a C constraint violation). Both ops are rejected at compile time; see *Diagnostic Integration*. Every other operation — `.addr()`, `.offset()`, `==`, `.is_null()`, `null_ptr[Void]()`, and passing the pointer to C — is unaffected, so `Ptr[Void]` remains fully usable as an opaque handle.
+**`.deref()` / `.write()` on `Ptr[Void]` — rejected (E0825).** `Void` has no value representation, so there is no bare `T` for `deref` to return and no value for `write` to store (`*(void*)p` is a C constraint violation). Both ops are rejected at compile time; see *Diagnostic Integration*. `.offset(i)` is also rejected, with E0838: `Void` has no size, so there is no stride. Every other operation — `.addr()`, `==`, `.is_null()`, `null_ptr[Void]()`, `scope.take(ptr)`, and passing the pointer to C — is unaffected, so `Ptr[Void]` remains fully usable as an opaque handle.
 
 **`.addr()` semantics — numeric address, not address-of.** `addr` returns the pointer's address as a plain `Int`, mapping to `(intptr_t)ptr` — an *observation* of the pointer's value. It is **not** `&ptr`: there is no `Ptr.from_int(Int)` and none is provided, so the integer is not a capability to reconstruct the pointer. For a C **out-parameter** (`T**`), do not take the address of a local — allocate the cell as a pointer-to-pointer and pass it directly:
 
@@ -2559,12 +2585,12 @@ with ffi.scope() as scope {
 
 **`FfiScope` operations** — the receiver in every row is the `FfiScope` value `ffi.scope()` returns (see *The `FfiScope` type*, below):
 
-| Operation | Signature | Description |
-|-----------|-----------|-------------|
-| `scope.alloc[T]()` | `fn alloc[T](self) -> Ptr[T]` | Allocate zero-initialized memory, tracked by scope |
-| `scope.alloc_n[T](n)` | `fn alloc_n[T](self, n: Int) -> Ptr[T]` | Allocate zero-initialized memory for `n` values, tracked by scope |
-| `scope.cstr(s)` | `fn cstr(self, s: Str) -> Ptr[U8]` | Create scoped null-terminated C string copy |
-| `scope.take(ptr)` | `fn take[T](self, ptr: Ptr[T]) -> Ptr[T]` | Transfer pointer ownership out of scope (not freed at scope exit) |
+| Operation | Signature | `T` may be `Void` | Description |
+|-----------|-----------|-------------------|-------------|
+| `scope.alloc[T]()` | `fn alloc[T](self) -> Ptr[T]` | no: E0828, needs `sizeof(T)` | Allocate zero-initialized memory, tracked by scope |
+| `scope.alloc_n[T](n)` | `fn alloc_n[T](self, n: Int) -> Ptr[T]` | no: E0828, needs `sizeof(T)` | Allocate zero-initialized memory for `n` values, tracked by scope |
+| `scope.cstr(s)` | `fn cstr(self, s: Str) -> Ptr[U8]` | n/a | Create scoped null-terminated C string copy |
+| `scope.take(ptr)` | `fn take[T](self, ptr: Ptr[T]) -> Ptr[T]` | yes | Transfer pointer ownership out of scope (not freed at scope exit) |
 
 **Scope rules:**
 - All allocations made through a scope are freed when the `with` block exits (normal return, `?` early return, or any other exit path).
@@ -2854,10 +2880,10 @@ error[E0811]: Ptr[T] used outside FFI context
 warning[W0810]: unscoped pointer allocation
  --> db/sqlite.bl:15:5
   |
-15|     let ptr = alloc_ptr[Void]()
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ allocated outside `ffi.scope()`
+15|     let ptr = alloc_ptr[Ptr[Void]]()
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ allocated outside `ffi.scope()`
   |
-  = help: wrap in `with ffi.scope() as scope { scope.alloc[Void]() }`
+  = help: wrap in `with ffi.scope() as scope { scope.alloc[Ptr[Void]]() }`
   = note: unscoped pointers are freed at an unspecified later time (non-deterministic)
 
 error[E0825]: cannot deref `Ptr[Void]` — the pointee type is unknown
@@ -2870,6 +2896,26 @@ error[E0825]: cannot deref `Ptr[Void]` — the pointee type is unknown
           `.is_null()`, but there is no value behind it to read or write
   = help: if you know the pointee type, declare it — `Ptr[Int]`, `Ptr[U8]`, …
   = help: for a C struct, use `@ffi.struct` and read fields with `p.field.read()`
+
+error[E0828]: a type parameter cannot be `Void`
+ --> db/sqlite.bl:31:17
+   |
+31 |     is_null_any(vp)
+   |                 ^^ `T := Void` is inferred from `vp: Ptr[Void]`
+   |
+   = note: `Void` has no size and no value, so a generic fn or type never takes it;
+           only `Ptr[Void]`, `null_ptr[Void]()` and `scope.take(ptr)` do
+   = help: call the method on the pointer: `vp.is_null()`
+   = help: or write the fn for `Ptr[Void]`: `fn is_null_void(p: Ptr[Void]) -> Bool`
+
+error[E0828]: a type parameter cannot be `Void`
+ --> db/sqlite.bl:35:16
+   |
+35 |     let b: Box[Void] = Box { p: vp }
+   |                ^^^^ `Void` as the argument of `T` in `Box[T]`
+   |
+   = note: `Void` has no size and no value, so a generic fn or type never takes it
+   = help: write a handle type with a `Ptr[Void]` field and no type parameter
 
 error[E0601]: pointer from a shorter-lived scope passed beside a pointer container (tag-mismatch)
   --> src/net.bl:9:9
@@ -2899,7 +2945,7 @@ Pointer Allocations: 3 across 2 modules
     ffi.scope()       line 15    scoped (OK)
     ffi.scope()       line 28    scoped (OK)
   net/curl.bl:
-    alloc_ptr[Void]   line 7     unscoped (WARNING)
+    alloc_ptr[U8]     line 7     unscoped (WARNING)
 ```
 
 ### 9.1.2 Native Dependency Resolution
