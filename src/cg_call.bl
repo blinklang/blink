@@ -65,7 +65,7 @@ import cname.{
     c_values_eq_name, c_tuple_member,
 }
 import ir.{
-    ir_line_text, ir_note_source, ir_call_direct, ir_call_runtime, ir_call_closure, ir_call_indirect, ir_cast, ir_unary, ir_unbox, ir_box, ir_box_into,
+    ir_line_text, ir_note_source, ir_call_direct, ir_call_runtime, ir_call_closure, ir_call_indirect, ir_cast, ir_unary, ir_unbox, ir_box, ir_box_into, ir_box_in, ir_container_owner,
     ir_assign, ir_binary, ir_block, ir_break, ir_carrier_tag, ir_carrier_wrap,
     ir_const, ir_global_ref, ir_if, ir_let, ir_loop, ir_struct_new, ir_var_ref, ir_field_get,
     ir_field_set, ir_enum_new, ir_container_new, ir_container_spread, ir_sized_alloc, ir_heap_alloc, ir_select, ir_switch, ir_expr_stmt,
@@ -1474,6 +1474,29 @@ fn cc_into_slot(node: Int, shape: ElementShape, value: Int) -> Int ! Diag.Report
     if cc_shape_stopped(shape) { return cc_slot_shape_missing(node) }
     if shape.boxed { return ir_box(shape.tid, node, shape.slot.c_spelling, shape.value.c_spelling, value) }
     cc_to_slot_word(shape.tid, node, shape.slot, value)
+}
+
+// An element a store puts into a container that already exists. Its box is read for as
+// long as the container lives, which may be longer than the arena active at the store, so
+// it is allocated where the container allocates its own storage. `recv` is the receiver
+// that cc_receiver_bound bound.
+fn cc_into_owned_slot(node: Int, shape: ElementShape, value: Int, recv: Int) -> Int ! Diag.Report {
+    if !shape.boxed { return cc_into_slot(node, shape, value) }
+    ir_box_in(shape.tid, node, shape.slot.c_spelling, shape.value.c_spelling, value, ir_container_owner(node, cc_receiver_reread(node, recv)))
+}
+
+// The receiver of a store that boxes, bound once: the call reads it and the box reads its
+// owner, and a receiver that is an expression must run once. It is bound even when it is a
+// plain name, because a later argument may assign that name before the box reads its owner.
+fn cc_receiver_bound(node: Int, receiver: Int) -> Int ! Diag.Report {
+    let name = c_mint_local("own")
+    cg_expr_push_pending(node, ir_let(ir_tid(receiver), node, ir_c_spelling(receiver), name, ir_slot_form(receiver), receiver))
+    ir_var_ref(ir_tid(receiver), node, ir_c_spelling(receiver), name, ir_slot_form(receiver))
+}
+
+// A second read of a receiver cc_receiver_bound bound. The IR wants a fresh node per read.
+fn cc_receiver_reread(node: Int, bound: Int) -> Int ! State {
+    ir_var_ref(ir_tid(bound), node, ir_c_spelling(bound), ir_c_name(bound), ir_slot_form(bound))
 }
 
 // One element of a container literal entering one slot. The expression stage selects which
@@ -4631,7 +4654,7 @@ fn cc_lower_runtime_method(node: Int, obj: Int, kind: TyKind, method: Str, op: S
     if cc_stopped(result) { return -1 }
     let receiver = lower_expr(obj)
     if receiver < 0 { return -1 }
-    let args = cc_store_args(node, receiver, want, shape)
+    let args = cc_store_args(node, if shape.boxed { cc_receiver_bound(node, receiver) } else { receiver }, want, shape)
     if args.len() == 0 { return -1 }
     cc_runtime_call_sited(node, tid, result, c_runtime_helper(op), args)
 }
@@ -4660,7 +4683,7 @@ fn cc_store_args(node: Int, receiver: Int, count: Int, shape: ElementShape) -> L
         let a = lower_expr_as_value(sublist_get(written, i))
         if a < 0 { return [] }
         if i == count - 1 {
-            out.push(cc_into_slot(node, shape, a))
+            out.push(cc_into_owned_slot(node, shape, a, receiver))
         } else {
             out.push(a)
         }
@@ -4943,19 +4966,28 @@ fn cc_key_address(node: Int, plan: KeyPlan, value: Int) -> Int ! Diag.Report {
 // How a value already in hand travels to reach the runtime, decided by the plan alone. A
 // scan's per-element read shares this with a written key argument: both are a value this
 // stage already holds, and the plan does not know or care which of the two produced it.
-fn cc_key_travel(node: Int, plan: KeyPlan, value: Int) -> Int ! Diag.Report {
+// Only a store boxes a key, and the container keeps that box, so a store passes `recv`, its
+// bound receiver, and the box goes where the container allocates; a lookup passes -1.
+fn cc_key_travel(node: Int, plan: KeyPlan, value: Int, recv: Int) -> Int ! Diag.Report {
     match plan.travel {
         KeyTravel.Skipped => value
         KeyTravel.Value => value
         KeyTravel.Address => cc_key_address(node, plan, value)
-        KeyTravel.Boxed => ir_box(plan.tid, node, plan.slot.c_spelling, plan.value.c_spelling, value)
+        KeyTravel.Boxed => if recv < 0 {
+            diag_ice_at("BoxedKeyWithoutOwner", CODEGEN_STAGE_NOT_BUILT,
+                "a key to box reached codegen with no container to own the box", node,
+                "only a store that retains its key boxes it, and a store passes its receiver")
+            -1
+        } else {
+            ir_box_in(plan.tid, node, plan.slot.c_spelling, plan.value.c_spelling, value, ir_container_owner(node, cc_receiver_reread(node, recv)))
+        }
     }
 }
 
-fn cc_key_arg(node: Int, plan: KeyPlan, written: Int) -> Int ! Diag.Report {
+fn cc_key_arg(node: Int, plan: KeyPlan, written: Int, recv: Int) -> Int ! Diag.Report {
     let a = lower_expr(written)
     if a < 0 { return -1 }
-    cc_key_travel(node, plan, a)
+    cc_key_travel(node, plan, a, recv)
 }
 
 // ── Element scans ─────────────────────────────────────────────────────────
@@ -5168,7 +5200,7 @@ fn cc_map_slot_method(node: Int, obj: Int, kind: TyKind) -> Int ! Diag.Report {
     let key_name = c_mint_local("mg")
     cg_expr_push_pending(node, ir_let(plan.tid, node, plan.value.c_spelling, key_name, plan.value.slot_form, key_val))
     let key_raw = ir_var_ref(plan.tid, node, plan.value.c_spelling, key_name, plan.value.slot_form)
-    let key = cc_key_travel(node, plan, key_raw)
+    let key = cc_key_travel(node, plan, key_raw, -1)
     if key < 0 { return -1 }
 
     let find_call = ir_call_runtime(TYPE_INT, node, found.c_spelling, c_runtime_helper("map_find"), found.slot_form, [recv_find, key])
@@ -5228,8 +5260,11 @@ fn cc_lower_keyed_method(node: Int, obj: Int, kind: TyKind, method: Str, row: Ke
     // ahead of the receiver, so a call this stage cannot build has lowered no operand.
     let stored = if row.slotted { cc_slot_shape(node, container, kind, Slot.Inner2) } else { cc_absent_shape() }
     if row.slotted && cc_shape_stopped(stored) { return -1 }
-    let recv = lower_expr(obj)
-    if recv < 0 { return -1 }
+    let lowered = lower_expr(obj)
+    if lowered < 0 { return -1 }
+    let boxes_key = plan.travel == KeyTravel.Boxed
+    let boxes_value = row.slotted && stored.boxed
+    let recv = if boxes_key || boxes_value { cc_receiver_bound(node, lowered) } else { lowered }
     let mut args = [recv]
     let mut ends = [cg_expr_pending_count()]
     let written = node_args(node)
@@ -5242,10 +5277,10 @@ fn cc_lower_keyed_method(node: Int, obj: Int, kind: TyKind, method: Str, row: Ke
         let w = sublist_get(written, i)
         let mut a = 0
         if row.keyed && i == 0 {
-            a = cc_key_arg(node, plan, w)
+            a = cc_key_arg(node, plan, w, if boxes_key { recv } else { -1 })
         } else {
             a = lower_expr_as_value(w)
-            if a >= 0 && row.slotted && i == row.arity - 1 { a = cc_into_slot(node, stored, a) }
+            if a >= 0 && row.slotted && i == row.arity - 1 { a = cc_into_owned_slot(node, stored, a, recv) }
         }
         if a < 0 { return -1 }
         args.push(a)
@@ -5282,7 +5317,7 @@ fn cc_map_remove_carrier(node: Int, obj: Int, kind: TyKind, tid: Int, container:
     let lowered = lower_expr(obj)
     if lowered < 0 { return -1 }
     let recv_end = cg_expr_pending_count()
-    let key_arg = cc_key_arg(node, plan, sublist_get(node_args(node), 0))
+    let key_arg = cc_key_arg(node, plan, sublist_get(node_args(node), 0), -1)
     if key_arg < 0 { return -1 }
     let recv = cc_receiver_held(lowered, recv_end)
     if recv < 0 { return -1 }

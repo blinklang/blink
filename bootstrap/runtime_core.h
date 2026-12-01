@@ -586,12 +586,14 @@ static inline GC_descr blink_gc_descr_get(blink_gc_descr_cell* cell, int64_t siz
     return blink_gc_descr_init(cell, size, spans, n);
 }
 
-BLINK_RT_FN void* blink_alloc_typed(int64_t size, GC_descr d);
+/* A typed allocation in a named arena, or on the GC heap when owner is NULL, whatever
+   arena is active: an element box goes where the container that keeps it lives. */
+BLINK_RT_FN void* blink_alloc_typed_in(blink_arena_t* owner, int64_t size, GC_descr d);
+BLINK_RT_FN void* blink_alloc_atomic_in(blink_arena_t* owner, int64_t size);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_alloc_typed(int64_t size, GC_descr d) {
-    blink_arena_t* a = __blink_current_arena;
-    if (a != NULL) return blink_arena_alloc(a, size);
-    if (d == 0) return blink_alloc_atomic(size);
+BLINK_RT_FN void* blink_alloc_typed_in(blink_arena_t* owner, int64_t size, GC_descr d) {
+    if (owner != NULL) return blink_arena_alloc(owner, size);
+    if (d == 0) return blink_alloc_atomic_in(NULL, size);
     /* The descriptor may cover the last word whole, so the block must too. */
     int64_t wsz = (int64_t)sizeof(GC_word);
     void* p = GC_MALLOC_EXPLICITLY_TYPED((size_t)((size + wsz - 1) / wsz * wsz), d);
@@ -600,6 +602,13 @@ BLINK_RT_FN void* blink_alloc_typed(int64_t size, GC_descr d) {
         exit(1);
     }
     return p;
+}
+#endif
+
+BLINK_RT_FN void* blink_alloc_typed(int64_t size, GC_descr d);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void* blink_alloc_typed(int64_t size, GC_descr d) {
+    return blink_alloc_typed_in(__blink_current_arena, size, d);
 }
 #endif
 

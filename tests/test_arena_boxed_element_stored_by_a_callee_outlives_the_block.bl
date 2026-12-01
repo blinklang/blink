@@ -1,0 +1,262 @@
+// §5.2.1: a callee with no `! Arena` that stores a value into a container made outside
+// `with arena` makes no escape, so each program here is valid. A value wider than a word
+// sits in its slot behind a box the store makes, and that box must live where the
+// container lives, not in the arena that is active at the store. `clobber` fills a fresh
+// arena that takes the freed chunks, so a box left in the closed arena reads garbage.
+
+type Entry {
+    Open(raw: Int)
+    Finalized
+}
+
+@derive(Hash, Eq)
+type Wide { a: Int, b: Int, c: Int }
+
+effect Registry {
+    effect Enroll {
+        fn enroll(k: Int)
+    }
+}
+
+fn clobber() {
+    with arena {
+        let mut t: List[Str] = []
+        let mut i = 0
+        while i < 20000 {
+            t.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{i}")
+            i = i + 1
+        }
+        assert_eq(t.len(), 20000)
+    }
+}
+
+// A value read from a dangling box is garbage of any size, so it is counted, not summed.
+fn raw_of(e: Entry) -> Int {
+    match e {
+        Open(raw) => raw
+        Finalized => -1
+    }
+}
+
+fn put_value(mut m: Map[Int, Entry], k: Int) { m.insert(k, Entry.Open(k + 1000)) }
+fn push_value(mut l: List[Entry], k: Int) { l.push(Entry.Open(k + 1000)) }
+fn set_value(mut l: List[Entry], k: Int) { l.set(k, Entry.Open(k + 1000)) }
+fn insert_value(mut l: List[Entry], k: Int) { l.insert(0, Entry.Open(k + 1000)) }
+fn put_key(mut m: Map[Wide, Int], k: Int) { m.insert(Wide { a: k, b: k + 1, c: k + 2 }, k) }
+fn put_member(mut s: Set[Wide], k: Int) { s.insert(Wide { a: k, b: k + 1, c: k + 2 }) }
+fn put_result(mut m: Map[Int, Result[Entry, Int]], k: Int) { m.insert(k, Ok(Entry.Open(k + 1000))) }
+fn push_tuple(mut l: List[(Int, Entry)], k: Int) { l.push((k, Entry.Open(k + 1000))) }
+fn push_float(mut l: List[Float], k: Int) { l.push(k.to_float() + 0.5) }
+fn put_option(mut m: Map[Int, Option[Entry]], k: Int) { m.insert(k, Some(Entry.Open(k + 1000))) }
+
+fn bad_entries(m: Map[Int, Entry], n: Int) -> Int {
+    let mut bad = 0
+    let mut k = 0
+    while k < n {
+        match m.get(k) {
+            Some(e) => if raw_of(e) != k + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
+        }
+        k = k + 1
+    }
+    bad
+}
+
+// A list filled at the front holds the last key first.
+fn bad_list(l: List[Entry], n: Int, reversed: Bool) -> Int {
+    let mut bad = 0
+    let mut i = 0
+    while i < n {
+        let k = if reversed { n - 1 - i } else { i }
+        match l.get(i) {
+            Some(e) => if raw_of(e) != k + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    bad
+}
+
+fn wide_ok(w: Wide, k: Int) -> Bool { w.a == k && w.b == k + 1 && w.c == k + 2 }
+
+test "a Map value stored by a callee inside with arena outlives the block" {
+    let mut m: Map[Int, Entry] = Map.new()
+    let mut i = 0
+    while i < 40 {
+        with arena { put_value(m, i) }
+        i = i + 1
+    }
+    clobber()
+    assert_eq(m.len(), 40)
+    assert_eq(bad_entries(m, 40), 0)
+}
+
+test "a Map value overwritten by a callee inside with arena outlives the block" {
+    let mut m: Map[Int, Entry] = Map.new()
+    let mut i = 0
+    while i < 40 {
+        m.insert(i, Entry.Finalized)
+        i = i + 1
+    }
+    i = 0
+    while i < 40 {
+        with arena { put_value(m, i) }
+        i = i + 1
+    }
+    clobber()
+    assert_eq(m.len(), 40)
+    assert_eq(bad_entries(m, 40), 0)
+}
+
+test "a List element pushed, set or inserted by a callee inside with arena outlives the block" {
+    let mut pushed: List[Entry] = []
+    let mut set: List[Entry] = []
+    let mut front: List[Entry] = []
+    let mut i = 0
+    while i < 40 {
+        set.push(Entry.Finalized)
+        i = i + 1
+    }
+    i = 0
+    while i < 40 {
+        with arena {
+            push_value(pushed, i)
+            set_value(set, i)
+            insert_value(front, i)
+        }
+        i = i + 1
+    }
+    clobber()
+    assert_eq(bad_list(pushed, 40, false), 0)
+    assert_eq(bad_list(set, 40, false), 0)
+    assert_eq(bad_list(front, 40, true), 0)
+}
+
+test "a wide Map key and Set member stored by a callee inside with arena outlive the block" {
+    let mut m: Map[Wide, Int] = Map.new()
+    let mut s: Set[Wide] = Set.new()
+    let mut i = 0
+    while i < 40 {
+        with arena {
+            put_key(m, i)
+            put_member(s, i)
+        }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    for (w, k) in m.entries() {
+        if !wide_ok(w, k) { bad = bad + 1 }
+    }
+    assert_eq(bad, 0)
+    i = 0
+    while i < 40 {
+        if m.get(Wide { a: i, b: i + 1, c: i + 2 }) != Some(i) { bad = bad + 1 }
+        if !s.contains(Wide { a: i, b: i + 1, c: i + 2 }) { bad = bad + 1 }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+    assert_eq(s.len(), 40)
+}
+
+test "a Result and a tuple element stored by a callee inside with arena outlive the block" {
+    let mut m: Map[Int, Result[Entry, Int]] = Map.new()
+    let mut l: List[(Int, Entry)] = []
+    let mut i = 0
+    while i < 40 {
+        with arena {
+            put_result(m, i)
+            push_tuple(l, i)
+        }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        match m.get(i) {
+            Some(Ok(e)) => if raw_of(e) != i + 1000 { bad = bad + 1 }
+            _ => { bad = bad + 1 }
+        }
+        match l.get(i) {
+            Some((k, e)) => if k != i || raw_of(e) != i + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+// A Float fits a word but is boxed in its slot all the same, so it takes the same path.
+test "a Float pushed by a callee inside with arena outlives the block" {
+    let mut l: List[Float] = []
+    let mut i = 0
+    while i < 40 {
+        with arena { push_float(l, i) }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        if l.get(i) != Some(i.to_float() + 0.5) { bad = bad + 1 }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+test "a Map value stored by a handler clause run inside with arena outlives the block" {
+    let mut m: Map[Int, Entry] = Map.new()
+    with handler Registry {
+        fn enroll(k: Int) { m.insert(k, Entry.Open(k + 1000)) }
+    } {
+        let mut i = 0
+        while i < 40 {
+            with arena { registry.enroll(i) }
+            i = i + 1
+        }
+    }
+    clobber()
+    assert_eq(m.len(), 40)
+    assert_eq(bad_entries(m, 40), 0)
+}
+
+test "a Map made in an outer arena keeps a value stored inside an inner one" {
+    let bad = with arena {
+        let mut m: Map[Int, Entry] = Map.new()
+        let mut i = 0
+        while i < 40 {
+            with arena { put_value(m, i) }
+            i = i + 1
+        }
+        clobber()
+        bad_entries(m, 40)
+    }
+    assert_eq(bad, 0)
+}
+
+// An Option holds a wide payload behind a box of its own, made where `Some(...)` is built,
+// before the store knows which container keeps it. The store moves its own box to the
+// container's owner but not that inner one.
+test.failing(
+    "an Option value stored by a callee inside with arena outlives the block",
+    reason: "the payload box of Some(...) is made in the active arena, and a store does not yet move a box inside the stored value",
+) {
+    let mut m: Map[Int, Option[Entry]] = Map.new()
+    let mut i = 0
+    while i < 40 {
+        with arena { put_option(m, i) }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        match m.get(i) {
+            Some(Some(e)) => if raw_of(e) != i + 1000 { bad = bad + 1 }
+            _ => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
