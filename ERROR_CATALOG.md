@@ -112,6 +112,7 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | OpenTypeAfterCheck | I0024 | A node whose type has an open part below its top (such as `List[?]`), or names a type parameter outside the declaration that binds it, in a program with no other error. The type check reports it at the node, so `blink check` stops; the build never sees an open type (§6.7). It is a compiler bug |
 | CallRowUnknown | I0025 | A call that the effect check has no rule for, in a program with no other error: the check cannot say what the call runs, so it cannot say which effects the call needs (§4.5). The type check reports it at the call, so `blink check` stops. It is a compiler bug |
 | StdArchiveNeedsKeptBody | I0026 | The stdlib archive build found a body that the archive must hold (a default body of an effect operation, a @derive body or the module initializers, or any body the archive prints) and that names the effect vector, or calls or takes as a value a body that the archive leaves for each program to compile itself. The archive would refer to a vector or a symbol it does not define, so the build stops and exits 101. It is a compiler bug |
+| CallRecordIncomplete | I0027 | A call with no callee kind, or a method call with no receiver role, at the end of the type check of a program with no other error. The build reads both from the type check and does not decide them again, so the type check reports it at the call and `blink check` stops. It is a compiler bug |
 
 ---
 

@@ -21,13 +21,13 @@ import parser.{
     node_kind, node_name, node_left, node_right, node_obj, node_index, node_method, node_args,
     node_body, node_is_mut, node_handlers, node_stmts,
     node_methods, node_type_params,
-    node_module, node_source_module, node_params, node_fields, node_value, node_str_val,
+    node_module, node_source_module, node_trait_name, node_params, node_fields, node_value, node_str_val,
     sublist_get, sublist_length,
 }
-import ast.{NodeKind, node_kind_name}
+import ast.{NodeKind, node_kind_name, compiler_gates, trace_gate_on}
 import builtin_effects.{env_op_names, is_builtin_op_root}
 import typecheck.{
-    TyKind, Receiver, tc_receiver_role, tk_name, tc_stdlib_route, StdlibRoute, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_decl_in_std, tc_stdlib_route, StdlibRoute, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_scalar_has_eq, tc_scalar_has_ord, tc_std_trait_built, tc_std_trait_owner, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
@@ -1721,15 +1721,22 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
     // A module-level `let` holds a value just as a local does. Typecheck records each call
     // it typed through a value, a local or a `let`, so codegen reads that record.
     if callee < 0 || node_kind(callee) != NodeKind.Ident || tc_call_is_through_value(node) {
+        cc_check_reach(node, LowerArm.ClosureCall)
         return cc_closure_call(node, callee)
     }
     // skip is a compiler-provided form with no declaration to call: typecheck's own
     // predicate is the sole identity rule for it, checked before anything a spelling or a
     // declaration lookup below could answer instead.
-    if tc_call_is_skip_intrinsic(node) { return cc_skip_not_lowered(node) }
+    if tc_call_is_skip_intrinsic(node) {
+        cc_check_reach(node, LowerArm.BuiltinFree)
+        return cc_skip_not_lowered(node)
+    }
     // A Range is held as its (start, end, inclusive) tuple, which is the type this call
     // answers, so the value passes through as it is.
-    if tc_call_is_range_bounds(node) { return lower_expr(sublist_get(node_args(node), 0)) }
+    if tc_call_is_range_bounds(node) {
+        cc_check_reach(node, LowerArm.BuiltinFree)
+        return lower_expr(sublist_get(node_args(node), 0))
+    }
     let name = tc_call_declared_name(node)
     // typecheck's own call-site table is the sole answer here: it is keyed on this call
     // node rather than on a spelling, so two modules declaring the same name are told
@@ -1739,6 +1746,7 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
     // A resolved fn declaration always wins over a builtin's spelling, via the same
     // predicate typecheck's own dispatch uses, so the two layers cannot disagree.
     if tc_call_decl_is_fn(node) {
+        cc_check_reach(node, LowerArm.FreeCall)
         return cc_free_call(node, decl)
     }
     // Typecheck resolved a bare variant call to the enum this node carries (§3.4: from the
@@ -1746,9 +1754,13 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
     // A carrier spelling (`Ok`) a user enum also declares reaches here as well, ahead of the
     // builtin of that spelling.
     if cc_tid_declares_variant(tid_of_node(node), name) {
+        cc_check_reach(node, LowerArm.VariantCall)
         return cc_enum_variant_call(node, tc_tid_name(tid_of_node(node)), name)
     }
-    if is_builtin_fn(name) == 1 { return lower_builtin_free_call(node, name) }
+    if is_builtin_fn(name) == 1 {
+        cc_check_reach(node, LowerArm.BuiltinFree)
+        return lower_builtin_free_call(node, name)
+    }
     // A bare call to an ordinary variant, `Circle(2)`, is recorded by the same table as a
     // NodeKind.TypeVariant declaration, not a function: nr_resolve_bare_decl answers the
     // one enum variant that name matches program-wide the same way it answers any other
@@ -1757,6 +1769,7 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
     // the same construction a qualified `Shape.Circle(2)` reaches, built from the tid this
     // node already carries and the declaration that tid names.
     if decl >= 0 && node_kind(decl) == NodeKind.TypeVariant {
+        cc_check_reach(node, LowerArm.VariantCall)
         return cc_enum_variant_call(node, tc_tid_name(tid_of_node(node)), name)
     }
     // A newtype's own name and its single variant's name are the same spelling
@@ -1767,7 +1780,10 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
     // one thing by a name that only ever names one enum variant program-wide — so it is
     // read here the same way: from the tid this node already carries and the declaration
     // that tid names, never from the declined table.
-    if cc_names_variant(name, name) { return cc_enum_variant_call(node, name, name) }
+    if cc_names_variant(name, name) {
+        cc_check_reach(node, LowerArm.VariantCall)
+        return cc_enum_variant_call(node, name, name)
+    }
     cc_no_such_callee(node)
 }
 
@@ -3428,6 +3444,7 @@ fn lower_trait_qualified_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let method = node_method(node)
     let args = node_args(node)
     if args == -1 || sublist_length(args) == 0 {
+        cc_check_reach(node, LowerArm.TraitQualified)
         return cc_trait_call_without_value(node, trait_name, method)
     }
     let recv = tc_arg_value_at(args, 0)
@@ -3435,6 +3452,7 @@ fn lower_trait_qualified_call(node: Int, obj: Int) -> Int ! Diag.Report {
     if recv_tid < 0 { return -1 }
     let im = cc_impl_for(node, recv_tid, trait_name)
     if im == IMPL_REFUSED { return -1 }
+    cc_check_reach(node, cc_qualified_arm(node, im, method))
     if im >= 0 && cc_method_index(im, method) >= 0 { return cc_impl_static_call(node, im, method) }
     let kind = cc_kind(recv_tid)
     if cc_is_sealed_display(trait_name, method, kind) { return lower_display_call(recv) }
@@ -4075,15 +4093,45 @@ let conversion_error_target_field = "target_type"
 fn lower_method_call(node: Int) -> Int ! Diag.Report {
     let obj = node_obj(node)
     let role = cc_receiver_role(node, obj)
-    if role == Receiver.Module { return lower_module_call(node) }
-    if role == Receiver.Namespace { return lower_namespace_call(node, obj) }
-    if role == Receiver.TypeOwner { return lower_static_call(node, obj) }
-    if role == Receiver.TypeParam { return lower_tparam_static_call(node) }
-    if role == Receiver.TraitOwner { return lower_trait_qualified_call(node, obj) }
-    if role == Receiver.EffectHandle { return cg_eff_lower_user_perform(node) }
-    if role == Receiver.BuiltinDefault { return lower_builtin_default_call(node) }
+    cc_check_role(node, role)
+    if role == Receiver.Module {
+        cc_check_reach(node, LowerArm.ModuleCall)
+        return lower_module_call(node)
+    }
+    if role == Receiver.Namespace {
+        cc_check_reach(node, LowerArm.NamespaceCall)
+        return lower_namespace_call(node, obj)
+    }
+    if role == Receiver.TypeOwner {
+        cc_check_reach(node, LowerArm.StaticCall)
+        return lower_static_call(node, obj)
+    }
+    if role == Receiver.TypeParam {
+        cc_check_reach(node, LowerArm.TparamCall)
+        return lower_tparam_static_call(node)
+    }
+    if role == Receiver.TraitOwner {
+        return lower_trait_qualified_call(node, obj)
+    }
+    if role == Receiver.EffectHandle {
+        cc_check_reach(node, LowerArm.UserPerform)
+        return cg_eff_lower_user_perform(node)
+    }
+    if role == Receiver.BuiltinDefault {
+        cc_check_reach(node, LowerArm.DefaultPerform)
+        return lower_builtin_default_call(node)
+    }
+    lower_value_method_call(node, obj)
+}
+
+// A method on a value: the built-in rows first, in the order typecheck reads them, then the
+// impls.
+fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let mname = node_method(node)
-    if cc_is_ptr_field_place(obj, mname) { return cc_lower_ptr_field(node, obj, mname) }
+    if cc_is_ptr_field_place(obj, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_ptr_field(node, obj, mname)
+    }
     let recv_tid = tid_of_node(obj)
     if recv_tid < 0 { return -1 }
     let kind = cc_kind(recv_tid)
@@ -4095,38 +4143,106 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
     // impl method for a call typecheck typed as the stdlib function.
     let declared = cc_intrinsic_callee(node, kind, mname)
     if declared == ROW_REFUSED { return -1 }
-    if declared != "" { return lower_intrinsic_method(node, obj, kind, mname, declared) }
+    if declared != "" {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return lower_intrinsic_method(node, obj, kind, mname, declared)
+    }
     // The sealed List higher-order surface and the Iterator surface are builtin methods too,
     // so they are read here, above the impls, for the same reason as the intrinsic table.
-    if kind == TyKind.Iterator && mname == "into_iter" { return lower_expr(obj) }
+    if kind == TyKind.Iterator && mname == "into_iter" {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return lower_expr(obj)
+    }
     let route = tc_stdlib_route(recv_tid, mname)
-    if !route.name.is_empty() { return cc_stdlib_route_call(node, obj, route) }
-    if kind == TyKind.List && cc_is_list_own_lowering(mname) { return cc_list_own_lowering(node, obj, mname) }
-    if kind == TyKind.Template { return cc_template_method(node, obj, mname) }
+    if !route.name.is_empty() {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_stdlib_route_call(node, obj, route)
+    }
+    if kind == TyKind.List && cc_is_list_own_lowering(mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_list_own_lowering(node, obj, mname)
+    }
+    if kind == TyKind.Template {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_template_method(node, obj, mname)
+    }
     let primitive = cc_runtime_method(kind, mname)
-    if primitive != "" { return cc_lower_runtime_method(node, obj, kind, mname, primitive) }
-    if kind == TyKind.Channel && cc_is_channel_recv(mname) { return cc_channel_recv(node, obj) }
-    if kind == TyKind.Channel && cc_is_channel_send(mname) { return cc_channel_send(node, obj) }
+    if primitive != "" {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_runtime_method(node, obj, kind, mname, primitive)
+    }
+    if kind == TyKind.Channel && cc_is_channel_recv(mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_channel_recv(node, obj)
+    }
+    if kind == TyKind.Channel && cc_is_channel_send(mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_channel_send(node, obj)
+    }
+    lower_value_method_rows(node, obj, recv_tid, kind, mname)
+}
+
+fn lower_value_method_rows(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
     let keyed = cc_keyed_row(kind, mname)
-    if keyed.op != "" { return cc_lower_keyed_method(node, obj, kind, mname, keyed) }
-    if cc_is_map_slot_method(kind, mname) { return cc_map_slot_method(node, obj, kind) }
-    if cc_is_scalar_method(kind, mname) { return cc_scalar_method(node, obj, recv_tid, kind, mname) }
-    if cc_is_char_text(kind, mname) { return cc_char_text(node, obj, kind, mname) }
-    if cc_is_sb_write_by_hand(kind, mname) { return cc_sb_write_by_hand(node, obj, mname) }
-    if cc_is_str_as_cstr(kind, mname) { return cc_str_as_cstr(node, obj, kind, mname) }
-    if cc_is_bytes_with_ptr(kind, mname) { return cc_bytes_with_ptr(node, obj, kind, mname) }
-    if cc_is_carrier_test(kind, mname) { return cc_carrier_test(node, obj, kind, mname) }
-    if cc_is_carrier_read(kind, mname) { return cc_carrier_read(node, obj, kind, mname) }
-    if kind == TyKind.FfiScope { return cc_lower_scope_method(node, obj, mname) }
-    if kind == TyKind.Ptr { return cc_lower_ptr_method(node, obj, mname) }
-    if kind == TyKind.Enum && cc_is_enum_to_str(mname) { return cc_lower_enum_to_str(node, obj) }
-    if cc_is_std_trait_answer(recv_tid, mname) { return cc_std_trait_answer(node, obj, tc_arg_value_at(node_args(node), 0), recv_tid, mname) }
+    if keyed.op != "" {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_keyed_method(node, obj, kind, mname, keyed)
+    }
+    if cc_is_map_slot_method(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_map_slot_method(node, obj, kind)
+    }
+    if cc_is_scalar_method(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_scalar_method(node, obj, recv_tid, kind, mname)
+    }
+    if cc_is_char_text(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_char_text(node, obj, kind, mname)
+    }
+    if cc_is_sb_write_by_hand(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_sb_write_by_hand(node, obj, mname)
+    }
+    if cc_is_str_as_cstr(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_str_as_cstr(node, obj, kind, mname)
+    }
+    if cc_is_bytes_with_ptr(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_bytes_with_ptr(node, obj, kind, mname)
+    }
+    if cc_is_carrier_test(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_carrier_test(node, obj, kind, mname)
+    }
+    if cc_is_carrier_read(kind, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_carrier_read(node, obj, kind, mname)
+    }
+    if kind == TyKind.FfiScope {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_scope_method(node, obj, mname)
+    }
+    if kind == TyKind.Ptr {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_ptr_method(node, obj, mname)
+    }
+    if kind == TyKind.Enum && cc_is_enum_to_str(mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_lower_enum_to_str(node, obj)
+    }
+    if cc_is_std_trait_answer(recv_tid, mname) {
+        cc_check_reach(node, LowerArm.BuiltinMethod)
+        return cc_std_trait_answer(node, obj, tc_arg_value_at(node_args(node), 0), recv_tid, mname)
+    }
     cc_impl_method_call(node, obj, recv_tid, kind, mname)
 }
 
 fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
     let im = cc_impl_with_method(node, recv_tid, mname)
     if im == IMPL_REFUSED { return -1 }
+    cc_check_reach(node, cc_impl_arm(node, im, mname))
     if im < 0 {
         // A hand-written impl method (above) always wins. Below that, in the same order typecheck
         // resolves a struct/enum method call: the sealed Display
@@ -6667,6 +6783,158 @@ fn cc_intrinsic_not_built(node: Int, kind: TyKind, method: Str) -> Int ! Diag.Re
 // name the same way it already catches a local shadowing one. cg_call's own binder scope
 // only knows about locals, so without this a global spelled like an import would misread
 // as the module.
+// The arm of lower_method_call or lower_fn_call that builds a call. Until lowering reads the
+// record, the agreement check asks that the kind typecheck recorded is one this arm can build
+// (docs/build/resolution-record.md, "Agreement").
+type LowerArm {
+    ModuleCall
+    NamespaceCall
+    StaticCall
+    TparamCall
+    TraitQualified
+    UserPerform
+    DefaultPerform
+    BuiltinMethod
+    ImplMethod
+    StdImplMethod
+    ImplDecl
+    ImplFallback
+    ClosureCall
+    FreeCall
+    VariantCall
+    BuiltinFree
+}
+
+fn lower_arm_name(arm: LowerArm) -> Str {
+    match arm {
+        LowerArm.ModuleCall => "module call"
+        LowerArm.NamespaceCall => "namespace call"
+        LowerArm.StaticCall => "static call"
+        LowerArm.TparamCall => "type parameter call"
+        LowerArm.TraitQualified => "trait-qualified call"
+        LowerArm.UserPerform => "user perform"
+        LowerArm.DefaultPerform => "default perform"
+        LowerArm.BuiltinMethod => "built-in method"
+        LowerArm.ImplMethod => "impl method"
+        LowerArm.StdImplMethod => "std impl method"
+        LowerArm.ImplDecl => "method of the recorded impl"
+        LowerArm.ImplFallback => "method with no impl"
+        LowerArm.ClosureCall => "call through a value"
+        LowerArm.FreeCall => "fn call"
+        LowerArm.VariantCall => "variant constructor"
+        LowerArm.BuiltinFree => "built-in fn"
+    }
+}
+
+fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
+    match arm {
+        LowerArm.ModuleCall => k == CallReach.Fn || k == CallReach.LetValue || k == CallReach.Variant
+        LowerArm.NamespaceCall => k == CallReach.HandleOp || k == CallReach.Builtin
+        LowerArm.StaticCall => k == CallReach.Fn || k == CallReach.Variant || k == CallReach.Builtin || k == CallReach.Derived || k == CallReach.BuiltinMethod
+        LowerArm.TparamCall => k == CallReach.TraitBound
+        LowerArm.TraitQualified => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinMethod
+        LowerArm.UserPerform => k == CallReach.UserOp
+        LowerArm.DefaultPerform => k == CallReach.DefaultOp
+        LowerArm.BuiltinMethod => k == CallReach.BuiltinMethod || k == CallReach.Builtin
+        LowerArm.ImplMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinRecvImpl
+        // A built-in method of the closed surface runs the std impl that implements it.
+        LowerArm.StdImplMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinRecvImpl || k == CallReach.BuiltinMethod
+        LowerArm.ImplDecl => k == CallReach.Fn
+        LowerArm.ImplFallback => k == CallReach.BuiltinMethod || k == CallReach.Derived || k == CallReach.Fn || k == CallReach.Value
+        LowerArm.ClosureCall => k == CallReach.Value || k == CallReach.LetValue
+        LowerArm.FreeCall => k == CallReach.Fn
+        LowerArm.VariantCall => k == CallReach.Variant
+        LowerArm.BuiltinFree => k == CallReach.Builtin
+    }
+}
+
+// A body that typecheck walked with a type parameter receiver records the bound call, and each
+// instance runs the method its type argument has, which can be built in.
+fn lower_arm_takes_instance_of_bound(arm: LowerArm) -> Bool {
+    arm == LowerArm.BuiltinMethod || arm == LowerArm.ImplFallback
+}
+
+// A call typecheck recorded at the impl's own method reaches a declaration, a plain fn; one
+// recorded at the trait's method, or at none, reaches the impl through its trait.
+fn cc_impl_arm(node: Int, im: Int, mname: Str) -> LowerArm {
+    if im < 0 { return LowerArm.ImplFallback }
+    let at = cc_method_index(im, mname)
+    if at >= 0 && sublist_get(node_methods(im), at) == tc_call_decl_node(node) { return LowerArm.ImplDecl }
+    if tc_decl_in_std(im) { return LowerArm.StdImplMethod }
+    LowerArm.ImplMethod
+}
+
+// A qualified call typecheck recorded at the impl's own method, as a `with` resource's
+// generated `Closeable.close(self)` is, reaches that declaration.
+fn cc_qualified_arm(node: Int, im: Int, mname: Str) -> LowerArm {
+    if im >= 0 {
+        let at = cc_method_index(im, mname)
+        if at >= 0 && sublist_get(node_methods(im), at) == tc_call_decl_node(node) { return LowerArm.ImplDecl }
+    }
+    LowerArm.TraitQualified
+}
+
+fn cc_check_reach(node: Int, arm: LowerArm) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    match tc_call_kind(node) {
+        Some(k) => {
+            if lower_arm_allows(arm, k) { return }
+            if k == CallReach.TraitBound && lower_arm_takes_instance_of_bound(arm) {
+                trace.log("blink.call-record", "bound call at an instance: {lower_arm_name(arm)} at node {node}")
+                return
+            }
+            trace.log("blink.call-record", "disagree: {lower_arm_name(arm)} at node {node}, recorded {tc_call_reach_name(k)}")
+            diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                "lowering built this call as a {lower_arm_name(arm)}, but typecheck recorded the callee kind {tc_call_reach_name(k)}", node,
+                "the two must agree; this is a compiler bug")
+        }
+        None => {
+            // A private gate: the message reads the AST, which a trace.log message can not.
+            if trace_gate_on("blink.call-record") {
+                let nk = node_kind_name(node_kind(node))
+                trace.log("blink.call-record", "no kind record at {nk} node {node} for the {lower_arm_name(arm)}")
+            }
+        }
+    }
+}
+
+// The role typecheck recorded is the one lowering finds, and the one the name pass recorded
+// where it decided one.
+fn cc_check_role(node: Int, role: Receiver) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    match tc_receiver_role(node) {
+        Some(named) => {
+            match tc_head_role(node) {
+                Some(r) => {
+                    if r != named {
+                        trace.log("blink.call-record", "disagree: name pass role {tc_receiver_name(named)} at node {node}, inference role {tc_receiver_name(r)}")
+                        diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                            "the name pass recorded the receiver role {tc_receiver_name(named)}, but inference recorded {tc_receiver_name(r)}", node,
+                            "the two must agree; this is a compiler bug")
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match tc_head_role(node) {
+        Some(r) => {
+            if r == role { return }
+            trace.log("blink.call-record", "disagree: lowering role {tc_receiver_name(role)} at node {node}, recorded {tc_receiver_name(r)}")
+            diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                "lowering read the receiver as {tc_receiver_name(role)}, but typecheck recorded {tc_receiver_name(r)}", node,
+                "the two must agree; this is a compiler bug")
+        }
+        None => {
+            if trace_gate_on("blink.call-record") {
+                let m = node_method(node)
+                trace.log("blink.call-record", "no role record at node {node} `{m}`, lowering read {tc_receiver_name(role)}")
+            }
+        }
+    }
+}
+
 fn cc_receiver_role(node: Int, obj: Int) -> Receiver {
     if !cc_is_free_name(obj) { return Receiver.Value }
     if tc_mc_obj_is_value(node) != 0 { return Receiver.Value }

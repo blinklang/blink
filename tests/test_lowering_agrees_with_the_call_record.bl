@@ -1,0 +1,240 @@
+// Typecheck writes what each call reaches (its callee kind) and how it reads the head of a
+// method call (its receiver role). Lowering builds the call by its own ladder, and with the
+// agreement switch on it checks that each arm it takes is one the record allows. These rows
+// hold both halves: the record each kind of callee gets, and the report a wrong record draws.
+
+import layout.{layout_reset}
+import cname.{cname_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named}
+import mono.{run_mono}
+import parser.{node_count, node_kind, node_name, node_left, node_obj, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{
+    tc_call_kind, tc_call_kind_plant, tc_head_role, tc_head_role_plant, tc_receiver_role,
+    tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver,
+}
+import diagnostics.{Diag}
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// One call of each kind of callee the brief of the record names.
+fn src_every_callee_kind() -> Str {
+    #"import std.num
+
+effect Zq {
+    effect Ping {
+        fn ping(n: Int) -> Int
+    }
+}
+
+trait Shape {
+    fn area(self) -> Int
+    fn perim(self) -> Int
+}
+
+@derive(Clone)
+type Sq { s: Int }
+
+impl Shape for Sq {
+    fn area(self) -> Int { self.s * self.s }
+    fn perim(self) -> Int { 4 * self.s }
+}
+
+type Coin {
+    Heads(Int)
+    Tails
+}
+
+fn zq_plain(x: Int) -> Int { x + 1 }
+
+fn zq_bound[T: Shape](t: T) -> Int { t.perim() }
+
+fn zq_op() -> Int ! Zq { zq.ping(2) }
+
+fn zq_main() -> Int {
+    let f = zq_plain
+    let a = zq_plain(1)
+    let b = Sq { s: 2 }.area()
+    let c = zq_bound(Sq { s: 3 })
+    let d = "abc".len()
+    let e = with handler Zq { fn ping(n: Int) -> Int { n } } { zq_op() }
+    let g = Coin.Heads(4)
+    let h = num.parse_int("7")
+    let k = f(5)
+    let q = Clone.clone(Sq { s: 5 }).s
+    match g {
+        Heads(n) => a + b + c + d + e + h + k + q + n
+        Tails => 0
+    }
+}
+
+fn main() { io.println("{zq_main()}") }
+"#
+}
+
+fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The first call in the probe's own source whose callee (a bare name) or method is `name`.
+fn call_named(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        let k = node_kind(i)
+        if !is_entry_module_key(node_source_module(i)) {
+            i = i + 1
+            continue
+        }
+        if k == NodeKind.MethodCall && node_method(i) == name { return i }
+        if k == NodeKind.Call {
+            let callee = node_left(i)
+            if callee >= 0 && node_kind(callee) == NodeKind.Ident && node_name(callee) == name { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no call of `{name}` in the probe")
+    assert(false)
+    -1
+}
+
+fn kind_of(name: Str) -> Str ! IO.Print {
+    match tc_call_kind(call_named(name)) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn role_of(name: Str) -> Str ! IO.Print {
+    match tc_head_role(call_named(name)) {
+        Some(r) => tc_receiver_name(r)
+        None => "none"
+    }
+}
+
+fn disagreements() -> Int { cg_ices_named("LoweringRecordDisagrees") }
+
+// Lowers the whole probe with the switch on, and answers the reports it drew.
+fn lower_checked(program: Int) -> Int ! Codegen, Diag.Report {
+    agreement_checks_read("1")
+    let _text = generate(program, standalone_cfg())
+    agreement_checks_read("")
+    disagreements()
+}
+
+test "each kind of callee records the kind it reaches and how it reads its head" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("call_record_kinds_probe", src_every_callee_kind())
+        assert_eq_text("user fn", kind_of("zq_plain"), "Fn")
+        assert_eq_text("impl method on a concrete receiver", kind_of("area"), "Fn")
+        assert_eq_text("std trait named on a concrete receiver", kind_of("clone"), "TraitImpl")
+        assert_eq_text("trait bound call", kind_of("perim"), "TraitBound")
+        assert_eq_text("built-in method", kind_of("len"), "BuiltinMethod")
+        assert_eq_text("built-in method role", role_of("len"), "Value")
+        assert_eq_text("effect op", kind_of("ping"), "UserOp")
+        assert_eq_text("effect op role", role_of("ping"), "EffectHandle")
+        assert_eq_text("variant ctor", kind_of("Heads"), "Variant")
+        assert_eq_text("variant ctor role", role_of("Heads"), "TypeOwner")
+        assert_eq_text("module-qualified call", kind_of("parse_int"), "Fn")
+        assert_eq_text("module-qualified role", role_of("parse_int"), "Module")
+        assert_eq_text("local fn value", kind_of("f"), "Value")
+    }
+}
+
+test "a call through a bound records the bound" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("call_record_bound_probe", #"trait ZqArea {
+    fn zq_area(self) -> Int
+}
+
+fn zq_bound[T: ZqArea](t: T) -> Int { t.zq_area() }
+
+fn main() { }
+"#)
+        assert_eq_text("trait bound call", kind_of("zq_area"), "TraitBound")
+        assert_eq_text("trait bound role", role_of("zq_area"), "Value")
+    }
+}
+
+test "lowering agrees with the record of every kind of callee" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_agree_probe", src_every_callee_kind())
+        assert_eq(lower_checked(program), 0)
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+    }
+}
+
+test "a recorded kind that lowering does not build is an internal error" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_wrong_kind_probe", src_every_callee_kind())
+        tc_call_kind_plant(call_named("zq_plain"), CallReach.Variant)
+        assert(lower_checked(program) > 0)
+    }
+}
+
+test "a recorded receiver role that lowering does not read is an internal error" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_wrong_role_probe", src_every_callee_kind())
+        tc_head_role_plant(call_named("len"), Receiver.Module)
+        assert(lower_checked(program) > 0)
+    }
+}
+
+test "inference and the name pass must record one role for a head" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_two_roles_probe", src_every_callee_kind())
+        let call = call_named("parse_int")
+        assert(tc_receiver_role(call).is_some())
+        tc_head_role_plant(call, Receiver.Namespace)
+        assert(lower_checked(program) > 0)
+    }
+}
+
+test "with the switch off a wrong record draws no report" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_switch_off_probe", src_every_callee_kind())
+        tc_call_kind_plant(call_named("zq_plain"), CallReach.Variant)
+        tc_head_role_plant(call_named("len"), Receiver.Module)
+        let _text = generate(program, standalone_cfg())
+        assert_eq(disagreements(), 0)
+    }
+}
+
+test "a call left with an Unknown kind is reported as an incomplete record" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("call_record_unknown_probe", src_every_callee_kind())
+        let call = call_named("zq_plain")
+        tc_call_kind_plant(call, CallReach.Unknown)
+        agreement_checks_read("1")
+        tc_verify_record([call])
+        agreement_checks_read("")
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 1)
+    }
+}
+
+test "the verifier reports nothing with the switch off" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("call_record_unknown_off_probe", src_every_callee_kind())
+        let call = call_named("zq_plain")
+        tc_call_kind_plant(call, CallReach.Unknown)
+        tc_verify_record([call])
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+    }
+}

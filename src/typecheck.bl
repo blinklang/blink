@@ -1,4 +1,4 @@
-import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode}
+import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, is_builtin_effect_handle, is_builtin_op_root}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
@@ -36,7 +36,7 @@ import diagnostics.{
     ICE_SEG_UNSOLVED_TYPEVAR, ICE_SEG_UNHANDLED_KIND, ICE_SEG_TID_OUT_OF_RANGE,
     ICE_SEG_ERASED_SLOT, diag_is_ice_seg,
     NON_EXHAUSTIVE_MATCH, INCONSISTENT_PATTERN_BINDINGS, DUPLICATE_MODULE_BINDING,
-    UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
+    UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, CALL_RECORD_INCOMPLETE, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
     NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
     UNRESOLVED_METHOD, AMBIGUOUS_METHOD_CALL, MISSING_DISPLAY_IMPL,
     MUTATION_REQUIRES_MUT, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, EFFECT_MISMATCH_IN_FN_TYPE, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
@@ -10532,7 +10532,12 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             StdMethod(tr, method, self_offset) => {
                 // A call the flush refused gives the call made on its result nothing to judge,
                 // as an error type does with the type in place.
-                if !tc_judge_late_std_method(node, tid, tr, method, self_offset) { tc_calls.late_refused.insert(node, true) }
+                if !tc_judge_late_std_method(node, tid, tr, method, self_offset) {
+                    tc_calls.late_refused.insert(node, true)
+                } else {
+                    // The walk had no receiver type to read the kind by; the judge settled it.
+                    tc_local_binder.call_kind.insert(node, tc_call_facts(node).kind)
+                }
             }
             Comparison(op) => tc_check_comparison_operands(node, op, tid, tid2)
             AssertEq => reject_eq_less_assert_args(tid, tid2, node)
@@ -16422,6 +16427,7 @@ fn tc_note_self_head(node: Int, obj: Int) {
     if obj == -1 || node_kind(obj) != NodeKind.Ident || node_name(obj) != "Self" { return }
     let st = tc_self_target_tid()
     if st < 0 { return }
+    tc_local_binder.self_target.insert(obj, st)
     if node_kind(node) == NodeKind.MethodCall { tc_calls.static_owners.insert(node, tc_static_owner("Self")) } else { tc_calls.self_heads.insert(obj, st) }
 }
 
@@ -28187,13 +28193,76 @@ type LocalBinders {
     // codegen read it and do not decide again, so one file's import cannot change what another
     // file's call reaches.
     receiver_role: Map[Int, Receiver]
+    // The resolution record (docs/build/resolution-record.md), filled for each method call,
+    // call and `Self` head that inference checks. Lowering reads it only to check that its own
+    // dispatch agrees, until the dispatch moves onto it.
+    head_role: Map[Int, Receiver]
+    call_kind: Map[Int, CallReach]
+    self_target: Map[Int, Int]
 }
-let mut tc_local_binder: LocalBinders = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map() }
+let mut tc_local_binder: LocalBinders = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map() }
 
 // The node that bound the local, parameter or pattern name this ident reads, or -1 when the
 // ident reads a global, a function, a builtin, or a binder that recorded no node.
 pub fn tc_ident_binder_node(ident_node: Int) -> Int ! State {
     tc_local_binder.of_ident.get(ident_node) ?? -1
+}
+
+// What a name or a call reaches: a declaration node, the node that binds a local, or a built-in.
+// A built-in carries an id, not a spelling, so a reader never decides by the name.
+pub type Decl {
+    Node(Int)
+    Binder(Int)
+    Builtin(Int)
+}
+
+// The `decl` slot, read over the tables typecheck keeps for it. None when no table answers.
+pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
+    if node < 0 { return None }
+    let k = node_kind(node)
+    if k == NodeKind.Call || k == NodeKind.MethodCall {
+        let d = tc_call_decl_node(node)
+        if d >= 0 { return Some(Decl.Node(d)) }
+        let id = tc_intrinsic_calls.get(node) ?? -1
+        if id >= 0 { return Some(Decl.Builtin(id)) }
+        return None
+    }
+    if k != NodeKind.Ident { return None }
+    let b = tc_ident_binder_node(node)
+    if b >= 0 { return Some(Decl.Binder(b)) }
+    let g = tc_global_decl_node(node)
+    if g >= 0 { return Some(Decl.Node(g)) }
+    let f = tc_fn_value_decl_node(node)
+    if f >= 0 { return Some(Decl.Node(f)) }
+    None
+}
+
+// The `role` slot. Inference writes it where it decides how it reads the head; the last walk
+// of a node wins, as a generic body is walked again per instance.
+fn tc_note_head_role(node: Int, role: Receiver) {
+    tc_local_binder.head_role.insert(node, role)
+}
+
+pub fn tc_head_role(node: Int) -> Option[Receiver] ! State {
+    tc_local_binder.head_role.get(node)
+}
+
+pub fn tc_head_role_plant(node: Int, role: Receiver) ! State {
+    tc_local_binder.head_role.insert(node, role)
+}
+
+// The `kind` slot, written at the end of each walk of a call.
+pub fn tc_call_kind(node: Int) -> Option[CallReach] ! State {
+    tc_local_binder.call_kind.get(node)
+}
+
+pub fn tc_call_kind_plant(node: Int, kind: CallReach) ! State {
+    tc_local_binder.call_kind.insert(node, kind)
+}
+
+// The `self_target` slot, keyed by the `Self` head node. -1 when `Self` names no target there.
+pub fn tc_self_target(obj: Int) -> Int ! State {
+    tc_local_binder.self_target.get(obj) ?? -1
 }
 
 fn nr_note_local_binder(ident_node: Int, name: Str) {
@@ -34485,7 +34554,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     nr_forget_answers()
     tc_call_decl = Map()
     tc_global_read_decl = Map()
-    tc_local_binder = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map() }
+    tc_local_binder = LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map() }
     tc_ue.row_names = Map()
     nr_read_budget_effects(program)
     nr_push_scope()
@@ -41215,6 +41284,10 @@ pub fn infer_type(node: Int) -> Int ! State, TypeCheck.Resolve, TypeCheck.Report
         }
     }
     tc_record_route_binders(node, tid)
+    // After the stamp, which the kind of a call with no declaration reads.
+    if node >= 0 && (node_kind(node) == NodeKind.Call || node_kind(node) == NodeKind.MethodCall) {
+        tc_local_binder.call_kind.insert(node, tc_call_facts(node).kind)
+    }
     tc_calls.infer_at = outer_at
     tid
 }
@@ -41327,6 +41400,8 @@ fn tc_rewrite_sealed_ops_call(node: Int) ! Diag.Report {
     node_set_obj(node, recv)
     node_set_args(node, tc_sealed_ops_call_marks.get(node).unwrap() - 1)
     tc_mc_obj_value_marks.set(node, 1)
+    // The head is now the receiver, so lowering reads a value where inference read the trait.
+    tc_note_head_role(node, Receiver.Value)
     if node_kind(recv) == NodeKind.Ident && recv < tc_name_position_is_value.len() {
         tc_name_position_is_value.set(recv, 1)
     }
@@ -41881,6 +41956,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) != 0 {
             tc_mc_obj_value_marks.set(node, 1)
         }
+        if obj_node != -1 && (node_kind(obj_node) != NodeKind.Ident || nr_has_binding(node_name(obj_node)) != 0) {
+            tc_note_head_role(node, Receiver.Value)
+        }
 
         // `p.zzf.read()` and `p.zzf.write(v)` — the typed field access the spec documents for a
         // `Ptr[@ffi.struct S]` (§9.1). The receiver is a PLACE reached through the pointer, not
@@ -41916,6 +41994,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // check: a local named `async` must not be mistaken for the module.
         if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && node_name(obj_node) == "async" && method == "spawn" {
             if tc_tid_is_no_info(nr_get_type("async")) != 0 {
+                tc_note_head_role(node, Receiver.Namespace)
                 let sp_args = node_args(node)
                 if sp_args != -1 && sublist_length(sp_args) >= 1 {
                     let sp_cls = sublist_get(sp_args, 0)
@@ -41988,6 +42067,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // step 1), so neither the expected type nor a user enum's namesake variant is asked.
         if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
             if tc_qualified_carrier(node_name(obj_node), method).is_some() {
+                tc_note_head_role(node, Receiver.TypeOwner)
                 if tc_head_pins_instance(node_name(obj_node)) {
                     return tc_alias_carrier_call_tid(tc_value_head_tid(node_name(obj_node)), "{node_name(obj_node)}.{method}", method, node_args(node), node)
                 }
@@ -42007,6 +42087,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if ctor_tid != -1 && type_kind(ctor_tid) == TyKind.Enum {
                     let cvar_idx = get_variant_by_name(tc_enum_base_tid(ctor_tid), method)
                     if cvar_idx != -1 {
+                        tc_note_head_role(node, Receiver.TypeOwner)
                         nr_note_call_decl(node, tc_variant_decl_node(cvar_idx))
                         tc_note_instance_site(node)
                         let cargs_sl = node_args(node)
@@ -42054,6 +42135,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             let sb_written = node_name(obj_node)
             if nr_is_defined(sb_written) == 0 && tc_static_owner(sb_written) == "StringBuilder" {
                 tc_calls.static_owners.insert(node, "StringBuilder")
+                tc_note_head_role(node, Receiver.TypeOwner)
                 if method == "new" { return type_stringbuilder() }
                 // Kept beside `new` rather than folded into get_builtin_fn_ret, which is
                 // keyed on the type name alone and so cannot tell two constructors apart.
@@ -42076,7 +42158,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 return tc_error_recovery_tid()
             }
             match tc_tparam_static_call(node, obj_node, method) {
-                Some(t) => return t
+                Some(t) => {
+                    tc_note_head_role(node, Receiver.TypeParam)
+                    return t
+                }
                 None => {}
             }
         }
@@ -42086,6 +42171,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // dispatch below. The instance spelling's checks are then the qualified spelling's
         // checks by construction, not by a second table that has to keep up with them.
         let qualified = tc_sealed_ops_qualified_args(node, obj_node)
+        if qualified != -1 { tc_note_head_role(node, Receiver.TraitOwner) }
         let recv_node = tc_mc_receiver(node)
         let args_sl = tc_mc_call_args(node)
 
@@ -43335,10 +43421,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             if obj_name == "Char" {
                 if method == "from_code_point" {
+                    tc_note_head_role(node, Receiver.TypeOwner)
                     return make_result_type(TYPE_CHAR, tc_conversion_error_type())
                 }
             }
             if tc_is_float_from_bits(obj_name, method) {
+                tc_note_head_role(node, Receiver.TypeOwner)
                 let float_tid = if obj_name == "F32" { type_f32() } else { TYPE_FLOAT }
                 if check_builtin_arity(obj_name, method, 1, node_args(node), node) == 1 {
                     check_builtin_arg(method, 0, tc_float_bits_tid(float_tid), node_args(node), obj_name)
@@ -43359,7 +43447,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 let dflt_eff = tc_tid_handler_effect(tc_lookup_node_tid(obj_node))
                 if dflt_eff != "" {
                     let dflt_ret = tc_infer_default_perform(node, dflt_eff, method)
-                    if dflt_ret != -1 { return dflt_ret }
+                    if dflt_ret != -1 {
+                        tc_note_head_role(node, Receiver.BuiltinDefault)
+                        return dflt_ret
+                    }
                 }
             }
             let head_role = tc_local_binder.receiver_role.get(node)
@@ -43377,6 +43468,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_error_recovery_tid()
                 }
                 if ue_sig != -1 {
+                    tc_note_head_role(node, Receiver.EffectHandle)
                     nr_note_call_decl(node, fnsig_pool.get(ue_sig).unwrap().decl)
                     let _ = check_arg_shapes("{obj_name}.{method}", ue_sig, node_args(node), 0, node)
                     return fnsig_pool.get(ue_sig).unwrap().ret
@@ -43397,6 +43489,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // comparison check (Stage 4) catch `time.read() > 0` at `blink check` instead
             // of leaking an Instant into invalid C.
             if is_import_module_name(obj_name) != 0 && nr_receiver_is_defined(obj_written) == 0 && is_intrinsic_method(obj_name, method) != 0 {
+                tc_note_head_role(node, Receiver.Namespace)
                 if obj_name == "time" { tc_check_time_op_args(node, method) }
                 if obj_name == "time" && method == "read" {
                     // std.time is a prelude module (compiler.bl:1357), so the declaration
@@ -43415,6 +43508,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // is_intrinsic_method already restricts the namespace. nr_is_defined keeps a
             // local that shadows the namespace spelling on its own receiver-typed arm.
             if nr_receiver_is_defined(obj_written) == 0 && is_intrinsic_method(obj_name, method) != 0 && !tc_head_reads_module(head_role, obj_name, method) {
+                tc_note_head_role(node, Receiver.Namespace)
                 if obj_name == "trace" && method == "log" { tc_intrinsic_calls.insert(node, INTRINSIC_TRACE_LOG) }
                 let surface_root = builtin_op_root_of_handle(obj_name)
                 if surface_root != "" && builtin_op_surface_fn(surface_root, method) != "" {
@@ -43476,6 +43570,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
             }
             if tc_site_qualifier_module(obj_name, node) != "" && nr_receiver_is_defined(obj_written) == 0 && tc_head_reads_module(head_role, obj_name, method) {
+                tc_note_head_role(node, Receiver.Module)
                 return tc_infer_module_qualified_call(node, obj_name, method, obj_t, args_sl)
             }
             // Every path below reads the receiver Ident as a TYPE NAME. A name with
@@ -43518,6 +43613,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // The trait the qualifier names in this file: a shared spelling reaches the
                 // file's own trait or the one it selects, as an impl header or a bound does.
                 let qt_trait = tc_trait_ref_key(obj_name, nr_current_module)
+                tc_note_head_role(node, Receiver.TraitOwner)
                 tc_calls.trait_heads.insert(node, qt_trait)
                 // Mono and codegen pick the impl by this trait, and only the calling file's
                 // scope says which trait a shared spelling names.
@@ -43684,6 +43780,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // List is a type and not a builtin fn, so its constructors need their own arms.
             // They sit above every declaration rung, as the builtin constructors below do, so a
             // program that declares `List_new` cannot type this call as its own function.
+            if obj_is_value == 0 { tc_note_head_role(node, Receiver.TypeOwner) }
             let head_type = tc_static_head_type(static_head)
             if obj_name == "List" && obj_is_value == 0 && method == "new" { return tc_note_open_value(node, tc_static_ctor_answer(head_type, node, "{obj_written}.{method}", tc_list_new_ctor(node))) }
             if obj_name == "List" && obj_is_value == 0 && method == "with_capacity" { return tc_note_open_value(node, tc_static_ctor_answer(head_type, node, "{obj_written}.{method}", tc_list_with_capacity_ctor(node))) }
@@ -46926,6 +47023,8 @@ fn tc_panic_hook_closure_mismatch(cls: Int) -> Str ! TypeCheck.Resolve, TypeChec
 @allow(UnrestoredMutation)
 fn tc_check_panic_hook_item(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let hook_t = tc_panic_hook_fn_type()
+    // A hook is a with item, never inferred as a call, so its kind is written here.
+    tc_local_binder.call_kind.insert(item, CallReach.Builtin)
     tc_publish_node_tid(node_left(item), make_fn_type(TYPE_VOID, [hook_t]))
     tc_publish_node_tid(item, TYPE_VOID)
     let args = node_args(item)
@@ -54270,6 +54369,39 @@ pub fn tc_stamp_program(program: Int) ! State, TypeCheck.Resolve, TypeCheck.Repo
         return
     }
     tc_stamp_assert(order, mods, seen)
+    tc_verify_record(order)
+}
+
+// Each call holds a callee kind, and each method call a receiver role. On a clean program
+// Unknown and Poison count as no kind: no error covers the call. The report waits on the
+// agreement switch until every corpus program has a full record.
+pub fn tc_verify_record(order: List[Int]) ! Diag.Report {
+    let tracing = trace_gate_on("blink.record")
+    for n in order {
+        let k = node_kind(n)
+        if k != NodeKind.Call && k != NodeKind.MethodCall { continue }
+        let kind_ok = match tc_local_binder.call_kind.get(n) {
+            Some(CallReach.Unknown) | Some(CallReach.Poison) | None => false
+            Some(_) => true
+        }
+        let role_ok = k == NodeKind.Call || tc_local_binder.head_role.get(n).is_some()
+        if kind_ok && role_ok { continue }
+        if tracing {
+            let what = if !kind_ok { "kind" } else { "role" }
+            let callee = if k == NodeKind.Call { node_left(n) } else { -1 }
+            let shown = if k == NodeKind.MethodCall { node_method(n) } else if callee >= 0 && node_kind(callee) == NodeKind.Ident { node_name(callee) } else { "<expr>" }
+            let got = match tc_local_binder.call_kind.get(n) { Some(c) => tc_call_reach_name(c)  None => "none" }
+            let kn = node_kind_name(k)
+            let home = node_module(n)
+            trace.log("blink.record", "missing {what} at {kn} node {n} `{shown}` (kind {got}) in {home}")
+        }
+        if compiler_gates.agreement_checks {
+            let slot = if !kind_ok { "callee kind" } else { "receiver role" }
+            diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
+                "the type check left this call with no {slot}", n,
+                "lowering reads the {slot} from the type check; this is a compiler bug")
+        }
+    }
 }
 
 // ── Name and impl-shape helpers ────────────────────────────────────────────────
@@ -55018,7 +55150,7 @@ fn tc_call_arg_is_literal_zero(node: Int) -> Bool {
 // What a call runs, as both effect walkers read it. Each walker charges a call by a match over
 // the kind with no wildcard arm, so a new kind of call cannot pass uncharged; a call no rule
 // names is Unknown, an internal error at the end of a check with no other error.
-type CallReach {
+pub type CallReach {
     // A built-in operation through its handle: `io.println(..)`.
     HandleOp
     // An operation of an effect the program declares.
@@ -55045,6 +55177,39 @@ type CallReach {
     // A call inference left with no type, which its own error covers.
     Poison
     Unknown
+}
+
+pub fn tc_call_reach_name(k: CallReach) -> Str {
+    match k {
+        CallReach.HandleOp => "HandleOp"
+        CallReach.UserOp => "UserOp"
+        CallReach.DefaultOp => "DefaultOp"
+        CallReach.TraitImpl => "TraitImpl"
+        CallReach.TraitBound => "TraitBound"
+        CallReach.Fn => "Fn"
+        CallReach.LetValue => "LetValue"
+        CallReach.Variant => "Variant"
+        CallReach.Value => "Value"
+        CallReach.Builtin => "Builtin"
+        CallReach.BuiltinMethod => "BuiltinMethod"
+        CallReach.Derived => "Derived"
+        CallReach.BuiltinRecvImpl => "BuiltinRecvImpl"
+        CallReach.Poison => "Poison"
+        CallReach.Unknown => "Unknown"
+    }
+}
+
+pub fn tc_receiver_name(r: Receiver) -> Str {
+    match r {
+        Receiver.Value => "Value"
+        Receiver.Namespace => "Namespace"
+        Receiver.Module => "Module"
+        Receiver.TypeOwner => "TypeOwner"
+        Receiver.TypeParam => "TypeParam"
+        Receiver.TraitOwner => "TraitOwner"
+        Receiver.EffectHandle => "EffectHandle"
+        Receiver.BuiltinDefault => "BuiltinDefault"
+    }
 }
 
 type ReachedCall {
