@@ -8923,7 +8923,7 @@ When a derived `from_json` calls `from_json` for a field and gets `Err(e)`, it r
 - A decode error whose `path` is not `""` has a `message` that contains `at <path>`, for example `at $.items[2].age`.
 - A *missing field* error (§3.6.2 *Missing and Extra Keys*) has a `message` of the form ``missing field `name` (Str) at $.name``.
 
-*NaN and Infinity*, *Nesting Depth* and *Str-Backed Enums* below add content rules for some errors. The rest of the wording is not fixed, except that `json.decode[T]` and its two-step form give the same text (§3.6.3 *Typed Decoding and Encoding*).
+*NaN and Infinity*, *Nesting Depth*, *Str-Backed Enums* and *Enums in JSON* below add content rules for some errors. The rest of the wording is not fixed, except that `json.decode[T]` and its two-step form give the same text (§3.6.3 *Typed Decoding and Encoding*).
 
 ##### Derive Behavior
 
@@ -8977,7 +8977,7 @@ For each field of a struct, a derived `from_json` takes the first of these steps
 2. **The key is absent and the field has a default** (§2.14). The field takes the default. Each decode builds a new value for it.
 3. **The key is absent and the field has no default.** The reader calls `F.from_json(JsonValue.Null)`. When the result is `Ok(v)`, the field is `v`. When the result is `Err`, the reader drops that `Err` and returns the *missing field* error.
 
-An object entry whose key names no field is skipped. It gives no error and no warning. Encode does not change: `None` still encodes as `null` (*Option and Result in JSON*), and `to_json` writes every field.
+An object entry whose key names no field is skipped. It gives no error and no warning. The fields of an enum variant with a named payload follow the same steps (*Enums in JSON*). Encode does not change: `None` still encodes as `null` (*Option and Result in JSON*), and `to_json` writes every field.
 
 The *missing field* error is a `JsonError` with `path` set to `$.name`, where `name` is the field, and a `message` of the form ``missing field `name` (Str) at $.name``. The text in the parentheses is the type of the field as the declaration writes it, before generic substitution. A derived reader of an outer type adds its own step to `path` as usual (`$.owner.name`).
 
@@ -9275,6 +9275,105 @@ When the input is a string that is not a backing literal, the `JsonError` messag
 unknown value "closed" for Status at $.status; expected one of: "open", "in_progress", "done"
 ```
 
+##### Enums in JSON
+
+An enum with `@derive(Serialize)` that is not Str-backed writes each value as an object with two keys. `"variant"` holds the variant name as Blink spells it. `"fields"` holds the payload. The declaration of the variant sets the JSON kind of `"fields"`. In this subsection, a *named* payload has a name for each value, and a *positional* payload has no names:
+
+- **Named payload.** A brace payload, and a paren payload with names, write an object keyed by the field names. The derive reads the names from the declaration, so a paren payload keeps its names in JSON, although the variant as a function value drops them (§3.4 *A payload variant named as a value*).
+- **Positional payload.** A paren payload with no names writes an array of its values in declaration order. A payload with one value writes an array of one item, never the bare value.
+- **No payload.** A unit variant writes an empty object, `{}`.
+
+Every value writes `"fields"`: a unit variant does, and so does an enum that has no payload at all. Only a Str-backed enum writes a bare string (*Str-Backed Enums*).
+
+```blink
+import std.json
+
+@derive(Serialize, Deserialize)
+type S { Circle(Float, Float), Named(radius: Float), At { x: Int, y: Int }, Wrap(Int), Dot }
+
+@derive(Serialize, Deserialize)
+type Color { Red, Green }
+
+json.encode(S.Circle(1.5, 2.0))     // {"variant":"Circle","fields":[1.5,2.0]}
+json.encode(S.Named(radius: 1.5))   // {"variant":"Named","fields":{"radius":1.5}}
+json.encode(S.At { x: 1, y: 2 })    // {"variant":"At","fields":{"x":1,"y":2}}
+json.encode(S.Wrap(7))              // {"variant":"Wrap","fields":[7]}, not {"variant":"Wrap","fields":7}
+json.encode(S.Dot)                  // {"variant":"Dot","fields":{}}
+json.encode(Color.Green)            // {"variant":"Green","fields":{}}, not "Green"
+```
+
+A derived `from_json` for such an enum reads the value in these steps:
+
+1. **The envelope.** The value must be an object. Any other value is an `Err` at the position of the enum value. The object must have a `"variant"` key whose value is a `Str` that names a variant of the enum. Each fault in `"variant"` is an `Err` at `$.variant`. The order of the keys does not matter. A key other than `"variant"` and `"fields"` is skipped, with no error and no warning, as a struct skips a key that names no field.
+2. **An absent `"fields"`** reads as the empty payload of the variant's kind: `{}` for a named or unit variant, `[]` for a positional one. The writer always writes `"fields"`, so the round-trip law (§3.6.1 *Derive Laws*) holds.
+3. **The payload.** A `"fields"` value of the wrong JSON kind for the variant is an `Err` at `$.fields`. A `null` is a wrong kind, because a key that holds `null` is present (*Missing and Extra Keys*).
+   - A named variant reads its fields with the struct steps of *Missing and Extra Keys*, with `.fields` before each field step in the `path`. A variant field has no default (§3.4), so the default step never applies. A `T?` field with no key reads as `None` through the `Null` step, as in a struct. A key that names no field is skipped.
+   - A positional variant needs an array of exactly as many items as the declaration has values. Any other count is an `Err` at `$.fields`. Each item reads with the `from_json` of its type, and an `Err` from item `i` gets the step `[i]`: `$.fields[1]`. An item has no name, so no item is skipped and no item reads as absent.
+   - A unit variant needs an object. Its keys are skipped.
+
+For `S` above, `json.decode[S]` of each JSON text gives the result in its row:
+
+| JSON text | Result |
+|-----------|--------|
+| `{"variant":"Named","fields":{"radius":1.5,"extra":1}}` | `Ok(S.Named(radius: 1.5))`: the extra key in `"fields"` is skipped |
+| `{"variant":"Named","fields":{"radius":1.5},"extra":1}` | `Ok(S.Named(radius: 1.5))`: the extra key in the envelope is skipped |
+| `{"fields":{"radius":1.5},"variant":"Named"}` | `Ok(S.Named(radius: 1.5))`: key order does not matter |
+| `{"variant":"Dot"}` | `Ok(S.Dot)`: an absent `"fields"` reads as `{}` |
+| `{"variant":"Dot","fields":{"x":1}}` | `Ok(S.Dot)`: the key `x` is skipped |
+| `{"variant":"Dot","fields":[]}` | `Err` at `$.fields`: a unit variant needs an object |
+| `{"variant":"Named","fields":{}}` | `Err` at `$.fields.radius`: ``missing field `radius` (Float) at $.fields.radius`` |
+| `{"variant":"Named"}` | the same `Err` at `$.fields.radius`: an absent `"fields"` reads as `{}` |
+| `{"variant":"Named","fields":null}` | `Err` at `$.fields`: `null` is not an object |
+| `{"variant":"Circle","fields":[1.5,2.0]}` | `Ok(S.Circle(1.5, 2.0))` |
+| `{"variant":"Circle","fields":[1.5]}` | `Err` at `$.fields`: 2 items expected, 1 found |
+| `{"variant":"Circle","fields":[1.5,2.0,3.0]}` | `Err` at `$.fields`: 2 items expected, 3 found |
+| `{"variant":"Circle"}` | `Err` at `$.fields`: 2 items expected, 0 found, because `"fields"` is absent |
+| `{"variant":"Circle","fields":[1.5,"x"]}` | `Err` at `$.fields[1]`: `"x"` is not a `Float` |
+| `{"variant":"Circle","fields":{"0":1.5,"1":2.0}}` | `Err` at `$.fields`: a positional variant needs an array |
+| `{"variant":"Named","fields":[1.5]}` | `Err` at `$.fields`: a named variant needs an object |
+| `{"variant":"Wrap","fields":7}` | `Err` at `$.fields`: a positional variant needs an array, also for one value |
+| `{"variant":"Nope","fields":{}}` | `Err` at `$.variant`: unknown variant |
+| `{"variant":3,"fields":{}}` | `Err` at `$.variant`: the variant is not a `Str` |
+| `{"fields":{}}` | `Err` at `$.variant`: no `"variant"` key |
+| `{"type":"Circle","_0":1.5,"_1":2.0}` | `Err` at `$.variant`: no `"variant"` key. Decode does not accept the old `"type"` shape |
+
+`json.decode[Color]("\"Green\"")` is an `Err` at `$`: a value that is not an object is not an enum value, although the text names a variant.
+
+A variant whose fields are all `T?` decodes from an envelope with no `"fields"`, as a struct whose fields are all `T?` decodes from `{}`:
+
+```blink
+@derive(Deserialize)
+type Mark { Tagged(label: Str?, rank: Int?), Plain }
+```
+
+`json.decode[Mark]` of `{"variant":"Tagged"}` gives `Ok(Mark.Tagged(label: None, rank: None))`.
+
+A derived reader of an outer type adds its own step to the `path` as usual. For `type Drawing { shape: S }` with `@derive(Deserialize)`, the text `{"shape":{"variant":"Circle","fields":[1.5,"x"]}}` gives an `Err` at `$.shape.fields[1]`.
+
+**Messages.** The location rules for `message` (*JsonError*) apply. Two errors also have fixed content:
+
+- **Unknown variant.** The `message` names the rejected value, the enum type, and every variant name in declaration order, in the form of the *Str-Backed Enums* message. For a long enum, the message may list the first N names and give the count of the rest.
+- **Item count.** The `message` gives the expected count and the count found. When the count is 0 because the key `"fields"` is absent, the `message` also says that `"fields"` is absent.
+
+The rest of the wording is not fixed. For example:
+
+```
+unknown variant "Nope" for S at $.variant; expected one of: "Circle", "Named", "At", "Wrap", "Dot"
+expected 2 items for S.Circle, found 1 at $.fields
+expected 2 items for S.Circle, found 0 (no "fields" key) at $.fields
+```
+
+**The envelope skips extra keys on purpose.** A producer can add a key beside `"variant"` and `"fields"`, for example a version, and an older reader still decodes the value. `Result` is different: its decode needs an object with exactly one entry (*Option and Result in JSON*).
+
+**Order is the only identity of a positional value.** Decode checks the count of items, so it finds an added or a removed value. It cannot find two values of the same type that change places:
+
+```blink
+@derive(Serialize, Deserialize)
+type Cmd { Resize(Int, Int) }
+```
+
+Version 1 writes `Cmd.Resize(width, height)` and sends `{"variant":"Resize","fields":[800,600]}`. Version 2 changes the meaning to `Resize(height, width)`. It decodes the same text with `Ok`, and each value goes to the wrong place. Give a payload names when its order can change: `Resize(width: Int, height: Int)` writes `{"variant":"Resize","fields":{"width":800,"height":600}}`.
+
 ##### Type Mapping
 
 | Blink Type | JSON Representation |
@@ -9291,7 +9390,7 @@ unknown value "closed" for Status at $.status; expected one of: "open", "in_prog
 | `F32` | `JsonValue.Float` that holds the shortest text form of the `F32`. Decode: `JsonValue.Int` or `JsonValue.Float`, rounded to the nearest `F32` (*Built-in Types in JSON*) |
 | `U64`, `Bytes`, `Range[T]` | No `Serialize` and no `Deserialize` impl: E1401 at a derive field, E0306 at a bound (*Built-in Types in JSON*) |
 | Struct with `@derive(Serialize)` | `JsonValue.Object` |
-| Enum with `@derive(Serialize)`, not Str-backed | Tagged object: `{"variant": "Name", "fields": {...}}` |
+| Enum with `@derive(Serialize)`, not Str-backed | Tagged object `{"variant": "Name", "fields": f}`. `f` is an object for a brace payload or a paren payload with names, `{"radius": 1.5}`; an array for a paren payload with no names, `[1.5, 2.0]`; and `{}` for a unit variant (*Enums in JSON*) |
 | Str-backed enum with `@derive(Serialize)` | `JsonValue.Str` of its backing literal: `"in_progress"` |
 
 ##### Option and Result in JSON
@@ -9343,7 +9442,7 @@ error[NonDerivableTrait]: cannot derive `Serialize` for `UserUpdate`
           and write the field as `name: Patch[Str] = Patch.Keep`, so that a body with no `name` key gives `Keep`
 ```
 
-`Patch[T]` derives with no error, and its JSON is the tagged-object row of the *Type Mapping* table. A PATCH body that must tell "absent" from "set to null" needs this enum, and the field needs the default `= Patch.Keep`. With that default an absent key gives `Keep` (*Missing and Extra Keys*). A key that is present, `null` included, goes to `Patch[T].from_json`, which reads it by the tagged-object row. Without the default, an absent key is the *missing field* error.
+`Patch[T]` derives with no error, and its JSON follows *Enums in JSON*: `Patch.Clear` writes `{"variant":"Clear","fields":{}}`, and `Patch.Replace(value: "Ann")` writes `{"variant":"Replace","fields":{"value":"Ann"}}`. A PATCH body that must tell "absent" from "set to null" needs this enum, and the field needs the default `= Patch.Keep`. With that default an absent key gives `Keep` (*Missing and Extra Keys*). A key that is present, `null` included, goes to `Patch[T].from_json`, which reads it by *Enums in JSON*. Without the default, an absent key is the *missing field* error.
 
 **`Result[T, E]`.** `Result[T, E]` is `Serialize` when `T: Serialize` and `E: Serialize`, and `Deserialize` when `T: Deserialize` and `E: Deserialize`. `to_json` gives a `JsonValue.Object` with one entry: the key `"Ok"` and the value `v.to_json()` for `Ok(v)`, or the key `"Err"` and the value `e.to_json()` for `Err(e)`. The keys are the variant names as Blink spells them; case matters.
 
