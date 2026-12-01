@@ -10536,7 +10536,7 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     tc_calls.late_refused.insert(node, true)
                 } else {
                     // The walk had no receiver type to read the kind by; the judge settled it.
-                    tc_local_binder.call_kind.insert(node, tc_call_facts(node).kind)
+                    tc_note_call_kind(node)
                 }
             }
             Comparison(op) => tc_check_comparison_operands(node, op, tid, tid2)
@@ -28221,10 +28221,12 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if node < 0 { return None }
     let k = node_kind(node)
     if k == NodeKind.Call || k == NodeKind.MethodCall {
-        let d = tc_call_decl_node(node)
-        if d >= 0 { return Some(Decl.Node(d)) }
+        // An intrinsic answers first: a call typecheck read as one reaches no declaration,
+        // whatever name resolution recorded for its spelling.
         let id = tc_intrinsic_calls.get(node) ?? -1
         if id >= 0 { return Some(Decl.Builtin(id)) }
+        let d = tc_call_decl_node(node)
+        if d >= 0 { return Some(Decl.Node(d)) }
         return None
     }
     if k != NodeKind.Ident { return None }
@@ -41286,7 +41288,7 @@ pub fn infer_type(node: Int) -> Int ! State, TypeCheck.Resolve, TypeCheck.Report
     tc_record_route_binders(node, tid)
     // After the stamp, which the kind of a call with no declaration reads.
     if node >= 0 && (node_kind(node) == NodeKind.Call || node_kind(node) == NodeKind.MethodCall) {
-        tc_local_binder.call_kind.insert(node, tc_call_facts(node).kind)
+        tc_note_call_kind(node)
     }
     tc_calls.infer_at = outer_at
     tid
@@ -46447,7 +46449,53 @@ let INTRINSIC_OLD = 1
 let INTRINSIC_RANGE_BOUNDS = 2
 let INTRINSIC_ON_PANIC = 3
 let INTRINSIC_TRACE_LOG = 4
+// The builtins a variant's spelling can share, so a call that builds one has an id in the
+// decl slot in place of the variant name resolution recorded for it.
+let INTRINSIC_MAP = 5
+let INTRINSIC_SET = 6
+let INTRINSIC_BYTES = 7
+let INTRINSIC_STRING_BUILDER = 8
+let INTRINSIC_RAW = 9
+let INTRINSIC_SOME = 10
+let INTRINSIC_NONE = 11
+let INTRINSIC_OK = 12
+let INTRINSIC_ERR = 13
 let mut tc_intrinsic_calls: Map[Int, Int] = Map()
+
+fn tc_builtin_ctor_id(name: Str) -> Int {
+    match name {
+        "Map" => INTRINSIC_MAP
+        "Set" => INTRINSIC_SET
+        "Bytes" => INTRINSIC_BYTES
+        "StringBuilder" => INTRINSIC_STRING_BUILDER
+        "Raw" => INTRINSIC_RAW
+        "Some" => INTRINSIC_SOME
+        "None" => INTRINSIC_NONE
+        "Ok" => INTRINSIC_OK
+        "Err" => INTRINSIC_ERR
+        _ => 0
+    }
+}
+
+// The kind slot of a call. A call that builds a builtin whose spelling a variant shares also
+// gets the builtin's id, which the decl slot answers before the variant the name pass recorded.
+fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
+    let f = tc_call_facts(node)
+    tc_local_binder.call_kind.insert(node, f.kind)
+    if f.kind != CallReach.Builtin || f.decl >= 0 { return }
+    let d = tc_call_decl_node(node)
+    if d < 0 || node_kind(d) == NodeKind.FnDef { return }
+    let id = tc_builtin_ctor_id(node_name(d))
+    if id == 0 {
+        if compiler_gates.agreement_checks {
+            diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
+                "`{node_name(d)}` builds a builtin, but the builtin has no id for the decl slot", node,
+                "tc_builtin_ctor_id must list each builtin is_builtin_fn spells with an uppercase letter")
+        }
+        return
+    }
+    tc_intrinsic_calls.insert(node, id)
+}
 
 pub fn tc_requires_preds_of(fn_node: Int) -> List[Int] ! State {
     let (requires, _) = tc_fn_contract.get(fn_node) ?? ([], [])
@@ -55245,7 +55293,14 @@ fn tc_call_decl_facts(node: Int, decl: Int) -> ReachedCall ! TypeCheck.Resolve {
     if decl < 0 { return ReachedCall { kind: tc_call_kind_no_decl(node), decl: -1 } }
     let dk = node_kind(decl)
     if dk == NodeKind.LetBinding { return ReachedCall { kind: CallReach.LetValue, decl: decl } }
-    if dk != NodeKind.FnDef { return ReachedCall { kind: CallReach.Variant, decl: decl } }
+    if dk != NodeKind.FnDef {
+        // Name resolution records a variant that shares a builtin's spelling (`Map`), and only
+        // a fn shadows a builtin, so `Map()` typed as a map builds the builtin.
+        if node_kind(node) == NodeKind.Call && !tc_call_builds_variant(node, node_name(decl)) && is_builtin_fn(node_name(decl)) != 0 {
+            return ReachedCall { kind: CallReach.Builtin, decl: -1 }
+        }
+        return ReachedCall { kind: CallReach.Variant, decl: decl }
+    }
     let block = tc_method_block.get(decl) ?? -1
     if block != -1 && node_kind(block) == NodeKind.TraitDef {
         // `T.mk(n)` reaches its impl through T's bound, whatever type its first argument has.
