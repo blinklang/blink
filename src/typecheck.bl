@@ -22282,11 +22282,17 @@ fn tc_trait_is_compiler_known(key: Str) -> Bool {
 // The trait a bound, a where-bound or a supertrait clause names, read in the file that
 // wrote it (tc_stamp_trait_ref_modules).
 fn tc_bound_trait(b: Int) -> Str {
+    // Before name resolution has read the bound, only its spelling can answer.
+    let d = tc_local_binder.trait_ref.get(b) ?? -1
+    if d >= 0 { return tc_trait_key_of(d) }
     tc_trait_ref_key(node_name(b), node_module(b))
 }
 
 // The trait an impl header names.
 pub fn tc_impl_trait_id(im: Int) -> Str ! State {
+    // Before name resolution has read the head, only its spelling can answer.
+    let d = tc_local_binder.trait_ref.get(im) ?? -1
+    if d >= 0 { return tc_trait_key_of(d) }
     tc_trait_ref_key(node_trait_name(im), node_module(im))
 }
 
@@ -24014,6 +24020,9 @@ fn init_types() ! TypeCheck.Register {
     tc_trait_tparam_count_idx.clear()
     tc_trait_node_idx.clear()
     tc_trait_supers_idx.clear()
+    // Registration reads a trait name before name resolution records it, so a record a former
+    // program left at the same node must be gone by then.
+    tc_local_binder = tc_local_binders_new()
     tc_current_fn_ret = -1
     tc_current_fn_name = ""
     tc_closure_held_by = ""
@@ -28416,10 +28425,13 @@ type LocalBinders {
     // The type declaration each name of a written type resolves to, keyed by the TypeAnn node
     // that spells it: a written type holds one node per name, where its text holds several.
     type_ref: Map[Int, Int]
+    // The trait declaration a trait name resolves to, keyed by the TypeAnn node that spells it
+    // (a bound, a supertrait, a trait in a type position) or by the impl whose head names it.
+    trait_ref: Map[Int, Int]
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map(), trait_ref: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -28456,7 +28468,7 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
         return None
     }
     if k == NodeKind.TypeAnn {
-        let td = tc_local_binder.type_ref.get(node) ?? -1
+        let td = tc_local_binder.type_ref.get(node) ?? (tc_local_binder.trait_ref.get(node) ?? -1)
         if td >= 0 { return Some(Decl.Node(td)) }
         return None
     }
@@ -28761,6 +28773,20 @@ fn nr_resolve_bare_type_decl(name: Str, consuming_mod: Str) -> Int ! Diag.Report
 fn nr_note_type_ref(at: Int, decl: Int) {
     if at < 0 || decl < 0 || node_kind(at) != NodeKind.TypeAnn || node_kind(decl) != NodeKind.TypeDef { return }
     tc_local_binder.type_ref.insert(at, decl)
+}
+
+// The trait declaration `written` names in the module being walked, or -1 for a compiler-known
+// trait that no declaration gives. It is the trait tc_trait_ref_key reaches, so the record and
+// the readers that still go by spelling agree.
+fn nr_resolve_trait_decl(written: Str) -> Int {
+    tc_trait_node_idx.get(tc_trait_ref_key(written, nr_current_module)) ?? -1
+}
+
+fn nr_note_trait_ref(at: Int, decl: Int) {
+    if at < 0 || decl < 0 || node_kind(decl) != NodeKind.TraitDef { return }
+    let k = node_kind(at)
+    if k != NodeKind.TypeAnn && k != NodeKind.ImplBlock { return }
+    tc_local_binder.trait_ref.insert(at, decl)
 }
 
 // The declaration a bare CALL name reaches. One spelling can name an enum and an arm of that
@@ -35180,16 +35206,24 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
 }
 
 // The trait an impl header names is read as a bound's is. A name no trait declares is
-// validate_trait_impls' report, and a compiler-known trait with no declaration has nothing to
-// import.
+// validate_trait_impls' report.
 fn nr_check_impl_trait_ref(im: Int) ! TypeCheck.Resolve, Diag.Report {
     let trait_name = node_trait_name(im)
     if trait_name == "" { return }
-    let trait_id = tc_impl_trait_id(im)
+    nr_check_declared_trait_ref(trait_name, tc_impl_trait_id(im), im)
+}
+
+// A supertrait clause names its trait as a bound does.
+fn nr_check_supertrait_ref(sup: Int) ! TypeCheck.Resolve, Diag.Report {
+    nr_check_declared_trait_ref(node_name(sup), tc_bound_trait(sup), sup)
+}
+
+// A name no trait declares, or a compiler-known trait with no declaration, has nothing to import.
+fn nr_check_declared_trait_ref(written: Str, trait_id: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
     if is_trait_name(trait_id) == 0 { return }
     if tc_undeclared_trait_names().contains(trait_id) { return }
-    if tc_core_alias_target(trait_name, node_module(im)) != "" { return }
-    nr_check_type_ref(trait_name, im)
+    if tc_core_alias_target(written, node_module(at)) != "" { return }
+    nr_check_type_ref(written, at)
 }
 
 // A call through a bound fills a default from the trait's declaration, so each default is
@@ -35207,6 +35241,7 @@ fn nr_check_trait_method_defaults(traits_sl: Int) ! TypeCheck.Resolve, TypeCheck
         let sup_sl = node_supertraits(tr)
         let mut si = 0
         while sup_sl != -1 && si < sublist_length(sup_sl) {
+            nr_check_supertrait_ref(sublist_get(sup_sl, si))
             tc_check_bounds_in_anns(node_elements(sublist_get(sup_sl, si)))
             si = si + 1
         }
@@ -36184,7 +36219,9 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
             nr_error("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private trait `{real}` from another module", at, "mark the trait as `pub` in its module")
             return
         }
-        tc_mark_symbol_used(name)
+        let decl = nr_resolve_trait_decl(name)
+        nr_note_trait_ref(at, decl)
+        tc_mark_bare_use(name, decl)
         return
     }
     tc_errors.push("unknown type `{name}`")
@@ -36273,7 +36310,9 @@ fn nr_check_qualified_type_ref(name: Str, qualifier: Str, member: Str, at: Int) 
     }
     // The qualifier is the import this name came through, so no other import that declares
     // the member's spelling is used by it.
-    nr_note_type_ref(at, nr_qualified_space_decl(target, "type", member, 0))
+    let decl = nr_qualified_space_decl(target, "type", member, 0)
+    nr_note_type_ref(at, decl)
+    nr_note_trait_ref(at, decl)
 }
 
 // Each built-in effect by its path: each root, and each sub-effect as `Root.Child`.
@@ -36916,7 +36955,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private trait `{real}` from another module", node, "mark the trait as `pub` in its module")
                 return
             }
-            tc_mark_symbol_used(name)
+            tc_mark_bare_use(name, nr_resolve_trait_decl(name))
             return
         }
         // §10.5: a qualifier is used only in `q.y`, and the arms of `q.y` do not reach here.
