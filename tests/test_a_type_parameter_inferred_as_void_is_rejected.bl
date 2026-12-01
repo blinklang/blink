@@ -1,0 +1,137 @@
+// A type parameter cannot be `Void`, and an inferred `T := Void` is E0828 VoidOutsidePtr the
+// same as a written one (sections/07_trust_modules_metadata.md §9.1.1). The report sits at the
+// value that set `T := Void`, or at the call when the context set it. The signature decides,
+// so a body that only calls `p.is_null()` does not make the call legal.
+
+import std.json
+import std.json.{JsonValue}
+import compile_test_helpers
+
+fn str_field(row: JsonValue, key: Str) -> Str {
+    match row.get(key) {
+        Some(v) => v.as_str() ?? ""
+        None => ""
+    }
+}
+
+fn int_field(row: JsonValue, key: Str) -> Int {
+    match row.get(key) {
+        Some(v) => v.as_int() ?? 0
+        None => 0
+    }
+}
+
+fn site_key(site: Str) -> Int {
+    let parts = site.split(":")
+    let line = (parts.get(0) ?? "0").to_int()
+    let col = ((parts.get(1) ?? "0").split("-").get(0) ?? "0").to_int()
+    line * 10000 + col
+}
+
+// Each E0828 of `src` as "line:col", in source order, and the text of each.
+fn e0828_rows(src: Str, tag: Str) -> List[(Str, Str)] ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let mut out: List[(Str, Str)] = []
+    for line in compile_test_helpers.compile_and_capture(src, tag).split("\n") {
+        if !line.starts_with("\{\"severity\"") { continue }
+        let row = match json.parse(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        if str_field(row, "code") != "E0828" { continue }
+        let span = row.get("span") ?? JsonValue.Null
+        let mut text = "message: {str_field(row, "message")}\nhelp: {str_field(row, "help")}"
+        let notes = row.get("notes") ?? JsonValue.Null
+        for i in 0..notes.len() { text = text.concat("\nnote: {(notes.at(i) ?? JsonValue.Null).as_str() ?? ""}") }
+        let labels = row.get("labels") ?? JsonValue.Null
+        for i in 0..labels.len() { text = text.concat("\nlabel: {str_field(labels.at(i) ?? JsonValue.Null, "message")}") }
+        out.push(("{int_field(span, "line")}:{int_field(span, "col")}", text))
+    }
+    out.sort_by(fn(a: (Str, Str), b: (Str, Str)) -> Ordering { site_key(a.0).cmp(site_key(b.0)) })
+}
+
+fn expect_sites(label: Str, src: Str, want: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let mut got: List[Str] = []
+    for r in e0828_rows(src, label) { got.push(r.0) }
+    assert_eq(got.join(", "), want.join(", "), "{label}: E0828 sites")
+}
+
+fn expect_says(label: Str, src: Str, parts: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let rows = e0828_rows(src, label)
+    assert_eq(rows.len(), 1, "{label}: want one E0828, got {rows.len()}")
+    let text = (rows.get(0) ?? ("", "")).1
+    for p in parts {
+        assert(text.contains(p), "{label}: the E0828 does not say `{p}`:\n{text}")
+    }
+}
+
+let HEAD = "import blink.ffi \{ Ptr, null_ptr }\n\ntype Box[T] \{ p: Ptr[T] }\ntype W[T] \{ A(Ptr[T]), B }\n\n@trusted(audit: \"P\")\nfn is_null_any[T](p: Ptr[T]) -> Bool \{ p.is_null() }\n\n@trusted(audit: \"P\")\nfn mk[T]() -> Ptr[T] \{ null_ptr[T]() }\n\n@trusted(audit: \"P\")\nfn main() \{\n    let vp: Ptr[Void] = null_ptr[Void]()\n"
+
+fn prog(body: Str) -> Str { "{HEAD}{body}}\n" }
+
+test "a generic call that infers T := Void from an argument is E0828 at that argument" {
+    expect_sites("void_infer_call", prog("    let _a = is_null_any(vp)\n"), ["15:26"])
+}
+
+test "the E0828 for an inferred binder names the binder and offers the method on the pointer" {
+    expect_says("void_infer_call_text", prog("    let _a = is_null_any(vp)\n"), [
+        "message: a type parameter cannot be `Void`",
+        "label: `T := Void` is inferred from `vp: Ptr[Void]`",
+        "help: call the method on the pointer, such as `vp.is_null()`",
+        "note: `Void` has no size and no value, so a generic fn or type never takes it",
+    ])
+}
+
+test "a written Void type argument is one E0828 at Void, not a second one at the argument" {
+    expect_sites("void_infer_written", prog("    let _a = is_null_any[Void](vp)\n"), ["15:26"])
+}
+
+test "a struct literal that infers T := Void is E0828 at the field value" {
+    expect_sites("void_infer_struct", prog("    let _b = Box \{ p: vp }\n"), ["15:23"])
+}
+
+test "an annotated struct literal is one E0828 at the written Void" {
+    expect_sites("void_infer_struct_ann", prog("    let _b: Box[Void] = Box \{ p: vp }\n"), ["15:17"])
+}
+
+test "a variant constructor that infers T := Void is E0828 at the payload" {
+    expect_sites("void_infer_variant", prog("    let _c = W.A(vp)\n"), ["15:18"])
+}
+
+test "a call whose context sets T := Void is E0828 at the call" {
+    expect_sites("void_infer_ret", prog("    let _d: Ptr[Void] = mk()\n"), ["15:25"])
+}
+
+test "a generic fn named as a fn(Ptr[Void]) value is E0828 at the name" {
+    expect_sites("void_infer_fn_value", prog("    let _f: fn(Ptr[Void]) -> Bool = is_null_any\n"), ["15:37"])
+}
+
+test "a Void written inside the argument is one E0828 at that Void, not a second at the argument" {
+    expect_sites("void_infer_inner_written", prog("    let _d = is_null_any(mk[Void]())\n"), ["15:29"])
+}
+
+test "a generic method that infers its own T := Void from an argument is E0828 at that argument" {
+    let src = "import blink.ffi \{ Ptr, null_ptr }\n\ntype H \{ n: Int }\ntrait Tk \{ fn take[T](self, p: Ptr[T]) -> Bool }\nimpl Tk for H \{\n    @trusted(audit: \"P\")\n    fn take[T](self, p: Ptr[T]) -> Bool \{ p.is_null() }\n}\n\n@trusted(audit: \"P\")\nfn main() \{\n    let vp: Ptr[Void] = null_ptr[Void]()\n    let h = H \{ n: 1 }\n    let _c = h.take(vp)\n}\n"
+    expect_sites("void_infer_method", src, ["14:21"])
+}
+
+// `decls` ends in a newline.
+fn prog_with(decls: Str, body: Str) -> Str {
+    "import blink.ffi \{ Ptr, null_ptr }\n\ntype Box[T] \{ p: Ptr[T] }\n{decls}@trusted(audit: \"P\")\nfn main() \{\n    let vp: Ptr[Void] = null_ptr[Void]()\n{body}}\n"
+}
+
+// Eight lines, so `prog_with` puts the first statement after `vp` on line 15.
+let BARE_AND_PTR = "type Pair[T] \{ v: T, p: Option[Ptr[T]] }\ntype E[T] \{ Both(T, Option[Ptr[T]]), N }\n@trusted(audit: \"P\")\nfn f[T](x: T, o: Option[Ptr[T]]) -> Int \{ 0 }\n@trusted(audit: \"P\")\nfn g[T](x: T) -> Option[Ptr[T]] \{ None }\n@trusted(audit: \"P\")\nfn take_box[U](b: Box[U]) -> Int \{ 0 }\n"
+
+test "a binder that () fills bare stays the unit type though the signature also holds it under Ptr" {
+    let body = "    let _a = f((), None)\n    let _b = g(())\n    let _c = Pair \{ v: (), p: None }\n    let _d = E.Both((), None)\n    let _e: fn((), Option[Ptr[()]]) -> Int = f\n"
+    expect_sites("void_infer_bare_unit", prog_with(BARE_AND_PTR, body), [])
+}
+
+test "a struct literal passed to a generic param that names only a binder is E0828 at the field value" {
+    expect_sites("void_infer_hinted_instance", prog_with(BARE_AND_PTR, "    let _t = take_box(Box \{ p: vp })\n"), ["15:32"])
+}
+
+test "the built-ins that accept Void and a T bound to Ptr[Void] are not E0828" {
+    let body = "    let _e = vp.is_null()\n    let _f = [vp]\n    let _g = Some(vp)\n    let _h = is_null_any(null_ptr[Ptr[Void]]())\n    with ffi.scope() as s \{\n        let cell = s.alloc[Ptr[Void]]()\n        let _i = s.take(cell.deref())\n    }\n"
+    expect_sites("void_infer_ok", prog(body), [])
+}

@@ -187,6 +187,23 @@ with ffi.scope() as scope {
 }
 ```
 
+- A type parameter cannot be `Void` (E0828 VoidOutsidePtr, §9.1.1), written or inferred. `Void` has no size and no value, so a generic fn or type never takes it; only `Ptr[Void]`, `null_ptr[Void]()` and `scope.take(ptr)` do. The signature decides, never the body:
+
+```blink
+type Box[T] { p: Ptr[T] }
+fn is_null_any[T](p: Ptr[T]) -> Bool { p.is_null() }
+
+let vp: Ptr[Void] = null_ptr[Void]()
+is_null_any(vp)                    // E0828 at `vp`: `T := Void` is inferred from `vp: Ptr[Void]`
+is_null_any[Void](vp)              // E0828 at `Void`: `Void` as the argument of `T` in `is_null_any[T]`
+let b = Box { p: vp }              // E0828 at `vp`
+vp.is_null()                       // OK: call the method on the pointer
+with ffi.scope() as scope {
+    let cell = scope.alloc[Ptr[Void]]()   // a C out-param that fills a `void*`; scope.alloc[Void]() is E0828
+    let h = scope.take(cell.deref())      // OK: `Ptr[Void]`
+}
+```
+
 - Coercion: only at an argument of an `@ffi` call, one level deep. `Ptr[Ptr[U8]]` passes to `Ptr[Void]`, not to `Ptr[Ptr[Void]]`. E0601 reads the argument's own type.
 - Erase: the C call keeps the pointee type only for an `@ffi.struct` or `@ffi.opaque` pointee (`Ptr[SockIn]` is `struct sockaddr_in *`, `Ptr[Ptr[Sqlite3]]` is `sqlite3 **`). Every other pointee (`Void`, a scalar, a `Ptr` to these) is `void *` at every depth.
 - `name:` is the C type exactly as the header of every target spells it, and the compiler writes it as written. Write `@ffi.opaque(header: "stdio.h", name: "FILE")`, not `struct _IO_FILE` (glibc) or `struct __sFILE` (macOS).

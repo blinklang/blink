@@ -2382,10 +2382,14 @@ type ReportFacts {
     void_written: List[Int]
     void_written_seen: Map[Int, Int]
     void_use: Map[Int, VoidUse]
+    // Each generic reference that may set an own binder to `Void`, in the order first met.
+    void_infer_order: List[Int]
+    void_infer_sites: Map[Int, List[VoidInferSite]]
+    void_infer_reported: Map[Int, Int]
 }
 
 fn new_report_facts() -> ReportFacts {
-    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), void_written: [], void_written_seen: Map(), void_use: Map() }
+    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), void_written: [], void_written_seen: Map(), void_use: Map(), void_infer_order: [], void_infer_sites: Map(), void_infer_reported: Map() }
 }
 
 let mut tc_reports: ReportFacts = new_report_facts()
@@ -7588,6 +7592,7 @@ fn tc_generic_fn_value_tid(node: Int, sig: Int, decl_tid: Int) -> Int {
     let tid = substitute_typevar_tid(decl_tid, binds)
     tc_note_fn_value(node, sig, tid, mints)
     tc_record_own_binders(node, fs.decl, mints)
+    tc_note_void_infer_value(node, sig)
     tid
 }
 
@@ -8412,12 +8417,13 @@ fn tc_flush_instance_sites() ! TypeCheck.Resolve, Diag.Report {
         let t = tc_instance_site_tid(node)
         if t == -1 { continue }
         let args = tc_instance_args(t)
+        let hint = tc_calls.instance_hints.get(node) ?? -1
+        tc_report_void_instance(node, t, args, hint)
         let decl = tc_bounded_decl_of_tid(t, args.len())
         if decl == -1 { continue }
         let mut never = false
         for a in args { if type_kind(a) == TyKind.Never { never = true } }
         if never { continue }
-        let hint = tc_calls.instance_hints.get(node) ?? -1
         let wrote = if hint != -1 { resolve_alias_tid(hint) } else { tc_alias_head_target(node) }
         if wrote != -1 && tc_tid_same_type(wrote, t) && tc_calls.written_bound_fails.contains(type_to_str(t)) { continue }
         // The value fits no written instance of its own type, so the mismatch is the error, and
@@ -9180,6 +9186,7 @@ fn instantiate_return_type(sig: Int, args_sl: Int, arg_tids: List[Int], call_nod
     let binds = build_typevar_binds(sig, args_sl, arg_tids, self_offset)
     tc_bind_call_mints(sig, call_node, args_sl, binds, arg_tids)
     tc_note_generic_call(sig, call_node, self_offset, binds)
+    tc_note_void_infer_call(sig, args_sl, call_node, self_offset)
     substitute_typevar_tid(ret, binds)
 }
 
@@ -20715,6 +20722,250 @@ fn tc_note_void_type_args(name: Str, core: Str, elems_sl: Int) {
     }
 }
 
+// A binder of a generic fn or type that inference may set to `Void`, and the node that sets it:
+// `slot` is the binder's place in the owner's own binders.
+type VoidInferSite {
+    at: Int
+    slot: Int
+    param: Str
+    owner_is_fn: Bool
+}
+
+// ── A type parameter inferred as `Void` (§9.1.1) ─────────────────────
+// `()` and `Void` are one tid, so a binder that resolves to it means `Void` only where the
+// declaration holds that binder under `Ptr` and no value fills it bare: there it names a
+// pointee, and only a `Ptr[Void]` can have filled it. A binder that `()` filled stays the
+// unit type, so `f((), None)` with `f[T](x: T, o: Option[Ptr[T]])` is clean.
+
+// Whether `tid0` holds `Ptr[P]` for the type parameter named `param`.
+fn tc_tid_points_at_param(tid0: Int, param: Str) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    let e = ty_pool.get(tid).unwrap()
+    if e.kind == TyKind.Ptr {
+        let pt = tc_resolve(e.inner1)
+        if pt >= 0 && pt < ty_pool.len() && type_kind(pt) == TyKind.Typevar && ty_pool.get(pt).unwrap().name == param { return true }
+    }
+    let n = tc_tid_child_count(tid)
+    let mut i = 0
+    while i < n {
+        if tc_tid_points_at_param(tc_tid_child(tid, i), param) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Whether `tid0` holds the type parameter named `param` outside any `Ptr`.
+fn tc_tid_holds_param_bare(tid0: Int, param: Str) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    let e = ty_pool.get(tid).unwrap()
+    if e.kind == TyKind.Typevar { return e.name == param }
+    if e.kind == TyKind.Ptr { return false }
+    let n = tc_tid_child_count(tid)
+    let mut i = 0
+    while i < n {
+        if tc_tid_holds_param_bare(tc_tid_child(tid, i), param) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Each binder of a generic call's callee that the signature holds under `Ptr`, with the
+// node that fills it: the argument, the receiver for `self`, or the call when only the
+// return does. A binder an argument also fills bare is the unit type. Judged once
+// inference is done. A written type argument list was judged as written.
+fn tc_note_void_infer_call(sig: Int, args_sl: Int, call_node: Int, self_offset: Int) {
+    if call_node < 0 { return }
+    let targs = node_type_params(call_node)
+    if targs != -1 && sublist_length(targs) > 0 { return }
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.type_params_count == 0 || fs.decl < 0 { return }
+    let mut sites: List[VoidInferSite] = []
+    let n_args = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
+    for pi in 0..fs.type_params_count {
+        let param = fnsig_type_param_names.get(fs.type_params_start + pi).unwrap()
+        let mut at = -1
+        let mut bare = false
+        if self_offset > 0 && fs.params_count > 0 && node_kind(call_node) == NodeKind.MethodCall {
+            let self_tid = fnsig_param_list.get(fs.params_start).unwrap()
+            if tc_tid_points_at_param(self_tid, param) { at = tc_mc_receiver(call_node) }
+            if tc_tid_holds_param_bare(self_tid, param) { bare = true }
+        }
+        let mut i = 0
+        while !bare && i < n_args {
+            let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
+            if !tc_fill_at(args_sl, i) && pidx >= 0 && pidx < fs.params_count {
+                let ptid = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+                if tc_tid_holds_param_bare(ptid, param) { bare = true }
+                if at < 0 && tc_tid_points_at_param(ptid, param) {
+                    let arg = sublist_get(args_sl, i)
+                    at = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+                }
+            }
+            i = i + 1
+        }
+        if at < 0 && tc_tid_points_at_param(fs.ret, param) { at = call_node }
+        if at >= 0 && !bare { sites.push(VoidInferSite { at: at, slot: pi, param: param, owner_is_fn: true }) }
+    }
+    tc_note_void_infer_sites(call_node, sites)
+}
+
+// A generic fn named as a value: the fn type the value must have fills each binder. A
+// binder a parameter holds bare takes the unit type that parameter's side gives.
+fn tc_note_void_infer_value(node: Int, sig: Int) {
+    if sig < 0 { return }
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.type_params_count == 0 { return }
+    let mut sites: List[VoidInferSite] = []
+    for pi in 0..fs.type_params_count {
+        let param = fnsig_type_param_names.get(fs.type_params_start + pi).unwrap()
+        let mut under_ptr = tc_tid_points_at_param(fs.ret, param)
+        let mut bare = false
+        for i in 0..fs.params_count {
+            let ptid = fnsig_param_list.get(fs.params_start + i).unwrap()
+            if tc_tid_points_at_param(ptid, param) { under_ptr = true }
+            if tc_tid_holds_param_bare(ptid, param) { bare = true }
+        }
+        if under_ptr && !bare { sites.push(VoidInferSite { at: node, slot: pi, param: param, owner_is_fn: true }) }
+    }
+    tc_note_void_infer_sites(node, sites)
+}
+
+fn tc_note_void_infer_sites(node: Int, sites: List[VoidInferSite]) {
+    if sites.len() == 0 { return }
+    if !tc_reports.void_infer_sites.contains_key(node) { tc_reports.void_infer_order.push(node) }
+    tc_reports.void_infer_sites.insert(node, sites)
+}
+
+// E0828 at each generic reference whose own binder, held under `Ptr`, inference set to `Void`.
+fn tc_report_inferred_void() ! Diag.Report {
+    for node in tc_reports.void_infer_order {
+        let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
+        for site in tc_reports.void_infer_sites.get(node) ?? [] {
+            if site.slot >= rec.own.len() { continue }
+            if tc_resolve(rec.own.get(site.slot).unwrap()) == TYPE_VOID { tc_report_inferred_void_at(site) }
+        }
+    }
+}
+
+// E0828 for a literal or variant constructor whose type argument inference set to `Void`
+// through a field that holds the parameter under `Ptr`. A `Void` the program wrote (in the
+// expected type, or an alias at the head) has its report there. An expected type that only
+// names a binder, such as `b: Box[U]` in a generic callee, wrote none.
+fn tc_report_void_instance(node: Int, t: Int, args: List[Int], hint: Int) ! Diag.Report {
+    if tc_alias_head_target(node) != -1 { return }
+    let decl = tc_tid_decl_node(t)
+    if decl < 0 || node_kind(decl) != NodeKind.TypeDef { return }
+    let tps = node_type_params(decl)
+    if tps == -1 || sublist_length(tps) != args.len() { return }
+    let hint_args = if hint == -1 { [] } else { tc_instance_args(resolve_alias_tid(hint)) }
+    let mut i = 0
+    while i < args.len() {
+        let written = i < hint_args.len() && tc_resolve(hint_args.get(i).unwrap()) == TYPE_VOID
+        if args.get(i).unwrap() == TYPE_VOID && !written {
+            let param = node_name(sublist_get(tps, i))
+            let at = tc_void_instance_value(node, t, param)
+            if at >= 0 { tc_report_inferred_void_at(VoidInferSite { at: at, slot: i, param: param, owner_is_fn: false }) }
+        }
+        i = i + 1
+    }
+}
+
+// The field value of literal or constructor `node` (of type `t`) whose field holds `param`
+// under `Ptr`, or -1. A value in a field that holds `param` bare makes it the unit type.
+fn tc_void_instance_value(node: Int, t: Int, param: Str) -> Int ! Diag.Report {
+    let kind = node_kind(node)
+    if type_kind(t) == TyKind.Struct {
+        if kind != NodeKind.StructLit { return -1 }
+        return tc_void_field_value(node, param, t, -1)
+    }
+    if type_kind(t) != TyKind.Enum { return -1 }
+    let (_, _, head) = tc_instance_head(node)
+    let parts = head.split(".")
+    let var_idx = get_variant_by_name(tc_enum_base_tid(t), parts.get(parts.len() - 1) ?? "")
+    if var_idx < 0 { return -1 }
+    if kind == NodeKind.StructLit {
+        return tc_void_field_value(node, param, t, var_idx)
+    }
+    let args_sl = if kind == NodeKind.MethodCall { tc_mc_call_args(node) } else { node_args(node) }
+    if args_sl == -1 { return -1 }
+    let mut at = -1
+    let mut i = 0
+    while i < sublist_length(args_sl) {
+        let pl = tc_variant_payload(var_idx, args_sl, i)
+        if pl.field != -1 && tc_tid_holds_param_bare(pl.field, param) { return -1 }
+        if at < 0 && pl.field != -1 && tc_tid_points_at_param(pl.field, param) { at = pl.value }
+        i = i + 1
+    }
+    at
+}
+
+// A struct's field when `var_idx` is -1, else a variant's.
+fn tc_void_field_value(lit: Int, param: Str, t: Int, var_idx: Int) -> Int {
+    let flds = node_fields(lit)
+    if flds == -1 { return -1 }
+    let mut at = -1
+    let mut i = 0
+    while i < sublist_length(flds) {
+        let f = sublist_get(flds, i)
+        let ft = if var_idx < 0 { get_struct_field_tid(t, node_name(f)) } else { lookup_evfield_type_by_name(var_idx, node_name(f)) }
+        if tc_tid_holds_param_bare(ft, param) { return -1 }
+        if at < 0 && tc_tid_points_at_param(ft, param) {
+            let v = node_value(f)
+            at = if v == -1 { f } else { v }
+        }
+        i = i + 1
+    }
+    at
+}
+
+// Whether a written `Void` that has its own report sits inside `node`: `r(mk[Void]())` has
+// its report at the written `Void`, and the `T := Void` it sets in `r` follows from it.
+fn tc_written_void_reported_within(node: Int) -> Bool {
+    let (line, col, end_line, end_col) = node_written_span(node)
+    if line == 0 { return false }
+    for ann in tc_reports.void_written {
+        let use = tc_reports.void_use.get(ann) ?? VoidUse { kind: -1, param: "", owner: "", owner_is_fn: false }
+        if use.kind == VOID_USE_POINTEE { continue }
+        let (al, ac, _, _) = node_written_span(ann)
+        if al == 0 || node_module(ann) != node_module(node) { continue }
+        let after_start = al > line || (al == line && ac >= col)
+        let before_end = al < end_line || (al == end_line && ac < end_col)
+        if after_start && before_end { return true }
+    }
+    false
+}
+
+fn tc_report_inferred_void_at(site: VoidInferSite) ! Diag.Report {
+    let at = site.at
+    // `r(mk())` sets two binders at one node; one report there says what the other would.
+    if tc_reports.void_infer_reported.contains_key(at) || tc_written_void_reported_within(at) { return }
+    tc_reports.void_infer_reported.insert(at, 1)
+    let tid = tc_lookup_node_tid(at)
+    let fills_own_binders = tc_reports.void_infer_sites.contains_key(at)
+    let from = if fills_own_binders && (node_kind(at) == NodeKind.Call || node_kind(at) == NodeKind.MethodCall) {
+        "the type this call must have"
+    } else if fills_own_binders {
+        "the type this fn value must have"
+    } else if node_kind(at) == NodeKind.Ident && tid >= 0 {
+        "`{node_name(at)}: {type_to_str(tid)}`"
+    } else if tid >= 0 {
+        "this `{type_to_str(tid)}`"
+    } else {
+        "this value"
+    }
+    let help = if site.owner_is_fn {
+        "call the method on the pointer, such as `vp.is_null()`\nor write the fn for `Ptr[Void]`"
+    } else {
+        "write a handle type with a `Ptr[Void]` field and no type parameter"
+    }
+    let no_size = "`Void` has no size and no value, so a generic fn or type never takes it"
+    let note = if site.owner_is_fn { "{no_size}; only `Ptr[Void]`, `null_ptr[Void]()` and `scope.take(ptr)` do" } else { no_size }
+    diag_error_label_at_notes("VoidOutsidePtr", VOID_OUTSIDE_PTR, "a type parameter cannot be `Void`", at,
+        "`{site.param} := Void` is inferred from {from}", help, [note])
+}
+
 // The arguments `args_sl` of the trait `trait_name` in a bound or an impl header: a written
 // `Void` among them is the argument of one of the trait's type parameters.
 fn tc_note_void_trait_args(trait_name: Str, args_sl: Int) {
@@ -25040,6 +25291,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // every value node to carrying one.
     tc_stamp_program(program)
     tc_report_written_void()
+    tc_report_inferred_void()
 
     // A `Raw[T]` whose literal no `Template[C]` took. Last, because the coercion that
     // consumes one is a caller, and a caller may be checked after the literal it calls with.
@@ -34611,6 +34863,7 @@ fn tc_record_method_value_own_binders(node: Int, m: Int) ! State {
     for i in 0..fs.params_count { unify_typevar_binds(fnsig_param_list.get(fs.params_start + i).unwrap(), tc_tid_child(tid, i + 1), binds) }
     unify_typevar_binds(fs.ret, tc_tid_child(tid, 0), binds)
     tc_record_own_binders(node, m, tc_sig_binder_tids(fs, binds))
+    tc_note_void_infer_value(node, sig)
 }
 
 // `b` once inference has given it a type with nothing open, or -1. A type parameter of the
