@@ -2881,6 +2881,13 @@ BLINK_RT_FN const char* blink_float_to_str(double v);
 /* The same text form with the digits chosen for binary32 (§3.6 rule F32). */
 BLINK_RT_FN int64_t blink_f32_text(char* buf, float v);
 BLINK_RT_FN const char* blink_f32_to_str(float v);
+/* The Float that an F32 writes in JSON (§3.6.2 rule F32). */
+BLINK_RT_FN double blink_f32_json_float(float v);
+/* The F32 nearest v or n, ties to even, in one rounding. */
+BLINK_RT_FN float blink_f32_from_float(double v);
+BLINK_RT_FN float blink_f32_from_int(int64_t n);
+/* Whether a finite v rounds to an infinity as an F32. */
+BLINK_RT_FN int blink_f32_float_overflows(double v);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 #define BLINK_FT_LIMBS 48
 
@@ -2955,32 +2962,27 @@ static void blink_ft_mul_pow10(blink_ft_big* a, int p) {
     if (p > 0) blink_ft_mul_small(a, small[p]);
 }
 
-/* Writes the shortest digits of the finite, non-zero value f x 2^e to digits (no NUL) and
- * returns their count. *exp10 gets k of d1.d2...dn x 10^k. The format (binary64 or binary32)
- * enters only through f, e and lower_closer: lower_closer is set at a power of two above the
- * smallest normal, where the gap below the value is half the gap above. */
-static int blink_ft_shortest_fe(uint64_t f, int e, int lower_closer, char* digits, int* exp10) {
-    /* Round-to-nearest-even reads an endpoint of the interval back to v only when f is even. */
-    int inclusive = (f & 1) == 0;
-
+/* Writes to digits (no NUL) the shortest decimal in the interval from v - mm to v + mp, where
+ * v, mp and mm are rv, mpv and mmv x 2^e (all of them non-zero), and returns its digit count.
+ * The ends of the interval belong to it when inclusive is set. Of the decimals of that length,
+ * it takes the one nearest v, and on a tie the one with an even last digit. *exp10 gets k of
+ * d1.d2...dn x 10^k. */
+static int blink_ft_shortest_in(uint64_t rv, uint64_t mpv, uint64_t mmv, int e, int inclusive, char* digits, int* exp10) {
     blink_ft_big r, s, mp, mm;
-    blink_ft_set(&r, f);
+    blink_ft_set(&r, rv);
     blink_ft_set(&s, 1);
-    blink_ft_set(&mp, 1);
-    blink_ft_set(&mm, 1);
+    blink_ft_set(&mp, mpv);
+    blink_ft_set(&mm, mmv);
     if (e >= 0) {
-        blink_ft_shl(&r, e + (lower_closer ? 2 : 1));
-        blink_ft_shl(&s, lower_closer ? 2 : 1);
-        blink_ft_shl(&mp, e + (lower_closer ? 1 : 0));
+        blink_ft_shl(&r, e);
+        blink_ft_shl(&mp, e);
         blink_ft_shl(&mm, e);
     } else {
-        blink_ft_shl(&r, lower_closer ? 2 : 1);
-        blink_ft_shl(&s, -e + (lower_closer ? 2 : 1));
-        if (lower_closer) blink_ft_shl(&mp, 1);
+        blink_ft_shl(&s, -e);
     }
 
     /* An estimate of k from the bit length, at most one low; the loops below settle it. */
-    int bitlen = 64 - __builtin_clzll(f);
+    int bitlen = 64 - __builtin_clzll(rv);
     int k = (int)((double)(e + bitlen - 1) * 0.30102999566398114);
     if (k >= 0) {
         blink_ft_mul_pow10(&s, k);
@@ -3028,6 +3030,16 @@ static int blink_ft_shortest_fe(uint64_t f, int e, int lower_closer, char* digit
     return n;
 }
 
+/* The shortest digits of the finite, non-zero value f x 2^e that read back to it in its own
+ * format. The format (binary64 or binary32) enters only through f, e and lower_closer:
+ * lower_closer is set at a power of two above the smallest normal, where the gap below the
+ * value is half the gap above. Round-to-nearest-even reads an end of the interval back to the
+ * value only when f is even. */
+static int blink_ft_shortest_fe(uint64_t f, int e, int lower_closer, char* digits, int* exp10) {
+    int sh = lower_closer ? 2 : 1;
+    return blink_ft_shortest_in(f << sh, lower_closer ? 2 : 1, 1, e - sh, (f & 1) == 0, digits, exp10);
+}
+
 static int blink_ft_shortest(double v, char* digits, int* exp10) {
     uint64_t bits;
     memcpy(&bits, &v, sizeof bits);
@@ -3046,6 +3058,48 @@ static int blink_ft_shortest_f32(float v, char* digits, int* exp10) {
     int bexp = (int)((bits >> 23) & 0xFF);
     if (bexp == 0) { return blink_ft_shortest_fe(frac, -149, 0, digits, exp10); }
     return blink_ft_shortest_fe(frac | (1u << 23), bexp - 150, frac == 0 && bexp > 1, digits, exp10);
+}
+
+/* The binary exponent of half the gap between the binary64 value M x 2^e (M > 0, the value
+ * normal in binary64) and its neighbor above, or below when below is set. */
+static int blink_ft_half_gap64(uint64_t m, int e, int below) {
+    int bitlen = 64 - __builtin_clzll(m);
+    int pow2 = (m & (m - 1)) == 0;
+    return bitlen + e - 54 - (below && pow2 ? 1 : 0);
+}
+
+/* The digits of an F32 in JSON (§3.6.2 rule F32): the shortest decimal that gives back v when
+ * it is rounded to binary64 and then to binary32. It differs from blink_ft_shortest_f32 only
+ * when a decimal of the length in question rounds in binary64 onto the midpoint of two F32
+ * values. v is finite and not zero. */
+static int blink_ft_shortest_f32_twice(float v, char* digits, int* exp10) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    uint32_t frac = bits & 0x7FFFFFu;
+    int bexp = (int)((bits >> 23) & 0xFF);
+    uint64_t f = bexp == 0 ? frac : (frac | (1u << 23));
+    int e = bexp == 0 ? -149 : bexp - 150;
+    int lower_closer = frac == 0 && bexp > 1;
+    /* The binary32 half gaps above and below x = f x 2^e, and the midpoints they reach. */
+    int up_e = e - 1;
+    int dn_e = lower_closer ? e - 2 : e - 1;
+    uint64_t m_hi = 2 * f + 1;
+    uint64_t m_lo = lower_closer ? 4 * f - 1 : 2 * f - 1;
+    /* A value that rounds in binary64 onto a midpoint goes on to the even neighbor. A midpoint
+     * has an even binary64 significand, so the ends of its own binary64 interval round onto it.
+     * For an even x the accepted values thus reach out to those ends, and for an odd x they
+     * stop short of them. */
+    int even = (f & 1) == 0;
+    int hi_e = blink_ft_half_gap64(m_hi, up_e, !even);
+    int lo_e = blink_ft_half_gap64(m_lo, dn_e, even);
+    int base = dn_e;
+    if (hi_e < base) base = hi_e;
+    if (lo_e < base) base = lo_e;
+    uint64_t up = 1ull << (up_e - base), dn = 1ull << (dn_e - base);
+    uint64_t hi = 1ull << (hi_e - base), lo = 1ull << (lo_e - base);
+    uint64_t mp = even ? up + hi : up - hi;
+    uint64_t mm = even ? dn + lo : dn - lo;
+    return blink_ft_shortest_in(f << (e - base), mp, mm, base, even, digits, exp10);
 }
 
 /* Lays out the digits d1..dn x 10^k after the len bytes already in buf, by the one set of
@@ -3130,6 +3184,33 @@ BLINK_RT_FN const char* blink_f32_to_str(float v) {
     int64_t len = blink_f32_text(buf, v);
     return blink_ft_text_str(buf, len);
 }
+
+BLINK_RT_FN double blink_f32_json_float(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    /* Zero, an infinity and NaN keep their own value. */
+    if ((bits & 0x7FFFFFFFu) == 0 || (bits & 0x7F800000u) == 0x7F800000u) return (double)v;
+    char text[40];
+    int k;
+    int n = blink_ft_shortest_f32_twice(v, text + 1, &k);
+    text[0] = (bits >> 31) ? '-' : '+';
+    /* d1...dn x 10^(k - n + 1), with no decimal point, so the locale does not enter. */
+    snprintf(text + n + 1, sizeof text - (size_t)(n + 1), "e%d", k - n + 1);
+    return strtod(text, NULL);
+}
+
+BLINK_RT_FN float blink_f32_from_float(double v) { return (float)v; }
+
+BLINK_RT_FN int blink_f32_float_overflows(double v) {
+    uint64_t vb;
+    memcpy(&vb, &v, sizeof vb);
+    float r = (float)v;
+    uint32_t rb;
+    memcpy(&rb, &r, sizeof rb);
+    return (vb & 0x7FF0000000000000ull) != 0x7FF0000000000000ull && (rb & 0x7FFFFFFFu) == 0x7F800000u;
+}
+
+BLINK_RT_FN float blink_f32_from_int(int64_t n) { return (float)n; }
 #endif
 
 BLINK_RT_FN void blink_sb_write_float(blink_sb* sb, double val);

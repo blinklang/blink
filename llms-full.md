@@ -1344,8 +1344,10 @@ A `JsonError` has a `message` and a `path` such as `$.tags[2]`, and the message 
 "at <path>".
 
 A field type must have a JSON form. `Char` is a one-character string. `I8` to `U32` are
-integers, and `from_json` refuses a value out of range. `U64`, `Bytes`, `Range[T]`, `Map`,
-`Set`, tuples and functions have none: store a `U64` as a `Str`, `Bytes` as `b.to_hex()`, and
+integers, and `from_json` refuses a value out of range. An `F32` writes the shortest digits
+that give it back through `Float` (one holding `0.1` writes `0.1`), and reads a JSON number
+rounded to the nearest `F32`; a finite value too large for `F32` is an error. `U64`,
+`Bytes`, `Range[T]`, `Map`, `Set`, tuples and functions have none: store a `U64` as a `Str`, `Bytes` as `b.to_hex()`, and
 a range as a struct with `start` and `end` fields.
 `None` is `null` and `Some(v)` is `v`. `Ok(v)` is `{"Ok": v}` and `Err(e)` is `{"Err": e}`.
 A field declared `T??` is refused, since `None` and `Some(None)` would both be `null`.
