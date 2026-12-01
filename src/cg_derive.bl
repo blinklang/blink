@@ -1157,6 +1157,7 @@ fn debug_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.R
     if k == TyKind.Map { return debug_map_part(ftid, value, path, span) }
     if k == TyKind.Option { return debug_option_part(ftid, value, path, span) }
     if k == TyKind.Range { return debug_range_part(ftid, value, path, span) }
+    if k == TyKind.Tuple { return debug_tuple_part(ftid, value, span) }
     let spec = format_spec_of(ftid)
     if spec == "" {
         not_built(span, "@derive(Debug) on the {tk_name(k)} field `{path}`")
@@ -1169,13 +1170,19 @@ fn debug_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.R
     DebugPart { spec: spec, arg: arg, pre: [], ok: true }
 }
 
-// Whether a list, map, option or Bytes renders through the walk debug_part builds with no
+// Whether a list, map, option, tuple or Bytes renders through the walk debug_part builds with no
 // refusal. A reader for which a missing render is not an error asks first: the trace
 // (§8.15.9) shows such a value as its type name, and a refusal would stop a build the trace
 // only reads.
 pub fn cg_derive_container_debug_renders(tid: Int) -> Bool ! State {
     let k = tc_tid_kind(tc_resolve(tid))
-    if k != TyKind.List && k != TyKind.Map && k != TyKind.Option && k != TyKind.Bytes { return false }
+    if k != TyKind.List && k != TyKind.Map && k != TyKind.Option && k != TyKind.Bytes && k != TyKind.Tuple { return false }
+    debug_part_renders(tid)
+}
+
+// Whether debug_part renders a value of `tid` with no refusal. A reader with its own answer
+// for a type whose debug text is not built asks first.
+pub fn cg_derive_debug_renders(tid: Int) -> Bool ! State {
     debug_part_renders(tid)
 }
 
@@ -1194,6 +1201,15 @@ fn debug_part_renders(tid: Int) -> Bool {
     if k == TyKind.List || k == TyKind.Option { return debug_part_renders(child_tid(r, Slot.Inner1)) }
     if k == TyKind.Map { return debug_part_renders(child_tid(r, Slot.Inner1)) && debug_part_renders(child_tid(r, Slot.Inner2)) }
     if k == TyKind.Range { return tc_instance_has_trait(r, derive_debug) && debug_part_renders(tc_tid_child(r, 0)) }
+    if k == TyKind.Tuple {
+        let mut i = 0
+        while i < tc_tid_child_count(r) {
+            let etid = tc_tid_child(r, i)
+            if member_is_unit(etid) || !debug_part_renders(etid) { return false }
+            i = i + 1
+        }
+        return true
+    }
     format_spec_of(r) != ""
 }
 
@@ -1423,16 +1439,88 @@ fn debug_option_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart !
 // then its end, each bound in the debug form of its own type. The rendering is one function
 // per range type, so a field, a method call and an assertion message all call the same body.
 fn debug_range_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.Report {
-    let rec = layout_of(TYPE_STR, Position.Local)
-    let spelling = spelling_or_ice(rec, "Str", span)
-    if spelling == "" { return debug_refused() }
     let symbol = cg_derive_range_debug_fn(ftid, span)
     if symbol == "" {
         not_built(span, "@derive(Debug) on the range field `{path}`")
         return debug_refused()
     }
+    debug_fn_call_part(symbol, value, span)
+}
+
+// A tuple renders through one function per tuple type, as its hash and its order do, so a
+// field, a list element, a method call and an assertion message all call the same body.
+fn debug_tuple_part(ftid: Int, value: Int, span: Int) -> DebugPart ! Diag.Report {
+    let symbol = tuple_debug_fn(ftid, span)
+    if symbol == "" { return debug_refused() }
+    debug_fn_call_part(symbol, value, span)
+}
+
+// The part a type with its own debug function renders as: one call that gives a Str.
+fn debug_fn_call_part(symbol: Str, value: Int, span: Int) -> DebugPart ! Diag.Report {
+    let rec = layout_of(TYPE_STR, Position.Local)
+    let spelling = spelling_or_ice(rec, "Str", span)
+    if spelling == "" { return debug_refused() }
     let arg = ir_call_direct(TYPE_STR, span, spelling, symbol, rec.slot_form, [value])
     DebugPart { spec: format_spec_of(TYPE_STR), arg: arg, pre: [], ok: true }
+}
+
+// "" is a refusal already reported, the first time if this is a later ask.
+fn tuple_debug_fn(tid: Int, span: Int) -> Str ! Diag.Report {
+    let r = tc_resolve(tid)
+    let symbol = c_tid_derive_method_name(r, "debug")
+    if diag_is_ice_seg(symbol) {
+        derive_ice(span, "no debug function name for {tc_type_str(r)}: {symbol}")
+        return ""
+    }
+    match cg_promote_on_demand_claim(symbol) {
+        Some(known) => { return known }
+        None => {}
+    }
+    cg_promote_on_demand_settle(symbol, tuple_debug_build(r, symbol, span))
+}
+
+fn tuple_debug_build(r: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let _td = ensure_typedef_for(r)
+    let spelling = spelling_or_ice(layout_of(r, Position.Param), tc_type_str(r), span)
+    let ret = str_spelling(span)
+    if spelling == "" || ret == "" { return false }
+    let body = tuple_debug_body(r, span)
+    if body < 0 { return false }
+    let problems = ir_verify_in_frame(body, [self_param()])
+    if problems.len() > 0 {
+        derive_ice(span, "the debug function {symbol} does not verify: {problems.get(0).unwrap()}")
+        return false
+    }
+    cg_promote_on_demand_queue(symbol, ret, ["{spelling} {self_param()}"], body)
+    true
+}
+
+// The tuple row of §3.6.1 *Container Debug Rendering*: each element in its own debug form,
+// joined by ", " inside parentheses. The spec gives `()` no debug text, so a unit element
+// is refused rather than given one here.
+fn tuple_debug_body(tid: Int, span: Int) -> Int ! Diag.Report {
+    let shown = tc_type_str(tid)
+    let mut parts: List[DebugPart] = []
+    let mut specs: List[Str] = []
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        let etid = tc_tid_child(tid, i)
+        if member_is_unit(etid) {
+            not_built(span, "the debug text of `{shown}`, whose element {i} is `()`")
+            return -1
+        }
+        let path = c_tuple_member(i)
+        let value = field_value(tid, etid, path, "element {i} of {shown}", self_param(), span)
+        if value < 0 { return -1 }
+        let part = debug_part(etid, value, "element {i} of {shown}", span)
+        if !part.ok { return -1 }
+        parts.push(part)
+        specs.push(part.spec)
+        i = i + 1
+    }
+    let stmts = debug_stmts("({specs.join(", ")})", parts, span)
+    if stmts.len() == 0 { return -1 }
+    ir_block(span, stmts)
 }
 
 // The function that renders one range type, built the first time a range of that type is

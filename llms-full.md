@@ -991,6 +991,10 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 
 `Bytes.debug()` is `"Bytes(" + b.to_hex() + ")"`: `Bytes.from_str("hi").debug()` is `Bytes(6869)`, `Bytes.zeroed(2).debug()` is `Bytes(0000)`, empty bytes are `Bytes()`. The text is the same in `@derive(Debug)` fields, in the `debug()` of a `List`, `Option` or `Map`, in traces, and in the `unwrap` and `assert_eq` message of a `Bytes` value. `debug()` never cuts its output (a trace cuts at 200 characters). The text is not source: `Bytes(6869)` is not a call and does not rebuild the value.
 
+A tuple's `debug()` is each element's debug text, joined by `", "` in parentheses: `(1, "a").debug()` is `(1, "a")`. The text is the same in `@derive(Debug)` fields, in the `debug()` of a `List`, `Option` or `Map`, and in the `assert_eq` message. A tuple that holds `()` has no `debug()`.
+
+`JsonValue.debug()` is the derived variant form: `Object([("a", Int(1))])`, `Float(1.0)` against `Int(1)`, `Float(NaN)`, `Null`. `"{v}"` is the compact JSON text, the same bytes as `json.stringify(v)`, so a NaN or infinite `Float` is `null` there. `assert_eq` shows each side by `debug()`, so `Null` and `Float(NaN)` stay apart. `JsonError` has `Eq`, `Clone` and `Debug`.
+
 ## StringBuilder Methods
 
 | Method | Returns | Purpose |
