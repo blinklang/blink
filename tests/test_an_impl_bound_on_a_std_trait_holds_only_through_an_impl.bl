@@ -1,0 +1,78 @@
+// A bound holds only through an impl (sections/03_types.md §3.6), and a std trait is no
+// exception. An impl whose binder bound names Closeable or From does not apply at a type that
+// lacks that impl, so an operator that reaches the impl there is refused where it is written,
+// not later inside the impl's body.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_impl_bound_on_a_std_trait_holds_only_through_an_impl"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn expect_refused(name: Str, src: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+let CX = "type Cx[T] \{ t: T }\nimpl[T: Closeable] Eq for Cx[T] \{\n    fn eq(self, other: Cx[T]) -> Bool \{ true }\n}\n"
+
+test "an impl with a Closeable binder bound does not apply at a type with no Closeable impl" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{CX}type Plain \{ n: Int }\nfn main() \{\n    let a = Cx \{ t: Plain \{ n: 1 } }\n    io.println(\"\{a == a}\")\n}\n"
+    report([expect_refused("closeable_none", src, "8:", "`Cx[Plain]` is `Eq` only if `Plain` is `Closeable`")])
+}
+
+test "an impl with a Closeable binder bound applies at a type that implements Closeable" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "{CX}type Res \{ n: Int }\nimpl Closeable for Res \{\n    fn close(self) \{}\n}\nfn main() \{\n    let a = Cx \{ t: Res \{ n: 1 } }\n    io.println(\"\{a == a}\")\n}\n"
+    report([expect_runs("closeable_held", src, "true")])
+}
+
+let FX = "type Fx[K, V] \{ k: K, v: V }\nimpl[K, V: From[K] + Eq] Eq for Fx[K, V] \{\n    fn eq(self, other: Fx[K, V]) -> Bool \{ V.from(self.k) == other.v }\n}\n"
+
+test "an impl with a From binder bound does not apply where the conversion does not exist" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "{FX}fn main() \{\n    let a = Fx \{ k: \"s\", v: 1 }\n    io.println(\"\{a == a}\")\n}\n"
+    report([expect_refused("from_none", src, "7:", "`Fx[Str, Int]` is `Eq` only if `Int` is `From[Str]`")])
+}
+
+test "an impl with a From binder bound applies where the conversion exists" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "{FX}fn main() \{\n    let a = Fx \{ k: 2, v: 2 }\n    io.println(\"\{a == a}\")\n}\n"
+    report([expect_runs("from_reflexive", src, "true")])
+}
