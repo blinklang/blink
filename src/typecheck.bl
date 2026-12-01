@@ -19727,7 +19727,7 @@ fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what:
     let need = tc_debug_need(t, [])
     if need.len() == 0 {
         if tc_tid_has_bare_typevar(t) != 0 { return }
-        match tc_debug_unbuilt(t, true) {
+        match tc_debug_unbuilt(t) {
             Some(why) => tc_refuse_debug_field(f, field, tname, what, shown, tc_not_built_text("whose debug text", "", why), "implement Debug manually for this field's type", [])
             None => {}
         }
@@ -24314,9 +24314,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_drop_impls_on_poisoned_aliases(program)
     tc_drop_unprovided_closeable_impls(program)
 
-    // @derive(Debug) requires every user-type field to also derive Debug.
-    tc_check_derive_fields("Debug")
-
     // @derive(Serialize) and @derive(Deserialize) require every field's type to be
     // written by the generated to_json and read by from_json (spec §3.6.2/§3.6.6
     // NonDerivableTrait, E1401).
@@ -24577,9 +24574,11 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_judge_pending_keys()
 
     // @derive(Hash/Eq/Ord) requires every field's type to implement that trait
-    // (spec §3.6.6 NonDerivableTrait, E1401). After the impl registrations, because a
-    // field type may implement the trait by hand.
+    // (spec §3.6.6 NonDerivableTrait, E1401), and @derive(Debug) every field's type to have
+    // Debug (E0520). After the impl registrations, because a field type may implement the
+    // trait by hand.
     tc_check_derive_hash_eq_ord()
+    tc_check_derive_fields("Debug")
 
     // The signatures of the namespace intrinsics codegen emits directly.
     register_ns_intrinsic_sigs()
@@ -39164,8 +39163,13 @@ fn tc_debug_need(tid0: Int, visiting: List[Int]) -> List[Int] {
             return []
         }
         TyKind.Struct | TyKind.Enum => {
-            if tc_derive_only_fact(tid, "Debug") == -1 { return [tid] }
-            return []
+            // A written impl gives Debug as a derive does; it answers where its own bounds hold.
+            if tc_tid_base_derives(tid, "Debug") {
+                if tc_derive_only_fact(tid, "Debug") == -1 { return [tid] }
+                return []
+            }
+            let base = if t.kind == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
+            return tc_hand_impl_need(tid, base, "Debug", "debug", visiting) ?? [tid]
         }
         TyKind.List | TyKind.Option | TyKind.Range => [t.inner1]
         TyKind.Result => [t.inner1, t.inner2]
@@ -39272,25 +39276,24 @@ fn tc_std_trait_unbuilt(tid0: Int, tr: Str) -> Option[Str] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     if tc_tid_is_no_info(tid) != 0 { return None }
     match tr {
-        "Debug" => tc_debug_unbuilt(tid, true)
+        "Debug" => tc_debug_unbuilt(tid)
         "Clone" => tc_clone_unbuilt(tid, true)
         "Ord" => tc_ord_unbuilt(tid)
         _ => None
     }
 }
 
-// A struct or an enum answers its own `debug`. Inside a list, an option, a map or a range, the
-// text is built from the derived `debug`, so a written one is not called there. A derived one
-// renders its fields, so it is built only where each field part is.
-fn tc_debug_unbuilt(tid: Int, top: Bool) -> Option[Str] {
+// A struct or an enum with a written `debug` is built wherever it sits, since the text calls
+// that impl. A derived one renders its fields, so it is built only where each field part is.
+fn tc_debug_unbuilt(tid: Int) -> Option[Str] {
     tc_calls.debug_unbuilt_seen = Map()
-    tc_debug_unbuilt_in(tid, top)
+    tc_debug_unbuilt_in(tid)
 }
 
 // Each kind is named, so that a new one must get its answer here. A kind with no `Debug` has
 // no text to build, which tc_debug_need answers. A Never has `Debug` but the spec gives it no
 // text (§3.2 *Never*), and the compiler writes none.
-fn tc_debug_unbuilt_in(tid0: Int, top: Bool) -> Option[Str] {
+fn tc_debug_unbuilt_in(tid0: Int) -> Option[Str] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     if tc_tid_is_no_info(tid) != 0 { return None }
     let t = ty_pool.get(tid).unwrap()
@@ -39301,15 +39304,13 @@ fn tc_debug_unbuilt_in(tid0: Int, top: Bool) -> Option[Str] {
         TyKind.Never => Some("write the debug text of a Never")
         TyKind.Struct | TyKind.Enum => {
             if tc_tid_base_derives(tid, "Debug") { return tc_debug_fields_unbuilt(tid) }
-            if top { return None }
-            let base = if t.kind == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
-            Some("call the written `debug` of `{tc_tid_shown(base)}` inside another value")
+            None
         }
-        TyKind.List | TyKind.Option | TyKind.Range => tc_debug_unbuilt_in(t.inner1, false)
+        TyKind.List | TyKind.Option | TyKind.Range => tc_debug_unbuilt_in(t.inner1)
         TyKind.Map => {
-            match tc_debug_unbuilt_in(t.inner1, false) {
+            match tc_debug_unbuilt_in(t.inner1) {
                 Some(why) => Some(why)
-                None => tc_debug_unbuilt_in(t.inner2, false)
+                None => tc_debug_unbuilt_in(t.inner2)
             }
         }
         TyKind.Int | TyKind.Float | TyKind.F32 | TyKind.Bool | TyKind.Str | TyKind.Char | TyKind.Bytes => None
@@ -39324,7 +39325,7 @@ fn tc_debug_unbuilt_in(tid0: Int, top: Bool) -> Option[Str] {
 fn tc_debug_tuple_unbuilt(tid: Int) -> Option[Str] {
     let mut i = 0
     while i < tc_tid_child_count(tid) {
-        match tc_debug_unbuilt_in(tc_tid_child(tid, i), false) {
+        match tc_debug_unbuilt_in(tc_tid_child(tid, i)) {
             Some(why) => { return Some(why) }
             None => {}
         }
@@ -39344,7 +39345,7 @@ fn tc_debug_fields_unbuilt(tid: Int) -> Option[Str] {
     tc_calls.debug_unbuilt_seen.insert(key, 1)
     for declared in tc_declared_field_tids(tid) {
         if !tc_tid_holds_typevar(declared) { continue }
-        match tc_debug_unbuilt_in(tc_member_tid_at_instance(declared, tid), false) {
+        match tc_debug_unbuilt_in(tc_member_tid_at_instance(declared, tid)) {
             Some(why) => { return Some(why) }
             None => {}
         }
@@ -40377,11 +40378,7 @@ fn tc_trait_need_fixes(leaf: Int, ask: TcAsk) -> List[Str] {
     if k == TyKind.Struct || k == TyKind.Enum {
         let base = if k == TyKind.Struct { tc_struct_base_tid(leaf) } else { tc_enum_base_tid(leaf) }
         let bname = strip_module_qualifier(tc_type_name(base))
-        // Debug is read from the derive alone, so a written impl of it is not what is missing.
-        if tr == "Debug" && tc_type_writes_trait_method(bname, "debug", tr) {
-            lines.push("a written `impl Debug for {tc_type_name_shown(bname)}` does not count as `Debug` here yet")
-            lines.push("{tc_derive_fix_imports([tr], bname)}add `@derive({tc_derive_arg_for(tr, bname)})` to `type {tc_type_name_shown(bname)}` in its place")
-        } else if tc_type_writes_trait_method(bname, tc_trait_method(tr), tr) {
+        if tc_type_writes_trait_method(bname, tc_trait_method(tr), tr) {
             let imp = tc_core_import_in(tr, nr_current_module)
             if imp != "" { lines.push(imp) }
             lines.push("write `impl {tc_core_name_in(tr, nr_current_module)} for {type_to_str(leaf)}`")
