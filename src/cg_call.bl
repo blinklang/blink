@@ -2021,6 +2021,12 @@ fn cc_not_a_callee(node: Int) -> Int ! Diag.Report {
     -1
 }
 
+// `rand.int(r)` and its kin (§4.4.7): the op on the handle, run as its std wrapper, which
+// converts the arguments, performs the op once and checks the handler's answer.
+fn cc_op_wrapper_call(node: Int) -> Int ! Diag.Report {
+    cc_free_call(node, tc_call_decl_node(node))
+}
+
 // `mod.f(args)`: the same free-function call, written with the module the function was
 // declared in. The qualifier names no value, so nothing precedes the written arguments,
 // and the declaration is the one that module declares rather than whichever module
@@ -2034,12 +2040,6 @@ fn cc_not_a_callee(node: Int) -> Int ! Diag.Report {
 // name is read exactly as written, never through the alias table: a qualified access is
 // never subject to another file's import alias, which only ever renames a bare name inside
 // the file that bound it.
-// `rand.int(r)` and its kin (§4.4.7): the op on the handle, run as its std wrapper, which
-// converts the arguments, performs the op once and checks the handler's answer.
-fn cc_op_wrapper_call(node: Int) -> Int ! Diag.Report {
-    cc_free_call(node, tc_call_decl_node(node))
-}
-
 fn lower_module_call(node: Int) -> Int ! Diag.Report {
     // std.testing's skip body is a placeholder; calling it would run the code after it.
     if tc_call_is_skip_intrinsic(node) { return cc_skip_not_lowered(node) }
@@ -5863,11 +5863,11 @@ fn cc_with_ptr_bind_param(scope: Int, param: Int, ptid: Int, precord: LayoutReco
     let pname = node_name(param)
     let is_mut = node_is_mut(param) == 1
     if is_mut && cg_eff_binder_is_shared(pname) {
-        return cg_eff_declare_cell(scope, pname, ptid, param, precord, init)
+        return cg_eff_declare_cell(scope, pname, ptid, param, param, precord, init)
     }
     // Reads the parsed `mut` keyword like any other parameter, not a hardcoded false:
     // name resolution does not honor it yet, but this must not bake that gap in.
-    bind_binder_mut(scope, pname, ptid, is_mut)
+    bind_binder_mut(scope, pname, ptid, is_mut, param)
     // Bound before it is declared, so the declaration takes the binder's own C name and
     // does not redeclare a local of that spelling in the enclosing body.
     ir_let(ptid, param, precord.c_spelling, binder_c_name_of(scope, pname), precord.slot_form, init)
@@ -6775,27 +6775,9 @@ fn cc_intrinsic_not_built(node: Int, kind: TyKind, method: Str) -> Int ! Diag.Re
     -1
 }
 
-// Name resolution decided, per file, whether a name that could be a module, a built-in
-// namespace or an effect handle is the module or the namespace (tc_receiver_role); a call it
-// does not settle takes the spelling-based reading below. A type is read through the one
-// predicate typecheck decides the same call by, so a builtin type, which has no declaration
-// to look up, is a qualifier here exactly when it is one there. A trait name is next: it is the only
-// reading left for a name that binds nothing and names no type.
-//
-// A perform is read from the declaration typecheck recorded for the call, ahead of every
-// spelling-based reading. A handle is the lowercased effect name, so it can share its
-// spelling with an imported module; the call's own record says which one typecheck meant.
-//
-// tc_mc_obj_is_value(node) is read before any of the free-name readings, because it is
-// typecheck's own answer to the identical question, stamped while its name-resolution
-// scope was still open — a module-level global registers into that same scope
-// (tc_register_module_let_tid), so this catches a global shadowing a module or a trait
-// name the same way it already catches a local shadowing one. cg_call's own binder scope
-// only knows about locals, so without this a global spelled like an import would misread
-// as the module.
-// The arm of lower_method_call or lower_fn_call that builds a call. Until lowering reads the
-// record, the agreement check asks that the kind typecheck recorded is one this arm can build
-// (docs/build/resolution-record.md, "Agreement").
+// The arm of lower_method_call or lower_fn_call that builds a call. Lowering picks its arm
+// on its own, so the agreement check asks that the kind typecheck recorded is one this arm
+// can build (docs/build/resolution-record.md, "Agreement").
 type LowerArm {
     ModuleCall
     OpWrapper
@@ -6887,6 +6869,10 @@ fn cc_qualified_arm(node: Int, im: Int, mname: Str) -> LowerArm {
     LowerArm.TraitQualified
 }
 
+pub fn cg_record_disagrees(node: Int, msg: Str) ! Diag.Report {
+    diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN, msg, node, "the two must agree; this is a compiler bug")
+}
+
 fn cc_check_reach(node: Int, arm: LowerArm) ! Diag.Report {
     if !compiler_gates.agreement_checks { return }
     match tc_call_kind(node) {
@@ -6897,9 +6883,7 @@ fn cc_check_reach(node: Int, arm: LowerArm) ! Diag.Report {
                 return
             }
             trace.log("blink.call-record", "disagree: {lower_arm_name(arm)} at node {node}, recorded {tc_call_reach_name(k)}")
-            diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
-                "lowering built this call as a {lower_arm_name(arm)}, but typecheck recorded the callee kind {tc_call_reach_name(k)}", node,
-                "the two must agree; this is a compiler bug")
+            cg_record_disagrees(node, "lowering built this call as a {lower_arm_name(arm)}, but typecheck recorded the callee kind {tc_call_reach_name(k)}")
         }
         None => {
             // A private gate: the message reads the AST, which a trace.log message can not.
@@ -6921,9 +6905,7 @@ fn cc_check_role(node: Int, role: Receiver) ! Diag.Report {
                 Some(r) => {
                     if r != named {
                         trace.log("blink.call-record", "disagree: name pass role {tc_receiver_name(named)} at node {node}, inference role {tc_receiver_name(r)}")
-                        diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
-                            "the name pass recorded the receiver role {tc_receiver_name(named)}, but inference recorded {tc_receiver_name(r)}", node,
-                            "the two must agree; this is a compiler bug")
+                        cg_record_disagrees(node, "the name pass recorded the receiver role {tc_receiver_name(named)}, but inference recorded {tc_receiver_name(r)}")
                     }
                 }
                 None => {}
@@ -6935,9 +6917,7 @@ fn cc_check_role(node: Int, role: Receiver) ! Diag.Report {
         Some(r) => {
             if r == role { return }
             trace.log("blink.call-record", "disagree: lowering role {tc_receiver_name(role)} at node {node}, recorded {tc_receiver_name(r)}")
-            diag_ice_at("LoweringRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
-                "lowering read the receiver as {tc_receiver_name(role)}, but typecheck recorded {tc_receiver_name(r)}", node,
-                "the two must agree; this is a compiler bug")
+            cg_record_disagrees(node, "lowering read the receiver as {tc_receiver_name(role)}, but typecheck recorded {tc_receiver_name(r)}")
         }
         None => {
             if trace_gate_on("blink.call-record") {
@@ -6948,6 +6928,24 @@ fn cc_check_role(node: Int, role: Receiver) ! Diag.Report {
     }
 }
 
+// Name resolution decided, per file, whether a name that could be a module, a built-in
+// namespace or an effect handle is the module or the namespace (tc_receiver_role); a call it
+// does not settle takes the spelling-based reading below. A type is read through the one
+// predicate typecheck decides the same call by, so a builtin type, which has no declaration
+// to look up, is a qualifier here exactly when it is one there. A trait name is next: it is the only
+// reading left for a name that binds nothing and names no type.
+//
+// A perform is read from the declaration typecheck recorded for the call, ahead of every
+// spelling-based reading. A handle is the lowercased effect name, so it can share its
+// spelling with an imported module; the call's own record says which one typecheck meant.
+//
+// tc_mc_obj_is_value(node) is read before any of the free-name readings, because it is
+// typecheck's own answer to the identical question, stamped while its name-resolution
+// scope was still open — a module-level global registers into that same scope
+// (tc_register_module_let_tid), so this catches a global shadowing a module or a trait
+// name the same way it already catches a local shadowing one. cg_call's own binder scope
+// only knows about locals, so without this a global spelled like an import would misread
+// as the module.
 fn cc_receiver_role(node: Int, obj: Int) -> Receiver {
     if !cc_is_free_name(obj) { return Receiver.Value }
     if tc_mc_obj_is_value(node) != 0 { return Receiver.Value }

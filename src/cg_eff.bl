@@ -8,7 +8,7 @@
 // against nothing, or link against a runtime function whose first parameter is a
 // different struct and read a neighbouring stack slot as its done flag.
 
-import ast.{NodeKind}
+import ast.{NodeKind, compiler_gates}
 import builtin_effects.{builtin_vector_performing_roots}
 import parser.{
     node_args, node_body, node_elements, node_is_mut, node_kind, node_method, node_methods, node_name, node_obj,
@@ -23,7 +23,7 @@ import typecheck.{
 }
 import layout.{
     BinderMut, LayoutRecord, Position, Slot, SlotForm, async_scope_handles_spelling,
-    bind_binder_cell, bind_binder_mut, binder_c_local_name, binder_c_name_of, binder_c_names_begin, binder_c_names_resume,
+    bind_binder_cell, bind_binder_mut, binder_c_local_name, binder_node_of, binder_c_name_of, binder_c_names_begin, binder_c_names_resume,
     binder_is_celled, binder_mutability_of, binder_scope_pop, binder_scope_push,
     child_tid, closure_self_spelling, container_slot_spelling, current_binder_scope, ensure_typedef_for,
     layout_of, pointer_spelling, tid_of_binder, tid_of_node, spawn_pair_spelling,
@@ -352,6 +352,9 @@ type PendingThunk {
     // so what the prologue needs is carried here rather than looked up again.
     cap_names: List[Str]
     cap_tids: List[Int]
+    // The node that bound each captured name in that frame, so the thunk's binder for it
+    // answers the binder typecheck resolved a read of the name to.
+    cap_nodes: List[Int]
     // 1 where that name is a shared mutable binding, so its word is the address of its cell
     // rather than a copy of its value. The frame that built the word has closed by the time
     // the prologue reads it back, so which of the two shapes it was built in travels here.
@@ -481,7 +484,7 @@ pub fn cg_eff_spawn_value_task(arg: Int) -> Str ! State, Diag.Report {
     }
     let task_symbol = c_mint_local("spawn_task")
     eff_thunks.push(PendingThunk {
-        closure: arg, symbol: "", fn_tid: tid, cap_names: [], cap_tids: [], cap_celled: [],
+        closure: arg, symbol: "", fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: task_symbol, forward_to: -1,
         forward_symbol: "", forward_ev: false, lowered: false, body: -1,
     })
@@ -498,6 +501,15 @@ pub fn cg_eff_thunk_has_body(i: Int) -> Bool ! State, Diag.Report {
     !is_task_only(eff_thunks.get(t).unwrap())
 }
 
+// The binder node of each captured name in the frame open where the literal is written.
+// Only the agreement check reads the nodes, so with it off the list stays empty.
+fn cg_eff_capture_nodes(names: List[Str]) -> List[Int] ! State {
+    let mut nodes: List[Int] = []
+    if !compiler_gates.agreement_checks { return nodes }
+    for nm in names { nodes.push(binder_node_of(current_binder_scope(), nm)) }
+    nodes
+}
+
 fn lower_closure_thunk(node: Int, task_symbol: Str) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
@@ -512,7 +524,7 @@ fn lower_closure_thunk(node: Int, task_symbol: Str) -> Int ! Diag.Report {
     let descs = cg_promote_capture_table(symbol, free, tids, celled, node)
     if descs == "" && free.len() > 0 { return -1 }
     eff_thunks.push(PendingThunk {
-        closure: node, symbol: symbol, fn_tid: tid, cap_names: free, cap_tids: tids,
+        closure: node, symbol: symbol, fn_tid: tid, cap_names: free, cap_tids: tids, cap_nodes: cg_eff_capture_nodes(free),
         cap_celled: celled, handler_tid: -1, outer_name: "", task_symbol: task_symbol,
         forward_to: -1, forward_symbol: "", forward_ev: false, lowered: false, body: -1,
         trace_name: cg_trace_closure_frame(node), trace_module: cg_trace_frame_module(), trace_at: node,
@@ -543,7 +555,7 @@ pub fn cg_eff_lower_fn_value(node: Int, decl: Int, symbol: Str, takes_ev: Bool) 
     if rec.c_spelling == "" { return -1 }
     let thunk = c_mint_local("fn_value")
     eff_thunks.push(PendingThunk {
-        closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_celled: [],
+        closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: "", forward_to: decl, forward_symbol: symbol,
         forward_ev: takes_ev, lowered: false, body: -1,
     })
@@ -575,7 +587,7 @@ fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_key: Str,
     if rec.c_spelling == "" { return -1 }
     let thunk = c_mint_local("fn_value")
     eff_thunks.push(PendingThunk {
-        closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_celled: [],
+        closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: "", forward_to: -1, forward_symbol: "",
         forward_ev: false, lowered: false, body: -1, from_str_enum: enum_tid, builtin_static: builtin_key,
         method_value: method, value_trait: trait_key,
@@ -763,7 +775,7 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
     for b in built {
         let sig = b.sig
         eff_thunks.push(PendingThunk {
-            closure: sig.op, symbol: b.symbol, fn_tid: sig.fn_tid, cap_names: sig.free, cap_tids: b.tids,
+            closure: sig.op, symbol: b.symbol, fn_tid: sig.fn_tid, cap_names: sig.free, cap_tids: b.tids, cap_nodes: cg_eff_capture_nodes(sig.free),
             cap_celled: b.celled, handler_tid: tid, outer_name: outer, task_symbol: "", forward_to: -1,
             forward_symbol: "", forward_ev: false, lowered: false, body: -1,
             trace_name: cg_trace_handler_frame(node, tc_tid_handler_effect(tid), node_name(sig.op)),
@@ -1479,12 +1491,12 @@ fn bind_thunk_params(th: PendingThunk, scope: Int, mut cells: List[Int]) -> Bool
         // A shared binding is shared inside the thunk too, so the body reads and writes it
         // through the cell the prologue declares rather than through a local of its own.
         if th.cap_celled.get(c).unwrap() == 1 {
-            bind_binder_cell(scope, nm, ctid)
+            bind_binder_cell(scope, nm, ctid, th.cap_nodes.get(c) ?? -1)
         } else {
             // captures_are_buildable already refused a mutable, non-celled capture
             // before this runs, so every name reaching here was immutable to begin
             // with, a `mut` parameter included; the thunk's copy of it stays immutable too.
-            bind_binder_mut(scope, nm, ctid, false)
+            bind_binder_mut(scope, nm, ctid, false, th.cap_nodes.get(c) ?? -1)
         }
         if !thunk_local_is_declared(scope, nm, c_local_name(nm), th.closure) { return false }
         c = c + 1
@@ -1611,20 +1623,20 @@ pub fn cg_eff_bind_param(scope: Int, ps: Int, k: Int, tid: Int, mut cells: List[
     let name = node_name(p)
     let is_mut = node_is_mut(p) == 1
     if !is_mut || !cg_eff_binder_is_shared(name) {
-        bind_binder_mut(scope, name, tid, is_mut)
+        bind_binder_mut(scope, name, tid, is_mut, p)
         return true
     }
     let rec = layout_or_ice(tid, Position.Local, p, "UnspellableParamCell", "shared `mut` parameter")
     if rec.c_spelling == "" { return false }
     let param = ir_var_ref(tid, p, rec.c_spelling, c_param_name(ps, k), rec.slot_form)
-    cells.push(cg_eff_declare_cell(scope, name, tid, p, rec, param))
+    cells.push(cg_eff_declare_cell(scope, name, tid, p, p, rec, param))
     true
 }
 
 // Every shared binding, a `let mut`, a pattern binder or a `mut` parameter, is declared
 // here, so the frame's cell and the thunk prologue's read of it get one C name.
-pub fn cg_eff_declare_cell(scope: Int, name: Str, tid: Int, span: Int, rec: LayoutRecord, init: Int) -> Int ! State, Diag.Report {
-    bind_binder_cell(scope, name, tid)
+pub fn cg_eff_declare_cell(scope: Int, name: Str, tid: Int, span: Int, decl: Int, rec: LayoutRecord, init: Int) -> Int ! State, Diag.Report {
+    bind_binder_cell(scope, name, tid, decl)
     let bound = binder_c_local_name(scope, name, span)
     let c_name = if bound.is_empty() { c_local_name(name) } else { bound }
     ir_cell_let(tid, span, rec.c_spelling, c_name, rec.slot_form, init)

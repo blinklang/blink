@@ -21,17 +21,17 @@ import parser.{
     node_type_name, node_start, node_end, node_inclusive,
     sublist_get, sublist_length, interp_part_is_literal, embed_path_of,
 }
-import ast.{NodeKind, node_kind_name}
+import ast.{NodeKind, node_kind_name, compiler_gates}
 import compiler.{loaded_inputs}
 import typecheck.{
     TyKind, tk_name, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_tid_child_count, is_integer_type, type_bit_width, int_lit_node_digits,
     lookup_named_type, tc_head_decl_tid_at, tc_field_tid_at_instance, is_import_module_name,
     tc_qualifier_to_module_or_self, tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_builtin_static_value_of, tc_type_str,
     tc_prelude_carrier_of, tc_qualified_carrier, tc_enter_body_module, tc_leave_body_module, tc_raw_part_folded,
-    TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid,
+    TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid, tc_decl_of, Decl,
 }
 import layout.{
-    LayoutRecord, Position, Slot, SlotForm, layout_of, binder_c_local_name, binder_is_celled, carrier_member_layout,
+    LayoutRecord, Position, Slot, SlotForm, layout_of, binder_c_local_name, binder_is_celled, binder_node_of, carrier_member_layout,
     child_tid, current_binder_scope, field_layout_of, tid_of_binder, tid_of_node, ensure_typedef_for,
     format_spec_of, varargs_spelling, pointer_spelling, binder_scope_push_detached, binder_scope_pop,
     current_inst, set_current_inst,
@@ -56,7 +56,7 @@ import cg_call.{
     lower_call, lower_operator_method, lower_display_of_value, cg_call_display_resolves, cg_call_has_display_impl,
     lower_spread, lower_element_store, cc_enum_variant_construct,
     lower_await_expr, lower_fn_value, lower_method_value, lower_derived_static_value, lower_channel_new, cg_call_container_ctor,
-    cg_call_spread_copy,
+    cg_call_spread_copy, cg_record_disagrees,
 }
 import cg_eff.{cg_eff_lower_closure, cg_eff_lower_handler_expr, cg_eff_lower_builtin_static_value}
 import mono.{instance_of_type}
@@ -583,7 +583,9 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
     if name == ctor_none && x_kind(tid) == TyKind.Option { return lower_none(node, tid) }
     let rec = x_local(tid, node)
     if x_stopped(rec) { return -1 }
-    if x_is_local(name) {
+    let local = x_is_local(name)
+    x_check_binder(node, name, local)
+    if local {
         // A binding shared with a closure keeps its value in one heap cell, so a read of
         // the name is a read through that cell. Reading a local of the same spelling would
         // read storage the closure's writes never reach.
@@ -638,6 +640,33 @@ pub fn x_lower_default(owner: Int, default: Int, inst: Int) -> Int ! State, Diag
 // The language lets a local shadow a module global, so a bare name is a local wherever
 // the statement stage has a binder of that name in the open frame. Both stages read the
 // one set of frames layout keeps, so they cannot disagree about what is in scope.
+// Lowering reads a name through the binder it reaches in the open frames, and typecheck
+// recorded the binder node the read resolved to. The two must be one binder, or a read
+// past a shadow reads storage the program never named.
+fn x_check_binder(node: Int, name: Str, local: Bool) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let lowered = if local { binder_node_of(current_binder_scope(), name) } else { -1 }
+    match tc_decl_of(node) {
+        Some(Decl.Binder(b)) => {
+            if !local {
+                cg_record_disagrees(node, "lowering found no local `{name}`, but typecheck resolved the read to the binder at node {b}")
+            } else if lowered < 0 {
+                trace.log("blink.call-record", "no binder node for local `{name}` at node {node}, recorded {b}")
+            } else if lowered != b {
+                cg_record_disagrees(node, "lowering read `{name}` through the binder at node {lowered}, but typecheck resolved it to the binder at node {b}")
+            }
+        }
+        Some(Decl.Node(d)) => {
+            if local {
+                cg_record_disagrees(node, "lowering read `{name}` as a local, but typecheck resolved it to the declaration at node {d}")
+            }
+        }
+        _ => {
+            if local { trace.log("blink.call-record", "no decl record for local `{name}` at node {node}") }
+        }
+    }
+}
+
 fn x_is_local(name: Str) -> Bool {
     tid_of_binder(current_binder_scope(), name) >= 0
 }

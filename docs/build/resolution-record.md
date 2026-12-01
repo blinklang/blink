@@ -463,6 +463,152 @@ that record.
 - Done: `solve_call_binds`, `mono.unify`, mono's read of `tc_ret_mint` and the
   by-name lookup of generic fns are gone: mono reads `binds` and `decl`.
 
+## Step 1 as built
+
+### Storage
+
+Each slot is one `Map` keyed by node (answer to question 1), held in
+`LocalBinders` in `src/typecheck.bl`:
+
+| Slot | Storage | Writer |
+|---|---|---|
+| `decl` | read through `tc_decl_of(node) -> Option[Decl]` over `tc_call_decl`, `tc_local_binder.of_ident`, `tc_global_read_decl`, `tc_fn_value_decl`, `tc_intrinsic_calls` and `tc_local_binder.builtin_ctor` (question 3: the tables stay until step 3) | name pass, inference |
+| `role` | `head_role: Map[Int, Receiver]` | inference, at the rung that decides how it reads the head |
+| `kind` | `call_kind: Map[Int, CallReach]` (question 5: `CallReach` is the enum) | inference, at the type stamp of each call, and again after the late std-method judge |
+| `self_target` | `self_target: Map[Int, Int]`, keyed by the `Self` head | the walk of an impl body |
+
+`Decl` is `Node(Int)`, `Binder(Int)` or `Builtin(Int)` (question 2). A
+`Builtin` holds an id, not a spelling. The `binds`
+slot is not part of step 1: `BinderRecord` holds it (see above).
+No reader uses `self_target` in step 1, and no check compares it: lowering
+and mono still read `CallFacts.self_heads` and `static_owners`. Step 2 moves
+them onto the slot.
+
+A walk of a generic body for a later instance writes the slot again. The last
+walk wins (question 7 for these slots).
+
+The fill node of a default argument gets no record (question 13).
+
+### Role shapes
+
+Inference writes `head_role` where it decides how to read the head of
+`obj.m(..)`. The name pass writes `receiver_role` only where `obj` could name
+a module, a namespace or an effect handle. Lowering checks that the two agree
+where both are present.
+
+| Role | Shape | Why this role |
+|---|---|---|
+| `Value` | `x.m()` where `x` is a binder or an expression; a sealed-ops call after the rewrite | the head is a value, and the method is the receiver type's |
+| `Namespace` | `io.println(..)`, `rand.int(..)`, `async.spawn(..)` | a built-in namespace, with no declaration |
+| `Module` | `num.parse_int(..)` where `num` is an import | the head names a module, and the call reaches its declaration |
+| `TypeOwner` | `Coin.Heads(4)`, `Map.new()`, `StringBuilder.new()`, `Char.from_code_point(..)`, a static method `Sq.make(..)` | the head names a type, and the method is its own or a variant |
+| `TypeParam` | `T.mk(n)` in a body with `T: Mk` | the head is a type parameter, and the call goes through its bound |
+| `TraitOwner` | `Clone.clone(x)`, `Display.display(x)` | the head names a trait, and the call reaches the impl of its first argument's type |
+| `EffectHandle` | `zq.ping(2)`, and `default.op(..)` in a handler of a user effect | the head is the handle of a user effect; `default` performs on the outer handler of that effect |
+| `BuiltinDefault` | `default.op(..)` in a handler of a built-in effect | the outer handler is the built-in default |
+
+The record of a qualified trait call that inference turns into a method call
+on its receiver (`Display.display(x)` read as `x.display()`) is `Value`,
+because lowering then reads a value.
+
+### Kind and the arms of lowering
+
+`cc_check_reach` (`src/cg_call.bl`) maps each arm of the lowering ladder to
+the kinds it accepts (`lower_arm_allows`). Two arms need a note.
+
+- `OpWrapper`: an op that its std wrapper runs (`rand.int(..)`) is
+  `HandleOp`. The head is the handle, not a module.
+- `ImplDecl`: a call that typecheck recorded at the method of the impl (a
+  `with` resource's generated `Closeable.close(self)`) reaches a declaration,
+  so its kind is `Fn`.
+
+**`ImplFallback`.** Lowering takes this arm when the receiver type has no impl
+that holds the method. It then builds, in the order typecheck resolves:
+
+| Kind | What the arm builds | Why the kind is legal |
+|---|---|---|
+| `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `into`, an enum's `to_int`, `to_json`, an `Instant` runtime method | a built-in answer with no impl node |
+| `Derived` | the method a `@derive` made | a derive registers a signature and no impl node |
+| `Fn` | a nominal free fn named after the receiver's declared type | the call reaches that fn declaration |
+| `Value` | a struct field of a closure type, called as a method | the call runs the value the field holds |
+
+**`TraitBound` at an instance.** The record is keyed by node, not by node and
+instance. A generic body is typed with a type parameter receiver, so the call
+records `TraitBound`. Each instance lowers with its own type argument. That
+type can be a built-in type, which takes the `BuiltinMethod` arm, or a type
+with a derive and no impl, which takes `ImplFallback`. The bound tells that
+each instance has the method, so `cc_check_reach` accepts `TraitBound` at
+these two arms. It logs each case on `blink.call-record`. No other arm gets
+this exception.
+
+### Checks
+
+- **Agreement (item 2).** `cc_check_reach` and `cc_check_role` report
+  `LoweringRecordDisagrees` (I0001). `cc_check_role` also checks that the
+  name pass role equals the inference role (`head_role == receiver_role`).
+- **Agreement (item 3).** `x_check_binder` (`src/cg_expr.bl`) runs in
+  `lower_ident`. Each lowering binder carries the node that bound it
+  (`BinderEntry.node`, read by `binder_node_of`). A closure thunk carries the
+  binder node of each capture (`PendingThunk.cap_nodes`, filled only when
+  the switch is on), so its rebound capture answers the binder outside. A read where `tc_decl_of` is
+  `Decl.Binder(b)` must reach the lowering binder bound at `b`. A read that
+  lowering finds as a local must not have a `Decl.Node`. Either mismatch is
+  `LoweringRecordDisagrees`. A local with no record, or a binder with no node
+  (`-1`: the `self` and `result` of a contract check, test helpers), is a
+  trace on `blink.call-record`, not a report.
+- **Completeness.** `tc_verify_record` runs at the end of `tc_stamp_program`.
+  It checks that each call has a kind and each method call has a role.
+  `Unknown` and `Poison` count as no kind. The report is
+  `CallRecordIncomplete` (I0027), and it waits on the switch until the corpus
+  has a full record. The channel `blink.record` names each missing slot.
+  With the switch and the channel off, it returns at once.
+- **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus
+  sweep (`AGREEMENT_CHECKS`). The ICE is live there.
+
+### Disagreements fixed in step 1
+
+The first corpus run with the switch on found five classes. Each fix has its
+own commit and a row in `tests/test_lowering_agrees_with_the_call_record.bl`
+or its own test file.
+
+| Class | Shape | Fix |
+|---|---|---|
+| a | `T.mk(n)`: the record read the impl of the first argument's type (`TraitImpl`), not the bound | the kind is `TraitBound` when the head is a type parameter. The effect check had the same wrong fact: it charged the row of the first argument's impl. It now charges the row the bound's trait declares (a new error, see CHANGELOG), and the trace message walk reads the impl of `T`'s instance |
+| b | `rand.int(..)` through its std wrapper | the `OpWrapper` arm, reading the head as the handle |
+| c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owner`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, a written impl is `TraitImpl`, and only a derive is `Derived` |
+| d | `default.op(..)` in a handler of a user effect | the role is `EffectHandle` |
+| e | `Map()` and `Set()` where a variant of the same name is in scope (the compiler's own `TyKind`) | name resolution records the variant. The kind is `Builtin` when the call does not build the variant, as lowering decides, and the `decl` slot is `Builtin` with the id of that builtin (see below) |
+
+Class e and the spec. A bare name in an expression never reaches a user
+variant (§3.4 *Values come first*), so the variant that name resolution
+records for `Map()` is wrong, and lowering, which builds the builtin, is the
+side to keep. The spec removes `Map()`, `Set()` and `Bytes()` as forms
+(§3.2 *Removed empty forms*, E0504), and a bare user variant is E0554. Each
+of those is open work for the compiler and outside step 1. Until it lands,
+the record says what the compiler builds today.
+
+The `decl` slot of such a call is `Decl.Builtin(id)`, not the variant. At the
+type stamp, `tc_note_call_kind` writes the kind, and for a `Builtin` call that
+has a recorded declaration that is not a fn it puts the builtin's id
+(`INTRINSIC_MAP` to `INTRINSIC_ERR`, one for each builtin that
+`is_builtin_fn` spells with an uppercase letter) in `tc_local_binder.builtin_ctor`.
+That table is apart from `tc_intrinsic_calls`, because other readers take
+each entry of `tc_intrinsic_calls` as an intrinsic form (the stamp assert
+skips its callee). Each walk removes the call's entry before it writes the
+kind, so a later walk that reads the call otherwise leaves no stale id.
+`tc_decl_of` reads both tables before `tc_call_decl`: a call that typecheck
+read as a builtin reaches no declaration. A spelling with no id is
+`CallRecordIncomplete` under the switch.
+
+The `for` binder. The name pass scopes a `for` binder at the `ForIn` node,
+because its shadow and unused-variable warnings point there. Inference
+scopes it at the binder's own node (`node_for_binder`), and lowering binds
+it there. Either pass can write a read's entry in `of_ident` last.
+`tc_decl_of` answers the binder's own node for a `ForIn` entry with a simple
+binder. `of_ident` itself is unchanged, because its other readers (the
+escape check, the held-row walk, the mutable-root checks) already accept
+both nodes.
+
 ## Order of work
 
 1. Write the record (all slots), with the completeness verifier and the

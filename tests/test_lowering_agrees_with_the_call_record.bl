@@ -12,7 +12,7 @@ import parser.{node_count, node_kind, node_name, node_left, node_obj, node_metho
 import ast.{NodeKind, agreement_checks_read}
 import typecheck.{
     tc_call_kind, tc_call_kind_plant, tc_head_role, tc_head_role_plant, tc_receiver_role,
-    tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl,
+    tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl, tc_ident_binder_plant,
 }
 import diagnostics.{Diag}
 
@@ -249,7 +249,7 @@ test "the verifier reports nothing with the switch off" {
     }
 }
 
-// ── Shapes whose record lowering once disagreed with ─────────────────────────────────
+// ── Shapes where the record and lowering can read a call two ways ─────────────────────
 
 test "default.op in a handler of a user effect reads the effect's handle" {
     with handler Codegen {}, handler Diag {} {
@@ -361,5 +361,83 @@ fn main() {
         assert_eq_text("Map() decl", decl_arm_of("Map"), "Builtin")
         assert_eq_text("Set() decl", decl_arm_of("Set"), "Builtin")
         assert_eq(lower_checked(program), 0)
+    }
+}
+
+// Every shape of local binder the lowering binds: a parameter, a `let`, a `let mut` a closure
+// shares, a shadow in an inner block, a closure capture, a `for` binder, and match binders.
+fn src_every_binder_shape() -> Str {
+    #"type Pt { x: Int, y: Int }
+
+fn zq_shapes(n: Int, p: Pt, o: Option[Int]) -> Int {
+    let x = n + 1
+    let mut acc = 0
+    let bump = fn(k: Int) { acc = acc + k + x }
+    bump(2)
+    let total = {
+        let x = x * 2
+        x + acc
+    }
+    let mut sum = 0
+    for i in 0..3 { sum = sum + i }
+    let from_o = match o {
+        Some(v) => v
+        None => 0
+    }
+    let from_p = match p {
+        Pt { x: px, y } => px + y
+    }
+    total + sum + from_o + from_p
+}
+
+fn main() { io.println("{zq_shapes(1, Pt { x: 2, y: 3 }, Some(4))}") }
+"#
+}
+
+// The reads of `name` in zq_shapes, in source order. The parser numbers the probe file first
+// and a node after its children, so they are the reads numbered before the fn's own node.
+fn reads_named(name: Str) -> List[Int] ! IO.Print {
+    let mut end = 0
+    while end < node_count() && !(node_kind(end) == NodeKind.FnDef && node_name(end) == "zq_shapes") { end = end + 1 }
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < end {
+        if node_kind(i) == NodeKind.Ident && node_name(i) == name {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn binder_of(read: Int) -> Int {
+    match tc_decl_of(read) {
+        Some(Decl.Binder(b)) => b
+        _ => -1
+    }
+}
+
+test "each read of a local reaches the binder typecheck resolved it to" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("binder_record_shapes_probe", src_every_binder_shape())
+        for name in ["n", "x", "acc", "sum", "i", "v", "px", "y"] {
+            let reads = reads_named(name)
+            assert(reads.len() > 0)
+            for r in reads { assert(binder_of(r) >= 0) }
+        }
+        assert_eq(lower_checked(program), 0)
+    }
+}
+
+test "a read recorded against a binder its shadow hides is an internal error" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("binder_record_wrong_shadow_probe", src_every_binder_shape())
+        let reads = reads_named("x")
+        let outer = binder_of(reads.get(0).unwrap())
+        let inner_read = reads.get(reads.len() - 1).unwrap()
+        assert(outer >= 0)
+        assert(binder_of(inner_read) != outer)
+        tc_ident_binder_plant(inner_read, outer)
+        assert(lower_checked(program) > 0)
     }
 }
