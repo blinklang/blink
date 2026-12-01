@@ -1322,10 +1322,18 @@ the fields instead: `"{d.year()}/{d.month()}"`.
 @derive(Serialize, Deserialize)
 type Task { id: Int, title: Str, done: Bool }
 
+import std.json
+
 let task = Task { id: 1, title: "Test", done: false }
-let json = task.to_json()                    // -> Str
-let back = Task.from_json(json)              // -> Result[Task, Str]
+let text = json.encode(task)                 // -> Str
+let back = json.decode[Task](text)           // -> Result[Task, JsonError]
+let value = task.to_json()                   // -> JsonValue
+let again = Task.from_json(value)            // -> Result[Task, JsonError]
 ```
+
+`to_json` gives a `JsonValue` and `from_json` takes one; JSON text in their place is E0537.
+A `JsonError` has a `message` and a `path` such as `$.tags[2]`, and the message ends
+"at <path>".
 
 A field type must have a JSON form. `Char` is a one-character string. `I8` to `U32` are
 integers, and `from_json` refuses a value out of range. `U64`, `Bytes`, `Range[T]`, `Map`,
@@ -1449,8 +1457,8 @@ fn print_todos(path: Str) -> Result[(), FsError] ! FS.Read, IO {
 
 // Error handling chain
 fn load_config(path: Str) -> Result[Config, Str] ! FS.Read {
-    let json = fs.read(path).map_err(fn(e) { "config not readable: {e}" })?
-    Config.from_json(json)
+    let text = fs.read(path).map_err(fn(e) { "config not readable: {e}" })?
+    json.decode[Config](text).map_err(fn(e) { e.message })
 }
 
 // Build output with list

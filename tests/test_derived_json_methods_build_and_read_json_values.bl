@@ -1,0 +1,173 @@
+// A derived `to_json` gives a `JsonValue` and a derived `from_json` takes one
+// (sections/03_types.md §3.6.2). `json.decode[T]` parses first and then calls `T.from_json`, so
+// the two paths give equal results (§3.6.3 *Typed Decoding and Encoding*). Each error a derived
+// reader gives carries the `$`-rooted path of the value that failed (§3.6.2 *JsonError*).
+
+import std.json
+import std.json.{JsonValue, JsonError, JsonValueOps}
+import compile_test_helpers.{compile_and_run}
+
+@derive(Serialize, Deserialize, Debug, Eq)
+type Point {
+    x: Int
+    y: Int
+}
+
+@derive(Serialize, Deserialize, Debug, Eq)
+type Color {
+    Red
+    Green
+}
+
+@derive(Serialize, Deserialize, Debug, Eq)
+type Shape {
+    Circle(r: Int)
+    Dot
+}
+
+@derive(Serialize, Deserialize, Debug, Eq)
+type Line {
+    from: Point
+    to: Point
+}
+
+@derive(Serialize, Deserialize, Debug, Eq)
+type Path {
+    name: Str
+    points: List[Point]
+    color: Option[Color]
+}
+
+fn parsed(text: Str) -> JsonValue {
+    json.parse(text).unwrap()
+}
+
+fn error_of[T: Deserialize](text: Str) -> JsonError {
+    match json.decode[T](text) {
+        Ok(_) => JsonError { message: "no error", path: "no error" }
+        Err(e) => e
+    }
+}
+
+fn to_value[T: Serialize](x: T) -> JsonValue {
+    x.to_json()
+}
+
+fn from_value[T: Deserialize](v: JsonValue) -> Result[T, JsonError] {
+    T.from_json(v)
+}
+
+test "to_json gives an object for a struct, with the fields in order" {
+    let v = Point { x: 1, y: 2 }.to_json()
+    assert(v.is_object())
+    assert_eq(v.keys(), ["x", "y"])
+    assert_eq(v.get("y").unwrap().as_int(), Some(2))
+    assert_eq(json.stringify(v), #"{"x":1,"y":2}"#)
+}
+
+test "to_json gives a string for a payload-less enum and an object for a data-carrying one" {
+    assert_eq(Color.Green.to_json().as_str(), Some("Green"))
+    let v = Shape.Circle(r: 3).to_json()
+    assert_eq(v.get("type").unwrap().as_str(), Some("Circle"))
+    assert_eq(v.get("r").unwrap().as_int(), Some(3))
+}
+
+test "to_json through a Serialize bound gives a JsonValue" {
+    assert_eq(json.stringify(to_value(Point { x: 3, y: 4 })), #"{"x":3,"y":4}"#)
+}
+
+test "to_json of a built-in value through a bound gives that value's JsonValue" {
+    assert_eq(to_value(7).as_int(), Some(7))
+    assert_eq(to_value("a").as_str(), Some("a"))
+    assert_eq(json.stringify(to_value([1, 2])), "[1,2]")
+    let none: Option[Int] = None
+    assert(to_value(none).is_null())
+    assert_eq(json.encode([Some(1), None]), "[1,null]")
+}
+
+test "from_json reads a JsonValue" {
+    assert(Point.from_json(parsed(#"{"x": 1, "y": 2}"#)).unwrap() == Point { x: 1, y: 2 })
+    assert(Color.from_json(JsonValue.Str("Red")).unwrap() == Color.Red)
+    assert(Shape.from_json(Shape.Dot.to_json()).unwrap() == Shape.Dot)
+}
+
+test "from_json through a Deserialize bound reads a JsonValue" {
+    let p: Result[Point, JsonError] = from_value(parsed(#"{"x": 5, "y": 6}"#))
+    assert(p.unwrap() == Point { x: 5, y: 6 })
+}
+
+test "from_json of what to_json gave is the value back" {
+    let p = Path { name: "a", points: [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }], color: Some(Color.Red) }
+    assert(Path.from_json(p.to_json()).unwrap() == p)
+    let l = Line { from: Point { x: 0, y: 0 }, to: Point { x: -1, y: 9 } }
+    assert(Line.from_json(l.to_json()).unwrap() == l)
+}
+
+test "an error names the path of the field that failed" {
+    let e = error_of[Point](#"{"x": 1}"#)
+    assert_eq(e.path, "$.y")
+    assert(e.message.contains("at $.y"), e.message)
+}
+
+test "an error inside a nested value names the whole path" {
+    let e = error_of[Line](#"{"from": {"x": 1, "y": 2}, "to": {"x": "one", "y": 2}}"#)
+    assert_eq(e.path, "$.to.x")
+    assert(e.message.contains("at $.to.x"), e.message)
+}
+
+test "an error inside a list names the index of the item" {
+    let e = error_of[Path](#"{"name": "p", "points": [{"x": 1, "y": 2}, {"x": 1}]}"#)
+    assert_eq(e.path, "$.points[1].y")
+    assert(e.message.contains("at $.points[1].y"), e.message)
+}
+
+test "an Option adds no step to the path" {
+    let e = error_of[Path](#"{"name": "p", "points": [], "color": "Blue"}"#)
+    assert_eq(e.path, "$.color")
+}
+
+test "an error at the top value has the path $" {
+    let e = error_of[Color](#""Blue""#)
+    assert_eq(e.path, "$")
+    assert(e.message.contains("at $"), e.message)
+}
+
+test "decode gives the parse error for text that is not JSON" {
+    let text = "[1"
+    let e = error_of[Point](text)
+    let p = json.parse(text)
+    match p {
+        Ok(_) => assert(false, "[1 must not parse")
+        Err(pe) => {
+            assert_eq(e.message, pe.message)
+            assert_eq(e.path, "")
+        }
+    }
+}
+
+test "decode gives the same error as parse then from_json" {
+    let text = #"{"from": {"x": 1, "y": 2}, "to": {"y": 2}}"#
+    let d = error_of[Line](text)
+    match Line.from_json(parsed(text)) {
+        Ok(_) => assert(false, "a missing field must be an error")
+        Err(e) => {
+            assert_eq(d.message, e.message)
+            assert_eq(d.path, e.path)
+        }
+    }
+}
+
+// The derive names std.json's JsonValue, not a type of the program's that has the same name.
+test "a program type named JsonValue does not change what a derive gives" {
+    let r = compile_and_run("import std.json\ntype JsonValue \{ a: Int }\n@derive(Serialize, Deserialize)\ntype P \{ x: Int }\nfn main() \{\n    let own = JsonValue \{ a: 1 }\n    io.println(json.encode(P \{ x: own.a }))\n    match json.decode[P](\"\\\{\\\"x\\\": 2}\") \{\n        Ok(p) => io.println(\"\{p.x}\")\n        Err(e) => io.println(e.message)\n    }\n}\n", "json_value_namesake")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "\{\"x\":1}\n2\n")
+}
+
+// A program with a Serialize bound, no derive and no import of std.json still needs std.json
+// for the JsonValue that to_json gives.
+test "a to_json through a bound in a program with no derive and no import builds" {
+    let r = compile_and_run("fn show[T: Serialize](x: T) -> Str \{\n    let _v = x.to_json()\n    \"ok\"\n}\nfn main() \{\n    io.println(show([1, 2]))\n}\n", "json_bound_no_derive")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "ok\n")
+}

@@ -3,7 +3,9 @@
 // std.json is a layer on top of the derive: a program that derives Deserialize builds and
 // runs with or without `import std.json`, in the one-unit and the per-module build, and in a
 // package where no module imports it. Loading std.json for the derive does not import it, so
-// a bare `json.` call still needs the import.
+// a bare `json.` call still needs the import. A derived from_json reads a JsonValue, and with
+// no import the only way to make one is a derived to_json, so a program with no import reads
+// what a Serialize type `Src` writes.
 
 import std.fs
 import std.process.{ProcessResult}
@@ -55,14 +57,21 @@ fn struct_decl() -> Str {
     "@derive(Deserialize)\ntype Pl \{ x: Int }\n"
 }
 
-fn read_main() -> Str {
-    #"fn main() {
-    match Pl.from_json("\{\"x\": 7}") {
-        Ok(p) => io.println("{p.x}")
-        Err(e) => io.println("err {e}")
-    }
+fn src_decl() -> Str {
+    "@derive(Serialize)\ntype Src \{ x: Int }\n"
 }
-"#
+
+// `value` is an expression that gives the JsonValue {"x": 7}.
+fn read_main_of(value: Str) -> Str {
+    "fn main() \{\n    match Pl.from_json({value}) \{\n        Ok(p) => io.println(\"\{p.x}\")\n        Err(e) => io.println(\"err \{e.message}\")\n    }\n}\n"
+}
+
+fn read_main() -> Str {
+    "{src_decl()}{read_main_of("Src \{ x: 7 }.to_json()")}"
+}
+
+fn json_text() -> Str {
+    #""\{\"x\": 7}""#
 }
 
 test "a derive of Deserialize with no import and no call builds and runs" {
@@ -79,14 +88,14 @@ test "a struct that derives both traits round-trips with no import" {
 type Pl { x: Int, name: Str }
 fn main() {
     let j = Pl { x: 3, name: "a" }.to_json()
-    io.println(j)
+    io.println("{j.keys().join(",")} {j.get("x").unwrap().as_int() ?? -1} {j.get("name").unwrap().as_str() ?? "?"}")
     match Pl.from_json(j) {
         Ok(p) => io.println("{p.x} {p.name}")
-        Err(e) => io.println("err {e}")
+        Err(e) => io.println("err {e.message}")
     }
 }
 "#
-    expect_none(one_file("both", src, "\{\"x\":3,\"name\":\"a\"}\n3 a\n"))
+    expect_none(one_file("both", src, "x,name 3 a\n3 a\n"))
 }
 
 test "an enum that derives both traits round-trips with no import" {
@@ -99,12 +108,12 @@ fn main() {
     match Sh.from_json(Sh.Circle(4).to_json()) {
         Ok(Sh.Circle(r)) => io.println("circle {r}")
         Ok(Sh.Dot) => io.println("dot")
-        Err(e) => io.println("err {e}")
+        Err(e) => io.println("err {e.message}")
     }
     match Sh.from_json(Sh.Dot.to_json()) {
         Ok(Sh.Circle(r)) => io.println("circle {r}")
         Ok(Sh.Dot) => io.println("dot")
-        Err(e) => io.println("err {e}")
+        Err(e) => io.println("err {e.message}")
     }
 }
 "#
@@ -112,9 +121,9 @@ fn main() {
 }
 
 test "a derived from_json still reads a value with a whole, a selective or an aliased import" {
-    let mut failed = one_file("whole", "import std.json\n{struct_decl()}{read_main()}", "7\n")
-    for f in one_file("selective", "import std.json.\{parse}\n{struct_decl()}{read_main()}", "7\n") { failed.push(f) }
-    for f in one_file("aliased", "import std.json as j\n{struct_decl()}{read_main()}", "7\n") { failed.push(f) }
+    let mut failed = one_file("whole", "import std.json\n{struct_decl()}{read_main_of("json.parse({json_text()}).unwrap()")}", "7\n")
+    for f in one_file("selective", "import std.json.\{parse}\n{struct_decl()}{read_main_of("parse({json_text()}).unwrap()")}", "7\n") { failed.push(f) }
+    for f in one_file("aliased", "import std.json as j\n{struct_decl()}{read_main_of("j.parse({json_text()}).unwrap()")}", "7\n") { failed.push(f) }
     expect_none(failed)
 }
 
@@ -142,16 +151,26 @@ fn main() {
     expect_none(one_file("alias_eq", src, "true\n"))
 }
 
+// json.stringify needs the import, so the row reads the JsonValue through its own methods,
+// which need none.
 test "a derive of Serialize alone builds and runs with no import" {
-    let src = "@derive(Serialize)\ntype Pl \{ x: Int }\nfn main() \{ io.println(Pl \{ x: 3 }.to_json()) }\n"
-    expect_none(one_file("ser", src, "\{\"x\":3}\n"))
+    let src = #"@derive(Serialize)
+type Pl { x: Int }
+fn main() {
+    let j = Pl { x: 3 }.to_json()
+    io.println("{j.keys().join(",")} {j.get("x").unwrap().as_int() ?? -1}")
+}
+"#
+    expect_none(one_file("ser", src, "x 3\n"))
 }
 
 fn lib_src() -> Str {
-    #"@derive(Deserialize)
+    #"@derive(Serialize)
+type Src { x: Int }
+@derive(Deserialize)
 pub type Pl { x: Int }
-pub fn read(s: Str) -> Int {
-    match Pl.from_json(s) {
+pub fn read(n: Int) -> Int {
+    match Pl.from_json(Src { x: n }.to_json()) {
         Ok(p) => p.x
         Err(_) => -1
     }
@@ -173,7 +192,7 @@ fn package_run(name: Str, main_src: Str, want: Str) -> List[Str] ! Process.Spawn
 test "a package module that derives Deserialize builds when no module imports std.json" {
     let main_src = #"import lib
 fn main() {
-    let n = lib.read("\{\"x\": 9}")
+    let n = lib.read(9)
     io.println("{n}")
 }
 "#
@@ -184,7 +203,7 @@ test "a package module that derives Deserialize builds when only main imports st
     let main_src = #"import std.json
 import lib
 fn main() {
-    let n = lib.read("\{\"x\": 9}")
+    let n = lib.read(9)
     let root = json.parse("1").unwrap()
     io.println("{n} {root.as_int() ?? 0}")
 }
@@ -205,4 +224,7 @@ test "a derive of Deserialize does not put the json module in scope" {
     let text = "{c.out}{c.err_out}"
     assert(!c.success(), text)
     assert(text.contains("error[UndefinedVariable]: undefined variable `json`"), text)
+    // The derive loads std.json with no import node, so the help must name the module by its
+    // path, not by the key the loader keeps.
+    assert(text.contains("add `import std.json`"), text)
 }

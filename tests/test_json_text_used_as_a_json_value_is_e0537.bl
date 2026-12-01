@@ -1,0 +1,119 @@
+// A derived `to_json` gives a `JsonValue` and `from_json` takes one, so JSON text in the place
+// of a value is JsonTextForValue (E0537), and the help names `json.decode[T]` or `json.encode`
+// (sections/03_types.md §3.6.2 *JSON Text Is Not a `JsonValue`*).
+
+import compile_test_helpers.{check_via_cli}
+
+fn src(body: Str) -> Str {
+    "import std.json\nimport std.json.\{JsonValue, JsonError}\n@derive(Serialize, Deserialize)\ntype User \{ name: Str }\n{body}\n"
+}
+
+fn rows(out: Str, code: Str) -> List[Str] {
+    out.split("\n").filter(fn(l) { l.contains("\"code\":\"{code}\"") })
+}
+
+fn error_rows(out: Str) -> List[Str] {
+    out.split("\n").filter(fn(l) { l.contains("\"severity\":\"error\"") })
+}
+
+fn one_e0537(body: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(src(body), tag)
+    let e = rows(out, "E0537")
+    assert_eq(e.len(), 1)
+    assert_eq(error_rows(out).len(), 1)
+    let r = e.get(0).unwrap()
+    assert(r.contains("\"name\":\"JsonTextForValue\""), r)
+    r
+}
+
+test "a Str passed to a derived from_json is E0537 and names json.decode" {
+    let r = one_e0537("fn read(body: Str) -> Result[User, JsonError] \{\n    User.from_json(body)\n}\nfn main() \{ }", "e0537_from_str")
+    assert(r.contains("json.decode[User](body)"), r)
+}
+
+test "a derived to_json used as a Str is E0537 and names json.encode" {
+    let r = one_e0537("fn main() \{\n    let u = User \{ name: \"a\" }\n    let text: Str = u.to_json()\n    io.println(text)\n}", "e0537_to_str")
+    assert(r.contains("json.encode(u)"), r)
+}
+
+test "a to_json returned where a Str is the result type is E0537" {
+    let _ = one_e0537("fn text(u: User) -> Str \{\n    u.to_json()\n}\nfn main() \{ }", "e0537_return_str")
+}
+
+test "a Str passed to from_json through a Deserialize bound is E0537" {
+    let r = one_e0537("fn read[T: Deserialize](body: Str) -> Result[T, JsonError] \{\n    T.from_json(body)\n}\nfn main() \{ }", "e0537_bound_from")
+    assert(r.contains("json.decode[T](body)"), r)
+}
+
+test "a to_json through a Serialize bound used as a Str is E0537" {
+    let r = one_e0537("fn write[T: Serialize](x: T) -> Str \{\n    let text: Str = x.to_json()\n    text\n}\nfn main() \{ }", "e0537_bound_to")
+    assert(r.contains("json.encode(x)"), r)
+}
+
+test "the JsonValue forms are not E0537" {
+    let out = check_via_cli(src("fn main() \{\n    let u = User \{ name: \"a\" }\n    let v: JsonValue = u.to_json()\n    let back = User.from_json(v)\n    let text = json.encode(u)\n    let again = json.decode[User](text)\n    let _ = back\n    let _ = again\n}"), "e0537_kept")
+    assert_eq(error_rows(out).len(), 0)
+}
+
+test "a Str to a from_json of the program's own is not E0537" {
+    let out = check_via_cli("type Own \{ a: Int }\nimpl Own \{\n    fn from_json(s: Str) -> Own \{ Own \{ a: s.len() } }\n}\nfn main() \{\n    let o = Own.from_json(\"abc\")\n    io.println(\"\{o.a}\")\n}\n", "e0537_own")
+    assert_eq(rows(out, "E0537").len(), 0)
+}
+
+fn has_fix(r: Str) -> Bool {
+    r.contains("\"fix\":")
+}
+
+// `json.decode[Box]` would not compile: the help can name the type to read only when every
+// type argument is in sight, and with none it gives the help text and no fix.
+test "a Str to from_json of a generic type written without its arguments is E0537 with no fix" {
+    let r = one_e0537("@derive(Deserialize)\ntype Box[T] \{ v: T }\nfn read(body: Str) -> Result[Box[Int], JsonError] \{\n    Box.from_json(body)\n}\nfn main() \{ }", "e0537_generic_bare")
+    assert(!r.contains("json.decode[Box]"), r)
+    assert(r.contains("json.decode[Box[T]](body)`, with a type for each of `[T]`"), r)
+    assert(!has_fix(r), r)
+}
+
+test "a Str to from_json through an alias that fixes a generic type's arguments is E0537 with a fix" {
+    let r = one_e0537("@derive(Deserialize)\ntype Box[T] \{ v: T }\ntype IntBox = Box[Int]\nfn read(body: Str) -> Result[Box[Int], JsonError] \{\n    IntBox.from_json(body)\n}\nfn main() \{ }", "e0537_generic_alias")
+    assert(r.contains("json.decode[IntBox](body)"), r)
+    assert(has_fix(r), r)
+}
+
+test "a Str to from_json of a plain type gets the fix" {
+    let r = one_e0537("fn read(body: Str) -> Result[User, JsonError] \{\n    User.from_json(body)\n}\nfn main() \{ }", "e0537_plain_fix")
+    assert(has_fix(r), r)
+}
+
+fn user_decl() -> Str {
+    "@derive(Serialize, Deserialize)\ntype User \{ name: Str }\n"
+}
+
+// The help's `json.` is the module as this file names it; with no import the call it names
+// does not compile, so the help says to add the import and there is no fix.
+test "with no import of std.json the help says to add it and there is no fix" {
+    let out = check_via_cli("{user_decl()}fn main() \{\n    let body = \"x\"\n    let r = User.from_json(body)\n    let t: Str = User \{ name: \"a\" }.to_json()\n    let _ = r\n    io.println(t)\n}\n", "e0537_no_import")
+    let e = rows(out, "E0537")
+    assert_eq(e.len(), 2)
+    for r in e {
+        assert(r.contains("add `import std.json` and call `json."), r)
+        assert(!has_fix(r), r)
+    }
+}
+
+test "with std.json imported under another name the help and the fix use that name" {
+    let out = check_via_cli("import std.json as j\n{user_decl()}fn main() \{\n    let body = \"x\"\n    let r = User.from_json(body)\n    let u = User \{ name: \"a\" }\n    let t: Str = u.to_json()\n    let _ = r\n    io.println(t)\n}\n", "e0537_aliased")
+    let e = rows(out, "E0537")
+    assert_eq(e.len(), 2)
+    let both = e.join("\n")
+    assert(both.contains("\"text\":\"j.decode[User](\""), both)
+    assert(both.contains("\"text\":\"j.encode(u)\""), both)
+    assert(!both.contains("json.decode"), both)
+    assert(!both.contains("json.encode"), both)
+}
+
+test "a to_json receiver written over two lines keeps the help on one line" {
+    let r = one_e0537("fn main() \{\n    let t: Str = User \{ name: \"a\" }\n        .to_json()\n    io.println(t)\n}", "e0537_two_lines")
+    assert(!r.contains("json.encode(User"), r)
+    assert(r.contains("call `json.encode`"), r)
+    assert(!has_fix(r), r)
+}

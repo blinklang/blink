@@ -37,7 +37,7 @@ import diagnostics.{
     ICE_SEG_ERASED_SLOT, diag_is_ice_seg,
     NON_EXHAUSTIVE_MATCH, INCONSISTENT_PATTERN_BINDINGS, DUPLICATE_MODULE_BINDING,
     UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, CALL_RECORD_INCOMPLETE, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
-    NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
+    NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, JSON_TEXT_FOR_VALUE, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
     UNRESOLVED_METHOD, AMBIGUOUS_METHOD_CALL, MISSING_DISPLAY_IMPL,
     MUTATION_REQUIRES_MUT, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, EFFECT_MISMATCH_IN_FN_TYPE, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
     UNDEFINED_VARIABLE, UNKNOWN_TYPE, QM_RESULT_IN_NON_RESULT, sqlite_driver_help,
@@ -12408,16 +12408,8 @@ fn register_derived_static_sig(tname: Str, method: Str, params: List[Int], ret: 
 // (codegen_methods.bl:5176 for structs, :5225 for enums), and typecheck reading a table is what
 // keeps the two from drifting apart method by method.
 //
-// The types are the spec table (sections/03_types.md:2352) crossed with what codegen actually
-// emits, and where those two disagree the emitted C wins, because registering anything else
-// would reject programs that compile today:
-//
-//   * `to_json`/`from_json` are Str-typed. The spec spells `-> JsonValue` and
-//     `(JsonValue) -> Result[Self, JsonError]`, but NEITHER type exists anywhere in src/ or
-//     lib/ — codegen emits `const char* {T}_to_json` and
-//     `blink_Result_{tag}_str {T}_from_json(const char*)` (codegen_derive.bl:159,169).
-//   * `hash` agrees with the spec: registered `(self) -> U64` to match the `uint64_t {T}_hash`
-//     codegen emits (codegen_derive.bl:199).
+// The types are the spec's (sections/03_types.md §3.6.2): `to_json` gives std.json's
+// `JsonValue`, and `from_json` takes one and answers `Result[Self, JsonError]`.
 //
 // `Ordering` comes from lib/std/traits.bl, so a program that never pulls it in has no tid for
 // it; `cmp` is then left unregistered.
@@ -14763,6 +14755,7 @@ fn tc_error_at_code(msg: Str, node_id: Int, name: Str, code: Str, help: Str) ! T
 // help never shows `?? ""`: that form brings the old confusion back (sections/04_effects.md
 // §4.4.9, "Migration").
 fn tc_value_mismatch_at(msg: Str, at: Int, val: Int, want: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_report_json_text_for_value("", at, val, want, got) { return }
     if tc_report_bool_int_value(msg, val, want, got) { return }
     if !tc_read_line_used_as_str(val, want) { return tc_mismatch_at_help(msg, at, tc_value_help(val, want, got), want, got) }
     tc_errors.push(msg)
@@ -14848,6 +14841,7 @@ fn tc_stream_maker(name: Str) -> Str {
 // already made one for it.
 fn tc_arg_mismatch(callee: Str, pos: Int, node: Int, want: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_closure_checked_against(node, want) { return }
+    if tc_report_json_text_for_value(callee, node, node, want, got) { return }
     if tc_report_bool_int_value("argument {pos} of `{callee}` expects {type_to_str(want)}, got {type_to_str(got)}", node, want, got) { return }
     if callee == "on_panic" {
         let hook_msg = tc_panic_hook_fn_value_mismatch(got)
@@ -14868,6 +14862,97 @@ fn tc_arg_mismatch(callee: Str, pos: Int, node: Int, want: Int, got: Int) ! Type
 fn tc_value_help(val: Int, want: Int, got: Int) -> Str {
     let accept_help = tc_accept_timeout_help(val, want, got)
     if accept_help != "" { accept_help } else { tc_fn_value_call_help(val, want, got) }
+}
+
+// JSON text where a `JsonValue` goes: a `Str` to a `from_json`, or a `to_json` used as a `Str`
+// (sections/03_types.md §3.6.2 *JSON Text Is Not a `JsonValue`*). Reports JsonTextForValue
+// and answers true, or reports nothing and answers false. `callee` is the called name of an
+// argument's call, "" for any other value.
+// `[T]` when the static-call head `written` names a generic type with its arguments left
+// open, as `Box` for `type Box[T]`; "" when the head names a whole type: a plain type, a type
+// parameter, `Self`, or an alias with no parameters of its own.
+fn tc_open_generic_head_params(written: Str) -> Str {
+    if written == "Self" || tc_name_is_tparam_in_scope(written) != 0 { return "" }
+    let alias = tc_alias_decl_of_written(written)
+    if alias != -1 { return tc_type_param_names(node_type_params(alias)) }
+    let decl = tc_tid_decl_node(tc_head_decl_tid(written))
+    if decl < 0 { return "" }
+    tc_type_param_names(node_type_params(decl))
+}
+
+// The head as the source writes it before `.from_json(` at the end of `lead`, such as `IntBox`
+// or `m.Box`; "" when `lead` does not end so. The callee name holds the resolved owner, which
+// for an alias or a renamed import is not a name the reading module can write.
+fn tc_written_from_json_head(lead: Str) -> Str {
+    let tail = ".from_json("
+    if !lead.ends_with(tail) { return "" }
+    let end = lead.byte_len() - tail.byte_len()
+    let mut i = end
+    while i > 0 {
+        let c = lead.byte_at(i - 1).to_int()
+        let word = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46
+        if !word { break }
+        i = i - 1
+    }
+    lead.byte_slice(i, end)
+}
+
+fn tc_report_json_text_for_value(callee: Str, at: Int, val: Int, want: Int, got: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let jv = tc_std_json_tid("JsonValue")
+    if jv == -1 { return false }
+    let w = resolve_alias_tid(tc_resolve(want))
+    let g = resolve_alias_tid(tc_resolve(got))
+    // The help names std.json by the qualifier this file imports it under. With no such
+    // import the call it names does not compile as written, so it gets no fix.
+    let q = nr_qualifier_of_module_in("std_json", tc_site_module(val))
+    let qual = if q == "" { "json" } else { q }
+    let need = if q == "" { "add `import std.json` and " } else { "" }
+    if w == jv && g == TYPE_STR && callee.ends_with(".from_json") {
+        let arg = tc_written_operand(val)
+        let lead = if arg.text == "" { "" } else { tc_source_text(diag_file_for_node(val), arg.line, 1, arg.line, arg.col) }
+        let written = tc_written_from_json_head(lead)
+        let head = if written != "" { written } else { callee.byte_slice(0, callee.byte_len() - ".from_json".byte_len()) }
+        // A bare generic head leaves its arguments to inference, but `json.decode[Box]` names
+        // no type, so the help writes the parameters for the reader to fill and makes no fix.
+        let open = tc_open_generic_head_params(head)
+        let ty = "{head}{open}"
+        let decode = if arg.text == "" { "{qual}.decode[{ty}]" } else { "{qual}.decode[{ty}]({arg.text})" }
+        let fill = if open == "" { "" } else { ", with a type for each of `{open}`" }
+        let help = "`from_json` reads a `JsonValue`; to read JSON text, {need}call `{decode}`{fill}"
+        let before = diag_entry_count()
+        let msg = "`{head}.from_json` takes a `JsonValue`, not JSON text in a `Str`"
+        tc_errors.push(msg)
+        diag_error_at("JsonTextForValue", JSON_TEXT_FOR_VALUE, msg, val, help)
+        // The call is one argument long, so the fix rewrites only the text before the argument;
+        // a call written over more than one line gets the help and no fix.
+        if open == "" && written != "" && q != "" {
+            let col = arg.col - "{written}.from_json(".byte_len()
+            tc_attach_fix(before, help, [DiagFixEdit { line: arg.line, col: col, end_line: arg.line, end_col: arg.col, text: "{q}.decode[{head}](" }])
+        }
+        return true
+    }
+    if w == TYPE_STR && g == jv {
+        let v = tc_let_bound_value(val)
+        if v < 0 || node_kind(v) != NodeKind.MethodCall || node_method(v) != "to_json" { return false }
+        // The parser records where a whole postfix chain was written but not where its
+        // receiver ends, so the receiver is the call's text without its last link.
+        let call = tc_written_operand(v).text
+        let link = ".to_json()"
+        // A receiver written over more than one line is left out of the help's one line.
+        let whole = if call.ends_with(link) { call.byte_slice(0, call.byte_len() - link.byte_len()) } else { "" }
+        let recv = if whole.contains("\n") { "" } else { whole }
+        let encode = if recv == "" { "{qual}.encode" } else { "{qual}.encode({recv})" }
+        let help = "`to_json` gives a `JsonValue`; to write JSON text, {need}call `{encode}`"
+        let before = diag_entry_count()
+        let msg = "`to_json` gives a `JsonValue`, not JSON text in a `Str`"
+        tc_errors.push(msg)
+        diag_error_at("JsonTextForValue", JSON_TEXT_FOR_VALUE, msg, at, help)
+        // A value read through a local keeps the local: the fix is for the call written here.
+        let direct = if node_kind(val) == NodeKind.Return || node_kind(val) == NodeKind.NamedArg { node_value(val) } else { val }
+        if recv != "" && q != "" && direct == v { tc_attach_fix(before, help, [tc_replace_written(tc_written_operand(v), encode)]) }
+        return true
+    }
+    false
 }
 
 fn tc_read_line_used_as_str(val: Int, want: Int) -> Bool ! TypeCheck.Resolve {
@@ -14919,6 +15004,7 @@ fn tc_is_read_line_call(val: Int) -> Bool {
 // help names the forms that handle a closed channel before the `.unwrap()` that panics on one.
 fn tc_report_declared_mismatch(msg: Str, at: Int, val: Int, declared: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_handler_short_of(declared, got) { return tc_report_handler_coverage(val, declared, got) }
+    if tc_report_json_text_for_value("", at, val, declared, got) { return }
     if tc_report_bool_int_value(msg, val, declared, got) { return }
     let recv_help = tc_recv_option_help(val, declared, got)
     if recv_help == "" && tc_read_line_used_as_str(val, declared) { return tc_value_mismatch_at(msg, at, val, declared, got) }
@@ -27102,6 +27188,8 @@ pub fn tc_module_key_for_path(dotted: Str) -> Str {
 pub fn tc_get_dotted_module_path(mod_key: Str) -> Str ! State {
     // Each program loads std.panic for the hook's type, most with no import node to read.
     if mod_key == "std_panic" { return "std.panic" }
+    // A program that derives or calls to_json or from_json loads std.json the same way.
+    if mod_key == "std_json" { return "std.json" }
     match tc_module_import_node.get(mod_key) {
         Some(imp_node) => {
             let dotted = node_str_val(imp_node)
@@ -40185,18 +40273,35 @@ fn tc_json_holds_by_bounds(tid0: Int, tr: Str, visiting: List[Int]) -> Bool {
     }
 }
 
+// The tid of the type `name` that std.json declares, or -1 when the program does not load
+// std.json. A program may declare its own `JsonValue`, so this goes by the declaring module,
+// not by the spelling.
+pub fn tc_std_json_tid(name: Str) -> Int ! State {
+    let td = tc_type_decl_nodes.get(tc_nominal_type_name_in(name, "std_json")) ?? -1
+    if td == -1 || node_module(td) != "std_json" { return -1 }
+    tc_decl_tid(td)
+}
+
+// Every program that derives Serialize or Deserialize, or names to_json or from_json, loads
+// std.json (program_may_use_json_methods), so a miss here is a compiler bug, and the
+// recovery tid keeps it from reading as a type error in the program.
+fn tc_std_json_tid_or_recover(name: Str) -> Int ! State {
+    let t = tc_std_json_tid(name)
+    if t == -1 { tc_error_recovery_tid() } else { t }
+}
+
 // The type a derived to_json answers with.
-fn derived_to_json_tid() -> Int {
-    TYPE_STR
+fn derived_to_json_tid() -> Int ! State {
+    tc_std_json_tid_or_recover("JsonValue")
 }
 
 // The type a derived from_json reads, and the error type of the Result it answers.
-fn derived_from_json_input_tid() -> Int {
-    TYPE_STR
+fn derived_from_json_input_tid() -> Int ! State {
+    tc_std_json_tid_or_recover("JsonValue")
 }
 
-fn derived_from_json_err_tid() -> Int {
-    TYPE_STR
+fn derived_from_json_err_tid() -> Int ! State {
+    tc_std_json_tid_or_recover("JsonError")
 }
 
 // The derivable trait whose derive writes `method`, or "".

@@ -46,7 +46,7 @@ import ir.{
 }
 import typecheck.{
     DECL_NODE_AMBIGUOUS, TYPE_BOOL, TYPE_CHAR, TYPE_INT, TYPE_STR, TYPE_U64, TyKind, tc_compiler_known_tid,
-    TYPE_FLOAT, TYPE_VOID, make_result_type, make_list_type,
+    TYPE_FLOAT, TYPE_VOID, make_result_type, make_list_type, make_option_type, tc_std_json_tid,
     tc_decl_derives, tc_derive_arg_trait, tc_enum_variant_slots,
     tc_evar_field_slots, tc_evar_name, tc_evfield_name, tc_evfield_tid, tc_resolve,
     tc_lookup_node_tid, tc_sfield_name, tc_sfield_tid, tc_struct_field_slots,
@@ -1153,7 +1153,7 @@ fn debug_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.R
     if k == TyKind.Float { return debug_helper_part(TYPE_FLOAT, "float_to_str", value, span) }
     if k == TyKind.Bytes { return debug_bytes_part(value, span) }
     if k == TyKind.Struct || k == TyKind.Enum { return debug_nested_part(ftid, value, path, span) }
-    if k == TyKind.List { return list_join_part(ftid, value, path, true, span) }
+    if k == TyKind.List { return list_join_part(ftid, value, path, span) }
     if k == TyKind.Map { return debug_map_part(ftid, value, path, span) }
     if k == TyKind.Option { return debug_option_part(ftid, value, path, span) }
     if k == TyKind.Range { return debug_range_part(ftid, value, path, span) }
@@ -1272,6 +1272,26 @@ fn debug_nested_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart !
     derived_call_part(ftid, value, path, derive_debug, "debug", span)
 }
 
+// Whether the field type `ftid` has a derived `derive` body this stage writes, for a body
+// that calls it. A refusal is reported.
+fn nested_derive_callable(ftid: Int, path: Str, derive: Str, span: Int) -> Bool ! Diag.Report {
+    let fdecl = tc_tid_decl_node(ftid)
+    if fdecl < 0 || fdecl == DECL_NODE_AMBIGUOUS {
+        derive_ice(span, "field type {ftid} has no unambiguous declaration to render through")
+        return false
+    }
+    if !has_str(derive_names(fdecl), derive) {
+        not_built(span, "@derive({derive}) on a field whose type `{node_name(fdecl)}` implements {derive} by hand")
+        return false
+    }
+    let refusal = shape_refusal(fdecl, ftid, derive)
+    if refusal != "" {
+        not_built(span, "{refusal}, which the field `{path}` would have to call")
+        return false
+    }
+    true
+}
+
 // One field rendered by calling the method its own type derives. Debug and Serialize both
 // render a nested type this way, so both refuse a hand-written or unwritable method alike.
 fn derived_call_part(ftid: Int, value: Int, path: Str, derive: Str, method: Str, span: Int) -> DebugPart ! Diag.Report {
@@ -1279,20 +1299,7 @@ fn derived_call_part(ftid: Int, value: Int, path: Str, derive: Str, method: Str,
     let spelling = spelling_or_ice(rec, "Str", span)
     let spec = format_spec_of(TYPE_STR)
     if spelling == "" || spec == "" { return debug_refused() }
-    let fdecl = tc_tid_decl_node(ftid)
-    if fdecl < 0 || fdecl == DECL_NODE_AMBIGUOUS {
-        derive_ice(span, "field type {ftid} has no unambiguous declaration to render through")
-        return debug_refused()
-    }
-    if !has_str(derive_names(fdecl), derive) {
-        not_built(span, "@derive({derive}) on a field whose type `{node_name(fdecl)}` implements {derive} by hand")
-        return debug_refused()
-    }
-    let refusal = shape_refusal(fdecl, ftid, derive)
-    if refusal != "" {
-        not_built(span, "{refusal}, which the field `{path}` would have to call")
-        return debug_refused()
-    }
+    if !nested_derive_callable(ftid, path, derive, span) { return debug_refused() }
     let arg = ir_call_direct(TYPE_STR, span, spelling, c_derived_method_symbol(ftid, method),
         rec.slot_form, [value])
     DebugPart { spec: spec, arg: arg, pre: [], ok: true }
@@ -1346,7 +1353,7 @@ type MapTids {
 }
 
 fn debug_map_step(keys: ListWalk, vals: ListWalk, t: MapTids, path: Str, span: Int) -> Int ! Diag.Report {
-    let head = join_head(keys, t.keys, join_sep(true), span)
+    let head = join_head(keys, t.keys, debug_sep, span)
     let key = join_elem(keys, t.keys, t.key, span)
     let val = join_elem(vals, t.vals, t.value, span)
     if head.len() == 0 || key < 0 || val < 0 { return -1 }
@@ -2195,24 +2202,74 @@ fn clone_body(tid: Int, span: Int) -> Int ! Diag.Report {
 
 // ── Serialize ────────────────────────────────────────────────────────────
 
-// The stdlib modules a derived JSON body calls into. Serialize needs only the prelude's
-// string and number modules; Deserialize also needs std.json, which the driver loads for a
-// program that derives it, import or not.
-let ser_str_module = "std_str"
-let ser_num_module = "std_num"
-let de_json_module = "std_json"
+// A derived JSON body builds and reads std.json's JsonValue through std.json's own helpers,
+// which the driver loads for every program that derives Serialize or Deserialize or names
+// to_json or from_json, import or not.
+let json_module = "std_json"
 
-// to_json answers the value as JSON text. A product type is one object, a payload-less
+// std.json's JsonValue, and how a local of it is spelled. `ok` is false after a refusal.
+type SerJson {
+    tid: Int
+    spelling: Str
+    form: SlotForm
+    ok: Bool
+}
+
+fn ser_json(span: Int) -> SerJson ! Diag.Report {
+    let tid = tc_std_json_tid("JsonValue")
+    if tid < 0 {
+        derive_ice(span, "std.json declares no JsonValue for a derived JSON body to build")
+        return SerJson { tid: -1, spelling: "", form: SlotForm.InlineWord, ok: false }
+    }
+    let _td = ensure_typedef_for(tid)
+    let rec = layout_of(tid, Position.Local)
+    let spelling = spelling_or_ice(rec, "JsonValue", span)
+    SerJson { tid: tid, spelling: spelling, form: rec.slot_form, ok: spelling != "" }
+}
+
+// One value's JsonValue: the statements it depends on and the expression that holds it.
+// `ok` is false after a refusal.
+type SerPart {
+    pre: List[Int]
+    value: Int
+    ok: Bool
+}
+
+fn ser_refused() -> SerPart {
+    SerPart { pre: [], value: -1, ok: false }
+}
+
+// A call into std.json that answers a JsonValue. -1 after a refusal.
+fn ser_call(j: SerJson, name: Str, args: List[Int], span: Int) -> Int ! Diag.Report {
+    let symbol = cg_call_stdlib_symbol(span, json_module, name)
+    if symbol == "" { return -1 }
+    ir_call_direct(j.tid, span, j.spelling, symbol, j.form, args)
+}
+
+fn ser_leaf(j: SerJson, name: Str, value: Int, span: Int) -> SerPart ! Diag.Report {
+    let v = ser_call(j, name, [value], span)
+    if v < 0 { return ser_refused() }
+    SerPart { pre: [], value: v, ok: true }
+}
+
+// to_json answers the value as a JsonValue. A product type is one object, a payload-less
 // enum is one string, and a data-carrying variant is an object whose "type" key names it.
 fn ser_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     if refused(shape_refusal(decl, tid, derive_serialize), arg) { return }
     let self_spelling = spelling_or_ice(layout_of(tid, Position.Param), node_name(decl), arg)
-    let ret = str_spelling(arg)
-    if self_spelling == "" || ret == "" { return }
+    let j = ser_json(arg)
+    if self_spelling == "" || !j.ok { return }
+    let ret = spelling_or_ice(layout_of(j.tid, Position.Return), "JsonValue", arg)
+    if ret == "" { return }
     let symbol = c_derived_method_symbol(tid, "to_json")
     let params = ["{self_spelling} {self_param()}"]
-    if !bodies { return print_fn_decl(false, ret, symbol, params, false) }
-    let body = ser_body(decl, tid, arg)
+    if !bodies {
+        // The JsonValue is spelled first by this signature, so its typedef has to come out
+        // ahead of it.
+        print_typedef_blocks(layout_take_typedefs())
+        return print_fn_decl(false, ret, symbol, params, false)
+    }
+    let body = ser_body(decl, tid, j, arg)
     if body < 0 { return }
     // A carrier part queues the typedef of its carrier, which must print before the body.
     print_typedef_blocks(layout_take_typedefs())
@@ -2221,17 +2278,17 @@ fn ser_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
 
 // A transparent newtype has no JSON form the spec names: written as its payload it could
 // not be told apart from that payload, and written as a variant it would not be its word.
-fn ser_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
+fn ser_body(decl: Int, tid: Int, j: SerJson, span: Int) -> Int ! Diag.Report {
     let rec = layout_of(tid, Position.Param)
     if rec.slot_form == SlotForm.InlineWord {
         if rec.is_transparent != 0 {
             not_built(span, "@derive(Serialize) on the transparent newtype `{node_name(decl)}`")
             return -1
         }
-        return ser_ordinal_body(decl, tid, span)
+        return ser_ordinal_body(decl, tid, j, span)
     }
     let k = tc_tid_kind(tc_resolve(tid))
-    if k == TyKind.Struct { return ser_struct_body(tid, span) }
+    if k == TyKind.Struct { return ser_struct_body(tid, j, span) }
     if k == TyKind.Enum { return ser_tagged_body(decl, tid, span) }
     not_built(span, "@derive(Serialize) on a {tk_name(k)} type")
     -1
@@ -2245,7 +2302,7 @@ fn json_variant_name(vnode: Int) -> Str {
     node_name(vnode)
 }
 
-fn ser_ordinal_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
+fn ser_ordinal_body(decl: Int, tid: Int, j: SerJson, span: Int) -> Int ! Diag.Report {
     let slots = variant_slots(decl)
     if slots.len() == 0 {
         derive_ice(span, "enum `{node_name(decl)}` reached cg_derive with no variants")
@@ -2261,49 +2318,81 @@ fn ser_ordinal_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
     while i < slots.len() {
         let vnode = variant_decl_node(decl, slots.get(i).unwrap(), i, span)
         if vnode < 0 { return -1 }
-        let text = ser_call_part(ser_str_module, "json_escape_str",
-            ir_const(TYPE_STR, span, strs, c_str_const(json_variant_name(vnode))), span)
-        if !text.ok { return -1 }
+        let text = ser_call(j, "derived_str", [ir_const(TYPE_STR, span, strs, c_str_const(json_variant_name(vnode)))], span)
+        if text < 0 { return -1 }
         cases.push(ir_const(tid, span, spelling, c_variant_discriminant(tid, vnode)))
-        cases.push(ir_block(span, [ir_return(span, text.arg)]))
+        cases.push(ir_block(span, [ir_return(span, text)]))
         i = i + 1
     }
     ir_block(span, [ir_switch(span, scrutinee, cases, unknown)])
 }
 
-fn ser_struct_body(tid: Int, span: Int) -> Int ! Diag.Report {
-    let mut parts: List[DebugPart] = []
-    let mut labels: List[Str] = []
+fn ser_struct_body(tid: Int, j: SerJson, span: Int) -> Int ! Diag.Report {
+    let mut keys: List[Str] = []
+    let mut parts: List[SerPart] = []
     for slot in tc_struct_field_slots(tid) {
         let ftid = tc_member_tid_at_instance(tc_sfield_tid(slot), tid)
         let name = tc_sfield_name(slot)
         let value = field_value(tid, ftid, c_field_name(tid, name), name, self_param(), span)
         if value < 0 { return -1 }
-        let part = ser_part(ftid, value, name, span)
+        let part = ser_part(j, ftid, value, name, span)
         if !part.ok { return -1 }
+        keys.push(name)
         parts.push(part)
-        labels.push(name)
     }
-    if parts.len() == 0 {
-        let answer = debug_constant("\{\}", span)
-        if answer < 0 { return -1 }
-        return ir_block(span, [answer])
-    }
-    let stmts = debug_stmts("\{{ser_members(labels, parts)}\}", parts, span)
-    if stmts.len() == 0 { return -1 }
+    ser_answer(ser_object(j, keys, parts, span), span)
+}
+
+// The block that returns one part's JsonValue. -1 after a refusal.
+fn ser_answer(part: SerPart, span: Int) -> Int {
+    if !part.ok { return -1 }
+    let mut stmts = part.pre
+    stmts.push(ir_return(span, part.value))
     ir_block(span, stmts)
 }
 
-// The members of one JSON object, each a quoted key and the conversion its value needs.
-// A field name is an identifier, so it needs no escaping and holds no `%`.
-fn ser_members(labels: List[Str], parts: List[DebugPart]) -> Str {
-    let mut inner: List[Str] = []
+// One JSON object, its keys and values pushed in pairs into the two lists std.json builds
+// the object from, so the entries keep the order of the fields.
+fn ser_object(j: SerJson, keys: List[Str], parts: List[SerPart], span: Int) -> SerPart ! Diag.Report {
+    let ktid = make_list_type(TYPE_STR)
+    let vtid = make_list_type(j.tid)
+    let krec = layout_of(ktid, Position.Local)
+    let vrec = layout_of(vtid, Position.Local)
+    let ks = spelling_or_ice(krec, "the keys of a JSON object", span)
+    let vs = spelling_or_ice(vrec, "the values of a JSON object", span)
+    let strs = str_spelling(span)
+    if ks == "" || vs == "" || strs == "" { return ser_refused() }
+    let kl = c_mint_local("jk")
+    let vl = c_mint_local("jv")
+    let mut pre = [
+        ir_let(ktid, span, ks, kl, krec.slot_form, ir_call_runtime(ktid, span, ks, cg_call_container_ctor(ktid), krec.slot_form, [])),
+        ir_let(vtid, span, vs, vl, vrec.slot_form, ir_call_runtime(vtid, span, vs, cg_call_container_ctor(vtid), vrec.slot_form, [])),
+    ]
     let mut i = 0
     while i < parts.len() {
-        inner.push("\"{labels.get(i).unwrap()}\":{parts.get(i).unwrap().spec}")
+        let part = parts.get(i).unwrap()
+        for s in part.pre { pre.push(s) }
+        let key = ir_const(TYPE_STR, span, strs, c_str_const(keys.get(i).unwrap()))
+        let kpush = list_push_stmt(ir_var_ref(ktid, span, ks, kl, krec.slot_form), TYPE_STR, key, span)
+        let vpush = list_push_stmt(ir_var_ref(vtid, span, vs, vl, vrec.slot_form), j.tid, part.value, span)
+        if kpush < 0 || vpush < 0 { return ser_refused() }
+        pre.push(kpush)
+        pre.push(vpush)
         i = i + 1
     }
-    inner.join(",")
+    let value = ser_call(j, "derived_object",
+        [ir_var_ref(ktid, span, ks, kl, krec.slot_form), ir_var_ref(vtid, span, vs, vl, vrec.slot_form)], span)
+    if value < 0 { return ser_refused() }
+    SerPart { pre: pre, value: value, ok: true }
+}
+
+// `list.push(value)` for a list whose element type is `etid`. -1 after a refusal.
+fn list_push_stmt(list: Int, etid: Int, value: Int, span: Int) -> Int ! Diag.Report {
+    let slot = cg_call_element_to_slot(span, etid, value)
+    if slot < 0 { return -1 }
+    let void_rec = layout_of(TYPE_VOID, Position.Return)
+    ir_expr_stmt(span, ir_call_runtime(TYPE_VOID, span, void_rec.c_spelling,
+        c_runtime_helper("list_push"), void_rec.slot_form, [list, slot]))
 }
 
 fn ser_tagged_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
@@ -2323,132 +2412,122 @@ fn ser_tagged_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
 }
 
 fn ser_variant_block(tid: Int, slot: Int, span: Int) -> Int ! Diag.Report {
+    let j = ser_json(span)
+    let strs = str_spelling(span)
+    if !j.ok || strs == "" { return -1 }
     let vname = tc_evar_name(slot)
-    let head = "\{\"type\":\"{vname}\""
-    let mut parts: List[DebugPart] = []
-    let mut labels: List[Str] = []
+    let tag = ser_leaf(j, "derived_str", ir_const(TYPE_STR, span, strs, c_str_const(vname)), span)
+    if !tag.ok { return -1 }
+    let mut keys = ["type"]
+    let mut parts = [tag]
     for f in tc_evar_field_slots(slot) {
         let ftid = tc_member_tid_at_instance(tc_evfield_tid(f), tid)
         let fname = tc_evfield_name(f)
         let path = c_variant_field_path(tid, vname, fname)
         let value = field_value(tid, ftid, path, "{vname}.{fname}", self_param(), span)
         if value < 0 { return -1 }
-        let part = ser_part(ftid, value, "{vname}.{fname}", span)
+        let part = ser_part(j, ftid, value, "{vname}.{fname}", span)
         if !part.ok { return -1 }
+        keys.push(fname)
         parts.push(part)
-        labels.push(fname)
     }
-    if parts.len() == 0 {
-        let answer = debug_constant("{head}\}", span)
-        if answer < 0 { return -1 }
-        return ir_block(span, [answer])
-    }
-    let stmts = debug_stmts("{head},{ser_members(labels, parts)}\}", parts, span)
-    if stmts.len() == 0 { return -1 }
-    ir_block(span, stmts)
+    ser_answer(ser_object(j, keys, parts, span), span)
 }
 
-// The to_json text of a built-in value a `T: Serialize` bound reaches. It is the text a
-// derived body writes for a field of that type, so the value and the field cannot disagree
-// (§3.6.2 *Type Mapping*). -1 when the write stopped.
-pub fn cg_derive_to_json_text(tid: Int, value: Int, span: Int) -> Int ! State, Diag.Report {
-    part_text(ser_part(tid, value, tc_type_str(tid), span), span)
+// The to_json JsonValue of a built-in value a `T: Serialize` bound reaches. It is the value
+// a derived body builds for a field of that type, so the value and the field cannot
+// disagree (§3.6.2 *Type Mapping*). The statements it reads go to the pending list of the
+// statement being lowered. -1 when the build stopped.
+pub fn cg_derive_to_json_value(tid: Int, value: Int, span: Int) -> Int ! State, Diag.Report {
+    let j = ser_json(span)
+    if !j.ok { return -1 }
+    let part = ser_part(j, tid, value, tc_type_str(tid), span)
+    if !part.ok { return -1 }
+    for s in part.pre { cg_expr_push_pending(span, s) }
+    part.value
 }
 
 // ── One field's JSON ─────────────────────────────────────────────────────
 
-// The field types typecheck admits for Serialize, each written as its JSON leaf. Any other
-// kind reaching here is refused rather than written as a placeholder that parses as JSON
-// but no longer holds the value.
-fn ser_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.Report {
+// The field types typecheck admits for Serialize, each built as its JSON value. Any other
+// kind reaching here is refused rather than given a placeholder that no longer holds the
+// value.
+fn ser_part(j: SerJson, ftid: Int, value: Int, path: Str, span: Int) -> SerPart ! Diag.Report {
     let k = tc_tid_kind(tc_resolve(ftid))
-    if k == TyKind.Bool { return debug_bool_part(value, span) }
-    if k == TyKind.Str { return ser_call_part(ser_str_module, "json_escape_str", value, span) }
-    if k == TyKind.Char { return ser_char_part(value, span) }
-    if k == TyKind.Float { return ser_call_part(ser_num_module, "json_float_str", value, span) }
-    if k == TyKind.Struct || k == TyKind.Enum {
-        return derived_call_part(ftid, value, path, derive_serialize, "to_json", span)
+    if k == TyKind.Bool { return ser_leaf(j, "derived_bool", value, span) }
+    if k == TyKind.Str { return ser_leaf(j, "derived_str", value, span) }
+    if k == TyKind.Char { return ser_leaf(j, "derived_char", value, span) }
+    if k == TyKind.Float { return ser_leaf(j, "derived_float", value, span) }
+    if k == TyKind.Int { return ser_leaf(j, "derived_int", value, span) }
+    if k == TyKind.Struct || k == TyKind.Enum { return ser_nested_part(j, ftid, value, path, span) }
+    if k == TyKind.List { return ser_list_part(j, ftid, value, path, span) }
+    if k == TyKind.Option || k == TyKind.Result { return ser_carrier_part(j, ftid, k, value, path, span) }
+    if k == TyKind.Never { return ser_never_part(j, path, span) }
+    // A sized integer is written as the Int it widens to; U64 has no row, since its values
+    // pass the top of a JSON integer.
+    if de_sized_range(k).ty != "" {
+        let ints = int_spelling(span)
+        if ints == "" { return ser_refused() }
+        return ser_leaf(j, "derived_int", ir_cast(TYPE_INT, span, ints, value), span)
     }
-    if k == TyKind.List { return list_join_part(ftid, value, path, false, span) }
-    if k == TyKind.Option || k == TyKind.Result { return ser_carrier_part(ftid, k, value, path, span) }
-    if k == TyKind.Never { return ser_never_part(path, span) }
-    let spec = format_spec_of(ftid)
-    if (k != TyKind.Int && de_sized_range(k).ty == "") || spec == "" {
-        not_built(span, "@derive(Serialize) on the {tk_name(k)} field `{path}`")
-        return debug_refused()
-    }
-    let promoted = varargs_spelling(ftid)
-    let arg = if promoted == "" { value } else { ir_cast(ftid, span, promoted, value) }
-    DebugPart { spec: spec, arg: arg, pre: [], ok: true }
+    not_built(span, "@derive(Serialize) on the {tk_name(k)} field `{path}`")
+    ser_refused()
 }
 
-// A leaf whose JSON text a stdlib function answers. The escaper is the stdlib's own, so a
-// derived body and a hand-written one quote a string the same way.
-fn ser_call_part(module: Str, name: Str, value: Int, span: Int) -> DebugPart ! Diag.Report {
-    let rec = layout_of(TYPE_STR, Position.Local)
-    let spelling = spelling_or_ice(rec, "Str", span)
-    let spec = format_spec_of(TYPE_STR)
-    if spelling == "" || spec == "" { return debug_refused() }
-    let symbol = cg_call_stdlib_symbol(span, module, name)
-    if symbol == "" { return debug_refused() }
-    let arg = ir_call_direct(TYPE_STR, span, spelling, symbol, rec.slot_form, [value])
-    DebugPart { spec: spec, arg: arg, pre: [], ok: true }
+// A nested type is built by its own derived to_json, so the body stays one call deep however
+// far the nesting goes.
+fn ser_nested_part(j: SerJson, ftid: Int, value: Int, path: Str, span: Int) -> SerPart ! Diag.Report {
+    if !nested_derive_callable(ftid, path, derive_serialize, span) { return ser_refused() }
+    let v = ir_call_direct(j.tid, span, j.spelling, c_derived_method_symbol(ftid, "to_json"), j.form, [value])
+    SerPart { pre: [], value: v, ok: true }
 }
 
-// A Char writes the JSON string of its one scalar value, escaped as a Str is.
-fn ser_char_part(value: Int, span: Int) -> DebugPart ! Diag.Report {
-    let rec = layout_of(TYPE_STR, Position.Local)
-    let spelling = spelling_or_ice(rec, "Str", span)
-    if spelling == "" { return debug_refused() }
-    let text = ir_call_runtime(TYPE_STR, span, spelling, c_runtime_helper("char_to_str"), rec.slot_form, [value])
-    ser_call_part(ser_str_module, "json_escape_str", text, span)
-}
-
-// §3.6.2 *Option and Result in JSON*: `None` writes `null` and `Some(v)` writes `v`; `Ok(v)`
-// writes `{"Ok":v}` and `Err(e)` writes `{"Err":e}`. Each arm reads only its own payload.
-fn ser_carrier_part(ftid: Int, k: TyKind, value: Int, path: Str, span: Int) -> DebugPart ! Diag.Report {
+// §3.6.2 *Option and Result in JSON*: `None` is `null` and `Some(v)` is `v`; `Ok(v)` is
+// `{"Ok":v}` and `Err(e)` is `{"Err":e}`. Each arm reads only its own payload.
+fn ser_carrier_part(j: SerJson, ftid: Int, k: TyKind, value: Int, path: Str, span: Int) -> SerPart ! Diag.Report {
     let crec = layout_of(ftid, Position.Local)
     let cs = spelling_or_ice(crec, "the field `{path}`", span)
     let strs = str_spelling(span)
     let ints = int_spelling(span)
     let bools = bool_spelling(span)
-    if cs == "" || strs == "" || ints == "" || bools == "" { return debug_refused() }
+    if cs == "" || strs == "" || ints == "" || bools == "" { return ser_refused() }
     // A carrier that is only a List element is spelled by no node, so the program's typedef
     // walk does not write it.
     let _td = ensure_typedef_for(ftid)
     let carrier = SerCarrier { tid: ftid, local: c_mint_local("j"), spelling: cs, form: crec.slot_form,
-        text: c_mint_local("j"), strs: strs }
-    // An Option's text starts as the `null` of None, and only Some has an arm to write.
+        out: c_mint_local("j"), strs: strs }
+    // An Option's value starts as the `null` of None, and only Some has an arm to build.
     let option = k == TyKind.Option
     let first = if option {
-        ser_arm_fill(carrier, Slot.Inner1, opt_value_member, "", "", "the payload of {path}", span)
+        ser_arm_fill(j, carrier, Slot.Inner1, opt_value_member, "", "the payload of {path}", span)
     } else {
-        ser_arm_fill(carrier, Slot.Inner1, de_ok_member, "\{\"Ok\":", "\}", "the Ok value of {path}", span)
+        ser_arm_fill(j, carrier, Slot.Inner1, de_ok_member, "Ok", "the Ok value of {path}", span)
     }
-    if first.len() == 0 { return debug_refused() }
+    if first.len() == 0 { return ser_refused() }
     let mut second = -1
     if !option {
-        let err = ser_arm_fill(carrier, Slot.Inner2, de_err_member, "\{\"Err\":", "\}", "the Err value of {path}", span)
-        if err.len() == 0 { return debug_refused() }
+        let err = ser_arm_fill(j, carrier, Slot.Inner2, de_err_member, "Err", "the Err value of {path}", span)
+        if err.len() == 0 { return ser_refused() }
         second = ir_block(span, err)
     }
+    let null = ser_call(j, "derived_null", [], span)
+    if null < 0 { return ser_refused() }
     let first_tag = if option { opt_tag_some } else { de_tag_ok }
-    let start = if option { "null" } else { "" }
     let tag = ir_carrier_tag(TYPE_INT, span, ints, ser_carrier_ref(carrier, span))
     let is_first = ir_binary(TYPE_BOOL, span, bools, "==", tag, ir_const(TYPE_INT, span, ints, first_tag))
     let pre = [ir_let(ftid, span, cs, carrier.local, crec.slot_form, value),
-        ir_let(TYPE_STR, span, strs, carrier.text, str_form(), ir_const(TYPE_STR, span, strs, c_str_const(start))),
+        ir_let(j.tid, span, j.spelling, carrier.out, j.form, null),
         ir_if(span, is_first, ir_block(span, first), second)]
-    DebugPart { spec: format_spec_of(TYPE_STR), arg: ser_text_ref(carrier, span), pre: pre, ok: true }
+    SerPart { pre: pre, value: ser_out_ref(j, carrier, span), ok: true }
 }
 
-// One Option or Result value a writer holds in a local, and the local its text goes to.
+// One Option or Result value a body holds in a local, and the local its JsonValue goes to.
 type SerCarrier {
     tid: Int
     local: Str
     spelling: Str
     form: SlotForm
-    text: Str
+    out: Str
     strs: Str
 }
 
@@ -2456,14 +2535,14 @@ fn ser_carrier_ref(c: SerCarrier, span: Int) -> Int {
     ir_var_ref(c.tid, span, c.spelling, c.local, c.form)
 }
 
-fn ser_text_ref(c: SerCarrier, span: Int) -> Int {
-    ir_var_ref(TYPE_STR, span, c.strs, c.text, str_form())
+fn ser_out_ref(j: SerJson, c: SerCarrier, span: Int) -> Int {
+    ir_var_ref(j.tid, span, j.spelling, c.out, j.form)
 }
 
-// The statements that write the text of one arm, `before`, the payload's JSON, then `after`,
-// into the carrier's text local. Empty after a refusal. A `Never` payload is never held, so
-// its arm reads nothing and traps.
-fn ser_arm_fill(c: SerCarrier, slot: Slot, member_name: Str, before: Str, after: Str, path: Str, span: Int) -> List[Int] ! Diag.Report {
+// The statements that build one arm: the payload's JsonValue, put under `key` when the arm
+// has one, into the carrier's out local. Empty after a refusal. A `Never` payload is never
+// held, so its arm reads nothing and traps.
+fn ser_arm_fill(j: SerJson, c: SerCarrier, slot: Slot, member_name: Str, key: Str, path: Str, span: Int) -> List[Int] ! Diag.Report {
     let ptid = child_tid(c.tid, slot)
     if ptid < 0 {
         derive_ice(span, "{path} has no type")
@@ -2475,12 +2554,14 @@ fn ser_arm_fill(c: SerCarrier, slot: Slot, member_name: Str, before: Str, after:
     if spelling_or_ice(member, path, span) == "" || spelling_or_ice(held, path, span) == "" { return [] }
     let payload = x_unbox_payload(ptid, span, ser_carrier_ref(c, span), member, held, member_name)
     if payload < 0 { return [] }
-    let part = ser_part(ptid, payload, path, span)
+    let part = ser_part(j, ptid, payload, path, span)
     if !part.ok { return [] }
     let mut fill = part.pre
-    let fmt = ir_const(TYPE_STR, span, c.strs, c_str_const("{before}{part.spec}{after}"))
-    fill.push(ir_assign(span, ser_text_ref(c, span),
-        ir_call_runtime(TYPE_STR, span, c.strs, c_runtime_helper("str_format"), str_form(), [fmt, part.arg])))
+    let value = if key == "" { part.value } else {
+        ser_call(j, "derived_entry", [ir_const(TYPE_STR, span, c.strs, c_str_const(key)), part.value], span)
+    }
+    if value < 0 { return [] }
+    fill.push(ir_assign(span, ser_out_ref(j, c, span), value))
     fill
 }
 
@@ -2489,19 +2570,63 @@ fn ser_never_trap(path: Str, strs: Str, span: Int) -> Int {
     ir_panic(span, ir_const(TYPE_STR, span, strs, c_str_const(text)))
 }
 
-// A `Never` field holds no value (§3.2), so its writer can run only on a value a bad write
+// A `Never` field holds no value (§3.2), so its builder can run only on a value a bad write
 // made. It traps, and the `null` it gives is never seen.
-fn ser_never_part(path: Str, span: Int) -> DebugPart ! Diag.Report {
+fn ser_never_part(j: SerJson, path: Str, span: Int) -> SerPart ! Diag.Report {
     let strs = str_spelling(span)
-    if strs == "" { return debug_refused() }
-    DebugPart { spec: format_spec_of(TYPE_STR), arg: ir_const(TYPE_STR, span, strs, c_str_const("null")),
-        pre: [ser_never_trap("the field `{path}`", strs, span)], ok: true }
+    let null = ser_call(j, "derived_null", [], span)
+    if strs == "" || null < 0 { return ser_refused() }
+    SerPart { pre: [ser_never_trap("the field `{path}`", strs, span)], value: null, ok: true }
 }
 
+// A list is a JSON array of each element's value, in order.
+fn ser_list_part(j: SerJson, ftid: Int, value: Int, path: Str, span: Int) -> SerPart ! Diag.Report {
+    let etid = child_tid(ftid, Slot.Inner1)
+    if etid < 0 {
+        derive_ice(span, "the list field `{path}` has no element type")
+        return ser_refused()
+    }
+    let lrec = layout_of(ftid, Position.Local)
+    let itid = make_list_type(j.tid)
+    let irec = layout_of(itid, Position.Local)
+    let lspelling = spelling_or_ice(lrec, "the list field `{path}`", span)
+    let ispelling = spelling_or_ice(irec, "the JSON items of `{path}`", span)
+    let strs = str_spelling(span)
+    let ints = int_spelling(span)
+    let bools = bool_spelling(span)
+    if lspelling == "" || ispelling == "" || strs == "" || ints == "" || bools == "" { return ser_refused() }
+    let names = ListWalk { list: c_mint_local("j"), carry: c_mint_local("j"), index: c_mint_local("j"),
+        lspelling: lspelling, lform: lrec.slot_form, strs: strs, ints: ints }
+    let items = ir_var_ref(itid, span, ispelling, names.carry, irec.slot_form)
+    let elem = join_elem(names, ftid, etid, span)
+    if elem < 0 { return ser_refused() }
+    let part = ser_part(j, etid, elem, "an element of {path}", span)
+    if !part.ok { return ser_refused() }
+    let push = list_push_stmt(items, j.tid, part.value, span)
+    if push < 0 { return ser_refused() }
+    let list = ir_var_ref(ftid, span, lspelling, names.list, lrec.slot_form)
+    let len = ir_call_runtime(TYPE_INT, span, ints, c_runtime_helper("list_len"), int_form(), [list])
+    let more = ir_binary(TYPE_BOOL, span, bools, "<", ser_index(names, span), len)
+    let mut stmts = [ir_if(span, ir_unary(TYPE_BOOL, span, bools, "!", more), ir_block(span, [ir_break(span)]), -1)]
+    for s in part.pre { stmts.push(s) }
+    stmts.push(push)
+    stmts.push(join_next(names, span))
+    let array = ser_call(j, "derived_array", [ir_var_ref(itid, span, ispelling, names.carry, irec.slot_form)], span)
+    if array < 0 { return ser_refused() }
+    let pre = [
+        ir_let(ftid, span, lspelling, names.list, lrec.slot_form, value),
+        ir_let(itid, span, ispelling, names.carry, irec.slot_form,
+            ir_call_runtime(itid, span, ispelling, cg_call_container_ctor(itid), irec.slot_form, [])),
+        ir_let(TYPE_INT, span, ints, names.index, int_form(), ir_const(TYPE_INT, span, ints, "0")),
+        ir_loop(span, ir_block(span, stmts)),
+    ]
+    SerPart { pre: pre, value: array, ok: true }
+}
+
+
 // A list is joined into one string before the value is formatted, so the formatter sees
-// one argument however many elements the list holds. Debug and Serialize differ only in
-// the separator and in how each element renders.
-fn list_join_part(ftid: Int, value: Int, path: Str, debug: Bool, span: Int) -> DebugPart ! Diag.Report {
+// one argument however many elements the list holds.
+fn list_join_part(ftid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.Report {
     let etid = child_tid(ftid, Slot.Inner1)
     if etid < 0 {
         derive_ice(span, "the list field `{path}` has no element type")
@@ -2514,10 +2639,10 @@ fn list_join_part(ftid: Int, value: Int, path: Str, debug: Bool, span: Int) -> D
     if lspelling == "" || strs == "" || ints == "" { return debug_refused() }
     let names = ListWalk { list: c_mint_local("j"), carry: c_mint_local("j"), index: c_mint_local("j"),
         lspelling: lspelling, lform: lrec.slot_form, strs: strs, ints: ints }
-    let head = join_head(names, ftid, join_sep(debug), span)
+    let head = join_head(names, ftid, debug_sep, span)
     let elem = join_elem(names, ftid, etid, span)
     if head.len() == 0 || elem < 0 { return debug_refused() }
-    let part = walk_part(debug, etid, elem, "an element of {path}", span)
+    let part = debug_part(etid, elem, "an element of {path}", span)
     if !part.ok { return debug_refused() }
     let mut stmts = head
     for s in part.pre { stmts.push(s) }
@@ -2566,17 +2691,8 @@ fn ser_append(names: ListWalk, piece: Int, span: Int) -> Int {
     ir_assign(span, ser_acc(names, span), joined)
 }
 
-// JSON is compact and a debug string is read by a person, so only the latter spaces its
-// separators.
-fn join_sep(debug: Bool) -> Str {
-    if debug { return ", " }
-    ","
-}
-
-fn walk_part(debug: Bool, etid: Int, value: Int, path: Str, span: Int) -> DebugPart ! Diag.Report {
-    if debug { return debug_part(etid, value, path, span) }
-    ser_part(etid, value, path, span)
-}
+// A debug string is read by a person, so its separators are spaced.
+let debug_sep = ", "
 
 // The start of one pass of a join: stop at the end, and put the separator before every
 // element but the first. Empty after a refusal.
@@ -2616,13 +2732,17 @@ fn ser_piece(names: ListWalk, part: DebugPart, span: Int) -> Int {
 let de_ok_member = "ok"
 let de_err_member = "err"
 let de_tag_ok = "0"
-let de_tag_err = "1"
 
-// What every statement of one reader needs to answer: the Result it returns, and the
-// spellings its comparisons and locals are written with. `ok` is false after a refusal.
+// What every statement of one reader needs to answer: the Result it returns, std.json's
+// types it reads with, and the spellings its comparisons and locals are written with. `ok`
+// is false after a refusal.
 type DeReader {
     result: Int
     carrier: LayoutRecord
+    jv: Int
+    jerr: Int
+    opt: Int
+    opt_rec: LayoutRecord
     strs: Str
     ints: Str
     bools: Str
@@ -2637,40 +2757,70 @@ type DeRead {
     ok: Bool
 }
 
+// One step of the path from the node a reader was handed down to the node it reads: a key,
+// or the index a list walk holds in the local `index`.
+type DeStep {
+    key: Str
+    index: Str
+}
+
 // The member a read names, kept in parts so each reader of it quotes the name its own way:
 // a compile diagnostic as code, the from_json error a program gets at run time as before.
+// `steps` is the path an error from this read takes on its way out of the reader.
 type DeSubject {
     lead: Str
     name: Str
+    steps: List[DeStep]
 }
 
 fn de_subject_code(s: DeSubject) -> Str { "{s.lead} `{s.name}`" }
 
 fn de_subject_runtime(s: DeSubject) -> Str { "{s.lead} '{s.name}'" }
 
+// The node a reader was handed, whose errors take no step.
+fn de_top(lead: Str, name: Str) -> DeSubject {
+    DeSubject { lead: lead, name: name, steps: [] }
+}
+
+fn de_step(s: DeSubject, lead: Str, step: DeStep) -> DeSubject {
+    // A list is shared, not copied, on assignment; the two arms of a Result start from one
+    // subject, so a step pushed onto its list would land on the other arm's path too.
+    let mut steps: List[DeStep] = []
+    for t in s.steps { steps.push(t) }
+    steps.push(step)
+    DeSubject { lead: lead, name: s.name, steps: steps }
+}
+
 fn de_refused() -> DeRead {
     DeRead { pre: [], value: -1, ok: false }
 }
 
-// from_json parses the text once and hands the root to from_json_node, which reads one
-// node of the parsed tree. A nested type is read through its own node reader, so its
-// subtree is never written back out and parsed a second time.
+// The parameter of each reader. A program's names never reach a derived body, so these
+// cannot meet one.
+fn de_input_param() -> Str { c_local_name("input") }
+fn de_node_param() -> Str { c_local_name("node") }
+
+// from_json hands the value to from_json_node, which reads one node and passes an error up
+// with the path below that node, and roots that path at `$`. A nested type is read through
+// its own node reader, so its error gains the steps above it on the way out.
 fn de_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     if refused(shape_refusal(decl, tid, derive_deserialize), arg) { return }
-    if !cg_call_stdlib_declares(de_json_module, "json_parse") {
-        return not_built(arg, "@derive(Deserialize) on `{node_name(decl)}` with std.json not loaded, whose parser from_json calls")
+    if !cg_call_stdlib_declares(json_module, "derived_finish") {
+        return not_built(arg, "@derive(Deserialize) on `{node_name(decl)}` with std.json not loaded, whose readers from_json calls")
     }
     let r = de_reader_of(tid, arg)
     if !r.ok { return }
+    let input = spelling_or_ice(layout_of(r.jv, Position.Param), "JsonValue", arg)
+    let node = spelling_or_ice(layout_of(r.opt, Position.Param), "Option[JsonValue]", arg)
+    if input == "" || node == "" { return }
     let ret = r.carrier.c_spelling
     let entry = c_derived_method_symbol(tid, "from_json")
     let reader = c_derived_method_symbol(tid, "from_json_node")
-    let entry_params = ["{r.strs} input"]
-    let reader_params = ["{r.ints} idx"]
+    let entry_params = ["{input} {de_input_param()}"]
+    let reader_params = ["{node} {de_node_param()}"]
     if !bodies {
-        // The Result is spelled first by these signatures, so its typedef has to come out
-        // ahead of them.
-        let _td = ensure_typedef_for(r.result)
+        // The Result and the Option are spelled first by these signatures, so their
+        // typedefs have to come out ahead of them.
         print_typedef_blocks(layout_take_typedefs())
         print_fn_decl(false, ret, reader, reader_params, false)
         return print_fn_decl(false, ret, entry, entry_params, false)
@@ -2679,120 +2829,156 @@ fn de_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     if rbody < 0 { return }
     let ebody = de_entry_body(r, reader, arg)
     if ebody < 0 { return }
-    // Boxing a payload into its Option or a field queues the typedef of its box, which must
-    // print before the readers that use it.
+    // A read's Result, and the box of a payload in its Option or a field, queue typedefs
+    // that must print before the readers that use them.
     print_typedef_blocks(layout_take_typedefs())
     print_fn(false, ret, reader, reader_params, false, rbody)
     print_fn(false, ret, entry, entry_params, false, ebody)
 }
 
-// An err member layout would box is a struct, and a Str never is, so a boxed answer
-// means the Result is not the one typecheck gave from_json.
 fn de_reader_of(tid: Int, span: Int) -> DeReader ! Diag.Report {
-    let result = make_result_type(tid, TYPE_STR)
+    let jv = tc_std_json_tid("JsonValue")
+    let jerr = tc_std_json_tid("JsonError")
+    let refused_reader = DeReader { result: -1, carrier: layout_of(TYPE_VOID, Position.Return), jv: -1, jerr: -1,
+        opt: -1, opt_rec: layout_of(TYPE_VOID, Position.Local), strs: "", ints: "", bools: "", ok: false }
+    if jv < 0 || jerr < 0 {
+        derive_ice(span, "std.json declares no JsonValue or JsonError for a derived reader to use")
+        return refused_reader
+    }
+    let result = make_result_type(tid, jerr)
+    let opt = make_option_type(jv)
+    let _rd = ensure_typedef_for(result)
+    let _od = ensure_typedef_for(opt)
     let carrier = layout_of(result, Position.Return)
+    let opt_rec = layout_of(opt, Position.Local)
     let spelling = spelling_or_ice(carrier, "the Result from_json answers", span)
-    let err = carrier_member_layout(result, Slot.Inner2)
+    let os = spelling_or_ice(opt_rec, "a JSON node", span)
     let strs = str_spelling(span)
     let ints = int_spelling(span)
     let bools = bool_spelling(span)
-    let refused_reader = DeReader { result: -1, carrier: carrier, strs: "", ints: "", bools: "", ok: false }
-    let err_spelling = spelling_or_ice(err, "the err arm of the Result from_json answers", span)
-    if spelling == "" || err_spelling == "" || strs == "" || ints == "" || bools == "" { return refused_reader }
-    if err.slot_form == SlotForm.PointerBoxed {
-        derive_ice(span, "the err arm of the Result from_json answers is not a Str word")
-        return refused_reader
-    }
-    DeReader { result: result, carrier: carrier, strs: strs, ints: ints, bools: bools, ok: true }
+    if spelling == "" || os == "" || strs == "" || ints == "" || bools == "" { return refused_reader }
+    DeReader { result: result, carrier: carrier, jv: jv, jerr: jerr, opt: opt, opt_rec: opt_rec,
+        strs: strs, ints: ints, bools: bools, ok: true }
 }
 
 fn de_entry_body(r: DeReader, reader: Str, span: Int) -> Int ! Diag.Report {
-    let clear = cg_call_stdlib_symbol(span, de_json_module, "json_clear")
-    let parse = cg_call_stdlib_symbol(span, de_json_module, "json_parse")
-    let void_rec = layout_of(TYPE_VOID, Position.Return)
-    if clear == "" || parse == "" { return -1 }
-    let root = c_mint_local("jroot")
-    let input = ir_var_ref(TYPE_STR, span, r.strs, "input", str_form())
-    let parsed = ir_call_direct(TYPE_INT, span, r.ints, parse, int_form(), [input])
-    let failed = ir_binary(TYPE_BOOL, span, r.bools, "<", de_int_local(r, root, span), ir_const(TYPE_INT, span, r.ints, "0"))
-    let answer = ir_call_direct(r.result, span, r.carrier.c_spelling, reader, r.carrier.slot_form,
-        [de_int_local(r, root, span)])
+    let input = ir_var_ref(r.jv, span, layout_of(r.jv, Position.Param).c_spelling, de_input_param(),
+        layout_of(r.jv, Position.Param).slot_form)
+    let root = de_call(r, r.opt, "derived_some", [input], span)
+    if root < 0 { return -1 }
+    let got = c_mint_local("jr")
+    let call = ir_call_direct(r.result, span, r.carrier.c_spelling, reader, r.carrier.slot_form, [root])
+    let failed = de_failed(r, r.result, got, span)
+    let errm = carrier_member_layout(r.result, Slot.Inner2)
+    let err = x_unbox_payload(r.jerr, span, de_result_ref(r, r.result, got, span), errm,
+        layout_of(r.jerr, Position.Local), de_err_member)
+    if failed < 0 || err < 0 { return -1 }
+    let finished = de_call(r, r.jerr, "derived_finish", [err], span)
+    if finished < 0 { return -1 }
+    let answer = cg_expr_result_err_wrap(r.result, span, finished)
+    if answer < 0 { return -1 }
     ir_block(span, [
-        ir_expr_stmt(span, ir_call_direct(TYPE_VOID, span, void_rec.c_spelling, clear, void_rec.slot_form, [])),
-        ir_let(TYPE_INT, span, r.ints, root, int_form(), parsed),
-        ir_if(span, failed, de_fail(r, "JSON parse error", span), -1),
-        ir_return(span, answer),
+        ir_let(r.result, span, r.carrier.c_spelling, got, r.carrier.slot_form, call),
+        ir_if(span, failed, ir_block(span, [ir_return(span, answer)]), -1),
+        ir_return(span, de_result_ref(r, r.result, got, span)),
     ])
-}
-
-fn de_int_local(r: DeReader, name: Str, span: Int) -> Int {
-    ir_var_ref(TYPE_INT, span, r.ints, name, int_form())
 }
 
 fn de_str_const(r: DeReader, text: Str, span: Int) -> Int {
     ir_const(TYPE_STR, span, r.strs, c_str_const(text))
 }
 
-fn de_err(r: DeReader, message: Int, span: Int) -> Int {
-    ir_return(span, ir_carrier_wrap(r.result, span, r.carrier.c_spelling, de_err_member,
-        ir_const(TYPE_INT, span, r.ints, de_tag_err), message))
+fn de_node_ref(r: DeReader, name: Str, span: Int) -> Int {
+    ir_var_ref(r.opt, span, r.opt_rec.c_spelling, name, r.opt_rec.slot_form)
 }
 
-fn de_fail(r: DeReader, text: Str, span: Int) -> Int {
-    ir_block(span, [de_err(r, de_str_const(r, text, span), span)])
-}
-
-fn de_ok(r: DeReader, value: Int, span: Int) -> Int {
-    ir_return(span, ir_carrier_wrap(r.result, span, r.carrier.c_spelling, de_ok_member,
-        ir_const(TYPE_INT, span, r.ints, de_tag_ok), value))
-}
-
-// A call into std.json that answers a word: a node index, a count, a JSON type or a flag.
-fn de_json_call(r: DeReader, name: Str, args: List[Int], span: Int) -> Int ! Diag.Report {
-    let symbol = cg_call_stdlib_symbol(span, de_json_module, name)
+// A call into std.json that answers a value of type `tid`. -1 after a refusal.
+fn de_call(_r: DeReader, tid: Int, name: Str, args: List[Int], span: Int) -> Int ! Diag.Report {
+    let symbol = cg_call_stdlib_symbol(span, json_module, name)
     if symbol == "" { return -1 }
-    ir_call_direct(TYPE_INT, span, r.ints, symbol, int_form(), args)
+    let rec = layout_of(tid, Position.Return)
+    let spelling = spelling_or_ice(rec, "the answer of std.json's `{name}`", span)
+    if spelling == "" { return -1 }
+    ir_call_direct(tid, span, spelling, symbol, rec.slot_form, args)
 }
 
-// A JSON type tag, read from std.json's own constant so the reader and the parser agree on
-// the numbering.
-fn de_json_tag(r: DeReader, name: Str, span: Int) -> Int ! Diag.Report {
-    for decl in cg_reg_global_decls() {
-        if node_name(decl) == name && cg_reg_module_of(decl) == de_json_module {
-            return ir_global_ref(TYPE_INT, span, r.ints, c_global_name(decl), int_form())
+fn de_result_ref(_r: DeReader, rtid: Int, local: Str, span: Int) -> Int {
+    let rec = layout_of(rtid, Position.Return)
+    ir_var_ref(rtid, span, rec.c_spelling, local, rec.slot_form)
+}
+
+// Whether the Result in `local` holds Err. -1 after a refusal.
+fn de_failed(r: DeReader, rtid: Int, local: Str, span: Int) -> Int {
+    ir_binary(TYPE_BOOL, span, r.bools, "!=", ir_carrier_tag(TYPE_INT, span, r.ints, de_result_ref(r, rtid, local, span)),
+        ir_const(TYPE_INT, span, r.ints, de_tag_ok))
+}
+
+// The return of the JsonError `e` from the read `what`. Each step the read took below the
+// reader's node goes onto the error's path, the innermost first.
+fn de_err(r: DeReader, what: DeSubject, e: Int, span: Int) -> Int ! Diag.Report {
+    let mut err = e
+    let mut i = what.steps.len() - 1
+    while i >= 0 {
+        let step = what.steps.get(i).unwrap()
+        err = if step.index == "" {
+            de_call(r, r.jerr, "derived_under_key", [err, de_str_const(r, step.key, span)], span)
+        } else {
+            de_call(r, r.jerr, "derived_under_index", [err, ir_var_ref(TYPE_INT, span, r.ints, step.index, int_form())], span)
         }
+        if err < 0 { return -1 }
+        i = i - 1
     }
-    derive_ice(span, "std.json declares no `{name}` for a derived reader to compare against")
-    -1
+    let answer = cg_expr_result_err_wrap(r.result, span, err)
+    if answer < 0 { return -1 }
+    ir_return(span, answer)
 }
 
-// The guard a node passes before it is read: its JSON type is one of `tags`. A missing
-// key reads as node -1, whose type is -1, so this one check also refuses a missing field.
-fn de_guard(r: DeReader, node: Str, tags: List[Str], what: DeSubject, span: Int) -> Int ! Diag.Report {
-    let mut cond = -1
-    for tag in tags {
-        let t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-        let want = de_json_tag(r, tag, span)
-        if t < 0 || want < 0 { return -1 }
-        let differs = ir_binary(TYPE_BOOL, span, r.bools, "!=", t, want)
-        cond = if cond < 0 { differs } else { ir_binary(TYPE_BOOL, span, r.bools, "&&", cond, differs) }
-    }
-    ir_if(span, cond, de_fail(r, "{de_subject_runtime(what)} is missing or holds the wrong JSON type", span), -1)
+fn de_fail(r: DeReader, what: DeSubject, text: Str, span: Int) -> Int ! Diag.Report {
+    let e = de_call(r, r.jerr, "derived_fail", [de_str_const(r, text, span)], span)
+    if e < 0 { return -1 }
+    de_err(r, what, e, span)
+}
+
+fn de_ok(r: DeReader, value: Int, span: Int) -> Int ! Diag.Report {
+    let answer = cg_expr_result_ok_wrap(r.result, span, value)
+    if answer < 0 { return -1 }
+    ir_return(span, answer)
+}
+
+// The value of `call`, a read that answers Result[vtid, JsonError]. An Err is passed up
+// with the steps of `what` on its path.
+fn de_try(r: DeReader, what: DeSubject, vtid: Int, call: Int, span: Int) -> DeRead ! Diag.Report {
+    if call < 0 { return de_refused() }
+    let rtid = make_result_type(vtid, r.jerr)
+    let _td = ensure_typedef_for(rtid)
+    let rec = layout_of(rtid, Position.Return)
+    if spelling_or_ice(rec, "the Result of a JSON read", span) == "" { return de_refused() }
+    let got = c_mint_local("jr")
+    let failed = de_failed(r, rtid, got, span)
+    let err = x_unbox_payload(r.jerr, span, de_result_ref(r, rtid, got, span), carrier_member_layout(rtid, Slot.Inner2),
+        layout_of(r.jerr, Position.Local), de_err_member)
+    let value = x_unbox_payload(vtid, span, de_result_ref(r, rtid, got, span), carrier_member_layout(rtid, Slot.Inner1),
+        layout_of(vtid, Position.Local), de_ok_member)
+    if err < 0 || value < 0 { return de_refused() }
+    let pass_up = de_err(r, what, err, span)
+    if pass_up < 0 { return de_refused() }
+    let pre = [ir_let(rtid, span, rec.c_spelling, got, rec.slot_form, call), ir_if(span, failed, ir_block(span, [pass_up]), -1)]
+    DeRead { pre: pre, value: value, ok: true }
 }
 
 // ── One value read back ──────────────────────────────────────────────────
 
-// Each kind Serialize writes, read back from the node the local `node` names. A kind with
+// Each kind Serialize writes, read back from the node the local `node` holds. A kind with
 // no reader is refused rather than given a zero, which would parse and then lie.
 fn de_read(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
     let k = tc_tid_kind(tc_resolve(ftid))
-    if k == TyKind.Str { return de_read_leaf(r, "JSON_STRING", "json_as_str", TYPE_STR, r.strs, node, what, span) }
-    if k == TyKind.Int { return de_read_leaf(r, "JSON_INT", "json_as_int", TYPE_INT, r.ints, node, what, span) }
-    if k == TyKind.Bool { return de_read_bool(r, node, what, span) }
-    if k == TyKind.Char { return de_read_char(r, node, what, span) }
+    if k == TyKind.Str { return de_read_leaf(r, TYPE_STR, "derived_read_str", node, what, span) }
+    if k == TyKind.Int { return de_read_leaf(r, TYPE_INT, "derived_read_int", node, what, span) }
+    if k == TyKind.Bool { return de_read_leaf(r, TYPE_BOOL, "derived_read_bool", node, what, span) }
+    if k == TyKind.Char { return de_read_leaf(r, TYPE_CHAR, "derived_read_char", node, what, span) }
+    if k == TyKind.Float { return de_read_leaf(r, TYPE_FLOAT, "derived_read_float", node, what, span) }
     let sized = de_sized_range(k)
     if sized.ty != "" { return de_read_sized(r, ftid, sized, node, what, span) }
-    if k == TyKind.Float { return de_read_float(r, node, what, span) }
     if k == TyKind.Struct || k == TyKind.Enum { return de_read_nested(r, ftid, node, what, span) }
     if k == TyKind.List { return de_read_list(r, ftid, node, what, span) }
     if k == TyKind.Option { return de_read_option(r, ftid, node, what, span) }
@@ -2801,13 +2987,11 @@ fn de_read(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeR
     de_refused()
 }
 
-fn de_read_leaf(r: DeReader, tag: Str, reader: Str, tid: Int, spelling: Str, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
-    let guard = de_guard(r, node, [tag], what, span)
-    let symbol = cg_call_stdlib_symbol(span, de_json_module, reader)
-    if guard < 0 || symbol == "" { return de_refused() }
-    let form = layout_of(tid, Position.Local).slot_form
-    let value = ir_call_direct(tid, span, spelling, symbol, form, [de_int_local(r, node, span)])
-    DeRead { pre: [guard], value: value, ok: true }
+// A reader of std.json's that takes the node and the subject its message names.
+fn de_read_leaf(r: DeReader, vtid: Int, reader: Str, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
+    let call = de_call(r, make_result_type(vtid, r.jerr), reader,
+        [de_node_ref(r, node, span), de_str_const(r, de_subject_runtime(what), span)], span)
+    de_try(r, what, vtid, call, span)
 }
 
 // The range a sized integer reads back (§3.6.2 *Built-in Types in JSON*). `ty` is "" for
@@ -2830,73 +3014,24 @@ fn de_sized_range(k: TyKind) -> DeSized {
     }
 }
 
-// A reader whose accept test and message std.json gives: `fits` answers 1 for a node the
-// type accepts, and `error` builds the message for any other node, an absent key too.
-fn de_checked(r: DeReader, fits: Str, fits_args: List[Int], error: Str, error_args: List[Int], span: Int) -> Int ! Diag.Report {
-    let ok = de_json_call(r, fits, fits_args, span)
-    let symbol = cg_call_stdlib_symbol(span, de_json_module, error)
-    if ok < 0 || symbol == "" { return -1 }
-    let srec = layout_of(TYPE_STR, Position.Local)
-    let message = ir_call_direct(TYPE_STR, span, r.strs, symbol, srec.slot_form, error_args)
-    let rejects = ir_binary(TYPE_BOOL, span, r.bools, "==", ok, ir_const(TYPE_INT, span, r.ints, "0"))
-    ir_if(span, rejects, ir_block(span, [de_err(r, message, span)]), -1)
-}
-
-// A sized integer reads only a JSON integer in its range. No input wraps or truncates.
+// A sized integer reads only a JSON integer in its range, so the narrowing cast keeps every
+// value it is given.
 fn de_read_sized(r: DeReader, ftid: Int, range: DeSized, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
-    let lo = ir_const(TYPE_INT, span, r.ints, "{range.lo}LL")
-    let hi = ir_const(TYPE_INT, span, r.ints, "{range.hi}LL")
-    let guard = de_checked(r, "json_int_fits", [de_int_local(r, node, span), lo, hi], "json_int_range_error",
-        [de_int_local(r, node, span), ir_const(TYPE_INT, span, r.ints, "{range.lo}LL"), ir_const(TYPE_INT, span, r.ints, "{range.hi}LL"),
-            de_str_const(r, range.ty, span), de_str_const(r, de_subject_runtime(what), span)], span)
-    let whole = de_json_call(r, "json_as_int", [de_int_local(r, node, span)], span)
-    let rec = layout_of(ftid, Position.Local)
-    let spelling = spelling_or_ice(rec, range.ty, span)
-    if guard < 0 || whole < 0 || spelling == "" { return de_refused() }
-    DeRead { pre: [guard], value: ir_cast(ftid, span, spelling, whole), ok: true }
+    let call = de_call(r, make_result_type(TYPE_INT, r.jerr), "derived_read_sized", [
+        de_node_ref(r, node, span),
+        ir_const(TYPE_INT, span, r.ints, "{range.lo}LL"),
+        ir_const(TYPE_INT, span, r.ints, "{range.hi}LL"),
+        de_str_const(r, range.ty, span),
+        de_str_const(r, de_subject_runtime(what), span),
+    ], span)
+    let whole = de_try(r, what, TYPE_INT, call, span)
+    let spelling = spelling_or_ice(layout_of(ftid, Position.Local), range.ty, span)
+    if !whole.ok || spelling == "" { return de_refused() }
+    DeRead { pre: whole.pre, value: ir_cast(ftid, span, spelling, whole.value), ok: true }
 }
 
-// A Char reads only a JSON string of exactly one scalar value.
-fn de_read_char(r: DeReader, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
-    let guard = de_checked(r, "json_char_fits", [de_int_local(r, node, span)], "json_char_error",
-        [de_int_local(r, node, span), de_str_const(r, de_subject_runtime(what), span)], span)
-    let symbol = cg_call_stdlib_symbol(span, de_json_module, "json_as_char")
-    let rec = layout_of(TYPE_CHAR, Position.Local)
-    let spelling = spelling_or_ice(rec, "Char", span)
-    if guard < 0 || symbol == "" || spelling == "" { return de_refused() }
-    let value = ir_call_direct(TYPE_CHAR, span, spelling, symbol, rec.slot_form, [de_int_local(r, node, span)])
-    DeRead { pre: [guard], value: value, ok: true }
-}
-
-// std.json answers a Bool as a word, so the reader turns it into the language's Bool.
-fn de_read_bool(r: DeReader, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
-    let guard = de_guard(r, node, ["JSON_BOOL"], what, span)
-    let flag = de_json_call(r, "json_as_bool", [de_int_local(r, node, span)], span)
-    if guard < 0 || flag < 0 { return de_refused() }
-    let value = ir_binary(TYPE_BOOL, span, r.bools, "!=", flag, ir_const(TYPE_INT, span, r.ints, "0"))
-    DeRead { pre: [guard], value: value, ok: true }
-}
-
-// JSON has one number type, so a Float field accepts a whole number too. std.json keeps a
-// whole number as an Int node and answers 0.0 for it as a Float, so that node is read as
-// an Int and widened.
-fn de_read_float(r: DeReader, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
-    let guard = de_guard(r, node, ["JSON_FLOAT", "JSON_INT"], what, span)
-    let as_float = cg_call_stdlib_symbol(span, de_json_module, "json_as_float")
-    let t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-    let whole_tag = de_json_tag(r, "JSON_INT", span)
-    let whole = de_json_call(r, "json_as_int", [de_int_local(r, node, span)], span)
-    let frec = layout_of(TYPE_FLOAT, Position.Local)
-    let fs = spelling_or_ice(frec, "Float", span)
-    if guard < 0 || as_float == "" || t < 0 || whole_tag < 0 || whole < 0 || fs == "" { return de_refused() }
-    let is_whole = ir_binary(TYPE_BOOL, span, r.bools, "==", t, whole_tag)
-    let fraction = ir_call_direct(TYPE_FLOAT, span, fs, as_float, frec.slot_form, [de_int_local(r, node, span)])
-    let value = ir_select(TYPE_FLOAT, span, fs, frec.slot_form, is_whole, ir_cast(TYPE_FLOAT, span, fs, whole), fraction)
-    DeRead { pre: [guard], value: value, ok: true }
-}
-
-// A nested type is read by its own node reader, and its error is passed up unchanged so
-// the message still names the field that failed.
+// A nested type is read by its own node reader, and its error gains this read's steps on
+// the way out, so the path names every key and index down to the value that failed.
 fn de_read_nested(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
     let fdecl = tc_tid_decl_node(ftid)
     if fdecl < 0 || fdecl == DECL_NODE_AMBIGUOUS {
@@ -2914,30 +3049,18 @@ fn de_read_nested(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
         not_built(span, "{refusal}, which {de_subject_code(what)} would have to call")
         return de_refused()
     }
-    let inner = de_reader_of(ftid, span)
-    let okm = carrier_member_layout(inner.result, Slot.Inner1)
-    let errm = carrier_member_layout(inner.result, Slot.Inner2)
-    if !inner.ok { return de_refused() }
-    if spelling_or_ice(okm, "the ok arm of the Result from_json answers", span) == "" { return de_refused() }
-    let got = c_mint_local("jn")
-    let call = ir_call_direct(inner.result, span, inner.carrier.c_spelling, c_derived_method_symbol(ftid, "from_json_node"),
-        inner.carrier.slot_form, [de_int_local(r, node, span)])
-    let bind = ir_let(inner.result, span, inner.carrier.c_spelling, got, inner.carrier.slot_form, call)
-    let held = ir_var_ref(inner.result, span, inner.carrier.c_spelling, got, inner.carrier.slot_form)
-    let failed = ir_binary(TYPE_BOOL, span, r.bools, "!=", ir_carrier_tag(TYPE_INT, span, r.ints, held),
-        ir_const(TYPE_INT, span, r.ints, de_tag_ok))
-    let again = ir_var_ref(inner.result, span, inner.carrier.c_spelling, got, inner.carrier.slot_form)
-    let message = ir_carrier_unwrap(TYPE_STR, span, errm.c_spelling, de_err_member, errm.slot_form, again)
-    let pass_up = ir_if(span, failed, ir_block(span, [de_err(r, message, span)]), -1)
-    let last = ir_var_ref(inner.result, span, inner.carrier.c_spelling, got, inner.carrier.slot_form)
-    let value = ir_carrier_unwrap(ftid, span, okm.c_spelling, de_ok_member, okm.slot_form, last)
-    DeRead { pre: [bind, pass_up], value: value, ok: true }
+    let rtid = make_result_type(ftid, r.jerr)
+    let rec = layout_of(rtid, Position.Return)
+    if spelling_or_ice(rec, "the Result from_json answers", span) == "" { return de_refused() }
+    let call = ir_call_direct(rtid, span, rec.c_spelling, c_derived_method_symbol(ftid, "from_json_node"),
+        rec.slot_form, [de_node_ref(r, node, span)])
+    de_try(r, what, ftid, call, span)
 }
 
 // An option reads `null` as None and any other value as the payload's read in Some
-// (§3.6.2 *Type Mapping*). An absent key is node -1, whose JSON type is -1, and it reads as
-// `null` (*Missing and Extra Keys*). The payload's guards run only when a value is present,
-// so a value of the wrong JSON type is an error, not None.
+// (§3.6.2 *Type Mapping*). An absent key reads as `null` (*Missing and Extra Keys*). The
+// payload's reads run only when a value is present, so a value of the wrong JSON type is an
+// error, not None.
 fn de_read_option(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
     let inner = child_tid(ftid, Slot.Inner1)
     if inner < 0 {
@@ -2951,12 +3074,8 @@ fn de_read_option(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
     if !read.ok { return de_refused() }
     let some = cg_expr_option_wrap(ftid, span, read.value)
     let none = cg_expr_option_none(ftid, span, crec)
-    let t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-    let null_tag = de_json_tag(r, "JSON_NULL", span)
-    if some < 0 || none < 0 || t < 0 || null_tag < 0 { return de_refused() }
-    // std.json numbers `null` 0 and every value tag above it, and an absent node is -1, so
-    // one compare finds a value that is present and not `null`.
-    let present = ir_binary(TYPE_BOOL, span, r.bools, ">", t, null_tag)
+    let present = de_call(r, TYPE_BOOL, "derived_present", [de_node_ref(r, node, span)], span)
+    if some < 0 || none < 0 || present < 0 { return de_refused() }
     let o = c_mint_local("jo")
     let mut fill = read.pre
     fill.push(ir_assign(span, ir_var_ref(ftid, span, cs, o, crec.slot_form), some))
@@ -2965,10 +3084,9 @@ fn de_read_option(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
 }
 
 // A result is an object with exactly one entry, whose key is "Ok" or "Err" in that case
-// (§3.6.2 *Option and Result in JSON*). Two entries are an error even when the keys are
-// equal, so the count is checked before either key is looked up. Each arm's guards run
-// only on that arm, and an error from the payload is passed up as it is. An absent key is
-// the missing-field error (*Missing and Extra Keys*), not the error for a wrong shape.
+// (§3.6.2 *Option and Result in JSON*). std.json checks the shape and answers which arm it
+// holds; each arm's reads run only on that arm. An absent key is the missing-field error
+// (*Missing and Extra Keys*), not the error for a wrong shape.
 fn de_read_result(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
     let ok_tid = child_tid(ftid, Slot.Inner1)
     let err_tid = child_tid(ftid, Slot.Inner2)
@@ -2979,47 +3097,35 @@ fn de_read_result(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
     let crec = layout_of(ftid, Position.Local)
     let cs = spelling_or_ice(crec, de_subject_code(what), span)
     if cs == "" { return de_refused() }
-    let refusal = "{de_subject_runtime(what)} expected an object with exactly one key, \"Ok\" or \"Err\" (case matters)"
-    let absent_t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-    let t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-    let object_tag = de_json_tag(r, "JSON_OBJECT", span)
-    let count = de_json_call(r, "json_len", [de_int_local(r, node, span)], span)
-    let ok_node = c_mint_local("jk")
-    let err_node = c_mint_local("jk")
-    let ok_get = de_json_call(r, "json_get", [de_int_local(r, node, span), de_str_const(r, "Ok", span)], span)
-    let err_get = de_json_call(r, "json_get", [de_int_local(r, node, span), de_str_const(r, "Err", span)], span)
-    let ok_read = de_read(r, ok_tid, ok_node, DeSubject { lead: "the Ok value of {what.lead}", name: what.name }, span)
-    if !ok_read.ok { return de_refused() }
-    let err_read = de_read(r, err_tid, err_node, DeSubject { lead: "the Err value of {what.lead}", name: what.name }, span)
-    if !err_read.ok { return de_refused() }
-    let ok_value = cg_expr_result_ok_wrap(ftid, span, ok_read.value)
-    let err_value = cg_expr_result_err_wrap(ftid, span, err_read.value)
-    if absent_t < 0 || t < 0 || object_tag < 0 || count < 0 || ok_get < 0 || err_get < 0 || ok_value < 0 || err_value < 0 {
-        return de_refused()
-    }
-    let absent = ir_binary(TYPE_BOOL, span, r.bools, "<", absent_t, ir_const(TYPE_INT, span, r.ints, "0"))
-    let not_one = ir_binary(TYPE_BOOL, span, r.bools, "||",
-        ir_binary(TYPE_BOOL, span, r.bools, "!=", t, object_tag),
-        ir_binary(TYPE_BOOL, span, r.bools, "!=", count, ir_const(TYPE_INT, span, r.ints, "1")))
+    let arm = de_try(r, what, TYPE_BOOL, de_call(r, make_result_type(TYPE_BOOL, r.jerr), "derived_read_result_arm",
+        [de_node_ref(r, node, span), de_str_const(r, de_subject_runtime(what), span)], span), span)
+    if !arm.ok { return de_refused() }
     let o = c_mint_local("jr")
-    let mut ok_fill = ok_read.pre
-    ok_fill.push(ir_assign(span, ir_var_ref(ftid, span, cs, o, crec.slot_form), ok_value))
-    let no_err = ir_binary(TYPE_BOOL, span, r.bools, "<", de_int_local(r, err_node, span), ir_const(TYPE_INT, span, r.ints, "0"))
-    let mut err_fill = [
-        ir_let(TYPE_INT, span, r.ints, err_node, int_form(), err_get),
-        ir_if(span, no_err, de_fail(r, refusal, span), -1),
-    ]
-    for s in err_read.pre { err_fill.push(s) }
-    err_fill.push(ir_assign(span, ir_var_ref(ftid, span, cs, o, crec.slot_form), err_value))
-    let has_ok = ir_binary(TYPE_BOOL, span, r.bools, ">=", de_int_local(r, ok_node, span), ir_const(TYPE_INT, span, r.ints, "0"))
-    let pre = [
-        ir_if(span, absent, de_fail(r, "{de_subject_runtime(what)} is missing", span), -1),
-        ir_if(span, not_one, de_fail(r, refusal, span), -1),
-        ir_let(ftid, span, cs, o, crec.slot_form, -1),
-        ir_let(TYPE_INT, span, r.ints, ok_node, int_form(), ok_get),
-        ir_if(span, has_ok, ir_block(span, ok_fill), ir_block(span, err_fill)),
-    ]
+    let ok_fill = de_result_arm(r, ftid, ok_tid, node, true, DeSubject { lead: "the Ok value of {what.lead}", name: what.name, steps: what.steps }, o, span)
+    let err_fill = de_result_arm(r, ftid, err_tid, node, false, DeSubject { lead: "the Err value of {what.lead}", name: what.name, steps: what.steps }, o, span)
+    if ok_fill.len() == 0 || err_fill.len() == 0 { return de_refused() }
+    let mut pre = arm.pre
+    pre.push(ir_let(ftid, span, cs, o, crec.slot_form, -1))
+    pre.push(ir_if(span, arm.value, ir_block(span, ok_fill), ir_block(span, err_fill)))
     DeRead { pre: pre, value: ir_var_ref(ftid, span, cs, o, crec.slot_form), ok: true }
+}
+
+// The statements that read the Ok arm (`is_ok`) or the Err arm of a Result into the local
+// `o`. Empty after a refusal.
+fn de_result_arm(r: DeReader, ftid: Int, ptid: Int, node: Str, is_ok: Bool, what: DeSubject, o: Str, span: Int) -> List[Int] ! Diag.Report {
+    let key = if is_ok { "Ok" } else { "Err" }
+    let crec = layout_of(ftid, Position.Local)
+    let held = c_mint_local("jk")
+    let get = de_call(r, r.opt, "derived_get", [de_node_ref(r, node, span), de_str_const(r, key, span)], span)
+    if get < 0 { return [] }
+    let read = de_read(r, ptid, held, what, span)
+    if !read.ok { return [] }
+    let value = if is_ok { cg_expr_result_ok_wrap(ftid, span, read.value) } else { cg_expr_result_err_wrap(ftid, span, read.value) }
+    if value < 0 { return [] }
+    let mut fill = [ir_let(r.opt, span, r.opt_rec.c_spelling, held, r.opt_rec.slot_form, get)]
+    for s in read.pre { fill.push(s) }
+    fill.push(ir_assign(span, ir_var_ref(ftid, span, crec.c_spelling, o, crec.slot_form), value))
+    fill
 }
 
 // A list is built from a JSON array one element at a time. Each element is stored through
@@ -3032,43 +3138,39 @@ fn de_read_list(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -
     }
     let lrec = layout_of(ftid, Position.Local)
     let ls = spelling_or_ice(lrec, de_subject_code(what), span)
-    let guard = de_guard(r, node, ["JSON_ARRAY"], what, span)
-    let count = de_json_call(r, "json_len", [de_int_local(r, node, span)], span)
-    if ls == "" || guard < 0 || count < 0 { return de_refused() }
+    let count = de_try(r, what, TYPE_INT, de_call(r, make_result_type(TYPE_INT, r.jerr), "derived_read_array_len",
+        [de_node_ref(r, node, span), de_str_const(r, de_subject_runtime(what), span)], span), span)
+    if ls == "" || !count.ok { return de_refused() }
     let names = ListWalk { list: c_mint_local("jl"), carry: c_mint_local("jl"), index: c_mint_local("jl"),
         lspelling: ls, lform: lrec.slot_form, strs: r.strs, ints: r.ints }
     let step = de_list_step(r, names, ftid, etid, node, what, span)
     if step < 0 { return de_refused() }
     let fresh = ir_call_runtime(ftid, span, ls, cg_call_container_ctor(ftid), lrec.slot_form, [])
-    let pre = [
-        guard,
-        ir_let(ftid, span, ls, names.list, lrec.slot_form, fresh),
-        ir_let(TYPE_INT, span, r.ints, names.carry, int_form(), count),
-        ir_let(TYPE_INT, span, r.ints, names.index, int_form(), ir_const(TYPE_INT, span, r.ints, "0")),
-        ir_loop(span, step),
-    ]
+    let mut pre = count.pre
+    pre.push(ir_let(ftid, span, ls, names.list, lrec.slot_form, fresh))
+    pre.push(ir_let(TYPE_INT, span, r.ints, names.carry, int_form(), count.value))
+    pre.push(ir_let(TYPE_INT, span, r.ints, names.index, int_form(), ir_const(TYPE_INT, span, r.ints, "0")))
+    pre.push(ir_loop(span, step))
     DeRead { pre: pre, value: ir_var_ref(ftid, span, ls, names.list, lrec.slot_form), ok: true }
 }
 
 // One pass of the build: stop at the count, read the element node, store what it holds.
 fn de_list_step(r: DeReader, names: ListWalk, ftid: Int, etid: Int, node: Str, what: DeSubject, span: Int) -> Int ! Diag.Report {
-    let more = ir_binary(TYPE_BOOL, span, r.bools, "<", ser_index(names, span), de_int_local(r, names.carry, span))
+    let more = ir_binary(TYPE_BOOL, span, r.bools, "<", ser_index(names, span), ir_var_ref(TYPE_INT, span, r.ints, names.carry, int_form()))
     let stop = ir_if(span, ir_unary(TYPE_BOOL, span, r.bools, "!", more), ir_block(span, [ir_break(span)]), -1)
     let el = c_mint_local("je")
-    let elem_node = de_json_call(r, "json_at", [de_int_local(r, node, span), ser_index(names, span)], span)
+    let elem_node = de_call(r, r.opt, "derived_at", [de_node_ref(r, node, span), ser_index(names, span)], span)
     if elem_node < 0 { return -1 }
-    let read = de_read(r, etid, el, DeSubject { lead: "an element of {what.lead}", name: what.name }, span)
+    let item = de_step(what, "an element of {what.lead}", DeStep { key: "", index: names.index })
+    let read = de_read(r, etid, el, item, span)
     if !read.ok { return -1 }
-    let slot = cg_call_element_to_slot(span, etid, read.value)
-    let void_rec = layout_of(TYPE_VOID, Position.Return)
-    if slot < 0 { return -1 }
-    let mut stmts = [stop, ir_let(TYPE_INT, span, r.ints, el, int_form(), elem_node)]
+    let mut stmts = [stop, ir_let(r.opt, span, r.opt_rec.c_spelling, el, r.opt_rec.slot_form, elem_node)]
     for s in read.pre { stmts.push(s) }
     let list = ir_var_ref(ftid, span, names.lspelling, names.list, names.lform)
-    stmts.push(ir_expr_stmt(span, ir_call_runtime(TYPE_VOID, span, void_rec.c_spelling,
-        c_runtime_helper("list_push"), void_rec.slot_form, [list, slot])))
-    let next = ir_binary(TYPE_INT, span, r.ints, "+", ser_index(names, span), ir_const(TYPE_INT, span, r.ints, "1"))
-    stmts.push(ir_assign(span, ser_index(names, span), next))
+    let push = list_push_stmt(list, etid, read.value, span)
+    if push < 0 { return -1 }
+    stmts.push(push)
+    stmts.push(join_next(names, span))
     ir_block(span, stmts)
 }
 
@@ -3090,20 +3192,20 @@ fn de_reader_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
     -1
 }
 
-// One named member of the object node `idx`, read into its own local. The local is what
+// One named member of the reader's object node, read into its own local. The local is what
 // the value is built from, so each member is read exactly once.
 fn de_member(r: DeReader, owner_tid: Int, ftid: Int, name: Str, span: Int) -> DeRead ! Diag.Report {
     let frec = field_layout_of(owner_tid, ftid)
     if field_refused(frec, name, span) { return de_refused() }
     let vrec = layout_of(ftid, Position.Local)
     let vs = spelling_or_ice(vrec, "field `{name}`", span)
-    let found = de_json_call(r, "json_get", [de_int_local(r, "idx", span), de_str_const(r, name, span)], span)
+    let found = de_call(r, r.opt, "derived_get", [de_node_ref(r, de_node_param(), span), de_str_const(r, name, span)], span)
     if vs == "" || found < 0 { return de_refused() }
     let node = c_mint_local("jf")
-    let read = de_read(r, ftid, node, DeSubject { lead: "field", name: name }, span)
+    let read = de_read(r, ftid, node, DeSubject { lead: "field", name: name, steps: [DeStep { key: name, index: "" }] }, span)
     if !read.ok { return de_refused() }
     let held = c_mint_local("jv")
-    let mut pre = [ir_let(TYPE_INT, span, r.ints, node, int_form(), found)]
+    let mut pre = [ir_let(r.opt, span, r.opt_rec.c_spelling, node, r.opt_rec.slot_form, found)]
     for s in read.pre { pre.push(s) }
     pre.push(ir_let(ftid, span, vs, held, vrec.slot_form, read.value))
     let value = cg_expr_field_stored(ftid, span, frec, ir_var_ref(ftid, span, vs, held, vrec.slot_form))
@@ -3122,7 +3224,9 @@ fn de_struct_body(tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
         for s in m.pre { stmts.push(s) }
         values.push(m.value)
     }
-    stmts.push(de_ok(r, ir_struct_new(tid, span, spelling, values), span))
+    let done = de_ok(r, ir_struct_new(tid, span, spelling, values), span)
+    if done < 0 { return -1 }
+    stmts.push(done)
     ir_block(span, stmts)
 }
 
@@ -3130,28 +3234,22 @@ fn de_struct_body(tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
 fn de_ordinal_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
     let slots = variant_slots(decl)
     let spelling = spelling_or_ice(layout_of(tid, Position.Local), node_name(decl), span)
-    let guard = de_guard(r, "idx", ["JSON_STRING"], DeSubject { lead: "the enum", name: node_name(decl) }, span)
-    let text = de_json_str(r, "idx", span)
-    if spelling == "" || guard < 0 || text < 0 { return -1 }
-    let name = c_mint_local("js")
-    let mut stmts = [guard, ir_let(TYPE_STR, span, r.strs, name, str_form(), text)]
+    let top = de_top("the enum", node_name(decl))
+    let text = de_read_leaf(r, TYPE_STR, "derived_read_str", de_node_param(), top, span)
+    if spelling == "" || !text.ok { return -1 }
+    let mut arms: List[Int] = []
+    let mut names: List[Str] = []
     let mut i = 0
     while i < slots.len() {
         let vnode = variant_decl_node(decl, slots.get(i).unwrap(), i, span)
         if vnode < 0 { return -1 }
-        let value = ir_const(tid, span, spelling, c_variant_discriminant(tid, vnode))
-        stmts.push(ir_if(span, de_names(r, name, json_variant_name(vnode), span),
-            ir_block(span, [de_ok(r, value, span)]), -1))
+        let done = de_ok(r, ir_const(tid, span, spelling, c_variant_discriminant(tid, vnode)), span)
+        if done < 0 { return -1 }
+        arms.push(ir_block(span, [done]))
+        names.push(json_variant_name(vnode))
         i = i + 1
     }
-    stmts.push(ir_block(span, [de_err(r, de_str_const(r, "unknown enum variant", span), span)]))
-    ir_block(span, stmts)
-}
-
-fn de_json_str(r: DeReader, node: Str, span: Int) -> Int ! Diag.Report {
-    let symbol = cg_call_stdlib_symbol(span, de_json_module, "json_as_str")
-    if symbol == "" { return -1 }
-    ir_call_direct(TYPE_STR, span, r.strs, symbol, str_form(), [de_int_local(r, node, span)])
+    de_name_switch(r, top, text, arms, names, span)
 }
 
 fn de_names(r: DeReader, local: Str, text: Str, span: Int) -> Int {
@@ -3164,15 +3262,12 @@ fn de_names(r: DeReader, local: Str, text: Str, span: Int) -> Int {
 // the variant, so no payload can be read before the variant is known.
 fn de_tagged_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
     let slots = variant_slots(decl)
-    let found = de_json_call(r, "json_get", [de_int_local(r, "idx", span), de_str_const(r, "type", span)], span)
-    if found < 0 { return -1 }
-    let node = c_mint_local("jt")
-    let name = c_mint_local("js")
-    let guard = de_type_key_guard(r, node, span)
-    let text = de_json_str(r, node, span)
-    if guard < 0 || text < 0 { return -1 }
-    let mut stmts = [ir_let(TYPE_INT, span, r.ints, node, int_form(), found), guard,
-        ir_let(TYPE_STR, span, r.strs, name, str_form(), text)]
+    let top = de_top("the enum", node_name(decl))
+    let text = de_try(r, top, TYPE_STR, de_call(r, make_result_type(TYPE_STR, r.jerr), "derived_read_variant",
+        [de_node_ref(r, de_node_param(), span)], span), span)
+    if !text.ok { return -1 }
+    let mut arms: List[Int] = []
+    let mut names: List[Str] = []
     let mut i = 0
     while i < slots.len() {
         let slot = slots.get(i).unwrap()
@@ -3180,18 +3275,28 @@ fn de_tagged_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
         if vnode < 0 { return -1 }
         let arm = de_variant_block(tid, slot, vnode, r, span)
         if arm < 0 { return -1 }
-        stmts.push(ir_if(span, de_names(r, name, node_name(vnode), span), arm, -1))
+        arms.push(arm)
+        names.push(node_name(vnode))
         i = i + 1
     }
-    stmts.push(ir_block(span, [de_err(r, de_str_const(r, "unknown enum variant", span), span)]))
-    ir_block(span, stmts)
+    de_name_switch(r, top, text, arms, names, span)
 }
 
-fn de_type_key_guard(r: DeReader, node: Str, span: Int) -> Int ! Diag.Report {
-    let t = de_json_call(r, "json_type", [de_int_local(r, node, span)], span)
-    let want = de_json_tag(r, "JSON_STRING", span)
-    if t < 0 || want < 0 { return -1 }
-    ir_if(span, ir_binary(TYPE_BOOL, span, r.bools, "!=", t, want), de_fail(r, "missing type discriminator", span), -1)
+// The variant whose JSON name the string `text` holds, as `arms` builds it, or the unknown
+// variant error.
+fn de_name_switch(r: DeReader, top: DeSubject, text: DeRead, arms: List[Int], names: List[Str], span: Int) -> Int ! Diag.Report {
+    let name = c_mint_local("js")
+    let mut stmts = text.pre
+    stmts.push(ir_let(TYPE_STR, span, r.strs, name, str_form(), text.value))
+    let mut i = 0
+    while i < arms.len() {
+        stmts.push(ir_if(span, de_names(r, name, names.get(i).unwrap(), span), arms.get(i).unwrap(), -1))
+        i = i + 1
+    }
+    let unknown = de_fail(r, top, "unknown enum variant", span)
+    if unknown < 0 { return -1 }
+    stmts.push(ir_block(span, [unknown]))
+    ir_block(span, stmts)
 }
 
 fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
@@ -3207,6 +3312,8 @@ fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, span: Int) -> 
     }
     let member = if payload.len() == 0 { "" } else { c_variant_member_name(tid, node_name(vnode)) }
     let tag = ir_const(TYPE_INT, span, r.ints, c_variant_discriminant(tid, vnode))
-    stmts.push(de_ok(r, ir_enum_new(tid, span, spelling, vnode, member, tag, payload), span))
+    let done = de_ok(r, ir_enum_new(tid, span, spelling, vnode, member, tag, payload), span)
+    if done < 0 { return -1 }
+    stmts.push(done)
     ir_block(span, stmts)
 }

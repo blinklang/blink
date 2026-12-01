@@ -1327,15 +1327,202 @@ pub fn pretty(value: JsonValue) -> Str {
 
 /// Write a Serialize value as compact JSON text (sections/03_types.md §3.6.3).
 pub fn encode[T: Serialize](value: T) -> Str {
-    value.to_json()
+    stringify(value.to_json())
 }
 
 /// Read JSON text as a value of a Deserialize type (sections/03_types.md §3.6.3).
 pub fn decode[T: Deserialize](input: Str) -> Result[T, JsonError] {
-    match T.from_json(input) {
-        Ok(v) => Ok(v)
-        // The derived reader gives a message only, not where in the input it failed.
-        Err(message) => Err(JsonError { message: message, path: "" })
+    T.from_json(parse(input)?)
+}
+
+// ── Helpers a derived to_json and from_json call ───────────────────
+// A derived body is built by the compiler, not written in Blink, so each step that needs a
+// JsonValue match is one call here. A node is an `Option[JsonValue]`: None is a key or an
+// item the input does not hold. `subject` names the field or item for a message.
+//
+// A reader's error holds the path below the node it read, and each level adds its own step
+// on the way out, so a read that succeeds builds no path text. The from_json a program calls
+// roots the path at `$` (§3.6.2 *JsonError*).
+
+fn derived_null() -> JsonValue { JsonValue.Null }
+
+fn derived_bool(b: Bool) -> JsonValue { JsonValue.Bool(b) }
+
+fn derived_int(n: Int) -> JsonValue { JsonValue.Int(n) }
+
+fn derived_float(f: Float) -> JsonValue { JsonValue.Float(f) }
+
+fn derived_str(s: Str) -> JsonValue { JsonValue.Str(s) }
+
+fn derived_char(c: Char) -> JsonValue { JsonValue.Str("{c}") }
+
+fn derived_array(items: List[JsonValue]) -> JsonValue { JsonValue.Array(items) }
+
+// `keys` and `values` are the same length; a derived body pushes them in pairs.
+fn derived_object(keys: List[Str], values: List[JsonValue]) -> JsonValue {
+    let mut fields: List[(Str, JsonValue)] = []
+    let mut i = 0
+    while i < keys.len() {
+        fields.push((keys.get(i).unwrap(), values.get(i).unwrap()))
+        i = i + 1
+    }
+    JsonValue.Object(fields)
+}
+
+// The one-entry object a Result is written as.
+fn derived_entry(key: Str, value: JsonValue) -> JsonValue {
+    JsonValue.Object([(key, value)])
+}
+
+fn derived_some(v: JsonValue) -> Option[JsonValue] { Some(v) }
+
+fn derived_fail(message: Str) -> JsonError {
+    JsonError { message: message, path: "" }
+}
+
+fn derived_under_key(e: JsonError, key: Str) -> JsonError {
+    JsonError { message: e.message, path: ".{key}{e.path}" }
+}
+
+fn derived_under_index(e: JsonError, index: Int) -> JsonError {
+    JsonError { message: e.message, path: "[{index}]{e.path}" }
+}
+
+// The error a program sees: the path rooted at `$`, and the message names it.
+fn derived_finish(e: JsonError) -> JsonError {
+    let path = "$".concat(e.path)
+    JsonError { message: "{e.message} at {path}", path: path }
+}
+
+fn derived_get(node: Option[JsonValue], key: Str) -> Option[JsonValue] {
+    match node {
+        Some(v) => v.get(key)
+        None => None
+    }
+}
+
+fn derived_at(node: Option[JsonValue], index: Int) -> Option[JsonValue] {
+    match node {
+        Some(v) => v.at(index)
+        None => None
+    }
+}
+
+// A node that holds a value other than `null`. An Option reads every other node as None.
+fn derived_present(node: Option[JsonValue]) -> Bool {
+    match node {
+        Some(JsonValue.Null) => false
+        Some(_) => true
+        None => false
+    }
+}
+
+fn derived_wrong(subject: Str) -> JsonError {
+    derived_fail("{subject} is missing or holds the wrong JSON type")
+}
+
+fn derived_read_str(node: Option[JsonValue], subject: Str) -> Result[Str, JsonError] {
+    match node {
+        Some(JsonValue.Str(s)) => Ok(s)
+        _ => Err(derived_wrong(subject))
+    }
+}
+
+fn derived_read_int(node: Option[JsonValue], subject: Str) -> Result[Int, JsonError] {
+    match node {
+        Some(JsonValue.Int(n)) => Ok(n)
+        _ => Err(derived_wrong(subject))
+    }
+}
+
+fn derived_read_bool(node: Option[JsonValue], subject: Str) -> Result[Bool, JsonError] {
+    match node {
+        Some(JsonValue.Bool(b)) => Ok(b)
+        _ => Err(derived_wrong(subject))
+    }
+}
+
+// JSON has one number type, so a Float accepts a whole number too.
+fn derived_read_float(node: Option[JsonValue], subject: Str) -> Result[Float, JsonError] {
+    match node {
+        Some(JsonValue.Float(f)) => Ok(f)
+        Some(JsonValue.Int(n)) => Ok(n.to_float())
+        _ => Err(derived_wrong(subject))
+    }
+}
+
+fn derived_kind_words(v: JsonValue) -> Str {
+    match v {
+        JsonValue.Null => "null"
+        JsonValue.Bool(_) => "a Bool"
+        JsonValue.Int(_) => "an integer"
+        JsonValue.Float(_) => "a number"
+        JsonValue.Str(_) => "a string"
+        JsonValue.Array(_) => "an array"
+        JsonValue.Object(_) => "an object"
+    }
+}
+
+// A sized integer reads only a JSON integer from `lo` to `hi`. No input wraps or truncates.
+fn derived_read_sized(node: Option[JsonValue], lo: Int, hi: Int, ty: Str, subject: Str) -> Result[Int, JsonError] {
+    let want = "{subject} expected {ty} ({lo} to {hi})"
+    match node {
+        None => Err(derived_fail("{subject} is missing"))
+        Some(JsonValue.Int(n)) => {
+            if n < lo || n > hi { return Err(derived_fail("{want}, got {n}")) }
+            Ok(n)
+        }
+        Some(JsonValue.Float(f)) => Err(derived_fail("{want}, got {f}"))
+        Some(v) => Err(derived_fail("{want}, got {derived_kind_words(v)}"))
+    }
+}
+
+// A Char reads only a JSON string of exactly one scalar value.
+fn derived_read_char(node: Option[JsonValue], subject: Str) -> Result[Char, JsonError] {
+    let want = "{subject} expected a Char (a string of one character)"
+    match node {
+        None => Err(derived_fail("{subject} is missing"))
+        Some(JsonValue.Str(s)) => {
+            if s.len() != 1 { return Err(derived_fail("{want}, got a string of {s.len()} characters")) }
+            match s.char_at(0) {
+                Some(c) => Ok(c)
+                None => Err(derived_fail(want))
+            }
+        }
+        Some(v) => Err(derived_fail("{want}, got {derived_kind_words(v)}"))
+    }
+}
+
+// The item count of an array node, which a derived list reads one index at a time.
+fn derived_read_array_len(node: Option[JsonValue], subject: Str) -> Result[Int, JsonError] {
+    match node {
+        Some(JsonValue.Array(items)) => Ok(items.len())
+        _ => Err(derived_wrong(subject))
+    }
+}
+
+// A Result is an object with exactly one entry, whose key is "Ok" or "Err" in that case.
+// Two entries are an error even when the keys are equal. Answers true for "Ok".
+fn derived_read_result_arm(node: Option[JsonValue], subject: Str) -> Result[Bool, JsonError] {
+    let refusal = "{subject} expected an object with exactly one key, \"Ok\" or \"Err\" (case matters)"
+    match node {
+        None => Err(derived_fail("{subject} is missing"))
+        Some(JsonValue.Object(fields)) => {
+            if fields.len() != 1 { return Err(derived_fail(refusal)) }
+            let key = fields.get(0).unwrap().0
+            if key == "Ok" { return Ok(true) }
+            if key == "Err" { return Ok(false) }
+            Err(derived_fail(refusal))
+        }
+        Some(_) => Err(derived_fail(refusal))
+    }
+}
+
+// The "type" key of a data-carrying enum, which names its variant.
+fn derived_read_variant(node: Option[JsonValue]) -> Result[Str, JsonError] {
+    match derived_get(node, "type") {
+        Some(JsonValue.Str(s)) => Ok(s)
+        _ => Err(derived_fail("missing type discriminator"))
     }
 }
 
