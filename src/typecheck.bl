@@ -229,7 +229,10 @@ let mut tc_ret_mint_tids: List[Int] = []
 // A call in a generic body whose impl only an instance can pick (through a bound of a type
 // parameter, or a conversion from one) has no impl to record. It records `trait_key`, the
 // trait each instance picks an impl of, and `bound_args`, that bound's trait arguments in the
-// body's own types ([] for a trait that takes none, and for a conversion).
+// body's own types ([] for a trait that takes none, and for a conversion outside a bound). A
+// conversion records `conv_sides` too: its source and its target in the body's own types, the
+// two types an instance matches a From or TryFrom impl's header against. They are not the
+// bound's arguments: through `T: From[S]` the bound names only S, and through `Into[U]` only U.
 pub type BinderRecord {
     decl: Int
     own: List[Int]
@@ -237,10 +240,11 @@ pub type BinderRecord {
     impl_tids: List[Int]
     trait_key: Str
     bound_args: List[Int]
+    conv_sides: List[Int]
 }
 
 fn tc_no_binder_record() -> BinderRecord {
-    BinderRecord { decl: -1, own: [], im: -1, impl_tids: [], trait_key: "", bound_args: [] }
+    BinderRecord { decl: -1, own: [], im: -1, impl_tids: [], trait_key: "", bound_args: [], conv_sides: [] }
 }
 
 // ── Builtin type indices (populated by init_types) ──────────────────
@@ -4466,6 +4470,14 @@ fn tc_record_instance_trait(node: Int, trait_key: Str, bound_args: List[Int]) {
     let impl_trait = if trait_key == "Into" { "From" } else { trait_key }
     let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
     tc_calls.binder_records.insert(node, BinderRecord { trait_key: impl_trait, bound_args: bound_args, ..rec })
+}
+
+// A conversion whose impl each instance of the generic body picks, by its source and its
+// target in the body's own types.
+fn tc_record_conversion_sides(node: Int, source: Int, target: Int) {
+    if node < 0 { return }
+    let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
+    tc_calls.binder_records.insert(node, BinderRecord { conv_sides: [source, target], ..rec })
 }
 
 // A built-in method that stands for a std generic records that generic's binders, solved from
@@ -38737,6 +38749,8 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
     if insts.len() >= 2 { return Some(tc_bound_instance_ambiguity(node, "{head}.{method}", head, tm.trait_name, method, insts)) }
     let bound_args = tc_bound_trait_arg_tids(binder, tm.trait_name)
     tc_record_instance_trait(node, tm.trait_name, bound_args)
+    // `T.from(x)` through `T: From[S]` converts S to the head T.
+    if tc_is_conversion_trait(tm.trait_name) && bound_args.len() == 1 { tc_record_conversion_sides(node, bound_args.get(0).unwrap(), tv) }
     let binds = tc_bound_call_binds(tv, found, bound_args)
     Some(tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, tc_mc_call_args(node), 0, binds))
 }
@@ -43072,6 +43086,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let bound_args = tc_bound_trait_arg_tids(tc_tid_binder(obj_t), tm.trait_name)
                     let binds = tc_bound_call_binds(obj_t, found, bound_args)
                     tc_record_instance_trait(node, tm.trait_name, bound_args)
+                    // `x.into()` through `Into[U]` converts the receiver to U.
+                    if tm.trait_name == "Into" && bound_args.len() == 1 { tc_record_conversion_sides(node, obj_t, bound_args.get(0).unwrap()) }
                     return tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, args_sl, 1, binds)
                 }
                 if qual_trait == "" && method == "to_json" && tc_pipe_has(tv_traits, "Serialize") != 0 {
@@ -43290,6 +43306,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // An unsettled side leaves the impl to each instance of the generic body.
             if im == -1 && found != CONVERSION_IS_AMBIGUOUS && (!tc_conversion_side_settled(obj_t) || !tc_conversion_side_settled(target)) {
                 tc_record_instance_trait(node, "From", [])
+                tc_record_conversion_sides(node, obj_t, target)
             }
             if im >= 0 && (tc_impl_is_poly_conversion(im) || tc_impl_has_binders(im)) {
                 let _ = tc_conversion_reached(im, -1, node, tc_conversion_binds(im, obj_t, target), target)
@@ -44535,14 +44552,16 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
     let im = tc_judge_conversion(node, "`{obj_name}.{method}`", "", trait_name, src_t, target, found)
     if im == CONVERSION_IS_IDENTITY { return target }
     // A generic body's `T` picks its impl per instance, so the call still answers the type
-    // the qualifier names, and each instance reads that answer to find its impl.
+    // the qualifier names, and each instance matches its impl against the recorded sides.
     if im == -1 && !tc_conversion_side_settled(src_t) && tc_conversion_side_settled(target) {
         tc_record_instance_trait(node, trait_name, [])
+        tc_record_conversion_sides(node, src_t, target)
         return tc_static_conversion_answer(trait_name, target)
     }
     // So does an impl type's binder in the target, as `Self.from(x)` in `impl[X] .. for B[X]`.
     if im == -1 && tc_tid_has_bare_typevar(target) != 0 && tc_tid_has_unbound_metavar(target) == 0 && tc_tid_has_unbound_metavar(src_t) == 0 {
         tc_record_instance_trait(node, trait_name, [])
+        tc_record_conversion_sides(node, src_t, target)
         return tc_static_conversion_answer(trait_name, target)
     }
     if im < 0 { return -1 }

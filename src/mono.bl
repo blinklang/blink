@@ -34,7 +34,7 @@ import typecheck.{
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_is_never_value, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
     tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
-    tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_trait_of, tc_conversion_target_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
+    tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
     tc_ret_mint_at, tc_tid_child, tc_tid_child_count, tc_binder_record,
     tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_impl_is_poly_user, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
@@ -1513,31 +1513,20 @@ fn own_generic_method_for(ctx: Int, node: Int, mname: Str, recv_tid: Int, call_t
 
 // `T.from(v)`, `T.try_from(v)` or `v.into()` that reaches a From or TryFrom impl with
 // binders. Typecheck linked a static form to the method it picked where the call's types
-// settled one; `.into()`, and a static form whose source is a generic body's `T`, are linked
-// to nothing or, through a bound, to the trait's own method. So the impl is the one
-// typecheck's rule picks from this instance's tids. Where typecheck recorded the impl, its
-// binders come from the record. Where the instance picked it, they come from matching the
-// impl's header against the call, the receiver of `.into()` standing for the method's source
-// parameter.
+// settled one, and recorded that impl and its binders. `.into()`, and a static form whose
+// source is a generic body's `T`, are linked to nothing or, through a bound, to the trait's
+// own method; for those, discover_instance_conversion picks the impl per instance.
 fn discover_conversion_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
-    let mut m = if tc_call_reaches_trait_method(node) { -1 } else { tc_call_decl_node(node) }
-    let mut lead: List[Int] = []
+    let m = if tc_call_reaches_trait_method(node) { -1 } else { tc_call_decl_node(node) }
     if m < 0 {
-        let args = node_args(node)
-        let into = tc_is_into_method(node_method(node)) && sl_len(args) == 0
-        let trait_name = tc_conversion_trait_of(if into { "from" } else { node_method(node) })
-        if !into && (!tc_is_conversion_trait(trait_name) || sl_len(args) != 1) { return }
-        let source = ctx_node_tid(ctx, if into { obj } else { sublist_get(args, 0) })
-        let target = tc_conversion_target_of(trait_name, ctx_node_tid(ctx, node))
-        if source < 0 || target < 0 { return }
-        // Typecheck could not choose for a generic body's `T`, so an instance is the first
-        // place the call can be refused.
-        let call = if into { "`.into()`" } else { "`{node_name(obj)}.{node_method(node)}`" }
-        let im = if ctx < 0 { tc_conversion_impl_for(trait_name, source, target) } else { tc_check_conversion(node, call, " in {instance_label(ctx)}", trait_name, source, target) }
-        if im < 0 { return }
-        m = conversion_method_of(im)
-        if into { lead.push(source) }
+        discover_instance_conversion(ctx, node, obj)
+        return
     }
+    discover_linked_conversion(ctx, node, m)
+}
+
+// A conversion whose impl typecheck picked, reaching that impl's method `m`.
+fn discover_linked_conversion(ctx: Int, node: Int, m: Int) ! Diag.Report {
     let im = poly_methods.block_of.get(m) ?? -1
     if im < 0 || tc_impl_conv_source(im) < 0 { return }
     match recorded_impl_tids(ctx, im, node) {
@@ -1547,25 +1536,80 @@ fn discover_conversion_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
         }
         None => {}
     }
-    let binds = solve_call_binds(ctx, m, node, lead, node_args(node))
+    let binds = solve_call_binds(ctx, m, node, [], node_args(node))
+    let impl_tids = conversion_impl_tids(im, node, binds)
+    if impl_tids.len() == 0 { return }
+    check_impl_binders_agree(ctx, m, node, impl_tids)
+    note_call_target(ctx, node, register_poly_method(m, impl_tids))
+}
+
+// A conversion linked to no impl method: `.into()`, or a static form whose impl only an
+// instance can pick. Where typecheck picked the impl, the record names it. Where it left the
+// pick to the instance, the record names the conversion's source and target in the generic
+// body's own types; the instance reads them at its binders and matches each impl's header
+// against them, by the rule typecheck picks a settled conversion's impl with. No type is read
+// off the call's nodes. An instance no impl answers, or two answer, is the user's error at
+// that instance, which typecheck could not see in the body.
+fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
+    let args = node_args(node)
+    let into = tc_is_into_method(node_method(node)) && sl_len(args) == 0
+    let trait_name = tc_conversion_trait_of(if into { "from" } else { node_method(node) })
+    if !into && (!tc_is_conversion_trait(trait_name) || sl_len(args) != 1) { return }
+    let rec = match tc_binder_record(node) {
+        Some(r) => r
+        None => return
+    }
+    if rec.im >= 0 {
+        discover_linked_conversion(ctx, node, conversion_method_of(rec.im))
+        return
+    }
+    // No record of a pick means typecheck settled on a conversion with no binders to fill:
+    // a built-in one, the identity, or an impl over concrete types.
+    if !tc_is_conversion_trait(rec.trait_key) { return }
+    let sides = rec.conv_sides
+    if sides.len() != 2 {
+        diag_ice_at("MonoBinderRecordMissing", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "conversion has no recorded source and target for an instance to pick its impl by", node,
+            "typecheck records both sides of a conversion it leaves to the instance; this is a compiler bug")
+        return
+    }
+    let source = recorded_side(ctx, sides.get(0).unwrap())
+    let target = recorded_side(ctx, sides.get(1).unwrap())
+    if source < 0 || target < 0 { return }
+    let call = if into { "`.into()`" } else { "`{node_name(obj)}.{node_method(node)}`" }
+    let im = if ctx < 0 { tc_conversion_impl_for(trait_name, source, target) } else { tc_check_conversion(node, call, " in {instance_label(ctx)}", trait_name, source, target) }
+    if im < 0 { return }
+    let m = conversion_method_of(im)
+    if (poly_methods.block_of.get(m) ?? -1) != im || tc_impl_conv_source(im) < 0 { return }
+    let binds = tc_conversion_match_binds(im, source, target) ?? Map()
+    let impl_tids = conversion_impl_tids(im, node, binds)
+    if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }
+}
+
+// A recorded type of a generic body at this instance's binders, or -1.
+fn recorded_side(ctx: Int, r: Int) -> Int {
+    if r < 0 { return -1 }
+    substitute_typevar_tid(tc_tid_resolved(r), ctx_binds(ctx))
+}
+
+// Impl `im`'s binders read off `binds` in their declared order, or [] where the decl walk
+// leaves one open. An instance that leaves one open is an internal error.
+fn conversion_impl_tids(im: Int, node: Int, binds: Map[Str, Int]) -> List[Int] ! Diag.Report {
     let binders_sl = node_impl_binders(im)
     let mut impl_tids: List[Int] = []
-    let mut i = 0
-    while i < sl_len(binders_sl) {
+    for i in 0..sl_len(binders_sl) {
         let b = sublist_get(binders_sl, i)
         let t = binds.get(tc_binder_key(b, node_name(b))) ?? -1
-        if decl_check.walking >= 0 && t < 0 { return }
+        if decl_check.walking >= 0 && t < 0 { return [] }
         if decl_check.walking < 0 && (t < 0 || tid_is_open(t)) {
             diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
                 "type parameter `{node_name(b)}` of `{tc_impl_trait_id(im)}` for `{node_name(im)}` is unsolved at this call", node,
                 "typecheck must reject a conversion it cannot fully type; this is a compiler bug")
-            return
+            return []
         }
         impl_tids.push(t)
-        i = i + 1
     }
-    check_impl_binders_agree(ctx, m, node, impl_tids)
-    note_call_target(ctx, node, register_poly_method(m, impl_tids))
+    impl_tids
 }
 
 // The binders of `im` typecheck recorded at `node`, under the instance's binds, or None when

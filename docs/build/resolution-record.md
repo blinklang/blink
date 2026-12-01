@@ -319,12 +319,24 @@ mono instances with no record is the internal error `MonoBinderRecordMissing`
 (I0001). The channel `blink.binder-record` names each reference that agrees.
 
 **Binder record today.** `tc_calls.binder_records` (`src/typecheck.bl`), keyed by
-node, holds `BinderRecord { decl, own, im, impl_tids, trait_key, bound_args }`:
+node, holds `BinderRecord { decl, own, im, impl_tids, trait_key, bound_args, conv_sides }`:
 the callee's own binders in signature order, and the binders of the impl it
 reaches in impl header order. A call whose impl each instance of a generic body
 picks (a call through a bound, a conversion with an unsettled side) has no impl
 yet: it records the trait key the impl must be of, and for a bound the bound's
-trait arguments, which `tc_call_bound_trait_args` reads. Its writers are
+trait arguments, which `tc_call_bound_trait_args` reads. A conversion records
+`conv_sides` too, its source and its target, written by
+`tc_record_conversion_sides`. The two fields stay apart: `bound_args` is always
+the bound trait's arguments (through `T: From[S]` only `[S]`, through `Into[U]`
+only `[U]`), which effect reach and dispatch match impls of that trait against.
+
+At each instance mono substitutes the instance's binders into `conv_sides` and
+matches each `From` or `TryFrom` impl's header against the two types, by the
+rule typecheck uses for a settled conversion. It reads no type off the call's
+nodes. No impl, or two impls, that answer at an instance is the user's error
+`NoConversionImpl` or `CannotInferType` at that instance: typecheck could not
+see it in the generic body, so it is not an internal error. A conversion left to
+the instance with no `conv_sides` is the internal error `MonoBinderRecordMissing`. Its writers are
 `tc_note_generic_call` (on each walk, not only under the boundary check),
 `tc_explicit_type_binds`, `tc_generic_fn_value_tid`,
 `tc_check_impl_bounds_at_call`, `tc_record_route_binders` (a built-in method
