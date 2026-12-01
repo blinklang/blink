@@ -4047,6 +4047,9 @@ type UseJudge {
     // A field read on a receiver of no type yet, typed `ret` until the flush reads the field at
     // the type a later use fills; the receiver keeps its binding as for MethodCall.
     FieldRead(ret: Int, recv_mut: Int, recv_decl: Int)
+    // A literal pattern on a value of no type yet, which a later use may make a type parameter
+    // of the body (tc_report_literal_on_type_param).
+    LiteralPattern
 }
 
 fn new_call_facts() -> CallFacts {
@@ -10690,7 +10693,7 @@ fn tc_use_is_late(judge: UseJudge) -> Bool {
 
 // Two judges can wait on one node (a hole that also compares), so each variant needs its own key:
 // this must be greater than the largest slot in tc_deferred_use_key.
-const DEFERRED_USE_SLOTS = 9
+const DEFERRED_USE_SLOTS = 10
 
 fn tc_deferred_use_key(node: Int, judge: UseJudge) -> Int {
     let slot = match judge {
@@ -10703,6 +10706,7 @@ fn tc_deferred_use_key(node: Int, judge: UseJudge) -> Int {
         MethodCall(_, _, _) => 6
         ForElem(_) => 7
         FieldRead(_, _, _) => 8
+        LiteralPattern => 9
     }
     node * DEFERRED_USE_SLOTS + slot
 }
@@ -10759,6 +10763,7 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 if need.len() > 0 { let _ = tc_refuse_list_scan(node, tid2, need, method) }
             }
             Sort(recv) => { let _ = tc_refuse_unordered_sort(node, recv, tid) }
+            LiteralPattern => { let _ = tc_report_literal_on_type_param(node, tid) }
             // Kept on late_keys, never on this list: tc_settle_late_types runs them.
             MethodCall(_, _, _) => {}
             ForElem(_) => {}
@@ -15240,6 +15245,25 @@ fn tc_report_bool_int_pattern(pat: Int, hint: Int) -> Bool ! Diag.Report {
     let word = if v == "1" { "true" } else { "false" }
     let edit = DiagFixEdit { line: node_line(pat), col: node_col(pat), end_line: node_line(pat), end_col: node_col(pat) + v.byte_len(), text: word }
     tc_report_pattern_at(pat, v.byte_len(), msg, "Bool", "write the pattern `{word}`", [edit])
+    true
+}
+
+// A literal has one type, and no bound makes it a value of a type parameter, so a literal
+// pattern cannot match a `T` of the body being checked (§3.6 *Parametricity*). Each instance
+// would judge it again, and one whose type differs from the literal's has no code to build.
+fn tc_report_literal_on_type_param(pat: Int, hint: Int) -> Bool ! Diag.Report {
+    let k = node_kind(pat)
+    if hint < 0 || k != NodeKind.IntPattern && k != NodeKind.RangePattern && k != NodeKind.StringPattern { return false }
+    // A closure parameter with no written type is typed by a call after its body is walked.
+    tc_note_deferred_use(pat, hint, -1, UseJudge.LiteralPattern)
+    if tc_typevar_binds_here(hint) == 0 { return false }
+    let spelled = node_type_name(pat)
+    let lit = if k == NodeKind.StringPattern { "Str" } else if spelled != "" { spelled } else { "Int" }
+    let v = node_str_val(pat)
+    let width = if k != NodeKind.IntPattern || spelled == "Char" { 0 } else if spelled == "Bool" { if v == "1" { 4 } else { 5 } } else { v.byte_len() }
+    let h = type_to_str(tc_resolve(hint))
+    let end_col = if width > 0 { node_col(pat) + width } else { 0 }
+    diag_error_span_label_at_notes("TypeError", TYPE_ERROR, "pattern of type {lit} cannot match a value of type {h}", pat, node_line(pat), node_col(pat), end_col, h, "`{h}` may stand for any type; match it with a name or `_`", [])
     true
 }
 
@@ -51722,6 +51746,7 @@ fn tc_check_pattern_types(node: Int, subject: Str, poisoned: Bool, refutable: Bo
     // A pattern E0570 refused has no shape to judge; its binders take the poison type.
     let refused = tc_calls.self_refused.contains(node)
     if !poisoned && !refused && tc_report_bool_int_pattern(node, tc_pattern_binding_type) { return true }
+    if !poisoned && !refused && tc_report_literal_on_type_param(node, tc_pattern_binding_type) { return true }
     if kind == NodeKind.IntPattern || kind == NodeKind.RangePattern { tc_check_int_pattern_range(node, tc_pattern_binding_type) }
     if kind == NodeKind.RangePattern { tc_check_range_bound_foreign(node) }
     // An uppercase name in a refutable pattern is a variant: it is judged below like `Red(x)`.
