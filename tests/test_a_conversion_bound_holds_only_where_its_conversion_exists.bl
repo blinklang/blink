@@ -1,0 +1,134 @@
+// A bound on a conversion trait holds only where the conversion exists (sections/03_types.md
+// §3.6, sections/03c_protocols.md §3c.2): `T: From[S]` needs `impl From[S] for T` or the
+// reflexive `From[T] for T`, `T: Into[U]` needs `From[T] for U`, and `T: TryFrom[S]` needs a
+// written impl. A call or a type whose argument has none is TraitBoundNotSatisfied (E0306) at
+// the call, however its type argument was fixed.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_conversion_bound_holds_only_where_its_conversion_exists"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn expect_refused(name: Str, src: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[TraitBoundNotSatisfied]") { problems.push("{name}: want error[TraitBoundNotSatisfied]") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a type with no From impl is refused at a From bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\nfn f[T: From[Int]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(Bad \{ x: 1 })}\") }\n"
+    report([expect_refused("from_none", src, "3:", "`Bad` does not satisfy the From[Int] bound")])
+}
+
+test "a type with no From impl at the target is refused at an Into bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\nfn f[T: Into[Str]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(Bad \{ x: 1 })}\") }\n"
+    report([expect_refused("into_none", src, "3:", "impl From[Bad] for Str")])
+}
+
+test "a type with no TryFrom impl is refused at a TryFrom bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\nfn f[T: TryFrom[Int]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(Bad \{ x: 1 })}\") }\n"
+    report([expect_refused("tryfrom_none", src, "3:", "`Bad` does not satisfy the TryFrom[Int] bound")])
+}
+
+test "a From bound is refused when a later use fixes the type argument" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\nfn mk[T: From[Int]]() -> List[T] \{ [] }\nfn main() \{\n    let mut l = mk()\n    l.push(Bad \{ x: 1 })\n    io.println(\"\{l.len()}\")\n}\n"
+    report([expect_refused("from_late_fill", src, "4:", "`Bad` does not satisfy the From[Int] bound")])
+}
+
+test "a From bound is refused at the call when the expected type fixes the type argument" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\nfn mk[T: From[Int]](n: Int) -> T \{ T.from(n) }\nfn main() \{\n    let b: Bad = mk(3)\n    io.println(\"\{b.x}\")\n}\n"
+    report([expect_refused("from_expected", src, "4:", "`Bad` does not satisfy the From[Int] bound")])
+}
+
+test "From, Into and TryFrom bounds on a type declaration are refused at the literal" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Bad \{ x: Int }\ntype S[T: From[Int]] \{ v: T }\nfn main() \{\n    let s = S \{ v: Bad \{ x: 1 } }\n    io.println(\"\{s.v.x}\")\n}\n"
+    let into_src = "type Bad \{ x: Int }\ntype S[T: Into[Str]] \{ v: T }\nfn main() \{\n    let s = S \{ v: Bad \{ x: 1 } }\n    io.println(\"\{s.v.x}\")\n}\n"
+    let tryfrom_src = "type Bad \{ x: Int }\ntype S[T: TryFrom[Int]] \{ v: T }\nfn main() \{\n    let s = S \{ v: Bad \{ x: 1 } }\n    io.println(\"\{s.v.x}\")\n}\n"
+    report([
+        expect_refused("from_type_decl", src, "4:", "`Bad` does not satisfy the From[Int] bound"),
+        expect_refused("into_type_decl", into_src, "4:", "there is no `impl From[Bad] for Str`"),
+        expect_refused("tryfrom_type_decl", tryfrom_src, "4:", "there is no `impl TryFrom[Int] for Bad`"),
+    ])
+}
+
+test "a generic From impl whose own bound fails at the type does not meet an Into bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Q \{ n: Int }\ntype W \{ s: Str }\nimpl[T: Display] From[T] for W \{ fn from(t: T) -> W \{ W \{ s: \"\{t}\" } } }\nfn f[T: Into[W]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(Q \{ n: 1 })}\") }\n"
+    report([expect_refused("into_generic_blocked", src, "5:", "there is no `impl From[Q] for W`")])
+}
+
+test "a generic From impl whose own bound fails at the type does not meet a From bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Q \{ n: Int }\ntype W \{ s: Str }\nimpl[T: Display] From[T] for W \{ fn from(t: T) -> W \{ W \{ s: \"\{t}\" } } }\nfn f[T: From[Q]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(W \{ s: \"a\" })}\") }\n"
+    report([expect_refused("from_generic_blocked", src, "5:", "there is no `impl From[Q] for W`")])
+}
+
+test "a generic From impl meets From and Into bounds at the types it converts" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let over_list = "type Bx[T] \{ v: List[T] }\nimpl[T] From[List[T]] for Bx[T] \{ fn from(xs: List[T]) -> Bx[T] \{ Bx \{ v: xs } } }\nfn mk[T: From[List[Int]]](xs: List[Int]) -> T \{ T.from(xs) }\nfn want[T: From[List[Int]]](t: T) -> Int \{ 7 }\nfn main() \{\n    let b: Bx[Int] = mk([1, 2])\n    io.println(\"\{b.v.len()} \{want(b)}\")\n}\n"
+    let over_display = "type W \{ s: Str }\nimpl[T: Display] From[T] for W \{ fn from(t: T) -> W \{ W \{ s: \"\{t}\" } } }\nfn want[T: From[Int]](t: T) -> Int \{ 8 }\nfn into_w[T: Into[W]](t: T) -> Int \{ 9 }\nfn main() \{\n    let w: W = W.from(3)\n    io.println(\"\{w.s} \{want(w)} \{into_w(5)}\")\n}\n"
+    report([
+        expect_runs("over_list", over_list, "2 7"),
+        expect_runs("over_display", over_display, "3 8 9"),
+    ])
+}
+
+test "a reflexive From, a written From, an Into through From and a std TryFrom meet their bounds" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let reflexive = "fn f[T: From[Int]](t: T) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f(5)}\") }\n"
+    let into_self = "fn f[T: Into[Int]](t: T) -> Int \{ 2 }\nfn main() \{ io.println(\"\{f(5)}\") }\n"
+    let written = "type W \{ x: Int }\nimpl From[Int] for W \{ fn from(n: Int) -> W \{ W \{ x: n } } }\nfn mk[T: From[Int]](n: Int) -> T \{ T.from(n) }\nfn main() \{\n    let w: W = mk(3)\n    io.println(\"\{w.x}\")\n}\n"
+    let into_derived = "type W \{ x: Int }\nimpl From[Int] for W \{ fn from(n: Int) -> W \{ W \{ x: n } } }\nfn f[T: Into[W]](t: T) -> Int \{ 4 }\nfn main() \{ io.println(\"\{f(7)}\") }\n"
+    let std_tryfrom = "fn f[T: TryFrom[Int]](t: T) -> Int \{ 5 }\nfn main() \{\n    let b: U8 = 9\n    io.println(\"\{f(b)}\")\n}\n"
+    let std_from = "fn f[T: From[Int]](t: T) -> Int \{ 6 }\nfn main() \{ io.println(\"\{f(1.5)}\") }\n"
+    report([
+        expect_runs("reflexive", reflexive, "1"),
+        expect_runs("into_self", into_self, "2"),
+        expect_runs("written", written, "3"),
+        expect_runs("into_derived", into_derived, "4"),
+        expect_runs("std_tryfrom", std_tryfrom, "5"),
+        expect_runs("std_from", std_from, "6"),
+    ])
+}
