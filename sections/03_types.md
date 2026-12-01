@@ -8923,7 +8923,7 @@ When a derived `from_json` calls `from_json` for a field and gets `Err(e)`, it r
 - A decode error whose `path` is not `""` has a `message` that contains `at <path>`, for example `at $.items[2].age`.
 - A *missing field* error (§3.6.2 *Missing and Extra Keys*) has a `message` of the form ``missing field `name` (Str) at $.name``.
 
-*NaN and Infinity* and *Str-Backed Enums* below add content rules for some errors. The rest of the wording is not fixed, except that `json.decode[T]` and its two-step form give the same text (§3.6.3 *Typed Decoding and Encoding*).
+*NaN and Infinity*, *Nesting Depth* and *Str-Backed Enums* below add content rules for some errors. The rest of the wording is not fixed, except that `json.decode[T]` and its two-step form give the same text (§3.6.3 *Typed Decoding and Encoding*).
 
 ##### Derive Behavior
 
@@ -9094,10 +9094,16 @@ expected Float, got null at $.temp_c
 
 The first message is for `json.parse("\{\"a\": NaN}")`. The second is for a derived `from_json` that reads `{"temp_c": null}` into `temp_c: Float`.
 
-**Laws.** For every `v` of type `JsonValue`:
+**Laws.** The first two laws hold for every `v` of type `JsonValue` whose depth is 512 or less (*Nesting Depth* below):
 
-- **Valid output.** `json.parse(json.stringify(v))` and `json.parse(json.pretty(v))` are `Ok`. So every `Str` that `json.encode` returns is text that `json.parse` accepts.
+- **Valid output.** `json.parse(json.stringify(v))` and `json.parse(json.pretty(v))` are `Ok`. So when `x.to_json()` has depth 512 or less, `json.encode(x)` returns text that `json.parse` accepts.
 - **Round trip.** `json.parse(json.stringify(v)) == Ok(w)`, where `w` is `v` with each `JsonValue.Float` that holds NaN, `inf` or `-inf` replaced by `JsonValue.Null`.
+
+The third law holds for every other `v`:
+
+- **Deep value.** When the depth of `v` is more than 512, `json.stringify(v)` and `json.pretty(v)` return a `Str`, and `json.parse` of that `Str` gives the depth `Err` of *Nesting Depth*.
+
+So `json.parse(json.stringify(v))` has a stated result for every `v`.
 
 `JsonValue` implements `Eq` with structural `==`: two values are equal when they are the same variant and their payloads are equal. A `Float` payload compares as in *Float Total Ordering*, so `JsonValue.Float(0.0)` equals `JsonValue.Float(-0.0)`. `Object` compares its `fields` as a list, so entry order and duplicate keys count. `JsonValue.Int(1)` does not equal `JsonValue.Float(1.0)`. `JsonValue` does not implement `Hash`, because `Float` does not.
 
@@ -9169,6 +9175,94 @@ fn reading_json(x: Float) -> Str {
         json.encode(0.0)    // not null, so the reader can decode it as a Float
     }
 }
+```
+
+##### Nesting Depth
+
+The depth of a value tells how far its arrays and objects nest. A scalar (`null`, a `Bool`, a number or a string) has depth 0. An empty array or object has depth 1. Any other array or object has depth 1 more than the deepest value in it. In JSON text, the outer `[` or `{` gives depth 1, and each `[` or `{` that opens inside another one adds 1:
+
+| Text | Depth |
+|------|-------|
+| `1` | 0 |
+| `[]` | 1 |
+| `[[1]]` | 2 |
+| `{"a": [1]}` | 2 |
+
+`json.parse` accepts a value of depth 512 or less. For deeper input it gives `Err(JsonError)` with `path: ""`. The `message` names the cap, 512, and gives the location of the first `[` or `{` past the cap. `json.parse` never crashes on deep input, whatever the length of the input. `json.decode[T]` parses first (§3.6.3), so it gives the same `Err`. No parameter changes the cap.
+
+```blink
+import std.json
+
+json.parse("[".repeat(512).concat("]".repeat(512))).is_ok()
+// => true
+json.parse("[".repeat(513).concat("]".repeat(513)))
+// => Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 1, column 513", path: "" })
+json.parse("[".repeat(100000))
+// => the same Err, at line 1, column 513
+```
+
+The rest of the wording of the `message` is not fixed.
+
+Code can build a value deeper than 512. The writers return for it, but `json.parse` does not accept their text (law *Deep value* above):
+
+```blink
+import std.json
+import std.json.{JsonValue}
+
+fn nest(n: Int) -> JsonValue {
+    let mut v = JsonValue.Null
+    for _ in 0..n {
+        v = JsonValue.Array(items: [v])
+    }
+    v
+}
+
+json.parse(json.stringify(nest(512))).is_ok()
+// => true
+let s = json.stringify(nest(600))
+s.len()
+// => 1204
+json.parse(s)
+// => Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 1, column 513", path: "" })
+```
+
+`json.parse(json.pretty(nest(600)))` gives the same `Err`. Its location is that of the 513th `[` in the pretty text.
+
+**Any depth.** `json.stringify`, `json.pretty`, `Display`, `Debug` and `==` on `JsonValue` return for a value of any depth. Only memory limits them. They never end the process with a stack overflow. `Debug` gives the same derived text as for a shallow value. With `nest` from above:
+
+```blink
+json.stringify(nest(200000)).len()
+// => 400004
+"{nest(200000)}" == json.stringify(nest(200000))
+// => true
+nest(200000) == nest(200000)
+// => true
+nest(2).debug()
+// => Array([Array([Null])])
+nest(200000).debug() == "Array([".repeat(200000).concat("Null").concat("])".repeat(200000))
+// => true
+```
+
+This promise covers only these five operations of std on `JsonValue`. A recursive function that you write over a deep value follows §4.7.2, and so does a derived impl on a recursive type of your own: when the stack runs out, that is a fatal runtime error. It is not a panic, and the process ends.
+
+```blink
+fn array_depth(v: JsonValue) -> Int {
+    match v {
+        JsonValue.Array(items) => {
+            let mut d = 0
+            for x in items {
+                d = d.max(array_depth(x))
+            }
+            d + 1
+        }
+        _ => 0
+    }
+}
+
+array_depth(nest(600))
+// => 600
+array_depth(nest(200000))
+// can run out of stack: a fatal runtime error (§4.7.2)
 ```
 
 ##### Str-Backed Enums
@@ -9531,6 +9625,8 @@ json.encode[T: Serialize](value: T) -> Str
 `json.decode[T]` is sugar for the two-step path `json.parse(s) |> T.from_json()`. The `Deserialize` trait's `from_json` method (§3.6.2) takes `JsonValue` — this is the canonical deserialization interface. `json.decode[T]` composes parse and from_json for convenience.
 
 `json.encode[T]` is sugar for `json.stringify(value.to_json())`.
+
+`json.parse` accepts nesting up to depth 512 and gives `Err` past it. The writers return for a value of any depth (§3.6.2 *Nesting Depth*).
 
 ##### Typed Decoding and Encoding
 
