@@ -1800,13 +1800,15 @@ fn tc_supplied_fact(concrete_tid: Int, trait_name: Str) -> Int {
 
 // The answer of Hash, Debug, Serialize or Deserialize, the traits a type gets through
 // @derive, for one type, tri-state as tc_type_satisfies_bound's: a scalar has each of them,
-// and a type parameter or an unsolved type is not judged. Hash has its own closed list,
-// which is narrower: a Float, a container or a tuple holding one has no Hash, so a bound, a
-// derive at an instance and a container key all read that list.
+// a type parameter of the body being checked has what its bounds give, and any other type
+// parameter or an unsolved type is not judged. Hash has its own closed list, which is
+// narrower: a Float, a container or a tuple holding one has no Hash, so a bound, a derive at
+// an instance and a container key all read that list.
 fn tc_derive_only_fact(tid: Int, tr: Str) -> Int {
     if tr == "Hash" { return tc_tid_hash_fact(tid) }
     let k = type_kind(tid)
-    if k == TyKind.Unknown || k == TyKind.Typevar { return 0 }
+    if k == TyKind.Typevar { return tc_rigid_typevar_fact(tid, tr) }
+    if k == TyKind.Unknown { return 0 }
     if k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Char || k == TyKind.Str || is_sized_int(k) { return 1 }
     // A range is Debug when its bound type is (§3.6 *Traits of Range[T]*).
     if k == TyKind.Range && tr == "Debug" { return tc_derive_only_fact(resolve_alias_tid(tc_resolve(tc_tid_child(tid, 0))), tr) }
@@ -1870,7 +1872,10 @@ fn tc_tid_derive_fact(tid: Int, tr: Str) -> Int {
 // waits in the open list and is dropped if that instance is refused. An instance that holds
 // an unsolved metavariable keeps nothing, since its answer can change once it is solved.
 fn tc_applied_fields_derive_fact(tid: Int, tr: Str) -> Int {
-    let key = "{tc_resolve(tid)}:{tr}"
+    // A type parameter is judged by the frames of the body being checked, so an instance that
+    // holds one has an answer for each set of frames.
+    let frames = if tc_tid_has_bare_typevar(tid) != 0 { tc_tp_frames_key() } else { "" }
+    let key = "{tc_resolve(tid)}:{tr}{frames}"
     match tc_type_walks.derive_facts.get(key) {
         Some(fact) => { return fact }
         None => {}
@@ -1968,17 +1973,18 @@ fn tc_ann_tparam_fact(ann: Int, tps: Int, tid: Int, tr: Str) -> Int {
 // Debug that is the trait itself: a tuple, a Set or a Result has Debug when its parts have
 // it, and a part whose text the compiler cannot build yet is tc_debug_unbuilt's answer,
 // given at the call. Serialize and Deserialize are read from the one closed list of §3.6.2
-// (tc_json_fact), which answers unknown at a type parameter itself. tc_derive_only_fact needs
-// no guard either, and a cyclic alias, which holds a type parameter, has no Hash.
+// (tc_json_fact). A type parameter of the body being checked is judged by its bounds; one
+// of another declaration waits for the instance. tc_derive_only_fact needs no guard either,
+// and a cyclic alias, which holds a type parameter, has no Hash.
 fn tc_derive_arg_fact(arg: Int, tr: Str) -> Int {
     match tr {
         // The spec does not say if a derive is refused at the declaration when a part names a
         // type parameter but no instance can meet the trait, as `b: B[(T, Int)]`. Until it
         // does, this keeps the old split: Serialize waits for the instance, and Deserialize
         // refuses at the declaration.
-        "Serialize" => if tc_tid_has_bare_typevar(arg) != 0 { 0 } else { tc_json_fact(arg, tr) }
+        "Serialize" => if tc_tid_has_foreign_typevar(arg) != 0 { 0 } else { tc_json_fact(arg, tr) }
         "Deserialize" => tc_json_fact(arg, tr)
-        "Debug" => if tc_tid_has_bare_typevar(arg) != 0 || tc_debug_need(arg, []).len() == 0 { 0 } else { -1 }
+        "Debug" => if tc_tid_has_foreign_typevar(arg) != 0 || tc_debug_need(arg, []).len() == 0 { 0 } else { -1 }
         _ => tc_derive_only_fact(arg, tr)
     }
 }
@@ -11184,6 +11190,21 @@ fn tc_typevar_holds(tid: Int, tr: Str) -> Bool {
     tc_pipe_has(tc_typevar_held_traits(tid), tr) != 0
 }
 
+// Every input tc_typevar_held_traits and tc_typevar_binds_here read, as one key.
+fn tc_tp_frames_key() -> Str {
+    let mut key = ""
+    for f in tc_tp_frames { key = "{key}:{f.binder}{f.traits}" }
+    key
+}
+
+// A type parameter of the body being checked has the traits of its bounds and no other
+// (section 3.6 *Parametricity*). Any other typevar is not judged: the declaration that binds
+// it judges it.
+fn tc_rigid_typevar_fact(tid: Int, tr: Str) -> Int {
+    if tc_typevar_binds_here(tid) == 0 { return 0 }
+    if tc_typevar_holds(tid, tr) { 1 } else { -1 }
+}
+
 // `io.print_raw` and `io.eprint_raw` take `Str` only (sections/04_effects.md §4.4). The help
 // renders the value through an interpolation only when it has Display, since that hole would
 // fail the same bound; a value with no Display gets the help of the part that lacks it.
@@ -11428,7 +11449,10 @@ fn tc_call_through_value(held: Int, args_sl: Int, label: Str, node: Int) -> Int 
         return tc_check_call_against_fn_tid(held, args_sl, "function `{label}`", node)
     }
     let _ = tc_infer_arg_tids(args_sl)
-    if held < 0 || type_kind(held) == TyKind.Unknown || type_kind(held) == TyKind.Typevar { return -1 }
+    if held < 0 || type_kind(held) == TyKind.Unknown { return -1 }
+    // A type parameter of this body is a value no bound can make callable; any other
+    // typevar is still open here.
+    if type_kind(held) == TyKind.Typevar && tc_typevar_binds_here(held) == 0 { return -1 }
     tc_error_at("cannot call `{label}`: it has type {type_to_str(held)}, which is not a function", node)
     tc_error_recovery_tid()
 }
@@ -19790,10 +19814,11 @@ fn tc_json_refusal_notes(leaf: Int) -> List[Str] {
 
 // §3.6.2 *Built-in Types in JSON*: the one closed list of the built-in Serialize and
 // Deserialize impls, which the bound check, the derive field checks and the derive at an
-// instance all read. Tri-state as tc_derive_only_fact: a type parameter or an unsolved type is
-// not judged. A List, an Option or a Result has the impl when each part has it, and a struct or
-// enum when it derives the trait at its arguments. A kind with no row has no impl. Each kind is
-// named, so that a new one must get its answer here.
+// instance all read. Tri-state as tc_derive_only_fact: a type parameter of the body being
+// checked has what its bounds give, and any other one or an unsolved type is not judged. A
+// List, an Option or a Result has the impl when each part has it, and a struct or enum when
+// it derives the trait at its arguments. A kind with no row has no impl. Each kind is named,
+// so that a new one must get its answer here.
 fn tc_json_fact(tid: Int, tr: Str) -> Int {
     let t = resolve_alias_tid(tc_resolve(tid))
     match type_kind(t) {
@@ -19801,7 +19826,8 @@ fn tc_json_fact(tid: Int, tr: Str) -> Int {
         TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 => 1
         TyKind.List | TyKind.Option | TyKind.Result => tc_json_parts_fact(t, tr)
         TyKind.Struct | TyKind.Enum => tc_derive_only_fact(t, tr)
-        TyKind.Typevar | TyKind.Unknown => 0
+        TyKind.Typevar => tc_rigid_typevar_fact(t, tr)
+        TyKind.Unknown => 0
         // Never keeps its prelude impls (§3.2): it writes, as it holds no value, and reads nothing.
         TyKind.Never => if tr == "Serialize" { 1 } else { -1 }
         TyKind.U64 | TyKind.F32 | TyKind.Bytes | TyKind.Range | TyKind.Map | TyKind.Set | TyKind.Tuple => -1
@@ -38710,6 +38736,12 @@ fn tc_debug_need(tid0: Int, visiting: List[Int]) -> List[Int] {
         TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 | TyKind.F32 => { return [] }
         TyKind.Bytes | TyKind.Never | TyKind.Unknown => { return [] }
         TyKind.Typevar => {
+            // By binder, not by name: a `where` frame shadows the binder's frame of the same
+            // name, and a method's own `T` shadows its impl's `T`.
+            if tc_typevar_binds_here(tid) != 0 {
+                if tc_typevar_holds(tid, "Debug") { return [] }
+                return [tid]
+            }
             let traits = tc_tparam_bound_traits(type_to_str(tid))
             if traits != "" && tc_pipe_has(traits, "Debug") == 0 { return [tid] }
             return []
