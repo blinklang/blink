@@ -5320,6 +5320,8 @@ All compiler-known traits are in the prelude. They are compiler-known for one of
 | `Hash` | `Map`, `Set` key requirements |
 | `Display` | String interpolation `"{value}"` |
 | `Clone` | `@derive(Clone)` |
+| `Debug` | `.debug()`, `@derive(Debug)`, the failure text of `assert_eq` |
+| `Serialize`, `Deserialize` | `@derive(Serialize, Deserialize)`, `json.encode`, `json.decode[T]` (§3.6.2) |
 | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg` | Arithmetic operators (sealed) |
 | `From[T]` | Infallible conversion, `Into` auto-derivation |
 | `Into[T]` | `.into()` method (auto-derived from `From`) |
@@ -5655,7 +5657,7 @@ std/term = { builtin = true }
 
 #### 10.7.1 Web-Service Module Classification
 
-The following modules ship with the compiler as part of the standard library. Effect system types (`Request`, `Response`, `Headers`, `NetError`, `Template[C]`, `JsonValue`, `Serialize`, `Deserialize`) are compiler-known; convenience modules provide ergonomic layers above these primitives.
+The following modules ship with the compiler as part of the standard library. `Template[C]` and the traits `Serialize` and `Deserialize` are compiler-known (*Compiler-Known Type Names*, *Prelude Traits*). The other types of the web-service surface are not. `Request`, `Response` and `NetError` live in `std.http`, and `JsonValue` and `JsonError` live in `std.json`. Code reaches each of them through `import`. Convenience modules provide ergonomic layers above these primitives.
 
 | Module | Description |
 |--------|-------------|

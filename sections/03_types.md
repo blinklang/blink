@@ -4317,7 +4317,7 @@ type Tree {
 }
 ```
 
-The JSON data model is the compiler-known `JsonValue` (§3.6.2), not a user declaration.
+The JSON data model is `JsonValue` in `std.json` (§3.6.2), not a user declaration.
 
 A recursive type holds itself at its own type arguments. A type that holds itself at a larger type argument, such as `type P[T] { Leaf(v: T), Node(p: P[(T, T)]) }`, is E0324 (§3.4 *Limit on Generic Instances*).
 
@@ -8888,7 +8888,7 @@ trait Deserialize {
 }
 ```
 
-`JsonValue` is a compiler-known enum representing the JSON data model:
+`JsonValue` is an enum in `std.json` that represents the JSON data model. Code reaches it through `import std.json` (§3.6.3), as it reaches `JsonError` below:
 
 ```blink
 type JsonValue {
@@ -8957,6 +8957,17 @@ impl Deserialize for Forecast {
 ```
 
 A derived `from_json` reads each field from the first object entry with that field's name. It fills in the `path` of every error it returns.
+
+**Derived code names `JsonValue` and `JsonError` by identity**, as other code that the compiler inserts does (§3.4 *Hygiene*), not by the names that are in scope in the file. So `@derive(Serialize)` and `@derive(Deserialize)` need no `import std.json`. The file needs the import only where its own code writes the name `JsonValue`, `JsonError` or `json`:
+
+```blink
+@derive(Serialize, Deserialize)     // no import std.json in this file
+type Point { x: Int, y: Int }
+
+fn roundtrip(p: Point) -> Bool {
+    Point.from_json(p.to_json()).is_ok()   // the file names neither JsonValue nor JsonError
+}
+```
 
 ##### Missing and Extra Keys
 
