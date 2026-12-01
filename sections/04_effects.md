@@ -6419,7 +6419,7 @@ error[UnsourcedEffectWildcard]: `_` in the row of `Res.close` has no source
    = help: name the effects `close` performs
 ```
 
-**Default bodies under an impl-chosen `_`.** A trait method with an impl-chosen `_` may have a default body (§3.6). In that body `_` is empty: `Self` is not a source of `_`. The body may perform only the effects written beside `_`, which are the fixed part of the row. An effect that the body performs and the fixed part does not hold is E0500 at the operation. A call of a method of `Self` that has a `_` row, `m` itself included, is E0500 too, because that call is charged `_`.
+**Default bodies under an impl-chosen `_`.** A trait method with an impl-chosen `_` may have a default body (§3.6). In that body `_` is empty: `Self` is not a source of `_`. The body may perform only the effects written beside `_`, which are the fixed part of the row. An effect that the body performs and the fixed part does not hold is E0500 at the operation. `State` is the exception: a default body that touches module state, when the fixed part does not name `State`, is E0552 at the method name, and its first `help:` gives `! State, _` (§4.16.1 *A trait default body*). A call of a method of `Self` that has a `_` row, `m` itself included, is E0500 too, because that call is charged `_`.
 
 The empty default is the intended use of a `! _` default: an optional hook that most types leave alone and a few override with effects.
 
@@ -6960,9 +6960,10 @@ pub fn last_size_ok() -> Int ! State { lib_last_size() }
 
 - each `pub fn`,
 - each `pub` method,
-- each method in a trait `impl`.
+- each method in a trait `impl`,
+- each trait method with a default body, open or `final`, in any trait, `pub` or private (*A trait default body*, below).
 
-A boundary function whose body touches module state, and whose row does not name `State`, is `UndeclaredModuleState` (E0552). This is also the code when the only cause is a call to a function that declares `State`; E0500 does not fire for `State`. The diagnostic has one `note:` line for each binding the function touches. The note names the binding, says whether it is read or written, and gives the location of the access. When the access is in a callee, the note also names the call. When `State` comes from a call that touches no binding, such as a call of `Stmt.new()` (§4.4.10) or of a `! State` `@ffi` decl, the note names that call and says why its row has `State`. The fix adds `State` to the row, and it is machine-applicable (§8.6).
+A boundary function whose body touches module state, and whose row does not name `State`, is `UndeclaredModuleState` (E0552). This is also the code when the only cause is a call to a function that declares `State`; E0500 does not fire for `State`. The diagnostic has one `note:` line for each binding the function touches. The note names the binding, says whether it is read or written, and gives the location of the access. When the access is in a callee, the note also names the call. When `State` comes from a call that touches no binding, such as a call of `Stmt.new()` (§4.4.10) or of a `! State` `@ffi` decl, the note names that call and says why its row has `State`. For a `pub fn`, a `pub` method and a trait impl method, the fix adds `State` to the row, and it is machine-applicable (§8.6). A trait default body gets a `help:` only, and no `fix:` (*A trait default body*, below).
 
 ```blink
 let mut count = 0
@@ -6989,14 +6990,71 @@ error[UndeclaredModuleState]: `next_id` touches module state but does not declar
   = help: add `State` to the row: `pub fn next_id() -> Int ! State`
 ```
 
-A private function or a closure does not need to write `State`. The compiler adds it to the function's **effective row**: the declared row, plus `State` when the function touches module state. A private function can write `State` in its row; the effective row is the same.
+A private function or a closure does not need to write `State`. The compiler adds it to the function's **effective row**: the declared row, plus `State` when the function touches module state. A private function can write `State` in its row; the effective row is the same. A trait method is not in this group: the compiler never adds `State` to a trait method's row, also in a private trait (*A trait default body*, below).
 
 Every rule that checks a row checks the effective row:
 
 - **Calls (§4.5).** A call puts the callee's effective row into the caller's row.
 - **Function values (§4.15.1).** The type of a function value carries its effective row. A closure literal whose body touches module state has a type with `! State`. The usual row checks then apply where the value goes. For example, a closure that reads `count` cannot be passed where `fn() -> Int` is expected; the parameter type must be `fn() -> Int ! State` or `fn() -> Int ! _`.
-- **Trait impls (§4.5).** `TraitContractEffectMismatch` (E0904) compares the impl method's effective row with the trait method's row. A trait method with no `!` cannot have an impl that touches module state (§4.16.6).
+- **Trait impls (§4.5).** `TraitContractEffectMismatch` (E0904) compares the impl method's effective row with the trait method's row. A trait method with no `!` cannot have an impl that touches module state (§4.16.6). A type that keeps a default has no impl method for it, so E0904 does not check it (*A trait default body*, below).
 - **`@pure` (§3b.2).** A `@pure` function has an empty effective row (§4.16.3).
+
+**A trait default body.** The compiler checks a trait method's default body once, at the trait, against the row that the trait method declares. It never adds `State` to that row, in a `pub` trait or a private one. The row is a contract for each impl and for each call through `T: Tr` (§4.15.3), so an edit to a default body must not change it. A default body that touches module state, through its body or a call, when the row does not name `State`, is E0552. The compiler reports it once, at the trait, with the primary span on the method name. The notes are the same as for every other E0552: one for each binding, and the call it goes through when the access is in a callee. The rule is the same for an open default and a `final` default (§3.6 *The `final` Modifier*).
+
+```blink
+let mut hits = 0
+
+trait Counted {
+    fn count(self) -> Int { hits }            // ERROR E0552
+}
+
+trait Good {
+    fn count(self) -> Int ! State { hits }    // OK
+}
+
+type A { n: Int }
+impl Good for A {}                            // OK: A keeps the default, and gets no check of its own
+
+type B { n: Int }
+impl Good for B {
+    fn count(self) -> Int { self.n }          // OK: an empty row fits in `State`
+}
+
+fn main() {
+    hits = 3
+    io.println("{A { n: 1 }.count()} {B { n: 7 }.count()}")   // prints "3 7"
+}
+```
+
+```
+error[UndeclaredModuleState]: `Counted.count` touches module state but does not declare `State`
+ --> src/count.bl:4:8
+  |
+4 |     fn count(self) -> Int { hits }
+  |        ^^^^^ a trait method with a default body declares `State` in its row
+  |
+  = note: reads `hits` at src/count.bl:4:29
+  = help: add `State` to the row: `fn count(self) -> Int ! State` (every call through `T: Counted` is then charged `State`)
+  = help: or remove the module-state access from the default body, or remove the default body and write `count` in each impl
+```
+
+This E0552 has no `fix:`, and `blink fix` does not apply a repair. The default body is optional, so more than one repair is valid, and the writer must choose, as for `EffectMismatchInFnType` (E0574, §4.15.1) and for an effect in a `! _` default body (§4.15.2). `! State` on a trait method row also charges `State` to every call through `T: Tr`, and lets every impl touch module state. The first `help:` gives the exact row to write, so one edit repairs the code. An editor can offer that edit as a quick fix that the user picks. The second `help:` gives the other repairs.
+
+**A default body under an impl-chosen `_`.** In a `! _` method, `_` holds no effect in the default body (§4.15.2), and `State` is no exception. A default body that touches module state, when the fixed part of the row does not name `State`, is E0552 at the method name, not E0500. The first `help:` gives the row with `State` beside `_`: `! State, _`.
+
+```blink
+let mut hits = 0
+
+trait Hook {
+    fn bump(self) ! _ { hits = hits + 1 }            // ERROR E0552, help: `fn bump(self) ! State, _`
+}
+
+trait Tick {
+    fn bump(self) ! State, _ { hits = hits + 1 }     // OK
+}
+```
+
+**A type that keeps the default.** An impl that does not override a default method has no impl method for it. It gets no check of its own, and E0904 never fires on the body it keeps: the default body already fits the trait row. An impl that overrides the method is checked by E0904, as any impl method is (§4.16.6).
 
 #### 4.16.2 What Puts `State` in a Row
 
@@ -7191,7 +7249,7 @@ Callers see `! Parse.Advance` and know that the call moves the parser. A user-de
 
 #### 4.16.6 Interaction with Existing Features
 
-**Trait impls (§4.5, §3.6).** A trait impl method is a boundary function, and E0904 checks its effective row. So a method that touches module state can implement only a trait method whose row contains `State` or is impl-chosen (§4.15.2). A `Display.fmt`, `Eq.eq`, `Hash.hash` or `Ord.cmp` impl that reads or writes a module-level `let mut`, for example to cache a result, is `TraitContractEffectMismatch` (E0904). Hold the cache in a value that the caller passes in.
+**Trait impls (§4.5, §3.6).** A trait impl method is a boundary function, and E0904 checks its effective row. So a method that touches module state can implement only a trait method whose row contains `State` or is impl-chosen (§4.15.2). A `Display.fmt`, `Eq.eq`, `Hash.hash` or `Ord.cmp` impl that reads or writes a module-level `let mut`, for example to cache a result, is `TraitContractEffectMismatch` (E0904). Hold the cache in a value that the caller passes in. A type that keeps a default has no impl method for it, so E0904 never fires on that default; the compiler checks the default body once, at the trait (§4.16.1 *A trait default body*).
 
 **`async.spawn` (§4.13, §2.8).** Two tasks that touch one module-level `let mut` race. A function value passed to `async.spawn` whose effective row contains `State` is `SpawnTouchesModuleState` (E0651). The rule covers a closure literal and a named function alike. The `help:` line says to pass the data in, return it from the task, or use a `Channel` (§4.13).
 
