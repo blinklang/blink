@@ -940,7 +940,7 @@ type NetError {
 - `Os(op, code)` reports an OS error from a socket call. `op` names the call (for example `"recvfrom"`), and `code` is the `Errno` (§9.1.3.3), so a caller can match on the errno value. `IoError` is not used for errno failures.
 - `InvalidAddr(input)` reports a string that `SockAddr.parse` (§4.4.6) cannot read. `input` is the string as given.
 - An `EAGAIN` or `EWOULDBLOCK` after a socket timeout (`set_timeout`) is `Timeout`, not `Os`.
-- A wait that one call takes as an argument (`UnixListener.accept_timeout`, §4.4.6) ends in `Ok(None)`, not in `Timeout`.
+- A wait that one call takes as an argument ends in `Ok(None)` for `UnixListener.accept_timeout` and in `Ok([])` for `wait_any` (§4.4.6), not in `Timeout`.
 
 HTTP error status codes (4xx, 5xx) are **not** `NetError` variants — they are successful responses with non-2xx status codes. The application decides what constitutes an error via pattern matching on `response.status`.
 
@@ -1586,10 +1586,20 @@ pub fn unix_connect(path: Str) -> Result[UnixStream, NetError] ! Net.Connect
 
 pub fn unix_peer_uid_supported() -> Bool
 
+pub type Waitable {
+    Listener(UnixListener)
+    Conn(UnixConn)
+    Stream(UnixStream)
+    Fd(Int)
+}
+
+pub fn wait_any(items: List[Waitable], wait: Duration) -> Result[List[Int], NetError] ! Net.Listen, Net.Connect, State, Time.Sleep
+
 pub trait UnixListenerOps {
     fn accept(self) -> Result[UnixConn, NetError] ! Net.Listen
     fn accept_timeout(self, wait: Duration) -> Result[UnixConn?, NetError] ! Net.Listen
     fn close(self) ! Net.Listen
+    fn is_closed(self) -> Bool ! Net.Listen
 }
 
 pub trait UnixConnOps {
@@ -1597,6 +1607,7 @@ pub trait UnixConnOps {
     fn write(self, data: Str) -> Result[(), NetError] ! Net.Listen
     fn peer_uid(self) -> Result[Int, NetError] ! Net.Listen
     fn close(self) ! Net.Listen
+    fn is_closed(self) -> Bool ! Net.Listen
 }
 
 pub trait UnixStreamOps {
@@ -1604,6 +1615,7 @@ pub trait UnixStreamOps {
     fn write(self, data: Str) -> Result[(), NetError] ! Net.Connect
     fn peer_uid(self) -> Result[Int, NetError] ! Net.Connect
     fn close(self) ! Net.Connect
+    fn is_closed(self) -> Bool ! Net.Connect
 }
 ```
 
@@ -1613,6 +1625,7 @@ pub trait UnixStreamOps {
 - `read_line` returns the next line without its line terminator, or `None` at end of stream.
 - `write` sends all of `data` or returns an error.
 - `accept_timeout` is `accept` with a limit on the wait (see *Accept with a wait*). `peer_uid` and `unix_peer_uid_supported` give the user id of the peer (see *The peer user id*). A `UnixListener` has no `peer_uid`: a listener has no peer.
+- `wait_any` waits on several handles at once, and `is_closed` tells whether this program closed a handle (see *Wait on several handles*).
 
 **Rows of socket methods.** Rule 2 (§4.4) requires a row on every method of an open socket. The row of a method on an open socket follows this rule (panel deliberation [`open-socket-rows`](../decisions/open-socket-rows.md)):
 
@@ -1629,9 +1642,9 @@ The second sentence is why `accept` and `unix_connect` return different types. A
 | `UdpSocket` | `udp_bind` | `recv_from` | `Net.Listen` |
 | `UdpSocket` | `udp_bind` | `send_to` | `Net.Connect` (the peer address is an argument) |
 | `UdpSocket` | `udp_bind` | `local_addr`, `set_timeout`, `close` | `Net.Listen` |
-| `UnixListener` | `unix_listen` | `accept`, `accept_timeout`, `close` | `Net.Listen` |
-| `UnixConn` | `UnixListener.accept`, `UnixListener.accept_timeout` | `read_line`, `write`, `peer_uid`, `close` | `Net.Listen` |
-| `UnixStream` | `unix_connect` | `read_line`, `write`, `peer_uid`, `close` | `Net.Connect` |
+| `UnixListener` | `unix_listen` | `accept`, `accept_timeout`, `close`, `is_closed` | `Net.Listen` |
+| `UnixConn` | `UnixListener.accept`, `UnixListener.accept_timeout` | `read_line`, `write`, `peer_uid`, `close`, `is_closed` | `Net.Listen` |
+| `UnixStream` | `unix_connect` | `read_line`, `write`, `peer_uid`, `close`, `is_closed` | `Net.Connect` |
 
 The `close` rows follow one rule for every fd: an op on an existing fd takes the row of the call that made it (§9.1 *fd-Table and Process-Control Calls — Which Row*). A raw `close` on a file fd takes `FS.Read` or `FS.Write`, not `! ()`.
 
@@ -1730,7 +1743,7 @@ error[TypeError]: mismatched types
    = help: `accept_timeout` gives `None` when the time runs out; match on it
 ```
 
-**`Ok(None)` and `Timeout`.** A wait that one call takes as an argument ends in `Ok(None)`. The caller asked for "a client or nothing", so "nothing" is an answer, as `None` from `read_line` is an answer. A time limit that `set_timeout` puts on a socket stays on the socket and changes every later call. An `EAGAIN` or `EWOULDBLOCK` after that limit is `Err(NetError.Timeout)` (§4.4.1), as that section says. A Unix-domain socket has no `set_timeout`, so no method in this section gives `Timeout`.
+**`Ok(None)` and `Timeout`.** A wait that one call takes as an argument ends in `Ok(None)`, or in `Ok([])` for `wait_any` (see *Wait on several handles*). The caller asked for "a client or nothing", so "nothing" is an answer, as `None` from `read_line` is an answer. A time limit that `set_timeout` puts on a socket stays on the socket and changes every later call. An `EAGAIN` or `EWOULDBLOCK` after that limit is `Err(NetError.Timeout)` (§4.4.1), as that section says. A Unix-domain socket has no `set_timeout`, so no method in this section gives `Timeout`.
 
 **The peer user id.** `peer_uid` returns the user id that the OS reports for the process at the other end of the connection. The id is not negative.
 
@@ -1777,6 +1790,166 @@ fn accept_own(l: UnixListener, wait: Duration, own: Int) -> Result[UnixConn?, Ne
 ```
 
 A client reads the uid of the server in the same way, with `stream.peer_uid()` on a `UnixStream`. It needs `Net.Connect` alone.
+
+**Wait on several handles.** Decided by panel deliberation [`net-wait-any`](../decisions/net-wait-any.md). `wait_any(items, wait)` waits until one or more items in `items` are ready, or until `wait` ends. It returns the indexes of the ready items in `items`, in ascending order. A server that listens for clients and reads lines from the clients it has uses one call to wait on all of them.
+
+Each item is a `Waitable`:
+
+- `Waitable.Listener(l)` is ready when a client waits for `accept`.
+- `Waitable.Conn(c)` and `Waitable.Stream(s)` are ready when data waits to be read, or when the peer hung up.
+- `Waitable.Fd(n)` holds an fd that the program made, such as the read end of a pipe. It is ready when data waits to be read, or at end of file.
+
+No `std.net` handle gives out its fd. To wait on a handle together with other handles or with an fd, a program puts the handle in a `Waitable`.
+
+The result of a call:
+
+- One or more items are ready before `wait` ends: `Ok(ready)`. `ready` holds the index of each ready item, in ascending order.
+- No item is ready before `wait` ends: `Ok([])`. `Ok([])` means "the time ran out", and it means nothing else. Every fault is an `Err`.
+- `Duration.ms(0)` checks once and does not wait.
+- A wait that is more than zero and less than 1 ms is 1 ms.
+- A negative `wait` gives `Err(NetError.Os(op: "poll", code: EINVAL))`.
+- A signal that interrupts the wait (`EINTR`) does not end it. The call waits again for the time that is left. `EINTR` never gives `Ok([])` and never gives an `Err`.
+- The list holds a handle that this program closed: `Err(NetError.Os(op: "poll", code: EBADF))`. The close can come before the call, or from another task while the call waits. The whole wait fails, also when other items are ready. A closed handle is never in `ready`.
+- `Waitable.Fd(n)`, where `n` names no open fd, gives `EBADF` by the same rule: for example a number that no call opened, or an fd that the program already closed. If a later call opened a new fd with the same number, the wait uses that new fd.
+- A peer hangs up: the item of its handle is ready. `read_line` on the handle then gives `Ok(None)`.
+- Readiness is a level. An item that stays ready is in the result of the next call too.
+- One call waits one time. It does not loop, except to wait again after `EINTR`.
+- The call does not block after `wait` ends.
+- `op` is `"poll"` in every `Err` that `wait_any` gives.
+- A `mock_clock` handler (§8.10.3) does not shorten the wait, as for `std.libc.poll` (§9.1). The wait is in the OS.
+
+```blink
+import std.net.{NetError, UnixConn, UnixListener, Waitable, wait_any}
+import std.time.{Duration}
+
+fn waits(l: UnixListener, c: UnixConn, dead: UnixConn) -> Result[(), NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let items = [Waitable.Listener(l), Waitable.Conn(c)]
+    let a = wait_any(items, Duration.ms(500))      // Ok([1]) if a line comes on c in 500 ms, Ok([]) if nothing comes
+    let b = wait_any(items, Duration.ms(0))        // one check: Ok([1]) again if the line is not read yet
+    let d = wait_any(items, Duration.nanos(1))     // waits up to 1 ms, not 0
+    let e = wait_any(items, Duration.ms(-5))       // Err(NetError.Os(op: "poll", code: EINVAL))
+    dead.close()
+    let f = wait_any([Waitable.Conn(dead), Waitable.Conn(c)], Duration.ms(500))
+                                                   // Err(NetError.Os(op: "poll", code: EBADF)), also when c has a line
+    Ok(())
+}
+```
+
+**What ready does not promise.** A ready connection has one or more bytes to read, or its peer hung up. A ready listener has a client at the time of the check. Ready tells no more:
+
+- A ready connection can hold half a line. `read_line` then blocks until the rest of the line comes.
+- A ready listener had a client at the time of the check. The client can go away before the accept. Call `accept_timeout(Duration.ms(0))`, which gives `Ok(None)` in that case and does not block. `accept` can block.
+
+**The row of `wait_any`.** The row is fixed: `! Net.Listen, Net.Connect, State, Time.Sleep`. It is the same for every list. `Net.Listen` is the row of a `UnixListener` and a `UnixConn`. `Net.Connect` is the row of a `UnixStream`. `State` is the row of an fd from `pipe`, `memfd_create` or `socketpair` (§9.1 *fd-Table and Process-Control Calls — Which Row*). `Time.Sleep` is the row of the wait. A wait of 0 also takes `Time.Sleep`, because a row names what the call can do. A later trait over both stream types (see *Rows of socket methods*) does not change this row.
+
+A caller that does not declare the full row gets the missing-effect error, also when its list holds no `UnixStream`. Here `route_once` declares only `! Net.Listen, Time.Sleep`:
+
+```
+error[UndeclaredEffect]: undeclared effect
+ --> router.bl:7:17
+  |
+7 |     let ready = wait_any(items, Duration.ms(500))?
+  |                 ^^^^^^^^ `wait_any` requires effects `Net.Listen, Net.Connect, State, Time.Sleep`
+  |
+  = note: function `route_once` declares `Net.Listen, Time.Sleep` but is missing `Net.Connect, State`
+```
+
+**Is a handle closed.** `is_closed()` returns `true` after this program called `close` on the handle, and `false` before that. It does no I/O. Its row is the maker row of its type, as for every method of an open socket (see the table above). A function that calls `is_closed` on a `UnixConn` and does not declare `Net.Listen` gets E0500. This is not like `unix_peer_uid_supported()`, which needs no socket and has no row.
+
+- `is_closed` reports only a close by this program. A peer hangup does not change it. After a hangup, the item of the handle is ready, `read_line` gives `Ok(None)`, and `is_closed()` stays `false` until the program calls `close`.
+- `is_closed` tells the state at the time of the call. It does not promise the state later. Another task can close the handle after `is_closed()` gives `false`. A `wait_any` after that close gives `EBADF`.
+
+```blink
+let gone = conn.is_closed()     // false: the program did not close conn
+conn.close()
+let now = conn.is_closed()      // true
+```
+
+**Example: a router.** A router listens for clients, and reads lines from the clients that it has. Index 0 is the listener, and index `i + 1` is `conns[i]`. A connection that the router closes leaves the list in the same step, so the next wait does not see a closed handle:
+
+```blink
+import std.net.{NetError, UnixConn, UnixListener, Waitable, wait_any}
+import std.time.{Duration}
+
+/// One turn of the router. Waits up to 500 ms for a new client or a line from a client.
+/// Returns the connections that stay open.
+fn route_once(l: UnixListener, conns: List[UnixConn]) -> Result[List[UnixConn], NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let mut items = [Waitable.Listener(l)]              // index 0: the listener
+    for c in conns {
+        items.push(Waitable.Conn(c))                    // index i + 1: conns[i]
+    }
+    let ready = wait_any(items, Duration.ms(500))?      // Ok([]): 500 ms passed and nothing was ready
+    let mut keep: List[UnixConn] = []
+    for (i, c) in conns.enumerate() {
+        if !ready.contains(i + 1) {
+            keep.push(c)                                // not ready: keep it
+            continue
+        }
+        match c.read_line() {
+            Ok(Some(line)) => {
+                c.write("ok: {line}\n")?
+                keep.push(c)
+            }
+            Ok(None) => c.close()                       // the peer hung up: close it, and it leaves the list
+            Err(_) => c.close()                         // a read fault: close it, and it leaves the list
+        }
+    }
+    if ready.contains(0) {
+        match l.accept_timeout(Duration.ms(0))? {
+            Some(c) => keep.push(c)                     // a new client joins the list
+            None => ()                                  // the client went away before the accept
+        }
+    }
+    Ok(keep)
+}
+```
+
+**Example: a worker.** A worker listens for clients, and also waits for the end of a child process. The program made a pipe, gave its write end to the child, and closed its own copy of the write end. The child writes nothing to the pipe, so the read end reads end of file when the child ends. Index 0 is the listener, and index 1 is the pipe:
+
+```blink
+import std.net.{NetError, UnixListener, Waitable, wait_any}
+import std.time.{Duration}
+
+/// One turn of the worker. Waits up to 500 ms for a new client or for the end of the child.
+/// `done` is the read end of the pipe. Returns `true` when the child ended.
+fn work_once(l: UnixListener, done: Int) -> Result[Bool, NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let items = [Waitable.Listener(l), Waitable.Fd(done)]   // index 0: the listener; index 1: the pipe
+    let ready = wait_any(items, Duration.ms(500))?
+    if ready.contains(0) {
+        match l.accept_timeout(Duration.ms(0))? {
+            Some(c) => serve(c)
+            None => ()                                      // the client went away before the accept
+        }
+    }
+    Ok(ready.contains(1))                                   // the pipe is at end of file: the child ended
+}
+```
+
+At end of file the pipe stays ready, so every later wait reports index 1 again. When `work_once` gives `true`, the caller closes `done` with the call that made it, and puts no `Waitable.Fd(done)` in a later wait. A closed `done` in the list gives `EBADF`.
+
+**Recover from `EBADF`.** `EBADF` from `wait_any` means that a handle in the list was closed. Drop the closed handles with `is_closed`, then wait again:
+
+```blink
+import std.libc.{ERR_BADF}
+import std.net.{NetError, UnixConn, Waitable, wait_any}
+import std.time.{Duration}
+
+/// Waits up to 500 ms for a line on one of `conns`. Returns the open connections and the ready indexes in them.
+fn wait_lines(conns: List[UnixConn]) -> Result[(List[UnixConn], List[Int]), NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let mut live = conns
+    let ready = match wait_any(live.map(fn(c) { Waitable.Conn(c) }), Duration.ms(500)) {
+        Ok(r) => r
+        Err(NetError.Os(_, e)) if e.code == ERR_BADF => {
+            live = live.filter(fn(c) { !c.is_closed() })     // a handle in the list was closed: drop it
+            wait_any(live.map(fn(c) { Waitable.Conn(c) }), Duration.ms(500))?
+        }
+        Err(e) => return Err(e)
+    }
+    Ok((live, ready))
+}
+```
+
+The second wait can also give `EBADF`, if another task closes a handle after the `filter`. A program that closes a handle and drops it from its list in the same step, as `route_once` does, gets no `EBADF` from its own closes.
 
 ##### TCP stream sockets
 
