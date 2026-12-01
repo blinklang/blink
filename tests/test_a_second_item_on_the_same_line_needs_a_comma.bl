@@ -1,0 +1,90 @@
+// A list literal, a struct literal, an import list and a brace pattern each take a comma or a
+// line break between two items. A second item on the same line with no comma is one error at
+// that item, and the items after it still parse.
+
+import std.process.{ChildEnd, ChildLimits, LimitKind}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/second_item_needs_a_comma"
+
+type Run {
+    end: ChildEnd
+    errors: List[Str]
+    out: Str
+}
+
+fn check(name: Str, src: Str) -> Run ! FS.Write, FS.Read, Env.Read, Process.Spawn {
+    let _ = process.run("sh", ["-c", "mkdir -p {DIR}"]).unwrap()
+    let path = "{DIR}/{name}.bl"
+    fs.write(path, src).unwrap()
+    // A host that cannot cap memory still has the timeout, which ends a loop before it grows far.
+    let memory = if process.can_limit(LimitKind.Memory) { Some(512 * 1024 * 1024) } else { None }
+    let limits = ChildLimits { timeout: Some(Duration.seconds(10)), memory: memory, grace: Duration.seconds(0) }
+    let r = process.run(compile_test_helpers.blinkc_path(), ["--json", "--check-only", path, "/dev/null"], limits: limits).unwrap()
+    let _ = process.run("sh", ["-c", "rm -f {path}"]).unwrap()
+    let mut errors: List[Str] = []
+    for line in r.err_out.split("\n") {
+        if line.contains("\"severity\":\"error\"") { errors.push(line) }
+    }
+    Run { end: r.end, errors: errors, out: r.err_out }
+}
+
+fn expect_one_comma_error(name: Str, src: Str, message: Str, line: Int, col: Int) ! FS.Write, FS.Read, Env.Read, Process.Spawn, IO.Eprint {
+    let r = check(name, src)
+    if r.end != ChildEnd.Exited(1) || r.errors.len() != 1 { io.eprintln("{name}: want exit 1 and one error, got {r.end}:\n{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(r.errors.len(), 1)
+    let e = r.errors.get(0).unwrap()
+    assert(e.contains("\"name\":\"UnexpectedToken\""))
+    assert(e.contains(message))
+    assert(e.contains("\"line\":{line},\"col\":{col}"))
+}
+
+fn expect_clean(name: Str, src: Str) ! FS.Write, FS.Read, Env.Read, Process.Spawn, IO.Eprint {
+    let r = check(name, src)
+    if r.end != ChildEnd.Exited(0) { io.eprintln("{name}: want exit 0, got {r.end}:\n{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(0))
+}
+
+test "two list elements on one line with no comma are one error" {
+    expect_one_comma_error("list", "fn main() \{\n    let a = [1 2]\n    io.println(\"\{a.len()}\")\n}\n", "expected `,` or `]` after a list element, got INT", 2, 16)
+}
+
+test "two struct literal fields on one line with no comma are one error" {
+    let src = "type P \{\n    a: Int\n    b: Int\n}\nfn main() \{\n    let p = P \{ a: 1 b: 2 }\n    io.println(\"\{p.a + p.b}\")\n}\n"
+    expect_one_comma_error("struct_lit", src, "expected `,` or `}` after a field, got IDENT", 6, 22)
+}
+
+test "two imported names on one line with no comma are one error" {
+    let src = "import std.path.\{path_dirname path_join}\nfn main() \{\n    io.println(\"\{path_dirname(\"a/b\")}\{path_join(\"a\", \"b\")}\")\n}\n"
+    expect_one_comma_error("import", src, "expected `,` or `}` after an imported name, got IDENT", 1, 31)
+}
+
+test "two brace pattern fields on one line with no comma are one error" {
+    let src = "type P \{\n    a: Int\n    b: Int\n}\nfn main() \{\n    let p = P \{ a: 1, b: 2 }\n    match p \{\n        P \{ a b } => io.println(\"\{a + b}\")\n    }\n}\n"
+    expect_one_comma_error("brace_pattern", src, "expected `,` or `}` after a field, got IDENT", 8, 15)
+}
+
+// Whether a line break alone may separate two list elements is an open spec question. Until
+// the spec settles it, a list with one element per line and no commas still compiles.
+test "list elements on their own lines with no commas still compile" {
+    expect_clean("list_lines", "fn main() \{\n    let a = [\n        1\n        2 // two\n        3\n    ]\n    io.println(\"\{a.len()}\")\n}\n")
+}
+
+test "struct literal fields, imported names and brace pattern fields on their own lines need no comma" {
+    let src = "import std.path.\{\n    path_dirname\n    path_join\n}\ntype P \{\n    a: Int\n    b: Int\n}\nfn main() \{\n    let p = P \{\n        a: 1\n        b: 2\n    }\n    match p \{\n        P \{\n            a,\n            b: bb\n        } => io.println(\"\{a + bb}\{path_dirname(\"a/b\")}\{path_join(\"a\", \"b\")}\")\n    }\n}\n"
+    expect_clean("lines", src)
+}
+
+test "a stray comma between list elements is one error, not a second one for the missing comma" {
+    let r = check("stray_comma", "fn main() \{\n    let a = [1, , 2]\n    io.println(\"\{a.len()}\")\n}\n")
+    if r.end != ChildEnd.Exited(1) || r.errors.len() != 1 { io.eprintln("stray_comma: want exit 1 and one error, got {r.end}:\n{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(r.errors.len(), 1)
+    assert(r.errors.get(0).unwrap().contains("\"line\":2,\"col\":17"))
+}
+
+test "a comment may sit after the brace and the rest marker of a brace pattern" {
+    let src = "type P \{\n    a: Int\n    b: Int\n}\nfn main() \{\n    let p = P \{ a: 1, b: 2 }\n    match p \{\n        P \{ // first\n            a, .. // rest\n        } => io.println(\"\{a}\")\n    }\n}\n"
+    expect_clean("pattern_comments", src)
+}

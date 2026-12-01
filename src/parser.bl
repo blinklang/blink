@@ -2692,6 +2692,35 @@ fn skip_newlines_and_comments() ! Parse.Advance {
     }
 }
 
+// Whether `k` ends a bracketed list, its own or an enclosing one, or sits where no item can.
+fn ends_item_list(k: TokenKind) -> Bool {
+    k == TokenKind.RBracket || k == TokenKind.RParen || k == TokenKind.RBrace || k == TokenKind.EOF || k == TokenKind.InterpEnd || k == TokenKind.StringEnd || k == TokenKind.StringPart
+}
+
+// The separator after an item of a list, a struct literal, an import list or a brace pattern,
+// with the line breaks and comments around it. A comma or a line break separates two items.
+// False when a closer comes next: the caller's closing `expect` owns it. A next item on the
+// same line with no comma is one error, and the loop goes on as if the comma were there, so
+// the rest of the items still parse. `item_errs` is `diag_count` where the item began: an item
+// that reported an error has already said what is wrong there, and a missing comma after it
+// would be a second error for one mistake.
+fn take_item_separator(closer: TokenKind, after: Str, item_errs: Int) -> Bool ! Parse.Advance, Diag.Report {
+    let start = pos
+    skip_newlines_and_comments()
+    // A `//` comment runs to the end of its line, and the lexer takes that line break with it.
+    let broke_line = pos != start
+    if at(TokenKind.Comma) {
+        advance()
+        skip_newlines_and_comments()
+        return !ends_item_list(peek_kind())
+    }
+    if ends_item_list(peek_kind()) { return false }
+    if !broke_line && diag_count == item_errs {
+        diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "expected `,` or `{token_kind_name(closer)}` after {after}, got {token_kind_name(peek_kind())}", peek_line(), peek_col(), peek_end_col(), "put a comma before it")
+    }
+    true
+}
+
 fn maybe_newline() ! Parse.Advance {
     if at(TokenKind.Newline) {
         advance()
@@ -3167,6 +3196,7 @@ fn parse_import_stmt() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
         skip_newlines_and_comments()
         names_sl = new_sublist()
         while !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
+            let item_errs = diag_count
             let item_line = peek_line()
             let item_col = peek_col()
             let item_name = expect_value(TokenKind.Ident)
@@ -3181,11 +3211,7 @@ fn parse_import_stmt() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
                 line: item_line, col: item_col,
             })
             sublist_push(names_sl, name_node)
-            skip_newlines_and_comments()
-            if at(TokenKind.Comma) {
-                advance()
-                skip_newlines_and_comments()
-            }
+            if !take_item_separator(TokenKind.RBrace, "an imported name", item_errs) { break }
         }
         expect(TokenKind.RBrace)
         finalize_sublist(names_sl)
@@ -6880,6 +6906,7 @@ fn parse_struct_lit(type_name: Str, sl_line: Int, sl_col: Int) -> Int ! Parse.Ad
             skip_newlines_and_comments()
             break
         }
+        let item_errs = diag_count
         let fld_line = peek_line()
         let fld_col = peek_col()
         let fname = expect_value(TokenKind.Ident)
@@ -6889,10 +6916,7 @@ fn parse_struct_lit(type_name: Str, sl_line: Int, sl_col: Int) -> Int ! Parse.Ad
         let sf = node_count()
         node_push(AstNode { kind: NodeKind.StructLitField, name: fname, value: fval, line: fld_line, col: fld_col, end_line: tokens.lines.get(pos - 1).unwrap(), end_col: tokens.end_cols.get(pos - 1).unwrap() })
         sublist_push(flds, sf)
-        if at(TokenKind.Comma) {
-            advance()
-        }
-        skip_newlines_and_comments()
+        if !take_item_separator(TokenKind.RBrace, "a field", item_errs) { break }
     }
     expect(TokenKind.RBrace)
     finalize_sublist(flds)
@@ -6918,6 +6942,8 @@ fn parse_list_lit() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     skip_newlines_and_comments()
     let elems = new_sublist()
     while !at(TokenKind.RBracket) && !at(TokenKind.EOF) {
+        let before = pos
+        let item_errs = diag_count
         if at(TokenKind.DotDot) {
             let sp_line = peek_line()
             let sp_col = peek_col()
@@ -6929,10 +6955,11 @@ fn parse_list_lit() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
         } else {
             sublist_push(elems, parse_expr())
         }
-        if at(TokenKind.Comma) {
-            advance()
-        }
-        skip_newlines_and_comments()
+        // An element that ate no token has been reported by parse_expr. Today such a token is
+        // one that ends_item_list also stops at, but a loop that goes round without eating a
+        // token grows without limit, so the list does not rest on that staying true.
+        if pos == before { break }
+        if !take_item_separator(TokenKind.RBracket, "a list element", item_errs) { break }
     }
     expect(TokenKind.RBracket)
     finalize_sublist(elems)
@@ -7298,20 +7325,21 @@ fn report_mut_after_with_as(name_tok: Int) ! Diag.Report {
 // error and no field, so the type checker does not report it again as a field.
 fn parse_brace_pattern(kind: NodeKind, name: Str, type_name: Str, sp_line: Int, sp_col: Int) -> Int ! Diag.Report, Parse.Advance, Parse.Build {
     advance()
-    skip_newlines()
+    skip_newlines_and_comments()
     let flds = new_sublist()
     let mut has_rest = 0
     while !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
         if at(TokenKind.DotDot) {
             advance()
             has_rest = 1
-            skip_newlines()
+            skip_newlines_and_comments()
             if at(TokenKind.Comma) {
                 advance()
-                skip_newlines()
+                skip_newlines_and_comments()
             }
             break
         }
+        let item_errs = diag_count
         let mut fld_line = peek_line()
         let mut fld_col = peek_col()
         let fld_mut = parse_field_mut()
@@ -7333,10 +7361,7 @@ fn parse_brace_pattern(kind: NodeKind, name: Str, type_name: Str, sp_line: Int, 
             node_push(AstNode { kind: NodeKind.StructLitField, name: fname, pattern: fpat, is_mut: pun_mut, line: fld_line, col: fld_col, end_line: tokens.lines.get(pos - 1).unwrap(), end_col: tokens.end_cols.get(pos - 1).unwrap() })
             sublist_push(flds, sf)
         }
-        if at(TokenKind.Comma) {
-            advance()
-            skip_newlines()
-        }
+        if !take_item_separator(TokenKind.RBrace, "a field", item_errs) { break }
     }
     let closed = at(TokenKind.RBrace)
     expect(TokenKind.RBrace)

@@ -1,0 +1,69 @@
+// A parse error can leave a list literal on a token that no expression eats: a call's `)`
+// check eats the `"` of `f(>"x")` and leaves the string's text and closer behind, and a list
+// in a string hole stops at the hole's closer. The list then ends with a parse error. It must
+// not go round again on the same token, which grew the compiler without limit. Each case runs
+// under a time and a memory cap, so a loop fails the row and does not hang the run.
+
+import std.process.{ChildEnd, ChildLimits, LimitKind}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/list_element_eats_no_token"
+
+type Case {
+    name: Str
+    // The expression after `let a = ` in main.
+    expr: Str
+    // The first error row's message holds this.
+    first: Str
+    // The number of error rows, or -1 for a cascade that this test does not pin.
+    errors: Int
+}
+
+fn cases() -> List[Case] {
+    [
+        Case { name: "call_gt_string", expr: "[f(>\"x\")]", first: "unexpected token >", errors: -1 },
+        Case { name: "call_missing_comma_string", expr: "[f(1 \"x\")]", first: "expected ), got STRING_START", errors: -1 },
+        Case { name: "call_gt_interp", expr: "[f(>\"a\{x}b\")]", first: "unexpected token >", errors: -1 },
+        Case { name: "method_gt_string", expr: "[a.b(>\"x\")]", first: "unexpected token >", errors: -1 },
+        Case { name: "brackets_gt_string", expr: "[f[>\"x\"]]", first: "unexpected token >", errors: -1 },
+        Case { name: "arm_body", expr: "match x \{ _ => [f(>\"x\")] }", first: "unexpected token >", errors: -1 },
+        // The hole's own recovery owns its closer, so the list leaves it and the hole is one error.
+        Case { name: "hole_open_list", expr: "\"\{[}\"", first: "could not parse interpolation expression", errors: 1 },
+        Case { name: "hole_list_trailing_comma", expr: "\"\{[1, }\"", first: "could not parse interpolation expression", errors: 1 },
+    ]
+}
+
+fn error_rows(err_out: Str) -> List[Str] {
+    let mut rows: List[Str] = []
+    for line in err_out.split("\n") {
+        if line.contains("\"severity\":\"error\"") { rows.push(line) }
+    }
+    rows
+}
+
+fn problem(c: Case) -> Str ! FS.Write, FS.Read, Env.Read, Process.Spawn {
+    let path = "{DIR}/{c.name}.bl"
+    fs.write(path, "fn main() \{\n    let a = {c.expr}\n}\n").unwrap()
+    // A host that cannot cap memory still has the timeout, which ends a loop before it grows far.
+    let memory = if process.can_limit(LimitKind.Memory) { Some(512 * 1024 * 1024) } else { None }
+    let limits = ChildLimits { timeout: Some(Duration.seconds(10)), memory: memory, grace: Duration.seconds(0) }
+    let r = process.run(compile_test_helpers.blinkc_path(), ["--json", "--check-only", path, "/dev/null"], limits: limits).unwrap()
+    if r.end != ChildEnd.Exited(1) { return "{c.name}: {r.end}, want exit 1\n{r.err_out}" }
+    let rows = error_rows(r.err_out)
+    if rows.len() == 0 { return "{c.name}: no error row:\n{r.err_out}" }
+    if !rows.get(0).unwrap().contains(c.first) { return "{c.name}: want the first error to hold `{c.first}`, got:\n{r.err_out}" }
+    if c.errors != -1 && rows.len() != c.errors { return "{c.name}: want {c.errors} error rows, got {rows.len()}:\n{r.err_out}" }
+    ""
+}
+
+test "a list literal whose element eats no token ends with a parse error" {
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}; mkdir -p {DIR}"]).unwrap()
+    let mut problems: List[Str] = []
+    for c in cases() {
+        let p = problem(c)
+        if p != "" { problems.push(p) }
+    }
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}"]).unwrap()
+    if problems.len() > 0 { io.eprintln(problems.join("\n")) }
+    assert_eq(problems.len(), 0)
+}
