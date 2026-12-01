@@ -1024,6 +1024,7 @@ A tuple's `debug()` is each element's debug text, joined by `", "` in parenthese
 | `.is_infinite()` | Bool | `true` for `inf` and `-inf` only; a NaN is neither finite nor infinite |
 | `.truncate()` | Int | Drop the fraction |
 | `.to_int_checked()` | Result | Float to Int; fails out of range |
+| `.to_f32_checked()` | Result[F32, ConversionError] | Nearest `F32` (ties to even); `Err` only for a finite value too large for `F32`; NaN and infinities convert. Same as `F32.try_from(f)`. `x.to_float()` on an `F32` widens exactly |
 | `.to_bits()` | U64 | IEEE 754 bit pattern (`F32`: `U32`); not a conversion |
 | `Float.from_bits(b)` | Float | Value with bit pattern `b: U64` (`F32.from_bits(U32)`); every pattern is valid, NaN payloads are kept |
 | `.is_sign_negative()` | Bool | The sign bit: `true` for `-0.0` and for a NaN with the sign bit set |
@@ -1036,6 +1037,8 @@ A tuple's `debug()` is each element's debug text, joined by `", "` in parenthese
 | `.sin()` / `.cos()` / `.tan()` / `.asin()` / `.acos()` / `.atan()` | Float | Trigonometry in radians |
 | `y.atan2(x)` | Float | Angle of the point (x, y); `self` is y |
 | `Float.PI`, `E`, `INF`, `NAN`, `MAX`, `EPSILON`, `MIN_POSITIVE` | Float | Constants (also on `F32`); `MIN_POSITIVE` is the smallest positive normal value. No `MIN` and no `NEG_INF`: write `-Float.MAX`, `-Float.INF` |
+
+A float literal takes `F32` where the context wants one: `let a: F32 = 0.1`, an `F32` argument, field, return or list element, and a literal or literal tree beside an `F32` operand of `+ - * /` or a comparison (`x * 2.0`, `x * (1.5 + 0.25)`, `x < 1.0`). `F32` has no `%`. It rounds once, from the decimal digits to the nearest `F32`, not through `Float`. An integer literal never takes `F32`: `x * 2` is E0300 at the `2` (write `2.0`). A name never converts: with `let y = 2.0`, `x * y` is E0300 with the help `let y: F32 = 2.0`. A literal that rounds to an infinity at `F32`, such as `3.5e38`, is E1138; the largest finite `F32` is `3.4028235e38`.
 
 `Float` has a total order: `==`, `<` and sort treat `NaN` as equal to itself and above all numbers, and `-0.0` as equal to `0.0`. Use `ieee_eq` for IEEE comparison. No `Float` equality tells `-0.0` from `0.0`; to test the sign, use `x.is_sign_negative()`. A comparison with a written `-0.0` operand (`x == -0.0`, `x < -0.0`, `x.ieee_eq(-0.0)`, `assert_eq(x, -0.0)`) gives the same result for `0.0` and warns `NegativeZeroComparison` (W0706). To test for negative zero, use `x == 0.0 && x.is_sign_negative()`. Equal bits imply `==`, but `==` does not imply equal bits. `to_bits`, `from_bits` and `is_sign_negative` need no import. `Float.INF` is positive infinity (`-Float.INF` is negative infinity) and `Float.NAN` is a NaN with no fixed sign or payload; both need no import. `x == Float.NAN` is `true` for every NaN, so test for NaN with `x.is_nan()`, and for a finite value with `x.is_finite()`.
 

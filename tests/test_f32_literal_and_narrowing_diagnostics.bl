@@ -1,0 +1,228 @@
+// The diagnostics of float literals at F32 and of Float to F32 (sections/03_types.md §3.2
+// *Operator operands*, *Float literal value*; §3c.3 *Narrowing Conversions*). An integer literal
+// never takes F32: E0300 at the literal. A name never takes the type of an operand; a binding of
+// a float literal with no annotation gets help that names the annotation. A literal that rounds to
+// an infinity at F32 is E1138 at the literal. F32.from(f) and f.to_f32() name the checked call.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/f32_literal_and_narrowing_diagnostics"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B {args}")
+}
+
+// Checks a program that must fail: the error count, each wanted text, and each text that must
+// not be in the report.
+fn expect_errors_without(name: Str, src: Str, count: Int, want: List[Str], absent: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    if r.success() { return "{name}: want a failed check, got exit 0" }
+    let mut problems: List[Str] = []
+    if !r.err_out.contains("{count} error(s) found") { problems.push("{name}: want {count} error(s):\n{r.err_out}") }
+    for w in want {
+        if !r.err_out.contains(w) { problems.push("{name}: want `{w}` in:\n{r.err_out}") }
+    }
+    for a in absent {
+        if r.err_out.contains(a) { problems.push("{name}: want no `{a}` in:\n{r.err_out}") }
+    }
+    problems.join("\n")
+}
+
+fn expect_errors(name: Str, src: Str, count: Int, want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    expect_errors_without(name, src, count, want, [])
+}
+
+fn expect_clean(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    if !r.success() { return "{name}: want a clean check, got:\n{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "an integer literal at F32 is E0300 at the literal" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_errors("int_operand", #"fn scale(x: F32) -> F32 {
+    x * 2
+}
+fn main() { let _ = scale(F32.from_bits(0.to_u32())) }
+"#, 1, ["error[TypeError]", "2 is an integer literal, and F32 is not an integer type", "int_operand.bl:2:9"]),
+        expect_errors("int_in_mixed_tree", #"fn scale(x: F32) -> F32 {
+    x * (1 + 0.5)
+}
+fn main() { let _ = scale(F32.from_bits(0.to_u32())) }
+"#, 1, ["error[TypeError]", "1 is an integer literal, and F32 is not an integer type", "int_in_mixed_tree.bl:2:10"]),
+        expect_errors("int_at_binding", #"fn main() {
+    let g: F32 = 2
+    let _ = g
+}
+"#, 1, ["error[TypeError]", "2 is an integer literal, and F32 is not an integer type", "int_at_binding.bl:2:18"]),
+    ])
+}
+
+test "a mixed literal tree with no F32 near it stays the Int and Float error" {
+    report([
+        expect_errors_without("mixed_tree_no_type", #"fn main() {
+    let k = 1 + 0.5
+    let _ = k
+}
+"#, 1, ["incompatible types Int and Float"], ["is an integer literal"]),
+    ])
+}
+
+test "a name never takes F32, and a float literal binding gets the annotation help" {
+    report([
+        expect_errors("name_bound_to_literal", #"fn scale(x: F32) -> F32 {
+    let y = 2.0
+    x * y
+}
+fn main() { let _ = scale(F32.from_bits(0.to_u32())) }
+"#, 1, ["error[TypeError]", "let y: F32 = 2.0"]),
+        expect_errors_without("name_is_a_param", #"fn scale(x: F32, p: Float) -> F32 {
+    x * p
+}
+fn main() { let _ = scale(F32.from_bits(0.to_u32()), 1.0) }
+"#, 1, ["error[TypeError]"], ["let p: F32"]),
+    ])
+}
+
+test "a float literal that rounds to an infinity at F32 is E1138 at the literal" {
+    report([
+        expect_errors("f32_too_large", #"fn main() {
+    let b: F32 = 3.5e38
+    let _ = b
+}
+"#, 1, ["error[FloatLiteralOutOfRange]", "`3.5e38` is too large for `F32`", "rounds to infinity", "the largest finite `F32` is 3.4028235e38", "f32_too_large.bl:2:18"]),
+        expect_errors("f32_too_large_negative", #"fn main() {
+    let c: F32 = -3.5e38
+    let _ = c
+}
+"#, 1, ["error[FloatLiteralOutOfRange]", "`3.5e38` is too large for `F32`", "f32_too_large_negative.bl:2:19"]),
+        expect_errors("f32_too_large_in_tree", #"fn scale(x: F32) -> F32 {
+    x * (1.0 + 3.5e38)
+}
+fn main() { let _ = scale(F32.from_bits(0.to_u32())) }
+"#, 1, ["error[FloatLiteralOutOfRange]", "`3.5e38` is too large for `F32`", "f32_too_large_in_tree.bl:2:16"]),
+        expect_errors("f32_midpoint_rounds_up", #"fn main() {
+    let h: F32 = 3.40282356779733661637539395458142568448e38
+    let _ = h
+}
+"#, 1, ["error[FloatLiteralOutOfRange]", "is too large for `F32`"]),
+        expect_errors_without("float_too_large_at_f32",#"fn main() {
+    let b: F32 = 1e999
+    let _ = b
+}
+"#, 1, ["error[FloatLiteralOutOfRange]", "`1e999` is too large for `Float`"], ["for `F32`"]),
+        expect_clean("f32_edges_are_fine", #"fn main() {
+    let d: F32 = 3.4028235e38
+    let e: F32 = 1e-50
+    let f: F32 = -0.5
+    let big = 3.5e38
+    let _ = d + e + f
+    let _ = big
+}
+"#),
+    ])
+}
+
+test "a float tree at F32 keeps the F32 refusal of `%`" {
+    report([
+        expect_errors("rem_tree_at_f32", #"fn main() {
+    let r: F32 = 5.0 % 2.0
+    let _ = r
+}
+"#, 1, ["arithmetic `%` is not defined on F32"]),
+        expect_errors("rem_literal_beside_f32", #"fn rem(x: F32) -> F32 {
+    x % 2.0
+}
+fn main() { let _ = rem(F32.from_bits(0.to_u32())) }
+"#, 1, ["arithmetic `%` is not defined on F32"]),
+    ])
+}
+
+test "a float tree beside a Str keeps the Str `+` error on either side" {
+    report([
+        expect_errors("float_tree_plus_str", #"fn main() {
+    let s = "a"
+    let t = 1.5 + s
+    let _ = t
+}
+"#, 1, ["error[StrPlusUnsupported]"]),
+        expect_errors("str_plus_float_tree", #"fn main() {
+    let s = "a"
+    let t = s + 1.5
+    let _ = t
+}
+"#, 1, ["error[StrPlusUnsupported]"]),
+    ])
+}
+
+test "F32.from and to_f32 on a Float name the checked conversion" {
+    report([
+        expect_errors("from_float", #"fn main() {
+    let f = 2.5
+    let _ = F32.from(f)
+}
+"#, 1, ["error[NoConversionImpl]", "f.to_f32_checked()", "F32.try_from(f)"]),
+        expect_errors("to_f32_on_float", #"fn main() {
+    let w = 2.5
+    let _ = w.to_f32()
+}
+"#, 1, ["error[UnresolvedMethod]", "w.to_f32_checked()"]),
+        expect_errors_without("from_operator_tree", #"fn main() {
+    let g = 2.5
+    let _ = F32.from(g + 1.0)
+}
+"#, 1, ["error[NoConversionImpl]", "(g + 1.0).to_f32_checked()", "F32.try_from(g + 1.0)"], ["((g + 1.0))"]),
+        expect_errors("into_negated", #"fn main() {
+    let f = 2.5
+    let n: F32 = (-f).into()
+    let _ = n
+}
+"#, 1, ["error[NoConversionImpl]", "F32.try_from(-f)"]),
+        expect_errors("from_if_operand", #"fn main() {
+    let f = 2.5
+    let c = true
+    let _ = F32.from(if c { f } else { 1.0 })
+}
+"#, 1, ["error[NoConversionImpl]", ".to_f32_checked()"]),
+    ])
+}
+
+test "the E1138 caret at F32 covers the whole literal" {
+    report([
+        expect_errors("f32_caret_width", #"fn main() {
+    let b: F32 = 3.5e38
+    let _ = b
+}
+"#, 1, ["^^^^^^"]),
+    ])
+}
+
+test "a literal with an exponent near the Int limit does not crash the F32 range check" {
+    report([
+        expect_clean("f32_huge_negative_exponent", #"fn main() {
+    let a: F32 = 0.0e-9223372036854775808
+    let b: F32 = 0.5e-9223372036854775808
+    let _ = a + b
+}
+"#),
+    ])
+}
