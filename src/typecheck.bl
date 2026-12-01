@@ -2331,9 +2331,12 @@ type ReportFacts {
     // The open types an E0301 was reported for. A match reports once, at its first variant
     // head: every later arm over that type has the same cause.
     open_head_metavars: List[Int]
+    // The E0504 entry of each removed call whose replacement is no code, by its call node. The
+    // name walk reports it before the body walk knows whether the call's value is dropped.
+    delete_if_dropped: Map[Int, Int]
 }
 
-let mut tc_reports: ReportFacts = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [] }
+let mut tc_reports: ReportFacts = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map() }
 
 // Tids of @ffi.struct types, so Ptr[T] is allowed for them. Keyed by tid, not by name: a
 // declaration has one type but many spellings, and a name key answers only the spelling that
@@ -23918,7 +23921,7 @@ fn init_types() ! TypeCheck.Register {
     tc_type_walks = TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), derive_facts: Map(), std_trait_built: Map() }
     tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
     tc_arg_binds_free.clear()
-    tc_reports = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [] }
+    tc_reports = ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map() }
     ty_param_list.clear()
     // The method-call facts span all three phases of one check_types, so they are cleared
     // here rather than in resolve_names with the registries that feed them.
@@ -30304,14 +30307,20 @@ fn tc_removed_free_fn(name: Str) -> Option[RemovedFreeFn] {
 
 // A json_* row of sections/03_types.md §3.2 *Removed function forms*. `rewrite` is the note
 // that names the replacement, and `change` is how the result differs from the removed call's.
+// `no_code` marks a row whose replacement is nothing, so a call whose value is dropped can go.
 type RemovedJsonFn {
     phrase: Str
     rewrite: Str
     change: Str
+    no_code: Bool
 }
 
 fn tc_removed_json_call(phrase: Str, call: Str, change: Str) -> Option[RemovedJsonFn] {
-    Some(RemovedJsonFn { phrase: phrase, rewrite: "call `{call}` in its place", change: change })
+    Some(tc_removed_json_row(phrase, "call `{call}` in its place", change))
+}
+
+fn tc_removed_json_row(phrase: Str, rewrite: Str, change: Str) -> RemovedJsonFn {
+    RemovedJsonFn { phrase: phrase, rewrite: rewrite, change: change, no_code: false }
 }
 
 // Only a call that name lookup could not resolve reaches the table, so a program's own fn of
@@ -30324,10 +30333,10 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
     let same_type = "the result becomes `Option` of the same type"
     let stringify = "`v` is a `JsonValue`, not a node index"
     let pretty = "`v` is a `JsonValue`, and `json.pretty` takes no indent width"
-    let as_char = RemovedJsonFn { phrase: nodes, rewrite: "call `v.as_str()` in its place, then test that the `Str` holds one character", change: "the result becomes `Option[Str]`" }
-    let as_ranged_int = RemovedJsonFn { phrase: nodes, rewrite: "call `v.as_int()` in its place, then test the range", change: "the result becomes `Option[Int]`" }
+    let as_char = tc_removed_json_row(nodes, "call `v.as_str()` in its place, then test that the `Str` holds one character", "the result becomes `Option[Str]`")
+    let as_ranged_int = tc_removed_json_row(nodes, "call `v.as_int()` in its place, then test the range", "the result becomes `Option[Int]`")
     let no_mutator = "a `JsonValue` has no mutator, so the code makes a new value in place of a change to a node"
-    let object = RemovedJsonFn { phrase: nodes, rewrite: "build the `fields` list, then make the value with `JsonValue.Object(fields)`", change: no_mutator }
+    let object = tc_removed_json_row(nodes, "build the `fields` list, then make the value with `JsonValue.Object(fields)`", no_mutator)
     match name {
         "json_escape_str" => tc_removed_json_call("`json.stringify` escapes a `JsonValue.Str` (§3.6.2)", "json.stringify(JsonValue.Str(s))", "the result has the surrounding quotes")
         "json_parse" => tc_removed_json_call(nodes, "json.parse(s)", "the node index `Int` (`-1` on error) becomes `Result[JsonValue, JsonError]`")
@@ -30339,8 +30348,8 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
         "json_at" => tc_removed_json_call(nodes, "v.at(i)", to_option)
         "json_len" => tc_removed_json_call(nodes, "v.len()", "`v` is a `JsonValue`; the result is the same `Int`")
         "json_key_at" => tc_removed_json_call(nodes, "v.keys().get(i)", "`Str` (`\"\"` when `i` is out of range) becomes `Option[Str]`")
-        "json_obj_child_at" => Some(RemovedJsonFn { phrase: nodes, rewrite: "`match` on `JsonValue.Object(fields)`, then call `fields.get(i)`", change: "the node index `Int` (`-1` when missing) becomes `Option[(Str, JsonValue)]`" })
-        "json_type" => Some(RemovedJsonFn { phrase: nodes, rewrite: "call `v.is_null()`, `v.is_str()`, `v.is_int()` or another `is_*` test in its place, or `match` on `v`", change: "the `Int` code becomes a `Bool` per test" })
+        "json_obj_child_at" => Some(tc_removed_json_row(nodes, "`match` on `JsonValue.Object(fields)`, then call `fields.get(i)`", "the node index `Int` (`-1` when missing) becomes `Option[(Str, JsonValue)]`"))
+        "json_type" => Some(tc_removed_json_row(nodes, "call `v.is_null()`, `v.is_str()`, `v.is_int()` or another `is_*` test in its place, or `match` on `v`", "the `Int` code becomes a `Bool` per test"))
         "json_as_str" => tc_removed_json_call(nodes, "v.as_str()", same_type)
         "json_as_int" => tc_removed_json_call(nodes, "v.as_int()", same_type)
         "json_as_float" => tc_removed_json_call(nodes, "v.as_float()", same_type)
@@ -30359,8 +30368,8 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
         "json_new_null" => tc_removed_json_call(nodes, "JsonValue.Null", to_value)
         "json_set" => Some(object)
         "json_remove" => Some(object)
-        "json_push" => Some(RemovedJsonFn { phrase: nodes, rewrite: "build the `items` list, then make the value with `JsonValue.Array(items)`", change: no_mutator })
-        "json_clear" => Some(RemovedJsonFn { phrase: nodes, rewrite: "delete the call", change: "a `JsonValue` is an ordinary value, and no shared state needs a reset (§3.6.3)" })
+        "json_push" => Some(tc_removed_json_row(nodes, "build the `items` list, then make the value with `JsonValue.Array(items)`", no_mutator))
+        "json_clear" => Some(RemovedJsonFn { phrase: nodes, rewrite: "delete the call", change: "a `JsonValue` is an ordinary value, and no shared state needs a reset (§3.6.3)", no_code: true })
         _ => None
     }
 }
@@ -30392,14 +30401,16 @@ fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
     }
     match tc_removed_json_fn(fn_name) {
         Some(row) => {
-            // The replacement is a note and never an edit: each row changes the result type or the
-            // shape of the code, and the json_clear delete must not drop a call used as a value.
+            // The replacement is a note: each row but a no-code one changes the result type or the
+            // shape of the code. A no-code row may get a delete later, from the body walk, which
+            // knows where the value drops.
             let before = diag_entry_count()
             diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, row.change,
                 ["`{fn_name}` is not a built-in function; {row.phrase}", row.rewrite])
             // A program's own fn of the name in another file is the likelier intent than the removed form.
             if diag_entry_count() > before {
                 tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
+                if row.no_code { tc_reports.delete_if_dropped.insert(node, before) }
             }
             return
         }
@@ -48983,6 +48994,40 @@ fn tc_mark_dropped_call(stmt: Int, drops: Bool) {
     if v != -1 && node_kind(v) == NodeKind.MethodCall { tc_method_calls.dropped.insert(v, 1) }
 }
 
+// Statement `stmt` of a block drops its value. When it is a call whose E0504 names no
+// replacement code, the fix deletes it: its whole line when nothing else is on it, else the
+// call and the spaces after it. A call with arguments or over more than one line gets no edit.
+fn tc_fix_delete_dropped_call(stmt: Int) ! Diag.Report {
+    if stmt == -1 || node_kind(stmt) != NodeKind.ExprStmt { return }
+    let call = node_value(stmt)
+    let entry = match tc_reports.delete_if_dropped.get(call) {
+        Some(e) => e
+        None => return
+    }
+    let callee = node_left(call)
+    let file = diag_file_for_node(callee)
+    let line = node_line(callee)
+    let col = node_col(callee)
+    let text = diag_source_line(file, line)
+    let name = node_name(callee)
+    let start = col - 1
+    if text.byte_slice(start, start + name.byte_len()) != name { return }
+    let rest = text.byte_slice(start + name.byte_len(), text.byte_len())
+    let open = rest.trim_left()
+    if !open.starts_with("(") { return }
+    let inner = open.byte_slice(1, open.byte_len()).trim_left()
+    if !inner.starts_with(")") { return }
+    let end_col = text.byte_len() - inner.byte_len() + 2
+    let before = text.byte_slice(0, start)
+    let after = text.byte_slice(end_col - 1, text.byte_len())
+    if before.trim() == "" && after.trim() == "" {
+        diag_set_fix_at(entry, "delete the call", "", line, 1, line + 1, 1)
+    } else {
+        let gap = after.byte_len() - after.trim_left().byte_len()
+        diag_set_fix_at(entry, "delete the call", "", line, col, line, end_col + gap)
+    }
+}
+
 // `node` has been walked and its value is dropped: it is a statement before its block's tail,
 // the tail of a function that returns nothing, or a loop body. A dropped `if`, `match` or block
 // drops the value of each branch tail in turn. Only tails are followed: the statements before
@@ -48999,6 +49044,8 @@ fn tc_check_dropped_value(node: Int) ! Diag.Report {
         return
     }
     if k == NodeKind.Block {
+        // A braceless arm body is no block, so its call is not deleted: that would leave `X =>`.
+        tc_fix_delete_dropped_call(tc_block_tail_stmt(node))
         tc_check_dropped_value(tc_block_tail_stmt(node))
         return
     }
@@ -50421,7 +50468,10 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     tc_mark_dropped_call(stmt, stmt != last_stmt || drops_tail)
                     tc_check_body_with_hint(stmt, stmt_hint)
                 }
-                if stmt != last_stmt || drops_tail { tc_check_dropped_value(stmt) }
+                if stmt != last_stmt || drops_tail {
+                    tc_check_dropped_value(stmt)
+                    tc_fix_delete_dropped_call(stmt)
+                }
                 if sk == NodeKind.Return || sk == NodeKind.Break || sk == NodeKind.Continue {
                     _found_terminal = 1
                 }
