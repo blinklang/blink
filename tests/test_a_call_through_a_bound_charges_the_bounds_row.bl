@@ -1,0 +1,146 @@
+// A generic body sees a type parameter only through its bounds, so a call through a bound
+// charges the row the bound's trait declares (§4.15.3), never the row of whichever impl an
+// argument's type happens to have.
+
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import typecheck_probe_helpers.{probe_diag_names, assert_names, messages_reported}
+
+// The probes use io, so the std registry must be set up before the check.
+fn diags(stem: Str, src: Str) -> Str ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    init_embedded_stdlib()
+    probe_diag_names(stem, src)
+}
+
+// One trait with a row on its static method, an impl that uses the row and one that does not.
+fn mk_decls() -> Str {
+    #"trait Mk {
+    fn mk(n: Int) -> Self ! IO.Print
+}
+
+type Box1 { v: Int }
+
+impl Mk for Box1 {
+    fn mk(n: Int) -> Box1 ! IO.Print {
+        io.println("mk {n}")
+        Box1 { v: n }
+    }
+}
+
+impl Mk for Int {
+    fn mk(n: Int) -> Int { n }
+}
+"#
+}
+
+test "a static call on a type parameter charges the bound's row, not the impl of its argument's type" {
+    let src = mk_decls().concat(#"
+fn make[T: Mk](n: Int) -> T { T.mk(n) }
+
+fn main() {
+    let b: Box1 = make(3)
+    io.println("{b.v}")
+}
+"#)
+    assert_names("make", diags("bound_row_static", src), "UndeclaredEffect")
+    let msg = messages_reported()
+    assert(msg.contains("call to `T.mk` needs effect `IO.Print`, which `make` does not declare"), msg)
+}
+
+test "a static call on a type parameter is clean where the body declares the bound's row" {
+    let src = mk_decls().concat(#"
+fn make[T: Mk](n: Int) -> T ! IO.Print { T.mk(n) }
+
+fn main() {
+    let b: Box1 = make(3)
+    io.println("{b.v}")
+}
+"#)
+    assert_names("make", diags("bound_row_static_ok", src), "")
+}
+
+test "a method call on a value through a bound charges the bound's row" {
+    let src = #"trait Mk2 {
+    fn mk2(self) -> Int ! IO.Print
+}
+
+impl Mk2 for Int {
+    fn mk2(self) -> Int { self }
+}
+
+fn use2[T: Mk2](x: T) -> Int { x.mk2() }
+
+fn main() { io.println("{use2(3)}") }
+"#
+    assert_names("use2", diags("bound_row_value", src), "UndeclaredEffect")
+}
+
+test "a conversion impl may not add a row its trait does not declare" {
+    let src = #"type Box3 { v: Int }
+
+impl From[Int] for Box3 {
+    fn from(x: Int) -> Box3 ! IO.Print {
+        io.println("from {x}")
+        Box3 { v: x }
+    }
+}
+
+fn conv[T: From[Int]](n: Int) -> T { T.from(n) }
+
+fn main() {
+    let b: Box3 = conv(4)
+    io.println("{b.v}")
+}
+"#
+    assert_names("Box3.from", diags("bound_row_from", src), "TraitContractEffectMismatch")
+}
+
+test "a call through a bound in a generic impl method charges the bound's row" {
+    let src = mk_decls().concat(#"
+trait Build {
+    fn build(self) -> Int
+}
+
+type Holder[T] { n: Int }
+
+impl[T: Mk] Build for Holder[T] {
+    fn build(self) -> Int {
+        let _t: T = T.mk(self.n)
+        self.n
+    }
+}
+
+fn main() {
+    let h: Holder[Box1] = Holder { n: 5 }
+    io.println("{h.build()}")
+}
+"#)
+    assert_names("Holder.build", diags("bound_row_generic_impl", src), "UndeclaredEffect")
+}
+
+// The same shape, run: the body that declares the row runs the impl of the type it is
+// instanced at.
+trait ZbMk {
+    fn zb_mk(n: Int) -> Self ! IO.Print
+}
+
+type ZbBox { v: Int }
+
+impl ZbMk for ZbBox {
+    fn zb_mk(n: Int) -> ZbBox ! IO.Print {
+        io.println("zb_mk {n}")
+        ZbBox { v: n }
+    }
+}
+
+impl ZbMk for Int {
+    fn zb_mk(n: Int) -> Int { n }
+}
+
+fn zb_make[T: ZbMk](n: Int) -> T ! IO.Print { T.zb_mk(n) }
+
+test "a body that declares the bound's row runs the impl of its instance" {
+    let b: ZbBox = zb_make(3)
+    assert_eq(b.v, 3)
+    let i: Int = zb_make(4)
+    assert_eq(i, 4)
+}
