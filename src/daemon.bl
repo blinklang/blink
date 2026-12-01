@@ -9,8 +9,11 @@ import std.path.{path_join, path_dirname}
 import lexer.{Lex}
 import parser.{Parse, parser_want_interface_text, parser_defer_interface_text}
 import typecheck.{TypeCheck}
-import std.libc.{Pollfd, poll}
-import std.net.{UnixStream, unix_connect, unix_peer_uid_supported}
+import std.net.{NetError, net_error_display, UnixListener, UnixConn, UnixStream, Waitable, unix_listen, unix_connect, unix_peer_uid_supported, wait_any}
+import std.time.{Duration}
+import std.fs.{FileKind}
+import std.errno.{Errno}
+import std.libc.{ERR_INVAL, ERR_NOENT}
 import check_pipeline.{FrontEndReport, check_source_reporting, check_source_once, checked_inputs_changed, checked_inputs_reset, checked_probes_changed, checked_input_files, check_exit_code, check_status_line}
 import std_cache_key.{sorted_strs}
 import build_fs
@@ -37,7 +40,7 @@ effect Daemon {
 // ── State ───────────────────────────────────────────────────────────
 
 let mut daemon_running: Int = 0
-let mut daemon_socket_fd: Int = -1
+let mut daemon_listener: UnixListener? = None
 let mut daemon_pid_path: Str = ""
 let mut daemon_sock_path: Str = ""
 let mut daemon_source_path: Str = ""
@@ -66,11 +69,11 @@ type DaemonOrigin {
     // In a worker: its end of the connection the router opened to it before the fork, on which
     // it asks for the build turn and gives it back. The worker never reads from it, so the
     // router, which asks a worker for its status and waits for the reply, never waits on a
-    // worker that waits on the router. In the router, -1.
-    chan: Int
+    // worker that waits on the router. In the router, None.
+    chan: UnixConn?
 }
 
-let mut daemon_origin: DaemonOrigin = DaemonOrigin { cwd: "", identity: "", settings: "", interface_text: false, builds: 0, queries: 0, checks: 0, reused: 0, router: 0, files: "", chan: -1 }
+let mut daemon_origin: DaemonOrigin = DaemonOrigin { cwd: "", identity: "", settings: "", interface_text: false, builds: 0, queries: 0, checks: 0, reused: 0, router: 0, files: "", chan: None }
 
 // The findings of a check, rendered both ways a client can ask for, since the diagnostics
 // themselves do not outlive the next check.
@@ -126,7 +129,7 @@ type DaemonQueryIndex {
 type DaemonChild {
     pid: Int
     wake: Int
-    client_fd: Int
+    client: UnixConn
     out: Str
     err: Str
     declined: Str
@@ -135,7 +138,7 @@ type DaemonChild {
 // A request the daemon holds until its build child ends, with the connection it came on.
 type DaemonHeld {
     request: Str
-    client_fd: Int
+    client: UnixConn
 }
 
 // What the loop holds about builds. child is the one it forked and has not reaped. Two builds
@@ -143,12 +146,13 @@ type DaemonHeld {
 // beside the child, so a build waits in queue, oldest first, until the worker holds the
 // router's build turn and has no child. turn is 0 while the worker neither holds nor asked for
 // it, 1 once it asked, 2 while it holds it. A turn runs one build, so the entries take turns.
-// stops came while a child ran; the daemon answers them and ends once the child does. seq
-// numbers each build's files, so no reply reads another build's output.
+// stops came while a child ran; the daemon answers them and ends once the child does. None
+// stands for the router, which ended without asking. seq numbers each build's files, so no
+// reply reads another build's output.
 type DaemonBuilds {
     child: Option[DaemonChild]
     queue: List[DaemonHeld]
-    stops: List[Int]
+    stops: List[UnixConn?]
     seq: Int
     turn: Int
 }
@@ -310,20 +314,73 @@ fn daemon_private_dir(path: Str) -> Bool ! IO, FS.Write {
     ok
 }
 
+// Makes path free for a new socket: "" when nothing is there, or when what is there is a
+// socket node no process listens on, which it removes, as a daemon that was killed leaves its
+// node behind; else why the path is not free. A live daemon keeps its socket, and a symbolic
+// link, a file or a directory at the path stays as it is. std.fs has no lstat, so a node that
+// is not a file, a directory or a link, such as a FIFO, counts as a socket when a connect to it
+// is refused, and a second daemon that starts between the probe and the remove can lose its
+// node to this one.
+pub fn daemon_clear_stale_socket(path: Str) -> Str ! FS.Read, FS.Delete, Net.Connect {
+    let mut link = 0
+    let mut err = 0
+    with ffi.scope() as scope {
+        // One byte is enough: readlink answers whether path is a link, not where it goes.
+        link = daemon_readlink(scope.cstr(path), scope.alloc[U8](), 1)
+        if link < 0 { err = daemon_errno() }
+    }
+    if link >= 0 {
+        return "{path} is a symbolic link, not a socket the daemon made"
+    }
+    if err == ERR_NOENT {
+        return ""
+    }
+    if err != ERR_INVAL {
+        return "could not read {path} (errno {err})"
+    }
+    match fs.stat(path) {
+        Ok(info) => {
+            match info.kind {
+                FileKind.Other => {}
+                _ => return "{path} is not a socket"
+            }
+        }
+        Err(e) => return "{e}"
+    }
+    match unix_connect(path) {
+        Ok(conn) => {
+            conn.close()
+            "a daemon already listens on {path}"
+        }
+        Err(NetError.Os(_, Errno(code))) => {
+            if code == ERR_NOENT { return "" }
+            if code != DAEMON_ECONNREFUSED { return "could not probe {path} (errno {code})" }
+            match fs.delete(path) {
+                Ok(_) => ""
+                Err(e) => "{e}"
+            }
+        }
+        Err(e) => "could not probe {path}: {net_error_display(e)}"
+    }
+}
+
 // A socket listening at path that only its user may connect to: 384 is 0600. The directory
-// it is in is closed already; this closes the socket where a directory can not be.
-fn daemon_listen_private(path: Str) -> Int ! IO, FS.Write {
-    let fd = unix_socket_listen(path)
-    if fd < 0 { return fd }
+// it is in is closed already; this closes the socket where a directory can not be. Err says
+// why there is none. A node at path must be cleared first (daemon_clear_stale_socket).
+fn daemon_listen_private(path: Str) -> Result[UnixListener, Str] ! FS.Write, Net.Listen {
+    let listener = match unix_listen(path) {
+        Ok(l) => l
+        Err(e) => return Err("could not listen on {path}: {net_error_display(e)}")
+    }
     let mut ok = false
     with ffi.scope() as scope {
         ok = daemon_chmod(scope.cstr(path), 384.to_u32()).to_int() == 0
     }
     if !ok {
-        unix_socket_close(fd)
-        return -1
+        listener.close()
+        return Err("could not make {path} private to its user")
     }
-    fd
+    Ok(listener)
 }
 
 // What daemon_conn_peer_uid and daemon_stream_peer_uid give where the platform has no call
@@ -337,8 +394,8 @@ pub fn daemon_peer_check_supported() -> Bool {
 
 // The uid of the process at the other end of a connection the daemon accepted, or None where
 // the peer check is not supported or the kernel did not say.
-pub fn daemon_accepted_peer_uid(fd: Int) -> Option[Int] ! IO, Net.Listen {
-    daemon_known_uid(daemon_conn_peer_uid(fd))
+pub fn daemon_accepted_peer_uid(conn: UnixConn) -> Option[Int] ! Net.Listen {
+    daemon_known_uid(daemon_conn_peer_uid(conn))
 }
 
 // The same for a socket this process connected.
@@ -362,23 +419,34 @@ pub fn daemon_peer_uid_allowed(uid: Int, own: Int) -> Bool {
     uid >= 0 && uid == own
 }
 
-fn daemon_conn_peer_allowed(fd: Int) -> Bool ! IO, Env.Read, Net.Listen {
-    daemon_peer_uid_allowed(daemon_conn_peer_uid(fd), daemon_own_uid())
+pub fn daemon_conn_peer_allowed(conn: UnixConn) -> Bool ! Env.Read, Net.Listen {
+    daemon_peer_uid_allowed(daemon_conn_peer_uid(conn), daemon_own_uid())
 }
 
 fn daemon_stream_peer_allowed(conn: UnixStream) -> Bool ! Env.Read, Net.Connect {
     daemon_peer_uid_allowed(daemon_stream_peer_uid(conn), daemon_own_uid())
 }
 
-// A connection accepted on fd within timeout_ms that the daemon may serve, or -1. Another
+// A connection accepted on listener within wait_ms that the daemon may serve, or None. Another
 // user's connection is closed unread.
-fn daemon_accept_own(fd: Int, timeout_ms: Int) -> Int ! IO, Env.Read, Net.Listen {
-    let client_fd = unix_socket_accept_timeout(fd, timeout_ms)
-    if client_fd >= 0 && !daemon_conn_peer_allowed(client_fd) {
-        unix_socket_close(client_fd)
-        return -1
+fn daemon_accept_own(listener: UnixListener, wait_ms: Int) -> UnixConn? ! Env.Read, Net.Listen {
+    let client = match listener.accept_timeout(Duration.ms(wait_ms)) {
+        Ok(Some(c)) => c
+        _ => return None
     }
-    client_fd
+    if !daemon_conn_peer_allowed(client) {
+        client.close()
+        return None
+    }
+    Some(client)
+}
+
+// The next line on conn, or "" at its end or on an error, as a request that never came.
+fn daemon_conn_line(conn: UnixConn) -> Str ! Net.Listen {
+    match conn.read_line() {
+        Ok(Some(line)) => line
+        _ => ""
+    }
 }
 
 // The compiler this process runs and the environment it runs under, as /proc names them, for
@@ -601,17 +669,17 @@ fn daemon_mkdir(path: Ptr[U8], mode: U32) -> I32 ! FS.Write {}
 @trusted(audit: "Wraps chmod(2). path is a NUL-terminated copy from ffi.scope(); mode is 0700 or 0600.")
 fn daemon_chmod(path: Ptr[U8], mode: U32) -> I32 ! FS.Write {}
 
-// The uid at the other end of the Unix socket fd; -1 when the call failed, which refuses the
-// peer, and -2 where the platform has no such call (daemon_peer_check_supported). A socket
-// method carries the row of the call that made the socket (sections/04_effects.md, the rule
-// above the socket table). A connection the daemon accepted is still a raw fd, as the daemon
-// polls it with its listening socket, which std.net has no way to do; a socket this process
-// connected is a UnixStream.
-@ffi("blink_unix_socket_peer_uid")
-@trusted(audit: "Wraps the runtime blink_unix_socket_peer_uid(), which reads only the peer credentials of fd: SO_PEERCRED on Linux, getpeereid(2) on macOS and the BSDs. Every fd it is given came from unix_socket_accept_timeout.")
-fn daemon_conn_peer_uid(fd: Int) -> Int ! Net.Listen {}
+// The uid at the other end of a connection; -1 when the call failed, which refuses the peer,
+// and -2 where the platform has no such call (daemon_peer_check_supported). A socket method
+// carries the row of the call that made the socket (sections/04_effects.md, the rule above the
+// socket table), so one the daemon accepted and one this process connected each have their own.
+pub fn daemon_conn_peer_uid(conn: UnixConn) -> Int ! Net.Listen {
+    match conn.peer_uid() {
+        Ok(uid) => uid
+        Err(_) => if unix_peer_uid_supported() { -1 } else { DAEMON_PEER_UNSUPPORTED }
+    }
+}
 
-// A failed call is -1, so the peer is refused; only a platform with no call serves unchecked.
 pub fn daemon_stream_peer_uid(conn: UnixStream) -> Int ! Net.Connect {
     match conn.peer_uid() {
         Ok(uid) => uid
@@ -648,6 +716,16 @@ fn daemon_errno() -> Int ! FFI {}
 @ffi("close", header: "unistd.h")
 @trusted(audit: "Wraps close(2). fd is a pipe end exit_pipe made, a file daemon_open_write opened, or a descriptor daemon_dup returned.")
 fn daemon_close(fd: I32) -> I32 ! FFI {}
+
+// readlink(2) tells a symbolic link from any other node without following it, which no
+// std.fs call does.
+@ffi("readlink", header: "unistd.h")
+@trusted(audit: "Wraps readlink(2). path is a NUL-terminated copy from ffi.scope(); buf is one U8 cell from the same scope and size is 1, so it writes at most one byte.")
+fn daemon_readlink(path: Ptr[U8], buf: Ptr[U8], size: Int) -> Int ! FS.Read {}
+
+// ECONNREFUSED differs by host: 111 on Linux, 61 on macOS and the BSDs.
+@ffi("ECONNREFUSED", header: "errno.h")
+let DAEMON_ECONNREFUSED: Int
 
 @ffi("chdir", header: "unistd.h")
 @trusted(audit: "Wraps chdir(2). path is a NUL-terminated copy from ffi.scope(), the working directory a client sent.")
@@ -760,11 +838,11 @@ fn reap(pid: Int) -> Int ! IO, Process.Spawn {
 
 // Sends text and closes the connection. A client that went away takes only its own
 // connection with it; the daemon serves on.
-fn daemon_reply(client_fd: Int, text: Str) ! IO {
-    if socket_write(client_fd, text.concat("\n")) < 0 {
+fn daemon_reply(client: UnixConn, text: Str) ! IO, Net.Listen {
+    if client.write(text.concat("\n")).is_err() {
         io.eprintln("daemon: could not send the reply, so it dropped the connection")
     }
-    unix_socket_close(client_fd)
+    client.close()
 }
 
 // A build runs the client's command line in a child of the daemon, from the program the
@@ -776,7 +854,7 @@ fn daemon_reply(client_fd: Int, text: Str) ! IO {
 // client's directory with the client's PWD, which the identity leaves out, as each directory
 // of a project has its own. Anything else is not served, and the client builds cold. The daemon serves on while the child runs
 // and replies to the client once the child ends (daemon_end_child).
-fn daemon_handle_build(request: Str, client_fd: Int, builds: DaemonBuilds) -> BuildTurn ! Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
+fn daemon_handle_build(request: Str, client: UnixConn, builds: DaemonBuilds) -> BuildTurn ! Daemon.Serve, IO, Net.Listen, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
     let root = parse_or_null(request)
     let cwd = field_str(root, "cwd")
     let path = field_str(root, "path")
@@ -836,17 +914,22 @@ fn daemon_handle_build(request: Str, client_fd: Int, builds: DaemonBuilds) -> Bu
         if wake >= 0 { let _ = daemon_close(wake.to_i32()) }
         // The child keeps no socket, so each client hears from the daemon alone, and a stop
         // that removes the socket file is the daemon's.
-        unix_socket_close(client_fd)
+        client.close()
         for h in builds.queue {
-            unix_socket_close(h.client_fd)
+            h.client.close()
         }
         for s in builds.stops {
-            unix_socket_close(s)
+            match s {
+                Some(stop) => stop.close()
+                None => {}
+            }
         }
-        unix_socket_close(daemon_socket_fd)
-        daemon_socket_fd = -1
-        if daemon_origin.chan >= 0 { unix_socket_close(daemon_origin.chan) }
-        daemon_origin = DaemonOrigin { chan: -1, ..daemon_origin }
+        daemon_close_listener()
+        match daemon_origin.chan {
+            Some(chan) => chan.close()
+            None => {}
+        }
+        daemon_origin = DaemonOrigin { chan: None, ..daemon_origin }
         daemon_running = 0
         if !redirect_to(out_path, 1) || !redirect_to(err_path, 2) {
             let _ = fs.write(declined, "")
@@ -858,19 +941,19 @@ fn daemon_handle_build(request: Str, client_fd: Int, builds: DaemonBuilds) -> Bu
         loader_keep_sources_for_build()
         return BuildTurn.Child(DaemonBuild { argv: argv, program: c.program, front: c.front, out: c.out, err: c.err, declined: declined })
     }
-    BuildTurn.Started(DaemonChild { pid: pid, wake: wake, client_fd: client_fd, out: out_path, err: err_path, declined: declined })
+    BuildTurn.Started(DaemonChild { pid: pid, wake: wake, client: client, out: out_path, err: err_path, declined: declined })
 }
 
 // Replies to the client of the build child that ended with status, and removes the child's
 // files, whether it built, declined or died.
-fn daemon_end_child(child: DaemonChild, status: Int) ! IO, FS.Delete, FS.Read {
+fn daemon_end_child(child: DaemonChild, status: Int) ! IO, FS.Delete, FS.Read, Net.Listen {
     if child.wake >= 0 { let _ = daemon_close(child.wake.to_i32()) }
     let out = build_fs.read_or_empty(child.out)
     let err = build_fs.read_or_empty(child.err)
     let declined = build_fs.path_exists(child.declined)
     for f in [child.out, child.err, child.declined] { let _ = fs.delete(f) }
     if status < 0 || declined {
-        daemon_reply(child.client_fd, daemon_not_served("the daemon's build did not run"))
+        daemon_reply(child.client, daemon_not_served("the daemon's build did not run"))
         return
     }
     daemon_origin = DaemonOrigin { builds: daemon_origin.builds + 1, ..daemon_origin }
@@ -880,14 +963,14 @@ fn daemon_end_child(child: DaemonChild, status: Int) ! IO, FS.Delete, FS.Read {
     reply.push(("exit", JsonValue.Int(exit_code_of(status))))
     reply.push(("stdout", JsonValue.Str(out)))
     reply.push(("stderr", JsonValue.Str(err)))
-    daemon_reply(child.client_fd, json.stringify(JsonValue.Object(reply)))
+    daemon_reply(child.client, json.stringify(JsonValue.Object(reply)))
 }
 
 // Runs a build request with the next number for its files, and leaves a child it forked in
 // builds. Returns the reply to send, or in the child the build to run.
-fn daemon_start_build(builds: DaemonBuilds, request: Str, client_fd: Int) -> (DaemonBuilds, Option[Str], Option[DaemonBuild]) ! Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
+fn daemon_start_build(builds: DaemonBuilds, request: Str, client: UnixConn) -> (DaemonBuilds, Option[Str], Option[DaemonBuild]) ! Daemon.Serve, IO, Net.Listen, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
     let mut next = DaemonBuilds { seq: builds.seq + 1, ..builds }
-    match daemon_handle_build(request, client_fd, next) {
+    match daemon_handle_build(request, client, next) {
         Reply(text) => (next, Some(text), None)
         Started(child) => {
             next.child = Some(child)
@@ -898,21 +981,24 @@ fn daemon_start_build(builds: DaemonBuilds, request: Str, client_fd: Int) -> (Da
 }
 
 // Sends the router one line on the worker's connection to it. False once the router is gone.
-fn daemon_tell_router(text: Str) -> Bool {
-    daemon_origin.chan >= 0 && socket_write(daemon_origin.chan, text.concat("\n")) >= 0
+fn daemon_tell_router(text: Str) -> Bool ! Net.Listen {
+    match daemon_origin.chan {
+        Some(c) => c.write(text.concat("\n")).is_ok()
+        None => false
+    }
 }
 
 // Sends each held build to build cold, with why.
-fn daemon_send_cold(builds: DaemonBuilds, why: Str) -> DaemonBuilds ! IO {
+fn daemon_send_cold(builds: DaemonBuilds, why: Str) -> DaemonBuilds ! IO, Net.Listen {
     for h in builds.queue {
-        daemon_reply(h.client_fd, daemon_not_served(why))
+        daemon_reply(h.client, daemon_not_served(why))
     }
     DaemonBuilds { queue: [], ..builds }
 }
 
 // Asks the router for the build turn for the held builds, unless the worker holds it, has
 // asked, or has a child whose end gives it back.
-fn daemon_ask_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO {
+fn daemon_ask_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO, Net.Listen {
     if builds.turn != 0 || builds.child.is_some() || builds.queue.len() == 0 {
         return builds
     }
@@ -923,7 +1009,7 @@ fn daemon_ask_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO {
 }
 
 // Gives the turn back, and asks again when builds still wait.
-fn daemon_end_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO {
+fn daemon_end_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO, Net.Listen {
     let more = if builds.queue.len() > 0 { 1 } else { 0 }
     if !daemon_tell_router("\{\"type\":\"done\",\"more\":{more}}") {
         return daemon_send_cold(DaemonBuilds { turn: 0, ..builds }, "the daemon could not ask its router for the build turn")
@@ -934,18 +1020,18 @@ fn daemon_end_turn(builds: DaemonBuilds) -> DaemonBuilds ! IO {
 // The router gave the worker the turn: the oldest held build runs. A build the worker answers
 // at once does not hold the turn, so the next one runs, and the turn goes back once none is
 // left. Returns the build to run in a child forked for one.
-fn daemon_take_turn(builds: DaemonBuilds) -> (DaemonBuilds, Option[DaemonBuild]) ! Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
+fn daemon_take_turn(builds: DaemonBuilds) -> (DaemonBuilds, Option[DaemonBuild]) ! Daemon.Serve, IO, Net.Listen, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Process.Spawn, Env.Write, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read {
     let mut b = DaemonBuilds { turn: 2, ..builds }
     while b.child.is_none() && b.queue.len() > 0 {
         let h = b.queue.get(0).unwrap()
         b.queue = b.queue.slice(1, b.queue.len())
-        let (next, reply, build) = daemon_start_build(b, h.request, h.client_fd)
+        let (next, reply, build) = daemon_start_build(b, h.request, h.client)
         b = next
         if build.is_some() {
             return (b, build)
         }
         match reply {
-            Some(text) => daemon_reply(h.client_fd, text)
+            Some(text) => daemon_reply(h.client, text)
             None => {}
         }
     }
@@ -958,14 +1044,16 @@ fn daemon_take_turn(builds: DaemonBuilds) -> (DaemonBuilds, Option[DaemonBuild])
 // Once the build child ends: a stop that came meanwhile sends each held build to build cold,
 // now that nothing else writes its files, answers the stop and ends the loop; else the turn
 // goes back to the router, which gives it to the entry that asked first.
-fn daemon_after_child(builds: DaemonBuilds) -> DaemonBuilds ! IO {
+fn daemon_after_child(builds: DaemonBuilds) -> DaemonBuilds ! IO, Net.Listen {
     let mut b = builds
     if b.stops.len() > 0 {
         b = daemon_send_cold(b, "the daemon is stopping")
         for s in b.stops {
             let text = daemon_handle_stop()
-            // -1 stands for the router, which ended without asking.
-            if s >= 0 { daemon_reply(s, text) }
+            match s {
+                Some(c) => daemon_reply(c, text)
+                None => {}
+            }
         }
         let _ = daemon_tell_router("\{\"type\":\"done\",\"more\":0}")
         return DaemonBuilds { stops: [], turn: 0, ..b }
@@ -1092,33 +1180,52 @@ fn daemon_recheck_if_changed() ! IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck
 // the router gone.
 let DAEMON_BUILD_SWEEP_MS = 500
 
-// A connection the daemon may serve, or -1, while its build child runs, and the child as the
-// wait left it. It waits for a client or for the child's pipe to read its end. The pipe reads
-// its end as the child ends, a moment before waitpid can see it, so once it has, or when
-// there is no pipe or poll fails, the accept waits 1 ms at most.
-fn daemon_accept_during_build(child: DaemonChild) -> (DaemonChild, Int) ! IO, Env.Read, Net.Listen, FS.Read, FS.Write, Net.Connect, Time.Sleep {
-    if child.wake < 0 {
-        return (child, daemon_accept_own(daemon_socket_fd, 1))
+// A connection the daemon may serve, or None, while its build child runs, and the child as
+// the wait left it. It waits for a client or for the child's pipe to read its end. The pipe
+// reads its end as the child ends, a moment before waitpid can see it, so once it has, or when
+// there is no pipe or the wait fails, the accept waits 1 ms at most. wait_any waits again after
+// a signal itself, so a failed wait is no signal.
+fn daemon_accept_during_build(child: DaemonChild) -> (DaemonChild, UnixConn?) ! State, Env.Read, Net.Listen, Net.Connect, Time.Sleep {
+    let listener = match daemon_listener {
+        Some(l) => l
+        None => return (child, None)
     }
-    let fds = [
-        Pollfd { fd: daemon_socket_fd.to_i32(), events: 1.to_i16(), revents: 0.to_i16() },
-        Pollfd { fd: child.wake.to_i32(), events: 1.to_i16(), revents: 0.to_i16() },
-    ]
-    match poll(fds, DAEMON_BUILD_SWEEP_MS) {
-        Ok(got) => {
+    if child.wake < 0 {
+        return (child, daemon_accept_own(listener, 1))
+    }
+    let items = [Waitable.Listener(listener), Waitable.Fd(child.wake)]
+    match wait_any(items, Duration.ms(DAEMON_BUILD_SWEEP_MS)) {
+        Ok(ready) => {
             let mut c = child
-            // No one writes to the pipe, so any event is its end.
-            if got.get(1).unwrap().revents.to_int() != 0 {
+            // No one writes to the pipe, so it is ready only at its end.
+            if ready.contains(1) {
                 let _ = daemon_close(c.wake.to_i32())
                 c = DaemonChild { wake: -1, ..c }
             }
-            if got.get(0).unwrap().revents.to_int() == 0 {
-                return (c, -1)
+            if !ready.contains(0) {
+                return (c, None)
             }
-            (c, daemon_accept_own(daemon_socket_fd, 0))
+            (c, daemon_accept_own(listener, 0))
         }
-        Err(_) => (child, daemon_accept_own(daemon_socket_fd, 1))
+        Err(_) => (child, daemon_accept_own(listener, 1))
     }
+}
+
+// The listener's connection that the daemon may serve, or None, within wait_ms.
+fn daemon_accept_next(wait_ms: Int) -> UnixConn? ! Env.Read, Net.Listen {
+    match daemon_listener {
+        Some(l) => daemon_accept_own(l, wait_ms)
+        None => None
+    }
+}
+
+// Closes the daemon's listener in this process, as a child the daemon forks must not hold it.
+fn daemon_close_listener() ! Net.Listen {
+    match daemon_listener {
+        Some(l) => l.close()
+        None => {}
+    }
+    daemon_listener = None
 }
 
 // Returns the build to run in a child forked for one, and None in the daemon once it stops.
@@ -1126,7 +1233,7 @@ fn daemon_accept_during_build(child: DaemonChild) -> (DaemonChild, Int) ! IO, En
 // (daemon_accept_during_build), reaps the child each time it wakes, and serves other requests
 // meanwhile; its build client waits for the one request being served then, past the child's
 // end.
-fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Env.Read, Process.Spawn, Env.Write, FS.Read, FS.Write, Net.Listen, FS.Delete, Env.Exit, Time.Read, Net.Connect, Time.Sleep {
+fn daemon_loop() -> Option[DaemonBuild] ! State, Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Env.Read, Process.Spawn, Env.Write, FS.Read, FS.Write, Net.Listen, FS.Delete, Env.Exit, Time.Read, Net.Connect, Time.Sleep {
     let mut builds = DaemonBuilds { child: None, queue: [], stops: [], seq: 0, turn: 0 }
     while daemon_running == 1 {
         // A worker whose router is gone serves no one, as no client finds its socket: it ends
@@ -1136,10 +1243,10 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
                 break
             }
             if builds.stops.len() == 0 {
-                builds.stops.push(-1)
+                builds.stops.push(None)
             }
         }
-        let mut client_fd = -1
+        let mut client: UnixConn? = None
         match builds.child {
             Some(child) => {
                 let status = reap(child.pid)
@@ -1153,25 +1260,26 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
                 }
                 match builds.child {
                     Some(running) => {
-                        let (c, fd) = daemon_accept_during_build(running)
+                        let (c, conn) = daemon_accept_during_build(running)
                         builds.child = Some(c)
-                        client_fd = fd
+                        client = conn
                     }
                     None => {}
                 }
             }
             None => {
-                client_fd = daemon_accept_own(daemon_socket_fd, 500)
-                if client_fd < 0 {
+                client = daemon_accept_next(500)
+                if client.is_none() {
                     daemon_recheck_if_changed()
                 }
             }
         }
-        if client_fd < 0 {
-            continue
+        let client = match client {
+            Some(c) => c
+            None => continue
         }
 
-        let request = socket_read_line(client_fd)
+        let request = daemon_conn_line(client)
         let req_type = daemon_extract_type(request) ?? ""
 
         let mut response = ""
@@ -1179,12 +1287,12 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
         if req_type == "check" {
             response = daemon_handle_check(request)
         } else if req_type == "build" {
-            builds.queue.push(DaemonHeld { request: request, client_fd: client_fd })
+            builds.queue.push(DaemonHeld { request: request, client: client })
             held = true
             builds = daemon_ask_turn(builds)
         } else if req_type == "turn" {
             // The router's grant; it waits for no reply.
-            unix_socket_close(client_fd)
+            client.close()
             held = true
             let (next, build) = daemon_take_turn(builds)
             builds = next
@@ -1199,7 +1307,7 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
             // A killed build would leave its cc and ld writing the files the client's cold
             // build writes next, so the daemon lets the build end first.
             if builds.child.is_some() {
-                builds.stops.push(client_fd)
+                builds.stops.push(Some(client))
                 held = true
             } else {
                 // The router stops a worker whose builds wait for the turn only once no build
@@ -1207,12 +1315,17 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
                 builds = daemon_send_cold(builds, "the daemon is stopping")
                 response = daemon_handle_stop()
             }
+        } else if request == "" {
+            // A client that closed without a request, such as the probe of a second
+            // `daemon start`, has no reader for a reply.
+            client.close()
+            held = true
         } else {
             response = "\{\"ok\":false,\"error\":\"unknown request type: {req_type}\"}"
         }
 
         if !held {
-            daemon_reply(client_fd, response)
+            daemon_reply(client, response)
         }
         daemon_settle_last()
     }
@@ -1226,7 +1339,7 @@ fn daemon_loop() -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse,
 // its socket and files. The home worker serves the entry the daemon started on, which a
 // query reads, so the router never ends it to make room. stop is the connection a stop
 // went to the worker on, open until the router reaps it, else None. chan is the router's end of
-// the connection on which the worker asks for the build turn, -1 once the worker closed it.
+// the connection on which the worker asks for the build turn, None once the worker closed it.
 // killed is when the router killed the worker's process group, once chan closed, else None.
 type DaemonEntry {
     name: Str
@@ -1235,20 +1348,21 @@ type DaemonEntry {
     home: Bool
     used: Int
     stop: UnixStream?
-    chan: Int
+    chan: UnixStream?
     killed: Monotonic?
 }
 
 // What a worker the router forks starts on: its name, the entry spelled as the client
-// spelled it from its directory, its files, its listening socket, and the router's pid.
+// spelled it from its directory, its files, its listening socket, the router's pid, and its
+// end of the connection to the router, None when the router's connect never came.
 type DaemonSpawn {
     name: Str
     cwd: Str
     path: Str
     files: Str
-    fd: Int
+    listener: UnixListener
     router: Int
-    chan: Int
+    chan: UnixConn?
 }
 
 // What the router holds. entries are the workers that serve; ended are those it stopped to
@@ -1270,8 +1384,8 @@ type DaemonRoute {
     retired_builds: Int
     retired_queries: Int
     retired_reused: Int
-    stops: List[Int]
-    held: List[Int]
+    stops: List[UnixConn]
+    held: List[UnixConn]
     turn: Str
     waiting: List[Str]
     told: List[Str]
@@ -1334,7 +1448,7 @@ pub fn daemon_line_of(conn: UnixStream) -> Str ! Net.Connect {
 // worker, the router's own connections are closed. The worker's directory
 // is named for the router's pid too: a worker of a daemon killed before ends only once it sees
 // its router is gone, and then removes its directory, which must not be this daemon's.
-fn daemon_spawn(route: DaemonRoute, key: Str, cwd: Str, path: Str, home: Bool, client_fd: Int) -> (DaemonRoute, Option[DaemonSpawn], Str) ! IO, Process.Spawn, FS.Write, FS.Delete, Env.Read, FS.Read, Net.Connect {
+fn daemon_spawn(route: DaemonRoute, key: Str, cwd: Str, path: Str, home: Bool, client: UnixConn?) -> (DaemonRoute, Option[DaemonSpawn], Str) ! IO, Process.Spawn, FS.Write, FS.Delete, Env.Read, FS.Read, Net.Listen, Net.Connect {
     let mut r = route
     let router = env.pid()
     let name = "w{router}-{r.next}"
@@ -1343,19 +1457,34 @@ fn daemon_spawn(route: DaemonRoute, key: Str, cwd: Str, path: Str, home: Bool, c
     if !daemon_private_dir(dir) {
         return (r, None, "the daemon could not make {dir} private to its user")
     }
-    let fd = daemon_listen_private(path_join(dir, "daemon.sock"))
-    let chan = if fd >= 0 { unix_socket_connect(path_join(dir, "daemon.sock")) } else { -1 }
-    if chan < 0 {
-        if fd >= 0 { unix_socket_close(fd) }
+    let sock = path_join(dir, "daemon.sock")
+    // A worker of a killed daemon whose pid this router reuses can leave its socket node here.
+    let stale = daemon_clear_stale_socket(sock)
+    if stale != "" {
         let _ = build_fs.remove_tree_or_report(dir)
-        return (r, None, "the daemon could not make a socket for {path}")
+        return (r, None, "the daemon could not make a socket for {path}: {stale}")
+    }
+    let listener = match daemon_listen_private(sock) {
+        Ok(l) => l
+        Err(e) => {
+            let _ = build_fs.remove_tree_or_report(dir)
+            return (r, None, "the daemon could not make a socket for {path}: {e}")
+        }
+    }
+    let chan = match unix_connect(sock) {
+        Ok(c) => c
+        Err(e) => {
+            listener.close()
+            let _ = build_fs.remove_tree_or_report(dir)
+            return (r, None, "the daemon could not connect to the socket for {path}: {net_error_display(e)}")
+        }
     }
     // The worker inherits what stdout holds unflushed, and would print it again.
     io.print_raw("")
     let pid = daemon_fork().to_int()
     if pid < 0 {
-        unix_socket_close(fd)
-        unix_socket_close(chan)
+        listener.close()
+        chan.close()
         let _ = build_fs.remove_tree_or_report(dir)
         return (r, None, "the daemon could not fork a worker for {path}")
     }
@@ -1366,24 +1495,31 @@ fn daemon_spawn(route: DaemonRoute, key: Str, cwd: Str, path: Str, home: Bool, c
         let _ = daemon_setpgid(0.to_i32(), 0.to_i32())
         daemon_gc_start_markers()
         daemon_close_router_fds(r)
-        unix_socket_close(chan)
-        let worker_chan = unix_socket_accept(fd)
-        if client_fd >= 0 { unix_socket_close(client_fd) }
+        chan.close()
+        // The router connected before the fork, so this accept does not wait.
+        let worker_chan: UnixConn? = match listener.accept() {
+            Ok(c) => Some(c)
+            Err(_) => None
+        }
+        match client {
+            Some(c) => c.close()
+            None => {}
+        }
         let files = if dir.starts_with("/") { dir } else { path_join(env.cwd(), dir) }
-        return (r, Some(DaemonSpawn { name: name, cwd: cwd, path: path, files: files, fd: fd, router: router, chan: worker_chan }), "")
+        return (r, Some(DaemonSpawn { name: name, cwd: cwd, path: path, files: files, listener: listener, router: router, chan: worker_chan }), "")
     }
     let _ = daemon_setpgid(pid.to_i32(), pid.to_i32())
-    unix_socket_close(fd)
-    r.entries.push(DaemonEntry { name: name, key: key, pid: pid, home: home, used: r.seq, stop: None, chan: chan, killed: None })
+    listener.close()
+    r.entries.push(DaemonEntry { name: name, key: key, pid: pid, home: home, used: r.seq, stop: None, chan: Some(chan), killed: None })
     (r, None, "")
 }
 
 // In a child of the router: closes the connections the router holds, so a client or worker
 // at the other end sees its close when the router closes it.
-fn daemon_close_router_fds(r: DaemonRoute) ! Net.Connect {
-    unix_socket_close(daemon_socket_fd)
-    for s in r.stops { unix_socket_close(s) }
-    for h in r.held { unix_socket_close(h) }
+fn daemon_close_router_fds(r: DaemonRoute) ! Net.Listen, Net.Connect {
+    daemon_close_listener()
+    for s in r.stops { s.close() }
+    for h in r.held { h.close() }
     for e in r.entries {
         daemon_close_entry(e)
     }
@@ -1448,7 +1584,7 @@ fn daemon_make_room(route: DaemonRoute) -> DaemonRoute ! IO, Env.Read, FS.Read, 
 // Sends a check, build or query to the worker of its entry, forked first for a check or build
 // if none serves it. A query never forks one: a worker's first check costs more than the cold
 // query the client runs when no worker serves the file.
-fn daemon_route_request(route: DaemonRoute, req_type: Str, request: Str, client_fd: Int) -> (DaemonRoute, RouteTurn) ! IO, Process.Spawn, FS.Read, FS.Write, FS.Delete, Env.Read, Net.Connect {
+fn daemon_route_request(route: DaemonRoute, req_type: Str, request: Str, client: UnixConn) -> (DaemonRoute, RouteTurn) ! IO, Process.Spawn, FS.Read, FS.Write, FS.Delete, Env.Read, Net.Listen, Net.Connect {
     let mut r = route
     let root = parse_or_null(request)
     // The worker checks the same, but a client it would not serve must not cost a worker.
@@ -1492,7 +1628,7 @@ fn daemon_route_request(route: DaemonRoute, req_type: Str, request: Str, client_
     if !home {
         r = daemon_make_room(r)
     }
-    let (next, spawn, why) = daemon_spawn(r, key, cwd, path, home, client_fd)
+    let (next, spawn, why) = daemon_spawn(r, key, cwd, path, home, Some(client))
     r = next
     match spawn {
         Some(s) => return (r, RouteTurn.Serve(s))
@@ -1547,7 +1683,7 @@ fn daemon_reap_workers(route: DaemonRoute) -> DaemonRoute ! IO, Process.Spawn, P
     let mut gone: List[Str] = []
     let mut ending: List[DaemonEntry] = []
     for e in r.ended {
-        if e.chan >= 0 || !daemon_group_gone(e) {
+        if e.chan.is_some() || !daemon_group_gone(e) {
             ending.push(e)
         } else {
             daemon_forget_worker(e)
@@ -1568,11 +1704,14 @@ fn daemon_reap_workers(route: DaemonRoute) -> DaemonRoute ! IO, Process.Spawn, P
 // A worker closes its end of chan only as it exits, so the close is when the router ends the
 // rest of its group. The kill comes before the reap: until then the worker's pid, which names
 // the group, can name no other process.
-fn daemon_end_group(e: DaemonEntry) -> DaemonEntry ! Process.Signal, Time.Read {
-    unix_socket_close(e.chan)
+fn daemon_end_group(e: DaemonEntry) -> DaemonEntry ! Process.Signal, Time.Read, Net.Connect {
+    match e.chan {
+        Some(c) => c.close()
+        None => {}
+    }
     // SIGKILL is 9 on every host the daemon runs on.
     let _ = daemon_kill((0 - e.pid).to_i32(), 9.to_i32())
-    DaemonEntry { chan: -1, killed: Some(time.monotonic()), ..e }
+    DaemonEntry { chan: None, killed: Some(time.monotonic()), ..e }
 }
 
 // Reaps the worker e, and any process of its group the router came to parent, and says
@@ -1602,8 +1741,9 @@ fn daemon_close_entry(e: DaemonEntry) ! Net.Connect {
         Some(stop) => stop.close()
         None => {}
     }
-    if e.chan >= 0 {
-        unix_socket_close(e.chan)
+    match e.chan {
+        Some(c) => c.close()
+        None => {}
     }
 }
 
@@ -1657,38 +1797,42 @@ fn daemon_route_turn(route: DaemonRoute, name: Str, line: Str) -> DaemonRoute ! 
     daemon_grant_turn(r)
 }
 
-// Reads what each worker sent on its connection to the router, as polled. A worker that closed
-// it is gone or going: the router ends its group, serves its entry from a new worker, and
-// frees what it held once its reap does.
-fn daemon_read_chans(route: DaemonRoute, ready: List[Int]) -> DaemonRoute ! Process.Signal, Env.Read, FS.Read, Time.Read, Net.Connect {
+// Reads what each worker named in ready sent on its connection to the router. A worker that
+// closed it is gone or going: the router ends its group, serves its entry from a new worker,
+// and frees what it held once its reap does.
+fn daemon_read_chans(route: DaemonRoute, ready: List[Str]) -> DaemonRoute ! Process.Signal, Env.Read, FS.Read, Time.Read, Net.Connect {
     let mut r = route
     let mut names: List[Str] = []
     let mut lines: List[Str] = []
     let mut kept: List[DaemonEntry] = []
     let mut dead: List[DaemonEntry] = []
     for e in r.entries {
-        if e.chan >= 0 && ready.contains(e.chan) {
-            let line = socket_read_line(e.chan)
-            if line == "" {
-                dead.push(daemon_end_group(e))
-                continue
+        match daemon_chan_line(e, ready) {
+            Some(line) => {
+                if line == "" {
+                    dead.push(daemon_end_group(e))
+                    continue
+                }
+                names.push(e.name)
+                lines.push(line)
             }
-            names.push(e.name)
-            lines.push(line)
+            None => {}
         }
         kept.push(e)
     }
     r.entries = kept
     let mut ending: List[DaemonEntry] = []
     for e in r.ended {
-        if e.chan >= 0 && ready.contains(e.chan) {
-            let line = socket_read_line(e.chan)
-            if line == "" {
-                ending.push(daemon_end_group(e))
-                continue
+        match daemon_chan_line(e, ready) {
+            Some(line) => {
+                if line == "" {
+                    ending.push(daemon_end_group(e))
+                    continue
+                }
+                names.push(e.name)
+                lines.push(line)
             }
-            names.push(e.name)
-            lines.push(line)
+            None => {}
         }
         ending.push(e)
     }
@@ -1704,40 +1848,66 @@ fn daemon_read_chans(route: DaemonRoute, ready: List[Int]) -> DaemonRoute ! Proc
     r
 }
 
+// The line the worker of e sent, "" when it closed its connection, or None when ready does
+// not name it.
+fn daemon_chan_line(e: DaemonEntry, ready: List[Str]) -> Str? ! Net.Connect {
+    if !ready.contains(e.name) {
+        return None
+    }
+    match e.chan {
+        Some(c) => Some(daemon_line_of(c))
+        None => None
+    }
+}
+
 // Waits up to wait ms for a client or a line from a worker, reads the lines, and returns the
-// client's connection, or -1.
-fn daemon_route_wait(route: DaemonRoute, wait: Int) -> (DaemonRoute, Int) ! IO, Process.Signal, Env.Read, Net.Listen, FS.Read, Time.Read, Net.Connect, FS.Write, Time.Sleep {
-    let mut fds: List[Pollfd] = [Pollfd { fd: daemon_socket_fd.to_i32(), events: 1.to_i16(), revents: 0.to_i16() }]
+// client's connection, or None. A failed wait reads no line, and the accept waits out the
+// time instead, so a wait that fails each time can not spin the loop.
+fn daemon_route_wait(route: DaemonRoute, wait: Int) -> (DaemonRoute, UnixConn?) ! State, Process.Signal, Env.Read, Net.Listen, FS.Read, Time.Read, Net.Connect, Time.Sleep {
+    let listener = match daemon_listener {
+        Some(l) => l
+        None => return (route, None)
+    }
+    let mut items: List[Waitable] = [Waitable.Listener(listener)]
+    let mut names: List[Str] = [""]
     for e in route.entries {
-        if e.chan >= 0 { fds.push(Pollfd { fd: e.chan.to_i32(), events: 1.to_i16(), revents: 0.to_i16() }) }
+        match e.chan {
+            Some(c) => {
+                items.push(Waitable.Stream(c))
+                names.push(e.name)
+            }
+            None => {}
+        }
     }
     for e in route.ended {
-        if e.chan >= 0 { fds.push(Pollfd { fd: e.chan.to_i32(), events: 1.to_i16(), revents: 0.to_i16() }) }
+        match e.chan {
+            Some(c) => {
+                items.push(Waitable.Stream(c))
+                names.push(e.name)
+            }
+            None => {}
+        }
     }
-    let polled = match poll(fds, wait) {
+    let ready = match wait_any(items, Duration.ms(wait)) {
         Ok(out) => out
-        // An interrupted poll reports nothing ready; the loop polls again.
-        Err(_) => return (route, -1)
+        Err(_) => return (route, daemon_accept_own(listener, wait))
     }
-    let mut ready: List[Int] = []
-    let mut i = 1
-    while i < polled.len() {
-        let p = polled.get(i).unwrap()
-        if p.revents.to_int() != 0 { ready.push(p.fd.to_int()) }
-        i = i + 1
+    let mut chans: List[Str] = []
+    for i in ready {
+        if i > 0 { chans.push(names.get(i).unwrap()) }
     }
-    let r = if ready.len() > 0 { daemon_read_chans(route, ready) } else { route }
-    if polled.get(0).unwrap().revents.to_int() == 0 {
-        return (r, -1)
+    let r = if chans.len() > 0 { daemon_read_chans(route, chans) } else { route }
+    if !ready.contains(0) {
+        return (r, None)
     }
-    (r, daemon_accept_own(daemon_socket_fd, 0))
+    (r, daemon_accept_own(listener, 0))
 }
 
 // Holds the stop and sends it to the workers. The router replies to it once it has reaped
 // them all.
-fn daemon_route_stop(route: DaemonRoute, client_fd: Int) -> DaemonRoute ! Env.Read, FS.Read, Net.Connect {
+fn daemon_route_stop(route: DaemonRoute, client: UnixConn) -> DaemonRoute ! Env.Read, FS.Read, Net.Connect {
     let mut r = route
-    r.stops.push(client_fd)
+    r.stops.push(client)
     daemon_stop_workers(r)
 }
 
@@ -1776,11 +1946,11 @@ fn daemon_stop_workers(route: DaemonRoute) -> DaemonRoute ! Env.Read, FS.Read, N
 // the build turn as soon as it is free. While a stop waits on its workers, or a worker it
 // ended has yet to be reaped, the wait is 1 ms at most, so the stop ends as soon as the last
 // of them does.
-fn daemon_route(max: Int) -> Option[DaemonSpawn] ! IO, Process.Spawn, FS.Read, FS.Write, Process.Signal, Env.Read, Net.Listen, FS.Delete, Time.Read, Net.Connect, Time.Sleep {
+fn daemon_route(max: Int) -> Option[DaemonSpawn] ! State, IO, Process.Spawn, FS.Read, FS.Write, Process.Signal, Env.Read, Net.Listen, FS.Delete, Time.Read, Net.Connect, Time.Sleep {
     let mut r = DaemonRoute { entries: [], ended: [], next: 1, seq: 0, max: max, home_cwd: daemon_origin.cwd, home_path: daemon_source_path, root: daemon_entry_key(env.cwd(), path_dirname(daemon_dir())), retired_checks: 0, retired_builds: 0, retired_queries: 0, retired_reused: 0, stops: [], held: [], turn: "", waiting: [], told: [] }
     // The home worker checks the entry at once, so the first request finds it checked.
     let home_key = daemon_entry_key(r.home_cwd, r.home_path)
-    let (first, home, why) = daemon_spawn(r, home_key, r.home_cwd, r.home_path, true, -1)
+    let (first, home, why) = daemon_spawn(r, home_key, r.home_cwd, r.home_path, true, None)
     r = first
     if home.is_some() {
         return home
@@ -1800,35 +1970,40 @@ fn daemon_route(max: Int) -> Option[DaemonSpawn] ! IO, Process.Spawn, FS.Read, F
             break
         }
         let wait = if r.stops.len() > 0 || r.ended.len() > 0 { 1 } else { 500 }
-        let (polled, client_fd) = daemon_route_wait(r, wait)
+        let (polled, accepted) = daemon_route_wait(r, wait)
         r = polled
-        if client_fd < 0 {
-            continue
+        let client = match accepted {
+            Some(c) => c
+            None => continue
         }
-        let request = socket_read_line(client_fd)
+        let request = daemon_conn_line(client)
         let req_type = daemon_extract_type(request) ?? ""
         if req_type == "check" || req_type == "build" || req_type == "query" {
             if r.stops.len() > 0 {
                 if req_type == "build" {
-                    r.held.push(client_fd)
+                    r.held.push(client)
                 } else {
-                    daemon_reply(client_fd, daemon_not_served("the daemon is stopping"))
+                    daemon_reply(client, daemon_not_served("the daemon is stopping"))
                 }
                 continue
             }
-            let (next, turn) = daemon_route_request(r, req_type, request, client_fd)
+            let (next, turn) = daemon_route_request(r, req_type, request, client)
             r = next
             match turn {
                 Serve(s) => return Some(s)
-                Redirect(name) => daemon_reply(client_fd, daemon_redirect(name))
-                Answer(text) => daemon_reply(client_fd, text)
+                Redirect(name) => daemon_reply(client, daemon_redirect(name))
+                Answer(text) => daemon_reply(client, text)
             }
         } else if req_type == "status" {
-            daemon_reply(client_fd, daemon_route_status(r))
+            daemon_reply(client, daemon_route_status(r))
         } else if req_type == "stop" {
-            r = daemon_route_stop(r, client_fd)
+            r = daemon_route_stop(r, client)
+        } else if request == "" {
+            // A client that closed without a request, such as the probe of a second
+            // `daemon start`, has no reader for a reply.
+            client.close()
         } else {
-            daemon_reply(client_fd, "\{\"ok\":false,\"error\":\"unknown request type: {req_type}\"}")
+            daemon_reply(client, "\{\"ok\":false,\"error\":\"unknown request type: {req_type}\"}")
         }
     }
     None
@@ -1836,8 +2011,8 @@ fn daemon_route(max: Int) -> Option[DaemonSpawn] ! IO, Process.Spawn, FS.Read, F
 
 // Serves the entry a worker was forked for until a stop, then removes its files and ends the
 // worker. In a child forked for a build it returns the build instead.
-fn daemon_serve(s: DaemonSpawn) -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Env.Write, Env.Read, Process.Spawn, FS.Read, FS.Write, Net.Listen, FS.Delete, Env.Exit, Time.Read, Net.Connect, Time.Sleep {
-    daemon_socket_fd = s.fd
+fn daemon_serve(s: DaemonSpawn) -> Option[DaemonBuild] ! State, Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, Env.Write, Env.Read, Process.Spawn, FS.Read, FS.Write, Net.Listen, FS.Delete, Env.Exit, Time.Read, Net.Connect, Time.Sleep {
+    daemon_listener = Some(s.listener)
     daemon_origin = DaemonOrigin { router: s.router, files: s.files, chan: s.chan, ..daemon_origin }
     // The router's files are the router's to remove.
     daemon_pid_path = ""
@@ -1864,11 +2039,8 @@ fn daemon_serve(s: DaemonSpawn) -> Option[DaemonBuild] ! Daemon.Serve, IO, Lex.T
 
 // ── Shutdown ────────────────────────────────────────────────────────
 
-fn daemon_stop() ! Daemon.Serve, FS.Delete, IO, FS.Read {
-    if daemon_socket_fd >= 0 {
-        unix_socket_close(daemon_socket_fd)
-        daemon_socket_fd = -1
-    }
+fn daemon_stop() ! Daemon.Serve, FS.Delete, IO, FS.Read, Net.Listen {
+    daemon_close_listener()
     if daemon_pid_path != "" {
         let _ = build_fs.remove_tree_or_report(daemon_pid_path)
     }
@@ -1951,34 +2123,47 @@ fn daemon_worker_of(reply: Str) -> Str {
 // max_entries is how many entry files the daemon keeps checked at once, each in a worker.
 pub fn daemon_start(source: Str, identity: Str, settings: Str, interface_text: Bool, max_entries: Int) -> Option[DaemonBuild] ! State, Daemon.Serve, IO, Lex.Tokenize, Parse, Parse.Build, TypeCheck, Diag.Report, FS.Write, Process.Spawn, Env.Write, Env.Read, FS.Read, Process.Signal, Net.Listen, FS.Delete, Env.Exit, Time.Read, Net.Connect, Time.Sleep {
     daemon_source_path = source
-    daemon_origin = DaemonOrigin { cwd: env.cwd(), identity: identity, settings: settings, interface_text: interface_text, builds: 0, queries: 0, checks: 0, reused: 0, router: 0, files: "", chan: -1 }
+    daemon_origin = DaemonOrigin { cwd: env.cwd(), identity: identity, settings: settings, interface_text: interface_text, builds: 0, queries: 0, checks: 0, reused: 0, router: 0, files: "", chan: None }
     daemon_start_time = Some(time.monotonic())
 
+    // A daemon that does not start exits 1, so the shell that started it sees the failure.
     let blink_dir = daemon_dir()
     if !daemon_private_dir(blink_dir) {
         io.eprintln("daemon: could not make {blink_dir} private to its user")
-        return None
+        env.exit(1)
     }
 
-    // Write PID file
-    daemon_pid_path = path_join(blink_dir, "daemon.pid")
+    // A daemon that already serves this project keeps its socket and its pid file: this one
+    // ends before it writes either. The pid file is there before the socket, so whatever sees
+    // the socket, such as a script that ends the daemon by its pid, finds the pid too.
+    let sock_path = daemon_socket_path()
+    let why = daemon_clear_stale_socket(sock_path)
+    if why != "" {
+        io.eprintln("daemon: {why}")
+        env.exit(1)
+    }
+
+    let pid_path = path_join(blink_dir, "daemon.pid")
     let pid = env.pid()
-    // `daemon stop` finds the daemon by this file; a daemon without it could not be stopped.
-    match fs.write(daemon_pid_path, "{pid}") {
+    match fs.write(pid_path, "{pid}") {
         Ok(_) => {}
         Err(e) => {
             io.eprintln("daemon: {e}")
-            return None
+            env.exit(1)
         }
     }
+    daemon_pid_path = pid_path
 
-    // Create Unix socket
-    daemon_sock_path = daemon_socket_path()
-    daemon_socket_fd = daemon_listen_private(daemon_sock_path)
-    if daemon_socket_fd < 0 {
-        io.eprintln("daemon: failed to create socket at {daemon_sock_path}")
-        return None
+    let listener = match daemon_listen_private(sock_path) {
+        Ok(l) => l
+        Err(failed) => {
+            io.eprintln("daemon: {failed}")
+            daemon_stop()
+            env.exit(1)
+        }
     }
+    daemon_listener = Some(listener)
+    daemon_sock_path = sock_path
 
     io.eprintln("daemon: listening on {daemon_sock_path} (pid {pid})")
     daemon_running = 1

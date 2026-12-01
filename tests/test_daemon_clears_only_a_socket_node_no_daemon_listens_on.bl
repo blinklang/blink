@@ -1,0 +1,94 @@
+// A daemon that was killed leaves its socket node behind, and the next daemon must be able to
+// listen there. Only that node goes: the socket of a live daemon, a symbolic link, a file and
+// a directory at the path all stay as they are, and the start is refused.
+
+import std.net.{unix_listen}
+import daemon.{daemon_clear_stale_socket}
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap().out.trim()
+}
+
+fn there(path: Str) -> Bool ! Process.Spawn {
+    process.run("sh", ["-c", "[ -e '{path}' ] || [ -L '{path}' ]"]).unwrap().success()
+}
+
+test "a missing path is free" {
+    let dir = sh("mktemp -d")
+    assert_eq(daemon_clear_stale_socket("{dir}/daemon.sock"), "")
+    let _ = sh("rm -rf '{dir}'")
+}
+
+test "a socket node no process listens on is removed, and a listen there works" {
+    let dir = sh("mktemp -d")
+    let path = "{dir}/daemon.sock"
+    let first = unix_listen(path).unwrap()
+    first.close()
+    let left = sh("[ -S '{path}' ] && echo socket")
+    let why = daemon_clear_stale_socket(path)
+    let gone = !there(path)
+    let again = unix_listen(path)
+    let listens = again.is_ok()
+    match again {
+        Ok(l) => l.close()
+        Err(_) => {}
+    }
+    let _ = sh("rm -rf '{dir}'")
+    assert_eq(left, "socket")
+    assert_eq(why, "")
+    assert(gone, "the stale node is still there")
+    assert(listens, "no listen at the path once the stale node went")
+}
+
+test "the socket of a live daemon stays, and the start is refused" {
+    let dir = sh("mktemp -d")
+    let path = "{dir}/daemon.sock"
+    let live = unix_listen(path).unwrap()
+    let why = daemon_clear_stale_socket(path)
+    let kept = sh("[ -S '{path}' ] && echo socket")
+    // The probe must not use up the live listener: it still accepts.
+    let still = unix_listen(path).is_err()
+    live.close()
+    let _ = sh("rm -rf '{dir}'")
+    assert_eq(why, "a daemon already listens on {path}")
+    assert_eq(kept, "socket")
+    assert(still, "a second listen took the live daemon's path")
+}
+
+test "a symbolic link at the path stays, even to a stale socket node" {
+    let dir = sh("mktemp -d")
+    let target = "{dir}/elsewhere.sock"
+    let path = "{dir}/daemon.sock"
+    let l = unix_listen(target).unwrap()
+    l.close()
+    let _ = sh("ln -s '{target}' '{path}'")
+    let why = daemon_clear_stale_socket(path)
+    let link = sh("[ -L '{path}' ] && echo link")
+    let socket = sh("[ -S '{target}' ] && echo socket")
+    let _ = sh("rm -rf '{dir}'")
+    assert_eq(why, "{path} is a symbolic link, not a socket the daemon made")
+    assert_eq(link, "link")
+    assert_eq(socket, "socket")
+}
+
+test "a file at the path stays" {
+    let dir = sh("mktemp -d")
+    let path = "{dir}/daemon.sock"
+    let _ = sh("printf keep > '{path}'")
+    let why = daemon_clear_stale_socket(path)
+    let body = sh("cat '{path}'")
+    let _ = sh("rm -rf '{dir}'")
+    assert_eq(why, "{path} is not a socket")
+    assert_eq(body, "keep")
+}
+
+test "a directory at the path stays" {
+    let dir = sh("mktemp -d")
+    let path = "{dir}/daemon.sock"
+    let _ = sh("mkdir '{path}'")
+    let why = daemon_clear_stale_socket(path)
+    let kept = sh("[ -d '{path}' ] && echo dir")
+    let _ = sh("rm -rf '{dir}'")
+    assert_eq(why, "{path} is not a socket")
+    assert_eq(kept, "dir")
+}

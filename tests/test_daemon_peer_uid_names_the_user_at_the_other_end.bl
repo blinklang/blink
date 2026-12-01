@@ -1,10 +1,11 @@
 // The daemon serves only its own user, and a client sends its environment only to a daemon of
 // its own user. Both ask the kernel which user is at the other end of the socket. Where the
 // peer check is supported, that is this process's user for a connection it made to itself, and
-// nobody for a closed stream.
+// nobody for a closed connection at either end, which the daemon refuses.
 
-import std.net.{unix_connect}
-import daemon.{daemon_accepted_peer_uid, daemon_connected_peer_uid, daemon_own_uid}
+import std.net.{unix_connect, unix_listen}
+import std.time.{Duration}
+import daemon.{daemon_accepted_peer_uid, daemon_conn_peer_allowed, daemon_connected_peer_uid, daemon_own_uid}
 
 fn sh(cmd: Str) -> Str ! Process.Spawn {
     process.run("sh", ["-c", cmd]).unwrap().out.trim()
@@ -22,12 +23,15 @@ test "the peer of a connection this process made to itself is its own user" {
     assert_eq("{daemon_own_uid()}", me)
     let dir = sh("mktemp -d")
     let path = "{dir}/peer.sock"
-    // The daemon polls the sockets it accepts, so its server side is still a raw fd.
-    let listener = unix_socket_listen(path)
+    let listener = unix_listen(path).unwrap()
     let client = unix_connect(path)
-    let server = unix_socket_accept_timeout(listener, 1000)
-    let ok = listener >= 0 && client.is_ok() && server >= 0
+    let server = listener.accept_timeout(Duration.ms(1000)).unwrap().unwrap()
+    let ok = client.is_ok()
     let from_server = shown(daemon_accepted_peer_uid(server))
+    let allowed = daemon_conn_peer_allowed(server)
+    server.close()
+    let closed_server = shown(daemon_accepted_peer_uid(server))
+    let closed_allowed = daemon_conn_peer_allowed(server)
     let mut from_client = "nobody"
     let mut none = "nobody"
     match client {
@@ -38,17 +42,19 @@ test "the peer of a connection this process made to itself is its own user" {
         }
         Err(_) => {}
     }
-    unix_socket_close(server)
-    unix_socket_close(listener)
+    listener.close()
     let _ = sh("rm -rf '{dir}'")
     assert(ok, "the socket connection failed")
     let kernel = sh("uname -s")
     if ["Linux", "Darwin", "FreeBSD", "OpenBSD", "NetBSD", "DragonFly"].contains(kernel) {
         assert_eq(from_server, me)
         assert_eq(from_client, me)
+        assert(allowed, "the daemon refused its own user")
+        assert(!closed_allowed, "the daemon served a connection whose peer it could not ask for")
     } else {
         assert_eq(from_server, "nobody")
         assert_eq(from_client, "nobody")
     }
     assert_eq(none, "nobody")
+    assert_eq(closed_server, "nobody")
 }
