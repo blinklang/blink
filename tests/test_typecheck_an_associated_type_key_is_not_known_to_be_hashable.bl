@@ -1,0 +1,85 @@
+// An associated type of a type parameter (`S.Out`) has no bounds: Blink has no syntax to bound
+// one. So a Set element or Map key that holds it is not known to be hashable, and the generic
+// body is refused at the definition (sections/03_types.md §3.6 *Hash Contract and Seeding*),
+// whether or not an instance binds it to a hashable type.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_associated_type_key_is_not_known_to_be_hashable"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl is refused with exactly one error, `code`, at `at`, and the output has `says`.
+fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// A trait `Has` whose `Out` the impl for `P` binds to `out`, and `f[S: Has]` with `body`.
+fn has_src(out: Str, value: Str, ret: Str, body: Str) -> Str {
+    "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntype P \{ v: Int }\nimpl Has for P \{\n    type Out = {out}\n    fn get(self) -> {out} \{ {value} }\n}\nfn f[S: Has](s: S) -> {ret} \{\n{body}\n}\nfn main() \{ io.println(\"\{f(P \{ v: 1 })}\") }\n"
+}
+
+test "an associated type of a type parameter as a Set element or Map key is not known to be hashable" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let set_body = "    let mut m = Set.new()\n    m.insert(s.get())\n    m.len()"
+    let map_body = "    let mut m = Map.new()\n    m.insert(s.get(), 1)\n    m.len()"
+    let tuple_body = "    let mut m = Set.new()\n    m.insert((s.get(), 1))\n    m.len()"
+    report([
+        // `Out = Int` is hashable, and the body is still refused: the body is checked once.
+        expect_one_error("assoc_set_int", has_src("Int", "self.v", "Int", set_body), "MapKeyNotHashable", "12:", "Set element type `S.Out` is not known to be hashable"),
+        expect_one_error("assoc_set_list", has_src("List[Int]", "[self.v]", "Int", set_body), "MapKeyNotHashable", "12:", "`S.Out` is an associated type"),
+        expect_one_error("assoc_set_float", has_src("Float", "1.0", "Int", set_body), "MapKeyNotHashable", "12:", "not known to be hashable"),
+        expect_one_error("assoc_map_key", has_src("Int", "self.v", "Int", map_body), "MapKeyNotHashable", "12:", "Map key type `S.Out` is not known to be hashable"),
+        expect_one_error("assoc_tuple_element", has_src("Int", "self.v", "Int", tuple_body), "MapKeyNotHashable", "12:", "`(S.Out, Int)` is not known to be hashable"),
+    ])
+}
+
+test "a type parameter beside an associated type in a key gets the error that carries the fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntype P \{ v: Int }\nimpl Has for P \{\n    type Out = Int\n    fn get(self) -> Int \{ self.v }\n}\nfn f[S: Has, T](s: S, t: T) -> Int \{\n    let mut m = Set.new()\n    m.insert((s.get(), t))\n    m.len()\n}\nfn main() \{ io.println(\"\{f(P \{ v: 1 }, 2)}\") }\n"
+    report([expect_one_error("tparam_beside_assoc", src, "MapKeyNotHashable", "12:", "type parameter `T` has no Hash bound")])
+}
+
+test "an associated type keys a Set where code knows its type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntype P \{ v: Int }\nimpl Has for P \{\n    type Out = Int\n    fn get(self) -> Int \{ self.v }\n}\nfn g(p: P) -> Int \{\n    let mut m = Set.new()\n    m.insert(p.get())\n    m.insert(p.get())\n    m.len()\n}\nfn main() \{ io.println(\"\{g(P \{ v: 1 })}\") }\n"
+    report([expect_runs("concrete_out_key", src, "1")])
+}

@@ -18354,14 +18354,16 @@ fn tc_report_unhashable(role: HashRole, why: HashRefusal, shown: Str, name: Str,
 // body that keys a Map or Set by a type parameter with no Hash bound is refused at that use,
 // whatever a caller passes. Answers the first such parameter of the definition being checked
 // that key type `tid0` holds: the key itself, a tuple element, or an argument a derived Hash
-// needs. -1 for none. An associated type is not one: no bound can be written on it.
-fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int]) -> Int {
+// needs. -1 for none. With `projections`, an associated type of such a parameter is one too,
+// and no bound can ever prove it Hash.
+fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int], projections: Bool) -> Int {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     if tid < 0 || tid >= ty_pool.len() { return -1 }
     let k = type_kind(tid)
     if k == TyKind.Typevar {
         let binder = ty_pool.get(tid).unwrap().inner1
-        if binder <= PROJECTION_BINDER_BASE || tc_binder_is_active(binder) == 0 { return -1 }
+        if tc_binder_is_active(binder) == 0 { return -1 }
+        if binder <= PROJECTION_BINDER_BASE { return if projections { tid } else { -1 } }
         if tc_typevar_holds(tid, "Hash") { return -1 }
         return tid
     }
@@ -18371,7 +18373,7 @@ fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int]) -> In
         let te = ty_pool.get(tid).unwrap()
         let mut i = 0
         while i < te.params_count {
-            let found = tc_unbounded_key_tparam(ty_param_list.get(te.params_start + i).unwrap(), role, inner)
+            let found = tc_unbounded_key_tparam(ty_param_list.get(te.params_start + i).unwrap(), role, inner, projections)
             if found >= 0 { return found }
             i = i + 1
         }
@@ -18390,7 +18392,7 @@ fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int]) -> In
     while i < n {
         let arg_role = tc_hash_oblig_mark(roles, i)
         if tc_hash_role_is_free(arg_role) == 0 {
-            let found = tc_unbounded_key_tparam(ty_param_list.get(te.params_start + i).unwrap(), arg_role, inner)
+            let found = tc_unbounded_key_tparam(ty_param_list.get(te.params_start + i).unwrap(), arg_role, inner, projections)
             if found >= 0 { return found }
         }
         i = i + 1
@@ -18401,17 +18403,23 @@ fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int]) -> In
 // E1400 at a body's use of `key_tid` as a key when it holds a type parameter with no Hash
 // bound, once per binder. The help and the fix write `Hash` where the bound belongs.
 fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Report {
-    let tp = tc_unbounded_key_tparam(key_tid, role, [])
+    // A type parameter first: its error carries the fix, and an associated type beside it waits.
+    let mut tp = tc_unbounded_key_tparam(key_tid, role, [], false)
+    if tp < 0 { tp = tc_unbounded_key_tparam(key_tid, role, [], true) }
     if tp < 0 { return }
     let binder = ty_pool.get(tp).unwrap().inner1
     let seen_key = if binder == SELF_BINDER_NODE { "Self@{tc_current_self_trait}" } else { "{binder}" }
     if tc_calls.key_binders_reported.contains_key(seen_key) { return }
     let name = type_to_str(tp)
-    let msg = "{tc_hash_role_words(role).title} type `{type_to_str(tc_resolve(key_tid))}` is not known to be hashable — type parameter `{name}` has no Hash bound"
+    let projection = tc_is_projection(tp)
+    let why = if projection { tc_projection_refusal(tp, "it has no Hash bound") } else { "type parameter `{name}` has no Hash bound" }
+    let msg = "{tc_hash_role_words(role).title} type `{type_to_str(tc_resolve(key_tid))}` is not known to be hashable — {why}"
     // An impl method repeats its trait method's binders (E0906), so the bound belongs on the
     // trait method, which every impl then repeats.
     let trait_method = tc_trait_method_owning_binder(binder)
-    let help = if binder == SELF_BINDER_NODE {
+    let help = if projection {
+        tc_projection_use_help(name, "key a Set or Map by it")
+    } else if binder == SELF_BINDER_NODE {
         "make `Hash` a supertrait of `{tc_trait_shown(tc_current_self_trait)}`"
     } else if trait_method != "" {
         "put `{name}: Hash` on the trait method `{trait_method}`, and repeat it on this method"
@@ -18423,7 +18431,8 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     // A walk whose reports are dropped must not use up the binder's one report.
     if diag_entry_count() == before { return }
     tc_calls.key_binders_reported.insert(seen_key, true)
-    if binder == SELF_BINDER_NODE || trait_method != "" { return }
+    // No syntax writes a bound on an associated type, so it gets no fix.
+    if projection || binder == SELF_BINDER_NODE || trait_method != "" { return }
     match tc_hash_bound_edit(binder) {
         Some(e) => diag_set_last_fix_at("add `{name}: Hash`", e.text, e.line, e.col, e.line, e.col)
         None => {}
@@ -18519,7 +18528,7 @@ fn tc_in_closure_signature(id: Int, n: Int) -> Bool {
 // parameter in it.
 fn tc_refuse_unbounded_written_key(key_ann: Int, key_tid: Int, role: HashRole) ! Diag.Report {
     if tc_calls.key_body < 0 || !tc_written_in_body(key_ann) { return }
-    if tc_unbounded_key_tparam(key_tid, role, []) < 0 { return }
+    if tc_unbounded_key_tparam(key_tid, role, [], true) < 0 { return }
     // A closure's parameter and return types are not a key use; sections/03_types.md §3.6 has
     // not settled whether they oblige the binder, so they keep the verdict they had.
     if tc_in_closure_signature(tc_calls.key_body, key_ann) { return }
