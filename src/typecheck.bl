@@ -2474,7 +2474,6 @@ pub let mut tc_hints: List[HintEntry] = []
 
 // ── Unused import tracking ──────────────────────────────────────────
 let mut tc_symbol_module: Map[Str, Str] = Map()
-let mut tc_used_modules: Map[Str, Int] = Map()
 
 // The DECLARATION NODE of every top-level `let`, keyed "{module}.{name}", so a
 // module-QUALIFIED access can be resolved. Top-level lets are also defined by
@@ -2597,46 +2596,71 @@ pub fn tc_set_prelude_modules(mods: List[Str]) ! State {
     }
 }
 
+// Each mark below is a use in the file under check, and marks only that file's imports.
 fn tc_mark_symbol_used(name: Str) {
-    if nr_current_module != "" && nr_current_module != "__main__" { return }
     if tc_mark_alias_used(name) { return }
     match tc_symbol_module.get(name) {
-        Some(mod_name) => tc_used_modules.insert(mod_name, 1)
+        Some(mod_name) => tc_mark_used_key(mod_name)
         None => {}
     }
 }
 
-// The symbol table holds the last module to declare a spelling, so a bare name that resolves
-// to a global marks what its declaration came through: the imports that select the name, else
-// nothing for the file's own declaration. A local binder is no declaration and marks nothing.
+// A bare name marks what its declaration came through: the imports of the file that select the
+// name, else the module that declares it, and nothing for the file's own declaration. A local
+// binder is no declaration and marks nothing.
 fn tc_mark_bare_use(name: Str, decl: Int) {
-    if nr_current_module != "" && nr_current_module != "__main__" { return }
-    let binds = nr_module_import_index(nr_current_module).get(name) ?? []
+    let binds = nr_module_import_index(nr_main_key(nr_current_module)).get(name) ?? []
     for b in binds {
-        tc_used_modules.insert(b.source_mod, 1)
+        tc_mark_binding_used(nr_current_module, b)
     }
     if binds.len() > 0 { return }
-    if decl >= 0 && (node_module(decl) == "" || node_module(decl) == "__main__") { return }
+    if decl >= 0 {
+        let owner = nr_privacy.variant_owner.get(decl) ?? node_module(decl)
+        if nr_main_key(owner) != nr_main_key(nr_current_module) { tc_mark_used_key(owner) }
+        return
+    }
     tc_mark_symbol_used(name)
 }
 
 // A selective import entry the file reads a name through.
 fn tc_mark_import_used(b: ImportBinding) {
-    if nr_current_module != "" && nr_current_module != "__main__" { return }
-    tc_used_modules.insert(b.source_mod, 1)
+    tc_mark_binding_used(nr_current_module, b)
+}
+
+fn tc_mark_binding_used(reader: Str, b: ImportBinding) {
+    nr_clash_of(reader).used.insert(b.stmt, 1)
+}
+
+// The import statements of the file under check that write `key` as their module or their
+// qualifier: a use may know only one of the two.
+fn tc_mark_used_key(key: Str) {
+    let clash = nr_clash_of(nr_current_module)
+    if clash.import_stmts.len() == 0 { return }
+    if clash.use_keys.len() == 0 {
+        for stmt in clash.import_stmts.keys() {
+            for k in [clash.import_stmts.get(stmt).unwrap(), nr_import_qualifier(stmt)] {
+                let mut stmts = clash.use_keys.get(k) ?? []
+                if !stmts.contains(stmt) { stmts.push(stmt) }
+                clash.use_keys.insert(k, stmts)
+            }
+        }
+    }
+    for stmt in clash.use_keys.get(key) ?? [] {
+        clash.used.insert(stmt, 1)
+    }
 }
 
 // An alias is known only to the import index of the file that writes it, so no symbol table
 // maps its spelling to a module: the entries that bind it are what it uses.
 fn tc_mark_alias_used(name: Str) -> Bool {
-    let binds = nr_module_import_index(nr_current_module).get(name) ?? []
+    let binds = nr_module_import_index(nr_main_key(nr_current_module)).get(name) ?? []
     let mut renames = false
     for b in binds {
         if b.member != name { renames = true }
     }
     if !renames { return false }
     for b in binds {
-        tc_used_modules.insert(b.source_mod, 1)
+        tc_mark_binding_used(nr_current_module, b)
     }
     true
 }
@@ -2652,37 +2676,59 @@ pub fn tc_get_symbol_module(name: Str) -> Str ! State {
 }
 
 fn tc_mark_qualifier_used(qualifier: Str) {
-    if nr_current_module != "" && nr_current_module != "__main__" { return }
     if tc_mark_alias_used(qualifier) { return }
-    tc_used_modules.insert(qualifier, 1)
+    tc_mark_used_key(qualifier)
     // A qualifier alias is bound only by the file's own import, so only that import knows its
     // module.
     let here = nr_qualifier_module_here(qualifier)
-    if here != "" { tc_used_modules.insert(here, 1) }
+    if here != "" { tc_mark_used_key(here) }
+    // tc_qualifier_to_module is keyed by spelling for the whole program, so in a file other than
+    // the program's own it can give the wrong module. nr_qualifier_module_here answers there.
+    if tc_module_key_is_main(nr_current_module) == 0 { return }
     match tc_qualifier_to_module.get(qualifier) {
-        Some(mod_name) => tc_used_modules.insert(mod_name, 1)
+        Some(mod_name) => tc_mark_used_key(mod_name)
         None => {}
     }
 }
 
-// Whether the program's own module declares a name more than once (E1016), or declares a name
-// that an import binds (E1012). The copies after the first are never checked, and a use of a
-// name that collides stops at the name, so no one knows which imports they use.
-pub fn tc_main_module_has_duplicates() -> Bool ! State {
-    for m in ["", "__main__"] {
+// Every import statement of every file that no use in its file reads through, with the module
+// it names and its qualifier, in source order within each file, the program's own file first. A file that
+// declares a name more than once (E1016), or declares a name that an import binds (E1012), is
+// left out: the copies after the first are never checked, and a use of a name that collides
+// stops at the name, so no one knows which imports it uses.
+pub fn tc_unused_import_stmts() -> List[(Int, Str, Str)] ! State {
+    let mut readers: List[Str] = ["__main__"]
+    for m in nr_module_names.keys() {
+        if tc_module_key_is_main(m) == 0 { readers.push(m) }
+    }
+    let mut out: List[(Int, Str, Str)] = []
+    for reader in readers {
+        if tc_module_has_duplicates(reader) { continue }
+        let r = match nr_module_names.get(reader) {
+            Some(r) => r
+            None => continue
+        }
+        if !r.clash.dropped_tests.is_empty() { continue }
+        let stmts = r.clash.import_stmts.keys().sort_by(fn(a: Int, b: Int) -> Ordering {
+            tc_er_source_order(a).cmp(tc_er_source_order(b))
+        })
+        for stmt in stmts {
+            if !r.clash.used.contains_key(stmt) && !r.clash.failed.contains_key(stmt) { out.push((stmt, r.clash.import_stmts.get(stmt).unwrap(), nr_import_qualifier(stmt))) }
+        }
+    }
+    out
+}
+
+// The program's own file goes by two module keys, and either record may hold its duplicates.
+fn tc_module_has_duplicates(reader: Str) -> Bool {
+    let keys = if tc_module_key_is_main(reader) != 0 { ["", "__main__"] } else { [reader] }
+    for m in keys {
         match nr_module_names.get(m) {
             Some(r) => { if r.poisoned.len() > 0 { return true } }
             None => {}
         }
     }
     false
-}
-
-pub fn tc_is_module_used(mod_name: Str) -> Int ! State {
-    if tc_used_modules.contains_key(mod_name) {
-        return 1
-    }
-    0
 }
 
 // ── Incremental filter ──────────────────────────────────────────────
@@ -24770,7 +24816,7 @@ fn init_types() ! TypeCheck.Register {
     tc_symbol_module.clear()
     tc_module_let_decl.clear()
     tc_prelude_free_fn.clear()
-    tc_used_modules.clear()
+    for m in nr_module_names.keys() { nr_module_names_of(m).clash.used.clear() }
     tc_hints.clear()
     tc_pure_fns.clear()
     tc_fn_node_by_name.clear()
@@ -27596,6 +27642,7 @@ type ImportBinding {
 pub fn record_module_import(consuming_mod: Str, source_mod: Str, imp_node: Int, stmt: Int) ! State {
     nr_drop_import_index(consuming_mod)
     nr_module_names_of(consuming_mod).clash.import_stmts.insert(stmt, source_mod)
+    nr_module_names_of(consuming_mod).clash.use_keys.clear()
     let mut imports = per_module_imports.get(consuming_mod) ?? Map()
     let mut nodes = imports.get(source_mod) ?? []
     if nodes.contains(imp_node) { return }
@@ -27608,8 +27655,19 @@ pub fn clear_module_imports() ! State {
     per_module_imports.clear()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).clash.import_stmts.clear()
+        nr_module_names_of(mod_name).clash.use_keys.clear()
+        nr_module_names_of(mod_name).clash.failed.clear()
+        nr_module_names_of(mod_name).clash.dropped_tests.clear()
         nr_drop_import_index(mod_name)
     }
+}
+
+pub fn record_failed_import(consuming_mod: Str, stmt: Int) ! State {
+    nr_clash_of(consuming_mod).failed.insert(stmt, 1)
+}
+
+pub fn record_dropped_test(mod_name: Str, test_node: Int) ! State {
+    nr_clash_of(mod_name).dropped_tests.insert(test_node, 1)
 }
 
 // The index is derived from per_module_imports[consuming_mod] alone, so a change to that one
@@ -27941,7 +27999,7 @@ fn nr_check_selective_access_at(name: Str, node: Int, idx: Int) -> Int ! Diag.Re
     // both imports, so neither is reported unused either.
     if nr_imports_disagree(nr_current_module, name).0 != "" {
         for b in nr_module_import_index(nr_current_module).get(name) ?? [] {
-            tc_used_modules.insert(b.source_mod, 1)
+            tc_mark_binding_used(nr_current_module, b)
         }
         return 1
     }
@@ -28112,6 +28170,19 @@ type ModuleClash {
     // The struct literals whose type this module cannot name yet. The field check stays quiet on
     // these, so one mistake gets one report.
     rejected_literals: Map[Int, Int]
+    // The import statements a use in this file reads through (W0602). A use in one file says
+    // nothing about the same import written in another file.
+    used: Map[Int, Int]
+    // Each module key and each qualifier the import statements write → those statements, so a
+    // use that knows only one of the two finds its statements. Built on first use; dropped when
+    // import_stmts changes.
+    use_keys: Map[Str, List[Int]]
+    // The import statements whose module did not load (E1200, E1025). The error is the one
+    // report on such an import, so it gets no W0602.
+    failed: Map[Int, Int]
+    // The file's test blocks, which the build drops unchecked (only the entry file's tests
+    // run). A use inside them is never seen, so no import of the file can be judged unused.
+    dropped_tests: Map[Int, Int]
 }
 
 // The record of `mod_name`, created empty on first use. Its maps are shared with the stored
@@ -28120,7 +28191,7 @@ fn nr_module_names_of(mod_name: Str) -> ModuleNames {
     match nr_module_names.get(mod_name) {
         Some(r) => r
         None => {
-            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), package: "", poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map() } }
+            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), package: "", poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map(), used: Map(), use_keys: Map(), failed: Map(), dropped_tests: Map() } }
             nr_module_names.insert(mod_name, r)
             r
         }
@@ -28502,15 +28573,13 @@ fn nr_set_drop_item_fix(c: ImportCollision, collisions: List[ImportCollision]) {
 
 // A selective import also gives qualified access (sections/07, "Imported and Declared Names"),
 // so with its list empty it stays as a whole-module import unless name resolution found no use
-// of the qualifier. Only the program's own file records that, so any other file keeps the line.
+// of the qualifier.
 fn nr_set_empty_list_fix(c: ImportCollision, action: Str) {
     let line = node_line(c.stmt)
     let file = diag_file_for_node(c.stmt)
     let items = node_args(c.stmt)
     let (close_line, close_col) = nr_import_list_close(sublist_get(items, sublist_length(items) - 1))
-    let qualifier = nr_import_qualifier(c.stmt)
-    let used = tc_is_module_used(c.source_mod) != 0 || tc_is_module_used(qualifier) != 0
-    if tc_module_key_is_main(c.reader) != 0 && !used {
+    if !nr_clash_of(c.reader).used.contains_key(c.stmt) {
         // Code may stand before the import or after its list on the line: the import goes and
         // the code stays.
         let keyword_at = nr_import_keyword_at(diag_source_line(file, line).byte_slice(0, node_col(c.stmt) - 1))
@@ -29331,11 +29400,11 @@ fn tc_check_removed_name_imports() ! Diag.Report {
         let ordered = found.sort_by(fn(a: ImportBinding, b: ImportBinding) -> Ordering {
             tc_er_source_order(nr_binding_site(a)).cmp(tc_er_source_order(nr_binding_site(b)))
         })
-        for b in ordered { tc_report_removed_import_entry(b) }
+        for b in ordered { tc_report_removed_import_entry(reader, b) }
     }
 }
 
-fn tc_report_removed_import_entry(b: ImportBinding) ! Diag.Report {
+fn tc_report_removed_import_entry(reader: Str, b: ImportBinding) ! Diag.Report {
     match tc_removed_name_row(b.member) {
         Some(row) => {
             let line = node_line(b.item)
@@ -29343,7 +29412,7 @@ fn tc_report_removed_import_entry(b: ImportBinding) ! Diag.Report {
             diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{b.member}`",
                 b.item, line, col, col + b.member.byte_len(), "`{node_str_val(b.stmt)}` has no function `{b.member}`", row.help, row.notes)
             // The error already says to change the entry, so it is not also called unused.
-            tc_used_modules.insert(b.source_mod, 1)
+            tc_mark_binding_used(reader, b)
         }
         None => {}
     }
@@ -29434,8 +29503,8 @@ fn nr_report_import_binding_clash(reader: Str, bound: Str, first: ImportBinding,
             nr_qualifier_rebind_help(later.stmt), [])
     }
     // The clash is the one report on both imports, so neither is also called unused.
-    tc_used_modules.insert(first.source_mod, 1)
-    tc_used_modules.insert(later.source_mod, 1)
+    tc_mark_binding_used(reader, first)
+    tc_mark_binding_used(reader, later)
     let (first_line, first_col, first_end) = nr_binding_span(first)
     let first_label = if first.item != -1 { "first imported from `{first_path}` here" } else { "this import binds the qualifier `{bound}` to `{first_path}`" }
     diag_add_label_since(before, first_line, first_col, first_end, first_label)

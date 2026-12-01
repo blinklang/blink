@@ -2,7 +2,7 @@ import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
 import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
-import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_is_module_used, tc_main_module_has_duplicates, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
+import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
     diag_set_last_fix, diag_set_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
@@ -640,7 +640,6 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
 
         reject_module_annotation(program, source, entry_module_name(file_path, src_root))
 
-        collect_root_imports(program)
         current_import_file = file_path
         collect_imports(program, src_root, imported_programs)
         if use_prelude != 0 {
@@ -662,7 +661,6 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
     if imported_programs.len() > 0 {
         final_program = merge_programs(program, imported_programs, import_map_nodes)
     }
-    resolve_root_import_qualifiers()
     tc_import_modules = import_map_modules
     tc_import_qualifiers = import_map_qualifiers
     tc_import_nodes = import_map_nodes
@@ -1461,6 +1459,10 @@ pub fn merge_programs(main_prog: Int, imported: List[Int], _import_nodes_list: L
     while pi < imported.len() {
         let prog = imported.get(pi).unwrap()
         let mod_name = import_map_modules.get(pi).unwrap()
+        let tests_sl = node_captures(prog)
+        if tests_sl != -1 {
+            for ti in 0..sublist_length(tests_sl) { record_dropped_test(mod_name, sublist_get(tests_sl, ti)) }
+        }
 
         let fns_sl = node_params(prog)
         let mut fi = 0
@@ -1724,9 +1726,6 @@ pub let mut import_map_paths: List[Str] = []
 pub let mut import_map_nodes: List[Int] = []
 pub let mut import_map_modules: List[Str] = []
 pub let mut import_map_qualifiers: List[Str] = []
-let mut root_import_nodes: List[Int] = []
-let mut root_import_modules: List[Str] = []
-let mut root_import_qualifiers: List[Str] = []
 let mut embedded_stdlib: Map[Str, Str] = Map()
 
 pub fn register_embedded(key: Str, source: Str) ! State {
@@ -1892,9 +1891,6 @@ pub fn reset_compiler_state() ! State {
     import_map_modules.clear()
     import_map_qualifiers.clear()
     clear_module_imports()
-    root_import_nodes.clear()
-    root_import_modules.clear()
-    root_import_qualifiers.clear()
     tc_reexport_source.clear()
     tc_reexport_modules.clear()
     pkg_edges = PkgEdges { importers: [], imported: [] }
@@ -2231,6 +2227,11 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
                 load_module(dotted_path, file_path, src_root, all_programs, imp_node, "import")
             }
         }
+        // resolve_module_path gives "" only after it reports the import, and load_module keeps
+        // the source of each file it could read.
+        if !is_pseudo && (file_path == "" || !loaded_inputs.source_paths.contains(file_path)) {
+            record_failed_import(current_import_module, imp_node)
+        }
         let mut target_mod = ""
         if file_path != "" && !is_pseudo {
             // The program's own file is loaded first and its declarations carry "__main__".
@@ -2245,67 +2246,6 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
             record_module_import(current_import_module, target_mod, -1, imp_node)
         } else {
             record_module_import(current_import_module, target_mod, imp_node, imp_node)
-        }
-        i = i + 1
-    }
-}
-
-pub fn collect_root_imports(program: Int) ! State {
-    root_import_nodes = []
-    root_import_modules = []
-    root_import_qualifiers = []
-    let imports_sl = node_elements(program)
-    if imports_sl == -1 {
-        return
-    }
-    let mut i = 0
-    while i < sublist_length(imports_sl) {
-        let imp_node = sublist_get(imports_sl, i)
-        let dotted_path = node_str_val(imp_node)
-        root_import_nodes.push(imp_node)
-        root_import_modules.push(dotted_path)
-        root_import_qualifiers.push(leaf_module_name(dotted_path))
-        i = i + 1
-    }
-}
-
-pub fn resolve_root_import_qualifiers() ! State {
-    let mut i = 0
-    while i < root_import_modules.len() {
-        let dotted_path = root_import_modules.get(i).unwrap()
-        let imp_node = root_import_nodes.get(i).unwrap()
-        let mangled = tc_module_key_for_path(dotted_path)
-        let mut found = 0
-        let mut j = 0
-        // First: match by node identity (handles first-time loads)
-        while j < import_map_nodes.len() {
-            if import_map_nodes.get(j).unwrap() == imp_node && imp_node != -1 {
-                root_import_qualifiers.set(i, import_map_qualifiers.get(j).unwrap())
-                root_import_modules.set(i, import_map_modules.get(j).unwrap())
-                found = 1
-                j = import_map_nodes.len()
-            } else {
-                j = j + 1
-            }
-        }
-        // Fallback: match by mangled module key (handles already-loaded modules)
-        if found == 0 {
-            j = 0
-            while j < import_map_modules.len() {
-                if import_map_modules.get(j).unwrap() == mangled {
-                    if j < import_map_qualifiers.len() {
-                        root_import_qualifiers.set(i, import_map_qualifiers.get(j).unwrap())
-                    }
-                    root_import_modules.set(i, mangled)
-                    found = 1
-                    j = import_map_modules.len()
-                } else {
-                    j = j + 1
-                }
-            }
-        }
-        if found == 0 {
-            root_import_modules.set(i, mangled)
         }
         i = i + 1
     }
@@ -2587,30 +2527,19 @@ fn selective_import_all_prelude(imp_node: Int) -> Int {
     1
 }
 
+// W0602 on each import of each file of the program that no use in its file reads through.
 pub fn check_unused_imports() ! State, Diag.Report {
-    if tc_main_module_has_duplicates() { return }
-    let mut ii = 0
-    while ii < root_import_modules.len() {
-        let mod_key = root_import_modules.get(ii).unwrap()
-        let qualifier = root_import_qualifiers.get(ii).unwrap()
-        if mod_key == "" && qualifier == "" {
-            ii = ii + 1
-            continue
+    for (imp_node, mod_key, qualifier) in tc_unused_import_stmts() {
+        // blink.* pseudo-modules are OPTIONAL documentation markers (§9.1.1)
+        // — the `ffi` namespace and blink.core types are usable
+        // without them, so such an import is never "unused" in a way worth
+        // warning about.
+        let is_pseudo = is_blink_pseudo_module(node_str_val(imp_node))
+        if node_is_pub(imp_node) == 0 && selective_import_all_prelude(imp_node) == 0 && !is_pseudo {
+            let display_name = if qualifier != "" { qualifier } else { mod_key }
+            diag_warn_at("UnusedImport", UNUSED_IMPORT, "module `{display_name}` is imported but not used", imp_node, "remove the unused import")
+            diag_set_last_fix("Remove unused import", "")
         }
-        if tc_is_module_used(mod_key) == 0 && tc_is_module_used(qualifier) == 0 {
-            let imp_node = root_import_nodes.get(ii).unwrap()
-            // blink.* pseudo-modules are OPTIONAL documentation markers (§9.1.1)
-            // — the `ffi` namespace and blink.core types are usable
-            // without them, so such an import is never "unused" in a way worth
-            // warning about.
-            let is_pseudo = is_blink_pseudo_module(node_str_val(imp_node))
-            if node_is_pub(imp_node) == 0 && selective_import_all_prelude(imp_node) == 0 && !is_pseudo {
-                let display_name = if qualifier != "" { qualifier } else { mod_key }
-                diag_warn_at("UnusedImport", UNUSED_IMPORT, "module `{display_name}` is imported but not used", imp_node, "remove the unused import")
-                diag_set_last_fix("Remove unused import", "")
-            }
-        }
-        ii = ii + 1
     }
 }
 
