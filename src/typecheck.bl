@@ -57827,7 +57827,7 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
     if args == -1 || sublist_length(args) != 1 { return }
     let v = sublist_get(args, 0)
     let cs = tc_tm_closures_of([v], assigns)
-    let w = tc_tm_walk_new(false)
+    let w = tc_tm_walk_new(true)
     let mut declared = false
     if cs.len() == 0 {
         declared = tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))).contains("State")
@@ -57840,11 +57840,12 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
             tc_tm_touch_closure(c, tc_no_binds, 0, w.seen, w.todo)
         }
     }
-    let t = tc_tm_walk_touch(w, assigns)
-    if t.name == "" && !declared { return }
-    let why = if t.name == "" { "the row has State" } else if t.writes { "writes {t.name}" } else { "reads {t.name}" }
+    let _ = tc_tm_walk_touch(w, assigns)
+    let mut notes = tc_su_notes(w.sites, w.withs)
+    if notes.len() == 0 && !declared { return }
+    if notes.len() == 0 { notes.push("its fn type has `State` in its row") }
     let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
-    trace.log("blink.state_spawn", "{at} {why}")
+    trace.log("blink.state_spawn", "{at} the row of this function contains `State`: {notes.join("; ")}")
 }
 
 // A read of a module `let mut` is State (§4.16.1), which a @pure fn may not hold. The @pure
@@ -58085,15 +58086,25 @@ fn tc_su_notes(sites: List[TmSite], withs: Set[Int]) -> List[Str] {
     for key in order {
         let s = sites.get(first.get(key) ?? 0).unwrap()
         let lead = tc_su_through(s.via, withs)
+        let tail = if lead == "" { "" } else { ", {lead}" }
         if s.name != "" {
             let verb = if s.writes { "writes" } else { "reads" }
-            notes.push(if lead == "" { "{verb} `{s.name}` at {tc_su_at(s.node)}" } else { "{verb} `{s.name}` {lead}" })
+            notes.push("{verb} `{s.name}` at {tc_su_at(s.node)}{tail}")
         } else {
             let callee = tc_tm_callee_shown(s.node, s.decl)
-            notes.push(if lead == "" { "calls `{callee}` at {tc_su_at(s.node)}, whose row has `State`" } else { "reaches `{callee}`, whose row has `State`, {lead}" })
+            notes.push("calls `{callee}` at {tc_su_at(s.node)}{tail}; {tc_su_state_reason(s.decl)}")
         }
     }
     notes
+}
+
+// Why the row of a fn that touches no binding has State. The token maker and a foreign fn take
+// it from their declared rows, which the reader cannot see from the call (§4.4.10, §4.16.1).
+fn tc_su_state_reason(decl: Int) -> Str {
+    let rt = get_annotation(decl, "runtime")
+    if rt != -1 && positional_str_arg(node_args(rt), 0) == "blink_db_stmt_fresh" { return "each call makes a new token, so its row has `State`" }
+    if is_foreign_binding(decl) { return "it is a foreign fn whose row names `State`" }
+    "its row has `State`"
 }
 
 // How a touch in a callee or a `with` is reached from the fn's own body, or "" for none.
@@ -58106,8 +58117,10 @@ fn tc_su_through(lead: Option[Int], withs: Set[Int]) -> Str {
     let decl = tc_call_decl_node(via)
     // A built-in method, such as `for_each`, has no decl to name.
     let callee = if decl >= 0 { tc_tm_callee_shown(via, decl) } else if node_kind(via) == NodeKind.MethodCall { node_method(via) } else { "" }
-    if callee == "" { return "through the call at {tc_su_at(via)}" }
-    "through the call to `{callee}` at {tc_su_at(via)}"
+    // A local that holds a closure has no decl, but the source names it at the call.
+    let named = if callee == "" && node_kind(via) == NodeKind.Call && node_kind(node_left(via)) == NodeKind.Ident { node_name(node_left(via)) } else { callee }
+    if named == "" { return "through the call at {tc_su_at(via)}" }
+    "through the call to `{named}` at {tc_su_at(via)}"
 }
 
 fn tc_su_at(node: Int) -> Str {
