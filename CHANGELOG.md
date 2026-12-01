@@ -59,6 +59,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ### Fixes
 
+- **A type name no longer uses an import that only declares the same spelling (section 10.5).** With `import shapes` and the file's own `type Point`, the annotation `p: Point` marked `shapes` used. With `import mine` and `import std.errno`, the annotation `t: mine.Errno` could mark `std.errno` used. Each such import is now W0602 UnusedImport when nothing else uses it. A type an import selects, or a qualified type, still uses the import it comes through. Remove the import, or use it.
 - **A read of a name the file declares, or of a local binding, no longer uses an import that declares the same spelling (section 10.5).** With `import std.random` and the file's own `fn shuffle`, a read of `shuffle` as a value, such as `apply(shuffle, d)`, marked `std.random` used, so W0602 UnusedImport did not fire. With `import cards.{deal}` and `let deal = 3`, a read of the local marked `cards` used. Each import is now W0602 when nothing else uses it. A read of a name an import selects still uses that import. Remove the import, or use it.
 - **A parse error inside a list literal no longer makes the compiler loop and grow without limit.** `let a = [f(>"x")]`, `[f(1 "x")]` and `"{[}"` ran `blink check` until it ran out of memory. Each now ends with its parse errors.
 - **A brace pattern takes a line break or a comment where a struct literal does.** A line break before the closing `}`, a comment after `{` and a comment after `..` were parse errors in a pattern. Each now parses.
