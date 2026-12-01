@@ -1,0 +1,127 @@
+// An associated type of a type parameter (`S.Out`) has no bounds: Blink has no syntax to bound
+// one. So a conversion from it is an obligation no bound proves, and the generic body is
+// refused at the definition (sections/03_types.md §3.6 *Trait Bounds*), whether or not an
+// instance has the impl.
+// `Self` in a trait default body has only the trait's guarantee set, so a conversion on it is
+// UnlicensedSelfOperation (E0305) at the trait (*Operations on `Self` in a Default Body*).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_associated_type_or_default_self_conversion_is_refused_at_the_definition"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl is refused with exactly one error, `code`, at `at`, and the output has `says`.
+fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// A trait `Has` whose `Out` the impl for `P` binds to `out`, and `f[S: Has]` with `body`.
+fn has_src(out: Str, value: Str, ret: Str, body: Str) -> Str {
+    "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntype P \{ v: Int }\nimpl Has for P \{\n    type Out = {out}\n    fn get(self) -> {out} \{ {value} }\n}\nfn f[S: Has](s: S) -> {ret} \{\n{body}\n}\nfn main() \{ io.println(\"\{f(P \{ v: 1 })}\") }\n"
+}
+
+// A trait `Tr` whose default `chk` has `body`, and an impl for `ty` that writes `chk` itself.
+fn default_src(ret: Str, body: Str, ty: Str, impl_body: Str, call: Str) -> Str {
+    "trait Tr \{\n    fn get(self) -> Int\n    fn chk(self) -> {ret} \{\n{body}\n    }\n}\nimpl Tr for {ty} \{\n    fn get(self) -> Int \{ 1 }\n    fn chk(self) -> {ret} \{ {impl_body} }\n}\nfn main() \{ io.println(\"\{{call}}\") }\n"
+}
+
+test "a conversion from an associated type of a type parameter is refused at the definition" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        // The instance has `impl From[Int] for Int`, and the body is still refused.
+        expect_one_error("assoc_int_from", has_src("Int", "self.v", "Int", "    Int.from(s.get())"), "TraitBoundNotSatisfied", "11:", "`S.Out` is an associated type of type parameter `S`, and nothing bounds it"),
+        expect_one_error("assoc_int_from_no_impl", has_src("List[Int]", "[self.v]", "Int", "    Int.from(s.get())"), "TraitBoundNotSatisfied", "11:", "`Int.from` needs `S.Out: Into[Int]`"),
+        expect_one_error("assoc_str_from", has_src("Int", "self.v", "Str", "    Str.from(s.get())"), "TraitBoundNotSatisfied", "11:", "`Str.from` needs `S.Out: Into[Str]`"),
+        expect_one_error("assoc_try_from", has_src("Str", "\"a\"", "Bool", "    Int.try_from(s.get()).is_ok()"), "TraitBoundNotSatisfied", "11:", "`Int.try_from` needs `S.Out: TryInto[Int]`"),
+        // `.into()` is a member of the value, so lookup 1 answers it from bounds no one can write.
+        expect_one_error("assoc_into", has_src("Int", "self.v", "Int", "    let n: Int = s.get().into()\n    n"), "UnresolvedMethod", "11:", "`S.Out` is an associated type of type parameter `S`, and nothing bounds it"),
+        expect_one_error("assoc_try_into", has_src("Int", "self.v", "Bool", "    let n: Result[Int, Str] = s.get().try_into()\n    n.is_ok()"), "UnresolvedMethod", "11:", "so it has no method `try_into`"),
+    ])
+}
+
+test "the help for an associated type names no bound, since none can be written" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = has_src("Int", "self.v", "Int", "    Int.from(s.get())")
+    fs.write("{DIR}/assoc_from_help.bl", src).unwrap()
+    let r = blink_in_dir("check assoc_from_help.bl")
+    let out = "{r.out}{r.err_out}"
+    let problems = if out.contains("[S.Out:") || out.contains("[S:") || !out.contains("where code knows its type") { "assoc_from_help: want the use help and no bound\n{out}" } else { "" }
+    report([problems])
+}
+
+test "a value of an associated type still passes through a generic body" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let list_body = "    let xs = [s.get(), s.get()]\n    xs.len()"
+    report([expect_runs("assoc_in_list", has_src("Float", "1.0", "Int", list_body), "2")])
+}
+
+test "a conversion on Self in a trait default body is an unlicensed Self operation" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_one_error("self_int_from", default_src("Int", "        Int.from(self)", "Str", "1", "\"a\".chk()"), "UnlicensedSelfOperation", "4:", "`Int.from` on `Self` is not licensed by `Tr`"),
+        expect_one_error("self_str_from", default_src("Str", "        Str.from(self)", "Int", "\"x\"", "1.chk()"), "UnlicensedSelfOperation", "4:", "`Str.from` on `Self` is not licensed by `Tr`"),
+        expect_one_error("self_try_from", default_src("Bool", "        Int.try_from(self).is_ok()", "Str", "true", "\"a\".chk()"), "UnlicensedSelfOperation", "4:", "`Int.try_from` on `Self` is not licensed by `Tr`"),
+        expect_one_error("self_into", default_src("Str", "        let s: Str = self.into()\n        s", "Int", "\"x\"", "1.chk()"), "UnlicensedSelfOperation", "4:", "method `.into` on `Self` is not licensed by `Tr`"),
+        expect_one_error("self_try_into", default_src("Bool", "        let s: Result[Int, Str] = self.try_into()\n        s.is_ok()", "Str", "true", "\"a\".chk()"), "UnlicensedSelfOperation", "4:", "method `.try_into` on `Self` is not licensed by `Tr`"),
+        expect_one_error("self_in_list_from", default_src("Str", "        Str.from([self])", "Int", "\"x\"", "1.chk()"), "UnlicensedSelfOperation", "4:", "`Str.from` on `Self` is not licensed by `Tr`"),
+    ])
+}
+
+// `Tr: Into[Str]` puts `Into[Str]` in the guarantee set of `Tr` and of `Lower: Tr`. A
+// conversion to `Int` is still not in it, and the help names the clause that would put it there.
+test "a conversion supertrait licenses the conversion on Self in a default body" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let licensed = "trait Tr: Into[Str] \{\n    fn n(self) -> Str \{ Str.from(self) }\n}\ntrait Lower: Tr \{\n    fn k(self) -> Str \{ Str.from(self) }\n}\nfn main() \{ io.println(\"ok\") }\n"
+    let unlicensed = "trait Tr: Into[Str] \{\n    fn n(self) -> Str \{ Str.from(self) }\n    fn m(self) -> Int \{ Int.from(self) }\n}\nfn main() \{ io.println(\"ok\") }\n"
+    report([
+        expect_runs("self_into_supertrait", licensed, "ok"),
+        // A user trait named like a prelude trait is keyed by its module; the clause still counts.
+        expect_runs("self_into_supertrait_shared_name", "trait Sub: Into[Str] \{\n    fn n(self) -> Str \{ Str.from(self) }\n}\nfn main() \{ io.println(\"ok\") }\n", "ok"),
+        expect_one_error("self_other_target", unlicensed, "UnlicensedSelfOperation", "3:", "declare the supertrait so every implementor converts: `trait Tr: Into[Int]`"),
+    ])
+}
+
+test "a conversion on Self in an impl body reads the impl's type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type B \{ v: Int }\nimpl From[B] for Int \{ fn from(b: B) -> Int \{ b.v } }\ntrait Tr \{ fn n(self) -> Int }\nimpl Tr for B \{ fn n(self) -> Int \{ Int.from(self) } }\nfn main() \{ io.println(\"\{B \{ v: 4 }.n()}\") }\n"
+    report([expect_runs("impl_self_from", src, "4")])
+}

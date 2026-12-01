@@ -22844,11 +22844,15 @@ fn tc_active_projection_named(name: Str) -> Bool {
 
 // The text of an error for a use of a projection that needs a bound: `what` is the use.
 fn tc_projection_refusal(tid: Int, what: Str) -> Str {
-    let owner = match tc_projection_of(tid) {
+    "`{type_to_str(tid)}` is an associated type of type parameter `{tc_projection_owner(tid)}`, and nothing bounds it, so {what}"
+}
+
+// The type parameter whose associated type `tid` is; "" when `tid` is not a projection.
+fn tc_projection_owner(tid: Int) -> Str {
+    match tc_projection_of(tid) {
         Some(p) => p.owner
         None => ""
     }
-    "`{type_to_str(tid)}` is an associated type of type parameter `{owner}`, and nothing bounds it, so {what}"
 }
 
 // Blink has no syntax to bound an associated type, so the help cannot offer a bound.
@@ -39572,7 +39576,7 @@ fn tc_bound_trait_owners(traits: Str, method: Str) -> (Int, List[Str]) {
 // trait's guarantee set answers the call from its declared signature, as it answers `self.f(..)`.
 // -1 when the head is not that `Self`.
 fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if head != "Self" || tc_current_self_trait == "" || type_kind(tc_current_self_tid) != TyKind.Typevar { return -1 }
+    if head != "Self" || !tc_in_default_body() { return -1 }
     let traits = tc_tparam_bound_traits("Self")
     let (found, owners) = tc_bound_trait_owners(traits, method)
     if owners.len() >= 2 {
@@ -45606,19 +45610,45 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
 }
 
 // A conversion obligation the body itself must prove (sections/03_types.md §3.6, lookup 2): the
-// target is settled and the source holds a type parameter the declaration being checked binds.
-// `Self` and a projection keep the checks that own them.
+// target is settled and the source holds a type parameter the declaration being checked binds,
+// an associated type of one, or `Self` in a trait default body.
 fn tc_conversion_settled_but_body_source(source: Int, target: Int) -> Bool {
     tc_conversion_side_settled(target) && tc_holds_only_body_binders(source) == 1
 }
 
-// 1 when `tid0` holds a typevar and every typevar it holds is a binder of the declaration
-// being checked, 0 when it holds none, -1 when it holds one of any other kind.
+// Whether `tid` is `Self` in the trait default body being checked.
+fn tc_is_default_body_self(tid: Int) -> Bool {
+    type_kind(tid) == TyKind.Typevar && tc_tid_binder(tid) == SELF_BINDER_NODE && tc_in_default_body()
+}
+
+// Whether the body being checked is a trait default body, where `Self` is a type parameter.
+fn tc_in_default_body() -> Bool {
+    tc_current_self_trait != "" && type_kind(tc_current_self_tid) == TyKind.Typevar
+}
+
+// Whether `tid0` holds `Self` of the trait default body being checked.
+fn tc_holds_default_body_self(tid0: Int) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    if tc_is_default_body_self(tid) { return true }
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        if tc_holds_default_body_self(tc_tid_child(tid, i)) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// 1 when `tid0` holds a typevar and every typevar it holds is one the declaration being checked
+// fixes (a binder of it, an associated type of such a binder, or default-body `Self`), 0 when it
+// holds none, -1 when it holds one of any other kind.
 fn tc_holds_only_body_binders(tid0: Int) -> Int {
     let tid = tc_resolve(tid0)
     if tid < 0 || tid >= ty_pool.len() { return 0 }
     if type_kind(tid) == TyKind.Typevar {
-        if tc_tid_binder(tid) < 0 || tc_is_projection(tid) || tc_typevar_binds_here(tid) == 0 { return -1 }
+        if tc_is_default_body_self(tid) { return 1 }
+        if tc_is_projection(tid) { return if tc_typevar_binds_here(tid) == 0 { -1 } else { 1 } }
+        if tc_tid_binder(tid) < 0 || tc_typevar_binds_here(tid) == 0 { return -1 }
         return 1
     }
     let mut seen = 0
@@ -45638,6 +45668,18 @@ fn tc_holds_only_body_binders(tid0: Int) -> Int {
 // instance then picks the impl, and the bound's check at the call says one exists.
 fn tc_conversion_proved_by_bound(trait_name: Str, source: Int, target: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let s = tc_resolve(source)
+    // A supertrait clause is the whole guarantee set of `Self` in a default body. The Self frame
+    // holds the trait keys; the trait's name alone misses a trait keyed by its module.
+    if tc_is_default_body_self(s) {
+        let mirror = tc_conversion_mirror_of(trait_name)
+        for key in tc_tparam_bound_traits("Self").split("|") {
+            if key.is_empty() { continue }
+            for inst in tc_super_insts(key, [], s, "|") {
+                if inst.tr == mirror && inst.args.len() == 1 && tc_tid_same_type(inst.args.get(0).unwrap(), target) { return true }
+            }
+        }
+        return false
+    }
     if type_kind(s) == TyKind.Typevar {
         for args in tc_bound_trait_instances(tc_tid_binder(s), tc_conversion_mirror_of(trait_name)) {
             if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), target) { return true }
@@ -45660,8 +45702,23 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
     let s = tc_type_str(source)
     let t = tc_type_str(target)
     let src = tc_resolve(source)
+    let shown = "{tc_conversion_mirror_of(trait_name)}[{t}]"
+    // `Self` in a default body has the trait's guarantee set only (sections/03_types.md 3.6).
+    if tc_holds_default_body_self(src) {
+        let help = if tc_is_default_body_self(src) {
+            "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {shown}`; or convert in each impl, where `Self` is its type"
+        } else {
+            "no supertrait can prove `{s}: {shown}`; convert in each impl, where `Self` is its type"
+        }
+        diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
+            "{call} on `Self` is not licensed by `{tc_current_self_trait}`", node, help)
+        return
+    }
+    if type_kind(src) == TyKind.Typevar && tc_is_projection(src) {
+        tc_report_body_obligation(src, shown, node, "{call} needs `{s}: {shown}`, but `{s}` is an associated type of type parameter `{tc_projection_owner(src)}`, and nothing bounds it", tc_projection_use_help(s, "convert it"), [])
+        return
+    }
     if type_kind(src) == TyKind.Typevar {
-        let shown = "{tc_conversion_mirror_of(trait_name)}[{t}]"
         tc_report_body_obligation(src, shown, node, "{call} needs `{s}: {shown}`, and `{s}` has no `{shown}` bound", tc_add_to_binder_help(src, shown), [])
         return
     }
