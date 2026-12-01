@@ -680,6 +680,9 @@ with sqlite.connect(path)? {    // returns Result[sqlite.Connection, DBError]; `
 }
 // db.connect, db_connect, sqlite_connect, sqlite_handler, std.db_sqlite and std.db_stmt are gone:
 // each is an error whose help names the package
+// The Context of sqlite.Connection is Handler[DB ! State]: its prepare makes each token with
+// Stmt.new(), so State is in the clause row, and the `with` charges State to the fn around it.
+// A pub fn that holds the `with` writes it: pub fn setup(p: Str) -> Result[(), DBError] ! State
 
 // Queries use Template[DB] for injection safety
 // String interpolation auto-parameterizes:

@@ -173,36 +173,6 @@ BLINK_RT_FN blink_sqlite3_stmt* blink_sqlite3_prepare(blink_sqlite3_conn* c, con
 }
 #endif
 
-/* The Stmt token of a statement this connection prepared: its owner is the connection. */
-BLINK_RT_FN blink_db_stmt* blink_sqlite3_stmt_token(blink_sqlite3_stmt* s);
-#ifndef BLINK_NATIVE_SHIMS_DECLS_ONLY
-BLINK_RT_FN blink_db_stmt* blink_sqlite3_stmt_token(blink_sqlite3_stmt* s) {
-    return blink_db_stmt_new(s ? (void*)s->conn : NULL, (void*)s);
-}
-#endif
-
-/* The statement behind t when connection c made it, else NULL: the owner check. */
-BLINK_RT_FN blink_sqlite3_stmt* blink_sqlite3_stmt_of(blink_sqlite3_conn* c, blink_db_stmt* t);
-#ifndef BLINK_NATIVE_SHIMS_DECLS_ONLY
-BLINK_RT_FN blink_sqlite3_stmt* blink_sqlite3_stmt_of(blink_sqlite3_conn* c, blink_db_stmt* t) {
-    return (blink_sqlite3_stmt*)blink_db_stmt_impl_for(t, (void*)c);
-}
-#endif
-
-/* The checks of sections/04_effects.md §4.4.10 on a Stmt that reaches connection c, in
- * order: 1 when c did not make it, 2 when c is closed, 3 when it is finalized, else 0.
- * Close finalizes every statement, so the closed check comes before the finalized one. */
-BLINK_RT_FN int64_t blink_sqlite3_stmt_check(blink_sqlite3_conn* c, blink_db_stmt* t);
-#ifndef BLINK_NATIVE_SHIMS_DECLS_ONLY
-BLINK_RT_FN int64_t blink_sqlite3_stmt_check(blink_sqlite3_conn* c, blink_db_stmt* t) {
-    blink_sqlite3_stmt* s = blink_sqlite3_stmt_of(c, t);
-    if (!s) return 1;
-    if (!blink_sqlite3_conn_db(c)) return 2;
-    if (!s->stmt) return 3;
-    return 0;
-}
-#endif
-
 BLINK_RT_FN int64_t blink_sqlite3_bind_int(blink_sqlite3_stmt* s, int64_t idx, int64_t val);
 #ifndef BLINK_NATIVE_SHIMS_DECLS_ONLY
 BLINK_RT_FN int64_t blink_sqlite3_bind_int(blink_sqlite3_stmt* s, int64_t idx, int64_t val) {

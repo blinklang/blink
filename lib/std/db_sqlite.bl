@@ -139,18 +139,6 @@ fn sqlite_column_name(stmt: Sqlite3Stmt, idx: Int) -> Str ! FFI {}
 /// Get the last error message from a SQLite database handle.
 pub fn sqlite_errmsg(handle: Sqlite3) -> Str ! FFI {}
 
-@runtime("blink_sqlite3_stmt_token")
-@trusted(audit: "STD-DB-SQLITE")
-fn sqlite_stmt_token(stmt: Sqlite3Stmt) -> Stmt
-
-@runtime("blink_sqlite3_stmt_of")
-@trusted(audit: "STD-DB-SQLITE")
-fn sqlite_stmt_of(handle: Sqlite3, s: Stmt) -> Option[Sqlite3Stmt]
-
-@runtime("blink_sqlite3_stmt_check")
-@trusted(audit: "STD-DB-SQLITE")
-fn sqlite_stmt_check(handle: Sqlite3, s: Stmt) -> Int
-
 @ffi("blink_sqlite3_last_insert_rowid")
 @trusted(audit: "STD-DB-SQLITE")
 fn sqlite_last_insert_rowid(handle: Sqlite3) -> Int ! FFI {}
@@ -311,38 +299,38 @@ fn sqlite_exec_str(handle: Sqlite3, sql: Str) -> Result[(), DBError] {
     Ok(())
 }
 
-// --- Prepared statement helper ---
+// --- Prepared statements ---
 
-/// Prepare a parameterized statement, returning a Stmt for manual stepping.
-pub fn sqlite_prepare_stmt(db_handle: Sqlite3, sql: Template[DB]) -> Result[Stmt, DBError] {
-    let stmt_handle = prepare_and_bind(db_handle, sql)?
-    Ok(sqlite_stmt_token(stmt_handle))
-}
+// The record of the tokens that one connection made (sections/04_effects.md §4.4.10). A
+// token that is not in it is a token that this connection did not make. The value is the
+// shim box, not an Open/Finalized enum, because a boxed map value stored from inside a
+// `with arena` dangles after the block; the box itself tells whether it was finalized.
+type StmtRecord = Map[Stmt, Sqlite3Stmt]
 
-// The statement behind s when this connection made it, else the owner Err.
-fn stmt_owned(handle: Sqlite3, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
-    match sqlite_stmt_of(handle, s) {
-        Some(st) => Ok(st)
+fn stmt_known(stmts: StmtRecord, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
+    match stmts.get(s) {
+        Some(raw) => Ok(raw)
         None => Err(DBError.ExecError("statement belongs to another connection"))
     }
 }
 
-// The checks of sections/04_effects.md §4.4.10, in the order blink_sqlite3_stmt_check
-// makes them.
-fn stmt_live(handle: Sqlite3, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
-    match sqlite_stmt_check(handle, s) {
-        0 => stmt_owned(handle, s)
-        1 => Err(DBError.ExecError("statement belongs to another connection"))
-        2 => Err(DBError.ConnectionError("connection is closed"))
-        _ => Err(DBError.ExecError("statement is finalized"))
+// The checks of sections/04_effects.md §4.4.10 for an operation that uses the statement:
+// the connection open, the token in the record, and the statement not finalized. A close
+// finalizes every statement, so the closed check comes first (§4.7.2).
+fn stmt_live(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Sqlite3Stmt, DBError] {
+    sqlite_check_open(handle)?
+    let raw = stmt_known(stmts, s)?
+    if sqlite_is_finalized(raw) != 0 {
+        return Err(DBError.ExecError("statement is finalized"))
     }
+    Ok(raw)
 }
 
 // The column reads return no Result, so a Stmt that fails a check is a panic, not a
 // made-up value.
-fn stmt_live_for_column(handle: Sqlite3, s: Stmt) -> Sqlite3Stmt {
-    match stmt_live(handle, s) {
-        Ok(st) => st
+fn stmt_live_for_column(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Sqlite3Stmt {
+    match stmt_live(handle, stmts, s) {
+        Ok(raw) => raw
         Err(e) => panic("cannot read a column: {e}")
     }
 }
@@ -354,24 +342,39 @@ fn stmt_rc(handle: Sqlite3, rc: Int) -> Result[(), DBError] {
     Ok(())
 }
 
-fn sqlite_stmt_step(handle: Sqlite3, s: Stmt) -> Result[Int, DBError] {
-    let rc = sqlite_step(stmt_live(handle, s)?)
+fn sqlite_stmt_prepare(handle: Sqlite3, mut stmts: StmtRecord, sql: Template[DB]) -> Result[Stmt, DBError] {
+    let raw = prepare_and_bind(handle, sql)?
+    let s = Stmt.new()
+    stmts.insert(s, raw)
+    Ok(s)
+}
+
+fn sqlite_stmt_step(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[Int, DBError] {
+    let rc = sqlite_step(stmt_live(handle, stmts, s)?)
     if rc != STEP_DONE && rc != STEP_ROW {
         stmt_rc(handle, rc)?
     }
     Ok(rc)
 }
 
-// A second finalize does nothing and gives Ok, as does the finalize of a Stmt that the
-// exit of the connection already finalized.
-fn sqlite_stmt_finalize(handle: Sqlite3, s: Stmt) -> Result[(), DBError] {
-    stmt_rc(handle, sqlite_finalize(stmt_owned(handle, s)?))
+// A finalized token stays in the record, so a second finalize does nothing and gives Ok, as
+// does the finalize of a Stmt that the close of the connection already finalized.
+fn sqlite_stmt_finalize(handle: Sqlite3, stmts: StmtRecord, s: Stmt) -> Result[(), DBError] {
+    stmt_rc(handle, sqlite_finalize(stmt_known(stmts, s)?))
 }
 
 // --- SQLite effect handler ---
 
-/// Create a DB effect handler backed by a SQLite connection handle.
-pub fn sqlite_handler(handle: Sqlite3) -> Handler[DB] {
+/// Create a DB effect handler backed by a SQLite connection handle, with a record of its own.
+/// Its `prepare` makes each token with `Stmt.new()`, so `State` is in the clause row.
+pub fn sqlite_handler(handle: Sqlite3) -> Handler[DB ! State] {
+    sqlite_handler_for(handle, Map.new())
+}
+
+/// The DB handler of a connection that keeps `stmts`, its record of the `Stmt` tokens it
+/// made. Each `with` of the connection passes the same record, so a `Stmt` made under one
+/// `with` is known under the next (sections/04_effects.md §4.7.2).
+pub fn sqlite_handler_for(handle: Sqlite3, stmts: Map[Stmt, Sqlite3Stmt]) -> Handler[DB ! State] {
     handler DB {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] {
             sqlite_query(handle, sql)
@@ -380,7 +383,7 @@ pub fn sqlite_handler(handle: Sqlite3) -> Handler[DB] {
             sqlite_query_one(handle, sql)
         }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] {
-            sqlite_prepare_stmt(handle, sql)
+            sqlite_stmt_prepare(handle, stmts, sql)
         }
         fn exec(sql: Template[DB]) -> Result[(), DBError] {
             sqlite_exec_checked(handle, sql)
@@ -398,28 +401,28 @@ pub fn sqlite_handler(handle: Sqlite3) -> Handler[DB] {
             sqlite_exec_str(handle, "ROLLBACK")
         }
         fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] {
-            let stmt = stmt_live(handle, s)?
-            stmt_rc(handle, sqlite_bind_int(stmt, idx, val))
+            let raw = stmt_live(handle, stmts, s)?
+            stmt_rc(handle, sqlite_bind_int(raw, idx, val))
         }
         fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] {
-            let stmt = stmt_live(handle, s)?
-            stmt_rc(handle, sqlite_bind_text(stmt, idx, val))
+            let raw = stmt_live(handle, stmts, s)?
+            stmt_rc(handle, sqlite_bind_text(raw, idx, val))
         }
         fn column_int(s: Stmt, idx: Int) -> Int {
-            sqlite_column_int(stmt_live_for_column(handle, s), idx)
+            sqlite_column_int(stmt_live_for_column(handle, stmts, s), idx)
         }
         fn column_text(s: Stmt, idx: Int) -> Str {
-            sqlite_column_text(stmt_live_for_column(handle, s), idx)
+            sqlite_column_text(stmt_live_for_column(handle, stmts, s), idx)
         }
         fn reset(s: Stmt) -> Result[(), DBError] {
-            let stmt = stmt_live(handle, s)?
-            stmt_rc(handle, sqlite_reset(stmt))
+            let raw = stmt_live(handle, stmts, s)?
+            stmt_rc(handle, sqlite_reset(raw))
         }
         fn finalize(s: Stmt) -> Result[(), DBError] {
-            sqlite_stmt_finalize(handle, s)
+            sqlite_stmt_finalize(handle, stmts, s)
         }
         fn step(s: Stmt) -> Result[Int, DBError] {
-            sqlite_stmt_step(handle, s)
+            sqlite_stmt_step(handle, stmts, s)
         }
     }
 }
@@ -443,7 +446,7 @@ pub fn db_connect(path: Str) -> DbConnection {
 }
 
 /// Open a SQLite database and return a DB effect handler. Use with `with sqlite_connect(path) { ... }`.
-pub fn sqlite_connect(path: Str) -> Handler[DB] {
+pub fn sqlite_connect(path: Str) -> Handler[DB ! State] {
     let handle = sqlite_open(path)
     sqlite_handler(handle)
 }
