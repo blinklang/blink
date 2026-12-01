@@ -1584,8 +1584,8 @@ fn copy_demo() ! IO.Print {
 **F32** (built-in, sized numeric family):
 
 ```blink
-let x: F32 = F32.from(3.14)
-let y: F32 = x.mul(F32.from(2.0))
+let x: F32 = 3.14           // the literal is an F32
+let y = x * 2.0             // y is an F32
 let back: Float = y.to_float()     // widening via From, infallible
 ```
 
@@ -6973,13 +6973,14 @@ Suppress the warning on a function with `@allow(FloatSelfComparison)`, or set it
 | I8/I16/I32 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |
 | U8/U16/U32/U64 | Y | Y | Y | Y | Y | -- | Y | Y | Y | Y | Y | Y |
 | Float | Y | Y | Y | Y | Y | Y | Y* | Y* | -- | Y | Y | Y |
+| F32 | Y | Y | Y | Y | Y | Y | Y* | Y* | -- | -- | Y | Y |
 | Bool | -- | -- | -- | -- | -- | -- | Y | -- | Y | Y | Y | Y |
 | Str | -- | -- | -- | -- | -- | -- | Y | Y | Y | Y | Y | Y |
 | Char | -- | -- | -- | -- | -- | -- | Y | Y | Y | Y | Y | Y |
 | Bytes | -- | -- | -- | -- | -- | -- | Y | -- | -- | -- | Y | Y |
 | Never | -- | -- | -- | -- | -- | -- | Y | Y | Y | Y | Y | Y |
 
-Y* = total ordering semantics. Unsigned types don't impl `Neg`. `Float` doesn't impl `Hash`. `Bytes` equality is byte-wise; `Bytes` has no `Ord`. `Never` has no values, so no method of its impls can run (§3.2).
+Y* = total ordering semantics. Unsigned types don't impl `Neg`. `Float` and `F32` don't impl `Hash`. `F32` has no built-in `Display` (§3.6 *Float Text Form*, rule **F32**). `Bytes` equality is byte-wise; `Bytes` has no `Ord`. `Never` has no values, so no method of its impls can run (§3.2).
 
 `Option`, `Result`, `List`, `Set`, `Map` and tuples implement `Eq` when their parts do — see *Container Equality* below. `Range[T]` is always `Eq`; the same section gives its rule.
 
