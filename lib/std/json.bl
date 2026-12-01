@@ -1,7 +1,9 @@
 // json.bl — JSON parser and serializer
 //
-// Recursive descent parser. Tree stored in parallel arrays.
-// Follows toml.bl patterns: parallel arrays, int tags, -1 sentinels.
+// The JsonValue reader and writers keep open containers on the heap, not on the C stack, so
+// in any task the reader takes its 512 levels and the writers any depth (sections/03_types.md
+// §3.6.2). The legacy handle functions store a tree
+// in parallel arrays with int tags and -1 sentinels, after toml.bl.
 
 import std.str.{str_from_code_point}
 
@@ -980,14 +982,51 @@ impl Display for JsonValue {
     }
 }
 
+// The pairs still to compare are kept in lists on the heap and not in C frames, so `==`
+// returns for a value of any depth (sections/03_types.md §3.6.2 *Any depth*).
+impl Eq for JsonValue {
+    fn eq(self, other: JsonValue) -> Bool {
+        let mut left: List[JsonValue] = [self]
+        let mut right: List[JsonValue] = [other]
+        while left.len() > 0 {
+            match (left.pop().unwrap(), right.pop().unwrap()) {
+                (JsonValue.Null, JsonValue.Null) => {}
+                (JsonValue.Bool(x), JsonValue.Bool(y)) => { if x != y { return false } }
+                (JsonValue.Int(x), JsonValue.Int(y)) => { if x != y { return false } }
+                (JsonValue.Float(x), JsonValue.Float(y)) => { if x != y { return false } }
+                (JsonValue.Str(x), JsonValue.Str(y)) => { if x != y { return false } }
+                (JsonValue.Array(xs), JsonValue.Array(ys)) => {
+                    if xs.len() != ys.len() { return false }
+                    for i in 0..xs.len() {
+                        left.push(xs.get(i).unwrap())
+                        right.push(ys.get(i).unwrap())
+                    }
+                }
+                (JsonValue.Object(xs), JsonValue.Object(ys)) => {
+                    if xs.len() != ys.len() { return false }
+                    for i in 0..xs.len() {
+                        let x = xs.get(i).unwrap()
+                        let y = ys.get(i).unwrap()
+                        if x.0 != y.0 { return false }
+                        left.push(x.1)
+                        right.push(y.1)
+                    }
+                }
+                _ => { return false }
+            }
+        }
+        true
+    }
+}
+
 @derive(Eq, Clone, Debug)
 pub type JsonError {
     message: Str
     path: Str
 }
 
-// Each level of nesting costs C stack frames, so with no cap a short input such as
-// 100000 `[` overflows the stack.
+// sections/03_types.md §3.6.2 *Nesting Depth* fixes this cap; decisions/json-nesting-depth.md
+// gives why.
 let MAX_DEPTH = 512
 
 // A message quotes at most this many bytes of the input.
@@ -1000,7 +1039,7 @@ type GotCode { cp: Int, pos: Int }
 /// Parse JSON text (RFC 8259). An error has `path: ""` and a message that gives the line
 /// and the byte column of the fault.
 pub fn parse(input: Str) -> Result[JsonValue, JsonError] {
-    let got = read_value(input, skip_ws(input, 0), 0)?
+    let got = read_value(input, skip_ws(input, 0))?
     let end = skip_ws(input, got.pos)
     if end < input.byte_len() {
         return Err(syntax_error(input, end, "expected the end of the input, got {describe_at(input, end)}"))
@@ -1083,17 +1122,114 @@ fn skip_digits(s: Str, from: Int) -> Int {
     p
 }
 
-fn read_value(s: Str, p: Int, depth: Int) -> Result[Got, JsonError] {
-    if p >= s.byte_len() {
-        return Err(syntax_error(s, p, "expected a value, got the end of the input"))
+// An open container: its entries so far and, for an object, the key of the entry being read.
+type ReadFrame { is_object: Bool, items: List[JsonValue], fields: List[(Str, JsonValue)], key: Str }
+
+type GotKey { key: Str, pos: Int }
+
+// Reads `"key" :` at p and gives the key and the first byte of its value.
+fn read_key(s: Str, p: Int) -> Result[GotKey, JsonError] {
+    if peek(s, p) != CH_DQUOTE {
+        return Err(syntax_error(s, p, "expected a string key, got {describe_at(s, p)}"))
     }
-    let c = peek(s, p)
+    let key = read_str(s, p)?
+    let q = skip_ws(s, key.pos)
+    if peek(s, q) != CH_COLON {
+        return Err(syntax_error(s, q, "expected `:` after the key, got {describe_at(s, q)}"))
+    }
+    Ok(GotKey { key: key.text, pos: skip_ws(s, q + 1) })
+}
+
+// The open containers live on the heap, not in C stack frames, so a task with a small stack
+// reads a value as deep as MAX_DEPTH. The innermost one is in locals, not in `outer`, so an
+// entry costs no pop, push or struct copy.
+fn read_value(s: Str, start: Int) -> Result[Got, JsonError] {
+    let mut outer: List[ReadFrame] = []
+    let mut depth = 0
+    let mut is_object = false
+    let mut items: List[JsonValue] = []
+    let mut fields: List[(Str, JsonValue)] = []
+    let mut key = ""
+    let mut p = start
+    loop {
+        if p >= s.byte_len() {
+            return Err(syntax_error(s, p, "expected a value, got the end of the input"))
+        }
+        let c = peek(s, p)
+        let mut value = JsonValue.Null
+        if c == CH_LBRACKET || c == CH_LBRACE {
+            if depth >= MAX_DEPTH { return Err(too_deep(s, p)) }
+            let q = skip_ws(s, p + 1)
+            if c == CH_LBRACKET {
+                if peek(s, q) != CH_RBRACKET {
+                    if depth > 0 { outer.push(ReadFrame { is_object: is_object, items: items, fields: fields, key: key }) }
+                    is_object = false
+                    items = []
+                    depth = depth + 1
+                    p = q
+                    continue
+                }
+                value = JsonValue.Array(items: [])
+            } else {
+                if peek(s, q) != CH_RBRACE {
+                    let k = read_key(s, q)?
+                    if depth > 0 { outer.push(ReadFrame { is_object: is_object, items: items, fields: fields, key: key }) }
+                    is_object = true
+                    fields = []
+                    key = k.key
+                    depth = depth + 1
+                    p = k.pos
+                    continue
+                }
+                value = JsonValue.Object(fields: [])
+            }
+            p = q + 1
+        } else {
+            let got = read_scalar(s, p, c)?
+            value = got.value
+            p = got.pos
+        }
+        // Hand the finished value to the containers it closes, up to one that reads on.
+        loop {
+            if depth == 0 { return Ok(Got { value: value, pos: p }) }
+            if is_object {
+                fields.push((key, value))
+                let sep = read_sep(s, p, CH_RBRACE, "\}")?
+                if !sep.closed {
+                    let k = read_key(s, sep.pos)?
+                    key = k.key
+                    p = k.pos
+                    break
+                }
+                value = JsonValue.Object(fields: fields)
+                p = sep.pos
+            } else {
+                items.push(value)
+                let sep = read_sep(s, p, CH_RBRACKET, "]")?
+                if !sep.closed {
+                    p = sep.pos
+                    break
+                }
+                value = JsonValue.Array(items: items)
+                p = sep.pos
+            }
+            depth = depth - 1
+            if depth > 0 {
+                let f = outer.pop().unwrap()
+                is_object = f.is_object
+                items = f.items
+                fields = f.fields
+                key = f.key
+            }
+        }
+    }
+}
+
+fn read_scalar(s: Str, p: Int, c: Int) -> Result[Got, JsonError] {
     if c == CH_DQUOTE {
         let got = read_str(s, p)?
         return Ok(Got { value: JsonValue.Str(value: got.text), pos: got.pos })
     }
-    if c == CH_LBRACKET { return read_array(s, p, depth + 1) }
-    if c == CH_LBRACE { return read_object(s, p, depth + 1) }
     if is_digit(c) || (c == CH_MINUS && is_digit(peek(s, p + 1))) { return read_number(s, p) }
     if is_letter(c) || c == CH_MINUS { return read_word(s, p) }
     Err(syntax_error(s, p, "expected a value, got {describe_at(s, p)}"))
@@ -1272,64 +1408,20 @@ fn read_sep(s: Str, from: Int, close: Int, close_text: Str) -> Result[Sep, JsonE
     Ok(Sep { closed: false, pos: skip_ws(s, p + 1) })
 }
 
-fn read_array(s: Str, start: Int, depth: Int) -> Result[Got, JsonError] {
-    if depth > MAX_DEPTH { return Err(too_deep(s, start)) }
-    let mut items: List[JsonValue] = []
-    let mut p = skip_ws(s, start + 1)
-    if peek(s, p) == CH_RBRACKET {
-        return Ok(Got { value: JsonValue.Array(items: items), pos: p + 1 })
-    }
-    loop {
-        let got = read_value(s, p, depth)?
-        items.push(got.value)
-        let sep = read_sep(s, got.pos, CH_RBRACKET, "]")?
-        if sep.closed {
-            return Ok(Got { value: JsonValue.Array(items: items), pos: sep.pos })
-        }
-        p = sep.pos
-    }
-}
-
-fn read_object(s: Str, start: Int, depth: Int) -> Result[Got, JsonError] {
-    if depth > MAX_DEPTH { return Err(too_deep(s, start)) }
-    let mut fields: List[(Str, JsonValue)] = []
-    let mut p = skip_ws(s, start + 1)
-    if peek(s, p) == CH_RBRACE {
-        return Ok(Got { value: JsonValue.Object(fields: fields), pos: p + 1 })
-    }
-    loop {
-        if peek(s, p) != CH_DQUOTE {
-            return Err(syntax_error(s, p, "expected a string key, got {describe_at(s, p)}"))
-        }
-        let key = read_str(s, p)?
-        p = skip_ws(s, key.pos)
-        if peek(s, p) != CH_COLON {
-            return Err(syntax_error(s, p, "expected `:` after the key, got {describe_at(s, p)}"))
-        }
-        let got = read_value(s, skip_ws(s, p + 1), depth)?
-        fields.push((key.text, got.value))
-        let sep = read_sep(s, got.pos, CH_RBRACE, "\}")?
-        if sep.closed {
-            return Ok(Got { value: JsonValue.Object(fields: fields), pos: sep.pos })
-        }
-        p = sep.pos
-    }
-}
-
 // ── Writing ────────────────────────────────────────────────────────
 
 /// Write a value as compact JSON text. A NaN or infinite Float writes as `null`, because
 /// JSON has no token for it (sections/03_types.md §3.6.2).
 pub fn stringify(value: JsonValue) -> Str {
     let sb = StringBuilder.new()
-    write_value(sb, value, false, 0)
+    write_value(sb, value, false)
     sb.to_str()
 }
 
 /// Write a value as JSON text with one entry per line and two spaces of indent per level.
 pub fn pretty(value: JsonValue) -> Str {
     let sb = StringBuilder.new()
-    write_value(sb, value, true, 0)
+    write_value(sb, value, true)
     sb.to_str()
 }
 
@@ -1541,44 +1633,83 @@ fn is_finite(f: Float) -> Bool {
     (f - f).ieee_eq(0.0)
 }
 
-fn write_value(sb: StringBuilder, v: JsonValue, indented: Bool, depth: Int) {
+// The walks of a value keep their place in a list on the heap and not in C frames, so they
+// return for a value of any depth (sections/03_types.md §3.6.2 *Any depth*). A frame is one
+// array or object with entries, and `next` is the entry the walk takes next.
+type WalkFrame {
+    items: List[JsonValue]
+    fields: List[(Str, JsonValue)]
+    is_object: Bool
+    next: Int
+}
+
+fn walk_frame_len(f: WalkFrame) -> Int {
+    if f.is_object { f.fields.len() } else { f.items.len() }
+}
+
+fn walk_frame_advanced(f: WalkFrame) -> WalkFrame {
+    WalkFrame { items: f.items, fields: f.fields, is_object: f.is_object, next: f.next + 1 }
+}
+
+// The frame of an array or object with entries, or None for any other value.
+fn walk_frame_of(v: JsonValue) -> Option[WalkFrame] {
+    match v {
+        JsonValue.Array(items) => {
+            if items.len() == 0 { return None }
+            Some(WalkFrame { items: items, fields: [], is_object: false, next: 0 })
+        }
+        JsonValue.Object(fields) => {
+            if fields.len() == 0 { return None }
+            Some(WalkFrame { items: [], fields: fields, is_object: true, next: 0 })
+        }
+        _ => None
+    }
+}
+
+fn write_value(sb: StringBuilder, root: JsonValue, indented: Bool) {
+    let mut stack: List[WalkFrame] = []
+    match write_start(sb, root) {
+        Some(f) => stack.push(f)
+        None => {}
+    }
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let f = stack.get(top).unwrap()
+        if f.next == walk_frame_len(f) {
+            stack.pop()
+            write_close(sb, if f.is_object { "}" } else { "]" }, indented, top)
+        } else {
+            stack.set(top, walk_frame_advanced(f))
+            write_entry_start(sb, f.next, indented, top + 1)
+            let child = if f.is_object {
+                let field = f.fields.get(f.next).unwrap()
+                write_escaped(sb, field.0)
+                sb.write(if indented { ": " } else { ":" })
+                field.1
+            } else {
+                f.items.get(f.next).unwrap()
+            }
+            match write_start(sb, child) {
+                Some(c) => stack.push(c)
+                None => {}
+            }
+        }
+    }
+}
+
+// Writes a scalar or an empty container whole, and the open bracket of any other container,
+// whose frame it answers.
+fn write_start(sb: StringBuilder, v: JsonValue) -> Option[WalkFrame] {
     match v {
         JsonValue.Null => sb.write("null")
         JsonValue.Bool(b) => sb.write(if b { "true" } else { "false" })
         JsonValue.Int(n) => sb.write("{n}")
         JsonValue.Float(f) => sb.write(if is_finite(f) { f.display() } else { "null" })
         JsonValue.Str(t) => write_escaped(sb, t)
-        JsonValue.Array(items) => {
-            if items.len() == 0 {
-                sb.write("[]")
-            } else {
-                sb.write("[")
-                let mut i = 0
-                for item in items {
-                    write_entry_start(sb, i, indented, depth + 1)
-                    write_value(sb, item, indented, depth + 1)
-                    i = i + 1
-                }
-                write_close(sb, "]", indented, depth)
-            }
-        }
-        JsonValue.Object(fields) => {
-            if fields.len() == 0 {
-                sb.write("\{}")
-            } else {
-                sb.write("\{")
-                let mut i = 0
-                for field in fields {
-                    write_entry_start(sb, i, indented, depth + 1)
-                    write_escaped(sb, field.0)
-                    sb.write(if indented { ": " } else { ":" })
-                    write_value(sb, field.1, indented, depth + 1)
-                    i = i + 1
-                }
-                write_close(sb, "}", indented, depth)
-            }
-        }
+        JsonValue.Array(items) => sb.write(if items.len() == 0 { "[]" } else { "[" })
+        JsonValue.Object(fields) => sb.write(if fields.len() == 0 { "\{}" } else { "\{" })
     }
+    walk_frame_of(v)
 }
 
 fn write_indent(sb: StringBuilder, depth: Int) {

@@ -1,0 +1,138 @@
+// The laws of sections/03_types.md §3.6.2 at each depth from 0 to 600, for four shapes of
+// value. At depth 512 or less: Valid output (parse of the stringify and pretty texts is Ok)
+// and Round trip (that parse gives the value, with each non-finite Float as Null). Past 512:
+// Deep value (the writers return, and parse of their text gives the depth Err).
+
+import std.json
+import std.json.{JsonValue, JsonError}
+
+let MAX = 600
+let CAP = 512
+
+// A value and what a round trip gives for it.
+type Pair { v: JsonValue, w: JsonValue }
+
+fn same(v: JsonValue) -> Pair {
+    Pair { v: v, w: v }
+}
+
+fn non_finite(f: Float) -> Pair {
+    Pair { v: JsonValue.Float(value: f), w: JsonValue.Null }
+}
+
+fn array_chain(d: Int) -> Pair {
+    let mut v = JsonValue.Null
+    for _ in 0..d {
+        v = JsonValue.Array(items: [v])
+    }
+    same(v)
+}
+
+fn object_chain(d: Int) -> Pair {
+    let mut v = JsonValue.Int(value: -3)
+    for _ in 0..d {
+        v = JsonValue.Object(fields: [("k", v)])
+    }
+    same(v)
+}
+
+// An empty array has depth 1, so the chain holds one at its bottom.
+fn empty_bottom_chain(d: Int) -> Pair {
+    if d == 0 { return same(JsonValue.Str(value: "")) }
+    let mut v = JsonValue.Array(items: [])
+    for i in 1..d {
+        v = if i % 2 == 0 { JsonValue.Array(items: [v]) } else { JsonValue.Object(fields: [("", v)]) }
+    }
+    same(v)
+}
+
+// Arrays and objects in turn, each with scalar and empty siblings around the deepest child:
+// escapes, a non-ASCII key, a duplicate key, -0.0, NaN and the infinities.
+fn mixed(d: Int) -> Pair {
+    let mut p = same(JsonValue.Str(value: "a\"b\\c\n\u{1}é"))
+    for i in 1..(d + 1) {
+        let nan = non_finite(0.0 / 0.0)
+        let inf = non_finite(1.0 / 0.0)
+        let ninf = non_finite(-1.0 / 0.0)
+        if i % 2 == 1 {
+            let mut vs: List[JsonValue] = [JsonValue.Int(value: i), nan.v, p.v, JsonValue.Str(value: "s\t"), ninf.v]
+            let mut ws: List[JsonValue] = [JsonValue.Int(value: i), nan.w, p.w, JsonValue.Str(value: "s\t"), ninf.w]
+            if i >= 2 {
+                vs.push(JsonValue.Array(items: []))
+                ws.push(JsonValue.Array(items: []))
+            }
+            p = Pair { v: JsonValue.Array(items: vs), w: JsonValue.Array(items: ws) }
+        } else {
+            let mut vs: List[(Str, JsonValue)] = [("x", JsonValue.Float(value: -0.0)), ("k", p.v), ("k", JsonValue.Bool(value: false)), ("é", inf.v)]
+            let mut ws: List[(Str, JsonValue)] = [("x", JsonValue.Float(value: -0.0)), ("k", p.w), ("k", JsonValue.Bool(value: false)), ("é", inf.w)]
+            vs.push(("e", JsonValue.Object(fields: [])))
+            ws.push(("e", JsonValue.Object(fields: [])))
+            p = Pair { v: JsonValue.Object(fields: vs), w: JsonValue.Object(fields: ws) }
+        }
+    }
+    p
+}
+
+fn shape(name: Str, d: Int) -> Pair {
+    match name {
+        "array chain" => array_chain(d)
+        "object chain" => object_chain(d)
+        "empty bottom" => empty_bottom_chain(d)
+        _ => mixed(d)
+    }
+}
+
+let SHAPES = ["array chain", "object chain", "empty bottom", "mixed"]
+
+fn is_depth_err(r: Result[JsonValue, JsonError]) -> Bool {
+    match r {
+        Ok(_) => false
+        Err(e) => e.path == "" && e.message.contains("deeper than 512 levels")
+    }
+}
+
+test "valid output and round trip hold for each shape at each depth up to 512" {
+    for name in SHAPES {
+        for d in 0..(CAP + 1) {
+            let p = shape(name, d)
+            let compact = json.parse(json.stringify(p.v))
+            assert(compact == Ok(p.w), "{name} at depth {d}: stringify does not round trip")
+            let indented = json.parse(json.pretty(p.v))
+            assert(indented.is_ok(), "{name} at depth {d}: pretty text does not parse")
+            assert(indented == Ok(p.w), "{name} at depth {d}: pretty text does not round trip")
+        }
+    }
+}
+
+test "deep value holds for each shape at each depth from 513 to 600" {
+    for name in SHAPES {
+        for d in (CAP + 1)..(MAX + 1) {
+            let p = shape(name, d)
+            assert(is_depth_err(json.parse(json.stringify(p.v))), "{name} at depth {d}: stringify text is not the depth Err")
+            assert(is_depth_err(json.parse(json.pretty(p.v))), "{name} at depth {d}: pretty text is not the depth Err")
+        }
+    }
+}
+
+test "the depth Err of a written chain names the 513th bracket" {
+    let compact = json.parse(json.stringify(array_chain(MAX).v))
+    assert_eq(compact, Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 1, column 513", path: "" }))
+    // The pretty text puts the 513th `[` on line 513, after 512 levels of two-space indent.
+    let indented = json.parse(json.pretty(array_chain(MAX).v))
+    assert_eq(indented, Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 513, column 1025", path: "" }))
+}
+
+test "== on values follows the Float total order and the variant" {
+    assert(JsonValue.Float(value: 0.0) == JsonValue.Float(value: -0.0), "0.0 and -0.0 differ")
+    assert(JsonValue.Float(value: 0.0 / 0.0) == JsonValue.Float(value: 0.0 / 0.0), "NaN differs from NaN")
+    assert(JsonValue.Int(value: 1) != JsonValue.Float(value: 1.0), "Int(1) equals Float(1.0)")
+    assert(JsonValue.Null != JsonValue.Float(value: 0.0 / 0.0), "Null equals NaN")
+    let a = JsonValue.Object(fields: [("a", JsonValue.Null), ("b", JsonValue.Null)])
+    let b = JsonValue.Object(fields: [("b", JsonValue.Null), ("a", JsonValue.Null)])
+    assert(a != b, "entry order does not count")
+    let dup = JsonValue.Object(fields: [("a", JsonValue.Null), ("a", JsonValue.Null)])
+    assert(dup != JsonValue.Object(fields: [("a", JsonValue.Null)]), "a duplicate key does not count")
+    assert(JsonValue.Array(items: []) != JsonValue.Object(fields: []), "[] equals \{}")
+    assert([JsonValue.Int(value: 1)] == [JsonValue.Int(value: 1)], "a list of equal values differs")
+    assert(Some(JsonValue.Str(value: "s")) != Some(JsonValue.Str(value: "t")), "Some of different values is equal")
+}

@@ -1,0 +1,125 @@
+// json.parse reads arrays and objects nested up to 512 levels, and past that gives an Err
+// that names the cap and the place of the 513th bracket, never a crash
+// (sections/03_types.md §3.6.2 *Nesting Depth*). A task with a 128 KB stack reads a
+// 512-deep value.
+
+import std.json
+import std.json.{JsonValue, JsonError}
+import compile_test_helpers.{compile_and_run}
+
+fn rep(s: Str, n: Int) -> Str {
+    let sb = StringBuilder.new()
+    for _ in 0..n { sb.write(s) }
+    sb.to_str()
+}
+
+fn arrays(n: Int) -> Str {
+    rep("[", n).concat(rep("]", n))
+}
+
+fn objects(n: Int) -> Str {
+    rep("\{\"a\":", n).concat("1").concat(rep("}", n))
+}
+
+@derive(Deserialize, Eq, Debug)
+type Holder { a: Int }
+
+fn too_deep_at(column: Int) -> Result[JsonValue, JsonError] {
+    Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 1, column {column}", path: "" })
+}
+
+test "a scalar has depth 0 and each array or object adds one level" {
+    assert_eq(json.parse("1"), Ok(JsonValue.Int(value: 1)))
+    assert_eq(json.parse("[]"), Ok(JsonValue.Array(items: [])))
+    assert_eq(json.parse("[\{}]"), Ok(JsonValue.Array(items: [JsonValue.Object(fields: [])])))
+}
+
+test "512 levels of arrays, of objects and of both in turn parse" {
+    assert(json.parse(arrays(512)).is_ok(), "512 arrays")
+    assert(json.parse(objects(512)).is_ok(), "512 objects")
+    let mixed = rep("[\{\"k\":", 256).concat("null").concat(rep("}]", 256))
+    assert(json.parse(mixed).is_ok(), "256 arrays and 256 objects in turn")
+}
+
+test "513 levels give the depth Err at the 513th bracket" {
+    assert_eq(json.parse(arrays(513)), too_deep_at(513))
+    assert_eq(json.parse(objects(513)), too_deep_at(2561))
+    assert_eq(json.parse(rep("[\{\"k\":", 256).concat("[1]").concat(rep("}]", 256))), too_deep_at(1537))
+}
+
+test "the depth Err of a multi-line text names the line and column of the 513th bracket" {
+    // Each level is a line: an indent of two spaces per level, then the opener and a key.
+    let sb = StringBuilder.new()
+    for i in 0..513 {
+        sb.write(rep("  ", i))
+        if i % 2 == 0 { sb.write("[\n") } else { sb.write("\{\"k\":\n") }
+    }
+    sb.write(rep("  ", 513))
+    sb.write("1")
+    // The 513th opener is on line 513, after 512 levels of two-space indent.
+    assert_eq(json.parse(sb.to_str()), Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 513, column 1025", path: "" }))
+    let crlf = sb.to_str().replace("\n", "\r\n")
+    assert_eq(json.parse(crlf), Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 513, column 1025", path: "" }))
+}
+
+test "the cap counts open containers, not containers read" {
+    let wide = "[".concat(rep("[[]],", 2000)).concat(arrays(511)).concat("]")
+    assert(json.parse(wide).is_ok(), "closed siblings count toward the depth")
+}
+
+test "100000 open brackets with no close give the depth Err" {
+    assert_eq(json.parse(rep("[", 100000)), too_deep_at(513))
+    assert_eq(json.parse(rep("\{\"a\":", 100000)), too_deep_at(2561))
+}
+
+test "the depth Err comes before a syntax error deeper in the text" {
+    assert_eq(json.parse(rep("[", 513).concat("x")), too_deep_at(513))
+}
+
+test "a syntax error inside 512 levels is that error, not the depth Err" {
+    let r = json.parse(rep("[", 512).concat("x"))
+    match r {
+        Ok(_) => assert(false, "the text parsed")
+        Err(e) => assert(e.message.starts_with("expected a value, got"), e.message)
+    }
+}
+
+test "json.decode of a value past 512 levels gives the depth Err" {
+    let r = json.decode[Holder](objects(600))
+    assert_eq(r, Err(JsonError { message: "the value nests arrays and objects deeper than 512 levels at line 1, column 2561", path: "" }))
+}
+
+test "a spawned task with a 128 KB stack parses 512 levels" {
+    let src = #"import std.json
+
+fn rep(s: Str, n: Int) -> Str {
+    let sb = StringBuilder.new()
+    for _ in 0..n { sb.write(s) }
+    sb.to_str()
+}
+
+fn deep(n: Int) -> Bool {
+    let a = json.parse(rep("[", n).concat(rep("]", n))).is_ok()
+    let o = json.parse(rep("\{\"a\":", n).concat("1").concat(rep("}", n))).is_ok()
+    a && o
+}
+
+fn main() ! Async, IO, Env.Read, Process.Spawn {
+    let args = env.args()
+    if args.len() < 2 {
+        // glibc gives a spawned task a stack of RLIMIT_STACK bytes.
+        let r = process.run("sh", ["-c", "ulimit -s 128 && exec \"$0\" child", args.get(0).unwrap()]).unwrap()
+        io.print(r.out)
+        if !r.success() { io.println("the child ended: {r.end.debug()}") }
+        return
+    }
+    let ok = async.scope {
+        let h = async.spawn(fn() { deep(512) })
+        h.await
+    }
+    io.println("512 levels in a task: {ok}")
+}
+"#
+    let r = compile_and_run(src, "json_parse_cap_small_task_stack_{env.pid()}")
+    assert_eq(r.out, "512 levels in a task: true\n", "exit {r.exit_code}: {r.err_out}")
+}
