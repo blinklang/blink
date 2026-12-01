@@ -57826,6 +57826,26 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
     let args = node_args(call)
     if args == -1 || sublist_length(args) != 1 { return }
     let v = sublist_get(args, 0)
+    let notes = tc_state_value_notes(v, assigns)
+    if notes.len() == 0 { return }
+    let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
+    trace.log("blink.state_spawn", "{at} the row of this function contains `State`: {notes.join("; ")}")
+}
+
+// Whether fn or closure `node` touches module state, in its body or through a call.
+fn tc_tm_node_touches(node: Int, assigns: Map[Int, List[Int]]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let w = tc_tm_walk_new(false)
+    if node_kind(node) == NodeKind.FnDef {
+        tc_tm_touch_fn(node, tc_no_binds, 0, w.seen, w.todo)
+    } else {
+        tc_tm_touch_closure(node, tc_no_binds, 0, w.seen, w.todo)
+    }
+    tc_tm_walk_touch(w, assigns).name != ""
+}
+
+// One note per module-state touch that a run of fn value `v` makes, or none when its row has no
+// State. A value that names no body brings the row of its fn type.
+fn tc_state_value_notes(v: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let cs = tc_tm_closures_of([v], assigns)
     let w = tc_tm_walk_new(true)
     let mut declared = false
@@ -57842,10 +57862,8 @@ fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Res
     }
     let _ = tc_tm_walk_touch(w, assigns)
     let mut notes = tc_su_notes(w.sites, w.withs)
-    if notes.len() == 0 && !declared { return }
-    if notes.len() == 0 { notes.push("its fn type has `State` in its row") }
-    let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
-    trace.log("blink.state_spawn", "{at} the row of this function contains `State`: {notes.join("; ")}")
+    if notes.len() == 0 && declared { notes.push("its fn type has `State` in its row") }
+    notes
 }
 
 // A read of a module `let mut` is State (§4.16.1), which a @pure fn may not hold. The @pure
@@ -58002,7 +58020,7 @@ fn tc_su_check_fn(f: Int, shown: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.
     let w = tc_tm_walk_new(true)
     tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
     let _ = tc_tm_walk_touch(w, assigns)
-    let notes = tc_su_notes(w.sites, w.withs)
+    let mut notes = tc_su_notes(w.sites, w.withs)
     if notes.len() == 0 { return }
     let name_col = tc_clause_name_col(f)
     let at = "{diag_file_for_node(f)}:{node_line(f)}:{if name_col > 0 { name_col } else { node_col(f) }}"
@@ -58219,7 +58237,7 @@ fn tc_er_param_is_wild_fn(p: Int) -> Bool {
     ann != -1 && is_fn_type_ann(ann) && tc_er_row_wild_site(node_effects(ann)) != -1
 }
 
-fn tc_er_any_param(decl: Int, pred: fn(Int) -> Bool) -> Bool {
+fn tc_er_any_param(decl: Int, pred: fn(Int) -> Bool ! State) -> Bool {
     let ps = node_params(decl)
     let mut i = 0
     while ps != -1 && i < sublist_length(ps) {
@@ -58479,6 +58497,8 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
                 }
                 i = i + 1
             }
+            // The effective row of a fn that touches module state has State (§4.16.1).
+            if !row.contains("State") && tc_tm_node_touches(node, tc_calls.fn_row_read_owner.get(0).unwrap().assigns) { row.push("State") }
         }
     } else if node_kind(node) == NodeKind.HandlerExpr {
         let t = tc_calls.fn_row_read_owner.get(0).unwrap()
@@ -58501,11 +58521,9 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
         let mut kids: List[Int] = []
         tc_er_walk(program, node_body(node), [], owner, kids)
-        // State is never declared below the roots (§4.16.1), so no written row holds it. A run
-        // of the closure still charges it, and the notes name each op, so the misses are kept.
-        for e in owner.missed {
-            if e != "State" { row.push(e) }
-        }
+        for e in owner.missed { row.push(e) }
+        // A closure that touches module state has State in the row of its type (§4.16.1).
+        if !row.contains("State") && tc_tm_node_touches(node, t.assigns) { row.push("State") }
         tc_calls.fn_row_atom_misses.insert(node, owner.misses)
     } else {
         row.push(FR_ROW_UNKNOWN)
@@ -58708,8 +58726,18 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
             for e in owner.missed {
                 if !tc_er_satisfied(program, admits, e) && !missing.contains(e) { missing.push(e) }
             }
+            // The row walk sees State only in a declared row; a touch of a module `let mut` puts
+            // it in the effective row of the value too (§4.16.1).
+            let mut state_notes: List[Str] = []
+            if !owner.missed.contains("State") && !tc_er_satisfied(program, admits, "State") {
+                state_notes = tc_state_value_notes(v, assigns)
+                if state_notes.len() > 0 {
+                    owner.missed.push("State")
+                    missing.push("State")
+                }
+            }
             if missing.len() > 0 {
-                tc_fr_report_top(v, want, got, owner, missing, slot, assigns)
+                tc_fr_report_top(v, want, got, owner, missing, slot, assigns, state_notes)
                 return true
             }
         }
@@ -58916,7 +58944,7 @@ fn tc_fr_error(v: Int, label: Str, help: Str, notes: List[Str]) ! State, Diag.Re
 }
 
 // A fn value whose row the slot's fn type does not admit.
-fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]], state_notes: List[Str]) ! TypeCheck.Resolve, Diag.Report {
     let cs = tc_tm_closures_of([v], assigns)
     let spell_at = if cs.len() > 0 { cs.get(0) ?? -1 } else { -1 }
     let mut missing: List[Str] = []
@@ -58943,6 +58971,7 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
             }
         }
     }
+    for n in state_notes { notes.push(n) }
     let admits = tc_fr_shown_row(want) ?? tc_row_key_effects(want)
     let mut admits_shown: List[Str] = []
     for e in admits { admits_shown.push(tc_effect_spelling_at(e, spell_at)) }

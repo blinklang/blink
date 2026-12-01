@@ -1,0 +1,168 @@
+// A fn value that touches module state has `State` in the row of its type (sections/04_effects.md
+// §4.16.1), so it fits a fn type only when that row holds `State` or `_`. A row with neither is
+// EffectMismatchInFnType (E0574), as for any other effect (§4.15.1).
+
+import compile_test_helpers.{check_via_cli}
+
+fn has(out: Str, needle: Str, label: Str) {
+    assert(out.contains(needle), "{label}: want `{needle}` in:\n{out}")
+}
+
+fn lacks(out: Str, needle: Str, label: Str) {
+    assert(!out.contains(needle), "{label}: want no `{needle}` in:\n{out}")
+}
+
+fn count(out: Str, needle: Str) -> Int {
+    out.split(needle).len() - 1
+}
+
+let COUNTER = #"let mut count = 0
+
+fn run(f: fn() -> Int) -> Int {
+    f()
+}
+
+fn reads() -> Int {
+    count
+}
+"#
+
+test "a closure that reads module state does not pass as a pure callback" {
+    let out = check_via_cli("{COUNTER}
+fn go() -> Int \{
+    run(fn() -> Int \{ count })
+}
+
+fn main() \{
+    let _ = go()
+}
+", "state_fnval_closure_arg")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "found `fn() -> Int ! State`", "the label shows State in the row of the value")
+    has(out, "reads `count` at ", "the note names the read")
+    has(out, "_chk_state_fnval_closure_arg.bl:12:23", "the note gives the place of the read")
+    has(out, "`run` requires a pure callback", "the note names the slot")
+}
+
+test "a named fn that reads module state does not pass as a pure callback" {
+    let out = check_via_cli("{COUNTER}
+fn go() -> Int \{
+    run(reads)
+}
+
+fn main() \{
+    let _ = go()
+}
+", "state_fnval_named_arg")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "reads `count` at ", "the note names the read in the fn")
+    has(out, "_chk_state_fnval_named_arg.bl:8:5", "the note gives the place of the read")
+}
+
+test "a named fn that writes module state through a call does not pass as a pure callback" {
+    let out = check_via_cli("{COUNTER}
+fn bump() \{
+    count = count + 1
+}
+
+fn step() -> Int \{
+    bump()
+    0
+}
+
+fn main() \{
+    let _ = run(step)
+}
+", "state_fnval_named_deep")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "writes `count` at ", "the note names the write")
+    has(out, "_chk_state_fnval_named_deep.bl:12:5, through the call to `bump` at ", "the note names the call the write goes through")
+    has(out, "_chk_state_fnval_named_deep.bl:16:5", "the note gives the place of the call")
+}
+
+test "a State fn value does not bind to a let of a pure fn type" {
+    let out = check_via_cli("{COUNTER}
+fn main() \{
+    let g: fn() -> Int = reads
+    let _ = g()
+}
+", "state_fnval_let")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "`g` is declared as pure `fn() -> Int`", "the note names the binding")
+}
+
+test "a State closure is not returned as a pure fn type" {
+    let out = check_via_cli("{COUNTER}
+fn make() -> fn() -> Int \{
+    fn() -> Int \{ count }
+}
+
+fn main() \{
+    let _ = run(make())
+}
+", "state_fnval_return")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "`make` returns pure `fn() -> Int`", "the note names the return type")
+}
+
+test "a State closure is not stored in a field of a pure fn type" {
+    let out = check_via_cli("{COUNTER}
+type Job \{ run: fn() -> Int }
+
+fn main() \{
+    let j = Job \{ run: fn() -> Int \{ count } }
+    let _ = j.run()
+}
+", "state_fnval_field")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    has(out, "field `run` of `Job` is pure `fn() -> Int`", "the note names the field")
+}
+
+test "a State fn value passes where the row holds State or `_`" {
+    let out = check_via_cli("{COUNTER}
+fn run_state(f: fn() -> Int ! State) -> Int ! State \{
+    f()
+}
+
+fn run_any(f: fn() -> Int ! _) -> Int ! _ \{
+    f()
+}
+
+fn main() \{
+    let _ = run_state(reads)
+    let _ = run_state(fn() -> Int \{ count })
+    let _ = run_any(reads)
+    let _ = run_any(fn() -> Int \{ count + 1 })
+    let g: fn() -> Int ! State = reads
+    let _ = g()
+}
+", "state_fnval_clean")
+    lacks(out, "\"severity\":\"error\"", "State and `_` admit State")
+}
+
+test "a closure that writes only its own captured local is a pure callback" {
+    let out = check_via_cli("{COUNTER}
+fn main() \{
+    let mut n = 0
+    let _ = run(fn() -> Int \{
+        n = n + 1
+        n
+    })
+}
+", "state_fnval_local_capture")
+    lacks(out, "E0574", "a local `let mut` is not module state")
+}
+
+test "a public fn that hides State behind a pure callback gets E0574 at the argument and no E0552" {
+    let out = check_via_cli("{COUNTER}
+pub fn peek() -> Int \{
+    run(fn() -> Int \{ count })
+}
+
+fn main() \{
+    let _ = peek()
+}
+", "state_fnval_one_fault")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1)
+    lacks(out, "E0552", "one code per fault")
+}
