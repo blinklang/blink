@@ -50,7 +50,7 @@ import ir.{
     ir_evidence_address, ir_evidence_vector, ir_expr_stmt, ir_global_ref, ir_kind, ir_let, ir_return, ir_sources_pause, ir_sources_resume,
     ir_unary, ir_var_ref, IrKind,
 }
-import mono.{has_own_binders, instances, is_poly_impl, poly_impl_is_element_agnostic}
+import mono.{has_own_binders, instances, is_poly_impl}
 import typecheck.{
     TyKind, tc_decl_is_ffi_fn, tc_decl_param_tid, tc_enum_has_payload, tc_enum_variant_slots, tc_evar_field_slots,
     tc_evar_name, tc_evfield_name,
@@ -58,10 +58,9 @@ import typecheck.{
     make_handler_type, tc_effect_ident, tc_member_tid_at_instance, tc_impl_trait_id, builtin_op_module,
     tc_tid_child, tc_tid_child_count, tc_tid_decl_node, tc_tid_kind,
     tc_lookup_node_tid, tc_type_str, tc_void_tid, DECL_NODE_AMBIGUOUS, TYPE_STR, io_derived_ops,
-    tc_impl_recv_decl,
 }
 import parser.{
-    get_annotation, is_foreign_binding, is_handle_type, get_str_named_arg, node_effects, parser_live_ranges, node_elements, node_fields, node_impl_binders,
+    get_annotation, is_foreign_binding, is_handle_type, get_str_named_arg, node_effects, parser_live_ranges, node_elements, node_fields,
     node_body, node_is_pub, node_methods, node_name, node_params, node_type_ann,
     node_type_params, node_value, sublist_get, sublist_length,
 }
@@ -695,13 +694,6 @@ pub fn cg_decl_emit_fn_decls() ! State, Diag.Report {
 // parameter, so the signature needs nothing the free-function path does not already have.
 // Only the name differs: it carries the receiver type and the trait.
 
-// A generic impl block is a template over its binders. Its methods have a C spelling only
-// once a receiver type is chosen, which is one monomorphized instance per choice.
-fn impl_is_generic(im: Int) -> Bool {
-    let binders = node_impl_binders(im)
-    binders != -1 && sublist_length(binders) > 0
-}
-
 // The same linkage rule the body half reads. A method is written twice, once here and
 // once as a definition, and C rejects a file whose two halves disagree.
 pub fn cg_decl_emit_impl_method_decl(method: Int, is_static: Bool) ! State, Diag.Report {
@@ -873,51 +865,21 @@ fn free_fn_body_site(fn_node: Int) -> BodySite {
 // A method has no such exception: `@ffi` and `@runtime` bind a module-level function only (§9.1), and
 // the parser refuses it on a method.
 //
-// The mono pass answers the first question. It writes one instance per element for the
-// impls `is_poly_impl` admits and walks every other impl as a root, which asks for one
-// shared body. Reading its own predicate here is what keeps the two stages naming the same
-// set: a second rule sends methods down a path whose rows are never registered.
+// The mono pass answers the first question from impl_instance_policy, the one rule every
+// stage reads: it writes one instance per choice for a per-instance impl and walks every
+// other impl as a root, which asks for one shared body. A second rule here would send
+// methods down a path whose rows are never registered. Mono stops at an impl no stage
+// compiles, and at a shared impl whose receiver has no single C shape, so neither gets here.
+//
+// A method with its own type parameters is per instance too: mono instantiates those the
+// way it instantiates a free function's (register_own_generic_method /
+// register_poly_own_generic_method), one instance per distinct argument tuple. A method
+// here that mono registers no instance for has no body. A site that names one stops at the
+// site: a call at cc_instance_name, an operator at cc_impl_operator_symbol, an
+// interpolation at cc_display_impl, a with-item at cg_eff_block_handler_calls.
 fn method_body_site(method: Int, im: Int) -> BodySite {
-    if is_poly_impl(im) || method_is_mono_gap(method, im) { return BodySite.PerInstance }
+    if is_poly_impl(im) || is_generic_base(method) { return BodySite.PerInstance }
     BodySite.ThisUnit
-}
-
-// A method that needs one body per instance rather than one shared body.
-//
-// Three ways a method gets here. It carries its own type parameters: mono instantiates
-// those the same way it instantiates a free function's own generic parameter
-// (register_own_generic_method / register_poly_own_generic_method), one instance per
-// distinct argument tuple, so a shared body is the wrong shape rather than a gap. Or its
-// impl names a binder in a method signature, so the C differs per choice and no single
-// body is the right one. Or its receiver is a generic user type, which has no C spelling
-// until an argument is chosen: a shared body would have to name a struct that does not
-// exist. A method here that mono registers no instance for has no body. A site that names
-// one stops at the site, and this predicate does not need to ask: a call at
-// cc_instance_name, an operator at cc_impl_operator_symbol, an interpolation at
-// cc_display_impl, a with-item at cg_eff_block_handler_calls.
-fn method_is_mono_gap(method: Int, im: Int) -> Bool {
-    if is_poly_impl(im) { return false }
-    if is_generic_base(method) { return true }
-    if !impl_is_generic(im) { return false }
-    receiver_is_generic_user_type(im) || !poly_impl_is_element_agnostic(im)
-}
-
-// Whether the receiver names a generic declaration this program writes. A builtin
-// container is one erased pointer however it is parameterized, so an impl over it has one
-// C body; a generic user type is a different struct per argument and has none.
-//
-// The receiver typecheck resolved in the impl's module decides, since a builtin's name can be
-// a user type elsewhere. When that names no single declaration, a generic namesake is answer
-// enough: reporting a gap that is not one costs a diagnostic; the other way round writes a
-// body naming a struct that does not exist.
-fn receiver_is_generic_user_type(im: Int) -> Bool {
-    let decl = tc_impl_recv_decl(im)
-    if decl >= 0 { return is_generic_base(decl) }
-    if decl != DECL_NODE_AMBIGUOUS { return false }
-    for d in cg_reg_type_decls() {
-        if node_name(d) == node_name(im) && is_generic_base(d) { return true }
-    }
-    false
 }
 
 fn foreign_body_site(decl: Int) -> BodySite {

@@ -28,16 +28,16 @@ import parser.{
     sublist_get, sublist_length,
 }
 import typecheck.{
-    TyKind, impl_is_element_agnostic, DECL_NODE_AMBIGUOUS, is_import_module_name, require_sealed_ops_rewritten, make_channel_type, make_enum_instance_type,
+    TyKind, ImplPolicy, impl_instance_policy, impl_policy_is_per_instance, impl_policy_is_supported, impl_policy_is_shared, tc_impl_recv_decl, DECL_NODE_AMBIGUOUS, is_import_module_name, require_sealed_ops_rewritten, make_channel_type, make_enum_instance_type,
     make_fn_type, make_handle_type, make_iterator_type, make_range_type, make_list_type, make_map_type, make_option_type,
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
     tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
-    tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
+    tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
     tc_tid_child, tc_tid_child_count, tc_binder_record,
-    tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_impl_is_poly_user, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
+    tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
     tc_tid_is_no_info, tc_tid_list_elem, tc_tid_name, tc_type_name_shown, tc_tid_resolved, tc_tid_struct, tc_type_str,
     tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows,
     tc_void_tid, tc_requires_preds_of, tc_ensures_preds_of, tc_source_text, tc_module_display_name,
@@ -314,6 +314,7 @@ pub fn program_calls_trace_log() -> Bool ! State {
 pub fn run_mono(program: Int, -- traced: Bool = false) ! State, Diag.Report {
     require_sealed_ops_rewritten(program)
     mono_reset()
+    ice_on_impls_no_stage_compiles(program)
     mono_build_decl_maps(program)
     build_decl_method_maps(program)
     walk_roots(program)
@@ -325,6 +326,38 @@ pub fn run_mono(program: Int, -- traced: Bool = false) ! State, Diag.Report {
     }
     name_instances()
     trace.log("blink.mono", "instances={mono_table.len()}")
+}
+
+// Typecheck refuses every impl no stage compiles (E0908), and this pass runs only on a
+// program with no error, so an impl here that no stage compiles is a compiler defect. Stop
+// at it rather than guess a shape: one guess walks a root no body can name, the other
+// writes a body naming a struct that does not exist.
+fn ice_on_impls_no_stage_compiles(program: Int) ! State, Diag.Report {
+    let impls_sl = node_methods(program)
+    let mut ii = 0
+    while ii < sl_len(impls_sl) {
+        let im = sublist_get(impls_sl, ii)
+        ii = ii + 1
+        let policy = impl_instance_policy(im)
+        if !impl_policy_is_supported(policy) {
+            diag_ice_at("ImplPolicyUnsupportedAtMono", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                "impl block {im} reached mono with a shape no stage compiles", im,
+                "typecheck reports E0908 for every such impl; this is a compiler defect, not a program error")
+        } else if impl_policy_is_shared(policy) && shared_impl_has_no_one_receiver(im) {
+            diag_ice_at("SharedImplOverGenericUserType", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                "impl block {im} is shared, but its receiver is a generic user type or names no single declaration", im,
+                "a shared impl over binders is a List, Set or Map impl; this is a compiler defect, not a program error")
+        }
+    }
+}
+
+// One shared body needs one C receiver. A builtin container is one erased pointer however it
+// is parameterized; a generic user type is a different struct per argument.
+fn shared_impl_has_no_one_receiver(im: Int) -> Bool ! State {
+    let binders_sl = node_impl_binders(im)
+    if binders_sl == -1 || sl_len(binders_sl) == 0 { return false }
+    let decl = tc_impl_recv_decl(im)
+    decl == DECL_NODE_AMBIGUOUS || (decl >= 0 && has_own_binders(decl))
 }
 
 fn mono_reset() {
@@ -393,31 +426,10 @@ fn register_own_generic_methods(im: Int) {
     }
 }
 
-// Two impl shapes are per instance. `impl[T] Trait[T] for List[T]`: exactly one binder, a
-// List receiver whose single type argument is that binder, and a body that can see the
-// element; an element-agnostic one is one shared symbol instead. And an impl over a user
-// generic type whose receiver arguments are its binders, which typecheck decides: each
-// instance of that type has its own C layout, so no such body is ever shared. A From or
-// TryFrom impl with binders is per instance too, one per source a call converts.
+// Whether mono writes one body per instance of this impl's methods (impl_instance_policy).
+// Every other impl that reaches mono is shared, one body walked as a root.
 pub fn is_poly_impl(im: Int) -> Bool ! State {
-    if tc_impl_is_poly_user(im) || tc_impl_is_poly_conversion(im) { return true }
-    if tc_impl_recv_spelling(im) != "List" { return false }
-    let binders_sl = node_impl_binders(im)
-    let recv_args_sl = node_recv_type_args(im)
-    if binders_sl == -1 || recv_args_sl == -1 { return false }
-    if sl_len(binders_sl) != 1 || sl_len(recv_args_sl) != 1 { return false }
-    let binder_name = node_name(sublist_get(binders_sl, 0))
-    if binder_name == "" || node_name(sublist_get(recv_args_sl, 0)) != binder_name { return false }
-    !poly_impl_is_element_agnostic(im)
-}
-
-// True when no method signature mentions a binder or `Self`, no binder carries a bound, and no
-// method body needs one body per receiver instance. Such an impl cannot move or inspect an
-// element by value, so its C is element-independent. Typecheck's E0908 checks read the same
-// rule, final after tc_stamp_program, so the two stages agree on which Map and Set impls get
-// here.
-pub fn poly_impl_is_element_agnostic(im: Int) -> Bool ! State {
-    impl_is_element_agnostic(im) != 0
+    impl_policy_is_per_instance(impl_instance_policy(im))
 }
 
 // A user impl stays out of by_qualified: it serves List receivers, and a List impl
@@ -425,24 +437,23 @@ pub fn poly_impl_is_element_agnostic(im: Int) -> Bool ! State {
 // both, since one receiver takes many of them and only the source picks one
 // (discover_conversion_call).
 fn register_poly_impl(im: Int) {
-    if !is_poly_impl(im) { return }
+    let policy = impl_instance_policy(im)
+    if !impl_policy_is_per_instance(policy) { return }
     let user_decl = tc_poly_user_impl_decl(im)
     let trait_id = tc_impl_trait_id(im)
-    let is_conversion = tc_impl_conv_source(im) >= 0
     let methods_sl = node_methods(im)
     let mut j = 0
     while j < sl_len(methods_sl) {
         let m = sublist_get(methods_sl, j)
-        if is_conversion {
-            poly_methods.block_of.insert(m, im)
-            j = j + 1
-            continue
-        }
-        if user_decl >= 0 {
-            add_poly_recv(poly_user_key(user_decl, node_name(m)), m)
-            add_poly_recv(poly_user_key(user_decl, "{trait_id}.{node_name(m)}"), m)
-        } else {
-            poly_methods.by_qualified.insert("{trait_id}.{node_name(m)}", m)
+        match policy {
+            ImplPolicy.PerReceiverInstance => {
+                add_poly_recv(poly_user_key(user_decl, node_name(m)), m)
+                add_poly_recv(poly_user_key(user_decl, "{trait_id}.{node_name(m)}"), m)
+            }
+            ImplPolicy.PerElement => poly_methods.by_qualified.insert("{trait_id}.{node_name(m)}", m)
+            ImplPolicy.PerConversion => {}
+            ImplPolicy.Shared => {}
+            ImplPolicy.Unsupported => {}
         }
         poly_methods.block_of.insert(m, im)
         j = j + 1
@@ -1416,7 +1427,7 @@ fn discover_conversion_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
 // A conversion whose impl typecheck picked, reaching that impl's method `m`.
 fn discover_linked_conversion(ctx: Int, node: Int, m: Int) ! Diag.Report {
     let im = poly_methods.block_of.get(m) ?? -1
-    if im < 0 || tc_impl_conv_source(im) < 0 { return }
+    if im < 0 || impl_instance_policy(im) != ImplPolicy.PerConversion { return }
     let impl_tids = recorded_impl_tids(ctx, im, m, node)
     if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }
 }
@@ -1460,7 +1471,7 @@ fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let im = if ctx < 0 { tc_conversion_impl_for(trait_name, source, target) } else { tc_check_conversion(node, call, " in {instance_label(ctx)}", trait_name, source, target) }
     if im < 0 { return }
     let m = conversion_method_of(im)
-    if (poly_methods.block_of.get(m) ?? -1) != im || tc_impl_conv_source(im) < 0 { return }
+    if (poly_methods.block_of.get(m) ?? -1) != im || impl_instance_policy(im) != ImplPolicy.PerConversion { return }
     let binds = tc_conversion_match_binds(im, source, target) ?? Map()
     let impl_tids = conversion_impl_tids(im, node, binds)
     if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }

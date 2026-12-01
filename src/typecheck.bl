@@ -540,10 +540,9 @@ let mut tc_trait_tparam_count_idx: Map[Str, Int] = Map()
 // `impl[T] Trait[T] for List[T]`, keyed "List_{trait}_{method}" -> impl node.
 // The MethodCall arm reads it to substitute the impl's `-> T` return type with
 // the receiver's List element tid, so the method-call node memoizes a concrete
-// tid instead of TYPE_UNKNOWN. Only the canonical shape
-// (single binder == receiver's sole type arg, matching validate_trait_impls'
-// poly_supported gate) ever registers; every other shape stays absent so the
-// arm falls through to today's TYPE_UNKNOWN behavior unchanged.
+// tid instead of TYPE_UNKNOWN. Only the shape tc_impl_is_list_over_its_binder
+// names ever registers; every other shape stays absent so the arm falls
+// through to TYPE_UNKNOWN.
 let mut tc_poly_list_impl_node: Map[Str, Int] = Map()
 
 fn tc_method_traits_key(tname: Str, method: Str) -> Str {
@@ -23435,58 +23434,14 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         // a free type var that the contract check below resolves positionally
         // (Self == receiver base, trait tparam name == binder name), so the
         // method-contract / Display / assoc-type checks run for poly impls too.
-        // Codegen monomorphization of a polymorphic impl is not yet supported; the
-        // E0908 gate is emitted after those checks (so a malformed poly impl reports
-        // both its specific contract error and E0908) to block codegen.
-        let is_poly = if binders_sl != -1 || recv_args_sl != -1 || tc_impl_names_alias_of_instance(im) { 1 } else { 0 }
-        // Two supported canonical builtin forms:
-        //  1. `impl[T] Trait[T] for List[T]` — monomorphized per element T in
-        //     codegen (or, when element-agnostic, routed to the single-symbol
-        //     eager path). Codegen assumes the single binder is List's element.
-        //  2. Element-agnostic `impl[T] Trait[T] for Set[T]` and
-        //     `impl[K,V] Trait[K,V] for Map[K,V]` — these lower to ONE symbol
-        //     shared by every element type (byte-identical to a bare
-        //     `impl for Set`/`impl for Map`), so they route to the same eager
-        //     path. A TYPE-DEPENDENT Set/Map poly impl (a binder in a method
-        //     signature) would need per-element monomorphization that is not
-        //     built yet, so it must still trip E0908. Bodies are not typed yet
-        //     here, so tc_mark_body_binder_impls reports the body form later.
-        //  3. A user generic struct or enum whose receiver arguments are the
-        //     binders in order (`impl[T] X for Box[T]`, `impl[A, B] X for
-        //     Pair[A, B]`): monomorphized per receiver instance.
-        //  4. A From or TryFrom impl over a declared type (tc_impl_is_poly_conversion):
-        //     monomorphized per call, from the source the call converts.
-        // Any other shape stays unsupported: multi-binder List impls (mis-map
-        // both binders to the element), binders without a receiver type-arg
-        // (Holder), receiver args without binders (Box[Int]), concrete
-        // `List[Int]`, a nested binder (Box[List[T]]) and a repeated one.
+        // A shape no stage compiles (impl_instance_policy) is E0908, emitted after
+        // those checks so a malformed poly impl reports both its specific contract
+        // error and E0908. A body that needs one copy per instance is known only
+        // after inference, so tc_mark_body_binder_impls reports that form later.
         // tc_impl_is_poly_conversion reads the source from the cache, which only the fnsig
         // loop has filled so far, and only for an impl that writes a method.
         if tc_is_conversion_trait(tc_impl_trait_id(im)) { let _ = tc_impl_trait_args_resolve(im) }
-        let mut poly_supported = if tc_impl_is_poly_user(im) || tc_impl_is_poly_conversion(im) { 1 } else { 0 }
-        if binders_sl != -1 && recv_args_sl != -1 {
-            let nb = sublist_length(binders_sl)
-            let nr = sublist_length(recv_args_sl)
-            if impl_type == "List" && nb == 1 && nr == 1 {
-                let binder_name = node_name(sublist_get(binders_sl, 0))
-                if binder_name != "" && node_name(sublist_get(recv_args_sl, 0)) == binder_name {
-                    poly_supported = 1
-                }
-            }
-            if poly_supported == 0 && impl_is_element_agnostic(im) != 0 {
-                if impl_type == "Set" && nb == 1 && nr == 1 {
-                    let sb = node_name(sublist_get(binders_sl, 0))
-                    if sb != "" && node_name(sublist_get(recv_args_sl, 0)) == sb {
-                        poly_supported = 1
-                    }
-                }
-                // The recorded receiver, not the header: an alias may write Map's arguments in
-                // another order.
-                if impl_type == "Map" && tc_tid_args_are_binders(tc_impl_recv_tid(im), binders_sl) {
-                    poly_supported = 1
-                }
-            }
-        }
+        let policy_unsupported = !impl_policy_is_supported(impl_instance_policy(im))
         // A wrong trait-arg count would leave a trait tparam unbound, so
         // subst_trait_type_tid below leaves it a bare typevar and the per-param
         // check compares against an unresolved type. Report a dedicated arity
@@ -23666,7 +23621,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                 diag_error_at("TraitContract", TRAIT_CONTRACT_905, "impl {tc_trait_shown(trait_name)} for {impl_type} is missing associated type `{expected_assoc}`", im, "add `type {expected_assoc} = ...` to the impl block")
             }
         }
-        if is_poly != 0 && poly_supported == 0 {
+        if policy_unsupported {
             diag_error_at("PolyImplUnsupported", POLY_IMPL_UNSUPPORTED, "polymorphic impls are not yet compiled", im, "spec §3.6 defines `impl[T] {tc_trait_shown(trait_name)}[T] for Recv[T]`, but compiled support is still in progress; write a separate impl per concrete type for now")
         }
         ii = ii + 1
@@ -24361,30 +24316,17 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             let impl_type = tc_impl_target_name(im)
             let trait_id = tc_impl_trait_id(im)
             if !impl_provided_by_closeable(im) { tc_check_impl_target_slot(im) }
-            // Register the canonical monomorphized poly impl
-            // `impl[T] Trait[T] for List[T]` for binder recovery in the
-            // MethodCall arm. Same shape gate as validate_trait_impls'
-            // poly_supported (typecheck.bl ~3122): List receiver, exactly one
-            // impl binder, exactly one receiver type arg, and that arg IS the
-            // binder. Any other shape never registers, so the arm falls through.
-            if impl_type == "List" {
-                let pl_binders = node_impl_binders(im)
-                let pl_recv_args = node_recv_type_args(im)
-                if pl_binders != -1 && pl_recv_args != -1 {
-                    if sublist_length(pl_binders) == 1 && sublist_length(pl_recv_args) == 1 {
-                        let pl_binder_name = node_name(sublist_get(pl_binders, 0))
-                        let pl_recv_arg_name = node_name(sublist_get(pl_recv_args, 0))
-                        if pl_binder_name != "" && pl_recv_arg_name == pl_binder_name {
-                            let pl_methods = node_methods(im)
-                            if pl_methods != -1 {
-                                let mut pmi = 0
-                                while pmi < sublist_length(pl_methods) {
-                                    let pl_mname = node_name(sublist_get(pl_methods, pmi))
-                                    tc_poly_list_impl_node.insert(tc_impl_method_stem("List", trait_id, pl_mname), im)
-                                    pmi = pmi + 1
-                                }
-                            }
-                        }
+            // Register the List impl over its own binder for binder recovery in the
+            // MethodCall arm. The shape is the one impl_instance_policy reads; any other
+            // shape never registers, so the arm falls through.
+            if tc_impl_is_list_over_its_binder(im) {
+                let pl_methods = node_methods(im)
+                if pl_methods != -1 {
+                    let mut pmi = 0
+                    while pmi < sublist_length(pl_methods) {
+                        let pl_mname = node_name(sublist_get(pl_methods, pmi))
+                        tc_poly_list_impl_node.insert(tc_impl_method_stem("List", trait_id, pl_mname), im)
+                        pmi = pmi + 1
                     }
                 }
             }
@@ -54870,6 +54812,104 @@ fn tc_collect_type_ann_names(ann: Int, out: List[Str]) {
     }
 }
 
+// How the methods of an impl are compiled. Typecheck, mono and codegen all read this one
+// answer, so no stage can send a method down a path another stage never fills.
+pub type ImplPolicy {
+    // One body: the impl has no binders, or its binders are the arguments of a List, Set or
+    // Map receiver and nothing in it depends on them (impl_is_element_agnostic), so one
+    // erased body serves every instance.
+    Shared
+    // One body per element type of a List receiver whose single argument is the binder.
+    PerElement
+    // One body per instance of a user generic receiver whose arguments are the binders.
+    PerReceiverInstance
+    // One body per source type a From or TryFrom call converts.
+    PerConversion
+    // No stage can compile it. Typecheck reports E0908, so mono and codegen never meet one.
+    Unsupported
+}
+
+// The policy is final once tc_stamp_program has run tc_mark_body_binder_impls, before mono
+// reads it. Earlier, the E0908 gate and that pass read it with only the signatures known: a
+// body that needs one copy per instance moves a List impl to PerElement and a Set or Map impl
+// to Unsupported.
+pub fn impl_instance_policy(im: Int) -> ImplPolicy ! State {
+    let binders_sl = node_impl_binders(im)
+    let recv_args_sl = node_recv_type_args(im)
+    if binders_sl == -1 && recv_args_sl == -1 && !tc_impl_names_alias_of_instance(im) { return ImplPolicy.Shared }
+    let agnostic = impl_is_element_agnostic(im) != 0
+    let list_arm = tc_impl_is_list_over_its_binder(im)
+    let poly_user = tc_impl_is_poly_user(im)
+    if poly_user || tc_impl_is_poly_conversion(im) || (list_arm && !agnostic) {
+        // A conversion over a user generic is keyed by its source, not by its receiver.
+        if tc_impl_conv_source(im) >= 0 { return ImplPolicy.PerConversion }
+        if poly_user { return ImplPolicy.PerReceiverInstance }
+        return ImplPolicy.PerElement
+    }
+    if agnostic && (list_arm || tc_impl_is_set_or_map_over_its_binders(im)) { return ImplPolicy.Shared }
+    ImplPolicy.Unsupported
+}
+
+pub fn impl_policy_is_shared(p: ImplPolicy) -> Bool {
+    p == ImplPolicy.Shared
+}
+
+pub fn impl_policy_is_supported(p: ImplPolicy) -> Bool {
+    p != ImplPolicy.Unsupported
+}
+
+pub fn impl_policy_is_per_instance(p: ImplPolicy) -> Bool {
+    match p {
+        ImplPolicy.PerElement => true
+        ImplPolicy.PerReceiverInstance => true
+        ImplPolicy.PerConversion => true
+        ImplPolicy.Shared => false
+        ImplPolicy.Unsupported => false
+    }
+}
+
+// Whether a body that calls the impl's methods needs one copy per instance, so a shared impl
+// may not call it. This is not impl_policy_is_per_instance: an impl refused with E0908 still
+// counts, so a body that calls it is refused too, and an element-agnostic conversion does not,
+// so a shared body may call it.
+fn impl_needs_body_per_instance(im: Int) -> Bool ! State {
+    if !tc_impl_has_binders(im) { return false }
+    match impl_instance_policy(im) {
+        ImplPolicy.Shared => false
+        ImplPolicy.PerElement => true
+        ImplPolicy.PerReceiverInstance => true
+        ImplPolicy.PerConversion => tc_impl_is_poly_user(im) || impl_is_element_agnostic(im) == 0
+        ImplPolicy.Unsupported => impl_is_element_agnostic(im) == 0
+    }
+}
+
+// `impl[T] Tr for List[T]`, read from the header: check_types registers these for binder
+// recovery before validate_trait_impls records any receiver.
+fn tc_impl_is_list_over_its_binder(im: Int) -> Bool {
+    tc_impl_header_is_over_its_binder(im, "List")
+}
+
+// `impl[T] Tr for <target>[T]` by the header: one binder, written as the receiver's one argument.
+fn tc_impl_header_is_over_its_binder(im: Int, target: Str) -> Bool {
+    if tc_impl_target_name(im) != target { return false }
+    let binders_sl = node_impl_binders(im)
+    let recv_args_sl = node_recv_type_args(im)
+    if binders_sl == -1 || recv_args_sl == -1 { return false }
+    if sublist_length(binders_sl) != 1 || sublist_length(recv_args_sl) != 1 { return false }
+    let binder_name = node_name(sublist_get(binders_sl, 0))
+    binder_name != "" && node_name(sublist_get(recv_args_sl, 0)) == binder_name
+}
+
+// `impl[T] Tr for Set[T]` by the header, or a Map whose recorded receiver's arguments are the
+// binders in order: an alias may write Map's arguments in another order.
+fn tc_impl_is_set_or_map_over_its_binders(im: Int) -> Bool {
+    if tc_impl_header_is_over_its_binder(im, "Set") { return true }
+    let binders_sl = node_impl_binders(im)
+    if binders_sl == -1 || node_recv_type_args(im) == -1 { return false }
+    // validate_trait_impls records the receiver before it reads the policy.
+    tc_impl_target_name(im) == "Map" && tc_tid_args_are_binders(tc_impl_recv_tids.get(im) ?? -1, binders_sl)
+}
+
 // True when no impl binder is bounded, neither a binder name nor `Self` appears in any
 // method signature (its own binders' bounds included), and no method body needs one body
 // per receiver instance (tc_mark_body_binder_impls). Such an impl cannot materialize an
@@ -54959,9 +54999,7 @@ fn tc_mark_body_binder_impls(program: Int) ! TypeCheck.Resolve, Diag.Report {
         ii = ii + 1
         let binders_sl = node_impl_binders(im)
         if binders_sl == -1 || sublist_length(binders_sl) == 0 { continue }
-        if impl_is_element_agnostic(im) == 0 { continue }
-        let rk = tc_tid_kind(tc_resolve(tc_impl_recv_tid(im)))
-        if rk == TyKind.List || rk == TyKind.Map || rk == TyKind.Set { cands.push(im) }
+        if impl_policy_is_shared(impl_instance_policy(im)) { cands.push(im) }
     }
     let mut changed = true
     while changed {
@@ -54978,25 +55016,24 @@ fn tc_mark_body_binder_impls(program: Int) ! TypeCheck.Resolve, Diag.Report {
         if !tc_poly_impls.body_binder.contains_key(im) { continue }
         let rk = tc_tid_kind(tc_resolve(tc_impl_recv_tid(im)))
         trace.log("blink.tc_body_binder", "impl at node {im} over {tk_name(rk)}: a method body needs one body per receiver type")
-        if rk != TyKind.List {
+        if !impl_policy_is_supported(impl_instance_policy(im)) {
             diag_error_at("PolyImplUnsupported", POLY_IMPL_UNSUPPORTED, "polymorphic impls are not yet compiled", im, "a method body here holds a value of a binder's type, such as a key, an element or `Some(self)`, or passes one to generic code, which needs one body per receiver type; write a separate impl per concrete type for now")
         }
     }
 }
 
-// The method names of the List impls mono emits per instance. Typecheck records no decl for
-// a call of one, and mono finds it by its name alone (poly_methods.by_name), so a call by that
-// name on a List reaches it unless a built-in List method takes the name.
+// The method names of the List impls that need one body per instance. Typecheck records no
+// decl for a call of one, and mono finds it by its name alone (poly_methods.by_name), so a call
+// by that name on a List reaches it unless a built-in List method takes the name.
 fn tc_per_instance_list_methods(impls_sl: Int) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
     let mut out: Map[Str, Int] = Map()
     let mut ii = 0
     while ii < sublist_length(impls_sl) {
         let im = sublist_get(impls_sl, ii)
         ii = ii + 1
-        let binders_sl = node_impl_binders(im)
-        if binders_sl == -1 || sublist_length(binders_sl) == 0 { continue }
+        if !tc_impl_has_binders(im) { continue }
         if tc_tid_kind(tc_resolve(tc_impl_recv_tid(im))) != TyKind.List { continue }
-        if impl_is_element_agnostic(im) != 0 { continue }
+        if !impl_needs_body_per_instance(im) { continue }
         let methods_sl = node_methods(im)
         if methods_sl == -1 { continue }
         let mut mi = 0
@@ -55102,9 +55139,7 @@ fn tc_decl_is_instanced(d: Int) -> Bool {
     if own != -1 && sublist_length(own) != 0 { return !is_foreign_binding(d) }
     let block = tc_method_block.get(d) ?? -1
     if block < 0 || node_kind(block) != NodeKind.ImplBlock { return false }
-    let binders_sl = node_impl_binders(block)
-    if binders_sl == -1 || sublist_length(binders_sl) == 0 { return false }
-    tc_impl_is_poly_user(block) || impl_is_element_agnostic(block) == 0
+    impl_needs_body_per_instance(block)
 }
 
 // Whether the call or fn value at `n` gives the code it reaches a type that names a binder,
