@@ -34,7 +34,7 @@ import typecheck.{
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
     tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
-    tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
+    tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_call_conversion_trait, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
     tc_tid_child, tc_tid_child_count, tc_binder_record,
     tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
@@ -45,7 +45,7 @@ import typecheck.{
 import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name}
 import escape.{is_async_spawn}
 import diagnostics.{
-    DiagEdge, diag_error_at, diag_error_span_label_at_notes, diag_entry_count, diag_file_for_node, diag_ice_at, diag_set_edges_since,
+    DiagEdge, diag_error_at, diag_error_at_notes, diag_error_span_label_at_notes, diag_entry_count, diag_file_for_node, diag_normalize_path, diag_ice_at, diag_set_edges_since,
     INSTANCE_LIMIT, INSTANTIATION_CYCLE, INVALID_PTR_TYPE, UNSOLVED_TYPEVAR_AT_CODEGEN,
 }
 
@@ -1442,7 +1442,7 @@ fn discover_linked_conversion(ctx: Int, node: Int, m: Int) ! Diag.Report {
 fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let args = node_args(node)
     let into = tc_is_into_method(node_method(node)) && sl_len(args) == 0
-    let trait_name = tc_conversion_trait_of(if into { "from" } else { node_method(node) })
+    let trait_name = tc_call_conversion_trait(node_method(node), into)
     if !into && (!tc_is_conversion_trait(trait_name) || sl_len(args) != 1) { return }
     // Typecheck writes no record for a conversion it settles with no binders to fill (a
     // built-in one, the identity), so no record here is not an error.
@@ -1467,7 +1467,7 @@ fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let source = recorded_side(ctx, sides.get(0).unwrap())
     let target = recorded_side(ctx, sides.get(1).unwrap())
     if source < 0 || target < 0 { return }
-    let call = if into { "`.into()`" } else { "`{node_name(obj)}.{node_method(node)}`" }
+    let call = if into { "`.{node_method(node)}()`" } else { "`{node_name(obj)}.{node_method(node)}`" }
     let im = if ctx < 0 { tc_conversion_impl_for(trait_name, source, target) } else { tc_check_conversion(node, call, " in {instance_label(ctx)}", trait_name, source, target) }
     if im < 0 { return }
     let m = conversion_method_of(im)
@@ -1655,9 +1655,46 @@ fn judge_ptr_pointee(ctx: Int, node: Int, pointee: Int) ! Diag.Report {
     let sub = canon_tid(substitute_typevar_tid(pointee, ctx_binds(ctx)))
     if tc_ptr_pointee_is_valid(sub) != 0 { return }
     let shown = tc_type_str(sub)
-    diag_error_at("InvalidPtrTypeParam", INVALID_PTR_TYPE,
-        "invalid Ptr type parameter `{shown}` in {instance_label(ctx)}: only Void, U8-U64, I8-I64, Int, Float, Ptr, @ffi.struct, or @ffi.opaque types are allowed", node,
-        "instantiate with a valid FFI-compatible type, or annotate `{shown}` with @ffi.struct for a known layout or @ffi.opaque for a handle")
+    let rule = "required by `Ptr[{tc_type_str(pointee)}]` in `{node_name(mono_table.get(ctx).unwrap().base_decl_node)}`, at {site_at(node)}"
+    let (primary, notes) = per_instance_site(ctx, node, rule)
+    diag_error_at_notes("InvalidPtrTypeParam", INVALID_PTR_TYPE,
+        "invalid Ptr type parameter `{shown}` in {instance_label(ctx)}: only Void, U8-U64, I8-I64, Int, Float, Ptr, @ffi.struct, or @ffi.opaque types are allowed", primary,
+        "instantiate with a valid FFI-compatible type, or annotate `{shown}` with @ffi.struct for a known layout or @ffi.opaque for a handle",
+        notes)
+}
+
+// Where a per-instance error points (sections/03_types.md §3.6): the first call whose type
+// arguments hold no type parameter, since that is the call the user wrote with concrete types.
+// The body that made the outermost instance is such a call's home. Each generic call on the
+// way down gets a note, and `rule` names the line in the body that holds the rule.
+fn per_instance_site(ctx: Int, rule_node: Int, rule: Str) -> (Int, List[Str]) {
+    let mut chain: List[Int] = []
+    let mut at = ctx
+    while at >= 0 {
+        chain.push(at)
+        at = instance_budget.made_by.get(at).unwrap()
+    }
+    let primary = instance_budget.made_at.get(chain.get(chain.len() - 1).unwrap()).unwrap()
+    if primary < 0 { return (rule_node, [rule]) }
+    let mut notes: List[Str] = []
+    let mut i = chain.len() - 2
+    while i >= 0 {
+        let inst = chain.get(i).unwrap()
+        let decl = mono_table.get(inst).unwrap().base_decl_node
+        let site = instance_budget.made_at.get(inst).unwrap()
+        if site >= 0 {
+            let how = if node_kind(decl) == NodeKind.FnDef { "called at" } else { "at" }
+            notes.push("required by `{node_name(decl)}[{instance_params(decl).join(", ")}]`, {how} {site_at(site)}")
+        }
+        i = i - 1
+    }
+    notes.push(rule)
+    (primary, notes)
+}
+
+fn site_at(site: Int) -> Str {
+    let (line, col, _, _) = site_span(site)
+    "{diag_normalize_path(diag_file_for_node(site))}:{line}:{col}"
 }
 
 // A type instance's field types come from the declared shape, the one authority for them;

@@ -1,0 +1,178 @@
+// A conversion, an operator or `==` in a generic body is a trait obligation, and it is solved
+// once, at the definition (sections/03_types.md §3.6 *Trait Bounds*, sections/03c_protocols.md
+// §3c.2). A bound (`T: Eq`, or the mirror `T: Into[Int]`, `T: TryInto[Int]`) or an impl that
+// holds for every `T` proves it. Else the body is TraitBoundNotSatisfied (E0306) at the
+// expression, once for each binder and trait, whether or not code calls the function, and no
+// instance adds a report. A member looked up on `T` (`T.from`, `a.into()`) comes from the
+// bounds of `T` only, and is UnresolvedMethod (E0505).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_trait_obligation_in_a_generic_body_is_solved_at_the_definition"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl is refused with exactly one error, `code`, at `at`, and the output has `says`.
+fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a from call on an unbounded type parameter is refused in the body with the Into bound as help" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let int_src = "fn f[T](a: T) -> Int \{ Int.from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    let str_src = "fn f3[T](a: T) -> Str \{ Str.from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("int_from_unbounded", int_src, "TraitBoundNotSatisfied", "1:", "`[T: Into[Int]]`"),
+        expect_one_error("str_from_unbounded", str_src, "TraitBoundNotSatisfied", "1:", "`[T: Into[Str]]`"),
+    ])
+}
+
+test "the callers of a refused body add no error of their own" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f[T](a: T) -> Int \{ Int.from(a) }\nfn main() \{ io.println(\"\{f(3)} \{f(\"x\")}\") }\n"
+    report([expect_one_error("int_from_called", src, "TraitBoundNotSatisfied", "1:", "`[T: Into[Int]]`")])
+}
+
+test "a try_from call on an unbounded type parameter is refused with the TryInto bound as help" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn g[T](a: T) -> Result[Int, ConversionError] \{ Int.try_from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    report([expect_one_error("try_from_unbounded", src, "TraitBoundNotSatisfied", "1:", "`[T: TryInto[Int]]`")])
+}
+
+test "the help adds the Into bound to the bounds the binder has" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f[T: Debug](a: T) -> Int \{ Int.from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    report([expect_one_error("from_adds_to_bounds", src, "TraitBoundNotSatisfied", "1:", "`[T: Debug + Into[Int]]`")])
+}
+
+test "in an impl body the help writes the bound on the impl binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type Box[T] \{ v: T }\ntrait Show \{ fn n(self) -> Int }\nimpl[T] Show for Box[T] \{ fn n(self) -> Int \{ Int.from(self.v) } }\nfn main() \{ io.println(\"x\") }\n"
+    report([expect_one_error("from_in_impl_body", src, "TraitBoundNotSatisfied", "3:", "`impl[T: Into[Int]]`")])
+}
+
+test "a source that holds the type parameter inside names the missing impl and gives no bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn s[T](xs: List[T]) -> Str \{ Str.from(xs) }\nfn main() \{ io.println(\"x\") }\n"
+    let out = expect_one_error("from_list_of_t", src, "TraitBoundNotSatisfied", "1:", "impl From[List[T]] for Str")
+    fs.write("{DIR}/from_list_of_t.bl", src).unwrap()
+    let r = blink_in_dir("check from_list_of_t.bl")
+    let bound_help = if "{r.out}{r.err_out}".contains("[T:") { "from_list_of_t: want no bound help\n{r.out}{r.err_out}" } else { "" }
+    report([out, bound_help])
+}
+
+test "a mirror bound or an impl that holds for every type proves the conversion" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let into_bound = "fn f2[T: Into[Int]](a: T) -> Int \{ Int.from(a) }\nfn main() \{ io.println(\"\{f2(3)}\") }\n"
+    let try_into_bound = "fn g2[T: TryInto[U8]](a: T) -> Result[U8, ConversionError] \{ U8.try_from(a) }\nfn main() \{\n    match g2(3) \{\n        Ok(n) => io.println(\"ok \{n}\")\n        Err(_) => io.println(\"err\")\n    }\n}\n"
+    let blanket = "type Bag \{ n: Int }\nimpl[U] From[List[U]] for Bag \{\n    fn from(xs: List[U]) -> Bag \{ Bag \{ n: xs.len() } }\n}\nfn bag[T](xs: List[T]) -> Bag \{ Bag.from(xs) }\nfn main() \{ io.println(\"\{bag([1, 2]).n}\") }\n"
+    let into_method = "fn f[T: Into[Int]](a: T) -> Int \{ a.into() }\nfn main() \{ io.println(\"\{f(3)}\") }\n"
+    report([
+        expect_runs("into_bound_proves_from", into_bound, "3"),
+        expect_runs("try_into_bound_proves_try_from", try_into_bound, "ok 3"),
+        expect_runs("blanket_impl_proves_from", blanket, "2"),
+        expect_runs("into_bound_gives_into", into_method, "3"),
+    ])
+}
+
+test "a call whose argument has no conversion is refused at the call of a bounded body" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f2[T: Into[Int]](a: T) -> Int \{ Int.from(a) }\nfn main() \{ io.println(\"\{f2(\"x\")}\") }\n"
+    let try_src = "fn g2[T: TryInto[Int]](a: T) -> Bool \{ Int.try_from(a).is_ok() }\nfn main() \{ io.println(\"\{g2(\"x\")}\") }\n"
+    report([
+        expect_one_error("into_bound_call_refused", src, "TraitBoundNotSatisfied", "2:", "Into[Int]"),
+        expect_one_error("try_into_bound_call_refused", try_src, "TraitBoundNotSatisfied", "2:", "TryInto[Int]"),
+    ])
+}
+
+test "a member looked up on the type parameter gets the bound with its type argument as help" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let into_src = "fn f4[T](a: T) -> Int \{ a.into() }\nfn main() \{ io.println(\"x\") }\n"
+    let self_src = "fn r[T](a: T) -> T \{ T.from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    let int_src = "fn r2[T](x: Int) -> T \{ T.from(x) }\nfn main() \{ io.println(\"x\") }\n"
+    let let_src = "fn f5[T](a: T) -> Int \{\n    let n: Int = a.into()\n    n\n}\nfn main() \{ io.println(\"x\") }\n"
+    let try_let_src = "fn f6[T](a: T) -> Bool \{\n    let r: Result[U8, ConversionError] = a.try_into()\n    r.is_ok()\n}\nfn main() \{ io.println(\"x\") }\n"
+    let no_target_src = "fn f7[T](a: T) \{\n    let _ = a.into()\n}\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("into_on_unbounded", into_src, "UnresolvedMethod", "1:", "`[T: Into[Int]]`"),
+        expect_one_error("into_in_annotated_let", let_src, "UnresolvedMethod", "2:", "`[T: Into[Int]]`"),
+        expect_one_error("try_into_in_annotated_let", try_let_src, "UnresolvedMethod", "2:", "`[T: TryInto[U8]]`"),
+        expect_one_error("into_with_no_target", no_target_src, "UnresolvedMethod", "2:", "`T: Into[U]`"),
+        expect_one_error("from_on_t_of_t", self_src, "UnresolvedMethod", "1:", "`a` already has type `T`; use `a`"),
+        expect_one_error("from_on_t_of_int", int_src, "UnresolvedMethod", "1:", "`[T: From[Int]]`"),
+    ])
+}
+
+test "an operator or == on an unbounded type parameter is a bound obligation with the bound as help" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let eq_src = "fn eq[T](a: T, b: T) -> Bool \{ a == b }\nfn main() \{ io.println(\"x\") }\n"
+    let eq_adds = "fn eq[T: Debug](a: T, b: T) -> Bool \{ a == b }\nfn main() \{ io.println(\"x\") }\n"
+    let lt_src = "fn lt[T](a: T, b: T) -> Bool \{ a < b }\nfn main() \{ io.println(\"x\") }\n"
+    let add_src = "fn add[T](a: T, b: T) -> T \{ a + b }\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("eq_unbounded", eq_src, "TraitBoundNotSatisfied", "1:", "`[T: Eq]`"),
+        expect_one_error("eq_adds_to_bounds", eq_adds, "TraitBoundNotSatisfied", "1:", "`[T: Debug + Eq]`"),
+        expect_one_error("lt_unbounded", lt_src, "TraitBoundNotSatisfied", "1:", "`[T: Ord]`"),
+        expect_one_error("add_unbounded", add_src, "TraitBoundNotSatisfied", "1:", "`[T: Add]`"),
+    ])
+}
+
+test "an obligation of a body reports once for each binder and trait" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let eq_src = "fn e[T](a: T, b: T) -> Bool \{ a == b && b == a }\nfn main() \{ io.println(\"x\") }\n"
+    let from_src = "fn f[T](a: T) -> Int \{ Int.from(a) + Int.from(a) }\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("eq_twice", eq_src, "TraitBoundNotSatisfied", "1:33", "`[T: Eq]`"),
+        expect_one_error("from_twice", from_src, "TraitBoundNotSatisfied", "1:24", "`[T: Into[Int]]`"),
+    ])
+}
+
+test "try_into is the mirror of try_from" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type W \{ n: Int }\nimpl TryFrom[Int] for W \{\n    fn try_from(v: Int) -> Result[W, ConversionError] \{\n        if v > 0 \{ Ok(W \{ n: v }) } else \{ Err(ConversionError \{ message: \"neg\", source_type: \"Int\", target_type: \"W\" }) }\n    }\n}\nfn main() \{\n    let a: Result[U8, ConversionError] = 200.try_into()\n    let b: Result[U8, ConversionError] = 300.try_into()\n    let w: Result[W, ConversionError] = 5.try_into()\n    let v: Result[W, ConversionError] = (-5).try_into()\n    io.println(\"\{a.is_ok()} \{b.is_ok()} \{w.is_ok()} \{v.is_ok()}\")\n}\n"
+    let bound = "fn fits[T: TryInto[U8]](a: T) -> Bool \{\n    let r: Result[U8, ConversionError] = a.try_into()\n    r.is_ok()\n}\nfn main() \{ io.println(\"\{fits(80)} \{fits(700)}\") }\n"
+    let no_try_from = "type Q \{ n: Int }\nfn main() \{\n    let r: Result[Q, ConversionError] = 3.try_into()\n    io.println(\"\{r.is_ok()}\")\n}\n"
+    report([
+        expect_runs("try_into_method", src, "true false true false"),
+        expect_runs("try_into_bound", bound, "true false"),
+        expect_one_error("try_into_no_try_from", no_try_from, "NoConversionImpl", "3:", "impl TryFrom[Int] for Q"),
+    ])
+}

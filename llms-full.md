@@ -464,7 +464,8 @@ test "addition works" {
 - **The alternatives of an OR-pattern must bind the same names, with the same types and the same `mut`** (`E0005 InconsistentPatternBindings`). `Click(mut x, y) | Touch(x, y)` is an error; write `mut x` in both.
 - **`for x in <non-iterable>` is `E0302`.**
 - **A value in a string interpolation, `sb.write(x)`, `io.print`/`io.println`/`io.eprint`/`io.eprintln`/`io.log`, or a `[T: Display]` parameter must implement `Display`** (`E0523` at each; other failed bounds are `E0306`). `Option`, `Result`, `List`, `Map` and `Set` have no `Display`: match on `io.read_line()` before you print it. `io.print_raw` and `io.eprint_raw` take `Str`.
-- **`==`, `!=`, `assert_eq` and `assert_ne` need `Eq`**, also through `Option`, `Result`, containers and enum payloads (`E0306`, with the `@derive(Eq)` fix). `x.into()`, `T.from(x)` and `T.try_from(x)` need a matching `From`/`TryFrom` impl (`E0312`). `Int` widens to `Float` through `From[Int]`.
+- **`==`, `!=`, `assert_eq` and `assert_ne` need `Eq`** (`[T: Eq]` on a type parameter, else `E0306` in the body), also through `Option`, `Result`, containers and enum payloads (`E0306`, with the `@derive(Eq)` fix). `x.into()`, `x.try_into()`, `T.from(x)` and `T.try_from(x)` need a matching `From`/`TryFrom` impl (`E0312`). `x.try_into()` is the mirror of `T.try_from(x)`, as `x.into()` is of `T.from(x)`; a program never writes an impl of `Into` or `TryInto`. `Int` widens to `Float` through `From[Int]`.
+- **A conversion, an operator or `==` in a generic body is checked once, at the definition (§3.6).** A bound proves it, or an impl that holds for every type. `a == b` with `a: T` needs `[T: Eq]`, `a < b` needs `[T: Ord]` and `a + b` needs `[T: Add]`, else `E0306` once for each binder and trait. `fn f[T](a: T) -> Int { Int.from(a) }` is `E0306` in the body, with the help "write `[T: Into[Int]]`", whether or not code calls `f`. `fn f2[T: Into[Int]](a: T) -> Int { Int.from(a) }` is valid, and `f2("x")` is `E0306` at the call. `Int.try_from(a)` needs `[T: TryInto[Int]]`. The help adds to the bounds `T` has (`[T: Debug + Into[Int]]`); in an impl it writes `impl[T: Into[Int]]`. A source that holds `T` inside, such as `Str.from(xs)` with `xs: List[T]`, names the impl it needs and gives no bound. A member on `T` comes from its bounds only: `T.from(a)` with `a: T` is `E0505` with the help "use `a`", and `T.from(x)` with `x: Int` gets the help `[T: From[Int]]`.
 - **`const X = some_fn()` is `E0533`.** A const takes a constant expression.
 
 ### Sized Integer Type Methods
@@ -1754,7 +1755,7 @@ show(42)          // "42"
 | `std.sb` | StringBuilder extensions |
 | `std.bytes` | Bytes type operations |
 | `std.time` | Duration/Instant constructors and methods; `Monotonic` (`time.monotonic()`, `Monotonic.from_offset(d)`, `b.since(a) -> Duration`) |
-| `std.traits` | Core traits: `Closeable`, `BlockHandler`, `Sized`, `Contains`, `From[T]`, `Into[T]`, `TryFrom[T]`, `ConversionError`, `StrOps`, `ListOps`, `MapOps`, `SetOps`, `BytesOps`, `StringBuildOps`, `Joinable`. `Sized` is the canonical length / emptiness trait — `Str`, `List`, `Map`, `Set`, `Bytes`, and `StringBuilder` all provide it (uniform `.len()` / `.is_empty()`). |
+| `std.traits` | Core traits: `Closeable`, `BlockHandler`, `Sized`, `Contains`, `From[T]`, `Into[T]`, `TryFrom[T]`, `TryInto[T]`, `ConversionError`, `StrOps`, `ListOps`, `MapOps`, `SetOps`, `BytesOps`, `StringBuildOps`, `Joinable`. `Sized` is the canonical length / emptiness trait — `Str`, `List`, `Map`, `Set`, `Bytes`, and `StringBuilder` all provide it (uniform `.len()` / `.is_empty()`). |
 
 Run `blink doc <module>` for full documentation (e.g. `blink doc std.args`).
 Run `blink doc --list` to list available modules.
