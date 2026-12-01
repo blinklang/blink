@@ -533,7 +533,7 @@ fn load_user(id: Int) -> Result[User, AppError] ! DB {
 
 Numeric types support both named conversion methods (for discoverability) and From/TryFrom impls (for generic programming). Named methods are sugar over the trait impls — one source of truth.
 
-**The `to_` rule for scalars.** On the built-in scalar types (`Int`, `Float`, `Bool`, `Char` and the sized integers), every `to_` conversion method is sugar over a `From` or `TryFrom` impl. `.to_X()` stands for `From` and returns `X`. `.to_X_checked()` stands for `TryFrom` and returns `Result[X, ConversionError]`. A scalar has no `to_` method without such an impl. The rule covers a method `to_X` or `to_X_checked` where `X` names a type (`to_int`, `to_u64`). A `to_` method whose suffix names no type, such as `Float.to_bits` or `Char.to_digit`, is not a conversion and has no `From` impl behind it. Rendering a scalar as text is not a conversion: it goes through `Display` (`x.display()` or `"{x}"`, §3.6 *Display Format Protocol*), not through a `to_str` method.
+**The `to_` rule for scalars.** On the built-in scalar types (`Int`, `Float`, `F32`, `Bool`, `Char` and the sized integers), every `to_` conversion method is sugar over a `From` or `TryFrom` impl. `.to_X()` stands for `From` and returns `X`. `.to_X_checked()` stands for `TryFrom` and returns `Result[X, ConversionError]`. A scalar has no `to_` method without such an impl. The rule covers a method `to_X` or `to_X_checked` where `X` names a type (`to_int`, `to_u64`). A `to_` method whose suffix names no type, such as `Float.to_bits` or `Char.to_digit`, is not a conversion and has no `From` impl behind it. Rendering a scalar as text is not a conversion: it goes through `Display` (`x.display()` or `"{x}"`, §3.6 *Display Format Protocol*), not through a `to_str` method.
 
 #### Widening Conversions (Infallible — `From`)
 
@@ -549,6 +549,7 @@ Widening conversions never lose information. They are implemented via `From` and
 | `U32` | `U64`, `Int` | `.to_u64()`, `.to_int()` | Zero-extends |
 | `U64` | — | — | No infallible widening (would need U128 or Int is 64-bit signed) |
 | `Int` | `Float` | `.to_float()` | Loses precision for \|n\| > 2^53 |
+| `F32` | `Float` | `.to_float()` | Exact: every `F32` value is a `Float` value |
 | `Float` | — | — | No infallible widening target |
 
 ```blink
@@ -582,6 +583,7 @@ Narrowing conversions may fail at runtime. They return `Result[T, ConversionErro
 |------|----|--------|-----------|
 | `Float` | `Int` | `.to_int_checked()` | NaN, Infinity, fractional part, out of Int range |
 | `Float` | `I8`..`I32`, `U8`..`U64` | `.to_i8_checked()` etc. | Same + out of target range |
+| `Float` | `F32` | `.to_f32_checked()` | A finite value rounds to an infinity (out of `F32` range) |
 | `Int` | `I8`, `I16`, `I32` | `.to_i8_checked()` etc. | Value outside target range |
 | `Int` | `U8`, `U16`, `U32`, `U64` | `.to_u8_checked()` etc. | Negative, or exceeds target max |
 | `U64` | `Int` | `.to_int_checked()` | Value > Int max (2^63 - 1) |
@@ -599,6 +601,34 @@ let n = Int.try_from(my_float)?
 // Truncating (non-checked) — explicit intent
 let n = my_float.truncate()  // rounds toward zero, panics on NaN/Inf
 ```
+
+**When a narrowing fails.** A `TryFrom` conversion fails only when the target type has no value for the result. `F32` has a value near every finite `Float` in its range, so the conversion rounds, and only a value out of range fails. `Int` has no value for a fractional part, so `Float` to `Int` fails on a fraction. This one rule gives both rows of the table.
+
+**`Float` to `F32`.** `f.to_f32_checked()` and `F32.try_from(f)` round `f` to the nearest `F32`, ties to even. They do not check that the result is exact: `0.1` gives `Ok`, and the `F32` it holds is not equal to the `Float` 0.1. They fail only when a finite value rounds to an infinity. A NaN gives a NaN, and an infinity gives the infinity with the same sign.
+
+```blink
+let a = (0.1).to_f32_checked()       // Ok(0.1): the F32 nearest to 0.1
+let b = (3.5e38).to_f32_checked()    // Err(ConversionError): out of F32 range
+let c = (-3.5e38).to_f32_checked()   // Err(ConversionError): out of F32 range
+let d = Float.NAN.to_f32_checked()   // Ok(F32.NAN)
+let e = Float.INF.to_f32_checked()   // Ok(F32.INF)
+let g = (1e-50).to_f32_checked()     // Ok(0.0): it rounds to zero, and that is not a failure
+let h = F32.try_from(0.1)            // Ok(0.1): the same call as a
+let k = (3.5e38).to_f32_checked().unwrap()   // RUNTIME PANIC: out of F32 range
+```
+
+There is no `From[Float] for F32`, so there is no `F32.from(f)` and no `f.to_f32()`. There is no call that converts every `Float` to an `F32` without a `Result`. A float literal needs no conversion: at an `F32` site it is an `F32` (§3.2 *Float literal value*). The help of each error names `to_f32_checked()`:
+
+```blink
+let f = 2.5
+let a = F32.from(f)         // error[NoConversionImpl]: no impl From[Float] for F32
+                            //   help: f.to_f32_checked() or F32.try_from(f)
+let b = f.to_f32()          // error[UnresolvedMethod]: Float has no method to_f32
+                            //   help: f.to_f32_checked()
+let c: F32 = 2.5            // OK: the literal is F32
+```
+
+A literal rounds one time, and a run-time conversion of the same decimal rounds two times. For a small number of decimals the two `F32` values are one unit in the last place apart (§3.2 *Float literal value*).
 
 **Why both methods and trait impls.** Named methods (`.to_float()`, `.to_int_checked()`) are discoverable via LSP autocomplete — type `my_int.to_` and see available conversions. From/TryFrom impls enable generic conversion-bounded functions. Different use cases: methods for explicit call sites, traits for generic programming. (Vote: 4-1, AI/ML dissented wanting traits only.)
 

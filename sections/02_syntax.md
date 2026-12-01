@@ -419,7 +419,7 @@ Rules:
 - **Bases.** A literal is decimal, or it starts with `0x` (hex), `0b` (binary) or `0o` (octal). The prefix is lowercase. A hex digit is upper or lower case: `0xff` and `0xFF` are the same value. Only decimal digits can make a `Float`: there is no hex float.
 - **Digit separator.** `_` can stand only between two digits of one run of digits. A run is the integer digits, the digits after the prefix, the digits after `.`, or the digits of the exponent. `_` has no meaning: `1_000` and `1000` are the same literal. `1__0`, `1_`, `0x_FF`, `1_.5` and `1e_5` are errors.
 - **Leading zero.** A decimal integer part of more than one digit does not start with `0`. `0`, `0.5` and `0e5` are literals. `007` and `00.5` are errors.
-- **Float.** A `FLOAT_LIT` has `.` with digits on both sides, or an exponent, or both. `1e5` is a `Float`, not an `Int`, so `let n: Int = 1e5` is `error[TypeError]` (E0300), as `1.0` is. The exponent mark is `e`, in lowercase, and the only sign is `-`: `1E5` and `1e+5` are errors. A float literal has the `Float` value nearest to its decimal value. A literal whose value rounds to infinity is `FloatLiteralOutOfRange` (E1138). A value that rounds to zero or to a subnormal number is not an error: `1e-999` is `0.0`.
+- **Float.** A `FLOAT_LIT` has `.` with digits on both sides, or an exponent, or both. `1e5` is a `Float`, not an `Int`, so `let n: Int = 1e5` is `error[TypeError]` (E0300), as `1.0` is. The exponent mark is `e`, in lowercase, and the only sign is `-`: `1E5` and `1e+5` are errors. A float literal has the type `Float` or `F32` (§3.2 *Float literal value*). Its value is the value of that type nearest to its decimal value, ties to even, in one rounding: `let a: F32 = 0.1` holds the `F32` nearest to 0.1. A literal whose value rounds to infinity at its type is `FloatLiteralOutOfRange` (E1138). A value that rounds to zero or to a subnormal number is not an error: `1e-999` is `0.0`.
 - **The point.** A `.` is part of a literal only when a digit follows it. So `1..3`, `t.0` and `1.max(2)` read as they read without this subsection, and `.5` and `1.` are not literals. Write `0.5` and `1.0`.
 - **No sign.** A literal has no sign. `-` is the unary operator, and §3.2 *Integer literal range* gives the rule for `-` in front of an integer literal.
 - **A value, not a bit pattern.** A literal in any base stands for the exact number that its digits spell, and the length of the digit run has no limit. `0xFFFF_FFFF_FFFF_FFFF` is 2^64-1: it is valid under `U64`, and under `Int` it is `error[IntLiteralOutOfRange]` (E0318). The type comes from context, as for every integer literal (§3.2 *Literal syntax*).
@@ -466,7 +466,7 @@ error[MalformedNumericLiteral]: `+` in the exponent of `1e+5`
   = help: write `1e5`
 ```
 
-**Out of range.** A `Float` literal that rounds to infinity is `FloatLiteralOutOfRange` (E1138). The help names the largest finite `Float`:
+**Out of range.** A float literal that rounds to infinity at its type is `FloatLiteralOutOfRange` (E1138). The message names the type, and the help names the largest finite value of that type. A `Float` literal:
 
 ```
 error[FloatLiteralOutOfRange]: `1e999` is too large for `Float`
@@ -477,6 +477,20 @@ error[FloatLiteralOutOfRange]: `1e999` is too large for `Float`
   |
   = help: the largest finite `Float` is 1.7976931348623157e308
 ```
+
+A literal at `F32` (§3.2 *Float literal value*):
+
+```
+error[FloatLiteralOutOfRange]: `3.5e38` is too large for `F32`
+ --> weights.bl:2:18
+  |
+2 |     let b: F32 = 3.5e38
+  |                  ^^^^^^ rounds to infinity
+  |
+  = help: the largest finite `F32` is 3.4028235e38
+```
+
+The `F32` form of E1138 comes from type checking, where the literal gets its type. It is an error too, and no `@allow` or `[lints]` entry reaches it.
 
 **Recovery.** A lexer error is an error: no `@allow` or `[lints]` entry reaches it (§4.16.8). After the error, the lexer reads the whole malformed text as one literal token and goes on. So one bad literal gives one diagnostic, and no `UndefinedVariable` or type error follows from it.
 

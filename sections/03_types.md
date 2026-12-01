@@ -1589,7 +1589,7 @@ let y: F32 = x.mul(F32.from(2.0))
 let back: Float = y.to_float()     // widening via From, infallible
 ```
 
-`F32` is a 32-bit IEEE 754 float. In `@ffi` signatures it maps to C `float`. It joins the existing sized numeric family (`I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`). Widening `F32 → Float` via `From` (infallible). Narrowing `Float → F32` via `TryFrom` (precision loss). F32 is relevant for GPU interop, ML inference weights, and memory-constrained numerical arrays. (Panel vote: 5-0.)
+`F32` is a 32-bit IEEE 754 float. In `@ffi` signatures it maps to C `float`. It joins the existing sized numeric family (`I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`). Widening `F32 → Float` via `From` (infallible). Narrowing `Float → F32` via `TryFrom`: it rounds to the nearest `F32`, and it fails only when the value is out of the `F32` range (§3c.3 *Narrowing Conversions*). A float literal at an `F32` site is an `F32` (§3.2 *Float literal value*). F32 is relevant for GPU interop, ML inference weights, and memory-constrained numerical arrays. (Panel vote: 5-0.)
 
 **Decimal** (`std.decimal`, Tier 2):
 
@@ -1824,8 +1824,8 @@ process(300)              // error[IntLiteralOutOfRange]: 300 does not fit in U8
   L ::= INT_LIT | "(" L ")"
   ```
   `-128`, `(-128)` and `-(128)` match. `-(-5)`, `-(1 + 2)` and `-x` do not match: each is a call to `Neg` (§3.6). Under a signed type, the range check uses the negative value, so `let b: I8 = -128` is valid, and `-9223372036854775808` is the `Int` minimum. Under an unsigned type, every negative literal is E0318, whatever its value, `-0` included. The error has the note `unsigned types hold no negative values`. `-x` on an unsigned value keeps the `Neg` error.
-- **Operator operands.** For `+ - * / % & | ^ == != < <= > >=`, a literal operand (a negative literal included), or a *literal tree*, takes the integer type of the other operand, on either side. A literal tree is `K` in §3.6 *Literal arithmetic overflow*: literals, parentheses, unary `-`, and the operators `+ - * / % & | ^ << >>`. A tree with a name or a call in it is not a literal tree. The checker finds the type of the other operand first, then checks the whole tree against that type, so each literal in the tree takes it. Unary `-` over a tree passes the type to the tree. A comparison passes the type of the other operand to the tree, but it gives `Bool`, so an expected type does not reach its operands. When an expected integer type `T` reaches one of `+ - * / % & | ^`, whose type is `T`×`T`→`T`, both operands are checked against `T`. When both operands are literals or literal trees and no type reaches them, both are `Int`. When the type is a type variable that nothing has solved yet, the variable becomes `Int`. The right operand of `<<` and `>>`, a literal or a literal tree, is `U32`, and the left operand gets the expected type, if there is one; inside a literal tree, the left operand of a shift gets the type of the tree. This list is the only statement of operator positions for a literal or a literal tree; other sections refer to it.
-- **A literal tree that does not fit.** The range check applies to each literal in the tree, at the type the tree takes. A literal that does not fit is E0318 at that literal. When every literal fits but an operation overflows, the program compiles, gives W0708 (§3.6), and panics at run time, as `let bad: I8 = 127 + 1` does.
+- **Operator operands.** For `+ - * / % & | ^ == != < <= > >=`, a literal operand (a negative literal included), or a *literal tree*, takes the type of the other operand, on either side. An integer literal takes an integer type, and a float literal takes `Float` or `F32` (*Float literal value* below). A literal tree is `K` in §3.6 *Literal arithmetic overflow*: literals, parentheses, unary `-`, and the operators `+ - * / % & | ^ << >>`. A float literal can stand in `K` where an integer literal stands. `& | ^ << >>` take integer operands only (*Bitwise operations* above), so a float tree uses `+ - * / %`. A tree with a name or a call in it is not a literal tree. The checker finds the type of the other operand first, then checks the whole tree against that type, so each literal in the tree takes it. Unary `-` over a tree passes the type to the tree. A comparison passes the type of the other operand to the tree, but it gives `Bool`, so an expected type does not reach its operands. When an expected numeric type `T` reaches one of `+ - * / % & | ^`, whose type is `T`×`T`→`T`, both operands are checked against `T`. When both operands are literals or literal trees and no type reaches them, both are `Int` when every literal is an integer literal, and `Float` when every literal is a float literal. A tree with both kinds, such as `1 + 0.5`, stays the `Int` + `Float` type error. An integer literal never takes a float type, and a float literal never takes an integer type: each mismatch is `error[TypeError]` (E0300) at that literal, so `x * 2` and `x * (1 + 0.5)` with `x: F32` are errors at `2` and at `1`. When the type is a type variable that nothing has solved yet and the literal or tree is an integer one, the variable becomes `Int`. The right operand of `<<` and `>>`, a literal or a literal tree, is `U32`, and the left operand gets the expected type, if there is one; inside a literal tree, the left operand of a shift gets the type of the tree. Only a literal or a literal tree takes the type of the other operand. A name never does: after `let y = 2.0`, `y` is a `Float`, and `x * y` with `x: F32` is `error[TypeError]` (E0300). When the name is a binding `let y = <float literal>` with no annotation, the error has a help that names the annotation, `let y: F32 = 2.0`. This list is the only statement of operator positions for a literal or a literal tree; other sections refer to it.
+- **A literal tree that does not fit.** The range check applies to each literal in the tree, at the type the tree takes. A literal that does not fit is E0318 at that literal. When every literal fits but an operation overflows, the program compiles, gives W0708 (§3.6), and panics at run time, as `let bad: I8 = 127 + 1` does. In a float tree, a literal that rounds to an infinity at the tree's type is E1138 at that literal (*Float literal value* below).
 - **Patterns.** A literal pattern and a literal bound of a range pattern take the type of the scrutinee and follow the same rule. A negative bound under an unsigned scrutinee is E0318.
 - **Const contexts.** A literal out of range in a const context (§2.21) is E0318, not `ConstEvalPanic` (E0546), because nothing is evaluated. E0546 is for evaluation that would panic, such as overflow in an operation.
 
@@ -1890,9 +1890,46 @@ fn trees(x: I8, u: U8, m: U64) -> U64 {
 }
 ```
 
+```blink
+fn scale(x: F32) -> F32 {
+    let p = x * 2.0             // OK: 2.0 is F32
+    let q = 2.0 * x             // OK: 2.0 is F32 on the left side too
+    let r = x * (1.0 + 0.5)     // OK: 1.0 and 0.5 are F32, and the sum runs at F32
+    let s = x * -2.0            // OK: unary - passes F32 to the literal
+    let z = x == 0.5            // OK: Bool; the comparison is at F32
+    let t = x == 0.1            // OK: true when x holds the F32 nearest to 0.1
+    let y = 2.0                 // OK: Float, the default; a name never takes the type of an operand
+    let u = x * y               // error[TypeError]: F32 * Float
+                                //   help: let y: F32 = 2.0
+    let v = x * 2               // error[TypeError]: 2 is an integer literal, and F32 is not an integer type
+    let w = x * (1 + 0.5)       // error[TypeError]: 1 is an integer literal, and F32 is not an integer type
+    let b = x * (1.0 + 3.5e38)  // error[FloatLiteralOutOfRange]: `3.5e38` is too large for `F32`
+    p + q + r + s
+}
+```
+
+Each literal in a float tree at `F32` is an `F32`, and each operation in it runs at `F32`. So the tree can give a different value from the same tree at `Float`, narrowed after. In `x * (1.1 + 2.2)` with `x: F32`, the tree is the `F32` sum of the `F32` values nearest to 1.1 and 2.2. That sum is one unit in the last place above `(1.1 + 2.2).to_f32_checked()`.
+
 A literal, or a literal tree, does not wait for a later line to fix its type, as Rust's `{integer}` does. Its type is known at the operation that holds it. For a literal tree in operand position, that operation is the enclosing operator, which has the tree as an operand, and not the root operator of the tree. So the type never leaves a type variable that would need a default (§3.4 *Under-Determined Types*).
 
 The compiler checks the range of each literal at the literal (E0318, *Integer literal range*). It evaluates an expression only in a const context (§2.21), where an overflow is E0546. Other arithmetic is checked at run time by the overflow machinery described above; for arithmetic on literals only, the warning W0708 reports an overflow that always happens (§3.6, *Literal arithmetic overflow*).
+
+**Float literal value.** A float literal gets its type at the literal, as an integer literal does: the expected type at that point, or `Float` when there is none. The type of a float literal is `Float` or `F32`. Its value is the value of that type nearest to the decimal value of its digits, ties to even. This is one rounding, straight from the decimal value to the type: a literal at `F32` is not rounded to `Float` first. A unary `-` before a float literal passes the expected type to the literal. A literal whose value rounds to an infinity at its type is `error[FloatLiteralOutOfRange]` (E1138) at the literal. The message names the type, and the help names the largest finite value of the type (§2.4.4 *Out of range*). A literal whose value rounds to zero or to a subnormal number is not an error. An integer literal never takes a float type.
+
+```blink
+let a: F32 = 0.1            // OK: the F32 nearest to 0.1; it renders as 0.1
+let b: F32 = 3.5e38         // error[FloatLiteralOutOfRange]: `3.5e38` is too large for `F32`
+                            //   help: the largest finite `F32` is 3.4028235e38
+let c: F32 = -3.5e38        // error[FloatLiteralOutOfRange]: `3.5e38` is too large for `F32`
+let d: F32 = 3.4028235e38   // OK: it rounds to the largest finite F32, not to an infinity
+let e: F32 = 1e-50          // OK: 0.0; a value that rounds to zero is not an error
+let f: F32 = -0.5           // OK: unary - passes F32 to the literal
+let g: F32 = 2              // error[TypeError]: 2 is an integer literal, and F32 is not an integer type
+let h = 0.1                 // OK: Float, the default
+let k: Float = 0.1          // OK: the Float nearest to 0.1
+```
+
+**One rounding or two.** A run-time conversion of the same decimal rounds two times: the literal to `Float`, then the `Float` to `F32` (§3c.3 *Narrowing Conversions*). For a small number of decimals, the two results are one unit in the last place apart: `let a: F32 = 1.000000536441803` and `(1.000000536441803).to_f32_checked()` hold different `F32` values. An `F32` from JSON also rounds two times (§3.6.2 *Built-in Types in JSON*), so it agrees with `to_f32_checked`, not with the literal.
 
 **Why no literal suffixes.** Languages like Rust use `42u8`, `100i32`, etc. Blink omits suffixes because (1) function signatures already provide the context -- `fn process(val: U8)` makes `process(200)` unambiguous; (2) suffixes add visual noise to a language designed for readability; (3) the rare case where disambiguation is needed can use a type annotation: `let x: U8 = 42`. (Panel vote: 4-1, Systems expert preferred constructor syntax `U8(42)`.)
 
@@ -2147,11 +2184,12 @@ apply(transfer)  // works — labels are erased at the type level
 
 Direct call sites enforce labels (the compiler errors if you call `transfer` without `from:` and `to:`). But when a function is passed as a value, labels are erased. This keeps the type system simple — 99% of same-typed-param bugs occur at direct call sites, where labels are enforced.
 
-**Numeric literals.** Unadorned integer literals default to `Int`. Unadorned float literals default to `Float`. If context demands a specific size (e.g., assigning to a `U8` field), the literal is checked against the target type's range at compile time (§3.2 *Integer literal range*):
+**Numeric literals.** Unadorned integer literals default to `Int`. Unadorned float literals default to `Float`. If context demands a specific size (e.g., assigning to a `U8` field), the literal is checked against the target type's range at compile time (§3.2 *Integer literal range*, *Float literal value*):
 
 ```blink
 let port: U16 = 8080        // OK: 8080 fits in U16
 let bad: U8 = 300           // error[IntLiteralOutOfRange]: 300 does not fit in U8 (0 to 255)
+let w: F32 = 0.25           // OK: the literal is F32
 ```
 
 #### Divergence and Body Completeness
@@ -7230,7 +7268,7 @@ K ::= N | L | "(" K ")" | "-" K | K op K        op in { + - * / % & | ^ << >> }
 
 This grammar is wider than the negative-literal rule in §3.2. There, `-(-5)` is a call to `Neg` and is not a negative literal. Here, a unary `-` over a tree is a node of the tree, so `-(-128)` at `I8` warns because `-MIN` is out of range. `-128` is a negative literal, a leaf, and E0318 governs it.
 
-`K` is the one definition of a literal tree for this section and for §3.2 *Operator operands*. The operators `& | ^` never give this warning. A shift `<<` or `>>` gives it by the shift rule in §3.2 *Bitwise operations*, which this section does not restate.
+`K` is the one definition of a literal tree for this section and for §3.2 *Operator operands*. §3.2 also lets a float literal stand in `K` where an integer literal stands. A tree at `Float` or `F32` never gives this warning. The operators `& | ^` never give this warning. A shift `<<` or `>>` gives it by the shift rule in §3.2 *Bitwise operations*, which this section does not restate.
 
 The warning reads the tree as written. It checks each operation at the type that the checker gives it. A literal tree in operand position takes its type by §3.2 *Operator operands*.
 
@@ -9529,7 +9567,7 @@ These are the digits of the `F32` text form (§3.6 *Float Text Form*, rule **F32
 
 `x.to_json()` is not `JsonValue.Float(x.to_float())`. For an `F32` `x` that holds 0.1, the widened `Float` is `0.10000000149011612`, and `x.to_json()` holds `0.1`.
 
-`from_json` accepts `JsonValue.Int` and `JsonValue.Float`. It rounds the value to the nearest `F32`, ties to even. A finite value that would round to an infinity is `Err(JsonError)`. `JsonValue.Null` is `Err(JsonError)`, and so is every other variant. `JsonValue` does not change.
+`from_json` accepts `JsonValue.Int` and `JsonValue.Float`. It rounds the value to the nearest `F32`, ties to even. A finite value that would round to an infinity is `Err(JsonError)`. A `JsonValue.Float` holds a `Float`, so a decoded `F32` comes from two roundings, as `to_f32_checked` gives (§3.2 *Float literal value*). `JsonValue.Null` is `Err(JsonError)`, and so is every other variant. `JsonValue` does not change.
 
 ```blink
 @derive(Serialize, Deserialize)
@@ -9537,7 +9575,7 @@ type Layer {
     scale: F32
 }
 
-let a = Layer { scale: F32.from(0.1) }
+let a = Layer { scale: 0.1 }
 let b = json.encode(a)                            // {"scale":0.1}
 let c = a.scale.to_float().display()              // "0.10000000149011612"
 let d = json.decode[Layer]("{\"scale\": 1}")      // Ok(Layer { scale: 1.0 })
