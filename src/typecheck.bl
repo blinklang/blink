@@ -7958,7 +7958,7 @@ fn tc_declared_user_miss(carrier: Int, own_sl: Int, concrete: Int, binds: Map[St
             Blocked(_) => true
             _ => false
         }
-        let has = if blocked { "a bound on its impl of {shown} does not hold" } else if conv != "" { tc_conversion_bound_why(conv, tc_trait_spelling(trait_name), want, concrete) } else if held.impls == 0 { "it has no impl of {shown}" } else { "it implements {tc_trait_heads_text(shown, held.args, want.len())}" }
+        let has = if blocked { "a bound on its impl of {shown} does not hold" } else if conv.is_some() { tc_conversion_bound_why(conv.unwrap(), tc_trait_spelling(trait_name), want, concrete) } else if held.impls == 0 { "it has no impl of {shown}" } else { "it implements {tc_trait_heads_text(shown, held.args, want.len())}" }
         let spelled = tc_trait_spelling(trait_name)
         let mut notes: List[Str] = []
         // A type that has the compiler-known trait this bound's trait shadows looks as if it
@@ -8392,7 +8392,7 @@ fn tc_report_unmet_user_bound(carrier: Int, outer_sl: Int, own_sl: Int, concrete
     let shown = tc_trait_shown(u.trait_name)
     let bound_text = tc_trait_at_text(shown, u.want)
     let conv = tc_std_conversion_trait(tc_trait_node_idx.get(u.trait_name) ?? -1)
-    let has = if conv != "" { tc_conversion_bound_why(conv, tc_trait_spelling(u.trait_name), u.want, concrete) } else if u.held.impls == 0 { "it has no impl of {shown}" } else { "it implements {tc_trait_heads_text(shown, u.held.args, u.want.len())}" }
+    let has = if conv.is_some() { tc_conversion_bound_why(conv.unwrap(), tc_trait_spelling(u.trait_name), u.want, concrete) } else if u.held.impls == 0 { "it has no impl of {shown}" } else { "it implements {tc_trait_heads_text(shown, u.held.args, u.want.len())}" }
     // A type that has the compiler-known trait this bound's trait shadows looks as if it
     // should pass, so the note says why it does not (sections/07 §10.6).
     let spelled = tc_trait_spelling(u.trait_name)
@@ -8535,27 +8535,37 @@ fn tc_bound_holds(at: BoundAtUse, concrete: Int, judge_binders: Bool) -> BoundAn
     BoundAnswer.No(BoundMiss.Unmatched(held))
 }
 
-// "From", "Into" or "TryFrom" when `tr` declares that std trait, else "". Their impls are not
-// all impl blocks (the identity From, and Into through From), so the conversion judge answers
-// for them in place of the impl blocks.
-fn tc_std_conversion_trait(tr: Int) -> Str {
-    if tr == -1 { return "" }
-    let name = node_name(tr)
-    if !(tc_is_conversion_trait(name) || name == "Into") || !tc_decl_in_std(tr) { return "" }
-    name
+// The std conversion traits. Their impls are not all impl blocks (the identity From, and Into
+// through From), so the conversion judge answers for them in place of the impl blocks.
+type ConversionTrait {
+    ConvFrom
+    ConvInto
+    ConvTryFrom
+}
+
+// The conversion trait `tr` declares, when it is the std From, Into or TryFrom.
+fn tc_std_conversion_trait(tr: Int) -> Option[ConversionTrait] {
+    if tr == -1 || !tc_decl_in_std(tr) { return None }
+    match node_name(tr) {
+        "From" => Some(ConversionTrait.ConvFrom)
+        "Into" => Some(ConversionTrait.ConvInto)
+        "TryFrom" => Some(ConversionTrait.ConvTryFrom)
+        _ => None
+    }
 }
 
 // Whether `concrete` can never meet the conversion bound `conv[want]`, whatever its open
 // metavariables become (sections/03c_protocols.md §3c.2): `From[S]` needs a From of S to it or
 // S itself, `Into[U]` needs a From of it to U or U itself, and `TryFrom[S]` needs a TryFrom of
 // S to it. This is the judge a conversion call uses, so a bound and the call it permits agree.
-fn tc_conversion_bound_answer(conv: Str, concrete: Int, want: List[Int]) -> BoundAnswer {
+fn tc_conversion_bound_answer(conv: ConversionTrait, concrete: Int, want: List[Int]) -> BoundAnswer {
     if want.len() != 1 { return BoundAnswer.Open }
     let arg = want.get(0).unwrap()
     // An Into bound holds where the From of the other direction does (§3c.2).
-    let source = if conv == "Into" { concrete } else { arg }
-    let target = if conv == "Into" { arg } else { concrete }
-    let tr = if conv == "Into" { "From" } else { conv }
+    let into = conv == ConversionTrait.ConvInto
+    let source = if into { concrete } else { arg }
+    let target = if into { arg } else { concrete }
+    let tr = if conv == ConversionTrait.ConvTryFrom { "TryFrom" } else { "From" }
     if !tc_conversion_side_judgeable(source) || !tc_conversion_side_judgeable(target) { return BoundAnswer.Open }
     if tc_conversion_never_fits(tr, source, target) { return BoundAnswer.No(BoundMiss.NoConversion) }
     BoundAnswer.Yes
@@ -8564,14 +8574,18 @@ fn tc_conversion_bound_answer(conv: Str, concrete: Int, want: List[Int]) -> Boun
 // Why `concrete` misses the conversion bound `conv[want]`. It names the one impl the judge
 // looked for, since the impl heads the type has leave out the identity From and the
 // From that gives an Into.
-fn tc_conversion_bound_why(conv: Str, spelled: Str, want: List[Int], concrete: Int) -> Str {
-    "there is no `{tc_bound_impl_to_write(conv, spelled, want, concrete)}`"
+fn tc_conversion_bound_why(conv: ConversionTrait, spelled: Str, want: List[Int], concrete: Int) -> Str {
+    "there is no `{tc_bound_impl_to_write(Some(conv), spelled, want, concrete)}`"
 }
 
 // The impl a help line tells the user to write so `concrete` meets `spelled[want]`. Into is
 // never written: its impl comes from a From impl of the other direction (section 3c.2).
-fn tc_bound_impl_to_write(conv: Str, spelled: Str, want: List[Int], concrete: Int) -> Str {
-    if conv == "Into" && want.len() == 1 { return "impl From[{type_to_str(concrete)}] for {type_to_str(want.get(0).unwrap())}" }
+fn tc_bound_impl_to_write(conv: Option[ConversionTrait], spelled: Str, want: List[Int], concrete: Int) -> Str {
+    let into = match conv {
+        Some(c) => c == ConversionTrait.ConvInto
+        None => false
+    }
+    if into && want.len() == 1 { return "impl From[{type_to_str(concrete)}] for {type_to_str(want.get(0).unwrap())}" }
     "impl {tc_trait_at_text(spelled, want)} for {type_to_str(concrete)}"
 }
 
@@ -8585,7 +8599,7 @@ type TraitJudge {
     Surface(row: SurfaceRow)
     // From, Into or TryFrom: the identity From and an Into through a From have no impl block,
     // so tc_conversion_bound_answer judges whether the conversion exists.
-    Conversion(conv: Str)
+    Conversion(conv: ConversionTrait)
     // A std trait whose impls the compiler supplies (derives, Display, the arithmetic traits on
     // the numeric types), which tc_supplied_fact and tc_trait_need model.
     Supplied
@@ -8599,8 +8613,10 @@ fn tc_trait_judge(trait_name: Str, tr: Int) -> TraitJudge {
     if supplied_name && (tr == -1 || tc_decl_in_std(tr)) { return TraitJudge.Supplied }
     let row = tc_surface_row(trait_name, tr)
     if row.kinds.len() > 0 { return TraitJudge.Surface(row) }
-    let conv = tc_std_conversion_trait(tr)
-    if conv != "" { return TraitJudge.Conversion(conv) }
+    match tc_std_conversion_trait(tr) {
+        Some(conv) => { return TraitJudge.Conversion(conv) }
+        None => {}
+    }
     if tr == -1 { return TraitJudge.Undeclared }
     TraitJudge.Impls
 }
