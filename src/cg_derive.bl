@@ -27,7 +27,7 @@ import cg_print.{print_fn, print_fn_decl, print_kops_table, print_kops_table_dec
 import cg_reg.{cg_reg_tid_for_decl, cg_reg_global_decls, cg_reg_module_of}
 import mono.{instance_node_tids, instances}
 import cg_call.{
-    cg_call_element_from_runtime, cg_call_element_to_slot, cg_call_stdlib_declares,
+    cc_is_str_backed_enum_decl, cg_call_element_from_runtime, cg_call_element_to_slot, cg_call_stdlib_declares,
     cg_call_stdlib_symbol, cg_call_equality_fn, cg_call_container_ctor, cg_call_order_sign_helper,
     cg_call_written_method_fn,
 }
@@ -56,7 +56,7 @@ import typecheck.{
 }
 import parser.{
     parser_live_ranges, node_name, node_fields, node_source_module, node_type_params, sublist_get,
-    node_str_val, node_value,
+    node_str_val, node_value, node_int_val,
     sublist_length,
 }
 
@@ -313,7 +313,7 @@ fn variant_cases(decl: Int, tid: Int, slots: List[Int], ints: Str, derive: Str, 
         let slot = slots.get(i).unwrap()
         let vnode = variant_decl_node(decl, slot, i, span)
         if vnode < 0 { return [] }
-        let body = variant_block(tid, slot, derive, acc, span)
+        let body = variant_block(tid, slot, vnode, derive, acc, span)
         if body < 0 { return [] }
         cases.push(ir_const(TYPE_INT, span, ints, c_variant_discriminant(tid, vnode)))
         cases.push(body)
@@ -327,12 +327,12 @@ fn variant_cases(decl: Int, tid: Int, slots: List[Int], ints: Str, derive: Str, 
 // pass an empty name they never read. A derive with no builder here is refused. A last branch
 // that accepted any name would hand one derive another derive's block, which compiles and
 // then answers wrongly.
-fn variant_block(tid: Int, slot: Int, derive: Str, acc: Str, span: Int) -> Int ! Diag.Report {
+fn variant_block(tid: Int, slot: Int, vnode: Int, derive: Str, acc: Str, span: Int) -> Int ! Diag.Report {
     if derive == derive_eq { return eq_variant_block(tid, slot, span) }
     if derive == derive_ord { return cmp_variant_block(tid, slot, span) }
     if derive == derive_debug { return debug_variant_block(tid, slot, span) }
     if derive == derive_hash { return hash_variant_block(tid, slot, acc, span) }
-    if derive == derive_serialize { return ser_variant_block(tid, slot, span) }
+    if derive == derive_serialize { return ser_variant_block(tid, slot, vnode, span) }
     derive_ice(span, "no per-variant block for @derive({derive})")
     -1
 }
@@ -2351,8 +2351,9 @@ fn ser_leaf(j: SerJson, name: Str, value: Int, span: Int) -> SerPart ! Diag.Repo
     SerPart { pre: [], value: v, ok: true }
 }
 
-// to_json answers the value as a JsonValue. A product type is one object, a payload-less
-// enum is one string, and a data-carrying variant is an object whose "type" key names it.
+// to_json answers the value as a JsonValue. A product type is one object, a Str-backed enum
+// is its backing string, and every other enum value is the object {"variant", "fields"}
+// (§3.6.2 *Enums in JSON*).
 fn ser_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     if refused(shape_refusal(decl, tid, derive_serialize), arg) { return }
     let self_spelling = spelling_or_ice(layout_of(tid, Position.Param), node_name(decl), arg)
@@ -2401,6 +2402,8 @@ fn json_variant_name(vnode: Int) -> Str {
     node_name(vnode)
 }
 
+// A payload-less enum is a C enum, so the switch is on the value itself. Each case is the
+// backing string of a Str-backed enum, or the envelope with empty fields of any other.
 fn ser_ordinal_body(decl: Int, tid: Int, j: SerJson, span: Int) -> Int ! Diag.Report {
     let slots = variant_slots(decl)
     if slots.len() == 0 {
@@ -2412,12 +2415,21 @@ fn ser_ordinal_body(decl: Int, tid: Int, j: SerJson, span: Int) -> Int ! Diag.Re
     let unknown = corrupt_tag_block(decl, derive_serialize, span)
     let strs = str_spelling(span)
     if spelling == "" || strs == "" || scrutinee < 0 || unknown < 0 { return -1 }
+    let backed = cc_is_str_backed_enum_decl(decl)
     let mut cases: List[Int] = []
     let mut i = 0
     while i < slots.len() {
         let vnode = variant_decl_node(decl, slots.get(i).unwrap(), i, span)
         if vnode < 0 { return -1 }
-        let text = ser_call(j, "derived_str", [ir_const(TYPE_STR, span, strs, c_str_const(json_variant_name(vnode)))], span)
+        let label = if backed { json_variant_name(vnode) } else { node_name(vnode) }
+        let name = ir_const(TYPE_STR, span, strs, c_str_const(label))
+        let text = if backed {
+            ser_call(j, "derived_str", [name], span)
+        } else {
+            let empty = ser_call(j, "derived_empty_object", [], span)
+            if empty < 0 { return -1 }
+            ser_call(j, "derived_variant", [name, empty], span)
+        }
         if text < 0 { return -1 }
         cases.push(ir_const(tid, span, spelling, c_variant_discriminant(tid, vnode)))
         cases.push(ir_block(span, [ir_return(span, text)]))
@@ -2510,15 +2522,23 @@ fn ser_tagged_body(decl: Int, tid: Int, span: Int) -> Int ! Diag.Report {
     ir_block(span, [ir_switch(span, scrutinee, cases, unknown)])
 }
 
-fn ser_variant_block(tid: Int, slot: Int, span: Int) -> Int ! Diag.Report {
+// A variant's payload names its fields unless the declaration wrote them by position, in
+// which case the parser gave them made-up names that must not reach JSON.
+fn variant_is_positional(vnode: Int) -> Bool {
+    let flds = node_fields(vnode)
+    if flds == -1 || sublist_length(flds) == 0 { return false }
+    node_int_val(vnode) != 1 && node_int_val(sublist_get(flds, 0)) == 1
+}
+
+// {"variant": name, "fields": f}: f is an object keyed by field name, an array for a
+// positional payload, and {} for a unit variant (§3.6.2 *Enums in JSON*).
+fn ser_variant_block(tid: Int, slot: Int, vnode: Int, span: Int) -> Int ! Diag.Report {
     let j = ser_json(span)
     let strs = str_spelling(span)
     if !j.ok || strs == "" { return -1 }
     let vname = tc_evar_name(slot)
-    let tag = ser_leaf(j, "derived_str", ir_const(TYPE_STR, span, strs, c_str_const(vname)), span)
-    if !tag.ok { return -1 }
-    let mut keys = ["type"]
-    let mut parts = [tag]
+    let mut keys: List[Str] = []
+    let mut parts: List[SerPart] = []
     for f in tc_evar_field_slots(slot) {
         let ftid = tc_member_tid_at_instance(tc_evfield_tid(f), tid)
         let fname = tc_evfield_name(f)
@@ -2530,7 +2550,29 @@ fn ser_variant_block(tid: Int, slot: Int, span: Int) -> Int ! Diag.Report {
         keys.push(fname)
         parts.push(part)
     }
-    ser_answer(ser_object(j, keys, parts, span), span)
+    let fields = if variant_is_positional(vnode) { ser_array(j, parts, span) } else { ser_object(j, keys, parts, span) }
+    if !fields.ok { return -1 }
+    let whole = ser_call(j, "derived_variant", [ir_const(TYPE_STR, span, strs, c_str_const(vname)), fields.value], span)
+    if whole < 0 { return -1 }
+    ser_answer(SerPart { pre: fields.pre, value: whole, ok: true }, span)
+}
+
+fn ser_array(j: SerJson, parts: List[SerPart], span: Int) -> SerPart ! Diag.Report {
+    let vtid = make_list_type(j.tid)
+    let vrec = layout_of(vtid, Position.Local)
+    let vs = spelling_or_ice(vrec, "the items of a JSON array", span)
+    if vs == "" { return ser_refused() }
+    let vl = c_mint_local("ja")
+    let mut pre = [ir_let(vtid, span, vs, vl, vrec.slot_form, ir_call_runtime(vtid, span, vs, cg_call_container_ctor(vtid), vrec.slot_form, []))]
+    for part in parts {
+        for s in part.pre { pre.push(s) }
+        let push = list_push_stmt(ir_var_ref(vtid, span, vs, vl, vrec.slot_form), j.tid, part.value, span)
+        if push < 0 { return ser_refused() }
+        pre.push(push)
+    }
+    let value = ser_call(j, "derived_array", [ir_var_ref(vtid, span, vs, vl, vrec.slot_form)], span)
+    if value < 0 { return ser_refused() }
+    SerPart { pre: pre, value: value, ok: true }
 }
 
 // The to_json JsonValue of a built-in value a `T: Serialize` bound reaches. It is the value
@@ -3284,11 +3326,12 @@ fn de_reader_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
             not_built(span, "@derive(Deserialize) on the transparent newtype `{node_name(decl)}`")
             return -1
         }
-        return de_ordinal_body(decl, tid, r, span)
+        if cc_is_str_backed_enum_decl(decl) { return de_ordinal_body(decl, tid, r, span) }
+        return de_tagged_body(decl, tid, r, true, span)
     }
     let k = tc_tid_kind(tc_resolve(tid))
     if k == TyKind.Struct { return de_struct_body(tid, r, span) }
-    if k == TyKind.Enum { return de_tagged_body(decl, tid, r, span) }
+    if k == TyKind.Enum { return de_tagged_body(decl, tid, r, false, span) }
     not_built(span, "@derive(Deserialize) on a {tk_name(k)} type")
     -1
 }
@@ -3296,17 +3339,25 @@ fn de_reader_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
 // One named member of the reader's object node, read into its own local. The local is what
 // the value is built from, so each member is read exactly once.
 fn de_member(r: DeReader, owner_tid: Int, ftid: Int, name: Str, span: Int) -> DeRead ! Diag.Report {
-    let frec = field_layout_of(owner_tid, ftid)
-    if field_refused(frec, name, span) { return de_refused() }
-    let vrec = layout_of(ftid, Position.Local)
-    let vs = spelling_or_ice(vrec, "field `{name}`", span)
     let found = de_call(r, r.opt, "derived_get", [de_node_ref(r, de_node_param(), span), de_str_const(r, name, span)], span)
-    if vs == "" || found < 0 { return de_refused() }
+    if found < 0 { return de_refused() }
+    de_member_from(r, owner_tid, ftid, found, DeSubject { lead: "field", name: name, steps: [DeStep { key: name, index: "" }] }, [], span)
+}
+
+// One member read from the node that `found` answers, with `what` naming it. `before` runs
+// first.
+fn de_member_from(r: DeReader, owner_tid: Int, ftid: Int, found: Int, what: DeSubject, before: List[Int], span: Int) -> DeRead ! Diag.Report {
+    let frec = field_layout_of(owner_tid, ftid)
+    if field_refused(frec, what.name, span) { return de_refused() }
+    let vrec = layout_of(ftid, Position.Local)
+    let vs = spelling_or_ice(vrec, "field `{what.name}`", span)
+    if vs == "" { return de_refused() }
     let node = c_mint_local("jf")
-    let read = de_read(r, ftid, node, DeSubject { lead: "field", name: name, steps: [DeStep { key: name, index: "" }] }, span)
+    let read = de_read(r, ftid, node, what, span)
     if !read.ok { return de_refused() }
     let held = c_mint_local("jv")
-    let mut pre = [ir_let(r.opt, span, r.opt_rec.c_spelling, node, r.opt_rec.slot_form, found)]
+    let mut pre = before
+    pre.push(ir_let(r.opt, span, r.opt_rec.c_spelling, node, r.opt_rec.slot_form, found))
     for s in read.pre { pre.push(s) }
     pre.push(ir_let(ftid, span, vs, held, vrec.slot_form, read.value))
     let value = cg_expr_field_stored(ftid, span, frec, ir_var_ref(ftid, span, vs, held, vrec.slot_form))
@@ -3350,7 +3401,7 @@ fn de_ordinal_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Re
         names.push(json_variant_name(vnode))
         i = i + 1
     }
-    de_name_switch(r, top, text, arms, names, span)
+    de_name_switch(r, top, text, arms, names, false, span)
 }
 
 fn de_names(r: DeReader, local: Str, text: Str, span: Int) -> Int {
@@ -3359,13 +3410,16 @@ fn de_names(r: DeReader, local: Str, text: Str, span: Int) -> Int {
         [held, de_str_const(r, text, span)])
 }
 
-// A data-carrying enum reads its "type" key first: which payload fields exist depends on
-// the variant, so no payload can be read before the variant is known.
-fn de_tagged_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
+// An enum that is not Str-backed reads its "variant" key first: the kind of "fields"
+// depends on the variant, so no payload can be read before the variant is known
+// (§3.6.2 *Enums in JSON*). A payload-less enum (`ordinal`) is a C enum, so each arm
+// answers the value itself.
+fn de_tagged_body(decl: Int, tid: Int, r: DeReader, ordinal: Bool, span: Int) -> Int ! Diag.Report {
     let slots = variant_slots(decl)
-    let top = de_top("the enum", node_name(decl))
+    let type_name = node_name(decl)
+    let top = de_top("the enum", type_name)
     let text = de_try(r, top, TYPE_STR, de_call(r, make_result_type(TYPE_STR, r.jerr), "derived_read_variant",
-        [de_node_ref(r, de_node_param(), span)], span), span)
+        [de_node_ref(r, de_node_param(), span), de_str_const(r, type_name, span)], span), span)
     if !text.ok { return -1 }
     let mut arms: List[Int] = []
     let mut names: List[Str] = []
@@ -3374,18 +3428,20 @@ fn de_tagged_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
         let slot = slots.get(i).unwrap()
         let vnode = variant_decl_node(decl, slot, i, span)
         if vnode < 0 { return -1 }
-        let arm = de_variant_block(tid, slot, vnode, r, span)
+        let arm = de_variant_block(tid, slot, vnode, r, ordinal, type_name, span)
         if arm < 0 { return -1 }
         arms.push(arm)
         names.push(node_name(vnode))
         i = i + 1
     }
-    de_name_switch(r, top, text, arms, names, span)
+    de_name_switch(r, top, text, arms, names, true, span)
 }
 
 // The variant whose JSON name the string `text` holds, as `arms` builds it, or the unknown
 // variant error.
-fn de_name_switch(r: DeReader, top: DeSubject, text: DeRead, arms: List[Int], names: List[Str], span: Int) -> Int ! Diag.Report {
+// `keyed` is true when `text` is the "variant" key of an envelope, whose unknown name is an
+// error under that key, and false for a Str-backed enum's string, an error at the enum.
+fn de_name_switch(r: DeReader, top: DeSubject, text: DeRead, arms: List[Int], names: List[Str], keyed: Bool, span: Int) -> Int ! Diag.Report {
     let name = c_mint_local("js")
     let mut stmts = text.pre
     stmts.push(ir_let(TYPE_STR, span, r.strs, name, str_form(), text.value))
@@ -3394,27 +3450,101 @@ fn de_name_switch(r: DeReader, top: DeSubject, text: DeRead, arms: List[Int], na
         stmts.push(ir_if(span, de_names(r, name, names.get(i).unwrap(), span), arms.get(i).unwrap(), -1))
         i = i + 1
     }
-    let unknown = de_fail(r, top, "unknown enum variant", span)
+    let unknown = de_unknown_name(r, top, name, names, keyed, span)
     if unknown < 0 { return -1 }
     stmts.push(ir_block(span, [unknown]))
     ir_block(span, stmts)
 }
 
-fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
+// The unknown name error. Its message names the rejected text, the enum and every name in
+// declaration order (§3.6.2 *Str-Backed Enums*, and *Enums in JSON*, *Messages*).
+fn de_unknown_name(r: DeReader, top: DeSubject, name: Str, names: List[Str], keyed: Bool, span: Int) -> Int ! Diag.Report {
+    let mut expected = ""
+    for n in names {
+        if expected != "" { expected = expected.concat(", ") }
+        expected = expected.concat("\"{n}\"")
+    }
+    let helper = if keyed { "derived_unknown_variant" } else { "derived_unknown_value" }
+    let e = de_call(r, r.jerr, helper, [
+        ir_var_ref(TYPE_STR, span, r.strs, name, str_form()),
+        de_str_const(r, top.name, span),
+        de_str_const(r, expected, span),
+    ], span)
+    if e < 0 { return -1 }
+    if !keyed { return de_err(r, top, e, span) }
+    de_err(r, de_step(top, top.lead, DeStep { key: "variant", index: "" }), e, span)
+}
+
+// One variant read from the envelope's "fields", whose JSON kind the declaration sets: an
+// array of exactly its item count for a positional payload, else an object. An absent
+// "fields" reads as the empty payload of that kind.
+fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, ordinal: Bool, type_name: Str, span: Int) -> Int ! Diag.Report {
     let spelling = spelling_or_ice(layout_of(tid, Position.Local), node_name(vnode), span)
     if spelling == "" { return -1 }
-    let mut stmts: List[Int] = []
+    let vname = node_name(vnode)
+    let subject = "{type_name}.{vname}"
+    let fields_step = DeStep { key: "fields", index: "" }
+    let fsubject = DeSubject { lead: "the fields of", name: subject, steps: [fields_step] }
+    let positional = variant_is_positional(vnode)
+    let fslots = tc_evar_field_slots(slot)
+    let raw = de_call(r, r.opt, "derived_get", [de_node_ref(r, de_node_param(), span), de_str_const(r, "fields", span)], span)
+    if raw < 0 { return -1 }
+    let checked = if positional {
+        de_call(r, make_result_type(r.opt, r.jerr), "derived_fields_array",
+            [raw, ir_const(TYPE_INT, span, r.ints, "{fslots.len()}LL"), de_str_const(r, subject, span)], span)
+    } else {
+        de_call(r, make_result_type(r.opt, r.jerr), "derived_fields_object", [raw, de_str_const(r, subject, span)], span)
+    }
+    if checked < 0 { return -1 }
+    let fields = de_try(r, fsubject, r.opt, checked, span)
+    if !fields.ok { return -1 }
+    let fnode = c_mint_local("jn")
+    let mut stmts = fields.pre
+    // A unit variant only checks the kind of "fields"; it reads nothing from the node.
+    if fslots.len() > 0 { stmts.push(ir_let(r.opt, span, r.opt_rec.c_spelling, fnode, r.opt_rec.slot_form, fields.value)) }
     let mut payload: List[Int] = []
-    for f in tc_evar_field_slots(slot) {
-        let m = de_member(r, tid, tc_member_tid_at_instance(tc_evfield_tid(f), tid), tc_evfield_name(f), span)
+    let mut i = 0
+    for f in fslots {
+        let ftid = tc_member_tid_at_instance(tc_evfield_tid(f), tid)
+        let fname = tc_evfield_name(f)
+        let m = if positional {
+            de_item(r, tid, ftid, fnode, i, subject, fields_step, span)
+        } else {
+            de_named(r, tid, ftid, fnode, fname, fields_step, span)
+        }
         if !m.ok { return -1 }
         for s in m.pre { stmts.push(s) }
         payload.push(m.value)
+        i = i + 1
     }
-    let member = if payload.len() == 0 { "" } else { c_variant_member_name(tid, node_name(vnode)) }
-    let tag = ir_const(TYPE_INT, span, r.ints, c_variant_discriminant(tid, vnode))
-    let done = de_ok(r, ir_enum_new(tid, span, spelling, vnode, member, tag, payload), span)
+    let value = if ordinal {
+        ir_const(tid, span, spelling, c_variant_discriminant(tid, vnode))
+    } else {
+        let member = if payload.len() == 0 { "" } else { c_variant_member_name(tid, vname) }
+        let tag = ir_const(TYPE_INT, span, r.ints, c_variant_discriminant(tid, vnode))
+        ir_enum_new(tid, span, spelling, vnode, member, tag, payload)
+    }
+    let done = de_ok(r, value, span)
     if done < 0 { return -1 }
     stmts.push(done)
     ir_block(span, stmts)
+}
+
+// A named payload field, read from the "fields" object with the struct steps.
+fn de_named(r: DeReader, tid: Int, ftid: Int, fnode: Str, fname: Str, fields_step: DeStep, span: Int) -> DeRead ! Diag.Report {
+    let found = de_call(r, r.opt, "derived_get", [de_node_ref(r, fnode, span), de_str_const(r, fname, span)], span)
+    if found < 0 { return de_refused() }
+    let what = DeSubject { lead: "field", name: fname, steps: [fields_step, DeStep { key: fname, index: "" }] }
+    de_member_from(r, tid, ftid, found, what, [], span)
+}
+
+// Item `i` of a positional payload. Its error path takes the step `[i]`, read from a local
+// because a path step names the local that holds the index.
+fn de_item(r: DeReader, tid: Int, ftid: Int, fnode: Str, i: Int, subject: Str, fields_step: DeStep, span: Int) -> DeRead ! Diag.Report {
+    let index = c_mint_local("ji")
+    let at = de_call(r, r.opt, "derived_at", [de_node_ref(r, fnode, span), ir_var_ref(TYPE_INT, span, r.ints, index, int_form())], span)
+    if at < 0 { return de_refused() }
+    let what = DeSubject { lead: "item {i} of", name: subject, steps: [fields_step, DeStep { key: "", index: index }] }
+    let set = ir_let(TYPE_INT, span, r.ints, index, int_form(), ir_const(TYPE_INT, span, r.ints, "{i}LL"))
+    de_member_from(r, tid, ftid, at, what, [set], span)
 }

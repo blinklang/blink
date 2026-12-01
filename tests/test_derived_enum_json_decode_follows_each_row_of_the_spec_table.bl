@@ -1,0 +1,130 @@
+// sections/03_types.md §3.6.2 *Enums in JSON*: every row of the decode table, read through
+// a derived from_json, gives the result the spec names for it.
+import std.json
+
+@derive(Serialize, Deserialize, Debug)
+type S { Circle(Float, Float), Named(radius: Float), At { x: Int, y: Int }, Wrap(Int), Dot }
+
+@derive(Serialize, Deserialize, Debug)
+type Color { Red, Green }
+
+@derive(Deserialize, Debug)
+type Mark { Tagged(label: Str?, rank: Int?), Plain }
+
+@derive(Deserialize, Debug)
+type Drawing { shape: S }
+
+// "ok <value>" or "err <path>", so one row reads as one comparison.
+fn s_of(text: Str) -> Str {
+    match json.decode[S](text) {
+        Ok(v) => "ok {v.debug()}"
+        Err(e) => "err {e.path}"
+    }
+}
+
+fn s_message(text: Str) -> Str {
+    match json.decode[S](text) {
+        Ok(v) => "ok {v.debug()}"
+        Err(e) => e.message
+    }
+}
+
+test "extra keys inside fields and beside the envelope are skipped, and key order does not matter" {
+    assert_eq(s_of(#"{"variant":"Named","fields":{"radius":1.5,"extra":1}}"#), "ok Named(1.5)")
+    assert_eq(s_of(#"{"variant":"Named","fields":{"radius":1.5},"extra":1}"#), "ok Named(1.5)")
+    assert_eq(s_of(#"{"fields":{"radius":1.5},"variant":"Named"}"#), "ok Named(1.5)")
+}
+
+test "a unit variant reads an absent fields or any object, and refuses an array" {
+    assert_eq(s_of(#"{"variant":"Dot"}"#), "ok Dot")
+    assert_eq(s_of(#"{"variant":"Dot","fields":{"x":1}}"#), "ok Dot")
+    assert_eq(s_of(#"{"variant":"Dot","fields":[]}"#), "err $.fields")
+}
+
+test "a named variant reads its fields as a struct does, under fields" {
+    assert_eq(s_of(#"{"variant":"Named","fields":{}}"#), "err $.fields.radius")
+    assert_eq(s_of(#"{"variant":"Named"}"#), "err $.fields.radius")
+    assert_eq(s_of(#"{"variant":"Named","fields":null}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Named","fields":[1.5]}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"At","fields":{"y":2,"x":1}}"#), "ok At(1, 2)")
+}
+
+test "a positional variant needs an array of exactly its item count" {
+    assert_eq(s_of(#"{"variant":"Circle","fields":[1.5,2.0]}"#), "ok Circle(1.5, 2.0)")
+    assert_eq(s_of(#"{"variant":"Circle","fields":[1.5]}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Circle","fields":[1.5,2.0,3.0]}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Circle"}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Circle","fields":[1.5,"x"]}"#), "err $.fields[1]")
+    assert_eq(s_of(#"{"variant":"Circle","fields":{"0":1.5,"1":2.0}}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Wrap","fields":7}"#), "err $.fields")
+    assert_eq(s_of(#"{"variant":"Wrap","fields":[7]}"#), "ok Wrap(7)")
+}
+
+test "a fault in variant is an error at the variant key, and the old type shape is one" {
+    assert_eq(s_of(#"{"variant":"Nope","fields":{}}"#), "err $.variant")
+    assert_eq(s_of(#"{"variant":3,"fields":{}}"#), "err $.variant")
+    assert_eq(s_of(#"{"fields":{}}"#), "err $.variant")
+    assert_eq(s_of(#"{"type":"Circle","_0":1.5,"_1":2.0}"#), "err $.variant")
+}
+
+test "a value that is not an object is an error at the enum position" {
+    match json.decode[Color]("\"Green\"") {
+        Ok(_) => assert(false, "a bare string decoded as an enum value")
+        Err(e) => assert_eq(e.path, "$")
+    }
+    assert_eq(s_of("[1]"), "err $")
+    assert_eq(s_of("null"), "err $")
+}
+
+test "a payload-less enum that is not Str-backed reads the envelope" {
+    match json.decode[Color](#"{"variant":"Green","fields":{}}"#) {
+        Ok(c) => assert_eq(c.debug(), "Green")
+        Err(e) => assert(false, e.message)
+    }
+    match json.decode[Color](#"{"variant":"Red"}"#) {
+        Ok(c) => assert_eq(c.debug(), "Red")
+        Err(e) => assert(false, e.message)
+    }
+    match json.decode[Color](#"{"variant":"Red","fields":[]}"#) {
+        Ok(_) => assert(false, "a unit variant read an array")
+        Err(e) => assert_eq(e.path, "$.fields")
+    }
+}
+
+test "a variant whose fields are all optional reads an envelope with no fields" {
+    match json.decode[Mark](#"{"variant":"Tagged"}"#) {
+        Ok(m) => assert_eq(m.debug(), "Tagged(None, None)")
+        Err(e) => assert(false, e.message)
+    }
+}
+
+test "an outer reader adds its own step before the fields path" {
+    match json.decode[Drawing](#"{"shape":{"variant":"Circle","fields":[1.5,"x"]}}"#) {
+        Ok(_) => assert(false, "a Str read as a Float")
+        Err(e) => assert_eq(e.path, "$.shape.fields[1]")
+    }
+}
+
+test "the unknown variant message names the value, the type and every variant in order" {
+    let m = s_message(#"{"variant":"Nope","fields":{}}"#)
+    assert(m.contains("\"Nope\""), m)
+    assert(m.contains("S"), m)
+    assert(m.contains(#""Circle", "Named", "At", "Wrap", "Dot""#), m)
+    assert(m.contains("at $.variant"), m)
+}
+
+test "the item count message gives the expected and found counts" {
+    let short = s_message(#"{"variant":"Circle","fields":[1.5]}"#)
+    assert(short.contains("expected 2 items"), short)
+    assert(short.contains("found 1"), short)
+    assert(short.contains("at $.fields"), short)
+    let absent = s_message(#"{"variant":"Circle"}"#)
+    assert(absent.contains("found 0"), absent)
+    assert(absent.contains("no \"fields\" key"), absent)
+}
+
+test "a one-item positional payload counts its item in the singular" {
+    assert_eq(s_message(#"{"variant":"Wrap"}"#), #"expected 1 item for S.Wrap, found 0 (no "fields" key) at $.fields"#)
+    assert_eq(s_message(#"{"variant":"Wrap","fields":7}"#), "the fields of S.Wrap expected an array of 1 item, got an integer at $.fields")
+    assert_eq(s_message(#"{"variant":"Circle","fields":[1.5]}"#), "expected 2 items for S.Circle, found 1 at $.fields")
+}

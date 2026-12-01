@@ -1350,6 +1350,31 @@ rounded to the nearest `F32`; a finite value too large for `F32` is an error. `U
 `Bytes`, `Range[T]`, `Map`, `Set`, tuples and functions have none: store a `U64` as a `Str`, `Bytes` as `b.to_hex()`, and
 a range as a struct with `start` and `end` fields.
 `None` is `null` and `Some(v)` is `v`. `Ok(v)` is `{"Ok": v}` and `Err(e)` is `{"Err": e}`.
+
+An enum writes a `{"variant": name, "fields": f}` envelope, unless it is Str-backed: then
+it writes its backing string (`Status.Done` with `Done = "done"` writes `"done"`).
+
+```blink
+@derive(Serialize, Deserialize)
+type Shape { Circle(Float, Float), Labeled(radius: Float), At { x: Int, y: Int }, Dot }
+
+@derive(Serialize, Deserialize)
+type Color { Red, Green }
+
+json.encode(Shape.Circle(1.5, 2.0))         // {"variant":"Circle","fields":[1.5,2.0]}
+json.encode(Shape.Labeled(radius: 1.5))     // {"variant":"Labeled","fields":{"radius":1.5}}
+json.encode(Shape.At { x: 1, y: 2 })        // {"variant":"At","fields":{"x":1,"y":2}}
+json.encode(Shape.Dot)                      // {"variant":"Dot","fields":{}}
+json.encode(Color.Green)                    // {"variant":"Green","fields":{}}
+```
+
+A positional payload is an array, also for one value (`[v]`). A value that is not an object
+is an error at `$`. `from_json` skips extra keys
+and does not care about key order. An absent `"fields"` reads as the empty payload of the
+variant's kind, so a positional variant with items is then an error at `$.fields`. A
+missing, non-string or unknown `"variant"` is an error at `$.variant`, the old
+`{"type": ...}` shape included; an unknown name lists every variant. A positional payload
+needs exactly its item count; an item error is at `$.fields[i]`.
 A field declared `T??` is refused, since `None` and `Some(None)` would both be `null`.
 
 `JsonValue` API (`import std.json` and `import std.json.{JsonValue, JsonValueOps, JsonError}`):
