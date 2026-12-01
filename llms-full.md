@@ -214,11 +214,16 @@ type Stat {
 ### Bytes.with_ptr (Bytes ↔ Ptr[U8] alias)
 
 ```blink
-let b = Bytes.zeroed(64)
-b.with_ptr(fn(p) { libc_memcpy(p, src_ptr, 64) })
+@ffi("c", "write")
+fn c_write(fd: I32, buf: Ptr[U8], n: U64) -> I64 ! IO
+
+@trusted(audit: "SEND-ALL")
+fn send_all(fd: I32, data: Bytes) -> I64 ! IO {
+    data.with_ptr(fn(p) -> I64 { c_write(fd, p, data.len().to_u64()) })
+}
 ```
 
-`Bytes.with_ptr(fn(p) { ... })` is the only sanctioned path from a `Bytes` to a `Ptr[U8]`. The closure body pins the buffer and may hold statements; a parser-level no-grow check rejects mutating receiver methods that could relocate the buffer (`E0814` for `push`/`append`/`concat`/`extend`/`clear`/`truncate`/`resize`/`write_*_le/be`), and rejects passing the receiver as an argument (`E0815`). Calling `Bytes.as_ptr()` outside a `with_ptr` closure is rejected with `E0817`.
+`Bytes.with_ptr(fn(p) { ... })` is the only sanctioned path from a `Bytes` to a `Ptr[U8]`. The closure's `p` is a `Ptr[U8]`, so a `with_ptr` call is legal only inside an FFI region: an `@ffi` or `@trusted` fn body, or a `with ffi.scope()` block (§9.1.1). Outside one, the closure is `E0811`. The closure body pins the buffer and may hold statements. A no-grow check rejects a call on the receiver to a method that the `Bytes` table marks *grows*, `push` and the `write_*_le/be` family (`E0814`); `concat` and `slice` return a new `Bytes` and do not grow. Passing the receiver as an argument is `E0815`. Calling `Bytes.as_ptr()` outside a `with_ptr` closure is `E0817`. For plain syscalls, prefer the `std.libc.*_bytes` wrappers, which need no pointer.
 
 ### blink shim init (third-tier FFI escape hatch)
 
@@ -982,7 +987,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.set_u64_le(off, v)` | Result[(), Str] | In-place write unsigned 64-bit little-endian at offset |
 | `.set_i64_be(off, v)` | Result[(), Str] | In-place write signed 64-bit big-endian at offset |
 | `.set_i64_le(off, v)` | Result[(), Str] | In-place write signed 64-bit little-endian at offset |
-| `.with_ptr(fn(p) { ... })` | T | Pin buffer and call closure with `Ptr[U8]` (FFI alias path; no growth allowed inside) |
+| `.with_ptr(fn(p) { ... })` | T | Pin buffer and call closure with `Ptr[U8]` (FFI alias path; only inside an FFI region; no growth allowed inside) |
 
 `Bytes.debug()` is `"Bytes(" + b.to_hex() + ")"`: `Bytes.from_str("hi").debug()` is `Bytes(6869)`, `Bytes.zeroed(2).debug()` is `Bytes(0000)`, empty bytes are `Bytes()`. The text is the same in `@derive(Debug)` fields, in the `debug()` of a `List`, `Option` or `Map`, in traces, and in the `unwrap` and `assert_eq` message of a `Bytes` value. `debug()` never cuts its output (a trace cuts at 200 characters). The text is not source: `Bytes(6869)` is not a call and does not rebuild the value.
 
