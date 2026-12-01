@@ -1,0 +1,122 @@
+// Name resolution records, at each qualified pattern head (`Q.V`, `Q.V(..)`), the type
+// declaration its qualifier reaches: at any depth and in each alternative of an OR-pattern. A
+// bare head and a `Self` head record none: the type at the position decides a bare head (§3.5).
+
+import cg_test_helpers.{cg_probe_compile}
+import parser.{node_count, node_kind, node_name, node_module, node_source_module, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{tc_decl_of, Decl}
+import diagnostics.{Diag}
+
+fn src_pattern_heads() -> Str {
+    #"type Shape {
+    Circle(Int)
+    Square(Int)
+}
+
+type A = Shape
+
+trait Sz {
+    fn sz(self) -> Int
+}
+
+impl Sz for Shape {
+    fn sz(self) -> Int {
+        match self {
+            Self.Circle(r) => r
+            Self.Square(r) => r
+        }
+    }
+}
+
+fn qualified(s: Shape) -> Int {
+    match s {
+        Shape.Circle(r) => r
+        Shape.Square(r) => r * 2
+    }
+}
+
+fn nested(o: Option[Shape]) -> Int {
+    match o {
+        Some(Shape.Circle(_)) | Some(Shape.Square(_)) => 1
+        None => 0
+    }
+}
+
+fn aliased(a: A) -> Int {
+    match a {
+        A.Circle(r) => r
+        A.Square(r) => r
+    }
+}
+
+fn bare(s: Shape) -> Int {
+    match s {
+        Circle(r) => r
+        Square(r) => r
+    }
+}
+
+fn main() {
+    let s = Shape.Circle(1)
+    io.println("{qualified(s)} {nested(Some(s))} {aliased(s)} {bare(s)} {s.sz()}")
+}
+"#
+}
+
+fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The nodes of kind `kind` in the probe's own file that spell `name`.
+fn spelled(kind: NodeKind, name: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if node_kind(i) == kind && node_name(i) == name && is_entry_module_key(node_source_module(i)) {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn decl_of(n: Int) -> Int {
+    match tc_decl_of(n) {
+        Some(Decl.Node(d)) => d
+        _ => -1
+    }
+}
+
+fn the_type(name: Str) -> Int {
+    let decls = spelled(NodeKind.TypeDef, name)
+    assert_eq(decls.len(), 1)
+    let d = decls.get(0).unwrap()
+    assert(is_entry_module_key(node_module(d)))
+    d
+}
+
+test "each qualified pattern head records the type its qualifier names, and a bare or Self head records none" {
+    let _ = build_probe("pattern_head_record_probe", src_pattern_heads())
+    let shape = the_type("Shape")
+    let alias = the_type("A")
+    let heads = spelled(NodeKind.EnumPattern, "Shape")
+    // two arms of `qualified`, and both alternatives of the OR-pattern in `nested`
+    assert_eq(heads.len(), 4)
+    for h in heads { assert_eq(decl_of(h), shape) }
+    let through_alias = spelled(NodeKind.EnumPattern, "A")
+    assert_eq(through_alias.len(), 2)
+    for h in through_alias { assert_eq(decl_of(h), alias) }
+    let selfs = spelled(NodeKind.EnumPattern, "Self")
+    assert_eq(selfs.len(), 2)
+    for h in selfs { assert_eq(decl_of(h), -1) }
+    let bares = spelled(NodeKind.EnumPattern, "Circle")
+    assert_eq(bares.len(), 1)
+    assert_eq(decl_of(bares.get(0).unwrap()), -1)
+}

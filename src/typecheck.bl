@@ -28528,10 +28528,15 @@ type LocalBinders {
     // `Template[E]`. A sub-effect path stays in its row name (tc_row_effect_name); a built-in
     // effect has no declaration and no entry.
     effect_ref: Map[Int, Int]
+    // The type declaration the qualifier of a qualified pattern head (`Q.V`, `Q.V(..)`,
+    // `Q.V { .. }`) resolves to, keyed by the EnumPattern. A bare head has no entry: the type
+    // at its position decides it, not a name in scope (§3.5). `Self`, a type parameter and a
+    // prelude carrier have no declaration and no entry.
+    pattern_ref: Map[Int, Int]
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -28576,6 +28581,10 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if k == NodeKind.HandlerExpr || k == NodeKind.Ident {
         let ed = tc_local_binder.effect_ref.get(node) ?? -1
         if ed >= 0 { return Some(Decl.Node(ed)) }
+    }
+    if k == NodeKind.EnumPattern {
+        let pd = tc_local_binder.pattern_ref.get(node) ?? -1
+        return if pd >= 0 { Some(Decl.Node(pd)) } else { None }
     }
     if k != NodeKind.Ident { return None }
     let b = tc_ident_binder_node(node)
@@ -28871,6 +28880,47 @@ fn nr_resolve_bare_type_decl(name: Str, consuming_mod: Str) -> Int ! Diag.Report
         if hit != -1 { found = hit }
     }
     found
+}
+
+// Records the type the qualifier of the qualified pattern head `pat` resolves to and marks the
+// import it came through, as a type position does. A module qualifier (`m.Type { .. }`) and a
+// qualifier no declaration gives keep no record.
+fn nr_record_pattern_head(pat: Int) ! Diag.Report {
+    let qual = node_name(pat)
+    if node_type_name(pat) == "" || qual == "Self" { return }
+    if (tc_active_tparams.get(qual) ?? 0) > 0 { return }
+    if tc_core_type_alias_target(qual, nr_current_module) != "" {
+        tc_mark_bare_use(qual, -1)
+        return
+    }
+    let decl = nr_resolve_bare_type_decl(qual, nr_current_module)
+    if decl < 0 || node_kind(decl) != NodeKind.TypeDef { return }
+    tc_local_binder.pattern_ref.insert(pat, decl)
+    tc_mark_bare_use(qual, decl)
+}
+
+// The tid of the declaration name resolution recorded for the qualified pattern head `pat`, or
+// -1 when there is no record (not walked, or no declaration in scope) or the declaration has no
+// tid. Callers then read the spelling.
+fn tc_pattern_head_record_tid(pat: Int) -> Int {
+    let d = tc_local_binder.pattern_ref.get(pat) ?? -1
+    if d < 0 { -1 } else { tc_decl_tid(d) }
+}
+
+// The declared type the qualified pattern head `pat` names, as tc_head_decl_tid gives it for
+// the qualifier's spelling.
+fn tc_pattern_head_decl_tid(pat: Int) -> Int {
+    let t = tc_pattern_head_record_tid(pat)
+    if t < 0 { return tc_head_decl_tid(node_name(pat)) }
+    let named = resolve_alias_tid(t)
+    if named < 0 { -1 } else { tc_enum_base_tid(named) }
+}
+
+// The owner of the variants the qualified pattern head `pat` names, as tc_qualifier_owner gives
+// it for the qualifier's spelling.
+fn tc_pattern_qualifier_owner(pat: Int) -> Option[VariantOwner] {
+    let t = tc_pattern_head_record_tid(pat)
+    if t < 0 { tc_qualifier_owner(node_name(pat)) } else { tc_variant_owner_of(resolve_alias_tid(t)) }
 }
 
 // A trait shares the type namespace but is no TypeDef, so a trait in a type position keeps no
@@ -37907,6 +37957,7 @@ fn nr_check_pattern(node: Int, refutable: Bool) ! TypeCheck.Resolve, Diag.Report
 
     if kind == NodeKind.EnumPattern {
         if node_name(node) == "Self" { let _ = nr_refuse_self_outside("Self", node) }
+        nr_record_pattern_head(node)
         let flds_sl = node_fields(node)
         if flds_sl != -1 {
             let is_struct_pat = node_int_val(node)
@@ -51620,8 +51671,8 @@ fn tc_qualifier_tid(qual: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
 
 // The order of checks is the spec's: resolve the qualifier, look the variant up in it, then
 // compare it with the type at the position.
-fn tc_qualified_variant_fault(qual: Str, variant: Str, h: Int, open: Bool) -> PatternFault ! TypeCheck.Resolve, Diag.Report {
-    match tc_qualifier_owner(qual) {
+fn tc_qualified_variant_fault(pat: Int, qual: Str, variant: Str, h: Int, open: Bool) -> PatternFault ! TypeCheck.Resolve, Diag.Report {
+    match tc_pattern_qualifier_owner(pat) {
         Some(q) => {
             if !tc_owner_has_variant(q, variant) { return PatternFault.NoSuchVariant(q) }
             if open { return PatternFault.Clean }
@@ -51657,7 +51708,7 @@ fn tc_pattern_fault(pat: Int, hint: Int) -> PatternFault ! TypeCheck.Resolve, Di
     if k == NodeKind.EnumPattern {
         let qual = node_name(pat)
         let variant = node_type_name(pat)
-        if variant != "" && is_import_module_name(qual) == 0 { return tc_qualified_variant_fault(qual, variant, h, open) }
+        if variant != "" && is_import_module_name(qual) == 0 { return tc_qualified_variant_fault(pat, qual, variant, h, open) }
         if open { return PatternFault.Clean }
         return tc_bare_variant_fault(if variant == "" { qual } else { variant }, h)
     }
@@ -52102,7 +52153,7 @@ fn tc_check_pattern_types(node: Int, subject: Str, poisoned: Bool, refutable: Bo
         let mut variant_enum_tid = -1
         if tname != "" {
             short_name = tname
-            variant_enum_tid = tc_head_decl_tid(vname)
+            variant_enum_tid = tc_pattern_head_decl_tid(node)
         }
         // Peel from the RESOLVED binding hint: a push-built (metavar-pinned) scrutinee holds
         // the carrier as a bound metavar (kind Unknown, inner1 -> the Option/Result solution),
