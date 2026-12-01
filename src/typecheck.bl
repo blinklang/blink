@@ -16424,17 +16424,46 @@ fn tc_check_impl_target_slot(im: Int) ! Diag.Report {
     diag_error_range("RowSlotMismatch", ROW_SLOT_MISMATCH, "`{n}` has no row slot, so it takes no row", line, col, col + n.len(), "remove the row; only a type declared with `[! _]` takes a row in its brackets")
 }
 
+// Read off the parameter's resolved type, not the written name: a `type Handler` in scope
+// takes the name, and is then a plain type.
+fn tc_is_handler_param(p: Int) -> Bool ! State {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(p)))
+    t >= 0 && tc_tid_kind(t) == TyKind.Handler
+}
+
+// Whether `ann` is the whole written type of a parameter of a fn whose row has `_`, the one
+// place a `Handler[E ! _]` may stand. Annotations resolve before any walk of the declarations
+// knows whose parameter it reads, so the node pool is searched. Only a `Handler[E ! _]`
+// annotation asks, so the search is rare.
+fn tc_is_wild_fn_param_ann(ann: Int) -> Bool ! State {
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.FnDef && tc_er_row_wild_site(node_effects(i)) != -1 {
+            let ps = node_params(i)
+            let mut j = 0
+            while ps != -1 && j < sublist_length(ps) {
+                if node_type_ann(sublist_get(ps, j)) == ann { return true }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
 // error[RowSlotMismatch] (E0572): a row on a type with no slot, or a type argument where a
 // slotted type takes its row (§4.15.5). True when the use was a type argument in the slot,
 // which is then this error alone and not also TypeArgArity.
 fn tc_check_row_slot_use(n: Str, core: Str, want: Int, got: Int, ann_node: Int) -> Bool ! Diag.Report {
     if ann_node < 0 || core == "Fn" || node_kind(ann_node) != NodeKind.TypeAnn { return false }
     let row = node_effects(ann_node)
-    // The clause row of a handler type (§4.7.1). `_` there needs the `! _` forwarding of a
-    // handler parameter (§4.15.2), which the checker does not have, so it stays an error.
+    // The clause row of a handler type (§4.7.1). `_` there is the forwarding of a handler
+    // parameter (§4.15.2 rule 1), so it stands only where a caller's row can take it.
     if core == "Handler" && row != -1 {
         if !tc_row_key_has_wild(tc_fn_type_ann_row_key(ann_node)) { return false }
-        diag_error_at("RowSlotMismatch", ROW_SLOT_MISMATCH, "a handler type with the clause row `_` is not supported yet", ann_node, "write the clause row: `Handler[E ! R]`, where `R` is a row such as `IO`")
+        if tc_is_wild_fn_param_ann(ann_node) { return false }
+        diag_error_at("RowSlotMismatch", ROW_SLOT_MISMATCH, "a handler type with the clause row `_` may stand only in a parameter of a fn whose row has `_`", ann_node, "make `Handler[E ! _]` the whole type of a parameter of a fn whose row has `_`, or write the clause row: `Handler[E ! R]`, where `R` is a row such as `IO`")
         return true
     }
     // Neither error is possible: most annotations stop here, before the declaration lookup.
@@ -57268,7 +57297,10 @@ fn tc_er_report_run(program: Int, site: Int, held: List[Str], owner: ErOwner, sh
                 "unhandled effect `{x}` in {tc_er_root_shown(owner)}", site, node_line(site), node_col(site), 0, label,
                 "wrap the call in `with <handler> \{ ... \}` (§4.12)", notes)
         } else {
-            let help = if e == "_" { "add `! _` to `{owner.name}`: the row of the fn value comes from the values that the caller of `{owner.name}` gives it" } else { "add `{x}` to the row of `{owner.name}`" }
+            let help = if e == "_" {
+                let of_what = if tc_tid_kind(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(site)))) == TyKind.Handler { "the clause row of the handler" } else { "the row of the fn value" }
+                "add `! _` to `{owner.name}`: {of_what} comes from the values that the caller of `{owner.name}` gives it"
+            } else { "add `{x}` to the row of `{owner.name}`" }
             diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT,
                 "`{owner.name}` may not perform `{x}`", site, node_line(site), node_col(site), 0, label, help, notes)
             diag_set_last_fix("add effect", x)
@@ -57833,15 +57865,25 @@ fn tc_er_item_stored_closures(item: Int, owner: ErOwner) -> List[Int] ! TypeChec
 // The clause row `R` of a handler item, `Handler[E ! R]` or a Scoped item whose Context is one,
 // is charged to the `with` that installs it (§4.7.1). `held` is the row before this item joins
 // it, so a handler that forwards to its own effect needs an outer handler of it.
-fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+// `left` names the items to the left of `item` in its `with`, which are installed outside it.
+fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str], owner: ErOwner, left: List[Str]) ! TypeCheck.Resolve, Diag.Report {
     if vt < 0 { return }
     let mut ht = tc_resolve(vt)
     if tc_tid_kind(ht) != TyKind.Handler { ht = tc_resolve(resolve_alias_tid(tc_with_binder_tid(vt))) }
     if ht < 0 || tc_tid_kind(ht) != TyKind.Handler { return }
     let key = ty_pool.get(ht).unwrap().row
+    // `_` is opaque here: the `with` is charged `_` as a run of a `! _` fn parameter is, and
+    // the caller of the fn pays the clause row of the handler it gives (§4.15.2 rules 2, 3).
+    if tc_row_key_has_wild(key) {
+        let mut misses: List[ErRunMiss] = []
+        for e in tc_er_handler_clause_row(program, key) { misses.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" }) }
+        let shown = if node_kind(item) == NodeKind.Ident { node_name(item) } else { "" }
+        let head = if shown == "" { "this handler has the clause row" } else { "handler `{shown}` has the clause row" }
+        tc_er_report_run(program, item, held, owner, shown, head, misses)
+        return
+    }
     let row = match tc_fr_key_row(program, key) {
         Some(r) => r
-        // A `_` row is charged by the caller of the fn that takes the handler (§4.15.2).
         None => return
     }
     let mut missing: List[Str] = []
@@ -57866,6 +57908,9 @@ fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str
     if rest.len() == 0 { return }
     let what = if node_kind(item) == NodeKind.Ident { "handler `{node_name(item)}`" } else { "this handler" }
     let label = "{what} performs `{shown.join(", ")}` outside the handler"
+    // The order of the items decides which of them a forward reaches, so the report names
+    // the ones it checked.
+    let left_note: List[Str] = if left.is_empty() { [] } else { ["no item to the left of this one in the `with` provides `{shown.join(", ")}`: {left.join(", ")}"] }
     let before = diag_entry_count()
     if owner.decl == -1 {
         tc_er_report_derived_foreign(item, held, owner, rest, 0)
@@ -57873,15 +57918,16 @@ fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str
         for req in shown {
             diag_error_span_label_at_notes("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION,
                 "`@pure` function `{owner.name}` has the effect `{req}`", item, node_line(item), node_col(item), 0, label,
-                "remove `@pure`, or pass the value in as an argument", [])
+                "remove `@pure`, or pass the value in as an argument", left_note)
         }
     } else if owner.root {
         diag_error_span_label_at_notes("UnhandledEffect", UNHANDLED_EFFECT,
             "unhandled effect `{shown.join(", ")}` in {tc_er_root_shown(owner)}", item, node_line(item), node_col(item), 0, label,
-            "user-declared effects have no root handler; put this `with` inside a `with` that installs a handler of `{shown.join(", ")}` (§4.12)", [])
+            "user-declared effects have no root handler; put this `with` inside a `with` that installs a handler of `{shown.join(", ")}` (§4.12)", left_note)
     } else {
         let declared = if owner.decl >= 0 { tc_er_fn_row(owner.decl) } else { [] }
-        let declares = [if declared.len() > 0 { "function `{owner.name}` declares `{declared.join(", ")}`" } else { "function `{owner.name}` declares no effects" }]
+        let mut declares = left_note
+        declares.push(if declared.len() > 0 { "function `{owner.name}` declares `{declared.join(", ")}`" } else { "function `{owner.name}` declares no effects" })
         diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, "undeclared effect", item, node_line(item), node_col(item), 0, label,
             "add `{shown.join(", ")}` to the `!` list of `{owner.name}`, or put the `with` inside a `with` block that provides it", declares)
         diag_set_last_fix("add effect", shown.join(", "))
@@ -57932,26 +57978,36 @@ fn tc_er_with_row(program: Int, node: Int, held: List[Str], owner: ErOwner, kids
     let mut row = tc_er_row_with(held, "")
     let items = node_handlers(node)
     if items == -1 { return row }
+    let mut left: List[Str] = []
     let mut i = 0
     while i < sublist_length(items) {
         let it = sublist_get(items, i)
         let ik = node_kind(it)
         if ik == NodeKind.Ident && node_name(it) == "arena" {
             row = tc_er_row_with(row, "Arena")
+            left.push("`arena`")
         } else {
             let vn = tc_with_item_value(it)
             tc_er_walk(program, vn, row, owner, kids)
             if owner.hook >= 0 && vn == owner.hook { tc_er_charge_panic_hook(program, vn, row, owner) }
             let vt = resolve_alias_tid(tc_lookup_node_tid(vn))
             tc_er_check_with_item(program, vn, vt, row, owner)
-            tc_er_check_with_handler_row(program, vn, vt, row, owner)
+            tc_er_check_with_handler_row(program, vn, vt, row, owner, left)
             let mut e = tc_tid_handler_effect(vt)
             if e == "" && vt >= 0 { e = tc_tid_handler_effect(resolve_alias_tid(tc_with_binder_tid(vt))) }
             row = tc_er_row_with(row, e)
+            left.push(tc_er_with_item_shown(vn, i, e))
         }
         i = i + 1
     }
     row
+}
+
+// How a note names `with` item `vn`, the `i`th, which handles `e`.
+fn tc_er_with_item_shown(vn: Int, i: Int, e: Str) -> Str {
+    let k = node_kind(vn)
+    let name = if k == NodeKind.Ident { "`{node_name(vn)}`" } else if k == NodeKind.Call && node_kind(node_left(vn)) == NodeKind.Ident { "`{node_name(node_left(vn))}()`" } else { "item {i + 1}" }
+    if e == "" { name } else { "{name} handles `{e}`" }
 }
 
 // The E0505 of a helper call hides the call's effect check, so its fix would add an
@@ -58534,9 +58590,11 @@ fn tc_er_has_wild_fn_param(decl: Int) -> Bool {
     tc_er_any_param(decl, tc_er_param_is_wild_fn)
 }
 
+// A `! _` fn parameter, or a `Handler[E ! _]` one: the call runs the row of the value it
+// gets, a closure's row or a handler's clause row (§4.15.2), so both join one union.
 fn tc_er_param_is_wild_fn(p: Int) -> Bool {
     let ann = node_type_ann(p)
-    ann != -1 && is_fn_type_ann(ann) && tc_er_row_wild_site(node_effects(ann)) != -1
+    ann != -1 && (is_fn_type_ann(ann) || tc_is_handler_param(p)) && tc_er_row_wild_site(node_effects(ann)) != -1
 }
 
 fn tc_er_any_param(decl: Int, pred: fn(Int) -> Bool ! State) -> Bool {
@@ -58759,6 +58817,19 @@ fn tc_fr_key_row(program: Int, key: Str) -> Option[List[Str]] ! TypeCheck.Resolv
         }
     }
     Some(out.sort())
+}
+
+// `_` stays in the list as an effect of its own, so a call charges it like a closure's `_`;
+// a row that cannot be read gives the empty list.
+fn tc_er_handler_clause_row(program: Int, key: Str) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    if !tc_row_key_has_wild(key) { return tc_fr_key_row(program, key) ?? [] }
+    let mut rest: List[Str] = []
+    for part in key.split(", ") {
+        if part != "_" { rest.push(part) }
+    }
+    let mut out = if rest.is_empty() { [] } else { tc_fr_key_row(program, rest.join(", ")) ?? [] }
+    out.push("_")
+    out
 }
 
 fn tc_fr_atom_node(part: Str) -> Int {
@@ -59004,7 +59075,9 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
         // A projected handler is installed whole, so its clause row still runs (§4.7.1).
         if !tc_handler_effects_agree(ty_pool.get(want).unwrap().name, ty_pool.get(got).unwrap().name) && !tc_handler_projects(want, got) { return false }
         let wrow = tc_fr_key_row(program, ty_pool.get(want).unwrap().row)
-        let grow = tc_fr_key_row(program, ty_pool.get(got).unwrap().row)
+        let gkey = ty_pool.get(got).unwrap().row
+        // A `_` clause row fits only a `_` one, as a `! _` fn value fits only a `! _` fn type.
+        let grow = if tc_row_key_has_wild(gkey) { Some(tc_er_handler_clause_row(program, gkey)) } else { tc_fr_key_row(program, gkey) }
         if wrow.is_none() || grow.is_none() { return false }
         let admits = wrow.unwrap()
         let r = grow.unwrap()
@@ -59796,6 +59869,9 @@ fn tc_er_wild_field_read_row(program: Int, read: Int, owner: ErOwner, memo: Map[
 // row of a `_` field it is read from, and the union over the items of a list or tuple literal.
 fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     if v < 0 { return [] }
+    // A handler's type carries its clause row; a projected one keeps it (§4.15.2 rule 4).
+    let vt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    if vt >= 0 && tc_tid_kind(vt) == TyKind.Handler { return tc_er_handler_clause_row(program, ty_pool.get(vt).unwrap().row) }
     let k = node_kind(v)
     if k == NodeKind.ListLit || k == NodeKind.TupleLit {
         let mut out: List[Str] = []
@@ -60095,5 +60171,5 @@ fn tc_er_push_all(out: List[Str], row: List[Str]) {
 // Whether parameter `p` is written `T[! _]`: a type, not a fn type, whose row slot is `_`.
 fn tc_er_param_is_wild_slot(p: Int) -> Bool {
     let ann = node_type_ann(p)
-    ann != -1 && node_kind(ann) == NodeKind.TypeAnn && !is_fn_type_ann(ann) && tc_er_row_wild_site(node_effects(ann)) != -1
+    ann != -1 && node_kind(ann) == NodeKind.TypeAnn && !is_fn_type_ann(ann) && !tc_is_handler_param(p) && tc_er_row_wild_site(node_effects(ann)) != -1
 }

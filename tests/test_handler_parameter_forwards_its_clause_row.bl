@@ -1,0 +1,202 @@
+// A handler parameter may carry `_` in its clause row (§4.15.2, Handler parameters):
+// `Handler[E ! _]` forwards to the caller what the operation bodies of the handler perform,
+// as a `fn() ! _` parameter forwards the row of a closure. The caller is charged one union of
+// the closure rows and the handler clause rows.
+
+import compile_test_helpers
+
+fn audit_src(body: Str) -> Str {
+    let head = #"effect Audit {
+    effect Ops {
+        fn note(m: Str)
+    }
+}
+fn run_job(job: fn() -> () ! _, h: Handler[Audit ! _]) ! _ {
+    with h {
+        job()
+    }
+}
+fn forwarding(tag: Str) -> Handler[Audit ! Audit] {
+    handler Audit {
+        fn note(m: Str) { default.note("{tag} {m}") }
+    }
+}
+fn printing() -> Handler[Audit ! IO.Print] {
+    handler Audit {
+        fn note(m: Str) { io.println("print {m}") }
+    }
+}
+"#
+    "{head}{body}"
+}
+
+test "a closure and a forwarding handler given to one `! _` fn charge the union and run" {
+    let src = audit_src(#"fn nightly() ! IO.Print, Audit {
+    run_job(fn() {
+        io.println("start")
+        audit.note("job")
+    }, forwarding("fwd"))
+}
+fn main() {
+    with handler Audit { fn note(m: Str) { io.println("outer {m}") } } {
+        nightly()
+    }
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "handler_param_union_runs")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "start\nouter fwd job\n")
+}
+
+test "a caller that lacks an effect of the handler clause row is E0500 at the call" {
+    let src = audit_src(#"fn bad_nightly() ! IO.Print {
+    run_job(fn() { io.println("start") }, forwarding("fwd"))
+}
+fn main() {
+    with handler Audit { fn note(_m: Str) { } } {
+        bad_nightly()
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_union_missing")
+    compile_test_helpers.expect_error(out, "E0500", "the handler clause row puts Audit in the union")
+    compile_test_helpers.expect_contains(out, "call to `run_job` needs effect `Audit`, which `bad_nightly` does not declare", "same shape as for a closure")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0500\""), 1)
+}
+
+test "a handler with an empty clause row adds nothing to the union" {
+    let src = audit_src(#"fn quiet() {
+    run_job(fn() { }, handler Audit { fn note(_m: Str) { } })
+}
+fn main() {
+    quiet()
+    io.println("done")
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "handler_param_empty_row")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "done\n")
+}
+
+test "the row is not reduced when the callee handles the effect of the closure" {
+    let src = audit_src(#"fn handled_inside() ! IO.Print {
+    run_job(fn() { audit.note("x") }, printing())
+}
+fn main() {
+    with handler Audit { fn note(_m: Str) { } } {
+        handled_inside()
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_no_subtraction")
+    compile_test_helpers.expect_error(out, "E0500", "the closure row Audit is charged though h handles it")
+    compile_test_helpers.expect_contains(out, "needs effect `Audit.Ops`", "the op the closure performs is the missing effect")
+}
+
+test "a handler parameter is a source of `_` and passes on to another `! _` fn" {
+    let src = audit_src(#"fn install(h: Handler[Audit ! _]) ! _ {
+    with h { audit.note("one") }
+}
+fn pass_on(h: Handler[Audit ! _]) ! _ {
+    install(h)
+}
+fn main() {
+    pass_on(printing())
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "handler_param_source_and_pass_on")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "print one\n")
+}
+
+test "a projected handler keeps its clause row in the union" {
+    let src = audit_src(#"fn install_ops(h: Handler[Audit.Ops ! _]) ! _ {
+    with h { audit.note("p") }
+}
+fn needs_print() {
+    install_ops(printing())
+}
+fn main() {
+    needs_print()
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_projection")
+    compile_test_helpers.expect_error(out, "E0500", "projection to Audit.Ops keeps IO.Print")
+    compile_test_helpers.expect_contains(out, "needs effect `IO.Print`", "IO.Print is the missing effect")
+}
+
+test "a handler parameter with `_` in a fn whose row has no `_` is an error" {
+    let src = audit_src(#"fn closed(h: Handler[Audit ! _]) ! Audit {
+    with h { audit.note("x") }
+}
+fn main() {
+    with handler Audit { fn note(_m: Str) { } } {
+        closed(printing())
+    }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_wild_closed_fn")
+    compile_test_helpers.expect_error(out, "E0572", "the `_` needs a fn whose row has `_`")
+    compile_test_helpers.expect_contains(out, "only in a parameter of a fn whose row has `_`", "the report says where `_` may stand")
+}
+
+test "a handler type with `_` outside a parameter is an error" {
+    let src = audit_src(#"fn make() -> Handler[Audit ! _] ! _ {
+    printing()
+}
+fn main() {
+    let h: Handler[Audit ! _] = printing()
+    with h { audit.note("x") }
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_wild_outside_param")
+    compile_test_helpers.expect_error(out, "E0572", "`_` in a return type or a let is an error")
+    assert_eq(compile_test_helpers.count_of(out, "only in a parameter of a fn whose row has `_`"), 2)
+}
+
+test "a handler with the clause row `_` does not fit a parameter whose clause row is empty" {
+    let src = audit_src(#"fn sandbox(h: Handler[Audit]) {
+    with h { audit.note("x") }
+}
+fn leak(h: Handler[Audit ! _]) ! _ {
+    sandbox(h)
+}
+fn main() {
+    leak(printing())
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_param_wild_into_empty")
+    compile_test_helpers.expect_error(out, "E0300", "a `_` clause row is not empty")
+}
+
+test "a generic fn that takes a handler with a `_` row and a written row builds and runs" {
+    let src = audit_src(#"fn same[T](x: T) -> T { x }
+fn install(h: Handler[Audit ! _]) ! _ {
+    with same(h) { audit.note("wild") }
+}
+fn main() {
+    let p = same(printing())
+    with p { audit.note("row") }
+    install(printing())
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "handler_param_generic_mono")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "print row\nprint wild\n")
+}
+
+test "a with item whose clause row no item to its left provides names the items it checked" {
+    let src = audit_src(#"fn silent() -> Handler[Audit] {
+    handler Audit { fn note(_m: Str) { } }
+}
+fn ordered() {
+    with silent(), printing() { audit.note("x") }
+}
+fn main() {
+    ordered()
+}
+"#)
+    let out = compile_test_helpers.compile_and_capture(src, "handler_with_items_note")
+    compile_test_helpers.expect_error(out, "E0500", "printing() performs IO.Print outside the handler")
+    compile_test_helpers.expect_contains(out, "no item to the left of this one in the `with` provides `IO.Print`: `silent()` handles `Audit`", "the note names the items checked")
+}
