@@ -699,12 +699,57 @@ fn solve_call_binds(ctx: Int, gfn: Int, call_node: Int, lead: List[Int], args_sl
     binds
 }
 
-// One concrete tid per binder of `gfn`, in binder order. A binder the arguments do not
-// reach may still have been minted by typecheck at the call; that is the last source.
-// An unsolved binder is an ICE: the instance cannot be named, so nothing is registered.
+// One concrete tid per binder of `gfn`, in binder order, read from the binders typecheck
+// recorded at the reference: the types it checked the reference at are the instance, so mono
+// solves nothing again. Inside an instance the record's tids name the enclosing body's
+// binders, which the instance's binds substitute. An unsolved binder is an ICE: the instance
+// cannot be named, so nothing is registered. Inside a generic body a type parameter is the
+// answer, and a binder whose type is unknown there leaves the edge out.
 fn binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List[Int] ! Diag.Report {
+    let reading_decl = decl_check.walking >= 0
+    let solved = solved_binder_args(ctx, gfn, call_node, binds)
+    check_own_binders_agree(ctx, gfn, call_node, solved)
+    let out = match recorded_own_binders(ctx, gfn, call_node) {
+        Some(r) => r
+        None => solved
+    }
+    let tparams = node_type_params(gfn)
+    let mut pi = 0
+    while pi < out.len() {
+        let t = out.get(pi).unwrap()
+        if reading_decl && (t < 0 || tid_holds_unknown(t)) { return [] }
+        if !reading_decl && (t < 0 || tid_is_open(t)) {
+            diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                "type parameter `{node_name(sublist_get(tparams, pi))}` of `{node_name(gfn)}` is unsolved at this call", call_node,
+                "typecheck must reject a call it cannot fully type; this is a compiler bug")
+            return []
+        }
+        pi = pi + 1
+    }
+    out
+}
+
+// The own binders typecheck recorded for `gfn` at `node`, under the instance's binds, or None
+// when the record is for no callee or another one. Through a bound, typecheck checks the
+// trait's method and each instance runs an impl's method of that name; their own binders line
+// up by position.
+fn recorded_own_binders(ctx: Int, gfn: Int, node: Int) -> Option[List[Int]] {
+    let rec = tc_binder_record(node)?
+    if rec.decl < 0 { return None }
+    let through_bound = tc_decl_is_trait_method(rec.decl) && node_name(rec.decl) == node_name(gfn)
+    if rec.decl != gfn && !through_bound { return None }
+    if rec.own.len() != sl_len(node_type_params(gfn)) { return None }
+    let mut out: List[Int] = []
+    for t in rec.own { out.push(if t < 0 { t } else { substitute_typevar_tid(tc_tid_resolved(t), ctx_binds(ctx)) }) }
+    Some(out)
+}
+
+// The binders the old solver finds from the reference's types, for the agreement check: the
+// binds from the arguments, then the metavar typecheck minted at the call.
+fn solved_binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List[Int] {
     let tparams = node_type_params(gfn)
     let n = sl_len(tparams)
+    let reading_decl = decl_check.walking >= 0
     let mut out: List[Int] = []
     let mut pi = 0
     while pi < n {
@@ -713,33 +758,22 @@ fn binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List
             Some(bt) => bt
             None => binds.get(node_name(b)) ?? -1
         }
-        // Inside a generic body a type parameter is the answer, so only a type that is still
-        // unsolved asks the mint, and the edge is left out if the mint can not solve it either.
-        let reading_decl = decl_check.walking >= 0
         if t < 0 || (if reading_decl { tid_holds_unknown(t) } else { tid_is_open(t) }) {
             let minted = tc_ret_mint_at(call_node, n, pi)
             if minted >= 0 { t = substitute_typevar_tid(minted, ctx_binds(ctx)) }
         }
-        if reading_decl && (t < 0 || tid_holds_unknown(t)) { return [] }
-        if !reading_decl && (t < 0 || tid_is_open(t)) {
-            diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
-                "type parameter `{node_name(b)}` of `{node_name(gfn)}` is unsolved at this call", call_node,
-                "typecheck must reject a call it cannot fully type; this is a compiler bug")
-            return []
-        }
         out.push(t)
         pi = pi + 1
     }
-    check_own_binders_agree(ctx, gfn, call_node, out)
     out
 }
 
 // ── Agreement with the binder record ───────────────────────────────────────────
 //
-// Mono solves each reference's binders again from the stamped types, and typecheck recorded
-// the binders it checked the reference at. Until mono reads the record, the gate checks that
-// the two agree at each instance (docs/build/resolution-record.md, "Agreement"). Every
-// reference mono instances has a record, so one with none is a compiler bug.
+// Typecheck recorded the binders it checked each reference at, and mono reads them. Until the
+// old solver goes, it solves each reference's binders again from the stamped types, and the
+// gate checks that the two agree at each instance (docs/build/resolution-record.md,
+// "Agreement"). Every reference mono instances has a record, so one with none is a compiler bug.
 
 fn check_own_binders_agree(ctx: Int, gfn: Int, node: Int, solved: List[Int]) ! Diag.Report {
     if !compiler_gates.agreement_checks || decl_check.walking >= 0 { return }
@@ -821,9 +855,27 @@ fn check_binders_agree(ctx: Int, what: Str, owner: Int, node: Int, recorded: Lis
             return
         }
     }
+    let kind = binder_difference_kind(expect, solved)
+    trace.log("blink.binder-record", "differ {what}at node {node}: {kind}")
     diag_ice_at("MonoBinderRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "mono solved the {what}binders of `{node_name(owner)}` as {tid_list_text(solved)}, but typecheck recorded {tid_list_text(expect)} at this reference", node,
+        "mono solved the {what}binders of `{node_name(owner)}` as {tid_list_text(solved)}, but typecheck recorded {tid_list_text(expect)} at this reference ({kind})", node,
         "the two binder solvers must agree; this is a compiler bug")
+}
+
+// Which side leaves a binder open, for the measurement of how the two solvers differ. A
+// record that leaves open what the old solver solved is a typecheck gap, not a mono one.
+fn binder_difference_kind(recorded: List[Int], solved: List[Int]) -> Str {
+    if recorded.len() != solved.len() { return "arity" }
+    let mut kind = "types"
+    for i in 0..solved.len() {
+        let r = recorded.get(i).unwrap()
+        let o = solved.get(i).unwrap()
+        let r_open = r < 0 || tid_is_open(r)
+        let o_open = o < 0 || tid_is_open(o)
+        if r_open && !o_open { return "record-open" }
+        if o_open && !r_open { kind = "solver-open" }
+    }
+    kind
 }
 
 fn tid_list_text(tids: List[Int]) -> Str {
