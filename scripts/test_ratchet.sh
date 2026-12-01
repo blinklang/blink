@@ -348,6 +348,9 @@ check_named_row cg_name_string_compares cg_expr.bl \
 check_named_row typecheck_str_keyed_tables typecheck.bl \
   'let mut tc_new_fact_table: Map[Str, List[Int]] = Map()'
 
+check_named_row typecheck_spelling_use_marks typecheck.bl \
+  '    tc_mark_symbol_used(name)'
+
 # A module global need not be pub to be shared state.
 check_named_row module_let_mut codegen.bl 'let mut em_scratch: Int = 0'
 check_named_row typecheck_module_let_mut typecheck.bl 'let mut tc_walk_depth: Int = 0'
