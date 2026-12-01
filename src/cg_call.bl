@@ -27,7 +27,7 @@ import parser.{
 import ast.{NodeKind, node_kind_name}
 import builtin_effects.{env_op_names, is_builtin_op_root}
 import typecheck.{
-    TyKind, Receiver, tc_receiver_role, tk_name, iterator_route_name, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_receiver_role, tk_name, tc_stdlib_route, StdlibRoute, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_scalar_has_eq, tc_scalar_has_ord, tc_std_trait_built, tc_std_trait_owner, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
@@ -35,7 +35,7 @@ import typecheck.{
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
     tc_evar_field_slots, tc_evfield_name, tc_evfield_tid, tc_member_tid_at_instance,
     tc_struct_field_slots, tc_sfield_name, get_struct_field_tid,
-    tc_names_a_type, tc_is_sealed_list_hof, tc_is_list_generic_adapter, tc_map_generic_adapter, tc_map_generic_adapter_module, tc_list_generic_module, tc_call_user_effect, tc_call_builtin_default, tc_namespace_call_reads_module, tc_handler_effect_root, tc_tid_handler_effect,
+    tc_names_a_type, tc_list_generic_module, tc_call_user_effect, tc_call_builtin_default, tc_namespace_call_reads_module, tc_handler_effect_root, tc_tid_handler_effect,
     tc_lookup_node_tid, tc_unclaimed_call_tid, tc_tid_iter_elem,
     tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_skip_intrinsic, tc_call_is_range_bounds, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
     tc_call_trait, tc_qualified_call_trait, tc_tparam_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_impl_answers_for, tc_builtin_owner_name, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, CONVERSION_IS_IDENTITY, tc_impl_conv_source, tc_call_bound_trait_args, tc_call_bound_args_of,
@@ -53,7 +53,7 @@ import layout.{
     tid_holds_tag_member, spawn_pair_spelling, task_entry_spelling, pool_spelling,
     async_scope_handles_spelling, list_slots_hold_no_pointer,
 }
-import mono.{has_own_binders, instances, instance_for_call, instance_of_poly_method, tid_in_instance, iterator_route_module, mark_instance_named}
+import mono.{has_own_binders, instances, instance_for_call, instance_of_poly_method, tid_in_instance, mark_instance_named}
 import cg_reg.{cg_reg_fn_decls, cg_reg_builtin_op_decl, cg_reg_fns_named, cg_reg_impl_decls, cg_reg_impl_of, cg_reg_tid_for_decl}
 import cname.{
     c_fn_decl_name, c_impl_method_name,
@@ -4099,11 +4099,9 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
     // The sealed List higher-order surface and the Iterator surface are builtin methods too,
     // so they are read here, above the impls, for the same reason as the intrinsic table.
     if kind == TyKind.Iterator && mname == "into_iter" { return lower_expr(obj) }
-    let routed = iterator_route_name(recv_tid, mname)
-    if routed != "" { return cc_iterator_call(node, obj, routed) }
-    if kind == TyKind.List && (cc_names_list_hof(mname) || cc_names_list_generic_adapter(mname)) { return cc_list_hof_call(node, obj, mname) }
+    let route = tc_stdlib_route(recv_tid, mname)
+    if !route.name.is_empty() { return cc_stdlib_route_call(node, obj, route) }
     if kind == TyKind.List && cc_is_list_own_lowering(mname) { return cc_list_own_lowering(node, obj, mname) }
-    if tc_map_generic_adapter(kind, mname) != "" { return cc_map_adapter_call(node, obj, kind, mname) }
     if kind == TyKind.Template { return cc_template_method(node, obj, mname) }
     let primitive = cc_runtime_method(kind, mname)
     if primitive != "" { return cc_lower_runtime_method(node, obj, kind, mname, primitive) }
@@ -6586,112 +6584,38 @@ fn cc_is_list_scan(method: Str) -> Bool {
     table.get(method) ?? false
 }
 
-// The higher-order methods the standard library already has a body for. The list of names
-// is typecheck's, read back from it rather than written out a second time: the surface is
-// sealed, and two spellings of one sealed list could disagree about a member.
-fn cc_names_list_hof(method: Str) -> Bool {
-    tc_is_sealed_list_hof(method) == 1
-}
-
-// These adapters aren't in the sealed HOF table above, so they get their own
-// predicate; mono reads the same one, keeping the two lists from drifting apart.
-fn cc_names_list_generic_adapter(method: Str) -> Bool {
-    tc_is_list_generic_adapter(method) == 1
-}
-
-// The generic a higher-order method stands for. `lib/std/list.bl` declares each of them as
-// an ordinary generic taking the list first, so the receiver is that first parameter and
-// the call is the generic's own, under the instance mono registered for this call site.
-fn cc_list_hof_call(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    let name = "{list_hof_prefix}{method}"
-    // The search is over the one module the method's meaning is written in, for the reason
-    // the intrinsic table gives: a program is free to write its own function under this name,
-    // and the method must keep meaning the standard library's.
-    let decl = cc_stdlib_fn_named(node, tc_list_generic_module(), name)
+// The std generic a built-in method stands for (tc_stdlib_route), under the instance mono
+// registered for this call site. The receiver is the generic's first parameter. The search is
+// over the one module the generic is declared in: a program is free to write its own fn under
+// the name, and the method must keep meaning the standard library's.
+fn cc_stdlib_route_call(node: Int, obj: Int, route: StdlibRoute) -> Int ! Diag.Report {
+    let decl = cc_stdlib_fn_named(node, route.module, route.name)
     if decl == DECL_REFUSED { return -1 }
-    if decl < 0 { return cc_list_hof_no_body(node, method) }
-    // The receiver is the generic's first parameter, so the method takes one fewer argument
-    // than the function does. Typecheck checks the count for some of this family and not the
-    // rest, so it is checked here: a call built short reaches the C compiler, where the error
-    // can no longer name a line of Blink.
+    if decl < 0 { return cc_stdlib_route_no_body(node, route) }
+    // Typecheck checks the count for some of these methods and not the rest, so it is checked
+    // here: a call built short reaches the C compiler, where the error can no longer name a
+    // line of Blink.
     let want = sublist_length(node_params(decl)) - 1
     let given = sublist_length(node_args(node))
-    if want != given { return cc_list_hof_arity_wrong(node, method, want, given) }
+    if want != given { return cc_stdlib_route_arity_wrong(node, route, want, given) }
     cc_declared_call(node, decl, obj)
 }
 
-fn cc_list_hof_arity_wrong(node: Int, method: Str, want: Int, given: Int) -> Int ! Diag.Report {
-    diag_ice_at("ListHofArityWrong", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{method}` over a List takes {want} argument(s), and this call gives {given}", node,
+fn cc_stdlib_route_arity_wrong(node: Int, route: StdlibRoute, want: Int, given: Int) -> Int ! Diag.Report {
+    diag_ice_at("StdlibMethodArityWrong", UNSOLVED_TYPEVAR_AT_CODEGEN,
+        "`{route.name}` takes {want} argument(s) after its receiver, and this call gives {given}", node,
         "typecheck checks a call's argument count before codegen builds it; this is a compiler bug")
     -1
 }
 
-// The standard library is loaded for every program, so the generic behind a sealed method
-// is always declared. Missing means the module the method's meaning lives in was not read,
-// which is a broken build rather than a program this stage can refuse in terms of.
-fn cc_list_hof_no_body(node: Int, method: Str) -> Int ! Diag.Report {
-    diag_ice_at("ListHofBodyNotDeclared", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{method}` over a List stands for `{list_hof_prefix}{method}`, which no loaded module declares", node,
-        "lib/std/list.bl declares the generic every sealed List higher-order method means")
+// Each routed module is a prelude module, so a missing body is a broken build rather than a
+// program this stage can refuse.
+fn cc_stdlib_route_no_body(node: Int, route: StdlibRoute) -> Int ! Diag.Report {
+    diag_ice_at("StdlibMethodBodyNotDeclared", UNSOLVED_TYPEVAR_AT_CODEGEN,
+        "this method stands for `{route.name}`, which module `{route.module}` does not declare", node,
+        "the module declares the generic each routed built-in method means")
     -1
 }
-
-// A method on an Iterator, or `into_iter` on a List, Set or Str, is the std.iter fn mono
-// named for it, with the receiver as its first parameter, as for the List methods above.
-fn cc_iterator_call(node: Int, obj: Int, name: Str) -> Int ! Diag.Report {
-    let decl = cc_stdlib_fn_named(node, iterator_route_module(), name)
-    if decl == DECL_REFUSED { return -1 }
-    if decl < 0 { return cc_iterator_no_body(node, name) }
-    let want = sublist_length(node_params(decl)) - 1
-    let given = sublist_length(node_args(node))
-    if want != given { return cc_iterator_arity_wrong(node, name, want, given) }
-    cc_declared_call(node, decl, obj)
-}
-
-fn cc_iterator_arity_wrong(node: Int, name: Str, want: Int, given: Int) -> Int ! Diag.Report {
-    diag_ice_at("IteratorMethodArityWrong", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{name}` takes {want} argument(s) after its receiver, and this call gives {given}", node,
-        "typecheck checks a call's argument count before codegen builds it; this is a compiler bug")
-    -1
-}
-
-// std.iter is a prelude module, so a missing body is a broken build, as for the List ones.
-fn cc_iterator_no_body(node: Int, name: Str) -> Int ! Diag.Report {
-    diag_ice_at("IteratorMethodBodyNotDeclared", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "this method stands for `{name}`, which no loaded module declares", node,
-        "lib/std/iter.bl declares the generic every Iterator method means")
-    -1
-}
-
-// The receiver is the generic's first parameter, as for the List adapters above.
-fn cc_map_adapter_call(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
-    let callee = tc_map_generic_adapter(kind, method)
-    let decl = cc_stdlib_fn_named(node, tc_map_generic_adapter_module(), callee)
-    if decl == DECL_REFUSED { return -1 }
-    if decl < 0 { return cc_map_adapter_no_body(node, callee) }
-    let want = sublist_length(node_params(decl)) - 1
-    let given = sublist_length(node_args(node))
-    if want != given { return cc_map_adapter_arity_wrong(node, callee, want, given) }
-    cc_declared_call(node, decl, obj)
-}
-
-fn cc_map_adapter_arity_wrong(node: Int, callee: Str, want: Int, given: Int) -> Int ! Diag.Report {
-    diag_ice_at("MapMethodArityWrong", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{callee}` takes {want} argument(s) after its receiver, and this call gives {given}", node,
-        "typecheck checks a call's argument count before codegen builds it; this is a compiler bug")
-    -1
-}
-
-// std.map is a prelude module, so a missing body is a broken build, as for the List ones.
-fn cc_map_adapter_no_body(node: Int, callee: Str) -> Int ! Diag.Report {
-    diag_ice_at("MapMethodBodyNotDeclared", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "this method stands for `{callee}`, which no loaded module declares", node,
-        "lib/std/map.bl declares the generic each routed Map method means")
-    -1
-}
-
-let list_hof_prefix = "list_"
 
 // `join` over an element `str_join` cannot read. The call would hand the runtime a slot
 // holding something other than a string pointer, which it would follow anyway.
