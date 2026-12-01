@@ -1,0 +1,190 @@
+// A removed name of the §3.2 and §4.4 tables (sections/03_types.md *Removed function forms*,
+// sections/04_effects.md *Removed free functions*) is E0504 also when a call names it through a
+// std module (`json.json_parse(s)`) and when an import list names it
+// (`import std.json.{json_parse}`). Each such error has the notes and help of the bare call of
+// the name, and no edit. The compiler looks in the table only when lookup fails, so a module
+// that declares the name, or a user module, gets no row.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry, sqlite_driver_help}
+import compile_test_helpers
+
+// Each row of the tables with a std module that does not declare its name, which the probe
+// calls it through. `json_escape_str` has no row here, since std.str still declares it, and
+// the SQLite driver names go through std.db, since std.db_sqlite still declares them.
+fn rows() -> List[(Str, Str)] {
+    let mut out: List[(Str, Str)] = []
+    for n in ["json_parse", "json_encode", "json_serialize", "json_encode_pretty", "json_encode_indent",
+        "json_get", "json_at", "json_len", "json_key_at", "json_obj_child_at", "json_type", "json_as_str",
+        "json_as_int", "json_as_float", "json_as_bool", "json_as_char", "json_char_fits", "json_char_error",
+        "json_int_fits", "json_int_range_error", "json_new_object", "json_new_array", "json_new_str",
+        "json_new_int", "json_new_float", "json_new_bool", "json_new_null", "json_set", "json_push",
+        "json_remove", "json_clear"] {
+        out.push(("json", n))
+    }
+    for n in ["tcp_accept", "listener_accept", "tcp_read", "tcp_read_all", "tcp_read_bytes", "tcp_write",
+        "tcp_write_bytes", "tcp_set_timeout", "tcp_close", "unix_socket_listen", "unix_socket_connect",
+        "unix_socket_accept", "unix_socket_accept_timeout", "socket_read_line", "socket_write",
+        "unix_socket_close"] {
+        out.push(("net", n))
+    }
+    for n in ["exit", "shell_exec", "process_run", "process_run_with_stdin", "process_spawn",
+        "process_pid_wait", "process_pid_kill", "process_pid_send_signal", "process_exec", "arg_count",
+        "get_arg", "getpid", "time_ms"] {
+        out.push(("process", n))
+    }
+    for n in ["read_file", "write_file", "list_dir", "fs_remove", "file_exists", "is_dir", "file_mtime"] {
+        out.push(("path", n))
+    }
+    for n in ["db_connect", "sqlite_connect", "sqlite_handler"] {
+        out.push(("db", n))
+    }
+    out
+}
+
+// The raw Unix socket names still compile as built-in calls, so a bare call of one has no
+// error to compare with yet. Their qualified and import errors are held to the table text.
+fn bare_call_is_builtin(n: Str) -> Bool {
+    ["unix_socket_listen", "unix_socket_connect", "unix_socket_accept", "unix_socket_accept_timeout",
+        "socket_read_line", "socket_write", "unix_socket_close"].contains(n)
+}
+
+let SOCKETS = "a Unix socket is a value of `std.net`, not a file descriptor number (§4.4.6)"
+
+// The import of std.db loads std.db_sqlite, which still declares the driver names, so a bare
+// call of one finds that declaration and is not a removed-name error.
+fn is_driver_name(n: Str) -> Bool {
+    n == "db_connect" || n == "sqlite_connect" || n == "sqlite_handler"
+}
+
+// The notes and help a bare call of `n` gives, or the text of its table row where the bare
+// call gives another error or none.
+fn check_row_text(src: Str, n: Str, e: DiagEntry) ! IO.Eprint {
+    if is_driver_name(n) {
+        assert_eq(e.notes.len(), 0)
+        assert_eq(e.help, sqlite_driver_help())
+        return
+    }
+    if bare_call_is_builtin(n) {
+        assert(e.notes.len() > 0, "{n} has notes")
+        assert(e.notes.get(0).unwrap().starts_with("`{n}` is not a built-in function; {SOCKETS}"), e.notes.get(0).unwrap())
+        assert(e.help != "", "{n} has a help line")
+        return
+    }
+    let bare = one_error(src, "B:{n}")
+    assert_eq(e.notes, bare.notes)
+    assert_eq(e.help, bare.help)
+}
+
+// For each row: an import of the name, a bare call and a call through the module, each on a
+// line marked with its kind and the name.
+fn probe_src() -> Str {
+    let mut imports = ""
+    let mut calls = ""
+    let mut modules: List[Str] = []
+    for row in rows() {
+        let (m, n) = row
+        if !modules.contains(m) {
+            modules.push(m)
+            imports = imports.concat("import std.{m}\n")
+        }
+        imports = imports.concat("import std.{m}.\{{n}}  // I:{n}\n")
+        calls = calls.concat("    {n}()  // B:{n}\n    let _ = {m}.{n}()  // Q:{n}\n")
+    }
+    "{imports}\nfn calls() \{\n{calls}}\n\nfn main() \{}\n"
+}
+
+let PATH = "build/tc_removed_names_qualified_or_imported_src.bl"
+
+fn line_of(src: Str, marker: Str) -> Int {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().ends_with("// {marker}") { return i + 1 }
+        i = i + 1
+    }
+    -1
+}
+
+fn errors_on(line: Int) -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.severity == "error" && d.line == line { out.push(d) }
+    }
+    out
+}
+
+fn one_error(src: Str, marker: Str) -> DiagEntry ! IO.Eprint {
+    let errs = errors_on(line_of(src, marker))
+    if errs.len() != 1 {
+        io.eprintln("FAIL: want one error on the {marker} line, got {errs.len()}")
+        for e in errs { io.eprintln("  {e.code} {e.message}") }
+    }
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+test "every removed name called through its std module is E0504 with the notes and help of the bare call" {
+    let src = probe_src()
+    let _p = probe(PATH, src)
+    for row in rows() {
+        let (m, n) = row
+        let q = one_error(src, "Q:{n}")
+        assert_eq(q.code, "E0504")
+        assert_eq(q.message, "undefined function `{m}.{n}`")
+        assert_eq(q.col, 13 + m.byte_len() + 1)
+        check_row_text(src, n, q)
+        assert_eq(q.fix_action, "")
+        assert_eq(q.fix_text, "")
+    }
+}
+
+test "every removed name in an import list is E0504 at the listed name with the notes and help of the bare call" {
+    let src = probe_src()
+    let _p = probe(PATH, src)
+    for row in rows() {
+        let (m, n) = row
+        let i = one_error(src, "I:{n}")
+        assert_eq(i.code, "E0504")
+        assert_eq(i.message, "undefined function `{n}`")
+        assert_eq(i.col, "import std.{m}.\{".byte_len() + 1)
+        check_row_text(src, n, i)
+        assert_eq(i.fix_action, "")
+        assert_eq(i.fix_text, "")
+    }
+}
+
+test "an import of a removed name under another name is E0504 at the listed name, and is not also unused" {
+    let src = "import std.json.\{json_parse as jp}  // I:alias\n\nfn main() \{}\n"
+    let _p = probe(PATH, src)
+    let i = one_error(src, "I:alias")
+    assert_eq(i.code, "E0504")
+    assert_eq(i.message, "undefined function `json_parse`")
+    assert_eq(i.col, 18)
+    for d in diag_entries { assert(d.code != "W0602", "the entry has its own error, so it is not also unused") }
+}
+
+fn own_module() -> Str {
+    "pub fn json_parse(s: Str) -> Str \{ s }\npub fn read_file(p: Str) -> Str \{ p }\n"
+}
+
+test "a user module that declares a removed name is called and imported with no error" {
+    let entry = "import own\nimport own.\{read_file}\n\nfn main() \{\n    io.println(own.json_parse(\"1\"))\n    io.println(read_file(\"x\"))\n}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "own", own_module(), "removed_names_own_module")
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a user module that does not declare a removed name keeps the no-member error" {
+    let entry = "import own\n\nfn main() \{\n    let _ = own.tcp_read(1)\n}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "own", own_module(), "removed_names_other_module")
+    compile_test_helpers.expect_error(out, "E0505", "a user module has no row")
+    assert(!out.contains("E0504"), out)
+}
+
+test "the removed std.json node kinds have no row" {
+    let src = "import std.json\n\nfn main() \{\n    io.println(\"\{json.JSON_BOOL}\")  // V:kind\n}\n"
+    let _p = probe(PATH, src)
+    let e = one_error(src, "V:kind")
+    assert_eq(e.code, "E0505")
+    assert_eq(e.message, "no member `JSON_BOOL` on module `json`")
+}

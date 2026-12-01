@@ -1349,28 +1349,30 @@ a range as a struct with `start` and `end` fields.
 `None` is `null` and `Some(v)` is `v`. `Ok(v)` is `{"Ok": v}` and `Err(e)` is `{"Err": e}`.
 A field declared `T??` is refused, since `None` and `Some(None)` would both be `null`.
 
-Low-level JSON API (`import std.json`):
+`JsonValue` API (`import std.json` and `import std.json.{JsonValue, JsonValueOps, JsonError}`):
 
-| Function | Returns | Purpose |
-|----------|---------|---------|
-| `json_parse(input)` | Int | Parse JSON string, returns root node index (-1 on error) |
-| `json_encode(idx)` | Str | Serialize node tree to comblink JSON |
-| `json_encode_pretty(idx)` | Str | Serialize to pretty-printed JSON (2-space indent) |
-| `json_encode_indent(idx, n)` | Str | Serialize to pretty-printed JSON (custom indent width) |
-| `json_type(idx)` | Int | Node type (JSON_NULL/BOOL/INT/FLOAT/STRING/ARRAY/OBJECT) |
-| `json_get(idx, key)` | Int | Get child by key from object (-1 if missing) |
-| `json_at(idx, i)` | Int | Get child by index from array |
-| `json_len(idx)` | Int | Child count of array/object |
-| `json_as_str(idx)` | Str | Extract string value |
-| `json_as_int(idx)` | Int | Extract integer value |
-| `json_new_object()` | Int | Create empty object node |
-| `json_new_array()` | Int | Create empty array node |
-| `json_new_str(s)` | Int | Create string node |
-| `json_new_int(n)` | Int | Create integer node |
-| `json_set(obj, key, val)` | () | Set key-value on object (add or replace) |
-| `json_push(arr, val)` | () | Append value to array |
-| `json_remove(obj, key)` | Int | Remove key from object; returns 1 if removed, else 0 |
-| `json_clear()` | () | Reset all JSON state for next parse |
+```blink
+let v = json.parse(text)?                     // -> Result[JsonValue, JsonError]
+let name = match v.get("name") {              // get(key), at(i) -> Option[JsonValue]
+    Some(f) => f.as_str() ?? ""
+    None => ""
+}
+let out = JsonValue.Object(fields: [("name", JsonValue.Str(value: name))])
+io.println(json.stringify(out))               // compact text; json.pretty(out) indents
+```
+
+| Call | Returns | Purpose |
+|------|---------|---------|
+| `json.parse(s)` | `Result[JsonValue, JsonError]` | Parse JSON text |
+| `json.stringify(v)` / `json.pretty(v)` | `Str` | Compact / indented JSON text |
+| `v.get(key)` / `v.at(i)` | `Option[JsonValue]` | Object entry / array item |
+| `v.len()` / `v.keys()` | `Int` / `List[Str]` | Child count / object keys in order |
+| `v.as_str()` `as_int()` `as_float()` `as_bool()` | `Option[T]` | Read a scalar (`as_float` reads an Int too) |
+| `v.is_null()` `is_str()` `is_int()` ... `is_object()` | `Bool` | Test the variant |
+
+The node-index functions (`json_parse`, `json_get`, `json_new_object`, `json_clear` and the
+rest) and the `JSON_*` kind tags are gone. A call or an import of a `json_*` name is E0504,
+with the `JsonValue` call to write in its place.
 
 ## CLI Argument Parsing (std.args)
 

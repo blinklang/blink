@@ -24359,6 +24359,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     }
 
     tc_check_import_binding_clashes()
+    tc_check_removed_name_imports()
 
     // Build symbol-to-module map for unused import detection
     if types_sl != -1 {
@@ -28669,6 +28670,57 @@ fn tc_check_import_binding_clashes() ! Diag.Report {
     }
 }
 
+// E0504 at each import entry that lists a removed name its std module does not declare
+// (sections/03_types.md *Removed function forms*), with the notes and help of a bare call of
+// it. A call of the name is still its own error, since each needs a change. A module that did
+// not load has its own error.
+fn tc_check_removed_name_imports() ! Diag.Report {
+    for reader in nr_module_names.keys() {
+        if nr_module_names_of(reader).clash.import_stmts.len() == 0 { continue }
+        let r = nr_module_imports_built(reader)
+        let mut found: List[ImportBinding] = []
+        for spelling in r.imports.keys() {
+            for b in r.imports.get(spelling) ?? [] {
+                if b.item == -1 || !b.source_mod.starts_with("std_") { continue }
+                if nr_resolve_decl_in_module(b.source_mod, b.member, 0) != -1 { continue }
+                if tc_module_loaded(b.source_mod) { found.push(b) }
+            }
+        }
+        // The table is keyed by spelling, so put the errors back in source order.
+        let ordered = found.sort_by(fn(a: ImportBinding, b: ImportBinding) -> Ordering {
+            tc_er_source_order(nr_binding_site(a)).cmp(tc_er_source_order(nr_binding_site(b)))
+        })
+        for b in ordered { tc_report_removed_import_entry(b) }
+    }
+}
+
+fn tc_report_removed_import_entry(b: ImportBinding) ! Diag.Report {
+    match tc_removed_name_row(b.member) {
+        Some(row) => {
+            let line = node_line(b.item)
+            let col = node_col(b.item)
+            diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{b.member}`",
+                b.item, line, col, col + b.member.byte_len(), "`{node_str_val(b.stmt)}` has no function `{b.member}`", row.help, row.notes)
+            // The error already says to change the entry, so it is not also called unused.
+            tc_used_modules.insert(b.source_mod, 1)
+        }
+        None => {}
+    }
+}
+
+// A facade such as std.net declares nothing and only re-exports, so it counts as loaded too.
+fn tc_module_loaded(module: Str) -> Bool {
+    match nr_module_names.get(module) {
+        Some(m) => { if m.decls.len() > 0 { return true } }
+        None => {}
+    }
+    let prefix = "{module}:"
+    for key in tc_reexport_source.keys() {
+        if key.starts_with(prefix) { return true }
+    }
+    false
+}
+
 // Each binding of `spelling` in `reader` that names another item than the first binding in
 // source order, paired with that first one. An entry that E1012 took out of the table, or that
 // names nothing, has its own report and takes no part.
@@ -30615,50 +30667,15 @@ pub fn tc_unbound_bare_call_list() -> List[UnboundBareCall] ! State {
     tc_reports.unbound_bare_calls
 }
 
-// E0504 for a call whose bare callee resolves to nothing. A removed free function also says
-// which handle replaces it, and gets the fix that rewrites the callee when the arguments stay.
+// E0504 for a call whose bare callee resolves to nothing. A removed name also says what
+// replaces it, and gets the fix its kind of row allows.
 fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
-    let tcp_method = tc_removed_tcp_fn_method(fn_name)
-    if tcp_method != "" {
-        tc_report_removed_tcp_fn(fn_name, tcp_method, node)
-        return
-    }
-    if tc_is_removed_sqlite_driver_fn(fn_name) {
-        // No fix: the call becomes a `with` block and needs a package, so no edit keeps the meaning.
-        diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, sqlite_driver_help())
-        return
-    }
-    match tc_removed_json_fn(fn_name) {
+    match tc_removed_name_row(fn_name) {
         Some(row) => {
-            // The replacement is a note: each row but a no-code one changes the result type or the
-            // shape of the code. A no-code row may get a delete later, from the body walk, which
-            // knows where the value drops.
             let before = diag_entry_count()
-            diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, row.change,
-                ["`{fn_name}` is not a built-in function; {row.phrase}", row.rewrite])
-            // A program's own fn of the name in another file is the likelier intent than the removed form.
-            if diag_entry_count() > before {
-                tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
-                if row.no_code { tc_reports.delete_if_dropped.insert(node, before) }
-            }
-            return
-        }
-        None => {}
-    }
-    match tc_removed_free_fn(fn_name) {
-        Some(row) => {
-            let mut notes = ["`{fn_name}` is not a built-in function; {row.handle}"]
-            if row.suggestion != "" { notes.push("call `{row.suggestion}` in its place") }
-            let returns = if row.returns == "" { "" } else { " and returns `{row.returns}`" }
-            let help = "`{row.callee}` needs {row.effects} in the effect row{returns}"
-            let before = diag_entry_count()
-            diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, help, notes)
-            // An allowed or deduplicated error records no entry, and the fix must not land on the one before it.
-            if row.suggestion == "" && diag_entry_count() > before {
-                let line = node_line(callee)
-                let col = node_col(callee)
-                diag_set_last_fix_at("replace with", row.callee, line, col, line, col + fn_name.byte_len())
-            }
+            diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, row.help, row.notes)
+            // An allowed or deduplicated error records no entry, and a fix must not land on the one before it.
+            if diag_entry_count() > before { tc_removed_bare_call_fix(fn_name, node, callee, before) }
         }
         None => {
             let before = diag_entry_count()
@@ -30667,6 +30684,69 @@ fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
                 tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
             }
         }
+    }
+}
+
+// The error of a removed name, the same at each site where lookup fails on it: a bare call, a
+// call through a std module qualifier, and an entry of an import list (sections/03_types.md
+// *Removed function forms*, sections/04_effects.md *Removed free functions*). The help and the
+// notes name the replacement; only a bare call gets an edit.
+type RemovedNameRow {
+    help: Str
+    notes: List[Str]
+}
+
+fn tc_removed_name_row(name: Str) -> Option[RemovedNameRow] {
+    let tcp_method = tc_removed_tcp_fn_method(name)
+    if tcp_method != "" {
+        return Some(RemovedNameRow { help: tc_removed_tcp_fn_help(tcp_method), notes: ["a socket is a value, not a file descriptor number: `tcp_connect` gives a `TcpStream`, and `TcpListener.accept` gives a `TcpConn`"] })
+    }
+    // No fix: the call becomes a `with` block and needs a package, so no edit keeps the meaning.
+    if tc_is_removed_sqlite_driver_fn(name) { return Some(RemovedNameRow { help: sqlite_driver_help(), notes: [] }) }
+    match tc_removed_json_fn(name) {
+        // The replacement is a note: each row but a no-code one changes the result type or the
+        // shape of the code.
+        Some(row) => return Some(RemovedNameRow { help: row.change, notes: ["`{name}` is not a built-in function; {row.phrase}", row.rewrite] })
+        None => {}
+    }
+    match tc_removed_free_fn(name) {
+        Some(row) => {
+            let mut notes = ["`{name}` is not a built-in function; {row.handle}"]
+            if row.suggestion != "" { notes.push("call `{row.suggestion}` in its place") }
+            let returns = if row.returns == "" { "" } else { " and returns `{row.returns}`" }
+            Some(RemovedNameRow { help: "`{row.callee}` needs {row.effects} in the effect row{returns}", notes: notes })
+        }
+        None => None
+    }
+}
+
+// The edit of the E0504 at entry `before` for a bare call of a removed name.
+fn tc_removed_bare_call_fix(fn_name: Str, node: Int, callee: Int, before: Int) ! Diag.Report {
+    let tcp_method = tc_removed_tcp_fn_method(fn_name)
+    if tcp_method != "" {
+        tc_removed_tcp_fn_fix(tcp_method, node)
+        return
+    }
+    match tc_removed_json_fn(fn_name) {
+        Some(row) => {
+            // A program's own fn of the name in another file is the likelier intent than the
+            // removed form. A no-code row may get a delete later, from the body walk, which knows
+            // where the value drops.
+            tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
+            if row.no_code { tc_reports.delete_if_dropped.insert(node, before) }
+            return
+        }
+        None => {}
+    }
+    match tc_removed_free_fn(fn_name) {
+        Some(row) => {
+            if row.suggestion == "" {
+                let line = node_line(callee)
+                let col = node_col(callee)
+                diag_set_last_fix_at("replace with", row.callee, line, col, line, col + fn_name.byte_len())
+            }
+        }
+        None => {}
     }
 }
 
@@ -30694,32 +30774,29 @@ fn tc_removed_tcp_fn_method(name: Str) -> Str {
     }
 }
 
-// The fix is a suggestion: the first argument, an `Int` file descriptor or a listener, becomes
-// the receiver, and no name in the file is sure to hold that socket.
-fn tc_report_removed_tcp_fn(fn_name: Str, method: Str, node: Int) ! Diag.Report {
-    let note = "a socket is a value, not a file descriptor number: `tcp_connect` gives a `TcpStream`, and `TcpListener.accept` gives a `TcpConn`"
-    let receiver = if method == "accept" { "listener" } else { "stream" }
-    let help = if method == "accept" {
+fn tc_removed_tcp_fn_help(method: Str) -> Str {
+    if method == "accept" {
         "`TcpListener.accept` needs `Net.Listen` and returns `Result[TcpConn, NetError]` (§4.4.6)"
     } else {
         "`TcpStream.{method}` needs `Net.Connect`; `TcpConn.{method}` needs `Net.Listen` (§4.4.6)"
     }
+}
+
+// The fix is a suggestion: the first argument, an `Int` file descriptor or a listener, becomes
+// the receiver, and no name in the file is sure to hold that socket.
+fn tc_removed_tcp_fn_fix(method: Str, node: Int) ! Diag.Report {
+    let receiver = if method == "accept" { "listener" } else { "stream" }
     let mut rest: List[Str] = []
-    let mut known = true
     let args = node_args(node)
     let n = if args == -1 { 0 } else { sublist_length(args) }
     let mut i = 1
     while i < n {
         let text = tc_written_operand(sublist_get(args, i)).text
-        if text == "" { known = false }
+        if text == "" { return }
         rest.push(text)
         i = i + 1
     }
-    let before = diag_entry_count()
-    diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, help, [note])
-    if known && diag_entry_count() > before {
-        diag_set_last_fix("replace with", "{receiver}.{method}({rest.join(", ")})")
-    }
+    diag_set_last_fix("replace with", "{receiver}.{method}({rest.join(", ")})")
 }
 
 // A builtin type whose name has no call form, unlike Map and Set, and the repair to name for
@@ -37262,7 +37339,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                         // A local or a parameter of the name binds the call, whatever std declares.
                         tc_errors.push("undefined function `{fn_name}`")
                         if tc_removed_json_fn(fn_name).is_some() {
-                            // An import would bind a removed form, so the error names the replacement instead.
+                            // std.str still declares `json_escape_str`, but it is a removed form, so the
+                            // error names the replacement and not the import.
                             tc_report_undefined_fn(fn_name, node, callee)
                         } else {
                             diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, "this stdlib function is not in the prelude — add an explicit import, e.g. import {tc_qualifier_for_module(tc_get_symbol_module(fn_name))}.\{{fn_name}}")
@@ -54664,6 +54742,18 @@ fn tc_report_no_module_member(node: Int, q: Str, member: Str) ! Diag.Report {
         match tc_removed_term_row(node) {
             Some(row) => {
                 tc_report_removed_term_row(node, row, "UnresolvedMethod", UNRESOLVED_METHOD, "no member `{member}` on module `{q}`", start, start + member.byte_len(), "`{q}` has no member `{member}`")
+                return
+            }
+            None => {}
+        }
+    }
+    // A removed name called through a std module is the error of the bare call, with no edit:
+    // the qualifier and the replacement need not agree (sections/03_types.md *Removed function
+    // forms*). A user module of the name keeps the plain render.
+    if node_kind(node) == NodeKind.MethodCall && nr_qualifier_module_in(q, site_module).starts_with("std_") {
+        match tc_removed_name_row(member) {
+            Some(row) => {
+                diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{q}.{member}`", node, node_line(node), start, start + member.byte_len(), "`{q}` has no function `{member}`", row.help, row.notes)
                 return
             }
             None => {}
