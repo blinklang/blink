@@ -13968,7 +13968,7 @@ type ClauseHeader {
 fn tc_user_clause_header(he: Int, op: Str) -> Option[ClauseHeader] ! TypeCheck.Resolve, Diag.Report {
     let eff = tc_handler_effect_at(he)
     let root = tc_handler_effect_root(eff)
-    let ed = tc_effect_decl_named(root)
+    let ed = tc_handler_effect_decl_at(he)
     if ed == -1 { return None }
     let opd = handler_clause_op(ed, eff, root, op)
     if opd == -1 { return None }
@@ -14029,7 +14029,7 @@ fn tc_builtin_clause_header(eff: Str, root: Str, op: Str, m: Int) -> Option[Clau
 fn tc_clause_header(he: Int, op: Str, m: Int) -> Option[ClauseHeader] ! TypeCheck.Resolve, Diag.Report {
     let eff = tc_handler_effect_at(he)
     let root = tc_handler_effect_root(eff)
-    if tc_effect_decl_named(root) != -1 { return tc_user_clause_header(he, op) }
+    if tc_handler_effect_decl_at(he) != -1 { return tc_user_clause_header(he, op) }
     tc_builtin_clause_header(eff, root, op, m)
 }
 
@@ -25152,7 +25152,7 @@ fn tc_row_user_effects(fn_node: Int) -> List[Int] {
     if row == -1 { return out }
     let mut i = 0
     while i < sublist_length(row) {
-        let ed = tc_effect_decl_named(tc_handler_effect_root(tc_row_effect_name(sublist_get(row, i))))
+        let ed = tc_effect_decl_at(sublist_get(row, i))
         if ed != -1 && !out.contains(ed) { out.push(ed) }
         i = i + 1
     }
@@ -26077,7 +26077,7 @@ fn tc_handler_omitted_effects(he: Int) -> List[Str] ! TypeCheck.Resolve, Diag.Re
     let root = tc_handler_effect_root(eff)
     let implemented = partial_handler_implemented(he)
     let mut out: List[Str] = []
-    let ed = tc_effect_decl_named(root)
+    let ed = tc_handler_effect_decl_at(he)
     if ed != -1 {
         let mut missing: List[Int] = []
         if eff == root {
@@ -26235,7 +26235,7 @@ fn handler_clause_op(ed: Int, eff: Str, root: Str, op: Str) -> Int {
 fn handler_clause_param_type_text(he: Int, m: Int, idx: Int) -> Str ! Diag.Report {
     let eff = tc_handler_effect_at(he)
     let root = tc_handler_effect_root(eff)
-    let ed = tc_effect_decl_named(root)
+    let ed = tc_handler_effect_decl_at(he)
     if ed == -1 {
         let sig_idx = builtin_handler_op_sig(root, node_name(m))
         if sig_idx == -1 { return "" }
@@ -26661,7 +26661,7 @@ fn tc_check_partial_handler(he: Int) ! Diag.Report, TypeCheck.Resolve {
     let written = node_name(he)
     let eff = tc_handler_effect_at(he)
     let root = tc_handler_effect_root(eff)
-    let ed = tc_effect_decl_named(root)
+    let ed = tc_handler_effect_decl_at(he)
     if ed == -1 {
         tc_check_partial_builtin_handler(he, eff, root)
         return
@@ -28435,10 +28435,15 @@ type LocalBinders {
     // The trait declaration a trait name resolves to, keyed by the TypeAnn node that spells it
     // (a bound, a supertrait, a trait in a type position) or by the impl whose head names it.
     trait_ref: Map[Int, Int]
+    // The root effect declaration an effect name resolves to, keyed by the node that spells it:
+    // an effect row entry, a handler expression, or the effect argument of `Handler[E]` or
+    // `Template[E]`. A sub-effect path stays in its row name (tc_row_effect_name); a built-in
+    // effect has no declaration and no entry.
+    effect_ref: Map[Int, Int]
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map(), trait_ref: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -28475,9 +28480,14 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
         return None
     }
     if k == NodeKind.TypeAnn {
-        let td = tc_local_binder.type_ref.get(node) ?? (tc_local_binder.trait_ref.get(node) ?? -1)
+        let td = tc_local_binder.type_ref.get(node) ?? (tc_local_binder.trait_ref.get(node) ?? (tc_local_binder.effect_ref.get(node) ?? -1))
         if td >= 0 { return Some(Decl.Node(td)) }
         return None
+    }
+    // A handler head and a row entry (an Ident) name an effect, which is never a value.
+    if k == NodeKind.HandlerExpr || k == NodeKind.Ident {
+        let ed = tc_local_binder.effect_ref.get(node) ?? -1
+        if ed >= 0 { return Some(Decl.Node(ed)) }
     }
     if k != NodeKind.Ident { return None }
     let b = tc_ident_binder_node(node)
@@ -28794,6 +28804,51 @@ fn nr_note_trait_ref(at: Int, decl: Int) {
     let k = node_kind(at)
     if k != NodeKind.TypeAnn && k != NodeKind.ImplBlock { return }
     tc_local_binder.trait_ref.insert(at, decl)
+}
+
+// Records the effect the name at `at` resolves to and marks the import it came through. The
+// declaration is the one the entry's row name (its ident) gives, so the record and the readers
+// that still go by that name agree. A handler head or `Handler[E]` argument has its row name
+// once tc_handler_effect_at has read it.
+fn nr_record_effect_name(at: Int) -> Int {
+    let decl = tc_effect_decl_named(tc_handler_effect_root(tc_row_effect_name(at)))
+    if decl >= 0 && node_kind(decl) == NodeKind.EffectDecl { tc_local_binder.effect_ref.insert(at, decl) }
+    tc_mark_effect_use(node_name(at), decl)
+    decl
+}
+
+// A qualified name uses the import its qualifier names. A bare name that import entries bind
+// uses only the entries that bind it to `decl`, so a namesake alias stays unused. A bare name
+// no entry binds is marked as any other bare name is: nothing for the file's own effect.
+fn tc_mark_effect_use(written: Str, decl: Int) {
+    let head = tc_handler_effect_root(written)
+    if head != written && nr_qualifier_module_here(head) != "" {
+        tc_mark_qualifier_used(head)
+        return
+    }
+    if decl < 0 { return }
+    let binds = nr_module_import_index(nr_current_module).get(head) ?? []
+    if binds.len() == 0 {
+        tc_mark_bare_use(head, decl)
+        return
+    }
+    for b in binds {
+        if b.member != "" && nr_effect_decl_in_module(b.source_mod, b.member, 0) == decl { tc_mark_import_used(b) }
+    }
+}
+
+// The root effect declaration the name at `node` resolves to; -1 for a built-in effect or a
+// name that names none. Before name resolution has read the name, only its spelling can answer.
+fn tc_effect_decl_at(node: Int) -> Int {
+    let d = tc_local_binder.effect_ref.get(node) ?? -1
+    if d >= 0 { return d }
+    tc_effect_decl_named(tc_handler_effect_root(tc_row_effect_name(node)))
+}
+
+// The root effect declaration the handler expression `he` handles, as tc_effect_decl_at.
+fn tc_handler_effect_decl_at(he: Int) -> Int {
+    let _ = tc_handler_effect_at(he)
+    tc_effect_decl_at(he)
 }
 
 // The declaration a bare CALL name reaches. One spelling can name an enum and an arm of that
@@ -35723,8 +35778,11 @@ fn nr_check_type_ann_names(ann_node: Int) ! TypeCheck.Resolve, Diag.Report {
                 // the walk could look in, so it is in scope as the import says.
                 if core == "Template" && tc_effect_context_type(child_name, -1) == -1 && tc_core_alias_target(child_name, nr_current_module) == "" {
                     nr_check_type_ann_names(child)
+                } else if core == "Template" && tc_effect_context_type(child_name, -1) == -1 {
+                    tc_mark_bare_use(child_name, -1)
                 } else {
-                    tc_mark_symbol_used(child_name)
+                    let _ = tc_handler_effect_at(child)
+                    let _ = nr_record_effect_name(child)
                 }
                 i = i + 1
             }
@@ -35767,7 +35825,7 @@ fn nr_check_type_ann_names(ann_node: Int) ! TypeCheck.Resolve, Diag.Report {
             let mut i = 0
             while i < sublist_length(row) {
                 let at = sublist_get(row, i)
-                nr_check_effect_name(node_name(at), at)
+                nr_check_effect_entry(at)
                 i = i + 1
             }
         }
@@ -36362,9 +36420,15 @@ fn nr_check_effect_row(fn_node: Int) ! TypeCheck.Resolve, Diag.Report {
     let mut i = 0
     while i < sublist_length(row) {
         let at = sublist_get(row, i)
-        nr_check_effect_name(node_name(at), at)
+        nr_check_effect_entry(at)
         i = i + 1
     }
+}
+
+// A row entry is checked, then recorded once its row name is known.
+fn nr_check_effect_entry(at: Int) ! TypeCheck.Resolve, Diag.Report {
+    nr_check_effect_name(node_name(at), at)
+    let _ = nr_record_effect_name(at)
 }
 
 fn nr_check_effect_name(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
@@ -37538,6 +37602,10 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     }
 
     if kind == NodeKind.HandlerExpr {
+        if node_name(node) != "" {
+            let _ = tc_handler_effect_at(node)
+            let _ = nr_record_effect_name(node)
+        }
         let methods_sl = node_methods(node)
         if methods_sl != -1 {
             let mut i = 0
