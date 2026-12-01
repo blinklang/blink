@@ -25,7 +25,7 @@ import cname.{
 }
 import cg_print.{print_fn, print_fn_decl, print_kops_table, print_kops_table_decl, print_typedef_blocks}
 import cg_reg.{cg_reg_tid_for_decl, cg_reg_global_decls, cg_reg_module_of}
-import mono.{instance_node_tids, instances}
+import mono.{instance_node_tids, instances, instance_of_type}
 import cg_call.{
     cc_is_str_backed_enum_decl, cg_call_element_from_runtime, cg_call_element_to_slot, cg_call_stdlib_declares,
     cg_call_stdlib_symbol, cg_call_equality_fn, cg_call_container_ctor, cg_call_order_sign_helper,
@@ -36,7 +36,9 @@ import cg_promote.{
     cg_promote_on_demand_queue,
 }
 import cg_expr.{cg_expr_field_value, cg_expr_field_stored, cg_expr_push_pending, cg_expr_option_none, cg_expr_option_wrap,
-    cg_expr_result_ok_wrap, cg_expr_result_err_wrap, x_unbox_payload}
+    cg_expr_result_ok_wrap, cg_expr_result_err_wrap, x_unbox_payload, x_lower_default, cg_expr_pending_count,
+    cg_expr_take_pending}
+import unparse.{type_ann_text}
 import ir.{
     ir_assign, ir_binary, ir_block, ir_call_direct, ir_call_runtime, ir_cast, ir_const,
     ir_field_get, ir_if, ir_let, ir_panic, ir_return, ir_switch, ir_unary, ir_var_ref,
@@ -57,7 +59,7 @@ import typecheck.{
 import parser.{
     parser_live_ranges, node_name, node_fields, node_source_module, node_type_params, sublist_get,
     node_str_val, node_value, node_int_val,
-    sublist_length,
+    sublist_length, node_condition,
 }
 
 // The two members a tagged enum's typedef declares. Member names, not type spellings;
@@ -2815,6 +2817,10 @@ fn str_form() -> SlotForm {
     layout_of(TYPE_STR, Position.Local).slot_form
 }
 
+fn bool_form() -> SlotForm {
+    layout_of(TYPE_BOOL, Position.Local).slot_form
+}
+
 fn ser_text(names: ListWalk, text: Str, span: Int) -> Int {
     ir_const(TYPE_STR, span, names.strs, c_str_const(text))
 }
@@ -2909,10 +2915,15 @@ type DeStep {
 // The member a read names, kept in parts so each reader of it quotes the name its own way:
 // a compile diagnostic as code, the from_json error a program gets at run time as before.
 // `steps` is the path an error from this read takes on its way out of the reader.
+// `absent` names the Bool local that is true when the key of a keyed field was absent, or
+// is "". When it is true, an error from the read is the missing field error `missing`
+// (§3.6.2 *Missing and Extra Keys*): the field type could not read the `null` that stood in.
 type DeSubject {
     lead: Str
     name: Str
     steps: List[DeStep]
+    absent: Str = ""
+    missing: Str = ""
 }
 
 fn de_subject_code(s: DeSubject) -> Str { "{s.lead} `{s.name}`" }
@@ -2924,6 +2935,8 @@ fn de_top(lead: Str, name: Str) -> DeSubject {
     DeSubject { lead: lead, name: name, steps: [] }
 }
 
+// A read below a keyed field reads a node inside a value that was present, so it drops the
+// field's absent flag.
 fn de_step(s: DeSubject, lead: Str, step: DeStep) -> DeSubject {
     // A list is shared, not copied, on assignment; the two arms of a Result start from one
     // subject, so a step pushed onto its list would land on the other arm's path too.
@@ -3058,6 +3071,17 @@ fn de_failed(r: DeReader, rtid: Int, local: Str, span: Int) -> Int {
 // The return of the JsonError `e` from the read `what`. Each step the read took below the
 // reader's node goes onto the error's path, the innermost first.
 fn de_err(r: DeReader, what: DeSubject, e: Int, span: Int) -> Int ! Diag.Report {
+    let read_err = de_err_up(r, what, e, span)
+    if what.absent == "" || read_err < 0 { return read_err }
+    let m = de_call(r, r.jerr, "derived_fail", [de_str_const(r, what.missing, span)], span)
+    if m < 0 { return -1 }
+    let missing_err = de_err_up(r, what, m, span)
+    if missing_err < 0 { return -1 }
+    let absent = ir_var_ref(TYPE_BOOL, span, r.bools, what.absent, bool_form())
+    ir_if(span, absent, ir_block(span, [missing_err]), ir_block(span, [read_err]))
+}
+
+fn de_err_up(r: DeReader, what: DeSubject, e: Int, span: Int) -> Int ! Diag.Report {
     let mut err = e
     let mut i = what.steps.len() - 1
     while i >= 0 {
@@ -3213,7 +3237,9 @@ fn de_read_option(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
     let crec = layout_of(ftid, Position.Local)
     let cs = spelling_or_ice(crec, de_subject_code(what), span)
     if cs == "" { return de_refused() }
-    let read = de_read(r, inner, node, what, span)
+    // The payload is read only from a present node, so it drops the absent flag.
+    let payload = DeSubject { lead: what.lead, name: what.name, steps: what.steps }
+    let read = de_read(r, inner, node, payload, span)
     if !read.ok { return de_refused() }
     let some = cg_expr_option_wrap(ftid, span, read.value)
     let none = cg_expr_option_none(ftid, span, crec)
@@ -3244,8 +3270,11 @@ fn de_read_result(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
         [de_node_ref(r, node, span), de_str_const(r, de_subject_runtime(what), span)], span), span)
     if !arm.ok { return de_refused() }
     let o = c_mint_local("jr")
-    let ok_fill = de_result_arm(r, ftid, ok_tid, node, true, DeSubject { lead: "the Ok value of {what.lead}", name: what.name, steps: what.steps }, o, span)
-    let err_fill = de_result_arm(r, ftid, err_tid, node, false, DeSubject { lead: "the Err value of {what.lead}", name: what.name, steps: what.steps }, o, span)
+    // An arm is read only from a Result node that was present, so neither takes the flag.
+    let ok_what = DeSubject { lead: "the Ok value of {what.lead}", name: what.name, steps: what.steps }
+    let err_what = DeSubject { lead: "the Err value of {what.lead}", name: what.name, steps: what.steps }
+    let ok_fill = de_result_arm(r, ftid, ok_tid, node, true, ok_what, o, span)
+    let err_fill = de_result_arm(r, ftid, err_tid, node, false, err_what, o, span)
     if ok_fill.len() == 0 || err_fill.len() == 0 { return de_refused() }
     let mut pre = arm.pre
     pre.push(ir_let(ftid, span, cs, o, crec.slot_form, -1))
@@ -3330,18 +3359,80 @@ fn de_reader_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Rep
         return de_tagged_body(decl, tid, r, true, span)
     }
     let k = tc_tid_kind(tc_resolve(tid))
-    if k == TyKind.Struct { return de_struct_body(tid, r, span) }
+    if k == TyKind.Struct { return de_struct_body(decl, tid, r, span) }
     if k == TyKind.Enum { return de_tagged_body(decl, tid, r, false, span) }
     not_built(span, "@derive(Deserialize) on a {tk_name(k)} type")
     -1
 }
 
+// The declaration node of the field `name` among `fields` (a node_fields list), or -1.
+fn de_field_decl(fields: Int, name: Str) -> Int {
+    if fields == -1 { return -1 }
+    let mut i = 0
+    while i < sublist_length(fields) {
+        let fd = sublist_get(fields, i)
+        if node_name(fd) == name { return fd }
+        i = i + 1
+    }
+    -1
+}
+
+// A keyed field: the field `fd` of the type `owner`, read from the object entry that
+// `found` answers, by the first step of §3.6.2 *Missing and Extra Keys* that fits. A
+// present key, `null` too, is read. An absent key takes the field's default, lowered anew
+// on each decode. With no default the field type reads `null`, and an error there is the
+// missing field error, which names the type as the declaration writes it.
+fn de_keyed(r: DeReader, owner: Int, owner_tid: Int, ftid: Int, fd: Int, found: Int, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
+    if fd < 0 {
+        derive_ice(span, "{de_subject_code(what)} has no field declaration to read its default and type from")
+        return de_refused()
+    }
+    let entry = c_mint_local("jg")
+    let has = de_call(r, TYPE_BOOL, "derived_found", [de_node_ref(r, entry, span)], span)
+    if has < 0 { return de_refused() }
+    let keep = ir_let(r.opt, span, r.opt_rec.c_spelling, entry, r.opt_rec.slot_form, found)
+    let default = node_condition(fd)
+    if default < 0 {
+        let flag = c_mint_local("ja")
+        let missing = "missing field `{what.name}` ({type_ann_text(node_value(fd))})"
+        let flagged = DeSubject { lead: what.lead, name: what.name, steps: what.steps, absent: flag, missing: missing }
+        let or_null = de_call(r, r.opt, "derived_or_null", [de_node_ref(r, entry, span)], span)
+        if or_null < 0 { return de_refused() }
+        let set = ir_let(TYPE_BOOL, span, r.bools, flag, bool_form(), ir_unary(TYPE_BOOL, span, r.bools, "!", has))
+        return de_member_from(r, owner_tid, ftid, or_null, flagged, [keep, set], span)
+    }
+    let frec = field_layout_of(owner_tid, ftid)
+    if field_refused(frec, what.name, span) { return de_refused() }
+    let vrec = layout_of(ftid, Position.Local)
+    let vs = spelling_or_ice(vrec, "field `{what.name}`", span)
+    if vs == "" { return de_refused() }
+    let node = c_mint_local("jf")
+    let held = c_mint_local("jv")
+    let read = de_read(r, ftid, node, what, span)
+    if !read.ok { return de_refused() }
+    let mark = cg_expr_pending_count()
+    let dv = x_lower_default(owner, default, instance_of_type(owner_tid))
+    let dpre = cg_expr_take_pending(mark)
+    if dv < 0 { return de_refused() }
+    let mut present = [ir_let(r.opt, span, r.opt_rec.c_spelling, node, r.opt_rec.slot_form, de_node_ref(r, entry, span))]
+    for s in read.pre { present.push(s) }
+    present.push(ir_assign(span, ir_var_ref(ftid, span, vs, held, vrec.slot_form), read.value))
+    let mut absent = dpre
+    absent.push(ir_assign(span, ir_var_ref(ftid, span, vs, held, vrec.slot_form), dv))
+    let if_has = ir_if(span, has, ir_block(span, present), ir_block(span, absent))
+    let pre = [keep, ir_let(ftid, span, vs, held, vrec.slot_form, -1), if_has]
+    let value = cg_expr_field_stored(ftid, span, frec, ir_var_ref(ftid, span, vs, held, vrec.slot_form))
+    if value < 0 { return de_refused() }
+    DeRead { pre: pre, value: value, ok: true }
+}
+
 // One named member of the reader's object node, read into its own local. The local is what
 // the value is built from, so each member is read exactly once.
-fn de_member(r: DeReader, owner_tid: Int, ftid: Int, name: Str, span: Int) -> DeRead ! Diag.Report {
+fn de_member(r: DeReader, decl: Int, owner_tid: Int, ftid: Int, name: Str, span: Int) -> DeRead ! Diag.Report {
     let found = de_call(r, r.opt, "derived_get", [de_node_ref(r, de_node_param(), span), de_str_const(r, name, span)], span)
     if found < 0 { return de_refused() }
-    de_member_from(r, owner_tid, ftid, found, DeSubject { lead: "field", name: name, steps: [DeStep { key: name, index: "" }] }, [], span)
+    let what = DeSubject { lead: "field", name: name, steps: [DeStep { key: name, index: "" }] }
+    de_keyed(r, decl, owner_tid, ftid, de_field_decl(node_fields(decl), name), found, what, span)
 }
 
 // One member read from the node that `found` answers, with `what` naming it. `before` runs
@@ -3365,13 +3456,19 @@ fn de_member_from(r: DeReader, owner_tid: Int, ftid: Int, found: Int, what: DeSu
     DeRead { pre: pre, value: value, ok: true }
 }
 
-fn de_struct_body(tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
+// A struct reads its fields only from an object (§3.6.2 *Type Mapping*). So a struct does
+// not read `null`, and an absent struct field with no default is a missing field.
+fn de_struct_body(decl: Int, tid: Int, r: DeReader, span: Int) -> Int ! Diag.Report {
     let spelling = spelling_or_ice(layout_of(tid, Position.Local), "the value from_json builds", span)
     if spelling == "" { return -1 }
-    let mut stmts: List[Int] = []
+    let top = de_top("the struct", node_name(decl))
+    let object = de_try(r, top, TYPE_BOOL, de_call(r, make_result_type(TYPE_BOOL, r.jerr), "derived_read_object",
+        [de_node_ref(r, de_node_param(), span), de_str_const(r, node_name(decl), span)], span), span)
+    if !object.ok { return -1 }
+    let mut stmts: List[Int] = object.pre
     let mut values: List[Int] = []
     for slot in tc_struct_field_slots(tid) {
-        let m = de_member(r, tid, tc_member_tid_at_instance(tc_sfield_tid(slot), tid), tc_sfield_name(slot), span)
+        let m = de_member(r, decl, tid, tc_member_tid_at_instance(tc_sfield_tid(slot), tid), tc_sfield_name(slot), span)
         if !m.ok { return -1 }
         for s in m.pre { stmts.push(s) }
         values.push(m.value)
@@ -3510,7 +3607,7 @@ fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, ordinal: Bool,
         let m = if positional {
             de_item(r, tid, ftid, fnode, i, subject, fields_step, span)
         } else {
-            de_named(r, tid, ftid, fnode, fname, fields_step, span)
+            de_named(r, vnode, tid, ftid, fnode, fname, fields_step, span)
         }
         if !m.ok { return -1 }
         for s in m.pre { stmts.push(s) }
@@ -3530,12 +3627,14 @@ fn de_variant_block(tid: Int, slot: Int, vnode: Int, r: DeReader, ordinal: Bool,
     ir_block(span, stmts)
 }
 
-// A named payload field, read from the "fields" object with the struct steps.
-fn de_named(r: DeReader, tid: Int, ftid: Int, fnode: Str, fname: Str, fields_step: DeStep, span: Int) -> DeRead ! Diag.Report {
+// A named payload field, read from the "fields" object with the struct steps. A variant
+// field has no default (§3.4), so an absent key takes only the `null` step.
+fn de_named(r: DeReader, vnode: Int, tid: Int, ftid: Int, fnode: Str, fname: Str, fields_step: DeStep, span: Int) -> DeRead ! Diag.Report {
     let found = de_call(r, r.opt, "derived_get", [de_node_ref(r, fnode, span), de_str_const(r, fname, span)], span)
     if found < 0 { return de_refused() }
     let what = DeSubject { lead: "field", name: fname, steps: [fields_step, DeStep { key: fname, index: "" }] }
-    de_member_from(r, tid, ftid, found, what, [], span)
+    // No default to lower, so no owner declaration to lower it against.
+    de_keyed(r, -1, tid, ftid, de_field_decl(node_fields(vnode), fname), found, what, span)
 }
 
 // Item `i` of a positional payload. Its error path takes the step `[i]`, read from a local

@@ -1391,6 +1391,34 @@ missing, non-string or unknown `"variant"` is an error at `$.variant`, the old
 `{"type": ...}` shape included; an unknown name lists every variant. A positional payload
 needs exactly its item count; an item error is at `$.fields[i]`.
 A field declared `T??` is refused, since `None` and `Some(None)` would both be `null`.
+To tell an absent key from a clear, declare your own `type Patch[T] { Keep, Clear, Replace(value: T) }`
+with `@derive(Deserialize)` and write the field as `name: Patch[Str] = Patch.Keep`. An absent key
+is then `Keep`, and `{"variant": "Clear"}` is `Clear`; a `null` is an error, as for any enum.
+
+`from_json` fills each struct field by the first rule that fits:
+
+1. The key is present: the field type reads its value. A present `null` is not absent, so
+   the default does not apply: `nickname: Str? = Some("anon")` reads `null` as `None`.
+2. The key is absent and the field has a default: the field takes the default, a new value
+   on each decode.
+3. The key is absent and there is no default: the field type reads `null`. An option gives
+   `None`; any type that refuses `null` gives the error
+   ``missing field `id` (Int) at $.id``, with the type as the declaration writes it
+   (`(T)` for `v: T`, at each instance).
+
+```blink
+@derive(Deserialize)
+type UserUpdate { id: Int, name: Str?, tags: List[Str] = [] }
+
+json.decode[UserUpdate]("{\"id\": 1}")       // Ok: name is None, tags is []
+json.decode[UserUpdate]("{\"name\": \"A\"}") // Err: missing field `id` (Int) at $.id
+```
+
+A key that names no field is skipped, so a typo such as `"nmae"` leaves an option field
+`None` with no error. A derived reader cannot require a key and also take `null` for it: a
+field type that reads `null` also fills an absent key. A struct reads only
+an object, so an absent struct field with no default is a missing field. The fields of a
+named variant follow the same rules under `$.fields` (a variant field has no default).
 
 `JsonValue` API (`import std.json` and `import std.json.{JsonValue, JsonValueOps, JsonError}`):
 
