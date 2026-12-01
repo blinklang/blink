@@ -197,7 +197,7 @@ Write the new spec content into the appropriate `sections/*.md` file:
 - Blink code examples follow all syntax rules.
 - Cross-reference other sections where relevant (e.g., "see §3.6 for trait resolution").
 - If a new subsection number is needed, use the next available number in that section.
-- Do not edit `llms.md` or `llms-full.md`. They tell users and agents what the compiler does now, so a rule goes there when its implementation lands. A spec commit changes only `sections/`, `decisions/`, `DECISIONS.md` and `ERROR_CATALOG.md`. Put the `llms*.md` text the change needs in the implementation ticket (Step 10).
+- Do not edit `llms.md`, `llms-full.md` or `ERROR_CATALOG.md`. The llms files tell users and agents what the compiler does now, so a rule goes there when its implementation lands. `ERROR_CATALOG.md` generates `src/diag_catalog.bl`, so a catalog change is impl work (a renamed or new row turns `task ci` red in a spec-only commit). A spec commit changes only `sections/`, `decisions/` and `DECISIONS.md`. Put the `llms*.md` text and the catalog diff the change needs in the implementation ticket (Step 10).
 
 ## Step 10: Update Tracking Files
 
