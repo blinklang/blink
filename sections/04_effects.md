@@ -156,9 +156,14 @@ effect Env {
 }
 
 @handle_all            // a handler implements every primitive operation (§4.7.1)
-effect Time {
-    effect Read       // read the wall clock and the monotonic clock
-    effect Sleep      // sleep / delay execution
+effect Time {          // the types and the operations are in §3.2.3
+    effect Read {     // read the wall clock and the monotonic clock
+        fn read() -> Instant
+        fn monotonic() -> Monotonic
+    }
+    effect Sleep {    // sleep / delay execution
+        fn sleep(d: Duration)
+    }
 }
 
 @handle_all
