@@ -1,0 +1,697 @@
+// A pub fn or a method of a trait impl that touches module state declares `State`
+// in its row (UndeclaredModuleState, E0552, sections/04_effects.md §4.16.1). A private fn,
+// a closure, a test block, `main` and a trait default body need no row.
+
+import std.fs
+import std.process
+
+fn has(out: Str, needle: Str, label: Str) {
+    assert(out.contains(needle), "{label}: want `{needle}` in:\n{out}")
+}
+
+fn lacks(out: Str, needle: Str, label: Str) {
+    assert(!out.contains(needle), "{label}: want no `{needle}` in:\n{out}")
+}
+
+fn state_check(source: Str, tag: Str) -> Str ! FS.Write, FS.Delete, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, source).unwrap()
+    let r = process.run("sh", ["-c", "build/blinkc {path} /dev/null 2>&1; echo exit=$?"]).unwrap()
+    let _ = fs.delete(path)
+    r.out
+}
+
+let HEAD = "error[UndeclaredModuleState]: "
+
+// The head of the error for the fn `name` at `at`.
+fn head(name: Str, at: Str) -> Str {
+    "{HEAD}`{name}` touches module state but does not declare `State`\n  --> {at}"
+}
+
+test "the check names a pub fn that reads a module let mut" {
+    let out = state_check(#"let mut count = 0
+
+pub fn current() -> Int { count }
+
+fn main() {
+    let _ = current()
+}
+"#, "state_undeclared_read")
+    has(out, head("current", "build/state_undeclared_read.bl:3:8"), "the error names the fn and where it is")
+    has(out, "reads `count` at build/state_undeclared_read.bl:3:27", "the error names the read and where it is")
+    lacks(out, "writes `count`", "a read is no write")
+    has(out, "exit=1", "the check fails")
+}
+
+test "the check names a pub fn that writes a module let mut, and calls it a write" {
+    let out = state_check(#"let mut count = 0
+
+pub fn reset() {
+    count = 0
+}
+
+fn main() {
+    reset()
+}
+"#, "state_undeclared_write")
+    has(out, head("reset", "build/state_undeclared_write.bl:3:8"), "the error names the fn")
+    has(out, "writes `count` at build/state_undeclared_write.bl:4:5", "the error names the write")
+    lacks(out, "reads `count`", "the place written is no read")
+}
+
+test "a pub fn that touches module state through a private fn names the call" {
+    let out = state_check(#"let mut count = 0
+
+fn bump() {
+    count = count + 1
+}
+
+pub fn next_id() -> Int {
+    bump()
+    count
+}
+
+fn main() {
+    let _ = next_id()
+}
+"#, "state_undeclared_callee")
+    has(out, head("next_id", "build/state_undeclared_callee.bl:7:8"), "the error names the pub fn")
+    has(out, "writes `count` at build/state_undeclared_callee.bl:4:5, through the call to `bump` at build/state_undeclared_callee.bl:8:5", "the note names the write in the callee and the call it goes through")
+    lacks(out, "reads `count`", "the error gives one note for each binding, at its first write")
+    lacks(out, "`bump` touches", "the private fn gets no error of its own")
+}
+
+test "a pub fn that calls a fn whose row declares State names the call" {
+    let out = state_check(#"fn mark() ! State {}
+
+pub fn go() {
+    mark()
+}
+
+fn main() {
+    go()
+}
+"#, "state_undeclared_declared")
+    has(out, head("go", "build/state_undeclared_declared.bl:3:8"), "the error names the pub fn")
+    has(out, "calls `mark` at build/state_undeclared_declared.bl:4:5; its row has `State`", "the error names the call and why its row has State")
+}
+
+test "the check names a trait impl method that touches module state" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int ! State
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int { count + self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_trait_impl")
+    has(out, head("Clock.tick", "build/state_undeclared_trait_impl.bl:10:8"), "the error names the impl method")
+    has(out, "reads `count`", "the error names the read")
+}
+
+test "the check skips a trait impl method that declares State" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int ! State
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int ! State { count + self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_trait_impl_declared")
+    lacks(out, HEAD, "the impl method declares State")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "the check skips a private fn and a pub fn that declares State" {
+    let out = state_check(#"let mut count = 0
+
+fn peek() -> Int { count }
+
+pub fn next_id() -> Int ! State {
+    count = count + 1
+    count
+}
+
+pub fn pure_sum(a: Int, b: Int) -> Int { a + b }
+
+fn main() {
+    let _ = peek() + next_id() + pure_sum(1, 2)
+}
+"#, "state_undeclared_none")
+    lacks(out, HEAD, "no fn here lacks a row it needs")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "the check gives the edit that adds State to the row" {
+    let out = state_check(#"let mut count = 0
+
+pub fn current() -> Int { count }
+
+pub fn show() ! IO.Print {
+    io.println("{count}")
+}
+
+fn main() {
+    let _ = current()
+    show()
+}
+"#, "state_undeclared_fix")
+    has(out, head("current", "build/state_undeclared_fix.bl:3:8"), "the fn with no row is reported")
+    has(out, "help: add `State` to the row: `pub fn current() -> Int ! State`", "the help shows the signature with the row")
+    has(out, "fix: add `State` to the row `! State ` at 3:25", "a fn with no row gets `! State` before its body")
+    has(out, "help: add `State` to the row: `pub fn show() ! State, IO.Print`", "the help shows the row with State at its head")
+    has(out, "fix: add `State` to the row `State, ` at 5:17", "a fn with a row gets `State` at its head")
+}
+
+test "the check skips an impl method under a trait row without State, which E0904 rejects" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int { count + self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_trait_without_state")
+    has(out, "error[TraitContractEffectMismatch]", "the impl method is wider than its trait")
+    lacks(out, HEAD, "State is not the fix, so the check does not ask for it")
+}
+
+test "the check skips a pub main" {
+    let out = state_check(#"let mut count = 0
+
+pub fn main() {
+    count = count + 1
+}
+"#, "state_undeclared_pub_main")
+    lacks(out, HEAD, "main has no caller to tell")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "the check gives a note for each binding a callee touches" {
+    let out = state_check(#"let mut hits = 0
+let mut misses = 0
+
+fn record(hit: Bool) {
+    if hit { hits = hits + 1 } else { misses = misses + 1 }
+}
+
+pub fn look(hit: Bool) {
+    record(hit)
+}
+
+fn main() {
+    look(true)
+}
+"#, "state_undeclared_two_bindings")
+    has(out, "writes `hits` at build/state_undeclared_two_bindings.bl:5:14, through the call to `record` at build/state_undeclared_two_bindings.bl:9:5", "the note names the first binding")
+    has(out, "writes `misses` at build/state_undeclared_two_bindings.bl:5:39, through the call to `record` at build/state_undeclared_two_bindings.bl:9:5", "the note names the second binding")
+}
+
+test "the check names the call that leads to a deep fn whose row declares State" {
+    let out = state_check(#"fn mark() ! State {}
+
+fn step() {
+    mark()
+}
+
+pub fn go() {
+    step()
+}
+
+fn main() {
+    go()
+}
+"#, "state_undeclared_deep_declared")
+    has(out, head("go", "build/state_undeclared_deep_declared.bl:7:8"), "the error names the pub fn")
+    has(out, "calls `mark` at build/state_undeclared_deep_declared.bl:4:5, through the call to `step` at build/state_undeclared_deep_declared.bl:8:5; its row has `State`", "the note names the deep call and the call in the pub fn")
+}
+
+test "the check names the call that runs a closure that touches module state" {
+    let out = state_check(#"let mut count = 0
+
+pub fn add_all(xs: List[Int]) {
+    xs.for_each(fn(x: Int) { count = count + x })
+}
+
+fn main() {
+    add_all([1, 2])
+}
+"#, "state_undeclared_closure")
+    has(out, head("add_all", "build/state_undeclared_closure.bl:3:8"), "the error names the pub fn")
+    has(out, "writes `count` at build/state_undeclared_closure.bl:4:30, through the call to `for_each` at build/state_undeclared_closure.bl:4:5", "the note names the write in the closure and the call that runs it")
+}
+
+test "the check names an impl method under a trait row of `_`" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int ! _
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int { count + self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_trait_wild")
+    has(out, head("Clock.tick", "build/state_undeclared_trait_wild.bl:10:8"), "a row of `_` admits State, so the impl method declares it")
+    has(out, "reads `count` at build/state_undeclared_trait_wild.bl:10:28", "the error names the read")
+    lacks(out, "error[TraitContractEffectMismatch]", "the impl method fits its trait")
+}
+
+test "the check skips a test block and names the pub fn it calls" {
+    let out = state_check(#"let mut count = 0
+
+pub fn bump() {
+    count = count + 1
+}
+
+test "count goes up" {
+    bump()
+    count = count + 1
+    assert(count == 2)
+}
+
+fn main() {}
+"#, "state_undeclared_test_block")
+    has(out, head("bump", "build/state_undeclared_test_block.bl:3:8"), "the pub fn the test calls is reported")
+    assert(out.split(HEAD).len() == 2, "a test block holds State as a root, so it gets no error of its own:\n{out}")
+}
+
+test "the fix of a fn with the row `! ()` gives `! State`, not a second row" {
+    let out = state_check(#"let mut count = 0
+
+pub fn reset() ! () {
+    count = 0
+}
+
+fn main() {
+    reset()
+}
+"#, "state_undeclared_empty_row")
+    has(out, "error[EmptyRowOutsideFfi]", "`! ()` is only for an `@ffi` decl")
+    has(out, "help: add `State` to the row: `pub fn reset() ! State`", "the edit puts State in place of the empty row")
+    has(out, "fix: add `State` to the row `! State` at 3:16", "the edit starts at the empty row")
+    lacks(out, "`! State `", "the edit does not write a second row")
+}
+
+test "the check names the `with` whose close touches module state" {
+    let out = state_check(#"let mut opened = 0
+
+type Res { n: Int }
+
+impl Closeable for Res {
+    fn close(self) ! State { opened = opened - 1 }
+}
+
+pub fn use_it() {
+    with Res { n: 1 } as r {
+        let _ = r.n
+    }
+}
+
+fn main() { use_it() }
+"#, "state_undeclared_with_close")
+    has(out, head("use_it", "build/state_undeclared_with_close.bl:9:8"), "the error names the pub fn")
+    has(out, "writes `opened` at build/state_undeclared_with_close.bl:6:30, through the `with` at build/state_undeclared_with_close.bl:10:10", "the note names the write in the close and the `with`, not a closure")
+    lacks(out, "closure", "no closure runs the close")
+}
+
+test "a `with` item whose close has State in its row needs no `! State` in a private fn" {
+    let out = state_check(#"let mut opened = 0
+
+type Res { n: Int }
+
+impl Closeable for Res {
+    fn close(self) ! State { opened = opened - 1 }
+}
+
+fn use_it() {
+    with Res { n: 1 } as r {
+        let _ = r.n
+    }
+}
+
+fn main() { use_it() }
+"#, "state_undeclared_with_close_private")
+    lacks(out, "error[", "the compiler adds State to the row; UndeclaredEffect never fires for State")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "a `with` item whose close has State in its row is an error in a @pure fn" {
+    let out = state_check(#"let mut opened = 0
+
+type Res { n: Int }
+
+impl Closeable for Res {
+    fn close(self) ! State { opened = opened - 1 }
+}
+
+@pure
+fn peek() -> Int {
+    with Res { n: 1 } as r {
+        r.n
+    }
+}
+
+fn main() { let _ = peek() }
+"#, "state_undeclared_with_close_pure")
+    has(out, "error[ImpureBodyForPureAnnotation]", "a @pure fn may not run State")
+    lacks(out, "error[UndeclaredEffect]", "State is never an undeclared effect")
+}
+
+test "the check names the `with` item whose close touches module state" {
+    let out = state_check(#"let mut opened = 0
+
+type Plain { n: Int }
+
+impl Closeable for Plain {
+    fn close(self) {}
+}
+
+type Res { n: Int }
+
+impl Closeable for Res {
+    fn close(self) ! State { opened = opened - 1 }
+}
+
+pub fn two() {
+    with Plain { n: 1 } as a, Res { n: 2 } as r {
+        let _ = r.n + a.n
+    }
+}
+
+fn main() { two() }
+"#, "state_undeclared_with_two_items")
+    has(out, "writes `opened` at build/state_undeclared_with_two_items.bl:12:30, through the `with` at build/state_undeclared_with_two_items.bl:16:31", "the note names the write in the close and the item whose close writes")
+    lacks(out, "16:10", "the first item runs no State")
+}
+
+test "the fix of an empty row with a space inside replaces exactly the source text" {
+    let out = state_check(#"let mut count = 0
+
+pub fn reset() ! ( ) {
+    count = 0
+}
+
+fn main() {
+    reset()
+}
+"#, "state_undeclared_empty_row_spaced")
+    has(out, "help: add `State` to the row: `pub fn reset() ! State`", "the edit takes the row from the source")
+    has(out, "fix: add `State` to the row `! State` at 3:16", "the edit starts at the row")
+}
+
+test "the fix of a fn that returns a bare fn type puts the fn type in parentheses" {
+    let out = state_check(#"let mut count = 0
+
+pub fn mk() -> fn() -> Int {
+    count = count + 1
+    fn() -> Int { 1 }
+}
+
+pub fn mk2() -> fn(Int) -> fn() -> Int {
+    count = count + 1
+    fn(n: Int) -> fn() -> Int { fn() -> Int { n } }
+}
+
+fn main() {
+    let _ = mk()
+    let _ = mk2()
+}
+"#, "state_undeclared_fn_type_return")
+    has(out, "help: add `State` to the row: `pub fn mk() -> (fn() -> Int) ! State`", "State on a bare fn type would belong to the fn type, and E1135 rejects it")
+    has(out, "fix: add `State` to the row `(fn() -> Int) ! State` at 3:16", "the edit replaces the return type")
+    has(out, "help: add `State` to the row: `pub fn mk2() -> (fn(Int) -> fn() -> Int) ! State`", "the parentheses take in the whole chain")
+    has(out, "fix: add `State` to the row `(fn(Int) -> fn() -> Int) ! State` at 8:17", "the edit replaces the whole return type")
+    lacks(out, "`! State `", "no edit leaves the row next to the fn type")
+}
+
+test "the fix of a fn that returns a fn type in parentheses inserts the row" {
+    let out = state_check(#"let mut count = 0
+
+pub fn mk() -> (fn() -> Int) {
+    count = count + 1
+    fn() -> Int { 1 }
+}
+
+fn main() {
+    let _ = mk()
+}
+"#, "state_undeclared_fn_type_grouped")
+    has(out, "help: add `State` to the row: `pub fn mk() -> (fn() -> Int) ! State`", "the row already has its own owner")
+    has(out, "fix: add `State` to the row `! State ` at 3:30", "the edit inserts the row before the body")
+}
+
+test "a pub fn that calls a foreign fn whose row declares State names the call, direct and through a private fn" {
+    let out = state_check(#"@ffi("GC_gcollect")
+@trusted(audit: "probe")
+fn gc_collect() ! State {}
+
+pub fn collect() {
+    gc_collect()
+}
+
+fn inner() {
+    gc_collect()
+}
+
+pub fn via() {
+    inner()
+}
+
+fn main() {
+    collect()
+    via()
+}
+"#, "state_undeclared_ffi_state")
+    has(out, head("collect", "build/state_undeclared_ffi_state.bl:5:8"), "the error names the pub fn that calls the foreign fn")
+    has(out, "calls `gc_collect` at build/state_undeclared_ffi_state.bl:6:5; it is a foreign fn whose row names `State`", "the note names the call to the foreign fn and why its row has State")
+    has(out, head("via", "build/state_undeclared_ffi_state.bl:13:8"), "the error names the pub fn that reaches it through a private fn")
+    has(out, "calls `gc_collect` at build/state_undeclared_ffi_state.bl:10:5, through the call to `inner` at build/state_undeclared_ffi_state.bl:14:5; it is a foreign fn whose row names `State`", "the note names the deep call and the call in the pub fn")
+    lacks(out, "`inner` touches", "a private fn needs no row")
+    has(out, "exit=1", "the check fails")
+}
+
+test "the check names a local closure by the name the pub fn calls it with" {
+    let out = state_check(#"let mut count = 0
+
+pub fn peek() -> Int {
+    let f = fn() -> Int { count }
+    f()
+}
+
+fn main() {
+    let _ = peek()
+}
+"#, "state_undeclared_local_closure")
+    has(out, head("peek", "build/state_undeclared_local_closure.bl:3:8"), "the error names the pub fn")
+    has(out, "reads `count` at build/state_undeclared_local_closure.bl:4:27, through the call to `f` at build/state_undeclared_local_closure.bl:5:5", "the note names the read in the closure and the call that runs it")
+}
+
+test "a pub fn that calls Stmt.new says why its row has State" {
+    let out = state_check(#"import std.db_stmt.{Stmt}
+
+pub fn fresh() -> Stmt {
+    Stmt.new()
+}
+
+fn main() {
+    let _ = fresh()
+}
+"#, "state_undeclared_stmt_new")
+    has(out, head("fresh", "build/state_undeclared_stmt_new.bl:3:8"), "the error names the pub fn")
+    has(out, "calls `Stmt.new` at build/state_undeclared_stmt_new.bl:4:5; each call makes a new token, so its row has `State`", "the note gives the reason of §4.4.10")
+}
+
+test "a row of `_` does not declare State for a read in the body" {
+    let out = state_check(#"let mut count = 0
+
+pub fn apply(f: fn() -> Int ! _) -> Int ! _ {
+    count + f()
+}
+
+fn main() {
+    let _ = apply(fn() -> Int { 1 })
+}
+"#, "state_undeclared_wild_row")
+    has(out, head("apply", "build/state_undeclared_wild_row.bl:3:8"), "`_` forwards the callback row and names no State")
+    has(out, "reads `count` at build/state_undeclared_wild_row.bl:4:5", "the note names the read")
+}
+
+test "the close of a written impl Closeable is checked once" {
+    let out = state_check(#"let mut closed = 0
+
+type Res { id: Int }
+
+impl Closeable for Res {
+    fn close(self) { closed = closed + 1 }
+}
+
+fn main() {
+    with Res { id: 1 } as r {
+        let _ = r.id
+    }
+}
+"#, "state_undeclared_closeable_once")
+    has(out, head("Res.close", "build/state_undeclared_closeable_once.bl:6:8"), "the impl the source writes is a trait impl")
+    assert(out.split(HEAD).len() == 2, "one line, not a second for the BlockHandler impl the parser writes:\n{out}")
+}
+
+test "an impl that touches module state under a trait row without State is one fault, E0904" {
+    let out = state_check(#"let mut shown = 0
+
+type Cell { n: Int }
+
+trait Show {
+    fn show(self) -> Str
+}
+
+impl Show for Cell {
+    fn show(self) -> Str {
+        shown = shown + 1
+        "x"
+    }
+}
+
+fn main() {
+    let _ = Cell { n: 1 }.show()
+}
+"#, "state_undeclared_impl_e0904_only")
+    has(out, "error[TraitContractEffectMismatch]", "the impl breaks the trait row")
+    assert(out.split("error[").len() == 2, "one error, not a second for the same fault:\n{out}")
+    lacks(out, HEAD, "the impl gets no second report for the same fault")
+}
+
+test "a trait default body that touches module state gets no error until the panel decides its rule" {
+    let out = state_check(#"let mut count = 0
+
+pub trait Tick {
+    fn tick(self) -> Int {
+        count = count + 1
+        count
+    }
+}
+
+pub type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int { self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_default_body")
+    lacks(out, HEAD, "a default body is not a boundary fn here")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "the error gives the label, the note, the help and the fix" {
+    let out = state_check(#"let mut count = 0
+
+fn bump() {
+    count = count + 1
+}
+
+pub fn next_id() -> Int {
+    bump()
+    count
+}
+
+fn main() {
+    let _ = next_id()
+}
+"#, "state_undeclared_shape")
+    has(out, head("next_id", "build/state_undeclared_shape.bl:7:8"), "the head names the fn")
+    has(out, "^^^^^^^ a public function declares `State` in its row", "the label says why the fn needs the row")
+    has(out, "  note: writes `count` at build/state_undeclared_shape.bl:4:5, through the call to `bump` at build/state_undeclared_shape.bl:8:5", "the note names the touch")
+    has(out, "  help: add `State` to the row: `pub fn next_id() -> Int ! State`", "the help shows the signature")
+    has(out, "  fix: add `State` to the row `! State ` at 7:25", "the fix inserts the row")
+    has(out, "exit=1", "the check fails")
+}
+
+test "a trait impl method gets the label of an impl method" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int ! State
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock {
+    fn tick(self) -> Int { count + self.n }
+}
+
+fn main() {
+    let _ = Clock { n: 1 }.tick()
+}
+"#, "state_undeclared_impl_label")
+    has(out, "a trait impl method declares `State` in its row", "the label names the kind of fn")
+    has(out, "help: add `State` to the row: `fn tick(self) -> Int ! State`", "the help shows the impl signature")
+}
+
+test "the help shows only the signature when the fn shares its line with other source" {
+    let out = state_check(#"let mut count = 0
+
+trait Tick {
+    fn tick(self) -> Int ! State
+}
+
+type Clock { n: Int }
+
+impl Tick for Clock { fn tick(self) -> Int { count + self.n } }
+
+@inline pub fn peek() -> Int { count }
+
+fn main() {
+    let _ = Clock { n: 1 }.tick() + peek()
+}
+"#, "state_undeclared_help_one_line")
+    has(out, "help: add `State` to the row: `fn tick(self) -> Int ! State`", "the impl head is not in the help")
+    has(out, "help: add `State` to the row: `pub fn peek() -> Int ! State`", "the annotation is not in the help")
+}
+
+test "an impl with no trait gets its own error and no E0552" {
+    let out = state_check(#"let mut count = 0
+
+type Clock { n: Int }
+
+impl Clock {
+    fn tick(self) -> Int { count + self.n }
+}
+
+fn main() {}
+"#, "state_undeclared_impl_no_trait")
+    has(out, "error[TraitContract]", "Blink has no impl without a trait")
+    lacks(out, HEAD, "the broken impl gets no second error")
+}

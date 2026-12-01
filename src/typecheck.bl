@@ -32,6 +32,7 @@ import diagnostics.{
     diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, NOT_A_WARNING_NAME, diag_source_line, diag_errors_in_lines, diag_errors_in_lines_before,
+    UNDECLARED_MODULE_STATE, SPAWN_TOUCHES_MODULE_STATE,
     POSITIONAL_PARAM_DEFAULT, NON_CONST_PARAM_DEFAULT, FOREIGN_CONST_FORM, FOREIGN_CONST_NO_HEADER, RANGE_BOUND_NOT_CONST, NON_INIT_EXPR,
     ICE_SEG_UNSOLVED_TYPEVAR, ICE_SEG_UNHANDLED_KIND, ICE_SEG_TID_OUT_OF_RANGE,
     ICE_SEG_ERASED_SLOT, diag_is_ice_seg,
@@ -57819,28 +57820,33 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
 }
 
 // Two tasks that touch one module `let mut` race, so a spawned fn value may not have State in
-// its row (§4.16.6). A value that names no body brings the row of its fn type. The check
-// reports nothing yet: each such spawn is a line on the trace channel `blink.state_spawn`,
-// until src and lib/std spawn no task that touches module state.
+// its row (§4.16.6). A value that names no body brings the row of its fn type.
 fn tc_check_spawn_state(call: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
     let args = node_args(call)
     if args == -1 || sublist_length(args) != 1 { return }
     let v = sublist_get(args, 0)
     let notes = tc_state_value_notes(v, assigns)
     if notes.len() == 0 { return }
-    let at = "{diag_file_for_node(v)}:{node_line(v)}:{node_col(v)}"
-    trace.log("blink.state_spawn", "{at} the row of this function contains `State`: {notes.join("; ")}")
+    let (line, col, end_line, end_col) = node_written_span(v)
+    diag_error_in_file_label_notes("SpawnTouchesModuleState", SPAWN_TOUCHES_MODULE_STATE, "spawned task touches module state",
+        diag_file_for_node(v), line, col, end_line, end_col, "the row of this function contains `State`",
+        "pass the data in, return it from the task, or use a `Channel`", notes)
 }
 
 // Whether fn or closure `node` touches module state, in its body or through a call.
 fn tc_tm_node_touches(node: Int, assigns: Map[Int, List[Int]]) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let w = tc_tm_walk_new(false)
+    tc_tm_seed(node, w)
+    tc_tm_walk_touch(w, assigns).name != ""
+}
+
+// Puts the body of fn or closure `node` on the todo list of walk `w`.
+fn tc_tm_seed(node: Int, w: TmWalk) ! TypeCheck.Resolve, Diag.Report {
     if node_kind(node) == NodeKind.FnDef {
         tc_tm_touch_fn(node, tc_no_binds, 0, w.seen, w.todo)
     } else {
         tc_tm_touch_closure(node, tc_no_binds, 0, w.seen, w.todo)
     }
-    tc_tm_walk_touch(w, assigns).name != ""
 }
 
 // One note per module-state touch that a run of fn value `v` makes, or none when its row has no
@@ -57853,14 +57859,10 @@ fn tc_state_value_notes(v: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! Typ
         declared = tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))).contains("State")
     }
     for c in cs {
-        if node_kind(c) == NodeKind.FnDef {
-            if tc_er_fn_row(c).contains("State") { declared = true }
-            tc_tm_touch_fn(c, tc_no_binds, 0, w.seen, w.todo)
-        } else {
-            tc_tm_touch_closure(c, tc_no_binds, 0, w.seen, w.todo)
-        }
+        if node_kind(c) == NodeKind.FnDef && tc_er_fn_row(c).contains("State") { declared = true }
+        tc_tm_seed(c, w)
     }
-    let _ = tc_tm_walk_touch(w, assigns)
+    tc_tm_touch_drain(w, assigns)
     let mut notes = tc_su_notes(w.sites, w.withs)
     if notes.len() == 0 && declared { notes.push("its fn type has `State` in its row") }
     notes
@@ -57973,19 +57975,16 @@ fn tc_er_check_impl_state(program: Int, assigns: Map[Int, List[Int]]) ! TypeChec
 
 // A boundary fn that touches module state declares State: each pub fn and each method of a
 // trait impl (§4.16.1). A pub method is the third kind, but the parser takes no method outside
-// a trait impl yet. UndeclaredModuleState (E0552) reports nothing yet: each fn it
-// would reject is a line on the trace channel `blink.state_undeclared`, until src and lib/std
-// declare State where they need it. The walk costs a drain per boundary fn, so it runs only
-// while that channel is on.
+// a trait impl yet. A trait default body is not a boundary fn here: the panel has not said
+// whether it must declare State.
 fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
-    if !trace_gate_on("blink.state_undeclared") { return }
     let fns = node_params(program)
     if fns != -1 {
         let mut i = 0
         while i < sublist_length(fns) {
             let f = sublist_get(fns, i)
             // The program's entry point has no caller to tell.
-            if node_is_pub(f) != 0 && node_name(f) != "main" { tc_su_check_fn(f, node_name(f), assigns) }
+            if node_is_pub(f) != 0 && node_name(f) != "main" { tc_su_check_fn(f, node_name(f), "a public function", assigns) }
             i = i + 1
         }
     }
@@ -57996,7 +57995,9 @@ fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, 
         let im = sublist_get(impls, n)
         let tr = tc_trait_node_idx.get(tc_impl_trait_id(im)) ?? -1
         let ms = node_methods(im)
-        if ms != -1 && !impl_provided_by_closeable(im) {
+        // An impl with no target type (`impl Clock { .. }`) already has a parse error.
+        let target = tc_impl_target_name(im)
+        if ms != -1 && target != "" && !impl_provided_by_closeable(im) {
             let mut j = 0
             while j < sublist_length(ms) {
                 let m = sublist_get(ms, j)
@@ -58005,7 +58006,7 @@ fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, 
                 // Under a trait row that admits no State, the fix is not to declare State, and
                 // tc_er_check_impl_state gives E0904 for the touch.
                 if rt.contains("_") || rt.contains("State") {
-                    tc_su_check_fn(m, "{tc_impl_target_name(im)}.{node_name(m)}", assigns)
+                    tc_su_check_fn(m, "{target}.{node_name(m)}", "a trait impl method", assigns)
                 }
                 j = j + 1
             }
@@ -58014,29 +58015,45 @@ fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, 
     }
 }
 
-fn tc_su_check_fn(f: Int, shown: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+fn tc_su_check_fn(f: Int, shown: Str, kind: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
     // A @pure fn that touches module state is E1307 already.
     if node_kind(f) != NodeKind.FnDef || has_annotation(f, "pure") != 0 || tc_er_fn_row(f).contains("State") { return }
     let w = tc_tm_walk_new(true)
     tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
-    let _ = tc_tm_walk_touch(w, assigns)
-    let mut notes = tc_su_notes(w.sites, w.withs)
+    tc_tm_touch_drain(w, assigns)
+    let notes = tc_su_notes(w.sites, w.withs)
     if notes.len() == 0 { return }
     let name_col = tc_clause_name_col(f)
-    let at = "{diag_file_for_node(f)}:{node_line(f)}:{if name_col > 0 { name_col } else { node_col(f) }}"
-    let fix = tc_su_fix_text(tc_su_fix(f), diag_file_for_node(f))
-    trace.log("blink.state_undeclared", "{at} `{shown}`: {notes.join("; ")}; fix: {fix}")
+    let col = if name_col > 0 { name_col } else { node_col(f) }
+    let fix = tc_su_fix(f)
+    let before = diag_entry_count()
+    diag_error_span_label_at_notes("UndeclaredModuleState", UNDECLARED_MODULE_STATE,
+        "`{shown}` touches module state but does not declare `State`", f, node_line(f), col,
+        col + node_name(f).byte_len(), "{kind} declares `State` in its row", tc_su_help(f, fix), notes)
+    if diag_entry_count() > before {
+        diag_set_last_fix_at("add `State` to the row", fix.text, fix.line, fix.col, fix.end_line, fix.end_col)
+    }
 }
 
-// An edit with nothing to replace reads as an insert.
-fn tc_su_fix_text(edit: SuFix, file: Str) -> Str {
-    let at = "{file}:{edit.line}:{edit.col}"
-    if edit.old == "" { "insert `{edit.text}` at {at}" } else { "replace `{edit.old}` at {at} with `{edit.text}`" }
+// The signature of `f` with the fix applied, when the signature and the edit sit on one line.
+fn tc_su_help(f: Int, fix: SuFix) -> Str ! State {
+    let line = node_line(f)
+    let b = node_body(f)
+    if b == -1 || node_line(b) != line || fix.line != line || fix.end_line != line {
+        return "add `State` to the row"
+    }
+    let file = diag_file_for_node(f)
+    let head = tc_source_text(file, line, node_col(f), line, fix.col)
+    let tail = tc_source_text(file, line, fix.end_col, line, node_col(b))
+    // The signature starts at `fn`: the line may hold an annotation or an impl head before it.
+    let vis = if node_is_pub(f) != 0 { "pub " } else { "" }
+    let sig = "{vis}{head}{fix.text}{tail}".trim()
+    "add `State` to the row: `{sig}`"
 }
 
-// The edit that adds State to the row of `f`: `old` at line:col becomes `text`, and an empty
-// `old` is an insert.
-type SuFix { line: Int, col: Int, old: Str, text: Str }
+// The edit that adds State to the row of `f`: the text from line:col to end_line:end_col, empty
+// for an insert, becomes `text`.
+type SuFix { line: Int, col: Int, end_line: Int, end_col: Int, text: Str }
 
 // At the head of a row `f` has, else before its body. An empty row `! ()` is the one row that
 // takes no name beside it, so State goes in its place.
@@ -58044,24 +58061,22 @@ fn tc_su_fix(f: Int) -> SuFix {
     let effs = node_effects(f)
     if effs != -1 && sublist_length(effs) > 0 {
         let e = sublist_get(effs, 0)
-        return SuFix { line: node_line(e), col: node_col(e), old: "", text: "State, " }
+        return SuFix { line: node_line(e), col: node_col(e), end_line: node_line(e), end_col: node_col(e), text: "State, " }
     }
     let file = diag_file_for_node(f)
     let row_line = node_empty_row_line(f)
     if row_line != -1 {
-        let col = node_empty_row_col(f)
-        let old = tc_source_text(file, row_line, col, row_line, node_empty_row_end_col(f))
-        return SuFix { line: row_line, col: col, old: old, text: "! State" }
+        return SuFix { line: row_line, col: node_empty_row_col(f), end_line: row_line, end_col: node_empty_row_end_col(f), text: "! State" }
     }
     // A row after a bare fn type belongs to that fn type (§4.15.1), so the type takes parentheses.
     let ret = node_type_ann(f)
     if ret >= 0 && is_fn_type_ann(ret) && (node_type_marks(ret) & TYPE_MARK_GROUPED) == 0 {
         let (line, col, end_line, end_col) = node_written_span(ret)
         let old = tc_source_text(file, line, col, end_line, end_col)
-        return SuFix { line: line, col: col, old: old, text: "({old}) ! State" }
+        return SuFix { line: line, col: col, end_line: end_line, end_col: end_col, text: "({old}) ! State" }
     }
     let b = node_body(f)
-    SuFix { line: node_line(b), col: node_col(b), old: "", text: "! State " }
+    SuFix { line: node_line(b), col: node_col(b), end_line: node_line(b), end_col: node_col(b), text: "! State " }
 }
 
 // The notes of E0552 (§4.16.1), in walk order: one for each module `let mut` the walk touched,
@@ -58479,6 +58494,7 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         None => {}
     }
     if node < 0 || tc_calls.fn_row_atoms_open.contains(node) || tc_calls.fn_row_read_owner.len() == 0 { return [FR_ROW_UNKNOWN] }
+    let t = tc_calls.fn_row_read_owner.get(0).unwrap()
     tc_calls.fn_row_atoms_open.insert(node)
     let mut row: List[Str] = []
     if node_kind(node) == NodeKind.FnDef {
@@ -58498,10 +58514,9 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
                 i = i + 1
             }
             // The effective row of a fn that touches module state has State (§4.16.1).
-            if !row.contains("State") && tc_tm_node_touches(node, tc_calls.fn_row_read_owner.get(0).unwrap().assigns) { row.push("State") }
+            if !row.contains("State") && tc_tm_node_touches(node, t.assigns) { row.push("State") }
         }
     } else if node_kind(node) == NodeKind.HandlerExpr {
-        let t = tc_calls.fn_row_read_owner.get(0).unwrap()
         let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
         let mut kids: List[Int] = []
         let ms = node_methods(node)
@@ -58517,7 +58532,6 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         for e in owner.missed { row.push(e) }
         tc_calls.fn_row_atom_misses.insert(node, owner.misses)
     } else if node_kind(node) == NodeKind.Closure {
-        let t = tc_calls.fn_row_read_owner.get(0).unwrap()
         let owner = ErOwner { name: "", decl: -1, default_body: false, msg_ran: t.msg_ran, assigns: t.assigns, root: false, hook: t.hook, collect: true, missed: [], misses: [] }
         let mut kids: List[Int] = []
         tc_er_walk(program, node_body(node), [], owner, kids)
