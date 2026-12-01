@@ -7,11 +7,9 @@ import std.args.{
     args_command, args_command_path, args_positional, args_positional_count, args_rest, args_error,
     generate_help, generate_command_help,
 }
-import std.json.{
-    json_clear, json_parse, json_new_object, json_new_str, json_new_int,
-    json_new_bool, json_set, json_get, json_remove, json_encode, json_as_int, json_as_str,
-    json_new_array, json_push, json_type, JSON_STRING,
-}
+import std.json
+import std.json.{JsonValue}
+import json_fields.{parse_or_null, field_str, field_int, object_at, with_field, without_field}
 import std.path.{path_join, path_dirname, path_basename}
 import std.fs.{FileKind}
 import std.errno.{Errno}
@@ -857,12 +855,14 @@ fn eprint_no_entry(severity: Str, message: Str, help: Str) ! IO {
 }
 
 // The fields the build note and the run usage error share; help only for a did-you-mean.
-fn set_no_entry_fields(obj: Int, message: Str, help: Str) {
-    json_set(obj, "kind", json_new_str("no_entry_point"))
-    json_set(obj, "message", json_new_str(message))
+fn no_entry_fields(message: Str, help: Str) -> List[(Str, JsonValue)] {
+    let mut fields: List[(Str, JsonValue)] = []
+    fields.push(("kind", JsonValue.Str("no_entry_point")))
+    fields.push(("message", JsonValue.Str(message)))
     if help != "" {
-        json_set(obj, "help", json_new_str(help))
+        fields.push(("help", JsonValue.Str(help)))
     }
+    fields
 }
 
 // The note of a build that wrote no binary: text on stderr always, and under --json also one
@@ -871,11 +871,8 @@ fn set_no_entry_fields(obj: Int, message: Str, help: Str) {
 fn report_no_entry_build(status_mode: Int, help: Str) ! IO {
     eprint_no_entry("note", NO_ENTRY_NOTE, help)
     if status_mode == BUILD_STATUS_JSON {
-        json_clear()
-        let note = json_new_object()
-        json_set(note, "severity", json_new_str("note"))
-        set_no_entry_fields(note, NO_ENTRY_NOTE, help)
-        io.eprintln(json_encode(note))
+        let note: List[(Str, JsonValue)] = [("severity", JsonValue.Str("note"))].append(no_entry_fields(NO_ENTRY_NOTE, help))
+        io.eprintln(json.stringify(JsonValue.Object(note)))
         io.println("\{\"status\":\"ok\"}")
     }
 }
@@ -910,12 +907,8 @@ fn exit_if_run_has_no_entry(a: Args) ! Lex.Tokenize, Parse, Diag.Report, IO, FS.
     let help = no_entry_help(entry, path)
     eprint_no_entry("error", message, help)
     if json_requested(a) {
-        json_clear()
-        let err = json_new_object()
-        set_no_entry_fields(err, message, help)
-        let root = json_new_object()
-        json_set(root, "usage_error", err)
-        io.println(json_encode(root))
+        let root: List[(Str, JsonValue)] = [("usage_error", JsonValue.Object(no_entry_fields(message, help)))]
+        io.println(json.stringify(JsonValue.Object(root)))
     }
     env.exit(2)
 }
@@ -5724,8 +5717,7 @@ fn test_tally_total(t: TestReportTally) -> Int {
 // runner ship together, so any other line means they disagree: it is a bad line, and the tally
 // keeps it in place of a count.
 fn test_tally_add(t: TestReportTally, line: Str) -> TestReportTally {
-    json_clear()
-    let root = json_parse(line)
+    let root = parse_or_null(line)
     let kind = test_report_str(root, "record") ?? ""
     let name = test_report_str(root, "name")
     if kind == "start" {
@@ -5752,12 +5744,11 @@ fn test_tally_add(t: TestReportTally, line: Str) -> TestReportTally {
 
 // The string at key of a report line's object, or None when the line is no object or the key
 // holds no string.
-fn test_report_str(root: Int, key: Str) -> Str? {
-    let at = json_get(root, key)
-    if json_type(at) != JSON_STRING {
-        return None
+fn test_report_str(root: JsonValue, key: Str) -> Str? {
+    match root.get(key) {
+        Some(JsonValue.Str(s)) => Some(s)
+        _ => None
     }
-    Some(json_as_str(at))
 }
 
 // Only the kept lines are spelled out, so a binary that writes many bad lines costs a count each.
@@ -7011,21 +7002,20 @@ fn check_through_daemon(source_path: Str, json_status: Int, diag_json: Int, stri
         Ok(c) => c
         Err(_) => return false
     }
-    let req = daemon_front_request("check", front_settings(strict_struct_layout))
-    json_set(req, "cwd", json_new_str(env.cwd()))
-    json_set(req, "path", json_new_str(source_path))
-    json_set(req, "json", json_new_int(json_status))
-    json_set(req, "diag_json", json_new_int(diag_json))
-    json_set(req, "strict", json_new_int(strict))
-    let reply = daemon_send(conn, json_encode(req))
-    json_clear()
-    let root = json_parse(reply)
-    if root < 0 || json_as_int(json_get(root, "served")) != 1 {
+    let mut req = daemon_front_request("check", front_settings(strict_struct_layout))
+    req.push(("cwd", JsonValue.Str(env.cwd())))
+    req.push(("path", JsonValue.Str(source_path)))
+    req.push(("json", JsonValue.Int(json_status)))
+    req.push(("diag_json", JsonValue.Int(diag_json)))
+    req.push(("strict", JsonValue.Int(strict)))
+    let reply = daemon_send(conn, json.stringify(JsonValue.Object(req)))
+    let root = parse_or_null(reply)
+    if field_int(root, "served") != 1 {
         return false
     }
-    io.eprint(json_as_str(json_get(root, "stderr")))
-    io.print(json_as_str(json_get(root, "stdout")))
-    let code = json_as_int(json_get(root, "exit"))
+    io.eprint(field_str(root, "stderr"))
+    io.print(field_str(root, "stdout"))
+    let code = field_int(root, "exit")
     if code != 0 {
         env.exit(code)
     }
@@ -7125,13 +7115,12 @@ fn front_settings(strict_struct_layout: Bool) -> Str ! Env.Read {
 // A request for a daemon answer that runs the front end. It names the client's identity and
 // front-end settings, so the daemon serves only a client whose cold run would read the same.
 // Called after the connect, so a socket no daemon serves costs the client no hashing.
-fn daemon_front_request(kind: Str, settings: Str) -> Int ! IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Net.Connect, Env.Exit, Env.Read, Net.Listen, Rand, Time.Sleep {
+fn daemon_front_request(kind: Str, settings: Str) -> List[(Str, JsonValue)] ! IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Net.Connect, Env.Exit, Env.Read, Net.Listen, Rand, Time.Sleep {
     let identity = daemon_identity()
-    json_clear()
-    let req = json_new_object()
-    json_set(req, "type", json_new_str(kind))
-    json_set(req, "identity", json_new_str(identity))
-    json_set(req, "settings", json_new_str(settings))
+    let mut req: List[(Str, JsonValue)] = []
+    req.push(("type", JsonValue.Str(kind)))
+    req.push(("identity", JsonValue.Str(identity)))
+    req.push(("settings", JsonValue.Str(settings)))
     req
 }
 
@@ -7165,33 +7154,32 @@ fn build_through_daemon(a: Args, command: Str) -> Bool ! IO, FS.Read, Env.Read, 
         Ok(c) => c
         Err(_) => return false
     }
-    let req = daemon_front_request("build", settings)
-    json_set(req, "cwd", json_new_str(env.cwd()))
-    json_set(req, "path", json_new_str(args_positional(a, 0)))
+    let mut req = daemon_front_request("build", settings)
+    req.push(("cwd", JsonValue.Str(env.cwd())))
+    req.push(("path", JsonValue.Str(args_positional(a, 0))))
     let argv = env.args()
-    let argv_json = json_new_array()
+    let mut argv_json: List[JsonValue] = []
     let mut i = 0
     while i < argv.len() {
-        json_push(argv_json, json_new_str(argv.get(i).unwrap()))
+        argv_json.push(JsonValue.Str(argv.get(i).unwrap()))
         i = i + 1
     }
-    json_set(req, "argv", argv_json)
+    req.push(("argv", JsonValue.Array(argv_json)))
     match env.var("PWD") {
         Some(pwd) => {
-            json_set(req, "pwd", json_new_str(pwd))
-            json_set(req, "pwd_set", json_new_int(1))
+            req.push(("pwd", JsonValue.Str(pwd)))
+            req.push(("pwd_set", JsonValue.Int(1)))
         }
-        None => json_set(req, "pwd_set", json_new_int(0))
+        None => req.push(("pwd_set", JsonValue.Int(0)))
     }
-    let reply = daemon_send(conn, json_encode(req))
-    json_clear()
-    let root = json_parse(reply)
-    if root < 0 || json_as_int(json_get(root, "served")) != 1 {
+    let reply = daemon_send(conn, json.stringify(JsonValue.Object(req)))
+    let root = parse_or_null(reply)
+    if field_int(root, "served") != 1 {
         return false
     }
-    io.eprint(json_as_str(json_get(root, "stderr")))
-    io.print(json_as_str(json_get(root, "stdout")))
-    let code = json_as_int(json_get(root, "exit"))
+    io.eprint(field_str(root, "stderr"))
+    io.print(field_str(root, "stdout"))
+    let code = field_int(root, "exit")
     if code != 0 {
         env.exit(code)
     }
@@ -7580,33 +7568,36 @@ fn setup_marketplace(pwd: Str) ! FS.Delete, FS.Write, IO, FS.Read, Env.Exit {
     write_edited("{plugin_dir}/skills/blink:init/SKILL.md", embedded_init_cmd)
 
     let settings_path = ".claude/settings.json"
-    json_clear()
     let root = match build_fs.read_to_edit_if_there(settings_path) {
         Some(text) => settings_root(settings_path, text)
-        None => json_new_object()
+        None => []
     }
 
-    let source_obj = json_new_object()
-    json_set(source_obj, "source", json_new_str("directory"))
-    json_set(source_obj, "path", json_new_str(pwd.concat("/.claude/blink-marketplace")))
-    let entry = json_new_object()
-    json_set(entry, "source", source_obj)
-    let mkts = json_ensure_object(root, "extraKnownMarketplaces")
-    json_set(mkts, "blink-plugins", entry)
-    let plugins = json_ensure_object(root, "enabledPlugins")
-    json_set(plugins, "blink@blink-plugins", json_new_bool(1))
-    write_edited(settings_path, json_encode(root))
+    let mut source_obj: List[(Str, JsonValue)] = []
+    source_obj.push(("source", JsonValue.Str("directory")))
+    source_obj.push(("path", JsonValue.Str(pwd.concat("/.claude/blink-marketplace"))))
+    let mut entry: List[(Str, JsonValue)] = []
+    entry.push(("source", JsonValue.Object(source_obj)))
+    let mkts = with_field(object_at(root, "extraKnownMarketplaces"), "blink-plugins", JsonValue.Object(entry))
+    let plugins = with_field(object_at(root, "enabledPlugins"), "blink@blink-plugins", JsonValue.Bool(true))
+    let edited = with_field(with_field(root, "extraKnownMarketplaces", JsonValue.Object(mkts)), "enabledPlugins", JsonValue.Object(plugins))
+    write_edited(settings_path, json.stringify(JsonValue.Object(edited)))
 }
 
 // The parsed settings a command edits. Settings that do not parse stop the command: an edit
 // of a new object would write back only the Blink keys.
-fn settings_root(path: Str, text: Str) -> Int ! IO, Env.Exit {
-    let root = json_parse(text)
-    if root < 0 {
-        io.eprintln("error: {path} is not valid JSON; it was left as it was")
-        env.exit(1)
+fn settings_root(path: Str, text: Str) -> List[(Str, JsonValue)] ! IO, Env.Exit {
+    match json.parse(text) {
+        Ok(JsonValue.Object(fields)) => fields
+        Ok(_) => {
+            io.eprintln("error: {path} holds no JSON object; it was left as it was")
+            env.exit(1)
+        }
+        Err(_) => {
+            io.eprintln("error: {path} is not valid JSON; it was left as it was")
+            env.exit(1)
+        }
     }
-    root
 }
 
 fn migrate_blink_marketplace() ! FS.Write, IO, FS.Delete, FS.Read, Env.Exit, Process.Spawn {
@@ -7623,16 +7614,21 @@ fn migrate_blink_marketplace() ! FS.Write, IO, FS.Delete, FS.Read, Env.Exit, Pro
     let settings_path = ".claude/settings.json"
     match build_fs.read_to_edit_if_there(settings_path) {
         Some(text) => {
-            json_clear()
-            let root = settings_root(settings_path, text)
-            let mkts = json_get(root, "extraKnownMarketplaces")
-            if mkts >= 0 { json_remove(mkts, "pact-plugins") }
-            let plugins = json_get(root, "enabledPlugins")
-            if plugins >= 0 {
-                json_remove(plugins, "pact@pact-plugins")
-                json_remove(plugins, "blink@pact-plugins")
+            let mut root = settings_root(settings_path, text)
+            match JsonValue.Object(root).get("extraKnownMarketplaces") {
+                Some(JsonValue.Object(mkts)) => {
+                    root = with_field(root, "extraKnownMarketplaces", JsonValue.Object(without_field(mkts, "pact-plugins")))
+                }
+                _ => {}
             }
-            write_edited(settings_path, json_encode(root))
+            match JsonValue.Object(root).get("enabledPlugins") {
+                Some(JsonValue.Object(plugins)) => {
+                    let kept = without_field(without_field(plugins, "pact@pact-plugins"), "blink@pact-plugins")
+                    root = with_field(root, "enabledPlugins", JsonValue.Object(kept))
+                }
+                _ => {}
+            }
+            write_edited(settings_path, json.stringify(JsonValue.Object(root)))
         }
         None => {}
     }
@@ -7648,16 +7644,6 @@ fn working_dir() -> Str ! Process.Spawn {
         Ok(r) => r.out.trim()
         Err(_) => ""
     }
-}
-
-fn json_ensure_object(parent: Int, key: Str) -> Int {
-    let existing = json_get(parent, key)
-    if existing >= 0 {
-        return existing
-    }
-    let obj = json_new_object()
-    json_set(parent, key, obj)
-    obj
 }
 
 fn cmd_init(_p: ArgParser, a: Args) ! Env.Exit, FS.Write, IO, Process.Spawn, FS.Delete, FS.Read {
@@ -7939,24 +7925,23 @@ fn query_through_daemon(a: Args, source_path: Str) -> Bool ! IO, FS.Read, Env.Re
         Err(_) => return false
     }
     // A query reads no flag that the front end reads, so it names the settings of none.
-    let req = daemon_front_request("query", front_settings(false))
-    json_set(req, "cwd", json_new_str(env.cwd()))
-    json_set(req, "path", json_new_str(source_path))
-    json_set(req, "layer", json_new_str(args_get(a, "layer")))
-    json_set(req, "pub", json_new_int(if args_has(a, "pub") { 1 } else { 0 }))
-    json_set(req, "pure", json_new_int(if args_has(a, "pure") { 1 } else { 0 }))
-    json_set(req, "effect", json_new_str(args_get(a, "effect")))
-    json_set(req, "module", json_new_str(args_get(a, "module")))
-    json_set(req, "fn", json_new_str(args_get(a, "fn")))
-    let reply = daemon_send(conn, json_encode(req))
-    json_clear()
-    let root = json_parse(reply)
-    if root < 0 || json_as_int(json_get(root, "served")) != 1 {
+    let mut req = daemon_front_request("query", front_settings(false))
+    req.push(("cwd", JsonValue.Str(env.cwd())))
+    req.push(("path", JsonValue.Str(source_path)))
+    req.push(("layer", JsonValue.Str(args_get(a, "layer"))))
+    req.push(("pub", JsonValue.Int(if args_has(a, "pub") { 1 } else { 0 })))
+    req.push(("pure", JsonValue.Int(if args_has(a, "pure") { 1 } else { 0 })))
+    req.push(("effect", JsonValue.Str(args_get(a, "effect"))))
+    req.push(("module", JsonValue.Str(args_get(a, "module"))))
+    req.push(("fn", JsonValue.Str(args_get(a, "fn"))))
+    let reply = daemon_send(conn, json.stringify(JsonValue.Object(req)))
+    let root = parse_or_null(reply)
+    if field_int(root, "served") != 1 {
         return false
     }
-    io.eprint(json_as_str(json_get(root, "stderr")))
-    io.print(json_as_str(json_get(root, "stdout")))
-    let code = json_as_int(json_get(root, "exit"))
+    io.eprint(field_str(root, "stderr"))
+    io.print(field_str(root, "stdout"))
+    let code = field_int(root, "exit")
     if code != 0 {
         env.exit(code)
     }
@@ -8538,7 +8523,7 @@ fn main() {
         // A test that speaks the daemon's protocol itself sends the fields a check with no flags
         // names, as only this compiler under this environment can spell them.
         if argv.len() == 2 && argv.get(1).unwrap() == "__daemon-front-fields" {
-            io.println(json_encode(daemon_front_request("check", front_settings(false))))
+            io.println(json.stringify(JsonValue.Object(daemon_front_request("check", front_settings(false)))))
             return
         }
 

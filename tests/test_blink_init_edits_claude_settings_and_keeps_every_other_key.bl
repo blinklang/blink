@@ -1,0 +1,86 @@
+// `blink init` adds the Blink plugin to .claude/settings.json, a file the user owns. The edit
+// adds or replaces only the Blink entries: every other key keeps its value and its place.
+// Each row runs init in a fresh temporary project with a blink.toml (so init makes no new
+// project) and a CLAUDE.md that already names `blink llms` (so init leaves it alone).
+
+import std.process.{ProcessResult, ChildEnd}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+type InitRun { r: ProcessResult, settings: Str, dir: Str }
+
+fn init_over(settings: Str, pact_dir: Bool) -> InitRun ! FS.Write, FS.Read, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_init_settings.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/.claude")
+    if pact_dir {
+        let _ = sh("mkdir -p {dir}/.claude/pact-marketplace")
+    }
+    fs.write("{dir}/blink.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/CLAUDE.md", "blink llms\n").unwrap()
+    fs.write("{dir}/.claude/settings.json", settings).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B init")
+    let after = match fs.read("{dir}/.claude/settings.json") {
+        Ok(text) => text
+        Err(_) => ""
+    }
+    let _ = sh("rm -rf {dir}")
+    InitRun { r: r, settings: after, dir: dir }
+}
+
+fn entry(dir: Str) -> Str {
+    "\{\"source\":\{\"source\":\"directory\",\"path\":\"{dir}/.claude/blink-marketplace\"}}"
+}
+
+fn show(run: InitRun, want: Str) ! IO {
+    if run.settings != want {
+        io.eprintln("want:\n{want}\ngot:\n{run.settings}\nstderr:\n{run.r.err_out}")
+    }
+}
+
+test "init keeps every other key, replaces the old Blink entry in place, and adds the new one" {
+    let run = init_over(#"{"model": "opus", "big": 12345678901, "extraKnownMarketplaces": {"other": {"x": [1, true, null]}, "blink-plugins": {"old": 1}}, "enabledPlugins": {"a@b": false}, "e": "é\n"}"#, false)
+    let want = "\{\"model\":\"opus\",\"big\":12345678901,\"extraKnownMarketplaces\":\{\"other\":\{\"x\":[1,true,null]},\"blink-plugins\":{entry(run.dir)}},\"enabledPlugins\":\{\"a@b\":false,\"blink@blink-plugins\":true},\"e\":\"é\\n\"}"
+    show(run, want)
+    assert_eq(run.r.end, ChildEnd.Exited(0))
+    assert(run.settings == want)
+}
+
+test "init over a settings file with no Blink keys adds both objects at the end" {
+    let run = init_over("\{}", false)
+    let want = "\{\"extraKnownMarketplaces\":\{\"blink-plugins\":{entry(run.dir)}},\"enabledPlugins\":\{\"blink@blink-plugins\":true}}"
+    show(run, want)
+    assert_eq(run.r.end, ChildEnd.Exited(0))
+    assert(run.settings == want)
+}
+
+test "init over a Blink key that holds no object puts an object with the Blink entry in its place" {
+    let run = init_over(#"{"enabledPlugins": 5, "keep": 1, "extraKnownMarketplaces": "s"}"#, false)
+    let want = "\{\"enabledPlugins\":\{\"blink@blink-plugins\":true},\"keep\":1,\"extraKnownMarketplaces\":\{\"blink-plugins\":{entry(run.dir)}}}"
+    show(run, want)
+    assert_eq(run.r.end, ChildEnd.Exited(0))
+    assert(run.settings == want)
+}
+
+test "init over a settings file that is not JSON leaves it as it was and exits 1" {
+    let run = init_over("\{bad", false)
+    assert_eq(run.settings, "\{bad")
+    assert(run.r.err_out.contains("error: .claude/settings.json is not valid JSON; it was left as it was"))
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+}
+
+test "init over a settings file whose JSON is no object leaves it as it was and exits 1" {
+    let run = init_over("[1, 2]", false)
+    assert_eq(run.settings, "[1, 2]")
+    assert(run.r.err_out.contains("error: .claude/settings.json holds no JSON object; it was left as it was"))
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+}
+
+test "init moves a pact marketplace and drops only the pact keys" {
+    let run = init_over(#"{"extraKnownMarketplaces": {"pact-plugins": {}, "keep": 1}, "enabledPlugins": {"pact@pact-plugins": true, "blink@pact-plugins": true, "z": 1}}"#, true)
+    let want = "\{\"extraKnownMarketplaces\":\{\"keep\":1,\"blink-plugins\":{entry(run.dir)}},\"enabledPlugins\":\{\"z\":1,\"blink@blink-plugins\":true}}"
+    show(run, want)
+    assert_eq(run.r.end, ChildEnd.Exited(0))
+    assert(run.settings == want)
+}

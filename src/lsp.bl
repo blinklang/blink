@@ -1,4 +1,5 @@
-import std.json.{json_parse, json_get, json_as_str, json_as_int, json_as_bool, json_type, json_clear, JSON_BOOL, JSON_INT}
+import std.json
+import std.json.{JsonValue}
 import std.num.{parse_int}
 import diagnostics.{Diag, DiagEntry, diag_entries, diag_count, json_escape, diag_set_abort_lsp}
 import lsp_protocol.{lsp_frame, lsp_to_zero_based, lsp_end_line, lsp_end_col, lsp_build_diagnostics_json}
@@ -165,23 +166,39 @@ fn lsp_check_and_publish(uri: Str, file_path: Str) ! IO, Lex.Tokenize, Parse, Pa
     }
 }
 
-fn lsp_extract_document_uri(root: Int) -> Str {
-    let params_node = json_get(root, "params")
-    if params_node == -1 {
-        return ""
+// The value at each key in turn from root, or None when one of them is missing.
+fn lsp_path(root: JsonValue, keys: List[Str]) -> Option[JsonValue] {
+    let mut at = root
+    for key in keys {
+        match at.get(key) {
+            Some(v) => at = v
+            None => return None
+        }
     }
-    let td_node = json_get(params_node, "textDocument")
-    if td_node == -1 {
-        return ""
-    }
-    let uri_node = json_get(td_node, "uri")
-    if uri_node == -1 {
-        return ""
-    }
-    json_as_str(uri_node)
+    Some(at)
 }
 
-fn lsp_handle_did_open_or_save(root: Int) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, FS.Read, Env.Exit, Env.Read {
+// A field the client sent with another kind than the protocol names reads as the empty value.
+fn lsp_str(v: Option[JsonValue]) -> Str {
+    match v {
+        Some(JsonValue.Str(s)) => s
+        _ => ""
+    }
+}
+
+fn lsp_int(v: Option[JsonValue], missing: Int) -> Int {
+    match v {
+        Some(JsonValue.Int(n)) => n
+        Some(_) => 0
+        None => missing
+    }
+}
+
+fn lsp_extract_document_uri(root: JsonValue) -> Str {
+    lsp_str(lsp_path(root, ["params", "textDocument", "uri"]))
+}
+
+fn lsp_handle_did_open_or_save(root: JsonValue) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, FS.Read, Env.Exit, Env.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         return
@@ -191,7 +208,7 @@ fn lsp_handle_did_open_or_save(root: Int) ! IO, Lex.Tokenize, Parse, Parse.Build
     diag_set_abort_lsp("", None)
 }
 
-fn lsp_handle_did_close(root: Int) ! IO {
+fn lsp_handle_did_close(root: JsonValue) ! IO {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         return
@@ -243,21 +260,13 @@ fn lsp_find_def_token(name: Str, kind: Int) -> Int {
     -1
 }
 
-fn lsp_extract_position(root: Int) -> List[Int] {
-    let params_node = json_get(root, "params")
-    if params_node == -1 {
+fn lsp_extract_position(root: JsonValue) -> List[Int] {
+    let line = lsp_path(root, ["params", "position", "line"])
+    let character = lsp_path(root, ["params", "position", "character"])
+    if line.is_none() || character.is_none() {
         return [-1, -1]
     }
-    let pos_node = json_get(params_node, "position")
-    if pos_node == -1 {
-        return [-1, -1]
-    }
-    let line_node = json_get(pos_node, "line")
-    let char_node = json_get(pos_node, "character")
-    if line_node == -1 || char_node == -1 {
-        return [-1, -1]
-    }
-    [json_as_int(line_node), json_as_int(char_node)]
+    [lsp_int(line, -1), lsp_int(character, -1)]
 }
 
 fn lsp_build_location(escaped_uri: Str, start_line: Int, start_col: Int, end_line: Int, end_col: Int) -> Str {
@@ -311,7 +320,7 @@ let mut lsp_lookup_file: Str = ""
 let mut lsp_lookup_tok_idx: Int = -1
 let mut lsp_lookup_sym_idx: Int = -1
 
-fn lsp_resolve_symbol_at_cursor(root: Int) -> Int ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_resolve_symbol_at_cursor(root: JsonValue) -> Int ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     lsp_lookup_uri = lsp_extract_document_uri(root)
     if lsp_lookup_uri == "" {
         return -1
@@ -340,7 +349,7 @@ fn lsp_resolve_symbol_at_cursor(root: Int) -> Int ! IO, Lex.Tokenize, Diag.Repor
     lsp_lookup_sym_idx
 }
 
-fn lsp_handle_hover(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_hover(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_response_int(id, "null")
@@ -358,7 +367,7 @@ fn lsp_handle_hover(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read
     lsp_send_response_int(id, result)
 }
 
-fn lsp_handle_definition(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_definition(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_response_int(id, "null")
@@ -390,17 +399,17 @@ fn lsp_handle_definition(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS
     lsp_send_response_int(id, result)
 }
 
-fn lsp_handle_references(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_response_int(id, "[]")
         return
     }
 
-    let params_node = json_get(root, "params")
-    let ctx_node = if params_node != -1 { json_get(params_node, "context") } else { -1 }
-    let incl_node = if ctx_node != -1 { json_get(ctx_node, "includeDeclaration") } else { -1 }
-    let include_decl = if incl_node != -1 && json_type(incl_node) == JSON_BOOL && json_as_bool(incl_node) != 0 { 1 } else { 0 }
+    let include_decl = match lsp_path(root, ["params", "context", "includeDeclaration"]) {
+        Some(JsonValue.Bool(true)) => 1
+        _ => 0
+    }
 
     let mut sb = StringBuilder.new()
     sb.write("[")
@@ -452,20 +461,19 @@ fn lsp_handle_references(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_handle_rename(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_rename(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_error_int(id, -32602, "No symbol at cursor")
         return
     }
 
-    let params_node = json_get(root, "params")
-    let new_name_node = if params_node != -1 { json_get(params_node, "newName") } else { -1 }
-    if new_name_node == -1 {
+    let new_name_node = lsp_path(root, ["params", "newName"])
+    if new_name_node.is_none() {
         lsp_send_error_int(id, -32602, "Missing newName")
         return
     }
-    let new_name = json_as_str(new_name_node)
+    let new_name = lsp_str(new_name_node)
 
     let mut changes = StringBuilder.new()
     changes.write("\{\"changes\":\{")
@@ -588,7 +596,7 @@ fn lsp_is_sym_in_file(sym_idx: Int) -> Int {
     0
 }
 
-fn lsp_handle_document_symbol(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_document_symbol(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "[]")
@@ -627,14 +635,8 @@ fn lsp_handle_document_symbol(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Repor
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_handle_workspace_symbol(id: Int, root: Int) ! IO {
-    let params_node = json_get(root, "params")
-    let query = if params_node != -1 {
-        let q_node = json_get(params_node, "query")
-        if q_node != -1 { json_as_str(q_node) } else { "" }
-    } else {
-        ""
-    }
+fn lsp_handle_workspace_symbol(id: Int, root: JsonValue) ! IO {
+    let query = lsp_str(lsp_path(root, ["params", "query"]))
     let lower_query = query.to_lower()
     let mut sb = StringBuilder.new()
     sb.write("[")
@@ -665,7 +667,7 @@ fn lsp_handle_workspace_symbol(id: Int, root: Int) ! IO {
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_handle_formatting(id: Int, root: Int) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, FS.Read, Env.Exit, Env.Read {
+fn lsp_handle_formatting(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, FS.Read, Env.Exit, Env.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "[]")
@@ -701,25 +703,16 @@ fn lsp_format_document(id: Int, uri: Str) ! IO, Lex.Tokenize, Parse, Parse.Build
     lsp_check_and_publish(uri, path)
 }
 
-fn lsp_handle_inlay_hint(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_inlay_hint(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" || lsp_initialized == 0 {
         lsp_send_response_int(id, "[]")
         return
     }
-    let params_node = json_get(root, "params")
-    let range_node = if params_node != -1 { json_get(params_node, "range") } else { -1 }
-    let mut range_start = 0
-    let mut range_end = 999999
-    if range_node != -1 {
-        let start_node = json_get(range_node, "start")
-        let end_node = json_get(range_node, "end")
-        if start_node != -1 {
-            range_start = json_as_int(json_get(start_node, "line"))
-        }
-        if end_node != -1 {
-            range_end = json_as_int(json_get(end_node, "line"))
-        }
+    let range_start = lsp_int(lsp_path(root, ["params", "range", "start", "line"]), 0)
+    let range_end = match lsp_path(root, ["params", "range", "end"]) {
+        Some(end) => lsp_int(end.get("line"), 0)
+        None => 999999
     }
 
     let file_path = lsp_uri_to_path(uri)
@@ -923,7 +916,7 @@ fn lsp_handle_member_items(source: Str, line: Int, col: Int, prefix: Str) -> Opt
     Some(items.join(","))
 }
 
-fn lsp_handle_completion(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_completion(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "[]")
@@ -1034,7 +1027,7 @@ fn lsp_find_enclosing_call(line: Int, col: Int) -> List[Int] {
     [-1, -1]
 }
 
-fn lsp_handle_signature_help(id: Int, root: Int) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_signature_help(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "null")
@@ -1131,22 +1124,26 @@ fn lsp_code_action_json(title: Str, kind: Str, escaped_uri: Str, edits: Str) -> 
     "\{\"title\":\"{json_escape(title)}\",\"kind\":\"{kind}\",\"edit\":\{\"changes\":\{\"{escaped_uri}\":[{edits}]\}\}\}"
 }
 
-fn lsp_handle_code_action(id: Int, root: Int) ! IO {
+fn lsp_handle_code_action(id: Int, root: JsonValue) ! IO {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "[]")
         return
     }
-    let params_node = json_get(root, "params")
-    let range_node = if params_node != -1 { json_get(params_node, "range") } else { -1 }
-    if range_node == -1 {
+    let range_node = lsp_path(root, ["params", "range"])
+    if range_node.is_none() {
         lsp_send_response_int(id, "[]")
         return
     }
-    let start_node = json_get(range_node, "start")
-    let end_node = json_get(range_node, "end")
-    let req_start_line = if start_node != -1 { json_as_int(json_get(start_node, "line")) } else { -1 }
-    let req_end_line = if end_node != -1 { json_as_int(json_get(end_node, "line")) } else { -1 }
+    let range = range_node.unwrap()
+    let req_start_line = match range.get("start") {
+        Some(start) => lsp_int(start.get("line"), 0)
+        None => -1
+    }
+    let req_end_line = match range.get("end") {
+        Some(end) => lsp_int(end.get("line"), 0)
+        None => -1
+    }
 
     let mut sb = StringBuilder.new()
     sb.write("[")
@@ -1197,7 +1194,7 @@ fn lsp_handle_code_action(id: Int, root: Int) ! IO {
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_dispatch(method: Str, id_int: Int, id_is_present: Int, root: Int) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, FS.Read, Env.Exit, Env.Read {
+fn lsp_dispatch(method: Str, id_int: Int, id_is_present: Int, root: JsonValue) ! IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, FS.Read, Env.Exit, Env.Read {
     if method == "initialize" {
         let result = lsp_handle_initialize()
         if id_is_present != 0 {
@@ -1290,18 +1287,20 @@ pub fn lsp_start() ! State, IO, Lex.Tokenize, Parse, Parse.Build, Diag.Report, T
             continue
         }
 
-        json_clear()
-        let root = json_parse(msg)
-        if root == -1 {
+        let parsed = json.parse(msg)
+        if parsed.is_err() {
             continue
         }
+        let root = parsed.unwrap()
 
-        let method_node = json_get(root, "method")
-        let method = if method_node != -1 { json_as_str(method_node) } else { "" }
+        let method = lsp_str(root.get("method"))
 
-        let id_node = json_get(root, "id")
-        let id_is_present = if id_node != -1 { 1 } else { 0 }
-        let id_int = if id_node != -1 && json_type(id_node) == JSON_INT { json_as_int(id_node) } else { 0 }
+        let id_node = root.get("id")
+        let id_is_present = if id_node.is_some() { 1 } else { 0 }
+        let id_int = match id_node {
+            Some(JsonValue.Int(n)) => n
+            _ => 0
+        }
 
         lsp_dispatch(method, id_int, id_is_present, root)
         lsp_log_memory_stats(method)
