@@ -55298,12 +55298,24 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
         if recv >= 0 && tc_tid_is_no_info(recv) == 0 {
             let rk = tc_tid_kind(recv)
             if is_builtin_method_on_receiver(rk, method) != 0 { return CallReach.BuiltinMethod }
-            if tc_builtin_std_trait(rk, method).is_some() { return CallReach.BuiltinMethod }
+            // The owner lowering reads, so a fieldless enum's eq and cmp are built-in here too.
+            if tc_std_trait_owner(recv, method).is_some() { return CallReach.BuiltinMethod }
             if (rk == TyKind.Struct || rk == TyKind.Enum) && tc_field_tid_at_instance(recv, method) >= 0 { return CallReach.Value }
             // Into is compiler-known on every receiver, a Map too, whose closed surface omits it.
             if tc_is_into_method(method) { return CallReach.BuiltinMethod }
             if rk == TyKind.Struct || rk == TyKind.Enum || rk == TyKind.Typevar {
-                if tc_std_trait_of_method(method).is_some() || tc_derived_sig(recv, method) >= 0 { return CallReach.Derived }
+                match tc_std_trait_of_method(method) {
+                    Some(tr) => {
+                        // A type parameter answers through its bound, and a written impl
+                        // answers before a derive of the same trait.
+                        if rk == TyKind.Typevar { return CallReach.TraitBound }
+                        if tc_written_impl_holds(recv, tr, method) { return CallReach.TraitImpl }
+                        return CallReach.Derived
+                    }
+                    None => {
+                        if tc_derived_sig(recv, method) >= 0 { return CallReach.Derived }
+                    }
+                }
             }
             let bname = tc_builtin_receiver_name(recv)
             if bname != "" && tc_method_trait_names(bname, method) != "" { return CallReach.BuiltinRecvImpl }
@@ -55337,6 +55349,9 @@ fn tc_derived_static_sig(owner: Str, method: Str) -> Int {
 // The declared row a call runs: the impl's for a concrete receiver, the trait method's for a
 // bound, and otherwise the signature's, with `_` read off this call's instance and FFI kept.
 fn tc_call_row(node: Int, f: ReachedCall) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    // A trait call with no declaration is a std trait method on a later-filled receiver. Its
+    // trait declares no row, and an impl may not add one.
+    if f.decl < 0 && (f.kind == CallReach.TraitImpl || f.kind == CallReach.TraitBound) { return [] }
     match f.kind {
         CallReach.TraitImpl => tc_er_impl_row(tc_er_call_receiver(node), f.decl, tc_er_call_want(node, tc_no_binds), 0)
         CallReach.TraitBound => tc_er_fn_row(f.decl)
@@ -55392,6 +55407,8 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
             tc_er_require(program, node, held, owner, "{node_name(ed)}.{node_name(f.decl)}", tc_er_op_effect(ed, f.decl))
         }
         CallReach.TraitImpl => {
+            // With no declaration it is a std trait method, whose row tc_call_row reads as empty.
+            if f.decl < 0 { return }
             if tc_er_charge_stmt_op(program, node, held, owner, f) { return }
             // `Closeable.close(r)` names the trait but runs the impl of a concrete `r`.
             for req in tc_call_row(node, f) { tc_er_require(program, node, held, owner, node_name(f.decl), req) }
@@ -55400,6 +55417,7 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
             // A call through a bound reaches the trait's own declaration, which registers no row
             // in its signature, so the row is read off the declaration. `_` there is opaque:
             // the type parameter stands for every impl (§4.15.3).
+            if f.decl < 0 { return }
             let shown = "{tc_er_receiver_shown(node, tc_method_block.get(f.decl) ?? -1)}.{node_name(f.decl)}"
             for req in tc_call_row(node, f) {
                 if req != "FFI" && !req.starts_with("FFI.") { tc_er_require(program, node, held, owner, shown, req) }
