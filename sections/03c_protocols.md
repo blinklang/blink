@@ -243,9 +243,9 @@ Both forms are valid. Method chaining is idiomatic for iterator pipelines; `|>` 
 
 ---
 
-### 3c.2 Type Conversions: From, Into, TryFrom
+### 3c.2 Type Conversions: From, Into, TryFrom, TryInto
 
-Blink has no implicit conversions. Every type conversion is explicit, visible in source, and compiler-checked. Three compiler-known traits provide the conversion protocol.
+Blink has no implicit conversions. Every type conversion is explicit, visible in source, and compiler-checked. Four compiler-known traits provide the conversion protocol.
 
 #### The `From` Trait
 
@@ -298,6 +298,13 @@ let err: ConfigError = fs_error.into()   // works because From[FsError] for Conf
 ```
 
 **Why auto-derive only.** If users could implement `Into` directly, you could create incoherent pairs (`A: Into[B]` without `B: From[A]`), breaking the bidirectional guarantee. One source of truth: implement `From`, get `Into` for free. (Vote: 4-1, AI/ML dissented wanting no Into at all — but method-call syntax is important for chaining.)
+
+**`Into` is the bound for a conversion in a generic body.** Because users never implement `Into`, `T: Into[U]` holds exactly when `From[T] for U` holds. So the bound `[T: Into[Int]]` lets a generic body call `Int.from(a)` as well as `a.into()`. With no bound, `Int.from(a)` is E0306 in the body, at its definition (§3.6 *Trait Bounds*):
+
+```blink
+fn f[T](a: T) -> Int { Int.from(a) }               // E0306, help: write `[T: Into[Int]]`
+fn f2[T: Into[Int]](a: T) -> Int { Int.from(a) }   // ok: f2(3) gives 3, f2("x") is E0306 at the call
+```
 
 #### A Generic Qualifier That Matches Two Impls
 
@@ -449,13 +456,40 @@ impl TryFrom[Int] for Port {
 }
 ```
 
+#### The `TryInto` Trait (Auto-Derived, Never User-Implemented)
+
+```blink
+trait TryInto[T] {
+    fn try_into(self) -> Result[T, ConversionError]
+}
+```
+
+`TryInto[T]` is the mirror of `TryFrom[T]`, as `Into` is the mirror of `From`. The compiler auto-derives `TryInto[U] for T` whenever `TryFrom[T] for U` exists. This includes each `TryFrom` impl that a refinement type gets, so `Int` implements `TryInto[Port]`. Users never implement `TryInto`. A hand-written `impl TryInto[...] for ...` is a compile error, the same as a hand-written `Into` impl. The help says to implement `TryFrom` instead.
+
+```blink
+let port: Result[Port, ConversionError] = 8080.try_into()   // the same as Port.try_from(8080)
+```
+
+`T: TryInto[U]` holds exactly when `TryFrom[T] for U` holds. So the bound `[T: TryInto[Int]]` lets a generic body call `Int.try_from(a)`. With no bound, the call is E0306 in the body (§3.6 *Trait Bounds*):
+
+```blink
+fn g[T](a: T) -> Result[Int, ConversionError] { Int.try_from(a) }                // E0306, help: write `[T: TryInto[Int]]`
+fn g2[T: TryInto[Int]](a: T) -> Result[Int, ConversionError] { Int.try_from(a) } // ok: g2(3) gives Ok(3)
+
+impl TryInto[Int] for Str { ... }   // compile error: users never implement `TryInto`
+                                    //   help: write `impl TryFrom[Str] for Int` instead
+```
+
+This section does not decide whether `From[T] for U` also gives `TryFrom[T] for U`.
+
 #### Compiler-Known Conversion Traits
 
 | Trait | Compiler behavior |
 |-------|------------------|
 | `From[T]` | Infallible conversion. User-implemented. Enables `Into` auto-derivation. |
 | `Into[T]` | Auto-derived from `From`. Provides `.into()` method-call syntax. Never user-implemented. |
-| `TryFrom[T]` | Fallible conversion returning `Result[Self, ConversionError]`. User-implemented. Auto-generated for refinement types. |
+| `TryFrom[T]` | Fallible conversion returning `Result[Self, ConversionError]`. User-implemented. Auto-generated for refinement types. Enables `TryInto` auto-derivation. |
+| `TryInto[T]` | Auto-derived from `TryFrom`. Provides `.try_into()` method-call syntax. Never user-implemented. |
 
 #### The `?` Operator and Error Types
 

@@ -7038,7 +7038,7 @@ fn main() {
 
 **Values, never identity.** `==` never compares identity. Two lists with equal elements are `==` when they are different cells, and wrapping a value in `Option` or `Result` does not change what `==` compares. `Set` and `Map` compare by membership: iteration order is not part of the value (*Hash Contract and Seeding*).
 
-**Generic code.** `==` on a container of a type parameter needs the bound that the table gives. `fn same[T](a: Option[T], b: Option[T]) -> Bool { a == b }` is an error. Write `fn same[T: Eq](a: Option[T], b: Option[T]) -> Bool { a == b }`.
+**Generic code.** `==` on a container of a type parameter needs the bound that the table gives. `fn same[T](a: Option[T], b: Option[T]) -> Bool { a == b }` is `error[TraitBoundNotSatisfied]` (E0306) at `==`, with the help `[T: Eq]` (§3.6 *Trait Bounds*). Write `fn same[T: Eq](a: Option[T], b: Option[T]) -> Bool { a == b }`.
 
 **Range equality.** `==` on two ranges compares the start, the end and the kind (`..` or `..=`). It compares nothing else: it does not walk the elements and it does not test for an empty range. It costs the same for every length of range, and its rule is the same for every `T`, `Float` included. Each bound is compared with the `==` of `T`.
 
@@ -7587,12 +7587,16 @@ An argument whose type does not implement the bound's trait is `error[TraitBound
 
 The E0306 of a call carries a `note:` that names the declaration which wrote the bound and gives its location, as `` `max` declares `T: Ord` at a.bl:1:8 ``. The `--json` form carries the note too. The same note is part of the error for a bound written on a type declaration (§3.6 *Bounds on a Type Declaration*), where the bound is checked at each place a program writes or infers the type, not only at a call.
 
-**A type parameter has only the bounds it declares.** The compiler types a generic body once, at its definition. Inside the body, a type parameter `T` has the methods of its declared bounds and no other method. The body does not get a bound from a call site or from an instance. This holds whether or not any code calls the function.
+**A type parameter has only the bounds it declares.** The compiler types a generic body once, at its definition. The body does not get a bound from a call site or from an instance. This holds whether or not any code calls the function. `blink check` and `blink build` give the same verdict (§6.7).
 
-Two rules follow:
+**Each trait obligation in the body is solved at the definition.** An obligation is a fact "this type implements this trait" that the body needs. A method call, a static call through a type head, a call to a function with a bound, an operator, `==`, an interpolation, `a.into()` and a `Map` key each need one. Two lookups solve them. Neither is an exception to the other:
 
-- A method call on a `T` whose bounds lack that method is `error[UnresolvedMethod]` (E0505) (§6.3.3).
-- A call in the body that passes a `T` where the callee needs a bound is `error[TraitBoundNotSatisfied]` (E0306) at that call. The `help:` says to add the bound to `T`.
+1. **A member looked up on `T` comes from the bounds of `T` only.** This covers `T.from(x)`, `T.default()` and `a.m()` with `a: T`. No impl gives `T` a member. So the reflexive `impl From[T] for T` (§3c.2) never makes `T.from(a)` legal. A member that no bound gives is `error[UnresolvedMethod]` (E0505) (§6.3.3).
+2. **Each other obligation is proved by a bound on `T`, or by an impl that holds for every `T`.** This covers a static call through a concrete head (`Int.from(a)`, `Str.from(xs)`), a call to a function with a bound (`h(x)`), an operator, `==` and an interpolation. A blanket impl, such as `impl[U] From[List[U]] for Str`, holds for every `T`. The reflexive impl does not prove `From[T] for Int`: it holds only when `T` is `Int`, and the body does not know that. An obligation that nothing proves is `error[TraitBoundNotSatisfied]` (E0306) at the expression that needs it.
+
+Both lookups are parametric (*Parametricity*, §3.6 *Polymorphic Trait Implementations*): neither uses the type that `T` stands for. The verdict holds for each instance, because impls do not overlap and Blink does not specialize (`error[OverlappingImpls]` (E0526), §3.6 *No Impl Overlap*). So the impl that proves an obligation in the body is the impl that each instance uses.
+
+Three obligations keep the code that this spec gives them: a failed `Display` obligation is E0523 (*Display Format Protocol*), a type parameter as a `Map` key or a `Set` element with no `Hash` bound is E1400 (*Hash Contract and Seeding*), and an operation on `Self` in a trait default body is E0305. A conversion whose source type holds no type parameter, such as `Int.from("x")`, stays `error[NoConversionImpl]` (E0312) (§3c.2). When the source type holds a type parameter of the body, the code is E0306, or E0505 under lookup 1.
 
 ```blink
 trait Sh { fn sh(self) -> Int }
@@ -7608,9 +7612,141 @@ fn k[T: Sized](x: T) -> Int { x.len() }     // ok: `Sized` gives `len`
 fn main() -> Int { k(1) }                   // error[TraitBoundNotSatisfied] (E0306) at `k(1)`: `Int` does not implement `Sized`
 ```
 
-`g` is E0306 although no code calls it, and although `g(1)` would run and give `2` if the compiler let it through. The compiler does not type `g` again for `T := Int`. `blink check` and `blink build` give the same verdict (§6.7).
+`g` is E0306 although no code calls it, and although `g(1)` would run and give `2` if the compiler let it through. The compiler does not type `g` again for `T := Int`.
 
-A rule that depends on the type that `T` stands for, such as the pointee of `Ptr[T]` (§9.1), is judged on each instance of the function that exists in the program. A generic function with no instance has no such judgment.
+**Conversions.** Each case below has its own line. The two lookups give each verdict:
+
+```blink
+fn f[T](a: T) -> Int { Int.from(a) }                     // error[TraitBoundNotSatisfied] (E0306) at `Int.from(a)`
+                                                         //   help: write `[T: Into[Int]]`
+fn f2[T: Into[Int]](a: T) -> Int { Int.from(a) }         // ok
+fn f3[T](a: T) -> Str { Str.from(a) }                    // E0306 at `Str.from(a)`, help: write `[T: Into[Str]]`
+fn f4[T](a: T) -> Int { a.into() }                       // error[UnresolvedMethod] (E0505) at `into`
+                                                         //   help: write `[T: Into[Int]]`
+
+fn g[T](a: T) -> Result[Int, ConversionError] { Int.try_from(a) }                // E0306 at `Int.try_from(a)`
+                                                                                 //   help: write `[T: TryInto[Int]]`
+fn g2[T: TryInto[Int]](a: T) -> Result[Int, ConversionError] { Int.try_from(a) } // ok
+
+fn r[T](a: T) -> T { T.from(a) }                         // error[UnresolvedMethod] (E0505) at `T.from`
+                                                         //   help: `a` already has type `T`; use `a`
+fn r2[T](x: Int) -> T { T.from(x) }                      // E0505 at `T.from`, help: write `[T: From[Int]]`
+fn r3[T: From[Int]](x: Int) -> T { T.from(x) }           // ok
+
+fn main() {
+    io.println("{f2(3)}")                                // 3: the reflexive `From[Int] for Int` proves `Int: Into[Int]`
+    io.println("{f2("x")}")                              // E0306 at `f2("x")`: `Str` does not implement `Into[Int]`
+    io.println("{g2(3)}")                                // Ok(3)
+}
+```
+
+`f` is one error, in the body. A call `f(3)` or `f("x")` adds no error, and no instance of `f` reports one.
+
+The help on `T.from(a)` says "use `a`" only when the type of the argument is exactly `T`. For each other argument, the help writes the full bound with its type argument, as for `r2`.
+
+**Why a `from` call needs an `Into` bound.** `Int.from(a)` needs `From[T] for Int`. `Int` is on the left of that fact, and a bound on a binder always has `T` on its left. `Into` is the mirror of `From`: users never implement `Into`, so `T: Into[Int]` holds exactly when `From[T] for Int` holds (§3c.2 *The `Into` Trait*). The bound on `T` proves the obligation. `TryInto` is the mirror of `TryFrom` in the same way. The help gives these pairs:
+
+| The body calls | The help writes |
+|---|---|
+| `Int.from(a)` or `a.into()`, with `a: T` | `[T: Into[Int]]` |
+| `Int.try_from(a)` or `a.try_into()`, with `a: T` | `[T: TryInto[Int]]` |
+| `T.from(x)`, with `x: Int` | `[T: From[Int]]` |
+| `a == b`, with `a: T` | `[T: Eq]` |
+
+When the binder already has bounds, the help adds to them. For `[T: Debug]` it writes `[T: Debug + Into[Int]]`. It never writes a second `[T: ...]`.
+
+**Operators and impls that hold for every `T`.** An operator and `==` follow lookup 2. A concrete head with a blanket impl is proved by that impl, plus any bound that the impl writes:
+
+```blink
+fn eq[T](a: T, b: T) -> Bool { a == b }                  // E0306 at `==`, help: write `[T: Eq]`
+fn eq2[T: Eq](a: T, b: T) -> Bool { a == b }             // ok
+
+type Bag { n: Int }
+impl[U] From[List[U]] for Bag {
+    fn from(xs: List[U]) -> Bag { Bag { n: xs.len() } }
+}
+fn bag[T](xs: List[T]) -> Bag { Bag.from(xs) }           // ok: the impl holds for every `T`
+
+type Line { s: Str }
+impl[U: Display] From[List[U]] for Line {
+    fn from(xs: List[U]) -> Line { Line { s: xs.map(fn(x) { "{x}" }).join(" ") } }
+}
+fn line[T](xs: List[T]) -> Line { Line.from(xs) }        // E0306 at `Line.from(xs)`, help: write `[T: Display]`
+fn line2[T: Display](xs: List[T]) -> Line { Line.from(xs) } // ok
+
+fn s[T](xs: List[T]) -> Str { Str.from(xs) }             // E0306 at `Str.from(xs)`: no impl `From[List[T]] for Str`
+```
+
+When no impl can prove the obligation for any bound on `T`, the E0306 names the missing impl, as for `s`. It gives no bound help, because no bound fixes it.
+
+**The limit of a bound on a binder.** A bound on a binder states `T: Tr`. It states an obligation of the form `Tr[T] for Concrete` only through a mirror trait. `Into` and `TryInto` are the only mirror traits. For a user trait, the user puts the bound on `T` in another shape:
+
+```blink
+trait Load[S] { fn load(s: S) -> Self }
+type Cfg { name: Str }
+
+fn read[T](a: T) -> Cfg { Cfg.load(a) }                  // E0306 at `Cfg.load(a)`: no bound on `T` states `Load[T] for Cfg`
+
+trait ToCfg { fn to_cfg(self) -> Cfg }
+fn read2[T: ToCfg](a: T) -> Cfg { a.to_cfg() }           // ok: the bound is on `T`
+```
+
+**In an impl body.** The same rules hold. The help writes the binder form too:
+
+```blink
+type Box[T] { v: T }
+trait Show { fn n(self) -> Int }
+impl[T] Show for Box[T] { fn n(self) -> Int { Int.from(self.v) } }   // E0306 at `Int.from(self.v)`
+                                                                     //   help: write `impl[T: Into[Int]]`
+```
+
+An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[Int]` and `where Int: From[T]` are both valid on this impl, and they state the same fact. The help shows only the binder form. A `where` clause can state any obligation, also one with no mirror trait: `impl[T] Show for Wrap[T] where Cfg: Load[T]`. The help writes a `where` item only when no mirror trait exists.
+
+**Rules judged on each instance.** A bound cannot state every fact about the type that `T` stands for. Each rule on this list is judged on each instance of the function that exists in the program:
+
+1. The type argument of `Ptr[T]` is one that `Ptr` accepts: `error[InvalidPtrTypeParam]` (E0810), §9.1.1 *The `Ptr[T]` Type*.
+
+The list is closed. A new entry is a change to this spec. `T := Void` is not on the list: it is E0828 at the call, written or inferred (§9.1.1), so `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
+
+```blink
+@trusted(audit: "RAW-1")
+fn p[T](x: Ptr[T]) -> Int { ... }      // the `Ptr[T]` rule is judged on each instance of `p`
+fn q[T](a: T) -> Str { Str.from(a) }   // trait resolution: judged once, in the body (E0306)
+```
+
+**Where a per-instance error points.** The primary location is the first call whose type arguments hold no type parameter. That is the call that the user wrote with concrete types. The error adds one note for each generic call between that call and the body, and one note at the line of the body that holds the rule. The compiler may fold a long chain of notes.
+
+`lib.bl`:
+
+```blink
+@trusted(audit: "RAW-1")
+fn inner[T](n: Int) -> Bool {
+    with ffi.scope() as scope {
+        let p: Ptr[T] = scope.alloc_n[T](n)
+        p.is_null()
+    }
+}
+
+pub fn outer[T](n: Int) -> Bool {
+    inner[T](n)
+}
+```
+
+`main.bl`:
+
+```blink
+import lib
+fn main() {
+    io.println("{lib.outer[Str](4)}")
+}
+```
+
+```
+error[InvalidPtrTypeParam]: `Str` is not FFI-compatible as the pointee of `Ptr[T]`
+  --> main.bl:3:18
+  note: required by `inner[T]`, called at lib.bl:10:5
+  note: required by `Ptr[T]` in `inner`, at lib.bl:4:16
+```
 
 #### Bounds on a Type Declaration
 
@@ -8076,7 +8212,8 @@ Certain traits have special meaning to the compiler. They are defined in the sta
 | `Neg` | Enables unary `-` operator. Sealed to signed numeric types. |
 | `From[T]` | Infallible type conversion. Enables `Into[T]` auto-derivation. User-implemented. |
 | `Into[T]` | Auto-derived mirror of `From`. Provides `.into()` method syntax. Never user-implemented. |
-| `TryFrom[T]` | Fallible conversion returning `Result[Self, ConversionError]`. Auto-generated for refinement types. |
+| `TryFrom[T]` | Fallible conversion returning `Result[Self, ConversionError]`. Enables `TryInto[T]` auto-derivation. Auto-generated for refinement types. |
+| `TryInto[T]` | Auto-derived mirror of `TryFrom`. Provides `.try_into()` method syntax. Never user-implemented. |
 | `Closeable` | Signals non-memory resources needing deterministic cleanup. Enables `with...as` scoped resource blocks. A `Closeable` type also implements `Scoped` (§4.7.2). |
 | `Scoped` | Enter and exit around a block. Enables `with` on a scoped value (§4.7.2). Every `Closeable` type implements it, with `Context = Self`. |
 | `Iterator` | Enables `for`-loop iteration, lazy adapter methods (`.map()`, `.filter()`, etc.), and `.collect()` materialization. |

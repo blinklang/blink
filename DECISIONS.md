@@ -123,6 +123,7 @@ Decided by expert panel vote. See [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md) for ful
 | Numeric conversions | Both named methods (`.to_float()`) AND From/TryFrom impls | 4-1 (AI/ML: traits only) |
 | `?` error conversion | No auto `.into()` on Err. Exact type match required. Use `.map_err()` | 4-1 (DevOps: auto-convert) |
 | Generic From bounds | `fn foo[T: From[Str]](s: Str) -> T { T.from(s) }` is valid | 5-0 |
+| Trait obligations in a generic body (§3.6 *Trait Bounds*, §3c.2, §6.7.5) | Every trait obligation in a generic body is solved at its definition, with or without callers. A member on `T` (`T.from(x)`, `T.default()`, `a.m()`) comes from the bounds of `T` only, else E0505; any other obligation (`Int.from(a)`, `==`, an operator, interpolation) is proved by a bound on `T` or by an impl that holds for every `T`, else E0306 at that expression. `fn f[T](a: T) -> Int { Int.from(a) }` is E0306 with the help `[T: Into[Int]]`; the bound goes on the binder (a fn has no `where`). `TryInto` is auto-derived from `TryFrom` and never user-implemented; `Int.try_from(a)` needs `[T: TryInto[Int]]`. `T.from(a)` with `a: T` is E0505 with the help "`a` already has type `T`; use `a`". Only the rules on a closed list are judged on each instance; the list has one entry, the type argument of `Ptr[T]` (E0810). Such an error points at the first call with no type parameter in its type arguments, with one note per generic call and one at the body line. In an impl the help writes the binder form `impl[T: Into[Int]]`. See [rationale](decisions/generic-body-trait-obligations.md) | Q1-Q8: 6-0 each (Q6 B, rest A); AI-First 5/5 pass |
 | If/else as expression | Always an expression. Value discarded → type `()`. Both branches type-unify when value is used | 5-0 |
 | Else mandatory (expression context) | Required when value is used (let, return, arg). Optional when standalone (type `()`) | 5-0 |
 | `if let` syntax | Rejected for v1. `match` + `??` cover use cases. Principle 2 | 5-0 |
@@ -1032,6 +1033,7 @@ Full deliberation records for each decision. Each file contains expert votes, re
 | The Exit Sweep of a DB Driver | [decisions/db-exit-sweep.md](decisions/db-exit-sweep.md) |
 | The Debug and Display of a JsonValue | [decisions/json-value-debug.md](decisions/json-value-debug.md) |
 | The Nesting Depth of JSON Values | [decisions/json-nesting-depth.md](decisions/json-nesting-depth.md) |
+| Trait Obligations in a Generic Body | [decisions/generic-body-trait-obligations.md](decisions/generic-body-trait-obligations.md) |
 | The JSON Shape of a Derived Enum | [decisions/json-enum-shape.md](decisions/json-enum-shape.md) |
 
 ---

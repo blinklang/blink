@@ -846,13 +846,14 @@ $ echo $?
 
 #### 6.7.5 Generic Functions
 
-A generic function body is typed once, at its definition. `blink check` gives the same verdict on it whether or not code calls it, and whether or not an instance exists. A method call on a type parameter `T` that no bound of `T` gives is E0505 (§6.3.3). A call that passes `T` where the callee needs a bound is E0306 at the call (§3.6 *Trait Bounds*). A rule that depends on the type that `T` stands for is judged on each instance that exists.
+A generic function body is typed once, at its definition. `blink check` gives the same verdict on it whether or not code calls it, and whether or not an instance exists. Each trait obligation in the body is solved there (§3.6 *Trait Bounds*). A member looked up on a type parameter `T` that no bound of `T` gives is E0505 (§6.3.3). Each other obligation that no bound on `T` and no impl that holds for every `T` proves is E0306 at the expression that needs it. This covers a call to a function with a bound, a conversion such as `Int.from(a)`, an operator and `==`. Only the rules on the closed list in §3.6 *Trait Bounds* are judged on each instance that exists.
 
 ```blink
 trait Sh { fn sh(self) -> Int }
 fn h[U: Sh](x: U) -> Int { x.sh() }
 
 fn g[T](x: T) -> Int { h(x) }       // E0306 at `h(x)`: write `[T: Sh]`. No code calls `g`; the verdict is the same.
+fn f[T](a: T) -> Int { Int.from(a) } // E0306 at `Int.from(a)`: write `[T: Into[Int]]`. A call `f(3)` adds no error.
 ```
 
 A generic that needs ever larger instances of itself is not a cause outside the Blink source. `blink check` reports it as E0324 on the declaration, or as E0325 when the budget stops the program (§3.4 *Limit on Generic Instances*). It does not hang, and it does not run out of memory. The LSP and the daemon report the same errors. A file with another error shows that error first, and `blink check` and `blink build` still give the same verdict for the same file.

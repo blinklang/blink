@@ -2349,6 +2349,16 @@ fn raw_getenv(name: Ptr[U8]) -> Ptr[U8] ! Env
 
 **The `Void` type:** `Void` is the FFI-only marker for C's incomplete `void` pointee type. It is **well-formed only as the argument of `Ptr[_]`** — `Ptr[Void]` is `void*`. `Void` has no value representation (see *`.deref()` / `.write()` on `Ptr[Void]`* below): it is not a value type, and it may not appear as a standalone type, a function parameter or return type, a field type, or a generic argument anywhere except directly under `Ptr`. Every such non-`Ptr` use is a compile error (**E0828**) whose fix points at the unit type — the type that carries "no meaningful value" for a Blink value, parameter, or return is `()` (the unit type, §3.8), never `Void`.
 
+A type parameter bound to `Void` is a generic argument outside `Ptr`, whether the program writes it or the compiler infers it. Both are E0828 at the call. So a generic body never has `T := Void`, and E0825 fires only on a written `Ptr[Void]`:
+
+```blink
+fn r[T](p: Ptr[T]) -> T { p.deref() }   // ok: `T` is never `Void`
+fn use_it(vp: Ptr[Void]) {
+    r[Void](vp)                        // E0828 at the call: `Void` as the argument of `T`
+    r(vp)                              // E0828 at the call: `T := Void` is inferred
+}
+```
+
 `()` and `Void` are two different kinds of thing, and the confinement of `Void` to `Ptr[Void]` is its definition, not a restriction bolted onto a general type. `()` is an *inhabited* value type: one value, a representation, usable as a return, a field, or a generic argument (`Result[(), E]`, `Map[Str, ()]`). `Void` mirrors C's incomplete `void` — no value representation, existing only as the thing a `void*` points at. This is exactly why `Ptr[Void].deref()` / `.write()` are rejected (E0825, below): there is no value of type `Void` to read or write.
 
 **Valid type parameters:** `Ptr[T]` accepts only FFI-compatible types: `Void`, `U8`, `U16`, `U32`, `U64`, `I8`, `I16`, `I32`, `Int` (maps to `int64_t`), `Float` (maps to `double`), and `Ptr[T]` itself (for pointer-to-pointer). Any other type (e.g., `Ptr[Str]`, `Ptr[List[T]]`) is a compile error.
@@ -5325,7 +5335,8 @@ All compiler-known traits are in the prelude. They are compiler-known for one of
 | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg` | Arithmetic operators (sealed) |
 | `From[T]` | Infallible conversion, `Into` auto-derivation |
 | `Into[T]` | `.into()` method (auto-derived from `From`) |
-| `TryFrom[T]` | Fallible conversion |
+| `TryFrom[T]` | Fallible conversion, `TryInto` auto-derivation |
+| `TryInto[T]` | `.try_into()` method (auto-derived from `TryFrom`) |
 | `Closeable` | `with...as` scoped resources |
 | `Iterator[T]` | Lazy iteration, adapter methods |
 | `IntoIterator[T]` | `for x in expr` desugaring |
