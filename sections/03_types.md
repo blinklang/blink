@@ -149,7 +149,7 @@ fn lookup(cache: Map[Str, Int?], key: Str) -> Int?? {
 
 **The rule binds the standard library.** No `std` module exports a function form of a built-in method. A `std` function that a method or the compiler lowers to is not exported, so user code cannot name it. Derived code (§3.6.1, §3.6.2) calls such functions after name resolution, so no visibility rule applies to those calls.
 
-**Removed function forms.** Earlier versions of the standard library exported function forms of built-in methods. A call to one of these names gives the usual undefined-function error (E0504), with a fix that names the replacement. An import that names one of them (`import std.list.{list_map}`) gets the same error and fix at the import. The compiler keeps the table below for good. It looks in the table only when name lookup fails, so a program that declares its own `fn parse_int` still compiles and calls that function. The third column says when the replacement does not give the same result type or value. Then the fix must change more than the call.
+**Removed function forms.** Earlier versions of the standard library exported function forms of built-in methods, and a handle API of `json_*` functions in `std.json` that worked on node indexes. A call to one of these names gives the usual undefined-function error (E0504), with a fix that names the replacement. An import that names one of them (`import std.list.{list_map}`) gets the same error and fix at the import. The compiler keeps the table below for good. It looks in the table only when name lookup fails, so a program that declares its own `fn parse_int` still compiles and calls that function. The third column says when the replacement does not give the same result type or value. Then the fix must change more than the call.
 
 | Removed name | Replacement | Result changes |
 |---|---|---|
@@ -175,6 +175,21 @@ fn lookup(cache: Map[Str, Int?], key: Str) -> Int?? {
 | `parse_int(s)` | `s.parse_int()` (§3.2.1 *Parsing*) | yes: `Int` becomes `Result[Int, ConversionError]`, and text such as `"12x"` or `""` gives `Err` |
 | `parse_float(s)` | `s.parse_float()` | yes: `Float` becomes `Result[Float, ConversionError]`, and text such as `"1.5x"` or `""` gives `Err` |
 | `json_escape_str(s)` | `json.stringify(JsonValue.Str(s))` (§3.6.2) | yes: the result has the surrounding quotes |
+| `json_parse(s)` | `json.parse(s)` (§3.6.3) | yes: the node index `Int` (`-1` on error) becomes `Result[JsonValue, JsonError]` |
+| `json_encode(v)`, `json_serialize(v)` | `json.stringify(v)` | yes: `v` is a `JsonValue`, not a node index |
+| `json_encode_pretty(v)`, `json_encode_indent(v, n)` | `json.pretty(v)` | yes: `v` is a `JsonValue`, and `json.pretty` takes no indent width |
+| `json_get(v, k)`, `json_at(v, i)` | `v.get(k)`, `v.at(i)` (§3.6.3 *Dynamic Navigation*) | yes: the node index `Int` (`-1` when missing) becomes `Option[JsonValue]` |
+| `json_len(v)` | `v.len()` | yes: `v` is a `JsonValue`; the result is the same `Int` |
+| `json_key_at(v, i)` | `v.keys().get(i)` | yes: `Str` (`""` when `i` is out of range) becomes `Option[Str]` |
+| `json_obj_child_at(v, i)` | a `match` on `JsonValue.Object(fields)`, then `fields.get(i)` | yes: the node index `Int` (`-1` when missing) becomes `Option[(Str, JsonValue)]` |
+| `json_type(v)` | `v.is_null()`, `v.is_str()`, `v.is_int()` and the other `is_*` tests, or a `match` on `v` | yes: the `Int` code becomes a `Bool` per test |
+| `json_as_str(v)`, `json_as_int(v)`, `json_as_float(v)`, `json_as_bool(v)` | `v.as_str()`, `v.as_int()`, `v.as_float()`, `v.as_bool()` | yes: the result becomes `Option` of the same type (`json_as_bool` gave an `Int`) |
+| `json_as_char(v)`, `json_char_fits(v)`, `json_char_error(v, s)` | `v.as_str()`, then a test that the `Str` holds one character | yes: the result becomes `Option[Str]` |
+| `json_int_fits(v, lo, hi)`, `json_int_range_error(v, lo, hi, ty, s)` | `v.as_int()`, then a range test | yes: the result becomes `Option[Int]` |
+| `json_new_object()`, `json_new_array()` | `JsonValue.Object([])`, `JsonValue.Array([])` | yes: the node index `Int` becomes a `JsonValue` |
+| `json_new_str(s)`, `json_new_int(n)`, `json_new_float(x)`, `json_new_bool(b)`, `json_new_null()` | `JsonValue.Str(s)`, `JsonValue.Int(n)`, `JsonValue.Float(x)`, `JsonValue.Bool(b)`, `JsonValue.Null` | yes: the node index `Int` becomes a `JsonValue`, and `json_new_bool` took an `Int` where `JsonValue.Bool` takes a `Bool` |
+| `json_set(o, k, v)`, `json_push(a, v)`, `json_remove(o, k)` | build the `fields` or `items` list, then make the value with `JsonValue.Object(fields)` or `JsonValue.Array(items)` | yes: a `JsonValue` has no mutator, so the code makes a new value in place of a change to a node |
+| `json_clear()` | none: delete the call | no: a `JsonValue` is an ordinary value, and no shared state needs a reset (§3.6.3) |
 | `list_concat(a, b)` | `a.append(b)` (§3.2.2 *Concatenation*) | no |
 | `Map()`, `Map[K, V]()` | `Map.new()`, `Map.new[K, V]()` (§3.2.2 *Construction and Mutability*) | no |
 | `Set()`, `Set[T]()` | `Set.new()`, `Set.new[T]()` | no |
