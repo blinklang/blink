@@ -218,17 +218,29 @@ let mut tc_ret_mint_start: List[Int] = []
 let mut tc_ret_mint_tids: List[Int] = []
 
 // The binder tids each generic reference was checked at, by node, for mono: a generic call, a
-// method call or static call through an impl with binders, and a generic fn named as a value.
-// `own` holds the callee's own binders in the signature's binder order, and `impl_tids` the
-// binders of impl `im` in header order; -1 is a binder the check left without a bind. The tids
-// are inference's, so a reader resolves them, and inside a generic body they may hold that
-// body's binders, which mono substitutes per instance. They live in tc_calls.binder_records,
-// which the finalization flush keeps, unlike tc_calls.open_tids.
+// method call or static call through an impl with binders, a built-in method that stands for a
+// std generic (tc_stdlib_route), and a generic fn named as a value. `own` holds the callee's
+// own binders in the signature's binder order, and `impl_tids` the binders of impl `im` in
+// header order; -1 is a binder the check left without a bind. The tids are inference's, so a
+// reader resolves them, and inside a generic body they may hold that body's binders, which
+// mono substitutes per instance. They live in tc_calls.binder_records, which the finalization
+// flush keeps, unlike tc_calls.open_tids.
+//
+// A call in a generic body whose impl only an instance can pick (through a bound of a type
+// parameter, or a conversion from one) has no impl to record. It records `trait_key`, the
+// trait each instance picks an impl of, and `bound_args`, that bound's trait arguments in the
+// body's own types ([] for a trait that takes none, and for a conversion).
 pub type BinderRecord {
     decl: Int
     own: List[Int]
     im: Int
     impl_tids: List[Int]
+    trait_key: Str
+    bound_args: List[Int]
+}
+
+fn tc_no_binder_record() -> BinderRecord {
+    BinderRecord { decl: -1, own: [], im: -1, impl_tids: [], trait_key: "", bound_args: [] }
 }
 
 // ── Builtin type indices (populated by init_types) ──────────────────
@@ -627,31 +639,31 @@ fn tc_type_writes_trait_method(tname: Str, method: Str, tr: Str) -> Bool {
 // The sealed built-in List HOF surface (sections/03c_protocols.md:38,
 // sections/03_types.md:531). A user poly-impl method reusing one of these names
 // collides with the sealed method, so the name counts as one ambiguity owner.
-pub fn tc_is_sealed_list_hof(method: Str) -> Int {
+fn tc_is_sealed_list_hof(method: Str) -> Int {
     if method == "fold" || method == "for_each" || method == "any" || method == "all" || method == "map" || method == "filter" { return 1 }
     0
 }
 
 // Eager List adapters are typed by the List dispatch block below, not the sealed
-// HOF table above; mono and cg_call both read this one row so neither can drift.
-pub fn tc_is_list_generic_adapter(method: Str) -> Int {
+// HOF table above. tc_stdlib_route reads this row for typecheck, mono and cg_call.
+fn tc_is_list_generic_adapter(method: Str) -> Int {
     if method == "skip" || method == "enumerate" || method == "zip" || method == "find" || method == "flat_map" { return 1 }
     if method == "sort" || method == "sort_by" { return 1 }
     0
 }
 
-// The std.map generic a Map method stands for, or "". mono and cg_call both read this one
-// row so neither can drift.
-pub fn tc_map_generic_adapter(kind: TyKind, method: Str) -> Str {
+// The std.map generic a Map method stands for, or "". tc_stdlib_route reads this row for
+// typecheck, mono and cg_call.
+fn tc_map_generic_adapter(kind: TyKind, method: Str) -> Str {
     if kind == TyKind.Map && method == "entries" { return "map_entries" }
     ""
 }
 
-pub fn tc_map_generic_adapter_module() -> Str { "std_map" }
+fn tc_map_generic_adapter_module() -> Str { "std_map" }
 
 // The module that declares the `list_<method>` generic each sealed List HOF and eager List
-// adapter stands for. mono and cg_call look the generic up in it alone, so a program's own fn
-// spelled like one cannot take the method over.
+// adapter stands for. The generic is looked up in it alone, so a program's own fn spelled
+// like one cannot take the method over.
 pub fn tc_list_generic_module() -> Str { "std_list" }
 
 pub fn iterator_route_module() -> Str { "std_iter" }
@@ -677,9 +689,9 @@ pub fn tc_stdlib_route(recv_tid: Int, method: Str) -> StdlibRoute ! State {
     StdlibRoute { module: iterator_route_module(), name: iterator_route_name(recv_tid, method) }
 }
 
-// The Iterator methods codegen routes to std.iter's `iter_<method>` generics, matching the
-// Iterator dispatch block below. mono and cg_call both read this row so neither can drift.
-pub fn tc_is_iterator_method(method: Str) -> Int {
+// The Iterator methods that stand for std.iter's `iter_<method>` generics, matching the
+// Iterator dispatch block below. tc_stdlib_route reads this row for typecheck, mono and cg_call.
+fn tc_is_iterator_method(method: Str) -> Int {
     if method == "map" || method == "filter" || method == "take" || method == "skip" || method == "chain" { return 1 }
     if method == "enumerate" || method == "zip" || method == "flat_map" || method == "collect" || method == "count" { return 1 }
     if method == "for_each" || method == "any" || method == "all" || method == "find" || method == "fold" { return 1 }
@@ -4422,14 +4434,51 @@ fn tc_sig_binder_tids(fs: FnSigEntry, binds: Map[Str, Int]) -> List[Int] {
 // the body walk under the boundary check, which runs after any earlier walk. A fn value mints
 // once, so each walk records the same metavariables.
 fn tc_record_own_binders(node: Int, decl: Int, tids: List[Int]) {
-    let rec = tc_calls.binder_records.get(node) ?? BinderRecord { decl: -1, own: [], im: -1, impl_tids: [] }
-    tc_calls.binder_records.insert(node, BinderRecord { decl: decl, own: tids, im: rec.im, impl_tids: rec.impl_tids })
+    let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
+    tc_calls.binder_records.insert(node, BinderRecord { decl: decl, own: tids, ..rec })
 }
 
 fn tc_record_impl_binders(node: Int, im: Int, tids: List[Int]) {
     if node < 0 { return }
-    let rec = tc_calls.binder_records.get(node) ?? BinderRecord { decl: -1, own: [], im: -1, impl_tids: [] }
-    tc_calls.binder_records.insert(node, BinderRecord { decl: rec.decl, own: rec.own, im: im, impl_tids: tids })
+    let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
+    tc_calls.binder_records.insert(node, BinderRecord { im: im, impl_tids: tids, ..rec })
+}
+
+// A call whose impl each instance of the generic body picks: the trait that impl is of, and
+// the bound's trait arguments. No impl is of `Into`: a `From` impl answers it from the
+// target's side (sections/03_types.md, `Into[T]`).
+fn tc_record_instance_trait(node: Int, trait_key: Str, bound_args: List[Int]) {
+    if node < 0 { return }
+    let impl_trait = if trait_key == "Into" { "From" } else { trait_key }
+    let rec = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
+    tc_calls.binder_records.insert(node, BinderRecord { trait_key: impl_trait, bound_args: bound_args, ..rec })
+}
+
+// A built-in method that stands for a std generic records that generic's binders, solved from
+// the receiver, the arguments and the call's type, as a call written to the generic would.
+fn tc_record_route_binders(node: Int, call_tid: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if node < 0 || node_kind(node) != NodeKind.MethodCall { return }
+    let recv = tc_mc_receiver(node)
+    let recv_tid = tc_lookup_node_tid(recv)
+    let route = tc_stdlib_route(recv_tid, node_method(node))
+    if route.name == "" || tc_calls.errored.contains_key(node) { return }
+    let sig = match nr_module_names.get(route.module) {
+        Some(names) => names.sigs.get(route.name) ?? -1
+        None => -1
+    }
+    if sig < 0 { return }
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.type_params_count == 0 { return }
+    let args = tc_mc_call_args(node)
+    let mut arg_tids: List[Int] = []
+    if args != -1 {
+        for i in 0..sublist_length(args) { arg_tids.push(tc_lookup_node_tid(tc_arg_value_at(args, i))) }
+    }
+    // The receiver fills the generic's first parameter, so each argument binds a later one.
+    let binds = build_typevar_binds(sig, args, arg_tids, 1)
+    if recv_tid >= 0 && fs.params_count > 0 { unify_value_typevar_binds(fnsig_param_list.get(fs.params_start).unwrap(), recv_tid, binds) }
+    if call_tid >= 0 { unify_value_typevar_binds(fs.ret, call_tid, binds) }
+    tc_record_own_binders(node, fs.decl, tc_sig_binder_tids(fs, binds))
 }
 
 pub fn tc_binder_record(node: Int) -> Option[BinderRecord] ! State {
@@ -31911,9 +31960,13 @@ pub fn tc_call_trait(call_node: Int) -> Option[Str] ! State {
 }
 
 // The trait arguments of the bound a call reached its method through, in the generic
-// body's own types, or [] for a call through no bound or a trait that takes none.
+// body's own types, or [] for a call through no bound or a trait that takes none. One type may
+// hold two instances of one generic trait, and only the bound says which one the call means.
 pub fn tc_call_bound_trait_args(call_node: Int) -> List[Int] ! State {
-    tc_method_calls.bound_args.get(call_node) ?? []
+    match tc_calls.binder_records.get(call_node) {
+        Some(rec) => rec.bound_args
+        None => []
+    }
 }
 
 // The bound's trait arguments when the call reached a method of `trait_key`, else []: the
@@ -32082,7 +32135,12 @@ fn tc_impl_binds_parameters(im: Int) -> Bool {
 // Whether a call reached a trait's own method and not an impl's. A call on a bound receiver
 // does, and only an instance of the body says which impl runs.
 pub fn tc_call_reaches_trait_method(call_node: Int) -> Bool ! State {
-    let block = tc_method_block.get(tc_call_decl_node(call_node)) ?? -1
+    tc_decl_is_trait_method(tc_call_decl_node(call_node))
+}
+
+// Whether a method declaration is a trait's own and not an impl's.
+pub fn tc_decl_is_trait_method(decl: Int) -> Bool ! State {
+    let block = tc_method_block.get(decl) ?? -1
     block != -1 && node_kind(block) == NodeKind.TraitDef
 }
 
@@ -32293,10 +32351,6 @@ type MethodCallFacts {
     // The helper calls given a fix, by the call's node. Only the effect-row pass knows the row
     // the call runs under, and it drops the fix where that row lacks an effect of the helper.
     helper_fixes: Map[Int, HelperFix]
-    // The trait arguments a call through a bound reads its trait at, by the call's node: one
-    // type may hold two instances of one generic trait, and only the bound says which one the
-    // call means.
-    bound_args: Map[Int, List[Int]]
     // The unresolved calls whose receiver is a bare name that names a type and no value
     // (`Bytes.nope()`). Such a receiver has no type of its own, as a poison value has none, but
     // no error made it, so the call still gets its report (sections/05_memory_compile_errors.md
@@ -32320,7 +32374,7 @@ type HelperFix {
 let mut tc_method_calls: MethodCallFacts = new_method_call_facts()
 
 fn new_method_call_facts() -> MethodCallFacts {
-    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), dropped: Map(), helper_fixes: Map(), bound_args: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false }
+    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false }
 }
 
 // Mark a method call the inference pass could not type and did not report on: the name
@@ -33299,7 +33353,11 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
             tc_report_tparam_not_bound_by(node, self_tid, r.written, r.name)
             return
         }
-        if bounds == "" || r.trait_args.len() == 0 { return }
+        tc_record_method_value_own_binders(node, tc_trait_method_decl(r.trait_key, r.name))
+        if bounds == "" || r.trait_args.len() == 0 {
+            tc_record_instance_trait(node, r.trait_key, [])
+            return
+        }
         let binder = tc_tid_binder(self_tid)
         let insts = tc_bound_trait_instances(binder, r.trait_key)
         if insts.len() >= 2 {
@@ -33314,7 +33372,7 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
                 return
             }
         }
-        tc_method_calls.bound_args.insert(node, bound_args)
+        tc_record_instance_trait(node, r.trait_key, bound_args)
         return
     }
     if r.written == "Display" && r.name == "display" {
@@ -33339,7 +33397,39 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
     let im = ims.get(0).unwrap()
     let binds: Map[Str, Int] = Map()
     unify_typevar_binds(tc_impl_recv_tids.get(im) ?? -1, self_tid, binds)
-    if tc_impl_bounds_rule_out(im, binds) { tc_report_method_value_no_impl(node, shown, self_tid, trait_shown) }
+    if tc_impl_bounds_rule_out(im, binds) {
+        tc_report_method_value_no_impl(node, shown, self_tid, trait_shown)
+        return
+    }
+    if tc_impl_has_binders(im) { tc_record_impl_binders(node, im, tc_impl_binder_tids_of(im, binds)) }
+    tc_record_method_value_own_binders(node, tc_impl_method_named(im, r.name))
+}
+
+fn tc_impl_method_named(im: Int, name: Str) -> Int {
+    let methods = node_methods(im)
+    if methods == -1 { return -1 }
+    for j in 0..sublist_length(methods) {
+        let m = sublist_get(methods, j)
+        if node_name(m) == name { return m }
+    }
+    -1
+}
+
+// A method named as a value that declares type parameters of its own: no call solves them,
+// so the value's fn type does, the receiver at child 1 and the return at 0. In a generic
+// body `m` is the trait's method, whose binders line up by position with each impl's.
+fn tc_record_method_value_own_binders(node: Int, m: Int) ! State {
+    if m < 0 { return }
+    let sig = tc_decl_sig(m)
+    if sig < 0 { return }
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.type_params_count == 0 { return }
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 || tc_tid_kind(tid) != TyKind.Fn || tc_tid_child_count(tid) != fs.params_count + 1 { return }
+    let binds: Map[Str, Int] = Map()
+    for i in 0..fs.params_count { unify_typevar_binds(fnsig_param_list.get(fs.params_start + i).unwrap(), tc_tid_child(tid, i + 1), binds) }
+    unify_typevar_binds(fs.ret, tc_tid_child(tid, 0), binds)
+    tc_record_own_binders(node, m, tc_sig_binder_tids(fs, binds))
 }
 
 // `b` once inference has given it a type with nothing open, or -1. A type parameter of the
@@ -38632,7 +38722,7 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
     let insts = tc_bound_trait_instances(binder, tm.trait_name)
     if insts.len() >= 2 { return Some(tc_bound_instance_ambiguity(node, "{head}.{method}", head, tm.trait_name, method, insts)) }
     let bound_args = tc_bound_trait_arg_tids(binder, tm.trait_name)
-    if bound_args.len() > 0 { tc_method_calls.bound_args.insert(node, bound_args) }
+    tc_record_instance_trait(node, tm.trait_name, bound_args)
     let binds = tc_bound_call_binds(tv, found, bound_args)
     Some(tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, tc_mc_call_args(node), 0, binds))
 }
@@ -41098,6 +41188,7 @@ pub fn infer_type(node: Int) -> Int ! State, TypeCheck.Resolve, TypeCheck.Report
             tc_node_tid.set(node, tid)
         }
     }
+    tc_record_route_binders(node, tid)
     tc_calls.infer_at = outer_at
     tid
 }
@@ -42965,7 +43056,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     if bound_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, ".{method}", tv_name, tm.trait_name, method, bound_insts) }
                     let bound_args = tc_bound_trait_arg_tids(tc_tid_binder(obj_t), tm.trait_name)
                     let binds = tc_bound_call_binds(obj_t, found, bound_args)
-                    if bound_args.len() > 0 { tc_method_calls.bound_args.insert(node, bound_args) }
+                    tc_record_instance_trait(node, tm.trait_name, bound_args)
                     return tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, args_sl, 1, binds)
                 }
                 if qual_trait == "" && method == "to_json" && tc_pipe_has(tv_traits, "Serialize") != 0 {
@@ -43181,6 +43272,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             let found = tc_conversion_impl_for("From", obj_t, target)
             if tc_defer_conversion(node, found, obj_t, target) { return target }
             let im = tc_judge_conversion(node, "`.into()`", "", "From", obj_t, target, found)
+            // An unsettled side leaves the impl to each instance of the generic body.
+            if im == -1 && found != CONVERSION_IS_AMBIGUOUS && (!tc_conversion_side_settled(obj_t) || !tc_conversion_side_settled(target)) {
+                tc_record_instance_trait(node, "From", [])
+            }
             if im >= 0 && (tc_impl_is_poly_conversion(im) || tc_impl_has_binders(im)) {
                 let _ = tc_conversion_reached(im, -1, node, tc_conversion_binds(im, obj_t, target), target)
             }
@@ -43464,7 +43559,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                                 if qt_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, "{obj_name}.{method}", qt_tp, qt_trait, method, qt_insts) }
                                 let qt_bound_args = tc_bound_trait_arg_tids(tc_tid_binder(qt_recv), qt_trait)
                                 let qtm_binds = tc_bound_call_binds(qt_recv, qv, qt_bound_args)
-                                if qt_bound_args.len() > 0 { tc_method_calls.bound_args.insert(node, qt_bound_args) }
+                                tc_record_instance_trait(node, qt_trait, qt_bound_args)
                                 return tc_bound_method_call("{obj_name}.{method}", qv, node, qt_args, 0, qtm_binds)
                             }
                             qv = qv + 1
@@ -44426,9 +44521,15 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
     if im == CONVERSION_IS_IDENTITY { return target }
     // A generic body's `T` picks its impl per instance, so the call still answers the type
     // the qualifier names, and each instance reads that answer to find its impl.
-    if im == -1 && !tc_conversion_side_settled(src_t) && tc_conversion_side_settled(target) { return tc_static_conversion_answer(trait_name, target) }
+    if im == -1 && !tc_conversion_side_settled(src_t) && tc_conversion_side_settled(target) {
+        tc_record_instance_trait(node, trait_name, [])
+        return tc_static_conversion_answer(trait_name, target)
+    }
     // So does an impl type's binder in the target, as `Self.from(x)` in `impl[X] .. for B[X]`.
-    if im == -1 && tc_tid_has_bare_typevar(target) != 0 && tc_tid_has_unbound_metavar(target) == 0 && tc_tid_has_unbound_metavar(src_t) == 0 { return tc_static_conversion_answer(trait_name, target) }
+    if im == -1 && tc_tid_has_bare_typevar(target) != 0 && tc_tid_has_unbound_metavar(target) == 0 && tc_tid_has_unbound_metavar(src_t) == 0 {
+        tc_record_instance_trait(node, trait_name, [])
+        return tc_static_conversion_answer(trait_name, target)
+    }
     if im < 0 { return -1 }
     let sig = tc_conversion_method_sig(im, method)
     if sig == -1 { return -1 }

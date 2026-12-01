@@ -314,17 +314,25 @@ measure whether the two sides ever disagree.
 corpus sweep and `task ci-fast` for the corpus sample (the `AGREEMENT_CHECKS`
 var of `__corpus` and `__corpus-sample`). User builds never run them. A
 different callee, a different impl or different binders is the internal error
-`MonoBinderRecordDisagrees` (I0001), which names both sides. A reference that has no record is not an error while
-some call shapes have none: the channel `blink.binder-record` names each one.
+`MonoBinderRecordDisagrees` (I0001), which names both sides. A reference that
+mono instances with no record is the internal error `MonoBinderRecordMissing`
+(I0001). The channel `blink.binder-record` names each reference that agrees.
 
 **Binder record today.** `tc_calls.binder_records` (`src/typecheck.bl`), keyed by
-node, holds `BinderRecord { decl, own, im, impl_tids }`: the callee's own
-binders in signature order, and the binders of the impl it reaches in impl
-header order. Its writers are `tc_note_generic_call` (on each walk, not only
-under the boundary check), `tc_explicit_type_binds`,
-`tc_generic_fn_value_tid` and `tc_check_impl_bounds_at_call`. The check runs
-in mono at the end of `binder_args` (own binders), and in
-`register_poly_instance` and `discover_conversion_call` (impl binders).
+node, holds `BinderRecord { decl, own, im, impl_tids, trait_key, bound_args }`:
+the callee's own binders in signature order, and the binders of the impl it
+reaches in impl header order. A call whose impl each instance of a generic body
+picks (a call through a bound, a conversion with an unsettled side) has no impl
+yet: it records the trait key the impl must be of, and for a bound the bound's
+trait arguments, which `tc_call_bound_trait_args` reads. Its writers are
+`tc_note_generic_call` (on each walk, not only under the boundary check),
+`tc_explicit_type_binds`, `tc_generic_fn_value_tid`,
+`tc_check_impl_bounds_at_call`, `tc_record_route_binders` (a built-in method
+that `tc_stdlib_route` maps to a std generic, as `xs.map(f)` to `list_map`) and
+`tc_record_instance_trait` (the four bound-call sites, the three conversion
+sites and a trait method named as a value). The check runs in mono at the end of `binder_args` (own binders), and
+in `register_poly_instance` and `discover_conversion_call` (impl binders, or
+the trait of the impl an instance picks).
 
 ### Phase where each slot is readable
 

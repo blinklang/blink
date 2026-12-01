@@ -2472,7 +2472,7 @@ test "a binder record that mono does not agree with is an internal error that na
         let program = probe("binder_record_disagree", src_binder_record_shapes())
         let call = rhs_of("direct")
         let rec = tc_binder_record(call).unwrap()
-        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: [TYPE_STR], im: rec.im, impl_tids: rec.impl_tids })
+        tc_binder_record_plant(call, BinderRecord { own: [TYPE_STR], ..rec })
         agreement_checks_read("1")
         let before = diag_ice_count
         run_mono(program)
@@ -2491,7 +2491,7 @@ test "with the agreement checks off, mono does not read the binder record" {
         let program = probe("binder_record_off", src_binder_record_shapes())
         let call = rhs_of("direct")
         let rec = tc_binder_record(call).unwrap()
-        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: [TYPE_STR], im: rec.im, impl_tids: rec.impl_tids })
+        tc_binder_record_plant(call, BinderRecord { own: [TYPE_STR], ..rec })
         let before = diag_ice_count
         run_mono(program)
         assert_eq(diag_ice_count, before)
@@ -2503,7 +2503,7 @@ test "an impl binder record that mono does not agree with is an internal error" 
         let program = probe("binder_record_impl_disagree", src_binder_record_shapes())
         let call = rhs_of("converted")
         let rec = tc_binder_record(call).unwrap()
-        tc_binder_record_plant(call, BinderRecord { decl: rec.decl, own: rec.own, im: rec.im, impl_tids: [TYPE_STR] })
+        tc_binder_record_plant(call, BinderRecord { impl_tids: [TYPE_STR], ..rec })
         agreement_checks_read("1")
         run_mono(program)
         agreement_checks_read("")
@@ -2522,7 +2522,7 @@ test "a binder record for another callee is an internal error that names both ca
         let call = rhs_of("direct")
         let other = tc_binder_record(rhs_of("by_return")).unwrap()
         let rec = tc_binder_record(call).unwrap()
-        tc_binder_record_plant(call, BinderRecord { decl: other.decl, own: rec.own, im: rec.im, impl_tids: rec.impl_tids })
+        tc_binder_record_plant(call, BinderRecord { decl: other.decl, ..rec })
         agreement_checks_read("1")
         run_mono(program)
         agreement_checks_read("")
@@ -2531,5 +2531,279 @@ test "a binder record for another callee is an internal error that names both ca
         let msg = got.get(0).unwrap().message
         assert(msg.contains("(`ident`)"))
         assert(msg.contains("(`empty`)"))
+    }
+}
+
+// A built-in method that stands for a std generic, a call through a bound and a conversion in
+// a generic body each have a record too. A call in a generic body has no impl until an
+// instance picks one, so it records the trait the instance picks an impl of. Each local has a
+// name of its own, as the probe's one binder frame needs.
+fn src_binder_record_routes() -> Str {
+    #"trait Answer[A] {
+    fn answer(self) -> A
+}
+
+type Box[T] {
+    v: T
+}
+
+impl[T] Answer[T] for Box[T] {
+    fn answer(self) -> T { self.v }
+}
+
+type Cv {
+    n: Int
+}
+
+impl[U] From[List[U]] for Cv {
+    fn from(parts: List[U]) -> Cv { Cv { n: parts.len() } }
+}
+
+impl From[Int] for Cv {
+    fn from(count: Int) -> Cv { Cv { n: count } }
+}
+
+fn ask[Y, X: Answer[Y]](asked: X) -> Y {
+    let bound_call = asked.answer()
+    bound_call
+}
+
+fn convert[T](source: T) -> Int {
+    let converted_in_body = Cv.from(source)
+    converted_in_body.n
+}
+
+fn into_unsettled[W: From[Int]](raw: Int) -> W {
+    let into_in_body: W = raw.into()
+    into_in_body
+}
+
+fn main() {
+    let xs = [3, 1, 2]
+    let mapped = xs.map(fn(a: Int) -> Str { "{a}" })
+    let adapted = xs.into_iter().map(fn(b: Int) -> Bool { b > 1 })
+    let collected = adapted.collect()
+    let mut m: Map[Str, Int] = Map()
+    m.insert("k", 1)
+    let entries = m.entries()
+    let into_target: Cv = into_unsettled(2)
+    let _keep = [mapped.len() == 3, collected.len() == 3, entries.len() == 1, ask[Int, Box[Int]](Box { v: 7 }) == 7, convert([1.5]) == 1, into_target.n == 2]
+}
+"#
+}
+
+// A trait method named as a value, and an `.into()` through an `Into` bound, against impls
+// that declare binders of their own. The probe's one binder frame holds one `self`, so these
+// sit apart from the program above.
+fn src_binder_record_values() -> Str {
+    #"type Bx[X] {
+    v: Int
+    x: X
+}
+
+trait Tag {
+    fn tag(self) -> Int
+}
+
+impl[X] Tag for Bx[X] {
+    fn tag(self) -> Int { self.v }
+}
+
+type Cv {
+    n: Int
+}
+
+impl[X] From[Bx[X]] for Cv {
+    fn from(boxed: Bx[X]) -> Cv { Cv { n: boxed.v } }
+}
+
+fn tag_value[T: Tag](tagged: T) -> Int {
+    let value_in_body = Tag.tag
+    value_in_body(tagged)
+}
+
+fn into_bound[T: Into[Cv]](carried: T) -> Int {
+    let into_through_bound: Cv = carried.into()
+    into_through_bound.n
+}
+
+fn main() {
+    let concrete_value = Tag.tag
+    let bx = Bx { v: 4, x: "q" }
+    let _keep = [concrete_value(bx) == 4, tag_value(bx) == 4, into_bound(bx) == 4]
+}
+"#
+}
+
+// One impl only: the probe gives each name one type, and `self` in a second impl would differ.
+fn src_binder_record_method_own() -> Str {
+    #"type Cv {
+    n: Int
+}
+
+trait Pick {
+    fn pick[P](self, left: P, right: P) -> P
+}
+
+impl Pick for Cv {
+    fn pick[P](self, left: P, right: P) -> P { if self.n > 0 { left } else { right } }
+}
+
+fn pick_value[S: Pick](chooser: S) -> Int {
+    let pick_in_body: fn(S, Int, Int) -> Int = Pick.pick
+    pick_in_body(chooser, 1, 2)
+}
+
+fn main() {
+    let concrete_pick: fn(Cv, Str, Str) -> Str = Pick.pick
+    let cv = Cv { n: 1 }
+    let _keep = [concrete_pick(cv, "l", "r") == "l", pick_value(cv) == 1]
+}
+"#
+}
+
+fn trait_key_at(name: Str) -> Str ! IO.Print, State {
+    match tc_binder_record(rhs_of(name)) {
+        Some(rec) => rec.trait_key
+        None => "no record"
+    }
+}
+
+fn bound_args_at(name: Str) -> Str ! IO.Print, State {
+    match tc_binder_record(rhs_of(name)) {
+        Some(rec) => binder_text(rec.bound_args)
+        None => "no record"
+    }
+}
+
+test "a built-in method that stands for a std generic records the binders of that generic" {
+    with handler Diag {} {
+        let _ = probe("binder_record_routes", src_binder_record_routes())
+        assert_eq_str("List HOF", own_binders_at("mapped"), "Int Str")
+        assert_eq_str("iterator adapter", own_binders_at("adapted"), "Int Bool")
+        assert_eq_str("iterator collect", own_binders_at("collected"), "Bool")
+        assert_eq_str("Map iteration", own_binders_at("entries"), "Str Int")
+    }
+}
+
+test "a call through a bound in a generic body records the trait each instance picks an impl of" {
+    with handler Diag {} {
+        let _ = probe("binder_record_bound", src_binder_record_routes())
+        assert_eq_str("bound", trait_key_at("bound_call"), "Answer")
+        assert_eq_str("its arguments", bound_args_at("bound_call"), "Y")
+        assert_eq(tc_call_bound_trait_args(rhs_of("bound_call")).len(), 1)
+    }
+}
+
+test "a conversion in a generic body records the conversion trait and no bound arguments" {
+    with handler Diag {} {
+        let _ = probe("binder_record_conversion", src_binder_record_routes())
+        assert_eq_str("conversion", trait_key_at("converted_in_body"), "From")
+        assert_eq(tc_call_bound_trait_args(rhs_of("converted_in_body")).len(), 0)
+        assert_eq_str("into", trait_key_at("into_in_body"), "From")
+        assert_eq(tc_call_bound_trait_args(rhs_of("into_in_body")).len(), 0)
+    }
+}
+
+test "an into through an Into bound records From, the trait its impl is of" {
+    with handler Diag {} {
+        let _ = probe("binder_record_into_bound", src_binder_record_values())
+        assert_eq_str("into", trait_key_at("into_through_bound"), "From")
+    }
+}
+
+test "a trait method named as a value records its trait in a generic body and its impl elsewhere" {
+    with handler Diag {} {
+        let _ = probe("binder_record_method_value", src_binder_record_values())
+        assert_eq_str("in a generic body", trait_key_at("value_in_body"), "Tag")
+        match tc_binder_record(rhs_of("concrete_value")) {
+            Some(rec) => assert(rec.im >= 0)
+            None => assert_eq_str("concrete", "no record", "an impl record")
+        }
+    }
+}
+
+test "mono agrees with the record of each routed method, bound call and conversion" {
+    with handler Diag {} {
+        let program = probe("binder_record_routes_agree", src_binder_record_routes())
+        agreement_checks_read("1")
+        let before = diag_ice_count
+        run_mono(program)
+        agreement_checks_read("")
+        assert_eq(diag_ice_count, before)
+    }
+}
+
+test "mono agrees with the record of a trait method value and an into through an Into bound" {
+    with handler Diag {} {
+        let program = probe("binder_record_values_agree", src_binder_record_values())
+        agreement_checks_read("1")
+        let before = diag_ice_count
+        run_mono(program)
+        agreement_checks_read("")
+        assert_eq(diag_ice_count, before)
+    }
+}
+
+test "a trait method with its own type parameters named as a value records them from the value's type" {
+    with handler Diag {} {
+        let _ = probe("binder_record_method_own", src_binder_record_method_own())
+        assert_eq_str("in a generic body", own_binders_at("pick_in_body"), "Int")
+        assert_eq_str("concrete", own_binders_at("concrete_pick"), "Str")
+    }
+}
+
+test "mono agrees with the own binders recorded for a trait method named as a value" {
+    with handler Diag {} {
+        let program = probe("binder_record_method_own_agree", src_binder_record_method_own())
+        agreement_checks_read("1")
+        let before = diag_ice_count
+        run_mono(program)
+        agreement_checks_read("")
+        assert_eq(diag_ice_count, before)
+    }
+}
+
+test "a reference mono instances with no binder record is an internal error" {
+    with handler Diag {} {
+        let program = probe("binder_record_missing", src_binder_record_routes())
+        tc_binder_record_plant(rhs_of("mapped"), BinderRecord { decl: -1, own: [], im: -1, impl_tids: [], trait_key: "", bound_args: [] })
+        agreement_checks_read("1")
+        run_mono(program)
+        agreement_checks_read("")
+        let got = ices_named("MonoBinderRecordMissing")
+        assert_eq(got.len(), 1)
+        assert(got.get(0).unwrap().message.contains("`list_map`"))
+    }
+}
+
+test "a call through a bound whose record names another trait is an internal error" {
+    with handler Diag {} {
+        let program = probe("binder_record_other_trait", src_binder_record_routes())
+        let call = rhs_of("bound_call")
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { trait_key: "Other", ..rec })
+        agreement_checks_read("1")
+        run_mono(program)
+        agreement_checks_read("")
+        let got = ices_named("MonoBinderRecordDisagrees")
+        assert_eq(got.len(), 1)
+        assert(got.get(0).unwrap().message.contains("`Other`"))
+        assert(got.get(0).unwrap().message.contains("`Answer`"))
+    }
+}
+
+test "a call through a bound with no trait and no impl recorded is an internal error" {
+    with handler Diag {} {
+        let program = probe("binder_record_no_trait", src_binder_record_routes())
+        let call = rhs_of("bound_call")
+        let rec = tc_binder_record(call).unwrap()
+        tc_binder_record_plant(call, BinderRecord { trait_key: "", ..rec })
+        agreement_checks_read("1")
+        run_mono(program)
+        agreement_checks_read("")
+        let got = ices_named("MonoBinderRecordMissing")
+        assert_eq(got.len(), 1)
+        assert(got.get(0).unwrap().message.contains("`answer`"))
     }
 }

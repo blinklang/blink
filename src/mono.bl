@@ -33,7 +33,7 @@ import typecheck.{
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_is_never_value, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
-    tc_call_declared_name, tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
+    tc_call_declared_name, tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
     tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_trait_of, tc_conversion_target_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
     tc_ret_mint_at, tc_tid_child, tc_tid_child_count, tc_binder_record,
@@ -738,29 +738,29 @@ fn binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List
 //
 // Mono solves each reference's binders again from the stamped types, and typecheck recorded
 // the binders it checked the reference at. Until mono reads the record, the gate checks that
-// the two agree at each instance (docs/build/resolution-record.md, "Agreement"). A reference
-// with no record is traced on blink.binder-record, not reported: shapes typecheck does not
-// record yet must not fail the gate.
+// the two agree at each instance (docs/build/resolution-record.md, "Agreement"). Every
+// reference mono instances has a record, so one with none is a compiler bug.
 
 fn check_own_binders_agree(ctx: Int, gfn: Int, node: Int, solved: List[Int]) ! Diag.Report {
     if !compiler_gates.agreement_checks || decl_check.walking >= 0 { return }
     match tc_binder_record(node) {
         Some(rec) => {
-            // An impl writer alone leaves decl at -1: the own binders were never recorded.
+            // A record with only impl binders or a trait key leaves decl at -1: the own
+            // binders were never recorded.
             if rec.decl < 0 {
-                trace_missing_binder_record("own", gfn, node)
+                report_missing_binder_record("own", gfn, node)
                 return
             }
             // Through a bound, typecheck checks the trait's method and each instance runs an
             // impl's method of that name; their own binders line up by position.
-            let through_bound = tc_call_reaches_trait_method(node) && node_name(rec.decl) == node_name(gfn)
+            let through_bound = tc_decl_is_trait_method(rec.decl) && node_name(rec.decl) == node_name(gfn)
             if rec.decl != gfn && !through_bound {
                 report_other_owner("callee", rec.decl, gfn, node)
                 return
             }
             check_binders_agree(ctx, "", gfn, node, rec.own, solved)
         }
-        None => trace_missing_binder_record("own", gfn, node)
+        None => report_missing_binder_record("own", gfn, node)
     }
 }
 
@@ -768,18 +768,29 @@ fn check_impl_binders_agree(ctx: Int, m: Int, node: Int, solved: List[Int]) ! Di
     if !compiler_gates.agreement_checks || decl_check.walking >= 0 { return }
     match tc_binder_record(node) {
         Some(rec) => {
-            if rec.im < 0 {
-                trace_missing_binder_record("impl", m, node)
+            let im = impl_of_method(m)
+            // Through a bound or an unsettled conversion, each instance picks the impl, so
+            // typecheck recorded only the trait the impl must be of.
+            if rec.im < 0 && !rec.trait_key.is_empty() {
+                let reached = tc_impl_trait_id(im)
+                if reached != rec.trait_key {
+                    diag_ice_at("MonoBinderRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                        "mono reached an impl of `{reached}` for `{node_name(m)}`, but typecheck recorded a call through `{rec.trait_key}` at this reference", node,
+                        "the two binder solvers must agree; this is a compiler bug")
+                }
                 return
             }
-            let im = impl_of_method(m)
+            if rec.im < 0 {
+                report_missing_binder_record("impl", m, node)
+                return
+            }
             if rec.im != im {
                 report_other_owner("impl", rec.im, im, node)
                 return
             }
             check_binders_agree(ctx, "impl ", m, node, rec.impl_tids, solved)
         }
-        None => trace_missing_binder_record("impl", m, node)
+        None => report_missing_binder_record("impl", m, node)
     }
 }
 
@@ -790,13 +801,10 @@ fn report_other_owner(what: Str, recorded: Int, reached: Int, node: Int) ! Diag.
         "the two binder solvers must agree; this is a compiler bug")
 }
 
-fn trace_missing_binder_record(what: Str, owner: Int, node: Int) {
-    // A private gate: the message reads the AST, which a trace.log message can not.
-    if trace_gate_on("blink.binder-record") {
-        let name = node_name(owner)
-        let kind = node_kind_name(node_kind(node))
-        trace.log("blink.binder-record", "no {what} record at {kind} node {node} for `{name}`")
-    }
+fn report_missing_binder_record(what: Str, owner: Int, node: Int) ! Diag.Report {
+    diag_ice_at("MonoBinderRecordMissing", UNSOLVED_TYPEVAR_AT_CODEGEN,
+        "mono instances `{node_name(owner)}` at this {node_kind_name(node_kind(node))}, but typecheck recorded no {what} binders for it", node,
+        "typecheck must record the binders of every reference it checks; this is a compiler bug")
 }
 
 fn check_binders_agree(ctx: Int, what: Str, owner: Int, node: Int, recorded: List[Int], solved0: List[Int]) ! Diag.Report {
