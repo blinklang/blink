@@ -395,6 +395,62 @@ BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
 }
 #endif
 
+/* wait_any's one wait (sections/04_effects.md §4.4.6): polls every fd of `fds` for input
+   within wait_ns, and pushes the index of each ready fd onto `out`, in ascending order. Returns
+   0, or -errno: -EINVAL for a negative wait, -EBADF when an fd is not open. Input, a hangup and
+   a socket error each count as ready, since the next read reports each one. The wait is rounded
+   up to whole ms as in blink_unix_accept_wait, with the deadline on the monotonic clock, so
+   EINTR waits again for the time left; with no time left it checks once more, so EINTR alone
+   never ends the call with nothing ready. The caller checks the handle boxes after the call:
+   a close in another thread during the poll does not wake it. */
+BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out) {
+    if (wait_ns < 0) return -(int64_t)EINVAL;
+    int64_t n = fds->len;
+    struct pollfd* pfds = NULL;
+    if (n > 0) {
+        pfds = (struct pollfd*)calloc((size_t)n, sizeof(struct pollfd));
+        if (!pfds) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
+    }
+    for (int64_t i = 0; i < n; i++) {
+        int64_t fd = (int64_t)(intptr_t)fds->items[i];
+        /* poll skips a negative fd, but a negative number names no open fd. */
+        if (fd < 0 || fd > INT_MAX) { free(pfds); return -(int64_t)EBADF; }
+        pfds[i].fd = (int)fd;
+        pfds[i].events = POLLIN;
+    }
+    int64_t start = blink_unix_monotonic_ns();
+    int64_t ms_total = wait_ns / 1000000 + (wait_ns % 1000000 != 0);
+    int64_t deadline = INT64_MAX;
+    if (ms_total <= (INT64_MAX - start) / 1000000) deadline = start + ms_total * 1000000;
+    int rc;
+    for (;;) {
+        int64_t left = deadline - blink_unix_monotonic_ns();
+        int64_t ms = left <= 0 ? 0 : left / 1000000 + (left % 1000000 != 0);
+        int timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+        rc = poll(pfds, (nfds_t)n, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            free(pfds);
+            return -(int64_t)err;
+        }
+        /* A wait longer than INT_MAX ms is polled in pieces up to its deadline. */
+        if (rc == 0 && timeout_ms == INT_MAX && ms > INT_MAX) continue;
+        break;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (pfds[i].revents & POLLNVAL) { free(pfds); return -(int64_t)EBADF; }
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) blink_list_push(out, (void*)(intptr_t)i);
+    }
+    free(pfds);
+    return 0;
+}
+#endif
+
 BLINK_RT_FN int64_t blink_unix_accept_fd(int64_t fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_unix_accept_fd(int64_t fd) {

@@ -97,6 +97,10 @@ fn c_listen_write(fd: Int, data: Str) -> Int ! Net.Listen
 @trusted(audit: "STD-NET-UNIX")
 fn c_connect_write(fd: Int, data: Str) -> Int ! Net.Connect
 
+@runtime("blink_unix_wait_any")
+@trusted(audit: "STD-NET-UNIX")
+fn c_wait_any(fds: List[Int], wait_ns: Int, mut out: List[Int]) -> Int ! Net.Listen, Net.Connect, State, Time.Sleep
+
 @ffi("EBADF", header: "errno.h")
 let ERR_BADF: Int
 
@@ -160,6 +164,7 @@ pub trait UnixListenerOps {
     fn accept(self) -> Result[UnixConn, NetError] ! Net.Listen
     fn accept_timeout(self, wait: Duration) -> Result[UnixConn?, NetError] ! Net.Listen
     fn close(self) ! Net.Listen
+    fn is_closed(self) -> Bool ! Net.Listen
 }
 
 pub trait UnixConnOps {
@@ -167,6 +172,7 @@ pub trait UnixConnOps {
     fn write(self, data: Str) -> Result[(), NetError] ! Net.Listen
     fn peer_uid(self) -> Result[Int, NetError] ! Net.Listen
     fn close(self) ! Net.Listen
+    fn is_closed(self) -> Bool ! Net.Listen
 }
 
 pub trait UnixStreamOps {
@@ -174,6 +180,7 @@ pub trait UnixStreamOps {
     fn write(self, data: Str) -> Result[(), NetError] ! Net.Connect
     fn peer_uid(self) -> Result[Int, NetError] ! Net.Connect
     fn close(self) ! Net.Connect
+    fn is_closed(self) -> Bool ! Net.Connect
 }
 
 /// Create a socket node at `path` and listen on it. A path that exists is not removed:
@@ -260,6 +267,12 @@ impl UnixListenerOps for UnixListener {
             c_listen_close(fd)
         }
     }
+
+    /// Whether this program closed the handle, through any copy of it. No I/O. A peer hangup
+    /// does not change it, and it tells only the state at the time of the call.
+    fn is_closed(self) -> Bool ! Net.Listen {
+        unix_handle_fd(self.handle) < 0
+    }
 }
 
 impl UnixConnOps for UnixConn {
@@ -303,6 +316,12 @@ impl UnixConnOps for UnixConn {
         if fd >= 0 {
             c_listen_close(fd)
         }
+    }
+
+    /// Whether this program closed the handle, through any copy of it. No I/O. A peer hangup
+    /// does not change it, and it tells only the state at the time of the call.
+    fn is_closed(self) -> Bool ! Net.Listen {
+        unix_handle_fd(self.handle) < 0
     }
 }
 
@@ -348,4 +367,65 @@ impl UnixStreamOps for UnixStream {
             c_connect_close(fd)
         }
     }
+
+    /// Whether this program closed the handle, through any copy of it. No I/O. A peer hangup
+    /// does not change it, and it tells only the state at the time of the call.
+    fn is_closed(self) -> Bool ! Net.Connect {
+        unix_handle_fd(self.handle) < 0
+    }
+}
+
+/// An item for `wait_any`. No `std.net` handle gives out its fd, so a handle goes into a wait
+/// through this type. `Fd(n)` holds an fd that the program made, such as the read end of a pipe.
+pub type Waitable {
+    Listener(UnixListener)
+    Conn(UnixConn)
+    Stream(UnixStream)
+    Fd(Int)
+}
+
+fn waitable_fd(item: Waitable) -> Int {
+    match item {
+        Waitable.Listener(l) => unix_handle_fd(l.handle)
+        Waitable.Conn(c) => unix_handle_fd(c.handle)
+        Waitable.Stream(s) => unix_handle_fd(s.handle)
+        Waitable.Fd(n) => n
+    }
+}
+
+/// Waits until one or more of `items` are ready, or until `wait` ends. Gives the indexes of the
+/// ready items in ascending order, or `Ok([])` when the time ran out and nothing was ready. A
+/// listener is ready when a client waits; a connection, a stream or an fd when data waits, or
+/// at a hangup or end of file. Readiness is a level. `Duration.ms(0)` checks once, and a wait
+/// under 1 ms waits 1 ms. A signal does not end the wait. Every `Err` has `op: "poll"`: a
+/// negative wait gives `EINVAL`; a handle in the list that this program closed, before the call
+/// or during it, gives `EBADF` for the whole wait, as does an `Fd` that is not open. A close during
+/// the wait does not end it early: the `EBADF` comes when another item is ready or the time ends.
+/// To recover, drop the closed handles with `is_closed` and wait again.
+pub fn wait_any(items: List[Waitable], wait: Duration) -> Result[List[Int], NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let ns = wait.to_nanos()
+    if ns < 0 {
+        return Err(os_error("poll", ERR_INVAL))
+    }
+    let mut fds: List[Int] = []
+    for item in items {
+        let fd = waitable_fd(item)
+        if fd < 0 {
+            return Err(os_error("poll", ERR_BADF))
+        }
+        fds.push(fd)
+    }
+    let mut ready: List[Int] = []
+    let rc = c_wait_any(fds, ns, ready)
+    if rc < 0 {
+        return Err(os_error("poll", -rc))
+    }
+    // A close by another task during the poll does not wake it, and its fd number may already
+    // name a new file, so the boxes are read again and such a handle is never reported ready.
+    for item in items {
+        if waitable_fd(item) < 0 {
+            return Err(os_error("poll", ERR_BADF))
+        }
+    }
+    Ok(ready)
 }

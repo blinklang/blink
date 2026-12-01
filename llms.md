@@ -74,7 +74,7 @@ Key facts:
 
 ## Standard Library
 
-`std.args` (CLI parsing), `std.db` (the DB effect interface; the SQLite driver is the package `blinklang/sqlite`), `std.http` (HTTP client/server), `std.json` (JSON), `std.net` (TCP networking), `std.panic` (`PanicInfo`), `std.path` (path utilities), `std.random` (`shuffle`, `choice`), `std.semver` (versions), `std.toml` (TOML).
+`std.args` (CLI parsing), `std.db` (the DB effect interface; the SQLite driver is the package `blinklang/sqlite`), `std.http` (HTTP client/server), `std.json` (JSON), `std.net` (TCP and Unix-domain sockets; `wait_any` waits on several Unix handles at once, and on `Os("poll", EBADF)` a loop drops the handles that `is_closed()` reports and waits again; `is_closed()` reports only a close by this program, at the time of the call), `std.panic` (`PanicInfo`), `std.path` (path utilities), `std.random` (`shuffle`, `choice`), `std.semver` (versions), `std.toml` (TOML).
 Prelude (auto-imported): `std.str` (string ops), `std.list` (list HOFs), `std.map` (map HOFs), `std.num`, `std.sb`, `std.bytes`, `std.time`, `std.traits` (core traits).
 Run `blink doc --list` to list modules, `blink doc <module>` for details.
 

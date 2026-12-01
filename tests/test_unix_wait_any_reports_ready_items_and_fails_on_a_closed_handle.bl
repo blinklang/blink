@@ -1,0 +1,298 @@
+// wait_any and is_closed (sections/04_effects.md §4.4.6 *Wait on several handles*, *Is a handle
+// closed*): the ready indexes come in ascending order, Ok([]) means only that the time ran out,
+// a zero wait checks once, a wait under 1 ms waits 1 ms, a negative wait is EINVAL, a signal does
+// not end the wait, a closed handle or an fd that is not open fails the whole wait with EBADF,
+// a hangup and end of file are ready, and readiness is a level. Every wait has a limit, so a
+// regression fails the test and does not hang it.
+import std.net.{NetError, UnixConn, UnixListener, UnixStream, Waitable, net_error_display, unix_connect, unix_listen, wait_any}
+import std.libc.{ERR_BADF, ERR_INVAL}
+import std.time.{Duration}
+import compile_test_helpers
+
+@ffi("pipe", header: "unistd.h")
+@trusted(audit: "TEST-WAIT-ANY: a pipe whose read end reads end of file once the write end closes")
+fn t_pipe(fds: Ptr[I32]) -> I32 ! FFI {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "TEST-WAIT-ANY: close the ends of the test pipe")
+fn t_close(fd: I32) -> I32 ! FFI {}
+
+@trusted(audit: "TEST-WAIT-ANY: read both descriptors pipe(2) fills")
+fn make_pipe() -> (Int, Int) {
+    with ffi.scope() as scope {
+        let fds = scope.alloc_n[I32](2)
+        assert(t_pipe(fds).to_int() == 0)
+        (fds.deref().to_int(), fds.offset(1).deref().to_int())
+    }
+}
+
+@trusted(audit: "TEST-WAIT-ANY: close a test pipe end")
+fn close_fd(fd: Int) {
+    let _ = t_close(fd.to_i32())
+}
+
+fn dir(name: Str) -> Str ! Env.Read, Process.Spawn {
+    let d = "{compile_test_helpers.scratch_root()}/unix_wait_any/{name}"
+    let _ = process.run("sh", ["-c", "rm -rf {d}; mkdir -p {d}"]).unwrap()
+    d
+}
+
+fn is_os(e: NetError, want_op: Str, want_code: Int) -> Bool {
+    match e {
+        NetError.Os(op, code) => match code {
+            Errno(c) => op == want_op && c == want_code
+        }
+        _ => false
+    }
+}
+
+fn expect_os(r: Result[List[Int], NetError], code: Int) {
+    match r {
+        Err(e) => assert(is_os(e, "poll", code))
+        Ok(_) => assert(false)
+    }
+}
+
+fn accepted(l: UnixListener) -> UnixConn ! Net.Listen {
+    match l.accept_timeout(Duration.ms(2000)) {
+        Ok(Some(c)) => c
+        _ => panic("no connection within 2 s")
+    }
+}
+
+// A listener, a connected stream, and the conn the listener accepted for it.
+fn pair(name: Str) -> (UnixListener, UnixStream, UnixConn) ! Env.Read, Process.Spawn, Net.Listen, Net.Connect {
+    let path = "{dir(name)}/s.sock"
+    let l = unix_listen(path).unwrap()
+    let s = unix_connect(path).unwrap()
+    let c = accepted(l)
+    (l, s, c)
+}
+
+// Allocates for ms. On Linux each collection stops the other threads with a signal, so
+// a poll in another thread returns EINTR many times in a 300 ms wait.
+fn churn(ms: Int) -> Int ! Time.Read {
+    let t0 = time.monotonic()
+    let mut n = 0
+    while time.monotonic().since(t0).to_ms() < ms {
+        let mut xs: List[Str] = []
+        for i in 0..2000 {
+            xs.push("item {i} {n}")
+        }
+        n = n + xs.len()
+    }
+    n
+}
+
+test "nothing ready is Ok([]) after the whole wait" {
+    let (l, s, c) = pair("none")
+    let t0 = time.monotonic()
+    assert_eq(wait_any([Waitable.Listener(l), Waitable.Conn(c), Waitable.Stream(s)], Duration.ms(100)).unwrap(), [])
+    assert(time.monotonic().since(t0).to_ms() >= 100)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "the ready items come back as ascending indexes" {
+    let (l, s, c) = pair("ascending")
+    let (l2, s2, c2) = pair("ascending_idle")
+    let extra = unix_connect("{compile_test_helpers.scratch_root()}/unix_wait_any/ascending/s.sock").unwrap()
+    assert(s.write("to conn\n").is_ok())
+    assert(c.write("to stream\n").is_ok())
+    let items = [Waitable.Conn(c2), Waitable.Stream(s), Waitable.Listener(l2), Waitable.Conn(c), Waitable.Listener(l)]
+    assert_eq(wait_any(items, Duration.ms(2000)).unwrap(), [1, 3, 4])
+    extra.close()
+    for x in [c, c2] { x.close() }
+    for x in [s, s2] { x.close() }
+    for x in [l, l2] { x.close() }
+}
+
+test "a line that comes during the wait ends it early" {
+    let (l, s, c) = pair("late")
+    async.scope {
+        let h = async.spawn(fn() {
+            time.sleep(Duration.ms(100))
+            s.write("late\n").is_ok()
+        })
+        let t0 = time.monotonic()
+        assert_eq(wait_any([Waitable.Listener(l), Waitable.Conn(c)], Duration.ms(20000)).unwrap(), [1])
+        assert(time.monotonic().since(t0).to_ms() < 15000)
+        let woke = h.await
+        assert(woke)
+    }
+    assert_eq(c.read_line().unwrap(), Some("late"))
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a zero wait checks once" {
+    let (l, s, c) = pair("zero")
+    let t0 = time.monotonic()
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(0)).unwrap(), [])
+    assert(time.monotonic().since(t0).to_ms() < 1000)
+    assert(s.write("x\n").is_ok())
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(0)).unwrap(), [0])
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a wait under 1 ms waits 1 ms" {
+    let (l, s, c) = pair("nanos")
+    let t0 = time.monotonic()
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.nanos(1)).unwrap(), [])
+    assert(time.monotonic().since(t0).to_nanos() >= 1000000)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a negative wait is Os poll EINVAL" {
+    let (l, s, c) = pair("negative")
+    expect_os(wait_any([Waitable.Conn(c)], Duration.ms(-5)), ERR_INVAL)
+    expect_os(wait_any([Waitable.Conn(c)], Duration.nanos(-1)), ERR_INVAL)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a signal during the wait neither ends it nor gives an error" {
+    let (l, s, c) = pair("eintr")
+    async.scope {
+        let h = async.spawn(fn() { churn(400) })
+        let t0 = time.monotonic()
+        assert_eq(wait_any([Waitable.Listener(l), Waitable.Conn(c)], Duration.ms(300)).unwrap(), [])
+        assert(time.monotonic().since(t0).to_ms() >= 300)
+        let churned = h.await
+        assert(churned > 0)
+    }
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a handle closed before the call fails the whole wait with EBADF, also when another item is ready" {
+    let (l, s, c) = pair("closed_before")
+    let (l2, s2, dead) = pair("closed_before_dead")
+    assert(s.write("ready\n").is_ok())
+    dead.close()
+    expect_os(wait_any([Waitable.Conn(dead), Waitable.Conn(c)], Duration.ms(500)), ERR_BADF)
+    l2.close()
+    expect_os(wait_any([Waitable.Conn(c), Waitable.Listener(l2)], Duration.ms(500)), ERR_BADF)
+    s2.close()
+    expect_os(wait_any([Waitable.Stream(s2)], Duration.ms(500)), ERR_BADF)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a handle that another task closes during the wait fails it with EBADF and is never ready" {
+    let (l, s, c) = pair("closed_during")
+    let (l2, s2, c2) = pair("closed_during_wake")
+    async.scope {
+        let h = async.spawn(fn() {
+            time.sleep(Duration.ms(100))
+            c.close()
+            // Wakes the wait, so the test need not wait for its whole limit.
+            s2.write("wake\n").is_ok()
+        })
+        let t0 = time.monotonic()
+        expect_os(wait_any([Waitable.Conn(c), Waitable.Conn(c2)], Duration.ms(5000)), ERR_BADF)
+        assert(time.monotonic().since(t0).to_ms() < 4500)
+        let woke = h.await
+        assert(woke)
+    }
+    c2.close()
+    for x in [s, s2] { x.close() }
+    for x in [l, l2] { x.close() }
+}
+
+test "a raw fd that is not open fails the wait with EBADF" {
+    let (l, s, c) = pair("raw_fd")
+    expect_os(wait_any([Waitable.Conn(c), Waitable.Fd(-1)], Duration.ms(500)), ERR_BADF)
+    expect_os(wait_any([Waitable.Fd(999999)], Duration.ms(500)), ERR_BADF)
+    let (r, w) = make_pipe()
+    close_fd(w)
+    close_fd(r)
+    expect_os(wait_any([Waitable.Fd(r)], Duration.ms(500)), ERR_BADF)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a pipe read end is ready at end of file and stays ready" {
+    let (r, w) = make_pipe()
+    assert_eq(wait_any([Waitable.Fd(r)], Duration.ms(0)).unwrap(), [])
+    close_fd(w)
+    assert_eq(wait_any([Waitable.Fd(r)], Duration.ms(2000)).unwrap(), [0])
+    assert_eq(wait_any([Waitable.Fd(r)], Duration.ms(2000)).unwrap(), [0])
+    close_fd(r)
+}
+
+test "a peer hangup is ready, read_line then gives Ok(None), and is_closed stays false" {
+    let (l, s, c) = pair("hangup")
+    s.close()
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(2000)).unwrap(), [0])
+    assert_eq(c.read_line().unwrap(), None)
+    assert(!c.is_closed())
+    c.close()
+    assert(c.is_closed())
+    l.close()
+}
+
+test "readiness is a level: an unread line is reported again" {
+    let (l, s, c) = pair("level")
+    assert(s.write("one\n").is_ok())
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(2000)).unwrap(), [0])
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(2000)).unwrap(), [0])
+    assert_eq(c.read_line().unwrap(), Some("one"))
+    assert_eq(wait_any([Waitable.Conn(c)], Duration.ms(0)).unwrap(), [])
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "is_closed is false before close and true after it, through every copy" {
+    let (l, s, c) = pair("is_closed")
+    assert(!l.is_closed())
+    assert(!s.is_closed())
+    assert(!c.is_closed())
+    let copy = c
+    c.close()
+    assert(c.is_closed())
+    assert(copy.is_closed())
+    s.close()
+    assert(s.is_closed())
+    l.close()
+    assert(l.is_closed())
+}
+
+test "is_closed drops the closed handles so the next wait succeeds" {
+    let (l, s, c) = pair("filter")
+    let (l2, s2, dead) = pair("filter_dead")
+    assert(s.write("x\n").is_ok())
+    dead.close()
+    let live = [dead, c].filter(fn(x) { !x.is_closed() })
+    assert_eq(live.len(), 1)
+    assert_eq(wait_any(live.map(fn(x) { Waitable.Conn(x) }), Duration.ms(2000)).unwrap(), [0])
+    c.close()
+    for x in [s, s2] { x.close() }
+    for x in [l, l2] { x.close() }
+}
+
+test "the EBADF of wait_any says that a handle in the list was closed" {
+    let (l, s, c) = pair("display")
+    c.close()
+    match wait_any([Waitable.Conn(c)], Duration.ms(0)) {
+        Err(e) => {
+            let text = net_error_display(e)
+            assert(text.starts_with("poll: "))
+            assert(text.contains("a handle in the list was closed"))
+        }
+        Ok(_) => assert(false)
+    }
+    s.close()
+    l.close()
+}

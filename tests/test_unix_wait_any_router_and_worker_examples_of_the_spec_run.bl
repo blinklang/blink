@@ -1,0 +1,182 @@
+// The router, worker and EBADF-recovery examples of sections/04_effects.md §4.4.6 *Wait on
+// several handles*, as the spec writes them, driven by clients in this process. Every wait in
+// them has a 500 ms limit, and each test loop has a turn limit, so a regression fails and does
+// not hang.
+import std.libc.{ERR_BADF}
+import std.net.{NetError, UnixConn, UnixListener, UnixStream, Waitable, unix_connect, unix_listen, wait_any}
+import std.time.{Duration}
+import compile_test_helpers
+
+@ffi("pipe", header: "unistd.h")
+@trusted(audit: "TEST-WAIT-ANY-EXAMPLES: the pipe of the worker example")
+fn t_pipe(fds: Ptr[I32]) -> I32 ! FFI {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "TEST-WAIT-ANY-EXAMPLES: close the ends of the test pipe")
+fn t_close(fd: I32) -> I32 ! FFI {}
+
+@trusted(audit: "TEST-WAIT-ANY-EXAMPLES: read both descriptors pipe(2) fills")
+fn make_pipe() -> (Int, Int) {
+    with ffi.scope() as scope {
+        let fds = scope.alloc_n[I32](2)
+        assert(t_pipe(fds).to_int() == 0)
+        (fds.deref().to_int(), fds.offset(1).deref().to_int())
+    }
+}
+
+@trusted(audit: "TEST-WAIT-ANY-EXAMPLES: close a test pipe end")
+fn close_fd(fd: Int) {
+    let _ = t_close(fd.to_i32())
+}
+
+fn dir(name: Str) -> Str ! Env.Read, Process.Spawn {
+    let d = "{compile_test_helpers.scratch_root()}/unix_wait_any_examples/{name}"
+    let _ = process.run("sh", ["-c", "rm -rf {d}; mkdir -p {d}"]).unwrap()
+    d
+}
+
+/// One turn of the router. Waits up to 500 ms for a new client or a line from a client.
+/// Returns the connections that stay open.
+fn route_once(l: UnixListener, conns: List[UnixConn]) -> Result[List[UnixConn], NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let mut items = [Waitable.Listener(l)]              // index 0: the listener
+    for c in conns {
+        items.push(Waitable.Conn(c))                    // index i + 1: conns[i]
+    }
+    let ready = wait_any(items, Duration.ms(500))?      // Ok([]): 500 ms passed and nothing was ready
+    let mut keep: List[UnixConn] = []
+    for (i, c) in conns.enumerate() {
+        if !ready.contains(i + 1) {
+            keep.push(c)                                // not ready: keep it
+            continue
+        }
+        match c.read_line() {
+            Ok(Some(line)) => {
+                c.write("ok: {line}\n")?
+                keep.push(c)
+            }
+            Ok(None) => c.close()                       // the peer hung up: close it, and it leaves the list
+            Err(_) => c.close()                         // a read fault: close it, and it leaves the list
+        }
+    }
+    if ready.contains(0) {
+        match l.accept_timeout(Duration.ms(0))? {
+            Some(c) => keep.push(c)                     // a new client joins the list
+            None => ()                                  // the client went away before the accept
+        }
+    }
+    Ok(keep)
+}
+
+fn serve(c: UnixConn) ! Net.Listen {
+    let _ = c.write("hello\n")
+    c.close()
+}
+
+/// One turn of the worker. Waits up to 500 ms for a new client or for the end of the child.
+/// `done` is the read end of the pipe. Returns `true` when the child ended.
+fn work_once(l: UnixListener, done: Int) -> Result[Bool, NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let items = [Waitable.Listener(l), Waitable.Fd(done)]   // index 0: the listener; index 1: the pipe
+    let ready = wait_any(items, Duration.ms(500))?
+    if ready.contains(0) {
+        match l.accept_timeout(Duration.ms(0))? {
+            Some(c) => serve(c)
+            None => ()                                      // the client went away before the accept
+        }
+    }
+    Ok(ready.contains(1))                                   // the pipe is at end of file: the child ended
+}
+
+/// Waits up to 500 ms for a line on one of `conns`. Returns the open connections and the ready indexes in them.
+fn wait_lines(conns: List[UnixConn]) -> Result[(List[UnixConn], List[Int]), NetError] ! Net.Listen, Net.Connect, State, Time.Sleep {
+    let mut live = conns
+    let ready = match wait_any(live.map(fn(c) { Waitable.Conn(c) }), Duration.ms(500)) {
+        Ok(r) => r
+        // The spec writes `e.code == ERR_BADF`; std.errno has the variant form of Errno until
+        // a newtype becomes a one-field struct.
+        Err(NetError.Os(_, Errno(code))) if code == ERR_BADF => {
+            live = live.filter(fn(c) { !c.is_closed() })     // a handle in the list was closed: drop it
+            wait_any(live.map(fn(c) { Waitable.Conn(c) }), Duration.ms(500))?
+        }
+        Err(e) => return Err(e)
+    }
+    Ok((live, ready))
+}
+
+// Waits first, so a router or worker that never answers fails the test and does not hang it.
+fn read_reply(s: UnixStream) -> Str ! Net.Listen, Net.Connect, State, Time.Sleep {
+    if wait_any([Waitable.Stream(s)], Duration.ms(5000)).unwrap() != [0] {
+        panic("no reply in 5 s")
+    }
+    match s.read_line() {
+        Ok(Some(line)) => line
+        _ => panic("no reply")
+    }
+}
+
+test "the router takes new clients, answers their lines, and drops a client that hung up" {
+    let path = "{dir("router")}/s.sock"
+    let l = unix_listen(path).unwrap()
+    let a = unix_connect(path).unwrap()
+    let b = unix_connect(path).unwrap()
+    let mut conns: List[UnixConn] = []
+    let mut turns = 0
+    while conns.len() < 2 && turns < 20 {
+        conns = route_once(l, conns).unwrap()
+        turns = turns + 1
+    }
+    assert_eq(conns.len(), 2)
+    assert(a.write("one\n").is_ok())
+    conns = route_once(l, conns).unwrap()
+    assert_eq(read_reply(a), "ok: one")
+    b.close()
+    let before = conns
+    turns = 0
+    while conns.len() == 2 && turns < 20 {
+        conns = route_once(l, conns).unwrap()
+        turns = turns + 1
+    }
+    assert_eq(conns.len(), 1)
+    // The router closed the conn whose peer hung up, and kept the other one open.
+    assert_eq(before.filter(fn(c) { c.is_closed() }).len(), 1)
+    assert(!conns.get(0).unwrap().is_closed())
+    // Nothing comes: the turn waits its 500 ms and keeps the open client.
+    assert_eq(route_once(l, conns).unwrap().len(), 1)
+    for c in conns { c.close() }
+    a.close()
+    l.close()
+}
+
+test "the worker serves a client, then sees the end of the child on the pipe" {
+    let path = "{dir("worker")}/s.sock"
+    let l = unix_listen(path).unwrap()
+    let (r, w) = make_pipe()
+    let s = unix_connect(path).unwrap()
+    assert(!work_once(l, r).unwrap())
+    assert_eq(read_reply(s), "hello")
+    s.close()
+    close_fd(w)
+    assert(work_once(l, r).unwrap())
+    // At end of file the pipe stays ready.
+    assert(work_once(l, r).unwrap())
+    close_fd(r)
+    l.close()
+}
+
+test "wait_lines drops a closed connection and waits again" {
+    let path = "{dir("recover")}/s.sock"
+    let l = unix_listen(path).unwrap()
+    let a = unix_connect(path).unwrap()
+    let ca = l.accept_timeout(Duration.ms(2000)).unwrap().unwrap()
+    let b = unix_connect(path).unwrap()
+    let cb = l.accept_timeout(Duration.ms(2000)).unwrap().unwrap()
+    assert(b.write("line\n").is_ok())
+    ca.close()
+    let (live, ready) = wait_lines([ca, cb]).unwrap()
+    assert_eq(live.len(), 1)
+    assert_eq(ready, [0])
+    assert_eq(live.get(0).unwrap().read_line().unwrap(), Some("line"))
+    cb.close()
+    a.close()
+    b.close()
+    l.close()
+}
