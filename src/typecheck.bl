@@ -7914,26 +7914,26 @@ fn tc_declared_user_miss(carrier: Int, own_sl: Int, concrete: Int, binds: Map[St
     while i < sublist_length(bounds) {
         let b = sublist_get(bounds, i)
         i = i + 1
-        let trait_name = tc_bound_trait(b)
-        let tr = tc_trait_node_idx.get(trait_name) ?? -1
-        let args_sl = node_elements(b)
-        let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
-        let row = tc_surface_row(trait_name, tr)
+        let at = match tc_bound_at_use(b, -1, own_sl, binds) {
+            Some(a) => a
+            None => { continue }
+        }
+        let why = match tc_bound_holds(at, concrete, true) {
+            No(w) => w
+            _ => { continue }
+        }
+        let trait_name = at.trait_name
+        let row = at.row
         let surface = row.kinds.len() > 0
-        let arity = if tr == -1 { tc_surface_arity(row) } else { tc_trait_tparam_count_idx.get(trait_name) ?? -1 }
-        let conv = tc_std_conversion_trait(tr)
-        let judged = (surface || conv != "" || (tr != -1 && tc_trait_judged_by_impls(tr))) && !nr_bound_names_a_type(node_name(b), trait_name)
-        if arity != got || !judged { continue }
-        let want = tc_bound_args_at_call(-1, own_sl, args_sl, binds)
-        if want.len() != got { continue }
-        let split = if surface { ImplArgsSplit { held: tc_surface_held(concrete, row), blocked_impls: 0, blocked_args: [] } } else { tc_impl_trait_args_split(concrete, trait_name, true) }
-        let held = split.held
-        if conv != "" {
-            if !tc_conversion_bound_never_holds(conv, concrete, want) { continue }
-        } else if held.verdict != 1 || tc_impl_args_held_has(held, want) != 0 { continue }
+        let want = at.want
+        let conv = tc_std_conversion_trait(tc_trait_node_idx.get(trait_name) ?? -1)
         let shown = tc_trait_shown(trait_name)
         let bound_text = tc_trait_at_text(shown, want)
-        let blocked = tc_trait_args_in_heads(split.blocked_impls, split.blocked_args, want) != 0
+        let held = tc_bound_miss_held(why)
+        let blocked = match why {
+            Blocked(_) => true
+            _ => false
+        }
         let has = if blocked { "a bound on its impl of {shown} does not hold" } else if conv != "" { tc_conversion_bound_why(conv, tc_trait_spelling(trait_name), want, concrete) } else if held.impls == 0 { "it has no impl of {shown}" } else { "it implements {tc_trait_heads_text(shown, held.args, want.len())}" }
         let spelled = tc_trait_spelling(trait_name)
         let mut notes: List[Str] = []
@@ -8422,29 +8422,86 @@ fn tc_unmet_user_bound(carrier: Int, outer_sl: Int, own_sl: Int, concrete: Int, 
     let mut i = 0
     while i < sublist_length(bounds) {
         let b = sublist_get(bounds, i)
-        let trait_name = tc_bound_trait(b)
-        let tr = tc_trait_node_idx.get(trait_name) ?? -1
-        let args_sl = node_elements(b)
-        let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
-        // A wrong count is reported where the bound is written. A trait with no declaration
-        // node (IntoIterator) is judged only from its §3.2.2 row. A bound that names a type is
-        // refused where it is written, so no call judges it again.
-        let row = tc_surface_row(trait_name, tr)
-        let surface = row.kinds.len() > 0
-        let arity = if tr == -1 { tc_surface_arity(row) } else { tc_trait_tparam_count_idx.get(trait_name) ?? -1 }
-        let conv = tc_std_conversion_trait(tr)
-        let judged = (surface || conv != "" || (tr != -1 && tc_trait_judged_by_impls(tr))) && !nr_bound_names_a_type(node_name(b), trait_name)
-        if arity == got && judged {
-            let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
-            if want.len() == got {
-                let held = tc_trait_held(concrete, trait_name, row)
-                let unmet = if conv != "" { tc_conversion_bound_never_holds(conv, concrete, want) } else { held.verdict == 1 && tc_impl_args_held_has(held, want) == 0 }
-                if unmet { return UnmetBound { trait_name: trait_name, want: want, held: held } }
-            }
-        }
         i = i + 1
+        let at = match tc_bound_at_use(b, outer_sl, own_sl, binds) {
+            Some(a) => a
+            None => { continue }
+        }
+        match tc_bound_holds(at, concrete, false) {
+            No(why) => { return UnmetBound { trait_name: at.trait_name, want: at.want, held: tc_bound_miss_held(why) } }
+            _ => {}
+        }
     }
     none
+}
+
+// What the judge of one bound knows at a type: the bound holds, it provably does not, or the
+// type is not yet known well enough to say. Only `No` is an error (§3.6); `Open` is
+// never read as `Yes` or as `No`.
+type BoundAnswer {
+    Yes
+    No(why: BoundMiss)
+    Open
+}
+
+// Why a bound does not hold, with the impls of its trait that apply to the type, which the
+// diagnostic lists.
+type BoundMiss {
+    // No From, Into or TryFrom impl gives the conversion (§3c.2).
+    NoConversion
+    // None of the type's impls of the trait has the bound's arguments.
+    Unmatched(held: ImplArgsHeld)
+    // An impl at the bound's arguments applies, but a bound on that impl fails at the type.
+    Blocked(held: ImplArgsHeld)
+}
+
+fn tc_bound_miss_held(why: BoundMiss) -> ImplArgsHeld {
+    match why {
+        Unmatched(h) => h
+        Blocked(h) => h
+        NoConversion => ImplArgsHeld { verdict: 1, impls: 0, args: [] }
+    }
+}
+
+// One bound as a carrier writes it, read at a use: its trait, the trait's §3.2.2 row,
+// and the arguments the bound asks for there.
+type BoundAtUse {
+    trait_name: Str
+    row: SurfaceRow
+    want: List[Int]
+}
+
+// The bound `b` at a use, read under `outer_sl` and `own_sl` with `binds` replacing their
+// binders. None for a bound no use judges here: a wrong count is reported where the bound is
+// written, and so is a bound that names a type. A trait with no declaration node
+// (IntoIterator) is judged only from its §3.2.2 row.
+fn tc_bound_at_use(b: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Option[BoundAtUse] ! TypeCheck.Resolve, Diag.Report {
+    let trait_name = tc_bound_trait(b)
+    let tr = tc_trait_node_idx.get(trait_name) ?? -1
+    let args_sl = node_elements(b)
+    let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
+    let row = tc_surface_row(trait_name, tr)
+    let surface = row.kinds.len() > 0
+    let arity = if tr == -1 { tc_surface_arity(row) } else { tc_trait_tparam_count_idx.get(trait_name) ?? -1 }
+    let judged = (surface || tc_std_conversion_trait(tr) != "" || (tr != -1 && tc_trait_judged_by_impls(tr))) && !nr_bound_names_a_type(node_name(b), trait_name)
+    if arity != got || !judged { return None }
+    let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
+    if want.len() != got { return None }
+    Some(BoundAtUse { trait_name: trait_name, row: row, want: want })
+}
+
+// Whether `concrete` meets the bound `at`, read from the impls the program and std record. A
+// From, Into or TryFrom bound is judged by whether its conversion exists. `judge_binders` holds
+// a bound on an impl's binder as its `where` constraint is held (tc_impl_trait_args_split).
+fn tc_bound_holds(at: BoundAtUse, concrete: Int, judge_binders: Bool) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
+    let conv = tc_std_conversion_trait(tc_trait_node_idx.get(at.trait_name) ?? -1)
+    if conv != "" { return tc_conversion_bound_answer(conv, concrete, at.want) }
+    let split = if at.row.kinds.len() > 0 { ImplArgsSplit { held: tc_surface_held(concrete, at.row), blocked_impls: 0, blocked_args: [] } } else { tc_impl_trait_args_split(concrete, at.trait_name, judge_binders) }
+    let held = split.held
+    if held.verdict != 1 { return BoundAnswer.Open }
+    if tc_impl_args_held_has(held, at.want) != 0 { return BoundAnswer.Yes }
+    if tc_trait_args_in_heads(split.blocked_impls, split.blocked_args, at.want) != 0 { return BoundAnswer.No(BoundMiss.Blocked(held)) }
+    BoundAnswer.No(BoundMiss.Unmatched(held))
 }
 
 // "From", "Into" or "TryFrom" when `tr` declares that std trait, else "". Their impls are not
@@ -8461,11 +8518,16 @@ fn tc_std_conversion_trait(tr: Int) -> Str {
 // metavariables become (sections/03c_protocols.md §3c.2): `From[S]` needs a From of S to it or
 // S itself, `Into[U]` needs a From of it to U or U itself, and `TryFrom[S]` needs a TryFrom of
 // S to it. This is the judge a conversion call uses, so a bound and the call it permits agree.
-fn tc_conversion_bound_never_holds(conv: Str, concrete: Int, want: List[Int]) -> Bool {
-    if want.len() != 1 { return false }
+fn tc_conversion_bound_answer(conv: Str, concrete: Int, want: List[Int]) -> BoundAnswer {
+    if want.len() != 1 { return BoundAnswer.Open }
     let arg = want.get(0).unwrap()
-    if conv == "Into" { return tc_conversion_never_fits("From", concrete, arg) }
-    tc_conversion_never_fits(conv, arg, concrete)
+    // An Into bound holds where the From of the other direction does (§3c.2).
+    let source = if conv == "Into" { concrete } else { arg }
+    let target = if conv == "Into" { arg } else { concrete }
+    let tr = if conv == "Into" { "From" } else { conv }
+    if !tc_conversion_side_judgeable(source) || !tc_conversion_side_judgeable(target) { return BoundAnswer.Open }
+    if tc_conversion_never_fits(tr, source, target) { return BoundAnswer.No(BoundMiss.NoConversion) }
+    BoundAnswer.Yes
 }
 
 // Why `concrete` misses the conversion bound `conv[want]`. It names the one impl the judge
@@ -8488,7 +8550,7 @@ fn tc_bound_impl_to_write(conv: Str, spelled: Str, want: List[Int], concrete: In
 // (`impl[T] ListPure for List[T]`). The std traits refused here have impls that no impl block
 // states: the compiler supplies them (derives, identity and refinement impls, impls on a built-in
 // type), so the impl blocks would miss them and they keep the modeled checks; a From, Into or
-// TryFrom bound is judged by tc_conversion_bound_never_holds. A sealed surface is judged by its
+// TryFrom bound is judged by tc_conversion_bound_answer. A sealed surface is judged by its
 // surface row (§3.2.2).
 fn tc_trait_judged_by_impls(tr: Int) -> Bool {
     if !tc_decl_in_std(tr) { return true }
