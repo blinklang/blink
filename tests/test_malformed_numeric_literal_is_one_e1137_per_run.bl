@@ -1,0 +1,114 @@
+// A run of ASCII letters, digits and `_` that starts with a digit and does not match the
+// numeric literal grammar is one error[MalformedNumericLiteral] (E1137) over the whole run,
+// with one message for each cause. A float literal that rounds to infinity is
+// error[FloatLiteralOutOfRange] (E1138). The lexer reads the bad text as one literal, so no
+// UndefinedVariable follows from it (sections/02_syntax.md §2.4.4).
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/malformed_numeric_literal_is_one_e1137_per_run"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn check_of(name: Str, lit: Str, flags: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let src = ["fn main() \{", "    let v = {lit}", #"    io.println("{v}")"#, "}", ""].join("\n")
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B check {flags} {name}.bl")
+}
+
+// One error with `code`, whose report holds each wanted text, and no UndefinedVariable.
+fn expect_one(name: Str, lit: Str, code: Str, want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let r = check_of(name, lit, "")
+    if r.success() { return "{name}: want a failed check for `{lit}`, got exit 0" }
+    let mut problems: List[Str] = []
+    if !r.err_out.contains("1 error(s) found") { problems.push("{name}: want 1 error:\n{r.err_out}") }
+    let named = if code == "E1137" { "MalformedNumericLiteral" } else { "FloatLiteralOutOfRange" }
+    if !r.err_out.contains("error[{named}]") { problems.push("{name}: want {named} for `{lit}`:\n{r.err_out}") }
+    for w in want {
+        if !r.err_out.contains(w) { problems.push("{name}: want `{w}` in:\n{r.err_out}") }
+    }
+    if r.err_out.contains("UndefinedVariable") { problems.push("{name}: want no UndefinedVariable:\n{r.err_out}") }
+    problems.join("\n")
+}
+
+// The span of the only row covers the whole run: `width` columns from column 13.
+fn expect_span(name: Str, lit: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_of(name, lit, "--json")
+    let mut rows: List[Str] = []
+    for row in r.err_out.trim().split("\n") {
+        if row.contains("\"code\"") { rows.push(row) }
+    }
+    if rows.len() != 1 { return "{name}: want 1 row:\n{r.err_out}" }
+    let row = rows.get(0).unwrap()
+    let end = 13 + lit.byte_len()
+    if !row.contains("\"col\":13") || !row.contains("\"end_col\":{end}") { return "{name}: want col 13 to {end}:\n{row}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "each malformed form is one E1137 that names its cause" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_one("upper_hex", "0XFF", "E1137", ["prefix", "`0xFF`"]),
+        expect_one("upper_bin", "0B1", "E1137", ["prefix", "`0b1`"]),
+        expect_one("upper_oct", "0O7", "E1137", ["prefix", "`0o7`"]),
+        expect_one("upper_exp", "1E5", "E1137", ["exponent", "`1e5`"]),
+        expect_one("plus_exp", "1e+5", "E1137", ["`+` in the exponent of `1e+5`", "write `1e5`"]),
+        expect_one("leading_zero", "0755", "E1137", ["leading zero in `0755`", "`755`", "`0o755`"]),
+        expect_one("leading_zero_short", "007", "E1137", ["leading zero", "`7`", "`0o7`"]),
+        expect_one("leading_zero_float", "00.5", "E1137", ["leading zero"]),
+        expect_one("double_sep", "1__0", "E1137", ["`_`", "between two digits"]),
+        expect_one("trailing_sep", "1_", "E1137", ["`_`", "between two digits"]),
+        expect_one("sep_after_prefix", "0x_FF", "E1137", ["`_`", "between two digits"]),
+        expect_one("sep_before_dot", "1_.5", "E1137", ["`_`", "between two digits"]),
+        expect_one("sep_in_exp", "1e_5", "E1137", ["`_`", "between two digits"]),
+        expect_one("empty_hex", "0x", "E1137", ["no digit after the prefix", "at least one digit"]),
+        expect_one("empty_bin", "0b", "E1137", ["no digit after the prefix"]),
+        expect_one("empty_oct", "0o", "E1137", ["no digit after the prefix"]),
+        expect_one("bad_bin_digit", "0b102", "E1137", ["`2`", "binary"]),
+        expect_one("bad_oct_digit", "0o9", "E1137", ["`9`", "octal"]),
+        expect_one("empty_exp", "1e", "E1137", ["no digit after the exponent mark", "digits of the exponent"]),
+        expect_one("suffix_u8", "100u8", "E1137", ["suffix", "let x: U8 = 100"]),
+        expect_one("suffix_f32", "1.5f32", "E1137", ["suffix", "let x: F32 = 1.5"]),
+        expect_one("suffix_i64", "10i64", "E1137", ["suffix", "let x: Int = 10"]),
+        expect_one("hex_float", "0x1.8p3", "E1137", ["hex float"]),
+        expect_one("too_big", "1e999", "E1138", ["`1e999` is too large for `Float`", "1.7976931348623157e308"]),
+    ])
+}
+
+test "the error span covers the whole run" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_span("span_leading_zero", "0755"),
+        expect_span("span_plus", "1e+5"),
+        expect_span("span_suffix", "100u8"),
+        expect_span("span_hex_float", "0x1.8p3"),
+        expect_span("span_too_big", "1e999"),
+    ])
+}
+
+test "a sign joins only a decimal exponent and a dot joins only before a digit" {
+    let _ = sh("mkdir -p {DIR}")
+    // `0xe+5` is the hex literal 0xe, then `+`, then 5.
+    fs.write("{DIR}/hex_e_plus.bl", #"fn main() {
+    io.println("{0xe+5} {1.max(2)}")
+}
+"#).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B run hex_e_plus.bl")
+    let _ = sh("rm -rf {DIR}")
+    assert(r.success(), r.err_out)
+    assert_eq(r.out, "19 2\n")
+}

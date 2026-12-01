@@ -1,5 +1,5 @@
 import tokens as token_defs.{Token, TokenKind, keyword_lookup}
-import diagnostics.{Diag, diag_error_range, diag_error_span_notes, diag_cut_after, UNEXPECTED_CHARACTER, EMPTY_UNICODE_ESCAPE, UNICODE_ESCAPE_TOO_LONG, INVALID_UNICODE_ESCAPE_DIGIT, UNTERMINATED_UNICODE_ESCAPE, SURROGATE_ESCAPE, UNICODE_ESCAPE_OUT_OF_RANGE, UNICODE_ESCAPE_NEEDS_BRACES, HEX_ESCAPE_NOT_SUPPORTED, NUL_IN_STR, UNKNOWN_ESCAPE, EMPTY_CHAR_LITERAL, MULTI_CHAR_LITERAL, UNTERMINATED_LITERAL}
+import diagnostics.{Diag, diag_error_range, diag_error_span_label, diag_set_last_fix_at, MALFORMED_NUMERIC_LITERAL, FLOAT_LITERAL_OUT_OF_RANGE, diag_error_span_notes, diag_cut_after, UNEXPECTED_CHARACTER, EMPTY_UNICODE_ESCAPE, UNICODE_ESCAPE_TOO_LONG, INVALID_UNICODE_ESCAPE_DIGIT, UNTERMINATED_UNICODE_ESCAPE, SURROGATE_ESCAPE, UNICODE_ESCAPE_OUT_OF_RANGE, UNICODE_ESCAPE_NEEDS_BRACES, HEX_ESCAPE_NOT_SUPPORTED, NUL_IN_STR, UNKNOWN_ESCAPE, EMPTY_CHAR_LITERAL, MULTI_CHAR_LITERAL, UNTERMINATED_LITERAL}
 import std.str.{str_from_code_point}
 import ast.{phase_trace, trace_mode}
 
@@ -262,6 +262,359 @@ fn hex_spelling(digits: Str) -> Str {
         i = i + 1
     }
     if sb.len() == 0 { "0" } else { sb.to_str() }
+}
+
+// ── Numeric literals ─────────────────────────────────────────────────
+// sections/02_syntax.md §2.4.4. The lexer cuts a run, checks it against the literal grammar,
+// and keeps the run as the token text, so `blink fmt` can print the author's spelling.
+
+let CH_B = 66
+let CH_E = 69
+let CH_O = 79
+let CH_P = 80
+let CH_X = 88
+let CH_i = 105
+let CH_o = 111
+let CH_p = 112
+
+// The result of checking one run. kind is NUM_INT, NUM_FLOAT or NUM_BAD. For NUM_BAD the run is
+// one E1137 (or E1138 for a float that rounds to infinity), and fix is the corrected text when
+// the cause has one machine-applicable edit, else "".
+type NumCheck {
+    kind: Int
+    code: Str
+    name: Str
+    message: Str
+    label: Str
+    help: Str
+    fix: Str
+}
+
+let NUM_INT = 0
+let NUM_FLOAT = 1
+let NUM_BAD = 2
+
+fn num_ok(kind: Int) -> NumCheck {
+    NumCheck { kind: kind, code: "", name: "", message: "", label: "", help: "", fix: "" }
+}
+
+fn num_bad(message: Str, label: Str, help: Str, fix: Str) -> NumCheck {
+    NumCheck { kind: NUM_BAD, code: MALFORMED_NUMERIC_LITERAL, name: "MalformedNumericLiteral", message: message, label: label, help: help, fix: fix }
+}
+
+fn num_char(s: Str, i: Int) -> Int {
+    if i < 0 || i >= s.byte_len() { 0 } else { s.byte_at(i).to_int() }
+}
+
+fn is_digit_of(c: Int, base: Int) -> Bool {
+    if base == 16 { return is_hex(c) }
+    c >= CH_0 && c < CH_0 + base
+}
+
+fn base_name(base: Int) -> Str {
+    if base == 16 { return "hex" }
+    if base == 2 { return "binary" }
+    if base == 8 { return "octal" }
+    "decimal"
+}
+
+fn digit_phrase(base: Int) -> Str {
+    if base == 8 { return "an octal digit" }
+    "a {base_name(base)} digit"
+}
+
+fn base_digits(base: Int) -> Str {
+    if base == 16 { return "a hex literal has only the digits 0 to 9 and a to f or A to F" }
+    if base == 2 { return "a binary literal has only the digits 0 and 1" }
+    if base == 8 { return "an octal literal has only the digits 0 to 7" }
+    "a decimal literal has only the digits 0 to 9"
+}
+
+// The run of digits of base and `_` that starts at i ends here.
+fn digit_run_end(s: Str, i: Int, base: Int) -> Int {
+    let mut j = i
+    while j < s.byte_len() && (is_digit_of(num_char(s, j), base) || num_char(s, j) == CH_UNDERSCORE) {
+        j = j + 1
+    }
+    j
+}
+
+// True when each `_` in s[start..end] stands between two digits of the run.
+fn separators_ok(s: Str, start: Int, end: Int) -> Bool {
+    let mut j = start
+    while j < end {
+        if num_char(s, j) == CH_UNDERSCORE {
+            if j == start || j + 1 >= end || num_char(s, j - 1) == CH_UNDERSCORE || num_char(s, j + 1) == CH_UNDERSCORE {
+                return false
+            }
+        }
+        j = j + 1
+    }
+    true
+}
+
+fn misplaced_separator(text: Str) -> NumCheck {
+    num_bad("misplaced `_` in `{text}`", "`_` stands only between two digits", "put `_` only between two digits", "")
+}
+
+// The type a suffix names, or "" when s[i..] is not a suffix.
+fn suffix_type(suffix: Str) -> Str {
+    if suffix == "u8" { return "U8" }
+    if suffix == "u16" { return "U16" }
+    if suffix == "u32" { return "U32" }
+    if suffix == "u64" { return "U64" }
+    if suffix == "i8" { return "I8" }
+    if suffix == "i16" { return "I16" }
+    if suffix == "i32" { return "I32" }
+    if suffix == "i64" { return "Int" }
+    if suffix == "f32" { return "F32" }
+    if suffix == "f64" { return "Float" }
+    ""
+}
+
+// The first byte at i that is not part of the literal: a suffix such as `u8`, or a character
+// that the base does not have.
+fn num_trailer(text: Str, i: Int, base: Int) -> NumCheck {
+    let rest = text.byte_slice(i, text.byte_len())
+    let ty = suffix_type(rest)
+    if ty != "" {
+        let value = text.byte_slice(0, i)
+        return num_bad("suffix `{rest}` in `{text}`", "Blink has no literal suffix", "the type comes from context: write `let x: {ty} = {value}`", "")
+    }
+    let c = text.byte_slice(i, i + 1)
+    num_bad("`{c}` is not {digit_phrase(base)} in `{text}`", "not {digit_phrase(base)}", base_digits(base), "")
+}
+
+// text with its leading zeros (and a `_` among them) cut, keeping one digit before `.` or `e`.
+fn without_leading_zeros(text: Str, int_end: Int) -> Str {
+    let mut i = 0
+    while i < int_end - 1 && (num_char(text, i) == CH_0 || num_char(text, i) == CH_UNDERSCORE) {
+        i = i + 1
+    }
+    if num_char(text, i) == CH_UNDERSCORE { i = i + 1 }
+    text.byte_slice(i, text.byte_len())
+}
+
+fn all_octal(s: Str) -> Bool {
+    let mut j = 0
+    while j < s.byte_len() {
+        let c = num_char(s, j)
+        if c != CH_UNDERSCORE && !(c >= CH_0 && c <= CH_0 + 7) { return false }
+        j = j + 1
+    }
+    true
+}
+
+fn check_prefixed(text: Str) -> NumCheck {
+    let p = num_char(text, 1)
+    let base = if p == CH_x || p == CH_X { 16 } else if p == CH_b || p == CH_B { 2 } else { 8 }
+    let upper = p == CH_X || p == CH_B || p == CH_O
+    if upper {
+        let lower = "0".concat(str_from_code_point(p + 32)).concat(text.byte_slice(2, text.byte_len()))
+        let fix = if check_numeric_literal(lower).kind == NUM_INT { lower } else { "" }
+        let shown = if fix != "" { ": `{fix}`" } else { "" }
+        return num_bad("uppercase prefix in `{text}`", "a prefix is lowercase", "write the prefix in lowercase{shown}", fix)
+    }
+    let n = text.byte_len()
+    if base == 16 && (text.contains(".") || text.contains("p") || text.contains("P")) {
+        return num_bad("hex float `{text}`", "Blink has no hex float", "write the value as a decimal `Float` literal", "")
+    }
+    if n == 2 {
+        return num_bad("no digit after the prefix in `{text}`", "the prefix needs a digit", "write at least one digit after the prefix", "")
+    }
+    let end = digit_run_end(text, 2, base)
+    if !separators_ok(text, 2, end) { return misplaced_separator(text) }
+    if end == 2 && num_char(text, 2) != CH_UNDERSCORE {
+        let c = num_char(text, 2)
+        if is_digit(c) || is_hex(c) { return num_trailer(text, 2, base) }
+        return num_bad("no digit after the prefix in `{text}`", "the prefix needs a digit", "write at least one digit after the prefix", "")
+    }
+    if end < n {
+        if num_char(text, end) == CH_DOT {
+            return num_bad("`.` in the {base_name(base)} literal `{text}`", "only a decimal literal has a fraction", "write the value as a decimal `Float` literal", "")
+        }
+        return num_trailer(text, end, base)
+    }
+    num_ok(NUM_INT)
+}
+
+fn check_decimal(text: Str) -> NumCheck {
+    let n = text.byte_len()
+    let int_end = digit_run_end(text, 0, 10)
+    if !separators_ok(text, 0, int_end) { return misplaced_separator(text) }
+    let mut zeros_digits = 0
+    let mut j = 0
+    while j < int_end {
+        if num_char(text, j) != CH_UNDERSCORE { zeros_digits = zeros_digits + 1 }
+        j = j + 1
+    }
+    if num_char(text, 0) == CH_0 && zeros_digits > 1 {
+        let short = without_leading_zeros(text, int_end)
+        let digits = text.byte_slice(0, int_end)
+        let is_int = int_end == n
+        let help = if is_int && all_octal(digits) {
+            let oct = without_leading_zeros(digits, int_end)
+            "write `{short}` for the decimal number, or `0o{oct}` for the octal number"
+        } else {
+            "write `{short}`"
+        }
+        return num_bad("leading zero in `{text}`", "a decimal literal cannot start with `0`", help, "")
+    }
+    let mut i = int_end
+    let mut kind = NUM_INT
+    if num_char(text, i) == CH_DOT {
+        let frac_end = digit_run_end(text, i + 1, 10)
+        if !separators_ok(text, i + 1, frac_end) { return misplaced_separator(text) }
+        i = frac_end
+        kind = NUM_FLOAT
+    }
+    let mark = num_char(text, i)
+    if mark == CH_e || mark == CH_E {
+        let mut k = i + 1
+        let sign = num_char(text, k)
+        if sign == CH_PLUS || sign == CH_MINUS { k = k + 1 }
+        let exp_end = digit_run_end(text, k, 10)
+        if mark == CH_E || sign == CH_PLUS {
+            let mut sb = StringBuilder.new()
+            sb.write(text.byte_slice(0, i))
+            sb.write("e")
+            if sign == CH_MINUS { sb.write("-") }
+            sb.write(text.byte_slice(k, n))
+            let fixed = sb.to_str()
+            let fix = if check_numeric_literal(fixed).kind == NUM_FLOAT { fixed } else { "" }
+            let help = if fix != "" { "write `{fix}`" } else { "write the exponent mark as `e` with no `+`" }
+            if mark == CH_E { return num_bad("uppercase exponent mark in `{text}`", "the exponent mark is `e`", help, fix) }
+            return num_bad("`+` in the exponent of `{text}`", "an exponent has no `+`", help, fix)
+        }
+        if exp_end == k {
+            if num_char(text, k) == CH_UNDERSCORE { return misplaced_separator(text) }
+            return num_bad("no digit after the exponent mark in `{text}`", "the exponent needs a digit", "write the digits of the exponent", "")
+        }
+        if !separators_ok(text, k, exp_end) { return misplaced_separator(text) }
+        i = exp_end
+        kind = NUM_FLOAT
+    }
+    if i < n {
+        if num_char(text, i) == CH_DOT {
+            return num_bad("`.` after the exponent in `{text}`", "a fraction comes before the exponent", "write the fraction before the `e`", "")
+        }
+        return num_trailer(text, i, 10)
+    }
+    if kind == NUM_FLOAT {
+        let plain = text.replace("_", "")
+        let finite = match plain.parse_float() {
+            Ok(_) => true
+            Err(_) => false
+        }
+        if !finite {
+            return NumCheck { kind: NUM_BAD, code: FLOAT_LITERAL_OUT_OF_RANGE, name: "FloatLiteralOutOfRange", message: "`{text}` is too large for `Float`", label: "rounds to infinity", help: "the largest finite `Float` is 1.7976931348623157e308", fix: "" }
+        }
+    }
+    num_ok(kind)
+}
+
+// Checks one run that starts with a digit against the grammar of §2.4.4.
+fn check_numeric_literal(text: Str) -> NumCheck {
+    let p = num_char(text, 1)
+    if num_char(text, 0) == CH_0 && (p == CH_x || p == CH_X || p == CH_b || p == CH_B || p == CH_o || p == CH_O) {
+        return check_prefixed(text)
+    }
+    check_decimal(text)
+}
+
+// End of the run that starts at the digit at start: ASCII letters, digits and `_`, a `.` with a
+// digit after it (once, so `t.0.1` keeps its tuple reading), and in a decimal run a `+` or `-`
+// after `e` or `E` with a digit after it.
+fn numeric_run_end(source: Str, source_len: Int, start: Int) -> Int {
+    let p = peek(source, source_len, start + 1)
+    let prefixed = peek(source, source_len, start) == CH_0 && (p == CH_x || p == CH_X || p == CH_b || p == CH_B || p == CH_o || p == CH_O)
+    let mut pos = start
+    let mut seen_dot = false
+    let mut running = true
+    while running && pos < source_len {
+        let c = peek(source, source_len, pos)
+        if is_alnum(c) {
+            pos = pos + 1
+        } else if c == CH_DOT && !seen_dot && is_digit(peek_at(source, source_len, pos, 1)) {
+            seen_dot = true
+            pos = pos + 2
+        } else if !prefixed && (c == CH_PLUS || c == CH_MINUS) && pos > start {
+            let before = peek(source, source_len, pos - 1)
+            if (before == CH_e || before == CH_E) && is_digit(peek_at(source, source_len, pos, 1)) {
+                pos = pos + 2
+            } else {
+                running = false
+            }
+        } else {
+            running = false
+        }
+    }
+    pos
+}
+
+// The decimal digits of the value that an integer literal spells, without leading zeros. The
+// digit run has no length limit, so the value is worked out on a list of decimal digits.
+fn int_literal_decimal(text: Str) -> Str {
+    let p = num_char(text, 1)
+    let mut base = 10
+    let mut i = 0
+    if num_char(text, 0) == CH_0 && (p == CH_x || p == CH_b || p == CH_o) {
+        base = if p == CH_x { 16 } else if p == CH_b { 2 } else { 8 }
+        i = 2
+    }
+    // Little-endian decimal digits of the value so far.
+    let mut acc: List[Int] = [0]
+    while i < text.byte_len() {
+        let c = num_char(text, i)
+        if c != CH_UNDERSCORE {
+            let mut carry = hex_value(c)
+            let mut k = 0
+            while k < acc.len() {
+                let v = acc.get(k).unwrap() * base + carry
+                acc.set(k, v % 10)
+                carry = v / 10
+                k = k + 1
+            }
+            while carry > 0 {
+                acc.push(carry % 10)
+                carry = carry / 10
+            }
+        }
+        i = i + 1
+    }
+    let mut sb = StringBuilder.new()
+    let mut k = acc.len() - 1
+    while k > 0 && acc.get(k).unwrap() == 0 { k = k - 1 }
+    while k >= 0 {
+        sb.write(str_from_code_point(CH_0 + acc.get(k).unwrap()))
+        k = k - 1
+    }
+    sb.to_str()
+}
+
+// The value text the later stages read for a numeric token's spelling: decimal digits for an
+// integer literal, the text without `_` for a float literal. A malformed literal, which the
+// lexer has reported, reads as 0 so that it adds no error of its own.
+pub fn numeric_literal_value(spelling: Str) -> Str {
+    let check = check_numeric_literal(spelling)
+    if check.kind == NUM_INT { return int_literal_decimal(spelling) }
+    if check.kind == NUM_FLOAT { return spelling.replace("_", "") }
+    if numeric_literal_is_float(spelling) { "0.0" } else { "0" }
+}
+
+// The token kind of a run: a decimal run with a `.` or an exponent mark is a Float, even when
+// it is malformed, so the recovery value has the type the author meant.
+fn numeric_literal_is_float(text: Str) -> Bool {
+    let p = num_char(text, 1)
+    if num_char(text, 0) == CH_0 && (p == CH_x || p == CH_X || p == CH_b || p == CH_B || p == CH_o || p == CH_O) { return false }
+    let mut j = 0
+    while j < text.byte_len() {
+        let c = num_char(text, j)
+        if c == CH_DOT || c == CH_e || c == CH_E { return true }
+        if c == CH_f && suffix_type(text.byte_slice(j, text.byte_len())) != "" { return true }
+        j = j + 1
+    }
+    false
 }
 
 // The escape at pos, a backslash with at least one character before limit after it. A
@@ -1154,23 +1507,17 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                 let t_line = line
                 let t_col = col
                 let start = scan_pos
-                while scan_pos < source_len && is_digit(peek(source, source_len, scan_pos)) {
-                    scan_pos = scan_pos + 1
-                    col = col + 1
+                scan_pos = numeric_run_end(source, source_len, start)
+                col = col + (scan_pos - start)
+                let text = source_text(source, source_len, start, scan_pos)
+                let check = check_numeric_literal(text)
+                if check.kind == NUM_BAD {
+                    diag_error_span_label(check.name, check.code, check.message, t_line, t_col, col, check.label, check.help)
+                    if check.fix != "" { diag_set_last_fix_at(check.help, check.fix, t_line, t_col, t_line, col) }
                 }
-                if scan_pos < source_len && peek(source, source_len, scan_pos) == CH_DOT && is_digit(peek_at(source, source_len, scan_pos, 1)) {
-                    scan_pos = scan_pos + 1
-                    col = col + 1
-                    while scan_pos < source_len && is_digit(peek(source, source_len, scan_pos)) {
-                        scan_pos = scan_pos + 1
-                        col = col + 1
-                    }
-                    push_tok(TokenKind.Float, source_text(source, source_len, start, scan_pos), t_line, t_col, col)
-                    _last_kind = TokenKind.Float
-                } else {
-                    push_tok(TokenKind.Int, source_text(source, source_len, start, scan_pos), t_line, t_col, col)
-                    _last_kind = TokenKind.Int
-                }
+                let kind = if check.kind == NUM_FLOAT || (check.kind == NUM_BAD && numeric_literal_is_float(text)) { TokenKind.Float } else { TokenKind.Int }
+                push_tok(kind, text, t_line, t_col, col)
+                _last_kind = kind
                 continue
             }
 
