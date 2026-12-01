@@ -306,6 +306,28 @@ fn f[T](a: T) -> Int { Int.from(a) }               // E0306, help: write `[T: In
 fn f2[T: Into[Int]](a: T) -> Int { Int.from(a) }   // ok: f2(3) gives 3, f2("x") is E0306 at the call
 ```
 
+**A conversion into a type parameter needs a `From` bound.** When the target holds `T`, the bound is `From` on `T` itself. `a.into()` with `a: Int` and the result type `T` needs `From[Int] for T`, so the bound is `[T: From[Int]]`. When the source or the target of a conversion obligation holds a type parameter of the body, a failed conversion is E0306, in the body, at its definition. With no type parameter on either side, it is E0312:
+
+```blink
+fn h[T](a: Int) -> T { a.into() }                  // E0306, help: write `[T: From[Int]]`
+fn h2[T: From[Int]](a: Int) -> T { a.into() }      // ok: `let x: Float = h2(3)` gives 3.0
+```
+
+**Convert each element with `.map`.** No impl converts `List[Int]` to `List[T]`, and no bound adds one. So `xs.into()` into `List[T]` is E0306, and no bound fixes it (§3.6 *Trait Bounds*). Convert each element with `.map`, and put the bound on `T`. The cost: `.map` builds a second list.
+
+```blink
+fn k2[T](xs: List[Int]) -> List[T] { xs.into() }   // E0306: no impl `From[List[Int]] for List[T]`
+
+fn k3[T: From[Int]](xs: List[Int]) -> List[T] {
+    xs.map(fn(x: Int) -> T { x.into() })            // ok: one conversion for each element
+}
+
+fn main() {
+    let ys: List[Float] = k3([1, 2])
+    io.println(ys.debug())                          // [1.0, 2.0]
+}
+```
+
 #### A Generic Qualifier That Matches Two Impls
 
 `Box.from(x)` names the type `Box` and leaves its type parameters open. The compiler finds them from the argument and from the expected type. Sometimes the argument matches more than one impl of the trait. The two impls below do not overlap: `List[T]` and `List[List[T]]` never describe one type for the same `T`, so `Box[Int]` and `Box[List[Int]]` each have one `From` impl (§3.6 *No Impl Overlap*). But the argument `[[1, 2], [3]]` matches both impls, and each gives a different type: `Box[List[Int]]` by the first, `Box[Int]` by the second.
@@ -475,6 +497,9 @@ let port: Result[Port, ConversionError] = 8080.try_into()   // the same as Port.
 ```blink
 fn g[T](a: T) -> Result[Int, ConversionError] { Int.try_from(a) }                // E0306, help: write `[T: TryInto[Int]]`
 fn g2[T: TryInto[Int]](a: T) -> Result[Int, ConversionError] { Int.try_from(a) } // ok: g2(3) gives Ok(3)
+
+fn t[T](a: Int) -> Result[T, ConversionError] { a.try_into() }                  // E0306, help: write `[T: TryFrom[Int]]`
+fn t2[T: TryFrom[Int]](a: Int) -> Result[T, ConversionError] { a.try_into() }   // ok: the target `T` has the bound
 
 impl TryInto[Int] for Str { ... }   // compile error: users never implement `TryInto`
                                     //   help: write `impl TryFrom[Str] for Int` instead

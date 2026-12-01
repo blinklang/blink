@@ -7592,11 +7592,11 @@ The E0306 of a call carries a `note:` that names the declaration which wrote the
 **Each trait obligation in the body is solved at the definition.** An obligation is a fact "this type implements this trait" that the body needs. A method call, a static call through a type head, a call to a function with a bound, an operator, `==`, an interpolation, `a.into()` and a `Map` key each need one. Two lookups solve them. Neither is an exception to the other:
 
 1. **A member looked up on `T` comes from the bounds of `T` only.** This covers `T.from(x)`, `T.default()` and `a.m()` with `a: T`. No impl gives `T` a member. So the reflexive `impl From[T] for T` (§3c.2) never makes `T.from(a)` legal. A member that no bound gives is `error[UnresolvedMethod]` (E0505) (§6.3.3).
-2. **Each other obligation is proved by a bound on `T`, or by an impl that holds for every `T`.** This covers a static call through a concrete head (`Int.from(a)`, `Str.from(xs)`), a call to a function with a bound (`h(x)`), an operator, `==` and an interpolation. A blanket impl, such as `impl[U] From[List[U]] for Str`, holds for every `T`. The reflexive impl does not prove `From[T] for Int`: it holds only when `T` is `Int`, and the body does not know that. An obligation that nothing proves is `error[TraitBoundNotSatisfied]` (E0306) at the expression that needs it.
+2. **Each other obligation is proved by a bound on `T`, or by an impl that holds for every `T`.** This covers a static call through a concrete head (`Int.from(a)`, `Str.from(xs)`), `a.into()` and `a.try_into()` when the type of `a` holds no type parameter (`3.into()` into `T`), a call to a function with a bound (`h(x)`), an operator, `==` and an interpolation. A blanket impl, such as `impl[U] From[List[U]] for Str`, holds for every `T`. The reflexive impl does not prove `From[T] for Int`: it holds only when `T` is `Int`, and the body does not know that. An obligation that nothing proves is `error[TraitBoundNotSatisfied]` (E0306) at the expression that needs it.
 
 Both lookups are parametric (*Parametricity*, §3.6 *Polymorphic Trait Implementations*): neither uses the type that `T` stands for. The verdict holds for each instance, because impls do not overlap and Blink does not specialize (`error[OverlappingImpls]` (E0526), §3.6 *No Impl Overlap*). So the impl that proves an obligation in the body is the impl that each instance uses.
 
-Three obligations keep the code that this spec gives them: a failed `Display` obligation is E0523 (*Display Format Protocol*), a type parameter as a `Map` key or a `Set` element with no `Hash` bound is E1400 (*Hash Contract and Seeding*), and an operation on `Self` in a trait default body is E0305. A conversion whose source type holds no type parameter, such as `Int.from("x")`, stays `error[NoConversionImpl]` (E0312) (§3c.2). When the source type holds a type parameter of the body, the code is E0306, or E0505 under lookup 1.
+Three obligations keep the code that this spec gives them: a failed `Display` obligation is E0523 (*Display Format Protocol*), a type parameter as a `Map` key or a `Set` element with no `Hash` bound is E1400 (*Hash Contract and Seeding*), and an operation on `Self` in a trait default body is E0305. A conversion obligation is `From[S] for U` or `TryFrom[S] for U`, with the source `S` and the target `U`. When the source or the target of a conversion obligation holds a type parameter of the body, the code is E0306, or E0505 under lookup 1. When neither holds one, the code is `error[NoConversionImpl]` (E0312) (§3c.2), as for `Int.from("x")`. The compiler tests "holds a type parameter" after it expands each type alias, and at each depth of a type argument: with `type Row[A] = List[A]`, the target `Row[T]` holds `T`, and so does `List[Option[T]]`.
 
 ```blink
 trait Sh { fn sh(self) -> Int }
@@ -7642,6 +7642,32 @@ fn main() {
 
 `f` is one error, in the body. A call `f(3)` or `f("x")` adds no error, and no instance of `f` reports one.
 
+**Conversions into a type parameter.** The target of a conversion can hold `T` when the source does not. `a.into()` with `a: Int` and the result type `T` needs `From[Int] for T`. This is lookup 2: the member `into` is looked up on `Int`, not on `T`. A bound on `T` states the obligation with no mirror trait, because `T` is on its left:
+
+```blink
+fn h[T](a: Int) -> T { a.into() }                        // error[TraitBoundNotSatisfied] (E0306) at `a.into()`
+                                                         //   help: write `[T: From[Int]]`
+fn h2[T: From[Int]](a: Int) -> T { a.into() }            // ok
+
+fn t[T](a: Int) -> Result[T, ConversionError] { a.try_into() }                  // E0306 at `a.try_into()`
+                                                                                // help: write `[T: TryFrom[Int]]`
+fn t2[T: TryFrom[Int]](a: Int) -> Result[T, ConversionError] { a.try_into() }   // ok
+
+fn d[T: Display](a: Int) -> Str {                        // E0306 at `a.into()`
+    let v: T = a.into()                                  //   help: write `[T: Display + From[Int]]`
+    "{v}"
+}
+
+fn w[T](a: Int) -> Str { 3.5.into() }                    // error[NoConversionImpl] (E0312): neither `Float` nor `Str` holds `T`
+
+fn main() {
+    let x: Float = h2(3)
+    io.println("{x}")                                    // 3.0
+}
+```
+
+`h` is one error, in the body, although no code calls it. The message names `T` and the bound that it lacks: `` `T` does not implement `From[Int]` ``. The compiler does not wait for an instance such as `T := Str`, and no instance of `h` reports E0312.
+
 The help on `T.from(a)` says "use `a`" only when the type of the argument is exactly `T`. For each other argument, the help writes the full bound with its type argument, as for `r2`.
 
 **Why a `from` call needs an `Into` bound.** `Int.from(a)` needs `From[T] for Int`. `Int` is on the left of that fact, and a bound on a binder always has `T` on its left. `Into` is the mirror of `From`: users never implement `Into`, so `T: Into[Int]` holds exactly when `From[T] for Int` holds (§3c.2 *The `Into` Trait*). The bound on `T` proves the obligation. `TryInto` is the mirror of `TryFrom` in the same way. The help gives these pairs:
@@ -7651,9 +7677,25 @@ The help on `T.from(a)` says "use `a`" only when the type of the argument is exa
 | `Int.from(a)` or `a.into()`, with `a: T` | `[T: Into[Int]]` |
 | `Int.try_from(a)` or `a.try_into()`, with `a: T` | `[T: TryInto[Int]]` |
 | `T.from(x)`, with `x: Int` | `[T: From[Int]]` |
+| `a.into()` into `T`, with `a: Int` | `[T: From[Int]]` |
+| `a.try_into()` into `T`, with `a: Int` | `[T: TryFrom[Int]]` |
+| `a.into()` into `T`, in the body of `impl[T]` | `impl[T: From[Int]]` |
 | `a == b`, with `a: T` | `[T: Eq]` |
 
 When the binder already has bounds, the help adds to them. For `[T: Debug]` it writes `[T: Debug + Into[Int]]`. It never writes a second `[T: ...]`.
+
+**The bound help is a fix.** The bound help for a conversion into a type parameter (`[T: From[Int]]`, `[T: TryFrom[Int]]`, `impl[T: From[Int]]`) is machine-applicable: `blink fix` applies it, and `--json` carries it. The guard is the guard of E1400 and E0505. The fix is machine-applicable only when all of these are true:
+
+- The fix edits one exact binder of `T`, in the same file: the binder of the fn, or the binder of the impl in an impl body.
+- When the binder already has bounds, the fix appends to them (`[T: Display]` becomes `[T: Display + From[Int]]`).
+- The edited item passes the checker and adds no diagnostic. The checker reads the whole item, its body too, not only the signature.
+
+When one of these is false, the help stays and there is no fix. The fix gives help only in these cases too:
+
+- The item already states a fact about `T` in a `where` clause (such as `where Int: Into[T]`). The fix edits only the binder, and does not merge with that clause.
+- `T` comes from a binder that the fix would not find from the error: the binder of an outer impl, seen from a method that has binders of its own, or the binder of a trait method.
+
+A fix on the signature of a `pub` fn can move new E0306 errors to the callers in other modules, at each call whose type argument does not meet the new bound.
 
 **Operators and impls that hold for every `T`.** An operator and `==` follow lookup 2. A concrete head with a blanket impl is proved by that impl, plus any bound that the impl writes:
 
@@ -7677,7 +7719,18 @@ fn line2[T: Display](xs: List[T]) -> Line { Line.from(xs) } // ok
 fn s[T](xs: List[T]) -> Str { Str.from(xs) }             // E0306 at `Str.from(xs)`: no impl `From[List[T]] for Str`
 ```
 
-When no impl can prove the obligation for any bound on `T`, the E0306 names the missing impl, as for `s`. It gives no bound help, because no bound fixes it.
+When no impl can prove the obligation for any bound on `T`, the E0306 names the missing impl, as for `s`. It gives no bound help, because no bound fixes it. It gives this note in its place, with the same text in each case:
+
+```
+note: no bound fixes this; a bound on a type parameter does not give this impl
+```
+
+```blink
+fn k2[T](xs: List[Int]) -> List[T] { xs.into() }        // E0306 at `xs.into()`: no impl `From[List[Int]] for List[T]`
+                                                         //   note: no bound fixes this; a bound on a type parameter does not give this impl
+```
+
+One search gives the bound help and the note. For each obligation, the compiler searches for a bound that proves it: a bound on `T`, through a mirror trait, or through the bound that a blanket impl writes (`[T: Display]` for `line`). When the search finds a bound, the E0306 gives the bound help and no note. When it finds none, the E0306 gives the note and no bound help. No other test adds or drops the note. The note is on `s` and on `k2`. It is never on an E0306 that gives a bound help or a `where` help. The E0306 gives no rewrite help. A conversion of each element of a list is a `.map` call (§3c.2 *The `Into` Trait*).
 
 **The limit of a bound on a binder.** A bound on a binder states `T: Tr`. It states an obligation of the form `Tr[T] for Concrete` only through a mirror trait. `Into` and `TryInto` are the only mirror traits. For a user trait, the user puts the bound on `T` in another shape:
 
@@ -7698,6 +7751,11 @@ type Box[T] { v: T }
 trait Show { fn n(self) -> Int }
 impl[T] Show for Box[T] { fn n(self) -> Int { Int.from(self.v) } }   // E0306 at `Int.from(self.v)`
                                                                      //   help: write `impl[T: Into[Int]]`
+
+trait Mk[R] { fn mk(self) -> R }
+impl[T] Mk[T] for Box[T] { fn mk(self) -> T { 3.into() } }           // E0306 at `3.into()`
+                                                                     //   help: write `impl[T: From[Int]]`
+impl[T: From[Int]] Mk[T] for Box[T] { fn mk(self) -> T { 3.into() } } // ok, in place of the impl above
 ```
 
 An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[Int]` and `where Int: From[T]` are both valid on this impl, and they state the same fact. The help shows only the binder form. A `where` clause can state any obligation, also one with no mirror trait: `impl[T] Show for Wrap[T] where Cfg: Load[T]`. The help writes a `where` item only when no mirror trait exists.
@@ -7707,6 +7765,8 @@ An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[In
 1. The type argument of `Ptr[T]` is one that `Ptr` accepts: `error[InvalidPtrTypeParam]` (E0810), §9.1.1 *The `Ptr[T]` Type*.
 
 The list is closed. A new entry is a change to this spec. `T := Void` is not on the list: a type parameter cannot be `Void`, written or inferred, and the signature alone decides it (E0828, §9.1.1). So `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
+
+**A conversion that fails in an instance is a compiler bug.** The body proves each conversion obligation at its definition, so no instance of a body that passes the check can fail one. When monomorphization finds a conversion obligation that fails in an instance, the compiler stops with an internal compiler error (exit code `101`), never a user diagnostic. Its text says "compiler bug" and names the obligation, such as `From[Int] for Str`. So `blink check` and `blink build` give the same verdict (§6.7). This rule does not change the list above: E0810 for `Ptr[T]` stays a user error on each instance.
 
 ```blink
 @trusted(audit: "RAW-1")
