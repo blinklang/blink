@@ -9485,29 +9485,31 @@ The spec defines `json.encode` and `json.decode[T]` by their results, not by how
 
 ##### Dynamic Navigation (JsonValue Methods)
 
-`JsonValue` provides navigation methods returning `Option` for partial access into the JSON tree. Navigation is inherently partial — a key may not exist, an index may be out of bounds, a value may not be the expected type. `Option` is the canonical encoding of partiality in Blink, composing naturally with `?` (early return) and `??` (default value).
+`JsonValue` provides navigation methods returning `Option` for partial access into the JSON tree. Blink has no inherent methods (§3c), so these methods are the methods of the trait `JsonValueOps`. The trait is `pub` in `std.json`, and `std.json` has one impl of it, for `JsonValue`. A call such as `v.get("a")` needs no import of the trait (§3.6 *Impl Placement*, rule 1). `JsonValueOps` is not sealed: it is an ordinary trait, so the orphan rule (§3.6 *Orphan Rule*) says who may implement it. Navigation is inherently partial — a key may not exist, an index may be out of bounds, a value may not be the expected type. `Option` is the canonical encoding of partiality in Blink, composing naturally with `?` (early return) and `??` (default value).
 
 ```blink
-// Structural navigation
-fn get(self, key: Str) -> Option[JsonValue]    // object field lookup; first entry with the key
-fn at(self, index: Int) -> Option[JsonValue]   // array index access
-fn len(self) -> Int                            // array/object child count
-fn keys(self) -> List[Str]                     // object keys (empty for non-objects)
+pub trait JsonValueOps {
+    // Structural navigation
+    fn get(self, key: Str) -> Option[JsonValue]    // object field lookup; first entry with the key
+    fn at(self, index: Int) -> Option[JsonValue]   // array index access
+    fn len(self) -> Int                            // array/object child count
+    fn keys(self) -> List[Str]                     // object keys (empty for non-objects)
 
-// Type projection
-fn as_str(self) -> Option[Str]
-fn as_int(self) -> Option[Int]
-fn as_float(self) -> Option[Float]
-fn as_bool(self) -> Option[Bool]
+    // Type projection
+    fn as_str(self) -> Option[Str]
+    fn as_int(self) -> Option[Int]
+    fn as_float(self) -> Option[Float]
+    fn as_bool(self) -> Option[Bool]
 
-// Type testing
-fn is_null(self) -> Bool
-fn is_str(self) -> Bool
-fn is_int(self) -> Bool
-fn is_float(self) -> Bool
-fn is_bool(self) -> Bool
-fn is_array(self) -> Bool
-fn is_object(self) -> Bool
+    // Type testing
+    fn is_null(self) -> Bool
+    fn is_str(self) -> Bool
+    fn is_int(self) -> Bool
+    fn is_float(self) -> Bool
+    fn is_bool(self) -> Bool
+    fn is_array(self) -> Bool
+    fn is_object(self) -> Bool
+}
 ```
 
 ##### Usage: Dynamic Path (unknown or polymorphic JSON)
