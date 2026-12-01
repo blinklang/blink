@@ -2878,6 +2878,9 @@ BLINK_RT_FN void blink_sb_write_int(blink_sb* sb, int64_t val) {
 /* Writes the text form of v to buf (32 bytes or more, no NUL) and returns its length. */
 BLINK_RT_FN int64_t blink_float_text(char* buf, double v);
 BLINK_RT_FN const char* blink_float_to_str(double v);
+/* The same text form with the digits chosen for binary32 (§3.6 rule F32). */
+BLINK_RT_FN int64_t blink_f32_text(char* buf, float v);
+BLINK_RT_FN const char* blink_f32_to_str(float v);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 #define BLINK_FT_LIMBS 48
 
@@ -2952,20 +2955,13 @@ static void blink_ft_mul_pow10(blink_ft_big* a, int p) {
     if (p > 0) blink_ft_mul_small(a, small[p]);
 }
 
-/* Writes the digits of the finite, non-zero |v| to digits (no NUL) and returns their count.
- * *exp10 gets k of d1.d2...dn x 10^k. */
-static int blink_ft_shortest(double v, char* digits, int* exp10) {
-    uint64_t bits;
-    memcpy(&bits, &v, sizeof bits);
-    uint64_t frac = bits & 0xFFFFFFFFFFFFFull;
-    int bexp = (int)((bits >> 52) & 0x7FF);
-    uint64_t f;
-    int e;
-    if (bexp == 0) { f = frac; e = -1074; } else { f = frac | (1ull << 52); e = bexp - 1075; }
+/* Writes the shortest digits of the finite, non-zero value f x 2^e to digits (no NUL) and
+ * returns their count. *exp10 gets k of d1.d2...dn x 10^k. The format (binary64 or binary32)
+ * enters only through f, e and lower_closer: lower_closer is set at a power of two above the
+ * smallest normal, where the gap below the value is half the gap above. */
+static int blink_ft_shortest_fe(uint64_t f, int e, int lower_closer, char* digits, int* exp10) {
     /* Round-to-nearest-even reads an endpoint of the interval back to v only when f is even. */
     int inclusive = (f & 1) == 0;
-    /* At a power of two above the smallest normal, the gap below v is half the gap above. */
-    int lower_closer = (frac == 0 && bexp > 1);
 
     blink_ft_big r, s, mp, mm;
     blink_ft_set(&r, f);
@@ -3032,15 +3028,29 @@ static int blink_ft_shortest(double v, char* digits, int* exp10) {
     return n;
 }
 
-BLINK_RT_FN int64_t blink_float_text(char* buf, double v) {
-    if (v != v) { memcpy(buf, "NaN", 3); return 3; }
-    int len = 0;
-    if (v < 0) { buf[len++] = '-'; v = -v; }
-    if (v == 0) { memcpy(buf, "0.0", 3); return 3; }
-    if (v > 1.7976931348623157e308) { memcpy(buf + len, "inf", 3); return len + 3; }
-    char digits[20];
-    int k;
-    int n = blink_ft_shortest(v, digits, &k);
+static int blink_ft_shortest(double v, char* digits, int* exp10) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    uint64_t frac = bits & 0xFFFFFFFFFFFFFull;
+    int bexp = (int)((bits >> 52) & 0x7FF);
+    if (bexp == 0) { return blink_ft_shortest_fe(frac, -1074, 0, digits, exp10); }
+    return blink_ft_shortest_fe(frac | (1ull << 52), bexp - 1075, frac == 0 && bexp > 1, digits, exp10);
+}
+
+/* The digits chosen for binary32 (§3.6 rule F32): the shortest that read back to the same
+ * F32, not to the same Float, so an F32 holding 0.1 gives 1 x 10^-1. */
+static int blink_ft_shortest_f32(float v, char* digits, int* exp10) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    uint32_t frac = bits & 0x7FFFFFu;
+    int bexp = (int)((bits >> 23) & 0xFF);
+    if (bexp == 0) { return blink_ft_shortest_fe(frac, -149, 0, digits, exp10); }
+    return blink_ft_shortest_fe(frac | (1u << 23), bexp - 150, frac == 0 && bexp > 1, digits, exp10);
+}
+
+/* Lays out the digits d1..dn x 10^k after the len bytes already in buf, by the one set of
+ * rules both widths share, and returns the new length. */
+static int64_t blink_ft_layout(char* buf, int len, const char* digits, int n, int k) {
     if (k >= -4 && k < 16) {
         if (k < 0) {
             buf[len++] = '0';
@@ -3078,13 +3088,47 @@ BLINK_RT_FN int64_t blink_float_text(char* buf, double v) {
     return len;
 }
 
-BLINK_RT_FN const char* blink_float_to_str(double v) {
-    char buf[32];
-    int64_t len = blink_float_text(buf, v);
+BLINK_RT_FN int64_t blink_float_text(char* buf, double v) {
+    if (v != v) { memcpy(buf, "NaN", 3); return 3; }
+    int len = 0;
+    if (v < 0) { buf[len++] = '-'; v = -v; }
+    if (v == 0) { memcpy(buf, "0.0", 3); return 3; }
+    if (v > 1.7976931348623157e308) { memcpy(buf + len, "inf", 3); return len + 3; }
+    char digits[20];
+    int k;
+    int n = blink_ft_shortest(v, digits, &k);
+    return blink_ft_layout(buf, len, digits, n, k);
+}
+
+BLINK_RT_FN int64_t blink_f32_text(char* buf, float v) {
+    if (v != v) { memcpy(buf, "NaN", 3); return 3; }
+    int len = 0;
+    if (v < 0) { buf[len++] = '-'; v = -v; }
+    if (v == 0) { memcpy(buf, "0.0", 3); return 3; }
+    if (v > 3.40282347e38f) { memcpy(buf + len, "inf", 3); return len + 3; }
+    char digits[20];
+    int k;
+    int n = blink_ft_shortest_f32(v, digits, &k);
+    return blink_ft_layout(buf, len, digits, n, k);
+}
+
+static const char* blink_ft_text_str(const char* buf, int64_t len) {
     char* s = blink_str_alloc(len);
     memcpy(s, buf, (size_t)len);
     blink_str_set_cps(s, len);
     return s;
+}
+
+BLINK_RT_FN const char* blink_float_to_str(double v) {
+    char buf[32];
+    int64_t len = blink_float_text(buf, v);
+    return blink_ft_text_str(buf, len);
+}
+
+BLINK_RT_FN const char* blink_f32_to_str(float v) {
+    char buf[32];
+    int64_t len = blink_f32_text(buf, v);
+    return blink_ft_text_str(buf, len);
 }
 #endif
 

@@ -1025,6 +1025,7 @@ A tuple's `debug()` is each element's debug text, joined by `", "` in parenthese
 | `.to_bits()` | U64 | IEEE 754 bit pattern (`F32`: `U32`); not a conversion |
 | `Float.from_bits(b)` | Float | Value with bit pattern `b: U64` (`F32.from_bits(U32)`); every pattern is valid, NaN payloads are kept |
 | `.is_sign_negative()` | Bool | The sign bit: `true` for `-0.0` and for a NaN with the sign bit set |
+| `.debug()` / `.clone()` | Str / Float | Text form / copy. `F32` has both but no `Display`; its text uses binary32 digits, so an `F32` that holds `0.1` gives `0.1` and its `to_float()` gives `0.10000000149011612` |
 | `.abs()` / `.sqrt()` | Float | Sign bit cleared / square root (`(-0.0).sqrt()` is `-0.0`); exact; no import |
 | `.min(y)` / `.max(y)` | Float | Smaller / larger in the total order; `NaN.max(x)` is NaN, `NaN.min(x)` is `x`; a tie returns `self` |
 | `.clamp(lo, hi)` | Float | Limit to `[lo, hi]`; NaN receiver gives NaN; panics on a NaN bound or `lo > hi`; not the same as `x.max(lo).min(hi)` |

@@ -1,0 +1,203 @@
+// An F32 has Clone and Debug (sections/03_types.md, *Built-in Type Trait Implementations*).
+// Its debug text is the Float Text Form with the digits chosen for binary32 (§3.6 rule F32):
+// an F32 that holds 0.1 renders as 0.1, not as the 0.10000000149011612 of the Float it widens
+// to. Every place that shows an F32 as text gives the same digits: debug(), a List, an
+// Option, a tuple, a derived Debug field, an assert message, an unwrap panic and the trace.
+
+import compile_test_helpers
+import compile_test_helpers.{compile_and_run_test_json}
+
+fn bits(b: U32) -> F32 { F32.from_bits(b) }
+
+@ffi("strtof", header: "stdlib.h")
+@trusted(audit: "TEST: strtof(3) on a NUL-terminated copy; endptr is NULL.")
+fn c_strtof(text: Ptr[U8], endptr: Ptr[Void]) -> F32 ! ()
+
+@trusted(audit: "TEST: passes NULL as strtof's endptr, which strtof permits.")
+fn read_back(text: Str) -> F32 {
+    with ffi.scope() as scope {
+        c_strtof(scope.cstr(text), null_ptr())
+    }
+}
+
+// An assertion failure fails its test rather than panicking, so the failing direction runs
+// in a fixture and is read back from the runner's report.
+fn f32_assert_report(tag: Str, body: Str) -> Str ! FS.Delete, FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let r = compile_and_run_test_json("test \"t\" \{\n    {body}\n}\n", tag)
+    "{r.out}{r.err_out}"
+}
+
+@derive(Debug)
+type Gain { level: F32, name: Str }
+
+test "an F32 renders with the shortest digits that read back to the same F32" {
+    assert_eq(bits(1036831949).debug(), "0.1")
+    assert_eq(bits(1051372203).debug(), "0.33333334")
+    assert_eq(bits(1065353216).debug(), "1.0")
+    assert_eq(bits(3223322624).debug(), "-2.5")
+    assert_eq(bits(1266679808).debug(), "16777216.0")
+    assert_eq(bits(1287568416).debug(), "100000000.0")
+}
+
+// The build must keep the type of a static F32 call on an integer literal, the type check
+// gave it.
+test "F32.from_bits on an integer literal builds and runs" {
+    let f = F32.from_bits(1)
+    assert(f.to_bits() == 1)
+    assert_eq(f.debug(), "1.0e-45")
+}
+
+test "an F32 takes the exponent form where a Float does" {
+    assert_eq(bits(953267991).debug(), "0.0001")
+    assert_eq(bits(925353388).debug(), "1.0e-5")
+    assert_eq(bits(1510874058).debug(), "1.0e16")
+}
+
+test "the ends of the F32 range render as binary32 values" {
+    assert_eq(bits(2139095039).debug(), "3.4028235e38")
+    assert_eq(bits(8388608).debug(), "1.1754944e-38")
+    assert_eq(bits(8388607).debug(), "1.1754942e-38")
+    assert_eq(bits(1).debug(), "1.0e-45")
+}
+
+test "NaN, the infinities and negative zero render as a Float does" {
+    assert_eq(bits(2143289344).debug(), "NaN")
+    assert_eq(bits(2139095040).debug(), "inf")
+    assert_eq(bits(4286578688).debug(), "-inf")
+    assert_eq(bits(2147483648).debug(), "0.0")
+}
+
+test "the F32 text differs from the text of the Float it widens to" {
+    let x = bits(1036831949)
+    assert_eq(x.to_float().debug(), "0.10000000149011612")
+    assert(x.debug() != x.to_float().debug())
+}
+
+// A sweep over every exponent, with mantissas at both ends and in the middle, plus a fixed
+// pseudo-random run. strtof reads each text back with one rounding to binary32.
+test "each F32 text reads back to the same F32 bits" {
+    let mut patterns: List[U32] = []
+    let mut e: U32 = 0
+    while e < 255 {
+        let base = e << 23
+        for m in [0, 1, 2, 3, 4194304, 5033165, 8388605, 8388606, 8388607] {
+            let m32: U32 = U32.try_from(m).unwrap()
+            patterns.push(base | m32)
+            patterns.push(base | m32 | 2147483648)
+        }
+        e = e + 1
+    }
+    let mut seed = 12345
+    let mut i = 0
+    while i < 20000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let hi = seed % 65536
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let lo = seed % 65536
+        let b: U32 = U32.try_from(hi * 65536 + lo).unwrap()
+        // An all-ones exponent is an infinity or a NaN, whose text names no bits.
+        if (b >> 23) & 255 != 255 { patterns.push(b) }
+        i = i + 1
+    }
+    for b in patterns {
+        let text = bits(b).debug()
+        let back = read_back(text).to_bits()
+        // -0.0 renders as 0.0 (§3.6), so its text reads back as the positive zero.
+        let zero: U32 = 0
+        let want = if b == 2147483648 { zero } else { b }
+        if back != want { io.println("FAIL: {b} renders as {text}, which reads back as {back}") }
+        assert(back == want)
+    }
+}
+
+test "a List, an Option and a tuple of F32 render each F32 at binary32" {
+    let xs: List[F32] = [bits(1036831949), bits(1065353216)]
+    assert_eq(xs.debug(), "[0.1, 1.0]")
+    let some: Option[F32] = Some(bits(1036831949))
+    assert_eq(some.debug(), "Some(0.1)")
+    let pair = (bits(1036831949), 2)
+    assert_eq(pair.debug(), "(0.1, 2)")
+}
+
+test "a derived Debug renders an F32 field at binary32" {
+    let g = Gain { level: bits(1036831949), name: "low" }
+    assert_eq(g.debug(), "Gain \{ level: 0.1, name: \"low\" \}")
+}
+
+fn shown[T: Debug](x: T) -> Str { x.debug() }
+fn copied[T: Clone](x: T) -> T { x.clone() }
+
+test "F32 meets a Debug bound and a Clone bound" {
+    let x = bits(1036831949)
+    assert_eq(shown(x), "0.1")
+    assert(copied(x).to_bits() == 1036831949)
+    let xs: List[F32] = [x, x]
+    assert_eq(shown(copied(xs)), "[0.1, 0.1]")
+    let mut m: Map[Str, F32] = Map.new()
+    m.insert("a", x)
+    assert_eq(m.debug(), "\{\"a\": 0.1\}")
+}
+
+test "clone gives an F32 with the same bits" {
+    for b in [1036831949, 1, 2143289344, 2147483648] {
+        let b32: U32 = U32.try_from(b).unwrap()
+        assert(bits(b32).clone().to_bits() == b32)
+    }
+}
+
+test "a failed assert_eq on two F32 shows each in its binary32 text" {
+    let out = f32_assert_report("_f32_assert_eq", "assert_eq(F32.from_bits(1036831949), F32.from_bits(1065353216))")
+    assert(out.contains("\"status\":\"failed\""), out)
+    assert(out.contains("ASSERT_EQ FAILED: 0.1 != 1.0"), out)
+}
+
+test "a failed assert on an F32 comparison shows both sides in binary32 text" {
+    let out = f32_assert_report("_f32_assert_cmp", "let a = F32.from_bits(1036831949)\n    let b = F32.from_bits(1065353216)\n    assert(a > b)")
+    assert(out.contains("\"status\":\"failed\""), out)
+    assert(out.contains("a = 0.1"), out)
+    assert(out.contains("b = 1.0"), out)
+}
+
+test "an assert on an F32 comparison uses the total order" {
+    let nan = bits(2143289344)
+    assert(nan == nan)
+    assert(bits(2147483648) == bits(0))
+}
+
+test "a failed assert_eq on a List, an Option or a tuple of F32 shows each F32 in its binary32 text" {
+    let out = f32_assert_report("_f32_assert_eq_list", "assert_eq([F32.from_bits(1036831949)], [F32.from_bits(1065353216)])")
+    assert(out.contains("ASSERT_EQ FAILED: [0.1] != [1.0]"), out)
+    let opt = f32_assert_report("_f32_assert_eq_opt", "assert_eq(Some(F32.from_bits(1036831949)), Some(F32.from_bits(1065353216)))")
+    assert(opt.contains("ASSERT_EQ FAILED: Some(0.1) != Some(1.0)"), opt)
+    let tup = f32_assert_report("_f32_assert_eq_tup", "assert_eq((F32.from_bits(1036831949), 1), (F32.from_bits(1065353216), 1))")
+    assert(tup.contains("ASSERT_EQ FAILED: (0.1, 1) != (1.0, 1)"), tup)
+}
+
+test "unwrap on an Err that holds an F32 names the F32 in its binary32 text" {
+    let out = f32_assert_report("_f32_unwrap_err", "let r: Result[Int, F32] = Err(F32.from_bits(1036831949))\n    let v = r.unwrap()\n    assert_eq(v, 0)")
+    assert(out.contains("unwrap called on Err: 0.1"), out)
+}
+
+let TRACE_SRC = "fn same(x: F32) -> F32 \{ x }
+fn one(x: F32) -> List[F32] \{ [x] }
+fn main() \{
+    let xs = one(same(F32.from_bits(1036831949)))
+    io.println(\"\{xs.len()}\")
+}
+"
+
+test "the trace shows an F32 argument and return in its binary32 text" {
+    let dir = "{compile_test_helpers.scratch_root()}/f32_debug_trace"
+    compile_test_helpers.sh("mkdir -p {dir}")
+    let path = "{dir}/f32_debug_trace.bl"
+    let bin = "{dir}/f32_debug_trace_bin"
+    fs.write(path, TRACE_SRC).unwrap()
+    let b = process.run("build/blink", ["build", "--trace", path, "-o", bin]).unwrap()
+    assert(b.success(), "{b.out}{b.err_out}")
+    let r = process.run("env", ["BLINK_TRACE=all", bin]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert(r.success(), r.err_out)
+    assert(r.err_out.contains("\"x\":\"0.1\""), r.err_out)
+    assert(r.err_out.contains("\"return\":\"0.1\""), r.err_out)
+    assert(r.err_out.contains("\"return\":\"[0.1]\""), r.err_out)
+}

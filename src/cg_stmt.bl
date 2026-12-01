@@ -75,7 +75,7 @@ import cg_call.{
     AssertKind, ForInIteration, ForInStrategy, cc_assert_family_kind, cc_display_or_placeholder,
     cc_values_equal, cc_is_ptr_write_stmt, cc_is_skip_call, cc_is_trace_log_call, cc_lower_ptr_write_stmt, cg_call_element_from_runtime,
     cg_call_channel_take, cg_call_cursor_walk, cg_call_str_step, for_in_iteration_of, lower_spread_copy,
-    cg_call_lower_unstated, cg_call_state_events,
+    cg_call_lower_unstated, cg_call_state_events, cg_call_order_sign_helper,
 }
 import unparse.{unparse_expr}
 import cg_derive.{cg_derive_range_debug_fn, cg_derive_debug_renders, cg_derive_debug_text}
@@ -894,7 +894,7 @@ fn pa_op_renderable(op: Str) -> Bool {
 // The scalar set assert's intro knows how to render. Every comparison pa_op_renderable
 // admits needs both sides in this set; && and || never reach here (see pa_op_renderable).
 fn pa_kind_renderable(k: TyKind) -> Bool {
-    k == TyKind.Int || k == TyKind.Bool || k == TyKind.Float || k == TyKind.Char ||
+    k == TyKind.Int || k == TyKind.Bool || k == TyKind.Float || k == TyKind.F32 || k == TyKind.Char ||
         k == TyKind.Str || k == TyKind.I8 || k == TyKind.I16 || k == TyKind.I32 ||
         k == TyKind.U8 || k == TyKind.U16 || k == TyKind.U32 || k == TyKind.U64
 }
@@ -933,17 +933,16 @@ fn pa_decompose(cond_node: Int) -> PaResult ! Diag.Report {
 }
 
 // The rebuilt Bool condition over two already-bound operands. Only a comparison operator
-// reaches here (see pa_op_renderable). A Str or a Float comparison goes through the same
+// reaches here (see pa_op_renderable). A Str, Float or F32 comparison goes through the same
 // runtime helpers lower_str_binop and lower_float_compare use; every other comparison is a
 // plain C operator between the two temps.
 fn pa_cond_expr(cond_node: Int, op: Str, lhs_tid: Int, rhs_tid: Int, lhs_ref: Int, rhs_ref: Int, bool_rec: LayoutRecord) -> Int ! Diag.Report {
-    let both_str = tc_tid_kind(lhs_tid) == TyKind.Str && tc_tid_kind(rhs_tid) == TyKind.Str
-    let both_float = tc_tid_kind(lhs_tid) == TyKind.Float && tc_tid_kind(rhs_tid) == TyKind.Float
-    if !both_str && !both_float {
+    let k = tc_tid_kind(lhs_tid)
+    let cmp_helper = cg_call_order_sign_helper(k)
+    if cmp_helper == "" || tc_tid_kind(rhs_tid) != k {
         return ir_binary(TYPE_BOOL, cond_node, bool_rec.c_spelling, op, lhs_ref, rhs_ref)
     }
-    let eq_helper = if both_str { "str_eq" } else { "float_eq" }
-    let cmp_helper = if both_str { "str_cmp" } else { "float_cmp" }
+    let eq_helper = if k == TyKind.Str { "str_eq" } else if k == TyKind.F32 { "f32_eq" } else { "float_eq" }
     if op == "==" || op == "!=" {
         let eq = ir_call_runtime(TYPE_BOOL, cond_node, bool_rec.c_spelling,
             c_runtime_helper(eq_helper), bool_rec.slot_form, [lhs_ref, rhs_ref])
@@ -960,7 +959,7 @@ fn pa_cond_expr(cond_node: Int, op: Str, lhs_tid: Int, rhs_tid: Int, lhs_ref: In
 // turned into the spec's own shape first; see pa_arg_for.
 fn pa_spec_for_kind(k: TyKind) -> Str {
     if k == TyKind.Bool { return "%s" }
-    if k == TyKind.Float { return "%s" }
+    if k == TyKind.Float || k == TyKind.F32 { return "%s" }
     if k == TyKind.Str { return "%s" }
     if k == TyKind.Char { return "%d" }
     "%lld"
@@ -974,17 +973,19 @@ fn pa_spec_for_kind(k: TyKind) -> Str {
 fn pa_arg_for(node: Int, tid: Int, value_ref: Int, pre: List[Int]) -> Int ! Diag.Report {
     let k = tc_tid_kind(tid)
     if k == TyKind.Bool { return bool_to_str_ref(node, value_ref, pre) }
-    if k == TyKind.Float { return float_text_ref(node, value_ref) }
+    if k == TyKind.Float || k == TyKind.F32 { return float_text_ref(node, tid, value_ref) }
     if k == TyKind.Str { return value_ref }
     if k == TyKind.Char { return value_ref }
     ir_cast(tid, node, varargs_spelling(TYPE_INT), value_ref)
 }
 
-// A Float written in its text form (sections/03_types.md §3.6), the one every place that
-// shows a Float uses.
-fn float_text_ref(node: Int, value_ref: Int) -> Int ! Diag.Report {
+// A Float or an F32 written in its text form (sections/03_types.md §3.6), the one every place
+// that shows it uses. An F32 takes the digits chosen for binary32 (rule F32), never those of
+// the Float it widens to.
+fn float_text_ref(node: Int, tid: Int, value_ref: Int) -> Int ! Diag.Report {
+    let helper = if tc_tid_kind(tid) == TyKind.F32 { "f32_to_str" } else { "float_to_str" }
     let str_rec = layout_at(TYPE_STR, Position.Local, node)
-    ir_call_runtime(TYPE_STR, node, str_rec.c_spelling, c_runtime_helper("float_to_str"), str_rec.slot_form, [value_ref])
+    ir_call_runtime(TYPE_STR, node, str_rec.c_spelling, c_runtime_helper(helper), str_rec.slot_form, [value_ref])
 }
 
 // A Bool value turned into its "true"/"false" spelling: a Str temp initialised to "false",
@@ -1058,14 +1059,6 @@ fn eq_float_helper(tid: Int) -> Str ! Diag.Report {
     if tc_tid_kind(tid) == TyKind.F32 { c_runtime_helper("f32_eq") } else { c_runtime_helper("float_eq") }
 }
 
-// An assert message shows a Float in its text form. F32 has no text form built yet, so its
-// message shows the bits as the call that gives the value back, which names it exactly.
-fn eq_float_text_ref(node: Int, tid: Int, value_ref: Int) -> Int ! Diag.Report {
-    if tc_tid_kind(tid) != TyKind.F32 { return float_text_ref(node, value_ref) }
-    let bits_rec = layout_at(TYPE_U32, Position.Local, node)
-    let bits = ir_call_runtime(TYPE_U32, node, bits_rec.c_spelling, c_runtime_helper("f32_to_bits"), bits_rec.slot_form, [value_ref])
-    call_str_format(node, "F32.from_bits(%u)", [bits])
-}
 // The kinds whose `==` is not C's: their parts, their tag or their bytes decide it.
 fn eq_is_aggregate(tid: Int) -> Bool ! Diag.Report {
     let k = tc_tid_kind(tid)
@@ -1298,9 +1291,9 @@ fn lower_assert_eq_call(node: Int) -> Int ! Diag.Report {
         let neq = ir_unary(TYPE_BOOL, node, bool_rec.c_spelling, "!", eq)
         // A tree reaches a node once, so each use writes its own text; only a failure runs them.
         let msg = call_str_format(node, "ASSERT_EQ FAILED: %s != %s",
-            [eq_float_text_ref(node, tid, left_bound.ref), eq_float_text_ref(node, tid, right_bound.ref)])
-        let exp = call_str_format(node, "%s", [eq_float_text_ref(node, tid, right_bound.ref)])
-        let act = call_str_format(node, "%s", [eq_float_text_ref(node, tid, left_bound.ref)])
+            [float_text_ref(node, tid, left_bound.ref), float_text_ref(node, tid, right_bound.ref)])
+        let exp = call_str_format(node, "%s", [float_text_ref(node, tid, right_bound.ref)])
+        let act = call_str_format(node, "%s", [float_text_ref(node, tid, left_bound.ref)])
         let fail = assert_fail_eq_block(node, site, msg, exp, act)
         if fail < 0 { return -1 }
         pre.push(ir_if(node, neq, fail, -1))
@@ -1350,7 +1343,7 @@ fn lower_assert_ne_call(node: Int) -> Int ! Diag.Report {
         let eq = ir_call_runtime(TYPE_BOOL, node, bool_rec.c_spelling,
             eq_float_helper(tid), bool_rec.slot_form, [left_bound.ref, right_bound.ref])
         let msg = call_str_format(node, "ASSERT_NE FAILED: %s == %s",
-            [eq_float_text_ref(node, tid, left_bound.ref), eq_float_text_ref(node, tid, right_bound.ref)])
+            [float_text_ref(node, tid, left_bound.ref), float_text_ref(node, tid, right_bound.ref)])
         let fail = assert_fail_block(node, site, msg)
         if fail < 0 { return -1 }
         pre.push(ir_if(node, eq, fail, -1))
