@@ -2,54 +2,65 @@
 // running. Before, the write raised SIGPIPE, which ends a process that has not set it aside:
 // a daemon died whenever a client went away before reading its reply.
 
+import std.net.{NetError, UnixConn, unix_listen, unix_connect}
+import std.libc.{ERR_PIPE}
 import compile_test_helpers
 
 let DIR = "{compile_test_helpers.scratch_root()}/socket_write_closed_peer"
 
 // A connection whose other end is already closed.
-fn orphaned_conn(name: Str) -> Int ! Process.Spawn {
+fn orphaned_conn(name: Str) -> UnixConn ! Process.Spawn, Net.Listen, Net.Connect {
     let _ = process.run("sh", ["-c", "rm -rf {DIR}/{name}; mkdir -p {DIR}/{name}"]).unwrap()
     let path = "{DIR}/{name}/s.sock"
-    let listener = unix_socket_listen(path)
-    let client = unix_socket_connect(path)
-    let conn = unix_socket_accept(listener)
-    unix_socket_close(client)
-    unix_socket_close(listener)
+    let listener = unix_listen(path).unwrap()
+    let client = unix_connect(path).unwrap()
+    let conn = listener.accept().unwrap()
+    client.close()
+    listener.close()
     conn
+}
+
+fn is_broken_pipe(r: Result[(), NetError]) -> Bool {
+    match r {
+        Err(NetError.Os(op, code)) => match code {
+            Errno(c) => op == "send" && c == ERR_PIPE
+        }
+        _ => false
+    }
 }
 
 test "a write to a closed peer leaves the process running" {
     let conn = orphaned_conn("lives")
-    assert(conn >= 0)
-    socket_write(conn, "reply\n")
-    socket_write(conn, "reply\n")
-    unix_socket_close(conn)
+    let _ = conn.write("reply\n")
+    let _ = conn.write("reply\n")
+    conn.close()
     assert(true)
 }
 
-test "a write to a closed peer returns -1" {
-    let conn = orphaned_conn("minus_one")
-    assert(conn >= 0)
-    let wrote = socket_write(conn, "reply\n")
-    unix_socket_close(conn)
-    assert_eq(wrote, -1)
+test "a write to a closed peer is Os send EPIPE" {
+    let conn = orphaned_conn("epipe")
+    // The first send may land in the buffer before the kernel sees the close.
+    let _ = conn.write("reply\n")
+    let second = conn.write("reply\n")
+    conn.close()
+    assert(is_broken_pipe(second))
 }
 
-test "a write to an open peer returns the bytes written" {
+test "a write to an open peer sends every line" {
     let _ = process.run("sh", ["-c", "rm -rf {DIR}/open; mkdir -p {DIR}/open"])?
     let path = "{DIR}/open/s.sock"
-    let listener = unix_socket_listen(path)
-    let client = unix_socket_connect(path)
-    let conn = unix_socket_accept(listener)
-    let wrote = socket_write(client, "one line\nnext\n")
-    let first = socket_read_line(conn)
-    let second = socket_read_line(conn)
-    unix_socket_close(client)
-    let at_end = socket_read_line(conn)
-    unix_socket_close(conn)
-    unix_socket_close(listener)
-    assert_eq(wrote, 14)
-    assert_eq(first, "one line")
-    assert_eq(second, "next")
-    assert_eq(at_end, "")
+    let listener = unix_listen(path).unwrap()
+    let client = unix_connect(path).unwrap()
+    let conn = listener.accept().unwrap()
+    let wrote = client.write("one line\nnext\n")
+    let first = conn.read_line()
+    let second = conn.read_line()
+    client.close()
+    let at_end = conn.read_line()
+    conn.close()
+    listener.close()
+    assert(wrote.is_ok())
+    assert_eq(first.unwrap(), Some("one line"))
+    assert_eq(second.unwrap(), Some("next"))
+    assert_eq(at_end.unwrap(), None)
 }

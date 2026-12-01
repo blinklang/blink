@@ -818,7 +818,7 @@ shares a project loses nothing by it. The daemon also asks the kernel for the
 uid at the other end of each connection it accepts and closes one of another
 user unread, and the client sends a request (with its env) only to a socket,
 router or worker, whose peer is its own user. The runtime helper
-`blink_unix_socket_peer_uid` asks with `SO_PEERCRED` on Linux, any arch, and
+`blink_unix_peer_uid` asks with `SO_PEERCRED` on Linux, any arch, and
 with `getpeereid` on macOS, FreeBSD, OpenBSD, NetBSD and DragonFly; the C
 compiler picks the call from the target's platform macros. When the call
 fails, the daemon and the client refuse that peer. On any other platform the

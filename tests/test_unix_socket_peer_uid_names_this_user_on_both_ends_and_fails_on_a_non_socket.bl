@@ -1,72 +1,86 @@
 // The runtime tells which user is at the other end of a Unix socket, from the kernel, where
 // the platform has a call for it (SO_PEERCRED on Linux, getpeereid on macOS and the BSDs). The
 // daemon refuses a peer when the call fails, so a descriptor that is no live socket must give
-// the "failed" value, never a uid and never "not supported". This suite runs on Linux, where
-// the call is supported whatever the arch.
+// a failure, never a uid and never "not supported". This suite runs on Linux, where the call
+// is supported whatever the arch.
 
-// A socket's calls take the row of the call that made it, so the C call is bound once for an
-// accepted socket and once for a connected one.
-@ffi("blink_unix_socket_peer_uid")
-@trusted(audit: "Wraps the runtime blink_unix_socket_peer_uid(), which reads only the peer credentials of fd. Every fd it is given came from unix_socket_accept_timeout.")
-fn conn_peer_uid(fd: Int) -> Int ! Net.Listen {}
+import std.net.{NetError, unix_listen, unix_connect}
+import std.libc.{ERR_BADF, ERR_NOTSUP}
 
-@ffi("blink_unix_socket_peer_uid")
-@trusted(audit: "Wraps the runtime blink_unix_socket_peer_uid(), which reads only the peer credentials of fd. Every fd it is given came from unix_socket_connect, or is no socket.")
-fn stream_peer_uid(fd: Int) -> Int ! Net.Connect {}
+// No std.net value wraps a descriptor that is no socket, so the runtime call std.net makes is
+// bound here to ask it about one.
+@ffi("blink_unix_peer_uid")
+@trusted(audit: "Wraps the runtime blink_unix_peer_uid(), which reads only the peer credentials of fd. Every fd it is given is -1 or a file this test opened.")
+fn raw_peer_uid(fd: Int) -> Int ! Net.Connect {}
 
 @ffi("open", header: "fcntl.h")
 @trusted(audit: "Wraps open(2) read-only. path is a NUL-terminated copy from ffi.scope().")
 fn c_open(path: Ptr[U8], flags: I32) -> I32 ! FS.Read {}
 
-let FAILED = -1
+@ffi("close", header: "unistd.h")
+@trusted(audit: "Wraps close(2) on a descriptor this test opened.")
+fn c_close(fd: I32) -> I32 ! FS.Read {}
 
 fn sh(cmd: Str) -> Str ! Process.Spawn {
     process.run("sh", ["-c", cmd]).unwrap().out.trim()
+}
+
+// A failure is -errno, and only "not supported" is -ENOTSUP.
+fn is_failure(got: Int) -> Bool {
+    got < 0 && got != -ERR_NOTSUP
+}
+
+fn os_code(e: NetError) -> Int {
+    match e {
+        NetError.Os(_, code) => match code {
+            Errno(c) => c
+        }
+        _ => 0
+    }
 }
 
 test "both ends of a connection this process made to itself name its own user" {
     let me = sh("id -u")
     let dir = sh("mktemp -d")
     let path = "{dir}/peer.sock"
-    let listener = unix_socket_listen(path)
-    let client = unix_socket_connect(path)
-    let server = unix_socket_accept_timeout(listener, 1000)
-    let ok = listener >= 0 && client >= 0 && server >= 0
-    let from_server = conn_peer_uid(server)
-    let from_client = stream_peer_uid(client)
-    unix_socket_close(server)
-    unix_socket_close(client)
-    unix_socket_close(listener)
+    let listener = unix_listen(path).unwrap()
+    let client = unix_connect(path).unwrap()
+    let server = listener.accept_timeout(Duration.ms(1000)).unwrap().unwrap()
+    let from_server = server.peer_uid()
+    let from_client = client.peer_uid()
+    server.close()
+    client.close()
+    listener.close()
     let _ = sh("rm -rf '{dir}'")
-    assert(ok, "the socket connection failed")
-    assert_eq("{from_server}", me)
-    assert_eq("{from_client}", me)
+    assert_eq("{from_server.unwrap()}", me)
+    assert_eq("{from_client.unwrap()}", me)
 }
 
-test "a descriptor that is no socket gives the failed value" {
-    assert_eq(stream_peer_uid(-1), FAILED)
+test "a descriptor that is no socket gives a failure" {
+    assert_eq(raw_peer_uid(-1), -ERR_BADF)
     let mut file = -1
     with ffi.scope() as scope {
         file = c_open(scope.cstr("/dev/null"), 0.to_i32()).to_int()
     }
     assert(file >= 0, "open /dev/null failed")
-    let got = stream_peer_uid(file)
-    unix_socket_close(file)
-    assert_eq(got, FAILED)
+    let got = raw_peer_uid(file)
+    let _ = c_close(file.to_i32())
+    assert(is_failure(got), "peer uid of /dev/null gave {got}")
 }
 
-test "a socket that was closed gives the failed value" {
+test "a socket that was closed gives a failure" {
     let dir = sh("mktemp -d")
     let path = "{dir}/peer.sock"
-    let listener = unix_socket_listen(path)
-    let client = unix_socket_connect(path)
-    let server = unix_socket_accept_timeout(listener, 1000)
-    let ok = listener >= 0 && client >= 0 && server >= 0
-    unix_socket_close(server)
-    let got = conn_peer_uid(server)
-    unix_socket_close(client)
-    unix_socket_close(listener)
+    let listener = unix_listen(path).unwrap()
+    let client = unix_connect(path).unwrap()
+    let server = listener.accept_timeout(Duration.ms(1000)).unwrap().unwrap()
+    server.close()
+    let got = server.peer_uid()
+    client.close()
+    listener.close()
     let _ = sh("rm -rf '{dir}'")
-    assert(ok, "the socket connection failed")
-    assert_eq(got, FAILED)
+    match got {
+        Ok(uid) => assert(false, "a closed socket gave uid {uid}")
+        Err(e) => assert_eq(os_code(e), ERR_BADF)
+    }
 }

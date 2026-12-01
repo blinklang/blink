@@ -581,13 +581,7 @@ let text = #"{{x}}"#                    // a lone { is text: "{{x}}"
 | ~~`time_ms()`~~ | — | **Removed** — use `time.monotonic()` (effect `Time.Read`), which returns a `Monotonic`; `b.since(a).to_ms()` gives the milliseconds between two readings, and `time.read().to_unix_ms()` a timestamp; a bare call is E0504 |
 | ~~`getpid()`~~ | — | **Removed** — use `env.pid()` (effect `Env.Read`); a bare call is E0504 |
 | `str_from_code_point(n)` | Str | Convert char code to 1-char string (was `str_from_char_code`) |
-| `unix_socket_listen(path)` | Int | Listen on Unix domain socket; -1 on failure, and for a path longer than a socket address holds (107 bytes on Linux) |
-| `unix_socket_connect(path)` | Int | Connect to Unix domain socket; -1 on failure, and for a path longer than a socket address holds |
-| `unix_socket_accept(fd)` | Int | Accept incoming connection |
-| `unix_socket_accept_timeout(fd, ms)` | Int | Accept with timeout (ms) |
-| `unix_socket_close(fd)` | () | Close socket |
-| `socket_read_line(fd)` | Str | Read one line of any length, without its newline; `""` at end of input |
-| `socket_write(fd, data)` | Int | Write all of `data`; returns the bytes written, or -1 when the peer has closed or the write fails |
+| ~~`unix_socket_listen(path)`~~, ~~`unix_socket_connect(path)`~~, ~~`unix_socket_accept(fd)`~~, ~~`unix_socket_accept_timeout(fd, ms)`~~, ~~`socket_read_line(fd)`~~, ~~`socket_write(fd, data)`~~, ~~`unix_socket_close(fd)`~~ | — | **Removed** — use `std.net`: `unix_listen(path)` (effect `Net.Listen`) and `unix_connect(path)` (effect `Net.Connect`) return a `Result`, and `listener.accept()`, `listener.accept_timeout(wait)`, `read_line()`, `write(x)` and `close()` are methods of `UnixListener`, `UnixConn` and `UnixStream` (§4.4.6); a bare call is E0504 |
 
 TCP sockets live in `std.net`: `import std.net` (see Standard Library). `tcp_connect(host, port)` returns `Result[TcpStream, NetError]` and needs `Net.Connect`; `tcp_listen(host, port)` returns `Result[TcpListener, NetError]`, and `listener.accept()` returns `Result[TcpConn, NetError]`, both with `Net.Listen`. `TcpStream` and `TcpConn` have `read(n)`, `read_all()`, `read_bytes(n)`, `write(x)`, `write_bytes(b)`, `set_timeout(ms)` and `close()`; each `TcpStream` method needs `Net.Connect` and each `TcpConn` method needs `Net.Listen`. A socket is a value, not an fd: no method gives out its fd, and no function takes a socket as an `Int`.
 

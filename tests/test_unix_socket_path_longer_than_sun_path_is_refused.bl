@@ -1,8 +1,10 @@
 // A Unix socket address holds a path of at most 107 bytes (sun_path). A longer path is refused
-// with -1. Copied short, it would bind at another path than the one the caller named, and a
-// client that connects by the full path would never find it.
+// with Os ENAMETOOLONG. Copied short, it would bind at another path than the one the caller
+// named, and a client that connects by the full path would never find it.
 
 import std.fs.{FsErrorExt}
+import std.net.{NetError, unix_listen, unix_connect}
+import std.libc.{ERR_NAMETOOLONG}
 
 // A stat that fails for another reason than a missing entry counts as there.
 fn path_exists(path: Str) -> Bool ! FS.Read {
@@ -29,33 +31,56 @@ fn long_dir() -> Str ! Env.Read {
     sb.to_str()
 }
 
-test "listen on a path longer than sun_path returns -1 and binds nothing" {
+fn is_name_too_long(e: NetError, want_op: Str) -> Bool {
+    match e {
+        NetError.Os(op, code) => match code {
+            Errno(c) => op == want_op && c == ERR_NAMETOOLONG
+        }
+        _ => false
+    }
+}
+
+test "listen on a path longer than sun_path is Os bind ENAMETOOLONG and binds nothing" {
     let root = short_root()
     let dir = long_dir()
     let _ = process.run("sh", ["-c", "rm -rf {root}; mkdir -p {dir}"])?
-    let fd = unix_socket_listen("{dir}/s.sock")
+    let refused = match unix_listen("{dir}/s.sock") {
+        Ok(listener) => {
+            listener.close()
+            false
+        }
+        Err(e) => is_name_too_long(e, "bind")
+    }
     // The first 107 bytes of the path end inside the long directory name, under root.
     let left = process.run("sh", ["-c", "find {root} -type s | wc -l"])?.out.trim()
-    if fd >= 0 { unix_socket_close(fd) }
-    assert_eq(fd, -1)
+    assert(refused)
     assert_eq(left, "0")
 }
 
-test "connect to a path longer than sun_path returns -1" {
+test "connect to a path longer than sun_path is Os connect ENAMETOOLONG" {
     let root = short_root()
     let dir = long_dir()
     let _ = process.run("sh", ["-c", "rm -rf {root}; mkdir -p {dir}"])?
-    let fd = unix_socket_connect("{dir}/s.sock")
-    if fd >= 0 { unix_socket_close(fd) }
-    assert_eq(fd, -1)
+    let refused = match unix_connect("{dir}/s.sock") {
+        Ok(stream) => {
+            stream.close()
+            false
+        }
+        Err(e) => is_name_too_long(e, "connect")
+    }
+    assert(refused)
 }
 
 test "a path that fits is bound at that path" {
     let root = short_root()
     let _ = process.run("sh", ["-c", "rm -rf {root}; mkdir -p {root}"])?
-    let fd = unix_socket_listen("{root}/s.sock")
-    let there = path_exists("{root}/s.sock")
-    if fd >= 0 { unix_socket_close(fd) }
-    assert(fd >= 0)
-    assert(there)
+    let bound = match unix_listen("{root}/s.sock") {
+        Ok(listener) => {
+            let there = path_exists("{root}/s.sock")
+            listener.close()
+            there
+        }
+        Err(_) => false
+    }
+    assert(bound)
 }
