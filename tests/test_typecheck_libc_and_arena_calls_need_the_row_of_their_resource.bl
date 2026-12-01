@@ -1,0 +1,112 @@
+// A std.libc wrapper takes the union of the rows of the calls that can make its fd, in leaves
+// (sections/07_trust_modules_metadata.md §9.1.3.3 *The rows*); poll adds Time.Sleep (§9.1
+// *The row of poll*); random bytes are Rand (decisions/libc-wrapper-rows.md); a reader of the
+// current arena's counters is Arena (§9.1 *Hidden C State — Which Row*). The C under these
+// calls has no handler, so the row is the only gate, and a caller without it is E0500.
+
+import compile_test_helpers
+
+fn expect_missing(prelude: Str, body: Str, tag: Str, needed: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_and_capture("{prelude}\n{body}\nfn main() \{ }\n", tag)
+    compile_test_helpers.expect_error(out, "E0500", "{tag} is E0500")
+    for n in needed {
+        compile_test_helpers.expect_contains(out, "`{n}`", "{tag} names {n}")
+    }
+}
+
+fn libc_prelude() -> Str {
+    "import std.libc\nimport std.libc.\{Pollfd}\nimport std.errno.\{Errno}\n"
+}
+
+test "read_bytes under IO alone is E0500 naming the file and socket makers" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int) -> Result[Bytes, Errno] ! IO {
+    libc.read_bytes(fd, 16)
+}"#, "libc_row_read", ["FS.Read", "Net.Connect", "Net.Listen"])
+}
+
+test "write_bytes under IO alone is E0500 naming the file and socket makers" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int, b: Bytes) -> Result[Int, Errno] ! IO {
+    libc.write_bytes(fd, b)
+}"#, "libc_row_write", ["FS.Write", "Net.Connect", "Net.Listen"])
+}
+
+test "read_bytes under the file and socket makers alone is E0500 naming the stdin reader" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int) -> Result[Bytes, Errno] ! FS.Read, Net.Connect, Net.Listen {
+    libc.read_bytes(fd, 16)
+}"#, "libc_row_read_stdin", ["IO.Read"])
+}
+
+test "write_bytes under the file and socket makers alone is E0500 naming the stdout and stderr writers" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int, b: Bytes) -> Result[Int, Errno] ! FS.Write, Net.Connect, Net.Listen {
+    libc.write_bytes(fd, b)
+}"#, "libc_row_write_std", ["IO.Print", "IO.Log", "IO.Eprint"])
+}
+
+test "recv_bytes under IO alone is E0500 naming the socket makers" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int) -> Result[Bytes, Errno] ! IO {
+    libc.recv_bytes(fd, 16)
+}"#, "libc_row_recv", ["Net.Connect", "Net.Listen"])
+}
+
+test "send_bytes under IO alone is E0500 naming the socket makers" {
+    expect_missing(libc_prelude(), #"fn f(fd: Int, b: Bytes) -> Result[Int, Errno] ! IO {
+    libc.send_bytes(fd, b)
+}"#, "libc_row_send", ["Net.Connect", "Net.Listen"])
+}
+
+test "poll under every fd maker but the clock is E0500 naming Time.Sleep" {
+    expect_missing(libc_prelude(), #"fn f(fds: List[Pollfd]) -> Result[List[Pollfd], Str] ! IO, FS.Read, FS.Write, Net.Connect, Net.Listen, State {
+    libc.poll(fds, 0)
+}"#, "libc_row_poll", ["Time.Sleep"])
+}
+
+test "getentropy_bytes under IO alone is E0500 naming Rand" {
+    expect_missing(libc_prelude(), #"fn f() -> Result[Bytes, Errno] ! IO {
+    libc.getentropy_bytes(8)
+}"#, "libc_row_entropy", ["Rand"])
+}
+
+test "read_fully under IO alone is E0500 naming the row of read_bytes" {
+    expect_missing("import std.io.\{read_fully}\nimport std.errno.\{Errno}\n", #"fn f(fd: Int) -> Result[Bytes, Errno] ! IO {
+    read_fully(fd, 16)
+}"#, "libc_row_read_fully", ["FS.Read", "Net.Connect", "Net.Listen"])
+}
+
+test "bytes_used in a fn with no row is E0500 naming Arena" {
+    expect_missing("import std.arena.\{bytes_used}\n", "fn f() -> Int \{ bytes_used() }", "arena_row_bytes_used", ["Arena"])
+}
+
+test "a caller without the declared row of an @ffi callee is E0500 naming that row" {
+    let prelude = #"@ffi("getpid", header: "unistd.h")
+@trusted(audit: "STD-TEST-GETPID")
+fn c_getpid() -> I32 ! FS.Read {}
+"#
+    expect_missing(prelude, "fn f() -> I32 \{ c_getpid() }", "ffi_callee_row", ["FS.Read"])
+}
+
+test "callers that declare the spec rows compile clean" {
+    let src = #"fn pump(src: Int, dst: Int) -> Result[Int, Errno] ! IO.Read, FS.Read, IO.Print, IO.Log, IO.Eprint, FS.Write, Net.Connect, Net.Listen, State {
+    let chunk = libc.read_bytes(src, 4096)?
+    libc.write_bytes(dst, chunk)
+}
+
+fn echo(fd: Int) -> Result[Int, Errno] ! Net.Connect, Net.Listen, State {
+    let got = libc.recv_bytes(fd, 64)?
+    libc.send_bytes(fd, got)
+}
+
+fn wait_ready(fds: List[Pollfd]) -> Result[List[Pollfd], Str] ! IO.Read, IO.Print, IO.Log, IO.Eprint, FS.Read, FS.Write, Net.Connect, Net.Listen, State, Time.Sleep {
+    libc.poll(fds, 250)
+}
+
+fn token() -> Result[Bytes, Errno] ! Rand {
+    libc.getentropy_bytes(16)
+}
+
+fn used() -> Int ! Arena {
+    bytes_used()
+}
+"#
+    let out = compile_test_helpers.compile_and_capture("{libc_prelude()}import std.arena.\{bytes_used}\n{src}\nfn main() \{ }\n", "libc_row_clean")
+    compile_test_helpers.expect_compiles_clean(out, "the spec rows compile clean")
+}
