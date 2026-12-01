@@ -88,7 +88,7 @@ a value, because the receiver type decides the method.
 | `tc_intrinsic_calls` | `src/typecheck.bl:43413` | typecheck, codegen |
 | `tc_call_declared_name` (a name, not a node) | `src/typecheck.bl` | mono, cg_call, cg_stmt, escape, mutation_analysis |
 | the binder lookup by name in lowering (`x_is_local`, `binder_c_local_name`) | `src/cg_expr.bl:586`, `:592`, `:641`; `src/cg_stmt.bl:189`; `src/cg_eff.bl:597`, `:1629` | lowering |
-| the name fallbacks in mono: `generic_fns.by_name`, `poly_methods.by_name`, `own_generic_methods.by_name` | `src/mono.bl:1059`, `:1138`, `:1168`, `:1350`, `:1364` | mono |
+| the receiver pick in mono for a call through a bound: `own_generic_methods.by_name`, `poly_methods.by_recv` | `src/mono.bl` (`own_generic_method_at`, `own_generic_method_for`) | mono |
 | `nr_resolve_qualified_decl`, which returns -1; `nr_note_call_decl` then records nothing and goes on | `src/typecheck.bl:26414`, `:25998` | name pass |
 
 **Empty slot.** A name or call node that reaches mono or lowering with no
@@ -201,21 +201,20 @@ call through a type head, `tc_calls.impl_bound_binds` (`:3636`) for calls
 through an impl with binders, `tc_generic_fn_value_tid` (`:7115`) for fn
 values, and `tc_seed_mint_group` (`:42477`) for explicit type arguments.
 
-**Readers.** mono: `instance_for_call` (`src/mono.bl:276`), `binder_args`
-(`:694`), `discover_call` (`:1047`), `discover_fn_value` (`:1068`),
-`reference_binds` (`:1111`), `discover_module_call` (`:1130`),
-`discover_method_call` (`:1439`). The bound judge at finalization
+**Readers.** mono: `instance_for_call`, `reference_decl`, `binder_args`,
+`recorded_impl_tids`, `discover_call`, `discover_fn_value`,
+`discover_module_call`, `discover_method_call` and
+`discover_instance_conversion` (all `src/mono.bl`). The bound judge at finalization
 (`tc_check_fn_value_bounds` `:5175`, `tc_ud_flush_calls` `:4926`).
 
 **Replaces.**
 
-- `solve_call_binds` (`src/mono.bl:660`; callers at `:1032`, `:1113`,
-  `:1333`, `:1405`, `:1832`) and `unify` (`:614`; callers outside
-  `solve_call_binds` at `:1121`, `:1125`, `:1617`). These solve the binders a
-  second time from the stamped tids.
-- `tc_ret_mint_at` (`src/typecheck.bl:7959`), `tc_ret_mint_start` and
-  `tc_ret_mint_tids` (`:212`-`:213`), read by `binder_args`
-  (`src/mono.bl:709`).
+- Done: `solve_call_binds` and `unify` as a binder solver in mono, which
+  solved the binders a second time from the stamped tids, are gone. Mono
+  reads the record (see "Mono reads the record" below).
+- Done: mono no longer reads `tc_ret_mint_at`. `tc_ret_mint_start` and
+  `tc_ret_mint_tids` stay as typecheck's own memo of the metavars it mints
+  for a call, so a re-walk of the call reuses them.
 - `tc_calls.open_tids`. `tc_note_generic_call` (`:4182`) writes it only
   when `tc_boundary_check_active != 0`. `tc_note_void_return` (`:4630`) and
   `tc_note_fn_value` (`:4670`) write it with no such check. The E0301 / Hash
@@ -226,14 +225,11 @@ values, and `tc_seed_mint_group` (`:42477`) for explicit type arguments.
   drops it before mono.
 - `static_head_binders` and `impl_bound_binds`: the impl part of the list
   replaces them. Mono reads `static_head_binders` today
-  (`tc_static_head_binders`, `src/mono.bl:1262`). This is one of the places
-  where mono already reads a record and does not solve (`binder_args` with
-  `tc_ret_mint_at` is another).
-- the fn value re-solve in `discover_fn_value`, which reads stamps and not a
-  record.
+  (`tc_static_head_binders` in `src/mono.bl`).
+- Done: the fn value re-solve in `discover_fn_value`. It reads the record now.
 
-**Empty slot.** Today: `MonoUnsolvedTypeParam` (`src/mono.bl:714`, `:1414`)
-and `MonoInstanceNotRegistered` (`src/cg_call.bl:444`, `:941`, `:2356`;
+**Empty slot.** Today: `MonoUnsolvedTypeParam` (`binder_args`,
+`conversion_impl_tids` and `recorded_impl_tids` in `src/mono.bl`) and `MonoInstanceNotRegistered` (`src/cg_call.bl:444`, `:941`, `:2356`;
 `src/cg_eff.bl:290`), both under I0001.
 
 ### Slot `self_target`: what `Self` names
@@ -297,9 +293,12 @@ a value. It runs next to the `NodeCarriesNoType` (I0001, `:50465`) and
 While the old code is still there, mono and lowering check that the old code
 and the record give the same answer:
 
-1. mono: the result of `solve_call_binds`, `unify` and `binder_args` equals
-   the `binds` slot after substitution. The callee that mono finds by name
-   equals the `decl` slot.
+1. mono: where an instance's receiver picks the impl (a call through a
+   bound), the impl mono reaches is of the trait the record names, and a
+   linked impl's binders equal the record. Only this comparison waits for
+   the switch below. The checks that mono reads a record at all (missing,
+   another callee or impl, a wrong count of binders) are not agreement
+   checks: they always run (see "Mono reads the record").
 2. lowering: `cc_receiver_role` equals the `role` slot. The test that
    `lower_method_call` takes agrees with the `kind` slot.
 3. lowering: `lower_ident` finds the same binder or declaration as the `decl`
@@ -312,11 +311,11 @@ measure whether the two sides ever disagree.
 `BLINK_AGREEMENT_CHECKS=1`; `blinkc` and `blink` read it next to
 `BLINK_TRACE_CHANNELS` (`ast.compiler_gates.agreement_checks`). `task ci` sets it for the
 corpus sweep and `task ci-fast` for the corpus sample (the `AGREEMENT_CHECKS`
-var of `__corpus` and `__corpus-sample`). User builds never run them. A
-different callee, a different impl or different binders is the internal error
-`MonoBinderRecordDisagrees` (I0001), which names both sides. A reference that
-mono instances with no record is the internal error `MonoBinderRecordMissing`
-(I0001). The channel `blink.binder-record` names each reference that agrees.
+var of `__corpus` and `__corpus-sample`). User builds never run them. Under the
+switch, an impl that the receiver picks of another trait, or with other binders,
+is the internal error `MonoBinderRecordDisagrees` (I0001), which names both
+sides. The record reads that fire with the switch off are listed under "Mono
+reads the record". The channel `blink.binder-record` names each reference that agrees.
 
 **Binder record today.** `tc_calls.binder_records` (`src/typecheck.bl`), keyed by
 node, holds `BinderRecord { decl, own, im, impl_tids, trait_key, bound_args, conv_sides }`:
@@ -342,9 +341,10 @@ the instance with no `conv_sides` is the internal error `MonoBinderRecordMissing
 `tc_check_impl_bounds_at_call`, `tc_record_route_binders` (a built-in method
 that `tc_stdlib_route` maps to a std generic, as `xs.map(f)` to `list_map`) and
 `tc_record_instance_trait` (the four bound-call sites, the three conversion
-sites and a trait method named as a value). The check runs in mono at the end of `binder_args` (own binders), and
-in `register_poly_instance` and `discover_conversion_call` (impl binders, or
-the trait of the impl an instance picks).
+sites and a trait method named as a value). Mono reads own binders in
+`binder_args` and a linked impl's binders in `recorded_impl_tids`. The gated
+comparison runs in `register_poly_instance` (`check_impl_binders_agree`: the
+impl binders, or the trait of the impl an instance picks).
 
 ### Phase where each slot is readable
 
@@ -414,11 +414,45 @@ Each per-node table today, and the slot that replaces it.
 | `CallFacts.method_values` | node | `MethodValueRef` | `kind`, `binds` |
 | `CallFacts.method_reads` | node | `MethodRead` | `kind`, `binds` |
 | `tc_calls.open_tids` | group list | tids | `binds` |
-| `tc_ret_mint_tids` | (by start) | tids | `binds` |
+| `tc_ret_mint_tids` | (by start) | tids | typecheck-internal; mono no longer reads it |
 
 The tables that hold a name (`static_owners`, `trait_heads`,
 `tc_call_declared_name`) hold a declaration node in the record. A built-in
 with no declaration holds a built-in id.
+
+**Mono reads the record.** Mono solves no binder again. Every reference it
+instances reads its callee through one accessor, `reference_decl()`
+(`src/mono.bl`), and its binders through `binder_args` (own binders) and
+`recorded_impl_tids` (a linked conversion's impl binders). Each substitutes the
+instance's binds into the recorded tids. One local matcher stays:
+`bind_default_typevars`. It binds the type variables of a default's declared
+type to the type the call gives that default, for `register_default_fill_instances`.
+A default's own expression is the one place no call argument fixes, so
+typecheck records no binders for it.
+
+What mono does with the record:
+
+- No record, a record of no callee or impl, a record of another callee or
+  impl, or a count of binders the callee or impl does not have is an internal
+  error (`MonoBinderRecordMissing`, `MonoBinderRecordDisagrees`,
+  `MonoBinderRecordMisshapen`). These fire with the agreement checks off.
+- A recorded binder still open at an instance is `MonoUnsolvedTypeParam`.
+- A call through a bound records the trait and its arguments, not an impl.
+  There the instance's receiver picks the impl (`own_generic_methods.by_name`,
+  `poly_methods.by_recv`), by the rule codegen lowers the call through. That
+  dispatch is receiver resolution, not binder solving, and stays.
+- A conversion left to the instance is matched against `conv_sides`. No impl
+  or two impls is the user's error, as above. A record with no `conv_sides` is
+  an internal error. One gap stays: typecheck writes no record for a conversion
+  it settles with no binders (a built-in one, the identity), so a conversion
+  with no record at all is not an error yet.
+
+Two record writers were open to doubt. A later walk that moves a call to a
+method of another impl drops the earlier walk's `im` (`tc_record_own_binders`),
+so a merged record never keeps a stale impl. A re-walk that errors keeps the
+route record of the earlier walk (`tc_record_route_binders` returns early on
+`tc_calls.errored`); the error stops the build before mono, so mono never reads
+that record.
 
 ## What the record makes possible
 
@@ -426,8 +460,8 @@ with no declaration holds a built-in id.
   `kind`.
 - No built-in spelling takes over a user name: `role` and `decl` come from
   the name pass in spec order, and lowering does not test spelling.
-- `solve_call_binds`, `mono.unify`, `tc_ret_mint` and the by-name lookup of
-  generic fns go away: mono reads `binds` and `decl`.
+- Done: `solve_call_binds`, `mono.unify`, mono's read of `tc_ret_mint` and the
+  by-name lookup of generic fns are gone: mono reads `binds` and `decl`.
 
 ## Order of work
 

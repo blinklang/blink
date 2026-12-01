@@ -32,11 +32,11 @@ import typecheck.{
     make_fn_type, make_handle_type, make_iterator_type, make_range_type, make_list_type, make_map_type, make_option_type,
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
-    substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_is_never_value, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
+    substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
     tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
     tc_impl_is_poly_conversion, tc_conversion_impl_for, tc_check_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
-    tc_ret_mint_at, tc_tid_child, tc_tid_child_count, tc_binder_record,
+    tc_tid_child, tc_tid_child_count, tc_binder_record,
     tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_impl_is_poly_user, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
     tc_tid_is_no_info, tc_tid_list_elem, tc_tid_name, tc_type_name_shown, tc_tid_resolved, tc_tid_struct, tc_type_str,
     tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows,
@@ -606,108 +606,55 @@ fn tid_is_open(tid0: Int) -> Bool {
     false
 }
 
-// Structural unification of a declared parameter type against a concrete argument
-// type, collecting typevar binds. The first concrete bind wins; a bind that still
-// carries a typevar yields to a later concrete one.
-fn unify(ptid: Int, atid0: Int, binds: Map[Str, Int]) {
-    if ptid < 0 || atid0 < 0 { return }
-    let atid = tc_resolve(atid0)
-    let pk = tc_tid_kind(ptid)
+// Binds the type variables of a default's declared type to the parts of the type the call
+// gives that default. A default the call leaves out is no reference typecheck records binders
+// at, so its instance reads them off these two types, and off nothing else.
+fn bind_default_typevars(declared: Int, given0: Int, binds: Map[Str, Int]) {
+    if declared < 0 || given0 < 0 { return }
+    let given = tc_resolve(given0)
+    let pk = tc_tid_kind(declared)
     if pk == TyKind.Typevar {
-        let name = tc_tid_name(ptid)
-        let bkey = tc_tid_typevar_key(ptid)
+        let name = tc_tid_name(declared)
+        let bkey = tc_tid_typevar_key(declared)
         match binds.get(bkey) {
             Some(prev) => {
-                if tid_is_open(prev) && !tid_is_open(atid) {
-                    binds.insert(name, atid)
-                    binds.insert(bkey, atid)
+                if tid_is_open(prev) && !tid_is_open(given) {
+                    binds.insert(name, given)
+                    binds.insert(bkey, given)
                 }
             }
             None => {
-                binds.insert(name, atid)
-                binds.insert(bkey, atid)
+                binds.insert(name, given)
+                binds.insert(bkey, given)
             }
         }
         return
     }
-    if tc_tid_kind(atid) != pk { return }
+    if tc_tid_kind(given) != pk { return }
     if pk == TyKind.Struct || pk == TyKind.Enum {
-        if tc_tid_struct(ptid) != tc_tid_struct(atid) { return }
+        if tc_tid_struct(declared) != tc_tid_struct(given) { return }
     }
-    let n = tc_tid_child_count(ptid)
-    if n != tc_tid_child_count(atid) { return }
+    let n = tc_tid_child_count(declared)
+    if n != tc_tid_child_count(given) { return }
     let mut i = 0
     while i < n {
-        unify(tc_tid_child(ptid, i), tc_tid_child(atid, i), binds)
+        bind_default_typevars(tc_tid_child(declared, i), tc_tid_child(given, i), binds)
         i = i + 1
     }
-}
-
-// unify for argument `arg` against its parameter type, solved as typecheck solves it: a Never
-// value fixes no type parameter (tc_is_never_value), so the instance is the one the call was
-// checked at. Typecheck saw the argument's own type, so that type decides, not `atid`: in a
-// generic body run at a Never instance, `count(e)` with `e: E` bound T to E, and T is Never.
-fn unify_arg(ptid: Int, arg: Int, atid: Int, binds: Map[Str, Int]) {
-    if ptid >= 0 && tc_tid_kind(ptid) == TyKind.Typevar && tc_is_never_value(tc_lookup_node_tid(arg)) { return }
-    unify(ptid, atid, binds)
-}
-
-fn param_index_by_name(params_sl: Int, name: Str) -> Int {
-    let mut i = 0
-    while i < sl_len(params_sl) {
-        if node_name(sublist_get(params_sl, i)) == name { return i }
-        i = i + 1
-    }
-    -1
-}
-
-// Binds for a call of generic `gfn` whose arguments are `args_sl` (positional, or
-// keyword through NamedArg) plus any leading receiver in `lead`. The declared return
-// unifies against the call's own type so a return-only parameter is solved too.
-fn solve_call_binds(ctx: Int, gfn: Int, call_node: Int, lead: List[Int], args_sl: Int) -> Map[Str, Int] {
-    let mut binds: Map[Str, Int] = Map()
-    let params_sl = node_params(gfn)
-    let mut li = 0
-    while li < lead.len() {
-        if li < sl_len(params_sl) {
-            unify(tc_lookup_node_tid(sublist_get(params_sl, li)), lead.get(li).unwrap(), binds)
-        }
-        li = li + 1
-    }
-    let mut i = 0
-    while i < sl_len(args_sl) {
-        let mut arg = sublist_get(args_sl, i)
-        let mut pidx = i + lead.len()
-        // A default carries the callee's own parameter types, not the call's, so it
-        // solves nothing here.
-        if tc_is_default_fill(arg) { pidx = -1 }
-        if node_kind(arg) == NodeKind.NamedArg {
-            if pidx >= 0 { pidx = param_index_by_name(params_sl, node_name(arg)) }
-            arg = node_value(arg)
-        }
-        if pidx >= 0 && pidx < sl_len(params_sl) {
-            unify_arg(tc_lookup_node_tid(sublist_get(params_sl, pidx)), arg, ctx_node_tid(ctx, arg), binds)
-        }
-        i = i + 1
-    }
-    let ret_ann = node_type_ann(gfn)
-    if ret_ann != -1 { unify(tc_lookup_node_tid(ret_ann), ctx_node_tid(ctx, call_node), binds) }
-    binds
 }
 
 // One concrete tid per binder of `gfn`, in binder order, read from the binders typecheck
 // recorded at the reference: the types it checked the reference at are the instance, so mono
 // solves nothing again. Inside an instance the record's tids name the enclosing body's
-// binders, which the instance's binds substitute. An unsolved binder is an ICE: the instance
-// cannot be named, so nothing is registered. Inside a generic body a type parameter is the
-// answer, and a binder whose type is unknown there leaves the edge out.
-fn binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List[Int] ! Diag.Report {
+// binders, which the instance's binds substitute. A record mono cannot read, or an unsolved
+// binder, is an ICE: the instance cannot be named, so nothing is registered. Inside a generic
+// body a type parameter is the answer, and a binder whose type is unknown there leaves the
+// edge out.
+fn binder_args(ctx: Int, gfn: Int, call_node: Int) -> List[Int] ! Diag.Report {
     let reading_decl = decl_check.walking >= 0
-    let solved = solved_binder_args(ctx, gfn, call_node, binds)
-    check_own_binders_agree(ctx, gfn, call_node, solved)
     let out = match recorded_own_binders(ctx, gfn, call_node) {
         Some(r) => r
-        None => solved
+        None => return []
     }
     let tparams = node_type_params(gfn)
     let mut pi = 0
@@ -725,74 +672,40 @@ fn binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List
     out
 }
 
-// The own binders typecheck recorded for `gfn` at `node`, under the instance's binds, or None
-// when the record is for no callee or another one. Through a bound, typecheck checks the
-// trait's method and each instance runs an impl's method of that name; their own binders line
-// up by position.
-fn recorded_own_binders(ctx: Int, gfn: Int, node: Int) -> Option[List[Int]] {
-    let rec = tc_binder_record(node)?
-    if rec.decl < 0 { return None }
-    let through_bound = tc_decl_is_trait_method(rec.decl) && node_name(rec.decl) == node_name(gfn)
-    if rec.decl != gfn && !through_bound { return None }
-    if rec.own.len() != sl_len(node_type_params(gfn)) { return None }
-    let mut out: List[Int] = []
-    for t in rec.own { out.push(if t < 0 { t } else { substitute_typevar_tid(tc_tid_resolved(t), ctx_binds(ctx)) }) }
-    Some(out)
-}
-
-// The binders the old solver finds from the reference's types, for the agreement check: the
-// binds from the arguments, then the metavar typecheck minted at the call.
-fn solved_binder_args(ctx: Int, gfn: Int, call_node: Int, binds: Map[Str, Int]) -> List[Int] {
-    let tparams = node_type_params(gfn)
-    let n = sl_len(tparams)
-    let reading_decl = decl_check.walking >= 0
-    let mut out: List[Int] = []
-    let mut pi = 0
-    while pi < n {
-        let b = sublist_get(tparams, pi)
-        let mut t = match binds.get(tc_binder_key(b, node_name(b))) {
-            Some(bt) => bt
-            None => binds.get(node_name(b)) ?? -1
-        }
-        if t < 0 || (if reading_decl { tid_holds_unknown(t) } else { tid_is_open(t) }) {
-            let minted = tc_ret_mint_at(call_node, n, pi)
-            if minted >= 0 { t = substitute_typevar_tid(minted, ctx_binds(ctx)) }
-        }
-        out.push(t)
-        pi = pi + 1
+// The own binders typecheck recorded for `gfn` at `node`, under the instance's binds. A
+// record for no callee, for another callee, or with a count of binders `gfn` does not have
+// is an ICE, and answers None. Through a bound, typecheck checks the trait's method and each
+// instance runs an impl's method of that name; their own binders line up by position.
+fn recorded_own_binders(ctx: Int, gfn: Int, node: Int) -> Option[List[Int]] ! Diag.Report {
+    let decl = reference_decl(node)
+    if decl < 0 {
+        report_missing_binder_record("own", gfn, node)
+        return None
     }
-    out
+    let through_bound = tc_decl_is_trait_method(decl) && node_name(decl) == node_name(gfn)
+    if decl != gfn && !through_bound {
+        report_other_owner("callee", decl, gfn, node)
+        return None
+    }
+    let own = tc_binder_record(node).unwrap().own
+    let want = sl_len(node_type_params(gfn))
+    if own.len() != want {
+        diag_ice_at("MonoBinderRecordMisshapen", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "typecheck records {own.len()} own binders for `{node_name(gfn)}`, which has {want}, at this reference", node,
+            "typecheck must record one binder per type parameter of the callee; this is a compiler bug")
+        return None
+    }
+    let mut out: List[Int] = []
+    for t in own { out.push(if t < 0 { t } else { substitute_typevar_tid(tc_tid_resolved(t), ctx_binds(ctx)) }) }
+    Some(out)
 }
 
 // ── Agreement with the binder record ───────────────────────────────────────────
 //
-// Typecheck recorded the binders it checked each reference at, and mono reads them. Until the
-// old solver goes, it solves each reference's binders again from the stamped types, and the
-// gate checks that the two agree at each instance (docs/build/resolution-record.md,
-// "Agreement"). Every reference mono instances has a record, so one with none is a compiler bug.
-
-fn check_own_binders_agree(ctx: Int, gfn: Int, node: Int, solved: List[Int]) ! Diag.Report {
-    if !compiler_gates.agreement_checks || decl_check.walking >= 0 { return }
-    match tc_binder_record(node) {
-        Some(rec) => {
-            // A record with only impl binders or a trait key leaves decl at -1: the own
-            // binders were never recorded.
-            if rec.decl < 0 {
-                report_missing_binder_record("own", gfn, node)
-                return
-            }
-            // Through a bound, typecheck checks the trait's method and each instance runs an
-            // impl's method of that name; their own binders line up by position.
-            let through_bound = tc_decl_is_trait_method(rec.decl) && node_name(rec.decl) == node_name(gfn)
-            if rec.decl != gfn && !through_bound {
-                report_other_owner("callee", rec.decl, gfn, node)
-                return
-            }
-            check_binders_agree(ctx, "", gfn, node, rec.own, solved)
-        }
-        None => report_missing_binder_record("own", gfn, node)
-    }
-}
+// Mono reads each reference's own binders from the record and no longer solves them. Where an
+// instance's receiver picks the impl (a call through a bound), mono still dispatches on the
+// receiver, and the gate checks that the impl it reaches agrees with the record
+// (docs/build/resolution-record.md, "Agreement").
 
 fn check_impl_binders_agree(ctx: Int, m: Int, node: Int, solved: List[Int]) ! Diag.Report {
     if !compiler_gates.agreement_checks || decl_check.walking >= 0 { return }
@@ -806,7 +719,7 @@ fn check_impl_binders_agree(ctx: Int, m: Int, node: Int, solved: List[Int]) ! Di
                 if reached != rec.trait_key {
                     diag_ice_at("MonoBinderRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
                         "mono reached an impl of `{reached}` for `{node_name(m)}`, but typecheck recorded a call through `{rec.trait_key}` at this reference", node,
-                        "the two binder solvers must agree; this is a compiler bug")
+                        "mono and the binder record must agree; this is a compiler bug")
                 }
                 return
             }
@@ -828,7 +741,7 @@ fn check_impl_binders_agree(ctx: Int, m: Int, node: Int, solved: List[Int]) ! Di
 fn report_other_owner(what: Str, recorded: Int, reached: Int, node: Int) ! Diag.Report {
     diag_ice_at("MonoBinderRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
         "mono reached the {what} at node {reached} (`{node_name(reached)}`), but typecheck recorded the {what} at node {recorded} (`{node_name(recorded)}`) at this reference", node,
-        "the two binder solvers must agree; this is a compiler bug")
+        "mono and the binder record must agree; this is a compiler bug")
 }
 
 fn report_missing_binder_record(what: Str, owner: Int, node: Int) ! Diag.Report {
@@ -855,11 +768,12 @@ fn check_binders_agree(ctx: Int, what: Str, owner: Int, node: Int, recorded: Lis
     trace.log("blink.binder-record", "differ {what}at node {node}: {kind}")
     diag_ice_at("MonoBinderRecordDisagrees", UNSOLVED_TYPEVAR_AT_CODEGEN,
         "mono solved the {what}binders of `{node_name(owner)}` as {tid_list_text(solved)}, but typecheck recorded {tid_list_text(expect)} at this reference ({kind})", node,
-        "the two binder solvers must agree; this is a compiler bug")
+        "mono and the binder record must agree; this is a compiler bug")
 }
 
-// Which side leaves a binder open, for the measurement of how the two solvers differ. A
-// record that leaves open what the old solver solved is a typecheck gap, not a mono one.
+// Which side leaves a binder open, for the measurement of how mono's receiver pick and the
+// record differ. A record that leaves open what the pick solved is a typecheck gap, not a
+// mono one.
 fn binder_difference_kind(recorded: List[Int], solved: List[Int]) -> Str {
     if recorded.len() != solved.len() { return "arity" }
     let mut kind = "types"
@@ -1188,9 +1102,8 @@ fn register_type_instances_in(tid: Int) ! Diag.Report {
 
 // ── Call discovery ─────────────────────────────────────────────────────────────
 
-fn discover_generic_call(ctx: Int, gfn: Int, call_node: Int, lead: List[Int], args_sl: Int) ! Diag.Report {
-    let binds = solve_call_binds(ctx, gfn, call_node, lead, args_sl)
-    note_call_target(ctx, call_node, register_fn(gfn, binder_args(ctx, gfn, call_node, binds)))
+fn discover_generic_call(ctx: Int, gfn: Int, call_node: Int) ! Diag.Report {
+    note_call_target(ctx, call_node, register_fn(gfn, binder_args(ctx, gfn, call_node)))
 }
 
 // The declaration typecheck checked a reference against, or -1.
@@ -1220,12 +1133,12 @@ fn discover_call(ctx: Int, node: Int) ! Diag.Report {
     if callee == -1 || node_kind(callee) != NodeKind.Ident { return }
     if tc_tid_is_no_info(tc_lookup_node_tid(callee)) == 0 { return }
     let gfn = recorded_generic_fn(node)
-    if gfn != -1 { discover_generic_call(ctx, gfn, node, [], node_args(node)) }
+    if gfn != -1 { discover_generic_call(ctx, gfn, node) }
 }
 
-// A generic function named as a value has no call to solve its binders from. Its type at
-// this reference does the same job. An item callee carries no stamp (discover_call), so
-// this answers nothing for the name a call is written with.
+// A generic function named as a value instances at the binders typecheck recorded at the
+// reference, as a call does. An item callee carries no stamp (discover_call), so this
+// answers nothing for the name a call is written with.
 fn discover_fn_value(ctx: Int, node: Int) ! Diag.Report {
     let trait_key = tc_method_value_trait(node)
     if !trait_key.is_empty() {
@@ -1242,11 +1155,11 @@ fn discover_fn_value(ctx: Int, node: Int) ! Diag.Report {
         return
     }
     if own_generic_methods.impl_of.contains_key(gfn) {
-        note_call_target(ctx, node, register_own_generic_method(gfn, binder_args(ctx, gfn, node, reference_binds(ctx, gfn, node, []))))
+        note_call_target(ctx, node, register_own_generic_method(gfn, binder_args(ctx, gfn, node)))
         return
     }
     if !generic_fn_nodes.contains_key(gfn) { return }
-    note_call_target(ctx, node, register_fn(gfn, binder_args(ctx, gfn, node, reference_binds(ctx, gfn, node, []))))
+    note_call_target(ctx, node, register_fn(gfn, binder_args(ctx, gfn, node)))
 }
 
 // `Trait.m` named as a value. The first parameter of its Fn type at this reference is the
@@ -1260,43 +1173,22 @@ fn discover_method_value(ctx: Int, node: Int, trait_key: Str) ! Diag.Report {
     if decl_check.walking < 0 {
         let m = own_generic_method_for(ctx, node, method, recv_tid, Some(trait_key))
         if m >= 0 {
-            note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node, reference_binds(ctx, m, node, []))))
+            note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node)))
             return
         }
     }
     let key = "{trait_key}.{method}"
-    if discover_poly_user_at(ctx, node, recv_tid, key, true) { return }
+    if discover_poly_user_at(ctx, node, recv_tid, key) { return }
     match poly_methods.by_qualified.get(key) {
-        Some(m) => register_poly_elem(ctx, m, recv_tid, node, true)
+        Some(m) => register_poly_elem(ctx, m, recv_tid, node)
         None => {}
     }
-}
-
-// The binds of `gfn`'s binders at a reference: a call solves them from its arguments and its
-// own type, and a function named as a value from its fn type, whose child 0 is the return
-// and whose params start at 1.
-fn reference_binds(ctx: Int, gfn: Int, node: Int, lead: List[Int]) -> Map[Str, Int] {
-    if node_kind(node) == NodeKind.MethodCall || node_kind(node) == NodeKind.Call {
-        return solve_call_binds(ctx, gfn, node, lead, node_args(node))
-    }
-    let binds: Map[Str, Int] = Map()
-    let tid = ctx_node_tid(ctx, node)
-    if tc_tid_is_no_info(tid) != 0 || tc_tid_kind(tid) != TyKind.Fn { return binds }
-    let params_sl = node_params(gfn)
-    let mut i = 0
-    while i < sl_len(params_sl) {
-        unify(tc_lookup_node_tid(sublist_get(params_sl, i)), tc_tid_child(tid, i + 1), binds)
-        i = i + 1
-    }
-    let ret_ann = node_type_ann(gfn)
-    if ret_ann != -1 { unify(tc_lookup_node_tid(ret_ann), tc_tid_child(tid, 0), binds) }
-    binds
 }
 
 // `mod.f(args)` parses as a MethodCall on a module Ident; it is a free-fn call.
 fn discover_module_call(ctx: Int, node: Int) ! Diag.Report {
     let gfn = recorded_generic_fn(node)
-    if gfn != -1 { discover_generic_call(ctx, gfn, node, [], node_args(node)) }
+    if gfn != -1 { discover_generic_call(ctx, gfn, node) }
 }
 
 // `recv.m(..)` or `Trait.m(recv, ..)` whose impl is per instance. The qualified form names
@@ -1310,21 +1202,21 @@ fn discover_poly_impl_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
         // A method only the compiler writes has no record, and mono reads no file's scope.
         let trait_id = tc_call_trait(node) ?? node_name(obj)
         let key = "{trait_id}.{method}"
-        if discover_poly_user_call(ctx, node, recv, key, true) { return }
+        if discover_poly_user_call(ctx, node, recv, key) { return }
         match poly_methods.by_qualified.get(key) {
-            Some(m) => register_poly_recv(ctx, m, recv, node, true)
+            Some(m) => register_poly_recv(ctx, m, recv, node)
             None => {}
         }
         return
     }
     // The trait typecheck read the call through keeps two same-named traits' methods apart.
     match tc_call_trait(node) {
-        Some(key) => if discover_poly_user_call(ctx, node, obj, "{key}.{method}", false) { return }
+        Some(key) => if discover_poly_user_call(ctx, node, obj, "{key}.{method}") { return }
         None => {}
     }
-    if discover_poly_user_call(ctx, node, obj, method, false) { return }
+    if discover_poly_user_call(ctx, node, obj, method) { return }
     let m = recorded_poly_method(node, method)
-    if m >= 0 { register_poly_recv(ctx, m, obj, node, false) }
+    if m >= 0 { register_poly_recv(ctx, m, obj, node) }
 }
 
 // The method of a per-instance List impl that `node` runs, or -1. Typecheck recorded the impl
@@ -1351,11 +1243,11 @@ fn recorded_poly_method(node: Int, method: Str) -> Int {
 
 // The receiver's declaration picks the impl: inside a bounded body (`self.value.show()`)
 // the receiver is a type parameter to typecheck, and only the instance says which type it is.
-fn discover_poly_user_call(ctx: Int, node: Int, obj: Int, method: Str, qualified: Bool) -> Bool ! Diag.Report {
-    discover_poly_user_at(ctx, node, ctx_node_tid(ctx, obj), method, qualified)
+fn discover_poly_user_call(ctx: Int, node: Int, obj: Int, method: Str) -> Bool ! Diag.Report {
+    discover_poly_user_at(ctx, node, ctx_node_tid(ctx, obj), method)
 }
 
-fn discover_poly_user_at(ctx: Int, node: Int, recv_tid: Int, method: Str, qualified: Bool) -> Bool ! Diag.Report {
+fn discover_poly_user_at(ctx: Int, node: Int, recv_tid: Int, method: Str) -> Bool ! Diag.Report {
     if recv_tid < 0 { return false }
     let decl = tc_tid_decl_node(recv_tid)
     if decl < 0 { return false }
@@ -1369,7 +1261,7 @@ fn discover_poly_user_at(ctx: Int, node: Int, recv_tid: Int, method: Str, qualif
     }
     // Two impls that both match are a call typecheck refused; registering either would
     // build a body codegen then cannot reach.
-    if picked.len() == 1 { register_poly_instance(ctx, picked.get(0).unwrap(), recv_lead(recv_tid, qualified), recv_args(recv_tid), node) }
+    if picked.len() == 1 { register_poly_instance(ctx, picked.get(0).unwrap(), recv_args(recv_tid), node) }
     true
 }
 
@@ -1384,28 +1276,20 @@ fn recv_args(recv_tid: Int) -> List[Int] {
     args
 }
 
-// The parameters a call's arguments do not fill: the receiver of `recv.m(..)`, and none for
-// `Trait.m(recv, ..)`, whose first argument is the receiver.
-fn recv_lead(recv_tid: Int, qualified: Bool) -> List[Int] {
-    if qualified { [] } else { [recv_tid] }
+fn register_poly_recv(ctx: Int, m: Int, recv_node: Int, call_node: Int) ! Diag.Report {
+    register_poly_elem(ctx, m, ctx_node_tid(ctx, recv_node), call_node)
 }
 
-fn register_poly_recv(ctx: Int, m: Int, recv_node: Int, call_node: Int, qualified: Bool) ! Diag.Report {
-    register_poly_elem(ctx, m, ctx_node_tid(ctx, recv_node), call_node, qualified)
-}
-
-fn register_poly_elem(ctx: Int, m: Int, recv_tid: Int, call_node: Int, qualified: Bool) ! Diag.Report {
+fn register_poly_elem(ctx: Int, m: Int, recv_tid: Int, call_node: Int) ! Diag.Report {
     if recv_tid < 0 { return }
     let elem_tid = tc_tid_list_elem(recv_tid)
     if elem_tid < 0 { return }
-    register_poly_instance(ctx, m, recv_lead(recv_tid, qualified), [elem_tid], call_node)
+    register_poly_instance(ctx, m, [elem_tid], call_node)
 }
 
 // `impl_tids` answers the impl's binders in header order. An open one is a call inside a
-// generic body, which is registered once that body's instance substitutes it. `lead` holds
-// the tids of the leading parameters that the call's arguments do not fill: the receiver of
-// `recv.m(..)`, and none for a call through a type head.
-fn register_poly_instance(ctx: Int, m: Int, lead: List[Int], impl_tids: List[Int], call_node: Int) ! Diag.Report {
+// generic body, which is registered once that body's instance substitutes it.
+fn register_poly_instance(ctx: Int, m: Int, impl_tids: List[Int], call_node: Int) ! Diag.Report {
     if impl_tids.len() == 0 { return }
     if decl_check.walking < 0 {
         for t in impl_tids {
@@ -1414,7 +1298,7 @@ fn register_poly_instance(ctx: Int, m: Int, lead: List[Int], impl_tids: List[Int
     }
     check_impl_binders_agree(ctx, m, call_node, impl_tids)
     if has_type_params(m) {
-        let own = binder_args(ctx, m, call_node, reference_binds(ctx, m, call_node, lead))
+        let own = binder_args(ctx, m, call_node)
         note_call_target(ctx, call_node, register_poly_own_generic_method(m, impl_tids, own))
         return
     }
@@ -1428,7 +1312,7 @@ fn discover_static_head_call(ctx: Int, node: Int, obj: Int) -> Bool ! Diag.Repor
     if node_kind(obj) != NodeKind.Ident || tc_mc_obj_is_value(node) != 0 { return false }
     let gfn = recorded_generic_fn(node)
     if gfn != -1 {
-        discover_generic_call(ctx, gfn, node, [], node_args(node))
+        discover_generic_call(ctx, gfn, node)
         return true
     }
     discover_static_head_poly(ctx, tc_call_decl_node(node), node)
@@ -1442,7 +1326,7 @@ fn discover_static_head_poly(ctx: Int, m: Int, node: Int) -> Bool ! Diag.Report 
     if binders.len() == 0 { return false }
     let mut impl_tids: List[Int] = []
     for t in binders { impl_tids.push(tid_in_instance(ctx, t)) }
-    register_poly_instance(ctx, m, [], impl_tids, node)
+    register_poly_instance(ctx, m, impl_tids, node)
     true
 }
 
@@ -1454,7 +1338,7 @@ fn discover_stdlib_route_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let route = tc_stdlib_route(recv_tid, node_method(node))
     if route.name.is_empty() { return }
     match generic_fns.by_module.get("{route.module}:{route.name}") {
-        Some(gfn) => discover_generic_call(ctx, gfn, node, [recv_tid], node_args(node))
+        Some(gfn) => discover_generic_call(ctx, gfn, node)
         None => {}
     }
 }
@@ -1467,8 +1351,7 @@ fn discover_own_generic_method_call(ctx: Int, node: Int, obj: Int) ! Diag.Report
     if m < 0 { return }
     let recv_tid = ctx_node_tid(ctx, obj)
     if recv_tid < 0 && !qualified { return }
-    let binds = solve_call_binds(ctx, m, node, recv_lead(recv_tid, qualified), node_args(node))
-    note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node, binds)))
+    note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node)))
 }
 
 // The method with its own type parameters that a call reaches at this instance, or -1.
@@ -1476,9 +1359,14 @@ fn discover_own_generic_method_call(ctx: Int, node: Int, obj: Int) ! Diag.Report
 // bound receiver, and a builtin generic receiver of a user trait's impl, reach the trait's
 // method, so there the instance's receiver picks the impl, by the rule codegen lowers the
 // call through.
-fn own_generic_method_at(ctx: Int, node: Int, obj: Int, qualified: Bool) -> Int {
-    if tc_call_decl_node(node) >= 0 && !tc_call_reaches_trait_method(node) {
+fn own_generic_method_at(ctx: Int, node: Int, obj: Int, qualified: Bool) -> Int ! Diag.Report {
+    let linked = tc_call_decl_node(node)
+    if linked >= 0 && !tc_call_reaches_trait_method(node) {
         let d = reference_decl(node)
+        if d < 0 && own_generic_methods.impl_of.contains_key(linked) {
+            report_missing_binder_record("own", linked, node)
+            return -1
+        }
         return if own_generic_methods.impl_of.contains_key(d) { d } else { -1 }
     }
     // The declaration check notes a call on a shared impl through note_shared_impl_call, with
@@ -1529,18 +1417,8 @@ fn discover_conversion_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
 fn discover_linked_conversion(ctx: Int, node: Int, m: Int) ! Diag.Report {
     let im = poly_methods.block_of.get(m) ?? -1
     if im < 0 || tc_impl_conv_source(im) < 0 { return }
-    match recorded_impl_tids(ctx, im, node) {
-        Some(impl_tids) => {
-            if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }
-            return
-        }
-        None => {}
-    }
-    let binds = solve_call_binds(ctx, m, node, [], node_args(node))
-    let impl_tids = conversion_impl_tids(im, node, binds)
-    if impl_tids.len() == 0 { return }
-    check_impl_binders_agree(ctx, m, node, impl_tids)
-    note_call_target(ctx, node, register_poly_method(m, impl_tids))
+    let impl_tids = recorded_impl_tids(ctx, im, m, node)
+    if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }
 }
 
 // A conversion linked to no impl method: `.into()`, or a static form whose impl only an
@@ -1555,6 +1433,8 @@ fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let into = tc_is_into_method(node_method(node)) && sl_len(args) == 0
     let trait_name = tc_conversion_trait_of(if into { "from" } else { node_method(node) })
     if !into && (!tc_is_conversion_trait(trait_name) || sl_len(args) != 1) { return }
+    // Typecheck writes no record for a conversion it settles with no binders to fill (a
+    // built-in one, the identity), so no record here is not an error.
     let rec = match tc_binder_record(node) {
         Some(r) => r
         None => return
@@ -1612,29 +1492,49 @@ fn conversion_impl_tids(im: Int, node: Int, binds: Map[Str, Int]) -> List[Int] !
     impl_tids
 }
 
-// The binders of `im` typecheck recorded at `node`, under the instance's binds, or None when
-// it recorded another impl or none: through a bound each instance picks the impl, and its
-// binders come from that instance's source and target. A binder still open is an ICE, as for
-// a callee's own binders.
-fn recorded_impl_tids(ctx: Int, im: Int, node: Int) -> Option[List[Int]] ! Diag.Report {
-    let rec = tc_binder_record(node)?
-    if rec.im != im || rec.impl_tids.len() != sl_len(node_impl_binders(im)) { return None }
+// The binders of `im` typecheck recorded at `node` for its method `m`, under the instance's
+// binds, or [] where the decl walk leaves one unknown. A record of no impl, of another impl,
+// or of a count of binders `im` does not have, and a binder still open at an instance, is an
+// ICE, as for a callee's own binders.
+fn recorded_impl_tids(ctx: Int, im: Int, m: Int, node: Int) -> List[Int] ! Diag.Report {
+    let rec = match tc_binder_record(node) {
+        Some(r) => r
+        None => {
+            report_missing_binder_record("impl", m, node)
+            return []
+        }
+    }
+    if rec.im < 0 {
+        report_missing_binder_record("impl", m, node)
+        return []
+    }
+    if rec.im != im {
+        report_other_owner("impl", rec.im, im, node)
+        return []
+    }
+    let want = sl_len(node_impl_binders(im))
+    if rec.impl_tids.len() != want {
+        diag_ice_at("MonoBinderRecordMisshapen", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "typecheck records {rec.impl_tids.len()} impl binders for `{node_name(im)}`, which has {want}, at this reference", node,
+            "typecheck must record one binder per binder of the impl; this is a compiler bug")
+        return []
+    }
     let reading_decl = decl_check.walking >= 0
     let mut out: List[Int] = []
     for i in 0..rec.impl_tids.len() {
         let r = rec.impl_tids.get(i).unwrap()
         let t = if r < 0 { r } else { substitute_typevar_tid(tc_tid_resolved(r), ctx_binds(ctx)) }
-        if reading_decl && t < 0 { return Some([]) }
+        if reading_decl && t < 0 { return [] }
         if !reading_decl && (t < 0 || tid_is_open(t)) {
             let b = sublist_get(node_impl_binders(im), i)
             diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
                 "type parameter `{node_name(b)}` of `{tc_impl_trait_id(im)}` for `{node_name(im)}` is unsolved at this call", node,
                 "typecheck must reject a conversion it cannot fully type; this is a compiler bug")
-            return Some([])
+            return []
         }
         out.push(t)
     }
-    Some(out)
+    out
 }
 
 // The method a From or TryFrom impl declares for its trait, or -1.
@@ -1671,18 +1571,17 @@ fn discover_tparam_static_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
         Some(t) => "{t}.{method}"
         None => method
     }
-    if discover_poly_user_at(ctx, node, owner, key, true) { return }
+    if discover_poly_user_at(ctx, node, owner, key) { return }
     match poly_methods.by_qualified.get(key) {
         Some(m) => {
-            register_poly_elem(ctx, m, owner, node, true)
+            register_poly_elem(ctx, m, owner, node)
             return
         }
         None => {}
     }
     let m = own_generic_method_for(ctx, node, method, owner, tc_call_trait(node))
     if m < 0 { return }
-    let binds = solve_call_binds(ctx, m, node, [], node_args(node))
-    note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node, binds)))
+    note_call_target(ctx, node, register_own_generic_method(m, binder_args(ctx, m, node)))
 }
 
 // A perform instantiates nothing, and its handle may be spelled like an imported module,
@@ -1867,7 +1766,7 @@ fn register_default_fill_instances(ctx: Int, call_node: Int) {
                     let seen = seen_or_paid(dflt, make_tuple_type([at_call]), [at_call])
                     if seen == NEW_INSTANCE {
                         let binds: Map[Str, Int] = Map()
-                        unify(declared, at_call, binds)
+                        bind_default_typevars(declared, at_call, binds)
                         note_call_target(ctx, fill, register_with_binds(dflt, binds, [at_call], at_call, fn() -> Str { "" }))
                     } else {
                         note_call_target(ctx, fill, seen)
@@ -2082,8 +1981,7 @@ fn note_shared_impl_call(node: Int, obj: Int) ! Diag.Report {
     }
     let mut args = recv_args(recv)
     if has_type_params(m) {
-        let binds = solve_call_binds(ROOT_CTX, m, node, recv_lead(recv, qualified), args_sl)
-        let own = binder_args(ROOT_CTX, m, node, binds)
+        let own = binder_args(ROOT_CTX, m, node)
         if own.len() == 0 { return }
         for t in own { args.push(t) }
     }
