@@ -9101,6 +9101,60 @@ The first message is for `json.parse("\{\"a\": NaN}")`. The second is for a deri
 
 `JsonValue` implements `Eq` with structural `==`: two values are equal when they are the same variant and their payloads are equal. A `Float` payload compares as in *Float Total Ordering*, so `JsonValue.Float(0.0)` equals `JsonValue.Float(-0.0)`. `Object` compares its `fields` as a list, so entry order and duplicate keys count. `JsonValue.Int(1)` does not equal `JsonValue.Float(1.0)`. `JsonValue` does not implement `Hash`, because `Float` does not.
 
+`JsonValue` implements `Debug`. Its text is the text that `@derive(Debug)` gives a sum type with the same variants (§3.6.1): no type name before the variant, no field names, a `Str` quoted and escaped, and a `Float` in the Float Text Form (§3.6). The `List` and tuple parts follow *Container Debug Rendering* (§3.6.1). There is no special case for JSON.
+
+`JsonValue` implements `Display`. `v.display()` gives exactly the bytes of `json.stringify(v)`, so `"{v}"` is the compact JSON text of `v`. A `Float` that holds NaN, `inf` or `-inf` writes `null`, as in *NaN and Infinity* above. `Display` loses that value, and `Debug` keeps it.
+
+```blink
+import std.json
+import std.json.{JsonValue}
+
+let v = JsonValue.Object(fields: [
+    ("a", JsonValue.Array(items: [JsonValue.Int(value: 1), JsonValue.Float(value: 1.0)])),
+    ("q", JsonValue.Str(value: "say \"hi\"")),
+    ("n", JsonValue.Null),
+    ("x", JsonValue.Float(value: 0.0 / 0.0)),
+])
+
+v.debug()
+// => Object([("a", Array([Int(1), Float(1.0)])), ("q", Str("say \"hi\"")), ("n", Null), ("x", Float(NaN))])
+"{v}"
+// => {"a":[1,1.0],"q":"say \"hi\"","n":null,"x":null}
+"{v}" == json.stringify(v)
+// => true
+```
+
+In the `Display` text, the NaN at `"x"` reads `null`, the same as `JsonValue.Null` at `"n"`. In the `Debug` text, `Null` and `Float(NaN)` are different. So `assert_eq` shows the difference, and it shows `Int` against `Float` too (§2.20):
+
+```blink
+test "null is not NaN" {
+    assert_eq(JsonValue.Null, JsonValue.Float(value: 0.0 / 0.0))
+}
+// assertion failed: assert_eq(JsonValue.Null, JsonValue.Float(value: 0.0 / 0.0))
+//   left:  Null
+//   right: Float(NaN)
+
+test "one is not 1.0" {
+    assert_eq(JsonValue.Int(value: 1), JsonValue.Float(value: 1.0))
+}
+// assertion failed: assert_eq(JsonValue.Int(value: 1), JsonValue.Float(value: 1.0))
+//   left:  Int(1)
+//   right: Float(1.0)
+```
+
+The `Debug` text of a large document is one long line. To read it, give the `msg` argument of `assert_eq` the pretty text (§2.20):
+
+```blink
+test "decode keeps the shape" {
+    let got = json.parse(input)?
+    assert_eq(got, want, json.pretty(got))
+}
+```
+
+*Debug agrees with Eq* (§3.6.1) holds for `JsonValue`. `Float(0.0)` and `Float(-0.0)` are `==`, and both give `Float(0.0)`. Every NaN gives `Float(NaN)`. `Int(1)` and `Float(1.0)` are not `==`, and they give `Int(1)` and `Float(1.0)`.
+
+`JsonError` is a plain struct. Its `Eq`, `Clone` and `Debug` are the ones that `@derive` gives a struct, so `JsonError { message: "expected Float, got null at $.a", path: "$.a" }` is the `Debug` text of an error with that `message` and `path`.
+
 A non-finite `Float` does not survive the round trip. A `Float` field that holds one encodes as `null`, and decoding that `null` into the field gives `Err`. An `Option[Float]` field that holds `Some` of a non-finite `Float` decodes as `None`.
 
 To write a different value for a non-finite `Float`, test it with `x.is_finite()` before the encode:
