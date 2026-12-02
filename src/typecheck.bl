@@ -4078,6 +4078,7 @@ type CallFacts {
     // The binders a body key use has refused for want of a Hash bound, by binder node, or by
     // trait for `Self`: one report each.
     key_binders_reported: Map[Str, Bool]
+    bound_fix_binders: Set[Int]
     // The obligations of a generic body that no bound proves, by binder node and trait: one
     // report each, at the first occurrence.
     body_obligations_reported: Set[Str]
@@ -4161,7 +4162,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_bound_calls: Set(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -5332,6 +5333,16 @@ fn tc_choose_deferred_conversion(call_node: Int) -> Bool ! TypeCheck.Resolve, Di
     let d = match tc_deferred_conversion_at(call_node) {
         Some(x) => x
         None => { return false }
+    }
+    // A later use settled a side to a type parameter of the body: the obligation is the body's
+    // to prove now, at the definition, as for a conversion whose sides were known at once.
+    if d.found.len() == 0 && tc_conversion_is_body_obligation(d.source, d.target) {
+        if tc_conversion_proved_by_bound(d.trait_name, d.source, d.target) { return false }
+        tc_drop_deferred_conversion(call_node)
+        tc_calls.reported.insert(call_node, 1)
+        let call = if d.into { "`.{node_method(call_node)}()`" } else { "`{node_name(node_obj(call_node))}.{node_method(call_node)}`" }
+        tc_report_unproved_conversion(call_node, call, d.trait_name, d.source, d.target)
+        return false
     }
     if d.found.len() != 1 { return false }
     tc_drop_deferred_conversion(call_node)
@@ -13773,7 +13784,7 @@ fn tc_fr_unit_variant(enum_base: Int, name: Str) -> Bool {
 
 fn tc_sublist_holds(sl: Int, node: Int) -> Bool {
     let mut i = 0
-    while i < sublist_length(sl) {
+    while sl != -1 && i < sublist_length(sl) {
         if sublist_get(sl, i) == node { return true }
         i = i + 1
     }
@@ -18681,8 +18692,18 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     tc_calls.key_binders_reported.insert(seen_key, true)
     // No syntax writes a bound on an associated type, so it gets no fix.
     if projection || binder == SELF_BINDER_NODE || trait_method != "" { return }
-    match tc_hash_bound_edit(binder) {
-        Some(e) => diag_set_last_fix_at("add `{name}: Hash`", e.text, e.line, e.col, e.line, e.col)
+    tc_attach_bound_fix(binder, name, "Hash")
+}
+
+// Attach the fix that writes `bound` on `binder` to the last diagnostic. Only the first such fix
+// on a binder is a machine fix: two edits at one place would write `[T: A: B]`.
+fn tc_attach_bound_fix(binder: Int, name: Str, bound: Str) {
+    if tc_calls.bound_fix_binders.contains(binder) { return }
+    match tc_bound_edit(binder, bound) {
+        Some(e) => {
+            tc_calls.bound_fix_binders.insert(binder)
+            diag_set_last_fix_at("add `{name}: {bound}`", e.text, e.line, e.col, e.line, e.col)
+        }
         None => {}
     }
 }
@@ -18710,10 +18731,10 @@ fn tc_trait_method_owning_binder(binder: Int) -> Str {
 // An insertion of `text` before column `col` of `line`.
 type BoundEdit { line: Int, col: Int, text: Str }
 
-// The edit that writes `Hash` on binder `tp`: `: Hash` after a bare name, ` + Hash` after the
-// last bound of a bounded one. None when its line does not hold the binder as parsed, such as
+// The edit that writes `bound` on binder `tp`: `: {bound}` after a bare name, ` + {bound}` after
+// the last bound of a bounded one. None when its line does not hold the binder as parsed, such as
 // a bound list that goes on to the next line.
-fn tc_hash_bound_edit(tp: Int) -> Option[BoundEdit] {
+fn tc_bound_edit(tp: Int, bound: Str) -> Option[BoundEdit] {
     if tp < 0 { return None }
     let name = node_name(tp)
     let line = node_line(tp)
@@ -18723,7 +18744,7 @@ fn tc_hash_bound_edit(tp: Int) -> Option[BoundEdit] {
     if col < 1 || name_end > src.byte_len() || src.byte_slice(col - 1, name_end) != name { return None }
     let mut i = name_end
     while i < src.byte_len() && src.byte_at(i).to_int() == 32 { i = i + 1 }
-    if i >= src.byte_len() || src.byte_at(i).to_int() != 58 { return Some(BoundEdit { line: line, col: name_end + 1, text: ": Hash" }) }
+    if i >= src.byte_len() || src.byte_at(i).to_int() != 58 { return Some(BoundEdit { line: line, col: name_end + 1, text: ": {bound}" }) }
     // The bound list ends at a `,` or the closing `]` of the binder list, outside any brackets
     // of a bound's own arguments.
     let mut depth = 0
@@ -18733,10 +18754,10 @@ fn tc_hash_bound_edit(tp: Int) -> Option[BoundEdit] {
         let c = src.byte_at(i).to_int()
         if c == 91 || c == 40 { depth = depth + 1 }
         if c == 93 || c == 41 {
-            if depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + Hash" }) }
+            if depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + {bound}" }) }
             depth = depth - 1
         }
-        if c == 44 && depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + Hash" }) }
+        if c == 44 && depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + {bound}" }) }
         if c != 32 { last = i + 1 }
         i = i + 1
     }
@@ -45074,7 +45095,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // An unsettled side leaves the impl to each instance of the generic body, once the
             // bounds in the body prove there is one.
             if im == -1 && found != CONVERSION_IS_AMBIGUOUS && (!tc_conversion_side_settled(obj_t) || !tc_conversion_side_settled(target)) {
-                if tc_conversion_settled_but_body_source(obj_t, target) && !tc_conversion_proved_by_bound(conv, obj_t, target) {
+                if tc_conversion_is_body_obligation(obj_t, target) && !tc_conversion_proved_by_bound(conv, obj_t, target) {
                     tc_report_unproved_conversion(node, call, conv, obj_t, target)
                     return answer
                 }
@@ -46255,17 +46276,28 @@ fn tc_conversion_side_settled(t: Int) -> Bool {
     tc_tid_is_concrete(t) != 0 && tc_tid_has_unknown(t) == 0 && tc_tid_has_bare_typevar(t) == 0
 }
 
-// The impl a conversion runs, CONVERSION_IS_IDENTITY, or -1. A side that holds a generic
-// body's `T` can still match an impl with binders, so the match comes first; only a
-// conversion between two settled types that nothing matches reports E0312. `call` spells
-// the call for a report that more than one impl matches: the spec gives no rule to pick
-// one, so the program must name the receiver's arguments. `at` names the generic instance
-// mono checks the call in, and is empty for typecheck's own check.
-pub fn tc_check_conversion(node: Int, call: Str, at: Str, trait_name: Str, source: Int, target: Int) -> Int ! State, Diag.Report {
-    tc_judge_conversion(node, call, at, trait_name, source, target, tc_conversion_impl_for(trait_name, source, target))
+// The impl a conversion in one instance of a generic body runs, CONVERSION_IS_IDENTITY, or -1.
+// `at` names the instance. Typecheck proved each conversion that holds a type parameter at the
+// definition (sections/03_types.md §3.6), so an instance with no impl is a compiler bug, not
+// an error in the program. Two impls that match stay the program's error.
+pub fn tc_check_instance_conversion(node: Int, call: Str, at: Str, trait_name: Str, source: Int, target: Int) -> Int ! State, Diag.Report {
+    let im = tc_conversion_impl_for(trait_name, source, target)
+    if im != -1 || !tc_conversion_side_settled(source) || !tc_conversion_side_settled(target) {
+        return tc_judge_conversion(node, call, at, trait_name, source, target, im)
+    }
+    let s = tc_type_str(source)
+    diag_ice_at("MonoConversionUnproved", UNSOLVED_TYPEVAR_AT_CODEGEN,
+        "{call}{at} needs `{trait_name}[{s}] for {tc_type_str(target)}`, which no impl gives", node,
+        "typecheck must prove a conversion in a generic body at the definition; this is a compiler bug")
+    -1
 }
 
-// tc_check_conversion once the impl `im` is looked up.
+// The impl `im` a conversion runs, CONVERSION_IS_IDENTITY, or -1 after a report. A side that
+// holds a generic body's `T` can still match an impl with binders, so the match comes first;
+// only a conversion between two settled types that nothing matches reports E0312. `call`
+// spells the call for a report that more than one impl matches: the spec gives no rule to
+// pick one, so the program must name the receiver's arguments. `at` is empty for typecheck's
+// own check.
 fn tc_judge_conversion(node: Int, call: Str, at: Str, trait_name: Str, source: Int, target: Int, im: Int) -> Int ! Diag.Report {
     if im == CONVERSION_IS_AMBIGUOUS {
         tc_report_conversion_tie(node, call, at, source, tc_conversion_impls_matching(trait_name, source, target))
@@ -46370,8 +46402,8 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
     if im == CONVERSION_IS_IDENTITY { return target }
     // A generic body's `T` picks its impl per instance, so the call still answers the type
     // the qualifier names, and each instance matches its impl against the recorded sides.
-    if im == -1 && !tc_conversion_side_settled(src_t) && tc_conversion_side_settled(target) {
-        if tc_conversion_settled_but_body_source(src_t, target) && !tc_conversion_proved_by_bound(trait_name, src_t, target) {
+    if im == -1 && (!tc_conversion_side_settled(src_t) || !tc_conversion_side_settled(target)) && tc_conversion_is_body_obligation(src_t, target) {
+        if !tc_conversion_proved_by_bound(trait_name, src_t, target) {
             tc_report_unproved_conversion(node, "`{obj_name}.{method}`", trait_name, src_t, target)
             return tc_static_conversion_answer(trait_name, target)
         }
@@ -46397,10 +46429,22 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
 }
 
 // A conversion obligation the body itself must prove (sections/03_types.md §3.6, lookup 2): the
-// target is settled and the source holds a type parameter the declaration being checked binds,
-// an associated type of one, or `Self` in a trait default body.
-fn tc_conversion_settled_but_body_source(source: Int, target: Int) -> Bool {
-    tc_conversion_side_settled(target) && tc_holds_only_body_binders(source) == 1
+// source or the target holds a type parameter the declaration being checked binds, an
+// associated type of one, or `Self` in a trait default body, and each side is settled apart
+// from those. A side with a type inference has not finished, or a parameter of another
+// declaration, is left to the checks that own it.
+fn tc_conversion_is_body_obligation(source: Int, target: Int) -> Bool {
+    let s = tc_conversion_side_class(source)
+    let t = tc_conversion_side_class(target)
+    s >= 0 && t >= 0 && (s == 1 || t == 1)
+}
+
+// 0 for a settled side, 1 for one that holds only the body's own type parameters, -1 else.
+fn tc_conversion_side_class(t: Int) -> Int {
+    if tc_conversion_side_settled(t) { return 0 }
+    if tc_tid_has_unbound_metavar(t) != 0 || tc_tid_has_unknown(t) != 0 { return -1 }
+    if tc_holds_only_body_binders(t) == 1 { return 1 }
+    -1
 }
 
 // Whether `tid` is `Self` in the trait default body being checked.
@@ -46450,8 +46494,9 @@ fn tc_holds_only_body_binders(tid0: Int) -> Int {
 }
 
 // Whether a bound in scope proves the conversion `trait_name` from `source` to `target`: a
-// mirror bound on a bare `T` (`T: Into[U]` for From, `T: TryInto[U]` for TryFrom), or an impl's
-// `where U: From[T]` item, which states the same fact (sections/03_types.md §3.6). Each
+// mirror bound on a bare source `T` (`T: Into[U]` for From, `T: TryInto[U]` for TryFrom), the
+// trait itself on a bare target `U` (`U: From[T]`), either through a supertrait, or an impl's
+// `where` item in either form (sections/03_types.md §3.6). Each
 // instance then picks the impl, and the bound's check at the call says one exists.
 fn tc_conversion_proved_by_bound(trait_name: Str, source: Int, target: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let s = tc_resolve(source)
@@ -46467,19 +46512,69 @@ fn tc_conversion_proved_by_bound(trait_name: Str, source: Int, target: Int) -> B
         }
         return false
     }
-    if type_kind(s) == TyKind.Typevar {
-        for args in tc_bound_trait_instances(tc_tid_binder(s), tc_conversion_mirror_of(trait_name)) {
+    if type_kind(s) == TyKind.Typevar && tc_binder_bound_holds(tc_tid_binder(s), s, tc_conversion_mirror_of(trait_name), target) { return true }
+    // A bound on the target states the obligation with no mirror: `T: From[Int]`.
+    let t = tc_resolve(target)
+    if tc_is_default_body_self(t) {
+        for key in tc_tparam_bound_traits("Self").split("|") {
+            if key.is_empty() { continue }
+            for inst in tc_super_insts(key, [], t, "|") {
+                if inst.tr == trait_name && inst.args.len() == 1 && tc_tid_same_type(inst.args.get(0).unwrap(), source) { return true }
+            }
+        }
+        return false
+    }
+    if type_kind(t) == TyKind.Typevar && tc_binder_bound_holds(tc_tid_binder(t), t, trait_name, source) { return true }
+    // An impl's `where` item with a type subject, in either form: `where U: From[S]` or
+    // `where S: Into[U]`.
+    for f in tc_tp_frames {
+        if !tc_frame_is_where(f) { continue }
+        let subject = tc_where_subject_at(f.bounds_node, Map())
+        if subject < 0 { continue }
+        if tc_tid_same_type(subject, target) {
+            let args = tc_bounds_node_trait_arg_tids(f.bounds_node, trait_name)
+            if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), source) { return true }
+        }
+        if tc_tid_same_type(subject, source) {
+            let args = tc_bounds_node_trait_arg_tids(f.bounds_node, tc_conversion_mirror_of(trait_name))
             if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), target) { return true }
         }
     }
-    for f in tc_tp_frames {
-        if f.name != "" || f.bounds_node < 0 { continue }
-        let subject = tc_where_subject_at(f.bounds_node, Map())
-        if subject < 0 || !tc_tid_same_type(subject, target) { continue }
-        let args = tc_bounds_node_trait_arg_tids(f.bounds_node, trait_name)
-        if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), source) { return true }
+    false
+}
+
+// Whether a bound of the type parameter at `binder`, written or given by a supertrait of one,
+// is `trait_name[arg]` (sections/03_types.md §3.6: `T: Ord` gives `T: Eq`).
+fn tc_binder_bound_holds(binder: Int, subject: Int, trait_name: Str, arg: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    for inst in tc_binder_bound_insts(binder, subject) {
+        if inst.tr == trait_name && inst.args.len() == 1 && tc_tid_same_type(inst.args.get(0).unwrap(), arg) { return true }
     }
     false
+}
+
+// Each bound of the type parameter at `binder`, from every active frame of the binder and its
+// own node, with the supertraits each one gives.
+fn tc_binder_bound_insts(binder: Int, subject: Int) -> List[BoundInst] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[BoundInst] = []
+    if binder < 0 { return out }
+    let mut nodes: List[Int] = [binder]
+    for f in tc_tp_frames {
+        if f.binder == binder && !nodes.contains(f.bounds_node) { nodes.push(f.bounds_node) }
+    }
+    for bn in nodes {
+        if bn < 0 || node_kind(bn) != NodeKind.TypeParam { continue }
+        let bounds = node_elements(bn)
+        let mut i = 0
+        while bounds != -1 && i < sublist_length(bounds) {
+            let b = sublist_get(bounds, i)
+            let tr = tc_bound_trait(b)
+            let args = tc_resolve_type_args(node_elements(b))
+            out.push(BoundInst { tr: tr, args: args })
+            for inst in tc_super_insts(tr, args, subject, "|") { out.push(inst) }
+            i = i + 1
+        }
+    }
+    out
 }
 
 // E0306 for a conversion in a generic body that no bound and no impl for every type proves.
@@ -46509,9 +46604,126 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
         tc_report_body_obligation(src, shown, node, "{call} needs `{s}: {shown}`, and `{s}` has no `{shown}` bound", tc_add_to_binder_help(src, shown), [])
         return
     }
-    diag_error_at("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
-        "{call} needs `impl {trait_name}[{s}] for {t}`, and no impl of it holds for every type", node,
-        "declare an impl whose binders cover the type parameter, or convert a value whose type holds none")
+    // The target side: a bound on the target names the conversion's own trait, with no mirror.
+    let tgt = tc_resolve(target)
+    let need = "{trait_name}[{s}]"
+    if tc_holds_default_body_self(tgt) {
+        let help = if tc_is_default_body_self(tgt) {
+            "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {need}`; or convert in each impl, where `Self` is its type"
+        } else {
+            "no supertrait can prove `impl {need} for {t}`; convert in each impl, where `Self` is its type"
+        }
+        diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
+            "{call} into `Self` is not licensed by `{tc_current_self_trait}`", node, help)
+        return
+    }
+    if type_kind(tgt) == TyKind.Typevar && tc_is_projection(tgt) {
+        tc_report_body_obligation(tgt, need, node, "{call} needs `{t}: {need}`, but `{t}` is an associated type of type parameter `{tc_projection_owner(tgt)}`, and nothing bounds it", tc_projection_use_help(t, "convert into it"), [])
+        return
+    }
+    // A type parameter of a trait takes no bound, so no bound fixes a conversion into it.
+    if type_kind(tgt) == TyKind.Typevar && !tc_binder_of_trait(tc_tid_binder(tgt)) {
+        let before = diag_entry_count()
+        tc_report_body_obligation(tgt, need, node, "{call} needs `{t}: {need}`, and `{t}` does not implement `{need}`", tc_add_to_binder_help(tgt, need), [])
+        if diag_entry_count() > before && tc_conversion_bound_fixable(tgt, source, node) {
+            tc_attach_bound_fix(tc_tid_binder(tgt), t, need)
+        }
+        return
+    }
+    if type_kind(tgt) == TyKind.Typevar {
+        tc_report_body_obligation(tgt, need, node, "{call} needs `{t}: {need}`, and `{t}` does not implement `{need}`", "", [NO_BOUND_FIXES_NOTE])
+        return
+    }
+    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
+        "{call} needs `impl {trait_name}[{s}] for {t}`, and no impl of it holds for every type", node, "", [NO_BOUND_FIXES_NOTE])
+}
+
+// The note of an E0306 whose obligation no bound on a type parameter proves
+// (sections/03_types.md §3.6). It stands in place of a bound help, never beside one.
+let NO_BOUND_FIXES_NOTE = "no bound fixes this; a bound on a type parameter does not give this impl"
+
+// Whether `binder` is a type parameter of the trait whose default body is being checked.
+fn tc_binder_of_trait(binder: Int) -> Bool {
+    if binder < 0 || tc_current_fn_node < 0 { return false }
+    let block = tc_method_block.get(tc_current_fn_node) ?? -1
+    if block < 0 || node_kind(block) != NodeKind.TraitDef { return false }
+    tc_sublist_holds(node_type_params(block), binder)
+}
+
+// Whether the bound help `[T: From[S]]` for the target type parameter `tv` is a machine fix
+// (sections/03_types.md §3.6): one binder of `tv` in the error's file takes the edit, and the
+// edited item checks clean. The last is judged with no second check: a new conversion bound
+// adds members only, so the item gains a diagnostic only where another bound already declares
+// `from` or `try_from`, or where the bound's text names another type at the binder.
+fn tc_conversion_bound_fixable(tv: Int, source: Int, node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let binder = tc_tid_binder(tv)
+    if binder < 0 || tc_current_fn_node < 0 { return false }
+    let file = diag_file_for_node(node)
+    if diag_file_for_node(binder) != file { return false }
+    if tc_trait_method_owning_binder(binder) != "" { return false }
+    if tc_binder_of_impl(binder) {
+        // An outer impl binder seen from a method with binders of its own.
+        let own = node_type_params(tc_current_fn_node)
+        if own != -1 && sublist_length(own) > 0 { return false }
+        let block = tc_method_block.get(tc_current_fn_node) ?? -1
+        if block < 0 || node_kind(block) != NodeKind.ImplBlock || !tc_sublist_holds(node_impl_binders(block), binder) { return false }
+    }
+    // A `where` item that states a fact about `T` is a second place the bound could go.
+    for f in tc_tp_frames {
+        if !tc_frame_is_where(f) { continue }
+        if f.binder == binder || tc_where_names_binder(f.bounds_node, binder) { return false }
+    }
+    for inst in tc_binder_bound_insts(binder, tv) {
+        if inst.tr == "From" || inst.tr == "TryFrom" { return false }
+    }
+    // A bound trait that declares its own `from` or `try_from` would make `T.from` ambiguous.
+    let traits = tc_tparam_bound_traits(node_name(binder))
+    let (_, from_owners) = tc_bound_trait_owners(traits, "from")
+    let (_, try_owners) = tc_bound_trait_owners(traits, "try_from")
+    if from_owners.len() > 0 || try_owners.len() > 0 { return false }
+    tc_tid_written_in_file(source, file)
+}
+
+// Whether frame `f` is an impl's `where` item. Its key does not tell: a subject that is the
+// impl's own type is keyed "Self", and one that names a binder is keyed by that binder.
+fn tc_frame_is_where(f: TpFrame) -> Bool {
+    f.bounds_node >= 0 && tc_trait_args.where_keys.contains_key(f.bounds_node)
+}
+
+// Whether the `where` item `wc` names the type parameter at `binder`, in its subject or in a
+// bound's arguments.
+fn tc_where_names_binder(wc: Int, binder: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let subject = tc_where_subject_at(wc, Map())
+    if subject >= 0 && tc_tid_mentions_binder(subject, binder) { return true }
+    let bounds = node_elements(wc)
+    let mut i = 0
+    while bounds != -1 && i < sublist_length(bounds) {
+        for a in tc_resolve_type_args(node_elements(sublist_get(bounds, i))) {
+            if tc_tid_mentions_binder(a, binder) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Whether `tid` written as text at the top of `file` names the same type: it holds no type
+// parameter, and each declared type in it is declared in `file`.
+fn tc_tid_written_in_file(tid0: Int, file: Str) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    let k = type_kind(tid)
+    if k == TyKind.Typevar || k == TyKind.Unknown { return false }
+    if k == TyKind.Struct || k == TyKind.Enum {
+        let decl = tc_tid_decl_node(tid)
+        if decl < 0 || diag_file_for_node(decl) != file { return false }
+        if tc_tparam_in_scope(node_name(decl)) == 1 { return false }
+    }
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        if !tc_tid_written_in_file(tc_tid_child(tid, i), file) { return false }
+        i = i + 1
+    }
+    true
 }
 
 // E0306 for an obligation of a generic body that no bound of the type parameter `tv` proves.
