@@ -16,6 +16,7 @@ import typecheck.{
     DECL_NODE_AMBIGUOUS, tc_resolve_transparent_alias_of_decl, tc_type_has_display_impl, tc_type_str, tc_decl_derive_args, tc_derive_arg_trait,
     TYPE_I32, range_repr_tid, tc_struct_field_slots, tc_sfield_tid, tc_sfield_name, tc_member_tid_at_instance,
     tc_instance_has_trait, tc_tid_same_type, tc_declared_field_tids, TYPE_NEVER, tc_decl_states_hash,
+    tc_decl_tid, tc_enum_variant_slots, tc_evar_field_slots, tc_evfield_tid,
 }
 import parser.{
     node_fields, node_name, node_value, node_kind, node_type_params,
@@ -1453,6 +1454,94 @@ fn lo_decl_is_int_newtype_shape(decl: Int) -> Bool {
 // reader of the annotation.
 pub fn tid_is_opaque_handle(tid: Int) -> Bool ! State {
     lo_is_opaque(lo_res(tid))
+}
+
+// The kinds of value whose members a walker reaches. Every other kind holds no box of its
+// own value: a scalar is its word, and a string, container, closure or handle is a
+// reference to storage the store does not copy.
+pub type HoldKind { Opaque, Record, Tagged, Carrier, Tuple }
+
+// The tid a box walk answers for: a Range is held as its repr tuple.
+pub fn box_holder_tid(tid: Int) -> Int ! State {
+    let r = tc_resolve(tid)
+    if r >= 0 && tc_tid_kind(r) == TyKind.Range { return tc_resolve(range_repr_tid(r)) }
+    r
+}
+
+pub fn hold_kind_of(r: Int) -> HoldKind ! State {
+    if r < 0 { return HoldKind.Opaque }
+    let k = tc_tid_kind(r)
+    if k == TyKind.Tuple { return HoldKind.Tuple }
+    let by_value = k == TyKind.Struct || k == TyKind.Enum || k == TyKind.Option || k == TyKind.Result
+    if !by_value || tid_is_opaque_handle(r) { return HoldKind.Opaque }
+    // A value layout holds in one word is its own copy: nothing in it is boxed.
+    if layout_of(r, Position.Local).slot_form == SlotForm.InlineWord { return HoldKind.Opaque }
+    if k == TyKind.Struct { return HoldKind.Record }
+    if k == TyKind.Enum { return HoldKind.Tagged }
+    HoldKind.Carrier
+}
+
+// Whether a value of this type holds a box made where the value was built. A store that
+// outlives that place moves those boxes (cg_rehome), and the escape pass reads a
+// construction whose type holds none as no allocation.
+pub fn tid_holds_box(tid: Int) -> Bool ! State { holds(tid, []) }
+
+// `open` lists the types being answered. A type that holds itself holds a box, since only
+// a box makes that possible, so meeting one again answers yes.
+fn holds(tid: Int, open: List[Int]) -> Bool ! State {
+    let r = box_holder_tid(tid)
+    if r < 0 { return false }
+    let mut inner: List[Int] = []
+    for o in open {
+        if o == r { return true }
+        inner.push(o)
+    }
+    inner.push(r)
+    match hold_kind_of(r) {
+        HoldKind.Opaque => false
+        HoldKind.Record => {
+            for slot in tc_struct_field_slots(r) {
+                if member_holds(r, tc_member_tid_at_instance(tc_sfield_tid(slot), r), inner) { return true }
+            }
+            false
+        }
+        HoldKind.Tagged => {
+            let decl = tc_tid_decl_node(r)
+            if decl < 0 { return false }
+            let declared = tc_decl_tid(decl)
+            if declared < 0 || tc_tid_decl_node(declared) != decl { return false }
+            for v in tc_enum_variant_slots(declared) {
+                for f in tc_evar_field_slots(v) {
+                    if member_holds(r, tc_member_tid_at_instance(tc_evfield_tid(f), r), inner) { return true }
+                }
+            }
+            false
+        }
+        HoldKind.Carrier => {
+            if arm_holds(r, Slot.Inner1, inner) { return true }
+            tc_tid_kind(r) == TyKind.Result && arm_holds(r, Slot.Inner2, inner)
+        }
+        HoldKind.Tuple => {
+            let mut i = 0
+            while i < tc_tid_child_count(r) {
+                if holds(child_tid(r, Slot.Elem(i)), inner) { return true }
+                i = i + 1
+            }
+            false
+        }
+    }
+}
+
+fn member_holds(owner: Int, ftid: Int, open: List[Int]) -> Bool ! State {
+    if field_layout_of(owner, ftid).slot_form == SlotForm.PointerBoxed { return true }
+    holds(ftid, open)
+}
+
+fn arm_holds(r: Int, slot: Slot, open: List[Int]) -> Bool ! State {
+    let inner = child_tid(r, slot)
+    if inner < 0 { return false }
+    if carrier_member_layout(r, slot).slot_form == SlotForm.PointerBoxed { return true }
+    holds(inner, open)
 }
 
 // Whether a value of this tid keeps its discriminant in a member of its own C shape,
