@@ -22,7 +22,7 @@ Ignore short-term gain, and always think about what is most correct according to
 Pipeline: lexer → parser → typecheck → mono → lowering to IR → C printer
 Codegen layer: src/cg.bl (driver, four emit modes) over src/cg_*.bl (stages), src/mono.bl,
 src/layout.bl (C shape of a tid), src/cname.bl (C symbol names), src/ir.bl (typed lowered IR)
-gen0 is pinned to tag gen0-35 (main at a31cc09c, VERSION 0.61.0).
+gen0 is pinned to tag gen0-36 (main at c1a0dae2, VERSION 0.61.0).
 Three speeds: edit loop (targeted tests, seconds), `task ci` (land gate, once per commit you land), `task ci-release` (release gate). See "Edit loop" below
 Entry points: src/compiler.bl (compiler), src/cli.bl (CLI tool), src/blinkc_main.bl (compiler binary)
 Stdlib: lib/std/. Tests: tests/. Spec: sections/. Decisions: decisions/
