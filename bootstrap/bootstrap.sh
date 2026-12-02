@@ -27,10 +27,16 @@ while IFS= read -r line; do
     fi
 done < "$GC_EXTRA/gc.c" > "$GC_UNITY"
 
-mkdir -p "$BUILD_DIR/lib/std"
-cp "$ROOT_DIR/lib/std/"*.bl "$BUILD_DIR/lib/std/"
-mkdir -p "$BUILD_DIR/lib/pkg"
-cp "$ROOT_DIR/lib/pkg/"*.bl "$BUILD_DIR/lib/pkg/"
+# Remove the old copies first: the compiler resolves std modules from
+# build/lib, so a module deleted or renamed under lib/ would stay importable.
+# A build/lib that links to lib/ is the source itself and gets no copy.
+for sub in std pkg; do
+    if [ "$(readlink -f "$BUILD_DIR/lib/$sub" 2>/dev/null)" != "$(readlink -f "$ROOT_DIR/lib/$sub")" ]; then
+        mkdir -p "$BUILD_DIR/lib/$sub"
+        rm -f "$BUILD_DIR/lib/$sub/"*.bl
+        cp "$ROOT_DIR/lib/$sub/"*.bl "$BUILD_DIR/lib/$sub/"
+    fi
+done
 
 # Gen 0 needs both: blinkc (emits gen1.c) and the CLI (runs
 # __build-stdlib-archive). Prefer existing build/*; else host `blink`.
