@@ -278,7 +278,7 @@ fn check_locked_dep_name(key: Str, dep_manifest: Str, entries: List[TomlEntry], 
         }
     }
     let sp = name_entry.value_span
-    report_dep_name_fault(DepNameFault { kind: kind, key: key, declared: name_entry.value, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: dep_manifest, name_line: sp.line, name_col: sp.col })
+    report_dep_name_fault(DepNameFault { kind: kind, key: key, declared: name_entry.value, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: dep_manifest, name_line: sp.line, name_col: sp.col }, root_manifest, "")
 }
 
 fn first_entry(entries: List[TomlEntry], key: Str) -> Option[TomlEntry] {
@@ -342,7 +342,9 @@ fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
         if !is_dep_key(e.key) { continue }
         let key_text = text.byte_slice(e.key_span.start_byte, e.key_span.end_byte)
         if key_text.contains("/") && !key_text_is_quoted(key_text) {
-            return "a bare key cannot hold '/'; quote the key: \"{key_text}\""
+            let section_end = e.key.byte_index_of(".", 0) ?? 0
+            let dep = dep_name_of_key(e.key.byte_slice(section_end + 1, e.key.byte_len()))
+            return "a bare key cannot hold '/'; quote the key: \"{dep}\""
         }
     }
     for h in doc.headers {
@@ -433,7 +435,10 @@ fn report_config_unloaded_because(path: Str, cause: Str) ! Diag.Report {
 // manifest_print_name_errors off around that load, or the lib prints the name faults too.
 pub fn report_manifest_load_failure(path: Str) ! State, Diag.Report, Env.Read, FS.Read {
     diag_register_source(path, build_fs.read_or_empty(path))
-    if !report_failed_manifest(path) { report_config_unloaded(path) }
+    if report_failed_manifest(path) { return }
+    // Each other cause of a failed load the lib prints itself, so a second error here would
+    // report one problem twice.
+    loaded_inputs.unloaded_configs.insert(path, true)
 }
 
 pub fn quiet_manifest_lib() ! State {
@@ -579,26 +584,35 @@ pub fn report_invalid_dep_key_arg(key: Str) ! State, Diag.Report {
     report_invalid_package_name(issue, "")
 }
 
-// E1026 or E1011 for each dependency key that the last resolve found not equal to the name its
-// package declares (spec 8.9.8). False when the resolve recorded no such fault.
 // Reports the issues of the manifest whose load stopped a resolve, such as a dependency's
 // invalid [package].name. The lib leaves the issues of its last load, and a resolve stops at
 // the first manifest that fails, so that manifest is the file the issues name. False when no
 // issue says why.
 pub fn report_failed_dep_manifest() -> Bool ! State, Diag.Report, Env.Read, FS.Read {
     for issue in manifest_issues {
-        if issue.file != "" { return report_failed_manifest(issue.file) }
+        if issue.file != "" {
+            diag_register_source(display_config_path(issue.file), build_fs.read_or_empty(issue.file))
+            return report_failed_manifest(issue.file)
+        }
     }
     false
 }
 
-pub fn report_dep_name_faults() -> Bool ! State, Diag.Report, FS.Read {
+// E1026 or E1011 for each dependency key that the last resolve found not equal to the name its
+// package declares (spec 8.9.8). `root_manifest` is the blink.toml of the resolve's root.
+// `added_key` is the key that `blink add` wrote and then took out again, or "". False when the
+// resolve recorded no such fault.
+pub fn report_dep_name_faults(root_manifest: Str, added_key: Str) -> Bool ! State, Diag.Report, FS.Read {
     if dep_name_faults.len() == 0 { return false }
-    for f in dep_name_faults { report_dep_name_fault(f) }
+    for f in dep_name_faults { report_dep_name_fault(f, root_manifest, added_key) }
     true
 }
 
-fn report_dep_name_fault(f: DepNameFault) ! State, Diag.Report, FS.Read {
+fn same_config_path(a: Str, b: Str) -> Bool {
+    display_config_path(a) == display_config_path(b)
+}
+
+fn report_dep_name_fault(f: DepNameFault, root_manifest: Str, added_key: Str) ! State, Diag.Report, FS.Read {
     let doc = match fs.read(f.consumer) {
         Ok(text) => {
             diag_register_source(f.consumer, text)
@@ -624,9 +638,13 @@ fn report_dep_name_fault(f: DepNameFault) ! State, Diag.Report, FS.Read {
     let mut notes: List[Str] = []
     let name = if f.kind == DepNameFaultKind.DepNameBare { "InvalidPackageName" } else { "DependencyNameMismatch" }
     let code = if f.kind == DepNameFaultKind.DepNameBare { INVALID_PACKAGE_NAME } else { DEPENDENCY_NAME_MISMATCH }
+    let in_root = same_config_path(f.consumer, root_manifest)
+    // blink add put blink.toml back as it was, so the key it wrote has no line to point at.
+    let from_add = in_root && added_key != "" && f.key == added_key
+    if from_add { span = None }
     match f.kind {
         DepNameFaultKind.DepNameBare => {
-            message = "the dependency at `{f.source}` has the bare name `{f.declared}`"
+            message = if f.source == "" { "the dependency `{f.key}` has the bare name `{f.declared}`" } else { "the dependency at `{f.source}` has the bare name `{f.declared}`" }
             label = "the `[package].name` of this dependency has no org"
             notes.push("{f.dep_manifest}:{f.name_line}:{f.name_col}: name = \"{f.declared}\"")
             help = "a dependency's `[package].name` must be `org/name`; in {f.dep_manifest}, write `name = \"you/{f.declared}\"`"
@@ -634,10 +652,23 @@ fn report_dep_name_fault(f: DepNameFault) ! State, Diag.Report, FS.Read {
         DepNameFaultKind.DepNameMismatch => {
             message = "dependency key `{f.key}` is not the package name `{f.declared}`"
             label = "the package at this source declares `name = \"{f.declared}\"`"
-            notes.push(if f.git_ref == "" { "source: {f.source}" } else { "source: {f.source}, {f.git_ref}" })
+            if f.source != "" {
+                notes.push(if f.git_ref == "" { "source: {f.source}" } else { "source: {f.source}, {f.git_ref}" })
+            }
             let flag = if is_git { "--git" } else { "--path" }
             let ref_flag = if f.git_ref == "" { "" } else { " --{f.git_ref}" }
-            help = "the key must be the name of the package: remove this entry, then run `blink add {f.declared} {flag} {f.source}{ref_flag}`"
+            let add_cmd = "blink add {f.declared} {flag} {f.source}{ref_flag}"
+            // A source path is relative to the folder of the manifest that holds the key, so a
+            // `blink add` line fits only the root's manifest; a key elsewhere is fixed in place.
+            help = if from_add {
+                "the key must be the name of the package: run `{add_cmd}`"
+            } else if !in_root {
+                "the key must be the name of the package: in {display_config_path(f.consumer)}, write the key as `\"{f.declared}\"`"
+            } else if f.source == "" {
+                "the key must be the name of the package: write the key as `\"{f.declared}\"`"
+            } else {
+                "the key must be the name of the package: remove this entry, then run `{add_cmd}`"
+            }
         }
     }
     match span {
@@ -645,7 +676,8 @@ fn report_dep_name_fault(f: DepNameFault) ! State, Diag.Report, FS.Read {
             diag_error_in_file_label_notes(name, code, message, f.consumer, sp.line, sp.col, sp.end_line, sp.end_col, label, help, notes)
         }
         None => {
-            diag_error_no_loc_notes(name, code, "{message} in {f.consumer}", help, notes)
+            let place = if from_add { "" } else { " in {display_config_path(f.consumer)}" }
+            diag_error_no_loc_notes(name, code, "{message}{place}", help, notes)
         }
     }
 }
