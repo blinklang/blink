@@ -504,13 +504,28 @@ let mut tc_trait_assoc_names: List[Str] = []
 // of `.display()` resolvability (a name-level "is there any Display impl").
 let mut tc_display_impl_types: List[Str] = []
 
-// Parallel to tc_display_impl_types: base name -> the Display impl's node id
-// (exact; <=1 per (Trait, base) by §3.6:2370). The node carries the impl's
-// binders, receiver type-args and where-bounds, which is everything the
-// per-instantiation resolver needs to decide whether a SPECIFIC generic instance
-// (`Box[Int]` vs `Box[NoDisplay]`) actually satisfies Display — the base-name set
-// above cannot tell those apart.
-let mut tc_display_impl_nodes: Map[Str, List[Int]] = Map()
+// Every Display impl node. The node carries the impl's binders, receiver type-args and
+// where-bounds, which is everything the per-instantiation resolver needs to decide whether a
+// SPECIFIC generic instance (`Box[Int]` vs `Box[NoDisplay]`) satisfies Display; the
+// base-name set above cannot tell those apart.
+let mut tc_display_impl_nodes: List[Int] = []
+
+// The Display impls whose receiver is the type `tid` is an instance of, matched by the
+// receiver's declaration, so a namesake in another module or an alias header answers for its
+// own type. Receivers are recorded after registration, so this is read at use, not built then.
+// A name two declarations share has no declaration to match, so it matches by the name the
+// impl was registered under.
+fn tc_display_impls_for(tid: Int) -> List[Int] {
+    let decl = tc_tid_decl_node(tid)
+    let base = strip_module_qualifier(ty_pool.get(tid).unwrap().name)
+    let mut out: List[Int] = []
+    for im in tc_display_impl_nodes {
+        let d = tc_impl_recv_decl(im)
+        let hit = if decl >= 0 { d == decl } else { d < 0 && tc_impl_target_name(im) == base }
+        if hit { out.push(im) }
+    }
+    out
+}
 
 // Typecheck-phase index of which traits define a given method for a
 // given type. Built while walking impls (the codegen impl_entries registry is
@@ -1720,10 +1735,8 @@ fn tc_type_id_has_display(tid: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
         // base may carry several disjoint Display impls (§3.6 coherence is per
         // (Trait, TYPE): `impl Display for Box[Int]` and `... for Box[Str]` are both
         // legal), so THIS instance has Display iff ANY of them applies to it.
-        let cands = match tc_display_impl_nodes.get(base) {
-            Some(c) => c
-            None => { return 1 }
-        }
+        let cands = tc_display_impls_for(tid)
+        if cands.len() == 0 { return 1 }
         let mut ci = 0
         while ci < cands.len() {
             let im = cands.get(ci).unwrap()
@@ -1764,10 +1777,8 @@ fn tc_display_fact(tid: Int) -> Int {
         let base = strip_module_qualifier(ty_pool.get(tid).unwrap().name)
         if tc_type_has_display_impl(base) == 0 { return 0 }
         if tc_tid_struct_arg_count(tid) == 0 { return 1 }
-        let cands = match tc_display_impl_nodes.get(base) {
-            Some(c) => c
-            None => { return 1 }
-        }
+        let cands = tc_display_impls_for(tid)
+        if cands.len() == 0 { return 1 }
         for im in cands {
             let raw = tc_impl_recv_tids.get(im) ?? -1
             if raw < 0 { return 1 }
@@ -11376,10 +11387,8 @@ fn tc_display_missing_leaf(t0: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
 fn tc_display_instance_missing_leaf(t: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
     let base = strip_module_qualifier(ty_pool.get(t).unwrap().name)
     if tc_type_has_display_impl(base) == 0 { return t }
-    let cands = match tc_display_impl_nodes.get(base) {
-        Some(c) => c
-        None => { return -1 }
-    }
+    let cands = tc_display_impls_for(t)
+    if cands.len() == 0 { return -1 }
     let mut miss = t
     for im in cands {
         if tc_impl_matches_instance(im, t) == 0 { continue }
@@ -11412,8 +11421,7 @@ type TcDisplayImplMiss {
 fn tc_display_impl_miss(t: Int) -> Option[TcDisplayImplMiss] ! TypeCheck.Resolve, Diag.Report {
     let k = type_kind(t)
     if (k != TyKind.Struct && k != TyKind.Enum) || tc_tid_struct_arg_count(t) == 0 { return None }
-    let base = strip_module_qualifier(ty_pool.get(t).unwrap().name)
-    for im in tc_display_impl_nodes.get(base) ?? [] {
+    for im in tc_display_impls_for(t) {
         if tc_impl_matches_instance(im, t) == 0 { continue }
         let binds = tc_impl_binds_for_instance(im, t)
         if tc_display_bound_missing_leaf(im, binds) >= 0 { continue }
@@ -25194,16 +25202,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
                 // Record every impl NODE for per-instantiation resolution. A base may
                 // carry several disjoint Display impls (§3.6 coherence is per (Trait,
                 // TYPE)), so accumulate them all — the resolver tries each in turn.
-                match tc_display_impl_nodes.get(impl_type) {
-                    Some(lst) => {
-                        let mut impls = lst
-                        impls.push(im)
-                    }
-                    None => {
-                        let l: List[Int] = [im]
-                        tc_display_impl_nodes.insert(impl_type, l)
-                    }
-                }
+                tc_display_impl_nodes.push(im)
                 // The synthesized sealed `display()` makes `display` resolvable
                 // on this type; record it as a Display-owned method so a foreign
                 // trait's `display` registers as a second owner.
