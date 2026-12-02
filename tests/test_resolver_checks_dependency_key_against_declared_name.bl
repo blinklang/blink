@@ -1,0 +1,153 @@
+// A dependency key must equal the `[package].name` that the dependency declares (spec 8.9.2).
+// A bare declared name is E1011 and a different org/name is E1026. Both resolvers check the
+// local or fetched copy, and the root walk reports the fault of each entry in one run.
+
+import pkg.manifest.{manifest_print_warnings, dep_name_faults, DepNameFaultKind, dep_name_fault_kind}
+import pkg.resolver.{resolver_clear, resolve}
+import pkg.pathdeps.{pathdeps_clear, resolve_path_deps}
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn tmpdir() -> Str ! Process.Spawn {
+    sh("mktemp -d /tmp/blink_dep_key_name.XXXXXX").out.trim()
+}
+
+fn lib(dir: Str, sub: Str, name: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/{sub}/src")
+    fs.write("{dir}/{sub}/blink.toml", "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/{sub}/src/{sub}.bl", "pub fn f() -> Int \{ 1 \}\n").unwrap()
+}
+
+fn root(dir: Str, deps: Str) ! FS.Write {
+    fs.write("{dir}/blink.toml", "[package]\nname = \"acme/app\"\nversion = \"1.0.0\"\n\n[dependencies]\n{deps}").unwrap()
+}
+
+test "the fault kind puts a bare declared name before a mismatch" {
+    assert_eq(dep_name_fault_kind("acme/json", "acme/json"), None)
+    assert_eq(dep_name_fault_kind("acme/json", "json"), Some(DepNameFaultKind.DepNameBare))
+    assert_eq(dep_name_fault_kind("acme/json", "zed/json"), Some(DepNameFaultKind.DepNameMismatch))
+}
+
+test "a path dependency that declares another name is a mismatch" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    root(d, "\"acme/json\" = \{ path = \"json\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 1)
+    assert_eq(dep_name_faults.len(), 1)
+    let f = dep_name_faults.get(0).unwrap()
+    assert_eq(f.kind, DepNameFaultKind.DepNameMismatch)
+    assert_eq(f.key, "acme/json")
+    assert_eq(f.declared, "zed/json")
+    assert_eq(f.consumer, "{d}/blink.toml")
+    assert_eq(f.source, "json")
+    assert_eq(f.dep_manifest, "{d}/json/blink.toml")
+    assert_eq(f.name_line, 2)
+    assert_eq(f.name_col, 8)
+    let _ = sh("rm -rf {d}")
+}
+
+test "a path dependency that declares a bare name is E1011" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "json")
+    root(d, "\"acme/json\" = \{ path = \"json\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 1)
+    assert_eq(dep_name_faults.len(), 1)
+    assert_eq(dep_name_faults.get(0).unwrap().kind, DepNameFaultKind.DepNameBare)
+    let _ = sh("rm -rf {d}")
+}
+
+test "a git dependency is checked from its fetched copy" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    let _ = sh("cd {d}/json && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init && git tag v1.0")
+    let _ = sh("mkdir -p {d}/app")
+    root("{d}/app", "\"acme/json\" = \{ git = \"file://{d}/json\", tag = \"v1.0\" \}\n")
+    resolver_clear()
+    assert_eq(resolve("{d}/app"), 1)
+    assert_eq(dep_name_faults.len(), 1)
+    let f = dep_name_faults.get(0).unwrap()
+    assert_eq(f.kind, DepNameFaultKind.DepNameMismatch)
+    assert_eq(f.source, "file://{d}/json")
+    assert_eq(f.git_ref, "tag v1.0")
+    assert_eq(f.consumer, "{d}/app/blink.toml")
+    let _ = sh("rm -rf {d}")
+}
+
+test "the root walk reports the name fault of each entry" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    lib(d, "http", "zed/http")
+    lib(d, "log", "acme/log")
+    root(d, "\"acme/json\" = \{ path = \"json\" \}\n\"acme/http\" = \{ path = \"http\" \}\n\"acme/log\" = \{ path = \"log\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 1)
+    assert_eq(dep_name_faults.len(), 2)
+    assert_eq(dep_name_faults.get(0).unwrap().key, "acme/json")
+    assert_eq(dep_name_faults.get(1).unwrap().key, "acme/http")
+    let _ = sh("rm -rf {d}")
+}
+
+test "a transitive dependency names the consumer that holds the key" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    let _ = sh("mkdir -p {d}/mid/src")
+    fs.write("{d}/mid/blink.toml", "[package]\nname = \"acme/mid\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/json\" = \{ path = \"../json\" \}\n").unwrap()
+    root(d, "\"acme/mid\" = \{ path = \"mid\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 1)
+    assert_eq(dep_name_faults.len(), 1)
+    assert_eq(dep_name_faults.get(0).unwrap().consumer, "{d}/mid/blink.toml")
+    let _ = sh("rm -rf {d}")
+}
+
+test "the path resolver checks the same names" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    lib(d, "http", "http")
+    root(d, "\"acme/json\" = \{ path = \"json\" \}\n\"acme/http\" = \{ path = \"http\" \}\n")
+    pathdeps_clear()
+    assert_eq(resolve_path_deps(d), 1)
+    assert_eq(dep_name_faults.len(), 2)
+    assert_eq(dep_name_faults.get(0).unwrap().kind, DepNameFaultKind.DepNameMismatch)
+    assert_eq(dep_name_faults.get(1).unwrap().kind, DepNameFaultKind.DepNameBare)
+    let _ = sh("rm -rf {d}")
+}
+
+test "a bare key is not checked against the declared name" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "zed/json")
+    root(d, "json = \{ path = \"json\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 0)
+    assert_eq(dep_name_faults.len(), 0)
+    pathdeps_clear()
+    assert_eq(resolve_path_deps(d), 0)
+    assert_eq(dep_name_faults.len(), 0)
+    let _ = sh("rm -rf {d}")
+}
+
+test "a matching name resolves with no fault" {
+    manifest_print_warnings = false
+    let d = tmpdir()
+    lib(d, "json", "acme/json")
+    root(d, "\"acme/json\" = \{ path = \"json\" \}\n")
+    resolver_clear()
+    assert_eq(resolve(d), 0)
+    assert_eq(dep_name_faults.len(), 0)
+    pathdeps_clear()
+    assert_eq(resolve_path_deps(d), 0)
+    assert_eq(dep_name_faults.len(), 0)
+    let _ = sh("rm -rf {d}")
+}

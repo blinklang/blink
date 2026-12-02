@@ -8,6 +8,9 @@ import std.toml.{toml_keys, toml_types, toml_values, toml_has, toml_get, toml_ge
 
 // ── Package metadata ─────────────────────────────────────────────
 pub let mut manifest_name: Str = ""
+// The place of the [package].name value, for a note that points at it; 0 when there is none.
+pub let mut manifest_name_line: Int = 0
+pub let mut manifest_name_col: Int = 0
 pub let mut manifest_version: Str = ""
 pub let mut manifest_edition: Str = ""
 pub let mut manifest_description: Str = ""
@@ -49,6 +52,11 @@ pub type ManifestIssueKind {
     InvalidLintLevel
     UnknownManifestSection
     UnknownManifestKey
+    // E1011: section "package" for [package].name, with the span on the value; a dependency
+    // section for a key, with the span on the key. key is the name as written.
+    InvalidPackageName
+    // E1024: an unquoted dependency key that holds `/`. The span is the first `/`.
+    BareKeyHoldsSlash
 }
 
 pub type ManifestIssue {
@@ -104,6 +112,8 @@ fn closed_table_keys(section: Str) -> Option[List[Str]] {
 
 pub fn manifest_clear() ! State {
     manifest_name = ""
+    manifest_name_line = 0
+    manifest_name_col = 0
     manifest_version = ""
     manifest_edition = ""
     manifest_description = ""
@@ -156,6 +166,120 @@ pub fn validate_package_name(name: Str) -> Int {
         i = i + 1
     }
     1
+}
+
+// What is wrong with a package name (§8.9.2): `org/name` or a bare name, each segment
+// `[a-z][a-z0-9_]*`, and no reserved org.
+@derive(Eq, Debug)
+pub type PackageNameFault {
+    NameOk
+    NameEmpty
+    // Each `-` made `_` gives a valid name, so the help can offer that name.
+    NameHyphen
+    NameBadSegment
+    NameTooManySegments
+    NameReservedOrg
+}
+
+pub fn package_name_segments(name: Str) -> List[Str] {
+    name.split("/")
+}
+
+pub fn is_reserved_org(org: Str) -> Bool {
+    org == "std" || org == "blink"
+}
+
+pub fn package_name_fault(name: Str) -> PackageNameFault {
+    if name == "" { return PackageNameFault.NameEmpty }
+    let segs = package_name_segments(name)
+    if segs.len() > 2 { return PackageNameFault.NameTooManySegments }
+    let mut all_ok = true
+    for seg in segs {
+        if validate_package_name(seg) == 0 { all_ok = false }
+    }
+    if !all_ok {
+        if name.contains("-") && package_name_fault(name.replace("-", "_")) == PackageNameFault.NameOk {
+            return PackageNameFault.NameHyphen
+        }
+        return PackageNameFault.NameBadSegment
+    }
+    if segs.len() == 2 && is_reserved_org(segs.get(0).unwrap()) {
+        return PackageNameFault.NameReservedOrg
+    }
+    PackageNameFault.NameOk
+}
+
+// The segment after the last `/`: the file stem of the package's entry and the qualifier of
+// an import of it.
+pub fn package_name_stem(name: Str) -> Str {
+    let segs = package_name_segments(name)
+    segs.get(segs.len() - 1) ?? name
+}
+
+pub fn package_name_has_org(name: Str) -> Bool {
+    package_name_segments(name).len() == 2
+}
+
+// ── Dependency name faults ──────────────────────────────────────
+// The resolver records each one, and the toolchain reports it at the key of the consumer
+// (§8.9.8). A bare name is E1011; any other key that is not the declared name is E1026.
+@derive(Eq, Debug)
+pub type DepNameFaultKind {
+    DepNameBare
+    DepNameMismatch
+}
+
+pub type DepNameFault {
+    kind: DepNameFaultKind
+    // The dependency key as the consumer writes it.
+    key: Str
+    // The [package].name that the dependency declares.
+    declared: Str
+    // The blink.toml that holds the key.
+    consumer: Str
+    // The path as the consumer writes it, or the git URL.
+    source: Str
+    // "tag v1", or "" for a path dependency.
+    git_ref: Str
+    // The blink.toml of the dependency, and the 1-based place of its name value.
+    dep_manifest: Str
+    name_line: Int
+    name_col: Int
+}
+
+pub let mut dep_name_faults: List[DepNameFault] = []
+
+// The fault of a dependency entry whose package declares `declared`. A bare name comes first:
+// the spec reports E1011 and not E1026 for it.
+pub fn dep_name_fault_kind(key: Str, declared: Str) -> Option[DepNameFaultKind] {
+    if !package_name_has_org(declared) { return Some(DepNameFaultKind.DepNameBare) }
+    if key != declared { return Some(DepNameFaultKind.DepNameMismatch) }
+    None
+}
+
+// Checks the key of a dependency against the name that its manifest declares, from the copy on
+// disk (§8.9.2). A resolver calls it right after manifest_load of the dependency. Records the
+// fault and returns 1 on a fault.
+pub fn check_dep_name(key: Str, consumer: Str, source: Str, git_ref: Str, dep_manifest: Str) -> Int ! State, IO {
+    // A bare key is not checked, as before, until the loader rejects it (see dep_key_is_accepted).
+    if !package_name_has_org(key) { return 0 }
+    match dep_name_fault_kind(key, manifest_name) {
+        Some(kind) => {
+            let f = DepNameFault { kind: kind, key: key, declared: manifest_name, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: dep_manifest, name_line: manifest_name_line, name_col: manifest_name_col }
+            dep_name_faults.push(f)
+            if manifest_print_warnings { io.eprintln(dep_name_fault_line(f)) }
+            1
+        }
+        None => 0
+    }
+}
+
+// One line for a caller that does not report through diag.
+pub fn dep_name_fault_line(f: DepNameFault) -> Str {
+    match f.kind {
+        DepNameFaultKind.DepNameBare => "error[E1011]: the dependency at '{f.source}' has the bare name '{f.declared}'; a dependency's [package].name must be org/name"
+        DepNameFaultKind.DepNameMismatch => "error[E1026]: dependency key '{f.key}' is not the package name '{f.declared}'"
+    }
 }
 
 fn is_known_section(name: Str) -> Int {
@@ -234,6 +358,14 @@ pub fn load_package() -> Int ! State, IO {
 
     manifest_name = toml_get("package.name")
     manifest_version = toml_get("package.version")
+    match toml_keys.index_of("package.name") {
+        Some(i) => {
+            let span = toml_value_spans.get(i).unwrap()
+            manifest_name_line = span.line
+            manifest_name_col = span.col
+        }
+        None => {}
+    }
 
     if manifest_name == "" {
         io.eprintln("error: package name must not be empty")
@@ -243,8 +375,11 @@ pub fn load_package() -> Int ! State, IO {
         io.eprintln("error: package version must not be empty")
         return 1
     }
-    if validate_package_name(manifest_name) == 0 {
-        io.eprintln("error[E1011]: package name '{manifest_name}' is invalid — must match [a-z][a-z0-9_]* (no hyphens, no dots, no uppercase)")
+    if package_name_fault(manifest_name) != PackageNameFault.NameOk {
+        // The issue list carries this fault for a caller that reports through diag.
+        if manifest_print_warnings {
+            io.eprintln("error[E1011]: package name '{manifest_name}' is invalid — each segment of `org/name` must match [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved")
+        }
         return 1
     }
 
@@ -371,6 +506,12 @@ pub fn load_deps(prefix: Str, is_dev: Int) -> Int ! State, IO {
             }
         }
 
+        if !dep_key_is_accepted(name) {
+            if manifest_print_warnings {
+                io.eprintln("error[E1011]: dependency key '{name}' is invalid — it must be `org/name`, each segment must match [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved")
+            }
+            return 1
+        }
         if source_count == 0 {
             io.eprintln("error: dependency '{name}' has no source (need version, git, or path)")
             return 1
@@ -843,6 +984,90 @@ fn sort_issues() {
     }
 }
 
+// The span of the first `/` in the text of span, one byte wide. A key or a header is on one line.
+fn slash_span(content: Str, span: TomlSpan) -> Option[TomlSpan] {
+    let mut b = span.start_byte
+    while b < span.end_byte {
+        if content.byte_at(b) == 47 { // '/'
+            let col = span.col + (b - span.start_byte)
+            return Some(TomlSpan { line: span.line, col: col, end_line: span.line, end_col: col + 1, start_byte: b, end_byte: b + 1 })
+        }
+        b = b + 1
+    }
+    None
+}
+
+// The token that names dependency `name` of section: the key of the inline form, else the
+// [header] of the table form, else the first dotted key below it.
+fn dep_key_span(section: Str, name: Str) -> Option[TomlSpan] {
+    let base = "{section}.{name}"
+    match toml_keys.index_of(base) {
+        Some(i) => return toml_key_spans.get(i)
+        None => {}
+    }
+    let mut h = 0
+    while h < toml_headers.len() {
+        if toml_headers.get(h).unwrap() == base { return toml_header_spans.get(h) }
+        h = h + 1
+    }
+    let mut i = 0
+    while i < toml_keys.len() {
+        if toml_keys.get(i).unwrap().starts_with("{base}.") { return toml_key_spans.get(i) }
+        i = i + 1
+    }
+    None
+}
+
+// E1011 at [package].name and at each dependency key, and E1024 at a bare key that holds `/`.
+// They come before the load fails on a bad name, so every one is reported (§8.9.8).
+fn collect_name_issues(content: Str) {
+    match toml_keys.index_of("package.name") {
+        Some(i) => {
+            let span = toml_value_spans.get(i).unwrap()
+            let is_string = toml_types.get(i).unwrap() == TOML_STRING
+            let name = if is_string { toml_values.get(i).unwrap() } else { content.byte_slice(span.start_byte, span.end_byte) }
+            if !is_string || package_name_fault(name) != PackageNameFault.NameOk {
+                manifest_issues.push(make_issue(ManifestIssueKind.InvalidPackageName, "package", name, "", None, span))
+            }
+        }
+        None => {}
+    }
+    for section in ["dependencies", "dev-dependencies"] {
+        collect_dep_names(section)
+        for name in tmp_dep_names {
+            let span = match dep_key_span(section, name) {
+                Some(sp) => sp
+                None => continue
+            }
+            let text = content.byte_slice(span.start_byte, span.end_byte)
+            if name.contains("/") && !text.contains("\"") {
+                match slash_span(content, span) {
+                    Some(sl) => {
+                        manifest_issues.push(make_issue(ManifestIssueKind.BareKeyHoldsSlash, section, name, "", None, sl))
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            if !dep_key_is_accepted(name) {
+                manifest_issues.push(make_issue(ManifestIssueKind.InvalidPackageName, section, name, "", None, span))
+            }
+        }
+    }
+    tmp_dep_names = []
+}
+
+// A dependency key names a package that others import, so it takes an org (§8.9.2).
+pub fn dep_key_is_valid(name: Str) -> Bool {
+    package_name_fault(name) == PackageNameFault.NameOk && package_name_has_org(name)
+}
+
+// The pinned compiler still builds fixtures with bare keys, so the loader takes a bare key as
+// before until a later pin can reject it; only a key with an org is held to the rule.
+pub fn dep_key_is_accepted(name: Str) -> Bool {
+    !name.contains("/") || dep_key_is_valid(name)
+}
+
 fn collect_manifest_issues(content: Str) {
     collect_lint_issues(content)
     collect_section_issues()
@@ -873,18 +1098,21 @@ pub fn manifest_load(path: Str) -> Int ! State, FS.Read, IO {
         return 1
     }
 
-    let pkg_result = load_package()
-    if pkg_result != 0 {
-        return 1
+    collect_name_issues(content)
+    let mut failed = load_package() != 0
+    if !failed { failed = load_deps("dependencies", 0) != 0 }
+    if !failed { failed = load_deps("dev-dependencies", 1) != 0 }
+    for issue in manifest_issues {
+        if issue.kind == ManifestIssueKind.BareKeyHoldsSlash {
+            if manifest_print_warnings && !failed {
+                io.eprintln("error[E1024]: a bare key cannot hold '/' in {path}; quote the key: \"{issue.key}\"")
+            }
+            failed = true
+        }
     }
-
-    let dep_result = load_deps("dependencies", 0)
-    if dep_result != 0 {
-        return 1
-    }
-
-    let dev_dep_result = load_deps("dev-dependencies", 1)
-    if dev_dep_result != 0 {
+    if failed {
+        // A caller that reports through diag reports every issue, not only the first fault.
+        collect_manifest_issues(content)
         return 1
     }
 

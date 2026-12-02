@@ -8,7 +8,7 @@ import std.path.{path_join}
 import std.str.{str_trim_right}
 import std.list.{list_any}
 import std.fs.{FileKind, FsErrorExt}
-import pkg.manifest.{manifest_load, manifest_name, manifest_version, cap_required, manifest_dep_count, manifest_get_dep_name, dep_paths, dep_git_urls, dep_git_tags, manifest_get_dep_source}
+import pkg.manifest.{manifest_load, manifest_name, dep_name_faults, check_dep_name, manifest_version, cap_required, manifest_dep_count, manifest_get_dep_name, dep_paths, dep_git_urls, dep_git_tags, manifest_get_dep_source}
 import pkg.lockfile.{lockfile_clear, lockfile_set_metadata, lockfile_add_pkg, lockfile_write}
 import pkg.gitdeps.{git_fetch, git_get_checkout_path, git_get_commit, git_get_content_hash}
 
@@ -26,6 +26,7 @@ let mut git_visited: List[Str] = []
 // ── Clear ───────────────────────────────────────────────────────
 
 pub fn resolver_clear() ! State {
+    dep_name_faults = []
     res_names = []
     res_versions = []
     res_sources = []
@@ -97,7 +98,7 @@ fn canonicalize_path(p: Str) -> Str ! Process.Spawn {
 // pkg_name/pkg_version copy manifest_load's results; nothing is saved or
 // restored, but the analyzer reads a `let local = global` copy as a save.
 @allow(IncompleteStateRestore)
-fn process_path_dep(name: Str, dep_path: Str, base_dir: Str) -> Int ! FS.Read, IO, Process.Spawn, Env.Read {
+fn process_path_dep(name: Str, dep_path: Str, base_dir: Str) -> Int ! State, FS.Read, IO, Process.Spawn, Env.Read {
     let full_path = path_join(base_dir, dep_path)
     let canon_path = canonicalize_path(full_path)
 
@@ -140,6 +141,9 @@ fn process_path_dep(name: Str, dep_path: Str, base_dir: Str) -> Int ! FS.Read, I
         io.eprintln("error: failed to load manifest for '{name}'")
         return 1
     }
+    if check_dep_name(name, path_join(base_dir, "blink.toml"), dep_path, "", manifest_path) != 0 {
+        return 1
+    }
 
     let pkg_name = manifest_name
     let pkg_version = manifest_version
@@ -179,7 +183,7 @@ fn process_path_dep(name: Str, dep_path: Str, base_dir: Str) -> Int ! FS.Read, I
                 return 1
             }
         } else if src == "git" {
-            let rc = process_git_dep(sub_names.get(j).unwrap(), sub_git_urls.get(j).unwrap(), sub_git_tags.get(j).unwrap())
+            let rc = process_git_dep(sub_names.get(j).unwrap(), sub_git_urls.get(j).unwrap(), sub_git_tags.get(j).unwrap(), manifest_path)
             if rc != 0 {
                 return 1
             }
@@ -195,7 +199,7 @@ fn process_path_dep(name: Str, dep_path: Str, base_dir: Str) -> Int ! FS.Read, I
 // pkg_name/pkg_version copy manifest_load's results; nothing is saved or
 // restored, but the analyzer reads a `let local = global` copy as a save.
 @allow(IncompleteStateRestore)
-fn process_git_dep(name: Str, url: Str, tag: Str) -> Int ! IO, FS.Read, Process.Spawn, Env.Read {
+fn process_git_dep(name: Str, url: Str, tag: Str, consumer: Str) -> Int ! State, IO, FS.Read, Process.Spawn, Env.Read {
     let mut effective_tag = tag
     if effective_tag == "" {
         effective_tag = "HEAD"
@@ -231,6 +235,10 @@ fn process_git_dep(name: Str, url: Str, tag: Str) -> Int ! IO, FS.Read, Process.
     let load_rc = manifest_load(manifest_path)
     if load_rc != 0 {
         io.eprintln("error: failed to load manifest for git dependency '{name}'")
+        return 1
+    }
+    let git_ref = if tag == "" { "" } else { "tag {tag}" }
+    if check_dep_name(name, consumer, url, git_ref, manifest_path) != 0 {
         return 1
     }
 
@@ -271,7 +279,7 @@ fn process_git_dep(name: Str, url: Str, tag: Str) -> Int ! IO, FS.Read, Process.
                 return 1
             }
         } else if src == "git" {
-            let rc = process_git_dep(sub_names.get(j).unwrap(), sub_git_urls.get(j).unwrap(), sub_git_tags.get(j).unwrap())
+            let rc = process_git_dep(sub_names.get(j).unwrap(), sub_git_urls.get(j).unwrap(), sub_git_tags.get(j).unwrap(), manifest_path)
             if rc != 0 {
                 return 1
             }
@@ -309,25 +317,27 @@ pub fn resolve(project_root: Str) -> Int ! State, IO, FS.Read, Process.Spawn, En
         i = i + 1
     }
 
-    // Process each dependency
+    // Process each dependency. After a name fault the walk goes on to the next root entry, so
+    // one run reports the name fault of each entry.
+    let mut failed = false
     let mut j = 0
     while j < dep_count {
         let src = local_sources.get(j).unwrap()
+        let faults_before = dep_name_faults.len()
+        let mut rc = 0
         if src == "path" {
-            let rc = process_path_dep(local_names.get(j).unwrap(), local_paths.get(j).unwrap(), project_root)
-            if rc != 0 {
-                return 1
-            }
+            rc = process_path_dep(local_names.get(j).unwrap(), local_paths.get(j).unwrap(), project_root)
         } else if src == "git" {
-            let rc = process_git_dep(local_names.get(j).unwrap(), local_git_urls.get(j).unwrap(), local_git_tags.get(j).unwrap())
-            if rc != 0 {
-                return 1
-            }
+            rc = process_git_dep(local_names.get(j).unwrap(), local_git_urls.get(j).unwrap(), local_git_tags.get(j).unwrap(), root_manifest)
+        }
+        if rc != 0 {
+            if dep_name_faults.len() == faults_before { return 1 }
+            failed = true
         }
         j = j + 1
     }
 
-    0
+    if failed { 1 } else { 0 }
 }
 
 // ── Resolve + write lockfile ────────────────────────────────────

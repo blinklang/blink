@@ -1,0 +1,199 @@
+// A dependency named `org/name` is imported as `import org.name` (spec 10.5). The entry is
+// `<root>/src/<name>.bl`, a longer path names a file under `src/`, a local file shadows only
+// through the full path, a bare import finds local code only and its E1200 help names each
+// declared dependency with that last segment, and no blink.toml entry overrides the stdlib.
+
+import compiler.{compile_to_program, loaded_inputs}
+import typecheck.{TypeCheck, check_types}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import std.process.{ProcessResult}
+import lexer.{Lex}
+import parser.{Parse}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn diag_lines() -> Str {
+    diag_entries.map(fn(d) { "{d.line}:{d.col}: {d.code} {d.message} | {d.help}" }).join("\n")
+}
+
+fn loaded(suffix: Str) -> Bool {
+    loaded_inputs.files.any(fn(f) { f.ends_with(suffix) })
+}
+
+// An app at `dir` with one locked path dependency per (name, subdir) pair.
+fn app(dir: Str, deps: List[(Str, Str)], main: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src")
+    let mut toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    let mut lock = "[metadata]\nlockfile-version = 1\n"
+    for (name, sub) in deps {
+        toml = toml.concat("\"{name}\" = \{ path = \"deps/{sub}\" \}\n")
+        lock = lock.concat("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\nsource = \"path:{dir}/deps/{sub}\"\nhash = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n")
+    }
+    fs.write("{dir}/blink.toml", toml).unwrap()
+    fs.write("{dir}/blink.lock", lock).unwrap()
+    fs.write("{dir}/src/main.bl", main).unwrap()
+}
+
+fn dep(dir: Str, sub: Str, name: Str, stem: Str, body: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/deps/{sub}/src")
+    fs.write("{dir}/deps/{sub}/blink.toml", "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/deps/{sub}/src/{stem}.bl", body).unwrap()
+}
+
+fn compile(dir: Str) ! State, Lex, Parse, Diag, FS.Read, Env.Exit, Env.Read, IO {
+    init_embedded_stdlib()
+    diag_reset()
+    let _ = compile_to_program("{dir}/src/main.bl", 1)
+}
+
+test "import org.name loads src/<name>.bl of the dependency" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_entry.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json")], "import acme.json\n\nfn main() \{\n    io.println(json.parse())\n}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        compile(dir)
+        let ok = diag_entries.len() == 0
+        let lines = diag_lines()
+        let entry = loaded("/deps/json/src/json.bl")
+        let _ = sh("rm -rf {dir}")
+        assert(ok, lines)
+        assert(entry, loaded_inputs.files.join("\n"))
+    }
+}
+
+test "import org.name.sub loads src/sub.bl of the dependency" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_sub.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json")], "import acme.json.lexer\n\nfn main() \{\n    io.println(lexer.lex())\n}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        fs.write("{dir}/deps/json/src/lexer.bl", "pub fn lex() -> Str \{ \"lex\" \}\n").unwrap()
+        compile(dir)
+        let ok = diag_entries.len() == 0
+        let lines = diag_lines()
+        let sub = loaded("/deps/json/src/lexer.bl")
+        let _ = sh("rm -rf {dir}")
+        assert(ok, lines)
+        assert(sub, loaded_inputs.files.join("\n"))
+    }
+}
+
+test "a missing entry names src/<last segment>.bl" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_no_entry.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json")], "import acme.json\n\nfn main() \{\}\n")
+        dep(dir, "json", "acme/json", "other", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        compile(dir)
+        let lines = diag_lines()
+        let found = diag_entries.any(fn(d) { d.code == "E1009" && d.message.contains("/deps/json/src/json.bl") })
+        let _ = sh("rm -rf {dir}")
+        assert(found, lines)
+    }
+}
+
+test "a local file at the full path shadows the dependency with W1000 on the package name" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_shadow.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json")], "import acme.json\n\nfn main() \{\n    io.println(json.parse())\n}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        let _ = sh("mkdir -p {dir}/src/acme")
+        fs.write("{dir}/src/acme/json.bl", "pub fn parse() -> Str \{ \"local\" \}\n").unwrap()
+        compile(dir)
+        let lines = diag_lines()
+        let w = diag_entries.find(fn(d) { d.code == "W1000" })
+        let local = loaded("/src/acme/json.bl")
+        let remote = loaded("/deps/json/src/json.bl")
+        let _ = sh("rm -rf {dir}")
+        assert(local, lines)
+        assert(!remote, loaded_inputs.files.join("\n"))
+        match w {
+            Some(d) => {
+                assert(d.file.ends_with("src/acme/json.bl"), lines)
+                assert_eq(d.notes, ["shadows package `acme/json` from blink.toml"])
+            }
+            None => assert(false, lines)
+        }
+    }
+}
+
+test "a local file with only the last segment does not shadow the dependency" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_no_shadow.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json")], "import acme.json\nimport json as mine\n\nfn main() \{\n    io.println(json.parse())\n    io.println(mine.parse())\n}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        fs.write("{dir}/src/json.bl", "pub fn parse() -> Str \{ \"local\" \}\n").unwrap()
+        compile(dir)
+        let ok = diag_entries.len() == 0
+        let lines = diag_lines()
+        let local = loaded("/src/json.bl")
+        let remote = loaded("/deps/json/src/json.bl")
+        let _ = sh("rm -rf {dir}")
+        assert(ok, lines)
+        assert(local && remote, loaded_inputs.files.join("\n"))
+    }
+}
+
+test "a bare import does not find a dependency and its E1200 help names each match" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_bare.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json"), ("zed/json", "zjson"), ("acme/http", "http")], "import json\n\nfn main() \{\}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        dep(dir, "zjson", "zed/json", "json", "pub fn parse() -> Str \{ \"zed\" \}\n")
+        dep(dir, "http", "acme/http", "http", "pub fn get() -> Str \{ \"get\" \}\n")
+        compile(dir)
+        let lines = diag_lines()
+        let e = diag_entries.find(fn(d) { d.code == "E1200" })
+        let remote = loaded("/src/json.bl")
+        let _ = sh("rm -rf {dir}")
+        assert(!remote, loaded_inputs.files.join("\n"))
+        match e {
+            Some(d) => {
+                assert(d.help.contains("did you mean `import acme.json`? blink.toml declares the dependency `acme/json`"), lines)
+                assert(d.help.contains("did you mean `import zed.json`? blink.toml declares the dependency `zed/json`"), lines)
+                assert(!d.help.contains("acme.http"), lines)
+            }
+            None => assert(false, lines)
+        }
+    }
+}
+
+test "two dependencies with one last segment give E1005 with an as alias" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_two_json.XXXXXX").out.trim()
+        app(dir, [("acme/json", "json"), ("zed/json", "zjson")], "import acme.json\nimport zed.json\n\nfn main() \{\n    io.println(json.parse())\n}\n")
+        dep(dir, "json", "acme/json", "json", "pub fn parse() -> Str \{ \"acme\" \}\n")
+        dep(dir, "zjson", "zed/json", "json", "pub fn parse() -> Str \{ \"zed\" \}\n")
+        init_embedded_stdlib()
+        diag_reset()
+        with handler TypeCheck {} {
+            check_types(compile_to_program("{dir}/src/main.bl", 1))
+        }
+        let lines = diag_lines()
+        let e = diag_entries.find(fn(d) { d.code == "E1005" })
+        let _ = sh("rm -rf {dir}")
+        match e {
+            Some(d) => {
+                assert_eq(d.line, 2)
+                assert(d.message.contains("the qualifier `json` is imported twice"), lines)
+                assert(d.help.contains("import zed.json as "), lines)
+            }
+            None => assert(false, lines)
+        }
+    }
+}
+
+test "a std key in blink.toml does not override the bundled stdlib" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_org_name_std.XXXXXX").out.trim()
+        app(dir, [("std/sb", "sb")], "import std.sb\n\nfn main() \{\}\n")
+        dep(dir, "sb", "std/sb", "sb", "pub fn fake() -> Int \{ 1 \}\n")
+        compile(dir)
+        let remote = loaded("/deps/sb/src/sb.bl")
+        let bundled = loaded_inputs.files.any(fn(f) { f == "<embedded:std/sb>" || f.ends_with("/lib/std/sb.bl") })
+        let _ = sh("rm -rf {dir}")
+        assert(!remote, loaded_inputs.files.join("\n"))
+        assert(bundled, loaded_inputs.files.join("\n"))
+    }
+}

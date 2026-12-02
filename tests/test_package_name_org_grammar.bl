@@ -1,0 +1,140 @@
+// A `[package].name` is `org/name` or a bare name (spec 8.9.8 Package names). Each segment
+// matches `[a-z][a-z0-9_]*`, a name has at most two segments, and the orgs `std` and `blink`
+// are reserved. A dependency key must be `org/name`, but the loader still takes a bare key as
+// before while the pinned compiler builds fixtures that use one. An unquoted dependency key
+// that holds `/` is a TOML syntax fault (E1024), not a name fault.
+
+import pkg.manifest.{manifest_load, manifest_print_warnings, manifest_issues, ManifestIssue, ManifestIssueKind, PackageNameFault, package_name_fault, package_name_stem, package_name_has_org, dep_key_is_valid, dep_key_is_accepted}
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn load(toml: Str) -> Int ! FS.Read, IO, FS.Write, Process.Spawn {
+    manifest_print_warnings = false
+    let dir = sh("mktemp -d /tmp/blink_pkg_org_grammar.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", toml).unwrap()
+    let rc = manifest_load("{dir}/blink.toml")
+    let _ = sh("rm -rf {dir}")
+    rc
+}
+
+fn only_issue() -> ManifestIssue {
+    assert_eq(manifest_issues.len(), 1)
+    manifest_issues.get(0).unwrap()
+}
+
+test "org/name and bare names with valid segments are accepted" {
+    assert_eq(package_name_fault("acme/json"), PackageNameFault.NameOk)
+    assert_eq(package_name_fault("json"), PackageNameFault.NameOk)
+    assert_eq(package_name_fault("a1/b_2"), PackageNameFault.NameOk)
+}
+
+test "a hyphen in a segment is its own fault" {
+    assert_eq(package_name_fault("acme/web-framework"), PackageNameFault.NameHyphen)
+    assert_eq(package_name_fault("my-app"), PackageNameFault.NameHyphen)
+}
+
+test "a segment that breaks the pattern is a bad segment" {
+    assert_eq(package_name_fault("Acme/json"), PackageNameFault.NameBadSegment)
+    assert_eq(package_name_fault("acme/1json"), PackageNameFault.NameBadSegment)
+    assert_eq(package_name_fault("acme/"), PackageNameFault.NameBadSegment)
+    assert_eq(package_name_fault("/json"), PackageNameFault.NameBadSegment)
+    assert_eq(package_name_fault("acme.json"), PackageNameFault.NameBadSegment)
+}
+
+test "a name has at most two segments" {
+    assert_eq(package_name_fault("a/b/c"), PackageNameFault.NameTooManySegments)
+}
+
+test "the orgs std and blink are reserved" {
+    assert_eq(package_name_fault("std/json"), PackageNameFault.NameReservedOrg)
+    assert_eq(package_name_fault("blink/json"), PackageNameFault.NameReservedOrg)
+}
+
+test "the empty name is its own fault" {
+    assert_eq(package_name_fault(""), PackageNameFault.NameEmpty)
+}
+
+test "the file stem of a name is its last segment" {
+    assert_eq(package_name_stem("acme/json"), "json")
+    assert_eq(package_name_stem("json"), "json")
+    assert(package_name_has_org("acme/json"))
+    assert(!package_name_has_org("json"))
+}
+
+test "a dependency key must be org/name" {
+    assert(dep_key_is_valid("acme/json"))
+    assert(!dep_key_is_valid("json"))
+    assert(!dep_key_is_valid("std/json"))
+    assert(!dep_key_is_valid("acme/web-framework"))
+}
+
+test "a hyphen in the package name is an issue on the value" {
+    assert(load("[package]\nname = \"acme/web-framework\"\nversion = \"0.1.0\"\n") != 0)
+    let i = only_issue()
+    assert_eq(i.kind, ManifestIssueKind.InvalidPackageName)
+    assert_eq(i.section, "package")
+    assert_eq(i.key, "acme/web-framework")
+    assert_eq(i.line, 2)
+    assert_eq(i.col, 8)
+    assert_eq(i.end_col, 28)
+}
+
+test "a reserved org in the package name is an issue" {
+    assert(load("[package]\nname = \"std/json\"\nversion = \"0.1.0\"\n") != 0)
+    let i = only_issue()
+    assert_eq(i.kind, ManifestIssueKind.InvalidPackageName)
+    assert_eq(i.key, "std/json")
+}
+
+test "an org/name package name loads" {
+    assert_eq(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n"), 0)
+    assert_eq(manifest_issues.len(), 0)
+}
+
+test "the loader still takes a bare dependency key and holds an org key to the rule" {
+    assert(dep_key_is_accepted("json"))
+    assert(dep_key_is_accepted("my-lib"))
+    assert(dep_key_is_accepted("acme/json"))
+    assert(!dep_key_is_accepted("acme/web-framework"))
+    assert(!dep_key_is_accepted("std/json"))
+}
+
+test "a bare dependency key loads with no issue" {
+    assert_eq(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\njson = \{ path = \"../json\" \}\n"), 0)
+    assert_eq(manifest_issues.len(), 0)
+}
+
+test "an org dependency key with a hyphen is an issue on the key" {
+    assert(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/web-framework\" = \{ path = \"../json\" \}\n") != 0)
+    let i = only_issue()
+    assert_eq(i.kind, ManifestIssueKind.InvalidPackageName)
+    assert_eq(i.section, "dependencies")
+    assert_eq(i.key, "acme/web-framework")
+    assert_eq(i.line, 6)
+    assert_eq(i.col, 1)
+}
+
+test "a reserved org in a dependency key is an issue" {
+    assert(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"blink/json\" = \{ path = \"../json\" \}\n") != 0)
+    let i = only_issue()
+    assert_eq(i.kind, ManifestIssueKind.InvalidPackageName)
+    assert_eq(i.key, "blink/json")
+}
+
+test "a quoted org/name dependency key loads" {
+    assert_eq(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"zed/json\" = \{ path = \"../json\" \}\n"), 0)
+    assert_eq(manifest_issues.len(), 0)
+}
+
+test "an unquoted dependency key that holds a slash is a TOML syntax issue on the slash" {
+    assert(load("[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\nzed/json = \{ path = \"../json\" \}\n") != 0)
+    let i = only_issue()
+    assert_eq(i.kind, ManifestIssueKind.BareKeyHoldsSlash)
+    assert_eq(i.key, "zed/json")
+    assert_eq(i.line, 6)
+    assert_eq(i.col, 4)
+    assert_eq(i.end_col, 5)
+}
