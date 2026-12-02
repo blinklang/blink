@@ -43,6 +43,10 @@ pub let mut lint_levels: List[Str] = []
 // the print off and report the list itself, once.
 pub let mut manifest_warnings: List[Str] = []
 pub let mut manifest_print_warnings = true
+// The name and key errors (E1011, E1024, E1026) print on stderr unless a caller turns this
+// off. They are errors, not warnings, so the warning switch does not hide them; a caller that
+// reports them from manifest_issues and dep_name_faults turns this off.
+pub let mut manifest_print_name_errors = true
 
 // ── Issues from the last load ───────────────────────────────────
 // The compiler maps each kind to its diagnostic code. The span is the token the spec names
@@ -257,17 +261,36 @@ pub fn dep_name_fault_kind(key: Str, declared: Str) -> Option[DepNameFaultKind] 
     None
 }
 
+// The [package].name of a dependency and where its manifest declares it. A resolver keeps
+// one for each package it has loaded, to check a later key for that package without a load.
+pub type DeclaredName {
+    name: Str
+    manifest: Str
+    line: Int
+    col: Int
+}
+
+// The name of the manifest that the last manifest_load read from `manifest`.
+pub fn declared_name_of_load(manifest: Str) -> DeclaredName ! State {
+    DeclaredName { name: manifest_name, manifest: manifest, line: manifest_name_line, col: manifest_name_col }
+}
+
 // Checks the key of a dependency against the name that its manifest declares, from the copy on
 // disk (§8.9.2). A resolver calls it right after manifest_load of the dependency. Records the
 // fault and returns 1 on a fault.
 pub fn check_dep_name(key: Str, consumer: Str, source: Str, git_ref: Str, dep_manifest: Str) -> Int ! State, IO {
+    check_dep_key(key, consumer, source, git_ref, declared_name_of_load(dep_manifest))
+}
+
+// check_dep_name against a name that a resolver kept from an earlier load.
+pub fn check_dep_key(key: Str, consumer: Str, source: Str, git_ref: Str, d: DeclaredName) -> Int ! State, IO {
     // A bare key is not checked, as before, until the loader rejects it (see dep_key_is_accepted).
     if !package_name_has_org(key) { return 0 }
-    match dep_name_fault_kind(key, manifest_name) {
+    match dep_name_fault_kind(key, d.name) {
         Some(kind) => {
-            let f = DepNameFault { kind: kind, key: key, declared: manifest_name, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: dep_manifest, name_line: manifest_name_line, name_col: manifest_name_col }
+            let f = DepNameFault { kind: kind, key: key, declared: d.name, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: d.manifest, name_line: d.line, name_col: d.col }
             dep_name_faults.push(f)
-            if manifest_print_warnings { io.eprintln(dep_name_fault_line(f)) }
+            if manifest_print_name_errors { io.eprintln(dep_name_fault_line(f)) }
             1
         }
         None => 0
@@ -377,7 +400,7 @@ pub fn load_package() -> Int ! State, IO {
     }
     if package_name_fault(manifest_name) != PackageNameFault.NameOk {
         // The issue list carries this fault for a caller that reports through diag.
-        if manifest_print_warnings {
+        if manifest_print_name_errors {
             io.eprintln("error[E1011]: package name '{manifest_name}' is invalid — each segment of `org/name` must match [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved")
         }
         return 1
@@ -507,7 +530,7 @@ pub fn load_deps(prefix: Str, is_dev: Int) -> Int ! State, IO {
         }
 
         if !dep_key_is_accepted(name) {
-            if manifest_print_warnings {
+            if manifest_print_name_errors {
                 io.eprintln("error[E1011]: dependency key '{name}' is invalid — it must be `org/name`, each segment must match [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved")
             }
             return 1
@@ -1040,7 +1063,7 @@ fn collect_name_issues(content: Str) {
                 None => continue
             }
             let text = content.byte_slice(span.start_byte, span.end_byte)
-            if name.contains("/") && !text.contains("\"") {
+            if name.contains("/") && !key_text_is_quoted(text) {
                 match slash_span(content, span) {
                     Some(sl) => {
                         manifest_issues.push(make_issue(ManifestIssueKind.BareKeyHoldsSlash, section, name, "", None, sl))
@@ -1055,6 +1078,19 @@ fn collect_name_issues(content: Str) {
         }
     }
     tmp_dep_names = []
+}
+
+// Whether the `/` in the text of a dependency key's span, a key or a [header], sits inside a
+// basic ("...") or a literal ('...') TOML quote: a quote comes before the first `/`.
+pub fn key_text_is_quoted(text: Str) -> Bool {
+    let mut b = 0
+    while b < text.byte_len() {
+        let c = text.byte_at(b)
+        if c == 47 { return false }
+        if c == 34 || c == 39 { return true }
+        b = b + 1
+    }
+    false
 }
 
 // A dependency key names a package that others import, so it takes an org (§8.9.2).
@@ -1104,7 +1140,7 @@ pub fn manifest_load(path: Str) -> Int ! State, FS.Read, IO {
     if !failed { failed = load_deps("dev-dependencies", 1) != 0 }
     for issue in manifest_issues {
         if issue.kind == ManifestIssueKind.BareKeyHoldsSlash {
-            if manifest_print_warnings && !failed {
+            if manifest_print_name_errors && !failed {
                 io.eprintln("error[E1024]: a bare key cannot hold '/' in {path}; quote the key: \"{issue.key}\"")
             }
             failed = true

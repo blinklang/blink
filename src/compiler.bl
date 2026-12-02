@@ -18,7 +18,7 @@ import diagnostics.{
 import pkg.lockfile.{lockfile_load, lockfile_clear, lockfile_find_pkg, lockfile_pkg_count, lock_pkg_sources, lock_pkg_names, lock_pkg_versions}
 import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_issues, ManifestIssueKind, validate_package_name}
 import std.path.{path_join, path_dirname, path_parent, path_basename, path_stem}
-import std.toml.{toml_read_value, toml_parse_doc, TomlEntry, TOML_STRING, TOML_INLINE_TABLE}
+import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TOML_STRING, TOML_INLINE_TABLE}
 import comment_attach.{attach_comments_pass}
 import limit_values.{limit_kind_named, limit_key_help}
 import audit_records.{audit_records_parse, audit_records_empty, AuditRecords}
@@ -206,8 +206,9 @@ fn note_lock_native_deps() ! Diag.Report, FS.Read, Env.Read {
                 continue
             }
         }
-        let entries = toml_parse_doc(text).entries
-        let cause = manifest_load_error(entries)
+        let doc = toml_parse_doc(text)
+        let entries = doc.entries
+        let cause = manifest_load_error(text, doc)
         if cause != "" {
             report_config_unloaded_because(manifest, cause)
             continue
@@ -228,7 +229,8 @@ fn first_entry(entries: List[TomlEntry], key: Str) -> Option[TomlEntry] {
 // Why the manifest lib's manifest_load would not load a manifest with these entries, or ""
 // when it would: the checks of its [package] and of each [dependencies] and
 // [dev-dependencies] entry.
-fn manifest_load_error(entries: List[TomlEntry]) -> Str {
+fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
+    let entries = doc.entries
     let name = match first_entry(entries, "package.name") {
         Some(e) => e.value
         None => return "[package] section missing required field 'name'"
@@ -240,7 +242,7 @@ fn manifest_load_error(entries: List[TomlEntry]) -> Str {
     if name == "" { return "package name must not be empty" }
     if version == "" { return "package version must not be empty" }
     if !package_name_segments_ok(name) {
-        return "package name '{name}' is invalid — must be org/name or name, each part matching [a-z][a-z0-9_]* (no hyphens, no dots, no uppercase)"
+        return "package name '{name}' is invalid — must be org/name or name, each part matching [a-z][a-z0-9_]* (no hyphens, no dots, no uppercase), and the orgs `std` and `blink` are reserved"
     }
     for section in ["dependencies", "dev-dependencies"] {
         let prefix = "{section}."
@@ -251,6 +253,9 @@ fn manifest_load_error(entries: List[TomlEntry]) -> Str {
             if dep != "" && !names.contains(dep) { names.push(dep) }
         }
         for dep in names {
+            if dep.contains("/") && !(dep.split("/").len() == 2 && package_name_segments_ok(dep)) {
+                return "dependency key '{dep}' is invalid — must be org/name, each part matching [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved"
+            }
             let base = "{section}.{dep}"
             let mut sources = 0
             let mut sub_keys = true
@@ -270,14 +275,45 @@ fn manifest_load_error(entries: List[TomlEntry]) -> Str {
             if sources > 1 { return "dependency '{dep}' has multiple sources (must specify exactly one of: version, git, path)" }
         }
     }
+    // The manifest lib checks the key text after the [dependencies] checks.
+    for e in entries {
+        if is_dep_key(e.key) && key_text_holds_bare_slash(text.byte_slice(e.key_span.start_byte, e.key_span.end_byte)) {
+            return "a bare key cannot hold '/'; quote the key: \"{dep_name_of_key(e.key.byte_slice(e.key.byte_index_of(".", 0).unwrap() + 1, e.key.byte_len()))}\""
+        }
+    }
+    for h in doc.headers {
+        if is_dep_key(h.name) && key_text_holds_bare_slash(text.byte_slice(h.span.start_byte, h.span.end_byte)) {
+            return "a bare key cannot hold '/'; quote the key in [{h.name}]"
+        }
+    }
     ""
 }
 
-// Whether a package name is `org/name` or a bare name with valid parts (§8.9.2). The reserved
-// orgs are left to the manifest lib, which reports them with their own span.
+fn is_dep_key(key: Str) -> Bool {
+    key.starts_with("dependencies.") || key.starts_with("dev-dependencies.")
+}
+
+// A key or [header] text whose `/` comes before any TOML quote, `"` (34) or `'` (39). It
+// repeats the manifest lib's key_text_is_quoted, which the pinned compiler's lib does not have.
+fn key_text_holds_bare_slash(key_text: Str) -> Bool {
+    let mut b = 0
+    while b < key_text.byte_len() {
+        let c = key_text.byte_at(b)
+        if c == 47 { return true }
+        if c == 34 || c == 39 { return false }
+        b = b + 1
+    }
+    false
+}
+
+// Whether a package name is `org/name` or a bare name with valid parts and no reserved org
+// (§8.9.2). It repeats the manifest lib's package_name_fault, which the pinned compiler's
+// copy of the lib does not have.
 fn package_name_segments_ok(name: Str) -> Bool {
     let parts = name.split("/")
-    parts.len() <= 2 && parts.all(fn(p) { validate_package_name(p) != 0 })
+    if parts.len() > 2 || !parts.all(fn(p) { validate_package_name(p) != 0 }) { return false }
+    let org = if parts.len() == 2 { parts.get(0) ?? "" } else { "" }
+    org != "std" && org != "blink"
 }
 
 // The dependency name of a key under [dependencies], as the manifest lib reads it: a name can
@@ -2239,8 +2275,7 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     diag_source_file = entry_diag_file
     let imported_prog = parsed.program
     diag_register_file_range(parsed.first, parsed.end, display_path)
-    let dep_pkg = loaded_inputs.dep_file_pkgs.get(file_path) ?? ""
-    let mod_key = if dep_pkg != "" { tc_module_key_for_path(dep_module_path(dep_pkg, dep_src_root(dep_pkg), file_path)) } else { tc_module_key_for_path(dotted_path) }
+    let mod_key = module_key_of_file(dotted_path, file_path)
     let qualifier = leaf_module_name(dotted_path)
     reject_module_annotation(imported_prog, source, dotted_path)
     // Before collect_imports, whose loads push sources of their own.
@@ -2259,6 +2294,13 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     import_map_qualifiers.push(qualifier)
     diag_module_files.insert(mod_key, display_path)
     tc_record_module_package(mod_key, module_package_id(dotted_path, file_path))
+}
+
+// The module key of a file that an import of `dotted_path` found. A dependency's file takes
+// its key from the package path, since its import path is relative to the package's src/.
+fn module_key_of_file(dotted_path: Str, file_path: Str) -> Str ! State, Env.Read {
+    let dep_pkg = loaded_inputs.dep_file_pkgs.get(file_path) ?? ""
+    if dep_pkg != "" { tc_module_key_for_path(dep_module_path(dep_pkg, dep_src_root(dep_pkg), file_path)) } else { tc_module_key_for_path(dotted_path) }
 }
 
 // The package a loaded file belongs to: the bundled stdlib, one bundled package, or the
@@ -2319,8 +2361,9 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
             // The program's own file is loaded first and its declarations carry "__main__".
             target_mod = if file_path == (loaded_inputs.files.get(0) ?? "") { "__main__" } else { find_module_key(file_path) }
         }
+        // A file still in load, on the back edge of an import cycle, has no import_map entry yet.
         if target_mod == "" {
-            target_mod = tc_module_key_for_path(dotted_path)
+            target_mod = if file_path != "" && !is_pseudo { module_key_of_file(dotted_path, file_path) } else { tc_module_key_for_path(dotted_path) }
         }
         loaded_inputs.import_target_keys.insert("{current_import_module}|{dotted_path}", target_mod)
         let names_sl = node_args(imp_node)
