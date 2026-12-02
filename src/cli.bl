@@ -20,8 +20,8 @@ import pkg.audit.{audit_load_baseline, audit_check, audit_report}
 import pkg.lockfile.{lockfile_load}
 import pkg.manifest.{
     manifest_clear, manifest_load, manifest_has_dep, manifest_blink_version,
-    manifest_name, manifest_print_warnings, manifest_test_timeout, manifest_has_native_dep,
-    validate_package_name,
+    manifest_name, manifest_print_warnings, manifest_print_name_errors, manifest_test_timeout, manifest_has_native_dep,
+    validate_package_name, dep_key_is_accepted,
 }
 import pkg.resolver.{resolve_and_lock}
 import lexer.{Lex, lex}
@@ -48,6 +48,7 @@ import compiler.{
     loaded_inputs, import_map_nodes, embedded_get_source,
     collect_imports, inject_prelude, merge_programs,
     set_strict_struct_layout, tune_compiler_gc, apply_manifest_lints, quiet_manifest_lib,
+    report_manifest_load_failure, report_invalid_dep_key_arg, report_dep_name_faults, report_failed_dep_manifest,
     GraphNativeDep, package_of_node,
 }
 import cg.{Codegen, CgConfig, HeaderPreamble, ProgramFacts, generate, generate_archive_header, generate_types_header, generate_module_headers_from, generate_module_headers_with, header_preamble, generate_module_object_with, generate_module_chunks_with, program_facts, enumerate_program_modules, archive_unit_modules, module_instance_names, entry_unit_facts}
@@ -550,7 +551,7 @@ fn deps_unresolved() -> Bool ! FS.Read {
     lock_mt == -1 || toml_mt > lock_mt
 }
 
-fn ensure_deps_resolved() ! Env.Exit, FS.Read, IO, FS.Write, Process.Spawn, Time, Env.Read {
+fn ensure_deps_resolved() ! Diag.Report, Env.Exit, FS.Read, IO, FS.Write, Process.Spawn, Time, Env.Read {
     if !deps_resolved() {
         env.exit(1)
     }
@@ -558,19 +559,47 @@ fn ensure_deps_resolved() ! Env.Exit, FS.Read, IO, FS.Write, Process.Spawn, Time
 
 // Resolves the dependencies when blink.toml is newer than the lock. False when the resolve
 // failed, with the errors printed on stderr.
-fn deps_resolved() -> Bool ! IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
+fn deps_resolved() -> Bool ! Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
     if deps_unresolved() {
         io.eprintln("resolving dependencies...")
         // The compile that follows loads blink.toml again and reports its issues once. Those
         // of a dependency's manifest go unreported, as in a check with a lock, which never
         // loads those manifests.
-        let rc = resolve_and_lock(".", blink_cli_version)
-        if rc != 0 {
+        if resolve_reporting(".") != 0 {
             io.eprintln("error: dependency resolution failed")
             return false
         }
     }
     true
+}
+
+// resolve_and_lock, with each name fault of a dependency reported through diag at its key.
+fn resolve_reporting(root: Str) -> Int ! Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
+    let names_was = manifest_print_name_errors
+    manifest_print_name_errors = false
+    let rc = resolve_and_lock(root, blink_cli_version)
+    manifest_print_name_errors = names_was
+    if rc != 0 {
+        diag_reset()
+        if !report_dep_name_faults() { let _ = report_failed_dep_manifest() }
+        diag_flush()
+    }
+    rc
+}
+
+// Loads `manifest` with the name faults reported through diag, not printed by the lib.
+fn load_manifest_reporting(manifest: Str) -> Int ! Diag.Report, IO, FS.Read, Env.Read {
+    manifest_clear()
+    let names_was = manifest_print_name_errors
+    manifest_print_name_errors = false
+    let rc = manifest_load(manifest)
+    manifest_print_name_errors = names_was
+    if rc != 0 {
+        diag_reset()
+        report_manifest_load_failure(manifest)
+        diag_flush()
+    }
+    rc
 }
 
 // Source to a monomorphized program: everything both build shapes share. Err carries the
@@ -4196,8 +4225,21 @@ fn format_dep_value(dep_path_flag: Str, git_url_flag: Str, git_tag_flag: Str) ->
     ""
 }
 
+// A TOML key as written: bare when it holds only letters, digits, `_` and `-`, else quoted, as
+// for `"acme/json"` (spec 8.9.3).
+fn toml_key_text(key: Str) -> Str {
+    let mut i = 0
+    while i < key.byte_len() {
+        let c = key.byte_at(i)
+        let bare = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !bare { return "\"{key}\"" }
+        i = i + 1
+    }
+    if key == "" { "\"\"" } else { key }
+}
+
 fn insert_dep_line(content: Str, section: Str, dep_name: Str, dep_value: Str) -> Str {
-    let line = dep_name.concat(" = ").concat(dep_value).concat("\n")
+    let line = toml_key_text(dep_name).concat(" = ").concat(dep_value).concat("\n")
     if has_section(content, section) == 1 {
         let end = find_section_end(content, section)
         let before = content.byte_slice(0, end)
@@ -4216,12 +4258,14 @@ fn remove_dep_line(content: Str, dep_name: Str) -> Str {
             let line_len = i - line_start
             let line = content.byte_slice(line_start, line_start + line_len)
             let mut skip = 0
-            if line.starts_with(dep_name) {
-                let after_name_pos = dep_name.byte_len()
-                if after_name_pos < line.byte_len() {
-                    let ch = line.byte_at(after_name_pos)
-                    if ch == 61 || ch == 32 {
-                        skip = 1
+            for written in [dep_name, "\"{dep_name}\"", "'{dep_name}'"] {
+                if line.starts_with(written) {
+                    let after_name_pos = written.byte_len()
+                    if after_name_pos < line.byte_len() {
+                        let ch = line.byte_at(after_name_pos)
+                        if ch == 61 || ch == 32 {
+                            skip = 1
+                        }
                     }
                 }
             }
@@ -7838,20 +7882,12 @@ fn cmd_query(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Diag.Report, IO, FS.R
     io.println(query_answer(source_path, args_get(a, "layer"), args_has(a, "pub"), args_has(a, "pure"), args_get(a, "effect"), args_get(a, "module"), args_get(a, "fn")))
 }
 
-fn is_std_add_pkg(name: Str) -> Int {
-    if name.starts_with("std/") {
-        return 1
-    }
-    0
-}
-
 fn cmd_add(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, FS.Read, IO, Process.Spawn, Time, Env.Exit, Env.Read {
     let source_path = args_positional(a, 0)
     if source_path == "" {
         io.eprintln("error: blink add requires a package name")
-        io.eprintln("usage: blink add <pkg> --path <dir>")
-        io.eprintln("       blink add <pkg> --git <url> [--tag <tag>]")
-        io.eprintln("       blink add std/<pkg>  (stdlib packages)")
+        io.eprintln("usage: blink add <org/name> --path <dir>")
+        io.eprintln("       blink add <org/name> --git <url> [--tag <tag>]")
         env.exit(1)
     }
     let pkg_name = source_path
@@ -7860,8 +7896,14 @@ fn cmd_add(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, FS.Read, IO, Process
     let git_tag_flag = args_get(a, "tag")
     let dev_flag = if args_has(a, "dev") { 1 } else { 0 }
 
-    let is_std = is_std_add_pkg(pkg_name)
-    if dep_path_flag == "" && git_url_flag == "" && is_std == 0 {
+    // The key rule comes first: `std/<pkg>` names a bundled package, which no entry overrides.
+    if !dep_key_is_accepted(pkg_name) {
+        diag_reset()
+        report_invalid_dep_key_arg(pkg_name)
+        diag_flush()
+        env.exit(1)
+    }
+    if dep_path_flag == "" && git_url_flag == "" {
         io.eprintln("error: blink add requires --path or --git (registry not supported in v1)")
         env.exit(1)
     }
@@ -7872,9 +7914,7 @@ fn cmd_add(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, FS.Read, IO, Process
         env.exit(1)
     }
 
-    manifest_clear()
-    let load_rc = manifest_load(manifest)
-    if load_rc != 0 {
+    if load_manifest_reporting(manifest) != 0 {
         env.exit(1)
     }
     report_manifest_diagnostics(manifest)
@@ -7889,22 +7929,18 @@ fn cmd_add(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, FS.Read, IO, Process
         env.exit(1)
     }
 
-    let dep_val = if is_std == 1 { "\"0.1\"" } else { format_dep_value(dep_path_flag, git_url_flag, git_tag_flag) }
+    let dep_val = format_dep_value(dep_path_flag, git_url_flag, git_tag_flag)
     let content = read_to_edit(manifest)
-    let section = "dependencies"
-    if dev_flag == 1 {
-        let updated = insert_dep_line(content, "dev-dependencies", pkg_name, dep_val)
-        write_edited(manifest, updated)
-    } else {
-        let updated = insert_dep_line(content, section, pkg_name, dep_val)
-        write_edited(manifest, updated)
-    }
+    let section = if dev_flag == 1 { "dev-dependencies" } else { "dependencies" }
+    write_edited(manifest, insert_dep_line(content, section, pkg_name, dep_val))
 
-    let resolve_rc = resolve_and_lock(".", blink_cli_version)
-    if resolve_rc == 0 {
+    // The resolve reads the new entry from the file. When it fails, the file goes back as it
+    // was, and the lock was not written, so `blink add` writes nothing (spec 8.9.8).
+    if resolve_reporting(".") == 0 {
         io.println("added: {pkg_name}")
     } else {
-        io.println("error: dependency resolution failed after adding '{pkg_name}'")
+        write_edited(manifest, content)
+        io.eprintln("error: dependency resolution failed after adding '{pkg_name}'; blink.toml is unchanged")
         env.exit(1)
     }
 }
@@ -7913,35 +7949,37 @@ fn cmd_remove(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, FS.Read, IO, Proc
     let source_path = args_positional(a, 0)
     if source_path == "" {
         io.eprintln("error: blink remove requires a package name")
-        io.eprintln("usage: blink remove <pkg>")
+        io.eprintln("usage: blink remove <org/name>")
         env.exit(1)
     }
     let pkg_name = source_path
 
     let manifest = resolve_manifest_path()
     if manifest == "" {
-        io.println("error: no blink.toml found in current directory")
-        return
+        io.eprintln("error: no blink.toml found in current directory")
+        env.exit(1)
     }
 
-    manifest_clear()
-    let load_rc = manifest_load(manifest)
-    if load_rc != 0 {
-        return
+    if load_manifest_reporting(manifest) != 0 {
+        env.exit(1)
     }
     report_manifest_diagnostics(manifest)
 
     if manifest_has_dep(pkg_name) == 0 {
-        io.println("error: dependency '{pkg_name}' not found in {manifest}")
-        return
+        io.eprintln("error: dependency '{pkg_name}' not found in {manifest}")
+        env.exit(1)
     }
 
     let content = read_to_edit(manifest)
     let updated = remove_dep_line(content, pkg_name)
+    // A key in a [dependencies."org/name"] table, or split over lines, has no line to remove.
+    if updated == content {
+        io.eprintln("error: found no `{pkg_name} = ...` line to remove in {manifest}; remove the entry by hand")
+        env.exit(1)
+    }
     write_edited(manifest, updated)
 
-    let resolve_rc = resolve_and_lock(".", blink_cli_version)
-    if resolve_rc == 0 {
+    if resolve_reporting(".") == 0 {
         io.println("removed: {pkg_name}")
     } else {
         io.eprintln("warning: dependency resolution failed after removing '{pkg_name}'")
@@ -7979,7 +8017,7 @@ fn cmd_update(_p: ArgParser, a: Args) ! Diag.Report, FS.Write, IO, FS.Delete, FS
         }
         None => {}
     }
-    let resolve_rc = resolve_and_lock(".", blink_cli_version)
+    let resolve_rc = resolve_reporting(".")
     if resolve_rc == 0 {
         if source_path != "" {
             io.println("updated: {source_path}")

@@ -9,16 +9,16 @@ import diagnostics.{
     diag_source_file, diag_module_files, embedded_inner_key,
     diag_error_at, diag_file_for_node, diag_warn_in_file_notes, SHADOWED_DEPENDENCY,
     diag_emit_in_file, diag_error_in_file_label_notes, diag_error_no_loc_notes, diag_entries, diag_entry_count, diag_ice_count, diag_cutoff_count,
-    INVALID_LINT_LEVEL, UNKNOWN_MANIFEST_SECTION, NOT_A_WARNING_NAME,
+    INVALID_LINT_LEVEL, UNKNOWN_MANIFEST_SECTION, NOT_A_WARNING_NAME, INVALID_PACKAGE_NAME, TOML_SYNTAX, DEPENDENCY_NAME_MISMATCH,
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, UNKNOWN_MANIFEST_KEY, AUDIT_RECORD_UNKNOWN_KEY,
     CIRCULAR_DEPENDENCY, VERSION_CONFLICT, INVALID_MODULE_ANNOTATION,
     PACKAGE_ENTRY_NOT_FOUND, ORPHAN_FILE, MODULE_NOT_FOUND, UNUSED_IMPORT,
     FILE_NOT_FOUND, sqlite_driver_help, diag_add_help_line, diag_truncate, diag_truncate_cutoffs,
 }
 import pkg.lockfile.{lockfile_load, lockfile_clear, lockfile_find_pkg, lockfile_pkg_count, lock_pkg_sources, lock_pkg_names, lock_pkg_versions}
-import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_issues, ManifestIssueKind, validate_package_name}
+import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_print_name_errors, manifest_issues, ManifestIssue, ManifestIssueKind, PackageNameFault, package_name_fault, package_name_stem, package_name_segments, dep_key_is_accepted, key_text_is_quoted, dep_name_faults, DepNameFault, DepNameFaultKind, dep_name_fault_kind, package_name_has_org}
 import std.path.{path_join, path_dirname, path_parent, path_basename, path_stem}
-import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TOML_STRING, TOML_INLINE_TABLE}
+import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TomlSpan, TOML_STRING, TOML_INLINE_TABLE}
 import comment_attach.{attach_comments_pass}
 import limit_values.{limit_kind_named, limit_key_help}
 import audit_records.{audit_records_parse, audit_records_empty, AuditRecords}
@@ -145,13 +145,16 @@ pub fn load_lint_overrides(src_root: Str) ! State, Diag.Report, FS.Read, IO, Env
         // The compile reports the issues of this load through diag, so the lib must not print
         // them too. The flag goes back as it was for a caller that still relies on the lib.
         let print_was = manifest_print_warnings
+        let names_was = manifest_print_name_errors
         manifest_print_warnings = false
+        manifest_print_name_errors = false
         let load_rc = manifest_load(manifest_path)
         manifest_print_warnings = print_was
+        manifest_print_name_errors = names_was
         if load_rc == 0 {
             apply_manifest_lints(manifest_path)
             note_root_native_deps(path_dirname(manifest_path))
-        } else {
+        } else if !report_failed_manifest(manifest_path) {
             report_config_unloaded(manifest_path)
         }
     }
@@ -190,7 +193,8 @@ fn note_root_native_deps(dir: Str) {
 // Each lock package's entries, read from its blink.toml text, so the root's manifest stays
 // loaded. A package's manifest that does not load stops the compile: its native dependencies
 // are inputs of the build.
-fn note_lock_native_deps() ! Diag.Report, FS.Read, Env.Read {
+fn note_lock_native_deps(lock_path: Str) ! Diag.Report, FS.Read, Env.Read {
+    let root_manifest = path_join(path_dirname(lock_path), "blink.toml")
     let mut i = 0
     while i < lock_pkg_names.len() {
         let name = lock_pkg_names.get(i).unwrap()
@@ -213,10 +217,68 @@ fn note_lock_native_deps() ! Diag.Report, FS.Read, Env.Read {
             report_config_unloaded_because(manifest, cause)
             continue
         }
+        check_locked_dep_name(name, manifest, entries, root_manifest)
         for e in native_deps_of_entries(name, dir, entries) {
             loaded_inputs.native_deps.push(e)
         }
     }
+}
+
+// E1026 or E1011 when the copy that the lock names for `key` declares another name or a bare
+// one (spec 8.9.8 Dependency names). Each build checks this, not only a resolve: a path
+// dependency can change its name after the lock was written.
+fn check_locked_dep_name(key: Str, dep_manifest: Str, entries: List[TomlEntry], root_manifest: Str) ! Diag.Report, FS.Read, Env.Read {
+    // A bare key is not checked, as in the resolver, until the loader rejects it.
+    if !package_name_has_org(key) { return }
+    let name_entry = match first_entry(entries, "package.name") {
+        Some(e) => e
+        None => return
+    }
+    let kind = match dep_name_fault_kind(key, name_entry.value) {
+        Some(k) => k
+        None => return
+    }
+    let mut consumers = [root_manifest]
+    for src in lock_pkg_sources {
+        let dir = lock_source_dir(src)
+        if dir != "" { consumers.push(path_join(dir, "blink.toml")) }
+    }
+    let mut consumer = root_manifest
+    let mut source = ""
+    let mut git_ref = ""
+    let mut found = false
+    for c in consumers {
+        if found { break }
+        let text = build_fs.read_or_empty(c)
+        if text == "" { continue }
+        let doc = toml_parse_doc(text)
+        for section in ["dependencies", "dev-dependencies"] {
+            let base = "{section}.{key}"
+            let path_e = first_entry(doc.entries, "{base}.path")
+            let git_e = first_entry(doc.entries, "{base}.git")
+            if path_e.is_none() && git_e.is_none() { continue }
+            consumer = c
+            found = true
+            match git_e {
+                Some(g) => {
+                    source = g.value
+                    match first_entry(doc.entries, "{base}.tag") {
+                        Some(t) => { git_ref = "tag {t.value}" }
+                        None => {}
+                    }
+                }
+                None => {
+                    match path_e {
+                        Some(p) => { source = p.value }
+                        None => {}
+                    }
+                }
+            }
+            break
+        }
+    }
+    let sp = name_entry.value_span
+    report_dep_name_fault(DepNameFault { kind: kind, key: key, declared: name_entry.value, consumer: consumer, source: source, git_ref: git_ref, dep_manifest: dep_manifest, name_line: sp.line, name_col: sp.col })
 }
 
 fn first_entry(entries: List[TomlEntry], key: Str) -> Option[TomlEntry] {
@@ -241,7 +303,7 @@ fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
     }
     if name == "" { return "package name must not be empty" }
     if version == "" { return "package version must not be empty" }
-    if !package_name_segments_ok(name) {
+    if package_name_fault(name) != PackageNameFault.NameOk {
         return "package name '{name}' is invalid — must be org/name or name, each part matching [a-z][a-z0-9_]* (no hyphens, no dots, no uppercase), and the orgs `std` and `blink` are reserved"
     }
     for section in ["dependencies", "dev-dependencies"] {
@@ -253,7 +315,7 @@ fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
             if dep != "" && !names.contains(dep) { names.push(dep) }
         }
         for dep in names {
-            if dep.contains("/") && !(dep.split("/").len() == 2 && package_name_segments_ok(dep)) {
+            if !dep_key_is_accepted(dep) {
                 return "dependency key '{dep}' is invalid — must be org/name, each part matching [a-z][a-z0-9_]*, and the orgs `std` and `blink` are reserved"
             }
             let base = "{section}.{dep}"
@@ -277,12 +339,14 @@ fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
     }
     // The manifest lib checks the key text after the [dependencies] checks.
     for e in entries {
-        if is_dep_key(e.key) && key_text_holds_bare_slash(text.byte_slice(e.key_span.start_byte, e.key_span.end_byte)) {
-            return "a bare key cannot hold '/'; quote the key: \"{dep_name_of_key(e.key.byte_slice(e.key.byte_index_of(".", 0).unwrap() + 1, e.key.byte_len()))}\""
+        if !is_dep_key(e.key) { continue }
+        let key_text = text.byte_slice(e.key_span.start_byte, e.key_span.end_byte)
+        if key_text.contains("/") && !key_text_is_quoted(key_text) {
+            return "a bare key cannot hold '/'; quote the key: \"{key_text}\""
         }
     }
     for h in doc.headers {
-        if is_dep_key(h.name) && key_text_holds_bare_slash(text.byte_slice(h.span.start_byte, h.span.end_byte)) {
+        if is_dep_key(h.name) && h.name.contains("/") && !key_text_is_quoted(text.byte_slice(h.span.start_byte, h.span.end_byte)) {
             return "a bare key cannot hold '/'; quote the key in [{h.name}]"
         }
     }
@@ -291,29 +355,6 @@ fn manifest_load_error(text: Str, doc: TomlDoc) -> Str {
 
 fn is_dep_key(key: Str) -> Bool {
     key.starts_with("dependencies.") || key.starts_with("dev-dependencies.")
-}
-
-// A key or [header] text whose `/` comes before any TOML quote, `"` (34) or `'` (39). It
-// repeats the manifest lib's key_text_is_quoted, which the pinned compiler's lib does not have.
-fn key_text_holds_bare_slash(key_text: Str) -> Bool {
-    let mut b = 0
-    while b < key_text.byte_len() {
-        let c = key_text.byte_at(b)
-        if c == 47 { return true }
-        if c == 34 || c == 39 { return false }
-        b = b + 1
-    }
-    false
-}
-
-// Whether a package name is `org/name` or a bare name with valid parts and no reserved org
-// (§8.9.2). It repeats the manifest lib's package_name_fault, which the pinned compiler's
-// copy of the lib does not have.
-fn package_name_segments_ok(name: Str) -> Bool {
-    let parts = name.split("/")
-    if parts.len() > 2 || !parts.all(fn(p) { validate_package_name(p) != 0 }) { return false }
-    let org = if parts.len() == 2 { parts.get(0) ?? "" } else { "" }
-    org != "std" && org != "blink"
 }
 
 // The dependency name of a key under [dependencies], as the manifest lib reads it: a name can
@@ -388,6 +429,13 @@ fn report_config_unloaded_because(path: Str, cause: Str) ! Diag.Report {
     }
 }
 
+// Reports, through diag, why manifest_load of `path` failed. A caller turns
+// manifest_print_name_errors off around that load, or the lib prints the name faults too.
+pub fn report_manifest_load_failure(path: Str) ! State, Diag.Report, Env.Read, FS.Read {
+    diag_register_source(path, build_fs.read_or_empty(path))
+    if !report_failed_manifest(path) { report_config_unloaded(path) }
+}
+
 pub fn quiet_manifest_lib() ! State {
     manifest_print_warnings = false
 }
@@ -443,12 +491,163 @@ pub fn apply_manifest_lints(path: Str) ! State, Diag.Report, Env.Read, FS.Read {
                     file, issue.line, issue.col, issue.end_line, issue.end_col,
                     unknown_key_help(issue.section, issue.key, issue.suggestion))
             }
-            // The pinned gen0 builds this file against a pkg.manifest that has fewer issue kinds.
-            // Each kind it does not know yet takes this arm until the compiler reports it.
-            _ => {}
+            ManifestIssueKind.InvalidPackageName => report_invalid_package_name(issue, file)
+            ManifestIssueKind.BareKeyHoldsSlash => {
+                diag_error_in_file_label_notes("TomlSyntax", TOML_SYNTAX,
+                    "a bare key cannot hold `/` in blink.toml",
+                    file, issue.line, issue.col, issue.end_line, issue.end_col,
+                    "a bare key holds only letters, digits, `_` and `-`",
+                    "quote the key: `\"{issue.key}\" = \{ ... \}`", [])
+            }
         }
     }
     report_non_warning_lint_keys(path, file)
+}
+
+// Reports the issues of a manifest that did not load, as apply_manifest_lints does for one
+// that did. False when the load failed for a cause that no issue carries, so the caller
+// reports the file as not loaded.
+pub fn report_failed_manifest(path: Str) -> Bool ! State, Diag.Report, Env.Read, FS.Read {
+    let mut has_error = false
+    for issue in manifest_issues {
+        if issue.kind == ManifestIssueKind.InvalidPackageName || issue.kind == ManifestIssueKind.BareKeyHoldsSlash {
+            has_error = true
+        }
+    }
+    if !has_error { return false }
+    apply_manifest_lints(path)
+    // A later reader of this file reports nothing more about it (spec 8.9.8 Reporting).
+    loaded_inputs.unloaded_configs.insert(path, true)
+    true
+}
+
+// E1011 for [package].name or a dependency key (spec 8.9.8 Package names).
+fn report_invalid_package_name(issue: ManifestIssue, file: Str) ! State, Diag.Report {
+    let name = issue.key
+    let is_key = issue.section != "package"
+    let what = if is_key { "dependency key" } else { "package name" }
+    let segment_rule = "each segment matches `[a-z][a-z0-9_]*`"
+    let mut message = "`{name}` is not a valid {what}"
+    let mut label = ""
+    let mut help = segment_rule
+    match package_name_fault(name) {
+        PackageNameFault.NameEmpty => {
+            message = "the {what} is empty"
+            help = "write a name such as `\"you/app\"`"
+        }
+        PackageNameFault.NameHyphen => {
+            label = "a segment holds `-`"
+            help = "{segment_rule}; write `\"{name.replace("-", "_")}\"`"
+        }
+        PackageNameFault.NameBadSegment => {
+            label = "a segment does not match `[a-z][a-z0-9_]*`"
+        }
+        PackageNameFault.NameTooManySegments => {
+            label = "a name has at most two segments"
+            help = "write `org/name`"
+        }
+        PackageNameFault.NameReservedOrg => {
+            let org = package_name_segments(name).get(0) ?? ""
+            message = "the org `{org}` is reserved"
+            label = if org == "std" { "`std` names the standard library" } else { "`blink` names the toolchain" }
+            help = "the orgs `std` and `blink` are reserved; use an org of your own, such as `\"you/{package_name_stem(name)}\"`"
+        }
+        PackageNameFault.NameOk => {
+            if !is_key {
+                // A valid name that is not a string: the issue holds the value token.
+                message = "`[package].name` must be a string"
+                help = "write the name as a string, such as `\"you/app\"`"
+            } else {
+                message = "dependency key `{name}` has no org"
+                label = "a dependency key is `org/name`"
+                help = "the key is the `[package].name` of the dependency, such as `\"you/{name}\"`"
+            }
+        }
+    }
+    if file == "" {
+        diag_error_no_loc_notes("InvalidPackageName", INVALID_PACKAGE_NAME, message, help, [])
+        return
+    }
+    diag_error_in_file_label_notes("InvalidPackageName", INVALID_PACKAGE_NAME, message,
+        file, issue.line, issue.col, issue.end_line, issue.end_col, label, help, [])
+}
+
+// E1011 for the dependency key that `blink add` reads from its command line. The key is not
+// in a file yet, so the report has no place.
+pub fn report_invalid_dep_key_arg(key: Str) ! State, Diag.Report {
+    let issue = ManifestIssue { kind: ManifestIssueKind.InvalidPackageName, section: "dependencies", key: key, level: "", suggestion: None, line: 0, col: 0, end_line: 0, end_col: 0, file: "" }
+    report_invalid_package_name(issue, "")
+}
+
+// E1026 or E1011 for each dependency key that the last resolve found not equal to the name its
+// package declares (spec 8.9.8). False when the resolve recorded no such fault.
+// Reports the issues of the manifest whose load stopped a resolve, such as a dependency's
+// invalid [package].name. The lib leaves the issues of its last load, and a resolve stops at
+// the first manifest that fails, so that manifest is the file the issues name. False when no
+// issue says why.
+pub fn report_failed_dep_manifest() -> Bool ! State, Diag.Report, Env.Read, FS.Read {
+    for issue in manifest_issues {
+        if issue.file != "" { return report_failed_manifest(issue.file) }
+    }
+    false
+}
+
+pub fn report_dep_name_faults() -> Bool ! State, Diag.Report, FS.Read {
+    if dep_name_faults.len() == 0 { return false }
+    for f in dep_name_faults { report_dep_name_fault(f) }
+    true
+}
+
+fn report_dep_name_fault(f: DepNameFault) ! State, Diag.Report, FS.Read {
+    let doc = match fs.read(f.consumer) {
+        Ok(text) => {
+            diag_register_source(f.consumer, text)
+            toml_parse_doc(text)
+        }
+        Err(_) => TomlDoc { entries: [], headers: [] }
+    }
+    let mut span: Option[TomlSpan] = None
+    let mut is_git = false
+    for section in ["dependencies", "dev-dependencies"] {
+        let base = "{section}.{f.key}"
+        for e in doc.entries {
+            if e.key == base && span.is_none() { span = Some(e.key_span) }
+            if e.key == "{base}.git" { is_git = true }
+        }
+        for h in doc.headers {
+            if h.name == base && span.is_none() { span = Some(h.span) }
+        }
+    }
+    let mut message = ""
+    let mut label = ""
+    let mut help = ""
+    let mut notes: List[Str] = []
+    let name = if f.kind == DepNameFaultKind.DepNameBare { "InvalidPackageName" } else { "DependencyNameMismatch" }
+    let code = if f.kind == DepNameFaultKind.DepNameBare { INVALID_PACKAGE_NAME } else { DEPENDENCY_NAME_MISMATCH }
+    match f.kind {
+        DepNameFaultKind.DepNameBare => {
+            message = "the dependency at `{f.source}` has the bare name `{f.declared}`"
+            label = "the `[package].name` of this dependency has no org"
+            notes.push("{f.dep_manifest}:{f.name_line}:{f.name_col}: name = \"{f.declared}\"")
+            help = "a dependency's `[package].name` must be `org/name`; in {f.dep_manifest}, write `name = \"you/{f.declared}\"`"
+        }
+        DepNameFaultKind.DepNameMismatch => {
+            message = "dependency key `{f.key}` is not the package name `{f.declared}`"
+            label = "the package at this source declares `name = \"{f.declared}\"`"
+            notes.push(if f.git_ref == "" { "source: {f.source}" } else { "source: {f.source}, {f.git_ref}" })
+            let flag = if is_git { "--git" } else { "--path" }
+            let ref_flag = if f.git_ref == "" { "" } else { " --{f.git_ref}" }
+            help = "the key must be the name of the package: remove this entry, then run `blink add {f.declared} {flag} {f.source}{ref_flag}`"
+        }
+    }
+    match span {
+        Some(sp) => {
+            diag_error_in_file_label_notes(name, code, message, f.consumer, sp.line, sp.col, sp.end_line, sp.end_col, label, help, notes)
+        }
+        None => {
+            diag_error_no_loc_notes(name, code, "{message} in {f.consumer}", help, notes)
+        }
+    }
 }
 
 // E0847 at each [lints] key that names a live diagnostic that is not a warning (§4.16.8),
@@ -1066,7 +1265,7 @@ fn load_lockfile_or_report(path: Str) ! Diag.Report, FS.Read, IO, Env.Read {
         return
     }
     validate_lockfile_versions()
-    note_lock_native_deps()
+    note_lock_native_deps(path)
 }
 
 fn ensure_lockfile_loaded(src_root: Str) ! Diag.Report, FS.Read, IO, Env.Read {
@@ -1223,86 +1422,34 @@ fn resolve_from_lockfile(dotted_path: Str, _src_root: Str) -> Option[Str] ! Diag
         return None
     }
 
-    // Strategy: try progressively shorter prefixes of the dotted path
-    // as package names, with the rest being the submodule path
-    //
-    // "import std.http" → package "std/http"
-    // "import std.http.client" → package "std/http", submodule "client"
-    // "import mylib" → package "mylib"
-    // "import mylib.utils" → package "mylib", submodule "utils"
-
-    let mut pkg_name = ""
-    let mut sub_path = ""
-
-    // Try the whole dotted path converted to slash-separated package name
-    let full_pkg = dots_to_slashes(dotted_path)
-    let idx_full = lockfile_find_pkg(full_pkg)
-    if idx_full >= 0 {
-        pkg_name = full_pkg
-        sub_path = ""
+    // A dependency is always `org/name`, so its import has at least two segments: `org.name`
+    // is the entry and `org.name.sub` is src/sub.bl. A bare import finds local code only.
+    let mut first_dot = -1
+    let mut second_dot = -1
+    let mut i = 0
+    while i < dotted_path.byte_len() {
+        if dotted_path.byte_at(i) == 46 {
+            if first_dot == -1 {
+                first_dot = i
+            } else if second_dot == -1 {
+                second_dot = i
+            }
+        }
+        i = i + 1
     }
-
-    // Try first segment as package name
-    if pkg_name == "" {
-        let mut dot_pos = -1
-        let mut i = 0
-        while i < dotted_path.byte_len() {
-            if dotted_path.byte_at(i) == 46 { // '.'
-                dot_pos = i
-                i = dotted_path.byte_len()
-            }
-            i = i + 1
-        }
-        if dot_pos > 0 {
-            let first = dotted_path.byte_slice(0, dot_pos)
-            let rest = dotted_path.byte_slice(dot_pos + 1, dotted_path.byte_len())
-            let idx_first = lockfile_find_pkg(first)
-            if idx_first >= 0 {
-                pkg_name = first
-                sub_path = rest
-            }
-        } else {
-            let idx_single = lockfile_find_pkg(dotted_path)
-            if idx_single >= 0 {
-                pkg_name = dotted_path
-                sub_path = ""
-            }
-        }
-    }
-
-    // Try two-segment package name: "std.http.client" → "std/http" + "client"
-    if pkg_name == "" {
-        let mut _first_dot = -1
-        let mut second_dot = -1
-        let mut i = 0
-        while i < dotted_path.byte_len() {
-            if dotted_path.byte_at(i) == 46 { // '.'
-                if _first_dot == -1 {
-                    _first_dot = i
-                } else if second_dot == -1 {
-                    second_dot = i
-                }
-            }
-            i = i + 1
-        }
-        if second_dot > 0 {
-            let two_seg = dotted_path.byte_slice(0, second_dot)
-            let two_pkg = dots_to_slashes(two_seg)
-            let rest = dotted_path.byte_slice(second_dot + 1, dotted_path.byte_len())
-            let idx_two = lockfile_find_pkg(two_pkg)
-            if idx_two >= 0 {
-                pkg_name = two_pkg
-                sub_path = rest
-            }
-        }
-    }
-
-    if pkg_name == "" {
+    if first_dot < 0 {
         return None
     }
-
-    // Found a matching package — resolve to its source path
+    let mut pkg_name = dots_to_slashes(dotted_path)
+    let mut sub_path = ""
+    if second_dot > 0 {
+        pkg_name = dots_to_slashes(dotted_path.byte_slice(0, second_dot))
+        sub_path = dotted_path.byte_slice(second_dot + 1, dotted_path.byte_len())
+    }
     let pkg_idx = lockfile_find_pkg(pkg_name)
+    if pkg_idx < 0 {
+        return None
+    }
     let base_dir = lock_source_dir(lock_pkg_sources.get(pkg_idx).unwrap())
     if base_dir == "" {
         return None

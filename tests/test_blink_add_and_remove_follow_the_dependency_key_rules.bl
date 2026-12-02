@@ -1,0 +1,233 @@
+// `blink add` and `blink remove` on `org/name` keys (§8.9.2, §8.9.8). `blink add` writes the
+// key quoted, checks it against the name the package declares, and on a fault reports it at
+// the key and writes nothing to blink.toml or blink.lock. A build reports the same faults.
+// `blink remove` finds a quoted key and fails when it removes nothing.
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn new_root() -> Str ! Process.Spawn {
+    sh("mktemp -d /tmp/blink_add_remove_keys.XXXXXX").out.trim()
+}
+
+fn write_pkg(dir: Str, name: Str, deps: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}").unwrap()
+}
+
+// A library at root/json that declares `name` and has the entry src/json.bl.
+fn write_json_lib(root: Str, name: Str) ! FS.Write, Process.Spawn {
+    write_pkg("{root}/json", name, "")
+    fs.write("{root}/json/src/json.bl", "pub fn one() -> Int \{ 1 }\n").unwrap()
+}
+
+fn write_app(root: Str, deps: Str) ! FS.Write, Process.Spawn {
+    write_pkg("{root}/app", "acme/app", deps)
+    fs.write("{root}/app/src/main.bl", "fn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
+}
+
+// Runs `blink <args>` in root/app. Answers the result with stdout and stderr in `out`.
+fn blink_in_app(root: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {root}/app && timeout 300 $B {args} 2>&1")
+}
+
+fn app_toml(root: Str) -> Str ! FS.Read {
+    fs.read("{root}/app/blink.toml").unwrap()
+}
+
+test "blink add writes an org/name key quoted, so the next load accepts it" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "")
+    let r = blink_in_app(root, "add acme/json --path ../json")
+    let toml = app_toml(root)
+    let again = blink_in_app(root, "check src/main.bl")
+    let _ = sh("rm -rf {root}")
+    assert(r.success(), "got: {r.out}")
+    assert(toml.contains("\n\"acme/json\" = \{ path = \"../json\" }\n"), "got: {toml}")
+    assert(again.success(), "got: {again.out}")
+}
+
+test "blink add of a key that is not the declared name reports E1026 and writes nothing" {
+    let root = new_root()
+    write_json_lib(root, "zed/json")
+    write_app(root, "")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "add acme/json --path ../json")
+    let after = app_toml(root)
+    let has_lock = compile_test_helpers.path_exists("{root}/app/blink.lock")
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[DependencyNameMismatch]: dependency key `acme/json` is not the package name `zed/json`"), "got: {r.out}")
+    assert(r.out.contains("blink.toml:6:1"), "the span is on the key; got: {r.out}")
+    assert(r.out.contains("note: source: ../json"), "got: {r.out}")
+    assert(r.out.contains("run `blink add zed/json --path ../json`"), "got: {r.out}")
+    assert_eq(after, before)
+    assert(!has_lock, "a failed add wrote blink.lock")
+}
+
+test "blink add of a package with a bare name reports E1011 and writes nothing" {
+    let root = new_root()
+    write_json_lib(root, "json")
+    write_app(root, "")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "add acme/json --path ../json")
+    let after = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]: the dependency at `../json` has the bare name `json`"), "got: {r.out}")
+    assert(r.out.contains("write `name = \"you/json\"`"), "got: {r.out}")
+    assert_eq(after, before)
+}
+
+test "blink add of a std/ key is E1011, since no entry overrides a bundled std package" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "add std/net --path ../json")
+    let after = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]: the org `std` is reserved"), "got: {r.out}")
+    assert_eq(after, before)
+}
+
+test "blink add of a key with a hyphen is E1011 with the `_` form in the help" {
+    let root = new_root()
+    write_app(root, "")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "add acme/web-framework --path ../json")
+    let after = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]"), "got: {r.out}")
+    assert(r.out.contains("\"acme/web_framework\""), "got: {r.out}")
+    assert_eq(after, before)
+}
+
+test "a build reports E1026 at the key of a dependency whose package declares another name" {
+    let root = new_root()
+    write_json_lib(root, "zed/json")
+    write_app(root, "\n[dependencies]\n\"acme/json\" = \{ path = \"../json\" }\n")
+    let r = blink_in_app(root, "build src/main.bl")
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[DependencyNameMismatch]"), "got: {r.out}")
+    assert(r.out.contains("blink.toml:6:1"), "got: {r.out}")
+}
+
+test "a manifest that blink add cannot load is reported with its cause" {
+    let root = new_root()
+    write_pkg("{root}/app", "Acme/App", "")
+    let r = blink_in_app(root, "add acme/json --path ../json")
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]: `Acme/App` is not a valid package name"), "got: {r.out}")
+}
+
+test "blink remove removes a quoted key" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "\n[dependencies]\n\"acme/json\" = \{ path = \"../json\" }\n")
+    let r = blink_in_app(root, "remove acme/json")
+    let toml = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(r.success(), "got: {r.out}")
+    assert(r.out.contains("removed: acme/json"), "got: {r.out}")
+    assert(!toml.contains("acme/json"), "got: {toml}")
+}
+
+test "blink remove of a key that is not there fails" {
+    let root = new_root()
+    write_app(root, "")
+    let r = blink_in_app(root, "remove acme/json")
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error: dependency 'acme/json' not found"), "got: {r.out}")
+}
+
+test "blink remove fails and writes nothing when it finds no line to remove" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "\n[dependencies.\"acme/json\"]\npath = \"../json\"\n")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "remove acme/json")
+    let after = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(!r.out.contains("removed:"), "got: {r.out}")
+    assert_eq(after, before)
+}
+
+test "blink remove reports a manifest it cannot load and fails" {
+    let root = new_root()
+    write_pkg("{root}/app", "Acme/App", "")
+    let r = blink_in_app(root, "remove acme/json")
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]"), "got: {r.out}")
+}
+
+test "blink add reports why the manifest of the dependency does not load" {
+    let root = new_root()
+    write_json_lib(root, "Zed/Json")
+    write_app(root, "")
+    let before = app_toml(root)
+    let r = blink_in_app(root, "add acme/json --path ../json")
+    let after = app_toml(root)
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]: `Zed/Json` is not a valid package name"), "got: {r.out}")
+    assert(r.out.contains("json/blink.toml:2:8"), "the span is on the name in the dependency; got: {r.out}")
+    assert_eq(after, before)
+}
+
+// The lock stays fresh here: only the dependency's blink.toml changes after the add.
+test "a build with a fresh lock reports E1026 when the locked copy of a dependency declares another name" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "")
+    let added = blink_in_app(root, "add acme/json --path ../json")
+    write_pkg("{root}/json", "zed/json", "")
+    let r = blink_in_app(root, "build src/main.bl")
+    let _ = sh("rm -rf {root}")
+    assert(added.success(), "got: {added.out}")
+    assert(!r.out.contains("resolving dependencies"), "the lock is fresh, so the build does not resolve; got: {r.out}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[DependencyNameMismatch]: dependency key `acme/json` is not the package name `zed/json`"), "got: {r.out}")
+    assert(r.out.contains("blink.toml:6:1"), "got: {r.out}")
+}
+
+test "a check with a fresh lock reports E1011 when the locked copy of a dependency declares a bare name" {
+    let root = new_root()
+    write_json_lib(root, "acme/json")
+    write_app(root, "")
+    let added = blink_in_app(root, "add acme/json --path ../json")
+    write_pkg("{root}/json", "json", "")
+    let r = blink_in_app(root, "check src/main.bl")
+    let _ = sh("rm -rf {root}")
+    assert(added.success(), "got: {added.out}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("error[InvalidPackageName]: the dependency at `../json` has the bare name `json`"), "got: {r.out}")
+}
+
+test "a build reports E1026 for a dependency of a dependency at the key in that dependency's blink.toml" {
+    let root = new_root()
+    write_pkg("{root}/util", "acme/util", "")
+    fs.write("{root}/util/src/util.bl", "pub fn two() -> Int \{ 2 }\n").unwrap()
+    write_pkg("{root}/json", "acme/json", "\n[dependencies]\n\"acme/util\" = \{ path = \"../util\" }\n")
+    fs.write("{root}/json/src/json.bl", "import acme.util\npub fn one() -> Int \{ util.two() - 1 }\n").unwrap()
+    write_app(root, "")
+    let added = blink_in_app(root, "add acme/json --path ../json")
+    write_pkg("{root}/util", "zed/util", "")
+    let r = blink_in_app(root, "build src/main.bl")
+    let _ = sh("rm -rf {root}")
+    assert(added.success(), "got: {added.out}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("dependency key `acme/util` is not the package name `zed/util`"), "got: {r.out}")
+    assert(r.out.contains("json/blink.toml:6:1"), "the span is the key in the dependency's manifest; got: {r.out}")
+}
