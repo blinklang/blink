@@ -946,10 +946,10 @@ error[UndeclaredEffect]: undeclared effect
 
 **The rule for every driver.** `with <handler> { }` discharges `DB` and charges the declared row of the handler to the enclosing code. For a scoped effect handler, that row is the `R` of its `Context`, `Handler[DB ! R]`, plus the rows of `enter` and `exit` (§4.7.2). The bindings of a driver declare their rows under the rules of this section, and each `@trusted(audit: K)` key resolves against the `audits.toml` of the package that holds the binding (*Audit Records*). A driver from a package and a driver in the program follow the same rule. No driver has an exemption. A missing leaf is E0500 at the `with` (§4.7.1). A test under `with mock_db(...)` is charged no `FS`, because a mock handler performs nothing outside the handler. The `Stmt` operations are `DB` operations that the handler runs (§4.4.10), so the clause row covers the bindings that run a statement, and the `with` charges it. (Panel vote: 6-0. See [Database Driver Package rationale](../decisions/db-driver-package.md).)
 
-In this example, a package `pg` holds the libpq driver. Its bindings declare `Net.Connect`, the `Context` of its `Connection` repeats that row, and the `with` charges it:
+In this example, a package `acme/pg` holds the libpq driver. Its bindings declare `Net.Connect`, the `Context` of its `Connection` repeats that row, and the `with` charges it:
 
 ```blink
-// src/pg.bl in the package pg
+// src/pg.bl in the package acme/pg
 @ffi.opaque(header: "libpq-fe.h", name: "PGconn")
 type PgConn
 
@@ -983,7 +983,7 @@ pub fn connect(url: Str) -> Result[Connection, DBError] ! Net.Connect { ... }
 ```blink
 // the program
 import std.db
-import pg
+import acme.pg
 
 fn count(url: Str) -> Result[Int, DBError] ! Net.Connect {
     with pg.connect(url)? {    // discharges `DB`, charges `Net.Connect`
@@ -1033,7 +1033,7 @@ A handler for `FS` replaces `fs.stat` for every std function that stats a path, 
 The SQLite driver is the package `blinklang/sqlite` (§4.7.2). An `FS` mock does not cover it:
 
 ```blink
-// blink.toml  [dependencies]  blinklang/sqlite = "0.1"
+// blink.toml  [dependencies]  "blinklang/sqlite" = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
 import std.db
 import blinklang.sqlite
 
@@ -4510,11 +4510,13 @@ import db.connection        // resolves to src/db/connection.bl
 **External dependencies** (from `blink.lock`):
 
 ```blink
-import std.http            // stdlib or dependency declared in blink.toml
-import std.json.{parse}    // specific item from dependency
+import std.http                     // the bundled stdlib (§10.7)
+import std.json.{parse}             // specific item from the stdlib
+import blinklang.sqlite             // the dependency "blinklang/sqlite" in blink.toml
+import blinklang.sqlite.protocol    // a module of that dependency
 ```
 
-External packages are namespaced by their registry org/name (§8.9.2, §8.9.7). The `std/http` package is imported as `std.http`. The compiler resolves them from the lockfile's content-addressed store (or from the bundled stdlib for implicit deps — see §10.7). The resolution order:
+The import path of a dependency is its package name (§8.9.2) with `.` for `/`. The package `blinklang/sqlite` is `import blinklang.sqlite`, and the last segment, `sqlite`, binds the qualifier (§10.1 *Qualified Access*). A longer path names a module of the package: in `import blinklang.sqlite.protocol`, the first segment is the org, the second is the name, and the rest is the path under `src/` of the package, so it resolves to `<root>/src/protocol.bl`. The stdlib uses the same form under the reserved org `std` (§10.7). The compiler resolves dependencies from the lockfile's content-addressed store (or from the bundled stdlib for implicit deps — see §10.7). The resolution order:
 
 1. Check local `src/` for a matching path
 2. Check dependencies declared in `blink.toml` (resolved via `blink.lock`)
@@ -4524,12 +4526,50 @@ Local modules shadow dependencies with the same name. This is intentional — it
 
 ```
 warning[W1000]: local module shadows dependency
- --> src/http.bl:1:1
+ --> src/acme/http.bl:1:1
   |
 1 | pub fn get(url: Str) -> Str ! Net {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ shadows package `blink.http` from blink.toml
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ shadows package `acme/http` from blink.toml
   |
   = help: this is allowed but may confuse consumers expecting the library
+```
+
+A local module shadows a dependency only through the full path. `src/acme/http.bl` shadows the dependency `acme/http`, which `import acme.http` names. `src/http.bl` does not.
+
+**Bare imports.** A bare import never finds a dependency. `import sqlite` names only a local `src/sqlite.bl`, as `import toml` never finds the stdlib (§10.7). When no local file matches, and `blink.toml` declares a dependency whose last segment is the bare name, the `ModuleNotFound` (E1200) help names that dependency. The help lists each such dependency:
+
+```blink
+// blink.toml declares "blinklang/sqlite"
+import sqlite
+```
+
+```
+error[ModuleNotFound]: module not found: sqlite
+ --> src/main.bl:1:8
+  |
+1 | import sqlite
+  |        ^^^^^^ no module `sqlite` in src/
+  |
+  = help: did you mean `import blinklang.sqlite`? blink.toml declares the dependency `blinklang/sqlite`
+```
+
+**Two dependencies with one last segment.** `acme/json` and `zed/json` are two packages, and a program can use both. Both imports bind the qualifier `json`, so the second import is `AmbiguousImport` (E1005, *Imported Names* below), and the help gives an `as` alias. There is no other code for this case:
+
+```blink
+import acme.json
+import zed.json               // error[E1005]: the qualifier `json` is imported twice
+```
+
+```
+error[E1005]: the qualifier `json` is imported twice in module `main`
+ --> src/main.bl:2:8
+  |
+1 | import acme.json
+  |        ^^^^^^^^^ this import binds the qualifier `json` to `acme.json`
+2 | import zed.json
+  |        ^^^^^^^^ this import binds `json` again, to `zed.json`
+  |
+  = help: import the module under another name: import zed.json as zjson
 ```
 
 #### Files That Exist but Cannot Be Read
@@ -4539,7 +4579,7 @@ A file can be there and still not be readable: the host can refuse the read, the
 **Where the line falls between E1200 and E1025.** The result of opening the path decides. The toolchain opens each candidate path once. It does not test the path first and open it later.
 
 - The host says that no file has this path (ENOENT), or that a part of the path before the last part is a file and not a directory (ENOTDIR). The file is not here. The search goes on with the next candidate in the order of *Resolution Algorithm*. When no candidate is left, the result is E1200 (E1108 for an `#embed` file).
-- The host gives any other error when the path is opened or read (for example EACCES, EISDIR, EIO or ELOOP). The file is there. The search stops, and the result is E1025. The toolchain does not try the next candidate. A local `src/m.bl` that cannot be read does not let a dependency named `m` load. Which module a name means depends on which files exist, not on whether the host lets the toolchain read them.
+- The host gives any other error when the path is opened or read (for example EACCES, EISDIR, EIO or ELOOP). The file is there. The search stops, and the result is E1025. The toolchain does not try the next candidate. A local `src/acme/m.bl` that cannot be read does not let the dependency `acme/m` load. Which module a name means depends on which files exist, not on whether the host lets the toolchain read them.
 - A signal that interrupts the call (EINTR) is not an error: the toolchain repeats the call. A read that returns fewer bytes than the file holds is not an error: the toolchain reads on to the end of the file.
 - A link is followed. A link whose target does not exist gives ENOENT, so the file is not here. A link that leads back to itself gives ELOOP, so the result is E1025.
 
@@ -4588,7 +4628,7 @@ error[FileReadFailed]: read src/m.bl: Is a directory
   = help: a module is one `.bl` file, not a directory
 ```
 
-A local file that cannot be read, with a dependency of the same name. `blink.toml` has `m = { path = "../m" }` in `[dependencies]`, and `src/m.bl` has mode `000`. The result is the same E1025 as the first example. The dependency `m` is not loaded. If `src/m.bl` were not there, `import m` would load the dependency.
+A local file that cannot be read, with a dependency of the same path. `blink.toml` has `"acme/m" = { path = "../m" }` in `[dependencies]`, and `src/acme/m.bl` has mode `000`. `import acme.m` gives E1025 for `src/acme/m.bl`, as in the first example. The dependency `acme/m` is not loaded. If `src/acme/m.bl` were not there, `import acme.m` would load the dependency.
 
 **The entry file.** The entry file is the file that a command names, or the file that the language server opens. An entry file that is there but cannot be read gives E1025 with no span, in the command line tools, in the language server and in the daemon. The command line tools exit with code `1`. The language server and the daemon do not exit.
 
@@ -4624,31 +4664,34 @@ The output holds this one error (the head is shown, and the message may say more
 
 #### Package Entry Resolution
 
-A bare package import — `import <pkg>` with no sub-path — resolves deterministically to a single file derived from the package name:
+A package import — `import <org>.<name>` with no sub-path — resolves deterministically to a single file derived from the package name:
 
 ```
-resolve("pg")    → <pkg-root>/src/pg.bl
-resolve("redis") → <pkg-root>/src/redis.bl
+resolve("blinklang.sqlite")          → <sqlite-root>/src/sqlite.bl
+resolve("blinklang.sqlite.protocol") → <sqlite-root>/src/protocol.bl
+resolve("blinklang.pg")              → <pg-root>/src/pg.bl
 ```
 
-The entry filename equals `[package].name` from the package's `blink.toml`, with `.bl` appended. There is no fallback. `src/lib.bl` is **not** a recognized entry-point convention; it is a regular module file like any other and the compiler does not probe for it on bare imports.
+The entry filename is the last segment of `[package].name` from the package's `blink.toml`, with `.bl` appended. The org is not a directory: the entry of `blinklang/sqlite` is `src/sqlite.bl`, not `src/blinklang/sqlite.bl`. In a longer import path, segment 1 is the org, segment 2 is the name, and the rest is the path under `src/`. There is no fallback. `src/lib.bl` is **not** a recognized entry-point convention; it is a regular module file like any other and the compiler does not probe for it on package imports.
 
 ```blink
-// libs/pg/blink.toml
+// sqlite/blink.toml
 // [package]
-// name = "pg"
+// name = "blinklang/sqlite"
 
-// libs/pg/src/pg.bl  -- the entry file (mandatory for bare external import)
-pub fn connect(url: Str) -> Connection { ... }
+// sqlite/src/sqlite.bl  -- the entry file: src/<last segment>.bl
+pub fn connect(path: Str) -> Result[Connection, DBError] { ... }
 ```
 
 ```blink
-// consumer
-import pg                    // resolves to libs/pg/src/pg.bl
-import pg.protocol           // resolves to libs/pg/src/protocol.bl
+// app/blink.toml: "blinklang/sqlite" = { path = "../sqlite" }
+import blinklang.sqlite            // resolves to sqlite/src/sqlite.bl, binds `sqlite`
+import blinklang.sqlite.protocol   // resolves to sqlite/src/protocol.bl, binds `protocol`
 ```
 
-**Package name grammar.** The `[package].name` field must match `[a-z][a-z0-9_]*` (validated as `error[E1011]`). An empty `name`, and a `name` that is not a string, are also E1011. The span follows §8.9.8. Hyphens are forbidden. Dots are forbidden in the bare name (dots are the import sub-path separator and are reserved for registry paths per §8.9.2). The constraint exists so that the four-way invariant — `[package].name` = directory name = entry filename stem — holds character-for-character with no transformation table.
+Inside its own package, the entry file is a local module. A file under `tests/` of `blinklang/sqlite` writes `import sqlite`, and step 1 of *Resolution Algorithm* finds `src/sqlite.bl`.
+
+**Package name grammar.** `[package].name` is `org/name` or a bare name (§8.9.2). Each segment matches `[a-z][a-z0-9_]*`, and a name has at most two segments. Hyphens and dots are forbidden. The `[package].name` of a dependency must be `org/name`, and the orgs `std` and `blink` are reserved. A name that breaks these rules is `error[E1011]`; an empty `name`, and a `name` that is not a string, are also E1011. §8.9.8 gives each case and its span. The constraint exists so that the invariant — the last segment of `[package].name` = directory name = entry filename stem — holds character-for-character with no transformation table. For a bare name, the one segment is the last segment.
 
 **Project root discovery.** A source file's package root is the nearest ancestor directory containing a `blink.toml`. The walk starts at the file's own path, made absolute first: a relative path and the absolute path of the same file give the same package root. The cwd is never an input. `src/` beneath the package root is the source root. Files under `tests/`, `examples/`, and `bench/` are *peers* of `src/`, not children: their imports resolve against the same package root that walking up from `src/` would find. This rule applies uniformly to first-party (self-package) and third-party imports — there is no special-case "self-import" branch.
 
@@ -4656,7 +4699,7 @@ import pg.protocol           // resolves to libs/pg/src/protocol.bl
 
 ```
 libs/pg/
-  blink.toml              [package].name = "pg"
+  blink.toml              [package].name = "blinklang/pg"
   audits.toml             records for src/, tests/, examples/, bench/
   src/
     pg.bl                 module pg, the entry
@@ -4665,10 +4708,10 @@ libs/pg/
     test_connect.bl       walks up to libs/pg/blink.toml,
                           import pg → libs/pg/src/pg.bl
   build/
-    probe.bl              a fixture a test writes: in package pg too
+    probe.bl              a fixture a test writes: in package blinklang/pg too
 ```
 
-A file that a test writes and compiles has no special rule. It is in the package its path walks up to. `libs/pg/build/probe.bl` is in package `pg`.
+A file that a test writes and compiles has no special rule. It is in the package its path walks up to. `libs/pg/build/probe.bl` is in package `blinklang/pg`.
 
 A source file with no enclosing `blink.toml` is not part of any package. Bare external imports from such a file are a compile error (E1010); only stdlib imports (`std.*`) and absolute file paths from the compiler driver are allowed. Such a file has no audit records either: each `@trusted(audit: K)` in it is E0829 (§9.1 *Audit Records*). An `audits.toml` beside the file does not make it a package.
 
@@ -4680,20 +4723,20 @@ import pg                  // libs/pg/src/pg.bl, from every cwd
 ```
 
 ```
-$ cd libs/pg/tests && blink check test_connect.bl       # package pg
-$ cd / && blink check /home/u/libs/pg/tests/test_connect.bl   # package pg
+$ cd libs/pg/tests && blink check test_connect.bl       # package blinklang/pg
+$ cd / && blink check /home/u/libs/pg/tests/test_connect.bl   # package blinklang/pg
 $ cd libs/pg && blink check /tmp/hello.bl               # no package: hello.bl has no blink.toml above it
 ```
 
-The third command checks a file outside `libs/pg/`. The cwd holds `libs/pg/blink.toml`, but the cwd is not an input, so `/tmp/hello.bl` is in no package. `import pg` in it is E1010, and `@trusted(audit: "PUTS-1")` in it is E0829.
+The third command checks a file outside `libs/pg/`. The cwd holds `libs/pg/blink.toml`, but the cwd is not an input, so `/tmp/hello.bl` is in no package. `import blinklang.pg` in it is E1010, and `@trusted(audit: "PUTS-1")` in it is E0829.
 
 **Root package.** The *root package* is the package of the nearest `blink.toml` above the file that the tool starts from. `blink check`, `blink build`, `blink test` and the language server each start from one file, so each has one root package, and they all find the same one. The term does not name a workspace root: Blink has no workspaces. The root package owns its `src/`, `tests/`, `examples/` and `bench/`. A path, git or std dependency is not part of the root package, and how the build reaches a package does not change this (§8.9.1).
 
 A help that edits a declaration is offered only for a declaration in the root package. For a type in any other package, that help is absent and no other line takes its place. §2.14 names the helps that this rule gates (E0315, E0525).
 
 ```blink
-// app/blink.toml: geo = { path = "../geo" }
-import geo.{Point}
+// app/blink.toml: "acme/geo" = { path = "../geo" }
+import acme.geo.{Point}
 
 type Local { a: Int, b: Int }
 
@@ -4711,22 +4754,22 @@ error[NoSuchField]: `Local` has no field `c`
   help: or add the field to `Local`
 ```
 
-`Local` is in the root package, so it gets both helps. `Point` is in `geo`, so it gets the rename help only. Running the tool from the `geo/` directory makes `geo` the root package, and then `Point` gets both helps.
+`Local` is in the root package, so it gets both helps. `Point` is in `acme/geo`, so it gets the rename help only. Running the tool from the `geo/` directory makes `acme/geo` the root package, and then `Point` gets both helps.
 
-**`@module` on the entry file.** `@module` is removed (*A File Cannot Rename Its Module*, above). A `@module(...)` on the entry file is E1008 like any other. The entry file takes its name from its path, `src/<name>.bl`.
+**`@module` on the entry file.** `@module` is removed (*A File Cannot Rename Its Module*, above). A `@module(...)` on the entry file is E1008 like any other. The entry file takes its name from its path, `src/<last segment>.bl`.
 
 **Failure mode.** When the entry file is missing, the compiler reports a single path:
 
 ```
 error[E1009]: package entry not found
-  --> tests/test_connect.bl:3:8
+  --> app/src/main.bl:3:8
    |
- 3 | import pg
-   |        ^^ package `pg` has no entry file
+ 3 | import blinklang.pg
+   |        ^^^^^^^^^^^^ package `blinklang/pg` has no entry file
    |
    = note: package root: libs/pg/ (from blink.toml)
    = note: expected:    libs/pg/src/pg.bl
-   = help: create src/pg.bl, or check the `name` field in blink.toml
+   = help: create libs/pg/src/pg.bl, or check the `name` field in libs/pg/blink.toml
 ```
 
 There is no second candidate to mention. The diagnostic names exactly one expected path because there is exactly one rule.
@@ -4762,13 +4805,13 @@ Cross-package cycles indicate an architectural boundary violation. The fix is al
 
 ```
 error: dependency version conflict
-  myapp depends on http 0.5
-  auth 1.0 depends on http 0.6
+  myapp depends on acme/http 0.5
+  acme/auth 1.0 depends on acme/http 0.6
 
-  resolution: only one version of `http` allowed in the dependency graph
+  resolution: only one version of `acme/http` allowed in the dependency graph
 
-  help: run `blink update http` to find a compatible version
-        or pin auth to a version compatible with http 0.5
+  help: run `blink update acme/http` to find a compatible version
+        or pin acme/auth to a version compatible with acme/http 0.5
 ```
 
 One-version-per-package is required for type identity. If `auth` produces an `http.Response` from http 0.6 and `myapp` expects `http.Response` from http 0.5, these are incompatible types. Allowing both silently would violate Blink's explicit-over-implicit philosophy.
@@ -5193,9 +5236,9 @@ When the entry names a type whose methods the file calls, the note says that the
 | E1006 | Import not selected | A bare name comes from an imported module but is not in the selective import list |
 | E1007 | Module-qualified type member | A type member or variant is reached through a module qualifier (`mod.Type.Member`) instead of an imported type |
 | E1008 | Invalid module annotation | A file has a `@module(...)` annotation. `@module` is removed syntax; the path of a file names its module (§10.1) |
-| E1009 | Package entry not found | Bare `import <pkg>` resolved to a package whose `src/<name>.bl` does not exist |
+| E1009 | Package entry not found | `import <org>.<name>` resolved to a package whose `src/<last segment>.bl` does not exist |
 | E1010 | Orphan file | Bare external import from a file with no enclosing `blink.toml` |
-| E1011 | Invalid package name | `[package].name` violates the `[a-z][a-z0-9_]*` grammar, is empty, or is not a string |
+| E1011 | Invalid package name | `[package].name` is empty, is not a string, has a segment that does not match `[a-z][a-z0-9_]*`, has more than two segments, or names a reserved org (`std`, `blink`). Also a dependency key that breaks these rules, and a dependency whose own `[package].name` is bare, reported at the consumer (§8.9.2, §8.9.8) |
 | E1012 | Duplicate symbol | A module-level declaration takes a name that an import (`import` or `pub import`) binds: a listed name or a qualifier. Also a `pub` declaration of a name that a `pub import` re-exports, whole-module or selective (§10.5 *Re-exports*) |
 | E1013 | `pub let mut` forbidden | A module-level `let mut` is marked `pub` (§2.12.1). Not yet enforced |
 | E1015 | Inline module not supported | A `mod name { ... }` block appears in source (§10.1.1) |
@@ -5646,25 +5689,25 @@ The standard library is a set of packages that ship with the Blink compiler. The
 
 Tier 1 stdlib packages (§8.1, OPEN_QUESTIONS §2.2) are injected into the dependency graph as if the user had declared them in `blink.toml`. They are pinned to the compiler version and cannot be overridden.
 
-Conceptually, the compiler prepends these implicit entries before resolving dependencies:
+Conceptually, the compiler prepends these implicit entries before resolving dependencies. The entries are internal to the compiler. A user never writes them: a key under the reserved org `std` in `blink.toml` is E1011 (§8.9.2).
 
 ```toml
 # Implicit — injected by compiler, not written by user
 [dependencies]
-std/core = { builtin = true }       # blink.core types (ConversionError, Range, Handler)
-std/collections = { builtin = true } # additional collection utilities
-std/io = { builtin = true }         # io.println, io.print, etc.
-std/fs = { builtin = true }         # fs.read, fs.write, fs.list_dir
-std/toml = { builtin = true }       # TOML parser
-std/json = { builtin = true }       # JSON codec — completes Serialize/Deserialize (§10.7.1)
-std/semver = { builtin = true }     # version parsing and constraint matching
+"std/core" = { builtin = true }       # blink.core types (ConversionError, Range, Handler)
+"std/collections" = { builtin = true } # additional collection utilities
+"std/io" = { builtin = true }         # io.println, io.print, etc.
+"std/fs" = { builtin = true }         # fs.read, fs.write, fs.list_dir
+"std/toml" = { builtin = true }       # TOML parser
+"std/json" = { builtin = true }       # JSON codec — completes Serialize/Deserialize (§10.7.1)
+"std/semver" = { builtin = true }     # version parsing and constraint matching
 ```
 
 The exact set of Tier 1 packages is determined by the compiler version. `blink --version` reports both: `blink 0.3.0 (stdlib 0.3.0)`.
 
 #### Import Syntax
 
-Stdlib packages live under the `std` namespace, matching the `std/` org on the registry (§8.9.2). Import paths follow the `org/name` → `org.name` mapping established in §8.9.7:
+Stdlib packages live under the reserved org `std` (§8.9.2). Their import paths follow the `org/name` → `org.name` mapping of every dependency (§10.5): `std/toml` is `import std.toml`.
 
 ```blink
 import std.toml                    // TOML parser
@@ -5684,7 +5727,7 @@ The resolution algorithm from §10.5 is unchanged:
 2. Check dependencies declared in `blink.toml` (resolved via `blink.lock`) — **stdlib packages are included here as implicit entries**
 3. No match → compile error
 
-Local modules shadow stdlib with warning W1000 (same as any dependency shadowing). Explicit `blink.toml` entries for `std/` packages override the bundled version — use this to pin a specific stdlib version when needed.
+Local modules shadow stdlib with warning W1000 (same as any dependency shadowing). No `blink.toml` entry overrides the bundled version: a key under the reserved org `std` is E1011 (§8.9.2).
 
 #### Physical Location
 
@@ -5702,14 +5745,14 @@ This was decided by panel vote (3-2, see `decisions/stdlib-tier-architecture.md`
 
 ```toml
 # All implicit — injected by compiler, not written by user
-std/core = { builtin = true }
-std/fs = { builtin = true }
-std/toml = { builtin = true }
-std/semver = { builtin = true }
-std/json = { builtin = true }
-std/http = { builtin = true }
-std/db = { builtin = true }
-std/term = { builtin = true }
+"std/core" = { builtin = true }
+"std/fs" = { builtin = true }
+"std/toml" = { builtin = true }
+"std/semver" = { builtin = true }
+"std/json" = { builtin = true }
+"std/http" = { builtin = true }
+"std/db" = { builtin = true }
+"std/term" = { builtin = true }
 ```
 
 #### 10.7.1 Web-Service Module Classification

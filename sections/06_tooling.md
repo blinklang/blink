@@ -482,10 +482,10 @@ The formatter runs in the compiler daemon.
 ### 8.9 Built-in Package Manager
 
 ```sh
-blink add std/serde       # add a dependency
-blink remove std/serde    # remove a dependency
-blink update              # update all deps within constraints
-blink update std/serde    # update one dependency
+blink add acme/serde       # add a dependency
+blink remove acme/serde    # remove a dependency
+blink update               # update all deps within constraints
+blink update acme/serde    # update one dependency
 ```
 
 One package manager. Mandatory lockfile. Content-addressed storage. Deterministic resolution.
@@ -500,27 +500,85 @@ The package manager is integrated with the compiler daemon. When you run `blink 
 
 Blink uses a **hybrid registry model**: a central registry for short-name resolution with git URL fallback for unregistered packages.
 
-- **Central registry** — the default source. `blink add std/http` resolves to the registry.
-- **Git URL fallback** — for unregistered or private packages. `blink add git:https://github.com/org/pkg.git`.
-- **Path dependencies** — for local development. `path = "../my-lib"` in `blink.toml`.
+- **Central registry** — the default source. `blink add acme/http` resolves to the registry.
+- **Git URL fallback** — for unregistered or private packages. `blink add acme/pkg --git https://github.com/acme/pkg.git`.
+- **Path dependencies** — for local development. `blink add acme/my_lib --path ../my_lib` writes `path = "../my_lib"` in `blink.toml`.
 
-**Identity invariant:** A registered package has exactly one identity regardless of how it is accessed. If `std/http` is registered, `git:https://github.com/blink-lang/http.git` resolves to the same package. The registry is the canonical source of truth; git URLs are aliases, not separate packages.
+**Identity invariant:** A registered package has exactly one identity regardless of how it is accessed. If `acme/http` is registered, `https://github.com/acme/http.git` resolves to the same package. The registry is the canonical source of truth; git URLs are aliases, not separate packages.
+
+The identity of a package is its `org/name` (§8.9.2). v1 has no registry (§8.9.7), so no tool verifies who owns an org. When the registry comes, it verifies orgs.
 
 #### 8.9.2 Package Naming
 
-Packages use **namespaced `org/name` format**:
+A package states its name in `[package].name`, as one string of the form `org/name`:
 
-- `std/http` — standard library HTTP package
-- `acme/web-framework` — organization-scoped package
-- Names are lowercase, alphanumeric plus hyphens. Org names follow the same rules.
+```toml
+[package]
+name = "blinklang/sqlite"
+version = "0.1.0"
+```
 
-Namespacing maps directly to trust boundaries. A package's org determines its capability audit scope — `std/` packages are trusted differently than `acme/` packages. This enables per-org capability policies in CI (§4.9).
+- Each segment matches `[a-z][a-z0-9_]*`: a lowercase letter, then lowercase letters, digits and `_`. A segment has no hyphen and no dot.
+- A name has one or two segments. A name with two segments is `org/name`. There is no separate `org` field.
+- A bare name (one segment, `name = "myapp"`) is valid, but no other package can use a package with a bare name as a dependency (*Dependencies* below).
+- The entry file is `src/<last segment>.bl`. For `blinklang/sqlite` it is `src/sqlite.bl`, not `src/blinklang/sqlite.bl`. For the bare name `myapp`, the one segment is the last segment, so the entry file is `src/myapp.bl`.
+
+The invariant: the last segment of `[package].name` = the directory name = the entry filename stem. There is no transformation table (§10.5 *Package Entry Resolution*).
+
+```
+sqlite/
+  blink.toml        [package].name = "blinklang/sqlite"
+  src/
+    sqlite.bl       the entry file
+    protocol.bl     a module of the package
+```
+
+A hyphen, a dot, an upper-case letter, an empty segment or a third segment is `InvalidPackageName` (E1011, §8.9.8). For a hyphen, the help gives the name with `_`: `acme/web-framework` becomes `acme/web_framework`.
+
+**Import path.** The import path of a dependency is its name with `.` for `/`. The last segment binds the qualifier (§10.1 *Qualified Access*), as `import std.http` binds `http`. A longer path names a module of the package under its `src/` (§10.5):
+
+```toml
+# app/blink.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+
+[dependencies]
+"blinklang/sqlite" = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
+```
+
+```blink
+// app/src/myapp.bl
+import std.db
+import blinklang.sqlite               // sqlite/src/sqlite.bl, binds `sqlite`
+import blinklang.sqlite.protocol      // sqlite/src/protocol.bl, binds `protocol`
+
+fn setup() -> Result[(), DBError]
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    with sqlite.connect("app.db")? {
+        db.exec(t"CREATE TABLE users (name TEXT)")?
+    }
+    Ok(())
+}
+```
+
+A bare import never finds a dependency. `import sqlite` names only a local `src/sqlite.bl`, as `import toml` never finds the stdlib (§10.7). The E1200 help names the dependency that the author can mean (§10.5).
+
+**Dependencies.** Each key in `[dependencies]` and `[dev-dependencies]` is the `org/name` of the dependency. A TOML bare key cannot hold `/`, so the key is quoted: `"blinklang/sqlite" = { ... }`. An unquoted key is `TomlSyntax` (E1024), and its help says to quote the key (§8.9.8). Three rules apply to each dependency:
+
+- The key must be a valid `org/name`. A key that is not is E1011 at the key.
+- The `[package].name` of the dependency must be `org/name`. A dependency with a bare name is E1011, reported at the consumer (§8.9.8). No tool knows which packages depend on a package, so the rule is about the dependency, and a package with a bare name builds on its own.
+- The key must be equal to the `[package].name` of the dependency. A key that is not equal is `DependencyNameMismatch` (E1026, §8.9.8). `blink add` checks this after it fetches the package, and every build and every lock checks it again.
+
+**Reserved orgs.** Two orgs are reserved: `std`, the bundled standard library (§10.7), and `blink`, the compiler pseudo-modules (§10.7). A package that declares either org (`name = "std/x"`) is E1011, and a dependency key that names either org is E1011. This list is closed. A new reserved org is a change to this specification and needs a panel vote.
+
+**Why the org exists.** The org is part of the identity of a package and of its import path. `acme/json` and `zed/json` are two packages, and one program can use both (§10.5 shows the `as` alias that their imports need). Each import shows the org that the package declares, so a reader sees where a module comes from. v1 does not verify who owns an org: any git or path package can declare any org. The lockfile records the org as data (§8.9.6). A verified trust scope for each org is deferred to the registry (§8.9.1).
 
 #### 8.9.3 `blink.toml` Full Schema
 
 ```toml
 [package]
-name = "acme/myapp"          # org/name format (required)
+name = "acme/myapp"          # org/name, or a bare name for a package that is not a dependency (required, §8.9.2)
 version = "0.1.0"            # semver (required)
 edition = "2026"             # language edition (optional, default: latest)
 description = "My app"       # human-readable (optional)
@@ -528,14 +586,14 @@ license = "MIT"              # SPDX identifier (optional)
 repository = "https://..."   # source URL (optional)
 
 [dependencies]
-std/http = "1.2"                                        # registry, caret constraint
-std/json = "~1.0"                                       # registry, tilde constraint
-acme/auth = { version = "0.5", features = ["oauth"] }   # registry with features
-internal/lib = { git = "https://github.com/org/lib.git", tag = "v1.0" }  # git dep
-local/utils = { path = "../utils" }                      # path dep
+"acme/http" = "1.2"                                       # registry, caret constraint
+"acme/json" = "~1.0"                                      # registry, tilde constraint
+"acme/auth" = { version = "0.5", features = ["oauth"] }   # registry with features
+"internal/lib" = { git = "https://github.com/org/lib.git", tag = "v1.0" }  # git dep
+"local/utils" = { path = "../utils" }                     # path dep
 
 [dev-dependencies]
-std/bench = "0.3"
+"acme/bench" = "0.3"
 
 [capabilities]
 required = ["Net.Connect", "Net.DNS"]         # always needed
@@ -551,6 +609,8 @@ mylib = { type = "vendored", path = "vendor/mylib.c" }  # compiled from source
 [alternatives]                                # §4.10 alt-effect registrations
 Net.Connect = "mock-http"                     # test alternative
 ```
+
+**Dependency keys:** Each key in `[dependencies]` and `[dev-dependencies]` is the quoted `org/name` of the dependency, equal to its `[package].name` (§8.9.2).
 
 **Dependency source table:** Each dependency specifies exactly one source — `version` (registry), `git`, or `path`. Combining sources is an error. An entry with no source is an error too (`MissingDependencySource`, §8.9.8).
 
@@ -579,7 +639,7 @@ Blink uses **Minimal Version Selection (MVS)**:
 
 `blink update` explicitly upgrades dependencies to the newest version satisfying constraints. This is the only operation that changes resolved versions — it is intentional, not incidental.
 
-`blink update std/http` upgrades one dependency. `blink update` upgrades all. Both update the lockfile.
+`blink update acme/http` upgrades one dependency. `blink update` upgrades all. Both update the lockfile.
 
 #### 8.9.6 `blink.lock` Schema
 
@@ -590,14 +650,14 @@ blink-version = "0.1.0"
 generated = "2026-01-15T10:30:00Z"
 
 [[package]]
-name = "std/http"
+name = "acme/http"
 version = "1.2.0"
 source = "registry"
 hash = "sha256:abc123..."
 capabilities = ["Net.Connect", "Net.DNS"]
 
 [[package]]
-name = "std/json"
+name = "acme/json"
 version = "1.0.3"
 source = "registry"
 hash = "sha256:def456..."
@@ -610,6 +670,8 @@ source = "git:https://github.com/org/lib.git#a1b2c3d"
 hash = "sha256:789ghi..."
 capabilities = ["FS.Read"]
 ```
+
+The `name` of each entry is the `org/name` that the package declares (§8.9.2). The lockfile records the org as data. v1 does not verify it.
 
 Git dependencies are **pinned to commit hash** in the lockfile, ensuring reproducibility even if tags or branches move.
 
@@ -628,13 +690,13 @@ name = "myapp"
 version = "0.1.0"
 
 [dependencies]
-my-lib = { path = "../my-lib" }
-external = { git = "https://github.com/org/pkg.git", tag = "v0.1" }
+"acme/my_lib" = { path = "../my_lib" }
+"acme/pkg" = { git = "https://github.com/acme/pkg.git", tag = "v0.1" }
 ```
 
 The `blink.toml` schema is **forward-compatible**: adding `version = "1.0"` registry deps in v2 requires no schema changes. The registry is an additional source, not a replacement. The schema reserves `version` now; §8.9.8 sets what a toolchain does with a key that this specification does not define.
 
-Import paths follow the `org/name` structure: `import std.http` maps to the `std/http` package. Local modules shadow dependencies with the same path, with compiler warning W1000 (§10.5).
+The import path of a dependency is its `org/name` with `.` for `/`: the package `acme/my_lib` is `import acme.my_lib` (§8.9.2, §10.5). Local modules shadow dependencies with the same path, with compiler warning W1000 (§10.5).
 
 #### 8.9.8 Manifest Diagnostics
 
@@ -657,7 +719,7 @@ There is no fallback position: every manifest diagnostic points at the token at 
 
 ```toml
 [dependecies]                # warning[UnknownManifestSection]: help: did you mean `[dependencies]`?
-local/utils = { path = "../utils" }
+"local/utils" = { path = "../utils" }
 ```
 
 W1001 is a warning, so a manifest written for a newer toolchain still builds (§8.9.7). `--strict` and a `[lints]` entry can make it an error, as for any warning.
@@ -691,15 +753,15 @@ warning[UnknownManifestKey]: `[package]` has no key `nmae`
 
 ```toml
 [dependencies]
-internal/lib = { git = "https://github.com/org/lib.git", tga = "v1.0" }
+"internal/lib" = { git = "https://github.com/org/lib.git", tga = "v1.0" }
 ```
 
 ```
 error[UnknownDependencyField]: dependency entry has no field `tga`
- --> blink.toml:2:58
+ --> blink.toml:2:60
   |
-2 | internal/lib = { git = "https://github.com/org/lib.git", tga = "v1.0" }
-  |                                                          ^^^
+2 | "internal/lib" = { git = "https://github.com/org/lib.git", tga = "v1.0" }
+  |                                                            ^^^
   = help: did you mean `tag`?
   = note: an unknown field changes what is built, so it is never ignored
 ```
@@ -812,6 +874,23 @@ error[TomlSyntax]: unclosed string in blink.toml
   |        ^ the string starts here and has no closing `"` on this line
 ```
 
+A TOML bare key holds only letters, digits, `_` and `-`, so a dependency key with `/` must be quoted (§8.9.2). For an unquoted key that holds `/`, the help says to quote the key:
+
+```toml
+[dependencies]
+blinklang/sqlite = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
+```
+
+```
+error[TomlSyntax]: a bare key cannot hold `/` in blink.toml
+ --> blink.toml:2:10
+  |
+2 | blinklang/sqlite = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
+  |          ^ a bare key holds only letters, digits, `_` and `-`
+  |
+  = help: quote the key: `"blinklang/sqlite" = { ... }`
+```
+
 **Reporting.** The toolchain checks the whole manifest and reports every manifest error before the load fails. After a manifest error the toolchain prints no further line about the failed load. The toolchain may print one line that gives the count of errors. That line is not a diagnostic: it does not start with `error:` and it names no fault.
 
 **Dependency manifests.** This rule is for every manifest error. When the manifest at fault is a dependency's, the error adds a `note:` with a span on the dependency's entry in the dependent manifest. When the dependency is not direct, the note also gives the chain from the root on one line, for example `myapp -> auth -> crypto`. The chain is the shortest path. Among paths of equal length, it is the first in declaration order.
@@ -819,7 +898,7 @@ error[TomlSyntax]: unclosed string in blink.toml
 **Package keys.** `MissingManifestKey` and `InvalidPackageVersion` are errors of category Manifest. No `@allow` entry and no `[lints]` entry lowers them (`NotAWarningName`, E0847, as for any error).
 
 - `MissingManifestKey` (E1019): the manifest has no `[package]` section, or `[package]` lacks `name` or `version`. With no `[package]` section, the toolchain reports one diagnostic, at line 1, column 1. When `[package]` lacks both keys, it reports one diagnostic for each key, each at the `[package]` header. This code covers only these absent keys. An empty value is not this code.
-- An empty `name`, or a `name` that is not a string, is `InvalidPackageName` (E1011, §10.1). The span is the value. The message for the empty case says that the package name is empty.
+- An empty `name`, a `name` that is not a string, and a `name` that breaks the grammar of §8.9.2 are `InvalidPackageName` (E1011). The span is the value. The message for the empty case says that the package name is empty. *Package names* below gives every case of E1011.
 - `InvalidPackageVersion` (E1020): `version` is empty, is not a string, or is not a SemVer 2.0.0 version. The span is the value. The help says that `"1.2"` is a dependency constraint (§8.9.4) and not a package version. For `"1"` and `"1.2"`, the help gives the padded version (`"1.0.0"`, `"1.2.0"`). That edit is not machine-applicable, because the author can mean another version.
 - When an unknown-key diagnostic fired in `[package]`, and that unknown key is the nearest-name match (ERROR_CATALOG.md, *Conventions*) for the missing key, `MissingManifestKey` adds a `note:` at the unknown key. Its help then says to rename the key (``rename `nmae` to `name` ``). An unknown key that is not the nearest-name match, such as `homepage`, gets no note. If the renamed key has a bad value, the next run reports `InvalidPackageName` or `InvalidPackageVersion`.
 
@@ -886,6 +965,95 @@ error[MissingDependencySource]: dependency `local/utils` has no source
   | ^^^^^^^^^^^^^ needs one source
   = note: blink.toml:2:19: the unknown field `pth` may be the misspelled `path`
   = help: rename `pth` to `path`
+```
+
+**Package names.** `InvalidPackageName` (E1011) is an error. No `@allow` or `[lints]` entry lowers it. It has four cases:
+
+| Case | Span |
+|------|------|
+| `[package].name` is empty, is not a string, has a segment that does not match `[a-z][a-z0-9_]*`, or has more than two segments | the value |
+| `[package].name` names a reserved org, `std` or `blink` (§8.9.2) | the value |
+| A key in `[dependencies]` or `[dev-dependencies]` is not a valid `org/name`, or names a reserved org | the key |
+| The `[package].name` of a dependency is a bare name | the key of the dependency in the consumer's `blink.toml` |
+
+For a hyphen, the help gives the name with `_` for each `-`. In `blink add`, this help is a machine-applicable fix.
+
+```toml
+[package]
+name = "acme/web-framework"
+version = "0.1.0"
+```
+
+```
+error[InvalidPackageName]: `acme/web-framework` is not a valid package name
+ --> blink.toml:2:8
+  |
+2 | name = "acme/web-framework"
+  |        ^^^^^^^^^^^^^^^^^^^^ a segment holds `-`
+  |
+  = help: each segment matches `[a-z][a-z0-9_]*`; write `"acme/web_framework"`
+```
+
+```toml
+[package]
+name = "std/x"
+version = "0.1.0"
+```
+
+```
+error[InvalidPackageName]: the org `std` is reserved
+ --> blink.toml:2:8
+  |
+2 | name = "std/x"
+  |        ^^^^^^^ `std` names the standard library
+  |
+  = help: the orgs `std` and `blink` are reserved; use an org of your own, such as `"you/x"`
+```
+
+A bare name on a dependency is reported at the consumer, because only the consumer uses the package as a dependency (§8.9.2). `blink add` reports it after the fetch and writes nothing to `blink.toml` or `blink.lock`. A build reports it too. The message names the path or the URL of the dependency, and the help gives the edit that the author of the dependency makes. When the name of a dependency is bare, the toolchain reports E1011 and not E1026 for that entry.
+
+```toml
+[dependencies]
+"you/utils" = { path = "../utils" }
+```
+
+`../utils/blink.toml` has `name = "utils"`:
+
+```
+error[InvalidPackageName]: the dependency at `../utils` has the bare name `utils`
+ --> blink.toml:2:1
+  |
+2 | "you/utils" = { path = "../utils" }
+  | ^^^^^^^^^^^ the `[package].name` of this dependency has no org
+  |
+  = note: ../utils/blink.toml:2:8: name = "utils"
+  = help: a dependency's `[package].name` must be `org/name`; in ../utils/blink.toml, write `name = "you/utils"`
+```
+
+**Dependency names.** `DependencyNameMismatch` (E1026) is an error of category Manifest. No `@allow` or `[lints]` entry lowers it. A key in `[dependencies]` or `[dev-dependencies]` must be equal to the `[package].name` of the dependency (§8.9.2). The toolchain checks this at three times:
+
+- `blink add` checks it after it fetches the package. On a mismatch it writes nothing to `blink.toml` or `blink.lock`.
+- Each lock checks it again, for example `blink update`. A git tag can move to a commit that declares another name.
+- Each build checks it again, for example after an edit of a key by hand. The build reads the fetched or locked copy of the dependency. It never reads the network.
+
+The span is the key. The message names the key and the name that the package declares. A `note:` names the source: the path, or the git URL and its ref (`tag`, `branch` or `rev`). The help gives the `blink add` command with the name that the package declares.
+
+```toml
+[dependencies]
+"blinklang/sqlite" = { git = "https://github.com/acme/sqlite.git", tag = "v0.1.0" }
+```
+
+The package at that tag has `name = "acme/sqlite"`:
+
+```
+error[DependencyNameMismatch]: dependency key `blinklang/sqlite` is not the package name `acme/sqlite`
+ --> blink.toml:2:1
+  |
+2 | "blinklang/sqlite" = { git = "https://github.com/acme/sqlite.git", tag = "v0.1.0" }
+  | ^^^^^^^^^^^^^^^^^^ the package at this source declares `name = "acme/sqlite"`
+  |
+  = note: source: https://github.com/acme/sqlite.git, tag v0.1.0
+  = help: the key must be the name of the package: remove this entry, then run `blink add acme/sqlite --git https://github.com/acme/sqlite.git --tag v0.1.0`
 ```
 
 ---

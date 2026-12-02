@@ -5091,7 +5091,7 @@ The clause row ends in `State`, because the `prepare` clause of the handler call
 A program adds the package to blink.toml and imports it. The package `org/name` is imported as `import org.name` (§8.9.7). The `with` discharges `DB`. The enclosing fn declares the clause row that the package declares. `setup` is private, so its effective row gets `State` with no change to its signature (§4.16.1). A `pub fn` that holds the `with` writes `State` in its row too (E0552):
 
 ```blink
-// blink.toml  [dependencies]  blinklang/sqlite = "0.1"
+// blink.toml  [dependencies]  "blinklang/sqlite" = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
 import std.db
 import blinklang.sqlite
 
@@ -5318,7 +5318,7 @@ Every published package declares its maximum capabilities in its manifest file:
 ```toml
 # blink.toml
 [package]
-name = "std/http-client"
+name = "acme/http_client"
 version = "2.1.0"
 
 [capabilities]
@@ -5332,19 +5332,19 @@ Capabilities flow through the dependency graph and are recorded in the lockfile:
 # blink.lock (auto-generated, checked into version control)
 
 [[package]]
-name = "std/http-client"
+name = "acme/http_client"
 version = "2.1.0"
 hash = "sha256:abc123..."
 capabilities = ["Net.Connect", "Net.DNS"]
 
 [[package]]
-name = "std/json-parser"
+name = "acme/json_parser"
 version = "1.0.3"
 hash = "sha256:def456..."
 capabilities = []  # pure package -- no effects
 
 [[package]]
-name = "std/orm-toolkit"
+name = "acme/orm_toolkit"
 version = "3.4.0"
 hash = "sha256:789ghi..."
 capabilities = ["DB.Read", "DB.Write"]
@@ -5356,7 +5356,7 @@ When a package version bump introduces new capabilities, the lockfile diff shows
 
 ```diff
  [[package]]
- name = "std/http-client"
+ name = "acme/http_client"
 -version = "2.1.0"
 +version = "2.2.0"
 -capabilities = ["Net.Connect", "Net.DNS"]
@@ -5368,11 +5368,11 @@ When a package version bump introduces new capabilities, the lockfile diff shows
 ```
 warning: capability escalation detected
 
-  std/http-client 2.1.0 -> 2.2.0
+  acme/http_client 2.1.0 -> 2.2.0
     + FS.Write (NEW)
 
   This package previously had no filesystem access.
-  Run `blink update --accept-escalation std/http-client` to approve.
+  Run `blink update --accept-escalation acme/http_client` to approve.
 ```
 
 This is the supply-chain security story. A JSON parser declaring `capabilities = []` that suddenly requests `Net.Connect` in a patch release is immediately visible. The lockfile is the audit trail. CI can enforce `blink audit --no-escalation` to block builds where capability budgets have grown without explicit approval.
