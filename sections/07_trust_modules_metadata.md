@@ -5228,7 +5228,6 @@ When the entry names a type whose methods the file calls, the note says that the
 
 | Code | Error | Cause |
 |------|-------|-------|
-| E1000 | Module not found | No file at resolved path, no matching dependency |
 | E1002 | Circular package dependency | Cross-package import cycle |
 | E1003 | Private item access | Referencing or importing a function, type, trait, variant or other item that is not `pub` in its declaring module, or using the body of an opaque type outside its declaring module (§2.12.2). The import form is checked when the import is read (§10.5) |
 | E1004 | Version conflict | Diamond dependency with incompatible versions |
@@ -5244,6 +5243,7 @@ When the entry names a type whose methods the file calls, the note says that the
 | E1015 | Inline module not supported | A `mod name { ... }` block appears in source (§10.1.1) |
 | E1016 | Duplicate module binding | Two module-level declarations bind one name in one namespace (§2.12.1), two members of one `T.` namespace in a package share a name (§2.12.3), or a module-level value or type, or an import entry, has the name `Some`, `None`, `Ok` or `Err` (§2.12.1) |
 | E1023 | Unknown import name | A selective import (`import` or `pub import`) lists a name that its module does not declare in either namespace and does not re-export. A name that the module declares without `pub` is E1003. Checked when the import is read (§10.5) |
+| E1200 | Module not found | No file at resolved path, no matching dependency |
 
 ```
 error[E1003]: item `Token` is private in module `auth.internal`
