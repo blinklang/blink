@@ -345,8 +345,9 @@ so it stays in the text.
 that carries them: `pv_validate_fn_contracts` (`src/typecheck.bl:9801`),
 `tc_check_contract_verifiable` (`:10127`) and `tc_type_contract_predicates` (`:21455`,
 called from `tc_check_fn` at `:21393`). No call site in N reads a callee's contract. A
-predicate in N that calls a fn of M reads M's `@pure` flag (`tc_decl_is_pure`, on the callee's declaration) and
-M's declared effects (`lookup_fnsig`, `:9586`), by name. Both are in M's text. The key
+predicate in N that calls a fn of M reads M's `@pure` flag off the callee's declaration
+(`tc_decl_is_pure`) and M's declared effects by name (`lookup_fnsig`, `:9586`). Both are in
+M's text. The key
 catches all of it.
 
 **(b) Consts.** A `const` or module `let` initializer is outside any fn body, so the value

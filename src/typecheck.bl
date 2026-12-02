@@ -1544,10 +1544,7 @@ pub fn tc_type_has_display_impl(tname: Str) -> Int ! State {
 // read off the declaration, not off a method signature, so a trait with no methods has one too.
 // The conversion traits and IntoIterator take one even where no declaration is in the program.
 fn tc_trait_tparam_count(trait_name: Str) -> Int {
-    match trait_name {
-        "From" | "TryFrom" | "Into" | "TryInto" | "IntoIterator" => return 1
-        _ => {}
-    }
+    if tc_registered_undeclared_trait_names().contains(trait_name) { return 1 }
     let tr = tc_trait_node_idx.get(trait_name) ?? -1
     if tr == -1 { return -1 }
     let tps = node_type_params(tr)
@@ -1555,8 +1552,9 @@ fn tc_trait_tparam_count(trait_name: Str) -> Int {
 }
 
 // The DIRECT supertraits `trait_name` obliges an impl to satisfy: the supers its declaration
-// lists plus its own built-in super (builtin_trait_supers, e.g. Ord → Eq). Pipe-framed. Transitive supers are covered without re-listing them:
-// each supertrait's own impl is independently subject to this same check, so the deeper
+// lists plus its own built-in super (builtin_trait_supers, e.g. Ord → Eq). Pipe-framed.
+// Transitive supers are covered without re-listing them: each supertrait's own impl is
+// independently subject to this same check, so the deeper
 // obligation is reported against that impl, not stacked onto this one.
 fn tc_trait_direct_supers(trait_name: Str) -> Str {
     let mut acc = "|"
@@ -20555,6 +20553,8 @@ fn check_deprecated_fn(fn_name: Str, decl: Int, call_node: Int) ! Diag.Report {
 // The written head may be an alias, which can be deprecated on its own; `tid` is the type it
 // names, whose declaration answers whatever path or alias the head spells it through.
 fn check_deprecated_type(type_name: Str, tid: Int, usage_node: Int) ! Diag.Report {
+    // `Self` inside an impl repeats a type the impl header already names; the use to warn on is that one.
+    if type_name == "Self" { return }
     let written = tc_written_type_decl(type_name)
     let mut ann = if written >= 0 { get_annotation(written, "deprecated") } else { -1 }
     if ann == -1 {
@@ -21270,8 +21270,8 @@ fn pv_validate_call_target(call_name: Str, call_decl: Int, call_node: Int, in_en
         diag_error_at("EffectfulCallInPredicate", EFFECTFUL_CALL_IN_PREDICATE, "predicate calls effectful function `{call_name}` — predicates must be pure", call_node, "call only @pure helpers (or compute the value in the function body)")
         return
     }
-    let sig = lookup_fnsig(call_name)
-    if sig == -1 { return }
+    // A call with no fn declaration (a closure parameter, a builtin) cannot be proved impure.
+    if call_decl < 0 || node_kind(call_decl) != NodeKind.FnDef { return }
     diag_error_at("ImpureCallInPredicate", IMPURE_CALL_IN_PREDICATE, "predicate calls non-pure function `{call_name}` — predicates may only call @pure helpers or the bootstrap whitelist (len, is_empty, unwrap, abs, fabs)", call_node, "mark `{call_name}` as @pure if it qualifies, or inline the computation")
 }
 
@@ -21596,11 +21596,11 @@ fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` allocates a `{written}` — @pure forbids List/Map/Set allocation", anchor, "compute on existing inputs or drop the @pure annotation")
         } else if pv_fn_has_any_effect(call_name) != 0 {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls effectful function `{written}` — @pure may only call @pure helpers (or len/is_empty/unwrap/abs/fabs)", anchor, "drop the @pure annotation or rewrite without the effectful call")
-        } else if pv_is_whitelisted_call(call_name) == 0 && !tc_decl_is_pure(tc_call_decl_node(node)) {
-            // Skip if the callee is unresolvable — could be a stdlib helper
-            // (e.g. assert) or a builtin we don't track. Only complain when
-            // we can prove it's a defined non-pure user function.
-            if lookup_fnsig(call_name) != -1 {
+        } else if pv_is_whitelisted_call(call_name) == 0 {
+            // Only a call that reaches a fn declaration can be proved impure: a call with no
+            // declaration (a closure parameter, a builtin) could share a pure fn's spelling.
+            let call_decl = tc_call_decl_node(node)
+            if call_decl >= 0 && node_kind(call_decl) == NodeKind.FnDef && !tc_decl_is_pure(call_decl) {
                 diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls non-@pure function `{written}` — mark it @pure or drop the annotation", anchor, "add @pure to `{written}` if it qualifies, or remove @pure from `{fn_name}`")
             }
         }
@@ -24314,9 +24314,8 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         // check compares against an unresolved type. Report a dedicated arity
         // error instead and skip the per-param comparison (trait_arg_arity_ok)
         // so no unbound tparam leaks.
-        // The count comes from the trait DECLARATION (register_trait records
-        // node_type_params by name), not from tc_tmsig_pool, because a
-        // methodless trait has no sig entry to scan.
+        // The count comes from the trait DECLARATION, not from tc_tmsig_pool,
+        // because a methodless trait has no sig entry to scan.
         let trait_tparam_count = tc_trait_tparam_count(trait_name)
         let mut supplied_trait_args = 0
         if trait_args_sl != -1 {
