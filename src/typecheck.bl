@@ -21242,7 +21242,7 @@ fn pv_fn_has_any_effect(name: Str) -> Int {
 // `old(_)` call. Used to reject nested `old(old(_))`.
 let mut pv_in_old_depth: Int = 0
 
-fn pv_validate_call_target(call_name: Str, call_node: Int, in_ensures: Int) ! Diag.Report {
+fn pv_validate_call_target(call_name: Str, call_decl: Int, call_node: Int, in_ensures: Int) ! Diag.Report {
     if call_name == "old" {
         if in_ensures == 0 {
             diag_error_at("OldOutsideEnsures", OLD_OUTSIDE_ENSURES, "`old(_)` is only valid inside @ensures predicates", call_node, "move the `old(_)` reference into an @ensures predicate")
@@ -21252,8 +21252,8 @@ fn pv_validate_call_target(call_name: Str, call_node: Int, in_ensures: Int) ! Di
         return
     }
     if pv_is_whitelisted_call(call_name) != 0 { return }
-    if pv_is_whitelisted_ffi_wrapper(call_name) != 0 { return }
-    if tc_fn_is_pure(call_name) != 0 { return }
+    if pv_is_whitelisted_ffi_wrapper(call_decl) != 0 { return }
+    if tc_decl_is_pure(call_decl) { return }
     if pv_fn_has_any_effect(call_name) != 0 {
         diag_error_at("EffectfulCallInPredicate", EFFECTFUL_CALL_IN_PREDICATE, "predicate calls effectful function `{call_name}` — predicates must be pure", call_node, "call only @pure helpers (or compute the value in the function body)")
         return
@@ -21368,10 +21368,12 @@ fn pv_walk(expr: Int, in_ensures: Int) ! Diag.Report {
     if k == NodeKind.Call {
         let callee = node_left(expr)
         let mut call_name = ""
+        let mut call_decl = -1
         if callee != -1 {
             call_name = tc_unresolved_callee_name(node_name(callee))
+            if node_kind(callee) == NodeKind.Ident { call_decl = pv_bare_callee_decl(node_name(callee)) }
         }
-        pv_validate_call_target(call_name, expr, in_ensures)
+        pv_validate_call_target(call_name, call_decl, expr, in_ensures)
         let is_old = if call_name == "old" { 1 } else { 0 }
         if is_old != 0 { pv_in_old_depth = pv_in_old_depth + 1 }
         let args_sl = node_args(expr)
@@ -21489,26 +21491,27 @@ fn pv_validate_type_alias(td: Int) ! Diag.Report {
 }
 
 // ── @pure annotation + minimal purity check ─────────────────────────
-//
-// `tc_pure_fns` is populated in a first pass over all fns *before* any
-// body is walked, so recursive and mutually-recursive @pure fns work.
-// `pv_validate_call_target` consults this registry to decide whether a
-// non-effectful, non-bootstrap call is allowed in a predicate.
 
-pub let mut tc_pure_fns: Map[Str, Int] = Map()
-pub let mut tc_fn_node_by_name: Map[Str, Int] = Map()
-
-pub fn tc_fn_is_pure(name: Str) -> Int ! State {
-    if tc_pure_fns.contains_key(name) { return 1 }
-    0
+// Purity belongs to the declaration a call reaches: another module's fn of the same name says
+// nothing about it.
+fn tc_decl_is_pure(decl: Int) -> Bool ! State {
+    decl >= 0 && node_kind(decl) == NodeKind.FnDef && has_annotation(decl, "pure") != 0
 }
 
-// True if `name` is a Blink wrapper around a C symbol on the predicate
+// The declaration a bare callee of a predicate reaches. Predicates are checked before name
+// resolution records what each call reaches, so the spelling is resolved here, in the module
+// that writes it.
+fn pv_bare_callee_decl(written: Str) -> Int {
+    let aliased = tc_aliased_callee_decl(written)
+    if aliased >= 0 { return aliased }
+    nr_resolve_bare_call_decl(written, nr_current_module)
+}
+
+// True if `fn_node` is a Blink wrapper around a C symbol on the predicate
 // bootstrap whitelist (today: just `fabs`). The wrapper is FFI and would
 // otherwise be rejected as effectful — the whitelist short-circuits.
-fn pv_is_whitelisted_ffi_wrapper(name: Str) -> Int {
-    if !tc_fn_node_by_name.contains_key(name) { return 0 }
-    let fn_node = tc_fn_node_by_name.get(name).unwrap()
+fn pv_is_whitelisted_ffi_wrapper(fn_node: Int) -> Int {
+    if fn_node < 0 || node_kind(fn_node) != NodeKind.FnDef { return 0 }
     let ffi_ann = get_annotation(fn_node, "ffi")
     if ffi_ann == -1 { return 0 }
     let args_sl = node_args(ffi_ann)
@@ -21581,7 +21584,7 @@ fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` allocates a `{written}` — @pure forbids List/Map/Set allocation", anchor, "compute on existing inputs or drop the @pure annotation")
         } else if pv_fn_has_any_effect(call_name) != 0 {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls effectful function `{written}` — @pure may only call @pure helpers (or len/is_empty/unwrap/abs/fabs)", anchor, "drop the @pure annotation or rewrite without the effectful call")
-        } else if pv_is_whitelisted_call(call_name) == 0 && tc_fn_is_pure(call_name) == 0 {
+        } else if pv_is_whitelisted_call(call_name) == 0 && !tc_decl_is_pure(tc_call_decl_node(node)) {
             // Skip if the callee is unresolvable — could be a stdlib helper
             // (e.g. assert) or a builtin we don't track. Only complain when
             // we can prove it's a defined non-pure user function.
@@ -21694,20 +21697,6 @@ fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
     let mut kids: List[Int] = []
     node_push_value_child_ids(node, kids)
     for c in kids { pp_walk(c, fn_name, anchor) }
-}
-
-fn tc_register_pure_fns(fns_sl: Int) {
-    if fns_sl == -1 { return }
-    let mut i = 0
-    while i < sublist_length(fns_sl) {
-        let fn_node = sublist_get(fns_sl, i)
-        let fn_name = node_name(fn_node)
-        tc_fn_node_by_name.insert(fn_name, fn_node)
-        if has_annotation(fn_node, "pure") != 0 {
-            tc_pure_fns.insert(fn_name, 1)
-        }
-        i = i + 1
-    }
 }
 
 fn tc_check_pure(fn_node: Int) ! Diag.Report {
@@ -24868,8 +24857,6 @@ fn init_types() ! TypeCheck.Register {
     tc_prelude_free_fn.clear()
     for m in nr_module_names.keys() { nr_module_names_of(m).clash.used.clear() }
     tc_hints.clear()
-    tc_pure_fns.clear()
-    tc_fn_node_by_name.clear()
     pv_in_old_depth = 0
     pv_rejected_preds.clear()
     tc_ann_alias_decl.clear()
@@ -25030,12 +25017,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             tc_leave_body_module(saved)
             i = i + 1
         }
-    }
-
-    // Build the @pure registry first so the predicate validator can
-    // consult it when a contract calls a user helper.
-    if fns_sl != -1 {
-        tc_register_pure_fns(fns_sl)
     }
 
     // Validate contract predicates against the SMT-decidable subset.

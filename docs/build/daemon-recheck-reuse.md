@@ -86,8 +86,7 @@ state below again, starting from node 0.
   - per-node results: `tc_node_tid` (`:156`), `tc_call_decl` (`:12449`);
   - signatures: `fnsig_map` (`:270`), `fnsig_pool` (`:352`), `fnsig_effect_names` (`:396`);
   - traits and impls (`:398`-`:444`, `nr_impl_*` `:14153`-`:14158`);
-  - bare-name maps: `tc_symbol_module` (`:1374`), `nr_decls_by_name` (`:12407`),
-    `tc_fn_node_by_name` (`:9851`);
+  - bare-name maps: `tc_symbol_module` (`:1374`), `nr_decls_by_name` (`:12407`);
   - under-determined checks waiting for the end of the program (`:2476`-`:2489`).
 
   `init_types` (`:11163`) resets `ty_pool` and `tc_node_tid`.
@@ -346,7 +345,7 @@ so it stays in the text.
 that carries them: `pv_validate_fn_contracts` (`src/typecheck.bl:9801`),
 `tc_check_contract_verifiable` (`:10127`) and `tc_type_contract_predicates` (`:21455`,
 called from `tc_check_fn` at `:21393`). No call site in N reads a callee's contract. A
-predicate in N that calls a fn of M reads M's `@pure` flag (`tc_fn_is_pure`, `:9608`) and
+predicate in N that calls a fn of M reads M's `@pure` flag (`tc_decl_is_pure`, on the callee's declaration) and
 M's declared effects (`lookup_fnsig`, `:9586`), by name. Both are in M's text. The key
 catches all of it.
 
