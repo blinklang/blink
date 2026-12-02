@@ -1,0 +1,128 @@
+// §5.2.1: a callee with no `! Arena` that assigns a global, or a closure or handler clause
+// that assigns a captured `let mut`, makes no escape, so each program here is valid. An
+// Option payload wider than a word and a child of a recursive type sit behind a box made
+// where the value is built, in the arena that is active then. The assignment must copy
+// those boxes out, or the place reads freed memory once the block closes. `clobber` fills
+// a fresh arena that takes the freed chunks, so a box left in the closed arena reads garbage.
+
+type Entry {
+    Open(raw: Int)
+    Finalized
+}
+
+type Holder { k: Int, o: Option[Entry] }
+
+type Tree {
+    Leaf(v: Int)
+    Node(l: Tree, r: Tree)
+}
+
+effect Setter {
+    effect SetIt {
+        fn set_it(k: Int)
+    }
+}
+
+let mut whole: Option[Entry] = None
+let mut held = Holder { k: 0, o: None }
+let mut tree = Tree.Leaf(0)
+
+fn clobber() {
+    with arena {
+        let mut t: List[Str] = []
+        let mut i = 0
+        while i < 20000 {
+            t.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{i}")
+            i = i + 1
+        }
+        assert_eq(t.len(), 20000)
+    }
+}
+
+fn opt_raw(o: Option[Entry]) -> Int {
+    match o {
+        Some(Open(raw)) => raw
+        _ => -1
+    }
+}
+
+fn tree_sum(t: Tree) -> Int {
+    match t {
+        Leaf(v) => if v < 0 || v > 100000 { 100000 } else { v }
+        Node(l, r) => tree_sum(l) + tree_sum(r)
+    }
+}
+
+fn set_whole(k: Int) { whole = Some(Entry.Open(k)) }
+fn set_field(k: Int) { held.o = Some(Entry.Open(k)) }
+fn set_tree(k: Int) { tree = Tree.Node(Tree.Leaf(k), Tree.Node(Tree.Leaf(1), Tree.Leaf(2))) }
+
+test "a global assigned by a callee inside with arena outlives the block" {
+    with arena {
+        set_whole(42)
+        set_field(43)
+        set_tree(44)
+    }
+    clobber()
+    assert_eq(opt_raw(whole), 42)
+    assert_eq(opt_raw(held.o), 43)
+    assert_eq(tree_sum(tree), 47)
+}
+
+test "a captured let mut assigned by a closure inside with arena outlives the block" {
+    let mut o: Option[Entry] = None
+    let mut h = Holder { k: 0, o: None }
+    let f = fn(k: Int) {
+        o = Some(Entry.Open(k))
+        h.o = Some(Entry.Open(k + 1))
+    }
+    with arena { f(45) }
+    clobber()
+    assert_eq(opt_raw(o), 45)
+    assert_eq(opt_raw(h.o), 46)
+}
+
+test "a captured let mut assigned by a handler clause inside with arena outlives the block" {
+    let mut o: Option[Entry] = None
+    let mut t = Tree.Leaf(0)
+    with handler Setter {
+        fn set_it(k: Int) {
+            o = Some(Entry.Open(k))
+            t = Tree.Node(Tree.Leaf(k), Tree.Leaf(1))
+        }
+    } {
+        with arena { setter.set_it(48) }
+    }
+    clobber()
+    assert_eq(opt_raw(o), 48)
+    assert_eq(tree_sum(t), 49)
+}
+
+// `Outer.inner` embeds its owner through `Inner.Deeper`, so it sits behind a box, and a write
+// under it gives each owner on the way out a fresh box. Those boxes go where the global
+// lives too.
+type Outer { n: Int, inner: Inner }
+
+type Inner {
+    Flat(m: Int)
+    Deeper(o: Outer)
+}
+
+let mut outer = Outer { n: 0, inner: Inner.Flat(0) }
+
+fn inner_sum(i: Inner) -> Int {
+    match i {
+        Flat(m) => m
+        Deeper(o) => o.n + inner_sum(o.inner)
+    }
+}
+
+fn write_under_box(k: Int) {
+    outer.inner = Inner.Deeper(Outer { n: k, inner: Inner.Flat(k + 1) })
+}
+
+test "a write to a boxed field of a global by a callee inside with arena outlives the block" {
+    with arena { write_under_box(50) }
+    clobber()
+    assert_eq(inner_sum(outer.inner), 101)
+}

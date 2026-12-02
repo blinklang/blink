@@ -1,0 +1,354 @@
+// cg_rehome.bl: moving the boxes inside a stored value to where the store keeps it (§5.2.1).
+//
+// Some parts of a value sit behind a box made where the value was built, in the arena that
+// was active then: an Option payload wider than a word, a Result arm held by pointer, and a
+// member that embeds its owner. A store into a place that outlives that arena (a container
+// made outside it, a global, a `let mut` a closure or handler clause captured) keeps the
+// value after the arena frees the box. So the store calls `blink_rehome_<T>(value, home)`,
+// which copies the value and gives each such box a fresh box in `home` (NULL is the GC
+// heap), all the way down. A string, container, closure or handle inside the value is a
+// reference, not a box of the value, and stays as it is.
+//
+// A live value's boxes are in the current arena or in one that outlives it. So a store
+// whose home is the current arena keeps every box where it is, and the walker returns at
+// once: a program outside every arena pays one compare per store.
+//
+// A recursive type holds itself behind its boxes, so its walker calls itself. Walkers are
+// built on demand through cg_promote's queue, which prints a prototype ahead of every body.
+
+import diagnostics.{Diag, diag_ice_at, diag_is_ice_seg, ARENA_PROMOTION_INVARIANT, UNSOLVED_TYPEVAR_AT_CODEGEN}
+import layout.{
+    LayoutRecord, Position, SlotForm, Slot, child_tid, carrier_member_layout, enum_tag_tid,
+    field_layout_of, layout_of, tid_is_opaque_handle, ensure_typedef_for, pointer_spelling,
+}
+import cname.{c_field_name, c_mint_local, c_tuple_member, c_variant_discriminant, c_variant_field_path, c_enum_tag_member, c_rehome_walker_name}
+import cg_promote.{
+    cg_promote_on_demand_claim, cg_promote_on_demand_settle, cg_promote_on_demand_queue, PROMOTE_TAG_SOME,
+    PROMOTE_TAG_OK, PROMOTE_TAG_ERR, PROMOTE_SOME_MEMBER, PROMOTE_OK_MEMBER, PROMOTE_ERR_MEMBER,
+}
+import cg_reg.{cg_reg_tid_for_decl}
+import ir.{
+    ir_arena_target, ir_assign, ir_binary, ir_block, ir_box_in, ir_call_direct, ir_carrier_tag, ir_cast,
+    ir_const, ir_field_get, ir_if, ir_let, ir_return, ir_switch, ir_unbox, ir_var_ref, ir_verify_in_frame,
+}
+import typecheck.{
+    TYPE_BOOL, TYPE_INT, TyKind, tc_enum_variant_slots, tc_evar_field_slots, tc_evar_name, tc_evfield_name,
+    tc_evfield_tid, tc_member_tid_at_instance, tc_resolve, range_repr_tid, tc_sfield_name, tc_sfield_tid,
+    tc_struct_field_slots, tc_tid_child_count, tc_tid_decl_node, tc_tid_kind, tc_type_str,
+}
+import parser.{node_fields, node_name, sublist_get, sublist_length}
+
+// The walker's parameters: the value, and the arena its boxes move to.
+let REHOME_VALUE = "value"
+let REHOME_HOME = "home"
+// The thread's current arena, which the runtime keeps; NULL outside every arena.
+let CURRENT_ARENA = "__blink_current_arena"
+
+// The kinds of value whose members a walker reaches. Every other kind holds no box of its
+// own value: a scalar is its word, and a string, container, closure or handle is a
+// reference to storage the store does not copy.
+type HoldKind { Opaque, Record, Tagged, Carrier, Tuple }
+
+// The tid the walk answers for: a Range is held as its repr tuple.
+fn rehome_res(tid: Int) -> Int {
+    let r = tc_resolve(tid)
+    if r >= 0 && tc_tid_kind(r) == TyKind.Range { return tc_resolve(range_repr_tid(r)) }
+    r
+}
+
+fn hold_kind(r: Int) -> HoldKind {
+    if r < 0 { return HoldKind.Opaque }
+    let k = tc_tid_kind(r)
+    if k == TyKind.Tuple { return HoldKind.Tuple }
+    let by_value = k == TyKind.Struct || k == TyKind.Enum || k == TyKind.Option || k == TyKind.Result
+    if !by_value || tid_is_opaque_handle(r) { return HoldKind.Opaque }
+    // A value layout holds in one word is its own copy: nothing in it is boxed.
+    if layout_of(r, Position.Local).slot_form == SlotForm.InlineWord { return HoldKind.Opaque }
+    if k == TyKind.Struct { return HoldKind.Record }
+    if k == TyKind.Enum { return HoldKind.Tagged }
+    HoldKind.Carrier
+}
+
+// Whether a value of this type holds a box made where the value was built.
+fn cg_rehome_needed(tid: Int) -> Bool ! State { holds(tid, []) }
+
+// `open` lists the types being answered. A type that holds itself holds a box, since only
+// a box makes that possible, so meeting one again answers yes.
+fn holds(tid: Int, open: List[Int]) -> Bool ! State {
+    let r = rehome_res(tid)
+    if r < 0 { return false }
+    let mut inner: List[Int] = []
+    for o in open {
+        if o == r { return true }
+        inner.push(o)
+    }
+    inner.push(r)
+    match hold_kind(r) {
+        HoldKind.Opaque => false
+        HoldKind.Record => {
+            for slot in tc_struct_field_slots(r) {
+                if member_holds(r, tc_member_tid_at_instance(tc_sfield_tid(slot), r), inner) { return true }
+            }
+            false
+        }
+        HoldKind.Tagged => {
+            let decl = tc_tid_decl_node(r)
+            if decl < 0 { return false }
+            for v in tc_enum_variant_slots(cg_reg_tid_for_decl(decl)) {
+                for f in tc_evar_field_slots(v) {
+                    if member_holds(r, tc_member_tid_at_instance(tc_evfield_tid(f), r), inner) { return true }
+                }
+            }
+            false
+        }
+        HoldKind.Carrier => {
+            if arm_holds(r, Slot.Inner1, inner) { return true }
+            tc_tid_kind(r) == TyKind.Result && arm_holds(r, Slot.Inner2, inner)
+        }
+        HoldKind.Tuple => {
+            let mut i = 0
+            while i < tc_tid_child_count(r) {
+                if holds(child_tid(r, Slot.Elem(i)), inner) { return true }
+                i = i + 1
+            }
+            false
+        }
+    }
+}
+
+fn member_holds(owner: Int, ftid: Int, open: List[Int]) -> Bool ! State {
+    if field_layout_of(owner, ftid).slot_form == SlotForm.PointerBoxed { return true }
+    holds(ftid, open)
+}
+
+fn arm_holds(r: Int, slot: Slot, open: List[Int]) -> Bool ! State {
+    let inner = child_tid(r, slot)
+    if inner < 0 { return false }
+    if carrier_member_layout(r, slot).slot_form == SlotForm.PointerBoxed { return true }
+    holds(inner, open)
+}
+
+// `value` with each box inside it moved to the arena `home` names (an ArenaTarget), or
+// `value` itself when its type holds no box. -1 after a refusal.
+pub fn cg_rehome_value(tid: Int, value: Int, home: Int, span: Int) -> Int ! State, Diag.Report {
+    if value < 0 || home < 0 { return -1 }
+    if !cg_rehome_needed(tid) { return value }
+    let symbol = rehome_walker(tid, span)
+    if symbol == "" { return -1 }
+    let rec = layout_of(tid, Position.Return)
+    ir_call_direct(tid, span, rec.c_spelling, symbol, rec.slot_form, [value, home])
+}
+
+// The GC heap, as a home: a global or a captured cell lives there or in memory the
+// collector scans, so a box there is reachable for as long as the place is.
+pub fn cg_rehome_gc_home(span: Int) -> Int ! State { ir_arena_target(span, "NULL") }
+
+fn rehome_walker(tid: Int, span: Int) -> Str ! Diag.Report {
+    let symbol = c_rehome_walker_name(tid)
+    if diag_is_ice_seg(symbol) {
+        diag_ice_at("RehomeWalkerUnnamed", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "no walker name for {tc_type_str(rehome_res(tid))}: {symbol}", span,
+            "every type a store keeps must be concrete and nameable; this is a compiler bug")
+        return ""
+    }
+    match cg_promote_on_demand_claim(symbol) {
+        Some(known) => { return known }
+        None => {}
+    }
+    cg_promote_on_demand_settle(symbol, build_walker(tid, symbol, span))
+}
+
+// What one walker body reads: the value handed in and the copy it builds.
+type Rehome {
+    tid: Int
+    span: Int
+    out: Str
+    rec: LayoutRecord
+}
+
+fn value_ref(w: Rehome) -> Int { ir_var_ref(w.tid, w.span, w.rec.c_spelling, REHOME_VALUE, w.rec.slot_form) }
+
+fn out_ref(w: Rehome) -> Int { ir_var_ref(w.tid, w.span, w.rec.c_spelling, w.out, w.rec.slot_form) }
+
+fn home_ref(span: Int) -> Int { ir_arena_target(span, REHOME_HOME) }
+
+fn bools() -> Str { layout_of(TYPE_BOOL, Position.Local).c_spelling }
+
+fn int_const(span: Int, text: Str) -> Int { ir_const(TYPE_INT, span, layout_of(TYPE_INT, Position.Local).c_spelling, text) }
+
+fn invariant(span: Int, message: Str) ! Diag.Report {
+    diag_ice_at("ArenaRehomeInvariant", ARENA_PROMOTION_INVARIANT, message, span, "this is a compiler bug")
+}
+
+fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let _ = ensure_typedef_for(tid)
+    let rec = layout_of(tid, Position.Local)
+    let w = Rehome { tid: tid, span: span, out: c_mint_local("out"), rec: rec }
+    let here = ir_binary(TYPE_BOOL, span, bools(), "==", home_ref(span), ir_arena_target(span, CURRENT_ARENA))
+    let mut stmts: List[Int] = [
+        ir_if(span, here, ir_block(span, [ir_return(span, value_ref(w))]), -1),
+        ir_let(tid, span, rec.c_spelling, w.out, rec.slot_form, value_ref(w)),
+    ]
+    let fixes = walk_fixes(w)
+    if fixes.len() == 1 && fixes.get(0).unwrap() < 0 { return false }
+    for f in fixes { stmts.push(f) }
+    stmts.push(ir_return(span, out_ref(w)))
+    let body = ir_block(span, stmts)
+    let problems = ir_verify_in_frame(body, [REHOME_VALUE, REHOME_HOME])
+    if problems.len() > 0 {
+        invariant(span, "the rehome walker {symbol} does not verify: {problems.get(0).unwrap()}")
+        return false
+    }
+    let params = ["{layout_of(tid, Position.Param).c_spelling} {REHOME_VALUE}", "blink_arena_t* {REHOME_HOME}"]
+    cg_promote_on_demand_queue(symbol, layout_of(tid, Position.Return).c_spelling, params, body)
+    true
+}
+
+// The statements that fix `out` after it is declared as a copy of `value`. A one-element
+// list holding -1 is a refusal.
+fn walk_fixes(w: Rehome) -> List[Int] ! Diag.Report {
+    let r = rehome_res(w.tid)
+    match hold_kind(r) {
+        HoldKind.Record => record_fixes(w, r)
+        HoldKind.Tagged => tagged_fixes(w, r)
+        HoldKind.Carrier => carrier_fixes(w, r)
+        HoldKind.Tuple => tuple_fixes(w, r)
+        HoldKind.Opaque => {
+            invariant(w.span, "{tc_type_str(r)} reached the rehome walker, and it holds no box")
+            [-1]
+        }
+    }
+}
+
+// `out.path = rehome(value.path)` for a member held by value, or, for a member boxed
+// because it embeds its owner, a fresh box in `home` of its rehomed value. -2 when the
+// member holds no box; -1 after a refusal.
+fn owned_member_fix(w: Rehome, r: Int, mtid: Int, path: Str) -> Int ! Diag.Report {
+    let span = w.span
+    let frec = field_layout_of(r, mtid)
+    if frec.slot_form != SlotForm.PointerBoxed {
+        if !cg_rehome_needed(mtid) { return -2 }
+        return by_value_fix(w, mtid, frec, path)
+    }
+    let held = layout_of(mtid, Position.Local)
+    let ptr = pointer_spelling(held.c_spelling)
+    let word = ir_field_get(mtid, span, frec.c_spelling, path, frec.slot_form, value_ref(w))
+    let read = ir_unbox(mtid, span, held.c_spelling, held.slot_form, ir_cast(mtid, span, ptr, word))
+    let moved = cg_rehome_value(mtid, read, home_ref(span), span)
+    if moved < 0 { return -1 }
+    let boxed = ir_cast(mtid, span, frec.c_spelling, ir_box_in(mtid, span, ptr, held.c_spelling, moved, home_ref(span)))
+    ir_assign(span, ir_field_get(mtid, span, frec.c_spelling, path, frec.slot_form, out_ref(w)), boxed)
+}
+
+fn by_value_fix(w: Rehome, mtid: Int, mrec: LayoutRecord, path: Str) -> Int ! Diag.Report {
+    let span = w.span
+    let read = ir_field_get(mtid, span, mrec.c_spelling, path, mrec.slot_form, value_ref(w))
+    let moved = cg_rehome_value(mtid, read, home_ref(span), span)
+    if moved < 0 { return -1 }
+    ir_assign(span, ir_field_get(mtid, span, mrec.c_spelling, path, mrec.slot_form, out_ref(w)), moved)
+}
+
+fn record_fixes(w: Rehome, r: Int) -> List[Int] ! Diag.Report {
+    let mut out: List[Int] = []
+    for slot in tc_struct_field_slots(r) {
+        let ftid = tc_member_tid_at_instance(tc_sfield_tid(slot), r)
+        let fix = owned_member_fix(w, r, ftid, c_field_name(r, tc_sfield_name(slot)))
+        if fix == -1 { return [-1] }
+        if fix >= 0 { out.push(fix) }
+    }
+    out
+}
+
+// One case per variant whose payload holds a box; every other variant is its own copy.
+fn tagged_fixes(w: Rehome, r: Int) -> List[Int] ! Diag.Report {
+    let decl = tc_tid_decl_node(r)
+    if decl < 0 {
+        invariant(w.span, "enum {tc_type_str(r)} reached the rehome walker with no declaration")
+        return [-1]
+    }
+    let slots = tc_enum_variant_slots(cg_reg_tid_for_decl(decl))
+    let vars = node_fields(decl)
+    let mut cases: List[Int] = []
+    let mut i = 0
+    while i < slots.len() {
+        let slot = slots.get(i).unwrap()
+        let vnode = if vars == -1 || i >= sublist_length(vars) { -1 } else { sublist_get(vars, i) }
+        if vnode < 0 || node_name(vnode) != tc_evar_name(slot) {
+            invariant(w.span, "variant {i} of {tc_type_str(r)} is registered and declared differently")
+            return [-1]
+        }
+        let mut fixes: List[Int] = []
+        for f in tc_evar_field_slots(slot) {
+            let ftid = tc_member_tid_at_instance(tc_evfield_tid(f), r)
+            let fix = owned_member_fix(w, r, ftid, c_variant_field_path(r, tc_evar_name(slot), tc_evfield_name(f)))
+            if fix == -1 { return [-1] }
+            if fix >= 0 { fixes.push(fix) }
+        }
+        if fixes.len() > 0 {
+            cases.push(int_const(w.span, c_variant_discriminant(r, vnode)))
+            cases.push(ir_block(w.span, fixes))
+        }
+        i = i + 1
+    }
+    let tag = ir_field_get(enum_tag_tid(), w.span, layout_of(enum_tag_tid(), Position.Field).c_spelling,
+        c_enum_tag_member(), SlotForm.InlineWord, value_ref(w))
+    [ir_switch(w.span, tag, cases, ir_block(w.span, []))]
+}
+
+fn carrier_fixes(w: Rehome, r: Int) -> List[Int] ! Diag.Report {
+    let is_option = tc_tid_kind(r) == TyKind.Option
+    let mut out: List[Int] = []
+    let tag = if is_option { PROMOTE_TAG_SOME } else { PROMOTE_TAG_OK }
+    let member = if is_option { PROMOTE_SOME_MEMBER } else { PROMOTE_OK_MEMBER }
+    let first = arm_fix(w, r, Slot.Inner1, tag, member)
+    if first == -1 { return [-1] }
+    if first >= 0 { out.push(first) }
+    if !is_option {
+        let second = arm_fix(w, r, Slot.Inner2, PROMOTE_TAG_ERR, PROMOTE_ERR_MEMBER)
+        if second == -1 { return [-1] }
+        if second >= 0 { out.push(second) }
+    }
+    out
+}
+
+// `if (value.tag == T) out.member = ...`, where a boxed member gets a fresh box in `home`
+// around its rehomed value. -2 when the arm holds no box.
+fn arm_fix(w: Rehome, r: Int, slot: Slot, tag_text: Str, member: Str) -> Int ! Diag.Report {
+    let span = w.span
+    let inner = child_tid(r, slot)
+    if inner < 0 { return -2 }
+    let mrec = carrier_member_layout(r, slot)
+    let boxed = mrec.slot_form == SlotForm.PointerBoxed
+    if !boxed && !cg_rehome_needed(inner) { return -2 }
+    let fix = if boxed { boxed_arm_fix(w, inner, mrec, member) } else { by_value_fix(w, inner, mrec, member) }
+    if fix < 0 { return -1 }
+    let ints = layout_of(TYPE_INT, Position.Local).c_spelling
+    let hit = ir_binary(TYPE_BOOL, span, bools(), "==", ir_carrier_tag(TYPE_INT, span, ints, value_ref(w)), int_const(span, tag_text))
+    ir_if(span, hit, ir_block(span, [fix]), -1)
+}
+
+fn boxed_arm_fix(w: Rehome, inner: Int, mrec: LayoutRecord, member: Str) -> Int ! Diag.Report {
+    let span = w.span
+    let vrec = layout_of(inner, Position.Local)
+    let ptr = ir_field_get(inner, span, mrec.c_spelling, member, mrec.slot_form, value_ref(w))
+    let read = ir_unbox(inner, span, vrec.c_spelling, vrec.slot_form, ptr)
+    let moved = cg_rehome_value(inner, read, home_ref(span), span)
+    if moved < 0 { return -1 }
+    let boxed = ir_box_in(inner, span, mrec.c_spelling, vrec.c_spelling, moved, home_ref(span))
+    ir_assign(span, ir_field_get(inner, span, mrec.c_spelling, member, mrec.slot_form, out_ref(w)), boxed)
+}
+
+fn tuple_fixes(w: Rehome, r: Int) -> List[Int] ! Diag.Report {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < tc_tid_child_count(r) {
+        let etid = child_tid(r, Slot.Elem(i))
+        if cg_rehome_needed(etid) {
+            let fix = by_value_fix(w, etid, layout_of(etid, Position.TupleElem), c_tuple_member(i))
+            if fix < 0 { return [-1] }
+            out.push(fix)
+        }
+        i = i + 1
+    }
+    out
+}

@@ -63,7 +63,7 @@ import cg_expr.{
     cg_expr_take_pending, cg_expr_value_count, lower_expr, cg_expr_sequence, cg_expr_lower_pair, x_global_read,
     cg_expr_clear_old_snapshots, cg_expr_set_old_snapshot,
     x_layout_checked, x_panic_at, x_panic_what, x_site_args, x_stopped, x_unbox_payload, ArithSite, lower_arith_operator,
-    cg_expr_field_stored, cg_expr_field_value, cg_expr_option_none, cg_expr_option_some,
+    cg_expr_field_stored_in, cg_expr_field_value, cg_expr_option_none, cg_expr_option_some,
 }
 import cg_eff.{
     cg_eff_async_scope_exit_symbol, cg_eff_binder_is_shared, cg_eff_block_handler_calls,
@@ -83,6 +83,7 @@ import cg_promote.{
     cg_promote_arena_enter, cg_promote_arena_exit, cg_promote_body_enter, cg_promote_body_exit,
     cg_promote_innermost_ctx, cg_promote_needs_walk, cg_promote_on_exit, cg_promote_value,
 }
+import cg_rehome.{cg_rehome_gc_home, cg_rehome_value}
 import cg_trace.{cg_trace_body_enter, cg_trace_body_leave, cg_trace_body_traced, cg_trace_exit_value, cg_trace_exit_void, cg_trace_state}
 
 // A carrier holds its discriminant in `tag`, its Option payload in `value` and its
@@ -1570,8 +1571,24 @@ fn lower_assign(node: Int) -> Int ! Diag.Report {
     if tid >= 0 && cs_is_void_like(tid) && !cg_expr_is_registered(rhs) {
         return traced_store(node, target, lower_stmt_tail(rhs, TAIL_DISCARD, "", -1))
     }
-    if place_crosses_box(target) { return traced_store(node, target, assign_through_boxes(node, target, lower_value(rhs))) }
-    traced_store(node, target, ir_assign(node, lower_target(target), lower_value(rhs)))
+    let outlives = place_outlives_arena(target)
+    let lowered = lower_value(rhs)
+    let value = if outlives { cg_rehome_value(tid, lowered, cg_rehome_gc_home(node), node) } else { lowered }
+    if place_crosses_box(target) { return traced_store(node, target, assign_through_boxes(node, target, value, outlives)) }
+    traced_store(node, target, ir_assign(node, lower_target(target), value))
+}
+
+// Whether a place may outlive the arena active at a store into it, so the boxes the stored
+// value holds must move out of that arena (cg_rehome). A global and a `let mut` a closure or
+// handler clause shares live past any arena a call into them opens. A local of this frame
+// does not: a store from inside `with arena` into one declared outside it is E0700.
+fn place_outlives_arena(place: Int) -> Bool ! Diag.Report {
+    let mut root = place
+    while node_kind(root) == NodeKind.FieldAccess { root = node_obj(root) }
+    if node_kind(root) != NodeKind.Ident { return false }
+    let name = node_name(root)
+    if tid_of_binder(cur_scope(), name) >= 0 { return binder_is_celled(cur_scope(), name) }
+    tc_global_decl_node(root) >= 0
 }
 
 // A store to a binding or to a part of it, followed by its state event when the body is
@@ -1605,7 +1622,8 @@ fn place_crosses_box(place: Int) -> Bool ! Diag.Report {
 // that is not boxed.
 // The value is held first: what it runs can write the same value, and that write has to
 // be in the copy that goes back.
-fn assign_through_boxes(node: Int, place: Int, value: Int) -> Int ! Diag.Report {
+// A place that outlives the arena (place_outlives_arena) gets each fresh box in the GC heap.
+fn assign_through_boxes(node: Int, place: Int, value: Int, outlives: Bool) -> Int ! Diag.Report {
     if value < 0 { return -1 }
     let tid = stmt_tid(place)
     if tid < 0 { return -1 }
@@ -1613,12 +1631,12 @@ fn assign_through_boxes(node: Int, place: Int, value: Int) -> Int ! Diag.Report 
     if x_stopped(rec) { return -1 }
     let held = c_mint_local("value")
     let mut out: List[Int] = [ir_let(tid, place, rec.c_spelling, held, rec.slot_form, value)]
-    if !assign_place(node, place, ir_var_ref(tid, place, rec.c_spelling, held, rec.slot_form), out) { return -1 }
+    if !assign_place(node, place, ir_var_ref(tid, place, rec.c_spelling, held, rec.slot_form), outlives, out) { return -1 }
     ir_block(node, out)
 }
 
 // `place` crosses a box (place_crosses_box): its own field is boxed, or its owner is under one.
-fn assign_place(node: Int, place: Int, value: Int, out: List[Int]) -> Bool ! Diag.Report {
+fn assign_place(node: Int, place: Int, value: Int, outlives: Bool, out: List[Int]) -> Bool ! Diag.Report {
     let obj = node_obj(place)
     let otid = stmt_tid(obj)
     let ftid = stmt_tid(place)
@@ -1629,7 +1647,8 @@ fn assign_place(node: Int, place: Int, value: Int, out: List[Int]) -> Bool ! Dia
         "assigned field has no C layout", "monomorphisation must resolve every type codegen reads; this is a compiler bug")
     if x_stopped(checked) { return false }
     let member = if is_struct { c_field_name(otid, node_name(place)) } else { c_tuple_member(node_name(place).to_int()) }
-    let stored = cg_expr_field_stored(ftid, place, checked, value)
+    let home = if outlives { cg_rehome_gc_home(place) } else { -1 }
+    let stored = cg_expr_field_stored_in(ftid, place, checked, value, home)
     if stored < 0 { return false }
     if !place_crosses_box(obj) {
         let base = lower_target(obj)
@@ -1642,7 +1661,7 @@ fn assign_place(node: Int, place: Int, value: Int, out: List[Int]) -> Bool ! Dia
     out.push(ir_let(otid, obj, orec.c_spelling, tmp, orec.slot_form, lower_value(obj)))
     let base = ir_var_ref(otid, obj, orec.c_spelling, tmp, orec.slot_form)
     out.push(ir_assign(node, ir_field_get(ftid, place, checked.c_spelling, member, checked.slot_form, base), stored))
-    assign_place(node, obj, ir_var_ref(otid, obj, orec.c_spelling, tmp, orec.slot_form), out)
+    assign_place(node, obj, ir_var_ref(otid, obj, orec.c_spelling, tmp, orec.slot_form), outlives, out)
 }
 
 // Whether a target is a place this stage can build an lvalue for: a bare local this module
@@ -1709,7 +1728,7 @@ fn lower_compound_assign(node: Int) -> Int ! Diag.Report {
     let site = ArithSite { node: node, op: node_op(node), tid: tid, lhs_node: target, rhs_node: node_value(node) }
     let sum = lower_arith_operator(site, read, lower_value(node_value(node)))
     if sum < 0 { return -1 }
-    if crosses { return traced_store(node, target, assign_through_boxes(node, target, sum)) }
+    if crosses { return traced_store(node, target, assign_through_boxes(node, target, sum, place_outlives_arena(target))) }
     traced_store(node, target, ir_assign(node, lower_target(target), sum))
 }
 

@@ -1,7 +1,9 @@
 // §5.2.1: a callee with no `! Arena` that stores a value into a container made outside
 // `with arena` makes no escape, so each program here is valid. A value wider than a word
 // sits in its slot behind a box the store makes, and that box must live where the
-// container lives, not in the arena that is active at the store. `clobber` fills a fresh
+// container lives, not in the arena that is active at the store. So must each box inside
+// the value: a wide `Some` payload or a recursive child, boxed where the value was built.
+// `clobber` fills a fresh
 // arena that takes the freed chunks, so a box left in the closed arena reads garbage.
 
 type Entry {
@@ -236,12 +238,8 @@ test "a Map made in an outer arena keeps a value stored inside an inner one" {
 }
 
 // An Option holds a wide payload behind a box of its own, made where `Some(...)` is built,
-// before the store knows which container keeps it. The store moves its own box to the
-// container's owner but not that inner one.
-test.failing(
-    "an Option value stored by a callee inside with arena outlives the block",
-    reason: "the payload box of Some(...) is made in the active arena, and a store does not yet move a box inside the stored value",
-) {
+// before the store knows which container keeps it, so the store copies that box too.
+test "an Option value stored by a callee inside with arena outlives the block" {
     let mut m: Map[Int, Option[Entry]] = Map.new()
     let mut i = 0
     while i < 40 {
@@ -255,6 +253,236 @@ test.failing(
         match m.get(i) {
             Some(Some(e)) => if raw_of(e) != i + 1000 { bad = bad + 1 }
             _ => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+// A recursive enum holds each child behind a box made where the node is built, so a store
+// copies the whole tree of boxes, not only the top one.
+type Tree {
+    Leaf(v: Int)
+    Node(l: Tree, r: Tree)
+}
+
+fn push_tree(mut l: List[Tree], k: Int) { l.push(Tree.Node(Tree.Leaf(k), Tree.Node(Tree.Leaf(1000), Tree.Leaf(1)))) }
+
+fn tree_sum(t: Tree) -> Int {
+    match t {
+        Leaf(v) => if v < 0 || v > 100000 { 100000 } else { v }
+        Node(l, r) => tree_sum(l) + tree_sum(r)
+    }
+}
+
+test "a recursive enum pushed by a callee inside with arena outlives the block" {
+    let mut l: List[Tree] = []
+    let mut i = 0
+    while i < 40 {
+        with arena { push_tree(l, i) }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    for t in l {
+        if tree_sum(t) != i + 1001 { bad = bad + 1 }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+    assert_eq(l.len(), 40)
+}
+
+// A struct field that holds its own type sits behind a box too.
+type Chain { v: Int, next: Option[Chain] }
+
+fn push_chain(mut l: List[Chain], k: Int) { l.push(Chain { v: k, next: Some(Chain { v: k + 1000, next: None }) }) }
+
+test "a struct that holds its own type pushed by a callee inside with arena outlives the block" {
+    let mut l: List[Chain] = []
+    let mut i = 0
+    while i < 40 {
+        with arena { push_chain(l, i) }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        match l.get(i) {
+            Some(c) => match c.next {
+                Some(n) => if c.v != i || n.v != i + 1000 { bad = bad + 1 }
+                None => { bad = bad + 1 }
+            }
+            None => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+// A Result holds an Err struct wider than a word behind a box.
+fn put_err(mut m: Map[Int, Result[Int, Wide]], k: Int) { m.insert(k, Err(Wide { a: k, b: k + 1, c: k + 2 })) }
+
+test "an Err struct stored by a callee inside with arena outlives the block" {
+    let mut m: Map[Int, Result[Int, Wide]] = Map.new()
+    let mut i = 0
+    while i < 40 {
+        with arena { put_err(m, i) }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        match m.get(i) {
+            Some(Err(w)) => if !wide_ok(w, i) { bad = bad + 1 }
+            _ => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+type Holder { k: Int, o: Option[Entry] }
+
+fn push_holder(mut l: List[Holder], k: Int) { l.push(Holder { k: k, o: Some(Entry.Open(k + 1000)) }) }
+fn push_pair(mut l: List[(Int, Option[Entry])], k: Int) { l.push((k, Some(Entry.Open(k + 1000)))) }
+fn put_nested(mut m: Map[Int, Option[Option[Entry]]], k: Int) { m.insert(k, Some(Some(Entry.Open(k + 1000)))) }
+
+fn opt_raw(o: Option[Entry]) -> Int {
+    match o {
+        Some(e) => raw_of(e)
+        None => -2
+    }
+}
+
+test "an Option inside a struct, a tuple or another Option stored by a callee outlives the block" {
+    let mut hs: List[Holder] = []
+    let mut ps: List[(Int, Option[Entry])] = []
+    let mut ns: Map[Int, Option[Option[Entry]]] = Map.new()
+    let mut i = 0
+    while i < 40 {
+        with arena {
+            push_holder(hs, i)
+            push_pair(ps, i)
+            put_nested(ns, i)
+        }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    i = 0
+    while i < 40 {
+        match hs.get(i) {
+            Some(h) => if h.k != i || opt_raw(h.o) != i + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
+        }
+        match ps.get(i) {
+            Some((k, o)) => if k != i || opt_raw(o) != i + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
+        }
+        match ns.get(i) {
+            Some(Some(o)) => if opt_raw(o) != i + 1000 { bad = bad + 1 }
+            _ => { bad = bad + 1 }
+        }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+// A key that holds its own type keeps each child behind a box made where the key is built.
+@derive(Hash, Eq)
+type Keyed {
+    KLeaf(v: Int)
+    KNode(k: Int, inner: Keyed)
+}
+
+fn keyed(k: Int) -> Keyed { Keyed.KNode(k, Keyed.KLeaf(k + 1000)) }
+fn put_keyed(mut m: Map[Keyed, Int], k: Int) { m.insert(keyed(k), k) }
+fn put_keyed_member(mut s: Set[Keyed], k: Int) { s.insert(keyed(k)) }
+
+fn keyed_k(x: Keyed) -> Int {
+    match x {
+        KNode(k, inner) => match inner {
+            KLeaf(v) => if v == k + 1000 { k } else { -1 }
+            _ => -1
+        }
+        _ => -1
+    }
+}
+
+fn keyed_ok(x: Keyed, k: Int) -> Bool { keyed_k(x) == k }
+
+test "a Map key and a Set member that hold their own type stored by a callee outlive the block" {
+    let mut m: Map[Keyed, Int] = Map.new()
+    let mut s: Set[Keyed] = Set.new()
+    let mut i = 0
+    while i < 40 {
+        with arena {
+            put_keyed(m, i)
+            put_keyed_member(s, i)
+        }
+        i = i + 1
+    }
+    clobber()
+    let mut bad = 0
+    for (x, k) in m.entries() {
+        if !keyed_ok(x, k) { bad = bad + 1 }
+    }
+    for x in s {
+        if keyed_k(x) < 0 { bad = bad + 1 }
+    }
+    i = 0
+    while i < 40 {
+        if m.get(keyed(i)) != Some(i) { bad = bad + 1 }
+        if !s.contains(keyed(i)) { bad = bad + 1 }
+        i = i + 1
+    }
+    assert_eq(bad, 0)
+}
+
+test "a Map made in an outer arena keeps an Option stored inside an inner one" {
+    let bad = with arena {
+        let mut m: Map[Int, Option[Entry]] = Map.new()
+        let mut i = 0
+        while i < 40 {
+            with arena { put_option(m, i) }
+            i = i + 1
+        }
+        clobber()
+        let mut b = 0
+        i = 0
+        while i < 40 {
+            match m.get(i) {
+                Some(o) => if opt_raw(o) != i + 1000 { b = b + 1 }
+                None => { b = b + 1 }
+            }
+            i = i + 1
+        }
+        b
+    }
+    assert_eq(bad, 0)
+}
+
+test "an Option stored by a handler clause run inside with arena outlives the block" {
+    let mut m: Map[Int, Option[Entry]] = Map.new()
+    with handler Registry {
+        fn enroll(k: Int) { m.insert(k, Some(Entry.Open(k + 1000))) }
+    } {
+        let mut i = 0
+        while i < 40 {
+            with arena { registry.enroll(i) }
+            i = i + 1
+        }
+    }
+    clobber()
+    let mut bad = 0
+    let mut i = 0
+    while i < 40 {
+        match m.get(i) {
+            Some(o) => if opt_raw(o) != i + 1000 { bad = bad + 1 }
+            None => { bad = bad + 1 }
         }
         i = i + 1
     }
