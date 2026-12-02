@@ -39856,7 +39856,7 @@ fn tc_trait_need(tid: Int, tr: Str, visiting: List[Int]) -> List[Int] {
     match tr {
         "Eq" => tc_eq_need(tid, visiting)
         "Ord" => tc_ord_need(tid, visiting)
-        "Hash" => tc_hash_need(tid)
+        "Hash" => tc_hash_need(tid, visiting)
         "Debug" => tc_debug_need(tid, visiting)
         "Serialize" | "Deserialize" => tc_json_need(tid, tr, visiting)
         "Clone" => tc_clone_need(tid, visiting)
@@ -39873,10 +39873,34 @@ pub fn tc_trait_has_need_rule(tr: Str) -> Bool {
     }
 }
 
-// Hash has no chain: its closed list answers for the type as a whole.
-fn tc_hash_need(tid0: Int) -> List[Int] {
+// Hash's closed list answers for a container as a whole. A tuple and a derived type hash each
+// part, so the chain goes on to the part that lacks `Hash`.
+fn tc_hash_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
-    if tc_hash_fact_by_bounds(tid) == -1 { [tid] } else { [] }
+    if tc_hash_fact_by_bounds(tid) != -1 { return [] }
+    let k = type_kind(tid)
+    if (k == TyKind.Struct || k == TyKind.Enum) && tc_tid_base_derives(tid, "Hash") {
+        return tc_derived_need_through_fields(tid, "Hash", visiting)
+    }
+    if k != TyKind.Tuple { return [tid] }
+    for p in tc_tuple_elem_tids(tid) {
+        let need = tc_hash_need(p, visiting)
+        if need.len() > 0 { return eq_need_through(tid, need) }
+    }
+    [tid]
+}
+
+// The chain from `tid`, an instance of a type that derives `tr` and lacks it, to the field read
+// at the instance that lacks `tr`; `[tid]` when no one field does. A repeat of a type that holds
+// itself asks nothing, so a field that reaches the type again is not the one that lacks `tr`.
+fn tc_derived_need_through_fields(tid: Int, tr: Str, visiting: List[Int]) -> List[Int] {
+    if tc_need_visited(visiting, tid) { return [] }
+    let inner = tc_need_visiting(visiting, tid)
+    for f in tc_derived_field_tids_at(tid) {
+        let need = tc_trait_need(f, tr, inner)
+        if need.len() > 0 { return eq_need_through(tid, need) }
+    }
+    [tid]
 }
 
 // What `debug` needs of `tid` that it lacks. A container, a tuple and a range are `Debug`
@@ -39909,8 +39933,10 @@ fn tc_debug_need(tid0: Int, visiting: List[Int]) -> List[Int] {
         TyKind.Struct | TyKind.Enum => {
             // A written impl gives Debug as a derive does; it answers where its own bounds hold.
             if tc_tid_base_derives(tid, "Debug") {
-                if tc_derive_only_fact(tid, "Debug") == -1 { return [tid] }
-                return []
+                if tc_derive_only_fact(tid, "Debug") != -1 { return [] }
+                // The derive renders each field, so the chain goes on to the field that lacks
+                // `Debug` at this instance: a type parameter there is a bound to write.
+                return tc_derived_need_through_fields(tid, "Debug", visiting)
             }
             let base = if t.kind == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
             return tc_hand_impl_need(tid, base, "Debug", "debug", visiting) ?? [tid]
@@ -41305,7 +41331,7 @@ fn tc_refuse_derived_method_at(recv: Int, method: Str, node: Int) ! Diag.Report 
 }
 
 fn tc_report_trait_need(path: List[Int], tr: Str, node: Int) ! Diag.Report {
-    diag_error_at_notes("TypeError", TYPE_ERROR, "`{type_to_str(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown(tr)}`", node,
+    tc_report_need_at(path, tr, node,
         tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, tr)).join("\n"), tc_trait_need_notes(path, tr))
 }
 
@@ -41373,7 +41399,7 @@ fn reject_eq_less_operands(op: Str, lt: Int, rt: Int, node: Int) -> Int ! TypeCh
     let mut path = tc_eq_need(a, [])
     if path.len() == 0 { path = tc_eq_need(b, []) }
     if path.len() > 0 {
-        tc_report_operator_need(path, "Eq", node, tc_eq_need_help(path, op, node), tc_eq_need_notes(path))
+        tc_report_need_at(path, "Eq", node, tc_eq_need_help(path, op, node), tc_eq_need_notes(path))
         return 1
     }
     0
@@ -41392,15 +41418,16 @@ fn reject_ord_less_operands(lt: Int, rt: Int, node: Int) -> Int ! TypeCheck.Repo
     if types_compatible(a, b) == 0 { return 0 }
     let path = tc_ord_need(a, [])
     if path.len() == 0 { return 0 }
-    tc_report_operator_need(path, "Ord", node, tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, "Ord")).join("\n"), tc_trait_need_notes(path, "Ord"))
+    tc_report_trait_need(path, "Ord", node)
     1
 }
 
-// An operator follows lookup 2 of sections/03_types.md §3.6: a need that ends at a type
-// parameter of the body is an obligation no bound proves, E0306 once per binder and trait.
-// One that ends at a concrete type is that type's missing impl. An associated type and a
-// default body's `Self` have their own reports at a bare operand, so they keep this one.
-fn tc_report_operator_need(path: List[Int], tr: Str, node: Int, help: Str, notes: List[Str]) ! Diag.Report {
+// An operator, `==` and a derived method named on a type that holds a type parameter follow
+// lookup 2 of sections/03_types.md §3.6: a need that ends at a type parameter of the body is an
+// obligation no bound proves, E0306 once per binder and trait. One that ends at a concrete type
+// is that type's missing impl. An associated type and a default body's `Self` have their own
+// reports at a bare operand, so they keep this one.
+fn tc_report_need_at(path: List[Int], tr: Str, node: Int, help: Str, notes: List[Str]) ! Diag.Report {
     let msg = "`{type_to_str(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown(tr)}`"
     let leaf = resolve_alias_tid(tc_resolve(path.get(path.len() - 1).unwrap()))
     if type_kind(leaf) == TyKind.Typevar && !tc_is_projection(leaf) && !tc_holds_default_body_self(leaf) && tc_tid_binder(leaf) >= 0 {
@@ -41552,9 +41579,7 @@ fn tc_sort_fix(lead: Str, recv: Int, elem: Int) -> Str ! Diag.Report {
 // that refuses it.
 fn tc_ordered_range(elem: Int, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
     let path = tc_ord_need(elem, [])
-    if path.len() > 0 {
-        tc_report_operator_need(path, "Ord", node, tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, "Ord")).join("\n"), tc_trait_need_notes(path, "Ord"))
-    }
+    if path.len() > 0 { tc_report_trait_need(path, "Ord", node) }
     make_range_type(elem)
 }
 
