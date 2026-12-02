@@ -256,11 +256,11 @@ Scaffolds `vendor/<name>.c`, `vendor/<name>.h`, and `src/<name>.bl` with a `@tru
 
 ```toml
 [native-dependencies]
-sqlite3 = { vendored = "vendor/sqlite3.c" }
-libcurl = { system = true }
+mylib = { type = "vendored", path = "vendor/mylib.c" }
+libcurl = { type = "system" }
 ```
 
-SQLite is itself a registry-resolved native dep: installed binaries ship a default sidecar under `share/blink/native/sqlite3/` and link it statically only when a program uses the SQLite driver. The `sqlite3 = { ... }` entry above is the override path — use it to pin your own build (`vendored`) or force the system shared library (`system`).
+A `vendored` entry compiles the named C file into the program; a `system` entry links the shared library the system has. The stdlib vendors no C library: a package that needs one, such as `blinklang/sqlite`, declares it in its own `blink.toml`.
 
 ### blink audit
 
@@ -1819,7 +1819,7 @@ show(42)          // "42"
 |--------|-------------|---------|
 | `std.args` | CLI argument parsing (flags, options, commands) | `import std.args` |
 | `std.arena` | Arena introspection: `bytes_used() -> Int ! Arena` returns live bytes in the innermost active `with arena { }` block | `import std.arena` |
-| `std.db` | SQLite database with effect-based API (`DB.Read`, `DB.Write`), `Template[DB]` parameterization, `Row`, `Stmt`, `DBError`, transactions | `import std.db` |
+| `std.db` | The `DB` effect (`DB.Read`, `DB.Write`) with `Template[DB]` queries, `Stmt`, transactions; no driver: the SQLite driver is the package `blinklang/sqlite` | `import std.db` |
 | `std.float` | Float helpers: `is_nan(x)` is `@pure`; `close_to(x, y, tol)` carries an `@ensures` clause. Methods: `x.is_nan()`, `x.close_to(y, t)`. There is no `fabs`: use the built-in `x.abs()`. Float's `==` and `<` are a total order (NaN == NaN, NaN sorts above every other value, -0.0 == 0.0); the built-in `x.ieee_eq(y)` is the IEEE 754 escape, where NaN is unequal to everything | `import std.float` |
 | `std.http` | HTTP client and server | `import std.http` |
 | `std.io` | Derived I/O combinators. `read_fully(fd: Int, n: Int) -> Result[Bytes, Errno] ! IO.Read, FS.Read, Net.Connect, Net.Listen, State` loops `libc.read_bytes` until exactly `n` bytes are read or EOF (a short read keeps looping; fewer than `n` is returned only at EOF, still `Ok`) | `import std.io` |

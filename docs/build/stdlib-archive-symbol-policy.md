@@ -107,7 +107,6 @@ The cache key in `build/std-cache/<hash>/` is SHA256 over:
 - All `lib/std/*.bl` content.
 - `build/runtime.h` content.
 - The cc binary's version string (`cc --version | head -1`).
-- The peeled-module list (sorted, comma-joined).
 
 Any change to any of those invalidates the cache and triggers
 rebuild. The orchestrator never reuses a stale archive.

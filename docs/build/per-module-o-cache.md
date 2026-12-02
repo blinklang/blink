@@ -35,7 +35,7 @@ imports:<sorted "name=sha256-of-its-emitted-.h" lines>
 runtime_sha:<sha256 of build/runtime.h>
 blinkc_sha:<sha256 of the blinkc binary>
 cc_id:<output of `cc --version | head -1`>
-flags:<sorted, canonicalized cc flags affecting codegen: -O*, -g, -DBLINK_USE_SQLITE, etc.>
+flags:<sorted, canonicalized cc flags affecting codegen: -O*, -g, -D*, etc.>
 target:<--target value, or "" for native>
 ```
 

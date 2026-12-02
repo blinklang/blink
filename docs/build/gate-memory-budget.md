@@ -209,13 +209,11 @@ stage or when its `pids.peak` or anon + shmem doubles.
 
 `scripts/capped.sh` applies the three "one gate scope" rows. Each heavy Taskfile task
 re-runs itself through it: `bootstrap`, `regen`, `gen0`, `gen1`, `build-cli`, `build`,
-`compile-test`, `test`, `test-fmt`, `test-installed`, `test-sqlite-peel`, `fuzz`,
+`compile-test`, `test`, `test-fmt`, `test-installed`, `fuzz`,
 `bench`, `build-binaries`, `ci`, `ci-fast`, `ci-release`, `ci-monolith`,
 `ci-per-module-checks`, `ci-profile`, `corpus`, `corpus-per-module`, `corpus-sample`,
 `corpus-only`, `warning-gate`, `check-clean`, `typecheck-suite` and `rewrite-suite`. The task `<name>`
 holds only the re-run; its steps are in the internal task `__<name>`.
-`test-bootstrap-cold` has no re-run: its one heavy step is its `build-cli` dep, which caps
-itself, and the rest is one `nm`.
 
 The capped run sets `BLINK_GATE_SCOPE`. A task that finds it set calls its body in
 place, so `task ci` gets one scope for the whole gate, and its nested tasks do not stack

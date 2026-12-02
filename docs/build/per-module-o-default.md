@@ -104,17 +104,10 @@ asks for the one-unit build.
   `libblink_std.a` the same as the monolith user TU does, and the archive
   defines the runtime storage and every non-generic std body. A std module
   gets a unit only for the bodies the archive cannot hold (the functions
-  that take the evidence vector). The archive leaves out the modules of
-  a native dep (`std/db_sqlite` and the `std/db*` modules that name its
-  types), so a program that reaches them gets one unit for each.
-- **Native shims.** No archive holds the C shims of a native dep
-  (`runtime_sqlite.h`), so the program defines them: the entry unit
-  writes their bodies, and each other unit writes
-  `#define BLINK_NATIVE_SHIMS_DECLS_ONLY 1` and reads only their
-  prototypes. Each unit gets the same gates, so the entry unit defines
-  every shim that any other unit can call. This also holds when a user
-  module binds a shim with `@ffi` and does not import its std module.
-  The one-unit build is that entry unit, so its C does not change.
+  that take the evidence vector). The archive holds every std module:
+  the stdlib has no native dep since the SQLite driver moved to the
+  package `blinklang/sqlite`, and a package's C comes in through its
+  `[native-dependencies]`.
 - **Std generic instances.** A unit writes a std generic instance only as
   a `static` private copy, and only the instances its own calls name.
   User generic instances stay in the unit of the module that declares the
@@ -2248,8 +2241,7 @@ unit key holds the compile dir, so the object of each tree is its own.
 ### Vendored include dirs
 
 A native dep's include dir is a `-I` on each unit compile: the dir of
-its source. A manifest `path` that is absolute, or a stdlib dep from the
-install (`share/blink/native/<dep>`), gives an absolute dir. A relative
+its source. A manifest `path` that is absolute gives an absolute dir. A relative
 `path` gives a relative dir, which names no tree.
 
 The key held each header as `<dir>/<name>=<sha>` with the full dir at
