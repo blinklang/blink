@@ -1,7 +1,7 @@
 // A build and a `fmt --check` write nothing into a `.tmp` dir of the dir they run in. A shared
 // scratch dir there is one any nested build may create, reap or wipe while another uses it.
-// The program imports a sqlite-backed module, so the build compiles a native dependency, and
-// that object must land under build/.
+// The program binds a vendored C source of its own manifest, so the build compiles a native
+// dependency, and that object must land under build/.
 
 import compile_test_helpers
 import std.process.{ProcessResult}
@@ -11,39 +11,34 @@ fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
 }
 
 test "a build of a program with a native dependency and a fmt --check leave no .tmp dir" {
-    let root = sh("pwd -P").out.trim()
     let blink = sh("readlink -f build/blink").out.trim()
     let dir = "{compile_test_helpers.scratch_root()}/_no_dot_tmp_{env.pid()}"
-    process.run("sh", ["-c", "rm -rf {dir}"])?
-    compile_test_helpers.seed_native_cache(root, dir)
-    fs.write("{dir}/main.bl", [
-        #"import std.db_sqlite { sqlite_open, sqlite_handler }"#,
+    process.run("sh", ["-c", "rm -rf {dir} && mkdir -p {dir}/src {dir}/vendor"])?
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\naddc = \{ type = \"vendored\", path = \"vendor/addc.c\" \}\n").unwrap()
+    fs.write("{dir}/audits.toml", "[ADD-1]\nclaim = \"two longs in, long out\"\n").unwrap()
+    fs.write("{dir}/vendor/addc.c", "long addc_add(long a, long b) \{ return a + b; \}\n").unwrap()
+    fs.write("{dir}/src/main.bl", [
+        #"@ffi("addc", "addc_add")"#,
+        #"@trusted(audit: "ADD-1")"#,
+        #"fn raw_add(a: Int, b: Int) -> Int ! ()"#,
         #""#,
         #"fn main() {"#,
-        #"    let handle = sqlite_open(":memory:")"#,
-        #"    with sqlite_handler(handle) {"#,
-        #"        db.exec("CREATE TABLE t (name TEXT)").unwrap()"#,
-        #"        io.println("ok")"#,
-        #"    }"#,
+        #"    io.println("ok {raw_add(2, 3)}")"#,
         #"}"#,
         #""#,
     ].join("\n")).unwrap()
     let env_of = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache"
-    let built = sh("cd {dir} && {env_of} {blink} build main.bl -o out/app")
+    let built = sh("cd {dir} && {env_of} {blink} build src/main.bl -o out/app")
     let ran = sh("{dir}/out/app").out.trim()
-    let fmt = sh("cd {dir} && {env_of} {blink} fmt --check main.bl")
+    let fmt = sh("cd {dir} && {env_of} {blink} fmt --check src/main.bl")
     let fmt_all = sh("cd {dir} && {env_of} {blink} fmt --check")
     let has_tmp = compile_test_helpers.path_exists("{dir}/.tmp")
-    let objects = sh("ls {dir}/build/native-cache | grep -c '^sqlite3.*\\.o$'").out.trim()
-    // The seeded object counts above whether the build used it or not; a build that found no
-    // sqlite3 source links the system libsqlite3 instead.
-    let dynamic = sh("ldd {dir}/out/app | grep -c libsqlite3").out.trim()
+    let objects = sh("find {dir}/build/native-cache -name '*addc*.o' | grep -c .").out.trim()
     process.run("sh", ["-c", "rm -rf {dir}"])?
     assert(built.success(), "build failed: {built.out}{built.err_out}")
-    assert_eq(ran, "ok")
+    assert_eq(ran, "ok 5")
     assert(fmt.success(), "fmt --check of the file failed: {fmt.out}{fmt.err_out}")
     assert(fmt_all.success(), "fmt --check of the dir failed: {fmt_all.out}{fmt_all.err_out}")
     assert(!has_tmp)
     assert_eq(objects, "1")
-    assert_eq(dynamic, "0")
 }

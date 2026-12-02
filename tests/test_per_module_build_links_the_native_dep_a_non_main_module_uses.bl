@@ -1,6 +1,5 @@
-// A per-module build finds the native deps a program uses by scanning what cc compiles,
-// as the one-unit build scans its one C file. A dep that only a module other than main
-// uses must still be linked, or the build fails at link time.
+// A per-module build links the native deps of the manifest even when only a module other
+// than main binds one, or the build fails at link time.
 
 import std.process.{ProcessResult}
 import compile_test_helpers
@@ -21,18 +20,17 @@ fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
     }
     // A dev build/ can hold runtime.h only beside the archive it links to.
     process.run("sh", ["-c", "[ -e {tree}/build/runtime.h ] || cp -L $(dirname $(readlink -f {root}/build/libblink_std.h))/runtime.h {tree}/build/runtime.h"]).unwrap()
-    fs.write("{tree}/app/blink.toml", "[package]\nname = \"store_app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{tree}/app/blink.toml", "[package]\nname = \"store_app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nnamec = \{ type = \"vendored\", path = \"vendor/namec.c\" \}\n").unwrap()
+    fs.write("{tree}/app/audits.toml", "[NAME-1]\nclaim = \"no argument, a long out\"\n").unwrap()
+    process.run("sh", ["-c", "mkdir -p {tree}/app/vendor"]).unwrap()
+    fs.write("{tree}/app/vendor/namec.c", "long namec_kept(void) \{ return 7; \}\n").unwrap()
     fs.write("{tree}/app/src/store.bl", [
-        #"import std.db_sqlite.{sqlite_open, sqlite_handler}"#,
+        #"@ffi("namec", "namec_kept")"#,
+        #"@trusted(audit: "NAME-1")"#,
+        #"fn raw_kept() -> Int ! ()"#,
         #""#,
-        #"pub fn stored_names() -> Str ! FS, Time, Rand, State {"#,
-        #"    let handle = sqlite_open(":memory:")"#,
-        #"    with sqlite_handler(handle) {"#,
-        #"        db.exec("CREATE TABLE t (name TEXT)").unwrap()"#,
-        #"        db.exec("INSERT INTO t VALUES ('kept')").unwrap()"#,
-        #"        let rows = db.query("SELECT name FROM t").unwrap()"#,
-        #"        rows.get(0).unwrap().get("name").unwrap()"#,
-        #"    }"#,
+        #"pub fn stored_names() -> Str {"#,
+        #"    "kept {raw_kept()}""#,
         #"}"#,
         #""#,
     ].join("\n")).unwrap()
@@ -52,20 +50,16 @@ fn blink_in(tree: Str, args: Str) -> ProcessResult ! Process.Spawn {
     process.run("sh", ["-c", "cd {tree} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={tree}/objcache build/blink {args}"]).unwrap()
 }
 
-test "a per-module build links sqlite when only a non-main module uses it" {
+test "a per-module build links a manifest native dep that only a non-main module binds" {
     let root = sh("pwd -P")
     let tree = "{compile_test_helpers.scratch_root()}/_per_module_native_dep_{env.pid()}"
     dev_tree(root, tree)
     let r = blink_in(tree, "build app/src/main.bl -o {tree}/out/app --per-module")
     let units = sh("ls {tree}/out/app.units | grep -c '\\.c$'")
-    // The objects the link took, one per unit: exactly one may define a shim.
-    let bodies = sh("for o in {tree}/objcache/*.o; do nm --defined-only $o; done | grep -c ' T blink_sqlite3_open$'")
     let out = sh("{tree}/out/app")
     process.run("sh", ["-c", "rm -rf {tree}"])?
     assert(r.success(), "per-module build failed: {r.out}{r.err_out}")
-    // main, store, and the five std db modules: the archive leaves out the modules of a
-    // native dep, so a program that reaches them compiles them in units of its own.
-    assert_eq(units, "7")
-    assert_eq(bodies, "1")
-    assert_eq(out, "stored kept")
+    // main and store each compile in a unit of their own, so the dep's only user is not main.
+    assert_eq(units, "2")
+    assert_eq(out, "stored kept 7")
 }
