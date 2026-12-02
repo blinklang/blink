@@ -2,7 +2,7 @@ import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
 import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
-import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
+import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, CanonicalHeaders, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
     diag_set_last_fix, diag_set_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
@@ -16,7 +16,7 @@ import diagnostics.{
     FILE_NOT_FOUND, sqlite_driver_help, diag_add_help_line, diag_truncate, diag_truncate_cutoffs,
 }
 import pkg.lockfile.{lockfile_load, lockfile_clear, lockfile_find_pkg, lockfile_pkg_count, lock_pkg_sources, lock_pkg_names, lock_pkg_versions}
-import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_print_name_errors, manifest_issues, ManifestIssue, ManifestIssueKind, PackageNameFault, package_name_fault, package_name_stem, package_name_segments, dep_key_is_accepted, key_text_is_quoted, dep_name_faults, DepNameFault, DepNameFaultKind, dep_name_fault_kind, package_name_has_org}
+import pkg.manifest.{manifest_native_dep_count, manifest_native_dep_name_at, manifest_native_dep_headers, manifest_native_dep_type, manifest_native_dep_path, manifest_native_dep_link, manifest_clear, manifest_load, manifest_has_dep, manifest_name, lint_names, lint_levels, manifest_print_warnings, manifest_print_name_errors, manifest_issues, ManifestIssue, ManifestIssueKind, PackageNameFault, package_name_fault, package_name_stem, package_name_segments, dep_key_is_accepted, key_text_is_quoted, dep_name_faults, DepNameFault, DepNameFaultKind, dep_name_fault_kind, package_name_has_org}
 import std.path.{path_join, path_dirname, path_parent, path_basename, path_stem}
 import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TomlSpan, TOML_STRING, TOML_INLINE_TABLE}
 import comment_attach.{attach_comments_pass}
@@ -174,6 +174,7 @@ pub type GraphNativeDep {
     dep_type: Str
     path: Str
     link: Str
+    headers: List[Str]
 }
 
 // A manifest `path` names a file relative to the dir of the package that declares it.
@@ -185,7 +186,7 @@ fn note_root_native_deps(dir: Str) {
     let mut i = 0
     while i < manifest_native_dep_count() {
         let key = manifest_native_dep_name_at(i)
-        loaded_inputs.native_deps.push(GraphNativeDep { pkg: "", dir: dir, key: key, dep_type: manifest_native_dep_type(key), path: rebase_native_path(dir, manifest_native_dep_path(key)), link: manifest_native_dep_link(key) })
+        loaded_inputs.native_deps.push(GraphNativeDep { pkg: "", dir: dir, key: key, dep_type: manifest_native_dep_type(key), path: rebase_native_path(dir, manifest_native_dep_path(key)), link: manifest_native_dep_link(key), headers: manifest_native_dep_headers(key) })
         i = i + 1
     }
 }
@@ -218,6 +219,7 @@ fn note_lock_native_deps(lock_path: Str) ! Diag.Report, FS.Read, Env.Read {
             continue
         }
         check_locked_dep_name(name, manifest, entries, root_manifest)
+        loaded_inputs.dep_manifests.insert(name, manifest)
         for e in native_deps_of_entries(name, dir, entries) {
             loaded_inputs.native_deps.push(e)
         }
@@ -406,7 +408,11 @@ fn native_deps_of_entries(pkg: Str, dir: Str, entries: List[TomlEntry]) -> List[
         if value_of.contains_key("{base}.type") { dep_type = value_of.get("{base}.type") ?? "" }
         if dep_type == "" { dep_type = "system" }
         let path = rebase_native_path(dir, value_of.get("{base}.path") ?? "")
-        out.push(GraphNativeDep { pkg: pkg, dir: dir, key: name, dep_type: dep_type, path: path, link: value_of.get("{base}.link") ?? "" })
+        let mut headers: List[Str] = []
+        while value_of.contains_key("{base}.headers[{headers.len()}]") {
+            headers.push(value_of.get("{base}.headers[{headers.len()}]") ?? "")
+        }
+        out.push(GraphNativeDep { pkg: pkg, dir: dir, key: name, dep_type: dep_type, path: path, link: value_of.get("{base}.link") ?? "", headers: headers })
     }
     out
 }
@@ -1817,7 +1823,7 @@ pub fn merge_programs(main_prog: Int, imported: List[Int], _import_nodes_list: L
 
     let main_mod = "__main__"
     diag_module_files.insert(main_mod, diag_source_file)
-    tc_record_module_package(main_mod, module_package_id("", diag_source_file))
+    tc_record_module_package(main_mod, module_package_id("", diag_source_file), None)
 
     let main_fns = node_params(main_prog)
     let mut fi = 0
@@ -1993,6 +1999,8 @@ pub type LoadedInputs {
     native_deps: List[GraphNativeDep]
     // The lock package of each file an import found through the lockfile, by its path.
     dep_file_pkgs: Map[Str, Str]
+    // The blink.toml of each lock package whose manifest loaded, by package name.
+    dep_manifests: Map[Str, Str]
     // The module each import names, keyed "<importing module>|<dotted path>". A dependency's own
     // import path is not its module key, so a later pass reads the key here.
     import_target_keys: Map[Str, Str]
@@ -2007,7 +2015,7 @@ pub type LoadedInputs {
 }
 
 fn loaded_inputs_empty() -> LoadedInputs {
-    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
+    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), dep_manifests: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
 }
 
 pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()
@@ -2472,7 +2480,22 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     import_map_modules.push(mod_key)
     import_map_qualifiers.push(qualifier)
     diag_module_files.insert(mod_key, display_path)
-    tc_record_module_package(mod_key, module_package_id(dotted_path, file_path))
+    tc_record_module_package(mod_key, module_package_id(dotted_path, file_path), dep_canonical_headers(file_path))
+}
+
+// A file of a lock package pins its @ffi headers in that package's own blink.toml, not the
+// root's (§9.1.3), so the W0812 check of its module reads that manifest.
+fn dep_canonical_headers(file_path: Str) -> Option[CanonicalHeaders] ! State {
+    let pkg = loaded_inputs.dep_file_pkgs.get(file_path) ?? ""
+    if pkg == "" { return None }
+    // A package with no manifest has no place to pin a header, as for the root.
+    let manifest = loaded_inputs.dep_manifests.get(pkg) ?? ""
+    let mut headers: List[Str] = []
+    for e in loaded_inputs.native_deps {
+        if e.pkg != pkg { continue }
+        for h in e.headers { headers.push(h) }
+    }
+    Some(CanonicalHeaders { manifest: if manifest == "" { "" } else { diag_normalize_path(manifest) }, headers: headers })
 }
 
 // The module key of a file that an import of `dotted_path` found. A dependency's file takes

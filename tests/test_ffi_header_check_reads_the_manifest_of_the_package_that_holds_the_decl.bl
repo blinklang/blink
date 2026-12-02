@@ -1,0 +1,152 @@
+// W0812 (§9.1.3): the header of an @ffi.struct or @ffi.opaque is checked against the
+// [native-dependencies] headers of the package whose file holds the declaration. A dependency
+// that lists its own header warns in no consumer build, and one that does not list it warns at
+// its own file, with help that names its own blink.toml.
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn pkg_manifest(name: Str, deps: Str, native: Str) -> Str {
+    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}{native}"
+}
+
+fn native_with_headers(headers: Str) -> Str {
+    "\n[native-dependencies]\npt = \{ type = \"vendored\", path = \"vendor/pt.c\"{headers} \}\n"
+}
+
+let LISTS_PT_H = ", headers = [\"pt.h\"]"
+
+let STRUCT_DECL = "@ffi.struct(header: \"pt.h\", name: \"pt\")\npub type Pt \{\n    x: Int\n    y: Int\n}\n"
+
+let OPAQUE_DECL = "@ffi.opaque(header: \"pt.h\", name: \"pt\")\npub type PtHandle\n"
+
+// The package `acme/ptlib` in dir, which declares `decl` and lists `headers` on its one
+// native dependency.
+fn write_lib(dir: Str, name: Str, deps: Str, headers: Str, decl: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src {dir}/vendor")
+    fs.write("{dir}/blink.toml", pkg_manifest(name, deps, native_with_headers(headers))).unwrap()
+    fs.write("{dir}/vendor/pt.h", "struct pt \{ long x; long y; };\n").unwrap()
+    fs.write("{dir}/vendor/pt.c", "#include \"pt.h\"\n").unwrap()
+    fs.write("{dir}/src/{last_segment(name)}.bl", "{decl}\npub fn one() -> Int \{ 1 }\n").unwrap()
+}
+
+fn last_segment(name: Str) -> Str {
+    let parts = name.split("/")
+    parts.get(parts.len() - 1) ?? name
+}
+
+fn write_app(dir: Str, dep_name: Str, dep_rel: Str, native: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", pkg_manifest("acme/app", "\n[dependencies]\n\"acme/{dep_name}\" = \{ path = \"{dep_rel}\" \}\n", native)).unwrap()
+    fs.write("{dir}/src/main.bl", "import acme.{dep_name}\n\nfn main() \{\n    io.println(\"\{{dep_name}.one()}\")\n}\n").unwrap()
+}
+
+// Builds app/src/main.bl in app/ with `flags` and runs the program. Answers the build's
+// result and the program's output.
+fn build_app(root: Str, flags: Str) -> (ProcessResult, Str) ! Process.Spawn {
+    let r = sh("B=$(pwd)/build/blink; cd {root}/app && timeout 300 $B build {flags} src/main.bl -o {root}/out")
+    let ran = if r.success() { sh("{root}/out").out } else { "" }
+    (r, ran)
+}
+
+fn new_root() -> Str ! Process.Spawn {
+    sh("mktemp -d /tmp/blink_dep_header.XXXXXX").out.trim()
+}
+
+// A dependency that declares `decl` and lists (or not) its header, under an app with no
+// native dependencies.
+fn build_with_dep(decl: Str, headers: Str, flags: Str) -> (ProcessResult, Str) ! FS.Write, Process.Spawn {
+    let root = new_root()
+    write_lib("{root}/lib", "acme/ptlib", "", headers, decl)
+    write_app("{root}/app", "ptlib", "../lib", "")
+    let out = build_app(root, flags)
+    let _ = sh("rm -rf {root}")
+    out
+}
+
+test "an @ffi.opaque in a dependency whose own blink.toml lists its header has no W0812" {
+    let (r, ran) = build_with_dep(OPAQUE_DECL, LISTS_PT_H, "")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert(!r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert_eq(ran, "1\n")
+}
+
+test "an @ffi.struct in a dependency whose own blink.toml lists its header has no W0812" {
+    let (r, ran) = build_with_dep(STRUCT_DECL, LISTS_PT_H, "")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert(!r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert_eq(ran, "1\n")
+}
+
+test "an @ffi.opaque in a dependency that does not list its header warns at the dependency" {
+    let (r, _) = build_with_dep(OPAQUE_DECL, "", "")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert(r.err_out.contains("lib/src/ptlib.bl"), "got: {r.err_out}")
+    assert(r.err_out.contains("lib/blink.toml"), "got: {r.err_out}")
+}
+
+test "an @ffi.struct in a dependency that does not list its header warns at the dependency" {
+    let (r, _) = build_with_dep(STRUCT_DECL, "", "")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert(r.err_out.contains("lib/src/ptlib.bl"), "got: {r.err_out}")
+    assert(r.err_out.contains("lib/blink.toml"), "got: {r.err_out}")
+}
+
+test "a header the root lists does not stand in for a dependency that does not list it" {
+    let root = new_root()
+    write_lib("{root}/lib", "acme/ptlib", "", "", STRUCT_DECL)
+    write_app("{root}/app", "ptlib", "../lib", "\n[native-dependencies]\nptroot = \{ system = true, headers = [\"pt.h\"] \}\n")
+    let (r, _) = build_app(root, "--emit c")
+    let _ = sh("rm -rf {root}")
+    assert(r.err_out.contains("MissingCanonicalHeader"), "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("lib/blink.toml"), "got: {r.err_out}")
+}
+
+test "a transitive dependency whose own blink.toml lists its header has no W0812" {
+    let root = new_root()
+    write_lib("{root}/deps/lib", "acme/ptlib", "", LISTS_PT_H, STRUCT_DECL)
+    let mid = "{root}/mid"
+    let _ = sh("mkdir -p {mid}/src")
+    fs.write("{mid}/blink.toml", pkg_manifest("acme/mid", "\n[dependencies]\n\"acme/ptlib\" = \{ path = \"../deps/lib\" \}\n", "")).unwrap()
+    fs.write("{mid}/src/mid.bl", "import acme.ptlib\n\npub fn one() -> Int \{ ptlib.one() }\n").unwrap()
+    write_app("{root}/app", "mid", "../mid", "")
+    let (r, ran) = build_app(root, "")
+    let _ = sh("rm -rf {root}")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert(!r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert_eq(ran, "1\n")
+}
+
+// Two packages that declare the same header: each is checked against its own list, so the
+// one that lists it is quiet and the one that does not warns, naming its own manifest.
+test "two dependencies that declare the same header are each checked against their own list" {
+    let root = new_root()
+    write_lib("{root}/lib", "acme/ptlib", "", LISTS_PT_H, STRUCT_DECL)
+    write_lib("{root}/other", "acme/ptother", "", "", OPAQUE_DECL)
+    let _ = sh("mkdir -p {root}/app/src")
+    fs.write("{root}/app/blink.toml", pkg_manifest("acme/app", "\n[dependencies]\n\"acme/ptlib\" = \{ path = \"../lib\" \}\n\"acme/ptother\" = \{ path = \"../other\" \}\n", "")).unwrap()
+    fs.write("{root}/app/src/main.bl", "import acme.ptlib\nimport acme.ptother\n\nfn main() \{\n    io.println(\"\{ptlib.one() + ptother.one()}\")\n}\n").unwrap()
+    let (r, _) = build_app(root, "--emit c")
+    let _ = sh("rm -rf {root}")
+    assert(r.err_out.contains("'PtHandle'"), "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("other/blink.toml"), "got: {r.err_out}")
+    assert(!r.err_out.contains("'Pt'"), "got: {r.err_out}")
+    assert(!r.err_out.contains("lib/blink.toml"), "got: {r.err_out}")
+}
+
+test "--strict-struct-layout builds a dependency that lists its header" {
+    let (r, ran) = build_with_dep(STRUCT_DECL, LISTS_PT_H, "--strict-struct-layout")
+    assert(r.success(), "got: {r.out}{r.err_out}")
+    assert_eq(ran, "1\n")
+}
+
+test "--strict-struct-layout stops on a dependency that does not list its header" {
+    let (r, _) = build_with_dep(OPAQUE_DECL, "", "--strict-struct-layout")
+    assert(!r.success(), "the build passed: {r.out}{r.err_out}")
+    assert(r.err_out.contains("MissingCanonicalHeader"), "got: {r.err_out}")
+    assert(r.err_out.contains("lib/blink.toml"), "got: {r.err_out}")
+}
