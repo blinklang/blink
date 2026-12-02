@@ -1,0 +1,129 @@
+// The row of each binding of the std SQLite driver names what the C library touches, never the
+// `DB` its handler implements (sections/07_trust_modules_metadata.md *Foreign Rows Inside a
+// Built-in Effect's Handler*, sections/04_effects.md §4.7.2 *Rows for the database driver*).
+// Open, close, prepare, reset and finalize touch the database file; exec, query and step can also
+// read the clock, sleep on a busy lock and draw random bytes for a temp file name. Bind, column,
+// errmsg and the result reads touch only what their arguments reach, so they are `! ()`.
+
+import compile_test_helpers.{check_via_cli}
+import std.fs
+
+fn has(out: Str, needle: Str, label: Str) {
+    assert(out.contains(needle), "{label}: want `{needle}` in:\n{out}")
+}
+
+fn lacks(out: Str, needle: Str, label: Str) {
+    assert(!out.contains(needle), "{label}: want no `{needle}` in:\n{out}")
+}
+
+// The effects that `blink check` says a call to `callee` needs, in the order they are reported.
+fn needs_of(out: Str, callee: Str) -> List[Str] {
+    let mut got: List[Str] = []
+    let marker = "call to `{callee}` needs effect `"
+    let parts = out.split(marker)
+    for part in parts.slice(1, parts.len()) {
+        let name = part.split("`").get(0) ?? ""
+        if !got.contains(name) { got.push(name) }
+    }
+    got
+}
+
+fn same_set(got: List[Str], want: List[Str], label: Str) {
+    let mut ok = got.len() == want.len()
+    for w in want { if !got.contains(w) { ok = false } }
+    assert(ok, "{label}: want {want.join(", ")}, got {got.join(", ")}")
+}
+
+let FILE_ROW = ["FS.Read", "FS.Write", "FS.Delete"]
+let RUN_ROW = ["FS.Read", "FS.Write", "FS.Delete", "Time.Read", "Time.Sleep", "Rand"]
+
+test "the bindings that open, prepare, reset or finalize declare the file row" {
+    let out = check_via_cli(#"import std.db_sqlite.{Sqlite3, Sqlite3Stmt, sqlite_open, sqlite_prepare, sqlite_reset, sqlite_finalize}
+
+pub fn o(p: Str) -> Sqlite3 { sqlite_open(p) }
+pub fn p(h: Sqlite3) -> Option[Sqlite3Stmt] { sqlite_prepare(h, "SELECT 1") }
+pub fn r(s: Sqlite3Stmt) -> Int { sqlite_reset(s) }
+pub fn f(s: Sqlite3Stmt) -> Int { sqlite_finalize(s) }
+
+fn main() {}
+"#, "sqlite_binding_file_row")
+    same_set(needs_of(out, "sqlite_open"), FILE_ROW, "sqlite_open")
+    same_set(needs_of(out, "sqlite_prepare"), FILE_ROW, "sqlite_prepare")
+    same_set(needs_of(out, "sqlite_reset"), FILE_ROW, "sqlite_reset")
+    same_set(needs_of(out, "sqlite_finalize"), FILE_ROW, "sqlite_finalize")
+}
+
+test "the pub helpers that close the database declare the file row" {
+    let out = check_via_cli(#"import std.db_sqlite.{Sqlite3, sqlite_close, sqlite_close_db}
+
+pub fn c(h: Sqlite3) -> Int { sqlite_close(h) }
+pub fn d(h: Sqlite3) -> Int { sqlite_close_db(h) }
+
+fn main() {}
+"#, "sqlite_binding_close_row")
+    same_set(needs_of(out, "sqlite_close"), FILE_ROW, "sqlite_close")
+    same_set(needs_of(out, "sqlite_close_db"), FILE_ROW, "sqlite_close_db")
+}
+
+test "the bindings that run a statement declare the file row, the clock and Rand" {
+    let out = check_via_cli(#"import std.db_sqlite.{Sqlite3, Sqlite3Stmt, sqlite_exec_raw, sqlite_execute_raw, sqlite_step}
+
+pub fn e(h: Sqlite3) -> Int { sqlite_exec_raw(h, "SELECT 1") }
+pub fn x(h: Sqlite3) -> Int { sqlite_execute_raw(h, "SELECT 1") }
+pub fn s(st: Sqlite3Stmt) -> Int { sqlite_step(st) }
+
+fn main() {}
+"#, "sqlite_binding_run_row")
+    same_set(needs_of(out, "sqlite_exec_raw"), RUN_ROW, "sqlite_exec_raw")
+    same_set(needs_of(out, "sqlite_execute_raw"), RUN_ROW, "sqlite_execute_raw")
+    same_set(needs_of(out, "sqlite_step"), RUN_ROW, "sqlite_step")
+}
+
+test "the bind, column, errmsg and is_finalized bindings are `! ()`" {
+    let out = check_via_cli(#"import std.db_sqlite.{Sqlite3, Sqlite3Stmt, sqlite_bind_int, sqlite_bind_text, sqlite_column_int, sqlite_column_text, sqlite_errmsg, sqlite_is_finalized}
+
+pub fn b(s: Sqlite3Stmt) -> Int { sqlite_bind_int(s, 1, 2) + sqlite_bind_text(s, 2, "x") }
+pub fn c(s: Sqlite3Stmt) -> Str { "{sqlite_column_int(s, 0)}{sqlite_column_text(s, 1)}" }
+pub fn e(h: Sqlite3) -> Str { sqlite_errmsg(h) }
+pub fn f(s: Sqlite3Stmt) -> Int { sqlite_is_finalized(s) }
+
+fn main() {}
+"#, "sqlite_binding_pure_row")
+    lacks(out, "\"severity\":\"error\"", "a clean check")
+}
+
+test "the pub query helpers declare the row of the bindings they run" {
+    let out = check_via_cli(#"import std.db
+import std.db_sqlite.{Sqlite3, sqlite_query, sqlite_query_one}
+import std.db_row.{Row}
+import std.db_error.{DBError}
+
+pub fn q(h: Sqlite3) -> Result[List[Row], DBError] { sqlite_query(h, "SELECT 1") }
+pub fn o(h: Sqlite3) -> Result[Option[Row], DBError] { sqlite_query_one(h, "SELECT 1") }
+
+fn main() {}
+"#, "sqlite_query_helper_row")
+    same_set(needs_of(out, "sqlite_query"), RUN_ROW, "sqlite_query")
+    same_set(needs_of(out, "sqlite_query_one"), RUN_ROW, "sqlite_query_one")
+}
+
+// `blink check` on a lib/std file reads it as user code, so this reads the row of each bodiless
+// foreign decl from the source text.
+test "no binding of the driver names DB, Crypto or FFI in its row" {
+    for path in ["lib/std/db_sqlite.bl", "lib/std/db.bl"] {
+        let src = fs.read(path).unwrap()
+        let mut decls = 0
+        for line in src.split("\n") {
+            let t = line.trim()
+            if (t.starts_with("fn ") || t.starts_with("pub fn ")) && t.ends_with("\{}") && t.contains(" ! ") {
+                decls = decls + 1
+                let parts = t.split(" ! ")
+                let row = parts.get(parts.len() - 1) ?? ""
+                lacks(row, "DB", "{path}: {t}")
+                lacks(row, "Crypto", "{path}: {t}")
+                lacks(row, "FFI", "{path}: {t}")
+            }
+        }
+        assert(decls > 0, "{path}: want foreign decls with a row")
+    }
+}

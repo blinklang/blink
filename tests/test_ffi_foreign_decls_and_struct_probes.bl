@@ -7,6 +7,7 @@ import typecheck.{check_types, TypeCheck, tc_lookup_node_tid, tc_type_str}
 import diagnostics.{
     diag_entries, diag_reset, diag_explain, EMPTY_ROW_OUTSIDE_FFI, EFFECTS_ANNOTATION_REMOVED,
     FFI_NO_EFFECTS, TRUSTED_REQUIRES_AUDIT, Diag, lint_set_override, ZERO_ARG_PURE_FOREIGN,
+    FOREIGN_ROW_NAMES_ROUTING_EFFECT,
 }
 import embedded_stdlib_registry.{init_embedded_stdlib}
 import lexer.{Lex}
@@ -831,4 +832,81 @@ test "the [lints] level `off` removes the warning" {
     lint_probe(path, STAT_SIZE.concat("fn main() \{ }\n"), "off")
     let got = w0817_in(path)
     assert(got == "", "the level applies, got: {got}")
+}
+
+// A foreign call does not run through a handler (§4.5), so an `@ffi` row that names an
+// interface effect -- `DB`, `Crypto`, a child of either, or a user-declared effect (§4.3) -- is
+// charged to the caller's handler and never discharged. ForeignRowNamesRoutingEffect (W0553,
+// §9.1) fires at the decl, once, and names each such effect. `@allow` suppresses it; `@trusted` does not,
+// because a C library can call back into Blink where a `DB` operation runs.
+
+fn routing_probe(path: Str, src: Str) ! FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        fs.write(path, src).unwrap()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        let _ = fs.delete(path)
+    }
+}
+
+// The W0553 rows reported in the probe file, one per line, as w0817_in writes them, with the notes.
+fn w0553_in(path: Str) -> Str {
+    let mut out = ""
+    for d in diag_entries {
+        if d.code == FOREIGN_ROW_NAMES_ROUTING_EFFECT && d.file == path {
+            let fix = if d.fix_action != "" { " fix" } else { "" }
+            out = out.concat("{d.severity} {d.code} {d.name} {d.line}:{d.col}-{d.end_col}: {d.message} | note: {d.notes.join(" / ")} | help: {d.help}{fix}\n")
+        }
+    }
+    out
+}
+
+let ROUTING_NOTE = "a foreign call does not run through a handler; this row is charged to the caller's handler and never discharged by this call (§4.5)"
+let ROUTING_HELP = "name what the C library touches, such as `Net.Connect` or `FS.Read, FS.Write`, or write `! ()`"
+
+fn pq_exec_decl(row: Str) -> Str {
+    "@ffi(\"pq\", \"PQexec\")\n@trusted(audit: \"PG-001\")\nfn pq_exec(conn: Ptr[U8], sql: Ptr[U8]) -> Ptr[U8] ! {row}\n"
+}
+
+test "an @ffi row that names DB is ForeignRowNamesRoutingEffect at the decl, under @trusted too" {
+    let path = "/tmp/zz_frnre_db.bl"
+    routing_probe(path, pq_exec_decl("DB").concat("fn main() \{ }\n"))
+    let got = w0553_in(path)
+    let want = "warning {FOREIGN_ROW_NAMES_ROUTING_EFFECT} ForeignRowNamesRoutingEffect 3:1-56: foreign call `pq_exec` claims `DB`, which only a handler implements | note: {ROUTING_NOTE} | help: {ROUTING_HELP}\n"
+    assert(got == want, "want:\n{want}got:\n{got}")
+}
+
+test "one warning names each child of DB or Crypto and each user-declared effect in the row" {
+    let path = "/tmp/zz_frnre_children.bl"
+    // Audit is declared after the decl that names it. FS.Read is a world effect.
+    let src = pq_exec_decl("FS.Read, DB.Write, Crypto.Hash, Audit").concat("effect Audit \{\n    effect Log \{\n        fn record(msg: Str)\n    }\n}\nfn main() \{ }\n")
+    routing_probe(path, src)
+    let got = w0553_in(path)
+    let want = "warning {FOREIGN_ROW_NAMES_ROUTING_EFFECT} ForeignRowNamesRoutingEffect 3:1-91: foreign call `pq_exec` claims `DB.Write`, `Crypto.Hash` and `Audit`, which only a handler implements | note: {ROUTING_NOTE} | help: {ROUTING_HELP}\n"
+    assert(got == want, "want:\n{want}got:\n{got}")
+}
+
+test "rows of world effects and the empty row give no warning" {
+    let path = "/tmp/zz_frnre_world.bl"
+    let src = pq_exec_decl("FS.Read, FS.Write, FS.Delete, Net.Connect, IO.Print, Env.Read, Time.Read, Time.Sleep, Rand, Process.Spawn, State, Arena, Async")
+        .concat("@ffi(\"c\", \"strlen\")\n@trusted(audit: \"LIBC-STRLEN\")\nfn c_strlen(s: Ptr[U8]) -> Int ! ()\n")
+        .concat("@ffi(\"pq\", \"PQclear\")\n@trusted(audit: \"PG-002\")\nfn pq_clear(r: Ptr[U8]) ! DB\n")
+        .concat("fn main() \{ }\n")
+    routing_probe(path, src)
+    let got = w0553_in(path)
+    // Only the control decl at line 9 warns.
+    assert(got.starts_with("warning {FOREIGN_ROW_NAMES_ROUTING_EFFECT} ForeignRowNamesRoutingEffect 9:1") && got.split("ForeignRowNamesRoutingEffect ").len() == 2,
+        "only the row that names DB warns, got: {got}")
+}
+
+test "@allow(ForeignRowNamesRoutingEffect) on the decl suppresses the warning" {
+    let path = "/tmp/zz_frnre_allow.bl"
+    // The unmarked decl at line 7 shows the lint ran on this file.
+    let src = "@allow(ForeignRowNamesRoutingEffect)\n".concat(pq_exec_decl("DB")).concat("@ffi(\"pq\", \"PQclear\")\n@trusted(audit: \"PG-002\")\nfn pq_clear(r: Ptr[U8]) ! DB\n").concat("fn main() \{ }\n")
+    routing_probe(path, src)
+    let got = w0553_in(path)
+    assert(got.starts_with("warning {FOREIGN_ROW_NAMES_ROUTING_EFFECT} ForeignRowNamesRoutingEffect 7:1") && got.split("ForeignRowNamesRoutingEffect ").len() == 2,
+        "the allowed decl gets no warning, got: {got}")
 }

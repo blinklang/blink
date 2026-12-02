@@ -1,5 +1,5 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
-import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, is_builtin_effect_handle, is_builtin_op_root}
+import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -50,7 +50,7 @@ import diagnostics.{
     COALESCE_REQUIRES_OPT, MISSING_KEYWORD_ARG, INVALID_KEYWORD_ARG,
     FFI_SCOPE_NOT_WITH_RESOURCE, RAW_BYPASSES_PARAM, RAW_OUTSIDE_TEMPLATE, TEMPLATE_HOLE_TYPE,
     PTR_OUTSIDE_FFI, FFI_STRUCT_GC_FIELD, BUF_OUTSIDE_FFI_SURFACE, BYTES_GROW_IN_WITH_PTR,
-    MISSING_CANONICAL_HEADER, ZERO_ARG_PURE_FOREIGN,
+    MISSING_CANONICAL_HEADER, ZERO_ARG_PURE_FOREIGN, FOREIGN_ROW_NAMES_ROUTING_EFFECT,
     PINNED_BYTES_ESCAPE, BYTES_PTR_CAST_FORBIDDEN,
     FFI_OFFSET_ON_SINGLETON, FFI_OFFSET_UNKNOWN_STRIDE, VOID_POINTEE_ACCESS, VOID_OUTSIDE_PTR, WITH_ITEM_NOT_A_HANDLER, EFFECT_HANDLE_COLLISION, INSUFFICIENT_HANDLER_COVERAGE,
     TRAIT_CONTRACT_900, TRAIT_CONTRACT_901, TRAIT_CONTRACT_902,
@@ -21995,6 +21995,41 @@ fn tc_warn_zero_arg_pure_foreign(fn_node: Int, name: Str) ! Diag.Report {
     diag_exit_allows()
 }
 
+// W0553 (§4.3, §9.1): a foreign call does not run through a handler, so an interface effect in
+// its row is charged to the caller's handler and never discharged by the call. A user-declared
+// effect is an interface effect too. One warning names them all: the decl is its one site.
+// It runs after name resolution, which is when a row name reaches a user effect declared
+// anywhere in the program.
+fn tc_warn_foreign_row_names_routing_effect(fn_node: Int) ! Diag.Report {
+    if get_annotation(fn_node, "ffi") == -1 { return }
+    let name = node_name(fn_node)
+    let row = node_effects(fn_node)
+    if row == -1 { return }
+    let mut named: List[Str] = []
+    let mut i = 0
+    while i < sublist_length(row) {
+        let entry = sublist_get(row, i)
+        let eff = node_name(entry)
+        if builtin_root_is_interface(tc_handler_effect_root(eff)) || tc_effect_decl_at(entry) != -1 {
+            named.push("`{eff}`")
+        }
+        i = i + 1
+    }
+    if named.is_empty() { return }
+    let claims = if named.len() == 1 {
+        named.get(0).unwrap()
+    } else {
+        "{named.slice(0, named.len() - 1).join(", ")} and {named.get(named.len() - 1).unwrap()}"
+    }
+    diag_enter_allows(fn_node)
+    diag_warn_span_at_notes("ForeignRowNamesRoutingEffect", FOREIGN_ROW_NAMES_ROUTING_EFFECT,
+        "foreign call `{name}` claims {claims}, which only a handler implements", fn_node,
+        ffi_signature_end_col(fn_node),
+        "name what the C library touches, such as `Net.Connect` or `FS.Read, FS.Write`, or write `! ()`",
+        ["a foreign call does not run through a handler; this row is charged to the caller's handler and never discharged by this call (§4.5)"])
+    diag_exit_allows()
+}
+
 // Where the signature of an `@ffi` decl ends on its first line, or 0 when it runs onto another
 // line. A decl with a body ends at the body, so its signature ends before the `{`.
 fn ffi_signature_end_col(fn_node: Int) -> Int {
@@ -25333,6 +25368,18 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // After name resolution, which reads each qualified effect name in a row or a budget.
     tc_resolve_fnsig_effect_names()
     validate_capabilities_budget(program, fns_sl)
+    if fns_sl != -1 {
+        let mut i = 0
+        while i < sublist_length(fns_sl) {
+            let fn_node = sublist_get(fns_sl, i)
+            if get_annotation(fn_node, "ffi") != -1 {
+                let saved = tc_enter_body_module(fn_node)
+                tc_warn_foreign_row_names_routing_effect(fn_node)
+                tc_leave_body_module(saved)
+            }
+            i = i + 1
+        }
+    }
 
     // Enforce @pure body constraints. After name resolution, since a callee is judged by the
     // declaration it reaches, and an import alias or a local decides which one that is.

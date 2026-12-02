@@ -36,18 +36,20 @@ Blink can call C functions via the `@ffi` annotation and `Ptr[T]` type.
 
 ```blink
 @ffi("sqlite3", "sqlite3_open")
-fn sqlite3_open(filename: Ptr[Int], db: Ptr[Ptr[Int]]) -> Int ! IO
+fn sqlite3_open(filename: Ptr[Int], db: Ptr[Ptr[Int]]) -> Int ! FS.Read, FS.Write, FS.Delete
 ```
 
 `@ffi("library", "symbol")` — first arg is library name, second is C symbol name.
 
 `@ffi` binds a module-level function only. On a fn in an `impl` or `trait` block, with or without `self` or a body, it is `E1110 UnexpectedAnnotation` at the `@ffi`, in `blink check`. Declare a module-level `@ffi fn` and call it from the method.
 
-An `@ffi` decl must have an effect row: the Blink effects the foreign code has (`! IO`, `! Net`). There is no `FFI` effect. If the foreign code has no effects, write the empty row `! ()`: `fn c_strlen(s: Ptr[U8]) -> Int ! ()`. A decl with no row is `E0802`. `! ()` anywhere else is `E0564 EmptyRowOutsideFfi`, and the `@effects(...)` annotation is gone (`E1139 EffectsAnnotationRemoved`).
+An `@ffi` decl must have an effect row: the Blink effects the foreign code has (`! FS.Read`, `! Net.Connect`). There is no `FFI` effect. If the foreign code has no effects, write the empty row `! ()`: `fn c_strlen(s: Ptr[U8]) -> Int ! ()`. A decl with no row is `E0802`. `! ()` anywhere else is `E0564 EmptyRowOutsideFfi`, and the `@effects(...)` annotation is gone (`E1139 EffectsAnnotationRemoved`).
 
 `! ()` on an `@ffi` decl also claims that the call reads no hidden state: its result depends only on its arguments and on data they reach. State that no argument reaches and that a later call can see (`errno`, a thread-local buffer, the counters of the current arena) is not `! ()`. Fix order: (1) have the producer return the data (a `mut out: Bytes`, a record); (2) use the effect that names the resource (`! Arena`, `! FS.Read`, `! Net.Connect`); (3) use `! State` as the fallback (GC switches, raw `strerror`). A `pub` wrapper of a `! State` binding declares `State` (`E0552`). Shims return `-errno`; no binding reads `errno`. `free(p)` and handle ops such as `fn tcp_handle_fd(h: TcpHandle) -> Int ! ()` are `! ()`. `mut` goes on an `@ffi` param of a Blink value type (`fn bytes_push(mut b: Bytes, byte: Int) ! ()`), not on a `Ptr` or `@ffi.opaque` param. A decl with no params, a non-Void return and `! ()` gets `W0817 ZeroArgPureForeign`; suppress it with `@allow(ZeroArgPureForeign)`, not `@trusted`. A `! ()` call may not move across a call that can write what its arguments reach.
 
 An `@ffi` fn takes and returns only types with a C form: `I8`, `I16`, `I32`, `Int`, `U8`, `U16`, `U32`, `U64`, `Float`, `Bool`, `Ptr[T]`, `Buf[T]`, an `@ffi.opaque` handle or an `Option` of one, and an `@ffi.struct` by value; a return can also be `()`, or `Never` as the whole return. Any other type, an alias of one, and a type parameter are `E0848 FfiIncompatibleType` at the type; `@trusted` does not cover it. For a `Str`, take `Ptr[U8]` and pass `scope.cstr(s)` inside `with ffi.scope() as scope`.
+
+An `@ffi` row names what the foreign code touches, never an effect that only a handler implements. A row that names `DB`, `Crypto`, a child of either, or a user effect is `W0553 ForeignRowNamesRoutingEffect` at the decl; one warning names each such effect. A foreign call does not run through a handler, so that row is charged to the caller and never discharged. `@allow(ForeignRowNamesRoutingEffect)` suppresses it; `@trusted` does not. A driver handler for `DB` has a clause row that lists what the driver touches: libpq is `Handler[DB ! Net.Connect]`. `with` discharges `DB` and charges that row to the enclosing code; a missing leaf is `E0500` at the `with`. A driver's file I/O does not go through `fs.*` ops, so a mock `FS` handler does not cover it.
 
 `@runtime("blink_symbol")` binds a function of the Blink runtime. Only `lib/std` writes it, and the symbol starts with `blink_`; anywhere else, or on another symbol, it is `E0849 InvalidRuntimeBinding` at the symbol string. A `@runtime` fn has no body, writes its real effect row (`! ()` is `E0564`), needs no `@trusted`, may be `pub`, and binds a module-level fn only (`E1110` on a method). A C function uses `@ffi`.
 
@@ -680,9 +682,12 @@ with sqlite.connect(path)? {    // returns Result[sqlite.Connection, DBError]; `
 }
 // db.connect, db_connect, sqlite_connect, sqlite_handler, std.db_sqlite and std.db_stmt are gone:
 // each is an error whose help names the package
-// The Context of sqlite.Connection is Handler[DB ! State]: its prepare makes each token with
-// Stmt.new(), so State is in the clause row, and the `with` charges State to the fn around it.
-// A pub fn that holds the `with` writes it: pub fn setup(p: Str) -> Result[(), DBError] ! State
+// The Context of sqlite.Connection is
+// Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)]: its bindings
+// touch the file, read the clock, sleep on a busy lock and draw Rand for a temp file name, and its
+// prepare makes each token with Stmt.new(). The `with` charges that row to the fn around it; a
+// leaf the fn does not declare is E0500 at the `with`. A pub fn that holds the `with` writes it:
+// pub fn setup(p: Str) -> Result[(), DBError] ! FS, Time, Rand, State
 
 // Queries use Template[DB] for injection safety
 // String interpolation auto-parameterizes:
