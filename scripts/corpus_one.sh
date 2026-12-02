@@ -119,13 +119,6 @@ else
 fi
 trap 'rm -rf "$scratch"' EXIT
 export TMPDIR="$scratch"
-# corpus.sh builds each vendored native object once per sweep. The build skips
-# its own compile when the object is no older than the source, so -p keeps the
-# mtime; a link instead of a copy saves writing the object into every sandbox.
-for o in "$root"/build/corpus/native/*.o; do
-    [ -f "$o" ] || continue
-    cp -pl "$o" "$work/build/native-cache/" 2>/dev/null || cp -p "$o" "$work/build/native-cache/"
-done
 # bootstrap/ is for tests that drive cc over the runtime headers directly,
 # scripts/ for tests that drive the build's own scripts, and the llms docs for
 # tests that hold the doc examples to what the compiler does.

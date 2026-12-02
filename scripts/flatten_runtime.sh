@@ -21,7 +21,6 @@ cat "$src/runtime_core.h" \
     "$src/runtime_process.h" \
     "$src/runtime_test.h" \
     "$src/runtime_db.h" \
-    "$src/runtime_sqlite.h" \
     "$src/runtime_stdio.h" \
     "$src/runtime_term.h" \
     "$src/runtime_trace.h" \

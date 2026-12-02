@@ -9,9 +9,7 @@
 #   build/gen1/lib -> <repo>/lib        stdlib SOURCES of the current tree
 #   build/gen1/bin/lib -> ../lib        blinkc reads <dir of argv[0]>/lib/std
 #   build/gen1/share/blink/*            gen1's own archive, header and sidecars
-#                                        (runtime.h flattened fresh; native/ still
-#                                        gen0's, since that's a C sidecar, not
-#                                        codegen output)
+#                                        (runtime.h flattened fresh)
 #   build/gen1/{blinkc,blink,libblink_std.a,libblink_std.h,skip_modules.txt}
 #
 # The installed layout is not cosmetic: `blink` resolves its install root
@@ -46,7 +44,7 @@ ln -s ../lib "$out/bin/lib"
 
 gen0_share="$gen0/share/blink"
 [ -d "$gen0_share" ] || gen0_share="$gen0"
-for f in libblink_std.a libblink_std.h skip_modules.txt runtime.h .archive-id monolith.c native; do
+for f in libblink_std.a libblink_std.h skip_modules.txt runtime.h .archive-id monolith.c; do
     [ -e "$gen0_share/$f" ] && ln -s "$(readlink -f "$gen0_share/$f")" "$out/share/blink/$f"
 done
 archive_h="$out/share/blink/libblink_std.h"
@@ -156,9 +154,8 @@ if [ ! -f "$cache_dir/libblink_std.a" ]; then
     echo "gen1: FAIL resolved cache dir $cache_dir has no libblink_std.a" >&2
     exit 1
 fi
-# runtime.h stays the flattened file dropped in above; native/ stays gen0's (C
-# sidecars, not codegen output). Only the archive itself and its direct sidecars
-# move to gen1's own build.
+# runtime.h stays the flattened file dropped in above. Only the archive itself
+# and its direct sidecars move to gen1's own build.
 for f in libblink_std.a libblink_std.h skip_modules.txt .archive-id monolith.c; do
     rm -f "$out/share/blink/$f"
     ln -s "$cache_dir/$f" "$out/share/blink/$f"

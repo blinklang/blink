@@ -87,86 +87,6 @@ tasks:
       - task: build-cli
       - BLINK_FORCE_STDLIB_REBUILD=1 {{.BUILD_DIR}}/blink __build-stdlib-archive
 
-  test-bootstrap-cold:
-    desc: |
-      Regression for the cold-bootstrap sqlite3.o failure, by construction — once sqlite is peeled out
-      of the stdlib archive (no blink_sqlite3_* refs in monolith.o), the
-      old double-link path is unreachable: nothing forces sqlite3.o into
-      a user link unless the user actually imports std.db_sqlite, and the
-      CLI itself doesn't. This target now asserts the stronger invariant
-      that supersedes the original sqlite3.o dedupe check:
-        build/blink must contain zero sqlite text symbols.
-      If this fails, sqlite leaked back into the archive monolith or
-      into the CLI's user TU and the peel is broken.
-    deps: [build-cli]
-    silent: true
-    cmds:
-      - |
-        set -e
-        if [ ! -x "{{.BUILD_DIR}}/blink" ]; then
-          echo "test-bootstrap-cold: FAIL — {{.BUILD_DIR}}/blink not built"
-          exit 1
-        fi
-        SQL_TEXT=$(nm "{{.BUILD_DIR}}/blink" 2>/dev/null | grep -c -E '^[0-9a-f]+ T (blink_)?sqlite3_' || true)
-        if [ "$SQL_TEXT" -ne 0 ]; then
-          echo "test-bootstrap-cold: FAIL — build/blink contains $SQL_TEXT sqlite text symbols (expect 0)"
-          nm "{{.BUILD_DIR}}/blink" | grep -E '^[0-9a-f]+ T (blink_)?sqlite3_' | head -5 >&2
-          exit 1
-        fi
-        echo "test-bootstrap-cold: PASS (build/blink has zero sqlite symbols)"
-
-  test-sqlite-peel:
-    desc: |
-      Asserts sqlite is peeled out of the stdlib archive — building a
-      non-sqlite program must (a) not produce `build/native-cache/sqlite3.o`, and (b)
-      yield a binary with zero sqlite text symbols. RED on main because
-      `do_link_target` unconditionally force-includes sqlite3.o into
-      every user link. GREEN after the native-dep registry peels
-      owner_module=std/db_sqlite + transitive bodies out of monolith.o
-      and codegen emits them per-TU only when the user imports them.
-    cmds: *capped
-
-  __test-sqlite-peel:
-    internal: true
-    label: test-sqlite-peel
-    deps: [build-cli]
-    silent: true
-    cmds:
-      - |
-        set -e
-        PEEL=$(mktemp -d "${TMPDIR:-/tmp}/blink-peel-XXXXXX")
-        trap 'rm -rf "$PEEL"' EXIT
-        LOG="$PEEL/probe.log"
-
-        cat > "$PEEL/hello.bl" <<'EOF'
-        fn main() ! IO {
-            io.println("hello from peel probe")
-        }
-        EOF
-        # Built in $PEEL, a fresh dir, so the native cache it writes starts empty.
-        BLINK="$PWD/{{.BUILD_DIR}}/blink"
-        if ! (cd "$PEEL" && "$BLINK" build hello.bl --output hello) > "$LOG" 2>&1; then
-          echo "test-sqlite-peel: FAIL — hello-world build failed"
-          tail -40 "$LOG" >&2
-          exit 1
-        fi
-
-        # (a) non-sqlite build must NOT produce sqlite3.o.
-        if ls "$PEEL"/build/native-cache/sqlite3*.o > /dev/null 2>&1; then
-          echo "test-sqlite-peel: FAIL — non-sqlite build produced build/native-cache/sqlite3.o"
-          exit 1
-        fi
-
-        # (b) resulting binary must contain zero sqlite text symbols.
-        SQL_TEXT=$(nm "$PEEL/hello" 2>/dev/null | grep -c -E '^[0-9a-f]+ T (blink_)?sqlite3_' || true)
-        if [ "$SQL_TEXT" -ne 0 ]; then
-          echo "test-sqlite-peel: FAIL — non-sqlite binary contains $SQL_TEXT sqlite text symbols (expect 0)"
-          nm "$PEEL/hello" | grep -E '^[0-9a-f]+ T (blink_)?sqlite3_' | head -5 >&2
-          exit 1
-        fi
-
-        echo "test-sqlite-peel: PASS"
-
   compile-test:
     desc: "Compile a single test file (usage: task compile-test -- test_name)"
     cmds: *capped
@@ -261,21 +181,6 @@ tasks:
       - cp -L {{.BUILD_DIR}}/.archive-id ~/.local/share/blink/
       # The stdlib's C, which a cross build (blink build -T) compiles for its target.
       - cp -L {{.BUILD_DIR}}/monolith.c ~/.local/share/blink/
-      # Copy each registered native dep's source + headers as a sidecar so
-      # the installed blink can compile a user TU that imports a peeled
-      # stdlib module (e.g. std/db_sqlite). Layout mirrors the dev tree:
-      # share/blink/native/<name>/{<file>.c, <file>.h}. Driven by the
-      # __native-deps registry so adding a dep needs no Taskfile edit.
-      - |
-        {{.BUILD_DIR}}/blink __native-deps | while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
-          [ -z "$NAME" ] && continue
-          DEST=~/.local/share/blink/native/"$NAME"
-          mkdir -p "$DEST"
-          IFS=',' ; for SRC in $SRCS; do cp "$SRC" "$DEST/" ; done ; unset IFS
-          if [ -d "$HDR_DIR" ]; then
-            find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
-          fi
-        done
       - echo "Installed blink to ~/.local/bin/blink (stdlib archive in ~/.local/share/blink/)"
 
   test-fmt:
@@ -315,7 +220,7 @@ tasks:
         export GC_MARKERS="${GC_MARKERS:-1}"
         BLINK_JOBS=$(./scripts/inner_jobs.sh {{.JOBS}}) || exit 2
         export BLINK_JOBS
-        printf '%s\n' test_hof test_lazy_iter test_semver test_toml test_manifest test_lockfile test_http_types test_http_error test_json test_json_builder test_args test_args_cli test_derive_nested test_embed test_combining_iterators test_http_client test_iterators test_match_void_if test_multifile_visibility test_question_ops test_string_iter test_audit test_e2e_gitdep test_e2e_transitive test_e2e_pub_visibility test_async_spawn_types test_tcp_socket test_pub_import test_std_testing test_c_reserved_names test_module_qualified_types test_ue_complex_returns test_effects test_effect_vtable test_sqlite test_builtin_methods test_priv_access test_unused_import test_cross_module_effects test_cross_module_effects_helper test_map_seed_deterministic > "$skip_file"
+        printf '%s\n' test_hof test_lazy_iter test_semver test_toml test_manifest test_lockfile test_http_types test_http_error test_json test_json_builder test_args test_args_cli test_derive_nested test_embed test_combining_iterators test_http_client test_iterators test_match_void_if test_multifile_visibility test_question_ops test_string_iter test_audit test_e2e_gitdep test_e2e_transitive test_e2e_pub_visibility test_async_spawn_types test_tcp_socket test_pub_import test_std_testing test_c_reserved_names test_module_qualified_types test_ue_complex_returns test_effects test_effect_vtable test_builtin_methods test_priv_access test_unused_import test_cross_module_effects test_cross_module_effects_helper test_map_seed_deterministic > "$skip_file"
 
         {{- if .CI_SHARD}}
         # Each list is taken before the shard, so a failed ls fails the task;
@@ -392,18 +297,6 @@ tasks:
         cp {{.BUILD_DIR}}/blink "$INSTALL_PREFIX/bin/blink"
         cp {{.BUILD_DIR}}/libblink_std.a {{.BUILD_DIR}}/libblink_std.h {{.BUILD_DIR}}/runtime.h "$INSTALL_PREFIX/share/blink/"
         cp -L {{.BUILD_DIR}}/.archive-id {{.BUILD_DIR}}/monolith.c "$INSTALL_PREFIX/share/blink/"
-        # Mirror the install pipeline: drop each registered native dep
-        # under <prefix>/share/blink/native/<name>/ so resolve_native_dep_source
-        # finds the sidecar copy instead of falling through to the dev tree.
-        {{.BUILD_DIR}}/blink __native-deps | while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
-          [ -z "$NAME" ] && continue
-          DEST="$INSTALL_PREFIX/share/blink/native/$NAME"
-          mkdir -p "$DEST"
-          IFS=',' ; for SRC in $SRCS; do cp "$SRC" "$DEST/" ; done ; unset IFS
-          if [ -d "$HDR_DIR" ]; then
-            find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
-          fi
-        done
         cat > "$TMPDIR/test_standalone.bl" << 'BLINK'
         import std.path.{path_join}
         import std.sb.{sb_new, sb_write}
@@ -467,88 +360,21 @@ tasks:
         fi
         echo "PASS test-installed (blink test runs without empty-path crash)"
 
-        # Case 4: program importing std.db_sqlite — exercises the peeled-
-        # module path and the cold-bootstrap double-link regression.
-        # Pre-seeds build/native-cache/sqlite3.o (the "leftover from prior build" condition
-        # in the bug report) so compile_vendored_source's mtime-skip reuses
-        # it instead of recompiling. v0.44.2-class regressions emit two
-        # copies of sqlite3.o on the cc line → ld "multiple definition
-        # of sqlite3_*". Asserts:
-        #   (a) no "multiple definition" in stderr (named diagnostic for the double link)
-        #   (b) blink run exits 0 with stdout "sidecar-ok" (peeled-module
-        #       resolves from share/blink/native/ + functional link)
-        cat > "$PROJECT_DIR/src/main.bl" << 'BLINK'
-        import std.db_sqlite.{sqlite_open, sqlite_close}
-
-        fn main() ! IO {
-            let handle = sqlite_open(":memory:")
-            let _ = sqlite_close(handle)
-            io.println("sidecar-ok")
-        }
-        BLINK
-        mkdir -p "$PROJECT_DIR/build/native-cache"
-        cc -c -o "$PROJECT_DIR/build/native-cache/sqlite3.o" \
-            "$INSTALL_PREFIX/share/blink/native/sqlite3/sqlite3.c"
-        touch "$PROJECT_DIR/build/native-cache/sqlite3.o"
-        SQLITE_OUT=$(env -u BLINK_ROOT PATH="$INSTALL_PREFIX/bin:$PATH" blink run src/main.bl 2>&1 || true)
-        if echo "$SQLITE_OUT" | grep -q "multiple definition"; then
-          echo "FAIL test-installed (sqlite sidecar — cold-bootstrap double-link regression)"
-          echo "$SQLITE_OUT" | grep "multiple definition" | head -5
-          exit 1
-        fi
-        if [ "$SQLITE_OUT" != "sidecar-ok" ]; then
-          echo "FAIL test-installed (sqlite sidecar)"
-          echo "Got: $SQLITE_OUT"
-          exit 1
-        fi
-        echo "PASS test-installed (sqlite sidecar — peeled-module + double-link regression)"
-
-        # Case 5: std.db_sqlite against an install.sh-style layout. Unlike
-        # Cases 1-4 (which stage $INSTALL_PREFIX with the full native sidecar
-        # loop, mirroring `task install`), this case stages a SEPARATE prefix
-        # using ONLY the copy steps the public install.sh / Dockerfiles run.
-        # The shell block below is kept in sync with install.sh's copy logic:
-        # the GREEN install.sh copies share/blink/native/ recursively, so this
-        # mirror does too. Two release blockers converge here:
-        #
-        #   (1) install.sh / Dockerfile must copy share/blink/native/ so
-        #       resolve_native_dep_source finds the vendored sqlite source
-        #       (else it returns "" — no sidecar, no manifest, no dev tree).
-        #   (2) the CLI must NOT also append the dynamic `-lsqlite3` for a
-        #       registry dep it links statically from the sidecar — otherwise
-        #       the build pulls sqlite from the system libsqlite3.so (leaving
-        #       undefined `U sqlite3_` symbols + an ldd dependency), and once
-        #       libsqlite3-dev is dropped from the Docker image the link fails
-        #       with `ld: cannot find -lsqlite3`.
-        #
-        # The assertion below is host-independent: it requires the produced
-        # binary to have ZERO undefined `U sqlite3_` symbols, i.e. sqlite is
-        # fully satisfied by the vendored sidecar .o, not the system .so. On a
-        # host WITH libsqlite3-dev (where the build would otherwise "work"
-        # dynamically) this still goes RED for blocker (2) pre-fix.
+        # Case 4: an install.sh-style layout. Unlike Cases 1-3, which stage
+        # $INSTALL_PREFIX the way `task install` does, this case stages a
+        # separate prefix with only the copy steps the public install.sh runs,
+        # then builds and runs a program from it.
         SH_PREFIX="$TMPDIR/install_sh"
         mkdir -p "$SH_PREFIX/bin" "$SH_PREFIX/share/blink"
         cp "$REPO_BUILD/blink" "$SH_PREFIX/bin/blink"
-        # The release tarball stages share/blink/native/ next to the three
-        # core files; install.sh copies from that tarball. We don't have a
-        # tarball here, so we reconstruct the tarball's share/blink/ contents
-        # in $SH_TARBALL using the SAME files build-binaries stages, then run
-        # the install.sh copy logic against it. Keep the copy block below in
-        # exact sync with install.sh:114 — that is what this case guards.
+        # There is no release tarball here, so $SH_TARBALL holds the files
+        # build-binaries stages, and the install.sh copy logic runs against it.
+        # Keep the copy block below in exact sync with install.sh.
         SH_TARBALL="$TMPDIR/sh_tarball/share/blink"
         mkdir -p "$SH_TARBALL"
         cp "$REPO_BUILD/libblink_std.a" "$REPO_BUILD/libblink_std.h" "$REPO_BUILD/runtime.h" "$SH_TARBALL/"
         cp -L "$REPO_BUILD/.archive-id" "$REPO_BUILD/monolith.c" "$SH_TARBALL/"
-        ( cd "$REPO_ROOT" && "$REPO_BUILD/blink" __native-deps | while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
-            [ -z "$NAME" ] && continue
-            DEST="$SH_TARBALL/native/$NAME"
-            mkdir -p "$DEST"
-            IFS=',' ; for SRC in $SRCS; do cp "$SRC" "$DEST/" ; done ; unset IFS
-            if [ -d "$HDR_DIR" ]; then
-              find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
-            fi
-          done )
-        # --- begin install.sh copy mirror (keep in sync with install.sh:114) ---
+        # --- begin install.sh copy mirror (keep in sync with install.sh) ---
         cp "$SH_TARBALL/libblink_std.a" \
            "$SH_TARBALL/libblink_std.h" \
            "$SH_TARBALL/runtime.h" \
@@ -559,18 +385,11 @@ tasks:
         if [ -f "$SH_TARBALL/monolith.c" ]; then
           cp "$SH_TARBALL/monolith.c" "$SH_PREFIX/share/blink/"
         fi
-        if [ -d "$SH_TARBALL/native" ]; then
-          cp -R "$SH_TARBALL/native" "$SH_PREFIX/share/blink/"
-        fi
         # --- end install.sh copy mirror ---
         SH_PROJECT="$TMPDIR/sh_userproj"
         mkdir -p "$SH_PROJECT/src"
         cat > "$SH_PROJECT/src/main.bl" << 'BLINK'
-        import std.db_sqlite.{sqlite_open, sqlite_close}
-
         fn main() ! IO {
-            let handle = sqlite_open(":memory:")
-            let _ = sqlite_close(handle)
             io.println("install-sh-ok")
         }
         BLINK
@@ -578,30 +397,8 @@ tasks:
         SH_BIN="$SH_PROJECT/main"
         SH_BUILD_LOG=$(env -u BLINK_ROOT PATH="$SH_PREFIX/bin:$PATH" blink build src/main.bl --output "$SH_BIN" 2>&1 || true)
         if [ ! -x "$SH_BIN" ]; then
-          echo "FAIL test-installed (install.sh layout — std.db_sqlite build failed)"
+          echo "FAIL test-installed (install.sh layout — build failed)"
           echo "$SH_BUILD_LOG" | tail -20
-          exit 1
-        fi
-        # Blocker (3): the user-TU obj-cache compile must pass the vendored -I
-        # so it can resolve the peeled dep's header (runtime.h does
-        # `#include <sqlite3.h>`). Without it, hosts lacking a system sqlite3.h
-        # print `fatal error: sqlite3.h: No such file or directory` and only
-        # succeed by falling through to the combined link. Reject that stderr
-        # noise even when the build exits 0. NOTE: this only goes
-        # RED on a host without a system sqlite3.h (e.g. a clean CI container);
-        # on a dev host with libsqlite3-dev the header resolves from the system
-        # path and masks the bug — the Docker in-image check is the real gate.
-        if echo "$SH_BUILD_LOG" | grep -q "fatal error:.*sqlite3.h"; then
-          echo "FAIL test-installed (install.sh layout — user-TU cache compile could not find the sidecar sqlite3.h; vendored -I not threaded into the obj-cache compile)"
-          echo "$SH_BUILD_LOG" | grep "fatal error" | head -3
-          exit 1
-        fi
-        # Blocker (2): no undefined sqlite symbols — the sidecar .o must
-        # statically satisfy sqlite, not the system libsqlite3.so.
-        SH_U=$(nm "$SH_BIN" 2>/dev/null | grep -c -E '^ +U sqlite3_' || true)
-        if [ "$SH_U" -ne 0 ]; then
-          echo "FAIL test-installed (install.sh layout — $SH_U undefined 'U sqlite3_' symbols; sqlite resolved dynamically via -lsqlite3 instead of the vendored sidecar)"
-          nm "$SH_BIN" | grep -E '^ +U sqlite3_' | head -5 >&2
           exit 1
         fi
         SH_OUT=$(env -u BLINK_ROOT PATH="$SH_PREFIX/bin:$PATH" "$SH_BIN" 2>&1 || true)
@@ -610,7 +407,7 @@ tasks:
           echo "Got: $SH_OUT"
           exit 1
         fi
-        echo "PASS test-installed (install.sh layout — std.db_sqlite statically vendored from sidecar)"
+        echo "PASS test-installed (install.sh layout — build and run)"
         # A cross build compiles the stdlib from the installed monolith.c for its target, so
         # the binary is an aarch64 one even on an x86_64 host. Never run.
         SH_ARM="$SH_PROJECT/main-arm64"
@@ -794,7 +591,7 @@ tasks:
         CORPUS_JSON=build/corpus_per_module_subset.json ./scripts/corpus_per_module_check.sh --slice "$list"
 
   ci-release-rest:
-    desc: "ci-release, part 5 of 5: the steps not split into shards (per-module checks, installed layout, sqlite peel, cross-compile smoke)"
+    desc: "ci-release, part 5 of 5: the steps not split into shards (per-module checks, installed layout, cross-compile smoke)"
     silent: true
     cmds: *capped
 
@@ -803,8 +600,6 @@ tasks:
     label: ci-release-rest
     silent: true
     cmds:
-      - task: test-bootstrap-cold
-      - task: test-sqlite-peel
       - task: test-installed
       - task: __build-binaries-smoke
       - task: ci-per-module-checks
@@ -1298,8 +1093,6 @@ tasks:
     cmds:
       - task: __ci-monolith-build
       - task: __ci-monolith-test
-      - task: test-bootstrap-cold
-      - task: test-sqlite-peel
       - task: __fmt-goldens
         vars: { FMT_BLINKC: "{{.BLINKC}}" }
       - task: test-installed
@@ -1420,7 +1213,7 @@ tasks:
           rm -rf {{.BUILD_DIR}}/.task {{.BUILD_DIR}}/libblink_std.a {{.BUILD_DIR}}/libblink_std.h
           rm -rf {{.BUILD_DIR}}/std-cache {{.BUILD_DIR}}/smoke
           # Also wipe leftover native and release objects from any prior run —
-          # the build-binaries-smoke phase re-emits {gc,sqlite3,monolith}.o
+          # the build-binaries-smoke phase re-emits {gc,monolith}.o
           # and will multi-define everything if stale copies linger.
           rm -rf {{.BUILD_DIR}}/native-cache {{.BUILD_DIR}}/release-objs
           echo "ci-profile: cold mode — cleared {{.BUILD_DIR}}/.task + archive + std-cache + smoke + native-cache + release-objs"
@@ -1454,7 +1247,7 @@ tasks:
 
         # Phase 6: fmt waves — each parallel invocation timed separately and
         # given its own --joblog so per-file timings are available for free.
-        printf "%s\n" test_hof test_lazy_iter test_semver test_toml test_manifest test_lockfile test_http_types test_http_error test_json test_json_builder test_args test_args_cli test_derive_nested test_embed test_combining_iterators test_http_client test_iterators test_match_void_if test_multifile_visibility test_question_ops test_string_iter test_audit test_e2e_gitdep test_e2e_transitive test_e2e_pub_visibility test_async_spawn_types test_tcp_socket test_pub_import test_std_testing test_c_reserved_names test_module_qualified_types test_ue_complex_returns test_effects test_effect_vtable test_sqlite test_builtin_methods test_priv_access test_unused_import test_cross_module_effects test_cross_module_effects_helper test_test_compile_errors test_map_seed_deterministic > "$skip_file"
+        printf "%s\n" test_hof test_lazy_iter test_semver test_toml test_manifest test_lockfile test_http_types test_http_error test_json test_json_builder test_args test_args_cli test_derive_nested test_embed test_combining_iterators test_http_client test_iterators test_match_void_if test_multifile_visibility test_question_ops test_string_iter test_audit test_e2e_gitdep test_e2e_transitive test_e2e_pub_visibility test_async_spawn_types test_tcp_socket test_pub_import test_std_testing test_c_reserved_names test_module_qualified_types test_ue_complex_returns test_effects test_effect_vtable test_builtin_methods test_priv_access test_unused_import test_cross_module_effects test_cross_module_effects_helper test_test_compile_errors test_map_seed_deterministic > "$skip_file"
 
         time_phase fmt-golden "BLINK_JOBS=$inner_jobs GC_MARKERS=$markers parallel --joblog {{.BUILD_DIR}}/fmt-golden.${MODE}.joblog -j {{.JOBS}} --halt never ./scripts/run_fmt_golden.sh {} {{.BLINKC}} ::: tests/fmt/input_*.bl > /dev/null 2>&1 || true"
         time_phase fmt-idempotent "BLINK_JOBS=$inner_jobs GC_MARKERS=$markers parallel --joblog {{.BUILD_DIR}}/fmt-idem.${MODE}.joblog -j {{.JOBS}} --halt never ./scripts/run_fmt_idempotent.sh {} {{.BLINKC}} \"$skip_file\" ::: tests/test_*.bl > /dev/null 2>&1 || true"
@@ -1719,11 +1512,6 @@ tasks:
       GC_STUBS: bootstrap/vendor/gc/include/zig-stubs
       GC_DEFS: -DGC_THREADS -DGC_BUILTIN_ATOMIC -DUSE_MMAP -DUSE_MUNMAP
       GC_MACOS_DEFS: -DGC_THREADS -DGC_BUILTIN_ATOMIC -DUSE_MMAP -DUSE_MUNMAP -DNO_MPROTECT_VDB
-      # Peeled native deps (e.g. sqlite3) are NOT linked into the released
-      # CLI — the archive monolith excludes them and the CLI itself doesn't
-      # import std.db_sqlite. Each registered dep's source ships as a
-      # sidecar under share/blink/native/<name>/ (see dist layout below)
-      # so user programs that DO import a peeled module can find them.
       MONO_DEFS: -ffunction-sections -fdata-sections
     cmds:
       # The shipped archive must be one build/blink emitted; see the stamp below.
@@ -1744,8 +1532,7 @@ tasks:
         scripts/cc_unit.sh {{.BLINKC}} zig cc -c -O2 {{.MONO_DEFS}} -target aarch64-linux-gnu -I{{.GC_INC}} -I"$ARC_REL" -- "$ARC_REL/monolith.c" -- -o {{.BUILD_DIR}}/release-objs/monolith-linux-aarch64.o
         scripts/cc_unit.sh {{.BLINKC}} zig cc -c -O2 {{.MONO_DEFS}} -target x86_64-macos -I{{.GC_STUBS}} -I{{.GC_INC}} -I"$ARC_REL" -- "$ARC_REL/monolith.c" -- -o {{.BUILD_DIR}}/release-objs/monolith-macos-x86_64.o
         scripts/cc_unit.sh {{.BLINKC}} zig cc -c -O2 {{.MONO_DEFS}} -target aarch64-macos -I{{.GC_STUBS}} -I{{.GC_INC}} -I"$ARC_REL" -- "$ARC_REL/monolith.c" -- -o {{.BUILD_DIR}}/release-objs/monolith-macos-aarch64.o
-      # Link each target binary against its own GC + stdlib monolith. The
-      # CLI doesn't import any peeled native dep, so no sqlite3.o here.
+      # Link each target binary against its own GC + stdlib monolith.
       - scripts/cc_unit.sh {{.BLINKC}} zig cc -O2 -Wno-parentheses-equality -I{{.GC_INC}} -I{{.BUILD_DIR}} -target x86_64-linux-gnu -- {{.BUILD_DIR}}/cli.c -- -o {{.BUILD_DIR}}/blink-linux-x86_64 {{.BUILD_DIR}}/release-objs/monolith-linux-x86_64.o {{.BUILD_DIR}}/release-objs/gc-linux-x86_64.o -lm -Wl,--gc-sections
       - scripts/cc_unit.sh {{.BLINKC}} zig cc -O2 -Wno-parentheses-equality -I{{.GC_INC}} -I{{.BUILD_DIR}} -target aarch64-linux-gnu -- {{.BUILD_DIR}}/cli.c -- -o {{.BUILD_DIR}}/blink-linux-aarch64 {{.BUILD_DIR}}/release-objs/monolith-linux-aarch64.o {{.BUILD_DIR}}/release-objs/gc-linux-aarch64.o -lm -Wl,--gc-sections
       - scripts/cc_unit.sh {{.BLINKC}} zig cc -O2 -Wno-parentheses-equality -I{{.GC_STUBS}} -I{{.GC_INC}} -I{{.BUILD_DIR}} -target x86_64-macos -- {{.BUILD_DIR}}/cli.c -- -o {{.BUILD_DIR}}/blink-macos-x86_64 {{.BUILD_DIR}}/release-objs/monolith-macos-x86_64.o {{.BUILD_DIR}}/release-objs/gc-macos-x86_64.o -lm -Wl,-dead_strip
@@ -1762,12 +1549,9 @@ tasks:
           rm -f {{.BUILD_DIR}}/release-objs/libblink_std-$t.a
           zig ar rcs {{.BUILD_DIR}}/release-objs/libblink_std-$t.a {{.BUILD_DIR}}/release-objs/monolith-$t.o
         done
-      # Stage release layout per target: bin/blink + share/blink/{archive,headers,native/}.
+      # Stage release layout per target: bin/blink + share/blink/{archive,headers}.
       # This matches `task install` layout (bin/, share/blink/) so the
       # binary's resolve_install_root() finds share/blink/ via argv[0].
-      # Each registered native dep ships under share/blink/native/<name>/ so
-      # user programs that import a peeled module (e.g. std.db_sqlite) can
-      # find the vendored source at compile time.
       - |
         ARC_REL="{{.BUILD_DIR}}/$(readlink {{.BUILD_DIR}}/libblink_std.a | xargs dirname)"
         rm -rf {{.BUILD_DIR}}/dist
@@ -1789,15 +1573,6 @@ tasks:
           # the shipped binary instead.
           SHIPPED_SHA=$(sha256sum $d/bin/blink | cut -d' ' -f1)
           awk -F'|' -v OFS='|' -v c="$SHIPPED_SHA" -v v="{{.VERSION}}" '{$3 = c; $4 = v; print}' {{.BUILD_DIR}}/.archive-id > $d/share/blink/.archive-id
-          {{.BUILD_DIR}}/blink __native-deps | while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
-            [ -z "$NAME" ] && continue
-            DEST="$d/share/blink/native/$NAME"
-            mkdir -p "$DEST"
-            IFS=',' ; for SRC in $SRCS; do cp "$SRC" "$DEST/" ; done ; unset IFS
-            if [ -d "$HDR_DIR" ]; then
-              find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
-            fi
-          done
         done
       # Tar each layout for upload. Use `-C` so the top-level dir inside the
       # tar is blink-<target>/, giving extractors a clean rename target.
@@ -1842,16 +1617,9 @@ tasks:
         fi
         ARC_REL="$(dirname "$(readlink -f {{.BUILD_DIR}}/libblink_std.a)")"
         zig cc -c -O2 {{.GC_DEFS}} -I{{.GC_INC}} -target x86_64-linux-gnu -o "$OUTDIR/gc.o" {{.GC_SRC}}
-        # No sqlite3.o — peeled out of the archive, CLI doesn't import std.db_sqlite.
         scripts/cc_unit.sh {{.BLINKC}} zig cc -c -O2 {{.MONO_DEFS}} -target x86_64-linux-gnu -I{{.GC_INC}} -I"$ARC_REL" -- "$ARC_REL/monolith.c" -- -o "$OUTDIR/monolith.o"
         scripts/cc_unit.sh {{.BLINKC}} zig cc -O2 -Wno-parentheses-equality -I{{.GC_INC}} -I{{.BUILD_DIR}} -target x86_64-linux-gnu -- "$OUTDIR/cli.c" -- -o "$OUTDIR/blink-smoke" "$OUTDIR/monolith.o" "$OUTDIR/gc.o" -lm -Wl,--gc-sections
-        # Smoke binary must not contain sqlite symbols.
-        SQL_SYMS=$(nm "$OUTDIR/blink-smoke" 2>/dev/null | grep -c -E '^[0-9a-f]+ T (blink_)?sqlite3_' || true)
-        if [ "$SQL_SYMS" -ne 0 ]; then
-          echo "build-binaries-smoke: FAIL — smoke binary contains $SQL_SYMS sqlite text symbols" >&2
-          exit 1
-        fi
-        echo "build-binaries-smoke: ok (x86_64-linux archive-mode link, zero sqlite symbols)"
+        echo "build-binaries-smoke: ok (x86_64-linux archive-mode link)"
 
   release:
     desc: "Dispatch .github/workflows/release.yml on main for a version; it gates, tags and publishes it (usage: task release -- v0.5.0)"

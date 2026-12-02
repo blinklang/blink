@@ -979,7 +979,7 @@ fn unit_head_of(name: Str, src: Str) -> Str ! FS.Delete, Env.Exit, Env.Read, FS.
         cg_reg_reset()
         cg_reg_build(program)
         cg_decl_reset()
-        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        cg_decl_emit_prologue(false, false, false, false, "", "")
         cg_decl_emit_typedefs()
         print_take()
     }
@@ -1088,25 +1088,6 @@ test "an @ffi.opaque handle asserts no size or offset" {
 test "a program with no foreign type includes no foreign header" {
     let text = unit_head_of("cg_decl_ffi_no_include_probe", "fn main() \{ }\n")
     assert_lacks(text, "#include <")
-}
-
-fn sqlite_src() -> Str {
-    #"import std.db_sqlite.{sqlite_open, sqlite_close}
-fn main() {
-    let h = sqlite_open(":memory:")
-    let _ = sqlite_close(h)
-}
-"#
-}
-
-// A native dependency ships its header with it and the runtime reads that header only
-// under the dependency's gate. std.db_sqlite's handles point at boxes the runtime shim
-// declares, so the unit sets the gate and leaves the header to the runtime. Read
-// unconditionally, the header would reach every unit that includes the archive header.
-test "a native dependency's unit sets its gate and reads its header only through the runtime" {
-    let text = unit_head_of("cg_decl_ffi_sqlite_gate_probe", sqlite_src())
-    assert_has(text, "#define BLINK_USE_SQLITE 1\n#include \"runtime.h\"\n")
-    assert(count_of(text, "#include <sqlite3.h>") == 0)
 }
 
 // A mirror with no name has no C original to compare against, and a guessed one would
@@ -2255,7 +2236,7 @@ fn plain_src() -> Str {
 test "a standalone unit includes the runtime header and no archive header" {
     with handler Diag {} {
         let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_plain_probe")
-        cg_decl_emit_prologue(false, false, false, false, "", "", false)
+        cg_decl_emit_prologue(false, false, false, false, "", "")
         let text = print_take()
         assert_has(text, "#include \"runtime.h\"")
         assert_lacks(text, "libblink_std.h")
@@ -2268,7 +2249,7 @@ test "a standalone unit includes the runtime header and no archive header" {
 test "a unit linked against the archive shares the archive storage" {
     with handler Diag {} {
         let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_user_probe")
-        cg_decl_emit_prologue(true, false, false, false, "", "", false)
+        cg_decl_emit_prologue(true, false, false, false, "", "")
         let text = print_take()
         assert_has(text, "#include \"libblink_std.h\"")
         assert_has(text, "#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1")
@@ -2279,7 +2260,7 @@ test "a unit linked against the archive shares the archive storage" {
 test "the archive itself defines the runtime storage" {
     with handler Diag {} {
         let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_archive_probe")
-        cg_decl_emit_prologue(false, false, true, false, "", "", false)
+        cg_decl_emit_prologue(false, false, true, false, "", "")
         let text = print_take()
         assert_has(text, "#define BLINK_RUNTIME_STORAGE_DEFINE 1")
     }
@@ -2289,73 +2270,12 @@ test "the archive itself defines the runtime storage" {
 test "a header opens and closes its include guard" {
     with handler Diag {} {
         let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_header_probe")
-        cg_decl_emit_prologue(false, false, false, false, "BLINK_STD_H", "", false)
+        cg_decl_emit_prologue(false, false, false, false, "BLINK_STD_H", "")
         cg_decl_emit_epilogue("BLINK_STD_H")
         let text = print_take()
         assert_has(text, "#ifndef BLINK_STD_H")
         assert_has(text, "#define BLINK_STD_H")
         assert_has(text, "#endif")
-    }
-}
-
-
-// runtime_sqlite.h declares the sqlite shims and includes <sqlite3.h> only under the
-// gate, and the link line pulls in the vendored sqlite only when the unit defines it. The
-// runtime header reads it, so it must come before the include.
-test "a program that uses std.db_sqlite defines the sqlite gate before the runtime include" {
-    with handler Diag {} {
-        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_probe")
-        cg_decl_emit_prologue(false, false, false, false, "", "", false)
-        let text = print_take()
-        let gate = text.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1
-        assert_has(text, "#define BLINK_USE_SQLITE 1\n")
-        assert(gate < (text.byte_index_of("#include \"runtime.h\"", 0) ?? -1))
-    }
-}
-
-// Every unit of a program carries every typedef, and a sqlite handle is spelled `sqlite3*`
-// in them, so a header and a module object need the gate as much as the entry unit does.
-test "a header and a unit linked against the archive both define the sqlite gate" {
-    with handler Diag {} {
-        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_header_probe")
-        cg_decl_emit_prologue(false, false, false, false, "BLINK_MOD_H", "", false)
-        let header = print_take()
-        assert((header.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1) > (header.byte_index_of("#define BLINK_MOD_H", 0) ?? -1))
-        cg_decl_emit_prologue(true, false, false, false, "", "", false)
-        let user = print_take()
-        assert(user.contains("#define BLINK_USE_SQLITE 1\n"))
-        assert((user.byte_index_of("#define BLINK_USE_SQLITE 1\n", 0) ?? -1) < (user.byte_index_of("#include \"libblink_std.h\"", 0) ?? -1))
-    }
-}
-
-// No archive holds a native dep's shims, so one unit of the program defines them and the
-// rest read prototypes. The marker must come before the runtime include that reads it.
-test "a unit that is not the entry declares the sqlite shims and does not define them" {
-    with handler Diag {} {
-        let _ = build_probe_prologue(sqlite_src(), "cg_decl_prologue_sqlite_decls_probe")
-        cg_decl_emit_prologue(true, false, false, false, "", "mod.h", true)
-        let unit = print_take()
-        let marker = unit.byte_index_of("#define BLINK_NATIVE_SHIMS_DECLS_ONLY 1\n", 0) ?? -1
-        assert(marker >= 0)
-        assert(marker < (unit.byte_index_of("#include \"libblink_std.h\"", 0) ?? -1))
-        cg_decl_emit_prologue(true, false, false, false, "", "main.h", false)
-        assert_lacks(print_take(), "BLINK_NATIVE_SHIMS_DECLS_ONLY")
-    }
-}
-
-test "a program with no native dep writes no shim marker" {
-    with handler Diag {} {
-        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_no_shims_probe")
-        cg_decl_emit_prologue(true, false, false, false, "", "mod.h", true)
-        assert_lacks(print_take(), "BLINK_NATIVE_SHIMS_DECLS_ONLY")
-    }
-}
-
-test "a program that does not use sqlite defines no sqlite gate" {
-    with handler Diag {} {
-        let _ = build_probe_prologue(plain_src(), "cg_decl_prologue_no_sqlite_probe")
-        cg_decl_emit_prologue(false, false, false, false, "", "", false)
-        assert_lacks(print_take(), "BLINK_USE_SQLITE")
     }
 }
 

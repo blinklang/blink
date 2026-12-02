@@ -9,7 +9,7 @@
 #   build/gen0/bin/{blinkc,blink}
 #   build/gen0/lib/{std,pkg}      stdlib sources: blinkc reads <dir of argv[0]>/lib/std
 #   build/gen0/bin/lib -> ../lib
-#   build/gen0/share/blink/{libblink_std.a,libblink_std.h,skip_modules.txt,runtime.h,.archive-id,monolith.c,native/}
+#   build/gen0/share/blink/{libblink_std.a,libblink_std.h,skip_modules.txt,runtime.h,.archive-id,monolith.c[,native/]}
 #   build/gen0/{blinkc,blink,libblink_std.a,libblink_std.h}   symlinks into the above
 #   build/gen0/.provenance
 #
@@ -207,19 +207,22 @@ cp -L build/libblink_std.a build/libblink_std.h build/skip_modules.txt \
 if [ -e build/monolith.c ]; then
     cp -L build/monolith.c "$OUT/share/blink/"
 fi
-# Native dep sidecars, same layout `task build` installs, so a gen0 build of
-# a program that imports a peeled module (std.db_sqlite) links from gen0.
+# Native dep sidecars of an older tag whose stdlib still had native deps,
+# so a gen0 build of a program that imports one of them links from gen0.
+# Only such a tag has `__native-deps`.
 # The list goes through a file so a failed `__native-deps` stops the script.
-build/blink __native-deps > "$WORK/native-deps.txt"
-while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
-    [ -z "$NAME" ] && continue
-    DEST="$OUT/share/blink/native/$NAME"
-    mkdir -p "$DEST"
-    IFS=','; for SRC in $SRCS; do cp "$SRC" "$DEST/"; done; unset IFS
-    if [ -d "$HDR_DIR" ]; then
-        find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
-    fi
-done < "$WORK/native-deps.txt"
+if [ -f src/stdlib_native_deps.bl ]; then
+    build/blink __native-deps > "$WORK/native-deps.txt"
+    while IFS='|' read -r NAME SRCS HDR_DIR _DEFS _GATE; do
+        [ -z "$NAME" ] && continue
+        DEST="$OUT/share/blink/native/$NAME"
+        mkdir -p "$DEST"
+        IFS=','; for SRC in $SRCS; do cp "$SRC" "$DEST/"; done; unset IFS
+        if [ -d "$HDR_DIR" ]; then
+            find "$HDR_DIR" -maxdepth 1 -name '*.h' -exec cp {} "$DEST/" \;
+        fi
+    done < "$WORK/native-deps.txt"
+fi
 ln -s bin/blinkc "$OUT/blinkc"
 ln -s bin/blink "$OUT/blink"
 ln -s share/blink/libblink_std.a "$OUT/libblink_std.a"

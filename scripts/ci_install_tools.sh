@@ -23,13 +23,13 @@ sudo=""
 [ "$(id -u)" -eq 0 ] || sudo="sudo"
 
 # gcc, libc6-dev and libgc-dev build and link every program. The stdlib
-# archive is built with SQLite on and calls libcurl, so a program that links
-# it whole (the fmt semantic run, some tests) needs both dev packages. The
+# archive calls libcurl, so a program that links it whole (the fmt semantic
+# run, some tests) needs its dev package. The
 # rest are the gate scripts' tools (parallel, jq, bc, rg, nm, file, ps) and
 # xz for Zig.
 $sudo apt-get update -q
 DEBIAN_FRONTEND=noninteractive $sudo apt-get install -y -q --no-install-recommends \
-    gcc libc6-dev libgc-dev libsqlite3-dev libcurl4-openssl-dev git ca-certificates curl \
+    gcc libc6-dev libgc-dev libcurl4-openssl-dev git ca-certificates curl \
     parallel jq bc ripgrep binutils file procps xz-utils
 
 tmp=$(mktemp -d)

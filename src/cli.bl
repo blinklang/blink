@@ -56,11 +56,6 @@ import cname.{c_ffi_symbol, c_module_header_name, c_module_private_header_name, 
 import ir.{ir_track_sources, ir_sources_read}
 import build_compiler_archive.{build_compiler_archive, compiler_archive_env, compiler_archive_link_args, compiler_archive_of_unit, compiler_archive_skip_keys}
 import build_stdlib.{build_stdlib_archive, build_stdlib_archive_in, list_stdlib_module_keys, resolve_runtime_h, stdlib_rebuild_forced, std_kept_of}
-import stdlib_native_deps.{
-    stdlib_native_dep_names, stdlib_native_dep_gate_macro, stdlib_native_dep_source_paths,
-    stdlib_native_dep_header_dir, stdlib_native_dep_compile_defs, stdlib_native_dep_link_flag_dynamic,
-    peeled_module_keys,
-}
 import build_fs
 import build_objcache
 import emit_record
@@ -273,25 +268,6 @@ fn detect_async(source: Str) -> Int {
 }
 
 
-// Returns the list of native-dep names whose gate macro appears in the
-// emitted C. Codegen prepends `#define BLINK_USE_<gate> 1` to TUs that
-// touch a registered dep, so this scan answers "which native sources
-// must the link line pull in?"
-fn detect_native_deps(c_source: Str) -> List[Str] {
-    let mut used: List[Str] = []
-    let names = stdlib_native_dep_names()
-    let mut i = 0
-    while i < names.len() {
-        let name = names.get(i).unwrap()
-        let gate = stdlib_native_dep_gate_macro(name)
-        if gate != "" && c_source.contains(gate) {
-            used.push(name)
-        }
-        i = i + 1
-    }
-    used
-}
-
 fn detect_ffi_libs(c_source: Str) -> List[Str] {
     let mut libs: List[Str] = []
     let line_marker = "// BLINK_FFI_LIB:"
@@ -420,35 +396,13 @@ fn resolve_gc_include() -> Option[Str] ! IO, FS.Write, FS.Read, FS.Delete, Env.R
     Some("{base}/include")
 }
 
-fn build_link_flags(target: Str, has_async: Int, used_deps: List[Str], ffi_libs: List[Str], natives: List[GraphNativeDep]) -> Str ! FS.Read, Env.Read, Process.Spawn {
+fn build_link_flags(target: Str, has_async: Int, ffi_libs: List[Str], natives: List[GraphNativeDep]) -> Str ! FS.Read, Env.Read, Process.Spawn {
     let mut flags = "-lm"
     if target == "" {
         flags = "{flags} -lgc"
     }
     if has_async != 0 {
         flags = "{flags} -pthread"
-    }
-    let mut di = 0
-    while di < used_deps.len() {
-        let dep_name = used_deps.get(di).unwrap()
-        // A registry native dep that resolves to a vendored static .o (the
-        // sidecar / dev-tree source) is already fully linked from that object
-        // — appending the dynamic `-l<name>` is both redundant and harmful:
-        // it forces a system shared lib onto the link line, leaving undefined
-        // `U <name>_*` symbols resolved dynamically and a needless ldd dep, and
-        // it hard-fails the link (`cannot find -l<name>`) on any host without
-        // the system dev package (e.g. the Docker image after the SQLite peel).
-        // The dynamic `-l` is the right thing only for a `{ system = true }`
-        // manifest override, where resolve_native_dep_source returns "".
-        if resolve_native_dep_source(dep_name, natives) != "" {
-            di = di + 1
-            continue
-        }
-        let dep_flags = resolve_ffi_link_flags(dep_name, target, natives)
-        if dep_flags != "" {
-            flags = "{flags} {dep_flags}"
-        }
-        di = di + 1
     }
     let mut i = 0
     while i < ffi_libs.len() {
@@ -1363,49 +1317,6 @@ fn compile_vendored_source(name: Str, c_path: Str, o_path: Str, debug_mode: Int,
     return 0
 }
 
-// Resolve where to find a registered native dep's C source. Lookup order:
-// (1) user manifest [native-dependencies] override (lets a user pin a
-// custom build), (2) installed sidecar at `<install_root>/share/blink/native/<name>/`,
-// (3) dev-tree `<install_root>/lib/native/<name>/`. Returns "" if no source can be
-// located, leaving the caller to error out.
-fn resolve_native_dep_source(name: Str, natives: List[GraphNativeDep]) -> Str ! FS.Read, Env.Read {
-    let mut dep_type = ""
-    let mut dep_path = ""
-    for e in natives {
-        if e.pkg == "" && e.key == name {
-            dep_type = e.dep_type
-            dep_path = e.path
-            break
-        }
-    }
-    if dep_type == "vendored" && dep_path != "" {
-        return dep_path
-    }
-    if dep_type == "" {
-        let paths = stdlib_native_dep_source_paths(name)
-        let install_root = resolve_install_root()
-        let mut i = 0
-        while i < paths.len() {
-            let p = paths.get(i).unwrap()
-            if install_root != "" {
-                // Map `lib/native/<name>/<file>` → `<root>/share/blink/native/<name>/<file>`.
-                let base = path_basename(p)
-                let sidecar = path_join(install_root, "share/blink/native/{name}/{base}")
-                if build_fs.path_exists(sidecar) {
-                    return sidecar
-                }
-            }
-            // The dev tree is the install root, not the dir the build runs in.
-            let dev = if install_root == "" { p } else { path_join(install_root, p) }
-            if build_fs.path_exists(dev) {
-                return dev
-            }
-            i = i + 1
-        }
-    }
-    ""
-}
-
 // The object a native dep compiles to in `dir`; a cross build keys it by target.
 fn native_object_in(dir: Str, name: Str, target: Str) -> Str {
     if target == "" { "{dir}/{name}.o" } else { "{dir}/{name}-{target}.o" }
@@ -1423,7 +1334,7 @@ fn entry_object_path(e: GraphNativeDep, target: Str) -> Str ! FS.Read {
 // The objects of the native deps a build links. None when the build stops, with the error
 // printed: in a test build, when a dep did not compile; in any build, when the gc sources
 // cannot be written. Any other build links the objects that did compile.
-fn resolve_vendored_objects(used_deps: List[Str], debug_mode: Int, release_mode: Int, target: Str, test_build: Bool, winners: List[GraphNativeDep]) -> Option[List[Str]] ! IO, FS.Write, FS.Read, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand {
+fn resolve_vendored_objects(debug_mode: Int, release_mode: Int, target: Str, test_build: Bool, winners: List[GraphNativeDep]) -> Option[List[Str]] ! IO, FS.Write, FS.Read, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand {
     let mut objects: List[Str] = []
 
     if target != "" {
@@ -1463,27 +1374,8 @@ fn resolve_vendored_objects(used_deps: List[Str], debug_mode: Int, release_mode:
         objects.push(o_path)
     }
 
-    let mut di = 0
-    while di < used_deps.len() {
-        let name = used_deps.get(di).unwrap()
-        let src = resolve_native_dep_source(name, winners)
-        if src != "" {
-            let _ = build_fs.mkdir_p(native_cache_dir())
-            let o_path = native_object_in(native_cache_dir(), name, target)
-            let rc = compile_vendored_source(name, src, o_path, debug_mode, release_mode, target, test_build)
-            if rc != 0 {
-                return None
-            }
-            objects.push(o_path)
-        }
-        di = di + 1
-    }
-
     for e in winners {
         if e.dep_type != "vendored" { continue }
-        // Registry-managed deps already came in via used_deps above; skip
-        // the manifest entry so the same .o isn't compiled and linked twice.
-        if used_deps.contains(e.key) { continue }
         if e.path == "" { continue }
         let o_path = entry_object_path(e, target)
         let _ = build_fs.mkdir_p(path_dirname(o_path))
@@ -1525,25 +1417,14 @@ fn cross_gc_includes(target: Str) -> Option[List[Str]] ! IO, FS.Write, FS.Read, 
 }
 
 // None when the gc sources cannot be written; the error is printed.
-fn resolve_vendored_includes(used_deps: List[Str], target: Str, winners: List[GraphNativeDep]) -> Option[Str] ! IO, FS.Read, FS.Write, FS.Delete, Env.Read, Rand {
+fn resolve_vendored_includes(target: Str, winners: List[GraphNativeDep]) -> Option[Str] ! IO, FS.Read, FS.Write, FS.Delete, Env.Read, Rand {
     let mut includes = match cross_gc_includes(target) {
         Some(i) => i
         None => return None
     }
 
-    let mut di = 0
-    while di < used_deps.len() {
-        let name = used_deps.get(di).unwrap()
-        let src = resolve_native_dep_source(name, winners)
-        if src != "" {
-            includes.push("-I{path_dirname(src)}")
-        }
-        di = di + 1
-    }
-
     for e in winners {
         if e.dep_type != "vendored" { continue }
-        if used_deps.contains(e.key) { continue }
         if e.path == "" { continue }
         includes.push("-I{path_dirname(e.path)}")
     }
@@ -1668,7 +1549,7 @@ fn ensure_dev_archive() -> Int ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, 
         return 0
     }
     let arc_dir = resolve_archive_dir()
-    let rc = build_stdlib_archive_in(arc_dir, peeled_module_keys(), false)
+    let rc = build_stdlib_archive_in(arc_dir, false)
     if rc != 0 {
         io.eprintln("error: failed to build stdlib archive in {arc_dir} (rc={rc})")
     }
@@ -1893,23 +1774,15 @@ fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_fil
     let layer = if compiler_archive != "" { " {compiler_archive_link_args(compiler_archive)}" } else { "" }
     let archive = "{layer} -I{arc_dir} {std_archive} -Wl,--gc-sections"
     let mut effective_link_flags = link_flags
-    // obj_files / include_flags carry per-build vendored deps the caller
-    // resolved via detect_native_deps(c_source); the archive itself owns
-    // only non-peeled stdlib bodies, so the link set is just user .c +
-    // vendored objs + archive.
+    // obj_files / include_flags carry the build's vendored native deps, so the link set is
+    // the user .c, those objects and the archive.
     if !link_flags.contains("-pthread") {
         effective_link_flags = "{link_flags} -pthread"
     }
     // Try the .o cache for the user .c — on hit we skip `cc -c` and link
-    // the cached .o; on miss we cc-compile, store, then link. The user TU
-    // includes the archive header AND, when it imports a peeled native dep,
-    // that dep's header (runtime.h does `#include <sqlite3.h>`), so the
-    // compile needs the vendored `-I` too — otherwise the `cc -c` fails with
-    // `fatal error: sqlite3.h: No such file or directory`, the cache silently
-    // misses, and we only succeed by falling through to the combined link
-    // below (which does pass includes). On a host without the system header
-    // that surfaced a scary fatal error on every db build; on a cache hit it
-    // would never have produced the .o at all.
+    // the cached .o; on miss we cc-compile, store, then link. The user TU can include a
+    // vendored dep's header, so the compile takes the vendored `-I` too; without it the
+    // `cc -c` fails and the cache misses.
     // The object key does not cover the compiler archive header, which each corpus run
     // rebuilds, so a unit that reads it is never cached.
     cache_did_store = 0
@@ -2130,7 +2003,7 @@ fn validate_build_deps(ffi_libs: List[Str], targets: List[Str], winners: List[Gr
 // include it. The unit does not include a binding's header, so a fault in one would otherwise
 // show only as a false E0862 or E0861, and a header that compiles inside a probe can still
 // need a header that it does not include.
-fn check_foreign_headers(headers: List[ForeignHeader], targets: List[Str], used_deps: List[Str], output_path: Str, winners: List[GraphNativeDep], debug_mode: Int, release_mode: Int) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
+fn check_foreign_headers(headers: List[ForeignHeader], targets: List[Str], output_path: Str, winners: List[GraphNativeDep], debug_mode: Int, release_mode: Int) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
     if headers.is_empty() { return 0 }
     let mut distinct: List[Str] = []
     for fh in headers {
@@ -2149,7 +2022,7 @@ fn check_foreign_headers(headers: List[ForeignHeader], targets: List[Str], used_
     let mut incs: List[Str] = []
     for alias in aliases {
         let target = if alias == "" { "" } else { resolve_target_triple(alias) }
-        let inc_flags = match resolve_vendored_includes(used_deps, target, winners) {
+        let inc_flags = match resolve_vendored_includes(target, winners) {
             Some(v) => "{arc_inc} {v}"
             None => {
                 let _ = build_fs.remove_tree(dir)
@@ -2344,7 +2217,7 @@ fn header_probe(dir: Str, name: Str, headers: List[Str], inc_flags: Str, target:
 // constant expression that fits its declared type. A failure is E0855 at the declaration:
 // the program's own compile would only say that a name is undeclared, at a line of C. An
 // error the probe cannot map to a constant is left to that compile.
-fn check_foreign_consts(foreign: List[ForeignConst], targets: List[Str], used_deps: List[Str], output_path: Str, winners: List[GraphNativeDep]) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
+fn check_foreign_consts(foreign: List[ForeignConst], targets: List[Str], output_path: Str, winners: List[GraphNativeDep]) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
     if foreign.is_empty() { return 0 }
     let mut out_dir = path_dirname(output_path)
     if out_dir == "" { out_dir = "." }
@@ -2380,7 +2253,7 @@ fn check_foreign_consts(foreign: List[ForeignConst], targets: List[Str], used_de
         // -pedantic-errors makes that an error; -w would turn it off again. The program's
         // compile is not pedantic, so the dependency headers come in as system headers,
         // where a C extension that compile accepts is no error.
-        let vendored = match resolve_vendored_includes(used_deps, target, winners) {
+        let vendored = match resolve_vendored_includes(target, winners) {
             Some(v) => v
             None => {
                 let _ = build_fs.remove_tree(dir)
@@ -2681,7 +2554,6 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     let source = build_fs.read_or_empty(source_path)
     let has_async = detect_async(source)
     let winners = graph_native_winners(compiled.natives)
-    let used_deps = detect_native_deps(c_source)
     let ffi_libs = detect_ffi_libs(c_source)
     let compiler_archive = compiler_archive_of_unit(c_source)
     // A test binary's main runs the tests, so only a program build reads the entry point.
@@ -2695,11 +2567,11 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     if flrc != 0 {
         return flrc
     }
-    let hrc = check_foreign_headers(compiled.headers, targets, used_deps, output_path, winners, debug_mode, release_mode)
+    let hrc = check_foreign_headers(compiled.headers, targets, output_path, winners, debug_mode, release_mode)
     if hrc != 0 {
         return hrc
     }
-    let frc = check_foreign_consts(compiled.foreign, targets, used_deps, output_path, winners)
+    let frc = check_foreign_consts(compiled.foreign, targets, output_path, winners)
     if frc != 0 {
         return frc
     }
@@ -2709,12 +2581,12 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
         if targets.len() == 1 {
             target = resolve_target_triple(targets.get(0).unwrap())
         }
-        let link_flags = build_link_flags(target, has_async, used_deps, ffi_libs, winners)
-        let obj_files = match resolve_vendored_objects(used_deps, debug_mode, release_mode, target, test_build, winners) {
+        let link_flags = build_link_flags(target, has_async, ffi_libs, winners)
+        let obj_files = match resolve_vendored_objects(debug_mode, release_mode, target, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let inc_flags = match resolve_vendored_includes(used_deps, target, winners) {
+        let inc_flags = match resolve_vendored_includes(target, winners) {
             Some(f) => match one_unit_struct_defines(c_path, c_source, target, f, compiler_archive, debug_mode, release_mode, output_path, compiled.mirrors) {
                 Ok(d) => "{f}{d}"
                 Err(rc) => return rc
@@ -2743,7 +2615,7 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     }
 
     let first_triple = resolve_target_triple(targets.get(0).unwrap())
-    let inc_flags = match resolve_vendored_includes(used_deps, first_triple, winners) {
+    let inc_flags = match resolve_vendored_includes(first_triple, winners) {
         Some(f) => f
         None => return 1
     }
@@ -2769,8 +2641,8 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     while i < targets.len() {
         let alias = targets.get(i).unwrap()
         let triple = resolve_target_triple(alias)
-        let link_flags = build_link_flags(triple, has_async, used_deps, ffi_libs, winners)
-        let obj_files = match resolve_vendored_objects(used_deps, debug_mode, release_mode, triple, test_build, winners) {
+        let link_flags = build_link_flags(triple, has_async, ffi_libs, winners)
+        let obj_files = match resolve_vendored_objects(debug_mode, release_mode, triple, test_build, winners) {
             Some(o) => o
             None => return 1
         }
@@ -3568,7 +3440,6 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
     // A test binary's main runs the tests, so only a program build reads the compiled.entry point.
     let link = test_build || compiled.entry.has_main
     let has_async = detect_async(build_fs.read_or_empty(source_path))
-    let used_deps = detect_native_deps(c_source)
     let winners = graph_native_winners(compiled.natives)
     let ffi_libs = detect_ffi_libs(c_source)
     let vrc = validate_build_deps(ffi_libs, targets, winners)
@@ -3579,22 +3450,22 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
     if flrc != 0 {
         return flrc
     }
-    let hrc = check_foreign_headers(compiled.headers, targets, used_deps, output_path, winners, debug_mode, release_mode)
+    let hrc = check_foreign_headers(compiled.headers, targets, output_path, winners, debug_mode, release_mode)
     if hrc != 0 {
         return hrc
     }
-    let frc = check_foreign_consts(compiled.foreign, targets, used_deps, output_path, winners)
+    let frc = check_foreign_consts(compiled.foreign, targets, output_path, winners)
     if frc != 0 {
         return frc
     }
     if targets.len() <= 1 {
         let target = if targets.len() == 1 { resolve_target_triple(targets.get(0).unwrap()) } else { "" }
-        let link_flags = build_link_flags(target, has_async, used_deps, ffi_libs, winners)
-        let obj_files = match resolve_vendored_objects(used_deps, debug_mode, release_mode, target, test_build, winners) {
+        let link_flags = build_link_flags(target, has_async, ffi_libs, winners)
+        let obj_files = match resolve_vendored_objects(debug_mode, release_mode, target, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let inc_flags = match resolve_vendored_includes(used_deps, target, winners) {
+        let inc_flags = match resolve_vendored_includes(target, winners) {
             Some(f) => match ffi_struct_defines(types_file, types_text, "", target, "-I{resolve_archive_dir()} {f}", debug_mode, release_mode, compiled.mirrors) {
                 Ok(d) => "{f}{d}"
                 Err(rc) => return rc
@@ -3622,7 +3493,7 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
         return 0
     }
     let first_triple = resolve_target_triple(targets.get(0).unwrap())
-    let inc_flags = match resolve_vendored_includes(used_deps, first_triple, winners) {
+    let inc_flags = match resolve_vendored_includes(first_triple, winners) {
         Some(f) => f
         None => return 1
     }
@@ -3648,8 +3519,8 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
     while i < targets.len() {
         let alias = targets.get(i).unwrap()
         let triple = resolve_target_triple(alias)
-        let link_flags = build_link_flags(triple, has_async, used_deps, ffi_libs, winners)
-        let obj_files = match resolve_vendored_objects(used_deps, debug_mode, release_mode, triple, test_build, winners) {
+        let link_flags = build_link_flags(triple, has_async, ffi_libs, winners)
+        let obj_files = match resolve_vendored_objects(debug_mode, release_mode, triple, test_build, winners) {
             Some(o) => o
             None => return 1
         }
@@ -3880,7 +3751,7 @@ let ARCHIVE_PROLOGUE_LIMIT = 4096
 // in its order, or None when anything else comes first. gcc takes a PCH only for a unit that
 // defines the macros it was built with. clang reads a PCH before the unit's first line and
 // stops only on a macro the unit defines to another value, so this rule is what keeps a clang
-// unit from reading one built with macros it does not define. The prologue is a line per gate the unit reads, so
+// unit from reading one built with macros it does not define. The prologue is a few lines, so
 // the head of the file holds it: a line that starts at or after ARCHIVE_PROLOGUE_LIMIT is not
 // read. Each line is cut at its newline, never at a byte count, so a line is judged whole and
 // a cut cannot fall inside a codepoint.
@@ -6317,7 +6188,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     // A forced rebuild compiles the stdlib in process ahead of the program. It lands in
     // the cwd build/ so it never replaces the archive that concurrent builds link.
     if stdlib_rebuild_forced() && !resolve_archive_dir().ends_with("share/blink") {
-        let arc_rc = build_stdlib_archive(peeled_module_keys())
+        let arc_rc = build_stdlib_archive()
         if arc_rc != 0 {
             io.eprintln("error: failed to build stdlib archive (rc={arc_rc})")
             env.exit(arc_rc)
@@ -7813,7 +7684,7 @@ fn cmd_doc(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Diag.Report, Env.Read,
         io.println("Standard library modules:")
         io.println("  std.args        CLI argument parsing")
         io.println("  std.bytes       Byte buffer utilities")
-        io.println("  std.db          Database access (SQLite)")
+        io.println("  std.db          Database interface; a driver package installs its handler")
         io.println("  std.http        HTTP client and server")
         io.println("  std.json        JSON parser and serializer")
         io.println("  std.net         TCP networking primitives")
@@ -8602,28 +8473,9 @@ fn main() {
         }
 
         if argv.len() >= 2 && argv.get(1).unwrap() == "__build-stdlib-archive" {
-            let rc = build_stdlib_archive(peeled_module_keys())
+            let rc = build_stdlib_archive()
             if rc != 0 {
                 env.exit(rc)
-            }
-            return
-        }
-
-        // Pipe-separated record per registered native dep, sourced from the
-        // stdlib_native_deps registry. Taskfile install + cross-compile loops
-        // consume this so they never hardcode a dep name.
-        // Format: name|source_paths(comma)|header_dir|compile_defs(comma)|gate_macro
-        if argv.len() >= 2 && argv.get(1).unwrap() == "__native-deps" {
-            let names = stdlib_native_dep_names()
-            let mut ni = 0
-            while ni < names.len() {
-                let n = names.get(ni).unwrap()
-                let srcs = stdlib_native_dep_source_paths(n).join(",")
-                let hdr = stdlib_native_dep_header_dir(n)
-                let defs = stdlib_native_dep_compile_defs(n).join(",")
-                let gate = stdlib_native_dep_gate_macro(n)
-                io.println("{n}|{srcs}|{hdr}|{defs}|{gate}")
-                ni = ni + 1
             }
             return
         }

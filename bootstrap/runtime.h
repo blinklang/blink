@@ -12,7 +12,6 @@
 #include "runtime_process.h"
 #include "runtime_test.h"
 #include "runtime_db.h"
-#include "runtime_sqlite.h"
 #include "runtime_stdio.h"
 #include "runtime_term.h"
 #include "runtime_trace.h"

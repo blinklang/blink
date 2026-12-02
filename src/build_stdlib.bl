@@ -3,12 +3,7 @@
 // Produces `build/libblink_std.a` (a symlink into a content-hashed
 // `build/std-cache/<hash>/`) plus `libblink_std.h` (extern decls +
 // typedefs), `monolith.o` (all stdlib bodies) and `runtime_test.o` (the
-// test runtime's bodies). The header is
-// consumed by the per-module peel loop — when `peeled` is non-empty,
-// each peeled module compiles into its own `.o` that includes
-// `libblink_std.h` and links against the shrunk monolith.
-//
-// Cache key includes `peeled` so invalidation is automatic.
+// test runtime's bodies).
 
 import lexer.{Lex}
 import parser.{Parse}
@@ -19,7 +14,6 @@ import check_pipeline.{run_build_analyses}
 import diagnostics.{Diag, diag_count, diag_ice_count, diag_flush, diag_ice, STD_ARCHIVE_NEEDS_KEPT_BODY}
 import cli.{resolve_install_root, run_cc, spawn_cc, process_compiler_sha, blink_cli_version, declared_guard_flags}
 import build_fs
-import stdlib_native_deps.{peeled_module_keys, peeled_module_dotted, peeled_module_underscored}
 import std_cache_key.{compute_cache_key, archive_compiler_path, sha256_of_file_first, sha256_of_manifest}
 import std.path.{path_join}
 import archive_keep.{new_scan, kept_header_line, scan_verdict}
@@ -94,21 +88,9 @@ pub fn list_stdlib_modules() -> List[Str] ! State, FS.Read, Env.Read {
 // Same module list as list_stdlib_modules() but in the underscore form
 // node_source_module() yields ("std_json", not "std.json"). Used to
 // populate the emit config's skip_modules so the archive provides those bodies.
-//
-// Peeled modules (those backed by a vendored native dep, see
-// stdlib_native_deps) are excluded here because they're NOT in the
-// archive — codegen must emit their bodies into the user TU. Subtracting
-// them from the skip set is how that emission gets triggered.
 pub fn list_stdlib_module_keys() -> List[Str] ! State, FS.Read, Env.Read {
-    let mods = list_stdlib_modules()
-    let peeled = peeled_module_underscored()
     let mut out: List[Str] = []
-    let mut i = 0
-    while i < mods.len() {
-        let key = mods.get(i).unwrap().replace(".", "_")
-        if !peeled.contains(key) { out.push(key) }
-        i = i + 1
-    }
+    for m in list_stdlib_modules() { out.push(m.replace(".", "_")) }
     out
 }
 
@@ -141,7 +123,7 @@ fn synthesize_entry_source(modules: List[Str]) -> Str {
     sb.to_str()
 }
 
-fn build_manifest(compiler: Str, std_dir: Str, modules: List[Str], rt_path: Str, peeled: List[Str]) -> Str {
+fn build_manifest(compiler: Str, std_dir: Str, modules: List[Str], rt_path: Str) -> Str {
     let mut sb = StringBuilder.new()
     sb.write("compiler-path:")
     sb.write(compiler)
@@ -158,14 +140,6 @@ fn build_manifest(compiler: Str, std_dir: Str, modules: List[Str], rt_path: Str,
     }
     sb.write("runtime-path:")
     sb.write(rt_path)
-    sb.write("\n")
-    sb.write("peeled:")
-    let mut p = 0
-    while p < peeled.len() {
-        if p > 0 { sb.write(",") }
-        sb.write(peeled.get(p).unwrap())
-        p = p + 1
-    }
     sb.write("\n")
     sb.to_str()
 }
@@ -231,13 +205,13 @@ pub fn stdlib_rebuild_forced() -> Bool ! Env.Read {
     (env.var("BLINK_FORCE_STDLIB_REBUILD") ?? "") != ""
 }
 
-pub fn build_stdlib_archive(peeled: List[Str]) -> Int ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand, Net.Connect, Net.Listen {
-    build_stdlib_archive_in("build", peeled, stdlib_rebuild_forced())
+pub fn build_stdlib_archive() -> Int ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand, Net.Connect, Net.Listen {
+    build_stdlib_archive_in("build", stdlib_rebuild_forced())
 }
 
 // Builds the archive under build_dir/std-cache/<key> unless that entry exists, and
 // points build_dir's archive links at it.
-pub fn build_stdlib_archive_in(build_dir: Str, peeled: List[Str], force_rebuild: Bool) -> Int ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand, Net.Connect, Net.Listen {
+pub fn build_stdlib_archive_in(build_dir: Str, force_rebuild: Bool) -> Int ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand, Net.Connect, Net.Listen {
     let compiler = archive_compiler_path()
     if compiler == "" {
         io.eprintln("error: cannot locate the running compiler binary, which the stdlib-archive cache key must hash")
@@ -250,20 +224,8 @@ pub fn build_stdlib_archive_in(build_dir: Str, peeled: List[Str], force_rebuild:
         return 1
     }
 
-    let all_modules = list_stdlib_modules()
-    // Strip peeled (dotted-form) modules from the archive entry imports.
-    // Their bodies are excluded from monolith.o; codegen emits them into
-    // the user TU on demand (gated by the emit config's skip_modules subtraction in
-    // list_stdlib_module_keys).
-    let peeled_set = peeled_module_dotted()
-    let mut modules: List[Str] = []
-    let mut mi = 0
-    while mi < all_modules.len() {
-        let m = all_modules.get(mi).unwrap()
-        if !peeled_set.contains(m) { modules.push(m) }
-        mi = mi + 1
-    }
-    let manifest = build_manifest(compiler, std_dir, modules, rt_path_final, peeled)
+    let modules = list_stdlib_modules()
+    let manifest = build_manifest(compiler, std_dir, modules, rt_path_final)
     let hash = compute_cache_key(compiler, std_dir, rt_path_final, manifest)
     if hash == "" {
         io.eprintln("error: failed to compute stdlib-archive cache key")
@@ -336,11 +298,6 @@ pub fn build_stdlib_archive_in(build_dir: Str, peeled: List[Str], force_rebuild:
         return bail_on_diag()
     }
     if !build_fs.write_or_report("{cache_dir}/monolith.c", monolith_c) { return 1 }
-    // Peeled modules (e.g. std/db_sqlite) are excluded from monolith.c
-    // entirely, so no BLINK_USE_<dep> macros are needed for the archive.
-    // The user TU defines those macros itself when codegen emits a peeled
-    // module body that references the vendored runtime header.
-    //
     // The test runtime's bodies compile in a member of their own while the monolith
     // compiles, so they add nothing to the archive build's wall time. The monolith drops
     // them by a flag on its cc line, not by a line in monolith.c, so a compile of

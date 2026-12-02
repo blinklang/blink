@@ -254,23 +254,8 @@ mkdir -p build/corpus/cc
 printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch ${CORPUS_STD_PCH_DIR:+"-I$CORPUS_STD_PCH_DIR"} "$@"\n' "'$real_cc'" > build/corpus/cc/cc
 chmod +x build/corpus/cc/cc
 
-# A file whose program links a vendored native dep compiles that dep's C source
-# into its sandbox `build/native-cache`, and each sandbox starts empty, so the
-# sweep compiled sqlite3 once per such file. Build each object once with the flags a corpus
-# build uses (those of `blink build --debug`, less -g); corpus_one.sh copies it
-# in with its mtime, which is what lets the build skip the compile.
-#
-# The native objects, the PCH and the compiler archive read nothing the others
-# write, and each is one cc on one core, so they build at once.
-mkdir -p build/corpus/native
-native_pids=()
-for d in lib/native/*/; do
-    name=$(basename "$d")
-    [ -f "$d$name.c" ] || continue
-    (trap - INT QUIT; exec cc -pipe -O0 -c -o "build/corpus/native/$name.o" "$d$name.c") &
-    native_pids+=("$!")
-    running+=("$!")
-done
+# The PCH and the compiler archive read nothing the other writes, and each is
+# one cc on one core, so they build at once.
 
 # Each row's unit includes libblink_std.h first, and reading it is about a
 # quarter of a small row's cc. Precompile it once, beside links to the two
@@ -344,9 +329,6 @@ else
     export BLINK_COMPILER_ARCHIVE="$carchive"
 fi
 
-for p in "${native_pids[@]}"; do
-    wait "$p" || exit 2
-done
 [ -n "$pch_pid" ] && wait "$pch_pid"
 
 # Instructions and CPU time cover the per-file compile and run only (the

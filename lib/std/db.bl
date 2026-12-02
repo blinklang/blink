@@ -1,8 +1,7 @@
 import std.db_row.{Row}
 import std.db_error.{DBError}
-import std.db_stmt.{Stmt}
-import std.db_sqlite.{Sqlite3, Sqlite3Stmt, sqlite_handler_for, sqlite_close_db, sqlite_is_finalized, sqlite_finalize}
 
+// The DB interface only: a driver is a package that installs a handler of DB (§4.7.2).
 pub effect DB {
     effect Read {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError]
@@ -25,59 +24,93 @@ pub effect DB {
     }
 }
 
-// --- Connection (scoped effect handler) ---
+// --- Prepared statements ---
 
-@ffi("blink_sqlite3_open")
-@trusted(audit: "STD-DB-SQLITE")
-/// Open a SQLite database. The shim returns NULL on failure, which reads as None.
-fn sqlite_open_or_none(path: Str) -> Option[Sqlite3] ! FS.Read, FS.Write, FS.Delete {}
+pub let STEP_ROW: Int = 100
+pub let STEP_DONE: Int = 101
 
-/// An open SQLite database. `with db.connect(path)? { ... }` installs its DB handler for the
-/// block and closes the database after it.
-pub type Connection {
-    handle: Sqlite3
-    // The record of the Stmt tokens this connection made. connect makes it, so every
-    // `with` of the connection, and every copy of it, shares it.
-    stmts: Map[Stmt, Sqlite3Stmt]
-    // A List, not a Bool: a List is a shared cell (§3.6), so the close that one exit marks
-    // reaches every copy of the connection and every later `with` of it.
-    closed: List[Bool]
-}
+/// A prepared statement: a token that the DB handler makes in `prepare`
+/// (§4.4.10). The handler keeps the real statement, so code reads no
+/// field of a `Stmt`, and every method performs a `DB` operation.
+@runtime("blink_db_stmt")
+pub type Stmt
 
-impl BlockHandler for Connection {
-    // The clause row holds the rows of the bindings the clauses run, and State, because the
-    // prepare clause makes each token with Stmt.new().
-    type Context = Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)]
+/// `Stmt.new()`: a new token, `==` to no other token. The token names no handler, so a
+/// handler that must refuse a foreign token keeps a record of the tokens that it made.
+/// `State` is in the row so that no compiler merges two calls into one token.
+@runtime("blink_db_stmt_fresh")
+@trusted(audit: "STD-DB-STMT")
+pub fn Stmt_new() -> Stmt ! State
 
-    fn enter(self) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)] {
-        sqlite_handler_for(self.handle, self.stmts, self.closed)
-    }
+@runtime("blink_db_stmt_serial")
+@trusted(audit: "STD-DB-STMT")
+fn stmt_serial(s: Stmt) -> Int
 
-    // The handler this item installed is gone by now, so db.* here reaches the outer DB.
-    // The sweep runs before the close, because a statement left open keeps the closed
-    // database alive with its locks (sections/04_effects.md §4.7.2). The box of a finalized
-    // statement reads finalized, so a second exit finalizes nothing.
-    fn exit(self, _ok: Bool) ! FS.Read, FS.Write, FS.Delete {
-        // Map is a shared cell (§3.6): this is a second name for the map the handler writes,
-        // not a copy. A clone would find no statement.
-        let stmts = self.stmts
-        for (_, raw) in stmts {
-            if sqlite_is_finalized(raw) == 0 {
-                sqlite_finalize(raw)
-            }
-        }
-        if self.closed.is_empty() {
-            sqlite_close_db(self.handle)
-            let mut closed = self.closed
-            closed.push(true)
-        }
+@runtime("blink_db_stmt_hash")
+@trusted(audit: "STD-DB-STMT")
+fn stmt_hash(s: Stmt) -> U64
+
+impl Eq for Stmt {
+    fn eq(self, other: Stmt) -> Bool {
+        stmt_serial(self) == stmt_serial(other)
     }
 }
 
-/// Open the SQLite database at `path`, or report `ConnectionError` when it cannot be opened.
-pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete {
-    match sqlite_open_or_none(path) {
-        Some(handle) => Ok(Connection { handle: handle, stmts: Map.new(), closed: List.new() })
-        None => Err(DBError.ConnectionError("cannot open database at {path}"))
+impl Hash for Stmt {
+    fn hash(self) -> U64 {
+        stmt_hash(self)
+    }
+}
+
+// The text holds no serial, so no program can read one out of a token.
+impl Debug for Stmt {
+    fn debug(_self) -> Str {
+        "Stmt(fresh)"
+    }
+}
+
+pub trait StmtOps {
+    fn bind_int(self, idx: Int, val: Int) -> Result[(), DBError] ! DB.Read
+    fn bind_text(self, idx: Int, val: Str) -> Result[(), DBError] ! DB.Read
+    fn step(self) -> Result[Int, DBError] ! DB.Write
+    fn column_int(self, idx: Int) -> Int ! DB.Read
+    fn column_text(self, idx: Int) -> Str ! DB.Read
+    fn reset(self) -> Result[(), DBError] ! DB.Read
+    fn finalize(self) -> Result[(), DBError] ! DB.Read
+}
+
+impl StmtOps for Stmt {
+    fn bind_int(self, idx: Int, val: Int) -> Result[(), DBError] ! DB.Read {
+        db.bind_int(self, idx, val)
+    }
+
+    fn bind_text(self, idx: Int, val: Str) -> Result[(), DBError] ! DB.Read {
+        db.bind_text(self, idx, val)
+    }
+
+    fn step(self) -> Result[Int, DBError] ! DB.Write {
+        db.step(self)
+    }
+
+    fn column_int(self, idx: Int) -> Int ! DB.Read {
+        db.column_int(self, idx)
+    }
+
+    fn column_text(self, idx: Int) -> Str ! DB.Read {
+        db.column_text(self, idx)
+    }
+
+    fn reset(self) -> Result[(), DBError] ! DB.Read {
+        db.reset(self)
+    }
+
+    fn finalize(self) -> Result[(), DBError] ! DB.Read {
+        db.finalize(self)
+    }
+}
+
+impl Closeable for Stmt {
+    fn close(self) ! DB.Read {
+        let _ = self.finalize()
     }
 }
