@@ -22471,7 +22471,14 @@ fn is_sealed_builtin_type(name: Str) -> Int {
 // The recorded signature is then whatever the resolver could salvage, so a contract
 // difference measured against it names two types the programmer cannot tell apart and
 // cannot repair. Report the declaration once and stay quiet about its impls.
-let mut tc_trait_sig_poisoned: Map[Str, Int] = Map()
+// Keyed by the trait's declaration node.
+let mut tc_trait_sig_poisoned: Map[Int, Int] = Map()
+
+// The trait whose method signature `tmsig_idx` is had a poisoned declaration.
+fn tc_tmsig_trait_poisoned(tmsig_idx: Int) -> Bool {
+    let trait_m = fnsig_pool.get(tc_tmsig_pool.get(tmsig_idx).unwrap().sig).unwrap().decl
+    tc_trait_sig_poisoned.contains_key(tc_method_block.get(trait_m) ?? -1)
+}
 
 fn tc_trait_sig_name_declared(name: Str, m: Int) -> Int {
     if name == "Self" { return 1 }
@@ -22498,15 +22505,15 @@ fn tc_trait_sig_name_declared(name: Str, m: Int) -> Int {
 //
 // Reports the outermost unknown name and stops descending: a name that resolves to
 // nothing has no arguments worth blaming separately.
-fn tc_check_trait_sig_ann(ann: Int, trait_name: Str, mname: Str, m: Int) ! Diag.Report {
+fn tc_check_trait_sig_ann(ann: Int, tr: Int, trait_name: Str, mname: Str, m: Int) ! Diag.Report {
     if ann == -1 { return }
     let name = node_name(ann)
     if tc_report_reserved_unbuilt(name, ann) != 0 {
-        tc_trait_sig_poisoned.insert(trait_name, 1)
+        tc_trait_sig_poisoned.insert(tr, 1)
         return
     }
     if name != "" && tc_trait_sig_name_declared(name, m) == 0 {
-        tc_trait_sig_poisoned.insert(trait_name, 1)
+        tc_trait_sig_poisoned.insert(tr, 1)
         nr_type_name_error("UnknownType", UNKNOWN_TYPE, "unknown type `{name}` in method `{mname}` of trait `{tc_trait_shown(trait_name)}`", ann,
             "a trait signature may name a declared type, a builtin type, `Self`, an associated type, or one of the trait's or method's own type parameters")
         return
@@ -22519,12 +22526,12 @@ fn tc_check_trait_sig_ann(ann: Int, trait_name: Str, mname: Str, m: Int) ! Diag.
     if elems != -1 {
         let mut i = 0
         while i < sublist_length(elems) {
-            tc_check_trait_sig_ann(sublist_get(elems, i), trait_name, mname, m)
+            tc_check_trait_sig_ann(sublist_get(elems, i), tr, trait_name, mname, m)
             i = i + 1
         }
     }
     // `fn(A, B) -> R` keeps its parameters in `elements` and its return in `type_ann`.
-    if name == "Fn" { tc_check_trait_sig_ann(node_type_ann(ann), trait_name, mname, m) }
+    if name == "Fn" { tc_check_trait_sig_ann(node_type_ann(ann), tr, trait_name, mname, m) }
 }
 
 // The arithmetic traits, Serialize, Deserialize and Iterator have no trait declaration, and a
@@ -23337,7 +23344,7 @@ fn register_trait(tr_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Re
                     // `self` carries no annotation. That is an absence, not a type the
                     // impl must match, and the contract check skips it on that basis.
                     let p_ann = node_type_ann(p)
-                    tc_check_trait_sig_ann(p_ann, name, mname, m)
+                    tc_check_trait_sig_ann(p_ann, tr_node, name, mname, m)
                     let p_tid = if p_ann == -1 { -1 } else { resolve_type_ann(p_ann) }
                     sig_ptids.push(p_tid)
                     tc_tmsig_param_tids.push(if p_tid == -1 { -1 } else { tc_unbind_method_tparams(p_tid, m_tparams) })
@@ -23349,7 +23356,7 @@ fn register_trait(tr_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Re
             // side already takes below. Left as a no-info value it skipped the return
             // contract check entirely, so an impl could return anything at all.
             let m_ann = node_type_ann(m)
-            tc_check_trait_sig_ann(m_ann, name, mname, m)
+            tc_check_trait_sig_ann(m_ann, tr_node, name, mname, m)
             let sig_ret = if m_ann == -1 { TYPE_VOID } else { resolve_type_ann(m_ann) }
             let m_ret = tc_unbind_method_tparams(sig_ret, m_tparams)
             let m_bounds = tc_method_binder_bounds(m_tparams, m_tparams)
@@ -23934,8 +23941,8 @@ fn tc_trait_binder_renames(trait_sl: Int, impl_sl: Int) -> Map[Str, Int] {
 // trait arguments do not fit the trait, and a bound that names a trait parameter cannot be
 // read then.
 fn tc_check_method_binders(tmsig_idx: Int, impl_m: Int, impl_recv_tid: Int, im: Int, can_subst: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    if tc_tmsig_trait_poisoned(tmsig_idx) { return true }
     let tm = tc_tmsig_pool.get(tmsig_idx).unwrap()
-    if (tc_trait_sig_poisoned.get(tm.trait_name) ?? 0) != 0 { return true }
     let trait_m = fnsig_pool.get(tm.sig).unwrap().decl
     let t_tps = node_type_params(trait_m)
     let i_tps = node_type_params(impl_m)
@@ -24393,7 +24400,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                                     if tc_tid_is_no_info(trait_ptid) == 0 {
                                         let impl_p = sublist_get(impl_params_sl, pi)
                                         let r = tc_trait_contract_tid_check(trait_ptid, node_type_ann(impl_p), impl_m, impl_recv_tid, si, im)
-                                        if r.verdict == 1 && (tc_trait_sig_poisoned.get(trait_name) ?? 0) == 0 {
+                                        if r.verdict == 1 && !tc_tmsig_trait_poisoned(si) {
                                             let a_s = type_to_str(r.actual)
                                             let e_s = type_to_str(r.expected)
                                             let a_q = if a_s == e_s { tc_type_origin_qualifier(r.actual) } else { "" }
@@ -24414,7 +24421,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                                     } else {
                                         tc_trait_contract_tid_check(tmsig.ret_tid, impl_ret_ann, impl_m, impl_recv_tid, si, im)
                                     }
-                                    if r.verdict == 1 && (tc_trait_sig_poisoned.get(trait_name) ?? 0) == 0 {
+                                    if r.verdict == 1 && !tc_tmsig_trait_poisoned(si) {
                                         // Void is not a return type a user may write, so the
                                         // repair for a trait method declared without an arrow
                                         // is to drop the impl's arrow, not to spell Void out.
