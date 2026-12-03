@@ -454,12 +454,15 @@ let mut fnsig_pool: List[FnSigEntry] = []
 // the signature each fn declaration registered. `made` is each one the compiler makes for a
 // type declaration (a derive's methods and statics, an enum's to_int), by member name. Made
 // signatures stay out of fnsig_map: a free fn spelled `{Type}_{member}` is a free fn there, and
-// must not take the member's place (§2.12.3).
+// must not take the member's place (§2.12.3). `impls` holds each trait impl by its receiver
+// (tc_impl_recv_key) and then its trait's declaration, in registration order, so a reader
+// reaches an impl method's signature through `fns` of the impl's own method node (tc_impl_sig).
 type DeclSigs {
     fns: Map[Int, Int]
     made: Map[Int, Map[Str, Int]]
+    impls: Map[Int, Map[Int, List[Int]]]
 }
-let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map() }
+let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map() }
 let mut fnsig_param_list: List[Int] = []
 // Flat side-table PARALLEL to fnsig_param_list (same index, same length): each parameter's
 // declared NAME, or "" for an intrinsic. A keyword argument names its parameter, so without
@@ -715,9 +718,10 @@ fn tc_is_iterator_method(method: Str) -> Int {
     0
 }
 
-// The fnsig key for an impl method, from the trait's identity. One type takes many instances
-// of a generic trait (From[U8] and From[Char], Conv[Int] and Conv[Str]), so the key of an
-// impl of a generic trait holds the impl itself where the C stem holds the trait arguments.
+// The name an impl method's signature carries, read only by the `{Type}_` prefix scans of
+// fnsig_pool; no lookup uses it as a key. One type takes many instances of a generic trait
+// (From[U8] and From[Char], Conv[Int] and Conv[Str]), so the name of a method of an impl of a
+// generic trait holds the impl itself where the C stem holds the trait arguments.
 // Only cname spells the arguments: a second spelling here could name an alias, or an
 // argument with binders, apart from the symbol. A trait with no arguments uses the
 // trait-qualified tc_impl_method_stem.
@@ -726,22 +730,58 @@ fn tc_mangle_impl_fnsig(impl_type: Str, trait_key: Str, mname: Str, im: Int) -> 
     tc_impl_method_stem(impl_type, trait_key, mname)
 }
 
-// The keys an impl method's signature registers under. A name reader that knows the type and
-// the trait but not the trait's arguments (a receiver call, `Trait.m(x)`) reads the
-// trait-qualified key, so the sole instance of a generic trait on a type registers there too.
-// Two instances leave that key unset: no single signature answers it. A From or TryFrom impl
-// stays off it even alone, since a conversion picks its impl by the source on every path.
-fn tc_impl_fnsig_keys(impl_type: Str, trait_key: Str, mname: Str, im: Int, instance_counts: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    let own = tc_mangle_impl_fnsig(impl_type, trait_key, mname, im)
-    let plain = tc_impl_method_stem(impl_type, trait_key, mname)
-    if own == plain || tc_is_conversion_trait(trait_key) || (instance_counts.get("{impl_type}|{trait_key}") ?? 0) != 1 { return [own] }
-    [own, plain]
+// The signature of a trait impl's method, read by its type, its trait and its name, for a reader
+// that knows the type and the trait but not the trait's arguments (a receiver call, `Trait.m(x)`).
+// The impl's own method node answers, so no fn spelled like the method's C stem can. A trait
+// with arguments answers only through its sole instance on the type: two instances name no
+// single method. A From or TryFrom impl never answers here, since a conversion picks its impl
+// by the source on every path. Overlapping impls of a trait with no arguments are an error
+// reported elsewhere; the last one that declares the method answers, as its body is checked.
+fn tc_impl_sig(impl_type: Str, trait_key: Str, mname: Str) -> Int ! State {
+    if tc_is_conversion_trait(trait_key) { return -1 }
+    let tr = tc_trait_node_idx.get(trait_key) ?? -1
+    let ims = (fnsig_decls.impls.get(tc_impl_recv_key(impl_type)) ?? Map()).get(tr) ?? []
+    if ims.len() == 0 { return -1 }
+    if (tc_trait_args.impl_args.get(ims.get(0).unwrap()) ?? []).len() > 0 {
+        if ims.len() != 1 { return -1 }
+        return fnsig_decls.fns.get(tc_impl_method_named(ims.get(0).unwrap(), mname)) ?? -1
+    }
+    let mut at = ims.len()
+    while at > 0 {
+        at = at - 1
+        let m = tc_impl_method_named(ims.get(at).unwrap(), mname)
+        if m >= 0 { return fnsig_decls.fns.get(m) ?? -1 }
+    }
+    -1
 }
 
-// The signature of a trait impl's method, read by its type, its trait and its name. Each reader
-// of the trait-qualified key comes here, so that key has one reader.
-fn tc_impl_sig(impl_type: Str, trait_key: Str, mname: Str) -> Int ! State {
-    lookup_fnsig(tc_impl_method_stem(impl_type, trait_key, mname))
+// The key fnsig_decls.impls files an impl under, from the pool name of its receiver: the
+// declaration of a declared type, or below -1 the kind of a compiler-known one. The index is
+// filled before validate_trait_impls resolves receiver tids, so the key comes from the name.
+// -1 for a name that is neither, such as an impl's own binder.
+fn tc_impl_recv_key(impl_type: Str) -> Int ! State {
+    let t = named_type_map.get(impl_type) ?? -1
+    if t >= 0 {
+        let d = tc_tid_decl_node(t)
+        if d >= 0 { return d }
+    }
+    for k in [TyKind.Int, TyKind.I8, TyKind.I16, TyKind.I32, TyKind.U8, TyKind.U16, TyKind.U32, TyKind.U64, TyKind.Float, TyKind.F32, TyKind.Bool, TyKind.Char, TyKind.Str, TyKind.Bytes, TyKind.StringBuilder, TyKind.Template, TyKind.List, TyKind.Map, TyKind.Set, TyKind.Option, TyKind.Result, TyKind.Range, TyKind.Channel, TyKind.Ptr, TyKind.Iterator] {
+        if tk_name(k) == impl_type { return -2 - k.to_int() }
+    }
+    -1
+}
+
+// An impl of a trait that has no declaration is already an error. It is filed under -1 so its
+// methods still answer and the program gets no second error at each call.
+fn tc_index_impl(im: Int, impl_type: Str, trait_key: Str) ! State {
+    let rk = tc_impl_recv_key(impl_type)
+    let tr = tc_trait_node_idx.get(trait_key) ?? -1
+    if rk == -1 { return }
+    let mut by_trait = fnsig_decls.impls.get(rk) ?? Map()
+    let mut ims = by_trait.get(tr) ?? []
+    ims.push(im)
+    by_trait.insert(tr, ims)
+    fnsig_decls.impls.insert(rk, by_trait)
 }
 
 pub fn tc_is_conversion_trait(trait_name: Str) -> Bool {
@@ -814,24 +854,6 @@ fn tc_impl_trait_args_resolve(im: Int) -> List[Int] ! TypeCheck.Resolve, Diag.Re
     let out = tc_impl_trait_arg_tids(im)
     tc_trait_args.impl_args.insert(im, out)
     out
-}
-
-// How many impls of each generic trait a type has, keyed "{type}|{trait}", for
-// tc_impl_fnsig_keys.
-fn tc_count_trait_instances(impls_sl: Int) -> Map[Str, Int] {
-    let mut counts: Map[Str, Int] = Map()
-    if impls_sl == -1 { return counts }
-    let mut i = 0
-    while i < sublist_length(impls_sl) {
-        let im = sublist_get(impls_sl, i)
-        let tparams = node_type_params(im)
-        if tparams != -1 && sublist_length(tparams) > 0 {
-            let key = "{tc_impl_target_name(im)}|{tc_impl_trait_id(im)}"
-            counts.insert(key, (counts.get(key) ?? 0) + 1)
-        }
-        i = i + 1
-    }
-    counts
 }
 
 // The trait arguments of an impl, as typecheck resolved them, or [] for a trait that takes
@@ -1656,8 +1678,8 @@ fn tc_is_derivable_trait(sname: Str) -> Int {
 // typecheck error, so over-strictness would reject valid programs — including
 // the compiler typechecking itself during `task regen`. When unsure: return 1.
 fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
-    // (a) ALL trait-impl methods. Trait-impl methods register under the trait-qualified key
-    //     `{T}_{trait}_{m}`, so consult the method→traits index; a method the compiler made
+    // (a) ALL trait-impl methods. Trait-impl methods register by their impl, not by a name,
+    //     so consult the method→traits index; a method the compiler made
     //     for the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
     if tc_method_trait_count(tname, method) >= 1 { return 1 }
     if tc_made_sig_named(tname, method) != -1 || tc_home_receiver_sig(tname, method) != -1 { return 1 }
@@ -2363,12 +2385,6 @@ let mut tc_poly_impls: PolyImplFacts = PolyImplFacts { user_decl: Map(), body_bi
 // method's declaration, and only the block says what module it reads in and, for an impl,
 // what the method's type variables stand for.
 let mut tc_method_block: Map[Int, Int] = Map()
-// The fnsig KEY of the impl method being checked, or "" outside one. An impl method registers its
-// signature under the trait-mangled spelling (tc_mangle_impl_fnsig) but is checked under
-// "{impl_type}_{method}", so without this key, tc_check_fn's `lookup_fnsig(fn_name)` misses and
-// no impl method's declared return type gets installed — every wrong return escapes to the C
-// compiler. The node name stays the display spelling; only the lookup uses this.
-let mut tc_current_method_sig_key: Str = ""
 // One entry per closure body the type-inference pass is currently inside, innermost last: the
 // scope index where that closure's own bindings start, so a binding below the last entry is a
 // capture. Its length is the closure depth. tc_current_fn_ret is saved/restored by
@@ -4619,7 +4635,7 @@ fn tc_sig_binder_tids(fs: FnSigEntry, binds: Map[Str, Int]) -> List[Int] {
 // because a method value's walk records its impl before its own binders.
 pub fn tc_record_own_binders(node: Int, decl: Int, tids: List[Int]) ! State {
     let rec0 = tc_calls.binder_records.get(node) ?? tc_no_binder_record()
-    let stale_impl = rec0.decl >= 0 && rec0.decl != decl && rec0.im >= 0 && tc_impl_method_named(rec0.im, node_name(decl)) != decl
+    let stale_impl = rec0.decl >= 0 && rec0.decl != decl && rec0.im >= 0 && tc_impl_method_named(rec0.im, tc_calls.written_names.get(decl) ?? node_name(decl)) != decl
     let rec = if stale_impl { BinderRecord { im: -1, impl_tids: [], ..rec0 } } else { rec0 }
     tc_calls.binder_records.insert(node, BinderRecord { decl: decl, own: tids, ..rec })
 }
@@ -9978,18 +9994,14 @@ fn tc_pin_tail_tid(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag
 //     placeholder of a closure that reads its return off the body, so the `return e`
 //     of a fn or closure that returns () is checked after the walk instead
 //     (tc_report_values_returned_as_void, tc_settle_closure_ret). And when
-//     tc_check_fn's `lookup_fnsig` misses it never installs one at all, leaving
+//     tc_check_fn finds no signature it never installs one at all, leaving
 //     tc_current_fn_ret at -1 (tc_check_fn is called only from two non-reentrant
 //     top-level loops, so prev_fn_ret is always -1 at entry). -1 stays vacuous
 //     through types_compatible's `a < 0` escape, exactly as today. Do not "tighten" this with a >= 0 test: the Return arm has
 //     always called through with -1 and must keep doing so. (The tail call site
 //     does add >= 0, for an unrelated reason — see it.)
-//     That miss is not hypothetical: EVERY impl method takes it, because the
-//     register site keys the sig through tc_mangle_impl_fnsig while the check site
-//     re-derives a different key. So neither this compare nor the pin has ever run
-//     for a method — tracked as its own defect with pinned rows in
-//     tests/test_implicit_tail_ret_compare.bl. Fixing the key turns both on
-//     for methods at once; expect new diagnostics, not none.
+//     A trait default body takes that miss: it makes no signature in
+//     fnsig_decls.fns, as its declared types name the abstract `Self`.
 //   • the val_t Unknown skip — an unbound metavar defers to the E0301 region
 //     boundary check rather than double-reporting as a mismatch here.
 //   • the pin only in the compatible branch — types_compatible is permissive toward
@@ -12663,8 +12675,8 @@ fn tc_is_str_backed_enum_decl(td: Int) -> Int {
 // instance path at the struct/enum receiver arm and the static path at the type-name receiver
 // arm read it. The pool name is `{Type}_{method}`, for messages only.
 //
-// A trait impl that gives the type the method wins (it keys `{Type}_{trait}_{method}` and is
-// found through the method→traits index), so the made one is left out. A type that both
+// A trait impl that gives the type the method wins (it is found through the method→traits
+// index and tc_impl_sig), so the made one is left out. A type that both
 // derives and hand-writes a same-named method is a duplicate-impl question, not this
 // function's to answer.
 fn register_derive_method_sig(td: Int, method: Str, params: List[Int], ret: Int) -> Bool {
@@ -20480,6 +20492,18 @@ fn tc_params_name_tparam(tp_name: Str, params_sl: Int) -> Int {
 
 fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let name = node_name(fn_node)
+    let sig_idx = build_fn_sig(fn_node, name)
+    fnsig_map.insert(name, sig_idx)
+    let fn_mod = node_module(fn_node)
+    if fn_mod != "" {
+        nr_module_names_of(fn_mod).sigs.insert(name, sig_idx)
+    }
+}
+
+// Builds the signature of `fn_node` and files it by the declaration only: a trait impl's method
+// is reached through its impl (tc_impl_sig), never by `name`. `name` is the label that
+// messages and the `{Type}_` prefix scans of fnsig_pool read.
+fn build_fn_sig(fn_node: Int, name: Str) -> Int ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let fn_tparams = node_type_params(fn_node)
     tc_push_tparam_scope(fn_tparams)
     let ret_str = node_return_type(fn_node)
@@ -20506,12 +20530,7 @@ fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.R
     }
 
     let sig_idx = fnsig_pool.len()
-    fnsig_map.insert(name, sig_idx)
     fnsig_decls.fns.insert(fn_node, sig_idx)
-    let fn_mod = node_module(fn_node)
-    if fn_mod != "" {
-        nr_module_names_of(fn_mod).sigs.insert(name, sig_idx)
-    }
     let start = fnsig_param_list.len()
 
     let params_sl = node_params(fn_node)
@@ -20577,6 +20596,7 @@ fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.R
     fnsig_pool.push(FnSigEntry { name: name, ret: ret_tid, params_start: start, params_count: count, type_params_start: tp_start, type_params_count: tp_count, effects_start: eff_start, effects_count: eff_count, decl: fn_node , made_method: false })
 
     tc_pop_tparam_scope(fn_tparams)
+    sig_idx
 }
 
 fn depr_ann_str_arg(ann_node: Int, key: Str) -> Str {
@@ -24865,7 +24885,7 @@ fn init_types() ! TypeCheck.Register {
     evar_slots_by_name.clear()
     evfield_pool.clear()
     fnsig_pool.clear()
-    fnsig_decls = DeclSigs { fns: Map(), made: Map() }
+    fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map() }
     fnsig_map.clear()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).sigs.clear()
@@ -24906,7 +24926,6 @@ fn init_types() ! TypeCheck.Register {
     tc_ffi_scope_binder = ""
     tc_current_fn_node = -1
     tc_current_self_tid = -1
-    tc_current_method_sig_key = ""
     tc_closure_scope_base = []
     tc_fn_body_block = 0
     tc_suppress_ann_validation = 0
@@ -25222,7 +25241,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
 
     // Register impl method signatures
     let impls_sl = node_methods(program)
-    let instance_counts = tc_count_trait_instances(impls_sl)
     if impls_sl != -1 {
         let mut i = 0
         while i < sublist_length(impls_sl) {
@@ -25262,22 +25280,16 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             }
             let impl_binders_sl = node_impl_binders(im)
             tc_push_tparam_scope(impl_binders_sl)
+            tc_index_impl(im, impl_type, trait_id)
             let methods_sl = node_methods(im)
             if methods_sl != -1 {
                 let mut j = 0
                 while j < sublist_length(methods_sl) {
                     let m = sublist_get(methods_sl, j)
                     let orig_name = node_name(m)
-                    // From/TryFrom key each impl apart; all
-                    // other impl methods register under the trait-qualified key
-                    // so two traits sharing a method name don't overwrite.
                     tc_record_method_trait(impl_type, orig_name, trait_id)
                     tc_method_block.insert(m, im)
-                    for key in tc_impl_fnsig_keys(impl_type, trait_id, orig_name, im, instance_counts) {
-                        node_set_name(m, key)
-                        register_fn_sig(m)
-                    }
-                    node_set_name(m, orig_name)
+                    let _ = build_fn_sig(m, tc_mangle_impl_fnsig(impl_type, trait_id, orig_name, im))
                     j = j + 1
                 }
             }
@@ -25338,20 +25350,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             let im = sublist_get(impls_sl, i)
             let mod_name = node_module(im)
             if mod_name != "" && mod_name != "__main__" {
-                let impl_type = tc_impl_target_name(im)
-                let trait_id = tc_impl_trait_id(im)
-                tc_symbol_module.insert(impl_type, mod_name)
-                let methods_sl_sym = node_methods(im)
-                if methods_sl_sym != -1 {
-                    let mut j = 0
-                    while j < sublist_length(methods_sl_sym) {
-                        let m = sublist_get(methods_sl_sym, j)
-                        for key in tc_impl_fnsig_keys(impl_type, trait_id, node_name(m), im, instance_counts) {
-                            tc_symbol_module.insert(key, mod_name)
-                        }
-                        j = j + 1
-                    }
-                }
+                tc_symbol_module.insert(tc_impl_target_name(im), mod_name)
             }
             i = i + 1
         }
@@ -31718,7 +31717,7 @@ fn tc_type_scoped_ctor_examples(name: Str, tid: Int) -> Str {
     while i < fnsig_pool.len() && found < 2 {
         let fs = fnsig_pool.get(i).unwrap()
         if fs.name.starts_with(prefix) && fs.ret == tid && !tc_fnsig_takes(fs, tid) && !tc_fn_decl_takes_self(fs.decl) {
-            // A trait impl's function is registered as `{Type}_{Trait}_{fn}`, but a call
+            // A trait impl's function carries the name `{Type}_{Trait}_{fn}`, but a call
             // spells only the function's own name. A free `{Type}_{fn}` keeps its whole name.
             let own = if fs.decl >= 0 { node_name(fs.decl) } else { fs.name }
             let short = if own != fs.name { own } else { fs.name.byte_slice(prefix.byte_len(), fs.name.byte_len()) }
@@ -35002,7 +35001,9 @@ fn tc_impl_method_named(im: Int, name: Str) -> Int {
     if methods == -1 { return -1 }
     for j in 0..sublist_length(methods) {
         let m = sublist_get(methods, j)
-        if node_name(m) == name { return m }
+        // The body check renames the method it checks, so a call inside that body reads the
+        // name the source wrote.
+        if (tc_calls.written_names.get(m) ?? node_name(m)) == name { return m }
     }
     -1
 }
@@ -42707,8 +42708,8 @@ fn tc_infer_value(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.
 }
 
 // §2.9: the implicit tail and an explicit `return` are expression context only when the fn
-// actually returns a value. tc_current_fn_ret is -1 when lookup_fnsig missed (impl methods,
-// unresolved sigs); TYPE_VOID / TYPE_UNKNOWN are the non-value returns. One predicate so the
+// actually returns a value. tc_current_fn_ret is -1 when tc_check_fn found no signature (trait
+// default bodies, unresolved sigs); TYPE_VOID / TYPE_UNKNOWN are the non-value returns. One predicate so the
 // tail gate (which also drives the declared-return compare) and the Return gate cannot drift.
 fn tc_fn_returns_value() -> Bool {
     tc_current_fn_ret != TYPE_VOID && tc_tid_is_no_info(tc_current_fn_ret) == 0
@@ -45436,11 +45437,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // many arguments to a C function").
             //
             // Everything answered here comes from the impl's own signature, which
-            // tc_mangle_impl_fnsig keys TRAIT-QUALIFIED as `{T}_{Trait}_{m}` precisely so
-            // two traits sharing a method name do not overwrite each other. That makes the
-            // trait half of the key the "does this trait own this method for this type"
-            // gate as well as the answer — the same gate-and-answer-in-one-lookup shape as
-            // tc_channel_elem_ct — so no separate ownership index is needed.
+            // tc_impl_sig finds by the type and the trait, so two traits sharing a method
+            // name do not overwrite each other. That one lookup is the "does this trait own
+            // this method for this type" gate as well as the answer, so no separate
+            // ownership index is needed.
             //
             // The sealed builtin ops traits are EXCLUDED. They carry no such fnsig by design
             // (they are the sole codegen-dispatched surface) and their qualified form already
@@ -45529,10 +45529,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                 }
                 // An unknown receiver keeps today's answer: there is no fnsig to read.
-                // The receiver's name in the impl registry: a struct or an enum answers with
+                // The receiver's name, as tc_impl_sig reads it: a struct or an enum answers with
                 // its own name, a builtin container with its kind name. `impl[T] Sizer[T] for
-                // List[T]` registers under `List_Sizer_tag`, the same key shape a struct impl
-                // takes, so the same lookup answers both.
+                // List[T]` is filed under List's kind, as a struct impl is under its
+                // declaration, so the same lookup answers both.
                 let qt_tname = if qt_k == TyKind.Struct || qt_k == TyKind.Enum {
                     ty_pool.get(qt_recv).unwrap().name
                 } else {
@@ -45558,8 +45558,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 if qt_tname != "" {
                     let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method))
-                    // A type that holds the trait at two instances registers no plain key, and
-                    // the trait alone does not say which instance runs.
+                    // A type that holds the trait at two instances gets no answer from
+                    // tc_impl_sig, as the trait alone does not say which instance runs.
                     if qt_sig == -1 && !tc_is_conversion_trait(qt_trait) {
                         let qt_ims = tc_impls_of_trait_on(qt_trait, qt_recv, [])
                         if qt_ims.len() >= 2 { return tc_instance_ambiguity(node, "{obj_name}.{method}", tc_type_str(qt_recv), qt_trait, method, qt_ims) }
@@ -45640,7 +45640,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if bs_ret >= 0 { return bs_ret }
             }
             // Static method on a builtin/named type: Type.from(x), Type.try_from(x), etc.
-            // Trait-impl methods register under `{Type}_{trait}_{method}`; an
+            // Trait-impl methods answer through tc_impl_sig, by their impl; an
             // inherent sig keeps the bare `{Type}_{method}` key — which is how the stdlib
             // spells a static constructor at all, since Blink has no inherent methods
             // (sections/03c_protocols.md:758): `pub fn Duration_seconds(s: Int)`
@@ -45728,7 +45728,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                     return static_ret
                 }
-                // From/TryFrom key each impl apart (tc_mangle_impl_fnsig), because one target
+                // From/TryFrom never answer through tc_impl_sig, because one target
                 // carries several: lib/std/int_conv.bl declares try_from on I8 from Int, I32
                 // and I16. So the impl is chosen by the argument's own type.
                 //
@@ -46955,8 +46955,8 @@ fn tc_static_conversion_answer(trait_name: Str, target: Int) -> Int ! Diag.Repor
 }
 
 // The fnsig of the `from` or `try_from` method impl `im` declares, or -1.
-fn tc_conversion_method_sig(im: Int, method: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
-    lookup_fnsig(tc_mangle_impl_fnsig(tc_impl_target_name(im), tc_impl_trait_id(im), method, im))
+fn tc_conversion_method_sig(im: Int, method: Str) -> Int {
+    fnsig_decls.fns.get(tc_impl_method_named(im, method)) ?? -1
 }
 
 // A bare generic type (`Box`) as an instance whose arguments are fresh metavariables
@@ -48520,15 +48520,11 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
     tc_calls.key_body = -1
     tc_current_fn_name = fn_name
     tc_current_fn_node = fn_node
-    // An impl method's signature lives under the trait-mangled key, not under the display name the
-    // caller installed on the node. Two overlapping impls share that key and the later one owns
-    // it, so the body reads the signature its own declaration made: the overlap is reported once
-    // and does not also read as a wrong return type in the earlier impl.
-    let sig = if tc_current_method_sig_key != "" {
-        fnsig_decls.fns.get(fn_node) ?? lookup_fnsig(tc_current_method_sig_key)
-    } else {
-        lookup_fnsig(fn_name)
-    }
+    // A body reads the signature its own declaration made, never one found by name: a method is
+    // checked under a display name that names no signature, and two overlapping impls or two
+    // fns of one name each keep their own, so a clash is reported once and does not also read
+    // as a wrong return type in the other body. A trait default body made none and gets -1.
+    let sig = fnsig_decls.fns.get(fn_node) ?? -1
     if sig != -1 {
         tc_current_fn_ret = fnsig_pool.get(sig).unwrap().ret
         // Signatures are registered before any impl receiver is in scope, so a `-> Self`
@@ -54479,14 +54475,10 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
                     let orig_name = node_name(m)
                     let qualified = "{impl_type}_{orig_name}"
                     if tc_should_check_fn(qualified) {
-                        // Same spelling the registration loop (:5183) wrote, so tc_check_fn can
-                        // find the signature and install the declared return.
-                        tc_current_method_sig_key = tc_mangle_impl_fnsig(impl_type, tc_impl_trait_id(im), orig_name, im)
                         tc_calls.written_names.insert(m, orig_name)
                         node_set_name(m, qualified)
                         tc_check_fn(m)
                         node_set_name(m, orig_name)
-                        tc_current_method_sig_key = ""
                     }
                     j = j + 1
                 }
@@ -54516,14 +54508,12 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
                 tc_push_self_frame(trn)
                 tc_push_tparam_scope(node_type_params(trn))
                 tc_current_self_tid = self_tv
-                // A default body's signature is in tc_tmsig_pool, not fnsig_pool: a
-                // sentinel key that misses leaves sig == -1 in tc_check_fn, so the
-                // missing-tail check (gated on sig != -1) does not run against the abstract
-                // `Self`. Only the operator / method licensing is wanted here.
-                tc_current_method_sig_key = "__trait_default_no_sig__"
+                // A default body's signature is in tc_tmsig_pool, not fnsig_decls.fns, so
+                // sig == -1 in tc_check_fn and the missing-tail check (gated on sig != -1)
+                // does not run against the abstract `Self`. Only the operator / method
+                // licensing is wanted here.
                 tc_check_trait_method_defaults(node_name(trn), tmethods_sl)
                 tc_check_trait_default_bodies(trn, tmethods_sl)
-                tc_current_method_sig_key = ""
                 tc_current_self_tid = -1
                 tc_pop_tparam_scope(node_type_params(trn))
                 tc_pop_self_frame()

@@ -1,0 +1,99 @@
+// A trait impl's methods belong to the impl, not to a module namespace (sections/02_syntax.md
+// §2.12.3). A free fn whose name happens to spell `{Type}_{Trait}_{method}` is an ordinary fn:
+// it must not replace the impl method's signature for `x.method()`, `Type.method()` or a
+// conversion, in any declaration order and from any module.
+
+import std.process.{ChildEnd}
+import compile_test_helpers.{scratch_root}
+
+// Runs a package whose files are each a path under src/ and its text, with src/main.bl as the
+// entry. Answers what the program prints, or the build's output after "failed: ".
+fn run_modules(tag: Str, files: List[(Str, Str)]) -> Str ! Process.Spawn, FS.Write, Env.Read {
+    let root = "{scratch_root()}/{tag}"
+    let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+    fs.write("{root}/blink.toml", "[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files { fs.write("{root}/src/{f.0}", f.1).unwrap() }
+    let r = process.run("build/blink", ["run", "-o", "{root}/main", "{root}/src/main.bl"]).unwrap()
+    if r.end == ChildEnd.Exited(0) { r.out } else { "failed: {r.out}{r.err_out}" }
+}
+
+fn run_main(tag: Str, src: Str) -> Str ! Process.Spawn, FS.Write, Env.Read {
+    run_modules(tag, [("main.bl", src)])
+}
+
+test "a free fn declared after the impl leaves the method call alone" {
+    assert_eq(run_main("impl_key_free_fn_after", "trait Tr \{ fn m(self) -> Int \}\ntype P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\nfn P_Tr_m(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    let r: Int = p.m()\n    io.println(\"\{r\} \{P_Tr_m(\"s\")\}\")\n\}\n"), "1 s\n")
+}
+
+test "a free fn declared before the impl leaves the method call alone" {
+    assert_eq(run_main("impl_key_free_fn_before", "trait Tr \{ fn m(self) -> Int \}\ntype P \{ x: Int \}\nfn P_Tr_m(a: Str) -> Str \{ a \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    io.println(\"\{P_Tr_m(\"s\")\} \{p.m()\}\")\n\}\n"), "s 1\n")
+}
+
+test "a free fn spelled like an impl key on a builtin receiver leaves the method alone" {
+    assert_eq(run_main("impl_key_free_fn_builtin_recv", "trait Tr \{ fn m(self) -> Int \}\nimpl Tr for Int \{ fn m(self) -> Int \{ self + 1 \} \}\nfn Int_Tr_m(a: Str) -> Str \{ a \}\nfn main() \{\n    let r: Int = 4.m()\n    io.println(\"\{r\} \{Int_Tr_m(\"s\")\}\")\n\}\n"), "5 s\n")
+}
+
+test "a free fn spelled like a generic trait impl key leaves the method alone" {
+    assert_eq(run_main("impl_key_free_fn_generic_trait", "trait Conv[T] \{ fn conv(self) -> T \}\ntype P \{ x: Int \}\nimpl Conv[Int] for P \{ fn conv(self) -> Int \{ self.x \} \}\nfn P_Conv_conv(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    let r: Int = p.conv()\n    io.println(\"\{r\} \{P_Conv_conv(\"b\")\}\")\n\}\n"), "1 b\n")
+}
+
+test "a free fn spelled like a From impl key leaves the conversion alone" {
+    assert_eq(run_main("impl_key_free_fn_from", "type P \{ x: Int \}\nimpl From[Int] for P \{ fn from(n: Int) -> P \{ P \{ x: n \} \} \}\nfn P_From_from(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P.from(3)\n    let q: P = 5.into()\n    io.println(\"\{p.x\} \{q.x\} \{P_From_from(\"z\")\}\")\n\}\n"), "3 5 z\n")
+}
+
+test "a free fn spelled like an impl key leaves the static call and the fn read alone" {
+    assert_eq(run_main("impl_key_free_fn_assoc", "trait Tr \{ fn mk() -> Self \}\ntype P \{ x: Int \}\nimpl Tr for P \{ fn mk() -> P \{ P \{ x: 9 \} \} \}\nfn P_Tr_mk(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P.mk()\n    let f = P.mk\n    io.println(\"\{p.x\} \{f().x\} \{P_Tr_mk(\"y\")\}\")\n\}\n"), "9 9 y\n")
+}
+
+test "a free fn in the calling module leaves another module's impl alone" {
+    assert_eq(run_modules("impl_key_free_fn_cross_module", [
+        ("n.bl", "pub trait Tr \{ fn m(self) -> Int \}\npub type P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\npub fn mk_p() -> P \{ P \{ x: 7 \} \}\n"),
+        ("main.bl", "import n.\{Tr, mk_p\}\nfn P_Tr_m(a: Str) -> Str \{ a \}\nfn main() \{\n    let r: Int = mk_p().m()\n    io.println(\"\{r\} \{P_Tr_m(\"s\")\}\")\n\}\n"),
+    ]), "7 s\n")
+}
+
+test "an impl key is not a callable name" {
+    let r = run_main("impl_key_not_a_name", "trait Tr \{ fn m(self) -> Int \}\ntype P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    io.println(\"\{P_Tr_m(p)\}\")\n\}\n")
+    assert(r.starts_with("failed: ") && r.contains("UndefinedFunction"), r)
+}
+
+test "an impl key is not a static member of the type" {
+    let r = run_main("impl_key_not_a_member", "trait Tr \{ fn m(self) -> Int \}\ntype P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    io.println(\"\{P.Tr_m(p)\}\")\n\}\n")
+    assert(r.starts_with("failed: ") && r.contains("NoSuchVariant") && !r.contains("internal compiler error"), r)
+}
+
+test "a free fn spelled like an impl key leaves the trait-qualified call alone" {
+    assert_eq(run_main("impl_key_free_fn_trait_call", "trait Tr \{ fn m(self) -> Int \}\ntype P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\nfn P_Tr_m(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P \{ x: 2 \}\n    let a: Int = Tr.m(p)\n    io.println(\"\{a\} \{P_Tr_m(\"s\")\}\")\n\}\n"), "2 s\n")
+}
+
+test "a free fn spelled like the key of a sole generic instance leaves the trait-qualified call alone" {
+    assert_eq(run_main("impl_key_free_fn_generic_trait_call", "trait Conv[T] \{ fn conv(self) -> T \}\ntype P \{ x: Int \}\nimpl Conv[Int] for P \{ fn conv(self) -> Int \{ self.x \} \}\nfn P_Conv_conv(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P \{ x: 3 \}\n    let r: Int = Conv.conv(p)\n    io.println(\"\{r\} \{P_Conv_conv(\"b\")\}\")\n\}\n"), "3 b\n")
+}
+
+test "a free fn spelled like the key of a trait held at two instances leaves the call ambiguous" {
+    let r = run_main("impl_key_free_fn_two_instances", "trait Conv[T] \{ fn conv(self) -> T \}\ntype P \{ x: Int \}\nimpl Conv[Int] for P \{ fn conv(self) -> Int \{ self.x \} \}\nimpl Conv[Str] for P \{ fn conv(_self) -> Str \{ \"s\" \} \}\nfn P_Conv_conv(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P \{ x: 1 \}\n    let r: Int = p.conv()\n    io.println(\"\{r\} \{P_Conv_conv(\"b\")\}\")\n\}\n")
+    assert(r.starts_with("failed: ") && r.contains("AmbiguousMethodCall"), r)
+}
+
+test "a free fn spelled like a TryFrom impl key leaves the conversion alone" {
+    assert_eq(run_main("impl_key_free_fn_try_from", "type P \{ x: Int \}\nimpl TryFrom[Int] for P \{ fn try_from(n: Int) -> Result[P, ConversionError] \{ Ok(P \{ x: n \}) \} \}\nfn P_TryFrom_try_from(a: Str) -> Str \{ a \}\nfn main() \{\n    let p = P.try_from(3).unwrap()\n    io.println(\"\{p.x\} \{P_TryFrom_try_from(\"z\")\}\")\n\}\n"), "3 z\n")
+}
+
+test "a free fn spelled like an impl key in another module, pub or private, leaves the impl alone" {
+    assert_eq(run_modules("impl_key_free_fn_other_module", [
+        ("n.bl", "pub fn P_Tr_m(a: Str) -> Str \{ a \}\nfn P_Tr_k(a: Str) -> Str \{ a \}\npub fn use_k() -> Str \{ P_Tr_k(\"k\") \}\n"),
+        ("main.bl", "import n.\{P_Tr_m, use_k\}\ntrait Tr \{\n    fn m(self) -> Int\n    fn k(self) -> Int\n\}\ntype P \{ x: Int \}\nimpl Tr for P \{\n    fn m(self) -> Int \{ self.x \}\n    fn k(self) -> Int \{ self.x + 1 \}\n\}\nfn main() \{\n    let p = P \{ x: 4 \}\n    let a: Int = p.m()\n    let b: Int = p.k()\n    io.println(\"\{a\} \{b\} \{P_Tr_m(\"s\")\} \{use_k()\}\")\n\}\n"),
+    ]), "4 5 s k\n")
+}
+
+test "a free fn spelled like an impl key in the impl's own module leaves the impl alone" {
+    assert_eq(run_modules("impl_key_free_fn_impl_module", [
+        ("n.bl", "pub trait Tr \{ fn m(self) -> Int \}\npub type P \{ x: Int \}\nimpl Tr for P \{ fn m(self) -> Int \{ self.x \} \}\npub fn P_Tr_m(a: Str) -> Str \{ a \}\npub fn mk_p() -> P \{ P \{ x: 6 \} \}\n"),
+        ("main.bl", "import n.\{Tr, mk_p, P_Tr_m\}\nfn main() \{\n    let r: Int = mk_p().m()\n    io.println(\"\{r\} \{P_Tr_m(\"s\")\}\")\n\}\n"),
+    ]), "6 s\n")
+}
+
+test "a generic From impl whose body converts through its own impl still type checks" {
+    let r = run_main("impl_key_generic_from_self_call", "type W[T] \{ v: T \}\ntype V \{ n: Int \}\nimpl From[W[Int]] for V \{\n    fn from(w: W[Int]) -> V \{ if w.v > 0 \{ V.from(W \{ v: w.v - 1 \}) \} else \{ V \{ n: 7 \} \} \}\n\}\nfn main() \{\n    let v = V.from(W \{ v: 2 \})\n    io.println(\"\{v.n\}\")\n\}\n")
+    assert_eq(r, "7\n")
+}
