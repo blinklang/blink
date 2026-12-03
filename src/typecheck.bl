@@ -738,6 +738,12 @@ fn tc_impl_fnsig_keys(impl_type: Str, trait_key: Str, mname: Str, im: Int, insta
     [own, plain]
 }
 
+// The signature of a trait impl's method, read by its type, its trait and its name. Each reader
+// of the trait-qualified key comes here, so that key has one reader.
+fn tc_impl_sig(impl_type: Str, trait_key: Str, mname: Str) -> Int ! State {
+    lookup_fnsig(tc_impl_method_stem(impl_type, trait_key, mname))
+}
+
 pub fn tc_is_conversion_trait(trait_name: Str) -> Bool {
     trait_name == "From" || trait_name == "TryFrom"
 }
@@ -9813,7 +9819,7 @@ fn tc_receiver_method_sig(call: Int) -> Int {
         let rk = tc_tid_kind(r)
         let tname = if rk == TyKind.Struct || rk == TyKind.Enum { ty_pool.get(r).unwrap().name } else { tc_builtin_receiver_name(r) }
         if tname == "" { return -1 }
-        return lookup_fnsig(tc_impl_method_stem(tname, tc_trait_ref_key(node_name(obj), nr_current_module), node_method(call)))
+        return tc_impl_sig(tname, tc_trait_ref_key(node_name(obj), nr_current_module), node_method(call))
     }
     let mut t = tc_lookup_node_tid(obj)
     if t < 0 && node_kind(obj) == NodeKind.Ident { t = nr_get_type(node_name(obj)) }
@@ -9832,7 +9838,7 @@ fn tc_receiver_method_sig(call: Int) -> Int {
 fn tc_type_method_sig(tname: Str, method: Str) -> Int {
     if tc_method_trait_count(tname, method) >= 2 { return -1 }
     let sole_trait = tc_method_trait_names(tname, method)
-    if sole_trait != "" { return lookup_fnsig(tc_impl_method_stem(tname, sole_trait, method)) }
+    if sole_trait != "" { return tc_impl_sig(tname, sole_trait, method) }
     let made = tc_made_sig_named(tname, method)
     if made != -1 { made } else { tc_home_receiver_sig(tname, method) }
 }
@@ -22989,7 +22995,9 @@ pub fn tc_static_head_binders(node: Int) -> List[Int] ! State {
 // a derived method, comes first, as it does for method syntax. The name is the
 // declaration's own, because the pool name of a namesake carries its module.
 fn tc_static_head_sig(head: StaticHead, method: Str) -> Int {
-    if head.decl < 0 { return tc_undeclared_static_sig(head, method) }
+    // A head with no declaration, such as a compiler-known type or an alias of a tuple, has no
+    // module that declares it, so no function joins its namespace.
+    if head.decl < 0 { return -1 }
     let made = tc_made_sig(head.decl, method)
     if made != -1 { made } else { tc_home_scoped_sig(head.decl, method) }
 }
@@ -23021,20 +23029,6 @@ fn tc_home_receiver_sig(tname: Str, method: Str) -> Int {
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.params_count == 0 || fs.decl < 0 { return -1 }
     if tc_tid_decl_node(resolve_alias_tid(fnsig_param_list.get(fs.params_start).unwrap())) == td { sig } else { -1 }
-}
-
-// The static `{owner}_{method}` of a head with no declaration. A function that a module
-// declares beside its own namesake of a compiler-known type is that namesake's static, so a
-// head that means the builtin does not take it.
-fn tc_undeclared_static_sig(head: StaticHead, method: Str) -> Int {
-    let sig = lookup_fnsig("{head.owner}_{method}")
-    if sig == -1 || !head.builtin { return sig }
-    let fdecl = fnsig_pool.get(sig).unwrap().decl
-    if fdecl < 0 { return sig }
-    let fm = node_source_module(fdecl)
-    let shadow = tc_type_decl_nodes.get(if fm == "" { head.owner } else { "{fm}.{head.owner}" }) ?? -1
-    if shadow >= 0 && !tc_prelude_modules.contains_key(node_module(shadow)) && tc_same_module(node_module(shadow), node_module(fdecl)) { return -1 }
-    sig
 }
 
 // A constructor reached through an alias builds what the alias says, not what the context
@@ -34391,7 +34385,7 @@ fn tc_assoc_fn_names(owner: Str) -> List[Str] {
         if key.starts_with(prefix) {
             let m = key.byte_slice(prefix.byte_len(), key.byte_len())
             if tc_method_trait_count(owner, m) == 1 {
-                let sig = lookup_fnsig(tc_impl_method_stem(owner, tc_method_trait_names(owner, m), m))
+                let sig = tc_impl_sig(owner, tc_method_trait_names(owner, m), m)
                 let decl = if sig == -1 { -1 } else { fnsig_pool.get(sig).unwrap().decl }
                 if decl >= 0 && !tc_fn_decl_takes_self(decl) { out.push(m) }
             }
@@ -34543,7 +34537,7 @@ fn tc_path_fn_sig(head: StaticHead, name: Str) -> Int {
     let own = tc_static_head_sig(head, name)
     if own != -1 { return own }
     if tc_method_trait_count(head.owner, name) != 1 { return -1 }
-    lookup_fnsig(tc_impl_method_stem(head.owner, tc_method_trait_names(head.owner, name), name))
+    tc_impl_sig(head.owner, tc_method_trait_names(head.owner, name), name)
 }
 
 // `qual.name` with no argument list, where `name` is a function in the `qual.` namespace
@@ -34608,7 +34602,7 @@ fn tc_type_path_impl_value(node: Int, obj_node: Int, head: StaticHead, head_type
     let trait_key = owners.keys.get(0).unwrap()
     trace.log("blink.tc.pathvalue", "`{qual}.{name}`: owner {head.owner}, trait `{trait_key}`")
     // A conversion impl keys its signature by the impl, since one target has several.
-    let sig = if !tc_is_conversion_trait(trait_key) { lookup_fnsig(tc_impl_method_stem(head.owner, trait_key, name)) } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
+    let sig = if !tc_is_conversion_trait(trait_key) { tc_impl_sig(head.owner, trait_key, name) } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
     if sig == -1 { return None }
     let decl = fnsig_pool.get(sig).unwrap().decl
     if tc_fn_decl_takes_self(decl) { return None }
@@ -35056,7 +35050,7 @@ fn tc_assoc_fn_fix_checks(node: Int, type_name: Str, self_tid: Int, trait_key: S
     let owners = tc_path_name_owners(head.owner, name, at)
     if owners.keys.len() != 1 || owners.keys.get(0).unwrap() != trait_key || owners.ims.len() >= 2 { return false }
     let sig = if !tc_is_conversion_trait(trait_key) {
-        if tc_method_trait_count(head.owner, name) != 1 { -1 } else { lookup_fnsig(tc_impl_method_stem(head.owner, trait_key, name)) }
+        if tc_method_trait_count(head.owner, name) != 1 { -1 } else { tc_impl_sig(head.owner, trait_key, name) }
     } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
     if sig == -1 { return false }
     let decl = fnsig_pool.get(sig).unwrap().decl
@@ -44429,8 +44423,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_k == TyKind.List && qualified == -1 {
             let sole_trait = tc_method_trait_names("List", method)
             if sole_trait != "" && tc_method_trait_count("List", method) == 1 {
-                let sig_name = tc_impl_method_stem("List", sole_trait, method)
-                let sig = tc_call_view_sig(lookup_fnsig(sig_name))
+                let sig = tc_call_view_sig(tc_impl_sig("List", sole_trait, method))
                 if sig != -1 {
                     tc_check_method_impl_bounds(sig, obj_t, node)
                     let im = tc_poly_list_impl_node.get(fnsig_pool.get(sig).unwrap().decl) ?? -1
@@ -45034,7 +45027,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_error_recovery_tid()
                 }
                 if btrait != "" {
-                    let bsig = lookup_fnsig(tc_impl_method_stem(bname, btrait, method))
+                    let bsig = tc_impl_sig(bname, btrait, method)
                     if bsig != -1 {
                         tc_check_method_impl_bounds(bsig, obj_t, node)
                         let bview = tc_call_view_sig(bsig)
@@ -45564,7 +45557,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_qualified_display(node, qt_recv, qt_args, qt_n)
                 }
                 if qt_tname != "" {
-                    let qt_sig = tc_call_view_sig(lookup_fnsig(tc_impl_method_stem(qt_tname, qt_trait, method)))
+                    let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method))
                     // A type that holds the trait at two instances registers no plain key, and
                     // the trait alone does not say which instance runs.
                     if qt_sig == -1 && !tc_is_conversion_trait(qt_trait) {
@@ -45665,7 +45658,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 let static_trait = tc_method_trait_names(obj_name, method)
                 if static_trait != "" && tc_method_trait_count(obj_name, method) == 1 {
-                    let q_sig = tc_call_view_sig(lookup_fnsig(tc_impl_method_stem(obj_name, static_trait, method)))
+                    let q_sig = tc_call_view_sig(tc_impl_sig(obj_name, static_trait, method))
                     if q_sig != -1 {
                         let q_decl = fnsig_pool.get(q_sig).unwrap().decl
                         nr_note_call_decl(node, q_decl)
@@ -58427,7 +58420,7 @@ fn tc_er_impl_decls(a: Int, tm: Int, want: List[Int]) -> List[Int] ! Diag.Report
     }
     let k = tc_tid_kind(a)
     let tname = if k == TyKind.Struct || k == TyKind.Enum { ty_pool.get(a).unwrap().name } else { tc_builtin_receiver_name(a) }
-    let sig = if tname != "" { lookup_fnsig(tc_impl_method_stem(tname, tkey, mname)) } else { -1 }
+    let sig = if tname != "" { tc_impl_sig(tname, tkey, mname) } else { -1 }
     if sig >= 0 {
         out.push(fnsig_pool.get(sig).unwrap().decl)
         return out
