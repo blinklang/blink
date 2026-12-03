@@ -457,12 +457,21 @@ let mut fnsig_pool: List[FnSigEntry] = []
 // must not take the member's place (§2.12.3). `impls` holds each trait impl by its receiver
 // (tc_impl_recv_key) and then its trait's declaration, in registration order, so a reader
 // reaches an impl method's signature through `fns` of the impl's own method node (tc_impl_sig).
+// `methods` holds, by the same receiver key, which trait each impl method comes from, in
+// registration order: the trait-qualified lookup and the E0522 ambiguity check read it.
 type DeclSigs {
     fns: Map[Int, Int]
     made: Map[Int, Map[Str, Int]]
     impls: Map[Int, Map[Int, List[Int]]]
+    methods: Map[Int, List[MethodTraitRow]]
 }
-let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map() }
+
+type MethodTraitRow {
+    recv: Str
+    method: Str
+    trait_key: Str
+}
+let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map() }
 let mut fnsig_param_list: List[Int] = []
 // Flat side-table PARALLEL to fnsig_param_list (same index, same length): each parameter's
 // declared NAME, or "" for an intrinsic. A keyword argument names its parameter, so without
@@ -537,22 +546,6 @@ fn tc_display_impls_for(tid: Int) -> List[Int] {
     out
 }
 
-// Typecheck-phase index of which traits define a given method for a
-// given type. Built while walking impls (the codegen impl_entries registry is
-// empty during typecheck). Drives both the trait-qualified fnsig key and the
-// E0522 ambiguity check. tc_method_trait_count holds the distinct-trait count;
-// tc_method_trait_names holds " and "-joined names for the diagnostic message.
-// Both keyed "{type}\t{method}".
-let mut tc_method_trait_count_idx: Map[Str, Int] = Map()
-let mut tc_method_trait_names_idx: Map[Str, Str] = Map()
-// The same two answers counting each trait ONCE. One trait can own a method for one type
-// through several impls: `From` reaches U8 from Int, U16, U32 and U64, four impls of one
-// trait declaring one `try_from`. That is four rows in the pair above, which is the count
-// the trait-qualified fnsig key wants, and it is not ambiguity -- the conversion keys
-// tell those four impls apart, and a call picks one by the argument. Ambiguity is two DIFFERENT traits, so the
-// ambiguity reports read these.
-let mut tc_method_distinct_trait_count_idx: Map[Str, Int] = Map()
-let mut tc_method_distinct_trait_names_idx: Map[Str, Str] = Map()
 // Binder-recovery index for the canonical monomorphized poly impl
 // `impl[T] Trait[T] for List[T]`, keyed by each method's declaration -> impl node.
 // The MethodCall arm reads it to substitute the impl's `-> T` return type with
@@ -562,27 +555,33 @@ let mut tc_method_distinct_trait_names_idx: Map[Str, Str] = Map()
 // through to TYPE_UNKNOWN.
 let mut tc_poly_list_impl_node: Map[Int, Int] = Map()
 
-fn tc_method_traits_key(tname: Str, method: Str) -> Str {
-    "{tname}\t{method}"
+// Files that the impl of `trait_name` on `tname` gives it `method`. A Display impl files the
+// sealed `display()` too, so a foreign trait's `display` counts as a second owner.
+fn tc_record_method_trait(tname: Str, method: Str, trait_name: Str) ! State {
+    let rk = tc_impl_recv_key(tname)
+    let mut rows = fnsig_decls.methods.get(rk) ?? []
+    rows.push(MethodTraitRow { recv: tname, method: method, trait_key: trait_name })
+    fnsig_decls.methods.insert(rk, rows)
 }
 
-fn tc_record_method_trait(tname: Str, method: Str, trait_name: Str) {
-    let key = tc_method_traits_key(tname, method)
-    let prev_n = tc_method_trait_count_idx.get(key) ?? 0
-    tc_method_trait_count_idx.insert(key, prev_n + 1)
-    let prev_names = tc_method_trait_names_idx.get(key) ?? ""
-    if prev_names == "" {
-        tc_method_trait_names_idx.insert(key, trait_name)
-    } else {
-        tc_method_trait_names_idx.insert(key, "{prev_names} and {trait_name}")
+// The trait of each impl row that gives `tname` a method `method`, in registration order. One
+// trait can give one type a method through several impls (From reaches U8 from Int, U16, U32
+// and U64), so a trait shows once per impl. Rows under -1 belong to receivers that are neither
+// a declared nor a compiler-known type, so they match by spelling.
+fn tc_mt_traits(tname: Str, method: Str) -> List[Str] ! State {
+    let rk = tc_impl_recv_key(tname)
+    let mut out: List[Str] = []
+    for row in fnsig_decls.methods.get(rk) ?? [] {
+        if row.method == method && (rk != -1 || row.recv == tname) { out.push(row.trait_key) }
     }
-    let prev_d_names = tc_method_distinct_trait_names_idx.get(key) ?? ""
-    if tc_trait_names_list_has(prev_d_names, trait_name) == 0 {
-        let d_names = if prev_d_names == "" { trait_name } else { "{prev_d_names} and {trait_name}" }
-        tc_method_distinct_trait_names_idx.insert(key, d_names)
-        let prev_d = tc_method_distinct_trait_count_idx.get(key) ?? 0
-        tc_method_distinct_trait_count_idx.insert(key, prev_d + 1)
-    }
+    out
+}
+
+// Each trait once: ambiguity is two different traits, not two impls of one.
+fn tc_mt_distinct(traits: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    for t in traits { if !out.contains(t) { out.push(t) } }
+    out
 }
 
 // Whether a " and "-joined list of trait names already lists this one. Matched on the whole
@@ -597,18 +596,18 @@ fn tc_trait_names_list_has(names: Str, one: Str) -> Int {
 
 // How many DIFFERENT traits declare `method` for `tname`. >=2 is ambiguity; several impls
 // of one trait are not.
-fn tc_method_distinct_trait_count(tname: Str, method: Str) -> Int {
-    tc_method_distinct_trait_count_idx.get(tc_method_traits_key(tname, method)) ?? 0
+fn tc_method_distinct_trait_count(tname: Str, method: Str) -> Int ! State {
+    tc_mt_distinct(tc_mt_traits(tname, method)).len()
 }
 
-fn tc_method_distinct_trait_names(tname: Str, method: Str) -> Str {
-    tc_method_distinct_trait_names_idx.get(tc_method_traits_key(tname, method)) ?? ""
+fn tc_method_distinct_trait_names(tname: Str, method: Str) -> Str ! State {
+    tc_mt_distinct(tc_mt_traits(tname, method)).join(" and ")
 }
 
 // Count of distinct traits defining `method` for `tname` (the synthesized
 // sealed Display.display() is folded in at record time). >=2 ⇒ ambiguous.
-fn tc_method_trait_count(tname: Str, method: Str) -> Int {
-    tc_method_trait_count_idx.get(tc_method_traits_key(tname, method)) ?? 0
+fn tc_method_trait_count(tname: Str, method: Str) -> Int ! State {
+    tc_mt_traits(tname, method).len()
 }
 
 // The name a user `impl Trait for <builtin>` header writes for a builtin receiver — "Str",
@@ -629,8 +628,8 @@ fn tc_builtin_receiver_name(tid: Int) -> Str {
     ""
 }
 
-fn tc_method_trait_names(tname: Str, method: Str) -> Str {
-    tc_method_trait_names_idx.get(tc_method_traits_key(tname, method)) ?? ""
+fn tc_method_trait_names(tname: Str, method: Str) -> Str ! State {
+    tc_mt_traits(tname, method).join(" and ")
 }
 
 // The traits of a " and "-joined list that the module being checked can name. Another module's
@@ -24885,7 +24884,7 @@ fn init_types() ! TypeCheck.Register {
     evar_slots_by_name.clear()
     evfield_pool.clear()
     fnsig_pool.clear()
-    fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map() }
+    fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map() }
     fnsig_map.clear()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).sigs.clear()
@@ -24906,10 +24905,6 @@ fn init_types() ! TypeCheck.Register {
     tc_trait_assoc_names.clear()
     tc_display_impl_types.clear()
     tc_display_impl_nodes.clear()
-    tc_method_trait_count_idx.clear()
-    tc_method_trait_names_idx.clear()
-    tc_method_distinct_trait_count_idx.clear()
-    tc_method_distinct_trait_names_idx.clear()
     tc_poly_list_impl_node.clear()
     tc_tmsig_pool.clear()
     tc_tmsig_param_tids.clear()
@@ -34377,16 +34372,17 @@ fn tc_builtin_static_value(node: Int, owner: Str, name: Str) -> Int ! TypeCheck.
 
 // The associated functions one trait impl gives `owner`, sorted: a name two traits give it is
 // no single member.
-fn tc_assoc_fn_names(owner: Str) -> List[Str] {
-    let prefix = tc_method_traits_key(owner, "")
+fn tc_assoc_fn_names(owner: Str) -> List[Str] ! State {
+    let rk = tc_impl_recv_key(owner)
+    let mut seen: List[Str] = []
     let mut out: List[Str] = []
-    for key in tc_method_trait_count_idx.keys() {
-        if key.starts_with(prefix) {
-            let m = key.byte_slice(prefix.byte_len(), key.byte_len())
-            if tc_method_trait_count(owner, m) == 1 {
-                let sig = tc_impl_sig(owner, tc_method_trait_names(owner, m), m)
+    for row in fnsig_decls.methods.get(rk) ?? [] {
+        if (rk != -1 || row.recv == owner) && !seen.contains(row.method) {
+            seen.push(row.method)
+            if tc_method_trait_count(owner, row.method) == 1 {
+                let sig = tc_impl_sig(owner, tc_method_trait_names(owner, row.method), row.method)
                 let decl = if sig == -1 { -1 } else { fnsig_pool.get(sig).unwrap().decl }
-                if decl >= 0 && !tc_fn_decl_takes_self(decl) { out.push(m) }
+                if decl >= 0 && !tc_fn_decl_takes_self(decl) { out.push(row.method) }
             }
         }
     }
