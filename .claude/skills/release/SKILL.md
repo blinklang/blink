@@ -136,7 +136,7 @@ Run `task ci-release` on HEAD early, while Step 1 runs, so a failure shows befor
 
 After the run is green, run `gh release view vX.Y.Z` and show the user the release URL. Then install the release on this machine with:
 
-`curl -sSL https://blinklang.org/install.sh | sh -s -- --version vX.Y.Z`
+`curl -sSL https://github.com/blinklang/blink/releases/download/vX.Y.Z/install.sh | sh -s -- --version vX.Y.Z`
 
 ---
 

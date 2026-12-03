@@ -3,9 +3,9 @@
 # from GitHub, and extracts it into a prefix containing bin/ + share/blink/.
 #
 # Usage:
-#   curl -sSL https://blinklang.org/install.sh | sh
-#   curl -sSL https://blinklang.org/install.sh | sh -s -- --version v0.43.0
-#   curl -sSL https://blinklang.org/install.sh | sh -s -- --prefix /usr/local
+#   curl -sSL https://github.com/blinklang/blink/releases/latest/download/install.sh | sh
+#   curl -sSL https://github.com/blinklang/blink/releases/latest/download/install.sh | sh -s -- --version v0.43.0
+#   curl -sSL https://github.com/blinklang/blink/releases/latest/download/install.sh | sh -s -- --prefix /usr/local
 #
 # Defaults to prefix=$HOME/.local. With --prefix=/usr/local, may prompt for sudo.
 
