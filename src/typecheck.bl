@@ -450,9 +450,16 @@ type FnSigEntry {
     made_method: Bool
 }
 let mut fnsig_pool: List[FnSigEntry] = []
-// The signature each declaration registered, so a reader holding the declaration gets its
-// types without a second lookup by spelling or a read of the declaration's own nodes.
-let mut fnsig_by_decl: Map[Int, Int] = Map()
+// The signatures a reader holding a declaration gets without a lookup by spelling. `fns` is
+// the signature each fn declaration registered. `made` is each one the compiler makes for a
+// type declaration (a derive's methods and statics, an enum's to_int), by member name. Made
+// signatures stay out of fnsig_map: a free fn spelled `{Type}_{member}` is a free fn there, and
+// must not take the member's place (§2.12.3).
+type DeclSigs {
+    fns: Map[Int, Int]
+    made: Map[Int, Map[Str, Int]]
+}
+let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map() }
 let mut fnsig_param_list: List[Int] = []
 // Flat side-table PARALLEL to fnsig_param_list (same index, same length): each parameter's
 // declared NAME, or "" for an intrinsic. A keyword argument names its parameter, so without
@@ -1643,11 +1650,11 @@ fn tc_is_derivable_trait(sname: Str) -> Int {
 // typecheck error, so over-strictness would reject valid programs — including
 // the compiler typechecking itself during `task regen`. When unsure: return 1.
 fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
-    // (a) user method + ALL trait-impl methods. Trait-impl methods register
-    //     under the trait-qualified key `{T}_{trait}_{m}`, so consult
-    //     the method→traits index; a bare inherent fnsig `{T}_{m}` still counts.
+    // (a) ALL trait-impl methods. Trait-impl methods register under the trait-qualified key
+    //     `{T}_{trait}_{m}`, so consult the method→traits index; a method the compiler made
+    //     for the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
     if tc_method_trait_count(tname, method) >= 1 { return 1 }
-    if lookup_fnsig("{tname}_{method}") != -1 { return 1 }
+    if tc_made_sig_named(tname, method) != -1 || tc_home_receiver_sig(tname, method) != -1 { return 1 }
     // (b) sealed synthesized Display.display() (no user fnsig).
     if method == "display" && tc_type_has_display_impl(tname) != 0 { return 1 }
     // (c) @derive-generated methods — query the annotation via the decl node.
@@ -2577,7 +2584,7 @@ fn nr_imported_owner_of(name: Str, fallback: Str) -> Str ! Diag.Report {
 // Whether `sig` is the signature of a declaration of `name` that a helper load holds.
 fn nr_sig_of_a_helper_load(name: Str, sig: Int) -> Bool {
     for c in nr_decls_by_name.get(name) ?? [] {
-        if (fnsig_by_decl.get(c) ?? -1) == sig { return nr_decl_is_a_helper_load(c) }
+        if (fnsig_decls.fns.get(c) ?? -1) == sig { return nr_decl_is_a_helper_load(c) }
     }
     false
 }
@@ -5784,7 +5791,7 @@ fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, shown: Str, d
     let by_impl = decl >= 0 && node_kind(decl) == NodeKind.ImplBlock
     let p = node_name(carrier)
     if tc_bound_trait(bnode) == "Display" {
-        let sig = if decl >= 0 && !by_impl { fnsig_by_decl.get(decl) ?? -1 } else { -1 }
+        let sig = if decl >= 0 && !by_impl { fnsig_decls.fns.get(decl) ?? -1 } else { -1 }
         let at = if sig >= 0 { tc_bound_arg_at(sig, p, node) } else { node }
         let mut dnotes: List[Str] = []
         if decl >= 0 { dnotes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: Display` at {diag_file_for_node(carrier)}:{node_line(bnode)}") }
@@ -9711,7 +9718,7 @@ fn tc_call_arg_parts(call: Int, expected: Int) -> List[ExpectedPart] {
     }
     let mut sig = -1
     let recorded = tc_call_decl_node(call)
-    if recorded >= 0 { sig = fnsig_by_decl.get(recorded) ?? -1 }
+    if recorded >= 0 { sig = fnsig_decls.fns.get(recorded) ?? -1 }
     // A trait head records the trait's declaration, which has no signature; the impl the
     // receiver picks has.
     if sig == -1 && k == NodeKind.MethodCall { sig = tc_receiver_method_sig(call) }
@@ -9820,12 +9827,14 @@ fn tc_receiver_method_sig(call: Int) -> Int {
 }
 
 // The signature method `method` of the struct or enum named `tname` resolves to: its sole
-// trait's impl, else the type's own. -1 when there is none or two traits declare it (§3c
-// rule 3).
+// trait's impl, else the one the compiler made for the type. -1 when there is none or two
+// traits declare it (§3c rule 3). Method syntax never reaches a free fn (§2.12.3).
 fn tc_type_method_sig(tname: Str, method: Str) -> Int {
     if tc_method_trait_count(tname, method) >= 2 { return -1 }
     let sole_trait = tc_method_trait_names(tname, method)
-    lookup_fnsig(if sole_trait != "" { tc_impl_method_stem(tname, sole_trait, method) } else { "{tname}_{method}" })
+    if sole_trait != "" { return lookup_fnsig(tc_impl_method_stem(tname, sole_trait, method)) }
+    let made = tc_made_sig_named(tname, method)
+    if made != -1 { made } else { tc_home_receiver_sig(tname, method) }
 }
 
 fn tc_push_tail_part(parts: List[ExpectedPart], body: Int, expected: Int) {
@@ -11681,7 +11690,7 @@ fn tc_qualified_call_fnsig(node: Int, qualifier: Str, method: Str) -> Int ! Diag
         nr_record_qualified_call(node, qualifier, method)
         nr_current_module = outer_module
     }
-    fnsig_by_decl.get(tc_call_decl_node(node)) ?? -1
+    fnsig_decls.fns.get(tc_call_decl_node(node)) ?? -1
 }
 
 // The declaration `qual.name` reaches, given what name resolution recorded for the site. The
@@ -12375,6 +12384,12 @@ fn register_intrinsic_fn_sig(key: Str, params: List[Int], ret: Int) {
 // As register_intrinsic_fn_sig, with the parameter names the spec writes. A name that
 // `names` does not give stays "".
 fn register_named_intrinsic_fn_sig(key: Str, params: List[Int], names: List[Str], ret: Int) {
+    fnsig_map.insert(key, push_undeclared_fn_sig(key, params, names, ret, false))
+}
+
+// Push a signature with no declaration, no type parameters and no effects, and answer its
+// index. The caller decides which table names it.
+fn push_undeclared_fn_sig(name: Str, params: List[Int], names: List[Str], ret: Int, made_method: Bool) -> Int {
     let start = fnsig_param_list.len()
     let mut i = 0
     while i < params.len() {
@@ -12384,8 +12399,9 @@ fn register_named_intrinsic_fn_sig(key: Str, params: List[Int], names: List[Str]
         fnsig_param_default.push(-1)
         i = i + 1
     }
-    fnsig_map.insert(key, fnsig_pool.len())
-    fnsig_pool.push(FnSigEntry { name: key, ret: ret, params_start: start, params_count: params.len(), type_params_start: fnsig_type_param_names.len(), type_params_count: 0, effects_start: fnsig_effect_names.len(), effects_count: 0, decl: -1 , made_method: false })
+    let sig = fnsig_pool.len()
+    fnsig_pool.push(FnSigEntry { name: name, ret: ret, params_start: start, params_count: params.len(), type_params_start: fnsig_type_param_names.len(), type_params_count: 0, effects_start: fnsig_effect_names.len(), effects_count: 0, decl: -1, made_method: made_method })
+    sig
 }
 
 // The bare builtins whose call is checked like a declared fn's (sections/02_syntax.md §2.20
@@ -12637,29 +12653,43 @@ fn tc_is_str_backed_enum_decl(td: Int) -> Int {
     1
 }
 
-// One synthesized-method signature, under the bare `{Type}_{method}` key both resolution
-// paths already spell — the instance path at the struct/enum receiver arm, and the static
-// path at the type-name receiver arm.
+// One synthesized-method signature of the type declared by `td`, in fnsig_decls.made, where the
+// instance path at the struct/enum receiver arm and the static path at the type-name receiver
+// arm read it. The pool name is `{Type}_{method}`, for messages only.
 //
-// Registered LAST, so anything a program says for itself wins: a key already taken by a user
-// fn (register_fn_sig inserts the bare name as well as the module-qualified one) or by a
-// trait impl (which keys `{Type}_{trait}_{method}` and is found through the method→traits
-// index) is left alone. A type that both derives and hand-writes a same-named method is a
-// duplicate-impl question, not this function's to answer.
-fn register_derive_method_sig(tname: Str, method: Str, params: List[Int], ret: Int) -> Bool {
-    register_made_sig(tname, method, params, ret, true)
+// A trait impl that gives the type the method wins (it keys `{Type}_{trait}_{method}` and is
+// found through the method→traits index), so the made one is left out. A type that both
+// derives and hand-writes a same-named method is a duplicate-impl question, not this
+// function's to answer.
+fn register_derive_method_sig(td: Int, method: Str, params: List[Int], ret: Int) -> Bool {
+    register_made_sig(td, method, params, ret, true) != -1
 }
 
 // As register_derive_method_sig; `method` is false for a static, which takes no receiver.
-fn register_made_sig(tname: Str, name: Str, params: List[Int], ret: Int, method: Bool) -> Bool {
-    let key = "{tname}_{name}"
-    if (fnsig_map.get(key) ?? -1) != -1 { return false }
-    if tc_method_trait_count(tname, name) >= 1 { return false }
-    register_intrinsic_fn_sig(key, params, ret)
-    let sig = fnsig_pool.len() - 1
-    let fs = fnsig_pool.get(sig).unwrap()
-    fnsig_pool.set(sig, FnSigEntry { name: fs.name, ret: fs.ret, params_start: fs.params_start, params_count: fs.params_count, type_params_start: fs.type_params_start, type_params_count: fs.type_params_count, effects_start: fs.effects_start, effects_count: fs.effects_count, decl: fs.decl, made_method: method })
-    true
+// Answers the new signature's index, or -1 when the type already has the member.
+fn register_made_sig(td: Int, name: Str, params: List[Int], ret: Int, method: Bool) -> Int {
+    let tname = tc_nominal_type_name(td)
+    if tc_made_sig(td, name) != -1 { return -1 }
+    if tc_method_trait_count(tname, name) >= 1 { return -1 }
+    let sig = push_undeclared_fn_sig("{tname}_{name}", params, [], ret, method)
+    let mut by_name = fnsig_decls.made.get(td) ?? Map()
+    by_name.insert(name, sig)
+    fnsig_decls.made.insert(td, by_name)
+    sig
+}
+
+// The signature the compiler made for member `name` of the type declared by `td`, or -1.
+fn tc_made_sig(td: Int, name: Str) -> Int {
+    if td < 0 { return -1 }
+    match fnsig_decls.made.get(td) {
+        Some(by_name) => by_name.get(name) ?? -1
+        None => -1
+    }
+}
+
+// As tc_made_sig, for the type a receiver or a head names by its pool name.
+fn tc_made_sig_named(tname: Str, name: Str) -> Int {
+    tc_made_sig(tc_type_decl_nodes.get(tname) ?? -1, name)
 }
 
 // A derived static (from_json, from_str) is called on the type, so no receiver names the
@@ -12667,9 +12697,10 @@ fn register_made_sig(tname: Str, name: Str, params: List[Int], ret: Int, method:
 // return-only, so every call mints a metavariable for each of them as a generic fn call does:
 // the expected type or a later use then fixes it, and a call that nothing fixes is reported as
 // under-determined rather than reaching codegen with a free type variable.
-fn register_derived_static_sig(tname: Str, method: Str, params: List[Int], ret: Int, td: Int) {
-    if !register_made_sig(tname, method, params, ret, false) { return }
-    tc_calls.derived_sig_decl.insert(fnsig_pool.len() - 1, td)
+fn register_derived_static_sig(method: Str, params: List[Int], ret: Int, td: Int) {
+    let sig = register_made_sig(td, method, params, ret, false)
+    if sig == -1 { return }
+    tc_calls.derived_sig_decl.insert(sig, td)
     let tps = node_type_params(td)
     if tps == -1 { return }
     let mut i = 0
@@ -12720,39 +12751,37 @@ fn register_derive_method_sigs(program: Int) {
     let mut i = 0
     while i < sublist_length(types_sl) {
         let td = sublist_get(types_sl, i)
-        // By the declaration's pool name: its spelling may be a namesake's or a builtin's.
-        let tname = tc_nominal_type_name(td)
         let ttid = tc_decl_tid(td)
         if ttid != -1 {
             let self_t = derive_self_tid(td, ttid)
             if tc_decl_derives(td, "Serialize") != 0 {
-                register_derive_method_sig(tname, "to_json", [ttid], derived_to_json_tid())
+                register_derive_method_sig(td, "to_json", [ttid], derived_to_json_tid())
             }
             if tc_decl_derives(td, "Deserialize") != 0 {
-                register_derived_static_sig(tname, "from_json", [derived_from_json_input_tid()], make_result_type(self_t, derived_from_json_err_tid()), td)
+                register_derived_static_sig("from_json", [derived_from_json_input_tid()], make_result_type(self_t, derived_from_json_err_tid()), td)
             }
             if tc_decl_derives(td, "Clone") != 0 {
-                register_derive_method_sig(tname, "clone", [ttid], self_t)
+                register_derive_method_sig(td, "clone", [ttid], self_t)
             }
             if tc_decl_derives(td, "Debug") != 0 {
-                register_derive_method_sig(tname, "debug", [ttid], TYPE_STR)
+                register_derive_method_sig(td, "debug", [ttid], TYPE_STR)
             }
             if tc_decl_derives(td, "Eq") != 0 {
-                register_derive_method_sig(tname, "eq", [ttid, ttid], TYPE_BOOL)
+                register_derive_method_sig(td, "eq", [ttid, ttid], TYPE_BOOL)
             }
             if tc_decl_derives(td, "Ord") != 0 && ordering_t != -1 {
-                register_derive_method_sig(tname, "cmp", [ttid, ttid], ordering_t)
+                register_derive_method_sig(td, "cmp", [ttid, ttid], ordering_t)
             }
             if tc_decl_derives(td, "Hash") != 0 {
-                register_derive_method_sig(tname, "hash", [ttid], TYPE_U64)
+                register_derive_method_sig(td, "hash", [ttid], TYPE_U64)
             }
             // Every enum crosses to Int by its tag (section 3), whatever its variants carry.
             if type_kind(ttid) == TyKind.Enum {
-                register_derive_method_sig(tname, "to_int", [ttid], TYPE_INT)
+                register_derive_method_sig(td, "to_int", [ttid], TYPE_INT)
             }
             if tc_is_str_backed_enum_decl(td) != 0 {
-                register_derive_method_sig(tname, "to_str", [ttid], TYPE_STR)
-                register_derived_static_sig(tname, "from_str", [TYPE_STR], make_option_type(self_t), td)
+                register_derive_method_sig(td, "to_str", [ttid], TYPE_STR)
+                register_derived_static_sig("from_str", [TYPE_STR], make_option_type(self_t), td)
             }
         }
         i = i + 1
@@ -20472,7 +20501,7 @@ fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.R
 
     let sig_idx = fnsig_pool.len()
     fnsig_map.insert(name, sig_idx)
-    fnsig_by_decl.insert(fn_node, sig_idx)
+    fnsig_decls.fns.insert(fn_node, sig_idx)
     let fn_mod = node_module(fn_node)
     if fn_mod != "" {
         nr_module_names_of(fn_mod).sigs.insert(name, sig_idx)
@@ -22006,7 +22035,7 @@ fn effects_annotation_spelling(ann: Int, one_line: Bool) -> Str {
 // The decl is not a walked body, so its own @allow is entered here.
 fn tc_warn_zero_arg_pure_foreign(fn_node: Int, name: Str) ! Diag.Report {
     if node_empty_row_line(fn_node) == -1 { return }
-    let sig = fnsig_by_decl.get(fn_node) ?? -1
+    let sig = fnsig_decls.fns.get(fn_node) ?? -1
     if sig == -1 { return }
     let entry = fnsig_pool.get(sig).unwrap()
     if entry.params_count > 0 { return }
@@ -22284,7 +22313,7 @@ fn tc_check_ffi_signature_types(fn_node: Int) ! Diag.Report {
                 ["`@trusted` does not cover this error, and `@allow` does not suppress it"])
         }
     }
-    let sig = fnsig_by_decl.get(fn_node) ?? -1
+    let sig = fnsig_decls.fns.get(fn_node) ?? -1
     if sig == -1 { return }
     let entry = fnsig_pool.get(sig).unwrap()
     let params = node_params(fn_node)
@@ -22831,10 +22860,11 @@ fn tc_static_head(written: Str) -> StaticHead {
     let alias = tc_alias_decl_of_written(q)
     if alias == -1 {
         // A renamed import, or a namesake whose pool name carries its module, is the declared
-        // type under another spelling, and that type's own name owns the call.
+        // type under another spelling, and that type's own name owns the call. A declared head
+        // keeps its declaration, so the call reads only the declaring module (§2.12.3).
         let named = tc_head_decl_tid(q)
         let decl = tc_tid_decl_node(named)
-        if decl < 0 || tc_type_name(named) == q { return StaticHead { owner: q, alias: -1, decl: -1, builtin: false, inst: -1 } }
+        if decl < 0 { return StaticHead { owner: q, alias: -1, decl: -1, builtin: false, inst: -1 } }
         return StaticHead { owner: tc_type_name(named), alias: -1, decl: decl, builtin: false, inst: -1 }
     }
     let target = tc_head_decl_tid(q)
@@ -22954,32 +22984,44 @@ pub fn tc_static_head_binders(node: Int) -> List[Int] ! State {
 }
 
 // The function that a call `Head.method` names by the target's name. §2.12.3 lets only the
-// module that declares a type add to its namespace, so only that module's function counts. A
-// signature with no declaration is one the compiler makes for the type, such as a derived
-// method. The name is the declaration's own, because the pool name of a namesake carries its
-// module.
+// module that declares a type add to its namespace, so only that module's function counts,
+// and the caller checks that it is pub. The declaring module's own function comes first, then
+// the one the compiler makes for the declaration, such as a derived method. The name is the
+// declaration's own, because the pool name of a namesake carries its module.
 fn tc_static_head_sig(head: StaticHead, method: Str) -> Int {
     if head.decl < 0 { return tc_undeclared_static_sig(head, method) }
-    let home = node_module(head.decl)
-    let name = "{node_name(head.decl)}_{method}"
+    let own = tc_home_scoped_sig(head.decl, method)
+    if own != -1 { own } else { tc_made_sig(head.decl, method) }
+}
+
+// The function `{T}_{method}` that the module declaring `td` declares, or -1. No other module
+// adds to a type's namespace (§2.12.3).
+fn tc_home_scoped_sig(td: Int, method: Str) -> Int {
+    let home = node_module(td)
+    let name = "{node_name(td)}_{method}"
     let own = match nr_module_names.get(home) {
         Some(r) => r.sigs.get(name) ?? -1
         None => -1
     }
     let sig = if own == -1 { fnsig_map.get(name) ?? -1 } else { own }
-    let pool = tc_nominal_type_name(head.decl)
-    if pool != node_name(head.decl) {
-        // A signature the compiler makes for the declaration, such as a derive's, is keyed by
-        // its pool name. One made under the bare spelling is another type's: the builtin's, or
-        // the main file's namesake.
-        let made = fnsig_map.get("{pool}_{method}") ?? -1
-        if made != -1 { return made }
-        if sig != -1 && fnsig_pool.get(sig).unwrap().decl < 0 { return -1 }
-    }
     if sig == -1 { return -1 }
     let fdecl = fnsig_pool.get(sig).unwrap().decl
-    if fdecl >= 0 && !tc_same_module(node_module(fdecl), home) { return -1 }
-    sig
+    if fdecl >= 0 && tc_same_module(node_module(fdecl), home) { sig } else { -1 }
+}
+
+// The function that method syntax `x.method()` reaches on a std type `tname`: the pub
+// `{T}_{method}` of the std module that declares T, whose first parameter is T. §2.12.3 gives
+// method syntax no free function, so this holds only for std types (lib/std/time.bl declares
+// Duration's and Instant's methods this way) until they move to traits. A user module's key
+// never starts with std_ (tc_module_key_for_path).
+fn tc_home_receiver_sig(tname: Str, method: Str) -> Int {
+    let td = tc_type_decl_nodes.get(tname) ?? -1
+    if td < 0 || !node_module(td).starts_with("std_") { return -1 }
+    let sig = tc_home_scoped_sig(td, method)
+    if sig == -1 { return -1 }
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.params_count == 0 || fs.decl < 0 || node_is_pub(fs.decl) != 1 { return -1 }
+    if tc_tid_decl_node(fnsig_param_list.get(fs.params_start).unwrap()) == td { sig } else { -1 }
 }
 
 // The static `{owner}_{method}` of a head with no declaration. A function that a module
@@ -24830,7 +24872,7 @@ fn init_types() ! TypeCheck.Register {
     evar_slots_by_name.clear()
     evfield_pool.clear()
     fnsig_pool.clear()
-    fnsig_by_decl.clear()
+    fnsig_decls = DeclSigs { fns: Map(), made: Map() }
     fnsig_map.clear()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).sigs.clear()
@@ -29109,13 +29151,13 @@ fn tc_aliased_callee_decl(written: Str) -> Int {
 // module's own namesake first.
 fn tc_bare_callee_sig(written: Str) -> Int {
     let aliased = tc_aliased_callee_decl(written)
-    if aliased >= 0 { return fnsig_by_decl.get(aliased) ?? -1 }
+    if aliased >= 0 { return fnsig_decls.fns.get(aliased) ?? -1 }
     // The function table holds the last function registered under a spelling, from any
     // module, so a generic function of a wholly imported module could stand in for this
     // module's own function or the item it selects.
     let decl = nr_resolve_bare_call_decl(written, nr_current_module)
     if decl >= 0 {
-        match fnsig_by_decl.get(decl) {
+        match fnsig_decls.fns.get(decl) {
             Some(sig) => return sig
             None => {}
         }
@@ -29130,7 +29172,7 @@ fn tc_bare_callee_sig(written: Str) -> Int {
 // A call site inside a generic instance reads a callee's answer here: the callee's own
 // annotation node belongs to no instance, so no instance holds a type for it.
 pub fn tc_decl_ret_tid(decl: Int) -> Int ! State {
-    match fnsig_by_decl.get(decl) {
+    match fnsig_decls.fns.get(decl) {
         Some(idx) => fnsig_pool.get(idx).unwrap().ret
         None => -1
     }
@@ -29139,7 +29181,7 @@ pub fn tc_decl_ret_tid(decl: Int) -> Int ! State {
 // The signature a declaration carries: its own, or for a trait's method the one a call
 // through a bound reads. -1 for a node that registered none.
 fn tc_decl_sig(decl: Int) -> Int {
-    let own = fnsig_by_decl.get(decl) ?? -1
+    let own = fnsig_decls.fns.get(decl) ?? -1
     if own >= 0 { return own }
     for tm in tc_tmsig_pool {
         if fnsig_pool.get(tm.sig).unwrap().decl == decl { return tm.sig }
@@ -35777,7 +35819,7 @@ fn tc_static_names(head: StaticHead) -> List[Str] {
 fn tc_made_method_sig(subject: Int, name: Str) -> Int {
     let decl = if subject >= 0 { tc_tid_decl_node(subject) } else { -1 }
     if decl < 0 { return -1 }
-    let sig = lookup_fnsig("{tc_nominal_type_name(decl)}_{name}")
+    let sig = tc_made_sig(decl, name)
     if sig != -1 && fnsig_pool.get(sig).unwrap().made_method { sig } else { -1 }
 }
 
@@ -45807,7 +45849,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 } else {
                     nr_note_fn_value_decl(node, qual_hit)
                     if tc_fn_value_decl_node(node) >= 0 {
-                        match fnsig_by_decl.get(qual_hit) {
+                        match fnsig_decls.fns.get(qual_hit) {
                             Some(sig) => return tc_fn_value_type(node, sig)
                             None => {}
                         }
@@ -47409,7 +47451,7 @@ fn tc_type_has_get(tid: Int) -> Bool {
     let k = type_kind(tid)
     if k != TyKind.Struct && k != TyKind.Enum { return false }
     let tname = ty_pool.get(tid).unwrap().name
-    tc_method_trait_count(tname, "get") >= 1 || lookup_fnsig("{tname}_get") != -1
+    tc_method_trait_count(tname, "get") >= 1
 }
 
 // The element type `.get` answers an Option of on a List, Map or Bytes, or -1.
@@ -48484,7 +48526,7 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
     // it, so the body reads the signature its own declaration made: the overlap is reported once
     // and does not also read as a wrong return type in the earlier impl.
     let sig = if tc_current_method_sig_key != "" {
-        fnsig_by_decl.get(fn_node) ?? lookup_fnsig(tc_current_method_sig_key)
+        fnsig_decls.fns.get(fn_node) ?? lookup_fnsig(tc_current_method_sig_key)
     } else {
         lookup_fnsig(fn_name)
     }
@@ -49995,7 +50037,7 @@ fn tc_tm_row_why(node: Int, f: ReachedCall) -> Str ! TypeCheck.Resolve, Diag.Rep
 // The declared row of `decl`, with `_` read off these binds.
 fn tc_tm_decl_row(decl: Int, binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
-    let idx = fnsig_by_decl.get(decl) ?? -1
+    let idx = fnsig_decls.fns.get(decl) ?? -1
     if idx < 0 { return tc_er_fn_row(decl) }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut i = 0
@@ -50291,7 +50333,7 @@ fn tc_tm_touch_closures(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[S
 // result type of the call, which an annotation can fix. A caller's binders in the types the call
 // gives are read off its binds.
 fn tc_tm_value_binds(value: Int, fndef: Int) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
-    let idx = fnsig_by_decl.get(fndef) ?? -1
+    let idx = fnsig_decls.fns.get(fndef) ?? -1
     if idx < 0 { return Map() }
     let mut out: Map[Str, Int] = Map()
     for (k, v) in tc_er_fn_value_binds(value, fnsig_pool.get(idx).unwrap()) { out.insert(k, tc_resolve(v)) }
@@ -50300,7 +50342,7 @@ fn tc_tm_value_binds(value: Int, fndef: Int) -> Map[Str, Int] ! TypeCheck.Resolv
 
 fn tc_tm_callback_binds(call: Int, fndef: Int, binds: Map[Str, Int]) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
     let mut out: Map[Str, Int] = Map()
-    let idx = fnsig_by_decl.get(fndef) ?? -1
+    let idx = fnsig_decls.fns.get(fndef) ?? -1
     if idx < 0 { return out }
     if node_kind(call) == NodeKind.Call {
         for (k, v) in tc_er_call_binds(call, fndef) { out.insert(k, tc_resolve(substitute_typevar_tid(v, binds))) }
@@ -50350,7 +50392,7 @@ fn tc_tm_fold_init(call: Int) -> Int {
 // nothing either, but its own error stands, so it says nothing of the row.
 fn tc_tm_callback_row(call: Int, fndef: Int, binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut row = tc_tm_decl_row(fndef, binds)
-    let idx = fnsig_by_decl.get(fndef) ?? -1
+    let idx = fnsig_decls.fns.get(fndef) ?? -1
     if idx < 0 || row.contains("_") { return row }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut wild = false
@@ -53436,8 +53478,10 @@ fn tc_float_const_names() -> List[Str] {
     ["PI", "E", "INF", "NAN", "MAX", "EPSILON", "MIN_POSITIVE"]
 }
 
+// Whether a call `owner.name(...)` reaches a function of the type's namespace: the type's own
+// (through its declaring module, §2.12.3) or a trait impl's.
 fn tc_static_method_named(owner: Str, name: Str) -> Bool {
-    lookup_fnsig("{owner}_{name}") != -1 || nr_has_impl_method(owner, name) != 0
+    tc_static_head_sig(tc_static_head(owner), name) != -1 || nr_has_impl_method(owner, name) != 0
 }
 
 fn tc_report_no_such_variant_value(node: Int, owner: VariantOwner, qual: Str, name: Str, form: Int) ! Diag.Report {
@@ -56629,7 +56673,7 @@ fn tc_one_param_carrier_named(call: Int, n: Int) -> Str {
 fn tc_call_literal_reaches_its_one_binder(call: Int, n: Int) -> Bool {
     let decl = tc_call_decl_node(call)
     if decl == -1 || node_kind(decl) != NodeKind.FnDef || tc_own_type_param_count(decl) != 1 { return false }
-    let sig = fnsig_by_decl.get(decl) ?? -1
+    let sig = fnsig_decls.fns.get(decl) ?? -1
     if sig == -1 { return false }
     let fs = fnsig_pool.get(sig).unwrap()
     let tp = sublist_get(node_type_params(decl), 0)
@@ -57711,7 +57755,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             // The site's spelling of a core type can be an alias (`CoreBytes.from_str`); the
             // call recorded the type it named.
             if tc_calls.builtin_heads.contains(node) { return CallReach.Builtin }
-            if owner != "" && tc_derived_static_sig(owner, method) >= 0 { return CallReach.Derived }
+            if owner != "" && tc_made_sig_named(owner, method) >= 0 { return CallReach.Derived }
             // A conversion with no declaration yet takes its impl at each instance of a generic
             // body (`X.from(x)`, x: T), and runs what its compiler-known trait declares.
             let conv = tc_conversion_trait_of(method)
@@ -57759,18 +57803,9 @@ fn tc_call_builds_variant(node: Int, name: Str) -> Bool ! TypeCheck.Resolve {
     t == TyKind.Enum || t == TyKind.Option || t == TyKind.Result
 }
 
-// The signature a derive registered for `method` on a struct or an enum, or -1. A derive
-// registers under the type's own key with no declaration.
+// The signature the compiler made for `method` on a struct or an enum, or -1.
 fn tc_derived_sig(recv: Int, method: Str) -> Int {
-    let k = type_kind(recv)
-    if k != TyKind.Struct && k != TyKind.Enum { return -1 }
-    tc_derived_static_sig(ty_pool.get(recv).unwrap().name, method)
-}
-
-fn tc_derived_static_sig(owner: Str, method: Str) -> Int {
-    let sig = lookup_fnsig("{owner}_{method}")
-    if sig == -1 || fnsig_pool.get(sig).unwrap().decl >= 0 { return -1 }
-    sig
+    tc_made_sig(tc_tid_decl_node(recv), method)
 }
 
 // The declared row a call runs: the impl's for a concrete receiver, the trait method's for a
@@ -57909,7 +57944,7 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
 // Charge `node` with the signature row of `decl`, called directly when `value` is -1, or run
 // through the fn value `value`, whose type gives the type arguments of a `_`.
 fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwner, decl: Int, value: Int) ! TypeCheck.Resolve, Diag.Report {
-    let idx = fnsig_by_decl.get(decl) ?? -1
+    let idx = fnsig_decls.fns.get(decl) ?? -1
     if idx < 0 { return }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut i = 0
@@ -58215,7 +58250,7 @@ fn tc_er_wild_methods(traits: Str) -> List[Int] {
 // is for the instance that runs. An impl's binders come from the receiver.
 fn tc_er_call_binds(node: Int, decl: Int) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
     let mut binds: Map[Str, Int] = Map()
-    let idx = fnsig_by_decl.get(decl) ?? -1
+    let idx = fnsig_decls.fns.get(decl) ?? -1
     if idx < 0 { return binds }
     let fs = fnsig_pool.get(idx).unwrap()
     let params_sl = node_params(decl)
@@ -58533,7 +58568,7 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
         let mn = node_name(m)
         // The with runs only the methods of the trait the impl is for.
         let runs = if closeable { mn == "close" } else { mn == "enter" || mn == "exit" }
-        let idx = if runs { fnsig_by_decl.get(m) ?? -1 } else { -1 }
+        let idx = if runs { fnsig_decls.fns.get(m) ?? -1 } else { -1 }
         if idx >= 0 {
             let fs = fnsig_pool.get(idx).unwrap()
             // A `_` in the impl's own row is what its binders' impls run for this instance.
@@ -59684,7 +59719,7 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
     tc_calls.fn_row_atoms_open.insert(node)
     let mut row: List[Str] = []
     if node_kind(node) == NodeKind.FnDef {
-        let idx = fnsig_by_decl.get(node) ?? -1
+        let idx = fnsig_decls.fns.get(node) ?? -1
         if idx < 0 { row.push(FR_ROW_UNKNOWN) }
         if idx >= 0 {
             let fs = fnsig_pool.get(idx).unwrap()
