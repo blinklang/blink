@@ -9,7 +9,7 @@ import layout.{tid_has_c_shape}
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
-    node_written_span, node_type_marks, node_row_span, type_bare_row_owner, is_fn_type_ann, TYPE_MARK_GROUPED, node_row_prev, type_ann_is_unit, effect_derived_ops, effect_ops, effect_decl_ops, node_load_rank, parser_load_order_moved, parser_live_ranges,
+    node_written_span, node_type_marks, node_row_span, type_bare_row_owner, is_fn_type_ann, TYPE_MARK_GROUPED, node_row_prev, type_ann_is_unit, effect_derived_ops, effect_ops, effect_decl_ops, effect_decl_op_named, node_load_rank, parser_load_order_moved, parser_live_ranges,
     ann_str_val, positional_str_arg, positional_str_arg_count, impl_provided_by_closeable, closeable_impl_of, sublist_remove_members, get_annotation, is_foreign_binding, is_handle_type, runtime_handle_annotation, get_str_named_arg, has_annotation, is_literal_string_part,
     node_args, node_assoc_types, node_arms, node_body, node_captures, node_col, node_condition,
     node_effects, node_elements, node_else_body, node_end, node_fields, node_for_binder, node_guard,
@@ -3054,11 +3054,6 @@ pub fn tc_tid_binder(tid0: Int) -> Int ! State {
     let e = ty_pool.get(t).unwrap()
     if e.kind != TyKind.Typevar { return NO_BINDER_NODE }
     e.inner1
-}
-
-// True when a name with no dot names a built-in effect root or a declared effect.
-fn tc_is_undotted_effect_name(name: Str) -> Bool {
-    tc_builtin_effect_children_here(name).is_some() || tc_effect_decl_named(name) != -1
 }
 
 // `pub` FOR THE TEST ONLY — see make_option_type above.
@@ -14296,7 +14291,7 @@ fn tc_user_clause_header(he: Int, op: Str) -> Option[ClauseHeader] ! TypeCheck.R
     if ed == -1 { return None }
     let opd = handler_clause_op(ed, eff, root, op)
     if opd == -1 { return None }
-    let sig_idx = lookup_fnsig(tc_ue_op_key(ed, op))
+    let sig_idx = fnsig_decls.fns.get(opd) ?? -1
     if sig_idx == -1 { return None }
     let mut names: List[Str] = []
     let params = node_params(opd)
@@ -25545,21 +25540,18 @@ fn register_ue_handle(name: Str, ed: Int) {
     tc_ue.handles.push(UeHandle { handle: name, decl: ed })
 }
 
-// Register one fnsig per effect operation, keyed `{handle}.{op}` — the same
-// key the call site spells, and the same handle (`str_to_lower(effect name)`) both sides
-// already agree on. Ops live only under a sub-effect: `parse_effect_decl` (parser.bl:1554)
-// demands `effect` for every member of the outer body, so `node_elements(ed)` ->
-// `node_methods(child)` is the whole set, exactly the walk codegen makes at
-// codegen.bl:750-760 to fill its UeMethod registry.
+// Register one fnsig per effect operation, filed by the op's declaration only (tc_ue_op_sig
+// reads it back). A key the call site spells, such as `trace.log`, would let a user effect take
+// the signature of a built-in namespace call. Ops live only under a sub-effect:
+// `parse_effect_decl` demands `effect` for every member of the outer body, so
+// `effect_decl_ops` is the whole set.
 //
 // An op node is a real `NodeKind.FnDef` (`parse_effect_op_sig`, parser.bl:1516) carrying
-// params, `return_type` and the whole `type_ann` tree, so `register_fn_sig` types it with
+// params, `return_type` and the whole `type_ann` tree, so `build_fn_sig` types it with
 // no special case — which is the point: codegen needs EIGHT flat return fields for the
 // same information because `Result[Option[Row], DBError]` is depth 2, and one tid holds it.
 //
-// The name is swapped for the qualified key and restored, as the impl-method path does at
-// tc_infer_program; registering under the bare op name would collide with any free function
-// of that name. Annotation validation is suppressed: the op's types are validated where the
+// Annotation validation is suppressed: the op's types are validated where the
 // effect is DECLARED, and a consuming module that never selectively imported `Row` must not
 // be told about it here (the same reason tc_record_impl_recv_tid suppresses it).
 // An effect operation has no body, so the stamp the body path makes at its param and return
@@ -25628,10 +25620,14 @@ fn tc_check_effect_op_names(ed: Int) ! Diag.Report {
     }
 }
 
-// The key the signature of operation `op` of the effect `ed` registers under: the handle the
-// call site spells, made the effect's ident (tc_effect_ident) when two modules declare its name.
-fn tc_ue_op_key(ed: Int, op: Str) -> Str {
-    "{str_to_lower(tc_effect_ident(ed))}.{op}"
+// The signature of the operation `name` of the user effect `ed`, or -1 when it declares none.
+// An op's signature is filed by its declaration, so a user effect can never take the key of a
+// built-in namespace call such as `trace.log`. Op names are unique per root effect.
+fn tc_ue_op_sig(ed: Int, name: Str) -> Int {
+    if ed == -1 { return -1 }
+    let op = effect_decl_op_named(ed, name)
+    if op == -1 { return -1 }
+    fnsig_decls.fns.get(op) ?? -1
 }
 
 fn register_ue_op_sigs(ed: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
@@ -25649,12 +25645,9 @@ fn register_ue_op_sigs(ed: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Re
             let mut oi = 0
             while oi < sublist_length(ops_sl) {
                 let op = sublist_get(ops_sl, oi)
-                let op_name = node_name(op)
-                node_set_name(op, tc_ue_op_key(ed, op_name))
                 tc_ue.op_root.insert(op, ed)
-                register_fn_sig(op)
+                let _ = build_fn_sig(op, "{str_to_lower(tc_effect_ident(ed))}.{node_name(op)}")
                 publish_ue_op_tids(op)
-                node_set_name(op, op_name)
                 oi = oi + 1
             }
         }
@@ -25881,8 +25874,8 @@ fn tc_report_unknown_ue_op(node: Int, handle: Str, ed: Int, method: Str) -> Int 
 // own members. Asking must not count as a read of a binding, or the unused-variable warnings
 // would go silent.
 fn nr_names_ue_handle(name: Str) -> Bool {
-    if is_user_effect_handle_name(name) == 0 { return false }
     if is_builtin_namespace(name) != 0 { return false }
+    if is_user_effect_handle_name(name) == 0 { return false }
     if nr_qualifier_module_here(name) != "" && !nr_fn_reserves_ue_handle(name) { return false }
     nr_has_binding(name) == 0
 }
@@ -25925,11 +25918,15 @@ fn nr_receiver_role(call: Int, x: Str) -> Option[Receiver] {
     if x == "default" { return None }
     let module = nr_qualifier_module_here(x)
     let namespace = is_builtin_namespace(x) != 0
-    let user_handle = is_user_effect_handle_name(x) != 0 && !namespace
+    let user_handle = !namespace && is_user_effect_handle_name(x) != 0
     if module == "" && !user_handle && !namespace { return None }
     if nr_top_index(x) != -1 && !nr_namespace_binding_out_of_scope(x) { return Some(Receiver.Value) }
     // A type parameter hides a module of its spelling, and only typecheck knows its bounds.
     if tc_name_is_tparam_in_scope(x) != 0 { return None }
+    // A user effect whose handle is a built-in namespace's spelling: which of the two answers
+    // goes by the effects available at the site, which a `with` of a handler value can change,
+    // so inference decides.
+    if namespace && module == "" && tc_ue_handle_declared(x) { return None }
     let method = node_method(call)
     if user_handle {
         if module == "" || !nr_row_decides_site() { return None }
@@ -25949,7 +25946,7 @@ fn nr_receiver_role(call: Int, x: Str) -> Option[Receiver] {
 // Whether an effect that has the handle `handle` here declares the operation `method`.
 fn nr_ue_handle_has_op(handle: Str, method: Str) -> Bool {
     for ed in tc_ue_handle_decls_here(handle) {
-        if tc_ue_op_named(effect_decl_ops(ed), method) >= 0 { return true }
+        if effect_decl_op_named(ed, method) >= 0 { return true }
     }
     false
 }
@@ -26036,7 +26033,7 @@ fn tc_available_user_effects() -> List[Int] {
 fn tc_ue_handle_decls_here(handle: Str) -> List[Int] {
     let mut named: List[Int] = []
     for h in tc_ue.handles {
-        if h.handle == handle { named.push(h.decl) }
+        if h.handle == handle && tc_ue_handle_reaches(h.decl, handle) { named.push(h.decl) }
     }
     if named.len() <= 1 { return named }
     let available = tc_available_user_effects()
@@ -26515,7 +26512,7 @@ fn nr_resolve_default_receiver(call: Int, obj: Int) {
     tc_publish_node_tid(obj, make_handler_type(root))
     let ed = tc_effect_decl_named(root)
     if ed == -1 { return }
-    let sig = lookup_fnsig(tc_ue_op_key(ed, node_method(call)))
+    let sig = tc_ue_op_sig(ed, node_method(call))
     if sig != -1 { nr_note_call_decl(call, fnsig_pool.get(sig).unwrap().decl) }
 }
 
@@ -26539,14 +26536,13 @@ fn tc_infer_default_perform(call: Int, root: Str, method: Str) -> Int ! TypeChec
         tc_method_calls.hard.insert(call, 1)
         return tc_error_recovery_tid()
     }
-    let key = if user { tc_ue_op_key(ed, method) } else { builtin_handler_op_key(root, method) }
-    let sig = if user { lookup_fnsig(key) } else { builtin_handler_op_sig(root, method) }
+    let sig = if user { tc_ue_op_sig(ed, method) } else { builtin_handler_op_sig(root, method) }
     if sig == -1 {
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "effect `{tc_effect_spelling_in(root, nr_current_module)}` has no operation `{method}`", call, "")
         tc_method_calls.hard.insert(call, 1)
         return tc_error_recovery_tid()
     }
-    let shown = if user { "{str_to_lower(node_name(ed))}.{method}" } else { key }
+    let shown = if user { "{str_to_lower(node_name(ed))}.{method}" } else { builtin_handler_op_key(root, method) }
     let _ = check_arg_shapes(shown, sig, node_args(call), 0, call)
     fnsig_pool.get(sig).unwrap().ret
 }
@@ -26898,9 +26894,25 @@ fn builtin_sub_effects_written(rows: List[BuiltinHandlerOp], root: Str, implemen
 
 pub fn is_user_effect_handle_name(name: Str) -> Int ! State {
     for h in tc_ue.handles {
-        if h.handle == name { return 1 }
+        if h.handle == name && tc_ue_handle_reaches(h.decl, name) { return 1 }
     }
     0
+}
+
+// Whether a user effect anywhere in the program has the handle `handle`.
+fn tc_ue_handle_declared(handle: Str) -> Bool {
+    for h in tc_ue.handles {
+        if h.handle == handle { return true }
+    }
+    false
+}
+
+// A handle spelled like a built-in namespace (`trace`, `ffi`) means the user effect `ed` only
+// when the module reaches that effect or it is available at the site; else the built-in
+// answers, so an effect another module declares never takes the call away from it.
+fn tc_ue_handle_reaches(ed: Int, handle: Str) -> Bool {
+    if is_builtin_namespace(handle) == 0 { return true }
+    tc_effect_reached_from(ed, nr_current_module) || tc_available_user_effects().contains(ed)
 }
 
 // ── PartialHandler (W0545) ──────────────────────────────────────────
@@ -27282,28 +27294,68 @@ fn tc_effect_spelling_in(name: Str, reader: Str) -> Str {
     // An ident spells as the declared name it carries.
     let root = node_name(ed)
     let rest = name.byte_slice(ident.byte_len(), name.byte_len())
-    // A reserved root (§4.3) takes its bare name in every file; `Arena` is not reserved (§5.2).
-    if reserved_effect_root_of(root) == root { return "{root}{rest}" }
     let emod = node_module(ed)
-    // No file imports the program's own file, so only its bare name reaches its effects.
-    if reader == "" || emod == reader || tc_module_key_is_main(emod) != 0 { return "{root}{rest}" }
-    let idx = nr_module_import_index(reader)
-    // A selective import binds the bare name, or the alias that replaces it in the file.
-    let mut bound: List[Str] = [root]
-    for k in idx.keys().sort() { if k != root { bound.push(k) } }
-    for k in bound {
-        for b in idx.get(k) ?? [] {
-            if b.member != "" && nr_effect_decl_in_module(b.source_mod, b.member, 0) == ed { return "{k}{rest}" }
-        }
+    // No file imports the program's own file, so only its bare name reaches its effects. That
+    // is a spelling, not a reach: another module still does not reach them.
+    if reader == "" || tc_module_key_is_main(emod) != 0 { return "{root}{rest}" }
+    let reached = tc_effect_reach_spelling(ed, reader)
+    if reached != "" { return "{reached}{rest}" }
+    "{tc_get_dotted_module_path(emod)}.{root}{rest}"
+}
+
+// Whether the module `reader` reaches the effect `ed` (§4.12). One rule gives both this and the
+// spelling a diagnostic offers, so a handle never reaches an effect the help would not name.
+fn tc_effect_reached_from(ed: Int, reader: Str) -> Bool {
+    tc_effect_reach_spelling(ed, reader) != ""
+}
+
+// Whether one of the import entries `binds` binds the effect `ed` by name.
+fn tc_binds_effect(binds: List[ImportBinding], ed: Int) -> Bool {
+    for b in binds {
+        if b.member != "" && nr_effect_decl_in_module(b.source_mod, b.member, 0) == ed { return true }
     }
-    let q = nr_qualifier_of_module_in(emod, reader)
-    if q != "" { return "{q}.{root}{rest}" }
-    // A module the file imports may re-export the effect.
+    false
+}
+
+// The name a selective import of `reader` binds the effect `ed` to, or "": its declared name
+// first, else the first alias in name order, so the spelling does not depend on map order.
+fn tc_effect_selective_name(ed: Int, reader: Str) -> Str {
+    let root = node_name(ed)
+    let idx = nr_module_import_index(reader)
+    if tc_binds_effect(idx.get(root) ?? [], ed) { return root }
+    for k in idx.keys().sort() {
+        if tc_binds_effect(idx.get(k) ?? [], ed) { return k }
+    }
+    ""
+}
+
+// The first qualifier, in name order, of an import of `reader` whose module re-exports the
+// effect `ed`, or "".
+fn tc_effect_reexport_qualifier(ed: Int, reader: Str) -> Str {
     let quals = nr_module_imports_built(reader).qualifiers
     for k in quals.keys().sort() {
-        if nr_effect_decl_in_module(quals.get(k) ?? "", root, 0) == ed { return "{k}.{root}{rest}" }
+        if nr_effect_decl_in_module(quals.get(k) ?? "", node_name(ed), 0) == ed { return k }
     }
-    "{tc_get_dotted_module_path(emod)}.{root}{rest}"
+    ""
+}
+
+// The name `reader` reaches the effect `ed` by, or "" when it does not reach it: the bare name
+// of its own or a reserved effect, the name a selective import binds, else a qualified name.
+fn tc_effect_reach_spelling(ed: Int, reader: Str) -> Str {
+    let root = node_name(ed)
+    // A reserved root (§4.3) takes its bare name in every file; `Arena` is not reserved (§5.2).
+    if reserved_effect_root_of(root) == root { return root }
+    let emod = node_module(ed)
+    if emod == reader { return root }
+    // A selective import binds the bare name, or the alias that replaces it in the file.
+    let bound = tc_effect_selective_name(ed, reader)
+    if bound != "" { return bound }
+    let q = nr_qualifier_of_module_in(emod, reader)
+    if q != "" { return "{q}.{root}" }
+    // A module the file imports may re-export the effect.
+    let rq = tc_effect_reexport_qualifier(ed, reader)
+    if rq != "" { return "{rq}.{root}" }
+    ""
 }
 
 // The declared name and sub-effect path of the effect `spelling` names in the module under
@@ -27397,12 +27449,8 @@ fn tc_effect_context_spelling(name: Str, reader: Str) -> Str {
     let module = name.byte_slice(at + 1, name.byte_len())
     let decl = nr_effect_decl_in_module(module, root, 0)
     if decl == -1 || module == reader { return root }
-    let idx = nr_module_import_index(reader)
-    for k in idx.keys().sort() {
-        for b in idx.get(k) ?? [] {
-            if b.member != "" && nr_effect_decl_in_module(b.source_mod, b.member, 0) == decl { return k }
-        }
-    }
+    let bound = tc_effect_selective_name(decl, reader)
+    if bound != "" { return bound }
     let q = nr_qualifier_of_module_in(module, reader)
     if q != "" { return "{q}.{root}" }
     // No file imports the program's own file, so its effect has no other spelling.
@@ -36530,7 +36578,9 @@ fn tc_names_row_spill(item: Int) -> Bool {
     name.contains(".") || nr_names_effect(name)
 }
 
-// Whether `name` names an effect here, with no report: the row check reads the name first.
+// Whether `name` reads as an effect, with no report: the row check reads the name first, and
+// reports an effect this module does not reach. So a declared effect anywhere counts here, and a
+// spilled `Log` gets the parenthesized-row fix before its E0538.
 fn nr_names_effect(name: Str) -> Bool {
     if name == "_" || name == "FFI" { return true }
     match name.byte_index_of(".", 0) {
@@ -36544,7 +36594,7 @@ fn nr_names_effect(name: Str) -> Bool {
                 None => false
             }
         }
-        None => tc_is_undotted_effect_name(name) || tc_effect_decl_here(name) != -1
+        None => tc_builtin_effect_children_here(name).is_some() || tc_effect_decl_named(name) != -1 || tc_effect_name_shared(name)
     }
 }
 
@@ -37478,34 +37528,38 @@ fn nr_check_effect_row(fn_node: Int) ! TypeCheck.Resolve, Diag.Report {
     }
 }
 
-// A row entry is checked, then recorded once its row name is known.
+// A row entry is checked, then recorded once its row name is known. An entry the check
+// reported names no effect, so its effect is not recorded.
 fn nr_check_effect_entry(at: Int) ! TypeCheck.Resolve, Diag.Report {
-    nr_check_effect_name(node_name(at), at)
-    let _ = nr_record_effect_name(at)
+    if nr_check_effect_name(node_name(at), at) { let _ = nr_record_effect_name(at) }
 }
 
-fn nr_check_effect_name(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
+// Whether the row entry `name` at `at` names an effect; false once it reported why not.
+fn nr_check_effect_name(name: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     // An empty name already has its parse error. `_` is the row wildcard (§4.15.2). `FFI` stays
     // known while `@ffi` decls move to `! ()`.
-    if name == "" || name == "_" || name == "FFI" { return }
+    if name == "" { return false }
+    if name == "_" || name == "FFI" { return true }
     match name.byte_index_of(".", 0) {
         Some(dot) => nr_check_dotted_effect_name(name, name.byte_slice(0, dot), name.byte_slice(dot + 1, name.byte_len()), at)
         None => {
-            if nr_note_shared_effect_entry(name, "", at) != -1 { return }
-            if tc_is_undotted_effect_name(name) { return }
+            if nr_note_bare_effect_entry(name, "", at) != -1 { return true }
+            if tc_builtin_effect_children_here(name).is_some() { return true }
+            if nr_report_unreached_effect(name, "", at, node_end_col(at)) { return false }
             let other = nr_decls_by_name.get(name) ?? []
             if other.len() > 0 {
                 nr_unknown_effect(at, node_end_col(at), "`{name}` is not an effect", "`{name}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
-                return
+                return false
             }
             nr_unknown_effect(at, node_end_col(at), "unknown effect `{name}`", "no effect named `{name}`", "", [])
+            false
         }
     }
 }
 
 // The first part of a dotted name is a module when an import qualifier in scope has that
 // spelling, and the parent effect when none does (§4.3).
-fn nr_check_dotted_effect_name(name: Str, head: Str, tail: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
+fn nr_check_dotted_effect_name(name: Str, head: Str, tail: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let target = nr_qualifier_module_here(head)
     if target != "" {
         tc_mark_qualifier_used(head)
@@ -37514,43 +37568,81 @@ fn nr_check_dotted_effect_name(name: Str, head: Str, tail: Str, at: Int) ! TypeC
             let other = nr_resolve_decl_in_module(target, tail, 0)
             if other != -1 {
                 nr_unknown_effect(at, node_end_col(at), "`{name}` is not an effect", "`{tail}` is {nr_decl_kind_phrase(other)}; an effect was expected", "", [])
-                return
+                return false
             }
             nr_unknown_effect(at, node_end_col(at), "module `{head}` does not export an effect `{tail}`", "no effect `{tail}` in `{head}`", "", [])
-            return
+            return false
         }
         if node_module(decl) != nr_current_module && node_is_pub(decl) == 0 {
             nr_unknown_effect(at, node_end_col(at), "module `{head}` does not export an effect `{tail}`", "`{tail}` is private to `{head}`", "mark the effect as `pub` in its module", [])
+            return false
         }
-        return
+        return true
     }
     let kids = match tc_builtin_effect_children_here(head) {
         Some(k) => k
         None => {
-            let shared_decl = nr_note_shared_effect_entry(head, ".{tail}", at)
-            let decl = if shared_decl != -1 { shared_decl } else { tc_effect_decl_named(head) }
+            let decl = nr_note_bare_effect_entry(head, ".{tail}", at)
             if decl == -1 {
+                if nr_report_unreached_effect(head, ".{tail}", at, node_col(at) + head.byte_len()) { return false }
                 let other = nr_decls_by_name.get(head) ?? []
                 if other.len() > 0 {
                     nr_unknown_effect(at, node_col(at) + head.byte_len(), "`{head}` is not an effect", "`{head}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
-                    return
+                    return false
                 }
                 nr_unknown_effect(at, node_col(at) + head.byte_len(), "unknown module `{head}` in effect `{name}`", "no module `{head}` is imported; an effect was expected", nr_missing_import_help(head), [])
-                return
+                return false
             }
             nr_sub_effect_names(decl)
         }
     }
-    if !kids.contains(tail) { nr_unknown_sub_effect(name, head, tail, kids.len() == 0, at) }
+    if !kids.contains(tail) {
+        nr_unknown_sub_effect(name, head, tail, kids.len() == 0, at)
+        return false
+    }
+    true
 }
 
-// A bare row entry `head` (with the sub-effect path `rest`) whose name two modules declare
-// names the effect that name binds here, so `at` is recorded under its ident and that effect is
-// returned. -1 when the name is not one two modules declare, or binds no effect here.
-fn nr_note_shared_effect_entry(head: Str, rest: Str, at: Int) -> Int {
-    if !tc_effect_name_shared(head) && tc_effect_decl_named(head) != -1 { return -1 }
+// UnknownEffect for a bare `name` that names a declared effect this module does not bind
+// (§4.3): the help names the qualified spelling when exactly one import exports an effect of
+// that name, with the sub-effect path `rest` the entry wrote after it when the effect has that
+// sub-effect, so copying the help does not widen the row. False, with no report, when no module
+// declares an effect `name`, or when `name` binds a declaration of another kind here: "is not an
+// effect" is the more exact report then.
+fn nr_report_unreached_effect(name: Str, rest: Str, at: Int, end_col: Int) -> Bool ! Diag.Report {
+    if nr_module_decl(nr_current_module, name) != -1 { return false }
+    for b in nr_module_import_index(nr_current_module).get(name) ?? [] {
+        if b.member != "" && nr_resolve_decl_in_module(b.source_mod, b.member, 0) != -1 { return false }
+    }
+    let mut declared = false
+    let mut reached = 0
+    let mut spelling = ""
+    let mut path = ""
+    for h in tc_ue.handles {
+        if node_name(h.decl) != name { continue }
+        declared = true
+        if node_is_pub(h.decl) == 0 { continue }
+        let s = tc_effect_reach_spelling(h.decl, nr_current_module)
+        if s == "" { continue }
+        reached = reached + 1
+        spelling = s
+        path = if rest != "" && nr_sub_effect_names(h.decl).contains(rest.byte_slice(1, rest.byte_len())) { rest } else { "" }
+    }
+    if !declared { return false }
+    let help = if reached == 1 { "did you mean `{spelling}{path}`?" } else { "" }
+    // The help tells the user to spell the name through that import, so it is not unused.
+    if reached == 1 { tc_mark_qualifier_used(tc_handler_effect_root(spelling)) }
+    nr_unknown_effect(at, end_col, "unknown effect `{name}`", "no effect named `{name}` is in scope", help, [])
+    true
+}
+
+// The effect a bare row entry `head` (with the sub-effect path `rest`) names here: the module's
+// own, or the one a selective import binds to `head`, alias included. `at` is recorded under its
+// ident, so every reader after name resolution reaches that effect, not another of the name.
+// -1 when `head` binds no effect here.
+fn nr_note_bare_effect_entry(head: Str, rest: Str, at: Int) -> Int {
     let ed = tc_effect_decl_here(head)
-    if ed == -1 || !tc_effect_name_shared(node_name(ed)) { return -1 }
+    if ed == -1 { return -1 }
     tc_ue.row_names.insert(at, "{tc_effect_ident(ed)}{rest}")
     ed
 }
@@ -45288,7 +45380,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if nr_receiver_is_defined(obj_written) == 0 && is_user_effect_handle_name(obj_name) != 0 && !ue_hidden {
                 let ue_decls = tc_ue_handle_decls_here(obj_name)
                 let ue_decl = ue_decls.get(0) ?? -1
-                let ue_sig = lookup_fnsig(tc_ue_op_key(ue_decl, method))
+                let ue_sig = tc_ue_op_sig(ue_decl, method)
                 // A use that names two effects means neither, so its call checks against no
                 // signature and its answer is the recovery type.
                 if ue_decls.len() > 1 && (ue_sig != -1 || (nr_names_ue_handle(obj_name) && nr_qualifier_module_here(obj_name) == "")) {
