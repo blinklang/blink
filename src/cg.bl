@@ -43,6 +43,7 @@ import cg_decl.{
     cg_decl_emit_impl_method_decl, cg_decl_emit_display_dispatch_instance_decl, cg_decl_emit_display_dispatch_instance_def,
     cg_decl_emit_globals, cg_decl_emit_signature_decl, cg_decl_emit_signature_def,
     cg_decl_emit_prologue, cg_decl_emit_typedefs_over, cg_decl_has_deferred_global, cg_decl_reset,
+    cg_decl_named_copies, cg_decl_set_copies_on_demand, cg_decl_set_named_copies,
     cg_decl_spelled_carrier_tids, CgDeclMarks, cg_decl_marks, cg_decl_start_from, cg_decl_derived_slots,
 }
 import cg_derive.{
@@ -288,63 +289,115 @@ fn emit_instance_body(decl: Int, row: Int, is_static: Bool) ! Diag.Report {
     set_current_inst(-1)
 }
 
-// A unit of the per-module build that links the archive. The archive already holds every
-// non-generic std body, so such a unit writes a std generic's instance only as a private
-// copy, and only the ones its own calls name: writing every row into every unit would
-// compile the whole std instance set once per module.
-fn copies_on_demand(cfg: CgConfig, module_key: Str) -> Bool {
-    module_key != "" && cfg.user_tu_mode != 0
+// A unit that links the stdlib archive writes a std body the archive does not hold as its
+// own internal copy, and only the copies its own uses name: a std generic's instances, and
+// each std function the archive left out (left_out_of_std_archive). Writing every one into
+// every unit would compile the whole set once per module, and a std import alone would add
+// code to a program that never calls it.
+fn copies_on_demand(cfg: CgConfig) -> Bool {
+    cfg.user_tu_mode != 0
 }
 
-fn without_on_demand_copies(cfg: CgConfig, module_key: Str, decls: List[Int]) -> List[Int] {
-    if !copies_on_demand(cfg, module_key) { return decls }
+// A non-generic std function the stdlib archive does not hold, which each unit of a program
+// linked against it writes as its own copy once a use in that unit names it.
+fn copied_on_demand(cfg: CgConfig, decl: Int) -> Bool {
+    if !copies_on_demand(cfg) || !cfg.skip_modules.contains_key(cg_reg_module_of(decl)) { return false }
+    match cg_decl_body_site(decl) {
+        BodySite.ThisUnit => kept_for_user(cfg, decl)
+        BodySite.PerInstance => false
+        BodySite.ForeignWrapper => false
+        BodySite.Nothing => false
+    }
+}
+
+// Before anything of a unit is written, so every use the unit lowers is noted.
+fn install_copies_on_demand(cfg: CgConfig) ! Diag.Report {
+    let mut out: List[Int] = []
+    if copies_on_demand(cfg) {
+        for decls in [cg_reg_fn_decls(), cg_reg_impl_methods()] {
+            for d in decls {
+                if copied_on_demand(cfg, d) { out.push(d) }
+            }
+        }
+    }
+    cg_decl_set_copies_on_demand(out)
+}
+
+fn without_on_demand_copies(cfg: CgConfig, decls: List[Int]) -> List[Int] {
+    if !copies_on_demand(cfg) { return decls }
     let mut out: List[Int] = []
     for d in decls {
-        if !(cg_decl_is_per_instance(d) && instance_is_private_copy(cfg, d)) { out.push(d) }
+        if cg_decl_is_per_instance(d) && instance_is_private_copy(cfg, d) { continue }
+        if copied_on_demand(cfg, d) { continue }
+        out.push(d)
     }
     out
 }
 
-// The private copies this unit's calls named, and then the ones those copies' own bodies
-// name, until a pass names nothing new. Each one's prototype is already in scope: the
-// header of the module that declares the generic offers every instance as a static
-// declaration. A pass writes its copies by C name, not in table order: the table is in the
-// order the whole program first named each instance, which an edit to another module can
-// change without changing anything this unit reads, and a unit taken from the last build
-// must match a cold emit byte for byte.
-fn emit_named_private_copies(cfg: CgConfig) ! Diag.Report {
+// One copy emit_named_private_copies writes: an instance's row, or -1 for a function.
+type NamedCopy {
+    c_name: Str
+    decl: Int
+    row: Int
+}
+
+// The copies this unit's uses named, and then the ones those copies' own bodies name, until
+// a pass names nothing new. Each one's prototype is already in scope: the header of the
+// module that declares it offers it as a static declaration, as does the one-unit build's
+// declaration half. A pass writes its copies by C name, not in the order they were named:
+// that order follows the order the unit lowers its bodies, and the instance table's order
+// follows the order the whole program first named each instance, which an edit to another
+// module can change without changing anything this unit reads. A unit taken from the last
+// build must match a cold emit byte for byte.
+fn emit_named_private_copies(cfg: CgConfig) ! State, Diag.Report {
     let table = instances()
-    let mut written: Map[Int, Int] = Map()
+    let mut written_rows: Map[Int, Int] = Map()
+    let mut written_decls: Map[Int, Int] = Map()
     let mut grew = true
     while grew {
         grew = false
-        let mut pass: List[Int] = []
+        let mut pass: List[NamedCopy] = []
         for row in named_instance_rows() {
-            if written.contains_key(row) { continue }
-            written.insert(row, 1)
+            if written_rows.contains_key(row) { continue }
+            written_rows.insert(row, 1)
             grew = true
-            pass.push(row)
+            let inst = table.get(row).unwrap()
+            if instance_is_private_copy(cfg, inst.base_decl_node) {
+                pass.push(NamedCopy { c_name: inst.c_name, decl: inst.base_decl_node, row: row })
+            }
         }
-        for row in rows_by_c_name(pass) {
-            let decl = table.get(row).unwrap().base_decl_node
-            if !instance_is_private_copy(cfg, decl) { continue }
-            emit_instance_body(decl, row, true)
+        for d in cg_decl_named_copies() {
+            if written_decls.contains_key(d) { continue }
+            written_decls.insert(d, 1)
+            grew = true
+            pass.push(NamedCopy { c_name: cg_decl_c_name(d), decl: d, row: -1 })
+        }
+        for c in copies_by_c_name(pass) {
+            // The unit's pre-scan ran before this copy was known to be needed.
+            if body_uses_async_scope(c.decl) { cg_eff_register_async_scope_guard_support() }
+            if c.row >= 0 {
+                emit_instance_body(c.decl, c.row, true)
+            } else {
+                set_current_inst(-1)
+                cg_trace_arm(c.decl)
+                let start = ir_node_count()
+                cg_decl_emit_fn_def(c.decl, true, lower_body(c.decl))
+                note_body(cfg.body_scan, c.decl, c.c_name, start)
+            }
         }
     }
 }
 
-fn rows_by_c_name(rows: List[Int]) -> List[Int] {
-    let table = instances()
-    let mut out: List[Int] = []
-    for row in rows {
-        let name = table.get(row).unwrap().c_name
-        out.push(row)
+fn copies_by_c_name(copies: List[NamedCopy]) -> List[NamedCopy] {
+    let mut out: List[NamedCopy] = []
+    for c in copies {
+        out.push(c)
         let mut i = out.len() - 1
-        while i > 0 && table.get(out.get(i - 1).unwrap()).unwrap().c_name > name {
+        while i > 0 && out.get(i - 1).unwrap().c_name > c.c_name {
             out.set(i, out.get(i - 1).unwrap())
             i = i - 1
         }
-        out.set(i, row)
+        out.set(i, c)
     }
     out
 }
@@ -400,6 +453,7 @@ fn globals_in_scope(cfg: CgConfig, module_key: Str, declare_only: Bool) -> List[
 // definition line, in declaration order, for the entry point to assign before anything
 // else runs; a header declares no definition and so never has any to answer.
 fn emit_declarations(cfg: CgConfig, header_guard: Str, self_header: Str, define_ev: Bool, globals_extern: Bool, shared: Bool, key_tables: List[KeyTableUse]) -> List[Int] ! Diag.Report {
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, defines_runtime_storage(cfg), false, header_guard, self_header)
     if links_compiler_archive(cfg) { print_include(c_layer_archive_header_name()) }
     cg_decl_emit_typedefs_over(program_carrier_tids(key_tables))
@@ -581,6 +635,12 @@ fn subtree_has_kind(id: Int, kind: NodeKind, kids: List[Int]) -> Bool {
 // lowering with printing one body at a time, so the guard support must already be printed
 // by the time the first one needs it. `tests` holds the bodies emit_entry will write into this
 // unit, and nothing for any other unit.
+fn body_uses_async_scope(decl: Int) -> Bool {
+    ir_note_source(decl)
+    let mut kids: List[Int] = []
+    subtree_has_kind(node_body(decl), NodeKind.AsyncScope, kids)
+}
+
 fn unit_uses_async_scope(fns: List[Int], methods: List[Int], tests: List[Int]) -> Bool {
     let mut kids: List[Int] = []
     for f in fns {
@@ -804,13 +864,15 @@ fn emit_definitions(cfg: CgConfig, module_key: Str, shared: Bool, key_tables: Li
 // The definitions of scope_fns and scope_methods. Of the files of a module's unit, only the
 // one that passes with_derived writes the module's @derive bodies and key tables.
 fn emit_definitions_of(cfg: CgConfig, module_key: Str, scope_fns: List[Int], scope_methods: List[Int], key_tables: List[KeyTableUse], with_derived: Bool) ! Diag.Report {
-    let fns = without_on_demand_copies(cfg, module_key, scope_fns)
-    let methods = without_on_demand_copies(cfg, module_key, scope_methods)
+    let fns = without_on_demand_copies(cfg, scope_fns)
+    let methods = without_on_demand_copies(cfg, scope_methods)
     // A unit declares every instance it defines, in its own text, ahead of every body.
     // The declaration half cannot do it: a header is read by units that define nothing,
-    // and the archive's header would then offer instances the archive does not have.
-    emit_instance_signatures(cfg, fns)
-    emit_instance_signatures(cfg, methods)
+    // and the archive's header would then offer instances the archive does not have. The
+    // instances it writes only on demand are declared too: which of them it writes is known
+    // only once its bodies are lowered.
+    emit_instance_signatures(cfg, scope_fns)
+    emit_instance_signatures(cfg, scope_methods)
     // The closures the globals' initializers queued call these signatures, and the init
     // function that names them prints after the bodies.
     print_queued_thunks()
@@ -1017,6 +1079,7 @@ pub fn generate(program: Int, cfg: CgConfig) -> Str ! State, Codegen, Diag.Repor
     // main(), so neither the test-body table nor the main shim belongs here.
     let init_fns = emit_global_init_fn(cfg, program, deferred)
     if cfg.archive_build_mode == 0 { emit_entry(cfg, init_fns) }
+    if copies_on_demand(cfg) { emit_named_private_copies(cfg) }
     cg_decl_emit_foreign_const_defs(globals_in_scope(cfg, "", false))
     print_take()
 }
@@ -1045,6 +1108,7 @@ pub fn generate_archive_header(program: Int, cfg: CgConfig) -> Str ! State, Code
 pub fn generate_types_header(program: Int, cfg: CgConfig) -> Str ! State, Codegen, Diag.Report {
     begin_unit(program)
     let guard = c_program_types_header_guard()
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, false, false, guard, "")
     cg_decl_emit_typedefs_over(program_carrier_tids(cg_derive_key_table_uses()))
     cg_decl_emit_ev_typedef()
@@ -1119,6 +1183,7 @@ pub fn generate_module_headers(program: Int, module_key: Str, cfg: CgConfig) -> 
 pub fn generate_module_headers_with(program: Int, module_key: Str, cfg: CgConfig, facts: ProgramFacts) -> ModuleHeaders ! State, Codegen, Diag.Report {
     begin_unit(program)
     // The prologue sets the linkage the signatures are printed under.
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, false, false, c_module_header_guard(module_key), "")
     mark_typedefs_written(facts)
     module_header_texts(module_key, cfg, facts.entry_init_fns)
@@ -1145,6 +1210,7 @@ pub type HeaderPreamble {
 // state the walk writes goes into HeaderPreamble, in both functions.
 pub fn header_preamble(program: Int, cfg: CgConfig, facts: ProgramFacts) -> HeaderPreamble ! State, Diag.Report {
     begin_unit(program)
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, false, false, c_module_header_guard("__preamble__"), "")
     mark_typedefs_written(facts)
     HeaderPreamble { decl: cg_decl_marks(), layout: layout_typedef_marks() }
@@ -1161,6 +1227,7 @@ fn install_header_preamble(pre: HeaderPreamble) {
 // writes.
 pub fn generate_module_headers_from(module_key: Str, cfg: CgConfig, pre: HeaderPreamble, facts: ProgramFacts) -> ModuleHeaders ! State, Codegen, Diag.Report {
     reset_unit_state()
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, false, false, c_module_header_guard(module_key), "")
     install_header_preamble(pre)
     let _ = print_take()
@@ -1212,7 +1279,9 @@ pub fn module_instance_names(cfg: CgConfig, module_key: Str) -> List[Str] ! Stat
                     let mark = if instance_is_private_copy(cfg, d) { "static " } else { "" }
                     for row in instance_rows_of(d) { out.push("{mark}{table.get(row).unwrap().c_name}") }
                 }
-                BodySite.ThisUnit => {}
+                BodySite.ThisUnit => {
+                    if copied_on_demand(cfg, d) { out.push("static {cg_decl_c_name(d)}") }
+                }
                 BodySite.ForeignWrapper => {}
                 BodySite.Nothing => {}
             }
@@ -1266,6 +1335,7 @@ fn emit_module_head(module_key: Str, self_header: Str, cfg: CgConfig, facts: Pro
     // __blink_ev; every other object declares them. A unit that links the archive leaves
     // them to the archive, which already defines them.
     let define_storage = defines_runtime_storage(cfg) || (module_key == "__main__" && cfg.user_tu_mode == 0)
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, define_storage, false, "", self_header)
     declare_pos_table(pos_sym)
     cg_decl_emit_ev(ev_storage(cfg))
@@ -1292,7 +1362,7 @@ fn emit_module_head(module_key: Str, self_header: Str, cfg: CgConfig, facts: Pro
         print_fn(false, layout_of(TYPE_VOID, Position.Return).c_spelling, c_module_init_globals_name(module_key), [], false, init_body)
     }
     if module_key == "__main__" { emit_entry(cfg, facts.entry_init_fns) }
-    if copies_on_demand(cfg, module_key) { emit_named_private_copies(cfg) }
+    if copies_on_demand(cfg) { emit_named_private_copies(cfg) }
     cg_decl_emit_foreign_const_defs(own_globals)
     print_take()
 }
@@ -1400,6 +1470,7 @@ fn pos_tables_text(tables: List[PosTable]) -> Str {
 // each file-local helper they need.
 fn emit_module_chunk(module_key: Str, self_header: Str, cfg: CgConfig, fns: List[Int], methods: List[Int], pos_sym: Str) -> Str ! Codegen, Diag.Report {
     cg_trace_set(cfg.trace_codegen != 0)
+    install_copies_on_demand(cfg)
     cg_decl_emit_prologue(cfg.user_tu_mode != 0, cfg.archive_over_std != 0, false, false, "", self_header)
     declare_pos_table(pos_sym)
     cg_decl_emit_ev("extern ")
@@ -1410,7 +1481,7 @@ fn emit_module_chunk(module_key: Str, self_header: Str, cfg: CgConfig, fns: List
     }
     cg_stmt_set_debug_mode(cfg.debug_mode != 0)
     emit_definitions_of(cfg, module_key, fns, methods, [], false)
-    if copies_on_demand(cfg, module_key) { emit_named_private_copies(cfg) }
+    if copies_on_demand(cfg) { emit_named_private_copies(cfg) }
     print_take()
 }
 
@@ -1477,6 +1548,7 @@ fn module_init_fn_names(cfg: CgConfig) -> List[Str] ! Diag.Report {
     // The lowering below is thrown away, so the instances it names and the sources it spans
     // are no unit's, even if a unit is being emitted.
     let named = named_instance_rows()
+    let named_copies = cg_decl_named_copies()
     let track = ir_sources_pause()
     let mut out: List[Str] = []
     for m in cg_reg_modules() {
@@ -1486,6 +1558,7 @@ fn module_init_fn_names(cfg: CgConfig) -> List[Str] ! Diag.Report {
         }
     }
     set_named_instance_rows(named)
+    cg_decl_set_named_copies(named_copies)
     ir_sources_resume(track)
     out
 }
@@ -1509,18 +1582,12 @@ pub fn entry_unit_facts(program: Int, cfg: CgConfig, facts: ProgramFacts) -> Lis
 }
 
 // The modules that get an object of their own when the per-module build links the archive,
-// in emit order. A module the archive holds needs one only for the bodies the archive could
-// not hold, the functions that take the evidence vector; most have none.
+// in emit order. A module the archive holds gets none: each body the archive could not hold
+// is written as a copy into the units whose uses name it.
 pub fn archive_unit_modules(program: Int, cfg: CgConfig) -> List[Str] ! State, Diag.Report {
     let mut out: List[Str] = []
     for m in enumerate_program_modules(program) {
-        if !cfg.skip_modules.contains_key(m) {
-            out.push(m)
-            continue
-        }
-        let fns = without_on_demand_copies(cfg, m, fns_in_scope(cfg, m, false, false))
-        let methods = without_on_demand_copies(cfg, m, methods_in_scope(cfg, m, false, false))
-        if fns.len() > 0 || methods.len() > 0 { out.push(m) }
+        if !cfg.skip_modules.contains_key(m) { out.push(m) }
     }
     out
 }

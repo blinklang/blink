@@ -1,0 +1,348 @@
+// A std fn the archive cannot hold (one that takes the evidence vector, or one that reaches
+// such a fn) is kept out of libblink_std.a, and a program gets its own copy of the body. A
+// program pays for that copy only when it calls the fn: a std import alone adds no code. Each
+// unit that names a kept fn writes a `static` copy, so a per-module build has no std unit for
+// it, and two units that call the same fn link. Each program is built both ways, because a
+// per-module build and a one-unit build each choose the copies they write.
+
+import compile_test_helpers
+import std.process.{ProcessResult}
+
+fn root() -> Str ! Process.Spawn {
+    compile_test_helpers.sh("pwd -P")
+}
+
+// The corpus exports BLINK_COMPILER_ARCHIVE, which, like the module filters, makes a build one
+// unit, so each build drops them, and a per-module build really writes its units.
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE -u BLINK_EMIT_REUSE_VERIFY BLINK_CACHE_DIR={dir}/objcache {root()}/build/blink {args}"]).unwrap()
+}
+
+fn fresh_dir(stem: Str) -> Str ! Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/kept_{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    dir
+}
+
+// A package with one file per (name, text) pair under src/, so one module can import another.
+fn package_dir(stem: Str, files: List[(Str, Str)]) -> Str ! Process.Spawn, Env.Read, FS.Write {
+    let dir = fresh_dir(stem)
+    compile_test_helpers.sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"kept_{stem}\"\nversion = \"0.1.0\"\n").unwrap()
+    for (name, text) in files {
+        fs.write("{dir}/src/{name}.bl", text).unwrap()
+    }
+    dir
+}
+
+fn build_and_run_in(dir: Str, entry: Str, flag: Str) -> Str ! Process.Spawn {
+    let b = blink_in(dir, "build {flag} {entry} -o {dir}/out/prog")
+    assert(b.success(), "build {flag} failed: {b.out}{b.err_out}")
+    let r = process.run("{dir}/out/prog", []).unwrap()
+    assert(r.success(), "the program built with {flag} failed: {r.out}{r.err_out}")
+    r.out
+}
+
+fn both_modes(src: Str, stem: Str, want: Str) ! FS.Write, Process.Spawn, Env.Read {
+    for flag in ["--per-module", "--no-per-module"] {
+        let dir = fresh_dir(stem)
+        fs.write("{dir}/prog.bl", src).unwrap()
+        assert_eq(build_and_run_in(dir, "prog.bl", flag), want)
+        compile_test_helpers.sh("rm -rf {dir}")
+    }
+}
+
+// The name of each function a line of C defines, static or not.
+fn defined_fn_names(c: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for line in c.split("\n") {
+        if !line.ends_with(") \{") || line.starts_with(" ") || line.starts_with("typedef") || line.starts_with("#") { continue }
+        let open = line.byte_index_of("(", 0) ?? -1
+        if open < 0 { continue }
+        let words = line.byte_slice(0, open).split(" ")
+        out.push(words.get(words.len() - 1).unwrap().replace("*", ""))
+    }
+    out
+}
+
+// Whether a line of `c` opens a static definition of the function `name`.
+fn static_defines(c: Str, name: Str) -> Bool {
+    for line in c.split("\n") {
+        if line.starts_with("static ") && line.ends_with(") \{") && line.contains(" {name}(") { return true }
+    }
+    false
+}
+
+// The std.toml fns `c` defines, and each generic instance over a std.toml type. The GC layout
+// fn of a type is the type's, not a fn body, so it does not count.
+fn toml_defs(c: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for name in defined_fn_names(c) {
+        if name.starts_with("blink_9gclayout_") { continue }
+        if name.contains("toml") { out.push(name) }
+    }
+    out
+}
+
+// The one-unit C of `src`, as `blink build --emit c` writes it.
+fn one_unit_c(src: Str, stem: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let dir = fresh_dir(stem)
+    fs.write("{dir}/{stem}.bl", src).unwrap()
+    let b = blink_in(dir, "build --emit c {stem}.bl")
+    assert(b.success(), "emit c failed: {b.out}{b.err_out}")
+    let c = fs.read("{dir}/build/{stem}.c").unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    c
+}
+
+// The C file of each unit a per-module build of `src` writes, by unit name.
+fn per_module_units(src: Str, stem: Str) -> Map[Str, Str] ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let dir = fresh_dir(stem)
+    fs.write("{dir}/{stem}.bl", src).unwrap()
+    let b = blink_in(dir, "build --per-module {stem}.bl -o {dir}/out/prog")
+    assert(b.success(), "per-module build failed: {b.out}{b.err_out}")
+    let mut units: Map[Str, Str] = Map()
+    for f in compile_test_helpers.sh("ls {dir}/out/prog.units").split("\n") {
+        if f.ends_with(".c") {
+            units.insert(f.byte_slice(0, f.byte_len() - 2), fs.read("{dir}/out/prog.units/{f}").unwrap())
+        }
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+    units
+}
+
+fn import_only_src() -> Str {
+    #"import std.toml
+
+fn main() {
+    let _ = "the import is the whole point"
+    io.println("hi")
+}
+"#
+}
+
+fn direct_src() -> Str {
+    #"import std.toml
+
+fn main() {
+    io.println(toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none")
+}
+"#
+}
+
+test "a std import that no fn calls writes no body of that module into the one-unit build" {
+    let c = one_unit_c(import_only_src(), "import_only_one")
+    assert(c.contains("int main("), "the program did not reach codegen")
+    assert_eq(toml_defs(c), [])
+}
+
+test "a std import that no fn calls gives a per-module build no unit and no body for that module" {
+    let units = per_module_units(import_only_src(), "import_only_pm")
+    assert(units.contains_key("__main__"), "the build wrote no __main__ unit: {units.keys().join(",")}")
+    assert(!units.contains_key("std_toml"), "the build wrote a std_toml unit")
+    assert_eq(toml_defs(units.get("__main__") ?? ""), [])
+}
+
+test "a per-module build writes a called kept std fn as a static copy in the unit that calls it" {
+    let units = per_module_units(direct_src(), "direct_pm")
+    assert(!units.contains_key("std_toml"), "the build wrote a std_toml unit")
+    let main_c = units.get("__main__") ?? ""
+    assert(static_defines(main_c, "blink_3std_1toml_toml_1read_1value"), "__main__ holds no static copy of toml_read_value")
+    // toml_read_value reaches toml_parse_doc, kept too, so the copy loop writes it as well.
+    assert(defined_fn_names(main_c).contains("blink_3std_1toml_toml_1parse_1doc"), "__main__ holds no copy of the kept fn toml_read_value calls")
+}
+
+test "a program that calls one kept std fn links and runs in both modes" {
+    both_modes(direct_src(), "direct", "v\n")
+}
+
+test "a kept std fn that takes the evidence vector links and runs in both modes" {
+    both_modes(#"import std.toml
+
+fn main() ! State {
+    let _ = toml.toml_parse("[s]\nk = \"w\"\n")
+    io.println(toml.toml_get("s.k"))
+}
+"#, "takes_ev", "w\n")
+}
+
+// The unit decides whether it needs the async.scope guard before it knows its copies, so a
+// copied body with an async.scope must bring that guard with it.
+test "a std generic instance whose body holds an async.scope links and runs in both modes" {
+    both_modes(#"import std.http_server.{server_new, server_serve_async}
+
+fn main() ! Net.Listen, IO, Async {
+    let srv = server_new("127.0.0.1", 0)
+    if false { server_serve_async(srv) }
+    io.println("ok")
+}
+"#, "async_scope_copy", "ok\n")
+}
+
+test "a kept std fn reached only as a fn value links and runs in both modes" {
+    both_modes(#"import std.toml
+
+fn main() {
+    let f = toml.toml_read_value
+    io.println(f("[s]\nk = \"v\"\n", "s", "k") ?? "none")
+}
+"#, "fn_value", "v\n")
+}
+
+test "a kept std fn reached only from a closure links and runs in both modes" {
+    both_modes(#"import std.toml
+
+fn main() {
+    let c = fn() -> Str { toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none" }
+    io.println(c())
+}
+"#, "closure", "v\n")
+}
+
+test "a kept std fn reached only from a handler body links and runs in both modes" {
+    both_modes(#"import std.toml
+
+effect Oracle {
+    effect Ask {
+        fn answer() -> Str
+    }
+}
+
+fn main() {
+    with handler Oracle.Ask {
+        fn answer() -> Str { toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none" }
+    } {
+        io.println(oracle.answer())
+    }
+}
+"#, "handler", "v\n")
+}
+
+test "a kept std fn reached only from a module let initializer links and runs in both modes" {
+    both_modes(#"import std.toml
+
+let found: Str = toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none"
+
+fn main() {
+    io.println(found)
+}
+"#, "module_let", "v\n")
+}
+
+test "a kept std fn reached only from a generic instance body links and runs in both modes" {
+    both_modes(#"import std.toml
+
+fn pick[T](x: T) -> (T, Str) {
+    (x, toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none")
+}
+
+fn main() {
+    let (_, v) = pick(1)
+    io.println(v)
+}
+"#, "generic", "v\n")
+}
+
+test "a kept std fn reached only from an impl method called through a bound links and runs in both modes" {
+    both_modes(#"import std.toml
+
+trait Look {
+    fn look(self) -> Str
+}
+
+impl Look for Int {
+    fn look(self) -> Str {
+        let _ = self
+        toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none"
+    }
+}
+
+fn via[T: Look](x: T) -> Str {
+    x.look()
+}
+
+fn main() {
+    io.println(via(1))
+}
+"#, "bound", "v\n")
+}
+
+test "a kept std fn reached only from a test block passes under blink test in both modes" {
+    for flag in ["--per-module", "--no-per-module"] {
+        let dir = fresh_dir("test_block")
+        fs.write("{dir}/kept_in_test.bl", #"import std.toml
+
+test "a test block reaches a kept std fn" {
+    assert_eq(toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none", "v")
+}
+"#).unwrap()
+        let r = blink_in(dir, "test {flag} kept_in_test.bl")
+        compile_test_helpers.sh("rm -rf {dir}")
+        assert(r.success(), "blink test {flag} failed: {r.out}{r.err_out}")
+        assert(r.out.contains("1 passed, 0 failed"), "blink test {flag} did not pass its test: {r.out}{r.err_out}")
+    }
+}
+
+test "two modules that call the same kept std fn link and run in both modes" {
+    let files = [
+        ("left", #"import std.toml
+
+pub fn left_value() -> Str {
+    toml.toml_read_value("[s]\nk = \"l\"\n", "s", "k") ?? "none"
+}
+"#),
+        ("right", #"import std.toml
+
+pub fn right_value() -> Str {
+    toml.toml_read_value("[s]\nk = \"r\"\n", "s", "k") ?? "none"
+}
+"#),
+        ("main", #"import left.{left_value}
+import right.{right_value}
+
+fn main() {
+    io.println("{left_value()} {right_value()}")
+}
+"#),
+    ]
+    for flag in ["--per-module", "--no-per-module"] {
+        let dir = package_dir("two_modules", files)
+        let out = build_and_run_in(dir, "src/main.bl", flag)
+        compile_test_helpers.sh("rm -rf {dir}")
+        assert_eq(out, "l r\n")
+    }
+}
+
+// The copy loop writes each kept fn a copy names, and each generic instance it names, until
+// nothing new is named, in C-name order. So the text of a unit does not depend on the order the
+// lowering met the names in, and two builds of one program write the same text.
+fn fixed_point_src() -> Str {
+    #"import std.toml
+
+fn pick[T](x: T) -> (T, Str) {
+    (x, toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none")
+}
+
+fn main() {
+    let (_, v) = pick(1)
+    let doc = toml.toml_parse_doc("[t]\nk = \"w\"\n")
+    io.println("{v} {doc.entries.len()}")
+}
+"#
+}
+
+test "the copy loop over kept fns and generic instances writes the same one-unit text in two builds" {
+    let first = one_unit_c(fixed_point_src(), "fixed_point_one")
+    let second = one_unit_c(fixed_point_src(), "fixed_point_one")
+    assert(toml_defs(first).len() > 0, "the program wrote no toml copy")
+    assert(first == second, "two one-unit builds of one program wrote different text")
+}
+
+test "the copy loop over kept fns and generic instances writes the same unit text in two per-module builds" {
+    let first = per_module_units(fixed_point_src(), "fixed_point_pm")
+    let second = per_module_units(fixed_point_src(), "fixed_point_pm")
+    let main_c = first.get("__main__") ?? ""
+    assert(toml_defs(main_c).len() > 0, "__main__ holds no toml copy")
+    assert(main_c == (second.get("__main__") ?? ""), "two per-module builds wrote different __main__ text")
+    both_modes(fixed_point_src(), "fixed_point_run", "v 1\n")
+}

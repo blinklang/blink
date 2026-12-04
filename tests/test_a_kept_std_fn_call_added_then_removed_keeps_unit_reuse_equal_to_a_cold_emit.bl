@@ -1,0 +1,116 @@
+// A unit that names a kept std fn writes its own static copy of the body, and a unit that
+// names none writes none. So an edit that adds the first call of a kept fn to a module, or
+// removes the last one, changes that unit's text and nothing else. A per-module build that
+// takes the other units from the last build must leave the same files a cold emit would:
+// BLINK_EMIT_REUSE_VERIFY=1 compares each one.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap().out.trim()
+}
+
+fn work_src(with_call: Bool) -> Str {
+    if with_call {
+        return [
+            #"import std.toml"#,
+            #""#,
+            #"pub fn value() -> Str {"#,
+            #"    toml.toml_read_value("[s]\nk = \"v\"\n", "s", "k") ?? "none""#,
+            #"}"#,
+            #""#,
+        ].join("\n")
+    }
+    // The import stays, so the edit changes one body and not the program's module set.
+    [
+        #"import std.toml"#,
+        #""#,
+        #"pub fn value() -> Str {"#,
+        #"    let _ = "no call of std.toml""#,
+        #"    "plain""#,
+        #"}"#,
+        #""#,
+    ].join("\n")
+}
+
+fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
+    process.run("sh", ["-c", "rm -rf {tree}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {tree}/build {tree}/app/src"]).unwrap()
+    // A copy, not a link: the install root comes from realpath(argv[0]).
+    process.run("sh", ["-c", "cp {sh("readlink -f build/blink")} {tree}/build/blink"]).unwrap()
+    process.run("sh", ["-c", "ln -s {root}/lib {tree}/lib"]).unwrap()
+    process.run("sh", ["-c", "ln -s {root}/lib {tree}/build/lib"]).unwrap()
+    for f in ["runtime.h", "libblink_std.a", "libblink_std.h", "skip_modules.txt", ".archive-id"] {
+        process.run("sh", ["-c", "[ -e {root}/build/{f} ] && cp -L {root}/build/{f} {tree}/build/{f}"]).unwrap()
+    }
+    // A dev build/ can hold runtime.h only beside the archive it links to.
+    process.run("sh", ["-c", "[ -e {tree}/build/runtime.h ] || cp -L $(dirname $(readlink -f {root}/build/libblink_std.h))/runtime.h {tree}/build/runtime.h"]).unwrap()
+    fs.write("{tree}/app/blink.toml", "[package]\nname = \"kept_reuse_app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{tree}/app/src/work.bl", work_src(false)).unwrap()
+    fs.write("{tree}/app/src/main.bl", [
+        #"import work.{value}"#,
+        #""#,
+        #"fn main() {"#,
+        #"    io.println(value())"#,
+        #"}"#,
+        #""#,
+    ].join("\n")).unwrap()
+}
+
+// The corpus exports BLINK_COMPILER_ARCHIVE and may export BLINK_PER_MODULE; the first makes
+// --per-module build one unit, so the run drops both, the module filters, and the verify each
+// build here sets for itself.
+fn build(tree: Str, env_args: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "cd {tree} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE -u BLINK_EMIT_REUSE_VERIFY BLINK_CACHE_DIR={tree}/objcache BLINK_TRACE_CHANNELS=blink.build.units {env_args} build/blink build app/src/main.bl -o {tree}/out/app --per-module"]).unwrap()
+}
+
+fn traced(r: ProcessResult, line: Str) -> Bool {
+    "{r.out}\n{r.err_out}".split("\n").contains("[trace:blink.build.units] {line}")
+}
+
+fn run_app(tree: Str) -> Str ! Process.Spawn {
+    sh("{tree}/out/app")
+}
+
+fn unit_c(tree: Str, m: Str) -> Str ! Process.Spawn {
+    sh("cat {tree}/out/app.units/{m}.c 2>/dev/null")
+}
+
+fn has_unit(tree: Str, m: Str) -> Bool ! Process.Spawn {
+    sh("[ -e {tree}/out/app.units/{m}.c ] && echo yes") == "yes"
+}
+
+test "a build that adds and then removes the only call of a kept std fn matches a cold emit each time" {
+    let root = sh("pwd -P")
+    let tree = "{compile_test_helpers.scratch_root()}/_kept_reuse_{env.pid()}"
+    dev_tree(root, tree)
+    let first = build(tree, "")
+    let first_out = run_app(tree)
+    fs.write("{tree}/app/src/work.bl", work_src(true)).unwrap()
+    let added = build(tree, "BLINK_EMIT_REUSE_VERIFY=1")
+    let added_out = run_app(tree)
+    let added_work = unit_c(tree, "work")
+    let added_std_unit = has_unit(tree, "std_toml")
+    fs.write("{tree}/app/src/work.bl", work_src(false)).unwrap()
+    let removed = build(tree, "BLINK_EMIT_REUSE_VERIFY=1")
+    let removed_out = run_app(tree)
+    let removed_work = unit_c(tree, "work")
+    let removed_std_unit = has_unit(tree, "std_toml")
+    process.run("sh", ["-c", "rm -rf {tree}"])?
+    assert(first.success(), "first build failed: {first.out}{first.err_out}")
+    assert_eq(first_out, "plain")
+    assert(added.success(), "the build that adds the call failed: {added.out}{added.err_out}")
+    assert(traced(added, "reuse unit __main__"), "the edit to work did not take __main__ from the last build: {added.err_out}")
+    for m in ["work", "__main__"] {
+        assert(traced(added, "verify unit {m} same"), "unit {m} was not verified after the add: {added.err_out}")
+        assert(traced(removed, "verify unit {m} same"), "unit {m} was not verified after the remove: {removed.err_out}")
+    }
+    assert_eq(added_out, "v")
+    assert(added_work.contains("blink_3std_1toml_toml_1read_1value("), "the work unit holds no copy of the kept fn it calls")
+    assert(!added_std_unit, "the build that adds the call wrote a std_toml unit")
+    assert(removed.success(), "the build that removes the call failed: {removed.out}{removed.err_out}")
+    assert_eq(removed_out, "plain")
+    assert(!removed_work.contains("blink_3std_1toml_"), "the work unit still names a toml fn after the call went")
+    assert(!removed_std_unit, "the build that removes the call left a std_toml unit")
+}

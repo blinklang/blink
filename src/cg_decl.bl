@@ -133,13 +133,63 @@ type UnitLinkage {
     WholeUnit
 }
 
-let mut unit_linkage: UnitLinkage = UnitLinkage.AllExternal
+// A unit's linkage, and the std functions it writes as its own internal copies. The stdlib
+// archive leaves some std functions out (left_out_of_std_archive in cg.bl), and a unit linked
+// against it writes a copy of each one only when one of its own uses names it: an import
+// alone must add no code. `copies` holds every such function, by declaration node, and
+// `named` the ones a use in this unit has named so far.
+type UnitDecls {
+    linkage: UnitLinkage
+    copies: Map[Int, Int]
+    named: Map[Int, Int]
+}
+
+fn no_unit_decls() -> UnitDecls {
+    UnitDecls { linkage: UnitLinkage.AllExternal, copies: Map(), named: Map() }
+}
+
+let mut unit_decls: UnitDecls = no_unit_decls()
 
 pub fn cg_decl_reset() ! State {
     typedef_state = no_marks()
     vtable_state = no_marks()
     foreign_decls = Map()
-    unit_linkage = UnitLinkage.AllExternal
+    unit_decls = no_unit_decls()
+}
+
+// After cg_decl_reset, before anything of the unit is written: the functions this unit
+// writes only as internal copies, each one in the units that name it.
+pub fn cg_decl_set_copies_on_demand(decls: List[Int]) ! State {
+    let mut copies: Map[Int, Int] = Map()
+    for d in decls { copies.insert(d, 1) }
+    unit_decls = UnitDecls { linkage: unit_decls.linkage, copies: copies, named: Map() }
+}
+
+fn is_copy_on_demand(decl: Int) -> Bool {
+    unit_decls.copies.contains_key(decl)
+}
+
+// A use of `decl`: a call, a fn value, a slot body that forwards to it, or a use under a name
+// that is not its own, such as the Display dispatcher a `fmt` is written with. A
+// copy-on-demand function is marked named here, which is what makes the unit write its copy,
+// so every site that spells a non-generic function's name for a use calls this.
+pub fn cg_decl_note_use(decl: Int) ! State {
+    if is_copy_on_demand(decl) && !unit_decls.named.contains_key(decl) {
+        unit_decls.named.insert(decl, 1)
+    }
+}
+
+// The copy-on-demand functions this unit has named, in no set order.
+pub fn cg_decl_named_copies() -> List[Int] ! State {
+    unit_decls.named.keys()
+}
+
+// Marks exactly `decls` named, so a lowering that is thrown away can put back the marks it
+// found.
+pub fn cg_decl_set_named_copies(decls: List[Int]) ! State {
+    let mut named: Map[Int, Int] = Map()
+    for d in decls { named.insert(d, 1) }
+    unit_decls = UnitDecls { linkage: unit_decls.linkage, copies: unit_decls.copies, named: named }
 }
 
 // ── The spelling gate ─────────────────────────────────────────────────────
@@ -636,7 +686,9 @@ let entry_module = "__main__"
 //
 // One reader, so the prototype and the body cannot answer it apart.
 fn cg_decl_fn_is_internal(fn_node: Int) -> Bool {
-    match unit_linkage {
+    // A copy is the unit's own whatever the shape, and every unit that writes one names it.
+    if is_copy_on_demand(fn_node) { return true }
+    match unit_decls.linkage {
         UnitLinkage.AllExternal => return false
         UnitLinkage.ProgramModuleOnly => {
             if cg_reg_module_of(fn_node) != entry_module { return false }
@@ -697,7 +749,7 @@ pub fn cg_decl_emit_impl_method_decl(method: Int, is_static: Bool) ! State, Diag
     if cg_reg_impl_of(method) < 0 { return }
     if !site_is_declared(cg_decl_body_site(method)) { return }
     cg_decl_emit_signature_decl(method, cg_decl_c_name(method), is_static || cg_decl_fn_is_internal(method))
-    emit_display_dispatch_decl(method, is_static)
+    emit_display_dispatch_decl(method, is_static || is_copy_on_demand(method))
 }
 
 // ── The Display dispatcher ───────────────────────────────────────────────────
@@ -898,7 +950,7 @@ fn site_is_declared(site: BodySite) -> Bool {
 
 pub fn cg_decl_emit_fn_def(fn_node: Int, is_static: Bool, body: Int) ! State, Diag.Report {
     cg_decl_emit_signature_def(fn_node, cg_decl_c_name(fn_node), is_static || cg_decl_fn_is_internal(fn_node), body)
-    emit_display_dispatch_def(fn_node, is_static)
+    emit_display_dispatch_def(fn_node, is_static || is_copy_on_demand(fn_node))
 }
 
 // ── Foreign wrappers ───────────────────────────────────────────────────
@@ -1412,13 +1464,14 @@ pub fn cg_decl_has_deferred_global(globals: List[Int], inits: Map[Int, Int]) -> 
 // archive's header and shares its runtime storage, as a user unit does, but every program
 // that links it calls into it, so nothing in it is private.
 pub fn cg_decl_emit_prologue(user_tu: Bool, over_std: Bool, define_storage: Bool, test_build: Bool, header_guard: Str, self_header: Str) ! State, Diag.Report {
-    unit_linkage = if header_guard != "" || self_header != "" || define_storage || over_std {
+    let linkage = if header_guard != "" || self_header != "" || define_storage || over_std {
         UnitLinkage.AllExternal
     } else if user_tu {
         UnitLinkage.ProgramModuleOnly
     } else {
         UnitLinkage.WholeUnit
     }
+    unit_decls = UnitDecls { linkage: linkage, copies: unit_decls.copies, named: unit_decls.named }
     print_prologue(user_tu || over_std, define_storage, test_build, header_guard, self_header)
     // A unit's own header includes the types header, which holds the foreign prologue. A
     // header with no include guard must reach a unit once: C17 rejects a struct defined twice.
@@ -1721,6 +1774,7 @@ fn std_forwarding_body(decl: Int, ret: Str) -> Int ! Diag.Report {
     }
     args.push(ir_evidence_address(decl, ir_evidence_vector(decl, c_ev_type_name(), c_ev_current(), SlotForm.Inline)))
     let ret_tid = fn_ret_tid(decl)
+    cg_decl_note_use(decl)
     let call = ir_call_direct(ret_tid, decl, ret, cg_decl_c_name(decl), layout_of(ret_tid, Position.Return).slot_form, args)
     ir_block(decl, [ir_return(decl, call)])
 }
