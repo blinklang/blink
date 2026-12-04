@@ -12514,6 +12514,20 @@ fn tc_warn_todo_in_code(fn_name: Str, node: Int) ! Diag.Report {
     diag_warn_at_notes("TodoInCode", TODO_IN_CODE, "`todo()` left in code", node, help, ["upgrade to error in blink.toml: [lints] W0703 = \"error\""])
 }
 
+// The signature of the io handle method `caller`, of a row of io_op_rows marked typed. A typed
+// row with no arm here is a compiler bug: the panic ends the run as an internal error.
+fn register_io_op_sig(caller: Str, bytes_t: Int) {
+    match caller {
+        "read_line" => register_intrinsic_fn_sig("io.read_line", [], make_option_type(TYPE_STR))
+        // Named as §4.4.9 names it, so the W0545 fix can spell a read_bytes clause.
+        "read_bytes" => register_named_intrinsic_fn_sig("io.read_bytes", [TYPE_INT], ["n"], bytes_t)
+        "read_all" => register_intrinsic_fn_sig("io.read_all", [], TYPE_STR)
+        // Named as the §4.4 table names it, so a print_raw_bytes clause matches the call it answers.
+        "print_raw_bytes" => register_named_intrinsic_fn_sig("io.print_raw_bytes", [bytes_t], ["b"], TYPE_VOID)
+        _ => panic("io_op_rows marks `io.{caller}` typed, but register_io_op_sig writes no signature for it")
+    }
+}
+
 // The signature of every namespace intrinsic typecheck is allowed to know.
 //
 // Codegen knows all of them: each emitter at codegen_methods.bl:2651-3640 sets
@@ -12550,12 +12564,11 @@ fn register_ns_intrinsic_sigs() {
     // of §4.4.2.
     register_intrinsic_fn_sig("net.listen", [TYPE_STR, TYPE_INT], TYPE_INT)
 
-    register_intrinsic_fn_sig("io.read_line", [], make_option_type(TYPE_STR))
-    // Named as §4.4.9 names it, so the W0545 fix can spell a read_bytes clause.
-    register_named_intrinsic_fn_sig("io.read_bytes", [TYPE_INT], ["n"], bytes_t)
-    register_intrinsic_fn_sig("io.read_all", [], TYPE_STR)
-    // Named as the §4.4 table names it, so a print_raw_bytes clause matches the call it answers.
-    register_named_intrinsic_fn_sig("io.print_raw_bytes", [bytes_t], ["b"], TYPE_VOID)
+    // The typed column of io_op_rows is the one list of the io.* calls that have a signature:
+    // codegen lowers the argument of every other io call as text (io_op_renders_its_argument).
+    for row in io_op_rows() {
+        if row.typed { register_io_op_sig(row.caller, bytes_t) }
+    }
 
     // fs.* — the public filesystem surface returns Result[T, FsError] per
     // sections/04_effects.md:800-867; codegen redirects each to the fs_do_* wrapper. When the
@@ -12573,43 +12586,7 @@ fn register_ns_intrinsic_sigs() {
         register_intrinsic_fn_sig("fs.stat", [TYPE_STR], make_result_type(file_info_t, fs_err_t))
     }
 
-    // process.* takes the signature its std.process default declares, keyword and default
-    // included, so the call, a handler clause and the default body cannot differ. The loader
-    // loads std.process for any program that names the handle; one that does not has no
-    // process.* signature to need.
-    match nr_module_names.get(builtin_op_module("Process").replace(".", "_")) {
-        Some(names) => {
-            for row in builtin_op_rows("Process") {
-                match names.sigs.get(row.default_fn) {
-                    Some(sig) => fnsig_map.insert("process.{row.op}", sig)
-                    None => {}
-                }
-            }
-        }
-        None => {}
-    }
-
-    // A Rand operation and the rand.* call differ (§4.4.7): a handler clause and
-    // `default.int(lo, hi)` take the signature of the op's std default, and `rand.int(r)`
-    // takes its wrapper's. The loader loads std.rand_ops for any program that names either.
-    match nr_module_names.get(builtin_op_module("Rand").replace(".", "_")) {
-        Some(names) => {
-            for row in builtin_op_rows("Rand") {
-                match names.sigs.get(row.default_fn) {
-                    Some(sig) => fnsig_map.insert(builtin_handler_op_key("Rand", row.op), sig)
-                    None => {}
-                }
-                match names.sigs.get(builtin_op_surface_fn("Rand", row.op)) {
-                    Some(sig) => fnsig_map.insert("rand.{row.op}", sig)
-                    None => {}
-                }
-            }
-        }
-        None => {}
-    }
-
-
-    // No row: a trace line is runtime output, not an operation (§8.15.7).
+    // trace is no effect, so trace.log has no op row: a trace line is runtime output (§8.15.7).
     register_intrinsic_fn_sig("trace.log", [TYPE_STR, TYPE_STR], TYPE_VOID)
 
     register_intrinsic_fn_sig("env.args", [], make_list_type(TYPE_STR))
@@ -25681,7 +25658,7 @@ fn tc_ns_call_reads_module(ns: Str) -> Int {
     if here == "" { return 0 }
     // The built-in `trace` has no module of its own, so any module bound to the name is the file's.
     if ns == "trace" { return 1 }
-    if here == builtin_op_module(builtin_op_root_of_handle(ns)).replace(".", "_") { return 0 }
+    if here == builtin_op_module_key(builtin_op_root_of_handle(ns)) { return 0 }
     1
 }
 
@@ -25697,7 +25674,7 @@ pub fn tc_namespace_call_reads_module(call: Int) -> Bool ! State {
     // The built-in `trace.log` has no declaration, so any `trace.log` declaration is the file's module.
     if node_name(obj) == "trace" { return true }
     let root = builtin_op_root_of_handle(node_name(obj))
-    node_module(decl) != builtin_op_module(root).replace(".", "_") || builtin_op_surface_fn(root, node_method(call)) == node_name(decl)
+    node_module(decl) != builtin_op_module_key(root) || builtin_op_surface_fn(root, node_method(call)) == node_name(decl)
 }
 
 // The module key of the function the site is in, or of the site itself at module scope. A test
@@ -25713,9 +25690,8 @@ fn tc_site_module(site: Int) -> Str {
 // the call is the operation itself, which the wrapper performs once. -1 when the module that
 // signs it is not loaded.
 fn tc_infer_builtin_surface_call(node: Int, root: Str, handle: Str, method: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    let raw = tc_site_module(node) == builtin_op_module(root).replace(".", "_")
-    let key = if raw { builtin_handler_op_key(root, method) } else { "{handle}.{method}" }
-    let sig = lookup_fnsig(key)
+    let raw = tc_site_module(node) == builtin_op_module_key(root)
+    let sig = if raw { builtin_op_default_sig(root, method) } else { builtin_op_call_sig(root, method) }
     if sig == -1 { return -1 }
     let fs = fnsig_pool.get(sig).unwrap()
     if !raw { nr_note_call_decl(node, fs.decl) }
@@ -26556,33 +26532,41 @@ pub type BuiltinOpRow {
     op: Str
     sub_effect: Str
     default_fn: Str
+    // The std fn whose signature a program's `{handle}.{op}` call takes, or "" when the call
+    // keeps an intrinsic signature (register_ns_intrinsic_sigs). Rand's is a wrapper (§4.4.7).
+    call_fn: Str
 }
 
 pub fn builtin_op_rows(root: Str) -> List[BuiltinOpRow] {
     match root {
+        // fs.* calls keep their intrinsic signatures: fs.stat is signed only when the program
+        // imports std.fs, which names FileInfo (register_ns_intrinsic_sigs).
         "FS" => [
-            BuiltinOpRow { op: "read", sub_effect: "Read", default_fn: "fs_do_read" },
-            BuiltinOpRow { op: "write", sub_effect: "Write", default_fn: "fs_do_write" },
-            BuiltinOpRow { op: "list_dir", sub_effect: "Read", default_fn: "fs_do_list_dir" },
-            BuiltinOpRow { op: "stat", sub_effect: "Read", default_fn: "fs_do_stat" },
-            BuiltinOpRow { op: "delete", sub_effect: "Delete", default_fn: "fs_do_delete" },
+            BuiltinOpRow { op: "read", sub_effect: "Read", default_fn: "fs_do_read", call_fn: "" },
+            BuiltinOpRow { op: "write", sub_effect: "Write", default_fn: "fs_do_write", call_fn: "" },
+            BuiltinOpRow { op: "list_dir", sub_effect: "Read", default_fn: "fs_do_list_dir", call_fn: "" },
+            BuiltinOpRow { op: "stat", sub_effect: "Read", default_fn: "fs_do_stat", call_fn: "" },
+            BuiltinOpRow { op: "delete", sub_effect: "Delete", default_fn: "fs_do_delete", call_fn: "" },
         ]
         "Process" => [
-            BuiltinOpRow { op: "run", sub_effect: "Spawn", default_fn: "process_do_run" },
-            BuiltinOpRow { op: "spawn", sub_effect: "Spawn", default_fn: "process_do_spawn" },
-            BuiltinOpRow { op: "wait", sub_effect: "Spawn", default_fn: "process_do_wait" },
-            BuiltinOpRow { op: "exec", sub_effect: "Spawn", default_fn: "process_do_exec" },
-            BuiltinOpRow { op: "signal", sub_effect: "Signal", default_fn: "process_do_signal" },
-            BuiltinOpRow { op: "can_limit", sub_effect: "Spawn", default_fn: "process_do_can_limit" },
+            BuiltinOpRow { op: "run", sub_effect: "Spawn", default_fn: "process_do_run", call_fn: "process_do_run" },
+            BuiltinOpRow { op: "spawn", sub_effect: "Spawn", default_fn: "process_do_spawn", call_fn: "process_do_spawn" },
+            BuiltinOpRow { op: "wait", sub_effect: "Spawn", default_fn: "process_do_wait", call_fn: "process_do_wait" },
+            BuiltinOpRow { op: "exec", sub_effect: "Spawn", default_fn: "process_do_exec", call_fn: "process_do_exec" },
+            BuiltinOpRow { op: "signal", sub_effect: "Signal", default_fn: "process_do_signal", call_fn: "process_do_signal" },
+            BuiltinOpRow { op: "can_limit", sub_effect: "Spawn", default_fn: "process_do_can_limit", call_fn: "process_do_can_limit" },
         ]
         "Rand" => [
-            BuiltinOpRow { op: "int", sub_effect: "", default_fn: "rand_do_int" },
-            BuiltinOpRow { op: "float", sub_effect: "", default_fn: "rand_do_float" },
-            BuiltinOpRow { op: "bytes", sub_effect: "", default_fn: "rand_do_bytes" },
+            BuiltinOpRow { op: "int", sub_effect: "", default_fn: "rand_do_int", call_fn: "rand_int" },
+            BuiltinOpRow { op: "float", sub_effect: "", default_fn: "rand_do_float", call_fn: "rand_float" },
+            BuiltinOpRow { op: "bytes", sub_effect: "", default_fn: "rand_do_bytes", call_fn: "rand_bytes" },
         ]
         _ => []
     }
 }
+
+// The key of builtin_op_module(root) in the per-module tables (node_module, nr_module_decl).
+pub fn builtin_op_module_key(root: Str) -> Str { builtin_op_module(root).replace(".", "_") }
 
 // The module that holds a root's default bodies, as the loader names it.
 pub fn builtin_op_module(root: Str) -> Str {
@@ -26631,8 +26615,49 @@ pub fn builtin_op_sub_effect(root: Str, op: Str) -> Str {
 // Rand's wrappers (§4.4.7) take the arguments a program writes, check the answer and perform
 // the operation once. "" when the handle call is the operation.
 pub fn builtin_op_surface_fn(root: Str, op: Str) -> Str {
-    if root != "Rand" || !builtin_op_exists(root, op) { return "" }
-    "rand_{op}"
+    for row in builtin_op_rows(root) {
+        if row.op == op { return if row.call_fn == row.default_fn { "" } else { row.call_fn } }
+    }
+    ""
+}
+
+// The signature of the fn `name` that the std module of `root`'s default bodies declares, or -1
+// when the program does not load that module. Read from the declaration, so a fn of the program
+// spelled the same takes no part.
+fn builtin_op_std_sig(root: Str, name: Str) -> Int {
+    if name == "" { return -1 }
+    let decl = nr_module_decl(builtin_op_module_key(root), name)
+    if decl < 0 { -1 } else { fnsig_decls.fns.get(decl) ?? -1 }
+}
+
+// The signature of the std default body of the operation `op` of `root`: what a handler clause,
+// `default.op(...)` and a call of the op inside its own module take. -1 for a name that is no
+// operation of `root`.
+fn builtin_op_default_sig(root: Str, op: Str) -> Int {
+    for row in builtin_op_rows(root) {
+        if row.op == op { return builtin_op_std_sig(root, row.default_fn) }
+    }
+    -1
+}
+
+// The signature a program's handle call of the operation `op` takes from std, keyword and
+// default included, so the call, a handler clause and the default body cannot differ: the
+// row's call_fn. -1 for a call that keeps an intrinsic signature, and when the program does
+// not load the module.
+fn builtin_op_call_sig(root: Str, op: Str) -> Int {
+    for row in builtin_op_rows(root) {
+        if row.op == op { return builtin_op_std_sig(root, row.call_fn) }
+    }
+    -1
+}
+
+// Whether the handle calls of `root` take their signatures from std fns (a call_fn in its
+// rows), so its handler clauses take the std default's signature too.
+fn builtin_op_signs_from_std(root: Str) -> Bool {
+    for row in builtin_op_rows(root) {
+        if row.call_fn != "" { return true }
+    }
+    false
 }
 
 // The handle spelling of a compiled builtin root, or "" for a name that is no such root.
@@ -26663,21 +26688,24 @@ pub type IoOpRow {
     caller: Str
     sub_effect: Str
     primitive: Bool
+    // Whether the caller has an io. intrinsic signature: register_ns_intrinsic_sigs signs each
+    // typed row and only those. The print family takes any value Display renders, so it has none.
+    typed: Bool
 }
 
 pub fn io_op_rows() -> List[IoOpRow] {
     [
-        IoOpRow { op: "print", caller: "println", sub_effect: "Print", primitive: true },
-        IoOpRow { op: "print_no_nl", caller: "print", sub_effect: "Print", primitive: true },
-        IoOpRow { op: "print_raw", caller: "print_raw", sub_effect: "Print", primitive: false },
-        IoOpRow { op: "print_raw_bytes", caller: "print_raw_bytes", sub_effect: "Print", primitive: true },
-        IoOpRow { op: "eprint", caller: "eprintln", sub_effect: "Eprint", primitive: true },
-        IoOpRow { op: "eprint_no_nl", caller: "eprint", sub_effect: "Eprint", primitive: true },
-        IoOpRow { op: "eprint_raw", caller: "eprint_raw", sub_effect: "Eprint", primitive: false },
-        IoOpRow { op: "log", caller: "log", sub_effect: "Log", primitive: true },
-        IoOpRow { op: IO_READ_PRIMITIVE, caller: IO_READ_PRIMITIVE, sub_effect: "Read", primitive: true },
-        IoOpRow { op: "read_line", caller: "read_line", sub_effect: "Read", primitive: false },
-        IoOpRow { op: "read_all", caller: "read_all", sub_effect: "Read", primitive: false },
+        IoOpRow { op: "print", caller: "println", sub_effect: "Print", primitive: true, typed: false },
+        IoOpRow { op: "print_no_nl", caller: "print", sub_effect: "Print", primitive: true, typed: false },
+        IoOpRow { op: "print_raw", caller: "print_raw", sub_effect: "Print", primitive: false, typed: false },
+        IoOpRow { op: "print_raw_bytes", caller: "print_raw_bytes", sub_effect: "Print", primitive: true, typed: true },
+        IoOpRow { op: "eprint", caller: "eprintln", sub_effect: "Eprint", primitive: true, typed: false },
+        IoOpRow { op: "eprint_no_nl", caller: "eprint", sub_effect: "Eprint", primitive: true, typed: false },
+        IoOpRow { op: "eprint_raw", caller: "eprint_raw", sub_effect: "Eprint", primitive: false, typed: false },
+        IoOpRow { op: "log", caller: "log", sub_effect: "Log", primitive: true, typed: false },
+        IoOpRow { op: IO_READ_PRIMITIVE, caller: IO_READ_PRIMITIVE, sub_effect: "Read", primitive: true, typed: true },
+        IoOpRow { op: "read_line", caller: "read_line", sub_effect: "Read", primitive: false, typed: true },
+        IoOpRow { op: "read_all", caller: "read_all", sub_effect: "Read", primitive: false, typed: true },
     ]
 }
 
@@ -26771,11 +26799,14 @@ pub fn is_io_read_op(op: Str) -> Bool { io_op_sub_effect(op) == "Read" }
 
 pub fn is_io_read_derived_op(op: Str) -> Bool { is_io_derived_op(op) && is_io_read_op(op) }
 
-// Whether a call of the io handle method `method` renders its argument as text: whether it has
-// no io. intrinsic signature. The print family takes any value Display renders, so it has none;
-// a method with one takes the types it declares.
-pub fn io_op_renders_its_argument(method: Str) -> Bool ! State {
-    !fnsig_map.contains_key("io.{method}")
+// Whether a call of the io handle method `method` renders its argument as text: whether its
+// row is not typed. A typed method has an io. intrinsic signature and takes the types it
+// declares.
+pub fn io_op_renders_its_argument(method: Str) -> Bool {
+    for row in io_op_rows() {
+        if row.caller == method { return !row.typed }
+    }
+    true
 }
 
 // Whether `op` is an IO operation whose omission runs its std.io_derived body (§4.4).
@@ -26813,15 +26844,19 @@ pub fn handles_io_derived(eff: Str) -> Bool {
     false
 }
 
-// No source spelling reaches this key, so no declaration can take it over.
+// The fnsig_map key of a builtin handler operation that has no std default fn to read the
+// signature from. No source spelling reaches it, so no declaration can take it over.
 fn builtin_handler_op_key(root: Str, op: Str) -> Str {
     "Handler[{root}].{op}"
 }
 
 // The signature of a handler operation of a builtin root, or -1 for a name the spec does not
-// give that root. A caller name such as println is no operation. Registered on first use, so only a program that
-// delegates a Time operation or omits one from a Time handler looks up Instant and Duration.
+// give that root. A caller name such as println is no operation. A root whose calls are
+// signed by std fns takes its std default's declaration. The rest are registered on first
+// use, so only a program that delegates a Time operation or omits one from a Time handler
+// looks up Instant and Duration.
 fn builtin_handler_op_sig(root: Str, op: Str) -> Int ! Diag.Report {
+    if builtin_op_signs_from_std(root) { return builtin_op_default_sig(root, op) }
     let key = builtin_handler_op_key(root, op)
     let found = lookup_fnsig(key)
     if found != -1 { return found }
@@ -26839,7 +26874,8 @@ fn builtin_handler_op_sig(root: Str, op: Str) -> Int ! Diag.Report {
     } else if root == "Time" && op == "sleep" {
         register_named_intrinsic_fn_sig(key, [runtime_duration_tid()], ["d"], TYPE_VOID)
     } else if builtin_op_exists(root, op) || (root == "Env" && env_op_names().contains(op)) {
-        // The handle call's own signature, so a clause and the call it answers cannot differ.
+        // FS and Env: the handle call's own intrinsic signature, so a clause and the call it
+        // answers cannot differ.
         return lookup_fnsig("{str_to_lower(root)}.{op}")
     } else {
         return -1
@@ -30351,7 +30387,7 @@ fn nr_emit_private_access(name: Str, decl: Int, node: Int) ! Diag.Report {
 fn nr_default_body_op(name: Str, decl: Int) -> Option[(Str, Str)] {
     if decl == -1 { return None }
     for root in builtin_op_roots() {
-        let mod_key = builtin_op_module(root).replace(".", "_")
+        let mod_key = builtin_op_module_key(root)
         if nr_module_decl(mod_key, name) != decl { continue }
         for row in builtin_op_rows(root) {
             if row.default_fn == name { return Some((root.to_lower(), row.op)) }
@@ -45410,8 +45446,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if obj_name == "time" && method == "monotonic" { return runtime_monotonic_tid() }
                 if obj_name == "time" && method == "sleep" { return TYPE_VOID }
             }
-            // Every other namespace intrinsic, from the table
-            // register_ns_intrinsic_sigs put in fnsig_pool under `{namespace}.{method}`.
+            // Every other namespace intrinsic: a handle call whose row names a call_fn from that
+            // std fn (builtin_op_call_sig), the rest from the table register_ns_intrinsic_sigs
+            // put in fnsig_pool under `{namespace}.{method}`. A surface call (Rand) took the
+            // arm above, and only falls here when its std module is not loaded.
             // Not gated on is_import_module_name, unlike the time.* arms above: an
             // intrinsic needs no import (that is what makes it an intrinsic), and
             // is_intrinsic_method already restricts the namespace. nr_is_defined keeps a
@@ -45424,7 +45462,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let surface_ret = tc_infer_builtin_surface_call(node, surface_root, obj_name, method)
                     if surface_ret != -1 { return surface_ret }
                 }
-                let nsi = lookup_fnsig("{obj_name}.{method}")
+                let std_sig = if builtin_op_surface_fn(surface_root, method) == "" { builtin_op_call_sig(surface_root, method) } else { -1 }
+                let nsi = if std_sig != -1 { std_sig } else { lookup_fnsig("{obj_name}.{method}") }
                 if nsi != -1 {
                     let nsi_fs = fnsig_pool.get(nsi).unwrap()
                     // The count check inside is not a nicety: codegen indexes the argument
@@ -50056,7 +50095,7 @@ pub fn tc_call_reaches_op_wrapper(node: Int) -> Bool ! State {
 fn tc_tm_calls_op_wrapper(node: Int, ns: Str) -> Bool {
     let decl = tc_call_decl_node(node)
     let root = builtin_op_root_of_handle(ns)
-    decl >= 0 && node_module(decl) == builtin_op_module(root).replace(".", "_") && builtin_op_surface_fn(root, node_method(node)) == node_name(decl)
+    decl >= 0 && node_module(decl) == builtin_op_module_key(root) && builtin_op_surface_fn(root, node_method(node)) == node_name(decl)
 }
 
 // The callee of a call in `msg` as the source spells it: `st.get` through a module or type
