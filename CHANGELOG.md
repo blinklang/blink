@@ -16,6 +16,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ### Fixes
 
+- **A contract predicate resolves its names as the fn body does (section 3b).** A `@requires`, `@ensures` or `@where` that called a `@pure` fn, such as `@requires(small(k))`, stopped `blink build` and `blink run` with an internal error; it now compiles and checks, also when the fn is generic or in another module. A name that nothing binds, such as `@requires(nope(k))`, `@requires(zzz > 0)` or `@ensures(old(zz) == result)`, also stopped the compiler with an internal error; it is now error E0504 UndefinedFunction or E0506 UndefinedVariable, as in the body, under both `blink check` and `blink build`. A parameter that only a predicate reads no longer gets the warning W0600 UnusedVariable.
 - **`Instant.elapsed()` reads the clock through the installed `Time` handler.** Before, it read the system clock directly, so a test clock installed with `with` had no effect on it. Now `with` a handler whose `read` returns a fixed instant pins what `elapsed` returns.
 
 ## Breaking Changes (v0.62.0)

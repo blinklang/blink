@@ -1,0 +1,106 @@
+// A contract predicate is resolved by the name pass in the fn's own scope, as the body is: a
+// call in it reaches a declaration, a read reaches its binder or its global, and a name that
+// nothing binds gets the body's undefined-name error.
+
+import compile_test_helpers
+
+fn run_ok(src: Str, tag: Str, want: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    let r = compile_test_helpers.compile_and_run(src, tag)
+    if r.exit_code != 0 || r.out.trim() != want { io.println("FAIL {tag}: exit {r.exit_code} out {r.out} err {r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out.trim(), want)
+}
+
+fn src_pure_call_in_requires_and_ensures(arg: Str) -> Str {
+    "@pure\nfn small(n: Int) -> Bool \{ n < 100 }\n\n@requires(xs.len() > 0 && small(xs.len()))\n@ensures(result >= 0 && small(result))\n@verify(fallback: \"runtime\")\nfn first(xs: List[Int]) -> Int \{\n    let v = xs.get(0) ?? 0\n    if v < 0 \{ 0 } else \{ v }\n}\n\nfn main() \{ io.println(\"\{first([{arg}, 4])}\") }\n"
+}
+
+test "a @requires and an @ensures that call a @pure fn run" {
+    run_ok(src_pure_call_in_requires_and_ensures("3"), "_cpn_pure_call", "3")
+}
+
+test "an @ensures that calls a @pure fn still fails a result it refuses" {
+    let r = compile_test_helpers.compile_and_run(src_pure_call_in_requires_and_ensures("500"), "_cpn_pure_call_bad")
+    assert(r.exit_code != 0, "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("postcondition failed"), "got: {r.err_out}")
+}
+
+test "a @requires that calls a generic @pure fn runs" {
+    let src = "@pure\nfn pos[T](x: T, k: Int) -> Bool \{\n    k > 0\n}\n\n@requires(pos(x, k))\n@verify(fallback: \"runtime\")\nfn lim(x: Float, k: Int) -> Int \{\n    k + 1\n}\n\nfn main() \{\n    io.println(\"\{lim(2.5, 3)}\")\n}\n"
+    run_ok(src, "_cpn_generic_pure", "4")
+}
+
+test "a @where that calls a @pure fn runs" {
+    let src = "@pure\nfn small(n: Int) -> Bool \{ n < 100 }\n\ntype Small = Int @where(small(self))\n\nfn take(s: Small) -> Int \{ s }\n\nfn main() \{ io.println(\"\{take(3)}\") }\n"
+    run_ok(src, "_cpn_where_call", "3")
+}
+
+test "a @where that calls a @pure fn still refuses a value it does not hold for" {
+    let src = "@pure\nfn small(n: Int) -> Bool \{ n < 100 }\n\ntype Small = Int @where(small(self))\n\nfn take(s: Small) -> Int \{ s }\n\nfn main() \{ io.println(\"\{take(300)}\") }\n"
+    let r = compile_test_helpers.compile_and_run(src, "_cpn_where_call_bad")
+    assert(r.exit_code != 0, "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("refinement violated"), "got: {r.err_out}")
+}
+
+test "a @requires reads a module let" {
+    let src = "let LIMIT: Int = 10\n@requires(k < LIMIT)\n@verify(fallback: \"runtime\")\nfn f(k: Int) -> Int \{ k }\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+    run_ok(src, "_cpn_module_let", "2")
+}
+
+test "a @requires reads the parameter, not the body's shadow of it" {
+    let src = "@pure\nfn small(n: Int) -> Bool \{ n < 100 }\n@requires(small(small2))\n@verify(fallback: \"runtime\")\nfn f(small2: Int) -> Int \{\n    let small2 = \"s\"\n    small2.len()\n}\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+    run_ok(src, "_cpn_shadow", "1")
+}
+
+fn src_unknown_fn() -> Str {
+    "@requires(nope(k))\n@verify(fallback: \"runtime\")\nfn f(k: Int) -> Int \{ k }\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+}
+
+fn src_unknown_value() -> Str {
+    "@requires(zzz > 0)\n@verify(fallback: \"runtime\")\nfn f(k: Int) -> Int \{ k }\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+}
+
+fn expect_user_error(out: Str, code: Str, label: Str) ! IO.Print {
+    compile_test_helpers.expect_error(out, code, label)
+    let ice = out.contains("internal compiler error") || out.contains("\"severity\":\"ice\"") || out.contains("NodeCarriesNoType")
+    if ice { io.println("FAIL: {label}: an internal error in {out}") }
+    assert(!ice)
+}
+
+test "an unknown fn in a @requires is UndefinedFunction under check" {
+    expect_user_error(compile_test_helpers.check_via_cli(src_unknown_fn(), "cpn_unknown_fn"), "UndefinedFunction", "check: unknown fn")
+}
+
+test "an unknown fn in a @requires is UndefinedFunction under build" {
+    expect_user_error(compile_test_helpers.compile_and_capture(src_unknown_fn(), "_cpn_unknown_fn_build"), "UndefinedFunction", "build: unknown fn")
+}
+
+test "an unknown value in a @requires is UndefinedVariable under check" {
+    expect_user_error(compile_test_helpers.check_via_cli(src_unknown_value(), "cpn_unknown_value"), "UndefinedVariable", "check: unknown value")
+}
+
+test "an unknown value in a @requires is UndefinedVariable under build" {
+    expect_user_error(compile_test_helpers.compile_and_capture(src_unknown_value(), "_cpn_unknown_value_build"), "UndefinedVariable", "build: unknown value")
+}
+
+test "an unknown name in an @ensures or a @where is the body's error" {
+    let ens = "@ensures(result > zzz)\n@verify(fallback: \"runtime\")\nfn f(k: Int) -> Int \{ k }\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+    expect_user_error(compile_test_helpers.check_via_cli(ens, "cpn_unknown_ensures"), "UndefinedVariable", "check: unknown value in @ensures")
+    let wh = "type Small = Int @where(nope(self))\nfn take(s: Small) -> Int \{ s }\nfn main() \{ io.println(\"\{take(3)}\") }\n"
+    expect_user_error(compile_test_helpers.check_via_cli(wh, "cpn_unknown_where"), "UndefinedFunction", "check: unknown fn in @where")
+}
+
+test "an unknown name inside old() in an @ensures is UndefinedVariable" {
+    let src = "@ensures(old(zz) == result)\n@verify(fallback: \"runtime\")\nfn f(k: Int) -> Int \{ k }\nfn main() \{ io.println(\"\{f(2)}\") }\n"
+    expect_user_error(compile_test_helpers.check_via_cli(src, "cpn_unknown_in_old"), "UndefinedVariable", "check: unknown value in old()")
+    expect_user_error(compile_test_helpers.compile_and_capture(src, "_cpn_unknown_in_old_build"), "UndefinedVariable", "build: unknown value in old()")
+}
+
+test "a predicate of another module reaches that module's private fn and let" {
+    let lib = "let LIM: Int = 50\n\n@pure\nfn small(n: Int) -> Bool \{ n < LIM }\n\n@requires(small(k) && k < LIM)\n@verify(fallback: \"runtime\")\npub fn f(k: Int) -> Int \{ k }\n\npub type Small = Int @where(small(self) && self < LIM)\n"
+    let entry = "import plib\n\nfn take(s: plib.Small) -> Int \{ s }\n\nfn main() \{\n    io.println(\"\{plib.f(3)} \{take(4)}\")\n}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "plib", lib, "cpn_xmod_private")
+    let bad = out.contains("\"severity\":\"error\"") || out.contains("\"severity\":\"ice\"") || out.contains("internal compiler error")
+    if bad { io.println("FAIL: cross-module predicate: {out}") }
+    assert(!bad)
+}

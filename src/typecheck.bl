@@ -21351,15 +21351,17 @@ fn pv_decl_has_any_effect(decl: Int) -> Int {
 // `old(_)` call. Used to reject nested `old(old(_))`.
 let mut pv_in_old_depth: Int = 0
 
-fn pv_validate_call_target(call_name: Str, call_decl: Int, call_node: Int, in_ensures: Int) ! Diag.Report {
-    if call_name == "old" {
-        if in_ensures == 0 {
-            diag_error_at("OldOutsideEnsures", OLD_OUTSIDE_ENSURES, "`old(_)` is only valid inside @ensures predicates", call_node, "move the `old(_)` reference into an @ensures predicate")
-        } else if pv_in_old_depth != 0 {
-            diag_error_at("OldOutsideEnsures", OLD_OUTSIDE_ENSURES, "`old(_)` may not be nested — `old(old(_))` is not meaningful", call_node, "remove the outer `old(_)`")
-        }
-        return
+fn pv_validate_old_call(call_node: Int, in_ensures: Int) ! Diag.Report {
+    if in_ensures == 0 {
+        diag_error_at("OldOutsideEnsures", OLD_OUTSIDE_ENSURES, "`old(_)` is only valid inside @ensures predicates", call_node, "move the `old(_)` reference into an @ensures predicate")
+    } else if pv_in_old_depth != 0 {
+        diag_error_at("OldOutsideEnsures", OLD_OUTSIDE_ENSURES, "`old(_)` may not be nested — `old(old(_))` is not meaningful", call_node, "remove the outer `old(_)`")
     }
+}
+
+// Whether a predicate may call what `call_node` reaches. It reads the declaration the name pass
+// recorded for the call, so it runs after that pass.
+fn pv_validate_call_target(call_name: Str, call_decl: Int, call_node: Int) ! Diag.Report {
     if pv_is_whitelisted_call(call_name) != 0 { return }
     if pv_is_whitelisted_ffi_wrapper(call_decl) != 0 { return }
     if tc_decl_is_pure(call_decl) { return }
@@ -21473,18 +21475,16 @@ fn pv_walk(expr: Int, in_ensures: Int) ! Diag.Report {
         return
     }
 
-    // Calls. Parser stores callee in `left` (typically an Ident).
+    // Calls. Parser stores callee in `left` (typically an Ident). What a call may reach is
+    // judged after name resolution, by pv_judge_calls.
     if k == NodeKind.Call {
         let callee = node_left(expr)
-        let mut call_name = ""
-        let mut call_decl = -1
-        if callee != -1 {
-            call_name = tc_unresolved_callee_name(node_name(callee))
-            if node_kind(callee) == NodeKind.Ident { call_decl = pv_bare_callee_decl(node_name(callee)) }
-        }
-        pv_validate_call_target(call_name, call_decl, expr, in_ensures)
+        let call_name = if callee != -1 { tc_unresolved_callee_name(node_name(callee)) } else { "" }
         let is_old = if call_name == "old" { 1 } else { 0 }
-        if is_old != 0 { pv_in_old_depth = pv_in_old_depth + 1 }
+        if is_old != 0 {
+            pv_validate_old_call(expr, in_ensures)
+            pv_in_old_depth = pv_in_old_depth + 1
+        }
         let args_sl = node_args(expr)
         if args_sl != -1 {
             let mut i = 0
@@ -21497,22 +21497,6 @@ fn pv_walk(expr: Int, in_ensures: Int) ! Diag.Report {
         return
     }
     if k == NodeKind.MethodCall {
-        let mname = node_method(expr)
-        // Method calls bypass the impurity check when on the whitelist
-        // (`xs.len()`, `o.unwrap()`, etc.). For everything else we have no
-        // way today to know which trait/impl the method resolves to without
-        // running full method dispatch — so we accept conservatively and
-        // leave precise checking to the @pure registry.
-        if pv_is_whitelisted_call(mname) == 0 {
-            // Only a module qualifier names a fn here, and that call is judged as a bare call
-            // is. A real method call names no free fn, so a fn that shares the method's name
-            // says nothing about it.
-            let obj = node_obj(expr)
-            if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_qualifier_module_here(node_name(obj)) != "" {
-                let qualifier = node_name(obj)
-                pv_validate_call_target("{qualifier}.{mname}", nr_resolve_qualified_decl(qualifier, mname), expr, in_ensures)
-            }
-        }
         pv_walk(node_obj(expr), in_ensures)
         let m_args_sl = node_args(expr)
         if m_args_sl != -1 {
@@ -21602,21 +21586,90 @@ fn pv_validate_type_alias(td: Int) ! Diag.Report {
     pv_walk_recording(where_pred, 0)
 }
 
+// The calls in each contract predicate of the program, judged by the declaration each reaches.
+// After name resolution, which records that declaration, and before inference, which types
+// only the predicates this leaves unrefused. A fn's unrefused predicates then need a @verify.
+fn pv_judge_program_predicates(fns_sl: Int, impls_sl: Int, types_sl: Int) ! Diag.Report {
+    if fns_sl != -1 {
+        let mut i = 0
+        while i < sublist_length(fns_sl) {
+            pv_judge_fn_predicates(sublist_get(fns_sl, i))
+            i = i + 1
+        }
+    }
+    if impls_sl != -1 {
+        let mut i = 0
+        while i < sublist_length(impls_sl) {
+            let methods_sl = node_methods(sublist_get(impls_sl, i))
+            let mut j = 0
+            while methods_sl != -1 && j < sublist_length(methods_sl) {
+                pv_judge_fn_predicates(sublist_get(methods_sl, j))
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    if types_sl != -1 {
+        let mut i = 0
+        while i < sublist_length(types_sl) {
+            let td = sublist_get(types_sl, i)
+            let saved = tc_enter_body_module(td)
+            pv_judge_predicate(node_condition(td))
+            tc_leave_body_module(saved)
+            i = i + 1
+        }
+    }
+}
+
+fn pv_judge_fn_predicates(fn_node: Int) ! Diag.Report {
+    let anns_sl = node_handlers(fn_node)
+    if anns_sl == -1 { return }
+    let saved = tc_enter_body_module(fn_node)
+    let mut i = 0
+    while i < sublist_length(anns_sl) {
+        let ann = sublist_get(anns_sl, i)
+        let nm = node_name(ann)
+        let args_sl = if nm == "requires" || nm == "ensures" { node_args(ann) } else { -1 }
+        if args_sl != -1 && sublist_length(args_sl) > 0 { pv_judge_predicate(sublist_get(args_sl, 0)) }
+        i = i + 1
+    }
+    tc_leave_body_module(saved)
+    tc_check_contract_verifiable(fn_node)
+}
+
+fn pv_judge_predicate(pred: Int) ! Diag.Report {
+    if pred == -1 || pv_rejected_preds.contains_key(pred) { return }
+    let before = diag_count
+    pv_judge_calls(pred)
+    if diag_count > before { pv_rejected_preds.insert(pred, 1) }
+}
+
+fn pv_judge_calls(expr: Int) ! Diag.Report {
+    let k = node_kind(expr)
+    if k == NodeKind.Call {
+        let callee = node_left(expr)
+        let call_name = if callee != -1 { tc_unresolved_callee_name(node_name(callee)) } else { "" }
+        // `old(_)` is the entry snapshot, not a call; the validator placed it already.
+        if call_name != "old" { pv_validate_call_target(call_name, tc_call_decl_node(expr), expr) }
+    } else if k == NodeKind.MethodCall {
+        // Only a module qualifier names a fn here, and that call is judged as a bare call is. A
+        // real method call names no free fn, so a fn that shares the method's name says nothing
+        // about it. Methods on the whitelist (`xs.len()`, `o.unwrap()`) are always allowed.
+        let mname = node_method(expr)
+        let obj = node_obj(expr)
+        if pv_is_whitelisted_call(mname) == 0 && obj != -1 && node_kind(obj) == NodeKind.Ident && nr_qualifier_module_here(node_name(obj)) != "" {
+            pv_validate_call_target("{node_name(obj)}.{mname}", tc_call_decl_node(expr), expr)
+        }
+    }
+    for kid in node_value_child_ids(expr) { pv_judge_calls(kid) }
+}
+
 // ── @pure annotation + minimal purity check ─────────────────────────
 
 // Purity belongs to the declaration a call reaches: another module's fn of the same name says
 // nothing about it.
 fn tc_decl_is_pure(decl: Int) -> Bool ! State {
     decl >= 0 && node_kind(decl) == NodeKind.FnDef && has_annotation(decl, "pure") != 0
-}
-
-// The declaration a bare callee of a predicate reaches. Predicates are checked before name
-// resolution records what each call reaches, so the spelling is resolved here, in the module
-// that writes it.
-fn pv_bare_callee_decl(written: Str) -> Int {
-    let aliased = tc_aliased_callee_decl(written)
-    if aliased >= 0 { return aliased }
-    nr_resolve_bare_call_decl(written, nr_current_module)
 }
 
 // True if `fn_node` is a Blink wrapper around a C symbol on the predicate
@@ -25178,16 +25231,15 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         }
     }
 
-    // Validate contract predicates against the SMT-decidable subset.
-    // Runs before name resolution so reserved names (`result`, `old`)
-    // surface as E1304/E1305 rather than as generic E0506/E0504.
+    // The structural predicate checks run before name resolution so a misplaced `result` or
+    // `old` surfaces as E1304/E1305 rather than as E0506/E0504. What a call reaches is judged
+    // after it, by pv_judge_program_predicates.
     if fns_sl != -1 {
         let mut i = 0
         while i < sublist_length(fns_sl) {
             let saved = tc_enter_body_module(sublist_get(fns_sl, i))
             pv_validate_fn_contracts(sublist_get(fns_sl, i))
             tc_leave_body_module(saved)
-            tc_check_contract_verifiable(sublist_get(fns_sl, i))
             i = i + 1
         }
     }
@@ -25210,7 +25262,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
                 let saved = tc_enter_body_module(sublist_get(methods_sl, j))
                 pv_validate_fn_contracts(sublist_get(methods_sl, j))
                 tc_leave_body_module(saved)
-                tc_check_contract_verifiable(sublist_get(methods_sl, j))
                 j = j + 1
             }
             i = i + 1
@@ -25460,6 +25511,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
 
     // Phase 1: Name resolution
     resolve_names(program)
+    pv_judge_program_predicates(fns_sl, node_methods(program), types_sl)
     nr_warn_unused = 0
     // After name resolution, which reads each qualified effect name in a row or a budget.
     tc_resolve_fnsig_effect_names()
@@ -36572,6 +36624,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
             nr_current_module = node_module(td)
             nr_check_type_decl(td)
             nr_check_field_defaults(td)
+            nr_check_where_predicate(td)
             i = i + 1
         }
     }
@@ -37011,6 +37064,7 @@ fn nr_check_fn_scope(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.R
             nr_check_type_ref(ret_str, fn_node)
         }
     }
+    if binds_params { nr_check_contract_predicates(fn_node) }
     if nr_is_ffi == 0 {
         let body = node_body(fn_node)
         if body != -1 {
@@ -37019,6 +37073,63 @@ fn nr_check_fn_scope(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.R
     }
     tc_pop_tparam_scope(fn_tparams)
     nr_pop_scope()
+}
+
+// The @requires and @ensures of a fn read the parameters, so they are resolved after those
+// are bound and before the body can shadow one. A predicate the structural validator refused
+// is not typed, so it is not resolved either.
+// @allow: the ensures flag is reset on the way out.
+@allow(UnrestoredMutation)
+fn nr_check_contract_predicates(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let anns_sl = node_handlers(fn_node)
+    if anns_sl == -1 { return }
+    let mut i = 0
+    while i < sublist_length(anns_sl) {
+        let ann = sublist_get(anns_sl, i)
+        let nm = node_name(ann)
+        let args_sl = if nm == "requires" || nm == "ensures" { node_args(ann) } else { -1 }
+        if args_sl != -1 && sublist_length(args_sl) > 0 {
+            let pred = sublist_get(args_sl, 0)
+            if !pv_rejected_preds.contains_key(pred) {
+                if nm == "ensures" {
+                    nr_push_scope()
+                    nr_define_predicate_binder("result", tc_result_binder(fn_node))
+                    tc_in_ensures_predicate = 1
+                    nr_check_node(pred)
+                    tc_in_ensures_predicate = 0
+                    nr_pop_scope()
+                } else {
+                    nr_check_node(pred)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// The node that binds `result` in the @ensures of `fn_node`. Each pass that binds it names this
+// node, so a read of `result` records one binder whichever pass reads it.
+pub fn tc_result_binder(fn_node: Int) -> Int { fn_node }
+
+// `result` and `self` are bound by the contract itself, so a predicate that does not read one
+// leaves nothing unused.
+fn nr_define_predicate_binder(name: Str, node: Int) {
+    nr_define_typed(name, 0, TYPE_UNKNOWN, node)
+    nr_scope_reads.set(nr_scope_reads.len() - 1, 1)
+}
+
+// A @where is an expression over `self`, the value of the alias's base type, in the module
+// and the type parameters of its declaration.
+fn nr_check_where_predicate(td: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let pred = node_condition(td)
+    if pred == -1 || pv_rejected_preds.contains_key(pred) { return }
+    let tparams = node_type_params(td)
+    tc_push_tparam_scope(tparams)
+    nr_push_scope()
+    nr_define_predicate_binder("self", td)
+    nr_check_node(pred)
+    nr_pop_scope()
+    tc_pop_tparam_scope(tparams)
 }
 
 // The bounds a list of binders carries (`[U: Tr[Int]]`, or an impl's `where T: Tr[Int]`).
@@ -38535,7 +38646,11 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 // intrinsic: a user fn of that spelling, pub or not, is never in scope there, so
                 // it must not be reported as unselected or private, nor take the intrinsic's place.
                 let range_intrinsic = fn_name == "range_bounds" && tc_site_in_std(node) && nr_resolve_bare_decl(fn_name, nr_current_module) < 0
-                if nr_refuse_self_outside(fn_name, callee) {
+                // Inference reads `old` in an @ensures as the entry snapshot, not a call, so the
+                // name pass must not resolve it either; its argument is walked below.
+                if fn_name == "old" && tc_in_ensures_predicate != 0 {
+                    // Nothing to resolve.
+                } else if nr_refuse_self_outside(fn_name, callee) {
                     tc_type_args_unresolved.insert(node, 1)
                 } else if fn_name == "on_panic" && !nr_on_panic_is_bound_here() {
                     tc_type_args_unresolved.insert(node, 1)
@@ -49114,7 +49229,7 @@ fn tc_type_contract_predicates(fn_node: Int, ret_tid: Int) ! TypeCheck.Resolve, 
                 let is_ens = nm == "ensures"
                 if is_ens {
                     nr_push_scope()
-                    nr_define_typed("result", 0, ret_tid, -1)
+                    nr_define_typed("result", 0, ret_tid, tc_result_binder(fn_node))
                     tc_in_ensures_predicate = 1
                 }
                 tc_type_predicate(pred, "@{nm}")
@@ -49159,7 +49274,7 @@ fn tc_stamp_where_predicate(td: Int, seen: List[Int]) ! TypeCheck.Resolve, TypeC
     let saved_module = nr_current_module
     nr_current_module = node_module(td)
     nr_push_scope()
-    nr_define_typed("self", 0, resolve_type_ann(node_value(td)), -1)
+    nr_define_typed("self", 0, resolve_type_ann(node_value(td)), td)
     tc_type_predicate(pred, "@where")
     nr_pop_scope()
     nr_current_module = saved_module

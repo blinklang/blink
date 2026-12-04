@@ -23,7 +23,7 @@ import typecheck.{
     TyKind, range_repr_tid, TYPE_BOOL, TYPE_CHAR, TYPE_FLOAT, TYPE_INT, TYPE_U32, TYPE_NEVER, TYPE_STR, TYPE_VOID,
     tc_call_declared_name, tc_enum_has_payload, tc_global_decl_node, tc_let_binder_is_discard, tc_let_mut_root,
     tc_lookup_node_tid, tc_resolve, tc_tid_kind, make_list_type,
-    tc_alias_decl_of_ann, tc_ensures_preds_of, tc_is_old_snapshot, tc_requires_preds_of,
+    tc_alias_decl_of_ann, tc_ensures_preds_of, tc_is_old_snapshot, tc_requires_preds_of, tc_result_binder,
     tc_is_panic_hook_item, tc_panic_hook_fn_type, tc_panic_info_type, make_option_type,
 }
 import layout.{
@@ -139,20 +139,21 @@ let mut cs_current_fn_name: Str = ""
 // runtime-fallback contract, and the alias declarations whose @where the returned value must
 // meet. Saved and restored around a function's own body, the same as its name. `scope` is
 // the frame that holds the parameters: a check names a parameter, never a body local that
-// shadows it at the exit.
+// shadows it at the exit. `result_binder` is the node typecheck bound `result` to.
 type ExitChecks {
     ensures: List[Int]
     where_decls: List[Int]
     scope: Int
+    result_binder: Int
 }
 
-let mut cs_exit: ExitChecks = ExitChecks { ensures: [], where_decls: [], scope: -1 }
+let mut cs_exit: ExitChecks = ExitChecks { ensures: [], where_decls: [], scope: -1, result_binder: -1 }
 
 pub fn cg_stmt_reset() ! State {
     scope_stack = []
     mv_work = []
     cs_current_fn_name = ""
-    cs_exit = ExitChecks { ensures: [], where_decls: [], scope: -1 }
+    cs_exit = ExitChecks { ensures: [], where_decls: [], scope: -1, result_binder: -1 }
 }
 
 // ── Types, spellings and names ────────────────────────────────────────────
@@ -370,8 +371,9 @@ fn lower_fn_body_as_current(fn_node: Int, bound: Bool, tail: Int, body: Int, par
     let fn_name = fn_def_display_name(fn_node)
     let saved_fn_name = cs_current_fn_name
     cs_current_fn_name = fn_name
+    let result_binder = tc_result_binder(fn_node)
     let saved_exit = cs_exit
-    cs_exit = ExitChecks { ensures: [], where_decls: [], scope: params }
+    cs_exit = ExitChecks { ensures: [], where_decls: [], scope: params, result_binder: result_binder }
     let lowered = lower_fn_body_with_contracts(fn_node, bound, tail, body)
     cs_exit = saved_exit
     cs_current_fn_name = saved_fn_name
@@ -404,19 +406,19 @@ fn contract_entry(fn_node: Int, returns_value: Bool) -> List[Int] ! Diag.Report 
         let p = sublist_get(params, i)
         let source = binder_c_local(node_name(p), p)
         for td in where_decls_of(node_type_ann(p)) {
-            stmts.push(contract_check(node_condition(td), where_failure(td), "self", stmt_tid(p), source, cs_exit.scope))
+            stmts.push(contract_check(node_condition(td), where_failure(td), "self", td, stmt_tid(p), source, cs_exit.scope))
         }
         i = i + 1
     }
     let where_decls = if returns_value { where_decls_of(node_type_ann(fn_node)) } else { [] }
-    cs_exit = ExitChecks { ensures: [], where_decls: where_decls, scope: cs_exit.scope }
+    cs_exit = ExitChecks { ensures: [], where_decls: where_decls, scope: cs_exit.scope, result_binder: cs_exit.result_binder }
     if !contract_runtime(fn_node) { return stmts }
     for pred in tc_requires_preds_of(fn_node) {
-        stmts.push(contract_check(pred, "precondition failed: @requires in {fn_def_display_name(fn_node)}", "", -1, "", cs_exit.scope))
+        stmts.push(contract_check(pred, "precondition failed: @requires in {fn_def_display_name(fn_node)}", "", -1, -1, "", cs_exit.scope))
     }
     let ensures = tc_ensures_preds_of(fn_node)
     for pred in ensures { snapshot_olds(pred, stmts) }
-    cs_exit = ExitChecks { ensures: ensures, where_decls: where_decls, scope: cs_exit.scope }
+    cs_exit = ExitChecks { ensures: ensures, where_decls: where_decls, scope: cs_exit.scope, result_binder: cs_exit.result_binder }
     stmts
 }
 
@@ -480,15 +482,16 @@ fn snapshot_olds(node: Int, out: List[Int]) ! Diag.Report {
 }
 
 // `if (!pred) panic`, with `binder` bound to the C local `source` of type `tid` while the
-// predicate lowers. A tid below zero binds nothing. The predicate is one AST lowered at
+// predicate lowers, under `binder_node`, the node typecheck bound it to. A tid below zero
+// binds nothing. The predicate is one AST lowered at
 // every exit, so the temps it names are forgotten once its check is built. It lowers in a
 // frame under `params`, so a name in it reads the parameter even where a body local
 // shadows that name at the exit.
-fn contract_check(pred: Int, what: Str, binder: Str, tid: Int, source: Str, params: Int) -> Int ! Diag.Report {
+fn contract_check(pred: Int, what: Str, binder: Str, binder_node: Int, tid: Int, source: Str, params: Int) -> Int ! Diag.Report {
     let scope = open_scope_under(params)
     let mut stmts: List[Int] = []
     if tid >= 0 {
-        bind_binder_mut(scope, binder, tid, false, -1)
+        bind_binder_mut(scope, binder, tid, false, binder_node)
         let bound = binder_c_local(binder, pred)
         let rec = layout_at(tid, Position.Local, pred)
         let read = ir_var_ref(tid, pred, rec.c_spelling, source, rec.slot_form)
@@ -513,7 +516,7 @@ fn contract_check(pred: Int, what: Str, binder: Str, tid: Int, source: Str, para
 fn contract_void_exit() -> List[Int] ! Diag.Report {
     let mut out: List[Int] = []
     for pred in cs_exit.ensures {
-        out.push(contract_check(pred, ensures_failure(), "", -1, "", cs_exit.scope))
+        out.push(contract_check(pred, ensures_failure(), "", -1, -1, "", cs_exit.scope))
     }
     out
 }
@@ -537,10 +540,10 @@ pub fn cg_stmt_return_value(node: Int, value: Int) -> Int ! State, Diag.Report {
     let rv = c_ensures_result_name()
     let mut stmts = [ir_let(rt, node, rec.c_spelling, rv, rec.slot_form, value)]
     for pred in cs_exit.ensures {
-        stmts.push(contract_check(pred, ensures_failure(), "result", rt, rv, cs_exit.scope))
+        stmts.push(contract_check(pred, ensures_failure(), "result", cs_exit.result_binder, rt, rv, cs_exit.scope))
     }
     for td in cs_exit.where_decls {
-        stmts.push(contract_check(node_condition(td), where_failure(td), "self", rt, rv, cs_exit.scope))
+        stmts.push(contract_check(node_condition(td), where_failure(td), "self", td, rt, rv, cs_exit.scope))
     }
     for s in cg_trace_exit_value(node, rt, ir_var_ref(rt, node, rec.c_spelling, rv, rec.slot_form)) { stmts.push(s) }
     let out = cg_promote_on_exit(rt, ir_var_ref(rt, node, rec.c_spelling, rv, rec.slot_form), node)
