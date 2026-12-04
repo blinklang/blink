@@ -1,0 +1,88 @@
+// A method call in a predicate is judged by a fn only when its receiver is a module qualifier:
+// `util.check(n)` is a call of util's `check`, judged as a bare call is (E1301 for an effectful
+// fn, E1302 for one that is not @pure). A real method call names no free fn, so a free fn that
+// shares the method's name must not decide it.
+
+import compile_test_helpers
+
+fn check_pkg(tag: Str, names: List[Str], srcs: List[Str]) -> Str ! Process.Spawn, FS.Write, FS.Read, Env.Read {
+    let root = "{compile_test_helpers.scratch_root()}/{tag}"
+    let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+    fs.write("{root}/blink.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap()
+    let mut i = 0
+    while i < names.len() {
+        fs.write("{root}/src/{names.get(i).unwrap()}.bl", srcs.get(i).unwrap()).unwrap()
+        i = i + 1
+    }
+    let result = process.run(compile_test_helpers.blinkc_path(), ["{root}/src/main.bl", "/dev/null", "--format", "json"]).unwrap()
+    "{result.out}{result.err_out}"
+}
+
+let effectful_check_src = #"pub fn check(n: Int) -> Bool ! IO {
+    io.println("side")
+    n > 0
+}
+"#
+
+// A pure trait method named like effectful fns elsewhere.
+let bag_src = #"trait Measured {
+    fn size(self) -> Int
+}
+
+type Bag { n: Int }
+
+impl Measured for Bag {
+    fn size(self) -> Int { self.n }
+}
+"#
+
+test "a predicate method call is not judged by an effectful namesake in an unimported module" {
+    let deep = "pub fn size(n: Int) -> Int ! IO \{\n    io.println(\"side\")\n    n\n}\n"
+    let mida = "import deep\npub fn g() -> Int ! IO \{ deep.size(1) }\n"
+    let main = "import mida\n\n{bag_src}\n@requires(b.size() > 0)\n@verify(fallback: \"runtime\")\nfn take(b: Bag) -> Int \{ b.n }\n\nfn main() \{\n    io.println(\"\{take(Bag \{ n: 1 })} \{mida.g()}\")\n}\n"
+    let out = check_pkg("pred_method_unimported_namesake", ["deep", "mida", "main"], [deep, mida, main])
+    assert(!out.contains("E1301"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a predicate method call is not judged by an effectful fn of the same name in its own module" {
+    let main = "{bag_src}\nfn size(n: Int) -> Int ! IO \{\n    io.println(\"side\")\n    n\n}\n\n@requires(b.size() > 0)\n@verify(fallback: \"runtime\")\nfn take(b: Bag) -> Int \{ b.n }\n\nfn main() \{\n    io.println(\"\{take(Bag \{ n: 1 })} \{size(2)}\")\n}\n"
+    let out = check_pkg("pred_method_own_namesake", ["main"], [main])
+    assert(!out.contains("E1301"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a predicate call of an effectful fn through its module qualifier is E1301" {
+    let main = "import util\n\n@requires(util.check(n))\n@verify(fallback: \"runtime\")\nfn take(n: Int) -> Int \{ n }\n\nfn main() \{\n    io.println(\"\{take(1)}\")\n}\n"
+    let out = check_pkg("pred_qualified_effectful", ["util", "main"], [effectful_check_src, main])
+    assert(out.contains("E1301"), out)
+}
+
+test "a predicate call of an effectful fn through an import alias is E1301" {
+    let main = "import util as u\n\n@requires(u.check(n))\n@verify(fallback: \"runtime\")\nfn take(n: Int) -> Int \{ n }\n\nfn main() \{\n    io.println(\"\{take(1)}\")\n}\n"
+    let out = check_pkg("pred_aliased_effectful", ["util", "main"], [effectful_check_src, main])
+    assert(out.contains("E1301"), out)
+}
+
+test "a predicate call through a qualifier is not judged by an effectful namesake in the caller's module" {
+    let util = "@pure\npub fn check(n: Int) -> Bool \{\n    n > 0\n}\n"
+    let main = "import util\n\nfn check(n: Int) -> Bool ! IO \{\n    io.println(\"side\")\n    n > 0\n}\n\n@requires(util.check(n))\n@verify(fallback: \"runtime\")\nfn take(n: Int) -> Int \{ n }\n\nfn main() \{\n    io.println(\"\{take(1)} \{check(1)}\")\n}\n"
+    let out = check_pkg("pred_qualified_pure_beside_own_effectful", ["util", "main"], [util, main])
+    assert(!out.contains("E1301"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a predicate call through a qualifier of a fn that is not pure is E1302" {
+    let util = "pub fn check(n: Int) -> Bool \{\n    n > 0\n}\n"
+    let main = "import util\n\n@requires(util.check(n))\n@verify(fallback: \"runtime\")\nfn take(n: Int) -> Int \{ n }\n\nfn main() \{\n    io.println(\"\{take(1)}\")\n}\n"
+    let out = check_pkg("pred_qualified_not_pure", ["util", "main"], [util, main])
+    assert(out.contains("E1302"), out)
+    assert(!out.contains("E1301"), out)
+}
+
+test "a predicate call of a pure fn through a qualifier is clean" {
+    let util = "@pure\npub fn check(n: Int) -> Bool \{\n    n > 0\n}\n"
+    let main = "import util\n\n@requires(util.check(n))\n@verify(fallback: \"runtime\")\nfn take(n: Int) -> Int \{ n }\n\nfn main() \{\n    io.println(\"\{take(1)}\")\n}\n"
+    let out = check_pkg("pred_qualified_pure", ["util", "main"], [util, main])
+    assert(!out.contains("\"severity\":\"error\""), out)
+}

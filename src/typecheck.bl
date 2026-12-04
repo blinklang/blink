@@ -10075,10 +10075,11 @@ fn tc_report_missing_return_of(kind: Str, owner_name: Str, ret: Int, at_node: In
     if type_kind(ret) == TyKind.Option {
         fix = "add a trailing `return <value>` (or a tail value expression), or yield None"
     }
-    // No value of type Never exists, so only a diverging tail repairs the body (§3.3). A
-    // program's own `panic` shadows the builtin and need not diverge, so it is not named then.
+    // No value of type Never exists, so only a diverging tail repairs the body (§3.3). A `panic`
+    // the module declares or imports shadows the builtin and need not diverge, so it is not
+    // named then.
     if tc_resolve(ret) == TYPE_NEVER {
-        fix = if lookup_fnsig("panic") == -1 { "end the body with a call that diverges: `panic(\"...\")` or a call to a function declared `-> Never`" } else { "end the body with a call to a function declared `-> Never`" }
+        fix = if nr_resolve_bare_call_decl("panic", tc_site_module(at_node)) < 0 { "end the body with a call that diverges: `panic(\"...\")` or a call to a function declared `-> Never`" } else { "end the body with a call to a function declared `-> Never`" }
     }
     diag_error_at_notes("MissingReturn", MISSING_RETURN, "function `{owner_name}` can finish without returning a value of type {r}: {tc_missing_return_cause(kind)}", at_node, fix, ["tail-kind: {kind}"])
 }
@@ -21314,14 +21315,6 @@ fn pv_is_whitelisted_call(name: Str) -> Int {
     0
 }
 
-fn pv_fn_has_any_effect(name: Str) -> Int {
-    let sig = lookup_fnsig(name)
-    if sig == -1 { return 0 }
-    let fs = fnsig_pool.get(sig).unwrap()
-    if fs.effects_count > 0 { return 1 }
-    0
-}
-
 // A spelling can name a namesake of another module, or a local fn value, so a call is judged by
 // the declaration it resolves to.
 fn pv_decl_has_any_effect(decl: Int) -> Int {
@@ -21488,10 +21481,13 @@ fn pv_walk(expr: Int, in_ensures: Int) ! Diag.Report {
         // running full method dispatch — so we accept conservatively and
         // leave precise checking to the @pure registry.
         if pv_is_whitelisted_call(mname) == 0 {
-            // Best-effort: if there is a top-level fn with this exact name
-            // and it has effects, surface E1301.
-            if pv_fn_has_any_effect(mname) != 0 {
-                diag_error_at("EffectfulCallInPredicate", EFFECTFUL_CALL_IN_PREDICATE, "predicate calls effectful method `{mname}` — predicates must be pure", expr, "call only @pure helpers (or compute the value in the function body)")
+            // Only a module qualifier names a fn here, and that call is judged as a bare call
+            // is. A real method call names no free fn, so a fn that shares the method's name
+            // says nothing about it.
+            let obj = node_obj(expr)
+            if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_qualifier_module_here(node_name(obj)) != "" {
+                let qualifier = node_name(obj)
+                pv_validate_call_target("{qualifier}.{mname}", nr_resolve_qualified_decl(qualifier, mname), expr, in_ensures)
             }
         }
         pv_walk(node_obj(expr), in_ensures)
@@ -55340,13 +55336,10 @@ fn tc_ann_names_tparam(ann: Int, param_name: Str) -> Bool {
 // the thing that name denotes. Asking this alone therefore answers "could be an item", not
 // "is one" — tc_stamp_name_child asks the scope first and reaches here only when nothing was
 // bound under the name.
-pub fn tc_name_is_item(name: Str) -> Int ! State {
-    tc_name_is_item_in(name, nr_current_module)
-}
-
-// tc_name_is_item as read from inside `module`. The type and function tables answer a bare
-// namesake per reading module, so the ladder has to run with the module of the position it
-// excuses, not with whichever module the checker happened to finish on.
+//
+// Asked as read from inside `module`. A bare name reaches a different item, or none, in each
+// module, so the ladder has to run with the module of the position it excuses, not with
+// whichever module the checker happened to finish on.
 pub fn tc_name_is_item_in(name: Str, module: Str) -> Int ! State {
     let saved_module = nr_current_module
     nr_current_module = module
@@ -55396,7 +55389,7 @@ fn tc_name_is_item_here(name: Str) -> Int {
     if is_known_type(name) != 0 { return 1 }
     if is_trait_name(name) != 0 { return 1 }
     if is_user_effect_handle_name(name) != 0 { return 1 }
-    if lookup_fnsig(name) != -1 { return 1 }
+    if fnsig_decls.fns.contains_key(nr_resolve_bare_call_decl(name, nr_current_module)) { return 1 }
     0
 }
 
@@ -55446,10 +55439,11 @@ fn tc_record_name_position_value(n: Int) {
 
 // The one child of `n` that really IS a name — a spelling with no value under it for a type
 // to describe. Everything else in those three positions is a value and must carry a type like
-// any other, which is what the total-stamp pass excuses against this answer.
-pub fn tc_stamp_name_child(n: Int) -> Int ! State {
+// any other, which is what the total-stamp pass excuses against this answer. Read inside
+// `module`, the module that holds `n`.
+pub fn tc_stamp_name_child(n: Int, module: Str) -> Int ! State {
     let mut items: Map[Str, Int] = Map()
-    tc_stamp_name_child_in(n, nr_current_module, items)
+    tc_stamp_name_child_in(n, module, items)
 }
 
 // tc_stamp_name_child for a position inside `module`, with the item-table answer kept in
