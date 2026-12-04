@@ -592,7 +592,7 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
     let rec = x_local(tid, node)
     if x_stopped(rec) { return -1 }
     let local = x_is_local(name)
-    x_check_binder(node, name, local)
+    x_check_read(node, name, tid, local)
     if local {
         // A binding shared with a closure keeps its value in one heap cell, so a read of
         // the name is a read through that cell. Reading a local of the same spelling would
@@ -651,10 +651,9 @@ pub fn x_lower_default(owner: Int, default: Int, inst: Int) -> Int ! State, Diag
 // Lowering reads a name through the binder it reaches in the open frames, and typecheck
 // recorded the binder node the read resolved to. The two must be one binder, or a read
 // past a shadow reads storage the program never named.
-fn x_check_binder(node: Int, name: Str, local: Bool) ! Diag.Report {
-    if !compiler_gates.agreement_checks { return }
+fn x_check_binder(node: Int, name: Str, local: Bool, recorded: Option[Decl]) ! Diag.Report {
     let lowered = if local { binder_node_of(current_binder_scope(), name) } else { -1 }
-    match tc_decl_of(node) {
+    match recorded {
         Some(Decl.Binder(b)) => {
             if !local {
                 cg_record_disagrees(node, "lowering found no local `{name}`, but typecheck resolved the read to the binder at node {b}")
@@ -671,6 +670,38 @@ fn x_check_binder(node: Int, name: Str, local: Bool) ! Diag.Report {
         }
         _ => {
             if local { trace.log("blink.call-record", "no decl record for local `{name}` at node {node}") }
+        }
+    }
+}
+
+// Lowering and typecheck each settle what a bare name reads. Checked once, before lowering
+// takes an arm, so a build with the checks off does none of this work.
+fn x_check_read(node: Int, name: Str, tid: Int, local: Bool) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let recorded = tc_decl_of(node)
+    x_check_binder(node, name, local, recorded)
+    if !local { x_check_decl(node, name, tid, recorded) }
+}
+
+// A read that is not a local reaches a module `let`, a fn named as a value, or a unit variant.
+// Lowering reads the `let` and the fn from the record itself, so those arms cannot differ from
+// it, and a variant of the same spelling does not show the record wrong: a `let` may share its
+// name with a variant of another package's enum. Lowering finds the variant on its own, from
+// the read's type and spelling.
+fn x_check_decl(node: Int, name: Str, tid: Int, recorded: Option[Decl]) ! Diag.Report {
+    if tc_global_decl_node(node) >= 0 || tc_fn_value_decl_node(node) >= 0 { return }
+    let spelled = x_bare_variant_decl(tid, name)
+    match recorded {
+        Some(Decl.Node(d)) => {
+            if spelled < 0 {
+                cg_record_disagrees(node, "lowering found no declaration for `{name}`, but typecheck resolved it to the declaration at node {d}")
+            } else if d != spelled {
+                cg_record_disagrees(node, "lowering read `{name}` as the variant at node {spelled}, but typecheck resolved it to the declaration at node {d}")
+            }
+        }
+        Some(Decl.Binder(_)) => {}
+        _ => {
+            if spelled >= 0 { trace.log("blink.call-record", "no decl record for `{name}` at node {node}, lowered the variant at node {spelled}") }
         }
     }
 }
