@@ -1,0 +1,129 @@
+// A call in a predicate or in a @pure body is judged by the effects of the fn it names: an
+// effectful callee gives E1301 / E1307, a callee with no effects that is not @pure gives E1302 /
+// E1307 "non-@pure". A namesake in another module, or a module the caller does not import,
+// must not decide it.
+
+import compile_test_helpers
+
+fn check_pkg(tag: Str, names: List[Str], srcs: List[Str]) -> Str ! Process.Spawn, FS.Write, FS.Read, Env.Read {
+    let root = "{compile_test_helpers.scratch_root()}/{tag}"
+    let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+    fs.write("{root}/blink.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap()
+    let mut i = 0
+    while i < names.len() {
+        fs.write("{root}/src/{names.get(i).unwrap()}.bl", srcs.get(i).unwrap()).unwrap()
+        i = i + 1
+    }
+    let result = process.run(compile_test_helpers.blinkc_path(), ["{root}/src/main.bl", "/dev/null", "--format", "json"]).unwrap()
+    "{result.out}{result.err_out}"
+}
+
+// deep.twice is effectful; main reaches deep only through mida, which does not re-export it.
+let deep_src = #"pub fn twice(n: Int) -> Int ! IO {
+    io.println("side effect")
+    n * 2
+}
+"#
+let mida_src = "import deep\npub fn g() -> Int ! IO \{ deep.twice(1) }\n"
+
+test "a predicate call of a selected fn with no effects is impure, not effectful, beside an effectful namesake" {
+    let purelib = "pub fn check(n: Int) -> Bool \{\n    n > 0\n}\n"
+    let util = "import purelib.\{check}\n\n@requires(check(n))\n@verify(fallback: \"runtime\")\npub fn take(n: Int) -> Int \{ n }\n"
+    let effy = "pub fn check(n: Int) -> Bool ! IO \{\n    io.println(\"side\")\n    n > 0\n}\n"
+    let main = "import util\nimport effy\n\nfn main() \{\n    io.println(\"\{util.take(1)} \{effy.check(1)}\")\n}\n"
+    let out = check_pkg("pred_selected_beside_effectful_namesake", ["purelib", "util", "effy", "main"], [purelib, util, effy, main])
+    assert(out.contains("E1302"), out)
+    assert(!out.contains("E1301"), out)
+}
+
+test "a predicate call of a fn-typed parameter is not judged by a namesake in an unimported module" {
+    let main = #"import mida
+
+@requires(twice(n) > 0)
+@verify(fallback: "runtime")
+fn take(twice: fn(Int) -> Int, n: Int) -> Int { n }
+
+fn main() {
+    io.println("{take(fn(x: Int) -> Int { x }, 1)} {mida.g()}")
+}
+"#
+    let out = check_pkg("pred_fn_param_namesake", ["deep", "mida", "main"], [deep_src, mida_src, main])
+    assert(!out.contains("E1301"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a pure body call of a fn-typed parameter is not judged by a namesake in an unimported module" {
+    let main = #"import mida
+
+@pure
+fn calc(twice: fn(Int) -> Int, n: Int) -> Int {
+    twice(n)
+}
+
+fn main() {
+    io.println("{calc(fn(x: Int) -> Int { x + 1 }, 2)} {mida.g()}")
+}
+"#
+    let out = check_pkg("pure_fn_param_namesake", ["deep", "mida", "main"], [deep_src, mida_src, main])
+    assert(!out.contains("E1307"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a pure body call of a fn that holds State is reported once" {
+    let main = #"let mut hits: Int = 0
+
+fn bump() -> Int {
+    hits = hits + 1
+    hits
+}
+
+@pure
+fn calc(n: Int) -> Int {
+    bump() + n
+}
+
+fn main() {
+    io.println("{calc(1)}")
+}
+"#
+    let out = check_pkg("pure_calls_state_fn_once", ["main"], [main])
+    assert_eq(compile_test_helpers.count_of(out, "E1307"), 1)
+}
+
+test "a pure body call of an effectful fn in its own module is still E1307" {
+    let main = #"fn loud(n: Int) -> Int ! IO {
+    io.println("x")
+    n
+}
+
+@pure
+fn calc(n: Int) -> Int {
+    loud(n)
+}
+
+fn main() {
+    io.println("{calc(1)}")
+}
+"#
+    let out = check_pkg("pure_calls_effectful_own", ["main"], [main])
+    assert(out.contains("E1307"), out)
+    assert(out.contains("effectful function `loud`"), out)
+}
+
+test "a predicate call of an effectful fn in its own module is still E1301" {
+    let main = #"fn loud(n: Int) -> Bool ! IO {
+    io.println("x")
+    n > 0
+}
+
+@requires(loud(n))
+@verify(fallback: "runtime")
+fn take(n: Int) -> Int { n }
+
+fn main() {
+    io.println("{take(1)}")
+}
+"#
+    let out = check_pkg("pred_calls_effectful_own", ["main"], [main])
+    assert(out.contains("E1301"), out)
+}

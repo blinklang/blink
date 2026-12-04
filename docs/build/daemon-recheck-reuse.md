@@ -137,7 +137,7 @@ M is the edited module. N imports M. P does not import M.
 | generic instances | mono walks from all roots. An instance of a generic in M is made for a call in N | yes: the instances and their mono diagnostics (for example `InvalidPtrTypeParam`, `src/mono.bl:1145`) | through any chain of generic calls |
 | constants and module lets | the initializer is outside fn bodies, so it is in the interface text. Bare-name maps (`tc_symbol_module`) mix same-named private lets of two modules | yes, for a let edit | yes: the bare-name collision |
 | mutation write sets | taken from bodies, closed over all fns by bare name | yes: a private body edit in M changes the write set of M's fns, and so the warnings at calls in N. The interface text does not show this. | yes: a same-named private fn in P gets M's write set, a bug |
-| escape | per fn. It reads callee signature facts (`tc_call_decl_node`, `tc_fn_has_effect`) | only through a signature | only through a bare-name collision |
+| escape | per fn. It reads callee signature facts by the declaration a call resolves to (`tc_call_decl_node`, `tc_call_has_effect`) | only through a signature | no |
 | repeat filter | `diag_filter.seen` is program-wide | yes: removing a diagnostic in M can let an equal one print in N | yes |
 
 ## 3. The reuse rule

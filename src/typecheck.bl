@@ -21322,6 +21322,15 @@ fn pv_fn_has_any_effect(name: Str) -> Int {
     0
 }
 
+// A spelling can name a namesake of another module, or a local fn value, so a call is judged by
+// the declaration it resolves to.
+fn pv_decl_has_any_effect(decl: Int) -> Int {
+    let sig = fnsig_decls.fns.get(decl) ?? -1
+    if sig == -1 { return 0 }
+    if fnsig_pool.get(sig).unwrap().effects_count > 0 { return 1 }
+    0
+}
+
 // Depth counter set transiently when walking the argument(s) of an
 // `old(_)` call. Used to reject nested `old(old(_))`.
 let mut pv_in_old_depth: Int = 0
@@ -21338,7 +21347,7 @@ fn pv_validate_call_target(call_name: Str, call_decl: Int, call_node: Int, in_en
     if pv_is_whitelisted_call(call_name) != 0 { return }
     if pv_is_whitelisted_ffi_wrapper(call_decl) != 0 { return }
     if tc_decl_is_pure(call_decl) { return }
-    if pv_fn_has_any_effect(call_name) != 0 {
+    if pv_decl_has_any_effect(call_decl) != 0 {
         diag_error_at("EffectfulCallInPredicate", EFFECTFUL_CALL_IN_PREDICATE, "predicate calls effectful function `{call_name}` — predicates must be pure", call_node, "call only @pure helpers (or compute the value in the function body)")
         return
     }
@@ -21664,14 +21673,14 @@ fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
         // The tables are keyed on the declaration's own name, which an import alias hides; the
         // message keeps the spelling the reader wrote.
         let call_name = if callee != -1 { tc_call_declared_name(node) } else { "" }
+        let call_decl = tc_call_decl_node(node)
         if pp_is_collection_constructor(call_name) != 0 {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` allocates a `{written}` — @pure forbids List/Map/Set allocation", anchor, "compute on existing inputs or drop the @pure annotation")
-        } else if pv_fn_has_any_effect(call_name) != 0 {
+        } else if pv_decl_has_any_effect(call_decl) != 0 {
             diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls effectful function `{written}` — @pure may only call @pure helpers (or len/is_empty/unwrap/abs/fabs)", anchor, "drop the @pure annotation or rewrite without the effectful call")
         } else if pv_is_whitelisted_call(call_name) == 0 {
             // Only a call that reaches a fn declaration can be proved impure: a call with no
             // declaration (a closure parameter, a builtin) could share a pure fn's spelling.
-            let call_decl = tc_call_decl_node(node)
             if call_decl >= 0 && node_kind(call_decl) == NodeKind.FnDef && !tc_decl_is_pure(call_decl) {
                 diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls non-@pure function `{written}` — mark it @pure or drop the annotation", anchor, "add @pure to `{written}` if it qualifies, or remove @pure from `{fn_name}`")
             }
@@ -22387,7 +22396,7 @@ fn validate_ffi_fn(fn_node: Int) ! Diag.Report {
             // A `-> Never` result is a claim too, and the one the compiler checks at run time
             // (§9.1), so the warning names what the review must confirm. The resolved return
             // decides, since an alias of Never declares `-> Never` too.
-            let sig = lookup_fnsig(name)
+            let sig = fnsig_decls.fns.get(fn_node) ?? -1
             if sig != -1 && tc_resolve(resolve_alias_tid(fnsig_pool.get(sig).unwrap().ret)) == TYPE_NEVER {
                 notes.push("`-> Never` claims that `{name}` never returns; if it returns, the program panics at the call (`FfiNeverReturned`)")
             }
@@ -22452,7 +22461,7 @@ fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
         let fn_name = node_name(fn_node)
         let fn_mod = node_module(fn_node)
         if fn_name != "main" && !fn_name.starts_with("__test_") && (fn_mod == "__main__") {
-            let sig = lookup_fnsig(fn_name)
+            let sig = fnsig_decls.fns.get(fn_node) ?? -1
             if sig != -1 && sig < fnsig_pool.len() {
                 let fs = fnsig_pool.get(sig).unwrap()
                 let eff_start = fs.effects_start
@@ -22480,8 +22489,10 @@ fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
     }
 }
 
-pub fn tc_fn_has_effect(name: Str, eff: Str) -> Int ! State {
-    let sig = lookup_fnsig(name)
+// Whether the fn a call resolves to declares `eff`. A call with no fn declaration (a local fn
+// value, a builtin) declares none.
+pub fn tc_call_has_effect(call: Int, eff: Str) -> Int ! State {
+    let sig = fnsig_decls.fns.get(tc_call_decl_node(call)) ?? -1
     if sig == -1 { return 0 }
     let fs = fnsig_pool.get(sig).unwrap()
     let mut i = 0
@@ -57471,7 +57482,7 @@ fn tc_er_require(program: Int, site: Int, held: List[Str], owner: ErOwner, calle
     // The @pure body check (pp_walk) reports each plain call of a known fn in the body
     // already, so this reports the rest, such as a method.
     if req == "State" {
-        let pp_reported = node_kind(site) == NodeKind.Call && lookup_fnsig(tc_call_declared_name(site)) != -1
+        let pp_reported = node_kind(site) == NodeKind.Call && fnsig_decls.fns.contains_key(tc_call_decl_node(site))
         if !pp_reported { tc_er_pure_state(owner, site) }
         return
     }
