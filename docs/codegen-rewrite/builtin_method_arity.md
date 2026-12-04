@@ -1,5 +1,9 @@
 # Builtin method arity
 
+The arity is now the `arity` field of each row of `BUILTIN_METHODS` in
+src/builtin_methods.bl, and a new method gets its row there. This survey is the
+record those rows were taken from.
+
 A builtin method has no `fnsig`. Its arity is implicit in which `if method ==`
 arm runs inside `infer_type_uncached`, so nothing counts the arguments a caller
 wrote: `xs.len(1, 2, 3)` type-checks and runs, and `sb.write()` reaches codegen
