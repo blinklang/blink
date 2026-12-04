@@ -1,0 +1,103 @@
+// `Instant.elapsed` is `fn(self) -> Duration ! Time.Read` (sections/03_types.md §3.2.3): it reads
+// the clock through the installed `Time` handler, so a test clock pins what it returns, and a
+// fn that calls it must declare `Time.Read`. `to_rfc3339` drops the fraction of a second toward
+// zero; its text is pinned here, before the epoch too.
+
+import compile_test_helpers.{compile_and_capture, compile_and_emit_c, scratch_root, sh}
+
+fn fixed_at(secs: Int) -> Handler[Time ! Time.Sleep] {
+    handler Time {
+        fn read() -> Instant { Instant.from_epoch_secs(secs) }
+        fn monotonic() -> Monotonic { Monotonic.from_offset(Duration.seconds(secs)) }
+        fn sleep(d: Duration) { default.sleep(d) }
+    }
+}
+
+fn seconds_since_40() -> Int ! Time.Read {
+    Instant.from_epoch_secs(40).elapsed().to_seconds()
+}
+
+test "elapsed under a fixed clock is the handler's time less the instant" {
+    with fixed_at(100) {
+        assert_eq(Instant.from_epoch_secs(40).elapsed().to_seconds(), 60)
+        assert_eq(seconds_since_40(), 60)
+    }
+}
+
+test "elapsed of the handler's own instant is zero" {
+    with fixed_at(100) {
+        assert(time.read().elapsed().is_zero())
+    }
+}
+
+test "a fn with no effect row that calls elapsed must declare Time.Read" {
+    let out = compile_and_capture("fn age(i: Instant) -> Int \{ i.elapsed().to_ms() }\nfn main() \{\n    io.println(\"\{age(Instant.from_epoch_secs(0))}\")\n}\n", "_ierth_undeclared")
+    assert(out.contains("UndeclaredEffect"), out)
+    assert(out.contains("Time.Read"), out)
+}
+
+test "a fn that declares Time.Read calls elapsed with no error" {
+    let out = compile_and_capture("fn age(i: Instant) -> Int ! Time.Read \{ i.elapsed().to_ms() }\nfn main() \{\n    io.println(\"\{age(Instant.from_epoch_secs(0)) > 0}\")\n}\n", "_ierth_declared")
+    assert(!out.contains("error"), out)
+}
+
+test "the emitted C calls no runtime helper for elapsed or to_rfc3339" {
+    let c = compile_and_emit_c("fn main() \{\n    let i = time.read()\n    io.println(i.to_rfc3339())\n    io.println(\"\{i.elapsed().to_ms() >= 0}\")\n}\n", "_ierth_emit")
+    assert(c.len() > 0)
+    assert(!c.contains("blink_Instant_elapsed"), "elapsed reached a runtime helper")
+    assert(!c.contains("blink_Instant_to_rfc3339"), "to_rfc3339 reached a runtime helper")
+}
+
+// A line that opens the body of std.time's elapsed. The unit may still declare it.
+fn defines_elapsed(c: Str) -> Bool {
+    for line in c.split("\n") {
+        if !line.starts_with(" ") && line.contains("Instant_1elapsed(") && line.ends_with("\{") { return true }
+    }
+    false
+}
+
+// The std.time bodies are Blink code now, so they must reach only a program that calls them.
+// The build a user runs: the std archive links in, and a unit writes only the std bodies it
+// names. Each build drops the corpus env that would make it one archive-linked unit.
+fn blink_in(dir: Str, args: Str) -> Str ! Process.Spawn {
+    let root = sh("pwd -P")
+    sh("cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache {root}/build/blink {args} >/dev/null 2>&1 && echo built")
+}
+
+test "a plain main holds no elapsed body and no trace code, and a per-module build writes one unit" {
+    let dir = "{scratch_root()}/_ierth_plain_{env.pid()}"
+    sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/prog.bl", "fn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
+    let emitted = blink_in(dir, "build --emit c prog.bl")
+    let c = sh("cat {dir}/build/prog.c 2>/dev/null")
+    let built = blink_in(dir, "build --per-module prog.bl -o {dir}/out/prog")
+    let units = sh("cd {dir}/out/prog.units 2>/dev/null && ls *.c")
+    sh("rm -rf {dir}")
+    assert_eq(emitted, "built")
+    assert(c.contains("int main("), "no C for the plain main")
+    assert(!defines_elapsed(c), "a plain main holds the elapsed body")
+    assert(!c.contains("blink_trace_"), "a plain main holds trace code")
+    assert_eq(built, "built")
+    assert_eq(units, "__main__.c")
+}
+
+test "to_rfc3339 writes whole seconds in UTC" {
+    assert_eq(Instant.from_epoch_secs(0).to_rfc3339(), "1970-01-01T00:00:00Z")
+    assert_eq(Instant.from_epoch_secs(1771070400).to_rfc3339(), "2026-02-14T12:00:00Z")
+    assert_eq(Instant.from_epoch_secs(951782400).to_rfc3339(), "2000-02-29T00:00:00Z")
+}
+
+test "to_rfc3339 drops the fraction of a second" {
+    assert_eq(Instant.from_epoch_secs(5).add(Duration.ms(250)).to_rfc3339(), "1970-01-01T00:00:05Z")
+    assert_eq(Instant.from_epoch_secs(59).add(Duration.nanos(999999999)).to_rfc3339(), "1970-01-01T00:00:59Z")
+}
+
+// The present text before the epoch: the fraction goes toward zero, so 500 ms before the epoch
+// is the epoch itself, where Display gives the earlier second.
+test "to_rfc3339 before the epoch keeps its present text" {
+    let i = Instant.from_epoch_secs(0).add(Duration.ms(-500))
+    assert_eq(i.to_rfc3339(), "1970-01-01T00:00:00Z")
+    assert_eq("{i}", "1969-12-31T23:59:59.5Z")
+    assert_eq(Instant.from_epoch_secs(-86401).to_rfc3339(), "1969-12-30T23:59:59Z")
+    assert_eq(Instant.from_epoch_secs(-1).add(Duration.ms(-500)).to_rfc3339(), "1969-12-31T23:59:59Z")
+}

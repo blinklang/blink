@@ -5314,32 +5314,6 @@ typedef struct { int64_t nanos; } blink_Duration;
 typedef struct { int64_t nanos; } blink_Instant;
 typedef struct { int64_t nanos; } blink_Monotonic;
 
-BLINK_RT_FN const char* blink_Instant_to_rfc3339(blink_Instant i);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_Instant_to_rfc3339(blink_Instant i) {
-    time_t epoch_secs = (time_t)(i.nanos / 1000000000LL);
-    struct tm utc;
-    gmtime_r(&epoch_secs, &utc);
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                     utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                     utc.tm_hour, utc.tm_min, utc.tm_sec);
-    if (n < 0) n = 0;
-    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
-    return blink_str_from_bytes(buf, (int64_t)n);
-}
-#endif
-
-BLINK_RT_FN blink_Duration blink_Instant_elapsed(blink_Instant then);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_Duration blink_Instant_elapsed(blink_Instant then) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    int64_t now_nanos = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-    return (blink_Duration){.nanos = now_nanos - then.nanos};
-}
-#endif
-
 /* ── Time ───────────────────────────────────────────────────────────── */
 typedef struct {
     blink_Instant (*read)(void* __self);
