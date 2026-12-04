@@ -1,0 +1,79 @@
+// The language server reads `P.make()` as the type-scoped function `fn P.make`, never as a
+// free function `make` of the same file (sections/02_syntax.md §2.12.3).
+
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/lsp_type_scoped_fn"
+
+fn src() -> Str {
+    [
+        #"type P { a: Int }"#,
+        #"fn P.make() -> P { P { a: 1 } }"#,
+        #"fn make() -> Int { 2 }"#,
+        #"fn main() {"#,
+        #"    let p = P.make()"#,
+        #"    io.println("{p.a}{make()}")"#,
+        #"}"#,
+        #""#,
+    ].join("\n")
+}
+
+fn lsp_msg(body: Str) -> Str {
+    "Content-Length: {body.byte_len()}\r\n\r\n{body}"
+}
+
+fn at(id: Int, method: Str, uri: Str, line: Int, ch: Int, extra: Str) -> Str {
+    lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/{method}\",\"params\":\{\"textDocument\":\{\"uri\":\"{uri}\"\},\"position\":\{\"line\":{line},\"character\":{ch}\}{extra}\}\}")
+}
+
+// The result the server gave to request `id`, up to the next message.
+fn result_of(out: Str, id: Int) -> Str {
+    let head = "\"id\":{id},\"result\":"
+    match out.byte_index_of(head, 0) {
+        Some(start) => {
+            let rest = out.byte_slice(start + head.byte_len(), out.byte_len())
+            match rest.byte_index_of("Content-Length:", 0) {
+                Some(end) => rest.byte_slice(0, end)
+                None => rest
+            }
+        }
+        None => ""
+    }
+}
+
+fn range(line: Int, start: Int, end: Int) -> Str {
+    "\"range\":\{\"start\":\{\"line\":{line},\"character\":{start}\},\"end\":\{\"line\":{line},\"character\":{end}\}\}"
+}
+
+// Asks for the definition, the references and the hover of `make` in `P.make()` (line 4,
+// column 14), and the definition of the free `make()` (line 5, column 22).
+fn serve() -> Str ! FS.Write, Process.Spawn {
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}; mkdir -p {DIR}"]).unwrap()
+    let path = "{DIR}/main.bl"
+    fs.write(path, src()).unwrap()
+    let uri = "file://{path}"
+    let mut input = lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{\"capabilities\":\{\}\}\}")
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":\{\}\}"))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{\"textDocument\":\{\"uri\":\"{uri}\",\"languageId\":\"blink\",\"version\":1,\"text\":\"\"\}\}\}"))
+    input = input.concat(at(3, "definition", uri, 4, 14, ""))
+    input = input.concat(at(4, "references", uri, 4, 14, ",\"context\":\{\"includeDeclaration\":true\}"))
+    input = input.concat(at(5, "hover", uri, 4, 14, ""))
+    input = input.concat(at(6, "definition", uri, 5, 22, ""))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null\}"))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":\{\}\}"))
+    fs.write("{DIR}/in.bin", input).unwrap()
+    process.run("sh", ["-c", "timeout 60 build/blink lsp < {DIR}/in.bin"]).unwrap().out
+}
+
+test "definition, references and hover on T.name reach the type-scoped function" {
+    let out = serve()
+    let def = result_of(out, 3)
+    assert(def.contains(range(1, 5, 9)), def)
+    let refs = result_of(out, 4)
+    assert(refs.contains(range(1, 5, 9)) && refs.contains(range(4, 14, 18)), refs)
+    assert(!refs.contains(range(2, 3, 7)) && !refs.contains(range(5, 22, 26)), refs)
+    let hover = result_of(out, 5)
+    assert(hover.contains("fn P.make() -> P"), hover)
+    let free = result_of(out, 6)
+    assert(free.contains(range(2, 3, 7)), free)
+}

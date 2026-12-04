@@ -7,9 +7,10 @@ import parser.{
     node_method, node_index, node_params, node_args, node_stmts, node_arms,
     node_fields, node_elements, node_line, node_col, node_binder_col,
     node_push_value_child_ids, node_value_child_ids, node_handlers, sublist_get, sublist_length,
+    fn_def_owner, fn_def_display_name,
 }
 import typecheck.{
-    tc_call_decl_is_fn, tc_call_decl_node, tc_call_declared_name, tc_global_decl_node,
+    tc_call_decl_is_fn, tc_call_decl_node, tc_global_decl_node,
     tc_ident_binder_node, tc_let_binder_is_discard, tc_prelude_carrier_of, tc_ticked_names,
     TyKind, tc_lookup_node_tid, tc_resolve, tc_tid_kind,
 }
@@ -72,6 +73,14 @@ fn is_global(name: Str) -> Bool {
 
 fn fn_index(name: Str) -> Int {
     fn_name_map.get(name) ?? -1
+}
+
+// The fn a call through a type (`T.name()`) reaches, else -1. The call is a method call in
+// the tree, so its declaration says which fn it is and not the qualifier's spelling.
+fn scoped_callee_index(call: Int) -> Int {
+    let decl = tc_call_decl_node(call)
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef || fn_def_owner(decl) == "" { return -1 }
+    fn_index(fn_def_display_name(decl))
 }
 
 fn global_index(name: Str) -> Int {
@@ -185,6 +194,11 @@ fn walk_expr(node: Int, fn_idx: Int) {
             if is_global(oname) && is_mutating_method(method) {
                 add_write(fn_idx, oname)
             }
+        }
+        let scoped_idx = scoped_callee_index(node)
+        if scoped_idx >= 0 {
+            ma_call_edges_from.push(fn_idx)
+            ma_call_edges_to.push(scoped_idx)
         }
         walk_expr(obj, fn_idx)
         let args_sl = node_args(node)
@@ -525,7 +539,8 @@ pub fn analyze_mutations(program: Int) ! State {
         let mut i = 0
         while i < sublist_length(fns_sl) {
             let fn_node = sublist_get(fns_sl, i)
-            let fname = node_name(fn_node)
+            // A type-scoped fn `T.name` shares no table key with a free fn `name`.
+            let fname = fn_def_display_name(fn_node)
             ma_fn_names.push(fname)
             fn_name_map.insert(fname, i)
             ma_write_starts.push(0)
@@ -914,6 +929,11 @@ fn rw_walk(r: RetWrites, p: RwPath, node: Int, after: Bool) -> Bool {
         if obj != -1 && node_kind(obj) == NodeKind.Ident && is_mutating_method(node_method(node)) {
             rw_write(r, p, node_name(obj), node, live)
         }
+        let scoped_idx = scoped_callee_index(node)
+        if scoped_idx >= 0 && live {
+            r.callers.get(scoped_idx).unwrap().push(p.fn_idx)
+            r.call_nodes.get(scoped_idx).unwrap().push(node)
+        }
     }
     if kind == NodeKind.Call && live {
         let callee_name = extract_ident_name(node_left(node))
@@ -1129,9 +1149,15 @@ fn sr_module_fn(w: SrWalk, call: Int) -> Str {
     if !tc_call_decl_is_fn(call) {
         return ""
     }
-    let name = tc_call_declared_name(call)
+    let decl = tc_call_decl_node(call)
+    // A method call reaches a module fn only through its type, `T.name()`; any other method
+    // call is a trait or builtin method with no write set here.
+    if node_kind(call) == NodeKind.MethodCall && fn_def_owner(decl) == "" {
+        return ""
+    }
+    let name = fn_def_display_name(decl)
     let idx = fn_index(name)
-    if idx < 0 || sublist_get(w.fns, idx) != tc_call_decl_node(call) {
+    if idx < 0 || sublist_get(w.fns, idx) != decl {
         return ""
     }
     name
@@ -1239,7 +1265,7 @@ fn sr_walk_node(w: SrWalk, node: Int, kids: List[Int]) {
     // A call runs after its arguments, so its event comes after theirs.
     sr_walk_children(w, node, kids)
     if kind == NodeKind.MethodCall {
-        sr_push_event(w, SrEventKind.Call, "", node, -1, -1)
+        sr_push_event(w, SrEventKind.Call, sr_module_fn(w, node), node, -1, -1)
     }
     if kind == NodeKind.Call && !sr_is_ctor(node) {
         sr_push_event(w, SrEventKind.Call, sr_module_fn(w, node), node, -1, -1)
@@ -1478,7 +1504,7 @@ fn sr_analyze_fn(fn_node: Int, fns: Int, ret: RetWrites) ! Diag.Report {
         return
     }
 
-    let fn_name = node_name(fn_node)
+    let fn_name = fn_def_display_name(fn_node)
     let saved_source = diag_source_file
     diag_source_file = diag_file_for_node(fn_node)
     diag_push_allows(fn_node)

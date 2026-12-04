@@ -23,7 +23,7 @@ import parser.{
     synth_named_arg, sublist_append, sublist_of, node_set_obj, node_set_args,
     node_set_params, node_set_stmts, node_set_fields, node_set_arms,
     node_xfail_reason, node_value_child_ids, node_push_value_child_ids, node_spell_child_ids, node_push_spell_child_ids,
-    sublist_get, sublist_length,
+    sublist_get, sublist_length, fn_def_owner, fn_def_display_name,
 }
 import diagnostics.{
     Diag, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
@@ -41,7 +41,8 @@ import diagnostics.{
     NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, JSON_TEXT_FOR_VALUE, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
     UNRESOLVED_METHOD, AMBIGUOUS_METHOD_CALL, MISSING_DISPLAY_IMPL,
     MUTATION_REQUIRES_MUT, FLOAT_LITERAL_OUT_OF_RANGE, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, EFFECT_MISMATCH_IN_FN_TYPE, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
-    UNDEFINED_VARIABLE, UNKNOWN_TYPE, QM_RESULT_IN_NON_RESULT, sqlite_driver_help,
+    UNDEFINED_VARIABLE, UNKNOWN_TYPE, UPPERCASE_TYPE_SCOPED_FN, SELF_PARAM_ON_TYPE_SCOPED_FN,
+    TYPE_SCOPED_DECL_OUTSIDE_OWNER_MODULE, QM_RESULT_IN_NON_RESULT, sqlite_driver_help,
     QM_OPTION_IN_NON_OPTION, QM_ERROR_MISMATCH,
     QM_TEST_DISPLAY_REQUIRED, TEST_ANNOTATED_RETURN, SKIP_OUTSIDE_TEST,
     ASSERT_PANICS_OUTSIDE_TEST, ASSERT_PANICS_NESTED_EXPECT_PANIC, XFAIL_MISSING_REASON,
@@ -492,11 +493,15 @@ let mut fnsig_pool: List[FnSigEntry] = []
 // (tc_impl_sig).
 // `methods` holds, by the same receiver key, which trait each impl method comes from, in
 // registration order: the trait-qualified lookup and the E0522 ambiguity check read it.
+// `scoped` holds each type-scoped fn `fn T.name` by the declaration of T, in source order. A
+// reader finds one by its own name in the list of its type, never by a joined spelling, so
+// `fn A_b.c`, `fn A.b_c` and the free `fn A_b_c` stay three fns (§2.12.3).
 type DeclSigs {
     fns: Map[Int, Int]
     made: Map[Int, Map[Str, Int]]
     impls: Map[Int, Map[Int, List[Int]]]
     methods: Map[Int, List[MethodTraitRow]]
+    scoped: Map[Int, List[Int]]
 }
 
 type MethodTraitRow {
@@ -504,7 +509,7 @@ type MethodTraitRow {
     method: Str
     trait_key: Str
 }
-let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map() }
+let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map(), scoped: Map() }
 let mut fnsig_param_list: List[Int] = []
 // Flat side-table PARALLEL to fnsig_param_list (same index, same length): each parameter's
 // declared NAME, or "" for an intrinsic. A keyword argument names its parameter, so without
@@ -20500,9 +20505,10 @@ fn tc_params_name_tparam(tp_name: Str, params_sl: Int) -> Int {
 
 fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let name = node_name(fn_node)
-    let sig_idx = build_fn_sig(fn_node, name)
+    // A type-scoped fn is no module-scope name: only its type's list reaches it.
+    let sig_idx = build_fn_sig(fn_node, fn_def_display_name(fn_node))
     let fn_mod = node_module(fn_node)
-    if fn_mod != "" {
+    if fn_mod != "" && fn_def_owner(fn_node) == "" {
         nr_module_names_of(fn_mod).sigs.insert(name, sig_idx)
     }
 }
@@ -21659,6 +21665,35 @@ fn pp_is_collection_constructor(name: Str) -> Int {
     0
 }
 
+// A call `T.name()` of a type-scoped fn is held to the rules of a plain call of a fn.
+// Each `T.name()` call in the body of a @pure fn, checked as pp_walk checks a plain call.
+// Inference, not the name pass, finds the fn such a call reaches, so this runs after it.
+fn tc_check_pure_type_scoped_calls(fn_node: Int) ! Diag.Report {
+    if has_annotation(fn_node, "pure") == 0 || node_body(fn_node) == -1 { return }
+    let pure_ann = get_annotation(fn_node, "pure")
+    let anchor = if pure_ann != -1 { pure_ann } else { fn_node }
+    pp_scoped_walk(node_body(fn_node), fn_def_display_name(fn_node), anchor)
+}
+
+fn pp_scoped_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
+    if node == -1 || node_kind(node) == NodeKind.FnDef { return }
+    if node_kind(node) == NodeKind.MethodCall { pp_check_type_scoped_call(node, fn_name, anchor) }
+    let mut kids: List[Int] = []
+    node_push_value_child_ids(node, kids)
+    for c in kids { pp_scoped_walk(c, fn_name, anchor) }
+}
+
+fn pp_check_type_scoped_call(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
+    let decl = tc_call_decl_node(node)
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef || fn_def_owner(decl) == "" { return }
+    let written = fn_def_display_name(decl)
+    if pv_decl_has_any_effect(decl) != 0 {
+        diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls effectful function `{written}` — @pure may only call @pure helpers (or len/is_empty/unwrap/abs/fabs)", anchor, "drop the @pure annotation or rewrite without the effectful call")
+    } else if !tc_decl_is_pure(decl) {
+        diag_error_at("ImpureBodyForPureAnnotation", IMPURE_BODY_FOR_PURE_ANNOTATION, "@pure function `{fn_name}` calls non-@pure function `{written}` — mark it @pure or drop the annotation", anchor, "add @pure to `{written}` if it qualifies, or remove @pure from `{fn_name}`")
+    }
+}
+
 fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
     if node == -1 { return }
     let k = node_kind(node)
@@ -21807,7 +21842,7 @@ fn pp_walk(node: Int, fn_name: Str, anchor: Int) ! Diag.Report {
 
 fn tc_check_pure(fn_node: Int) ! Diag.Report {
     if has_annotation(fn_node, "pure") == 0 { return }
-    let fn_name = node_name(fn_node)
+    let fn_name = fn_def_display_name(fn_node)
     let pure_ann = get_annotation(fn_node, "pure")
     let anchor = if pure_ann != -1 { pure_ann } else { fn_node }
 
@@ -22384,7 +22419,8 @@ fn validate_ffi_fn(fn_node: Int) ! Diag.Report {
     let ensures_node = get_annotation(fn_node, "ensures")
     let has_ensures = if ensures_node != -1 { 1 } else { 0 }
 
-    if has_ffi != 0 {
+    // The parser refuses `@ffi` on a type-scoped fn (E1110), so its foreign-fn rules add nothing.
+    if has_ffi != 0 && fn_def_owner(fn_node) == "" {
         if !tc_ffi_binds_runtime_symbol(ffi_node, name) {
             tc_check_ffi_signature_types(fn_node)
         }
@@ -22473,7 +22509,9 @@ fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
         let fn_node = sublist_get(fns_sl, fi)
         let fn_name = node_name(fn_node)
         let fn_mod = node_module(fn_node)
-        if fn_name != "main" && !fn_name.starts_with("__test_") && (fn_mod == "__main__") {
+        // `fn T.main` and `fn T.__test_x` are neither the entry point nor a test.
+        let exempt = fn_def_owner(fn_node) == "" && (fn_name == "main" || fn_name.starts_with("__test_"))
+        if !exempt && fn_mod == "__main__" {
             let sig = fnsig_decls.fns.get(fn_node) ?? -1
             if sig != -1 && sig < fnsig_pool.len() {
                 let fs = fnsig_pool.get(sig).unwrap()
@@ -22492,7 +22530,7 @@ fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
                     }
                     if allowed == 0 {
                         let shown = tc_effect_spelling_at(eff, fn_node)
-                        diag_error_at("CapabilityBudgetExceeded", CAPABILITY_BUDGET, "function `{fn_name}` uses effect `{shown}` which is not in @capabilities budget", fn_node, "add `{shown}` to @capabilities")
+                        diag_error_at("CapabilityBudgetExceeded", CAPABILITY_BUDGET, "function `{fn_def_display_name(fn_node)}` uses effect `{shown}` which is not in @capabilities budget", fn_node, "add `{shown}` to @capabilities")
                     }
                     ei = ei + 1
                 }
@@ -22715,7 +22753,7 @@ fn tc_trait_spelling(key: Str) -> Str {
 // A user name as one part of a C symbol. `_` becomes `_1`, so in a symbol `_` before a letter
 // only ever joins two parts, and no name can pass for two. An identifier never starts with a
 // digit, which leaves `_<digit>` free to mark structure: `_0` opens a mono argument, `_2` the
-// module of a shared trait.
+// module of a shared trait, `_3` the name of a type-scoped fn after its type.
 pub fn tc_sym_escape(s: Str) -> Str {
     s.replace("_", "_1")
 }
@@ -23035,9 +23073,16 @@ fn tc_static_head_sig(head: StaticHead, method: Str) -> Int {
     if made != -1 { made } else { tc_home_scoped_sig(head.decl, method) }
 }
 
-// The function `{T}_{method}` that the module declaring `td` declares, or -1. No other module
-// adds to a type's namespace (§2.12.3).
+// The type-scoped fn `fn T.method` declared on `td`, else the function `{T}_{method}` that the
+// module declaring `td` declares, or -1. No other module adds to a type's namespace (§2.12.3).
 fn tc_home_scoped_sig(td: Int, method: Str) -> Int {
+    let declared = tc_type_scoped_fn(td, method)
+    if declared != -1 { return fnsig_decls.fns.get(declared) ?? -1 }
+    tc_home_joined_sig(td, method)
+}
+
+// The free function `{T}_{method}` that the module declaring `td` declares, or -1.
+fn tc_home_joined_sig(td: Int, method: Str) -> Int {
     let home = node_module(td)
     for c in nr_decls_by_name.get("{node_name(td)}_{method}") ?? [] {
         if !tc_same_module(node_module(c), home) { continue }
@@ -23049,6 +23094,27 @@ fn tc_home_scoped_sig(td: Int, method: Str) -> Int {
     -1
 }
 
+// The type-scoped fn `fn T.name` that `td` declares under `name`, or -1.
+fn tc_type_scoped_fn(td: Int, name: Str) -> Int {
+    for f in fnsig_decls.scoped.get(td) ?? [] {
+        if node_name(f) == name { return f }
+    }
+    -1
+}
+
+// Whether `fs` is the signature of a type-scoped fn `fn T.name` that `td` declares.
+fn tc_sig_is_scoped_on(fs: FnSigEntry, td: Int) -> Bool {
+    td >= 0 && fs.decl >= 0 && tc_type_scoped_fn(td, node_name(fs.decl)) == fs.decl
+}
+
+// Whether a call through the type `td` names `fs`: a type-scoped fn of `td`, or a fn whose
+// name starts with `prefix` (`{T}_`). Only a fn with no owner is read by its name prefix: a
+// scoped `fn A_b.mk` signs as `A_b.mk` and is no fn of `A`.
+fn tc_sig_on_type(fs: FnSigEntry, prefix: Str, td: Int) -> Bool {
+    let scoped = fs.decl >= 0 && node_kind(fs.decl) == NodeKind.FnDef && fn_def_owner(fs.decl) != ""
+    if scoped { tc_sig_is_scoped_on(fs, td) } else { fs.name.starts_with(prefix) }
+}
+
 // The function that method syntax `x.method()` reaches with no trait or made method: the
 // `{T}_{method}` that T's own module declares, whose first parameter is T. A bridge until
 // such functions move to trait impls; no other module's function answers (§2.12.3). The call
@@ -23056,7 +23122,8 @@ fn tc_home_scoped_sig(td: Int, method: Str) -> Int {
 fn tc_home_receiver_sig(tname: Str, method: Str) -> Int {
     let td = tc_type_decl_nodes.get(tname) ?? -1
     if td < 0 { return -1 }
-    let sig = tc_home_scoped_sig(td, method)
+    // Method syntax never reaches a type-scoped fn (§2.12.3), so only the joined name counts.
+    let sig = tc_home_joined_sig(td, method)
     if sig == -1 { return -1 }
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.params_count == 0 || fs.decl < 0 { return -1 }
@@ -24896,7 +24963,7 @@ fn init_types() ! TypeCheck.Register {
     evar_slots_by_name.clear()
     evfield_pool.clear()
     fnsig_pool.clear()
-    fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map() }
+    fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map(), scoped: Map() }
     builtin_sigs = no_builtin_sigs()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).sigs.clear()
@@ -25068,6 +25135,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_ue.decls = node_args(program)
     tc_ue.shared = tc_shared_effect_names(tc_ue.decls)
     nr_record_program_decls(program)
+    nr_file_type_scoped_fns(program)
     let import_collisions = nr_find_import_collisions(program)
 
     // A trait name is read from the first signature on, so every trait is filed under its
@@ -25189,7 +25257,8 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(fns_sl) {
             let fn_node = sublist_get(fns_sl, i)
             let mod_name = node_module(fn_node)
-            if mod_name != "" && mod_name != "__main__" {
+            // A type-scoped fn binds no module-scope name, so no bare name maps to its module.
+            if mod_name != "" && mod_name != "__main__" && fn_def_owner(fn_node) == "" {
                 let fn_sym_name = node_name(fn_node)
                 tc_symbol_module.insert(fn_sym_name, mod_name)
                 // A free function defined in a prelude module is NOT auto-visible
@@ -25420,6 +25489,9 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
 
     // Phase 2: Expression type inference
     tc_infer_program(program)
+    if fns_sl != -1 {
+        for i in 0..sublist_length(fns_sl) { tc_check_pure_type_scoped_calls(sublist_get(fns_sl, i)) }
+    }
     tc_flush_index_sites()
     tc_merge_helper_name_imports()
 
@@ -28491,7 +28563,8 @@ fn nr_record_program_decls(program: Int) {
         let mut i = 0
         while i < sublist_length(fns_sl) {
             let fn_node = sublist_get(fns_sl, i)
-            nr_record_decl(node_name(fn_node), node_module(fn_node), fn_node)
+            // A type-scoped fn binds no module-scope name; nr_file_type_scoped_fns files it.
+            if fn_def_owner(fn_node) == "" { nr_record_decl(node_name(fn_node), node_module(fn_node), fn_node) }
             nr_privacy.space.insert(fn_node, "value")
             i = i + 1
         }
@@ -28551,6 +28624,129 @@ fn nr_record_program_decls(program: Int) {
             i = i + 1
         }
     }
+}
+
+// Files each type-scoped fn `fn T.name` under the declaration of T (§2.12.3). T must be a struct
+// or enum that the fn's own module declares. A fn whose owner is not one is reported and filed
+// nowhere, so no `T.name` reaches it. Also reports the name and `self` rules of the form, and
+// the name rule for an associated fn a trait declares.
+fn nr_file_type_scoped_fns(program: Int) ! Diag.Report {
+    let fns_sl = node_params(program)
+    for i in 0..(if fns_sl == -1 { 0 } else { sublist_length(fns_sl) }) {
+        let f = sublist_get(fns_sl, i)
+        if fn_def_owner(f) == "" { continue }
+        let (line, col) = nr_type_scoped_fn_at(f)
+        nr_refuse_uppercase_type_scoped_fn(f, fn_def_owner(f), line, col + fn_def_owner(f).byte_len() + 1, "type-scoped function")
+        nr_refuse_self_on_type_scoped_fn(f)
+        let td = nr_type_scoped_fn_owner(f, line, col)
+        if td == -1 { continue }
+        let mut on_type = fnsig_decls.scoped.get(td) ?? []
+        on_type.push(f)
+        fnsig_decls.scoped.insert(td, on_type)
+    }
+    nr_refuse_uppercase_trait_assoc_fns(program)
+}
+
+// E0556 for an associated fn a trait declares (one with no receiver) whose name starts with an
+// uppercase letter: `Self.Name` reads as a variant or a constant, as `T.Name` does.
+fn nr_refuse_uppercase_trait_assoc_fns(program: Int) ! Diag.Report {
+    let traits_sl = node_arms(program)
+    for i in 0..(if traits_sl == -1 { 0 } else { sublist_length(traits_sl) }) {
+        let methods_sl = node_methods(sublist_get(traits_sl, i))
+        for j in 0..(if methods_sl == -1 { 0 } else { sublist_length(methods_sl) }) {
+            let m = sublist_get(methods_sl, j)
+            if !tc_name_is_upper(node_name(m)) || tc_fn_first_param_is_self(m) { continue }
+            let at = nr_whole_word_at(diag_source_line(diag_file_for_node(m), node_line(m)), node_name(m), if node_col(m) > 0 { node_col(m) - 1 } else { 0 })
+            let col = match at {
+                Some(c) => c + 1
+                None => node_col(m)
+            }
+            nr_refuse_uppercase_type_scoped_fn(m, "Self", node_line(m), col, "associated function")
+        }
+    }
+}
+
+// Whether the first parameter of `f` is a receiver: `self`, or `_self` for one the body does
+// not read.
+fn tc_fn_first_param_is_self(f: Int) -> Bool {
+    let params = node_params(f)
+    if params == -1 || sublist_length(params) == 0 { return false }
+    let name = node_name(sublist_get(params, 0))
+    name == "self" || name == "_self"
+}
+
+// Where `fn T.name` writes `T`: the first `T.name` on the declaration's first line, else its `fn`.
+fn nr_type_scoped_fn_at(f: Int) -> (Int, Int) {
+    let line = node_line(f)
+    let text = diag_source_line(diag_file_for_node(f), line)
+    let from = if node_col(f) > 0 { node_col(f) - 1 } else { 0 }
+    match nr_whole_word_at(text, fn_def_display_name(f), from) {
+        Some(at) => (line, at + 1)
+        None => (line, node_col(f))
+    }
+}
+
+// E0556 when the name of `f`, written at `line`:`col`, starts with an uppercase letter: after
+// `owner.` it names a variant or a constant, never a fn. Identifiers are ASCII.
+fn nr_refuse_uppercase_type_scoped_fn(f: Int, owner: Str, line: Int, col: Int, what: Str) ! Diag.Report {
+    let name = node_name(f)
+    if !tc_name_is_upper(name) { return }
+    let lower = "{name.byte_slice(0, 1).to_lower()}{name.byte_slice(1, name.byte_len())}"
+    diag_error_span_at_notes("UppercaseTypeScopedFn", UPPERCASE_TYPE_SCOPED_FN,
+        "{what} `{name}` must not start with an uppercase letter", f, line, col, col + name.byte_len(),
+        "rename the function to `{lower}`",
+        ["an uppercase name after `{owner}.` is a variant or a constant, never a function"])
+}
+
+// E0575 at a `self` parameter of a type-scoped fn: it has no receiver, and a method belongs to
+// a trait (§2.12.3, §3c.4).
+fn nr_refuse_self_on_type_scoped_fn(f: Int) ! Diag.Report {
+    if !tc_fn_first_param_is_self(f) { return }
+    let p = sublist_get(node_params(f), 0)
+    diag_error_span_at_notes("SelfParamOnTypeScopedFn", SELF_PARAM_ON_TYPE_SCOPED_FN,
+        "type-scoped function `{fn_def_display_name(f)}` takes no `self`", p, node_line(p), node_col(p), node_col(p) + node_name(p).byte_len(),
+        "a method that takes `self` belongs to a trait: declare it in a trait and implement the trait for `{fn_def_owner(f)}`",
+        ["`{fn_def_display_name(f)}` is called as `{fn_def_display_name(f)}(...)` and has no receiver"])
+}
+
+// The struct or enum declaration that owns the type-scoped fn `f`, written at `line`:`col`, or
+// -1 after its error. Only the module that declares a type adds to its namespace (§2.12.3).
+fn nr_type_scoped_fn_owner(f: Int, line: Int, col: Int) -> Int ! Diag.Report {
+    let owner = fn_def_owner(f)
+    let mod_name = node_module(f)
+    let end_col = col + owner.byte_len()
+    let shown = fn_def_display_name(f)
+    let own = nr_module_decl_in(mod_name, "type", owner)
+    if own != -1 && node_kind(own) == NodeKind.TypeDef && !tc_is_alias_decl(own) { return own }
+    if own != -1 {
+        diag_error_span_at_notes("UnknownType", UNKNOWN_TYPE,
+            "`{owner}` in `fn {shown}` is not a struct or enum", f, line, col, end_col,
+            "declare `{node_name(f)}` as a free function", [])
+        return -1
+    }
+    let mut home = ""
+    for b in nr_module_import_index(mod_name).get(owner) ?? [] {
+        if home == "" { home = b.source_mod }
+    }
+    if home != "" {
+        let home_shown = tc_module_display_name(home)
+        diag_error_span_at_notes("TypeScopedDeclOutsideOwnerModule", TYPE_SCOPED_DECL_OUTSIDE_OWNER_MODULE,
+            "`fn {shown}` adds to a type of module `{home_shown}`", f, line, col, end_col,
+            "declare `{node_name(f)}` as a free function here, or declare `fn {shown}` in module `{home_shown}`",
+            ["only the module that declares a type adds a function to its `{owner}.` namespace"])
+        return -1
+    }
+    if is_primitive_type(owner) != 0 || tc_is_shadowable_type_name(owner) || tc_type_name_is_undeclarable(owner) {
+        diag_error_span_at_notes("TypeScopedDeclOutsideOwnerModule", TYPE_SCOPED_DECL_OUTSIDE_OWNER_MODULE,
+            "`fn {shown}` adds to the builtin type `{owner}`", f, line, col, end_col,
+            "declare `{node_name(f)}` as a free function",
+            ["the members of a builtin type belong to the prelude, which declares `{owner}`"])
+        return -1
+    }
+    diag_error_span_at_notes("UnknownType", UNKNOWN_TYPE,
+        "unknown type `{owner}` in `fn {shown}`", f, line, col, end_col,
+        "declare `type {owner}` in this module, or declare `{node_name(f)}` as a free function", [])
+    -1
 }
 
 // One name a module-scope declaration binds, in the namespace it binds it in. `binder` is the
@@ -28995,6 +29191,14 @@ fn nr_check_duplicate_declarations(program: Int) ! Diag.Report {
     for d in nr_module_decl_names(program) {
         by_order.insert(if d.binder != -1 { d.binder } else { d.decl }, d)
     }
+    // A type-scoped fn is named `T.name` in the namespace of its type, so two of one owner and
+    // one name clash, and a free fn of the same name does not.
+    let fns_sl = node_params(program)
+    for i in 0..(if fns_sl == -1 { 0 } else { sublist_length(fns_sl) }) {
+        let f = sublist_get(fns_sl, i)
+        if fn_def_owner(f) == "" { continue }
+        by_order.insert(f, ModuleDeclName { namespace: "scoped", name: fn_def_display_name(f), decl: f, binder: -1 })
+    }
     let mut firsts: Map[Str, ModuleDeclName] = Map()
     let mut dropped: Map[Int, Int] = Map()
     for order in by_order.keys().sort() {
@@ -29110,6 +29314,10 @@ fn nr_module_decl_names(program: Int) -> List[ModuleDeclName] {
         while i < sublist_length(sl) {
             let decl = sublist_get(sl, i)
             let leaves = if node_kind(decl) == NodeKind.LetBinding { tc_module_let_leaves(decl) } else { [] }
+            if node_kind(decl) == NodeKind.FnDef && fn_def_owner(decl) != "" {
+                i = i + 1
+                continue
+            }
             if leaves.len() == 0 {
                 // `let _ = e` binds nothing, so any number of them may stand in one module.
                 if node_name(decl) != "" { out.push(ModuleDeclName { namespace: namespace, name: node_name(decl), decl: decl, binder: -1 }) }
@@ -31828,12 +32036,13 @@ fn tc_declared_type_call_repair(name: Str, tid: Int) -> Str {
 // takes a value of the type already has one, so it is an operation, not a constructor.
 fn tc_type_scoped_ctor_examples(name: Str, tid: Int) -> Str {
     let prefix = "{name}_"
+    let td = tc_tid_decl_node(tid)
     let mut out = ""
     let mut found = 0
     let mut i = 0
     while i < fnsig_pool.len() && found < 2 {
         let fs = fnsig_pool.get(i).unwrap()
-        if fs.name.starts_with(prefix) && fs.ret == tid && !tc_fnsig_takes(fs, tid) && !tc_fn_decl_takes_self(fs.decl) {
+        if tc_sig_on_type(fs, prefix, td) && fs.ret == tid && !tc_fnsig_takes(fs, tid) && !tc_fn_decl_takes_self(fs.decl) {
             // A trait impl's function carries the name `{Type}_{Trait}_{fn}`, but a call
             // spells only the function's own name. A free `{Type}_{fn}` keeps its whole name.
             let own = if fs.decl >= 0 { node_name(fs.decl) } else { fs.name }
@@ -35924,7 +36133,7 @@ fn tc_static_names(head: StaticHead) -> List[Str] {
     let prefix = "{owner}_"
     let mut out: List[Str] = []
     for fs in fnsig_pool {
-        if fs.name.starts_with(prefix) && !tc_fnsig_takes_receiver(fs) {
+        if tc_sig_on_type(fs, prefix, head.decl) && !tc_fnsig_takes_receiver(fs) {
             let own = if fs.decl >= 0 { node_name(fs.decl) } else { fs.name }
             let short = if own != fs.name { own } else { fs.name.byte_slice(prefix.byte_len(), fs.name.byte_len()) }
             let reached = tc_static_head_sig(head, short) != -1 || tc_method_trait_count(head.owner, short) == 1
@@ -36198,7 +36407,8 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
             let fn_node = sublist_get(fns_sl_priv, i)
             let fn_name = node_name(fn_node)
             let mod_name = node_module(fn_node)
-            if mod_name != "" && node_is_pub(fn_node) == 0 {
+            // A type-scoped fn binds no module-scope name, so it makes no bare name private.
+            if mod_name != "" && node_is_pub(fn_node) == 0 && fn_def_owner(fn_node) == "" {
                 nr_register_private("value", fn_name, mod_name)
             }
             i = i + 1
@@ -36284,8 +36494,8 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
         let mut i = 0
         while i < sublist_length(fns_sl) {
             let fn_node = sublist_get(fns_sl, i)
-            let fn_name = node_name(fn_node)
-            nr_define(fn_name)
+            // A type-scoped fn binds no module-scope name (§2.12.3).
+            if fn_def_owner(fn_node) == "" { nr_define(node_name(fn_node)) }
             i = i + 1
         }
     }
@@ -36390,7 +36600,8 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
         while i < sublist_length(fns_sl) {
             let fn_node = sublist_get(fns_sl, i)
             nr_current_module = node_module(fn_node)
-            nr_refuse_untyped_params(fn_node, false)
+            // A `self` on a type-scoped fn is E0575 already, so its missing type is not reported.
+            nr_refuse_untyped_params(fn_node, fn_def_owner(fn_node) != "")
             nr_check_fn(fn_node)
             i = i + 1
         }
@@ -49508,7 +49719,7 @@ fn tc_check_panic_hook_item(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
 
 // The `main` of the program, not one a module it imports declares.
 fn tc_is_entry_main(decl: Int) -> Bool {
-    node_kind(decl) == NodeKind.FnDef && node_name(decl) == "main" && tc_module_key_is_main(node_source_module(decl)) == 1
+    node_kind(decl) == NodeKind.FnDef && node_name(decl) == "main" && fn_def_owner(decl) == "" && tc_module_key_is_main(node_source_module(decl)) == 1
 }
 
 // A program that reaches codegen with a hook holds it in its entry `main`: placement reports
@@ -54594,7 +54805,9 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
     if fns_sl != -1 {
         let mut i = 0
         while i < sublist_length(fns_sl) {
-            nr_define(node_name(sublist_get(fns_sl, i)))
+            let fn_node = sublist_get(fns_sl, i)
+            // A type-scoped fn binds no module-scope name (§2.12.3).
+            if fn_def_owner(fn_node) == "" { nr_define(node_name(fn_node)) }
             i = i + 1
         }
     }
@@ -57557,9 +57770,11 @@ fn tc_er_require(program: Int, site: Int, held: List[Str], owner: ErOwner, calle
         return
     }
     // The @pure body check (pp_walk) reports each plain call of a known fn in the body
-    // already, so this reports the rest, such as a method.
+    // already, and each `T.name()` call, so this reports the rest, such as a method.
     if req == "State" {
-        let pp_reported = node_kind(site) == NodeKind.Call && fnsig_decls.fns.contains_key(tc_call_decl_node(site))
+        let reached = tc_call_decl_node(site)
+        let plain = node_kind(site) == NodeKind.Call || (reached >= 0 && node_kind(reached) == NodeKind.FnDef && fn_def_owner(reached) != "")
+        let pp_reported = plain && fnsig_decls.fns.contains_key(reached)
         if !pp_reported { tc_er_pure_state(owner, site) }
         return
     }
@@ -58100,6 +58315,11 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
     }
 }
 
+// How a message names a declaration: `T.name` for a type-scoped fn, else its own name.
+fn tc_decl_shown_name(decl: Int) -> Str {
+    if node_kind(decl) == NodeKind.FnDef { fn_def_display_name(decl) } else { node_name(decl) }
+}
+
 // Charge `node` with the signature row of `decl`, called directly when `value` is -1, or run
 // through the fn value `value`, whose type gives the type arguments of a `_`.
 fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwner, decl: Int, value: Int) ! TypeCheck.Resolve, Diag.Report {
@@ -58120,10 +58340,10 @@ fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwne
                 for v in tc_tm_wild_fn_args(node, decl) { tc_er_push_all(wild, tc_er_held_row(program, v, owner, Map())) }
             }
             for w in wild {
-                tc_er_require(program, node, held, owner, node_name(decl), w)
+                tc_er_require(program, node, held, owner, tc_decl_shown_name(decl), w)
             }
         } else if req != "FFI" && !req.starts_with("FFI.") {
-            tc_er_require(program, node, held, owner, node_name(decl), req)
+            tc_er_require(program, node, held, owner, tc_decl_shown_name(decl), req)
         }
         i = i + 1
     }
@@ -59144,7 +59364,7 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], owner: ErOwner, kids: Li
 fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
     tc_er_check_wild_source(fn_node)
     if tc_is_entry_main(fn_node) {
-        tc_er_walk(program, node_body(fn_node), builtin_effect_tree_roots(), ErOwner { name: node_name(fn_node), decl: fn_node, default_body: false, msg_ran: msg_ran, assigns: assigns, root: true, hook: hook, collect: false, missed: [], misses: [] }, kids)
+        tc_er_walk(program, node_body(fn_node), builtin_effect_tree_roots(), ErOwner { name: fn_def_display_name(fn_node), decl: fn_node, default_body: false, msg_ran: msg_ran, assigns: assigns, root: true, hook: hook, collect: false, missed: [], misses: [] }, kids)
         return
     }
     if has_annotation(fn_node, "pure") != 0 { tc_pure_check_state_read(fn_node, node_body(fn_node), kids) }
@@ -59157,7 +59377,7 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
     for e in tc_er_fn_row(fn_node) {
         if !(default_body && e == "_") { held.push(e) }
     }
-    tc_er_walk(program, node_body(fn_node), held, ErOwner { name: node_name(fn_node), decl: fn_node, default_body: default_body, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
+    tc_er_walk(program, node_body(fn_node), held, ErOwner { name: fn_def_display_name(fn_node), decl: fn_node, default_body: default_body, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
 }
 
 // Two tasks that touch one module `let mut` race, so a spawned fn value may not have State in
@@ -59335,7 +59555,8 @@ fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, 
         while i < sublist_length(fns) {
             let f = sublist_get(fns, i)
             // The program's entry point has no caller to tell.
-            if node_is_pub(f) != 0 && node_name(f) != "main" { tc_su_check_fn(f, node_name(f), "a public function", assigns) }
+            let entry = node_name(f) == "main" && fn_def_owner(f) == ""
+            if node_is_pub(f) != 0 && !entry { tc_su_check_fn(f, fn_def_display_name(f), "a public function", assigns) }
             i = i + 1
         }
     }

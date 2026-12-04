@@ -1,0 +1,80 @@
+// The checks that read a whole program name a type-scoped function `fn T.name` as `T.name`,
+// never as a free function `name` of the same module (sections/02_syntax.md §2.12.3).
+
+import compile_test_helpers.{compile_and_capture, compile_xmod_capture}
+
+fn check(tag: Str, src: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_and_capture(src, "type_scoped_whole_{tag}")
+}
+
+fn state_restore_src(callee_decl: Str, call: Str) -> Str {
+    "let mut pos = 0\nlet mut other = 0\ntype P \{ a: Int \}\n{callee_decl}\nfn look() \{\n    let saved = pos\n    {call}\n    pos = saved\n\}\nfn main() \{\n    look()\n    io.println(\"\{other\}\")\n\}\n"
+}
+
+test "a call through the type reports the state its type-scoped function writes" {
+    let out = check("restore_scoped", state_restore_src("fn P.skip() \{\n    pos = pos + 1\n    other = other + 1\n\}", "P.skip()"))
+    assert(out.contains("W0550"), out)
+    assert(out.contains("call to `P.skip` in `look` mutates [other]"), out)
+}
+
+test "a free function and a type-scoped function of one name keep their own writes" {
+    let out = check("restore_free", state_restore_src("fn skip() \{\n    pos = pos + 1\n    other = other + 1\n\}\nfn P.skip() \{ \}", "skip()"))
+    assert(out.contains("call to `skip` in `look` mutates [other]"), out)
+}
+
+test "a private type-scoped function does not make the pub free function of its name private" {
+    let out = compile_xmod_capture(
+        "import util.\{make\}\nfn main() \{ io.println(\"\{make()\}\") \}\n",
+        "util", "pub type P \{ a: Int \}\nfn P.make() -> P \{ P \{ a: 1 \} \}\npub fn make() -> Int \{ 2 \}\n", "type_scoped_whole_xmod_make")
+    assert(!out.contains("PrivateItemAccess"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a constructor-call help names no type-scoped function of another type" {
+    let out = check("ctor", "type A \{ v: Int \}\ntype A_b \{ v: Int \}\nfn A_b.mk() -> A \{ A \{ v: 1 \} \}\nfn main() \{\n    let a = A(1)\n    io.println(\"\{a.v\}\")\n\}\n")
+    assert(out.contains("build a value with a struct literal"), out)
+    assert(!out.contains("A_b.mk"), out)
+}
+
+test "an old receiver fn T_name and a type-scoped fn T.name each keep their own call form" {
+    let out = check("recv", "type T \{ x: Int \}\nfn T_get(self: T) -> Int \{ self.x \}\nfn T.get() -> Int \{ 5 \}\nfn main() \{\n    let t = T \{ x: 3 \}\n    io.println(\"\{t.get()\}\{T.get()\}\")\n\}\n")
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a self parameter spelled _self is still SelfParamOnTypeScopedFn" {
+    let out = check("self_underscore", "type P \{ a: Int \}\nfn P.get(_self) -> Int \{ 1 \}\nfn main() \{ \}\n")
+    assert(out.contains("E0575"), out)
+}
+
+test "an uppercase trait associated function with a self parameter is no associated function" {
+    let out = check("trait_upper_self", "trait Mk \{ fn Make(_self) -> Self \}\nfn main() \{ \}\n")
+    assert(!out.contains("E0556"), out)
+}
+
+test "a type-scoped fn named main is held to the capabilities budget" {
+    let out = check("cap_main", "@capabilities(IO)\ntype T \{ a: Int \}\nfn T.main() -> Int ! FS.Write \{ 1 \}\nfn T.__test_x() -> Int ! FS.Write \{ 1 \}\nfn main() \{ \}\n")
+    assert(out.contains("function `T.main` uses effect `FS.Write`"), out)
+    assert(out.contains("function `T.__test_x` uses effect `FS.Write`"), out)
+}
+
+test "a pub type-scoped fn named main must declare the module state it writes" {
+    let out = check("state_main", "let mut counter = 0\npub type T \{ a: Int \}\npub fn T.main() -> Int \{\n    counter = counter + 1\n    counter\n\}\nfn main() \{ \}\n")
+    assert(out.contains("UndeclaredModuleState"), out)
+    assert(out.contains("`T.main` touches module state"), out)
+}
+
+test "a @pure function may not call a type-scoped function that is not @pure" {
+    let out = check("pure", "type P \{ a: Int \}\nfn P.helper() -> Int \{ 1 \}\n@pure\nfn f() -> Int \{ P.helper() \}\nfn main() \{ io.println(\"\{f()\}\") \}\n")
+    assert(out.contains("@pure function `f` calls non-@pure function `P.helper`"), out)
+}
+
+test "a @pure function may call a @pure type-scoped function" {
+    let out = check("pure_ok", "type P \{ a: Int \}\n@pure\nfn P.helper() -> Int \{ 1 \}\n@pure\nfn f() -> Int \{ P.helper() \}\nfn main() \{ io.println(\"\{f()\}\") \}\n")
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "@ffi on a type-scoped function is one error, with no foreign-function errors after it" {
+    let out = check("ffi_one", "type Color \{ a: Int \}\n@ffi(\"c\", \"abs\")\nfn Color.abs(x: Int) -> Int\nfn main() \{ \}\n")
+    assert(out.contains("E1110"), out)
+    assert(!out.contains("FfiNoEffects") && !out.contains("UnauditedFfi"), out)
+}

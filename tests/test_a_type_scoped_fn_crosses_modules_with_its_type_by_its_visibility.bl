@@ -1,0 +1,71 @@
+// A type-scoped function comes with its type: an importer that imports `T` reaches a `pub fn
+// T.name` as `T.name`, and a `fn T.name` without `pub` stays private to its module
+// (sections/02_syntax.md §2.12.3 *Visibility*, *Use from another module*).
+
+import std.process.{ChildEnd}
+import compile_test_helpers.{scratch_root}
+
+// Runs a package whose files are each a path under src/ and its text, with src/main.bl as the
+// entry. Answers what the program prints, or the build's output after "failed: ".
+fn run_modules(tag: Str, files: List[(Str, Str)]) -> Str ! Process.Spawn, FS.Write, Env.Read {
+    let root = "{scratch_root()}/{tag}"
+    // A file left from an earlier run would be built with this case's files.
+    let _rm = process.run("rm", ["-rf", root]).unwrap()
+    let _mk = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+    fs.write("{root}/blink.toml", "[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files { fs.write("{root}/src/{f.0}", f.1).unwrap() }
+    let r = process.run("build/blink", ["run", "-o", "{root}/main", "{root}/src/main.bl"]).unwrap()
+    if r.end == ChildEnd.Exited(0) { r.out } else { "failed: {r.out}{r.err_out}" }
+}
+
+fn module_m() -> Str {
+    "pub type T \{ x: Int \}\npub fn T.open() -> T \{ T \{ x: 7 \} \}\nfn T.hidden() -> T \{ T \{ x: 8 \} \}\npub fn via() -> Int \{ T.hidden().x \}\n"
+}
+
+test "an importer of the type calls its pub type-scoped function" {
+    assert_eq(run_modules("type_scoped_xmod_open", [
+        ("m.bl", module_m()),
+        ("main.bl", "import m.\{T\}\nfn main() \{ io.println(\"\{T.open().x\}\") \}\n"),
+    ]), "7\n")
+}
+
+test "a type-scoped function without pub is PrivateItemAccess from another module" {
+    let r = run_modules("type_scoped_xmod_hidden", [
+        ("m.bl", module_m()),
+        ("main.bl", "import m.\{T\}\nfn main() \{ io.println(\"\{T.hidden().x\}\") \}\n"),
+    ])
+    assert(r.starts_with("failed: ") && r.contains("PrivateItemAccess"), r)
+}
+
+test "the declaring module calls its own private type-scoped function" {
+    assert_eq(run_modules("type_scoped_xmod_home", [
+        ("m.bl", module_m()),
+        ("main.bl", "import m.\{via\}\nfn main() \{ io.println(\"\{via()\}\") \}\n"),
+    ]), "8\n")
+}
+
+test "a type-scoped function is no module-scope name, so its bare name reaches nothing" {
+    let r = run_modules("type_scoped_xmod_bare_name", [
+        ("m.bl", module_m()),
+        ("main.bl", "import m.\{T\}\nfn main() \{ io.println(\"\{open().x\}\") \}\n"),
+    ])
+    assert(r.starts_with("failed: ") && !r.contains("internal compiler error"), r)
+    assert(r.contains("undefined function `open`"), r)
+    assert(!r.contains("import m.\{open\}"), r)
+}
+
+test "a type-scoped fn named main is not the entry point" {
+    let r = run_modules("type_scoped_xmod_no_entry", [
+        ("main.bl", "pub type T \{ x: Int \}\nfn T.main() \{ io.println(\"no\") \}\n"),
+    ])
+    assert(r.starts_with("failed: ") && r.contains("no fn main"), r)
+    assert(!r.contains("T.main"), r)
+}
+
+test "two modules each declare a type of one name with one type-scoped function" {
+    assert_eq(run_modules("type_scoped_xmod_two_boxes", [
+        ("a.bl", "pub type Box \{ v: Int \}\npub fn Box.make() -> Box \{ Box \{ v: 1 \} \}\n"),
+        ("b.bl", "pub type Box \{ v: Int \}\npub fn Box.make() -> Box \{ Box \{ v: 2 \} \}\npub fn two() -> Int \{ Box.make().v \}\n"),
+        ("main.bl", "import a.\{Box\}\nimport b.\{two\}\nfn main() \{ io.println(\"\{Box.make().v\}\{two()\}\") \}\n"),
+    ]), "12\n")
+}

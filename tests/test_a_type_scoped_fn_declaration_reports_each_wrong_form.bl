@@ -1,0 +1,86 @@
+// The wrong forms of a type-scoped function `fn T.name` each get their own error
+// (sections/02_syntax.md §2.12.3, sections/07_trust_modules_metadata.md §9.1).
+
+import compile_test_helpers.{compile_and_capture, compile_xmod_capture, count_of}
+
+fn check(tag: Str, src: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_and_capture(src, "type_scoped_decl_{tag}")
+}
+
+test "an uppercase name after the type is UppercaseTypeScopedFn with the lowercase name" {
+    let out = check("upper", "type Conn \{ fd: Int \}\nfn Conn.New(fd: Int) -> Conn \{ Conn \{ fd: fd \} \}\nfn main() \{ \}\n")
+    assert(out.contains("E0556"), out)
+    assert(out.contains("type-scoped function `New` must not start with an uppercase letter"), out)
+    assert(out.contains("an uppercase name after `Conn.` is a variant or a constant, never a function"), out)
+    assert(out.contains("rename the function to `new`"), out)
+}
+
+test "an associated function that a trait declares follows the same rule" {
+    let out = check("upper_trait", "trait Mk \{ fn Make() -> Self \}\nfn main() \{ \}\n")
+    assert(out.contains("E0556"), out)
+    assert(out.contains("rename the function to `make`"), out)
+}
+
+test "a free function may start with an uppercase letter" {
+    let out = check("upper_free", "fn Make() -> Int \{ 1 \}\nfn main() \{ io.println(\"\{Make()\}\") \}\n")
+    assert(!out.contains("E0556"), out)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a self parameter is an error: a method belongs to a trait" {
+    let bare = check("self_bare", "type P \{ a: Int \}\nfn P.get(self) -> Int \{ 1 \}\nfn main() \{ \}\n")
+    assert(bare.contains("E0575"), bare)
+    assert(!bare.contains("E0328"), bare)
+    let typed = check("self_typed", "type P \{ a: Int \}\nfn P.get(self: P) -> Int \{ self.a \}\nfn main() \{ \}\n")
+    assert(typed.contains("E0575"), typed)
+}
+
+test "@ffi on a type-scoped function is UnexpectedAnnotation" {
+    let out = check("ffi", "type Foo \{ a: Int \}\n@ffi(\"c\", \"labs\")\n@trusted(audit: \"LIBC-LABS\")\nfn Foo.make(x: Int) -> Int ! ()\nfn main() \{ \}\n")
+    assert(out.contains("E1110"), out)
+    assert(out.contains("type-scoped function"), out)
+}
+
+test "the owner must be a type the module declares" {
+    let nope = check("owner_unknown", "fn Nope.f() -> Int \{ 1 \}\nfn main() \{ \}\n")
+    assert(nope.contains("E0507"), nope)
+    let builtin = check("owner_builtin", "fn Str.foo() -> Int \{ 1 \}\nfn main() \{ \}\n")
+    assert(builtin.contains("E0576"), builtin)
+    assert(builtin.contains("prelude"), builtin)
+    let other = compile_xmod_capture(
+        "import geo.\{Pt\}\nfn Pt.origin() -> Pt \{ Pt \{ x: 0 \} \}\nfn main() \{ \}\n",
+        "geo", "pub type Pt \{ x: Int \}\n", "type_scoped_decl_owner_other")
+    assert(other.contains("E0576"), other)
+    assert(other.contains("`geo`"), other)
+}
+
+test "two type-scoped functions of one name on one type are DuplicateModuleBinding" {
+    let out = check("dup", "type T \{ a: Int \}\nfn T.x() -> Int \{ 1 \}\nfn T.x() -> Int \{ 2 \}\nfn main() \{ \}\n")
+    assert(!out.contains("E1100"), out)
+    assert_eq(count_of(out, "\"code\":\"E1016\""), 1)
+    assert(out.contains("`T.x` is declared twice in module"), out)
+}
+
+test "a type argument list on the type head is a parse error with the fixed form" {
+    let out = check("head_tparams", "type Stack[T] \{ items: List[T] \}\nfn Stack[T].empty() -> Stack[T] \{ Stack \{ items: [] \} \}\nfn main() \{ \}\n")
+    assert(out.contains("E1100"), out)
+    assert(out.contains("fn Stack.empty[T]()"), out)
+}
+
+test "method syntax never reaches a type-scoped function" {
+    let out = check("method_syntax", "type P \{ a: Int \}\nfn P.make() -> P \{ P \{ a: 1 \} \}\nfn main() \{\n    let p = P.make()\n    io.println(\"\{p.make().a\}\")\n\}\n")
+    assert(!out.contains("E1100"), out)
+    assert(out.contains("E0505"), out)
+}
+
+test "a near miss through the type and a call of the type name each offer the type-scoped function" {
+    let out = check("near_and_ctor", "type P \{ a: Int \}\nfn P.make() -> P \{ P \{ a: 1 \} \}\nfn main() \{\n    let p = P.mak()\n    let q = P(1)\n    io.println(\"\{p.a\}\{q.a\}\")\n\}\n")
+    assert(out.contains("did you mean the function `P.make`?"), out)
+    assert(out.contains("such as `P.make(...)`"), out)
+}
+
+test "the bare member name of a type-scoped function is an undefined function in its own file" {
+    let out = check("bare_name", "type P \{ a: Int \}\nfn P.make() -> P \{ P \{ a: 1 \} \}\nfn main() \{\n    let p = make()\n    io.println(\"\{p.a\}\")\n\}\n")
+    assert(out.contains("undefined function `make`"), out)
+    assert(!out.contains("internal compiler error"), out)
+}

@@ -582,7 +582,8 @@ pub fn parse_detached_fn_decls(source: Str) -> List[DetachedFnDecl] ! State, Lex
     let mut i = 0
     while fns != -1 && i < sublist_length(fns) {
         let f = sublist_get(fns, i)
-        out.push(DetachedFnDecl { name: node_name(f), is_pub: node_is_pub(f) != 0 })
+        // A type-scoped fn binds no module-scope name, so no import of its name reaches it.
+        if fn_def_owner(f) == "" { out.push(DetachedFnDecl { name: node_name(f), is_pub: node_is_pub(f) != 0 }) }
         i = i + 1
     }
     parser_attach(held)
@@ -1889,7 +1890,9 @@ fn mark_item(item: Int, kind: Str) {
 // annotation's item names its fn, so a build that sees one added or removed knows which fn it
 // changes. A list that does not pair up leaves every item "other".
 fn mark_fn_item(item: Int, f: Int, anns: List[Str], ann_items: List[Int]) {
-    if anns.len() != ann_items.len() { return }
+    // The record of edited names reads `fn <name>` as a module-scope name, which a type-scoped
+    // fn is not. Left "other", a change to it rebuilds every unit.
+    if anns.len() != ann_items.len() || fn_def_owner(f) != "" { return }
     let mut kind = "fn {node_name(f)}"
     for a in anns { kind = "{kind} @{a}" }
     mark_item(item, kind)
@@ -2241,6 +2244,18 @@ pub fn node_return_type(id: Int) -> Str ! State {
 pub fn node_type_name(id: Int) -> Str ! State {
     node_get_str(checked_node_id(id, "node_type_name"), columns.at_type_name, node_blank.type_name)
 }
+// The type a type-scoped fn `fn T.name` is declared on, or "" for any other fn. Only the
+// parser writes `type_name` on a FnDef, and only for that form.
+pub fn fn_def_owner(f: Int) -> Str ! State {
+    node_type_name(f)
+}
+
+// How a fn is named where code reaches it: `T.name` for a type-scoped fn, else its own name.
+pub fn fn_def_display_name(f: Int) -> Str ! State {
+    let owner = fn_def_owner(f)
+    if owner == "" { node_name(f) } else { "{owner}.{node_name(f)}" }
+}
+
 pub fn node_trait_name(id: Int) -> Str ! State {
     node_get_str(checked_node_id(id, "node_trait_name"), columns.at_trait_name, node_blank.trait_name)
 }
@@ -2819,14 +2834,26 @@ fn check_let_has_initializer(lb: Int) ! Diag.Report {
 // Module-Level Function*, §11.1). The annotation stays on the fn, so no later stage reads the
 // bodiless signature as a second fault.
 fn reject_binding_on_method() ! Diag.Report {
+    reject_binding_annotations(["ffi", "runtime"], "a method", "the method")
+}
+
+// A type-scoped fn `fn T.name` is named through its type, and `@ffi` binds a fn by its own
+// module-level name (§9.1), so the two do not combine.
+fn reject_binding_on_type_scoped_fn(f: Int) ! Diag.Report {
+    if fn_def_owner(f) != "" { reject_binding_annotations(["ffi"], "a type-scoped function", "the type-scoped function") }
+}
+
+// Each pending annotation in `names` is E1110 on `item`, the kind of fn it is attached to;
+// `caller` is how the help names that fn.
+fn reject_binding_annotations(names: List[Str], item: Str, caller: Str) ! Diag.Report {
     for ann in annotations.item {
         let name = node_name(ann)
-        if name == "ffi" || name == "runtime" {
+        if names.contains(name) {
             let line = node_line(ann)
             let col = node_col(ann)
             let end_col = if node_end_line(ann) == line { node_end_col(ann) } else { col + 1 }
-            diag_error_span_label_at_notes("UnexpectedAnnotation", UNEXPECTED_ANNOTATION, "`@{name}` does not apply to a method", ann, line, col, end_col,
-                "`@{name}` binds a module-level function", "declare a module-level `@{name} fn` and call it from the method", [])
+            diag_error_span_label_at_notes("UnexpectedAnnotation", UNEXPECTED_ANNOTATION, "`@{name}` does not apply to {item}", ann, line, col, end_col,
+                "`@{name}` binds a module-level function", "declare a module-level `@{name} fn` and call it from {caller}", [])
         }
     }
 }
@@ -3343,6 +3370,22 @@ fn parser_dev_limit() ! Env.Read {
     }
 }
 
+// A module-level fn, `pub` or not, with the annotations pending before it; `item_at` is its
+// item in the record of edited names.
+fn parse_module_fn(item_at: Int, ann_items: List[Int], is_pub: Bool) -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    let anns = pending_annotation_names()
+    let diags_before = diag_entry_count()
+    let f = parse_fn_def(true)
+    let sig_failed = diag_any_errors_since(diags_before) != 0
+    reject_binding_on_type_scoped_fn(f)
+    mark_fn_item(item_at, f, anns, ann_items)
+    if is_pub { node_set_is_pub(f, 1) }
+    attach_pending_annotations(f)
+    require_fn_body(f, sig_failed)
+    maybe_desugar_expect_panic(f)
+    f
+}
+
 pub fn parse_program() -> Int ! State, Parse, Diag.Report, Env.Read, IO.Eprint {
     parser_dev_limit()
     if trace_mode != "" { phase_trace("parse", "start ({tokens.kinds.len()} tokens)") }
@@ -3416,16 +3459,7 @@ pub fn parse_program() -> Int ! State, Parse, Diag.Report, Env.Read, IO.Eprint {
             advance()
             skip_newlines_and_comments()
             if at(TokenKind.Fn) {
-                let anns = pending_annotation_names()
-                let diags_before = diag_entry_count()
-                let f = parse_fn_def()
-                let sig_failed = diag_any_errors_since(diags_before) != 0
-                mark_fn_item(item_at, f, anns, ann_items)
-                node_set_is_pub(f, 1)
-                attach_pending_annotations(f)
-                require_fn_body(f, sig_failed)
-                maybe_desugar_expect_panic(f)
-                fn_nodes.push(f)
+                fn_nodes.push(parse_module_fn(item_at, ann_items, true))
             } else if at(TokenKind.Type) {
                 let td = parse_type_def()
                 node_set_is_pub(td, 1)
@@ -3504,15 +3538,7 @@ pub fn parse_program() -> Int ! State, Parse, Diag.Report, Env.Read, IO.Eprint {
                 test_nodes.push(tb)
             }
         } else if at(TokenKind.Fn) {
-            let anns = pending_annotation_names()
-            let diags_before = diag_entry_count()
-            let f = parse_fn_def()
-            let sig_failed = diag_any_errors_since(diags_before) != 0
-            mark_fn_item(item_at, f, anns, ann_items)
-            attach_pending_annotations(f)
-            require_fn_body(f, sig_failed)
-            maybe_desugar_expect_panic(f)
-            fn_nodes.push(f)
+            fn_nodes.push(parse_module_fn(item_at, ann_items, false))
         } else if at(TokenKind.Mod) {
             let mod_line = peek_line()
             let mod_col = peek_col()
@@ -3651,6 +3677,23 @@ pub fn parse_program() -> Int ! State, Parse, Diag.Report, Env.Read, IO.Eprint {
 fn parse_type_params() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let (sl, _) = parse_bracket_params("", false)
     sl
+}
+
+// A type parameter list as source writes it, without its brackets: `T, U: Eq + Hash`.
+fn type_params_text(sl: Int) -> Str {
+    let mut parts: List[Str] = []
+    for i in 0..sublist_length(sl) {
+        let tp = sublist_get(sl, i)
+        let bounds = node_elements(tp)
+        if bounds == -1 {
+            parts.push(node_name(tp))
+            continue
+        }
+        let mut names: List[Str] = []
+        for b in 0..sublist_length(bounds) { names.push(node_name(sublist_get(bounds, b))) }
+        parts.push("{node_name(tp)}: {names.join(" + ")}")
+    }
+    parts.join(", ")
 }
 
 fn parse_one_type_param() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
@@ -4568,12 +4611,34 @@ fn parse_effect_decl() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
 
 // ── Function definitions ────────────────────────────────────────────
 
-fn parse_fn_def() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+// `owner_ok` is true for a module-level fn, the one place a type-scoped head `fn T.name` is a
+// form (sections/02_syntax.md §2.12.3).
+fn parse_fn_def(owner_ok: Bool) -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let fn_start_line = peek_line()
     let fn_start_col = peek_col()
     expect(TokenKind.Fn)
-    let name = expect_value(TokenKind.Ident)
-    let tparams = parse_type_params()
+    let first = expect_value(TokenKind.Ident)
+    let mut owner = ""
+    let mut name = first
+    let (tp_line, tp_col) = (peek_line(), peek_col())
+    // `fn Stack[T].empty()` is parsed as the fixed form, so the rest of the fn checks as written.
+    let head_tparams = if owner_ok && at(TokenKind.LBracket) { parse_type_params() } else { -1 }
+    let mut tparams = head_tparams
+    if owner_ok && at(TokenKind.Dot) {
+        advance()
+        owner = first
+        name = expect_value(TokenKind.Ident)
+        tparams = parse_type_params()
+        if head_tparams != -1 {
+            let fixed = "fn {owner}.{name}[{type_params_text(head_tparams)}]()"
+            diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN,
+                "the type parameters of a type-scoped function come after its name, not after `{owner}`",
+                tp_line, tp_col, tp_col + 1, "write `{fixed}`")
+            if tparams == -1 { tparams = head_tparams }
+        }
+    } else if head_tparams == -1 {
+        tparams = parse_type_params()
+    }
     expect(TokenKind.LParen)
     let params = new_sublist()
     let mut kw_only = false
@@ -4652,7 +4717,7 @@ fn parse_fn_def() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let nd = node_count()
     node_push(AstNode {
         kind: NodeKind.FnDef,
-        name: name, params: params, body: body_id,
+        name: name, type_name: owner, params: params, body: body_id,
         return_type: ret_str, type_params: tparams,
         effects: effects_sl, type_ann: ret_ann,
         empty_row_line: empty_row_line, empty_row_col: empty_row_col, empty_row_end_col: empty_row_end_col,
@@ -4673,7 +4738,7 @@ fn require_fn_body(f: Int, sig_failed: Bool) ! Diag.Report {
     let col = node_col(f)
     // A signature on one line is marked whole; one that runs on marks its `fn`.
     let end_col = if node_end_line(f) == line { node_end_col(f) } else { col + 2 }
-    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "`fn {node_name(f)}` has no body", line, col, end_col, "write its body after the signature: `\{ ... }`. Only a trait method, an effect operation, an `@ffi` fn and a `@runtime` fn have no body")
+    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "`fn {fn_def_display_name(f)}` has no body", line, col, end_col, "write its body after the signature: `\{ ... }`. Only a trait method, an effect operation, an `@ffi` fn and a `@runtime` fn have no body")
 }
 
 // An effect name in a row: `IO` or `Net.Connect`. A name that does not parse is "", so the
@@ -5062,7 +5127,7 @@ fn parse_trait_def() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
         if at(TokenKind.At) {
             annotations.item.push(parse_annotation())
         } else if at(TokenKind.Fn) {
-            let fn_node = parse_fn_def()
+            let fn_node = parse_fn_def(false)
             reject_binding_on_method()
             attach_pending_annotations(fn_node)
             sublist_push(methods, fn_node)
@@ -5188,7 +5253,7 @@ fn parse_impl_block() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
             annotations.item.push(parse_annotation())
         } else if at(TokenKind.Fn) {
             let diags_before = diag_entry_count()
-            let fn_node = parse_fn_def()
+            let fn_node = parse_fn_def(false)
             let sig_failed = diag_any_errors_since(diags_before) != 0
             reject_binding_on_method()
             attach_pending_annotations(fn_node)
@@ -5255,7 +5320,7 @@ fn parse_handler_expr() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     while !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
         if at(TokenKind.Fn) {
             let diags_before = diag_entry_count()
-            let m = parse_fn_def()
+            let m = parse_fn_def(false)
             let sig_failed = diag_any_errors_since(diags_before) != 0
             require_fn_body(m, sig_failed)
             sublist_push(methods, m)

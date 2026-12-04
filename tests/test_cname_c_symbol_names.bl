@@ -38,7 +38,7 @@ import typecheck.{
     TYPE_INT, TYPE_STR, tc_enum_has_payload, make_result_type,
 }
 import cname_test_helpers.{
-    assert_eq_str, find_decl, tid_of, compile_probe, compile_pkg_probe, find_impl, harvest_tids,
+    assert_eq_str, find_decl, module_matches, tid_of, compile_probe, compile_pkg_probe, find_impl, harvest_tids,
     probe_complaint_since,
 }
 import compiler.{compile_to_program, reset_compiler_state}
@@ -49,7 +49,7 @@ import diagnostics.{
 }
 import std.str.{str_from_code_point}
 import lexer.{Lex}
-import parser.{Parse, node_fields, sublist_get, node_name, sublist_length}
+import parser.{Parse, node_fields, sublist_get, node_name, sublist_length, fn_def_owner, node_count, node_kind, node_source_module}
 import layout.{
     layout_of, Position, c_type_of, layout_reset, enum_tag_tid, ensure_typedef_for,
     layout_take_typedefs,
@@ -684,6 +684,67 @@ test "mono fn instance of a module fn carries the module, and so does every stru
     assert_eq_str("wrap[Kind]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Kind")])), "blink_3mymod_wrap_05mymod_1Kind")
     assert_eq_str("wrap[Box2[Int]]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "Box2[Int]")])), "blink_3mymod_wrap_05mymod_1Box2_10Int")
     assert_eq_str("wrap[My_Box2[Str]]", c_mono_fn_name(wrap, make_tuple_type([tid_of(m, "My_Box2[Str]")])), "blink_3mymod_wrap_05mymod_1My_11Box2_10Str")
+}
+
+// A type-scoped fn `fn T.name` writes `_3` between its type and its name. No escaped name holds
+// `_3`, so a type-scoped fn and a free fn of one joined spelling never share a symbol, and `fn
+// T.main` is no entry point.
+
+fn probe_src_type_scoped_fns() -> Str {
+    #"type A { v: Int }
+type A_b { v: Int }
+type Stack[T] { items: List[T] }
+fn A_b.c() -> Int { 1 }
+fn A.b_c() -> Int { 2 }
+fn A_b_c() -> Int { 3 }
+fn A.main() -> Int { 5 }
+fn Stack.depth[T]() -> Int { 10 }
+fn Stack_depth[T]() -> Int { 20 }
+fn main() {
+    io.println("{A_b.c()}{A.b_c()}{A_b_c()}{A.main()}{Stack.depth[Int]()}{Stack_depth[Int]()}")
+}
+"#
+}
+
+fn mymod_src_type_scoped_fns() -> Str {
+    #"pub type T { x: Int }
+pub fn T.c() -> T { T { x: 1 } }
+pub fn T_c() -> Int { 2 }
+"#
+}
+
+fn pkg_main_src_type_scoped_fns() -> Str {
+    #"import mymod.{T, T_c}
+fn main() { io.println("{T.c().x}{T_c()}") }
+"#
+}
+
+// The FnDef that `fn owner.name` declares in `module`, or a free fn when `owner` is "".
+fn find_scoped_fn(owner: Str, name: Str, module: Str) -> Int ! State, IO.Print {
+    for i in 0..node_count() {
+        if node_kind(i) == NodeKind.FnDef && node_name(i) == name && fn_def_owner(i) == owner && module_matches(node_source_module(i), module) {
+            return i
+        }
+    }
+    io.println("FAIL: no fn '{owner}.{name}' in module '{module}'")
+    -1
+}
+
+test "a type-scoped fn's symbol marks where its type ends" {
+    let m = compile_probe("cname_type_scoped_fns", probe_src_type_scoped_fns())
+    assert_eq_str("A_b.c", c_fn_decl_name(find_scoped_fn("A_b", "c", "")), "blink_2A_1b_3c")
+    assert_eq_str("A.b_c", c_fn_decl_name(find_scoped_fn("A", "b_c", "")), "blink_2A_3b_1c")
+    assert_eq_str("A_b_c", c_fn_decl_name(find_scoped_fn("", "A_b_c", "")), "blink_2A_1b_1c")
+    assert_eq_str("A.main", c_fn_decl_name(find_scoped_fn("A", "main", "")), "blink_2A_3main")
+    let int_args = make_tuple_type([tid_of(m, "Int")])
+    assert_eq_str("Stack.depth[Int]", c_mono_fn_name(find_scoped_fn("Stack", "depth", ""), int_args), "blink_2Stack_3depth_0Int")
+    assert_eq_str("Stack_depth[Int]", c_mono_fn_name(find_scoped_fn("", "Stack_depth", ""), int_args), "blink_2Stack_1depth_0Int")
+}
+
+test "a module's type-scoped fn carries the module before its type" {
+    let _m = compile_pkg_probe("cname_type_scoped_fns", "cnametsfn", mymod_src_type_scoped_fns(), pkg_main_src_type_scoped_fns())
+    assert_eq_str("T.c", c_fn_decl_name(find_scoped_fn("T", "c", "mymod")), "blink_3mymod_T_3c")
+    assert_eq_str("T_c", c_fn_decl_name(find_scoped_fn("", "T_c", "mymod")), "blink_3mymod_T_1c")
 }
 
 // Every effect's handler is its own C vtable type, so a name built for a symbol keeps the
