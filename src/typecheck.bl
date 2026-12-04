@@ -350,7 +350,43 @@ type EnumVariantFieldEntry {
 let mut evfield_pool: List[EnumVariantFieldEntry] = []
 
 let mut named_type_map: Map[Str, Int] = Map()
-let mut fnsig_map: Map[Str, Int] = Map()
+// A signature the compiler makes for a call or a handler clause that no declaration answers:
+// `owner` is the handle, effect root or type the program names it through, `op` the member.
+type BuiltinSig {
+    owner: Str
+    op: Str
+    sig: Int
+}
+
+// The signatures the compiler makes itself, as fnsig_pool indexes. No program can spell one,
+// so no declaration takes it over: a declaration a name resolves to always wins. Each check
+// starts fnsig_pool again, so the reset in init_types empties every column, the ones made on
+// first use too; a slot kept from the check before names another program's signature.
+type BuiltinSigs {
+    // The `{handle}.{op}` calls register_ns_intrinsic_sigs signs (tc_handle_op_sig).
+    handle_ops: List[BuiltinSig]
+    // The builtin handler clauses that answer no call, made on first use (tc_made_handler_op_sig).
+    handler_ops: List[BuiltinSig]
+    // The bare builtins by tc_builtin_fn_ordinal, -1 for one not signed (tc_builtin_fn_sig).
+    fns: List[Int]
+    // The built-in statics, made on first use (tc_made_builtin_static_sig).
+    statics: List[BuiltinSig]
+}
+
+fn no_builtin_sigs() -> BuiltinSigs {
+    BuiltinSigs { handle_ops: [], handler_ops: [], fns: [-1, -1, -1, -1, -1], statics: [] }
+}
+
+let mut builtin_sigs: BuiltinSigs = no_builtin_sigs()
+
+// The signature in `rows` that `owner` and `op` name, or -1. Each column holds a few rows, so
+// a scan costs less than the key string a map would need.
+fn builtin_sig_in(rows: List[BuiltinSig], owner: Str, op: Str) -> Int {
+    for row in rows {
+        if row.op == op && row.owner == owner { return row.sig }
+    }
+    -1
+}
 // type name -> its declaration node, which is also the sole store of the @derive facts:
 // a parallel table of derive bits would be a second authority to keep in sync, and it
 // could not answer for a generic INSTANCE, where `Box[Int]` and `Box[NoHash]` share the
@@ -449,10 +485,11 @@ let mut fnsig_pool: List[FnSigEntry] = []
 // The signatures a reader holding a declaration gets without a lookup by spelling. `fns` is
 // the signature each fn declaration registered. `made` is each one the compiler makes for a
 // type declaration (a derive's methods and statics, an enum's to_int), by member name. Made
-// signatures stay out of fnsig_map: a free fn spelled `{Type}_{member}` is a free fn there, and
-// must not take the member's place (§2.12.3). `impls` holds each trait impl by its receiver
-// (tc_impl_recv_key) and then its trait's declaration, in registration order, so a reader
-// reaches an impl method's signature through `fns` of the impl's own method node (tc_impl_sig).
+// signatures stay out of `fns` and ModuleNames.sigs: a free fn spelled `{Type}_{member}` is a
+// free fn there, and must not take the member's place (§2.12.3). `impls` holds each trait impl
+// by its receiver (tc_impl_recv_key) and then its trait's declaration, in registration order,
+// so a reader reaches an impl method's signature through `fns` of the impl's own method node
+// (tc_impl_sig).
 // `methods` holds, by the same receiver key, which trait each impl method comes from, in
 // registration order: the trait-qualified lookup and the E0522 ambiguity check read it.
 type DeclSigs {
@@ -7197,17 +7234,6 @@ fn tc_tuple_tid_references_enum(tup_rtid: Int, enum_tid: Int) -> Int {
     0
 }
 
-fn lookup_fnsig(name: Str) -> Int {
-    if nr_current_module != "" {
-        let own = match nr_module_names.get(nr_current_module) {
-            Some(r) => r.sigs.get(name) ?? -1
-            None => -1
-        }
-        if own != -1 { return own }
-    }
-    fnsig_map.get(name) ?? -1
-}
-
 // Recursively substitute typevar tids in `t` using the name→tid map `binds`
 // (typevar-name → concrete tid). Mirrors types_compatible's structural dispatch
 // and rebuilds compound shells via the make_* constructors so the returned tid
@@ -9117,9 +9143,9 @@ fn tc_trait_heads_text(trait_name: Str, args: List[Int], n: Int) -> Str {
 // silently drop the slot back to the erasing string path.
 // Group layout in tc_ret_mint_tids: [arity, slot_0, …, slot_{arity-1}], so the group
 // is SELF-DESCRIBING and a reader that disagrees about the fn's arity refuses instead
-// of indexing into the next call's group: lookup_fnsig keys on a name, so two fns of the
-// same name with different arities would otherwise share a slot and read one fn's α as
-// the other's binder.
+// of indexing into the next call's group: a signature table keyed on a name lets two fns of
+// the same name with different arities share a slot and read one fn's α as the other's
+// binder.
 fn tc_call_binder_metavars(sig: Int, call_node: Int, binds: Map[Str, Int], args_lost: Bool) -> List[Int] {
     let fs = fnsig_pool.get(sig).unwrap()
     let n = fs.type_params_count
@@ -12372,20 +12398,23 @@ fn tc_builtin_method_arity(obj_k: TyKind, method: Str) -> Int {
 }
 
 // A signature typecheck holds for a namespace intrinsic — a method codegen emits directly
-// rather than resolving to a Blink function. Registered into fnsig_pool under the qualified
-// key `{namespace}.{method}`, which no user function can spell (register_fn_sig separates a
-// module qualifier with a COLON), so the whole existing fnsig machinery applies: lookup_fnsig
-// finds it, check_arg_shapes reports "argument 2 of 'net.listen' expects Int, got Str", and
-// `.ret` is the return tid.
-fn register_intrinsic_fn_sig(key: Str, params: List[Int], ret: Int) {
-    register_named_intrinsic_fn_sig(key, params, [], ret)
+// rather than resolving to a Blink function — in builtin_sigs.handle_ops, so the fnsig
+// machinery applies: check_arg_shapes reports "argument 2 of 'net.listen' expects Int, got
+// Str", and `.ret` is the return tid.
+fn register_intrinsic_fn_sig(handle: Str, op: Str, params: List[Int], ret: Int) {
+    register_named_intrinsic_fn_sig(handle, op, params, [], ret)
 }
 
 // As register_intrinsic_fn_sig, with the parameter names the spec writes. A name that
 // `names` does not give stays "".
-fn register_named_intrinsic_fn_sig(key: Str, params: List[Int], names: List[Str], ret: Int) {
-    fnsig_map.insert(key, push_undeclared_fn_sig(key, params, names, ret, false))
+fn register_named_intrinsic_fn_sig(handle: Str, op: Str, params: List[Int], names: List[Str], ret: Int) {
+    let sig = push_undeclared_fn_sig("{handle}.{op}", params, names, ret, false)
+    builtin_sigs.handle_ops.push(BuiltinSig { owner: handle, op: op, sig: sig })
 }
+
+// The intrinsic signature of the handle call `{handle}.{op}`, or -1 for a call
+// register_ns_intrinsic_sigs does not sign.
+fn tc_handle_op_sig(handle: Str, op: Str) -> Int { builtin_sig_in(builtin_sigs.handle_ops, handle, op) }
 
 // Push a signature with no declaration, no type parameters and no effects, and answer its
 // index. The caller decides which table names it.
@@ -12410,25 +12439,45 @@ fn push_undeclared_fn_sig(name: Str, params: List[Int], names: List[Str], ret: I
 // two forms are a property of these builtins only, since a positional parameter of a user fn
 // has no default (§2.13).
 fn tc_builtin_fewest_args(name: Str) -> Int {
-    let mut table: Map[Str, Int] = Map()
-    table.insert("panic", 1)
-    table.insert("todo", 0)
-    table.insert("unreachable", 0)
-    table.insert("assert_eq", 2)
-    table.insert("assert_ne", 2)
-    table.get(name) ?? -1
+    match name {
+        "panic" => 1
+        "todo" => 0
+        "unreachable" => 0
+        "assert_eq" => 2
+        "assert_ne" => 2
+        _ => -1
+    }
 }
 
-// Each is signed under a dotted key no user fn can spell, so a program's own `fn panic` keeps
-// the bare key and wins by resolution.
-fn tc_builtin_sig_key(name: Str) -> Str {
-    if tc_builtin_fewest_args(name) < 0 { return "" }
-    "builtin.{name}"
+// The index of the bare builtin `name` in builtin_sigs.fns, or -1 for a name that is no such
+// builtin. no_builtin_sigs makes one slot for each.
+fn tc_builtin_fn_ordinal(name: Str) -> Int {
+    match name {
+        "panic" => 0
+        "todo" => 1
+        "unreachable" => 2
+        "assert_eq" => 3
+        "assert_ne" => 4
+        _ => -1
+    }
+}
+
+// The signature of the bare builtin `name`, or -1. A program's own `fn panic` is a
+// declaration its calls resolve to, so it wins over this one (tc_call_decl_is_fn).
+fn tc_builtin_fn_sig(name: Str) -> Int {
+    let ord = tc_builtin_fn_ordinal(name)
+    if ord < 0 { return -1 }
+    builtin_sigs.fns.get(ord) ?? -1
+}
+
+// Makes the signature of the bare builtin `name` and files it in the builtin's slot.
+fn sign_builtin_fn(name: Str, params: List[Int], ret: Int) {
+    builtin_sigs.fns.set(tc_builtin_fn_ordinal(name), push_undeclared_fn_sig("builtin.{name}", params, [], ret, false))
 }
 
 fn register_builtin_fn_sigs() {
     for name in ["panic", "todo", "unreachable"] {
-        register_intrinsic_fn_sig(tc_builtin_sig_key(name), [TYPE_STR], TYPE_NEVER)
+        sign_builtin_fn(name, [TYPE_STR], TYPE_NEVER)
         fnsig_param_names.set(fnsig_param_names.len() - 1, "msg")
     }
     // `fn assert_eq[T: Eq + Debug](left: T, right: T, msg: Str = "")`. Both values share the
@@ -12439,7 +12488,7 @@ fn register_builtin_fn_sigs() {
     // with no Debug have to be repaired before the bound can be asked for.
     for name in ["assert_eq", "assert_ne"] {
         let t = make_typevar_bound("T", BUILTIN_BINDER_NODE)
-        register_intrinsic_fn_sig(tc_builtin_sig_key(name), [t, t, TYPE_STR], TYPE_VOID)
+        sign_builtin_fn(name, [t, t, TYPE_STR], TYPE_VOID)
         let at = fnsig_param_names.len() - 3
         fnsig_param_names.set(at, "left")
         fnsig_param_names.set(at + 1, "right")
@@ -12462,7 +12511,7 @@ fn tc_add_sig_tparam(name: Str, node: Int, ret_only: Int, bounds: Str) {
     fnsig_pool.set(sig, FnSigEntry { name: fs.name, ret: fs.ret, params_start: fs.params_start, params_count: fs.params_count, type_params_start: start, type_params_count: fs.type_params_count + 1, effects_start: fs.effects_start, effects_count: fs.effects_count, decl: fs.decl , made_method: fs.made_method })
 }
 
-// A bare builtin call against its tc_builtin_sig_key signature, with the wording a declared
+// A bare builtin call against its tc_builtin_fn_sig signature, with the wording a declared
 // fn's call gets.
 fn tc_check_builtin_sig_call(fn_name: Str, sig: Int, node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let fs = fnsig_pool.get(sig).unwrap()
@@ -12518,12 +12567,12 @@ fn tc_warn_todo_in_code(fn_name: Str, node: Int) ! Diag.Report {
 // row with no arm here is a compiler bug: the panic ends the run as an internal error.
 fn register_io_op_sig(caller: Str, bytes_t: Int) {
     match caller {
-        "read_line" => register_intrinsic_fn_sig("io.read_line", [], make_option_type(TYPE_STR))
+        "read_line" => register_intrinsic_fn_sig("io", "read_line", [], make_option_type(TYPE_STR))
         // Named as §4.4.9 names it, so the W0545 fix can spell a read_bytes clause.
-        "read_bytes" => register_named_intrinsic_fn_sig("io.read_bytes", [TYPE_INT], ["n"], bytes_t)
-        "read_all" => register_intrinsic_fn_sig("io.read_all", [], TYPE_STR)
+        "read_bytes" => register_named_intrinsic_fn_sig("io", "read_bytes", [TYPE_INT], ["n"], bytes_t)
+        "read_all" => register_intrinsic_fn_sig("io", "read_all", [], TYPE_STR)
         // Named as the §4.4 table names it, so a print_raw_bytes clause matches the call it answers.
-        "print_raw_bytes" => register_named_intrinsic_fn_sig("io.print_raw_bytes", [bytes_t], ["b"], TYPE_VOID)
+        "print_raw_bytes" => register_named_intrinsic_fn_sig("io", "print_raw_bytes", [bytes_t], ["b"], TYPE_VOID)
         _ => panic("io_op_rows marks `io.{caller}` typed, but register_io_op_sig writes no signature for it")
     }
 }
@@ -12549,7 +12598,7 @@ fn register_io_op_sig(caller: Str, bytes_t: Int) {
 //   - `io.println/print/print_raw/eprintln/eprint/eprint_raw/log` — Void statements with a
 //     value-typed argument; no divergence to fix, and an arity or parameter claim here could
 //     only be wrong. They are LISTED by is_intrinsic_method and unsigned here, which is a
-//     deliberate and safe state: lookup_fnsig answers -1, the arm falls through, and being
+//     deliberate and safe state: tc_handle_op_sig answers -1, the arm falls through, and being
 //     listed keeps them off the bare-name path.
 //
 // io.read_bytes, io.read_line and io.read_all are the IO.Read operations of
@@ -12562,7 +12611,7 @@ fn register_ns_intrinsic_sigs() {
     // The `net` handle gives out no fd (sections/04_effects.md §4.4.2); sockets are the values
     // of std.net (§4.4.6). `listen` still returns the fd of the runtime call, not the `Server`
     // of §4.4.2.
-    register_intrinsic_fn_sig("net.listen", [TYPE_STR, TYPE_INT], TYPE_INT)
+    register_intrinsic_fn_sig("net", "listen", [TYPE_STR, TYPE_INT], TYPE_INT)
 
     // The typed column of io_op_rows is the one list of the io.* calls that have a signature:
     // codegen lowers the argument of every other io call as text (io_op_renders_its_argument).
@@ -12576,39 +12625,39 @@ fn register_ns_intrinsic_sigs() {
     // name (so `FsError` stays an unknown type), yet the signature is still right — the same
     // fail-closed shape as time.read minting Instant.
     let fs_err_t = fs_error_tid()
-    register_intrinsic_fn_sig("fs.read", [TYPE_STR], make_result_type(TYPE_STR, fs_err_t))
-    register_intrinsic_fn_sig("fs.write", [TYPE_STR, TYPE_STR], make_result_type(TYPE_VOID, fs_err_t))
-    register_intrinsic_fn_sig("fs.list_dir", [TYPE_STR], make_result_type(make_list_type(TYPE_STR), fs_err_t))
-    register_intrinsic_fn_sig("fs.delete", [TYPE_STR], make_result_type(TYPE_VOID, fs_err_t))
+    register_intrinsic_fn_sig("fs", "read", [TYPE_STR], make_result_type(TYPE_STR, fs_err_t))
+    register_intrinsic_fn_sig("fs", "write", [TYPE_STR, TYPE_STR], make_result_type(TYPE_VOID, fs_err_t))
+    register_intrinsic_fn_sig("fs", "list_dir", [TYPE_STR], make_result_type(make_list_type(TYPE_STR), fs_err_t))
+    register_intrinsic_fn_sig("fs", "delete", [TYPE_STR], make_result_type(TYPE_VOID, fs_err_t))
     // FileInfo has no unimported carrier: without `import std.fs`, fs.stat has no signature.
     let file_info_t = lookup_named_type("FileInfo")
     if file_info_t != -1 {
-        register_intrinsic_fn_sig("fs.stat", [TYPE_STR], make_result_type(file_info_t, fs_err_t))
+        register_intrinsic_fn_sig("fs", "stat", [TYPE_STR], make_result_type(file_info_t, fs_err_t))
     }
 
     // trace is no effect, so trace.log has no op row: a trace line is runtime output (§8.15.7).
-    register_intrinsic_fn_sig("trace.log", [TYPE_STR, TYPE_STR], TYPE_VOID)
+    register_intrinsic_fn_sig("trace", "log", [TYPE_STR, TYPE_STR], TYPE_VOID)
 
-    register_intrinsic_fn_sig("env.args", [], make_list_type(TYPE_STR))
+    register_intrinsic_fn_sig("env", "args", [], make_list_type(TYPE_STR))
     // env.var is the one intrinsic whose absence was a SILENT MISCOMPILE rather than a cc
     // escape: `let bad: Int = env.var("HOME")` compiled, linked, ran and printed `<value>`.
     // Option[Str] per sections/04_effects.md:705-716, where `env.var(...) ?? "8080"` and
     // `env.var("VERBOSE").is_some()` both appear.
     // Each env signature is also the header of its handler clause (builtin_handler_op_sig),
     // so it carries the parameter names of §4.4.3.
-    register_named_intrinsic_fn_sig("env.var", [TYPE_STR], env_time_op_params("var"), make_option_type(TYPE_STR))
-    register_intrinsic_fn_sig("env.vars", [], make_map_type(TYPE_STR, TYPE_STR))
-    register_intrinsic_fn_sig("env.cwd", [], TYPE_STR)
-    register_intrinsic_fn_sig("env.pid", [], TYPE_INT)
-    register_named_intrinsic_fn_sig("env.set_var", [TYPE_STR, TYPE_STR], env_time_op_params("set_var"), TYPE_VOID)
-    register_named_intrinsic_fn_sig("env.remove_var", [TYPE_STR], env_time_op_params("remove_var"), TYPE_VOID)
-    register_named_intrinsic_fn_sig("env.exit", [TYPE_INT], env_time_op_params("exit"), TYPE_NEVER)
+    register_named_intrinsic_fn_sig("env", "var", [TYPE_STR], env_time_op_params("var"), make_option_type(TYPE_STR))
+    register_intrinsic_fn_sig("env", "vars", [], make_map_type(TYPE_STR, TYPE_STR))
+    register_intrinsic_fn_sig("env", "cwd", [], TYPE_STR)
+    register_intrinsic_fn_sig("env", "pid", [], TYPE_INT)
+    register_named_intrinsic_fn_sig("env", "set_var", [TYPE_STR, TYPE_STR], env_time_op_params("set_var"), TYPE_VOID)
+    register_named_intrinsic_fn_sig("env", "remove_var", [TYPE_STR], env_time_op_params("remove_var"), TYPE_VOID)
+    register_named_intrinsic_fn_sig("env", "exit", [TYPE_INT], env_time_op_params("exit"), TYPE_NEVER)
 
     // ffi.scope() — the arena constructor. This table entry is what makes the
     // `with ffi.scope() as scope` binder typed: tc_bind_with_resource binds the binder to the
     // resource expression's tid, which is otherwise TYPE_UNKNOWN. Nullary, so the entry also
     // supplies the arity check. Codegen still rejects the form outside a `with` (E0819).
-    register_intrinsic_fn_sig("ffi.scope", [], make_ffi_scope_type())
+    register_intrinsic_fn_sig("ffi", "scope", [], make_ffi_scope_type())
 }
 
 // Every variant of a str-backed enum carries a string value — `Open = "open"`. Mirrors the
@@ -14158,7 +14207,7 @@ fn tc_check_derived_op(op: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repo
 // The third entry point into a body that is its own fn context. A handler method
 // is an ordinary parse_fn_def() FnDef node (src/parser.bl:2116) that lives in a HandlerExpr's
 // `methods` sublist rather than the program's, so check_types' top-level tc_check_fn walk never
-// reaches it and lookup_fnsig has no entry under its bare name. Nothing else about it is
+// reaches it and no signature table holds it under its bare name. Nothing else about it is
 // special: it has params to bind and its own declared return to check the body and the implicit
 // tail against. Mirrors tc_check_fn with the fnsig lookup replaced by the node's own
 // annotation, so `handler MyEff { fn doit() -> Int { let bad: Int = "not an int"; 2 } }` reports
@@ -18046,7 +18095,7 @@ fn tc_evfield_structural_tid(ann_node: Int, bare_tid: Int, self_enum: Str, is_ro
 //
 //   • SCOPE. It STRUCTURALLY excludes a bare ctor field value such as
 //     `Box { value: Map() }`, whose key the field's own metavar carries, not a call's.
-//     `Map()`/`Set()`/`[]`/`None` are builtins handled long before lookup_fnsig, so
+//     `Map()`/`Set()`/`[]`/`None` are builtins handled long before a signature lookup, so
 //     the lookup misses and this returns 0. The field pin therefore cannot reach a
 //     bare ctor field value at all; that shape stays exactly where it is today.
 //
@@ -20452,7 +20501,6 @@ fn tc_params_name_tparam(tp_name: Str, params_sl: Int) -> Int {
 fn register_fn_sig(fn_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let name = node_name(fn_node)
     let sig_idx = build_fn_sig(fn_node, name)
-    fnsig_map.insert(name, sig_idx)
     let fn_mod = node_module(fn_node)
     if fn_mod != "" {
         nr_module_names_of(fn_mod).sigs.insert(name, sig_idx)
@@ -23250,8 +23298,8 @@ fn tc_stamp_names(names_sl: Int, m: Str) {
 // A trait method declaration as a fnsig, so a call through a bound or a qualified call on a
 // bounded receiver runs the keyword and count rules against the one declaration it names.
 // The parameter tids are the ones the contract check registered, with no annotation (`self`)
-// read as TYPE_UNKNOWN as register_fn_sig reads it. Kept out of fnsig_map: the key is never
-// looked up.
+// read as TYPE_UNKNOWN as register_fn_sig reads it. Kept out of every signature table: the key
+// is never looked up.
 fn tc_register_trait_method_sig(key: Str, m: Int, ptids: List[Int], ret: Int) -> Int {
     let start = fnsig_param_list.len()
     let params_sl = node_params(m)
@@ -24849,7 +24897,7 @@ fn init_types() ! TypeCheck.Register {
     evfield_pool.clear()
     fnsig_pool.clear()
     fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map() }
-    fnsig_map.clear()
+    builtin_sigs = no_builtin_sigs()
     for mod_name in nr_module_names.keys() {
         nr_module_names_of(mod_name).sigs.clear()
     }
@@ -26844,10 +26892,20 @@ pub fn handles_io_derived(eff: Str) -> Bool {
     false
 }
 
-// The fnsig_map key of a builtin handler operation that has no std default fn to read the
-// signature from. No source spelling reaches it, so no declaration can take it over.
+// The name a message gives a builtin handler operation that has no std default fn to read
+// the signature from.
 fn builtin_handler_op_key(root: Str, op: Str) -> Str {
     "Handler[{root}].{op}"
+}
+
+// The signature builtin_handler_op_sig made for the clause `op` of a `root` handler, or -1.
+fn tc_made_handler_op_sig(root: Str, op: Str) -> Int { builtin_sig_in(builtin_sigs.handler_ops, root, op) }
+
+// Makes the signature of the clause `op` of a `root` handler and answers it.
+fn make_handler_op_sig(root: Str, op: Str, params: List[Int], names: List[Str], ret: Int) -> Int {
+    let sig = push_undeclared_fn_sig(builtin_handler_op_key(root, op), params, names, ret, false)
+    builtin_sigs.handler_ops.push(BuiltinSig { owner: root, op: op, sig: sig })
+    sig
 }
 
 // The signature of a handler operation of a builtin root, or -1 for a name the spec does not
@@ -26857,30 +26915,28 @@ fn builtin_handler_op_key(root: Str, op: Str) -> Str {
 // looks up Instant and Duration.
 fn builtin_handler_op_sig(root: Str, op: Str) -> Int ! Diag.Report {
     if builtin_op_signs_from_std(root) { return builtin_op_default_sig(root, op) }
-    let key = builtin_handler_op_key(root, op)
-    let found = lookup_fnsig(key)
+    let found = tc_made_handler_op_sig(root, op)
     if found != -1 { return found }
     let io_sub = if root == "IO" { io_op_sub_effect(op) } else { "" }
     let io_caller = if root == "IO" { io_op_caller(op) } else { "" }
     if io_caller != "" && !io_op_renders_its_argument(io_caller) {
         // The handle call's own signature, so a clause and the call it answers cannot differ.
-        return lookup_fnsig("io.{io_caller}")
+        tc_handle_op_sig("io", io_caller)
     } else if io_sub == "Print" || io_sub == "Eprint" || io_sub == "Log" {
-        register_named_intrinsic_fn_sig(key, [TYPE_STR], builtin_effect_op_params(root, op).unwrap(), TYPE_VOID)
+        make_handler_op_sig(root, op, [TYPE_STR], builtin_effect_op_params(root, op).unwrap(), TYPE_VOID)
     } else if root == "Time" && op == "read" {
-        register_intrinsic_fn_sig(key, [], runtime_instant_tid())
+        make_handler_op_sig(root, op, [], [], runtime_instant_tid())
     } else if root == "Time" && op == "monotonic" {
-        register_intrinsic_fn_sig(key, [], runtime_monotonic_tid())
+        make_handler_op_sig(root, op, [], [], runtime_monotonic_tid())
     } else if root == "Time" && op == "sleep" {
-        register_named_intrinsic_fn_sig(key, [runtime_duration_tid()], ["d"], TYPE_VOID)
+        make_handler_op_sig(root, op, [runtime_duration_tid()], ["d"], TYPE_VOID)
     } else if builtin_op_exists(root, op) || (root == "Env" && env_op_names().contains(op)) {
         // FS and Env: the handle call's own intrinsic signature, so a clause and the call it
         // answers cannot differ.
-        return lookup_fnsig("{str_to_lower(root)}.{op}")
+        tc_handle_op_sig(str_to_lower(root), op)
     } else {
-        return -1
+        -1
     }
-    lookup_fnsig(key)
 }
 
 // The operations of the marked builtin effects that the W0545 check reads, in the order a
@@ -28264,8 +28320,7 @@ type ModuleNames {
     // declaration is what its bare name means, whatever other loaded modules declare under the
     // same spelling.
     decls: Map[Str, Int]
-    // The signature index of each function the module registers. lookup_fnsig asks the current
-    // module before the bare-name table, which a namesake in another module may hold.
+    // The signature index of each function the module registers, by its bare name.
     sigs: Map[Str, Int]
     // per_module_imports of the module turned inside out: the spelling an import binds (the
     // alias of a renaming import, or else the selected name) → every selection that binds it.
@@ -31836,7 +31891,7 @@ fn tc_names_type_without_call_form(name: Str) -> Bool {
 }
 
 fn get_builtin_fn_ret(name: Str) -> Int {
-    let bsig = fnsig_map.get(tc_builtin_sig_key(name)) ?? -1
+    let bsig = tc_builtin_fn_sig(name)
     if bsig != -1 { return fnsig_pool.get(bsig).unwrap().ret }
 
     if name == "assert" { return TYPE_VOID }
@@ -34392,31 +34447,30 @@ fn tc_builtin_static_names(written: Str, head: StaticHead) -> List[Str] {
 }
 
 // The signature of the built-in static `owner.name`, one of tc_builtin_static_names, named as
-// a value, made on first use. It states what the call arm checks. The key is dotted, so no
-// program can declare it, and a free fn spelled `List_new` stays out of `List`'s namespace
-// (§2.12.3).
+// a value, made on first use. It states what the call arm checks. It is in
+// builtin_sigs.statics, so no program can declare it, and a free fn spelled `List_new` stays
+// out of `List`'s namespace (§2.12.3).
 // A generic one's binders appear only in its result, so the expected type or a later use
 // fixes them, as for a generic fn named as a value.
 fn tc_builtin_static_sig(owner: Str, name: Str) -> Int ! Diag.Report {
-    let key = "builtin.{owner}.{name}"
-    let found = fnsig_map.get(key) ?? -1
+    let found = tc_made_builtin_static_sig(owner, name)
     if found != -1 { return found }
     let t = make_typevar_bound("T", BUILTIN_BINDER_NODE)
     let k = make_typevar_bound("K", BUILTIN_BINDER_NODE)
     let v = make_typevar_bound("V", BUILTIN_BINDER_NODE)
     let key_ord = match "{owner}.{name}" {
-        "Char.from_code_point" => { register_intrinsic_fn_sig(key, [TYPE_INT], make_result_type(TYPE_CHAR, tc_conversion_error_type())) 0 }
-        "Float.from_bits" => { register_intrinsic_fn_sig(key, [TYPE_U64], TYPE_FLOAT) 0 }
-        "F32.from_bits" => { register_intrinsic_fn_sig(key, [TYPE_U32], type_f32()) 0 }
-        "Bytes.new" => { register_intrinsic_fn_sig(key, [], get_builtin_fn_ret("Bytes")) 0 }
-        "Bytes.from_str" => { register_intrinsic_fn_sig(key, [TYPE_STR], get_builtin_fn_ret("Bytes")) 0 }
-        "Bytes.zeroed" => { register_intrinsic_fn_sig(key, [TYPE_INT], get_builtin_fn_ret("Bytes")) 0 }
-        "StringBuilder.new" => { register_intrinsic_fn_sig(key, [], type_stringbuilder()) 0 }
-        "StringBuilder.with_capacity" => { register_intrinsic_fn_sig(key, [TYPE_INT], type_stringbuilder()) 0 }
-        "List.new" => { register_intrinsic_fn_sig(key, [], make_list_type(t)) 1 }
-        "List.with_capacity" => { register_intrinsic_fn_sig(key, [TYPE_INT], make_list_type(t)) 1 }
-        "Set.new" => { register_intrinsic_fn_sig(key, [], make_set_type(t)) 1 }
-        "Map.new" => { register_intrinsic_fn_sig(key, [], make_map_type(k, v)) 2 }
+        "Char.from_code_point" => { make_builtin_static_sig(owner, name, [TYPE_INT], make_result_type(TYPE_CHAR, tc_conversion_error_type())) 0 }
+        "Float.from_bits" => { make_builtin_static_sig(owner, name, [TYPE_U64], TYPE_FLOAT) 0 }
+        "F32.from_bits" => { make_builtin_static_sig(owner, name, [TYPE_U32], type_f32()) 0 }
+        "Bytes.new" => { make_builtin_static_sig(owner, name, [], get_builtin_fn_ret("Bytes")) 0 }
+        "Bytes.from_str" => { make_builtin_static_sig(owner, name, [TYPE_STR], get_builtin_fn_ret("Bytes")) 0 }
+        "Bytes.zeroed" => { make_builtin_static_sig(owner, name, [TYPE_INT], get_builtin_fn_ret("Bytes")) 0 }
+        "StringBuilder.new" => { make_builtin_static_sig(owner, name, [], type_stringbuilder()) 0 }
+        "StringBuilder.with_capacity" => { make_builtin_static_sig(owner, name, [TYPE_INT], type_stringbuilder()) 0 }
+        "List.new" => { make_builtin_static_sig(owner, name, [], make_list_type(t)) 1 }
+        "List.with_capacity" => { make_builtin_static_sig(owner, name, [TYPE_INT], make_list_type(t)) 1 }
+        "Set.new" => { make_builtin_static_sig(owner, name, [], make_set_type(t)) 1 }
+        "Map.new" => { make_builtin_static_sig(owner, name, [], make_map_type(k, v)) 2 }
         _ => -1
     }
     if key_ord == -1 { return -1 }
@@ -34425,7 +34479,15 @@ fn tc_builtin_static_sig(owner: Str, name: Str) -> Int ! Diag.Report {
         tc_add_sig_tparam("K", BUILTIN_BINDER_NODE, 1, "|")
         tc_add_sig_tparam("V", BUILTIN_BINDER_NODE, 1, "|")
     }
-    fnsig_map.get(key) ?? -1
+    tc_made_builtin_static_sig(owner, name)
+}
+
+// The signature tc_builtin_static_sig made for `owner.name`, or -1.
+fn tc_made_builtin_static_sig(owner: Str, name: Str) -> Int { builtin_sig_in(builtin_sigs.statics, owner, name) }
+
+fn make_builtin_static_sig(owner: Str, name: Str, params: List[Int], ret: Int) {
+    let sig = push_undeclared_fn_sig("builtin.{owner}.{name}", params, [], ret, false)
+    builtin_sigs.statics.push(BuiltinSig { owner: owner, op: name, sig: sig })
 }
 
 // A built-in static named with no call: the value of its row, which codegen builds as a thunk
@@ -43723,12 +43785,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if fn_name == "skip" && skip_is_intrinsic { return tc_check_skip_call(node) }
                 // A resolved fn declaration always wins over a builtin's spelling: see
                 // tc_call_decl_is_fn. Skipping the builtin branch here lets this call fall
-                // through to lookup_fnsig below, which types it against the user's own
+                // through to the fn call arm below, which types it against the user's own
                 // signature instead of the builtin's.
                 // A local binding shadows a builtin as it shadows a module-level fn: the
                 // local-scope arm below reads it.
                 if is_builtin_fn(fn_name) != 0 && skip_is_intrinsic && !tc_call_decl_is_fn(node) && tc_tid_is_no_info(nr_get_type(fn_name)) != 0 {
-                    let bsig = fnsig_map.get(tc_builtin_sig_key(fn_name)) ?? -1
+                    let bsig = tc_builtin_fn_sig(fn_name)
                     if bsig != -1 {
                         let bret = tc_check_builtin_sig_call(fn_name, bsig, node)
                         tc_warn_todo_in_code(fn_name, node)
@@ -45448,7 +45510,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             // Every other namespace intrinsic: a handle call whose row names a call_fn from that
             // std fn (builtin_op_call_sig), the rest from the table register_ns_intrinsic_sigs
-            // put in fnsig_pool under `{namespace}.{method}`. A surface call (Rand) took the
+            // put in builtin_sigs.handle_ops. A surface call (Rand) took the
             // arm above, and only falls here when its std module is not loaded.
             // Not gated on is_import_module_name, unlike the time.* arms above: an
             // intrinsic needs no import (that is what makes it an intrinsic), and
@@ -45463,7 +45525,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     if surface_ret != -1 { return surface_ret }
                 }
                 let std_sig = if builtin_op_surface_fn(surface_root, method) == "" { builtin_op_call_sig(surface_root, method) } else { -1 }
-                let nsi = if std_sig != -1 { std_sig } else { lookup_fnsig("{obj_name}.{method}") }
+                let nsi = if std_sig != -1 { std_sig } else { tc_handle_op_sig(obj_name, method) }
                 if nsi != -1 {
                     let nsi_fs = fnsig_pool.get(nsi).unwrap()
                     // The count check inside is not a nicety: codegen indexes the argument
@@ -56925,8 +56987,8 @@ pub fn strip_module_qualifier(name: Str) -> Str ! State {
 // Every `namespace.method` the compiler types itself rather than resolving to a
 // declared signature. This list must be a SUPERSET of the arms codegen emits: an
 // unlisted name falls out of the intrinsic gate and into the bare-name
-// fallthrough, which asks `lookup_fnsig("write")` rather than
-// `lookup_fnsig("io.write")` — nothing answers and the call types as unknown,
+// fallthrough, which asks for a fn named `write` rather than the handle call
+// `io.write` — nothing answers and the call types as unknown,
 // which unifies with anything.
 //
 // Short is the bug. A name that is no operation of its handle is not listed: it

@@ -1,0 +1,102 @@
+// The language server checks each file in one process, and each check starts the signature
+// pool again. The signatures of the Time operations and of a built-in static such as
+// `Bytes.new` are made the first time a check asks for them, and those of `fs.read` and `panic`
+// at its start, so a slot kept from the check before points at a signature of another program. The first program holds more functions
+// than the second, so a kept slot names a signature the second check never made. The second
+// file must get the diagnostics a check of it alone gets.
+
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/lsp_second_check_builtin_sigs"
+
+fn uses_src() -> Str {
+    [
+        #"import std.time.{Duration, Instant}"#,
+        #""#,
+        #"fn clock() -> Handler[Time] {"#,
+        #"    handler Time {"#,
+        #"        fn read() -> Instant { Instant.from_epoch_secs(0) }"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+        #"fn nap() ! Time.Sleep {"#,
+        #"    time.sleep(5)"#,
+        #"    time.sleep()"#,
+        #"}"#,
+        #""#,
+        #"fn bad() ! FS.Read {"#,
+        #"    let _ = fs.read(5)"#,
+        #"    panic(5)"#,
+        #"}"#,
+        #""#,
+        #"fn main() {"#,
+        #"    let make: fn() -> Int = Bytes.new"#,
+        #"    let _ = make"#,
+        #"    let _ = clock()"#,
+        #"}"#,
+        #""#,
+    ].join("\n")
+}
+
+fn padded_src() -> Str {
+    let mut lines: List[Str] = []
+    let mut i = 0
+    while i < 40 {
+        lines.push("fn pad_{i}(x: Int) -> Int \{ x + {i} }")
+        i = i + 1
+    }
+    "{uses_src()}{lines.join("\n")}\n"
+}
+
+fn lsp_msg(body: Str) -> Str {
+    "Content-Length: {body.byte_len()}\r\n\r\n{body}"
+}
+
+fn did_open(path: Str) -> Str {
+    lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{\"textDocument\":\{\"uri\":\"file://{path}\",\"languageId\":\"blink\",\"version\":1,\"text\":\"\"\}\}\}")
+}
+
+// What the server published for the file at path, with the path left out, or "" when it
+// published nothing for it.
+fn published_for(out: Str, path: Str) -> Str {
+    let head = "\"uri\":\"file://{path}\""
+    match out.byte_index_of(head, 0) {
+        Some(at) => {
+            let rest = out.byte_slice(at + head.byte_len(), out.byte_len())
+            match rest.byte_index_of("Content-Length:", 0) {
+                Some(end) => rest.byte_slice(0, end)
+                None => rest
+            }
+        }
+        None => ""
+    }
+}
+
+// Runs the server over the files at paths, opened in that order.
+fn serve(paths: List[Str], tag: Str) -> Str ! FS.Write, Process.Spawn {
+    let init = lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{\"capabilities\":\{\}\}\}")
+    let initialized = lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":\{\}\}")
+    let shutdown = lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null\}")
+    let exit_msg = lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":\{\}\}")
+    let mut input = init.concat(initialized)
+    for p in paths { input = input.concat(did_open(p)) }
+    input = input.concat(shutdown).concat(exit_msg)
+    fs.write("{DIR}/{tag}.bin", input).unwrap()
+    process.run("sh", ["-c", "timeout 60 build/blink lsp < {DIR}/{tag}.bin"]).unwrap().out
+}
+
+test "a second check in one server signs the Time operations and Bytes.new as a check of its file alone" {
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}; mkdir -p {DIR}/first {DIR}/second"])?
+    fs.write("{DIR}/first/main.bl", padded_src()).unwrap()
+    fs.write("{DIR}/second/main.bl", uses_src()).unwrap()
+    let second = "{DIR}/second/main.bl"
+    let cold = published_for(serve([second], "cold"), second)
+    let warm = published_for(serve(["{DIR}/first/main.bl", second], "warm"), second)
+    assert(cold.contains("argument 1 of `time.sleep` expects Duration, got Int"), "cold check: {cold}")
+    assert(cold.contains("operation `time.sleep` expects 1 argument(s), got 0"), "cold check: {cold}")
+    assert(cold.contains("got Fn() -> Bytes"), "cold check: {cold}")
+    assert(cold.contains("`monotonic`, `sleep`"), "cold check: {cold}")
+    assert(cold.contains("argument 1 of `fs.read` expects Str, got Int"), "cold check: {cold}")
+    assert(cold.contains("argument 1 of `panic` expects Str, got Int"), "cold check: {cold}")
+    assert_eq(warm, cold)
+}
