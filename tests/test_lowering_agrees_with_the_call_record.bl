@@ -6,14 +6,16 @@
 import layout.{layout_reset}
 import cname.{cname_reset}
 import cg.{CgConfig, generate, Codegen}
-import cg_test_helpers.{cg_probe_compile, cg_ices_named}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named, cg_ices_saying}
+import lower_test_helpers.{probe, rhs_of}
+import cg_expr.{lower_expr}
 import mono.{run_mono}
 import parser.{node_line, node_count, node_kind, node_name, node_left, node_obj, node_method, node_source_module, is_entry_module_key}
 import ast.{NodeKind, agreement_checks_read}
 import typecheck.{
     tc_call_kind, tc_call_kind_plant, tc_head_role, tc_head_role_plant, tc_receiver_role,
     tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl, tc_ident_binder_plant,
-    tc_global_read_plant,
+    tc_global_read_plant, tc_global_read_forget, tc_call_kind_forget, tc_head_role_forget, tc_ident_binder_forget,
 }
 import diagnostics.{Diag}
 
@@ -124,8 +126,10 @@ fn kind_of(name: Str) -> Str ! IO.Print {
 }
 
 // The arm of the decl slot, as the variant name, so a row can say which kind of thing it names.
-fn decl_arm_of(name: Str) -> Str ! IO.Print {
-    match tc_decl_of(call_named(name)) {
+fn decl_arm_of(name: Str) -> Str ! IO.Print { decl_arm_of_read(call_named(name)) }
+
+fn decl_arm_of_read(read: Int) -> Str {
+    match tc_decl_of(read) {
         Some(Decl.Node(_)) => "Node"
         Some(Decl.Binder(_)) => "Binder"
         Some(Decl.Builtin(_)) => "Builtin"
@@ -142,11 +146,17 @@ fn role_of(name: Str) -> Str ! IO.Print {
 
 fn disagreements() -> Int { cg_ices_named("LoweringRecordDisagrees") }
 
-// Lowers the whole probe with the switch on, and answers the reports it drew.
-fn lower_checked(program: Int) -> Int ! Codegen, Diag.Report {
+fn incomplete() -> Int { cg_ices_named("CallRecordIncomplete") }
+
+fn lower_with_checks(program: Int) ! Codegen, Diag.Report {
     agreement_checks_read("1")
     let _text = generate(program, standalone_cfg())
     agreement_checks_read("")
+}
+
+// Lowers the whole probe with the switch on, and answers the reports it drew.
+fn lower_checked(program: Int) -> Int ! Codegen, Diag.Report {
+    lower_with_checks(program)
     disagreements()
 }
 
@@ -188,7 +198,7 @@ test "lowering agrees with the record of every kind of callee" {
     with handler Codegen {}, handler Diag {} {
         let program = build_probe("call_record_agree_probe", src_every_callee_kind())
         assert_eq(lower_checked(program), 0)
-        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+        assert_eq(incomplete(), 0)
     }
 }
 
@@ -236,7 +246,7 @@ test "a call left with an Unknown kind is reported as an incomplete record" {
         agreement_checks_read("1")
         tc_verify_record([call])
         agreement_checks_read("")
-        assert_eq(cg_ices_named("CallRecordIncomplete"), 1)
+        assert_eq(incomplete(), 1)
     }
 }
 
@@ -246,7 +256,7 @@ test "the verifier reports nothing with the switch off" {
         let call = call_named("zq_plain")
         tc_call_kind_plant(call, CallReach.Unknown)
         tc_verify_record([call])
-        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+        assert_eq(incomplete(), 0)
     }
 }
 
@@ -554,7 +564,7 @@ test "lowering agrees with the record in a contract predicate" {
     with handler Codegen {}, handler Diag {} {
         let program = build_probe("call_record_predicate_agree_probe", src_contract_predicates())
         assert_eq(lower_checked(program), 0)
-        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+        assert_eq(incomplete(), 0)
     }
 }
 
@@ -669,5 +679,103 @@ test "a bare global read recorded against a variant is an internal error" {
         let program = build_probe("decl_record_let_as_variant_probe", src_global_reads())
         tc_global_read_plant(only_read_named("zq_level"), entry_decl_named(NodeKind.TypeVariant, "LampOff"))
         assert_eq(lower_checked(program), 1)
+    }
+}
+
+// ── A slot typecheck left empty ───────────────────────────────────────────────────────
+
+// Lowers the whole probe with the switch on, and answers the incomplete records it found.
+// marker is the words of the one arm that must report, so a report from another arm fails.
+fn lower_incomplete(program: Int, marker: Str) -> Int ! Codegen, Diag.Report {
+    lower_with_checks(program)
+    assert_eq(cg_ices_saying("CallRecordIncomplete", marker), incomplete())
+    incomplete()
+}
+
+test "a call with no callee kind is an incomplete record at lowering" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_no_kind_probe", src_every_callee_kind())
+        tc_call_kind_forget(call_named("zq_plain"))
+        assert_eq(lower_incomplete(program, "no callee kind"), 1)
+    }
+}
+
+test "a call left with an Unknown kind is an incomplete record at lowering, not a disagreement" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_unknown_lowered_probe", src_every_callee_kind())
+        tc_call_kind_plant(call_named("zq_plain"), CallReach.Unknown)
+        assert_eq(lower_incomplete(program, "no callee kind"), 1)
+        assert_eq(disagreements(), 0)
+    }
+}
+
+test "a method call with no receiver role is an incomplete record at lowering" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_no_role_probe", src_every_callee_kind())
+        tc_head_role_forget(call_named("len"))
+        assert_eq(lower_incomplete(program, "no receiver role"), 1)
+    }
+}
+
+test "a local read with no binder record is an incomplete record at lowering" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("binder_record_none_probe", src_every_binder_shape())
+        let read = reads_named("n").get(0).unwrap()
+        tc_ident_binder_forget(read)
+        assert_eq(decl_arm_of_read(read), "none")
+        assert_eq(lower_incomplete(program, "no binder"), 1)
+    }
+}
+
+test "a bare variant read with no declaration record is an incomplete record at lowering" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("decl_record_no_variant_probe", src_global_reads())
+        let read = only_read_named("LampOff")
+        tc_global_read_forget(read)
+        assert_eq(decl_arm_of_read(read), "none")
+        assert_eq(lower_incomplete(program, "no declaration"), 1)
+    }
+}
+
+test "with the switch off an empty slot draws no report" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_empty_off_probe", src_every_callee_kind())
+        tc_call_kind_forget(call_named("zq_plain"))
+        tc_head_role_forget(call_named("len"))
+        let _text = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 0)
+    }
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("binder_record_none_off_probe", src_every_binder_shape())
+        tc_ident_binder_forget(reads_named("n").get(0).unwrap())
+        let _text = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 0)
+    }
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("decl_record_no_variant_off_probe", src_global_reads())
+        tc_global_read_forget(only_read_named("LampOff"))
+        let _text = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 0)
+    }
+}
+
+// The one-expression harness binds each probe local with no node, as the statement stage never
+// does, so a read through it is a binder lowering lost.
+test "a local read through a binder with no node is an internal error" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = probe("binder_record_lost_node", #"fn zq_lost(n: Int) -> Int {
+    let m = n
+    m
+}
+
+fn main() { io.println("{zq_lost(1)}") }
+"#)
+        agreement_checks_read("1")
+        let _id = lower_expr(rhs_of("m"))
+        agreement_checks_read("")
+        assert_eq(cg_ices_saying("LoweringRecordDisagrees", "binder with no node"), 1)
+        assert_eq(disagreements(), 1)
+        assert_eq(incomplete(), 0)
     }
 }

@@ -553,15 +553,23 @@ this exception.
   the switch is on), so its rebound capture answers the binder outside. A read where `tc_decl_of` is
   `Decl.Binder(b)` must reach the lowering binder bound at `b`. A read that
   lowering finds as a local must not have a `Decl.Node`. Either mismatch is
-  `LoweringRecordDisagrees`. A local with no record, or a binder with no node
-  (`-1`: the `self` and `result` of a contract check, test helpers), is a
-  trace on `blink.call-record`, not a report.
+  `LoweringRecordDisagrees`. A local read with no record, or a bare variant
+  read with no record, is `CallRecordIncomplete`. A read through a lowering
+  binder with no node (`-1`) is `LoweringRecordDisagrees` too: the record is
+  there, and lowering lost the node to compare it with. The statement stage
+  and a thunk's captures bind each local with its node; the one-expression
+  test harness binds with `-1`, and a test row plants the check that way.
 - **Completeness.** `tc_verify_record` runs at the end of `tc_stamp_program`.
   It checks that each call has a kind and each method call has a role.
   `Unknown` and `Poison` count as no kind. The report is
   `CallRecordIncomplete` (I0027), and it waits on the switch until the corpus
   has a full record. The channel `blink.record` names each missing slot.
-  With the switch and the channel off, it returns at once.
+  With the switch and the channel off, it returns at once. The walk does not
+  reach every node lowering builds, and it does not check the binder or
+  variant declaration slots, so lowering is the complete check: with the
+  switch on, each kind, role, binder or variant declaration slot it reads and
+  finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
+  at that node.
 - **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus
   sweep (`AGREEMENT_CHECKS`). The ICE is live there.
 
