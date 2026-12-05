@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named}
+import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -24,7 +24,7 @@ import parser.{
     synth_named_arg, sublist_append, sublist_of, node_set_obj, node_set_args,
     node_set_params, node_set_stmts, node_set_fields, node_set_arms,
     node_xfail_reason, node_value_child_ids, node_push_value_child_ids, node_spell_child_ids, node_push_spell_child_ids,
-    sublist_get, sublist_length, fn_def_owner, fn_def_display_name,
+    sublist_get, sublist_length, fn_def_owner, fn_def_display_name, fn_def_is_final,
 }
 import diagnostics.{
     Diag, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
@@ -58,7 +58,7 @@ import diagnostics.{
     TRAIT_CONTRACT_900, TRAIT_CONTRACT_901, TRAIT_CONTRACT_902,
     TRAIT_CONTRACT_903, TRAIT_CONTRACT_904, TRAIT_CONTRACT_905, TRAIT_CONTRACT_906, TYPE_NOT_TRAIT,
     DUPLICATE_TYPE_PARAM, CYCLIC_TYPE_ALIAS, MISSING_PARAM_TYPE, DiagEdge, DiagEdgeKeys, diag_set_edges_since,
-    TRAIT_CONTRACT_907, SEALED_METHOD_OVERRIDE,
+    TRAIT_CONTRACT_907, SEALED_METHOD_OVERRIDE, UNEXPECTED_TOKEN,
     POLY_IMPL_UNSUPPORTED, IMPL_BINDER_UNUSED, TRAIT_ARG_ARITY, MISSING_SUPERTRAIT_IMPL, TYPE_ARG_ARITY,
     TYPE_ARGS_WITHOUT_CALL, ELEMENT_ACCESS_HELP, ENUM_PATTERN_NON_ENUM, NO_INDEX_OPERATOR,
     CONTRACT_PREDICATE_NOT_DECIDABLE, EFFECTFUL_CALL_IN_PREDICATE,
@@ -23443,6 +23443,11 @@ fn register_trait(tr_node: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Re
             let mname = node_name(m)
             tc_trait_method_names.push("{name}.{mname}")
             tc_method_block.insert(m, tr_node)
+            // A program trait's default body has no dispatch yet, so its `final` could not
+            // seal it; the method stays an open default. (A body-less `final` is the parser's.)
+            if fn_def_is_final(m) && node_body(m) != -1 && !tc_method_is_sealed(m) {
+                diag_error_at("UnexpectedToken", UNEXPECTED_TOKEN, "`final` is not implemented yet: the method would not be sealed", m, "remove `final`; the method is then an open default that an impl may override")
+            }
             // The method's own type parameters are in scope in its signature too, so `T` in
             // `fn write[T: Display](self, x: T)` names the parameter and not a type `T`.
             let m_tparams = node_type_params(m)
@@ -24460,16 +24465,9 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         if trait_name == "Display" || trait_name == "Eq" {
             let sealed = if trait_name == "Display" { "display" } else { "ne" }
             let source = if trait_name == "Display" { "fmt" } else { "eq" }
-            let sealed_methods_sl = node_methods(im)
-            if sealed_methods_sl != -1 {
-                let mut dmi = 0
-                while dmi < sublist_length(sealed_methods_sl) {
-                    let dm = sublist_get(sealed_methods_sl, dmi)
-                    if node_name(dm) == sealed {
-                        diag_error_at("SealedMethodOverride", SEALED_METHOD_OVERRIDE, "method `{sealed}` of trait `{tc_trait_shown(trait_name)}` is sealed and cannot be overridden — it is synthesized from `{source}`", dm, "implement `{source}` and remove `{sealed}`; `{sealed}()` is generated from `{source}`")
-                    }
-                    dmi = dmi + 1
-                }
+            // A declaration that seals the method has the method loop below report it.
+            if !tc_method_is_sealed(tc_trait_method_decl(trait_name, sealed)) {
+                tc_report_sealed_overrides(im, trait_name, sealed, source)
             }
         }
         // Check each trait method signature against this impl
@@ -24484,7 +24482,9 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         let mut si = 0
         while si < tc_tmsig_pool.len() {
             let tmsig = tc_tmsig_pool.get(si).unwrap()
-            if tmsig.trait_name == trait_name {
+            if tmsig.trait_name == trait_name && tc_method_is_sealed(tc_trait_method_decl(trait_name, tmsig.method)) {
+                tc_refuse_sealed_override(tc_trait_method_decl(trait_name, tmsig.method), trait_name, im)
+            } else if tmsig.trait_name == trait_name {
                 let expected_method = tmsig.method
                 let mut found = 0
                 let mut mi = 0
@@ -34867,9 +34867,13 @@ fn tc_report_unknown_member(node: Int, as_written: Str, head: StaticHead, member
     }
     let mut shown: List[Str] = []
     if tc_method_trait_count(head.owner, member) == 0 {
-        // A user type can not implement a sealed trait, so naming one helps no one.
+        // A user type can not implement a sealed trait, so naming one helps no one. A type that
+        // has a std trait gets its sealed method with no impl writing it, so the note would be
+        // false there.
         for t in tc_traits_declaring(member) {
-            if is_sealed_builtin_trait(t) == 0 { shown.push("`{tc_trait_shown(t)}`") }
+            if is_sealed_builtin_trait(t) != 0 { continue }
+            if subject >= 0 && tc_method_is_sealed(tc_trait_method_decl(t, member)) && tc_std_trait_holds(subject, t, member) { continue }
+            shown.push("`{tc_trait_shown(t)}`")
         }
     }
     if shown.len() > 0 {
@@ -40641,14 +40645,15 @@ fn tc_builtin_kind_owns(k: TyKind, id: StdTraitMethod) -> Bool {
 }
 
 // The std trait that declares `method` among those every built-in type holds, or None.
-fn tc_std_trait_of_method(method: Str) -> Option[Str] {
-    match method {
-        "clone" => Some("Clone")
-        "debug" => Some("Debug")
-        "hash" => Some("Hash")
-        "eq" => Some("Eq")
-        "cmp" => Some("Ord")
-        _ => None
+fn tc_std_trait_of_method(method: Str) -> Option[Str] ! State {
+    match std_trait_method_of(method) {
+        Some(id) => {
+            let tr = std_trait_method_trait(id)
+            // A `final` default is one only once lib/std/traits.bl declares it so.
+            if std_trait_method_is_final(id) && !tc_method_is_sealed(tc_trait_method_decl(tr, method)) { return None }
+            Some(tr)
+        }
+        None => None
     }
 }
 
@@ -40794,17 +40799,20 @@ fn tc_std_trait_owner(tid0: Int, method: Str) -> Option[Str] ! State {
 // Whether the compiler answers the std trait method `id` itself on `tid0`. A built-in type
 // answers by the trait table; a fieldless enum is `Eq` and `Ord` by its tag with no derive
 // (sections/03_types.md *Enums*), so its `eq` and `cmp` are the compiler's where no derive or
-// written impl gives the type its own.
+// written impl gives the type its own. A `final` default (Display's `display`, Eq's `ne`) is
+// the compiler's on every receiver but a type parameter, since no impl can write it; this is
+// the one place that says so.
 pub fn tc_std_trait_owns(tid0: Int, id: StdTraitMethod) -> Bool ! State {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     let k = type_kind(tid)
+    if std_trait_method_is_final(id) { return k != TyKind.Typevar && k != TyKind.Unknown }
     if k == TyKind.Enum {
         if tc_enum_has_payload(tid) { return false }
         let name = strip_module_qualifier(tc_type_name(tc_enum_base_tid(tid)))
         return match id {
             StdTraitMethod.Eq => tc_type_has_eq_impl(name) == 0
             StdTraitMethod.Cmp => tc_type_has_ord_impl(name) == 0
-            StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Hash => false
+            StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Hash | StdTraitMethod.Ne | StdTraitMethod.Display => false
         }
     }
     tc_builtin_kind_owns(k, id)
@@ -40813,14 +40821,15 @@ pub fn tc_std_trait_owns(tid0: Int, id: StdTraitMethod) -> Bool ! State {
 // Whether the declaration of the struct or enum `tid0` derives the trait of the std trait
 // method `id`, so the method the derive made answers it where no written impl does.
 pub fn tc_type_derives(tid0: Int, id: StdTraitMethod) -> Bool ! State {
-    let tr = match id {
-        StdTraitMethod.Clone => "Clone"
-        StdTraitMethod.Debug => "Debug"
-        StdTraitMethod.Hash => "Hash"
-        StdTraitMethod.Eq => "Eq"
-        StdTraitMethod.Cmp => "Ord"
+    // A final method has no derived body: its default is the one body every type runs.
+    match id {
+        StdTraitMethod.Clone => tc_tid_base_derives(tid0, "Clone")
+        StdTraitMethod.Debug => tc_tid_base_derives(tid0, "Debug")
+        StdTraitMethod.Hash => tc_tid_base_derives(tid0, "Hash")
+        StdTraitMethod.Eq => tc_tid_base_derives(tid0, "Eq")
+        StdTraitMethod.Cmp => tc_tid_base_derives(tid0, "Ord")
+        StdTraitMethod.Display | StdTraitMethod.Ne => false
     }
-    tc_tid_base_derives(tid0, tr)
 }
 
 // As tc_type_derives, for a derived member that no trait declares.
@@ -40857,14 +40866,79 @@ fn tc_std_traits_block(decl: Int) -> Int ! State {
     block
 }
 
+// Whether a trait method is sealed: a `final` default of a std trait, which the compiler
+// answers on each type and no impl writes. A program trait's `final` is refused where it is
+// declared, so its method stays an open default.
+fn tc_method_is_sealed(decl: Int) -> Bool ! State {
+    decl >= 0 && fn_def_is_final(decl) && tc_std_trait_method_id(decl).is_some()
+}
+
+// E0731 for each method of the impl `im` that writes the sealed `decl`. An impl need not
+// write it.
+fn tc_refuse_sealed_override(decl: Int, trait_name: Str, im: Int) ! State, Diag.Report {
+    let sealed = node_name(decl)
+    if tc_impl_method_named(im, sealed) < 0 { return }
+    match tc_sealed_source(decl) {
+        Some(source) => tc_report_sealed_overrides(im, trait_name, sealed, source)
+        None => {}
+    }
+}
+
+// E0731 at each method of the impl `im` named `sealed`, which the compiler builds from `source`.
+fn tc_report_sealed_overrides(im: Int, trait_name: Str, sealed: Str, source: Str) ! State, Diag.Report {
+    let methods_sl = node_methods(im)
+    if methods_sl == -1 { return }
+    for i in 0..sublist_length(methods_sl) {
+        let dm = sublist_get(methods_sl, i)
+        if node_name(dm) == sealed {
+            diag_error_at("SealedMethodOverride", SEALED_METHOD_OVERRIDE, "method `{sealed}` of trait `{tc_trait_shown(trait_name)}` is sealed and cannot be overridden — it is synthesized from `{source}`", dm, "implement `{source}` and remove `{sealed}`; `{sealed}()` is generated from `{source}`")
+        }
+    }
+}
+
+// The method a sealed std default is built from: its trait's one required method. None once
+// the ICE is reported.
+fn tc_sealed_source(decl: Int) -> Option[Str] ! State, Diag.Report {
+    let mut required: List[Str] = []
+    let block = tc_std_traits_block(decl)
+    if block >= 0 {
+        let methods_sl = node_methods(block)
+        for i in 0..sublist_length(methods_sl) {
+            let m = sublist_get(methods_sl, i)
+            if node_body(m) == -1 { required.push(node_name(m)) }
+        }
+    }
+    if required.len() != 1 {
+        diag_ice_at("SealedDefaultSourceNotOne", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "the std trait of sealed `{node_name(decl)}` declares {required.len()} required methods, not one", decl,
+            "the help names the one required method a sealed std default is built from; this is a compiler defect, not a program error")
+        return None
+    }
+    required.get(0)
+}
+
+// What a std trait method that compares two values answers for 0.0 against -0.0, as the
+// operator it spells does; None for one that compares nothing.
+fn tc_method_negative_zero_family(id: Option[StdTraitMethod]) -> Option[NegativeZeroFamily] {
+    match id {
+        Some(StdTraitMethod.Eq) => Some(NegativeZeroFamily.TrueForBoth)
+        Some(StdTraitMethod.Ne) => Some(NegativeZeroFamily.FalseForBoth)
+        Some(StdTraitMethod.Cmp) => Some(NegativeZeroFamily.SameForBoth)
+        _ => None
+    }
+}
+
 // The type a std trait method answers on a receiver of type `obj_t`.
-fn tc_std_trait_ret(obj_t: Int, method: Str) -> Int {
-    match method {
-        "clone" => obj_t
-        "debug" => TYPE_STR
-        "hash" => TYPE_U64
-        "eq" => TYPE_BOOL
-        _ => tc_compiler_known_tid("Ordering")
+fn tc_std_trait_ret(obj_t: Int, tr: Str, method: Str) -> Int {
+    match std_trait_method_named(tr, method) {
+        Some(id) => match id {
+            StdTraitMethod.Clone => obj_t
+            StdTraitMethod.Debug | StdTraitMethod.Display => TYPE_STR
+            StdTraitMethod.Hash => TYPE_U64
+            StdTraitMethod.Eq | StdTraitMethod.Ne => TYPE_BOOL
+            StdTraitMethod.Cmp => tc_compiler_known_tid("Ordering")
+        }
+        None => tc_error_recovery_tid()
     }
 }
 
@@ -40887,19 +40961,19 @@ fn tc_std_trait_call(node: Int, obj_t: Int, recv_node: Int, tr: Str, shown_trait
         let _ = tc_check_qualified_trait_args(shown, sig, args_sl, node, tc_self_binds(obj_t))
     }
     if diag_any_errors_since(start) > 0 { return tc_error_recovery_tid() }
-    if method == "eq" || method == "cmp" {
-        let family = if method == "eq" { NegativeZeroFamily.TrueForBoth } else { NegativeZeroFamily.SameForBoth }
-        tc_warn_negative_zero_method(obj_t, recv_node, args_sl, 1 - self_offset, family)
+    match tc_method_negative_zero_family(std_trait_method_named(tr, method)) {
+        Some(family) => tc_warn_negative_zero_method(obj_t, recv_node, args_sl, 1 - self_offset, family)
+        None => {}
     }
     // The compiler builds the method for one type, so a receiver of no known type has none
     // to build yet. A later use may fill it, and the flush judges the call then: at the type
     // it filled, or as E0301 when nothing did (tc_judge_late_std_method).
     tc_note_deferred_use(node, obj_t, -1, UseJudge.StdMethod(tr, method, self_offset))
-    if tc_tid_has_unbound_metavar(obj_t) != 0 { return tc_std_trait_ret(obj_t, method) }
+    if tc_tid_has_unbound_metavar(obj_t) != 0 { return tc_std_trait_ret(obj_t, tr, method) }
     // An argument can fill an open receiver (`x.eq(P { .. })`), so the type closed here may be
     // one the dispatch never saw; the judge reports it as a call on that type written in place.
     if !tc_judge_late_std_method(node, obj_t, tr, method, self_offset) { return tc_error_recovery_tid() }
-    tc_std_trait_ret(obj_t, method)
+    tc_std_trait_ret(obj_t, tr, method)
 }
 
 // `x.method(..)` on an `x` of no type yet, for a method every type answers through one std
@@ -40959,7 +41033,7 @@ fn tc_judge_late_std_method(node: Int, tid: Int, tr: Str, method: Str, self_offs
         Some(_) => {
             if self_offset == 1 {
                 let users = tc_std_method_user_owners(tid, tr, method)
-                if users.len() > 0 && tc_instance_has_trait(tid, tr) {
+                if users.len() > 0 && tc_std_trait_holds(tid, tr, method) {
                     let _ = tc_std_method_ambiguity(node, tid, recv_node, tc_mc_call_args(node), tr, method, users)
                     return false
                 }
@@ -41225,19 +41299,44 @@ fn tc_judge_display_method(node: Int, tid: Int, recv_node: Int) -> Bool ! TypeCh
     if tc_tid_has_unknown(tid) != 0 { return false }
     let t = resolve_alias_tid(tc_resolve(tid))
     let k = type_kind(t)
-    if k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Str || k == TyKind.Char { return true }
+    if tc_kind_displays_itself(k) { return true }
     if k == TyKind.Typevar {
         if tc_typevar_holds(t, "Display") { return true }
         if tc_refuse_tparam_method(node, t, "display") { return false }
     }
-    let tname = ty_pool.get(t).unwrap().name
-    if (k == TyKind.Struct || k == TyKind.Enum) && (tc_type_has_display_impl(tname) != 0 || tc_type_has_display_impl(strip_module_qualifier(tname)) != 0) {
+    if (k == TyKind.Struct || k == TyKind.Enum) && tc_declared_type_has_display(t) {
         tc_check_shown_value(recv_node, t, "Display.display")
         return true
     }
     tc_method_calls.hard.insert(node, 1)
     tc_report_unresolved_method(node, t, type_to_str(t), "display")
     false
+}
+
+// The kinds the compiler gives Display with no impl.
+fn tc_kind_displays_itself(k: TyKind) -> Bool {
+    k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Str || k == TyKind.Char
+}
+
+fn tc_declared_type_has_display(t: Int) -> Bool ! State {
+    let tname = ty_pool.get(t).unwrap().name
+    tc_type_has_display_impl(tname) != 0 || tc_type_has_display_impl(strip_module_qualifier(tname)) != 0
+}
+
+// Whether `tid` has the std trait of `tr`'s `method`, by the rule its call is judged with.
+// Display has no need rule, so its own judge's answer stands in: a scalar's text, a bound, or
+// a Display impl of the declared type.
+fn tc_std_trait_holds(tid: Int, tr: Str, method: Str) -> Bool ! State {
+    match std_trait_method_named(tr, method) {
+        Some(StdTraitMethod.Display) => {
+            let t = resolve_alias_tid(tc_resolve(tid))
+            let k = type_kind(t)
+            if tc_kind_displays_itself(k) { return true }
+            if k == TyKind.Typevar { return tc_typevar_holds(t, "Display") }
+            (k == TyKind.Struct || k == TyKind.Enum) && tc_declared_type_has_display(t)
+        }
+        _ => tc_instance_has_trait(tid, tr)
+    }
 }
 
 // Whether the compiler builds the std trait method `method` of `tr` for `obj_t`, a type with no
@@ -41276,7 +41375,8 @@ fn tc_judge_std_trait_method(node: Int, obj_t: Int, tr: Str, method: Str, self_o
 // the std trait `tr`. Only a type an impl header can name has any.
 fn tc_std_method_user_owners(obj_t: Int, tr: Str, method: Str) -> List[Str] {
     let k = type_kind(obj_t)
-    let tname = if k == TyKind.Enum { ty_pool.get(obj_t).unwrap().name } else { tc_builtin_receiver_name(obj_t) }
+    // A declared type names its own impls; a built-in type is named as an impl header names it.
+    let tname = if k == TyKind.Enum || k == TyKind.Struct { ty_pool.get(obj_t).unwrap().name } else { tc_builtin_receiver_name(obj_t) }
     if tname == "" { return [] }
     let mut users: List[Str] = []
     let names = tc_trait_names_visible_here(tc_method_distinct_trait_names(tname, method))
@@ -41371,9 +41471,8 @@ fn tc_check_qualified_trait_args(shown: Str, sig: Int, args_sl: Int, node: Int, 
 
 // Whether `method` is the method of the std trait `tr` that the compiler answers itself, on a
 // built-in value or through a derive.
-fn tc_is_std_trait_method(tr: Str, method: Str) -> Bool {
-    let t = tc_trait_node_idx.get(tr) ?? -1
-    t != -1 && tc_decl_in_std(t) && tc_trait_method(tr) == method
+fn tc_is_std_trait_method(tr: Str, method: Str) -> Bool ! State {
+    tc_std_trait_method_id(tc_trait_method_decl(tr, method)).is_some()
 }
 
 // `Tr.method(x, ..)` over a std trait that no written impl answers: the compiler's own impl on a
@@ -44711,7 +44810,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 Some(tr) => {
                     let users = tc_std_method_user_owners(obj_t, tr, method)
                     if users.len() == 0 { return tc_std_trait_call(node, obj_t, recv_node, tr, tc_core_trait_shown(tr), method, args_sl, 1) }
-                    if tc_instance_has_trait(obj_t, tr) { return tc_std_method_ambiguity(node, obj_t, recv_node, args_sl, tr, method, users) }
+                    if tc_std_trait_holds(obj_t, tr, method) { return tc_std_method_ambiguity(node, obj_t, recv_node, args_sl, tr, method, users) }
                 }
                 None => {}
             }

@@ -5,7 +5,7 @@ import std.path.{path_dirname}
 import diagnostics.{
     Diag, diag_error, diag_error_range, diag_error_range_label, diag_source_file, diag_ice_abort, PARSER_INTERNAL_LIMIT, PARSER_INTERNAL_LIMIT_NAME,
     diag_error_span_label_at_notes, diag_count, diag_entry_count, diag_errors_since, diag_any_errors_since, diag_truncate, diag_file_for_node,
-    INLINE_MODULE_NOT_SUPPORTED, UNEXPECTED_ANNOTATION, UNEXPECTED_TOKEN,
+    INLINE_MODULE_NOT_SUPPORTED, UNEXPECTED_ANNOTATION, UNEXPECTED_TOKEN, FINAL_REQUIRES_BODY,
     UNEXPECTED_TOKEN_STRING, UNEXPECTED_TOKEN_PATTERN, KEYWORD_AS_IDENTIFIER,
     diag_error_span, diag_set_last_fix_at, MUT_ON_PATTERN,
     EMPTY_BRACE_EXPR, UNKNOWN_INTRINSIC, MUT_FIELD_NOT_SUPPORTED,
@@ -2250,6 +2250,16 @@ pub fn fn_def_owner(f: Int) -> Str ! State {
     node_type_name(f)
 }
 
+// Whether a trait method is written `final` (sections/03_types.md 3.6). Only a LetBinding
+// uses `is_const` otherwise, so a FnDef keeps the mark there.
+pub fn fn_def_is_final(f: Int) -> Bool ! State {
+    node_is_const(f) != 0
+}
+
+fn fn_def_set_final(f: Int) ! State {
+    node_set_is_const(f, 1)
+}
+
 // How a fn is named where code reaches it: `T.name` for a type-scoped fn, else its own name.
 pub fn fn_def_display_name(f: Int) -> Str ! State {
     let owner = fn_def_owner(f)
@@ -2866,6 +2876,11 @@ fn reject_pending_annotations(what: Str, help: Str) ! Parse.Build, Diag.Report {
     annotations.item = []
 }
 
+// `final fn` in a trait body. `final` is no keyword, so it is an Ident before `fn`.
+fn at_final_fn() -> Bool ! State {
+    at(TokenKind.Ident) && peek_value() == "final" && peek_kind_at(pos + 1) == TokenKind.Fn
+}
+
 // Skipping only up to the next item keeps one bad line to one error, and lets a method
 // that follows the stray token on the same line (`pub fn m`) still register.
 fn reject_body_token(owner: Str, in_trait: Int) ! Parse.Advance, Diag.Report {
@@ -2874,14 +2889,8 @@ fn reject_body_token(owner: Str, in_trait: Int) ! Parse.Advance, Diag.Report {
     let line = peek_line()
     let col = peek_col()
     let end_col = peek_end_col()
-    // sections/03_types.md 3.6: `final` is valid on a trait default method, but sealing is not
-    // built, so accepting it would leave the method silently overridable.
-    if in_trait == 1 && at(TokenKind.Ident) && text == "final" {
-        diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "`final` is not implemented yet: the method would not be sealed", line, col, end_col, "remove `final`; the method is then an open default that an impl may override")
-    } else {
-        let body = if in_trait == 1 { "a trait" } else { "an impl" }
-        diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "unexpected `{text}` in {owner}: {body} body holds only methods, associated types and annotations", line, col, end_col, "remove it, or move it out of the {owner} body")
-    }
+    let body = if in_trait == 1 { "a trait" } else { "an impl" }
+    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "unexpected `{text}` in {owner}: {body} body holds only methods, associated types and annotations", line, col, end_col, "remove it, or move it out of the {owner} body")
     advance()
     while !at(TokenKind.Newline) && !at(TokenKind.RBrace) && !at(TokenKind.Fn) && !at(TokenKind.Type) && !at(TokenKind.At) && !at(TokenKind.EOF) {
         advance()
@@ -5126,8 +5135,20 @@ fn parse_trait_def() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     while !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
         if at(TokenKind.At) {
             annotations.item.push(parse_annotation())
-        } else if at(TokenKind.Fn) {
+        } else if at(TokenKind.Fn) || at_final_fn() {
+            let (final_line, final_col, final_end) = (peek_line(), peek_col(), peek_end_col())
+            let is_final = at_final_fn()
+            if is_final { advance() }
             let fn_node = parse_fn_def(false)
+            if is_final {
+                fn_def_set_final(fn_node)
+                // A diagnostic about a final method is about `final`, so the method starts there.
+                node_set_line(fn_node, final_line)
+                node_set_col(fn_node, final_col)
+                if node_body(fn_node) == -1 {
+                    diag_error_range_label("FinalRequiresBody", FINAL_REQUIRES_BODY, "`final` cannot apply to a required method", final_line, final_col, final_end, "`final` may only modify a default method (one with a body)", "either provide a body, or remove `final`")
+                }
+            }
             reject_binding_on_method()
             attach_pending_annotations(fn_node)
             sublist_push(methods, fn_node)
