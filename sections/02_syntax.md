@@ -1290,7 +1290,7 @@ pub let mut shared_counter = 0  // error[PubLetMutForbidden]: `pub let mut` is f
 
 **A module-level initializer is static.** The initializer of a module-level `let` or `let mut` must be a *static expression*. No user code runs before `main` or a test block starts, and an initializer has no effects. A static expression is one of these:
 
-- A const expression (§2.21). This includes references to `const` bindings and type-scoped constants.
+- A const expression (§2.21). This includes references to `const` bindings and type-scoped constants, and fn names (§2.21 *Fn Names*): `let ON_ERROR = default_error_handler` is static.
 - A list literal or tuple literal whose elements are static.
 - A struct literal whose field values are static.
 - An enum variant whose payloads are static.
@@ -1655,7 +1655,7 @@ fn main() {
 }
 ```
 
-A `Box[T]` default fits only when each field that mentions `T` takes a value that fits every `T`: for `type Box[T] { v: Option[T] }`, `Box { v: None }` fits and `Box { v: Some(3) }` does not. A parameter of a fn type has no default, because no fn value is a const expression (§2.21).
+A `Box[T]` default fits only when each field that mentions `T` takes a value that fits every `T`: for `type Box[T] { v: Option[T] }`, `Box { v: None }` fits and `Box { v: Some(3) }` does not. A parameter of a fn type can default to a fn name (§2.21 *Fn Names*): `fn retry(*, on_fail: fn(Str) ! IO = log_line)`.
 
 **Both rules are enforced by `blink check`.** A label written on a positional parameter is rejected, and a keyword parameter supplied without its label is rejected. Neither rule is a style preference, and neither is left to the formatter. The marker exists to make the swap in `transfer(300, bob, alice)` impossible; a rule the checker does not enforce makes nothing impossible, and a normative sentence the compiler does not hold up teaches a calling discipline that does not exist.
 
@@ -3829,13 +3829,26 @@ A **const expression** is built from a closed set of operations that the compile
 | Scalar literals | `Int`, `Float`, `Str`, `Bool`, `Char`, `None` | `42`, `3.14`, `"hello"`, `true`, `'x'`, `None` |
 | Arithmetic | `+`, `-`, `*`, `/`, `%`, unary `-` | `1024 * 64`, `TIMEOUT / 3` |
 | Boolean | `&&`, `\|\|`, `!` | `true && !DEBUG` |
-| Comparison | `==`, `!=`, `<`, `>`, `<=`, `>=` | `MAX > 0` |
+| Comparison | `==`, `!=`, `<`, `>`, `<=`, `>=`, on scalar operands (`Int` and the sized integers, `Float`, `Str`, `Bool`, `Char`) | `MAX > 0` |
 | Const references | Other `const` bindings by name, and type-scoped constants (§2.12.3) | `MAX_PAYLOAD * 2`, `MsgFlags.NONE` |
 | Struct literals | Struct construction with all-const fields | `ServerConfig { port: 8080 }` |
 | Enum variants | Variant construction with const payloads | `LogLevel.Info`, `Some(42)` |
+| Tuple literals | Tuple construction with all-const elements (§3.8) | `(1, MAX_RETRIES)` |
+| Projection | A field (`.name`) or tuple element (`.0`) read from a const value | `DEFAULT_CONFIG.port`, `PAIR.0` |
+| Fn names | A name that is a function value with no receiver (see *Fn Names* below) | `default_error_handler`, `Duration.ms` |
 | Empty list literal | `[]`, in a keyword default or a struct field default only (see below) | `xs: List[Int] = []` |
 
-**The empty list literal.** `[]` is a const expression in a keyword default (§2.13) and in a struct field default (§2.14), and nowhere else. It is not allowed in a `const` declaration or in a range pattern bound. A `List` is a shared cell (§3.6 *Shared cells*), so a `const` that held one would be a shared mutable global. A default has no such problem, because each fill builds a new value: a new empty list at each call that omits the argument, and at each construction that omits the field. A list literal with elements is not a const expression. In a `const` declaration, the error for `[]` names the two places where `[]` is allowed.
+**The empty list literal.** `[]` is a const expression in a keyword default (§2.13) and in a struct field default (§2.14), and nowhere else. It is allowed at any depth inside the default, such as the element of a tuple or the field of a struct literal. It is not allowed in a `const` declaration or in a range pattern bound, at any depth. A `List` is a shared cell (§3.6 *Shared cells*), so a `const` that held one would be a shared mutable global. A default has no such problem, because each fill builds a new value: a new empty list at each call that omits the argument, and at each construction that omits the field. A list literal with elements is not a const expression. In a `const` declaration, the error for `[]` names the two places where `[]` is allowed.
+
+```blink
+type Batch {
+    ids: List[Int] = []                  // OK
+    slot: (Int, List[Int]) = (0, [])     // OK: each `Batch {}` gets a new list
+}
+
+const EMPTY = []                         // error[NonConstExpr]: `[]` is const only in a keyword default or a field default
+const SLOT = (0, [])                     // error[NonConstExpr]: the same rule inside a tuple
+```
 
 What is **not** a const expression:
 
@@ -3846,17 +3859,26 @@ What is **not** a const expression:
 - Mutable state: anything involving `let mut`
 - A foreign constant (§9.1, *`@ffi let` — Foreign Constants*), alone or in an expression: `const BAD_SIG = SIGBUS` is `NonConstExpr`. The target's C compiler sets its value, so the compiler cannot evaluate it. The help names the foreign constant as the cause and does not tell the author to make it a `const`.
 - An operator on a user type: `MsgFlags.PEEK | MsgFlags.WAITALL`. The operator is a call to a trait impl (§3.6), so §2.21 does not admit it. To use a combination as a default, declare it as its own constant.
+- A comparison whose operands are not scalars, such as two tuples or two structs. Compare the elements instead.
+- A function literal: `fn(x: Int) -> Int { x }`. Declare a named `fn` and use its name.
+- A method read from a value: `p.show`. It holds its receiver, so it is not a fixed value.
 
 ```blink
 // Valid const expressions
 const BUFFER_SIZE = 1024 * 64
 const ENABLED = true && !DEBUG
 const HALF_TIMEOUT = TIMEOUT_MS / 2
+const PAIR = (1, MAX_RETRIES)
+const FIRST = PAIR.0                // projection on a const value
+const SAME = PAIR.0 == 1            // comparison of two scalars
 
 // NOT valid — compile errors
 // const BAD1 = "hello".len()       // error[NonConstExpr]: method calls not allowed
 // const BAD2 = compute_max()       // error[NonConstExpr]: function calls not allowed
 // const BAD3 = some_let_binding    // error[NonConstExpr]: `let` bindings are not const
+// const BAD4 = (1, [1])            // error[NonConstExpr]: a list literal with elements is not const
+// const BAD5 = PAIR == (1, 5)      // error[NonConstExpr]: comparison is const only on scalars; compare the elements
+// const BAD6 = DEFAULT_HOST.len()  // error[NonConstExpr]: a method call on a const value is not const
 ```
 
 **Purity does not imply constness.** A pure function (no `!` annotation) is effect-free at runtime, but is not const-evaluable. Const evaluation is a separate, narrower concept — it means "the compiler can compute this during compilation using a fixed set of total operations." Extending to `const fn` is a potential v2 feature; v1 keeps the boundary syntactically obvious.
@@ -3897,6 +3919,51 @@ const PROD_CONFIG = ServerConfig {
 ```
 
 Only struct **literal** syntax (`Type { field: value }`) is const. Constructor functions like `Type.new()` are function calls and are not const, even if they return the same value.
+
+A projection reads one part of a const value, so one value can feed several constants and defaults:
+
+```blink
+const PORT = DEFAULT_CONFIG.port                // 3000
+
+type Probe {
+    port: Int = DEFAULT_CONFIG.port             // OK: a field default
+}
+```
+
+#### Fn Names
+
+A name is a const expression when it is a function value with no receiver. §3.4 says which names are function values: a declared `fn` (`handle`, `http.handle`), a type-scoped or associated function (`Duration.ms`, §3.4 *A type-scoped or associated function named as a value*), a trait-qualified method (`Display.display`, §3.4 *A trait-qualified method named as a value*) and a payload variant (`Some`, §3.4 *A payload variant named as a value*). Each name that §3.4 makes a function value is also a const expression; this section keeps no list of its own. A method read from a value (`p.show`) holds its receiver and is not a const expression. A function literal is not a const expression either.
+
+The name keeps its type, effect row included. Const means that the value is fixed when the program compiles, not that it has no effects: a call through the constant performs the effects of the function, and the caller must handle them as for a direct call.
+
+A generic function, and a trait-qualified method, needs an expected type that fixes each type parameter (§3.4 *A generic function named as a value*). With no expected type, the error is `CannotInferType` (E0301).
+
+```blink
+fn default_error_handler(req: Request, err: ServerError) -> Response {
+    Response.internal_error("{err}")
+}
+fn log_line(s: Str) ! IO { io.println(s) }
+fn identity[T](x: T) -> T { x }
+
+const ON_ERROR = default_error_handler                  // OK
+const LOG = log_line                                    // OK: type `fn(Str) ! IO`
+const ID: fn(Int) -> Int = identity                     // OK: the annotation fixes `T`
+const SHOW: fn(Int) -> Str = Display.display            // OK: the annotation fixes `Self`
+const WRAP: fn(Int) -> Option[Int] = Some               // OK
+
+type Server {
+    error_handler: fn(Request, ServerError) -> Response = default_error_handler    // OK: a field default
+}
+
+fn retry(*, on_fail: fn(Str) ! IO = log_line) ! IO {   // OK: a keyword default
+    on_fail("retrying")
+}
+
+const ID2 = identity                                    // error[CannotInferType]: nothing fixes `T`
+const SQ = fn(x: Int) -> Int { x * x }                  // error[NonConstExpr]: a function literal is not const
+                                                        // help: declare `fn sq(x: Int) -> Int { x * x }` and use `sq`
+const EQ = log_line == log_line                         // error[TypeError]: fn types have no `==`
+```
 
 #### Where Const Expressions Are Required
 
@@ -4042,7 +4109,7 @@ error[NonConstExpr]: expression is not a compile-time constant
    = help: use `SIGBUS` in a function body, or in a module-level `let`
 ```
 
-**Panel vote:** Const expression scope (literals + arithmetic) 5-0 unanimous. `const` keyword required 3-2 (PLT/DevOps/AI for `const`; Sys/Web for inferred `let`). Struct literals with const fields 3-1-1 (PLT/DevOps/AI for struct literals; Web for nested structs; Sys for scalars-only). Compiler-evaluated emit literals 5-0 unanimous. See [DECISIONS.md](../DECISIONS.md).
+**Panel vote:** Const expression scope (literals + arithmetic) 5-0 unanimous. `const` keyword required 3-2 (PLT/DevOps/AI for `const`; Sys/Web for inferred `let`). Struct literals with const fields 3-1-1 (PLT/DevOps/AI for struct literals; Web for nested structs; Sys for scalars-only). Compiler-evaluated emit literals 5-0 unanimous. Tuples, projection and fn names 6-0, scalar-only comparison 5-1 (Sys for tuple comparison); see [rationale](../decisions/const-tuples-and-fn-names.md). See [DECISIONS.md](../DECISIONS.md).
 
 ### 2.22 Evaluation Order
 
