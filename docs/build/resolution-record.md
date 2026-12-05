@@ -527,7 +527,8 @@ that holds the method. It then builds, in the order typecheck resolves:
 
 | Kind | What the arm builds | Why the kind is legal |
 |---|---|---|
-| `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `into`, an enum's `to_int`, `to_json`, an `Instant` runtime method | a built-in answer with no impl node |
+| `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `to_json`, an `Instant` runtime method | a built-in answer with no impl node |
+| `TraitBound` | `into` or `try_into` through an `Into` or `TryInto` bound, read from the target's `From` or `TryFrom` | the instance's own impl answers the bound |
 | `Derived` | the method a `@derive` made | a derive registers a signature and no impl node |
 | `Fn` | a nominal free fn named after the receiver's declared type | the call reaches that fn declaration |
 | `Value` | a struct field of a closure type, called as a method | the call runs the value the field holds |
@@ -583,9 +584,26 @@ or its own test file.
 |---|---|---|
 | a | `T.mk(n)`: the record read the impl of the first argument's type (`TraitImpl`), not the bound | the kind is `TraitBound` when the head is a type parameter. The effect check had the same wrong fact: it charged the row of the first argument's impl. It now charges the row the bound's trait declares (a new error, see CHANGELOG), and the trace message walk reads the impl of `T`'s instance |
 | b | `rand.int(..)` through its std wrapper | the `OpWrapper` arm, reading the head as the handle |
-| c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owner`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, a written impl is `TraitImpl`, and only a derive is `Derived` |
+| c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owns`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, a written impl is `TraitImpl`, and only a derive is `Derived`. The `decl` slot is the trait's own method (see below) |
 | d | `default.op(..)` in a handler of a user effect | the role is `EffectHandle` |
 | e | `Map()` and `Set()` where a variant of the same name is in scope (the compiler's own `TyKind`) | name resolution records the variant. The kind is `Builtin` when the call does not build the variant, as lowering decides, and the `decl` slot is `Builtin` with the id of that builtin (see below) |
+
+Std trait methods the compiler answers. A dotted call of an open std trait
+method that the compiler answers on its receiver (`x.cmp(y)` on an Int,
+`s.debug()`, a fieldless enum's `eq`) records the method as `lib/std/traits.bl`
+declares it, as the trait-qualified call and the call through a bound do. The
+kind stays `BuiltinMethod`. Lowering does not read the call's method name: it maps
+the declaration to a `StdTraitMethod` (`tc_std_trait_method_id`, which tests
+the declaration's trait and module, so a program trait named `Ord` has none),
+asks `tc_std_trait_owns` at the receiver type, and builds the answer in a
+`match` over the id with no catch-all arm (lint L12). A `BuiltinMethod` call
+recorded at any other declaration is `CallRecordIncomplete`. A dotted
+`.into()` or `.try_into()` read from its target records `Into.into` or
+`TryInto.try_into` the same way; on a type parameter, which converts only
+through its `Into` bound, the kind is `TraitBound`, as for any bound call. A method named as a value
+(`xs.map(Clone.clone)`) has no call record yet: lowering looks up the trait's
+declaration of it by the trait and method names. `Display` and `Eq.ne` are
+still answered by name.
 
 Class e and the spec. A bare name in an expression never reaches a user
 variant (§3.4 *Values come first*), so the variant that name resolution

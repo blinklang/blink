@@ -26,10 +26,10 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, builtin_method_row, builtin_method_of, builtin_lower_is_data}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, builtin_method_row, builtin_method_of}
 import typecheck.{
     TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
-    tc_scalar_has_eq, tc_scalar_has_ord, tc_std_trait_built, tc_std_trait_owner, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
+    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner, tc_is_derived_bound_call,
@@ -39,7 +39,7 @@ import typecheck.{
     tc_names_a_type, tc_list_generic_module, tc_call_user_effect, tc_call_builtin_default, tc_namespace_call_reads_module, tc_handler_effect_root, tc_tid_handler_effect,
     tc_lookup_node_tid, tc_unclaimed_call_tid, tc_tid_iter_elem,
     tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_skip_intrinsic, tc_call_is_range_bounds, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
-    tc_call_trait, tc_qualified_call_trait, tc_tparam_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_impl_answers_for, tc_builtin_owner_name, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_mirror_conversion_trait, tc_mirror_conversion_method, CONVERSION_IS_IDENTITY, tc_impl_conv_source, tc_call_bound_trait_args, tc_call_bound_args_of,
+    tc_call_trait, tc_qualified_call_trait, tc_tparam_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_impl_answers_for, tc_builtin_owner_name, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_is_conversion_trait, tc_mirror_conversion_trait, tc_mirror_conversion_method, CONVERSION_IS_IDENTITY, tc_impl_conv_source, tc_call_bound_trait_args, tc_call_bound_args_of,
     tc_builtin_method_writes_receiver, tc_decl_has_mut_self, tc_let_mut_root,
     tc_tid_same_type, make_option_type, make_fn_type, tc_qualified_carrier, range_repr_tid,
     TYPE_INT, TYPE_BOOL, TYPE_STR, TYPE_VOID, TYPE_NEVER,
@@ -2229,21 +2229,40 @@ pub fn lower_method_value(node: Int, trait_name: Str) -> Int ! State, Diag.Repor
         if kind == TyKind.Int || kind == TyKind.Float { return cc_scalar_display_value(node, kind) }
         return cg_eff_lower_inlined_method_value(node, trait_name, method)
     }
-    if cc_is_std_trait_answer(recv_tid, method) {
-        let r = tc_resolve(recv_tid)
-        if kind == TyKind.Range && cc_is_range_debug(method) { return cc_forward_value(node, cc_debug_symbol(node, r)) }
-        if kind == TyKind.Range && cc_is_range_clone(method) {
-            let bound = tc_resolve(tc_tid_child(r, 0))
-            let copy = cc_clone_is_copy(node, bound)
-            if copy == CLONE_REFUSED { return -1 }
-            if copy != CLONE_COPIES { return cc_forward_value(node, cc_range_clone_symbol(node, r, bound, copy)) }
-        }
-        if builtin_std_method_of(r, method) == BuiltinStdMethod.Clone && !cc_clone_copies(node, r) { return -1 }
-        return cg_eff_lower_inlined_method_value(node, trait_name, method)
+    match cc_std_trait_named(trait_name, method) {
+        Some(id) => { if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, trait_name, method, recv_tid, id) } }
+        None => {}
     }
     let derived = cc_derived_method_symbol(recv_tid, method)
     if derived != "" { return cg_eff_lower_fn_value(node, -1, derived, false) }
     cc_trait_impl_not_found(node, trait_name, method, recv_tid)
+}
+
+// The open std trait method `Trait.m` names, read from the trait's own declaration of it.
+fn cc_std_trait_named(trait_key: Str, method: Str) -> Option[StdTraitMethod] ! State {
+    tc_std_trait_method_id(tc_trait_method_decl(trait_key, method))
+}
+
+// The std trait method `id` over the type `recv_tid` the compiler answers, named as a value. A
+// range's debug and the clone of a range whose bound has a written `clone` have a C function to
+// forward to; every other answer is a thunk with the inlined body.
+fn cc_std_trait_method_value(node: Int, trait_name: Str, method: Str, recv_tid: Int, id: StdTraitMethod) -> Int ! State, Diag.Report {
+    let r = tc_resolve(recv_tid)
+    let range = cc_kind(r) == TyKind.Range
+    match id {
+        StdTraitMethod.Debug => { if range { return cc_forward_value(node, cc_debug_symbol(node, r)) } }
+        StdTraitMethod.Clone => {
+            if range {
+                let bound = tc_resolve(tc_tid_child(r, 0))
+                let copy = cc_clone_is_copy(node, bound)
+                if copy == CLONE_REFUSED { return -1 }
+                if copy != CLONE_COPIES { return cc_forward_value(node, cc_range_clone_symbol(node, r, bound, copy)) }
+            }
+            if !cc_clone_copies(node, r) { return -1 }
+        }
+        StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Cmp => {}
+    }
+    cg_eff_lower_inlined_method_value(node, trait_name, method)
 }
 
 // A value that forwards to a function the compiler writes with no declaration, which takes no
@@ -2300,10 +2319,13 @@ fn cc_method_value_of(span: Int, recv_tid: Int, trait_name: Str, method: Str, pa
         }
         if kind == TyKind.Bool { return cc_bool_display_of(span, value) }
     }
-    if kind == TyKind.Range && cc_is_range_clone(method) { return value }
-    if cc_is_scalar_compare(kind, method) { return cc_scalar_compare_of(span, recv_tid, kind, method, value, other) }
-    let tid = tc_resolve(recv_tid)
-    cc_builtin_std_of(span, tid, method, builtin_std_method_of(tid, method), value, other)
+    match cc_std_trait_named(trait_name, method) {
+        Some(id) => cc_std_trait_of_values(span, tc_resolve(recv_tid), id, value, other)
+        None => {
+            diag_ice_stage_not_built("cg_call body of `{trait_name}.{method}` named as a value, which no std trait the compiler answers declares", span)
+            -1
+        }
+    }
 }
 
 // The body of a thunk for the from_str of the Str-backed enum `enum_tid`, which has no C
@@ -2916,14 +2938,8 @@ fn cc_lower_ptr_deref(node: Int, obj: Int) -> Int ! Diag.Report {
     cc_deref(node, obj, ptr_tid)
 }
 
-fn cc_is_enum_to_str(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("to_str", true)
-    table.get(method) ?? false
-}
-
-// An enum's tag as an Int (section 3). Typecheck gives every enum this method unless the
-// program declares its own, so it is read here only after the impls, as typecheck reads it.
+// An enum's tag as an Int (section 3), the Enum.to_int row. A program trait's `to_int` on the
+// enum records the trait instead, so it never reaches this row.
 // A one-variant newtype keeps no tag: its only variant is the first, so the answer is 0,
 // and the receiver still runs for whatever it does.
 fn cc_enum_to_int(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
@@ -3429,7 +3445,10 @@ fn lower_trait_qualified_call(node: Int, obj: Int) -> Int ! Diag.Report {
     if cc_is_sealed_display(trait_name, method, kind) { return lower_display_call(recv) }
     if cc_is_display_display(trait_name, method) && cc_is_scalar_display_kind(kind) { return cc_scalar_display(node, recv, kind) }
     // A std trait answered by the compiler's own impl or by a derive, as `recv.method(..)` is.
-    if cc_is_std_trait_answer(recv_tid, method) { return cc_std_trait_answer(node, recv, tc_arg_value_at(args, 1), recv_tid, method) }
+    match cc_recorded_std_trait(node) {
+        Some(id) => { if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method(node, recv, tc_arg_value_at(args, 1), recv_tid, id) } }
+        None => {}
+    }
     let derived = cc_derived_method_symbol(recv_tid, method)
     if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
     cc_trait_impl_not_found(node, trait_name, method, recv_tid)
@@ -4132,18 +4151,16 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
                     None => cc_row_index_unknown(node, i)
                 }
             }
-            Some(_) => {}
+            Some(Decl.Node(decl)) => return cc_lower_trait_method_record(node, obj, recv_tid, decl)
+            Some(Decl.Binder(_)) => {}
             None => {}
         }
-        // The lookup by name only tells that a record is missing: a data row reached with no
-        // index is a call typecheck did not record, and the name must not build it. A call on
-        // a type parameter has no row to record, as its receiver has no built-in kind until
-        // the instance gives it one.
-        if !cc_receiver_is_type_param(obj) {
-            match builtin_method_of(kind, mname) {
-                Some(row) => { if builtin_lower_is_data(row.lower) { return cc_row_index_missing(node) } }
-                None => {}
-            }
+        // The lookup by name only tells that a record is missing: a row reached with no index
+        // is a call typecheck did not record, and the name must not build it. A call on a type
+        // parameter has no row to record, as its receiver has no built-in kind until the
+        // instance gives it one.
+        if !cc_receiver_is_type_param(obj) && builtin_method_of(kind, mname).is_some() {
+            return cc_row_index_missing(node)
         }
     }
     lower_by_hand_method(node, obj, recv_tid, kind, mname)
@@ -4153,6 +4170,42 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
 fn cc_receiver_is_type_param(obj: Int) -> Bool ! State {
     let stamped = tc_lookup_node_tid(obj)
     stamped >= 0 && cc_kind(stamped) == TyKind.Typevar
+}
+
+// A built-in method call typecheck recorded at a std trait's own method: a conversion read
+// from its target, or the trait method the compiler answers on this receiver.
+fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -> Int ! Diag.Report {
+    cc_check_reach(node, LowerArm.BuiltinMethod)
+    if tc_decl_is_mirror_conversion(decl) { return cc_into_call(node, obj, recv_tid) }
+    match tc_std_trait_method_id(decl) {
+        Some(id) => {
+            if !tc_std_trait_owns(recv_tid, id) {
+                cg_record_disagrees(node, "typecheck recorded a built-in `{node_name(decl)}` for a call on a {tc_type_str(recv_tid)}, which answers it with its own impl")
+                return -1
+            }
+            cc_std_trait_method(node, obj, tc_arg_value_at(node_args(node), 0), recv_tid, id)
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded this built-in method call at `{node_name(decl)}`, which no std trait method the compiler answers is")
+            -1
+        }
+    }
+}
+
+// The open std trait method the call's record names, or None.
+fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
+    match tc_decl_of(node) {
+        Some(Decl.Node(decl)) => tc_std_trait_method_id(decl)
+        Some(Decl.Binder(_)) | Some(Decl.Builtin(_)) | None => None
+    }
+}
+
+// Whether the call's record names Into's `into` or TryInto's `try_into`.
+fn cc_records_mirror_conversion(node: Int) -> Bool ! State {
+    match tc_decl_of(node) {
+        Some(Decl.Node(decl)) => tc_decl_is_mirror_conversion(decl)
+        Some(Decl.Binder(_)) | Some(Decl.Builtin(_)) | None => false
+    }
 }
 
 fn cc_row_index_unknown(node: Int, i: Int) -> Int ! Diag.Report {
@@ -4240,6 +4293,8 @@ fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: Buil
         BuiltinHand.StrAsCstr => cc_str_as_cstr(node, obj, kind, name)
         BuiltinHand.BytesWithPtr => cc_bytes_with_ptr(node, obj, kind, name)
         BuiltinHand.IterSelf => lower_expr(obj)
+        BuiltinHand.EnumTag => cc_enum_to_int(node, obj, recv_tid)
+        BuiltinHand.EnumText => cc_lower_enum_to_str(node, obj)
     }
 }
 
@@ -4259,13 +4314,13 @@ fn cc_channel_hand(node: Int, obj: Int, op: ChannelOp) -> Int ! Diag.Report {
     }
 }
 
-// The non-row ladder. Besides the by-hand rows it still serves the built-in method calls no
-// row covers: a method of a std trait's owner, Into, the heads of the compiler-known traits,
-// the fallback pairs, and the calls through a bound on a type parameter. The next stage of the
-// call record gives those calls rows and replaces this ladder.
+// The non-row ladder. It serves the built-in method calls no row covers: a method of a std
+// trait's owner, Into, the heads of the compiler-known traits, and the calls through a bound on
+// a type parameter. The next stage of the call record gives those calls rows and replaces this
+// ladder.
 fn lower_by_hand_method(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
-    // A call with no row index finds its by-hand row by name here, and from the row on it is
-    // built as a recorded call is.
+    // A call comes here with a row and no index only when its record is not a row: a call
+    // through a bound on a type parameter, whose instance gives the kind that names the row.
     match builtin_method_of(kind, mname) {
         Some(row) => {
             match cc_hand_op_of(row.lower) {
@@ -4289,22 +4344,21 @@ fn cc_hand_op_of(lower: BuiltinLower) -> Option[BuiltinHand] {
 }
 
 fn lower_value_method_rows(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
-    if cc_is_scalar_compare(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_scalar_compare(node, obj, recv_tid, kind, mname)
-    }
     // Every arena and pointer method is a row, so a call that reaches here has none.
     if kind == TyKind.FfiScope || kind == TyKind.Ptr {
         cc_check_reach(node, LowerArm.BuiltinMethod)
         return cc_intrinsic_not_built(node, kind, mname)
     }
-    if kind == TyKind.Enum && cc_is_enum_to_str(mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_enum_to_str(node, obj)
-    }
-    if cc_is_std_trait_answer(recv_tid, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_std_trait_answer(node, obj, tc_arg_value_at(node_args(node), 0), recv_tid, mname)
+    // A call through a bound reaches the instance's own answer: the compiler's, where it owns
+    // the std trait method the bound names at this type.
+    match cc_recorded_std_trait(node) {
+        Some(id) => {
+            if tc_std_trait_owns(recv_tid, id) {
+                cc_check_reach(node, LowerArm.BuiltinMethod)
+                return cc_std_trait_method(node, obj, tc_arg_value_at(node_args(node), 0), recv_tid, id)
+            }
+        }
+        None => {}
     }
     cc_impl_method_call(node, obj, recv_tid, kind, mname)
 }
@@ -4316,12 +4370,12 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
     if im < 0 {
         // A hand-written impl method (above) always wins. Below that, in the same order typecheck
         // resolves a struct/enum method call: the sealed Display
-        // synthesis, a derive-synthesized method, a nominal free function named by convention
-        // after its receiver's declared type, and last a closure-typed struct field called as a method.
+        // synthesis, a conversion through a bound read from its target, a derive-synthesized
+        // method, a nominal free function named by convention after its receiver's declared
+        // type, and last a closure-typed struct field called as a method.
         if cc_is_sealed_display(trait_display, mname, kind) { return lower_display_call(obj) }
         if mname == method_display && cc_is_scalar_display_kind(kind) { return cc_scalar_display(node, obj, kind) }
-        if tc_is_into_method(mname) { return cc_into_call(node, obj, recv_tid) }
-        if kind == TyKind.Enum && mname == method_to_int { return cc_enum_to_int(node, obj, recv_tid) }
+        if cc_records_mirror_conversion(node) { return cc_into_call(node, obj, recv_tid) }
         let derived = cc_derived_method_symbol(recv_tid, mname)
         if derived != "" { return cc_build_call(node, derived, obj, CallForm.Declared, false) }
         if tc_builtin_to_json(recv_tid, mname) { return cc_builtin_to_json(node, obj, recv_tid) }
@@ -4351,12 +4405,6 @@ fn cc_builtin_to_json(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
     cg_derive_to_json_value(tc_resolve(recv_tid), value, node)
 }
 
-fn cc_is_range_debug(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("debug", true)
-    table.get(method) ?? false
-}
-
 // A range has no declaration for a derive to write its debug body from, so its one body per
 // range type is built where a range is first rendered (src/cg_derive.bl). The value is passed
 // alone, since a trait-qualified call holds it among its arguments.
@@ -4364,12 +4412,6 @@ fn cc_range_debug(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
     let value = lower_expr(obj)
     if value < 0 { return -1 }
     lower_debug_of_value(node, recv_tid, value)
-}
-
-fn cc_is_range_clone(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("clone", true)
-    table.get(method) ?? false
 }
 
 // A range's clone copies each bound by the `clone` of the bound type (§3.6.1 *Clone
@@ -4404,71 +4446,44 @@ fn cc_range_clone_symbol(node: Int, r: Int, bound: Int, copy: Int) -> Str ! Diag
     cg_derive_range_clone_fn(r, bound_clone, node)
 }
 
-// The std trait methods a built-in value or a fieldless enum answers with no impl to call
-// (§3.6 *Built-in Trait Implementations*). Typecheck names the owner, so the two stages
-// answer the same calls. A struct or another enum answers through its impl or its derive.
-type BuiltinStdMethod { NotOne, Clone, Debug, Hash, Eq, Cmp }
-
-fn builtin_std_method_of(tid: Int, mname: Str) -> BuiltinStdMethod {
-    if tc_std_trait_owner(tid, mname).is_none() { return BuiltinStdMethod.NotOne }
-    let mut table: Map[Str, BuiltinStdMethod] = Map()
-    table.insert(method_clone, BuiltinStdMethod.Clone)
-    table.insert(method_debug, BuiltinStdMethod.Debug)
-    table.insert("hash", BuiltinStdMethod.Hash)
-    table.insert(method_eq, BuiltinStdMethod.Eq)
-    table.insert(method_cmp, BuiltinStdMethod.Cmp)
-    table.get(mname) ?? BuiltinStdMethod.NotOne
-}
-
-// Whether cc_std_trait_answer builds `mname` on a value of `recv_tid`.
-fn cc_is_std_trait_answer(recv_tid: Int, mname: Str) -> Bool {
+// The std trait method `id` a built-in value or a fieldless enum answers with no impl to call
+// (§3.6 *Built-in Trait Implementations*). The dotted call, the trait-qualified call and the
+// call through a bound all build here, so the forms cannot give different answers. `other` is
+// the value an `eq` or a `cmp` compares `obj` with. A range has no declaration for a derive
+// to write its debug or clone body from, so those two are its own.
+fn cc_std_trait_method(node: Int, obj: Int, other: Int, recv_tid: Int, id: StdTraitMethod) -> Int ! Diag.Report {
     let tid = tc_resolve(recv_tid)
-    if cc_kind(tid) == TyKind.Range && (cc_is_range_debug(mname) || cc_is_range_clone(mname)) { return true }
-    builtin_std_method_of(tid, mname) != BuiltinStdMethod.NotOne
-}
-
-// The dotted and the trait-qualified call both reach here, so the two forms cannot build
-// different answers. `other` is the value an `eq` or a `cmp` compares `obj` with.
-fn cc_std_trait_answer(node: Int, obj: Int, other: Int, recv_tid: Int, mname: Str) -> Int ! Diag.Report {
-    let kind = cc_kind(recv_tid)
-    if kind == TyKind.Range && cc_is_range_debug(mname) { return cc_range_debug(node, obj, recv_tid) }
-    if kind == TyKind.Range && cc_is_range_clone(mname) { return cc_range_clone(node, obj, recv_tid) }
-    if cc_is_scalar_compare(kind, mname) { return cc_scalar_compare_pair(node, obj, other, recv_tid, kind, mname) }
-    cc_builtin_std_trait_method(node, obj, other, recv_tid, mname)
-}
-
-// Typecheck refuses each shape this cannot build, so a refusal here is a compiler fault.
-fn cc_builtin_std_trait_method(node: Int, obj: Int, other: Int, recv_tid: Int, mname: Str) -> Int ! Diag.Report {
-    let tid = tc_resolve(recv_tid)
-    let which = builtin_std_method_of(tid, mname)
-    if which == BuiltinStdMethod.Clone { return cc_builtin_clone(node, obj, tid) }
-    if which == BuiltinStdMethod.NotOne { return cc_builtin_std_of(node, tid, mname, which, -1, -1) }
-    if which == BuiltinStdMethod.Eq || which == BuiltinStdMethod.Cmp {
-        let pair = cg_expr_lower_pair(obj, other)
-        if pair.len() != 2 { return -1 }
-        let lhs = pair.get(0).unwrap()
-        let rhs = pair.get(1).unwrap()
-        if lhs < 0 || rhs < 0 { return -1 }
-        return cc_builtin_std_of(node, tid, mname, which, lhs, rhs)
+    let range = cc_kind(tid) == TyKind.Range
+    match id {
+        StdTraitMethod.Clone => if range { cc_range_clone(node, obj, recv_tid) } else { cc_builtin_clone(node, obj, tid) }
+        StdTraitMethod.Debug => if range { cc_range_debug(node, obj, recv_tid) } else { cc_std_trait_of_value(node, obj, tid, id) }
+        StdTraitMethod.Hash => cc_std_trait_of_value(node, obj, tid, id)
+        StdTraitMethod.Eq | StdTraitMethod.Cmp => {
+            let pair = cg_expr_lower_pair(obj, other)
+            if pair.len() != 2 { return -1 }
+            let lhs = pair.get(0).unwrap()
+            let rhs = pair.get(1).unwrap()
+            if lhs < 0 || rhs < 0 { return -1 }
+            cc_std_trait_of_values(node, tid, id, lhs, rhs)
+        }
     }
+}
+
+fn cc_std_trait_of_value(node: Int, obj: Int, tid: Int, id: StdTraitMethod) -> Int ! Diag.Report {
     let value = lower_expr(obj)
     if value < 0 { return -1 }
-    cc_builtin_std_of(node, tid, mname, which, value, -1)
+    cc_std_trait_of_values(node, tid, id, value, -1)
 }
 
-// The std trait method `which` over `tid` on lowered values: `other` is the value an `eq` or a
+// The std trait method `id` over `tid` on lowered values: `other` is the value an `eq` or a
 // `cmp` compares `value` with. A clone reaches here only where it is the value itself.
-fn cc_builtin_std_of(node: Int, tid: Int, mname: Str, which: BuiltinStdMethod, value: Int, other: Int) -> Int ! Diag.Report {
-    match which {
-        BuiltinStdMethod.Clone => value
-        BuiltinStdMethod.Eq => cc_values_equal(node, tid, value, other)
-        BuiltinStdMethod.Cmp => cc_scalar_order(node, tid, value, other)
-        BuiltinStdMethod.Debug => cg_derive_debug_text(tid, value, node)
-        BuiltinStdMethod.Hash => cg_derive_hash_of(tid, value, node)
-        BuiltinStdMethod.NotOne => {
-            diag_ice_stage_not_built("cg_call methods: `{mname}` on a {tc_type_str(tid)} as a std trait method", node)
-            -1
-        }
+fn cc_std_trait_of_values(node: Int, tid: Int, id: StdTraitMethod, value: Int, other: Int) -> Int ! Diag.Report {
+    match id {
+        StdTraitMethod.Clone => value
+        StdTraitMethod.Eq => cc_values_equal(node, tid, value, other)
+        StdTraitMethod.Cmp => cc_scalar_order(node, tid, value, other)
+        StdTraitMethod.Debug => cg_derive_debug_text(tid, value, node)
+        StdTraitMethod.Hash => cg_derive_hash_of(tid, value, node)
     }
 }
 
@@ -5418,57 +5433,11 @@ fn cc_wrapping_arith(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: S
     ir_cast(recv_tid, node, recv_answer.c_spelling, wrapped)
 }
 
-// ── Scalar comparison ───────────────────────────────────────────────────
+// ── IEEE equality ───────────────────────────────────────────────────────
 //
-// `eq` and `cmp` on a scalar the built-in trait table gives Eq or Ord are the explicit forms
-// of `==` and `<`, so they reach the comparisons the operators reach and cannot give a
-// different answer. `ieee_eq` is Float's one way back to IEEE 754 equality, so it alone is
+// `eq` and `cmp` on a scalar are the std trait answers (cc_std_trait_method), the explicit
+// forms of `==` and `<`. `ieee_eq` is Float's one way back to IEEE 754 equality, so it alone is
 // C's own `==`: NaN is unequal to everything, itself included.
-
-type ScalarCompare { NotOne, IeeeEq, Eq, Cmp }
-
-fn scalar_compare_of(kind: TyKind, method: Str) -> ScalarCompare {
-    // Every method call reaches this test, so a kind with no row skips building the table.
-    if !tc_scalar_has_eq(kind) { return ScalarCompare.NotOne }
-    let mut table: Map[Str, ScalarCompare] = Map()
-    table.insert("ieee_eq", ScalarCompare.IeeeEq)
-    table.insert(method_eq, ScalarCompare.Eq)
-    table.insert(method_cmp, ScalarCompare.Cmp)
-    let row = table.get(method) ?? ScalarCompare.NotOne
-    let held = match row {
-        ScalarCompare.NotOne => false
-        ScalarCompare.IeeeEq => kind == TyKind.Float || kind == TyKind.F32
-        ScalarCompare.Eq => tc_scalar_has_eq(kind)
-        ScalarCompare.Cmp => tc_scalar_has_ord(kind)
-    }
-    if held { row } else { ScalarCompare.NotOne }
-}
-
-fn cc_is_scalar_compare(kind: TyKind, method: Str) -> Bool {
-    scalar_compare_of(kind, method) != ScalarCompare.NotOne
-}
-
-fn cc_scalar_compare(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
-    let given = sublist_length(node_args(node))
-    if given != 1 { return cc_intrinsic_arity_wrong(node, kind, method, 1, given) }
-    cc_scalar_compare_pair(node, obj, sublist_get(node_args(node), 0), recv_tid, kind, method)
-}
-
-fn cc_scalar_compare_pair(node: Int, obj: Int, other: Int, recv_tid: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
-    let pair = cg_expr_lower_pair(obj, other)
-    let recv = pair.get(0).unwrap()
-    let rhs = pair.get(1).unwrap()
-    if recv < 0 || rhs < 0 { return -1 }
-    cc_scalar_compare_of(node, recv_tid, kind, method, recv, rhs)
-}
-
-fn cc_scalar_compare_of(node: Int, recv_tid: Int, kind: TyKind, method: Str, recv: Int, rhs: Int) -> Int ! Diag.Report {
-    match scalar_compare_of(kind, method) {
-        ScalarCompare.Cmp => cc_scalar_order(node, recv_tid, recv, rhs)
-        ScalarCompare.Eq => cc_values_equal(node, recv_tid, recv, rhs)
-        _ => cc_ieee_equal(node, recv, rhs)
-    }
-}
 
 fn cc_ieee_eq_call(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))

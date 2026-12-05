@@ -17,6 +17,7 @@ import typecheck.{
     tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl, tc_ident_binder_plant, tk_name,
     tc_global_read_plant, tc_global_read_forget, tc_call_kind_forget, tc_head_role_forget, tc_ident_binder_forget,
     tc_builtin_method_plant, tc_builtin_method_forget, TyKind, desugar_sealed_ops_calls,
+    tc_call_decl_plant, tc_call_decl_node, tc_trait_method_decl,
 }
 import diagnostics.{Diag}
 import builtin_methods.{builtin_method_row, builtin_method_index}
@@ -315,6 +316,8 @@ fn main() {
 "#)
         assert_eq_text("fieldless enum eq kind", kind_of("eq"), "BuiltinMethod")
         assert_eq_text("fieldless enum cmp kind", kind_of("cmp"), "BuiltinMethod")
+        assert_eq_text("fieldless enum eq decl", decl_arm_of("eq"), "Node")
+        assert_eq_text("fieldless enum cmp decl", decl_arm_of("cmp"), "Node")
         assert_eq(lower_checked(program), 0)
     }
 }
@@ -567,6 +570,136 @@ test "a by-hand built-in method call is built from the row its record names" {
     }
 }
 
+// Every enum's `to_int` and a str-backed enum's `to_str` are methods the compiler gives: each is
+// a row of the built-in method table, so the call records the row and is built from it.
+fn src_enum_tag_methods() -> Str {
+    #"type Light {
+    Red
+    Green
+}
+
+type Words {
+    Hi = "hi"
+    Lo = "lo"
+}
+
+type Pay {
+    P(x: Int)
+    Q
+}
+
+fn main() {
+    let t = Light.Green.to_int()
+    let w = Words.Lo.to_str()
+    let q = Pay.Q.to_int()
+    io.println("{t} {w} {q}")
+}
+"#
+}
+
+test "an enum's to_int and to_str record their rows and build from them" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_enum_tag_probe", src_enum_tag_methods())
+        assert_eq_text("Enum.to_int", builtin_row_of("to_int"), "Enum.to_int")
+        assert_eq_text("Enum.to_str", builtin_row_of("to_str"), "Enum.to_str")
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_enum_tag_methods(), "call_record_enum_tag_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("enum tag output", run.out, "1 lo 1\n")
+}
+
+test "an enum's to_int call with its row index removed is an incomplete record" {
+    with handler Diag {} {
+        probe("call_record_enum_tag_forgotten", src_enum_tag_methods())
+        tc_builtin_method_forget(rhs_of("t"))
+        let _ = lower_expr(rhs_of("t"))
+        assert_eq(incomplete(), 1)
+    }
+}
+
+// A program trait that gives an enum a method named like one the compiler gives answers the
+// call: the program's method runs, not the tag or the assigned string.
+fn src_enum_user_tag_methods() -> Str {
+    #"trait ZqNum {
+    fn to_int(self) -> Int
+}
+
+trait ZqName {
+    fn to_str(self) -> Str
+}
+
+type Color {
+    Red
+    Green
+}
+
+impl ZqNum for Color {
+    fn to_int(self) -> Int { 42 }
+}
+
+type Mode {
+    Fast = "fast"
+    Slow = "slow"
+}
+
+impl ZqName for Mode {
+    fn to_str(self) -> Str { "user" }
+}
+
+fn main() {
+    io.println("{Color.Green.to_int()} {Mode.Slow.to_str()}")
+}
+"#
+}
+
+test "a program trait's method on an enum named like a compiler-given method runs the program's method" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_enum_user_tag_probe", src_enum_user_tag_methods())
+        assert_eq_text("user to_int decl", decl_arm_of("to_int"), "Node")
+        assert_eq_text("user to_str decl", decl_arm_of("to_str"), "Node")
+        assert_eq(lower_checked(program), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_enum_user_tag_methods(), "call_record_enum_user_tag_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("user tag output", run.out, "42 user\n")
+}
+
+// The program's method keeps its own signature: the count of arguments the compiler-given
+// `to_int` takes does not judge a call the program's method answers.
+fn src_enum_user_tag_method_with_args() -> Str {
+    #"trait ZqShift {
+    fn to_int(self, by: Int) -> Int
+}
+
+type Lamp {
+    Off
+    On
+}
+
+impl ZqShift for Lamp {
+    fn to_int(self, by: Int) -> Int { by + 10 }
+}
+
+fn main() {
+    io.println("{Lamp.On.to_int(5)}")
+}
+"#
+}
+
+test "a program trait's method on an enum named like a compiler-given method takes its own arguments" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_enum_user_tag_args_probe", src_enum_user_tag_method_with_args())
+        assert_eq_text("user to_int decl", decl_arm_of("to_int"), "Node")
+        assert_eq(lower_checked(program), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_enum_user_tag_method_with_args(), "call_record_enum_user_tag_args_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("user tag args output", run.out, "15\n")
+}
+
 // A built-in method called through a bound on a type parameter has no row to record: the
 // receiver has no built-in kind until an instance gives it one. Each instance still builds
 // the call, and no record is missing.
@@ -608,6 +741,38 @@ test "a built-in method called through a bound on a type parameter builds at eac
     let sized_run = compile_test_helpers.compile_and_run(src_bound_sized(), "call_record_bound_sized_run")
     assert_eq(sized_run.exit_code, 0)
     assert_eq_text("bound len output", sized_run.out, "3\n2\n")
+}
+
+// A std trait method on a receiver whose type a later use fills with a type parameter reaches
+// the trait method through the bound, as the call on a named place of that type does.
+fn src_late_bound_clone() -> Str {
+    #"fn zq_twice[T: Clone](x: T) -> Int {
+    let mut l = []
+    for _ in 0..2 {
+        if l.len() > 0 { l.push(l.get(0).unwrap().clone()) }
+        l.push(x)
+    }
+    l.len()
+}
+
+fn main() {
+    io.println("{zq_twice(4)} {zq_twice("s")}")
+}
+"#
+}
+
+test "a std trait method on a receiver a later use fills with a type parameter records the trait method" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_late_bound_clone_probe", src_late_bound_clone())
+        assert_eq_text("late clone kind", kind_of("clone"), "TraitBound")
+        assert_eq_text("late clone decl", decl_arm_of("clone"), "Node")
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_late_bound_clone(), "call_record_late_bound_clone_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("late clone output", run.out, "3 3\n")
 }
 
 // A sealed trait's qualified call `StrOps.byte_len(s)` is the call `s.byte_len()`: its
@@ -1129,4 +1294,215 @@ fn main() { io.println("{zq_lost(1)}") }
         assert_eq(disagreements(), 1)
         assert_eq(incomplete(), 0)
     }
+}
+
+// A std trait method the compiler answers on a type it owns records the method the std trait
+// declares, so lowering builds the call from that declaration and the receiver's type, never
+// from the method's spelling.
+fn src_std_trait_dotted() -> Str {
+    #"fn main() {
+    let a = 3
+    let b = 4
+    let c = a.cmp(b)
+    let e = a.eq(b)
+    let h = a.hash()
+    let xs = [1, 2]
+    let ys = xs.clone()
+    let s = "hi"
+    let d = s.debug()
+    let t = (1, "a")
+    let u = t.clone()
+    let r = 1..3
+    let rd = r.debug()
+    let rc = r.clone()
+    io.println("{c == Ordering.Less} {e} {h == 3.hash()} {ys.len()} {d} {u.0} {rd} {rc.debug()}")
+}
+"#
+}
+
+// The decl slot of every method call named `name` in the probe's own source.
+fn decl_arms_of_method(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name {
+            out.push(decl_arm_of_read(i))
+        }
+        i = i + 1
+    }
+    out
+}
+
+test "a std trait method on a type the compiler owns records the trait's method" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_std_trait_dotted_probe", src_std_trait_dotted())
+        for name in ["cmp", "eq", "hash", "debug", "clone"] {
+            assert_eq_text("{name} kind", kind_of(name), "BuiltinMethod")
+            for arm in decl_arms_of_method(name) { assert_eq_text("{name} decl", arm, "Node") }
+        }
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_std_trait_dotted(), "call_record_std_trait_dotted_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("std trait output", run.out, "true false true 2 \"hi\" 1 1..3 1..3\n")
+}
+
+// A std trait method call recorded at another method of the std traits builds that method: the
+// declaration, not the spelling, says which answer the compiler gives.
+test "a std trait method call is built from the trait method its record names" {
+    with handler Diag {} {
+        probe("call_record_std_trait_planted", src_std_trait_dotted())
+        let want = ir_shape(lower_expr(rhs_of("c")))
+        let own = ir_shape(lower_expr(rhs_of("e")))
+        assert(own != want)
+        tc_call_decl_plant(rhs_of("e"), tc_trait_method_decl("Ord", "cmp"))
+        assert_eq_text("eq built as cmp", ir_shape(lower_expr(rhs_of("e"))), want)
+        assert_eq(incomplete(), 0)
+    }
+}
+
+test "a built-in method call recorded at a declaration no std trait declares is an incomplete record" {
+    with handler Diag {} {
+        probe("call_record_std_trait_foreign_decl", #"fn zq_plain(n: Int) -> Int { n }
+
+fn main() {
+    let a = 3
+    let p = zq_plain(a)
+    let c = a.cmp(4)
+    io.println("{p} {c == Ordering.Less}")
+}
+"#)
+        tc_call_decl_plant(rhs_of("c"), tc_call_decl_node(rhs_of("p")))
+        let _ = lower_expr(rhs_of("c"))
+        assert_eq(incomplete(), 1)
+    }
+}
+
+// A program trait that takes a std trait's name is not that trait: a call through its bound
+// reaches the program's method, and the compiler gives it no answer of its own.
+fn src_program_trait_named_ord() -> Str {
+    #"trait Ord {
+    fn cmp(self, o: Int) -> Int
+}
+
+type P { v: Int }
+
+impl Ord for P {
+    fn cmp(self, o: Int) -> Int { self.v + o }
+}
+
+fn zq_g[T: Ord](x: T) -> Int { x.cmp(1) }
+
+fn main() {
+    io.println("{zq_g(P { v: 41 })}")
+}
+"#
+}
+
+test "a program trait named like a std trait reaches the program's method" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_program_ord_probe", src_program_trait_named_ord())
+        assert_eq_text("program Ord kind", kind_of("cmp"), "TraitBound")
+        assert_eq_text("program Ord decl", decl_arm_of("cmp"), "Node")
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_program_trait_named_ord(), "call_record_program_ord_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("program Ord output", run.out, "42\n")
+}
+
+// `.into()` with no method of that name on the receiver is From read from the target's side,
+// and records Into's own method. A trait that gives the receiver its own `into` answers first.
+// Through a bound the call reaches the trait as any bound call does.
+fn src_into_calls() -> Str {
+    #"type Cm { v: Int }
+
+trait Tens {
+    fn into(self) -> Int
+}
+
+impl Tens for Cm {
+    fn into(self) -> Int { self.v * 10 }
+}
+
+type Meters { v: Int }
+
+impl From[Int] for Meters {
+    fn from(n: Int) -> Meters { Meters { v: n } }
+}
+
+impl From[Meters] for Int {
+    fn from(m: Meters) -> Int { m.v + 1 }
+}
+
+fn main() {
+    let m: Meters = 5.into()
+    let c = Cm { v: 2 }
+    let n: Int = c.into()
+    io.println("{n} {m.v} {zq_bound_into(m)}")
+}
+
+fn zq_bound_into[T: Into[Int]](x: T) -> Int {
+    let k: Int = x.into()
+    k
+}
+"#
+}
+
+test "a target-directed into records Into's method and a declared into answers first" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_into_probe", src_into_calls())
+        assert_eq_text("into kind", kind_of("into"), "BuiltinMethod")
+        assert_eq_text("into decl", decl_arm_of("into"), "Node")
+        assert_eq_text("declared into kind", kind_of_read(rhs_of("n")), "Fn")
+        assert_eq_text("bound into kind", kind_of_read(rhs_of("k")), "TraitBound")
+        assert_eq_text("bound into decl", decl_arm_of_read(rhs_of("k")), "Node")
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_into_calls(), "call_record_into_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("into output", run.out, "20 5 6\n")
+}
+
+fn kind_of_read(read: Int) -> Str {
+    match tc_call_kind(read) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+// A closure's effects ride in the list a clone copies, so the copy's call still needs them.
+fn src_clone_keeps_effects() -> Str {
+    #"type Cleanup[! _] {
+    action: fn() -> () ! _
+}
+
+pub fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] {
+    Cleanup { action: action }
+}
+
+fn loud() ! IO.Print {
+    let xs = [cleanup(fn() { io.println("bye") })]
+    let ys = xs.clone()
+    (ys.get(0).unwrap().action)()
+}
+
+fn main() ! IO.Print { loud() }
+"#
+}
+
+test "a clone of a list of closures keeps the closures and their effects" {
+    let run = compile_test_helpers.compile_and_run(src_clone_keeps_effects(), "call_record_clone_effects_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("clone effects output", run.out, "bye\n")
+    let quiet = src_clone_keeps_effects().replace("fn loud() ! IO.Print", "fn loud()")
+    let refused = compile_test_helpers.compile_and_run(quiet, "call_record_clone_effects_refused")
+    assert(refused.exit_code != 0)
+    assert(refused.out.contains("IO.Print") || refused.err_out.contains("IO.Print"))
 }

@@ -118,8 +118,8 @@ expect_red br_ids_in_source    cg_b.bl '// q7tzp2: why this is here'
 expect_red br_ids_in_source    cg_b.bl '// see bug jkwqzv for why'
 expect_red br_ids_in_source    cg_b.bl 'let tag = "q7tzp2_run"'
 expect_red br_ids_in_source    cg_b.bl '// audit TEST-JKWQZV-CARRIER'
-# L12: a `_ =>` arm in a match over BuiltinLower, BuiltinHand or a payload enum of a
-# BuiltinHand variant goes red. The payload enums come from src/builtin_methods.bl, so the
+# L12: a `_ =>` arm in a match over BuiltinLower, BuiltinHand, StdTraitMethod or a payload
+# enum of a BuiltinHand variant goes red. The payload enums come from src/builtin_methods.bl, so the
 # fixture carries one; a `_` arm in a match over any other enum stays clean.
 write_hand_enums() {
     printf 'pub type BuiltinHand {\n    Wrapping(op: WrapOp)\n    Both(pair: Pair, op: WrapOp)\n    IeeeEq\n}\npub type WrapOp { Add  Sub  Mul }\npub type Pair { A  B }\n' > "$1/src/builtin_methods.bl"
@@ -186,6 +186,12 @@ check_hand_match one_line red 'fn f(w: WrapOp) -> Int {
 check_hand_match two_field_payload red 'fn f(op: Pair) -> Int {
     match op {
         Pair.A => 1
+        _ => 2
+    }
+}'
+check_hand_match std_trait_method red 'fn f(id: StdTraitMethod) -> Int {
+    match id {
+        StdTraitMethod.Clone => 1
         _ => 2
     }
 }'
