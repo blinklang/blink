@@ -6,9 +6,10 @@
 import layout.{layout_reset}
 import cname.{cname_reset}
 import cg.{CgConfig, generate, Codegen}
-import cg_test_helpers.{cg_probe_compile, cg_ices_named, cg_ices_saying}
-import lower_test_helpers.{probe, rhs_of}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named, cg_ices_saying, cg_ices_mentioning, cg_ice_count}
+import lower_test_helpers.{probe, probe_but, rhs_of}
 import cg_expr.{lower_expr}
+import cg_stmt.{lower_stmt}
 import mono.{run_mono}
 import parser.{node_line, node_count, node_kind, node_name, node_left, node_obj, node_method, node_source_module, is_entry_module_key}
 import ast.{NodeKind, agreement_checks_read}
@@ -20,7 +21,7 @@ import typecheck.{
     tc_call_decl_plant, tc_call_decl_node, tc_trait_method_decl,
 }
 import diagnostics.{Diag}
-import builtin_methods.{builtin_method_row, builtin_method_index}
+import builtin_methods.{builtin_method_row, builtin_method_index, builtin_method_count, builtin_place_method_index, builtin_recv_name, BuiltinMethodRow, BuiltinRecv}
 import ir.{ir_c_name, ir_c_spelling, ir_kind, ir_kind_name, ir_kid_count, ir_kid}
 import compile_test_helpers
 
@@ -391,7 +392,7 @@ fn main() {
 fn builtin_row_of(name: Str) -> Str ! IO.Print {
     match tc_decl_of(call_named(name)) {
         Some(Decl.Builtin(i)) => match builtin_method_row(i) {
-            Some(row) => "{tk_name(row.recv)}.{row.name}"
+            Some(row) => "{builtin_recv_name(row.recv)}.{row.name}"
             None => "no row {i}"
         }
         Some(Decl.Node(_)) => "Node"
@@ -1505,4 +1506,267 @@ test "a clone of a list of closures keeps the closures and their effects" {
     let refused = compile_test_helpers.compile_and_run(quiet, "call_record_clone_effects_refused")
     assert(refused.exit_code != 0)
     assert(refused.out.contains("IO.Print") || refused.err_out.contains("IO.Print"))
+}
+
+// ── Field places through a pointer ─────────────────────────────────────────
+//
+// `p.f.read()` and `p.f.write(v)` on a pointer at an @ffi.struct reach the PLACE of the
+// field, not a value of the field's type (07 §9.1). Each is a row of the built-in method
+// table whose receiver is the place itself, so a call of the pair records that row and
+// lowering builds the read or the store from it.
+
+fn src_field_places() -> Str {
+    #"@ffi.struct(header: "sys/uio.h", name: "iovec")
+type IoVec { iov_base: Ptr[U8], iov_len: U64 }
+
+@trusted(audit: "probe")
+fn main() {
+    with ffi.scope() as s {
+        let p = s.alloc[IoVec]()
+        let b = s.alloc_n[U8](4)
+        p.iov_base.write(b)
+        p.iov_len.write(4)
+        b.write(1)
+        let n = p.iov_len.read()
+        let r = p.iov_base.read()
+        let m = 5
+        let k = m.abs()
+        io.println("{n} {r.is_null()} {k}")
+    }
+}
+"#
+}
+
+// The `nth` call (from 0) in the probe's own source whose method is `name`.
+fn nth_call(name: Str, nth: Int) -> Int ! IO.Print {
+    let mut seen = 0
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name {
+            if seen == nth { return i }
+            seen += 1
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no call {nth} of `{name}` in the probe")
+    assert(false)
+    -1
+}
+
+fn row_spelling(row: BuiltinMethodRow) -> Str { "{builtin_recv_name(row.recv)}.{row.name}" }
+
+fn row_named_at(call: Int) -> Str {
+    match tc_decl_of(call) {
+        Some(Decl.Builtin(i)) => match builtin_method_row(i) {
+            Some(row) => row_spelling(row)
+            None => "no row {i}"
+        }
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+fn place_row(name: Str) -> Int { builtin_place_method_index(name).unwrap() }
+
+test "a read or a store of a field through a pointer records the field place row" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_field_place_probe", src_field_places())
+        let read = nth_call("read", 0)
+        assert_eq_text("p.iov_len.read() kind", tc_call_reach_name(tc_call_kind(read) ?? CallReach.Unknown), "BuiltinMethod")
+        assert_eq_text("p.iov_len.read()", row_named_at(read), "PtrFieldPlace.read")
+        assert_eq_text("p.iov_base.read()", row_named_at(nth_call("read", 1)), "PtrFieldPlace.read")
+        assert_eq_text("p.iov_base.write(b)", row_named_at(nth_call("write", 0)), "PtrFieldPlace.write")
+        assert_eq_text("p.iov_len.write(4)", row_named_at(nth_call("write", 1)), "PtrFieldPlace.write")
+        assert_eq_text("b.write(1)", row_named_at(nth_call("write", 2)), "Ptr.write")
+        assert_eq(lower_checked(program), 0)
+        assert_eq(incomplete(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_field_places(), "call_record_field_place_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("field place output", run.out, "4 false 5\n")
+}
+
+test "a field read recorded at the field store row is built as the store" {
+    with handler Diag {} {
+        probe("call_record_field_place_planted_store", src_field_places())
+        tc_builtin_method_plant(rhs_of("n"), place_row("write"))
+        let _ = lower_expr(rhs_of("n"))
+        assert_eq(cg_ices_named("FieldStoreNotAValue"), 1)
+    }
+}
+
+// The plain store reads its receiver as a pointer value, which a field place is not, so the
+// planted row is followed into the plain store and stops there; the field store would build.
+test "a field store recorded at the plain pointer store row is built as the plain store" {
+    with handler Diag {} {
+        probe("call_record_field_place_planted_plain", src_field_places())
+        let stmt = nth_call("write", 0)
+        assert(lower_stmt(stmt) >= 0)
+        assert_eq(cg_ice_count(), 0)
+        tc_builtin_method_plant(stmt, row_index(TyKind.Ptr, "write"))
+        assert(lower_stmt(stmt) < 0)
+        assert_eq(cg_ices_mentioning("which declares no fields"), 1)
+    }
+}
+
+test "a field place row recorded on a call that is no field place disagrees with lowering" {
+    with handler Diag {} {
+        probe("call_record_field_place_planted_elsewhere", src_field_places())
+        tc_builtin_method_plant(rhs_of("k"), place_row("read"))
+        let _ = lower_expr(rhs_of("k"))
+        assert_eq(disagreements(), 1)
+    }
+}
+
+test "a field store row recorded on a plain pointer store disagrees with lowering" {
+    with handler Diag {} {
+        probe("call_record_field_store_planted_on_plain", src_field_places())
+        let stmt = nth_call("write", 2)
+        tc_builtin_method_plant(stmt, place_row("write"))
+        assert(lower_stmt(stmt) < 0)
+        assert_eq(disagreements(), 1)
+    }
+}
+
+test "a pointer store with its row index removed is an incomplete record, not a store" {
+    with handler Diag {} {
+        probe("call_record_ptr_store_forgotten", src_field_places())
+        let field = nth_call("write", 1)
+        tc_builtin_method_forget(field)
+        let _ = lower_stmt(field)
+        assert_eq(incomplete(), 1)
+        let plain = nth_call("write", 2)
+        tc_builtin_method_forget(plain)
+        let _ = lower_stmt(plain)
+        assert_eq(incomplete(), 2)
+    }
+}
+
+test "a field read with its row index removed is an incomplete record" {
+    with handler Diag {} {
+        probe("call_record_field_place_forgotten", src_field_places())
+        tc_builtin_method_forget(rhs_of("n"))
+        let _ = lower_expr(rhs_of("n"))
+        assert_eq(incomplete(), 1)
+        assert_eq(cg_ices_mentioning("U64.read"), 0)
+    }
+}
+
+fn row_kind(row: BuiltinMethodRow) -> Option[TyKind] {
+    match row.recv {
+        BuiltinRecv.Kind(k) => Some(k)
+        BuiltinRecv.PtrFieldPlace => None
+    }
+}
+
+test "a receiver kind's lookup never answers a field place row" {
+    let mut wrong = 0
+    let mut i = 0
+    while i < builtin_method_count() {
+        match row_kind(builtin_method_row(i).unwrap()) {
+            Some(k) => {
+                for name in ["read", "write"] {
+                    match builtin_method_index(k, name) {
+                        Some(j) => {
+                            if row_kind(builtin_method_row(j).unwrap()) != Some(k) {
+                                io.println("FAIL: {tk_name(k)}.{name} answers row {j}")
+                                wrong += 1
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    assert_eq(wrong, 0)
+    with handler Diag {} {
+        probe_but("call_record_int_read_unresolved", #"fn main() {
+    let n = 5
+    io.println("{n.read()}")
+}
+"#, "UnresolvedMethod")
+    }
+}
+
+// A program trait that gives Int a `read` and a `write` answers a call on an Int value; the
+// pair on a field place through a pointer still reaches the place (07 §9.1: a field address
+// supports `.read()` and `.write(v)`, and nothing else).
+fn src_field_place_and_user_trait() -> Str {
+    #"@ffi.struct(header: "sys/time.h", name: "timeval")
+type Tv { tv_sec: Int, tv_usec: Int }
+
+trait Rd {
+    fn read(self) -> Int
+    fn write(self, v: Int) ! IO.Print
+}
+impl Rd for Int {
+    fn read(self) -> Int { 1000 }
+    fn write(self, v: Int) ! IO.Print { io.println("user write {v}") }
+}
+
+@trusted(audit: "probe")
+fn main() {
+    with ffi.scope() as s {
+        let p = s.alloc[Tv]()
+        p.tv_sec.write(7)
+        io.println("{p.tv_sec.read()}")
+        let n = 5
+        io.println("{n.read()}")
+        n.write(3)
+    }
+}
+"#
+}
+
+test "a program trait's read and write on the field's type leave the field place alone" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_field_place_user_trait_probe", src_field_place_and_user_trait())
+        assert_eq_text("place write", row_named_at(nth_call("write", 0)), "PtrFieldPlace.write")
+        assert_eq_text("place read", row_named_at(nth_call("read", 0)), "PtrFieldPlace.read")
+        assert_eq_text("user read", decl_arm_of_read(nth_call("read", 1)), "Node")
+        assert_eq_text("user write", decl_arm_of_read(nth_call("write", 1)), "Node")
+        assert_eq(lower_checked(program), 0)
+        assert_eq(incomplete(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_field_place_and_user_trait(), "call_record_field_place_user_trait_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("user trait output", run.out, "7\n1000\nuser write 3\n")
+}
+
+// A field of an embedded @ffi.struct reached through a pointer (`q.a.b`) is a place too, and
+// typecheck records it so. Lowering does not build that place yet, and says so by name.
+fn src_embedded_field_place() -> Str {
+    #"@ffi.struct(header: "sys/time.h", name: "timeval")
+type Tv { tv_sec: Int, tv_usec: Int }
+
+@ffi.struct(header: "sys/time.h", name: "itimerval")
+type Itv { it_interval: Tv, it_value: Tv }
+
+@trusted(audit: "probe")
+fn sec(q: Ptr[Itv]) -> Int { q.it_value.tv_sec.read() }
+
+@trusted(audit: "probe")
+fn main() {
+    with ffi.scope() as s {
+        let q = s.alloc[Itv]()
+        q.it_value.tv_sec.write(9)
+        io.println("{sec(q)}")
+    }
+}
+"#
+}
+
+test "a field of an embedded struct through a pointer records the place row and is reported not built" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_embedded_field_place_probe", src_embedded_field_place())
+        assert_eq_text("embedded write", row_named_at(nth_call("write", 0)), "PtrFieldPlace.write")
+        assert_eq_text("embedded read", row_named_at(nth_call("read", 0)), "PtrFieldPlace.read")
+        assert_eq(lower_checked(program), 0)
+        assert_eq(cg_ices_mentioning("embedded @ffi.struct"), 2)
+        assert_eq(cg_ices_mentioning("Int.write"), 0)
+    }
 }

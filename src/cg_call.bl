@@ -26,7 +26,7 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, builtin_method_row, builtin_method_of}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, builtin_method_row, builtin_method_of, builtin_place_method_index}
 import typecheck.{
     TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
@@ -2821,7 +2821,7 @@ fn cc_lower_scope_alloc(node: Int, obj: Int, method: Str, is_alloc_n: Bool) -> I
     ir_sized_alloc(ptr_tid, node, ptr_rec.c_spelling, elem_rec.c_spelling, scope_ir, count_ir)
 }
 
-// Every Ptr method but `write` reads the receiver and answers a value. `write` is a store, a
+// Every Ptr method but the two stores reads the receiver and answers a value. A store is a
 // statement rather than a value wherever this stage is asked for one, so cg_stmt builds it in
 // statement position and the value slot refuses it.
 fn cc_ptr_hand(node: Int, obj: Int, op: PtrOp, method: Str) -> Int ! Diag.Report {
@@ -2832,6 +2832,8 @@ fn cc_ptr_hand(node: Int, obj: Int, op: PtrOp, method: Str) -> Int ! Diag.Report
         PtrOp.IsNull => cc_lower_ptr_is_null(node, obj)
         PtrOp.Deref => cc_lower_ptr_deref(node, obj)
         PtrOp.Write => cc_intrinsic_not_built(node, TyKind.Ptr, method)
+        PtrOp.FieldRead => cc_lower_ptr_field(node, obj, method)
+        PtrOp.FieldWrite => cc_field_store_not_a_value(node)
     }
 }
 
@@ -3088,20 +3090,38 @@ fn cc_enum_from_str_of(node: Int, tid: Int, enum_tid: Int, arg: Int) -> Int ! Di
     cc_temp_ref(node, tid, carrier, held)
 }
 
-// `p.f.read()` and `p.f.write(v)`. The receiver is the PLACE the field occupies, not a
-// value of the field's type, so the pair is recognised by the SHAPE of the receiver — a
-// field access whose own object points at a declared type — and by no type at all.
-// Typecheck resolves the pair on this shape and also on an embedded-struct path (`p.a.b`),
-// which this does not lower yet. Recognising it by the field's type instead would put
-// `read` and `write` on every value of that type.
-fn cc_is_ptr_field_place(obj: Int, method: Str) -> Bool ! Diag.Report {
-    if method != "read" && method != "write" { return false }
+// `p.f.read()` and `p.f.write(v)` reach the PLACE the field occupies, not a value of the
+// field's type. Typecheck records the field place row for the pair; this is the shape that
+// row is written for, which lowering checks the record against: a field access whose path,
+// down through embedded @ffi.struct fields (`p.a.b`, 07 §9.1.3), starts at a pointer at an
+// @ffi.struct.
+fn cc_is_field_place(obj: Int) -> Bool ! Diag.Report {
     if node_kind(obj) != NodeKind.FieldAccess { return false }
-    let inner = node_obj(obj)
-    if cc_names_a_module(inner) { return false }
-    let base = tid_of_node(inner)
-    if base < 0 { return false }
-    cc_points_at_foreign_struct(base)
+    let root = cc_field_place_root(obj)
+    if cc_names_a_module(root) { return false }
+    let base = tid_of_node(root)
+    base >= 0 && cc_points_at_foreign_struct(base)
+}
+
+// The start of a field place's path: the field access's object, or below it, the first step
+// that is not an embedded @ffi.struct.
+fn cc_field_place_root(obj: Int) -> Int ! Diag.Report {
+    let mut cur = node_obj(obj)
+    while node_kind(cur) == NodeKind.FieldAccess {
+        let tid = tid_of_node(cur)
+        if tid < 0 || !cname_ffi_struct_mirror(tc_tid_decl_node(tid)) { return cur }
+        cur = node_obj(cur)
+    }
+    cur
+}
+
+// A field of an embedded @ffi.struct is a place behind the pointer too, and this stage does
+// not build its address yet.
+fn cc_embedded_field_place_not_built(node: Int) -> Int ! Diag.Report {
+    diag_ice_at("EmbeddedFieldPlaceNotBuilt", CODEGEN_STAGE_NOT_BUILT,
+        "a field of an embedded @ffi.struct reached through a pointer (`p.a.b.read()`, `p.a.b.write(v)`) is not built in this compiler",
+        node, "read the embedded struct whole with `p.a.read()`, and store it whole with `p.a.write(v)`")
+    -1
 }
 
 // `mod.NAME.read()` reads another module's global. The qualifier names a module, not a
@@ -3140,7 +3160,7 @@ fn cc_offset_stride_unknown(node: Int) -> Int ! Diag.Report {
 }
 
 fn cc_lower_ptr_field(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    if method == "write" { return cc_field_store_not_a_value(node) }
+    if cc_field_place_root(obj) != node_obj(obj) { return cc_embedded_field_place_not_built(node) }
     let given = sublist_length(node_args(node))
     if given != 0 { return cc_intrinsic_arity_wrong(node, TyKind.Ptr, method, 0, given) }
     let base = tid_of_node(node_obj(obj))
@@ -3190,34 +3210,44 @@ fn cc_deref(node: Int, ptr_expr: Int, ptr_tid: Int) -> Int ! Diag.Report {
 // PtrOp.Write in cc_ptr_hand, which reports it not built. cg_stmt recognises the statement
 // position instead and calls in here; the value-slot refusals are untouched by this.
 
-// The predicate cg_stmt tests before it lowers an ExprStmt as a pointer store. It decides
-// on the receiver's tid kind alone, never on a name: a field place is a Ptr whose FieldAccess
-// wraps it (the same shape cc_is_ptr_field_place resolves the read/write pair on), and a
-// plain receiver is a Ptr itself. Nothing here reads what the pointer is called or what it
-// points at.
-pub fn cc_is_ptr_write_stmt(node: Int) -> Bool ! State, Diag.Report {
-    if node_kind(node) != NodeKind.MethodCall { return false }
-    let mname = node_method(node)
-    if mname != "write" { return false }
-    let obj = node_obj(node)
-    if cc_is_ptr_field_place(obj, mname) { return true }
-    // The qualifier of a namespace call (`net.write`) has no tid by design, and a
-    // receiver with no type is not a Ptr.
-    let recv = tc_lookup_node_tid(obj)
-    if recv < 0 { return false }
-    cc_kind(recv) == TyKind.Ptr
+// The row typecheck recorded for a built-in method call, or None. The kind tells a row
+// index apart from an intrinsic's id, which the decl slot also holds.
+fn cc_recorded_row(node: Int) -> Option[BuiltinMethodRow] ! State {
+    if tc_call_kind(node) != Some(CallReach.BuiltinMethod) { return None }
+    match tc_decl_of(node) {
+        Some(Decl.Builtin(i)) => builtin_method_row(i)
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => None
+    }
 }
 
-// The store itself, once cc_is_ptr_write_stmt has already said this node is one. The value
-// is lowered once here, ahead of the branch on shape, so neither branch below has to repeat
-// the argument-count check the two shapes share.
+// The predicate cg_stmt tests before it lowers an ExprStmt as a pointer store: typecheck
+// recorded a store row for the call. A call with no such record falls through to the value
+// path, which reports a missing record.
+pub fn cc_is_ptr_write_stmt(node: Int) -> Bool ! State, Diag.Report {
+    if node_kind(node) != NodeKind.MethodCall { return false }
+    match cc_recorded_row(node) {
+        Some(row) => row.id == BuiltinMethod.PtrWrite || row.id == BuiltinMethod.PtrFieldWrite
+        None => false
+    }
+}
+
+// The store itself, once cc_is_ptr_write_stmt has already said this node is one. The record
+// is checked against the receiver first, as the value path checks it, so a store row read at
+// a receiver it was not written for builds nothing.
 pub fn cc_lower_ptr_write_stmt(node: Int) -> Int ! State, Diag.Report {
     let obj = node_obj(node)
+    let row = match cc_recorded_row(node) {
+        Some(r) => r
+        None => { return cc_row_index_missing(node) }
+    }
+    let recv_tid = tid_of_node(obj)
+    if recv_tid < 0 { return -1 }
+    if !cc_row_fits_receiver(node, obj, cc_kind(recv_tid), row) { return -1 }
     let given = sublist_length(node_args(node))
-    if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.Ptr, "write", 1, given) }
+    if given != row.arity { return cc_intrinsic_arity_wrong(node, TyKind.Ptr, row.name, row.arity, given) }
     let value = lower_expr(sublist_get(node_args(node), 0))
     if value < 0 { return -1 }
-    if cc_is_ptr_field_place(obj, "write") { return cc_lower_ptr_field_write(node, obj, value) }
+    if row.id == BuiltinMethod.PtrFieldWrite { return cc_lower_ptr_field_write(node, obj, value) }
     cc_lower_ptr_plain_write(node, obj, value)
 }
 
@@ -3225,6 +3255,7 @@ pub fn cc_lower_ptr_write_stmt(node: Int) -> Int ! State, Diag.Report {
 // pointer, exactly as `p.f.read()` builds it above; this FieldSet is the store the read's
 // own FieldGet has been waiting on since the field-place refusal was written.
 fn cc_lower_ptr_field_write(node: Int, obj: Int, value: Int) -> Int ! Diag.Report {
+    if cc_field_place_root(obj) != node_obj(obj) { return cc_embedded_field_place_not_built(node) }
     let base = tid_of_node(node_obj(obj))
     if base < 0 { return -1 }
     let field_tid = tid_of_node(obj)
@@ -4133,10 +4164,6 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
 // built as the row says; the rest go to the by-hand methods, then the impls.
 fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let mname = node_method(node)
-    if cc_is_ptr_field_place(obj, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_ptr_field(node, obj, mname)
-    }
     let recv_tid = tid_of_node(obj)
     if recv_tid < 0 { return -1 }
     let kind = cc_kind(recv_tid)
@@ -4162,8 +4189,22 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
         if !cc_receiver_is_type_param(obj) && builtin_method_of(kind, mname).is_some() {
             return cc_row_index_missing(node)
         }
+        if builtin_place_method_index(mname).is_some() && cc_is_field_place(obj) { return cc_row_index_missing(node) }
+    }
+    // Typecheck gives a call it refused no kind, and lowering never builds such a call by its
+    // name, even where the name finds a row.
+    if cc_call_has_no_kind(node) && !cc_receiver_is_type_param(obj) && builtin_method_of(kind, mname).is_some() {
+        cg_record_incomplete(node, "lowering reached this built-in method call `{mname}`, but typecheck left it with no callee kind")
+        return -1
     }
     lower_by_hand_method(node, obj, recv_tid, kind, mname)
+}
+
+fn cc_call_has_no_kind(node: Int) -> Bool ! State {
+    match tc_call_kind(node) {
+        Some(CallReach.Unknown) | Some(CallReach.Poison) | None => true
+        Some(_) => false
+    }
 }
 
 // The receiver as typecheck typed it, before an instance substitutes its parameters.
@@ -4218,14 +4259,25 @@ fn cc_row_index_missing(node: Int) -> Int ! Diag.Report {
     -1
 }
 
-// A row is written for one receiver kind. A row read at a receiver of another kind was
-// recorded for some other call, and building from it would call a function the value does
-// not fit.
-fn cc_lower_builtin_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: BuiltinMethodRow) -> Int ! Diag.Report {
-    if row.recv != kind {
-        cg_record_disagrees(node, "typecheck recorded the {tk_name(row.recv)} row `{row.name}` for a call on a {tk_name(kind)} receiver")
-        return -1
+// A row is written for one receiver: a kind, or a field place through a pointer. A row read
+// at another receiver was recorded for some other call, and building from it would call a
+// function the value does not fit.
+fn cc_row_fits_receiver(node: Int, obj: Int, kind: TyKind, row: BuiltinMethodRow) -> Bool ! Diag.Report {
+    match row.recv {
+        BuiltinRecv.Kind(k) => {
+            if k == kind { return true }
+            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} row `{row.name}` for a call on a {tk_name(kind)} receiver")
+        }
+        BuiltinRecv.PtrFieldPlace => {
+            if cc_is_field_place(obj) { return true }
+            cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a call whose receiver is no field reached through a pointer at an @ffi.struct")
+        }
     }
+    false
+}
+
+fn cc_lower_builtin_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    if !cc_row_fits_receiver(node, obj, kind, row) { return -1 }
     let mname = node_method(node)
     match row.lower {
         BuiltinLower.StdFn(module, name) => {

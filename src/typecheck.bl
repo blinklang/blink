@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{builtin_method_index, builtin_method_of, StdTraitMethod, std_trait_method_named}
+import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -20602,6 +20602,24 @@ fn tc_ptr_ffi_struct_pointee(ptr_tid: Int) -> Int {
     if pointee < 0 { return 0 }
     if ffi_struct_type_set.contains_key(pointee) { return 1 }
     0
+}
+
+// The field place row of `node` when it is a call of a field place's method (`p.f.read()`,
+// `p.a.b.write(v)`, 07 §9.1): a method a field place has, on a field access whose path is
+// behind a pointer at an @ffi.struct. Read from the types the walk stamped, so the kind
+// slot, the row slot and the inference arm all answer alike once the path is typed.
+fn tc_ptr_field_place_row(node: Int) -> Option[Int] ! State {
+    if node_kind(node) != NodeKind.MethodCall { return None }
+    let place = node_obj(node)
+    if place == -1 || node_kind(place) != NodeKind.FieldAccess { return None }
+    let row = builtin_place_method_index(node_method(node))
+    if row.is_none() { return None }
+    let mut cur = node_obj(place)
+    while node_kind(cur) == NodeKind.FieldAccess && ffi_struct_type_set.contains_key(tc_resolve(tc_lookup_node_tid(cur))) {
+        cur = node_obj(cur)
+    }
+    if tc_ptr_ffi_struct_pointee(tc_lookup_node_tid(cur)) == 0 { return None }
+    row
 }
 
 // Does `p.offset(i)` have a stride? The spec maps it to C's `ptr + i` over any `alloc_n`
@@ -44369,26 +44387,33 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // `Ptr[@ffi.struct S]` (§9.1). The receiver is a PLACE reached through the pointer, not
         // an ordinary value of the field's type, so the pair is resolved on the SHAPE of the
         // receiver — a field access whose own object is a pointer, or an embedded
-        // `@ffi.struct` field reached through one (`p.a.b`, 07 §9.1.3). Codegen lowers only
-        // the first shape so far (cc_is_ptr_field_place). Resolving on the receiver's TYPE
-        // would instead put `read` and `write` on every value of that field's type.
-        if method == "read" || method == "write" {
-            if obj_node != -1 && node_kind(obj_node) == NodeKind.FieldAccess {
-                if tc_ptr_ffi_struct_pointee(infer_type(tc_ptr_field_path_root(node_obj(obj_node)))) != 0 {
+        // `@ffi.struct` field reached through one (`p.a.b`, 07 §9.1.3). Resolving on the
+        // receiver's TYPE would instead put `read` and `write` on every value of that field's
+        // type.
+        if obj_node != -1 && node_kind(obj_node) == NodeKind.FieldAccess && builtin_place_method_index(method).is_some() {
+            // The walk stamps each step of the path, which the place test reads.
+            let _ = infer_type(tc_ptr_field_path_root(node_obj(obj_node)))
+            let place_row = match tc_ptr_field_place_row(node) {
+                Some(i) => builtin_method_row(i)
+                None => Option.None
+            }
+            match place_row {
+                Some(row) => {
                     let place_t = infer_type(obj_node)
                     // Reports name the path as written (`p.a.b.write`), as the E0611 help does.
                     let place = tc_index_text(obj_node)
                     let label = if place == "" { node_name(obj_node) } else { place }
-                    if method == "read" {
-                        check_builtin_arity(label, method, 0, node_args(node), node)
+                    if row.id == BuiltinMethod.PtrFieldRead {
+                        check_builtin_arity(label, method, row.arity, node_args(node), node)
                         return place_t
                     }
-                    if check_builtin_arity(label, method, 1, node_args(node), node) == 0 { return TYPE_VOID }
+                    if check_builtin_arity(label, method, row.arity, node_args(node), node) == 0 { return TYPE_VOID }
                     // A field address stores the field's type, checked as `Ptr.write` checks
                     // the pointee.
-                    check_builtin_arg("write", 0, place_t, node_args(node), label)
+                    check_builtin_arg(method, 0, place_t, node_args(node), label)
                     return TYPE_VOID
                 }
+                None => {}
             }
         }
 
@@ -49298,11 +49323,18 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_local_binder.builtin_ctor.insert(node, id)
 }
 
-// A built-in method call whose receiver kind has a row for the method. A call the kind slot
-// takes as built-in by another way (a std trait's owner, Into, a compiler-known trait head) has
-// no row and no entry.
+// A built-in method call whose receiver has a row for the method: a field place through a
+// pointer, or a value of a kind. A call the kind slot takes as built-in by another way (a std
+// trait's owner, Into, a compiler-known trait head) has no row and no entry.
 fn tc_note_builtin_method_row(node: Int) ! TypeCheck.Resolve {
     if node_kind(node) != NodeKind.MethodCall { return }
+    match tc_ptr_field_place_row(node) {
+        Some(i) => {
+            tc_local_binder.builtin_method.insert(node, i)
+            return
+        }
+        None => {}
+    }
     let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(tc_mc_receiver(node))))
     if recv < 0 || tc_tid_is_no_info(recv) != 0 { return }
     match builtin_method_index(tc_tid_kind(recv), node_method(node)) {
@@ -58350,6 +58382,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             if tc_trait_is_compiler_known(tr) { return CallReach.BuiltinMethod }
         }
         if tc_calls.derived_bound_calls.contains(node) { return CallReach.Derived }
+        if tc_ptr_field_place_row(node).is_some() { return CallReach.BuiltinMethod }
         let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(obj)))
         if recv >= 0 && tc_tid_is_no_info(recv) == 0 {
             let rk = tc_tid_kind(recv)

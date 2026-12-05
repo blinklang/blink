@@ -272,11 +272,11 @@ compute_rows() {
     done
 
     # L12: a catch-all arm (`_`, a bare binder, or a tuple of them, with or without a guard)
-    # in a match over how a built-in method call lowers: BuiltinLower, BuiltinHand, the
+    # in a match over how a built-in method call lowers: BuiltinLower, BuiltinHand, BuiltinRecv, the
     # payload enum of a BuiltinHand variant, or StdTraitMethod. Such a match must name every
     # arm, so a new row op or std trait method cannot fall into a catch-all and lower by its
     # name.
-    hand_enums="BuiltinLower BuiltinHand StdTraitMethod"
+    hand_enums="BuiltinLower BuiltinHand BuiltinRecv StdTraitMethod"
     if [ -f "$root/src/builtin_methods.bl" ]; then
         hand_enums="$hand_enums $(awk '
             /^pub type BuiltinHand \{/ { inside = 1; next }
