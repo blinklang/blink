@@ -1,0 +1,182 @@
+// The name pass records which declaration each bare global read reaches. Inference types the
+// read from that declaration, never by looking the spelling up again, so a record that names
+// another declaration changes the type inference answers. These rows plant such a record and
+// infer the read again.
+
+import cg_test_helpers.{cg_probe_compile}
+import parser.{node_count, node_kind, node_name, node_source_module, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{infer_type, tc_type_str, tc_global_read_plant, tc_decl_of, Decl}
+import diagnostics.{Diag}
+
+fn src_two_globals_two_fns() -> Str {
+    #"let zq_level: Int = 3
+
+let zq_label: Str = "lamp"
+
+fn zq_twice(n: Int) -> Int { n * 2 }
+
+fn zq_shout(s: Str, loud: Bool) -> Str { if loud { s } else { s } }
+
+fn zq_reads() -> Int {
+    let f = zq_twice
+    zq_level + f(1)
+}
+
+fn main() { io.println("{zq_reads()} {zq_label} {zq_shout("a", true)}") }
+"#
+}
+
+// A module-level destructuring `let` declares each leaf of its pattern, so a read of a leaf
+// reaches that leaf, not the `let` around it.
+fn src_destructured_globals() -> Str {
+    #"let (zq_count, zq_word): (Int, Str) = (1, "xy")
+
+fn zq_size() -> Int { zq_word.len() }
+
+fn main() { io.println("{zq_count + zq_size()}") }
+"#
+}
+
+fn probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The one read of `name` in the probe's own source.
+fn only_read_named(name: Str) -> Int ! IO.Print {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.Ident && node_name(i) == name { out.push(i) }
+        i = i + 1
+    }
+    if out.len() != 1 { io.println("FAIL: {out.len()} reads of `{name}` in the probe") }
+    assert_eq(out.len(), 1)
+    out.get(0).unwrap()
+}
+
+// The declaration of kind `kind` named `name` in the probe's own source.
+fn entry_decl_named(kind: NodeKind, name: Str) -> Int {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == kind && node_name(i) == name { return i }
+        i = i + 1
+    }
+    panic("no declaration `{name}` in the probe")
+}
+
+fn recorded_decl(read: Int) -> Option[Int] {
+    match tc_decl_of(read) {
+        Some(Decl.Node(d)) => Some(d)
+        _ => None
+    }
+}
+
+fn inferred(read: Int) -> Str {
+    with handler Diag {}, handler TypeCheck {} {
+        tc_type_str(infer_type(read))
+    }
+}
+
+test "a global read types as the declaration its record names" {
+    let _ = probe("global_read_record_let_probe", src_two_globals_two_fns())
+    let read = only_read_named("zq_level")
+    assert_eq(inferred(read), "Int")
+    tc_global_read_plant(read, entry_decl_named(NodeKind.LetBinding, "zq_label"))
+    assert_eq(inferred(read), "Str")
+}
+
+test "a function value read types as the declaration its record names" {
+    let _ = probe("global_read_record_fn_probe", src_two_globals_two_fns())
+    let read = only_read_named("zq_twice")
+    assert_eq(inferred(read), "Fn(Int) -> Int")
+    tc_global_read_plant(read, entry_decl_named(NodeKind.FnDef, "zq_shout"))
+    assert_eq(inferred(read), "Fn(Str, Bool) -> Str")
+}
+
+test "a read of a destructured module-level leaf records the leaf it reads" {
+    let _ = probe("global_read_record_leaf_probe", src_destructured_globals())
+    let read = only_read_named("zq_word")
+    assert_eq(recorded_decl(read), Some(entry_decl_named(NodeKind.IdentPattern, "zq_word")))
+}
+
+test "a destructured leaf read types as the leaf its record names" {
+    let _ = probe("global_read_record_leaf_type_probe", src_destructured_globals())
+    let read = only_read_named("zq_word")
+    assert_eq(inferred(read), "Str")
+    tc_global_read_plant(read, entry_decl_named(NodeKind.IdentPattern, "zq_count"))
+    assert_eq(inferred(read), "Int")
+}
+
+// A trait default body is a body like any other: each global read in it names a declaration.
+// The impl overrides both methods, but the compiler still checks each default body at the trait.
+fn src_default_body_reads() -> Str {
+    #"let zq_step: Int = 2
+
+let zq_base: Int = 5
+
+fn zq_inc(n: Int) -> Int { n + 1 }
+
+fn zq_dec(n: Int) -> Int { n - 1 }
+
+pub trait ZqTick {
+    fn zq_tick(self) -> Int {
+        let f = zq_inc
+        f(zq_step)
+    }
+
+    fn zq_later(self) -> Int {
+        let g = fn(k: Int) -> Int {
+            let h = zq_dec
+            h(k) + zq_base
+        }
+        g(1)
+    }
+}
+
+pub type ZqClock { n: Int }
+
+impl ZqTick for ZqClock {
+    fn zq_tick(self) -> Int { self.n }
+
+    fn zq_later(self) -> Int { self.n }
+}
+
+fn main() {
+    let c = ZqClock { n: 1 }
+    io.println("{c.zq_tick()} {c.zq_later()}")
+}
+"#
+}
+
+test "a global read in a trait default body records the declaration it reads" {
+    let _ = probe("global_read_record_default_let_probe", src_default_body_reads())
+    let read = only_read_named("zq_step")
+    assert_eq(recorded_decl(read), Some(entry_decl_named(NodeKind.LetBinding, "zq_step")))
+    assert_eq(inferred(read), "Int")
+}
+
+test "a function value read in a trait default body records the function it reads" {
+    let _ = probe("global_read_record_default_fn_probe", src_default_body_reads())
+    let read = only_read_named("zq_inc")
+    assert_eq(recorded_decl(read), Some(entry_decl_named(NodeKind.FnDef, "zq_inc")))
+    assert_eq(inferred(read), "Fn(Int) -> Int")
+}
+
+test "a global read in a closure of a trait default body records the declaration it reads" {
+    let _ = probe("global_read_record_default_closure_let_probe", src_default_body_reads())
+    let read = only_read_named("zq_base")
+    assert_eq(recorded_decl(read), Some(entry_decl_named(NodeKind.LetBinding, "zq_base")))
+}
+
+test "a function value read in a closure of a trait default body records the function it reads" {
+    let _ = probe("global_read_record_default_closure_fn_probe", src_default_body_reads())
+    let read = only_read_named("zq_dec")
+    assert_eq(recorded_decl(read), Some(entry_decl_named(NodeKind.FnDef, "zq_dec")))
+}

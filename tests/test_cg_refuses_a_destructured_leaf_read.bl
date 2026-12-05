@@ -1,0 +1,107 @@
+// Typecheck records the leaf pattern of a module-level destructuring `let` as the declaration
+// a read of that leaf names, but lowering does not build such a read yet. Until it does, each
+// read and each assignment must be refused by name, the same with the agreement checks on as
+// off: the checks compare lowering with the record, and a leaf read must not turn that refusal
+// into a second internal error or let the read through. A lib module here holds one
+// destructuring `let` each, since two in one module still share one C global.
+
+import std.io
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import lexer.{Lex}
+import parser.{Parse}
+import ast.{agreement_checks_read}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import layout.{layout_reset}
+import cname.{cname_reset}
+import mono.{run_mono}
+import cg.{CgConfig, generate, Codegen}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+fn has_error() -> Bool ! State {
+    for d in diag_entries {
+        if d.severity == "error" { return true }
+    }
+    false
+}
+
+// The errors and internal errors reported on the probe's own file, in order. Codegen runs only
+// on a program the front end accepts, as the driver does.
+fn leaf_read_reports(main: Str, agreement: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let path = "tests/zzlr_leaf_reads/src/{main}"
+    agreement_checks_read(agreement)
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {}, handler Codegen {} {
+        init_embedded_stdlib()
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+        if !has_error() {
+            run_mono(program)
+            layout_reset()
+            cname_reset()
+            let _text = generate(program, standalone_cfg())
+        }
+    }
+    agreement_checks_read("0")
+    let mut got: List[Str] = []
+    for d in diag_entries {
+        if (d.severity == "error" || d.severity == "ice") && d.file == path {
+            got.push("{d.name}: {d.message}")
+        }
+    }
+    got
+}
+
+fn expect_reports(main: Str, want: List[Str]) ! FS, Env.Exit, Env.Read, IO {
+    for agreement in ["0", "1"] {
+        let got = leaf_read_reports(main, agreement)
+        if got.join("\n") != want.join("\n") {
+            io.println("FAIL: {main} (agreement {agreement}); got:")
+            for g in got { io.println("  {g}") }
+        }
+        assert_eq(got.join("\n"), want.join("\n"))
+    }
+}
+
+test "a read of a leaf in its own module is refused as an unbound name" {
+    expect_reports("main_leaf_own.bl", [
+        "NameNotBound: `ga` is neither a typed binder in scope nor a resolved module global",
+    ])
+}
+
+test "a read of an imported leaf is refused as an unbound name" {
+    expect_reports("main_leaf_import.bl", [
+        "NameNotBound: `zzlr_ga` is neither a typed binder in scope nor a resolved module global",
+    ])
+}
+
+test "a qualified read of a leaf is refused as a global the registry does not have" {
+    expect_reports("main_leaf_qualified.bl", [
+        "ModuleGlobalNotBound: module `zzlr_lib` has no global named `zzlr_ga` in the declaration registry",
+    ])
+}
+
+test "an assignment to a mut leaf is refused as an unbuilt place" {
+    expect_reports("main_leaf_assign_mut.bl", [
+        "CodegenStageNotBuilt: an assignment to a place that is not a local is not built in this compiler",
+        "NameNotBound: `am` is neither a typed binder in scope nor a resolved module global",
+    ])
+}
+
+test "an assignment to an imported mut leaf is refused as an unbuilt place" {
+    expect_reports("main_leaf_assign_import.bl", [
+        "CodegenStageNotBuilt: an assignment to a place that is not a local is not built in this compiler",
+        "NameNotBound: `zzlr_gm` is neither a typed binder in scope nor a resolved module global",
+    ])
+}
+
+test "an assignment to a leaf that is not mut is a front-end error" {
+    expect_reports("main_leaf_assign_not_mut.bl", [
+        "MutationRequiresMut: cannot assign to `am`, which is not `mut`",
+    ])
+}

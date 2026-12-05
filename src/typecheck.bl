@@ -29424,6 +29424,22 @@ fn tc_bare_callee_sig(written: Str) -> Int {
     fnsig_decls.fns.get(decl) ?? -1
 }
 
+// The type of a read of the module-level `let` `decl` (or of one leaf of its pattern), or -1
+// while nothing has typed it yet.
+fn tc_global_read_tid(decl: Int) -> Int {
+    let t = tc_lookup_node_tid(decl)
+    if tc_tid_is_no_info(t) == 0 { t } else { -1 }
+}
+
+// A named function used as a VALUE (`take_fn(m, bump)`) has the type of its own signature, the
+// same type a call of it is checked against.
+fn tc_fn_value_read_tid(node: Int, decl: Int) -> Int ! Diag.Report {
+    match fnsig_decls.fns.get(decl) {
+        Some(sig) => tc_fn_value_type(node, sig)
+        None => -1
+    }
+}
+
 // The return type a declaration's signature carries, or -1 for a node that registered none.
 // A call site inside a generic instance reads a callee's answer here: the callee's own
 // annotation node belongs to no instance, so no instance holds a type for it.
@@ -29497,9 +29513,10 @@ pub fn tc_call_decl_plant(call_node: Int, decl_node: Int) ! State {
 // modules may each declare a private global under one name, so a later stage that searches
 // by the spelling finds both and picks by table order — reading the wrong module's value
 // with no diagnostic at all. A top-level function named as a value is the same fact, kept in
-// the same record, and so is the unit variant a bare variant read names: the declaration's
-// kind tells them apart, and a reader of the global answer takes the name for a C global,
-// which a function and a variant are not.
+// the same record, and so are the unit variant a bare variant read names and the leaf of a
+// module-level destructuring `let`: the declaration's kind tells them apart, and a reader of
+// the global answer takes the name for a C global, which a function, a variant and (until
+// lowering builds one) a leaf are not.
 // Three key kinds share the record and never meet: an ident (a bare read), a field access
 // (a `module.name` read, or a `T.name` read of a derived static, keyed to its type's
 // declaration) and a call through a value, which reads that value (see
@@ -29512,7 +29529,7 @@ pub fn tc_builtin_static_value_of(access_node: Int) -> Str ! State {
 }
 
 // The module-scope `let` this ident read resolved to, or -1 when the ident is not a read of
-// a global: a local, a parameter, a function name, a builtin.
+// one: a local, a parameter, a function name, a builtin, a destructuring `let` leaf.
 pub fn tc_global_decl_node(ident_node: Int) -> Int ! State {
     if node_kind(ident_node) != NodeKind.Ident { return -1 }
     let decl = tc_global_read_decl.get(ident_node) ?? -1
@@ -29522,8 +29539,25 @@ pub fn tc_global_decl_node(ident_node: Int) -> Int ! State {
 
 fn nr_note_global_decl(ident_node: Int, decl_node: Int) {
     if decl_node < 0 { return }
-    if node_kind(decl_node) != NodeKind.LetBinding { return }
+    let leaf_read = node_kind(ident_node) == NodeKind.Ident && nr_decl_is_module_let_leaf(decl_node)
+    if node_kind(decl_node) != NodeKind.LetBinding && !leaf_read { return }
     tc_global_read_decl.insert(ident_node, decl_node)
+}
+
+// Whether `decl` is a leaf of a module-level destructuring `let`: the module declares each name
+// the pattern binds at the leaf itself, as a value.
+fn nr_decl_is_module_let_leaf(decl: Int) -> Bool {
+    node_kind(decl) == NodeKind.IdentPattern && nr_decl_is_value(decl)
+}
+
+// The leaf of a module-level destructuring `let` this ident read resolved to. Lowering does not
+// build such a read yet, so the global accessors above leave it out.
+pub fn tc_global_leaf_decl_node(ident_node: Int) -> Option[Int] ! State {
+    if node_kind(ident_node) != NodeKind.Ident { return None }
+    match tc_global_read_decl.get(ident_node) {
+        Some(decl) => if nr_decl_is_module_let_leaf(decl) { Some(decl) } else { None }
+        None => None
+    }
 }
 
 // The module-scope `let` a `module.name` field access reads. It shares the ident record:
@@ -29721,6 +29755,10 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if g >= 0 { return Some(Decl.Node(g)) }
     let f = tc_fn_value_decl_node(node)
     if f >= 0 { return Some(Decl.Node(f)) }
+    match tc_global_leaf_decl_node(node) {
+        Some(leaf) => return Some(Decl.Node(leaf))
+        None => {}
+    }
     let v = tc_bare_variant_decl_node(node)
     if v >= 0 { return Some(Decl.Node(v)) }
     None
@@ -31044,6 +31082,15 @@ fn nr_top_index(name: Str) -> Int {
 // Whether the scope entry `idx` is a binding inside a function, which no import can shadow.
 fn nr_index_is_local(idx: Int) -> Bool {
     idx != -1 && nr_index_is_global(idx) == 0
+}
+
+// Whether the scope entry `idx` is a function or a module-level binding. A walk that opens no
+// inner frame, such as a `@where` predicate's, binds its own names in the outermost frame too,
+// and each of those carries a node that is not a value declaration.
+fn nr_index_is_module_value(idx: Int) -> Bool {
+    if idx == -1 || nr_index_is_global(idx) == 0 { return false }
+    let decl = nr_scope_nodes.get(idx) ?? -1
+    decl == -1 || nr_decl_is_value(decl)
 }
 
 // The outermost-frame entry that holds `decl` under its own name, or -1. Only a function or a
@@ -38488,19 +38535,19 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             nr_mark_read_at(top)
             if nr_check_selective_access_at(name, node, top) != 0 { return }
             nr_note_local_binder_at(node, top)
-            let global = nr_index_is_global(top) != 0
-            if global && is_private_access("value", name) != 0 {
-                nr_report_private_value(name, nr_bare_private_use_decl(name, nr_resolve_bare_decl(name, nr_current_module)), node, "item")
-                return
-            }
             // A local binder of the same spelling holds a value, not a declaration, so a
             // read through it names no global.
-            if global {
-                let decl = nr_resolve_bare_decl(name, nr_current_module)
-                nr_note_global_decl(node, decl)
-                nr_note_fn_value_decl(node, decl)
-                tc_mark_bare_use(name, decl)
+            if nr_index_is_global(top) == 0 { return }
+            let decl = nr_resolve_bare_decl(name, nr_current_module)
+            // A read of a declaration it may not see still types as that declaration, so the
+            // errors that follow from its type are still reported.
+            nr_note_global_decl(node, decl)
+            nr_note_fn_value_decl(node, decl)
+            if is_private_access("value", name) != 0 {
+                nr_report_private_value(name, nr_bare_private_use_decl(name, decl), node, "item")
+                return
             }
+            tc_mark_bare_use(name, decl)
             return
         }
         // The process and rand handles are reached only through their operations (sections
@@ -43902,7 +43949,35 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
     if kind == NodeKind.Ident {
         let name = node_name(node)
         if name == "true" || name == "false" { return TYPE_BOOL }
+        // A read of a module-level `let` or of a function named as a value types as the
+        // declaration the name pass resolved it to. The spelling does not say which one: two
+        // modules may each declare a private global of one name, and an alias names a
+        // declaration under another spelling.
+        // Most reads are of locals, which have no record, so they skip the three accessors.
+        if tc_global_read_decl.get(node).is_some() {
+            let global_let = tc_global_decl_node(node)
+            if global_let >= 0 { return tc_global_read_tid(global_let) }
+            let fn_value = tc_fn_value_decl_node(node)
+            if fn_value >= 0 { return tc_fn_value_read_tid(node, fn_value) }
+            match tc_global_leaf_decl_node(node) {
+                Some(leaf) => return tc_global_read_tid(leaf)
+                None => {}
+            }
+        }
         let top = nr_top_index(name)
+        // Each global the name pass reaches gets a record, so a global entry with none is a read
+        // the name pass never walked. Its scope entry is found by spelling, so it never answers.
+        if nr_index_is_module_value(top) {
+            // A read the name pass refused, such as one that two imports both bind, names no one
+            // declaration, so no type is right for it and its error is reported already.
+            if diag_count > 0 { return tc_error_recovery_tid() }
+            if compiler_gates.agreement_checks {
+                diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
+                    "the name pass left this read of `{name}` with no declaration", node,
+                    "inference types a global read from the declaration the name pass resolved it to; this is a compiler bug")
+            }
+            return -1
+        }
         let vt = if top != -1 { nr_scope_types.get(top).unwrap() } else { -1 }
         if tc_tid_is_no_info(vt) == 0 { return vt }
         match tc_pick_bare_variant(name, node, tc_prelude_carrier_of(name)) {
@@ -43921,32 +43996,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             BareVariantPick.NotAVariant => {}
         }
-        // A named function used as a VALUE (`take_fn(m, bump)`) denotes its own signature. No
-        // binding carries it — the name lives in the function table, not in a scope — so the
-        // type is built from the signature here. A callee name reaches this arm too and gets
-        // the same answer, which is the same type the call is checked against.
-        //
-        // A module-level binding of the same name wins: registering the function names defines
-        // them in the same scope the globals live in, which leaves an untyped entry over a
-        // global that a function shadows, and the global is the value the name reads. Its own
-        // declaration is what says which value, so the answer comes from there rather than from
-        // the function table — without it the name, and every method called on it, carries
-        // nothing at all.
-        let g_decl = tc_module_let_decl_node(nr_current_module, name)
-        if g_decl != -1 {
-            let g_tid = tc_lookup_node_tid(g_decl)
-            if tc_tid_is_no_info(g_tid) == 0 { return g_tid }
-            return -1
-        }
         // A binding in an inner frame IS what the name reads, even while it carries no type yet:
         // the name-resolution walk registers a local before anything types it, and reads types as
-        // it goes. Answering from the function table there types a shadowing local as the
-        // function it shadows.
+        // it goes.
         if nr_index_is_local(top) { return -1 }
-        let fn_sig = tc_bare_callee_sig(name)
-        if fn_sig != -1 {
-            return tc_fn_value_type(node, fn_sig)
-        }
         // `with arena` names the built-in Arena effect where every other with-item names a
         // handler VALUE. It denotes a handler all the same, so it answers the type its siblings
         // answer. LAST, under every binding and every signature: the effect has no declaration
@@ -54043,8 +54096,7 @@ fn tc_named_value_tid(name: Str, idx: Int) -> Int {
     let here = tc_module_let_decl_node(nr_current_module, name)
     let decl = if here != -1 { here } else { tc_module_let_decl_node(tc_symbol_module.get(name) ?? "", name) }
     if decl == -1 { return -1 }
-    let t = tc_lookup_node_tid(decl)
-    if tc_tid_is_no_info(t) == 0 { t } else { -1 }
+    tc_global_read_tid(decl)
 }
 
 fn tc_report_pattern_fault(pat: Int, fault: PatternFault, hint: Int, subject: Str) ! Diag.Report {

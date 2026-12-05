@@ -58,6 +58,9 @@ The record has five slots. A node gets only the slots that apply to its kind
   name or a method that no source declaration answers, such as `xs.len()` on
   a `List` or `io.println(..)`.
 
+For a read of a leaf of a module-level destructuring `let`, the declaration is
+the leaf pattern node, and lowering does not build that read yet.
+
 An error that typecheck already reported is a fourth state. It is not an empty
 slot. Readers do not see it, because lowering does not run on a program with
 errors.
