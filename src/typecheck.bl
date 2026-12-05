@@ -1709,11 +1709,10 @@ fn tc_is_derivable_trait(sname: Str) -> Int {
 }
 
 // Can `.{method}()` resolve on a KNOWN struct/enum type `tname`?
-// Allowlist-style and biased FAIL-OPEN: every path that resolves at codegen
-// must return 1 here, but any path we cannot model at typecheck also returns 1
-// (the codegen E0505 backstop catches genuine misses). Returning 0 emits a hard
-// typecheck error, so over-strictness would reject valid programs — including
-// the compiler typechecking itself during `task regen`. When unsure: return 1.
+// Allowlist-style: every path that resolves at codegen must return 1 here, and
+// returning 0 emits a hard typecheck error, so a missing path rejects a valid program
+// (the compiler's own source included). A built-in method answers only through a row
+// for the receiver's kind, never by its name alone.
 fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     // (a) ALL trait-impl methods. Trait-impl methods register by their impl, not by a name,
     //     so consult the method→traits index; a method the compiler made
@@ -1735,26 +1734,11 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     // (c') str-backed enum intrinsics (to_str/from_str) are synthesized in
     //      codegen (codegen_stmt.bl:5983) and not modeled here → fail-open.
     if obj_k == TyKind.Enum && (method == "to_str" || method == "from_str") { return 1 }
-    // (e) trait/stdlib methods whose receiver-type resolution is not modeled at
-    //     typecheck: `.into()` (From-trait auto-conversion), stdlib-type methods
-    //     like `Instant.to_rfc3339()`, channel ops, etc. This is the SAME name
-    //     allowlist that keeps the method flush from reporting a name — reusing it keeps
-    //     the two E0505 checks consistent.
-    //
-    //     EXCLUDE `display`/`to_str`/`from_str`: those names live in is_builtin_method
-    //     too, but on a struct/enum receiver they are SYNTHESIZED conditionally —
-    //     `display` only with an `impl Display` (clause b), `to_str`/`from_str` only
-    //     on enums (clause c'). Letting the name-only check resolve them would defeat
-    //     the whole point: `.display()` on a type WITHOUT a Display impl must error
-    //     here at typecheck, not fall open to the codegen backstop.
-    if method != "display" && method != "to_str" && method != "from_str" {
-        // `collect` crosses iterator→List; it is the one iterator-exclusive method, not a
-        // collection method (§3c.1:18,70,753). On any non-Iterator receiver it must reach
-        // E0505 — do not let the name-only allowlist fail it open. An Iterator receiver
-        // never gets here: its collect returns in the Iterator dispatch block.
-        if method == "collect" && obj_k != TyKind.Iterator { return 0 }
-        if is_builtin_method(method) != 0 { return 1 }
-    }
+    // (e) `.into()` and `.try_into()` are target-directed: the impl is chosen by the type the
+    //     result flows into, on every receiver. Any other built-in method belongs to the
+    //     receiver kinds that have a row for it, so its name alone resolves nothing here.
+    if tc_is_into_method(method) { return 1 }
+    if is_builtin_method_on_receiver(obj_k, method) != 0 { return 1 }
     0
 }
 
@@ -12284,7 +12268,7 @@ fn tc_builtin_method_arity(obj_k: TyKind, method: Str) -> Option[Int] {
 
 // Whether a call of `method` on a receiver of kind `obj_k` resolves to a built-in method.
 fn tc_has_builtin_method_row(obj_k: TyKind, method: Str) -> Bool {
-    tc_builtin_method_arity(obj_k, method).is_some() && is_builtin_method_on_receiver(obj_k, method) != 0
+    builtin_method_index(obj_k, method).is_some()
 }
 
 // A signature typecheck holds for a namespace intrinsic — a method codegen emits directly
@@ -31732,7 +31716,7 @@ fn is_builtin_method(name: Str) -> Int {
 // The Map method surface, sections/03_types.md "The MapOps Trait": the nine MapOps methods,
 // plus len and is_empty from Sized and contains from Contains. One of the nine,
 // get_or_default, is not callable yet, and it stays listed here: this answers what the SPEC
-// gives a Map, and the name-level check reports the one the front end has not built.
+// gives a Map, which is what the discarded-copy rule is drawn by.
 fn tc_map_surface_has(name: Str) -> Int {
     if name == "get" || name == "keys" || name == "values" { return 1 }
     if name == "entries" || name == "get_or_default" { return 1 }
@@ -31744,26 +31728,11 @@ fn tc_map_surface_has(name: Str) -> Int {
 
 // Does a builtin method name belong to THIS receiver kind? is_builtin_method answers per
 // name, which is the right question for a typo suggestion and for "does this name resolve
-// anywhere in the program", and the wrong one for a call: `set` is a builtin name because
-// List and Bytes have one, and that name-level answer is what accepted `m.set(k, v)` on a
-// Map, whose surface the spec closes. A kind is named here only once its surface is closed;
-// every other kind keeps the name-level answer.
+// anywhere in the program", and the wrong one for a call: `len` is a builtin name because Str
+// and List have one, and it names nothing on a struct or an Int. Only the row table keyed by
+// (kind, name) answers for a receiver.
 fn is_builtin_method_on_receiver(obj_k: TyKind, name: Str) -> Int {
-    if builtin_method_index(obj_k, name).is_some() { return 1 }
-    let named = tc_builtin_method_by_name(obj_k, name)
-    // Slice Z3 removes this name-level fallback: each pair it answers becomes a row or a bug.
-    if named != 0 { trace.log("blink.call-record", "builtin fallback ({tk_name(obj_k)}, {name})") }
-    named
-}
-
-// Whether `name` is a built-in method name on a receiver of kind `obj_k`, by its name alone.
-fn tc_builtin_method_by_name(obj_k: TyKind, name: Str) -> Int {
-    // Float's is_nan is a std.float fn, so the name is not builtin; only F32's is.
-    if obj_k == TyKind.F32 && name == "is_nan" { return 1 }
-    if is_builtin_method(name) == 0 { return 0 }
-    if obj_k == TyKind.Map { return tc_map_surface_has(name) }
-    if obj_k == TyKind.Str && tc_str_removed_method_help(name) != "" { return 0 }
-    1
+    if builtin_method_index(obj_k, name).is_some() { 1 } else { 0 }
 }
 
 // A row of sections/04_effects.md *Removed free functions*. `suggestion` is the replacement
@@ -34366,6 +34335,14 @@ fn tc_mark_unclaimed_call(node: Int) {
     tc_node_tid.set(node, tc_unclaimed_call_tid())
 }
 
+// The type check claims or refuses every method call, so no program reaches codegen's backstop
+// for an unclaimed one. A test of that backstop plants the mark on a call the type check
+// refused, standing in for the compiler bug the backstop exists to name.
+pub fn tc_unclaimed_call_plant(node: Int) ! State {
+    if node < 0 || node >= tc_node_tid.len() { return }
+    tc_node_tid.set(node, tc_unclaimed_call_tid())
+}
+
 // The calls that are STILL unclaimed. A branch of an if-expression is inferred once for the
 // `if`'s own type, before tc_check_body walks that branch and binds the block's lets, so a
 // tail whose receiver is one of those lets reads as untyped there and falls through; the
@@ -34468,9 +34445,7 @@ fn tc_ident_alphabet() -> Str {
 // or a letter replaced by itself, rebuilds the written name, and that is never a suggestion.
 fn tc_builtin_suggestion_ok(obj_k: TyKind, method: Str, cand: Str) -> Int {
     if cand == method { return 0 }
-    if is_builtin_method_on_receiver(obj_k, cand) == 0 { return 0 }
-    if tc_builtin_method_arity(obj_k, cand).is_none() && tc_builtin_std_trait(obj_k, cand).is_none() { return 0 }
-    1
+    is_builtin_method_on_receiver(obj_k, cand)
 }
 
 // The closest BUILTIN method name one edit away from `method` that this receiver answers,
@@ -45856,7 +45831,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // the backstop never re-fires.
             if tc_method_resolvable_on_type(obj_k, tname, method) == 0 {
                 tc_method_calls.hard.insert(node, 1)
-                tc_report_unresolved_method(node, obj_t, tname, method)
+                // The full type names the instance (`Box[Int]`), but a hole a later use fills
+                // would print as `?`, a type the program never has; the head name holds then.
+                let open = tc_tid_has_unbound_metavar(obj_t) != 0 || tc_tid_has_unknown(obj_t) != 0
+                tc_report_unresolved_method(node, obj_t, if open { tname } else { type_to_str(obj_t) }, method)
                 return tc_error_recovery_tid()
             }
         }
