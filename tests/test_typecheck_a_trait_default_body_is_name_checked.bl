@@ -1,0 +1,79 @@
+// The name pass walks a trait default body as it walks any fn body, so each name check reaches
+// it: an undefined name, an unknown type, a bound on a written type, and the facts the effect
+// check reads from the name pass. The abstract `Self` of the trait is in scope for that walk, so
+// a projection such as `Self.Out` resolves, and each `Self` fact keeps its one reporter.
+
+import typecheck_probe_helpers.{probe_diag_names}
+
+fn names_of(src: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    probe_diag_names("test_typecheck_a_trait_default_body_is_name_checked", src)
+}
+
+test "an undefined fn called in a closure of a default body is UndefinedFunction" {
+    let src = "trait Tr \{\n    fn bad(self) -> Int \{\n        let f = fn(k: Int) -> Int \{ k + nosuch(1) }\n        f(1)\n    }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "UndefinedFunction")
+}
+
+test "an unknown type on a let in a default body is UnknownType" {
+    let src = "trait Mk \{ fn mk(self) -> Int \{ let s: Nope = 1\n 1 } }\nfn main() \{}\n"
+    assert_eq(names_of(src), "UnknownType")
+}
+
+test "a let annotation in a default body checks the bounds of the type it writes" {
+    let src = "trait Tr \{ fn m(self) -> Int }\ntype Bad \{ x: Int }\ntype S[T: Tr] \{ v: T }\ntrait Mk \{ fn mk(self) -> Int \{ let s: List[S[Bad]] = []\n s.len() } }\nfn main() \{}\n"
+    assert_eq(names_of(src), "TraitBoundNotSatisfied")
+}
+
+test "a bare call of a module fn in a default body is checked" {
+    let src = "fn helper(n: Int) -> Int \{ n + 1 }\ntrait Shape \{\n    fn area(self) -> Int\n    fn twice(self) -> Int \{ helper(self.area()) }\n}\ntype Sq \{ s: Int }\nimpl Shape for Sq \{\n    fn area(self) -> Int \{ self.s }\n    fn twice(self) -> Int \{ 0 }\n}\nfn main() \{\n    let _x: Int = Sq \{ s: 2 }.twice()\n}\n"
+    assert_eq(names_of(src), "")
+}
+
+// The trait's signature check owns the written types of a method's signature, body or not.
+test "an unknown type in the signature of a method with a default body is reported once" {
+    let src = "trait Has \{\n    fn a(self, x: Nope) -> Int \{\n        let _x = x\n        let _s = self\n        1\n    }\n    fn b(self) -> List[Nope2] \{ [] }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "UnknownType UnknownType")
+}
+
+test "a projection of Self in a default method signature resolves" {
+    let src = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n    fn a(self, o: Self.Out) -> Self.Out \{ o }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "")
+}
+
+test "a module let read in a default body has the type the let declares" {
+    let src = "let G: Int = 4\ntrait Tr \{\n    fn ok(self) -> Int \{ G + 1 }\n    fn bad(self) -> Str \{ G }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "TypeError")
+}
+
+test "a call in a trace message of a default body that writes module state is TraceMessageEffect" {
+    let src = "let mut count = 0\nfn bump(x: Int) -> Int \{\n    count += x\n    count\n}\ntrait W \{\n    fn walk(self) ! IO \{\n        trace.log(\"c\", \"\{bump(1)}\")\n    }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "TraceMessageEffect")
+}
+
+test "a call in a rowless default body of a fn with a row is UndeclaredEffect" {
+    let src = "effect Note \{ effect Say \{ fn say(s: Str) } }\nfn say_fn(x: Int) -> Int ! Note.Say \{\n    note.say(\"a\")\n    x\n}\ntrait Tr \{\n    fn m(self) -> Int \{ say_fn(1) }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "UndeclaredEffect")
+}
+
+// The inference walk owns each `Self` fact: SelfShapeInDefaultBody for `Self(..)`, and
+// UnlicensedSelfOperation for a method the trait does not license. The name pass reports neither.
+test "each Self fact in a default body is reported once" {
+    let src = "trait Zero \{ fn zero() -> Self }\ntrait Tr: Zero \{\n    fn one(self) -> Int\n    fn a(self) -> Self \{ Self.zero() }\n    fn b(self) -> Int \{\n        let _q = Self.nosuch()\n        1\n    }\n    fn e(self) -> Int \{\n        let _u = Self(1)\n        self.one()\n    }\n}\nfn main() \{}\n"
+    assert_eq(names_of(src), "UnlicensedSelfOperation SelfShapeInDefaultBody")
+}
+
+// `Self` is in scope in a trait method's signature, so a refused keyword default that names it
+// gets its own error and no report that `Self` does not exist.
+test "a refused keyword default that names Self is not also an unknown Self" {
+    let positional = "trait Tr \{\n    fn zero() -> Int\n    fn f(self, n: Int = Self(1)) -> Int\n}\nfn main() \{}\n"
+    assert_eq(names_of(positional), "PositionalParamDefault")
+    let non_const = "trait Tr \{\n    fn f(self, -- n: Int = Self.zero()) -> Int \{\n        let _s = self\n        n\n    }\n}\nfn main() \{}\n"
+    assert_eq(names_of(non_const), "UnlicensedSelfOperation NonConstParamDefault")
+}
+
+// A default body that touches module state with no `State` in its row is a separate check; the
+// walk alone adds no error to it.
+test "a default body that writes a module let mut gets no error from the walk" {
+    let src = "let mut count = 0\npub trait Tick \{\n    fn tick(self) -> Int \{\n        count = count + 1\n        count\n    }\n}\npub type Clock \{ n: Int }\nimpl Tick for Clock \{\n    fn tick(self) -> Int \{ self.n }\n}\nfn main() \{\n    let _ = Clock \{ n: 1 }.tick()\n}\n"
+    assert_eq(names_of(src), "")
+}

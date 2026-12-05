@@ -5608,8 +5608,28 @@ type BodyFrames {
     own_tps: Int
     saved_fn_node: Int
     saved_module: Str
-    saved_self_trait: Str
-    saved_self_tid: Int
+    self_frame: SelfFrame
+}
+
+// The abstract `Self` a trait's default bodies see, bounded by the trait's guarantee set.
+// Each walk of a default body enters it, so a check reads the same `Self` in every pass.
+type SelfFrame {
+    saved_trait: Str
+    saved_tid: Int
+}
+
+fn tc_enter_trait_self(tr: Int) -> SelfFrame {
+    let saved = SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid }
+    tc_current_self_trait = node_name(tr)
+    tc_current_self_tid = make_typevar_bound("Self", SELF_BINDER_NODE)
+    tc_push_self_frame(tr)
+    saved
+}
+
+fn tc_leave_trait_self(f: SelfFrame) {
+    tc_pop_self_frame()
+    tc_current_self_trait = f.saved_trait
+    tc_current_self_tid = f.saved_tid
 }
 
 fn tc_enter_body_frames(enclosing: Int) -> BodyFrames ! TypeCheck.Resolve, Diag.Report {
@@ -5623,22 +5643,19 @@ fn tc_enter_body_frames(enclosing: Int) -> BodyFrames ! TypeCheck.Resolve, Diag.
     let saved_fn_node = tc_current_fn_node
     tc_current_fn_node = enclosing
     // A judge that names `Self` or its trait in a report reads these, as the body's walk set them.
-    let saved_self_trait = tc_current_self_trait
-    let saved_self_tid = tc_current_self_tid
-    if in_trait {
-        tc_current_self_trait = node_name(block)
-        tc_current_self_tid = make_typevar_bound("Self", SELF_BINDER_NODE)
-    } else if in_impl {
-        tc_current_self_tid = tc_impl_recv_tid(block)
+    let self_frame = if in_trait {
+        tc_enter_trait_self(block)
+    } else {
+        SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid }
     }
+    if in_impl { tc_current_self_tid = tc_impl_recv_tid(block) }
     let saved_module = if enclosing >= 0 { tc_enter_body_module(enclosing) } else { nr_current_module }
     if enclosing >= 0 { diag_enter_allows(enclosing) }
-    if in_trait { tc_push_self_frame(block) }
     tc_push_tparam_scope(trait_tps)
     tc_push_tparam_scope(impl_binders)
     tc_push_where_frames(impl_where)
     tc_push_tparam_scope(own_tps)
-    BodyFrames { enclosing: enclosing, in_trait: in_trait, trait_tps: trait_tps, impl_binders: impl_binders, impl_where: impl_where, own_tps: own_tps, saved_fn_node: saved_fn_node, saved_module: saved_module, saved_self_trait: saved_self_trait, saved_self_tid: saved_self_tid }
+    BodyFrames { enclosing: enclosing, in_trait: in_trait, trait_tps: trait_tps, impl_binders: impl_binders, impl_where: impl_where, own_tps: own_tps, saved_fn_node: saved_fn_node, saved_module: saved_module, self_frame: self_frame }
 }
 
 fn tc_leave_body_frames(f: BodyFrames) {
@@ -5646,11 +5663,14 @@ fn tc_leave_body_frames(f: BodyFrames) {
     tc_pop_arith_frames(f.impl_where)
     tc_pop_tparam_scope(f.impl_binders)
     tc_pop_tparam_scope(f.trait_tps)
-    if f.in_trait { tc_pop_self_frame() }
     if f.enclosing >= 0 { diag_exit_allows() }
     tc_current_fn_node = f.saved_fn_node
-    tc_current_self_trait = f.saved_self_trait
-    tc_current_self_tid = f.saved_self_tid
+    if f.in_trait {
+        tc_leave_trait_self(f.self_frame)
+    } else {
+        tc_current_self_trait = f.self_frame.saved_trait
+        tc_current_self_tid = f.self_frame.saved_tid
+    }
     tc_leave_body_module(f.saved_module)
 }
 
@@ -36680,7 +36700,8 @@ fn nr_check_declared_trait_ref(written: Str, trait_id: Str, at: Int) ! TypeCheck
 
 // A call through a bound fills a default from the trait's declaration, so each default is
 // read here, in the trait's module and before any parameter is in scope, as a function's is.
-// The bounds on the trait's and each method's own type parameters are read here too.
+// The bounds on the trait's and each method's own type parameters are read here too, and a
+// default body is walked as a fn body is, under the trait's abstract `Self`.
 fn nr_check_trait_method_defaults(traits_sl: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if traits_sl == -1 { return }
     let mut i = 0
@@ -36698,26 +36719,30 @@ fn nr_check_trait_method_defaults(traits_sl: Int) ! TypeCheck.Resolve, TypeCheck
             si = si + 1
         }
         if methods_sl != -1 {
+            let self_frame = tc_enter_trait_self(tr)
             let mut j = 0
             while j < sublist_length(methods_sl) {
                 let m = sublist_get(methods_sl, j)
                 nr_refuse_untyped_params(m, true)
-                nr_check_effect_row(m)
                 let params_sl = node_params(m)
-                if params_sl != -1 {
+                if node_body(m) != -1 {
+                    nr_check_trait_default_body(m)
+                } else {
+                    nr_check_effect_row(m)
                     let mut d = 0
-                    while d < sublist_length(params_sl) {
+                    while params_sl != -1 && d < sublist_length(params_sl) {
                         nr_check_node(node_value(sublist_get(params_sl, d)))
                         d = d + 1
                     }
                 }
                 tc_push_tparam_scope(node_type_params(m))
                 nr_check_binder_bounds(node_type_params(m))
-                // No walk reaches a trait method's signature, which may have no body.
+                // The walk of a default body leaves the signature to the trait's checks.
                 tc_check_bounds_in_sig(m)
                 tc_pop_tparam_scope(node_type_params(m))
                 j = j + 1
             }
+            tc_leave_trait_self(self_frame)
         }
         tc_pop_tparam_scope(node_type_params(tr))
         i = i + 1
@@ -36933,22 +36958,32 @@ fn nr_refuse_untyped_clause_params(he: Int, m: Int) ! Diag.Report {
 }
 
 fn nr_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    nr_check_fn_with_sig(fn_node, true)
+}
+
+// tc_check_trait_sig_ann owns the written types of every trait method's signature, with or
+// without a body, so a default body's walk leaves them to it and each gets one report.
+fn nr_check_trait_default_body(m: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    nr_check_fn_with_sig(m, false)
+}
+
+fn nr_check_fn_with_sig(fn_node: Int, checks_sig: Bool) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     // Before the scope, because the warnings this walk raises are raised by CLOSING it.
     diag_enter_allows(fn_node)
-    nr_check_fn_as_current(fn_node)
+    nr_check_fn_as_current(fn_node, checks_sig)
     diag_exit_allows()
 }
 
 // This walk raises diagnostics that read the enclosing function's annotations, and it
 // runs before tc_check_fn, which is the other writer of this.
-fn nr_check_fn_as_current(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn nr_check_fn_as_current(fn_node: Int, checks_sig: Bool) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let prev_fn_node = tc_current_fn_node
     tc_current_fn_node = fn_node
-    nr_check_fn_scope(fn_node)
+    nr_check_fn_scope(fn_node, checks_sig)
     tc_current_fn_node = prev_fn_node
 }
 
-fn nr_check_fn_scope(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn nr_check_fn_scope(fn_node: Int, checks_sig: Bool) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     nr_check_effect_row(fn_node)
     nr_push_scope()
     // Bind this fn's own type params so a single-letter annotation resolves as a
@@ -36982,10 +37017,12 @@ fn nr_check_fn_scope(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.R
                 if nr_walk.untyped_params.contains(p) { nr_scope_reads.set(nr_scope_reads.len() - 1, 1) }
             }
             let ptype_ann = node_type_ann(p)
-            if ptype_ann != -1 {
-                nr_check_type_ann_visibility(ptype_ann)
-            } else {
-                nr_check_type_ref(node_type_name(p), p)
+            if checks_sig {
+                if ptype_ann != -1 {
+                    nr_check_type_ann_visibility(ptype_ann)
+                } else {
+                    nr_check_type_ref(node_type_name(p), p)
+                }
             }
             // A LetBinding below eagerly infers its value's type, and a Call there
             // needs a typed local to see a closure param shadowing a same-named
@@ -36995,12 +37032,14 @@ fn nr_check_fn_scope(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.R
         }
     }
     let ret_ann = node_type_ann(fn_node)
-    if ret_ann != -1 {
-        nr_check_type_ann_visibility(ret_ann)
-    } else {
-        let ret_str = node_return_type(fn_node)
-        if ret_str != "" {
-            nr_check_type_ref(ret_str, fn_node)
+    if checks_sig {
+        if ret_ann != -1 {
+            nr_check_type_ann_visibility(ret_ann)
+        } else {
+            let ret_str = node_return_type(fn_node)
+            if ret_str != "" {
+                nr_check_type_ref(ret_str, fn_node)
+            }
         }
     }
     if binds_params { nr_check_contract_predicates(fn_node) }
@@ -37684,6 +37723,8 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
     // Undeclared, the name is no type at all — fall through to the unknown-type check
     // below instead of passing it unchecked.
     if (tc_active_tparams.get(name) ?? 0) > 0 { return }
+    // A projection of the abstract `Self` of a trait, as its signature check accepts it.
+    if tc_in_default_body() && name.starts_with("Self.") { return }
     if tc_report_reserved_unbuilt(name, at) != 0 { return }
     match name.byte_index_of(".", 0) {
         Some(dot) => {
@@ -38624,6 +38665,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                         } else {
                             diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, "this stdlib function is not in the prelude — add an explicit import, e.g. import {tc_qualifier_for_module(tc_get_symbol_module(fn_name))}.\{{fn_name}}")
                         }
+                    } else if fn_name == "Self" && tc_in_default_body() {
+                        // `Self` is abstract in a default body: the inference walk reports E0570.
+                        tc_type_args_unresolved.insert(node, 1)
                     } else if tc_names_type_without_call_form(fn_name) {
                         // Marking the call unresolved keeps the arity check off the same mistake.
                         tc_type_args_unresolved.insert(node, 1)
@@ -38749,6 +38793,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     // A type its module declares twice (E1016) may have meant the member of
                     // either declaration.
                     if tc_type_name_poisoned(node_name(obj)) { is_ue_call = 1 }
+                    // The guarantee set of the trait answers `Self.f(..)` in a default body, and
+                    // reports a method it does not license (E0305).
+                    if node_name(obj) == "Self" && tc_in_default_body() { is_ue_call = 1 }
                 }
                 if is_ue_call == 0 {
                     // Recorded, not reported. Phase 2 knows the receiver type and reports
@@ -40860,6 +40907,7 @@ fn tc_refuse_unlicensed_self_method(node: Int, obj_t: Int, method: Str) -> Bool 
     if type_kind(obj_t) != TyKind.Typevar || type_to_str(obj_t) != "Self" { return false }
     let gm = tc_tparam_bound_methods("Self")
     if gm == "" || tc_pipe_has(gm, method) != 0 { return false }
+    tc_method_calls.hard.insert(node, 1)
     diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
         "method `.{method}` on `Self` is not licensed by `{tc_current_self_trait}`", node,
         "`{tc_current_self_trait}` does not declare `{method}`, and no supertrait it names provides it; declare the method on `{tc_current_self_trait}` (or a supertrait that has it) so every implementor supplies it")
@@ -54977,27 +55025,22 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
     // the typechecker and died at the C compiler.
     let traits_walk_sl = node_arms(program)
     if traits_walk_sl != -1 {
-        let self_tv = make_typevar_bound("Self", SELF_BINDER_NODE)
         let mut wi = 0
         while wi < sublist_length(traits_walk_sl) {
             let trn = sublist_get(traits_walk_sl, wi)
             let tmethods_sl = node_methods(trn)
             if tmethods_sl != -1 {
                 nr_current_module = node_module(trn)
-                tc_current_self_trait = node_name(trn)
-                tc_push_self_frame(trn)
+                let self_frame = tc_enter_trait_self(trn)
                 tc_push_tparam_scope(node_type_params(trn))
-                tc_current_self_tid = self_tv
                 // A default body's signature is in tc_tmsig_pool, not fnsig_decls.fns, so
                 // sig == -1 in tc_check_fn and the missing-tail check (gated on sig != -1)
                 // does not run against the abstract `Self`. Only the operator / method
                 // licensing is wanted here.
                 tc_check_trait_method_defaults(node_name(trn), tmethods_sl)
                 tc_check_trait_default_bodies(trn, tmethods_sl)
-                tc_current_self_tid = -1
                 tc_pop_tparam_scope(node_type_params(trn))
-                tc_pop_self_frame()
-                tc_current_self_trait = ""
+                tc_leave_trait_self(self_frame)
             }
             wi = wi + 1
         }
