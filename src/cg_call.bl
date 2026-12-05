@@ -26,8 +26,9 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, builtin_method_row, builtin_method_of, builtin_lower_is_data}
 import typecheck.{
-    TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, tc_stdlib_route, StdlibRoute, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_scalar_has_eq, tc_scalar_has_ord, tc_std_trait_built, tc_std_trait_owner, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
@@ -130,12 +131,6 @@ let IMPL_REFUSED = -2
 // refusal already reported, told apart from a name nothing declares at all.
 let DECL_REFUSED = -2
 
-// What the intrinsic table answers when it owns the method but cannot build this call: a
-// refusal already reported. It has to stay apart from the empty row that means the table
-// does not own the method, because that row sends the caller on to the impls and then to
-// a second refusal for the same cause. No table writes a row of one colon.
-let ROW_REFUSED = ":"
-
 // What an arity table answers for a key it does not own. No call is written with a
 // negative number of arguments, so it can never equal a count read off a call.
 let NO_ARITY = -1
@@ -219,7 +214,7 @@ fn cc_state_event_in_value(node: Int, value: Int) -> Int ! Diag.Report {
 // A method call no arm of inference claimed (src/typecheck.bl: tc_mark_unclaimed_call), keyed
 // on the call node's own tid reading back tc_unclaimed_call_tid(). The type check reports each
 // such call as E0505 and stops, so a call that gets here is a compiler bug (section 6.7). The
-// dispatch chain below this guard reads intrinsic tables and impl lists keyed on a method name
+// dispatch chain below this guard reads by-hand arms and impl lists keyed on a method name
 // it has never heard of, and would otherwise fall through every one of them into an
 // unbuilt-method ICE that names no method at all. So this backstop is the internal error
 // I0022, which names the receiver and the method, and it refuses before any of that dispatch
@@ -998,9 +993,9 @@ fn cc_is_scalar_display_kind(kind: TyKind) -> Bool {
     kind == TyKind.Int || kind == TyKind.Float || kind == TyKind.Bool || kind == TyKind.Str || kind == TyKind.Char
 }
 
-// Builtin scalar `.display()`. Int is answered earlier, through the intrinsic table's own
-// row (cc_num_intrinsic), so this is read for the other four kinds only; the Int arm below
-// is a defensive mirror of that row, kept so this function answers every kind it claims to.
+// Builtin scalar `.display()`. A recorded Int call is answered earlier, through its row of
+// the built-in method table, so this is read for the other four kinds and for an Int call
+// with no row; the Int arm builds the same call that row names.
 // Str already is the text its own Display renders, so the receiver is the whole answer.
 // Char reaches the same runtime helper an unprintable interpolation hole calls. Bool has
 // no runtime helper at all: mirrors cg_expr.bl's `x_bool_text` (C has no conditional IR
@@ -4140,8 +4135,8 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
     lower_value_method_call(node, obj)
 }
 
-// A method on a value: the built-in rows first, in the order typecheck reads them, then the
-// impls.
+// A method on a value. A call typecheck recorded with a row of the built-in method table is
+// built as the row says; the rest go to the by-hand methods, then the impls.
 fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let mname = node_method(node)
     if cc_is_ptr_field_place(obj, mname) {
@@ -4154,38 +4149,103 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
     // Typecheck chose the method of a program trait, so a built-in row of the same name must
     // not answer it.
     if tc_call_reaches_user_trait(node) { return cc_impl_method_call(node, obj, recv_tid, kind, mname) }
-    // The intrinsic table is read BEFORE the impls, the order typecheck reads them in: a
-    // builtin method wins over a same-named user impl, and the other order would emit the
-    // impl method for a call typecheck typed as the stdlib function.
-    let declared = cc_intrinsic_callee(node, kind, mname)
-    if declared == ROW_REFUSED { return -1 }
-    if declared != "" {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return lower_intrinsic_method(node, obj, kind, mname, declared)
+    if tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
+        match tc_decl_of(node) {
+            Some(Decl.Builtin(i)) => {
+                return match builtin_method_row(i) {
+                    Some(row) => cc_lower_builtin_row(node, obj, recv_tid, kind, row)
+                    None => cc_row_index_unknown(node, i)
+                }
+            }
+            Some(_) => {}
+            None => {}
+        }
+        // The lookup by name only tells that a record is missing: a data row reached with no
+        // index is a call typecheck did not record, and the name must not build it. A call on
+        // a type parameter has no row to record, as its receiver has no built-in kind until
+        // the instance gives it one.
+        if !cc_receiver_is_type_param(obj) {
+            match builtin_method_of(kind, mname) {
+                Some(row) => { if builtin_lower_is_data(row.lower) { return cc_row_index_missing(node) } }
+                None => {}
+            }
+        }
     }
-    // The sealed List higher-order surface and the Iterator surface are builtin methods too,
-    // so they are read here, above the impls, for the same reason as the intrinsic table.
+    lower_by_hand_method(node, obj, recv_tid, kind, mname)
+}
+
+// The receiver as typecheck typed it, before an instance substitutes its parameters.
+fn cc_receiver_is_type_param(obj: Int) -> Bool ! State {
+    let stamped = tc_lookup_node_tid(obj)
+    stamped >= 0 && cc_kind(stamped) == TyKind.Typevar
+}
+
+fn cc_row_index_unknown(node: Int, i: Int) -> Int ! Diag.Report {
+    cg_record_incomplete(node, "typecheck recorded row {i} for this built-in method call, and the method table has no row {i}")
+    -1
+}
+
+fn cc_row_index_missing(node: Int) -> Int ! Diag.Report {
+    cg_record_incomplete(node, "this built-in method call has a row in the method table, and typecheck recorded no row index for it")
+    -1
+}
+
+// A row is written for one receiver kind. A row read at a receiver of another kind was
+// recorded for some other call, and building from it would call a function the value does
+// not fit.
+fn cc_lower_builtin_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    if row.recv != kind {
+        cg_record_disagrees(node, "typecheck recorded the {tk_name(row.recv)} row `{row.name}` for a call on a {tk_name(kind)} receiver")
+        return -1
+    }
+    let mname = node_method(node)
+    match row.lower {
+        BuiltinLower.StdFn(module, name) => {
+            cc_check_reach(node, LowerArm.BuiltinMethod)
+            if row.id == BuiltinMethod.ListJoin && !cc_join_element_is_str(node) { return -1 }
+            lower_intrinsic_method(node, obj, kind, mname, module, name)
+        }
+        BuiltinLower.StdGeneric(module, name) => {
+            cc_check_reach(node, LowerArm.BuiltinMethod)
+            cc_stdlib_route_call(node, obj, StdlibRoute { module: module, name: name })
+        }
+        BuiltinLower.StdImpl(module, trait_name) => cc_std_impl_row(node, obj, recv_tid, kind, module, trait_name)
+        BuiltinLower.Runtime(sym) => {
+            cc_check_reach(node, LowerArm.BuiltinMethod)
+            if kind == TyKind.Template { return cc_template_method(node, obj, sym, row.arity) }
+            cc_lower_runtime_method(node, obj, kind, mname, sym, row.arity)
+        }
+        BuiltinLower.ByHand(_) => lower_by_hand_method(node, obj, recv_tid, kind, mname)
+    }
+}
+
+// The method of the std impl the row names: the impl of its trait over the receiver, which
+// the row's module has to declare.
+fn cc_std_impl_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, module: Str, trait_name: Str) -> Int ! Diag.Report {
+    let im = cc_impl_for(node, recv_tid, trait_name)
+    if im == IMPL_REFUSED { return -1 }
+    if im < 0 || node_source_module(im) != module {
+        diag_ice_at("StdImplNotFound", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "`{tk_name(kind)}.{node_method(node)}` runs the `{trait_name}` impl of module `{module}`, which the program does not hold", node,
+            "the built-in method table and the standard library have to name the same impl")
+        return -1
+    }
+    cc_check_reach(node, cc_impl_arm(node, im, node_method(node)))
+    cc_call_impl_method(node, obj, kind, im)
+}
+
+// The non-row ladder. Besides the by-hand rows it still serves the built-in method calls no
+// row covers: a method of a std trait's owner, Into, the heads of the compiler-known traits,
+// the fallback pairs, and the calls through a bound on a type parameter. The next stage of the
+// call record gives those calls rows and replaces this ladder.
+fn lower_by_hand_method(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
     if kind == TyKind.Iterator && mname == "into_iter" {
         cc_check_reach(node, LowerArm.BuiltinMethod)
         return lower_expr(obj)
     }
-    let route = tc_stdlib_route(recv_tid, mname)
-    if !route.name.is_empty() {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_stdlib_route_call(node, obj, route)
-    }
     if kind == TyKind.List && cc_is_list_own_lowering(mname) {
         cc_check_reach(node, LowerArm.BuiltinMethod)
         return cc_list_own_lowering(node, obj, mname)
-    }
-    if kind == TyKind.Template {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_template_method(node, obj, mname)
-    }
-    let primitive = cc_runtime_method(kind, mname)
-    if primitive != "" {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_runtime_method(node, obj, kind, mname, primitive)
     }
     if kind == TyKind.Channel && cc_is_channel_recv(mname) {
         cc_check_reach(node, LowerArm.BuiltinMethod)
@@ -4276,6 +4336,12 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
         if nominal >= 0 { return cc_call_nominal_decl(node, obj, kind, mname, nominal) }
         return cc_method_not_built(node, kind, mname)
     }
+    cc_call_impl_method(node, obj, kind, im)
+}
+
+// The call's method of the impl `im`, through the binding it forwards to when it only
+// forwards.
+fn cc_call_impl_method(node: Int, obj: Int, kind: TyKind, im: Int) -> Int ! Diag.Report {
     let method = cc_method_of(im, node_method(node))
     if method < 0 { return -1 }
     let bound = cc_forwarded_binding(kind, method)
@@ -4565,20 +4631,14 @@ fn cc_call_nominal_decl(node: Int, obj: Int, kind: TyKind, mname: Str, decl: Int
 // the impl path can never resolve one: the compiler knows what each means. Typecheck
 // knows the same thing from its per-receiver method arms, and the two must name the same
 // declaration for every pair, because a call typed as one function and emitted as another
-// is the failure this stage exists to exclude. That is also why this table is read BEFORE
-// the impls, as typecheck reads its arms before a user impl.
+// is the failure this stage exists to exclude. That is also why a row is read BEFORE the
+// impls, as typecheck reads its arms before a user impl.
 //
-// The table answers with a DECLARATION NAME, never a C symbol. Every callee then spells
+// A row names a DECLARATION, never a C symbol. Every callee then spells
 // its own name: a function written in Blink carries the module it was written in, and a
 // foreign binding carries the symbol its annotation gives, which its Blink name does not
 // always spell. Naming symbols here would repeat both rules and could disagree with them.
-fn lower_intrinsic_method(node: Int, obj: Int, kind: TyKind, method: Str, row: Str) -> Int ! Diag.Report {
-    let cut = match row.byte_index_of(":", 0) {
-        Some(i) => i
-        None => { return cc_intrinsic_row_malformed(node, row) }
-    }
-    let module = row.byte_slice(0, cut)
-    let name = row.byte_slice(cut + 1, row.byte_len())
+fn lower_intrinsic_method(node: Int, obj: Int, kind: TyKind, method: Str, module: Str, name: Str) -> Int ! Diag.Report {
     let decl = cc_stdlib_fn_named(node, module, name)
     if decl == DECL_REFUSED { return -1 }
     if decl < 0 { return cc_intrinsic_undeclared(node, kind, method, module, name) }
@@ -4602,9 +4662,7 @@ fn lower_intrinsic_method(node: Int, obj: Int, kind: TyKind, method: Str, row: S
 //
 // Everything the store can refuse is settled off the types before any operand is lowered,
 // so a refusal has built nothing and hoisted nothing.
-fn cc_lower_runtime_method(node: Int, obj: Int, kind: TyKind, method: Str, op: Str) -> Int ! Diag.Report {
-    let want = cc_runtime_method_arity(op)
-    if want == NO_ARITY { return cc_runtime_arity_unrecorded(node, kind, method, op) }
+fn cc_lower_runtime_method(node: Int, obj: Int, kind: TyKind, method: Str, op: Str, want: Int) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if want != given { return cc_intrinsic_arity_wrong(node, kind, method, want, given) }
     let tid = tid_of_node(node)
@@ -4656,66 +4714,12 @@ fn cc_store_args(node: Int, receiver: Int, count: Int, shape: ElementShape) -> L
     cg_expr_sequence(out, ends, false)
 }
 
-// Which runtime primitive a receiver's method reaches, for the methods no Blink
-// declaration answers. Kept apart from the declaration table because the two answer
-// different things: that one names a function to call, this one names an ABI symbol.
-// One table per kind, the same shape as net_runtime_op: no two kinds
-// share a method name here, so a lookup misrouted across kinds cannot yet answer wrong.
-fn cc_runtime_method(kind: TyKind, method: Str) -> Str {
-    if kind == TyKind.List {
-        let mut table: Map[Str, Str] = Map()
-        table.insert("push", "list_push")
-        table.insert("set", "list_set")
-        table.insert("insert", "list_insert")
-        return table.get(method) ?? ""
-    }
-    if kind == TyKind.Channel {
-        let mut table: Map[Str, Str] = Map()
-        table.insert("close", "channel_close")
-        return table.get(method) ?? ""
-    }
-    ""
-}
-
-// How many arguments each of those takes. A primitive with no row here is refused by name
-// rather than built from the sentinel, which would report a call as taking -1 arguments.
-fn cc_runtime_method_arity(op: Str) -> Int {
-    let mut table: Map[Str, Int] = Map()
-    table.insert("list_push", 1)
-    table.insert("list_set", 2)
-    table.insert("list_insert", 2)
-    table.insert("channel_close", 0)
-    table.get(op) ?? NO_ARITY
-}
-
 // What a handler reads a template by. Each result is what typecheck stamped on the call,
 // so layout spells its C type; the runtime entry points take the receiver, then the index.
-fn cc_template_op(method: Str) -> Str {
-    let mut table: Map[Str, Str] = Map()
-    table.insert("parts", "template_parts")
-    table.insert("count", "template_count")
-    table.insert("type_tag", "template_type_tag")
-    table.insert("get_int", "template_get_int")
-    table.insert("get_float", "template_get_float")
-    table.insert("get_bool", "template_get_bool")
-    table.insert("get_str", "template_get_str")
-    table.get(method) ?? ""
-}
-
-fn cc_template_method_arity(op: Str) -> Int {
-    let mut table: Map[Str, Int] = Map()
-    table.insert("template_parts", 0)
-    table.insert("template_count", 0)
-    table.get(op) ?? 1
-}
-
-fn cc_template_method(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    let op = cc_template_op(method)
-    if op == "" { return cc_method_not_built(node, TyKind.Template, method) }
-    let want = cc_template_method_arity(op)
+fn cc_template_method(node: Int, obj: Int, op: Str, want: Int) -> Int ! Diag.Report {
     let written = node_args(node)
     let given = sublist_length(written)
-    if want != given { return cc_intrinsic_arity_wrong(node, TyKind.Template, method, want, given) }
+    if want != given { return cc_intrinsic_arity_wrong(node, TyKind.Template, node_method(node), want, given) }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let result = cc_local(tid, node)
@@ -4829,7 +4833,7 @@ fn cc_channel_recv(node: Int, obj: Int) -> Int ! Diag.Report {
 // passes one. What the key type decides here is only how the key ARGUMENT travels, because
 // the runtime takes every key as an address it may copy bytes out of.
 //
-// These rows are read before the impls for the same reason the intrinsic table is. The
+// These rows are read before the impls for the same reason a built-in method row is. The
 // standard library declares most of these methods on a `key: Str` parameter while
 // typecheck answers them for every key type, so a call with an Int key that reached those
 // declarations would pass an integer where the declaration says pointer, and the runtime
@@ -6245,76 +6249,7 @@ fn cc_carrier_arity_ok(node: Int, kind: TyKind, method: Str) -> Bool ! Diag.Repo
     false
 }
 
-// ── Intrinsic tables ──────────────────────────────────────────────────────
-
-// The declaration each intrinsic means, keyed on what the receiver IS and what the method
-// is called. "" for a pair this stage does not own.
-fn cc_intrinsic_callee(node: Int, kind: TyKind, method: Str) -> Str ! Diag.Report {
-    if kind == TyKind.Str { return cc_str_intrinsic(method) }
-    if kind == TyKind.Bytes { return cc_bytes_intrinsic(method) }
-    if kind == TyKind.StringBuilder { return cc_sb_intrinsic(node, method) }
-    if kind == TyKind.List { return cc_list_intrinsic(node, method) }
-    if kind == TyKind.Int || kind == TyKind.Float { return cc_num_intrinsic(kind, method) }
-    ""
-}
-
-// Rendering a number as text. This is the one numeric conversion that is not a cast: it
-// builds a string, which is a function's work and not a reinterpretation of the bits.
-//
-// `to_str` is absent although typecheck answers Str for it on an Int receiver. The spec
-// gives `to_str` to Char and to Ptr[U8], not to Int, so answering it here would build a
-// surface no section declares. It stays refused until typecheck and the spec agree.
-//
-// `display` on Int is the builtin scalar Display arm (typecheck.bl:16016) and renders the
-// same decimal text `to_string` does, so it answers through the same callee. Float/Bool/
-// Str/Char also type-check `display`, but nothing here answers them yet: each needs its
-// own callee, out of scope until asked for.
-fn cc_num_intrinsic(kind: TyKind, method: Str) -> Str {
-    if kind == TyKind.Int {
-        let mut table: Map[Str, Str] = Map()
-        table.insert("to_string", "std_num:int_to_str")
-        table.insert("display", "std_num:int_to_str")
-        return table.get(method) ?? ""
-    }
-    if kind == TyKind.Float {
-        let mut table: Map[Str, Str] = Map()
-        table.insert("to_string", "std_num:float_to_str")
-        table.insert("to_f32_checked", "std_int_conv:float_to_f32_checked")
-        return table.get(method) ?? ""
-    }
-    ""
-}
-
-// `len`, `is_empty` and `clear` are absent because real impls answer them, as they do for
-// Str; an impl method that only hands `self` to a foreign binding is called through that
-// binding (cc_forwarded_binding), so `len` still reaches list_len. `push` and `set` are
-// absent because no Blink declaration answers them; they reach cc_runtime_method instead,
-// as does `insert`. `remove` is one runtime call too, but it answers an element the slot
-// word has to be decoded into, so cc_list_remove builds it. `get`, `pop` and `contains` are absent because none of the
-// three is one call: the first two fill a carrier behind a bounds or emptiness test, and
-// the last is a scan. Each is refused under its own name in cc_list_not_built.
-//
-// `count` answers the same declaration `len` does -- Sized's `.len()` and the List surface's
-// `.count()` name the same length, so both rows point at list_len. `chain` appends its
-// argument list the same way `append` does, so both point at list_concat; nothing here
-// distinguishes "append mutates its receiver, chain does not" -- that split already lives
-// in lib/std/list.bl's own two declarations, both redirected to the one runtime call.
-// `join` is the one row whose callee is not a static string: its target depends on the
-// list's own element type, so the table holds a sentinel for it and cc_list_join_callee is
-// asked only once that sentinel comes back.
-fn cc_list_intrinsic(node: Int, method: Str) -> Str ! Diag.Report {
-    let m = tc_list_generic_module()
-    let mut table: Map[Str, Str] = Map()
-    table.insert("append", "{m}:list_concat")
-    table.insert("slice", "{m}:list_slice")
-    table.insert("count", "{m}:list_len")
-    table.insert("capacity", "{m}:list_capacity")
-    table.insert("chain", "{m}:list_concat")
-    table.insert("join", "__join__")
-    let row = table.get(method) ?? ""
-    if row == "__join__" { return cc_list_join_callee(node) }
-    row
-}
+// ── List by-hand methods ──────────────────────────────────────────────────
 
 fn cc_is_list_take(method: Str) -> Bool {
     let mut table: Map[Str, Bool] = Map()
@@ -6376,109 +6311,16 @@ fn cc_list_take(node: Int, obj: Int) -> Int ! Diag.Report {
 // Typecheck rejects the rest at the call site but its check fails open on a type variable,
 // so a generic body reaches this stage with whatever element it carries. Following a slot
 // that holds something other than a string pointer is a read of an arbitrary address.
-fn cc_list_join_callee(node: Int) -> Str ! Diag.Report {
+fn cc_join_element_is_str(node: Int) -> Bool ! Diag.Report {
     let container = tid_of_node(node_obj(node))
-    if container < 0 { return ROW_REFUSED }
+    if container < 0 { return false }
     let elem = child_tid(container, Slot.Inner1)
-    if elem < 0 { return ROW_REFUSED }
-    if cc_kind(elem) == TyKind.Str { return "std_str:str_join" }
-    cc_join_element_not_str(node, elem)
-    ROW_REFUSED
-}
-
-// `len` and `is_empty` are absent on purpose: a real `impl Sized for Str` answers both,
-// and this table declining is what lets the impl path answer them. That path calls `len`
-// through the binding its body forwards to (cc_forwarded_binding), not through a row here.
-// `to_int` keeps the lax scanner; `parse_int` and `parse_float` answer a Result. `as_cstr` is absent because no stdlib function answers
-// it: the copy it hands back is a direct runtime call this stage builds itself
-// (cc_str_as_cstr), read before the impls the same way this table is.
-fn cc_str_intrinsic(method: Str) -> Str {
-    if method == "byte_len" { return "std_str:str_len" }
-    if method == "byte_at" { return "std_str:str_char_at" }
-    if method == "char_at" { return "std_str:str_char_at_opt" }
-    if method == "contains" { return "std_str:str_contains" }
-    if method == "starts_with" { return "std_str:str_starts_with" }
-    if method == "ends_with" { return "std_str:str_ends_with" }
-    if method == "index_of" { return "std_str:str_cp_index_of" }
-    if method == "substring" { return "std_str:str_cp_substring" }
-    if method == "byte_slice" { return "std_str:str_byte_slice" }
-    if method == "byte_index_of" { return "std_str:str_byte_index_of" }
-    if method == "concat" { return "std_str:str_concat" }
-    if method == "trim" { return "std_str:str_trim" }
-    if method == "trim_left" { return "std_str:str_trim_left" }
-    if method == "trim_right" { return "std_str:str_trim_right" }
-    if method == "to_upper" { return "std_str:str_to_upper" }
-    if method == "to_lower" { return "std_str:str_to_lower" }
-    if method == "replace" { return "std_str:str_replace" }
-    if method == "split" { return "std_str:str_split" }
-    if method == "lines" { return "std_str:str_lines" }
-    if method == "to_int" { return "std_num:parse_int" }
-    if method == "parse_int" { return "std_num:str_parse_int" }
-    if method == "parse_float" { return "std_num:str_parse_float" }
-    ""
-}
-
-// `get` reads through the checked wrapper rather than the raw binding beside it, because
-// the method answers an Option and the raw binding answers a bare Int. `with_ptr` is
-// absent because its body is inlined at the call site (cc_bytes_with_ptr), never turned
-// into one runtime call. `len` and `is_empty` are answered by a real impl, as they are
-// for Str.
-fn cc_bytes_intrinsic(method: Str) -> Str {
-    if method == "get" { return "std_bytes:bytes_get_opt" }
-    if method == "push" { return "std_bytes:bytes_push" }
-    if method == "set" { return "std_bytes:bytes_set" }
-    if method == "slice" { return "std_bytes:bytes_slice" }
-    if method == "concat" { return "std_bytes:bytes_concat" }
-    if method == "to_hex" { return "std_bytes:bytes_to_hex" }
-    if method == "to_str" { return "std_bytes:bytes_to_str_result" }
-    if cc_bytes_offset_method(method) { return "std_bytes:bytes_{method}" }
-    ""
-}
-
-// The three Bytes offset families, each declared under the method's own name. The names
-// are written out rather than matched by prefix and width: typecheck names exactly these
-// and no others, and a rule that admits more than a list admits cannot be held level
-// with the list as either side grows.
-fn cc_bytes_offset_method(method: Str) -> Bool {
-    if cc_bytes_read_method(method) { return true }
-    if cc_bytes_write_method(method) { return true }
-    cc_bytes_set_method(method)
-}
-
-fn cc_bytes_read_method(method: Str) -> Bool {
-    if method == "read_u16_be" || method == "read_u32_be" || method == "read_i32_be" || method == "read_i64_be" { return true }
-    if method == "read_u16_le" || method == "read_u32_le" || method == "read_i32_le" || method == "read_i64_le" { return true }
+    if elem < 0 { return false }
+    if cc_kind(elem) == TyKind.Str { return true }
+    let _refused = cc_join_element_not_str(node, elem)
     false
 }
 
-fn cc_bytes_write_method(method: Str) -> Bool {
-    if method == "write_u16_be" || method == "write_u32_be" || method == "write_i32_be" || method == "write_i64_be" { return true }
-    if method == "write_u16_le" || method == "write_u32_le" || method == "write_i32_le" || method == "write_i64_le" { return true }
-    false
-}
-
-fn cc_bytes_set_method(method: Str) -> Bool {
-    if method == "set_u16_be" || method == "set_u32_be" || method == "set_u64_be" { return true }
-    if method == "set_i16_be" || method == "set_i32_be" || method == "set_i64_be" { return true }
-    if method == "set_u16_le" || method == "set_u32_le" || method == "set_u64_le" { return true }
-    if method == "set_i16_le" || method == "set_i32_le" || method == "set_i64_le" { return true }
-    false
-}
-
-// `write_char` is absent from this table: its binding takes a Str where the method takes
-// a Char, so the call needs a conversion between the two and is not one plain redirect --
-// `cc_sb_write_by_hand` builds it instead. `len` and `is_empty` are answered by a
-// real impl, as they are for Str.
-fn cc_sb_intrinsic(node: Int, method: Str) -> Str ! Diag.Report {
-    if method == "write" { return cc_sb_write_callee(node) }
-    if method == "to_str" { return "std_sb:sb_to_str" }
-    if method == "capacity" { return "std_sb:sb_capacity" }
-    if method == "clear" { return "std_sb:sb_clear" }
-    ""
-}
-
-// `write` reaches this only for an argument no scalar binding takes: `cc_sb_intrinsic`
-// answers the scalar writes first.
 fn cc_is_sb_write_by_hand(kind: TyKind, method: Str) -> Bool {
     if kind != TyKind.StringBuilder { return false }
     let mut table: Map[Str, Bool] = Map()
@@ -6487,16 +6329,21 @@ fn cc_is_sb_write_by_hand(kind: TyKind, method: Str) -> Bool {
     table.get(method) ?? false
 }
 
-// The two writes built by hand, not through `lower_intrinsic_method`, because that path
-// lowers the written argument exactly as the call spells it and here it is not the type the
-// callee wants. `write_char` converts its Char through the same runtime helper Char
+// The two writes built by hand. `lower_intrinsic_method` lowers the written argument exactly
+// as the call spells it, which fits only a scalar binding: for any other argument it is not
+// the type the callee wants. `write_char` converts its Char through the same runtime helper Char
 // interpolation reaches. `write` of a Display value that no scalar binding takes (a sized
 // int, a tuple, or a struct or enum with a Display impl) renders it with the hole renderer
 // an interpolation uses, so `sb.write(x)` and `sb.write("{x}")` write the same text. Each
-// then hands `sb_write` the Str it now is.
+// then hands `sb_write` the Str it now is. A `write` of a value a scalar binding takes calls
+// that binding with the value as written.
 fn cc_sb_write_by_hand(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.StringBuilder, method, 1, given) }
+    if method == "write" {
+        let binding = cc_sb_write_callee(node)
+        if binding != "" { return lower_intrinsic_method(node, obj, TyKind.StringBuilder, method, "std_sb", binding) }
+    }
     let decl = cc_stdlib_fn_named(node, "std_sb", "sb_write")
     if decl == DECL_REFUSED { return -1 }
     if decl < 0 { return cc_intrinsic_undeclared(node, TyKind.StringBuilder, method, "std_sb", "sb_write") }
@@ -6536,21 +6383,19 @@ fn cc_sb_write_by_hand(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
     ir_call_direct(tid, node, rec.c_spelling, symbol, rec.slot_form, args)
 }
 
-// Which of the four write bindings a `write` of a scalar means. `write` takes any Display
-// value, so this is the only row keyed on an argument rather than on the method name. Each
-// binding takes one type and no other, so naming the wrong one hands the C compiler a value
-// of a type its parameter cannot hold. Any other type answers "", and `cc_sb_write_by_hand`
-// builds the call.
+// Which of the four write bindings of `std_sb` a `write` of a scalar means. `write` takes any
+// Display value, so this is the only row keyed on an argument rather than on the method.
+// Each binding takes one type and no other, so naming the wrong one hands the C compiler a
+// value of a type its parameter cannot hold. Any other type answers "", and
+// `cc_sb_write_by_hand` renders it first.
 fn cc_sb_write_callee(node: Int) -> Str ! Diag.Report {
-    let args = node_args(node)
-    if sublist_length(args) != 1 { return "std_sb:sb_write" }
-    let arg_tid = tid_of_node(sublist_get(args, 0))
-    if arg_tid < 0 { return "std_sb:sb_write" }
+    let arg_tid = tid_of_node(sublist_get(node_args(node), 0))
+    if arg_tid < 0 { return "sb_write" }
     let k = cc_kind(arg_tid)
-    if k == TyKind.Int { return "std_sb:sb_write_int" }
-    if k == TyKind.Float { return "std_sb:sb_write_float" }
-    if k == TyKind.Bool { return "std_sb:sb_write_bool" }
-    if k == TyKind.Str { return "std_sb:sb_write" }
+    if k == TyKind.Int { return "sb_write_int" }
+    if k == TyKind.Float { return "sb_write_float" }
+    if k == TyKind.Bool { return "sb_write_bool" }
+    if k == TyKind.Str { return "sb_write" }
     ""
 }
 
@@ -6591,15 +6436,6 @@ pub fn cg_call_stdlib_symbol(node: Int, module: Str, name: Str) -> Str ! State, 
         return ""
     }
     cc_call_symbol(node, decl, c_fn_decl_name(decl))
-}
-
-// A row that does not spell a module and a name. Every row is written in this file, so
-// this is a row written wrongly rather than anything a program can reach.
-fn cc_intrinsic_row_malformed(node: Int, row: Str) -> Int ! Diag.Report {
-    diag_ice_at("IntrinsicRowMalformed", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "the intrinsic row `{row}` does not name a module and a function", node,
-        "every row is written as `module:function`; this one is not")
-    DECL_REFUSED
 }
 
 // A pair the table owns whose declaration is not in the program. The stdlib is registered
@@ -6674,7 +6510,7 @@ fn cc_is_list_scan(method: Str) -> Bool {
     table.get(method) ?? false
 }
 
-// The std generic a built-in method stands for (tc_stdlib_route), under the instance mono
+// The std generic a built-in method stands for (its row of the built-in method table), under the instance mono
 // registered for this call site. The receiver is the generic's first parameter. The search is
 // over the one module the generic is declared in: a program is free to write its own fn under
 // the name, and the method must keep meaning the standard library's.
@@ -6713,15 +6549,6 @@ fn cc_join_element_not_str(node: Int, elem_tid: Int) -> Int ! Diag.Report {
     diag_ice_at("JoinElementNotStr", CODEGEN_STAGE_NOT_BUILT,
         "joining a List of {tk_name(cc_kind(elem_tid))} has no lowering here", node,
         "only a List of Str reaches str_join; any other element needs its own conversion first")
-    -1
-}
-
-// A runtime primitive named by the method table with no row in the arity table. The two
-// are kept in step by hand, so the gap is reported rather than read as an argument count.
-fn cc_runtime_arity_unrecorded(node: Int, kind: TyKind, method: Str, op: Str) -> Int ! Diag.Report {
-    diag_ice_at("RuntimeMethodArityUnrecorded", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{tk_name(kind)}.{method}` names primitive `{op}`, which records no argument count",
-        node, "every primitive the method table names has to have a row in the arity table")
     -1
 }
 

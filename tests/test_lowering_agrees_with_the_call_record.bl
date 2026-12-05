@@ -16,9 +16,12 @@ import typecheck.{
     tc_call_kind, tc_call_kind_plant, tc_head_role, tc_head_role_plant, tc_receiver_role,
     tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl, tc_ident_binder_plant, tk_name,
     tc_global_read_plant, tc_global_read_forget, tc_call_kind_forget, tc_head_role_forget, tc_ident_binder_forget,
+    tc_builtin_method_plant, tc_builtin_method_forget, TyKind, desugar_sealed_ops_calls,
 }
 import diagnostics.{Diag}
-import builtin_methods.{builtin_method_row}
+import builtin_methods.{builtin_method_row, builtin_method_index}
+import ir.{ir_c_name}
+import compile_test_helpers
 
 fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
     if got != want { io.println("FAIL: {label}: got {got} want {want}") }
@@ -85,11 +88,15 @@ fn main() { io.println("{zq_main()}") }
 "#
 }
 
+// A build rewrites each sealed ops qualified call into its method call before mono
+// (check_pipeline.bl), and the probe compile stops at typecheck, so the probe runs the rewrite
+// itself to lower the shape a build lowers.
 fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
     env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
     with handler Diag {} {
         let path = "build/{name}.bl"
         let program = cg_probe_compile(path, src)
+        desugar_sealed_ops_calls(program)
         run_mono(program)
         layout_reset()
         cname_reset()
@@ -413,6 +420,221 @@ fn main() { io.println("{zq_main()}") }
         assert_eq_text("List.is_empty through an alias", builtin_row_of("is_empty"), "List.is_empty")
         assert_eq(lower_checked(program), 0)
     }
+}
+
+// Lowering builds a built-in method call from the row the record names, not from the
+// method's spelling: a call recorded at another row of the same arity and result calls that
+// row's function. The planted calls are a std fn, a std impl and a runtime store. A std impl
+// row is not planted: its impl method is found by the call's own name, so a call of another
+// name has no method in that impl.
+fn src_planted_rows() -> Str {
+    #"fn main() {
+    let s = "Ab"
+    let low = s.to_lower()
+    let up = s.to_upper()
+    let n = s.len()
+    let bn = s.byte_len()
+    let mut xs: List[Int] = [1, 2]
+    let at = xs.set(0, 3)
+    let put = xs.insert(0, 4)
+}
+"#
+}
+
+fn row_index(recv: TyKind, name: Str) -> Int ! IO.Print {
+    match builtin_method_index(recv, name) {
+        Some(i) => i
+        None => {
+            io.println("FAIL: no row for {tk_name(recv)}.{name}")
+            assert(false)
+            -1
+        }
+    }
+}
+
+test "a built-in method call is built from the row its record names" {
+    with handler Diag {} {
+        probe("call_record_planted_row", src_planted_rows())
+        let pairs = [("low", "up", TyKind.Str, "to_upper"), ("n", "bn", TyKind.Str, "byte_len"), ("at", "put", TyKind.List, "insert")]
+        for p in pairs {
+            let (planted, model, recv, row_name) = p
+            let want = ir_c_name(lower_expr(rhs_of(model)))
+            let own = ir_c_name(lower_expr(rhs_of(planted)))
+            assert(want != "")
+            assert(own != want)
+            tc_builtin_method_plant(rhs_of(planted), row_index(recv, row_name))
+            assert_eq_text("{planted} built as {row_name}", ir_c_name(lower_expr(rhs_of(planted))), want)
+        }
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+    }
+}
+
+test "a built-in method call whose row index was removed is an incomplete record" {
+    with handler Diag {} {
+        probe("call_record_forgotten_row", src_planted_rows())
+        tc_builtin_method_forget(rhs_of("low"))
+        let _ = lower_expr(rhs_of("low"))
+        assert_eq(incomplete(), 1)
+    }
+}
+
+// A built-in method called through a bound on a type parameter has no row to record: the
+// receiver has no built-in kind until an instance gives it one. Each instance still builds
+// the call, and no record is missing.
+fn src_bound_display() -> Str {
+    #"fn zq_show[T: Display](x: T) -> Str { x.display() }
+
+fn main() {
+    io.println(zq_show(3))
+    io.println(zq_show(2.5))
+    io.println(zq_show(true))
+}
+"#
+}
+
+fn src_bound_sized() -> Str {
+    #"fn zq_size[T: Sized](x: T) -> Int { x.len() }
+
+fn main() {
+    io.println("{zq_size("abc")}")
+    io.println("{zq_size([1, 2])}")
+}
+"#
+}
+
+test "a built-in method called through a bound on a type parameter builds at each instance" {
+    with handler Codegen {}, handler Diag {} {
+        let shown = build_probe("call_record_bound_display_probe", src_bound_display())
+        lower_with_checks(shown)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+        let sized = build_probe("call_record_bound_sized_probe", src_bound_sized())
+        lower_with_checks(sized)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let display_run = compile_test_helpers.compile_and_run(src_bound_display(), "call_record_bound_display_run")
+    assert_eq(display_run.exit_code, 0)
+    assert_eq_text("bound display output", display_run.out, "3\n2.5\ntrue\n")
+    let sized_run = compile_test_helpers.compile_and_run(src_bound_sized(), "call_record_bound_sized_run")
+    assert_eq(sized_run.exit_code, 0)
+    assert_eq_text("bound len output", sized_run.out, "3\n2\n")
+}
+
+// A sealed trait's qualified call `StrOps.byte_len(s)` is the call `s.byte_len()`: its
+// receiver is the first argument, not the trait name, so the record must read the argument.
+fn src_sealed_qualified_calls() -> Str {
+    #"fn zq_g[T: Sized](x: T) -> Int { Sized.len(x) }
+
+fn main() {
+    let s = "abc"
+    let xs: List[Str] = ["a", "b"]
+    let mut m: Map[Str, Int] = Map.new()
+    m.insert("k", 1)
+    io.println("{StrOps.byte_len(s)}")
+    io.println("{Sized.len(s)}")
+    let n = Sized.len(xs)
+    io.println("{n}")
+    io.println(Joinable.join(xs, ","))
+    io.println("{MapOps.entries(m).len()}")
+    let mut open = []
+    let k = Sized.len(open)
+    open.push(1)
+    io.println("{k} {zq_g("abc")} {zq_g([1, 2])}")
+}
+"#
+}
+
+// A sealed trait's method named as a value calls the method on the value's argument.
+fn src_sealed_method_values() -> Str {
+    #"fn main() {
+    let ns = ["ab", "c"].map(Sized.len)
+    let es = [[1], []].map(Sized.is_empty)
+    let h: fn(Str) -> Int = Sized.len
+    io.println("{ns.len()} {ns.get(0).unwrap()} {es.get(1).unwrap()} {h("abcd")}")
+}
+"#
+}
+
+test "a built-in method reached through a sealed trait builds from its record" {
+    with handler Codegen {}, handler Diag {} {
+        let calls = build_probe("call_record_sealed_qualified_probe", src_sealed_qualified_calls())
+        lower_with_checks(calls)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+        let values = build_probe("call_record_sealed_value_probe", src_sealed_method_values())
+        lower_with_checks(values)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let calls_run = compile_test_helpers.compile_and_run(src_sealed_qualified_calls(), "call_record_sealed_qualified_run")
+    assert_eq(calls_run.exit_code, 0)
+    assert_eq_text("sealed qualified output", calls_run.out, "3\n3\n2\na,b\n1\n0 3 2\n")
+    let values_run = compile_test_helpers.compile_and_run(src_sealed_method_values(), "call_record_sealed_value_run")
+    assert_eq(values_run.exit_code, 0)
+    assert_eq_text("sealed value output", values_run.out, "2 2 true 4\n")
+}
+
+// The rows the decl slots of the method calls of this name on the local `zq_s` record, in
+// source order. A qualified call's receiver is its object once the probe rewrites it.
+fn builtin_rows_of_calls(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < node_count() {
+        let on_probe_local = node_kind(i) == NodeKind.MethodCall && node_obj(i) >= 0 && node_kind(node_obj(i)) == NodeKind.Ident && node_name(node_obj(i)) == "zq_s"
+        if on_probe_local && node_method(i) == name {
+            out.push(match tc_decl_of(i) {
+                Some(Decl.Builtin(r)) => "{r}"
+                Some(Decl.Node(_)) => "Node"
+                Some(Decl.Binder(_)) => "Binder"
+                None => "none"
+            })
+        }
+        i = i + 1
+    }
+    out
+}
+
+test "a sealed trait's qualified call records the row of its method-call spelling" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("call_record_sealed_same_row_probe", #"fn main() {
+    let zq_s = "abc"
+    let a = Sized.len(zq_s)
+    let b = zq_s.len()
+    let c = StrOps.byte_len(zq_s)
+    let d = zq_s.byte_len()
+    io.println("{a} {b} {c} {d}")
+}
+"#)
+        let len_row = "{row_index(TyKind.Str, "len")}"
+        let byte_len_row = "{row_index(TyKind.Str, "byte_len")}"
+        assert_eq_text("Sized.len(s) and s.len()", builtin_rows_of_calls("len").join(" "), "{len_row} {len_row}")
+        assert_eq_text("StrOps.byte_len(s) and s.byte_len()", builtin_rows_of_calls("byte_len").join(" "), "{byte_len_row} {byte_len_row}")
+    }
+}
+
+// Both sealed shapes in one program, for the per-module build path.
+fn src_sealed_both_shapes() -> Str {
+    #"fn main() {
+    let s = "abc"
+    let xs: List[Str] = ["a", "b"]
+    io.println("{StrOps.byte_len(s)} {Sized.len(xs)} {Joinable.join(xs, ",")}")
+    let ns = ["ab", "c"].map(Sized.len)
+    io.println("{ns.get(0).unwrap()}")
+}
+"#
+}
+
+test "a sealed trait's qualified call and method value build and run on the per-module path" {
+    let dir = "{compile_test_helpers.scratch_root()}/call_record_sealed_per_module"
+    let _ = process.run("sh", ["-c", "rm -rf {dir} && mkdir -p {dir}"]).unwrap()
+    fs.write("{dir}/x.bl", src_sealed_both_shapes()).unwrap()
+    let clear = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let r = process.run("sh", ["-c", "B=$(pwd)/build/blink; cd {dir} && {clear} timeout 120 $B run --per-module x.bl < /dev/null"]).unwrap()
+    let _ = process.run("sh", ["-c", "rm -rf {dir}"]).unwrap()
+    if !r.success() { io.println("FAIL: per-module run: {r.err_out}") }
+    assert(r.success())
+    assert_eq_text("per-module output", r.out, "3 2 a,b\n2\n")
 }
 
 // Every shape of local binder the lowering binds: a parameter, a `let`, a `let mut` a closure
