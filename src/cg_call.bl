@@ -29,10 +29,10 @@ import builtin_effects.{env_op_names, is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, builtin_method_row, builtin_method_of, builtin_place_method_index}
 import typecheck.{
     TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
-    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
+    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
-    tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner, tc_is_derived_bound_call,
+    tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
     tc_evar_field_slots, tc_evfield_name, tc_evfield_tid, tc_member_tid_at_instance,
     tc_struct_field_slots, tc_sfield_name, get_struct_field_tid,
@@ -2230,11 +2230,12 @@ pub fn lower_method_value(node: Int, trait_name: Str) -> Int ! State, Diag.Repor
         return cg_eff_lower_inlined_method_value(node, trait_name, method)
     }
     match cc_std_trait_named(trait_name, method) {
-        Some(id) => { if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, trait_name, method, recv_tid, id) } }
+        Some(id) => {
+            if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, trait_name, method, recv_tid, id) }
+            if tc_type_derives(recv_tid, id) { return cg_eff_lower_fn_value(node, -1, cc_derived_symbol(recv_tid, id), false) }
+        }
         None => {}
     }
-    let derived = cc_derived_method_symbol(recv_tid, method)
-    if derived != "" { return cg_eff_lower_fn_value(node, -1, derived, false) }
     cc_trait_impl_not_found(node, trait_name, method, recv_tid)
 }
 
@@ -3477,11 +3478,12 @@ fn lower_trait_qualified_call(node: Int, obj: Int) -> Int ! Diag.Report {
     if cc_is_display_display(trait_name, method) && cc_is_scalar_display_kind(kind) { return cc_scalar_display(node, recv, kind) }
     // A std trait answered by the compiler's own impl or by a derive, as `recv.method(..)` is.
     match cc_recorded_std_trait(node) {
-        Some(id) => { if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method(node, recv, tc_arg_value_at(args, 1), recv_tid, id) } }
+        Some(id) => {
+            if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method(node, recv, tc_arg_value_at(args, 1), recv_tid, id) }
+            return cc_derived_call(node, NO_RECEIVER, recv_tid, id)
+        }
         None => {}
     }
-    let derived = cc_derived_method_symbol(recv_tid, method)
-    if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
     cc_trait_impl_not_found(node, trait_name, method, recv_tid)
 }
 
@@ -3493,7 +3495,14 @@ fn lower_tparam_static_call(node: Int) -> Int ! Diag.Report {
     let method = node_method(node)
     let owner_tid = tid_in_instance(current_inst(), tc_tparam_head_tid(node))
     if owner_tid < 0 { return -1 }
-    if tc_is_derived_bound_call(node) { return cc_derived_bound_static_call(node, owner_tid, method) }
+    match tc_derived_member(node) {
+        Some(DerivedMember.FromJson) => { return cc_derived_bound_static_call(node, owner_tid, method) }
+        Some(DerivedMember.ToJson) => {
+            cg_record_incomplete(node, "typecheck recorded this static call through a bound as a derived to_json, which takes a value")
+            return -1
+        }
+        None => {}
+    }
     let trait_name = tc_call_trait(node) ?? ""
     if tc_is_conversion_trait(trait_name) { return cc_conversion_call(node, tc_type_str(owner_tid), method) }
     let im = cc_impl_for(node, owner_tid, trait_name)
@@ -4310,7 +4319,7 @@ fn cc_std_impl_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, module: Str
             "the built-in method table and the standard library have to name the same impl")
         return -1
     }
-    cc_check_reach(node, cc_impl_arm(node, im, node_method(node)))
+    cc_check_reach(node, cc_impl_arm(node, im, recv_tid, node_method(node)))
     cc_call_impl_method(node, obj, kind, im)
 }
 
@@ -4418,7 +4427,7 @@ fn lower_value_method_rows(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mna
 fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
     let im = cc_impl_with_method(node, recv_tid, mname)
     if im == IMPL_REFUSED { return -1 }
-    cc_check_reach(node, cc_impl_arm(node, im, mname))
+    cc_check_reach(node, cc_impl_arm(node, im, recv_tid, mname))
     if im < 0 {
         // A hand-written impl method (above) always wins. Below that, in the same order typecheck
         // resolves a struct/enum method call: the sealed Display
@@ -4428,9 +4437,14 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
         if cc_is_sealed_display(trait_display, mname, kind) { return lower_display_call(obj) }
         if mname == method_display && cc_is_scalar_display_kind(kind) { return cc_scalar_display(node, obj, kind) }
         if cc_records_mirror_conversion(node) { return cc_into_call(node, obj, recv_tid) }
-        let derived = cc_derived_method_symbol(recv_tid, mname)
-        if derived != "" { return cc_build_call(node, derived, obj, CallForm.Declared, false) }
-        if tc_builtin_to_json(recv_tid, mname) { return cc_builtin_to_json(node, obj, recv_tid) }
+        match cc_recorded_std_trait(node) {
+            Some(id) => { return cc_derived_call(node, obj, recv_tid, id) }
+            None => {}
+        }
+        match tc_derived_member(node) {
+            Some(m) => { return cc_derived_member_call(node, obj, recv_tid, m) }
+            None => {}
+        }
         let nominal = cc_nominal_method_decl(node, recv_tid)
         if nominal >= 0 { return cc_call_nominal_decl(node, obj, kind, mname, nominal) }
         return cc_intrinsic_not_built(node, kind, mname)
@@ -4584,47 +4598,48 @@ fn cc_clone_is_copy(node: Int, tid: Int) -> Int ! Diag.Report {
     CLONE_COPIES
 }
 
-// The built-in methods on a scalar receiver: a cast, wrapping arithmetic, a comparison,
-// min and max, and a Float's bits. The two functions read the rows in the same order.
-// A method call with no declared impl to answer it may still be one a derive answers: a
-// derive writes its C body straight from the type decl (src/cg_derive.bl), under its own
-// symbol, and registers no impl block for cc_impl_with_method to have found. Clone, Debug
-// and Eq are the derived methods reachable through a plain `.method()` call; cmp is reached
-// only through an ordering operator today, and Eq is also reached through the `==`/`!=`
-// desugar (cc_equality_symbol), which answers the same symbol this does. "" is answered for
-// every other name so the ordinary "not built" refusal still fires for a receiver with no
-// such method.
-fn cc_derived_method_symbol(recv_tid: Int, mname: Str) -> Str {
-    let decl = tc_tid_decl_node(recv_tid)
-    if decl < 0 { return "" }
-    if mname == "clone" {
-        if !decl_has_derive(decl, "Clone") { return "" }
-        return c_derived_method_symbol(recv_tid, "clone")
+// Step 4 of the owner order, after the user trait, the compiler and a written impl: the method
+// the derive of the receiver's declaration made for the std trait method `id`. A derive writes
+// its C body straight from the type decl (src/cg_derive.bl) and registers no impl block, so no
+// impl lookup finds it. A call with no derive to run here is an incomplete record, as typecheck
+// accepted it only where one of the four owners answers.
+fn cc_derived_call(node: Int, obj: Int, recv_tid: Int, id: StdTraitMethod) -> Int ! Diag.Report {
+    if !tc_type_derives(recv_tid, id) {
+        cg_record_incomplete(node, "typecheck recorded this call at a std trait method that no impl, derive or compiler answer runs at `{tc_type_str(recv_tid)}`")
+        return -1
     }
-    if mname == "debug" {
-        if !decl_has_derive(decl, "Debug") { return "" }
-        return c_derived_method_symbol(recv_tid, "debug")
-    }
-    if mname == "eq" {
-        if !cc_derives_equality(decl) { return "" }
-        return c_derived_method_symbol(recv_tid, "eq")
-    }
-    if mname == "to_json" {
-        if !decl_has_derive(decl, "Serialize") { return "" }
-        return c_derived_method_symbol(recv_tid, "to_json")
-    }
-    if mname == method_cmp {
-        if !decl_has_derive(decl, trait_ord) { return "" }
-        return c_derived_method_symbol(recv_tid, method_cmp)
-    }
-    if mname == "hash" {
-        if !decl_has_derive(decl, "Hash") { return "" }
-        return c_derived_method_symbol(recv_tid, "hash")
-    }
-    ""
+    cc_build_call(node, cc_derived_symbol(recv_tid, id), obj, CallForm.Declared, false)
 }
 
-// The static twin of cc_derived_method_symbol: a derived from_json is called on the type,
+// The C function the derive made for the std trait method `id` over `recv_tid`.
+fn cc_derived_symbol(recv_tid: Int, id: StdTraitMethod) -> Str ! State {
+    let method = match id {
+        StdTraitMethod.Clone => "clone"
+        StdTraitMethod.Debug => "debug"
+        StdTraitMethod.Hash => "hash"
+        StdTraitMethod.Eq => method_eq
+        StdTraitMethod.Cmp => method_cmp
+    }
+    c_derived_method_symbol(recv_tid, method)
+}
+
+// A derived member no trait declares, on a value. The compiler answers to_json for a type in
+// the closed list of §3.6.2; a struct or enum runs its derive.
+fn cc_derived_member_call(node: Int, obj: Int, recv_tid: Int, m: DerivedMember) -> Int ! Diag.Report {
+    match m {
+        DerivedMember.ToJson => {
+            if tc_builtin_to_json(recv_tid) { return cc_builtin_to_json(node, obj, recv_tid) }
+            if tc_type_derives_member(recv_tid, m) { return cc_build_call(node, c_derived_method_symbol(recv_tid, "to_json"), obj, CallForm.Declared, false) }
+            cg_record_incomplete(node, "typecheck recorded this call as a derived to_json, which neither the compiler nor a derive answers at `{tc_type_str(recv_tid)}`")
+        }
+        DerivedMember.FromJson => {
+            cg_record_incomplete(node, "typecheck recorded this method call as a derived from_json, which is called on the type")
+        }
+    }
+    -1
+}
+
+// The static twin of cc_derived_member_call: a derived from_json is called on the type,
 // not on a value, and has no impl block for the static rungs above to find. No receiver
 // names the instance, so the type the call builds does: the ok arm of its Result, which
 // mono has made concrete for a generic declaration.
@@ -6512,6 +6527,7 @@ type LowerArm {
     StdImplMethod
     ImplDecl
     ImplFallback
+    DerivedMethod
     ClosureCall
     FreeCall
     VariantCall
@@ -6533,6 +6549,7 @@ fn lower_arm_name(arm: LowerArm) -> Str {
         LowerArm.StdImplMethod => "std impl method"
         LowerArm.ImplDecl => "method of the recorded impl"
         LowerArm.ImplFallback => "method with no impl"
+        LowerArm.DerivedMethod => "method a derive made"
         LowerArm.ClosureCall => "call through a value"
         LowerArm.FreeCall => "fn call"
         LowerArm.VariantCall => "variant constructor"
@@ -6556,6 +6573,9 @@ fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
         LowerArm.StdImplMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinRecvImpl || k == CallReach.BuiltinMethod
         LowerArm.ImplDecl => k == CallReach.Fn
         LowerArm.ImplFallback => k == CallReach.BuiltinMethod || k == CallReach.Derived || k == CallReach.Fn || k == CallReach.Value
+        // A derive answers a std trait method as an impl would, dotted, through a bound, or for
+        // a member no trait declares.
+        LowerArm.DerivedMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.Derived
         LowerArm.ClosureCall => k == CallReach.Value || k == CallReach.LetValue
         LowerArm.FreeCall => k == CallReach.Fn
         LowerArm.VariantCall => k == CallReach.Variant
@@ -6570,9 +6590,19 @@ fn lower_arm_takes_instance_of_bound(arm: LowerArm) -> Bool {
 }
 
 // A call typecheck recorded at the impl's own method reaches a declaration, a plain fn; one
-// recorded at the trait's method, or at none, reaches the impl through its trait.
-fn cc_impl_arm(node: Int, im: Int, mname: Str) -> LowerArm {
-    if im < 0 { return LowerArm.ImplFallback }
+// recorded at the trait's method, or at none, reaches the impl through its trait. With no impl,
+// a derive of the receiver's declaration answers a call its record names a derived method for.
+fn cc_impl_arm(node: Int, im: Int, recv_tid: Int, mname: Str) -> LowerArm {
+    if im < 0 {
+        let derives = match cc_recorded_std_trait(node) {
+            Some(id) => tc_type_derives(recv_tid, id)
+            None => match tc_derived_member(node) {
+                Some(m) => tc_type_derives_member(recv_tid, m)
+                None => false
+            }
+        }
+        return if derives { LowerArm.DerivedMethod } else { LowerArm.ImplFallback }
+    }
     let at = cc_method_index(im, mname)
     if at >= 0 && sublist_get(node_methods(im), at) == tc_call_decl_node(node) { return LowerArm.ImplDecl }
     if tc_decl_in_std(im) { return LowerArm.StdImplMethod }

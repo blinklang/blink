@@ -18,7 +18,7 @@ import typecheck.{
     tc_verify_record, tc_call_reach_name, tc_receiver_name, CallReach, Receiver, tc_decl_of, Decl, tc_ident_binder_plant, tk_name,
     tc_global_read_plant, tc_global_read_forget, tc_call_kind_forget, tc_head_role_forget, tc_ident_binder_forget,
     tc_builtin_method_plant, tc_builtin_method_forget, TyKind, desugar_sealed_ops_calls,
-    tc_call_decl_plant, tc_call_decl_node, tc_trait_method_decl,
+    tc_call_decl_plant, tc_call_decl_node, tc_trait_method_decl, tc_derived_member, tc_derived_member_plant, DerivedMember,
 }
 import diagnostics.{Diag}
 import builtin_methods.{builtin_method_row, builtin_method_index, builtin_method_count, builtin_place_method_index, builtin_recv_name, BuiltinMethodRow, BuiltinRecv}
@@ -128,12 +128,7 @@ fn call_named(name: Str) -> Int ! IO.Print {
     -1
 }
 
-fn kind_of(name: Str) -> Str ! IO.Print {
-    match tc_call_kind(call_named(name)) {
-        Some(k) => tc_call_reach_name(k)
-        None => "none"
-    }
-}
+fn kind_of(name: Str) -> Str ! IO.Print { kind_at(call_named(name)) }
 
 // The arm of the decl slot, as the variant name, so a row can say which kind of thing it names.
 fn decl_arm_of(name: Str) -> Str ! IO.Print { decl_arm_of_read(call_named(name)) }
@@ -1362,6 +1357,212 @@ test "a std trait method call is built from the trait method its record names" {
         assert_eq_text("eq built as cmp", ir_shape(lower_expr(rhs_of("e"))), want)
         assert_eq(incomplete(), 0)
     }
+}
+
+// A built-in method's name on a receiver of no type yet says nothing about the type a later use
+// fills: here a user trait answers `len` and `is_empty`, and Str answers `contains`.
+fn src_late_receiver_names() -> Str {
+    #"trait Sz { fn len(self) -> Int }
+
+type S { a: Int }
+
+impl Sz for S {
+    fn len(self) -> Int { self.a * 7 }
+}
+
+fn main() {
+    let mut l = []
+    let mut n = 0
+    for _ in 0..2 {
+        if l.len() > 0 { n = l.get(0).unwrap().len() }
+        l.push(S { a: 3 })
+    }
+    let e = fn(s) { s.is_empty() }
+    let c = fn(s) { s.contains("b") }
+    let mut ws = []
+    let mut got: List[Str] = []
+    for w in ws {
+        let s: Str = w.into()
+        got.push(s)
+    }
+    ws.push("a")
+    io.println("{n} {e([1])} {c("abc")} {got.len()}")
+}
+"#
+}
+
+test "a method call on a receiver a later use fills is never taken as built-in by its name" {
+    with handler Codegen {}, handler Diag {} {
+        agreement_checks_read("1")
+        let program = build_probe("call_record_late_receiver_names", src_late_receiver_names())
+        agreement_checks_read("")
+        assert_eq(incomplete(), 0)
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_late_receiver_names(), "call_record_late_receiver_names_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("late receiver output", run.out, "21 false true 0\n")
+}
+
+// A derived std trait method called through a bound at a derived type: the instance builds the
+// derived method its record names, not the one its spelling names.
+fn src_bound_derived() -> Str {
+    #"@derive(Debug, Hash)
+type Sq { s: Int }
+
+fn zq_shown[T: Debug + Hash](x: T) -> Str { x.debug() }
+
+fn zq_hashed[T: Debug + Hash](x: T) -> U64 { x.hash() }
+
+fn main() {
+    io.println("{zq_shown(Sq { s: 2 })} {zq_hashed(Sq { s: 2 }) > 0}")
+}
+"#
+}
+
+fn occurrences(text: Str, sub: Str) -> Int { text.split(sub).len() - 1 }
+
+test "a derived method called through a bound is built from the trait method its record names" {
+    with handler Codegen {}, handler Diag {} {
+        let own = generate(build_probe("call_record_bound_derived_own", src_bound_derived()), standalone_cfg())
+        let program = build_probe("call_record_bound_derived_planted", src_bound_derived())
+        tc_call_decl_plant(call_named("hash"), tc_trait_method_decl("Debug", "debug"))
+        let planted = generate(program, standalone_cfg())
+        assert_eq(occurrences(planted, "Sq_debug(b_x)"), occurrences(own, "Sq_debug(b_x)") + 1)
+        assert_eq(occurrences(planted, "Sq_hash(b_x)"), occurrences(own, "Sq_hash(b_x)") - 1)
+    }
+}
+
+// A derived std trait method called on a value of its type, dotted and qualified, and the
+// derived to_json on a value and through a Serialize bound.
+fn src_concrete_derived() -> Str {
+    #"import std.json
+
+@derive(Debug, Hash, Serialize)
+type Sq { s: Int }
+
+fn zq_enc[T: Serialize](x: T) -> Str { json.stringify(x.to_json()) }
+
+fn main() {
+    let p = Sq { s: 2 }
+    let d = p.debug()
+    let q = Debug.debug(p)
+    let j = p.to_json()
+    let h = p.hash()
+    io.println("{d} {q} {json.stringify(j)} {h > 0} {zq_enc(p)}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn member_at(node: Int) -> Str {
+    match tc_derived_member(node) {
+        Some(DerivedMember.ToJson) => "ToJson"
+        Some(DerivedMember.FromJson) => "FromJson"
+        None => "none"
+    }
+}
+
+test "a derived std trait method on a value of its type records the trait method it runs" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_concrete_derived", src_concrete_derived())
+        assert_eq_text("dotted derive kind", kind_at(rhs_of("d")), "TraitImpl")
+        assert_eq(tc_call_decl_node(rhs_of("d")), tc_trait_method_decl("Debug", "debug"))
+        assert_eq_text("qualified derive kind", kind_at(rhs_of("q")), "TraitImpl")
+        assert_eq(tc_call_decl_node(rhs_of("q")), tc_trait_method_decl("Debug", "debug"))
+        assert_eq_text("derived to_json member", member_at(rhs_of("j")), "ToJson")
+        assert_eq_text("derived to_json kind", kind_at(rhs_of("j")), "Derived")
+        assert_eq_text("bound to_json member", member_at(call_named("to_json")), "ToJson")
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_concrete_derived(), "call_record_concrete_derived_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("concrete derived output", run.out, "Sq \{ s: 2 } Sq \{ s: 2 } \{\"s\":2} true \{\"s\":2}\n")
+}
+
+test "a derived method called on a value of its type is built from the trait method its record names" {
+    with handler Codegen {}, handler Diag {} {
+        let own = generate(build_probe("call_record_concrete_derived_own", src_concrete_derived()), standalone_cfg())
+        let program = build_probe("call_record_concrete_derived_planted", src_concrete_derived())
+        tc_call_decl_plant(rhs_of("d"), tc_trait_method_decl("Hash", "hash"))
+        let planted = generate(program, standalone_cfg())
+        assert_eq(occurrences(planted, "Sq_hash(b_p)"), occurrences(own, "Sq_hash(b_p)") + 1)
+        assert_eq(occurrences(planted, "Sq_debug(b_p)"), occurrences(own, "Sq_debug(b_p)") - 1)
+    }
+}
+
+test "a qualified derived method call is built from the trait method its record names" {
+    with handler Codegen {}, handler Diag {} {
+        let own = generate(build_probe("call_record_qualified_derived_own", src_concrete_derived()), standalone_cfg())
+        let program = build_probe("call_record_qualified_derived_planted", src_concrete_derived())
+        tc_call_decl_plant(rhs_of("q"), tc_trait_method_decl("Hash", "hash"))
+        let planted = generate(program, standalone_cfg())
+        assert_eq(occurrences(planted, "Sq_hash(b_p)"), occurrences(own, "Sq_hash(b_p)") + 1)
+        assert_eq(occurrences(planted, "Sq_debug(b_p)"), occurrences(own, "Sq_debug(b_p)") - 1)
+    }
+}
+
+test "a std trait method call that no impl, derive or compiler answer holds at its type is an incomplete record" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_derived_none_holds", src_concrete_derived())
+        tc_call_decl_plant(rhs_of("d"), tc_trait_method_decl("Clone", "clone"))
+        tc_call_decl_plant(rhs_of("q"), tc_trait_method_decl("Clone", "clone"))
+        let _text = generate(program, standalone_cfg())
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 2)
+    }
+}
+
+test "a derived to_json call through a bound is built from the member its record names" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_bound_to_json_planted", src_concrete_derived())
+        tc_derived_member_plant(call_named("to_json"), DerivedMember.FromJson)
+        let _text = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 1)
+    }
+}
+
+// A value of a derive type that a later use fills: its derived methods run the trait methods
+// their records name, as on a value typed in place.
+fn src_late_concrete_derived() -> Str {
+    #"@derive(Debug, Clone, Hash, Eq)
+type Sq { s: Int }
+
+fn main() {
+    let mut xs = []
+    let mut out = ""
+    for _ in 0..2 {
+        for x in xs { out = "{x.debug()} {x.clone().s} {x.hash() > 0} {x.eq(x)}" }
+        xs.push(Sq { s: 4 })
+    }
+    io.println(out)
+}
+"#
+}
+
+test "a derived std trait method on a receiver a later use fills records the trait method it runs" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("call_record_late_concrete_derived", src_late_concrete_derived())
+        for m in ["debug", "clone", "hash", "eq"] {
+            assert_eq_text("late derived {m} kind", kind_of(m), "TraitImpl")
+            assert_eq_text("late derived {m} decl", decl_arm_of(m), "Node")
+        }
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+    let run = compile_test_helpers.compile_and_run(src_late_concrete_derived(), "call_record_late_concrete_derived_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("late derived output", run.out, "Sq \{ s: 4 } 4 true true\n")
 }
 
 test "a built-in method call recorded at a declaration no std trait declares is an incomplete record" {

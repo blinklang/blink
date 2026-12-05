@@ -532,17 +532,25 @@ that holds the method. It then builds, in the order typecheck resolves:
 |---|---|---|
 | `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `to_json`, an `Instant` runtime method | a built-in answer with no impl node |
 | `TraitBound` | `into` or `try_into` through an `Into` or `TryInto` bound, read from the target's `From` or `TryFrom` | the instance's own impl answers the bound |
-| `Derived` | the method a `@derive` made | a derive registers a signature and no impl node |
+| `Derived` | the compiler's `to_json` of a built-in type, through a bound | the member names the compiler's answer at that instance |
 | `Fn` | a nominal free fn named after the receiver's declared type | the call reaches that fn declaration |
 | `Value` | a struct field of a closure type, called as a method | the call runs the value the field holds |
+
+**`DerivedMethod`.** Lowering takes this arm when the receiver type has no impl
+that holds the method and its declaration derives the trait the record names.
+It allows `TraitImpl` (a dotted or late-filled call on the type), `TraitBound`
+(a call through a bound, at an instance) and `Derived` (`to_json`, which no
+trait declares yet). `Derived` stays only for such a member: `to_json`,
+`from_json` and the made enum members `to_int`, `to_str` and `from_str`.
 
 **`TraitBound` at an instance.** The record is keyed by node, not by node and
 instance. A generic body is typed with a type parameter receiver, so the call
 records `TraitBound`. Each instance lowers with its own type argument. That
-type can be a built-in type, which takes the `BuiltinMethod` arm, or a type
-with a derive and no impl, which takes `ImplFallback`. The bound tells that
-each instance has the method, so `cc_check_reach` accepts `TraitBound` at
-these two arms. It logs each case on `blink.call-record`. No other arm gets
+type can be a built-in type, which takes the `BuiltinMethod` arm, a type with
+no impl that the compiler answers, which takes `ImplFallback`, or a type with a
+derive and no impl, which takes `DerivedMethod` (that arm allows `TraitBound`
+on its own). The bound tells that each instance has the method, so
+`cc_check_reach` accepts `TraitBound` at the first two arms. It logs each case on `blink.call-record`. No other arm gets
 this exception.
 
 ### Checks
@@ -587,7 +595,7 @@ or its own test file.
 |---|---|---|
 | a | `T.mk(n)`: the record read the impl of the first argument's type (`TraitImpl`), not the bound | the kind is `TraitBound` when the head is a type parameter. The effect check had the same wrong fact: it charged the row of the first argument's impl. It now charges the row the bound's trait declares (a new error, see CHANGELOG), and the trace message walk reads the impl of `T`'s instance |
 | b | `rand.int(..)` through its std wrapper | the `OpWrapper` arm, reading the head as the handle |
-| c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owns`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, a written impl is `TraitImpl`, and only a derive is `Derived`. The `decl` slot is the trait's own method (see below) |
+| c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owns`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, and a written impl or a derive is `TraitImpl`. The `decl` slot is the trait's own method (see below), so the owner step, not the kind, names the derive |
 | d | `default.op(..)` in a handler of a user effect | the role is `EffectHandle` |
 | e | `Map()` and `Set()` where a variant of the same name is in scope (the compiler's own `TyKind`) | name resolution records the variant. The kind is `Builtin` when the call does not build the variant, as lowering decides, and the `decl` slot is `Builtin` with the id of that builtin (see below) |
 
@@ -607,6 +615,28 @@ through its `Into` bound, the kind is `TraitBound`, as for any bound call. A met
 (`xs.map(Clone.clone)`) has no call record yet: lowering looks up the trait's
 declaration of it by the trait and method names. `Display` and `Eq.ne` are
 still answered by name.
+
+Owner order. Lowering finds the owner of a std trait method call at the
+receiver's instance type in one order, for the dotted call, the
+trait-qualified call and the call through a bound:
+
+1. a program trait the call reaches (`tc_call_reaches_user_trait`);
+2. the compiler (`tc_std_trait_owns`);
+3. a written impl (`cc_impl_with_method`, `cc_impl_for`);
+4. a derive of the type's declaration (`tc_type_derives`, keyed by the
+   `StdTraitMethod`; lowering maps the id to the derive's C symbol in a
+   `match` with no catch-all arm);
+5. none: `CallRecordIncomplete`, never a lookup by the method's name.
+
+A derived std trait method on a value of its type records the trait's method
+(`Decl.Node`), where typecheck accepts the derive's made signature, and in
+the late judge for a receiver a later fill types. Its kind is `TraitImpl`.
+`to_json` and `from_json` have no trait declaration in `lib/std` yet, so the
+call records the derived member (`tc_derived_member`: `ToJson` or
+`FromJson`) and keeps the kind `Derived`. Lowering matches the member: the
+compiler answers `to_json` for a type in the closed list of §3.6.2, a derive
+answers it for a struct or an enum, and any other case is
+`CallRecordIncomplete`.
 
 Class e and the spec. A bare name in an expression never reaches a user
 variant (§3.4 *Values come first*), so the variant that name resolution
