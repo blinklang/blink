@@ -1308,9 +1308,65 @@ with capture_log(logs), capture_print(prints) {
 }
 ```
 
-`capture_print` follows the same pattern and is also provided by `std.testing`.
+**`capture_print` records messages.** `std.testing` also gives `capture_print(messages: List[Str])`, which follows the same pattern for `IO.Print`. It appends one entry for each `IO.Print` call in its block, with no newline: `io.println`, `io.print`, `io.print_raw` and `io.print_raw_bytes`. It does not forward a call to the outer handler, so no byte reaches the real stdout. For `io.print_raw_bytes(b)` it appends the text of `b`, the same entry that `io.print_raw` with that text gives. If `b` is not valid text (bytes that are not UTF-8, or a NUL byte; a `Str` holds neither, §3), the call panics. The message names the first bad byte, its offset in that one write, and `capture_stdout`. This is the rule of `io.read_all` (§4.4.9): text from bytes is decoded strictly, and nothing is lost or replaced without a failure.
 
-**`capture_eprint` handles only `IO.Eprint`.** Its type is `fn capture_eprint(messages: List[Str]) -> Handler[IO.Eprint]`. It appends the text of each `io.eprintln`, `io.eprint` and `io.eprint_raw` call, with no newline. It sees no text from `io.log`, and `capture_log` sees no text from `io.eprintln`. A panic message does not land in its list, because a panic is a runtime write and not an `IO.Eprint` operation (§4.4). Users can write custom capture handlers for any effect using the standard handler syntax (see §4.7). Users can write custom capture handlers for any effect using the standard handler syntax (see §4.7).
+```blink
+import std.testing.{capture_print}
+
+test "text written as bytes lands as text" {
+    let got: List[Str] = []
+    with capture_print(got) {
+        io.println("a")
+        io.print_raw("b")
+        io.print_raw_bytes(Bytes.from_str("c"))
+    }
+    assert_eq(got, ["a", "b", "c"])
+}
+
+test "binary output under capture_print fails the test" {
+    let frame = Bytes.new()
+    frame.push(0xff)
+    frame.push(0x41)
+    let got: List[Str] = []
+    with capture_print(got) {
+        io.print_raw_bytes(frame)   // panics here; got stays []
+    }
+}
+```
+
+```
+panic: capture_print: io.print_raw_bytes wrote bytes that are not valid text (0xff at offset 0 of this write); capture binary output with capture_stdout
+```
+
+**`capture_stdout` records the bytes.** For a test of binary output, `std.testing` gives `capture_stdout`:
+
+```blink
+pub fn capture_stdout(out: Bytes) -> Handler[IO.Print]
+```
+
+It appends to `out` the bytes that the default `IO.Print` handler would write to stdout for each call in its block, in call order: `io.println(x)` appends the text and a newline byte (`0a`), `io.print` and `io.print_raw` append the text, and `io.print_raw_bytes(b)` appends `b` as it is, NUL and non-UTF-8 bytes included. `out` is one buffer, not one entry per call, so two writes and one write of the same bytes give the same `out`. Like `capture_print`, it forwards nothing to the outer handler.
+
+The two helpers differ on purpose. `capture_print` records the messages, so `io.println("hdr")` gives the entry `"hdr"` with no newline. `capture_stdout` records the stream, so the same call gives the bytes `68 64 72 0a`.
+
+```blink
+import std.testing.{capture_stdout}
+
+test "a frame after a header line" {
+    let frame = Bytes.new()
+    frame.push(0xff)
+    frame.push(0x41)
+    let out = Bytes.new()
+    with capture_stdout(out) {
+        io.println("hdr")
+        io.print_raw_bytes(frame)
+    }
+    assert_eq(out.to_hex(), "6864720aff41")
+}
+```
+
+`capture_stdout` sees only `IO.Print` operations. Bytes that foreign code (§9.1) or a child process writes to the stdout file descriptor do not reach it, and neither do the runtime writes of §4.4, which go to stderr.
+
+**`capture_eprint` handles only `IO.Eprint`.** Its type is `fn capture_eprint(messages: List[Str]) -> Handler[IO.Eprint]`. It appends the text of each `io.eprintln`, `io.eprint` and `io.eprint_raw` call, with no newline. It sees no text from `io.log`, and `capture_log` sees no text from `io.eprintln`. A panic message does not land in its list, because a panic is a runtime write and not an `IO.Eprint` operation (§4.4). Users can write custom capture handlers for any effect using the standard handler syntax (see §4.7).
 
 **Standard input: `stdin_from`.** `std.testing` also gives a handler that supplies standard input:
 
