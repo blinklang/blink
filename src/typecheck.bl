@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final}
+import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -4161,6 +4161,8 @@ type CallFacts {
     lost_to_error: Map[Int, Int]
     // The first call the effect walkers could not name, or -1 (tc_report_call_row_unknown).
     row_unknown_at: Int
+    // The calls the checks read again after the late judges (tc_reread_late_calls).
+    late_rereads: List[CallReread]
     // Each generic reference's BinderRecord, by node.
     binder_records: Map[Int, BinderRecord]
     // Each literal and variant constructor once, for the check of a declared bound when
@@ -4200,7 +4202,7 @@ type UseJudge {
     // A value shown through Display, at the sink that shows it ("" for a hole).
     Shown(sink: Str)
     // A std trait method the compiler answers (tc_std_trait_call).
-    StdMethod(tr: Str, method: Str, self_offset: Int)
+    StdMethod(id: StdTraitMethod, self_offset: Int)
     Comparison(op: Str)
     AssertEq
     // A list's `contains` or `index_of`, which compare elements with `==`.
@@ -4223,7 +4225,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_member_calls: Map(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), derived_member_calls: Map(), builtin_static_reads: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -5355,11 +5357,17 @@ fn tc_deferred_conversion_calls() -> List[Int] {
     out
 }
 
+// Whether a deferred conversion is a mirror call, and the trait whose impl it runs.
+fn tc_deferred_conversion_trait(call_node: Int) -> (Bool, Str) ! State {
+    let mirror = tc_call_mirror_method(call_node, node_method(call_node))
+    if mirror != "" { return (true, tc_mirror_conversion_trait(mirror)) }
+    (false, tc_conversion_trait_of(node_method(call_node)))
+}
+
 // The source and target of a deferred conversion as its nodes type them now, -1 for a side
 // with no type.
-fn tc_deferred_conversion_sides(call_node: Int) -> (Int, Int) {
-    let into = tc_is_into_method(node_method(call_node))
-    let trait_name = tc_call_conversion_trait(node_method(call_node), into)
+fn tc_deferred_conversion_sides(call_node: Int) -> (Int, Int) ! State {
+    let (into, trait_name) = tc_deferred_conversion_trait(call_node)
     let source = tc_lookup_node_tid(if into { node_obj(call_node) } else { sublist_get(node_args(call_node), 0) })
     (source, tc_conversion_target_of(trait_name, tc_lookup_node_tid(call_node)))
 }
@@ -5376,9 +5384,8 @@ type TcDeferredConversion {
 
 // None when a side has no type or some report already blamed it: a blamed side is not
 // judged again.
-fn tc_deferred_conversion_at(call_node: Int) -> Option[TcDeferredConversion] {
-    let into = tc_is_into_method(node_method(call_node))
-    let trait_name = tc_call_conversion_trait(node_method(call_node), into)
+fn tc_deferred_conversion_at(call_node: Int) -> Option[TcDeferredConversion] ! State {
+    let (into, trait_name) = tc_deferred_conversion_trait(call_node)
     let (source, target) = tc_deferred_conversion_sides(call_node)
     if source < 0 || target < 0 { return None }
     if tc_ud_already_blamed(source) != 0 || tc_ud_already_blamed(target) != 0 { return None }
@@ -11027,7 +11034,7 @@ const DEFERRED_USE_SLOTS = 10
 fn tc_deferred_use_key(node: Int, judge: UseJudge) -> Int {
     let slot = match judge {
         Shown(_) => 0
-        StdMethod(_, _, _) => 1
+        StdMethod(_, _) => 1
         Comparison(_) => 2
         AssertEq => 3
         ListScan(_) => 4
@@ -11075,10 +11082,10 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 let leaf = tc_display_missing_leaf(tid)
                 if leaf >= 0 && !(sink == "" && tc_f32_note_settled_hole(node, tid)) { tc_report_missing_display(node, tid, leaf, sink, []) }
             }
-            StdMethod(tr, method, self_offset) => {
+            StdMethod(id, self_offset) => {
                 // A call the flush refused gives the call made on its result nothing to judge,
                 // as an error type does with the type in place.
-                if !tc_judge_late_std_method(node, tid, tr, method, self_offset) {
+                if !tc_judge_late_std_method(node, tid, id, self_offset) {
                     tc_calls.late_refused.insert(node, true)
                 } else {
                     // The walk had no receiver type to read the kind by; the judge settled it.
@@ -11105,7 +11112,7 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
 // A std trait method has no binding to hold its type, so its own judge reports a type left open.
 fn tc_use_judges_open_type(judge: UseJudge) -> Bool {
     match judge {
-        StdMethod(_, _, _) => true
+        StdMethod(_, _) => true
         _ => false
     }
 }
@@ -11113,7 +11120,7 @@ fn tc_use_judges_open_type(judge: UseJudge) -> Bool {
 // Whether the receiver of the std trait method at `node` is a call the flush already refused.
 fn tc_late_receiver_refused(node: Int, judge: UseJudge) -> Bool {
     match judge {
-        StdMethod(_, _, self_offset) => {
+        StdMethod(_, self_offset) => {
             let recv = if self_offset == 1 { tc_mc_receiver(node) } else { tc_arg_value_at(tc_mc_call_args(node), 0) }
             tc_calls.late_refused.contains_key(recv)
         }
@@ -34834,7 +34841,12 @@ fn tc_report_unknown_member(node: Int, as_written: Str, head: StaticHead, member
         // false there.
         for t in tc_traits_declaring(member) {
             if is_sealed_builtin_trait(t) != 0 { continue }
-            if subject >= 0 && tc_method_is_sealed(tc_trait_method_decl(t, member)) && tc_std_trait_holds(subject, t, member) { continue }
+            if subject >= 0 {
+                match tc_sealed_std_method(tc_trait_method_decl(t, member)) {
+                    Some(id) => { if tc_std_trait_holds(subject, id) { continue } }
+                    None => {}
+                }
+            }
             shown.push("`{tc_trait_shown(t)}`")
         }
     }
@@ -35612,7 +35624,7 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
     match std_trait_method_of(name) {
         Some(id) => {
             let tr = std_trait_method_trait(id)
-            if std_trait_method_is_final(id) && user_kind && subject >= 0 && !tc_self_owner_listed(out, tr) && tc_std_trait_holds(subject, tr, name) {
+            if std_trait_method_is_final(id) && user_kind && subject >= 0 && !tc_self_owner_listed(out, tr) && tc_std_trait_holds(subject, id) {
                 out.push(SelfMethodOwner { key: tr, sealed: false })
             }
         }
@@ -40591,9 +40603,8 @@ fn tc_clone_need(tid0: Int, visiting: List[Int]) -> List[Int] {
 // The std trait methods each built-in type answers with no impl to resolve (sections/03_types.md
 // *Built-in Trait Implementations*), as the trait that owns the method.
 fn tc_builtin_std_trait(k: TyKind, method: Str) -> Option[Str] {
-    let tr = tc_std_trait_of_method(method) ?? ""
-    match std_trait_method_named(tr, method) {
-        Some(id) => if tc_builtin_kind_owns(k, id) { Some(tr) } else { None }
+    match std_trait_method_of(method) {
+        Some(id) => if tc_builtin_kind_owns(k, id) { Some(std_trait_method_trait(id)) } else { None }
         None => None
     }
 }
@@ -40604,14 +40615,6 @@ fn tc_builtin_kind_owns(k: TyKind, id: StdTraitMethod) -> Bool {
     // The spec gives F32 no Hash (§3.6 *Float keys*).
     if k == TyKind.F32 { return id != StdTraitMethod.Hash }
     tc_kind_has_std_traits(k)
-}
-
-// The std trait that declares `method` among those every built-in type holds, or None.
-fn tc_std_trait_of_method(method: Str) -> Option[Str] ! State {
-    match std_trait_method_of(method) {
-        Some(id) => Some(std_trait_method_trait(id))
-        None => None
-    }
 }
 
 fn tc_kind_has_std_traits(k: TyKind) -> Bool {
@@ -40744,15 +40747,6 @@ fn tc_clone_unbuilt(tid0: Int, top: Bool) -> Option[Str] {
     None
 }
 
-// The std trait whose method `method` the compiler answers itself on `tid0`, or None.
-fn tc_std_trait_owner(tid0: Int, method: Str) -> Option[Str] ! State {
-    let tr = tc_std_trait_of_method(method) ?? ""
-    match std_trait_method_named(tr, method) {
-        Some(id) => if tc_std_trait_owns(tid0, id) { Some(tr) } else { None }
-        None => None
-    }
-}
-
 // Whether the compiler answers the std trait method `id` itself on `tid0`. A built-in type
 // answers by the trait table; a fieldless enum is `Eq` and `Ord` by its tag with no derive
 // (sections/03_types.md *Enums*), so its `eq` and `cmp` are the compiler's where no derive or
@@ -40799,6 +40793,14 @@ pub fn tc_std_trait_method_id(decl: Int) -> Option[StdTraitMethod] ! State {
     std_trait_method_named(node_name(block), node_name(decl))
 }
 
+// The mirror conversion method (`into` or `try_into`) a call runs: the one its record names, or
+// the spelled one while the call has no record. "" for a call of neither.
+fn tc_call_mirror_method(node: Int, method: Str) -> Str ! State {
+    let decl = tc_call_decl_node(node)
+    if decl < 0 { return if tc_is_into_method(method) { method } else { "" } }
+    if tc_decl_is_mirror_conversion(decl) { node_name(decl) } else { "" }
+}
+
 // Whether a declaration is the method a target-directed conversion runs: Into's `into` or
 // TryInto's `try_into`, From and TryFrom read from the target's side.
 pub fn tc_decl_is_mirror_conversion(decl: Int) -> Bool ! State {
@@ -40820,7 +40822,13 @@ fn tc_std_traits_block(decl: Int) -> Int ! State {
 // answers on each type and no impl writes. A program trait's `final` is refused where it is
 // declared, so its method stays an open default.
 fn tc_method_is_sealed(decl: Int) -> Bool ! State {
-    decl >= 0 && fn_def_is_final(decl) && tc_std_trait_method_id(decl).is_some()
+    tc_sealed_std_method(decl).is_some()
+}
+
+// The std trait method a sealed `decl` is, or None for a method that is not sealed.
+fn tc_sealed_std_method(decl: Int) -> Option[StdTraitMethod] ! State {
+    if decl < 0 || !fn_def_is_final(decl) { return None }
+    tc_std_trait_method_id(decl)
 }
 
 // E0731 for each method of the impl `im` that writes the sealed `decl`. An impl need not
@@ -40869,36 +40877,47 @@ fn tc_sealed_source(decl: Int) -> Option[Str] ! State, Diag.Report {
 
 // What a std trait method that compares two values answers for 0.0 against -0.0, as the
 // operator it spells does; None for one that compares nothing.
-fn tc_method_negative_zero_family(id: Option[StdTraitMethod]) -> Option[NegativeZeroFamily] {
+fn tc_method_negative_zero_family(id: StdTraitMethod) -> Option[NegativeZeroFamily] {
     match id {
-        Some(StdTraitMethod.Eq) => Some(NegativeZeroFamily.TrueForBoth)
-        Some(StdTraitMethod.Ne) => Some(NegativeZeroFamily.FalseForBoth)
-        Some(StdTraitMethod.Cmp) => Some(NegativeZeroFamily.SameForBoth)
-        _ => None
+        StdTraitMethod.Eq => Some(NegativeZeroFamily.TrueForBoth)
+        StdTraitMethod.Ne => Some(NegativeZeroFamily.FalseForBoth)
+        StdTraitMethod.Cmp => Some(NegativeZeroFamily.SameForBoth)
+        StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Hash | StdTraitMethod.Display => None
     }
 }
 
 // The type a std trait method answers on a receiver of type `obj_t`.
-fn tc_std_trait_ret(obj_t: Int, tr: Str, method: Str) -> Int {
-    match std_trait_method_named(tr, method) {
-        Some(id) => match id {
-            StdTraitMethod.Clone => obj_t
-            StdTraitMethod.Debug | StdTraitMethod.Display => TYPE_STR
-            StdTraitMethod.Hash => TYPE_U64
-            StdTraitMethod.Eq | StdTraitMethod.Ne => TYPE_BOOL
-            StdTraitMethod.Cmp => tc_compiler_known_tid("Ordering")
-        }
-        None => tc_error_recovery_tid()
+fn tc_std_trait_ret(obj_t: Int, id: StdTraitMethod) -> Int {
+    match id {
+        StdTraitMethod.Clone => obj_t
+        StdTraitMethod.Debug | StdTraitMethod.Display => TYPE_STR
+        StdTraitMethod.Hash => TYPE_U64
+        StdTraitMethod.Eq | StdTraitMethod.Ne => TYPE_BOOL
+        StdTraitMethod.Cmp => tc_compiler_known_tid("Ordering")
     }
 }
 
-// A std trait method that tc_std_trait_owner gives the compiler, in either spelling: judged
+// The std trait method a call is of: the one its record names, or the one `named` names when
+// the call has no record yet. A record at a method of no std trait is a call of none.
+fn tc_call_std_method(node: Int, named: Option[StdTraitMethod]) -> Option[StdTraitMethod] ! State {
+    let decl = tc_call_decl_node(node)
+    if decl >= 0 { return tc_std_trait_method_id(decl) }
+    named
+}
+
+// The std trait's declaration of the method `id`.
+fn tc_std_method_decl(id: StdTraitMethod) -> Int ! State {
+    tc_trait_method_decl(std_trait_method_trait(id), std_trait_method_name(id))
+}
+
+// A std trait method that tc_std_trait_owns gives the compiler, in either spelling: judged
 // by the trait's own signature with `Self` as the receiver's type, refused where the type
 // lacks the trait, and refused as not built where the compiler cannot build it yet.
 // `self_offset` is 1 for `x.m(..)` and 0 for `Tr.m(x, ..)`, which writes the receiver as its
 // first argument.
-fn tc_std_trait_call(node: Int, obj_t: Int, recv_node: Int, tr: Str, shown_trait: Str, method: Str, args_sl: Int, self_offset: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    let tm = match tc_trait_method_entry(tr, method) {
+fn tc_std_trait_call(node: Int, obj_t: Int, recv_node: Int, id: StdTraitMethod, shown_trait: Str, args_sl: Int, self_offset: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let method = std_trait_method_name(id)
+    let tm = match tc_trait_method_entry(std_trait_method_trait(id), method) {
         Some(e) => e
         None => { return tc_error_recovery_tid() }
     }
@@ -40911,19 +40930,19 @@ fn tc_std_trait_call(node: Int, obj_t: Int, recv_node: Int, tr: Str, shown_trait
         let _ = tc_check_qualified_trait_args(shown, sig, args_sl, node, tc_self_binds(obj_t))
     }
     if diag_any_errors_since(start) > 0 { return tc_error_recovery_tid() }
-    match tc_method_negative_zero_family(std_trait_method_named(tr, method)) {
+    match tc_method_negative_zero_family(id) {
         Some(family) => tc_warn_negative_zero_method(obj_t, recv_node, args_sl, 1 - self_offset, family)
         None => {}
     }
     // The compiler builds the method for one type, so a receiver of no known type has none
     // to build yet. A later use may fill it, and the flush judges the call then: at the type
     // it filled, or as E0301 when nothing did (tc_judge_late_std_method).
-    tc_note_deferred_use(node, obj_t, -1, UseJudge.StdMethod(tr, method, self_offset))
-    if tc_tid_has_unbound_metavar(obj_t) != 0 { return tc_std_trait_ret(obj_t, tr, method) }
+    tc_note_deferred_use(node, obj_t, -1, UseJudge.StdMethod(id, self_offset))
+    if tc_tid_has_unbound_metavar(obj_t) != 0 { return tc_std_trait_ret(obj_t, id) }
     // An argument can fill an open receiver (`x.eq(P { .. })`), so the type closed here may be
     // one the dispatch never saw; the judge reports it as a call on that type written in place.
-    if !tc_judge_late_std_method(node, obj_t, tr, method, self_offset) { return tc_error_recovery_tid() }
-    tc_std_trait_ret(obj_t, tr, method)
+    if !tc_judge_late_std_method(node, obj_t, id, self_offset) { return tc_error_recovery_tid() }
+    tc_std_trait_ret(obj_t, id)
 }
 
 // `x.method(..)` on an `x` of no type yet, for a method every type answers through one std
@@ -40933,8 +40952,8 @@ fn tc_open_receiver_std_call(node: Int, obj_t: Int, recv_node: Int, method: Str,
     // A trait this module can see may give the filled type a method of the same name with its
     // own signature, so the std signature cannot type the call before the type is known.
     if tc_user_trait_declares_here(method) { return -1 }
-    match tc_std_trait_of_method(method) {
-        Some(tr) => tc_std_trait_call(node, obj_t, recv_node, tr, tc_core_trait_shown(tr), method, args_sl, 1)
+    match tc_call_std_method(node, std_trait_method_of(method)) {
+        Some(id) => tc_std_trait_call(node, obj_t, recv_node, id, tc_core_trait_shown(std_trait_method_trait(id)), args_sl, 1)
         None => -1
     }
 }
@@ -40953,7 +40972,9 @@ fn tc_user_trait_declares_here(method: Str) -> Bool {
 // A type with the compiler's own method is judged as the call is at the walk. Another type
 // answers the method through its own impl or derive, and one with neither gets the report a
 // call on that type gets at the walk.
-fn tc_judge_late_std_method(node: Int, tid: Int, tr: Str, method: Str, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_judge_late_std_method(node: Int, tid: Int, id: StdTraitMethod, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tr = std_trait_method_trait(id)
+    let method = std_trait_method_name(id)
     let recv_node = if self_offset == 1 { tc_mc_receiver(node) } else { tc_arg_value_at(tc_mc_call_args(node), 0) }
     if tc_tid_has_unbound_metavar(tid) != 0 {
         if tc_ud_already_blamed(tid) == 0 {
@@ -40962,57 +40983,65 @@ fn tc_judge_late_std_method(node: Int, tid: Int, tr: Str, method: Str, self_offs
         }
         return false
     }
-    if tr == "Display" {
-        if !tc_judge_display_method(node, tid, recv_node) { return false }
-        // The compiler answers display through the trait's method on every receiver, and
-        // lowering builds it from that declaration.
-        if self_offset == 1 { nr_note_call_decl(node, tc_trait_method_decl(tr, method)) }
-        return true
+    match id {
+        StdTraitMethod.Display => {
+            if !tc_judge_display_method(node, tid, recv_node) { return false }
+            // The compiler answers display through the trait's method on every receiver, and
+            // lowering builds it from that declaration.
+            if self_offset == 1 { nr_note_call_decl(node, tc_std_method_decl(id)) }
+            return true
+        }
+        StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp => {}
     }
     let t = resolve_alias_tid(tc_resolve(tid))
     if type_kind(t) == TyKind.Typevar {
-        if tc_late_tparam_refused(node, t, tr, method, self_offset) { return false }
+        if tc_late_tparam_refused(node, t, id, self_offset) { return false }
         // The bound answers the call, as it answers one on a named place of the type: each
         // instance runs the trait method of its own type. Name resolution already recorded a
         // qualified call's declaration from the trait its callee names.
-        if self_offset == 1 { nr_note_call_decl(node, tc_trait_method_decl(tr, method)) }
+        if self_offset == 1 { nr_note_call_decl(node, tc_std_method_decl(id)) }
     }
     let k = type_kind(t)
-    match tc_std_trait_owner(tid, method) {
-        Some(_) => {
+    if tc_std_trait_owns(tid, id) {
+        if self_offset == 1 {
+            let users = tc_std_method_user_owners(tid, id)
+            if users.len() > 0 && tc_std_trait_holds(tid, id) {
+                let _ = tc_std_method_ambiguity(node, tid, recv_node, tc_mc_call_args(node), id, users)
+                return false
+            }
+            // The compiler answers the call, and lowering builds it from the trait's method.
+            if users.len() == 0 { nr_note_call_decl(node, tc_std_method_decl(id)) }
+        }
+    } else if k == TyKind.Struct || k == TyKind.Enum {
+        // A written impl answers the call as it does with the type in place, though the
+        // trait's bound reads only a derive for some traits.
+        let base = if k == TyKind.Struct { tc_struct_base_tid(t) } else { tc_enum_base_tid(t) }
+        let tname = strip_module_qualifier(tc_type_name(base))
+        if tc_type_writes_trait_method(tname, method, tr) {
+            // The call reaches the impl's method, the declaration the typed path records.
             if self_offset == 1 {
-                let users = tc_std_method_user_owners(tid, tr, method)
-                if users.len() > 0 && tc_std_trait_holds(tid, tr, method) {
-                    let _ = tc_std_method_ambiguity(node, tid, recv_node, tc_mc_call_args(node), tr, method, users)
-                    return false
-                }
-                // The compiler answers the call, and lowering builds it from the trait's method.
-                if users.len() == 0 { nr_note_call_decl(node, tc_trait_method_decl(tr, method)) }
+                let sig = tc_impl_sig(tname, tr, method)
+                if sig != -1 { nr_note_call_decl(node, fnsig_pool.get(sig).unwrap().decl) }
             }
+            return true
         }
-        None => {
-            if k == TyKind.Struct || k == TyKind.Enum {
-                // A written impl answers the call as it does with the type in place, though the
-                // trait's bound reads only a derive for some traits.
-                let base = if k == TyKind.Struct { tc_struct_base_tid(t) } else { tc_enum_base_tid(t) }
-                if tc_type_writes_trait_method(strip_module_qualifier(tc_type_name(base)), method, tr) { return true }
-                if tc_trait_need(tid, tr, []).len() > 0 && (self_offset == 1 || tc_trait_qualified_unanswered(tr, method, t)) {
-                    tc_method_calls.hard.insert(node, 1)
-                    tc_report_unresolved_method(node, t, if self_offset == 1 { type_to_str(t) } else { tc_type_str(t) }, method)
-                    return false
-                }
-                // The derive answers the call, as it does with the type in place. Name resolution
-                // already recorded a qualified call's declaration from the trait its callee names.
-                if self_offset == 1 { nr_note_call_decl(node, tc_trait_method_decl(tr, method)) }
-            }
+        if tc_trait_need(tid, tr, []).len() > 0 && (self_offset == 1 || tc_trait_qualified_unanswered(tr, method, t)) {
+            tc_method_calls.hard.insert(node, 1)
+            tc_report_unresolved_method(node, t, if self_offset == 1 { type_to_str(t) } else { tc_type_str(t) }, method)
+            return false
         }
+        // The derive answers the call, as it does with the type in place. Name resolution
+        // already recorded a qualified call's declaration from the trait its callee names.
+        if self_offset == 1 { nr_note_call_decl(node, tc_std_method_decl(id)) }
     }
-    tc_judge_std_trait_method(node, tid, tr, method, self_offset)
+    tc_judge_std_trait_method(node, tid, id, self_offset)
 }
 
 // The late judge's refusal of a std trait method on a type parameter its binders do not give the
 // trait, as the call is refused with the parameter written in place. false when not refused.
-fn tc_late_tparam_refused(node: Int, t: Int, tr: Str, method: Str, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_late_tparam_refused(node: Int, t: Int, id: StdTraitMethod, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tr = std_trait_method_trait(id)
+    let method = std_trait_method_name(id)
     if tc_trait_need(t, tr, []).len() == 0 { return false }
     if self_offset == 1 {
         return tc_refuse_unlicensed_self_method(node, t, method) || tc_refuse_tparam_method(node, t, method)
@@ -41255,26 +41284,28 @@ fn tc_declared_type_has_display(t: Int) -> Bool ! State {
     tc_type_has_display_impl(tname) != 0 || tc_type_has_display_impl(strip_module_qualifier(tname)) != 0
 }
 
-// Whether `tid` has the std trait of `tr`'s `method`, by the rule its call is judged with.
+// Whether `tid` has the std trait of the method `id`, by the rule its call is judged with.
 // Display has no need rule, so its own judge's answer stands in: a scalar's text, a bound, or
 // a Display impl of the declared type.
-fn tc_std_trait_holds(tid: Int, tr: Str, method: Str) -> Bool ! State {
-    match std_trait_method_named(tr, method) {
-        Some(StdTraitMethod.Display) => {
+fn tc_std_trait_holds(tid: Int, id: StdTraitMethod) -> Bool ! State {
+    match id {
+        StdTraitMethod.Display => {
             let t = resolve_alias_tid(tc_resolve(tid))
             let k = type_kind(t)
             if tc_kind_displays_itself(k) { return true }
             if k == TyKind.Typevar { return tc_typevar_holds(t, "Display") }
             (k == TyKind.Struct || k == TyKind.Enum) && tc_declared_type_has_display(t)
         }
-        _ => tc_instance_has_trait(tid, tr)
+        StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp => tc_instance_has_trait(tid, std_trait_method_trait(id))
     }
 }
 
-// Whether the compiler builds the std trait method `method` of `tr` for `obj_t`, a type with no
+// Whether the compiler builds the std trait method `id` for `obj_t`, a type with no
 // part inference may still fill; a report at `node` when it does not. tc_std_trait_call runs it at
 // the call, and tc_flush_deferred_uses runs it once a later use fills the receiver's type.
-fn tc_judge_std_trait_method(node: Int, obj_t: Int, tr: Str, method: Str, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_judge_std_trait_method(node: Int, obj_t: Int, id: StdTraitMethod, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tr = std_trait_method_trait(id)
+    let method = std_trait_method_name(id)
     // A hole is what an earlier error left, and that error already speaks for this value.
     if tc_tid_has_unknown(obj_t) != 0 { return false }
     let need = tc_trait_need(obj_t, tr, [])
@@ -41295,7 +41326,7 @@ fn tc_judge_std_trait_method(node: Int, obj_t: Int, tr: Str, method: Str, self_o
     match tc_std_trait_unbuilt(obj_t, tr) {
         Some(why) => {
             tc_error_at_code(tc_not_built_text("`{method}` on `{type_to_str(obj_t)}`", "", why), node, "TypeError", TYPE_ERROR,
-                tc_std_trait_unbuilt_help(method))
+                tc_std_trait_unbuilt_help(id))
             return false
         }
         None => {}
@@ -41303,9 +41334,11 @@ fn tc_judge_std_trait_method(node: Int, obj_t: Int, tr: Str, method: Str, self_o
     true
 }
 
-// The traits this module can see that give the type of `obj_t` a method `method`, other than
-// the std trait `tr`. Only a type an impl header can name has any.
-fn tc_std_method_user_owners(obj_t: Int, tr: Str, method: Str) -> List[Str] {
+// The traits this module can see that give the type of `obj_t` a method named as the std trait
+// method `id`, other than its std trait. Only a type an impl header can name has any.
+fn tc_std_method_user_owners(obj_t: Int, id: StdTraitMethod) -> List[Str] {
+    let tr = std_trait_method_trait(id)
+    let method = std_trait_method_name(id)
     let k = type_kind(obj_t)
     // A declared type names its own impls; a built-in type is named as an impl header names it.
     let tname = if k == TyKind.Enum || k == TyKind.Struct { ty_pool.get(obj_t).unwrap().name } else { tc_builtin_receiver_name(obj_t) }
@@ -41321,7 +41354,8 @@ fn tc_std_method_user_owners(obj_t: Int, tr: Str, method: Str) -> List[Str] {
 
 // E0522 for an unqualified call whose name a std trait and a user trait both give the
 // receiver's type. The help writes the qualified call of each owner.
-fn tc_std_method_ambiguity(node: Int, obj_t: Int, recv_node: Int, args_sl: Int, tr: Str, method: Str, users: List[Str]) -> Int ! TypeCheck.Report, Diag.Report {
+fn tc_std_method_ambiguity(node: Int, obj_t: Int, recv_node: Int, args_sl: Int, id: StdTraitMethod, users: List[Str]) -> Int ! TypeCheck.Report, Diag.Report {
+    let method = std_trait_method_name(id)
     let written = tc_written_operand(recv_node).text
     let mut parts = [if written != "" { written } else { "receiver" }]
     let mut i = 0
@@ -41331,7 +41365,7 @@ fn tc_std_method_ambiguity(node: Int, obj_t: Int, recv_node: Int, args_sl: Int, 
         i = i + 1
     }
     let args = parts.join(", ")
-    let std_shown = tc_core_trait_shown(tr)
+    let std_shown = tc_core_trait_shown(std_trait_method_trait(id))
     let mut notes: List[Str] = []
     let mut calls = ["  {std_shown}.{method}({args})"]
     for u in users {
@@ -41401,22 +41435,14 @@ fn tc_check_qualified_trait_args(shown: Str, sig: Int, args_sl: Int, node: Int, 
     tc_check_arg_types_with_binds(shown, sig, args_sl, 0, binds)
 }
 
-// Whether `method` is the method of the std trait `tr` that the compiler answers itself, on a
-// built-in value or through a derive.
-fn tc_is_std_trait_method(tr: Str, method: Str) -> Bool ! State {
-    tc_std_trait_method_id(tc_trait_method_decl(tr, method)).is_some()
-}
-
 // `Tr.method(x, ..)` over a std trait that no written impl answers: the compiler's own impl on a
 // built-in value, or a derive on a struct or an enum. Neither writes a signature for the
 // qualified rung to read, so the call is judged as `x.method(..)` is. -1 when neither answers.
-fn tc_std_trait_qualified_call(node: Int, shown: Str, tr: Str, method: Str, args_sl: Int, recv: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    match tc_std_trait_owner(recv, method) {
-        Some(_) => { return tc_std_trait_call(node, recv, tc_arg_value_at(args_sl, 0), tr, shown, method, args_sl, 0) }
-        None => {}
-    }
+fn tc_std_trait_qualified_call(node: Int, shown: Str, id: StdTraitMethod, args_sl: Int, recv: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let method = std_trait_method_name(id)
+    if tc_std_trait_owns(recv, id) { return tc_std_trait_call(node, recv, tc_arg_value_at(args_sl, 0), id, shown, args_sl, 0) }
     // A receiver of no type yet is judged once a later use fills it, as `x.method(..)` is.
-    if tc_is_unbound_metavar(recv) != 0 { return tc_std_trait_call(node, recv, tc_arg_value_at(args_sl, 0), tr, shown, method, args_sl, 0) }
+    if tc_is_unbound_metavar(recv) != 0 { return tc_std_trait_call(node, recv, tc_arg_value_at(args_sl, 0), id, shown, args_sl, 0) }
     let sig = tc_derived_sig(recv, method)
     if sig == -1 { return -1 }
     let fs = fnsig_pool.get(sig).unwrap()
@@ -41432,11 +41458,11 @@ fn tc_not_built_text(subject: Str, at: Str, why: Str) -> Str {
     "{subject} is not built yet{at}: the compiler cannot {why}"
 }
 
-fn tc_std_trait_unbuilt_help(method: Str) -> Str {
-    match method {
-        "debug" => "build the text from the parts of the value whose `debug` is built"
-        "clone" => "build the copy from the parts of the value"
-        _ => "compare one part of the value at a time"
+fn tc_std_trait_unbuilt_help(id: StdTraitMethod) -> Str {
+    match id {
+        StdTraitMethod.Debug => "build the text from the parts of the value whose `debug` is built"
+        StdTraitMethod.Clone => "build the copy from the parts of the value"
+        StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp | StdTraitMethod.Display => "compare one part of the value at a time"
     }
 }
 
@@ -42037,8 +42063,8 @@ pub fn tc_builtin_to_json(tid: Int) -> Bool ! State {
 // no trait declares records the member.
 fn tc_note_derived_call(node: Int, recv: Int, method: Str) ! TypeCheck.Resolve {
     if tc_derived_sig(recv, method) < 0 { return }
-    match tc_std_trait_of_method(method) {
-        Some(tr) => nr_note_call_decl(node, tc_trait_method_decl(tr, method))
+    match std_trait_method_of(method) {
+        Some(id) => nr_note_call_decl(node, tc_std_method_decl(id))
         None => { if tc_derived_method_trait(method) == "Serialize" { tc_calls.derived_member_calls.insert(node, DerivedMember.ToJson) } }
     }
 }
@@ -42054,8 +42080,13 @@ fn tc_refuse_derived_method_at(recv: Int, method: Str, node: Int) ! Diag.Report 
         return
     }
     match tc_std_trait_unbuilt(recv, tr) {
-        Some(why) => diag_error_at("TypeError", TYPE_ERROR, tc_not_built_text("`{method}` on `{type_to_str(recv)}`", "", why), node,
-            tc_std_trait_unbuilt_help(method))
+        Some(why) => {
+            let help = match std_trait_method_of(method) {
+                Some(id) => tc_std_trait_unbuilt_help(id)
+                None => ""
+            }
+            diag_error_at("TypeError", TYPE_ERROR, tc_not_built_text("`{method}` on `{type_to_str(recv)}`", "", why), node, help)
+        }
         None => {}
     }
 }
@@ -44738,11 +44769,13 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // trait ranks above another (sections/03c_protocols.md *Built-in Type Method
         // Dispatch*). A type without the std trait leaves the user trait the one owner.
         if qualified == -1 {
-            match tc_std_trait_owner(obj_t, method) {
-                Some(tr) => {
-                    let users = tc_std_method_user_owners(obj_t, tr, method)
-                    if users.len() == 0 { return tc_std_trait_call(node, obj_t, recv_node, tr, tc_core_trait_shown(tr), method, args_sl, 1) }
-                    if tc_std_trait_holds(obj_t, tr, method) { return tc_std_method_ambiguity(node, obj_t, recv_node, args_sl, tr, method, users) }
+            match tc_call_std_method(node, std_trait_method_of(method)) {
+                Some(id) => {
+                    if tc_std_trait_owns(obj_t, id) {
+                        let users = tc_std_method_user_owners(obj_t, id)
+                        if users.len() == 0 { return tc_std_trait_call(node, obj_t, recv_node, id, tc_core_trait_shown(std_trait_method_trait(id)), args_sl, 1) }
+                        if tc_std_trait_holds(obj_t, id) { return tc_std_method_ambiguity(node, obj_t, recv_node, args_sl, id, users) }
+                    }
                 }
                 None => {}
             }
@@ -45761,8 +45794,16 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // Resolve through the trait-qualified fnsig key. From/TryFrom register
             // one key per impl (handled via the builtin-method path
             // below), so a bare-key fallback keeps any non-trait inherent sig.
-            let sole_trait = tc_method_trait_names(tname, method)
-            let sig = tc_call_view_sig(tc_type_method_sig(tname, method))
+            //
+            // A derived std trait method is found under the name of the method the call's
+            // record names, which is the spelled one until something records another.
+            let std_id = tc_call_std_method(node, std_trait_method_of(method))
+            let member = match std_id {
+                Some(id) => std_trait_method_name(id)
+                None => method
+            }
+            let sole_trait = tc_method_trait_names(tname, member)
+            let sig = tc_call_view_sig(tc_type_method_sig(tname, member))
             if sig != -1 {
                 tc_note_open_method_receiver(recv_node, obj_t)
                 // Before the argument check: an argument typed by an impl binder takes the
@@ -45773,7 +45814,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_check_method_impl_bounds(sig, obj_t, node)
                 let sdecl = fnsig_pool.get(sig).unwrap().decl
                 if sole_trait == "" && sdecl < 0 {
-                    tc_refuse_derived_method_at(obj_t, method, node)
+                    tc_refuse_derived_method_at(obj_t, member, node)
                 }
                 if sole_trait == "" && sdecl >= 0 && node_is_pub(sdecl) == 0 && !tc_same_module(node_module(sdecl), nr_current_module) {
                     diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private function `{node_name(sdecl)}` from another module", node, "mark the function as `pub` in its module")
@@ -45788,7 +45829,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // receiver picked the signature and the receiver is the only thing that
                 // tells two impls of one method name apart.
                 nr_note_call_decl(node, fnsig_pool.get(sig).unwrap().decl)
-                if sole_trait == "" && sdecl < 0 { tc_note_derived_call(node, obj_t, method) }
+                if sole_trait == "" && sdecl < 0 { tc_note_derived_call(node, obj_t, member) }
                 // A method's OWN bounded type param (`fn combine[U: Add](self, ...)`)
                 // registers into the same fnsig with the same parallel name+bound side-
                 // tables, so enforce it at the call the same way (E0306). self_offset=1:
@@ -45818,17 +45859,21 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // Synthesized @derive(Eq)/@derive(Ord) methods have no user
             // fnsig. eq -> Bool, cmp -> Ordering. (User `impl Eq/Ord` resolves
             // through the trait-qualified fnsig above; this is the derive path.)
-            if method == "eq" && tc_type_has_eq_impl(tname) != 0 {
-                return TYPE_BOOL
-            }
-            if method == "cmp" && tc_type_has_ord_impl(tname) != 0 {
-                let ot = tc_compiler_known_tid("Ordering")
-                if ot != -1 { return ot }
-                // Ordering is declared in lib/std/traits.bl, so a program that never pulls
-                // it in has no tid for it — the same reading register_derive_method_sigs
-                // takes when it leaves `cmp` unregistered. An absence: the method's return
-                // type is a type this program does not have.
-                return -1
+            match std_id {
+                Some(StdTraitMethod.Eq) => { if tc_type_has_eq_impl(tname) != 0 { return TYPE_BOOL } }
+                Some(StdTraitMethod.Cmp) => {
+                    if tc_type_has_ord_impl(tname) != 0 {
+                        let ot = tc_compiler_known_tid("Ordering")
+                        if ot != -1 { return ot }
+                        // Ordering is declared in lib/std/traits.bl, so a program that never
+                        // pulls it in has no tid for it: the same reading
+                        // register_derive_method_sigs takes when it leaves `cmp` unregistered.
+                        // An absence: the method's return type is a type this program does
+                        // not have.
+                        return -1
+                    }
+                }
+                Some(StdTraitMethod.Clone) | Some(StdTraitMethod.Debug) | Some(StdTraitMethod.Hash) | Some(StdTraitMethod.Ne) | Some(StdTraitMethod.Display) | None => {}
             }
             // The receiver type is KNOWN, but no resolution path matched. Emit E0505
             // here (typecheck) instead of deferring to the codegen backstop — name
@@ -45855,16 +45900,17 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // is target-directed. The hint is the whole ENCLOSING target, so it is right only where
         // the target is the value's own slot; a list element or a carrier argument narrows it
         // elsewhere and is not this arm's to widen.
-        if tc_is_into_method(method) {
+        let mirror = tc_call_mirror_method(node, method)
+        if mirror != "" {
             if tc_construct_hint < 0 { return -1 }
-            let conv = tc_mirror_conversion_trait(method)
-            let call = "`.{method}()`"
+            let conv = tc_mirror_conversion_trait(mirror)
+            let call = "`.{mirror}()`"
             // A generic callee's parameter (`take[U](b: Box[U])`) is filled by this call, so
             // its binders are metavariables the chosen impl solves. `.try_into()` answers the
             // Result its target rides in.
             let target = tc_conversion_target_of(conv, tc_with_foreign_typevars_fresh(tc_construct_hint))
             if target < 0 { return -1 }
-            nr_note_call_decl(node, tc_trait_method_decl(tc_conversion_mirror_of(conv), method))
+            nr_note_call_decl(node, tc_trait_method_decl(tc_conversion_mirror_of(conv), mirror))
             let answer = tc_static_conversion_answer(conv, target)
             let found = tc_conversion_impl_for(conv, obj_t, target)
             if tc_defer_conversion(node, found, obj_t, target) { return answer }
@@ -46183,9 +46229,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 } else {
                     tc_builtin_receiver_name(qt_recv)
                 }
+                // The std trait method the call is of, if any: name resolution recorded the
+                // trait's declaration the callee names.
+                let qt_std_id = tc_call_std_method(node, tc_std_trait_method_id(tc_trait_method_decl(qt_trait, method)))
                 // A user trait's method on a receiver of no type yet runs at the type a later use
                 // fills, as the dotted call does.
-                if tc_is_unbound_metavar(qt_recv) != 0 && !tc_is_std_trait_method(qt_trait, method) {
+                if tc_is_unbound_metavar(qt_recv) != 0 && qt_std_id.is_none() {
                     let late = tc_defer_open_receiver_call(node, qt_recv, qt_args)
                     if late != -1 { return late }
                 }
@@ -46228,9 +46277,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         return tc_error_recovery_tid()
                     }
                 }
-                if tc_is_std_trait_method(qt_trait, method) {
-                    let qt_std = tc_std_trait_qualified_call(node, obj_name, qt_trait, method, qt_args, qt_recv)
-                    if qt_std != -1 { return qt_std }
+                match qt_std_id {
+                    Some(id) => {
+                        let qt_std = tc_std_trait_qualified_call(node, obj_name, id, qt_args, qt_recv)
+                        if qt_std != -1 { return qt_std }
+                    }
+                    None => {}
                 }
                 // No answer above, and no impl of the trait can hold for this receiver: the call
                 // has no method to run, so it reports as `x.method()` does.
@@ -50308,10 +50360,7 @@ fn tc_tm_check_reached(node: Int, inside: Set[Int], assigns: Map[Int, List[Int]]
         CallReach.Fn | CallReach.TraitImpl | CallReach.TraitBound | CallReach.Variant => tc_tm_check_runs(node, inside, assigns, f, f.decl)
         // A call of a module `let` runs the closure it holds, which has no declared row.
         CallReach.LetValue | CallReach.Value | CallReach.Builtin | CallReach.BuiltinMethod | CallReach.Derived | CallReach.BuiltinRecvImpl | CallReach.Poison => tc_tm_check_runs(node, inside, assigns, f, -1)
-        CallReach.Unknown => {
-            tc_note_call_row_unknown(node)
-            tc_tm_check_runs(node, inside, assigns, f, -1)
-        }
+        CallReach.Unknown => tc_calls.late_rereads.push(CallReread.TraceMsg(TmReread { node: node, inside: inside, assigns: assigns }))
     }
 }
 
@@ -50691,8 +50740,10 @@ fn tc_tm_row_why(node: Int, f: ReachedCall) -> Str ! TypeCheck.Resolve, Diag.Rep
             if row.len() > 0 { "calls `{tc_tm_callee_shown(node, f.decl)}`, which has the row `! {row.join(", ")}`" } else { "" }
         }
         CallReach.Value | CallReach.Builtin | CallReach.BuiltinMethod | CallReach.Derived | CallReach.BuiltinRecvImpl | CallReach.Poison => ""
+        // A std trait method's row is empty by its trait's contract, so only the kind is
+        // missing, which the late judges give it.
         CallReach.Unknown => {
-            tc_note_call_row_unknown(node)
+            tc_calls.late_rereads.push(CallReread.Note(node))
             ""
         }
     }
@@ -55216,6 +55267,7 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
     // whose metavar is still unbound is genuinely under-determined. A deferred conversion
     // no definition chose (a module-scope one has no definition) is chosen here.
     tc_flush_program_deferrals(true)
+    tc_reread_late_calls()
     tc_report_call_row_unknown()
 }
 
@@ -58014,6 +58066,30 @@ type ErMiss {
     what: Str
 }
 
+// A call the effect check read before its kind was known, with the walk state to charge it in.
+type ErReread {
+    program: Int
+    node: Int
+    held: List[Str]
+    owner: ErOwner
+}
+
+// A call the check of a `trace.log` message read before its kind was known, with the walk
+// state to judge it in.
+type TmReread {
+    node: Int
+    inside: Set[Int]
+    assigns: Map[Int, List[Int]]
+}
+
+// A call a check read before the late judges gave it a kind, and what the check does with it
+// once they have: charge it, judge it in a message, or only require that it has a kind.
+type CallReread {
+    Charge(ErReread)
+    TraceMsg(TmReread)
+    Note(Int)
+}
+
 // A test is named by a string, not an identifier, so the header quotes it as the source does (§2.20).
 fn tc_er_root_shown(owner: ErOwner) -> Str {
     if owner.decl >= 0 && node_kind(owner.decl) == NodeKind.TestBlock { "test \"{owner.name}\"" } else { "`{owner.name}`" }
@@ -58343,6 +58419,7 @@ pub fn tc_receiver_name(r: Receiver) -> Str {
     }
 }
 
+// What a call reaches. A trait kind (TraitImpl, TraitBound) always has its declaration.
 type ReachedCall {
     kind: CallReach
     decl: Int
@@ -58451,20 +58528,20 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             // type a later use fills, and the late replay notes the call again at that type.
             if rk == TyKind.Unknown { return CallReach.Unknown }
             if is_builtin_method_on_receiver(rk, method) != 0 { return CallReach.BuiltinMethod }
-            // The owner lowering reads, so a fieldless enum's eq and cmp are built-in here too.
-            if tc_std_trait_owner(recv, method).is_some() { return CallReach.BuiltinMethod }
+            // A std trait method call has its kind from the trait's declaration, which its judge
+            // records, and its name says nothing before that: a call the check reads first is
+            // read again once the late judge has run (tc_reread_late_calls).
+            let std_id = std_trait_method_of(method)
+            match std_id {
+                Some(id) => { if tc_std_trait_owns(recv, id) { return CallReach.Unknown } }
+                None => {}
+            }
             if (rk == TyKind.Struct || rk == TyKind.Enum) && tc_field_tid_at_instance(recv, method) >= 0 { return CallReach.Value }
             // Into is compiler-known on every receiver, a Map too, whose closed surface omits it.
             if tc_is_into_method(method) { return CallReach.BuiltinMethod }
             if rk == TyKind.Struct || rk == TyKind.Enum || rk == TyKind.Typevar {
-                match tc_std_trait_of_method(method) {
-                    Some(tr) => {
-                        // A type parameter answers through its bound, and a written impl
-                        // answers before a derive of the same trait.
-                        if rk == TyKind.Typevar { return CallReach.TraitBound }
-                        if tc_written_impl_holds(recv, tr, method) { return CallReach.TraitImpl }
-                        return CallReach.Derived
-                    }
+                match std_id {
+                    Some(_) => { return CallReach.Unknown }
                     None => {
                         if tc_derived_sig(recv, method) >= 0 { return CallReach.Derived }
                     }
@@ -58493,10 +58570,6 @@ fn tc_derived_sig(recv: Int, method: Str) -> Int {
 // The declared row a call runs: the impl's for a concrete receiver, the trait method's for a
 // bound, and otherwise the signature's, with `_` read off this call's instance and FFI kept.
 fn tc_call_row(node: Int, f: ReachedCall) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    // A trait call with no declaration is a qualified std trait call on a later-filled receiver,
-    // or Display's `display`, which no trait declares. Neither has a row, and an impl may not
-    // add one.
-    if f.decl < 0 && (f.kind == CallReach.TraitImpl || f.kind == CallReach.TraitBound) { return [] }
     match f.kind {
         CallReach.TraitImpl => tc_er_impl_row(tc_er_call_receiver(node), f.decl, tc_er_call_want(node, tc_no_binds), 0)
         CallReach.TraitBound => tc_er_fn_row(f.decl)
@@ -58552,8 +58625,6 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
             tc_er_require(program, node, held, owner, "{node_name(ed)}.{node_name(f.decl)}", tc_er_op_effect(ed, f.decl))
         }
         CallReach.TraitImpl => {
-            // With no declaration it is a std trait method, whose row tc_call_row reads as empty.
-            if f.decl < 0 { return }
             if tc_er_charge_stmt_op(program, node, held, owner, f) { return }
             // `Closeable.close(r)` names the trait but runs the impl of a concrete `r`.
             for req in tc_call_row(node, f) { tc_er_require(program, node, held, owner, node_name(f.decl), req) }
@@ -58562,7 +58633,6 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
             // A call through a bound reaches the trait's own declaration, which registers no row
             // in its signature, so the row is read off the declaration. `_` there is opaque:
             // the type parameter stands for every impl (§4.15.3).
-            if f.decl < 0 { return }
             let shown = "{tc_er_receiver_shown(node, tc_method_block.get(f.decl) ?? -1)}.{node_name(f.decl)}"
             for req in tc_call_row(node, f) {
                 if req != "FFI" && !req.starts_with("FFI.") { tc_er_require(program, node, held, owner, shown, req) }
@@ -58620,7 +58690,36 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
         CallReach.Builtin | CallReach.BuiltinMethod | CallReach.Derived | CallReach.BuiltinRecvImpl | CallReach.Poison => {}
         // A collect walk can reach a body no check walks, a test block's, whose unknown call
         // must not stand as an internal error.
-        CallReach.Unknown => if !owner.collect { tc_note_call_row_unknown(node) }
+        CallReach.Unknown => if !owner.collect {
+            tc_calls.late_rereads.push(CallReread.Charge(ErReread { program: program, node: node, held: held, owner: owner }))
+        }
+    }
+}
+
+// The checks run before the late judges, so a call whose receiver a later use fills has no
+// declaration when a check first reads it. Each such call is read again by its kind once the
+// judges have run, and a call that still has none is the defect tc_report_call_row_unknown
+// names. A read again can walk into a call no check read yet, so the queue is drained.
+fn tc_reread_late_calls() ! TypeCheck.Resolve, Diag.Report {
+    while tc_calls.late_rereads.len() > 0 {
+        let calls = tc_calls.late_rereads
+        tc_calls.late_rereads = []
+        for c in calls {
+            let node = match c {
+                CallReread.Charge(r) => r.node
+                CallReread.TraceMsg(r) => r.node
+                CallReread.Note(n) => n
+            }
+            let f = tc_call_facts(node)
+            let known = f.kind != CallReach.Unknown
+            if !known { tc_note_call_row_unknown(node) }
+            match c {
+                CallReread.Charge(r) => if known { tc_er_charge_call(r.program, r.node, r.held, r.owner, f) }
+                // With no kind, the closures the call runs and its writes are still judged.
+                CallReread.TraceMsg(r) => if known { tc_tm_check_reached(r.node, r.inside, r.assigns, f) } else { tc_tm_check_runs(r.node, r.inside, r.assigns, f, -1) }
+                CallReread.Note(_) => {}
+            }
+        }
     }
 }
 

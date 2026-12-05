@@ -1,0 +1,158 @@
+// A call of a std trait method (`clone`, `debug`, `hash`, `eq`, `ne`, `cmp`, `display`) records
+// the trait's declaration of the method. Once a call has that record, inference types the call
+// from the method the record names, never by reading the method's spelling again, so a record
+// at another std trait method changes the type inference answers. The plant rows put such a
+// record on a call and infer it again. The guard rows hold the text of each report that names
+// a std trait method.
+
+import cg_test_helpers.{cg_probe_compile}
+import parser.{node_count, node_kind, node_method, node_source_module, node_line, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{infer_type, tc_type_str, tc_call_decl_plant, tc_call_decl_node, tc_trait_method_decl, TypeCheck}
+import typecheck_probe_helpers.{typecheck_program}
+import diagnostics.{Diag, diag_entries}
+
+fn src_calls() -> Str {
+    #"@derive(Clone, Debug, Eq, Ord, Hash)
+type Zq { a: Int }
+
+fn main() {
+    let q = Zq { a: 1 }
+    let n = 3
+    let c = Zq { a: 2 }.clone()
+    let e = (3).eq(4)
+    let o = (3).cmp(5)
+    let h = (7).hash()
+    let k = n.clone()
+    let late = q.debug()
+    io.println("{c.a} {e} {o == Ordering.Less} {k} {late} {h}")
+}
+"#
+}
+
+fn probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The one call of `method` on `line` of the probe's own source. A derive adds calls of its own,
+// on the line of the type it derives for.
+fn only_call_of(method: Str, line: Int) -> Int ! IO.Print {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == method && node_line(i) == line { out.push(i) }
+        i = i + 1
+    }
+    if out.len() != 1 { io.println("FAIL: {out.len()} calls of `{method}` on line {line} of the probe") }
+    assert_eq(out.len(), 1)
+    out.get(0).unwrap()
+}
+
+fn inferred(call: Int) -> Str {
+    with handler Diag {}, handler TypeCheck {} {
+        tc_type_str(infer_type(call))
+    }
+}
+
+// The call's own record names the trait's method, so a plant below is the only change.
+fn assert_records(call: Int, tr: Str, method: Str) ! IO.Print {
+    let want = tc_trait_method_decl(tr, method)
+    let got = tc_call_decl_node(call)
+    if got != want { io.println("FAIL: the call records node {got}, want {tr}.{method} at {want}") }
+    assert(want >= 0 && got == want)
+}
+
+test "a derived method call types as the std method its record names" {
+    let _ = probe("std_method_record_clone_probe", src_calls())
+    let call = only_call_of("clone", 7)
+    assert_records(call, "Clone", "clone")
+    assert_eq(inferred(call), "Zq")
+    tc_call_decl_plant(call, tc_trait_method_decl("Debug", "debug"))
+    assert_eq(inferred(call), "Str")
+}
+
+test "a built-in method call types as the std method its record names" {
+    let _ = probe("std_method_record_eq_probe", src_calls())
+    let call = only_call_of("eq", 8)
+    assert_records(call, "Eq", "eq")
+    assert_eq(inferred(call), "Bool")
+    tc_call_decl_plant(call, tc_trait_method_decl("Ord", "cmp"))
+    assert_eq(inferred(call), "Ordering")
+}
+
+test "a record at a final std method types the call as that method" {
+    let _ = probe("std_method_record_display_probe", src_calls())
+    let call = only_call_of("hash", 10)
+    assert_records(call, "Hash", "hash")
+    assert_eq(inferred(call), "U64")
+    tc_call_decl_plant(call, tc_trait_method_decl("Display", "display"))
+    assert_eq(inferred(call), "Str")
+}
+
+test "a record at the method a trait shares types the call as the method it names" {
+    let _ = probe("std_method_record_ne_probe", src_calls())
+    let call = only_call_of("cmp", 9)
+    assert_records(call, "Ord", "cmp")
+    assert_eq(inferred(call), "Ordering")
+    tc_call_decl_plant(call, tc_trait_method_decl("Eq", "ne"))
+    assert_eq(inferred(call), "Bool")
+}
+
+// Guard rows: the reports that name a std trait method keep their text.
+
+// The probe's errors, each message followed by its notes.
+fn reported(stem: Str, src: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    let _ = typecheck_program("build/{stem}_probe.bl", src)
+    let mut out = ""
+    for d in diag_entries {
+        if d.severity == "error" { out = out.concat(d.message).concat("\n").concat(d.notes.join("\n")).concat("\n") }
+    }
+    out
+}
+
+fn assert_reports(label: Str, got: Str, want: Str) ! IO.Print {
+    if !got.contains(want) { io.println("FAIL: {label}: reported [{got}], want it to hold [{want}]") }
+    assert(got.contains(want))
+}
+
+test "a std method called through a built-in type's name names its trait" {
+    let got = reported("std_method_through_int", "fn main() \{\n    let x = 5\n    io.println(Int.clone(x).to_string())\n}\n")
+    assert_reports("Int.clone", got, "`clone` is a method of `Int`, not a function of the type")
+}
+
+test "a std method a user trait also gives a built-in type names both owners" {
+    let src = "trait Twin \{\n    fn clone(self) -> Int\n}\n\nimpl Twin for Int \{\n    fn clone(self) -> Int \{ self + 1 }\n}\n\nfn main() \{\n    io.println(Int.clone(5).to_string())\n}\n"
+    let got = reported("std_method_two_owners_through_int", src)
+    assert_reports("Int.clone two owners", got, "`clone` is a built-in `Clone` method of `Int` and is also defined by `Twin`")
+}
+
+test "a derived method called through its type's name names its trait" {
+    let src = "@derive(Debug)\ntype Zr \{ a: Int }\n\nfn main() \{\n    let r = Zr \{ a: 1 }\n    io.println(Zr.debug(r))\n}\n"
+    let got = reported("std_method_derived_through_type", src)
+    assert_reports("Zr.debug", got, "`debug` is a method of `Zr`, not a function of the type")
+}
+
+test "a std method a user trait also gives a built-in value is ambiguous at the call" {
+    let src = "trait Order \{\n    fn cmp(self, other: Int) -> Int\n}\n\nimpl Order for Int \{\n    fn cmp(self, other: Int) -> Int \{ self - other }\n}\n\nfn main() \{\n    let n = 4\n    io.println(\"\{n.cmp(2)}\")\n}\n"
+    let got = reported("std_method_ambiguous_on_int", src)
+    assert_reports("n.cmp ambiguous", got, "ambiguous method call: `.cmp` is defined in multiple traits implemented by Int (Ord and Order)")
+}
+
+test "eq and cmp on a type with neither trait are unresolved" {
+    let src = "type Zp \{ a: Int }\n\nfn main() \{\n    let p = Zp \{ a: 1 }\n    io.println(\"\{p.eq(p)} \{p.cmp(p)}\")\n}\n"
+    let got = reported("std_method_eq_cmp_without_trait", src)
+    assert_reports("p.eq", got, "unresolved method `.eq` on type Zp")
+    assert_reports("p.cmp", got, "unresolved method `.cmp` on type Zp")
+}
+
+test "a std method on a type parameter bound by another std trait is refused" {
+    let src = "fn same[T: Debug](x: T) -> Bool \{\n    x.ne(x)\n}\n\nfn main() \{\n    io.println(\"\{same(1)}\")\n}\n"
+    let got = reported("std_method_tparam_other_bound", src)
+    assert_reports("T: Debug ne", got, "type parameter `T` is bounded by Debug, and none of them declares method `ne`")
+}

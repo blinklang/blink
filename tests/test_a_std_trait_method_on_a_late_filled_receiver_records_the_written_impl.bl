@@ -1,0 +1,107 @@
+// A std trait method call on a receiver a later use fills (`lw.get(0).unwrap().debug()` with `lw`
+// filled further down the loop) reaches the method the receiver's type writes in its impl, the
+// same declaration the call records when the receiver's type is written in place. A derived
+// method has no declaration of its own, so its call records the trait's.
+
+import cg_test_helpers.{cg_probe_compile}
+import parser.{node_count, node_kind, node_method, node_source_module, node_line, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{tc_call_decl_node, tc_trait_method_decl}
+import diagnostics.{Diag}
+
+fn src_calls() -> Str {
+    #"@derive(Debug)
+type Q { a: Int }
+type W { a: Int }
+impl Debug for W { fn debug(self) -> Str { "W!{self.a}" } }
+type C { a: Int }
+impl Clone for C { fn clone(self) -> C { C { a: self.a + 1 } } }
+
+fn main() {
+    let mut lq = []
+    let mut lw = []
+    let mut lc = []
+    for _ in 0..2 {
+        if lq.len() > 0 {
+            io.println(lq.get(0).unwrap().debug())
+            io.println(lw.get(0).unwrap().debug())
+            io.println(lc.get(0).unwrap().clone().a.to_string())
+        }
+        lq.push(Q { a: 3 })
+        lw.push(W { a: 4 })
+        lc.push(C { a: 5 })
+    }
+    io.println(W { a: 6 }.debug())
+    io.println(C { a: 7 }.clone().a.to_string())
+}
+"#
+}
+
+fn probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The one call of `method` on `line` of the probe's own source. A derive adds calls of its own,
+// on the line of the type it derives for.
+fn only_call_of(method: Str, line: Int) -> Int ! IO.Print {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == method && node_line(i) == line { out.push(i) }
+        i = i + 1
+    }
+    if out.len() != 1 { io.println("FAIL: {out.len()} calls of `{method}` on line {line} of the probe") }
+    assert_eq(out.len(), 1)
+    out.get(0).unwrap()
+}
+
+fn assert_same_record(late: Int, typed: Int) ! IO.Print {
+    let got = tc_call_decl_node(late)
+    let want = tc_call_decl_node(typed)
+    if got != want { io.println("FAIL: the late call records node {got}, the typed call node {want}") }
+    assert(want >= 0 && got == want)
+    assert(node_kind(want) == NodeKind.FnDef)
+}
+
+test "a late-filled receiver's written debug records the impl's method, as a typed receiver's does" {
+    let _ = probe("late_std_method_record_debug", src_calls())
+    let late = only_call_of("debug", 15)
+    let typed = only_call_of("debug", 22)
+    assert_same_record(late, typed)
+    assert(tc_call_decl_node(late) != tc_trait_method_decl("Debug", "debug"))
+}
+
+test "a late-filled receiver's written clone records the impl's method, as a typed receiver's does" {
+    let _ = probe("late_std_method_record_clone", src_calls())
+    assert_same_record(only_call_of("clone", 16), only_call_of("clone", 23))
+}
+
+test "a late-filled receiver's derived debug records the trait's method" {
+    let _ = probe("late_std_method_record_derived", src_calls())
+    let want = tc_trait_method_decl("Debug", "debug")
+    assert(want >= 0)
+    assert_eq(tc_call_decl_node(only_call_of("debug", 14)), want)
+}
+
+test "a late-filled receiver's written hash records the impl's method, as a typed receiver's does" {
+    let _ = probe("late_std_method_record_hash", #"@derive(Eq)
+type H { a: Int }
+impl Hash for H { fn hash(self) -> U64 { self.a.to_u64() } }
+
+fn main() {
+    let mut lh = []
+    for _ in 0..2 {
+        if lh.len() > 0 { let _ = lh.get(0).unwrap().hash() }
+        lh.push(H { a: 5 })
+    }
+    let _ = H { a: 6 }.hash()
+}
+"#)
+    assert_same_record(only_call_of("hash", 8), only_call_of("hash", 11))
+}
