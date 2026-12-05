@@ -29367,7 +29367,8 @@ fn nr_module_declares(mod_name: Str, name: Str) -> Int {
 let mut tc_call_decl: Map[Int, Int] = Map()
 
 // The declaration node this call resolved to, or -1 for a callee that is not a declaration:
-// a closure value, a builtin, an intrinsic.
+// a closure value, a builtin, an intrinsic. A std trait method named as a value (a FieldAccess
+// node, not a call) records its trait's declaration here too.
 pub fn tc_call_decl_node(call_node: Int) -> Int ! State {
     tc_call_decl.get(call_node) ?? -1
 }
@@ -29704,6 +29705,11 @@ pub type Decl {
 pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if node < 0 { return None }
     let k = node_kind(node)
+    // A std trait method named as a value records its declaration as a call of it does.
+    if k == NodeKind.FieldAccess {
+        let d = tc_call_decl_node(node)
+        return if d >= 0 { Some(Decl.Node(d)) } else { None }
+    }
     if k == NodeKind.Call || k == NodeKind.MethodCall {
         // An intrinsic answers first: a call typecheck read as one reaches no declaration,
         // whatever name resolution recorded for its spelling.
@@ -35311,13 +35317,18 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
     }
     let self_tid = tc_method_value_fixed(r.binders.get(0).unwrap())
     let trait_shown = tc_trait_shown(r.trait_key)
+    let decl = tc_trait_method_decl(r.trait_key, r.name)
+    // A std trait method named as a value records the trait's declaration of it, as a call of it
+    // does: lowering reads which method the value is from the record, not from its spelling.
+    let std_method = tc_std_trait_method_id(decl).is_some()
+    if std_method { nr_note_call_decl(node, decl) }
     if type_kind(self_tid) == TyKind.Typevar {
         let bounds = tc_tparam_bound_traits(type_to_str(self_tid))
         if bounds != "" && tc_pipe_has(bounds, r.trait_key) == 0 {
             tc_report_tparam_not_bound_by(node, self_tid, r.written, r.name)
             return
         }
-        tc_record_method_value_own_binders(node, tc_trait_method_decl(r.trait_key, r.name))
+        tc_record_method_value_own_binders(node, decl)
         if bounds == "" || r.trait_args.len() == 0 {
             tc_record_instance_trait(node, r.trait_key, [])
             return
@@ -35339,8 +35350,10 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
         tc_record_instance_trait(node, r.trait_key, bound_args)
         return
     }
-    if tc_is_std_trait_method(r.trait_key, r.name) {
-        if tc_type_satisfies_bound(self_tid, r.trait_key) == -1 { tc_report_method_value_no_impl(node, shown, self_tid, trait_shown) }
+    if std_method {
+        if tc_type_satisfies_bound(self_tid, r.trait_key) == -1 {
+            tc_report_method_value_no_impl(node, shown, self_tid, trait_shown)
+        }
         return
     }
     let mut want: List[Int] = []
@@ -40766,14 +40779,7 @@ pub fn tc_std_trait_owns(tid0: Int, id: StdTraitMethod) -> Bool ! State {
 // method `id`, so the method the derive made answers it where no written impl does.
 pub fn tc_type_derives(tid0: Int, id: StdTraitMethod) -> Bool ! State {
     // A final method has no derived body: its default is the one body every type runs.
-    match id {
-        StdTraitMethod.Clone => tc_tid_base_derives(tid0, "Clone")
-        StdTraitMethod.Debug => tc_tid_base_derives(tid0, "Debug")
-        StdTraitMethod.Hash => tc_tid_base_derives(tid0, "Hash")
-        StdTraitMethod.Eq => tc_tid_base_derives(tid0, "Eq")
-        StdTraitMethod.Cmp => tc_tid_base_derives(tid0, "Ord")
-        StdTraitMethod.Display | StdTraitMethod.Ne => false
-    }
+    !std_trait_method_is_final(id) && tc_tid_base_derives(tid0, std_trait_method_trait(id))
 }
 
 // As tc_type_derives, for a derived member that no trait declares.

@@ -26,7 +26,7 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, builtin_method_row, builtin_method_of, builtin_place_method_index}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
 import typecheck.{
     TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
@@ -2239,9 +2239,9 @@ pub fn lower_method_value(node: Int, trait_name: Str) -> Int ! State, Diag.Repor
         if symbol == "" { return -1 }
         return cg_eff_lower_fn_value(node, decl, symbol, cg_decl_takes_ev(decl))
     }
-    match cc_std_trait_named(trait_name, method) {
+    match cc_recorded_std_trait(node) {
         Some(id) => {
-            if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, trait_name, method, recv_tid, id) }
+            if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, recv_tid, id) }
             if tc_type_derives(recv_tid, id) { return cg_eff_lower_fn_value(node, -1, cc_derived_symbol(recv_tid, id), false) }
         }
         None => {}
@@ -2249,15 +2249,10 @@ pub fn lower_method_value(node: Int, trait_name: Str) -> Int ! State, Diag.Repor
     cc_trait_impl_not_found(node, trait_name, method, recv_tid)
 }
 
-// The open std trait method `Trait.m` names, read from the trait's own declaration of it.
-fn cc_std_trait_named(trait_key: Str, method: Str) -> Option[StdTraitMethod] ! State {
-    tc_std_trait_method_id(tc_trait_method_decl(trait_key, method))
-}
-
 // The std trait method `id` over the type `recv_tid` the compiler answers, named as a value. A
 // range's debug and the clone of a range whose bound has a written `clone` have a C function to
 // forward to; every other answer is a thunk with the inlined body.
-fn cc_std_trait_method_value(node: Int, trait_name: Str, method: Str, recv_tid: Int, id: StdTraitMethod) -> Int ! State, Diag.Report {
+fn cc_std_trait_method_value(node: Int, recv_tid: Int, id: StdTraitMethod) -> Int ! State, Diag.Report {
     let r = tc_resolve(recv_tid)
     let range = cc_kind(r) == TyKind.Range
     match id {
@@ -2278,7 +2273,7 @@ fn cc_std_trait_method_value(node: Int, trait_name: Str, method: Str, recv_tid: 
         }
         StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp => {}
     }
-    cg_eff_lower_inlined_method_value(node, trait_name, method)
+    cg_eff_lower_inlined_method_value(node, id)
 }
 
 // A value that forwards to a function the compiler writes with no declaration, which takes no
@@ -2300,38 +2295,25 @@ fn cc_scalar_display_value(node: Int, kind: TyKind) -> Int ! Diag.Report {
     cg_eff_lower_fn_value(node, -1, symbol, cg_decl_takes_ev(decl))
 }
 
-// The body of a thunk for the std trait method `method` named as a value over a built-in
-// type, which lower_method_value queued: what the trait-qualified call inlines, with `params`
-// as its arguments, returned. The receiver type is the first parameter of the value's Fn type.
-pub fn lower_method_value_body(span: Int, trait_name: Str, method: Str, params: List[Int]) -> Int ! State, Diag.Report {
+// The body of a thunk for the std trait method `id` named as a value over a built-in type,
+// which lower_method_value queued: what the trait-qualified call inlines, with `params` as its
+// arguments, returned. The receiver type is the first parameter of the value's Fn type.
+pub fn lower_method_value_body(span: Int, id: StdTraitMethod, params: List[Int]) -> Int ! State, Diag.Report {
     let tid = tid_of_node(span)
     if tid < 0 { return -1 }
     let recv_tid = child_tid(tid, Slot.Param(0))
     if recv_tid < 0 || params.len() == 0 {
-        diag_ice_stage_not_built("cg_call body of `{method}` named as a value with no receiver", span)
+        diag_ice_stage_not_built("cg_call body of `{std_trait_method_name(id)}` named as a value with no receiver", span)
         return -1
     }
     let mark = cg_expr_pending_count()
-    let result = cc_method_value_of(span, recv_tid, trait_name, method, params)
+    // What a trait-qualified call of `id` inlines, on the values `params` rather than on written
+    // arguments. lower_method_value queued a clone only where it is the value itself.
+    let result = cc_std_trait_of_values(span, tc_resolve(recv_tid), id, params.get(0).unwrap(), params.get(1) ?? -1)
     let mut stmts = cg_expr_take_pending(mark)
     if result < 0 { return -1 }
     stmts.push(ir_return(span, result))
     ir_block(span, stmts)
-}
-
-// What a trait-qualified call of `method` inlines over the built-in type `recv_tid`, on the
-// values `params` rather than on written arguments. lower_method_value queued a clone only
-// where it is the value itself.
-fn cc_method_value_of(span: Int, recv_tid: Int, trait_name: Str, method: Str, params: List[Int]) -> Int ! Diag.Report {
-    let value = params.get(0).unwrap()
-    let other = params.get(1) ?? -1
-    match cc_std_trait_named(trait_name, method) {
-        Some(id) => cc_std_trait_of_values(span, tc_resolve(recv_tid), id, value, other)
-        None => {
-            diag_ice_stage_not_built("cg_call body of `{trait_name}.{method}` named as a value, which no std trait the compiler answers declares", span)
-            -1
-        }
-    }
 }
 
 // The body of a thunk for the from_str of the Str-backed enum `enum_tid`, which has no C
@@ -4635,17 +4617,12 @@ fn cc_derived_call(node: Int, obj: Int, recv_tid: Int, id: StdTraitMethod) -> In
 
 // The C function the derive made for the std trait method `id` over `recv_tid`.
 fn cc_derived_symbol(recv_tid: Int, id: StdTraitMethod) -> Str ! State {
-    let method = match id {
-        StdTraitMethod.Clone => "clone"
-        StdTraitMethod.Debug => "debug"
-        StdTraitMethod.Hash => "hash"
-        StdTraitMethod.Eq => method_eq
-        StdTraitMethod.Cmp => method_cmp
-        // tc_type_derives is false for a final method, and each caller asks it first.
-        StdTraitMethod.Display | StdTraitMethod.Ne => diag_ice_abort("DerivedFinalMethod", CODEGEN_STAGE_NOT_BUILT,
+    // tc_type_derives is false for a final method, and each caller asks it first.
+    if std_trait_method_is_final(id) {
+        diag_ice_abort("DerivedFinalMethod", CODEGEN_STAGE_NOT_BUILT,
             "a derived call was built for a final std trait method, which no derive makes")
     }
-    c_derived_method_symbol(recv_tid, method)
+    c_derived_method_symbol(recv_tid, std_trait_method_name(id))
 }
 
 // A derived member no trait declares, on a value. The compiler answers to_json for a type in

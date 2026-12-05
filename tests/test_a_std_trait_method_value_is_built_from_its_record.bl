@@ -1,0 +1,149 @@
+// A std trait method named as a value (`xs.map(Clone.clone)`) records the trait's method
+// declaration on the value, as a call of it does, and lowering builds the value's thunk from
+// that record: the declaration, not the trait and method the source spells, says which body
+// the thunk has.
+
+import lower_test_helpers.{probe, rhs_of, spelled_shape, assert_eq_str}
+import cg_expr.{lower_expr}
+import cg_eff.{cg_eff_pending_thunks, cg_eff_forwarding_body}
+import typecheck.{tc_decl_of, Decl, tc_call_decl_plant, tc_trait_method_decl}
+import diagnostics.{Diag}
+import compile_test_helpers
+import parser.{node_args, sublist_get}
+
+// The declaration the value's record names, as the trait method it is, or why it has none.
+fn recorded_at(value: Int, tr: Str, method: Str) -> Str ! State {
+    match tc_decl_of(value) {
+        Some(Decl.Node(d)) => if d == tc_trait_method_decl(tr, method) { "{tr}.{method}" } else { "another declaration" }
+        Some(Decl.Binder(_)) => "a binder"
+        Some(Decl.Builtin(_)) => "a built-in row"
+        None => "no record"
+    }
+}
+
+// The body of the thunk lowering the value queues.
+fn thunk_body_of(value: Int) -> Str ! State, Diag.Report {
+    let _ = lower_expr(value)
+    match cg_eff_forwarding_body(cg_eff_pending_thunks() - 1) {
+        Some(body) => spelled_shape(body)
+        None => "a thunk with a written body"
+    }
+}
+
+fn src_values() -> Str {
+    #"@derive(Clone, Debug, Eq, Ord, Hash)
+type U { n: Int }
+
+fn differ[T: Eq](a: T, b: T) -> Bool {
+    let nt: fn(T, T) -> Bool = Eq.ne
+    nt(a, b)
+}
+
+fn main() {
+    let us = [U { n: 1 }]
+    let cu = us.map(Clone.clone)
+    let du = us.map(Debug.debug)
+    let eu: fn(U, U) -> Bool = Eq.eq
+    let ou: fn(U, U) -> Ordering = Ord.cmp
+    let hu: fn(U) -> U64 = Hash.hash
+    let ci: fn(Int) -> Int = Clone.clone
+    let di: fn(Str) -> Str = Debug.debug
+    let si: fn(Str) -> Str = Display.display
+    let sn: fn(Int) -> Str = Display.display
+    let ei: fn(Int, Int) -> Bool = Eq.eq
+    let ni: fn(Int, Int) -> Bool = Eq.ne
+    let oi: fn(Int, Int) -> Ordering = Ord.cmp
+    let hi: fn(Int) -> U64 = Hash.hash
+    let u = U { n: 2 }
+    io.println("{cu.len()} {du.len()} {eu(u, u)} {ou(u, u) == Ordering.Equal} {hu(u)}")
+    io.println("{ci(1)} {di("a")} {si("b")} {sn(4)} {differ(1, 2)} {ei(1, 2)} {ni(1, 2)} {oi(1, 2) == Ordering.Less} {hi(3)}")
+}
+"#
+}
+
+// The value inside `xs.map(V)`: the call's only argument.
+fn map_arg(name: Str) -> Int ! State, IO.Print {
+    sublist_get(node_args(rhs_of(name)), 0)
+}
+
+test "each std trait method named as a value records its trait's method" {
+    with handler Diag {} {
+        probe("std_method_value_records", src_values())
+        assert_eq_str("Clone.clone over a derive", recorded_at(map_arg("cu"), "Clone", "clone"), "Clone.clone")
+        assert_eq_str("Debug.debug over a derive", recorded_at(map_arg("du"), "Debug", "debug"), "Debug.debug")
+        assert_eq_str("Eq.eq over a derive", recorded_at(rhs_of("eu"), "Eq", "eq"), "Eq.eq")
+        assert_eq_str("Ord.cmp over a derive", recorded_at(rhs_of("ou"), "Ord", "cmp"), "Ord.cmp")
+        assert_eq_str("Hash.hash over a derive", recorded_at(rhs_of("hu"), "Hash", "hash"), "Hash.hash")
+        assert_eq_str("Clone.clone over Int", recorded_at(rhs_of("ci"), "Clone", "clone"), "Clone.clone")
+        assert_eq_str("Debug.debug over Str", recorded_at(rhs_of("di"), "Debug", "debug"), "Debug.debug")
+        assert_eq_str("Display.display over Str", recorded_at(rhs_of("si"), "Display", "display"), "Display.display")
+        assert_eq_str("Display.display over Int", recorded_at(rhs_of("sn"), "Display", "display"), "Display.display")
+        assert_eq_str("Eq.ne through a bound", recorded_at(rhs_of("nt"), "Eq", "ne"), "Eq.ne")
+        assert_eq_str("Eq.eq over Int", recorded_at(rhs_of("ei"), "Eq", "eq"), "Eq.eq")
+        assert_eq_str("Eq.ne over Int", recorded_at(rhs_of("ni"), "Eq", "ne"), "Eq.ne")
+        assert_eq_str("Ord.cmp over Int", recorded_at(rhs_of("oi"), "Ord", "cmp"), "Ord.cmp")
+        assert_eq_str("Hash.hash over Int", recorded_at(rhs_of("hi"), "Hash", "hash"), "Hash.hash")
+    }
+}
+
+test "a std trait method value is built from the trait method its record names" {
+    with handler Diag {} {
+        probe("std_method_value_planted", src_values())
+        let (di, si) = (rhs_of("di"), rhs_of("si"))
+        let (ei, ni) = (rhs_of("ei"), rhs_of("ni"))
+        let debug = thunk_body_of(di)
+        let display = thunk_body_of(si)
+        let eq = thunk_body_of(ei)
+        let ne = thunk_body_of(ni)
+        assert(debug != display)
+        assert(eq != ne)
+        tc_call_decl_plant(si, tc_trait_method_decl("Debug", "debug"))
+        assert_eq_str("display built as debug", thunk_body_of(si), debug)
+        tc_call_decl_plant(di, tc_trait_method_decl("Display", "display"))
+        assert_eq_str("debug built as display", thunk_body_of(di), display)
+        tc_call_decl_plant(ni, tc_trait_method_decl("Eq", "eq"))
+        assert_eq_str("ne built as eq", thunk_body_of(ni), eq)
+        tc_call_decl_plant(ei, tc_trait_method_decl("Eq", "ne"))
+        assert_eq_str("eq built as ne", thunk_body_of(ei), ne)
+    }
+}
+
+test "a std trait method named as a value runs over derived and built-in types" {
+    let r = compile_test_helpers.compile_and_run(src_values(), "std_method_value_record_run")
+    assert_eq(r.exit_code, 0)
+    let lines = r.out.split("\n")
+    if !lines.get(0).unwrap().starts_with("1 1 true true ") { io.println("FAIL: derived values: {r.out}") }
+    assert(lines.get(0).unwrap().starts_with("1 1 true true "))
+    if !lines.get(1).unwrap().starts_with("1 \"a\" b 4 true false true true ") { io.println("FAIL: scalar values: {r.out}") }
+    assert(lines.get(1).unwrap().starts_with("1 \"a\" b 4 true false true true "))
+}
+
+// A user trait method named as a value forwards to the impl's method, bare or with a type.
+test "a user trait method named as a value runs, bare and annotated" {
+    let bare = compile_test_helpers.compile_and_run(#"type X { v: Int }
+trait S { fn s(self, a: Int) -> Int }
+impl S for X { fn s(self, a: Int) -> Int { a + self.v } }
+trait Same { fn same(self, o: Self) -> Bool }
+impl Same for Int { fn same(self, o: Int) -> Bool { self == o } }
+fn main() {
+    let f = S.s
+    let g = Same.same
+    io.println("{f(X { v: 1 }, 3)} {g(1, 1)} {g(1, 2)}")
+}
+"#, "user_method_value_bare_run")
+    assert_eq(bare.exit_code, 0)
+    assert_eq_str("bare", bare.out, "4 true false\n")
+    let annotated = compile_test_helpers.compile_and_run(#"type X { v: Int }
+trait S { fn s(self, a: Int) -> Int }
+impl S for X { fn s(self, a: Int) -> Int { a + self.v } }
+trait Same { fn same(self, o: Self) -> Bool }
+impl Same for Int { fn same(self, o: Int) -> Bool { self == o } }
+fn main() {
+    let f: fn(X, Int) -> Int = S.s
+    let g: fn(Int, Int) -> Bool = Same.same
+    io.println("{f(X { v: 1 }, 3)} {g(1, 1)} {g(1, 2)}")
+}
+"#, "user_method_value_annotated_run")
+    assert_eq(annotated.exit_code, 0)
+    assert_eq_str("annotated", annotated.out, "4 true false\n")
+}
