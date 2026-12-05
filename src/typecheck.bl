@@ -1720,8 +1720,6 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     //     for the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
     if tc_method_trait_count(tname, method) >= 1 { return 1 }
     if tc_made_sig_named(tname, method) != -1 || tc_home_receiver_sig(tname, method) != -1 { return 1 }
-    // (b) sealed synthesized Display.display() (no user fnsig).
-    if method == "display" && tc_type_has_display_impl(tname) != 0 { return 1 }
     // (c) @derive-generated methods — query the annotation via the decl node.
     //     tc_type_decl_nodes covers BOTH structs (850) and enums (902).
     let td = tc_type_decl_nodes.get(tname) ?? -1
@@ -24459,17 +24457,6 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
             trait_arg_arity_ok = 0
             diag_error_at("TraitContract", TRAIT_ARG_ARITY, "impl of trait `{tc_trait_shown(trait_name)}` supplies {supplied_trait_args} type argument(s) but `{tc_trait_shown(trait_name)}` declares {trait_tparam_count}", im, "supply one type argument per trait type parameter: `impl {tc_trait_shown(trait_name)}[...] for {impl_type}`")
         }
-        // Display.display and Eq.ne are synthesized sealed methods: the compiler derives
-        // them from the impl's `fmt` and `eq`, so a user impl may not define them. The
-        // remaining contract checks below still run (a missing `fmt` also reports E0900).
-        if trait_name == "Display" || trait_name == "Eq" {
-            let sealed = if trait_name == "Display" { "display" } else { "ne" }
-            let source = if trait_name == "Display" { "fmt" } else { "eq" }
-            // A declaration that seals the method has the method loop below report it.
-            if !tc_method_is_sealed(tc_trait_method_decl(trait_name, sealed)) {
-                tc_report_sealed_overrides(im, trait_name, sealed, source)
-            }
-        }
         // Check each trait method signature against this impl
         let impl_methods_sl = node_methods(im)
         // Deep (tid) contract audit runs alongside the string compare below: the
@@ -25305,10 +25292,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
                 // carry several disjoint Display impls (§3.6 coherence is per (Trait,
                 // TYPE)), so accumulate them all — the resolver tries each in turn.
                 tc_display_impl_nodes.push(im)
-                // The synthesized sealed `display()` makes `display` resolvable
-                // on this type; record it as a Display-owned method so a foreign
-                // trait's `display` registers as a second owner.
-                tc_record_method_trait(impl_type, "display", "Display")
             }
             let impl_binders_sl = node_impl_binders(im)
             tc_push_tparam_scope(impl_binders_sl)
@@ -34164,15 +34147,13 @@ fn tc_head_names_trait(name: Str) -> Bool {
     d < 0 || node_kind(d) != NodeKind.TypeDef
 }
 
-// The trait of `Trait.m` named as a value, for a method `m` that takes `self`, or "". The
-// sealed `display` has no declaration, and only the method-value reference records a head
-// for a name the trait does not declare.
+// The trait of `Trait.m` named as a value, for a method `m` that takes `self`, or "".
 pub fn tc_method_value_trait(node: Int) -> Str ! State {
     if node_kind(node) != NodeKind.FieldAccess { return "" }
     let key = tc_calls.trait_heads.get(node) ?? ""
     if key == "" { return "" }
     let m = tc_trait_method_decl(key, node_name(node))
-    if m < 0 { return if node_name(node) == "display" { key } else { "" } }
+    if m < 0 { return "" }
     if tc_fn_decl_takes_self(m) { key } else { "" }
 }
 
@@ -35357,8 +35338,7 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
     let trait_shown = tc_trait_shown(r.trait_key)
     if type_kind(self_tid) == TyKind.Typevar {
         let bounds = tc_tparam_bound_traits(type_to_str(self_tid))
-        let bound_name = if r.written == "Display" && r.name == "display" { "Display" } else { r.trait_key }
-        if bounds != "" && tc_pipe_has(bounds, bound_name) == 0 {
+        if bounds != "" && tc_pipe_has(bounds, r.trait_key) == 0 {
             tc_report_tparam_not_bound_by(node, self_tid, r.written, r.name)
             return
         }
@@ -35382,10 +35362,6 @@ fn tc_judge_method_value(node: Int, r: MethodValueRef) ! TypeCheck.Resolve, Type
             }
         }
         tc_record_instance_trait(node, r.trait_key, bound_args)
-        return
-    }
-    if r.written == "Display" && r.name == "display" {
-        if tc_type_satisfies_bound(self_tid, "Display") == -1 { tc_report_method_value_no_impl(node, shown, self_tid, trait_shown) }
         return
     }
     if tc_is_std_trait_method(r.trait_key, r.name) {
@@ -35644,14 +35620,20 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
             out.push(SelfMethodOwner { key: "", sealed: true })
         }
     }
-    // Display's `display` has no declaration: the compiler makes it from `fmt`.
-    if name == "display" && tc_type_has_display_impl(owner) != 0 && !tc_self_owner_listed(out, "Display") {
-        out.push(SelfMethodOwner { key: "Display", sealed: false })
+    // A final std default is its trait's on each type that has the trait, and no impl writes it.
+    match std_trait_method_of(name) {
+        Some(id) => {
+            let tr = std_trait_method_trait(id)
+            if std_trait_method_is_final(id) && user_kind && subject >= 0 && !tc_self_owner_listed(out, tr) && tc_std_trait_holds(subject, tr, name) {
+                out.push(SelfMethodOwner { key: tr, sealed: false })
+            }
+        }
+        None => {}
     }
     let names = tc_trait_names_visible_here(tc_method_distinct_trait_names(owner, name))
     if names != "" {
         for key in names.split(" and ") {
-            let takes = tc_fn_decl_takes_self(tc_trait_method_decl(key, name)) || (key == "Display" && name == "display")
+            let takes = tc_fn_decl_takes_self(tc_trait_method_decl(key, name))
             let sealed = is_sealed_builtin_trait(key) != 0
             // `x.name()` on a built-in type finds the built-in method before a prelude trait
             // that restates it, such as `SetPure`'s `contains`, so that trait is no owner there.
@@ -35687,7 +35669,6 @@ fn tc_self_method_owners_of_tparam(tp: Str, name: Str) -> List[SelfMethodOwner] 
     let mut out: List[SelfMethodOwner] = []
     let traits = tc_tparam_bound_traits(tp)
     if tc_pipe_joined(traits) == "" { return out }
-    if name == "display" && tc_pipe_has(traits, "Display") != 0 { out.push(SelfMethodOwner { key: "Display", sealed: false }) }
     for tm in tc_tmsig_pool {
         if tm.method == name && tc_pipe_has(traits, tm.trait_name) != 0 && !tc_self_owner_listed(out, tm.trait_name) && tc_fn_decl_takes_self(tc_trait_method_decl(tm.trait_name, name)) {
             out.push(SelfMethodOwner { key: tm.trait_name, sealed: is_sealed_builtin_trait(tm.trait_name) != 0 })
@@ -35950,8 +35931,6 @@ fn tc_head_instance(head: StaticHead, qual: Str) -> Int {
 // one with a parameter past `self` gets None; so does a parameter typed by a type parameter of
 // the trait or of the method.
 fn tc_closure_params_past_self(o: SelfMethodOwner, subject: Int, name: Str, qual: Str) -> Option[List[ClosureParam]] {
-    // Display's `display` has no declaration: the compiler makes it from `fmt`.
-    if o.key == "Display" && name == "display" { return Some([]) }
     let decl = if o.key == "" { -1 } else { tc_trait_method_decl(o.key, name) }
     // A method the compiler makes, as `to_int` of an enum, takes nothing past `self`.
     let made = tc_made_method_sig(subject, name)
@@ -36603,11 +36582,6 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
                     nr_register_impl_method(impl_type, node_name(m))
                     j = j + 1
                 }
-            }
-            // The compiler synthesizes a sealed display() for every Display
-            // impl; register it so calls resolve.
-            if tc_impl_trait_id(im) == "Display" {
-                nr_register_impl_method(impl_type, "display")
             }
             // A Closeable's Context is the receiver itself, so its binder is the item's own
             // type, instance arguments and all.
@@ -40647,12 +40621,7 @@ fn tc_builtin_kind_owns(k: TyKind, id: StdTraitMethod) -> Bool {
 // The std trait that declares `method` among those every built-in type holds, or None.
 fn tc_std_trait_of_method(method: Str) -> Option[Str] ! State {
     match std_trait_method_of(method) {
-        Some(id) => {
-            let tr = std_trait_method_trait(id)
-            // A `final` default is one only once lib/std/traits.bl declares it so.
-            if std_trait_method_is_final(id) && !tc_method_is_sealed(tc_trait_method_decl(tr, method)) { return None }
-            Some(tr)
-        }
+        Some(id) => Some(std_trait_method_trait(id))
         None => None
     }
 }
@@ -40983,11 +40952,6 @@ fn tc_open_receiver_std_call(node: Int, obj_t: Int, recv_node: Int, method: Str,
     // A trait this module can see may give the filled type a method of the same name with its
     // own signature, so the std signature cannot type the call before the type is known.
     if tc_user_trait_declares_here(method) { return -1 }
-    if method == "display" {
-        if args_sl != -1 && sublist_length(args_sl) != 0 { return -1 }
-        tc_note_deferred_use(node, obj_t, -1, UseJudge.StdMethod("Display", "display", 1))
-        return TYPE_STR
-    }
     match tc_std_trait_of_method(method) {
         Some(tr) => tc_std_trait_call(node, obj_t, recv_node, tr, tc_core_trait_shown(tr), method, args_sl, 1)
         None => -1
@@ -41018,7 +40982,13 @@ fn tc_judge_late_std_method(node: Int, tid: Int, tr: Str, method: Str, self_offs
         return false
     }
     if tr == "Display" {
-        return tc_judge_display_method(node, tid, recv_node)
+        if !tc_judge_display_method(node, tid, recv_node) { return false }
+        // A scalar's call reads its row. Any other the compiler answers through the trait's
+        // method, and lowering builds it from that declaration.
+        if self_offset == 1 && !tc_kind_displays_itself(type_kind(resolve_alias_tid(tc_resolve(tid)))) {
+            nr_note_call_decl(node, tc_trait_method_decl(tr, method))
+        }
+        return true
     }
     let t = resolve_alias_tid(tc_resolve(tid))
     if type_kind(t) == TyKind.Typevar {
@@ -41272,23 +41242,6 @@ fn tc_report_tparam_not_bound_by(node: Int, t: Int, tr_shown: Str, method: Str) 
         return
     }
     diag_error_at("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, "type parameter `{tv_name}` is not bound by trait `{tr_shown}`, so `{tr_shown}.{method}` is not available on it", node, "add the bound: `{tv_name}: {tr_shown}`")
-}
-
-// `Display.display(x)` is `x.display()` (sections/03c_protocols.md *Qualified Method Calls*), so
-// the qualified call takes the dotted call's judge and its report.
-fn tc_qualified_display(node: Int, recv_t: Int, args: Int, n: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if n != 1 {
-        tc_error_at("qualified trait call `Display.display` expects 1 argument(s) including the receiver, got {n}", node)
-        return tc_error_recovery_tid()
-    }
-    if tc_judge_display_method(node, recv_t, tc_arg_value_at(args, 0)) { return TYPE_STR }
-    tc_error_recovery_tid()
-}
-
-// The kinds whose `display()` tc_judge_display_method answers in full. Any other kind keeps the
-// qualified call's general path.
-fn tc_is_display_judged_kind(k: TyKind) -> Bool {
-    k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Str || k == TyKind.Char || k == TyKind.Struct || k == TyKind.Enum
 }
 
 // `x.display()` judged as the method dispatch judges it when the type is written in place, also
@@ -44839,7 +44792,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
         // Builtin scalar Display: display() -> Str and fmt(sb) on Int/Float/Bool/Str/Char.
         if obj_k == TyKind.Int || obj_k == TyKind.Float || obj_k == TyKind.Bool || obj_k == TyKind.Str || obj_k == TyKind.Char {
-            if method == "display" { return TYPE_STR }
             if method == "fmt" { return TYPE_VOID }
         }
 
@@ -45712,9 +45664,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_k == TyKind.Typevar {
             let tv_traits = tc_tparam_bound_traits(type_to_str(obj_t))
             if tc_pipe_joined(tv_traits) != "" {
-                // The sealed synthesized `display()`, which has no declared signature anywhere
-                // — the same arm the struct path carries below.
-                if method == "display" && tc_pipe_has(tv_traits, "Display") != 0 { return TYPE_STR }
                 let tv_name = type_to_str(obj_t)
                 let mut found = -1
                 let mut owners: List[Str] = []
@@ -45886,12 +45835,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // A return declared over the receiver type's own binders, as a derived clone
                 // is, stands for the receiver's instance. A no-op for a monomorphic receiver.
                 return substitute_typevar_tid(tc_member_tid_at_instance(mfs.ret, obj_t), ibinds)
-            }
-            // The synthesized sealed Display.display() has no user-written fnsig; it
-            // always returns Str.
-            if method == "display" && tc_type_has_display_impl(tname) != 0 {
-                tc_check_shown_value(recv_node, obj_t, "Display.display")
-                return TYPE_STR
             }
             // Synthesized @derive(Eq)/@derive(Ord) methods have no user
             // fnsig. eq -> Bool, cmp -> Ordering. (User `impl Eq/Ord` resolves
@@ -46218,7 +46161,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // scope this arm is not inside — answers "" and keeps its old path: this
                     // rule speaks only where the bound list is known.
                     if qt_bounds != "" && tc_pipe_has(qt_bounds, qt_trait) == 0 {
-                        if obj_name == "Display" && method == "display" { return tc_qualified_display(node, qt_recv, qt_args, qt_n) }
                         // The qualifier selects ONE trait (§3c:668-682; the resolution table
                         // at :748 resolves the form by "Explicit trait + method"). On a type
                         // parameter the bound is the whole licence, so a trait the bound does
@@ -46234,16 +46176,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         return tc_error_recovery_tid()
                     }
                     if tc_pipe_has(qt_bounds, qt_trait) != 0 {
-                        // The sealed synthesized `display()`, which has no declared signature
-                        // anywhere — the same arm the instance path carries. Its arity is spelled
-                        // here for the same reason: with no declaration to count, nothing else
-                        // can, and the extra arguments were accepted and then dropped.
-                        if obj_name == "Display" && method == "display" {
-                            if qt_n != 1 {
-                                tc_error_at("qualified trait call `Display.display` expects 1 argument(s) including the receiver, got {qt_n}", node)
-                            }
-                            return TYPE_STR
-                        }
                         let mut qv = 0
                         while qv < tc_tmsig_pool.len() {
                             let qtm = tc_tmsig_pool.get(qv).unwrap()
@@ -46269,23 +46201,11 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 } else {
                     tc_builtin_receiver_name(qt_recv)
                 }
-                // A receiver of no type yet is shown at the type a later use fills.
-                if obj_name == "Display" && method == "display" && tc_is_unbound_metavar(qt_recv) != 0 {
-                    if qt_n != 1 {
-                        tc_error_at("qualified trait call `Display.display` expects 1 argument(s) including the receiver, got {qt_n}", node)
-                        return tc_error_recovery_tid()
-                    }
-                    tc_note_deferred_use(node, qt_recv, -1, UseJudge.StdMethod("Display", "display", 0))
-                    return TYPE_STR
-                }
                 // A user trait's method on a receiver of no type yet runs at the type a later use
                 // fills, as the dotted call does.
                 if tc_is_unbound_metavar(qt_recv) != 0 && !tc_is_std_trait_method(qt_trait, method) {
                     let late = tc_defer_open_receiver_call(node, qt_recv, qt_args)
                     if late != -1 { return late }
-                }
-                if obj_name == "Display" && method == "display" && tc_is_display_judged_kind(qt_k) {
-                    return tc_qualified_display(node, qt_recv, qt_args, qt_n)
                 }
                 if qt_tname != "" {
                     let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method))
@@ -46540,7 +46460,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     if rt_decl >= 0 && !tc_fn_decl_takes_self(rt_decl) {
                         return tc_report_assoc_fn_through_trait(node, obj_node, obj_name, rt_trait, fname, false)
                     }
-                    if rt_decl >= 0 || (obj_name == "Display" && fname == "display") {
+                    if rt_decl >= 0 {
                         return tc_method_value_ref(node, obj_name, rt_trait, fname)
                     }
                 }

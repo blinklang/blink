@@ -1,8 +1,297 @@
-// Display.display and Eq.ne are `final` defaults of their std traits, so an impl that writes
-// either is E0731. `final` marks only a default method: one with no body is E0732, and a
-// program trait's `final` is refused until defaults dispatch.
+// Display.display and Eq.ne are `final` defaults of their std traits. A call of either records
+// the trait's method, so lowering builds it from that declaration, never from the spelling; a
+// user type reaches it through its own `fmt` or `eq`; and an impl that writes either is E0731.
+// `final` marks only a default method: one with no body is E0732, and a program trait's
+// `final` is refused until defaults dispatch.
 
-import compile_test_helpers.{compile_and_capture, expect_compile_error}
+import layout.{layout_reset}
+import cname.{cname_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named}
+import lower_test_helpers.{probe, rhs_of}
+import cg_expr.{lower_expr}
+import mono.{run_mono}
+import parser.{node_line, node_count, node_kind, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_decl_of, Decl, tc_call_kind, CallReach, desugar_sealed_ops_calls, tc_call_decl_plant, tc_call_kind_plant, tc_trait_method_decl}
+import diagnostics.{Diag}
+import ir.{ir_c_name, ir_c_spelling, ir_kind, ir_kind_name, ir_kid_count, ir_kid}
+import compile_test_helpers
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        desugar_sealed_ops_calls(program)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn decl_arm_of_read(read: Int) -> Str {
+    match tc_decl_of(read) {
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.Builtin(_)) => "Builtin"
+        None => "none"
+    }
+}
+
+// The decl slot of every method call named `name` in the probe's own source.
+fn decl_arms_of_method(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name {
+            out.push(decl_arm_of_read(i))
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn kind_name(k: CallReach) -> Str {
+    match k {
+        CallReach.BuiltinMethod => "BuiltinMethod"
+        CallReach.TraitBound => "TraitBound"
+        CallReach.TraitImpl => "TraitImpl"
+        CallReach.Derived => "Derived"
+        CallReach.Unknown => "Unknown"
+        _ => "other"
+    }
+}
+
+// The call kind of every method call named `name` in the probe's own source, in source order.
+fn kinds_of_method(name: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name {
+            let k = match tc_call_kind(i) {
+                Some(k) => kind_name(k)
+                None => "none"
+            }
+            out.push("{node_line(i)}:{decl_arm_of_read(i)}:{k}")
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn disagreements() -> Int { cg_ices_named("LoweringRecordDisagrees") }
+
+fn incomplete() -> Int { cg_ices_named("CallRecordIncomplete") }
+
+fn lower_with_checks(program: Int) ! Codegen, Diag.Report {
+    agreement_checks_read("1")
+    let _text = generate(program, standalone_cfg())
+    agreement_checks_read("")
+}
+
+// The lowered tree as kinds, spellings and names. A minted temp's name loses its digits, so two
+// lowerings of one row read the same however many temps came before them.
+fn ir_shape(id: Int) -> Str {
+    if id < 0 { return "-" }
+    let sb = StringBuilder.new()
+    sb.write("{ir_kind_name(ir_kind(id))}[{ir_c_spelling(id)}]:")
+    let name = ir_c_name(id)
+    for c in name.into_iter() {
+        if !name.starts_with("_") || c < '0' || c > '9' { sb.write_char(c) }
+    }
+    sb.write("(")
+    let n = ir_kid_count(id)
+    let mut i = 0
+    while i < n {
+        sb.write(ir_shape(ir_kid(id, i)))
+        sb.write(" ")
+        i = i + 1
+    }
+    sb.write(")")
+    sb.to_str()
+}
+
+// Every receiver shape a display or ne call takes: a type the compiler owns, a user struct and
+// enum through their own `fmt` and `eq`, a bound, and the trait-qualified spelling.
+fn src_display_and_ne() -> Str {
+    #"type P { x: Int }
+
+impl Eq for P {
+    fn eq(self, other: P) -> Bool { self.x == other.x }
+}
+
+impl Display for P {
+    fn fmt(self, sb: StringBuilder) { sb.write("P{self.x}") }
+}
+
+@derive(Eq)
+type Light {
+    Red
+    Green
+}
+
+impl Display for Light {
+    fn fmt(self, sb: StringBuilder) {
+        match self {
+            Light.Red => sb.write("red")
+            Light.Green => sb.write("green")
+        }
+    }
+}
+
+fn shown[T: Display](t: T) -> Str { t.display() }
+
+fn differ[T: Eq](a: T, b: T) -> Bool { a.ne(b) }
+
+// The receiver has no type at the call; the push after it fills one.
+fn late(p: P) -> Str {
+    let mut l = []
+    let mut out = ""
+    for _ in 0..2 {
+        if l.len() > 0 { out = l.get(0).unwrap().display() }
+        l.push(p)
+    }
+    out
+}
+
+fn main() {
+    let p = P { x: 1 }
+    let q = P { x: 2 }
+    let a = 3
+    let ds = "hi".display()
+    let di = a.display()
+    let dp = p.display()
+    let dl = Light.Green.display()
+    let dq = Display.display(q)
+    let ni = a.ne(4)
+    let np = p.ne(q)
+    let nl = Light.Red.ne(Light.Red)
+    let nq = Eq.ne(p, p)
+    io.println("{ds} {di} {dp} {dl} {dq} {shown(p)} {shown(7)} {late(q)}")
+    io.println("{ni} {np} {nl} {nq} {differ(p, q)} {differ(5, 5)}")
+}
+"#
+}
+
+test "display and ne calls record the method their std trait declares" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("display_ne_record_probe", src_display_and_ne())
+        for name in ["ne"] {
+            let arms = decl_arms_of_method(name)
+            assert(arms.len() > 0)
+            for arm in arms { assert_eq_text("{name} decl", arm, "Node") }
+        }
+        lower_with_checks(program)
+        assert_eq(incomplete(), 0)
+        assert_eq(disagreements(), 0)
+    }
+}
+
+// The compiler answers a final method on every receiver but a type parameter, which answers
+// through its bound: a type with a written Display, and one a later use fills, too. Each row is
+// `line:decl:kind` for a call in the probe's source.
+test "a display call has the kind its owner gives on each receiver" {
+    with handler Codegen {}, handler Diag {} {
+        let _program = build_probe("display_kind_probe", src_display_and_ne())
+        let kinds = kinds_of_method("display")
+        // `t.display()` through `T: Display`.
+        assert(kinds.contains("26:Node:TraitBound"), kinds.debug())
+        // `l.get(0).unwrap().display()`, typed by the push after it.
+        assert(kinds.contains("35:Node:BuiltinMethod"), kinds.debug())
+        // A struct and an enum with a written `impl Display`.
+        assert(kinds.contains("47:Node:BuiltinMethod"), kinds.debug())
+        assert(kinds.contains("48:Node:BuiltinMethod"), kinds.debug())
+        let nes = kinds_of_method("ne")
+        assert(nes.contains("28:Node:TraitBound"), nes.debug())
+        assert(nes.contains("51:Node:BuiltinMethod"), nes.debug())
+        assert(nes.contains("52:Node:BuiltinMethod"), nes.debug())
+    }
+}
+
+test "display and ne run each receiver through its own fmt and eq" {
+    let run = compile_test_helpers.compile_and_run(src_display_and_ne(), "display_ne_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("display and ne output", run.out,
+        "hi 3 P1 green P2 P1 7 P2\ntrue true false false true false\n")
+}
+
+fn src_planted_struct_display() -> Str {
+    #"@derive(Debug)
+type P { x: Int }
+
+impl Display for P {
+    fn fmt(self, sb: StringBuilder) { sb.write("P{self.x}") }
+}
+
+fn main() {
+    let p = P { x: 1 }
+    let d = p.display()
+    let g = p.debug()
+    io.println("{d} {g}")
+}
+"#
+}
+
+fn src_planted_ne() -> Str {
+    #"fn main() {
+    let a = 3
+    let b = 4
+    let n = a.ne(b)
+    let e = a.eq(b)
+    io.println("{n} {e}")
+}
+"#
+}
+
+// A display or ne call recorded at another std trait method builds that method, and a call of
+// another std trait method recorded at display or ne builds display or ne: the declaration,
+// not the spelling, says which answer the compiler gives.
+test "a display call on a struct is built from the trait method its record names" {
+    with handler Diag {} {
+        probe("display_ne_planted_struct_display", src_planted_struct_display())
+        let (d, g) = (rhs_of("d"), rhs_of("g"))
+        let display = ir_shape(lower_expr(d))
+        let debug = ir_shape(lower_expr(g))
+        assert(display != debug)
+        // A struct's debug is its derive and its display the trait's own, so each plant carries
+        // the kind of the call it swaps with, as typecheck records the pair together.
+        let (display_kind, debug_kind) = (tc_call_kind(d).unwrap(), tc_call_kind(g).unwrap())
+        tc_call_decl_plant(d, tc_trait_method_decl("Debug", "debug"))
+        tc_call_kind_plant(d, debug_kind)
+        assert_eq_text("display built as debug", ir_shape(lower_expr(d)), debug)
+        tc_call_decl_plant(g, tc_trait_method_decl("Display", "display"))
+        tc_call_kind_plant(g, display_kind)
+        assert_eq_text("debug built as display", ir_shape(lower_expr(g)), display)
+        assert_eq(incomplete(), 0)
+    }
+}
+
+test "an ne call is built from the trait method its record names" {
+    with handler Diag {} {
+        probe("display_ne_planted_ne", src_planted_ne())
+        let ne = ir_shape(lower_expr(rhs_of("n")))
+        let eq = ir_shape(lower_expr(rhs_of("e")))
+        assert(ne != eq)
+        tc_call_decl_plant(rhs_of("n"), tc_trait_method_decl("Eq", "eq"))
+        assert_eq_text("ne built as eq", ir_shape(lower_expr(rhs_of("n"))), eq)
+        tc_call_decl_plant(rhs_of("e"), tc_trait_method_decl("Eq", "ne"))
+        assert_eq_text("eq built as ne", ir_shape(lower_expr(rhs_of("e"))), ne)
+        assert_eq(incomplete(), 0)
+    }
+}
 
 // One report per method that writes the sealed one, however many rules see it.
 fn sealed_reports(out: Str) -> Int {
@@ -10,7 +299,7 @@ fn sealed_reports(out: Str) -> Int {
 }
 
 test "an impl that writes display is a sealed override" {
-    let out = compile_and_capture(#"type P { x: Int }
+    let out = compile_test_helpers.compile_and_capture(#"type P { x: Int }
 
 impl Display for P {
     fn fmt(self, sb: StringBuilder) { sb.write("p") }
@@ -23,7 +312,7 @@ fn main() { io.println(P { x: 1 }.display()) }
 }
 
 test "an impl that writes ne is a sealed override" {
-    let out = compile_and_capture(#"type P { x: Int }
+    let out = compile_test_helpers.compile_and_capture(#"type P { x: Int }
 
 impl Eq for P {
     fn eq(self, other: P) -> Bool { self.x == other.x }
@@ -35,8 +324,44 @@ fn main() { io.println("{P { x: 1 }.eq(P { x: 1 })}") }
     assert_eq(sealed_reports(out), 1, out)
 }
 
+test "ne through an Eq bound calls the receiver's written eq" {
+    let run = compile_test_helpers.compile_and_run(#"type Wk { k: Int, junk: Int }
+
+impl Eq for Wk {
+    fn eq(self, other: Wk) -> Bool { self.k == other.k }
+}
+
+fn differ[T: Eq](a: T, b: T) -> Bool { a.ne(b) }
+
+fn main() {
+    let (w1, w2, w3) = (Wk { k: 1, junk: 2 }, Wk { k: 1, junk: 3 }, Wk { k: 2, junk: 2 })
+    io.println("{w1.ne(w2)} {w1.ne(w3)} {differ(w1, w2)} {differ(w1, w3)} {Eq.ne(w1, w3)}")
+}
+"#, "ne_bound_written_eq")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("ne through a bound", run.out, "false true false true true\n")
+}
+
+test "naming a sealed method off a type that implements its trait says no false note" {
+    let out = compile_test_helpers.compile_and_capture(#"type Point { x: Int }
+
+impl Eq for Point {
+    fn eq(self, other: Point) -> Bool { self.x == other.x }
+}
+
+type Lone { x: Int }
+
+fn main() {
+    let _f = Point.ne
+    let _g = Lone.ne
+}
+"#, "sealed_member_read_note")
+    assert(!out.contains("`Point` does not implement it"), out)
+    assert(out.contains("`Lone` does not implement it"), out)
+}
+
 test "final on a trait method with no body is E0732" {
-    expect_compile_error(#"trait Measure {
+    compile_test_helpers.expect_compile_error(#"trait Measure {
     fn size(self) -> Int
     final fn empty(self) -> Bool
 }
