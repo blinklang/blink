@@ -26,7 +26,7 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, builtin_method_row, builtin_method_of, builtin_lower_is_data}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, builtin_method_row, builtin_method_of, builtin_lower_is_data}
 import typecheck.{
     TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_scalar_has_eq, tc_scalar_has_ord, tc_std_trait_built, tc_std_trait_owner, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_is_default_fill, tc_is_float_from_bits,
@@ -1539,11 +1539,9 @@ fn cc_read_is_checked(node: Int) -> Bool {
 // run before the guard has settled which arm is taken. Naming them keeps that second read
 // from reusing a node the guard already owns; a node read twice is a tree that is not one.
 //
-// `.pop()` reaches this same seam (cc_list_not_built) for the same reason -- it, too,
-// answers a carrier behind a test the runtime cannot make for it -- but it takes no index,
-// so it is built by cc_checked_tail below rather than grown into this one.
+// `.pop()` answers a carrier behind a test the runtime cannot make for it too, but it takes
+// no index, so it is built by cc_checked_tail below rather than grown into this one.
 fn cc_checked_read(node: Int) -> Int ! Diag.Report {
-    if node_method(node) != method_get { return cc_checked_read_not_built(node) }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let container = tid_of_node(node_obj(node))
@@ -2746,32 +2744,23 @@ fn cc_ns_not_built(node: Int, ns: Str, method: Str) -> Int ! Diag.Report {
 // is spelled at; a field through a pointer is a dereference and then the field, which is
 // the pair the printer writes for every other field of that struct.
 
-// The arena operations the runtime publishes. `alloc` and `alloc_n` are absent because
-// each is sized by the type it allocates and no argument carries a size.
-fn cc_scope_runtime_op(method: Str) -> Str {
-    if method == "cstr" { return "ffi_scope_cstr" }
-    if method == "take" { return "ffi_scope_take" }
-    ""
+// `cstr` and `take` are runtime calls over the arena handle. `alloc` and `alloc_n` are each
+// sized by the type they allocate, which no argument carries.
+fn cc_scope_hand(node: Int, obj: Int, op: ScopeOp, method: Str) -> Int ! Diag.Report {
+    match op {
+        ScopeOp.Alloc => cc_lower_scope_alloc(node, obj, method, false)
+        ScopeOp.AllocN => cc_lower_scope_alloc(node, obj, method, true)
+        ScopeOp.Cstr => cc_scope_runtime_call(node, obj, method, "ffi_scope_cstr")
+        ScopeOp.Take => cc_scope_runtime_call(node, obj, method, "ffi_scope_take")
+    }
 }
 
-// Each takes the one pointer or string it is handed. The count is checked here because
-// the front end lets a call with too few arguments through, and a runtime call built
-// short of its prototype is a C error rather than a Blink one.
-fn cc_scope_op_arity(op: Str) -> Int {
-    if op == "ffi_scope_cstr" { return 1 }
-    if op == "ffi_scope_take" { return 1 }
-    NO_ARITY
-}
-
-fn cc_lower_scope_method(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    if method == "alloc" { return cc_lower_scope_alloc(node, obj, method, false) }
-    if method == "alloc_n" { return cc_lower_scope_alloc(node, obj, method, true) }
-    let op = cc_scope_runtime_op(method)
-    if op == "" { return cc_intrinsic_not_built(node, TyKind.FfiScope, method) }
-    let want = cc_scope_op_arity(op)
+// Each takes the one pointer or string it is handed. The count is checked here because a
+// runtime call built short of its prototype is a C error rather than a Blink one.
+fn cc_scope_runtime_call(node: Int, obj: Int, method: Str, helper: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
-    if given != want { return cc_intrinsic_arity_wrong(node, TyKind.FfiScope, method, want, given) }
-    cc_build_call(node, c_runtime_helper(op), obj, CallForm.Runtime, false)
+    if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.FfiScope, method, 1, given) }
+    cc_build_call(node, c_runtime_helper(helper), obj, CallForm.Runtime, false)
 }
 
 // `scope.alloc()` and `scope.alloc_n(n)` take room for a type, and the room is that type's
@@ -2810,31 +2799,18 @@ fn cc_lower_scope_alloc(node: Int, obj: Int, method: Str, is_alloc_n: Bool) -> I
     ir_sized_alloc(ptr_tid, node, ptr_rec.c_spelling, elem_rec.c_spelling, scope_ir, count_ir)
 }
 
-// The three plain-value Ptr methods: `offset`, arithmetic on the receiver's own type;
-// `is_null`, a read of whether it holds no address; and `deref`, a read of the pointee
-// itself. All three read the receiver and answer a value, which is what tells them apart
-// from `write` below — a store, not a read, and a statement rather than a value wherever
-// this stage is asked for one.
-fn cc_lower_ptr_method(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    let extra = cc_ptr_extra_op(method)
-    if extra == "addr" { return cc_lower_ptr_addr(node, obj) }
-    if extra == "to_str" { return cc_lower_ptr_to_str(node, obj) }
-    if method != "offset" && method != "is_null" && method != "deref" {
-        return cc_intrinsic_not_built(node, TyKind.Ptr, method)
+// Every Ptr method but `write` reads the receiver and answers a value. `write` is a store, a
+// statement rather than a value wherever this stage is asked for one, so cg_stmt builds it in
+// statement position and the value slot refuses it.
+fn cc_ptr_hand(node: Int, obj: Int, op: PtrOp, method: Str) -> Int ! Diag.Report {
+    match op {
+        PtrOp.Addr => cc_lower_ptr_addr(node, obj)
+        PtrOp.ToStr => cc_lower_ptr_to_str(node, obj)
+        PtrOp.Offset => cc_lower_ptr_offset(node, obj)
+        PtrOp.IsNull => cc_lower_ptr_is_null(node, obj)
+        PtrOp.Deref => cc_lower_ptr_deref(node, obj)
+        PtrOp.Write => cc_intrinsic_not_built(node, TyKind.Ptr, method)
     }
-    if method != "is_null" && method != "deref" { return cc_lower_ptr_offset(node, obj) }
-    if method != "deref" { return cc_lower_ptr_is_null(node, obj) }
-    cc_lower_ptr_deref(node, obj)
-}
-
-// A method name mapped to itself when it needs its own lowering, and to "" otherwise --
-// the map is the single source the dispatch above reads, so a new pointer method is added
-// here once rather than as a further `==` arm on `method` itself.
-fn cc_ptr_extra_op(method: Str) -> Str {
-    let mut table: Map[Str, Str] = Map()
-    table.insert("addr", "addr")
-    table.insert("to_str", "to_str")
-    table.get(method) ?? ""
 }
 
 // `p.addr()` reads the pointer's own bits as a number -- reinterpreting, not stepping by
@@ -3001,7 +2977,7 @@ fn cc_lower_enum_to_str(node: Int, obj: Int) -> Int ! Diag.Report {
     if enum_tid < 0 { return -1 }
     let td = tc_tid_decl_node(enum_tid)
     if td < 0 || !cc_is_str_backed_enum_decl(td) {
-        return cc_method_not_built(node, TyKind.Enum, "to_str")
+        return cc_intrinsic_not_built(node, TyKind.Enum, "to_str")
     }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
@@ -3194,10 +3170,9 @@ fn cc_deref(node: Int, ptr_expr: Int, ptr_tid: Int) -> Int ! Diag.Report {
 //
 // `p.write(v)` and `p.f.write(v)` store through a pointer. A store is a statement: the IR
 // has no value-position shape a FieldSet or an Assign fits, so the value slot still refuses
-// both — `p.f.write(v)` under FieldStoreNotAValue above, and the plain `p.write(v)` falls
-// out of the offset/is_null/deref dispatch above as an ordinary "not built" method, since nothing
-// there ever answered for `write`. cg_stmt recognises the statement position instead and
-// calls in here; the value-slot refusals are untouched by this.
+// both — `p.f.write(v)` under FieldStoreNotAValue above, and the plain `p.write(v)` reaches
+// PtrOp.Write in cc_ptr_hand, which reports it not built. cg_stmt recognises the statement
+// position instead and calls in here; the value-slot refusals are untouched by this.
 
 // The predicate cg_stmt tests before it lowers an ExprStmt as a pointer store. It decides
 // on the receiver's tid kind alone, never on a name: a field place is a Ptr whose FieldAccess
@@ -4215,7 +4190,7 @@ fn cc_lower_builtin_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: B
             if kind == TyKind.Template { return cc_template_method(node, obj, sym, row.arity) }
             cc_lower_runtime_method(node, obj, kind, mname, sym, row.arity)
         }
-        BuiltinLower.ByHand(_) => lower_by_hand_method(node, obj, recv_tid, kind, mname)
+        BuiltinLower.ByHand(op) => cc_lower_hand_row(node, obj, recv_tid, kind, row, op)
     }
 }
 
@@ -4234,75 +4209,94 @@ fn cc_std_impl_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, module: Str
     cc_call_impl_method(node, obj, kind, im)
 }
 
+// A by-hand row is built from its receiver kind and its op. The method's spelling reaches
+// only the text of a message, so a row recorded for another call of the same family builds
+// that row and no other.
+fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: BuiltinMethodRow, op: BuiltinHand) -> Int ! Diag.Report {
+    cc_check_reach(node, LowerArm.BuiltinMethod)
+    let name = row.name
+    match op {
+        BuiltinHand.Cast(to) => cc_hand_cast(node, obj, kind, to, name)
+        BuiltinHand.ScalarMath(m) => cc_scalar_math(node, obj, recv_tid, kind, m, name)
+        BuiltinHand.Wrapping(w) => cc_wrapping_arith(node, obj, recv_tid, kind, name, cc_wrapping_c_op(w))
+        BuiltinHand.IeeeEq => cc_ieee_eq_call(node, obj, kind, name)
+        BuiltinHand.FloatBits(b) => {
+            match cc_float_bits_helper(kind, b) {
+                Some(helper) => cc_float_bits(node, obj, kind, name, helper)
+                None => cc_hand_op_unfit(node, kind, name)
+            }
+        }
+        BuiltinHand.ScalarDisplay => cc_scalar_display(node, obj, kind)
+        BuiltinHand.ScalarFmt => cc_scalar_fmt(node, obj, kind)
+        BuiltinHand.IntToStr => cc_intrinsic_not_built(node, kind, name)
+        BuiltinHand.CharText => cc_char_text(node, obj, kind, name)
+        BuiltinHand.Keyed(k) => cc_keyed_hand(node, obj, kind, k, name)
+        BuiltinHand.ListHand(l) => cc_list_hand(node, obj, l)
+        BuiltinHand.Carrier(c) => cc_carrier_hand(node, obj, kind, c, name)
+        BuiltinHand.PtrHand(p) => cc_ptr_hand(node, obj, p, name)
+        BuiltinHand.ScopeHand(sc) => cc_scope_hand(node, obj, sc, name)
+        BuiltinHand.ChannelHand(ch) => cc_channel_hand(node, obj, ch)
+        BuiltinHand.SbWrite(w) => cc_sb_write_by_hand(node, obj, w, name)
+        BuiltinHand.StrAsCstr => cc_str_as_cstr(node, obj, kind, name)
+        BuiltinHand.BytesWithPtr => cc_bytes_with_ptr(node, obj, kind, name)
+        BuiltinHand.IterSelf => lower_expr(obj)
+    }
+}
+
+// A row whose op has no lowering at its receiver kind. The table's own test holds every row
+// to one lowering, so only a table that broke it reaches here.
+fn cc_hand_op_unfit(node: Int, kind: TyKind, name: Str) -> Int ! Diag.Report {
+    diag_ice_at("HandRowOpUnfit", UNSOLVED_TYPEVAR_AT_CODEGEN,
+        "the built-in method row `{tk_name(kind)}.{name}` names a by-hand op that has no lowering at a {tk_name(kind)} receiver", node,
+        "each by-hand row must name an op its receiver kind builds; this is a compiler bug")
+    -1
+}
+
+fn cc_channel_hand(node: Int, obj: Int, op: ChannelOp) -> Int ! Diag.Report {
+    match op {
+        ChannelOp.Send => cc_channel_send(node, obj)
+        ChannelOp.Recv => cc_channel_recv(node, obj)
+    }
+}
+
 // The non-row ladder. Besides the by-hand rows it still serves the built-in method calls no
 // row covers: a method of a std trait's owner, Into, the heads of the compiler-known traits,
 // the fallback pairs, and the calls through a bound on a type parameter. The next stage of the
 // call record gives those calls rows and replaces this ladder.
 fn lower_by_hand_method(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
-    if kind == TyKind.Iterator && mname == "into_iter" {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return lower_expr(obj)
-    }
-    if kind == TyKind.List && cc_is_list_own_lowering(mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_list_own_lowering(node, obj, mname)
-    }
-    if kind == TyKind.Channel && cc_is_channel_recv(mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_channel_recv(node, obj)
-    }
-    if kind == TyKind.Channel && cc_is_channel_send(mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_channel_send(node, obj)
+    // A call with no row index finds its by-hand row by name here, and from the row on it is
+    // built as a recorded call is.
+    match builtin_method_of(kind, mname) {
+        Some(row) => {
+            match cc_hand_op_of(row.lower) {
+                Some(op) => { return cc_lower_hand_row(node, obj, recv_tid, kind, row, op) }
+                None => {}
+            }
+        }
+        None => {}
     }
     lower_value_method_rows(node, obj, recv_tid, kind, mname)
 }
 
+fn cc_hand_op_of(lower: BuiltinLower) -> Option[BuiltinHand] {
+    match lower {
+        BuiltinLower.StdFn(_, _) => None
+        BuiltinLower.StdGeneric(_, _) => None
+        BuiltinLower.StdImpl(_, _) => None
+        BuiltinLower.Runtime(_) => None
+        BuiltinLower.ByHand(op) => Some(op)
+    }
+}
+
 fn lower_value_method_rows(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
-    let keyed = cc_keyed_row(kind, mname)
-    if keyed.op != "" {
+    if cc_is_scalar_compare(kind, mname) {
         cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_keyed_method(node, obj, kind, mname, keyed)
+        return cc_scalar_compare(node, obj, recv_tid, kind, mname)
     }
-    if cc_is_map_slot_method(kind, mname) {
+    // Every arena and pointer method is a row, so a call that reaches here has none.
+    if kind == TyKind.FfiScope || kind == TyKind.Ptr {
         cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_map_slot_method(node, obj, kind)
-    }
-    if cc_is_scalar_method(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_scalar_method(node, obj, recv_tid, kind, mname)
-    }
-    if cc_is_char_text(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_char_text(node, obj, kind, mname)
-    }
-    if cc_is_sb_write_by_hand(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_sb_write_by_hand(node, obj, mname)
-    }
-    if cc_is_str_as_cstr(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_str_as_cstr(node, obj, kind, mname)
-    }
-    if cc_is_bytes_with_ptr(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_bytes_with_ptr(node, obj, kind, mname)
-    }
-    if cc_is_carrier_test(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_carrier_test(node, obj, kind, mname)
-    }
-    if cc_is_carrier_read(kind, mname) {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_carrier_read(node, obj, kind, mname)
-    }
-    if kind == TyKind.FfiScope {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_scope_method(node, obj, mname)
-    }
-    if kind == TyKind.Ptr {
-        cc_check_reach(node, LowerArm.BuiltinMethod)
-        return cc_lower_ptr_method(node, obj, mname)
+        return cc_intrinsic_not_built(node, kind, mname)
     }
     if kind == TyKind.Enum && cc_is_enum_to_str(mname) {
         cc_check_reach(node, LowerArm.BuiltinMethod)
@@ -4326,7 +4320,6 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
         // after its receiver's declared type, and last a closure-typed struct field called as a method.
         if cc_is_sealed_display(trait_display, mname, kind) { return lower_display_call(obj) }
         if mname == method_display && cc_is_scalar_display_kind(kind) { return cc_scalar_display(node, obj, kind) }
-        if mname == display_method && cc_is_scalar_display_kind(kind) { return cc_scalar_fmt(node, obj, kind) }
         if tc_is_into_method(mname) { return cc_into_call(node, obj, recv_tid) }
         if kind == TyKind.Enum && mname == method_to_int { return cc_enum_to_int(node, obj, recv_tid) }
         let derived = cc_derived_method_symbol(recv_tid, mname)
@@ -4334,7 +4327,7 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
         if tc_builtin_to_json(recv_tid, mname) { return cc_builtin_to_json(node, obj, recv_tid) }
         let nominal = cc_nominal_method_decl(node, recv_tid)
         if nominal >= 0 { return cc_call_nominal_decl(node, obj, kind, mname, nominal) }
-        return cc_method_not_built(node, kind, mname)
+        return cc_intrinsic_not_built(node, kind, mname)
     }
     cc_call_impl_method(node, obj, kind, im)
 }
@@ -4526,20 +4519,6 @@ fn cc_clone_is_copy(node: Int, tid: Int) -> Int ! Diag.Report {
 
 // The built-in methods on a scalar receiver: a cast, wrapping arithmetic, a comparison,
 // min and max, and a Float's bits. The two functions read the rows in the same order.
-fn cc_is_scalar_method(kind: TyKind, mname: Str) -> Bool {
-    cc_is_scalar_cast(kind, mname) || cc_is_wrapping_arith(kind, mname) || cc_is_scalar_compare(kind, mname) || scalar_arith_of(kind, mname) != ScalarArith.NotOne || float_bits_op(kind, mname) != ""
-}
-
-fn cc_scalar_method(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
-    if cc_is_scalar_cast(kind, mname) { return cc_scalar_cast(node, obj, kind, mname) }
-    if cc_is_wrapping_arith(kind, mname) { return cc_wrapping_arith(node, obj, recv_tid, kind, mname) }
-    if cc_is_scalar_compare(kind, mname) { return cc_scalar_compare(node, obj, recv_tid, kind, mname) }
-    let arith = scalar_arith_of(kind, mname)
-    if arith == ScalarArith.Abs { return cc_int_abs(node, obj, recv_tid, kind, mname) }
-    if arith != ScalarArith.NotOne { return cc_scalar_min_max(node, obj, recv_tid, kind, mname, arith) }
-    cc_float_bits(node, obj, kind, mname)
-}
-
 // A method call with no declared impl to answer it may still be one a derive answers: a
 // derive writes its C body straight from the type decl (src/cg_derive.bl), under its own
 // symbol, and registers no impl block for cc_impl_with_method to have found. Clone, Debug
@@ -4745,18 +4724,6 @@ let str_next_char_op = "str_next_char"
 let channel_send_op = "channel_send_value_parts"
 let channel_new_op = "channel_new_sized"
 let channel_send_closed = "send on a closed channel"
-
-fn cc_is_channel_recv(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("recv", true)
-    table.get(method) ?? false
-}
-
-fn cc_is_channel_send(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("send", true)
-    table.get(method) ?? false
-}
 
 // The runtime copies the element from an address, so the value is bound to a local first:
 // an rvalue has no address. A send on a closed channel panics inside the runtime, which
@@ -4973,9 +4940,7 @@ fn cc_scan_read(node: Int, elem: Int, list: Int, idx: Int) -> Int ! Diag.Report 
 // lower_for_indexed binds them for a for-in over the same container, so an append inside
 // an element's written Eq cannot change how many turns run. The loop breaks with the index
 // on the match, so `index_of` answers the first one by wrapping that index after the loop.
-// The call's own type says which of the two was written: `contains` answers Bool and
-// `index_of` an Option[Int].
-fn cc_element_scan(node: Int, container: Int) -> Int ! Diag.Report {
+fn cc_element_scan(node: Int, container: Int, answers_index: Bool) -> Int ! Diag.Report {
     let elem = child_tid(container, Slot.Inner1)
     if elem < 0 {
         cc_element_type_unrecorded(node, TyKind.List)
@@ -4995,7 +4960,6 @@ fn cc_element_scan(node: Int, container: Int) -> Int ! Diag.Report {
     if cc_stopped(found_rec) { return -1 }
     let answer_tid = tid_of_node(node)
     if answer_tid < 0 { return -1 }
-    let answers_index = cc_kind(answer_tid) == TyKind.Option
     let answer_rec = cc_local(answer_tid, node)
     if cc_stopped(answer_rec) { return -1 }
     let recv_val = lower_expr(node_obj(node))
@@ -5086,47 +5050,60 @@ type KeyedForm { Truth, Empty, Plain, Carrier }
 // what shape the answer takes coming back.
 type KeyedRow { op: Str  arity: Int  keyed: Bool  retains: Bool  slotted: Bool  form: KeyedForm }
 
-fn cc_keyed_none() -> KeyedRow {
-    KeyedRow { op: "", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain }
-}
-
-fn cc_keyed_row(kind: TyKind, method: Str) -> KeyedRow {
-    if kind == TyKind.Map {
+fn cc_map_keyed_row(op: KeyedOp) -> Option[KeyedRow] {
+    match op {
         // The one row that stores a value beside its key, so the one row whose last
         // argument goes into a slot. The key is kept, the same way a set keeps one.
-        if method == "insert" { return KeyedRow { op: "map_set", arity: 2, keyed: true, retains: true, slotted: true, form: KeyedForm.Plain } }
-        if method == "contains_key" { return KeyedRow { op: "map_has", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth } }
-        if method == "contains" { return KeyedRow { op: "map_has", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth } }
-        if method == "remove" { return KeyedRow { op: "map_remove", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Carrier } }
-        if method == "len" { return KeyedRow { op: "map_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        if method == "is_empty" { return KeyedRow { op: "map_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Empty } }
-        if method == "clear" { return KeyedRow { op: "map_clear", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        if method == "keys" { return KeyedRow { op: "map_keys", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        if method == "values" { return KeyedRow { op: "map_values", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        return cc_keyed_none()
+        KeyedOp.Insert => Some(KeyedRow { op: "map_set", arity: 2, keyed: true, retains: true, slotted: true, form: KeyedForm.Plain })
+        KeyedOp.ContainsKey => Some(cc_map_has_row())
+        KeyedOp.Contains => Some(cc_map_has_row())
+        KeyedOp.Remove => Some(KeyedRow { op: "map_remove", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Carrier })
+        KeyedOp.Len => Some(KeyedRow { op: "map_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        KeyedOp.IsEmpty => Some(KeyedRow { op: "map_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Empty })
+        KeyedOp.Clear => Some(KeyedRow { op: "map_clear", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        KeyedOp.Keys => Some(KeyedRow { op: "map_keys", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        KeyedOp.Values => Some(KeyedRow { op: "map_values", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        // `get` moves a value out through the slot, so it is not a row of this table.
+        KeyedOp.Get => None
+        KeyedOp.Union => None
     }
-    if kind == TyKind.Set {
-        // The one entry point here that keeps what it is handed: a set stores the item it
-        // is given, and every other row has finished with the key by the time it answers.
-        if method == "insert" { return KeyedRow { op: "set_insert", arity: 1, keyed: true, retains: true, slotted: false, form: KeyedForm.Truth } }
-        if method == "contains" { return KeyedRow { op: "set_contains", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth } }
-        if method == "remove" { return KeyedRow { op: "set_remove", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth } }
-        if method == "len" { return KeyedRow { op: "set_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        if method == "is_empty" { return KeyedRow { op: "set_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Empty } }
-        // A union takes the other SET, not a key, so its argument is lowered as written.
-        if method == "union" { return KeyedRow { op: "set_union", arity: 1, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain } }
-        return cc_keyed_none()
-    }
-    cc_keyed_none()
 }
 
-// The one Map method left that moves a value through the slot beside the key. The store
-// takes the slot word and is built with every other keyed call; the read is not finished by
-// taking it. It answers an Option, and filling a carrier takes statements this stage does
-// not hoist, which is the same thing that holds the bounds-checked list read. Counting it
-// against the slot word would have said that the word finishes it.
-fn cc_is_map_slot_method(kind: TyKind, method: Str) -> Bool {
-    kind == TyKind.Map && method == "get"
+fn cc_map_has_row() -> KeyedRow {
+    KeyedRow { op: "map_has", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth }
+}
+
+fn cc_set_keyed_row(op: KeyedOp) -> Option[KeyedRow] {
+    match op {
+        // The one entry point here that keeps what it is handed: a set stores the item it
+        // is given, and every other row has finished with the key by the time it answers.
+        KeyedOp.Insert => Some(KeyedRow { op: "set_insert", arity: 1, keyed: true, retains: true, slotted: false, form: KeyedForm.Truth })
+        KeyedOp.Contains => Some(KeyedRow { op: "set_contains", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth })
+        KeyedOp.Remove => Some(KeyedRow { op: "set_remove", arity: 1, keyed: true, retains: false, slotted: false, form: KeyedForm.Truth })
+        KeyedOp.Len => Some(KeyedRow { op: "set_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        KeyedOp.IsEmpty => Some(KeyedRow { op: "set_len", arity: 0, keyed: false, retains: false, slotted: false, form: KeyedForm.Empty })
+        // A union takes the other SET, not a key, so its argument is lowered as written.
+        KeyedOp.Union => Some(KeyedRow { op: "set_union", arity: 1, keyed: false, retains: false, slotted: false, form: KeyedForm.Plain })
+        KeyedOp.Get => None
+        KeyedOp.ContainsKey => None
+        KeyedOp.Clear => None
+        KeyedOp.Keys => None
+        KeyedOp.Values => None
+    }
+}
+
+// `Map.get` is the one keyed method left that moves a value through the slot beside the key.
+// The store takes the slot word and is built with every other keyed call; the read is not
+// finished by taking it. It answers an Option, and filling a carrier takes statements this
+// stage does not hoist, which is the same thing that holds the bounds-checked list read.
+// Counting it against the slot word would have said that the word finishes it.
+fn cc_keyed_hand(node: Int, obj: Int, kind: TyKind, op: KeyedOp, method: Str) -> Int ! Diag.Report {
+    if kind == TyKind.Map && op == KeyedOp.Get { return cc_map_slot_method(node, obj, kind) }
+    let row: Option[KeyedRow] = if kind == TyKind.Map { cc_map_keyed_row(op) } else if kind == TyKind.Set { cc_set_keyed_row(op) } else { None }
+    match row {
+        Some(r) => cc_lower_keyed_method(node, obj, kind, method, r)
+        None => cc_hand_op_unfit(node, kind, method)
+    }
 }
 
 // A present test and a value read, chosen between by one Select rather than declared into a
@@ -5147,8 +5124,7 @@ fn cc_map_slot_method(node: Int, obj: Int, kind: TyKind) -> Int ! Diag.Report {
     let _td = ensure_typedef_for(tid)
     let shape = cc_slot_shape(node, container, kind, Slot.Inner2)
     if cc_shape_stopped(shape) { return -1 }
-    let row = cc_keyed_row(kind, "contains_key")
-    let plan = cc_key_plan(node, container, kind, row)
+    let plan = cc_key_plan(node, container, kind, cc_map_has_row())
     if cc_key_stopped(plan) { return -1 }
     let found = cc_local(TYPE_INT, node)
     if cc_stopped(found) { return -1 }
@@ -5339,14 +5315,38 @@ fn cc_map_remove_carrier(node: Int, obj: Int, kind: TyKind, tid: Int, container:
 // answer. Narrowing wraps and Float to Int truncates toward zero, both of which are what
 // the cast itself does, so neither needs anything written for it.
 //
-// Which pairs these are is typecheck's table, read here by the same two keys it is
-// written with: a receiver that IS a scalar, and a method named for what it answers.
+// Which pairs these are is the built-in method table's: each cast row names the kind it
+// converts to.
 
-fn cc_is_scalar_cast(kind: TyKind, method: Str) -> Bool {
-    if method == "to_int" { return kind == TyKind.Float || kind == TyKind.Char || cc_is_sized_int(kind) }
-    if (kind == TyKind.Int || kind == TyKind.F32) && method == "to_float" { return true }
-    if kind != TyKind.Int && !cc_is_sized_int(kind) { return false }
-    cc_names_int_width(method)
+// The row's target kind and the type typecheck gave the call are one fact said twice, and
+// the cast is spelled from the call's. A row recorded for some other cast would spell a
+// conversion the row does not name.
+fn cc_hand_cast(node: Int, obj: Int, kind: TyKind, to: CastTo, method: Str) -> Int ! Diag.Report {
+    // A call given the wrong count has no type, so the count is checked first.
+    let given = sublist_length(node_args(node))
+    if given != 0 { return cc_intrinsic_arity_wrong(node, kind, method, 0, given) }
+    let tid = tid_of_node(node)
+    if tid < 0 { return -1 }
+    let target = cc_cast_target(to)
+    if cc_kind(tid) != target {
+        cg_record_disagrees(node, "the row `{tk_name(kind)}.{method}` converts to {tk_name(target)}, and typecheck typed the call {tk_name(cc_kind(tid))}")
+        return -1
+    }
+    cc_scalar_cast(node, obj, kind, method)
+}
+
+fn cc_cast_target(to: CastTo) -> TyKind {
+    match to {
+        CastTo.ToInt => TyKind.Int
+        CastTo.ToFloat => TyKind.Float
+        CastTo.ToI8 => TyKind.I8
+        CastTo.ToI16 => TyKind.I16
+        CastTo.ToI32 => TyKind.I32
+        CastTo.ToU8 => TyKind.U8
+        CastTo.ToU16 => TyKind.U16
+        CastTo.ToU32 => TyKind.U32
+        CastTo.ToU64 => TyKind.U64
+    }
 }
 
 fn cc_is_sized_int(kind: TyKind) -> Bool {
@@ -5360,17 +5360,6 @@ fn cc_is_sized_int(kind: TyKind) -> Bool {
         TyKind.U64 => true
         _ => false
     }
-}
-
-fn cc_names_int_width(method: Str) -> Bool {
-    if method == "to_i8" { return true }
-    if method == "to_i16" { return true }
-    if method == "to_i32" { return true }
-    if method == "to_u8" { return true }
-    if method == "to_u16" { return true }
-    if method == "to_u32" { return true }
-    if method == "to_u64" { return true }
-    false
 }
 
 // The cast is spelled from the type the CALL answers, never from the receiver's. One
@@ -5395,23 +5384,12 @@ fn cc_scalar_cast(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.
 // operands up to the unsigned C type at the receiver's own width, where wraparound is
 // well defined, and cast the sum back down to the receiver's own (possibly signed) type.
 
-// The C operator an intrinsic wrapping-arithmetic method lowers to, or "" for a method
-// that is not one of the three (src/typecheck.bl:16458 is the authority list). A table,
-// so cc_is_wrapping_arith and cc_wrapping_arith ask it once per call site instead of
-// comparing the method name by hand.
-fn wrapping_op_for_method(method: Str) -> Str {
-    let mut table: Map[Str, Str] = Map()
-    table.insert("wrapping_add", "+")
-    table.insert("wrapping_sub", "-")
-    table.insert("wrapping_mul", "*")
-    table.get(method) ?? ""
-}
-
-fn cc_is_wrapping_arith(kind: TyKind, method: Str) -> Bool {
-    // Typecheck types these three only for a sized-int receiver (src/typecheck.bl:16452,
-    // gated on is_sized_int); Int has no wrapping arithmetic of its own.
-    if !cc_is_sized_int(kind) { return false }
-    wrapping_op_for_method(method) != ""
+fn cc_wrapping_c_op(op: WrapOp) -> Str {
+    match op {
+        WrapOp.Add => "+"
+        WrapOp.Sub => "-"
+        WrapOp.Mul => "*"
+    }
 }
 
 fn cc_wrapping_unsigned_tid(recv_tid: Int) -> Int {
@@ -5422,7 +5400,7 @@ fn cc_wrapping_unsigned_tid(recv_tid: Int) -> Int {
     TYPE_U64
 }
 
-fn cc_wrapping_arith(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+fn cc_wrapping_arith(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: Str, c_op: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 1 { return cc_intrinsic_arity_wrong(node, kind, method, 1, given) }
     let pair = cg_expr_lower_pair(obj, sublist_get(node_args(node), 0))
@@ -5436,7 +5414,7 @@ fn cc_wrapping_arith(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: S
     if cc_stopped(recv_answer) { return -1 }
     let lhs_cast = ir_cast(unsigned_tid, node, unsigned_answer.c_spelling, recv)
     let rhs_cast = ir_cast(unsigned_tid, node, unsigned_answer.c_spelling, rhs)
-    let wrapped = ir_binary(unsigned_tid, node, unsigned_answer.c_spelling, wrapping_op_for_method(method), lhs_cast, rhs_cast)
+    let wrapped = ir_binary(unsigned_tid, node, unsigned_answer.c_spelling, c_op, lhs_cast, rhs_cast)
     ir_cast(recv_tid, node, recv_answer.c_spelling, wrapped)
 }
 
@@ -5492,6 +5470,16 @@ fn cc_scalar_compare_of(node: Int, recv_tid: Int, kind: TyKind, method: Str, rec
     }
 }
 
+fn cc_ieee_eq_call(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+    let given = sublist_length(node_args(node))
+    if given != 1 { return cc_intrinsic_arity_wrong(node, kind, method, 1, given) }
+    let pair = cg_expr_lower_pair(obj, sublist_get(node_args(node), 0))
+    let recv = pair.get(0).unwrap()
+    let rhs = pair.get(1).unwrap()
+    if recv < 0 || rhs < 0 { return -1 }
+    cc_ieee_equal(node, recv, rhs)
+}
+
 fn cc_ieee_equal(node: Int, recv: Int, rhs: Int) -> Int ! Diag.Report {
     let answer = cc_local(TYPE_BOOL, node)
     if cc_stopped(answer) { return -1 }
@@ -5506,27 +5494,18 @@ fn cc_ieee_equal(node: Int, recv: Int, rhs: Int) -> Int ! Diag.Report {
 // keeps the receiver's payload. A Float is ordered by the total-order helper, not by C's <
 // or by fmin/fmax: NaN is greater than every other value, so NaN wins max and loses min.
 
-type ScalarArith { NotOne, Min, Max, Abs }
-
-fn scalar_arith_of(kind: TyKind, m: Str) -> ScalarArith {
-    let row = match m {
-        "min" => ScalarArith.Min
-        "max" => ScalarArith.Max
-        "abs" => ScalarArith.Abs
-        _ => ScalarArith.NotOne
+// The argument wins when the receiver is greater than it (min) or less than it (max).
+fn cc_scalar_math(node: Int, obj: Int, recv_tid: Int, kind: TyKind, op: MathOp, method: Str) -> Int ! Diag.Report {
+    match op {
+        MathOp.Min => cc_scalar_min_max(node, obj, recv_tid, kind, method, ">")
+        MathOp.Max => cc_scalar_min_max(node, obj, recv_tid, kind, method, "<")
+        MathOp.Abs => cc_int_abs(node, obj, recv_tid, kind, method)
     }
-    let held = match row {
-        ScalarArith.NotOne => false
-        ScalarArith.Min => kind == TyKind.Int || kind == TyKind.Float || kind == TyKind.F32 || cc_is_sized_int(kind)
-        ScalarArith.Max => kind == TyKind.Int || kind == TyKind.Float || kind == TyKind.F32 || cc_is_sized_int(kind)
-        ScalarArith.Abs => kind == TyKind.Int
-    }
-    if held { row } else { ScalarArith.NotOne }
 }
 
 // Each operand is bound once, because the select reads both of them twice: once in the
 // test and once as its answer. A second evaluation would repeat the operand's effects.
-fn cc_scalar_min_max(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: Str, arith: ScalarArith) -> Int ! Diag.Report {
+fn cc_scalar_min_max(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: Str, op: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 1 { return cc_intrinsic_arity_wrong(node, kind, method, 1, given) }
     let tid = tid_of_node(node)
@@ -5545,11 +5524,6 @@ fn cc_scalar_min_max(node: Int, obj: Int, recv_tid: Int, kind: TyKind, method: S
     let right = c_mint_local("other")
     cg_expr_push_pending(node, ir_let(recv_tid, node, reads.c_spelling, left, reads.slot_form, recv))
     cg_expr_push_pending(node, ir_let(recv_tid, node, reads.c_spelling, right, reads.slot_form, rhs))
-    // The argument wins when the receiver is greater than it (min) or less than it (max).
-    let op = match arith {
-        ScalarArith.Min => ">"
-        _ => "<"
-    }
     let helper = cg_call_order_sign_helper(kind)
     let mut wins = -1
     if helper != "" {
@@ -5613,27 +5587,24 @@ fn cc_abs_overflow_said(node: Int, recv_tid: Int, kind: TyKind, value: Int) -> I
 // sections/03_types.md "Float Bits". Each one is a runtime helper that moves the bytes with
 // memcpy, never a float load or arithmetic, so a signaling NaN keeps every bit.
 
-fn float_bits_op(kind: TyKind, method: Str) -> Str {
-    // Every method call reaches this test, so any other kind skips building the table.
-    if kind != TyKind.Float && kind != TyKind.F32 { return "" }
-    let mut table: Map[Str, Str] = Map()
-    match kind {
-        TyKind.Float => {
-            table.insert("to_bits", "float_to_bits")
-            table.insert("is_sign_negative", "float_is_sign_negative")
+fn cc_float_bits_helper(kind: TyKind, op: FloatBitsOp) -> Option[Str] {
+    if kind == TyKind.F32 {
+        return match op {
+            FloatBitsOp.ToBits => Some("f32_to_bits")
+            FloatBitsOp.IsSignNegative => Some("f32_is_sign_negative")
+            FloatBitsOp.IsNan => Some("f32_is_nan")
         }
-        TyKind.F32 => {
-            table.insert("to_bits", "f32_to_bits")
-            table.insert("is_sign_negative", "f32_is_sign_negative")
-            // Float's is_nan is a std.float fn; F32 has no std module, so its is_nan is built in.
-            table.insert("is_nan", "f32_is_nan")
-        }
-        _ => { }
     }
-    table.get(method) ?? ""
+    if kind != TyKind.Float { return None }
+    match op {
+        FloatBitsOp.ToBits => Some("float_to_bits")
+        FloatBitsOp.IsSignNegative => Some("float_is_sign_negative")
+        // Float's is_nan is a std.float fn; F32 has no std module, so only its is_nan is built in.
+        FloatBitsOp.IsNan => None
+    }
 }
 
-fn cc_float_bits(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+fn cc_float_bits(node: Int, obj: Int, kind: TyKind, method: Str, helper: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 0 { return cc_intrinsic_arity_wrong(node, kind, method, 0, given) }
     let tid = tid_of_node(node)
@@ -5642,7 +5613,7 @@ fn cc_float_bits(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.R
     if cc_stopped(result) { return -1 }
     let recv = lower_expr(obj)
     if recv < 0 { return -1 }
-    ir_call_runtime(tid, node, result.c_spelling, c_runtime_helper(float_bits_op(kind, method)), result.slot_form, [recv])
+    ir_call_runtime(tid, node, result.c_spelling, c_runtime_helper(helper), result.slot_form, [recv])
 }
 
 fn cc_float_from_bits(node: Int, owner: Str) -> Int ! Diag.Report {
@@ -5711,10 +5682,6 @@ fn cc_order_right(node: Int, tid: Int, reads: LayoutRecord, right: Str) -> Int {
     cc_temp_ref(node, tid, reads, right)
 }
 
-fn cc_is_char_text(kind: TyKind, method: Str) -> Bool {
-    kind == TyKind.Char && method == "to_str"
-}
-
 // A Char rendered as text. This is the one conversion off a scalar that no cast can make:
 // a code point becomes one to four bytes, and how many it becomes depends on the value.
 // The runtime encodes it, and the same helper the interpolation of a Char reaches.
@@ -5740,10 +5707,6 @@ fn cc_char_text_of_value(node: Int, spelling: Str, form: SlotForm, value: Int) -
     ir_call_runtime(TYPE_STR, node, spelling, c_runtime_helper("char_to_str"), form, [value])
 }
 
-fn cc_is_str_as_cstr(kind: TyKind, method: Str) -> Bool {
-    kind == TyKind.Str && method == "as_cstr"
-}
-
 // `Str.as_cstr` (sections/07_trust_modules_metadata.md:234): a heap copy of the string's
 // bytes as a Ptr[U8], made by the runtime and not by a declaration this stage could dispatch
 // to. Typecheck answers Ptr[U8] for the call's own tid, so what the copy is spelled at is
@@ -5758,10 +5721,6 @@ fn cc_str_as_cstr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.
     let recv = lower_expr(obj)
     if recv < 0 { return -1 }
     ir_call_runtime(tid, node, answer.c_spelling, c_runtime_helper("strdup"), answer.slot_form, [recv])
-}
-
-fn cc_is_bytes_with_ptr(kind: TyKind, method: Str) -> Bool {
-    kind == TyKind.Bytes && method == "with_ptr"
 }
 
 // `b.with_ptr(fn(p) { BODY })` pins the buffer for one call and hands BODY the raw
@@ -5863,30 +5822,51 @@ let CARRIER_TAG_SOME = 1
 let CARRIER_TAG_OK = 0
 let CARRIER_TAG_ERR = 1
 
-fn cc_is_carrier_test(kind: TyKind, method: Str) -> Bool {
-    if kind == TyKind.Option { return method == "is_some" || method == "is_none" }
-    if kind == TyKind.Result { return method == "is_ok" || method == "is_err" }
-    false
+// Each op is held to its carrier kind before anything is built: Option and Result disagree
+// on which arm is 1, so an op read against the other kind would answer every value backwards.
+fn cc_carrier_hand(node: Int, obj: Int, kind: TyKind, op: CarrierOp, method: Str) -> Int ! Diag.Report {
+    if !cc_carrier_op_fits(kind, op) { return cc_hand_op_unfit(node, kind, method) }
+    match op {
+        CarrierOp.IsSome => cc_carrier_test(node, obj, kind, method, CARRIER_TAG_SOME)
+        CarrierOp.IsNone => cc_carrier_test(node, obj, kind, method, CARRIER_TAG_NONE)
+        CarrierOp.IsOk => cc_carrier_test(node, obj, kind, method, CARRIER_TAG_OK)
+        CarrierOp.IsErr => cc_carrier_test(node, obj, kind, method, CARRIER_TAG_ERR)
+        CarrierOp.Unwrap => {
+            if kind == TyKind.Option {
+                cc_carrier_read(node, obj, kind, method, CarrierRead { slot: Slot.Inner1, panicked: Slot.Inner2, panicked_tag: CARRIER_TAG_NONE, said: "unwrap called on None" })
+            } else {
+                cc_carrier_read(node, obj, kind, method, CarrierRead { slot: Slot.Inner1, panicked: Slot.Inner2, panicked_tag: CARRIER_TAG_ERR, said: "unwrap called on Err" })
+            }
+        }
+        CarrierOp.UnwrapErr => cc_carrier_read(node, obj, kind, method, CarrierRead { slot: Slot.Inner2, panicked: Slot.Inner1, panicked_tag: CARRIER_TAG_OK, said: "unwrap_err called on Ok" })
+    }
 }
 
-fn cc_is_carrier_read(kind: TyKind, method: Str) -> Bool {
-    if kind == TyKind.Option { return method == "unwrap" }
-    if kind == TyKind.Result { return method == "unwrap" || method == "unwrap_err" }
-    false
+fn cc_carrier_op_fits(kind: TyKind, op: CarrierOp) -> Bool {
+    match op {
+        CarrierOp.IsSome => kind == TyKind.Option
+        CarrierOp.IsNone => kind == TyKind.Option
+        CarrierOp.IsOk => kind == TyKind.Result
+        CarrierOp.IsErr => kind == TyKind.Result
+        CarrierOp.Unwrap => kind == TyKind.Option || kind == TyKind.Result
+        CarrierOp.UnwrapErr => kind == TyKind.Result
+    }
 }
 
-// A test reads the tag and compares it. No arm is read, so there is nothing to guard, the
-// receiver is named once by the comparison itself, and no statement precedes it.
-fn cc_carrier_test(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+// A test reads the tag and compares it with the one it answers true for. No arm is read, so
+// there is nothing to guard, the receiver is named once by the comparison itself, and no
+// statement precedes it.
+fn cc_carrier_test(node: Int, obj: Int, kind: TyKind, method: Str, true_tag: Int) -> Int ! Diag.Report {
     if !cc_carrier_arity_ok(node, kind, method) { return -1 }
     let c = cc_carrier_of(node, obj)
     if cc_carrier_missing(c) { return -1 }
     let recv = lower_expr(obj)
     if recv < 0 { return -1 }
     if c.held.slot_form == SlotForm.InlineWord {
-        return cc_handle_is(node, c, recv, method == "is_some")
+        // Only an Option is ever one word, so the tag here is SOME or NONE.
+        return cc_handle_is(node, c, recv, true_tag == CARRIER_TAG_SOME)
     }
-    cc_tag_equals(node, ir_carrier_tag(TYPE_INT, node, c.g.tag, recv), cc_carrier_true_tag(kind, method), c)
+    cc_tag_equals(node, ir_carrier_tag(TYPE_INT, node, c.g.tag, recv), true_tag, c)
 }
 
 // A carrier layout answers one machine word only for the Option over an @ffi.opaque
@@ -5897,29 +5877,25 @@ fn cc_handle_is(node: Int, c: CarrierRef, on: Int, present: Bool) -> Int {
     ir_binary(TYPE_BOOL, node, c.g.answer, op, on, ir_const(c.tid, node, c.held.c_spelling, "0"))
 }
 
-// The tag each test answers true for. It is read off the carrier kind as well as the name
-// so that an Option method can never answer a Result's numbering: the two disagree on
-// which arm is 1, and a name alone would answer every value of one of them backwards.
-fn cc_carrier_true_tag(kind: TyKind, method: Str) -> Int {
-    if kind == TyKind.Option { return if method == "is_some" { CARRIER_TAG_SOME } else { CARRIER_TAG_NONE } }
-    if method == "is_ok" { return CARRIER_TAG_OK }
-    CARRIER_TAG_ERR
-}
+// What a read answers and what it refuses: the arm it reads, the arm it panicked on, the tag
+// of that arm, and what the panic says it was called on. The panicked arm is always the
+// other arm of the same carrier, the one the read cannot be given.
+type CarrierRead { slot: Slot  panicked: Slot  panicked_tag: Int  said: Str }
 
 // A read answers the arm the tag promises. Everything it can refuse — the argument count,
 // the layouts it spells and the way the value a panic names would be rendered — is settled
 // before the receiver is lowered, so a refusal has built nothing and hoisted nothing.
-fn cc_carrier_read(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+fn cc_carrier_read(node: Int, obj: Int, kind: TyKind, method: Str, plan: CarrierRead) -> Int ! Diag.Report {
     if !cc_carrier_arity_ok(node, kind, method) { return -1 }
     let c = cc_carrier_of(node, obj)
     if cc_carrier_missing(c) { return -1 }
     let inner = tid_of_node(node)
     if inner < 0 { return -1 }
-    let member = cc_member_layout(node, c.tid, cc_read_slot(kind, method))
+    let member = cc_member_layout(node, c.tid, plan.slot)
     if cc_stopped(member) { return -1 }
     let value = cc_local(inner, node)
     if cc_stopped(value) { return -1 }
-    let render = cc_panic_render(node, c.tid, kind, method)
+    let render = cc_panic_render(node, c.tid, kind, method, plan)
     if cc_panic_stopped(render) { return -1 }
     let _td = ensure_typedef_for(c.tid)
     // The receiver is bound before it is read twice. The guard and the read each name the
@@ -5935,10 +5911,10 @@ fn cc_carrier_read(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag
         return ir_cast(inner, node, value.c_spelling, cc_carrier_ref(node, c, name))
     }
     let tag = ir_carrier_tag(TYPE_INT, node, c.g.tag, cc_carrier_ref(node, c, name))
-    let absent = cc_tag_equals(node, tag, cc_panicked_tag(kind, method), c)
+    let absent = cc_tag_equals(node, tag, plan.panicked_tag, c)
     if !cc_push_guard(node, c, name, render, absent) { return -1 }
     x_unbox_payload(inner, node, cc_carrier_ref(node, c, name), member, value,
-        cc_arm_member(kind, cc_read_slot(kind, method)))
+        cc_arm_member(kind, plan.slot))
 }
 
 fn cc_receiver_binding(node: Int, c: CarrierRef, recv: Int) -> Str ! Diag.Report {
@@ -5951,20 +5927,6 @@ fn cc_receiver_binding(node: Int, c: CarrierRef, recv: Int) -> Str ! Diag.Report
     name
 }
 
-// Which arm the read answers, and which arm it panicked on. They are always the two
-// different arms of the same carrier, so one function answering both would have to be told
-// which it was being asked for; two functions say it in their names.
-fn cc_read_slot(kind: TyKind, method: Str) -> Slot {
-    if kind == TyKind.Option { return Slot.Inner1 }
-    if method == "unwrap" { return Slot.Inner1 }
-    Slot.Inner2
-}
-
-fn cc_panicked_slot(method: Str) -> Slot {
-    if method == "unwrap" { return Slot.Inner2 }
-    Slot.Inner1
-}
-
 // The member each arm is held in. An Option has one arm and calls it by the only name it
 // needs; a Result has two and tells them apart.
 fn cc_arm_member(kind: TyKind, slot: Slot) -> Str {
@@ -5973,23 +5935,6 @@ fn cc_arm_member(kind: TyKind, slot: Slot) -> Str {
         Slot.Inner1 => carrier_ok_member
         _ => carrier_err_member
     }
-}
-
-// The tag the read cannot be given. Read off the kind as well as the name, because Option
-// and Result disagree on which arm is 1: a name alone would guard every read of one of them
-// against the arm it was about to answer.
-fn cc_panicked_tag(kind: TyKind, method: Str) -> Int {
-    if kind == TyKind.Option { return CARRIER_TAG_NONE }
-    if method == "unwrap" { return CARRIER_TAG_ERR }
-    CARRIER_TAG_OK
-}
-
-// What the panic says it was called on. The sentence names the arm the value held, which is
-// the arm the read was not given.
-fn cc_panicked_on(kind: TyKind, method: Str) -> Str {
-    if kind == TyKind.Option { return "unwrap called on None" }
-    if method == "unwrap" { return "unwrap called on Err" }
-    "unwrap_err called on Ok"
 }
 
 // The statement that panics unless the carrier holds the arm about to be read. The
@@ -6088,10 +6033,10 @@ fn cc_panic_on_road(plan: PanicRender, say: PanicSay, spec: Str, display: Str) -
 // An Option read names no value, so it plans none. A Result read names the arm it did not
 // answer, and every layout that arm is spelled with is asked for here, where refusing still
 // costs nothing.
-fn cc_panic_render(node: Int, carrier: Int, kind: TyKind, method: Str) -> PanicRender ! Diag.Report {
-    let what = cc_panicked_on(kind, method)
+fn cc_panic_render(node: Int, carrier: Int, kind: TyKind, method: Str, plan: CarrierRead) -> PanicRender ! Diag.Report {
+    let what = plan.said
     if kind != TyKind.Result { return cc_panic_plain(PanicSay.Nothing, what) }
-    let slot = cc_panicked_slot(method)
+    let slot = plan.panicked
     let tid = child_tid(carrier, slot)
     if tid < 0 {
         cc_panic_arm_unrecorded(node, method)
@@ -6251,27 +6196,35 @@ fn cc_carrier_arity_ok(node: Int, kind: TyKind, method: Str) -> Bool ! Diag.Repo
 
 // ── List by-hand methods ──────────────────────────────────────────────────
 
-fn cc_is_list_take(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("take", true)
-    table.get(method) ?? false
+// The List methods that are not one call. `get`, `pop` and `last` answer a carrier filled
+// behind a test the runtime cannot make for them -- a bounds test for `get`, a length test
+// for `pop` and `last`. `contains` and `index_of` walk the elements comparing each by the
+// element type's `==`, which cc_element_scan builds as a loop.
+fn cc_list_hand(node: Int, obj: Int, op: ListOp) -> Int ! Diag.Report {
+    match op {
+        ListOp.Get => cc_checked_read(node)
+        ListOp.Pop => cc_checked_tail(node, true)
+        ListOp.Last => cc_checked_tail(node, false)
+        ListOp.Contains => cc_list_scan(node, obj, false)
+        ListOp.IndexOf => cc_list_scan(node, obj, true)
+        ListOp.Remove => cc_list_remove(node, obj)
+        ListOp.Take => cc_list_take(node, obj)
+    }
 }
 
-fn cc_is_list_remove(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("remove", true)
-    table.get(method) ?? false
-}
-
-// The List methods with a lowering of their own, kept to one dispatch line in
-// lower_method_call, which is at the function length limit.
-fn cc_is_list_own_lowering(method: Str) -> Bool {
-    cc_is_list_take(method) || cc_is_list_remove(method)
-}
-
-fn cc_list_own_lowering(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
-    if cc_is_list_take(method) { return cc_list_take(node, obj) }
-    cc_list_remove(node, obj)
+// The row says which of the two to build. `contains` answers Bool and `index_of` an
+// Option[Int], so a call typed the other way has a record that names the wrong row.
+fn cc_list_scan(node: Int, obj: Int, answers_index: Bool) -> Int ! Diag.Report {
+    let container = tid_of_node(obj)
+    if container < 0 { return -1 }
+    let answer = tid_of_node(node)
+    if answer < 0 { return -1 }
+    if (cc_kind(answer) == TyKind.Option) != answers_index {
+        let built = if answers_index { "index_of" } else { "contains" }
+        cg_record_disagrees(node, "the row builds `{built}`, and typecheck typed the call {tk_name(cc_kind(answer))}")
+        return -1
+    }
+    cc_element_scan(node, container, answers_index)
 }
 
 // `take(n)` is the first n elements, which `list_slice` already answers given a start of
@@ -6321,14 +6274,6 @@ fn cc_join_element_is_str(node: Int) -> Bool ! Diag.Report {
     false
 }
 
-fn cc_is_sb_write_by_hand(kind: TyKind, method: Str) -> Bool {
-    if kind != TyKind.StringBuilder { return false }
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("write_char", true)
-    table.insert("write", true)
-    table.get(method) ?? false
-}
-
 // The two writes built by hand. `lower_intrinsic_method` lowers the written argument exactly
 // as the call spells it, which fits only a scalar binding: for any other argument it is not
 // the type the callee wants. `write_char` converts its Char through the same runtime helper Char
@@ -6337,12 +6282,15 @@ fn cc_is_sb_write_by_hand(kind: TyKind, method: Str) -> Bool {
 // an interpolation uses, so `sb.write(x)` and `sb.write("{x}")` write the same text. Each
 // then hands `sb_write` the Str it now is. A `write` of a value a scalar binding takes calls
 // that binding with the value as written.
-fn cc_sb_write_by_hand(node: Int, obj: Int, method: Str) -> Int ! Diag.Report {
+fn cc_sb_write_by_hand(node: Int, obj: Int, op: SbWriteOp, method: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.StringBuilder, method, 1, given) }
-    if method == "write" {
-        let binding = cc_sb_write_callee(node)
-        if binding != "" { return lower_intrinsic_method(node, obj, TyKind.StringBuilder, method, "std_sb", binding) }
+    match op {
+        SbWriteOp.Write => {
+            let binding = cc_sb_write_callee(node)
+            if binding != "" { return lower_intrinsic_method(node, obj, TyKind.StringBuilder, method, "std_sb", binding) }
+        }
+        SbWriteOp.WriteChar => {}
     }
     let decl = cc_stdlib_fn_named(node, "std_sb", "sb_write")
     if decl == DECL_REFUSED { return -1 }
@@ -6458,14 +6406,6 @@ fn cc_intrinsic_arity_wrong(node: Int, kind: TyKind, method: Str, want: Int, got
     -1
 }
 
-// A method call this table does not own and no impl answers. A receiver with a name for
-// what is missing gives that name; the rest are named by kind and method, so what is
-// missing stays legible and countable rather than arriving as one blanket count.
-fn cc_method_not_built(node: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
-    if kind == TyKind.List { return cc_list_not_built(node, method) }
-    cc_intrinsic_not_built(node, kind, method)
-}
-
 // `b.with_ptr(f)` inlines `f`'s body at the call site (cc_bytes_with_ptr), which needs
 // `f` written as a one-parameter closure literal right there in the call: that is the one
 // shape typecheck admits (sections/07_trust_modules_metadata.md), and the only shape this
@@ -6476,38 +6416,6 @@ fn cc_pointer_body_not_lowered(node: Int) -> Int ! Diag.Report {
         "`Bytes.with_ptr` needs a one-parameter closure literal written at the call site to inline",
         node, "pass a closure literal with exactly one parameter directly to with_ptr")
     -1
-}
-
-// The List methods that are not one call, plus the scans. `get`, `pop` and `last` answer
-// a carrier filled behind a test the runtime cannot make for them -- a bounds test for
-// `get`, a length test for `pop` and `last` -- so each has its own lowering below.
-// `contains` and `index_of` walk the elements comparing each by the element type's `==`,
-// which cc_element_scan builds as a loop.
-fn cc_list_not_built(node: Int, method: Str) -> Int ! Diag.Report {
-    if method == "get" { return cc_checked_read(node) }
-    let tail = cc_list_tail_removes(method)
-    if tail.is_some() { return cc_checked_tail(node, tail.unwrap()) }
-    if cc_is_list_scan(method) {
-        let container = tid_of_node(node_obj(node))
-        if container < 0 { return -1 }
-        return cc_element_scan(node, container)
-    }
-    cc_intrinsic_not_built(node, TyKind.List, method)
-}
-
-// The two reads of the tail, and whether each takes the element out of the list.
-fn cc_list_tail_removes(method: Str) -> Option[Bool] {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("pop", true)
-    table.insert("last", false)
-    table.get(method)
-}
-
-fn cc_is_list_scan(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("contains", true)
-    table.insert("index_of", true)
-    table.get(method) ?? false
 }
 
 // The std generic a built-in method stands for (its row of the built-in method table), under the instance mono

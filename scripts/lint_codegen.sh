@@ -1,5 +1,5 @@
 #!/bin/bash
-# Lint rows L1-L11 for the new codegen modules. Each row counts a construct
+# Lint rows L1-L12 for the new codegen modules. Each row counts a construct
 # that the codegen rewrite forbids (see docs/codegen-rewrite/harness.md for
 # what each row means and how to add one). The scanned modules are only the
 # new-codegen files:
@@ -8,6 +8,8 @@
 #
 # src/cg.bl is named on its own: the `cg_*.bl` glob does not match it, and a
 # driver outside the scope escapes every row.
+#
+# L12 also reads src/builtin_methods.bl for the payload enums of BuiltinHand.
 #
 # L7 and L10 read all of src/*.bl: a twin producer or a ticket id is as wrong
 # outside the codegen layer as inside it.
@@ -72,6 +74,7 @@ L8 import_dag 0
 L9 fn_length 0
 L10 br_ids_in_source 0
 L11 untested_pub_fns 0
+L12 hand_match_wildcards 0
 "
 
 # The producers rule 7 names, with the file that must define each. A name
@@ -266,6 +269,74 @@ compute_rows() {
                 echo "$f: pub fn $name has no test reference" >> "$det/untested_pub_fns.txt"
             fi
         done
+    done
+
+    # L12: a catch-all arm (`_`, a bare binder, or a tuple of them, with or without a guard)
+    # in a match over how a built-in method row lowers: BuiltinLower, BuiltinHand, or the
+    # payload enum of a BuiltinHand variant. Such a match must name every arm, so a new row
+    # op cannot fall into a catch-all and lower by its name.
+    hand_enums="BuiltinLower BuiltinHand"
+    if [ -f "$root/src/builtin_methods.bl" ]; then
+        hand_enums="$hand_enums $(awk '
+            /^pub type BuiltinHand \{/ { inside = 1; next }
+            inside && /^\}/ { inside = 0 }
+            inside { while (match($0, /: *[A-Z][A-Za-z0-9_]*[,)]/)) { t = substr($0, RSTART, RLENGTH); gsub(/[: ),]/, "", t); print t; $0 = substr($0, RSTART + RLENGTH) } }
+        ' "$root/src/builtin_methods.bl" | sort -u | tr '\n' ' ')"
+    fi
+    : > "$det/hand_match_wildcards.txt"
+    for f in "$@"; do
+        awk -v file="$f" -v enums="$hand_enums" '
+            BEGIN { n = split(enums, e, " "); for (i = 1; i <= n; i++) if (e[i] != "") hand[e[i]] = 1 }
+            # True when the text names a variant of a hand enum (`Enum.`).
+            function names_hand(t,    h) {
+                while (match(t, /[A-Z][A-Za-z0-9_]*\./)) {
+                    h = substr(t, RSTART, RLENGTH - 1)
+                    if ((RSTART == 1 || substr(t, RSTART - 1, 1) !~ /[A-Za-z0-9_.]/) && (h in hand)) return 1
+                    t = substr(t, RSTART + RLENGTH)
+                }
+                return 0
+            }
+            # True when an arm pattern takes every value: `_`, a bare binder, or a tuple of
+            # those, before an optional guard.
+            function catch_all(pat) {
+                sub(/[ \t]+if([ \t(].*)?$/, "", pat)
+                gsub(/[ \t]/, "", pat)
+                if (pat == "true" || pat == "false") return 0
+                return pat ~ /^(_|[a-z][A-Za-z0-9_]*)$/ || pat ~ /^\((_|[a-z][A-Za-z0-9_]*)(,(_|[a-z][A-Za-z0-9_]*))*\)$/
+            }
+            {
+                line = $0
+                gsub(/\\./, "", line)
+                gsub(/"[^"]*"/, "\"\"", line)
+                gsub(/'"'"'[^'"'"']*'"'"'/, "0", line)
+                sub(/\/\/.*$/, "", line)
+                if (top > 0 && depth == fd[top]) {
+                    arm = line
+                    sub(/^[ \t]+/, "", arm)
+                    if (index(arm, "=>") > 0) {
+                        pat = substr(arm, 1, index(arm, "=>") - 1)
+                        if (catch_all(pat)) wild[top] = FNR
+                        if (names_hand(pat)) handm[top] = 1
+                    }
+                }
+                # A match written on one line: its arms sit between the braces.
+                if (match(line, /(^|[^A-Za-z0-9_])match [^{]*\{.*=>.*\}/)) {
+                    body = substr(line, RSTART, RLENGTH)
+                    sub(/^[^{]*\{/, "", body)
+                    if (names_hand(body) && body ~ /(^|[ \t])(_|[a-z][A-Za-z0-9_]*)[ \t]*=>/) printf "%s:%d: catch-all arm in a match over a built-in row lowering (match at line %d)\n", file, FNR, FNR
+                }
+                opens = gsub(/\{/, "{", line)
+                closes = gsub(/\}/, "}", line)
+                depth += opens - closes
+                while (top > 0 && depth < fd[top]) {
+                    if (handm[top] && wild[top]) printf "%s:%d: catch-all arm in a match over a built-in row lowering (match at line %d)\n", file, wild[top], fl[top]
+                    top--
+                }
+                if (line ~ /(^|[^A-Za-z0-9_])match [^{]*\{[ \t]*$/) {
+                    top++; fd[top] = depth; fl[top] = FNR; wild[top] = 0; handm[top] = 0
+                }
+            }
+        ' "$f" >> "$det/hand_match_wildcards.txt"
     done
 
     printf '%s\n' "$ROWS" | while read -r _id name _thr; do

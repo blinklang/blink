@@ -66,7 +66,7 @@ commit that moves the pin reaches `main` on GitHub.
 | `task corpus-per-module-slice-check` | Reads `build/corpus_per_module_slice.json`, which the ci corpus sweep writes, against `scripts/corpus_per_module_slice.txt` (see "The per-module slice"). | The list is gone, is empty, or names a file that does not exist; a listed file has no record or does not pass; a passing file did not build in units. |
 | `task ci-fast` | The branch gate: every step of `ci`, with `corpus-sample` in place of `corpus` and `corpus-check`. | Any step fails. |
 | `task corpus-sample` | Compiles and runs the files in `scripts/corpus_sample.txt` under gen1 and holds the pass count to the `# floor:` line in that list. Writes `build/corpus_sample.json`. | Fewer files pass than the floor. It names them. |
-| `task lint` | Runs `scripts/lint_codegen.sh`, the eleven rows below. | A row rises above its limit, or a row in debt rises above the previous commit or on any commit of the branch. |
+| `task lint` | Runs `scripts/lint_codegen.sh`, the twelve rows below. | A row rises above its limit, or a row in debt rises above the previous commit or on any commit of the branch. |
 | `task commit-messages` | Runs `scripts/lint_commit_messages.sh` over `main..HEAD`, or over `HEAD^..HEAD` when HEAD is on main, so the main gate checks a merge message and every commit it brought. It matches every token that `br` lists as a ticket or project id. Without `br` it checks only the forms `br <id>`, `ticket: <id>` and `#<id>`, and says so. | A message names a br id. |
 | `task test-lint` | Runs `scripts/test_lint_codegen.sh`: each row goes red on a fixture. | A row does not catch its construct. |
 | `task ratchet` | Debt counts over the whole compiler (see below), then the lint. | A count rises, on the tip or on any commit of the branch, or a zero-gate row is not zero. |
@@ -306,6 +306,7 @@ are never scanned.
 | L9 | `fn_length` | 0 | A function longer than 80 lines |
 | L10 | `br_ids_in_source` | 0 | A br ticket or project id in any `src/*.bl`: a token in the list `scripts/br_ids.sh` gives, in any case, or a prefixed shape such as `br <id>` |
 | L11 | `untested_pub_fns` | 0 | A `pub fn` in the reading layer or mono that no test names |
+| L12 | `hand_match_wildcards` | 0 | A catch-all arm (`_`, a bare binder or a tuple of those, guarded or not) in a match over `BuiltinLower`, `BuiltinHand` or a by-hand payload enum, so a new row or op cannot fall through to a guess |
 
 Each row has a threshold, a stored baseline (`scripts/lint_codegen_baseline.txt`)
 and a previous-commit count. The gate is: `now` must not be above

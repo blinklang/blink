@@ -20,7 +20,7 @@ import typecheck.{
 }
 import diagnostics.{Diag}
 import builtin_methods.{builtin_method_row, builtin_method_index}
-import ir.{ir_c_name}
+import ir.{ir_c_name, ir_c_spelling, ir_kind, ir_kind_name, ir_kid_count, ir_kid}
 import compile_test_helpers
 
 fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
@@ -475,6 +475,95 @@ test "a built-in method call whose row index was removed is an incomplete record
         tc_builtin_method_forget(rhs_of("low"))
         let _ = lower_expr(rhs_of("low"))
         assert_eq(incomplete(), 1)
+    }
+}
+
+// A by-hand row is built from its payload, not from the method's spelling: a call recorded at
+// another by-hand row of the same family, arity and result builds that row. Each pair plants
+// the model's row on the other call of its family.
+fn src_planted_hand_rows() -> Str {
+    #"fn main() {
+    let a: I8 = 5
+    let b: I8 = 3
+    let wadd = a.wrapping_add(b)
+    let wsub = a.wrapping_sub(b)
+    let lo = 4.min(9)
+    let hi = 4.max(9)
+    let f: F32 = 1.5
+    let nan = f.is_nan()
+    let neg = f.is_sign_negative()
+    let o: Option[Int] = Some(1)
+    let some = o.is_some()
+    let none = o.is_none()
+    let mut s: Set[Int] = Set()
+    let has = s.contains(1)
+    let gone = s.remove(1)
+    let m: Map[Int, Int] = Map()
+    let ks = m.keys()
+    let vs = m.values()
+    let r: Result[Int, Str] = Ok(1)
+    let ok = r.is_ok()
+    let err = r.is_err()
+    let xs = [1, 2]
+    let at = xs.index_of(2)
+}
+"#
+}
+
+// The lowered tree as kinds, spellings and names. A minted temp's name loses its digits, so two
+// lowerings of one row read the same however many temps came before them.
+fn ir_shape(id: Int) -> Str {
+    if id < 0 { return "-" }
+    let sb = StringBuilder.new()
+    sb.write("{ir_kind_name(ir_kind(id))}[{ir_c_spelling(id)}]:")
+    let name = ir_c_name(id)
+    for c in name.into_iter() {
+        if !name.starts_with("_") || c < '0' || c > '9' { sb.write_char(c) }
+    }
+    sb.write("(")
+    let n = ir_kid_count(id)
+    let mut i = 0
+    while i < n {
+        sb.write(ir_shape(ir_kid(id, i)))
+        sb.write(" ")
+        i = i + 1
+    }
+    sb.write(")")
+    sb.to_str()
+}
+
+test "a by-hand built-in method call is built from the row its record names" {
+    with handler Diag {} {
+        probe("call_record_planted_hand_row", src_planted_hand_rows())
+        let pairs = [
+            ("wsub", "wadd", TyKind.I8, "wrapping_add"),
+            ("hi", "lo", TyKind.Int, "min"),
+            ("neg", "nan", TyKind.F32, "is_nan"),
+            ("none", "some", TyKind.Option, "is_some"),
+            ("gone", "has", TyKind.Set, "contains"),
+            ("vs", "ks", TyKind.Map, "keys"),
+            ("err", "ok", TyKind.Result, "is_ok"),
+        ]
+        let mut wrong = 0
+        for p in pairs {
+            let (planted, model, recv, row_name) = p
+            let want = ir_shape(lower_expr(rhs_of(model)))
+            let own = ir_shape(lower_expr(rhs_of(planted)))
+            assert(own != want)
+            tc_builtin_method_plant(rhs_of(planted), row_index(recv, row_name))
+            let got = ir_shape(lower_expr(rhs_of(planted)))
+            if got != want {
+                io.println("FAIL: {planted} built as {row_name}: got {got} want {want}")
+                wrong += 1
+            }
+        }
+        assert_eq(wrong, 0)
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+        // `contains` and `index_of` build one loop, and the row picks the answer it makes.
+        assert_eq(cg_ices_named("LoweringRecordDisagrees"), 0)
+        tc_builtin_method_plant(rhs_of("at"), row_index(TyKind.List, "contains"))
+        lower_expr(rhs_of("at"))
+        assert_eq(cg_ices_named("LoweringRecordDisagrees"), 1)
     }
 }
 

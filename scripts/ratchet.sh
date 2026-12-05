@@ -134,7 +134,7 @@
 #                            historical ref is materialized with src/ and lib/
 #                            alone
 #
-# After its own rows, this script runs scripts/lint_codegen.sh, the L1-L11
+# After its own rows, this script runs scripts/lint_codegen.sh, the L1-L12
 # lint over the rewrite's files, and fails if that fails. RATCHET_NO_LINT=1
 # skips it (the self-test uses this; the lint has its own proofs).
 #

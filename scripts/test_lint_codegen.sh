@@ -118,6 +118,100 @@ expect_red br_ids_in_source    cg_b.bl '// q7tzp2: why this is here'
 expect_red br_ids_in_source    cg_b.bl '// see bug jkwqzv for why'
 expect_red br_ids_in_source    cg_b.bl 'let tag = "q7tzp2_run"'
 expect_red br_ids_in_source    cg_b.bl '// audit TEST-JKWQZV-CARRIER'
+# L12: a `_ =>` arm in a match over BuiltinLower, BuiltinHand or a payload enum of a
+# BuiltinHand variant goes red. The payload enums come from src/builtin_methods.bl, so the
+# fixture carries one; a `_` arm in a match over any other enum stays clean.
+write_hand_enums() {
+    printf 'pub type BuiltinHand {\n    Wrapping(op: WrapOp)\n    Both(pair: Pair, op: WrapOp)\n    IeeeEq\n}\npub type WrapOp { Add  Sub  Mul }\npub type Pair { A  B }\n' > "$1/src/builtin_methods.bl"
+}
+check_hand_match() {
+    label="$1"; want="$2"; content="$3"
+    dir="$WORK/case_hand_match_$label"
+    write_clean "$dir"
+    write_hand_enums "$dir"
+    printf '%s\n' "$content" > "$dir/src/cg_b.bl"
+    run_lint "$dir" > "$dir.out" 2>&1
+    if [ "$want" = red ] && grep -qE '^L12 +hand_match_wildcards .*OVER' "$dir.out"; then
+        echo "ok   hand_match_wildcards goes red ($label)"
+    elif [ "$want" = clean ] && grep -qE '^L12 +hand_match_wildcards +0 +0 +0 +0$' "$dir.out"; then
+        echo "ok   hand_match_wildcards stays clean ($label)"
+    else
+        echo "FAIL hand_match_wildcards $label: want $want:"; cat "$dir.out"; fail=1
+    fi
+}
+check_hand_match row_lower red 'fn f(row: R) -> Int {
+    match row.lower {
+        BuiltinLower.Runtime(sym) => 1
+        _ => 2
+    }
+}'
+check_hand_match hand_op red 'fn f(op: BuiltinHand) -> Int {
+    match op {
+        BuiltinHand.IeeeEq => 1
+        _ => 2
+    }
+}'
+check_hand_match payload_nested red 'fn f(op: BuiltinHand) -> Int {
+    match op {
+        BuiltinHand.Wrapping(w) => match w {
+            WrapOp.Add => "{1}"
+            _ => "}"
+        }
+        BuiltinHand.IeeeEq => 1
+    }
+}'
+check_hand_match binder_arm red 'fn f(op: BuiltinHand) -> Int {
+    match op {
+        BuiltinHand.IeeeEq => 1
+        other => 2
+    }
+}'
+check_hand_match guarded_wildcard red 'fn f(w: WrapOp, b: Bool) -> Int {
+    match w {
+        WrapOp.Add => 1
+        _ if b => 2
+        WrapOp.Sub => 3
+        WrapOp.Mul => 4
+    }
+}'
+check_hand_match tuple_scrutinee red 'fn f(op: BuiltinHand, k: Int) -> Int {
+    match (op, k) {
+        (BuiltinHand.IeeeEq, 0) => 1
+        (_, _) => 2
+    }
+}'
+check_hand_match one_line red 'fn f(w: WrapOp) -> Int {
+    match w { WrapOp.Add => 1  _ => 2 }
+}'
+check_hand_match two_field_payload red 'fn f(op: Pair) -> Int {
+    match op {
+        Pair.A => 1
+        _ => 2
+    }
+}'
+check_hand_match bool_arms clean 'fn f(b: Bool, w: WrapOp) -> Int {
+    match b {
+        true => match w {
+            WrapOp.Add => 1
+            WrapOp.Sub => 2
+            WrapOp.Mul => 3
+        }
+        false => 0
+    }
+}'
+check_hand_match every_arm clean 'fn f(op: BuiltinHand) -> Int {
+    match op {
+        BuiltinHand.Wrapping(w) => match w {
+            WrapOp.Add => 1
+            WrapOp.Sub => 2
+            WrapOp.Mul => 3
+        }
+        BuiltinHand.IeeeEq => match other {
+            Other.A => 1
+            _ => 2
+        }
+    }
+}'
 # L10 reads all of src/, not only the codegen layer.
 expect_red br_ids_in_source    typecheck.bl '// jkwqzv: why this is here'
 # A six-character word or hex token that is no id is not a hit.
