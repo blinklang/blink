@@ -1,0 +1,203 @@
+// Typecheck answers `ns.op(..)` as a built-in call when the op is in intrinsic_method_names;
+// lowering builds it by its own per-namespace arms. A pair the table answers and lowering does
+// not build passes the checker and then stops the build with an ICE. These rows walk every pair
+// the table answers, compile one call of each, and require lowering to build all of them.
+
+import layout.{layout_reset}
+import cname.{cname_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{cg_probe_compile, cg_ices_mentioning, cg_ice_count}
+import mono.{run_mono}
+import parser.{node_count, node_kind, node_name, node_obj, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{
+    builtin_namespaces, builtin_namespace_name, intrinsic_method_names, is_builtin_namespace,
+    tc_receiver_role, tc_receiver_name,
+}
+import diagnostics.{Diag}
+import compile_test_helpers
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// One call of each op the table answers. A pair added to the table with no call here fails the
+// first row, so the list cannot fall behind the table.
+fn src_every_handle_op() -> Str {
+    #"import std.fs
+import std.process.{SIGKILL, LimitKind}
+
+fn zq_work() -> Int { 21 * 2 }
+
+fn zq_children() ! Process {
+    match process.spawn("true", []) {
+        Ok(child) => {
+            let _s = process.signal(child, SIGKILL)
+            let _w = process.wait(child)
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() {
+    io.println("a")
+    io.print("b")
+    io.print_raw("c")
+    io.print_raw_bytes(Bytes.from_str("d"))
+    io.eprintln("e")
+    io.eprint("f")
+    io.eprint_raw("g")
+    io.log("h")
+    let _rb = io.read_bytes(1)
+    let _rl = io.read_line()
+    let _ra = io.read_all()
+    let _fr = fs.read("/tmp/zq")
+    let _fw = fs.write("/tmp/zq", "x")
+    let _fl = fs.list_dir("/tmp")
+    let _fs = fs.stat("/tmp")
+    let _fd = fs.delete("/tmp/zq")
+    let _nl = net.listen("localhost", 0)
+    let _ea = env.args()
+    let _ev = env.var("HOME")
+    let _evs = env.vars()
+    let _ec = env.cwd()
+    let _ep = env.pid()
+    env.set_var("ZQ", "1")
+    env.remove_var("ZQ")
+    let _tr = time.read()
+    let _tm = time.monotonic()
+    time.sleep(Duration.ms(1))
+    let _ri = rand.int(1..3)
+    let _rf = rand.float()
+    let _rby = rand.bytes(2)
+    let _pr = process.run("true", [])
+    zq_children()
+    let _pc = process.can_limit(LimitKind.Timeout)
+    let h = async.spawn(zq_work)
+    let _hv = h.await
+    trace.log("zq", "msg")
+    with ffi.scope() as _s {
+        let _x = 1
+    }
+    let _px = process.exec("true", [])
+    env.exit(0)
+}
+"#
+}
+
+fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+// The `ns.op(..)` call in the entry module, or None when the probe has no such call.
+fn handle_call(ns: Str, op: Str) -> Option[Int] {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == op {
+            let obj = node_obj(i)
+            if obj >= 0 && node_kind(obj) == NodeKind.Ident && node_name(obj) == ns { return Some(i) }
+        }
+        i = i + 1
+    }
+    None
+}
+
+fn role_of(call: Int) -> Str {
+    match tc_receiver_role(call) {
+        Some(r) => tc_receiver_name(r)
+        None => "none"
+    }
+}
+
+test "the probe calls every op the table answers, each read as a namespace call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = build_probe("handle_op_table_probe", src_every_handle_op())
+        let mut missing = 0
+        for ns in builtin_namespaces() {
+            let name = builtin_namespace_name(ns)
+            for op in intrinsic_method_names(name) {
+                match handle_call(name, op) {
+                    Some(call) => {
+                        if role_of(call) != "Namespace" {
+                            io.println("FAIL: `{name}.{op}` reads its head as {role_of(call)}, not Namespace")
+                            missing = missing + 1
+                        }
+                    }
+                    None => {
+                        io.println("FAIL: the probe has no `{name}.{op}(..)` call")
+                        missing = missing + 1
+                    }
+                }
+            }
+        }
+        assert_eq(missing, 0)
+    }
+}
+
+test "lowering builds every op the table answers" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("handle_op_lowering_probe", src_every_handle_op())
+        let _text = generate(program, standalone_cfg())
+        let mut unbuilt = 0
+        for ns in builtin_namespaces() {
+            let name = builtin_namespace_name(ns)
+            for op in intrinsic_method_names(name) {
+                if cg_ices_mentioning("cg_call intrinsic `{name}.{op}`") != 0 {
+                    io.println("FAIL: lowering has no arm for `{name}.{op}`")
+                    unbuilt = unbuilt + 1
+                }
+            }
+        }
+        assert_eq(unbuilt, 0)
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "every namespace name maps back to its namespace" {
+    for ns in builtin_namespaces() {
+        assert_eq(is_builtin_namespace(builtin_namespace_name(ns)), 1)
+    }
+    assert_eq(is_builtin_namespace("nope"), 0)
+    assert_eq(intrinsic_method_names("nope").len(), 0)
+}
+
+// `channel` and `default` are namespaces with no fixed op list: the parser answers
+// `channel.new[T](..)` with its own node, and `default.op(..)` names an op of the enclosing
+// handler's effect. A table op for either would send the call to lowering's namespace arms,
+// which build neither.
+test "channel and default are namespaces the op table answers with no op" {
+    assert_eq(is_builtin_namespace("channel"), 1)
+    assert_eq(is_builtin_namespace("default"), 1)
+    assert_eq(intrinsic_method_names("channel").len(), 0)
+    assert_eq(intrinsic_method_names("default").len(), 0)
+}
+
+test "a channel call with no type argument is refused by the checker" {
+    compile_test_helpers.expect_compile_error(#"fn main() {
+    let _c = channel.new()
+}
+"#, "channel_new_no_type_arg", "E0505")
+}
+
+test "an op the table does not answer is one no-member error, not also an effect error" {
+    let out = compile_test_helpers.compile_and_capture(#"fn f() -> Int {
+    let _r = net.request(1)
+    0
+}
+fn main() { f() }
+"#, "net_request_not_an_op")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+    assert(out.contains("\"code\":\"E0505\""))
+    assert(out.contains("no member `request` on module `net`"))
+    assert(out.contains("`net` has no operation `request`"))
+}

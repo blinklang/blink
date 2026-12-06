@@ -1735,7 +1735,7 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
             BuiltinRowAnswer.NoRow => 0
         }
     }
-    if is_builtin_method_on_receiver(obj_k, method) != 0 { return 1 }
+    if builtin_method_index(obj_k, method).is_some() { return 1 }
     0
 }
 
@@ -28117,16 +28117,62 @@ pub fn is_import_module_name(name: Str) -> Int ! State {
     0
 }
 
-// The namespaces the compiler provides itself. No import declares them, so
-// is_import_module_name does not know them, yet `io` in `io.println(..)` names a namespace
-// exactly as an imported qualifier does.
+// The namespaces the compiler provides itself: the handles of the built-in effects, and the
+// compiler-known names that are not handles (sections/04_effects.md §4.4). No import declares
+// them, so is_import_module_name does not know them, yet `io` in `io.println(..)` names a
+// namespace exactly as an imported qualifier does.
+pub type BuiltinNamespace {
+    Io
+    Fs
+    Net
+    Env
+    Time
+    Rand
+    Process
+    Async
+    Channel
+    Default
+    Ffi
+    Trace
+}
+
+// Every namespace, for builtin_namespace_of. The type cannot list its own variants, so a variant
+// left off this list is no namespace at all; the table test walks this list, and
+// test_cname_c_symbol_names checks each built-in effect handle against it.
+let BUILTIN_NAMESPACES: List[BuiltinNamespace] = [
+    BuiltinNamespace.Io, BuiltinNamespace.Fs, BuiltinNamespace.Net, BuiltinNamespace.Env,
+    BuiltinNamespace.Time, BuiltinNamespace.Rand, BuiltinNamespace.Process, BuiltinNamespace.Async,
+    BuiltinNamespace.Channel, BuiltinNamespace.Default, BuiltinNamespace.Ffi, BuiltinNamespace.Trace,
+]
+
+pub fn builtin_namespaces() -> List[BuiltinNamespace] { BUILTIN_NAMESPACES }
+
+pub fn builtin_namespace_name(ns: BuiltinNamespace) -> Str {
+    match ns {
+        BuiltinNamespace.Io => "io"
+        BuiltinNamespace.Fs => "fs"
+        BuiltinNamespace.Net => "net"
+        BuiltinNamespace.Env => "env"
+        BuiltinNamespace.Time => "time"
+        BuiltinNamespace.Rand => "rand"
+        BuiltinNamespace.Process => "process"
+        BuiltinNamespace.Async => "async"
+        BuiltinNamespace.Channel => "channel"
+        BuiltinNamespace.Default => "default"
+        BuiltinNamespace.Ffi => "ffi"
+        BuiltinNamespace.Trace => "trace"
+    }
+}
+
+pub fn builtin_namespace_of(name: Str) -> Option[BuiltinNamespace] {
+    for ns in BUILTIN_NAMESPACES {
+        if builtin_namespace_name(ns) == name { return Some(ns) }
+    }
+    None
+}
+
 pub fn is_builtin_namespace(name: Str) -> Int {
-    if is_builtin_effect_handle(name) { return 1 }
-    if name == "channel" { return 1 }
-    if name == "default" { return 1 }
-    if name == "ffi" { return 1 }
-    if name == "trace" { return 1 }
-    0
+    if builtin_namespace_of(name).is_some() { 1 } else { 0 }
 }
 
 // The key of the module at import path `dotted`. The library module std.x has the key std_x,
@@ -31776,15 +31822,6 @@ fn tc_map_surface_has(name: Str) -> Int {
     0
 }
 
-// Does a builtin method name belong to THIS receiver kind? is_builtin_method answers per
-// name, which is the right question for a typo suggestion and for "does this name resolve
-// anywhere in the program", and the wrong one for a call: `len` is a builtin name because Str
-// and List have one, and it names nothing on a struct or an Int. Only the row table keyed by
-// (kind, name) answers for a receiver.
-fn is_builtin_method_on_receiver(obj_k: TyKind, name: Str) -> Int {
-    if builtin_method_index(obj_k, name).is_some() { 1 } else { 0 }
-}
-
 // A row of sections/04_effects.md *Removed free functions*. `suggestion` is the replacement
 // call when its arguments differ from the removed call's, and "" when the fix can rewrite the
 // callee alone. `returns` is "" when the result does not change.
@@ -34478,7 +34515,7 @@ fn nr_method_name_unresolvable(method: Str) -> Int {
 // target a builtin container today, and a name rule must not be what decides that.
 fn tc_method_unavailable_on_receiver(obj_k: TyKind, method: Str) -> Int {
     if nr_method_name_unresolvable(method) != 0 { return 1 }
-    if is_builtin_method(method) != 0 && is_builtin_method_on_receiver(obj_k, method) == 0 {
+    if is_builtin_method(method) != 0 && builtin_method_index(obj_k, method).is_none() {
         if nr_has_impl_method(tk_name(obj_k), method) != 0 { return 0 }
         return 1
     }
@@ -34498,7 +34535,7 @@ fn tc_ident_alphabet() -> Str {
 // or a letter replaced by itself, rebuilds the written name, and that is never a suggestion.
 fn tc_builtin_suggestion_ok(obj_k: TyKind, method: Str, cand: Str) -> Int {
     if cand == method { return 0 }
-    is_builtin_method_on_receiver(obj_k, cand)
+    if builtin_method_index(obj_k, cand).is_some() { 1 } else { 0 }
 }
 
 // The closest BUILTIN method name one edit away from `method` that this receiver answers,
@@ -57562,24 +57599,37 @@ pub fn is_intrinsic_method(namespace: Str, method: Str) -> Int {
 // Every method that the handle `namespace` takes as a compiler-known call. The io entries are
 // the caller names (`println`), not the operations; io_caller_op maps one to its operation.
 pub fn intrinsic_method_names(namespace: Str) -> List[Str] {
-    match namespace {
-        // The operations of §4.4.2. The raw fd calls are gone, so `net.read` falls to the
+    match builtin_namespace_of(namespace) {
+        Some(ns) => builtin_namespace_method_names(ns)
+        None => []
+    }
+}
+
+// No wildcard arm: a new namespace does not compile until it says which calls it takes.
+fn builtin_namespace_method_names(ns: BuiltinNamespace) -> List[Str] {
+    match ns {
+        // Only the operations of §4.4.2 the compiler builds: a name the table does not answer,
+        // such as `net.request` or the removed raw fd calls (`net.read`), falls to the
         // module-member check and is E0505 (§4.4, removed names).
-        "net" => ["listen", "request"]
-        "io" => {
+        BuiltinNamespace.Net => ["listen"]
+        BuiltinNamespace.Io => {
             let mut names: List[Str] = []
             for row in io_op_rows() { names.push(row.caller) }
             names
         }
-        "fs" => builtin_op_names("FS")
-        "process" => builtin_op_names("Process")
-        "rand" => builtin_op_names("Rand")
-        "trace" => ["log"]
-        "env" => env_op_names()
-        "time" => ["read", "monotonic", "sleep"]
-        "async" => ["spawn"]
-        "ffi" => ["scope"]
-        _ => []
+        BuiltinNamespace.Fs => builtin_op_names("FS")
+        BuiltinNamespace.Process => builtin_op_names("Process")
+        BuiltinNamespace.Rand => builtin_op_names("Rand")
+        BuiltinNamespace.Trace => ["log"]
+        BuiltinNamespace.Env => env_op_names()
+        BuiltinNamespace.Time => ["read", "monotonic", "sleep"]
+        BuiltinNamespace.Async => ["spawn"]
+        BuiltinNamespace.Ffi => ["scope"]
+        // `channel.new[T](..)` is its own node from the parser, not a method call.
+        BuiltinNamespace.Channel => []
+        // `default.op(..)` names an operation of the enclosing handler's effect, so the
+        // handler path answers it, not a fixed list.
+        BuiltinNamespace.Default => []
     }
 }
 
