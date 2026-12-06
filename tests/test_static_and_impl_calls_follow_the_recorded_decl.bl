@@ -1,0 +1,277 @@
+// Lowering builds a static call through a type name, and a method call through an impl or a
+// function named after its receiver's type, from the callee kind and declaration typecheck
+// recorded, not by finding the callee again from the spelling. Each row plants a record on a
+// call whose spelling reads another way, and shows that lowering built what the record names,
+// or forgets a slot and shows the report for it.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, last_ice_message}
+import cg_call.{lower_call}
+import parser.{node_count, node_kind, node_name, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_kind_plant, tc_call_kind_forget, tc_call_decl_plant, tc_decl_of, CallReach, Decl}
+import ir.{ir_c_name}
+import diagnostics.{Diag}
+import std.io
+
+fn src_static() -> Str {
+    #"type Sh {
+    Circle(Int)
+    Square(Int, Int)
+}
+
+type Other {
+    Dot(Int)
+}
+
+trait Mk {
+    fn mk() -> Self
+    fn mk2() -> Self
+}
+
+type P { x: Int }
+
+impl Mk for P {
+    fn mk() -> P { P { x: 1 } }
+    fn mk2() -> P { P { x: 2 } }
+}
+
+fn main() {
+    let a = Sh.Circle(2)
+    let c = P.mk()
+    let _keep = [a, Sh.Square(1, 2)]
+    let _keep2 = [Other.Dot(1)]
+    let _keep3 = [c, P.mk2()]
+}
+"#
+}
+
+fn src_value() -> Str {
+    #"trait Area {
+    fn area(self) -> Int
+    fn perim(self) -> Int
+}
+
+type P { x: Int }
+
+impl Area for P {
+    fn area(self) -> Int { self.x }
+    fn perim(self) -> Int { self.x * 4 }
+}
+
+fn P_twice(p: P) -> Int { p.x * 2 }
+
+fn P_thrice(p: P) -> Int { p.x * 3 }
+
+fn main() {
+    let p = P { x: 2 }
+    let d = p.area()
+    let e = p.twice()
+    let _keep = [d, e, p.perim(), p.thrice()]
+}
+"#
+}
+
+// The probe's nodes of this kind and name, in source order.
+fn entry_nodes(kind: NodeKind, name: Str) -> List[Int] {
+    let mut found: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == kind && node_name(i) == name { found.push(i) }
+        i = i + 1
+    }
+    found
+}
+
+fn node_of(kind: NodeKind, name: Str) -> Int ! IO.Print {
+    let found = entry_nodes(kind, name)
+    if found.len() == 0 { io.println("FAIL: no {name} node in the probe") }
+    assert(found.len() > 0)
+    found.get(0).unwrap()
+}
+
+fn assert_no_ice(label: Str, got: Int) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+}
+
+// The method `name` of the impl block, not the trait's own method of that name, which the
+// trait declares first.
+fn impl_method(name: Str) -> Int ! IO.Print {
+    let found = entry_nodes(NodeKind.FnDef, name)
+    if found.len() == 0 { io.println("FAIL: no {name} method in the probe") }
+    assert(found.len() > 0)
+    found.get(found.len() - 1).unwrap()
+}
+
+// The call lowered clean and calls a C function whose name has `part` in it.
+fn assert_calls(label: Str, got: Int, part: Str) ! IO.Print {
+    assert_no_ice(label, got)
+    let name = ir_c_name(got)
+    if !name.contains(part) { io.println("FAIL: {label}: calls `{name}`, which does not name `{part}`") }
+    assert(name.contains(part))
+}
+
+// ── Variant through a type name ─────────────────────────────────────────
+
+test "a qualified variant call records the variant kind and the variant it builds" {
+    with handler Diag {} {
+        let _ = probe("sk_variant_record", src_static())
+        let call = rhs_of("a")
+        assert(tc_call_kind(call) == Some(CallReach.Variant))
+        assert(tc_decl_of(call) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Circle"))))
+        assert_no_ice("Sh.Circle(2)", lower_call(call))
+    }
+}
+
+test "a qualified variant call builds the variant its record names, not the one it spells" {
+    with handler Diag {} {
+        let _ = probe("sk_variant_follows", src_static())
+        let call = rhs_of("a")
+        agreement_checks_read("")
+        tc_call_decl_plant(call, node_of(NodeKind.TypeVariant, "Square"))
+        assert_ice_saying("Sh.Circle(2) recorded as Square", lower_call(call), "EnumPayloadArityWrong", "`Sh.Square` takes 2 payload fields")
+    }
+}
+
+test "a qualified variant call whose record names another enum's variant disagrees" {
+    with handler Diag {} {
+        let _ = probe("sk_variant_other_enum", src_static())
+        agreement_checks_read("")
+        let call = rhs_of("a")
+        tc_call_decl_plant(call, node_of(NodeKind.TypeVariant, "Dot"))
+        assert_ice_saying("Sh.Circle(2) recorded as Dot", lower_call(call), "LoweringRecordDisagrees", "which does not declare it")
+    }
+}
+
+test "a qualified variant declaration recorded with the function kind disagrees" {
+    with handler Diag {} {
+        let _ = probe("sk_variant_as_fn", src_static())
+        agreement_checks_read("")
+        let call = rhs_of("a")
+        tc_call_kind_plant(call, CallReach.Fn)
+        assert_ice_saying("Sh.Circle(2) recorded as Fn", lower_call(call), "LoweringRecordDisagrees", "callee kind Fn")
+    }
+}
+
+test "a qualified variant call with no callee kind is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("sk_variant_no_kind", src_static())
+        agreement_checks_read("")
+        let call = rhs_of("a")
+        tc_call_kind_forget(call)
+        assert_ice_saying("Sh.Circle(2) with no kind", lower_call(call), "CallRecordIncomplete", "no callee kind")
+    }
+}
+
+// ── Trait impl method through a type name ───────────────────────────────
+
+test "a static call of a trait impl method records the impl's method" {
+    with handler Diag {} {
+        let _ = probe("sk_impl_record", src_static())
+        let call = rhs_of("c")
+        assert(tc_call_kind(call) == Some(CallReach.Fn))
+        match tc_decl_of(call) {
+            Some(Decl.Node(d)) => assert_eq(node_name(d), "mk")
+            _ => assert(false)
+        }
+        assert_calls("P.mk()", lower_call(call), "mk")
+    }
+}
+
+test "a static call of a trait impl method builds the method its record names" {
+    with handler Diag {} {
+        let _ = probe("sk_impl_follows", src_static())
+        let call = rhs_of("c")
+        agreement_checks_read("")
+        tc_call_decl_plant(call, impl_method("mk2"))
+        assert_calls("P.mk() recorded as mk2", lower_call(call), "mk2")
+    }
+}
+
+test "a static call with the function kind and no declaration is incomplete" {
+    with handler Diag {} {
+        let _ = probe("sk_impl_no_decl", src_static())
+        agreement_checks_read("")
+        let call = rhs_of("c")
+        tc_call_decl_plant(call, -1)
+        assert_ice_saying("P.mk() with no decl", lower_call(call), "CallRecordIncomplete", "no declaration")
+    }
+}
+
+test "a static call recorded at a trait's own method disagrees" {
+    with handler Diag {} {
+        let _ = probe("sk_trait_own_method", src_static())
+        agreement_checks_read("")
+        let call = rhs_of("c")
+        tc_call_decl_plant(call, node_of(NodeKind.FnDef, "mk2"))
+        assert_ice_saying("P.mk() recorded at Mk.mk2", lower_call(call), "LoweringRecordDisagrees", "which has no body")
+    }
+}
+
+// ── Method of an impl, called on a value ────────────────────────────────
+
+test "a method call on a value records the impl's method" {
+    with handler Diag {} {
+        let _ = probe("vk_impl_record", src_value())
+        let call = rhs_of("d")
+        assert(tc_call_kind(call) == Some(CallReach.Fn))
+        match tc_decl_of(call) {
+            Some(Decl.Node(d)) => assert_eq(node_name(d), "area")
+            _ => assert(false)
+        }
+        assert_calls("p.area()", lower_call(call), "area")
+    }
+}
+
+test "a method call on a value builds the impl method its record names" {
+    with handler Diag {} {
+        let _ = probe("vk_impl_follows", src_value())
+        let call = rhs_of("d")
+        agreement_checks_read("")
+        tc_call_decl_plant(call, impl_method("perim"))
+        assert_calls("p.area() recorded as perim", lower_call(call), "perim")
+    }
+}
+
+test "a method call on a value with the function kind and no declaration is incomplete" {
+    with handler Diag {} {
+        let _ = probe("vk_impl_no_decl", src_value())
+        agreement_checks_read("")
+        let call = rhs_of("d")
+        tc_call_decl_plant(call, -1)
+        assert_ice_saying("p.area() with no decl", lower_call(call), "CallRecordIncomplete", "no declaration")
+    }
+}
+
+// ── Function named after the receiver's type ────────────────────────────
+
+test "a method call reaching a function named after its type records that function" {
+    with handler Diag {} {
+        let _ = probe("vk_nominal_record", src_value())
+        let call = rhs_of("e")
+        assert(tc_call_kind(call) == Some(CallReach.Fn))
+        assert(tc_decl_of(call) == Some(Decl.Node(node_of(NodeKind.FnDef, "P_twice"))))
+        assert_calls("p.twice()", lower_call(call), "twice")
+    }
+}
+
+test "a method call reaching a function named after its type builds the function its record names" {
+    with handler Diag {} {
+        let _ = probe("vk_nominal_follows", src_value())
+        let call = rhs_of("e")
+        agreement_checks_read("")
+        tc_call_decl_plant(call, node_of(NodeKind.FnDef, "P_thrice"))
+        assert_calls("p.twice() recorded as P_thrice", lower_call(call), "thrice")
+    }
+}
+
+test "a method call reaching a function named after its type with no declaration is incomplete" {
+    with handler Diag {} {
+        let _ = probe("vk_nominal_no_decl", src_value())
+        agreement_checks_read("")
+        let call = rhs_of("e")
+        tc_call_decl_plant(call, -1)
+        assert_ice_saying("p.twice() with no decl", lower_call(call), "CallRecordIncomplete", "no declaration")
+    }
+}

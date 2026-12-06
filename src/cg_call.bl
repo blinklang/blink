@@ -30,7 +30,7 @@ import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLow
 import typecheck.{
     TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
-    DECL_NODE_AMBIGUOUS,
+    DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
@@ -3474,16 +3474,18 @@ pub fn lower_channel_new(node: Int) -> Int ! State, Diag.Report {
 //      settled. An impl method routes through the impl-aware call builder instead of the
 //      plain one: a conversion's C symbol carries its source type, which the decl node
 //      alone does not.
+//
+// A call typecheck recorded as a variant or a fn builds from that kind and declaration
+// (cc_static_variant_call, cc_static_fn_call); the spelling only feeds their agreement checks.
 fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
-    if cc_names_variant(owner, method) { return cc_enum_variant_call(node, owner, method) }
-    let im = cc_trait_qualified_impl(owner, method)
-    if im >= 0 { return cc_impl_static_call(node, im, method) }
-    let decl = tc_call_decl_node(node)
-    if decl >= 0 {
-        let owning_impl = cg_reg_impl_of(decl)
-        if owning_impl >= 0 { return cc_impl_static_call(node, owning_impl, method) }
-        return cc_free_call(node, decl)
+    match tc_call_kind(node) {
+        Some(CallReach.Variant) => { return cc_static_variant_call(node, owner, method) }
+        Some(CallReach.Fn) => { return cc_static_fn_call(node, owner, method) }
+        _ => {}
     }
+    // A built-in method typecheck answered with a declaration: a std impl's method.
+    let decl = tc_call_decl_node(node)
+    if decl >= 0 { return cc_static_decl_call(node, decl, method) }
     // The kind tells a row index apart from an intrinsic's id, which the same slot can hold.
     if tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
         match tc_decl_of(node) {
@@ -3596,17 +3598,7 @@ fn cc_recorded_variant_call(node: Int, name: Str) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     match tc_decl_of(node) {
-        Some(Decl.Node(d)) => {
-            if node_kind(d) != NodeKind.TypeVariant {
-                cg_record_disagrees(node, "typecheck recorded the variant kind for this call at `{node_name(d)}`, which is no variant")
-                return -1
-            }
-            if cc_kind(tid) == TyKind.Enum && cc_variant_node(tc_tid_decl_node(tid), node_name(d)) != d {
-                cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this call, but typed it at {tc_type_str(tid)}, which does not declare it")
-                return -1
-            }
-            cc_enum_variant_call(node, tc_tid_name(tid), node_name(d))
-        }
+        Some(Decl.Node(d)) => cc_variant_of_decl(node, tid, d)
         None => {
             if cc_tid_declares_variant(tid, name) { return cc_enum_variant_call(node, tc_tid_name(tid), name) }
             cc_no_such_callee(node)
@@ -3616,6 +3608,79 @@ fn cc_recorded_variant_call(node: Int, name: Str) -> Int ! Diag.Report {
             -1
         }
     }
+}
+
+// The variant a call's record names, of the enum the call is typed at. The enum is read from
+// the call's type and the variant from the record, so neither comes from the spelling.
+fn cc_variant_of_decl(node: Int, tid: Int, d: Int) -> Int ! Diag.Report {
+    if node_kind(d) != NodeKind.TypeVariant {
+        cg_record_disagrees(node, "typecheck recorded the variant kind for this call at `{node_name(d)}`, which is no variant")
+        return -1
+    }
+    if cc_kind(tid) == TyKind.Enum && cc_variant_node(tc_tid_decl_node(tid), node_name(d)) != d {
+        cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this call, but typed it at {tc_type_str(tid)}, which does not declare it")
+        return -1
+    }
+    cc_enum_variant_call(node, tc_tid_name(tid), node_name(d))
+}
+
+// `Shape.Circle(2)`: the variant the record names. A qualified variant always has one
+// declaration, so a call with none is a record typecheck did not write.
+fn cc_static_variant_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
+    let tid = tid_of_node(node)
+    if tid < 0 { return -1 }
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => {
+            cc_check_static_variant(node, owner, method, d)
+            cc_variant_of_decl(node, tid, d)
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded the variant kind for this static call, but no declaration")
+            -1
+        }
+        Some(Decl.Builtin(_)) | Some(Decl.Binder(_)) => {
+            cg_record_disagrees(node, "typecheck recorded the variant kind for this static call at a declaration that is no variant")
+            -1
+        }
+    }
+}
+
+// `T.f(..)` that typecheck resolved to a declaration: a method of the impl that holds it, or a
+// fn the qualifier scopes. The impl is the one that holds the declaration, not one found again
+// from the qualifier, and the method is the declaration itself.
+fn cc_static_fn_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
+    let decl = cc_recorded_fn_decl(node, "static call")
+    if decl < 0 { return -1 }
+    cc_check_static_impl(node, owner, method, decl)
+    cc_static_decl_call(node, decl, node_name(decl))
+}
+
+// A static call to `decl`: through the impl that holds it, as an impl method's C symbol
+// carries the impl's types, or as a free call.
+fn cc_static_decl_call(node: Int, decl: Int, name: Str) -> Int ! Diag.Report {
+    let im = cg_reg_impl_of(decl)
+    if im >= 0 { return cc_impl_static_call(node, im, name) }
+    cc_free_call(node, decl)
+}
+
+// The old reading of the spelling, kept to show it still finds the variant the record names.
+fn cc_check_static_variant(node: Int, owner: Str, method: Str, d: Int) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    if cc_names_variant(owner, method) && cc_variant_node(tc_tid_decl_node(tc_owner_head_tid(owner)), method) == d { return }
+    trace.log("blink.call-record", "disagree: static variant `{owner}.{method}` at node {node}")
+    cg_record_disagrees(node, "the spelling `{owner}.{method}` does not name the variant `{node_name(d)}` typecheck recorded")
+}
+
+// The old reading of the spelling: a method of the sole ordinary trait impl over the qualifier
+// answers first, and it must be the declaration typecheck recorded.
+fn cc_check_static_impl(node: Int, owner: Str, method: Str, decl: Int) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let im = cc_trait_qualified_impl(owner, method)
+    if im < 0 { return }
+    let at = cc_method_index(im, method)
+    if at >= 0 && sublist_get(node_methods(im), at) == decl { return }
+    trace.log("blink.call-record", "disagree: static impl call `{owner}.{method}` at node {node}")
+    cg_record_disagrees(node, "the spelling `{owner}.{method}` reads a method of another impl than the declaration typecheck recorded")
 }
 
 // Whether the enum a node is typed at declares a variant `vname`.
@@ -3728,6 +3793,23 @@ fn cc_is_conversion(method: Str) -> Bool {
 // From or TryFrom impl records.
 fn cc_is_source_typed(im: Int) -> Bool {
     tc_impl_conv_source(im) >= 0
+}
+
+// Typecheck records no callee for a static call two impls over the qualifier both declare,
+// as it refused to pick one; the ambiguity, not the missing record, is what to report.
+fn cc_static_record_reaches(node: Int, obj: Int) -> Bool ! Diag.Report {
+    match tc_call_kind(node) {
+        Some(CallReach.Unknown) | Some(CallReach.Poison) | None => {
+            let owner = tc_static_call_owner(node, node_name(obj))
+            let method = node_method(node)
+            if cc_impls_declaring(owner, method) > 1 {
+                cc_static_impl_ambiguous(node, owner, method)
+                return false
+            }
+        }
+        Some(_) => {}
+    }
+    cc_record_reaches(node, LowerArm.StaticCall)
 }
 
 fn cc_static_impl_ambiguous(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
@@ -4226,7 +4308,8 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
             lower_namespace_call(node, obj)
         }
         Receiver.TypeOwner => {
-            cc_check_reach(node, LowerArm.StaticCall)
+            // The kind, not the spelling, says whether a declared rung builds a variant or a fn.
+            if !cc_static_record_reaches(node, obj) { return -1 }
             lower_static_call(node, obj)
         }
         Receiver.TypeParam => {
@@ -4516,14 +4599,15 @@ fn lower_value_method_rows(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mna
 }
 
 fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
+    if tc_call_kind(node) == Some(CallReach.Fn) { return cc_recorded_method_call(node, obj, recv_tid, kind, mname) }
     let im = cc_impl_with_method(node, recv_tid, mname)
     if im == IMPL_REFUSED { return -1 }
     cc_check_reach(node, cc_impl_arm(node, im, recv_tid, mname))
     if im < 0 {
         // A hand-written impl method (above) always wins. Below that, in the same order typecheck
         // resolves a struct/enum method call: a conversion through a bound read from its
-        // target, a derive-synthesized method, a nominal free function named by convention after
-        // its receiver's declared type, and last a closure-typed struct field called as a method.
+        // target, then a derive-synthesized method. A function named after the receiver's type
+        // is kind Fn, which cc_recorded_method_call builds from its declaration.
         if cc_records_mirror_conversion(node) { return cc_into_call(node, obj, recv_tid) }
         match cc_recorded_std_trait(node) {
             Some(id) => { return cc_derived_call(node, obj, recv_tid, id) }
@@ -4533,8 +4617,6 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
             Some(m) => { return cc_derived_member_call(node, obj, recv_tid, m) }
             None => {}
         }
-        let nominal = cc_nominal_method_decl(node, recv_tid)
-        if nominal >= 0 { return cc_call_nominal_decl(node, obj, kind, mname, nominal) }
         return cc_intrinsic_not_built(node, kind, mname)
     }
     cc_call_impl_method(node, obj, kind, im)
@@ -4545,11 +4627,78 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
 fn cc_call_impl_method(node: Int, obj: Int, kind: TyKind, im: Int) -> Int ! Diag.Report {
     let method = cc_method_of(im, node_method(node))
     if method < 0 { return -1 }
+    cc_call_impl_decl(node, obj, kind, im, method)
+}
+
+// The method `method` of the impl `im`, through the binding it forwards to when it only
+// forwards.
+fn cc_call_impl_decl(node: Int, obj: Int, kind: TyKind, im: Int, method: Int) -> Int ! Diag.Report {
     let bound = cc_forwarded_binding(kind, method)
     if bound >= 0 { return cc_build_declared_call(node, cc_call_symbol(node, bound, c_fn_decl_name(bound)), obj, bound) }
-    let symbol = cc_call_symbol(node, method, c_impl_method_name(im, node_method(node)))
+    let symbol = cc_call_symbol(node, method, c_impl_method_name(im, node_name(method)))
     if symbol == "" { return -1 }
     cc_build_declared_call(node, symbol, obj, method)
+}
+
+// `v.m(..)` that typecheck resolved to a declaration: a method of the impl that holds it, or a
+// function named after the receiver's type. The declaration is the callee, so no impl is found
+// again from the receiver and the spelling.
+fn cc_recorded_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: Str) -> Int ! Diag.Report {
+    let decl = cc_recorded_fn_decl(node, "method call")
+    if decl < 0 { return -1 }
+    let im = cg_reg_impl_of(decl)
+    if im >= 0 {
+        cc_check_method_impl(node, recv_tid, mname, im)
+        return cc_call_impl_decl(node, obj, kind, im, decl)
+    }
+    cc_check_nominal_method(node, recv_tid, decl)
+    cc_call_nominal_decl(node, obj, kind, mname, decl)
+}
+
+// The declaration a call recorded with the callee kind Fn names, or -1 once the record's gap
+// is reported. Kind Fn always comes with the fn typecheck resolved.
+fn cc_recorded_fn_decl(node: Int, what: Str) -> Int ! Diag.Report {
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => {
+            if node_kind(d) != NodeKind.FnDef {
+                cg_record_disagrees(node, "typecheck recorded the callee kind Fn for this {what} at `{node_name(d)}`, which is no fn")
+                return -1
+            }
+            // A trait's own method has no body; a call reaches it only through an impl.
+            if tc_decl_is_trait_method(d) {
+                cg_record_disagrees(node, "typecheck recorded the callee kind Fn for this {what} at the trait's own `{node_name(d)}`, which has no body")
+                return -1
+            }
+            d
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded the callee kind Fn for this {what}, but no declaration")
+            -1
+        }
+        Some(Decl.Builtin(_)) | Some(Decl.Binder(_)) => {
+            cg_record_disagrees(node, "typecheck recorded the callee kind Fn for this {what} at a declaration that is no fn")
+            -1
+        }
+    }
+}
+
+// The old reading of the spelling: the impl over the receiver that declares a method of this
+// name must be the one that holds the declaration typecheck recorded.
+fn cc_check_method_impl(node: Int, recv_tid: Int, mname: Str, im: Int) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let found = cc_impl_with_method(node, recv_tid, mname)
+    if found == IMPL_REFUSED || found == im { return }
+    trace.log("blink.call-record", "disagree: method `{mname}` at node {node}, impl {found} by the spelling, {im} by the record")
+    cg_record_disagrees(node, "the spelling `.{mname}` reads the method of another impl than the declaration typecheck recorded")
+}
+
+// The old reading: a function named after the receiver's type is one its type's own module
+// declares, and it must be the declaration typecheck recorded.
+fn cc_check_nominal_method(node: Int, recv_tid: Int, decl: Int) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    if cc_nominal_method_decl(node, recv_tid) == decl { return }
+    trace.log("blink.call-record", "disagree: nominal method decl {decl} at node {node}")
+    cg_record_disagrees(node, "typecheck recorded `{node_name(decl)}` for this method call, which the receiver's type's own module does not declare")
 }
 
 // A built-in type has no impl block or derive to call, so its JsonValue is built in place.
