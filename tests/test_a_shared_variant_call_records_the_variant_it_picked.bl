@@ -1,0 +1,182 @@
+// Two enums may declare one variant name (sections/03_types.md §3.4), and the expected type picks
+// which one a bare call builds. Inference records the variant it picked as the call's declaration,
+// as it does for a name only one enum declares, and lowering builds the call from that
+// declaration, not from the call's type and the spelling.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, last_ice_message}
+import cg_call.{lower_call}
+import parser.{node_count, node_kind, node_name, node_args, node_fields, node_source_module, is_entry_module_key, sublist_length, sublist_get}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, tc_call_decl_plant, tc_call_decl_forget, Decl}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_states() -> Str {
+    #"type JobState { Pending, Running(pct: Int), Done }
+type NetState { Pending, Running(host: Str, port: Int), Closed }
+type Answer { Ok(Int), Nope }
+type Box[T] { Full(T), Empty }
+type Crate[T] { Full(T, Int), Empty }
+
+fn take(j: JobState) -> Int {
+    match j {
+        Running(p) => p
+        _ => 0
+    }
+}
+
+fn main() {
+    let j: JobState = Running(4)
+    let n: NetState = Running("h", 1)
+    let q: JobState = Pending
+    let c: NetState = Closed
+    let a: Answer = Ok(3)
+    let r: Result[Int, Str] = Ok(5)
+    let b: Box[Int] = Full(7)
+    let k: Crate[Str] = Full("s", 2)
+    let t = take(Running(6))
+    match j { Running(p) => io.println("{p}") _ => io.println("x") }
+    match n { Running(h, _) => io.println(h) _ => io.println("y") }
+    match q { Pending => io.println("q") _ => io.println("z") }
+    match c { Closed => io.println("c") _ => io.println("w") }
+    match a { Ok(v) => io.println("{v}") Nope => io.println("n") }
+    match r { Ok(v) => io.println("{v}") Err(e) => io.println(e) }
+    match b { Full(v) => io.println("{v}") Empty => io.println("e") }
+    match k { Full(s, n) => io.println("{s}{n}") Empty => io.println("e") }
+    io.println("{t}")
+}
+"#
+}
+
+// The variant `vname` of the enum `ename` declares in the probe.
+fn variant_of(ename: Str, vname: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.TypeDef && node_name(i) == ename {
+            let vs = node_fields(i)
+            let mut k = 0
+            while k < sublist_length(vs) {
+                let v = sublist_get(vs, k)
+                if node_kind(v) == NodeKind.TypeVariant && node_name(v) == vname { return v }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no {ename}.{vname} in the probe")
+    assert(false)
+    -1
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn assert_decl(label: Str, node: Int, want: Int) ! IO.Print {
+    let got = tc_decl_of(node)
+    if got != Some(Decl.Node(want)) {
+        let said = match got {
+            Some(Decl.Node(d)) => "node {d} ({node_name(d)})"
+            Some(Decl.Binder(_)) => "binder"
+            Some(Decl.Builtin(_)) => "builtin"
+            None => "none"
+        }
+        io.println("FAIL: {label}: decl {said}, want node {want}")
+    }
+    assert(got == Some(Decl.Node(want)))
+}
+
+test "a bare call of a variant two enums declare records the variant the expected type picked" {
+    with handler Diag {} {
+        let _ = probe("sv_record", src_states())
+        assert_eq(kind_at(rhs_of("j")), "Variant")
+        assert_eq(kind_at(rhs_of("n")), "Variant")
+        assert_decl("Running(4) at JobState", rhs_of("j"), variant_of("JobState", "Running"))
+        assert_decl("Running(h, 1) at NetState", rhs_of("n"), variant_of("NetState", "Running"))
+    }
+}
+
+test "a bare call of a variant two generic enums declare records the variant the expected type picked" {
+    with handler Diag {} {
+        let _ = probe("sv_generic", src_states())
+        assert_eq(kind_at(rhs_of("b")), "Variant")
+        assert_decl("Full(7) at Box[Int]", rhs_of("b"), variant_of("Box", "Full"))
+        assert_decl("Full(s, 2) at Crate[Str]", rhs_of("k"), variant_of("Crate", "Full"))
+    }
+}
+
+test "a bare call of a variant two enums declare records the variant its parameter's type picked" {
+    with handler Diag {} {
+        let _ = probe("sv_arg", src_states())
+        let arg = sublist_get(node_args(rhs_of("t")), 0)
+        assert_eq(kind_at(arg), "Variant")
+        assert_decl("Running(6) as a JobState argument", arg, variant_of("JobState", "Running"))
+    }
+}
+
+// A guard: the bare unit variant value records its declaration through the value path, not
+// through the call path this change writes.
+test "a bare unit variant two enums declare records the variant the expected type picked" {
+    with handler Diag {} {
+        let _ = probe("sv_unit", src_states())
+        assert_decl("Pending at JobState", rhs_of("q"), variant_of("JobState", "Pending"))
+    }
+}
+
+test "a bare variant only one enum declares records its declaration" {
+    with handler Diag {} {
+        let _ = probe("sv_single", src_states())
+        assert_decl("Closed", rhs_of("c"), variant_of("NetState", "Closed"))
+        assert_eq(kind_at(rhs_of("a")), "Variant")
+        assert_decl("Ok(3) at Answer", rhs_of("a"), variant_of("Answer", "Ok"))
+    }
+}
+
+test "a shared variant call recorded at the other enum's variant disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("sv_plant", src_states())
+        agreement_checks_read("")
+        tc_call_decl_plant(rhs_of("j"), variant_of("NetState", "Running"))
+        assert_ice_saying("Running(4) recorded as NetState.Running", lower_call(rhs_of("j")), "LoweringRecordDisagrees",
+            "typecheck recorded the variant `Running` for this call, but typed it at JobState, which does not declare it")
+    }
+}
+
+test "a shared variant call with its declaration removed is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("sv_forget", src_states())
+        agreement_checks_read("")
+        tc_call_decl_forget(rhs_of("j"))
+        assert_ice_saying("Running(4) with no declaration", lower_call(rhs_of("j")), "CallRecordIncomplete",
+            "typecheck recorded the variant kind for this call, but no declaration")
+    }
+}
+
+test "a shared variant call with its record intact builds with the switch on" {
+    with handler Diag {} {
+        let _ = probe("sv_agree", src_states())
+        agreement_checks_read("1")
+        let mut built = true
+        for n in ["j", "n", "a", "b", "k"] {
+            let id = lower_call(rhs_of(n))
+            if id < 0 || ice_count() != 0 {
+                io.println("FAIL: {n} with the switch on: {id}, {last_ice_message()}")
+                built = false
+            }
+        }
+        // Off before the asserts, so a failing row leaves the switch as it found it.
+        agreement_checks_read("")
+        assert(built)
+    }
+}
+
+test "shared variants and a user variant named like a carrier's still run" {
+    let run = compile_test_helpers.compile_and_run(src_states(), "sv_run")
+    if run.exit_code != 0 || run.out != "4\nh\nq\nc\n3\n5\n7\ns2\n6\n" { io.println("FAIL: run: {run.exit_code} {run.out} {run.err_out}") }
+    assert_eq(run.exit_code, 0)
+    assert_eq(run.out, "4\nh\nq\nc\n3\n5\n7\ns2\n6\n")
+}

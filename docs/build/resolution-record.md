@@ -608,8 +608,7 @@ this exception.
 - **Still read from the spelling.** These reads have no slot yet: the op a
   namespace call runs (`ns == ns_io` and the other per-namespace rungs), the
   built-in free fn rung of `lower_fn_call` and the bare carriers in
-  `lower_call_expr`, and a bare variant that two enums declare (it has no
-  one `decl` to record, so it reads the enum the call is typed at).
+  `lower_call_expr`.
 - **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus
   sweep (`AGREEMENT_CHECKS`). The ICE is live there.
 
