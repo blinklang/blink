@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
+import builtin_methods.{BuiltinMethod, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_enum_head_method_index, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -1705,9 +1705,9 @@ fn tc_is_derivable_trait(sname: Str) -> Int {
 fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     // (a) ALL trait-impl methods. Trait-impl methods register by their impl, not by a name,
     //     so consult the method→traits index; a method the compiler made
-    //     for the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
+    //     for a value of the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
     if tc_method_trait_count(tname, method) >= 1 { return 1 }
-    if tc_made_sig_named(tname, method) != -1 || tc_home_receiver_sig(tname, method) != -1 { return 1 }
+    if tc_made_receiver_sig_named(tname, method).is_some() || tc_home_receiver_sig(tname, method) != -1 { return 1 }
     // (c) @derive-generated methods — query the annotation via the decl node.
     //     tc_type_decl_nodes covers BOTH structs (850) and enums (902).
     let td = tc_type_decl_nodes.get(tname) ?? -1
@@ -1720,8 +1720,6 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
         if method == "hash"      && tc_decl_derives(td, "Hash")        != 0 { return 1 }
         if method == "debug"     && tc_decl_derives(td, "Debug")       != 0 { return 1 }
     }
-    // (c') from_str is a static of a str-backed enum, which codegen builds by its name.
-    if obj_k == TyKind.Enum && method == "from_str" { return 1 }
     // (e) `.into()` and `.try_into()` are target-directed: the impl is chosen by the type the
     //     result flows into, on every receiver. Any other built-in method belongs to the
     //     receiver kinds that have a row for it, so its name alone resolves nothing here.
@@ -9879,14 +9877,16 @@ fn tc_receiver_method_sig(call: Int) -> Int {
 }
 
 // The signature method `method` of the struct or enum named `tname` resolves to: its sole
-// trait's impl, else the one the compiler made for the type. -1 when there is none or two
+// trait's impl, else the one the compiler made for a value of the type. -1 when there is none or two
 // traits declare it (§3c rule 3). Method syntax never reaches a free fn (§2.12.3).
 fn tc_type_method_sig(tname: Str, method: Str) -> Int {
     if tc_method_trait_count(tname, method) >= 2 { return -1 }
     let sole_trait = tc_method_trait_names(tname, method)
     if sole_trait != "" { return tc_impl_sig(tname, sole_trait, method) }
-    let made = tc_made_sig_named(tname, method)
-    if made != -1 { made } else { tc_home_receiver_sig(tname, method) }
+    match tc_made_receiver_sig_named(tname, method) {
+        Some(made) => made
+        None => tc_home_receiver_sig(tname, method)
+    }
 }
 
 fn tc_push_tail_part(parts: List[ExpectedPart], body: Int, expected: Int) {
@@ -12580,26 +12580,28 @@ pub fn tc_enum_meets(tid: Int, shape: EnumShape) -> Bool ! State {
 }
 
 // The members the compiler gives an enum are rows (src/builtin_methods.bl): the enum has one
-// when it has the row's shape, and the row's op gives the member's signature.
-fn register_enum_row_sigs(td: Int, ttid: Int) {
+// when it has the row's shape, and the row's op gives the member's signature. `self_t` is the
+// enum a static member builds.
+fn register_enum_row_sigs(td: Int, ttid: Int, self_t: Int) {
     let mut i = 0
     while i < builtin_method_count() {
         let row = builtin_method_row(i).unwrap()
-        match row.recv {
-            BuiltinRecv.Enum(shape) => {
+        let shape: Option[EnumShape] = match row.recv {
+            BuiltinRecv.Enum(s) => Some(s)
+            BuiltinRecv.EnumHead(s) => Some(s)
+            BuiltinRecv.Kind(_) => None
+            BuiltinRecv.PtrFieldPlace => None
+        }
+        match shape {
+            Some(s) => if tc_enum_meets(ttid, s) {
                 match builtin_enum_op(row) {
-                    Some(op) => if tc_enum_meets(ttid, shape) {
-                        let ret = match op {
-                            EnumOp.Tag => TYPE_INT
-                            EnumOp.Text => TYPE_STR
-                        }
-                        register_derive_method_sig(td, row.name, [ttid], ret)
-                    }
+                    Some(EnumOp.Tag) => { let _ = register_derive_method_sig(td, row.name, [ttid], TYPE_INT) }
+                    Some(EnumOp.Text) => { let _ = register_derive_method_sig(td, row.name, [ttid], TYPE_STR) }
+                    Some(EnumOp.FromText) => register_derived_static_sig(row.name, [TYPE_STR], make_option_type(self_t), td)
                     None => {}
                 }
             }
-            BuiltinRecv.Kind(_) => {}
-            BuiltinRecv.PtrFieldPlace => {}
+            None => {}
         }
         i = i + 1
     }
@@ -12642,6 +12644,20 @@ fn tc_made_sig(td: Int, name: Str) -> Int {
 // As tc_made_sig, for the type a receiver or a head names by its pool name.
 fn tc_made_sig_named(tname: Str, name: Str) -> Int {
     tc_made_sig(tc_type_decl_nodes.get(tname) ?? -1, name)
+}
+
+// The made sig `name` of type decl `td` that a value can call. A made static (from_json,
+// from_str) takes no receiver, so a value has no such method, as it has no written static fn.
+fn tc_made_receiver_sig(td: Int, name: Str) -> Option[Int] {
+    let sig = tc_made_sig(td, name)
+    if sig != -1 && fnsig_pool.get(sig).unwrap().made_method { Some(sig) } else { None }
+}
+
+fn tc_made_receiver_sig_named(tname: Str, name: Str) -> Option[Int] {
+    match tc_type_decl_nodes.get(tname) {
+        Some(td) => tc_made_receiver_sig(td, name)
+        None => None
+    }
 }
 
 // A derived static (from_json, from_str) is called on the type, so no receiver names the
@@ -12727,10 +12743,7 @@ fn register_derive_method_sigs(program: Int) {
             if tc_decl_derives(td, "Hash") != 0 {
                 register_derive_method_sig(td, "hash", [ttid], TYPE_U64)
             }
-            if type_kind(ttid) == TyKind.Enum { register_enum_row_sigs(td, ttid) }
-            if tc_is_str_backed_enum_decl(td) != 0 {
-                register_derived_static_sig("from_str", [TYPE_STR], make_option_type(self_t), td)
-            }
+            if type_kind(ttid) == TyKind.Enum { register_enum_row_sigs(td, ttid, self_t) }
         }
         i = i + 1
     }
@@ -36291,8 +36304,7 @@ fn tc_static_names(head: StaticHead) -> List[Str] {
 fn tc_made_method_sig(subject: Int, name: Str) -> Int {
     let decl = if subject >= 0 { tc_tid_decl_node(subject) } else { -1 }
     if decl < 0 { return -1 }
-    let sig = tc_made_sig(decl, name)
-    if sig != -1 && fnsig_pool.get(sig).unwrap().made_method { sig } else { -1 }
+    tc_made_receiver_sig(decl, name) ?? -1
 }
 
 // Whether a signature takes a receiver: its declaration's first parameter is `self`, or the
@@ -49463,11 +49475,15 @@ fn tc_check_typed_builtin_receiver(node: Int) ! TypeCheck.Resolve, Diag.Report {
 }
 
 // A built-in method call whose receiver has a row for the method: a field place through a
-// pointer, or a value of a kind. A call the kind slot takes as built-in by another way (a std
-// trait's owner, Into, a compiler-known trait head) has no row and no entry.
+// pointer, an enum's type head, or a value of a kind. A call the kind slot takes as built-in by
+// another way (a std trait's owner, Into, a compiler-known trait head) has no row and no entry.
 fn tc_note_builtin_method_row(node: Int) ! TypeCheck.Resolve {
     if node_kind(node) != NodeKind.MethodCall { return }
-    match tc_ptr_field_place_row(node) {
+    let place_or_head = match tc_ptr_field_place_row(node) {
+        Some(i) => Some(i)
+        None => tc_static_enum_head_row(node)
+    }
+    match place_or_head {
         Some(i) => {
             tc_local_binder.builtin_method.insert(node, i)
             return
@@ -49500,9 +49516,41 @@ fn tc_builtin_row_for(recv: Int, method: Str) -> BuiltinRowAnswer ! State {
             BuiltinRecv.Enum(shape) => if tc_enum_meets(recv, shape) { BuiltinRowAnswer.Runs(i) } else { BuiltinRowAnswer.NeedsShape(shape) }
             BuiltinRecv.Kind(_) => BuiltinRowAnswer.Runs(i)
             BuiltinRecv.PtrFieldPlace => BuiltinRowAnswer.Runs(i)
+            // The index finds no head row for a value: a value of the enum has no static member.
+            BuiltinRecv.EnumHead(_) => BuiltinRowAnswer.NoRow
         }
         None => BuiltinRowAnswer.NoRow
     }
+}
+
+// The row a call `T.method(..)` through the type head of an enum runs, or None. The head must
+// name an enum of the row's shape, and the member must be the compiler's: a program trait that
+// gives the type a member of the name leaves no made signature, and its method answers instead.
+fn tc_static_enum_head_row(node: Int) -> Option[Int] ! State {
+    if node_kind(node) != NodeKind.MethodCall { return None }
+    let owner = match tc_calls.static_owners.get(node) {
+        Some(o) => o
+        None => return None
+    }
+    let method = node_method(node)
+    let i = match builtin_enum_head_method_index(method) {
+        Some(i) => i
+        None => return None
+    }
+    let shape = match builtin_method_row(i).unwrap().recv {
+        BuiltinRecv.EnumHead(s) => s
+        BuiltinRecv.Enum(_) => return None
+        BuiltinRecv.Kind(_) => return None
+        BuiltinRecv.PtrFieldPlace => return None
+    }
+    let td = match tc_type_decl_nodes.get(owner) {
+        Some(d) => d
+        None => return None
+    }
+    if tc_made_sig(td, method) < 0 { return None }
+    let ttid = tc_decl_tid(td)
+    if ttid < 0 || type_kind(ttid) != TyKind.Enum || !tc_enum_meets(ttid, shape) { return None }
+    Some(i)
 }
 
 pub fn tc_requires_preds_of(fn_node: Int) -> List[Int] ! State {
@@ -58576,6 +58624,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             // The site's spelling of a core type can be an alias (`CoreBytes.from_str`); the
             // call recorded the type it named.
             if tc_calls.builtin_heads.contains(node) { return CallReach.Builtin }
+            if tc_static_enum_head_row(node).is_some() { return CallReach.BuiltinMethod }
             if owner != "" && tc_made_sig_named(owner, method) >= 0 { return CallReach.Derived }
             // A conversion with no declaration yet takes its impl at each instance of a generic
             // body (`X.from(x)`, x: T), and runs what its compiler-known trait declares.

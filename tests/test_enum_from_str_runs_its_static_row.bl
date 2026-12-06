@@ -1,0 +1,176 @@
+// Every Str-backed enum gets `from_str(s: Str) -> Option[Self]` (sections/03_types.md). The call
+// `T.from_str(s)` names a row of the built-in method table whose receiver is the enum's type
+// head, not a value: typecheck records the row, and lowering builds the call from the row the
+// record names. A value of the enum has no `from_str`, and an enum with no assigned strings has
+// no `from_str` at all.
+
+import cg_test_helpers.{cg_ices_named}
+import lower_test_helpers.{probe, rhs_of}
+import cg_expr.{lower_expr}
+import parser.{node_count, node_kind, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, tc_builtin_method_plant, tc_builtin_method_forget, TyKind}
+import diagnostics.{Diag, diag_entries}
+import builtin_methods.{builtin_method_row, builtin_method_index, builtin_recv_name}
+import typecheck_probe_helpers.{typecheck_source}
+import compile_test_helpers
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_lvl() -> Str {
+    #"type Lvl {
+    Low = "low"
+    High = "high"
+}
+
+fn main() {
+    let s = "low"
+    let x = Lvl.from_str(s)
+    let y = Lvl.from_str("nope")
+    let f = Lvl.from_str
+    let z = f("high")
+    let w = ["high", "x", "low"].map(Lvl.from_str)
+    let v = Lvl.High
+    let t = v.to_str()
+    io.println("{x.is_some()} {y.is_none()} {z.is_some()} {w.len()} {w.get(1).unwrap().is_none()} {t}")
+    match x {
+        Some(Lvl.Low) => io.println("low")
+        _ => io.println("other")
+    }
+}
+"#
+}
+
+// The first method call in the probe's own source whose method is `name`.
+fn method_call_named(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no call of `.{name}` in the probe")
+    assert(false)
+    -1
+}
+
+fn row_named_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Builtin(i)) => match builtin_method_row(i) {
+            Some(row) => "{builtin_recv_name(row.recv)}.{row.name}"
+            None => "no row {i}"
+        }
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+test "T.from_str records the enum head's from_str row and is a built-in method call" {
+    with handler Diag {} {
+        probe("enum_from_str_record", src_lvl())
+        let call = method_call_named("from_str")
+        assert_eq_text("decl", row_named_at(call), "EnumHead.from_str")
+        assert_eq_text("kind", kind_at(call), "BuiltinMethod")
+    }
+}
+
+test "T.from_str whose record names another row is built from that row, which refuses it" {
+    with handler Diag {} {
+        probe("enum_from_str_planted", src_lvl())
+        let to_str_row = builtin_method_index(TyKind.Enum, "to_str").unwrap()
+        tc_builtin_method_plant(rhs_of("x"), to_str_row)
+        let _ = lower_expr(rhs_of("x"))
+        assert_eq(cg_ices_named("LoweringRecordDisagrees"), 1)
+    }
+}
+
+test "T.from_str whose row index was removed is an incomplete record" {
+    with handler Diag {} {
+        probe("enum_from_str_forgotten", src_lvl())
+        tc_builtin_method_forget(rhs_of("x"))
+        let _ = lower_expr(rhs_of("x"))
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 1)
+    }
+}
+
+test "T.from_str gives Some for an assigned string and None for any other, as a call and as a value" {
+    let run = compile_test_helpers.compile_and_run(src_lvl(), "enum_from_str_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "true true true 3 true high\nlow\n")
+}
+
+// Each error as "name code line:col: message", in report order.
+fn errors_of(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    typecheck_source("build/test_enum_from_str_runs_its_static_row_probe.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" {
+            out.push("{d.name} {d.code} {d.line}:{d.col}: {d.message}")
+        }
+    }
+    out
+}
+
+fn only_error(src: Str) -> Str ! FS, Env.Exit, Env.Read, IO {
+    let got = errors_of(src)
+    if got.len() != 1 { return "{got.len()} errors: {got.join(" || ")}" }
+    got.get(0).unwrap()
+}
+
+let LVL = "type Lvl \{\n    Low = \"low\"\n    High = \"high\"\n}\n"
+let COLOR = "type Color \{\n    Red\n    Green\n}\n"
+
+test "from_str on a value of a Str-backed enum is an unresolved method" {
+    let src = "{LVL}fn main() \{\n    let v = Lvl.Low\n    let _x = v.from_str(\"high\")\n}\n"
+    assert_eq(only_error(src), "UnresolvedMethod E0505 7:14: unresolved method `.from_str` on type Lvl")
+}
+
+let LVL_DE = "@derive(Deserialize)\n{LVL}"
+let P_DE = "@derive(Deserialize)\ntype P \{\n    x: Int\n}\n"
+
+// from_str and from_json take no `self`: a value has neither, as it has no written static fn.
+test "from_str on a value of a Str-backed enum that derives Deserialize is an unresolved method" {
+    let src = "{LVL_DE}fn main() \{\n    let v = Lvl.Low\n    let _x = v.from_str(\"high\")\n}\n"
+    assert_eq(only_error(src), "UnresolvedMethod E0505 8:14: unresolved method `.from_str` on type Lvl")
+}
+
+test "from_json on a value is an unresolved method" {
+    let on_enum = "{LVL_DE}fn main() \{\n    let v = Lvl.Low\n    let _x = v.from_json(\"1\")\n}\n"
+    assert_eq(only_error(on_enum), "UnresolvedMethod E0505 8:14: unresolved method `.from_json` on type Lvl")
+    let on_struct = "{P_DE}fn main() \{\n    let p = P \{ x: 1 }\n    let _x = p.from_json(\"1\")\n}\n"
+    assert_eq(only_error(on_struct), "UnresolvedMethod E0505 7:14: unresolved method `.from_json` on type P")
+    let no_derive = "{LVL}fn main() \{\n    let v = Lvl.Low\n    let _x = v.from_json(\"1\")\n}\n"
+    assert_eq(only_error(no_derive), "UnresolvedMethod E0505 7:14: unresolved method `.from_json` on type Lvl")
+}
+
+test "a written static fn called on a value is an unresolved method" {
+    let src = "type P \{\n    x: Int\n}\n\nfn P.make(x: Int) -> P \{ P \{ x: x } }\n\nfn main() \{\n    let p = P \{ x: 1 }\n    let _q = p.make(2)\n}\n"
+    assert_eq(only_error(src), "UnresolvedMethod E0505 9:14: unresolved method `.make` on type P")
+}
+
+test "from_str and from_json through the type still resolve" {
+    let src = "import std.json.\{JsonValue}\n\n{LVL_DE}fn main() \{\n    let _a = Lvl.from_str(\"high\")\n}\n\nfn g(j: JsonValue) \{\n    let _b = Lvl.from_json(j)\n}\n"
+    assert_eq(errors_of(src).join(" || "), "")
+}
+
+test "from_str on an enum with no assigned strings is no member of the type" {
+    let call = "{COLOR}fn main() \{\n    let _c = Color.from_str(\"red\")\n}\n"
+    assert_eq(only_error(call), "UnresolvedMethod E0505 6:20: no member `from_str` on type `Color`")
+    let value = "{COLOR}fn main() \{\n    let _f = Color.from_str\n}\n"
+    assert_eq(only_error(value), "UnresolvedMethod E0505 6:20: no member `from_str` on type `Color`")
+}
+
+test "to_str through the type name stays a method, not a function of the type" {
+    let src = "{LVL}fn main() \{\n    let v = Lvl.Low\n    let _s = Lvl.to_str(v)\n}\n"
+    assert_eq(only_error(src), "MethodThroughTypeName E0567 7:18: `to_str` is a method of `Lvl`, not a function of the type")
+}

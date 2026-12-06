@@ -26,7 +26,7 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
 import typecheck.{
     TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
@@ -3013,12 +3013,6 @@ fn cc_lower_enum_to_str(node: Int, obj: Int) -> Int ! Diag.Report {
     cc_temp_ref(node, tid, carrier, held)
 }
 
-fn cc_is_enum_from_str(method: Str) -> Bool {
-    let mut table: Map[Str, Bool] = Map()
-    table.insert("from_str", true)
-    table.get(method) ?? false
-}
-
 // The enum a `from_str` call answers, read off the Option its call is typed as, when that
 // enum is str-backed; otherwise -1. Typecheck types the call only for that shape.
 fn cc_str_backed_from_str_enum(node: Int) -> Int ! Diag.Report {
@@ -3037,12 +3031,44 @@ fn cc_str_backed_option_enum(tid: Int) -> Int ! Diag.Report {
 
 // `E.from_str(s)` is the inverse of cc_lower_enum_to_str: one string test per variant
 // against the string it was assigned. No test matching leaves the carrier at None.
-fn cc_lower_enum_from_str(node: Int) -> Int ! Diag.Report {
+fn cc_lower_enum_from_str(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    let enum_tid = cc_str_backed_from_str_enum(node)
+    if enum_tid < 0 {
+        cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a call it typed as no Option of a str-backed enum")
+        return -1
+    }
     let given = sublist_length(node_args(node))
-    if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.Enum, "from_str", 1, given) }
+    if given != row.arity { return cc_intrinsic_arity_wrong(node, TyKind.Enum, row.name, row.arity, given) }
     let arg = lower_expr(sublist_get(node_args(node), 0))
     if arg < 0 { return -1 }
-    cc_enum_from_str_of(node, tid_of_node(node), cc_str_backed_from_str_enum(node), arg)
+    cc_enum_from_str_of(node, tid_of_node(node), enum_tid, arg)
+}
+
+// `T.method(..)` through a type head, built from the row typecheck recorded. Only an enum's
+// head has rows, so a row written for a value or a field place was recorded for some other call.
+fn cc_lower_head_row(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    match row.recv {
+        BuiltinRecv.EnumHead(_) => {}
+        BuiltinRecv.Kind(k) => {
+            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} row `{row.name}` for a call through a type head")
+            return -1
+        }
+        BuiltinRecv.Enum(_) => {
+            cg_record_disagrees(node, "typecheck recorded the enum row `{row.name}`, which needs a value, for a call through the enum's type head")
+            return -1
+        }
+        BuiltinRecv.PtrFieldPlace => {
+            cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a call through a type head")
+            return -1
+        }
+    }
+    match builtin_enum_op(row) {
+        Some(EnumOp.FromText) => cc_lower_enum_from_str(node, row)
+        Some(EnumOp.Tag) | Some(EnumOp.Text) | None => {
+            cg_record_disagrees(node, "the enum head row `{row.name}` builds no member a type head has")
+            -1
+        }
+    }
 }
 
 // The tests of `E.from_str` on the lowered text `arg`, filling an Option `tid` of `enum_tid`.
@@ -3434,7 +3460,21 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
         if owning_impl >= 0 { return cc_impl_static_call(node, owning_impl, method) }
         return cc_free_call(node, decl)
     }
-    if cc_is_enum_from_str(method) && cc_str_backed_from_str_enum(node) >= 0 { return cc_lower_enum_from_str(node) }
+    // The kind tells a row index apart from an intrinsic's id, which the same slot can hold.
+    if tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
+        match tc_decl_of(node) {
+            Some(Decl.Builtin(i)) => {
+                return match builtin_method_row(i) {
+                    Some(row) => cc_lower_head_row(node, row)
+                    None => cc_row_index_unknown(node, i)
+                }
+            }
+            Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {}
+        }
+    }
+    // The lookup by name only tells that a record is missing: a head row reached with no index
+    // is a call typecheck did not record, and the name must not build it.
+    if builtin_enum_head_method_index(method).is_some() { return cc_row_index_missing(node) }
     let derived = cc_derived_static_symbol(node, owner, method)
     if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
     if cc_is_conversion(method) { return cc_conversion_call(node, owner, method) }
@@ -4256,6 +4296,9 @@ fn cc_row_fits_receiver(node: Int, obj: Int, kind: TyKind, row: BuiltinMethodRow
             if kind == TyKind.Enum { return true }
             cg_record_disagrees(node, "typecheck recorded the enum row `{row.name}` for a call on a {tk_name(kind)} receiver")
         }
+        BuiltinRecv.EnumHead(_) => {
+            cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a call on a value, which has no static member")
+        }
         BuiltinRecv.PtrFieldPlace => {
             if cc_is_field_place(obj) { return true }
             cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a call whose receiver is no field reached through a pointer at an @ffi.struct")
@@ -4335,6 +4378,12 @@ fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: Buil
         BuiltinHand.EnumOp(e) => match e {
             EnumOp.Tag => cc_enum_to_int(node, obj, recv_tid)
             EnumOp.Text => cc_lower_enum_to_str(node, obj)
+            // No value call reaches a head row: the value index skips it and cc_row_fits_receiver
+            // refuses it.
+            EnumOp.FromText => {
+                cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a call on a value")
+                -1
+            }
         }
     }
 }
