@@ -374,15 +374,13 @@ of `binds` (see Questions).
 
 ### Nodes that change after typecheck
 
-`desugar_sealed_ops_calls` (`src/typecheck.bl:38411`) runs once, after
-typecheck and before mono (`src/check_pipeline.bl:23`). It rewrites
-`StrOps.len(s)` into `s.len()`. The node keeps its id. The rewrite sets the
-`obj` value mark (`tc_mc_obj_value_marks`), and for an identifier receiver the
-name-position mark (`tc_name_position_is_value`, `src/typecheck.bl:38461`). It
-checks that the call has no
-`decl` (`SealedOpsCallHasDeclaration`, I0009). With the record, the rewrite
-must write the `role` slot (`Value`) and keep `kind`. It is the only writer
-after typecheck.
+The name pass rewrites a sealed ops qualified call such as `StrOps.len(s)`
+into `s.len()` (`nr_rewrite_sealed_ops_call`, `src/typecheck.bl`) before
+inference reads it, in every pipeline that runs `check_types`. The node keeps
+its id. The rewrite sets the `obj` value mark and the receiver role `Value`,
+and for an identifier receiver the name-position mark. It keeps the head in
+`MethodCallFacts.sealed_heads` so diagnostics name the qualified spelling. A
+call that reaches inference in the qualified shape is I0009.
 
 Typecheck adds a `NamedArg` node for each default argument that a call does
 not write (made at `src/typecheck.bl:9313`; `tc_is_default_fill`, `:9326`,

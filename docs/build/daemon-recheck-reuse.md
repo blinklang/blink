@@ -98,14 +98,15 @@ state below again, starting from node 0.
   Then the stamp pass runs.
 
   Typecheck writes to nodes: it stamps each node's module (`:12951`), sets names and puts
-  them back (`:11659`, `:23710`), and `desugar_sealed_ops_calls` (`:17381`) rewrites call
-  nodes in place. A second run of that rewrite on the same program is an ICE (`:17383`).
+  them back (`:11659`, `:23710`), and the name pass rewrites sealed ops qualified calls in
+  place (`nr_rewrite_sealed_ops_call`). Today a recheck rewinds the parser to node 0, which
+  undoes it.
   `typecheck.bl` does not call `new_node`.
 
   An incremental filter exists (`tc_inc_enabled`, `:1460`; `tc_set_incremental_filter`,
   `:6445`), but no code calls it.
-- **Analyses.** `run_build_analyses` (`src/check_pipeline.bl:19`) runs the sealed-ops
-  desugar, then the mutation analysis, the save/restore check, escape analysis and mono:
+- **Analyses.** `run_build_analyses` (`src/check_pipeline.bl:19`) runs the mutation
+  analysis, the save/restore check, escape analysis and mono:
   - `analyze_mutations` (`src/mutation_analysis.bl:406`) keys fns and globals by bare name
     over the whole program (`:25`-`:82`) and closes write sets over call edges
     (`propagate_writes`, `:356`).
@@ -189,7 +190,7 @@ output depends on a tid number. The differential test checks this.
 **Stable node ids.** Put E's new nodes at the end of the arena, after the old nodes. E's old
 range is then dead. Make the merged program lists again from each module's own lists, in
 the cold load order, so every walk visits the modules in cold order. Before the next check,
-undo the `desugar_sealed_ops_calls` rewrite on kept nodes, or the reused nodes are not the
+undo the name pass's sealed ops rewrite on kept nodes, or the reused nodes are not the
 parsed nodes. When dead nodes outnumber live nodes, run cold and start the arena again.
 
 **Builds.** Until the build test in section 5 passes for a slice, a build after a reuse
@@ -268,7 +269,7 @@ catches it:
 | replay by module, not by pass | any module with an impl method warning |
 | keep E's old `tc_node_tid` | a new local in a private fn |
 | leave replayed entries out of the counts | a new error |
-| skip the desugar undo | any edit to a module that calls a sealed ops method |
+| skip the sealed ops rewrite undo | any edit to a module that calls a sealed ops method |
 
 ## 6. Expected gain
 
@@ -393,7 +394,7 @@ in section 5 test that this redo is required.
   takes the ranges sorted by node, as `ir_track_sources` needs, with the load index of
   each, so a build after a reuse check tracks the sources a unit reads as a cold build
   does.
-- The `desugar_sealed_ops_calls` undo, and a cold start when dead nodes outnumber live
+- The sealed ops rewrite undo, and a cold start when dead nodes outnumber live
   nodes.
 
 Slice 1 can avoid stable ids by prefix reuse: keep the arena up to the first node of the
@@ -461,8 +462,8 @@ These places read node order in the build:
   unit's `uses`. Before, an edited source's range out of order marked every source
   untracked, so each unit had no `uses` and rebuilt more than a cold build would.
 Rule (d) holds for the build as for a check: the check that the build compiles ran
-`run_build_analyses` (`src/check_pipeline.bl`: the sealed-ops desugar, the mutation
-analysis, save/restore, escape and mono) over the whole program, kept sources included,
+`run_build_analyses` (`src/check_pipeline.bl`: the mutation analysis, save/restore,
+escape and mono) over the whole program, kept sources included,
 since `check_source_once` runs it on each clean check. The build child runs none of them
 again and writes no node.
 A load that undid the last one in place but kept no source, as when the entry carries a
@@ -604,7 +605,6 @@ compares them, or prints one:
 | `unit_sources` (`src/cli.bl`) | sorts the ranges by node for the lookup, and maps a read source back to its load index |
 | `tc_conversion_impl_for` (`src/typecheck.bl:609`) | picks the lowest `node_load_rank` |
 | `tc_unclaimed_call_nodes` (`src/typecheck.bl:14190`) | sorts by `node_load_rank` when the order moved |
-| `desugar_sealed_ops_calls`, `require_sealed_ops_rewritten` (`src/typecheck.bl`) | walk `parser_live_ranges()`; the rewrite of one call does not depend on another, only the order of their internal errors did |
 | internal errors that print a node id (`src/typecheck.bl:7299`, `:11063`, `src/mono.bl:173`) | not held: an internal error is a compiler bug, and its text names the id of that check |
 | compiler `trace.log` channels | not held: debug output |
 | tables sized by the pool, filled by a walk from the program | read in walk order; the walk follows the merged lists, which are in load order |
@@ -628,7 +628,6 @@ the build path*.
 | `src/cg_derive.bl:1391` `cg_derive_key_table_uses` | live ranges |
 | `src/cli.bl:2067` `unit_sources`, `:2114` `ir_track_sources`, `:2171` `unit_uses` | live ranges: sorted by node for the lookup, then mapped back to the load index |
 | `src/compiler.bl:235` `check_embed_targets` | live ranges |
-| `src/typecheck.bl:17413` `desugar_sealed_ops_calls` | live ranges |
 | `src/typecheck.bl:609` `tc_conversion_impl_for` | live ranges: lowest `node_load_rank` |
 | `src/typecheck.bl:14193` `tc_unclaimed_call_nodes` | live ranges: walks `tc_node_tid` in id order, then sorts by `node_load_rank` when the order moved; a dead node has no type, so it is never unclaimed |
 | `src/typecheck.bl:4816`, `:11180`-`11188`, `:24689`, `:24739`-`24740`, `:24833`-`24834`, `:24907` | order does not matter: tables sized by the pool and indexed by id; each is filled and read by a walk from the program node, which follows the merged lists in load order |

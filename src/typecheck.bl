@@ -191,17 +191,6 @@ let mut tc_mc_obj_value_marks: List[Int] = []
 // longer see. Public so a test can bind a grafted node, which inference never sees.
 pub let mut tc_name_position_is_value: List[Int] = []
 
-// MethodCall node id -> 1 + the sublist of its arguments after the receiver, when inference
-// typed it as a sealed ops trait's qualified call, `StrOps.len(s)`; 0 otherwise. The build
-// rewrites exactly these into method form, so no later stage reads the qualifier. Presized
-// and monotonic like tc_mc_obj_value_marks.
-let mut tc_sealed_ops_call_marks: List[Int] = []
-
-// The program the rewrite ran on, -1 before it runs, and the calls it rewrote. Both reset
-// with the per-node tables, so a new check starts with no rewrite done.
-let mut tc_sealed_ops_rewrite_program: Int = -1
-let mut tc_sealed_ops_rewritten: Map[Int, Int] = Map()
-
 // Call node → the metavars minted for that call's RETURN-ONLY type params.
 // Presized to node_count() with -1 in init_types, exactly like tc_node_tid, so a
 // stale index can never survive a pool reset.
@@ -3890,44 +3879,55 @@ fn tc_qualifier_is_user_decl(name: Str) -> Bool {
     node_kind(d) == NodeKind.TypeDef || node_kind(d) == NodeKind.TraitDef
 }
 
-// The arguments after the receiver of a sealed ops trait's qualified call `StrOps.len(s)`,
-// or -1 when the call is not one. A local that shadows the trait's name makes the call an
-// instance call on that value (§3c.4), and a call with no argument has no receiver to take.
-//
-// Built once per node and kept in the node's mark, so a walk that infers the call again does
-// not grow the sublist arena, and the rewrite into method form installs this same list.
-fn tc_sealed_ops_qualified_args(node: Int, obj_node: Int) -> Int {
-    if obj_node == -1 || node_kind(obj_node) != NodeKind.Ident { return -1 }
-    if is_sealed_builtin_trait(node_name(obj_node)) == 0 { return -1 }
-    if tc_mc_obj_is_value(node) != 0 { return -1 }
-    if tc_qualifier_is_user_decl(node_name(obj_node)) { return -1 }
-    if node >= tc_sealed_ops_call_marks.len() { return -1 }
+// Whether a method call is written as a sealed ops trait's qualified call `StrOps.len(s)` in
+// this scope: the head names the trait and nothing else, and an argument gives the receiver. A
+// local, a type parameter, a module alias or a user type or trait spelled like the trait is what
+// the head names (§3c.4, §10.6), and a call with no argument has no receiver to take.
+fn nr_is_sealed_ops_qualified_call(node: Int) -> Bool {
+    let head = node_obj(node)
+    if head == -1 || node_kind(head) != NodeKind.Ident { return false }
+    let name = node_name(head)
+    if is_sealed_builtin_trait(name) == 0 || nr_has_binding(name) != 0 { return false }
+    if tc_name_is_tparam_in_scope(name) != 0 { return false }
+    if nr_qualifier_module_here(name) != "" || tc_qualifier_is_user_decl(name) { return false }
     let args = node_args(node)
-    if args == -1 || sublist_length(args) == 0 { return -1 }
-    let kept = tc_sealed_ops_call_marks.get(node).unwrap()
-    if kept != 0 { return kept - 1 }
+    args != -1 && sublist_length(args) > 0
+}
+
+// Rewrite a sealed ops qualified call into the method call it means, `StrOps.len(s)` into
+// `s.len()`, before any check reads it, so every stage sees one shape and the checks of the
+// instance spelling are the checks of the qualified one. The node keeps its id and span, and
+// the record keeps the head, which the diagnostics name. A node the record holds is already
+// rewritten, so a second walk leaves it alone.
+fn nr_rewrite_sealed_ops_call(node: Int) -> Bool {
+    if tc_method_calls.sealed_heads.contains_key(node) { return true }
+    if !nr_is_sealed_ops_qualified_call(node) { return false }
+    let head = node_obj(node)
+    let args = node_args(node)
+    let recv = sublist_get(args, 0)
     let mut rest: List[Int] = []
     let mut i = 1
     while i < sublist_length(args) {
         rest.push(sublist_get(args, i))
         i = i + 1
     }
-    let tail = sublist_of(rest)
-    tc_sealed_ops_call_marks.set(node, tail + 1)
-    tail
+    node_set_obj(node, recv)
+    node_set_args(node, sublist_of(rest))
+    tc_method_calls.sealed_heads.insert(node, head)
+    tc_grow_node_tables()
+    tc_mc_obj_value_marks.set(node, 1)
+    tc_note_head_role(node, Receiver.Value)
+    if node_kind(recv) == NodeKind.Ident { tc_name_position_is_value.set(recv, 1) }
+    true
 }
 
-// The receiver and the arguments of a method call, read the same way for `s.len()` and for
-// `StrOps.len(s)`, so every check over a method call holds for both spellings.
-fn tc_mc_receiver(node: Int) -> Int {
-    if tc_sealed_ops_qualified_args(node, node_obj(node)) != -1 { return sublist_get(node_args(node), 0) }
-    node_obj(node)
-}
-
-fn tc_mc_call_args(node: Int) -> Int {
-    let qualified = tc_sealed_ops_qualified_args(node, node_obj(node))
-    if qualified != -1 { return qualified }
-    node_args(node)
+// The trait name the user wrote at the head of a sealed ops qualified call, or none when the
+// call was written in method form.
+pub fn tc_sealed_ops_head_name(node: Int) -> Option[Str] ! State {
+    match tc_method_calls.sealed_heads.get(node) {
+        Some(h) => Some(node_name(h))
+        None => None
+    }
 }
 
 // A method call no arm of the dispatch answered. Its arguments are still inferred, so a
@@ -4694,7 +4694,7 @@ fn tc_record_conversion_sides(node: Int, source: Int, target: Int) {
 // the receiver, the arguments and the call's type, as a call written to the generic would.
 fn tc_record_route_binders(node: Int, call_tid: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if node < 0 || node_kind(node) != NodeKind.MethodCall { return }
-    let recv = tc_mc_receiver(node)
+    let recv = node_obj(node)
     let recv_tid = tc_lookup_node_tid(recv)
     let route = tc_stdlib_route(recv_tid, node_method(node))
     if route.name == "" || tc_calls.errored.contains_key(node) { return }
@@ -4705,7 +4705,7 @@ fn tc_record_route_binders(node: Int, call_tid: Int) ! TypeCheck.Resolve, TypeCh
     if sig < 0 { return }
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.type_params_count == 0 { return }
-    let args = tc_mc_call_args(node)
+    let args = node_args(node)
     let mut arg_tids: List[Int] = []
     if args != -1 {
         for i in 0..sublist_length(args) { arg_tids.push(tc_lookup_node_tid(tc_arg_value_at(args, i))) }
@@ -10673,7 +10673,6 @@ fn tc_grow_node_tables() {
         tc_ret_mint_start.push(-1)
         tc_mc_obj_value_marks.push(0)
         tc_name_position_is_value.push(0)
-        tc_sealed_ops_call_marks.push(0)
     }
 }
 
@@ -11129,7 +11128,7 @@ fn tc_use_judges_open_type(judge: UseJudge) -> Bool {
 fn tc_late_receiver_refused(node: Int, judge: UseJudge) -> Bool {
     match judge {
         StdMethod(_, self_offset) => {
-            let recv = if self_offset == 1 { tc_mc_receiver(node) } else { tc_arg_value_at(tc_mc_call_args(node), 0) }
+            let recv = if self_offset == 1 { node_obj(node) } else { tc_arg_value_at(node_args(node), 0) }
             tc_calls.late_refused.contains_key(recv)
         }
         _ => false
@@ -11198,7 +11197,7 @@ fn tc_defer_field_read(node: Int, obj_t: Int) -> Int {
 fn tc_late_receiver(node: Int) -> Int {
     if node_kind(node) == NodeKind.FieldAccess { return node_obj(node) }
     if tc_late_call_is_qualified(node) { return tc_arg_value_at(node_args(node), 0) }
-    tc_mc_receiver(node)
+    node_obj(node)
 }
 
 fn tc_late_call_is_qualified(node: Int) -> Bool {
@@ -20896,7 +20895,7 @@ fn tc_note_void_infer_call(sig: Int, args_sl: Int, call_node: Int, self_offset: 
         let mut bare = false
         if self_offset > 0 && fs.params_count > 0 && node_kind(call_node) == NodeKind.MethodCall {
             let self_tid = fnsig_param_list.get(fs.params_start).unwrap()
-            if tc_tid_points_at_param(self_tid, param) { at = tc_mc_receiver(call_node) }
+            if tc_tid_points_at_param(self_tid, param) { at = node_obj(call_node) }
             if tc_tid_holds_param_bare(self_tid, param) { bare = true }
         }
         let mut i = 0
@@ -20995,7 +20994,7 @@ fn tc_void_instance_value(node: Int, t: Int, param: Str) -> Int ! Diag.Report {
     if kind == NodeKind.StructLit {
         return tc_void_field_value(node, param, t, var_idx)
     }
-    let args_sl = if kind == NodeKind.MethodCall { tc_mc_call_args(node) } else { node_args(node) }
+    let args_sl = node_args(node)
     if args_sl == -1 { return -1 }
     let mut at = -1
     let mut i = 0
@@ -24899,16 +24898,12 @@ fn init_types() ! TypeCheck.Register {
     tc_ret_mint_start = List.with_capacity(node_count())
     tc_mc_obj_value_marks = List.with_capacity(node_count())
     tc_name_position_is_value = List.with_capacity(node_count())
-    tc_sealed_ops_call_marks = List.with_capacity(node_count())
-    tc_sealed_ops_rewrite_program = -1
-    tc_sealed_ops_rewritten.clear()
     let mut nti = 0
     while nti < node_count() {
         tc_node_tid.push(-1)
         tc_ret_mint_start.push(-1)
         tc_mc_obj_value_marks.push(0)
         tc_name_position_is_value.push(0)
-        tc_sealed_ops_call_marks.push(0)
         nti = nti + 1
     }
     tc_ret_mint_tids.clear()
@@ -34363,6 +34358,9 @@ type MethodCallFacts {
     // not typed a local bound to a literal yet, so a check that needs an argument's type waits
     // for the body walk.
     let_value_first_walk: Bool
+    // Each sealed ops qualified call the name pass rewrote into method form, to the Ident
+    // node of the trait name the user wrote at its head.
+    sealed_heads: Map[Int, Int]
 }
 
 type HelperFix {
@@ -34373,7 +34371,7 @@ type HelperFix {
 let mut tc_method_calls: MethodCallFacts = new_method_call_facts()
 
 fn new_method_call_facts() -> MethodCallFacts {
-    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false }
+    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, sealed_heads: Map() }
 }
 
 // Mark a method call the inference pass could not type and did not report on: the name
@@ -38801,13 +38799,20 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     }
 
     if kind == NodeKind.MethodCall {
+        // A rewritten call's head is its receiver, a value, whatever name it has.
+        let sealed = nr_rewrite_sealed_ops_call(node)
         let obj = node_obj(node)
         nr_check_call_type_args(node)
-        if obj != -1 && node_kind(obj) == NodeKind.Ident && node_name(obj) == "default" && nr_has_binding("default") == 0 {
+        if !sealed && obj != -1 && node_kind(obj) == NodeKind.Ident && node_name(obj) == "default" && nr_has_binding("default") == 0 {
             nr_resolve_default_receiver(node, obj)
         }
         let mut is_module_qual = 0
-        if obj != -1 && node_kind(obj) == NodeKind.Ident {
+        if sealed {
+            tc_local_binder.receiver_role.insert(node, Receiver.Value)
+            let receiver_diags = diag_entry_count()
+            nr_check_node(obj)
+            if diag_any_errors_since(receiver_diags) > 0 { tc_method_calls.receiver_failed.insert(node, 1) }
+        } else if obj != -1 && node_kind(obj) == NodeKind.Ident {
             let obj_name = node_name(obj)
             let role = nr_receiver_role(node, obj_name)
             match role {
@@ -38827,7 +38832,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 if module != "" && !nr_row_decides_handle(obj_name, module) { tc_mark_qualifier_used(obj_name) }
             }
         }
-        if is_module_qual == 0 && obj != -1 {
+        if !sealed && is_module_qual == 0 && obj != -1 {
             if node_kind(obj) == NodeKind.FieldAccess {
                 let inner_obj = node_obj(obj)
                 if inner_obj != -1 && node_kind(inner_obj) == NodeKind.Ident {
@@ -38868,7 +38873,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             }
             if found_in_impl == 0 {
                 let mut is_ue_call = 0
-                if obj != -1 && node_kind(obj) == NodeKind.Ident {
+                if !sealed && obj != -1 && node_kind(obj) == NodeKind.Ident {
                     if is_user_effect_handle_name(node_name(obj)) != 0 {
                         is_ue_call = 1
                     }
@@ -38895,7 +38900,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     // this wherever the type is known; the flush after inference reports
                     // the rest.
                     tc_method_calls.unresolved.push(node)
-                    if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && tc_names_a_type(node_name(obj)) {
+                    if !sealed && obj != -1 && node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && tc_names_a_type(node_name(obj)) {
                         tc_method_calls.type_qualified.insert(node, -1)
                     }
                 }
@@ -41017,7 +41022,7 @@ fn tc_user_trait_declares_here(method: Str) -> Bool {
 fn tc_judge_late_std_method(node: Int, tid: Int, id: StdTraitMethod, self_offset: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let tr = std_trait_method_trait(id)
     let method = std_trait_method_name(id)
-    let recv_node = if self_offset == 1 { tc_mc_receiver(node) } else { tc_arg_value_at(tc_mc_call_args(node), 0) }
+    let recv_node = if self_offset == 1 { node_obj(node) } else { tc_arg_value_at(node_args(node), 0) }
     if tc_tid_has_unbound_metavar(tid) != 0 {
         if tc_ud_already_blamed(tid) == 0 {
             tc_report_under_determined_at(recv_node, tid,
@@ -41048,7 +41053,7 @@ fn tc_judge_late_std_method(node: Int, tid: Int, id: StdTraitMethod, self_offset
         if self_offset == 1 {
             let users = tc_std_method_user_owners(tid, id)
             if users.len() > 0 && tc_std_trait_holds(tid, id) {
-                let _ = tc_std_method_ambiguity(node, tid, recv_node, tc_mc_call_args(node), id, users)
+                let _ = tc_std_method_ambiguity(node, tid, recv_node, node_args(node), id, users)
                 return false
             }
             // The compiler answers the call, and lowering builds it from the trait's method.
@@ -41182,7 +41187,7 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
     // `T.from(x)` through `T: From[S]` converts S to the head T.
     if tc_is_conversion_trait(tm.trait_name) && bound_args.len() == 1 { tc_record_conversion_sides(node, bound_args.get(0).unwrap(), tv) }
     let binds = tc_bound_call_binds(tv, found, bound_args)
-    Some(tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, tc_mc_call_args(node), 0, binds))
+    Some(tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{method}", found, node, node_args(node), 0, binds))
 }
 
 // The help for `T.from(x)` or `T.try_from(x)` with no bound that gives `T` the member
@@ -41190,7 +41195,7 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
 // conversion, and any other gets the bound `From[S]` (`TryFrom[S]`) added to `T`.
 fn tc_tparam_head_conversion_help(node: Int, head: Str, method: Str) -> Option[Str] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let trait_name = tc_conversion_trait_of(method)
-    let args = tc_mc_call_args(node)
+    let args = node_args(node)
     if trait_name == "" || args == -1 || sublist_length(args) != 1 { return None }
     let arg = tc_arg_value_at(args, 0)
     let tv = make_typevar(head)
@@ -41993,7 +41998,7 @@ fn tc_derived_bound_to_json(node: Int, tv_name: Str, args_sl: Int) -> Int ! Type
 // from_json of its own type argument.
 fn tc_derived_bound_from_json(node: Int, head: Str, tv: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     tc_calls.derived_member_calls.insert(node, DerivedMember.FromJson)
-    let args_sl = tc_mc_call_args(node)
+    let args_sl = node_args(node)
     let got = if args_sl != -1 { sublist_length(args_sl) } else { 0 }
     if got != 1 {
         tc_error_at("method `{head}.from_json` expects 1 argument(s), got {got}", node)
@@ -43885,80 +43890,6 @@ pub fn tc_call_is_trace_log(call: Int) -> Bool ! State {
     tc_call_user_effect(call) < 0 && !tc_namespace_call_reads_module(call)
 }
 
-// Rewrite each sealed ops qualified call into the method call it means: `StrOps.len(s)`
-// becomes `s.len()`, so mono and codegen see one shape. The build and the check run this
-// once, after typecheck and before mono (check_pipeline.bl); fmt, doc and query keep the
-// program as written.
-pub fn desugar_sealed_ops_calls(program: Int) ! State, Diag.Report {
-    if tc_sealed_ops_rewrite_program != -1 {
-        diag_ice_at("SealedOpsRewriteRepeated", SEALED_OPS_REWRITE_INVARIANT,
-            "the sealed ops call rewrite ran a second time on one program", program,
-            "each build runs the rewrite once, between typecheck and mono; a second run would take the next argument as the receiver")
-        return
-    }
-    tc_sealed_ops_rewrite_program = program
-    for n in tc_sealed_ops_calls_in_load_order() { tc_rewrite_sealed_ops_call(n) }
-}
-
-// In load order, which the ids of a recheck that kept nodes are not, so the internal errors
-// of the rewrite come in a cold check's order.
-fn tc_sealed_ops_calls_in_load_order() -> List[Int] {
-    let mut out: List[Int] = []
-    let ranges = parser_live_ranges()
-    let mut r = 0
-    while r + 1 < ranges.len() {
-        let mut n = ranges.get(r).unwrap()
-        while n < ranges.get(r + 1).unwrap() && n < tc_sealed_ops_call_marks.len() {
-            if tc_sealed_ops_call_marks.get(n).unwrap() != 0 { out.push(n) }
-            n = n + 1
-        }
-        r = r + 2
-    }
-    out
-}
-
-// The node keeps its id and span, so its tid stamp and every diagnostic keyed on it stay
-// valid. The receiver was already typed as argument 0; the marks tell later readers that
-// the object slot now holds a value, not an item name.
-fn tc_rewrite_sealed_ops_call(node: Int) ! Diag.Report {
-    if tc_sealed_ops_rewritten.contains_key(node) {
-        diag_ice_at("SealedOpsCallRewrittenTwice", SEALED_OPS_REWRITE_INVARIANT,
-            "a sealed ops call was rewritten a second time", node,
-            "a second rewrite would take the next argument as the receiver")
-        return
-    }
-    // A recorded declaration would be the trait's, and mono and codegen would read it as
-    // the callee of the method call this becomes.
-    if tc_call_decl_node(node) != -1 {
-        diag_ice_at("SealedOpsCallHasDeclaration", SEALED_OPS_REWRITE_INVARIANT,
-            "a sealed ops call has a recorded declaration", node,
-            "a sealed ops trait has no source impl, so its qualified call resolves to no declaration")
-        return
-    }
-    let recv = sublist_get(node_args(node), 0)
-    node_set_obj(node, recv)
-    node_set_args(node, tc_sealed_ops_call_marks.get(node).unwrap() - 1)
-    tc_mc_obj_value_marks.set(node, 1)
-    // The head is now the receiver, so lowering reads a value where inference read the trait.
-    tc_note_head_role(node, Receiver.Value)
-    if node_kind(recv) == NodeKind.Ident && recv < tc_name_position_is_value.len() {
-        tc_name_position_is_value.set(recv, 1)
-    }
-    tc_sealed_ops_rewritten.insert(node, 1)
-}
-
-// Mono reads a qualified call as a trait call, so one that reaches it unrewritten means a
-// build path skipped the rewrite. Asked at mono's entry, which every build path reaches.
-pub fn require_sealed_ops_rewritten(program: Int) ! State, Diag.Report {
-    if tc_sealed_ops_rewrite_program == program { return }
-    let calls = tc_sealed_ops_calls_in_load_order()
-    if calls.len() > 0 {
-        diag_ice_at("SealedOpsCallNotRewritten", SEALED_OPS_REWRITE_INVARIANT,
-            "a sealed ops qualified call reached mono without the rewrite to method form", calls.get(0).unwrap(),
-            "every build path runs desugar_sealed_ops_calls between typecheck and mono")
-    }
-}
-
 // Publish a tid for a node that is a DECLARATION rather than an expression, so codegen can read
 // it from the same memo it reads every inferred type from.
 //
@@ -44516,7 +44447,19 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
     if kind == NodeKind.MethodCall {
         let obj_node = node_obj(node)
         let method = node_method(node)
-        tc_note_self_head(node, obj_node)
+        // A sealed ops trait's qualified call `StrOps.len(s)` is the same call as `s.len()`
+        // (§3c.4). The name pass rewrote it into that method call, so its receiver is a value
+        // and never the head of a static, carrier, variant or namespace call: those paths read
+        // `head_obj`, which is none for it.
+        let sealed_head = tc_sealed_ops_head_name(node)
+        if sealed_head.is_none() && nr_is_sealed_ops_qualified_call(node) {
+            diag_ice_at("SealedOpsRewriteInvariant", SEALED_OPS_REWRITE_INVARIANT,
+                "a sealed ops qualified call reached inference without the rewrite into method form", node,
+                "the name pass rewrites each such call where it first reaches it")
+            return tc_error_recovery_tid()
+        }
+        let head_obj = if sealed_head.is_some() { -1 } else { obj_node }
+        tc_note_self_head(node, head_obj)
 
         // A local value shadowing a trait/module name makes `obj.method(args)` an
         // instance call, not a qualified trait call (§03c:590, §10.1:1164). Capture
@@ -44569,7 +44512,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // anywhere in src/ or lib/ and is a dead variant — so the answer belongs here rather
         // than in an AsyncSpawn arm. The nr_get_type guard mirrors codegen's mc_obj_is_local
         // check: a local named `async` must not be mistaken for the module.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && node_name(obj_node) == "async" && method == "spawn" {
+        if head_obj != -1 && node_kind(head_obj) == NodeKind.Ident && node_name(obj_node) == "async" && method == "spawn" {
             if tc_tid_is_no_info(nr_get_type("async")) != 0 {
                 tc_note_head_role(node, Receiver.Namespace)
                 let sp_args = node_args(node)
@@ -44642,7 +44585,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
         // `Option.Some(x)` and `Result.Err(e)` name the carrier directly (§3.4 resolution
         // step 1), so neither the expected type nor a user enum's namesake variant is asked.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
+        if head_obj != -1 && node_kind(head_obj) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
             if tc_qualified_carrier(node_name(obj_node), method).is_some() {
                 tc_note_head_role(node, Receiver.TypeOwner)
                 if tc_head_pins_instance(node_name(obj_node)) {
@@ -44657,7 +44600,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // construction `Enum.Variant(...)`, resolve the obj as a TYPE first when
         // there is no real local of that name — otherwise Ident inference picks
         // the shadowing variant's enum and `.Variant` fails to resolve.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident {
+        if head_obj != -1 && node_kind(head_obj) == NodeKind.Ident {
             let cname = node_name(obj_node)
             if nr_has_binding(cname) == 0 {
                 let ctor_tid = tc_value_head_tid(cname)
@@ -44707,7 +44650,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         //
         // A local genuinely named `StringBuilder` still wins: it is a value, and a value
         // receiver is not a static call.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident {
+        if head_obj != -1 && node_kind(head_obj) == NodeKind.Ident {
             // An alias or a renamed import of StringBuilder names the same constructors.
             let sb_written = node_name(obj_node)
             if nr_is_defined(sb_written) == 0 && tc_static_owner(sb_written) == "StringBuilder" {
@@ -44728,7 +44671,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // `T.m(x)` for a method with `self` is no call the language has (§3.4 *A method called
         // through its type name*). It is decided before the receiver is inferred as a value,
         // where a type parameter's name reads as an undefined variable.
-        if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
+        if head_obj != -1 && node_kind(head_obj) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) == 0 {
             if tc_report_method_through_type_name(node, node_name(obj_node), method) {
                 // Reported here, so the method-resolution flush adds no second report.
                 tc_method_calls.hard.insert(node, 1)
@@ -44743,14 +44686,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
         }
 
-        // A sealed ops trait's qualified call `StrOps.len(s)` is the same call as `s.len()`
-        // (§3c.4), so it takes the receiver from its first argument and goes through the one
-        // dispatch below. The instance spelling's checks are then the qualified spelling's
-        // checks by construction, not by a second table that has to keep up with them.
-        let qualified = tc_sealed_ops_qualified_args(node, obj_node)
-        if qualified != -1 { tc_note_head_role(node, Receiver.TraitOwner) }
-        let recv_node = tc_mc_receiver(node)
-        let args_sl = tc_mc_call_args(node)
+        let recv_node = obj_node
+        let args_sl = node_args(node)
 
         // Resolve bound metavars up front: a pinned α (`let mut xs = []` whose element
         // is fixed by a later `push`) has kind Unknown with inner1 pointing at its
@@ -44764,14 +44701,15 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         let obj_k = type_kind(obj_t)
 
         // The receiver's type may have a method of this name that the named trait does not give it.
-        if qualified != -1 && tc_sealed_qualified_call_refused(node, node_name(obj_node), method, obj_t) {
-            return tc_error_recovery_tid()
+        match sealed_head {
+            Some(trait_name) => if tc_sealed_qualified_call_refused(node, trait_name, method, obj_t) { return tc_error_recovery_tid() }
+            None => {}
         }
 
         // A std trait method on a receiver of no type yet. A later use may fill the type
         // (sections/03_types.md *Under-Determined Types*), and every type answers these methods
         // with one signature, so the flush judges the call at the type inference settles on.
-        if qualified == -1 && tc_is_unbound_metavar(obj_t) != 0 {
+        if tc_is_unbound_metavar(obj_t) != 0 {
             let open_answer = tc_open_receiver_std_call(node, obj_t, recv_node, method, args_sl)
             if open_answer != -1 { return open_answer }
             let late = tc_defer_open_receiver_call(node, obj_t, args_sl)
@@ -44793,7 +44731,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // shadowing fold/map/... must not first be counted as the sealed one. Mirrors the
         // struct/enum guard below. A qualified call names its owner, so it is never
         // ambiguous: a sealed one skips this, and any other has obj = Ident(Trait).
-        if obj_k == TyKind.List && qualified == -1 {
+        if obj_k == TyKind.List && sealed_head.is_none() {
             let user_traits = tc_method_trait_count("List", method)
             let sealed_hof = tc_is_sealed_list_hof(method)
             if user_traits + sealed_hof >= 2 {
@@ -44810,7 +44748,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // user trait that gives the same type a method of the name is a second owner, and no
         // trait ranks above another (sections/03c_protocols.md *Built-in Type Method
         // Dispatch*). A type without the std trait leaves the user trait the one owner.
-        if qualified == -1 {
+        if sealed_head.is_none() {
             match tc_call_std_method(node, std_trait_method_of(method)) {
                 Some(id) => {
                     if tc_std_trait_owns(obj_t, id) {
@@ -45185,7 +45123,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // block does nothing, falling through to today's arg-inference loop and
         // TYPE_UNKNOWN — no path regresses. A sealed qualified call names the
         // sealed owner, so a user impl never answers it.
-        if obj_k == TyKind.List && qualified == -1 {
+        if obj_k == TyKind.List && sealed_head.is_none() {
             let sole_trait = tc_method_trait_names("List", method)
             if sole_trait != "" && tc_method_trait_count("List", method) == 1 {
                 let sig = tc_call_view_sig(tc_impl_sig("List", sole_trait, method))
@@ -45705,8 +45643,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // Every arm a sealed ops trait owns is above. What follows answers from user impls,
         // bounds and names. Of those, a call naming the sealed trait reaches only a bound that
         // names the same trait: `Sized.len(x)` with `x: T` and `T: Sized` is `x.len()`.
-        let qual_trait = if qualified != -1 { node_name(obj_node) } else { "" }
-        if qualified != -1 {
+        let qual_trait = sealed_head ?? ""
+        if sealed_head.is_some() {
             if obj_k != TyKind.Typevar || tc_pipe_has(tc_tparam_bound_traits(type_to_str(obj_t)), qual_trait) == 0 {
                 return tc_method_call_unanswered(node, method, obj_t, args_sl)
             }
@@ -45741,9 +45679,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let tm = tc_tmsig_pool.get(found).unwrap()
                     // Each instance picks its impl by the trait that declares the method: the
                     // type may hold another trait of one spelling with a method of this name.
-                    // A sealed ops call is rewritten to the method call before mono, and that
-                    // rewrite takes a recorded declaration as a defect.
-                    if qual_trait == "" { nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method)) }
+                    nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
                     let bound_insts = tc_bound_trait_instances(tc_tid_binder(obj_t), tm.trait_name)
                     if bound_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, ".{method}", tv_name, tm.trait_name, method, bound_insts) }
                     let bound_args = tc_bound_trait_arg_tids(tc_tid_binder(obj_t), tm.trait_name)
@@ -49482,7 +49418,7 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
 // call again once a later use fills the receiver.
 fn tc_check_typed_builtin_receiver(node: Int) ! TypeCheck.Resolve, Diag.Report {
     if !compiler_gates.agreement_checks || node_kind(node) != NodeKind.MethodCall { return }
-    let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(tc_mc_receiver(node))))
+    let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
     if recv < 0 || tc_tid_is_no_info(recv) != 0 || tc_tid_kind(recv) != TyKind.Unknown { return }
     diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
         "this call of `{node_method(node)}` was taken as a built-in method while its receiver has no type", node,
@@ -49501,7 +49437,7 @@ fn tc_note_builtin_method_row(node: Int) ! TypeCheck.Resolve {
         }
         None => {}
     }
-    let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(tc_mc_receiver(node))))
+    let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
     if recv < 0 || tc_tid_is_no_info(recv) != 0 { return }
     match tc_builtin_row_for(recv, node_method(node)) {
         BuiltinRowAnswer.Runs(i) => tc_local_binder.builtin_method.insert(node, i)
@@ -52439,14 +52375,14 @@ fn tc_check_mutating_nested(n: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.
     let k = node_kind(n)
     if k == NodeKind.Closure { return }
     if k == NodeKind.MethodCall {
-        let obj = tc_mc_receiver(n)
+        let obj = node_obj(n)
         // Gated on Ident before infer_type runs. tc_check_mutating_method rejects every other
         // object kind anyway, and inferring here would re-report infer_type's own diagnostics.
         if obj != -1 && node_kind(obj) == NodeKind.Ident {
             tc_check_mutating_method(n, obj, tc_infer_receiver(obj))
         }
         tc_check_mutating_nested(obj)
-        tc_check_mutating_in_args(tc_mc_call_args(n))
+        tc_check_mutating_in_args(node_args(n))
         return
     }
     if k == NodeKind.Call {
@@ -53645,7 +53581,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         // ran arg/method checks during the binding/ExprStmt inference. Here we add
         // the Part B body walk: bind unannotated closure params to the elem/acc
         // type and type-check the body once.
-        let recv = tc_mc_receiver(node)
+        let recv = node_obj(node)
         let obj_t = tc_infer_receiver(recv)
         // The RECEIVER of this call is a value the arm above only inferred, never body-walked,
         // so a HOF in the receiver chain (`a.map(f).collect()`) reaches check_closure_body only
@@ -53659,7 +53595,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         // frames live, which is the pair of facts the check needs.
         tc_check_mutating_method(node, recv, obj_t)
         let walk_before = tc_report_mark()
-        let args_sl = tc_mc_call_args(node)
+        let args_sl = node_args(node)
         // The argument the List-HOF path walks itself, so the generic walk below does not
         // report its contents a second time.
         let mut hof_arg = -1
@@ -56870,7 +56806,8 @@ fn tc_report_unclaimed_calls(calls: List[Int], order: List[Int], mods: List[Str]
         if tc_unclaimed_receiver_is_named(recv) != 0 {
             let tname = tc_type_str(recv)
             tc_report_unresolved_method(uc, recv, tname, mname)
-        } else if node_kind(obj) == NodeKind.Ident {
+        } else if node_kind(obj) == NodeKind.Ident && tc_sealed_ops_head_name(uc).is_none() {
+            // A rewritten sealed ops call's receiver is a value, never a module or handle head.
             let q = node_name(obj)
             if q == "default" {
                 diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`default` is only valid inside a handler operation body", uc,

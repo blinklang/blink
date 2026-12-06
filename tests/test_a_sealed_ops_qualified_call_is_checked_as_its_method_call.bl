@@ -1,0 +1,89 @@
+// `ListOps.sort(xs)` is the same call as `xs.sort()` (§3c.4), so every check that the method
+// call gets, the qualified call gets too, and a diagnostic that names the call keeps the place
+// and the spelling the user wrote.
+
+import compile_test_helpers
+
+fn check(src: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    compile_test_helpers.check_via_cli(src, "_test_sealed_ops_checked_{tag}")
+}
+
+fn at(line: Int, col: Int) -> Str { "\"line\":{line},\"col\":{col}" }
+
+test "a discarded qualified sort draws the warning the method call draws" {
+    let out = check("fn main() \{\n    let xs: List[Int] = [3, 1]\n    ListOps.sort(xs)\n    io.println(\"\{xs.len()}\")\n}\n", "sort")
+    compile_test_helpers.expect_warning(out, "DiscardedCollectionCopy", "ListOps.sort(xs) as a statement")
+    compile_test_helpers.expect_contains(out, at(3, 5), "the warning points at the qualified call")
+}
+
+test "a qualified as_ptr outside with_ptr is refused as the method call is" {
+    let out = check("fn main() \{\n    let b = Bytes.from_str(\"abc\")\n    let _p = BytesOps.as_ptr(b)\n    io.println(\"\{b.len()}\")\n}\n", "as_ptr")
+    compile_test_helpers.expect_error(out, "BytesPtrCastForbidden", "BytesOps.as_ptr(b) outside with_ptr")
+}
+
+test "a qualified push inside a with_ptr closure grows the pinned bytes" {
+    let out = check("fn main() \{\n    let b = Bytes.from_str(\"abc\")\n    b.with_ptr(fn(_p) \{ BytesOps.push(b, 1) })\n}\n", "push_in")
+    compile_test_helpers.expect_error(out, "BytesGrowInWithPtr", "BytesOps.push(b, 1) in the closure")
+    assert_eq(compile_test_helpers.count_of(out, "PinnedBytesEscape"), 0)
+}
+
+test "a qualified with_ptr checks its closure for growth" {
+    let out = check("fn main() \{\n    let b = Bytes.from_str(\"abc\")\n    BytesOps.with_ptr(b, fn(_p) \{ b.push(1) })\n}\n", "with_ptr")
+    compile_test_helpers.expect_error(out, "BytesGrowInWithPtr", "b.push(1) in a qualified with_ptr closure")
+}
+
+test "a qualified call to a method its receiver lacks names the receiver type at the call" {
+    let out = check("fn main() \{\n    let xs: List[Int] = [1]\n    let n = StrOps.len(xs)\n    io.println(\"\{n}\")\n}\n", "wrong_recv")
+    compile_test_helpers.expect_contains(out, "unresolved method `.len` on type List[Int]", "the receiver type")
+    compile_test_helpers.expect_contains(out, at(3, 13), "the place of the qualified call")
+}
+
+test "a qualified call with an extra argument counts the arguments after the receiver" {
+    let out = check("fn main() \{\n    let s = \"ab\"\n    let n = Sized.len(s, 1)\n    io.println(\"\{n}\")\n}\n", "arity")
+    compile_test_helpers.expect_contains(out, "method `Str.len` expects 0 argument(s), got 1", "the receiver is not counted")
+    compile_test_helpers.expect_contains(out, at(3, 13), "the place of the qualified call")
+}
+
+test "a qualified call with a wrong argument type names the argument after the receiver" {
+    let out = check("fn main() \{\n    let s = \"ab\"\n    let c = StrOps.contains(s, 1)\n    io.println(\"\{c}\")\n}\n", "arg_type")
+    compile_test_helpers.expect_contains(out, "argument 1 of `Str.contains` expects Str, got Int", "argument 1 is the first after the receiver")
+    compile_test_helpers.expect_contains(out, at(3, 32), "the place of the argument")
+}
+
+test "a qualified call to a method no type has names the method" {
+    let out = check("fn main() \{\n    let s = \"ab\"\n    let n = StrOps.nosuch(s)\n    io.println(\"\{n}\")\n}\n", "nosuch")
+    compile_test_helpers.expect_contains(out, "unresolved method `.nosuch` on type Str", "the method name")
+    compile_test_helpers.expect_contains(out, at(3, 13), "the place of the qualified call")
+}
+
+test "a qualified call on an unbound type parameter keeps the trait spelling" {
+    let out = check("fn size[T](x: T) -> Int \{\n    Sized.len(x)\n}\nfn main() \{\n    io.println(\"\{size(1)}\")\n}\n", "unbound")
+    compile_test_helpers.expect_contains(out, "type parameter `T` is not bound by trait `Sized`, so `Sized.len` is not available on it", "the trait spelling")
+    compile_test_helpers.expect_contains(out, at(2, 5), "the place of the qualified call")
+}
+
+test "a qualified call in a closure with an unannotated parameter is answered" {
+    let out = check("fn main() \{\n    let up = fn(s) \{ StrOps.to_upper(s) }\n    io.println(up(\"ab\"))\n}\n", "closure")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"ice\""), 0)
+    compile_test_helpers.expect_contains(out, "\"status\":\"ok\"", "the closure checks")
+}
+
+test "a qualified call whose receiver spells a type is a value receiver, not a static call" {
+    let out = check("fn main() \{\n    let sb = StrOps.new(StringBuilder)\n    io.println(\"\{sb.len()}\")\n}\n", "type_recv")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"ice\""), 0)
+    compile_test_helpers.expect_contains(out, at(2, 14), "the place of the qualified call")
+}
+
+test "a qualified call whose receiver spells a namespace reports only the receiver" {
+    let out = check("fn main() \{\n    StrOps.println(io, \"hi\")\n}\n", "namespace_recv")
+    compile_test_helpers.expect_contains(out, "undefined variable `io`", "the receiver is not a value")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+}
+
+test "a qualified call with a missing argument reports the method's arity at the call" {
+    let out = check("import std.io\n\nfn main() \{\n    let mut m: Map[Str, Int] = Map()\n    m.insert(\"a\", 1)\n    MapOps.insert(m)\n    io.println(\"done\")\n}\n", "missing_arg")
+    compile_test_helpers.expect_error(out, "TypeError", "MapOps.insert(m) with one argument")
+    compile_test_helpers.expect_contains(out, "method `Map.insert` expects 2 argument(s), got 0", "the arity of the method")
+    compile_test_helpers.expect_contains(out, at(6, 5), "the place of the qualified call")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+}

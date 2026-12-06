@@ -94,7 +94,7 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | NoSourceTextForExpression | I0006 | An expression reached the source-text rebuilder (the condition text of a failing assert) with no rendering for its kind |
 | UnverifiedIrAtPrint | I0007 | The C printer was about to read a lowered function that the IR verifier refuses |
 | TimeSleepArityNotChecked | I0008 | `time.sleep` reached code generation with an argument count other than 1, which the front end does not check |
-| SealedOpsRewriteInvariant | I0009 | The rewrite of sealed ops calls ran twice, met a call it already rewrote, or met a call that has a declaration |
+| SealedOpsRewriteInvariant | I0009 | A sealed ops qualified call reached type inference without the name pass rewriting it into a method call |
 | KeywordArgUnbound | I0010 | A call reached code generation with an argument that fills no parameter, or fills one that another argument fills |
 | ArenaPromotionInvariant | I0011 | Arena promotion met a type state the front end refuses or layout never produces (a recursive type, a field boxed in its owner, a word-inline map key holding arena memory) |
 | ParserInternalLimit | I0012 | The parser's node pool or sublist stack met a state it can not hold — a limit of its layout, or a call out of order or out of bounds; the compiler stops |
