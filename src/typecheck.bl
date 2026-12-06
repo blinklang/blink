@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
+import builtin_methods.{BuiltinMethod, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
 import std.str.{str_to_lower}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
@@ -1731,13 +1731,21 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
         if method == "hash"      && tc_decl_derives(td, "Hash")        != 0 { return 1 }
         if method == "debug"     && tc_decl_derives(td, "Debug")       != 0 { return 1 }
     }
-    // (c') str-backed enum intrinsics (to_str/from_str) are synthesized in
-    //      codegen (codegen_stmt.bl:5983) and not modeled here → fail-open.
-    if obj_k == TyKind.Enum && (method == "to_str" || method == "from_str") { return 1 }
+    // (c') from_str is a static of a str-backed enum, which codegen builds by its name.
+    if obj_k == TyKind.Enum && method == "from_str" { return 1 }
     // (e) `.into()` and `.try_into()` are target-directed: the impl is chosen by the type the
     //     result flows into, on every receiver. Any other built-in method belongs to the
     //     receiver kinds that have a row for it, so its name alone resolves nothing here.
     if tc_is_into_method(method) { return 1 }
+    if obj_k == TyKind.Enum {
+        // An enum's row needs a shape of the enum, which its declaration holds.
+        if td == -1 { return 0 }
+        return match tc_builtin_row_for(tc_decl_tid(td), method) {
+            BuiltinRowAnswer.Runs(_) => 1
+            BuiltinRowAnswer.NeedsShape(_) => 0
+            BuiltinRowAnswer.NoRow => 0
+        }
+    }
     if is_builtin_method_on_receiver(obj_k, method) != 0 { return 1 }
     0
 }
@@ -12560,6 +12568,44 @@ fn tc_is_str_backed_enum_decl(td: Int) -> Int {
     1
 }
 
+// Whether the enum `tid` has `shape` (sections/03_types.md, "Tag Operations"), the test an
+// enum row puts to its receiver.
+pub fn tc_enum_meets(tid: Int, shape: EnumShape) -> Bool ! State {
+    match shape {
+        EnumShape.Fieldless => !tc_enum_has_payload(tid)
+        EnumShape.StrBacked => {
+            let td = tc_tid_decl_node(tid)
+            td >= 0 && tc_is_str_backed_enum_decl(td) != 0
+        }
+    }
+}
+
+// The members the compiler gives an enum are rows (src/builtin_methods.bl): the enum has one
+// when it has the row's shape, and the row's op gives the member's signature.
+fn register_enum_row_sigs(td: Int, ttid: Int) {
+    let mut i = 0
+    while i < builtin_method_count() {
+        let row = builtin_method_row(i).unwrap()
+        match row.recv {
+            BuiltinRecv.Enum(shape) => {
+                match builtin_enum_op(row) {
+                    Some(op) => if tc_enum_meets(ttid, shape) {
+                        let ret = match op {
+                            EnumOp.Tag => TYPE_INT
+                            EnumOp.Text => TYPE_STR
+                        }
+                        register_derive_method_sig(td, row.name, [ttid], ret)
+                    }
+                    None => {}
+                }
+            }
+            BuiltinRecv.Kind(_) => {}
+            BuiltinRecv.PtrFieldPlace => {}
+        }
+        i = i + 1
+    }
+}
+
 // One synthesized-method signature of the type declared by `td`, in fnsig_decls.made, where the
 // instance path at the struct/enum receiver arm and the static path at the type-name receiver
 // arm read it. The pool name is `{Type}_{method}`, for messages only.
@@ -12682,12 +12728,8 @@ fn register_derive_method_sigs(program: Int) {
             if tc_decl_derives(td, "Hash") != 0 {
                 register_derive_method_sig(td, "hash", [ttid], TYPE_U64)
             }
-            // Every enum crosses to Int by its tag (section 3), whatever its variants carry.
-            if type_kind(ttid) == TyKind.Enum {
-                register_derive_method_sig(td, "to_int", [ttid], TYPE_INT)
-            }
+            if type_kind(ttid) == TyKind.Enum { register_enum_row_sigs(td, ttid) }
             if tc_is_str_backed_enum_decl(td) != 0 {
-                register_derive_method_sig(td, "to_str", [ttid], TYPE_STR)
                 register_derived_static_sig("from_str", [TYPE_STR], make_option_type(self_t), td)
             }
         }
@@ -45875,6 +45917,20 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 Some(StdTraitMethod.Clone) | Some(StdTraitMethod.Debug) | Some(StdTraitMethod.Hash) | Some(StdTraitMethod.Ne) | Some(StdTraitMethod.Display) | None => {}
             }
+            // A member of an enum row on an enum without the row's shape. No user method
+            // answered, since its signature would have returned above.
+            match tc_builtin_row_for(obj_t, method) {
+                BuiltinRowAnswer.NeedsShape(shape) => match shape {
+                    EnumShape.Fieldless => {
+                        diag_error_at("TypeError", TYPE_ERROR, "`{method}()` is defined only on fieldless enums", node, "a variant of `{tname}` carries data, so the enum has no tag to read; match on the value to give each variant an Int")
+                        return TYPE_INT
+                    }
+                    // The spec gives no code of its own: the method is unresolved, as below.
+                    EnumShape.StrBacked => {}
+                }
+                BuiltinRowAnswer.Runs(_) => {}
+                BuiltinRowAnswer.NoRow => {}
+            }
             // The receiver type is KNOWN, but no resolution path matched. Emit E0505
             // here (typecheck) instead of deferring to the codegen backstop — name
             // resolution belongs with E0504/E0506/E0507. Display rides along with its
@@ -49447,9 +49503,32 @@ fn tc_note_builtin_method_row(node: Int) ! TypeCheck.Resolve {
     }
     let recv = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(tc_mc_receiver(node))))
     if recv < 0 || tc_tid_is_no_info(recv) != 0 { return }
-    match builtin_method_index(tc_tid_kind(recv), node_method(node)) {
-        Some(i) => tc_local_binder.builtin_method.insert(node, i)
-        None => {}
+    match tc_builtin_row_for(recv, node_method(node)) {
+        BuiltinRowAnswer.Runs(i) => tc_local_binder.builtin_method.insert(node, i)
+        BuiltinRowAnswer.NeedsShape(_) => {}
+        BuiltinRowAnswer.NoRow => {}
+    }
+}
+
+// What the method table says of a call of `method` on a value of type `recv`.
+type BuiltinRowAnswer {
+    // The call runs the row at this index.
+    Runs(index: Int)
+    // An enum row has the name, and the enum lacks the shape the row needs.
+    NeedsShape(shape: EnumShape)
+    NoRow
+}
+
+// The row a call of `method` on a value of type `recv` runs. The index finds a row by the
+// receiver's kind; an enum row runs only on an enum of its shape.
+fn tc_builtin_row_for(recv: Int, method: Str) -> BuiltinRowAnswer ! State {
+    match builtin_method_index(tc_tid_kind(recv), method) {
+        Some(i) => match builtin_method_row(i).unwrap().recv {
+            BuiltinRecv.Enum(shape) => if tc_enum_meets(recv, shape) { BuiltinRowAnswer.Runs(i) } else { BuiltinRowAnswer.NeedsShape(shape) }
+            BuiltinRecv.Kind(_) => BuiltinRowAnswer.Runs(i)
+            BuiltinRecv.PtrFieldPlace => BuiltinRowAnswer.Runs(i)
+        }
+        None => BuiltinRowAnswer.NoRow
     }
 }
 
@@ -58527,7 +58606,11 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             // A receiver of no type yet has no owner: its method's name says nothing about the
             // type a later use fills, and the late replay notes the call again at that type.
             if rk == TyKind.Unknown { return CallReach.Unknown }
-            if is_builtin_method_on_receiver(rk, method) != 0 { return CallReach.BuiltinMethod }
+            match tc_builtin_row_for(recv, method) {
+                BuiltinRowAnswer.Runs(_) => return CallReach.BuiltinMethod
+                BuiltinRowAnswer.NeedsShape(_) => {}
+                BuiltinRowAnswer.NoRow => {}
+            }
             // A std trait method call has its kind from the trait's declaration, which its judge
             // records, and its name says nothing before that: a call the check reads first is
             // read again once the late judge has run (tc_reread_late_calls).

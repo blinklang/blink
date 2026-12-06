@@ -26,9 +26,9 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
 import typecheck.{
-    TyKind, Receiver, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
@@ -2928,13 +2928,16 @@ fn cc_lower_ptr_deref(node: Int, obj: Int) -> Int ! Diag.Report {
     cc_deref(node, obj, ptr_tid)
 }
 
-// An enum's tag as an Int (section 3), the Enum.to_int row. A program trait's `to_int` on the
-// enum records the trait instead, so it never reaches this row.
-// A one-variant newtype keeps no tag: its only variant is the first, so the answer is 0,
-// and the receiver still runs for whatever it does.
+// A fieldless enum's tag as an Int (section 3), the Enum.to_int row. A program trait's `to_int`
+// on the enum records the trait instead, so it never reaches this row. Typecheck refuses the
+// call on a payload enum (E0300) and records no row, so the shape guard here only catches a
+// record that disagrees with typecheck. A fieldless enum's value is its tag (enum_tag_word).
 fn cc_enum_to_int(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 0 { return cc_intrinsic_arity_wrong(node, TyKind.Enum, method_to_int, 0, given) }
+    if !tc_enum_meets(recv_tid, EnumShape.Fieldless) {
+        return cc_intrinsic_not_built(node, TyKind.Enum, method_to_int)
+    }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let answer = cc_local(tid, node)
@@ -2942,9 +2945,8 @@ fn cc_enum_to_int(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
     let recv = lower_expr(obj)
     if recv < 0 { return -1 }
     let tag = enum_tag_word(recv_tid, recv, node, answer.c_spelling)
-    if tag >= 0 { return ir_cast(tid, node, answer.c_spelling, tag) }
-    cg_expr_push_pending(node, ir_expr_stmt(node, recv))
-    ir_const(tid, node, answer.c_spelling, "0")
+    if tag < 0 { return cc_intrinsic_not_built(node, TyKind.Enum, method_to_int) }
+    ir_cast(tid, node, answer.c_spelling, tag)
 }
 
 // A str-backed enum -- every variant assigned a plain string literal (`Open = "open"`).
@@ -2981,10 +2983,10 @@ fn cc_lower_enum_to_str(node: Int, obj: Int) -> Int ! Diag.Report {
     if given != 0 { return cc_intrinsic_arity_wrong(node, TyKind.Enum, "to_str", 0, given) }
     let enum_tid = tid_of_node(obj)
     if enum_tid < 0 { return -1 }
-    let td = tc_tid_decl_node(enum_tid)
-    if td < 0 || !cc_is_str_backed_enum_decl(td) {
+    if !tc_enum_meets(enum_tid, EnumShape.StrBacked) {
         return cc_intrinsic_not_built(node, TyKind.Enum, "to_str")
     }
+    let td = tc_tid_decl_node(enum_tid)
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let carrier = cc_local(tid, node)
@@ -4241,14 +4243,18 @@ fn cc_row_index_missing(node: Int) -> Int ! Diag.Report {
     -1
 }
 
-// A row is written for one receiver: a kind, or a field place through a pointer. A row read
-// at another receiver was recorded for some other call, and building from it would call a
-// function the value does not fit.
+// A row is written for one receiver: a kind, an enum, or a field place through a pointer. A
+// row read at another receiver was recorded for some other call, and building from it would
+// call a function the value does not fit.
 fn cc_row_fits_receiver(node: Int, obj: Int, kind: TyKind, row: BuiltinMethodRow) -> Bool ! Diag.Report {
     match row.recv {
         BuiltinRecv.Kind(k) => {
             if k == kind { return true }
             cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} row `{row.name}` for a call on a {tk_name(kind)} receiver")
+        }
+        BuiltinRecv.Enum(_) => {
+            if kind == TyKind.Enum { return true }
+            cg_record_disagrees(node, "typecheck recorded the enum row `{row.name}` for a call on a {tk_name(kind)} receiver")
         }
         BuiltinRecv.PtrFieldPlace => {
             if cc_is_field_place(obj) { return true }
@@ -4326,8 +4332,10 @@ fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: Buil
         BuiltinHand.StrAsCstr => cc_str_as_cstr(node, obj, kind, name)
         BuiltinHand.BytesWithPtr => cc_bytes_with_ptr(node, obj, kind, name)
         BuiltinHand.IterSelf => lower_expr(obj)
-        BuiltinHand.EnumTag => cc_enum_to_int(node, obj, recv_tid)
-        BuiltinHand.EnumText => cc_lower_enum_to_str(node, obj)
+        BuiltinHand.EnumOp(e) => match e {
+            EnumOp.Tag => cc_enum_to_int(node, obj, recv_tid)
+            EnumOp.Text => cc_lower_enum_to_str(node, obj)
+        }
     }
 }
 
