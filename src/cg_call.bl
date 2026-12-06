@@ -28,7 +28,7 @@ import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, HeadOp}
 import typecheck.{
-    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
@@ -41,7 +41,7 @@ import typecheck.{
     tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_skip_intrinsic, tc_call_is_range_bounds, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
     tc_call_trait, tc_qualified_call_trait, tc_tparam_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_impl_answers_for, tc_builtin_owner_name, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_is_conversion_trait, tc_mirror_conversion_trait, tc_mirror_conversion_method, CONVERSION_IS_IDENTITY, tc_impl_conv_source, tc_call_bound_trait_args, tc_call_bound_args_of,
     tc_builtin_method_writes_receiver, tc_decl_has_mut_self, tc_let_mut_root,
-    tc_tid_same_type, make_option_type, make_fn_type, tc_qualified_carrier, range_repr_tid,
+    tc_tid_same_type, make_option_type, make_fn_type, range_repr_tid,
     TYPE_INT, TYPE_BOOL, TYPE_STR, TYPE_VOID, TYPE_NEVER,
     type_bit_width, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
 }
@@ -3399,12 +3399,47 @@ fn cc_foreign_field(node: Int, owner_tid: Int, field_tid: Int) -> LayoutRecord !
 fn lower_static_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let method = node_method(node)
     let owner = tc_static_call_owner(node, node_name(obj))
-    // `Option.Some(x)` and `Result.Err(e)` are the carrier constructions the bare spellings
-    // are, typed by typecheck's one carrier path; Option and Result declare no functions.
-    if tc_qualified_carrier(owner, method).is_some() && cg_expr_builds_carrier(node, method) {
-        return cg_expr_lower_carrier_ctor(node, method)
-    }
     lower_declared_static_call(node, owner, method)
+}
+
+// `Option.Some(x)`, `OI.Some(x)` and `Result.Err(e)` are the carrier constructions the bare
+// spellings are. Option and Result declare no functions, so typecheck records the constructor,
+// and the head's spelling says nothing here. A constructor of the other carrier would build a
+// value of a type the call does not have.
+fn cc_lower_carrier_head(node: Int, c: BuiltinCtor) -> Int ! Diag.Report {
+    // The None build reads no argument, so a None record on a call with a payload would drop
+    // the payload and its effects with no report.
+    let (ctor, takes) = match c {
+        BuiltinCtor.SomeCtor => ("Some", 1)
+        BuiltinCtor.NoneCtor => ("None", 0)
+        BuiltinCtor.OkCtor => ("Ok", 1)
+        BuiltinCtor.ErrCtor => ("Err", 1)
+        BuiltinCtor.MapCtor | BuiltinCtor.SetCtor | BuiltinCtor.BytesCtor | BuiltinCtor.StringBuilderCtor | BuiltinCtor.RawCtor => {
+            cg_record_disagrees(node, "this call through a type head records the constructor of a builtin that builds no carrier, where it takes a carrier constructor or a row of the method table")
+            return -1
+        }
+    }
+    if !cg_expr_builds_carrier(node, ctor) {
+        cg_record_disagrees(node, "this call through a type head records the constructor `{ctor}`, of another carrier than the call's type")
+        return -1
+    }
+    let args = node_args(node)
+    let given = if args != -1 { sublist_length(args) } else { 0 }
+    if given != takes {
+        cg_record_disagrees(node, "this call through a type head records the constructor `{ctor}`, which takes {takes} argument(s), but the call gives {given}")
+        return -1
+    }
+    cc_check_carrier_head(node, ctor)
+    cg_expr_lower_carrier_ctor(node, ctor)
+}
+
+// The old reading of the spelling, kept to show it still names the constructor the record names.
+fn cc_check_carrier_head(node: Int, ctor: Str) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let spelled = node_method(node)
+    if spelled == ctor { return }
+    trace.log("blink.call-record", "disagree: carrier head `.{spelled}` at node {node}, recorded {ctor}")
+    cg_record_disagrees(node, "the spelling `.{spelled}` does not name the constructor `{ctor}` typecheck recorded")
 }
 
 // An empty list with its storage sized up front is a runtime call and not a ContainerNew,
@@ -3487,7 +3522,8 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
                 None => cc_row_index_unknown(node, i)
             }
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(c)) => return cc_lower_carrier_head(node, c)
+        Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {}
     }
     // A built-in method typecheck answered with a declaration: a std impl's method.
@@ -3503,6 +3539,12 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
     // As for an enum's head above, but below the impls a program declares: a built-in type's
     // head member reached with no row is a call typecheck did not record.
     if builtin_head_method_named(method) { return cc_row_index_missing(node) }
+    // Typecheck records each carrier built through its type with the constructor in the decl
+    // slot, and each other built-in static call has a row or is a conversion.
+    if tc_call_kind(node) == Some(CallReach.Builtin) {
+        cg_record_incomplete(node, "typecheck recorded this call of `{method}` through a type head as a built-in, but recorded no constructor and no row")
+        return -1
+    }
     diag_ice_stage_not_built("cg_call static call `{owner}.{method}`", node)
     -1
 }

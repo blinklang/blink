@@ -1,0 +1,222 @@
+// A carrier built through its type's name (`Option.Some(1)`, `Result.Ok(2)`), through an alias
+// of it (`OI.Some(1)`), or through a renamed core import (`Opt.Some(4)`) is the same
+// construction as the bare `Some(1)`. Typecheck records one kind for each spelling and the
+// carrier constructor in the decl slot, and lowering builds the carrier the record names, not
+// the one the spelling names. Each row below plants another constructor, forgets it, or plants
+// one no carrier arm takes, and shows what lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, ice_count_exactly, last_ice_message, assert_eq_str}
+import cg_call.{lower_call}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, BuiltinCtor, tc_builtin_ctor_plant, tc_builtin_ctor_forget}
+import ir.{ir_kind, ir_c_name, IrKind}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_carriers() -> Str {
+    #"import blink.core.{Option as Opt}
+
+type OI = Option[Int]
+
+type RI = Result[Int, Str]
+
+type RR = Result[Int, Int]
+
+fn main() {
+    let a = OI.Some(1)
+    let b = Option.Some(1)
+    let c = Opt.Some(4)
+    let d: Result[Int, Str] = Result.Ok(2)
+    let e = RI.Err("x")
+    let f: Result[Int, Int] = Result.Ok(6)
+    let g = RR.Err(7)
+    let h = OI.None()
+    let i: Option[Int] = Option.None()
+    io.println("{a.unwrap()} {b.unwrap()} {c.unwrap()} {d.unwrap()} {e.unwrap_err()} {f.unwrap()} {g.unwrap_err()} {h.is_none()} {i.is_none()}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn ctor_name(c: BuiltinCtor) -> Str {
+    match c {
+        BuiltinCtor.MapCtor => "Map"
+        BuiltinCtor.SetCtor => "Set"
+        BuiltinCtor.BytesCtor => "Bytes"
+        BuiltinCtor.StringBuilderCtor => "StringBuilder"
+        BuiltinCtor.RawCtor => "Raw"
+        BuiltinCtor.SomeCtor => "Some"
+        BuiltinCtor.NoneCtor => "None"
+        BuiltinCtor.OkCtor => "Ok"
+        BuiltinCtor.ErrCtor => "Err"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => "Ctor({ctor_name(c)})"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+// The call lowered clean into a carrier whose payload lands in `member`.
+fn assert_wraps(label: Str, got: Int, member: Str) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+    assert_eq_str("{label} ir", "{ir_kind(got) == IrKind.CarrierWrap}", "true")
+    assert_eq_str("{label} member", ir_c_name(got), member)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "a carrier built through its type, an alias or a renamed import records one kind and its constructor" {
+    with handler Diag {} {
+        probe("qcc_record", src_carriers())
+        let rows = [("a", "Some"), ("b", "Some"), ("c", "Some"), ("d", "Ok"), ("e", "Err"), ("f", "Ok"), ("g", "Err"), ("h", "None"), ("i", "None")]
+        for r in rows {
+            let (local, ctor) = r
+            let call = rhs_of(local)
+            assert_eq_str("{local} kind", kind_at(call), "Builtin")
+            assert_eq_str("{local} decl", decl_at(call), "Ctor({ctor})")
+        }
+    }
+}
+
+// ── A planted constructor is what lowering builds ───────────────────────
+
+// Both slots of `Result[Int, Int]` hold an Int, so the payload fits the slot of either constructor.
+test "a Result carrier builds the constructor its record names, not the one its spelling names" {
+    with handler Diag {} {
+        probe("qcc_follows", src_carriers())
+        agreement_checks_read("")
+        let f = rhs_of("f")
+        tc_builtin_ctor_plant(f, BuiltinCtor.ErrCtor)
+        assert_wraps("Result.Ok(6) recorded as Err", lower_call(f), "err")
+        let g = rhs_of("g")
+        tc_builtin_ctor_plant(g, BuiltinCtor.OkCtor)
+        assert_wraps("RR.Err(7) recorded as Ok", lower_call(g), "ok")
+    }
+}
+
+test "a spelling that names another constructor of the same carrier disagrees with the switch on" {
+    with handler Diag {} {
+        probe("qcc_spelling_on", src_carriers())
+        agreement_checks_read("1")
+        let f = rhs_of("f")
+        tc_builtin_ctor_plant(f, BuiltinCtor.ErrCtor)
+        let id = lower_call(f)
+        let said = ice_count_exactly("LoweringRecordDisagrees", "the spelling `.Ok` does not name the constructor `Err` typecheck recorded")
+        if said != 1 || ice_count() != 1 { io.println("FAIL: Result.Ok(6) recorded as Err with the switch on: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+        // The check reports and lowering still builds the constructor the record names.
+        assert_eq_str("built from the record", ir_c_name(id), "err")
+        agreement_checks_read("")
+    }
+}
+
+// The None build reads no argument, and the others read one.
+test "a constructor that takes another number of arguments than the call gives disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("b", BuiltinCtor.NoneCtor, "takes 0"), ("h", BuiltinCtor.SomeCtor, "takes 1"), ("i", BuiltinCtor.SomeCtor, "takes 1")]
+        for p in plants {
+            let (local, ctor, marker) = p
+            probe("qcc_arity_{local}", src_carriers())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_ctor_plant(call, ctor)
+            assert_ice_saying("{local} recorded as {ctor_name(ctor)}", lower_call(call), "LoweringRecordDisagrees", marker)
+        }
+    }
+}
+
+// A constructor of one carrier builds that carrier, so on a call typed as the other carrier,
+// typecheck recorded a constructor that belongs to some other call.
+test "a constructor of another carrier than the call answers disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("a", BuiltinCtor.ErrCtor), ("b", BuiltinCtor.OkCtor), ("d", BuiltinCtor.SomeCtor), ("e", BuiltinCtor.NoneCtor)]
+        for p in plants {
+            let (local, ctor) = p
+            probe("qcc_other_carrier_{local}", src_carriers())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_ctor_plant(call, ctor)
+            assert_ice_saying("{local} recorded as {ctor_name(ctor)}", lower_call(call), "LoweringRecordDisagrees", ctor_name(ctor))
+        }
+    }
+}
+
+// ── A forgotten constructor ─────────────────────────────────────────────
+
+test "a qualified carrier call whose constructor was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["a", "b", "c", "d", "e", "h"] {
+            probe("qcc_forgotten_{local}", src_carriers())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_ctor_forget(call)
+            assert_ice_saying("{local} with no constructor", lower_call(call), "CallRecordIncomplete", "no constructor")
+        }
+    }
+}
+
+// ── A constructor no carrier arm takes ──────────────────────────────────────────
+
+test "a qualified carrier call recorded at a builtin that is no carrier disagrees with the switch off" {
+    with handler Diag {} {
+        for local in ["a", "b", "c", "d", "e", "h"] {
+            probe("qcc_not_carrier_{local}", src_carriers())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_ctor_plant(call, BuiltinCtor.MapCtor)
+            assert_ice_saying("{local} recorded as Map", lower_call(call), "LoweringRecordDisagrees", "builds no carrier")
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "each qualified carrier call still runs and prints the same" {
+    let run = compile_test_helpers.compile_and_run(src_carriers(), "qcc_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "1 1 4 2 x 6 7 true true\n")
+}
+
+// A user enum's variant spelled like a carrier's is that enum's variant through its own type,
+// and the carrier through the carrier's type, in the same program.
+test "a user enum's carrier-spelled variant through its type still builds the variant" {
+    let src = "type Maybe \{\n    Some(Int)\n    Nothing\n}\n\nfn main() \{\n    let m = Maybe.Some(3)\n    let o = Option.Some(4)\n    let n = match m \{\n        Maybe.Some(v) => v\n        Maybe.Nothing => 0\n    }\n    io.println(\"\{n} \{o.unwrap()}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "qcc_user_namesake")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "3 4\n")
+}
+
+// An alias of a user enum names that enum, so its carrier-spelled variant is no carrier.
+test "a user enum's carrier-spelled variant through an alias records the variant" {
+    with handler Diag {} {
+        probe("qcc_user_alias", "type Maybe \{\n    Some(Int)\n    Nothing\n}\n\ntype M = Maybe\n\nfn main() \{\n    let m = M.Some(3)\n    let n = match m \{\n        Maybe.Some(v) => v\n        Maybe.Nothing => 0\n    }\n    io.println(\"\{n}\")\n}\n")
+        let call = rhs_of("m")
+        assert_eq_str("m kind", kind_at(call), "Variant")
+        assert_eq_str("m decl", decl_at(call), "Node")
+    }
+}
+
+// The bare spelling is untouched by the qualified record and still builds the same value.
+test "bare and qualified carriers build equal values" {
+    let src = "type OI = Option[Int]\n\nfn main() \{\n    let a = OI.Some(1)\n    let b = Some(1)\n    let c: Result[Int, Str] = Result.Err(\"e\")\n    let d: Result[Int, Str] = Err(\"e\")\n    io.println(\"\{a == b} \{c == d}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "qcc_bare_equal")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "true true\n")
+}

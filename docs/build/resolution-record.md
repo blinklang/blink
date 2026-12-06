@@ -592,7 +592,15 @@ this exception.
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
   at that node. Lowering builds a method call by its `role`, so a method call
   with no role is `CallRecordIncomplete` with the switch off too. The same
-  holds for four more reads that build by the record. A bare call past the
+  holds for five more reads that build by the record. A carrier built
+  through its type, an alias of it or a renamed core import (`Option.Some(1)`,
+  `OI.Some(1)`, `Opt.Some(4)`) builds the carrier its `decl` constructor
+  names: a constructor of a builtin that builds no carrier, of the other
+  carrier, or that takes another number of arguments than the call gives is
+  `LoweringRecordDisagrees`, and a `Builtin` static call with no constructor
+  and no row is `CallRecordIncomplete`. With the switch on,
+  `cc_check_carrier_head` reports a spelling that names another constructor
+  of the same carrier. A bare call past the
   `Fn` rung builds a variant by its `kind` and its `decl`. A field access
   that reads a payload-free variant (`Colour.Red`, `Self.Red`) builds it by
   its `decl` when either slot says variant, and needs both: no `Variant` kind
@@ -680,6 +688,11 @@ type stamp, `tc_note_call_kind` writes the kind, and for a `Builtin` call that
 has a recorded declaration that is not a fn it puts the constructor
 (`BuiltinCtor`, one variant for each builtin that `is_builtin_fn` spells with
 an uppercase letter) in `tc_local_binder.builtin_ctor`.
+A carrier built through its type has no recorded declaration (the name pass
+resolves no variant for `OI.Some`), so the inference arm that types it puts
+the constructor in `CallFacts.carrier_heads`. `tc_call_decl_facts` reads that
+table first and gives the call the kind `Builtin`, and `tc_note_call_kind`
+copies the constructor to `builtin_ctor`.
 That table is apart from `tc_intrinsic_calls`, because other readers take
 each entry of `tc_intrinsic_calls` as an intrinsic form (the stamp assert
 skips its callee). Each walk removes the call's entry before it writes the
