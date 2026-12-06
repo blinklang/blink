@@ -1,0 +1,386 @@
+// A field access whose head is a module (`template.TPL_STR`, `tp.TPL_STR` through an alias,
+// `process.signal_name` as a value) records the module role on the access, and a module global
+// read also records the `let` it reads. Lowering decides that the head is a module from the role,
+// and which global it reads from the declaration, not from the head's spelling. The field place
+// `p.f.read()` reads the role on its head access the same way. Each row plants a record whose
+// spelling reads another way and shows lowering took the record, or forgets a record and shows
+// the report for it.
+
+import lower_test_helpers.{probe, rhs_of, let_node_of, spelled_shape, assert_ice_saying, ice_count, ice_count_exactly, last_ice_message}
+import cg_expr.{lower_expr}
+import parser.{node_count, node_kind, node_name, node_obj, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_head_role, tc_head_role_plant, tc_head_role_forget, tc_module_global_decl, tc_global_read_plant, tc_global_read_forget, tc_builtin_method_plant, Receiver}
+import builtin_methods.{builtin_place_method_index}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+// The probe binds every local of its source in one frame, so a probe source never names a
+// local like a module; the shadowing sources are only typed and run.
+fn src_heads() -> Str {
+    #"import std.template
+import std.template as tp
+import std.process
+
+type Pt { TPL_STR: Int }
+
+let math = Pt { TPL_STR: 8 }
+
+let count = 11
+
+// std.process imports std.time, so `time` names a module somewhere in the program, but not here.
+let time = Pt { TPL_STR: 12 }
+
+type Bx { count: Int }
+
+fn main() {
+    let a = template.TPL_STR
+    let b = tp.TPL_STR
+    let s = Pt { TPL_STR: 4 }
+    let c = s.TPL_STR
+    let m = math.TPL_STR
+    let f = process.signal_name
+    let bx = Bx { count: 2 }
+    let w = bx.count
+    let t = time.TPL_STR
+    io.println("{a} {b} {c} {m} {f(9)} {w} {count} {t}")
+}
+"#
+}
+
+fn src_shadows() -> Str {
+    #"import std.template
+
+type Pt { TPL_STR: Int }
+
+fn by_param(template: Pt) -> Int {
+    let p = template.TPL_STR
+    p
+}
+
+fn in_generic[T](t: T) -> Int {
+    let _u = t
+    let template = Pt { TPL_STR: 7 }
+    let g = template.TPL_STR
+    g
+}
+
+fn main() {
+    let a = template.TPL_STR
+    let e = {
+        let template = Pt { TPL_STR: 6 }
+        template.TPL_STR
+    }
+    let h = template.TPL_STR
+    io.println("{a} {e} {by_param(Pt { TPL_STR: 4 })} {in_generic(1) + in_generic("x")} {h}")
+}
+"#
+}
+
+fn role_at(node: Int) -> Str {
+    match tc_head_role(node) {
+        Some(Receiver.Module) => "Module"
+        Some(_) => "other"
+        None => "none"
+    }
+}
+
+fn assert_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn assert_built(label: Str, id: Int) ! IO.Print {
+    if id < 0 || ice_count() != 0 { io.println("FAIL: {label}: {id}, {last_ice_message()}") }
+    assert(id >= 0)
+    assert_eq(ice_count(), 0)
+}
+
+// The module-scope `let` the probe's `template.TPL_STR` reads.
+fn tpl_str_decl() -> Int ! IO.Print {
+    match tc_module_global_decl(rhs_of("a")) {
+        Some(d) => d
+        None => {
+            io.println("FAIL: template.TPL_STR records no module global")
+            assert(false)
+            -1
+        }
+    }
+}
+
+test "a module head records the module role, and a module global read its declaration" {
+    with handler Diag {} {
+        let _ = probe("mh_record", src_heads())
+        for n in ["a", "b", "f"] {
+            assert_text("role of {n}", role_at(rhs_of(n)), "Module")
+        }
+        for n in ["c", "m", "w", "t"] {
+            assert_text("role of {n}", role_at(rhs_of(n)), "none")
+        }
+        assert(tc_module_global_decl(rhs_of("a")).is_some())
+        assert(tc_module_global_decl(rhs_of("b")) == tc_module_global_decl(rhs_of("a")))
+        for n in ["c", "m", "f", "w"] {
+            if tc_module_global_decl(rhs_of(n)).is_some() { io.println("FAIL: {n} records a module global") }
+            assert(tc_module_global_decl(rhs_of(n)).is_none())
+        }
+    }
+}
+
+test "a local or a parameter named like a module records no module role" {
+    with handler Diag {} {
+        let _ = probe("mh_record_shadows", src_shadows())
+        for n in ["a", "h"] {
+            assert_text("role of {n}", role_at(rhs_of(n)), "Module")
+            assert(tc_module_global_decl(rhs_of(n)).is_some())
+        }
+        for n in ["p", "g"] {
+            assert_text("role of {n}", role_at(rhs_of(n)), "none")
+            if tc_module_global_decl(rhs_of(n)).is_some() { io.println("FAIL: {n} records a module global") }
+            assert(tc_module_global_decl(rhs_of(n)).is_none())
+        }
+    }
+}
+
+test "a field access recorded as a module global read builds the global its record names" {
+    with handler Diag {} {
+        let _ = probe("mh_follows", src_heads())
+        agreement_checks_read("")
+        let want = spelled_shape(lower_expr(rhs_of("a")))
+        assert_eq(ice_count(), 0)
+        tc_head_role_plant(rhs_of("c"), Receiver.Module)
+        tc_global_read_plant(rhs_of("c"), tpl_str_decl())
+        let id = lower_expr(rhs_of("c"))
+        assert_built("s.TPL_STR recorded as template.TPL_STR", id)
+        assert_text("s.TPL_STR recorded as template.TPL_STR", spelled_shape(id), want)
+    }
+}
+
+test "a local struct's field named like a module global builds as the field" {
+    with handler Diag {} {
+        let _ = probe("mh_struct_field", src_heads())
+        agreement_checks_read("")
+        let shape = spelled_shape(lower_expr(rhs_of("w")))
+        if !shape.starts_with("FieldGet") { io.println("FAIL: bx.count built as {shape}") }
+        assert(shape.starts_with("FieldGet"))
+        assert_eq(ice_count(), 0)
+    }
+}
+
+test "a field access recorded with the module role and no declaration is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("mh_role_no_decl", src_heads())
+        agreement_checks_read("")
+        tc_head_role_plant(rhs_of("c"), Receiver.Module)
+        assert_ice_saying("s.TPL_STR with the module role", lower_expr(rhs_of("c")), "CallRecordIncomplete", "no declaration for what it reads")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a module global read with its declaration removed is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("mh_decl_forgotten", src_heads())
+        agreement_checks_read("")
+        tc_global_read_forget(rhs_of("a"))
+        assert_ice_saying("template.TPL_STR with no declaration", lower_expr(rhs_of("a")), "CallRecordIncomplete", "no declaration for what it reads")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a module fn named as a value with its declaration removed is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("mh_fn_value_forgotten", src_heads())
+        agreement_checks_read("")
+        tc_global_read_forget(rhs_of("f"))
+        assert_ice_saying("process.signal_name with no declaration", lower_expr(rhs_of("f")), "CallRecordIncomplete", "no declaration for what it reads")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a module global read with its role removed is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("mh_role_forgotten", src_heads())
+        agreement_checks_read("")
+        tc_head_role_forget(rhs_of("a"))
+        assert_ice_saying("template.TPL_STR with no role", lower_expr(rhs_of("a")), "CallRecordIncomplete", "but no module role for its head")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a module head whose record and spelling agree builds with the switch on" {
+    with handler Diag {} {
+        let _ = probe("mh_check_agrees", src_heads())
+        agreement_checks_read("1")
+        for n in ["a", "b", "m", "f", "t"] {
+            let id = lower_expr(rhs_of(n))
+            if id < 0 || ice_count() != 0 { io.println("FAIL: {n} with the switch on: {id}, {last_ice_message()}") }
+            assert(id >= 0)
+        }
+        assert_eq(ice_count(), 0)
+        agreement_checks_read("")
+    }
+}
+
+test "a field access recorded as a module global whose spelling reads a value disagrees with the switch on" {
+    with handler Diag {} {
+        let _ = probe("mh_check_planted", src_heads())
+        let want = spelled_shape(lower_expr(rhs_of("a")))
+        agreement_checks_read("1")
+        tc_head_role_plant(rhs_of("m"), Receiver.Module)
+        tc_global_read_plant(rhs_of("m"), tpl_str_decl())
+        let id = lower_expr(rhs_of("m"))
+        let said = ice_count_exactly("LoweringRecordDisagrees", "typecheck recorded the module role for this access, but its head `math` is no module")
+        if said != 1 || ice_count() != 1 { io.println("FAIL: check on math.TPL_STR recorded as a module: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+        assert_text("built from the record", spelled_shape(id), want)
+        agreement_checks_read("")
+    }
+}
+
+test "a module fn named as a value with no role disagrees with its spelling with the switch on" {
+    with handler Diag {} {
+        let _ = probe("mh_check_fn_value", src_heads())
+        agreement_checks_read("1")
+        tc_head_role_forget(rhs_of("f"))
+        let id = lower_expr(rhs_of("f"))
+        let said = ice_count_exactly("LoweringRecordDisagrees", "its head `process` names a module, but typecheck recorded no module role for this access")
+        if said != 1 || ice_count() != 1 { io.println("FAIL: process.signal_name with no role: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+        assert(id >= 0)
+        agreement_checks_read("")
+    }
+}
+
+test "a module head with no role disagrees with its spelling with the switch on" {
+    with handler Diag {} {
+        let _ = probe("mh_check_unrecorded", src_heads())
+        agreement_checks_read("1")
+        tc_head_role_forget(rhs_of("a"))
+        tc_global_read_forget(rhs_of("a"))
+        // With no record the access falls through to the field arms, which refuse it too.
+        let _ = lower_expr(rhs_of("a"))
+        let said = ice_count_exactly("LoweringRecordDisagrees", "its head `template` names a module, but typecheck recorded no module role for this access")
+        if said != 1 { io.println("FAIL: template.TPL_STR with no record: said {said} times, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        agreement_checks_read("")
+    }
+}
+
+fn src_places() -> Str {
+    #"@ffi.struct(header: "sys/uio.h", name: "iovec")
+type IoVec { iov_base: Ptr[U8], iov_len: U64 }
+
+@trusted(audit: "probe")
+fn main() {
+    with ffi.scope() as s {
+        let p = s.alloc[IoVec]()
+        p.iov_len.write(4)
+        let n = p.iov_len.read()
+        io.println("{n}")
+    }
+}
+"#
+}
+
+fn src_module_head_call() -> Str {
+    #"import std.process
+
+fn main() {
+    let k = process.SIGKILL.abs()
+    io.println("{k}")
+}
+"#
+}
+
+// A pointer at an @ffi.struct named like an imported module is a value, and `process.f.read()`
+// on it reaches the field place; past the scope that holds it, `process` is the module again.
+fn src_place_shadows() -> Str {
+    #"import std.process
+
+@ffi.struct(header: "sys/uio.h", name: "iovec")
+type IoVec { iov_base: Ptr[U8], iov_len: U64 }
+
+@trusted(audit: "probe")
+fn main() {
+    with ffi.scope() as s {
+        let process = s.alloc[IoVec]()
+        process.iov_len.write(5)
+        let q = process.iov_len.read()
+        io.println("{q}")
+    }
+    let k = process.SIGKILL.abs()
+    io.println("{k}")
+}
+"#
+}
+
+fn place_row(name: Str) -> Int { builtin_place_method_index(name).unwrap() }
+
+fn place_disagrees() -> Str {
+    "typecheck recorded the field place row `read` for a call whose receiver is no field reached through a pointer at an @ffi.struct"
+}
+
+test "a field place whose head access records the module role disagrees with lowering" {
+    with handler Diag {} {
+        let _ = probe("mh_place_planted", src_places())
+        agreement_checks_read("")
+        let n = rhs_of("n")
+        tc_head_role_plant(node_obj(n), Receiver.Module)
+        let _ = lower_expr(n)
+        let said = ice_count_exactly("LoweringRecordDisagrees", place_disagrees())
+        if said != 1 || ice_count() != 1 { io.println("FAIL: p.iov_len.read() with the module role: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a field place on a pointer named like a module builds, and a module head is no field place" {
+    with handler Diag {} {
+        let _ = probe("mh_place_guard", src_place_shadows())
+        agreement_checks_read("")
+        assert_text("role of process.iov_len", role_at(node_obj(rhs_of("q"))), "none")
+        assert_built("process.iov_len.read()", lower_expr(rhs_of("q")))
+        let k = rhs_of("k")
+        assert_text("role of process.SIGKILL", role_at(node_obj(k)), "Module")
+        tc_builtin_method_plant(k, place_row("read"))
+        let _ = lower_expr(k)
+        assert_eq(ice_count_exactly("LoweringRecordDisagrees", place_disagrees()), 1)
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a field place whose module head records no role disagrees with its spelling with the switch on" {
+    with handler Diag {} {
+        let _ = probe("mh_place_check", src_module_head_call())
+        agreement_checks_read("1")
+        let k = rhs_of("k")
+        tc_builtin_method_plant(k, place_row("read"))
+        tc_head_role_forget(node_obj(k))
+        let _ = lower_expr(k)
+        let said = ice_count_exactly("LoweringRecordDisagrees", "its head `process` names a module, but typecheck recorded no module role for this access")
+        if said != 1 { io.println("FAIL: process.SIGKILL.abs() as a place with no role: said {said} times, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count_exactly("LoweringRecordDisagrees", place_disagrees()), 1)
+        agreement_checks_read("")
+    }
+}
+
+test "module heads, aliases, shadowing locals and field places still run" {
+    let heads = compile_test_helpers.compile_and_run(src_heads(), "mh_heads_run")
+    if heads.exit_code != 0 { io.println("FAIL: heads run: {heads.out} {heads.err_out}") }
+    assert_eq(heads.exit_code, 0)
+    assert_text("heads output", heads.out, "3 3 4 8 SIGKILL 2 11 12\n")
+    let shadows = compile_test_helpers.compile_and_run(src_shadows(), "mh_shadows_run")
+    if shadows.exit_code != 0 { io.println("FAIL: shadows run: {shadows.out} {shadows.err_out}") }
+    assert_eq(shadows.exit_code, 0)
+    assert_text("shadows output", shadows.out, "3 6 4 14 3\n")
+    let places = compile_test_helpers.compile_and_run(src_place_shadows(), "mh_places_run")
+    if places.exit_code != 0 { io.println("FAIL: places run: {places.out} {places.err_out}") }
+    assert_eq(places.exit_code, 0)
+    assert_text("places output", places.out, "5\n9\n")
+    let plain = compile_test_helpers.compile_and_run(src_places(), "mh_plain_place_run")
+    assert_eq(plain.exit_code, 0)
+    assert_text("plain place output", plain.out, "4\n")
+}

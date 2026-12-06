@@ -59,7 +59,9 @@ The record has five slots. A node gets only the slots that apply to its kind
   a `List` or `io.println(..)`.
 
 For a read of a leaf of a module-level destructuring `let`, the declaration is
-the leaf pattern node, and lowering does not build that read yet.
+the leaf pattern node, and lowering does not build that read yet. This is also
+true for a `module.name` field access, so the declaration of a field access can
+be a leaf.
 
 An error that typecheck already reported is a fourth state. It is not an empty
 slot. Readers do not see it, because lowering does not run on a program with

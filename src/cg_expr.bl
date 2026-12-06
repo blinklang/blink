@@ -26,10 +26,10 @@ import compiler.{loaded_inputs}
 import typecheck.{
     TyKind, tk_name, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_tid_child_count, is_integer_type, type_bit_width, int_lit_node_digits,
     lookup_named_type, tc_head_decl_tid_at, tc_field_tid_at_instance, is_import_module_name,
-    tc_qualifier_to_module_or_self, tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_global_leaf_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_builtin_static_value_of, tc_type_str,
+    tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_global_leaf_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_builtin_static_value_of, tc_type_str,
     tc_prelude_carrier_of, tc_qualified_carrier, tc_enter_body_module, tc_leave_body_module, tc_raw_part_folded,
     TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid, tc_decl_of, Decl,
-    tc_call_kind, CallReach,
+    tc_call_kind, CallReach, tc_head_role, Receiver,
 }
 import layout.{
     LayoutRecord, Position, Slot, SlotForm, layout_of, binder_c_local_name, binder_is_celled, binder_node_of, carrier_member_layout,
@@ -711,25 +711,6 @@ fn x_check_decl(node: Int, name: Str, tid: Int, recorded: Option[Decl]) ! Diag.R
 
 fn x_is_local(name: Str) -> Bool {
     tid_of_binder(current_binder_scope(), name) >= 0
-}
-
-// The module-level `let` that `module` declares under `name`, or -1. The driver's registry
-// is the only list of them, so it is read rather than copied into a table here that could
-// fall behind it.
-//
-// The module is always named. A bare read does not come here: two modules may each declare
-// a private global of one spelling, and every one of them is a distinct C symbol, so a scan
-// by the name alone answers whichever the registry holds first rather than the one the
-// reader named. That question is name resolution's, and lower_ident reads its answer.
-fn x_global_decl(module: Str, name: Str) -> Int {
-    let decls = cg_reg_global_decls()
-    let mut i = 0
-    while i < decls.len() {
-        let decl = decls.get(i).unwrap()
-        if node_name(decl) == name && cg_reg_module_of(decl) == module { return decl }
-        i = i + 1
-    }
-    -1
 }
 
 // Name resolution already chose the declaration, but a global the registry does not hold
@@ -2130,13 +2111,22 @@ fn lower_field_access(node: Int) -> Int ! Diag.Report {
     x_check_variant_value(node, obj, records_variant)
     if records_variant { return x_variant_value(node) }
     let fn_decl = tc_fn_value_decl_node(node)
-    if fn_decl >= 0 { return lower_fn_value(node, fn_decl) }
+    if fn_decl >= 0 {
+        // The declaration builds `mod.f`, but its role is part of the record the check holds
+        // against the head.
+        let _ = x_records_module_head(node, obj)
+        return lower_fn_value(node, fn_decl)
+    }
     let method_trait = tc_method_value_trait(node)
     if !method_trait.is_empty() { return lower_method_value(node, method_trait) }
     if tc_derived_static_value_owner(node) >= 0 { return lower_derived_static_value(node) }
     let builtin_static = tc_builtin_static_value_of(node)
     if builtin_static != "" { return cg_eff_lower_builtin_static_value(node, builtin_static) }
-    if x_module_qualifier(obj) != "" { return lower_module_global(node, obj) }
+    if x_records_module_head(node, obj) { return lower_module_global(node) }
+    if x_records_module_global(node) {
+        cg_record_incomplete(node, "typecheck recorded the module global this access reads, but no module role for its head")
+        return -1
+    }
     let obj_tid = tid_of_node(obj)
     if obj_tid < 0 { return -1 }
     if x_kind(obj_tid) == TyKind.Tuple { return lower_tuple_index(node, obj, obj_tid) }
@@ -2155,36 +2145,53 @@ fn x_head_is_value(obj: Int) -> Bool {
     x_is_local(node_name(obj)) || tc_global_decl_node(obj) >= 0
 }
 
-// `mod.NAME` reads another module's global. The qualifier names a module, not a value, so
-// nothing reads a type for it. A binding of that name outranks the module, which is the
-// same rule name resolution applied when it typed the access. The answer is the module
-// key a declaration is filed under, because `import std.process` is written `process.` at
-// the use site and only typecheck's import map knows the two are the same module.
-fn x_module_qualifier(obj: Int) -> Str {
-    if node_kind(obj) != NodeKind.Ident { return "" }
-    let name = node_name(obj)
-    if x_is_local(name) { return "" }
-    if tc_global_decl_node(obj) >= 0 { return "" }
-    if is_import_module_name(name) == 0 { return "" }
-    tc_qualifier_to_module_or_self(name)
+// `mod.NAME` reads another module's global, or names its fn as a value. Typecheck gives the
+// access the module role where the head names a module that no binding hides.
+fn x_records_module_head(node: Int, obj: Int) -> Bool ! Diag.Report {
+    let recorded = tc_head_role(node) == Some(Receiver.Module)
+    x_check_module_head(node, obj, recorded)
+    recorded
 }
 
-fn lower_module_global(node: Int, obj: Int) -> Int ! Diag.Report {
+// Whether the access's decl is a module global, which only a module head reaches.
+fn x_records_module_global(node: Int) -> Bool ! State {
+    tc_module_global_decl(node).is_some() || tc_global_leaf_decl_node(node).is_some()
+}
+
+// `obj` is the head; `node` is the access whose role is `recorded`, and the report goes there.
+pub fn x_check_module_head(node: Int, obj: Int, recorded: Bool) ! State, Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let is_ident = node_kind(obj) == NodeKind.Ident
+    let name = if is_ident { node_name(obj) } else { "" }
+    // A binding of the module's name outranks the module, which is the rule name resolution
+    // applied when it typed the access.
+    let spelled = is_ident && !x_head_is_value(obj) && is_import_module_name(name) != 0
+    if recorded && !spelled {
+        let head = if is_ident { "its head `{name}`" } else { "its head" }
+        cg_record_disagrees(node, "typecheck recorded the module role for this access, but {head} is no module")
+    } else if !recorded && spelled {
+        cg_record_disagrees(node, "its head `{name}` names a module, but typecheck recorded no module role for this access")
+    }
+}
+
+fn lower_module_global(node: Int) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
-    let module = x_module_qualifier(obj)
-    let field = node_name(node)
-    let decl = match tc_module_global_decl(node) {
-        Some(d) => d
-        None => x_global_decl(module, field)
+    match tc_module_global_decl(node) {
+        Some(decl) => return x_global_read(tid, node, decl)
+        None => {}
     }
-    if decl < 0 {
-        diag_ice_at("ModuleGlobalNotBound", CODEGEN_STAGE_NOT_BUILT,
-            "module `{module}` has no global named `{field}` in the declaration registry", node,
-            "the driver must build the registries before a body that reads a module global is lowered")
-        return -1
+    match tc_global_leaf_decl_node(node) {
+        Some(leaf) => {
+            diag_ice_at("ModuleGlobalNotBound", CODEGEN_STAGE_NOT_BUILT,
+                "module `{cg_reg_module_of(leaf)}` has no global named `{node_name(node)}` in the declaration registry", node,
+                "the driver must build the registries before a body that reads a module global is lowered")
+            return -1
+        }
+        None => {}
     }
-    x_global_read(tid, node, decl)
+    cg_record_incomplete(node, "typecheck recorded the module role for this access, but no declaration for what it reads")
+    -1
 }
 
 // A read of the module-level `let` `decl` as a value of type `tid`. The C global exists only
