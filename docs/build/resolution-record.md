@@ -474,7 +474,7 @@ Each slot is one `Map` keyed by node (answer to question 1), held in
 
 | Slot | Storage | Writer |
 |---|---|---|
-| `decl` | read through `tc_decl_of(node) -> Option[Decl]` over `tc_call_decl`, `tc_local_binder.of_ident`, `tc_global_read_decl`, `tc_fn_value_decl`, `tc_intrinsic_calls` and `tc_local_binder.builtin_ctor` (question 3: the tables stay until step 3) | name pass, inference |
+| `decl` | read through `tc_decl_of(node) -> Option[Decl]` over `tc_call_decl`, `tc_local_binder.of_ident`, `tc_global_read_decl`, `tc_fn_value_decl`, `tc_intrinsic_calls`, `tc_local_binder.builtin_ctor` and `tc_local_binder.builtin_method`, the row index of a built-in method call or of an enum head's member named as a value (question 3: the tables stay until step 3) | name pass, inference |
 | `role` | `head_role: Map[Int, Receiver]` | inference, at the rung that decides how it reads the head |
 | `kind` | `call_kind: Map[Int, CallReach]` (question 5: `CallReach` is the enum) | inference, at the type stamp of each call, and again after the late std-method judge |
 | `self_target` | `self_target: Map[Int, Int]`, keyed by the `Self` head | the walk of an impl body |
@@ -540,7 +540,9 @@ that holds the method and its declaration derives the trait the record names.
 It allows `TraitImpl` (a dotted or late-filled call on the type), `TraitBound`
 (a call through a bound, at an instance) and `Derived` (`to_json`, which no
 trait declares yet). `Derived` stays only for such a member: `to_json`,
-`from_json` and the made enum members `to_int`, `to_str` and `from_str`.
+`from_json` and the made enum members `to_int` and `to_str`. An enum's
+`T.from_str`, as a call or named as a value, is `BuiltinMethod`: its `decl`
+holds the index of the head row `EnumFromStr`.
 
 **`TraitBound` at an instance.** The record is keyed by node, not by node and
 instance. A generic body is typed with a type parameter receiver, so the call

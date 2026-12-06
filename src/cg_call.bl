@@ -2209,16 +2209,23 @@ pub fn lower_fn_value(node: Int, decl: Int) -> Int ! State, Diag.Report {
 
 // A derived static named as a value (`P.from_json`, `Status.from_str`). No declaration
 // exists, so the value is a thunk with the body a direct call reaches: from_json forwards to
-// the reader the call names, read off the Result its Fn type answers, and from_str, which
-// has no C function, takes the variant tests a call inlines.
+// the reader the call names, read off the Result its Fn type answers, and from_str, built
+// from the enum head row typecheck recorded, takes the variant tests a call inlines.
 pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
     let decl = tc_derived_static_value_owner(node)
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let ret = child_tid(tid, Slot.Inner1)
-    // The two derived statics answer disjoint types: from_str an Option, from_json a Result.
-    let enum_tid = cc_str_backed_option_enum(ret)
-    if enum_tid >= 0 { return cg_eff_lower_derived_static_value(node, enum_tid) }
+    // The kind, not the name, says a row was recorded; a value of another kind has none.
+    if tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
+        return match tc_decl_of(node) {
+            Some(Decl.Builtin(i)) => match builtin_method_row(i) {
+                Some(row) => cc_lower_head_row_value(node, row, ret)
+                None => cc_row_index_unknown(node, i)
+            }
+            Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => cc_row_index_missing(node)
+        }
+    }
     let symbol = cc_derived_from_json_symbol(decl, ret)
     if symbol != "" { return cg_eff_lower_fn_value(node, -1, symbol, false) }
     diag_ice_stage_not_built("cg_call derived `{node_name(node_obj(node))}.{node_name(node)}` named as a value", node)
@@ -3042,29 +3049,48 @@ fn cc_lower_enum_from_str(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report
     cc_enum_from_str_of(node, tid_of_node(node), enum_tid, arg)
 }
 
-// `T.method(..)` through a type head, built from the row typecheck recorded. Only an enum's
-// head has rows, so a row written for a value or a field place was recorded for some other call.
+// `T.method(..)` through a type head, built from the row typecheck recorded.
 fn cc_lower_head_row(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    if !cc_head_row_builds_from_text(node, row, "call") { return -1 }
+    cc_lower_enum_from_str(node, row)
+}
+
+// `T.method` named as a value through a type head, built from the row typecheck recorded: a
+// thunk whose body is what a call inlines, for the enum the Option of its Fn type holds.
+fn cc_lower_head_row_value(node: Int, row: BuiltinMethodRow, ret: Int) -> Int ! State, Diag.Report {
+    if !cc_head_row_builds_from_text(node, row, "value") { return -1 }
+    let enum_tid = cc_str_backed_option_enum(ret)
+    if enum_tid < 0 {
+        cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a value it typed as no function to an Option of a str-backed enum")
+        return -1
+    }
+    cg_eff_lower_derived_static_value(node, enum_tid)
+}
+
+// Whether `row`, recorded for a call or a value through a type head, builds an enum from its
+// text, the one member a head has. Only an enum's head has rows, so a row written for a value
+// or a field place was recorded for some other node; that is reported here, naming `site`.
+fn cc_head_row_builds_from_text(node: Int, row: BuiltinMethodRow, site: Str) -> Bool ! Diag.Report {
     match row.recv {
         BuiltinRecv.EnumHead(_) => {}
         BuiltinRecv.Kind(k) => {
-            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} row `{row.name}` for a call through a type head")
-            return -1
+            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} row `{row.name}` for a {site} through a type head")
+            return false
         }
         BuiltinRecv.Enum(_) => {
-            cg_record_disagrees(node, "typecheck recorded the enum row `{row.name}`, which needs a value, for a call through the enum's type head")
-            return -1
+            cg_record_disagrees(node, "typecheck recorded the enum row `{row.name}`, which needs a value, for a {site} through the enum's type head")
+            return false
         }
         BuiltinRecv.PtrFieldPlace => {
-            cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a call through a type head")
-            return -1
+            cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a {site} through a type head")
+            return false
         }
     }
     match builtin_enum_op(row) {
-        Some(EnumOp.FromText) => cc_lower_enum_from_str(node, row)
+        Some(EnumOp.FromText) => true
         Some(EnumOp.Tag) | Some(EnumOp.Text) | None => {
             cg_record_disagrees(node, "the enum head row `{row.name}` builds no member a type head has")
-            -1
+            false
         }
     }
 }
@@ -4310,12 +4336,12 @@ fn cc_records_mirror_conversion(node: Int) -> Bool ! State {
 }
 
 fn cc_row_index_unknown(node: Int, i: Int) -> Int ! Diag.Report {
-    cg_record_incomplete(node, "typecheck recorded row {i} for this built-in method call, and the method table has no row {i}")
+    cg_record_incomplete(node, "typecheck recorded row {i} for this use of a built-in method, and the method table has no row {i}")
     -1
 }
 
 fn cc_row_index_missing(node: Int) -> Int ! Diag.Report {
-    cg_record_incomplete(node, "this built-in method call has a row in the method table, and typecheck recorded no row index for it")
+    cg_record_incomplete(node, "this use of a built-in method has a row in the method table, and typecheck recorded no row index for it")
     -1
 }
 

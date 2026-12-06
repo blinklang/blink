@@ -29744,7 +29744,8 @@ type LocalBinders {
     // apart from tc_intrinsic_calls, whose readers take every entry as an intrinsic form.
     builtin_ctor: Map[Int, Int]
     // The row of the built-in method table a built-in method call reaches, keyed by the
-    // MethodCall, so a later reader takes the row by index and never matches the name again.
+    // MethodCall, so a later reader takes the row by index and never matches the name again. An
+    // enum head's member named as a value has the row of its call, keyed by the FieldAccess.
     builtin_method: Map[Int, Int]
     // The type declaration each name of a written type resolves to, keyed by the TypeAnn node
     // that spells it: a written type holds one node per name, where its text holds several.
@@ -29808,8 +29809,13 @@ pub type Decl {
 pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if node < 0 { return None }
     let k = node_kind(node)
-    // A std trait method named as a value records its declaration as a call of it does.
+    // A std trait method named as a value records its declaration as a call of it does, and an
+    // enum head's built-in member named as a value records its row as a call of it does.
     if k == NodeKind.FieldAccess {
+        match tc_local_binder.builtin_method.get(node) {
+            Some(row) => return Some(Decl.Builtin(row))
+            None => {}
+        }
         let d = tc_call_decl_node(node)
         return if d >= 0 { Some(Decl.Node(d)) } else { None }
     }
@@ -29884,7 +29890,8 @@ pub fn tc_head_role_forget(node: Int) ! State {
     let _ = tc_local_binder.head_role.remove(node)
 }
 
-// The `kind` slot, written at the end of each walk of a call.
+// The `kind` slot, written at the end of each walk of a call, and for an enum head's member
+// named as a value.
 pub fn tc_call_kind(node: Int) -> Option[CallReach] ! State {
     tc_local_binder.call_kind.get(node)
 }
@@ -35050,6 +35057,19 @@ fn tc_type_path_fn_value(node: Int, obj_node: Int, qual: Str, name: Str) -> Opti
     tc_type_path_impl_value(node, obj_node, head, head_type, qual, name, owners)
 }
 
+// `T.from_str` named as a value is the member a call `T.from_str(s)` runs, so it records the
+// same row and kind. The caller passes only a made signature: a written fn of the name answers
+// as any fn value does.
+fn tc_note_enum_head_row_value(node: Int, td: Int) ! State {
+    match tc_enum_head_row(td, node_name(node)) {
+        Some(i) => {
+            tc_local_binder.builtin_method.insert(node, i)
+            tc_local_binder.call_kind.insert(node, CallReach.BuiltinMethod)
+        }
+        None => {}
+    }
+}
+
 // The type a bare head names, for the impls it holds: a built-in scalar such as `Float` has
 // no declaration for lookup_named_type to find, and its impls in lib/std match it by kind.
 fn tc_path_head_named_type(head: StaticHead) -> Int ! TypeCheck.Resolve, Diag.Report {
@@ -35066,7 +35086,10 @@ fn tc_type_path_own_value(node: Int, head: StaticHead, own: Int) -> Option[Int] 
     let decl = fs.decl
     if tc_fnsig_takes_receiver(fs) { return None }
     let derived = tc_derived_static_decl(own)
-    if derived >= 0 { tc_global_read_decl.insert(node, derived) }
+    if derived >= 0 {
+        tc_global_read_decl.insert(node, derived)
+        tc_note_enum_head_row_value(node, derived)
+    }
     if head.decl >= 0 && decl >= 0 && node_is_pub(decl) == 0 && !tc_same_module(node_module(decl), nr_current_module) {
         diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private function `{tc_decl_shown_name(decl)}` from another module", node, "mark the function as `pub` in its module")
         return Some(tc_error_recovery_tid())
@@ -49523,16 +49546,24 @@ fn tc_builtin_row_for(recv: Int, method: Str) -> BuiltinRowAnswer ! State {
     }
 }
 
-// The row a call `T.method(..)` through the type head of an enum runs, or None. The head must
-// name an enum of the row's shape, and the member must be the compiler's: a program trait that
-// gives the type a member of the name leaves no made signature, and its method answers instead.
+// The row a call `T.method(..)` through the type head of an enum runs, or None.
 fn tc_static_enum_head_row(node: Int) -> Option[Int] ! State {
     if node_kind(node) != NodeKind.MethodCall { return None }
     let owner = match tc_calls.static_owners.get(node) {
         Some(o) => o
         None => return None
     }
-    let method = node_method(node)
+    match tc_type_decl_nodes.get(owner) {
+        Some(td) => tc_enum_head_row(td, node_method(node))
+        None => None
+    }
+}
+
+// The row the member `method` of the type head of `td` runs, as a call or named as a value, or
+// None. The type must be an enum of the row's shape, and the member must be the compiler's: a
+// program trait that gives the type a member of the name leaves no made signature, and its
+// method answers instead.
+fn tc_enum_head_row(td: Int, method: Str) -> Option[Int] ! State {
     let i = match builtin_enum_head_method_index(method) {
         Some(i) => i
         None => return None
@@ -49542,10 +49573,6 @@ fn tc_static_enum_head_row(node: Int) -> Option[Int] ! State {
         BuiltinRecv.Enum(_) => return None
         BuiltinRecv.Kind(_) => return None
         BuiltinRecv.PtrFieldPlace => return None
-    }
-    let td = match tc_type_decl_nodes.get(owner) {
-        Some(d) => d
-        None => return None
     }
     if tc_made_sig(td, method) < 0 { return None }
     let ttid = tc_decl_tid(td)
