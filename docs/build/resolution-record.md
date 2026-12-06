@@ -242,9 +242,9 @@ binders of the impl.
 
 **Writer.** The name pass, in the walk of an impl body.
 
-**Readers.** typecheck after the name pass, mono, lowering
-(`tc_head_decl_tid_at`, `src/typecheck.bl:15106`, has one read in
-`src/cg_expr.bl`, `:2133`).
+**Readers.** typecheck after the name pass and mono. Lowering builds `Self.V`
+from the variant declaration the access records, and reads the `Self` target
+(`tc_head_decl_tid_at`) only in the agreement check `x_check_variant_value`.
 
 **Replaces.** `self_heads` (keyed by the `obj` node) and the `Self` entries in
 `static_owners` (keyed by the call node, written at `src/typecheck.bl:15120`),
@@ -265,6 +265,7 @@ target.
 | call `f(..)` | yes | | yes | yes when generic | |
 | method call `o.m(..)` | yes | yes | yes | yes when generic or through an impl with binders | |
 | method read `o.m` / `T.m` as a value | yes | yes | yes | yes when generic | |
+| payload-free variant as a value (`Colour.Red`, `Self.Red`) | yes | | yes (`Variant`) | | |
 | pattern head (variant, `Self.V`) | yes | | | | yes when `Self` |
 
 Names in type annotations, trait references, effect references, patterns
@@ -399,7 +400,7 @@ Each per-node table today, and the slot that replaces it.
 
 | Table today | Key | Value | Slot |
 |---|---|---|---|
-| `tc_call_decl` | call node | decl node | `decl` |
+| `tc_call_decl` | call node, a std trait method or payload-free variant read as a value | decl node | `decl` |
 | `tc_global_read_decl` | ident / field / call-through-value node | decl node | `decl` |
 | `tc_local_binder` | ident node | binder node | `decl` |
 | `tc_intrinsic_calls` | call node | intrinsic number | `kind` |
@@ -474,7 +475,7 @@ Each slot is one `Map` keyed by node (answer to question 1), held in
 
 | Slot | Storage | Writer |
 |---|---|---|
-| `decl` | read through `tc_decl_of(node) -> Option[Decl]` over `tc_call_decl`, `tc_local_binder.of_ident`, `tc_global_read_decl`, `tc_fn_value_decl`, `tc_intrinsic_calls`, `tc_local_binder.builtin_ctor` and `tc_local_binder.builtin_method`, the row index of a built-in method call or of an enum head's member named as a value (question 3: the tables stay until step 3) | name pass, inference |
+| `decl` | read through `tc_decl_of(node) -> Option[Decl]` over `tc_call_decl`, `tc_local_binder.of_ident`, `tc_global_read_decl`, `tc_fn_value_decl`, `tc_intrinsic_calls`, `tc_local_binder.builtin_ctor` and `tc_local_binder.builtin_method`, the row index of a built-in method call or of an enum head's member named as a value; a payload-free variant read as a value has its variant in `tc_call_decl` (question 3: the tables stay until step 3) | name pass, inference |
 | `role` | `head_role: Map[Int, Receiver]` | inference, at the rung that decides how it reads the head |
 | `kind` | `call_kind: Map[Int, CallReach]` (question 5: `CallReach` is the enum) | inference, at the type stamp of each call, and again after the late std-method judge |
 | `self_target` | `self_target: Map[Int, Int]`, keyed by the `Self` head | the walk of an impl body |
@@ -584,8 +585,14 @@ this exception.
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
   at that node. Lowering builds a method call by its `role`, so a method call
   with no role is `CallRecordIncomplete` with the switch off too. The same
-  holds for three more reads that build by the record. A bare call past the
-  `Fn` rung builds a variant by its `kind` and its `decl`. A namespace head
+  holds for four more reads that build by the record. A bare call past the
+  `Fn` rung builds a variant by its `kind` and its `decl`. A field access
+  that reads a payload-free variant (`Colour.Red`, `Self.Red`) builds it by
+  its `decl` when either slot says variant, and needs both: no `Variant` kind
+  or no `decl` is `CallRecordIncomplete`, and a `decl` that is no variant of
+  the enum the access is typed at is `LoweringRecordDisagrees`. With the
+  switch on, `x_check_variant_value` reads the variant off the spelled head,
+  on both paths, and reports a variant the record lacks or names otherwise. A namespace head
   (`env.args()`) builds an op only for a `kind` the `NamespaceCall` arm
   takes; another kind is `LoweringRecordDisagrees`. A module call under that
   name has the role `Module` and never reaches it, so `is_intrinsic_method`

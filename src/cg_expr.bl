@@ -29,6 +29,7 @@ import typecheck.{
     tc_qualifier_to_module_or_self, tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_global_leaf_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_builtin_static_value_of, tc_type_str,
     tc_prelude_carrier_of, tc_qualified_carrier, tc_enter_body_module, tc_leave_body_module, tc_raw_part_folded,
     TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid, tc_decl_of, Decl,
+    tc_call_kind, CallReach,
 }
 import layout.{
     LayoutRecord, Position, Slot, SlotForm, layout_of, binder_c_local_name, binder_is_celled, binder_node_of, carrier_member_layout,
@@ -2125,7 +2126,9 @@ fn lower_field_access(node: Int) -> Int ! Diag.Report {
     if x_names_carrier_type(obj, variant) && cg_expr_builds_carrier(node, variant) {
         return cg_expr_lower_carrier_ctor(node, variant)
     }
-    if x_variant_of(node, obj) >= 0 { return x_variant_const(node, obj) }
+    let records_variant = x_records_variant(node)
+    x_check_variant_value(node, obj, records_variant)
+    if records_variant { return x_variant_value(node) }
     let fn_decl = tc_fn_value_decl_node(node)
     if fn_decl >= 0 { return lower_fn_value(node, fn_decl) }
     let method_trait = tc_method_value_trait(node)
@@ -2199,21 +2202,88 @@ pub fn x_global_read(tid: Int, node: Int, decl: Int) -> Int ! State, Diag.Report
     ir_global_ref(tid, node, rec.c_spelling, c_global_name(decl), rec.slot_form)
 }
 
-// `Colour.Red` names a variant, not a field: the object is a type name and has no value.
-// The answer is the variant's own declaration node, or -1 when the object is a value.
-fn x_variant_of(node: Int, obj: Int) -> Int {
-    if node_kind(obj) != NodeKind.Ident { return -1 }
-    if node_str_val(obj) != "" { return -1 }
-    if x_head_is_value(obj) { return -1 }
-    let named = tc_head_decl_tid_at(obj)
-    if named < 0 { return -1 }
-    let decl = tc_tid_decl_node(named)
-    if decl < 0 { return -1 }
-    x_variant_decl(decl, node_name(node))
+// Either slot says the access reads a payload-free variant. A record that lost the other one
+// takes the variant arm all the same, so the loss is reported there and the access is not read
+// as a field.
+fn x_records_variant(node: Int) -> Bool ! State {
+    if tc_call_kind(node) == Some(CallReach.Variant) { return true }
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => node_kind(d) == NodeKind.TypeVariant
+        _ => false
+    }
 }
 
-fn x_variant_const(node: Int, obj: Int) -> Int ! Diag.Report {
-    x_variant_from_decl(node, x_variant_of(node, obj))
+// `Colour.Red`, `Self.Red`: the variant the record names, whatever head the spelling reads.
+fn x_variant_value(node: Int) -> Int ! Diag.Report {
+    if tc_call_kind(node) != Some(CallReach.Variant) {
+        cg_record_incomplete(node, "typecheck recorded a variant for this value, but not the variant kind")
+        return -1
+    }
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => x_variant_value_of_decl(node, d)
+        Some(_) => {
+            cg_record_disagrees(node, "typecheck recorded the variant kind for this value, but a declaration that is no variant")
+            -1
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded the variant kind for this value, but no declaration")
+            -1
+        }
+    }
+}
+
+fn x_variant_value_of_decl(node: Int, d: Int) -> Int ! Diag.Report {
+    if node_kind(d) != NodeKind.TypeVariant {
+        cg_record_disagrees(node, "typecheck recorded the variant kind for this value at `{node_name(d)}`, which is no variant")
+        return -1
+    }
+    let tid = tid_of_node(node)
+    if tid < 0 { return -1 }
+    if !x_enum_declares(tid, d) {
+        cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this value, but typed it at {tc_type_str(tid)}, which does not declare it")
+        return -1
+    }
+    x_variant_from_decl(node, d)
+}
+
+// By node, not by name: two enums may each declare a variant of one spelling.
+fn x_enum_declares(tid: Int, vd: Int) -> Bool {
+    if x_kind(tid) != TyKind.Enum { return false }
+    let decl = tc_tid_decl_node(tid)
+    if decl < 0 { return false }
+    let vs = node_fields(decl)
+    if vs == -1 { return false }
+    for i in 0..sublist_length(vs) {
+        if sublist_get(vs, i) == vd { return true }
+    }
+    false
+}
+
+// The spelling and the record each say whether a field access reads a payload-free variant, and
+// which. Checked on both paths, so a read that typecheck left unrecorded shows here too. The
+// spelling reads `Colour.Red` as a variant when its object is a type name, which has no value.
+fn x_check_variant_value(node: Int, obj: Int, recorded: Bool) ! Diag.Report {
+    if !compiler_gates.agreement_checks { return }
+    let heads_type = node_kind(obj) == NodeKind.Ident && node_str_val(obj) == "" && !x_head_is_value(obj)
+    let named = if heads_type { tc_head_decl_tid_at(obj) } else { -1 }
+    let enum_decl = if named >= 0 { tc_tid_decl_node(named) } else { -1 }
+    let spelled = if enum_decl >= 0 { x_variant_decl(enum_decl, node_name(node)) } else { -1 }
+    if !recorded {
+        if spelled >= 0 {
+            cg_record_disagrees(node, "lowering reads this access as the variant `{node_name(spelled)}`, but typecheck recorded no variant for it")
+        }
+        return
+    }
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => {
+            if spelled < 0 {
+                cg_record_disagrees(node, "typecheck recorded the variant at node {d} for this value, but its spelling reads no variant")
+            } else if d != spelled {
+                cg_record_disagrees(node, "typecheck recorded the variant at node {d} for this value, but its spelling reads the declaration at node {spelled}")
+            }
+        }
+        _ => {}
+    }
 }
 
 // Builds a payload-less variant value from its declaration node. `Colour.Red` and a bare

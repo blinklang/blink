@@ -1,0 +1,288 @@
+// A payload-free variant read as a value (`Colour.Red`, `Self.Red`) records the variant kind and
+// the variant's declaration, as a variant call does. Lowering builds the value from the
+// declaration the record names, not from the head it reads off the spelling. Each row plants a
+// record whose spelling reads another way and shows lowering took the record, or forgets the
+// declaration and shows the report for it.
+
+import lower_test_helpers.{probe, rhs_of, spelled_shape, assert_ice_saying, ice_count, ice_count_exactly, last_ice_message}
+import cg_expr.{lower_expr}
+import parser.{node_count, node_kind, node_name, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, tc_call_decl_plant, tc_call_decl_forget, tc_call_kind_forget, Decl}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_colour() -> Str {
+    #"type Colour {
+    Red
+    Blue
+    Green(Int)
+}
+
+type Plain {
+    Up
+    Down
+}
+
+type Hue = Colour
+
+trait Pick {
+    fn pick() -> Self
+}
+
+impl Pick for Colour {
+    fn pick() -> Self {
+        let s = Self.Red
+        s
+    }
+}
+
+fn main() {
+    let a = Colour.Red
+    let p = Plain.Up
+    let h = Hue.Red
+    let o = Ordering.Less
+    let b = Colour.pick()
+    let _keep = [a, b, h, Colour.Blue, Colour.Green(1)]
+    let _keep2 = [p, Plain.Down]
+    let _keep3 = [o]
+}
+"#
+}
+
+fn node_of(kind: NodeKind, name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == kind && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no {name} node in the probe")
+    assert(false)
+    -1
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => if node_kind(d) == NodeKind.TypeVariant { "variant {node_name(d)}" } else { "node {node_name(d)}" }
+        Some(Decl.Binder(_)) => "binder"
+        Some(Decl.Builtin(_)) => "builtin"
+        None => "none"
+    }
+}
+
+fn assert_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn assert_built(label: Str, id: Int, want: Str) ! IO.Print {
+    if id < 0 || ice_count() != 0 { io.println("FAIL: {label}: {id}, {last_ice_message()}") }
+    assert(id >= 0)
+    assert_eq(ice_count(), 0)
+    assert_text(label, spelled_shape(id), want)
+}
+
+test "a unit variant value records the variant kind and its declaration" {
+    with handler Diag {} {
+        let _ = probe("uv_record", src_colour())
+        for n in ["a", "s", "p", "h", "o"] {
+            assert_text("kind of {n}", kind_at(rhs_of(n)), "Variant")
+        }
+        assert_text("decl of Colour.Red", decl_at(rhs_of("a")), "variant Red")
+        assert_text("decl of Self.Red", decl_at(rhs_of("s")), "variant Red")
+        assert_text("decl of Plain.Up", decl_at(rhs_of("p")), "variant Up")
+        assert_text("decl of Hue.Red", decl_at(rhs_of("h")), "variant Red")
+        assert_text("decl of Ordering.Less", decl_at(rhs_of("o")), "variant Less")
+        assert(tc_decl_of(rhs_of("h")) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Red"))))
+        assert(tc_decl_of(rhs_of("a")) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Red"))))
+        assert(tc_decl_of(rhs_of("s")) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Red"))))
+    }
+}
+
+test "a unit variant value builds the variant its record names, not the one it spells" {
+    with handler Diag {} {
+        let _ = probe("uv_follows", src_colour())
+        tc_call_decl_plant(rhs_of("a"), node_of(NodeKind.TypeVariant, "Blue"))
+        assert_built("Colour.Red recorded as Blue", lower_expr(rhs_of("a")),
+            "EnumNew[blink_4Colour]:(Const[int64_t]:blink_4Colour_Blue_TAG() )")
+        tc_call_decl_plant(rhs_of("s"), node_of(NodeKind.TypeVariant, "Blue"))
+        assert_built("Self.Red recorded as Blue", lower_expr(rhs_of("s")),
+            "EnumNew[blink_4Colour]:(Const[int64_t]:blink_4Colour_Blue_TAG() )")
+        tc_call_decl_plant(rhs_of("p"), node_of(NodeKind.TypeVariant, "Down"))
+        assert_built("Plain.Up recorded as Down", lower_expr(rhs_of("p")), "Const[blink_4Plain]:blink_4Plain_Down()")
+    }
+}
+
+test "a unit variant value whose record names another enum's variant disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("uv_other_enum", src_colour())
+        agreement_checks_read("")
+        tc_call_decl_plant(rhs_of("a"), node_of(NodeKind.TypeVariant, "Down"))
+        assert_ice_saying("Colour.Red recorded as Down", lower_expr(rhs_of("a")), "LoweringRecordDisagrees", "which does not declare it")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a unit variant value whose record names no variant disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("uv_not_variant", src_colour())
+        agreement_checks_read("")
+        tc_call_decl_plant(rhs_of("a"), node_of(NodeKind.TypeDef, "Plain"))
+        assert_ice_saying("Colour.Red recorded at an enum", lower_expr(rhs_of("a")), "LoweringRecordDisagrees", "which is no variant")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a unit variant value with no declaration is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("uv_no_decl", src_colour())
+        agreement_checks_read("")
+        tc_call_decl_forget(rhs_of("s"))
+        assert_ice_saying("Self.Red with no declaration", lower_expr(rhs_of("s")), "CallRecordIncomplete", "no declaration")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a unit variant value with a declaration and no kind is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("uv_no_kind", src_colour())
+        agreement_checks_read("")
+        tc_call_kind_forget(rhs_of("a"))
+        assert_ice_saying("Colour.Red with no kind", lower_expr(rhs_of("a")), "CallRecordIncomplete", "not the variant kind")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a unit variant value whose record and spelling agree builds with the switch on" {
+    with handler Diag {} {
+        let _ = probe("uv_check_agrees", src_colour())
+        agreement_checks_read("1")
+        for n in ["a", "s", "p", "h", "o"] {
+            let id = lower_expr(rhs_of(n))
+            if id < 0 || ice_count() != 0 { io.println("FAIL: {n} with the switch on: {id}, {last_ice_message()}") }
+            assert(id >= 0)
+        }
+        assert_eq(ice_count(), 0)
+        agreement_checks_read("")
+    }
+}
+
+test "a unit variant value whose record and spelling name two variants disagrees with the switch on" {
+    with handler Diag {} {
+        let _ = probe("uv_check_differs", src_colour())
+        agreement_checks_read("1")
+        tc_call_decl_plant(rhs_of("a"), node_of(NodeKind.TypeVariant, "Blue"))
+        let blue = node_of(NodeKind.TypeVariant, "Blue")
+        let red = node_of(NodeKind.TypeVariant, "Red")
+        let id = lower_expr(rhs_of("a"))
+        let said = ice_count_exactly("LoweringRecordDisagrees", "typecheck recorded the variant at node {blue} for this value, but its spelling reads the declaration at node {red}")
+        if said != 1 || ice_count() != 1 { io.println("FAIL: check on Colour.Red recorded as Blue: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+        assert_text("built from the record", spelled_shape(id), "EnumNew[blink_4Colour]:(Const[int64_t]:blink_4Colour_Blue_TAG() )")
+        agreement_checks_read("")
+    }
+}
+
+test "a unit variant value with no record disagrees with its spelling with the switch on" {
+    with handler Diag {} {
+        let _ = probe("uv_check_unrecorded", src_colour())
+        agreement_checks_read("1")
+        tc_call_decl_forget(rhs_of("p"))
+        tc_call_kind_forget(rhs_of("p"))
+        // With no record the access falls through to the field arms, which refuse it too.
+        let _ = lower_expr(rhs_of("p"))
+        let said = ice_count_exactly("LoweringRecordDisagrees", "lowering reads this access as the variant `Up`, but typecheck recorded no variant for it")
+        if said != 1 { io.println("FAIL: Plain.Up with no record: said {said} times, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        agreement_checks_read("")
+    }
+}
+
+fn src_run() -> Str {
+    #"type Colour {
+    Red
+    Blue
+    Green(Int)
+}
+
+type Plain {
+    Up
+    Down
+}
+
+type Maybe[T] {
+    Nothing
+    Just(T)
+}
+
+trait Pick {
+    fn pick() -> Self
+}
+
+impl Pick for Colour {
+    fn pick() -> Self { Self.Blue }
+}
+
+impl[T] Pick for Maybe[T] {
+    fn pick() -> Self { Self.Nothing }
+}
+
+type Hue = Colour
+
+fn name(c: Colour) -> Str {
+    match c {
+        Colour.Red => "red"
+        Colour.Blue => "blue"
+        Colour.Green(n) => "green {n}"
+    }
+}
+
+fn shade(on: Bool) -> Colour {
+    match on {
+        true => Colour.Red
+        false => Colour.Green(7)
+    }
+}
+
+fn main() {
+    let cs = [Colour.Red, Colour.pick(), Colour.Green(2), shade(true), shade(false)]
+    let names = cs.map(fn(c) { name(c) })
+    io.println(names.join(","))
+    let ps = [Plain.Up, Plain.Down]
+    io.println("{ps.get(0).unwrap() == Plain.Up} {ps.get(1).unwrap() == Plain.Up} {Plain.Down != Plain.Up}")
+    let m: Maybe[Int] = Maybe.Nothing
+    let j: Maybe[Str] = Maybe.Just("x")
+    let ms: List[Maybe[Int]] = [Maybe.Nothing, Maybe.Just(3)]
+    let said = match m {
+        Maybe.Nothing => "nothing"
+        Maybe.Just(n) => "just {n}"
+    }
+    let js = match j {
+        Maybe.Nothing => "nothing"
+        Maybe.Just(s) => "just {s}"
+    }
+    let mp: Maybe[Int] = Maybe.pick()
+    let picked = match mp {
+        Maybe.Nothing => "nothing"
+        Maybe.Just(n) => "just {n}"
+    }
+    io.println("{said} {js} {ms.len()} {picked}")
+    io.println("{Hue.Red == Colour.Red} {Hue.Blue == Colour.Red} {Ordering.Less == Ordering.Less} {Ordering.Less == Ordering.Greater}")
+}
+"#
+}
+
+test "a unit variant value builds and runs in a match arm, a list, a comparison, a generic enum and through an alias" {
+    let run = compile_test_helpers.compile_and_run(src_run(), "unit_variant_value_run")
+    assert_eq(run.exit_code, 0)
+    assert_text("output", run.out, "red,blue,green 2,red,green 7\ntrue false true\nnothing just x 2 nothing\ntrue false true false\n")
+}
