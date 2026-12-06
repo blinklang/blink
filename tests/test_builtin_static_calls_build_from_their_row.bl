@@ -1,0 +1,252 @@
+// A static call through the head of a type the compiler provides (`Bytes.new()`,
+// `StringBuilder.with_capacity(8)`, `List.new()`, `Map.new()`, `Float.from_bits(b)`,
+// `Char.from_code_point(n)`, ...) names a row of the built-in method table whose receiver is
+// that type's head. Typecheck records the row, and lowering builds the call from the row the
+// record names, not from the owner and method spelling. Each row below plants another row,
+// forgets the row, or plants a row no head arm takes, and shows what lowering then does.
+
+import lower_test_helpers.{probe, probe_but, rhs_of, assert_ice_saying, ice_count, last_ice_message}
+import cg_call.{lower_call}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, tc_builtin_method_plant, tc_builtin_method_forget, TyKind}
+import builtin_methods.{builtin_method_row, builtin_method_index, builtin_recv_name}
+import ir.{ir_c_name}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_heads() -> Str {
+    #"fn main() {
+    let sb = StringBuilder.new()
+    let sc = StringBuilder.with_capacity(8)
+    let b = Bytes.new()
+    let z = Bytes.zeroed(3)
+    let fs = Bytes.from_str("hi")
+    let l: List[Int] = List.new()
+    let lc: List[Int] = List.with_capacity(4)
+    let m: Map[Str, Int] = Map.new()
+    let s: Set[Int] = Set.new()
+    let f = Float.from_bits(4607182418800017408)
+    let g = F32.from_bits(1065353216.to_u32())
+    let c = Char.from_code_point(65)
+    sb.write("a")
+    sc.write("bc")
+    io.println("{sb.to_str()} {sc.to_str()} {b.len()} {z.len()} {fs.len()} {l.len()} {lc.len()} {m.len()} {s.len()} {f} {g.to_float()} {c.unwrap()}")
+}
+"#
+}
+
+// The index of the row written for `recv.name`, as builtin_recv_name spells the receiver.
+fn row_index(recv: Str, name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    loop {
+        match builtin_method_row(i) {
+            Some(row) => {
+                if builtin_recv_name(row.recv) == recv && row.name == name { return i }
+            }
+            None => break
+        }
+        i = i + 1
+    }
+    io.println("FAIL: the method table has no row `{recv}.{name}`")
+    assert(false)
+    -1
+}
+
+fn row_named_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Builtin(i)) => match builtin_method_row(i) {
+            Some(row) => "{builtin_recv_name(row.recv)}.{row.name}"
+            None => "no row {i}"
+        }
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+// The call lowered clean and calls a C function whose name has `part` in it.
+fn assert_calls(label: Str, got: Int, part: Str) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+    let name = ir_c_name(got)
+    if !name.contains(part) { io.println("FAIL: {label}: calls `{name}`, which does not name `{part}`") }
+    assert(name.contains(part))
+}
+
+fn assert_records(local: Str, row: Str) ! IO.Print {
+    let call = rhs_of(local)
+    assert_eq_text("{local} kind", kind_at(call), "BuiltinMethod")
+    assert_eq_text("{local} decl", row_named_at(call), row)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "each built-in static call records its type head's row and is a built-in method call" {
+    with handler Diag {} {
+        probe("bsc_record", src_heads())
+        assert_records("sb", "StringBuilderHead.new")
+        assert_records("sc", "StringBuilderHead.with_capacity")
+        assert_records("b", "BytesHead.new")
+        assert_records("z", "BytesHead.zeroed")
+        assert_records("fs", "BytesHead.from_str")
+        assert_records("l", "ListHead.new")
+        assert_records("lc", "ListHead.with_capacity")
+        assert_records("m", "MapHead.new")
+        assert_records("s", "SetHead.new")
+        assert_records("f", "FloatHead.from_bits")
+        assert_records("g", "F32Head.from_bits")
+        assert_records("c", "CharHead.from_code_point")
+    }
+}
+
+// ── A planted row is what lowering builds ───────────────────────────────
+
+test "a Bytes constructor builds the runtime function of the Bytes row its record names" {
+    with handler Diag {} {
+        probe("bsc_bytes_follows", src_heads())
+        agreement_checks_read("")
+        let z = rhs_of("z")
+        tc_builtin_method_plant(z, row_index("BytesHead", "from_str"))
+        assert_calls("Bytes.zeroed(3) recorded as Bytes.from_str", lower_call(z), "bytes_from_str")
+        let fs = rhs_of("fs")
+        tc_builtin_method_plant(fs, row_index("BytesHead", "zeroed"))
+        assert_calls("Bytes.from_str(s) recorded as Bytes.zeroed", lower_call(fs), "bytes_zeroed")
+    }
+}
+
+// A row of one type's head names the type its call answers, so a call typed as another type
+// was given a row recorded for some other call.
+test "a head row of another type than the call answers disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [
+            ("sb", "BytesHead", "new", "Bytes"),
+            ("lc", "BytesHead", "zeroed", "Bytes"),
+            ("l", "MapHead", "new", "Map"),
+            ("m", "SetHead", "new", "Set"),
+            ("f", "F32Head", "from_bits", "F32"),
+            ("g", "FloatHead", "from_bits", "Float"),
+            ("c", "FloatHead", "from_bits", "Float"),
+            ("z", "StringBuilderHead", "with_capacity", "StringBuilder"),
+        ]
+        for p in plants {
+            let (local, recv, name, said) = p
+            probe("bsc_other_head_{local}", src_heads())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_method_plant(call, row_index(recv, name))
+            assert_ice_saying("{local} recorded as {recv}.{name}", lower_call(call), "LoweringRecordDisagrees", said)
+        }
+    }
+}
+
+// ── A forgotten row ─────────────────────────────────────────────────────
+
+test "a built-in static call whose row was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["sb", "b", "l", "lc", "m", "f", "c"] {
+            probe("bsc_forgotten_{local}", src_heads())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_method_forget(call)
+            assert_ice_saying("{local} with no row", lower_call(call), "CallRecordIncomplete", "recorded no row index")
+        }
+    }
+}
+
+// ── A row no head arm takes ─────────────────────────────────────────────
+
+test "a built-in static call recorded at a value's row disagrees with the switch off" {
+    with handler Diag {} {
+        let value_row = builtin_method_index(TyKind.Bytes, "len").unwrap()
+        for local in ["sb", "b", "l", "lc", "m", "f", "c"] {
+            probe("bsc_value_row_{local}", src_heads())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_builtin_method_plant(call, value_row)
+            assert_ice_saying("{local} recorded as Bytes.len", lower_call(call), "LoweringRecordDisagrees", "len")
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "each built-in static call still runs and prints the same" {
+    let run = compile_test_helpers.compile_and_run(src_heads(), "bsc_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "a bc 0 3 2 0 0 0 0 1.0 1.0 A\n")
+}
+
+// Typecheck answers these heads before any declaration, so a program function that spells the
+// same C-style name is a function of its own and does not take the call over.
+test "a program function spelled like a head constructor does not take the call over" {
+    let src = "fn Bytes_new() -> Int \{ 7 }\n\nfn main() \{\n    let b = Bytes.new()\n    io.println(\"\{b.len()} \{Bytes_new()}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bsc_spelled_like_head")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "0 7\n")
+}
+
+// A program type's `new` and `with_capacity` share their names with the head rows, so each must
+// still reach the function its record names and not a head row.
+test "a program type's static new and with_capacity still build their own functions" {
+    let src = "trait Make \{\n    fn new(v: Int) -> Self\n}\n\ntype Widget \{\n    v: Int\n}\n\nimpl Make for Widget \{\n    fn new(v: Int) -> Self \{\n        Widget \{ v: v }\n    }\n}\n\nfn Widget.with_capacity(n: Int) -> Widget \{\n    Widget \{ v: n * 2 }\n}\n\nfn main() \{\n    let w = Widget.new(4)\n    let c = Widget.with_capacity(5)\n    io.println(\"\{w.v} \{c.v}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bsc_user_impl_new")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "4 10\n")
+}
+
+fn src_ambiguous_new() -> Str {
+    #"trait Alpha {
+    fn new() -> Self
+}
+
+trait Beta {
+    fn new() -> Self
+}
+
+type Widget {
+    v: Int
+}
+
+impl Alpha for Widget {
+    fn new() -> Self {
+        Widget { v: 1 }
+    }
+}
+
+impl Beta for Widget {
+    fn new() -> Self {
+        Widget { v: 2 }
+    }
+}
+
+fn main() {
+    let w = Widget.new()
+    let _keep = w.v
+}
+"#
+}
+
+// The ambiguity is the fault the program has, so it is reported before the missing head row a
+// `new` with no record would otherwise read as.
+test "a static new two impls both declare refuses as ambiguous, not as a missing row" {
+    with handler Diag {} {
+        probe_but("bsc_ambiguous_new", src_ambiguous_new(), "AmbiguousMethodCall")
+        assert_ice_saying("Widget.new", lower_call(rhs_of("w")),
+            "StaticImplAmbiguous",
+            "more than one impl over `Widget` declares `new` and the argument names neither")
+    }
+}

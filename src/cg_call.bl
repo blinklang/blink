@@ -26,10 +26,10 @@ import parser.{
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index}
+import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, HeadOp}
 import typecheck.{
     TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
-    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
+    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
@@ -1855,7 +1855,7 @@ fn lower_builtin_free_call(node: Int, name: Str) -> Int ! Diag.Report {
     if cc_is_assert_family(name) { return cc_assert_not_lowered(node, name) }
     let answer = tid_of_node(node)
     if answer < 0 { return cc_no_such_callee(node) }
-    let ctor = cc_runtime_ctor(cc_kind(answer), "new")
+    let ctor = cc_head_runtime_ctor(cc_kind(answer), "new")
     if ctor.symbol != "" {
         let given = sublist_length(node_args(node))
         if given != ctor.arity { return cc_ctor_arity_wrong(node, name, "new", ctor.arity, given) }
@@ -2375,7 +2375,7 @@ fn cc_builtin_static_of(span: Int, key: Str, ret: Int, params: List[Int]) -> Int
     } else if key == "F32.from_bits" {
         CtorRow { symbol: c_runtime_helper("f32_from_bits"), arity: 1 }
     } else {
-        cc_runtime_ctor(cc_kind(ret), key.split(".").get(1) ?? "")
+        cc_head_runtime_ctor(cc_kind(ret), key.split(".").get(1) ?? "")
     }
     if ctor.symbol == "" || ctor.arity != params.len() {
         diag_ice_stage_not_built("cg_call body of the built-in static `{key}` named as a value", span)
@@ -3051,8 +3051,59 @@ fn cc_lower_enum_from_str(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report
 
 // `T.method(..)` through a type head, built from the row typecheck recorded.
 fn cc_lower_head_row(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    match row.recv {
+        BuiltinRecv.KindHead(k) => return cc_lower_kind_head_row(node, k, row)
+        BuiltinRecv.EnumHead(_) | BuiltinRecv.Kind(_) | BuiltinRecv.Enum(_) | BuiltinRecv.PtrFieldPlace => {}
+    }
     if !cc_head_row_builds_from_text(node, row, "call") { return -1 }
     cc_lower_enum_from_str(node, row)
+}
+
+// `Bytes.new()` and the other members of a built-in type's head, built from the row typecheck
+// recorded.
+fn cc_lower_kind_head_row(node: Int, head: TyKind, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    let args = node_args(node)
+    let given = if args == -1 { 0 } else { sublist_length(args) }
+    if given != row.arity { return cc_ctor_arity_wrong(node, tk_name(head), row.name, row.arity, given) }
+    let answer = tid_of_node(node)
+    if answer < 0 { return -1 }
+    match row.lower {
+        BuiltinLower.Runtime(sym) => {
+            if !cc_head_answers(node, head, answer, row) { return -1 }
+            cc_build_call(node, c_runtime_helper(sym), NO_RECEIVER, CallForm.Runtime, false)
+        }
+        BuiltinLower.ByHand(op) => cc_lower_kind_head_hand(node, head, answer, row, op)
+        BuiltinLower.StdFn(_, _) | BuiltinLower.StdGeneric(_, _) | BuiltinLower.StdImpl(_, _) => cc_head_row_builds_nothing(node, head, row)
+    }
+}
+
+fn cc_lower_kind_head_hand(node: Int, head: TyKind, answer: Int, row: BuiltinMethodRow, op: BuiltinHand) -> Int ! Diag.Report {
+    match op {
+        BuiltinHand.HeadBuild(h) => match h {
+            // Its answer is a Result, so the kind check below cannot hold for it.
+            HeadOp.FromCodePoint => cc_char_from_code_point(node, row)
+            HeadOp.EmptyContainer => if cc_head_answers(node, head, answer, row) { cc_container_new(node, head) } else { -1 }
+            HeadOp.SizedList => if cc_head_answers(node, head, answer, row) { cc_build_call(node, cc_list_with_capacity_symbol(answer), NO_RECEIVER, CallForm.Runtime, false) } else { -1 }
+        }
+        BuiltinHand.Cast(_) | BuiltinHand.ScalarMath(_) | BuiltinHand.Wrapping(_) | BuiltinHand.IeeeEq |
+            BuiltinHand.FloatBits(_) | BuiltinHand.ScalarFmt | BuiltinHand.IntToStr | BuiltinHand.CharText |
+            BuiltinHand.Keyed(_) | BuiltinHand.ListHand(_) | BuiltinHand.Carrier(_) | BuiltinHand.PtrHand(_) |
+            BuiltinHand.ScopeHand(_) | BuiltinHand.ChannelHand(_) | BuiltinHand.SbWrite(_) | BuiltinHand.StrAsCstr |
+            BuiltinHand.BytesWithPtr | BuiltinHand.IterSelf | BuiltinHand.EnumOp(_) => cc_head_row_builds_nothing(node, head, row)
+    }
+}
+
+// A row of one kind's head recorded for a call that answers another kind was recorded for
+// some other call.
+fn cc_head_answers(node: Int, head: TyKind, answer: Int, row: BuiltinMethodRow) -> Bool ! Diag.Report {
+    if cc_kind(answer) == head { return true }
+    cg_record_disagrees(node, "typecheck recorded the {tk_name(head)} head row `{row.name}` for a call it typed as `{tc_type_str(answer)}`")
+    false
+}
+
+fn cc_head_row_builds_nothing(node: Int, head: TyKind, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    cg_record_disagrees(node, "the {tk_name(head)} head row `{row.name}` builds nothing a type head's call lowers to")
+    -1
 }
 
 // `T.method` named as a value through a type head, built from the row typecheck recorded: a
@@ -3083,6 +3134,10 @@ fn cc_head_row_builds_from_text(node: Int, row: BuiltinMethodRow, site: Str) -> 
         }
         BuiltinRecv.PtrFieldPlace => {
             cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a {site} through a type head")
+            return false
+        }
+        BuiltinRecv.KindHead(k) => {
+            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} head row `{row.name}` for a {site} through an enum's type head")
             return false
         }
     }
@@ -3341,81 +3396,20 @@ fn cc_foreign_field(node: Int, owner_tid: Int, field_tid: Int) -> LayoutRecord !
 fn lower_static_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let method = node_method(node)
     let owner = tc_static_call_owner(node, node_name(obj))
-    // Read on the qualifier's SPELLING, and above the builtin gate, because that is what
-    // typecheck resolves this one pair on: its arm keys on the name `Char` alone, takes no
-    // declaration into account, and sits above its own builtin gate. Keying this on the
-    // answer instead, or reading it below the declaration rung, would let a program that
-    // declares `Char_from_code_point` be typed as one function and emitted as another.
-    if owner == char_type_name && method == from_code_point_method {
-        return cc_char_from_code_point(node)
-    }
-    // Keyed on the spelling for the same reason, through the test typecheck's arm makes.
-    if tc_is_float_from_bits(owner, method) { return cc_float_from_bits(node, owner) }
-    // List is a type and not a builtin fn, and typecheck keys its constructor arm on this
-    // spelling above every declaration rung; reading it here in the same place keeps a
-    // declared `List_new` from being built for a call typed as the empty list.
-    if owner == list_type_name && method == list_new_method { return cc_list_new(node) }
-    if owner == list_type_name && method == list_with_capacity_method { return cc_list_with_capacity(node) }
     // `Option.Some(x)` and `Result.Err(e)` are the carrier constructions the bare spellings
     // are, typed by typecheck's one carrier path; Option and Result declare no functions.
     if tc_qualified_carrier(owner, method).is_some() && cg_expr_builds_carrier(node, method) {
         return cg_expr_lower_carrier_ctor(node, method)
     }
-    if is_builtin_fn(owner) == 1 { return lower_builtin_static_call(node, owner, method) }
     lower_declared_static_call(node, owner, method)
 }
 
-let list_type_name = "List"
-let list_new_method = "new"
-let list_with_capacity_method = "with_capacity"
-
-// The empty list, built as an empty `[]` is. Typecheck has refused any argument, and the
-// count is checked again because the runtime constructor takes none.
-fn cc_list_new(node: Int) -> Int ! Diag.Report {
-    let answer = tid_of_node(node)
-    if answer < 0 { return -1 }
-    if cc_kind(answer) != TyKind.List { return cc_no_such_callee(node) }
-    let given = sublist_length(node_args(node))
-    if given != 0 { return cc_ctor_arity_wrong(node, list_type_name, list_new_method, 0, given) }
-    cc_container_new(node, TyKind.List)
-}
-
-// An empty list with its storage sized up front. A runtime call and not a ContainerNew,
+// An empty list with its storage sized up front is a runtime call and not a ContainerNew,
 // because a ContainerNew carries its elements and has no slot for a size. The storage kind
 // follows the element type, as the empty list's does in cg_call_container_ctor.
-fn cc_list_with_capacity(node: Int) -> Int ! Diag.Report {
-    let answer = tid_of_node(node)
-    if answer < 0 { return -1 }
-    if cc_kind(answer) != TyKind.List { return cc_no_such_callee(node) }
-    let given = sublist_length(node_args(node))
-    if given != 1 { return cc_ctor_arity_wrong(node, list_type_name, list_with_capacity_method, 1, given) }
-    cc_build_call(node, cc_list_with_capacity_symbol(answer), NO_RECEIVER, CallForm.Runtime, false)
-}
-
 fn cc_list_with_capacity_symbol(answer: Int) -> Str {
     let op = if list_slots_hold_no_pointer(answer) { "list_with_capacity_atomic" } else { "list_with_capacity" }
     c_runtime_helper(op)
-}
-
-// A constructor of a type the compiler provides. Read BEFORE any declaration, because that
-// is the order typecheck resolves these in: tc_builtin_static_ret answers first and only a
-// pair it does not own falls through to the `{Type}_{method}` signature. Resolving a
-// declaration first would let a program that declares `Bytes_new` reach a different
-// function than the one its call was typed as, which is a call typed as one thing and
-// emitted as another. A pair this table does not own falls through the same way.
-fn lower_builtin_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
-    let answer = tid_of_node(node)
-    if answer < 0 { return -1 }
-    let ctor = cc_runtime_ctor(cc_kind(answer), method)
-    if ctor.symbol != "" {
-        let given = sublist_length(node_args(node))
-        if given != ctor.arity { return cc_ctor_arity_wrong(node, owner, method, ctor.arity, given) }
-        return cc_build_call(node, ctor.symbol, NO_RECEIVER, CallForm.Runtime, false)
-    }
-    if method == "new" && cc_is_keyed_container(cc_kind(answer)) {
-        return cc_container_new(node, cc_kind(answer))
-    }
-    lower_declared_static_call(node, owner, method)
 }
 
 // `channel.new[T](buffer: n)` is its own node, not a Call. Typecheck has refused every
@@ -3483,9 +3477,6 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
         Some(CallReach.Fn) => { return cc_static_fn_call(node, owner, method) }
         _ => {}
     }
-    // A built-in method typecheck answered with a declaration: a std impl's method.
-    let decl = tc_call_decl_node(node)
-    if decl >= 0 { return cc_static_decl_call(node, decl, method) }
     // The kind tells a row index apart from an intrinsic's id, which the same slot can hold.
     if tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
         match tc_decl_of(node) {
@@ -3498,6 +3489,9 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
             Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {}
         }
     }
+    // A built-in method typecheck answered with a declaration: a std impl's method.
+    let decl = tc_call_decl_node(node)
+    if decl >= 0 { return cc_static_decl_call(node, decl, method) }
     // The lookup by name only tells that a record is missing: a head row reached with no index
     // is a call typecheck did not record, and the name must not build it.
     if builtin_enum_head_method_index(method).is_some() { return cc_row_index_missing(node) }
@@ -3505,6 +3499,9 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
     if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
     if cc_is_conversion(method) { return cc_conversion_call(node, owner, method) }
     if cc_impls_declaring(owner, method) > 1 { return cc_static_impl_ambiguous(node, owner, method) }
+    // As for an enum's head above, but below the impls a program declares: a built-in type's
+    // head member reached with no row is a call typecheck did not record.
+    if builtin_head_method_named(method) { return cc_row_index_missing(node) }
     diag_ice_stage_not_built("cg_call static call `{owner}.{method}`", node)
     -1
 }
@@ -3833,19 +3830,18 @@ fn cc_impl_static_call(node: Int, im: Int, method: Str) -> Int ! Diag.Report {
 // A runtime constructor and how many arguments it takes. An empty symbol means no row.
 type CtorRow { symbol: Str  arity: Int }
 
-// The runtime call a builtin type's constructor reaches, with its arity in the same row so
-// the two cannot drift. Keyed on the KIND the call answers with rather than on the
-// qualifier's spelling; the method is the other half of the key, because `new` names a
-// different constructor under every type and two of these answer for a second name.
-fn cc_runtime_ctor(answer: TyKind, method: Str) -> CtorRow {
-    if answer == TyKind.Bytes {
-        if method == "new" { return CtorRow { symbol: c_runtime_helper("bytes_new"), arity: 0 } }
-        if method == "from_str" { return CtorRow { symbol: c_runtime_helper("bytes_from_str"), arity: 1 } }
-        if method == "zeroed" { return CtorRow { symbol: c_runtime_helper("bytes_zeroed"), arity: 1 } }
-    }
-    if answer == TyKind.StringBuilder {
-        if method == "new" { return CtorRow { symbol: c_runtime_helper("sb_new"), arity: 0 } }
-        if method == "with_capacity" { return CtorRow { symbol: c_runtime_helper("sb_with_capacity"), arity: 1 } }
+// The runtime op of the head row `method` of the built-in type of kind `answer`, read from the
+// row so symbol and arity cannot drift from what a call through the head builds.
+fn cc_head_runtime_ctor(answer: TyKind, method: Str) -> CtorRow {
+    match builtin_kind_head_method_index(answer, method) {
+        Some(i) => match builtin_method_row(i) {
+            Some(row) => match row.lower {
+                BuiltinLower.Runtime(sym) => return CtorRow { symbol: c_runtime_helper(sym), arity: row.arity }
+                BuiltinLower.StdFn(_, _) | BuiltinLower.StdGeneric(_, _) | BuiltinLower.StdImpl(_, _) | BuiltinLower.ByHand(_) => {}
+            }
+            None => {}
+        }
+        None => {}
     }
     CtorRow { symbol: "", arity: NO_ARITY }
 }
@@ -4111,8 +4107,6 @@ pub fn cg_call_container_ctor(tid: Int) -> Str ! State {
 // Two arms filled from one test is a temp two assignments write, because an `if` is a
 // statement and no IR node holds a value a condition chooses.
 
-let char_type_name = "Char"
-let from_code_point_method = "from_code_point"
 let char_validate_primitive = "char_validate_code_point"
 let code_point_refused_below = 0
 let code_point_refused_said = "not a valid Unicode scalar value"
@@ -4121,25 +4115,23 @@ fn cc_is_an_integer(kind: TyKind) -> Bool {
     kind == TyKind.Int || cc_is_sized_int(kind)
 }
 
-fn cc_code_point_not_an_integer(node: Int, from_tid: Int) -> Int ! Diag.Report {
+fn cc_code_point_not_an_integer(node: Int, row: BuiltinMethodRow, from_tid: Int) -> Int ! Diag.Report {
     diag_ice_at("CodePointNotAnInteger", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{char_type_name}.{from_code_point_method}` reads a code point, and this call was given `{tc_type_str(from_tid)}`", node,
+        "`Char.{row.name}` reads a code point, and this call was given `{tc_type_str(from_tid)}`", node,
         "typecheck must reject this call before codegen reads it; this is a compiler bug")
     -1
 }
 
-fn cc_char_from_code_point(node: Int) -> Int ! Diag.Report {
-    let args = node_args(node)
-    let given = if args == -1 { 0 } else { sublist_length(args) }
-    if given != 1 { return cc_ctor_arity_wrong(node, char_type_name, from_code_point_method, 1, given) }
-    let arg = sublist_get(args, 0)
+// The arity is checked against the row before this is reached.
+fn cc_char_from_code_point(node: Int, row: BuiltinMethodRow) -> Int ! Diag.Report {
+    let arg = sublist_get(node_args(node), 0)
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let from_tid = tid_of_node(arg)
     if from_tid < 0 { return -1 }
     // The runtime reads the code point as one machine integer, so a value of any other kind
     // would be handed to it under a spelling it does not answer for.
-    if !cc_is_an_integer(cc_kind(from_tid)) { return cc_code_point_not_an_integer(node, from_tid) }
+    if !cc_is_an_integer(cc_kind(from_tid)) { return cc_code_point_not_an_integer(node, row, from_tid) }
     // Every spelling and every refusal is settled before the argument is lowered, so a call
     // this stage cannot write leaves no statement hoisted behind it.
     let plan = match cc_char_result_plan(node, tid, from_tid) {
@@ -4444,6 +4436,9 @@ fn cc_row_fits_receiver(node: Int, obj: Int, kind: TyKind, row: BuiltinMethodRow
         BuiltinRecv.EnumHead(_) => {
             cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a call on a value, which has no static member")
         }
+        BuiltinRecv.KindHead(k) => {
+            cg_record_disagrees(node, "typecheck recorded the {tk_name(k)} head row `{row.name}` for a call on a value, which has no static member")
+        }
         BuiltinRecv.PtrFieldPlace => {
             if cc_is_field_place(obj) { return true }
             cg_record_disagrees(node, "typecheck recorded the field place row `{row.name}` for a call whose receiver is no field reached through a pointer at an @ffi.struct")
@@ -4529,6 +4524,11 @@ fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: Buil
                 cg_record_disagrees(node, "typecheck recorded the enum head row `{row.name}` for a call on a value")
                 -1
             }
+        }
+        // As for an enum's head: cc_row_fits_receiver refuses a head row for a value.
+        BuiltinHand.HeadBuild(_) => {
+            cg_record_disagrees(node, "typecheck recorded the head row `{row.name}` for a call on a value")
+            -1
         }
     }
 }
@@ -5920,20 +5920,6 @@ fn cc_float_bits(node: Int, obj: Int, kind: TyKind, method: Str, helper: Str) ->
     let recv = lower_expr(obj)
     if recv < 0 { return -1 }
     ir_call_runtime(tid, node, result.c_spelling, c_runtime_helper(helper), result.slot_form, [recv])
-}
-
-fn cc_float_from_bits(node: Int, owner: Str) -> Int ! Diag.Report {
-    let args = node_args(node)
-    let given = if args == -1 { 0 } else { sublist_length(args) }
-    if given != 1 { return cc_ctor_arity_wrong(node, owner, "from_bits", 1, given) }
-    let tid = tid_of_node(node)
-    if tid < 0 { return -1 }
-    let helper = if cc_kind(tid) == TyKind.F32 { "f32_from_bits" } else { "float_from_bits" }
-    let result = cc_local(tid, node)
-    if cc_stopped(result) { return -1 }
-    let bits = lower_expr(sublist_get(args, 0))
-    if bits < 0 { return -1 }
-    ir_call_runtime(tid, node, result.c_spelling, c_runtime_helper(helper), result.slot_form, [bits])
 }
 
 // The runtime helper that answers a kind's order as a sign, for a kind C's own < does not

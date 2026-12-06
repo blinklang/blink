@@ -543,7 +543,10 @@ It allows `TraitImpl` (a dotted or late-filled call on the type), `TraitBound`
 trait declares yet). `Derived` stays only for such a member: `to_json`,
 `from_json` and the made enum members `to_int` and `to_str`. An enum's
 `T.from_str`, as a call or named as a value, is `BuiltinMethod`: its `decl`
-holds the index of the head row `EnumFromStr`.
+holds the index of the head row `EnumFromStr`. A call through a built-in type's
+head (`Bytes.new()`, `List.with_capacity(n)`, `Char.from_code_point(n)`) is
+`BuiltinMethod` too: its `decl` holds the index of that type's head row, and
+lowering builds the call from that row.
 
 **`TraitBound` at an instance.** The record is keyed by node, not by node and
 instance. A generic body is typed with a type parameter receiver, so the call
