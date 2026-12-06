@@ -1,0 +1,186 @@
+// Lowering builds a method call by the receiver role typecheck recorded, not by reading the
+// spelling of its head again. Each row plants a role on a call whose head reads as another
+// role, and shows that lowering took the arm of the planted role: the arm's own report names
+// it. The agreement switch is on so each arm reports what it built.
+
+import layout.{layout_reset}
+import cname.{cname_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named, cg_ices_saying, cg_report_ices}
+import mono.{run_mono}
+import parser.{node_count, node_kind, node_obj, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_head_role, tc_head_role_plant, tc_head_role_forget, Receiver}
+import diagnostics.{Diag}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+fn src_every_role() -> Str {
+    #"import std.num
+
+effect Zq {
+    effect Ping {
+        fn ping(n: Int) -> Int
+    }
+}
+
+trait Shape {
+    fn area(self) -> Int
+}
+
+@derive(Clone)
+type Sq { s: Int }
+
+impl Shape for Sq {
+    fn area(self) -> Int { self.s * self.s }
+}
+
+type Coin {
+    Heads(Int)
+    Tails
+}
+
+fn zq_op() -> Int ! Zq { zq.ping(2) }
+
+fn zq_main() -> Int {
+    let b = Sq { s: 2 }.area()
+    let d = "abc".len()
+    let e = with handler Zq { fn ping(n: Int) -> Int { n } } { zq_op() }
+    let g = Coin.Heads(4)
+    let h = num.parse_int("7")
+    let q = Clone.clone(Sq { s: 5 }).s
+    match g {
+        Heads(n) => b + d + e + h + q + n
+        Tails => 0
+    }
+}
+
+fn main() { io.println("{zq_main()}") }
+"#
+}
+
+fn build_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        run_mono(program)
+        layout_reset()
+        cname_reset()
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn call_named(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no call of `{name}` in the probe")
+    assert(false)
+    -1
+}
+
+// Lowers the probe with `call` planted at `role` and the agreement switch on.
+fn lower_planted(name: Str, target: Str, role: Receiver) -> Int ! Codegen, Diag.Report, FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    let program = build_probe(name, src_every_role())
+    let call = call_named(target)
+    tc_head_role_plant(call, role)
+    agreement_checks_read("1")
+    let _text = generate(program, standalone_cfg())
+    agreement_checks_read("")
+    call
+}
+
+fn built_as(arm: Str) -> Int ! IO.Print {
+    let n = cg_ices_saying("LoweringRecordDisagrees", "lowering built this call as a {arm},")
+    if n != 1 { cg_report_ices("reports") }
+    n
+}
+
+test "a value call planted as a module call is built as a module call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_module_probe", "len", Receiver.Module)
+        assert_eq(built_as("module call"), 1)
+    }
+}
+
+test "a value call planted as a namespace call is built as a namespace call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_namespace_probe", "len", Receiver.Namespace)
+        assert_eq(built_as("namespace call"), 1)
+    }
+}
+
+test "a value call planted with a type owner is built as a static call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_type_owner_probe", "len", Receiver.TypeOwner)
+        assert_eq(cg_ices_saying("LoweringRecordDisagrees", "row `len` for a call through a type head"), 1)
+    }
+}
+
+test "a value call planted with a type parameter head is built as a type parameter call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_type_param_probe", "len", Receiver.TypeParam)
+        assert_eq(built_as("type parameter call"), 1)
+    }
+}
+
+test "a value call planted with a trait head is built as a trait-qualified call" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_trait_owner_probe", "len", Receiver.TraitOwner)
+        assert_eq(cg_ices_saying("TraitCallWithoutValue", ".len` was given no value"), 1)
+    }
+}
+
+test "a value call planted with an effect handle is built as a perform" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_effect_handle_probe", "len", Receiver.EffectHandle)
+        assert_eq(built_as("user perform"), 1)
+    }
+}
+
+test "a value call planted with the built-in default handle is built as a default perform" {
+    with handler Codegen {}, handler Diag {} {
+        let _ = lower_planted("rr_builtin_default_probe", "len", Receiver.BuiltinDefault)
+        assert_eq(built_as("default perform"), 1)
+    }
+}
+
+// The value arm lowers the head as an expression, and a module name has no type to lower.
+test "a module call planted with a value receiver lowers its head as a value" {
+    with handler Codegen {}, handler Diag {} {
+        let call = lower_planted("rr_value_probe", "parse_int", Receiver.Value)
+        assert_eq(cg_ices_saying("NoTypeForNode", "node {node_obj(call)} reached layout"), 1)
+    }
+}
+
+test "a method call with no receiver role is an incomplete record with the switch off" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("rr_no_role_probe", src_every_role())
+        agreement_checks_read("")
+        tc_head_role_forget(call_named("len"))
+        let _text = generate(program, standalone_cfg())
+        assert_eq(cg_ices_saying("CallRecordIncomplete", "no receiver role"), 1)
+    }
+}
+
+test "every recorded role in the probe lowers with no report" {
+    with handler Codegen {}, handler Diag {} {
+        let program = build_probe("rr_clean_probe", src_every_role())
+        for name in ["len", "parse_int", "Heads", "clone", "ping", "area", "println"] {
+            assert(tc_head_role(call_named(name)).is_some())
+        }
+        agreement_checks_read("1")
+        let _text = generate(program, standalone_cfg())
+        agreement_checks_read("")
+        cg_report_ices("reports")
+        assert_eq(cg_ices_named("LoweringRecordDisagrees"), 0)
+        assert_eq(cg_ices_named("CallRecordIncomplete"), 0)
+    }
+}

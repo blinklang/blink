@@ -109,7 +109,7 @@ The receiver-role work sets the order of the rules. It uses the spec order
 and the handle rule. This note defines only the slot, its values and its
 writer.
 
-**Readers.** `lower_method_call` (`src/cg_call.bl:4091`), its first tests.
+**Readers.** `lower_method_call`, which builds the head by it.
 mono (`tc_mc_obj_is_value` has 5 reads in `src/mono.bl`). The effect
 walkers.
 
@@ -302,8 +302,9 @@ and the record give the same answer:
    the switch below. The checks that mono reads a record at all (missing,
    another callee or impl, a wrong count of binders) are not agreement
    checks: they always run (see "Mono reads the record").
-2. lowering: `cc_receiver_role` equals the `role` slot. The test that
-   `lower_method_call` takes agrees with the `kind` slot.
+2. lowering: `lower_method_call` builds the head by the `role` slot, and
+   `cc_receiver_role`, the old reading, equals it. The arm it takes agrees
+   with the `kind` slot.
 3. lowering: `lower_ident` finds the same binder or declaration as the `decl`
    slot.
 
@@ -579,7 +580,8 @@ this exception.
   variant declaration slots, so lowering is the complete check: with the
   switch on, each kind, role, binder or variant declaration slot it reads and
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
-  at that node.
+  at that node. Lowering builds a method call by its `role`, so a method call
+  with no role is `CallRecordIncomplete` with the switch off too.
 - **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus
   sweep (`AGREEMENT_CHECKS`). The ICE is live there.
 

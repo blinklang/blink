@@ -2478,12 +2478,12 @@ fn lower_namespace_call(node: Int, obj: Int) -> Int ! Diag.Report {
 // walk (see cc_is_trace_log_call). A msg that leaves -- a call of type Never -- writes no
 // line, so the arm stops where the msg does.
 fn lower_trace_call(node: Int, method: Str) -> Int ! Diag.Report {
-    // The receiver role brought the call here. If cc_is_trace_log_call (the typecheck rule
-    // and a free receiver) says it is not the built-in, stop loudly, not with a lost line.
+    // The recorded receiver role brought the call here. If cc_is_trace_log_call (the typecheck
+    // rule and a free receiver) says it is not the built-in, stop loudly, not with a lost line.
     if !cc_is_trace_log_call(node) {
         diag_ice_at("TraceLogRuleSplit", UNSOLVED_TYPEVAR_AT_CODEGEN,
             "`trace.{method}` reached the built-in trace lowering, but this call is not the built-in `trace.log`", node,
-            "cc_receiver_role and cc_is_trace_log_call must agree on every call; this is a compiler bug")
+            "the recorded receiver role and cc_is_trace_log_call must agree on every call; this is a compiler bug")
         return -1
     }
     let tid = tid_of_node(node)
@@ -4146,42 +4146,50 @@ let conversion_error_target_field = "target_type"
 
 // ── Methods ───────────────────────────────────────────────────────────────
 
+// The head is built as the role slot says: typecheck decided once what `obj` names, and a
+// reading of the spelling here could pick another arm.
 fn lower_method_call(node: Int) -> Int ! Diag.Report {
     let obj = node_obj(node)
-    let role = cc_receiver_role(node, obj)
-    cc_check_role(node, role)
-    if role == Receiver.Module {
-        cc_check_reach(node, LowerArm.ModuleCall)
-        return lower_module_call(node)
-    }
-    if role == Receiver.Namespace {
-        if tc_call_reaches_op_wrapper(node) {
-            cc_check_reach(node, LowerArm.OpWrapper)
-            return cc_op_wrapper_call(node)
+    let role = match tc_head_role(node) {
+        Some(r) => r
+        None => {
+            cg_record_incomplete(node, "lowering reached the method call `{node_method(node)}`, but typecheck left it with no receiver role")
+            return -1
         }
-        cc_check_reach(node, LowerArm.NamespaceCall)
-        return lower_namespace_call(node, obj)
     }
-    if role == Receiver.TypeOwner {
-        cc_check_reach(node, LowerArm.StaticCall)
-        return lower_static_call(node, obj)
+    cc_check_role(node, role)
+    match role {
+        Receiver.Module => {
+            cc_check_reach(node, LowerArm.ModuleCall)
+            lower_module_call(node)
+        }
+        Receiver.Namespace => {
+            if tc_call_reaches_op_wrapper(node) {
+                cc_check_reach(node, LowerArm.OpWrapper)
+                return cc_op_wrapper_call(node)
+            }
+            cc_check_reach(node, LowerArm.NamespaceCall)
+            lower_namespace_call(node, obj)
+        }
+        Receiver.TypeOwner => {
+            cc_check_reach(node, LowerArm.StaticCall)
+            lower_static_call(node, obj)
+        }
+        Receiver.TypeParam => {
+            cc_check_reach(node, LowerArm.TparamCall)
+            lower_tparam_static_call(node)
+        }
+        Receiver.TraitOwner => lower_trait_qualified_call(node, obj)
+        Receiver.EffectHandle => {
+            cc_check_reach(node, LowerArm.UserPerform)
+            cg_eff_lower_user_perform(node)
+        }
+        Receiver.BuiltinDefault => {
+            cc_check_reach(node, LowerArm.DefaultPerform)
+            lower_builtin_default_call(node)
+        }
+        Receiver.Value => lower_value_method_call(node, obj)
     }
-    if role == Receiver.TypeParam {
-        cc_check_reach(node, LowerArm.TparamCall)
-        return lower_tparam_static_call(node)
-    }
-    if role == Receiver.TraitOwner {
-        return lower_trait_qualified_call(node, obj)
-    }
-    if role == Receiver.EffectHandle {
-        cc_check_reach(node, LowerArm.UserPerform)
-        return cg_eff_lower_user_perform(node)
-    }
-    if role == Receiver.BuiltinDefault {
-        cc_check_reach(node, LowerArm.DefaultPerform)
-        return lower_builtin_default_call(node)
-    }
-    lower_value_method_call(node, obj)
 }
 
 // A method on a value. A call typecheck recorded with a row of the built-in method table is
@@ -6569,8 +6577,8 @@ fn cc_intrinsic_not_built(node: Int, kind: TyKind, method: Str) -> Int ! Diag.Re
     -1
 }
 
-// The arm of lower_method_call or lower_fn_call that builds a call. Lowering picks its arm
-// on its own, so the agreement check asks that the kind typecheck recorded is one this arm
+// The arm of lower_method_call or lower_fn_call that builds a call. The kind slot does not
+// pick the arm, so the agreement check asks that the kind typecheck recorded is one this arm
 // can build (docs/build/resolution-record.md, "Agreement").
 type LowerArm {
     ModuleCall
@@ -6708,36 +6716,32 @@ fn cc_check_reach(node: Int, arm: LowerArm) ! Diag.Report {
     }
 }
 
-// The role typecheck recorded is the one lowering finds, and the one the name pass recorded
-// where it decided one.
+// The role inference recorded, which lowering builds by, is the one the name pass recorded
+// where it decided one, and the one the old reading of the spelling still finds.
 fn cc_check_role(node: Int, role: Receiver) ! Diag.Report {
     if !compiler_gates.agreement_checks { return }
     match tc_receiver_role(node) {
         Some(named) => {
-            match tc_head_role(node) {
-                Some(r) => {
-                    if r != named {
-                        trace.log("blink.call-record", "disagree: name pass role {tc_receiver_name(named)} at node {node}, inference role {tc_receiver_name(r)}")
-                        cg_record_disagrees(node, "the name pass recorded the receiver role {tc_receiver_name(named)}, but inference recorded {tc_receiver_name(r)}")
-                    }
-                }
-                None => {}
+            if role != named {
+                trace.log("blink.call-record", "disagree: name pass role {tc_receiver_name(named)} at node {node}, inference role {tc_receiver_name(role)}")
+                cg_record_disagrees(node, "the name pass recorded the receiver role {tc_receiver_name(named)}, but inference recorded {tc_receiver_name(role)}")
+                // One report per node: the reading of the spelling reads the name pass's tables,
+                // so a second report would mostly repeat this one.
+                return
             }
         }
         None => {}
     }
-    match tc_head_role(node) {
-        Some(r) => {
-            if r == role { return }
-            trace.log("blink.call-record", "disagree: lowering role {tc_receiver_name(role)} at node {node}, recorded {tc_receiver_name(r)}")
-            cg_record_disagrees(node, "lowering read the receiver as {tc_receiver_name(role)}, but typecheck recorded {tc_receiver_name(r)}")
-        }
-        None => {
-            cg_record_incomplete(node, "lowering read the receiver of `{node_method(node)}` as {tc_receiver_name(role)}, but typecheck left it with no receiver role")
-        }
-    }
+    let found = cc_receiver_role(node, node_obj(node))
+    if found == role { return }
+    trace.log("blink.call-record", "disagree: lowering role {tc_receiver_name(found)} at node {node}, recorded {tc_receiver_name(role)}")
+    cg_record_disagrees(node, "lowering read the receiver as {tc_receiver_name(found)}, but typecheck recorded {tc_receiver_name(role)}")
 }
 
+// The receiver role read again from the binders, typecheck's side tables and the spelling.
+// Lowering builds by the role slot; this reading runs only in cc_check_role, to show the two
+// still agree.
+//
 // Name resolution decided, per file, whether a name that could be a module, a built-in
 // namespace or an effect handle is the module or the namespace (tc_receiver_role); a call it
 // does not settle takes the spelling-based reading below. A type is read through the one
