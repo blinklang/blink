@@ -31,7 +31,7 @@ import typecheck.{
     TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill, tc_is_float_from_bits,
     DECL_NODE_AMBIGUOUS,
-    is_import_module_name, is_builtin_namespace, is_builtin_fn, is_intrinsic_method, tc_call_declared_name,
+    is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
     tc_evar_field_slots, tc_evfield_name, tc_evfield_tid, tc_member_tid_at_instance,
@@ -219,19 +219,30 @@ fn cc_state_event_in_value(node: Int, value: Int) -> Int ! Diag.Report {
 // I0022, which names the receiver and the method, and it refuses before any of that dispatch
 // runs, so nothing here is ever lowered for a call that carries no type.
 //
-// A namespace or module qualifier is not a value, so it carries no type for `tid_of_node`
-// to read: asking for one anyway would report the wrong bug, an internal NoTypeForNode
-// that names neither the qualifier nor the method. That receiver shape is named directly,
-// before the value-typed path below ever asks a namespace qualifier for a type it does
-// not have.
+// A head the recorded role reads as no value (a namespace, a module, a type, a trait or a
+// handle) carries no type for `tid_of_node` to read: asking for one anyway would report the
+// wrong bug, an internal NoTypeForNode that names neither the qualifier nor the method. That
+// head is named directly, before the value-typed path below asks for a type.
 fn cc_unclaimed_method_call(node: Int) -> Int ! Diag.Report {
     let obj = node_obj(node)
     let mname = node_method(node)
     let qualifier = node_name(obj)
-    if is_builtin_namespace(qualifier) == 1 || is_import_module_name(qualifier) == 1 {
-        diag_ice_at("UnresolvedMethodAtCodegen", UNRESOLVED_METHOD_AT_CODEGEN,
-            "`{mname}` on module `{qualifier}` reached code generation unresolved", node, UNRESOLVED_AT_CODEGEN_HELP)
-        return -1
+    let head: Option[Str] = match tc_head_role(node) {
+        Some(Receiver.Value) => None
+        Some(Receiver.Namespace) | Some(Receiver.Module) => Some("module `{qualifier}`")
+        Some(Receiver.TypeOwner) | Some(Receiver.TypeParam) | Some(Receiver.TraitOwner) | Some(Receiver.EffectHandle) | Some(Receiver.BuiltinDefault) => Some("`{qualifier}`")
+        None => {
+            cg_record_incomplete(node, "`.{mname}` reached code generation unresolved, and typecheck left it with no receiver role")
+            return -1
+        }
+    }
+    match head {
+        Some(h) => {
+            diag_ice_at("UnresolvedMethodAtCodegen", UNRESOLVED_METHOD_AT_CODEGEN,
+                "`{mname}` on {h} reached code generation unresolved", node, UNRESOLVED_AT_CODEGEN_HELP)
+            return -1
+        }
+        None => {}
     }
     let recv_tid = tid_of_node(obj)
     if recv_tid < 0 { return -1 }
@@ -1793,28 +1804,23 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
         cc_check_reach(node, LowerArm.FreeCall)
         return cc_free_call(node, decl)
     }
-    // Typecheck resolved a bare variant call to the enum this node carries (§3.4: from the
-    // expected type when two enums share the name), so that enum's variant is the one built.
-    // A carrier spelling (`Ok`) a user enum also declares reaches here as well, ahead of the
-    // builtin of that spelling.
-    if cc_tid_declares_variant(tid_of_node(node), name) {
-        cc_check_reach(node, LowerArm.VariantCall)
-        return cc_enum_variant_call(node, tc_tid_name(tid_of_node(node)), name)
+    // A bare variant call, a newtype's and a carrier spelling (`Ok`) a user enum declares
+    // among them, is the variant kind, ahead of the builtin of that spelling.
+    let kind = match tc_call_kind(node) {
+        Some(CallReach.Variant) => return cc_recorded_variant_call(node, name)
+        Some(CallReach.Unknown) | Some(CallReach.Poison) | None => {
+            cg_record_incomplete(node, "lowering builds this call by its callee kind, but typecheck left it with no callee kind")
+            return -1
+        }
+        Some(k) => k
     }
     if is_builtin_fn(name) == 1 {
         cc_check_reach(node, LowerArm.BuiltinFree)
         return lower_builtin_free_call(node, name)
     }
-    // A bare call to an ordinary variant, `Circle(2)`, is recorded by the same table as a
-    // NodeKind.TypeVariant declaration, not a function: nr_resolve_bare_decl answers the
-    // one enum variant that name matches program-wide the same way it answers any other
-    // unique bare name. That declaration is not a function to call — cc_free_call reads
-    // it for a C symbol no function under that name ever defines — so it is read here as
-    // the same construction a qualified `Shape.Circle(2)` reaches, built from the tid this
-    // node already carries and the declaration that tid names.
     if decl >= 0 && node_kind(decl) == NodeKind.TypeVariant {
-        cc_check_reach(node, LowerArm.VariantCall)
-        return cc_enum_variant_call(node, tc_tid_name(tid_of_node(node)), name)
+        cg_record_disagrees(node, "typecheck recorded the variant `{name}` for this call, but with the callee kind {tc_call_reach_name(kind)}")
+        return -1
     }
     // A newtype's own name and its single variant's name are the same spelling
     // (`type Errno { Errno(Int) }`): typecheck's call-site table declines this call, since
@@ -2426,14 +2432,9 @@ fn cc_no_module_member(node: Int) -> Int ! Diag.Report {
 // rendered value raw either. The last four read and write the standard streams through
 // calls the runtime does publish, so those are built.
 //
-// A namespace is not always PURELY a compiler namespace: `net` (and others) is
-// also the name of a real stdlib module, and most of what a caller writes through them is
-// an ordinary declared function that module exports, not a runtime call this stage builds
-// itself. `is_intrinsic_method` is typecheck's own per-method gate for exactly this
-// question, already read the same way at the call's typecheck; reading it again here before
-// committing to the namespace lowering is what keeps `net.tcp_connect` resolving as the
-// module call it is, while `net.listen`, which typecheck answers itself, still reaches the
-// runtime call below.
+// A namespace can also be the name of a stdlib module (`net`), whose declared functions are
+// module calls, not ops. Typecheck decided which one a call is: a module call has the role
+// Module and never reaches here, and an op has a kind the NamespaceCall arm takes.
 
 let ns_io = "io"
 let ns_env = "env"
@@ -2455,9 +2456,6 @@ let time_op_sleep = "sleep"
 fn lower_namespace_call(node: Int, obj: Int) -> Int ! Diag.Report {
     let ns = node_name(obj)
     let method = node_method(node)
-    if is_intrinsic_method(ns, method) == 0 && is_import_module_name(ns) == 1 {
-        return lower_module_call(node)
-    }
     if ns == ns_io { return lower_io_call(node, method) }
     if ns == ns_env { return lower_env_call(node, method) }
     if ns == ns_time { return lower_time_call(node, method) }
@@ -3565,6 +3563,35 @@ fn cc_trait_impl_not_found(node: Int, trait_name: Str, method: Str, recv_tid: In
     -1
 }
 
+// A bare call of the variant kind builds the variant its record names, of the enum the call is
+// typed at (§3.4: from the expected type when two enums share the name). A variant name two
+// enums declare has no single declaration to record, so that call alone reads the spelling.
+fn cc_recorded_variant_call(node: Int, name: Str) -> Int ! Diag.Report {
+    let tid = tid_of_node(node)
+    if tid < 0 { return -1 }
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => {
+            if node_kind(d) != NodeKind.TypeVariant {
+                cg_record_disagrees(node, "typecheck recorded the variant kind for this call at `{node_name(d)}`, which is no variant")
+                return -1
+            }
+            if cc_kind(tid) == TyKind.Enum && cc_variant_node(tc_tid_decl_node(tid), node_name(d)) != d {
+                cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this call, but typed it at {tc_type_str(tid)}, which does not declare it")
+                return -1
+            }
+            cc_enum_variant_call(node, tc_tid_name(tid), node_name(d))
+        }
+        None => {
+            if cc_tid_declares_variant(tid, name) { return cc_enum_variant_call(node, tc_tid_name(tid), name) }
+            cc_no_such_callee(node)
+        }
+        Some(Decl.Builtin(_)) | Some(Decl.Binder(_)) => {
+            cg_record_disagrees(node, "typecheck recorded the variant kind for this call at a declaration that is no variant")
+            -1
+        }
+    }
+}
+
 // Whether the enum a node is typed at declares a variant `vname`.
 fn cc_tid_declares_variant(tid: Int, vname: Str) -> Bool {
     if tid < 0 || cc_kind(tid) != TyKind.Enum { return false }
@@ -4168,7 +4195,8 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
                 cc_check_reach(node, LowerArm.OpWrapper)
                 return cc_op_wrapper_call(node)
             }
-            cc_check_reach(node, LowerArm.NamespaceCall)
+            // The kind, not the spelling, says this is an op of the namespace.
+            if !cc_record_reaches(node, LowerArm.NamespaceCall) { return -1 }
             lower_namespace_call(node, obj)
         }
         Receiver.TypeOwner => {
@@ -6700,18 +6728,26 @@ pub fn cg_record_incomplete(node: Int, msg: Str) ! State, Diag.Report {
 // are no kind: no error covers the call.
 fn cc_check_reach(node: Int, arm: LowerArm) ! Diag.Report {
     if !compiler_gates.agreement_checks { return }
+    let _ = cc_record_reaches(node, arm)
+}
+
+// Whether the recorded callee kind is one `arm` builds; a kind it does not build is reported.
+// An arm that lowering picks by this kind, not only checks, calls it with the switch off too.
+fn cc_record_reaches(node: Int, arm: LowerArm) -> Bool ! Diag.Report {
     match tc_call_kind(node) {
         Some(CallReach.Unknown) | Some(CallReach.Poison) | None => {
             cg_record_incomplete(node, "lowering built this {node_kind_name(node_kind(node))} as a {lower_arm_name(arm)}, but typecheck left it with no callee kind")
+            false
         }
         Some(k) => {
-            if lower_arm_allows(arm, k) { return }
+            if lower_arm_allows(arm, k) { return true }
             if k == CallReach.TraitBound && lower_arm_takes_instance_of_bound(arm) {
                 trace.log("blink.call-record", "bound call at an instance: {lower_arm_name(arm)} at node {node}")
-                return
+                return true
             }
             trace.log("blink.call-record", "disagree: {lower_arm_name(arm)} at node {node}, recorded {tc_call_reach_name(k)}")
             cg_record_disagrees(node, "lowering built this call as a {lower_arm_name(arm)}, but typecheck recorded the callee kind {tc_call_reach_name(k)}")
+            false
         }
     }
 }

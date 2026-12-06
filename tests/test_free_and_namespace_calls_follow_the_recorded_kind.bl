@@ -1,0 +1,311 @@
+// Lowering builds a bare variant call and picks a module call or a handle op under a namespace
+// head by the callee kind and declaration typecheck recorded, not by reading the spelling
+// again. Each row plants a record on a call whose spelling reads another way, and shows that
+// lowering took the arm the record names, or forgets a slot and shows the report for it.
+
+import lower_test_helpers.{probe, probe_but, rhs_of, assert_ice_saying, ice_count, last_ice_message}
+import cg_call.{lower_call}
+import parser.{node_count, node_kind, node_name, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{
+    tc_call_kind, tc_call_kind_plant, tc_call_kind_forget, tc_call_decl_plant, tc_decl_of, CallReach, Decl,
+    tc_head_role, tc_head_role_plant, tc_head_role_forget, Receiver, tc_unclaimed_call_plant,
+}
+import diagnostics.{Diag}
+import std.io
+
+fn src_variants() -> Str {
+    #"type Sh {
+    Circle(Int)
+    Square(Int, Int)
+}
+
+type Other {
+    Dot(Int)
+}
+
+type Errno {
+    Errno(Int)
+}
+
+fn main() {
+    let a = Circle(2)
+    let e = Errno(3)
+    let o = Dot(1)
+    let _keep = [a, Square(1, 2)]
+    let _keep2 = [e]
+    let _keep3 = [o]
+}
+"#
+}
+
+fn src_namespace() -> Str {
+    #"fn main() {
+    let args = env.args()
+    let _keep = [args]
+}
+"#
+}
+
+fn src_println() -> Str {
+    #"fn main() {
+    io.println("hi")
+}
+"#
+}
+
+fn println_call() -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == "println" { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no println call in the probe")
+    assert(false)
+    -1
+}
+
+fn src_unclaimed() -> Str {
+    #"fn main() {
+    let xs: List[Int] = [1]
+    let ys = xs.concat([2])
+    let _keep = [xs.len()]
+}
+"#
+}
+
+fn node_of(kind: NodeKind, name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == kind && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no {name} node in the probe")
+    assert(false)
+    -1
+}
+
+fn assert_no_ice(label: Str, got: Int) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+}
+
+// ── Bare variant call ────────────────────────────────────────────────────
+
+test "a bare variant call records the variant kind and the variant it builds" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_record", src_variants())
+        let call = rhs_of("a")
+        assert(tc_call_kind(call) == Some(CallReach.Variant))
+        assert(tc_decl_of(call) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Circle"))))
+        assert_no_ice("Circle(2)", lower_call(call))
+    }
+}
+
+test "a bare variant call builds the variant its record names, not the one it spells" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_follows", src_variants())
+        let call = rhs_of("a")
+        tc_call_decl_plant(call, node_of(NodeKind.TypeVariant, "Square"))
+        assert_ice_saying("Circle(2) recorded as Square", lower_call(call), "EnumPayloadArityWrong", "`Sh.Square` takes 2 payload fields")
+    }
+}
+
+test "a bare variant call whose record names another enum's variant disagrees" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_other_enum", src_variants())
+        let call = rhs_of("a")
+        tc_call_decl_plant(call, node_of(NodeKind.TypeVariant, "Dot"))
+        assert_ice_saying("Circle(2) recorded as Dot", lower_call(call), "LoweringRecordDisagrees", "the variant `Dot` for this call, but typed it at Sh, which does not declare it")
+    }
+}
+
+test "a variant call whose record names no variant disagrees" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_not_variant", src_variants())
+        let call = rhs_of("a")
+        tc_call_decl_plant(call, node_of(NodeKind.TypeDef, "Sh"))
+        assert_ice_saying("Circle(2) recorded at the enum", lower_call(call), "LoweringRecordDisagrees", "no variant")
+    }
+}
+
+test "a variant call recorded with another kind is not built as a variant" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_other_kind", src_variants())
+        let call = rhs_of("a")
+        tc_call_kind_plant(call, CallReach.Builtin)
+        assert_ice_saying("Circle(2) recorded as a built-in", lower_call(call), "LoweringRecordDisagrees", "callee kind Builtin")
+    }
+}
+
+test "a variant call with no callee kind is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("fk_variant_no_kind", src_variants())
+        agreement_checks_read("")
+        let call = rhs_of("a")
+        tc_call_kind_forget(call)
+        assert_ice_saying("Circle(2) with no kind", lower_call(call), "CallRecordIncomplete", "no callee kind")
+    }
+}
+
+// A newtype's call spells the type and its one variant alike. Its record names the variant, so
+// the variant kind builds it, and no reading of the spelling is left for it.
+test "a newtype call records the variant kind and its variant" {
+    with handler Diag {} {
+        let _ = probe("fk_newtype_record", src_variants())
+        let call = rhs_of("e")
+        assert(tc_call_kind(call) == Some(CallReach.Variant))
+        assert(tc_decl_of(call) == Some(Decl.Node(node_of(NodeKind.TypeVariant, "Errno"))))
+        assert_no_ice("Errno(3)", lower_call(call))
+    }
+}
+
+test "a newtype call with no callee kind is incomplete" {
+    with handler Diag {} {
+        let _ = probe("fk_newtype_no_kind", src_variants())
+        agreement_checks_read("")
+        let call = rhs_of("e")
+        tc_call_kind_forget(call)
+        assert_ice_saying("Errno(3) with no kind", lower_call(call), "CallRecordIncomplete", "no callee kind")
+    }
+}
+
+// ── Namespace call ───────────────────────────────────────────────────────
+
+test "a namespace op records the handle op kind" {
+    with handler Diag {} {
+        let _ = probe("fk_ns_record", src_namespace())
+        assert(tc_call_kind(rhs_of("args")) == Some(CallReach.HandleOp))
+        let _ = probe("fk_ns_println_record", src_println())
+        let call = println_call()
+        assert(tc_call_kind(call) == Some(CallReach.HandleOp))
+        assert_no_ice("io.println", lower_call(call))
+    }
+}
+
+test "a namespace op recorded as a module function disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("fk_ns_as_module", src_println())
+        agreement_checks_read("")
+        let call = println_call()
+        tc_call_kind_plant(call, CallReach.Fn)
+        assert_ice_saying("io.println recorded as Fn", lower_call(call), "LoweringRecordDisagrees", "callee kind Fn")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a namespace op with no callee kind is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("fk_ns_println_no_kind", src_println())
+        agreement_checks_read("")
+        let call = println_call()
+        tc_call_kind_forget(call)
+        assert_ice_saying("io.println with no kind", lower_call(call), "CallRecordIncomplete", "no callee kind")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a namespace call with no callee kind is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("fk_ns_no_kind", src_namespace())
+        agreement_checks_read("")
+        let call = rhs_of("args")
+        tc_call_kind_forget(call)
+        assert_ice_saying("env.args() with no kind", lower_call(call), "CallRecordIncomplete", "no callee kind")
+    }
+}
+
+test "a namespace call recorded with a kind no namespace call has disagrees" {
+    with handler Diag {} {
+        let _ = probe("fk_ns_user_op", src_namespace())
+        agreement_checks_read("")
+        let call = rhs_of("args")
+        tc_call_kind_plant(call, CallReach.UserOp)
+        assert_ice_saying("env.args() recorded as UserOp", lower_call(call), "LoweringRecordDisagrees", "callee kind UserOp")
+    }
+}
+
+// ── Unclaimed method call ────────────────────────────────────────────────
+
+test "the type check leaves an unclaimed method call its receiver role" {
+    with handler Diag {} {
+        let _ = probe_but("fk_unclaimed_role", src_unclaimed(), "UnresolvedMethod")
+        assert(tc_head_role(rhs_of("ys")) == Some(Receiver.Value))
+    }
+}
+
+test "an unclaimed call names its receiver by the recorded role" {
+    with handler Diag {} {
+        let _ = probe_but("fk_unclaimed_module", src_unclaimed(), "UnresolvedMethod")
+        let call = rhs_of("ys")
+        tc_unclaimed_call_plant(call)
+        tc_head_role_plant(call, Receiver.Module)
+        assert_ice_saying("xs.concat recorded as a module call", lower_call(call), "UnresolvedMethodAtCodegen", "`concat` on module `xs`")
+    }
+}
+
+test "an unclaimed call with no receiver role is incomplete" {
+    with handler Diag {} {
+        let _ = probe_but("fk_unclaimed_no_role", src_unclaimed(), "UnresolvedMethod")
+        let call = rhs_of("ys")
+        tc_unclaimed_call_plant(call)
+        tc_head_role_forget(call)
+        assert_ice_saying("xs.concat with no role", lower_call(call), "CallRecordIncomplete", "no receiver role")
+    }
+}
+
+test "an unclaimed call under a type head names the head, not a type it does not have" {
+    with handler Diag {} {
+        let _ = probe_but("fk_unclaimed_type_head", src_unclaimed(), "UnresolvedMethod")
+        let call = rhs_of("ys")
+        tc_unclaimed_call_plant(call)
+        tc_head_role_plant(call, Receiver.TypeOwner)
+        assert_ice_saying("xs.concat recorded with a type head", lower_call(call), "UnresolvedMethodAtCodegen", "`concat` on `xs`")
+    }
+}
+
+fn src_unclaimed_namespace() -> Str {
+    #"fn main() {
+    let fd = net.frobnicate("localhost", 8080)
+    let _keep = [fd]
+}
+"#
+}
+
+test "the type check gives an unclaimed call on a namespace head the namespace role" {
+    with handler Diag {} {
+        let _ = probe_but("fk_unclaimed_ns_role", src_unclaimed_namespace(), "UnresolvedMethod")
+        assert(tc_head_role(rhs_of("fd")) == Some(Receiver.Namespace))
+    }
+}
+
+// Two enums declare `Dot`, so the record holds no one declaration. The call builds the variant of
+// the enum it is typed at.
+fn src_shared_variant() -> Str {
+    #"type A {
+    Dot(Int)
+    Ax
+}
+
+type B {
+    Dot(Int)
+    Bx
+}
+
+fn main() {
+    let a: A = Dot(1)
+    let _keep = [a]
+}
+"#
+}
+
+test "a variant two enums declare is built from the enum the call is typed at" {
+    with handler Diag {} {
+        let _ = probe("fk_shared_variant", src_shared_variant())
+        let call = rhs_of("a")
+        assert(tc_call_kind(call) == Some(CallReach.Variant))
+        assert(tc_decl_of(call).is_none())
+        assert_no_ice("Dot(1) typed at A", lower_call(call))
+    }
+}

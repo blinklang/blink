@@ -581,7 +581,21 @@ this exception.
   switch on, each kind, role, binder or variant declaration slot it reads and
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
   at that node. Lowering builds a method call by its `role`, so a method call
-  with no role is `CallRecordIncomplete` with the switch off too.
+  with no role is `CallRecordIncomplete` with the switch off too. The same
+  holds for three more reads that build by the record. A bare call past the
+  `Fn` rung builds a variant by its `kind` and its `decl`. A namespace head
+  (`env.args()`) builds an op only for a `kind` the `NamespaceCall` arm
+  takes; another kind is `LoweringRecordDisagrees`. A module call under that
+  name has the role `Module` and never reaches it, so `is_intrinsic_method`
+  and `is_import_module_name` are off the build path (`cc_receiver_role`
+  still reads them, with the switch on). The backstop for a call no arm of
+  inference claimed names the head by its `role`. Each with no kind, or no
+  role, is `CallRecordIncomplete`.
+- **Still read from the spelling.** These reads have no slot yet: the op a
+  namespace call runs (`ns == ns_io` and the other per-namespace rungs), the
+  built-in free fn rung of `lower_fn_call` and the bare carriers in
+  `lower_call_expr`, and a bare variant that two enums declare (it has no
+  one `decl` to record, so it reads the enum the call is typed at).
 - **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus
   sweep (`AGREEMENT_CHECKS`). The ICE is live there.
 
