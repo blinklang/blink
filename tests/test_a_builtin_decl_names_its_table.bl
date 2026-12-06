@@ -1,0 +1,133 @@
+// The decl slot of a call that reaches a built-in names the table the built-in comes from: a
+// constructor, an intrinsic form, or a row of the built-in method table. A reader takes the
+// value as what it says, with no need of the call's kind, so an id of one table is never read
+// as an index into another.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, assert_eq_str}
+import cg_call.{lower_call}
+import parser.{node_count, node_kind, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_decl_of, Decl, BuiltinCtor, IntrinsicForm, tc_builtin_ctor_plant, tc_builtin_method_plant, tc_call_kind_plant, CallReach, TyKind}
+import ir.{ir_c_name}
+import builtin_methods.{builtin_method_row, builtin_recv_name, builtin_method_index}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src() -> Str {
+    "type Shape \{\n    Map\n    Circle\n}\n\nfn main() \{\n    let m: Map[Int, Int] = Map()\n    let s = \"abc\"\n    let n = s.len()\n    let sb = StringBuilder.new()\n    trace.log(\"t\", \"x\")\n    io.println(\"\{m.len()} \{n}\")\n}\n"
+}
+
+fn ctor_name(c: BuiltinCtor) -> Str {
+    match c {
+        BuiltinCtor.MapCtor => "Map"
+        BuiltinCtor.SetCtor => "Set"
+        BuiltinCtor.BytesCtor => "Bytes"
+        BuiltinCtor.StringBuilderCtor => "StringBuilder"
+        BuiltinCtor.RawCtor => "Raw"
+        BuiltinCtor.SomeCtor => "Some"
+        BuiltinCtor.NoneCtor => "None"
+        BuiltinCtor.OkCtor => "Ok"
+        BuiltinCtor.ErrCtor => "Err"
+    }
+}
+
+fn form_name(f: IntrinsicForm) -> Str {
+    match f {
+        IntrinsicForm.OldSnapshot => "old"
+        IntrinsicForm.RangeBounds => "range_bounds"
+        IntrinsicForm.OnPanic => "on_panic"
+        IntrinsicForm.TraceLog => "trace.log"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => "ctor {ctor_name(c)}"
+        Some(Decl.Intrinsic(f)) => "intrinsic {form_name(f)}"
+        Some(Decl.Row(i)) => match builtin_method_row(i) {
+            Some(row) => "row {builtin_recv_name(row.recv)}.{row.name}"
+            None => "no row {i}"
+        }
+        Some(Decl.Node(_)) => "node"
+        Some(Decl.Binder(_)) => "binder"
+        None => "none"
+    }
+}
+
+// The first method call in the probe's own source whose method is `name`.
+fn method_call_named(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no call of `.{name}` in the probe")
+    assert(false)
+    -1
+}
+
+test "each built-in reached records the table it comes from" {
+    with handler Diag {} {
+        probe("decl_table", src())
+        assert_eq_str("Map() beside a variant Map", decl_at(rhs_of("m")), "ctor Map")
+        assert_eq_str("s.len()", decl_at(rhs_of("n")), "row Str.len")
+        assert_eq_str("StringBuilder.new()", decl_at(rhs_of("sb")), "row StringBuilderHead.new")
+        assert_eq_str("trace.log", decl_at(method_call_named("log")), "intrinsic trace.log")
+    }
+}
+
+// A built-in method call takes a row. A constructor in its place is a wrong record, so lowering
+// stops and builds nothing.
+test "a constructor recorded on a built-in method call disagrees, and is never read as a row" {
+    with handler Diag {} {
+        probe("decl_table_ctor_on_row", src())
+        agreement_checks_read("")
+        let call = rhs_of("n")
+        tc_builtin_ctor_plant(call, BuiltinCtor.MapCtor)
+        assert_ice_saying("s.len() recorded as the Map constructor", lower_call(call), "LoweringRecordDisagrees", "row of the method table")
+    }
+}
+
+test "a constructor recorded on a built-in static call disagrees, and is never read as a row" {
+    with handler Diag {} {
+        probe("decl_table_ctor_on_static_row", src())
+        agreement_checks_read("")
+        let call = rhs_of("sb")
+        tc_builtin_ctor_plant(call, BuiltinCtor.StringBuilderCtor)
+        assert_ice_saying("StringBuilder.new() recorded as the StringBuilder constructor", lower_call(call), "LoweringRecordDisagrees", "row of the method table")
+    }
+}
+
+// The decl alone says it is a row, so the kind is not read to build it.
+test "a row recorded under another kind still builds that row" {
+    with handler Diag {} {
+        probe("decl_table_row_other_kind", src())
+        agreement_checks_read("")
+        let call = rhs_of("sb")
+        tc_call_kind_plant(call, CallReach.Builtin)
+        let got = lower_call(call)
+        assert_eq(ice_count(), 0)
+        assert_eq_str("StringBuilder.new() under kind Builtin", ir_c_name(got), "blink_sb_new")
+    }
+}
+
+test "a row recorded on a value method call under another kind still builds that row" {
+    with handler Diag {} {
+        probe("decl_table_value_row_other_kind", src())
+        agreement_checks_read("")
+        let call = rhs_of("n")
+        // A row whose name differs from the call's, so a build by name shows.
+        tc_builtin_method_plant(call, builtin_method_index(TyKind.Str, "byte_len").unwrap())
+        tc_call_kind_plant(call, CallReach.Builtin)
+        let got = lower_call(call)
+        assert_eq(ice_count(), 0)
+        assert_eq_str("s.len() with the byte_len row under kind Builtin", ir_c_name(got), "blink_str_len")
+    }
+}
+
+test "the program runs and prints its values" {
+    let run = compile_test_helpers.compile_and_run(src(), "decl_table_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "0 3\n")
+}

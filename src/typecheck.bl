@@ -29765,7 +29765,7 @@ type LocalBinders {
     self_target: Map[Int, Int]
     // The builtin a constructor-shaped call builds where a declaration shares its name. Kept
     // apart from tc_intrinsic_calls, whose readers take every entry as an intrinsic form.
-    builtin_ctor: Map[Int, Int]
+    builtin_ctor: Map[Int, BuiltinCtor]
     // The row of the built-in method table a built-in method call reaches, keyed by the
     // MethodCall, so a later reader takes the row by index and never matches the name again. An
     // enum head's member named as a value has the row of its call, keyed by the FieldAccess.
@@ -29820,12 +29820,41 @@ pub fn tc_builtin_method_forget(call_node: Int) ! State {
     let _ = tc_local_binder.builtin_method.remove(call_node)
 }
 
+pub fn tc_builtin_ctor_plant(call_node: Int, c: BuiltinCtor) ! State {
+    tc_local_binder.builtin_ctor.insert(call_node, c)
+}
+
 // What a name or a call reaches: a declaration node, the node that binds a local, or a built-in.
-// A built-in carries an id, not a spelling, so a reader never decides by the name.
+// A built-in names its table, so a reader never decides by the name, and never needs the call's
+// kind to know what an id means.
 pub type Decl {
     Node(Int)
     Binder(Int)
-    Builtin(Int)
+    Ctor(BuiltinCtor)
+    Intrinsic(IntrinsicForm)
+    // An index into builtin_method_row; it means nothing in another table.
+    Row(Int)
+}
+
+// The builtins a variant's spelling can share. A call that builds one records it in the decl
+// slot in place of the variant name resolution recorded for the spelling.
+pub type BuiltinCtor {
+    MapCtor
+    SetCtor
+    BytesCtor
+    StringBuilderCtor
+    RawCtor
+    SomeCtor
+    NoneCtor
+    OkCtor
+    ErrCtor
+}
+
+pub type IntrinsicForm {
+    OldSnapshot
+    RangeBounds
+    OnPanic
+    TraceLog
 }
 
 // The `decl` slot, read over the tables typecheck keeps for it. None when no table answers.
@@ -29837,7 +29866,7 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     // payload-free variant read as a value records its variant as a call of it does.
     if k == NodeKind.FieldAccess {
         match tc_local_binder.builtin_method.get(node) {
-            Some(row) => return Some(Decl.Builtin(row))
+            Some(row) => return Some(Decl.Row(row))
             None => {}
         }
         let d = tc_call_decl_node(node)
@@ -29846,11 +29875,16 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
     if k == NodeKind.Call || k == NodeKind.MethodCall {
         // An intrinsic answers first: a call typecheck read as one reaches no declaration,
         // whatever name resolution recorded for its spelling.
-        let id = tc_intrinsic_calls.get(node) ?? (tc_local_binder.builtin_ctor.get(node) ?? -1)
-        if id >= 0 { return Some(Decl.Builtin(id)) }
-        // A built-in method's id is a row index, told apart from an intrinsic's by the call kind.
+        match tc_intrinsic_calls.get(node) {
+            Some(f) => return Some(Decl.Intrinsic(f))
+            None => {}
+        }
+        match tc_local_binder.builtin_ctor.get(node) {
+            Some(c) => return Some(Decl.Ctor(c))
+            None => {}
+        }
         match tc_local_binder.builtin_method.get(node) {
-            Some(row) => return Some(Decl.Builtin(row))
+            Some(row) => return Some(Decl.Row(row))
             None => {}
         }
         let d = tc_call_decl_node(node)
@@ -32620,11 +32654,11 @@ fn tc_range_into_iter_type(range_t: Int, node: Int) -> Int ! Diag.Report {
 // field (sections/02_syntax.md §2.10), so only a lib/std module may call it, and a fn of
 // the same name wins over it there as everywhere else.
 pub fn tc_call_is_range_bounds(call_node: Int) -> Bool ! State {
-    (tc_intrinsic_calls.get(call_node) ?? 0) == INTRINSIC_RANGE_BOUNDS
+    tc_intrinsic_calls.get(call_node) == Some(IntrinsicForm.RangeBounds)
 }
 
 fn tc_check_range_bounds_call(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    tc_intrinsic_calls.insert(node, INTRINSIC_RANGE_BOUNDS)
+    tc_intrinsic_calls.insert(node, IntrinsicForm.RangeBounds)
     let args_sl = node_args(node)
     let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
     if got != 1 {
@@ -44385,7 +44419,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if fn_name == "old" && tc_in_ensures_predicate != 0 {
                     let args_sl = node_args(node)
                     if args_sl != -1 && sublist_length(args_sl) == 1 {
-                        tc_intrinsic_calls.insert(node, INTRINSIC_OLD)
+                        tc_intrinsic_calls.insert(node, IntrinsicForm.OldSnapshot)
                         return infer_type(sublist_get(args_sl, 0))
                     }
                 }
@@ -46144,7 +46178,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // local that shadows the namespace spelling on its own receiver-typed arm.
             if nr_receiver_is_defined(obj_written) == 0 && is_intrinsic_method(obj_name, method) != 0 && !tc_head_reads_module(head_role, obj_name, method) {
                 tc_note_head_role(node, Receiver.Namespace)
-                if obj_name == "trace" && method == "log" { tc_intrinsic_calls.insert(node, INTRINSIC_TRACE_LOG) }
+                if obj_name == "trace" && method == "log" { tc_intrinsic_calls.insert(node, IntrinsicForm.TraceLog) }
                 let surface_root = builtin_op_root_of_handle(obj_name)
                 if surface_root != "" && builtin_op_surface_fn(surface_root, method) != "" {
                     let surface_ret = tc_infer_builtin_surface_call(node, surface_root, obj_name, method)
@@ -49471,40 +49505,27 @@ let mut tc_fn_contract: Map[Int, (List[Int], List[Int])] = Map()
 // intrinsic as the value. Codegen lowers exactly these, so a call to a user fn named `old`,
 // `range_bounds` or `on_panic` is never read as the intrinsic. tc_check_trace_messages
 // checks the `msg` of each `trace.log`.
-let INTRINSIC_OLD = 1
-let INTRINSIC_RANGE_BOUNDS = 2
-let INTRINSIC_ON_PANIC = 3
-let INTRINSIC_TRACE_LOG = 4
-// The builtins a variant's spelling can share, so a call that builds one has an id in the
-// decl slot in place of the variant name resolution recorded for it.
-let INTRINSIC_MAP = 5
-let INTRINSIC_SET = 6
-let INTRINSIC_BYTES = 7
-let INTRINSIC_STRING_BUILDER = 8
-let INTRINSIC_RAW = 9
-let INTRINSIC_SOME = 10
-let INTRINSIC_NONE = 11
-let INTRINSIC_OK = 12
-let INTRINSIC_ERR = 13
-let mut tc_intrinsic_calls: Map[Int, Int] = Map()
+let mut tc_intrinsic_calls: Map[Int, IntrinsicForm] = Map()
 
-fn tc_builtin_ctor_id(name: Str) -> Int {
+// The builtin a constructor-shaped name builds, or None. Name resolution recorded a variant of
+// the same spelling, so the decl slot needs the builtin in its place.
+fn tc_builtin_ctor_of(name: Str) -> Option[BuiltinCtor] {
     match name {
-        "Map" => INTRINSIC_MAP
-        "Set" => INTRINSIC_SET
-        "Bytes" => INTRINSIC_BYTES
-        "StringBuilder" => INTRINSIC_STRING_BUILDER
-        "Raw" => INTRINSIC_RAW
-        "Some" => INTRINSIC_SOME
-        "None" => INTRINSIC_NONE
-        "Ok" => INTRINSIC_OK
-        "Err" => INTRINSIC_ERR
-        _ => 0
+        "Map" => Some(BuiltinCtor.MapCtor)
+        "Set" => Some(BuiltinCtor.SetCtor)
+        "Bytes" => Some(BuiltinCtor.BytesCtor)
+        "StringBuilder" => Some(BuiltinCtor.StringBuilderCtor)
+        "Raw" => Some(BuiltinCtor.RawCtor)
+        "Some" => Some(BuiltinCtor.SomeCtor)
+        "None" => Some(BuiltinCtor.NoneCtor)
+        "Ok" => Some(BuiltinCtor.OkCtor)
+        "Err" => Some(BuiltinCtor.ErrCtor)
+        _ => None
     }
 }
 
 // The kind slot of a call. A call that builds a builtin whose spelling a variant shares also
-// gets the builtin's id, which the decl slot answers before the variant the name pass recorded.
+// gets the builtin's constructor, which the decl slot answers before the variant the name pass recorded.
 // A built-in method call gets the index of its row in the built-in method table.
 fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
     let f = tc_call_facts(node)
@@ -49519,16 +49540,16 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
     if f.kind != CallReach.Builtin || f.decl >= 0 { return }
     let d = tc_call_decl_node(node)
     if d < 0 || node_kind(d) == NodeKind.FnDef { return }
-    let id = tc_builtin_ctor_id(node_name(d))
-    if id == 0 {
-        if compiler_gates.agreement_checks {
-            diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
-                "`{node_name(d)}` builds a builtin, but the builtin has no id for the decl slot", node,
-                "tc_builtin_ctor_id must list each builtin is_builtin_fn spells with an uppercase letter")
+    match tc_builtin_ctor_of(node_name(d)) {
+        Some(c) => tc_local_binder.builtin_ctor.insert(node, c)
+        None => {
+            if compiler_gates.agreement_checks {
+                diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
+                    "`{node_name(d)}` builds a builtin, but the builtin has no constructor for the decl slot", node,
+                    "tc_builtin_ctor_of must list each builtin is_builtin_fn spells with an uppercase letter")
+            }
         }
-        return
     }
-    tc_local_binder.builtin_ctor.insert(node, id)
 }
 
 // A built-in method's answer depends on its receiver's type, so a method call taken as built-in
@@ -49655,7 +49676,7 @@ pub fn tc_ensures_preds_of(fn_node: Int) -> List[Int] ! State {
 }
 
 pub fn tc_is_old_snapshot(node: Int) -> Bool ! State {
-    (tc_intrinsic_calls.get(node) ?? 0) == INTRINSIC_OLD
+    tc_intrinsic_calls.get(node) == Some(IntrinsicForm.OldSnapshot)
 }
 
 // The @requires and @ensures predicates, typed in the fn's own scope so their runtime checks
@@ -50134,7 +50155,7 @@ fn tc_note_on_panic_hiding_since(before: Int, item: Int) ! Diag.Report {
 }
 
 fn nr_check_panic_hook_item(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    tc_intrinsic_calls.insert(item, INTRINSIC_ON_PANIC)
+    tc_intrinsic_calls.insert(item, IntrinsicForm.OnPanic)
     let args = node_args(item)
     if args != -1 {
         let mut i = 0
@@ -50148,7 +50169,7 @@ fn nr_check_panic_hook_item(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
 // Whether `item` installs the built-in panic hook. Codegen reads this, since the item has no
 // handler value.
 pub fn tc_is_panic_hook_item(item: Int) -> Bool ! State {
-    (tc_intrinsic_calls.get(item) ?? 0) == INTRINSIC_ON_PANIC
+    tc_intrinsic_calls.get(item) == Some(IntrinsicForm.OnPanic)
 }
 
 // `at` is the name `on_panic`, which is the primary span of each label but the `as x` one.
@@ -50254,7 +50275,7 @@ fn tc_is_entry_main(decl: Int) -> Bool {
 // A program that reaches codegen with a hook holds it in its entry `main`: placement reports
 // it in each other place.
 pub fn tc_program_has_panic_hook() -> Bool ! State {
-    tc_intrinsic_calls.values().contains(INTRINSIC_ON_PANIC)
+    tc_intrinsic_calls.values().contains(IntrinsicForm.OnPanic)
 }
 
 // The type of `f` in `on_panic(f)`.
@@ -50377,7 +50398,7 @@ fn tc_check_trace_messages() -> Set[Int] ! TypeCheck.Resolve, Diag.Report {
     let mut msg_ran: Set[Int] = Set()
     let mut calls: List[Int] = []
     for (call, kind) in tc_intrinsic_calls {
-        if kind == INTRINSIC_TRACE_LOG { calls.push(call) }
+        if kind == IntrinsicForm.TraceLog { calls.push(call) }
     }
     if calls.len() == 0 { return msg_ran }
     let assigns = tc_tm_assigns()

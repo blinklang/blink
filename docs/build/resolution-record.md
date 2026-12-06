@@ -10,7 +10,7 @@ Some readers decide the same fact again by spelling, by name, or by a second
 solver. A record that stops this must meet three requests:
 
 - **Callee kind.** Typecheck writes, for each call and name, the callee kind and
-  the declaration or built-in id. Lowering switches on this record.
+  the declaration or the built-in. Lowering switches on this record.
   Typecheck, the arity check and lowering read one built-in method table. An
   entry with no lowering then fails a gate. The user does not get an internal
   error.
@@ -41,7 +41,7 @@ The record has five slots. A node gets only the slots that apply to its kind
 
 | Slot | Holds | Written in | Readable from |
 |---|---|---|---|
-| `decl` | a declaration node, a local binder node, or a built-in id | name pass, then inference for method calls | end of the name pass for names; end of inference for method calls |
+| `decl` | a declaration node, a local binder node, or a built-in (a constructor, an intrinsic form, or a method-table row) | name pass, then inference for method calls | end of the name pass for names; end of inference for method calls |
 | `role` | the receiver role of `obj` in `obj.f(..)` and `obj.f` | name pass | end of the name pass |
 | `kind` | the callee kind of a call or a value reference | inference | end of inference (before the flush) |
 | `binds` | binder tids in binder order: fn binders, then impl binders | inference | after the finalization flush |
@@ -54,9 +54,10 @@ The record has five slots. A node gets only the slots that apply to its kind
 - a declaration node (fn, let, type, variant, trait, effect, method, op),
 - a local binder node (a parameter, a `let`, a pattern binder, a closure
   parameter),
-- a built-in id: an entry in the one built-in table (see slot `kind`), for a
-  name or a method that no source declaration answers, such as `xs.len()` on
-  a `List` or `io.println(..)`.
+- a built-in, as a value that names its table: a constructor (`Map`, `Some`,
+  `Err`, ...), an intrinsic form (`old`, `trace.log`, ...), or a row of the
+  built-in method table. It is for a name or a method that no source
+  declaration answers, such as `xs.len()` on a `List` or `io.println(..)`.
 
 For a read of a leaf of a module-level destructuring `let`, the declaration is
 the leaf pattern node, and lowering does not build that read yet. This is also
@@ -405,7 +406,7 @@ Each per-node table today, and the slot that replaces it.
 | `tc_call_decl` | call node, a std trait method or payload-free variant read as a value | decl node | `decl` |
 | `tc_global_read_decl` | ident / field / call-through-value node | decl node | `decl` |
 | `tc_local_binder` | ident node | binder node | `decl` |
-| `tc_intrinsic_calls` | call node | intrinsic number | `kind` |
+| `tc_intrinsic_calls` | call node | `IntrinsicForm` | `kind`, `decl` |
 | `tc_mc_obj_value_marks` | call node | 0 / 1 | `role` |
 | `tc_name_position_is_value` | ident node | 0 / 1 | `role` |
 | `CallFacts.static_owners` | call node | type name (Str) | `decl`, `self_target` |
@@ -423,7 +424,7 @@ Each per-node table today, and the slot that replaces it.
 
 The tables that hold a name (`static_owners`, `trait_heads`,
 `tc_call_declared_name`) hold a declaration node in the record. A built-in
-with no declaration holds a built-in id.
+with no declaration holds the built-in (`Ctor`, `Intrinsic` or `Row`).
 
 **Mono reads the record.** Mono solves no binder again. Every reference it
 instances reads its callee through one accessor, `reference_decl()`
@@ -482,8 +483,9 @@ Each slot is one `Map` keyed by node (answer to question 1), held in
 | `kind` | `call_kind: Map[Int, CallReach]` (question 5: `CallReach` is the enum) | inference, at the type stamp of each call, and again after the late std-method judge |
 | `self_target` | `self_target: Map[Int, Int]`, keyed by the `Self` head | the walk of an impl body |
 
-`Decl` is `Node(Int)`, `Binder(Int)` or `Builtin(Int)` (question 2). A
-`Builtin` holds an id, not a spelling. The `binds`
+`Decl` is `Node(Int)`, `Binder(Int)`, `Ctor(BuiltinCtor)`,
+`Intrinsic(IntrinsicForm)` or `Row(Int)` (question 2). A built-in holds its
+table and its entry, not a spelling, so a reader needs no `kind` to read it. The `binds`
 slot is not part of step 1: `BinderRecord` holds it (see above).
 No reader uses `self_target` in step 1, and no check compares it: lowering
 and mono still read `CallFacts.self_heads` and `static_owners`. Step 2 moves
@@ -624,7 +626,7 @@ or its own test file.
 | b | `rand.int(..)` through its std wrapper | the `OpWrapper` arm, reading the head as the handle |
 | c | a std trait method (`eq`, `cmp`, `clone`, `debug`, `hash`) on a fieldless enum or on a receiver a later fill types | the kind reads the owner lowering reads (`tc_std_trait_owns`): a fieldless enum's `eq` and `cmp` are `BuiltinMethod`, a type parameter is `TraitBound`, and a written impl or a derive is `TraitImpl`. The `decl` slot is the trait's own method (see below), so the owner step, not the kind, names the derive |
 | d | `default.op(..)` in a handler of a user effect | the role is `EffectHandle` |
-| e | `Map()` and `Set()` where a variant of the same name is in scope (the compiler's own `TyKind`) | name resolution records the variant. The kind is `Builtin` when the call does not build the variant, as lowering decides, and the `decl` slot is `Builtin` with the id of that builtin (see below) |
+| e | `Map()` and `Set()` where a variant of the same name is in scope (the compiler's own `TyKind`) | name resolution records the variant. The kind is `Builtin` when the call does not build the variant, as lowering decides, and the `decl` slot is `Ctor` with the constructor of that builtin (see below) |
 
 Std trait methods the compiler answers. A dotted call of an open std trait
 method that the compiler answers on its receiver (`x.cmp(y)` on an Int,
@@ -673,17 +675,17 @@ side to keep. The spec removes `Map()`, `Set()` and `Bytes()` as forms
 of those is open work for the compiler and outside step 1. Until it lands,
 the record says what the compiler builds today.
 
-The `decl` slot of such a call is `Decl.Builtin(id)`, not the variant. At the
+The `decl` slot of such a call is `Decl.Ctor(c)`, not the variant. At the
 type stamp, `tc_note_call_kind` writes the kind, and for a `Builtin` call that
-has a recorded declaration that is not a fn it puts the builtin's id
-(`INTRINSIC_MAP` to `INTRINSIC_ERR`, one for each builtin that
-`is_builtin_fn` spells with an uppercase letter) in `tc_local_binder.builtin_ctor`.
+has a recorded declaration that is not a fn it puts the constructor
+(`BuiltinCtor`, one variant for each builtin that `is_builtin_fn` spells with
+an uppercase letter) in `tc_local_binder.builtin_ctor`.
 That table is apart from `tc_intrinsic_calls`, because other readers take
 each entry of `tc_intrinsic_calls` as an intrinsic form (the stamp assert
 skips its callee). Each walk removes the call's entry before it writes the
-kind, so a later walk that reads the call otherwise leaves no stale id.
-`tc_decl_of` reads both tables before `tc_call_decl`: a call that typecheck
-read as a builtin reaches no declaration. A spelling with no id is
+kind, so a later walk that reads the call another way leaves no stale entry.
+`tc_decl_of` reads `tc_intrinsic_calls`, `builtin_ctor` and `builtin_method` before `tc_call_decl`: a call that typecheck
+read as a builtin reaches no declaration. A spelling with no constructor is
 `CallRecordIncomplete` under the switch.
 
 The `for` binder. The name pass scopes a `for` binder at the `ForIn` node,
@@ -710,7 +712,9 @@ both nodes.
    `tc_node_tid` is), one `Map[Int, Record]`, or one parallel list for each
    slot?
 2. **Value of `decl`.** One `Int` with a separate tag (declaration, binder,
-   built-in), or an enum with a payload?
+   built-in), or an enum with a payload? Answered: an enum with a payload. A
+   built-in names its table (`Ctor`, `Intrinsic`, `Row`), so no reader reads
+   `kind` to know what an id means.
 3. **Fold or keep.** Do `tc_call_decl`, `tc_global_read_decl` and
    `tc_local_binder` move into `decl` in step 1, or stay and get read through
    the record until step 3?
