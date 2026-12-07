@@ -604,7 +604,13 @@ this exception.
   `LoweringRecordDisagrees`, and a `Builtin` static call with no constructor
   and no row is `CallRecordIncomplete`. With the switch on,
   `cc_check_carrier_spelling` reports a spelling that names another constructor
-  of the same carrier. A bare call past the
+  of the same carrier. A carrier's `None` read as a value through its type,
+  an alias of it or a renamed core import (`Option.None`, `OI.None`,
+  `O.None`) records the `None` constructor in its `decl` and the kind
+  `Builtin`, and builds from that constructor. A payload constructor, a
+  constructor of a builtin that builds no carrier, or `None` at a value not
+  typed as an Option is `LoweringRecordDisagrees`, and an access with the
+  `Builtin` kind and no constructor is `CallRecordIncomplete`. A bare call past the
   `Fn` rung builds a variant by its `kind` and its `decl`. A field access
   that reads a payload-free variant (`Colour.Red`, `Self.Red`) builds it by
   its `decl` when either slot says variant, and needs both: no `Variant` kind

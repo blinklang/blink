@@ -1,0 +1,196 @@
+// A payload-free carrier read through its type's name (`Option.None`, an imported alias
+// `O.None`, a type alias that pins the instance `OI.None`) records the carrier's constructor
+// and the built-in kind, as a call through the head does. Lowering builds the value from that
+// record, not from the qualifier and member spelling. Each row below plants another
+// constructor, forgets the record, or plants a kind that reads another table, and shows what
+// lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, last_ice_message}
+import cg_expr.{lower_expr}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, BuiltinCtor, CallReach, tc_builtin_ctor_plant, tc_builtin_ctor_forget, tc_call_kind_plant}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_values() -> Str {
+    #"import blink.core.{Option as O}
+
+type OI = Option[Int]
+
+const CVT_X: Option[Int] = Option.None
+const CVT_Y: O[Int] = O.None
+const CVT_Z: OI = OI.None
+
+type Mode {
+    None
+    Some(Int)
+}
+
+fn main() {
+    let a: Option[Int] = Option.None
+    let b: O[Int] = O.None
+    let c = OI.None
+    let d: Option[Str] = Option.None
+    let m = Mode.None
+    let n = match m {
+        Mode.None => 0
+        Mode.Some(k) => k
+    }
+    io.println("{a.is_none()} {b.is_none()} {c.is_none()} {d.is_none()} {n}")
+    io.println("{CVT_X.is_none()} {CVT_Y.is_none()} {CVT_Z.is_none()}")
+}
+"#
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => match c {
+            BuiltinCtor.SomeCtor => "Some"
+            BuiltinCtor.NoneCtor => "None"
+            BuiltinCtor.OkCtor => "Ok"
+            BuiltinCtor.ErrCtor => "Err"
+            BuiltinCtor.MapCtor | BuiltinCtor.SetCtor | BuiltinCtor.BytesCtor | BuiltinCtor.StringBuilderCtor | BuiltinCtor.RawCtor => "another builtin"
+        }
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.HandleOp(_)) => "HandleOp"
+        None => "none"
+    }
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn assert_records_none(local: Str) ! IO.Print {
+    let value = rhs_of(local)
+    assert_eq_text("{local} decl", decl_at(value), "None")
+    assert_eq_text("{local} kind", kind_at(value), "Builtin")
+}
+
+fn assert_lowers_clean(label: Str, got: Int) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "a carrier's None read through its type, an imported alias or a pinning type alias records the None constructor" {
+    with handler Diag {} {
+        probe("cvt_record", src_values())
+        assert_records_none("a")
+        assert_records_none("b")
+        assert_records_none("c")
+        assert_records_none("d")
+    }
+}
+
+test "a carrier's None in a const records the None constructor" {
+    with handler Diag {} {
+        probe("cvt_const_record", src_values())
+        assert_records_none("CVT_X")
+        assert_records_none("CVT_Y")
+        assert_records_none("CVT_Z")
+    }
+}
+
+test "a user enum's own None read through its type records its variant, not the carrier's" {
+    with handler Diag {} {
+        probe("cvt_user_none", src_values())
+        assert_eq_text("m decl", decl_at(rhs_of("m")), "Node")
+    }
+}
+
+// ── A planted constructor is what lowering checks ───────────────────────
+
+// A value read through a type's name takes no argument, so a payload constructor, or the
+// constructor of a builtin that is no carrier, was recorded for some other use.
+test "a carrier value recorded at a payload constructor or a non-carrier constructor disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [
+            (BuiltinCtor.SomeCtor, "Some"),
+            (BuiltinCtor.OkCtor, "Ok"),
+            (BuiltinCtor.ErrCtor, "Err"),
+            (BuiltinCtor.MapCtor, "no carrier"),
+        ]
+        let mut i = 0
+        for p in plants {
+            let (c, said) = p
+            for local in ["a", "c"] {
+                probe("cvt_other_ctor_{i}_{local}", src_values())
+                agreement_checks_read("")
+                let value = rhs_of(local)
+                tc_builtin_ctor_plant(value, c)
+                assert_ice_saying("{local} recorded as {said}", lower_expr(value), "LoweringRecordDisagrees", said)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The None constructor builds only an Option, so one recorded at a user enum's own None was
+// recorded for some other node.
+test "a None constructor recorded at a value typed as a user enum disagrees with the switch off" {
+    with handler Diag {} {
+        probe("cvt_ctor_on_enum", src_values())
+        agreement_checks_read("")
+        let value = rhs_of("m")
+        tc_builtin_ctor_plant(value, BuiltinCtor.NoneCtor)
+        assert_ice_saying("Mode.None recorded as the carrier None", lower_expr(value), "LoweringRecordDisagrees", "Mode")
+    }
+}
+
+// A kind that names the method table does not make the None constructor a row.
+test "a carrier value whose kind was planted as a built-in method still builds its None" {
+    with handler Diag {} {
+        probe("cvt_kind_row", src_values())
+        agreement_checks_read("")
+        let value = rhs_of("a")
+        tc_call_kind_plant(value, CallReach.BuiltinMethod)
+        assert_lowers_clean("Option.None with kind BuiltinMethod", lower_expr(value))
+    }
+}
+
+// ── A forgotten record ──────────────────────────────────────────────────
+
+test "a carrier value whose constructor was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["a", "b", "c"] {
+            probe("cvt_forgotten_{local}", src_values())
+            agreement_checks_read("")
+            let value = rhs_of(local)
+            tc_builtin_ctor_forget(value)
+            assert_ice_saying("{local} with no constructor", lower_expr(value), "CallRecordIncomplete", "no constructor")
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "each carrier None read through a type name still lowers clean" {
+    with handler Diag {} {
+        for local in ["a", "b", "c", "d", "m", "CVT_X", "CVT_Y", "CVT_Z"] {
+            probe("cvt_clean_{local}", src_values())
+            agreement_checks_read("")
+            assert_lowers_clean(local, lower_expr(rhs_of(local)))
+        }
+    }
+}
+
+test "each carrier None read through a type name runs" {
+    let run = compile_test_helpers.compile_and_run(src_values(), "cvt_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "true true true true 0\ntrue true true\n")
+}
