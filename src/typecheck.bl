@@ -29946,10 +29946,13 @@ type LocalBinders {
     head_role: Map[Int, Receiver]
     call_kind: Map[Int, CallReach]
     self_target: Map[Int, Int]
-    // The builtin a constructor-shaped call or a bare carrier read (`None`) builds, where a
-    // declaration may share its name. Kept apart from tc_intrinsic_calls, whose readers take
+    // The builtin a bare constructor call, a carrier call or a bare carrier read (`None`) builds,
+    // whether or not a declaration shares its name. Kept apart from tc_intrinsic_calls, whose readers take
     // every entry as an intrinsic form.
     builtin_ctor: Map[Int, BuiltinCtor]
+    // The built-in fn a bare call of no constructor (`panic(..)`, `null_ptr()`) reaches, keyed
+    // by the call.
+    builtin_fn: Map[Int, BuiltinFn]
     // The row of the built-in method table a built-in method call reaches, keyed by the
     // MethodCall, so a later reader takes the row by index and never matches the name again. An
     // enum head's member named as a value has the row of its call, keyed by the FieldAccess.
@@ -29980,7 +29983,7 @@ type LocalBinders {
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_fn: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -30015,6 +30018,14 @@ pub fn tc_builtin_ctor_forget(call_node: Int) ! State {
     let _ = tc_local_binder.builtin_ctor.remove(call_node)
 }
 
+pub fn tc_builtin_fn_plant(call_node: Int, f: BuiltinFn) ! State {
+    tc_local_binder.builtin_fn.insert(call_node, f)
+}
+
+pub fn tc_builtin_fn_forget(call_node: Int) ! State {
+    let _ = tc_local_binder.builtin_fn.remove(call_node)
+}
+
 pub fn tc_handle_op_plant(call_node: Int, row: Int) ! State {
     tc_local_binder.handle_op.insert(call_node, row)
 }
@@ -30035,10 +30046,11 @@ pub type Decl {
     Row(Int)
     // An index into handle_op_row; it means nothing in another table.
     HandleOp(Int)
+    BuiltinFn(BuiltinFn)
 }
 
-// The builtins a variant's spelling can share. A call that builds one records it in the decl
-// slot in place of the variant name resolution recorded for the spelling.
+// The builtins a bare constructor call builds. A call that builds one records it in the decl
+// slot, also where a variant shares the spelling and name resolution recorded that variant.
 pub type BuiltinCtor {
     MapCtor
     SetCtor
@@ -30049,6 +30061,15 @@ pub type BuiltinCtor {
     NoneCtor
     OkCtor
     ErrCtor
+}
+
+// The built-in free fns no constructor builds: each is called bare and declared nowhere.
+pub type BuiltinFn {
+    Panic
+    Todo
+    Unreachable
+    NullPtr
+    AllocPtr
 }
 
 pub type IntrinsicForm {
@@ -30093,6 +30114,10 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
         }
         match tc_local_binder.builtin_ctor.get(node) {
             Some(c) => return Some(Decl.Ctor(c))
+            None => {}
+        }
+        match tc_local_binder.builtin_fn.get(node) {
+            Some(f) => return Some(Decl.BuiltinFn(f))
             None => {}
         }
         match tc_local_binder.builtin_method.get(node) {
@@ -44638,6 +44663,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 // A later walk can read a call it once took for the carrier as a variant.
                 if !as_carrier { let _ = tc_calls.carrier_calls.remove(node) }
+                // Only the built-in branches below write what a bare builtin call builds.
+                let _ = tc_local_binder.builtin_ctor.remove(node)
+                let _ = tc_local_binder.builtin_fn.remove(node)
                 // A prelude carrier name some enum also declares resolves here, before the
                 // builtins below, which would take it for the carrier.
                 if !as_carrier && tc_prelude_carrier_of(fn_name).is_some() {
@@ -44666,6 +44694,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_call_through_value(local_tid, node_args(node), fn_name, node)
                 }
                 if fn_name == "Raw" {
+                    if !tc_call_decl_is_fn(node) { tc_note_builtin_free_decl(node, fn_name) }
                     let args_sl = node_args(node)
                     let raw_count = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
                     if raw_count != 1 {
@@ -44698,6 +44727,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // A local binding shadows a builtin as it shadows a module-level fn: the
                 // local-scope arm below reads it.
                 if is_builtin_fn(fn_name) != 0 && skip_is_intrinsic && !tc_call_decl_is_fn(node) && tc_tid_is_no_info(nr_get_type(fn_name)) != 0 {
+                    tc_note_builtin_free_decl(node, fn_name)
                     let bsig = tc_builtin_fn_sig(fn_name)
                     if bsig != -1 {
                         let bret = tc_check_builtin_sig_call(fn_name, bsig, node)
@@ -49776,9 +49806,9 @@ let mut tc_fn_contract: Map[Int, (List[Int], List[Int])] = Map()
 // checks the `msg` of each `trace.log`.
 let mut tc_intrinsic_calls: Map[Int, IntrinsicForm] = Map()
 
-// The builtin constructor a name spells, or None. The decl slot needs it where name resolution
-// recorded a variant of the same spelling, and where a carrier is called through its type.
-fn tc_builtin_ctor_of(name: Str) -> Option[BuiltinCtor] {
+// The builtin constructor a name spells, or None. The decl slot of a bare builtin call and of a
+// carrier called through its type holds it.
+pub fn tc_builtin_ctor_of(name: Str) -> Option[BuiltinCtor] {
     match name {
         "Map" => Some(BuiltinCtor.MapCtor)
         "Set" => Some(BuiltinCtor.SetCtor)
@@ -49793,15 +49823,47 @@ fn tc_builtin_ctor_of(name: Str) -> Option[BuiltinCtor] {
     }
 }
 
-// The kind slot of a call. A call that builds a builtin whose spelling a variant shares also
-// gets the builtin's constructor, which the decl slot answers before the variant the name pass recorded.
-// A built-in method call gets the index of its row in the built-in method table.
+// The built-in fn a name spells, or None. The decl slot of a bare call of it holds it.
+pub fn tc_builtin_fn_of(name: Str) -> Option[BuiltinFn] {
+    match name {
+        "panic" => Some(BuiltinFn.Panic)
+        "todo" => Some(BuiltinFn.Todo)
+        "unreachable" => Some(BuiltinFn.Unreachable)
+        "null_ptr" => Some(BuiltinFn.NullPtr)
+        "alloc_ptr" => Some(BuiltinFn.AllocPtr)
+        _ => None
+    }
+}
+
+// A bare builtin call records what it builds whether or not a variant shares its spelling, so
+// lowering never picks the builtin by the spelling.
+fn tc_note_builtin_free_decl(node: Int, name: Str) ! State {
+    match tc_builtin_ctor_of(name) {
+        Some(c) => tc_local_binder.builtin_ctor.insert(node, c)
+        None => {
+            match tc_builtin_fn_of(name) {
+                Some(f) => tc_local_binder.builtin_fn.insert(node, f)
+                None => {}
+            }
+        }
+    }
+}
+
+// The kind slot of a call. A carrier call gets its constructor in the decl slot, which answers
+// it before the variant the name pass recorded. A built-in method call gets the index of its
+// row in the built-in method table.
 fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
     let f = tc_call_facts(node)
     tc_local_binder.call_kind.insert(node, f.kind)
-    let _ = tc_local_binder.builtin_ctor.remove(node)
     let _ = tc_local_binder.builtin_method.remove(node)
     let _ = tc_local_binder.handle_op.remove(node)
+    // A bare builtin call keeps the decl the built-in branch of inference wrote for this walk.
+    let bare = node_kind(node) == NodeKind.Call && node_kind(node_left(node)) == NodeKind.Ident
+    let builtin = f.kind == CallReach.Builtin && f.decl < 0
+    if !(builtin && bare) {
+        let _ = tc_local_binder.builtin_ctor.remove(node)
+        let _ = tc_local_binder.builtin_fn.remove(node)
+    }
     if f.kind == CallReach.HandleOp || f.kind == CallReach.DefaultOp {
         tc_note_handle_op_row(node, f)
         return
@@ -49811,25 +49873,10 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
         tc_note_builtin_method_row(node)
         return
     }
-    if f.kind != CallReach.Builtin || f.decl >= 0 { return }
+    if !builtin { return }
     match tc_calls.carrier_calls.get(node) {
-        Some(c) => {
-            tc_local_binder.builtin_ctor.insert(node, c)
-            return
-        }
-        None => {}
-    }
-    let d = tc_call_decl_node(node)
-    if d < 0 || node_kind(d) == NodeKind.FnDef { return }
-    match tc_builtin_ctor_of(node_name(d)) {
         Some(c) => tc_local_binder.builtin_ctor.insert(node, c)
-        None => {
-            if compiler_gates.agreement_checks {
-                diag_ice_at("CallRecordIncomplete", CALL_RECORD_INCOMPLETE,
-                    "`{node_name(d)}` builds a builtin, but the builtin has no constructor for the decl slot", node,
-                    "tc_builtin_ctor_of must list each builtin is_builtin_fn spells with an uppercase letter")
-            }
-        }
+        None => {}
     }
 }
 

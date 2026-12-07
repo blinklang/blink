@@ -707,11 +707,15 @@ side to keep. The spec removes `Map()`, `Set()` and `Bytes()` as forms
 of those is open work for the compiler and outside step 1. Until it lands,
 the record says what the compiler builds today.
 
-The `decl` slot of such a call is `Decl.Ctor(c)`, not the variant. At the
-type stamp, `tc_note_call_kind` writes the kind, and for a `Builtin` call that
-has a recorded declaration that is not a fn it puts the constructor
-(`BuiltinCtor`, one variant for each builtin that `is_builtin_fn` spells with
-an uppercase letter) in `tc_local_binder.builtin_ctor`.
+The `decl` slot of such a call is `Decl.Ctor(c)`, not the variant. Inference
+records it for every bare built-in call, with or without a variant of the same
+name: the constructor (`BuiltinCtor`, one variant for each builtin that
+`is_builtin_fn` spells with an uppercase letter) goes in
+`tc_local_binder.builtin_ctor`, and a built-in fn of no constructor (`panic`,
+`todo`, `unreachable`, `null_ptr`, `alloc_ptr`) goes in
+`tc_local_binder.builtin_fn` as a `BuiltinFn` member, read as
+`Decl.BuiltinFn(f)`. At the type stamp, `tc_note_call_kind` writes the kind and
+keeps those entries only for a bare call of kind `Builtin`.
 A carrier call has no declaration of its own: the name pass resolves no
 variant for `OI.Some`, and for a bare `Ok(5)` it can resolve a user variant
 `Ok` that inference does not pick. So the inference arm that takes the carrier
@@ -727,9 +731,11 @@ That table is apart from `tc_intrinsic_calls`, because other readers take
 each entry of `tc_intrinsic_calls` as an intrinsic form (the stamp assert
 skips its callee). Each walk removes the call's entry before it writes the
 kind, so a later walk that reads the call another way leaves no stale entry.
-`tc_decl_of` reads `tc_intrinsic_calls`, `builtin_ctor` and `builtin_method` before `tc_call_decl`: a call that typecheck
-read as a builtin reaches no declaration. A spelling with no constructor is
-`CallRecordIncomplete` under the switch.
+`tc_decl_of` reads `tc_intrinsic_calls`, `builtin_ctor`, `builtin_fn` and `builtin_method` before `tc_call_decl`: a call that typecheck
+read as a builtin reaches no declaration. Lowering builds a bare built-in call
+from that record: a call with none is `CallRecordIncomplete`, and a record of
+another shape, or one that builds a type other than the call's, is
+`LoweringRecordDisagrees`. Neither check needs the switch.
 
 The `for` binder. The name pass scopes a `for` binder at the `ForIn` node,
 because its shadow and unused-variable warnings point there. Inference

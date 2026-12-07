@@ -28,10 +28,10 @@ import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, builtin_recv_name, HeadOp}
 import typecheck.{
-    TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
+    TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_of, tc_builtin_fn_of, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
-    is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
+    is_import_module_name, is_builtin_namespace, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
     tc_evar_field_slots, tc_evfield_name, tc_evfield_tid, tc_member_tid_at_instance,
@@ -1184,8 +1184,8 @@ pub fn cg_call_spread_copy(spread: Int) -> Int ! State {
     ir_container_new(tid, ir_span(spread), ir_c_spelling(spread), cg_call_container_ctor(tid), "", [spread])
 }
 
-// assert/assert_eq/assert_ne/debug_assert are recognised by is_builtin_fn with no
-// declaration and no plain runtime symbol behind them: the runtime only exposes fail-path
+// assert/assert_eq/assert_ne/debug_assert are builtins with no declaration, no recorded decl
+// and no plain runtime symbol behind them: the runtime only exposes fail-path
 // helpers (the two __blink_assert_fail*_user_msg_at, __blink_debug_assert_fail) that
 // imply a conditional built at the call site -- `if !cond { <fail helper> }` -- with
 // source line/col and, for assert_eq, separate expected/actual rendering. Composing that
@@ -1818,7 +1818,7 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
         Some(id) => return id
         None => {}
     }
-    if is_builtin_fn(name) == 1 {
+    if kind == CallReach.Builtin {
         cc_check_reach(node, LowerArm.BuiltinFree)
         return lower_builtin_free_call(node, name)
     }
@@ -1854,58 +1854,105 @@ fn cc_bare_carrier_call(node: Int, spelled: Str, name: Str, kind: CallReach) -> 
                 None => {}
             }
         }
-        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => {}
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => {}
     }
     // Typecheck records the constructor of every call it takes for a carrier, so a carrier
     // spelling that reaches here took no record, or one of no carrier.
     if kind != CallReach.Builtin || tc_prelude_carrier_of(name).is_none() { return None }
     match tc_decl_of(node) {
         None => cg_record_incomplete(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor for it")
-        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) =>
+        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) =>
             cg_record_disagrees(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor of a carrier for it")
     }
     Some(-1)
 }
 
-// A bare call to a name the compiler recognises without any Blink declaration standing
-// behind it: a panicking builtin, a pointer constructor, `Raw`, or a builtin type's own
-// constructor spelled bare (`Bytes()`) rather than through its qualified `Type.new()` form.
-// A name none of these owns is one of the builtins this stage does not lower yet (`assert`, a
-// keyed container's bare constructor, and the rest), and falls to the same refusal a
-// declaration miss would reach.
+// A bare call of a builtin no Blink declaration stands behind: a panicking builtin, a pointer
+// constructor, or a builtin type's constructor spelled bare (`Map()`, `Raw(..)`) rather than
+// through its qualified `Type.new()` form. Typecheck records which one the call builds, so a
+// variant that shares the spelling cannot change what lowering builds.
 fn lower_builtin_free_call(node: Int, name: Str) -> Int ! Diag.Report {
-    match cc_panicking_builtin(name) {
-        Some(words) => return cc_lower_panic(node, name, words)
-        None => {}
-    }
-    let ptr_ctor = cc_ptr_ctor_op(name)
-    if ptr_ctor != "" { return cc_lower_ptr_ctor(node, name, ptr_ctor) }
-    // Only the Raw builtin builds a Raw[Str]: typecheck types every bare `Raw(..)` call as it.
-    if cc_kind(tid_of_node(node)) == TyKind.Raw { return cc_lower_raw(node) }
+    // Typecheck records no decl for the four asserts; their statement form is cg_stmt's.
     if cc_is_assert_family(name) { return cc_assert_not_lowered(node, name) }
-    let answer = tid_of_node(node)
-    if answer < 0 { return cc_no_such_callee(node) }
-    let ctor = cc_head_runtime_ctor(cc_kind(answer), "new")
-    if ctor.symbol != "" {
-        let given = sublist_length(node_args(node))
-        if given != ctor.arity { return cc_ctor_arity_wrong(node, name, "new", ctor.arity, given) }
-        return cc_build_call(node, ctor.symbol, NO_RECEIVER, CallForm.Runtime, false)
+    match tc_decl_of(node) {
+        Some(Decl.BuiltinFn(f)) => {
+            if compiler_gates.agreement_checks && tc_builtin_fn_of(name) != Some(f) {
+                cg_record_disagrees(node, "the call spells `{name}`, but typecheck recorded another built-in fn for it")
+                return -1
+            }
+            cc_lower_builtin_fn(node, name, f)
+        }
+        Some(Decl.Ctor(c)) => {
+            if compiler_gates.agreement_checks && tc_builtin_ctor_of(name) != Some(c) {
+                cg_record_disagrees(node, "the call spells `{name}`, but typecheck recorded another builtin constructor for it")
+                return -1
+            }
+            cc_lower_builtin_ctor(node, name, c)
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded the callee kind Builtin for `{name}`, but nothing it builds")
+            -1
+        }
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) => {
+            cg_record_disagrees(node, "typecheck recorded the callee kind Builtin for `{name}`, but a decl that is no builtin fn or constructor")
+            -1
+        }
     }
-    if cc_is_keyed_container(cc_kind(answer)) { return cc_container_new(node, cc_kind(answer)) }
-    cc_no_such_callee(node)
 }
 
-// The bare builtins that end in the panic dispatcher, each mapped to the words its message
-// opens with, so the dispatch above reads one table, as cc_ptr_ctor_op does. `panic` has no
-// words of its own and says only what its call passed. The other two are stable texts a test
-// matches with `assert_panics(matching:)` (§2.20), and they tell an operator a stub from a
-// broken invariant.
-fn cc_panicking_builtin(name: Str) -> Option[Str] {
-    let mut table: Map[Str, Str] = Map()
-    table.insert("panic", "")
-    table.insert("todo", "not yet implemented")
-    table.insert("unreachable", "entered unreachable code")
-    table.get(name)
+// Typecheck types each panicking builtin Never and each pointer constructor a Ptr, so a call
+// of another type holds the record of another builtin. The words are what each panicking
+// builtin's message opens with. `panic` has no words of its own and says only what its call
+// passed. The other two are stable texts a test matches with `assert_panics(matching:)`
+// (§2.20), and they tell an operator a stub from a broken invariant.
+fn cc_lower_builtin_fn(node: Int, name: Str, f: BuiltinFn) -> Int ! Diag.Report {
+    let answer = tid_of_node(node)
+    if answer < 0 { return -1 }
+    let builds = match f {
+        BuiltinFn.Panic | BuiltinFn.Todo | BuiltinFn.Unreachable => TyKind.Never
+        BuiltinFn.NullPtr | BuiltinFn.AllocPtr => TyKind.Ptr
+    }
+    if cc_kind(answer) != builds {
+        cg_record_disagrees(node, "typecheck recorded a built-in fn that builds {tk_name(builds)} for `{name}`, but typed the call {tc_type_str(answer)}")
+        return -1
+    }
+    match f {
+        BuiltinFn.Panic => cc_lower_panic(node, name, "")
+        BuiltinFn.Todo => cc_lower_panic(node, name, "not yet implemented")
+        BuiltinFn.Unreachable => cc_lower_panic(node, name, "entered unreachable code")
+        BuiltinFn.NullPtr => cc_lower_ptr_ctor(node, name, true)
+        BuiltinFn.AllocPtr => cc_lower_ptr_ctor(node, name, false)
+    }
+}
+
+// The type a recorded constructor builds must be the type typecheck gave the call: a record of
+// another constructor would build a value of one type into a slot of another.
+fn cc_lower_builtin_ctor(node: Int, name: Str, c: BuiltinCtor) -> Int ! Diag.Report {
+    let answer = tid_of_node(node)
+    if answer < 0 { return -1 }
+    let builds = match c {
+        BuiltinCtor.MapCtor => TyKind.Map
+        BuiltinCtor.SetCtor => TyKind.Set
+        BuiltinCtor.BytesCtor => TyKind.Bytes
+        BuiltinCtor.StringBuilderCtor => TyKind.StringBuilder
+        BuiltinCtor.RawCtor => TyKind.Raw
+        // cc_bare_carrier_call builds each call whose record is a carrier before this stage.
+        BuiltinCtor.SomeCtor | BuiltinCtor.NoneCtor | BuiltinCtor.OkCtor | BuiltinCtor.ErrCtor => {
+            cg_record_disagrees(node, "typecheck recorded a carrier constructor for `{name}`, but the carrier stage did not build it")
+            return -1
+        }
+    }
+    if cc_kind(answer) != builds {
+        cg_record_disagrees(node, "typecheck recorded the `{tk_name(builds)}` constructor for `{name}`, but typed the call {tc_type_str(answer)}")
+        return -1
+    }
+    if builds == TyKind.Raw { return cc_lower_raw(node) }
+    if cc_is_keyed_container(builds) { return cc_container_new(node, builds) }
+    let ctor = cc_head_runtime_ctor(builds, "new")
+    if ctor.symbol == "" { return cc_no_such_callee(node) }
+    let given = sublist_length(node_args(node))
+    if given != ctor.arity { return cc_ctor_arity_wrong(node, name, "new", ctor.arity, given) }
+    cc_build_call(node, ctor.symbol, NO_RECEIVER, CallForm.Runtime, false)
 }
 
 // A panicking builtin hands the panic dispatcher what every other panic hands it: what it says
@@ -1935,27 +1982,18 @@ fn cc_lower_panic(node: Int, name: Str, words: Str) -> Int ! Diag.Report {
         [said, file, cc_panic_line_value(node)])
 }
 
-// The two bare pointer constructors, each mapped to itself so the dispatch below reads one
-// table rather than comparing the callee's name.
-fn cc_ptr_ctor_op(name: Str) -> Str {
-    let mut table: Map[Str, Str] = Map()
-    table.insert("alloc_ptr", "alloc_ptr")
-    table.insert("null_ptr", "null_ptr")
-    table.get(name) ?? ""
-}
-
 // Neither call spells its pointee, so it comes back off the call's own tid, `Ptr[T]`, which
 // the annotation or the bracketed type argument settled in typecheck. `alloc_ptr` is one
 // zeroed cell the collector reclaims; `null_ptr` is zero cast to the pointer type, so a C
 // call that takes it sees a pointer and not an int.
-fn cc_lower_ptr_ctor(node: Int, name: Str, op: Str) -> Int ! Diag.Report {
+fn cc_lower_ptr_ctor(node: Int, name: Str, null: Bool) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 0 { return cc_free_arity_wrong(node, name, 0, given) }
     let ptr_tid = tid_of_node(node)
     if ptr_tid < 0 { return -1 }
     let ptr_rec = cc_local(ptr_tid, node)
     if cc_stopped(ptr_rec) { return -1 }
-    if op == "null_ptr" {
+    if null {
         let int_rec = cc_local(TYPE_INT, node)
         if cc_stopped(int_rec) { return -1 }
         return ir_cast(ptr_tid, node, ptr_rec.c_spelling, ir_const(TYPE_INT, node, int_rec.c_spelling, "0"))
@@ -2253,7 +2291,7 @@ pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
                 None => cc_row_index_unknown(node, i)
             }
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {
             // The kind, not the name, says a row was recorded; a value of another kind has none.
             if tc_call_kind(node) == Some(CallReach.BuiltinMethod) { return cc_row_index_missing(node) }
@@ -2385,7 +2423,7 @@ pub fn lower_derived_from_str_body(span: Int, enum_tid: Int, ret: Int, params: L
 pub fn lower_builtin_static_value(node: Int) -> Int ! State, Diag.Report {
     let i = match tc_decl_of(node) {
         Some(Decl.Row(i)) => i
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => return cc_row_index_missing(node)
     }
     let row = match builtin_method_row(i) {
@@ -2558,7 +2596,7 @@ fn cc_no_module_member(node: Int) -> Int ! Diag.Report {
 fn cc_handle_op_row(node: Int) -> Option[HandleOpRow] ! Diag.Report {
     let index = match tc_decl_of(node) {
         Some(Decl.HandleOp(i)) => i
-        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => {
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.BuiltinFn(_)) | None => {
             cg_record_incomplete(node, "`{node_method(node)}` reached the handle-op lowering with no handle-op row recorded")
             return None
         }
@@ -3422,7 +3460,7 @@ fn cc_deref(node: Int, ptr_expr: Int, ptr_tid: Int) -> Int ! Diag.Report {
 fn cc_recorded_row(node: Int) -> Option[BuiltinMethodRow] ! State {
     match tc_decl_of(node) {
         Some(Decl.Row(i)) => builtin_method_row(i)
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | None => None
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => None
     }
 }
 
@@ -3635,7 +3673,7 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
             }
         }
         Some(Decl.Ctor(c)) => return cc_lower_carrier_head(node, c)
-        Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {}
     }
     // A built-in method typecheck answered with a declaration: a std impl's method.
@@ -3755,7 +3793,7 @@ fn cc_recorded_variant_call(node: Int) -> Int ! Diag.Report {
             cg_record_incomplete(node, "typecheck recorded the variant kind for this call, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => {
             cg_record_disagrees(node, "typecheck recorded the variant kind for this call at a declaration that is no variant")
             -1
         }
@@ -3794,7 +3832,7 @@ fn cc_static_variant_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Repo
             cg_record_incomplete(node, "typecheck recorded the variant kind for this static call, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => {
             cg_record_disagrees(node, "typecheck recorded the variant kind for this static call at a declaration that is no variant")
             -1
         }
@@ -4491,7 +4529,7 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
                 None => cc_row_index_unknown(node, i)
             }
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => return cc_builtin_decl_not_a_row(node)
         // Only a built-in method call reads its declaration here. Under another kind the rungs below
         // build it: a by-hand row, the compiler's std trait method at the instance, or an impl.
         Some(Decl.Node(decl)) => {
@@ -4557,7 +4595,7 @@ fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -
 fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
     match tc_decl_of(node) {
         Some(Decl.Node(decl)) => tc_std_trait_method_id(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => None
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => None
     }
 }
 
@@ -4565,7 +4603,7 @@ fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
 fn cc_records_mirror_conversion(node: Int) -> Bool ! State {
     match tc_decl_of(node) {
         Some(Decl.Node(decl)) => tc_decl_is_mirror_conversion(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => false
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => false
     }
 }
 
@@ -4840,7 +4878,7 @@ fn cc_recorded_fn_decl(node: Int, what: Str) -> Int ! Diag.Report {
             cg_record_incomplete(node, "typecheck recorded the callee kind Fn for this {what}, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => {
             cg_record_disagrees(node, "typecheck recorded the callee kind Fn for this {what} at a declaration that is no fn")
             -1
         }

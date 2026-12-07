@@ -1,0 +1,296 @@
+// A bare built-in free call (`Map()`, `Set()`, `Bytes()`, `Raw(x)`, `panic(m)`, `null_ptr()`, ...)
+// names the builtin and never a user variant (§3.4 *Resolving a bare name*). Typecheck records
+// the builtin it names in the decl slot on every such call, not only when a user enum declares a
+// variant of the same spelling, and lowering builds the builtin that record names. Each row below
+// reads the record, plants another, or forgets it, and shows what lowering then does.
+//
+// A record of another member of the same kind (Todo on a `panic(..)` call, Set on a `Map()` call
+// typed as a Set) is the limit of a record: only the spelling tells it apart, so only the
+// agreement check, which reads the spelling, sees it. Lowering with the switch off reads no spelling.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice, assert_eq_str}
+import cg_expr.{lower_expr}
+import parser.{node_left}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_plant, tc_builtin_ctor_forget, tc_builtin_fn_plant, tc_builtin_fn_forget, tc_handle_op_plant}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_free() -> Str {
+    #"fn main() {
+    let m: Map[Str, Int] = Map()
+    let s: Set[Int] = Set()
+    let b = Bytes()
+    let r: Raw[Str] = Raw("x")
+    let np: Ptr[Int] = null_ptr()
+    let ap: Ptr[Int] = alloc_ptr()
+    if m.len() > 0 {
+        let p: Int = panic("x")
+        let t: Int = todo()
+        let u: Int = unreachable()
+        io.println("{p} {t} {u}")
+    }
+    io.println("{m.len()} {s.len()} {b.len()} {np.addr() == 0} {ap.addr() != 0}")
+}
+"#
+}
+
+// `Shade` declares `Map` and `Set`, so each bare `Map()` and `Set()` below has a user variant of
+// its spelling. The bare call still names the builtin: a bare name never selects a user variant
+// (sections/03_types.md:2617).
+fn src_beside() -> Str {
+    #"type Shade { Map, Set(Int), Plain }
+
+fn main() {
+    let m: Map[Str, Int] = Map()
+    let s: Set[Int] = Set()
+    let v = Shade.Set(2)
+    let n = match v {
+        Shade.Map => 0
+        Shade.Set(k) => k
+        Shade.Plain => 1
+    }
+    io.println("{m.len()} {s.len()} {n}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn ctor_name(c: BuiltinCtor) -> Str {
+    match c {
+        BuiltinCtor.MapCtor => "Map"
+        BuiltinCtor.SetCtor => "Set"
+        BuiltinCtor.BytesCtor => "Bytes"
+        BuiltinCtor.StringBuilderCtor => "StringBuilder"
+        BuiltinCtor.RawCtor => "Raw"
+        BuiltinCtor.SomeCtor => "Some"
+        BuiltinCtor.NoneCtor => "None"
+        BuiltinCtor.OkCtor => "Ok"
+        BuiltinCtor.ErrCtor => "Err"
+    }
+}
+
+fn fn_name(f: BuiltinFn) -> Str {
+    match f {
+        BuiltinFn.Panic => "panic"
+        BuiltinFn.Todo => "todo"
+        BuiltinFn.Unreachable => "unreachable"
+        BuiltinFn.NullPtr => "null_ptr"
+        BuiltinFn.AllocPtr => "alloc_ptr"
+    }
+}
+
+// A user `fn panic` and a local `panic` are no builtin: each keeps its own decl.
+fn src_shadowed() -> Str {
+    #"fn panic(m: Str) -> Int { m.len() }
+
+fn main() {
+    let a = panic("abc")
+    io.println("{a}")
+}
+"#
+}
+
+fn src_local() -> Str {
+    #"fn main() {
+    let panic = fn(m: Str) -> Int { m.len() + 1 }
+    let b = panic("abc")
+    io.println("{b}")
+}
+"#
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => "Ctor({ctor_name(c)})"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.HandleOp(_)) => "HandleOp"
+        Some(Decl.BuiltinFn(f)) => "BuiltinFn({fn_name(f)})"
+        None => "none"
+    }
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "a bare built-in constructor call records its constructor with no variant of its spelling in scope" {
+    with handler Diag {} {
+        probe("bfr_record_ctor", src_free())
+        let rows = [("m", "Map"), ("s", "Set"), ("b", "Bytes"), ("r", "Raw")]
+        for row in rows {
+            let (local, ctor) = row
+            let at = rhs_of(local)
+            assert_eq_str("{local} kind", kind_at(at), "Builtin")
+            assert_eq_str("{local} decl", decl_at(at), "Ctor({ctor})")
+        }
+    }
+}
+
+test "a bare built-in call of no constructor records its built-in fn" {
+    with handler Diag {} {
+        probe("bfr_record_fn", src_free())
+        let rows = [("np", "null_ptr"), ("ap", "alloc_ptr"), ("p", "panic"), ("t", "todo"), ("u", "unreachable")]
+        for row in rows {
+            let (local, f) = row
+            let at = rhs_of(local)
+            assert_eq_str("{local} kind", kind_at(at), "Builtin")
+            assert_eq_str("{local} decl", decl_at(at), "BuiltinFn({f})")
+        }
+    }
+}
+
+test "a user fn and a local named like a builtin keep their own decl" {
+    with handler Diag {} {
+        probe("bfr_shadow_fn", src_shadowed())
+        assert_eq_str("user fn decl", decl_at(rhs_of("a")), "Node")
+        probe("bfr_shadow_local", src_local())
+        let call = rhs_of("b")
+        assert_eq_str("local call kind", kind_at(call), "Value")
+        assert_eq_str("local callee decl", decl_at(node_left(call)), "Binder")
+    }
+}
+
+test "a bare Map or Set call beside a user variant of its spelling records the builtin" {
+    with handler Diag {} {
+        probe("bfr_beside", src_beside())
+        let rows = [("m", "Map"), ("s", "Set")]
+        for row in rows {
+            let (local, ctor) = row
+            let at = rhs_of(local)
+            assert_eq_str("{local} kind", kind_at(at), "Builtin")
+            assert_eq_str("{local} decl", decl_at(at), "Ctor({ctor})")
+        }
+    }
+}
+
+// ── A planted decl of another builtin ───────────────────────────────────
+
+test "a bare built-in call recorded at another builtin than its type builds disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("m", BuiltinCtor.SetCtor), ("s", BuiltinCtor.MapCtor), ("b", BuiltinCtor.MapCtor), ("m", BuiltinCtor.RawCtor), ("r", BuiltinCtor.MapCtor)]
+        for p in plants {
+            let (local, ctor) = p
+            probe("bfr_other_{local}_{ctor_name(ctor)}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_ctor_plant(at, ctor)
+            assert_ice("{local} recorded as {ctor_name(ctor)}", lower_expr(at), "LoweringRecordDisagrees")
+        }
+    }
+}
+
+test "a bare built-in fn call recorded at a builtin of another type disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("p", BuiltinFn.NullPtr), ("np", BuiltinFn.Panic), ("ap", BuiltinFn.Todo)]
+        for pl in plants {
+            let (local, f) = pl
+            probe("bfr_other_fn_{local}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_fn_plant(at, f)
+            assert_ice("{local} recorded as {fn_name(f)}", lower_expr(at), "LoweringRecordDisagrees")
+        }
+    }
+}
+
+test "a bare built-in constructor call recorded as a built-in fn disagrees with the switch off" {
+    with handler Diag {} {
+        for local in ["m", "b", "r"] {
+            probe("bfr_ctor_as_fn_{local}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_ctor_forget(at)
+            tc_builtin_fn_plant(at, BuiltinFn.NullPtr)
+            assert_ice("{local} recorded as null_ptr", lower_expr(at), "LoweringRecordDisagrees")
+        }
+    }
+}
+
+test "a bare built-in fn call recorded at a decl of no builtin disagrees with the switch off" {
+    with handler Diag {} {
+        for local in ["p", "np"] {
+            probe("bfr_not_builtin_{local}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_handle_op_plant(at, 0)
+            assert_ice("{local} recorded as a handle-op row", lower_expr(at), "LoweringRecordDisagrees")
+        }
+    }
+}
+
+test "a bare panic call recorded as todo is seen only by the agreement check" {
+    with handler Diag {} {
+        probe("bfr_same_kind_on", src_free())
+        agreement_checks_read("1")
+        let at = rhs_of("p")
+        tc_builtin_fn_plant(at, BuiltinFn.Todo)
+        assert_ice("p recorded as todo", lower_expr(at), "LoweringRecordDisagrees")
+        agreement_checks_read("")
+    }
+}
+
+// ── A forgotten decl ────────────────────────────────────────────────────
+
+test "a bare built-in call whose decl was removed is refused with the switch off" {
+    with handler Diag {} {
+        for local in ["m", "s", "b", "r"] {
+            probe("bfr_forgotten_{local}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_ctor_forget(at)
+            let got = lower_expr(at)
+            assert_ice("{local} with no decl", got, "CallRecordIncomplete")
+        }
+    }
+}
+
+test "a bare built-in fn call whose decl was removed is refused with the switch off" {
+    with handler Diag {} {
+        for local in ["np", "ap", "p", "t", "u"] {
+            probe("bfr_forgotten_fn_{local}", src_free())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_fn_forget(at)
+            assert_ice("{local} with no decl", lower_expr(at), "CallRecordIncomplete")
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "a map built by a bare call and an unreached panic run" {
+    let src = "fn main() \{\n    let _m: Map[Str, Int] = Map()\n    if false \{ panic(\"x\") }\n    io.println(\"ok\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bfr_mvce")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "ok\n")
+}
+
+test "each bare built-in call runs and prints its values" {
+    let run = compile_test_helpers.compile_and_run(src_free(), "bfr_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "0 0 0 true true\n")
+}
+
+test "a user fn and a local named panic run their own code" {
+    let run = compile_test_helpers.compile_and_run(src_shadowed(), "bfr_shadow_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("user fn output", run.out, "3\n")
+    let run2 = compile_test_helpers.compile_and_run(src_local(), "bfr_local_run")
+    assert_eq(run2.exit_code, 0)
+    assert_eq_str("local output", run2.out, "4\n")
+}
+
+test "a bare Map or Set call beside a user variant of its spelling runs" {
+    let run = compile_test_helpers.compile_and_run(src_beside(), "bfr_beside_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "0 0 2\n")
+}
