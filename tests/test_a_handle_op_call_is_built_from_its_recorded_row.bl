@@ -1,0 +1,264 @@
+// A call through a built-in handle (`io.println(..)`, `fs.read(..)`, `trace.log(..)`) and a
+// `default.op(..)` in a handler of a built-in root reach one row of the handle-op table.
+// Typecheck records the row in the decl slot, and lowering builds the call from that row, not
+// from the head and method the call spells. `default.print` performs the operation `print`, the
+// one `io.println` performs, so it records io.println's row. Each row below plants another row,
+// forgets the record, or runs a program, and shows what lowering then does.
+
+import lower_test_helpers.{probe, assert_ice_saying, ice_count, last_ice_message, assert_eq_str}
+import cg_expr.{lower_expr}
+import ast.{agreement_checks_read, NodeKind}
+import parser.{node_count, node_kind, node_name, node_obj, node_method, node_source_module, is_entry_module_key}
+import typecheck.{
+    tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, BuiltinNamespace, builtin_namespace_name,
+    handle_op_row, handle_op_row_index, tc_handle_op_plant, tc_handle_op_forget,
+}
+import ir.{ir_kind, ir_c_name, ir_kid, ir_kid_count, IrKind}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_handle_ops() -> Str {
+    #"import std.fs
+
+fn main() {
+    io.println("a")
+    io.print("b")
+    let _r = fs.read("/nonexistent/zq")
+    trace.log("zq", "m")
+    with handler IO {
+        fn print(msg: Str) { default.print("[{msg}]") }
+    } {
+        io.println("c")
+    }
+}
+"#
+}
+
+// The `head.method(..)` call in the entry module, or -1.
+fn call_at(head: Str, method: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.MethodCall && node_method(i) == method {
+            let obj = node_obj(i)
+            if obj >= 0 && node_kind(obj) == NodeKind.Ident && node_name(obj) == head { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: the probe has no `{head}.{method}(..)` call")
+    -1
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn row_shown(i: Int) -> Str {
+    match handle_op_row(i) {
+        Some(row) => "{builtin_namespace_name(row.ns)}.{row.caller}"
+        None => "no row {i}"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.HandleOp(i)) => "HandleOp({row_shown(i)})"
+        Some(Decl.Ctor(_)) => "Ctor"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+fn row_of(ns: BuiltinNamespace, caller: Str) -> Int ! IO.Print {
+    match handle_op_row_index(ns, caller) {
+        Some(i) => i
+        None => {
+            io.println("FAIL: the table has no row for `{builtin_namespace_name(ns)}.{caller}`")
+            -1
+        }
+    }
+}
+
+fn find_perform(id: Int) -> Int {
+    if id < 0 { return -1 }
+    if ir_kind(id) == IrKind.EffectPerform { return id }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        let hit = find_perform(ir_kid(id, i))
+        if hit >= 0 { return hit }
+        i = i + 1
+    }
+    -1
+}
+
+// The call lowered clean into a perform of the vtable slot `slot`.
+fn assert_performs(label: Str, got: Int, slot: Str) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+    let perform = find_perform(got)
+    assert_eq_str("{label} performs", "{perform >= 0}", "true")
+    assert_eq_str("{label} slot", ir_c_name(perform), slot)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "a handle call records the handle-op row of its own namespace and caller" {
+    with handler Diag {} {
+        probe("hor_record", src_handle_ops())
+        let rows = [("io", "println", "io.println"), ("io", "print", "io.print"), ("fs", "read", "fs.read"), ("trace", "log", "trace.log")]
+        for r in rows {
+            let (head, method, shown) = r
+            let at = call_at(head, method)
+            assert_eq_str("{shown} kind", kind_at(at), "HandleOp")
+            assert_eq_str("{shown} decl", decl_at(at), "HandleOp({shown})")
+        }
+    }
+}
+
+// `default.print` names the operation `print`, which `io.println` performs; `io.print` performs
+// `print_no_nl`, so the caller's spelling does not pick the row.
+test "default.print in an IO handler records the row of io.println" {
+    with handler Diag {} {
+        probe("hor_default", src_handle_ops())
+        let at = call_at("default", "print")
+        assert_eq_str("default.print kind", kind_at(at), "DefaultOp")
+        assert_eq_str("default.print decl", decl_at(at), "HandleOp(io.println)")
+    }
+}
+
+// ── A planted row is what lowering builds ───────────────────────────────
+
+test "io.println recorded as io.eprintln performs the eprint slot" {
+    with handler Diag {} {
+        probe("hor_follows", src_handle_ops())
+        agreement_checks_read("")
+        let at = call_at("io", "println")
+        tc_handle_op_plant(at, row_of(BuiltinNamespace.Io, "eprintln"))
+        assert_performs("io.println recorded as io.eprintln", lower_expr(at), "eprint")
+    }
+}
+
+test "io.println with its own row performs the print slot" {
+    with handler Diag {} {
+        probe("hor_own", src_handle_ops())
+        agreement_checks_read("")
+        assert_performs("io.println", lower_expr(call_at("io", "println")), "print")
+    }
+}
+
+test "a handle call recorded with another namespace's row disagrees with the switch on" {
+    with handler Diag {} {
+        probe("hor_other_ns", src_handle_ops())
+        agreement_checks_read("1")
+        let at = call_at("io", "println")
+        tc_handle_op_plant(at, row_of(BuiltinNamespace.Fs, "read"))
+        assert_ice_saying("io.println recorded as fs.read", lower_expr(at), "LoweringRecordDisagrees", "`fs.read`")
+    }
+}
+
+test "a handle call recorded with a row of another arity disagrees with the switch off" {
+    with handler Diag {} {
+        probe("hor_arity", src_handle_ops())
+        agreement_checks_read("")
+        let at = call_at("io", "println")
+        tc_handle_op_plant(at, row_of(BuiltinNamespace.Io, "read_line"))
+        assert_ice_saying("io.println recorded as io.read_line", lower_expr(at), "LoweringRecordDisagrees", "takes 0 arguments")
+    }
+}
+
+test "a handle call with its row forgotten is incomplete with the switch off" {
+    with handler Diag {} {
+        probe("hor_forget", src_handle_ops())
+        agreement_checks_read("")
+        let at = call_at("io", "println")
+        tc_handle_op_forget(at)
+        assert_ice_saying("io.println with no row", lower_expr(at), "CallRecordIncomplete", "no handle-op row")
+    }
+}
+
+test "a default op with its row forgotten is incomplete with the switch off" {
+    with handler Diag {} {
+        probe("hor_default_forget", src_handle_ops())
+        agreement_checks_read("")
+        let at = call_at("default", "print")
+        tc_handle_op_forget(at)
+        assert_ice_saying("default.print with no row", lower_expr(at), "CallRecordIncomplete", "no handle-op row")
+    }
+}
+
+// ── The table ───────────────────────────────────────────────────────────
+
+test "the row a namespace and caller name is the row of that namespace and caller" {
+    let i = row_of(BuiltinNamespace.Io, "println")
+    assert_eq_str("io.println", row_shown(i), "io.println")
+    let j = row_of(BuiltinNamespace.Trace, "log")
+    assert_eq_str("trace.log", row_shown(j), "trace.log")
+    assert(handle_op_row_index(BuiltinNamespace.Io, "nope").is_none())
+    assert(handle_op_row_index(BuiltinNamespace.Default, "print").is_none())
+}
+
+// ── Guards ──────────────────────────────────────────────────────────────
+
+test "io.println prints its argument" {
+    let r = compile_test_helpers.compile_and_run("fn main() \{ io.println(\"x\") }\n", "hor_mvce")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "x\n")
+}
+
+test "default.print in an IO handler performs print, and io.print outside it prints as it is" {
+    let r = compile_test_helpers.compile_and_run(#"fn main() {
+    with handler IO {
+        fn print(msg: Str) { default.print("[{msg}]") }
+    } {
+        io.println("a")
+    }
+    io.print("b")
+}
+"#, "hor_default_run")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "[a]\nb")
+}
+
+test "a trace message that writes a variable is still E0566" {
+    compile_test_helpers.expect_compile_error(#"let mut count = 0
+
+fn bump() -> Int {
+    count = count + 1
+    count
+}
+
+fn main() {
+    trace.log("zq", "{bump()}")
+}
+"#, "hor_trace_e0566", "E0566")
+}
+
+// The handle `time` hides the qualifier for its own operations, so a module fn that
+// the handle has no operation for is the module's.
+test "a module named like a namespace calls its own fn" {
+    let entry = #"import util.time
+
+fn main() {
+    io.println("{time.answer()}")
+}
+"#
+    let helper = "pub fn answer() -> Int \{ 7 }\n"
+    let r = compile_test_helpers.run_xmod(entry, "util", "time", helper, "hor_module_namesake")
+    if r.exit_code != 0 { io.println("FAIL: {r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "7\n")
+}
+
+// Typecheck holds each recorded row's count to the call's count, so a compiled call is what
+// holds a row to its signature. No other test calls env.vars, the Env op that takes none.
+test "env.vars, which takes no argument, answers the environment" {
+    env.set_var("BLINK_HOR_VARS", "seen")
+    assert_eq_str("env.vars", env.vars().get("BLINK_HOR_VARS") ?? "missing", "seen")
+}

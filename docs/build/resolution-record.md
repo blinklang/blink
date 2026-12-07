@@ -628,9 +628,13 @@ this exception.
   and `is_import_module_name` are off the build path (`cc_receiver_role`
   still reads them, with the switch on). The backstop for a call no arm of
   inference claimed names the head by its `role`. Each with no kind, or no
-  role, is `CallRecordIncomplete`.
-- **Still read from the spelling.** These reads have no slot yet: the op a
-  namespace call runs (`ns == ns_io` and the other per-namespace rungs), the
+  role, is `CallRecordIncomplete`. A call of a built-in handle op
+  (`io.println`, `fs.read`, `default.print` in a handler) builds from the
+  handle-op row in its `decl`. No row is `CallRecordIncomplete`. A row of
+  another arity or of another handler root is `LoweringRecordDisagrees`.
+  With the switch on, a row of another namespace or caller than the call
+  spells is `LoweringRecordDisagrees` too.
+- **Still read from the spelling.** These reads have no slot yet: the
   built-in free fn rung of `lower_fn_call` and the bare carriers in
   `lower_call_expr`.
 - **Switch.** `BLINK_AGREEMENT_CHECKS=1`, which `task ci` sets for the corpus

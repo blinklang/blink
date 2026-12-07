@@ -25,10 +25,10 @@ import parser.{
     sublist_get, sublist_length, fn_def_owner,
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
-import builtin_effects.{env_op_names, is_builtin_op_root}
+import builtin_effects.{is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, builtin_recv_name, HeadOp}
 import typecheck.{
-    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
@@ -1854,14 +1854,14 @@ fn cc_bare_carrier_call(node: Int, spelled: Str, name: Str, kind: CallReach) -> 
                 None => {}
             }
         }
-        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => {}
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => {}
     }
     // Typecheck records the constructor of every call it takes for a carrier, so a carrier
     // spelling that reaches here took no record, or one of no carrier.
     if kind != CallReach.Builtin || tc_prelude_carrier_of(name).is_none() { return None }
     match tc_decl_of(node) {
         None => cg_record_incomplete(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor for it")
-        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) =>
+        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) =>
             cg_record_disagrees(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor of a carrier for it")
     }
     Some(-1)
@@ -2253,7 +2253,7 @@ pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
                 None => cc_row_index_unknown(node, i)
             }
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {
             // The kind, not the name, says a row was recorded; a value of another kind has none.
             if tc_call_kind(node) == Some(CallReach.BuiltinMethod) { return cc_row_index_missing(node) }
@@ -2385,7 +2385,7 @@ pub fn lower_derived_from_str_body(span: Int, enum_tid: Int, ret: Int, params: L
 pub fn lower_builtin_static_value(node: Int) -> Int ! State, Diag.Report {
     let i = match tc_decl_of(node) {
         Some(Decl.Row(i)) => i
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => return cc_row_index_missing(node)
     }
     let row = match builtin_method_row(i) {
@@ -2538,55 +2538,80 @@ fn cc_no_module_member(node: Int) -> Int ! Diag.Report {
 
 // ── Intrinsic namespaces ─────────────────────────────────────
 //
-// `io` and `env` are provided by the compiler rather than declared by a module, so there
-// is no declaration to resolve and the method name is the whole key, which is what
-// typecheck reads to accept the call in the first place.
+// The built-in handles (`io`, `env`, `fs`, ...) are provided by the compiler rather than
+// declared by a module, so there is no declaration to resolve. Typecheck records the row of
+// its handle-op table that a call takes, and the row's lowering value says what to build.
 //
-// The names divide by what stands between the call and the stream it reaches. Five io
-// names and five env names are operations of an effect: each is a slot of a vtable the
-// evidence vector points at, so a handler installed over the call site replaces it for the
-// length of its body, and lib/std's own testing module installs one. Calling the runtime
-// default for those would build a program no handler can change, which is a wrong answer
-// rather than a missing one. The two `_raw` names deliberately have no slot, so nothing
-// stands between them and the stream, but the runtime publishes no call that writes a
-// rendered value raw either. The last four read and write the standard streams through
-// calls the runtime does publish, so those are built.
+// Most rows are operations of an effect: each is a slot of a vtable the evidence vector
+// points at, so a handler installed over the call site replaces it for the length of its
+// body, and lib/std's own testing module installs one. Calling the runtime default for those
+// would build a program no handler can change, which is a wrong answer rather than a missing
+// one.
 //
 // A namespace can also be the name of a stdlib module (`net`), whose declared functions are
 // module calls, not ops. Typecheck decided which one a call is: a module call has the role
 // Module and never reaches here, and an op has a kind the NamespaceCall arm takes.
 
-let ns_io = "io"
-let ns_env = "env"
-let ns_time = "time"
-let ns_ffi = "ffi"
-let ns_net = "net"
-let ns_fs = "fs"
-let ns_process = "process"
-let ns_rand = "rand"
-let ns_async = "async"
-let ns_trace = "trace"
+// The row typecheck recorded for a call of a built-in handle op, by its index. A call that
+// reached here with no row, or whose row is not the call, is a compiler bug: lowering builds
+// what the row names, so a wrong row would build another operation with no error.
+fn cc_handle_op_row(node: Int) -> Option[HandleOpRow] ! Diag.Report {
+    let index = match tc_decl_of(node) {
+        Some(Decl.HandleOp(i)) => i
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => {
+            cg_record_incomplete(node, "`{node_method(node)}` reached the handle-op lowering with no handle-op row recorded")
+            return None
+        }
+    }
+    let row = match handle_op_row(index) {
+        Some(r) => r
+        None => {
+            cg_record_incomplete(node, "`{node_method(node)}` records handle-op row {index}, and the table has no row {index}")
+            return None
+        }
+    }
+    let args = node_args(node)
+    let given = if args == -1 { 0 } else { sublist_length(args) }
+    if given != row.arity {
+        cg_record_disagrees(node, "this call passes {given} argument(s), but its recorded row `{builtin_namespace_name(row.ns)}.{row.caller}` takes {row.arity} arguments")
+        return None
+    }
+    Some(row)
+}
 
-
-// The time names dispatched through the Time vtable's slots, and the one whose arity
-// typecheck does not check (see lower_time_call).
-let time_vtable_ops: List[Str] = ["read", "monotonic", "sleep"]
-let time_op_sleep = "sleep"
-
+// `ns.caller(..)` through a built-in handle. Typecheck decided the call is an op of the handle
+// and recorded its row: the row, not the head and method the call spells, says what to build.
 fn lower_namespace_call(node: Int, obj: Int) -> Int ! Diag.Report {
-    let ns = node_name(obj)
-    let method = node_method(node)
-    if ns == ns_io { return lower_io_call(node, method) }
-    if ns == ns_env { return lower_env_call(node, method) }
-    if ns == ns_time { return lower_time_call(node, method) }
-    if ns == ns_ffi { return lower_ffi_call(node, method) }
-    if ns == ns_net { return lower_net_call(node, method) }
-    if ns == ns_fs { return lower_fs_call(node, method) }
-    if ns == ns_process { return lower_builtin_op_call(node, "Process", method) }
-    if ns == ns_rand { return lower_builtin_op_call(node, "Rand", method) }
-    if ns == ns_async { return lower_async_call(node, method) }
-    if ns == ns_trace { return lower_trace_call(node, method) }
-    cc_ns_not_built(node, ns, method)
+    let row = match cc_handle_op_row(node) {
+        Some(r) => r
+        None => return -1
+    }
+    let ns = builtin_namespace_name(row.ns)
+    let same_ns = match builtin_namespace_of(node_name(obj)) {
+        Some(spelled) => spelled == row.ns
+        None => false
+    }
+    if compiler_gates.agreement_checks && !same_ns {
+        cg_record_disagrees(node, "the call is through `{node_name(obj)}`, but its recorded row is `{ns}.{row.caller}`")
+        return -1
+    }
+    if compiler_gates.agreement_checks && node_method(node) != row.caller {
+        cg_record_disagrees(node, "the call spells `{node_name(obj)}.{node_method(node)}`, but its recorded row is `{ns}.{row.caller}`")
+        return -1
+    }
+    match row.lower {
+        HandleOpLower.VtablePerform => cg_eff_lower_builtin_perform(node, ns, row.caller)
+        HandleOpLower.IoReadPerform => cg_eff_lower_io_read_perform(node, row.caller)
+        HandleOpLower.TimePerform => lower_time_call(node, row.caller)
+        HandleOpLower.CompiledRootPerform => match row.operation {
+            Some(o) => lower_builtin_op_call(node, o.root, o.op)
+            None => cc_ns_not_built(node, ns, row.caller)
+        }
+        HandleOpLower.NetListen => cc_build_call(node, c_runtime_helper("tcp_listen"), NO_RECEIVER, CallForm.Runtime, false)
+        HandleOpLower.FfiScope => lower_ffi_call(node, ns, row.caller)
+        HandleOpLower.AsyncSpawn => lower_async_call(node)
+        HandleOpLower.TraceLog => lower_trace_call(node, row.caller)
+    }
 }
 
 // `trace.log(channel, msg)` is a call the program makes to itself: no row, no handler,
@@ -2650,8 +2675,7 @@ pub fn cc_is_trace_log_call(node: Int) -> Bool ! State {
 // the wrapper reads its argument through) belongs to cg_emit, not here -- L6 forbids C
 // spellings outside cg_eff/cg_emit's own text-writing layer, so this call site only ever
 // names the struct's already-defined C name, never spells its members.
-fn lower_async_call(node: Int, method: Str) -> Int ! Diag.Report {
-    if method != "spawn" { return cc_ns_not_built(node, ns_async, method) }
+fn lower_async_call(node: Int) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
     if given != 1 {
         diag_ice_at("AsyncSpawnArityWrong", UNSOLVED_TYPEVAR_AT_CODEGEN,
@@ -2746,13 +2770,6 @@ pub fn lower_await_expr(node: Int) -> Int ! State, Diag.Report {
     cg_call_element_from_runtime(node, tid, c_runtime_helper("handle_await"), [handle_val])
 }
 
-// Every fs.* method is an FS operation (sections/04_effects.md §4.4.5) and performs
-// through the FS slot of the vector, so the handler in force answers it. The default that
-// slot starts with is the std.fs_ops function the operation table names.
-fn lower_fs_call(node: Int, method: Str) -> Int ! Diag.Report {
-    lower_builtin_op_call(node, "FS", method)
-}
-
 // An operation of a compiled builtin root, FS (§4.4.5) or Process (§4.4.8), performed
 // through the root's slot of the vector, so the handler in force answers it. The default
 // that slot starts with is the std function the root's operation table names, and that
@@ -2773,56 +2790,44 @@ fn lower_builtin_op_call(node: Int, root: Str, method: Str) -> Int ! Diag.Report
     }
 }
 
-// `default.op(args)` in a handler operation. An FS or Process operation binds its arguments
-// as a call of the op's std default does, so it takes the same road as `fs.op` and
-// `process.op`; the other builtin roots pass their written arguments as they are.
+// `default.op(args)` in a handler operation of a built-in root performs the operation of the
+// row typecheck recorded, which names the root and the op. An FS, Process or Rand operation
+// binds its arguments as a call of the op's std default does, so it takes the same road as
+// `fs.op`; the other built-in roots pass their written arguments as they are.
 fn lower_builtin_default_call(node: Int) -> Int ! Diag.Report {
     let handler_tid = tc_call_builtin_default(node)
     if handler_tid < 0 { return -1 }
     let root = tc_handler_effect_root(tc_tid_handler_effect(handler_tid))
-    if is_builtin_op_root(root) { return lower_builtin_op_call(node, root, node_method(node)) }
-    cg_eff_lower_builtin_default_perform(node, handler_tid)
-}
-
-// The net operation the runtime publishes a call for, as the op name c_runtime_helper spells
-// into a C symbol. `net.request` is an operation of §4.4.2 too, but stays out: the runtime
-// publishes no `blink_tcp_request`, so it stays refused rather than reaching a symbol the
-// linker cannot find. The module-declared surface (`net.tcp_connect` and its kin) is a
-// declared call, not this function's concern.
-fn net_runtime_op(method: Str) -> Str {
-    match method {
-        "listen" => "tcp_listen"
-        _ => ""
+    let row = match cc_handle_op_row(node) {
+        Some(r) => r
+        None => return -1
     }
-}
-
-fn lower_net_call(node: Int, method: Str) -> Int ! Diag.Report {
-    let op = net_runtime_op(method)
-    if op == "" { return cc_ns_not_built(node, ns_net, method) }
-    cc_build_call(node, c_runtime_helper(op), NO_RECEIVER, CallForm.Runtime, false)
+    let op = match row.operation {
+        Some(o) => o
+        None => {
+            cg_record_disagrees(node, "`default.{node_method(node)}` records `{builtin_namespace_name(row.ns)}.{row.caller}`, which performs no operation")
+            return -1
+        }
+    }
+    if op.root != root {
+        cg_record_disagrees(node, "`default.{node_method(node)}` is in a handler of `{root}`, but its recorded row performs `{op.root}.{op.op}`")
+        return -1
+    }
+    if compiler_gates.agreement_checks && node_method(node) != op.op {
+        cg_record_disagrees(node, "the call spells `default.{node_method(node)}`, but its recorded row performs `{op.root}.{op.op}`")
+        return -1
+    }
+    if is_builtin_op_root(root) { return lower_builtin_op_call(node, root, op.op) }
+    cg_eff_lower_builtin_default_perform(node, handler_tid, op.op)
 }
 
 // The whole of what the `ffi` namespace answers is a new arena. Every operation over that
 // arena is a method of the scope the `with` binds, so this one name is the only one here,
 // and the arena is the runtime's own: it holds the pointers it later frees.
-fn lower_ffi_call(node: Int, method: Str) -> Int ! Diag.Report {
-    if method != "scope" { return cc_ns_not_built(node, ns_ffi, method) }
+fn lower_ffi_call(node: Int, ns: Str, method: Str) -> Int ! Diag.Report {
     let given = sublist_length(node_args(node))
-    if given != 0 { return cc_ctor_arity_wrong(node, ns_ffi, method, 0, given) }
+    if given != 0 { return cc_ctor_arity_wrong(node, ns, method, 0, given) }
     cc_build_call(node, c_runtime_helper("ffi_scope_new"), NO_RECEIVER, CallForm.Runtime, false)
-}
-
-fn lower_io_call(node: Int, method: Str) -> Int ! Diag.Report {
-    if is_io_read_op(method) { return cg_eff_lower_io_read_perform(node, method) }
-    if io_caller_op(method) != "" { return cg_eff_lower_builtin_perform(node, ns_io, method) }
-    cc_ns_not_built(node, ns_io, method)
-}
-
-// Every env name is an Env operation, so each one dispatches through the vtable a handler
-// can replace.
-fn lower_env_call(node: Int, method: Str) -> Int ! Diag.Report {
-    if env_op_names().contains(method) { return cg_eff_lower_builtin_perform(node, ns_env, method) }
-    cc_ns_not_built(node, ns_env, method)
 }
 
 // time.sleep types as Void without the generic namespace-intrinsic arity check every
@@ -2845,13 +2850,12 @@ fn cc_time_sleep_arity_wrong(node: Int, got: Int) -> Int ! Diag.Report {
 // C spelling already matches the vtable's signatures, and cg_eff_lower_time_perform passes
 // them straight through with no field-copy repacking.
 fn lower_time_call(node: Int, method: Str) -> Int ! Diag.Report {
-    if method == time_op_sleep {
+    if method == "sleep" {
         let written = node_args(node)
         let got = if written == -1 { 0 } else { sublist_length(written) }
         if got != 1 { return cc_time_sleep_arity_wrong(node, got) }
     }
-    if time_vtable_ops.contains(method) { return cg_eff_lower_time_perform(node, method) }
-    cc_ns_not_built(node, ns_time, method)
+    cg_eff_lower_time_perform(node, method)
 }
 
 // A namespace method with no lowering here. It names the namespace and the method rather
@@ -3418,7 +3422,7 @@ fn cc_deref(node: Int, ptr_expr: Int, ptr_tid: Int) -> Int ! Diag.Report {
 fn cc_recorded_row(node: Int) -> Option[BuiltinMethodRow] ! State {
     match tc_decl_of(node) {
         Some(Decl.Row(i)) => builtin_method_row(i)
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => None
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) | None => None
     }
 }
 
@@ -3631,7 +3635,7 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
             }
         }
         Some(Decl.Ctor(c)) => return cc_lower_carrier_head(node, c)
-        Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
         Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {}
     }
     // A built-in method typecheck answered with a declaration: a std impl's method.
@@ -3751,7 +3755,7 @@ fn cc_recorded_variant_call(node: Int) -> Int ! Diag.Report {
             cg_record_incomplete(node, "typecheck recorded the variant kind for this call, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
             cg_record_disagrees(node, "typecheck recorded the variant kind for this call at a declaration that is no variant")
             -1
         }
@@ -3790,7 +3794,7 @@ fn cc_static_variant_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Repo
             cg_record_incomplete(node, "typecheck recorded the variant kind for this static call, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
             cg_record_disagrees(node, "typecheck recorded the variant kind for this static call at a declaration that is no variant")
             -1
         }
@@ -4487,7 +4491,7 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
                 None => cc_row_index_unknown(node, i)
             }
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) => return cc_builtin_decl_not_a_row(node)
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) => return cc_builtin_decl_not_a_row(node)
         // Only a built-in method call reads its declaration here. Under another kind the rungs below
         // build it: a by-hand row, the compiler's std trait method at the instance, or an impl.
         Some(Decl.Node(decl)) => {
@@ -4553,7 +4557,7 @@ fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -
 fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
     match tc_decl_of(node) {
         Some(Decl.Node(decl)) => tc_std_trait_method_id(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => None
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => None
     }
 }
 
@@ -4561,7 +4565,7 @@ fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
 fn cc_records_mirror_conversion(node: Int) -> Bool ! State {
     match tc_decl_of(node) {
         Some(Decl.Node(decl)) => tc_decl_is_mirror_conversion(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => false
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => false
     }
 }
 
@@ -4836,7 +4840,7 @@ fn cc_recorded_fn_decl(node: Int, what: Str) -> Int ! Diag.Report {
             cg_record_incomplete(node, "typecheck recorded the callee kind Fn for this {what}, but no declaration")
             -1
         }
-        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) => {
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.Binder(_)) | Some(Decl.HandleOp(_)) => {
             cg_record_disagrees(node, "typecheck recorded the callee kind Fn for this {what} at a declaration that is no fn")
             -1
         }
