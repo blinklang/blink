@@ -28,7 +28,7 @@ import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{env_op_names, is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, builtin_recv_name, HeadOp}
 import typecheck.{
-    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
+    TyKind, Receiver, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid, is_io_read_op, io_caller_op,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, is_builtin_fn, tc_call_declared_name,
@@ -75,7 +75,7 @@ import ir.{
 import cg_expr.{
     lower_expr, lower_expr_as_value, cg_expr_display_text, x_global_read, x_check_module_head, cg_expr_async_scope_current, cg_expr_push_pending, cg_expr_pending_count, cg_expr_take_pending,
     x_unbox_payload, x_layout_checked, lower_value_as_text, cg_expr_option_some, cg_expr_option_none, cg_expr_option_wrap,
-    x_is_c_comparable, cg_expr_builds_carrier, cg_expr_lower_carrier_ctor, cg_expr_sequence, cg_expr_lower_pair,
+    x_is_c_comparable, cg_expr_builds_carrier, cg_expr_carrier_ctor, cg_expr_lower_carrier_ctor, cg_expr_sequence, cg_expr_lower_pair,
     x_lower_default, cg_expr_pending_leaves_from, cg_expr_field_value, cg_expr_field_stored, x_panic_at, x_panic_what, x_site_args,
     x_operand_spec, x_promote_for_varargs,
 }
@@ -1814,6 +1814,10 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
         }
         Some(k) => k
     }
+    match cc_bare_carrier_call(node, node_name(callee), name, kind) {
+        Some(id) => return id
+        None => {}
+    }
     if is_builtin_fn(name) == 1 {
         cc_check_reach(node, LowerArm.BuiltinFree)
         return lower_builtin_free_call(node, name)
@@ -1835,6 +1839,32 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
         return cc_enum_variant_call(node, name, name)
     }
     cc_no_such_callee(node)
+}
+
+// A bare carrier call (`Some(1)`, `Ok(5)`) builds the constructor typecheck recorded, whatever
+// it spells and whatever user variant shares that spelling. None for a call that is no carrier.
+fn cc_bare_carrier_call(node: Int, spelled: Str, name: Str, kind: CallReach) -> Option[Int] ! Diag.Report {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => {
+            match cg_expr_carrier_ctor(c) {
+                Some((ctor, takes)) => {
+                    cc_check_reach(node, LowerArm.BuiltinFree)
+                    return Some(cc_lower_carrier(node, ctor, takes, "this carrier call", spelled))
+                }
+                None => {}
+            }
+        }
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => {}
+    }
+    // Typecheck records the constructor of every call it takes for a carrier, so a carrier
+    // spelling that reaches here took no record, or one of no carrier.
+    if kind != CallReach.Builtin || tc_prelude_carrier_of(name).is_none() { return None }
+    match tc_decl_of(node) {
+        None => cg_record_incomplete(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor for it")
+        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) =>
+            cg_record_disagrees(node, "typecheck took this call for the carrier `{name}`, but recorded no constructor of a carrier for it")
+    }
+    Some(-1)
 }
 
 // A bare call to a name the compiler recognises without any Blink declaration standing
@@ -3478,42 +3508,46 @@ fn lower_static_call(node: Int, obj: Int) -> Int ! Diag.Report {
 
 // `Option.Some(x)`, `OI.Some(x)` and `Result.Err(e)` are the carrier constructions the bare
 // spellings are. Option and Result declare no functions, so typecheck records the constructor,
-// and the head's spelling says nothing here. A constructor of the other carrier would build a
-// value of a type the call does not have.
+// and the head's spelling says nothing here.
 fn cc_lower_carrier_head(node: Int, c: BuiltinCtor) -> Int ! Diag.Report {
-    // The None build reads no argument, so a None record on a call with a payload would drop
-    // the payload and its effects with no report.
-    let (ctor, takes) = match c {
-        BuiltinCtor.SomeCtor => ("Some", 1)
-        BuiltinCtor.NoneCtor => ("None", 0)
-        BuiltinCtor.OkCtor => ("Ok", 1)
-        BuiltinCtor.ErrCtor => ("Err", 1)
-        BuiltinCtor.MapCtor | BuiltinCtor.SetCtor | BuiltinCtor.BytesCtor | BuiltinCtor.StringBuilderCtor | BuiltinCtor.RawCtor => {
+    match cg_expr_carrier_ctor(c) {
+        Some((ctor, takes)) => cc_lower_carrier(node, ctor, takes, "this call through a type head", ".{node_method(node)}")
+        None => {
             cg_record_disagrees(node, "this call through a type head records the constructor of a builtin that builds no carrier, where it takes a carrier constructor or a row of the method table")
-            return -1
+            -1
         }
     }
+}
+
+// The carrier constructor a builtin constructor is, with the number of arguments it takes, or
+// None for a builtin that builds no carrier.
+// The one build of a carrier call from the constructor typecheck recorded, bare or through a
+// type head. `site` names the call in a report and `spelled` is what the call writes for the
+// constructor. A constructor of the other carrier would build a value of a type the call does
+// not have.
+fn cc_lower_carrier(node: Int, ctor: Str, takes: Int, site: Str, spelled: Str) -> Int ! Diag.Report {
     if !cg_expr_builds_carrier(node, ctor) {
-        cg_record_disagrees(node, "this call through a type head records the constructor `{ctor}`, of another carrier than the call's type")
+        cg_record_disagrees(node, "{site} records the constructor `{ctor}`, of another carrier than the call's type")
         return -1
     }
+    // The None build reads no argument, so a None record on a call with a payload would drop
+    // the payload and its effects with no report.
     let args = node_args(node)
     let given = if args != -1 { sublist_length(args) } else { 0 }
     if given != takes {
-        cg_record_disagrees(node, "this call through a type head records the constructor `{ctor}`, which takes {takes} argument(s), but the call gives {given}")
+        cg_record_disagrees(node, "{site} records the constructor `{ctor}`, which takes {takes} argument(s), but the call gives {given}")
         return -1
     }
-    cc_check_carrier_head(node, ctor)
+    cc_check_carrier_spelling(node, ctor, spelled)
     cg_expr_lower_carrier_ctor(node, ctor)
 }
 
 // The old reading of the spelling, kept to show it still names the constructor the record names.
-fn cc_check_carrier_head(node: Int, ctor: Str) ! Diag.Report {
+fn cc_check_carrier_spelling(node: Int, ctor: Str, spelled: Str) ! Diag.Report {
     if !compiler_gates.agreement_checks { return }
-    let spelled = node_method(node)
-    if spelled == ctor { return }
-    trace.log("blink.call-record", "disagree: carrier head `.{spelled}` at node {node}, recorded {ctor}")
-    cg_record_disagrees(node, "the spelling `.{spelled}` does not name the constructor `{ctor}` typecheck recorded")
+    if spelled == ctor || spelled == ".{ctor}" { return }
+    trace.log("blink.call-record", "disagree: carrier `{spelled}` at node {node}, recorded {ctor}")
+    cg_record_disagrees(node, "the spelling `{spelled}` does not name the constructor `{ctor}` typecheck recorded")
 }
 
 // An empty list with its storage sized up front is a runtime call and not a ContainerNew,
@@ -3731,7 +3765,11 @@ fn cc_variant_of_decl(node: Int, tid: Int, d: Int) -> Int ! Diag.Report {
         cg_record_disagrees(node, "typecheck recorded the variant kind for this call at `{node_name(d)}`, which is no variant")
         return -1
     }
-    if cc_kind(tid) == TyKind.Enum && cc_variant_node(tc_tid_decl_node(tid), node_name(d)) != d {
+    if cc_kind(tid) != TyKind.Enum {
+        cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this call, but typed it at {tc_type_str(tid)}, which is no enum")
+        return -1
+    }
+    if cc_variant_node(tc_tid_decl_node(tid), node_name(d)) != d {
         cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this call, but typed it at {tc_type_str(tid)}, which does not declare it")
         return -1
     }

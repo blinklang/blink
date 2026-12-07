@@ -603,7 +603,7 @@ this exception.
   carrier, or that takes another number of arguments than the call gives is
   `LoweringRecordDisagrees`, and a `Builtin` static call with no constructor
   and no row is `CallRecordIncomplete`. With the switch on,
-  `cc_check_carrier_head` reports a spelling that names another constructor
+  `cc_check_carrier_spelling` reports a spelling that names another constructor
   of the same carrier. A bare call past the
   `Fn` rung builds a variant by its `kind` and its `decl`. A field access
   that reads a payload-free variant (`Colour.Red`, `Self.Red`) builds it by
@@ -702,11 +702,17 @@ type stamp, `tc_note_call_kind` writes the kind, and for a `Builtin` call that
 has a recorded declaration that is not a fn it puts the constructor
 (`BuiltinCtor`, one variant for each builtin that `is_builtin_fn` spells with
 an uppercase letter) in `tc_local_binder.builtin_ctor`.
-A carrier built through its type has no recorded declaration (the name pass
-resolves no variant for `OI.Some`), so the inference arm that types it puts
-the constructor in `CallFacts.carrier_heads`. `tc_call_decl_facts` reads that
-table first and gives the call the kind `Builtin`, and `tc_note_call_kind`
-copies the constructor to `builtin_ctor`.
+A carrier call has no declaration of its own: the name pass resolves no
+variant for `OI.Some`, and for a bare `Ok(5)` it can resolve a user variant
+`Ok` that inference does not pick. So the inference arm that takes the carrier
+pick, bare or through the carrier's type, puts the constructor in
+`CallFacts.carrier_calls`, and removes it when a later walk picks a variant.
+`tc_call_decl_facts` reads that table first and gives the call the kind
+`Builtin`, and `tc_note_call_kind` copies the constructor to `builtin_ctor`.
+A bare `None` read is no call, so its inference arm puts the constructor in
+`builtin_ctor` and the kind `Builtin` on the read itself, and `tc_decl_of`
+gives that constructor before any declaration of the name. Lowering builds
+each of them from the constructor alone.
 That table is apart from `tc_intrinsic_calls`, because other readers take
 each entry of `tc_intrinsic_calls` as an intrinsic form (the stamp assert
 skips its callee). Each walk removes the call's entry before it writes the

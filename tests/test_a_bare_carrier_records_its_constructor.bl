@@ -1,0 +1,280 @@
+// A bare carrier (`Some(1)`, `None`, `Ok(5)`, `Err(e)`) is the carrier the type at its place
+// picks (§3.4), also where a user enum declares a variant of the same spelling. Typecheck
+// records the carrier constructor in the decl slot and the Builtin kind, and lowering builds
+// the carrier that record names, not the one the spelling names. Each row below plants another
+// record, forgets it, or plants a user variant, and shows what lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, ice_count_exactly, last_ice_message, assert_eq_str}
+import cg_expr.{lower_expr}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_kind_plant, tc_call_reach_name, tc_decl_of, Decl, BuiltinCtor, CallReach, tc_builtin_ctor_plant, tc_builtin_ctor_forget}
+import ir.{ir_kind, ir_c_name, IrKind}
+import diagnostics.{Diag, diag_entries}
+import compile_test_helpers
+import std.io
+
+// `Answer` declares `Ok`, so each bare `Ok` below has a user variant of its spelling.
+fn src_bare() -> Str {
+    #"type Answer { Ok(Int), Nope }
+
+fn main() {
+    let a = Some(1)
+    let b: Option[Int] = None
+    let c: Result[Int, Str] = Ok(5)
+    let d: Result[Int, Str] = Err("e")
+    let e: Answer = Ok(3)
+    let f: Result[Int, Int] = Ok(6)
+    let g: Result[Int, Int] = Err(7)
+    let n = match e {
+        Answer.Ok(v) => v
+        Answer.Nope => 0
+    }
+    io.println("{a.unwrap()} {b.is_none()} {c.unwrap()} {d.unwrap_err()} {n} {f.unwrap()} {g.unwrap_err()}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn ctor_name(c: BuiltinCtor) -> Str {
+    match c {
+        BuiltinCtor.MapCtor => "Map"
+        BuiltinCtor.SetCtor => "Set"
+        BuiltinCtor.BytesCtor => "Bytes"
+        BuiltinCtor.StringBuilderCtor => "StringBuilder"
+        BuiltinCtor.RawCtor => "Raw"
+        BuiltinCtor.SomeCtor => "Some"
+        BuiltinCtor.NoneCtor => "None"
+        BuiltinCtor.OkCtor => "Ok"
+        BuiltinCtor.ErrCtor => "Err"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(c)) => "Ctor({ctor_name(c)})"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+// The value lowered clean into a carrier whose payload lands in `member`.
+fn assert_wraps(label: Str, got: Int, member: Str) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+    assert_eq_str("{label} ir", "{ir_kind(got) == IrKind.CarrierWrap}", "true")
+    assert_eq_str("{label} member", ir_c_name(got), member)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "a bare carrier records its own constructor and the Builtin kind" {
+    with handler Diag {} {
+        probe("bcr_record", src_bare())
+        let rows = [("a", "Some"), ("b", "None"), ("c", "Ok"), ("d", "Err"), ("f", "Ok"), ("g", "Err")]
+        for r in rows {
+            let (local, ctor) = r
+            let at = rhs_of(local)
+            assert_eq_str("{local} kind", kind_at(at), "Builtin")
+            assert_eq_str("{local} decl", decl_at(at), "Ctor({ctor})")
+        }
+    }
+}
+
+test "a bare carrier call beside a user variant of its spelling records the carrier, not the variant" {
+    with handler Diag {} {
+        probe("bcr_user_namesake", "type Answer \{ Ok(Int), Nope }\n\nfn main() \{\n    let a: Answer = Ok(3)\n    let r: Result[Int, Str] = Ok(5)\n    match r \{ Ok(v) => io.println(\"\{v}\") Err(e) => io.println(e) }\n    match a \{ Answer.Ok(v) => io.println(\"\{v}\") Answer.Nope => io.println(\"n\") }\n}\n")
+        let r = rhs_of("r")
+        assert_eq_str("r kind", kind_at(r), "Builtin")
+        assert_eq_str("r decl", decl_at(r), "Ctor(Ok)")
+        let a = rhs_of("a")
+        assert_eq_str("a kind", kind_at(a), "Variant")
+        assert_eq_str("a decl", decl_at(a), "Node")
+    }
+}
+
+// ── A planted constructor is what lowering builds ───────────────────────
+
+// Both slots of `Result[Int, Int]` hold an Int, so the payload fits the slot of either constructor.
+test "a bare Result carrier builds the constructor its record names, not the one its spelling names" {
+    with handler Diag {} {
+        probe("bcr_follows", src_bare())
+        agreement_checks_read("")
+        let f = rhs_of("f")
+        tc_builtin_ctor_plant(f, BuiltinCtor.ErrCtor)
+        assert_wraps("Ok(6) recorded as Err", lower_expr(f), "err")
+        let g = rhs_of("g")
+        tc_builtin_ctor_plant(g, BuiltinCtor.OkCtor)
+        assert_wraps("Err(7) recorded as Ok", lower_expr(g), "ok")
+    }
+}
+
+test "a bare spelling that names another constructor of the same carrier disagrees with the switch on" {
+    with handler Diag {} {
+        probe("bcr_spelling_on", src_bare())
+        agreement_checks_read("1")
+        let f = rhs_of("f")
+        tc_builtin_ctor_plant(f, BuiltinCtor.ErrCtor)
+        let id = lower_expr(f)
+        let said = ice_count_exactly("LoweringRecordDisagrees", "the spelling `Ok` does not name the constructor `Err` typecheck recorded")
+        if said != 1 || ice_count() != 1 { io.println("FAIL: Ok(6) recorded as Err with the switch on: said {said} of {ice_count()}, last: {last_ice_message()}") }
+        assert_eq(said, 1)
+        assert_eq(ice_count(), 1)
+        // The check reports and lowering still builds the constructor the record names.
+        assert_eq_str("built from the record", ir_c_name(id), "err")
+        agreement_checks_read("")
+    }
+}
+
+// Only Option has a constructor of each arity, so only an Option call shows a None record on
+// a call that gives an argument.
+test "a bare constructor that takes another number of arguments than the call gives disagrees with the switch off" {
+    with handler Diag {} {
+        probe("bcr_arity_a", src_bare())
+        agreement_checks_read("")
+        let a = rhs_of("a")
+        tc_builtin_ctor_plant(a, BuiltinCtor.NoneCtor)
+        assert_ice_saying("a recorded as None", lower_expr(a), "LoweringRecordDisagrees", "takes 0")
+    }
+}
+
+test "a bare carrier call recorded at a builtin of no carrier disagrees with the switch off" {
+    with handler Diag {} {
+        probe("bcr_no_carrier_a", src_bare())
+        agreement_checks_read("")
+        let a = rhs_of("a")
+        tc_builtin_ctor_plant(a, BuiltinCtor.MapCtor)
+        assert_ice_saying("a recorded as Map", lower_expr(a), "LoweringRecordDisagrees", "no constructor of a carrier")
+    }
+}
+
+test "a bare constructor of another carrier than the place answers disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("a", BuiltinCtor.ErrCtor), ("c", BuiltinCtor.SomeCtor), ("d", BuiltinCtor.SomeCtor)]
+        for p in plants {
+            let (local, ctor) = p
+            probe("bcr_other_carrier_{local}", src_bare())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_ctor_plant(at, ctor)
+            assert_ice_saying("{local} recorded as {ctor_name(ctor)}", lower_expr(at), "LoweringRecordDisagrees", ctor_name(ctor))
+        }
+    }
+}
+
+// A bare read builds no argument, so only `None` is a constructor it can build.
+test "a bare read recorded at a constructor that takes an argument disagrees with the switch off" {
+    with handler Diag {} {
+        probe("bcr_read_payload", src_bare())
+        agreement_checks_read("")
+        let b = rhs_of("b")
+        tc_builtin_ctor_plant(b, BuiltinCtor.SomeCtor)
+        assert_ice_saying("None recorded as Some", lower_expr(b), "LoweringRecordDisagrees", "takes an argument")
+    }
+}
+
+// ── A user variant on a carrier ─────────────────────────────────────────
+
+// Name resolution records `Answer.Ok` for the bare `Ok(5)`. Were the carrier's record lost and
+// the variant kind written, lowering would build a variant of an enum the call is not typed at.
+test "a carrier call recorded at a user variant disagrees with the switch off" {
+    with handler Diag {} {
+        probe("bcr_user_variant", src_bare())
+        agreement_checks_read("")
+        let c = rhs_of("c")
+        tc_builtin_ctor_forget(c)
+        tc_call_kind_plant(c, CallReach.Variant)
+        assert_eq_str("c decl after the plant", decl_at(c), "Node")
+        assert_ice_saying("Ok(5) recorded as Answer.Ok", lower_expr(c), "LoweringRecordDisagrees", "no enum")
+    }
+}
+
+// ── A forgotten constructor ─────────────────────────────────────────────
+
+test "a bare carrier whose constructor was removed is refused with the switch off" {
+    with handler Diag {} {
+        // A call keeps its builtin kind and says the constructor is missing; a bare `None` read
+        // then has no declaration at all. An `Ok` call beside the user variant `Answer.Ok` is left
+        // with the variant the name pass wrote, which no carrier call builds.
+        let rows = [("a", "CallRecordIncomplete", "no constructor"), ("b", "CallRecordIncomplete", "no declaration"),
+            ("d", "CallRecordIncomplete", "no constructor"), ("f", "LoweringRecordDisagrees", "no constructor of a carrier")]
+        for row in rows {
+            let (local, code, marker) = row
+            probe("bcr_forgotten_{local}", src_bare())
+            agreement_checks_read("")
+            let at = rhs_of(local)
+            tc_builtin_ctor_forget(at)
+            assert_ice_saying("{local} with no constructor", lower_expr(at), code, marker)
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "each bare carrier still runs and prints the same" {
+    let run = compile_test_helpers.compile_and_run(src_bare(), "bcr_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "1 true 5 e 3 6 7\n")
+}
+
+test "a bare carrier with no user variant of its spelling still runs" {
+    let src = "fn wrap(x: Int) -> Option[Int] \{ Some(x) }\n\nfn main() \{\n    let a = Some(1)\n    let b: Option[Int] = None\n    let xs = [1, 2].map(fn(x) \{ Some(x) })\n    io.println(\"\{a.is_some() && b.is_none() && xs.len() == 2 && wrap(3).is_some()}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bcr_no_clash")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "true\n")
+}
+
+test "a bare carrier call beside a user variant of its spelling still runs" {
+    let src = "type Answer \{ Ok(Int), Nope }\n\nfn main() \{\n    let _a: Answer = Ok(3)\n    let r: Result[Int, Str] = Ok(5)\n    match r \{ Ok(v) => io.println(\"\{v}\") Err(e) => io.println(e) }\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bcr_namesake_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "5\n")
+}
+
+// A local named like a carrier hides it (§3.4 *Values come first*), so a read of it reads the
+// local and not the carrier.
+test "a local named None is read as the local" {
+    let src = "fn f(None: Option[Int]) -> Bool \{ None.is_none() }\n\nfn main() \{\n    let None: Option[Int] = Some(3)\n    io.println(\"\{None.is_some()} \{f(Some(1))}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bcr_local_none")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "true false\n")
+}
+
+// Locals named `Some`, `Ok` and `Err` hide their prelude variants the same way.
+test "a local named Some, Ok or Err is read as the local" {
+    let src = "fn g(Some: Int) -> Int \{ Some + 1 }\n\nfn main() \{\n    let Ok: Int = 5\n    let Err: Str = \"e\"\n    let Some = fn(x: Int) -> Int \{ x * 10 }\n    io.println(\"\{Ok + 1} \{Err} \{Some(2)} \{g(4)}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "bcr_local_some_ok_err")
+    assert_eq(run.exit_code, 0)
+    assert_eq_str("output", run.out, "6 e 20 5\n")
+}
+
+// The read of a local named `None` is its use and its record, so the local draws no unused
+// warning and lowering finds the binder it reads (the run above checks that with the corpus's
+// agreement checks on).
+test "a read of a local named None records the local and counts as its use" {
+    let src = "fn main() \{\n    let None: Option[Int] = Some(3)\n    let n: Option[Int] = None\n    io.println(\"\{n.is_some()}\")\n}\n"
+    let program = probe("bcr_local_none_read", src)
+    assert(program >= 0)
+    let mut unused: List[Str] = []
+    for d in diag_entries {
+        if d.name == "UnusedVariable" { unused.push(d.message) }
+    }
+    assert_eq(unused, [])
+    let read = rhs_of("n")
+    match tc_decl_of(read) {
+        Some(Decl.Binder(_)) => {}
+        Some(Decl.Node(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | None => {
+            io.println("FAIL: the read of the local None records no binder")
+            assert(false)
+        }
+    }
+}

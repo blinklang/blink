@@ -28,7 +28,7 @@ import typecheck.{
     lookup_named_type, tc_head_decl_tid_at, tc_field_tid_at_instance, is_import_module_name,
     tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_global_leaf_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_type_str,
     tc_prelude_carrier_of, tc_qualified_carrier, tc_enter_body_module, tc_leave_body_module, tc_raw_part_folded,
-    TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid, tc_decl_of, Decl,
+    TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR, TYPE_VOID, range_repr_tid, tc_decl_of, Decl, BuiltinCtor,
     tc_call_kind, CallReach, tc_head_role, Receiver,
 }
 import layout.{
@@ -589,7 +589,6 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let name = node_name(node)
-    if name == ctor_none && x_kind(tid) == TyKind.Option { return lower_none(node, tid) }
     let rec = x_local(tid, node)
     if x_stopped(rec) { return -1 }
     let local = x_is_local(name)
@@ -632,8 +631,10 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
         }
         // A binder record with no binder open here is a binder the statement stage lost.
         Some(Decl.Binder(_)) => {}
-        // No builtin is a bare value read lowering builds from its record.
-        Some(Decl.Ctor(_)) => {}
+        // A bare `None` builds the carrier constructor typecheck recorded, whatever user
+        // variant shares its spelling.
+        Some(Decl.Ctor(c)) => return x_carrier_value(node, tid, name, c)
+        // No intrinsic or method row is a bare value read lowering builds from its record.
         Some(Decl.Intrinsic(_)) => {}
         Some(Decl.Row(_)) => {}
     }
@@ -645,6 +646,32 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
         "`{name}` is neither a typed binder in scope nor a resolved module global", node,
         "every local must be bound at its own type before an expression that reads it is lowered")
     -1
+}
+
+// A bare carrier read as a value. Only `None` takes no argument, so a record of any other
+// constructor is one lowering cannot build.
+fn x_carrier_value(node: Int, tid: Int, name: Str, c: BuiltinCtor) -> Int ! Diag.Report {
+    match cg_expr_carrier_ctor(c) {
+        Some((ctor, 0)) => {
+            if x_kind(tid) != TyKind.Option {
+                cg_record_disagrees(node, "this read records the constructor `{ctor}`, but typecheck typed it at {tc_type_str(tid)}, which is no Option")
+                return -1
+            }
+            // The record decides what is built; the spelling is only checked against it.
+            if compiler_gates.agreement_checks && name != ctor {
+                cg_record_disagrees(node, "the spelling `{name}` does not name the constructor `{ctor}` typecheck recorded")
+            }
+            lower_none(node, tid)
+        }
+        Some((ctor, _)) => {
+            cg_record_disagrees(node, "this read records the constructor `{ctor}`, which takes an argument, but a read gives none")
+            -1
+        }
+        None => {
+            cg_record_disagrees(node, "this read records a constructor of no carrier")
+            -1
+        }
+    }
 }
 
 // A default, lowered where it was written: in the module of `owner`, with none of the
@@ -722,7 +749,8 @@ fn x_check_decl(node: Int, name: Str, tid: Int, recorded: Option[Decl]) ! Diag.R
                 cg_record_disagrees(node, "lowering read `{name}` as the variant at node {spelled}, but typecheck resolved it to the variant at node {d}")
             }
         }
-        // x_check_binder compares a binder record; lowering itself reports the other two.
+        // x_check_binder compares a binder record, x_carrier_value a constructor's spelling;
+        // lowering itself reports the other two.
         Some(Decl.Binder(_)) => {}
         Some(Decl.Ctor(_)) => {}
         Some(Decl.Intrinsic(_)) => {}
@@ -2412,18 +2440,26 @@ pub fn cg_expr_field_stored_in(tid: Int, node: Int, mem: LayoutRecord, value: In
 
 // ── Calls ─────────────────────────────────────────────────────────────────
 
-// Only the carrier constructors are lowered here: they build a value out of layout's
-// answer and need no dispatch. Every other call, free or method, is cg_call's.
+// Every call, a carrier constructor among them, is cg_call's, which builds it from the record
+// typecheck wrote rather than from its spelling.
 fn lower_call_expr(node: Int) -> Int ! Diag.Report {
     match cx_old_snapshots.get(node) {
         Some(snap) => return x_old_snapshot_read(node, snap)
         None => {}
     }
-    let callee = node_left(node)
-    if callee >= 0 && node_kind(callee) == NodeKind.Ident && cg_expr_builds_carrier(node, node_name(callee)) {
-        return cg_expr_lower_carrier_ctor(node, node_name(callee))
-    }
     lower_call(node)
+}
+
+// The name and argument count of a carrier constructor; None for a builtin constructor of
+// no carrier.
+pub fn cg_expr_carrier_ctor(c: BuiltinCtor) -> Option[(Str, Int)] {
+    match c {
+        BuiltinCtor.SomeCtor => Some((ctor_some, 1))
+        BuiltinCtor.NoneCtor => Some((ctor_none, 0))
+        BuiltinCtor.OkCtor => Some((ctor_ok, 1))
+        BuiltinCtor.ErrCtor => Some((ctor_err, 1))
+        BuiltinCtor.MapCtor | BuiltinCtor.SetCtor | BuiltinCtor.BytesCtor | BuiltinCtor.StringBuilderCtor | BuiltinCtor.RawCtor => None
+    }
 }
 
 // Whether `node`, spelled with the carrier variant `variant` bare or qualified, constructs
