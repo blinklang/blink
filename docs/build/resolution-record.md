@@ -98,8 +98,10 @@ a value, because the receiver type decides the method.
 | `nr_resolve_qualified_decl`, which returns -1; `nr_note_call_decl` then records nothing and goes on | `src/typecheck.bl:26414`, `:25998` | name pass |
 
 **Empty slot.** A name or call node that reaches mono or lowering with no
-`decl` and no reported error. Today this shows as `NameNotBound`
-(`src/cg_expr.bl:617`, I0004) or as a by-name miss in mono.
+`decl` and no reported error. Today a non-local name read shows this as
+`CallRecordIncomplete` (`lower_ident` in `src/cg_expr.bl`, I0027), a binder
+the statement stage lost as `NameNotBound` (I0004), and a call in mono as a
+by-name miss.
 
 ### Slot `role`: what the receiver is
 
@@ -269,6 +271,7 @@ target.
 | method call `o.m(..)` | yes | yes | yes | yes when generic or through an impl with binders | |
 | method read `o.m` / `T.m` as a value | yes | yes | yes | yes when generic | |
 | payload-free variant as a value (`Colour.Red`, `Self.Red`) | yes | | yes (`Variant`) | | |
+| bare unit variant as a value (`Pending`) | yes | | | | |
 | pattern head (variant, `Self.V`) | yes | | | | yes when `Self` |
 
 Names in type annotations, trait references, effect references, patterns
@@ -592,7 +595,7 @@ this exception.
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
   at that node. Lowering builds a method call by its `role`, so a method call
   with no role is `CallRecordIncomplete` with the switch off too. The same
-  holds for five more reads that build by the record. A carrier built
+  holds for six more reads that build by the record. A carrier built
   through its type, an alias of it or a renamed core import (`Option.Some(1)`,
   `OI.Some(1)`, `Opt.Some(4)`) builds the carrier its `decl` constructor
   names: a constructor of a builtin that builds no carrier, of the other
@@ -607,7 +610,13 @@ this exception.
   or no `decl` is `CallRecordIncomplete`, and a `decl` that is no variant of
   the enum the access is typed at is `LoweringRecordDisagrees`. With the
   switch on, `x_check_variant_value` reads the variant off the spelled head,
-  on both paths, and reports a variant the record lacks or names otherwise. A namespace head
+  on both paths, and reports a variant the record lacks or names otherwise. A
+  bare unit variant read (`Pending` where a `JobState` is expected) builds
+  from the `decl` that inference recorded for it. No `decl` is
+  `CallRecordIncomplete`, and a variant of another enum is
+  `LoweringRecordDisagrees`. With the switch on, `x_check_decl` finds the
+  variant again from the read's type and spelling, and reports a record that
+  names another variant of that enum. A namespace head
   (`env.args()`) builds an op only for a `kind` the `NamespaceCall` arm
   takes; another kind is `LoweringRecordDisagrees`. A module call under that
   name has the role `Module` and never reaches it, so `is_intrinsic_method`

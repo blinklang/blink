@@ -1,0 +1,212 @@
+// A bare unit variant read (`Pending` where a JobState is expected) takes its enum from the type
+// at its position, and typecheck records the variant it picked. Lowering builds the value from
+// that record, not from the read's type and spelling. Each row plants a record whose spelling
+// reads another way and shows lowering took the record, or removes the record and shows the
+// report for it.
+
+import lower_test_helpers.{probe, rhs_of, spelled_shape, assert_ice_saying, ice_count, last_ice_message}
+import cg_expr.{lower_expr}
+import parser.{node_count, node_kind, node_name, node_fields, node_source_module, is_entry_module_key, sublist_length, sublist_get}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_decl_of, tc_global_read_plant, tc_global_read_forget, Decl}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_states() -> Str {
+    #"type JobState {
+    Pending
+    Running(pct: Int)
+    Done
+}
+
+type NetState {
+    Pending
+    Running(host: Str, port: Int)
+    Closed
+}
+
+type Solo {
+    Alone
+    Twin
+}
+
+type Box[T] {
+    Full(T)
+    Empty
+}
+
+type Mine {
+    None
+    Some2(Int)
+}
+
+fn take(j: JobState) -> Int {
+    match j {
+        Pending => 1
+        Done => 2
+        _ => 3
+    }
+}
+
+fn give() -> NetState {
+    Closed
+}
+
+fn empty_of[T]() -> Box[T] {
+    Empty
+}
+
+fn main() {
+    let q: JobState = Pending
+    let c: NetState = Closed
+    let s: Solo = Alone
+    let b: Box[Int] = Empty
+    let m: Mine = None
+    let o: Option[Int] = None
+    match q {
+        Pending => io.println("q")
+        _ => io.println("z")
+    }
+    match c {
+        Closed => io.println("c")
+        _ => io.println("w")
+    }
+    match s {
+        Alone => io.println("s")
+        _ => io.println("t")
+    }
+    match b {
+        Empty => io.println("e")
+        _ => io.println("f")
+    }
+    match m {
+        Mine.None => io.println("n")
+        _ => io.println("y")
+    }
+    io.println("{o.is_none()}")
+    io.println("{take(Pending)}")
+    match give() {
+        Closed => io.println("g")
+        _ => io.println("h")
+    }
+    let e: Box[Str] = empty_of()
+    match e {
+        Empty => io.println("E")
+        _ => io.println("F")
+    }
+}
+"#
+}
+
+// The variant `vname` of the enum `ename`, found by its enum: two enums declare `Pending`.
+fn variant_of(ename: Str, vname: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.TypeDef && node_name(i) == ename {
+            let vs = node_fields(i)
+            for j in 0..sublist_length(vs) {
+                let v = sublist_get(vs, j)
+                if node_name(v) == vname { return v }
+            }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: no {ename}.{vname} in the probe")
+    assert(false)
+    -1
+}
+
+fn assert_decl(label: Str, node: Int, want: Int) ! IO.Print {
+    let ok = tc_decl_of(node) == Some(Decl.Node(want))
+    if !ok { io.println("FAIL: {label}: the record does not name node {want}") }
+    assert(ok)
+}
+
+fn assert_built(label: Str, id: Int, want: Str) ! IO.Print {
+    if id < 0 || ice_count() != 0 { io.println("FAIL: {label}: {id}, {last_ice_message()}") }
+    assert(id >= 0)
+    assert_eq(ice_count(), 0)
+    let got = spelled_shape(id)
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+test "a bare unit variant read records the variant of the enum its type names" {
+    with handler Diag {} {
+        let _ = probe("bu_record", src_states())
+        assert_decl("Pending at JobState", rhs_of("q"), variant_of("JobState", "Pending"))
+        assert_decl("Closed at NetState", rhs_of("c"), variant_of("NetState", "Closed"))
+        assert_decl("Alone at Solo", rhs_of("s"), variant_of("Solo", "Alone"))
+        assert_decl("Empty at Box[Int]", rhs_of("b"), variant_of("Box", "Empty"))
+        assert_decl("None at Mine", rhs_of("m"), variant_of("Mine", "None"))
+    }
+}
+
+test "a bare unit variant read builds the variant its record names, not the one it spells" {
+    with handler Diag {} {
+        let _ = probe("bu_follows", src_states())
+        agreement_checks_read("")
+        tc_global_read_plant(rhs_of("q"), variant_of("JobState", "Done"))
+        assert_built("Pending recorded as Done", lower_expr(rhs_of("q")),
+            "EnumNew[blink_4JobState]:(Const[int64_t]:blink_4JobState_Done_TAG() )")
+        tc_global_read_plant(rhs_of("s"), variant_of("Solo", "Twin"))
+        assert_built("Alone recorded as Twin", lower_expr(rhs_of("s")), "Const[blink_4Solo]:blink_4Solo_Twin()")
+    }
+}
+
+test "a bare unit variant read whose record names another enum's variant disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("bu_other_enum", src_states())
+        agreement_checks_read("")
+        tc_global_read_plant(rhs_of("q"), variant_of("NetState", "Pending"))
+        assert_ice_saying("Pending recorded as NetState's", lower_expr(rhs_of("q")), "LoweringRecordDisagrees", "which does not declare it")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a bare unit variant read with no declaration is incomplete with the switch off" {
+    with handler Diag {} {
+        let _ = probe("bu_no_decl", src_states())
+        agreement_checks_read("")
+        tc_global_read_forget(rhs_of("c"))
+        assert_ice_saying("Closed with no declaration", lower_expr(rhs_of("c")), "CallRecordIncomplete", "no declaration")
+        assert_eq(ice_count(), 1)
+    }
+}
+
+test "a bare unit variant read whose record names another variant of its enum disagrees with the switch on" {
+    with handler Diag {} {
+        let _ = probe("bu_other_variant_on", src_states())
+        tc_global_read_plant(rhs_of("q"), variant_of("JobState", "Done"))
+        agreement_checks_read("1")
+        let built = lower_expr(rhs_of("q"))
+        agreement_checks_read("")
+        // Lowering builds the recorded variant; only the check sees that the spelling names another.
+        let msg = last_ice_message()
+        if ice_count() != 1 || !msg.contains("as the variant at node") {
+            io.println("FAIL: Pending recorded as Done: {ice_count()} report(s), last '{msg}'")
+        }
+        assert_eq(ice_count(), 1)
+        assert(msg.contains("as the variant at node"))
+        assert(built >= 0)
+    }
+}
+
+test "a bare unit variant read with its record intact builds with the switch on" {
+    with handler Diag {} {
+        let _ = probe("bu_intact", src_states())
+        agreement_checks_read("1")
+        let built = lower_expr(rhs_of("b"))
+        agreement_checks_read("")
+        assert_built("Empty at Box[Int]", built, "EnumNew[blink_4Box_0Int]:(Const[int64_t]:blink_4Box_0Int_Empty_TAG() )")
+    }
+}
+
+test "bare unit variant reads, a user variant named None, and the carrier's None still run" {
+    let run = compile_test_helpers.compile_and_run(src_states(), "bu_run")
+    let want = "q\nc\ns\ne\nn\ntrue\n1\ng\nE\n"
+    if run.exit_code != 0 || run.out != want { io.println("FAIL: run: {run.exit_code} {run.out} {run.err_out}") }
+    assert_eq(run.exit_code, 0)
+    assert_eq(run.out, want)
+}

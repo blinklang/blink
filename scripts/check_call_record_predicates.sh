@@ -26,7 +26,7 @@ cd "$(dirname "$0")/.."
 ROOT="${CALL_RECORD_ROOT:-.}"
 ALLOW="${CALL_RECORD_ALLOW:-$ROOT/scripts/call_record_predicates_allow.txt}"
 FILES="src/cg_call.bl src/cg_expr.bl"
-PREDICATES="cc_receiver_role is_builtin_namespace is_import_module_name is_intrinsic_method tc_names_a_type tc_names_a_trait cc_tid_declares_variant cc_trait_qualified_impl cc_nominal_method_decl tc_head_decl_tid_at cc_names_variant is_builtin_fn cc_head_runtime_ctor tc_qualified_carrier cc_is_conversion"
+PREDICATES="cc_receiver_role is_builtin_namespace is_import_module_name is_intrinsic_method tc_names_a_type tc_names_a_trait cc_tid_declares_variant cc_trait_qualified_impl cc_nominal_method_decl tc_head_decl_tid_at cc_names_variant is_builtin_fn cc_head_runtime_ctor tc_qualified_carrier cc_is_conversion x_bare_variant_decl"
 
 for f in $FILES; do
   if [ ! -f "$ROOT/$f" ]; then

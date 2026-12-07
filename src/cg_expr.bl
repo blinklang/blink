@@ -616,14 +616,30 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
     if decl >= 0 { return x_global_read(tid, node, decl) }
     let fn_decl = tc_fn_value_decl_node(node)
     if fn_decl >= 0 { return lower_fn_value(node, fn_decl) }
-    // A bare unit variant (`LZero`, or `Map` shadowing the builtin ctor) is neither a
-    // binder nor a global; typecheck already settled which enum it means via this node's
-    // tid, so read the variant off that tid the way a qualified `Type.Variant` would.
-    let bare_vd = x_bare_variant_decl(tid, name)
-    if bare_vd >= 0 { return x_variant_from_decl(node, bare_vd) }
-    // Typecheck already refused an undefined name, so a name with no binder and no resolved
-    // global is a binder the statement stage never recorded, or one it recorded with no
-    // type. Spelling it as a local would emit a C identifier no declaration introduces, and
+    // A bare unit variant (`Pending` where a JobState is expected, or `Map` shadowing the
+    // builtin ctor) is neither a binder nor a global. The type at its position picks the enum
+    // (§3.4), and two enums may declare one spelling, so lowering builds the variant typecheck
+    // recorded, as it does for `Colour.Red`.
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => {
+            // A destructured `let` leaf records its pattern node, not a variant: it is a lost
+            // binder, so it takes the ICE below.
+            if tc_global_leaf_decl_node(node).is_none() { return x_variant_value_of_decl(node, d) }
+        }
+        None => {
+            cg_record_incomplete(node, "typecheck recorded no declaration for `{name}`, which is no local")
+            return -1
+        }
+        // A binder record with no binder open here is a binder the statement stage lost.
+        Some(Decl.Binder(_)) => {}
+        // No builtin is a bare value read lowering builds from its record.
+        Some(Decl.Ctor(_)) => {}
+        Some(Decl.Intrinsic(_)) => {}
+        Some(Decl.Row(_)) => {}
+    }
+    // Typecheck already refused an undefined name, and a read with no record stopped above, so
+    // a name that reaches here is a binder the statement stage never recorded, or one it
+    // recorded with no type. Spelling it as a local would emit a C identifier no declaration introduces, and
     // picking a global by the spelling would pick one the reader never named.
     diag_ice_at("NameNotBound", CODEGEN_STAGE_NOT_BUILT,
         "`{name}` is neither a typed binder in scope nor a resolved module global", node,
@@ -685,27 +701,33 @@ fn x_check_read(node: Int, name: Str, tid: Int, local: Bool) ! Diag.Report {
 }
 
 // A read that is not a local reaches a module `let`, a fn named as a value, or a unit variant.
-// Lowering reads the `let` and the fn from the record itself, so those arms cannot differ from
-// it, and a variant of the same spelling does not show the record wrong: a `let` may share its
-// name with a variant of another package's enum. Lowering finds the variant on its own, from
-// the read's type and spelling.
+// Lowering reads all three from the record, so the `let` and fn arms cannot differ from it, and
+// a variant of the same spelling does not show the record wrong: a `let` may share its name
+// with a variant of another package's enum. For a variant, this finds it again from the read's
+// type and spelling and compares the two.
 fn x_check_decl(node: Int, name: Str, tid: Int, recorded: Option[Decl]) ! Diag.Report {
     if tc_global_decl_node(node) >= 0 || tc_fn_value_decl_node(node) >= 0 { return }
     // Lowering does not build a read of a destructuring `let` leaf yet; its own arm reports it.
     if tc_global_leaf_decl_node(node).is_some() { return }
-    let spelled = x_bare_variant_decl(tid, name)
+    // Lowering itself refuses a read with no record and a variant the read's enum does not
+    // declare, so this reports only what lowering would build without a word: another variant
+    // of that enum than the one the spelling names.
     match recorded {
         Some(Decl.Node(d)) => {
+            if !x_enum_declares(tid, d) { return }
+            let spelled = x_bare_variant_decl(tid, name)
             if spelled < 0 {
-                cg_record_disagrees(node, "lowering found no declaration for `{name}`, but typecheck resolved it to the declaration at node {d}")
+                cg_record_disagrees(node, "lowering found no variant `{name}` at {tc_type_str(tid)}, but typecheck resolved the read to the variant at node {d}")
             } else if d != spelled {
-                cg_record_disagrees(node, "lowering read `{name}` as the variant at node {spelled}, but typecheck resolved it to the declaration at node {d}")
+                cg_record_disagrees(node, "lowering read `{name}` as the variant at node {spelled}, but typecheck resolved it to the variant at node {d}")
             }
         }
+        // x_check_binder compares a binder record; lowering itself reports the other two.
         Some(Decl.Binder(_)) => {}
-        _ => {
-            if spelled >= 0 { cg_record_incomplete(node, "lowering read `{name}` as the variant at node {spelled}, but typecheck recorded no declaration for it") }
-        }
+        Some(Decl.Ctor(_)) => {}
+        Some(Decl.Intrinsic(_)) => {}
+        Some(Decl.Row(_)) => {}
+        None => {}
     }
 }
 
