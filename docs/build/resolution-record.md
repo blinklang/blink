@@ -416,7 +416,6 @@ Each per-node table today, and the slot that replaces it.
 | `CallFacts.self_heads` | `obj` node | tid | `self_target` |
 | `CallFacts.builtin_heads` | node | (set) | `role` |
 | `CallFacts.trait_heads` | node | trait name (Str) | `role`, `decl` |
-| `CallFacts.builtin_static_reads` | access node | owner and name (Str) | `decl`, `kind` |
 | `CallFacts.static_head_insts` | call node | instance tid | `binds` |
 | `CallFacts.static_head_binders` | call node | tid list | `binds` |
 | `CallFacts.impl_bound_binds` | call node | `ImplBoundCall` | `binds` |
@@ -553,7 +552,9 @@ trait declares yet). `Derived` stays only for such a member: `to_json`,
 holds the index of the head row `EnumFromStr`. A call through a built-in type's
 head (`Bytes.new()`, `List.with_capacity(n)`, `Char.from_code_point(n)`) is
 `BuiltinMethod` too: its `decl` holds the index of that type's head row, and
-lowering builds the call from that row.
+lowering builds the call from that row. The same static named as a value
+(`List.new`, `Char.from_code_point`) records the same row and kind, and its
+thunk is built from that row.
 
 **`TraitBound` at an instance.** The record is keyed by node, not by node and
 instance. A generic body is typed with a type parameter receiver, so the call
@@ -595,7 +596,7 @@ this exception.
   finds empty (or a kind of `Unknown` or `Poison`) is `CallRecordIncomplete`
   at that node. Lowering builds a method call by its `role`, so a method call
   with no role is `CallRecordIncomplete` with the switch off too. The same
-  holds for six more reads that build by the record. A carrier built
+  holds for seven more reads that build by the record. A carrier built
   through its type, an alias of it or a renamed core import (`Option.Some(1)`,
   `OI.Some(1)`, `Opt.Some(4)`) builds the carrier its `decl` constructor
   names: a constructor of a builtin that builds no carrier, of the other
@@ -616,7 +617,11 @@ this exception.
   `CallRecordIncomplete`, and a variant of another enum is
   `LoweringRecordDisagrees`. With the switch on, `x_check_decl` finds the
   variant again from the read's type and spelling, and reports a record that
-  names another variant of that enum. A namespace head
+  names another variant of that enum. A built-in type's static named as a
+  value builds its thunk from the head row in its `decl`. No row is
+  `CallRecordIncomplete`. A row of no built-in type's head, or a head row
+  whose type or arity differs from the value's function, is
+  `LoweringRecordDisagrees`. A namespace head
   (`env.args()`) builds an op only for a `kind` the `NamespaceCall` arm
   takes; another kind is `LoweringRecordDisagrees`. A module call under that
   name has the role `Module` and never reaches it, so `is_intrinsic_method`

@@ -1,0 +1,274 @@
+// A static function of a built-in type named with no call (`List.new`, `Char.from_code_point`)
+// is a function value whose thunk does what a call through the type's head does. A call
+// records the head row of the built-in method table it runs, so the value records the same row
+// and kind, and lowering builds the thunk from the row the record names, not from the owner
+// and member spelling. Each row below plants another row, forgets the row, or plants a row no
+// type head of a built-in kind has, and shows what lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying, ice_count, last_ice_message, spelled_shape}
+import cg_expr.{lower_expr}
+import cg_eff.{cg_eff_pending_thunks, cg_eff_forwarding_body}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, tc_builtin_method_plant, tc_builtin_method_forget, TyKind}
+import builtin_methods.{builtin_method_row, builtin_method_index, builtin_recv_name}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_values() -> Str {
+    #"fn main() {
+    let sb = StringBuilder.new
+    let sc = StringBuilder.with_capacity
+    let b = Bytes.new
+    let z = Bytes.zeroed
+    let fs = Bytes.from_str
+    let l: fn() -> List[Int] = List.new
+    let lc: fn(Int) -> List[Int] = List.with_capacity
+    let m: fn() -> Map[Str, Int] = Map.new
+    let s: fn() -> Set[Int] = Set.new
+    let f = Float.from_bits
+    let g = F32.from_bits
+    let c = Char.from_code_point
+    let mut x = sb()
+    let mut y = sc(8)
+    x.write("a")
+    y.write("bc")
+    let bits: U64 = 4607182418800017408
+    let one: U32 = 1065353216
+    io.println("{x.to_str()} {y.to_str()} {b().len()} {z(3).len()} {fs("hi").len()} {l().len()} {lc(4).len()} {m().len()} {s().len()} {f(bits)} {g(one).to_float()} {c(65).unwrap()}")
+}
+"#
+}
+
+// The index of the row written for `recv.name`, as builtin_recv_name spells the receiver.
+fn row_index(recv: Str, name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    loop {
+        match builtin_method_row(i) {
+            Some(row) => {
+                if builtin_recv_name(row.recv) == recv && row.name == name { return i }
+            }
+            None => break
+        }
+        i = i + 1
+    }
+    io.println("FAIL: the method table has no row `{recv}.{name}`")
+    assert(false)
+    -1
+}
+
+fn row_named_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(_)) => "Ctor"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(i)) => match builtin_method_row(i) {
+            Some(row) => "{builtin_recv_name(row.recv)}.{row.name}"
+            None => "no row {i}"
+        }
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        None => "none"
+    }
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn assert_records(local: Str, row: Str) ! IO.Print {
+    let value = rhs_of(local)
+    assert_eq_text("{local} kind", kind_at(value), "BuiltinMethod")
+    assert_eq_text("{local} decl", row_named_at(value), row)
+}
+
+fn assert_lowers_clean(label: Str, got: Int) ! IO.Print {
+    if got < 0 || ice_count() != 0 { io.println("FAIL: {label}: {got}, {last_ice_message()}") }
+    assert(got >= 0)
+    assert_eq(ice_count(), 0)
+}
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "each built-in static named as a value records its type head's row and is a built-in method use" {
+    with handler Diag {} {
+        probe("bhv_record", src_values())
+        assert_records("sb", "StringBuilderHead.new")
+        assert_records("sc", "StringBuilderHead.with_capacity")
+        assert_records("b", "BytesHead.new")
+        assert_records("z", "BytesHead.zeroed")
+        assert_records("fs", "BytesHead.from_str")
+        assert_records("l", "ListHead.new")
+        assert_records("lc", "ListHead.with_capacity")
+        assert_records("m", "MapHead.new")
+        assert_records("s", "SetHead.new")
+        assert_records("f", "FloatHead.from_bits")
+        assert_records("g", "F32Head.from_bits")
+        assert_records("c", "CharHead.from_code_point")
+    }
+}
+
+// ── A planted row is what lowering builds ───────────────────────────────
+
+// The body of the thunk lowering the value queues, as the IR shape spells it.
+fn thunk_body_of(label: Str, value: Int) -> Str ! IO.Print, State, Diag.Report {
+    assert_lowers_clean(label, lower_expr(value))
+    match cg_eff_forwarding_body(cg_eff_pending_thunks() - 1) {
+        Some(body) => spelled_shape(body)
+        None => "a thunk with a written body"
+    }
+}
+
+// A row of the same head that takes as many arguments fits the value, so lowering takes it,
+// and the thunk's body is what that row builds, not what the spelled member builds.
+test "a Bytes static value recorded at another Bytes row of its arity builds that row" {
+    with handler Diag {} {
+        probe("bhv_bytes_spelled", src_values())
+        agreement_checks_read("")
+        let spelled = thunk_body_of("Bytes.zeroed", rhs_of("z"))
+        probe("bhv_bytes_follows", src_values())
+        agreement_checks_read("")
+        let z = rhs_of("z")
+        tc_builtin_method_plant(z, row_index("BytesHead", "from_str"))
+        let planted = thunk_body_of("Bytes.zeroed recorded as Bytes.from_str", z)
+        // The two values take different parameters, so only the runtime helper is compared.
+        let runs_from_str = planted.contains("from_str") && !planted.contains("zeroed")
+        if !runs_from_str || !spelled.contains("zeroed") { io.println("FAIL: planted {planted}, zeroed {spelled}") }
+        assert(runs_from_str)
+        assert(spelled.contains("zeroed"))
+    }
+}
+
+// A row of one type's head names the type its call answers, so a value whose function answers
+// another type was given a row recorded for some other use.
+test "a head row of another type than the value's function answers disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [
+            ("sb", "BytesHead", "new", "Bytes"),
+            ("lc", "BytesHead", "zeroed", "Bytes"),
+            ("l", "MapHead", "new", "Map"),
+            ("m", "SetHead", "new", "Set"),
+            ("f", "F32Head", "from_bits", "F32"),
+            ("g", "FloatHead", "from_bits", "Float"),
+            ("c", "FloatHead", "from_bits", "Float"),
+            ("z", "StringBuilderHead", "with_capacity", "StringBuilder"),
+        ]
+        for p in plants {
+            let (local, recv, name, said) = p
+            probe("bhv_other_head_{local}", src_values())
+            agreement_checks_read("")
+            let value = rhs_of(local)
+            tc_builtin_method_plant(value, row_index(recv, name))
+            assert_ice_saying("{local} recorded as {recv}.{name}", lower_expr(value), "LoweringRecordDisagrees", said)
+        }
+    }
+}
+
+// A row of the value's own head that takes another number of arguments than its function does
+// was recorded for some other use too.
+test "a head row of the value's own type with another arity disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [
+            ("l", "ListHead", "with_capacity"),
+            ("lc", "ListHead", "new"),
+            ("b", "BytesHead", "zeroed"),
+            ("sc", "StringBuilderHead", "new"),
+        ]
+        for p in plants {
+            let (local, recv, name) = p
+            probe("bhv_arity_{local}", src_values())
+            agreement_checks_read("")
+            let value = rhs_of(local)
+            tc_builtin_method_plant(value, row_index(recv, name))
+            assert_ice_saying("{local} recorded as {recv}.{name}", lower_expr(value), "LoweringRecordDisagrees", name)
+        }
+    }
+}
+
+// ── A forgotten row ─────────────────────────────────────────────────────
+
+test "a built-in static value whose row was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["sb", "b", "l", "lc", "m", "f", "c"] {
+            probe("bhv_forgotten_{local}", src_values())
+            agreement_checks_read("")
+            let value = rhs_of(local)
+            tc_builtin_method_forget(value)
+            assert_ice_saying("{local} with no row", lower_expr(value), "CallRecordIncomplete", "recorded no row index")
+        }
+    }
+}
+
+// ── A row no built-in type's head has ───────────────────────────────────
+
+test "a built-in static value recorded at a value's row or an enum head's row disagrees with the switch off" {
+    with handler Diag {} {
+        let value_row = builtin_method_index(TyKind.Bytes, "len").unwrap()
+        let enum_head_row = row_index("EnumHead", "from_str")
+        for local in ["sb", "b", "l", "c"] {
+            probe("bhv_value_row_{local}", src_values())
+            agreement_checks_read("")
+            let value = rhs_of(local)
+            tc_builtin_method_plant(value, value_row)
+            assert_ice_saying("{local} recorded as Bytes.len", lower_expr(value), "LoweringRecordDisagrees", "len")
+            probe("bhv_enum_head_row_{local}", src_values())
+            agreement_checks_read("")
+            let again = rhs_of(local)
+            tc_builtin_method_plant(again, enum_head_row)
+            assert_ice_saying("{local} recorded as EnumHead.from_str", lower_expr(again), "LoweringRecordDisagrees", "from_str")
+        }
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "each built-in static value still runs and prints what its call prints" {
+    let run = compile_test_helpers.compile_and_run(src_values(), "bhv_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "a bc 0 3 2 0 0 0 0 1.0 1.0 A\n")
+}
+
+// An alias names the same built-in type, so a static named through it records that type's row
+// and builds the same thunk.
+fn src_alias_values() -> Str {
+    #"type L = List[Int]
+type B = Bytes
+type SB = StringBuilder
+
+fn main() {
+    let f = L.new
+    let g = L.with_capacity
+    let z = B.zeroed
+    let s = SB.with_capacity
+    let mut xs: List[Int] = f()
+    xs.push(1)
+    let ys: List[Int] = g(4)
+    let mut sb = s(8)
+    sb.write("ok")
+    io.println("{xs.len()} {ys.len()} {z(3).len()} {sb.to_str()}")
+}
+"#
+}
+
+test "a built-in static named as a value through a type alias records the aliased type's row" {
+    with handler Diag {} {
+        probe("bhv_alias_record", src_alias_values())
+        assert_records("f", "ListHead.new")
+        assert_records("g", "ListHead.with_capacity")
+        assert_records("z", "BytesHead.zeroed")
+        assert_records("s", "StringBuilderHead.with_capacity")
+    }
+}
+
+test "a built-in static named as a value through a type alias runs" {
+    let run = compile_test_helpers.compile_and_run(src_alias_values(), "bhv_alias_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "1 0 3 ok\n")
+}
