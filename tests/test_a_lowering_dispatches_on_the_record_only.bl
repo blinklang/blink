@@ -1,0 +1,373 @@
+// Lowering builds each call from what typecheck recorded on it: its callee kind and its
+// declaration. Each row here plants the record of another call, or removes one, and shows that
+// lowering follows the record, not the method's spelling.
+
+import layout.{layout_reset}
+import cname.{cname_reset}
+import cg.{CgConfig, generate, Codegen}
+import cg_test_helpers.{cg_probe_compile, cg_ices_named, cg_ices_saying, cg_ice_count, cg_text_occurrences}
+import mono.{run_mono}
+import parser.{node_count, node_kind, node_name, node_left, node_method, node_source_module, is_entry_module_key}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_call_decl_plant, tc_call_decl_forget, tc_trait_method_decl}
+import diagnostics.{Diag}
+
+fn standalone_cfg() -> CgConfig {
+    CgConfig { debug_mode: 0, trace_codegen: 0, deterministic: 0, emit_only_module: "",
+        skip_modules: Map(), user_tu_mode: 0, blink_ev_extern_only: 0, archive_build_mode: 0, archive_over_std: 0, compiler_archive_modules: Map() }
+}
+
+// The front end alone. A row plants its record after mono, so the plant reaches lowering alone.
+fn front_end_probe(name: Str, src: Str) -> Int ! FS.Delete, Env.Exit, Env.Read, FS.Read, FS.Write, IO, Env.Write, Process.Spawn {
+    env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+    with handler Diag {} {
+        let path = "build/{name}.bl"
+        let program = cg_probe_compile(path, src)
+        let _ = fs.delete(path)
+        program
+    }
+}
+
+fn mono_probe(program: Int) ! Diag.Report {
+    run_mono(program)
+    layout_reset()
+    cname_reset()
+}
+
+// The calls in the probe's own source whose callee (a bare name) or method is `name`.
+fn calls_named(name: Str) -> List[Int] {
+    let mut found: List[Int] = []
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) {
+            let k = node_kind(i)
+            if k == NodeKind.MethodCall && node_method(i) == name { found.push(i) }
+            if k == NodeKind.Call {
+                let callee = node_left(i)
+                if callee >= 0 && node_kind(callee) == NodeKind.Ident && node_name(callee) == name { found.push(i) }
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+fn call_named(name: Str) -> Int ! IO.Print {
+    let found = calls_named(name)
+    if found.len() == 0 {
+        io.println("FAIL: no call of `{name}` in the probe")
+        assert(false)
+    }
+    found.get(0).unwrap()
+}
+
+fn assert_has(label: Str, text: Str, want: Str) ! IO.Print {
+    if !text.contains(want) { io.println("FAIL: {label}: the C has no `{want}`") }
+    assert(text.contains(want))
+}
+
+fn assert_lacks(label: Str, text: Str, unwanted: Str) ! IO.Print {
+    if text.contains(unwanted) { io.println("FAIL: {label}: the C has `{unwanted}`") }
+    assert(!text.contains(unwanted))
+}
+
+fn incomplete() -> Int { cg_ices_named("CallRecordIncomplete") }
+
+fn disagreements() -> Int { cg_ices_named("LoweringRecordDisagrees") }
+
+fn src_two_bounds() -> Str {
+    #"trait Show {
+    fn show(self) -> Str
+}
+
+trait Tag {
+    fn tag(self) -> Str
+}
+
+type P { x: Int }
+
+impl Show for P {
+    fn show(self) -> Str { "show" }
+}
+
+impl Tag for P {
+    fn tag(self) -> Str { "tag" }
+}
+
+fn g[T: Show + Tag](x: T) -> Str { x.show() }
+
+fn main() {
+    io.println(g(P { x: 1 }))
+}
+"#
+}
+
+test "a call through a bound builds the impl method its recorded decl names, not its spelling" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_bound_plant", src_two_bounds())
+        mono_probe(program)
+        tc_call_decl_plant(call_named("show"), tc_trait_method_decl("Tag", "tag"))
+        let text = generate(program, standalone_cfg())
+        assert_has("bound call", text, "return blink_6P_Tag_tag(b_x);")
+        assert_lacks("bound call", text, "return blink_6P_Show_show(b_x);")
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+fn src_list_show() -> Str {
+    #"trait Show {
+    fn show(self) -> Str
+}
+
+trait Tag {
+    fn tag(self) -> Str
+}
+
+type P { x: Int }
+
+impl Show for P {
+    fn show(self) -> Str { "p" }
+}
+
+impl Tag for P {
+    fn tag(self) -> Str { "t" }
+}
+
+impl[T: Show] Show for List[T] {
+    fn show(self) -> Str { "[{self.get(0).unwrap().show()}]" }
+}
+
+impl[T: Tag] Tag for List[T] {
+    fn tag(self) -> Str { "<{self.get(0).unwrap().tag()}>" }
+}
+
+fn main() {
+    io.println([P { x: 1 }].show())
+    io.println([P { x: 1 }].tag())
+}
+"#
+}
+
+test "a method call in a generic impl asks for the instance of its recorded decl, not of its spelling" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_list_plant", src_list_show())
+        mono_probe(program)
+        let show = calls_named("show")
+        let tag_decl = tc_trait_method_decl("Tag", "tag")
+        // The first `show` is the one inside List's Show impl body; the second is main's.
+        tc_call_decl_plant(show.get(1).unwrap(), tag_decl)
+        let text = generate(program, standalone_cfg())
+        // A call passes the list local; a prototype or a definition passes a parameter.
+        assert_eq(cg_text_occurrences(text, "blink_6List_Show_show_04P(_c"), 0)
+        // Mono registered this call's instance at `show`, so lowering, which asks for the
+        // instance of the planted `tag`, finds none.
+        assert_eq(cg_ices_saying("MonoInstanceNotRegistered", "the call of generic `tag`"), 1)
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+test "a call through a bound whose decl was removed is an incomplete record with the switch off" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_bound_forgotten", src_two_bounds())
+        mono_probe(program)
+        tc_call_decl_forget(call_named("show"))
+        let _ = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 1)
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+fn src_qualified() -> Str {
+    #"trait Show {
+    fn show(self) -> Str
+}
+
+trait Tag {
+    fn tag(self) -> Str
+}
+
+type P { x: Int }
+
+impl Show for P {
+    fn show(self) -> Str { "show" }
+}
+
+impl Tag for P {
+    fn tag(self) -> Str { "tag" }
+}
+
+fn main() {
+    io.println(Show.show(P { x: 1 }))
+}
+"#
+}
+
+test "a trait-qualified call builds the impl method its recorded decl names, not its qualifier" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_qualified_plant", src_qualified())
+        mono_probe(program)
+        tc_call_decl_plant(call_named("show"), tc_trait_method_decl("Tag", "tag"))
+        let text = generate(program, standalone_cfg())
+        // A definition takes a parameter; only the call passes the literal.
+        assert_has("qualified call", text, "blink_6P_Tag_tag(((blink_4P)\{1\}))")
+        assert_lacks("qualified call", text, "blink_6P_Show_show(((blink_4P)\{1\}))")
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a trait-qualified call whose decl was removed is an incomplete record with the switch off" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_qualified_forgotten", src_qualified())
+        mono_probe(program)
+        tc_call_decl_forget(call_named("show"))
+        let _ = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 1)
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+// The probe's own fn declaration named `name`.
+fn decl_named(name: Str) -> Int ! IO.Print {
+    let mut i = 0
+    while i < node_count() {
+        if is_entry_module_key(node_source_module(i)) && node_kind(i) == NodeKind.FnDef && node_name(i) == name { return i }
+        i = i + 1
+    }
+    io.println("FAIL: no fn `{name}` in the probe")
+    assert(false)
+    -1
+}
+
+fn src_qualified_and_free() -> Str {
+    #"trait Show {
+    fn show(self) -> Str
+}
+
+type P { x: Int }
+
+impl Show for P {
+    fn show(self) -> Str { "show" }
+}
+
+fn own(p: P) -> Str { "own{p.x}" }
+
+fn main() {
+    io.println(Show.show(P { x: 1 }))
+    io.println(own(P { x: 2 }))
+}
+"#
+}
+
+test "a trait-qualified call recorded at a free fn is a wrong record with the switch off" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_qualified_free", src_qualified_and_free())
+        mono_probe(program)
+        tc_call_decl_plant(call_named("show"), decl_named("own"))
+        let _ = generate(program, standalone_cfg())
+        assert_eq(disagreements(), 1)
+        assert_eq(cg_ices_saying("LoweringRecordDisagrees", "which is no method of a trait or an impl"), 1)
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+fn src_tparam_static() -> Str {
+    #"trait Make {
+    fn make() -> Self
+}
+
+trait Fresh {
+    fn fresh() -> Self
+}
+
+type P { x: Int }
+
+impl Make for P {
+    fn make() -> P { P { x: 1 } }
+}
+
+impl Fresh for P {
+    fn fresh() -> P { P { x: 2 } }
+}
+
+fn build[T: Make + Fresh]() -> T { T.make() }
+
+fn main() {
+    let p: P = build()
+    io.println("{p.x}")
+}
+"#
+}
+
+test "a static call through a bound builds the impl method its recorded decl names, not its spelling" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_tparam_plant", src_tparam_static())
+        mono_probe(program)
+        tc_call_decl_plant(call_named("make"), tc_trait_method_decl("Fresh", "fresh"))
+        let text = generate(program, standalone_cfg())
+        assert_has("static bound call", text, "return blink_6P_Fresh_fresh(")
+        assert_lacks("static bound call", text, "return blink_6P_Make_make(")
+        assert_eq(cg_ice_count(), 0)
+    }
+}
+
+test "a static call through a bound whose decl was removed is an incomplete record with the switch off" {
+    agreement_checks_read("")
+    with handler Codegen {}, handler Diag {} {
+        let program = front_end_probe("record_only_tparam_forgotten", src_tparam_static())
+        mono_probe(program)
+        tc_call_decl_forget(call_named("make"))
+        let _ = generate(program, standalone_cfg())
+        assert_eq(incomplete(), 1)
+        assert_eq(cg_ice_count(), 1)
+    }
+}
+
+// One call through a bound, `[x].shown()`, reaches another impl at each instance.
+trait Shown {
+    fn shown(self) -> Str
+}
+
+type Pt { x: Int }
+
+impl Shown for Pt {
+    fn shown(self) -> Str { "p{self.x}" }
+}
+
+impl Shown for Int {
+    fn shown(self) -> Str { "i{self}" }
+}
+
+impl[T: Shown] Shown for List[T] {
+    fn shown(self) -> Str {
+        let mut s = "["
+        for e in self { s = "{s}{e.shown()}" }
+        "{s}]"
+    }
+}
+
+fn shown_in_list[T: Shown](x: T) -> Str { [x].shown() }
+
+test "one call through a bound builds the impl of each instance's receiver" {
+    let p = Pt { x: 1 }
+    assert_eq(shown_in_list(p), "[p1]")
+    assert_eq(shown_in_list(2), "[i2]")
+    assert_eq(shown_in_list([p]), "[[p1]]")
+    assert_eq(3.shown(), "i3")
+}
+
+// The owner step keys its lookup on the record alone, so its body reads no method spelling.
+test "the owner step reads no method spelling" {
+    let src = fs.read("src/cg_call.bl").unwrap()
+    let parts = src.split("\nfn cc_impl_owner(")
+    assert_eq(parts.len(), 2)
+    let body = parts.get(1).unwrap().split("\n}\n").get(0).unwrap()
+    assert(!body.contains("node_method("))
+    assert(!body.contains("mname"))
+}

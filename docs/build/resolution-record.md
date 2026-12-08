@@ -160,7 +160,7 @@ type.
 **Readers.**
 
 - lowering: the tests of `lower_method_call` after the role tests
-  (`src/cg_call.bl:4100`-`:4142`) and `cc_impl_method_call` (`:4144`).
+  (`src/cg_call.bl:4100`-`:4142`) and the owner step `cc_impl_owner`.
 - the two effect walkers, `tc_check_trace_messages`
   (`src/typecheck.bl:44141`) and `tc_check_effect_rows` (`:52623`), which
   read `tc_call_facts` today (`:44302`, `:44432`, `:51795`), before the
@@ -718,7 +718,7 @@ trait-qualified call and the call through a bound:
 
 1. a program trait the call reaches (`tc_call_reaches_user_trait`);
 2. the compiler (`tc_std_trait_owns`);
-3. a written impl (`cc_impl_with_method`, `cc_impl_for`);
+3. a written impl (the owner step `cc_impl_owner`, over `cc_impl_for`);
 4. a derive of the type's declaration (`tc_type_derives`, keyed by the
    `StdTraitMethod`; lowering maps the id to the derive's C symbol in a
    `match` with no catch-all arm);
