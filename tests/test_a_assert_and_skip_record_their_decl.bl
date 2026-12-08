@@ -1,0 +1,432 @@
+// A bare `assert`, `assert_eq`, `assert_ne`, `debug_assert` or `skip` call names a builtin no
+// Blink declaration stands behind. `testing.skip(r)`, and `skip(r)` after `import
+// std.testing.{skip}`, name std.testing's stub, whose body is a placeholder, so they record the
+// same builtin. A local, a parameter or a module `let` named skip is a value, not the builtin.
+// Typecheck records the builtin each call names in the decl slot, and lowering builds the
+// statement that record names: the spelling of the callee picks nothing. Each row below reads the record, plants another, or forgets it, and shows what
+// lowering then does with the agreement check off.
+//
+// A record of another member of the same type (assert_ne on an `assert_eq(a, b)` call) is the
+// limit of a record: only the spelling tells it apart, so only the agreement check, which reads
+// the spelling, sees it. The argument count stays the lowering's own check, as for a panic.
+
+import lower_test_helpers.{probe, rhs_of, let_node_of, assert_ice, assert_eq_str, last_ice, last_ice_message, ice_count_exactly}
+import cg_expr.{lower_expr}
+import cg_stmt.{cg_stmt_reset, lower_stmt}
+import cg_call.{cc_is_skip_call}
+import ir.{ir_dump}
+import parser.{node_left, node_kind, node_name, node_count, node_method}
+import ast.{NodeKind, agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, BuiltinFn, tc_builtin_fn_plant, tc_builtin_fn_forget, tc_handle_op_plant}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn src_family() -> Str {
+    #"fn main() {
+    let start = 0
+    assert(start == 0)
+    assert_eq(start + 1, 1)
+    assert_ne(start, 2)
+    debug_assert(start == 0)
+    let _keep = start
+}
+
+test "t" {
+    let begin = 0
+    if begin > 5 { skip("bare") }
+    if begin > 7 {
+        let w: Int = skip("value")
+        io.println("{w}")
+    }
+}
+"#
+}
+
+// The first bare call of `name` after the binding `anchor`. Each probe names an anchor no
+// stdlib line spells, so the hit is the probe's own call.
+fn call_after(anchor: Str, name: Str) -> Int ! IO.Print {
+    let mut i = let_node_of(anchor)
+    while i < node_count() {
+        if node_kind(i) == NodeKind.Call {
+            let callee = node_left(i)
+            if callee >= 0 && node_kind(callee) == NodeKind.Ident && node_name(callee) == name { return i }
+        }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no call of '{name}' after '{anchor}'")
+    assert(false)
+    -1
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+fn fn_name(f: BuiltinFn) -> Str {
+    match f {
+        BuiltinFn.Panic => "panic"
+        BuiltinFn.Todo => "todo"
+        BuiltinFn.Unreachable => "unreachable"
+        BuiltinFn.NullPtr => "null_ptr"
+        BuiltinFn.AllocPtr => "alloc_ptr"
+        BuiltinFn.Assert => "assert"
+        BuiltinFn.AssertEq => "assert_eq"
+        BuiltinFn.AssertNe => "assert_ne"
+        BuiltinFn.DebugAssert => "debug_assert"
+        BuiltinFn.Skip => "skip"
+    }
+}
+
+fn decl_at(node: Int) -> Str {
+    match tc_decl_of(node) {
+        Some(Decl.Ctor(_)) => "Ctor"
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.Node(_)) => "Node"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.HandleOp(_)) => "HandleOp"
+        Some(Decl.BuiltinFn(f)) => "BuiltinFn({fn_name(f)})"
+        None => "none"
+    }
+}
+
+fn assert_call(name: Str) -> Int ! IO.Print { call_after("start", name) }
+
+// A call the statement stage hands to the value path comes back as a poisoned statement, so
+// the refusal shows only in the recorded ICE, never in the node lower_stmt answers.
+fn assert_stmt_ice(label: Str, want_name: Str) ! IO.Print {
+    assert_eq_str(label, last_ice(), want_name)
+    assert_eq(ice_count_exactly(want_name, last_ice_message()), 1)
+}
+
+fn skip_stmt() -> Int ! IO.Print { call_after("begin", "skip") }
+
+// ── The record ──────────────────────────────────────────────────────────
+
+test "each assert statement records its own built-in fn" {
+    with handler Diag {} {
+        probe("asr_record", src_family())
+        for name in ["assert", "assert_eq", "assert_ne", "debug_assert"] {
+            let at = assert_call(name)
+            assert_eq_str("{name} kind", kind_at(at), "Builtin")
+            assert_eq_str("{name} decl", decl_at(at), "BuiltinFn({name})")
+        }
+    }
+}
+
+test "a bare skip records the skip built-in fn as a statement and as a value" {
+    with handler Diag {} {
+        probe("asr_record_skip", src_family())
+        for at in [skip_stmt(), rhs_of("w")] {
+            assert_eq_str("skip kind", kind_at(at), "Builtin")
+            assert_eq_str("skip decl", decl_at(at), "BuiltinFn(skip)")
+            assert(cc_is_skip_call(at))
+        }
+    }
+}
+
+fn src_testing_forms() -> Str {
+    #"import std.testing
+import std.testing.{skip, for_each}
+
+test "t" {
+    let held = 0
+    if held > 5 { testing.skip("qualified") }
+    if held > 6 { skip("imported") }
+    if held > 7 {
+        let qv: Int = testing.skip("qualified value")
+        let iv: Int = skip("imported value")
+        io.println("{qv} {iv}")
+    }
+    for_each([("a", 1), ("b", 2)], fn(n: Int) {
+        if n == held { testing.skip("qualified case") }
+        if n == 2 { skip("imported case") }
+    })
+}
+"#
+}
+
+// The `nth` call of skip after the binding `held`, written as `testing.skip` when `qualified`.
+fn testing_skip_call(qualified: Bool, nth: Int) -> Int ! IO.Print {
+    let mut seen = 0
+    let mut i = let_node_of("held")
+    while i < node_count() {
+        let hit = if qualified {
+            node_kind(i) == NodeKind.MethodCall && node_method(i) == "skip"
+        } else {
+            node_kind(i) == NodeKind.Call && node_kind(node_left(i)) == NodeKind.Ident && node_name(node_left(i)) == "skip"
+        }
+        if hit {
+            if seen == nth { return i }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    io.println("FAIL: probe has no skip call {nth} after 'held'")
+    assert(false)
+    -1
+}
+
+test "a qualified and an imported skip record the skip built-in fn, in a for_each case too" {
+    with handler Diag {} {
+        probe("asr_testing_forms", src_testing_forms())
+        for qualified in [true, false] {
+            for nth in [0, 1, 2] {
+                let at = testing_skip_call(qualified, nth)
+                let label = "qualified={qualified} call {nth}"
+                assert_eq_str("{label} kind", kind_at(at), "Builtin")
+                assert_eq_str("{label} decl", decl_at(at), "BuiltinFn(skip)")
+                assert(cc_is_skip_call(at))
+            }
+        }
+    }
+}
+
+test "a qualified and an imported skip statement set the skip flag and return" {
+    with handler Diag {} {
+        probe("asr_testing_forms_stmt", src_testing_forms())
+        for qualified in [true, false] {
+            cg_stmt_reset()
+            let text = ir_dump(lower_stmt(testing_skip_call(qualified, 0)))
+            assert_eq(compile_test_helpers.count_of(text, "__blink_test_set_skipped"), 1)
+            assert_eq(compile_test_helpers.count_of(text, "(Return"), 1)
+        }
+    }
+}
+
+// A skip as a value is its own gap, found by the record: not a call of the placeholder stub.
+test "a qualified and an imported skip as a value are refused as a skip" {
+    with handler Diag {} {
+        for binding in ["qv", "iv"] {
+            probe("asr_testing_forms_value_{binding}", src_testing_forms())
+            assert_ice("{binding}: skip value", lower_expr(rhs_of(binding)), "SkipLoweringNotBuilt")
+        }
+    }
+}
+
+test "a skip imported and used is no unused import" {
+    let used = compile_test_helpers.compile_and_capture("import std.testing.\{skip}\ntest \"t\" \{ skip(\"r\") }\n", "asr_import_used")
+    assert(!used.contains("W0602"), "got {used}")
+    let unused = compile_test_helpers.compile_and_capture("import std.testing.\{skip}\ntest \"t\" \{ assert(true) }\n", "asr_import_unused")
+    assert(unused.contains("W0602"), "got {unused}")
+}
+
+test "a fn skip beside an imported skip is still a duplicate symbol" {
+    compile_test_helpers.expect_compile_error("import std.testing.\{skip}\nfn skip(r: Str) \{ io.println(\"mine \{r}\") }\ntest \"t\" \{ skip(\"c\") }\n", "asr_dup_skip", "E1012")
+}
+
+// ── A value named skip ──────────────────────────────────────────────────
+
+fn src_skip_param() -> Str {
+    #"fn helper(skip: fn(Str) -> () ! IO.Print) ! IO.Print {
+    skip("param")
+    io.println("helper after")
+}
+
+fn main() {
+    helper(fn(r: Str) ! IO.Print { io.println("closure {r}") })
+    io.println("main done")
+}
+"#
+}
+
+fn src_skip_local() -> Str {
+    #"fn main() {
+    let skip = fn(r: Str) ! IO.Print { io.println("local {r}") }
+    skip("l")
+    io.println("main done")
+}
+"#
+}
+
+fn src_skip_module_let() -> Str {
+    #"let skip = fn(r: Str) ! IO.Print { io.println("module {r}") }
+
+fn main() {
+    skip("m")
+    io.println("main done")
+}
+"#
+}
+
+test "a parameter, a local or a module let named skip records no skip built-in fn" {
+    with handler Diag {} {
+        for p in [("asr_skip_param", src_skip_param()), ("asr_skip_local", src_skip_local()), ("asr_skip_module_let", src_skip_module_let())] {
+            let (stem, src) = p
+            probe(stem, src)
+            let mut seen = 0
+            let mut i = 0
+            while i < node_count() {
+                if node_kind(i) == NodeKind.Call && node_kind(node_left(i)) == NodeKind.Ident && node_name(node_left(i)) == "skip" {
+                    assert(kind_at(i) != "Builtin", "{stem}: kind {kind_at(i)}")
+                    assert(decl_at(i) != "BuiltinFn(skip)", "{stem}: decl {decl_at(i)}")
+                    assert(!cc_is_skip_call(i))
+                    seen = seen + 1
+                }
+                i = i + 1
+            }
+            assert_eq(seen, 1)
+        }
+    }
+}
+
+test "a parameter, a local or a module let named skip is called" {
+    let param = compile_test_helpers.compile_and_run(src_skip_param(), "asr_skip_param_run")
+    assert_eq(param.exit_code, 0)
+    assert_eq(param.out, "closure param\nhelper after\nmain done\n")
+    let local = compile_test_helpers.compile_and_run(src_skip_local(), "asr_skip_local_run")
+    assert_eq(local.exit_code, 0)
+    assert_eq(local.out, "local l\nmain done\n")
+    let module_let = compile_test_helpers.compile_and_run(src_skip_module_let(), "asr_skip_module_let_run")
+    assert_eq(module_let.exit_code, 0)
+    assert_eq(module_let.out, "module m\nmain done\n")
+}
+
+test "a local named skip in a test is called, and the test passes" {
+    let r = compile_test_helpers.compile_and_run_test_json(#"test "local wins" {
+    let skip = fn(r: Str) ! IO.Print { io.println("local {r}") }
+    skip("l")
+    io.println("after")
+}
+"#, "asr_skip_local_in_test")
+    assert(r.out.contains("local l"), "got {r.out}{r.err_out}")
+    assert(r.out.contains("after"), "got {r.out}{r.err_out}")
+    assert(r.out.contains("\"status\":\"passed\""), "got {r.out}{r.err_out}")
+    assert(!r.out.contains("\"status\":\"skipped\""), "got {r.out}{r.err_out}")
+}
+
+// ── A planted record of another builtin ─────────────────────────────────
+
+// Each plant names a builtin of another type than the call: an assert is Void, a skip and a
+// panic are Never, a pointer constructor is a Ptr.
+test "an assert statement recorded at a builtin of another type disagrees with the switch off" {
+    with handler Diag {} {
+        let plants = [("assert", BuiltinFn.Skip), ("assert_eq", BuiltinFn.Skip), ("assert_ne", BuiltinFn.Panic), ("debug_assert", BuiltinFn.NullPtr)]
+        for p in plants {
+            let (name, f) = p
+            probe("asr_other_{name}", src_family())
+            cg_stmt_reset()
+            agreement_checks_read("")
+            let at = assert_call(name)
+            tc_builtin_fn_plant(at, f)
+            let _stmt = lower_stmt(at)
+            assert_stmt_ice("{name} recorded as {fn_name(f)}", "LoweringRecordDisagrees")
+        }
+    }
+}
+
+test "a skip recorded as an assert disagrees with the switch off" {
+    with handler Diag {} {
+        probe("asr_skip_as_assert", src_family())
+        cg_stmt_reset()
+        agreement_checks_read("")
+        let at = skip_stmt()
+        tc_builtin_fn_plant(at, BuiltinFn.Assert)
+        assert_ice("skip recorded as assert", lower_stmt(at), "LoweringRecordDisagrees")
+    }
+}
+
+test "an assert recorded at a decl of no builtin disagrees with the switch off" {
+    with handler Diag {} {
+        probe("asr_not_builtin", src_family())
+        cg_stmt_reset()
+        agreement_checks_read("")
+        let at = assert_call("assert")
+        tc_builtin_fn_forget(at)
+        tc_handle_op_plant(at, 0)
+        let _stmt = lower_stmt(at)
+        assert_stmt_ice("assert recorded as a handle-op row", "LoweringRecordDisagrees")
+    }
+}
+
+test "an assert_eq recorded as assert_ne is seen only by the agreement check" {
+    with handler Diag {} {
+        probe("asr_same_shape_on", src_family())
+        cg_stmt_reset()
+        let at = assert_call("assert_eq")
+        tc_builtin_fn_plant(at, BuiltinFn.AssertNe)
+        agreement_checks_read("1")
+        let lowered = lower_stmt(at)
+        // Read the answer only after the switch is off again, so a failed row leaves no other
+        // row with the check on.
+        agreement_checks_read("")
+        assert_ice("assert_eq recorded as assert_ne", lowered, "LoweringRecordDisagrees")
+    }
+}
+
+// ── A forgotten record ──────────────────────────────────────────────────
+
+test "an assert statement whose record was removed is refused with the switch off" {
+    with handler Diag {} {
+        for name in ["assert", "assert_eq", "assert_ne", "debug_assert"] {
+            probe("asr_forgotten_{name}", src_family())
+            cg_stmt_reset()
+            agreement_checks_read("")
+            let at = assert_call(name)
+            tc_builtin_fn_forget(at)
+            let _stmt = lower_stmt(at)
+            assert_stmt_ice("{name} with no record", "CallRecordIncomplete")
+        }
+    }
+}
+
+test "a skip whose record was removed is refused with the switch off" {
+    with handler Diag {} {
+        probe("asr_forgotten_skip", src_family())
+        cg_stmt_reset()
+        agreement_checks_read("")
+        let at = skip_stmt()
+        tc_builtin_fn_forget(at)
+        let _stmt = lower_stmt(at)
+        assert_stmt_ice("skip with no record", "CallRecordIncomplete")
+    }
+}
+
+// The name pass binds these two forms to std.testing's placeholder stub, so a lost record must
+// not fall through to a call of that stub.
+test "a qualified and an imported skip whose record was removed are refused with the switch off" {
+    with handler Diag {} {
+        for qualified in [true, false] {
+            probe("asr_forgotten_testing_skip_{qualified}", src_testing_forms())
+            cg_stmt_reset()
+            agreement_checks_read("")
+            let at = testing_skip_call(qualified, 0)
+            tc_builtin_fn_forget(at)
+            let _stmt = lower_stmt(at)
+            assert_stmt_ice("qualified={qualified} skip with no record", "CallRecordIncomplete")
+        }
+    }
+}
+
+test "an assert in value position whose record was removed is refused with the switch off" {
+    with handler Diag {} {
+        probe("asr_forgotten_value", src_family())
+        agreement_checks_read("")
+        let at = assert_call("assert")
+        tc_builtin_fn_forget(at)
+        assert_ice("assert value with no record", lower_expr(at), "CallRecordIncomplete")
+    }
+}
+
+// ── Guard rows ──────────────────────────────────────────────────────────
+
+test "a skip statement sets the skip flag and returns" {
+    with handler Diag {} {
+        probe("asr_skip_shape", src_family())
+        cg_stmt_reset()
+        let text = ir_dump(lower_stmt(skip_stmt()))
+        assert_eq(compile_test_helpers.count_of(text, "__blink_test_set_skipped"), 1)
+        assert_eq(compile_test_helpers.count_of(text, "(Return"), 1)
+    }
+}
+
+test "a failing assert still reports its message" {
+    let src = "fn main() \{\n    let n = 2\n    assert_eq(n, 2)\n    assert_ne(n, 3)\n    debug_assert(n == 2)\n    assert(n == 3, \"n was \{n}\")\n}\n"
+    let run = compile_test_helpers.compile_and_run(src, "asr_fail_msg")
+    assert(run.exit_code != 0)
+    assert(run.out.contains("n was 2") || run.err_out.contains("n was 2"))
+}

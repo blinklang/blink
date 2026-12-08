@@ -30070,6 +30070,11 @@ pub type BuiltinFn {
     Unreachable
     NullPtr
     AllocPtr
+    Assert
+    AssertEq
+    AssertNe
+    DebugAssert
+    Skip
 }
 
 pub type IntrinsicForm {
@@ -31751,27 +31756,27 @@ fn tc_fence_test_only_symbol(name: Str, code: Str, short_name: Str, node: Int) !
     }
 }
 
-// Whether a call node is the std.testing skip intrinsic. Sole source of truth for this
-// question; cg_call and cg_stmt call this directly rather than keeping their own copy.
-// The intrinsic needs no import, so an unresolved callee still counts; a resolved callee
-// counts only when it names lib/std/testing.bl's skip. A module-qualified call counts
-// only by its resolved declaration, since any module may export a fn of that spelling.
-pub fn tc_call_is_skip_intrinsic(node: Int) -> Bool ! State {
-    if node_kind(node) == NodeKind.MethodCall {
-        let decl = tc_call_decl_node(node)
-        return decl >= 0 && node_source_module(decl) == "std_testing" && node_name(decl) == "skip"
-    }
+// Whether a call is the skip intrinsic: a bare `skip(r)` that names nothing else, or a call whose
+// decl is lib/std/testing.bl's skip (`testing.skip(r)`, or `skip(r)` after `import
+// std.testing.{skip}`). That stub's body is a placeholder, so each form records the built-in
+// skip. A local, a parameter or a module `let` named skip is a value, not the intrinsic. A
+// module-qualified call counts only by its decl, since any module may export a fn named skip.
+fn tc_call_is_skip_intrinsic(node: Int) -> Bool ! State {
+    let decl = tc_call_decl_node(node)
+    let names_stub = decl >= 0 && node_name(decl) == "skip" && node_source_module(decl) == "std_testing"
+    if node_kind(node) == NodeKind.MethodCall { return names_stub }
     let callee = node_left(node)
     if callee < 0 || node_kind(callee) != NodeKind.Ident { return false }
+    // The name test before the scope lookups: every bare call in the program reaches here.
     if tc_call_declared_name(node) != "skip" { return false }
-    let decl = tc_call_decl_node(node)
-    if decl < 0 { return true }
-    node_source_module(decl) == "std_testing" && node_name(decl) == "skip"
+    if tc_ident_binder_node(callee) >= 0 || tc_global_decl_node(callee) >= 0 { return false }
+    decl < 0 || names_stub
 }
 
 // The bare and the module-qualified spelling share this, so neither can drift from the
 // other on the fence or the argument checks.
 fn tc_check_skip_call(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    tc_builtin_fn_plant(node, BuiltinFn.Skip)
     tc_fence_test_only_symbol("skip", SKIP_OUTSIDE_TEST, "SkipOutsideTest", node)
     let args_sl = node_args(node)
     let arg_count = if args_sl != -1 { sublist_length(args_sl) } else { 0 }
@@ -49831,6 +49836,11 @@ pub fn tc_builtin_fn_of(name: Str) -> Option[BuiltinFn] {
         "unreachable" => Some(BuiltinFn.Unreachable)
         "null_ptr" => Some(BuiltinFn.NullPtr)
         "alloc_ptr" => Some(BuiltinFn.AllocPtr)
+        "assert" => Some(BuiltinFn.Assert)
+        "assert_eq" => Some(BuiltinFn.AssertEq)
+        "assert_ne" => Some(BuiltinFn.AssertNe)
+        "debug_assert" => Some(BuiltinFn.DebugAssert)
+        "skip" => Some(BuiltinFn.Skip)
         _ => None
     }
 }
@@ -49857,10 +49867,11 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_local_binder.call_kind.insert(node, f.kind)
     let _ = tc_local_binder.builtin_method.remove(node)
     let _ = tc_local_binder.handle_op.remove(node)
-    // A bare builtin call keeps the decl the built-in branch of inference wrote for this walk.
+    // A bare builtin call, and `testing.skip(r)`, keep the decl the built-in branch of inference
+    // wrote for this walk.
     let bare = node_kind(node) == NodeKind.Call && node_kind(node_left(node)) == NodeKind.Ident
     let builtin = f.kind == CallReach.Builtin && f.decl < 0
-    if !(builtin && bare) {
+    if !(builtin && (bare || tc_call_is_skip_intrinsic(node))) {
         let _ = tc_local_binder.builtin_ctor.remove(node)
         let _ = tc_local_binder.builtin_fn.remove(node)
     }
@@ -59004,6 +59015,8 @@ fn tc_call_facts(node: Int) -> ReachedCall ! TypeCheck.Resolve {
     if tc_call_user_effect(node) >= 0 { return ReachedCall { kind: CallReach.UserOp, decl: decl } }
     if tc_call_builtin_default(node) >= 0 { return ReachedCall { kind: CallReach.DefaultOp, decl: decl } }
     if tc_call_is_handle_op(node) { return ReachedCall { kind: CallReach.HandleOp, decl: decl } }
+    // Each form of skip builds the intrinsic, whatever decl the name pass bound it to.
+    if tc_call_is_skip_intrinsic(node) { return ReachedCall { kind: CallReach.Builtin, decl: -1 } }
     tc_call_decl_facts(node, decl)
 }
 

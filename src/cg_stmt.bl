@@ -21,7 +21,7 @@ import parser.{
 }
 import typecheck.{
     TyKind, range_repr_tid, TYPE_BOOL, TYPE_CHAR, TYPE_FLOAT, TYPE_INT, TYPE_U32, TYPE_NEVER, TYPE_STR, TYPE_VOID,
-    tc_call_declared_name, tc_enum_has_payload, tc_global_decl_node, tc_let_binder_is_discard, tc_let_mut_root,
+    BuiltinFn, tc_call_declared_name, tc_enum_has_payload, tc_global_decl_node, tc_let_binder_is_discard, tc_let_mut_root,
     tc_lookup_node_tid, tc_resolve, tc_tid_kind, make_list_type,
     tc_alias_decl_of_ann, tc_ensures_preds_of, tc_is_old_snapshot, tc_requires_preds_of, tc_result_binder,
     tc_is_panic_hook_item, tc_panic_hook_fn_type, tc_panic_info_type, make_option_type,
@@ -72,7 +72,7 @@ import cg_eff.{
     cg_eff_scan_shared_binders, cg_eff_bind_param, cg_eff_declare_cell,
 }
 import cg_call.{
-    AssertKind, ForInIteration, ForInStrategy, cc_assert_family_kind, cc_display_or_placeholder,
+    ForInIteration, ForInStrategy, cc_builtin_fn_fits, cc_recorded_builtin_fn, cc_display_or_placeholder,
     cc_values_equal, cc_is_ptr_write_stmt, cc_is_skip_call, cc_is_trace_log_call, cc_lower_ptr_write_stmt, cg_call_element_from_runtime,
     cg_call_channel_take, cg_call_cursor_walk, cg_call_str_step, for_in_iteration_of, lower_spread_copy,
     cg_call_lower_unstated, cg_call_state_events, cg_call_order_sign_helper,
@@ -698,16 +698,16 @@ fn lower_stmt_tail(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag
     }
 }
 
-// A pointer store (`p.write(v)` or `p.f.write(v)`) is the one method call this stage
-// intercepts before it reaches the value path: cc_is_ptr_write_stmt decides by the store row
-// typecheck recorded, never by a name, so a call this is not falls straight through to
-// the same value lowering every other method call reached before this arm existed. `.write`
+// `testing.skip(r)` and a pointer store (`p.write(v)` or `p.f.write(v)`) are the method calls
+// this stage intercepts before they reach the value path. Each is decided by a record typecheck
+// made (the built-in skip, the store row), never by a name, so a call that is neither falls
+// straight through to the same value lowering every other method call reaches. `.write`
 // answers Unit, so a store built here ignores tail/dest/dest_tid exactly as WhileLoop and
 // the other bare-statement arms above do; a caller that names one in a value slot (`let x =
 // p.write(v)`) never reaches this function at all, since typecheck's own tid marks the
 // slot as one this stage still refuses.
 fn lower_method_call_stmt(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag.Report {
-    if cc_is_skip_call(node) { return lower_skip_call(node) }
+    if cc_is_skip_call(node) { return lower_recorded_skip(node) }
     if cc_is_ptr_write_stmt(node) { return cc_lower_ptr_write_stmt(node) }
     if tail != TAIL_DISCARD || !cg_trace_body_traced() || cg_expr_is_registered(node) { return lower_value_stmt(node, tail, dest, dest_tid) }
     // The state event of a mutating call comes after the call (§8.15.11).
@@ -722,26 +722,27 @@ fn lower_method_call_stmt(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int
     ir_block(node, [stmt, ..event])
 }
 
-// The assert family is statement-shaped only: the parser fabricates a bare Call it never
-// hands the expression stage a value for. Every other call is a value like any other, so
-// only the assert family's own names are intercepted here; everything else falls through
-// to the same value path a Call reached before this arm existed.
+// The asserts and skip are statement-shaped only: each is a bare Call no value lowering
+// builds. Typecheck records which builtin a call names, and that record alone picks the
+// statement here. Every other call, a missing record among them, goes to the value path,
+// which refuses a builtin call with no record.
 fn lower_call_stmt(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag.Report {
-    let callee = node_left(node)
-    if callee < 0 || node_kind(callee) != NodeKind.Ident {
-        return lower_value_stmt(node, tail, dest, dest_tid)
+    match cc_recorded_builtin_fn(node) {
+        Some(BuiltinFn.Assert) => if recorded_stmt_fits(node, BuiltinFn.Assert) { lower_assert_call(node) } else { -1 }
+        Some(BuiltinFn.AssertEq) => if recorded_stmt_fits(node, BuiltinFn.AssertEq) { lower_assert_eq_call(node) } else { -1 }
+        Some(BuiltinFn.AssertNe) => if recorded_stmt_fits(node, BuiltinFn.AssertNe) { lower_assert_ne_call(node) } else { -1 }
+        Some(BuiltinFn.DebugAssert) => if recorded_stmt_fits(node, BuiltinFn.DebugAssert) { lower_debug_assert_call(node) } else { -1 }
+        Some(BuiltinFn.Skip) => lower_recorded_skip(node)
+        Some(BuiltinFn.Panic) | Some(BuiltinFn.Todo) | Some(BuiltinFn.Unreachable) | Some(BuiltinFn.NullPtr) | Some(BuiltinFn.AllocPtr) | None => lower_value_stmt(node, tail, dest, dest_tid)
     }
-    let name = tc_call_declared_name(node)
-    if cc_is_skip_call(node) { return lower_skip_call(node) }
-    // cc_assert_family_kind is cg_call's own answer for these four names, read here so
-    // the spelling lives in one place rather than a second chain of name comparisons.
-    match cc_assert_family_kind(name) {
-        AssertKind.Assert => lower_assert_call(node)
-        AssertKind.AssertEq => lower_assert_eq_call(node)
-        AssertKind.AssertNe => lower_assert_ne_call(node)
-        AssertKind.DebugAssert => lower_debug_assert_call(node)
-        AssertKind.None => lower_value_stmt(node, tail, dest, dest_tid)
-    }
+}
+
+fn recorded_stmt_fits(node: Int, f: BuiltinFn) -> Bool ! Diag.Report {
+    cc_builtin_fn_fits(node, tc_call_declared_name(node), f)
+}
+
+fn lower_recorded_skip(node: Int) -> Int ! Diag.Report {
+    if recorded_stmt_fits(node, BuiltinFn.Skip) { lower_skip_call(node) } else { -1 }
 }
 
 fn lower_value_stmt(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag.Report {
@@ -1148,20 +1149,15 @@ fn assert_fail_call(node: Int, site: List[Int], msg: Int, user_msg: Int) -> Int 
     call_runtime_void(node, c_assert_fail_name(), [msg, site.get(0).unwrap(), site.get(1).unwrap(), user_msg])
 }
 
-// The assert family is spelled as a bare name; any other callee is no assert.
-fn assert_kind_of(node: Int) -> AssertKind {
-    let callee = node_left(node)
-    if callee < 0 || node_kind(callee) != NodeKind.Ident { return AssertKind.None }
-    cc_assert_family_kind(tc_call_declared_name(node))
-}
-
-fn is_debug_assert_call(node: Int) -> Bool { assert_kind_of(node) == AssertKind.DebugAssert }
+fn is_debug_assert_call(node: Int) -> Bool ! State { cc_recorded_builtin_fn(node) == Some(BuiltinFn.DebugAssert) }
 
 // The index of an assert's trailing message, or -1 when the call is no assert or has none.
-fn assert_msg_index(node: Int) -> Int {
-    let kind = assert_kind_of(node)
-    if kind == AssertKind.None { return -1 }
-    let at = if kind == AssertKind.AssertEq || kind == AssertKind.AssertNe { 2 } else { 1 }
+fn assert_msg_index(node: Int) -> Int ! State {
+    let at = match cc_recorded_builtin_fn(node) {
+        Some(BuiltinFn.Assert) | Some(BuiltinFn.DebugAssert) => 1
+        Some(BuiltinFn.AssertEq) | Some(BuiltinFn.AssertNe) => 2
+        Some(BuiltinFn.Panic) | Some(BuiltinFn.Todo) | Some(BuiltinFn.Unreachable) | Some(BuiltinFn.NullPtr) | Some(BuiltinFn.AllocPtr) | Some(BuiltinFn.Skip) | None => return -1
+    }
     let args = node_args(node)
     if args == -1 || sublist_length(args) <= at { return -1 }
     at
@@ -2122,7 +2118,7 @@ fn mv_leave_through_call(e: Int, head: Int) -> Bool ! Diag.Report {
 // skip(reason) has no C call to run as a statement: it is the record-and-return that
 // lower_skip_call builds.
 fn mv_leaving_call_stmt(e: Int) -> Int ! Diag.Report {
-    if cc_is_skip_call(e) { return lower_skip_call(e) }
+    if cc_is_skip_call(e) { return lower_recorded_skip(e) }
     let ran = lower_expr(e)
     if ran < 0 { return -1 }
     ir_expr_stmt(e, ran)

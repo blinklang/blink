@@ -38,7 +38,7 @@ import typecheck.{
     tc_struct_field_slots, tc_sfield_name, get_struct_field_tid,
     tc_names_a_type, tc_list_generic_module, tc_call_user_effect, tc_call_builtin_default, tc_namespace_call_reads_module, tc_handler_effect_root, tc_tid_handler_effect,
     tc_lookup_node_tid, tc_unclaimed_call_tid, tc_tid_iter_elem,
-    tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_skip_intrinsic, tc_call_is_range_bounds, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
+    tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_range_bounds, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
     tc_call_trait, tc_qualified_call_trait, tc_tparam_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_impl_answers_for, tc_builtin_owner_name, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_is_conversion_trait, tc_mirror_conversion_trait, tc_mirror_conversion_method, CONVERSION_IS_IDENTITY, tc_impl_conv_source, tc_call_bound_trait_args, tc_call_bound_args_of,
     tc_builtin_method_writes_receiver, tc_decl_has_mut_self, tc_let_mut_root,
     tc_tid_same_type, make_option_type, make_fn_type, range_repr_tid,
@@ -1184,45 +1184,60 @@ pub fn cg_call_spread_copy(spread: Int) -> Int ! State {
     ir_container_new(tid, ir_span(spread), ir_c_spelling(spread), cg_call_container_ctor(tid), "", [spread])
 }
 
-// assert/assert_eq/assert_ne/debug_assert are builtins with no declaration, no recorded decl
-// and no plain runtime symbol behind them: the runtime only exposes fail-path
-// helpers (the two __blink_assert_fail*_user_msg_at, __blink_debug_assert_fail) that
-// imply a conditional built at the call site -- `if !cond { <fail helper> }` -- with
-// source line/col and, for assert_eq, separate expected/actual rendering. Composing that
-// conditional from IrKind.If, IrKind.ExprStmt and IrKind.CallRuntime is a statement-shaped
-// answer this stage's one-value-producing contract cannot give on its own; it is
-// cg_stmt's shape, for the statement-position form the parser fabricates. This stage only
-// tells the four names apart from every other unbuilt free call, so the refusal here names
-// the actual gap instead of the generic closure-value one. cg_stmt reads the same answer
-// through cc_assert_family_kind for its own dispatch, so the four names are spelled once.
-pub type AssertKind { None, Assert, AssertEq, AssertNe, DebugAssert }
-
-pub fn cc_assert_family_kind(name: Str) -> AssertKind {
-    if name == "assert" { return AssertKind.Assert }
-    if name == "assert_eq" { return AssertKind.AssertEq }
-    if name == "assert_ne" { return AssertKind.AssertNe }
-    if name == "debug_assert" { return AssertKind.DebugAssert }
-    AssertKind.None
+// assert/assert_eq/assert_ne/debug_assert and skip are builtins with no declaration and no
+// plain runtime symbol behind them: the runtime only exposes fail-path helpers (the two
+// __blink_assert_fail*_user_msg_at, __blink_debug_assert_fail) and the skip flag, which imply a
+// conditional or a return built at the call site. That is a statement-shaped answer this
+// stage's one-value-producing contract cannot give on its own; it is cg_stmt's shape. Typecheck
+// records which of the five a call is, and cg_stmt reads that record here for its own dispatch.
+pub fn cc_recorded_builtin_fn(node: Int) -> Option[BuiltinFn] ! State {
+    match tc_decl_of(node) {
+        Some(Decl.BuiltinFn(f)) => Some(f)
+        Some(Decl.Ctor(_)) | Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | None => None
+    }
 }
 
-fn cc_is_assert_family(name: Str) -> Bool {
-    cc_assert_family_kind(name) != AssertKind.None
+// The kind of type typecheck gives a call of each built-in fn. A record whose kind is not the
+// call's names a builtin the call cannot be.
+fn cc_builtin_fn_builds(f: BuiltinFn) -> TyKind {
+    match f {
+        BuiltinFn.Panic | BuiltinFn.Todo | BuiltinFn.Unreachable | BuiltinFn.Skip => TyKind.Never
+        BuiltinFn.NullPtr | BuiltinFn.AllocPtr => TyKind.Ptr
+        BuiltinFn.Assert | BuiltinFn.AssertEq | BuiltinFn.AssertNe | BuiltinFn.DebugAssert => TyKind.Void
+    }
+}
+
+// Whether the recorded built-in fn `f` is one the call can be. The spelling is read only behind
+// the agreement check; with it off, the call's type is what tells two builtins apart.
+pub fn cc_builtin_fn_fits(node: Int, name: Str, f: BuiltinFn) -> Bool ! State, Diag.Report {
+    if compiler_gates.agreement_checks && tc_builtin_fn_of(name) != Some(f) {
+        cg_record_disagrees(node, "the call spells `{name}`, but typecheck recorded another built-in fn for it")
+        return false
+    }
+    let answer = tid_of_node(node)
+    if answer < 0 { return false }
+    let builds = cc_builtin_fn_builds(f)
+    if cc_kind(answer) != builds {
+        cg_record_disagrees(node, "typecheck recorded a built-in fn that builds {tk_name(builds)} for `{name}`, but typed the call {tc_type_str(answer)}")
+        return false
+    }
+    true
 }
 
 fn cc_assert_not_lowered(node: Int, name: Str) -> Int ! Diag.Report {
     diag_ice_at("AssertLoweringNotBuilt", CODEGEN_STAGE_NOT_BUILT,
         "{name} has no lowering", node,
-        "the fail-path runtime call needs an if+panic composition cg_stmt builds; this stage only resolves the free-function name")
+        "the fail-path runtime call needs an if+panic composition cg_stmt builds; this stage builds only value-producing calls")
     -1
+}
+
+pub fn cc_is_skip_call(node: Int) -> Bool ! State {
+    cc_recorded_builtin_fn(node) == Some(BuiltinFn.Skip)
 }
 
 // `skip(reason)` is not a value-producing call: it is the early-return statement form
 // cg_stmt builds, so a use of it as a value is its own gap, not the generic closure-value
-// refusal. typecheck owns the identity rule; this just calls it.
-pub fn cc_is_skip_call(node: Int) -> Bool ! State {
-    tc_call_is_skip_intrinsic(node)
-}
-
+// refusal.
 fn cc_skip_not_lowered(node: Int) -> Int ! Diag.Report {
     diag_ice_at("SkipLoweringNotBuilt", CODEGEN_STAGE_NOT_BUILT,
         "skip has no lowering", node,
@@ -1779,13 +1794,7 @@ fn lower_fn_call(node: Int) -> Int ! Diag.Report {
         cc_check_reach(node, LowerArm.ClosureCall)
         return cc_closure_call(node, callee)
     }
-    // skip is a compiler-provided form with no declaration to call: typecheck's own
-    // predicate is the sole identity rule for it, checked before anything a spelling or a
-    // declaration lookup below could answer instead.
-    if tc_call_is_skip_intrinsic(node) {
-        cc_check_reach(node, LowerArm.BuiltinFree)
-        return cc_skip_not_lowered(node)
-    }
+    if cc_takes_recorded_builtin(node) { return cc_lower_recorded_builtin(node) }
     // A Range is held as its (start, end, inclusive) tuple, which is the type this call
     // answers, so the value passes through as it is.
     if tc_call_is_range_bounds(node) {
@@ -1867,19 +1876,44 @@ fn cc_bare_carrier_call(node: Int, spelled: Str, name: Str, kind: CallReach) -> 
     Some(-1)
 }
 
+// A call is built as a built-in fn when typecheck recorded one for it, or when it took a call
+// the name pass bound to a fn for a builtin: `testing.skip(r)` and `skip(r)` imported from
+// std.testing name a std stub whose body is a placeholder, so a lost record must not build a
+// call of that stub.
+fn cc_takes_recorded_builtin(node: Int) -> Bool ! State {
+    if cc_recorded_builtin_fn(node).is_some() { return true }
+    tc_call_kind(node) == Some(CallReach.Builtin) && tc_call_decl_is_fn(node)
+}
+
+fn cc_lower_recorded_builtin(node: Int) -> Int ! Diag.Report {
+    let name = tc_call_declared_name(node)
+    match tc_call_kind(node) {
+        Some(CallReach.Builtin) => {}
+        Some(CallReach.Unknown) | Some(CallReach.Poison) | None => {
+            cg_record_incomplete(node, "typecheck recorded a built-in fn for `{name}`, but left the call with no callee kind")
+            return -1
+        }
+        Some(k) => {
+            cg_record_disagrees(node, "typecheck recorded a built-in fn for `{name}`, but the callee kind {tc_call_reach_name(k)}")
+            return -1
+        }
+    }
+    if cc_recorded_builtin_fn(node).is_none() {
+        cg_record_incomplete(node, "typecheck took `{name}` for a built-in fn, but recorded no built-in fn for it")
+        return -1
+    }
+    cc_check_reach(node, LowerArm.BuiltinFree)
+    lower_builtin_free_call(node, name)
+}
+
 // A bare call of a builtin no Blink declaration stands behind: a panicking builtin, a pointer
 // constructor, or a builtin type's constructor spelled bare (`Map()`, `Raw(..)`) rather than
 // through its qualified `Type.new()` form. Typecheck records which one the call builds, so a
 // variant that shares the spelling cannot change what lowering builds.
 fn lower_builtin_free_call(node: Int, name: Str) -> Int ! Diag.Report {
-    // Typecheck records no decl for the four asserts; their statement form is cg_stmt's.
-    if cc_is_assert_family(name) { return cc_assert_not_lowered(node, name) }
     match tc_decl_of(node) {
         Some(Decl.BuiltinFn(f)) => {
-            if compiler_gates.agreement_checks && tc_builtin_fn_of(name) != Some(f) {
-                cg_record_disagrees(node, "the call spells `{name}`, but typecheck recorded another built-in fn for it")
-                return -1
-            }
+            if !cc_builtin_fn_fits(node, name, f) { return -1 }
             cc_lower_builtin_fn(node, name, f)
         }
         Some(Decl.Ctor(c)) => {
@@ -1900,28 +1934,19 @@ fn lower_builtin_free_call(node: Int, name: Str) -> Int ! Diag.Report {
     }
 }
 
-// Typecheck types each panicking builtin Never and each pointer constructor a Ptr, so a call
-// of another type holds the record of another builtin. The words are what each panicking
-// builtin's message opens with. `panic` has no words of its own and says only what its call
-// passed. The other two are stable texts a test matches with `assert_panics(matching:)`
-// (§2.20), and they tell an operator a stub from a broken invariant.
+// The words are what each panicking builtin's message opens with. `panic` has no words of its
+// own and says only what its call passed. The other two are stable texts a test matches with
+// `assert_panics(matching:)` (§2.20), and they tell an operator a stub from a broken invariant.
+// The asserts and skip build a statement, which only cg_stmt builds.
 fn cc_lower_builtin_fn(node: Int, name: Str, f: BuiltinFn) -> Int ! Diag.Report {
-    let answer = tid_of_node(node)
-    if answer < 0 { return -1 }
-    let builds = match f {
-        BuiltinFn.Panic | BuiltinFn.Todo | BuiltinFn.Unreachable => TyKind.Never
-        BuiltinFn.NullPtr | BuiltinFn.AllocPtr => TyKind.Ptr
-    }
-    if cc_kind(answer) != builds {
-        cg_record_disagrees(node, "typecheck recorded a built-in fn that builds {tk_name(builds)} for `{name}`, but typed the call {tc_type_str(answer)}")
-        return -1
-    }
     match f {
         BuiltinFn.Panic => cc_lower_panic(node, name, "")
         BuiltinFn.Todo => cc_lower_panic(node, name, "not yet implemented")
         BuiltinFn.Unreachable => cc_lower_panic(node, name, "entered unreachable code")
         BuiltinFn.NullPtr => cc_lower_ptr_ctor(node, name, true)
         BuiltinFn.AllocPtr => cc_lower_ptr_ctor(node, name, false)
+        BuiltinFn.Assert | BuiltinFn.AssertEq | BuiltinFn.AssertNe | BuiltinFn.DebugAssert => cc_assert_not_lowered(node, name)
+        BuiltinFn.Skip => cc_skip_not_lowered(node)
     }
 }
 
@@ -2113,8 +2138,6 @@ fn cc_op_wrapper_call(node: Int) -> Int ! Diag.Report {
 // never subject to another file's import alias, which only ever renames a bare name inside
 // the file that bound it.
 fn lower_module_call(node: Int) -> Int ! Diag.Report {
-    // std.testing's skip body is a placeholder; calling it would run the code after it.
-    if tc_call_is_skip_intrinsic(node) { return cc_skip_not_lowered(node) }
     let decl = tc_call_decl_node(node)
     // Each module-level `let` has one type, so typecheck's type for it holds in every instance,
     // and a let of another module has no node in this instance's table.
@@ -4478,6 +4501,7 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
     cc_check_role(node, role)
     match role {
         Receiver.Module => {
+            if cc_takes_recorded_builtin(node) { return cc_lower_recorded_builtin(node) }
             cc_check_reach(node, LowerArm.ModuleCall)
             lower_module_call(node)
         }

@@ -712,10 +712,19 @@ records it for every bare built-in call, with or without a variant of the same
 name: the constructor (`BuiltinCtor`, one variant for each builtin that
 `is_builtin_fn` spells with an uppercase letter) goes in
 `tc_local_binder.builtin_ctor`, and a built-in fn of no constructor (`panic`,
-`todo`, `unreachable`, `null_ptr`, `alloc_ptr`) goes in
-`tc_local_binder.builtin_fn` as a `BuiltinFn` member, read as
+`todo`, `unreachable`, `null_ptr`, `alloc_ptr`, the four asserts and `skip`)
+goes in `tc_local_binder.builtin_fn` as a `BuiltinFn` member, read as
 `Decl.BuiltinFn(f)`. At the type stamp, `tc_note_call_kind` writes the kind and
-keeps those entries only for a bare call of kind `Builtin`.
+keeps those entries only for a bare call of kind `Builtin`, and for
+`testing.skip(r)`. The statement stage builds an assert or a skip from that
+member, and checks it against the call's type only: an assert is `Void`, a skip
+is `Never`. Each form of skip records `BuiltinFn.Skip` with kind `Builtin`: a
+bare `skip(r)`, `testing.skip(r)`, and `skip(r)` after `import
+std.testing.{skip}`. The stub that the last two name has a placeholder body, so
+`tc_call_is_skip_intrinsic`, the one typecheck test of which call is the skip,
+feeds both the kind and the decl, and lowering reads only the record. A local, a
+parameter or a module `let` named `skip` is a value, and a user module's own
+`skip` is a fn.
 A carrier call has no declaration of its own: the name pass resolves no
 variant for `OI.Some`, and for a bare `Ok(5)` it can resolve a user variant
 `Ok` that inference does not pick. So the inference arm that takes the carrier
