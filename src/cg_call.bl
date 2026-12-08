@@ -482,10 +482,16 @@ pub fn cg_call_written_method_fn(node: Int, tid: Int, trait_name: Str, mname: St
 fn cc_impl_operator_symbol(node: Int, im: Int, mname: Str, recv_tid: Int) -> Str ! Diag.Report {
     let m = cc_method_of(im, mname)
     if m < 0 { return "" }
+    cc_impl_method_symbol(node, im, m, recv_tid)
+}
+
+// The C function of the impl method `m` at `recv_tid`: one body per instance of a user generic
+// type, so the one the pass registered at this instance.
+fn cc_impl_method_symbol(node: Int, im: Int, m: Int, recv_tid: Int) -> Str ! Diag.Report {
     let at = cg_eff_impl_method_at(im, m, recv_tid)
     if at.symbol != "" { return at.symbol }
     diag_ice_at("MonoInstanceNotRegistered", UNSOLVED_TYPEVAR_AT_CODEGEN,
-        "`{mname}` of `{tc_type_str(recv_tid)}` has no monomorphised instance here", node,
+        "`{node_name(m)}` of `{tc_type_str(recv_tid)}` has no monomorphised instance here", node,
         "the pass registers the impl method at each instance of the type where it holds, unless the method has its own binders")
     ""
 }
@@ -2343,31 +2349,39 @@ pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
 // `Trait.m` named as a value, for a method that takes `self`. The first parameter of its Fn
 // type is the receiver type, and the value runs what `Trait.m(recv, ..)` runs over it, read
 // through the same rungs in the same order as lower_trait_qualified_call: a written impl, the
-// sealed display, a built-in type's own answer, then a derive. A rung with a C function is a
-// thunk that forwards to it, and one the compiler inlines is a thunk with that inlined body.
-pub fn lower_method_value(node: Int, trait_name: Str) -> Int ! State, Diag.Report {
-    let method = node_name(node)
+// sealed display, a built-in type's own answer, then a derive. Which method it is comes from
+// the trait method typecheck recorded on the value, never from its spelling. A rung with a C
+// function is a thunk that forwards to it, and one the compiler inlines is a thunk with that
+// inlined body.
+pub fn lower_method_value(node: Int) -> Int ! State, Diag.Report {
+    let decl = match cc_recorded_decl_node(node) {
+        Some(d) => d
+        None => {
+            cg_record_incomplete(node, "typecheck recorded no trait method for this method named as a value")
+            return -1
+        }
+    }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let recv_tid = child_tid(tid, Slot.Param(0))
     if recv_tid < 0 { return -1 }
-    let im = cc_impl_for(node, recv_tid, trait_name)
-    if im == IMPL_REFUSED { return -1 }
-    if im >= 0 && cc_method_index(im, method) >= 0 {
-        let decl = cc_method_of(im, method)
-        if decl < 0 { return -1 }
-        let symbol = cc_call_symbol(node, decl, c_impl_method_name(im, method))
-        if symbol == "" { return -1 }
-        return cg_eff_lower_fn_value(node, decl, symbol, cg_decl_takes_ev(decl))
+    match cc_impl_owner(node, recv_tid, decl) {
+        ImplOwner.Written(im, method) => {
+            let symbol = cc_call_symbol(node, method, c_impl_method_name(im, node_name(method)))
+            if symbol == "" { return -1 }
+            return cg_eff_lower_fn_value(node, method, symbol, cg_decl_takes_ev(method))
+        }
+        ImplOwner.Refused => return -1
+        ImplOwner.NoImpl => {}
     }
-    match cc_recorded_std_trait(node) {
+    match tc_std_trait_method_id(decl) {
         Some(id) => {
             if tc_std_trait_owns(recv_tid, id) { return cc_std_trait_method_value(node, recv_tid, id) }
             if tc_type_derives(recv_tid, id) { return cg_eff_lower_fn_value(node, -1, cc_derived_symbol(recv_tid, id), false) }
         }
         None => {}
     }
-    cc_trait_impl_not_found(node, trait_name, method, recv_tid)
+    cc_trait_impl_not_found(node, tc_decl_trait(decl) ?? "", node_name(decl), recv_tid)
 }
 
 // The std trait method `id` over the type `recv_tid` the compiler answers, named as a value. A
@@ -3828,10 +3842,12 @@ fn cc_json_from_json_call(node: Int, owner_tid: Int, decl: Int) -> Int ! Diag.Re
         return -1
     }
     cc_check_reach(node, LowerArm.DerivedMethod)
-    if tc_written_impl_holds(owner_tid, derive_deserialize, method_from_json) {
-        let hand = cg_call_written_method_fn(node, owner_tid, derive_deserialize, method_from_json)
-        if hand == "" { return -1 }
-        return cc_build_call(node, hand, NO_RECEIVER, CallForm.Declared, false)
+    match cc_json_written_symbol(node, owner_tid, decl) {
+        Some(hand) => {
+            if hand == "" { return -1 }
+            return cc_build_call(node, hand, NO_RECEIVER, CallForm.Declared, false)
+        }
+        None => {}
     }
     let symbol = cc_derived_from_json_symbol(tc_tid_decl_node(owner_tid), tid_of_node(node))
     if symbol != "" { return cc_build_call(node, symbol, NO_RECEIVER, CallForm.Declared, false) }
@@ -4645,14 +4661,6 @@ fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -
     }
 }
 
-// The open std trait method the call's record names, or None.
-fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
-    match cc_recorded_decl_node(node) {
-        Some(decl) => tc_std_trait_method_id(decl)
-        None => None
-    }
-}
-
 // The declaration node the call's record names, read in tc_decl_of's order, so a row or a
 // constructor recorded first answers before it.
 fn cc_recorded_decl_node(node: Int) -> Option[Int] ! State {
@@ -5174,14 +5182,31 @@ fn cc_json_method_call(node: Int, obj: Int, recv_tid: Int, decl: Int) -> Int ! D
     }
     cc_check_reach(node, LowerArm.DerivedMethod)
     if tc_builtin_to_json(recv_tid) { return cc_builtin_to_json(node, obj, recv_tid) }
-    if tc_written_impl_holds(recv_tid, derive_serialize, method_to_json) {
-        let hand = cg_call_written_method_fn(node, recv_tid, derive_serialize, method_to_json)
-        if hand == "" { return -1 }
-        return cc_build_call(node, hand, obj, CallForm.Declared, false)
+    match cc_json_written_symbol(node, recv_tid, decl) {
+        Some(hand) => {
+            if hand == "" { return -1 }
+            return cc_build_call(node, hand, obj, CallForm.Declared, false)
+        }
+        None => {}
     }
     if tc_tid_base_derives(recv_tid, derive_serialize) { return cc_build_call(node, c_derived_method_symbol(recv_tid, method_to_json), obj, CallForm.Declared, false) }
     cg_record_incomplete(node, "typecheck recorded Serialize's to_json for this call, which neither the compiler, a written impl nor a derive answers at `{tc_type_str(recv_tid)}`")
     -1
+}
+
+// The C function of the written impl that answers the JSON trait method `decl` at `tid`, found
+// by the owner step, or None when no written impl holds there and the derive answers. An impl
+// whose bounds fail at `tid` has no body there, so it is no answer either. Some("") is a
+// refusal already reported.
+fn cc_json_written_symbol(node: Int, tid: Int, decl: Int) -> Option[Str] ! Diag.Report {
+    match cc_impl_owner(node, tid, decl) {
+        ImplOwner.Written(im, m) => {
+            if !tc_written_impl_holds(tid, tc_decl_trait(decl) ?? "", node_name(decl)) { return None }
+            Some(cc_impl_method_symbol(node, im, m, tid))
+        }
+        ImplOwner.Refused => Some("")
+        ImplOwner.NoImpl => None
+    }
 }
 
 // The from_json that `decl` derives and that answers the Result `res`, which the call and

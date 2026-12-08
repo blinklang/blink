@@ -1,0 +1,95 @@
+// A user trait method named as a value (`Shape.area`) records the trait's method declaration on
+// the value, as a std trait method value does, and lowering builds the value's thunk from that
+// record alone: the declaration, not the method the source spells, says which impl method the
+// thunk forwards to, and a value with no record is a refusal, not a second lookup by name.
+
+import lower_test_helpers.{probe, rhs_of, spelled_shape, assert_eq_str}
+import cg_expr.{lower_expr}
+import cg_eff.{cg_eff_pending_thunks, cg_eff_forwarding_body}
+import cg_test_helpers.{cg_ices_saying}
+import typecheck.{tc_decl_of, Decl, tc_call_decl_plant, tc_call_decl_forget, tc_trait_method_decl}
+import diagnostics.{Diag}
+import compile_test_helpers
+
+// The declaration the value's record names, as the trait method it is, or why it has none.
+fn recorded_at(value: Int, tr: Str, method: Str) -> Str ! State {
+    match tc_decl_of(value) {
+        Some(Decl.Node(d)) => if d == tc_trait_method_decl(tr, method) { "{tr}.{method}" } else { "another declaration" }
+        Some(Decl.Binder(_)) => "a binder"
+        Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => "a built-in"
+        None => "no record"
+    }
+}
+
+// The body of the thunk lowering the value queues.
+fn thunk_body_of(value: Int) -> Str ! State, Diag.Report {
+    let _ = lower_expr(value)
+    match cg_eff_forwarding_body(cg_eff_pending_thunks() - 1) {
+        Some(body) => spelled_shape(body)
+        None => "a thunk with a written body"
+    }
+}
+
+fn src_values() -> Str {
+    #"type Sq { n: Int }
+trait Shape {
+    fn area(self) -> Int
+    fn perim(self) -> Int
+}
+impl Shape for Sq {
+    fn area(self) -> Int { self.n * self.n }
+    fn perim(self) -> Int { 4 * self.n }
+}
+
+fn through[T: Shape](x: T) -> Int {
+    let g: fn(T) -> Int = Shape.perim
+    g(x)
+}
+
+fn main() {
+    let fa = Shape.area
+    let fp = Shape.perim
+    let s = Sq { n: 3 }
+    io.println("{fa(s)} {fp(s)} {through(s)}")
+}
+"#
+}
+
+test "a user trait method named as a value records its trait's method" {
+    with handler Diag {} {
+        probe("user_method_value_records", src_values())
+        assert_eq_str("Shape.area over Sq", recorded_at(rhs_of("fa"), "Shape", "area"), "Shape.area")
+        assert_eq_str("Shape.perim over Sq", recorded_at(rhs_of("fp"), "Shape", "perim"), "Shape.perim")
+        assert_eq_str("Shape.perim through a bound", recorded_at(rhs_of("g"), "Shape", "perim"), "Shape.perim")
+    }
+}
+
+test "a user trait method value is built from the trait method its record names" {
+    with handler Diag {} {
+        probe("user_method_value_planted", src_values())
+        let (fa, fp) = (rhs_of("fa"), rhs_of("fp"))
+        let area = thunk_body_of(fa)
+        let perim = thunk_body_of(fp)
+        assert(area != perim)
+        tc_call_decl_plant(fa, tc_trait_method_decl("Shape", "perim"))
+        assert_eq_str("area built as perim", thunk_body_of(fa), perim)
+        tc_call_decl_plant(fp, tc_trait_method_decl("Shape", "area"))
+        assert_eq_str("perim built as area", thunk_body_of(fp), area)
+    }
+}
+
+test "a user trait method value with no record is refused, not looked up by name" {
+    with handler Diag {} {
+        probe("user_method_value_forgotten", src_values())
+        let fa = rhs_of("fa")
+        tc_call_decl_forget(fa)
+        let _ = lower_expr(fa)
+        assert_eq(cg_ices_saying("CallRecordIncomplete", "method named as a value"), 1)
+    }
+}
+
+test "a user trait method named as a value runs, bare and through a bound" {
+    let r = compile_test_helpers.compile_and_run(src_values(), "user_method_value_record_run")
+    assert_eq(r.exit_code, 0)
+    assert_eq_str("run", r.out, "9 12 12\n")
+}
