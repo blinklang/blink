@@ -1,0 +1,208 @@
+// A to_json or from_json call that a derive answers records the method of the trait it runs:
+// Serialize.to_json or Deserialize.from_json, as a derived clone records Clone.clone. A call
+// on a concrete type, a static call on a type, the static named as a value, and a call through
+// a type parameter's bound all name the trait method. The bound form has kind TraitBound, as
+// a clone through a bound does; the others have kind TraitImpl. Lowering builds the call from that
+// record: the type's written impl if it has one, else its derive. Each row below plants
+// another record or forgets it, and shows what lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice}
+import cg_expr.{lower_expr}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, tc_call_decl_plant, tc_call_decl_forget, tc_call_kind_forget, tc_builtin_method_forget, tc_trait_method_decl}
+import cg_reg.{cg_reg_impl_of}
+import parser.{node_name}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_json() -> Str {
+    #"import std.json.{JsonValue, JsonError}
+
+@derive(Serialize, Deserialize)
+type P { a: Int }
+
+type H { n: Int }
+
+impl Serialize for H {
+    fn to_json(self) -> JsonValue { JsonValue.Int(self.n) }
+}
+
+impl Deserialize for H {
+    fn from_json(json: JsonValue) -> Result[H, JsonError] {
+        match json {
+            JsonValue.Int(n) => Ok(H { n: n })
+            _ => Ok(H { n: 0 })
+        }
+    }
+}
+
+fn enc[T: Serialize](x: T) -> JsonValue {
+    let bj = x.to_json()
+    bj
+}
+
+fn dec[T: Deserialize](v: JsonValue) -> Result[T, JsonError] {
+    let bd = T.from_json(v)
+    bd
+}
+
+fn main() {
+    let p = P { a: 3 }
+    let h = H { n: 4 }
+    let cj = p.to_json()
+    let hj = h.to_json()
+    let cd = P.from_json(cj)
+    let hd = H.from_json(hj)
+    let vf = P.from_json
+    let ef = enc(p)
+    let eh = enc(h)
+    let dp: Result[P, JsonError] = dec(ef)
+    let dh: Result[H, JsonError] = dec(eh)
+    io.println("{cd.unwrap().a} {hd.unwrap().n} {vf(cj).unwrap().a} {dp.unwrap().a} {dh.unwrap().n}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+// A trait method decl is no method of an impl; an impl's own method is.
+fn decl_at(node: Int) -> Str ! State {
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => if cg_reg_impl_of(d) >= 0 { "impl method {node_name(d)}" } else { "trait method {node_name(d)}" }
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.Ctor(_)) => "Ctor"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.HandleOp(_)) => "HandleOp"
+        Some(Decl.BuiltinFn(_)) => "BuiltinFn"
+        None => "none"
+    }
+}
+
+test "a derived to_json and a derived static from_json record the trait method" {
+    with handler Diag {} {
+        let _ = probe("djr_concrete", src_json())
+        let rows = [("cj", "trait method to_json"), ("cd", "trait method from_json"), ("vf", "trait method from_json")]
+        for r in rows {
+            let (local, want) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "TraitImpl")
+            assert_eq_text("{local} decl", decl_at(call), want)
+        }
+    }
+}
+
+test "a to_json or from_json through a bound records the trait method with kind TraitBound" {
+    with handler Diag {} {
+        let _ = probe("djr_bound", src_json())
+        let rows = [("bj", "trait method to_json"), ("bd", "trait method from_json")]
+        for r in rows {
+            let (local, want) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "TraitBound")
+            assert_eq_text("{local} decl", decl_at(call), want)
+        }
+    }
+}
+
+test "a to_json or from_json an impl declares still records the impl's method" {
+    with handler Diag {} {
+        let _ = probe("djr_written", src_json())
+        let rows = [("hj", "impl method to_json"), ("hd", "impl method from_json")]
+        for r in rows {
+            let (local, want) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "Fn")
+            assert_eq_text("{local} decl", decl_at(call), want)
+        }
+    }
+}
+
+test "each derived and written json form runs" {
+    let run = compile_test_helpers.compile_and_run(src_json(), "djr_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "3 4 3 3 4\n")
+}
+
+// ── A record lowering does not build ───────────────────────────────────
+
+test "a derived json call whose trait method was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["cj", "cd", "vf", "bj", "bd"] {
+            let _ = probe("djr_forgotten_{local}", src_json())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_call_decl_forget(call)
+            assert_ice("{local} with no trait method", lower_expr(call), "CallRecordIncomplete")
+        }
+    }
+}
+
+test "a derived json call recorded as the other trait's method disagrees with the switch off" {
+    with handler Diag {} {
+        let rows = [("cj", "Deserialize", "from_json"), ("cd", "Serialize", "to_json"), ("vf", "Serialize", "to_json"), ("bj", "Deserialize", "from_json"), ("bd", "Serialize", "to_json")]
+        for r in rows {
+            let (local, tr, method) = r
+            let _ = probe("djr_planted_{local}", src_json())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            let other = tc_trait_method_decl(tr, method)
+            if other < 0 { io.println("FAIL: {local}: no method {tr}.{method} to plant") }
+            assert(other >= 0)
+            tc_call_decl_plant(call, other)
+            assert_ice("{local} recorded as {tr}.{method}", lower_expr(call), "LoweringRecordDisagrees")
+        }
+    }
+}
+
+// Only the record tells a from_json value from a from_str value, so a value with none is
+// refused before lowering picks either body.
+fn src_status() -> Str {
+    #"type Status {
+    Open = "open"
+    Done = "done"
+}
+
+fn main() {
+    let sv = Status.from_str
+    match sv("done") {
+        Some(s) => io.println(s.to_str())
+        None => io.println("none")
+    }
+}
+"#
+}
+
+test "a derived from_json named as a value with no record at all is an incomplete record" {
+    with handler Diag {} {
+        let _ = probe("djr_value_no_record_json", src_json())
+        agreement_checks_read("")
+        let vf = rhs_of("vf")
+        tc_call_decl_forget(vf)
+        tc_call_kind_forget(vf)
+        assert_ice("P.from_json with no record", lower_expr(vf), "CallRecordIncomplete")
+    }
+}
+
+test "a from_str named as a value with no record at all is an incomplete record" {
+    with handler Diag {} {
+        let _ = probe("djr_value_no_record_str", src_status())
+        agreement_checks_read("")
+        let sv = rhs_of("sv")
+        tc_call_decl_forget(sv)
+        tc_call_kind_forget(sv)
+        tc_builtin_method_forget(sv)
+        assert_ice("Status.from_str with no record", lower_expr(sv), "CallRecordIncomplete")
+    }
+}

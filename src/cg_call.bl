@@ -29,7 +29,7 @@ import builtin_effects.{is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_kind_head_method_index, builtin_recv_name, HeadOp}
 import typecheck.{
     TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_of, tc_builtin_fn_of, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
-    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_decl_conversion_trait, tc_binder_record, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
+    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_decl_conversion_trait, tc_binder_record, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_tid_base_derives, tc_decl_is_json_trait_method, tc_is_default_fill,
     tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
@@ -2300,11 +2300,12 @@ pub fn lower_fn_value(node: Int, decl: Int) -> Int ! State, Diag.Report {
 }
 
 // A derived static named as a value (`P.from_json`, `Status.from_str`). No declaration
-// exists, so the value is a thunk with the body a direct call reaches: from_json forwards to
-// the reader the call names, read off the Result its Fn type answers, and from_str, built
-// from the enum head row typecheck recorded, takes the variant tests a call inlines.
+// exists, so the value is a thunk with the body a direct call reaches: from_json, recorded at
+// Deserialize's method, forwards to the reader the call names, read off the Result its Fn type
+// answers, and from_str, built from the enum head row typecheck recorded, takes the variant
+// tests a call inlines. A written Deserialize leaves the type no derived static to name, so the
+// derive is the one answer here.
 pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
-    let decl = tc_derived_static_value_owner(node)
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let ret = child_tid(tid, Slot.Inner1)
@@ -2316,12 +2317,24 @@ pub fn lower_derived_static_value(node: Int) -> Int ! State, Diag.Report {
             }
         }
         Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) => return cc_builtin_decl_not_a_row(node)
-        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | None => {
+        Some(Decl.Node(d)) => {
+            if !tc_decl_is_json_trait_method(d, derive_deserialize) {
+                cg_record_disagrees(node, "typecheck recorded `{node_name(d)}` for this derived static named as a value, which is not Deserialize's from_json")
+                return -1
+            }
+        }
+        Some(Decl.Binder(_)) => {
+            cg_record_disagrees(node, "typecheck recorded a local binder as the declaration of this derived static named as a value")
+            return -1
+        }
+        None => {
             // The kind, not the name, says a row was recorded; a value of another kind has none.
             if tc_call_kind(node) == Some(CallReach.BuiltinMethod) { return cc_row_index_missing(node) }
+            cg_record_incomplete(node, "typecheck recorded no row and no trait method for this derived static named as a value")
+            return -1
         }
     }
-    let symbol = cc_derived_from_json_symbol(decl, ret)
+    let symbol = cc_derived_from_json_symbol(tc_derived_static_value_owner(node), ret)
     if symbol != "" { return cg_eff_lower_fn_value(node, -1, symbol, false) }
     diag_ice_stage_not_built("cg_call derived `{node_name(node_obj(node))}.{node_name(node)}` named as a value", node)
     -1
@@ -3685,13 +3698,6 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
         None => {}
     }
     match kind {
-        // A derived from_json or from_str records its member and no declaration.
-        CallReach.Derived => {
-            let derived = cc_derived_static_symbol(node, owner, method)
-            if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
-            diag_ice_stage_not_built("cg_call static call `{owner}.{method}`", node)
-            -1
-        }
         // Typecheck records each carrier built through its type with the constructor, each
         // other built-in static call with its row, and each conversion with its trait's method.
         CallReach.Builtin | CallReach.BuiltinMethod => {
@@ -3774,19 +3780,11 @@ fn cc_recorded_trait_method(node: Int, site: Str) -> Int ! Diag.Report {
 // From or TryFrom impl is picked by the argument's type as well, which the bound's trait
 // alone does not.
 fn lower_tparam_static_call(node: Int) -> Int ! Diag.Report {
-    let method = node_method(node)
     let owner_tid = tid_in_instance(current_inst(), tc_tparam_head_tid(node))
     if owner_tid < 0 { return -1 }
-    match tc_derived_member(node) {
-        Some(DerivedMember.FromJson) => { return cc_derived_bound_static_call(node, owner_tid, method) }
-        Some(DerivedMember.ToJson) => {
-            cg_record_incomplete(node, "typecheck recorded this static call through a bound as a derived to_json, which takes a value")
-            return -1
-        }
-        None => {}
-    }
     let decl = cc_recorded_trait_method(node, "static call through a bound")
     if decl < 0 { return -1 }
+    if cc_decl_is_json_method(decl) { return cc_json_from_json_call(node, owner_tid, decl) }
     let trait_name = tc_decl_trait(decl) ?? ""
     match cc_impl_owner(node, owner_tid, decl) {
         ImplOwner.Written(im, m) => cc_impl_static_call(node, im, m)
@@ -3795,11 +3793,41 @@ fn lower_tparam_static_call(node: Int) -> Int ! Diag.Report {
     }
 }
 
-// `T.from_json(s)` through `T: Deserialize`, the one derived static typecheck records as a
-// bound call: the from_json of the instance's type argument. A written Deserialize is what the
-// program said, so it is called where it holds; the derive answers otherwise. A type that meets
-// the bound with neither (a built-in type) has no from_json for the call to reach yet.
-fn cc_derived_bound_static_call(node: Int, owner_tid: Int, method: Str) -> Int ! Diag.Report {
+// Whether `decl` is Serialize's to_json or Deserialize's from_json as the loaded std.json
+// declares them. The compiler, a written impl or a derive answers each, so the owner step for
+// them is the one below rather than the impl lookup alone.
+fn cc_decl_is_json_method(decl: Int) -> Bool ! State {
+    tc_decl_is_json_trait_method(decl, derive_serialize) || tc_decl_is_json_trait_method(decl, derive_deserialize)
+}
+
+// A call through a type head recorded at a JSON trait's method: Deserialize's from_json of the
+// type the call builds, the ok arm of the Result it answers. Serialize's to_json takes a value,
+// so a record of it here is a wrong record.
+fn cc_json_static_call(node: Int, decl: Int) -> Int ! Diag.Report {
+    if !tc_decl_is_json_trait_method(decl, derive_deserialize) {
+        cg_record_disagrees(node, "typecheck recorded `{node_name(decl)}`, which takes a value, for this call through a type head")
+        return -1
+    }
+    let res = tid_of_node(node)
+    if res < 0 { return -1 }
+    let built = if cc_kind(res) == TyKind.Result { child_tid(res, Slot.Inner1) } else { -1 }
+    if built < 0 {
+        cg_record_disagrees(node, "typecheck recorded Deserialize's from_json for this call, whose type is no Result")
+        return -1
+    }
+    cc_json_from_json_call(node, tc_resolve(built), decl)
+}
+
+// Deserialize's from_json of `owner_tid`, through its head or a bound's instance. A written
+// Deserialize is what the program said, so it is called where it holds; the derive answers
+// otherwise. A type that has neither (a built-in type) has no from_json for the call to reach
+// yet.
+fn cc_json_from_json_call(node: Int, owner_tid: Int, decl: Int) -> Int ! Diag.Report {
+    if !tc_decl_is_json_trait_method(decl, derive_deserialize) {
+        cg_record_disagrees(node, "typecheck recorded `{node_name(decl)}`, which takes a value, for this static call through a bound")
+        return -1
+    }
+    cc_check_reach(node, LowerArm.DerivedMethod)
     if tc_written_impl_holds(owner_tid, derive_deserialize, method_from_json) {
         let hand = cg_call_written_method_fn(node, owner_tid, derive_deserialize, method_from_json)
         if hand == "" { return -1 }
@@ -3807,7 +3835,7 @@ fn cc_derived_bound_static_call(node: Int, owner_tid: Int, method: Str) -> Int !
     }
     let symbol = cc_derived_from_json_symbol(tc_tid_decl_node(owner_tid), tid_of_node(node))
     if symbol != "" { return cc_build_call(node, symbol, NO_RECEIVER, CallForm.Declared, false) }
-    diag_ice_stage_not_built("`{tc_type_str(owner_tid)}.{method}`, which `{node_name(node_obj(node))}.{method}` calls at this instance,", node)
+    diag_ice_stage_not_built("`{tc_type_str(owner_tid)}.{node_name(decl)}`, which `{node_name(node_obj(node))}.{node_name(decl)}` calls at this instance,", node)
     -1
 }
 
@@ -4503,6 +4531,14 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
                 Some(d) => return cc_conversion_call(node, d)
                 None => {}
             }
+            // A derived or written from_json records Deserialize's method, which the JSON owner
+            // step places; a trait method call through a head with no declaration is incomplete.
+            let d = tc_call_decl_node(node)
+            if cc_decl_is_json_method(d) { return cc_json_static_call(node, d) }
+            if d < 0 && tc_call_kind(node) == Some(CallReach.TraitImpl) {
+                cg_record_incomplete(node, "typecheck recorded the callee kind TraitImpl for this call through a type head, but no declaration")
+                return -1
+            }
             // The kind, not the spelling, says whether a declared rung builds a variant or a fn.
             if !cc_record_reaches(node, LowerArm.StaticCall) { return -1 }
             lower_static_call(node, obj)
@@ -4551,8 +4587,6 @@ fn lower_value_method_call(node: Int, obj: Int) -> Int ! Diag.Report {
         None => {}
     }
     match tc_call_kind(node) {
-        // A derived to_json records its member and no declaration.
-        Some(CallReach.Derived) => cc_derived_member_record(node, obj, recv_tid)
         Some(CallReach.BuiltinMethod) => {
             cg_record_incomplete(node, "typecheck recorded this call as a built-in method, and recorded no row index and no method for it")
             -1
@@ -4580,30 +4614,12 @@ fn cc_method_decl_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, decl: I
         }
         CallReach.Fn => cc_recorded_method_call(node, obj, recv_tid, kind)
         CallReach.TraitImpl | CallReach.TraitBound | CallReach.BuiltinRecvImpl => cc_owner_method_call(node, obj, recv_tid, kind, decl)
-        CallReach.Derived => cc_derived_member_record(node, obj, recv_tid)
         CallReach.Unknown | CallReach.Poison => {
             cg_record_incomplete(node, "lowering reached the method call `{node_method(node)}`, but typecheck left it with no callee kind")
             -1
         }
         CallReach.HandleOp | CallReach.UserOp | CallReach.DefaultOp | CallReach.LetValue | CallReach.Variant | CallReach.Value | CallReach.Builtin => {
             cg_record_disagrees(node, "typecheck recorded the callee kind {tc_call_reach_name(k)} for this call on a value, which no method of a value has")
-            -1
-        }
-    }
-}
-
-// A derived member no trait declares: the record is its member, which only a derive or the
-// compiler answers.
-fn cc_derived_member_record(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
-    match tc_derived_member(node) {
-        Some(m) => {
-            if compiler_gates.agreement_checks {
-                let _ = cc_record_reaches(node, if tc_type_derives_member(recv_tid, m) { LowerArm.DerivedMethod } else { LowerArm.ImplFallback })
-            }
-            cc_derived_member_call(node, obj, recv_tid, m)
-        }
-        None => {
-            cg_record_incomplete(node, "typecheck recorded this call as derived, but recorded no derived member for it")
             -1
         }
     }
@@ -4836,6 +4852,7 @@ fn cc_impl_owner(node: Int, recv_tid: Int, decl: Int) -> ImplOwner ! Diag.Report
 // comes first, as typecheck reads its arms before a written impl; a program trait's method is
 // answered by a written impl alone.
 fn cc_owner_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, decl: Int) -> Int ! Diag.Report {
+    if cc_decl_is_json_method(decl) { return cc_json_method_call(node, obj, recv_tid, decl) }
     let std_id = tc_std_trait_method_id(decl)
     if !tc_call_reaches_user_trait(node) {
         match builtin_method_of(kind, node_name(decl)) {
@@ -5146,36 +5163,25 @@ fn cc_derived_symbol(recv_tid: Int, id: StdTraitMethod) -> Str ! State {
     c_derived_method_symbol(recv_tid, std_trait_method_name(id))
 }
 
-// A derived member, on a value. The compiler answers to_json for a type in the closed list of
-// §3.6.2; a struct or enum runs its written Serialize where one holds, else its derive.
-fn cc_derived_member_call(node: Int, obj: Int, recv_tid: Int, m: DerivedMember) -> Int ! Diag.Report {
-    match m {
-        DerivedMember.ToJson => {
-            if tc_builtin_to_json(recv_tid) { return cc_builtin_to_json(node, obj, recv_tid) }
-            if tc_written_impl_holds(recv_tid, derive_serialize, method_to_json) {
-                let hand = cg_call_written_method_fn(node, recv_tid, derive_serialize, method_to_json)
-                if hand == "" { return -1 }
-                return cc_build_call(node, hand, obj, CallForm.Declared, false)
-            }
-            if tc_type_derives_member(recv_tid, m) { return cc_build_call(node, c_derived_method_symbol(recv_tid, method_to_json), obj, CallForm.Declared, false) }
-            cg_record_incomplete(node, "typecheck recorded this call as a derived to_json, which neither the compiler nor a derive answers at `{tc_type_str(recv_tid)}`")
-        }
-        DerivedMember.FromJson => {
-            cg_record_incomplete(node, "typecheck recorded this method call as a derived from_json, which is called on the type")
-        }
+// Serialize's to_json on a value, dotted or through a bound. The compiler answers it for a type
+// in the closed list of §3.6.2; a struct or enum runs its written Serialize where one holds,
+// else its derive. Deserialize's from_json is called on the type, so a record of it on a value
+// is a wrong record.
+fn cc_json_method_call(node: Int, obj: Int, recv_tid: Int, decl: Int) -> Int ! Diag.Report {
+    if !tc_decl_is_json_trait_method(decl, derive_serialize) {
+        cg_record_disagrees(node, "typecheck recorded `{node_name(decl)}`, which is called on a type, for this call on a value")
+        return -1
     }
+    cc_check_reach(node, LowerArm.DerivedMethod)
+    if tc_builtin_to_json(recv_tid) { return cc_builtin_to_json(node, obj, recv_tid) }
+    if tc_written_impl_holds(recv_tid, derive_serialize, method_to_json) {
+        let hand = cg_call_written_method_fn(node, recv_tid, derive_serialize, method_to_json)
+        if hand == "" { return -1 }
+        return cc_build_call(node, hand, obj, CallForm.Declared, false)
+    }
+    if tc_tid_base_derives(recv_tid, derive_serialize) { return cc_build_call(node, c_derived_method_symbol(recv_tid, method_to_json), obj, CallForm.Declared, false) }
+    cg_record_incomplete(node, "typecheck recorded Serialize's to_json for this call, which neither the compiler, a written impl nor a derive answers at `{tc_type_str(recv_tid)}`")
     -1
-}
-
-// The static twin of cc_derived_member_call: a derived from_json is called on the type,
-// not on a value, and has no impl block for the static rungs above to find. No receiver
-// names the instance, so the type the call builds does: the ok arm of its Result, which
-// mono has made concrete for a generic declaration.
-fn cc_derived_static_symbol(node: Int, owner: Str, method: Str) -> Str ! Diag.Report {
-    if method != "from_json" { return "" }
-    let tid = tc_owner_tid(owner)
-    if tid < 0 { return "" }
-    cc_derived_from_json_symbol(tc_tid_decl_node(tid), tid_of_node(node))
 }
 
 // The from_json that `decl` derives and that answers the Result `res`, which the call and
@@ -7076,8 +7082,8 @@ fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
         LowerArm.ModuleCall => k == CallReach.Fn || k == CallReach.LetValue || k == CallReach.Variant
         LowerArm.OpWrapper => k == CallReach.HandleOp
         LowerArm.NamespaceCall => k == CallReach.HandleOp || k == CallReach.Builtin
-        LowerArm.StaticCall => k == CallReach.Fn || k == CallReach.Variant || k == CallReach.Builtin || k == CallReach.Derived || k == CallReach.BuiltinMethod
-        LowerArm.TparamCall => k == CallReach.TraitBound || k == CallReach.Derived
+        LowerArm.StaticCall => k == CallReach.Fn || k == CallReach.Variant || k == CallReach.Builtin || k == CallReach.BuiltinMethod
+        LowerArm.TparamCall => k == CallReach.TraitBound
         LowerArm.TraitQualified => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinMethod
         LowerArm.UserPerform => k == CallReach.UserOp
         LowerArm.DefaultPerform => k == CallReach.DefaultOp
@@ -7086,10 +7092,10 @@ fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
         // A built-in method of the closed surface runs the std impl that implements it.
         LowerArm.StdImplMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinRecvImpl || k == CallReach.BuiltinMethod
         LowerArm.ImplDecl => k == CallReach.Fn
-        LowerArm.ImplFallback => k == CallReach.BuiltinMethod || k == CallReach.Derived || k == CallReach.Fn || k == CallReach.Value
-        // A derive answers a std trait method as an impl would, dotted, through a bound, or for
-        // a member no trait declares.
-        LowerArm.DerivedMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.Derived
+        LowerArm.ImplFallback => k == CallReach.BuiltinMethod || k == CallReach.Fn || k == CallReach.Value
+        // A derive answers a std trait method or a JSON trait's method as an impl would, dotted
+        // or through a bound.
+        LowerArm.DerivedMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound
         LowerArm.ClosureCall => k == CallReach.Value || k == CallReach.LetValue
         LowerArm.FreeCall => k == CallReach.Fn
         LowerArm.BuiltinFree => k == CallReach.Builtin
