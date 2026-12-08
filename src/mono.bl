@@ -39,7 +39,7 @@ import typecheck.{
     tc_tid_child, tc_tid_child_count, tc_binder_record,
     tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
     tc_tid_is_no_info, tc_tid_list_elem, tc_tid_name, tc_type_name_shown, tc_tid_resolved, tc_tid_struct, tc_type_str,
-    tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows,
+    tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows, tc_type_derives_member, DerivedMember,
     tc_void_tid, tc_requires_preds_of, tc_ensures_preds_of, tc_source_text, tc_module_display_name,
 }
 import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name}
@@ -1002,15 +1002,16 @@ fn register_type_instance(tid: Int) ! Diag.Report {
 }
 
 // The third field says whether the trait's rule holds only through the written impl. A derived
-// Hash meets the rule of Hash too, so that rule says nothing of the written impl.
+// Hash meets the rule of Hash too, so that rule says nothing of the written impl. Deserialize is
+// not here: register_field_from_json registers it only where a derived from_json reads it.
 fn operator_methods() -> List[(Str, Str, Bool)] {
-    [("Eq", "eq", true), ("Ord", "cmp", true), ("Clone", "clone", true), ("Display", "fmt", true), ("Hash", "hash", false), ("Debug", "debug", true)]
+    [("Eq", "eq", true), ("Ord", "cmp", true), ("Clone", "clone", true), ("Display", "fmt", true), ("Hash", "hash", false), ("Debug", "debug", true), ("Serialize", "to_json", true)]
 }
 
-// `==`, `<`, a range's clone, an interpolation hole, a Map key and a debug text (a derived
-// field, a container part, a side of a failed assert_eq) reach a written Eq, Ord, Clone,
-// Display, Hash or Debug impl with no call node to discover it by, so an instance of the type
-// registers the impl's method itself.
+// `==`, `<`, a range's clone, an interpolation hole, a Map key, a debug text (a derived
+// field, a container part, a side of a failed assert_eq) and a derived to_json field reach a
+// written Eq, Ord, Clone, Display, Hash, Debug or Serialize impl with no call node
+// to discover it by, so an instance of the type registers the impl's method itself.
 fn register_operator_methods(td: Int, ct: Int) {
     for pair in operator_methods() {
         register_method_where_it_holds(td, ct, pair.0, pair.1, pair.2)
@@ -1033,6 +1034,37 @@ fn register_method_where_it_holds(td: Int, ct: Int, trait_name: Str, method: Str
 fn impl_method_holds(ct: Int, trait_name: Str, method: Str, rule_means_written: Bool) -> Bool {
     if tc_written_impl_holds(ct, trait_name, method) { return true }
     rule_means_written && tc_trait_has_need_rule(trait_name) && tc_instance_has_trait(ct, trait_name)
+}
+
+// A derived from_json reads each field through the written from_json of the field's type, with
+// no call node to discover it by. Only a derived reader registers it: a written from_json at an
+// instance that nothing decodes need not compile, as a bound call in its body may have no body
+// to call there.
+fn register_field_from_json(owner: Int, binds: Map[Str, Int]) {
+    if owner < 0 || !tc_type_derives_member(owner, DerivedMember.FromJson) { return }
+    for ftid in tc_declared_field_tids(owner) {
+        register_from_json_in(canon_tid(substitute_typevar_tid(tc_tid_resolved(ftid), binds)))
+    }
+}
+
+// The type and each type in its arguments: a field of Option[Box[T]] or Map[Str, Box[T]] reads
+// Box[T] through the container's derived reader.
+fn register_from_json_in(tid: Int) {
+    let td = tc_tid_decl_node(tid)
+    if td >= 0 {
+        if decl_check.walking >= 0 {
+            for m in poly_methods.by_recv.get(poly_user_key(td, "Deserialize.from_json")) ?? [] {
+                register_poly_method(m, type_args_of(tid))
+            }
+        } else if !tid_is_open(tid) {
+            register_method_where_it_holds(td, tid, "Deserialize", "from_json", true)
+        }
+    }
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        register_from_json_in(tc_tid_child(tid, i))
+        i = i + 1
+    }
 }
 
 // Walks the body and the items. A with-item reaches the enter and exit of its type's
@@ -1842,6 +1874,7 @@ fn walk_for_in(ctx: Int, node: Int) ! Diag.Report {
 
 fn walk_type_def(ctx: Int, node: Int) ! Diag.Report {
     if ctx >= 0 { judge_declared_field_ptrs(ctx, node) }
+    register_field_from_json(if ctx >= 0 { mono_table.get(ctx).unwrap().inst_tid } else { tc_decl_tid(node) }, ctx_binds(ctx))
     walk_sl(ctx, node_fields(node))
     walk_sl(ctx, node_handlers(node))
     walk2(ctx, node_condition(node), node_value(node))
@@ -2052,6 +2085,7 @@ fn walk_decl_body(decl: Int) ! Diag.Report {
 fn walk_type_decl(td: Int) ! Diag.Report {
     decl_check.walking = td
     type_insts_done = Map()
+    register_field_from_json(tc_decl_tid(td), ROOT_BINDS)
     let declared = tc_declared_field_tids(tc_decl_tid(td))
     let mut slot = 0
     let fields_sl = node_fields(td)

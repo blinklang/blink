@@ -71,8 +71,10 @@ let derive_ord = "Ord"
 let derive_debug = "Debug"
 let derive_hash = "Hash"
 let derive_clone = "Clone"
-let derive_serialize = "Serialize"
-let derive_deserialize = "Deserialize"
+pub let derive_serialize = "Serialize"
+pub let derive_deserialize = "Deserialize"
+pub let method_to_json = "to_json"
+pub let method_from_json = "from_json"
 
 // The methods Eq and Hash name, which a written impl of either trait spells.
 let method_eq = "eq"
@@ -2363,7 +2365,7 @@ fn ser_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     if self_spelling == "" || !j.ok { return }
     let ret = spelling_or_ice(layout_of(j.tid, Position.Return), "JsonValue", arg)
     if ret == "" { return }
-    let symbol = c_derived_method_symbol(tid, "to_json")
+    let symbol = c_derived_method_symbol(tid, method_to_json)
     let params = ["{self_spelling} {self_param()}"]
     if !bodies {
         // The JsonValue is spelled first by this signature, so its typedef has to come out
@@ -2618,11 +2620,18 @@ fn ser_part(j: SerJson, ftid: Int, value: Int, path: Str, span: Int) -> SerPart 
     ser_refused()
 }
 
-// A nested type is built by its own derived to_json, so the body stays one call deep however
-// far the nesting goes.
+// A nested type is built by its own to_json, so the body stays one call deep however far the
+// nesting goes. A written Serialize is what the program said, so it is the method called where
+// it holds; the derived one answers otherwise.
 fn ser_nested_part(j: SerJson, ftid: Int, value: Int, path: Str, span: Int) -> SerPart ! Diag.Report {
+    if tc_written_impl_holds(ftid, derive_serialize, method_to_json) {
+        // "" is a stop cg_call_written_method_fn has reported.
+        let hand = cg_call_written_method_fn(span, ftid, derive_serialize, method_to_json)
+        if hand == "" { return ser_refused() }
+        return SerPart { pre: [], value: ir_call_direct(j.tid, span, j.spelling, hand, j.form, [value]), ok: true }
+    }
     if !nested_derive_callable(ftid, path, derive_serialize, span) { return ser_refused() }
-    let v = ir_call_direct(j.tid, span, j.spelling, c_derived_method_symbol(ftid, "to_json"), j.form, [value])
+    let v = ir_call_direct(j.tid, span, j.spelling, c_derived_method_symbol(ftid, method_to_json), j.form, [value])
     SerPart { pre: [], value: v, ok: true }
 }
 
@@ -2969,7 +2978,7 @@ fn de_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     let node = spelling_or_ice(layout_of(r.opt, Position.Param), "Option[JsonValue]", arg)
     if input == "" || node == "" { return }
     let ret = r.carrier.c_spelling
-    let entry = c_derived_method_symbol(tid, "from_json")
+    let entry = c_derived_method_symbol(tid, method_from_json)
     let reader = c_derived_method_symbol(tid, "from_json_node")
     let entry_params = ["{input} {de_input_param()}"]
     let reader_params = ["{node} {de_node_param()}"]
@@ -3114,6 +3123,12 @@ fn de_ok(r: DeReader, value: Int, span: Int) -> Int ! Diag.Report {
 // The value of `call`, a read that answers Result[vtid, JsonError]. An Err is passed up
 // with the steps of `what` on its path.
 fn de_try(r: DeReader, what: DeSubject, vtid: Int, call: Int, span: Int) -> DeRead ! Diag.Report {
+    de_try_from(r, what, vtid, call, false, span)
+}
+
+// de_try for a call whose Err is in the form a program's from_json gives, `by_program`, or in a
+// derived reader's own.
+fn de_try_from(r: DeReader, what: DeSubject, vtid: Int, call: Int, by_program: Bool, span: Int) -> DeRead ! Diag.Report {
     if call < 0 { return de_refused() }
     let rtid = make_result_type(vtid, r.jerr)
     let _td = ensure_typedef_for(rtid)
@@ -3126,7 +3141,9 @@ fn de_try(r: DeReader, what: DeSubject, vtid: Int, call: Int, span: Int) -> DeRe
     let value = x_unbox_payload(vtid, span, de_result_ref(r, rtid, got, span), carrier_member_layout(rtid, Slot.Inner1),
         layout_of(vtid, Position.Local), de_ok_member)
     if err < 0 || value < 0 { return de_refused() }
-    let pass_up = de_err(r, what, err, span)
+    let own = if by_program { de_call(r, r.jerr, "derived_from_written", [err], span) } else { err }
+    if own < 0 { return de_refused() }
+    let pass_up = de_err(r, what, own, span)
     if pass_up < 0 { return de_refused() }
     let pre = [ir_let(rtid, span, rec.c_spelling, got, rec.slot_form, call), ir_if(span, failed, ir_block(span, [pass_up]), -1)]
     DeRead { pre: pre, value: value, ok: true }
@@ -3205,8 +3222,11 @@ fn de_read_nested(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
         derive_ice(span, "{de_subject_code(what)} has a type with no unambiguous declaration to read through")
         return de_refused()
     }
-    // No program can write a Deserialize impl by hand yet, so a type without the derive
-    // is one check should have refused.
+    // A written Deserialize is what the program said, so it is the method called where it
+    // holds; the derived one answers otherwise.
+    if tc_written_impl_holds(ftid, derive_deserialize, method_from_json) {
+        return de_read_written(r, ftid, node, what, span)
+    }
     if !has_str(derive_names(fdecl), derive_deserialize) {
         derive_ice(span, "{de_subject_code(what)} has the type `{node_name(fdecl)}`, which does not derive Deserialize; check should have refused it")
         return de_refused()
@@ -3222,6 +3242,20 @@ fn de_read_nested(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int)
     let call = ir_call_direct(rtid, span, rec.c_spelling, c_derived_method_symbol(ftid, "from_json_node"),
         rec.slot_form, [de_node_ref(r, node, span)])
     de_try(r, what, ftid, call, span)
+}
+
+// A field type with a written from_json reads the node's value, `null` for none, and its
+// error gains the steps above it as a derived reader's does.
+fn de_read_written(r: DeReader, ftid: Int, node: Str, what: DeSubject, span: Int) -> DeRead ! Diag.Report {
+    // "" is a stop cg_call_written_method_fn has reported.
+    let hand = cg_call_written_method_fn(span, ftid, derive_deserialize, method_from_json)
+    if hand == "" { return de_refused() }
+    let value = de_call(r, r.jv, "derived_value_of", [de_node_ref(r, node, span)], span)
+    if value < 0 { return de_refused() }
+    let rtid = make_result_type(ftid, r.jerr)
+    let rec = layout_of(rtid, Position.Return)
+    if spelling_or_ice(rec, "the Result from_json answers", span) == "" { return de_refused() }
+    de_try_from(r, what, ftid, ir_call_direct(rtid, span, rec.c_spelling, hand, rec.slot_form, [value]), true, span)
 }
 
 // An option reads `null` as None and any other value as the payload's read in Some

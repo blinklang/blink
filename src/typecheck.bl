@@ -20311,7 +20311,7 @@ fn tc_json_fact(tid: Int, tr: Str) -> Int {
         TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Str | TyKind.Char => 1
         TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.F32 => 1
         TyKind.List | TyKind.Option | TyKind.Result => tc_json_parts_fact(t, tr)
-        TyKind.Struct | TyKind.Enum => tc_derive_only_fact(t, tr)
+        TyKind.Struct | TyKind.Enum => tc_json_user_type_fact(t, tr)
         TyKind.Typevar => tc_rigid_typevar_fact(t, tr)
         TyKind.Unknown => 0
         // Never keeps its prelude impls (§3.2): it writes, as it holds no value, and reads nothing.
@@ -20319,6 +20319,18 @@ fn tc_json_fact(tid: Int, tr: Str) -> Int {
         TyKind.U64 | TyKind.Bytes | TyKind.Range | TyKind.Map | TyKind.Set | TyKind.Tuple => -1
         TyKind.Void | TyKind.Fn | TyKind.Iterator | TyKind.Handle | TyKind.Channel | TyKind.Ptr | TyKind.Handler | TyKind.Effect | TyKind.TraitContext => -1
         TyKind.StringBuilder | TyKind.Template | TyKind.FfiScope | TyKind.Raw => -1
+    }
+}
+
+// A struct or enum has the impl it derives at its arguments, or one written for it whose
+// bounds hold at them.
+fn tc_json_user_type_fact(t: Int, tr: Str) -> Int {
+    let derived = tc_derive_only_fact(t, tr)
+    if derived == 1 { return 1 }
+    let base = if type_kind(t) == TyKind.Struct { tc_struct_base_tid(t) } else { tc_enum_base_tid(t) }
+    match tc_hand_impl_need(t, base, tr, tc_json_trait_method(tr), []) {
+        Some(need) => if need.len() == 0 { 1 } else { -1 }
+        None => derived
     }
 }
 
@@ -22694,8 +22706,9 @@ fn tc_check_trait_sig_ann(ann: Int, tr: Int, trait_name: Str, mname: Str, m: Int
     if name == "Fn" { tc_check_trait_sig_ann(node_type_ann(ann), tr, trait_name, mname, m) }
 }
 
-// The arithmetic traits, Serialize, Deserialize and Iterator have no trait declaration, and a
-// bound, an operator, a derive or a type reads them by name.
+// The traits the compiler reads by name whether or not a declaration of them is loaded: the
+// arithmetic traits and Iterator have none, and std.json declares Serialize and Deserialize,
+// which a program loads only when it names them.
 fn tc_undeclared_trait_names() -> List[Str] {
     ["From", "TryFrom", "Into", "TryInto", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Serialize", "Deserialize", "Iterator"]
 }
@@ -22705,7 +22718,7 @@ fn tc_prelude_trait_names(traits_sl: Int) -> List[Str] {
     let mut i = 0
     while i < sublist_length(traits_sl) {
         let tr = sublist_get(traits_sl, i)
-        if tc_prelude_modules.contains_key(node_module(tr)) { names.push(node_name(tr)) }
+        if tc_trait_decl_is_prelude(tr) { names.push(node_name(tr)) }
         i = i + 1
     }
     names
@@ -22718,7 +22731,7 @@ fn tc_prelude_pub_trait_names(traits_sl: Int) -> List[Str] {
     let mut i = 0
     while i < sublist_length(traits_sl) {
         let tr = sublist_get(traits_sl, i)
-        if tc_prelude_modules.contains_key(node_module(tr)) && node_is_pub(tr) == 1 { names.push(node_name(tr)) }
+        if tc_trait_decl_is_prelude(tr) && node_is_pub(tr) == 1 { names.push(node_name(tr)) }
         i = i + 1
     }
     names
@@ -22744,7 +22757,7 @@ fn tc_file_trait_keys(traits_sl: Int, prelude_traits: List[Str]) {
         let tr = sublist_get(traits_sl, i)
         let name = node_name(tr)
         let m = node_module(tr)
-        if !tc_prelude_modules.contains_key(m) {
+        if !tc_trait_decl_is_prelude(tr) {
             if compiler_known.contains(name) || prelude_traits.contains(name) { shared.insert(name, 1) }
             match first_module.get(name) {
                 Some(seen) => if seen != m { shared.insert(name, 1) }
@@ -22757,7 +22770,7 @@ fn tc_file_trait_keys(traits_sl: Int, prelude_traits: List[Str]) {
     while i < sublist_length(traits_sl) {
         let tr = sublist_get(traits_sl, i)
         let name = node_name(tr)
-        let key = if tc_prelude_modules.contains_key(node_module(tr)) || !shared.contains_key(name) { name } else { "{name}@{node_module(tr)}" }
+        let key = if tc_trait_decl_is_prelude(tr) || !shared.contains_key(name) { name } else { "{name}@{node_module(tr)}" }
         tc_trait_node_idx.insert(key, tr)
         i = i + 1
     }
@@ -22766,9 +22779,23 @@ fn tc_file_trait_keys(traits_sl: Int, prelude_traits: List[Str]) {
 // The identity of a trait declaration, once tc_file_trait_keys has filed it.
 fn tc_trait_key_of(tr: Int) -> Str {
     let name = node_name(tr)
-    if tc_prelude_modules.contains_key(node_module(tr)) { return name }
+    if tc_trait_decl_is_prelude(tr) { return name }
     if (tc_trait_node_idx.get(name) ?? -1) == tr { return name }
     "{name}@{node_module(tr)}"
+}
+
+// A trait of the prelude (sections/07 §10.6): one a prelude module declares, or the std
+// declaration of a compiler-known trait that sits beside the types its methods name, as
+// Serialize in std.json, so that a program with no use for it does not load that module.
+fn tc_trait_decl_is_prelude(tr: Int) -> Bool ! State {
+    if tc_prelude_modules.contains_key(node_module(tr)) { return true }
+    tc_is_std_json_trait(node_name(tr), node_module(tr))
+}
+
+// The compiler-known traits that std declares outside the prelude modules. A user module never
+// has the key std_json: tc_module_key_for_path gives a user module named std_x another key.
+fn tc_is_std_json_trait(name: Str, module: Str) -> Bool {
+    module == "std_json" && tc_json_trait_method(name) != ""
 }
 
 // The name a trait was declared under, as a help line writes it.
@@ -23292,7 +23319,7 @@ fn tc_derive_fix_imports(trs: List[Str], tname: Str) -> Str {
 fn tc_trait_is_compiler_known(key: Str) -> Bool {
     if tc_undeclared_trait_names().contains(key) { return true }
     let d = tc_trait_node_idx.get(key) ?? -1
-    d != -1 && tc_prelude_modules.contains_key(node_module(d))
+    d != -1 && tc_trait_decl_is_prelude(d)
 }
 
 // The trait a bound, a where-bound or a supertrait clause names, read in the file that
@@ -25165,12 +25192,6 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_drop_impls_on_poisoned_aliases(program)
     tc_drop_unprovided_closeable_impls(program)
 
-    // @derive(Serialize) and @derive(Deserialize) require every field's type to be
-    // written by the generated to_json and read by from_json (spec §3.6.2/§3.6.6
-    // NonDerivableTrait, E1401).
-    tc_check_derive_fields("Serialize")
-    tc_check_derive_fields("Deserialize")
-
     // Register all function signatures
     let fns_sl = node_params(program)
     if fns_sl != -1 {
@@ -25303,7 +25324,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         let mut i = 0
         while i < sublist_length(traits_sl) {
             let tr = sublist_get(traits_sl, i)
-            let in_prelude = tc_prelude_modules.contains_key(node_module(tr))
+            let in_prelude = tc_trait_decl_is_prelude(tr)
             if tc_reject_reserved_decl_name(tr, "trait") {
                 i = i + 1
                 continue
@@ -25388,10 +25409,13 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_judge_pending_keys()
 
     // @derive(Hash/Eq/Ord) requires every field's type to implement that trait
-    // (spec §3.6.6 NonDerivableTrait, E1401), and @derive(Debug) every field's type to have
-    // Debug (E0520). After the impl registrations, because a field type may implement the
-    // trait by hand.
+    // (spec §3.6.6 NonDerivableTrait, E1401), @derive(Serialize/Deserialize) every field's type
+    // to be one the generated to_json writes and from_json reads (§3.6.2), and @derive(Debug)
+    // every field's type to have Debug (E0520). After the impl registrations, because a field
+    // type may implement the trait by hand.
     tc_check_derive_hash_eq_ord()
+    tc_check_derive_fields("Serialize")
+    tc_check_derive_fields("Deserialize")
     tc_check_derive_fields("Debug")
 
     // The signatures of the namespace intrinsics codegen emits directly.
@@ -28399,6 +28423,8 @@ fn is_filtered_for_module(name: Str, source_mod: Str, consuming_mod: Str) -> Boo
     // A prelude module's types and traits are in every module's scope (section 10.6), so an
     // import of that module cannot narrow them to a selection. Its free functions still need one.
     if tc_prelude_modules.contains_key(source_mod) && !tc_prelude_free_fn.contains_key(name) { return false }
+    // So are the prelude traits std declares beside the types their methods name.
+    if tc_is_std_json_trait(name, source_mod) { return false }
     // A whole-module import binds only the qualifier, so an imported module's bare name is in
     // scope just when one of the file's selections of that module names it.
     if module_imports_of(consuming_mod, source_mod).len() > 0 {
@@ -36096,7 +36122,7 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
             // `x.name()` on a built-in type finds the built-in method before a prelude trait
             // that restates it, such as `SetPure`'s `contains`, so that trait is no owner there.
             let tr = tc_trait_node_idx.get(key) ?? -1
-            let restated = tr != -1 && tc_prelude_modules.contains_key(node_module(tr))
+            let restated = tr != -1 && tc_trait_decl_is_prelude(tr)
             let hidden = !user_kind && !sealed && key != std_tr && restated && out.len() > 0
             if takes && !hidden && !tc_self_owner_listed(out, key) {
                 out.push(SelfMethodOwner { key: key, sealed: sealed })
@@ -36117,7 +36143,7 @@ fn tc_owner_gets_trait_line(o: SelfMethodOwner) -> Bool {
 fn tc_trait_nameable_here(key: Str) -> Bool {
     if key.contains("@") { return false }
     let tr = tc_trait_node_idx.get(key) ?? -1
-    if tr == -1 || tc_prelude_modules.contains_key(node_module(tr)) { return true }
+    if tr == -1 || tc_trait_decl_is_prelude(tr) { return true }
     is_builtin_name(key) != 0 || nr_bare_name_in_scope_here(key, nr_current_module) != 0
 }
 
@@ -37199,9 +37225,16 @@ fn nr_check_supertrait_ref(sup: Int) ! TypeCheck.Resolve, Diag.Report {
 }
 
 // A name no trait declares, or a compiler-known trait with no declaration, has nothing to import.
+// A compiler-known trait has nothing to import, except Serialize and Deserialize once std.json
+// is loaded: an import of them binds that declaration, and is used where a bound names it.
+fn tc_trait_has_nothing_to_import(name: Str) -> Bool {
+    if !tc_undeclared_trait_names().contains(name) { return false }
+    tc_json_trait_method(name) == "" || !tc_trait_node_idx.contains_key(name)
+}
+
 fn nr_check_declared_trait_ref(written: Str, trait_id: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
     if is_trait_name(trait_id) == 0 { return }
-    if tc_undeclared_trait_names().contains(trait_id) { return }
+    if tc_trait_has_nothing_to_import(trait_id) { return }
     if tc_core_alias_target(written, node_module(at)) != "" { return }
     nr_check_type_ref(written, at)
 }
@@ -37722,8 +37755,7 @@ fn nr_check_bound_args(bound: Int) ! TypeCheck.Resolve, Diag.Report {
         diag_error_at("TraitContract", TRAIT_CONTRACT_904, "trait `{written}` is not defined", bound, "check the trait name or define `trait {strip_module_qualifier(written)} \{ ... }`")
         return
     }
-    // A compiler-known trait with no declaration has nothing to import.
-    if !undeclared && tc_core_alias_target(written, node_module(bound)) == "" { nr_check_type_ref(written, bound) }
+    if !tc_trait_has_nothing_to_import(trait_name) && tc_core_alias_target(written, node_module(bound)) == "" { nr_check_type_ref(written, bound) }
     let args_sl = node_elements(bound)
     let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
     let want = tc_trait_tparam_count(trait_name)
@@ -41610,7 +41642,7 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
         diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous call: `{head}.{method}` is defined in multiple traits that bound type parameter `{head}` ({tc_traits_shown(owners.join(" and "))})", node, "use an impl-qualified call to choose one: {lines.join(" or ")}")
         return Some(tc_error_recovery_tid())
     }
-    if found < 0 && method == "from_json" && tc_pipe_has(traits, "Deserialize") != 0 {
+    if (found < 0 || tc_owner_is_json_trait(owners, method)) && method == "from_json" && tc_pipe_has(traits, "Deserialize") != 0 {
         return Some(tc_derived_bound_from_json(node, head, tv))
     }
     if found < 0 { return Some(tc_report_tparam_head_member_unknown(node, head, method, traits)) }
@@ -42414,6 +42446,22 @@ fn tc_trait_method(tr: Str) -> Str {
         "Hash" => "hash"
         "Debug" => "debug"
         "Clone" => "clone"
+        _ => ""
+    }
+}
+
+// Whether the one trait of a bound that declares `method` is the prelude's Serialize or
+// Deserialize, whose call each instance answers with its derive, its written impl or the
+// compiler's own, so the call records the derived member, not the trait's method.
+fn tc_owner_is_json_trait(owners: List[Str], method: Str) -> Bool {
+    owners.len() == 1 && method != "" && tc_json_trait_method(owners.get(0).unwrap()) == method
+}
+
+// The method of each JSON trait: the one map from trait to method.
+fn tc_json_trait_method(tr: Str) -> Str {
+    match tr {
+        "Serialize" => "to_json"
+        "Deserialize" => "from_json"
         _ => ""
     }
 }
@@ -46136,7 +46184,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous method call: `.{method}` is defined in multiple traits that bound type parameter `{tv_name}` ({tc_traits_shown(owners.join(" and "))})", node, "use a qualified call to disambiguate, e.g. `Trait.{method}(receiver)`")
                     return tc_error_recovery_tid()
                 }
-                if found >= 0 {
+                if found >= 0 && !tc_owner_is_json_trait(owners, method) {
                     let tm = tc_tmsig_pool.get(found).unwrap()
                     // Each instance picks its impl by the trait that declares the method: the
                     // type may hold another trait of one spelling with a method of this name.

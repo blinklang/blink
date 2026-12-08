@@ -1,0 +1,328 @@
+import compile_test_helpers
+
+// Serialize and Deserialize are prelude traits (§10.6), so a program writes their impls by hand
+// with no import of the trait, and a hand impl counts wherever a derived one does: at a bound,
+// in json.encode and json.decode, and as a field of a derived type (§3.6.2).
+
+// Celsius encodes as a bare JSON number and refuses one below absolute zero, with no path of
+// its own, so a derived reader around it must put the field step in.
+fn celsius_src() -> Str {
+    #"import std.json
+import std.json.{JsonValue, JsonError}
+
+type Celsius { deg: Int }
+
+impl Serialize for Celsius {
+    fn to_json(self) -> JsonValue { JsonValue.Int(self.deg) }
+}
+
+impl Deserialize for Celsius {
+    fn from_json(json: JsonValue) -> Result[Celsius, JsonError] {
+        match json {
+            JsonValue.Int(n) => if n < -273 {
+                Err(JsonError { message: "below absolute zero", path: "" })
+            } else {
+                Ok(Celsius { deg: n })
+            }
+            _ => Err(JsonError { message: "expected a number", path: "" })
+        }
+    }
+}
+
+@derive(Serialize, Deserialize)
+type Reading { place: Str, temp: Celsius }
+
+@derive(Serialize)
+type Plain { n: Int }
+
+fn show[T: Serialize](x: T) -> Str { json.stringify(x.to_json()) }
+
+fn read[T: Deserialize](text: Str) -> Result[T, JsonError] { json.decode[T](text) }
+"#
+}
+
+fn run_with(main_body: Str, tag: Str) -> Str ! IO.Print, FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let r = compile_test_helpers.compile_and_run("{celsius_src()}\nfn main() \{\n{main_body}\n\}\n", tag)
+    if r.exit_code != 0 { io.println("exit {r.exit_code}\n{r.out}{r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    r.out
+}
+
+test "a hand Serialize impl needs no import of the trait and runs" {
+    let out = run_with(#"    io.println(json.stringify(Celsius { deg: 21 }.to_json()))"#, "hser_hand_to_json")
+    assert_eq(out, "21\n")
+}
+
+test "a hand Deserialize impl needs no import of the trait and runs" {
+    let out = run_with(#"    match Celsius.from_json(JsonValue.Int(5)) {
+        Ok(c) => io.println("ok {c.deg}")
+        Err(e) => io.println("err {e.message}")
+    }"#, "hser_hand_from_json")
+    assert_eq(out, "ok 5\n")
+}
+
+test "a hand impl and a derived impl both meet a T: Serialize bound" {
+    let out = run_with(#"    io.println(show(Celsius { deg: 7 }))
+    io.println(show(Plain { n: 3 }))"#, "hser_bound")
+    assert_eq(out, "7\n\{\"n\":3\}\n")
+}
+
+test "json.encode and json.decode take a hand impl type" {
+    let out = run_with(#"    io.println(json.encode(Celsius { deg: 12 }))
+    match json.decode[Celsius]("-40") {
+        Ok(c) => io.println("ok {c.deg}")
+        Err(e) => io.println("err {e.message}")
+    }
+    match read[Celsius]("-300") {
+        Ok(c) => io.println("ok {c.deg}")
+        Err(e) => io.println("err {e.message} path=[{e.path}]")
+    }"#, "hser_encode_decode")
+    assert_eq(out, "12\nok -40\nerr below absolute zero path=[]\n")
+}
+
+test "a hand impl type nests as a field of a derived type and round trips" {
+    let out = run_with(#"    let text = json.encode(Reading { place: "roof", temp: Celsius { deg: 18 } })
+    io.println(text)
+    match Reading.from_json(json.parse(text).unwrap()) {
+        Ok(r) => io.println("ok {r.place} {r.temp.deg}")
+        Err(e) => io.println("err {e.message}")
+    }"#, "hser_nested_round_trip")
+    assert_eq(out, "\{\"place\":\"roof\",\"temp\":18\}\nok roof 18\n")
+}
+
+test "a hand from_json error inside a derived reader gets the field step in its path" {
+    let out = run_with(#"    match json.decode[Reading]("\{\"place\":\"pit\",\"temp\":-500\}") {
+        Ok(r) => io.println("ok {r.temp.deg}")
+        Err(e) => io.println("err {e.message} path=[{e.path}]")
+    }
+    match json.decode[Reading]("\{\"place\":\"pit\",\"temp\":true\}") {
+        Ok(r) => io.println("ok {r.temp.deg}")
+        Err(e) => io.println("path=[{e.path}]")
+    }"#, "hser_nested_path")
+    assert(out.starts_with("err below absolute zero"), out)
+    assert(out.contains("path=[$.temp]\npath=[$.temp]\n"), out)
+}
+
+test "a to_json that returns the wrong type breaks the Serialize contract" {
+    let src = #"import std.json.{JsonValue}
+type P { n: Int }
+impl Serialize for P {
+    fn to_json(self) -> Str { "p" }
+}
+fn main() { }
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "hser_contract_to_json")
+    compile_test_helpers.expect_error(out, "TraitContractReturnMismatch", "a to_json returning Str is refused")
+    assert(!out.contains("is not defined"), out)
+}
+
+test "a from_json that returns the wrong type breaks the Deserialize contract" {
+    let src = #"import std.json.{JsonValue}
+type P { n: Int }
+impl Deserialize for P {
+    fn from_json(json: JsonValue) -> P { P { n: 1 } }
+}
+fn main() { }
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "hser_contract_from_json")
+    compile_test_helpers.expect_error(out, "TraitContractReturnMismatch", "a from_json returning P is refused")
+    assert(!out.contains("is not defined"), out)
+}
+
+test "a type with neither a derive nor an impl still fails a Serialize bound" {
+    let src = #"import std.json
+type Bare { n: Int }
+fn main() { io.println(json.encode(Bare { n: 1 })) }
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "hser_bare_bound")
+    compile_test_helpers.expect_error(out, "TraitBoundNotSatisfied", "a type with no Serialize fails the bound")
+}
+
+test "a field that cannot be serialized still names a hand impl as a fix" {
+    let src = #"@derive(Serialize)
+type H { f: fn(Int) -> Int }
+fn main() { }
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "hser_fn_field")
+    compile_test_helpers.expect_error(out, "NonDerivableTrait", "a fn field is refused")
+    compile_test_helpers.expect_contains(out, "or implement Serialize by hand", "the help names the hand impl")
+}
+
+test "an impl naming Serialize loads the trait with no other JSON use" {
+    let src = #"type P { n: Int }
+impl Serialize for P { }
+fn main() { }
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "hser_load_by_impl")
+    compile_test_helpers.expect_error(out, "TraitContractMissingMethod", "the impl is checked against the declared trait")
+    assert(!out.contains("is not defined"), out)
+}
+
+test "a bound naming Deserialize compiles with no other JSON use" {
+    let src = #"fn f[T: Deserialize](_x: T) -> Int { 1 }
+fn main() { io.println("{f(3)}") }
+"#
+    let r = compile_test_helpers.compile_and_run(src, "hser_load_by_bound")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "1\n")
+}
+
+// A generic hand impl compiles once per instance a derived field reaches, inside an option,
+// a list and a generic derived type too.
+fn box_src(main_body: Str) -> Str {
+    let head = #"import std.json
+import std.json.{JsonValue, JsonError}
+
+@derive(Serialize, Deserialize)
+type P { x: Int }
+
+type Box[T] { v: T }
+
+impl[T: Serialize] Serialize for Box[T] {
+    fn to_json(self) -> JsonValue { JsonValue.Array([self.v.to_json()]) }
+}
+"#
+    "{head}{main_body}"
+}
+
+test "a generic hand Serialize impl encodes as a derived field at each instance" {
+    let src = box_src(#"
+@derive(Serialize)
+type Holder { b: Box[Int], o: Option[Box[Str]], l: List[Box[Int]] }
+
+@derive(Serialize)
+type Gen[T] { g: Box[T] }
+
+fn main() {
+    io.println(json.encode(Holder { b: Box { v: 1 }, o: Some(Box { v: "s" }), l: [Box { v: 2 }] }))
+    io.println(json.encode(Gen { g: Box { v: 9 } }))
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "hser_box_encode")
+    if r.exit_code != 0 { io.println("exit {r.exit_code}\n{r.out}{r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "\{\"b\":[1],\"o\":[\"s\"],\"l\":[[2]]\}\n\{\"g\":[9]\}\n")
+}
+
+test "a generic hand Deserialize impl decodes as a derived field at each instance" {
+    let src = box_src(#"
+impl[T: Deserialize] Deserialize for Box[T] {
+    fn from_json(j: JsonValue) -> Result[Box[T], JsonError] {
+        match j {
+            JsonValue.Array(xs) => match T.from_json(xs.get(0) ?? JsonValue.Null) {
+                Ok(v) => Ok(Box { v: v })
+                Err(e) => Err(e)
+            }
+            _ => Err(JsonError { message: "expected a list", path: "" })
+        }
+    }
+}
+
+@derive(Serialize, Deserialize)
+type Holder { b: Box[P], o: Option[Box[P]], l: List[Box[P]] }
+
+@derive(Serialize, Deserialize)
+type Gen[T] { g: Box[T] }
+
+fn main() {
+    let text = json.encode(Holder { b: Box { v: P { x: 1 } }, o: Some(Box { v: P { x: 2 } }), l: [Box { v: P { x: 3 } }] })
+    io.println(text)
+    match json.decode[Holder](text) {
+        Ok(h) => io.println("ok {h.b.v.x} {h.l.len()}")
+        Err(e) => io.println("err {e.message}")
+    }
+    match json.decode[Holder]("\{\"b\":[\{\"x\":1\}],\"o\":null,\"l\":[5]\}") {
+        Ok(_) => io.println("ok")
+        Err(e) => io.println("path=[{e.path}]")
+    }
+    match json.decode[Holder]("\{\"b\":[\{\"x\":true\}],\"o\":null,\"l\":[]\}") {
+        Ok(_) => io.println("ok")
+        Err(e) => io.println("path=[{e.path}]")
+    }
+    match json.decode[Gen[P]]("\{\"g\":[\{\"x\":8\}]\}") {
+        Ok(g) => io.println("ok {g.g.v.x}")
+        Err(e) => io.println("err {e.message}")
+    }
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "hser_box_decode")
+    if r.exit_code != 0 { io.println("exit {r.exit_code}\n{r.out}{r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "\{\"b\":[\{\"x\":1\}],\"o\":[\{\"x\":2\}],\"l\":[[\{\"x\":3\}]]\}\nok 1 1\npath=[$.l[0]]\npath=[$.b.x]\nok 8\n")
+}
+
+test "a hand from_json error path written as a bare key is a step below the field" {
+    let src = #"import std.json
+import std.json.{JsonValue, JsonError}
+
+type Deg { n: Int }
+
+impl Deserialize for Deg {
+    fn from_json(_j: JsonValue) -> Result[Deg, JsonError] {
+        Err(JsonError { message: "bad", path: "n" })
+    }
+}
+
+@derive(Deserialize)
+type Reading { temp: Deg }
+
+fn main() {
+    match json.decode[Reading]("\{\"temp\":1\}") {
+        Ok(_) => io.println("ok")
+        Err(e) => io.println("path=[{e.path}]")
+    }
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "hser_bare_key_path")
+    if r.exit_code != 0 { io.println("exit {r.exit_code}\n{r.out}{r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "path=[$.temp.n]\n")
+}
+
+// A derived reader is the only use that compiles a generic hand from_json at an instance, so a
+// program that only encodes Box[Int] never compiles the decode body there.
+test "a generic hand Deserialize impl at an instance used only to encode compiles and runs" {
+    let src = box_src(#"
+impl[T: Deserialize] Deserialize for Box[T] {
+    fn from_json(j: JsonValue) -> Result[Box[T], JsonError] {
+        match j {
+            JsonValue.Array(xs) => match T.from_json(xs.get(0) ?? JsonValue.Null) {
+                Ok(v) => Ok(Box { v: v })
+                Err(e) => Err(e)
+            }
+            _ => Err(JsonError { message: "expected a list", path: "" })
+        }
+    }
+}
+
+@derive(Serialize)
+type Req { b: Box[Int] }
+
+fn main() {
+    io.println(json.encode(Req { b: Box { v: 3 } }))
+}
+"#)
+    let r = compile_test_helpers.compile_and_run(src, "hser_box_encode_only")
+    if r.exit_code != 0 { io.println("exit {r.exit_code}\n{r.out}{r.err_out}") }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "\{\"b\":[3]\}\n")
+}
+
+// An import of a prelude trait that a bound names is used, as an import of Clone is.
+test "an import of Serialize that a bound names draws no UnusedImport" {
+    let used = #"import std.json.{Serialize}
+
+fn f[T: Serialize](_x: T) -> Int { 1 }
+
+fn main() { io.println("{f(3)}") }
+"#
+    let out = compile_test_helpers.compile_and_capture(used, "hser_import_used")
+    if out.contains("UnusedImport") { io.println("FAIL: {out}") }
+    assert(!out.contains("UnusedImport"))
+    let unused = #"import std.json.{JsonError}
+
+fn main() { io.println("1") }
+"#
+    let control = compile_test_helpers.compile_and_capture(unused, "hser_import_unused")
+    assert(control.contains("UnusedImport"), control)
+}
