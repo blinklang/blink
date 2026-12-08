@@ -451,9 +451,12 @@ What mono does with the record:
   dispatch is receiver resolution, not binder solving, and stays.
 - A conversion left to the instance is matched against `conv_sides`. No impl
   or two impls is the user's error, as above. A record with no `conv_sides` is
-  an internal error. One gap stays: typecheck writes no record for a conversion
-  it settles with no binders (a built-in one, the identity), so a conversion
-  with no record at all is not an error yet.
+  an internal error. One gap stays: typecheck writes no binder record for a
+  conversion it settles with no binders (a built-in one, the identity). Mono
+  cannot tell that conversion from one whose record is missing, so a
+  conversion with no binder record is not an error yet. The call's own record
+  can tell them apart (kind `BuiltinMethod` for the identity, see "Static
+  conversions"), but mono does not read it yet.
 
 Two record writers were open to doubt. A later walk that moves a call to a
 method of another impl drops the earlier walk's `im` (`tc_record_own_binders`),
@@ -523,21 +526,27 @@ because lowering then reads a value.
 ### Kind and the arms of lowering
 
 `cc_check_reach` (`src/cg_call.bl`) maps each arm of the lowering ladder to
-the kinds it accepts (`lower_arm_allows`). Two arms need a note.
+the kinds it accepts (`lower_arm_allows`). Three arms need a note.
 
 - `OpWrapper`: an op that its std wrapper runs (`rand.int(..)`) is
   `HandleOp`. The head is the handle, not a module.
 - `ImplDecl`: a call that typecheck recorded at the method of the impl (a
   `with` resource's generated `Closeable.close(self)`) reaches a declaration,
   so its kind is `Fn`.
+- `Conversion`: a static conversion that runs no impl node typecheck saw
+  (`Int.from(i)`, `Cv.from(x)` through `T: Into[Cv]`, `T.from(u)` through
+  `T: From[U8]`). Lowering takes this arm from the recorded declaration, not
+  from the head's role, and it allows `TraitBound` (each instance picks) and
+  `BuiltinMethod` (the identity the compiler answers). See "Static
+  conversions" below.
 
 **`ImplFallback`.** Lowering takes this arm when the receiver type has no impl
 that holds the method. It then builds, in the order typecheck resolves:
 
 | Kind | What the arm builds | Why the kind is legal |
 |---|---|---|
-| `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `to_json`, an `Instant` runtime method | a built-in answer with no impl node |
-| `TraitBound` | `into` or `try_into` through an `Into` or `TryInto` bound, read from the target's `From` or `TryFrom` | the instance's own impl answers the bound |
+| `BuiltinMethod` | the sealed `Display` synthesis, a scalar `display`, `to_json`, an `Instant` runtime method, the static identity conversion (`Int.from(i)`) | a built-in answer with no impl node |
+| `TraitBound` | `into` or `try_into` through an `Into` or `TryInto` bound, read from the target's `From` or `TryFrom`; a static conversion left to the instance (`Cv.from(x)` through `T: Into[Cv]`, `T.from(u)`) | the instance's own impl answers the bound |
 | `Derived` | the compiler's `to_json` of a built-in type, through a bound | the member names the compiler's answer at that instance |
 | `Fn` | a nominal free fn named after the receiver's declared type | the call reaches that fn declaration |
 | `Value` | a struct field of a closure type, called as a method | the call runs the value the field holds |
@@ -671,11 +680,37 @@ asks `tc_std_trait_owns` at the receiver type, and builds the answer in a
 `match` over the id with no catch-all arm (lint L12). A `BuiltinMethod` call
 recorded at any other declaration is `CallRecordIncomplete`. A dotted
 `.into()` or `.try_into()` read from its target records `Into.into` or
-`TryInto.try_into` the same way; on a type parameter, which converts only
+`TryInto.try_into` the same way, and lowering takes the method and its trait from that
+declaration, not from the spelling; on a type parameter, which converts only
 through its `Into` bound, the kind is `TraitBound`, as for any bound call. A method named as a value
 (`xs.map(Clone.clone)`) has no call record yet: lowering looks up the trait's
 declaration of it by the trait and method names. `Display` and `Eq.ne` are
 still answered by name.
+
+Static conversions. A static conversion that runs no impl node typecheck saw
+records `From.from` or `TryFrom.try_from` as `lib/std/traits.bl` declares it:
+the identity (`Int.from(i)`, `Foo.from(foo)`, an alias head `N.from(i)`), which
+`sections/03c_protocols.md` gives every type as a compiler-provided impl, and a
+pick each instance makes (`Cv.from(x)` through `T: Into[Cv]`, `T.from(u)`
+through `T: From[U8]`). `tc_decl_conversion_trait` answers the trait from the
+declaration's trait block and module, so a program trait named `From` has
+none. The kind is `TraitBound` where the head is a type parameter or typecheck
+left the pick to the instance (it recorded `conv_sides`), and `BuiltinMethod`
+for the identity. The call gets no `builtin_method` row, since `tc_decl_of`
+reads a row before the declaration. A static conversion whose types settle on
+a written impl records that impl's method with kind `Fn` and never reaches the
+`Conversion` arm. The arm picks the impl at each instance from the node types
+with `tc_conversion_impl_for`, as typecheck does. With the agreement checks
+off, a missing declaration is `CallRecordIncomplete` where the head's arm
+takes the kind (the identity). A bound form with no declaration reaches the
+static-call arm, which does not take `TraitBound`, so it is
+`LoweringRecordDisagrees`. Another kind, an
+answer no conversion of the recorded trait gives, or a `BuiltinMethod` record
+whose pick is a written impl is `LoweringRecordDisagrees`. With them on, the
+spelling must name the recorded trait and the recorded `conv_sides` must be the
+node types at the instance. Matching a conversion's impl reads `conv_sides`,
+never `bound_args`: through `T: Into[Cv]` the bound's argument is the target,
+and a `From` impl's trait argument is the source.
 
 Owner order. Lowering finds the owner of a std trait method call at the
 receiver's instance type in one order, for the dotted call, the

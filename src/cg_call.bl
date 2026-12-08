@@ -29,7 +29,7 @@ import builtin_effects.{is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, builtin_enum_head_method_index, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_place_method_index, builtin_kind_head_method_index, builtin_head_method_named, builtin_recv_name, HeadOp}
 import typecheck.{
     TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_of, tc_builtin_fn_of, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
-    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
+    tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_decl_conversion_trait, tc_binder_record, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_type_derives_member, tc_derived_member, DerivedMember, tc_is_default_fill,
     DECL_NODE_AMBIGUOUS, tc_decl_is_trait_method,
     is_import_module_name, is_builtin_namespace, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
@@ -3707,7 +3707,9 @@ fn lower_declared_static_call(node: Int, owner: Str, method: Str) -> Int ! Diag.
     if builtin_enum_head_method_index(method).is_some() { return cc_row_index_missing(node) }
     let derived = cc_derived_static_symbol(node, owner, method)
     if derived != "" { return cc_build_call(node, derived, NO_RECEIVER, CallForm.Declared, false) }
-    if cc_is_conversion(method) { return cc_conversion_call(node, owner, method) }
+    // A conversion with no impl node records its trait's method; the name only tells that the
+    // record is missing.
+    if cc_is_conversion(method) { return cc_conversion_record_missing(node) }
     if cc_impls_declaring(owner, method) > 1 { return cc_static_impl_ambiguous(node, owner, method) }
     // As for an enum's head above, but below the impls a program declares: a built-in type's
     // head member reached with no row is a call typecheck did not record.
@@ -3769,7 +3771,7 @@ fn lower_tparam_static_call(node: Int) -> Int ! Diag.Report {
         None => {}
     }
     let trait_name = tc_call_trait(node) ?? ""
-    if tc_is_conversion_trait(trait_name) { return cc_conversion_call(node, tc_type_str(owner_tid), method) }
+    if tc_is_conversion_trait(trait_name) { return cc_conversion_record_missing(node) }
     let im = cc_impl_for(node, owner_tid, trait_name)
     if im == IMPL_REFUSED { return -1 }
     if im >= 0 && cc_method_index(im, method) >= 0 { return cc_impl_static_call(node, im, method) }
@@ -3928,23 +3930,87 @@ fn cc_trait_qualified_impl(owner: Str, method: Str) -> Int {
     -1
 }
 
-// A conversion typecheck recorded no declaration for: a From of a type to itself, which has
-// none, or one in a generic body whose types only this instance settles. The impl is the one
-// typecheck's own rule picks from the tids, so the two ends cannot choose differently.
-fn cc_conversion_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report {
+// The From or TryFrom method of lib/std/traits.bl a static conversion recorded, when it
+// recorded one: the identity, or a pick each instance makes. A conversion to an impl the
+// program wrote records that impl's method and is no conversion here.
+fn cc_recorded_conversion(node: Int) -> Option[Int] ! State {
+    match cc_recorded_decl_node(node) {
+        Some(d) => if tc_decl_conversion_trait(d).is_some() { Some(d) } else { None }
+        None => None
+    }
+}
+
+fn cc_conversion_record_missing(node: Int) -> Int ! Diag.Report {
+    cg_record_incomplete(node, "typecheck recorded no method for this conversion `{node_method(node)}`")
+    -1
+}
+
+// A conversion that runs no impl node typecheck saw: a From of a type to itself, which the
+// compiler gives, or one in a generic body whose types only this instance settles. The trait
+// comes from the recorded method, and the impl is the one typecheck's own rule picks from the
+// tids, so the two ends cannot choose differently.
+fn cc_conversion_call(node: Int, decl: Int) -> Int ! Diag.Report {
+    if !cc_record_reaches(node, LowerArm.Conversion) { return -1 }
+    let trait_name = match tc_decl_conversion_trait(decl) {
+        Some(t) => t
+        None => {
+            cg_record_disagrees(node, "typecheck recorded `{node_name(decl)}` for this conversion, which is no method of std From or TryFrom")
+            return -1
+        }
+    }
+    let method = node_name(decl)
+    let head = node_name(node_obj(node))
     let args = node_args(node)
     let given = if args == -1 { 0 } else { sublist_length(args) }
-    if given != 1 { return cc_ctor_arity_wrong(node, owner, method, 1, given) }
+    if given != 1 { return cc_ctor_arity_wrong(node, head, method, 1, given) }
     let arg = sublist_get(args, 0)
     let src_tid = tid_of_node(arg)
     let answer = tid_of_node(node)
     if src_tid < 0 || answer < 0 { return -1 }
-    let trait_name = tc_conversion_trait_of(method)
+    // One report per node: each check below reads what the one before it proved.
+    if !cc_check_conversion_spelling(node, decl, trait_name) { return -1 }
     let target = tc_conversion_target_of(trait_name, answer)
+    if target < 0 {
+        cg_record_disagrees(node, "typecheck recorded {trait_name}'s `{method}`, but the call answers `{tc_type_str(answer)}`, which no {trait_name} conversion answers")
+        return -1
+    }
+    if !cc_check_conversion_sides(node, src_tid, target) { return -1 }
     let im = tc_conversion_impl_for(trait_name, src_tid, target)
+    // The settled form with an impl records that impl, so only the identity is the compiler's.
+    if im >= 0 && tc_call_kind(node) == Some(CallReach.BuiltinMethod) {
+        cg_record_disagrees(node, "typecheck recorded this {trait_name} as the identity the compiler answers, but it converts `{tc_type_str(src_tid)}` to `{tc_type_str(target)}`")
+        return -1
+    }
     if im == CONVERSION_IS_IDENTITY { return lower_expr(arg) }
     if im >= 0 { return cc_impl_static_call(node, im, method) }
-    cc_conversion_not_declared(node, owner, method, tc_type_str(src_tid))
+    cc_conversion_not_declared(node, head, method, tc_type_str(src_tid))
+}
+
+// Under the agreement checks the spelling must name the method the record names. Unlike the
+// report-only spelling checks, a false answer stops the arm: the checks after it read what it proved.
+fn cc_check_conversion_spelling(node: Int, decl: Int, trait_name: Str) -> Bool ! Diag.Report {
+    if !compiler_gates.agreement_checks { return true }
+    let method = node_method(node)
+    let spelled = tc_conversion_trait_of(method)
+    if spelled != "" && tc_trait_method_decl(spelled, method) == decl { return true }
+    trace.log("blink.call-record", "disagree: conversion `{method}` at node {node}")
+    cg_record_disagrees(node, "the spelling `{method}` does not name the conversion `{trait_name}` typecheck recorded")
+    false
+}
+
+// Where typecheck left the pick to the instance it recorded both sides, and at this instance
+// they are the types the nodes have.
+fn cc_check_conversion_sides(node: Int, src_tid: Int, target: Int) -> Bool ! Diag.Report {
+    if !compiler_gates.agreement_checks { return true }
+    let sides = match tc_binder_record(node) {
+        Some(rec) => cc_in_instance(rec.conv_sides)
+        None => return true
+    }
+    if sides.len() != 2 { return true }
+    if tc_tid_same_type(sides.get(0).unwrap(), src_tid) && tc_tid_same_type(sides.get(1).unwrap(), target) { return true }
+    trace.log("blink.call-record", "disagree: conversion sides at node {node}")
+    cg_record_disagrees(node, "the conversion's recorded sides are not `{tc_type_str(src_tid)}` to `{tc_type_str(target)}` at this instance")
+    false
 }
 
 // A conversion no impl declares. Ambiguity and absence are different faults, and the one
@@ -4515,11 +4581,19 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
             lower_namespace_call(node, obj)
         }
         Receiver.TypeOwner => {
+            match cc_recorded_conversion(node) {
+                Some(d) => return cc_conversion_call(node, d)
+                None => {}
+            }
             // The kind, not the spelling, says whether a declared rung builds a variant or a fn.
             if !cc_static_record_reaches(node, obj) { return -1 }
             lower_static_call(node, obj)
         }
         Receiver.TypeParam => {
+            match cc_recorded_conversion(node) {
+                Some(d) => return cc_conversion_call(node, d)
+                None => {}
+            }
             cc_check_reach(node, LowerArm.TparamCall)
             lower_tparam_static_call(node)
         }
@@ -4599,7 +4673,7 @@ fn cc_receiver_is_type_param(obj: Int) -> Bool ! State {
 // from its target, or the trait method the compiler answers on this receiver.
 fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -> Int ! Diag.Report {
     cc_check_reach(node, LowerArm.BuiltinMethod)
-    if tc_decl_is_mirror_conversion(decl) { return cc_into_call(node, obj, recv_tid) }
+    if tc_decl_is_mirror_conversion(decl) { return cc_into_call(node, obj, recv_tid, decl) }
     match tc_std_trait_method_id(decl) {
         Some(id) => {
             if !tc_std_trait_owns(recv_tid, id) {
@@ -4617,17 +4691,26 @@ fn cc_lower_trait_method_record(node: Int, obj: Int, recv_tid: Int, decl: Int) -
 
 // The open std trait method the call's record names, or None.
 fn cc_recorded_std_trait(node: Int) -> Option[StdTraitMethod] ! State {
-    match tc_decl_of(node) {
-        Some(Decl.Node(decl)) => tc_std_trait_method_id(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => None
+    match cc_recorded_decl_node(node) {
+        Some(decl) => tc_std_trait_method_id(decl)
+        None => None
     }
 }
 
-// Whether the call's record names Into's `into` or TryInto's `try_into`.
-fn cc_records_mirror_conversion(node: Int) -> Bool ! State {
+// Into's `into` or TryInto's `try_into` when the call's record names one of them.
+fn cc_recorded_mirror_conversion(node: Int) -> Option[Int] ! State {
+    match cc_recorded_decl_node(node) {
+        Some(decl) => if tc_decl_is_mirror_conversion(decl) { Some(decl) } else { None }
+        None => None
+    }
+}
+
+// The declaration node the call's record names, read in tc_decl_of's order, so a row or a
+// constructor recorded first answers before it.
+fn cc_recorded_decl_node(node: Int) -> Option[Int] ! State {
     match tc_decl_of(node) {
-        Some(Decl.Node(decl)) => tc_decl_is_mirror_conversion(decl)
-        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => false
+        Some(Decl.Node(decl)) => Some(decl)
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => None
     }
 }
 
@@ -4835,7 +4918,10 @@ fn cc_impl_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, mname: 
         // resolves a struct/enum method call: a conversion through a bound read from its
         // target, then a derive-synthesized method. A function named after the receiver's type
         // is kind Fn, which cc_recorded_method_call builds from its declaration.
-        if cc_records_mirror_conversion(node) { return cc_into_call(node, obj, recv_tid) }
+        match cc_recorded_mirror_conversion(node) {
+            Some(decl) => { return cc_into_call(node, obj, recv_tid, decl) }
+            None => {}
+        }
         match cc_recorded_std_trait(node) {
             Some(id) => { return cc_derived_call(node, obj, recv_tid, id) }
             None => {}
@@ -7015,6 +7101,7 @@ type LowerArm {
     FreeCall
     VariantCall
     BuiltinFree
+    Conversion
 }
 
 fn lower_arm_name(arm: LowerArm) -> Str {
@@ -7037,6 +7124,7 @@ fn lower_arm_name(arm: LowerArm) -> Str {
         LowerArm.FreeCall => "fn call"
         LowerArm.VariantCall => "variant constructor"
         LowerArm.BuiltinFree => "built-in fn"
+        LowerArm.Conversion => "conversion with no impl node"
     }
 }
 
@@ -7063,6 +7151,8 @@ fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
         LowerArm.FreeCall => k == CallReach.Fn
         LowerArm.VariantCall => k == CallReach.Variant
         LowerArm.BuiltinFree => k == CallReach.Builtin
+        // Each instance picks a bound's conversion; the compiler answers a settled identity.
+        LowerArm.Conversion => k == CallReach.TraitBound || k == CallReach.BuiltinMethod
     }
 }
 
@@ -7277,19 +7367,24 @@ fn cc_impl_for(node: Int, recv_tid: Int, trait_name: Str) -> Int ! Diag.Report {
 // impl it runs is `impl From[Source] for Target`, owned by TARGET, which an owner search over
 // the receiver never finds. A type converts to itself with no impl, so that is the value.
 // `c.try_into()` runs `impl TryFrom[Source] for Target` the same way; its node's type is the
-// Result the target rides in.
-fn cc_into_call(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
-    let mname = node_method(node)
+// Result the target rides in. The recorded declaration, not the spelling, names the method.
+fn cc_into_call(node: Int, obj: Int, recv_tid: Int, decl: Int) -> Int ! Diag.Report {
+    let mname = node_name(decl)
+    if !cc_check_mirror_spelling(node, mname) { return -1 }
     let trait_name = tc_mirror_conversion_trait(mname)
     let method = tc_mirror_conversion_method(mname)
-    let target_tid = tc_conversion_target_of(trait_name, tid_of_node(node))
-    if target_tid < 0 { return -1 }
+    let answer = tid_of_node(node)
+    let target_tid = tc_conversion_target_of(trait_name, answer)
+    if target_tid < 0 {
+        cg_record_disagrees(node, "typecheck recorded `{mname}`, but the call answers `{tc_type_str(answer)}`, which no {trait_name} conversion answers")
+        return -1
+    }
     let im = tc_conversion_impl_for(trait_name, recv_tid, target_tid)
     if im == CONVERSION_IS_IDENTITY { return lower_expr(obj) }
     if im >= 0 {
-        let decl = cc_method_of(im, method)
-        if decl < 0 { return -1 }
-        let symbol = cc_call_symbol(node, decl, c_impl_method_name(im, method))
+        let impl_decl = cc_method_of(im, method)
+        if impl_decl < 0 { return -1 }
+        let symbol = cc_call_symbol(node, impl_decl, c_impl_method_name(im, method))
         if symbol == "" { return -1 }
         return cc_build_call(node, symbol, obj, CallForm.Declared, false)
     }
@@ -7297,6 +7392,15 @@ fn cc_into_call(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
         "`.{mname}()` has no `impl {trait_name}[{tc_type_str(recv_tid)}] for {tc_type_str(target_tid)}` to call", node,
         "typecheck must reject a conversion with no matching impl; this is a compiler bug")
     -1
+}
+
+fn cc_check_mirror_spelling(node: Int, mname: Str) -> Bool ! Diag.Report {
+    if !compiler_gates.agreement_checks { return true }
+    let method = node_method(node)
+    if method == mname { return true }
+    trace.log("blink.call-record", "disagree: mirror conversion `{method}` at node {node}")
+    cg_record_disagrees(node, "the spelling `{method}` does not name the conversion `{mname}` typecheck recorded")
+    false
 }
 
 fn cc_method_index(im: Int, mname: Str) -> Int {

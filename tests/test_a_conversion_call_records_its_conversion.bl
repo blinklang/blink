@@ -1,0 +1,402 @@
+// A conversion call that runs no impl the program wrote records what it runs. A call through a
+// bound (`Cv.from(x)` with `T: Into[Cv]`, `T.from(x)` with `T: From[U8]`) records the bound's
+// trait method, and each instance picks its impl or the identity. A conversion of a type to
+// itself (`Int.from(i)`, `Foo.from(foo)`) records From's own method with kind BuiltinMethod: the
+// compiler gives the reflexive impl. Lowering builds from the
+// record, not from the method spelling. Each row below plants another record or forgets it,
+// and shows what lowering then does.
+
+import lower_test_helpers.{probe, rhs_of, assert_ice_saying}
+import cg_expr.{lower_expr}
+import ast.{agreement_checks_read}
+import typecheck.{tc_call_kind, tc_call_reach_name, tc_decl_of, Decl, CallReach, tc_call_decl_plant, tc_call_decl_forget, tc_call_kind_plant, tc_trait_method_decl, tc_decl_conversion_trait, tc_binder_record_plant, BinderRecord}
+import layout.{tid_of_node}
+import cg_reg.{cg_reg_impl_of}
+import parser.{node_name}
+import diagnostics.{Diag}
+import compile_test_helpers
+import std.io
+
+fn assert_eq_text(label: Str, got: Str, want: Str) ! IO.Print {
+    if got != want { io.println("FAIL: {label}: got {got} want {want}") }
+    assert_eq(got, want)
+}
+
+fn src_conv() -> Str {
+    #"type Cv { n: Int }
+
+type Foo { a: Int }
+
+type N = Int
+
+impl[U] From[List[U]] for Cv {
+    fn from(xs: List[U]) -> Cv { Cv { n: xs.len() } }
+}
+
+impl[U] TryFrom[List[U]] for Cv {
+    fn try_from(ys: List[U]) -> Result[Cv, ConversionError] { Ok(Cv { n: ys.len() * 10 }) }
+}
+
+impl From[Foo] for Str {
+    fn from(fv: Foo) -> Str { "foo{fv.a}" }
+}
+
+fn conv[T: Into[Cv]](x: T) -> Int {
+    let c = Cv.from(x)
+    c.n
+}
+
+fn try_conv[T: TryInto[Cv]](tx: T) -> Int {
+    let t = Cv.try_from(tx)
+    t.unwrap().n
+}
+
+fn same[T: From[T]](sx: T) -> T {
+    let s1 = T.from(sx)
+    s1
+}
+
+fn wide[T: From[U8]](u: U8) -> T {
+    let w = T.from(u)
+    w
+}
+
+fn main() {
+    let i = 4
+    let f = 2.5
+    let s = "s"
+    let b = Bytes.from_str("ab")
+    let foo = Foo { a: 7 }
+    let i2 = Int.from(i)
+    let f2 = Float.from(f)
+    let s2 = Str.from(s)
+    let b2 = Bytes.from(b)
+    let foo2 = Foo.from(foo)
+    let n2 = N.from(i)
+    let real = Str.from(foo)
+    let wid: Int = wide(3.to_u8())
+    let tl = Cv.try_from([1])
+    let ci: Cv = [1, 2, 3].into()
+    io.println("{i2} {f2} {s2} {b2.len()} {foo2.a} {real} {wid} {n2}")
+    io.println("{conv([1, 2])} {try_conv(["s"])} {conv(Cv { n: 9 })} {tl.unwrap().n} {same(6)} {ci.n}")
+}
+"#
+}
+
+fn kind_at(node: Int) -> Str {
+    match tc_call_kind(node) {
+        Some(k) => tc_call_reach_name(k)
+        None => "none"
+    }
+}
+
+// A trait method decl is no method of an impl; an impl's own method is.
+fn decl_at(node: Int) -> Str ! State {
+    match tc_decl_of(node) {
+        Some(Decl.Node(d)) => if cg_reg_impl_of(d) >= 0 { "impl method {node_name(d)}" } else { "trait method {node_name(d)}" }
+        Some(Decl.Intrinsic(_)) => "Intrinsic"
+        Some(Decl.Binder(_)) => "Binder"
+        Some(Decl.Ctor(_)) => "Ctor"
+        Some(Decl.Row(_)) => "Row"
+        Some(Decl.HandleOp(_)) => "HandleOp"
+        Some(Decl.BuiltinFn(_)) => "BuiltinFn"
+        None => "none"
+    }
+}
+
+test "a conversion through a bound on its argument records the trait method the bound runs" {
+    with handler Diag {} {
+        let _ = probe("ccr_bound", src_conv())
+        let rows = [("c", "trait method from"), ("t", "trait method try_from")]
+        for r in rows {
+            let (local, want) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "TraitBound")
+            assert_eq_text("{local} decl", decl_at(call), want)
+        }
+    }
+}
+
+// The record a call through a type parameter's own bound already has, and the bound form's
+// record matches.
+test "a conversion through a type parameter head records the trait method of its bound" {
+    with handler Diag {} {
+        let _ = probe("ccr_tparam", src_conv())
+        for local in ["w", "s1"] {
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "TraitBound")
+            assert_eq_text("{local} decl", decl_at(call), "trait method from")
+        }
+    }
+}
+
+test "a conversion of a value to its own type records From's method the compiler answers" {
+    with handler Diag {} {
+        let _ = probe("ccr_identity", src_conv())
+        for local in ["i2", "f2", "s2", "b2", "foo2", "n2"] {
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "BuiltinMethod")
+            assert_eq_text("{local} decl", decl_at(call), "trait method from")
+        }
+    }
+}
+
+test "a conversion an impl declares still records the impl's method" {
+    with handler Diag {} {
+        let _ = probe("ccr_real", src_conv())
+        let rows = [("real", "impl method from"), ("tl", "impl method try_from")]
+        for r in rows {
+            let (local, want) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), "Fn")
+            assert_eq_text("{local} decl", decl_at(call), want)
+        }
+    }
+}
+
+test "each conversion form runs" {
+    let run = compile_test_helpers.compile_and_run(src_conv(), "ccr_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "4 2.5 s 2 7 foo7 3 4\n2 10 9 10 6 3\n")
+}
+
+// A trait of the program's own named From is no conversion of the compiler's: its method is
+// not From's of lib/std/traits.bl, so the call is a plain call through the bound.
+fn src_own_from() -> Str {
+    #"trait From[T] {
+    fn from(v: T) -> Self
+}
+
+type W { n: Int }
+
+impl From[Int] for W {
+    fn from(v: Int) -> W { W { n: v } }
+}
+
+fn mk[T: From[Int]](v: Int) -> T {
+    let m = T.from(v)
+    m
+}
+
+fn main() {
+    let w2: W = mk(4)
+    let i3 = Int.from(5)
+    io.println("{w2.n} {i3}")
+}
+"#
+}
+
+test "a static from of a program trait named From records that trait's method, which is no conversion" {
+    with handler Diag {} {
+        let _ = probe("ccr_own_from", src_own_from())
+        let call = rhs_of("m")
+        assert_eq_text("m kind", kind_at(call), "TraitBound")
+        assert_eq_text("m decl", decl_at(call), "trait method from")
+        assert_eq_text("m conversion trait", conversion_trait_at(call), "none")
+    }
+}
+
+fn conversion_trait_at(call: Int) -> Str ! State {
+    match tc_decl_of(call) {
+        Some(Decl.Node(d)) => tc_decl_conversion_trait(d) ?? "none"
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.Row(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => "no decl node"
+    }
+}
+
+test "a static identity beside a program trait named From still records std From's method" {
+    with handler Diag {} {
+        let _ = probe("ccr_own_from_identity", src_own_from())
+        let call = rhs_of("i3")
+        assert_eq_text("i3 kind", kind_at(call), "BuiltinMethod")
+        assert_eq_text("i3 conversion trait", conversion_trait_at(call), "From")
+    }
+}
+
+test "a static from on a type parameter with no bound is no conversion" {
+    compile_test_helpers.expect_compile_error(#"fn same2[T](x: T) -> T { T.from(x) }
+
+fn main() {
+    let v = same2(3)
+    io.println("{v}")
+}
+"#, "ccr_no_bound", "UnresolvedMethod")
+}
+
+test "a program trait named From runs its own impl through a bound" {
+    let run = compile_test_helpers.compile_and_run(src_own_from(), "ccr_own_from_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "4 5\n")
+}
+
+// A conversion whose source only a later line types is chosen when the body's types settle:
+// a type parameter's bound leaves the pick to each instance, and a written impl is the call's.
+fn src_deferred() -> Str {
+    #"type Cv { n: Int }
+
+impl[U] From[List[U]] for Cv {
+    fn from(xs: List[U]) -> Cv { Cv { n: xs.len() } }
+}
+
+impl From[Int] for Cv {
+    fn from(i: Int) -> Cv { Cv { n: i * 100 } }
+}
+
+fn conv[T: Into[Cv]](items: List[T]) -> Int {
+    let mut v = []
+    let mut total = 0
+    for k in 0..2 {
+        if k == 1 {
+            let dc = Cv.from(v.get(0).unwrap())
+            total = total + dc.n
+        }
+        v.push(items.get(0).unwrap())
+    }
+    total
+}
+
+fn main() {
+    let mut w = []
+    let mut t = 0
+    for k in 0..2 {
+        if k == 1 {
+            let dm = Cv.from(w.get(0).unwrap())
+            t = dm.n
+        }
+        w.push([1, 2, 3, 4])
+    }
+    io.println("{conv([[1, 2]])} {conv([7])} {t}")
+}
+"#
+}
+
+test "a conversion a later line types records the pick its settled types make" {
+    with handler Diag {} {
+        let _ = probe("ccr_deferred", src_deferred())
+        let rows = [("dc", "TraitBound", "trait method from"), ("dm", "Fn", "impl method from")]
+        for r in rows {
+            let (local, kind, decl) = r
+            let call = rhs_of(local)
+            assert_eq_text("{local} kind", kind_at(call), kind)
+            assert_eq_text("{local} decl", decl_at(call), decl)
+        }
+    }
+}
+
+test "a conversion a later line types runs the impl each instance picks" {
+    let run = compile_test_helpers.compile_and_run(src_deferred(), "ccr_deferred_run")
+    assert_eq(run.exit_code, 0)
+    assert_eq_text("output", run.out, "2 700 4\n")
+}
+
+// ── A record lowering does not build ───────────────────────────────────
+
+test "an identity conversion whose method was removed is an incomplete record with the switch off" {
+    with handler Diag {} {
+        for local in ["i2", "foo2", "n2"] {
+            let _ = probe("ccr_forgotten_{local}", src_conv())
+            agreement_checks_read("")
+            let call = rhs_of(local)
+            tc_call_decl_forget(call)
+            assert_ice_saying("{local} with no method", lower_expr(call), "CallRecordIncomplete", "recorded no method for this conversion")
+        }
+    }
+}
+
+test "a conversion to another type recorded as the compiler's identity disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("ccr_planted_identity", src_conv())
+        agreement_checks_read("")
+        let call = rhs_of("real")
+        tc_call_decl_plant(call, tc_trait_method_decl("From", "from"))
+        tc_call_kind_plant(call, CallReach.BuiltinMethod)
+        assert_ice_saying("Str.from(foo) recorded as the identity", lower_expr(call), "LoweringRecordDisagrees", "as the identity the compiler answers")
+    }
+}
+
+test "an identity conversion recorded as TryFrom's method disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("ccr_planted_try_from", src_conv())
+        agreement_checks_read("")
+        let call = rhs_of("i2")
+        tc_call_decl_plant(call, tc_trait_method_decl("TryFrom", "try_from"))
+        assert_ice_saying("Int.from(i) recorded as TryFrom.try_from", lower_expr(call), "LoweringRecordDisagrees", "which no TryFrom conversion answers")
+    }
+}
+
+test "an identity conversion recorded with a kind no conversion has disagrees with the switch off" {
+    with handler Diag {} {
+        let rows = [("Fn", CallReach.Fn), ("Builtin", CallReach.Builtin), ("TraitImpl", CallReach.TraitImpl)]
+        for r in rows {
+            let (name, kind) = r
+            let _ = probe("ccr_planted_kind_{name}", src_conv())
+            agreement_checks_read("")
+            let call = rhs_of("i2")
+            tc_call_kind_plant(call, kind)
+            assert_ice_saying("Int.from(i) recorded as {name}", lower_expr(call), "LoweringRecordDisagrees", "conversion with no impl node")
+        }
+    }
+}
+
+test "the spelling check finds the trait the record names" {
+    with handler Diag {} {
+        let _ = probe("ccr_spelling_agrees", src_conv())
+        agreement_checks_read("1")
+        // Each check of the arm stops it, so an answer shows they all agreed. The argument's
+        // own read may still report: a probe lowers the call outside its function.
+        for local in ["i2", "foo2", "n2"] {
+            let got = lower_expr(rhs_of(local))
+            if got < 0 { io.println("FAIL: {local} with the checks on answered {got}") }
+            assert(got >= 0)
+        }
+        let _ = probe("ccr_spelling_disagrees", src_conv())
+        agreement_checks_read("1")
+        let call = rhs_of("i2")
+        tc_call_decl_plant(call, tc_trait_method_decl("TryFrom", "try_from"))
+        assert_ice_saying("Int.from(i) recorded as TryFrom.try_from", lower_expr(call), "LoweringRecordDisagrees", "does not name the conversion `TryFrom`")
+        agreement_checks_read("")
+    }
+}
+
+// The dotted form reads its target from the call: the recorded mirror method, not the
+// spelling, names the trait.
+test "a dotted conversion records Into's method" {
+    with handler Diag {} {
+        let _ = probe("ccr_into", src_conv())
+        let call = rhs_of("ci")
+        assert_eq_text("ci kind", kind_at(call), "BuiltinMethod")
+        assert_eq_text("ci decl", decl_at(call), "trait method into")
+    }
+}
+
+test "a dotted conversion recorded as TryInto's method disagrees with the switch off" {
+    with handler Diag {} {
+        let _ = probe("ccr_into_planted", src_conv())
+        agreement_checks_read("")
+        let call = rhs_of("ci")
+        tc_call_decl_plant(call, tc_trait_method_decl("TryInto", "try_into"))
+        assert_ice_saying("into recorded as TryInto.try_into", lower_expr(call), "LoweringRecordDisagrees", "which no TryFrom conversion answers")
+    }
+}
+
+test "the spelling check finds the dotted conversion the record names" {
+    with handler Diag {} {
+        let _ = probe("ccr_into_spelling", src_conv())
+        agreement_checks_read("1")
+        let call = rhs_of("ci")
+        tc_call_decl_plant(call, tc_trait_method_decl("TryInto", "try_into"))
+        assert_ice_saying("into recorded as TryInto.try_into", lower_expr(call), "LoweringRecordDisagrees", "does not name the conversion `try_into`")
+        agreement_checks_read("")
+    }
+}
+
+test "the sides check finds recorded sides that are not the node types with the switch on" {
+    with handler Diag {} {
+        let _ = probe("ccr_sides", src_conv())
+        agreement_checks_read("1")
+        let call = rhs_of("i2")
+        let str_tid = tid_of_node(rhs_of("s2"))
+        tc_binder_record_plant(call, BinderRecord { decl: -1, own: [], im: -1, impl_tids: [], trait_key: "From", bound_args: [], conv_sides: [str_tid, str_tid] })
+        assert_ice_saying("Int.from(i) with Str sides", lower_expr(call), "LoweringRecordDisagrees", "recorded sides are not")
+        agreement_checks_read("")
+    }
+}

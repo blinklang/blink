@@ -5416,7 +5416,16 @@ fn tc_choose_deferred_conversion(call_node: Int) -> Bool ! TypeCheck.Resolve, Di
     // A later use settled a side to a type parameter of the body: the obligation is the body's
     // to prove now, at the definition, as for a conversion whose sides were known at once.
     if d.found.len() == 0 && tc_conversion_is_body_obligation(d.source, d.target) {
-        if tc_conversion_proved_by_bound(d.trait_name, d.source, d.target) { return false }
+        if tc_conversion_proved_by_bound(d.trait_name, d.source, d.target) {
+            if d.into { return false }
+            // Each instance picks the impl, as for a static conversion whose sides were open
+            // at once, and the kind the walk wrote read no sides.
+            tc_drop_deferred_conversion(call_node)
+            tc_record_instance_trait(call_node, d.trait_name, [])
+            tc_record_conversion_sides(call_node, d.source, d.target)
+            tc_note_call_kind(call_node)
+            return true
+        }
         tc_drop_deferred_conversion(call_node)
         tc_calls.reported.insert(call_node, 1)
         let call = if d.into { "`.{node_method(call_node)}()`" } else { "`{node_name(node_obj(call_node))}.{node_method(call_node)}`" }
@@ -5437,7 +5446,11 @@ fn tc_choose_deferred_conversion(call_node: Int) -> Bool ! TypeCheck.Resolve, Di
         return true
     }
     let sig = if d.into { -1 } else { tc_conversion_method_sig(im, node_method(call_node)) }
-    if sig != -1 { nr_note_call_decl(call_node, fnsig_pool.get(sig).unwrap().decl) }
+    if sig != -1 {
+        nr_note_call_decl(call_node, fnsig_pool.get(sig).unwrap().decl)
+        // The walk wrote the kind of the trait's own method it noted then.
+        tc_note_call_kind(call_node)
+    }
     let _ = tc_conversion_reached(im, sig, call_node, binds, d.target)
     true
 }
@@ -41271,6 +41284,16 @@ pub fn tc_decl_is_mirror_conversion(decl: Int) -> Bool ! State {
     tr != "" && tc_conversion_mirror_of(tc_mirror_conversion_trait(node_name(decl))) == tr
 }
 
+// The conversion trait whose own method `decl` is: From's `from` or TryFrom's `try_from` of
+// lib/std/traits.bl. A static conversion with no impl node records that method, and lowering
+// reads the trait from it. None for any other, a program trait named From among them.
+pub fn tc_decl_conversion_trait(decl: Int) -> Option[Str] ! State {
+    let block = tc_std_traits_block(decl)
+    if block < 0 { return None }
+    let tr = node_name(block)
+    if tc_conversion_trait_of(node_name(decl)) == tr { Some(tr) } else { None }
+}
+
 // The trait of lib/std/traits.bl that declares the method `decl`, or -1.
 fn tc_std_traits_block(decl: Int) -> Int ! State {
     let block = tc_method_block.get(decl) ?? -1
@@ -47664,6 +47687,10 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
         tc_close_open_slots(tc_lookup_node_tid(node))
         return tc_error_recovery_tid()
     }
+    // The identity and an instance's pick have no impl node, so the call is a call of the
+    // trait's own method (sections/03c_protocols.md: the reflexive From impl is compiler-provided).
+    // A chosen impl replaces it with the impl's method.
+    nr_note_call_decl(node, tc_trait_method_decl(trait_name, method))
     if tc_defer_conversion(node, found, src_t, target) { return tc_static_conversion_answer(trait_name, target) }
     let im = tc_judge_conversion(node, "`{obj_name}.{method}`", "", trait_name, src_t, target, found)
     if im == CONVERSION_IS_IDENTITY { return target }
@@ -49880,6 +49907,8 @@ fn tc_note_call_kind(node: Int) ! TypeCheck.Resolve, Diag.Report {
         return
     }
     if f.kind == CallReach.BuiltinMethod {
+        // A conversion's decl is the trait's method, and tc_decl_of reads a row before it.
+        if f.decl >= 0 && tc_decl_conversion_trait(f.decl).is_some() { return }
         tc_check_typed_builtin_receiver(node)
         tc_note_builtin_method_row(node)
         return
@@ -59044,11 +59073,24 @@ fn tc_call_decl_facts(node: Int, decl: Int) -> ReachedCall ! TypeCheck.Resolve {
         if tc_call_is_builtin_trait_method(node, decl) { return ReachedCall { kind: CallReach.BuiltinMethod, decl: decl } }
         // `T.mk(n)` reaches its impl through T's bound, whatever type its first argument has.
         if tc_tparam_head_tid(node) >= 0 { return ReachedCall { kind: CallReach.TraitBound, decl: decl } }
+        // A static conversion that reached the trait's own method: each instance picks where
+        // typecheck left the sides to it, and the compiler answers the identity otherwise.
+        if node_kind(node) == NodeKind.MethodCall && !tc_late_call_is_qualified(node) && tc_decl_conversion_trait(decl).is_some() {
+            let k = if tc_conversion_left_to_instance(node) { CallReach.TraitBound } else { CallReach.BuiltinMethod }
+            return ReachedCall { kind: k, decl: decl }
+        }
         let recv = tc_er_call_receiver(node)
         let k = if recv >= 0 && tc_tid_kind(recv) != TyKind.Typevar { CallReach.TraitImpl } else { CallReach.TraitBound }
         return ReachedCall { kind: k, decl: decl }
     }
     ReachedCall { kind: CallReach.Fn, decl: decl }
+}
+
+fn tc_conversion_left_to_instance(node: Int) -> Bool {
+    match tc_calls.binder_records.get(node) {
+        Some(rec) => rec.conv_sides.len() == 2
+        None => false
+    }
 }
 
 // Whether a dotted call that reached a std trait's own method is one the compiler answers: an
