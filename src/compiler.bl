@@ -2,11 +2,12 @@ import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
 import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_trait_name, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
-import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_import_nodes, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_package, CanonicalHeaders, tc_module_key_for_path, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
+import module_table.{module_table_add, module_table_clear, module_key_for_path, module_row_of_key, module_table_key_of_file}
+import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_headers, CanonicalHeaders, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
     diag_set_last_fix, diag_set_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
-    diag_source_file, diag_module_files, embedded_inner_key,
+    diag_source_file, embedded_inner_key,
     diag_error_at, diag_file_for_node, diag_warn_in_file_notes, SHADOWED_DEPENDENCY,
     diag_emit_in_file, diag_error_in_file_label_notes, diag_error_no_loc_notes, diag_entries, diag_entry_count, diag_ice_count, diag_cutoff_count,
     INVALID_LINT_LEVEL, UNKNOWN_MANIFEST_SECTION, NOT_A_WARNING_NAME, INVALID_PACKAGE_NAME, TOML_SYNTAX, DEPENDENCY_NAME_MISMATCH,
@@ -920,6 +921,7 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
         loaded_inputs.files.push(file_path)
         if package_root { note_audit_dir(file_path) }
         record_source_nodes("__main__", parsed)
+        add_entry_module_row()
 
         reject_module_annotation(program, source, entry_module_name(file_path, src_root))
 
@@ -942,15 +944,14 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
 
     let mut final_program = program
     if imported_programs.len() > 0 {
-        final_program = merge_programs(program, imported_programs, import_map_nodes)
+        final_program = merge_programs(program, imported_programs)
     }
     tc_import_modules = import_map_modules
     tc_import_qualifiers = import_map_qualifiers
-    tc_import_nodes = import_map_nodes
     final_program
 }
 
-fn dots_to_slashes(s: Str) -> Str {
+pub fn dots_to_slashes(s: Str) -> Str {
     s.replace(".", "/")
 }
 
@@ -1444,15 +1445,19 @@ fn dep_src_root(pkg: Str) -> Str ! Env.Read {
 // inside its package and the import from a consumer name one module.
 fn dep_module_path(pkg: Str, pkg_root: Str, file_path: Str) -> Str {
     let pkg_dotted = pkg.replace("/", ".")
-    if pkg_root == "" || !file_path.starts_with(pkg_root) { return pkg_dotted }
-    let mut rel = file_path.byte_slice(pkg_root.byte_len(), file_path.byte_len())
-    if rel.ends_with(".bl") {
-        rel = rel.byte_slice(0, rel.byte_len() - 3)
-    } else if rel.ends_with(".pact") {
-        rel = rel.byte_slice(0, rel.byte_len() - 5)
+    match dep_rel_dotted(pkg_root, file_path) {
+        Some(rel) => if rel == last_name_segment(pkg) { pkg_dotted } else { "{pkg_dotted}.{rel}" }
+        None => pkg_dotted
     }
-    let rel_dotted = rel.replace("/", ".")
-    if rel == last_name_segment(pkg) { pkg_dotted } else { "{pkg_dotted}.{rel_dotted}" }
+}
+
+// The dotted path of `file_path` under a package's src/ `pkg_root`, or None when it is not
+// under it.
+fn dep_rel_dotted(pkg_root: Str, file_path: Str) -> Option[Str] {
+    if pkg_root == "" || !file_path.starts_with(pkg_root) { return None }
+    let rel = file_path.byte_slice(pkg_root.byte_len(), file_path.byte_len())
+    let stem = if rel.ends_with(".bl") { rel.byte_slice(0, rel.byte_len() - 3) } else if rel.ends_with(".pact") { rel.byte_slice(0, rel.byte_len() - 5) } else { rel }
+    Some(stem.replace("/", "."))
 }
 
 fn resolve_from_lockfile(dotted_path: Str, _src_root: Str) -> Option[Str] ! Diag.Report, FS.Read, Env.Read {
@@ -1540,10 +1545,12 @@ fn resolve_from_lockfile(dotted_path: Str, _src_root: Str) -> Option[Str] ! Diag
 // are OPTIONAL documentation markers that must resolve as recognized inert
 // no-ops — never ModuleNotFound (6-0 panel decision; the two real FFI gates are
 // PtrOutsideFfiContext/E0811 and the #275 native-dependencies manifest requirement).
+fn blink_pseudo_module_paths() -> List[Str] {
+    ["blink.ffi", "blink.core"]
+}
+
 fn is_blink_pseudo_module(dotted_path: Str) -> Bool {
-    if dotted_path == "blink.ffi" { return true }
-    if dotted_path == "blink.core" { return true }
-    false
+    blink_pseudo_module_paths().contains(dotted_path)
 }
 
 pub fn resolve_module_path(dotted_path: Str, src_root: Str) -> Str ! State, Diag.Report, Env.Read, FS.Read, IO {
@@ -1739,7 +1746,7 @@ fn should_import_item(item: Int, import_node: Int) -> Int {
     0
 }
 
-pub fn merge_programs(main_prog: Int, imported: List[Int], _import_nodes_list: List[Int]) -> Int ! State, Parse.Build, FS.Read {
+pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse.Build, FS.Read {
     let mut all_fns: List[Int] = []
     let mut all_types: List[Int] = []
     let mut all_lets: List[Int] = []
@@ -1822,8 +1829,6 @@ pub fn merge_programs(main_prog: Int, imported: List[Int], _import_nodes_list: L
     }
 
     let main_mod = "__main__"
-    diag_module_files.insert(main_mod, diag_source_file)
-    tc_record_module_package(main_mod, module_package_id("", diag_source_file), None)
 
     let main_fns = node_params(main_prog)
     let mut fi = 0
@@ -2020,7 +2025,6 @@ fn loaded_inputs_empty() -> LoadedInputs {
 
 pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()
 pub let mut import_map_paths: List[Str] = []
-pub let mut import_map_nodes: List[Int] = []
 pub let mut import_map_modules: List[Str] = []
 pub let mut import_map_qualifiers: List[Str] = []
 let mut embedded_stdlib: Map[Str, Str] = Map()
@@ -2184,9 +2188,9 @@ pub fn reset_compiler_state() ! State {
     }
     loaded_inputs = loaded_inputs_empty()
     import_map_paths.clear()
-    import_map_nodes.clear()
     import_map_modules.clear()
     import_map_qualifiers.clear()
+    module_table_clear()
     clear_module_imports()
     tc_reexport_source.clear()
     tc_reexport_modules.clear()
@@ -2199,16 +2203,21 @@ pub fn reset_compiler_state() ! State {
     lockfile_clear()
 }
 
-fn find_module_key(file_path: Str) -> Str {
-    let display = diag_normalize_path(file_path)
-    let mut i = 0
-    while i < import_map_paths.len() {
-        if import_map_paths.get(i).unwrap() == display {
-            return import_map_modules.get(i).unwrap()
-        }
-        i = i + 1
+// Every load path calls this once the entry file is parsed, so the entry has a row even in a
+// program that imports nothing. The pseudo modules come with it: no import loads them, and a
+// diagnostic about a compiler-known type names its module.
+pub fn add_entry_module_row() ! State, FS.Read {
+    // The path as given, not normalized: a diagnostic about the entry must open from the cwd,
+    // and its siblings take their package from the path as given too.
+    let file = diag_source_file
+    let _ = module_table_add("", "", module_package_id("", file), file, "__main__", true)
+    for p in blink_pseudo_module_paths() {
+        let _ = module_table_add(p, p, "", "", module_key_for_path(p), false)
     }
-    ""
+}
+
+fn find_module_key(file_path: Str) -> Str ! State {
+    module_table_key_of_file(diag_normalize_path(file_path))
 }
 
 // The module and node range of the source pushed last, which the parser has just parsed or
@@ -2462,8 +2471,11 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     diag_source_file = entry_diag_file
     let imported_prog = parsed.program
     diag_register_file_range(parsed.first, parsed.end, display_path)
-    let mod_key = module_key_of_file(dotted_path, file_path)
+    let mod_path = module_path_of_file(dotted_path, file_path)
+    let mod_key = module_key_for_path(mod_path)
     let qualifier = leaf_module_name(dotted_path)
+    // Before collect_imports, so a module on the back edge of an import cycle finds its row.
+    let _ = module_table_add(mod_path, module_local_path_of_file(dotted_path, file_path), module_package_id(dotted_path, file_path), display_path, mod_key, false)
     reject_module_annotation(imported_prog, source, dotted_path)
     // Before collect_imports, whose loads push sources of their own.
     record_source_nodes(mod_key, parsed)
@@ -2476,11 +2488,9 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     current_import_module = saved_import_module
     all_programs.push(imported_prog)
     import_map_paths.push(display_path)
-    import_map_nodes.push(imp_node)
     import_map_modules.push(mod_key)
     import_map_qualifiers.push(qualifier)
-    diag_module_files.insert(mod_key, display_path)
-    tc_record_module_package(mod_key, module_package_id(dotted_path, file_path), dep_canonical_headers(file_path))
+    tc_record_module_headers(mod_key, dep_canonical_headers(file_path))
 }
 
 // A file of a lock package pins its @ffi headers in that package's own blink.toml, not the
@@ -2498,11 +2508,23 @@ fn dep_canonical_headers(file_path: Str) -> Option[CanonicalHeaders] ! State {
     Some(CanonicalHeaders { manifest: if manifest == "" { "" } else { diag_normalize_path(manifest) }, headers: headers })
 }
 
-// The module key of a file that an import of `dotted_path` found. A dependency's file takes
-// its key from the package path, since its import path is relative to the package's src/.
-fn module_key_of_file(dotted_path: Str, file_path: Str) -> Str ! State, Env.Read {
+// The module path of a file that an import of `dotted_path` found. A dependency's file takes
+// its path from the package, since its import path is relative to the package's src/.
+fn module_path_of_file(dotted_path: Str, file_path: Str) -> Str ! State, Env.Read {
     let dep_pkg = loaded_inputs.dep_file_pkgs.get(file_path) ?? ""
-    if dep_pkg != "" { tc_module_key_for_path(dep_module_path(dep_pkg, dep_src_root(dep_pkg), file_path)) } else { tc_module_key_for_path(dotted_path) }
+    if dep_pkg != "" { dep_module_path(dep_pkg, dep_src_root(dep_pkg), file_path) } else { dotted_path }
+}
+
+// The path a file of the module's own package writes to import it: in a dependency, the
+// file's place under the package's source root (`util`), and else the import path.
+fn module_local_path_of_file(dotted_path: Str, file_path: Str) -> Str ! State, Env.Read {
+    let dep_pkg = loaded_inputs.dep_file_pkgs.get(file_path) ?? ""
+    if dep_pkg == "" { return dotted_path }
+    dep_rel_dotted(dep_src_root(dep_pkg), file_path) ?? dotted_path
+}
+
+fn module_key_of_file(dotted_path: Str, file_path: Str) -> Str ! State, Env.Read {
+    module_key_for_path(module_path_of_file(dotted_path, file_path))
 }
 
 // The package a loaded file belongs to: the bundled stdlib, one bundled package, or the
@@ -2563,9 +2585,9 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
             // The program's own file is loaded first and its declarations carry "__main__".
             target_mod = if file_path == (loaded_inputs.files.get(0) ?? "") { "__main__" } else { find_module_key(file_path) }
         }
-        // A file still in load, on the back edge of an import cycle, has no import_map entry yet.
+        // A file that could not be read has no row, and its import still names a module.
         if target_mod == "" {
-            target_mod = if file_path != "" && !is_pseudo { module_key_of_file(dotted_path, file_path) } else { tc_module_key_for_path(dotted_path) }
+            target_mod = if file_path != "" && !is_pseudo { module_key_of_file(dotted_path, file_path) } else { module_key_for_path(dotted_path) }
         }
         loaded_inputs.import_target_keys.insert("{current_import_module}|{dotted_path}", target_mod)
         let names_sl = node_args(imp_node)
@@ -2591,7 +2613,7 @@ pub fn build_reexport_map(imported_programs: List[Int]) ! State {
                 let imp_node = sublist_get(imports_sl, ii)
                 if node_is_pub(imp_node) != 0 {
                     let source_dotted = node_str_val(imp_node)
-                    let source_mod = loaded_inputs.import_target_keys.get("{reexporter_mod}|{source_dotted}") ?? tc_module_key_for_path(source_dotted)
+                    let source_mod = loaded_inputs.import_target_keys.get("{reexporter_mod}|{source_dotted}") ?? module_key_for_path(source_dotted)
                     let names_sl = node_args(imp_node)
                     if names_sl == -1 {
                         tc_reexport_source.insert("{reexporter_mod}:*:{source_mod}", source_mod)
@@ -2756,7 +2778,7 @@ pub fn is_prelude_module(mod_name: Str) -> Int {
     let mut i = 0
     while i < mods.len() {
         let m = mods.get(i).unwrap()
-        if m == mod_name || dots_to_underscores(m) == mod_name { return 1 }
+        if m == mod_name || module_key_for_path(m) == mod_name { return 1 }
         i = i + 1
     }
     0
@@ -2771,11 +2793,11 @@ pub fn inject_prelude(src_root: Str, all_programs: List[Int]) ! State, Lex.Token
     let mut keys: List[Str] = []
     let mut ki = 0
     while ki < prelude_modules.len() {
-        keys.push(dots_to_underscores(prelude_modules.get(ki).unwrap()))
+        keys.push(module_key_for_path(prelude_modules.get(ki).unwrap()))
         ki = ki + 1
     }
     // Its free functions stay out of scope like a prelude module's, whether or not it loads.
-    keys.push(dots_to_underscores(io_derived_module()))
+    keys.push(module_key_for_path(io_derived_module()))
     tc_set_prelude_modules(keys)
     let mut pi = 0
     while pi < prelude_modules.len() {

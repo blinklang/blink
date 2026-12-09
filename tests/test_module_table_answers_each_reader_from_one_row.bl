@@ -1,0 +1,109 @@
+// The module table holds one row per module, and each reader of a module's identity (its
+// file, package, display name, the key of a file) reads that row.
+import module_table.{module_table_add, module_table_clear, module_row_of_key, module_table_key_of_file, module_file_of_key, module_package_of_key, module_key_for_path}
+import compiler.{compile_to_program}
+import diagnostics.{diag_reset, Diag}
+import lexer.{Lex}
+import parser.{Parse}
+
+// Loads a one-line program that imports nothing, as a build of it would.
+fn load_program_with_no_imports(path: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Env.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+        diag_reset()
+        fs.write(path, "fn main() \{\}\n").unwrap()
+        let _ = compile_to_program(path, 0)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+    }
+}
+
+test "a module's key comes from its import path, dot-free" {
+    assert_eq(module_key_for_path("a.deep"), "a_deep")
+    assert_eq(module_key_for_path("std.json"), "std_json")
+}
+
+test "a package module whose key would start with std_ does not share the std key" {
+    assert_eq(module_key_for_path("std_x"), "0std_x")
+    assert_eq(module_key_for_path("std_x.y"), "0std_x_y")
+}
+
+test "a row answers its file, package, path and display by key" {
+    module_table_clear()
+    let id = module_table_add("a.deep", "a.deep", "src", "src/a/deep.bl", "a_deep", false)
+    let row = module_row_of_key("a_deep").unwrap()
+    assert_eq(row.id, id)
+    assert_eq(row.path, "a.deep")
+    assert_eq(row.local_path, "a.deep")
+    assert_eq(row.display, "a.deep")
+    assert_eq(row.c_prefix, "a_deep")
+    assert(!row.is_entry)
+    assert_eq(module_file_of_key("a_deep"), "src/a/deep.bl")
+    assert_eq(module_package_of_key("a_deep"), "src")
+    assert_eq(module_table_key_of_file("src/a/deep.bl"), "a_deep")
+}
+
+test "the entry module shows as main" {
+    module_table_clear()
+    let _ = module_table_add("", "", "src", "src/main.bl", "__main__", true)
+    let row = module_row_of_key("__main__").unwrap()
+    assert_eq(row.display, "main")
+    assert(row.is_entry)
+}
+
+test "a pseudo module has a row but no file" {
+    module_table_clear()
+    let _ = module_table_add("blink.ffi", "blink.ffi", "", "", "blink_ffi", false)
+    assert_eq(module_row_of_key("blink_ffi").unwrap().path, "blink.ffi")
+    assert_eq(module_file_of_key("blink_ffi"), "")
+    assert_eq(module_table_key_of_file(""), "")
+}
+
+test "a key or file with no row answers empty" {
+    module_table_clear()
+    assert(module_row_of_key("nope").is_none())
+    assert_eq(module_file_of_key("nope"), "")
+    assert_eq(module_package_of_key("nope"), "")
+    assert_eq(module_table_key_of_file("src/nope.bl"), "")
+}
+
+test "clearing the table drops every row" {
+    module_table_clear()
+    let _ = module_table_add("b", "b", "src", "src/b.bl", "b", false)
+    module_table_clear()
+    assert(module_row_of_key("b").is_none())
+    assert_eq(module_table_key_of_file("src/b.bl"), "")
+}
+
+// A program that imports nothing still has its entry module, and a diagnostic about it reads
+// the entry row.
+test "loading a program with no imports writes the entry row" {
+    let path = "build/module_table_entry_row_probe.bl"
+    load_program_with_no_imports(path)
+    let row = module_row_of_key("__main__")
+    assert(row.is_some())
+    let r = row.unwrap()
+    assert(r.is_entry)
+    assert_eq(r.file, path)
+    assert_eq(module_table_key_of_file(path), "__main__")
+}
+
+test "each pseudo module has a row before any import names it" {
+    let path = "build/module_table_pseudo_row_probe.bl"
+    load_program_with_no_imports(path)
+    assert_eq(module_row_of_key("blink_ffi").unwrap().path, "blink.ffi")
+    assert_eq(module_row_of_key("blink_core").unwrap().path, "blink.core")
+}
+
+// Under lib/pkg/ the path a diagnostic normalizes and the path given differ. The entry's
+// report must open from the cwd, and its package must match its siblings', which take theirs
+// from the path as given.
+test "the entry row keeps the entry's path as given" {
+    let dir = "build/module_table_probe/lib/pkg/probe/src"
+    let _mk = process.run("mkdir", ["-p", dir]).unwrap()
+    let path = "{dir}/main.bl"
+    load_program_with_no_imports(path)
+    let r = module_row_of_key("__main__").unwrap()
+    assert_eq(r.file, path)
+    assert(r.package.starts_with("build/module_table_probe/"))
+    let _rm = process.run("rm", ["-rf", "build/module_table_probe"]).unwrap()
+}

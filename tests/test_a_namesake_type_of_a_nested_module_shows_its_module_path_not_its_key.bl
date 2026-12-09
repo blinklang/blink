@@ -1,0 +1,101 @@
+// A diagnostic names a module by its import path (sections/07_trust_modules_metadata.md §10.1:
+// the path alone names a module), never by the key the compiler keeps for it. Module a.deep
+// and module b each declare `Box`. Beside the Box of b, a diagnostic prints the Box of a.deep
+// as `Box (a.deep)` (§10.6 *Diagnostics that involve a shadowing name*, rule 3). Alone, the
+// spec does not yet say whether it shows its module, so those tests check only that the
+// diagnostic names the path `a.deep` and never the key `a_deep`. Check and the per-module
+// build report the same text.
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+}
+
+fn new_package() -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_namesake_type_module_path.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src/a")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/a/deep.bl", "@derive(Clone)\npub type Box \{ v: Int }\npub fn mk() -> Box \{ Box \{ v: 1 } }\n").unwrap()
+    fs.write("{dir}/src/b.bl", "pub type Box \{ w: Int }\n").unwrap()
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn expect_report(main_src: Str, want: List[Str]) ! IO.Eprint, FS.Write, Process.Spawn {
+    expect_report_with([], main_src, want)
+}
+
+// `files` holds (path under src/, text) pairs that replace or add to the package's modules.
+fn expect_report_with(files: List[(Str, Str)], main_src: Str, want: List[Str]) ! IO.Eprint, FS.Write, Process.Spawn {
+    let dir = new_package()
+    for (path, text) in files {
+        let _ = sh("mkdir -p $(dirname {dir}/src/{path})")
+        fs.write("{dir}/src/{path}", text).unwrap()
+    }
+    fs.write("{dir}/src/main.bl", main_src).unwrap()
+    let mut all_ok = true
+    for args in ["check", "build --per-module"] {
+        let r = blink_in(dir, args)
+        let mut ok = !r.success() && !r.out.contains("a_deep")
+        for w in want {
+            if !r.out.contains(w) { ok = false }
+        }
+        if !ok {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            all_ok = false
+        }
+    }
+    cleanup(dir)
+    assert(all_ok)
+}
+
+test "NoSuchField never names the type by its module key" {
+    expect_report("import a.deep\nimport b\n\nfn main() ! IO \{\n    let x = deep.mk()\n    io.println(\"\{x.zzz}\")\n}\n",
+        ["error[NoSuchField]", "has no field `zzz`", "a.deep"])
+}
+
+test "a TypeError never names the type by its module key" {
+    expect_report("import a.deep\nimport b\n\nfn main() \{\n    let y: Int = deep.mk()\n    let _ = y\n}\n",
+        ["declared type Int but got ", "a.deep"])
+}
+
+test "UnresolvedMethod never names the type by its module key" {
+    expect_report("import a.deep\nimport b\n\nfn main() \{\n    let x = deep.mk()\n    x.nope()\n}\n",
+        ["unresolved method `.nope` on type ", "a.deep"])
+}
+
+test "two namesake types in one TypeError each show their module path" {
+    expect_report("import a.deep\nimport b\n\nfn main() \{\n    let z: b.Box = deep.mk()\n    let _ = z\n}\n",
+        ["declared type Box (b) but got Box (a.deep)"])
+}
+
+test "an unresolved method on a namesake type still suggests the near method" {
+    expect_report("import a.deep\nimport b\n\nfn main() \{\n    let x = deep.mk()\n    let _ = x.clonee()\n}\n",
+        ["unresolved method `.clonee` on type ", "did you mean `.clone`?"])
+}
+
+// A type written through its module's qualifier, or through an alias of it, names no module
+// key, so the report shows it as written.
+test "a Map key type written through a module qualifier is reported as written" {
+    expect_report("import a.deep\n\nfn main() \{\n    let m: Map[deep.Box, Int] = Map()\n    let _ = m\n}\n",
+        ["error[MapKeyNotHashable]", "`deep.Box`"])
+}
+
+test "a Map key type written through a module alias is reported as written" {
+    expect_report("import a.deep as d\n\nfn main() \{\n    let m: Map[d.Box, Int] = Map()\n    let _ = m\n}\n",
+        ["error[MapKeyNotHashable]", "`d.Box`"])
+}
+
+test "a cyclic type alias chain names each module by its path" {
+    expect_report_with([("a/deep.bl", "import c.other\npub type B = other.C\n"), ("c/other.bl", "import a.deep\npub type C = deep.B\n")],
+        "import a.deep\n\nfn main() \{\n    let x: deep.B = 1\n    let _ = x\n}\n",
+        ["error[CyclicTypeAlias]", "`c.other.C`"])
+}

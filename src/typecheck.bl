@@ -7,6 +7,7 @@ import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_
 import free_names.{closure_read_names}
 import formatter.{effect_op_sig_text, format_param_renamed, fn_sig_text, fn_sig_text_renamed, type_param_list_text, format_type_param_binder, format_pattern}
 import layout.{tid_has_c_shape}
+import module_table.{module_key_for_path, module_row_of_key, module_package_of_key}
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
@@ -38,7 +39,7 @@ import diagnostics.{
     ICE_SEG_UNSOLVED_TYPEVAR, ICE_SEG_UNHANDLED_KIND, ICE_SEG_TID_OUT_OF_RANGE,
     ICE_SEG_ERASED_SLOT, diag_is_ice_seg,
     NON_EXHAUSTIVE_MATCH, INCONSISTENT_PATTERN_BINDINGS, DUPLICATE_MODULE_BINDING,
-    UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, CALL_RECORD_INCOMPLETE, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
+    UNSOLVED_TYPEVAR_AT_CODEGEN, CODEGEN_STAGE_NOT_BUILT, CODEGEN_STAGE_NOT_BUILT_NAME, CALL_NOT_ANSWERED, OPEN_TYPE_AFTER_CHECK, CALL_ROW_UNKNOWN, CALL_RECORD_INCOMPLETE, MODULE_WITHOUT_ROW, SEALED_OPS_REWRITE_INVARIANT, VARIANT_WITHOUT_ENUM,
     NO_SUCH_VARIANT, TYPE_ERROR, TEMPLATE_MISMATCH, JSON_TEXT_FOR_VALUE, UNEXPECTED_ANNOTATION, MISSING_RETURN, NO_CONVERSION_IMPL, CANNOT_INFER_TYPE, NOT_ITERABLE, MISSING_ELSE, UNLICENSED_SELF_OP, TRAIT_BOUND_NOT_SATISFIED, CAPABILITY_BUDGET, QM_INVALID_OPERAND, UNDEFINED_FUNCTION,
     UNRESOLVED_METHOD, AMBIGUOUS_METHOD_CALL, MISSING_DISPLAY_IMPL,
     MUTATION_REQUIRES_MUT, FLOAT_LITERAL_OUT_OF_RANGE, MUT_ON_PATTERN, NOT_A_PLACE, PARAM_ASSIGN, diag_error_label_at_notes, diag_add_note_at_spots_since, diag_error_span_label_at_notes, diag_warn_label_at_notes, EMPTY_ROW_OUTSIDE_FFI, PANIC_HOOK_PLACEMENT, TRACE_MESSAGE_EFFECT, METHOD_THROUGH_TYPE_NAME, ASSOCIATED_FN_THROUGH_TRAIT, SELF_OUTSIDE_TRAIT_OR_IMPL, SELF_SHAPE_IN_DEFAULT_BODY, ROW_SLOT_MISMATCH, EFFECT_MISMATCH_IN_FN_TYPE, diag_error_range, EFFECTS_ANNOTATION_REMOVED, ANNOTATION_ARGUMENTS, ROW_OWNER_AMBIGUOUS, ROW_LIST_NEEDS_PARENS, INVALID_RUNTIME_BINDING, FFI_INCOMPATIBLE_TYPE, UNKNOWN_EFFECT, SUB_EFFECT_AS_TYPE, diag_fix_before_starts_with, diag_drop_fix_over_others, diag_drop_fix_at,
@@ -1077,8 +1078,8 @@ fn tc_is_shadow_pool_name(name: Str) -> Bool {
     tc_is_shadowable_type_name(bare) && tc_is_namesake_type_name(bare) != 0 && !tc_module_is_prelude_std(name.byte_slice(0, at))
 }
 
-// The byte offset of the last dot in a name, or -1. A module key may hold dots and a type
-// name never does, so a qualified name splits at its last dot. type_to_str reads every
+// The byte offset of the last dot in a name, or -1. A type name never holds a dot, so a
+// qualified name splits at its last dot. type_to_str reads every
 // type name through here, so it scans the bytes and builds no list.
 fn tc_name_last_dot(name: Str) -> Int {
     let mut at = -1
@@ -1103,13 +1104,17 @@ fn tc_pool_name_module(name: Str) -> Str {
 }
 
 // THE spelling a user sees for a pool name: a shadow shows the name it was written with
-// (sections/07 §10.6 *Diagnostics that involve a shadowing name*). Every other name shows
-// as the pool holds it.
+// (sections/07 §10.6 *Diagnostics that involve a shadowing name*). A name the pool holds as
+// `{key}.{bare}` shows its module as tc_module_display_name gives it, never the key. Every
+// other name shows as the pool holds it.
 pub fn tc_type_name_shown(name: Str) -> Str ! State {
     if tc_is_shadow_pool_name(name) { return tc_name_last_segment(name) }
-    // A package module std_x has the key 0std_x (tc_module_key_for_path); the user wrote std_x.
-    if name.starts_with("0std_") { return name.byte_slice(1, name.byte_len()) }
-    name
+    let key = tc_pool_name_module(name)
+    if key == "" { return name }
+    // Some callers pass the type as the program wrote it (`deep.Box`, `d.Box` under an
+    // alias), whose qualifier is no key, and the written spelling is the one to show.
+    if tc_module_key_is_main(key) == 0 && module_row_of_key(key).is_none() { return name }
+    "{tc_module_display_name(key)}.{tc_name_last_segment(name)}"
 }
 
 // The spelling a user sees for a declaration and for a nominal tid.
@@ -2625,10 +2630,11 @@ fn nr_decl_is_a_helper_load(decl: Int) -> Bool {
 // builtin_op_helper_module names only std modules, so any other module is rejected before
 // the scan of the op tables.
 fn nr_holds_helpers(module: Str) -> Bool {
-    if !module.starts_with("std_") { return false }
+    if !tc_module_in_std(module) { return false }
+    let path = tc_module_display_name(module)
     for root in builtin_op_roots() {
         for h in builtin_op_helpers(root) {
-            if builtin_op_helper_module(root, h).replace(".", "_") == module { return true }
+            if builtin_op_helper_module(root, h) == path { return true }
         }
     }
     false
@@ -2643,8 +2649,8 @@ fn nr_is_helper_load(module: Str) -> Bool {
 }
 
 // `mods` are module keys in underscore form ("std_num"), matching node_module
-// / tc_symbol_module. compiler.bl's inject_prelude normalizes the dotted
-// prelude paths before calling (dots_to_underscores lives there).
+// / tc_symbol_module. compiler.bl's inject_prelude turns the dotted prelude
+// paths into keys with module_key_for_path before calling.
 pub fn tc_set_prelude_modules(mods: List[Str]) ! State {
     tc_prelude_modules.clear()
     let mut i = 0
@@ -17559,7 +17565,7 @@ fn tc_alias_is_component_first(a: Int, aliases: List[Int], reach: Map[Int, Set[I
 // The name of `decl` as the error writes it: qualified when it is in another module than `home`.
 fn tc_alias_chain_name(decl: Int, home: Int) -> Str {
     let m = node_module(decl)
-    if m == node_module(home) || m == "" || m == "__main__" { node_name(decl) } else { "{m}.{node_name(decl)}" }
+    if m == node_module(home) || m == "" || m == "__main__" { node_name(decl) } else { "{tc_module_display_name(m)}.{node_name(decl)}" }
 }
 
 fn tc_alias_link(decl: Int, home: Int) -> Str {
@@ -22790,7 +22796,7 @@ fn tc_trait_decl_is_prelude(tr: Int) -> Bool ! State {
 }
 
 // The compiler-known traits that std declares outside the prelude modules. A user module never
-// has the key std_json: tc_module_key_for_path gives a user module named std_x another key.
+// has the key std_json: module_key_for_path gives a user module named std_x another key.
 fn tc_is_std_json_trait(name: Str, module: Str) -> Bool {
     module == "std_json" && tc_json_trait_method(name) != ""
 }
@@ -22874,10 +22880,25 @@ fn tc_name_with_module(name: Str, mod_key: Str) -> Str {
     "{name} ({tc_module_display_name(mod_key)})"
 }
 
-// How a diagnostic names a module: `main`, else its dotted import path.
+// THE name a diagnostic, a help and a trace give a module: `main`, else its dotted import
+// path. Each module the program names has a row, so a key without one is a compiler bug,
+// and showing the key would hide it.
 pub fn tc_module_display_name(mod_key: Str) -> Str ! State {
     if tc_module_key_is_main(mod_key) != 0 { return "main" }
-    tc_get_dotted_module_path(mod_key)
+    match module_row_of_key(mod_key) {
+        Some(r) => r.display
+        None => diag_ice_abort("ModuleWithoutRow", MODULE_WITHOUT_ROW, "module `{mod_key}` has no row in the module table")
+    }
+}
+
+// The path a file of module `reader` writes to import module `target`. A file of a
+// dependency imports a module of its own package by the package-relative path (`util`),
+// where every other file needs the path from outside (`acme.geo.util`).
+pub fn tc_module_import_path(target: Str, reader: Str) -> Str ! State {
+    match module_row_of_key(target) {
+        Some(r) => if r.local_path != r.path && tc_module_key_is_main(reader) == 0 && tc_module_package(reader) == r.package { r.local_path } else { tc_module_display_name(target) }
+        None => tc_module_display_name(target)
+    }
 }
 
 // The trait declaration `member` names inside module `target`, or -1, following a `pub
@@ -23212,7 +23233,7 @@ fn tc_compiler_known_import(written: Str, in_mod: Str, want_type: Bool) -> Str {
             for b in binds {
                 if want_type {
                     let home = tc_shadowable_type_home(b.member)
-                    if home != "" && b.source_mod == home.replace(".", "_") { return b.member }
+                    if home != "" && b.source_mod == module_key_for_path(home) { return b.member }
                 } else if b.source_mod == "blink_core" && tc_trait_is_compiler_known(b.member) {
                     return b.member
                 }
@@ -26082,7 +26103,7 @@ fn nr_ue_handle_has_op(handle: Str, method: Str) -> Bool {
 // without a row.
 fn nr_row_decides_handle(x: Str, module: Str) -> Bool {
     if !is_builtin_effect_handle(x) || x == "time" || x == "rand" { return false }
-    if module.starts_with("std_") { return false }
+    if tc_module_in_std(module) { return false }
     // `main` holds every built-in effect with no row (§4.6); whether that row reserves the
     // handles the spec leaves open.
     if tc_current_fn_node >= 0 && !nr_walk.in_trait_or_impl && node_effects(tc_current_fn_node) == -1 && tc_is_entry_main(tc_current_fn_node) { return false }
@@ -26240,7 +26261,7 @@ type HelperWalk {
 
 fn tc_helper_walk(node: Int, module: Str, name: Str) -> HelperWalk ! Diag.Report {
     let site = tc_site_module(node)
-    let mod_key = module.replace(".", "_")
+    let mod_key = module_key_for_path(module)
     let leaf = tc_module_leaf(module)
     let mut qualifier = leaf
     let mut callee = ""
@@ -26291,7 +26312,7 @@ fn tc_helper_walk(node: Int, module: Str, name: Str) -> HelperWalk ! Diag.Report
 }
 
 fn tc_helper_call_plan(node: Int, root: Str, module: Str, name: Str, arg_tids: List[Int]) -> HelperCallPlan ! Diag.Report {
-    let mod_key = module.replace(".", "_")
+    let mod_key = module_key_for_path(module)
     let lines = diag_source_lines(diag_file_for_node(node))
     let w = tc_helper_walk(node, module, name)
     let mut callee = w.callee
@@ -26719,7 +26740,7 @@ pub fn builtin_op_rows(root: Str) -> List[BuiltinOpRow] {
 }
 
 // The key of builtin_op_module(root) in the per-module tables (node_module, nr_module_decl).
-pub fn builtin_op_module_key(root: Str) -> Str { builtin_op_module(root).replace(".", "_") }
+pub fn builtin_op_module_key(root: Str) -> Str { module_key_for_path(builtin_op_module(root)) }
 
 // The module that holds a root's default bodies, as the loader names it.
 pub fn builtin_op_module(root: Str) -> Str {
@@ -27497,7 +27518,7 @@ fn tc_effect_spelling_in(name: Str, reader: Str) -> Str {
     if reader == "" || tc_module_key_is_main(emod) != 0 { return "{root}{rest}" }
     let reached = tc_effect_reach_spelling(ed, reader)
     if reached != "" { return "{reached}{rest}" }
-    "{tc_get_dotted_module_path(emod)}.{root}{rest}"
+    "{tc_module_display_name(emod)}.{root}{rest}"
 }
 
 // Whether the module `reader` reaches the effect `ed` (§4.12). One rule gives both this and the
@@ -27688,7 +27709,7 @@ fn tc_trait_context_spelling(key: Str, reader: Str) -> Str {
     for k in quals.keys().sort() {
         if tc_trait_decl_in_module(quals.get(k) ?? "", root, 0) == decl { return "{k}.{root}" }
     }
-    "{tc_get_dotted_module_path(module)}.{root}"
+    "{tc_module_display_name(module)}.{root}"
 }
 
 // The effect a bare `head` names in the module under check: the module's own effect, else one
@@ -27944,8 +27965,6 @@ fn partial_handler_warn(he: Int, eff: Str, names: List[Str], stubs: List[Str], f
 let mut per_module_imports: Map[Str, Map[Str, List[Int]]] = Map()
 pub let mut tc_import_modules: List[Str] = []
 pub let mut tc_import_qualifiers: List[Str] = []
-pub let mut tc_import_nodes: List[Int] = []
-let mut tc_module_import_node: Map[Str, Int] = Map()
 let mut tc_qualifier_to_module: Map[Str, Str] = Map()
 let mut tc_import_modules_idx: Map[Str, Int] = Map()
 let mut tc_import_qualifiers_set: Map[Str, Int] = Map()
@@ -28004,7 +28023,7 @@ fn nr_drop_import_index(consuming_mod: Str) {
                 r.selects.clear()
                 r.qualifiers.clear()
                 r.qualifier_binds.clear()
-                nr_module_names.insert(consuming_mod, ModuleNames { decls: r.decls, sigs: r.sigs, imports: r.imports, selects: r.selects, qualifiers: r.qualifiers, qualifier_binds: r.qualifier_binds, imports_built: false, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, package: r.package, canonical_headers: r.canonical_headers, poisoned: r.poisoned, clash: r.clash })
+                nr_module_names.insert(consuming_mod, ModuleNames { decls: r.decls, sigs: r.sigs, imports: r.imports, selects: r.selects, qualifiers: r.qualifiers, qualifier_binds: r.qualifier_binds, imports_built: false, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, canonical_headers: r.canonical_headers, poisoned: r.poisoned, clash: r.clash })
             }
         }
         None => {}
@@ -28070,7 +28089,7 @@ fn nr_module_imports_built(consuming_mod: Str) -> ModuleNames {
         }
         None => {}
     }
-    let built = ModuleNames { decls: r.decls, sigs: r.sigs, imports: idx, selects: selects, qualifiers: quals, qualifier_binds: qual_binds, imports_built: true, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, package: r.package, canonical_headers: r.canonical_headers, poisoned: r.poisoned, clash: r.clash }
+    let built = ModuleNames { decls: r.decls, sigs: r.sigs, imports: idx, selects: selects, qualifiers: quals, qualifier_binds: qual_binds, imports_built: true, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, canonical_headers: r.canonical_headers, poisoned: r.poisoned, clash: r.clash }
     nr_module_names.insert(consuming_mod, built)
     built
 }
@@ -28131,7 +28150,6 @@ fn tc_apply_reexport_remapping() {
 }
 
 fn tc_build_import_map() {
-    tc_module_import_node = Map()
     tc_qualifier_to_module = Map()
     tc_import_modules_idx = Map()
     tc_import_qualifiers_set = Map()
@@ -28139,7 +28157,6 @@ fn tc_build_import_map() {
     while i < tc_import_modules.len() {
         let mod_key = tc_import_modules.get(i).unwrap()
         tc_import_modules_idx.insert(mod_key, i)
-        let node_id = tc_import_nodes.get(i).unwrap()
         if i < tc_import_qualifiers.len() {
             let qual = tc_import_qualifiers.get(i).unwrap()
             if qual != "" && qual != mod_key {
@@ -28149,9 +28166,6 @@ fn tc_build_import_map() {
             if qual != "" && !nr_is_helper_load(mod_key) {
                 tc_import_qualifiers_set.insert(qual, 1)
             }
-        }
-        if node_id != -1 {
-            tc_module_import_node.insert(mod_key, node_id)
         }
         i = i + 1
     }
@@ -28384,33 +28398,6 @@ fn handle_op_callers(ns: BuiltinNamespace) -> List[Str] {
     let mut out: List[Str] = []
     for row in handle_op_rows_of(ns) { out.push(row.caller) }
     out
-}
-
-// The key of the module at import path `dotted`. The library module std.x has the key std_x,
-// so a package module whose key would also start with std_ takes a leading 0, which no
-// import path can spell; else the two would be one module, and share their C symbols.
-// In a C symbol the key follows a class digit or `_2`, so the 0 never reads as `_0`.
-pub fn tc_module_key_for_path(dotted: Str) -> Str {
-    let key = dotted.replace(".", "_")
-    if key.starts_with("std_") && !dotted.starts_with("std.") { return "0{key}" }
-    key
-}
-
-pub fn tc_get_dotted_module_path(mod_key: Str) -> Str ! State {
-    // Each program loads std.panic for the hook's type, most with no import node to read.
-    if mod_key == "std_panic" { return "std.panic" }
-    // A program that derives or calls to_json or from_json loads std.json the same way.
-    if mod_key == "std_json" { return "std.json" }
-    match tc_module_import_node.get(mod_key) {
-        Some(imp_node) => {
-            let dotted = node_str_val(imp_node)
-            if dotted != "" {
-                return dotted
-            }
-        }
-        None => {}
-    }
-    mod_key
 }
 
 fn is_filtered_for_module(name: Str, source_mod: Str, consuming_mod: Str) -> Bool {
@@ -28654,9 +28641,6 @@ type ModuleNames {
     unselected: Map[Str, Str]
     private_access: Map[Str, Int]
     bare_decl: Map[Str, Int]
-    // The package the module's file belongs to, as the loader names it; "" when the loader
-    // recorded none. A variant collides with a value only inside one package (E1016).
-    package: Str
     // The @ffi headers the module's package pins, when that package is a dependency; None for
     // the root package, whose modules read the root manifest (W0812).
     canonical_headers: Option[CanonicalHeaders]
@@ -28707,16 +28691,16 @@ fn nr_module_names_of(mod_name: Str) -> ModuleNames {
     match nr_module_names.get(mod_name) {
         Some(r) => r
         None => {
-            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), package: "", canonical_headers: None, poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map(), used: Map(), use_keys: Map(), failed: Map(), dropped_tests: Map() } }
+            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), canonical_headers: None, poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map(), used: Map(), use_keys: Map(), failed: Map(), dropped_tests: Map() } }
             nr_module_names.insert(mod_name, r)
             r
         }
     }
 }
 
-pub fn tc_record_module_package(mod_name: Str, package: Str, canonical_headers: Option[CanonicalHeaders]) ! State {
+pub fn tc_record_module_headers(mod_name: Str, canonical_headers: Option[CanonicalHeaders]) ! State {
     let r = nr_module_names_of(mod_name)
-    nr_module_names.insert(mod_name, ModuleNames { decls: r.decls, sigs: r.sigs, imports: r.imports, selects: r.selects, qualifiers: r.qualifiers, qualifier_binds: r.qualifier_binds, imports_built: r.imports_built, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, package: package, canonical_headers: canonical_headers, poisoned: r.poisoned, clash: r.clash })
+    nr_module_names.insert(mod_name, ModuleNames { decls: r.decls, sigs: r.sigs, imports: r.imports, selects: r.selects, qualifiers: r.qualifiers, qualifier_binds: r.qualifier_binds, imports_built: r.imports_built, unselected: r.unselected, private_access: r.private_access, bare_decl: r.bare_decl, canonical_headers: canonical_headers, poisoned: r.poisoned, clash: r.clash })
 }
 
 // Whether two modules sit in one package. A module is always in its own, and the standard
@@ -28732,11 +28716,10 @@ pub fn tc_module_in_std(m: Str) -> Bool ! State {
     m != "" && tc_module_package(m) == "std"
 }
 
-fn tc_module_package(m: Str) -> Str {
-    match nr_module_names.get(m) {
-        Some(r) => r.package
-        None => ""
-    }
+// The package the module's file belongs to, as the loader names it; "" when the loader
+// recorded none. A variant collides with a value only inside one package (E1016).
+fn tc_module_package(m: Str) -> Str ! State {
+    module_package_of_key(m)
 }
 
 // Whether the declaration `node` is in the standard library. That is the package its file was
@@ -30280,7 +30263,7 @@ fn tc_check_removed_name_imports() ! Diag.Report {
         let mut found: List[ImportBinding] = []
         for spelling in r.imports.keys() {
             for b in r.imports.get(spelling) ?? [] {
-                if b.item == -1 || !b.source_mod.starts_with("std_") { continue }
+                if b.item == -1 || !tc_module_in_std(b.source_mod) { continue }
                 if nr_resolve_decl_in_module(b.source_mod, b.member, 0) != -1 { continue }
                 if tc_module_loaded(b.source_mod) { found.push(b) }
             }
@@ -31026,7 +31009,7 @@ fn nr_qualifier_of_module_in(source_mod: Str, reader: Str) -> Str {
 // is named by the import that would bind it here.
 fn nr_missing_import_help(qualifier: Str) -> Str {
     if is_import_module_name(qualifier) == 0 { return "" }
-    "this file does not import `{qualifier}`: add `import {tc_get_dotted_module_path(tc_qualifier_to_module_or_self(qualifier))}`"
+    "this file does not import `{qualifier}`: add `import {tc_module_import_path(tc_qualifier_to_module_or_self(qualifier), nr_current_module)}`"
 }
 
 // Whether a bare use of `name` in namespace `space` ("value" or "type") reaches a declaration
@@ -31129,7 +31112,7 @@ fn nr_default_body_op(name: Str, decl: Int) -> Option[(Str, Str)] {
             if row.default_fn == name { return Some((root.to_lower(), row.op)) }
         }
     }
-    let io_key = io_derived_module().replace(".", "_")
+    let io_key = module_key_for_path(io_derived_module())
     if is_io_derived_op(name) && nr_module_decl(io_key, name) == decl { return Some(("io", name)) }
     None
 }
@@ -33238,11 +33221,11 @@ fn tc_report_ambiguous_construction(name: Str, carrier: Option[TyKind], enums: L
     for c in cands {
         let bare = if c == -1 { carrier_name } else { node_name(c) }
         // The home sections/07_trust_modules_metadata.md gives the compiler-known types.
-        let m = if c == -1 { "blink.core" } else { node_module(c) }
+        let m = if c == -1 { module_key_for_path("blink.core") } else { node_module(c) }
         owners.push(if (seen.get(bare) ?? 0) > 1 { tc_name_with_module(bare, m) } else { bare })
         match tc_enum_reach(c, bare, nr_current_module) {
             EnumReach.Named(q) => quals.push("{q}.{name}")
-            EnumReach.Importable => notes.push(tc_import_help(bare, tc_get_dotted_module_path(m), name))
+            EnumReach.Importable => notes.push(tc_import_help(bare, tc_module_import_path(m, nr_current_module), name))
             EnumReach.Unreachable => {}
         }
     }
@@ -35024,7 +35007,7 @@ fn tc_refuse_list_scan(node: Int, obj_t: Int, need: List[Int], method: Str) -> I
 }
 
 // A call with no method behind it has no binders for its list to count, so the list gets no
-// second report.
+// second report. `tname` is the receiver type as the user sees it, already shown.
 fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str) ! Diag.Report {
     // The clash of the qualifier is the one report.
     if node_kind(node) == NodeKind.MethodCall && nr_is_call_on_collided_qualifier(node) { return }
@@ -35032,12 +35015,12 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str) ! 
     let k = type_kind(recv)
     if k == TyKind.Bool && method == "to_int" { return tc_report_bool_to_int(node) }
     let field_call = tc_fn_field_call_help(node, recv, method)
-    let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, method, node) }
+    let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
     // There is no From[Float] for F32, so no `to_f32` (sections/03c_protocols.md §3c.3).
     if k == TyKind.Float && method == "to_f32" && node_kind(node) == NodeKind.MethodCall {
         help = "Float to F32 can fail: {tc_float_to_f32_help(node_obj(node), false)}"
     }
-    tc_error_naming_types("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.{method}` on type {tc_type_name_shown(tname)}", node, help, [recv])
+    tc_error_naming_types("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.{method}` on type {tname}", node, help, [recv])
 }
 
 // `h.f(x)` on a struct whose field `f` holds a function. Dot means method, so the call never
@@ -36695,16 +36678,26 @@ fn tc_fnsig_takes_receiver(fs: FnSigEntry) -> Bool {
     fs.made_method
 }
 
+// The name the impl registry and the declaration table key a receiver by: a declared type by
+// its pool name, which keeps a namesake's module key that `shown` replaced with its path.
+fn tc_method_lookup_name(recv: Int, shown: Str) -> Str {
+    let t = tc_resolve(recv)
+    let k = type_kind(t)
+    if k == TyKind.Struct || k == TyKind.Enum { return strip_module_qualifier(tc_tid_name(t)) }
+    shown
+}
+
 // The help line for an unresolved method, first match wins: the note for a binding that hides
 // the built-in `trace.log`, then a note for a renamed or removed method of the type, then the
 // near-miss suggestion, else nothing.
-fn tc_unresolved_method_help(obj_k: TyKind, tname: Str, method: Str, node: Int) -> Str {
+// `tname` is the receiver as the user sees it; `lookup` names it to the registries.
+fn tc_unresolved_method_help(obj_k: TyKind, tname: Str, lookup: Str, method: Str, node: Int) -> Str {
     let hides = tc_trace_hiding_help(method, node)
     if hides != "" { return hides }
     if method == "display" {
         // No impl can name an open slot.
         if tname.contains("?") { return "" }
-        return "add an `impl Display for {tc_type_name_shown(tname)}` (with `fn fmt(self, sb: StringBuilder)`)"
+        return "add an `impl Display for {tname}` (with `fn fmt(self, sb: StringBuilder)`)"
     }
     if method == "to_bool" && (obj_k == TyKind.Int || is_sized_int(obj_k)) { return "compare with 0: `n != 0`" }
     if obj_k == TyKind.List {
@@ -36715,7 +36708,7 @@ fn tc_unresolved_method_help(obj_k: TyKind, tname: Str, method: Str, node: Int) 
         let removed = tc_str_removed_method_help(method)
         if removed != "" { return removed }
     }
-    if tname == "Child" && tc_type_decl_module(tname) == "std_process" {
+    if tname == "Child" && tc_type_decl_module(lookup) == "std_process" {
         let removed = tc_child_removed_method_help(method, node)
         if removed != "" { return removed }
     }
@@ -36728,7 +36721,7 @@ fn tc_unresolved_method_help(obj_k: TyKind, tname: Str, method: Str, node: Int) 
     if obj_k == TyKind.Set && method == "add" {
         return "a Set is written with `.insert(value)`"
     }
-    let near = tc_suggest_method(obj_k, tname, method)
+    let near = tc_suggest_method(obj_k, lookup, method)
     // Naming the method the caller already wrote sends them in a circle.
     if near != "" && near != method { return "did you mean `.{near}`?" }
     ""
@@ -39289,7 +39282,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                             let outer_field = node_method(node)
                             tc_mark_symbol_used(mid_field)
                             tc_mark_symbol_used(outer_field)
-                            let dotted_mod = tc_get_dotted_module_path(nr_qualifier_module_here(inner_name))
+                            let dotted_mod = tc_module_import_path(nr_qualifier_module_here(inner_name), node_module(node))
                             diag_error_at("ModuleQualifiedType", MODULE_QUALIFIED_TYPE, "cannot access type member `{mid_field}.{outer_field}` via module qualifier — {tc_import_help(mid_field, dotted_mod, outer_field)}", node, "enum variants and type members use type qualifiers, not module qualifiers")
                             return
                         }
@@ -39408,7 +39401,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                             let outer_field = node_name(node)
                             tc_mark_symbol_used(mid_field)
                             tc_mark_symbol_used(outer_field)
-                            let dotted_mod = tc_get_dotted_module_path(nr_qualifier_module_here(inner_name))
+                            let dotted_mod = tc_module_import_path(nr_qualifier_module_here(inner_name), node_module(node))
                             diag_error_at("ModuleQualifiedType", MODULE_QUALIFIED_TYPE, "cannot access type member `{mid_field}.{outer_field}` via module qualifier — {tc_import_help(mid_field, dotted_mod, outer_field)}", node, "enum variants and type members use type qualifiers, not module qualifiers")
                             return
                         }
@@ -46386,7 +46379,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // The full type names the instance (`Box[Int]`), but a hole a later use fills
                 // would print as `?`, a type the program never has; the head name holds then.
                 let open = tc_tid_has_unbound_metavar(obj_t) != 0 || tc_tid_has_unknown(obj_t) != 0
-                tc_report_unresolved_method(node, obj_t, if open { tname } else { type_to_str(obj_t) }, method)
+                tc_report_unresolved_method(node, obj_t, if open { tc_type_name_shown(tname) } else { type_to_str(obj_t) }, method)
                 return tc_error_recovery_tid()
             }
         }
@@ -52695,7 +52688,7 @@ fn tc_check_assign_root(node: Int, block: Int, at: Int) ! Diag.Report {
     }
     if imported {
         diag_error_at_notes("MutationRequiresMut", MUTATION_REQUIRES_MUT, message, target,
-            "`{name}` is a `pub let` of module `{tc_get_dotted_module_path(decl_module)}`, and `pub let mut` is not allowed (E1013); copy it into a local `let mut`", notes)
+            "`{name}` is a `pub let` of module `{tc_module_display_name(decl_module)}`, and `pub let mut` is not allowed (E1013); copy it into a local `let mut`", notes)
         return
     }
     diag_error_at_notes("MutationRequiresMut", MUTATION_REQUIRES_MUT, message, target,
@@ -54434,6 +54427,10 @@ fn tc_owner_name(o: VariantOwner) -> Str {
     if o.base < 0 { return tc_prelude_carrier_name(o.carrier) }
     let decl = tc_owner_decl(o)
     if decl != -1 { return tc_nominal_type_name(decl) }
+    // A namesake's pool name keeps its module key, and the rendered type shows a module path
+    // in its place, which keys nothing.
+    let pool = tc_type_name(o.base)
+    if tc_name_last_dot(pool) >= 0 { return pool }
     strip_module_qualifier(type_to_str(o.base))
 }
 
@@ -57588,7 +57585,7 @@ fn tc_report_no_module_member(node: Int, q: Str, member: Str) ! Diag.Report {
     // A removed name called through a std module is the error of the bare call, with no edit:
     // the qualifier and the replacement need not agree (sections/03_types.md *Removed function
     // forms*). A user module of the name keeps the plain render.
-    if node_kind(node) == NodeKind.MethodCall && nr_qualifier_module_in(q, site_module).starts_with("std_") {
+    if node_kind(node) == NodeKind.MethodCall && tc_module_in_std(nr_qualifier_module_in(q, site_module)) {
         match tc_removed_name_row(member) {
             Some(row) => {
                 diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{q}.{member}`", node, node_line(node), start, start + member.byte_len(), "`{q}` has no function `{member}`", row.help, row.notes)

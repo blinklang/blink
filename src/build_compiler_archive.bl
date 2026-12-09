@@ -10,16 +10,17 @@
 import lexer.{Lex}
 import parser.{Parse}
 import typecheck.{TypeCheck, check_types}
-import compiler.{compile_entry_to_program, check_unused_imports, import_map_modules}
+import compiler.{compile_entry_to_program, check_unused_imports, dots_to_slashes, import_map_modules}
 import cg.{Codegen, CgConfig, generate, generate_archive_header}
 import check_pipeline.{run_build_analyses}
-import diagnostics.{Diag, diag_count, diag_ice_count, diag_flush, diag_module_files}
+import diagnostics.{Diag, diag_count, diag_ice_count, diag_flush}
+import module_table.{module_row_of_key}
 import cli.{declared_guard_flags, resolve_archive_dir, run_cc}
 import build_fs
 import build_stdlib.{list_stdlib_module_keys}
 import cname.{c_layer_archive_header_name}
 import cg_reg.{cg_reg_effect_default_modules}
-import std.path.{path_join}
+import std.path.{path_join, path_dirname}
 import archive_keep.{read_kept}
 
 pub fn compiler_archive_env() -> Str ! Env.Read {
@@ -32,7 +33,19 @@ fn archive_lib_name() -> Str { "libblink_compiler.a" }
 // layer's bodies use that archive's types and symbols, so it links beside no other.
 fn std_id_name() -> Str { "std-archive-id" }
 
-fn source_copy_path(dir: Str, key: Str) -> Str { path_join(dir, "src/{key}.bl") }
+// Where the archive keeps a copy of a module's source: at the module's path under src/, as
+// the module's own file sits (`a.deep` at src/a/deep.bl), so no two modules share a copy.
+// The build removes the whole dir first, so no copy from an older build stays behind.
+fn source_copy_path(dir: Str, module_path: Str) -> Str { path_join(dir, "src/{dots_to_slashes(module_path)}.bl") }
+
+// A module's source file and the place of its copy in the archive, or None when the module has
+// no file. The build and the cache check must agree on the copy, so both ask here.
+fn archive_source_of(dir: Str, key: Str) -> Option[(Str, Str)] ! State {
+    match module_row_of_key(key) {
+        Some(r) => if r.file == "" || r.path == "" { None } else { Some((r.file, source_copy_path(dir, r.path))) }
+        None => None
+    }
+}
 
 fn bail_on_diag() -> Int ! Diag.Report, IO {
     if diag_ice_count > 0 {
@@ -94,12 +107,15 @@ pub fn build_compiler_archive(dir: Str, roots: List[Str]) -> Int ! State, Lex.To
         layer.push(key)
     }
     for key in layer {
-        let src = diag_module_files.get(key) ?? ""
+        let (src, copy) = match archive_source_of(dir, key) {
+            Some(pair) => pair
+            None => ("", "")
+        }
         if src == "" || !build_fs.path_exists(src) {
             io.eprintln("error: no source file recorded for module {key}")
             return 1
         }
-        if !build_fs.copy_text_or_report(src, source_copy_path(dir, key)) { return 1 }
+        if !build_fs.mkdir_p_or_report(path_dirname(copy)) || !build_fs.copy_text_or_report(src, copy) { return 1 }
     }
 
     // debug_mode 1: the corpus builds with --debug, and a release archive would drop the
@@ -161,9 +177,11 @@ pub fn compiler_archive_skip_keys(dir: Str) -> List[Str] ! State, Diag.Report, F
     }
     let mut differs: List[Str] = []
     for key in keys {
-        let src = diag_module_files.get(key) ?? ""
-        if src == "" { continue }
-        if build_fs.read_or_empty(src) == build_fs.read_or_empty(source_copy_path(dir, key)) {
+        let (src, copy) = match archive_source_of(dir, key) {
+            Some(pair) => pair
+            None => continue
+        }
+        if build_fs.read_or_empty(src) == build_fs.read_or_empty(copy) {
             held.push(key)
         } else {
             differs.push(key)
