@@ -1,0 +1,119 @@
+// Guards for shapes whose module key or C name must stay distinct however keys and C names are
+// made: a user file named like a library file, an imported module with its own `fn main`, a user
+// symbol that the library also spells, and one name in two modules. Each shape is a package
+// built in a fresh directory, in the one-unit and in the per-module build.
+
+import std.process.{ProcessResult}
+import compile_test_helpers.{blink_in_project}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn new_package(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_module_identity.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files {
+        let _ = sh("mkdir -p $(dirname {dir}/{f.0}.bl)")
+        fs.write("{dir}/{f.0}.bl", f.1).unwrap()
+    }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+// A --per-module build that falls back to one C unit prints this note, and would then pass
+// without reaching the per-module path.
+fn per_module_fell_back(r: ProcessResult) -> Bool {
+    r.err_out.contains("--per-module ignored")
+}
+
+fn expect_runs(files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check src/main.bl", "run --no-per-module src/main.bl", "run --per-module src/main.bl"] {
+        let r = blink_in_project(dir, args)
+        let ran = args.starts_with("check") || r.out.trim().ends_with(want)
+        let fell_back = args.contains("--per-module") && !args.contains("--no-per") && per_module_fell_back(r)
+        if !r.success() || !ran || fell_back {
+            io.eprintln("blink {args}: {r.end}\n{r.out}{r.err_out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+test "a user module std_time builds and runs beside the library std.time" {
+    let m = ("src/std_time", "pub fn f() -> Int \{ 7 }\n")
+    let main = ("src/main", "import std_time\nimport std.time.\{Duration}\nfn main() \{\n    let d = Duration.seconds(2)\n    io.println(\"\{std_time.f()} \{d.to_seconds()}\")\n}\n")
+    expect_runs([m, main], "7 2")
+}
+
+test "a user module bytes builds and runs" {
+    let m = ("src/bytes", "pub fn f() -> Int \{ 5 }\n")
+    expect_runs([m, ("src/main", "import bytes\nfn main() \{ io.println(\"\{bytes.f()}\") }\n")], "5")
+}
+
+test "an imported module with its own fn main does not become the entry point" {
+    let lib = ("src/lib", "pub fn main() \{ }\npub fn other() -> Int \{ 1 }\n")
+    let main = ("src/main", "import lib\nfn main() \{\n    let n = lib.other()\n    io.println(\"ok \{n}\")\n}\n")
+    expect_runs([lib, main], "ok 1")
+}
+
+test "an imported module with its own fn main does not take the panic hook" {
+    let lib = ("src/lib", "pub fn main() \{ }\npub fn other() -> Int \{ 1 }\n")
+    let main = ("src/main", #"import lib
+import std.panic.{PanicInfo}
+
+fn report(p: PanicInfo) -> Never ! IO.Print, Env.Exit {
+    io.println("hooked: {p.message}")
+    env.exit(0)
+}
+
+fn main() ! IO, Env {
+    let _ = lib.other()
+    with on_panic(report) {
+        panic("boom")
+    }
+}
+"#)
+    expect_runs([lib, main], "hooked: boom")
+}
+
+test "a test file that imports a module with its own fn main runs" {
+    let dir = new_package([
+        ("src/helper", "pub fn one() -> Int \{ 1 }\nfn main() \{\n    let _ = one()\n}\n"),
+        ("tests/test_helper_one", "import helper.\{one}\ntest \"one is one\" \{\n    assert_eq(one(), 1)\n}\n"),
+    ])
+    let r = blink_in_project(dir, "test tests/test_helper_one.bl")
+    cleanup(dir)
+    if !r.success() || !r.out.contains("1 passed, 0 failed") { io.eprintln("blink test: {r.end}\n{r.out}{r.err_out}") }
+    assert(r.success() && r.out.contains("1 passed, 0 failed"))
+}
+
+test "a user fn c_strerror builds and runs beside the library one it shares a name with" {
+    let main = ("src/main", "import std.fs\nfn c_strerror(n: Int) -> Str \{ \"x\" }\nfn main() \{\n    match fs.read(\"/no/such/file\") \{\n        Ok(_) => io.println(\"read\")\n        Err(e) => io.println(\"\{e}\")\n    }\n    io.println(c_strerror(1))\n}\n")
+    expect_runs([main], "x")
+}
+
+test "a private @ffi fn of one name in two modules builds and runs" {
+    let body = "@ffi(\"labs\")\n@trusted(audit: \"test\")\nfn c_abs(n: Int) -> Int ! ()\npub fn mag(n: Int) -> Int \{ c_abs(n) }\n"
+    let main = ("src/main", "import a.one\nimport a.two\nfn main() \{ io.println(\"\{one.mag(-1)} \{two.mag(-2)}\") }\n")
+    expect_runs([("src/a/one", body), ("src/a/two", body), main], "1 2")
+}
+
+test "a user @ffi fn named like a private library binding builds and runs beside the library one" {
+    let main = ("src/main", "import std.fs\n@ffi(\"blink_strerror\")\n@trusted(audit: \"test\")\nfn c_strerror(code: Int) -> Str ! ()\nfn main() ! FS.Read \{\n    match fs.read(\"/no/such/file\") \{\n        Ok(_) => io.println(\"read\")\n        Err(e) => io.println(\"\{e}\")\n    }\n    io.println(c_strerror(2))\n}\n")
+    expect_runs([main], "No such file or directory")
+}
+
+test "an effect of one name in two modules keeps each handler" {
+    let eff = "pub effect Log \{ effect W \{ fn say(s: Str) } }\n"
+    let a = ("src/a", "{eff}pub fn h() -> Handler[Log ! IO.Print] \{ handler Log \{ fn say(s: Str) \{ io.println(\"A \{s}\") } } }\npub fn go() ! Log \{ log.say(\"x\") }\n")
+    let b = ("src/b", "{eff}pub fn h() -> Handler[Log ! IO.Print] \{ handler Log \{ fn say(s: Str) \{ io.println(\"B \{s}\") } } }\npub fn go() ! Log \{ log.say(\"x\") }\n")
+    let main = ("src/main", "import a\nimport b\nfn main() ! IO \{\n    with a.h() \{ a.go() }\n    with b.h() \{ b.go() }\n}\n")
+    expect_runs([a, b, main], "A x\nB x")
+}
