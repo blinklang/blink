@@ -1,6 +1,6 @@
 // The module table holds one row per module, and each reader of a module's identity (its
 // file, package, display name, the key of a file) reads that row.
-import module_table.{module_table_add, module_table_clear, module_row_of_key, module_table_key_of_file, module_file_of_key, module_package_of_key, module_key_for_path}
+import module_table.{module_table_add, module_table_clear, module_row_of_key, module_table_key_of_file, module_file_of_key, module_package_of_key, module_key, module_path_is_ident, std_key, toolchain_module_key, ModuleOrigin}
 import compiler.{compile_to_program}
 import diagnostics.{diag_reset, Diag}
 import lexer.{Lex}
@@ -18,13 +18,116 @@ fn load_program_with_no_imports(path: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS
 }
 
 test "a module's key comes from its import path, dot-free" {
-    assert_eq(module_key_for_path("a.deep"), "a_deep")
-    assert_eq(module_key_for_path("std.json"), "std_json")
+    assert_eq(module_key("a.deep", ModuleOrigin.Local), "a_deep")
+    assert_eq(module_key("std.json", ModuleOrigin.Local), "std_json")
 }
 
 test "a package module whose key would start with std_ does not share the std key" {
-    assert_eq(module_key_for_path("std_x"), "0std_x")
-    assert_eq(module_key_for_path("std_x.y"), "0std_x_y")
+    assert_eq(module_key("std_x", ModuleOrigin.Local), "std_1x")
+    assert_eq(module_key("std_x.y", ModuleOrigin.Local), "std_1x_y")
+    assert_ne(module_key("std_x", ModuleOrigin.Local), std_key("x"))
+    assert_ne(module_key("std_x.y", ModuleOrigin.Local), std_key("x.y"))
+}
+
+test "std_key and toolchain_module_key give the key module_key gives a std path" {
+    assert_eq(std_key("net_tcp"), module_key("std.net_tcp", ModuleOrigin.Local))
+    assert_eq(std_key("net_tcp"), "std_net_1tcp")
+    assert_eq(toolchain_module_key("blink.core"), module_key("blink.core", ModuleOrigin.Local))
+    assert_eq(toolchain_module_key("std.time"), "std_time")
+}
+
+// std_key and toolchain_module_key skip module_key's identifier check, as their paths name
+// toolchain files. This holds them to it: every path under lib/ is an identifier path.
+test "every toolchain module path is one module_key can encode" {
+    let found = process.run("find", ["lib/std", "lib/pkg", "-name", "*.bl", "-o", "-name", "*.pact"]).unwrap().out
+    let mut checked = 0
+    for line in found.split("\n") {
+        if line == "" { continue }
+        let rel = line.byte_slice(4, line.byte_len())
+        let stem = if rel.ends_with(".bl") { rel.byte_slice(0, rel.byte_len() - 3) } else { rel.byte_slice(0, rel.byte_len() - 5) }
+        let dotted = stem.replace("/", ".")
+        if !module_path_is_ident(dotted) { io.println("not an identifier path: {dotted}") }
+        assert(module_path_is_ident(dotted))
+        checked = checked + 1
+    }
+    assert(checked > 50)
+}
+
+// The lexer reads exactly these segments as one word, so a path the parser accepts is one
+// module_key can encode. A keyword segment can come from a dependency's manifest name, and it
+// encodes as any other.
+test "a module path is an identifier path only when each segment has identifier bytes" {
+    assert(module_path_is_ident("a.b_c._d9"))
+    assert(module_path_is_ident("acme.match"))
+    assert(!module_path_is_ident(""))
+    assert(!module_path_is_ident("a..b"))
+    assert(!module_path_is_ident("a.9b"))
+    assert(!module_path_is_ident("a-b"))
+    assert(!module_path_is_ident("acme.json-x"))
+}
+
+test "each origin of one import path gets its own key" {
+    assert_eq(module_key("acme.json_lexer", ModuleOrigin.Local), "acme_json_1lexer")
+    assert_eq(module_key("acme.json_lexer", ModuleOrigin.Dependency), "_0acme_json_1lexer")
+    assert_eq(module_key("pkg.manifest", ModuleOrigin.Bundled), "_2pkg_manifest")
+    assert_eq(module_key("pkg.manifest", ModuleOrigin.Unresolved), "_3pkg_manifest")
+}
+
+fn key_is_c_ident(key: Str) -> Bool {
+    if key.byte_len() == 0 { return false }
+    let mut i = 0
+    while i < key.byte_len() {
+        let c = key.byte_at(i).to_int()
+        let alpha = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+        let digit = c >= 48 && c <= 57
+        if !alpha && !(digit && i > 0) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Every identifier of one or two characters from `a`, `b`, `_` and `1`.
+fn short_segments() -> List[Str] {
+    let chars = ["a", "b", "_", "1"]
+    let mut out: List[Str] = []
+    for c in chars {
+        if c == "1" { continue }
+        out.push(c)
+        for d in chars { out.push(c.concat(d)) }
+    }
+    out
+}
+
+test "no two paths of up to three short segments share a key, in any origin" {
+    let segs = short_segments()
+    let mut paths: List[Str] = []
+    for x in segs {
+        paths.push(x)
+        for y in segs {
+            paths.push("{x}.{y}")
+            for z in segs { paths.push("{x}.{y}.{z}") }
+        }
+    }
+    let origins = [ModuleOrigin.Local, ModuleOrigin.Dependency, ModuleOrigin.Bundled, ModuleOrigin.Unresolved]
+    let mut seen: Map[Str, Str] = Map()
+    let mut clashes: List[Str] = []
+    let mut bad: List[Str] = []
+    let mut oi = 0
+    for o in origins {
+        for p in paths {
+            let key = module_key(p, o)
+            let what = "{oi}:{p}"
+            match seen.get(key) {
+                Some(prev) => clashes.push("{prev} and {what} -> {key}")
+                None => seen.insert(key, what)
+            }
+            if !key_is_c_ident(key) || key == "__main__" { bad.push("{what} -> {key}") }
+        }
+        oi = oi + 1
+    }
+    assert_eq(clashes, [])
+    assert_eq(bad, [])
+    assert_eq(seen.len(), paths.len() * 4)
 }
 
 test "a row answers its file, package, path and display by key" {
@@ -52,7 +155,7 @@ test "the entry module shows as main" {
 
 test "a pseudo module has a row but no file" {
     module_table_clear()
-    let _ = module_table_add("blink.ffi", "blink.ffi", "", "", "blink_ffi", false)
+    let _ = module_table_add("blink.ffi", "blink.ffi", "", "", toolchain_module_key("blink.ffi"), false)
     assert_eq(module_row_of_key("blink_ffi").unwrap().path, "blink.ffi")
     assert_eq(module_file_of_key("blink_ffi"), "")
     assert_eq(module_table_key_of_file(""), "")
@@ -64,6 +167,17 @@ test "a key or file with no row answers empty" {
     assert_eq(module_file_of_key("nope"), "")
     assert_eq(module_package_of_key("nope"), "")
     assert_eq(module_table_key_of_file("src/nope.bl"), "")
+}
+
+test "adding a module a second time answers the row the first add made" {
+    module_table_clear()
+    let first = module_table_add("b", "b", "src", "src/b.bl", "b", false)
+    let other = module_table_add("c", "c", "src", "src/c.bl", "c", false)
+    let again = module_table_add("b", "b", "src", "src/b.bl", "b", false)
+    assert_eq(again, first)
+    assert_ne(other, first)
+    assert_eq(module_table_add("d", "d", "src", "src/d.bl", "d", false), other + 1)
+    module_table_clear()
 }
 
 test "clearing the table drops every row" {

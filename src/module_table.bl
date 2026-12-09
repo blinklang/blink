@@ -6,7 +6,10 @@
 // The key is the module's name inside the compiler: node_module, the pool names
 // `{key}.{bare}`, and the per-module C file and header names hold it. A key is dot-free and a
 // C identifier, because pool names split at a dot and C names take the key raw.
-// module_key_for_path is the one place that makes a key from an import path.
+// module_key is the one place that makes a key from an import path.
+
+import diagnostics.{diag_ice_abort, MODULE_KEY_CLASH, MODULE_PATH_NOT_IDENT}
+import tokens.{is_ident_bytes}
 
 pub type ModuleRow {
     id: Int
@@ -39,19 +42,108 @@ pub fn module_table_clear() ! State {
     module_row_of_file_map.clear()
 }
 
-// The key of the module at import path `dotted`. The library module std.x has the key std_x,
-// so a package module whose key would also start with std_ takes a leading 0, which no
-// import path can spell; else the two would be one module, and share their C symbols.
-// In a C symbol the key follows a class digit or `_2`, so the 0 never reads as `_0`.
-pub fn module_key_for_path(dotted: Str) -> Str {
-    let key = dotted.replace(".", "_")
-    if key.starts_with("std_") && !dotted.starts_with("std.") { return "0{key}" }
-    key
+// Which group of packages a module comes from. Two modules of one import path can both load
+// only from different groups: a local file and a lock package's file, or a local file and a
+// bundled package's file, each found from its own package's root.
+pub type ModuleOrigin {
+    // The root package, the standard library, or a pseudo module.
+    Local
+    // A lock package (blink.lock).
+    Dependency
+    // A package bundled with the toolchain (pkg.*).
+    Bundled
+    // No file: an import that found nothing still names a module, which no loaded module is.
+    Unresolved
 }
 
-// Adds the row of a module and returns its id. A later row with the same key wins the key
-// lookup, as two import paths that flatten to one key name one module today.
+// The key of the module at import path `dotted` from `origin`.
+// Encoding: each segment with every `_` written `_1`, the segments joined by `_`, after a
+// prefix of `_0` for a Dependency module, `_2` for a Bundled one, `_3` for an Unresolved one,
+// and none for a Local one. A module whose segments hold no `_` keeps its dotted path with `.`
+// written `_`.
+// Injective: a segment is an identifier, so it is not empty and does not start with a digit.
+// The first two bytes give the origin: `_0`, `_2` or `_3` start only a prefixed key, as a
+// Local key starts with a letter or with `_1`. After the prefix, read left to right, a `_`
+// then `1` is a `_` of a segment, and a `_` then any other byte ends a segment, as the next
+// segment starts with a letter or with `_1`. So a key decodes to one origin and one path.
+// One path names one module of each origin. Local: std.* loads only from the toolchain,
+// blink.ffi and blink.core only as pseudo modules, and any other path only from the root.
+// Dependency: a lock package's paths start with its own `org.name`. Bundled: pkg.* names
+// one toolchain file. The entry key `__main__` decodes to an empty segment, so no path
+// takes it.
+pub fn module_key(dotted: Str, origin: ModuleOrigin) -> Str ! State {
+    if !module_path_is_ident(dotted) {
+        diag_ice_abort("ModulePathNotIdent", MODULE_PATH_NOT_IDENT, "module path `{dotted}` has a segment that is not an identifier")
+    }
+    let prefix = match origin {
+        ModuleOrigin.Local => ""
+        ModuleOrigin.Dependency => "_0"
+        ModuleOrigin.Bundled => "_2"
+        ModuleOrigin.Unresolved => "_3"
+    }
+    prefix.concat(encode_module_path(dotted))
+}
+
+// The key of the toolchain module at `dotted`, a std.* or blink.* path, which only the
+// toolchain provides, so its origin is Local. It skips module_key's check so a module-level
+// key constant needs no effect: every `dotted` is a compiler-spelled path or the name of a
+// toolchain file, and the module table test checks that each of those is an identifier.
+pub fn toolchain_module_key(dotted: Str) -> Str { encode_module_path(dotted) }
+
+// The key of the library module std.`rest`, unchecked as toolchain_module_key is. The one
+// `rest` a user writes, in tc_report_member_read_as_value, is a built-in namespace name.
+pub fn std_key(rest: Str) -> Str { encode_module_path("std.{rest}") }
+
+// The keys the compiler compares against on each node or call, made once.
+pub let STD_BYTES_KEY: Str = std_key("bytes")
+pub let STD_DB_KEY: Str = std_key("db")
+pub let STD_ERRNO_KEY: Str = std_key("errno")
+pub let STD_FS_KEY: Str = std_key("fs")
+pub let STD_INT_CONV_KEY: Str = std_key("int_conv")
+pub let STD_IO_DERIVED_KEY: Str = std_key("io_derived")
+pub let STD_ITER_KEY: Str = std_key("iter")
+pub let STD_JSON_KEY: Str = std_key("json")
+pub let STD_LIST_KEY: Str = std_key("list")
+pub let STD_MAP_KEY: Str = std_key("map")
+pub let STD_NET_KEY: Str = std_key("net")
+pub let STD_NET_TCP_KEY: Str = std_key("net_tcp")
+pub let STD_NUM_KEY: Str = std_key("num")
+pub let STD_PANIC_KEY: Str = std_key("panic")
+pub let STD_PROCESS_KEY: Str = std_key("process")
+pub let STD_SB_KEY: Str = std_key("sb")
+pub let STD_STR_KEY: Str = std_key("str")
+pub let STD_TERM_KEY: Str = std_key("term")
+pub let STD_TESTING_KEY: Str = std_key("testing")
+pub let STD_TIME_KEY: Str = std_key("time")
+pub let STD_TRAITS_KEY: Str = std_key("traits")
+pub let BLINK_CORE_KEY: Str = toolchain_module_key("blink.core")
+
+fn encode_module_path(dotted: Str) -> Str {
+    dotted.replace("_", "_1").replace(".", "_")
+}
+
+// True when each segment of `dotted` has identifier bytes: the paths module_key can encode. A
+// keyword segment encodes as well as any other, and the parser keeps keywords out of imports.
+pub fn module_path_is_ident(dotted: Str) -> Bool {
+    for seg in dotted.split(".") {
+        if !is_ident_bytes(seg) { return false }
+    }
+    true
+}
+
+// Adds the row of a module and returns its id. A key names one module, so a second add for
+// a key must be the same module, and it gets the row the first add made.
 pub fn module_table_add(path: Str, local_path: Str, package: Str, file: Str, key: Str, is_entry: Bool) -> Int ! State {
+    match module_row_of_key_map.get(key) {
+        Some(prev) => {
+            let row = module_rows.get(prev).unwrap()
+            if row.file != file || row.path != path {
+                diag_ice_abort("ModuleKeyClash", MODULE_KEY_CLASH, "module key `{key}` names both `{row.path}` ({row.file}) and `{path}` ({file})")
+            }
+            return prev
+        }
+        None => {}
+    }
     let id = module_rows.len()
     let display = if is_entry { "main" } else { path }
     module_rows.push(ModuleRow { id: id, path: path, local_path: local_path, package: package, file: file, key: key, c_prefix: key, display: display, is_entry: is_entry })

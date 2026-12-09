@@ -1,0 +1,213 @@
+// Two modules whose import paths read alike once `.` and `_` are blurred are still two modules:
+// each keeps its own declarations and C symbols, in the one-unit and in the per-module build.
+// And an import path names the file its segments name, never a file whose name only flattens
+// to the same string.
+
+import std.process.{ProcessResult}
+import compile_test_helpers.{blink_in_project, scratch_root}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn write_files(root: Str, files: List[(Str, Str)]) ! FS.Write, Process.Spawn {
+    for f in files {
+        let _ = sh("mkdir -p $(dirname {root}/{f.0})")
+        fs.write("{root}/{f.0}", f.1).unwrap()
+    }
+}
+
+fn lock_entry(dir: Str, name: Str, sub: Str) -> Str {
+    "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\nsource = \"path:{dir}/{sub}\"\nhash = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n"
+}
+
+// A package `app` in a fresh directory, with path dependencies `deps` (name, sub-directory,
+// files). Returns the directory that holds `app/` and each dependency.
+fn new_workspace(app_files: List[(Str, Str)], deps: List[(Str, Str, List[(Str, Str)])]) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    let dir = sh("mktemp -d {scratch_root()}/module_keys.XXXXXX").out.trim()
+    let mut dep_lines = ""
+    let mut lock = "[metadata]\nlockfile-version = 1\n"
+    for d in deps {
+        write_files("{dir}/{d.1}", d.2)
+        fs.write("{dir}/{d.1}/blink.toml", "[package]\nname = \"{d.0}\"\nversion = \"0.1.0\"\n").unwrap()
+        dep_lines = dep_lines.concat("\"{d.0}\" = \{ path = \"../{d.1}\" }\n")
+        lock = lock.concat(lock_entry(dir, d.0, d.1))
+    }
+    write_files("{dir}/app", app_files)
+    let toml = if dep_lines == "" { "" } else { "\n[dependencies]\n{dep_lines}" }
+    fs.write("{dir}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n{toml}").unwrap()
+    if deps.len() > 0 { fs.write("{dir}/app/blink.lock", lock).unwrap() }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn last_line(text: Str) -> Str {
+    let lines = text.trim().split("\n")
+    lines.get(lines.len() - 1) ?? ""
+}
+
+// The program's line is the last one: a build with dependencies can print a line before it.
+fn expect_runs_with(app_files: List[(Str, Str)], deps: List[(Str, Str, List[(Str, Str)])], want: Str) ! IO, FS.Write, Process.Spawn, Env.Read {
+    let dir = new_workspace(app_files, deps)
+    let mut ok = true
+    for args in ["check src/main.bl", "run --no-per-module src/main.bl", "run --per-module src/main.bl"] {
+        let r = blink_in_project("{dir}/app", args)
+        let ran = args.starts_with("check") || last_line(r.out) == want
+        // A --per-module build that falls back to one C unit would pass without the per-module path.
+        let fell_back = args.contains("--per-module") && !args.contains("--no-per") && r.err_out.contains("--per-module ignored")
+        if !r.success() || !ran || fell_back {
+            io.eprintln("blink {args}: {r.end}\n{r.out}{r.err_out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+fn expect_runs(app_files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn, Env.Read {
+    expect_runs_with(app_files, [], want)
+}
+
+fn f_returning(n: Int) -> Str { "pub fn f() -> Int \{ {n} }\n" }
+
+test "modules a.b and a_b are two modules" {
+    let main = ("src/main.bl", "import a.b\nimport a_b\nfn main() \{ io.println(\"\{b.f()} \{a_b.f()}\") }\n")
+    expect_runs([("src/a/b.bl", f_returning(1)), ("src/a_b.bl", f_returning(2)), main], "1 2")
+}
+
+test "modules a.b_c and a_b.c are two modules" {
+    let main = ("src/main.bl", "import a.b_c\nimport a_b.c\nfn main() \{ io.println(\"\{b_c.f()} \{c.f()}\") }\n")
+    expect_runs([("src/a/b_c.bl", f_returning(1)), ("src/a_b/c.bl", f_returning(2)), main], "1 2")
+}
+
+test "a segment that starts or ends with an underscore keeps its module apart" {
+    let main = ("src/main.bl", "import a_.b\nimport a._b\nimport a__b\nfn main() \{ io.println(\"\{b.f()} \{_b.f()} \{a__b.f()}\") }\n")
+    expect_runs([("src/a_/b.bl", f_returning(1)), ("src/a/_b.bl", f_returning(2)), ("src/a__b.bl", f_returning(3)), main], "1 2 3")
+}
+
+test "a user module pkg_manifest builds and runs beside the bundled pkg.manifest" {
+    let mine = ("src/pkg_manifest.bl", f_returning(4))
+    let main = ("src/main.bl", "import pkg_manifest\nimport pkg.manifest.\{is_reserved_org}\nfn main() \{ io.println(\"\{pkg_manifest.f()} \{is_reserved_org(\"std\")}\") }\n")
+    expect_runs([mine, main], "4 true")
+}
+
+test "a dependency acme/json_lexer and a local module acme.json.lexer are two modules" {
+    let dep = ("acme/json_lexer", "jl", [("src/json_lexer.bl", "pub fn name() -> Str \{ \"dep\" }\n")])
+    let mine = ("src/acme/json/lexer.bl", "pub fn name() -> Str \{ \"local\" }\n")
+    let main = ("src/main.bl", "import acme.json_lexer\nimport acme.json.lexer\nfn main() \{ io.println(\"\{json_lexer.name()} \{lexer.name()}\") }\n")
+    expect_runs_with([mine, main], [dep], "dep local")
+}
+
+test "a module of dependency acme/json and the entry of dependency acme/json_lexer are two modules" {
+    let json = ("acme/json", "aj", [
+        ("src/json.bl", "import lexer\npub fn parse() -> Str \{ lexer.name() }\n"),
+        ("src/lexer.bl", "pub fn name() -> Str \{ \"json-lexer\" }\n"),
+    ])
+    let json_lexer = ("acme/json_lexer", "jl", [("src/json_lexer.bl", "pub fn name() -> Str \{ \"json_lexer\" }\n")])
+    let main = ("src/main.bl", "import acme.json\nimport acme.json_lexer\nfn main() \{ io.println(\"\{json.parse()} \{json_lexer.name()}\") }\n")
+    expect_runs_with([main], [json, json_lexer], "json-lexer json_lexer")
+}
+
+test "a local module and a dependency module of one import path are two modules" {
+    let json = ("acme/json", "aj", [
+        ("src/json.bl", "import lexer\npub fn parse() -> Str \{ lexer.name() }\n"),
+        ("src/lexer.bl", "pub fn name() -> Str \{ \"dep\" }\n"),
+    ])
+    // The dependency's own `import lexer` finds its own file, and the app's import finds the
+    // app's file. The two files must not merge into one module.
+    let mine = ("src/acme/json/lexer.bl", "pub fn name() -> Str \{ \"local\" }\n")
+    let main = ("src/main.bl", "import acme.json\nimport acme.json.lexer as alex\nfn main() \{ io.println(\"\{json.parse()} \{alex.name()}\") }\n")
+    expect_runs_with([mine, main], [json], "dep local")
+}
+
+test "import std.net.tcp does not find std.net_tcp" {
+    let dir = new_workspace([("src/main.bl", "import std.net.tcp\nfn main() \{ io.println(\"ok\") }\n")], [])
+    let r = blink_in_project("{dir}/app", "check src/main.bl")
+    cleanup(dir)
+    let text = "{r.out}{r.err_out}"
+    if r.success() || !text.contains("module not found: std.net.tcp") { io.eprintln("blink check: {r.end}\n{text}") }
+    assert(!r.success())
+    assert(text.contains("module not found: std.net.tcp"))
+}
+
+test "import std.fs.ops does not find std.fs_ops" {
+    let dir = new_workspace([("src/main.bl", "import std.fs.ops\nfn main() \{ io.println(\"ok\") }\n")], [])
+    let r = blink_in_project("{dir}/app", "check src/main.bl")
+    cleanup(dir)
+    let text = "{r.out}{r.err_out}"
+    if r.success() || !text.contains("module not found: std.fs.ops") { io.eprintln("blink check: {r.end}\n{text}") }
+    assert(!r.success())
+    assert(text.contains("module not found: std.fs.ops"))
+}
+
+test "a local module and a bundled module of one import path are two modules" {
+    let dd = ("acme/dd", "dd", [("src/dd.bl", "import pkg.manifest\npub fn r() -> Bool \{ manifest.is_reserved_org(\"std\") }\n")])
+    // The dependency's own import finds the bundled file, and the app's import finds the app's
+    // file. The two files must not merge into one module.
+    let mine = ("src/pkg/manifest.bl", "pub fn is_reserved_org(o: Str) -> Bool \{ false }\n")
+    let main = ("src/main.bl", "import acme.dd\nimport pkg.manifest\nfn main() \{ io.println(\"\{dd.r()} \{manifest.is_reserved_org(\"std\")}\") }\n")
+    expect_runs_with([mine, main], [dd], "true false")
+}
+
+// The parser drops an import whose path holds a token that is not an identifier, so the
+// import stays a parse error, even when a file of that name exists.
+test "an import path with a token that is not an identifier is only a parse error" {
+    let main = ("src/main.bl", "pub import 5217\nimport a.\nfn main() \{ io.println(\"ok\") }\n")
+    let dir = new_workspace([main, ("src/5217.bl", "pub fn f() \{}\n")], [])
+    let r = blink_in_project("{dir}/app", "check src/main.bl")
+    cleanup(dir)
+    let text = "{r.out}{r.err_out}"
+    let ok = !r.success() && text.contains("expected IDENT, got INT") && text.contains("expected IDENT, got NEWLINE") && !text.contains("internal compiler error")
+    if !ok { io.eprintln("blink check: {r.end}\n{text}") }
+    assert(ok)
+}
+
+// Each of check and both run modes fails, its report holds each of `texts`, and no mode
+// reports an internal compiler error.
+fn expect_fails_saying(dir: Str, texts: List[Str]) ! IO, Process.Spawn {
+    let mut ok = true
+    for args in ["check src/main.bl", "run --no-per-module src/main.bl", "run --per-module src/main.bl"] {
+        let r = blink_in_project("{dir}/app", args)
+        let text = "{r.out}{r.err_out}"
+        let mut said = true
+        for t in texts {
+            if !text.contains(t) { said = false }
+        }
+        if r.success() || !said || text.contains("internal compiler error") {
+            io.eprintln("blink {args}: {r.end}\n{text}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+test "an import path that is a keyword is only a parse error" {
+    let main = ("src/main.bl", "import nosuch.mod\nfn main() \{ io.println(\"ok\") }\n")
+    expect_fails_saying(new_workspace([main], []), ["KeywordAsIdentifier", "`mod` is a keyword"])
+}
+
+test "an import of a module that no file holds is only a module-not-found error" {
+    let main = ("src/main.bl", "import nosuch.thing\nfn main() \{ io.println(\"ok\") }\n")
+    expect_fails_saying(new_workspace([main], []), ["module not found: nosuch.thing"])
+}
+
+test "a re-export of a module that no file holds is only a module-not-found error" {
+    let re = ("src/re.bl", "pub import nosuch.thing\n")
+    let main = ("src/main.bl", "import re\nimport nosuch.thing\nfn main() \{ io.println(\"ok\") }\n")
+    expect_fails_saying(new_workspace([re, main], []), ["module not found: nosuch.thing"])
+}
+
+// The entry file of a dependency comes from the name in its own manifest, and that name becomes
+// a segment of the entry's module path. A name the manifest rules refuse stops the build with
+// a report on that name.
+test "a dependency whose manifest name has a hyphen is only an invalid-name error" {
+    let dep = ("acme/json", "aj", [("src/json-x.bl", "pub fn name() -> Str \{ \"dep\" }\n")])
+    let main = ("src/main.bl", "import acme.json\nfn main() \{ io.println(json.name()) }\n")
+    let dir = new_workspace([main], [dep])
+    fs.write("{dir}/aj/blink.toml", "[package]\nname = \"acme/json-x\"\nversion = \"0.1.0\"\n").unwrap()
+    expect_fails_saying(dir, ["package name 'acme/json-x' is invalid"])
+}
