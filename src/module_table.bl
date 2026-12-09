@@ -8,13 +8,12 @@
 // C identifier, because pool names split at a dot and C names take the key raw.
 // module_key is the one place that makes a key from an import path.
 
-import diagnostics.{diag_ice_abort, MODULE_KEY_CLASH, MODULE_PATH_NOT_IDENT}
+import diagnostics.{diag_ice_abort, MODULE_KEY_CLASH, MODULE_PATH_NOT_IDENT, MODULE_WITHOUT_ROW}
 import tokens.{is_ident_bytes}
 
 pub type ModuleRow {
     id: Int
-    // The dotted import path (`a.deep`). The entry file's row has "" until the entry takes its
-    // path-derived name.
+    // The dotted import path (`a.deep`), or "" for an entry file that has no module name.
     path: Str
     // The path a file of the same package writes to import the module. It differs from path
     // only in a dependency: its own files write `util` for the module others import as
@@ -24,6 +23,9 @@ pub type ModuleRow {
     package: Str
     // The source file as a diagnostic shows it, or "" for a pseudo module.
     file: Str
+    // The file with each `.`, `..` and symbolic link resolved, or "" for a pseudo module. Two
+    // spellings of one file are one module, so the table finds a module by this form.
+    real: Str
     key: Str
     // What a per-module C name and build file embed raw (`{c_prefix}.h`). Today the key.
     c_prefix: Str
@@ -32,14 +34,20 @@ pub type ModuleRow {
     is_entry: Bool
 }
 
-let mut module_rows: List[ModuleRow] = []
-let mut module_row_of_key_map: Map[Str, Int] = Map()
-let mut module_row_of_file_map: Map[Str, Int] = Map()
+type ModuleTable {
+    rows: List[ModuleRow]
+    of_key: Map[Str, Int]
+    // By the real file.
+    of_file: Map[Str, Int]
+    // The key of the row with is_entry, or "" before the loader adds it. A field, not a row
+    // lookup, because the checker and the C namer ask "is this the entry" for each node.
+    entry_key: Str
+}
+
+let mut table: ModuleTable = ModuleTable { rows: [], of_key: Map(), of_file: Map(), entry_key: "" }
 
 pub fn module_table_clear() ! State {
-    module_rows.clear()
-    module_row_of_key_map.clear()
-    module_row_of_file_map.clear()
+    table = ModuleTable { rows: [], of_key: Map(), of_file: Map(), entry_key: "" }
 }
 
 // Which group of packages a module comes from. Two modules of one import path can both load
@@ -56,6 +64,10 @@ pub type ModuleOrigin {
     Unresolved
 }
 
+// The key of an entry file that has no module name (sections/07 §10.1: a file outside src/).
+// No import path reaches it, and a build has one entry, so one key serves every such file.
+pub let UNNAMED_ENTRY_KEY: Str = "_4"
+
 // The key of the module at import path `dotted` from `origin`.
 // Encoding: each segment with every `_` written `_1`, the segments joined by `_`, after a
 // prefix of `_0` for a Dependency module, `_2` for a Bundled one, `_3` for an Unresolved one,
@@ -69,8 +81,7 @@ pub type ModuleOrigin {
 // One path names one module of each origin. Local: std.* loads only from the toolchain,
 // blink.ffi and blink.core only as pseudo modules, and any other path only from the root.
 // Dependency: a lock package's paths start with its own `org.name`. Bundled: pkg.* names
-// one toolchain file. The entry key `__main__` decodes to an empty segment, so no path
-// takes it.
+// one toolchain file. UNNAMED_ENTRY_KEY starts `_4`, which no key of this fn starts with.
 pub fn module_key(dotted: Str, origin: ModuleOrigin) -> Str ! State {
     if !module_path_is_ident(dotted) {
         diag_ice_abort("ModulePathNotIdent", MODULE_PATH_NOT_IDENT, "module path `{dotted}` has a segment that is not an identifier")
@@ -133,36 +144,57 @@ pub fn module_path_is_ident(dotted: Str) -> Bool {
 
 // Adds the row of a module and returns its id. A key names one module, so a second add for
 // a key must be the same module, and it gets the row the first add made.
-pub fn module_table_add(path: Str, local_path: Str, package: Str, file: Str, key: Str, is_entry: Bool) -> Int ! State {
-    match module_row_of_key_map.get(key) {
+pub fn module_table_add(path: Str, local_path: Str, package: Str, file: Str, real: Str, key: Str, is_entry: Bool) -> Int ! State {
+    match table.of_key.get(key) {
         Some(prev) => {
-            let row = module_rows.get(prev).unwrap()
-            if row.file != file || row.path != path {
+            let row = table.rows.get(prev).unwrap()
+            if row.real != real || row.path != path {
                 diag_ice_abort("ModuleKeyClash", MODULE_KEY_CLASH, "module key `{key}` names both `{row.path}` ({row.file}) and `{path}` ({file})")
             }
             return prev
         }
         None => {}
     }
-    let id = module_rows.len()
-    let display = if is_entry { "main" } else { path }
-    module_rows.push(ModuleRow { id: id, path: path, local_path: local_path, package: package, file: file, key: key, c_prefix: key, display: display, is_entry: is_entry })
-    module_row_of_key_map.insert(key, id)
-    if file != "" { module_row_of_file_map.insert(file, id) }
+    let id = table.rows.len()
+    // The spec gives an entry outside src/ no module name yet; diagnostics keep calling it `main`.
+    let display = if path != "" { path } else if is_entry { "main" } else { file }
+    table.rows.push(ModuleRow { id: id, path: path, local_path: local_path, package: package, file: file, real: real, key: key, c_prefix: key, display: display, is_entry: is_entry })
+    table.of_key.insert(key, id)
+    if real != "" { table.of_file.insert(real, id) }
+    if is_entry { table.entry_key = key }
     id
 }
 
+// The key of the module the build was given (the file that declares `fn main`).
+pub fn entry_module_key() -> Str ! State {
+    if table.entry_key == "" {
+        return diag_ice_abort("ModuleWithoutRow", MODULE_WITHOUT_ROW, "the entry module is asked for before the loader adds its row")
+    }
+    table.entry_key
+}
+
+// Whether `key` is the module the build was given.
+pub fn module_is_entry(key: Str) -> Bool ! State {
+    key != "" && key == table.entry_key
+}
+
+// Whether `key` is an entry file with no module name, which no import reaches and whose names
+// have no qualified spelling (sections/07 §10.1).
+pub fn module_is_unnamed_entry(key: Str) -> Bool {
+    key == UNNAMED_ENTRY_KEY
+}
+
 pub fn module_row_of_key(key: Str) -> Option[ModuleRow] ! State {
-    match module_row_of_key_map.get(key) {
-        Some(id) => module_rows.get(id)
+    match table.of_key.get(key) {
+        Some(id) => table.rows.get(id)
         None => None
     }
 }
 
-// The key of the module read from `file` (as a diagnostic shows the path), or "".
-pub fn module_table_key_of_file(file: Str) -> Str ! State {
-    match module_row_of_file_map.get(file) {
-        Some(id) => match module_rows.get(id) {
+// The key of the module read from the real file `real`, or "".
+pub fn module_table_key_of_file(real: Str) -> Str ! State {
+    match table.of_file.get(real) {
+        Some(id) => match table.rows.get(id) {
             Some(r) => r.key
             None => ""
         }

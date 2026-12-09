@@ -2,6 +2,10 @@
 
 ## Context
 
+These notes call the entry unit `__main__`, the key the entry module had when they were
+written. The entry module now has the key of its path under `src/` (`main` for
+`src/main.bl`), or `_4` for a file outside `src/`.
+
 Blink's compiler can emit a program in two shapes:
 
 1. **Monolith** — one fat `.c` for the whole program (entry + every

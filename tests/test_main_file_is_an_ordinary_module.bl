@@ -1,0 +1,297 @@
+// The file that declares `fn main` is an ordinary module (sections/07 §10.1): it takes the
+// module name its path under src/ gives, also when it is the file given to `blink build` or
+// `blink run`, and a sibling imports it selectively or by qualifier. A file is one module
+// however the build reaches it.
+
+import std.process.{ProcessResult}
+import compile_test_helpers.{blink_in_project}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn new_package(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_main_module.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files {
+        let _ = sh("mkdir -p $(dirname {dir}/{f.0})")
+        fs.write("{dir}/{f.0}", f.1).unwrap()
+    }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn per_module_fell_back(r: ProcessResult) -> Bool {
+    r.err_out.contains("--per-module ignored")
+}
+
+// Checks, then runs in the one-unit and in the per-module build, `entry` given as `entry`.
+fn expect_runs_as(files: List[(Str, Str)], entry: Str, want: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check {entry}", "run --no-per-module {entry}", "run --per-module {entry}"] {
+        let r = blink_in_project(dir, args)
+        let ran = args.starts_with("check") || r.out.trim().ends_with(want)
+        let fell_back = args.contains("--per-module") && !args.contains("--no-per") && per_module_fell_back(r)
+        if !r.success() || !ran || fell_back {
+            io.eprintln("blink {args}: {r.end}\n{r.out}{r.err_out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+fn expect_runs(files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn {
+    expect_runs_as(files, "src/main.bl", want)
+}
+
+// `blink check {entry}` fails and prints each of `wants`.
+fn expect_check_fails(files: List[(Str, Str)], entry: Str, wants: List[Str]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in_project(dir, "check {entry}")
+    cleanup(dir)
+    let text = "{r.out}{r.err_out}"
+    let mut ok = !r.success()
+    for w in wants {
+        if !text.contains(w) { ok = false }
+    }
+    if !ok { io.eprintln("blink check {entry}: {r.end}\n{text}") }
+    assert(ok)
+}
+
+// `blink check {entry}` fails and prints none of `unwanted`.
+fn expect_check_leaves_out(files: List[(Str, Str)], entry: Str, unwanted: List[Str]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in_project(dir, "check {entry}")
+    cleanup(dir)
+    let text = "{r.out}{r.err_out}"
+    let mut ok = true
+    for w in unwanted {
+        if text.contains(w) { ok = false }
+    }
+    if !ok { io.eprintln("blink check {entry}: {r.end}\n{text}") }
+    assert(ok)
+}
+
+let MAIN_SHARED: Str = "import util\n\npub fn shared() -> Int \{\n    7\n}\n\nfn main() \{\n    io.println(\"\{util.twice()}\")\n}\n"
+
+test "a sibling reaches a pub fn of the main file by qualifier" {
+    let util = ("src/util.bl", "import main\n\npub fn twice() -> Int \{\n    main.shared() * 2\n}\n")
+    expect_runs([("src/main.bl", MAIN_SHARED), util], "14")
+}
+
+test "a sibling selects a pub fn of the main file" {
+    let util = ("src/util.bl", "import main.\{shared}\n\npub fn twice() -> Int \{\n    shared() * 2\n}\n")
+    expect_runs([("src/main.bl", MAIN_SHARED), util], "14")
+}
+
+test "a sibling that selects one name of the main file still reaches another by qualifier" {
+    let main = "import util\n\npub fn shared() -> Int \{\n    7\n}\n\npub fn other() -> Int \{\n    1\n}\n\nfn main() \{\n    io.println(\"\{util.twice()}\")\n}\n"
+    let util = ("src/util.bl", "import main.\{shared}\n\npub fn twice() -> Int \{\n    shared() * 2 + main.other()\n}\n")
+    expect_runs([("src/main.bl", main), util], "15")
+}
+
+test "a bare pub name of the main file that a selective import leaves out offers the qualified form" {
+    let main = "import util\n\npub fn shared() -> Int \{\n    7\n}\n\npub fn other() -> Int \{\n    1\n}\n\nfn main() \{\n    io.println(\"\{util.twice()}\")\n}\n"
+    let util = ("src/util.bl", "import main.\{shared}\n\npub fn twice() -> Int \{\n    shared() * 2 + other()\n}\n")
+    expect_check_fails([("src/main.bl", main), util], "src/main.bl", ["ImportNotSelected", "main.other"])
+}
+
+test "the qualifier main of a sibling does not reach the private fn main" {
+    let util = ("src/util.bl", "import main\n\npub fn twice() -> Int \{\n    main.shared() * 2\n}\n")
+    expect_check_leaves_out([("src/main.bl", MAIN_SHARED), util], "src/main.bl", ["PrivateItemAccess", "UnusedImport"])
+}
+
+test "a sibling with its own fn main that imports main takes the qualifier's name" {
+    let main = "import tool\n\npub fn shared() -> Int \{\n    7\n}\n\nfn main() \{\n    io.println(\"\{tool.run()}\")\n}\n"
+    let tool = ("src/tool.bl", "import main\n\npub fn run() -> Int \{\n    main.shared()\n}\n\nfn main() \{\n    io.println(\"tool\")\n}\n")
+    expect_check_fails([("src/main.bl", main), tool], "src/main.bl", ["DuplicateSymbol", "src/tool.bl"])
+}
+
+test "an effect of the main file is written through the qualifier in a sibling and bare in main" {
+    let main = "import util\n\npub effect Log \{\n    effect Write \{\n        fn log(msg: Str)\n    }\n}\n\nfn main() \{\n    io.println(\"\{util.g()}\")\n}\n"
+    let util = ("src/util.bl", "import main\n\npub fn f() -> Int ! main.Log \{\n    1\n}\n\npub fn g() -> Int \{\n    f()\n}\n")
+    expect_check_fails([("src/main.bl", main), util], "src/main.bl", ["call to `f` needs effect `main.Log`, which `g` does not declare", "add `main.Log` to the `!` list of `g`"])
+    expect_check_leaves_out([("src/main.bl", main), util], "src/main.bl", ["UnknownEffect", "`main` is not an effect"])
+}
+
+// sections/07 §10.1, the two files as the spec prints them.
+test "a private item of the main file is PrivateItemAccess on that item in a sibling" {
+    let main = #"// src/main.bl, given to `blink run src/main.bl`
+import helper
+
+pub fn shared() -> Int {
+    7
+}
+
+fn secret() -> Int {
+    42
+}
+
+fn main() {
+    let n = helper.twice()
+    io.println("{n}")
+}
+"#
+    let helper = #"// src/helper.bl
+import main
+
+pub fn twice() -> Int {
+    main.shared() * 2      // qualified access to module `main`
+}
+
+fn peek() -> Int {
+    main.secret()          // error E1003 PrivateItemAccess: `secret` is private to module `main`
+}
+"#
+    expect_check_fails([("src/main.bl", main), ("src/helper.bl", helper)], "src/main.bl", ["PrivateItemAccess", "`secret`", "src/helper.bl:9:"])
+    expect_check_leaves_out([("src/main.bl", main), ("src/helper.bl", helper)], "src/main.bl", ["`main` from another module"])
+}
+
+// sections/07 §10.1: an import that names a file outside src/.
+test "an import of a file outside src/ is ModuleNotFound with the move help" {
+    let entry = #"// src/myapp.bl; the package also has examples/util.bl and no src/util.bl
+import util              // error E1200 ModuleNotFound
+                         // help: files outside `src/` are not modules; move the file under `src/`
+
+fn main() {
+    io.println("{util.f()}")
+}
+"#
+    let files = [("src/myapp.bl", entry), ("examples/util.bl", "pub fn f() -> Int \{ 1 }\n")]
+    expect_check_fails(files, "src/myapp.bl", ["ModuleNotFound", "files outside `src/` are not modules; move the file under `src/`"])
+}
+
+test "an import that matches no file outside src/ gets no move help" {
+    let entry = "import util\n\nfn main() \{\n    io.println(\"\{util.f()}\")\n}\n"
+    let files = [("src/myapp.bl", entry)]
+    expect_check_fails(files, "src/myapp.bl", ["ModuleNotFound"])
+    expect_check_leaves_out(files, "src/myapp.bl", ["files outside `src/`"])
+}
+
+// A path no file under src/ can answer: std, blink and pkg are the toolchain's, and a declared
+// dependency's path names that package. A file outside src/ with that path is not the cause.
+test "a failed std, blink or pkg import gets no move help from a file outside src/ with its path" {
+    for path in ["std.foo", "blink.foo", "pkg.foo"] {
+        let entry = "import {path}\n\nfn main() \{\n    io.println(\"\{foo.f()}\")\n}\n"
+        let files = [("src/myapp.bl", entry), ("examples/{path.replace(".", "/")}.bl", "pub fn f() -> Int \{ 1 }\n")]
+        expect_check_fails(files, "src/myapp.bl", ["ModuleNotFound"])
+        expect_check_leaves_out(files, "src/myapp.bl", ["files outside `src/`"])
+    }
+}
+
+test "a failed import under a declared dependency's path gets no move help" {
+    let manifest = "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/geo\" = \"1.0.0\"\n"
+    let entry = "import acme.geo.x\n\nfn main() \{\n    io.println(\"\{x.f()}\")\n}\n"
+    let files = [("blink.toml", manifest), ("src/myapp.bl", entry), ("examples/acme/geo/x.bl", "pub fn f() -> Int \{ 1 }\n")]
+    expect_check_fails(files, "src/myapp.bl", ["ModuleNotFound"])
+    expect_check_leaves_out(files, "src/myapp.bl", ["files outside `src/`"])
+}
+
+test "a file under a dot dir or build/ gets no move help" {
+    let entry = "import a.b\n\nfn main() \{\n    io.println(\"\{b.f()}\")\n}\n"
+    for dir in [".hidden", "build"] {
+        let files = [("src/myapp.bl", entry), ("{dir}/a/b.bl", "pub fn f() -> Int \{ 1 }\n")]
+        expect_check_fails(files, "src/myapp.bl", ["ModuleNotFound"])
+        expect_check_leaves_out(files, "src/myapp.bl", ["files outside `src/`"])
+    }
+}
+
+// The help reads the package dir afresh on each check: a file added there after the first check
+// gives the help on the second.
+test "a file put outside src/ after a check gives the move help on the next check" {
+    let entry = "import util\n\nfn main() \{\n    io.println(\"\{util.f()}\")\n}\n"
+    let dir = new_package([("src/myapp.bl", entry)])
+    let first = blink_in_project(dir, "check src/myapp.bl")
+    let _ = sh("mkdir -p {dir}/examples")
+    fs.write("{dir}/examples/util.bl", "pub fn f() -> Int \{ 1 }\n").unwrap()
+    let second = blink_in_project(dir, "check src/myapp.bl")
+    cleanup(dir)
+    let help = "files outside `src/` are not modules"
+    let ok = !first.success() && !"{first.out}{first.err_out}".contains(help) && !second.success() && "{second.out}{second.err_out}".contains(help)
+    if !ok { io.eprintln("first: {first.out}{first.err_out}\nsecond: {second.out}{second.err_out}") }
+    assert(ok)
+}
+
+// A module-level `let mut` of the main file, written through the main file's own fns from a
+// sibling and read in main: two copies of the module would print 0.
+let MAIN_COUNTER: Str = "import util\n\nlet mut hits: Int = 0\n\npub fn bump() ! State \{\n    hits = hits + 1\n}\n\nfn main() \{\n    util.go()\n    util.go()\n    io.println(\"hits \{hits}\")\n}\n"
+let UTIL_COUNTER: Str = "import main\n\npub fn go() ! State \{\n    main.bump()\n}\n"
+
+test "the main file given to blink run and imported by a sibling is one module" {
+    expect_runs([("src/main.bl", MAIN_COUNTER), ("src/util.bl", UTIL_COUNTER)], "hits 2")
+}
+
+test "the main file is one module however its path is written on the command line" {
+    let files = [("src/main.bl", MAIN_COUNTER), ("src/util.bl", UTIL_COUNTER)]
+    expect_runs_as(files, "./src/main.bl", "hits 2")
+    let dir = new_package(files)
+    let r = blink_in_project(dir, "run {dir}/src/main.bl")
+    cleanup(dir)
+    if !r.success() || !r.out.trim().ends_with("hits 2") { io.eprintln("blink run <abs>: {r.end}\n{r.out}{r.err_out}") }
+    assert(r.success() && r.out.trim().ends_with("hits 2"))
+}
+
+test "the main file is one module through a path with an empty, `.` or `..` segment" {
+    let files = [("src/main.bl", MAIN_COUNTER), ("src/util.bl", UTIL_COUNTER)]
+    for entry in ["src//main.bl", "src/./main.bl", "src/../src/main.bl"] {
+        expect_runs_as(files, entry, "hits 2")
+    }
+}
+
+test "the main file is one module through a symlinked dir" {
+    let dir = new_package([("src/main.bl", MAIN_COUNTER), ("src/util.bl", UTIL_COUNTER)])
+    let _ = sh("ln -s src {dir}/lnk")
+    let r = blink_in_project(dir, "run lnk/main.bl")
+    cleanup(dir)
+    if !r.success() || !r.out.trim().ends_with("hits 2") { io.eprintln("blink run lnk/main.bl: {r.end}\n{r.out}{r.err_out}") }
+    assert(r.success() && r.out.trim().ends_with("hits 2"))
+}
+
+// A `.` in a file or dir name under src/ is no segment separator, so such a main file is not
+// the module of the dotted path it would flatten to.
+test "a main file with a dot in its file name builds next to the module of that dotted path" {
+    let entry = "import my.util\n\nfn main() \{\n    io.println(\"\{util.f()}\")\n}\n"
+    expect_runs_as([("src/my.util.bl", entry), ("src/my/util.bl", "pub fn f() -> Int \{ 5 }\n")], "src/my.util.bl", "5")
+}
+
+test "a main file with a dot in its dir name builds next to the module of that dotted path" {
+    let entry = "import a.b.main as m\n\nfn main() \{\n    io.println(\"\{m.f()}\")\n}\n"
+    expect_runs_as([("src/a.b/main.bl", entry), ("src/a/b/main.bl", "pub fn f() -> Int \{ 6 }\n")], "src/a.b/main.bl", "6")
+}
+
+test "the main file under a nested path takes that path as its module name" {
+    let cli = "import app.helper\n\npub fn shared() -> Int \{\n    3\n}\n\nfn main() \{\n    io.println(\"\{helper.twice()}\")\n}\n"
+    let helper = ("src/app/helper.bl", "import app.cli\n\npub fn twice() -> Int \{\n    cli.shared() * 2\n}\n")
+    expect_runs_as([("src/app/cli.bl", cli), helper], "src/app/cli.bl", "6")
+}
+
+test "a private item of a nested main file is reported against its path name" {
+    let cli = "import app.helper\n\nfn secret() -> Int \{\n    3\n}\n\nfn main() \{\n    io.println(\"\{helper.peek()}\")\n}\n"
+    let helper = ("src/app/helper.bl", "import app.cli\n\npub fn peek() -> Int \{\n    cli.secret()\n}\n")
+    expect_check_fails([("src/app/cli.bl", cli), helper], "src/app/cli.bl", ["PrivateItemAccess", "`secret`"])
+    expect_check_leaves_out([("src/app/cli.bl", cli), helper], "src/app/cli.bl", ["__main__"])
+}
+
+// Two files that each declare fn main, one importing the other: built in turn in one
+// directory, a unit one build wrote for `main` as the entry must not serve the other build,
+// where `main` is an imported module.
+test "per-module builds of two entries that share a module keep each entry's units apart" {
+    let main = "pub fn shared() -> Int \{\n    7\n}\n\nfn main() ! IO \{\n    io.println(\"main \{shared()}\")\n}\n"
+    let other = "import main as m\n\nfn main() \{\n    io.println(\"other \{m.shared()}\")\n}\n"
+    let dir = new_package([("src/main.bl", main), ("src/other.bl", other)])
+    let mut ok = true
+    for step in [("src/main.bl", "main 7"), ("src/other.bl", "other 7"), ("src/main.bl", "main 7"), ("src/other.bl", "other 7")] {
+        let r = blink_in_project(dir, "run --per-module {step.0}")
+        if !r.success() || !r.out.trim().ends_with(step.1) || per_module_fell_back(r) {
+            io.eprintln("blink run --per-module {step.0}: {r.end}\n{r.out}{r.err_out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}

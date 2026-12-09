@@ -7,9 +7,9 @@ asks it and never builds a name from parts.
 
 - Input is a declaration node id or a type id (tid). No function reads a type name
   string to decide a shape, and no function reads a `CT_` constant.
-- The module of a symbol is `node_source_module(decl)`. In a single-file build the
-  program's own module is `""`; in a package build it is `"__main__"`. Both spell no
-  module prefix.
+- The module of a symbol is `node_source_module(decl)`. The entry module (the row with
+  `is_entry`) has the key of its path under `src/`, or `_4` for a file outside `src/`.
+  Its key spells no module prefix.
 - A speller that cannot name a type returns an `ICE_SEG_*` sentinel from
   `diagnostics.bl`. It never puts a sentinel inside a longer name, so
   `diag_is_ice_seg` still finds it.

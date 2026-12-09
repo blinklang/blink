@@ -3,7 +3,7 @@ import lexer.{Lex, lex}
 import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_trait_name, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
 import tokens.{is_ident_bytes}
-import module_table.{module_table_add, module_table_clear, module_key, toolchain_module_key, ModuleOrigin, module_row_of_key, module_table_key_of_file}
+import module_table.{module_table_add, module_table_clear, module_key, toolchain_module_key, ModuleOrigin, module_table_key_of_file, module_path_is_ident, entry_module_key, module_is_entry, module_file_of_key, UNNAMED_ENTRY_KEY}
 import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_headers, CanonicalHeaders, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
@@ -739,7 +739,8 @@ pub fn note_audit_dir(file_path: Str) ! State, Env.Read, FS.Read {
     if root == "" { return }
     let manifest = manifest_path_for_src_root(root)
     if probe_file(manifest) {
-        loaded_inputs.audit_dirs.insert(file_path, path_dirname(manifest))
+        // Keyed as loaded_inputs.files holds the file.
+        loaded_inputs.audit_dirs.insert(source_identity(file_path), path_dirname(manifest))
     }
 }
 
@@ -919,10 +920,9 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
     with load_phase() {
         let parsed = parse_source(file_path, source)
         program = parsed.program
-        loaded_inputs.files.push(file_path)
         if package_root { note_audit_dir(file_path) }
-        record_source_nodes("__main__", parsed)
         add_entry_module_row()
+        record_source_nodes(entry_module_key(), parsed)
 
         reject_module_annotation(program, source, entry_module_name(file_path, src_root))
 
@@ -950,6 +950,16 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
     tc_import_modules = import_map_modules
     tc_import_qualifiers = import_map_qualifiers
     final_program
+}
+
+// The module of each imported program, in the order of the programs: the import map but for
+// the entry, which a sibling's import lists and which is the main program, not an imported one.
+pub fn imported_program_modules() -> List[Str] ! State {
+    let mut mods: List[Str] = []
+    for m in import_map_modules {
+        if !module_is_entry(m) { mods.push(m) }
+    }
+    mods
 }
 
 pub fn dots_to_slashes(s: Str) -> Str {
@@ -1040,15 +1050,45 @@ fn reject_one_module_annotation(ann: Int, source: Str, module_name: Str) ! State
     diag_set_fix_at(before_count, "delete the annotation", "", line, col, line, stop + 1)
 }
 
-// The module an entry file is: its path under src/ with dots for slashes, else its stem.
-pub fn entry_module_name(file_path: Str, src_root: Str) -> Str {
-    let pkg_rel = if src_root != "" && file_path.starts_with(src_root) {
-        file_path.byte_slice(src_root.byte_len(), file_path.byte_len())
-    } else {
-        path_stem(file_path)
+// The import path of an entry file: its path under src/ with dots for slashes, or "" for a
+// file outside src/, which no import reaches.
+fn entry_module_path(file_path: Str, src_root: Str) -> Str ! FS.Read {
+    if src_root == "" || !file_path.ends_with(".bl") { return "" }
+    let under = match path_under_dir(file_path, src_root) {
+        Some(r) => r
+        None => return ""
     }
-    let no_ext = if pkg_rel.ends_with(".bl") { pkg_rel.byte_slice(0, pkg_rel.byte_len() - 3) } else { pkg_rel }
-    no_ext.replace("/", ".")
+    let rel = under.byte_slice(0, under.byte_len() - 3)
+    let dotted = rel.replace("/", ".")
+    // An import of std.* or blink.* reaches the toolchain, never a file under src/.
+    if dotted.starts_with("std.") || dotted.starts_with("blink.") { return "" }
+    // A path under src/ that spells no import path (src/my-app.bl, or src/my.util.bl, whose dot
+    // no import writes as a separator) has no module name the spec gives yet; it builds as an
+    // entry outside src/ does, so a ruling changes only this line.
+    if !rel.contains(".") && module_path_is_ident(dotted) { dotted } else { "" }
+}
+
+// The module an entry file is, as a diagnostic names it: its import path, else its stem.
+pub fn entry_module_name(file_path: Str, src_root: Str) -> Str ! FS.Read {
+    let path = entry_module_path(file_path, src_root)
+    if path != "" { path } else { path_stem(file_path) }
+}
+
+// The file a path names, with each `.`, `..` and symbolic link resolved, so two spellings of
+// one file compare equal. A path realpath cannot resolve, such as an embedded file, is its own.
+fn source_identity(path: Str) -> Str ! FS.Read {
+    build_fs.real_path(path) ?? path
+}
+
+// The path of `file_path` below `dir`, compared as the files they name, or None when it is not
+// below it.
+fn path_under_dir(file_path: Str, dir: Str) -> Option[Str] ! FS.Read {
+    let file = source_identity(file_path)
+    let root = source_identity(if dir.ends_with("/") { dir.byte_slice(0, dir.byte_len() - 1) } else { dir })
+    if file.starts_with("{root}/") { return Some(file.byte_slice(root.byte_len() + 1, file.byte_len())) }
+    // A file realpath cannot resolve is compared as written.
+    if file == file_path && file_path.starts_with(dir) { return Some(file_path.byte_slice(dir.byte_len(), file_path.byte_len())) }
+    None
 }
 
 // Whether `name` can be one segment of an import path: a letter or `_`, then letters, digits
@@ -1694,10 +1734,37 @@ pub fn resolve_module_path(dotted_path: Str, src_root: Str) -> Str ! State, Diag
     let npkgs = lockfile_pkg_count()
     let mut help = removed_std_module_help(dotted_path)
     if help == "" { help = bare_import_dep_help(dotted_path, src_root) }
+    if help == "" { help = outside_src_module_help(dotted_path, src_root) }
     if npkgs > 0 {
         diag_error_no_loc_notes("ModuleNotFound", MODULE_NOT_FOUND, "module not found: {dotted_path} (looked at: {full_bl}, checked {npkgs} lockfile packages)", help, unknown_section_notes())
     } else {
         diag_error_no_loc_notes("ModuleNotFound", MODULE_NOT_FOUND, "module not found: {dotted_path} (looked at: {full_bl}; no dependencies - run `blink add` to add packages)", help, unknown_section_notes())
+    }
+    ""
+}
+
+// The help for an import whose file sits in a top-level dir of the package other than src/.
+// The rule is provisional: sections/07 §10.1 gives one example (`import util` with only
+// examples/util.bl) and leaves open which places the search covers, so the whole search is
+// here and a ruling on it changes only this fn. The listing is a recorded input: a file added
+// there can change the help.
+fn outside_src_module_help(dotted_path: Str, src_root: Str) -> Str ! State, FS.Read, Diag.Report {
+    if src_root == "" { return "" }
+    // A path the toolchain or a dependency owns names no file of this package, wherever it sits.
+    if dotted_path.starts_with("std.") || dotted_path.starts_with("blink.") || dotted_path.starts_with("pkg.") { return "" }
+    let segs = dotted_path.split(".")
+    if segs.len() > 1 && declared_dependencies(src_root).contains("{segs.get(0).unwrap()}/{segs.get(1).unwrap()}") { return "" }
+    let pkg_dir = path_parent(manifest_path_for_src_root(src_root))
+    let rel = "{dotted_path.replace(".", "/")}.bl"
+    let names = build_fs.list_or_empty(pkg_dir).sort()
+    loaded_inputs.scanned_dirs.push(pkg_dir)
+    loaded_inputs.scanned_listings.push(names.join("\n"))
+    for name in names {
+        if name == "src" || name == "build" || name.starts_with(".") { continue }
+        if !build_fs.path_is_dir(path_join(pkg_dir, name)) { continue }
+        if probe_file(path_join(pkg_dir, path_join(name, rel))) {
+            return "files outside `src/` are not modules; move the file under `src/`"
+        }
     }
     ""
 }
@@ -1707,28 +1774,35 @@ pub fn resolve_module_path(dotted_path: Str, src_root: Str) -> Str ! State, Diag
 // dependency (§10.5 *Bare imports*). "" when there is none.
 fn bare_import_dep_help(dotted_path: Str, src_root: Str) -> Str ! FS.Read, Diag.Report {
     if dotted_path.contains(".") { return "" }
+    let mut lines: List[Str] = []
+    for dep in declared_dependencies(src_root) {
+        if last_name_segment(dep) != dotted_path { continue }
+        lines.push("did you mean `import {dep.replace("/", ".")}`? blink.toml declares the dependency `{dep}`")
+    }
+    lines.join("\n")
+}
+
+// Each `org/name` dependency and dev-dependency the package's blink.toml declares, once.
+fn declared_dependencies(src_root: Str) -> List[Str] ! FS.Read, Diag.Report {
+    let mut deps: List[Str] = []
     let manifest_path = manifest_path_for_src_root(src_root)
-    if !probe_file(manifest_path) { return "" }
+    if !probe_file(manifest_path) { return deps }
     let text = match noted_config_text(manifest_path) {
         Some(t) => t
         None => match fs.read(manifest_path) {
             Ok(t) => note_config_text(manifest_path, t)
-            Err(_) => return ""
+            Err(_) => return deps
         }
     }
-    let mut lines: List[Str] = []
-    let mut seen: List[Str] = []
     for e in toml_parse_doc(text).entries {
         for section in ["dependencies", "dev-dependencies"] {
             let prefix = "{section}."
             if !e.key.starts_with(prefix) { continue }
             let dep = dep_name_of_key(e.key.byte_slice(prefix.byte_len(), e.key.byte_len()))
-            if !dep.contains("/") || last_name_segment(dep) != dotted_path || seen.contains(dep) { continue }
-            seen.push(dep)
-            lines.push("did you mean `import {dep.replace("/", ".")}`? blink.toml declares the dependency `{dep}`")
+            if dep.contains("/") && !deps.contains(dep) { deps.push(dep) }
         }
     }
-    lines.join("\n")
+    deps
 }
 
 // The help of E1200 for a std module that std no longer holds, or "". The SQLite driver
@@ -1767,10 +1841,11 @@ pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse
     let mut all_impls: List[Int] = []
     let mut all_effects: List[Int] = []
 
+    let modules = imported_program_modules()
     let mut pi = 0
     while pi < imported.len() {
         let prog = imported.get(pi).unwrap()
-        let mod_name = import_map_modules.get(pi).unwrap()
+        let mod_name = modules.get(pi).unwrap()
         let tests_sl = node_captures(prog)
         if tests_sl != -1 {
             for ti in 0..sublist_length(tests_sl) { record_dropped_test(mod_name, sublist_get(tests_sl, ti)) }
@@ -1841,7 +1916,7 @@ pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse
         pi = pi + 1
     }
 
-    let main_mod = "__main__"
+    let main_mod = entry_module_key()
 
     let main_fns = node_params(main_prog)
     let mut fi = 0
@@ -2069,7 +2144,8 @@ type PkgEdges {
 
 let mut pkg_edges: PkgEdges = PkgEdges { importers: [], imported: [] }
 let mut current_import_file: Str = ""
-let mut current_import_module: Str = "__main__"
+// "" until the entry's row is added; the entry's imports are collected after that.
+let mut current_import_module: Str = ""
 
 fn extract_package(file_path: Str, src_root: Str) -> Str {
     if file_path.starts_with("<embedded:") {
@@ -2212,7 +2288,7 @@ pub fn reset_compiler_state() ! State {
     tc_reexport_modules.clear()
     pkg_edges = PkgEdges { importers: [], imported: [] }
     current_import_file = ""
-    current_import_module = "__main__"
+    current_import_module = ""
     lockfile_loaded = 0
     // A load that finds no lockfile keeps whatever packages are loaded, so in a process that
     // loads again, a deleted lockfile would still resolve its packages.
@@ -2226,14 +2302,20 @@ pub fn add_entry_module_row() ! State, FS.Read {
     // The path as given, not normalized: a diagnostic about the entry must open from the cwd,
     // and its siblings take their package from the path as given too.
     let file = diag_source_file
-    let _ = module_table_add("", "", module_package_id("", file), file, "__main__", true)
+    let real = source_identity(file)
+    loaded_inputs.files.push(real)
+    // The entry is an ordinary module: its path under src/ names it, as it names a file an
+    // import reaches (sections/07 §10.1). A file outside src/ has no module name.
+    let path = entry_module_path(file, find_src_root(file))
+    let key = if path == "" { UNNAMED_ENTRY_KEY } else { module_key(path, ModuleOrigin.Local) }
+    let _ = module_table_add(path, path, module_package_id("", file), file, real, key, true)
     for p in blink_pseudo_module_paths() {
-        let _ = module_table_add(p, p, "", "", toolchain_module_key(p), false)
+        let _ = module_table_add(p, p, "", "", "", toolchain_module_key(p), false)
     }
 }
 
-fn find_module_key(file_path: Str) -> Str ! State {
-    module_table_key_of_file(diag_normalize_path(file_path))
+fn find_module_key(file_path: Str) -> Str ! State, FS.Read {
+    module_table_key_of_file(source_identity(file_path))
 }
 
 // The module and node range of the source pushed last, which the parser has just parsed or
@@ -2439,20 +2521,14 @@ pub fn fill_source_interfaces() ! State {
     loaded_inputs.interface_parts = []
 }
 
-fn is_file_loaded(path: Str) -> Int {
-    let mut i = 0
-    while i < loaded_inputs.files.len() {
-        if loaded_inputs.files.get(i).unwrap() == path {
-            return 1
-        }
-        i = i + 1
-    }
-    0
+fn is_file_loaded(path: Str) -> Int ! FS.Read {
+    if loaded_inputs.files.contains(source_identity(path)) { 1 } else { 0 }
 }
 
 @allow(UnrestoredMutation, IncompleteStateRestore)
 fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: List[Int], imp_node: Int, label: Str) ! Lex.Tokenize, Parse, Diag.Report, FS.Read, Env.Read, IO {
-    loaded_inputs.files.push(file_path)
+    let real = source_identity(file_path)
+    loaded_inputs.files.push(real)
     note_audit_dir(file_path)
     if trace_mode != "" { phase_trace("parse", "{label} {dotted_path} -> {file_path}") }
     let mut source = ""
@@ -2491,7 +2567,7 @@ fn load_module(dotted_path: Str, file_path: Str, src_root: Str, all_programs: Li
     let mod_key = module_key_of_file(dotted_path, file_path)
     let qualifier = leaf_module_name(dotted_path)
     // Before collect_imports, so a module on the back edge of an import cycle finds its row.
-    let _ = module_table_add(mod_path, module_local_path_of_file(dotted_path, file_path), module_package_id(dotted_path, file_path), display_path, mod_key, false)
+    let _ = module_table_add(mod_path, module_local_path_of_file(dotted_path, file_path), module_package_id(dotted_path, file_path), display_path, real, mod_key, false)
     reject_module_annotation(imported_prog, source, dotted_path)
     // Before collect_imports, whose loads push sources of their own.
     record_source_nodes(mod_key, parsed)
@@ -2575,6 +2651,8 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
     let dep_pkg = loaded_inputs.dep_file_pkgs.get(current_import_file) ?? ""
     let dep_root = if dep_pkg != "" { dep_src_root(dep_pkg) } else { "" }
     let import_root = if dep_root != "" { dep_root } else { src_root }
+    // The loads leave current_import_module "" while they read the entry's imports.
+    let importer = if current_import_module == "" { entry_module_key() } else { current_import_module }
     let mut i = 0
     while i < sublist_length(imports_sl) {
         let imp_node = sublist_get(imports_sl, i)
@@ -2600,34 +2678,41 @@ pub fn collect_imports(program: Int, src_root: Str, all_programs: List[Int]) ! S
         // resolve_module_path gives "" only after it reports the import, and load_module keeps
         // the source of each file it could read.
         if !is_pseudo && (file_path == "" || !loaded_inputs.source_paths.contains(file_path)) {
-            record_failed_import(current_import_module, imp_node)
+            record_failed_import(importer, imp_node)
         }
         let mut target_mod = ""
         if file_path != "" && !is_pseudo {
-            // The program's own file is loaded first and its declarations carry "__main__".
-            target_mod = if file_path == (loaded_inputs.files.get(0) ?? "") { "__main__" } else { find_module_key(file_path) }
+            target_mod = find_module_key(file_path)
         }
         // A file that could not be read has no row, and its import still names a module.
         if target_mod == "" {
             target_mod = if is_pseudo { toolchain_module_key(dotted_path) } else if file_path != "" { module_key_of_file(dotted_path, file_path) } else { module_key(dotted_path, ModuleOrigin.Unresolved) }
         }
-        loaded_inputs.import_target_keys.insert("{current_import_module}|{dotted_path}", target_mod)
+        loaded_inputs.import_target_keys.insert("{importer}|{dotted_path}", target_mod)
+        // The entry is loaded before any import reaches it, so no load lists it; a sibling that
+        // imports it binds its qualifier as it would any module's (sections/07 §10.1).
+        if module_is_entry(target_mod) && !import_map_modules.contains(target_mod) {
+            import_map_paths.push(module_file_of_key(target_mod))
+            import_map_modules.push(target_mod)
+            import_map_qualifiers.push(leaf_module_name(dotted_path))
+        }
         let names_sl = node_args(imp_node)
         // A whole import that renames its qualifier keeps its node, which holds the alias.
         if names_sl == -1 && node_name(imp_node) == "" {
-            record_module_import(current_import_module, target_mod, -1, imp_node)
+            record_module_import(importer, target_mod, -1, imp_node)
         } else {
-            record_module_import(current_import_module, target_mod, imp_node, imp_node)
+            record_module_import(importer, target_mod, imp_node, imp_node)
         }
         i = i + 1
     }
 }
 
 pub fn build_reexport_map(imported_programs: List[Int]) ! State {
+    let modules = imported_program_modules()
     let mut pi = 0
     while pi < imported_programs.len() {
         let prog = imported_programs.get(pi).unwrap()
-        let reexporter_mod = import_map_modules.get(pi).unwrap()
+        let reexporter_mod = modules.get(pi).unwrap()
         let imports_sl = node_elements(prog)
         if imports_sl != -1 {
             let mut ii = 0

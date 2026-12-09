@@ -7,7 +7,7 @@ import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_
 import free_names.{closure_read_names}
 import formatter.{effect_op_sig_text, format_param_renamed, fn_sig_text, fn_sig_text_renamed, type_param_list_text, format_type_param_binder, format_pattern}
 import layout.{tid_has_c_shape}
-import module_table.{toolchain_module_key, std_key, module_row_of_key, module_package_of_key, BLINK_CORE_KEY, STD_DB_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
+import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry, toolchain_module_key, std_key, module_row_of_key, module_package_of_key, BLINK_CORE_KEY, STD_DB_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
@@ -675,6 +675,10 @@ fn tc_same_module(a: Str, b: Str) -> Bool {
     a == b || (tc_module_key_is_main(a) == 1 && tc_module_key_is_main(b) == 1)
 }
 
+fn tc_module_is_unnamed_entry(m: Str) -> Bool ! State {
+    module_is_unnamed_entry(if m == "" { entry_module_key() } else { m })
+}
+
 // Whether an impl of `tr` written for `tname` records `method`. Matched by whole name, so a
 // trait `MyEq` with an `eq` method is not taken for `Eq`.
 fn tc_type_writes_trait_method(tname: Str, method: Str, tr: Str) -> Bool {
@@ -1060,13 +1064,13 @@ fn tc_module_is_prelude_std(m: Str) -> Bool {
 
 // THE pool name of a namesake `bare` declared in module `m`. The main file keeps the bare
 // spelling, except for a name that shadows a compiler-known type: the builtin holds that
-// spelling, so the shadow is `{m}.{bare}` in every module. The main module is `__main__`
-// in both build modes, so a single-file build and a package build give one pool name, and
-// strip_module_qualifier reads it like any other qualified name.
-fn tc_namesake_pool_name(bare: Str, m: Str) -> Str {
+// spelling, so the shadow is `{m}.{bare}` in every module. The main module's nodes carry "" in
+// some builds and its key in others; both take the key here, so every build gives one pool
+// name, and strip_module_qualifier reads it like any other qualified name.
+fn tc_namesake_pool_name(bare: Str, m: Str) -> Str ! State {
     if tc_module_key_is_main(m) == 0 { return "{m}.{bare}" }
     if !tc_is_shadowable_type_name(bare) { return bare }
-    "__main__.{bare}"
+    "{entry_module_key()}.{bare}"
 }
 
 // Whether a pool name is a declaration that shadows a compiler-known type, which then has
@@ -1126,9 +1130,9 @@ pub fn tc_tid_shown(tid: Int) -> Str ! State {
     tc_type_name_shown(strip_module_qualifier(tc_type_name(tid)))
 }
 
-// A single-file build tags the program's own nodes "", a package build "__main__".
-fn tc_module_key_is_main(m: Str) -> Int {
-    if m == "" || m == "__main__" { 1 } else { 0 }
+// A single-file build tags the program's own nodes "", a package build its row's key.
+fn tc_module_key_is_main(m: Str) -> Int ! State {
+    if m == "" || module_is_entry(m) { 1 } else { 0 }
 }
 
 // The name a declaration is known by in the type pool: its bare name, or `module.bare` when
@@ -1167,7 +1171,7 @@ fn tc_nominal_type_name_in(bare: Str, reader: Str) -> Str {
         None => return bare
     }
     if tc_module_key_is_main(reader) != 0 {
-        if mods.contains("|__main__|") { return tc_namesake_pool_name(bare, "__main__") }
+        if mods.contains("|{entry_module_key()}|") { return tc_namesake_pool_name(bare, entry_module_key()) }
         if mods.contains("||") { return tc_namesake_pool_name(bare, "") }
     } else if mods.contains("|{reader}|") {
         return tc_namesake_pool_name(bare, reader)
@@ -1283,7 +1287,7 @@ fn tc_type_declared_in_scope(name: Str) -> Int {
                 return 1
             }
             if tc_module_key_is_main(cur) == 0 { return 0 }
-            if mods.contains("|__main__|") || mods.contains("||") { 1 } else { 0 }
+            if mods.contains("|{entry_module_key()}|") || mods.contains("||") { 1 } else { 0 }
         }
         None => {
             let td = tc_type_decl_nodes.get(name) ?? -1
@@ -2760,7 +2764,7 @@ fn tc_mark_qualifier_used(qualifier: Str) {
 // left out: the copies after the first are never checked, and a use of a name that collides
 // stops at the name, so no one knows which imports it uses.
 pub fn tc_unused_import_stmts() -> List[(Int, Str, Str)] ! State {
-    let mut readers: List[Str] = ["__main__"]
+    let mut readers: List[Str] = [entry_module_key()]
     for m in nr_module_names.keys() {
         if tc_module_key_is_main(m) == 0 { readers.push(m) }
     }
@@ -2782,9 +2786,10 @@ pub fn tc_unused_import_stmts() -> List[(Int, Str, Str)] ! State {
     out
 }
 
-// The program's own file goes by two module keys, and either record may hold its duplicates.
+// The program's own file goes by "" and by its key, and the record of either may hold its
+// duplicates.
 fn tc_module_has_duplicates(reader: Str) -> Bool {
-    let keys = if tc_module_key_is_main(reader) != 0 { ["", "__main__"] } else { [reader] }
+    let keys = if tc_module_key_is_main(reader) != 0 { ["", entry_module_key()] } else { [reader] }
     for m in keys {
         match nr_module_names.get(m) {
             Some(r) => { if r.poisoned.len() > 0 { return true } }
@@ -17564,7 +17569,7 @@ fn tc_alias_is_component_first(a: Int, aliases: List[Int], reach: Map[Int, Set[I
 // The name of `decl` as the error writes it: qualified when it is in another module than `home`.
 fn tc_alias_chain_name(decl: Int, home: Int) -> Str {
     let m = node_module(decl)
-    if m == node_module(home) || m == "" || m == "__main__" { node_name(decl) } else { "{tc_module_display_name(m)}.{node_name(decl)}" }
+    if m == node_module(home) || m == "" || module_is_entry(m) { node_name(decl) } else { "{tc_module_display_name(m)}.{node_name(decl)}" }
 }
 
 fn tc_alias_link(decl: Int, home: Int) -> Str {
@@ -22554,7 +22559,7 @@ fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
         let fn_mod = node_module(fn_node)
         // `fn T.main` and `fn T.__test_x` are neither the entry point nor a test.
         let exempt = fn_def_owner(fn_node) == "" && (fn_name == "main" || fn_name.starts_with("__test_"))
-        if !exempt && fn_mod == "__main__" {
+        if !exempt && module_is_entry(fn_mod) {
             let sig = fnsig_decls.fns.get(fn_node) ?? -1
             if sig != -1 && sig < fnsig_pool.len() {
                 let fs = fnsig_pool.get(sig).unwrap()
@@ -22879,12 +22884,13 @@ fn tc_name_with_module(name: Str, mod_key: Str) -> Str {
     "{name} ({tc_module_display_name(mod_key)})"
 }
 
-// THE name a diagnostic, a help and a trace give a module: `main`, else its dotted import
-// path. Each module the program names has a row, so a key without one is a compiler bug,
+// THE name a diagnostic, a help and a trace give a module: its dotted import path, or the
+// file of an entry with none. Each module the program names has a row, so a key without one is a compiler bug,
 // and showing the key would hide it.
 pub fn tc_module_display_name(mod_key: Str) -> Str ! State {
-    if tc_module_key_is_main(mod_key) != 0 { return "main" }
-    match module_row_of_key(mod_key) {
+    // A program that loads no other file keeps "" on the entry's nodes.
+    let key = if mod_key == "" { entry_module_key() } else { mod_key }
+    match module_row_of_key(key) {
         Some(r) => r.display
         None => diag_ice_abort("ModuleWithoutRow", MODULE_WITHOUT_ROW, "module `{mod_key}` has no row in the module table")
     }
@@ -25285,7 +25291,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(types_sl) {
             let td = sublist_get(types_sl, i)
             let mod_name = node_module(td)
-            if mod_name != "" && mod_name != "__main__" {
+            if mod_name != "" && !module_is_entry(mod_name) {
                 tc_symbol_module.insert(node_name(td), mod_name)
                 let td_flds = node_fields(td)
                 if td_flds != -1 {
@@ -25308,7 +25314,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             let fn_node = sublist_get(fns_sl, i)
             let mod_name = node_module(fn_node)
             // A type-scoped fn binds no module-scope name, so no bare name maps to its module.
-            if mod_name != "" && mod_name != "__main__" && fn_def_owner(fn_node) == "" {
+            if mod_name != "" && !module_is_entry(mod_name) && fn_def_owner(fn_node) == "" {
                 let fn_sym_name = node_name(fn_node)
                 tc_symbol_module.insert(fn_sym_name, mod_name)
                 // A free function defined in a prelude module is NOT auto-visible
@@ -25327,7 +25333,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(lets_sl_sym) {
             let l = sublist_get(lets_sl_sym, i)
             let mod_name = node_module(l)
-            if mod_name != "" && mod_name != "__main__" {
+            if mod_name != "" && !module_is_entry(mod_name) {
                 tc_symbol_module.insert(node_name(l), mod_name)
             }
             i = i + 1
@@ -25474,7 +25480,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(impls_sl) {
             let im = sublist_get(impls_sl, i)
             let mod_name = node_module(im)
-            if mod_name != "" && mod_name != "__main__" {
+            if mod_name != "" && !module_is_entry(mod_name) {
                 tc_symbol_module.insert(tc_impl_target_name(im), mod_name)
             }
             i = i + 1
@@ -25485,7 +25491,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(traits_sl) {
             let tr = sublist_get(traits_sl, i)
             let mod_name = node_module(tr)
-            if mod_name != "" && mod_name != "__main__" {
+            if mod_name != "" && !module_is_entry(mod_name) {
                 tc_symbol_module.insert(node_name(tr), mod_name)
             }
             i = i + 1
@@ -25497,7 +25503,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
         while i < sublist_length(effects_sl_sym) {
             let ed = sublist_get(effects_sl_sym, i)
             let mod_name = node_module(ed)
-            if mod_name != "" && mod_name != "__main__" {
+            if mod_name != "" && !module_is_entry(mod_name) {
                 tc_symbol_module.insert(node_name(ed), mod_name)
             }
             i = i + 1
@@ -27515,9 +27521,9 @@ fn tc_effect_spelling_in(name: Str, reader: Str) -> Str {
     let root = node_name(ed)
     let rest = name.byte_slice(ident.byte_len(), name.byte_len())
     let emod = node_module(ed)
-    // No file imports the program's own file, so only its bare name reaches its effects. That
-    // is a spelling, not a reach: another module still does not reach them.
-    if reader == "" || tc_module_key_is_main(emod) != 0 { return "{root}{rest}" }
+    // An unnamed entry has no qualifier, so only its bare name reaches its effects. That is a
+    // spelling, not a reach: another module still does not reach them.
+    if reader == "" || tc_same_module(emod, reader) || tc_module_is_unnamed_entry(emod) { return "{root}{rest}" }
     let reached = tc_effect_reach_spelling(ed, reader)
     if reached != "" { return "{reached}{rest}" }
     "{tc_module_display_name(emod)}.{root}{rest}"
@@ -27566,7 +27572,7 @@ fn tc_effect_reach_spelling(ed: Int, reader: Str) -> Str {
     // A reserved root (§4.3) takes its bare name in every file; `Arena` is not reserved (§5.2).
     if reserved_effect_root_of(root) == root { return root }
     let emod = node_module(ed)
-    if emod == reader { return root }
+    if tc_same_module(emod, reader) { return root }
     // A selective import binds the bare name, or the alias that replaces it in the file.
     let bound = tc_effect_selective_name(ed, reader)
     if bound != "" { return bound }
@@ -27668,13 +27674,13 @@ fn tc_effect_context_spelling(name: Str, reader: Str) -> Str {
     let root = name.byte_slice(0, at)
     let module = name.byte_slice(at + 1, name.byte_len())
     let decl = nr_effect_decl_in_module(module, root, 0)
-    if decl == -1 || module == reader { return root }
+    if decl == -1 || tc_same_module(module, reader) { return root }
     let bound = tc_effect_selective_name(decl, reader)
     if bound != "" { return bound }
     let q = nr_qualifier_of_module_in(module, reader)
     if q != "" { return "{q}.{root}" }
-    // No file imports the program's own file, so its effect has no other spelling.
-    if tc_module_key_is_main(module) != 0 { return root }
+    // An unnamed entry has no qualifier, so its effect has no other spelling.
+    if tc_module_is_unnamed_entry(module) { return root }
     name
 }
 
@@ -27696,7 +27702,7 @@ fn tc_trait_context_spelling(key: Str, reader: Str) -> Str {
     if decl == -1 { return key }
     let root = node_name(decl)
     let module = node_module(decl)
-    if reader == "" || module == reader || tc_module_key_is_main(module) != 0 || tc_prelude_modules.contains_key(module) { return root }
+    if reader == "" || tc_same_module(module, reader) || tc_module_is_unnamed_entry(module) || tc_prelude_modules.contains_key(module) { return root }
     let idx = nr_module_import_index(reader)
     let mut bound: List[Str] = [root]
     for k in idx.keys().sort() { if k != root { bound.push(k) } }
@@ -28517,8 +28523,7 @@ fn nr_check_selective_access_at(name: Str, node: Int, idx: Int) -> Int ! Diag.Re
     }
     if source_mod == "" { return 0 }
     if node != -1 && node_kind(node) == NodeKind.StructLit { nr_clash_of(node_module(node)).rejected_literals.insert(node, 1) }
-    // No import qualifier names the main file, so a selective import is its one fix.
-    let qual = if source_mod == "__main__" { "" } else { nr_qualifier_of_module_in(source_mod, nr_current_module) }
+    let qual = nr_qualifier_of_module_in(source_mod, nr_current_module)
     if qual == "" && source_mod == STD_PANIC_KEY {
         nr_report_panic_info_needs_import(name, node)
         return 1
@@ -28545,7 +28550,7 @@ fn nr_unselected_source(name: Str) -> Str ! Diag.Report {
         Some(v) => v
         // The main file's declarations are never recorded there, yet they reach another
         // module only through its import list, as any module's do.
-        None => if nr_module_declares("__main__", name) != 0 { "__main__" } else { return "" }
+        None => if nr_module_declares(entry_module_key(), name) != 0 { entry_module_key() } else { return "" }
     }
     // A helper load binds no name, so when it was recorded last, the namesake of another
     // module is the one the file did not select.
@@ -29043,7 +29048,7 @@ fn nr_is_call_on_collided_qualifier(call: Int) -> Bool {
 
 // The program's own file goes by two module keys.
 fn nr_main_key(mod_name: Str) -> Str {
-    if tc_module_key_is_main(mod_name) != 0 { "__main__" } else { mod_name }
+    if tc_module_key_is_main(mod_name) != 0 { entry_module_key() } else { mod_name }
 }
 
 // The collisions of `mod_name` under the one key its file answers to.
@@ -31435,14 +31440,13 @@ fn nr_check_shadow(name: Str, node: Int) ! Diag.Report {
         if idx < first_inner {
             let sym_mod = tc_get_symbol_module(name)
             if sym_mod != "" && sym_mod != nr_current_module { return }
-            // User top-level symbols (module __main__) are intentionally never
-            // recorded in tc_symbol_module (see the mod_name != "__main__" guards
-            // at registration), so their module reads back as "". When we're
-            // checking inside a real non-main module body (e.g. a stdlib fn's
-            // closure param), an unknown outer-symbol module can only be a
-            // user/__main__ global — a DIFFERENT module from the current one, so
-            // it's the same cross-module collision, not a lexical shadow. Suppress.
-            if sym_mod == "" && nr_current_module != "" && nr_current_module != "__main__" { return }
+            // The entry's top-level symbols are never recorded in tc_symbol_module (see the
+            // module_is_entry guards at registration), so their module reads back as "". When
+            // we're checking inside a non-entry module body (e.g. a stdlib fn's closure param),
+            // an unknown outer-symbol module can only be an entry global — a DIFFERENT module
+            // from the current one, so it's the same cross-module collision, not a lexical
+            // shadow. Suppress.
+            if sym_mod == "" && tc_module_key_is_main(nr_current_module) == 0 { return }
         }
     }
     diag_warn_at("ShadowedVariable", SHADOWED_VARIABLE, "variable `{name}` shadows a variable from an outer scope", node, "rename the variable or prefix with `_` to suppress")
@@ -33194,7 +33198,7 @@ fn tc_enum_reach(decl: Int, bare: Str, reader: Str) -> EnumReach {
     }
     if taken { return EnumReach.Unreachable }
     if tc_prelude_modules.contains_key(src_mod) { return EnumReach.Named(bare) }
-    if tc_module_key_is_main(src_mod) != 0 || node_is_pub(decl) == 0 { return EnumReach.Unreachable }
+    if tc_module_is_unnamed_entry(src_mod) || node_is_pub(decl) == 0 { return EnumReach.Unreachable }
     EnumReach.Importable
 }
 
@@ -33402,7 +33406,7 @@ fn tc_lit_rows(decl_fields: Int) -> List[LitFieldRow] {
 fn tc_decl_in_root_package(decl: Int) -> Bool {
     if node_line(decl) <= 0 { return false }
     let m = node_module(decl)
-    tc_module_key_is_main(m) != 0 || tc_same_package(m, "__main__")
+    tc_module_key_is_main(m) != 0 || tc_same_package(m, entry_module_key())
 }
 
 // An alias head builds its target, so the target's declaration owns the fields.
@@ -37186,7 +37190,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     // Walk test block bodies for unused import detection
     let tests_sl = node_captures(program)
     if tests_sl != -1 {
-        nr_current_module = "__main__"
+        nr_current_module = entry_module_key()
         nr_check_test_bodies(tests_sl)
     }
 
@@ -38417,7 +38421,7 @@ fn nr_read_budget_effects(program: Int) {
         let name = node_name(at)
         match name.byte_index_of(".", 0) {
             Some(dot) => {
-                let target = nr_qualifier_module_in(name.byte_slice(0, dot), "__main__")
+                let target = nr_qualifier_module_in(name.byte_slice(0, dot), entry_module_key())
                 if target != "" { let _ = nr_qualified_effect_decl(target, name.byte_slice(dot + 1, name.byte_len()), at) }
             }
             None => {}
@@ -55927,7 +55931,7 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
     // Type check test block bodies under elaborated return type
     let tests_sl = node_captures(program)
     if tests_sl != -1 {
-        nr_current_module = "__main__"
+        nr_current_module = entry_module_key()
         let mut i = 0
         while i < sublist_length(tests_sl) {
             tc_check_test_block(sublist_get(tests_sl, i))
@@ -56664,7 +56668,7 @@ fn tc_body_module(decl: Int) -> Str {
     if own != "" { return own }
     // A derived operation reads in the module that declares its effect.
     let owner = tc_decl_owner(decl)
-    if owner < 0 { return "__main__" }
+    if owner < 0 { return entry_module_key() }
     node_module(owner)
 }
 
@@ -57089,7 +57093,7 @@ fn tc_stamp_walk_sized(root: Int, mods: List[Str], seen: List[Int], cap: Int) ->
     while seen.len() < node_count() { seen.push(0) }
     let mut stack: List[Int] = [root]
     // A test block carries no module and is checked in the main file's, as tc_body_module reads it.
-    let mut pending_mod: List[Str] = ["__main__"]
+    let mut pending_mod: List[Str] = [entry_module_key()]
     let mut kids: List[Int] = []
     while stack.len() > 0 {
         let n = stack.pop().unwrap()
