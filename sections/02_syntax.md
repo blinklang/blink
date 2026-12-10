@@ -4303,7 +4303,7 @@ error[NotAPlace]: cannot assign through a `Ptr`
   |
   = note: a field behind a `Ptr` is not a place; write it with `.write()`
   = note: the right side runs before `p` is read, so the fix keeps it on its own line
-  = note: the type of `Outer.i` is `Inner` from module `inner`; add `import inner` first
+  = note: the type of `Outer.i` is `Inner (inner)`; add `import inner` first
   = help: `let i: inner.Inner = mk()`, then `p.i.write(i)`
 ```
 

@@ -321,7 +321,7 @@ error[UnknownEffect]: module `lib` does not export an effect `Nope`
 ```
 
 ```
-error[UnknownEffect]: `lib.Pt` is not an effect
+error[UnknownEffect]: `Pt (lib)` is not an effect
  --> app.bl:3:14
   |
 3 | fn f() ! lib.Pt {
@@ -4424,11 +4424,11 @@ error[UndeclaredEffect]: undeclared effect
  --> users.bl:5:10
   |
 5 |     with conn {
-  |          ^^^^ handler `store.Connection` performs `FS.Delete, Time.Read, Time.Sleep, Rand` outside the handler
+  |          ^^^^ handler `Connection (store)` performs `FS.Delete, Time.Read, Time.Sleep, Rand` outside the handler
   |
-  = note: `FS.Delete` comes from `store.raw_open`, a foreign call whose row is assumed under audit `STORE-001`
+  = note: `FS.Delete` comes from `raw_open (store)`, a foreign call whose row is assumed under audit `STORE-001`
   = note: function `count_users` declares `FS.Read, FS.Write`
-  = help: the clause row of `store.Connection` is `Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand)]`
+  = help: the clause row of `Connection (store)` is `Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand)]`
   = fix: write the whole row on the fn: `! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand`
 ```
 
@@ -5532,13 +5532,13 @@ fn lb() ! b.Log { log.log("b") }                // OK
 fn both() ! a.Log, b.Log { la()  lb() }         // OK: a row with two effects of one handle is legal, and no use is ambiguous
 
 fn bad() ! a.Log, b.Log {
-    log.log("x")                                // error[E0562]: `a.Log` and `b.Log` both have the handle `log`
+    log.log("x")                                // error[E0562]: `Log (a)` and `Log (b)` both have the handle `log`
 }
 
 fn added() ! a.Log {
     with handler b.Log.Emit { fn log(msg: Str) { } } {
         lb()                                    // OK: the `with` is legal, and the call has no handle use
-        log.log("y")                            // error[E0562]: the row holds `a.Log`, the `with` adds `b.Log`
+        log.log("y")                            // error[E0562]: the row holds `Log (a)`, the `with` adds `Log (b)`
     }
 }
 ```
@@ -5550,11 +5550,11 @@ error[EffectHandleCollision]: the handle `log` names more than one available eff
  --> app.bl:10:5
    |
 10 |     log.log("x")
-   |     ^^^ `a.Log` and `b.Log` both have the handle `log`
+   |     ^^^ `Log (a)` and `Log (b)` both have the handle `log`
    |
-note: `a.Log` is declared here
+note: `Log (a)` is declared here
  --> a.bl:1:8
-note: `b.Log` is declared here
+note: `Log (b)` is declared here
  --> b.bl:1:8
    = help: put the call in a fn whose row names one of the effects, as `la` does, or rename one effect
 ```

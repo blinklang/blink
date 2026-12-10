@@ -5576,7 +5576,7 @@ warning[W1011]: `Ok` hides the prelude variant `Result.Ok`
 
 1. The W1010 `help:` line at a declaration names the aliased-import fix: `import blink.core.{X as Y}`, or `import blink.ffi.{X as Y}` for `Ptr` and `Buf`. The W1010 at an import alias has one `help:` line, a new alias (see the example above).
 2. Every diagnostic whose subject is a name that shadows a compiler-known type — type-argument arity (E0303), type mismatch (E0300), missing method, and any other — adds a `note:` that gives the shadowing declaration's location and the builtin's home, and repeats the `help:` line from (1).
-3. When two different types with the same name appear in one diagnostic, each prints as `Name (module)`. Hover in the language server uses the same form.
+3. A type prints bare when its bare name resolves to that same type at the site of the diagnostic, and as `Name (module)` when it does not. When two different types with the same name appear in one diagnostic, each prints as `Name (module)`, at every depth. Hover in the language server uses the same rule, but the header of a hover on a declaration always shows its module. *Names in Diagnostics*, below, gives the full rule and examples.
 4. When a local binding hides a module qualifier (§10.1 *Qualified Access*):
    - A diagnostic at `q.y` whose cause is that `y` does not resolve on the local `q` adds a `note:` that gives the location of the local binding and names the hidden module and its import. The note appears only when the hidden module has a `pub` item named `y`.
    - The W0602 that the import gets because every `q.y` in the file resolves to a local adds a `note:` that gives the location of the first hiding binding in source order.
@@ -5680,6 +5680,190 @@ warning[W1010]: name shadows compiler-known trait
 ```
 
 Keywords and the literals `true` and `false` cannot be shadowed, because a keyword cannot name a binding (§2.23).
+
+#### Names in Diagnostics
+
+A diagnostic names types, traits, effects, type aliases and functions. This section gives the one rule for how each name prints. The rule is the same in an error, a warning, a `note:` line and the language server.
+
+**A type.** A type prints bare when its bare name, in the scope at the site of the diagnostic, resolves to that same type. Otherwise it prints as `Name (module)`, with the full path of the module that declares the type. The suffix means: "this name is not in scope here as written; it lives in module `a.deep`". Traits, effects and type aliases follow the same rule. The site is the source position that the diagnostic points at. Types with the same name in other modules do not change the result.
+
+The dotted path `a.deep.Box` never prints as a name. It is not legal source, because qualified access uses the last part of the module path (`deep.Box`, §10.1 *Qualified Access*). The main file has no special case: it takes its module name from its path, as any other file does (§10.1).
+
+**Two types with one name.** When two different types with the same name appear in one diagnostic, each prints as `Name (module)`, also the one whose bare name resolves at the site (rule 3 of *Diagnostics that involve a shadowing name*).
+
+`src/a/deep.bl`:
+
+```blink
+pub type Box {
+    v: Int
+}
+
+pub fn mk() -> Box {
+    Box { v: 1 }
+}
+
+pub fn grow(b: Box, n: Int) -> Box {
+    Box { v: b.v + n }
+}
+```
+
+`src/b.bl`:
+
+```blink
+pub type Box {
+    w: Int
+}
+
+pub fn mk() -> Box {
+    Box { w: 1 }
+}
+```
+
+`src/main.bl`:
+
+```blink
+import a.deep
+import b
+
+type Box {
+    z: Int
+}
+
+fn apply(f: fn() -> Int) -> Int {
+    f()
+}
+
+fn swap(x: deep.Box) -> b.Box {
+    b.mk()
+}
+
+fn main() ! IO {
+    let x = deep.mk()
+    io.println("{x.zzz}")                     // error[NoSuchField]
+    let q: Box = b.mk()                       // error[TypeError]
+    let r = Box { z: 1 }
+    io.println("{r.nope}")                    // error[NoSuchField]
+    let l: List[Int] = [deep.mk()]            // error[TypeError]
+    let o: Option[b.Box] = Some(deep.mk())    // error[TypeError]
+    let g: Int = swap                         // error[TypeError]
+    let y = deep.grow(x, "two")               // error[TypeError]
+    let n = apply(deep.mk)                    // error[TypeError]
+    x.frob()                                  // error[UnresolvedMethod]
+}
+```
+
+```
+error[NoSuchField]: `Box (a.deep)` has no field `zzz`
+error[TypeError]: variable `q`: declared type Box (main) but got Box (b)
+error[NoSuchField]: `Box` has no field `nope`
+error[TypeError]: variable `l`: declared type List[Int] but got List[Box (a.deep)]
+error[TypeError]: variable `o`: declared type Option[Box (b)] but got Option[Box (a.deep)]
+error[TypeError]: variable `g`: declared type Int but got fn(Box (a.deep)) -> Box (b)
+error[TypeError]: argument 2 of `deep.grow` expects Int, got Str
+error[TypeError]: argument 1 of `apply` expects fn() -> Int, got fn() -> Box (a.deep)
+error[UnresolvedMethod]: no method `frob` on `Box (a.deep)`
+```
+
+- `x.zzz`: in `main.bl`, the bare name `Box` resolves to the `Box` of `main`, not to the type of `x`. So the type of `x` prints as `Box (a.deep)`.
+- `q`: two different types named `Box` appear in one message, so each prints with its module.
+- `r.nope`: the bare name `Box` resolves to the type of `r`, so it prints bare.
+- `l`, `o` and `g`: the rule applies to each name at every depth, also inside type arguments and fn types. In `o`, the two `Box` types are a pair, so each prints with its module.
+
+**No second type with the name.** The test is resolution at the site, not a search for namesakes. Change the program so that `b.bl` declares `Crate` in place of `Box`, and `main.bl` declares no `Box`. Then `x.zzz` still prints `Box (a.deep)`, because the bare name `Box` resolves to nothing in `main.bl`. After `import a.deep.{Box}` in `main.bl`, the bare name resolves to that type, and the message prints `Box`:
+
+```blink
+import a.deep
+import a.deep.{Box}
+
+fn main() ! IO {
+    let x = deep.mk()
+    io.println("{x.zzz}")    // error[NoSuchField]: `Box` has no field `zzz`
+}
+```
+
+**Compiler-known types.** `Int`, `Str`, `Option` and the other compiler-known types (§10.6 *Compiler-Known Type Names (closed set)*) print bare, because their bare names resolve in every module. A user type that shadows one follows the same test. In a module that declares `type Handler`, the user type prints `Handler`, and the compiler-known type prints `Handler (blink.core)`.
+
+**A function.** At a call, a diagnostic names the function as the call spells it. Away from any call, a function follows the rule for a type.
+
+- At a call: a direct call `deep.grow(x, "two")` prints `deep.grow`, and a method call `x.frob()` prints `frob`. Types in the same message still follow the rule for a type, as in "no method `frob` on `Box (a.deep)`".
+- Away from any call: a function passed as a value, as in `apply(deep.mk)`, a duplicate declaration (E1016, §2.12.1), and a `note:` that names a function that the site does not write. Such a name prints bare when it resolves at the site, and as `mk (a.deep)` when it does not. A duplicate declaration is in the module of the function, so it prints bare: "`f` is declared twice in module `main`".
+
+A call and a type print in two different ways for this reason: the spelling of a call resolves at the site, and it is the code that the user edits and searches for. A type in a message is often one that the user never wrote at that site, such as the type of `deep.mk()`.
+
+**Source code in a diagnostic.** The caret snippet shows the source as written. A `help:` or `fix:` line that gives code to write uses source spelling, because it is code and not a name in prose: `alpha.Point`, `import geo.{Shape}`. The rule of this section is for the names in the text of a message and its notes. For example, a pattern `geo.Shape { .. }` on a value of type `Point (geo)` has `geo.Shape` under the caret, and the message says `Shape (geo)` (§3.5 *Qualified names and the wrong type*).
+
+**A diagnostic with no site.** A diagnostic with no source position, such as the failure of a link step or a build summary, has no scope to test. It prints every user type with its module: `Box (a.deep)`, `Box (main)`. Compiler-known types print bare.
+
+**A diagnostic about a generic function.** A diagnostic about a generic function at one type argument uses the scope of the site that it points at. It never uses the scope of the file that declares the generic function.
+
+`src/a/deep.bl`:
+
+```blink
+pub type Box {
+    v: Int
+}
+
+pub trait Show {
+    fn show(self) -> Str
+}
+
+pub fn mk() -> Box {
+    Box { v: 1 }
+}
+
+pub fn describe[T: Show](t: T) -> Str {
+    t.show()
+}
+```
+
+`src/main.bl`:
+
+```blink
+import a.deep
+import a.deep.{Show}
+
+fn main() ! IO {
+    io.println(deep.describe(deep.mk()))
+}
+```
+
+```
+error[TraitBoundNotSatisfied]: `Box (a.deep)` does not satisfy the Show bound on type parameter T of describe: it has no impl of Show
+```
+
+The bare name `Box` resolves in `deep.bl`, but the site is in `main.bl`, where it does not. `Show` resolves in `main.bl` through the import, so it prints bare.
+
+**Hover.** Hover in the language server follows the same rule, with the cursor position as the site. There is one exception: the header of a hover on a declaration always shows the module of the declaration, also when its bare name resolves at the cursor. Types in the body of the hover follow the rule.
+
+`src/a/deep.bl`:
+
+```blink
+pub type Box {
+    v: Int
+    next: Option[Box]
+}
+```
+
+`src/main.bl`:
+
+```blink
+import a.deep.{Box}
+
+fn main() ! IO {
+    let b: Box = Box { v: 1, next: None }
+    io.println("{b.v}")
+}
+```
+
+A hover on `Box` in `let b: Box` shows:
+
+```
+type Box (a.deep)
+    v: Int
+    next: Option[Box]
+```
+
+The header names the module, so the reader sees where the type lives. In the body, the bare name `Box` resolves at the cursor, so it prints bare.
 
 ### 10.7 Standard Library Resolution
 

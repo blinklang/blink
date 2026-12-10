@@ -2450,14 +2450,14 @@ The compiler checks each alias declaration, used or not. `blink check` reports t
 
 **One error for each cycle.** The compiler reports one error for each strongly connected component of aliases, not one for each alias. With `type A = (B, C)`, `type B = A` and `type C = A`, the three aliases are one component and give one error. The first alias of the component, in a fixed order, holds the error: the path of its file, then its position in the file. The order does not change between runs, machines or the CLI and the LSP.
 
-**The span.** The primary span is the reference in the right-hand side of that first alias that leads round the cycle. Its label reads "`A` names `B`". For `type A = A`, it reads "`A` names `A`". The other aliases of the cycle get no label. A note lists the chain. It gives every link in a fixed order that starts at the alias with the primary span. It writes the `path:line` of each link, and the qualified name of an alias in another module:
+**The span.** The primary span is the reference in the right-hand side of that first alias that leads round the cycle. Its label reads "`A` names `B`". For `type A = A`, it reads "`A` names `A`". The other aliases of the cycle get no label. A note lists the chain. It gives every link in a fixed order that starts at the alias with the primary span. It writes the `path:line` of each link. It names each alias by the rule of §10.6 *Names in Diagnostics*, so an alias in another module prints with its module:
 
 ```text
 error[CyclicTypeAlias] (E0327): type alias `A` expands to itself
  --> a.bl:1:10
 1 | type A = geo.B
-  |          ^ `A` names `geo.B`
-  = note: the chain is `A` (a.bl:1) -> `geo.B` (geo.bl:4) -> `A`
+  |          ^ `A` names `B (geo)`
+  = note: the chain is `A` (a.bl:1) -> `B (geo)` (geo.bl:4) -> `A`
 ```
 
 The `--json` form holds the edge list (`alias`, `names`, `span`), with a span for each edge. An editor can use these spans to mark each alias of the cycle.
@@ -5109,16 +5109,34 @@ For `mod.Type { ... }` the steps run as follows:
 - Step 1: a type that module `mod` does not declare is `UnknownType` (E0507). A name `mod` that is neither a type nor an imported module gets the same error as any other unknown qualifier.
 - Step 2 does not run. The pattern names a struct, so the compiler looks up no variant, and E0547 does not apply.
 - Step 3: a struct of a different type than the scrutinee is E0300.
-- `geo.Shape { .. }`, where `Shape` is an enum, gets the same diagnostic as the bare `Shape { .. }`. The diagnostic names the type as `geo.Shape`.
+- `geo.Shape { .. }`, where `Shape` is an enum, gets the same diagnostic as the bare `Shape { .. }`. The message names each type by the rule of §10.6 *Names in Diagnostics*: `Shape (geo)`, or `Shape` when the bare name `Shape` resolves to that type at the pattern. The caret shows the source as written.
 
 ```blink
 import geo
 
 fn bad(p: geo.Point) -> Int {
     match p {
-        geo.Point { x, z, .. } => x    // error[NoSuchField]
+        geo.Point { x, z, .. } => x    // error[NoSuchField]: `Point (geo)` has no field `z`
     }
 }
+```
+
+```blink
+import geo
+
+fn bad(p: geo.Point) -> Int {
+    match p {
+        geo.Shape { .. } => 0    // error[TypeError]: see below
+    }
+}
+```
+
+```
+error[TypeError]: pattern of type `Shape (geo)` used on a value of type `Point (geo)`
+ --> main.bl:5:9
+  |
+5 |         geo.Shape { .. } => 0
+  |         ^^^^^^^^^^^^^^^^
 ```
 
 **A name that is a type and a module.** When `A` names a type in scope and also names an imported module, the type wins (step 0). The pattern `A.B { ... }` is then `Q.V` with `Q` = `A`, and the error is about the type, not the module. The compiler adds a `note:` that names the module and the fix: give the module an alias (§10.5 *Import Aliases*) and write the alias as the qualifier. The note appears only when `A` also names an imported module. When `A` is only a type, the compiler gives no note.

@@ -850,14 +850,14 @@ When the compiler sees `x.foo(args)`, it searches the candidate impls for x's ty
 2. **No match.** No candidate trait has `foo` for this type → compile error E0505 (`UnresolvedMethod`).
 3. **Multiple matches.** Two or more candidate traits have `foo` for this type → compile error E0522 (`AmbiguousMethodCall`) with a disambiguation hint.
 
-**E0505 help for a trait not in scope.** Suppose an impl for the receiver's type, of a trait that has `foo`, lives in the type's package or in a package that the current package declares as a dependency, and the trait is visible at the call site. Then E0505 names that trait by its full path and gives the import line as a machine-applicable fix (§8.6). When the file already has a whole-module import of the trait's module, the note says that this import does not bring trait methods into method-call scope, and the fix changes that line in place to a selective import. When several traits match, the help may rank them and stop the list with "and N more". The spec fixes this content, not the wording and not how the compiler finds the impls. A tool may also search more widely, for example the whole workspace in the language server.
+**E0505 help for a trait not in scope.** Suppose an impl for the receiver's type, of a trait that has `foo`, lives in the type's package or in a package that the current package declares as a dependency, and the trait is visible at the call site. Then E0505 names that trait by the rule of §10.6 *Names in Diagnostics* and gives the import line as a machine-applicable fix (§8.6). When the file already has a whole-module import of the trait's module, the note says that this import does not bring trait methods into method-call scope, and the fix changes that line in place to a selective import. When several traits match, the help may rank them and stop the list with "and N more". The spec fixes this content, not the wording and not how the compiler finds the impls. A tool may also search more widely, for example the whole workspace in the language server.
 
 ```
 error[UnresolvedMethod]: no method `zap` in scope for type `Ctl`
  --> app.bl:6:7
   |
 6 |     c.zap()
-  |       ^^^ `ext.Extra` has `zap` for `Ctl`, but `Extra` is not in scope
+  |       ^^^ `Extra (ext)` has `zap` for `Ctl`, but `Extra` is not in scope
   |
   = note: `import ext` does not bring trait methods into method-call scope
   = help: change `import ext` to `import ext.{Extra}`
@@ -1016,7 +1016,7 @@ error[TypeNotTrait]: the left side of `for` must name a trait
 
 **No inference of `Self`.** `Alpha.make()` stays an error even when an expected type is present, as in `let w: Widget = Alpha.make()`. The error's help gives the impl-qualified form. Inference of `Self` from the expected type is not part of the language. A later version can add it without a change to the meaning of any program that compiles today.
 
-**E0522 help.** The note names each owner trait by its full path. For an owner that is a candidate because an import puts it in scope, the note also names that import. When the ambiguous call has a receiver, the help keeps one `Trait.method(x)` line per owner, as in *Trait Method Lookup* above. When the ambiguous method is an associated function, the help gives one impl-qualified line per owner, each one a line the user can paste without edits:
+**E0522 help.** The note names each owner trait by the rule of §10.6 *Names in Diagnostics*: bare when its bare name resolves to it at the call, as `Alpha` does below, and as `Trait (module)` when it does not. For an owner that is a candidate because an import puts it in scope, the note also names that import. When the ambiguous call has a receiver, the help keeps one `Trait.method(x)` line per owner, as in *Trait Method Lookup* above. When the ambiguous method is an associated function, the help gives one impl-qualified line per owner, each one a line the user can paste without edits:
 
 ```
 error[AmbiguousMethodCall]: ambiguous method call
