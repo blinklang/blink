@@ -92,7 +92,7 @@ import cg_eff.{
 import cg_promote.{cg_promote_on_demand_claim, cg_promote_on_demand_settle, cg_promote_on_demand_queue}
 import cg_rehome.{cg_rehome_value}
 import cg_decl.{BodySite, cg_decl_body_site, cg_decl_c_name, cg_decl_direct_foreign_erased, cg_decl_note_use, cg_decl_has_display_dispatch, cg_decl_is_per_instance, cg_decl_takes_ev, display_method}
-import cg_derive.{cg_derive_range_debug_fn, cg_derive_range_clone_fn, cg_derive_debug_text, cg_derive_container_debug_text, cg_derive_hash_of, cg_derive_to_json_value, derive_serialize, derive_deserialize, method_to_json, method_from_json}
+import cg_derive.{cg_derive_range_debug_fn, cg_derive_debug_text, cg_derive_container_debug_text, cg_derive_hash_of, cg_derive_to_json_value, derive_serialize, derive_deserialize, method_to_json, method_from_json}
 import cg_trace.{cg_trace_body_traced, cg_trace_builtin_effect, cg_trace_is_mut_self_call, cg_trace_note_mut_self_call, cg_trace_state}
 import diagnostics.{
     Diag, diag_ice_at, diag_ice_abort, diag_ice_stage_not_built, diag_file_for_node, diag_source_file,
@@ -115,8 +115,6 @@ let ordering_type = "Ordering"
 let ordering_less = "Less"
 let ordering_greater = "Greater"
 let trait_from = "From"
-let trait_clone = "Clone"
-let method_clone = "clone"
 let trait_debug = "Debug"
 let method_debug = "debug"
 
@@ -2386,22 +2384,14 @@ pub fn lower_method_value(node: Int) -> Int ! State, Diag.Report {
 }
 
 // The std trait method `id` over the type `recv_tid` the compiler answers, named as a value. A
-// range's debug and the clone of a range whose bound has a written `clone` have a C function to
-// forward to; every other answer is a thunk with the inlined body.
+// range's debug has a C function to forward to; every other answer is a thunk with the inlined
+// body.
 fn cc_std_trait_method_value(node: Int, recv_tid: Int, id: StdTraitMethod) -> Int ! State, Diag.Report {
     let r = tc_resolve(recv_tid)
     let range = cc_kind(r) == TyKind.Range
     match id {
         StdTraitMethod.Debug => { if range { return cc_forward_value(node, cc_debug_symbol(node, r)) } }
-        StdTraitMethod.Clone => {
-            if range {
-                let bound = tc_resolve(tc_tid_child(r, 0))
-                let copy = cc_clone_is_copy(node, bound)
-                if copy == CLONE_REFUSED { return -1 }
-                if copy != CLONE_COPIES { return cc_forward_value(node, cc_range_clone_symbol(node, r, bound, copy)) }
-            }
-            if !cc_clone_copies(node, r) { return -1 }
-        }
+        StdTraitMethod.Clone => { if !cc_clone_copies(node, r) { return -1 } }
         StdTraitMethod.Display => {
             let kind = cc_kind(r)
             if kind == TyKind.Int || kind == TyKind.Float { return cc_scalar_display_value(node, kind) }
@@ -5012,48 +5002,16 @@ fn cc_range_debug(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
     lower_debug_of_value(node, recv_tid, value)
 }
 
-// A range's clone copies each bound by the `clone` of the bound type (§3.6.1 *Clone
-// Semantics*). That clone is the value itself unless the type has a written `clone`, and then
-// the range's clone is the value too.
-fn cc_range_clone(node: Int, obj: Int, recv_tid: Int) -> Int ! Diag.Report {
-    let r = tc_resolve(recv_tid)
-    let bound = tc_resolve(tc_tid_child(r, 0))
-    let copy = cc_clone_is_copy(node, bound)
-    if copy == CLONE_REFUSED { return -1 }
-    if copy == CLONE_COPIES { return lower_expr(obj) }
-    let symbol = cc_range_clone_symbol(node, r, bound, copy)
-    if symbol == "" { return -1 }
-    let value = lower_expr(obj)
-    if value < 0 { return -1 }
-    let rec = cc_local(r, node)
-    if cc_stopped(rec) { return -1 }
-    ir_call_direct(r, node, rec.c_spelling, symbol, rec.slot_form, [value])
-}
-
-// The function the clone of the range `r` calls when its bound `bound` has a written `clone`,
-// by `copy`, or "" once a refusal is reported.
-fn cc_range_clone_symbol(node: Int, r: Int, bound: Int, copy: Int) -> Str ! Diag.Report {
-    if copy == CLONE_NOT_BUILT {
-        diag_ice_stage_not_built("cg_call methods: the clone of a {tc_type_str(r)}, whose bound holds a type with a written `clone`", node)
-        return ""
-    }
-    let im = cc_impl_for(node, bound, trait_clone)
-    if im < 0 { return "" }
-    let bound_clone = cc_impl_operator_symbol(node, im, method_clone, bound)
-    if bound_clone == "" { return "" }
-    cg_derive_range_clone_fn(r, bound_clone, node)
-}
-
 // The std trait method `id` a built-in value or a fieldless enum answers with no impl to call
 // (§3.6 *Built-in Trait Implementations*). The dotted call, the trait-qualified call and the
 // call through a bound all build here, so the forms cannot give different answers. `other` is
 // the value an `eq` or a `cmp` compares `obj` with. A range has no declaration for a derive
-// to write its debug or clone body from, so those two are its own.
+// to write its debug body from, so that one is its own.
 fn cc_std_trait_method(node: Int, obj: Int, other: Int, recv_tid: Int, id: StdTraitMethod) -> Int ! Diag.Report {
     let tid = tc_resolve(recv_tid)
     let range = cc_kind(tid) == TyKind.Range
     match id {
-        StdTraitMethod.Clone => if range { cc_range_clone(node, obj, recv_tid) } else { cc_builtin_clone(node, obj, tid) }
+        StdTraitMethod.Clone => cc_builtin_clone(node, obj, tid)
         StdTraitMethod.Debug => if range { cc_range_debug(node, obj, recv_tid) } else { cc_std_trait_of_value(node, obj, tid, id) }
         StdTraitMethod.Hash => cc_std_trait_of_value(node, obj, tid, id)
         StdTraitMethod.Display => cc_display_method(node, obj, tid)
@@ -5125,44 +5083,29 @@ fn cc_builtin_clone(node: Int, obj: Int, tid: Int) -> Int ! Diag.Report {
     lower_expr(obj)
 }
 
-// Whether the clone of a value of `tid` is the value itself. A refusal is reported.
+// Whether the clone of a value of `tid` is built: every clone is the value itself (§3.6.1
+// *Clone Semantics*), and typecheck refuses the one whose copy is not built.
 fn cc_clone_copies(node: Int, tid: Int) -> Bool ! Diag.Report {
-    let copy = cc_clone_is_copy(node, tid)
-    if copy == CLONE_REFUSED { return false }
-    if copy != CLONE_COPIES {
+    if !cc_clone_is_copy(tid) {
         diag_ice_stage_not_built("cg_call methods: the clone of a {tc_type_str(tid)}, which typecheck should have refused", node)
         return false
     }
     true
 }
 
-// How the `clone` of a value of `tid` copies it. A derived `clone` and the clone of every
-// built-in type is the value itself; a shared cell stays shared. A carrier or tuple copies
-// each part by the part's own `clone`, so it is the value itself when each of its parts is.
-let CLONE_COPIES = 0
-let CLONE_CALLS = 1
-let CLONE_NOT_BUILT = 2
-let CLONE_REFUSED = 3
-
-fn cc_clone_is_copy(node: Int, tid: Int) -> Int ! Diag.Report {
+// Whether lowering builds the copy of a value of `tid`. A Bytes is a value, so its copy is a
+// fresh buffer, and no lowering builds one; a carrier or tuple holding one is not built either.
+fn cc_clone_is_copy(tid: Int) -> Bool {
     let k = cc_kind(tid)
-    // A Bytes is a value, so its clone is a fresh buffer, and no lowering builds one.
-    if k == TyKind.Bytes { return CLONE_NOT_BUILT }
-    if k == TyKind.Struct || k == TyKind.Enum {
-        let im = cc_impl_for(node, tid, trait_clone)
-        if im == IMPL_REFUSED { return CLONE_REFUSED }
-        return if im >= 0 { CLONE_CALLS } else { CLONE_COPIES }
-    }
+    if k == TyKind.Bytes { return false }
     if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple || k == TyKind.Range {
         let mut i = 0
         while i < tc_tid_child_count(tid) {
-            let part = cc_clone_is_copy(node, tc_resolve(tc_tid_child(tid, i)))
-            if part == CLONE_REFUSED { return CLONE_REFUSED }
-            if part != CLONE_COPIES { return CLONE_NOT_BUILT }
+            if !cc_clone_is_copy(tc_resolve(tc_tid_child(tid, i))) { return false }
             i = i + 1
         }
     }
-    CLONE_COPIES
+    true
 }
 
 // Step 4 of the owner order, after the user trait, the compiler and a written impl: the method

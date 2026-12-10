@@ -1,0 +1,307 @@
+// Only `@derive(Clone)` gives a type `Clone`; a written `impl Clone` is WrittenCloneImpl (E1403)
+// at the impl header (sections/03_types.md §3.6.1 *Clone Semantics*). Each shape of impl gets a
+// way out: a fix when the body only copies, help to name the method otherwise, and help that
+// names the owner for a type of another module.
+
+import compile_test_helpers.{check_via_cli, fix_and_recheck}
+
+fn error_lines(out: Str) -> List[Str] {
+    out.split("\n").filter(fn(l) { l.contains("\"severity\":\"error\"") })
+}
+
+fn only_error_line(out: Str) -> Str {
+    let errors = error_lines(out)
+    assert_eq(errors.len(), 1)
+    errors.get(0).unwrap()
+}
+
+test "the spec example: a clone that does more work is E1403 at the header, with a note and two helps" {
+    let src = #"type Pt { x: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x + 100 } }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_work_{env.pid()}"))
+    assert(e.contains("\"name\":\"WrittenCloneImpl\",\"code\":\"E1403\""), e)
+    assert(e.contains("\"message\":\"`Clone` cannot be written\""), e)
+    assert(e.contains("\"line\":3,\"col\":1,\"end_line\":3,\"end_col\":18"), e)
+    assert(e.contains("\"message\":\"`clone` gives the same value as `let y = x`, so a written body cannot add work\""), e)
+    assert(e.contains("every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there"), e)
+    assert(e.contains("\"help\":\"for a copy that does more work, write a method with its own name: `fn dup(self) -> Pt`\\nfor a plain copy, derive it: `@derive(Clone)` on `Pt`\""), e)
+    assert(!e.contains("\"fix\":"), e)
+}
+
+test "a body that copies each field gets a fix that removes the impl and derives Clone" {
+    let src = #"type Pt { x: Int, y: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x, y: self.y.clone() } }
+}
+
+fn main() {
+    let p = Pt { x: 1, y: 2 }
+    let _ = p.clone()
+}
+"#
+    let e = only_error_line(check_via_cli(src, "wci_copy_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(e.contains("\"action\":\"remove this impl and add `@derive(Clone)` above `type Pt`\""), e)
+    assert(!e.contains("\"notes\":"), e)
+    let (text, out) = fix_and_recheck(src, "wci_copy_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Clone)
+type Pt { x: Int, y: Int }
+
+fn main() {
+    let p = Pt { x: 1, y: 2 }
+    let _ = p.clone()
+}
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a body that is `self` gets the fix, and the fix adds Clone to the @derive the type has" {
+    let src = #"@derive(Eq, Debug)
+type Shade {
+    Light
+    Dark
+}
+
+impl Clone for Shade {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_self_{env.pid()}"))
+    assert(e.contains("\"action\":\"remove this impl and add `Clone` to the `@derive` of `type Shade`\""), e)
+    let (text, out) = fix_and_recheck(src, "wci_self_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Eq, Debug, Clone)
+type Shade {
+    Light
+    Dark
+}
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a generic impl gets the fix on the generic type, which then derives Clone" {
+    let src = #"type Bx[T] { v: T }
+
+impl[T: Clone] Clone for Bx[T] {
+    fn clone(self) -> Self { Bx { v: self.v.clone() } }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_generic_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(e.contains("\"action\":\"remove this impl and add `@derive(Clone)` above `type Bx[T]`\""), e)
+    let (text, out) = fix_and_recheck(src, "wci_generic_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Clone)
+type Bx[T] { v: T }
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a generic impl whose body does more work gets help that names the generic type" {
+    let src = #"type Bx[T] { v: T, n: Int }
+
+impl[T: Clone] Clone for Bx[T] {
+    fn clone(self) -> Self { Bx { v: self.v, n: self.n + 1 } }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_generic_work_{env.pid()}"))
+    assert(e.contains("`fn dup(self) -> Bx[T]`"), e)
+    assert(!e.contains("\"fix\":"), e)
+}
+
+test "a type that already derives Clone gets a fix that only removes the impl" {
+    let src = #"@derive(Clone)
+type Pt { x: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_derived_{env.pid()}"))
+    assert(e.contains("\"action\":\"remove this impl: `Pt` derives `Clone`\""), e)
+    let (text, out) = fix_and_recheck(src, "wci_derived_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Clone)
+type Pt { x: Int }
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "an impl at the end of the file with no newline after it still gets the fix" {
+    let src = "type Pt \{ x: Int }\n\nfn main() \{ }\n\nimpl Clone for Pt \{\n    fn clone(self) -> Self \{ self }\n}"
+    let (text, out) = fix_and_recheck(src, "wci_eof_fix_{env.pid()}")
+    assert_eq(text, "@derive(Clone)\ntype Pt \{ x: Int }\n\nfn main() \{ }\n")
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a literal that leaves a field to its default is not a copy, so it gets help and no fix" {
+    let src = #"type Pt { x: Int, y: Int = 0 }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x } }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_default_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(!e.contains("\"fix\":"), e)
+}
+
+test "a type of another module gets help that names its owner, and no fix" {
+    let src = #"import std.process.{LimitKind}
+
+impl Clone for LimitKind {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_foreign_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(e.contains("\"message\":\"`LimitKind` is declared in `std.process`, and only its owner can give it `Clone`\""), e)
+    assert(e.contains("`LimitKind` has `Clone` only when `std.process` derives it: ask the owner to add `@derive(Clone)`"), e)
+    assert(e.contains("to hold a `LimitKind` in a type of this program, wrap it: `type Mine \{ c: LimitKind }`"), e)
+    assert(!e.contains("\"fix\":"), e)
+}
+
+test "a written Clone for a built-in type is E1403 once per impl" {
+    let src = #"impl Clone for Int {
+    fn clone(self) -> Self { self }
+}
+
+impl Clone for List[Int] {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let errors = error_lines(check_via_cli(src, "wci_builtin_{env.pid()}"))
+    assert_eq(errors.len(), 2)
+    for e in errors {
+        assert(e.contains("\"code\":\"E1403\""), e)
+        assert(e.contains("is a built-in type, and only the compiler gives it `Clone`"), e)
+    }
+}
+
+test "uses of a type with a written Clone add no error to the one at the header" {
+    let src = #"type Pt { x: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x + 100 } }
+}
+
+fn dup[T: Clone](x: T) -> T { x.clone() }
+
+fn main() {
+    let p = Pt { x: 1 }
+    let _ = p.clone()
+    let _ = Some(p).clone()
+    let _ = (p, 1).clone()
+    let _ = dup(p)
+    let _ = Clone.clone(p)
+}
+"#
+    let e = only_error_line(check_via_cli(src, "wci_uses_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+}
+
+test "the fix removes the doc comment and the annotations of the impl with it" {
+    let src = #"type Pt { x: Int }
+
+/// Copies a point.
+@allow(unused)
+impl Clone for Pt {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let (text, out) = fix_and_recheck(src, "wci_doc_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Clone)
+type Pt { x: Int }
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "the fix adds Clone to a @derive with a trailing comma or no names" {
+    let src = #"@derive(Eq,)
+type Pt { x: Int }
+
+@derive()
+type Qt { y: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { self }
+}
+
+impl Clone for Qt {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let (text, out) = fix_and_recheck(src, "wci_comma_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Eq, Clone)
+type Pt { x: Int }
+
+@derive(Clone)
+type Qt { y: Int }
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "the fix puts the derive above `pub` and reads a `Self` literal as the type" {
+    let src = #"pub type Pt { x: Int }
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Self { x: self.x } }
+}
+
+fn main() { }
+"#
+    let (text, out) = fix_and_recheck(src, "wci_pub_fix_{env.pid()}")
+    assert_eq(text, #"@derive(Clone)
+pub type Pt { x: Int }
+
+fn main() { }
+"#)
+    assert(!out.contains("\"severity\":\"error\""), out)
+}
+
+test "a type of another module that derives Clone gets help to remove the impl" {
+    let src = #"import std.time.{Weekday}
+
+impl Clone for Weekday {
+    fn clone(self) -> Self { self }
+}
+
+fn main() { }
+"#
+    let e = only_error_line(check_via_cli(src, "wci_foreign_derived_{env.pid()}"))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(e.contains("remove this impl: `std.time` derives `Clone` for `Weekday`"), e)
+    assert(!e.contains("ask the owner"), e)
+}

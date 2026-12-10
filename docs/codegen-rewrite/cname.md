@@ -72,7 +72,7 @@ archive name takes the form.
 | 9 | helper keyed on a type or a user effect | `blink_9{word}_{segment}`; `blink_9ue_{E root}_vtable`, `blink_9ue_{E root}_default_{op}` |
 
 Every part is escaped, so it holds no `_` that is not followed by `1`. A type helper's
-word (`promote`, `gclayout`, `rangedebug`, `rangeclone`, `eq`, `promoteclosure`,
+word (`promote`, `gclayout`, `rangedebug`, `eq`, `promoteclosure`,
 `captureword`, `capturecell`) holds no `_`, so the word ends at the first one.
 
 A declared type's segment starts with its class digit too (`4Point`, `5mymod_Ngx`), so no

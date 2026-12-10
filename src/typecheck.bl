@@ -75,7 +75,7 @@ import diagnostics.{
     UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, DUPLICATE_SYMBOL,
     DISCARDED_COLLECTION_COPY, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON, diag_warn_span_label_at_notes,
     UNREACHABLE_CODE, UNAUDITED_FFI, DEPRECATED_USAGE,
-    UNQUALIFIED_VARIANT, AMBIGUOUS_CONSTRUCTION, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, STATE_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE,
+    UNQUALIFIED_VARIANT, AMBIGUOUS_CONSTRUCTION, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, STATE_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
     INT_LITERAL_OUT_OF_RANGE, diag_has_error_at,
     OVERLAPPING_IMPLS, DUPLICATE_EFFECT_OP,
@@ -20247,9 +20247,11 @@ fn tc_check_derive_opaque_handle() ! Diag.Report {
                 // A name @derive does not take is reported once, where it is resolved.
                 if tc_derive_arg_trait(a) == "" { continue }
                 let tr = node_name(a)
+                // Clone has no written impl (E1403), so its help offers none.
+                let help = if tr == "Clone" { "remove the derive" } else { "remove the derive, or implement {tr} by hand" }
                 diag_error_at("NonDerivableTrait", NON_DERIVABLE_TRAIT,
                     "@derive({tr}) on `{tname}`: a handle type exposes no fields, so {tr} cannot be synthesized for it",
-                    a, "remove the derive, or implement {tr} by hand")
+                    a, help)
             }
         }
         ti = ti + 1
@@ -24488,6 +24490,211 @@ fn validate_trait_impls(program: Int) ! TypeCheck.Register, TypeCheck.Resolve, D
     nr_current_module = saved_module
 }
 
+// The type an impl header extends, as its declaration writes it: `Pt`, or `Bx[T]`.
+fn tc_written_clone_type_head(td: Int, name: Str) -> Str {
+    if td < 0 { return name }
+    "{name}{tc_type_param_names(node_type_params(td))}"
+}
+
+// Whether `e` reads field `f` of `self`, as `self.f` or `self.f.clone()`.
+fn tc_reads_self_field(e: Int, f: Str) -> Bool {
+    let k = node_kind(e)
+    if k == NodeKind.MethodCall {
+        let args = node_args(e)
+        if node_method(e) != "clone" || (args != -1 && sublist_length(args) != 0) { return false }
+        return tc_reads_self_field(node_obj(e), f)
+    }
+    if k != NodeKind.FieldAccess || node_name(e) != f { return false }
+    let o = node_obj(e)
+    node_kind(o) == NodeKind.Ident && node_name(o) == "self"
+}
+
+// Whether the impl `im` of Clone for the declaration `td` only copies the value: its one
+// method is `self`, or a literal of the type that reads each declared field of `self`. Only
+// then is a derived clone the same program, so only then may a fix replace the impl.
+fn tc_written_clone_copies(im: Int, td: Int) -> Bool {
+    let methods = node_methods(im)
+    if methods == -1 || sublist_length(methods) != 1 { return false }
+    let m = sublist_get(methods, 0)
+    if node_name(m) != "clone" { return false }
+    let body = node_body(m)
+    if body == -1 || node_kind(body) != NodeKind.Block { return false }
+    let stmts = node_stmts(body)
+    if stmts == -1 || sublist_length(stmts) != 1 { return false }
+    let tail = tc_block_tail_stmt(body)
+    if tail == -1 { return false }
+    let v = tc_block_tail_value(tail)
+    if v == -1 { return false }
+    if node_kind(v) == NodeKind.Ident { return node_name(v) == "self" }
+    if node_kind(v) != NodeKind.StructLit { return false }
+    let lit_name = node_type_name(v)
+    let lit_base = match lit_name.byte_index_of("[", 0) {
+        Some(b) => lit_name.byte_slice(0, b)
+        None => lit_name
+    }
+    let lit_type = strip_module_qualifier(lit_base)
+    if lit_type != node_name(td) && lit_type != "Self" { return false }
+    let decl_fields = node_fields(td)
+    let lit_fields = node_fields(v)
+    if decl_fields == -1 || lit_fields == -1 { return false }
+    if sublist_length(decl_fields) != sublist_length(lit_fields) { return false }
+    let mut i = 0
+    while i < sublist_length(decl_fields) {
+        let df = sublist_get(decl_fields, i)
+        if node_kind(df) != NodeKind.TypeField { return false }
+        let mut found = false
+        let mut j = 0
+        while j < sublist_length(lit_fields) {
+            let lf = sublist_get(lit_fields, j)
+            if node_kind(lf) == NodeKind.StructLitField && node_name(lf) == node_name(df) {
+                found = tc_reads_self_field(node_value(lf), node_name(df))
+            }
+            j = j + 1
+        }
+        if !found { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Whether a trimmed line above an impl belongs to it: a doc comment or a one-line annotation.
+fn tc_line_is_impl_prefix(t: Str) -> Bool {
+    if t.starts_with("///") { return true }
+    if !t.starts_with("@") { return false }
+    !t.contains("(") || t.ends_with(")")
+}
+
+// The last @derive annotation written on `td`, or -1.
+fn tc_last_derive_ann(td: Int) -> Int {
+    let anns = node_handlers(td)
+    if anns == -1 { return -1 }
+    let mut last = -1
+    let mut i = 0
+    while i < sublist_length(anns) {
+        let a = sublist_get(anns, i)
+        if node_name(a) == "derive" { last = a }
+        i = i + 1
+    }
+    last
+}
+
+// Sets the fix of the newest diagnostic: remove the impl `im` (its lines, and one blank line
+// after it), and give `td` Clone by @derive. Returns false, and sets nothing, when the
+// source does not have the shape the edits need.
+fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -> Bool ! State {
+    let file = diag_file_for_node(im)
+    let lines = diag_source_lines(file)
+    let last = node_end_line(im)
+    if last < 1 || last > lines.len() { return false }
+    // The impl's closing brace must end its line, or deleting whole lines would drop code.
+    if lines.get(last - 1).unwrap().trim() != "}" { return false }
+    if lines.get(node_line(im) - 1).unwrap().byte_slice(0, node_col(im) - 1).trim() != "" { return false }
+    // The doc comment and the annotations of the impl go with it: left behind, they would
+    // attach to the next item.
+    let mut first = node_line(im)
+    while first > 1 && tc_line_is_impl_prefix(lines.get(first - 2).unwrap().trim()) { first = first - 1 }
+    if first > 1 {
+        let above = lines.get(first - 2).unwrap().trim()
+        // The tail of an annotation that spans lines: its head cannot be told apart here.
+        if above.starts_with(")") || above.ends_with(",") || above.ends_with("(") { return false }
+    }
+    let mut stop = last + 1
+    if stop < lines.len() && lines.get(stop - 1).unwrap().trim() == "" { stop = stop + 1 }
+    // An impl that ends the file has no line after it: the cut starts at the end of the line
+    // before it instead.
+    let (cut_line, cut_col, stop_line, stop_col) = if stop <= lines.len() {
+        (first, 1, stop, 1)
+    } else if first > 1 {
+        (first - 1, lines.get(first - 2).unwrap().byte_len() + 1, last, lines.get(last - 1).unwrap().byte_len() + 1)
+    } else {
+        return false
+    }
+    if tc_decl_derives(td, "Clone") != 0 {
+        diag_set_last_fix_at("remove this impl: `{type_head}` derives `Clone`", "", cut_line, cut_col, stop_line, stop_col)
+        return true
+    }
+    let ann = tc_last_derive_ann(td)
+    if ann != -1 {
+        let (end_line, end_col) = tc_annotation_end(ann)
+        if end_line < 1 || end_line > lines.len() || end_col < 2 { return false }
+        let at_col = end_col - 1
+        let before = lines.get(end_line - 1).unwrap().byte_slice(0, at_col - 1).trim()
+        // `@derive()` and `@derive(Eq,)` take the name with no comma of their own.
+        let text = if before.ends_with("(") { derive_arg } else if before.ends_with(",") { " {derive_arg}" } else if before == "" { "" } else { ", {derive_arg}" }
+        if text == "" { return false }
+        diag_set_last_fix_at("remove this impl and add `{derive_arg}` to the `@derive` of `type {type_head}`", text, end_line, at_col, end_line, at_col)
+    } else {
+        let head_line = lines.get(node_line(td) - 1) ?? ""
+        let mut indent_len = 0
+        while indent_len < node_col(td) - 1 && (head_line.byte_slice(indent_len, indent_len + 1) == " " || head_line.byte_slice(indent_len, indent_len + 1) == "\t") {
+            indent_len = indent_len + 1
+        }
+        // `pub type T` takes the annotation before `pub`; anything else before `type` is a shape
+        // this fix does not know.
+        let prefix = head_line.byte_slice(indent_len, node_col(td) - 1).trim()
+        if prefix != "" && prefix != "pub" { return false }
+        let indent = head_line.byte_slice(0, indent_len)
+        diag_set_last_fix_at("remove this impl and add `@derive({derive_arg})` above `type {type_head}`", "@derive({derive_arg})\n{indent}", node_line(td), indent_len + 1, node_line(td), indent_len + 1)
+    }
+    diag_add_last_fix_edit(cut_line, cut_col, stop_line, stop_col, "")
+    true
+}
+
+// E1403 at the header of a written `impl Clone` (sections/03_types.md §3.6.1). A body that
+// only copies the value, on a type of this file, gets a fix that derives Clone instead; a
+// type of another module gets help that names its owner.
+fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
+    let name = node_name(im)
+    let msg = "`Clone` cannot be written"
+    let line = node_line(im)
+    let header = diag_source_line(diag_file_for_node(im), line)
+    let mut end_col = (header.byte_index_of("\{", node_col(im) - 1) ?? 0) + 1
+    while end_col > node_col(im) + 1 && header.byte_slice(end_col - 2, end_col - 1) == " " {
+        end_col = end_col - 1
+    }
+    if end_col <= node_col(im) { end_col = 0 }
+    let saved = tc_enter_body_module(im)
+    let meant = tc_compiler_known_type_meant(name, -1)
+    tc_leave_body_module(saved)
+    if meant != "" {
+        let shown = tc_type_name_shown(meant)
+        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, "`{shown}` is a built-in type, and only the compiler gives it `Clone`", "remove this impl: a built-in type has `Clone` when its values can be copied", [])
+        return
+    }
+    let td = tc_impl_owner_decl(im)
+    // A receiver that names no type is its own error already.
+    if td < 0 { return }
+    let type_head = tc_written_clone_type_head(td, name)
+    if diag_file_for_node(td) != diag_file_for_node(im) {
+        let owner = tc_module_display_name(node_module(td))
+        let helps = if tc_decl_derives(td, "Clone") != 0 {
+            "remove this impl: `{owner}` derives `Clone` for `{name}`"
+        } else {
+            "`{name}` has `Clone` only when `{owner}` derives it: ask the owner to add `@derive(Clone)`\nto hold a `{name}` in a type of this program, wrap it: `type Mine \{ c: {name} \}`"
+        }
+        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, "`{name}` is declared in `{owner}`, and only its owner can give it `Clone`", helps, [])
+        return
+    }
+    let label = "`clone` gives the same value as `let y = x`, so a written body cannot add work"
+    let derive_arg = tc_derive_arg_for("Clone", name)
+    let imp = tc_derive_fix_imports(["Clone"], name)
+    if node_value(td) == -1 && imp == "" && tc_written_clone_copies(im, td) {
+        let before = diag_entries.len()
+        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, label, "", [])
+        // A dropped diagnostic must not lend its fix or help to the one before it.
+        if diag_entries.len() == before { return }
+        if tc_set_written_clone_fix(im, td, derive_arg, type_head) { return }
+    } else {
+        let note = "every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there"
+        let derive_help = if imp == "" { "for a plain copy, derive it: `@derive({derive_arg})` on `{name}`" } else { "for a plain copy, derive it: `{imp.trim()}`, then `@derive({derive_arg})` on `{name}`" }
+        let helps = "for a copy that does more work, write a method with its own name: `fn dup(self) -> {type_head}`\n{derive_help}"
+        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, label, helps, [note])
+        return
+    }
+    // The copy body whose source a fix cannot edit keeps the plain-copy help.
+    diag_add_help_line(diag_entries.len() - 1, "for a plain copy, derive it: `@derive({derive_arg})` on `{name}`, and remove this impl")
+}
+
 // Each impl is checked in its own module, where its type names mean what that module declares.
 fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let impls_sl = node_methods(program)
@@ -24512,6 +24719,12 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         }
         if is_sealed_builtin_trait(trait_name) != 0 && !tc_decl_in_std(im) {
             diag_error_at("TraitContractSealedBuiltin", TRAIT_CONTRACT_907, "trait `{tc_trait_shown(trait_name)}` is a sealed built-in trait and cannot be implemented for user types", im, "define your own trait with the methods you need and impl that instead")
+            ii = ii + 1
+            continue
+        }
+        // Only @derive gives a type Clone (sections/03_types.md §3.6.1).
+        if trait_name == "Clone" && tc_trait_is_compiler_known(trait_name) && !tc_decl_in_std(im) {
+            tc_report_written_clone(im)
             ii = ii + 1
             continue
         }
@@ -41071,8 +41284,8 @@ fn tc_debug_key_kind_ok(tid0: Int) -> Bool {
 // What a clone of `tid` needs that it lacks: `Range[T]`, `Option[T]`, `Result[T, E]` and a
 // tuple are `Clone` when each part is, since their clone copies each part by its own `clone`
 // (§3.6.1 *Clone Semantics*). A shared cell is `Clone` whatever it holds. A type parameter
-// needs `Clone` among its own bounds. A written impl answers where its own bounds hold, as an
-// `Eq` impl does.
+// needs `Clone` among its own bounds. A written impl is E1403 at its header, but it still
+// answers here where its own bounds hold, so its uses report no second error.
 fn tc_clone_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     let k = type_kind(tid)
@@ -41134,7 +41347,7 @@ fn tc_std_trait_unbuilt(tid0: Int, tr: Str) -> Option[Str] {
     if tc_tid_is_no_info(tid) != 0 { return None }
     match tr {
         "Debug" => tc_debug_unbuilt(tid)
-        "Clone" => tc_clone_unbuilt(tid, true)
+        "Clone" => tc_clone_unbuilt(tid)
         "Ord" => tc_ord_unbuilt(tid)
         _ => None
     }
@@ -41210,28 +41423,16 @@ fn tc_debug_fields_unbuilt(tid: Int) -> Option[Str] {
     None
 }
 
-// A carrier and a tuple copy each part by its own `clone`, and that copy is built only where
-// the part's clone is the value itself. A range calls the written `clone` of its bound type.
-// A Bytes is a value whose copy is not built: a bind of one shares its bytes. A type
-// parameter inside another value may stand for a type with a written `clone`, which the
-// carrier's copy does not call.
-fn tc_clone_unbuilt(tid0: Int, top: Bool) -> Option[Str] {
+// Every clone is the value itself (§3.6.1 *Clone Semantics*), so a clone is built wherever
+// each part's copy is. A Bytes is a value whose copy is not built: a bind of one shares its
+// bytes. A type parameter is judged at each instance, where the bound check of the call
+// refuses a Bytes.
+fn tc_clone_unbuilt(tid0: Int) -> Option[Str] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
     if tc_tid_is_no_info(tid) != 0 { return None }
     let k = type_kind(tid)
     if k == TyKind.Bytes { return Some("copy a Bytes") }
-    if k == TyKind.Typevar {
-        if top { return None }
-        return Some("copy a type parameter inside another value")
-    }
-    if k == TyKind.Struct || k == TyKind.Enum {
-        if top { return None }
-        let base = if k == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
-        let bname = strip_module_qualifier(tc_type_name(base))
-        if tc_type_name_derives(bname, "Clone") != 0 || !tc_type_writes_trait_method(bname, "clone", "Clone") { return None }
-        return Some("call the written `clone` of `{tc_type_name_shown(bname)}` inside another value")
-    }
-    if k == TyKind.Range { return tc_clone_unbuilt(tc_tid_child(tid, 0), top) }
+    if k == TyKind.Range { return tc_clone_unbuilt(tc_tid_child(tid, 0)) }
     let parts = if k == TyKind.Tuple { tc_tuple_elem_tids(tid) } else if k == TyKind.Option || k == TyKind.Result {
         let mut ps: List[Int] = []
         let mut i = 0
@@ -41242,7 +41443,7 @@ fn tc_clone_unbuilt(tid0: Int, top: Bool) -> Option[Str] {
         ps
     } else { [] }
     for p in parts {
-        match tc_clone_unbuilt(p, false) {
+        match tc_clone_unbuilt(p) {
             Some(why) => { return Some(why) }
             None => {}
         }
