@@ -33,6 +33,28 @@ fn expect_one_at(out: Str, code: Str, line: Int, col: Int) {
     assert(l.contains("\"severity\":\"{SEVERITY}\""), out)
 }
 
+// The program reports `code` at exactly these places, and nowhere else.
+fn expect_reports_at(out: Str, code: Str, sites: List[(Int, Int)]) {
+    assert_eq(count(out, code), sites.len(), out)
+    for (line, col) in sites {
+        assert(line_at(out, code, line, col) != "", "no {code} at {line}:{col}\n{out}")
+    }
+}
+
+// As expect_reports_at, for the reports on these rows only.
+fn expect_reports_at_rows(out: Str, code: Str, rows: List[Int], sites: List[(Int, Int)]) {
+    let mut n = 0
+    for l in out.split("\n") {
+        for r in rows {
+            if l.contains("\"code\":\"{code}\"") && l.contains("\"line\":{r},") { n = n + 1 }
+        }
+    }
+    assert_eq(n, sites.len(), out)
+    for (line, col) in sites {
+        assert(line_at(out, code, line, col) != "", "no {code} at {line}:{col}\n{out}")
+    }
+}
+
 fn written(row: Str, tag: Str, col: Int) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
     let out = compile_and_capture("{PRE}{row}\n{MAIN}", tag)
     expect_one_at(out, "E0306", ROW, col)
@@ -193,6 +215,76 @@ test "a literal and a bounded parameter of the callee fail from one cause, with 
     let out = compile_and_capture("{PRE}fn g[V: Tr](s: S[V]) -> Int \{ s.v.m() \}\nlet z = g(S \{ v: Bad \{ x: 1 \} \})\n{MAIN}", "_b_one_call")
     expect_one_at(out, "E0306", ROW + 1, 11)
     assert(out.contains("T := Bad"), out)
+}
+
+// Two literals whose `S[Bad]` comes from inference: the second argument of `k` takes its type
+// from the first, and the pushed literal takes it from the list's first element.
+let INFERRED = "fn k[U](a: U, b: U) -> Int \{ 0 \}\nfn run() -> Int \{\n    let n = k(S \{ v: Bad \{ x: 1 \} \}, S \{ v: Bad \{ x: 2 \} \})\n    let mut l = [S \{ v: Bad \{ x: 1 \} \}]\n    l.push(S \{ v: Bad \{ x: 3 \} \})\n    n + l.len()\n\}\n{MAIN}"
+
+// Each literal of INFERRED reports, with its first line at `row`.
+fn expect_inferred_literals_at(out: Str, row: Int) {
+    assert(line_at(out, "E0306", row, 15) != "", out)
+    assert(line_at(out, "E0306", row, 38) != "", out)
+    assert(line_at(out, "E0306", row + 1, 18) != "", out)
+    assert(line_at(out, "E0306", row + 2, 12) != "", out)
+}
+
+test "a literal whose type comes from inference reports" {
+    let out = compile_and_capture("{PRE}{INFERRED}", "_b_inferred_alone")
+    assert_eq(count(out, "E0306"), 4, out)
+    expect_inferred_literals_at(out, ROW + 2)
+}
+
+test "a written type elsewhere does not hide the report of a literal whose type comes from inference" {
+    let out = compile_and_capture("{PRE}fn take(s: S[Bad]) -> Int \{ 1 \}\n{INFERRED}", "_b_inferred_beside_written")
+    assert_eq(count(out, "E0306"), 5, out)
+    assert(line_at(out, "E0306", ROW, 14) != "", out)
+    expect_inferred_literals_at(out, ROW + 3)
+}
+
+test "a written type of the same spelling in another module does not hide the report of a literal" {
+    let helper = "pub trait Tr \{ fn m(self) -> Int \}\npub type S[T: Tr] \{ v: T \}\npub type Bad \{ x: Int \}\npub fn take(s: S[Bad]) -> Int \{ 1 \}\n"
+    let out = compile_xmod_capture("import b_y_helper.\{take\}\n{PRE}{INFERRED}", "b_y_helper", helper, "b_y_inferred")
+    assert(out.contains("b_y_helper.bl\",\"line\":4"), out)
+    expect_inferred_literals_at(out, ROW + 3)
+}
+
+test "a default checked against its written parameter type does not report again" {
+    let out = compile_and_capture("{PRE}fn f(n: Int, -- s: S[Bad] = S \{ v: Bad \{ x: 1 \} \}) -> Int \{ n \}\n{MAIN}", "_b_default")
+    expect_one_at(out, "E0306", ROW, 22)
+}
+
+test "a written type whose argument inference fixes later is the type a literal under it has" {
+    let out = compile_and_capture("{PRE}type P[T: Tr] \{ o: Option[T] \}\nfn none[T]() -> Option[T] \{ None \}\nlet c: P[Bad] = P \{ o: none() \}\n{MAIN}", "_b_open_field")
+    expect_one_at(out, "E0306", ROW + 2, 10)
+}
+
+test "a literal whose argument inference fixes later is the written type it sits under" {
+    let out = compile_and_capture("{PRE}fn id[A](a: A) -> A \{ a \}\nlet d: S[Bad] = S \{ v: id(Bad \{ x: 1 \}) \}\n{MAIN}", "_b_open_arg")
+    expect_one_at(out, "E0306", ROW + 1, 10)
+}
+
+// A literal in a field of a written type.
+fn reports_under_written(decl: Str, value: Str, tag: Str) -> Int ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    count(compile_and_capture("{PRE}{decl}\n{value}\n{MAIN}", tag), "E0306")
+}
+
+test "a literal in a payload of a written enum type is judged as one in a field of a written struct type" {
+    let field = reports_under_written("type P[T: Tr] \{ s: S[T] \}", "let p: P[Bad] = P \{ s: S \{ v: Bad \{ x: 1 \} \} \}", "_b_under_struct")
+    // The written outer type reports `Bad: Tr`, which covers the inner literal.
+    assert_eq(field, 1)
+    let w = "type W[T: Tr] \{ V(S[T]), R \{ s: S[T] \} \}"
+    assert_eq(reports_under_written(w, "let e: W[Bad] = W.V(S \{ v: Bad \{ x: 1 \} \})", "_b_under_payload"), field)
+    assert_eq(reports_under_written(w, "let r: W[Bad] = W.R \{ s: S \{ v: Bad \{ x: 1 \} \} \}", "_b_under_variant"), field)
+}
+
+test "a literal under a written type that reports nothing reports, though a written Option[S[Bad]] elsewhere reports" {
+    let opt = "let o: Option[S[Bad]] = Some(S \{ v: Bad \{ x: 1 \} \})\n"
+    let w = "type W[T] \{ V(S[T]), R \{ s: S[T] \} \}\n"
+    let payload = compile_and_capture("{PRE}{w}{opt}let e: W[Bad] = W.V(S \{ v: Bad \{ x: 1 \} \})\n{MAIN}", "_b_some_payload")
+    expect_reports_at_rows(payload, "E0306", [ROW + 1, ROW + 2], [(ROW + 1, 17), (ROW + 2, 21)])
+    let variant = compile_and_capture("{PRE}{w}{opt}let r: W[Bad] = W.R \{ s: S \{ v: Bad \{ x: 1 \} \} \}\n{MAIN}", "_b_some_variant")
+    expect_reports_at_rows(variant, "E0306", [ROW + 1, ROW + 2], [(ROW + 1, 17), (ROW + 2, 26)])
 }
 
 test "an argument that inference never fixes is E0301 and no E0306" {
@@ -434,4 +526,133 @@ test "the declared-bound note names the bound that failed" {
     let held = compile_and_capture("{PRE}{two}fn need[T: Cv[Str]](t: T) -> Int \{ 1 \}\nfn h[U: Cv[Int]](u: U) -> Int \{ need(u) \}\n{MAIN}", "_b_note_held")
     assert_eq(count(held, "E0306"), 1, held)
     assert(held.contains("declares `T: Cv[Str]` at "), held)
+}
+
+test "a literal that inference links to a written type with the same failure does not report" {
+    let out = compile_and_capture("{PRE}type P[A] \{ a: A, b: A \}\nfn k[T](a: T, b: T) -> Int \{ 0 \}\nfn id[T](a: T) -> T \{ a \}\nfn f1(s: S[Bad]) -> Int \{ s.v.x \}\nfn linked() -> Int \{\n    let mut l: List[S[Bad]] = []\n    l.push(S \{ v: Bad \{ x: 1 \} \})\n    let n = k[S[Bad]](S \{ v: Bad \{ x: 1 \} \}, S \{ v: Bad \{ x: 2 \} \})\n    let p: P[S[Bad]] = P \{ a: S \{ v: Bad \{ x: 1 \} \}, b: S \{ v: Bad \{ x: 2 \} \} \}\n    let d2: S[Bad] = id(S \{ v: Bad \{ x: 1 \} \})\n    let r = f1(S \{ v: Bad \{ x: 1 \} \})\n    l.len() + n + r + p.a.v.x + d2.v.x\n\}\n{MAIN}", "_b_linked")
+    expect_reports_at(out, "E0306", [(ROW + 3, 12), (ROW + 5, 23), (ROW + 7, 17), (ROW + 8, 16), (ROW + 9, 15)])
+}
+
+test "a late fill links a literal to the written type that fills it" {
+    let out = compile_and_capture("{PRE}fn late_fill() -> Int \{\n    let mut m = []\n    m.push(S \{ v: Bad \{ x: 1 \} \})\n    let z: List[S[Bad]] = m\n    z.len()\n\}\n{MAIN}", "_b_late_fill")
+    expect_reports_at(out, "E0306", [(ROW + 3, 19)])
+}
+
+test "a literal that no written type links reports, and a written type that reports nothing covers nothing" {
+    let out = compile_and_capture("{PRE}fn not_linked() -> Int \{\n    let mut l = [S \{ v: Bad \{ x: 1 \} \}]\n    l.push(S \{ v: Bad \{ x: 2 \} \})\n    let b: Bad = Bad \{ x: 1 \}\n    let s = S \{ v: b \}\n    l.len() + s.v.x\n\}\n{MAIN}", "_b_not_linked")
+    expect_reports_at(out, "E0306", [(ROW + 1, 18), (ROW + 2, 12), (ROW + 4, 13)])
+}
+
+test "a literal in a written outer type is covered only when the outer type reports the same missing impl" {
+    let out = compile_and_capture("{PRE}trait Tr2 \{ fn n(self) -> Int \}\ntype O[T: Tr] \{ s: S[T] \}\ntype O2[T: Tr2] \{ s: S[T] \}\nfn nested() -> Int \{\n    let o: O[Bad] = O \{ s: S \{ v: Bad \{ x: 1 \} \} \}\n    let o2: O2[Bad] = O2 \{ s: S \{ v: Bad \{ x: 1 \} \} \}\n    o.s.v.x + o2.s.v.x\n\}\n{MAIN}", "_b_nested")
+    expect_reports_at_rows(out, "E0306", [ROW + 4, ROW + 5], [(ROW + 4, 14), (ROW + 5, 16), (ROW + 5, 31)])
+    assert(line_at(out, "E0306", ROW + 5, 31).contains("T := Bad"), out)
+}
+
+test "a written type that the item does not call covers nothing, so each literal reports" {
+    let out = compile_and_capture("{PRE}fn k[T](a: T, b: T) -> Int \{ 0 \}\nfn take(s: S[Bad]) -> Int \{ s.v.x \}\nfn main() \{\n    let n = k(S \{ v: Bad \{ x: 1 \} \}, S \{ v: Bad \{ x: 2 \} \})\n    let mut l = [S \{ v: Bad \{ x: 1 \} \}]\n    l.push(S \{ v: Bad \{ x: 3 \} \})\n    io.println(\"\{n\} \{l.len()\}\")\n\}\n", "_b_take_not_called")
+    expect_reports_at(out, "E0306", [(ROW + 1, 14), (ROW + 3, 15), (ROW + 3, 38), (ROW + 4, 18), (ROW + 5, 12)])
+}
+
+test "a report for one type never covers a literal of another type with the same name" {
+    let out = compile_xmod_capture("import lib.\{S\}\ntype Bad \{ x: Int \}\nfn main() \{\n    let s = S \{ v: Bad \{ x: 1 \} \}\n    io.println(\"\{s.v.x\}\")\n\}\n", "lib", "pub trait Tr \{ fn m(self) -> Int \}\npub type S[T: Tr] \{ v: T \}\npub type Bad \{ x: Int \}\npub fn take(s: S[Bad]) -> Int \{ s.v.x \}\n", "b_two_bads")
+    expect_reports_at(out, "E0306", [(4, 18), (4, 13)])
+    assert(out.contains("lib.bl\",\"line\":4,\"col\":18"), out)
+    assert(out.contains("b_two_bads.bl\",\"line\":4,\"col\":13"), out)
+}
+
+test "a Display bound covers a linked literal by the same rule and reports E0523" {
+    let out = compile_and_capture("type Bad \{ x: Int \}\ntype Label[T: Display] \{ v: T \}\nfn id[T](a: T) -> T \{ a \}\nfn main() \{\n    let l: Label[Bad] = Label \{ v: Bad \{ x: 1 \} \}\n    let mut xs: List[Label[Bad]] = []\n    xs.push(Label \{ v: Bad \{ x: 2 \} \})\n    let d: Label[Bad] = id(Label \{ v: Bad \{ x: 3 \} \})\n    let mut ys = [Label \{ v: Bad \{ x: 4 \} \}]\n    ys.push(Label \{ v: Bad \{ x: 5 \} \})\n    io.println(\"\{l.v.x\} \{xs.len()\} \{d.v.x\} \{ys.len()\}\")\n\}\n", "_b_display_linked")
+    expect_reports_at(out, "E0523", [(5, 18), (6, 28), (8, 18), (9, 19), (10, 13)])
+}
+
+test "an assignment, a ?? default and a Map insert link a literal to the written type they fill" {
+    let out = compile_and_capture("{PRE}fn f_assign() -> Int \{\n    let mut a: S[Bad] = S \{ v: Bad \{ x: 0 \} \}\n    a = S \{ v: Bad \{ x: 1 \} \}\n    a.v.x\n\}\nfn f_coalesce() -> Int \{\n    let o: Option[S[Bad]] = None\n    let s = o ?? S \{ v: Bad \{ x: 1 \} \}\n    s.v.x\n\}\nfn f_mapins() -> Int \{\n    let mut m: Map[Int, S[Bad]] = Map()\n    m.insert(1, S \{ v: Bad \{ x: 1 \} \})\n    m.len()\n\}\nfn f_lpush() -> Int \{\n    let mut l: List[S[Bad]] = []\n    l.push(S \{ v: Bad \{ x: 1 \} \})\n    l.insert(0, S \{ v: Bad \{ x: 1 \} \})\n    l.len()\n\}\n{MAIN}", "_b_link_places")
+    expect_reports_at(out, "E0306", [(ROW + 1, 18), (ROW + 6, 21), (ROW + 11, 27), (ROW + 16, 23)])
+}
+
+test "a fold seed links to the written accumulator, and a closure body to a written fn type" {
+    let out = compile_and_capture("{PRE}fn f_fold() -> Int \{\n    let xs = [1, 2]\n    let r = xs.fold(S \{ v: Bad \{ x: 0 \} \}, fn(acc: S[Bad], x: Int) -> S[Bad] \{ acc \})\n    r.v.x\n\}\nfn f_closure() -> Int \{\n    let g: fn() -> S[Bad] = fn() \{ S \{ v: Bad \{ x: 1 \} \} \}\n    g().v.x\n\}\n{MAIN}", "_b_link_closures")
+    expect_reports_at(out, "E0306", [(ROW + 2, 54), (ROW + 2, 73), (ROW + 6, 22)])
+}
+
+test "a written receiver fixes the binder that links an argument, for a function and for a method" {
+    let out = compile_and_capture("{PRE}type Box[T] \{ v: T \}\nfn put[T](b: Box[T], x: T) -> Int \{ 0 \}\nfn f_recv() -> Int \{\n    let b: Box[S[Bad]] = Box \{ v: S \{ v: Bad \{ x: 0 \} \} \}\n    put(b, S \{ v: Bad \{ x: 1 \} \})\n\}\ntrait Put[X] \{ fn put(self, x: X) -> Int \}\nimpl[T] Put[T] for Box[T] \{ fn put(self, x: T) -> Int \{ 0 \} \}\nfn f_mrecv() -> Int \{\n    let b: Box[S[Bad]] = Box \{ v: S \{ v: Bad \{ x: 0 \} \} \}\n    b.put(S \{ v: Bad \{ x: 1 \} \})\n\}\n{MAIN}", "_b_link_receiver")
+    expect_reports_at(out, "E0306", [(ROW + 3, 18), (ROW + 9, 18)])
+}
+
+test "a generic return type and an Option return link a literal to the written type" {
+    let out = compile_and_capture("{PRE}fn mk[T](x: T) -> List[T] \{ [x] \}\nfn f_gen() -> Int \{\n    let l: List[S[Bad]] = mk(S \{ v: Bad \{ x: 1 \} \})\n    l.len()\n\}\nfn f_optret() -> Option[S[Bad]] \{\n    Some(S \{ v: Bad \{ x: 1 \} \})\n\}\n{MAIN}", "_b_link_returns")
+    expect_reports_at(out, "E0306", [(ROW + 2, 19), (ROW + 5, 27)])
+}
+
+test "a call links the callee's parameter wherever the callee is declared, and a moved literal links through its let" {
+    let out = compile_and_capture("{PRE}fn f_order() -> Int \{\n    f1(S \{ v: Bad \{ x: 1 \} \})\n\}\nfn f1(s: S[Bad]) -> Int \{ s.v.x \}\nfn f_moved() -> Int \{\n    let t = S \{ v: Bad \{ x: 1 \} \}\n    f1(t)\n\}\n{MAIN}", "_b_link_calls")
+    expect_reports_at(out, "E0306", [(ROW + 3, 12)])
+}
+
+test "a parameter covers only the argument it links, not another literal of the same type" {
+    let out = compile_and_capture("{PRE}fn two(a: S[Bad], b: Int) -> Int \{ b \}\nfn f_partial() -> Int \{\n    let u = S \{ v: Bad \{ x: 2 \} \}\n    two(S \{ v: Bad \{ x: 1 \} \}, 3) + u.v.x\n\}\n{MAIN}", "_b_link_partial")
+    expect_reports_at(out, "E0306", [(ROW + 0, 13), (ROW + 2, 13)])
+}
+
+test "a literal is covered when any part of the enclosing written type reports its missing impl" {
+    let out = compile_and_capture("{PRE}trait Tr2 \{ fn n(self) -> Int \}\ntype O3[A: Tr, B: Tr2] \{ s: S[B] \}\nfn f_o3() -> Int \{\n    let o: O3[Bad, Bad] = O3 \{ s: S \{ v: Bad \{ x: 1 \} \} \}\n    o.s.v.x\n\}\n{MAIN}", "_b_link_enclosing")
+    expect_reports_at_rows(out, "E0306", [ROW + 3], [(ROW + 3, 15), (ROW + 3, 20)])
+    assert(line_at(out, "E0306", ROW + 3, 15).contains("the Tr bound"), out)
+    assert(line_at(out, "E0306", ROW + 3, 20).contains("the Tr2 bound"), out)
+}
+
+test "a statement before a block's tail, an iterable, a scrutinee and a method call's receiver do not link a literal to the slot they sit in" {
+    let out = compile_and_capture("{PRE}fn f_stmt() -> Int \{\n    let y: S[Bad] = \{\n        let k = [S \{ v: Bad \{ x: 1 \} \}].len()\n        S \{ v: Bad \{ x: 2 \} \}\n    \}\n    y.v.x\n\}\nfn f_recv() -> Int \{\n    let t: (Int, S[Bad]) = ([S \{ v: Bad \{ x: 1 \} \}].len(), S \{ v: Bad \{ x: 2 \} \})\n    t.0\n\}\nfn f_read() -> Int \{\n    let n = [S \{ v: Bad \{ x: 1 \} \}].len()\n    let t: (Int, S[Bad]) = (n, S \{ v: Bad \{ x: 2 \} \})\n    t.0\n\}\ntype O[T: Tr] \{ n: Int \}\nfn f_scrut() -> O[Bad] \{\n    match S \{ v: Bad \{ x: 2 \} \} \{\n        s => O \{ n: s.v.x \}\n    \}\n\}\nfn f_iter() -> Int \{\n    let mut t = 0\n    let z: O[Bad] = \{\n        for s in [S \{ v: Bad \{ x: 1 \} \}] \{ t = t + s.v.x \}\n        O \{ n: t \}\n    \}\n    z.n\n\}\n{MAIN}", "_b_link_not_tail")
+    expect_reports_at(out, "E0306", [(ROW + 1, 14), (ROW + 2, 18), (ROW + 8, 20), (ROW + 8, 30), (ROW + 12, 14), (ROW + 13, 20), (ROW + 17, 19), (ROW + 18, 11), (ROW + 24, 14), (ROW + 25, 19)])
+}
+
+test "a field or payload whose declaration writes its type links the literal to that written type" {
+    let out = compile_and_capture("{PRE}type P[T: Tr] \{ s: S[T], q: S[Bad] \}\ntype W \{ s: S[Bad] \}\ntype Ep \{ A(S[Bad])\n    B \{ s: S[Bad] \}\n    C \}\nfn f_fields() -> Int \{\n    let p: P[Good] = P \{ s: S \{ v: Good \{ x: 1 \} \}, q: S \{ v: Bad \{ x: 2 \} \} \}\n    let w = W \{ s: S \{ v: Bad \{ x: 3 \} \} \}\n    let a = Ep.A(S \{ v: Bad \{ x: 4 \} \})\n    let b = Ep.B \{ s: S \{ v: Bad \{ x: 5 \} \} \}\n    p.q.v.x + w.s.v.x\n\}\n{MAIN}", "_b_link_decl_fields")
+    expect_reports_at(out, "E0306", [(ROW + 0, 31), (ROW + 1, 15), (ROW + 2, 15), (ROW + 3, 14)])
+}
+
+test "a type argument written at a call links the literals of its type parameter, and the calls that bind it" {
+    let out_i1 = compile_and_capture("{PRE}fn mk[T](x: T) -> List[T] \{ [x] \}\nfn mk0[T]() -> List[T] \{ [] \}\nfn f1() -> Int \{\n    let mut l = mk[S[Bad]](S \{ v: Bad \{ x: 1 \} \})\n    l.push(S \{ v: Bad \{ x: 2 \} \})\n    let mut m = mk0[S[Bad]]()\n    m.push(S \{ v: Bad \{ x: 3 \} \})\n    l.len() + m.len()\n\}\n{MAIN}", "_b_join_i1")
+    expect_reports_at(out_i1, "E0306", [(ROW + 3, 22), (ROW + 5, 23)])
+    let out_i3 = compile_and_capture("{PRE}fn k[T](a: T, b: T) -> Int \{ 0 \}\nfn none1[T](n: Int) -> Option[T] \{ None \}\nfn none0[T]() -> Option[T] \{ None \}\nfn g() -> Int \{ k(none1[S[Bad]](0), Some(S \{ v: Bad \{ x: 2 \} \})) \}\nfn h() -> Int \{ k(none0[S[Bad]](), Some(S \{ v: Bad \{ x: 3 \} \})) \}\n{MAIN}", "_b_join_i3")
+    expect_reports_at(out_i3, "E0306", [(ROW + 3, 27), (ROW + 4, 27)])
+}
+
+test "a list element or an if branch that reads a binding links its literal siblings to the binding's written type" {
+    let out_i2 = compile_and_capture("{PRE}fn f6(b: S[Bad]) -> Int \{\n    let mut l = [b]\n    l.push(S \{ v: Bad \{ x: 6 \} \})\n    l.len()\n\}\n{MAIN}", "_b_join_i2")
+    expect_reports_at(out_i2, "E0306", [(ROW + 0, 12)])
+    let out_m5 = compile_and_capture("{PRE}fn f(b: S[Bad], c: Bool) -> Int \{\n    let l = [b, S \{ v: Bad \{ x: 1 \} \}]\n    let s = if c \{ b \} else \{ S \{ v: Bad \{ x: 2 \} \} \}\n    l.len() + s.v.x\n\}\n{MAIN}", "_b_join_m5")
+    expect_reports_at(out_m5, "E0306", [(ROW + 0, 11)])
+}
+
+test "a closure's or a call's result links the literal it returns to the slot the result fills" {
+    let out_i4 = compile_and_capture("{PRE}fn ap[T](g: fn() -> T) -> T \{ g() \}\nfn f() -> Int \{\n    let s: S[Bad] = ap(fn() \{ S \{ v: Bad \{ x: 1 \} \} \})\n    s.v.x\n\}\n{MAIN}", "_b_join_i4")
+    expect_reports_at(out_i4, "E0306", [(ROW + 2, 14)])
+    let out_m1 = compile_and_capture("{PRE}fn first[T](xs: List[T]) -> T \{ xs.get(0).unwrap() \}\nfn f() -> Int \{\n    let d: S[Bad] = first([S \{ v: Bad \{ x: 1 \} \}])\n    d.v.x\n\}\n{MAIN}", "_b_join_m1")
+    expect_reports_at(out_m1, "E0306", [(ROW + 2, 14)])
+    let out_m2 = compile_and_capture("{PRE}fn h() -> S[Bad] \{\n    let g = fn() \{ S \{ v: Bad \{ x: 1 \} \} \}\n    let a = g()\n    a\n\}\n{MAIN}", "_b_join_m2")
+    expect_reports_at(out_m2, "E0306", [(ROW + 0, 13)])
+    let out_m2x = compile_and_capture("{PRE}fn h() -> Int \{\n    let g = fn() \{ S \{ v: Bad \{ x: 1 \} \} \}\n    let a: S[Bad] = g()\n    a.v.x\n\}\n{MAIN}", "_b_join_m2x")
+    expect_reports_at(out_m2x, "E0306", [(ROW + 2, 14)])
+}
+
+test "a let that moves a binding links the literal the binding holds to the written type it moves into" {
+    let out_m3 = compile_and_capture("{PRE}fn mk[T](x: T) -> List[T] \{ [x] \}\nfn id[T](a: T) -> T \{ a \}\nfn f() -> Int \{\n    let l = mk(S \{ v: Bad \{ x: 1 \} \})\n    let z: List[S[Bad]] = l\n    z.len()\n\}\nfn g() -> Int \{\n    let a = id(S \{ v: Bad \{ x: 2 \} \})\n    let z: S[Bad] = a\n    z.v.x\n\}\nfn h() -> Int \{\n    let a = S \{ v: Bad \{ x: 3 \} \}\n    let b = a\n    let z: S[Bad] = b\n    z.v.x\n\}\n{MAIN}", "_b_join_m3")
+    expect_reports_at(out_m3, "E0306", [(ROW + 4, 19), (ROW + 9, 14), (ROW + 15, 14)])
+}
+
+test "an alias written for a parameter's type links the literals of the type it names" {
+    let out_i6 = compile_and_capture("{PRE}type Box[T] \{ v: T \}\ntype BB = Box[S[Bad]]\nfn put[T](b: Box[T], x: T) -> Int \{ 0 \}\nfn mkb(c: BB) -> BB \{ c \}\nfn f(b: BB) -> Int \{ put(b, S \{ v: Bad \{ x: 1 \} \}) \}\nfn g(c: BB) -> Int \{ put(mkb(c), S \{ v: Bad \{ x: 2 \} \}) \}\n{MAIN}", "_b_join_i6")
+    expect_reports_at(out_i6, "E0306", [(ROW + 1, 17)])
+}
+
+test "a literal no inference path links to a written type reports, next to one that is linked" {
+    let out_c1 = compile_and_capture("{PRE}fn id[T](a: T) -> T \{ a \}\nfn f(b: S[Bad]) -> Int \{\n    let x: S[Bad] = id(b)\n    let y = id(S \{ v: Bad \{ x: 1 \} \})\n    x.v.x + y.v.x\n\}\n{MAIN}", "_b_join_c1")
+    expect_reports_at(out_c1, "E0306", [(ROW + 1, 11), (ROW + 2, 14), (ROW + 3, 16)])
+    let out_c2 = compile_and_capture("{PRE}type Box[T] \{ v: T \}\ntrait Put2[X] \{ fn put[T](self, x: T, y: X) -> Int \}\nimpl[T] Put2[T] for Box[T] \{ fn put[U](self, x: U, y: T) -> Int \{ 0 \} \}\nfn f(b: Box[S[Bad]]) -> Int \{\n    b.put(S \{ v: Bad \{ x: 1 \} \}, S \{ v: Bad \{ x: 2 \} \})\n\}\n{MAIN}", "_b_join_c2")
+    expect_reports_at(out_c2, "E0306", [(ROW + 3, 15), (ROW + 4, 11)])
+    let out_c3 = compile_and_capture("{PRE}fn len1[T](xs: List[T]) -> Int \{ 0 \}\nfn f(b: S[Bad]) -> Int \{\n    let t: (Int, S[Bad]) = (len1([S \{ v: Bad \{ x: 1 \} \}]), b)\n    t.0\n\}\n{MAIN}", "_b_join_c3")
+    expect_reports_at(out_c3, "E0306", [(ROW + 1, 11), (ROW + 2, 20), (ROW + 2, 35)])
 }
