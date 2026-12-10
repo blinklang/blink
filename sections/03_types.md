@@ -2898,7 +2898,7 @@ A call with no argument (`Int.abs()`) has no receiver to move. Its help shows `x
 
 | Owners of `m` for `T` | Help | Fix |
 |---|---|---|
-| One | The fix line (`recv.m(rest)`). One more line, `Trait.m(recv, rest)`, only when the owner is a trait that a program can write and that is not sealed (`Clone.clone(a)`, a user trait). Never a sealed trait (`Sized.len(...)`, `StrOps.trim(...)`). | When the three conditions above hold |
+| One | The fix line (`recv.m(rest)`). One more line, `Trait.m(recv, rest)`, only when the owner is a trait that a program can write and that is not sealed (a user trait). Never a sealed trait (`Sized.len(...)`, `StrOps.trim(...)`) and never `Clone`, which no program can write (§3.6.1 *Clone Semantics*). | When the three conditions above hold |
 | Two or more (the E0522 case) | One `Trait.m(recv, rest)` line for each owner, sealed owners too, as E0522 lists them (§3c.4). | None |
 
 With one owner, `recv.m(rest)` finds the same method as the trait form, so a sealed trait name tells the user nothing. With two or more owners, the trait name is the only way to choose, so the help lists every owner.
@@ -2917,7 +2917,7 @@ impl Measure for Str {                // warning[SealedMethodNameCollision]
 
 fn main() ! IO {
     let a = P { v: 1 }
-    let b = P.clone(a)                // one owner (Clone): fix `a.clone()`, one more help line `Clone.clone(a)`
+    let b = P.clone(a)                // one owner (Clone): fix `a.clone()`, no trait line
     let c = Int.abs(-3)               // one owner: fix `(-3).abs()`, no trait line
     let n = Str.len("abc")            // two owners (Sized, Measure): no fix; help `Sized.len("abc")` and `Measure.len("abc")`
     io.println("{b.v} {c} {n}")
@@ -2941,7 +2941,7 @@ error[MethodThroughTypeName]: `len` is a method of `Str`, not a function of the 
 
 ```blink
 fn dup[T: Clone](x: T) -> T {
-    T.clone(x)   // error[MethodThroughTypeName], fix: x.clone(); help also `Clone.clone(x)`
+    T.clone(x)   // error[MethodThroughTypeName], fix: x.clone(); no trait line
 }
 ```
 
@@ -2959,7 +2959,7 @@ fn main() ! IO {
     let ns = words.map(Str.len)   // error[MethodThroughTypeName], help: `fn(s: Str) { s.len() }`, no fix, no `Sized.len` line
     let lens = [[1, 2], [3]].map(List.len)   // error[MethodThroughTypeName], help: `fn(xs) { xs.len() }`, no fix
     let us = [U { n: 1 }]
-    let cs = us.map(U.clone)      // error[MethodThroughTypeName], help: `fn(u: U) { u.clone() }` and `Clone.clone`, no fix
+    let cs = us.map(U.clone)      // error[MethodThroughTypeName], help: `fn(u: U) { u.clone() }`, no fix, no `Clone.clone` line
     io.println("{ns.len()} {lens.len()} {cs.len()} {f("abc")}")
 }
 ```
@@ -5941,6 +5941,8 @@ type Ordering {
 }
 ```
 
+`Clone` is the one trait in this list that a program cannot implement. A written `impl Clone` is `WrittenCloneImpl` (E1403). A type gets `Clone` from `@derive(Clone)` (§3.6.1 *Clone Semantics*).
+
 #### Hash Contract and Seeding
 
 `Hash` is for container keys and its value has a seed for each process. For a cryptographic digest, see `Sha256` in §3.2.3 (`std.digest`).
@@ -8261,7 +8263,7 @@ Certain traits have special meaning to the compiler. They are defined in the sta
 | `Eq` | Enables `==` and `!=` operators. `@derive(Eq)` auto-generates structural equality. |
 | `Ord` | Enables `<`, `>`, `<=`, `>=` and `cmp`. Requires `Eq`. |
 | `Hash` | Enables use as `Map` key or `Set` element. Requires `Eq`. |
-| `Clone` | Logical copy. `@derive(Clone)` auto-generates the same value as a copy on bind (§3.6.1 *Clone Semantics*). |
+| `Clone` | Logical copy. Only `@derive(Clone)` gives a user type `Clone`, and it gives the same value as a copy on bind (§3.6.1 *Clone Semantics*). |
 | `Debug` | Developer-facing structural representation. `@derive(Debug)` auto-generates `"TypeName { field: {field.debug()} }"` format. |
 | `Display` | Enables string interpolation (`"{value}"`). |
 | `Add` | Enables `+` operator. Sealed to numeric types. |
@@ -8328,18 +8330,17 @@ For reference, the seven derivable traits and their required methods:
 
 ##### Clone Semantics
 
-`clone()` on a struct or enum equals a copy on bind. Shared cells (§3.6 *Shared cells*) stay shared; a clone does not copy their contents. `Clone` exists so generic code with a `T: Clone` bound can copy a value.
+`x.clone()` gives the same value as `let y = x`, for every type that has `Clone`. This holds for a built-in type, for a derived type, and for every part inside them. A clone runs no user code and is one value copy. Shared cells (§3.6 *Shared cells*) stay shared; a clone does not copy their contents. `Clone` exists so generic code with a `T: Clone` bound can copy a value.
 
 - **Value types** (`Int`, `Float`, `Bool`, `Char`, `Str`): a copy of the value. A `Str` cannot change, so no program can see whether a copy shares its bytes.
 - **`Bytes`**: a copy of the value. A write through the clone does not show in the original.
 - **`List`, `Map`, `Set` and other shared cells** (§3.6 *Shared cells*): the clone refers to the same cell. A change made through the clone **does** show in the original — the same as JS spread (`{...obj}`) or Python `copy.copy()`.
-- **`Range`**: `Range[T]` is `Clone` when `T: Clone`. The clone has the same start, end and kind, and each bound is copied by the `clone` of `T`. A `@derive(Clone)` struct can hold a `Range[Int]` field.
-- **`Option` and `Result`**: `Option[T]` is `Clone` when `T: Clone`, and `Result[T, E]` is `Clone` when `T: Clone` and `E: Clone`. The clone has the same variant as the original, and the payload is copied by the `clone` of its own type, so a written `impl Clone` on the payload type runs. When the payload's `clone` gives the same value as `let y = x` (every built-in type and every derived `Clone`), so does the clone of the `Option` or `Result`: a shared cell inside stays shared (the bullet above). It is not a deep copy.
-- **User structs and enums**: `x.clone()` gives the same value as `let y = x`. Each field is copied by its declared type, using the rules above. A field whose declared type is a struct or enum is a value, and its copy is a value too (for example, a payload of the enum's own type, §3.4 *Recursive Types*).
+- **`Range`**: `Range[T]` is `Clone` when `T: Clone`. The clone has the same start, end and kind. A `@derive(Clone)` struct can hold a `Range[Int]` field.
+- **`Option` and `Result`**: `Option[T]` is `Clone` when `T: Clone`, and `Result[T, E]` is `Clone` when `T: Clone` and `E: Clone`. The clone has the same variant and the same payload as the original. A shared cell inside stays shared (the bullet above). It is not a deep copy.
+- **Tuples**: a tuple is `Clone` when all its elements are. The clone has the same elements.
+- **User structs and enums**: `x.clone()` gives the same value as `let y = x`. A field whose declared type is a struct or enum is a value, and its copy is a value too (for example, a payload of the enum's own type, §3.4 *Recursive Types*).
 
 **A write to a place stays in its value.** A write to a place (§2.22) changes only the value that owns that place, even when that value is a copy of another value. Only a shared cell (§3.6 *Shared cells*) or a synchronized object (§3.6 *Synchronized objects*) can change through a second name.
-
-> **Note (not normative).** Today a derived `clone()` of a struct or enum is one value copy and does not allocate.
 
 ```blink
 @derive(Clone)
@@ -8357,6 +8358,112 @@ fn keep(r: Result[List[Int], Str]) -> (Result[List[Int], Str], Result[List[Int],
     let c = r.clone()      // same value as `let c = r`; the `List` cell stays shared
     (r, c)
 }
+```
+
+**Only `@derive(Clone)` gives a type `Clone`.** A program cannot write `impl Clone`. A written `impl Clone for T`, or a generic `impl[T] Clone for Bx[T]`, is `WrittenCloneImpl` (E1403), reported at the `impl` header. A type has `Clone` in two ways only: a built-in type has it, and `@derive(Clone)` gives it to a user type. A bind (`let y = x`), an argument pass and a return each copy a value and call no `clone`, so a written `clone` that does other work could run on some copies and not on others. The rule removes that split: every copy of a value is the same value.
+
+With `@derive(Clone)` on `Pt`, each clone below gives the same value as the bind copy:
+
+```blink
+@derive(Clone, Eq, Ord, Debug)
+type Pt { x: Int }
+
+@derive(Clone, Debug)
+type W { p: Pt, r: Range[Pt], o: Option[Pt] }
+
+fn main() ! IO {
+    let p = Pt { x: 1 }
+    let w = W { p: p, r: Pt { x: 1 }..Pt { x: 5 }, o: Some(p) }
+    io.println(w.clone().p.x.debug())    // 1, as `let c = w` gives
+    io.println(w.r.clone().debug())      // Pt { x: 1 }..Pt { x: 5 }, as `let c = w.r` gives
+    io.println(Some(p).clone().debug())  // Some(Pt { x: 1 })
+    io.println((p, 2).clone().debug())   // (Pt { x: 1 }, 2)
+}
+```
+
+A copy that does more work than a value copy is an ordinary method with its own name, such as `fn dup(self) -> Pt`. Its name tells the reader that it is not `clone`. Generic code cannot reach it through a `T: Clone` bound.
+
+```blink
+type Pt { x: Int }
+
+impl Clone for Pt {                           // error[WrittenCloneImpl]
+    fn clone(self) -> Self { Pt { x: self.x + 100 } }
+}
+```
+
+```
+error[WrittenCloneImpl]: `Clone` cannot be written
+ --> pt.bl:3:1
+  |
+3 | impl Clone for Pt {
+  | ^^^^^^^^^^^^^^^^^ `clone` gives the same value as `let y = x`, so a written body cannot add work
+  |
+  = note: every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there
+  = help: for a copy that does more work, write a method with its own name: `fn dup(self) -> Pt`
+  = help: for a plain copy, derive it: `@derive(Clone)` on `Pt`
+```
+
+When the type of the impl is declared in the same package and the body copies each field (`Pt { x: self.x }` or `self.x.clone()` for each field) or is `self`, the diagnostic has a machine-applicable fix. The fix removes the impl and adds `Clone` to the `@derive` of the type, or adds `@derive(Clone)` when the type has none (§8.6):
+
+```blink
+type Pt { x: Int }
+
+impl Clone for Pt {                           // error[WrittenCloneImpl], with a fix
+    fn clone(self) -> Self { Pt { x: self.x } }
+}
+```
+
+```
+error[WrittenCloneImpl]: `Clone` cannot be written
+ --> pt.bl:3:1
+  |
+3 | impl Clone for Pt {
+  | ^^^^^^^^^^^^^^^^^ `clone` gives the same value as `let y = x`, so a written body cannot add work
+  |
+  = fix: remove this impl and add `@derive(Clone)` above `type Pt`
+```
+
+A generic impl gets the same fix. `@derive(Clone)` on `type Bx[T]` gives `Bx[T]` the bound `T: Clone` (*Generic Type Bound Inference*), as a written `impl[T: Clone] Clone for Bx[T]` would:
+
+```blink
+type Bx[T] { v: T }
+
+impl[T: Clone] Clone for Bx[T] {              // error[WrittenCloneImpl], with a fix
+    fn clone(self) -> Self { Bx { v: self.v.clone() } }
+}
+```
+
+```
+error[WrittenCloneImpl]: `Clone` cannot be written
+ --> bx.bl:3:1
+  |
+3 | impl[T: Clone] Clone for Bx[T] {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `clone` gives the same value as `let y = x`, so a written body cannot add work
+  |
+  = fix: remove this impl and add `@derive(Clone)` above `type Bx[T]`
+```
+
+When the type is from another package or module, the user cannot add `@derive` to it. Such a type has `Clone` only when its owner derives it. The help says so, and gives two ways out: wrap the type in a type of the program, or ask the owner of the type to derive `Clone`:
+
+```blink
+import vendor.shapes.{Circle}                 // `Circle` has no `Clone`
+
+impl Clone for Circle {                       // error[WrittenCloneImpl], no fix
+    fn clone(self) -> Self { Circle { r: self.r } }
+}
+
+type Mine { c: Circle }                       // the wrapper is a type of the program
+```
+
+```
+error[WrittenCloneImpl]: `Clone` cannot be written
+ --> app.bl:3:1
+  |
+3 | impl Clone for Circle {
+  | ^^^^^^^^^^^^^^^^^^^^^ `Circle` is declared in `vendor.shapes`, and only its owner can give it `Clone`
+  |
+  = help: `Circle` has `Clone` only when `vendor.shapes` derives it: ask the owner to add `@derive(Clone)`
+  = help: to hold a `Circle` in a type of this program, wrap it: `type Mine { c: Circle }`
 ```
 
 Deep clone is not provided in v1: no function or method makes a deep copy. `ch.send` copies the shared cells a value reaches, but only as part of the send (§4.13 *Shared cells cross a channel as copies*). A `DeepClone` trait can be added post-v1 for use cases requiring full structural independence.
@@ -8809,13 +8916,9 @@ impl Eq for User {
     }
 }
 
-// Clone: field-wise value copy
-// generates:
-impl Clone for User {
-    fn clone(self) -> Self {
-        User { name: self.name, email: self.email, age: self.age }
-    }
-}
+// Clone: the same value as a copy on bind
+// `clone` is `User { name: self.name, email: self.email, age: self.age }`.
+// The derive gives this meaning. A program cannot write `impl Clone` (§3.6.1 *Clone Semantics*, E1403).
 
 // Debug: structural representation
 // generates:
@@ -8833,7 +8936,7 @@ Per-trait product type rules:
 | `Eq` | `self.f1.eq(other.f1) && self.f2.eq(other.f2) && ...` |
 | `Ord` | Lexicographic: compare `f1`, if `Equal` compare `f2`, ... |
 | `Hash` | Hash of all fields; equal values give equal hashes |
-| `Clone` | `Type { f1: self.f1, f2: self.f2, ... }`: the same value as a copy on bind (§3.6.1 *Clone Semantics*) |
+| `Clone` | The same value as a copy on bind: `Type { f1: self.f1, f2: self.f2, ... }` (§3.6.1 *Clone Semantics*) |
 | `Debug` | `"TypeName { f1: {f1.debug()}, f2: {f2.debug()}, ... }"` |
 
 ##### Sum Type Codegen (Enums)
@@ -9068,11 +9171,12 @@ The `Eq` that `@derive(Ord)` or `@derive(Hash)` adds carries the bounds that `@d
 
 ##### Derive Laws
 
-A derived implementation satisfies these laws. A hand-written implementation of the same traits must satisfy them too; the compiler does not check a hand-written one.
+A derived implementation satisfies these laws. A hand-written implementation of `Eq`, `Ord`, `Hash`, `Serialize` or `Deserialize` must satisfy them too; the compiler does not check a hand-written one. `Clone` has no hand-written implementation (§3.6.1 *Clone Semantics*).
 
 - **`Eq`**: `==` is reflexive, symmetric and transitive.
 - **`Hash` agrees with `Eq`**: if `a == b`, then `a.hash() == b.hash()`.
 - **`Ord` is total and agrees with `Eq`**: for each `a` and `b`, exactly one of `a < b`, `a == b` and `a > b` holds, and `a.cmp(b)` is `Equal` exactly when `a == b`.
+- **`Clone` is the bind copy**: `x.clone()` gives the same value as `let y = x`. A cell that `x` shares stays shared. The law holds by construction: no program can write `impl Clone`, so each `Clone` is a built-in one or a derived one, and each is a value copy.
 - **`Serialize` and `Deserialize` round-trip**: for a value `x` of type `T` that holds no NaN or infinite `Float` or `F32`, and no `Some(v)` where `v.to_json()` is `JsonValue.Null`, `T.from_json(x.to_json())` is `Ok` of a value equal to `x`. A non-finite `Float` does not survive the round trip (§3.6.2 *NaN and Infinity*). A `Some(v)` where `v.to_json()` is `JsonValue.Null` does not survive it either: that position decodes as `None` (§3.6.2 *Option and Result in JSON*).
 
 ##### Error Reporting
@@ -10306,7 +10410,7 @@ The compiler automatically implements traits for tuple types when all element ty
 | `Hash` | Hash of all elements; equal tuples give equal hashes | All elements: `Hash` |
 | `Display` | `"(a, b, c)"` format | All elements: `Display` |
 | `Debug` | `"(a, b, c)"` format, each element via its own `.debug()` | All elements: `Debug` |
-| `Clone` | Element-wise clone | All elements: `Clone` |
+| `Clone` | The same value as a copy on bind | All elements: `Clone` |
 
 ```blink
 // Eq — works because Int and Str both implement Eq
