@@ -4087,6 +4087,10 @@ type CallFacts {
     // The type parameter each `T.f(..)` call's head names, as its typevar. Codegen has no
     // type-parameter scope, and each instance reads its own type argument from this.
     tparam_heads: Map[Int, Int]
+    // The concrete head of each static call an impl's `where` item proves, as `Cfg` in
+    // `Cfg.load(self.v)` under `where Cfg: Load[T]`. Each instance picks the impl by the
+    // trait arguments, as it does for a `T.f(..)` call.
+    where_heads: Map[Int, Int]
     // The target each `Self` head of a variant read names, by the head's node. Codegen runs
     // after the impl is closed, so it reads the target here and not through the name.
     self_heads: Map[Int, Int]
@@ -4253,7 +4257,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), written_bound_fails: Set(), derived_sig_decl: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -23067,6 +23071,23 @@ pub fn tc_owner_head_tid(owner: Str) -> Int ! State {
 // The typevar a `T.f(..)` call's head names, or -1 when its head is no type parameter.
 pub fn tc_tparam_head_tid(node: Int) -> Int ! State {
     tc_calls.tparam_heads.get(node) ?? -1
+}
+
+pub fn tc_where_head_tid(node: Int) -> Int ! State {
+    tc_calls.where_heads.get(node) ?? -1
+}
+
+// The head whose type at each instance picks the impl of a static call a bound proves: a type
+// parameter, or a concrete head an impl's `where` item states. -1 for any other call.
+pub fn tc_bound_head_tid(node: Int) -> Int ! State {
+    tc_bound_head(node) ?? -1
+}
+
+fn tc_bound_head(node: Int) -> Option[Int] ! State {
+    match tc_calls.tparam_heads.get(node) {
+        Some(t) => Some(t)
+        None => tc_calls.where_heads.get(node)
+    }
 }
 
 // The owner typecheck read for the static call `node`. A head such as `Self` means a type
@@ -48055,7 +48076,7 @@ fn tc_in_default_body() -> Bool {
 }
 
 // Whether `tid0` holds `Self` of the trait default body being checked, or with
-// `or_impl_binder` a binder of the impl around the body. An impl's `where` clause can state an
+// `or_impl_binder` a binder of the impl or trait around the body. An impl's `where` clause can state an
 // obligation that a function's binder cannot, so the two take a different help.
 fn tc_holds_default_body_self(tid0: Int, or_impl_binder: Bool) -> Bool {
     let tid = tc_resolve(tid0)
@@ -48127,20 +48148,33 @@ fn tc_conversion_proved_by_bound(trait_name: Str, source: Int, target: Int) -> B
     if type_kind(t) == TyKind.Typevar && tc_binder_bound_holds(tc_tid_binder(t), t, trait_name, source) { return true }
     // An impl's `where` item with a type subject, in either form: `where U: From[S]` or
     // `where S: Into[U]`.
+    tc_where_states_impl(target, trait_name, [source]) || tc_where_states_impl(source, tc_conversion_mirror_of(trait_name), [target])
+}
+
+// Whether a `where` item of the impl around the body states `impl {trait_name}[args] for
+// head`, with `head` as its subject (sections/03_types.md §3.6).
+fn tc_where_states_impl(head: Int, trait_name: Str, args: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
     for f in tc_tp_frames {
         if !tc_frame_is_where(f) { continue }
         let subject = tc_where_subject_at(f.bounds_node, Map())
-        if subject < 0 { continue }
-        if tc_tid_same_type(subject, target) {
-            let args = tc_bounds_node_trait_arg_tids(f.bounds_node, trait_name)
-            if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), source) { return true }
-        }
-        if tc_tid_same_type(subject, source) {
-            let args = tc_bounds_node_trait_arg_tids(f.bounds_node, tc_conversion_mirror_of(trait_name))
-            if args.len() == 1 && tc_tid_same_type(args.get(0).unwrap(), target) { return true }
+        if subject < 0 || !tc_tid_same_type(subject, head) { continue }
+        // `where Cfg: Load[Int] + Load[T]` states each of its instances, as two items do.
+        let bounds = if node_kind(f.bounds_node) == NodeKind.TypeParam { node_elements(f.bounds_node) } else { -1 }
+        for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
+            for inst in tc_bound_insts_of(sublist_get(bounds, i), subject) {
+                if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { return true }
+            }
         }
     }
     false
+}
+
+fn tc_tids_same_types(a: List[Int], b: List[Int]) -> Bool ! State {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !tc_tid_same_type(a.get(i).unwrap(), b.get(i).unwrap()) { return false }
+    }
+    true
 }
 
 // Whether a bound of the type parameter at `binder`, written or given by a supertrait of one,
@@ -48234,22 +48268,25 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
         tc_report_body_obligation(tgt, need, node, "{call} needs `{t}: {need}`, and `{t}` does not implement `{need}`", "", [NO_BOUND_FIXES_NOTE])
         return
     }
-    tc_report_no_impl_for_every_type(node, call, "{trait_name}[{s}]", t)
+    tc_report_no_impl_for_every_type(node, call, "{trait_name}[{s}]", t, "")
 }
 
 // E0306 for an obligation `impl {inst} for {head}` in a generic body that no impl proves for
-// every type and no bound states (sections/03_types.md §3.6), so the note takes the help's place.
-fn tc_report_no_impl_for_every_type(node: Int, call: Str, inst: Str, head: Str) ! Diag.Report {
+// every type (sections/03_types.md §3.6). With no `help`, no bound can state it, so the note
+// takes the help's place.
+fn tc_report_no_impl_for_every_type(node: Int, call: Str, inst: Str, head: Str, help: Str) ! Diag.Report {
+    let notes = if help == "" { [NO_BOUND_FIXES_NOTE] } else { [] }
     diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
-        "{call} needs `impl {inst} for {head}`, and no impl of it holds for every type", node, "", [NO_BOUND_FIXES_NOTE])
+        "{call} needs `impl {inst} for {head}`, and no impl of it holds for every type", node, help, notes)
 }
 
 // `Head.m(..)` where `m` is a function of a user trait with arguments, `Tr[A]`, and the call's
 // arguments put a type parameter of the function into `A`: the call needs `impl Tr[A] for Head`
 // (sections/03_types.md §3.6 *The limit of a bound on a binder*). Only a mirror trait lets a
 // bound on a binder state such an obligation, and a user trait has none, so the obligation
-// holds only through an impl for every type. With none, the call is E0306 whatever concrete
-// impls the head has, instead of a mismatch with one of them or an ambiguity between them.
+// holds only through an impl for every type or a `where` item of the impl around the body.
+// With neither, the call is E0306 whatever concrete impls the head has, instead of a mismatch
+// with one of them or an ambiguity between them.
 // Answers the call's type when it reports, else -1 and the call takes its usual path.
 fn tc_static_trait_body_obligation(node: Int, call: Str, head: StaticHead, head_type: Int, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let (recv, idx) = tc_body_obligation_trait_fn(head, head_type, method, args_sl)
@@ -48315,18 +48352,53 @@ fn tc_body_obligation_trial(node: Int, call: Str, recv: Int, idx: Int, args_sl: 
     // An argument that failed keeps its own report, and a type it gave up on proves nothing.
     if tc_reported_since(mark) { return -1 }
     let mut holds_param = false
+    let mut fn_binder = false
     for t in targs {
         let c = tc_conversion_side_class(t)
-        if c < 0 || tc_holds_default_body_self(t, true) { return -1 }
+        // The first walk of a `let` value may not know an argument's type yet, and the usual
+        // path would then call a head with two impls ambiguous; the body walk decides.
+        if c < 0 && tc_method_calls.let_value_first_walk { return tc_error_recovery_tid() }
+        // A trait default body has no impl to take a `where` item, so its trait's binders take
+        // the usual path.
+        if c < 0 || tc_holds_default_body_self(t, tc_in_default_body()) { return -1 }
         if c == 1 { holds_param = true }
+        if tc_holds_fn_binder(t) { fn_binder = true }
     }
     if !holds_param { return -1 }
+    let ret = substitute_typevar_tid(tm.ret_tid, binds)
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, tm.method))
     // A label or a count the trait function does not take is its own report, as on the usual
     // path. That check fills the defaults, and the second argument check types the fills.
     let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, 0, node, binds)
-    tc_report_no_impl_for_every_type(node, "`{call}`", tc_trait_instance_shown(tm.trait_name, targs), tc_head_shown(recv))
-    substitute_typevar_tid(tm.ret_tid, binds)
+    let head = tc_head_shown(recv)
+    // An impl's `where` item states the obligation when it names only the impl's binders and a
+    // head with no binders of its own; each instance then picks the impl by the trait arguments.
+    let where_can_state = !fn_binder && head == type_to_str(recv)
+    if where_can_state && tc_where_states_impl(recv, tm.trait_name, targs) {
+        let mut args: List[Int] = []
+        for t in targs { args.push(tc_resolve(t)) }
+        tc_record_instance_trait(node, tm.trait_name, args)
+        tc_calls.where_heads.insert(node, recv)
+        return ret
+    }
+    let inst = tc_trait_instance_shown(tm.trait_name, targs)
+    let help = if where_can_state { "write `where {head}: {inst}` on the impl" } else { "" }
+    tc_report_no_impl_for_every_type(node, "`{call}`", inst, head, help)
+    ret
+}
+
+// Whether `tid0` holds a type parameter of the function being checked, which no `where` item of
+// the impl around it can name.
+fn tc_holds_fn_binder(tid0: Int) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    if type_kind(tid) == TyKind.Typevar && !tc_binder_of_impl(tc_root_binder(tc_tid_binder(tid))) { return true }
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        if tc_holds_fn_binder(tc_tid_child(tid, i)) { return true }
+        i = i + 1
+    }
+    false
 }
 
 fn tc_args_all_literals(args_sl: Int) -> Bool {
@@ -51937,7 +52009,7 @@ fn tc_tm_touch_call(node: Int, binds: Map[Str, Int], depth: Int, seen: Set[Str],
     let block = tc_method_block.get(decl) ?? -1
     if block != -1 && node_kind(block) == NodeKind.TraitDef {
         // `T.mk(n)` runs the impl of the type T has here, whatever type its first argument has.
-        let recv = tc_calls.tparam_heads.get(node) ?? tc_er_call_receiver(node)
+        let recv = tc_bound_head(node) ?? tc_er_call_receiver(node)
         let a = if recv >= 0 { resolve_alias_tid(tc_resolve(substitute_typevar_tid(recv, binds))) } else { -1 }
         if a >= 0 && tc_tid_is_no_info(a) == 0 && tc_tid_kind(a) != TyKind.Typevar {
             let ms = tc_er_impl_decls(a, decl, tc_er_call_want(node, binds))
@@ -59505,7 +59577,7 @@ fn tc_call_decl_facts(node: Int, decl: Int) -> ReachedCall ! TypeCheck.Resolve {
     if block != -1 && node_kind(block) == NodeKind.TraitDef {
         if tc_call_is_builtin_trait_method(node, decl) { return ReachedCall { kind: CallReach.BuiltinMethod, decl: decl } }
         // `T.mk(n)` reaches its impl through T's bound, whatever type its first argument has.
-        if tc_tparam_head_tid(node) >= 0 { return ReachedCall { kind: CallReach.TraitBound, decl: decl } }
+        if tc_bound_head_tid(node) >= 0 { return ReachedCall { kind: CallReach.TraitBound, decl: decl } }
         // A static conversion that reached the trait's own method: each instance picks where
         // typecheck left the sides to it, and the compiler answers the identity otherwise.
         if node_kind(node) == NodeKind.MethodCall && !tc_late_call_is_qualified(node) && tc_decl_conversion_trait(decl).is_some() {
@@ -59998,7 +60070,7 @@ fn tc_er_report_run(program: Int, site: Int, held: List[Str], owner: ErOwner, sh
 
 // The receiver of a call through a bound as the source names it: `T` for `t.close()`.
 fn tc_er_receiver_shown(node: Int, trait_node: Int) -> Str ! TypeCheck.Resolve {
-    let head = tc_tparam_head_tid(node)
+    let head = tc_bound_head_tid(node)
     if head >= 0 { return type_to_str(head) }
     let t = tc_er_call_receiver(node)
     if t >= 0 { type_to_str(t) } else { node_name(trait_node) }
