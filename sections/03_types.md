@@ -7856,7 +7856,96 @@ type Label[T: Display] { v: T }
 let l: Label[Bad] = Label { v: Bad { x: 1 } }    // error[MissingDisplayImpl] (E0523), one report, at `Bad`
 ```
 
-A literal whose type comes from a written type does not report again. In `d`, the annotation is the one cause, so there is one report. For the call `f1(S { v: Bad { x: 1 } })`, the report is at the parameter type in `f1`. For `g(S { v: Bad { x: 1 } })` with `fn g[V: Tr](s: S[V])`, the literal and `V` fail from one cause, and there is one report, at the literal.
+**When a literal does not report.** Each written type reports on its own. A value that must agree with a written type that reports does not report the same failure again. A failing literal does not report when both of these are true:
+
+- **Inference links the literal to a written type.** Any path that inference follows makes a link: a variable or a field with a written type, an assignment, a binder that a written type argument or a written receiver fixes, the return of a generic call, `??`, the start value of a fold, a closure checked against a written function type, `push` or `insert` on a written `List` or `Map`, or a late fill (§3.4 *Under-Determined Types*). These are examples, not a full list. A type that has only the same spelling is not a link.
+- **That written type reports the same failure.** The same failure is the same missing impl `X: Tr`: the same type `X` and the same trait `Tr`. It is not the same spelling, and it is not the same declaration. Two types named `Bad` from two modules are two types, so a report for one never covers a literal of the other. A written type that reports nothing, such as `Bad` in `let b: Bad`, covers nothing.
+
+The compiler applies this test when inference for the item ends. So the count does not change with the order of lines, or when a literal moves into a `let`. Every failed bound gets at least one report: a literal is silent only when a report for the same failure is at a written type.
+
+A call puts the signature of the function that it calls into the inference of the caller. So a parameter type or a return type of that function can link a literal, at that call. This is the same rule, not a second one. The body of another item gives no link, and a function that the item does not call gives no link.
+
+In `d`, the annotation is the one cause, so there is one report. For the call `f1(S { v: Bad { x: 1 } })`, the call links the literal to the parameter type of `f1`, and the one report is there. For `g(S { v: Bad { x: 1 } })` with `fn g[V: Tr](s: S[V])`, the written `S[V]` reports nothing, because `g` writes `V: Tr`. The literal and the failed bound on `V` at the call have one cause, so there is one report, at the literal.
+
+```blink
+type P[A] { a: A, b: A }
+fn k[T](a: T, b: T) -> Int { 0 }
+fn id[T](a: T) -> T { a }
+
+fn linked() {
+    let mut l: List[S[Bad]] = []                  // E0306 at `Bad`
+    l.push(S { v: Bad { x: 1 } })                 // no report: `push` links it to the annotation of `l`
+    let n = k[S[Bad]](S { v: Bad { x: 1 } }, S { v: Bad { x: 2 } })
+                                                  // one E0306, at `Bad` in `k[S[Bad]]`
+    let p: P[S[Bad]] = P { a: S { v: Bad { x: 1 } }, b: S { v: Bad { x: 2 } } }
+                                                  // one E0306, at `Bad` in the annotation
+    let d2: S[Bad] = id(S { v: Bad { x: 1 } })    // one E0306, at `Bad` in the annotation
+    let r = f1(S { v: Bad { x: 1 } })             // no report here: the one report is at `Bad` in `f1`
+}
+
+fn late_fill() {
+    let mut m = []
+    m.push(S { v: Bad { x: 1 } })                 // no report: the late fill links it to `z`
+    let z: List[S[Bad]] = m                       // E0306 at `Bad`
+}
+
+fn not_linked() {
+    let mut l = [S { v: Bad { x: 1 } }]           // E0306 at `S`
+    l.push(S { v: Bad { x: 2 } })                 // E0306 at `S`: nobody wrote the type, so each literal reports
+    let b: Bad = Bad { x: 1 }                     // OK: `Bad` alone breaks no bound
+    let s = S { v: b }                            // E0306 at `S`: `let b: Bad` reports nothing, so it covers nothing
+}
+```
+
+A written type that inference does not link covers nothing, even when it has the same spelling. `main` does not call `take`, so `take` hides no report, and this program gets five:
+
+```blink
+fn take(s: S[Bad]) -> Int { s.v.x }               // E0306 at `Bad`
+
+fn main() {
+    let n = k(S { v: Bad { x: 1 } }, S { v: Bad { x: 2 } })   // E0306 at each `S`
+    let mut l = [S { v: Bad { x: 1 } }]           // E0306 at `S`
+    l.push(S { v: Bad { x: 3 } })                 // E0306 at `S`
+}
+```
+
+A literal inside a written outer type links through the field type. Nobody writes `S[Bad]` below, but the inner literal of `o` links to `Bad` in `O[Bad]`, and that site reports the same missing impl `Bad: Tr`. In `o2` the written site reports `Bad: Tr2`, which is a different failure, so the inner literal reports too. The report on `S[T]` in `O2` is for `T: Tr`, not `Bad: Tr`, so it does not cover the literal either.
+
+```blink
+trait Tr2 { fn n(self) -> Int }
+type O[T: Tr] { s: S[T] }                         // OK
+type O2[T: Tr2] { s: S[T] }                       // E0306 at `T` in `S[T]` (no implied bounds)
+
+fn nested() {
+    let o: O[Bad] = O { s: S { v: Bad { x: 1 } } }       // one E0306, at `Bad` in `O[Bad]`
+    let o2: O2[Bad] = O2 { s: S { v: Bad { x: 1 } } }    // E0306 at `Bad` in `O2[Bad]` (no `Bad: Tr2`)
+                                                         // and E0306 at the inner `S` (no `Bad: Tr`)
+}
+```
+
+Two types with the same name are not one type. Below, `take` and the literal both spell `S[Bad]`, but each `Bad` is a different type, and each site reports. Inference never links the two, because they never unify: a call `take(s)` in `main` is a type mismatch (E0300), not a link:
+
+`lib.bl`:
+
+```blink
+pub trait Tr { fn m(self) -> Int }
+pub type S[T: Tr] { v: T }
+pub type Bad { x: Int }
+pub fn take(s: S[Bad]) -> Int { s.v.x }     // E0306 at `Bad`: no `lib.Bad: Tr`
+```
+
+`main.bl`:
+
+```blink
+import lib.{S}
+type Bad { x: Int }
+
+fn main() {
+    let s = S { v: Bad { x: 1 } }           // E0306 at `S`: no `Bad: Tr` for this `Bad`
+}
+```
+
+The same rule holds for a `Display` bound and E0523.
 
 A field default is not on this rule. A default is a const expression (§2.14), so it cannot call a method of `Tr`.
 
@@ -7912,7 +8001,7 @@ error[TraitBoundNotSatisfied]: `Bad` does not satisfy the Tr bound on type param
   = help: use a type that implements Tr, or write `impl Tr for Bad`
 ```
 
-**The count of reports.** A concrete argument reports at each site, because each site has its own repair: change the type, or write one impl. A type parameter of the enclosing item reports once for each binder and trait, at the first occurrence in source order. One edit to that binder clears every occurrence, and one report states the one fault.
+**The count of reports.** A concrete argument reports at each site, because each site has its own repair: change the type, or write one impl. A literal that inference links to a written type with the same failure is not a site of its own (*When a literal does not report*, above). A type parameter of the enclosing item reports once for each binder and trait, at the first occurrence in source order. One edit to that binder clears every occurrence, and one report states the one fault.
 
 After the compiler reports E0306 for a binder `U` and a trait `Tr`, it checks the rest of that item as if `U: Tr` were written. This is error recovery in a program that is already rejected: the program still fails, no code is generated, and no program becomes valid. The assumption comes only after the error is reported, and it holds only in the item that owns the binder. It shows what the program has left after the repair. An error that the repair does not clear still reports. A concrete argument gets no such recovery, because `impl Tr for Bad` would be a new fact and the repair is not unique.
 
