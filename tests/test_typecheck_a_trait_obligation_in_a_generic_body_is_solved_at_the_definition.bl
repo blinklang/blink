@@ -176,3 +176,131 @@ test "try_into is the mirror of try_from" {
         expect_one_error("try_into_no_try_from", no_try_from, "NoConversionImpl", "3:", "impl TryFrom[Int] for Q"),
     ])
 }
+
+// A static call of a user trait through a concrete head is `impl Tr[A] for Head`. With a type
+// parameter in `A`, no bound on a function binder states it, since only `Into` and `TryInto`
+// are mirror traits (sections/03_types.md §3.6 *The limit of a bound on a binder*). So the error
+// names the impl, gives the no-bound note and no help, whichever concrete impls the head has.
+fn expect_no_bound_fixes(name: Str, src: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    let one = expect_one_error(name, src, "TraitBoundNotSatisfied", at, says)
+    if one != "" { return one }
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if !out.contains("note: no bound fixes this; a bound on a type parameter does not give this impl") { return "{name}: want the no-bound note\n{out}" }
+    if out.contains("help:") { return "{name}: want no help\n{out}" }
+    ""
+}
+
+let LOAD_SRC = "trait Load[S] \{ fn load(s: S) -> Self }\ntype Cfg \{ name: Str }\n"
+let LOAD_INT = "impl Load[Int] for Cfg \{ fn load(s: Int) -> Cfg \{ Cfg \{ name: \"i\{s}\" } } }\n"
+let LOAD_STR = "impl Load[Str] for Cfg \{ fn load(s: Str) -> Cfg \{ Cfg \{ name: \"s\{s}\" } } }\n"
+let MAIN_X = "fn main() \{ io.println(\"x\") }\n"
+
+test "a static call of a user trait with a type parameter argument names the impl that no bound gives" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let read = "fn read[T](a: T) -> Cfg \{ Cfg.load(a) }\n"
+    let says = "`Cfg.load` needs `impl Load[T] for Cfg`, and no impl of it holds for every type"
+    let in_list = "impl Load[List[Int]] for Cfg \{ fn load(s: List[Int]) -> Cfg \{ Cfg \{ name: \"n\{s.len()}\" } } }\nfn read[T](a: T) -> Cfg \{ Cfg.load([a]) }\n"
+    report([
+        expect_no_bound_fixes("load_t_no_impl", "{LOAD_SRC}{read}{MAIN_X}", "3:27", says),
+        expect_no_bound_fixes("load_t_int_impl", "{LOAD_SRC}{LOAD_INT}{read}{MAIN_X}", "4:27", says),
+        expect_no_bound_fixes("load_t_two_impls", "{LOAD_SRC}{LOAD_INT}{LOAD_STR}{read}{MAIN_X}", "5:27", says),
+        expect_no_bound_fixes("load_list_of_t", "{LOAD_SRC}{in_list}{MAIN_X}", "4:27", "`Cfg.load` needs `impl Load[List[T]] for Cfg`"),
+    ])
+}
+
+let MK_SRC = "trait Mk[S] \{ fn mk(s: S, -- n: Int = 3) -> Self }\ntype Cfg \{ name: Str }\nimpl Mk[Int] for Cfg \{ fn mk(s: Int, -- n: Int = 3) -> Cfg \{ Cfg \{ name: \"k\{s}\{n}\" } } }\n"
+
+test "the impl a static user-trait call needs is named whatever its keyword arguments or head" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mk_says = "`Cfg.mk` needs `impl Mk[T] for Cfg`, and no impl of it holds for every type"
+    let int_head = "trait Load[S] \{ fn load(s: S) -> Self }\nimpl Load[Str] for Int \{ fn load(s: Str) -> Int \{ s.len() } }\nfn r2[T](a: T) -> Int \{ Int.load(a) }\n"
+    report([
+        expect_no_bound_fixes("mk_t_default_keyword", "{MK_SRC}fn read[T](a: T) -> Cfg \{ Cfg.mk(a) }\n{MAIN_X}", "4:27", mk_says),
+        expect_no_bound_fixes("mk_t_given_keyword", "{MK_SRC}fn read[T](a: T) -> Cfg \{ Cfg.mk(a, n: 2) }\n{MAIN_X}", "4:27", mk_says),
+        expect_no_bound_fixes("load_t_builtin_head", "{int_head}{MAIN_X}", "3:25", "`Int.load` needs `impl Load[T] for Int`"),
+        expect_no_bound_fixes("load_t_generic_head", "trait Load[S] \{ fn load(s: S) -> Self }\ntype Box[U] \{ u: U }\nfn r3[T](a: T) -> Box[T] \{ Box.load(a) }\n{MAIN_X}", "3:28", "`Box.load` needs `impl Load[T] for Box[U]`"),
+    ])
+}
+
+// `name`.bl is refused with `code` at `at`, and the call's impl obligation is reported beside it
+// when `obligation` is set, else not at all.
+fn expect_report_beside(name: Str, src: Str, code: Str, at: Str, obligation: Bool) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[{code}]") || !out.contains("{name}.bl:{at}") { return "{name}: want error[{code}] at {at}\n{out}" }
+    let has = out.contains("no impl of it holds for every type")
+    if obligation && !has { return "{name}: want the impl obligation beside error[{code}]\n{out}" }
+    if !obligation && has { return "{name}: want no impl obligation beside error[{code}]\n{out}" }
+    ""
+}
+
+test "a label or count a static user-trait call cannot take is reported beside the impl it needs" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let given = "{MK_SRC}fn r[T](x: T) -> Cfg \{ Cfg.mk(3, n: 2) }\nfn main() \{ io.println(r(true).name) }\n"
+    let bad_label = "{MK_SRC}fn read[T](a: T) -> Cfg \{ Cfg.mk(a, m: 2) }\n{MAIN_X}"
+    let positional_label = "{LOAD_SRC}{LOAD_INT}fn read[T](a: T) -> Cfg \{ Cfg.load(s: a) }\n{MAIN_X}"
+    let extra = "{LOAD_SRC}fn read[T](a: T) -> Cfg \{ Cfg.load(a, 2) }\n{MAIN_X}"
+    report([
+        expect_runs("mk_concrete_keyword_in_generic_body", given, "k32"),
+        expect_report_beside("mk_t_bad_label", bad_label, "InvalidKeywordArg", "4:37", true),
+        expect_report_beside("load_t_positional_label", positional_label, "InvalidKeywordArg", "4:36", true),
+        expect_report_beside("load_t_extra_argument", extra, "TypeError", "3:27", true),
+    ])
+}
+
+test "a static user-trait call whose argument already failed keeps that report alone" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let sum = "{LOAD_SRC}{LOAD_INT}fn read[T](a: T) -> Cfg \{ Cfg.load(a + 1) }\n{MAIN_X}"
+    report([
+        expect_report_beside("load_t_failed_argument", sum, "TraitBoundNotSatisfied", "4:38", false),
+    ])
+}
+
+test "a static call picks the one trait the head implements when two traits declare the function" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let ld = "trait Ld[S] \{ fn load(s: S) -> Self }\n"
+    let ld_int = "impl Ld[Int] for Cfg \{ fn load(s: Int) -> Cfg \{ Cfg \{ name: \"l\{s}\" } } }\n"
+    let read = "fn read[T](a: T) -> Cfg \{ Cfg.load(a) }\n"
+    report([
+        expect_no_bound_fixes("ld_t_one_trait_on_head", "{LOAD_SRC}{ld}{ld_int}{read}{MAIN_X}", "5:27", "`Cfg.load` needs `impl Ld[T] for Cfg`"),
+        expect_one_error("ld_t_no_trait_on_head", "{LOAD_SRC}{ld}{read}{MAIN_X}", "UnresolvedMethod", "4:", "traits `Load` and `Ld` declare `load`"),
+        expect_one_error("ld_t_both_traits_on_head", "{LOAD_SRC}{ld}{ld_int}{LOAD_INT}{read}{MAIN_X}", "AmbiguousMethodCall", "6:", "multiple traits implemented by Cfg"),
+        expect_runs("ld_concrete_one_trait_on_head", "{LOAD_SRC}{ld}{ld_int}fn r[T](x: T) -> Cfg \{ Cfg.load(3) }\nfn main() \{ io.println(r(1).name) }\n", "l3"),
+    ])
+}
+
+// A binder of the impl around the body can take a `where` bound, so the obligation is not the
+// function-binder report with its no-bound note, even through a projection of that binder.
+test "a static user-trait call on a projection of an impl binder does not take the function-binder report" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let item = "trait Get \{ type Item  fn get(self) -> Self.Item }\ntype W[U] \{ u: U }\ntrait Run \{ fn run(self) -> Cfg }\nimpl[U: Get] Run for W[U] \{ fn run(self) -> Cfg \{ Cfg.load(self.u.get()) } }\n"
+    let src = "{LOAD_SRC}{LOAD_INT}{item}{MAIN_X}"
+    fs.write("{DIR}/load_projection_of_impl_binder.bl", src).unwrap()
+    let r = blink_in_dir("check load_projection_of_impl_binder.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problem = ""
+    if r.end != ChildEnd.Exited(1) { problem = "load_projection_of_impl_binder: want a refusal\n{out}" }
+    if out.contains("no bound fixes this") { problem = "load_projection_of_impl_binder: want no function-binder note\n{out}" }
+    report([problem])
+}
+
+test "a static call of a user trait whose argument holds no type parameter keeps its impl" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let concrete = "{LOAD_SRC}{LOAD_INT}fn r(a: Int) -> Cfg \{ Cfg.load(a) }\nfn main() \{ io.println(r(3).name) }\n"
+    let in_generic = "{LOAD_SRC}{LOAD_INT}fn r[T](x: T) -> Cfg \{ Cfg.load(3) }\nfn main() \{ io.println(r(\"a\").name) }\n"
+    let load_map = "impl Load[Map[Str, Int]] for Cfg \{ fn load(s: Map[Str, Int]) -> Cfg \{ Cfg \{ name: \"m\{s.len()}\" } } }\n"
+    let map_in_generic = "{LOAD_SRC}{load_map}fn r[T](x: T) -> Cfg \{ Cfg.load(Map()) }\nfn main() \{ io.println(r(1).name) }\n"
+    let to_cfg = "{LOAD_SRC}trait ToCfg \{ fn to_cfg(self) -> Cfg }\nimpl ToCfg for Int \{ fn to_cfg(self) -> Cfg \{ Cfg \{ name: \"t\{self}\" } } }\nfn read2[T: ToCfg](a: T) -> Cfg \{ a.to_cfg() }\nfn main() \{ io.println(read2(4).name) }\n"
+    let no_impl = "{LOAD_SRC}fn r(a: Int) -> Cfg \{ Cfg.load(a) }\n{MAIN_X}"
+    let two_impls = "{LOAD_SRC}{LOAD_INT}{LOAD_STR}fn r(a: Int) -> Cfg \{ Cfg.load(a) }\n{MAIN_X}"
+    report([
+        expect_runs("load_concrete", concrete, "i3"),
+        expect_runs("load_concrete_in_generic_body", in_generic, "i3"),
+        expect_runs("load_map_in_generic_body", map_in_generic, "m0"),
+        expect_runs("bound_on_t_states_to_cfg", to_cfg, "t4"),
+        expect_one_error("load_concrete_no_impl", no_impl, "UnresolvedMethod", "3:", "no member `load` on type `Cfg`"),
+        expect_one_error("load_concrete_two_impls", two_impls, "AmbiguousMethodCall", "5:", "more than one instance of `Load`"),
+    ])
+}

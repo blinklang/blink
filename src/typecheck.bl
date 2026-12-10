@@ -42728,7 +42728,7 @@ fn tc_report_need_at(path: List[Int], tr: Str, node: Int, help: Str, notes: List
 // True after the report when the need ends at a type parameter a binder of the body can bound.
 fn tc_report_need_as_obligation(path: List[Int], tr: Str, node: Int, msg: Str, help: Str, notes: List[Str]) -> Bool ! Diag.Report {
     let leaf = resolve_alias_tid(tc_resolve(path.get(path.len() - 1).unwrap()))
-    if type_kind(leaf) != TyKind.Typevar || tc_is_projection(leaf) || tc_holds_default_body_self(leaf) || tc_tid_binder(leaf) < 0 {
+    if type_kind(leaf) != TyKind.Typevar || tc_is_projection(leaf) || tc_holds_default_body_self(leaf, false) || tc_tid_binder(leaf) < 0 {
         return false
     }
     tc_report_body_obligation(leaf, tc_need_fix_trait(path, tr).text, node, msg, help, notes)
@@ -46841,6 +46841,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if obj_is_value == 0 {
                 let self_static = tc_trait_self_static_call(node, obj_written, method, args_sl)
                 if self_static != -1 { return self_static }
+                let body_obligation = tc_static_trait_body_obligation(node, "{obj_written}.{method}", static_head, head_type, method, args_sl)
+                if body_obligation != -1 { return body_obligation }
                 // §3c.4 at the static rung: two traits declare this associated function for
                 // this type, or two impls of one trait give it, so the call names no one
                 // declaration. A conversion's argument picks its impl. A function value reads
@@ -47801,14 +47803,17 @@ fn tc_in_default_body() -> Bool {
     tc_current_self_trait != "" && type_kind(tc_current_self_tid) == TyKind.Typevar
 }
 
-// Whether `tid0` holds `Self` of the trait default body being checked.
-fn tc_holds_default_body_self(tid0: Int) -> Bool {
+// Whether `tid0` holds `Self` of the trait default body being checked, or with
+// `or_impl_binder` a binder of the impl around the body. An impl's `where` clause can state an
+// obligation that a function's binder cannot, so the two take a different help.
+fn tc_holds_default_body_self(tid0: Int, or_impl_binder: Bool) -> Bool {
     let tid = tc_resolve(tid0)
     if tid < 0 || tid >= ty_pool.len() { return false }
     if tc_is_default_body_self(tid) { return true }
+    if or_impl_binder && type_kind(tid) == TyKind.Typevar && tc_binder_of_impl(tc_root_binder(tc_tid_binder(tid))) { return true }
     let mut i = 0
     while i < tc_tid_child_count(tid) {
-        if tc_holds_default_body_self(tc_tid_child(tid, i)) { return true }
+        if tc_holds_default_body_self(tc_tid_child(tid, i), or_impl_binder) { return true }
         i = i + 1
     }
     false
@@ -47930,7 +47935,7 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
     let src = tc_resolve(source)
     let shown = "{tc_conversion_mirror_of(trait_name)}[{t}]"
     // `Self` in a default body has the trait's guarantee set only (sections/03_types.md 3.6).
-    if tc_holds_default_body_self(src) {
+    if tc_holds_default_body_self(src, false) {
         let help = if tc_is_default_body_self(src) {
             "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {shown}`; or convert in each impl, where `Self` is its type"
         } else {
@@ -47951,7 +47956,7 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
     // The target side: a bound on the target names the conversion's own trait, with no mirror.
     let tgt = tc_resolve(target)
     let need = "{trait_name}[{s}]"
-    if tc_holds_default_body_self(tgt) {
+    if tc_holds_default_body_self(tgt, false) {
         let help = if tc_is_default_body_self(tgt) {
             "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {need}`; or convert in each impl, where `Self` is its type"
         } else {
@@ -47978,8 +47983,133 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
         tc_report_body_obligation(tgt, need, node, "{call} needs `{t}: {need}`, and `{t}` does not implement `{need}`", "", [NO_BOUND_FIXES_NOTE])
         return
     }
+    tc_report_no_impl_for_every_type(node, call, "{trait_name}[{s}]", t)
+}
+
+// E0306 for an obligation `impl {inst} for {head}` in a generic body that no impl proves for
+// every type and no bound states (sections/03_types.md §3.6), so the note takes the help's place.
+fn tc_report_no_impl_for_every_type(node: Int, call: Str, inst: Str, head: Str) ! Diag.Report {
     diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
-        "{call} needs `impl {trait_name}[{s}] for {t}`, and no impl of it holds for every type", node, "", [NO_BOUND_FIXES_NOTE])
+        "{call} needs `impl {inst} for {head}`, and no impl of it holds for every type", node, "", [NO_BOUND_FIXES_NOTE])
+}
+
+// `Head.m(..)` where `m` is a function of a user trait with arguments, `Tr[A]`, and the call's
+// arguments put a type parameter of the function into `A`: the call needs `impl Tr[A] for Head`
+// (sections/03_types.md §3.6 *The limit of a bound on a binder*). Only a mirror trait lets a
+// bound on a binder state such an obligation, and a user trait has none, so the obligation
+// holds only through an impl for every type. With none, the call is E0306 whatever concrete
+// impls the head has, instead of a mismatch with one of them or an ambiguity between them.
+// Answers the call's type when it reports, else -1 and the call takes its usual path.
+fn tc_static_trait_body_obligation(node: Int, call: Str, head: StaticHead, head_type: Int, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let (recv, idx) = tc_body_obligation_trait_fn(head, head_type, method, args_sl)
+    if idx < 0 { return -1 }
+    tc_body_obligation_trial(node, call, recv, idx, args_sl)
+}
+
+// The head's type and the trait function, as a tc_tmsig_pool index, that a static call in a
+// generic body may owe an impl for every type; the index is -1 when the call cannot owe one.
+fn tc_body_obligation_trait_fn(head: StaticHead, head_type: Int, method: Str, args_sl: Int) -> (Int, Int) ! TypeCheck.Resolve, Diag.Report {
+    let none = (-1, -1)
+    // No obligation can hold a type parameter outside a generic body or in a literal, so those
+    // calls skip the trial check of their arguments.
+    if tc_tp_frames.len() == 0 || args_sl == -1 || tc_args_all_literals(args_sl) { return none }
+    if tc_static_head_sig(head, method) != -1 || tc_name_is_tparam_in_scope(head.owner) != 0 { return none }
+    // A builtin head (`Int.load(a)`) has no named-type entry, so the head resolves as a type.
+    let recv = if head_type != -1 { head_type } else { resolve_alias_tid(resolve_type_name(head.owner)) }
+    if recv < 0 || !tc_conversion_side_settled(recv) { return none }
+    // The first signature of each visible trait that declares the function, as
+    // tc_trait_fn_tmsig finds it, in one pass over the pool.
+    let mut seen: List[Str] = []
+    let mut found: List[Int] = []
+    for i in 0..tc_tmsig_pool.len() {
+        let tm = tc_tmsig_pool.get(i).unwrap()
+        if tm.method != method || seen.contains(tm.trait_name) { continue }
+        seen.push(tm.trait_name)
+        // A conversion and its mirror pick their impl by the source (tc_static_conversion).
+        if tc_is_conversion_trait(tm.trait_name) || tc_conversion_mirror_of(tc_mirror_conversion_trait(method)) == tm.trait_name { return none }
+        if tc_trait_names_visible_here(tm.trait_name) != "" { found.push(i) }
+    }
+    // Of several, the call names the one trait whose impls the head has, as the ambiguity
+    // check of the usual path reads it (tc_path_name_owners).
+    if found.len() >= 2 {
+        let on_head = tc_mt_traits(head.owner, method)
+        let mut picked: List[Int] = []
+        for i in found {
+            if on_head.contains(tc_tmsig_pool.get(i).unwrap().trait_name) { picked.push(i) }
+        }
+        found = picked
+    }
+    if found.len() != 1 { return none }
+    let idx = found.get(0).unwrap()
+    let tm = tc_tmsig_pool.get(idx).unwrap()
+    if tm.tparams_count == 0 { return none }
+    // An impl with binders may hold for every type; its own checks judge the call.
+    for im in tc_impls_of_trait_on(tm.trait_name, recv, []) {
+        let b = node_impl_binders(im)
+        if b != -1 && sublist_length(b) > 0 { return none }
+    }
+    (recv, idx)
+}
+
+// Checks the arguments against the trait function `idx` with each trait argument open, and
+// reports E0306 when they put a type parameter of the function into one. Answers the call's
+// type when it reports, else -1, and the usual path checks the arguments again against its impl.
+fn tc_body_obligation_trial(node: Int, call: Str, recv: Int, idx: Int, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tm = tc_tmsig_pool.get(idx).unwrap()
+    let mut targs: List[Int] = []
+    for _ in 0..tm.tparams_count { targs.push(make_metavar()) }
+    let binds = tc_bound_call_binds(recv, idx, targs)
+    let mark = tc_report_mark()
+    let _ = tc_check_arg_types_with_binds(call, tm.sig, args_sl, 0, binds)
+    // An argument that failed keeps its own report, and a type it gave up on proves nothing.
+    if tc_reported_since(mark) { return -1 }
+    let mut holds_param = false
+    for t in targs {
+        let c = tc_conversion_side_class(t)
+        if c < 0 || tc_holds_default_body_self(t, true) { return -1 }
+        if c == 1 { holds_param = true }
+    }
+    if !holds_param { return -1 }
+    nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, tm.method))
+    // A label or a count the trait function does not take is its own report, as on the usual
+    // path. That check fills the defaults, and the second argument check types the fills.
+    let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, 0, node, binds)
+    tc_report_no_impl_for_every_type(node, "`{call}`", tc_trait_instance_shown(tm.trait_name, targs), tc_head_shown(recv))
+    substitute_typevar_tid(tm.ret_tid, binds)
+}
+
+fn tc_args_all_literals(args_sl: Int) -> Bool {
+    for i in 0..sublist_length(args_sl) {
+        let a = sublist_get(args_sl, i)
+        let k = node_kind(a)
+        if !is_literal_tree_node(a) && k != NodeKind.FloatLit && k != NodeKind.BoolLit { return false }
+    }
+    true
+}
+
+// A head written bare, `Box`, as its declaration writes it, `Box[U]`, the form an impl header
+// takes.
+fn tc_head_shown(recv: Int) -> Str {
+    let t = tc_resolve(recv)
+    let decl = tc_tid_decl_node(t)
+    let tps = if decl < 0 || tc_tid_struct_arg_count(t) != 0 { -1 } else { node_type_params(decl) }
+    if tps == -1 || sublist_length(tps) == 0 { return type_to_str(recv) }
+    let mut names: List[Str] = []
+    for i in 0..sublist_length(tps) { names.push(node_name(sublist_get(tps, i))) }
+    "{type_to_str(recv)}[{names.join(", ")}]"
+}
+
+// The binder a projection `U.Item` hangs from, through nested projections; any other binder
+// is its own root.
+fn tc_root_binder(binder: Int) -> Int {
+    let mut b = binder
+    while b != NO_BINDER_NODE && b <= PROJECTION_BINDER_BASE {
+        match tc_projection_at(b) {
+            Some(p) => b = p.owner_binder
+            None => return b
+        }
+    }
+    b
 }
 
 // The note of an E0306 whose obligation no bound on a type parameter proves
