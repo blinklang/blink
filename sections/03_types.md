@@ -7155,7 +7155,7 @@ fn main() {
 }
 ```
 
-- **Two traits, from the declaration.** The declaration of a fieldless enum gives it `Eq` and `Ord`, as an implicit derive, while the enum is fieldless as written. It gives no other trait: `Hash`, `Display`, `Debug`, `Clone` and `Serialize` each still need a `@derive` or an `impl`. So `Set[Priority]` needs `@derive(Hash)` on `Priority`. An explicit `@derive(Eq)` or `@derive(Ord)` names the same instance. It is legal, with no error and no warning.
+- **Two traits, from the declaration.** The declaration of a fieldless enum gives it `Eq` and `Ord`, as an implicit derive, while the enum is fieldless as written. It gives no other trait: `Hash`, `Display`, `Debug` and `Serialize` each still need a `@derive` or an `impl`, and `Clone` needs a `@derive`. So `Set[Priority]` needs `@derive(Hash)` on `Priority`. An explicit `@derive(Eq)` or `@derive(Ord)` names the same instance. It is legal, with no error and no warning.
 - **No `impl Ord` on a fieldless enum.** A written `impl Ord for E`, where `E` is a fieldless enum, is a compile error, as a written `impl Eq` is. A second order would make `<` on `E` disagree with the comparison with `Int` and with `to_int()`. One diagnostic code covers a written `impl Eq` and a written `impl Ord` on a fieldless enum. The message names the trait that the user wrote and gives the reason. A second label points at the `type` line, where the built-in instance comes from. The help gives the fix in one line: for a different `Eq`, a named method; for a different order, a named key method used with `sort_by` (*The `ListOps` Trait*, §3.2.2). The `blink explain` page for the code also gives the second fix: when a `T: Ord` bound must hold with a different order, wrap the enum in a struct that has its own `impl Ord`.
 - **The order agrees with the tag.** For a fieldless enum `E` and any `a: E`, `b: E`: `a < b` exactly when `a.to_int() < b.to_int()`, and the same holds for `<=`, `>`, `>=` and for `a.cmp(b)` against `a.to_int().cmp(b.to_int())`. The compiler gives this guarantee, and no user code can break it, because no second order on `E` can be written. It does not apply to an enum with a payload, which has no `to_int()`.
 - **Str-backed enums.** A Str-backed enum (§3.4 *Str-Backed Enums*) is fieldless, so its order is declaration order, not the order of its backing strings. To compare by the strings, compare `a.to_str()` and `b.to_str()`.
@@ -8532,7 +8532,7 @@ error[WrittenCloneImpl]: `Clone` cannot be written
   = fix: remove this impl and add `@derive(Clone)` above `type Bx[T]`
 ```
 
-When the type is from another package or module, the user cannot add `@derive` to it. Such a type has `Clone` only when its owner derives it. The help says so, and gives two ways out: wrap the type in a type of the program, or ask the owner of the type to derive `Clone`:
+When the type is from another package, the user cannot add `@derive` to it. Such a type has `Clone` only when its owner derives it. The help says so, and gives two ways out: wrap the type in a type of the program, or ask the owner of the type to derive `Clone`:
 
 ```blink
 import vendor.shapes.{Circle}                 // `Circle` has no `Clone`
