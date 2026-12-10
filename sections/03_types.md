@@ -6984,7 +6984,7 @@ Suppress the warning on a function with `@allow(FloatSelfComparison)`, or set it
 
 Y* = total ordering semantics. Unsigned types don't impl `Neg`. `Float` and `F32` don't impl `Hash`. `F32` has no built-in `Display` (§3.6 *Float Text Form*, rule **F32**). `Bytes` equality is byte-wise; `Bytes` has no `Ord`. `Never` has no values, so no method of its impls can run (§3.2).
 
-`Option`, `Result`, `List`, `Set`, `Map` and tuples implement `Eq` when their parts do — see *Container Equality* below. `Range[T]` is always `Eq`; the same section gives its rule.
+`Option`, `Result`, `List`, `Set`, `Map` and tuples implement `Eq` when their parts do — see *Container Equality* below. `Range[T]` is always `Eq`; the same section gives its rule. They implement `Clone` when their parts do, and `Range[T]` is `Clone` when `T` is. Every other built-in type is `Clone`; *Which types are `Clone`* (§3.6.1) lists each one with its condition.
 
 **`Option` and `Result` instances.** `Option[T]` and `Result[T, E]` have the instances that `@derive` gives a user sum type with the same variants, for `Eq`, `Ord`, `Clone` and `Debug`. The bounds are the ones that *Generic Type Bound Inference* (§3.6.1) infers: `Option[T]` has the instance when `T` does, and `Result[T, E]` has it when `T` and `E` both do. *Container Equality*, *Ord for `Option` and `Result`* (below), *Clone Semantics* (§3.6.1) and *Debug vs Display* (§3.6.1) state each instance. `Hash` is not one of them: no container has a `Hash` impl (*Hash Contract and Seeding*). This rule does not cover JSON. The JSON instances of `Option` and `Result` are in *Option and Result in JSON* (§3.6.2).
 
@@ -8423,11 +8423,11 @@ For reference, the seven derivable traits and their required methods:
 
 - **Value types** (`Int`, `Float`, `Bool`, `Char`, `Str`): a copy of the value. A `Str` cannot change, so no program can see whether a copy shares its bytes.
 - **`Bytes`**: a copy of the value. A write through the clone does not show in the original.
-- **`List`, `Map`, `Set` and other shared cells** (§3.6 *Shared cells*): the clone refers to the same cell. A change made through the clone **does** show in the original — the same as JS spread (`{...obj}`) or Python `copy.copy()`.
+- **`List`, `Map`, `Set` and other shared cells** (§3.6 *Shared cells*): the clone refers to the same cell. A change made through the clone **does** show in the original — the same as JS spread (`{...obj}`) or Python `copy.copy()`. `List[T]` and `Set[T]` are `Clone` when `T: Clone`, and `Map[K, V]` is `Clone` when `K: Clone` and `V: Clone` (*Which types are `Clone`*, below).
 - **`Range`**: `Range[T]` is `Clone` when `T: Clone`. The clone has the same start, end and kind. A `@derive(Clone)` struct can hold a `Range[Int]` field.
 - **`Option` and `Result`**: `Option[T]` is `Clone` when `T: Clone`, and `Result[T, E]` is `Clone` when `T: Clone` and `E: Clone`. The clone has the same variant and the same payload as the original. A shared cell inside stays shared (the bullet above). It is not a deep copy.
 - **Tuples**: a tuple is `Clone` when all its elements are. The clone has the same elements.
-- **User structs and enums**: `x.clone()` gives the same value as `let y = x`. A field whose declared type is a struct or enum is a value, and its copy is a value too (for example, a payload of the enum's own type, §3.4 *Recursive Types*).
+- **User structs and enums**: `x.clone()` gives the same value as `let y = x`. A field whose declared type is a struct or enum is a value, and its copy is a value too (for example, a payload of the enum's own type, §3.4 *Recursive Types*). A user type is `Clone` only through `@derive(Clone)`, and the derive needs each field type to be `Clone` (*Which types are `Clone`*, below).
 
 **A write to a place stays in its value.** A write to a place (§2.22) changes only the value that owns that place, even when that value is a copy of another value. Only a shared cell (§3.6 *Shared cells*) or a synchronized object (§3.6 *Synchronized objects*) can change through a second name.
 
@@ -8447,6 +8447,157 @@ fn keep(r: Result[List[Int], Str]) -> (Result[List[Int], Str], Result[List[Int],
     let c = r.clone()      // same value as `let c = r`; the `List` cell stays shared
     (r, c)
 }
+```
+
+**Which types are `Clone`.** A type is `Clone` when every value its type says it holds is `Clone`. A user type holds the values of its fields. A built-in generic type holds values of the type arguments that it stores. A type argument that a type does not store adds no condition. So a type is not `Clone` only when it is a user type with no `@derive(Clone)`, or when it holds a value of such a type, at any depth.
+
+Every built-in type in v1 is `Clone` under this rule. The table gives the condition for each one:
+
+| Type | `Clone` when | What its type says it holds |
+|------|--------------|-----------------------------|
+| `Int`, `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, `Float`, `F32`, `Bool`, `Char`, `Str`, `Bytes`, `()`, `Never` | always | no value of another type |
+| `StringBuilder` | always | text. A clone shares the builder (§3.6 *Shared cells*) |
+| `fn(A) -> R` | always | no value of `A` or of `R`. What a closure captures is not part of its type |
+| `Handler[E]` | always | no value of `E`: an effect is not a value |
+| `Ptr[T]` | always | an address, not a value of `T`. A clone of a `Ptr` has the same scope rules as a bind copy (§9.1.1) |
+| `Template[C]` | always | no value of `C`: `C` names a context (§3b.5) |
+| `List[T]`, `Set[T]` | `T: Clone` | values of `T` |
+| `Map[K, V]` | `K: Clone` and `V: Clone` | keys of `K` and values of `V` |
+| `Option[T]`, `Range[T]` | `T: Clone` | values of `T` |
+| `Result[T, E]` | `T: Clone` and `E: Clone` | a value of `T` or of `E` |
+| tuples | each element type is `Clone` | one value of each element type |
+| `Channel[T]` | `T: Clone` | values of `T` that were sent and are not yet received |
+| `Handle[T]` | `T: Clone` | the `T` result of its task |
+| `Iterator[T]` | `T: Clone` | values of `T` that it gives |
+| `Buf[T]` | `T: Clone` | elements of `T` (§9.1.3.2) |
+
+A standard library type, such as `Instant` or `UUID`, states its own traits (§3.2.3). A later version can add a built-in type with other copy rules, such as a linear or resource type. That type states its own `Clone` status. The table covers v1 only.
+
+```blink
+type NoClone { y: Int }
+
+fn dup[T: Clone](x: T) -> T { x.clone() }
+
+fn main() {
+    let f = dup(fn(n: NoClone) { n.y })          // OK: a fn type holds no `NoClone`
+    let s = dup(StringBuilder.new())               // OK: `s` shares the builder
+    let ns = dup([1, 2, 3])                        // OK: `Int` is `Clone`
+    let bad = dup([NoClone { y: 1 }])              // error[TraitBoundNotSatisfied] (E0306)
+}
+```
+
+`List`, `Set` and `Map` need their type arguments to be `Clone`, although a clone of one shares the cell and copies no element. This gives `Clone` the same shape as `Eq` (*Container Equality*, §3.6). A later version can remove the condition and no program that compiles now breaks. To add the condition later would break programs. A list of a type that is not `Clone` still copies: `let ys = xs` shares the list and needs no bound.
+
+**`@derive(Clone)` needs each field type to be `Clone`.** This is the rule of every other derive (*Generic Type Bound Inference*, *Error Reporting*). A field type that is not `Clone` is `NonDerivableTrait` (E1401) at the declaration. On a generic type, a field that holds a value of a type parameter adds a `Clone` bound to that parameter. A call of `clone` on a type that is not `Clone` is `TraitBoundNotSatisfied` (E0306). In a generic body, `B[T]` with no `T: Clone` bound is not `Clone`, so the call is E0306 at the definition, before any instance exists.
+
+```blink
+type NoClone { y: Int }
+
+@derive(Clone)
+type W { a: NoClone }                 // error[NonDerivableTrait] (E1401): `NoClone` is not `Clone`
+
+@derive(Clone)
+type L { items: List[NoClone] }       // error[NonDerivableTrait] (E1401): names `NoClone`
+
+@derive(Clone)
+type B[T] { v: T }                    // impl[T: Clone] Clone for B[T]
+
+@derive(Clone)
+type Ls[T] { xs: List[T] }            // impl[T: Clone] Clone for Ls[T]
+
+@derive(Clone)
+type H { f: fn(Int) -> Int, sb: StringBuilder, g: fn(NoClone) -> Int }   // OK
+
+fn dup[T: Clone](x: T) -> T { x.clone() }
+
+fn f[T](b: B[T]) -> B[T] {
+    b.clone()                         // error[TraitBoundNotSatisfied] (E0306): `B[T]` is `Clone` only if `T` is
+}
+
+fn g[T: Clone](b: B[T]) -> B[T] {
+    b.clone()                         // OK
+}
+
+fn main() {
+    let b = B { v: NoClone { y: 1 } }
+    let c = b.clone()                 // E0306: `B[NoClone]` is `Clone` only if `NoClone` is `Clone`
+    let d = dup(b)                    // E0306, with the same note
+    let e = b                         // OK: a bind copy needs no `Clone`
+}
+```
+
+**Diagnostic for a failed `Clone` check.** `@derive(Clone)` (E1401), a `clone` call and a `Clone` bound (E0306) report a failure in the same way as for `Eq` (*Diagnostic for a failed `Eq` check*, §3.6):
+
+- E1401 lists every field whose type is not `Clone` in one diagnostic. Each label names the field. When the field type is a built-in generic type, the label names the innermost user type that is not `Clone` and the chain to it.
+- When that user type is declared in the same package, the diagnostic has the machine-applicable fix `@derive(Clone)` on it (§8.6). When the type is from another package, the help says that only that package can derive `Clone` for it. No fix edits a type of another package.
+- The help also says to remove `Clone` from the `@derive`, because `let y = x` copies the value with no `Clone`.
+- When the failing type is a `List`, `Set` or `Map`, a note says that a bind such as `let ys = xs` shares it and needs no `Clone`.
+- No help offers a written `impl Clone` (that is E1403), and no help offers to put the value in another type. A type that holds a value that is not `Clone` is not `Clone` either.
+
+The exact wording is not normative, and tools may offer more fixes.
+
+```blink
+import vendor.shapes.{Circle}                 // `Circle` has no `Clone`
+
+type NoClone { y: Int }
+
+@derive(Clone)
+type Order {
+    id: Int
+    item: NoClone
+    lines: List[NoClone]
+    shape: Option[Circle]
+}
+```
+
+```
+error[NonDerivableTrait]: cannot derive `Clone` for `Order`
+ --> app.bl:5:9
+   |
+ 5 | @derive(Clone)
+   |         ^^^^^ cannot derive `Clone`
+   |
+ --> app.bl:8:5
+   |
+ 8 |     item: NoClone
+   |     ^^^^^^^^^^^^^ `NoClone` is not `Clone`
+   |
+ --> app.bl:9:5
+   |
+ 9 |     lines: List[NoClone]
+   |     ^^^^^^^^^^^^^^^^^^^^ `List[NoClone]` is `Clone` only if `NoClone` is `Clone`
+   |
+ --> app.bl:10:5
+   |
+10 |     shape: Option[Circle]
+   |     ^^^^^^^^^^^^^^^^^^^^^ `Option[Circle]` is `Clone` only if `Circle` is `Clone`
+   |
+   = fix: add `@derive(Clone)` above `type NoClone`
+   = help: `Circle` is declared in `vendor.shapes`; only that package can derive `Clone` for it
+   = help: or remove `Clone` from this `@derive`; `let y = x` copies an `Order` with no `Clone`
+```
+
+```blink
+type NoClone { y: Int }
+
+fn dup[T: Clone](x: T) -> T { x.clone() }
+
+fn main() {
+    let xs = [NoClone { y: 1 }]
+    let ys = dup(xs)
+}
+```
+
+```
+error[TraitBoundNotSatisfied]: `List[NoClone]` does not implement `Clone`
+ --> app.bl:7:14
+  |
+7 |     let ys = dup(xs)
+  |              ^^^^^^^ `dup` needs `T: Clone`, and `T` is `List[NoClone]`
+  |
+  = note: `List[NoClone]` is `Clone` only if `NoClone` is `Clone`
+  = note: `let ys = xs` shares the list and needs no `Clone`
+  = fix: add `@derive(Clone)` above `type NoClone`
 ```
 
 **Only `@derive(Clone)` gives a type `Clone`.** A program cannot write `impl Clone`. A written `impl Clone for T`, or a generic `impl[T] Clone for Bx[T]`, is `WrittenCloneImpl` (E1403), reported at the `impl` header. A type has `Clone` in two ways only: a built-in type has it, and `@derive(Clone)` gives it to a user type. A bind (`let y = x`), an argument pass and a return each copy a value and call no `clone`, so a written `clone` that does other work could run on some copies and not on others. The rule removes that split: every copy of a value is the same value.
@@ -8532,7 +8683,7 @@ error[WrittenCloneImpl]: `Clone` cannot be written
   = fix: remove this impl and add `@derive(Clone)` above `type Bx[T]`
 ```
 
-When the type is from another package, the user cannot add `@derive` to it. Such a type has `Clone` only when its owner derives it. The help says so, and gives two ways out: wrap the type in a type of the program, or ask the owner of the type to derive `Clone`:
+When the type is from another package, the user cannot add `@derive` to it. Such a type has `Clone` only when its owner derives it. A type of the program that holds it is not `Clone` either, because `@derive(Clone)` needs each field type to be `Clone` (*Which types are `Clone`*, above). The help says so, and gives two ways out: copy the value with `let y = x`, which needs no `Clone`, or ask the owner of the type to derive `Clone`:
 
 ```blink
 import vendor.shapes.{Circle}                 // `Circle` has no `Clone`
@@ -8541,7 +8692,10 @@ impl Clone for Circle {                       // error[WrittenCloneImpl], no fix
     fn clone(self) -> Self { Circle { r: self.r } }
 }
 
-type Mine { c: Circle }                       // the wrapper is a type of the program
+fn copy_of(c: Circle) -> Circle {
+    let d = c                                 // OK: a bind copy needs no `Clone`
+    d
+}
 ```
 
 ```
@@ -8552,7 +8706,7 @@ error[WrittenCloneImpl]: `Clone` cannot be written
   | ^^^^^^^^^^^^^^^^^^^^^ `Circle` is declared in `vendor.shapes`, and only its owner can give it `Clone`
   |
   = help: `Circle` has `Clone` only when `vendor.shapes` derives it: ask the owner to add `@derive(Clone)`
-  = help: to hold a `Circle` in a type of this program, wrap it: `type Mine { c: Circle }`
+  = help: `let d = c` copies a `Circle` with no `Clone`
 ```
 
 Deep clone is not provided in v1: no function or method makes a deep copy. `ch.send` copies the shared cells a value reaches, but only as part of the send (§4.13 *Shared cells cross a channel as copies*). A `DeepClone` trait can be added post-v1 for use cases requiring full structural independence.
@@ -9242,9 +9396,24 @@ impl Eq for Pair[A, B] where A: Eq, B: Eq {
 }
 ```
 
-The compiler inspects each field's type. If a field has type `A`, and the derived trait requires calling `.eq()` on that field, then `A: Eq` is added as a bound. Concrete types (e.g., `Int`) are checked at derive time — if `Int` doesn't implement the trait, it's an error (see Error Reporting below).
+The compiler inspects each field's type. If a field has type `A`, the derived trait needs `A` to have that trait, and `A: Eq` (for `@derive(Eq)`) is added as a bound. The bound comes from the field type, not from the code that the derive makes: a derived `clone` is a bind copy and calls no method on a field, but a field `A` still adds `A: Clone`. Concrete types (e.g., `Int`) are checked at derive time — if `Int` doesn't implement the trait, it's an error (see Error Reporting below).
 
-For `@derive(Eq)`, a container or tuple field is checked by the rule in *Container Equality* (§3.6): `items: List[Item]` derives when `Item` is `Eq`, and `E1401 NonDerivableTrait` names `Item` when it is not. A field `List[A]` adds the bound `A: Eq`.
+For `@derive(Eq)`, a container or tuple field is checked by the rule in *Container Equality* (§3.6): `items: List[Item]` derives when `Item` is `Eq`, and `E1401 NonDerivableTrait` names `Item` when it is not. A field `List[A]` adds the bound `A: Eq`. `@derive(Clone)` uses the conditions in *Which types are `Clone`* (§3.6.1) in the same way: `items: List[Item]` derives when `Item` is `Clone`, and a field `List[A]` adds the bound `A: Clone`.
+
+The inferred bounds are the fewest that make each field type have the trait. A bound is added only when a field type needs it, so a type parameter that the fields hold no value of gets no bound. While the compiler checks the fields of a type, it assumes the instance that it is making, so a field of the type's own type needs no more bound. An implementation that puts the bound on every type parameter does not meet this rule:
+
+```blink
+@derive(Clone)
+type Tag[T] { n: Int }                            // impl[T] Clone for Tag[T]: no field holds a `T`
+
+@derive(Clone)
+type Cb[T] { f: fn(T) -> Int }                    // impl[T] Clone for Cb[T]: a fn type holds no `T`
+
+@derive(Clone)
+type Tree[T] { Leaf  Node(v: T, kids: List[Tree[T]]) }   // impl[T: Clone] Clone for Tree[T]
+```
+
+`Tree[T]` needs `T: Clone` for the field `v`. The field `kids` needs `Tree[T]: Clone`, and the instance that the compiler makes gives it.
 
 ##### Supertrait Auto-Derivation
 
@@ -9292,7 +9461,7 @@ error[NonDerivableTrait]: cannot derive `Hash` for `Measurement`
   = help: remove `Hash` from @derive, or implement `Hash` manually
 ```
 
-All failing fields are reported in one pass so the developer can fix everything at once.
+All failing fields are reported in one pass so the developer can fix everything at once. For `@derive(Clone)` the help never offers to implement `Clone` manually, because no program can write `impl Clone` (E1403). It offers `@derive(Clone)` on the field type and the removal of `Clone` from the `@derive` (*Diagnostic for a failed `Clone` check*, §3.6.1).
 
 For `@derive(Debug)` specifically, the per-field check fires **`E0520 DeriveDebugFieldNoDebug`** when
 a field's type has no `debug()` to call. For a **container** field (`List[T]` / `Option[T]` /
