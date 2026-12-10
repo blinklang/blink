@@ -8004,6 +8004,7 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
             if json { for n in tc_json_refusal_notes(leaf) { notes.push(n) } }
             diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
                 "`{type_to_str(concrete)}` does not satisfy the {shown} bound on {on}{tc_bound_writer_suffix(im)}", node, help, notes)
+            if tr == "Clone" { tc_fix_last_by_derive(leaf, tr, node) }
             return 1
         }
         if tc_pipe_has(bounds, tr) != 0 {
@@ -8350,6 +8351,10 @@ fn tc_report_declared_bound(decl: Int, i: Int, args: List[Int], m: DeclaredMiss,
     diag_error_span_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
         "`{type_to_str(concrete)}` does not satisfy the {m.shown} bound on type parameter {node_name(carrier)} of {node_name(decl)}{m.has}",
         node, line, col, end_col, m.help, notes)
+    if m.trait_key == "Clone" {
+        let path = tc_trait_need(concrete, "Clone", [])
+        if path.len() > 0 { tc_fix_last_by_derive(path.get(path.len() - 1).unwrap(), "Clone", node) }
+    }
 }
 
 // A node's line, column and, when it ends on that line, end column; else 0 for the end column.
@@ -20567,26 +20572,37 @@ fn tc_check_derive_fields(tr: Str) ! TypeCheck.Resolve, Diag.Report {
         if td != -1 && tc_decl_derives(td, tr) != 0 {
             let ttid = named_type_ids.get(ti) ?? -1
             let saved_module = tc_enter_body_module(td)
-            let flds_sl = node_fields(td)
-            let mut i = 0
-            while flds_sl != -1 && i < sublist_length(flds_sl) {
-                let f = sublist_get(flds_sl, i)
-                if node_kind(f) == NodeKind.TypeVariant {
-                    let vflds_sl = node_fields(f)
-                    let mut vi = 0
-                    while vflds_sl != -1 && vi < sublist_length(vflds_sl) {
-                        tc_check_derive_field(tr, sublist_get(vflds_sl, vi), f, tc_derive_variant_field_tid(f, vi), tname)
-                        vi = vi + 1
-                    }
-                } else {
-                    tc_check_derive_field(tr, f, -1, tc_derive_struct_field_tid(ttid, f), tname)
-                }
-                i = i + 1
+            for fd in tc_derive_decl_fields(td, ttid) {
+                let (f, variant, ftid) = fd
+                tc_check_derive_field(tr, f, variant, ftid, tname)
             }
             tc_leave_body_module(saved_module)
         }
         ti = ti + 1
     }
+}
+
+// Each field of the type declared at `td`, as (field, its variant or -1, declared tid), in
+// the order written. Call it inside the declaring module, where the annotations mean what they say.
+fn tc_derive_decl_fields(td: Int, ttid: Int) -> List[(Int, Int, Int)] {
+    let mut out: List[(Int, Int, Int)] = []
+    let flds_sl = node_fields(td)
+    let mut i = 0
+    while flds_sl != -1 && i < sublist_length(flds_sl) {
+        let f = sublist_get(flds_sl, i)
+        if node_kind(f) == NodeKind.TypeVariant {
+            let vflds_sl = node_fields(f)
+            let mut vi = 0
+            while vflds_sl != -1 && vi < sublist_length(vflds_sl) {
+                out.push((sublist_get(vflds_sl, vi), f, tc_derive_variant_field_tid(f, vi)))
+                vi = vi + 1
+            }
+        } else {
+            out.push((f, -1, tc_derive_struct_field_tid(ttid, f)))
+        }
+        i = i + 1
+    }
+    out
 }
 
 // Debug is judged by what the derive writes for a field, which is narrower than the trait.
@@ -20677,7 +20693,7 @@ fn tc_check_derive_opaque_handle() ! Diag.Report {
                 if tc_derive_arg_trait(a) == "" { continue }
                 let tr = node_name(a)
                 // Clone has no written impl (E1403), so its help offers none.
-                let help = if tr == "Clone" { "remove the derive" } else { "remove the derive, or implement {tr} by hand" }
+                let help = if tc_derive_arg_trait(a) == "Clone" { "remove the derive" } else { "remove the derive, or implement {tr} by hand" }
                 diag_error_at("NonDerivableTrait", NON_DERIVABLE_TRAIT,
                     "@derive({tr}) on `{tname}`: a handle type exposes no fields, so {tr} cannot be synthesized for it",
                     a, help)
@@ -20689,9 +20705,167 @@ fn tc_check_derive_opaque_handle() ! Diag.Report {
 
 fn tc_check_derive_hash_eq_ord() ! TypeCheck.Resolve, Diag.Report {
     tc_check_derive_opaque_handle()
+    tc_check_derive_clone_fields()
     tc_check_derive_fields("Hash")
     tc_check_derive_fields("Eq")
     tc_check_derive_fields("Ord")
+}
+
+// E1401 for @derive(Clone) (§3.6.1 *Diagnostic for a failed `Clone` check*): one diagnostic
+// for each derive lists every field whose type is not `Clone`, so one edit pass fixes them all.
+fn tc_check_derive_clone_fields() ! TypeCheck.Resolve, Diag.Report {
+    let mut ti = 0
+    while ti < named_type_names.len() {
+        let tname = named_type_names.get(ti).unwrap()
+        let td = tc_decl_node_for_type(tname)
+        let ttid = named_type_ids.get(ti) ?? -1
+        // A handle type is refused whole, in tc_check_derive_opaque_handle.
+        if td != -1 && tc_decl_derives(td, "Clone") != 0 && !(ttid >= 0 && ffi_opaque_type_set.contains_key(tc_resolve(ttid))) {
+            let saved_module = tc_enter_body_module(td)
+            let mut needs: List[(Int, List[Int])] = []
+            for fd in tc_derive_decl_fields(td, ttid) {
+                let (f, _variant, ftid) = fd
+                let path = if ftid < 0 { [] } else { tc_trait_need(ftid, "Clone", []) }
+                if path.len() > 0 { needs.push((f, path)) }
+            }
+            if needs.len() > 0 { tc_report_derive_clone_fields(td, tname, needs) }
+            tc_leave_body_module(saved_module)
+        }
+        ti = ti + 1
+    }
+}
+
+fn tc_report_derive_clone_fields(td: Int, tname: Str, needs: List[(Int, List[Int])]) ! Diag.Report {
+    let mut at = td
+    for a in tc_decl_derive_args(td) {
+        if tc_derive_arg_trait(a) == "Clone" { at = a }
+    }
+    let written = if at == td { "Clone" } else { node_name(at) }
+    let file = diag_file_for_node(td)
+    let from = tc_decl_module(td)
+    let mut helps: List[Str] = []
+    let mut notes: List[Str] = []
+    // One fix can only edit the file it is reported in, so a derive the help asks of a type in
+    // this file is an edit, and every other way out stays a help.
+    let mut fix_actions: List[Str] = []
+    let mut fix_edits: List[(Int, Int, Str)] = []
+    let mut fix_decls: List[Int] = []
+    for need in needs {
+        let (_f, path) = need
+        let leaf = path.get(path.len() - 1).unwrap()
+        let help = tc_derive_leaf_help(leaf, "Clone", from)
+        let decl = tc_tid_decl_node(leaf)
+        let edit = if tc_derive_leaf_is_ours(leaf, "Clone", from) && !fix_decls.contains(decl) { tc_derive_fix_edit(leaf, "Clone", file) } else { None }
+        match edit {
+            Some(e) => {
+                fix_decls.push(decl)
+                fix_edits.push(e)
+                fix_actions.push(tc_derive_fix_action(leaf, "Clone"))
+            }
+            None => if help != "" && !helps.contains(help) && !(decl >= 0 && fix_decls.contains(decl)) { helps.push(help) }
+        }
+        let note = tc_clone_bind_note(path)
+        if note != "" && !notes.contains(note) { notes.push(note) }
+    }
+    let shown = tc_type_name_shown(tname)
+    helps.push("or remove `{written}` from this `@derive`; `let y = x` copies {tc_article_for(shown)} `{shown}` with no `Clone`")
+    let before = diag_entry_count()
+    let at_end = if at == td { 0 } else { node_col(at) + node_name(at).byte_len() }
+    diag_error_span_label_at_notes("NonDerivableTrait", NON_DERIVABLE_TRAIT, "cannot derive `Clone` for `{shown}`", at,
+        node_line(at), node_col(at), at_end, "cannot derive `Clone`", helps.join("\n"), notes)
+    if fix_edits.len() > 0 {
+        let (l0, c0, t0) = fix_edits.get(0).unwrap()
+        diag_set_last_fix_at(fix_actions.join(", and "), t0, l0, c0, l0, c0)
+        let mut k = 1
+        while k < fix_edits.len() {
+            let (lk, ck, tk) = fix_edits.get(k).unwrap()
+            diag_add_last_fix_edit(lk, ck, lk, ck, tk)
+            k = k + 1
+        }
+    }
+    for need in needs {
+        let (f, path) = need
+        let outer = path.get(0).unwrap()
+        let leaf = path.get(path.len() - 1).unwrap()
+        let label = if path.len() == 1 { "`{type_to_str(outer)}` is not `Clone`" } else { "`{type_to_str(outer)}` is `Clone` only if `{type_to_str(leaf)}` is `Clone`" }
+        diag_add_label_since(before, node_line(f), node_col(f), node_end_col(f), label)
+    }
+}
+
+// Whether `from_module` may fix a missing `tr` on `leaf` by a derive: a struct or enum of the
+// same package (§3.6.1: no fix edits a type of another package), not a handle, which exposes
+// no fields, and not one that derives `tr` already and lacks it only at an argument.
+fn tc_derive_leaf_is_ours(leaf: Int, tr: Str, from_module: Str) -> Bool ! State {
+    let k = type_kind(leaf)
+    if k != TyKind.Struct && k != TyKind.Enum { return false }
+    if ffi_opaque_type_set.contains_key(tc_resolve(leaf)) || tc_tid_base_derives(leaf, tr) { return false }
+    let decl = tc_tid_decl_node(leaf)
+    decl >= 0 && tc_same_package(tc_decl_module(decl), from_module)
+}
+
+// The help that gives `leaf` the trait `tr`, or "" when the leaf is not a struct or enum, or
+// derives `tr` and so lacks it at an argument, which another step of the chain names.
+fn tc_derive_leaf_help(leaf: Int, tr: Str, from_module: Str) -> Str ! State {
+    let k = type_kind(leaf)
+    if k != TyKind.Struct && k != TyKind.Enum { return "" }
+    let bname = tc_leaf_base_name(leaf)
+    let shown = tc_type_name_shown(bname)
+    if ffi_opaque_type_set.contains_key(tc_resolve(leaf)) {
+        return "`{shown}` is a handle type, which exposes no fields, so it can never be `{tr}`"
+    }
+    if tc_tid_base_derives(leaf, tr) { return "" }
+    let decl = tc_tid_decl_node(leaf)
+    if !tc_derive_leaf_is_ours(leaf, tr, from_module) && decl >= 0 {
+        return "`{shown}` is declared in `{tc_module_display_name(node_module(decl))}`; only that package can derive `{tr}` for it"
+    }
+    "{tc_derive_fix_imports([tr], bname)}add `@derive({tc_derive_arg_for(tr, bname)})` to `type {shown}`"
+}
+
+// A fix's action names the edit it makes: a new `@derive`, or one more name in the last one.
+fn tc_derive_fix_action(leaf: Int, tr: Str) -> Str ! State {
+    let bname = tc_leaf_base_name(leaf)
+    let arg = tc_derive_arg_for(tr, bname)
+    let shown = tc_type_name_shown(bname)
+    if tc_last_derive_ann(tc_tid_decl_node(leaf)) != -1 { "add `{arg}` to the `@derive` of `type {shown}`" } else { "add `@derive({arg})` to `type {shown}`" }
+}
+
+// The edit that derives `tr` on `leaf`, when the leaf is declared in `file`, the only file a fix
+// reported there can edit, and needs no import first.
+fn tc_derive_fix_edit(leaf: Int, tr: Str, file: Str) -> Option[(Int, Int, Str)] ! State {
+    let decl = tc_tid_decl_node(leaf)
+    let bname = tc_leaf_base_name(leaf)
+    if decl < 0 || diag_file_for_node(decl) != file || tc_derive_fix_imports([tr], bname) != "" { return None }
+    tc_derive_insert_edit(decl, tc_derive_arg_for(tr, bname), file)
+}
+
+// The machine-applicable fix of §3.6.1 on the last report at `node`: derive `tr` on `leaf`.
+fn tc_fix_last_by_derive(leaf: Int, tr: Str, node: Int) ! State {
+    if leaf < 0 || !tc_derive_leaf_is_ours(leaf, tr, nr_current_module) { return }
+    match tc_derive_fix_edit(leaf, tr, diag_file_for_node(node)) {
+        Some(e) => {
+            let (l, c, t) = e
+            diag_set_last_fix_at(tc_derive_fix_action(leaf, tr), t, l, c, l, c)
+        }
+        None => {}
+    }
+}
+
+fn tc_leaf_base_name(leaf: Int) -> Str {
+    let base = if type_kind(leaf) == TyKind.Struct { tc_struct_base_tid(leaf) } else { tc_enum_base_tid(leaf) }
+    strip_module_qualifier(tc_type_name(base))
+}
+
+// A bind gives the same value as a clone (§3.6.1 *Clone Semantics*), so code that cloned a
+// container of a type that is not `Clone` has a fix that asks no bound.
+fn tc_clone_bind_note(path: List[Int]) -> Str {
+    if path.len() < 2 { return "" }
+    let what = match type_kind(resolve_alias_tid(tc_resolve(path.get(0).unwrap()))) {
+        TyKind.List => "list"
+        TyKind.Set => "set"
+        TyKind.Map => "map"
+        _ => ""
+    }
+    if what == "" { "" } else { "a bind such as `let ys = xs` shares the {what} and needs no `Clone`" }
 }
 
 // ---------------------------------------------------------------------------
@@ -25073,32 +25247,42 @@ fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -
         Some(c) => c
         None => return false
     }
-    let lines = diag_source_lines(diag_file_for_node(im))
+    let (line, col, text) = match tc_derive_insert_edit(td, derive_arg, diag_file_for_node(im)) {
+        Some(e) => e
+        None => return false
+    }
+    let action = if tc_last_derive_ann(td) != -1 { "remove this impl and add `{derive_arg}` to the `@derive` of `type {type_head}`" } else { "remove this impl and add `@derive({derive_arg})` above `type {type_head}`" }
+    diag_set_last_fix_at(action, text, line, col, line, col)
+    diag_add_last_fix_edit(cut_line, cut_col, stop_line, stop_col, "")
+    true
+}
+
+// The insertion that adds `derive_arg` to the declaration `td` in `file`: into its last
+// `@derive`, or as a new `@derive` line above it. None when the source does not have the shape
+// the edit needs.
+fn tc_derive_insert_edit(td: Int, derive_arg: Str, file: Str) -> Option[(Int, Int, Str)] ! State {
+    let lines = diag_source_lines(file)
     let ann = tc_last_derive_ann(td)
     if ann != -1 {
         let (end_line, end_col) = tc_annotation_end(ann)
-        if end_line < 1 || end_line > lines.len() || end_col < 2 { return false }
+        if end_line < 1 || end_line > lines.len() || end_col < 2 { return None }
         let at_col = end_col - 1
         let before = lines.get(end_line - 1).unwrap().byte_slice(0, at_col - 1).trim()
         // `@derive()` and `@derive(Eq,)` take the name with no comma of their own.
         let text = if before.ends_with("(") { derive_arg } else if before.ends_with(",") { " {derive_arg}" } else if before == "" { "" } else { ", {derive_arg}" }
-        if text == "" { return false }
-        diag_set_last_fix_at("remove this impl and add `{derive_arg}` to the `@derive` of `type {type_head}`", text, end_line, at_col, end_line, at_col)
-    } else {
-        let head_line = lines.get(node_line(td) - 1) ?? ""
-        let mut indent_len = 0
-        while indent_len < node_col(td) - 1 && (head_line.byte_slice(indent_len, indent_len + 1) == " " || head_line.byte_slice(indent_len, indent_len + 1) == "\t") {
-            indent_len = indent_len + 1
-        }
-        // `pub type T` takes the annotation before `pub`; anything else before `type` is a shape
-        // this fix does not know.
-        let prefix = head_line.byte_slice(indent_len, node_col(td) - 1).trim()
-        if prefix != "" && prefix != "pub" { return false }
-        let indent = head_line.byte_slice(0, indent_len)
-        diag_set_last_fix_at("remove this impl and add `@derive({derive_arg})` above `type {type_head}`", "@derive({derive_arg})\n{indent}", node_line(td), indent_len + 1, node_line(td), indent_len + 1)
+        if text == "" { return None }
+        return Some((end_line, at_col, text))
     }
-    diag_add_last_fix_edit(cut_line, cut_col, stop_line, stop_col, "")
-    true
+    let head_line = lines.get(node_line(td) - 1) ?? ""
+    let mut indent_len = 0
+    while indent_len < node_col(td) - 1 && (head_line.byte_slice(indent_len, indent_len + 1) == " " || head_line.byte_slice(indent_len, indent_len + 1) == "\t") {
+        indent_len = indent_len + 1
+    }
+    // `pub type T` takes the annotation before `pub`; anything else before `type` is a shape
+    // this fix does not know.
+    let prefix = head_line.byte_slice(indent_len, node_col(td) - 1).trim()
+    if prefix != "" && prefix != "pub" { return None }
+    Some((node_line(td), indent_len + 1, "@derive({derive_arg})\n{head_line.byte_slice(0, indent_len)}"))
 }
 
 // Whether the impl `im` holds nothing but its `clone` method, so removing it removes no other
@@ -25151,7 +25335,7 @@ fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Dia
         let helps = if tc_decl_derives(td, "Clone") != 0 {
             "remove this impl: `{owner}` derives `Clone` for `{name}`"
         } else {
-            "`{name}` has `Clone` only when `{owner}` derives it: ask the owner to add `@derive(Clone)`\nto hold a `{name}` in a type of this program, wrap it: `type Mine \{ c: {name} \}`"
+            "`{name}` has `Clone` only when `{owner}` derives it: ask the owner to add `@derive(Clone)`\n`let y = x` copies {tc_article_for(name)} `{name}` with no `Clone`"
         }
         let _ = tc_written_clone_error(im, line, end_col, "`{name}` is declared in `{owner}`, and only its owner can give it `Clone`", helps, [])
         return
@@ -36779,7 +36963,7 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
     }
     let decl = if subject >= 0 { tc_tid_decl_node(subject) } else { -1 }
     if decl >= 0 {
-        let derived = if name == "clone" { "Clone" } else { tc_derived_method_trait(name) }
+        let derived = tc_derived_method_trait(name)
         if derived != "" && tc_decl_derives(decl, derived) != 0 && !tc_self_owner_listed(out, derived) {
             out.push(SelfMethodOwner { key: derived, sealed: false })
         }
@@ -36915,7 +37099,8 @@ fn tc_receiver_placeholder(shown: Str, tparam: Bool, subject: Int) -> Str {
 fn tc_article_for(word: Str) -> Str {
     let c = word.byte_slice(0, 1)
     let d = word.byte_slice(1, 2)
-    let letter_name = c == "F" && d >= "0" && d <= "9"
+    // A letter read by its name starts with a vowel sound: `F1`, and a one-letter name `S`.
+    let letter_name = (c == "F" && d >= "0" && d <= "9") || (word.byte_len() == 1 && "FHLMNRSX".contains(c))
     if c == "A" || c == "E" || c == "I" || c == "O" || letter_name { "an" } else { "a" }
 }
 
@@ -41567,15 +41752,18 @@ fn tc_eq_need_struct(tid: Int, visiting: List[Int]) -> List[Int] {
         None => {}
     }
     if tc_type_name_derives(strip_module_qualifier(tc_type_name(base)), "Eq") == 0 { return [tid] }
-    tc_struct_need_fields(tid, base, "Eq", visiting)
+    tc_derived_fields_need(tid, "Eq", visiting)
 }
 
-// A derived impl on a struct holds where every field, read at the instance, has the trait.
-fn tc_struct_need_fields(tid: Int, base: Int, tr: Str, visiting: List[Int]) -> List[Int] {
+// A derived impl on a struct or an enum holds where every field, read at the instance, has
+// the trait. The declaration itself was judged at its derive (E1401), so it asks nothing here.
+fn tc_derived_fields_need(tid: Int, tr: Str, visiting: List[Int]) -> List[Int] {
+    let k = type_kind(tid)
+    let base = if k == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
     if base == tid || tc_need_visited(visiting, tid) { return [] }
     let inner = tc_need_visiting(visiting, tid)
-    for slot in tc_struct_field_slots(base) {
-        let need = tc_trait_need(tc_member_tid_at_instance(tc_sfield_tid(slot), tid), tr, inner)
+    for f in tc_derived_field_tids_at(tid) {
+        let need = tc_trait_need(f, tr, inner)
         if need.len() > 0 { return eq_need_through(tid, need) }
     }
     []
@@ -41765,34 +41953,44 @@ fn tc_debug_key_kind_ok(tid0: Int) -> Bool {
     k == TyKind.Struct || k == TyKind.Typevar || k == TyKind.Unknown
 }
 
-// What a clone of `tid` needs that it lacks: `Range[T]`, `Option[T]`, `Result[T, E]` and a
-// tuple are `Clone` when each part is, since their clone copies each part by its own `clone`
-// (§3.6.1 *Clone Semantics*). A shared cell is `Clone` whatever it holds. A type parameter
-// needs `Clone` among its own bounds. A written impl is E1403 at its header, but it still
-// answers here where its own bounds hold, so its uses report no second error.
+// What a clone of `tid` needs that it lacks (§3.6.1 *Which types are `Clone`*): a type is
+// `Clone` when every value its type says it holds is. A container, a carrier, a tuple, a
+// channel, a handle and an iterator hold values of their type arguments. A derived type holds
+// its fields, read at the instance, so a phantom parameter and a `fn(T)` field ask nothing. A
+// type parameter needs `Clone` among its own bounds. A written impl is E1403 at its header,
+// but it still answers here where its own bounds hold, so its uses report no second error.
+// The match names each kind so that a new one must get its answer here.
 fn tc_clone_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     let tid = resolve_alias_tid(tc_resolve(tid0))
-    let k = type_kind(tid)
-    if k == TyKind.Typevar {
-        let traits = tc_tparam_bound_traits(type_to_str(tid))
-        if traits != "" && tc_pipe_has(traits, "Clone") == 0 { return [tid] }
-        return []
-    }
-    if k == TyKind.Struct || k == TyKind.Enum {
-        let base = if k == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
-        let bname = strip_module_qualifier(tc_type_name(base))
-        if tc_type_name_derives(bname, "Clone") != 0 { return [] }
-        return tc_hand_impl_need(tid, base, "Clone", "clone", visiting) ?? [tid]
-    }
-    let parts = if k == TyKind.Tuple { tc_tuple_elem_tids(tid) } else if k == TyKind.Range || k == TyKind.Option || k == TyKind.Result {
-        let mut ps: List[Int] = []
-        let mut i = 0
-        while i < tc_tid_child_count(tid) {
-            ps.push(tc_tid_child(tid, i))
-            i = i + 1
+    if tc_tid_is_no_info(tid) != 0 || tc_tid_has_unbound_metavar(tid) != 0 { return [] }
+    let t = ty_pool.get(tid).unwrap()
+    let parts = match t.kind {
+        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Str | TyKind.Char | TyKind.Bytes | TyKind.Void | TyKind.Never => { return [] }
+        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 | TyKind.F32 => { return [] }
+        TyKind.StringBuilder | TyKind.Fn | TyKind.Handler | TyKind.Ptr | TyKind.Template | TyKind.Unknown => { return [] }
+        // No program holds one of these as a value it could copy: an `FfiScope` lives only as
+        // the resource of its `with`, and a `Raw[Str]` folds into its template.
+        TyKind.Effect | TyKind.TraitContext | TyKind.FfiScope | TyKind.Raw => { return [tid] }
+        TyKind.Typevar => {
+            // By binder, not by name: a `where` frame shadows the binder's frame of the same
+            // name, and a method's own `T` shadows its impl's `T`.
+            if tc_typevar_binds_here(tid) != 0 {
+                if tc_typevar_holds(tid, "Clone") { return [] }
+                return [tid]
+            }
+            let traits = tc_tparam_bound_traits(type_to_str(tid))
+            if traits != "" && tc_pipe_has(traits, "Clone") == 0 { return [tid] }
+            return []
         }
-        ps
-    } else { [] }
+        TyKind.Struct | TyKind.Enum => {
+            if tc_tid_base_derives(tid, "Clone") { return tc_derived_fields_need(tid, "Clone", visiting) }
+            let base = if t.kind == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
+            return tc_hand_impl_need(tid, base, "Clone", "clone", visiting) ?? [tid]
+        }
+        TyKind.List | TyKind.Set | TyKind.Option | TyKind.Range | TyKind.Channel | TyKind.Handle | TyKind.Iterator => [t.inner1]
+        TyKind.Map | TyKind.Result => [t.inner1, t.inner2]
+        TyKind.Tuple => tc_tuple_elem_tids(tid)
+    }
     for p in parts {
         let inner = tc_clone_need(p, visiting)
         if inner.len() > 0 { return eq_need_through(tid, inner) }
@@ -41814,7 +42012,23 @@ fn tc_builtin_kind_owns(k: TyKind, id: StdTraitMethod) -> Bool {
     if k == TyKind.Struct || k == TyKind.Enum || k == TyKind.Typevar || k == TyKind.Unknown { return false }
     // The spec gives F32 no Hash (§3.6 *Float keys*).
     if k == TyKind.F32 { return id != StdTraitMethod.Hash }
+    // Every built-in value type is `Clone` (§3.6.1 *Which types are `Clone`*).
+    if id == StdTraitMethod.Clone { return tc_kind_is_builtin_value(k) }
     tc_kind_has_std_traits(k)
+}
+
+// A built-in kind a program can hold as a value. The match names each kind so that a new one
+// must get its answer here.
+fn tc_kind_is_builtin_value(k: TyKind) -> Bool {
+    match k {
+        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Str | TyKind.Char | TyKind.Bytes | TyKind.Void | TyKind.Never => true
+        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 | TyKind.F32 => true
+        TyKind.StringBuilder | TyKind.Fn | TyKind.Handler | TyKind.Ptr | TyKind.Template => true
+        TyKind.List | TyKind.Set | TyKind.Map | TyKind.Option | TyKind.Result | TyKind.Range | TyKind.Tuple => true
+        TyKind.Channel | TyKind.Handle | TyKind.Iterator => true
+        TyKind.Struct | TyKind.Enum | TyKind.Typevar | TyKind.Unknown => false
+        TyKind.Effect | TyKind.TraitContext | TyKind.FfiScope | TyKind.Raw => false
+    }
 }
 
 fn tc_kind_has_std_traits(k: TyKind) -> Bool {
@@ -41831,7 +42045,6 @@ fn tc_std_trait_unbuilt(tid0: Int, tr: Str) -> Option[Str] {
     if tc_tid_is_no_info(tid) != 0 { return None }
     match tr {
         "Debug" => tc_debug_unbuilt(tid)
-        "Clone" => tc_clone_unbuilt(tid)
         "Ord" => tc_ord_unbuilt(tid)
         _ => None
     }
@@ -41900,34 +42113,6 @@ fn tc_debug_fields_unbuilt(tid: Int) -> Option[Str] {
     for declared in tc_declared_field_tids(tid) {
         if !tc_tid_holds_typevar(declared) { continue }
         match tc_debug_unbuilt_in(tc_member_tid_at_instance(declared, tid)) {
-            Some(why) => { return Some(why) }
-            None => {}
-        }
-    }
-    None
-}
-
-// Every clone is the value itself (§3.6.1 *Clone Semantics*), so a clone is built wherever
-// each part's copy is. A Bytes is a value whose copy is not built: a bind of one shares its
-// bytes. A type parameter is judged at each instance, where the bound check of the call
-// refuses a Bytes.
-fn tc_clone_unbuilt(tid0: Int) -> Option[Str] {
-    let tid = resolve_alias_tid(tc_resolve(tid0))
-    if tc_tid_is_no_info(tid) != 0 { return None }
-    let k = type_kind(tid)
-    if k == TyKind.Bytes { return Some("copy a Bytes") }
-    if k == TyKind.Range { return tc_clone_unbuilt(tc_tid_child(tid, 0)) }
-    let parts = if k == TyKind.Tuple { tc_tuple_elem_tids(tid) } else if k == TyKind.Option || k == TyKind.Result {
-        let mut ps: List[Int] = []
-        let mut i = 0
-        while i < tc_tid_child_count(tid) {
-            ps.push(tc_tid_child(tid, i))
-            i = i + 1
-        }
-        ps
-    } else { [] }
-    for p in parts {
-        match tc_clone_unbuilt(p) {
             Some(why) => { return Some(why) }
             None => {}
         }
@@ -42650,8 +42835,7 @@ fn tc_not_built_text(subject: Str, at: Str, why: Str) -> Str {
 fn tc_std_trait_unbuilt_help(id: StdTraitMethod) -> Str {
     match id {
         StdTraitMethod.Debug => "build the text from the parts of the value whose `debug` is built"
-        StdTraitMethod.Clone => "build the copy from the parts of the value"
-        StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp | StdTraitMethod.Display => "compare one part of the value at a time"
+        StdTraitMethod.Clone | StdTraitMethod.Hash | StdTraitMethod.Eq | StdTraitMethod.Ne | StdTraitMethod.Cmp | StdTraitMethod.Display => "compare one part of the value at a time"
     }
 }
 
@@ -43088,7 +43272,8 @@ fn tc_trait_need_fixes(leaf: Int, ask: TcAsk) -> List[Str] {
             if imp != "" { lines.push(imp) }
             lines.push("write `impl {tc_core_name_in(tr, nr_current_module)} for {type_to_str(leaf)}`")
         } else if tc_type_name_derives(bname, tr) == 0 {
-            lines.push("{tc_derive_fix_imports([tr], bname)}add `@derive({tc_derive_arg_for(tr, bname)})` to `type {tc_type_name_shown(bname)}`")
+            let help = tc_derive_leaf_help(leaf, tr, nr_current_module)
+            if help != "" { lines.push(help) }
         }
     }
     if k == TyKind.Typevar {
@@ -43266,6 +43451,7 @@ fn derived_from_json_err_tid() -> Int ! State {
 // The derivable trait whose derive writes `method`, or "".
 fn tc_derived_method_trait(method: Str) -> Str {
     match method {
+        "clone" => "Clone"
         "eq" => "Eq"
         "cmp" => "Ord"
         "hash" => "Hash"
@@ -43338,6 +43524,10 @@ fn tc_trait_need_notes(path: List[Int], tr: Str) -> List[Str] {
         notes.push(tc_trait_need_step(outer, inner, asked))
         asked = tc_step_asks(outer, inner, asked)
         i = i + 1
+    }
+    if tr == "Clone" {
+        let note = tc_clone_bind_note(path)
+        if note != "" { notes.push(note) }
     }
     notes
 }
@@ -43418,6 +43608,13 @@ fn reject_ord_less_operands(lt: Int, rt: Int, node: Int) -> Int ! TypeCheck.Repo
 fn tc_report_need_at(path: List[Int], tr: Str, node: Int, help: Str, notes: List[Str]) ! Diag.Report {
     let msg = "`{type_to_str(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown(tr)}`"
     if tc_report_need_as_obligation(path, tr, node, msg, help, notes) { return }
+    // A `clone` call asks the bound `Self: Clone` (§3.6.1 *Diagnostic for a failed `Clone`
+    // check*); an operator such as `==` reports a type error.
+    if tr == "Clone" {
+        diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, help, notes)
+        tc_fix_last_by_derive(path.get(path.len() - 1).unwrap(), tr, node)
+        return
+    }
     diag_error_at_notes("TypeError", TYPE_ERROR, msg, node, help, notes)
 }
 
@@ -43488,7 +43685,7 @@ fn tc_ord_need(tid0: Int, visiting: List[Int]) -> List[Int] {
             None => {}
         }
         if tc_type_name_derives(strip_module_qualifier(tc_type_name(base)), "Ord") == 0 { return [tid] }
-        return tc_struct_need_fields(tid, base, "Ord", visiting)
+        return tc_derived_fields_need(tid, "Ord", visiting)
     }
     if k == TyKind.Enum {
         let base = tc_enum_base_tid(tid)
