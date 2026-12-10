@@ -24578,17 +24578,17 @@ fn tc_last_derive_ann(td: Int) -> Int {
     last
 }
 
-// Sets the fix of the newest diagnostic: remove the impl `im` (its lines, and one blank line
-// after it), and give `td` Clone by @derive. Returns false, and sets nothing, when the
-// source does not have the shape the edits need.
-fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -> Bool ! State {
+// The span that removing the impl `im` cuts: its lines, its doc comment and annotations, and
+// one blank line after it, as (line, col, end_line, end_col). None when the source does not
+// have the shape whole-line cuts need.
+fn tc_written_clone_cut(im: Int) -> Option[(Int, Int, Int, Int)] ! State {
     let file = diag_file_for_node(im)
     let lines = diag_source_lines(file)
     let last = node_end_line(im)
-    if last < 1 || last > lines.len() { return false }
+    if last < 1 || last > lines.len() { return None }
     // The impl's closing brace must end its line, or deleting whole lines would drop code.
-    if lines.get(last - 1).unwrap().trim() != "}" { return false }
-    if lines.get(node_line(im) - 1).unwrap().byte_slice(0, node_col(im) - 1).trim() != "" { return false }
+    if lines.get(last - 1).unwrap().trim() != "}" { return None }
+    if lines.get(node_line(im) - 1).unwrap().byte_slice(0, node_col(im) - 1).trim() != "" { return None }
     // The doc comment and the annotations of the impl go with it: left behind, they would
     // attach to the next item.
     let mut first = node_line(im)
@@ -24596,23 +24596,38 @@ fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -
     if first > 1 {
         let above = lines.get(first - 2).unwrap().trim()
         // The tail of an annotation that spans lines: its head cannot be told apart here.
-        if above.starts_with(")") || above.ends_with(",") || above.ends_with("(") { return false }
+        if above.starts_with(")") || above.ends_with(",") || above.ends_with("(") { return None }
     }
     let mut stop = last + 1
     if stop < lines.len() && lines.get(stop - 1).unwrap().trim() == "" { stop = stop + 1 }
     // An impl that ends the file has no line after it: the cut starts at the end of the line
     // before it instead.
-    let (cut_line, cut_col, stop_line, stop_col) = if stop <= lines.len() {
-        (first, 1, stop, 1)
-    } else if first > 1 {
-        (first - 1, lines.get(first - 2).unwrap().byte_len() + 1, last, lines.get(last - 1).unwrap().byte_len() + 1)
-    } else {
-        return false
+    if stop <= lines.len() { return Some((first, 1, stop, 1)) }
+    if first == 1 { return None }
+    Some((first - 1, lines.get(first - 2).unwrap().byte_len() + 1, last, lines.get(last - 1).unwrap().byte_len() + 1))
+}
+
+// Sets the fix of the newest diagnostic to remove the impl `im` and nothing more. Returns
+// false, and sets nothing, when the source does not have the shape the cut needs.
+fn tc_set_written_clone_removal(im: Int, action: Str) -> Bool ! State {
+    match tc_written_clone_cut(im) {
+        Some((cut_line, cut_col, stop_line, stop_col)) => {
+            diag_set_last_fix_at(action, "", cut_line, cut_col, stop_line, stop_col)
+            true
+        }
+        None => false
     }
-    if tc_decl_derives(td, "Clone") != 0 {
-        diag_set_last_fix_at("remove this impl: `{type_head}` derives `Clone`", "", cut_line, cut_col, stop_line, stop_col)
-        return true
+}
+
+// Sets the fix of the newest diagnostic: remove the impl `im`, and give `td` Clone by @derive.
+// `td` is in the impl's file. Returns false, and sets nothing, when the source does not have
+// the shape the edits need.
+fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -> Bool ! State {
+    let (cut_line, cut_col, stop_line, stop_col) = match tc_written_clone_cut(im) {
+        Some(c) => c
+        None => return false
     }
+    let lines = diag_source_lines(diag_file_for_node(im))
     let ann = tc_last_derive_ann(td)
     if ann != -1 {
         let (end_line, end_col) = tc_annotation_end(ann)
@@ -24640,12 +24655,26 @@ fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -
     true
 }
 
+// Whether the impl `im` holds nothing but its `clone` method, so removing it removes no other
+// item a program could call.
+fn tc_impl_holds_only_clone(im: Int) -> Bool {
+    let methods = node_methods(im)
+    methods != -1 && sublist_length(methods) == 1 && node_name(sublist_get(methods, 0)) == "clone"
+}
+
+// E1403 at the header of the impl `im`, which spans `line` up to `end_col`. Returns false when
+// the diagnostic was dropped, so that no fix or help lands on the one before it.
+fn tc_written_clone_error(im: Int, line: Int, end_col: Int, label: Str, help: Str, notes: List[Str]) -> Bool ! State, Diag.Report {
+    let before = diag_entries.len()
+    diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, "`Clone` cannot be written", im, line, node_col(im), end_col, label, help, notes)
+    diag_entries.len() != before
+}
+
 // E1403 at the header of a written `impl Clone` (sections/03_types.md §3.6.1). A body that
-// only copies the value, on a type of this file, gets a fix that derives Clone instead; a
-// type of another module gets help that names its owner.
+// only copies the value gets a fix that derives Clone instead, when the type is in the impl's
+// file; a type of another package gets help that names its owner.
 fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let name = node_name(im)
-    let msg = "`Clone` cannot be written"
     let line = node_line(im)
     let header = diag_source_line(diag_file_for_node(im), line)
     let mut end_col = (header.byte_index_of("\{", node_col(im) - 1) ?? 0) + 1
@@ -24657,42 +24686,52 @@ fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Dia
     let meant = tc_compiler_known_type_meant(name, -1)
     tc_leave_body_module(saved)
     if meant != "" {
-        let shown = tc_type_name_shown(meant)
-        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, "`{shown}` is a built-in type, and only the compiler gives it `Clone`", "remove this impl: a built-in type has `Clone` when its values can be copied", [])
+        let label = "`{tc_type_name_shown(meant)}` is a built-in type and already has `Clone`"
+        let removal = "remove this impl; `x.clone()` already gives the same value as `let y = x`"
+        if !tc_written_clone_error(im, line, end_col, label, "", []) { return }
+        // A clone never runs a written body, so removing an impl that holds only `clone`
+        // changes no program.
+        if tc_impl_holds_only_clone(im) && tc_set_written_clone_removal(im, removal) { return }
+        diag_add_help_line(diag_entries.len() - 1, removal)
         return
     }
     let td = tc_impl_owner_decl(im)
     // A receiver that names no type is its own error already.
     if td < 0 { return }
     let type_head = tc_written_clone_type_head(td, name)
-    if diag_file_for_node(td) != diag_file_for_node(im) {
+    // Another package's owner alone can add @derive; a file of this package can be edited.
+    if !tc_same_package(tc_decl_module(td), tc_decl_module(im)) {
         let owner = tc_module_display_name(node_module(td))
         let helps = if tc_decl_derives(td, "Clone") != 0 {
             "remove this impl: `{owner}` derives `Clone` for `{name}`"
         } else {
             "`{name}` has `Clone` only when `{owner}` derives it: ask the owner to add `@derive(Clone)`\nto hold a `{name}` in a type of this program, wrap it: `type Mine \{ c: {name} \}`"
         }
-        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, "`{name}` is declared in `{owner}`, and only its owner can give it `Clone`", helps, [])
+        let _ = tc_written_clone_error(im, line, end_col, "`{name}` is declared in `{owner}`, and only its owner can give it `Clone`", helps, [])
         return
     }
     let label = "`clone` gives the same value as `let y = x`, so a written body cannot add work"
     let derive_arg = tc_derive_arg_for("Clone", name)
     let imp = tc_derive_fix_imports(["Clone"], name)
-    if node_value(td) == -1 && imp == "" && tc_written_clone_copies(im, td) {
-        let before = diag_entries.len()
-        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, label, "", [])
-        // A dropped diagnostic must not lend its fix or help to the one before it.
-        if diag_entries.len() == before { return }
-        if tc_set_written_clone_fix(im, td, derive_arg, type_head) { return }
-    } else {
-        let note = "every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there"
-        let derive_help = if imp == "" { "for a plain copy, derive it: `@derive({derive_arg})` on `{name}`" } else { "for a plain copy, derive it: `{imp.trim()}`, then `@derive({derive_arg})` on `{name}`" }
-        let helps = "for a copy that does more work, write a method with its own name: `fn dup(self) -> {type_head}`\n{derive_help}"
-        diag_error_span_label_at_notes("WrittenCloneImpl", WRITTEN_CLONE_IMPL, msg, im, line, node_col(im), end_col, label, helps, [note])
+    let derived = tc_decl_derives(td, "Clone") != 0
+    let same_file = diag_file_for_node(td) == diag_file_for_node(im)
+    // A fix edits only the diagnostic's file, so a type in another file of the package gets
+    // its derive from help.
+    let where_ = if same_file { "on `{name}`" } else { "on `type {type_head}` in `{tc_module_display_name(node_module(td))}`" }
+    let plain_help = if derived { "for a plain copy, remove this impl: `{type_head}` derives `Clone`" } else { "for a plain copy, derive it: `@derive({derive_arg})` {where_}, and remove this impl" }
+    let copies = node_value(td) == -1 && imp == "" && tc_written_clone_copies(im, td)
+    if copies && (same_file || derived) {
+        if !tc_written_clone_error(im, line, end_col, label, "", []) { return }
+        if derived && tc_set_written_clone_removal(im, "remove this impl: `{type_head}` derives `Clone`") { return }
+        if !derived && tc_set_written_clone_fix(im, td, derive_arg, type_head) { return }
+        // The copy body whose source a fix cannot edit keeps the plain-copy help.
+        diag_add_help_line(diag_entries.len() - 1, plain_help)
         return
     }
-    // The copy body whose source a fix cannot edit keeps the plain-copy help.
-    diag_add_help_line(diag_entries.len() - 1, "for a plain copy, derive it: `@derive({derive_arg})` on `{name}`, and remove this impl")
+    let note = "every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there"
+    let derive_help = if derived || copies { plain_help } else if imp == "" { "for a plain copy, derive it: `@derive({derive_arg})` {where_}" } else { "for a plain copy, derive it: `{imp.trim()}`, then `@derive({derive_arg})` {where_}" }
+    let helps = "for a copy that does more work, write a method with its own name: `fn dup(self) -> {type_head}`\n{derive_help}"
+    let _ = tc_written_clone_error(im, line, end_col, label, helps, if copies { [] } else { [note] })
 }
 
 // Each impl is checked in its own module, where its type names mean what that module declares.
