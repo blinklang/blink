@@ -630,3 +630,67 @@ test "a method call of a user trait on a builtin receiver owes the impl the stat
         expect_runs("put_on_str_where_and_bound", "{trait_src}{PUT_ON_STR}{on_str2}{wp}{bound}{main}", "5 32 5"),
     ])
 }
+
+// `name`.bl is refused with exactly `n` errors, each `code`, and the output has each of `says`.
+fn expect_errors(name: Str, src: Str, code: Str, n: Int, says: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if out.split("error[").len() != n + 1 { problems.push("{name}: want exactly {n} errors") }
+    if out.split("error[{code}]").len() != n + 1 { problems.push("{name}: want each error to be {code}") }
+    for s in says {
+        if !out.contains(s) { problems.push("{name}: want the text `{s}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+let NEEDS_DEBUG = "fn g[U: Debug](u: U) -> Str \{ u.debug() }\n"
+
+test "a bound at a call and a need in the body of one binder and trait report once, at the first" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let call_first = "{NEEDS_DEBUG}fn f[T](xs: List[T]) -> Str \{ \"\{g(xs)}\{xs.debug()}\" }\n{MAIN_X}"
+    let need_first = "{NEEDS_DEBUG}fn f[T](xs: List[T]) -> Str \{ \"\{xs.debug()}\{g(xs)}\" }\n{MAIN_X}"
+    let bare_call_first = "{NEEDS_DEBUG}fn f[T](x: T, xs: List[T]) -> Str \{ \"\{g(x)}\{xs.debug()}\" }\n{MAIN_X}"
+    let bare_need_first = "{NEEDS_DEBUG}fn f[T](x: T, xs: List[T]) -> Str \{ \"\{xs.debug()}\{g(x)}\" }\n{MAIN_X}"
+    let sh_src = "trait Sh \{ fn sh(self) -> Str }\ntype Bx[T] \{ v: T }\nimpl[T: Sh] Sh for Bx[T] \{ fn sh(self) -> Str \{ self.v.sh() } }\nfn g[U: Sh](u: U) -> Str \{ u.sh() }\n"
+    report([
+        expect_one_error("call_then_need", call_first, "TraitBoundNotSatisfied", "2:33", "does not satisfy the Debug bound on type parameter U"),
+        expect_one_error("call_then_need_help", call_first, "TraitBoundNotSatisfied", "2:33", "help: add the bound `[T: Debug]`"),
+        expect_one_error("need_then_call", need_first, "TraitBoundNotSatisfied", "2:33", "`List[T]` does not implement `Debug`"),
+        expect_one_error("need_then_call_help", need_first, "TraitBoundNotSatisfied", "2:33", "help: add the bound `[T: Debug]`"),
+        expect_one_error("bare_call_then_need", bare_call_first, "TraitBoundNotSatisfied", "2:39", "`T` does not satisfy the Debug bound on type parameter U of g"),
+        expect_one_error("need_then_bare_call", bare_need_first, "TraitBoundNotSatisfied", "2:39", "`List[T]` does not implement `Debug`"),
+        expect_one_error("user_trait_call_then_use", "{sh_src}fn f[T](xs: Bx[T]) -> Str \{ \"\{g(xs)}\{xs.sh()}\" }\n{MAIN_X}", "TraitBoundNotSatisfied", "5:31", "`[T: Sh]`"),
+        expect_one_error("user_trait_use_then_call", "{sh_src}fn f[T](xs: Bx[T]) -> Str \{ \"\{xs.sh()}\{g(xs)}\" }\n{MAIN_X}", "TraitBoundNotSatisfied", "5:31", "`[T: Sh]`"),
+    ])
+}
+
+let DB_DG = "type Db[T] \{ v: T }\nimpl[T: Debug] Debug for Db[T] \{ fn debug(self) -> Str \{ self.v.debug() } }\n@derive(Debug)\ntype Dg[T] \{ v: T }\n"
+
+test "a bound of a written impl and a need of a derived impl of one binder and trait report once, at the first" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let written_first = "{DB_DG}fn f[T](a: Db[T], b: Dg[T]) -> Str \{ \"\{a.debug()}\{b.debug()}\" }\n{MAIN_X}"
+    let derived_first = "{DB_DG}fn f[T](a: Db[T], b: Dg[T]) -> Str \{ \"\{b.debug()}\{a.debug()}\" }\n{MAIN_X}"
+    let nested_first = "{DB_DG}fn f[T](a: Db[List[T]], b: Dg[T]) -> Str \{ \"\{a.debug()}\{b.debug()}\" }\n{MAIN_X}"
+    report([
+        expect_one_error("written_then_derived", written_first, "TraitBoundNotSatisfied", "5:40", "on type parameter T of `Db`'s impl of Debug"),
+        expect_one_error("written_then_derived_help", written_first, "TraitBoundNotSatisfied", "5:40", "`[T: Debug]`"),
+        expect_one_error("derived_then_written", derived_first, "TraitBoundNotSatisfied", "5:40", "`Dg[T]` does not implement `Debug`"),
+        expect_one_error("nested_written_then_derived", nested_first, "TraitBoundNotSatisfied", "5:46", "`List[T]` does not satisfy the Debug bound on type parameter T of `Db`'s impl of Debug"),
+        expect_one_error("nested_written_then_derived_help", nested_first, "TraitBoundNotSatisfied", "5:46", "help: add the bound `[T: Debug]`"),
+    ])
+}
+
+test "a bound at a call and a need in the body report apart for two binders or two traits" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let two_binders = "{NEEDS_DEBUG}fn f[T, V](xs: List[T], ys: List[V]) -> Str \{ \"\{g(xs)}\{ys.debug()}\" }\n{MAIN_X}"
+    let two_traits = "{NEEDS_DEBUG}fn f[T](xs: List[T]) -> Bool \{ g(xs) == \"\" && xs == xs }\n{MAIN_X}"
+    report([
+        expect_errors("two_binders", two_binders, "TraitBoundNotSatisfied", 2, ["`[T: Debug]`", "`[V: Debug]`"]),
+        expect_errors("two_traits", two_traits, "TraitBoundNotSatisfied", 2, ["`[T: Debug]`", "`[T: Eq]`"]),
+    ])
+}

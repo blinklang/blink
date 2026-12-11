@@ -31,7 +31,7 @@ import diagnostics.{
     Diag, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
     diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_set_span_since, diag_add_notes_since, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
-    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
+    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, NOT_A_WARNING_NAME, diag_source_line, diag_errors_in_lines, diag_errors_in_lines_before,
     UNDECLARED_MODULE_STATE, SPAWN_TOUCHES_MODULE_STATE,
@@ -1712,7 +1712,8 @@ fn tc_type_satisfies_trait(tname: Str, sname: Str, impls_sl: Int) -> Int {
 }
 
 // A bound that an impl must write on its type parameter `tv` to show a supertrait.
-type SuperBinderMiss { tv: Int, tr: Str }
+// `text` is the trait at its arguments, as the body's reports key it (tc_obligation_key).
+type SuperBinderMiss { tv: Int, tr: Str, text: Str }
 
 // What impl `im` lacks to show a supertrait under its own bounds. `misses` are the bounds to
 // write on its type parameters. Else `help` is non-empty when no bound on a type parameter
@@ -1800,7 +1801,7 @@ fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Re
             let mut missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
             while missed >= 0 {
                 let t = tc_bound_trait(missed)
-                shown.misses.push(SuperBinderMiss { tv: tid, tr: t })
+                shown.misses.push(SuperBinderMiss { tv: tid, tr: t, text: tc_missed_bound_text(missed, binders, -1, binds) })
                 shown.notes.push("the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(t)}`")
                 held = tc_pipe_add(held, t)
                 missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
@@ -1837,7 +1838,7 @@ fn tc_super_need_shown(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Resolve,
             if m.tv == leaf && m.tr == ask.tr { repeat = true }
         }
         if repeat { break }
-        shown.misses.push(SuperBinderMiss { tv: leaf, tr: ask.tr })
+        shown.misses.push(SuperBinderMiss { tv: leaf, tr: ask.tr, text: ask.text })
         let traits = tc_pipe_merge(tc_typevar_held_traits(leaf), tc_trait_guarantee_set(ask.tr))
         tc_tp_frames.push(TpFrame { name: type_to_str(leaf), binder: tc_tid_binder(leaf), bounds_node: NO_BINDER_NODE, traits: traits, methods: "|" })
     }
@@ -1924,7 +1925,7 @@ fn tc_report_super_unshown(im: Int, trait_name: Str, sname: Str, recv_s: Str, sh
     for m in shown.misses {
         let binder = tc_tid_binder(m.tv)
         for a in adds {
-            if a.tp == binder { tc_calls.body_obligations_reported.insert("{binder}|{tc_trait_shown(m.tr)}") }
+            if a.tp == binder && m.text != "" { tc_calls.body_obligations_reported.insert(tc_obligation_key(binder, m.text), -1) }
         }
     }
 }
@@ -4520,11 +4521,10 @@ type CallFacts {
     // trait for `Self`: one report each.
     key_binders_reported: Map[Str, Bool]
     bound_fix_binders: Set[Int]
-    // The obligations of a generic body that no bound proves, by binder node and trait: one
-    // report each, at the first occurrence.
-    body_obligations_reported: Set[Str]
-    // "{binder}|{trait}" for each bound an E0911 report asked an impl to write. A use in the
-    // impl's own body that needs that bound is the same fault, so it gets no report of its own.
+    // The obligations of a generic body that no bound proves, by tc_obligation_key: the entry
+    // of the one report, first in source order, or -1 for a bound an E0911 asked the impl to
+    // write, as a use in the impl's own body that needs it is the same fault.
+    body_obligations_reported: Map[Str, Int]
     // Each template literal a callee's open `Template[C]` gave a context metavar, as that
     // metavar and the literal, at the same index: an unsolved context is reported at the
     // literal (§3b.5).
@@ -4627,7 +4627,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -6204,15 +6204,21 @@ fn tc_rigid_typevar_misses_bounds(tid0: Int, carrier: Int, decl: Int, outer_sl: 
     let missed = tc_first_unheld_bound(tid, carrier, held, outer_sl, own_sl, binds)
     if missed >= 0 {
         // The help gives the bound at the call's types, so it can be written as it stands.
-        let args_sl = node_elements(missed)
-        let n = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
-        let want = if n > 0 { tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds) } else { [] }
-        let shown = tc_trait_shown(tc_bound_trait(missed))
-        let text = if n > 0 && want.len() == n { tc_trait_at_text(shown, want) } else { shown }
-        tc_report_held_misses_bound(tid, carrier, missed, text, decl, node, tc_pipe_joined(held) != "")
+        tc_report_held_misses_bound(tid, carrier, missed, tc_missed_bound_text(missed, outer_sl, own_sl, binds), decl, node, tc_pipe_joined(held) != "")
         return true
     }
     tc_check_held_meets_bound_args(tid, binder, carrier, decl, outer_sl, own_sl, binds, node)
+}
+
+// The bound `bnode` as text at the call's types (`Conv[K2]`), or "" when its arguments do not
+// all read there: the bare trait would name every argument list at once.
+fn tc_missed_bound_text(bnode: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let args_sl = node_elements(bnode)
+    let n = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
+    let shown = tc_trait_shown(tc_bound_trait(bnode))
+    if n == 0 { return shown }
+    let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
+    if want.len() == n { tc_trait_at_text(shown, want) } else { "" }
 }
 
 // The bounds of `carrier` that name trait arguments, read at the call's types, against the
@@ -6268,7 +6274,7 @@ fn tc_mirror_where_proves(tid: Int, tr: Str, want: List[Int]) -> Bool ! TypeChec
 // The message, note and help take the shape that section 3 gives an E0306 on a declared bound.
 // The note gives no column: a bound node carries the column of the token after it.
 // The callee is named because its parameter may have the same name as the one passed.
-fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, shown: Str, decl: Int, node: Int, help_add: Bool) ! TypeCheck.Resolve, Diag.Report {
+fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, at_call: Str, decl: Int, node: Int, help_add: Bool) ! TypeCheck.Resolve, Diag.Report {
     let by_impl = decl >= 0 && node_kind(decl) == NodeKind.ImplBlock
     let p = node_name(carrier)
     if tc_bound_trait(bnode) == "Display" {
@@ -6279,15 +6285,19 @@ fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, shown: Str, d
         tc_report_missing_display(at, tid, tid, if by_impl { "" } else { tc_bound_sink_name(decl) }, dnotes)
         return
     }
-    // An E0911 on the impl around this body names the bound already.
-    if tc_calls.body_obligations_reported.contains("{tc_tid_binder(tid)}|{tc_trait_shown(tc_bound_trait(bnode))}") { return }
+    // An E0911 on the impl around this body, or an earlier report in it, names the bound already.
+    // A bound whose arguments do not read at the call has no key: it names no one obligation.
+    let key = if at_call == "" { "" } else { tc_obligation_key(tc_tid_binder(tid), at_call) }
+    let shown = if at_call == "" { tc_trait_shown(tc_bound_trait(bnode)) } else { at_call }
     let callee = if by_impl { tc_bound_writer_suffix(decl) } else if decl >= 0 { " of {tc_decl_shown_name(decl)}" } else { "" }
     let t = type_to_str(tid)
     let help = tc_add_bound_help(tid, t, shown, help_add, "pass it to a function that needs {shown}")
     let mut notes: List[Str] = []
     if decl >= 0 { notes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: {tc_bound_written(bnode)}` at {diag_file_for_node(carrier)}:{node_line(bnode)}") }
-    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
-        "`{t}` does not satisfy the {shown} bound on {tc_bound_subject_words(carrier)}{callee}: `{t}` has no {shown} bound", node, help, notes)
+    tc_once_per_obligation(key, node, fn() {
+        diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
+            "`{t}` does not satisfy the {shown} bound on {tc_bound_subject_words(carrier)}{callee}: `{t}` has no {shown} bound", node, help, notes)
+    })
 }
 
 // The declaration that wrote a bound, as a report names it: a fn by its name, an impl by its
@@ -8349,6 +8359,10 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
         let tr = traits.get(i).unwrap()
         if tc_pipe_has(bounds, tr) != 0 && tc_type_satisfies_bound(concrete, tr) == -1 {
             let path = tc_trait_need(concrete, tr, [])
+            // A need that ends at a type parameter of the body is that binder's one report
+            // for the trait, whichever of a bound or a use comes first.
+            let key = tc_need_obligation_key(path, tr)
+            if key != "" && tc_obligation_spent(key, node) { return 1 }
             let leaf = if path.len() > 0 { path.get(path.len() - 1).unwrap() } else { -1 }
             let fixes = if leaf >= 0 { tc_trait_need_fixes(leaf, tc_need_fix_trait(path, tr)) } else { [] }
             // A type the closed JSON list refuses gets the help a derive field of it gets
@@ -8364,9 +8378,11 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
             if im >= 0 { notes.push(tc_impl_bound_note(im, carrier, shown)) }
             for n in tc_trait_need_notes(path, tr) { notes.push(n) }
             if json { for n in tc_json_refusal_notes(leaf) { notes.push(n) } }
+            let before = diag_entry_count()
             diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
                 "`{type_to_str(concrete)}` does not satisfy the {shown} bound on {on}{tc_bound_writer_suffix(im)}", node, help, notes)
             if tr == "Clone" { tc_fix_last_by_derive(leaf, tr, node) }
+            if key != "" { tc_obligation_claim(key, before) }
             return 1
         }
         if tc_pipe_has(bounds, tr) != 0 {
@@ -8691,10 +8707,13 @@ fn tc_report_declared_bound(decl: Int, i: Int, args: List[Int], m: DeclaredMiss,
     let bound = tc_written_bound_text(carrier, m.trait_key, m.shown)
     if bound != "" { notes.push(tc_bound_declared_note(tc_decl_shown_name(decl), carrier, bound)) }
     if m.display_leaf >= 0 {
-        let before = diag_entries.len()
-        tc_report_missing_display(node, concrete, m.display_leaf, node_name(decl), [])
-        diag_set_span_since(before, line, col, end_col)
-        diag_add_notes_since(before, notes)
+        // The claim is the last step, so the report it keeps has its span and notes.
+        tc_once_per_obligation(tc_display_obligation_key(m.display_leaf), node, fn() {
+            let before = diag_entries.len()
+            tc_report_missing_display_unkeyed(node, concrete, m.display_leaf, node_name(decl), [])
+            diag_set_span_since(before, line, col, end_col)
+            diag_add_notes_since(before, notes)
+        })
         return
     }
     diag_error_span_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
@@ -12676,6 +12695,20 @@ fn tc_read_line_note() -> Str {
 // value from io.read_line gets the match help in place of the `.debug()` note
 // (sections/04_effects.md §4.4.9, "Migration").
 fn tc_report_missing_display(arg: Int, t: Int, leaf: Int, sink: Str, notes: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    tc_once_per_obligation(tc_display_obligation_key(leaf), arg, fn() {
+        tc_report_missing_display_unkeyed(arg, t, leaf, sink, notes)
+    })
+}
+
+// The key of the one Display report on the type parameter `leaf` (sections/03_types.md 3.6),
+// whether a hole, a sink or a bound at a call needs it; "" for any other type.
+fn tc_display_obligation_key(leaf: Int) -> Str {
+    if type_kind(leaf) != TyKind.Typevar || tc_is_projection(leaf) || tc_tid_binder(leaf) < 0 { return "" }
+    tc_obligation_key(tc_tid_binder(leaf), "Display")
+}
+
+// The Display report itself, for a caller that keeps it as the one report of its obligation.
+fn tc_report_missing_display_unkeyed(arg: Int, t: Int, leaf: Int, sink: Str, notes: List[Str]) ! TypeCheck.Resolve, Diag.Report {
     let ts = type_to_str(t)
     let ls = type_to_str(leaf)
     let msg = "type `{ts}` does not implement `Display`"
@@ -18603,11 +18636,17 @@ fn tc_alias_reach(start: Int, edges: Map[Int, List[AliasEdge]]) -> Set[Int] {
 
 // The order that picks the alias holding the error: the path of its file, then its place in it.
 fn tc_alias_decl_before(a: Int, b: Int) -> Bool {
-    let pa = diag_normalize_path(diag_file_for_node(a))
-    let pb = diag_normalize_path(diag_file_for_node(b))
+    tc_pos_before(diag_file_for_node(a), node_line(a), node_col(a), diag_file_for_node(b), node_line(b), node_col(b))
+}
+
+// Source order across files: the path of the file, then the place in it. Strict, so a place is
+// not before itself.
+fn tc_pos_before(fa: Str, la: Int, ca: Int, fb: Str, lb: Int, cb: Int) -> Bool {
+    let pa = diag_normalize_path(fa)
+    let pb = diag_normalize_path(fb)
     if pa != pb { return pa < pb }
-    if node_line(a) != node_line(b) { return node_line(a) < node_line(b) }
-    node_col(a) < node_col(b)
+    if la != lb { return la < lb }
+    ca < cb
 }
 
 // E0327 (§3.4): one error for each strongly connected component of aliases that has a cycle.
@@ -43321,7 +43360,12 @@ fn tc_report_tparam_not_bound_by(node: Int, t: Int, tr_shown: Str, method: Str) 
         diag_error_at("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, tc_projection_refusal(t, "it does not implement `{tr_shown}`"), node, tc_projection_use_help(tv_name, "call `{tr_shown}.{method}`"))
         return
     }
-    diag_error_at("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, "type parameter `{tv_name}` is not bound by trait `{tr_shown}`, so `{tr_shown}.{method}` is not available on it", node, "add the bound: `{tv_name}: {tr_shown}`")
+    // A generic trait named with no arguments names no one obligation, so it has no key.
+    let one = tr_shown.contains("[") || tc_trait_tparam_count(tr_shown) <= 0
+    let key = if one && tc_tid_binder(t) >= 0 { tc_obligation_key(tc_tid_binder(t), tr_shown) } else { "" }
+    tc_once_per_obligation(key, node, fn() {
+        diag_error_at("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, "type parameter `{tv_name}` is not bound by trait `{tr_shown}`, so `{tr_shown}.{method}` is not available on it", node, "add the bound: `{tv_name}: {tr_shown}`")
+    })
 }
 
 // `x.display()` judged as the method dispatch judges it when the type is written in place, also
@@ -44354,12 +44398,27 @@ fn tc_report_need_at(path: List[Int], tr: Str, node: Int, help: Str, notes: List
 
 // True after the report when the need ends at a type parameter a binder of the body can bound.
 fn tc_report_need_as_obligation(path: List[Int], tr: Str, node: Int, msg: Str, help: Str, notes: List[Str]) -> Bool ! Diag.Report {
-    let leaf = resolve_alias_tid(tc_resolve(path.get(path.len() - 1).unwrap()))
-    if type_kind(leaf) != TyKind.Typevar || tc_is_projection(leaf) || tc_holds_default_body_self(leaf, false) || tc_tid_binder(leaf) < 0 {
-        return false
-    }
+    let leaf = tc_need_obligation_leaf(path)
+    if leaf < 0 { return false }
     tc_report_body_obligation(leaf, tc_need_fix_trait(path, tr).text, node, msg, help, notes)
     true
+}
+
+// The type parameter a need ends at when a binder of the body can bound it, or -1.
+fn tc_need_obligation_leaf(path: List[Int]) -> Int {
+    if path.len() == 0 { return -1 }
+    let leaf = resolve_alias_tid(tc_resolve(path.get(path.len() - 1).unwrap()))
+    if type_kind(leaf) != TyKind.Typevar || tc_is_projection(leaf) || tc_holds_default_body_self(leaf, false) || tc_tid_binder(leaf) < 0 {
+        return -1
+    }
+    leaf
+}
+
+// The report key of a need that ends at a type parameter of the body, or "" for one that does not.
+fn tc_need_obligation_key(path: List[Int], tr: Str) -> Str {
+    let leaf = tc_need_obligation_leaf(path)
+    if leaf < 0 { return "" }
+    tc_obligation_key(tc_tid_binder(leaf), tc_need_fix_trait(path, tr).text)
 }
 
 // assert_eq and assert_ne carry a `T: Eq` bound, checked the way `==` is checked, so a
@@ -50109,13 +50168,53 @@ fn tc_tid_written_in_file(tid0: Int, file: Str) -> Bool {
 // It reports once for each binder and trait, at the first occurrence (sections/03_types.md
 // §3.6): the one bound fixes every later use.
 fn tc_report_body_obligation(tv: Int, shown: Str, node: Int, msg: Str, help: Str, notes: List[Str]) ! Diag.Report {
-    let key = "{tc_tid_binder(tv)}|{shown}"
-    if tc_calls.body_obligations_reported.contains(key) { return }
+    tc_once_per_obligation(tc_obligation_key(tc_tid_binder(tv), shown), node, fn() {
+        diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, help, notes)
+    })
+}
+
+// Runs `emit`, the report of the obligation `key` at `node`, unless one at or before `node` in
+// source order already names it, and keeps what it reports as that one report. The key "" names
+// no one obligation, so its report is always made and never kept.
+fn tc_once_per_obligation(key: Str, node: Int, emit: fn() ! _) ! _ {
+    if tc_obligation_spent(key, node) { return }
     let before = diag_entry_count()
-    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, help, notes)
-    // A walk whose reports are dropped must not use up the one report.
-    if diag_entry_count() == before { return }
-    tc_calls.body_obligations_reported.insert(key)
+    emit()
+    tc_obligation_claim(key, before)
+}
+
+// The key of the one E0306 for the binder `binder` and the trait `shown` in a body. Every
+// report on a binder's missing bound reads and writes it, whether at a call, an impl or a use.
+fn tc_obligation_key(binder: Int, shown: Str) -> Str {
+    "{binder}|{shown}"
+}
+
+// Whether the report for `key` is already made at or before `node` in source order. A report
+// judged late, after the body's later lines, can still come first in source order. "" is the
+// key of no one obligation, and is never spent.
+fn tc_obligation_spent(key: Str, node: Int) -> Bool ! State {
+    if key == "" { return false }
+    match tc_calls.body_obligations_reported.get(key) {
+        Some(entry) => {
+            if entry < 0 { return true }
+            let (file, line, col) = diag_entry_site(entry)
+            !tc_pos_before(diag_file_for_node(node), node_line(node), node_col(node), file, line, col)
+        }
+        None => false
+    }
+}
+
+// Keeps the report a site made for `key` after `before` entries, if it made one. It comes
+// before the kept report in source order (tc_obligation_spent), so it takes that report's slot
+// and leaves the end: no index a caller holds moves. Only a site that made exactly one entry,
+// the last, can move; one that made more keeps them all and names the first.
+// A walk whose reports are dropped makes none, so it does not use up the one report.
+fn tc_obligation_claim(key: Str, before: Int) ! State {
+    let n = diag_entry_count()
+    if key == "" || n <= before { return }
+    let old = tc_calls.body_obligations_reported.get(key) ?? -1
+    if old >= 0 && n == before + 1 && diag_move_last_to(old) { return }
+    tc_calls.body_obligations_reported.insert(key, before)
 }
 
 // The help that adds the bound `shown` to the type parameter `tv`: its bound list as written
