@@ -2,6 +2,7 @@
 // why, lists no fix as applied, and exits nonzero.
 
 import std.process.{ProcessResult}
+import std.fs_error.{FsError}
 
 fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
     process.run("sh", ["-c", cmd]).unwrap()
@@ -35,13 +36,18 @@ test "blink fix of a source it cannot write exits nonzero, names the path and ap
 let MAIN: Str = "import geo.\{Pt}\n\nimpl Clone for Pt \{\n    fn clone(self) -> Self \{ Pt \{ x: self.x } }\n}\n\nfn main() \{ }\n"
 let GEO: Str = "pub type Pt \{\n    x: Int\n}\n"
 
-test "blink fix that cannot write the second file of a fix puts the first back and applies nothing" {
-    if as_root() { skip("root can read and write every file") }
-    let dir = sh("mktemp -d /tmp/blink_fix_cannot_write_two.XXXXXX").out.trim()
+fn package(dir: Str) -> Result[(), FsError] ! Process.Spawn, FS.Write {
     sh("mkdir -p {dir}/src")
     fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
     fs.write("{dir}/src/main.bl", MAIN)?
     fs.write("{dir}/src/geo.bl", GEO)?
+    Ok(())
+}
+
+test "blink fix that cannot write one file of a fix applies none of that fix and says why" {
+    if as_root() { skip("root can read and write every file") }
+    let dir = sh("mktemp -d /tmp/blink_fix_cannot_write_two.XXXXXX").out.trim()
+    package(dir)?
     sh("chmod 444 {dir}/src/geo.bl")
     let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B fix src/main.bl < /dev/null")
     sh("chmod 644 {dir}/src/geo.bl")
@@ -51,8 +57,38 @@ test "blink fix that cannot write the second file of a fix puts the first back a
     let text = "{r.out}{r.err_out}"
     assert(!r.success(), "the command answered success:\n{text}")
     assert(text.contains("write src/geo.bl: Permission denied"), "the error does not name the path and the cause:\n{text}")
-    assert(text.contains("`blink fix` put back the files it wrote, so it applied no fix"), "the error does not say the first file was put back:\n{text}")
-    assert(text.contains("0 fix(es) applied, 1 diagnostic(s) left"), "a fix that was not written is listed as applied:\n{text}")
+    assert(text.contains("note: its fix edits src/geo.bl, which `blink fix` cannot write, so `blink fix` applied none of it"), "the diagnostic does not say why its fix was held back:\n{text}")
+    // The E1403 whose fix was held back, and the file that cannot be written.
+    assert(text.contains("0 fix(es) applied, 2 diagnostic(s) left"), "the count is wrong:\n{text}")
     assert_eq(main_after, MAIN)
     assert_eq(geo_after, GEO)
+}
+
+// src/main.bl and src/other.bl each leave `read_bytes` out of a handler: two fixes, one in each.
+let MAIN_TWO: Str = "import other.\{other_reader}\n\nfn one_line() -> Handler[IO.Read] \{\n    handler IO.Read \{\n        fn read_line() -> Option[Str] \{ Some(\"seven\") }\n    }\n}\n\nfn main() \{\n    with one_line() \{\n        io.println(io.read_line() ?? \"none\")\n    }\n    with other_reader() \{\n        io.println(io.read_line() ?? \"none\")\n    }\n}\n"
+let OTHER: Str = "pub fn other_reader() -> Handler[IO.Read] \{\n    handler IO.Read \{\n        fn read_line() -> Option[Str] \{ Some(\"eight\") }\n    }\n}\n"
+
+test "blink fix that cannot write one file still applies the fix in another file" {
+    if as_root() { skip("root can read and write every file") }
+    let dir = sh("mktemp -d /tmp/blink_fix_cannot_write_one.XXXXXX").out.trim()
+    sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    fs.write("{dir}/src/main.bl", MAIN_TWO)?
+    fs.write("{dir}/src/other.bl", OTHER)?
+    sh("chmod 444 {dir}/src/other.bl")
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B fix src/main.bl < /dev/null")
+    sh("chmod 644 {dir}/src/other.bl")
+    let main_after = fs.read("{dir}/src/main.bl")?
+    let other_after = fs.read("{dir}/src/other.bl")?
+    sh("rm -rf {dir}")
+    let text = "{r.out}{r.err_out}"
+    assert(!r.success(), "the command answered success:\n{text}")
+    assert(text.contains("write src/other.bl: Permission denied"), "the error does not name the path and the cause:\n{text}")
+    assert(text.contains("src/main.bl:6:5: W0545 add the omitted operation"), "the fix in the file it can write was not applied:\n{text}")
+    assert(!r.out.contains("src/other.bl:"), "a fix in the file it cannot write is listed as applied:\n{text}")
+    // The two diagnostics of src/other.bl whose fixes were held back, and that file.
+    assert(text.contains("2 fix(es) applied, 3 diagnostic(s) left"), "the count is wrong:\n{text}")
+    assert(main_after != MAIN_TWO, "src/main.bl was not fixed")
+    assert(main_after.contains("read_bytes"), "src/main.bl does not have the added handler op:\n{main_after}")
+    assert_eq(other_after, OTHER)
 }

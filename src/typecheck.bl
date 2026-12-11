@@ -25914,8 +25914,11 @@ fn tc_last_derive_ann(td: Int) -> Int {
 fn tc_written_clone_cut(im: Int) -> Option[(Int, Int, Int, Int)] ! State {
     let file = diag_file_for_node(im)
     let lines = diag_source_lines(file)
+    // A newline that ends the file starts no line after it, so the split's empty last piece is
+    // no line a fix can name.
+    let count = if lines.len() > 0 && lines.get(lines.len() - 1).unwrap() == "" { lines.len() - 1 } else { lines.len() }
     let last = node_end_line(im)
-    if last < 1 || last > lines.len() { return None }
+    if last < 1 || last > count { return None }
     // The impl's closing brace must end its line, or deleting whole lines would drop code.
     if lines.get(last - 1).unwrap().trim() != "}" { return None }
     if lines.get(node_line(im) - 1).unwrap().byte_slice(0, node_col(im) - 1).trim() != "" { return None }
@@ -25929,11 +25932,18 @@ fn tc_written_clone_cut(im: Int) -> Option[(Int, Int, Int, Int)] ! State {
         if above.starts_with(")") || above.ends_with(",") || above.ends_with("(") { return None }
     }
     let mut stop = last + 1
-    if stop < lines.len() && lines.get(stop - 1).unwrap().trim() == "" { stop = stop + 1 }
-    // An impl that ends the file has no line after it: the cut starts at the end of the line
+    if stop <= count && lines.get(stop - 1).unwrap().trim() == "" { stop = stop + 1 }
+    if stop <= count { return Some((first, 1, stop, 1)) }
+    // An impl that ends the file has no line after it: the cut starts at the end of a line
     // before it instead.
-    if stop <= lines.len() { return Some((first, 1, stop, 1)) }
     if first == 1 { return None }
+    if count < lines.len() {
+        // The newline that ends the file stays, so the cut starts at the end of the last line
+        // above the impl that is not blank.
+        let mut above = first - 1
+        while above > 1 && lines.get(above - 1).unwrap().trim() == "" { above = above - 1 }
+        return Some((above, lines.get(above - 1).unwrap().byte_len() + 1, count, lines.get(count - 1).unwrap().byte_len() + 1))
+    }
     Some((first - 1, lines.get(first - 2).unwrap().byte_len() + 1, last, lines.get(last - 1).unwrap().byte_len() + 1))
 }
 
@@ -25950,9 +25960,9 @@ fn tc_set_written_clone_removal(im: Int, action: Str) -> Bool ! State {
 }
 
 // Sets the fix of the newest diagnostic: remove the impl `im`, and give `td` Clone by @derive.
-// `td` is in the impl's file or in another file of its package. Returns false, and sets
-// nothing, when the source does not have the shape the edits need.
-fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -> Bool ! State {
+// `td` is in the impl's file when `same_file`, else in another file of its package. Returns
+// false, and sets nothing, when the source does not have the shape the edits need.
+fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str, same_file: Bool) -> Bool ! State {
     let (cut_line, cut_col, stop_line, stop_col) = match tc_written_clone_cut(im) {
         Some(c) => c
         None => return false
@@ -25962,9 +25972,9 @@ fn tc_set_written_clone_fix(im: Int, td: Int, derive_arg: Str, type_head: Str) -
         Some(e) => e
         None => return false
     }
-    let in_module = if td_file == diag_file_for_node(im) { "" } else { " in `{tc_module_display_name(node_module(td))}`" }
+    let in_module = if same_file { "" } else { " in `{tc_module_display_name(node_module(td))}`" }
     let action = if tc_last_derive_ann(td) != -1 { "remove this impl and add `{derive_arg}` to the `@derive` of `type {type_head}`{in_module}" } else { "remove this impl and add `@derive({derive_arg})` above `type {type_head}`{in_module}" }
-    if in_module == "" {
+    if same_file {
         diag_set_last_fix_at(action, text, line, col, line, col)
         diag_add_last_fix_edit(cut_line, cut_col, stop_line, stop_col, "")
     } else {
@@ -26020,7 +26030,7 @@ fn tc_written_clone_error(im: Int, line: Int, end_col: Int, label: Str, help: St
 
 // E1403 at the header of a written `impl Clone` (sections/03_types.md §3.6.1). A body that
 // only copies the value gets a fix that derives Clone instead, when the type is in the impl's
-// file; a type of another package gets help that names its owner.
+// package; a type of another package gets help that names its owner.
 fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let name = node_name(im)
     let line = node_line(im)
@@ -26069,15 +26079,15 @@ fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Dia
     if copies {
         if !tc_written_clone_error(im, line, end_col, label, "", []) { return }
         if derived && tc_set_written_clone_removal(im, "remove this impl: `{type_head}` derives `Clone`") { return }
-        if !derived && tc_set_written_clone_fix(im, td, derive_arg, type_head) { return }
+        if !derived && tc_set_written_clone_fix(im, td, derive_arg, type_head, same_file) { return }
         // The copy body whose source a fix cannot edit keeps the plain-copy help.
         diag_add_help_line(diag_entries.len() - 1, plain_help)
         return
     }
     let note = "every `let`, argument pass and return copies a value without a call to `clone`, so a written `clone` could not run there"
-    let derive_help = if derived || copies { plain_help } else if imp == "" { "for a plain copy, derive it: `@derive({derive_arg})` {where_}" } else { "for a plain copy, derive it: `{imp.trim()}`, then `@derive({derive_arg})` {where_}" }
+    let derive_help = if derived { plain_help } else if imp == "" { "for a plain copy, derive it: `@derive({derive_arg})` {where_}" } else { "for a plain copy, derive it: `{imp.trim()}`, then `@derive({derive_arg})` {where_}" }
     let helps = "for a copy that does more work, write a method with its own name: `fn dup(self) -> {type_head}`\n{derive_help}"
-    let _ = tc_written_clone_error(im, line, end_col, label, helps, if copies { [] } else { [note] })
+    let _ = tc_written_clone_error(im, line, end_col, label, helps, [note])
 }
 
 // Each impl is checked in its own module, where its type names mean what that module declares.

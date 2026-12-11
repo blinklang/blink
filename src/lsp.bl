@@ -2,7 +2,7 @@ import module_table.{module_is_entry}
 import std.json
 import std.json.{JsonValue}
 import std.num.{parse_int}
-import diagnostics.{Diag, DiagEntry, diag_entries, diag_count, json_escape, diag_set_abort_lsp, diag_fix_edit_file}
+import diagnostics.{Diag, DiagEntry, diag_entries, diag_count, json_escape, diag_set_abort_lsp, diag_fix_edits}
 import lsp_protocol.{lsp_frame, lsp_to_zero_based, lsp_end_line, lsp_end_col, lsp_build_diagnostics_json}
 import compiler.{compile_to_program}
 import lexer.{Lex, lex, token_count, token_at, tokens}
@@ -119,6 +119,15 @@ fn lsp_uri_to_path(uri: Str) -> Str {
         return uri.byte_slice(7, uri.byte_len())
     }
     uri
+}
+
+// The uri of a path the check read. A relative path is read against this process's cwd, so the
+// uri names it from there; None when that cwd is not known.
+fn lsp_path_uri(path: Str) -> Option[Str] ! Env.Read {
+    if path.starts_with("/") { return Some("file://{path}") }
+    let cwd = env.cwd()
+    if cwd == "" { return None }
+    Some("file://{cwd}/{path}")
 }
 
 fn lsp_publish_diagnostics(uri: Str) ! IO {
@@ -390,7 +399,7 @@ fn lsp_handle_hover(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, F
     lsp_send_response_int(id, result)
 }
 
-fn lsp_handle_definition(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_definition(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read, Env.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_response_int(id, "null")
@@ -417,11 +426,11 @@ fn lsp_handle_definition(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Repo
     let def_col = lsp_to_zero_based(si_sym_col.get(sym_idx).unwrap())
     let def_end_line = lsp_to_zero_based(si_sym_end_line.get(sym_idx).unwrap())
     let def_end_col = lsp_to_zero_based(si_sym_end_col.get(sym_idx).unwrap())
-    let result = lsp_build_location(json_escape("file://{sym_file}"), def_line, def_col, def_end_line, def_end_col)
+    let result = lsp_build_location(json_escape(lsp_path_uri(sym_file) ?? "file://{sym_file}"), def_line, def_col, def_end_line, def_end_col)
     lsp_send_response_int(id, result)
 }
 
-fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read, Env.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_response_int(id, "[]")
@@ -455,7 +464,7 @@ fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Repo
         } else {
             let decl_line = lsp_to_zero_based(si_sym_line.get(sym_idx).unwrap())
             let decl_col = lsp_to_zero_based(si_sym_col.get(sym_idx).unwrap())
-            let loc = lsp_build_location(json_escape("file://{decl_file}"), decl_line, decl_col, decl_line, decl_col + name_len)
+            let loc = lsp_build_location(json_escape(lsp_path_uri(decl_file) ?? "file://{decl_file}"), decl_line, decl_col, decl_line, decl_col + name_len)
             sb.write(loc)
             first = 0
         }
@@ -470,7 +479,7 @@ fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Repo
         let ref_line = lsp_to_zero_based(si_dep_line.get(edge).unwrap())
         let ref_col = lsp_to_zero_based(si_dep_col.get(edge).unwrap())
         let name_len = si_dep_name_len.get(edge).unwrap()
-        let loc = lsp_build_location(json_escape("file://{ref_file}"), ref_line, ref_col, ref_line, ref_col + name_len)
+        let loc = lsp_build_location(json_escape(lsp_path_uri(ref_file) ?? "file://{ref_file}"), ref_line, ref_col, ref_line, ref_col + name_len)
         if first == 0 {
             sb.write(",")
         }
@@ -483,7 +492,7 @@ fn lsp_handle_references(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Repo
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_handle_rename(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read {
+fn lsp_handle_rename(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, FS.Read, Env.Read {
     let sym_idx = lsp_resolve_symbol_at_cursor(root)
     if sym_idx < 0 {
         lsp_send_error_int(id, -32602, "No symbol at cursor")
@@ -504,7 +513,7 @@ fn lsp_handle_rename(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, 
     let sym_name = si_sym_name.get(sym_idx).unwrap()
     let sym_kind = si_sym_kind.get(sym_idx).unwrap()
     let name_len = lsp_declared_spelling(sym_name).byte_len()
-    let decl_uri = "file://{decl_file}"
+    let decl_uri = lsp_path_uri(decl_file) ?? "file://{decl_file}"
     let escaped_decl_uri = json_escape(decl_uri)
 
     let mut decl_line = lsp_to_zero_based(si_sym_line.get(sym_idx).unwrap())
@@ -537,7 +546,7 @@ fn lsp_handle_rename(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag.Report, 
         let ref_line = lsp_to_zero_based(si_dep_line.get(edge).unwrap())
         let ref_col = lsp_to_zero_based(si_dep_col.get(edge).unwrap())
         let ref_name_len = si_dep_name_len.get(edge).unwrap()
-        let ref_uri = json_escape("file://{ref_file}")
+        let ref_uri = json_escape(lsp_path_uri(ref_file) ?? "file://{ref_file}")
         let ref_edit = "\{\"range\":\{\"start\":\{\"line\":{ref_line},\"character\":{ref_col}\},\"end\":\{\"line\":{ref_line},\"character\":{ref_col + ref_name_len}\}\},\"newText\":\"{escaped_new}\"\}"
         edit_uris.push(ref_uri)
         edit_jsons.push(ref_edit)
@@ -657,7 +666,7 @@ fn lsp_handle_document_symbol(id: Int, root: JsonValue) ! IO, Lex.Tokenize, Diag
     lsp_send_response_int(id, sb.to_str())
 }
 
-fn lsp_handle_workspace_symbol(id: Int, root: JsonValue) ! IO {
+fn lsp_handle_workspace_symbol(id: Int, root: JsonValue) ! IO, Env.Read {
     let query = lsp_str(lsp_path(root, ["params", "query"]))
     let lower_query = query.to_lower()
     let mut sb = StringBuilder.new()
@@ -673,7 +682,7 @@ fn lsp_handle_workspace_symbol(id: Int, root: JsonValue) ! IO {
             let name = json_escape(sym_name)
             let kind = lsp_sym_kind_to_lsp(si_sym_kind.get(i).unwrap())
             let file = si_sym_file.get(i).unwrap()
-            let escaped_uri = json_escape("file://{file}")
+            let escaped_uri = json_escape(lsp_path_uri(file) ?? "file://{file}")
             let sl = lsp_to_zero_based(si_sym_line.get(i).unwrap())
             let sc = lsp_to_zero_based(si_sym_col.get(i).unwrap())
             let el = lsp_to_zero_based(si_sym_end_line.get(i).unwrap())
@@ -1176,62 +1185,54 @@ fn lsp_handle_code_action(id: Int, root: JsonValue) ! IO, Env.Read {
     let mut first = 1
 
     let escaped_uri = json_escape(uri)
+    let doc_uri = lsp_path_uri(lsp_uri_to_path(uri))
     let mut i = 0
     while i < lsp_checked_diags.len() {
         let d = lsp_checked_diags.get(i).unwrap()
         let d_line = lsp_to_zero_based(d.line)
-        if d_line < req_start_line || d_line > req_end_line {
+        // A check of one document reports on every file it reads; only this document's are asked about.
+        if d_line < req_start_line || d_line > req_end_line || doc_uri.is_none() || lsp_path_uri(d.file) != doc_uri {
             i = i + 1
             continue
         }
 
         if d.fix_action != "" {
-            let mut edit_line = d_line
-            let mut edit_col = lsp_to_zero_based(d.col)
-            let mut edit_end_line = lsp_end_line(d, edit_line)
-            let mut edit_end_col = lsp_end_col(d, edit_col)
-            if d.fix_line > 0 {
-                edit_line = lsp_to_zero_based(d.fix_line)
-                edit_col = lsp_to_zero_based(d.fix_col)
-                edit_end_line = lsp_to_zero_based(d.fix_end_line)
-                edit_end_col = lsp_to_zero_based(d.fix_end_col)
-            }
-            let mut edits = lsp_text_edit_json(edit_line, edit_col, edit_end_line, edit_end_col, d.fix_text)
-            // The edits in the diagnostic's file go under the request's uri; each other file of
-            // the fix gets its own entry, so no edit lands in a document it does not name.
-            let mut other_files: List[Str] = []
-            let mut other_edits: List[Str] = []
+            // Each file of the fix gets one entry, so no edit lands in a document it does not name.
+            let mut changes: Map[Str, Str] = Map.new()
+            // The files in the order the fix first edits them, so the answer reads the same each time.
+            let mut files: List[Str] = []
             let mut placed = true
-            // The check read a relative path against this process's cwd, so the uri names it from there.
-            let cwd = env.cwd()
-            for m in d.fix_more {
+            if d.fix_line == 0 {
+                files.push(escaped_uri)
+                changes.insert(escaped_uri, lsp_text_edit_json(d_line, lsp_to_zero_based(d.col), lsp_end_line(d, d_line), lsp_end_col(d, lsp_to_zero_based(d.col)), d.fix_text))
+            }
+            for m in diag_fix_edits(d) {
                 let e = lsp_text_edit_json(lsp_to_zero_based(m.line), lsp_to_zero_based(m.col), lsp_to_zero_based(m.end_line), lsp_to_zero_based(m.end_col), m.text)
-                let f = diag_fix_edit_file(d, m)
-                if f == d.file {
-                    edits = edits.concat(",").concat(e)
-                } else if !f.starts_with("/") && cwd == "" {
-                    // A relative path with no cwd names no uri, and half a fix is not offered.
-                    placed = false
-                } else {
-                    let at = if f.starts_with("/") { f } else { "{cwd}/{f}" }
-                    match other_files.index_of(at) {
-                        Some(k) => other_edits.set(k, other_edits.get(k).unwrap().concat(",").concat(e))
-                        None => {
-                            other_files.push(at)
-                            other_edits.push(e)
+                match lsp_path_uri(m.file) {
+                    Some(at) => {
+                        // The document asked about keeps the uri the client named it by.
+                        let key = if Some(at) == doc_uri { escaped_uri } else { json_escape(at) }
+                        match changes.get(key) {
+                            Some(es) => changes.insert(key, "{es},{e}")
+                            None => {
+                                files.push(key)
+                                changes.insert(key, e)
+                            }
                         }
                     }
+                    // Half a fix is not offered.
+                    None => placed = false
                 }
             }
             if placed {
-                let mut changes = "\"{escaped_uri}\":[{edits}]"
-                let mut k = 0
-                while k < other_files.len() {
-                    changes = changes.concat(",\"{json_escape("file://{other_files.get(k).unwrap()}")}\":[{other_edits.get(k).unwrap()}]")
-                    k = k + 1
+                let mut sep = ""
+                let mut json = ""
+                for k in files {
+                    json = "{json}{sep}\"{k}\":[{changes.get(k).unwrap()}]"
+                    sep = ","
                 }
                 if first == 0 { sb.write(",") }
-                sb.write(lsp_code_action_changes_json(d.fix_action, "quickfix", changes))
+                sb.write(lsp_code_action_changes_json(d.fix_action, "quickfix", json))
                 first = 0
             }
         }
