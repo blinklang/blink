@@ -38,6 +38,23 @@ fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str, help: St
     problems.join("\n")
 }
 
+// `name`.bl is refused with `total` errors, of which exactly one is `code`, at `at`, and has
+// `says`.
+fn expect_errors(name: Str, src: Str, total: Int, code: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if out.split("error[").len() != total + 1 { problems.push("{name}: want exactly {total} errors") }
+    if out.split("error[{code}]").len() != 2 { problems.push("{name}: want exactly one error[{code}]") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
 fn expect_where_help(name: Str, src: Str, at: Str, says: Str, help: Str) -> Str ! FS.Write, Process.Spawn {
     expect_one_error(name, src, "TraitBoundNotSatisfied", at, says, help)
 }
@@ -194,5 +211,131 @@ test "a method call on a generic head with no where item and no impl is unresolv
     report([
         expect_one_error("generic_head_receiver_no_where", "{MIX_SRC}{body}{MAIN_X}", "UnresolvedMethod", "6:2", "unresolved method `.mix` on type Cfg[T]", ""),
         expect_one_error("generic_head_receiver_no_where_literal", "{MIX_SRC}{lit}{MAIN_X}", "UnresolvedMethod", "6:2", "unresolved method `.mix` on type Cfg[T]", ""),
+    ])
+}
+
+// A trait with no type parameters owes its impl through the head alone. Five lines, so the impl
+// is on line 6.
+let NM_SRC = "trait Nm \{ fn nm(self) -> Str }\ntrait Mk \{ fn mk(n: Str) -> Self }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+
+test "a where item on a generic head proves a call of a trait with no type parameters" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let recv = "impl[T] Sh for W[T] where Cfg[T]: Nm \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.nm() } }\n"
+    let hinted = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.mk(\"a\")\n c.name } }\n"
+    let later = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\")\n let a: List[T] = c.a\n c.name } }\n"
+    let rebind = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\")\n let d: Cfg[T] = c\n d.name } }\n"
+    report([
+        expect_runs("argless_where_receiver", "{NM_SRC}{recv}{MAIN_X}", "x"),
+        expect_runs("argless_where_hinted", "{NM_SRC}{hinted}{MAIN_X}", "x"),
+        expect_runs("argless_where_later_use", "{NM_SRC}{later}{MAIN_X}", "x"),
+        expect_runs("argless_where_later_bind", "{NM_SRC}{rebind}{MAIN_X}", "x"),
+    ])
+}
+
+test "a call of a trait with no type parameters runs through the impl for every type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let any = "impl[A] Nm for Cfg[A] \{ fn nm(self) -> Str \{ \"nm-\{self.name}\" } }\nimpl[A] Mk for Cfg[A] \{ fn mk(n: Str) -> Cfg[A] \{ Cfg \{ name: n, a: [] } } }\n"
+    let body = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.mk(\"s\")\n c.nm() } }\n"
+    let main = "fn main() \{ io.println(W \{ v: 3 }.n()) }\n"
+    report([expect_runs("argless_where_runs", "{NM_SRC}{body}{any}{main}", "nm-s")])
+}
+
+test "a call of a trait with no type parameters that no where item at the head states is E0306 static, and unresolved on a receiver" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hinted = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.mk(\"a\")\n c.name } }\n"
+    let later = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\")\n let a: List[T] = c.a\n c.name } }\n"
+    // The item at `Cfg[Int]` states another type.
+    let other = "impl[T] Sh for W[T] where Cfg[Int]: Mk \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.mk(\"a\")\n c.name } }\n"
+    // A receiver reaches only a method its type has, as for a trait with type parameters.
+    let recv = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.nm() } }\n"
+    let recv_other = "impl[T] Sh for W[T] where Cfg[Int]: Nm \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.nm() } }\n"
+    let says = "`Cfg.mk` needs `impl Mk for Cfg[T]`, and no impl of it holds for every type"
+    let help = "write `where Cfg[T]: Mk` on the impl"
+    report([
+        expect_where_help("argless_no_where_hinted", "{NM_SRC}{hinted}{MAIN_X}", "6:59", says, help),
+        expect_where_help("argless_no_where_later_use", "{NM_SRC}{later}{MAIN_X}", "6:51", says, help),
+        expect_where_help("argless_static_where_at_int", "{NM_SRC}{other}{MAIN_X}", "6:78", says, help),
+        expect_one_error("argless_receiver_no_where", "{NM_SRC}{recv}{MAIN_X}", "UnresolvedMethod", "7:2", "unresolved method `.nm` on type Cfg[T]", ""),
+        expect_one_error("argless_receiver_where_at_int", "{NM_SRC}{recv_other}{MAIN_X}", "UnresolvedMethod", "7:2", "unresolved method `.nm` on type Cfg[T]", ""),
+    ])
+}
+
+test "a call of a trait with no type parameters on a generic head that nothing fixes is under-determined" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let one = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ Cfg.mk(\"a\").name } }\n"
+    let bare = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ Cfg.mk(\"a\").name } }\n"
+    let says = "type parameter `A` of `Cfg` is unbound at this call and nothing supplies it"
+    report([
+        expect_one_error("argless_open_one_where", "{NM_SRC}{one}{MAIN_X}", "CannotInferType", "6:60", says, "give the result a type annotation"),
+        expect_one_error("argless_open_no_where", "{NM_SRC}{bare}{MAIN_X}", "CannotInferType", "6:43", says, "give the result a type annotation"),
+    ])
+}
+
+test "a later use fixes a generic head whose trait arguments hold no type parameter" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let lit = "impl[T] Sh for W[T] where Cfg[T]: Load[Int] \{ fn n(self) -> Str \{ let c = Cfg.load(5)\n let a: List[T] = c.a\n c.name } }\n"
+    // Fixed at `Cfg[Int]`, the call owes `impl Mk for Cfg[Int]`, and `Cfg` has no impl of `Mk`.
+    let at_int = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\")\n let a: List[Int] = c.a\n c.name } }\n"
+    report([
+        expect_runs("generic_head_where_later_use_literal", "{LOAD_SRC}{lit}{MAIN_X}", "x"),
+        expect_one_error("argless_where_later_use_at_int", "{NM_SRC}{at_int}{MAIN_X}", "UnresolvedMethod", "6:72", "no member `mk` on type `Cfg`", ""),
+    ])
+}
+
+// Each head below settles at `Cfg[Int]`, which holds no type parameter and has no impl of the
+// trait: one error, as the call written at that type gives.
+test "a generic head that settles at a type with no impl of the trait gives one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let g = "fn g(c: Cfg[Int]) -> Str \{ c.name }\n"
+    let let_at = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[Int] = Cfg.mk(\"a\")\n c.name } }\n"
+    let arg_at = "impl[T] Sh for W[T] where Cfg[Int]: Mk \{ fn n(self) -> Str \{ g(Cfg.mk(\"a\")) } }\n"
+    let lit_let = "impl[T] Sh for W[T] where Cfg[T]: Load[Int] \{ fn n(self) -> Str \{ let c: Cfg[Int] = Cfg.load(5)\n c.name } }\n"
+    let lit_arg = "impl[T] Sh for W[T] where Cfg[T]: Load[Int] \{ fn n(self) -> Str \{ g(Cfg.load(5)) } }\n"
+    report([
+        expect_one_error("argless_settled_let", "{NM_SRC}{let_at}{MAIN_X}", "UnresolvedMethod", "6:65", "no member `mk` on type `Cfg`", ""),
+        expect_one_error("argless_settled_arg", "{NM_SRC}{g}{arg_at}{MAIN_X}", "UnresolvedMethod", "7:68", "no member `mk` on type `Cfg`", ""),
+        expect_one_error("literal_settled_let", "{LOAD_SRC}{lit_let}{MAIN_X}", "UnresolvedMethod", "5:89", "no member `load` on type `Cfg`", ""),
+        expect_one_error("literal_settled_arg", "{LOAD_SRC}{g}{lit_arg}{MAIN_X}", "UnresolvedMethod", "6:73", "no member `load` on type `Cfg`", ""),
+    ])
+}
+
+test "a call on a settled generic head keeps its error beside an unrelated one" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let let_at = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[Int] = Cfg.mk(\"a\")\n c.name } }\n"
+    let other = "fn h() -> Int \{ \"s\" }\n"
+    report([expect_errors("argless_settled_beside_other", "{NM_SRC}{let_at}{other}{MAIN_X}", 2, "UnresolvedMethod", "6:65", "no member `mk` on type `Cfg`")])
+}
+
+// A trait default body has no impl to take a `where` item, so the call takes the usual path.
+test "a static call of a trait with no type parameters in a trait default body is unresolved" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let dd = "trait Dd \{ fn d(self) -> Str \{ let c = Cfg.mk(\"a\")\n let a: List[Self] = c.a\n c.name } }\n"
+    report([expect_one_error("argless_default_body", "{NM_SRC}{dd}{MAIN_X}", "UnresolvedMethod", "6:44", "no member `mk` on type `Cfg`", "")])
+}
+
+// Each impl below is on a generic type at a concrete argument, which is refused on its own.
+test "an argument of the wrong type to a trait call on a settled head is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let gr = "trait Gr \{ fn gr(self, s: Str) -> Str }\ntype Box[A] \{ v: A }\n"
+    let on_box = "impl Gr for Box[Int] \{ fn gr(self, s: Str) -> Str \{ s } }\nfn f[T](t: T) -> Str \{ let b = Box \{ v: 1 }\n let k = 5\n b.gr(k) }\n"
+    let on_list = "impl Gr for List[Int] \{ fn gr(self, s: Str) -> Str \{ s } }\nfn f[T](t: T) -> Str \{ let xs: List[Int] = [1]\n let k = 5\n xs.gr(k) }\n"
+    let gr_arg = "trait Gr[S] \{ fn gr(self, s: Str, t: S) -> Str }\n"
+    let with_arg = "impl Gr[Int] for List[Int] \{ fn gr(self, s: Str, t: Int) -> Str \{ s } }\nfn f[T](t: T) -> Str \{ let xs: List[Int] = [1]\n let k = 5\n xs.gr(k, 1) }\n"
+    let says = "argument 1 of"
+    report([
+        expect_errors("argless_receiver_arg_box", "{gr}{on_box}{MAIN_X}", 2, "TypeError", "6:7", says),
+        expect_errors("argless_receiver_arg_list", "{gr}{on_list}{MAIN_X}", 2, "TypeError", "6:8", says),
+        expect_errors("receiver_arg_list_with_trait_arg", "{gr_arg}{with_arg}{MAIN_X}", 2, "TypeError", "5:8", says),
+    ])
+}
+
+// As for a trait with type parameters, the count is reported beside the impl the call owes.
+test "a call of a trait with no type parameters with an argument too many is reported beside the impl it needs" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let extra = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\", 3)\n let a: List[T] = c.a\n c.name } }\n"
+    let src = "{NM_SRC}{extra}{MAIN_X}"
+    report([
+        expect_errors("argless_extra_arg_count", src, 2, "TypeError", "6:51", "expects 1 argument(s), got 2"),
+        expect_errors("argless_extra_arg_impl", src, 2, "TraitBoundNotSatisfied", "6:51", "`Cfg.mk` needs `impl Mk for Cfg[T]`"),
     ])
 }
