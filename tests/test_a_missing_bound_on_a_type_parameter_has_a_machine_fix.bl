@@ -1,0 +1,178 @@
+// A type parameter of the enclosing item that lacks a bound is E0306, and its first help is the
+// machine-applicable binder edit (sections/03_types.md §3.6 *Bounds on a Type Declaration*, "A
+// function writes the bound on its own binder"): `: Tr` after a bare parameter, ` + Tr` on a
+// bound list. The edit is the same whichever report names the bound: a bound at a call, a need
+// from a use in the body, a bound a call's argument holds, or a trait method called by name.
+// The one report for a binder and a trait carries the fix, and `blink fix` then leaves a file
+// that checks clean.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_missing_bound_on_a_type_parameter_has_a_machine_fix"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl gives exactly `errors` errors in its JSON report, and that report has each of `has`.
+fn expect_json(name: Str, src: Str, errors: Int, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    let got = out.split("\"severity\":\"error\"").len() - 1
+    if got != errors { problems.push("{name}: want {errors} error(s), got {got}") }
+    for s in has {
+        if !out.contains(s) { problems.push("{name}: want the JSON to have `{s}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `name`.bl gives exactly `errors` errors, and no report has a fix: no one edit at the binder
+// writes the bound there.
+fn expect_no_fix(name: Str, src: Str, errors: Int) -> Str ! FS.Write, Process.Spawn {
+    let found = expect_json(name, src, errors, [])
+    if found != "" { return found }
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if out.contains("\"fix\"") { return "{name}: want no fix, got\n{out}" }
+    ""
+}
+
+// One `blink fix` run on `name`.bl writes `line`, and the file then checks clean.
+fn expect_fixed(name: Str, line: Str) -> Str ! FS.Read, Process.Spawn {
+    let _ = sh("cd {DIR} && cp {name}.bl fixed_{name}.bl")
+    let _ = blink_in_dir("fix fixed_{name}.bl")
+    let fixed = fs.read("{DIR}/fixed_{name}.bl").unwrap()
+    if !fixed.contains(line) { return "{name}: want the fix to write `{line}`, got\n{fixed}" }
+    let r = blink_in_dir("check fixed_{name}.bl")
+    if r.end != ChildEnd.Exited(0) { return "{name}: want the fixed file to check clean, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// The fix object of a report whose edit inserts `text` at `line`:`col` of `name`.bl.
+fn fix_at(name: Str, text: Str, line: Int, col: Int) -> Str {
+    "\"text\":\"{text}\",\"span\":\{\"file\":\"{name}.bl\",\"line\":{line},\"col\":{col},\"end_line\":{line},\"end_col\":{col}}"
+}
+
+let G_DEBUG = "fn g[U: Debug](u: U) -> Str \{ u.debug() }\n"
+
+test "a bound at a call on a container of a bare type parameter fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn f[T](xs: List[T]) -> Str \{ g(xs) }\nfn main() \{ io.println(f([1])) }\n"
+    report([
+        expect_json("call_site_bare", src, 1, ["\"code\":\"E0306\"", fix_at("call_site_bare", ": Debug", 2, 7)]),
+        expect_fixed("call_site_bare", "fn f[T: Debug](xs: List[T])"),
+    ])
+}
+
+test "a bound at a call on a bounded type parameter adds to its bound list" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn f[T: Eq](x: T, xs: List[T]) -> Str \{ if x == x \{ g(xs) } else \{ \"\" } }\nfn main() \{ io.println(f(1, [1])) }\n"
+    report([
+        expect_json("call_site_bounded", src, 1, [fix_at("call_site_bounded", " + Debug", 2, 11)]),
+        expect_fixed("call_site_bounded", "fn f[T: Eq + Debug](x: T"),
+    ])
+}
+
+test "an operator on a bare type parameter fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f[T](a: T, b: T) -> Bool \{ a == b }\nfn main() \{ io.println(\"\{f(1, 2)}\") }\n"
+    report([
+        expect_json("need_in_body", src, 1, ["\"code\":\"E0306\"", fix_at("need_in_body", ": Eq", 1, 7)]),
+        expect_fixed("need_in_body", "fn f[T: Eq](a: T, b: T)"),
+    ])
+}
+
+test "a bound a call's argument holds fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn f[T](x: T) -> Str \{ g(x) }\nfn main() \{ io.println(f(1)) }\n"
+    report([
+        expect_json("held_at_call", src, 1, ["\"code\":\"E0306\"", fix_at("held_at_call", ": Debug", 2, 7)]),
+        expect_fixed("held_at_call", "fn f[T: Debug](x: T)"),
+    ])
+}
+
+test "a trait method called by name on an unbound type parameter fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f[T](x: T) -> Str \{ Debug.debug(x) }\nfn main() \{ io.println(f(1)) }\n"
+    report([
+        expect_json("trait_method_by_name", src, 1, ["\"code\":\"E0306\"", fix_at("trait_method_by_name", ": Debug", 1, 7)]),
+        expect_fixed("trait_method_by_name", "fn f[T: Debug](x: T)"),
+    ])
+}
+
+test "a binder of the impl around a method body takes the fix on the impl" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}type H[T] \{ v: T }\ntrait Show \{ fn show(self) -> Str }\nimpl[T] Show for H[T] \{ fn show(self) -> Str \{ g(self.v) } }\nfn main() \{ io.println(H \{ v: 1 }.show()) }\n"
+    report([
+        expect_json("impl_binder", src, 1, ["\"code\":\"E0306\"", fix_at("impl_binder", ": Debug", 4, 7)]),
+        expect_fixed("impl_binder", "impl[T: Debug] Show for H[T]"),
+    ])
+}
+
+// A conversion whose argument a later line fills is judged after the body's later lines, so its
+// report comes after the one at the direct conversion below it. It is first in source order, so
+// it takes that report's slot, and the kept report has the fix.
+test "the one report of a binder and a trait, kept from a later judgment, has the fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = [
+        "type Wr[T] \{ v: List[T] }",
+        "impl[T: Eq] From[List[T]] for Wr[T] \{ fn from(v: List[T]) -> Wr[T] \{ Wr \{ v: v } } }",
+        "fn h[T](x: T, y: List[T]) -> Int \{",
+        "    let mut l = []",
+        "    let w = Wr.from(l)",
+        "    l.push(x)",
+        "    w.v.len() + Wr.from(y).v.len()",
+        "}",
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    report([
+        expect_json("late_report_kept", src, 1, ["\"line\":5,\"col\":13}", fix_at("late_report_kept", ": Eq", 3, 7)]),
+        expect_fixed("late_report_kept", "fn h[T: Eq](x: T, y: List[T])"),
+    ])
+}
+
+test "a need that a container of a type parameter passes on fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn f[T](xs: List[T], ys: List[T]) -> Bool \{ xs == ys }\nfn main() \{ io.println(\"\{f([1], [2])}\") }\n"
+    report([
+        expect_json("need_of_container", src, 1, ["\"code\":\"E0306\"", fix_at("need_of_container", ": Eq", 1, 7)]),
+        expect_fixed("need_of_container", "fn f[T: Eq](xs: List[T], ys: List[T])"),
+    ])
+}
+
+// A `where` item that names the binder is a second place the bound could go, an impl method's
+// binder repeats its trait method's binder, and a module whose own trait takes the core name
+// needs an import first: the help says what to write, and no one edit at the binder does it.
+test "a bound no one binder edit writes has help and no fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let where_item = "{G_DEBUG}type H[T] \{ v: T }\ntrait Show \{ fn show(self) -> Str }\nimpl[T] Show for H[T] where T: Eq \{ fn show(self) -> Str \{ g(self.v) } }\nfn main() \{ io.println(H \{ v: 1 }.show()) }\n"
+    let trait_method = "{G_DEBUG}trait Tr \{ fn m[U](u: U) -> Str }\nimpl Tr for Int \{ fn m[U](u: U) -> Str \{ g(u) } }\nfn main() \{ io.println(Int.m(1)) }\n"
+    let shadowed = "trait Eq \{ fn same(self) -> Bool }\nfn f[T](a: T, b: T) -> Bool \{ a == b }\nfn main() \{ io.println(\"\{f(1, 2)}\") }\n"
+    report([
+        expect_no_fix("where_item", where_item, 1),
+        expect_no_fix("trait_method_binder", trait_method, 1),
+        expect_no_fix("shadowed_core_trait", shadowed, 1),
+    ])
+}
