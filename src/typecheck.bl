@@ -4125,6 +4125,10 @@ type CallFacts {
     // binder tids the call gave (tc_note_impl_bound_call).
     impl_bound_calls: List[Int]
     impl_bound_binds: Map[Int, ImplBoundCall]
+    // Each trait call in a generic body whose head's arguments the call left open, in the order
+    // first walked, judged once a later use may have fixed them (tc_flush_open_obligations).
+    open_obligations: List[Int]
+    open_obligation_at: Map[Int, OpenObligation]
     // Each use that needs a trait of a type inference may still fill (a value shown through
     // Display, a std trait method, a comparison, an assertion), in the order first walked
     // (tc_note_deferred_use). Keyed by node and judge (tc_deferred_use_key): a hole whose value
@@ -4360,7 +4364,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -6167,6 +6171,8 @@ fn tc_drop_open_calls() {
     tc_calls.open_tids = []
     tc_calls.impl_bound_calls = []
     tc_calls.impl_bound_binds.clear()
+    tc_calls.open_obligations = []
+    tc_calls.open_obligation_at.clear()
     tc_calls.deferred_uses = []
     tc_calls.deferred_use_at.clear()
     tc_calls.late_keys = []
@@ -49242,35 +49248,21 @@ fn tc_where_states_impl(head: Int, trait_name: Str, args: List[Int]) -> Bool ! T
 // As tc_where_states_impl; with `supers` false, only the trait an item writes counts, not its
 // supertraits.
 fn tc_where_states_impl_from(head: Int, trait_name: Str, args: List[Int], supers: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
-    tc_where_subject_stating(head, trait_name, args, supers, false) >= 0
-}
-
-// The subject of the `where` item that states `impl {trait_name}[args]` for `head`, or -1. With
-// `open`, an argument `head` leaves open fits any type, and the subject must be the only one
-// that fits: the item fixes that argument, as an impl would, and two items fix nothing.
-fn tc_where_subject_stating(head: Int, trait_name: Str, args: List[Int], supers: Bool, open: Bool) -> Int ! TypeCheck.Resolve, Diag.Report {
-    let mut found = -1
     for f in tc_tp_frames {
         if !tc_frame_is_where(f) { continue }
         let subject = tc_where_subject_at(f.bounds_node, Map())
-        if subject < 0 || !tc_tid_same_type_at(head, subject, open, Map()) { continue }
-        if found >= 0 && tc_tid_same_type(found, subject) { continue }
+        if subject < 0 || !tc_tid_same_type(subject, head) { continue }
         // `where Cfg: Load[Int] + Load[T]` states each of its instances, as two items do.
         let bounds = if node_kind(f.bounds_node) == NodeKind.TypeParam { node_elements(f.bounds_node) } else { -1 }
-        let mut states = false
         for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
             let insts = tc_bound_insts_of(sublist_get(bounds, i), subject)
             for k in 0..(if supers || insts.len() < 1 { insts.len() } else { 1 }) {
                 let inst = insts.get(k).unwrap()
-                if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { states = true }
+                if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { return true }
             }
         }
-        if !states { continue }
-        if !open { return subject }
-        if found >= 0 { return -1 }
-        found = subject
     }
-    found
+    false
 }
 
 // Whether a `where` item of the impl around the body states some instance of `trait_name`
@@ -49531,47 +49523,80 @@ fn tc_body_obligation_trial(node: Int, call: Str, recv: Int, idx: Int, args_sl: 
     }
     let ret = substitute_typevar_tid(tm.ret_tid, binds)
     // A bare generic head (`Cfg.load(..)`) leaves its arguments open. The type expected of the
-    // call's value fixes them; a receiver's expected type is its call's, so it fixes nothing.
+    // call's value fixes them; a receiver's expected type is its call's, so it fixes nothing. A
+    // `where` item proves the call once they are fixed, but is not a source of them (§3.4).
     if tc_construct_hint >= 0 && tc_calls.hint_site >= 0 {
         let hint = resolve_alias_tid(tc_resolve(tc_construct_hint))
         if tc_tid_same_type_at(ret, hint, true, Map()) { let _ = tc_unify(ret, hint) }
     }
-    // Else the one `where` item of the impl around the body that states the call for the head
-    // fixes them, as an impl would.
-    if tc_tid_has_unbound_metavar(self_t) != 0 && !fn_binder {
-        let subject = tc_where_subject_stating(self_t, tm.trait_name, targs, true, true)
-        if subject >= 0 { let _ = tc_unify(self_t, subject) }
-    }
-    // A head at the impl's binders (`Cfg[T]`) owes the impl as a trait argument that holds one does.
     let head_open = tc_tid_has_unbound_metavar(self_t) != 0
-    if !head_open {
-        if tc_holds_default_body_self(self_t, tc_in_default_body()) { return -1 }
-        if tc_conversion_side_class(self_t) == 1 { holds_param = true }
-        if tc_holds_fn_binder(self_t) { fn_binder = true }
-    }
-    if !holds_param { return -1 }
+    // An open head may come to hold a type parameter, so only a settled one returns early.
+    if !head_open && !holds_param && tc_conversion_side_class(self_t) != 1 { return -1 }
+    if head_open && !holds_param { return -1 }
+    if !head_open && tc_holds_default_body_self(self_t, tc_in_default_body()) { return -1 }
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, tm.method))
     // A label or a count the trait function does not take is its own report, as on the usual
     // path. That check fills the defaults, and the second argument check types the fills.
     let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, self_offset, node, binds)
+    let ob = OpenObligation { call: call, trait_name: tm.trait_name, recv: recv, self_t: self_t, targs: targs, ret: ret, fn_binder: fn_binder, enclosing: tc_current_fn_node }
+    // A later use may fix the head's arguments (sections/03_types.md §3.4), so the end of
+    // inference judges an open head.
     if head_open {
-        tc_report_open_obligation_head(node, recv, self_t, ret)
+        if !tc_calls.open_obligation_at.contains_key(node) { tc_calls.open_obligations.push(node) }
+        tc_calls.open_obligation_at.insert(node, ob)
         return ret
     }
-    // An impl's `where` item states the obligation when it names only the impl's binders; each
-    // instance then picks the impl by the head and the trait arguments.
-    if !fn_binder && tc_where_states_impl(self_t, tm.trait_name, targs) {
-        let mut args: List[Int] = []
-        for t in targs { args.push(tc_resolve(t)) }
-        tc_record_instance_trait(node, tm.trait_name, args)
-        tc_calls.where_heads.insert(node, tc_resolve(self_t))
-        return ret
-    }
-    let inst = tc_trait_instance_shown(tm.trait_name, targs)
-    let head = type_to_str(self_t)
-    let help = if fn_binder { "" } else { "write `where {head}: {inst}` on the impl" }
-    tc_report_no_impl_for_every_type(node, "`{call}`", inst, head, help)
+    tc_judge_body_obligation(node, ob)
     ret
+}
+
+// A trait call of a generic body that owes an impl at the head `self_t` and trait arguments
+// `targs` (tc_body_obligation_trial), kept until its head is fixed.
+type OpenObligation {
+    call: Str
+    trait_name: Str
+    recv: Int
+    self_t: Int
+    targs: List[Int]
+    ret: Int
+    fn_binder: Bool
+    enclosing: Int
+}
+
+// The flush half of tc_body_obligation_trial, in the body that made each call.
+fn tc_flush_open_obligations() ! TypeCheck.Resolve, Diag.Report {
+    for node in tc_calls.open_obligations {
+        let ob = tc_calls.open_obligation_at.get(node).unwrap()
+        let frames = tc_enter_body_frames(ob.enclosing)
+        if tc_tid_has_unbound_metavar(ob.self_t) != 0 {
+            tc_report_open_obligation_head(node, ob.recv, ob.self_t, ob.ret)
+        } else if !tc_holds_default_body_self(ob.self_t, tc_in_default_body()) {
+            tc_judge_body_obligation(node, ob)
+        }
+        tc_leave_body_frames(frames)
+    }
+}
+
+// Judges the impl a trait call owes once its head is settled: an impl's `where` item states it
+// when it names only the impl's binders, and each instance then picks the impl by the head and
+// the trait arguments. Else E0306 names the call's types. A head at the impl's binders
+// (`Cfg[T]`) owes the impl as a trait argument that holds one does.
+fn tc_judge_body_obligation(node: Int, ob: OpenObligation) ! TypeCheck.Resolve, Diag.Report {
+    let fn_binder = ob.fn_binder || tc_holds_fn_binder(ob.self_t)
+    let mut holds_param = tc_conversion_side_class(ob.self_t) == 1
+    for t in ob.targs { if tc_conversion_side_class(t) == 1 { holds_param = true } }
+    if !holds_param { return }
+    if !fn_binder && tc_where_states_impl(ob.self_t, ob.trait_name, ob.targs) {
+        let mut args: List[Int] = []
+        for t in ob.targs { args.push(tc_resolve(t)) }
+        tc_record_instance_trait(node, ob.trait_name, args)
+        tc_calls.where_heads.insert(node, tc_resolve(ob.self_t))
+        return
+    }
+    let inst = tc_trait_instance_shown(ob.trait_name, ob.targs)
+    let head = type_to_str(ob.self_t)
+    let help = if fn_binder { "" } else { "write `where {head}: {inst}` on the impl" }
+    tc_report_no_impl_for_every_type(node, "`{ob.call}`", inst, head, help)
 }
 
 // A static call on a generic head that leaves an argument of the head open while it owes an
@@ -57652,6 +57677,8 @@ fn tc_flush_program_deferrals(program: Bool) ! TypeCheck.Resolve, TypeCheck.Repo
     if program { tc_recheck_operators() }
     tc_flush_assoc_fn_refs()
     tc_flush_method_values()
+    // Ahead of the E0301 flush, which would blame a binding that holds the call's open head.
+    tc_flush_open_obligations()
     tc_ud_flush_pending()
     tc_report_late_open_calls()
     tc_ud_flush_calls()
