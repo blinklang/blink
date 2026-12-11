@@ -1,0 +1,380 @@
+// The escape rules (sections/05_memory_compile_errors.md §5.2.1 E0700 and E0701, sections/07_trust_modules_metadata.md
+// *Scope tags* E0601) hold in every body that runs code: a function, an impl method, a trait
+// default method, a derived effect operation, a test block and a module `let` initializer. E0700 and
+// E0650 are checked in the same bodies. `blink check` and `blink build`
+// both report them, and the build stops before it makes code: exit 1, no internal error.
+//
+// Rows run the compiler in a SUBPROCESS: a refused program is a compile error.
+
+import std.process.{ProcessResult, ChildEnd}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn path_of(tag: Str) -> Str { "build/_escape_body_kind_{tag}.bl" }
+
+fn check(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink check {path} 2>&1")
+    let _ = sh("rm -f {path}")
+    r
+}
+
+fn build(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    let bin = "build/_escape_body_kind_{tag}"
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink build {path} -o {bin} 2>&1")
+    let _ = sh("rm -f {path} {bin}")
+    r
+}
+
+fn run_tests(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink test {path} 2>&1")
+    let _ = sh("rm -f {path}")
+    r
+}
+
+fn count_of(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+// Exit 1, `want` errors named `name`, no other error and no internal error.
+fn expect_refused(tag: Str, r: ProcessResult, name: Str, want: Int) ! IO.Eprint {
+    let n = count_of(r.out, "error[{name}]")
+    let all = count_of(r.out, "error[")
+    let ice = r.out.contains("internal compiler error") || r.out.contains("ice[")
+    let ok = r.end == ChildEnd.Exited(1) && n == want && all == want && !ice
+    if !ok { io.eprintln("FAIL[{tag}] want exit 1 with {want} {name} alone and no ice, got {r.end}:\n{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(n, want)
+    assert_eq(all, want)
+    assert(!ice)
+}
+
+// ── E0601: a scope pointer leaves its `ffi.scope` block ──────────────────────────────
+
+let PTR_METHOD = #"type Box1 { k: Int }
+trait Leak { fn leak(self) -> Bool }
+impl Leak for Box1 {
+    fn leak(self) -> Bool {
+        let p = with ffi.scope() as s {
+            s.alloc[U8]()
+        }
+        p.is_null() && self.k == 0
+    }
+}
+fn main() { io.println("{Box1 { k: 1 }.leak()}") }
+"#
+
+let PTR_DEFAULT = #"type Box1 { k: Int }
+trait Leak {
+    fn leak(self) -> Bool {
+        let p = with ffi.scope() as s {
+            s.alloc[U8]()
+        }
+        p.is_null()
+    }
+}
+impl Leak for Box1 {
+    fn leak(self) -> Bool { self.k == 0 }
+}
+fn main() { io.println("{Box1 { k: 1 }.leak()}") }
+"#
+
+let PTR_DERIVED_OP = #"effect Probe {
+    effect Inner {
+        fn tick() -> Int
+        fn leak() -> Bool {
+            let p = with ffi.scope() as s {
+                s.alloc[U8]()
+            }
+            p.is_null()
+        }
+    }
+}
+fn main() {
+    with handler Probe { fn tick() -> Int { 1 } } {
+        io.println("{probe.leak()}")
+    }
+}
+"#
+
+let PTR_TEST = #"test "leak" {
+    let p = with ffi.scope() as s {
+        s.alloc[U8]()
+    }
+    assert(!p.is_null())
+}
+fn main() { }
+"#
+
+test "a scope pointer that leaves its block in an impl method is E0601" {
+    expect_refused("ptr_method/check", check("ptr_method", PTR_METHOD), "PtrEscapesFfiScope", 1)
+    expect_refused("ptr_method/build", build("ptr_method", PTR_METHOD), "PtrEscapesFfiScope", 1)
+}
+
+test "a scope pointer that leaves its block in a trait default method is E0601" {
+    expect_refused("ptr_default/check", check("ptr_default", PTR_DEFAULT), "PtrEscapesFfiScope", 1)
+    expect_refused("ptr_default/build", build("ptr_default", PTR_DEFAULT), "PtrEscapesFfiScope", 1)
+}
+
+test "a scope pointer that leaves its block in a derived effect operation is E0601" {
+    expect_refused("ptr_op/check", check("ptr_op", PTR_DERIVED_OP), "PtrEscapesFfiScope", 1)
+    expect_refused("ptr_op/build", build("ptr_op", PTR_DERIVED_OP), "PtrEscapesFfiScope", 1)
+}
+
+test "a scope pointer that leaves its block in a test block is E0601" {
+    expect_refused("ptr_test/check", check("ptr_test", PTR_TEST), "PtrEscapesFfiScope", 1)
+    expect_refused("ptr_test/test", run_tests("ptr_test", PTR_TEST), "PtrEscapesFfiScope", 1)
+}
+
+// A `with` binding captured by a task spawned inside `assert_panics` in a test block.
+test "a with binding a spawned task captures in a test block is E0601" {
+    let src = #"import std.traits
+type Ctx { v: Int }
+type BH { x: Int }
+impl BlockHandler for BH {
+    type Context = Ctx
+    fn enter(self) -> Ctx { Ctx { v: self.x } }
+    fn exit(self, ok: Bool) { let _ = ok }
+}
+test "t" {
+    with BH { x: 0 } as ctx {
+        async.scope {
+            assert_panics {
+                let _h = async.spawn(fn() { ctx.v })
+                let xs: List[Int] = []
+                let _y = xs.get(3).unwrap()
+            }
+        }
+    }
+}
+fn main() { }
+"#
+    expect_refused("closeable_test/check", check("closeable_test", src), "CloseableEscapesScope", 1)
+}
+
+// ── E0701: a value whose type holds itself leaves an arena ───────────────────────────
+
+let CYCLE_METHOD = #"type Node { v: Int, next: Option[Node] }
+type Maker { k: Int }
+trait Mk { fn make(self) -> Node }
+impl Mk for Maker {
+    fn make(self) -> Node {
+        with arena { Node { v: self.k, next: None } }
+    }
+}
+fn main() { io.println("{Maker { k: 1 }.make().v}") }
+"#
+
+let CYCLE_DEFAULT = #"type Node { v: Int, next: Option[Node] }
+type Maker { k: Int }
+trait Mk {
+    fn make(self) -> Node {
+        with arena { Node { v: 1, next: None } }
+    }
+}
+impl Mk for Maker {
+    fn make(self) -> Node { Node { v: self.k, next: None } }
+}
+fn main() { io.println("{Maker { k: 1 }.make().v}") }
+"#
+
+let CYCLE_DERIVED_OP = #"type Node { v: Int, next: Option[Node] }
+effect Probe {
+    effect Inner {
+        fn tick() -> Int
+        fn make() -> Node {
+            with arena { Node { v: probe.tick(), next: None } }
+        }
+    }
+}
+fn main() {
+    with handler Probe { fn tick() -> Int { 1 } } {
+        io.println("{probe.make().v}")
+    }
+}
+"#
+
+let CYCLE_TEST = #"type Node { v: Int, next: Option[Node] }
+test "make" {
+    let n = with arena { Node { v: 1, next: None } }
+    assert_eq(n.v, 1)
+}
+fn main() { }
+"#
+
+test "a recursive value that leaves an arena in an impl method is E0701 in check and build" {
+    expect_refused("cycle_method/check", check("cycle_method", CYCLE_METHOD), "ArenaTypeContainsCycle", 1)
+    expect_refused("cycle_method/build", build("cycle_method", CYCLE_METHOD), "ArenaTypeContainsCycle", 1)
+}
+
+test "a recursive value that leaves an arena in a trait default method is E0701 in check and build" {
+    expect_refused("cycle_default/check", check("cycle_default", CYCLE_DEFAULT), "ArenaTypeContainsCycle", 1)
+    expect_refused("cycle_default/build", build("cycle_default", CYCLE_DEFAULT), "ArenaTypeContainsCycle", 1)
+}
+
+test "a recursive value that leaves an arena in a derived effect operation is E0701 in check and build" {
+    expect_refused("cycle_op/check", check("cycle_op", CYCLE_DERIVED_OP), "ArenaTypeContainsCycle", 1)
+    expect_refused("cycle_op/build", build("cycle_op", CYCLE_DERIVED_OP), "ArenaTypeContainsCycle", 1)
+}
+
+test "a recursive value that leaves an arena in a test block is E0701 in check and test" {
+    expect_refused("cycle_test/check", check("cycle_test", CYCLE_TEST), "ArenaTypeContainsCycle", 1)
+    expect_refused("cycle_test/test", run_tests("cycle_test", CYCLE_TEST), "ArenaTypeContainsCycle", 1)
+}
+
+test "a recursive value that leaves an arena in a module let initializer is E0701 in check and build" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+let G = with arena { Node { v: 1, next: None } }
+fn main() { io.println("{G.v}") }
+"#
+    expect_refused("cycle_let/check", check("cycle_let", src), "ArenaTypeContainsCycle", 1)
+    expect_refused("cycle_let/build", build("cycle_let", src), "ArenaTypeContainsCycle", 1)
+}
+
+// ── E0700: an arena value is stored where it outlives the block ──────────────────────
+
+test "an arena list pushed onto an outside list in a test block is E0700" {
+    let src = #"test "escape" {
+    let mut keep: List[List[Int]] = []
+    with arena {
+        let xs = [1, 2, 3]
+        keep.push(xs)
+    }
+    assert_eq(keep.len(), 1)
+}
+fn main() { }
+"#
+    expect_refused("arena_push_test/check", check("arena_push_test", src), "ArenaValueEscapes", 1)
+    expect_refused("arena_push_test/test", run_tests("arena_push_test", src), "ArenaValueEscapes", 1)
+}
+
+let PUSH_METHOD = #"type Bag { k: Int }
+trait Fill { fn fill(self) -> Int }
+impl Fill for Bag {
+    fn fill(self) -> Int {
+        let mut keep: List[List[Int]] = []
+        with arena {
+            let xs = [self.k, 2]
+            keep.push(xs)
+        }
+        keep.len()
+    }
+}
+fn main() { io.println("{Bag { k: 1 }.fill()}") }
+"#
+
+let PUSH_DEFAULT = #"type Bag { k: Int }
+trait Fill {
+    fn fill(self) -> Int {
+        let mut keep: List[List[Int]] = []
+        with arena {
+            let xs = [1, 2]
+            keep.push(xs)
+        }
+        keep.len()
+    }
+}
+impl Fill for Bag {
+    fn fill(self) -> Int { self.k }
+}
+fn main() { io.println("{Bag { k: 1 }.fill()}") }
+"#
+
+let PUSH_DERIVED_OP = #"effect Probe {
+    effect Inner {
+        fn tick() -> Int
+        fn fill() -> Int {
+            let mut keep: List[List[Int]] = []
+            with arena {
+                let xs = [probe.tick(), 2]
+                keep.push(xs)
+            }
+            keep.len()
+        }
+    }
+}
+fn main() {
+    with handler Probe { fn tick() -> Int { 1 } } {
+        io.println("{probe.fill()}")
+    }
+}
+"#
+
+test "an arena list pushed onto an outside list in an impl method is E0700" {
+    expect_refused("push_method/check", check("push_method", PUSH_METHOD), "ArenaValueEscapes", 1)
+    expect_refused("push_method/build", build("push_method", PUSH_METHOD), "ArenaValueEscapes", 1)
+}
+
+test "an arena list pushed onto an outside list in a trait default method is E0700" {
+    expect_refused("push_default/check", check("push_default", PUSH_DEFAULT), "ArenaValueEscapes", 1)
+    expect_refused("push_default/build", build("push_default", PUSH_DEFAULT), "ArenaValueEscapes", 1)
+}
+
+test "an arena list pushed onto an outside list in a derived effect operation is E0700" {
+    expect_refused("push_op/check", check("push_op", PUSH_DERIVED_OP), "ArenaValueEscapes", 1)
+    expect_refused("push_op/build", build("push_op", PUSH_DERIVED_OP), "ArenaValueEscapes", 1)
+}
+
+// ── E0650: a spawned task captures a mutable root ────────────────────────────────────
+
+let SPAWN_METHOD = #"type Counter { k: Int }
+trait Count { fn count(self) -> Int ! Async }
+impl Count for Counter {
+    fn count(self) -> Int ! Async {
+        let mut c = self.k
+        async.scope {
+            async.spawn(fn() { c = c + 1 })
+        }
+        c
+    }
+}
+fn main() { io.println("{Counter { k: 1 }.count()}") }
+"#
+
+let SPAWN_DEFAULT = #"type Counter { k: Int }
+trait Count {
+    fn count(self) -> Int ! Async {
+        let mut c = 0
+        async.scope {
+            async.spawn(fn() { c = c + 1 })
+        }
+        c
+    }
+}
+impl Count for Counter {
+    fn count(self) -> Int ! Async { self.k }
+}
+fn main() { io.println("{Counter { k: 1 }.count()}") }
+"#
+
+let SPAWN_TEST = #"test "count" {
+    let mut c = 0
+    async.scope {
+        async.spawn(fn() { c = c + 1 })
+    }
+    assert_eq(c, 1)
+}
+fn main() { }
+"#
+
+test "a mutable capture in a task spawned in an impl method is E0650" {
+    expect_refused("spawn_method/check", check("spawn_method", SPAWN_METHOD), "MutableCaptureInSpawn", 1)
+    expect_refused("spawn_method/build", build("spawn_method", SPAWN_METHOD), "MutableCaptureInSpawn", 1)
+}
+
+test "a mutable capture in a task spawned in a trait default method is E0650" {
+    expect_refused("spawn_default/check", check("spawn_default", SPAWN_DEFAULT), "MutableCaptureInSpawn", 1)
+    expect_refused("spawn_default/build", build("spawn_default", SPAWN_DEFAULT), "MutableCaptureInSpawn", 1)
+}
+
+test "a mutable capture in a task spawned in a test block is E0650" {
+    expect_refused("spawn_test/check", check("spawn_test", SPAWN_TEST), "MutableCaptureInSpawn", 1)
+    expect_refused("spawn_test/test", run_tests("spawn_test", SPAWN_TEST), "MutableCaptureInSpawn", 1)
+}

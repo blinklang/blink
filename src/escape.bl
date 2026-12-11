@@ -1287,8 +1287,7 @@ fn emit_spawn_scoped_capture(node: Int, binder: Int) ! Diag.Report {
 // The body is walked here, not from walk_expr, because a `let mut` closure's value may
 // come from any assignment in the body, before or after the spawn.
 
-fn check_spawn_mut_captures(fn_node: Int) ! Diag.Report {
-    let body = node_body(fn_node)
+fn check_spawn_mut_captures(body: Int) ! Diag.Report {
     if body == -1 { return }
     let mut kids: List[Int] = []
     smc_walk(body, body, kids)
@@ -2896,15 +2895,25 @@ fn check_closure_captures(closure_node: Int) ! Diag.Report {
     cc_scan(body, pnames)
 }
 
-@allow(UnrestoredMutation, IncompleteStateRestore)
 fn analyze_fn(fn_node: Int) ! Diag.Report {
+    analyze_body(fn_node, node_body(fn_node), node_type_ann(fn_node), find_arena_effect_node(fn_node))
+}
+
+// A module `let` runs its initializer once, as a body with no parameters whose result the
+// global keeps.
+fn analyze_module_let(let_node: Int) ! Diag.Report {
+    analyze_body(let_node, node_value(let_node), node_type_ann(let_node), -1)
+}
+
+// Each body starts from fresh walk state, so the state it leaves needs no restore.
+@allow(UnrestoredMutation, IncompleteStateRestore)
+fn analyze_body(owner: Int, body: Int, ann: Int, arena_eff_node: Int) ! Diag.Report {
     let saved_source = diag_source_file
-    diag_source_file = diag_file_for_node(fn_node)
-    diag_push_allows(fn_node)
+    diag_source_file = diag_file_for_node(owner)
+    diag_push_allows(owner)
     ea_frames = []
     ea_closeable_scopes = []
     ea_reset_ffi_scope_state()
-    let arena_eff_node = find_arena_effect_node(fn_node)
     ea_fn_declares_arena = if arena_eff_node != -1 { 1 } else { 0 }
     ea_fn_arena_any_call = 0
     ea_fn_arena_bare_call = 0
@@ -2912,21 +2921,21 @@ fn analyze_fn(fn_node: Int) ! Diag.Report {
     ea_body_frame_base = []
     ea_reset_closure_state()
     ea_push_binds()
-    let mut params: List[Str] = []
-    push_param_names(fn_node, params)
-    ea_bind_all(params)
-    ffi_tag_params(fn_node)
-    let ann = node_type_ann(fn_node)
+    if node_kind(owner) != NodeKind.LetBinding {
+        let mut params: List[Str] = []
+        push_param_names(owner, params)
+        ea_bind_all(params)
+        ffi_tag_params(owner)
+    }
     ea_push_body(if ann == -1 { -1 } else { tc_lookup_node_tid(ann) })
-    let body = node_body(fn_node)
     if body != -1 {
         walk_expr(body, 0)
         // A function with no declared return type returns nothing.
         if ann != -1 { check_body_tail_flows(body, tc_lookup_node_tid(ann)) }
     }
-    check_spawn_mut_captures(fn_node)
+    check_spawn_mut_captures(body)
     ea_pop_body()
-    check_redundant_arena_effect(fn_node, arena_eff_node)
+    check_redundant_arena_effect(owner, arena_eff_node)
     diag_clear_allows()
     diag_source_file = saved_source
 }
@@ -3009,47 +3018,34 @@ pub fn analyze_escapes(program: Int) ! State, Diag.Report {
     ea_promoted_closures = Map()
     ea_closure_parent = Map()
 
-    let fns_sl = node_params(program)
-    if fns_sl == -1 { return }
+    analyze_list(node_params(program))
+    analyze_methods_of(node_methods(program))
+    analyze_methods_of(node_arms(program))
+    analyze_list(node_captures(program))
+    for op in effect_derived_ops(program) { analyze_fn(op) }
+    let lets_sl = node_stmts(program)
     let mut i = 0
-    while i < sublist_length(fns_sl) {
-        analyze_fn(sublist_get(fns_sl, i))
+    while lets_sl != -1 && i < sublist_length(lets_sl) {
+        let decl = sublist_get(lets_sl, i)
+        if node_kind(decl) == NodeKind.LetBinding { analyze_module_let(decl) }
         i = i + 1
     }
-    check_spawn_mut_captures_outside_fns(program)
 }
 
-// analyze_fn sees only top-level fns, but a method, a trait default body, a derived
-// effect operation or a test may spawn a task too.
-fn check_spawn_mut_captures_outside_fns(program: Int) ! Diag.Report {
-    check_spawn_mut_captures_of_holders(node_methods(program))
-    check_spawn_mut_captures_of_holders(node_arms(program))
-    check_spawn_mut_captures_of_list(node_captures(program))
-    for op in effect_derived_ops(program) { check_spawn_mut_captures_in(op) }
-}
-
-fn check_spawn_mut_captures_of_holders(holders_sl: Int) ! Diag.Report {
+// A method, a trait default body, a derived effect operation and a test run code as a
+// function does, so each one gets the same walk.
+fn analyze_methods_of(holders_sl: Int) ! Diag.Report {
     let mut i = 0
     while holders_sl != -1 && i < sublist_length(holders_sl) {
-        check_spawn_mut_captures_of_list(node_methods(sublist_get(holders_sl, i)))
+        analyze_list(node_methods(sublist_get(holders_sl, i)))
         i = i + 1
     }
 }
 
-fn check_spawn_mut_captures_of_list(owners_sl: Int) ! Diag.Report {
+fn analyze_list(owners_sl: Int) ! Diag.Report {
     let mut i = 0
     while owners_sl != -1 && i < sublist_length(owners_sl) {
-        check_spawn_mut_captures_in(sublist_get(owners_sl, i))
+        analyze_fn(sublist_get(owners_sl, i))
         i = i + 1
     }
-}
-
-@allow(UnrestoredMutation, IncompleteStateRestore)
-fn check_spawn_mut_captures_in(owner: Int) ! Diag.Report {
-    let saved_source = diag_source_file
-    diag_source_file = diag_file_for_node(owner)
-    diag_push_allows(owner)
-    check_spawn_mut_captures(owner)
-    diag_clear_allows()
-    diag_source_file = saved_source
 }
