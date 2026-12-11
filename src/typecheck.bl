@@ -5378,6 +5378,26 @@ fn tc_builtin_recv_call_binds(sig: Int, recv: Int) -> Map[Str, Int] {
     tc_with_self_binds(if im == -1 { Map() } else { tc_impl_binds_read_off(im, recv) }, recv)
 }
 
+// `binds` with the impl binders of `sig`'s impl added from `impl_binds` by binder key alone, so a
+// method bound such as `Conv[Self]` reads the receiver's type arguments once its scope is left.
+// No name key: a binder's own bounds are the impl's, checked by tc_check_method_impl_bounds.
+fn tc_with_impl_binder_keys(binds: Map[Str, Int], sig: Int, impl_binds: Map[Str, Int]) -> Map[Str, Int] {
+    let im = tc_method_block.get(fnsig_pool.get(sig).unwrap().decl) ?? -1
+    if im == -1 || node_kind(im) != NodeKind.ImplBlock || node_impl_binders(im) == -1 { return binds }
+    let mut out = binds
+    let binders = node_impl_binders(im)
+    for i in 0..sublist_length(binders) {
+        let key = tc_binder_key(sublist_get(binders, i), node_name(sublist_get(binders, i)))
+        if !out.contains_key(key) {
+            match impl_binds.get(key) {
+                Some(tid) => out.insert(key, tid)
+                None => {}
+            }
+        }
+    }
+    out
+}
+
 // `binds` with `Self` read as the receiver `recv`, where `binds` does not already answer it.
 fn tc_with_self_binds(binds: Map[Str, Int], recv: Int) -> Map[Str, Int] {
     let mut out = binds
@@ -6012,8 +6032,9 @@ type BodyFrames {
     self_frame: SelfFrame
 }
 
-// The abstract `Self` a trait's default bodies see, bounded by the trait's guarantee set.
-// Each walk of a default body enters it, so a check reads the same `Self` in every pass.
+// A saved `Self`: the trait and the type that `Self` names. A walk of a trait's default body
+// enters the abstract `Self`, bounded by the trait's guarantee set, so a check reads the same
+// `Self` in every pass. A bound scope (BoundScope) enters the `Self` of the bound's writer.
 type SelfFrame {
     saved_trait: Str
     saved_tid: Int
@@ -10154,13 +10175,22 @@ fn tc_bound_binders(writer: Int) -> BoundBinders {
 }
 
 // The scope a bound of `writer` reads its names in, entered over the body being checked:
-// the binders of `writer` alone, and its module.
+// the binders of `writer` alone, its module, and its `Self`.
 type BoundScope {
     binders: BoundBinders
     saved_module: Str
     saved_frames: List[TpFrame]
     saved_active: Map[Str, Int]
     saved_suppress: Int
+    saved_self: SelfFrame
+}
+
+// The `Self` a bound of `writer` reads: the target type for a method in an impl body, and the
+// trait's abstract `Self` anywhere else, which the call's binds replace. The bound arguments of
+// an impl header have no `Self` (E0569). A generic impl's target keeps its binders, which the
+// call's binds give by binder key (tc_with_impl_binder_keys).
+fn tc_bound_self_tid(writer: Int) -> Int ! State, Diag.Report {
+    tc_impl_recv_tid(tc_method_block.get(writer) ?? -1)
 }
 
 // A bound's names mean what they mean where `writer` writes it, and not in the body being
@@ -10168,8 +10198,10 @@ type BoundScope {
 // `fn g[U: Conv[K]]`, `K` is the K of g's module even where the caller has a binder `K`.
 @allow(UnrestoredMutation)
 fn tc_enter_bound_scope(writer: Int) -> BoundScope ! TypeCheck.Resolve, Diag.Report {
-    let s = BoundScope { binders: tc_bound_binders(writer), saved_module: nr_current_module, saved_frames: tc_tp_frames, saved_active: tc_active_tparams, saved_suppress: tc_suppress_ann_validation }
+    let s = BoundScope { binders: tc_bound_binders(writer), saved_module: nr_current_module, saved_frames: tc_tp_frames, saved_active: tc_active_tparams, saved_suppress: tc_suppress_ann_validation, saved_self: SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid } }
     nr_current_module = tc_body_module(writer)
+    tc_current_self_trait = ""
+    tc_current_self_tid = tc_bound_self_tid(writer)
     tc_tp_frames = []
     tc_active_tparams = Map()
     tc_suppress_ann_validation = 1
@@ -10183,6 +10215,8 @@ fn tc_leave_bound_scope(s: BoundScope) {
     tc_pop_tparam_scope(s.binders.own)
     tc_pop_tparam_scope(s.binders.outer)
     tc_suppress_ann_validation = s.saved_suppress
+    tc_current_self_tid = s.saved_self.saved_tid
+    tc_current_self_trait = s.saved_self.saved_trait
     tc_active_tparams = s.saved_active
     tc_tp_frames = s.saved_frames
     nr_current_module = s.saved_module
@@ -48332,7 +48366,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // with tc_impl_where_bounds_hold. Additive: the return path is untouched.
                 let mfs = fnsig_pool.get(sig).unwrap()
                 if mfs.type_params_count > 0 {
-                    let mbinds = build_typevar_binds(sig, node_args(node), mtids, 1)
+                    let mbinds = tc_with_impl_binder_keys(build_typevar_binds(sig, node_args(node), mtids, 1), sig, rbinds)
                     tc_check_bounds_for_binds(sig, mbinds, node)
                     // A method declaring its own type parameter has the same closure-argument
                     // ordering problem a free function does, and the receiver does not answer it.
@@ -48769,7 +48803,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         }
                         let qt_tids = tc_check_qualified_trait_args("{obj_name}.{method}", qt_sig, qt_args, node, qt_ibinds)
                         if tc_decl_has_own_type_params(qt_fs.decl) != 0 {
-                            tc_check_bounds_for_binds(qt_sig, build_typevar_binds(qt_sig, qt_args, qt_tids, 0), node)
+                            tc_check_bounds_for_binds(qt_sig, tc_with_impl_binder_keys(build_typevar_binds(qt_sig, qt_args, qt_tids, 0), qt_sig, qt_ibinds), node)
                             return substitute_typevar_tid(tc_instantiate_generic_call(qt_sig, qt_args, qt_tids, node, 0, qt_ibinds), qt_ibinds)
                         }
                         return substitute_typevar_tid(qt_fs.ret, qt_ibinds)
@@ -48896,7 +48930,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         let q_tids = check_arg_shapes_with_binds("{obj_written}.{method}", q_sig, q_args, 0, node, q_binds)
                         tc_check_static_impl_bounds(q_im, q_sig, self_tid, node)
                         if tc_decl_has_own_type_params(q_decl) != 0 {
-                            tc_check_bounds_for_binds(q_sig, build_typevar_binds(q_sig, q_args, q_tids, 0), node)
+                            tc_check_bounds_for_binds(q_sig, tc_with_impl_binder_keys(build_typevar_binds(q_sig, q_args, q_tids, 0), q_sig, q_binds), node)
                             return substitute_typevar_tid(tc_instantiate_generic_call(q_sig, q_args, q_tids, node, 0, q_binds), q_binds)
                         }
                         return tc_note_open_value(node, substitute_typevar_tid(fnsig_pool.get(q_sig).unwrap().ret, q_binds))
