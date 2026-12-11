@@ -458,7 +458,7 @@ let port = Port.try_from(user_input)?
 let small: I8 = I8.try_from(big_number)?
 ```
 
-**Why fixed `ConversionError`, not per-impl error types.** Blink has no associated types. A generic `TryFrom[T, E]` would be more precise but creates cascading boilerplate: every TryFrom impl needs a custom error type, every call site needs a From impl to propagate that error into the caller's error type. A fixed ConversionError keeps the diagnostic story simple and eliminates trait-impl boilerplate explosion. (Vote: 3-2, Systems/PLT dissented wanting generic `TryFrom[T, E]`.)
+**Why fixed `ConversionError`, not per-impl error types.** A generic `TryFrom[T, E]` would be more precise but creates cascading boilerplate: every TryFrom impl needs a custom error type, every call site needs a From impl to propagate that error into the caller's error type. A fixed ConversionError keeps the diagnostic story simple and eliminates trait-impl boilerplate explosion. (Vote: 3-2, Systems/PLT dissented wanting generic `TryFrom[T, E]`.)
 
 **Refinement type integration.** Refinement types (§3b.1) auto-generate `TryFrom` impls. `type Port = Int @where(self > 0 && self <= 65535)` generates:
 
