@@ -7783,15 +7783,19 @@ An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[In
 **Rules judged on each instance.** A bound cannot state every fact about the type that `T` stands for. Each rule on this list is judged on each instance of the function that exists in the program:
 
 1. The type argument of `Ptr[T]` is one that `Ptr` accepts: `error[InvalidPtrTypeParam]` (E0810), §9.1.1 *The `Ptr[T]` Type*.
+2. A value that crosses an arena boundary has a type that arena promotion can copy: `error[ArenaTypeContainsCycle]` (E0701), §5.2.1 *Promotion*. This covers each way a value crosses: the value of a `with arena { }` block, a value whose type holds `T` (`List[T]`, `Option[T]`, a field of type `T`), and each capture of a closure that leaves the block.
 
-The list is closed. A new entry is a change to this spec. `T := Void` is not on the list: a type parameter cannot be `Void`, written or inferred, and the signature alone decides it (E0828, §9.1.1). So `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
+The list is closed. A new entry is a change to this spec. Each entry is a fact about how a type is laid out or copied, which no bound states. An entry is never about what a type can do: that is a trait, and a bound states it. `T := Void` is not on the list: a type parameter cannot be `Void`, written or inferred, and the signature alone decides it (E0828, §9.1.1). So `.deref()` on a `Ptr[T]` in a body never gives E0825. Each other rule about the type that `T` stands for is judged once, in the body. The list never covers trait or impl resolution: methods, static calls, conversions, operators, `==`, interpolation and `Hash` for a `Map` key. A generic function with no instance gets no judgment from the list.
 
-**A conversion that fails in an instance is a compiler bug.** The body proves each conversion obligation at its definition, so no instance of a body that passes the check can fail one. When monomorphization finds a conversion obligation that fails in an instance, the compiler stops with an internal compiler error (exit code `101`), never a user diagnostic. Its text says "compiler bug" and names the obligation, such as `From[Int] for Str`. So `blink check` and `blink build` give the same verdict (§6.7). This rule does not change the list above: E0810 for `Ptr[T]` stays a user error on each instance.
+**A conversion that fails in an instance is a compiler bug.** The body proves each conversion obligation at its definition, so no instance of a body that passes the check can fail one. When monomorphization finds a conversion obligation that fails in an instance, the compiler stops with an internal compiler error (exit code `101`), never a user diagnostic. Its text says "compiler bug" and names the obligation, such as `From[Int] for Str`. So `blink check` and `blink build` give the same verdict (§6.7). This rule does not change the list above: E0810 for `Ptr[T]` and E0701 for a type that crosses an arena stay user errors on each instance.
 
 ```blink
 @trusted(audit: "RAW-1")
 fn p[T](x: Ptr[T]) -> Int { ... }      // the `Ptr[T]` rule is judged on each instance of `p`
 fn q[T](a: T) -> Str { Str.from(a) }   // trait resolution: judged once, in the body (E0306)
+fn keep[T](mk: fn() -> T) -> T {       // the arena rule is judged on each instance of `keep`
+    with arena { mk() }
+}
 ```
 
 **Where a per-instance error points.** The primary location is the first call whose type arguments hold no type parameter. That is the call that the user wrote with concrete types. The error adds one note for each generic call between that call and the body, and one note at the line of the body that holds the rule. The compiler may fold a long chain of notes.
@@ -7827,6 +7831,8 @@ error[InvalidPtrTypeParam]: `Str` is not FFI-compatible as the pointee of `Ptr[T
   note: required by `inner[T]`, called at lib.bl:10:5
   note: required by `Ptr[T]` in `inner`, at lib.bl:4:16
 ```
+
+**A per-instance error stops the build.** `blink check` and `blink build` both judge the list, so both print the same errors and exit `1` (§6.7). The compiler judges every instance first, then stops before it makes code. No internal error follows a per-instance error, and its exit code is never `101`.
 
 #### Bounds on a Type Declaration
 

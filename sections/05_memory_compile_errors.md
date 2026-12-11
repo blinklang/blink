@@ -96,6 +96,55 @@ A value that crosses a `with arena { }` boundary is copied out of the arena. The
 
 A type that contains a cycle, directly or through other types, cannot cross an arena boundary. The compiler rejects it with `error[E0701]: arena type contains a cycle`.
 
+When the type of a crossing value holds no type parameter, the rule is judged once, in the body. When it holds a type parameter, the rule is judged on each instance (§3.6 *Rules judged on each instance*), and the error points at the call that gives the type parameter a type with a cycle. The rule is the same for the value of the block, for a value whose type holds `T`, and for each capture of a closure that leaves the block. `blink check` and `blink build` give the same verdict.
+
+```blink
+type Node { v: Int, next: Option[Node] }
+type Pair { a: Int, b: Int }
+
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+
+fn wrap[T](mk: fn() -> T) -> T {
+    keep(mk)
+}
+
+fn list_of[T](x: T) -> List[T] {
+    with arena { [x] }
+}
+
+fn later[T](x: T) -> fn() -> T {
+    with arena {
+        let f = fn() { x }
+        f
+    }
+}
+
+fn local() -> Node {
+    with arena { Node { v: 1, next: None } }                // E0701 here, in the body: the type holds no type parameter
+}
+
+fn main() {
+    let p = keep(fn() { Pair { a: 1, b: 2 } })              // ok
+    let k = keep(fn() { 7 })                                // ok
+    let n = wrap(fn() { Node { v: 1, next: None } })        // E0701 here
+    let xs = list_of(Node { v: 2, next: None })             // E0701 here: `List[Node]` leaves the arena
+    let f = later(Node { v: 3, next: None })                // E0701 here, with a note at the closure that captures `x`
+}
+```
+
+The error for `n`, from both `blink check` and `blink build`, with exit code `1`:
+
+```
+error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
+  --> main.bl:30:13
+  note: required by `keep[T]`, called at main.bl:9:5
+  note: `T` leaves the arena in `keep`, at main.bl:5:18
+  note: `Node` holds itself through field `next: Option[Node]`
+  help: build this value outside the `with arena { }` block, or return a part of it whose type does not hold itself
+```
+
 ##### Escape rule
 
 An allocation site inside an `! Arena` function is classified as either **promoted** or **escaped**:
@@ -134,7 +183,7 @@ The nearest enclosing arena is the promotion target. A value promoted from the o
 ##### Error codes
 
 - `E0700 ArenaValueEscapes` — an allocation site reaches a non-return position (closure capture, field store on non-arena target, argument to a non-arena-local parameter, module-level `let mut` assignment). The message prints the resolved promotion target: `would be promoted into: outer arena` when the escaping block is nested inside another `with arena`, otherwise `would be promoted into: GC heap`.
-- `E0701 ArenaTypeContainsCycle` — a type crossing a `with arena { }` boundary contains a cycle (directly or transitively). Break the cycle or allocate the cyclic value on the GC heap outside the arena.
+- `E0701 ArenaTypeContainsCycle` — a type crossing a `with arena { }` boundary contains a cycle (directly or transitively). This covers the value of the block, a value whose type holds a type parameter (judged on each instance, §3.6 *Rules judged on each instance*) and each capture of a closure that leaves the block. Break the cycle or allocate the cyclic value on the GC heap outside the arena.
 - `E0702a ArenaClosureTailNonLiteral` — the tail evaluates to a closure whose origin isn't a closure literal bound in this block (e.g. returned from a call, or reassigned through a variable). Fix: construct the closure outside the `with arena { }` block, or bind it via `let f = fn(…) { … }` immediately inside the block.
 - `E0702d ArenaClosureUnsupportedCapture` — a closure-tail capture is of a kind that cannot be copied out of the arena. Fix: construct the closure outside the arena block.
 
