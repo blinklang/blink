@@ -232,17 +232,15 @@ test "Self in an impl for a concrete type is that type, and each site reports" {
     }
 }
 
-test.failing(
-    "a type argument that holds a type parameter is judged through the impls that hold for it",
-    reason: "the rigid check does not yet judge a type parameter held inside another type argument",
-) {
+test "a type argument that holds a type parameter is judged through the impls that hold for it" {
     let bx = "type Bx[X] \{ v: X \}\n"
     let blanket = compile("{bx}impl[X: Tr] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\nfn sb[U](s: S[Bx[U]]) -> Int \{ 1 \}", "_r_box_blanket")
     assert_eq(count(blanket, "E0306"), 1, blanket)
     assert_eq(errors(blanket), 1, blanket)
     let l = line_at(blanket, "E0306", ROW + 2, 15)
     assert(l != "", blanket)
-    assert(l.contains("`U` has no Tr bound"), blanket)
+    assert(l.contains("`U` does not satisfy the Tr bound on type parameter X of `Bx`'s impl of Tr: `U` has no Tr bound"), blanket)
+    assert(l.contains("`S` declares `T: Tr` at "), blanket)
     assert(has_fix(l, ": Tr", ROW + 2, 8), blanket)
     let none = compile("{bx}fn sn[U](s: S[Bx[U]]) -> Int \{ 1 \}", "_r_box_none")
     assert_eq(count(none, "E0306"), 1, none)
@@ -251,6 +249,142 @@ test.failing(
     assert(n != "", none)
     assert(n.contains("`Bx[U]` does not satisfy the Tr bound on type parameter T of S"), none)
     assert(!n.contains("\"fix\":"), none)
+}
+
+// A box type with a blanket impl of Tr: `Bx[X]` is Tr when `X` is Tr. Rows after it start at BOX_ROW.
+let BOX = "type Bx[X] \{ v: X \}\nimpl[X: Tr] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\n"
+let BOX_ROW = 10
+
+// The program's only error is one E0306 at the written argument, for `U` through `Bx`'s impl of Tr.
+fn expect_held(out: Str, tv: Str, line: Int, col: Int, fix_line: Int, fix_col: Int) {
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", line, col)
+    assert(l != "", out)
+    assert(l.contains("`{tv}` does not satisfy the Tr bound on type parameter X of `Bx`'s impl of Tr: `{tv}` has no Tr bound"), out)
+    assert(l.contains("`S` declares `T: Tr` at "), out)
+    assert(has_fix(l, ": Tr", fix_line, fix_col), out)
+}
+
+test "a type parameter held two levels down is judged through each impl" {
+    let out = compile("{BOX}fn sbb[U](s: S[Bx[Bx[U]]]) -> Int \{ 1 \}", "_r_held_nested")
+    expect_held(out, "U", BOX_ROW, 16, BOX_ROW, 9)
+}
+
+test "a held type parameter and a bare one share one report for the binder and trait" {
+    expect_held(compile("{BOX}fn sc[U](a: S[Bx[U]], b: S[U]) -> Int \{ 1 \}", "_r_held_then_bare"), "U", BOX_ROW, 15, BOX_ROW, 8)
+    let bare_first = compile("{BOX}fn sd[U](a: S[U], b: S[Bx[U]]) -> Int \{ 1 \}", "_r_bare_then_held")
+    expect_rigid(bare_first, "U", BOX_ROW, 15, BOX_ROW, 8, ": Tr")
+}
+
+test "after a held report, the rest of the item is checked as if the bound were written" {
+    expect_held(compile("{BOX}fn se[U](s: S[Bx[U]]) -> Int \{ s.v.v.m() + s.v.m() \}", "_r_held_recover_method"), "U", BOX_ROW, 15, BOX_ROW, 8)
+    let lit = compile("{BOX}fn sf[U](u: U) -> Int \{\n    let s: S[Bx[U]] = S \{ v: Bx \{ v: u \} \}\n    let t = S \{ v: u \}\n    s.v.m() + t.v.m()\n\}", "_r_held_recover_literal")
+    expect_held(lit, "U", BOX_ROW + 1, 14, BOX_ROW, 8)
+}
+
+// The recovery comes only after the report (sections/03_types.md §3.6, "The count of reports").
+test "a use above a held annotation that reports is not recovered" {
+    let out = compile("{BOX}fn sg[U](u: U) -> Int \{\n    let n = u.m()\n    let s: S[Bx[U]] = S \{ v: Bx \{ v: u \} \}\n    n\n\}", "_r_held_late_ann")
+    assert_eq(count(out, "E0505"), 1, out)
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 2, out)
+    assert(line_at(out, "E0306", BOX_ROW + 2, 14) != "", out)
+}
+
+test "a call that reports for the binder and trait is the one report" {
+    let out = compile("{BOX}fn need[T: Tr](t: T) -> Int \{ 1 \}\nfn sk[U](b: Bx[U]) -> Int \{\n    let n = need(b)\n    let s: S[Bx[U]] = S \{ v: b \}\n    n\n\}", "_r_held_call_first")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    assert(line_at(out, "E0306", BOX_ROW + 2, 13) != "", out)
+}
+
+test "an impl that needs two traits reports each trait once, and the second fix writes the list" {
+    let two = "type Bx[X] \{ v: X \}\nimpl[X: Tr + Tr2] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\n"
+    let out = compile("{two}fn sh[U](s: S[Bx[U]], t: S[Bx[U]]) -> Int \{ 1 \}", "_r_held_two_traits")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert_eq(errors(out), 2, out)
+    let tr = report_for(out, "E0306", BOX_ROW, 15, "Tr")
+    assert(tr != "", out)
+    assert(has_fix(tr, ": Tr", BOX_ROW, 8), out)
+    let tr2 = report_for(out, "E0306", BOX_ROW, 15, "Tr2")
+    assert(tr2 != "", out)
+    assert(has_fix(tr2, ": Tr + Tr2", BOX_ROW, 8), out)
+}
+
+test "a literal whose inferred argument holds a type parameter reports at its head" {
+    let out = compile("{BOX}fn si[U](u: U) -> Int \{\n    let s = S \{ v: Bx \{ v: u \} \}\n    1\n\}", "_r_held_literal")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", BOX_ROW + 1, 13)
+    assert(l != "", out)
+    assert(l.contains("T := Bx[U]"), out)
+    assert(has_fix(l, ": Tr", BOX_ROW, 8), out)
+}
+
+test "a field, an alias, an impl header and a where clause are judged through the impls" {
+    expect_held(compile("{BOX}type W4[T] \{ s: S[Bx[T]] \}", "_r_held_field"), "T", BOX_ROW, 19, BOX_ROW, 10)
+    expect_held(compile("{BOX}type A4[X] = S[Bx[X]]", "_r_held_alias"), "X", BOX_ROW, 16, BOX_ROW, 10)
+    // A receiver that nests two generics is E0908 today, so the header writes the type in its
+    // trait argument.
+    let hdr = compile("{BOX}trait Q[A] \{ fn q(self) -> Int \}\nimpl[T] Q[S[Bx[T]]] for Bx[T] \{ fn q(self) -> Int \{ 1 \} \}", "_r_held_impl")
+    expect_held(hdr, "T", BOX_ROW + 1, 13, BOX_ROW + 1, 7)
+    let wh = compile("{BOX}trait Q \{ fn q(self) -> Int \}\nimpl[X] Q for Bx[X] where X: Tr2 \{\n    fn q(self) -> Int \{\n        let s: S[Bx[X]] = S \{ v: self \}\n        s.v.v.m() + self.v.n()\n    \}\n\}", "_r_held_where")
+    assert_eq(count(wh, "E0306"), 1, wh)
+    assert_eq(errors(wh), 1, wh)
+    let l = line_at(wh, "E0306", BOX_ROW + 3, 18)
+    assert(l != "", wh)
+    // The help is the one a call gives for a binder bounded in a where clause.
+    assert(l.contains("write ` + Tr` on the bound list of `X`"), wh)
+    assert(!l.contains("\"fix\":"), wh)
+}
+
+test "Self in a generic impl is its receiver, judged through the impls" {
+    let out = compile("{BOX}trait Q \{ fn q(self) -> Int \}\nimpl[X] Q for Bx[X] \{\n    fn q(self) -> Int \{\n        let s: S[Self] = S \{ v: self \}\n        s.v.m()\n    \}\n\}", "_r_held_impl_self")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", BOX_ROW + 3, 18)
+    assert(l != "", out)
+    assert(l.contains("`X` has no Tr bound"), out)
+    assert(has_fix(l, ": Tr", BOX_ROW + 1, 7), out)
+}
+
+test "Self held in a trait signature reports until the trait has the supertrait" {
+    let out = compile("{BOX}trait Foo \{ fn g(self) -> S[Bx[Self]] \}", "_r_held_trait_self")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", BOX_ROW, 29)
+    assert(l != "", out)
+    assert(l.contains("write the bound on the trait: `trait Foo: Tr`"), out)
+    assert(!l.contains("\"fix\":"), out)
+}
+
+test "a held type parameter whose binder writes the bound passes" {
+    expect_compiles_clean(compile("{BOX}fn sp[U: Tr](s: S[Bx[U]]) -> Int \{ s.v.m() \}", "_r_held_pass_fn"), "a fn binder writes the bound")
+    expect_compiles_clean(compile("{BOX}type W5[T: Tr] \{ s: S[Bx[T]] \}", "_r_held_pass_field"), "a type binder writes the bound")
+    expect_compiles_clean(compile("{BOX}trait Q \{ fn q(self) -> Int \}\nimpl[X: Tr] Q for Bx[X] \{ fn q(self) -> Int \{ let s: S[Self] = S \{ v: self \}\n s.v.m() \} \}", "_r_held_pass_impl_self"), "an impl binder writes the bound")
+    expect_compiles_clean(compile("{BOX}trait Foo: Tr \{ fn g(self) -> S[Bx[Self]] \}", "_r_held_pass_supertrait"), "a supertrait gives Self the bound")
+    expect_compiles_clean(compile("type Bx[X] \{ v: X \}\nimpl[X] Tr for Bx[X] \{ fn m(self) -> Int \{ 1 \} \}\nfn su[U](s: S[Bx[U]]) -> Int \{ s.v.m() \}", "_r_held_pass_unbounded_impl"), "an impl with no bound holds for each argument")
+}
+
+test "a held type parameter meets a core-trait bound only through its own binder" {
+    let eq = compile("@derive(Eq)\ntype Bq[X] \{ v: X \}\ntype SE[T: Eq] \{ v: T \}\nfn qe[U](s: SE[Bq[U]]) -> Int \{ 1 \}\nfn ql[V](s: SE[List[V]]) -> Int \{ 1 \}", "_r_held_eq")
+    assert_eq(count(eq, "E0306"), 2, eq)
+    assert_eq(errors(eq), 2, eq)
+    let qe = line_at(eq, "E0306", ROW + 3, 16)
+    assert(qe != "", eq)
+    assert(has_fix(qe, ": Eq", ROW + 3, 8), eq)
+    let ql = line_at(eq, "E0306", ROW + 4, 16)
+    assert(ql != "", eq)
+    assert(has_fix(ql, ": Eq", ROW + 4, 8), eq)
+    expect_compiles_clean(compile("type SE[T: Eq] \{ v: T \}\nfn qp[U: Eq](s: SE[List[U]]) -> Int \{ 1 \}", "_r_held_eq_pass"), "a binder that writes Eq passes")
+}
+
+test "a held type parameter under a Display bound reports E0523" {
+    let out = compile("type L[T: Display] \{ v: T \}\nfn dl[U](l: L[List[U]]) -> Int \{ 1 \}", "_r_held_display")
+    assert_eq(count(out, "E0523"), 1, out)
+    assert_eq(errors(out), 1, out)
+    assert(line_at(out, "E0523", ROW + 1, 15) != "", out)
 }
 
 test "a Display bound reports E0523, and Hash and Ord bounds report E0306" {
