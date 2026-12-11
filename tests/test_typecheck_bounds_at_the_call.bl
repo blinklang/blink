@@ -645,6 +645,198 @@ test "the report names a trait from another module the same at a call and at =="
     }
 }
 
+// A callee's bound is read in the callee's own scope: its binders, then its module. A binder of
+// the body being checked that has the same name as a type in the bound does not stand for that
+// type there (sections/03_types.md §3.6 *A type-parameter name is unique in its scope*). In the
+// body, that binder's name means the binder in each bound of its list, before or after it.
+
+// The program's head is three lines, so the body under test is on line 4.
+fn binder_scope_errors(name: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let src = [
+        "type K \{ n: Int }",
+        "trait Conv[X] \{ fn cv(self) -> X }",
+        "fn g[U: Conv[K]](u: U) -> Int \{ 1 }",
+        body,
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    let _ = typecheck_program("build/tc_binder_scope_{name}.bl", src)
+    errors_reported()
+}
+
+test "a callee bound that names a type does not read a later binder of the caller with that name" {
+    let got = binder_scope_errors("later", "fn h[T: Conv[K], K](x: T, k: K) -> K \{\n    let _ = g(x)\n    k\n}")
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 5:13 "), got.get(0).unwrap())
+}
+
+test "a callee bound that names a type does not read an earlier binder of the caller with that name" {
+    let got = binder_scope_errors("earlier", "fn h[K, T: Conv[K]](k: K, x: T) -> K \{\n    let _ = g(x)\n    k\n}")
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 5:13 "), got.get(0).unwrap())
+}
+
+test "a callee bound that names a type does not read an impl binder of the caller with that name" {
+    let got = binder_scope_errors("impl", [
+        "type W[A] \{ a: A }",
+        "trait Tr[A] \{ fn m[T: Conv[A]](self, x: T) -> Int }",
+        "impl[K] Tr[K] for W[K] \{",
+        "    fn m[T: Conv[K]](self, x: T) -> Int \{ g(x) }",
+        "}",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 7:43 "), got.get(0).unwrap())
+}
+
+test "an impl bound that names a type does not read a binder of the caller with that name" {
+    let got = binder_scope_errors("impl_bound", [
+        "type Bx[V] \{ v: V }",
+        "trait Shown \{ fn shown(self) -> Int }",
+        "impl[V: Conv[K]] Shown for Bx[V] \{ fn shown(self) -> Int \{ 1 } }",
+        "fn h[T: Conv[K], K](b: Bx[T], k: K) -> K \{",
+        "    let _ = b.shown()",
+        "    k",
+        "}",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 8:"), got.get(0).unwrap())
+}
+
+test "a callee bound that names a type meets the same type in the caller's bound" {
+    assert_eq(binder_scope_errors("met", [
+        "fn h[T: Conv[K]](x: T) -> Int \{ g(x) }",
+        "fn j[T: Conv[K], J](x: T, j: J) -> J \{",
+        "    let _ = g(x)",
+        "    j",
+        "}",
+    ].join("\n")), [])
+}
+
+// A trait method's bound can name the trait's own parameters, as `T: Conv[A]` in `trait Tr[A]`.
+// The callee's scope holds them, so `A` is the trait's `A` and the call's types replace it.
+
+test "a trait method bound that names its trait's parameter is judged at a default body's call" {
+    let got = binder_scope_errors("trait_default", [
+        "trait Tr[A] \{",
+        "    fn m[T: Conv[A]](self, x: T) -> Int",
+        "    fn d[T: Conv[Int]](self, x: T) -> Int \{ self.m(x) }",
+        "}",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 6:45 "), got.get(0).unwrap())
+}
+
+test "a trait method bound that names its trait's parameter is judged at a call through a bound" {
+    let got = binder_scope_errors("trait_bound", "fn h[A, B, T: Conv[B], S: Tr[A]](s: S, t: T) -> Int \{ s.m(t) }\ntrait Tr[A] \{ fn m[U: Conv[A]](self, u: U) -> Int }")
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 4:55 "), got.get(0).unwrap())
+}
+
+test "the help for a trait method bound writes the trait's parameter at the call's type" {
+    let in_default = binder_scope_errors("trait_help_default", [
+        "trait Tr[A] \{",
+        "    fn m[U: Conv[A]](self, u: U) -> Int",
+        "    fn d[T](self, t: T) -> Int \{ self.m(t) }",
+        "}",
+    ].join("\n"))
+    assert_eq(in_default.len(), 1)
+    assert(in_default.get(0).unwrap().starts_with("E0306 6:34 "), in_default.get(0).unwrap())
+    assert(in_default.get(0).unwrap().contains("`[T: Conv[A]]`"), in_default.get(0).unwrap())
+    let through_bound = binder_scope_errors("trait_help_bound", "fn h[A, T, S: Tr[A]](s: S, t: T) -> Int \{ s.m(t) }\ntrait Tr[A] \{ fn m[U: Conv[A]](self, u: U) -> Int }")
+    assert_eq(through_bound.len(), 1)
+    assert(through_bound.get(0).unwrap().starts_with("E0306 4:43 "), through_bound.get(0).unwrap())
+    assert(through_bound.get(0).unwrap().contains("`[T: Conv[A]]`"), through_bound.get(0).unwrap())
+}
+
+// A bound in another module names that module's types, so a type of the caller's module with the
+// same name does not meet it. Each program is a package: module cv writes the bounds, and the
+// entry module probe declares its own K.
+fn binder_module_errors(name: Str, cv: List[Str], probe: List[Str]) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spawn {
+    let mut got: List[Str] = []
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let pkg = "build/tc_binder_module_{name}"
+        let _mk = process.run("mkdir", ["-p", "{pkg}/src"]).unwrap()
+        fs.write("{pkg}/blink.toml", "[package]\nname = \"tcbindermodule\"\nversion = \"0.1.0\"\n").unwrap()
+        let mut cv_src = ["pub type K \{ n: Int }", "pub trait Conv[X] \{ fn cv(self) -> X }"]
+        for l in cv { cv_src.push(l) }
+        cv_src.push("")
+        fs.write("{pkg}/src/cv.bl", cv_src.join("\n")).unwrap()
+        init_embedded_stdlib()
+        let mut probe_src = probe
+        probe_src.push("fn main() \{ }")
+        probe_src.push("")
+        fs.write("{pkg}/src/probe.bl", probe_src.join("\n")).unwrap()
+        diag_reset()
+        check_types(compile_to_program("{pkg}/src/probe.bl", 1))
+        got = errors_reported()
+        let _rm = process.run("rm", ["-rf", pkg]).unwrap()
+    }
+    got
+}
+
+test "a callee bound from another module names that module's type, not the caller's" {
+    let got = binder_module_errors("call", ["pub fn g[U: Conv[K]](_u: U) -> Int \{ 1 }"], [
+        "import cv.\{Conv, g}",
+        "type K \{ m: Str }",
+        "fn h[T: Conv[K]](x: T) -> Int \{ g(x) }",
+    ])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 3:33 "), got.get(0).unwrap())
+}
+
+test "a callee bound from another module meets that module's type the caller imports" {
+    assert_eq(binder_module_errors("imported", ["pub fn g[U: Conv[K]](_u: U) -> Int \{ 1 }"], [
+        "import cv.\{Conv, g, K}",
+        "fn h[T: Conv[K]](x: T) -> Int \{ g(x) }",
+    ]), [])
+}
+
+test "a call inside another module reads the callee bound in that module, not the entry module" {
+    assert_eq(binder_module_errors("inside", [
+        "fn g[U: Conv[K]](_u: U) -> Int \{ 1 }",
+        "pub fn h[T: Conv[K]](x: T) -> Int \{ g(x) }",
+    ], [
+        "import cv",
+        "type K \{ m: Str }",
+    ]), [])
+}
+
+test "an impl bound from another module names that module's type, not the caller's" {
+    let got = binder_module_errors("impl", [
+        "pub type Bx[V] \{ v: V }",
+        "pub trait Shown \{ fn shown(self) -> Int }",
+        "impl[V: Conv[K]] Shown for Bx[V] \{ fn shown(self) -> Int \{ 1 } }",
+    ], [
+        "import cv.\{Conv, Bx, Shown}",
+        "type K \{ m: Str }",
+        "fn h[T: Conv[K]](b: Bx[T]) -> Int \{ b.shown() }",
+    ])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0306 3:37 "), got.get(0).unwrap())
+}
+
+test "a supertrait clause from another module names that module's type, not the impl's" {
+    let cv = [
+        "pub trait Sup[X] \{ fn sup(self) -> Int }",
+        "pub trait Sub: Sup[K] \{ fn sub(self) -> Int }",
+    ]
+    let got = binder_module_errors("super", cv, [
+        "import cv.\{Sup, Sub}",
+        "type K \{ m: Str }",
+        "type P \{ p: Int }",
+        "impl Sup[K] for P \{ fn sup(self) -> Int \{ 1 } }",
+        "impl Sub for P \{ fn sub(self) -> Int \{ 2 } }",
+    ])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0911 5:6 "), got.get(0).unwrap())
+    assert_eq(binder_module_errors("super_met", cv, [
+        "import cv.\{Sup, Sub, K}",
+        "type P \{ p: Int }",
+        "impl Sup[K] for P \{ fn sup(self) -> Int \{ 1 } }",
+        "impl Sub for P \{ fn sub(self) -> Int \{ 2 } }",
+    ]), [])
+}
+
 // Accepted: the parameter holds the trait at the bound's arguments.
 
 test "a bound written on the binder at a body parameter meets the bound at each path" {

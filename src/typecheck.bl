@@ -1759,7 +1759,7 @@ fn tc_super_impls_shown(im: Int, tr: Int, sup: Int, recv: Int, sname: Str) -> Su
     for i in 0..sublist_length(sup) {
         let b = sublist_get(sup, i)
         if tc_bound_trait(b) != sname { continue }
-        let at = match tc_bound_at_use(b, tparams_sl, -1, binds) {
+        let at = match tc_bound_at_use(b, tr, binds) {
             Some(a) => a
             None => { continue }
         }
@@ -1798,13 +1798,13 @@ fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Re
             let tid = tc_resolve(c.arg)
             if tc_typevar_binds_here(tid) == 0 { continue }
             let mut held = tc_typevar_held_traits(tid)
-            let mut missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
+            let mut missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds)
             while missed >= 0 {
                 let t = tc_bound_trait(missed)
-                shown.misses.push(SuperBinderMiss { tv: tid, tr: t, text: tc_missed_bound_text(missed, binders, -1, binds) })
+                shown.misses.push(SuperBinderMiss { tv: tid, tr: t, text: tc_missed_bound_text(missed, im, binds) })
                 shown.notes.push("the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(t)}`")
                 held = tc_pipe_add(held, t)
-                missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
+                missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds)
             }
         }
         if shown.misses.len() > 0 { return shown }
@@ -2607,7 +2607,7 @@ fn tc_impl_constraints_hold(wb: Int, im: Int, binds: Map[Str, Int]) -> Int ! Typ
                     j = j + 1
                 }
             }
-            if tc_unmet_user_bound(cons, node_impl_binders(im), -1, tc_resolve(concrete), binds).trait_name != "" { return -1 }
+            if tc_unmet_user_bound(cons, im, tc_resolve(concrete), binds).trait_name != "" { return -1 }
         }
         i = i + 1
     }
@@ -6182,39 +6182,37 @@ fn tc_check_fn_value_bounds(node: Int) ! TypeCheck.Resolve, Diag.Report {
 // parameter at the same arguments.
 fn tc_check_active_typevar_meets_bounds(tid0: Int, carrier: Int, sig: Int, binds: Map[Str, Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     if tc_typevar_binds_here(tid0) == 0 { return false }
-    let decl = fnsig_pool.get(sig).unwrap().decl
-    let block = if decl >= 0 { tc_method_block.get(decl) ?? -1 } else { -1 }
-    let outer_sl = if block != -1 && node_kind(block) == NodeKind.ImplBlock { node_impl_binders(block) } else { -1 }
-    let own_sl = if decl >= 0 { node_type_params(decl) } else { -1 }
-    let _ = tc_rigid_typevar_misses_bounds(tid0, carrier, decl, outer_sl, own_sl, binds, node)
+    // A derived static's binders are its type's, so the type writes their bounds.
+    let decl = tc_calls.derived_sig_decl.get(sig) ?? fnsig_pool.get(sig).unwrap().decl
+    if carrier < 0 { return true }
+    let _ = tc_rigid_typevar_misses_bounds(tid0, carrier, decl, binds, node)
     true
 }
 
 // Whether `tid0`, a type parameter the body being checked binds, misses a bound of `carrier`;
-// reports the first miss. `decl` wrote the bound (-1 for an impl, which a report does not
-// name), and `outer_sl` and `own_sl` are the binders its trait arguments are read under.
-fn tc_rigid_typevar_misses_bounds(tid0: Int, carrier: Int, decl: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+// reports the first miss. `decl` wrote the bound: a fn, a method, a type or an impl. Its trait
+// arguments read in the scope of `decl` (tc_enter_bound_scope).
+fn tc_rigid_typevar_misses_bounds(tid0: Int, carrier: Int, decl: Int, binds: Map[Str, Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let tid = tc_resolve(tid0)
     let binder = ty_pool.get(tid).unwrap().inner1
     let held = tc_typevar_held_traits(tid)
-    let missed = tc_first_unheld_bound(tid, carrier, held, outer_sl, own_sl, binds)
+    let missed = tc_first_unheld_bound(tid, carrier, held, decl, binds)
     if missed >= 0 {
         // The help gives the bound at the call's types, so it can be written as it stands.
         let args_sl = node_elements(missed)
-        let want = if args_sl == -1 { [] } else { tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds) }
+        let want = tc_bound_args_at_call(decl, args_sl, binds)
         let at_call = tc_bound_text_at(missed, want)
-        let fix = if at_call != "" && !tc_bound_args_shadowed(args_sl, outer_sl, own_sl) { tc_bound_fix_text(binder, tc_bound_trait(missed), want, node) } else { "" }
+        let fix = if at_call != "" && !tc_bound_args_shadowed(args_sl, decl) { tc_bound_fix_text(binder, tc_bound_trait(missed), want, node) } else { "" }
         tc_report_held_misses_bound(tid, carrier, missed, at_call, decl, node, tc_pipe_joined(held) != "", fix)
         return true
     }
-    tc_check_held_meets_bound_args(tid, binder, carrier, decl, outer_sl, own_sl, binds, node)
+    tc_check_held_meets_bound_args(tid, binder, carrier, decl, binds, node)
 }
 
 // The bound `bnode` as text at the call's types (`Conv[K2]`), or "" when its arguments do not
 // all read there: the bare trait would name every argument list at once.
-fn tc_missed_bound_text(bnode: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Str ! TypeCheck.Resolve, Diag.Report {
-    let args_sl = node_elements(bnode)
-    tc_bound_text_at(bnode, if args_sl == -1 { [] } else { tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds) })
+fn tc_missed_bound_text(bnode: Int, writer: Int, binds: Map[Str, Int]) -> Str ! TypeCheck.Resolve, Diag.Report {
+    tc_bound_text_at(bnode, tc_bound_args_at_call(writer, node_elements(bnode), binds))
 }
 
 // The bound `bnode` as text at the argument types `want` read at the call, or "" when `want`
@@ -6231,7 +6229,7 @@ fn tc_bound_text_at(bnode: Int, want: List[Int]) -> Str {
 // argument lists the bounds of the parameter at `binder` give that trait. A list that is not
 // fixed, or a trait the parameter's bounds give through a supertrait at no arguments, is not
 // judged.
-fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int, binds: Map[Str, Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     if carrier < 0 || node_kind(carrier) != NodeKind.TypeParam { return false }
     let bounds = node_elements(carrier)
     if bounds == -1 { return false }
@@ -6241,11 +6239,11 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
         let want_trait = tc_bound_trait(bnode)
         let args_sl = node_elements(bnode)
         let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
-        let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
+        let want = tc_bound_args_at_call(decl, args_sl, binds)
         if got > 0 && want.len() == got {
             let lists = tc_held_arg_lists_here(binder, want_trait)
             if lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_mirror_where_proves(tid, want_trait, want) {
-                let fix = if tc_bound_args_shadowed(args_sl, outer_sl, own_sl) { "" } else { tc_bound_fix_text(binder, want_trait, want, node) }
+                let fix = if tc_bound_args_shadowed(args_sl, decl) { "" } else { tc_bound_fix_text(binder, want_trait, want, node) }
                 tc_report_held_misses_bound(tid, carrier, bnode, tc_trait_at_text(tc_trait_shown(want_trait), want), decl, node, true, fix)
                 return true
             }
@@ -6256,7 +6254,7 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
 }
 
 // The first bound of `carrier` whose trait is not in `held`, or -1.
-fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, writer: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
     if carrier < 0 { return -1 }
     let bounds = node_elements(carrier)
     let mut i = 0
@@ -6265,7 +6263,7 @@ fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, outer_sl: Int, own_s
         i = i + 1
         let tr = tc_bound_trait(bnode)
         if tc_pipe_has(held, tr) != 0 { continue }
-        if tc_mirror_impl_trait(tr) != "" && tc_mirror_where_proves(tid, tr, tc_bound_args_at_call(outer_sl, own_sl, node_elements(bnode), binds)) { continue }
+        if tc_mirror_impl_trait(tr) != "" && tc_mirror_where_proves(tid, tr, tc_bound_args_at_call(writer, node_elements(bnode), binds)) { continue }
         return bnode
     }
     -1
@@ -8423,11 +8421,9 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
 fn tc_check_user_bounds(decl: Int, idx: Int, concrete: Int, binds: Map[Str, Int], node: Int) ! TypeCheck.Resolve, Diag.Report {
     if decl < 0 { return }
     let tp = fnsig_tparam_nodes.get(idx) ?? NO_BINDER_NODE
-    let block = tc_method_block.get(decl) ?? -1
     // A trait method's bound can name the trait's parameters, as `U: Got[A]` in `trait Tr[A]`;
     // a call through a bound puts their types in `binds`.
-    let outer = if block == -1 { -1 } else if node_kind(block) == NodeKind.ImplBlock { node_impl_binders(block) } else if node_kind(block) == NodeKind.TraitDef { node_type_params(block) } else { -1 }
-    let u = tc_unmet_user_bound(tp, outer, node_type_params(decl), tc_resolve(concrete), binds)
+    let u = tc_unmet_user_bound(tp, decl, tc_resolve(concrete), binds)
     // The one impl at the bound's arguments names the bound of its own that fails, which says
     // more than that the type misses this bound.
     if u.blocked && tc_report_bound_impl_bounds(u.trait_name, u.want, concrete, node, []) != 0 { return }
@@ -8482,11 +8478,11 @@ fn tc_judge_impl_bounds(im: Int, ibinds: Map[Str, Int], node: Int, seen: List[St
         // A type parameter of the body being checked has only the bounds its binders give
         // (§3.6 Trait Bounds), for every trait, so the impl's bound must be among them.
         if tc_typevar_binds_here(concrete) != 0 {
-            if tc_rigid_typevar_misses_bounds(concrete, c, im, binders, -1, ibinds, node) { return 1 }
+            if tc_rigid_typevar_misses_bounds(concrete, c, im, ibinds, node) { return 1 }
             continue
         }
         if tc_check_one_bound(tc_bound_subject_words(c), tparam_node_bound_traits(c), concrete, node, "", node, c, im) != 0 { return 1 }
-        let u = tc_unmet_user_bound(c, binders, -1, tc_resolve(concrete), ibinds)
+        let u = tc_unmet_user_bound(c, im, tc_resolve(concrete), ibinds)
         if u.blocked && tc_report_bound_impl_bounds(u.trait_name, u.want, concrete, node, seen) != 0 { return 1 }
         if tc_report_unmet_user_bound(u, c, concrete, node, im) != 0 { return 1 }
         if tc_report_user_bound_impl_bounds(c, concrete, node, seen) != 0 { return 1 }
@@ -8595,14 +8591,14 @@ fn tc_declared_never_miss(m: DeclaredMiss, concrete: Int) -> DeclaredMiss {
 // The first bound on `carrier` whose trait a program module declares and that `concrete`
 // provably does not meet. An impl whose own bound on a binder or in its `where` clause fails at
 // this type does not answer for it, and the help writes no impl that would overlap it.
-fn tc_declared_user_miss(carrier: Int, own_sl: Int, concrete: Int, binds: Map[Str, Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
+fn tc_declared_user_miss(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
     let bounds = node_elements(carrier)
     if bounds == -1 { return tc_no_declared_miss() }
     let mut i = 0
     while i < sublist_length(bounds) {
         let b = sublist_get(bounds, i)
         i = i + 1
-        let at = match tc_bound_at_use(b, -1, own_sl, binds) {
+        let at = match tc_bound_at_use(b, writer, binds) {
             Some(a) => a
             None => { continue }
         }
@@ -8639,9 +8635,8 @@ fn tc_declared_user_miss(carrier: Int, own_sl: Int, concrete: Int, binds: Map[St
     tc_no_declared_miss()
 }
 
-// How the bounds on parameter `i` of `decl` fail at `args`. The bound's arguments read in the
-// module that writes them, so a renamed import does not change what they mean.
-@allow(UnrestoredMutation)
+// How the bounds on parameter `i` of `decl` fail at `args`. The bounds read in the module of
+// `decl`, as its body would (tc_body_module), so a renamed import does not change what they mean.
 fn tc_declared_bound_miss(decl: Int, i: Int, args: List[Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
     let concrete = args.get(i).unwrap()
     if !tc_tid_is_declared_judgeable(concrete) { return tc_no_declared_miss() }
@@ -8655,14 +8650,13 @@ fn tc_declared_bound_miss(decl: Int, i: Int, args: List[Int]) -> DeclaredMiss ! 
         binds.insert(tc_binder_key(tp, node_name(tp)), args.get(k).unwrap())
         k = k + 1
     }
-    let saved_module = nr_current_module
-    nr_current_module = node_module(decl)
-    let m = tc_declared_bound_miss_at(carrier, tps, concrete, binds)
-    nr_current_module = saved_module
+    let saved_module = tc_enter_body_module(decl)
+    let m = tc_declared_bound_miss_at(carrier, decl, concrete, binds)
+    tc_leave_body_module(saved_module)
     m
 }
 
-fn tc_declared_bound_miss_at(carrier: Int, tps: Int, concrete: Int, binds: Map[Str, Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
+fn tc_declared_bound_miss_at(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
     let bounds = tparam_node_bound_traits(carrier)
     // A Display bound has a code of its own, wherever it is written (ERROR_CATALOG.md, E0523).
     if tc_pipe_has(bounds, "Display") != 0 {
@@ -8686,7 +8680,7 @@ fn tc_declared_bound_miss_at(carrier: Int, tps: Int, concrete: Int, binds: Map[S
         if json { for n in tc_json_refusal_notes(leaf) { notes.push(n) } }
         return tc_declared_never_miss(DeclaredMiss { trait_key: tr, shown: shown, has: "", help: help, notes: notes, display_leaf: -1 }, concrete)
     }
-    tc_declared_user_miss(carrier, tps, concrete, binds)
+    tc_declared_user_miss(carrier, writer, concrete, binds)
 }
 
 // The bound as `carrier` writes it: the one that reads as `shown`, or else the first that gives
@@ -9764,9 +9758,10 @@ type UnmetBound {
 
 // The first bound on `carrier` (a TypeParam, or an impl's `where` constraint, which has the
 // same shape) whose trait has a §3.2.2 row or is judged by its impls, and which `concrete`
-// provably does not meet at the bound's arguments. The arguments are read under `outer_sl`
-// and `own_sl`, the binders in scope where the bound is written, then `binds` replaces them.
-fn tc_unmet_user_bound(carrier: Int, outer_sl: Int, own_sl: Int, concrete: Int, binds: Map[Str, Int]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
+// provably does not meet at the bound's arguments. The arguments are read in the scope of
+// `writer`, the declaration that writes the bound (tc_enter_bound_scope), then `binds` replaces
+// its binders.
+fn tc_unmet_user_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
     let none = UnmetBound { trait_name: "", judge: TraitJudge.Undeclared, want: [], held: ImplArgsHeld { verdict: 0, impls: 0, args: [] }, blocked: false }
     if carrier < 0 || node_kind(carrier) != NodeKind.TypeParam { return none }
     let bounds = node_elements(carrier)
@@ -9776,7 +9771,7 @@ fn tc_unmet_user_bound(carrier: Int, outer_sl: Int, own_sl: Int, concrete: Int, 
     while i < sublist_length(bounds) {
         let b = sublist_get(bounds, i)
         i = i + 1
-        let at = match tc_bound_at_use(b, outer_sl, own_sl, binds) {
+        let at = match tc_bound_at_use(b, writer, binds) {
             Some(a) => a
             None => { continue }
         }
@@ -9851,11 +9846,11 @@ type BoundAtUse {
     want: List[Int]
 }
 
-// The bound `b` at a use, read under `outer_sl` and `own_sl` with `binds` replacing their
-// binders. None for a bound no use judges here: a wrong count is reported where the bound is
-// written, and so is a bound that names a type. A trait with no declaration node
+// The bound `b` at a use, read in the scope of `writer` (tc_enter_bound_scope) with `binds`
+// replacing its binders. None for a bound no use judges here: a wrong count is reported where
+// the bound is written, and so is a bound that names a type. A trait with no declaration node
 // (IntoIterator) is judged only from its §3.2.2 row.
-fn tc_bound_at_use(b: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Option[BoundAtUse] ! TypeCheck.Resolve, Diag.Report {
+fn tc_bound_at_use(b: Int, writer: Int, binds: Map[Str, Int]) -> Option[BoundAtUse] ! TypeCheck.Resolve, Diag.Report {
     let trait_name = tc_bound_trait(b)
     let tr = tc_trait_node_idx.get(trait_name) ?? -1
     let args_sl = node_elements(b)
@@ -9865,12 +9860,16 @@ fn tc_bound_at_use(b: Int, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> 
         Surface(row) => if tr == -1 { tc_surface_arity(row) } else { tc_trait_tparam_count(trait_name) }
         _ => tc_trait_tparam_count(trait_name)
     }
+    if arity != got { return None }
+    let s = tc_enter_bound_scope(writer)
     let judged = match judge {
         Supplied | Undeclared => false
         _ => !nr_bound_names_a_type(node_name(b), trait_name)
     }
-    if arity != got || !judged { return None }
-    let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
+    let read = if judged { tc_bound_args_read(args_sl) } else { [] }
+    tc_leave_bound_scope(s)
+    if !judged { return None }
+    let want = tc_bound_args_at(read, binds)
     if want.len() != got { return None }
     Some(BoundAtUse { trait_name: trait_name, judge: judge, want: want })
 }
@@ -10138,33 +10137,87 @@ fn tc_tid_is_judgeable_among(tid: Int, foreign_only: Int) -> Bool {
     tc_tid_has_typevar_among(tid, foreign_only) == 0
 }
 
-// A bound's trait arguments as types at this call, or a shorter list when one is not judgeable
-// here. They are read under the binders of the declaration that writes the bound (a method's
-// own, and its impl's), so `V` is that declaration's V, then the call's types replace them.
-// They are judged once those binders are popped: a callee parameter the call leaves open is
-// still open, and only the body's own parameters are fixed.
+// The binder lists a bound of `writer` reads its names under. An impl's bounds and a trait's
+// supertrait clause read the block's own list. A method's bounds read its impl's or trait's
+// list, then its own; a fn's or a type's read its own.
+type BoundBinders {
+    outer: Int
+    own: Int
+}
+
+fn tc_bound_binders(writer: Int) -> BoundBinders {
+    if node_kind(writer) == NodeKind.ImplBlock { return BoundBinders { outer: node_impl_binders(writer), own: -1 } }
+    if node_kind(writer) == NodeKind.TraitDef { return BoundBinders { outer: node_type_params(writer), own: -1 } }
+    let block = tc_method_block.get(writer) ?? -1
+    let outer = if block == -1 { -1 } else if node_kind(block) == NodeKind.ImplBlock { node_impl_binders(block) } else if node_kind(block) == NodeKind.TraitDef { node_type_params(block) } else { -1 }
+    BoundBinders { outer: outer, own: node_type_params(writer) }
+}
+
+// The scope a bound of `writer` reads its names in, entered over the body being checked:
+// the binders of `writer` alone, and its module.
+type BoundScope {
+    binders: BoundBinders
+    saved_module: Str
+    saved_frames: List[TpFrame]
+    saved_active: Map[Str, Int]
+    saved_suppress: Int
+}
+
+// A bound's names mean what they mean where `writer` writes it, and not in the body being
+// checked: the body's binders are not in scope, and its module's types are not either. So in
+// `fn g[U: Conv[K]]`, `K` is the K of g's module even where the caller has a binder `K`.
 @allow(UnrestoredMutation)
-fn tc_bound_args_at_call(outer_sl: Int, own_sl: Int, args_sl: Int, binds: Map[Str, Int]) -> List[Int] ! TypeCheck.Resolve, Diag.Report {
+fn tc_enter_bound_scope(writer: Int) -> BoundScope ! TypeCheck.Resolve, Diag.Report {
+    let s = BoundScope { binders: tc_bound_binders(writer), saved_module: nr_current_module, saved_frames: tc_tp_frames, saved_active: tc_active_tparams, saved_suppress: tc_suppress_ann_validation }
+    nr_current_module = tc_body_module(writer)
+    tc_tp_frames = []
+    tc_active_tparams = Map()
+    tc_suppress_ann_validation = 1
+    tc_push_tparam_scope(s.binders.outer)
+    tc_push_tparam_scope(s.binders.own)
+    s
+}
+
+@allow(UnrestoredMutation)
+fn tc_leave_bound_scope(s: BoundScope) {
+    tc_pop_tparam_scope(s.binders.own)
+    tc_pop_tparam_scope(s.binders.outer)
+    tc_suppress_ann_validation = s.saved_suppress
+    tc_active_tparams = s.saved_active
+    tc_tp_frames = s.saved_frames
+    nr_current_module = s.saved_module
+}
+
+// The bound arguments `args_sl` as written types; call it inside the writer's bound scope.
+fn tc_bound_args_read(args_sl: Int) -> List[Int] ! TypeCheck.Resolve, Diag.Report {
     let mut read: List[Int] = []
     if args_sl == -1 { return read }
-    tc_push_tparam_scope(outer_sl)
-    tc_push_tparam_scope(own_sl)
-    let saved_suppress = tc_suppress_ann_validation
-    tc_suppress_ann_validation = 1
-    let mut i = 0
-    while i < sublist_length(args_sl) {
-        read.push(tc_resolve(substitute_typevar_tid(resolve_type_ann(sublist_get(args_sl, i)), binds)))
-        i = i + 1
-    }
-    tc_suppress_ann_validation = saved_suppress
-    tc_pop_tparam_scope(own_sl)
-    tc_pop_tparam_scope(outer_sl)
+    for i in 0..sublist_length(args_sl) { read.push(resolve_type_ann(sublist_get(args_sl, i))) }
+    read
+}
+
+// The bound arguments `read` at the call's types, or a shorter list when one is not judgeable
+// here. The call's types hold the body's own binders, so they replace the callee's only once
+// the bound scope is gone: a callee parameter the call leaves open is still open, and only
+// the body's own parameters are fixed.
+fn tc_bound_args_at(read: List[Int], binds: Map[Str, Int]) -> List[Int] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Int] = []
-    for t in read {
+    for t0 in read {
+        let t = tc_resolve(substitute_typevar_tid(t0, binds))
         if !tc_tid_is_judgeable_among(t, 1) { break }
         out.push(t)
     }
     out
+}
+
+// A bound's trait arguments as types at this call, read in the scope of `writer`, the
+// declaration that writes the bound (tc_enter_bound_scope), then at the call's types.
+fn tc_bound_args_at_call(writer: Int, args_sl: Int, binds: Map[Str, Int]) -> List[Int] ! TypeCheck.Resolve, Diag.Report {
+    if args_sl == -1 || sublist_length(args_sl) == 0 { return [] }
+    let s = tc_enter_bound_scope(writer)
+    let read = tc_bound_args_read(args_sl)
+    tc_leave_bound_scope(s)
+    tc_bound_args_at(read, binds)
 }
 
 // The trait arguments of each of the `impls` impls of a trait that apply to a type, one
@@ -20056,13 +20109,14 @@ fn tc_bound_fix_text(binder: Int, tr: Str, args: List[Int], node: Int) -> Str {
     "{name}[{parts.join(", ")}]"
 }
 
-// Whether the bound arguments `args_sl`, written under the binders `outer_sl` and `own_sl` of a
-// callee, name a type by a name that a binder of the function being checked, or of its impl,
-// also has. The arguments read at the call take that binder for the name, so a bound written
-// from them would name the binder, not the callee's type.
-fn tc_bound_args_shadowed(args_sl: Int, outer_sl: Int, own_sl: Int) -> Bool {
+// Whether the bound arguments `args_sl`, written by the callee `writer`, name a type by a name
+// that a binder of the function being checked, or of its impl, also has. The fix writes the
+// bound into that function's binder list, where the name is the binder: `Conv[K]` written at
+// `h[T, K]` names h's `K`, not the type `K` the callee's bound means. So no fix is given.
+fn tc_bound_args_shadowed(args_sl: Int, writer: Int) -> Bool {
     if args_sl == -1 || tc_current_fn_node < 0 { return false }
-    let callee = tc_sublist_names([outer_sl, own_sl])
+    let wb = tc_bound_binders(writer)
+    let callee = tc_sublist_names([wb.outer, wb.own])
     let mut lists = [node_type_params(tc_current_fn_node)]
     let block = tc_method_block.get(tc_current_fn_node) ?? -1
     if block >= 0 && node_kind(block) == NodeKind.ImplBlock { lists.push(node_impl_binders(block)) }
