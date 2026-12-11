@@ -520,3 +520,113 @@ test "a use the where item of the impl does not hold for is refused at the use" 
     let built = if r.end != ChildEnd.Exited(1) || !"{r.out}{r.err_out}".contains("error[TraitBoundNotSatisfied]") { "{name}: want `blink build` to refuse it with exit 1, got {r.end}\n{r.out}{r.err_out}" } else { "" }
     report([checked, built])
 }
+
+// The method form `b.put(a)` owes the obligation the static form owes: `impl Put[T] for Bx`
+// (sections/03_types.md §3.6 *The limit of a bound on a binder*). It gets the same one E0306,
+// in place of a mismatch with one impl or an ambiguity between two.
+let PUT_SRC = "trait Put[S] \{ fn put(self, s: S) -> Int }\ntype Bx \{ n: Int }\n"
+let PUT_INT = "impl Put[Int] for Bx \{ fn put(self, s: Int) -> Int \{ self.n + s } }\n"
+let PUT_STR = "impl Put[Str] for Bx \{ fn put(self, s: Str) -> Int \{ self.n + s.len() } }\n"
+
+test "a method call of a user trait with a type parameter argument names the impl that no bound gives" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let put = "fn r[T](a: T, b: Bx) -> Int \{ b.put(a) }\n"
+    let says = "`Bx.put` needs `impl Put[T] for Bx`, and no impl of it holds for every type"
+    let let_put = "fn r[T](a: T, b: Bx) -> Int \{ let x = b.put(a)\n x }\n"
+    let put_list = "impl Put[List[Int]] for Bx \{ fn put(self, s: List[Int]) -> Int \{ self.n + s.len() } }\nfn r[T](a: T, b: Bx) -> Int \{ b.put([a]) }\n"
+    let fn_binder = "type Wb \{ b: Bx }\ntrait Run \{ fn run[U](self, u: U) -> Int }\nimpl Run for Wb \{ fn run[U](self, u: U) -> Int \{ self.b.put(u) } }\n"
+    report([
+        expect_no_bound_fixes("put_t_one_impl", "{PUT_SRC}{PUT_INT}{put}{MAIN_X}", "4:31", says),
+        expect_no_bound_fixes("put_t_two_impls", "{PUT_SRC}{PUT_INT}{PUT_STR}{put}{MAIN_X}", "5:31", says),
+        expect_no_bound_fixes("put_t_let_two_impls", "{PUT_SRC}{PUT_INT}{PUT_STR}{let_put}{MAIN_X}", "5:39", says),
+        expect_no_bound_fixes("put_list_of_t", "{PUT_SRC}{put_list}{MAIN_X}", "4:31", "`Bx.put` needs `impl Put[List[T]] for Bx`"),
+        expect_no_bound_fixes("put_t_fn_binder_in_impl", "{PUT_SRC}{PUT_INT}{fn_binder}{MAIN_X}", "6:", "`Bx.put` needs `impl Put[U] for Bx`"),
+    ])
+}
+
+test "a method call of a user trait reports a count or a failed argument as the static form does" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let extra = "{PUT_SRC}{PUT_INT}fn r[T](a: T, b: Bx) -> Int \{ b.put(a, 2) }\n{MAIN_X}"
+    let sum = "{PUT_SRC}{PUT_INT}fn r[T](a: T, b: Bx) -> Int \{ b.put(a + 1) }\n{MAIN_X}"
+    report([
+        expect_report_beside("put_t_extra_argument", extra, "TypeError", "4:31", true),
+        expect_report_beside("put_t_failed_argument", sum, "TraitBoundNotSatisfied", "4:39", false),
+    ])
+}
+
+test "a method call of a user trait that a bound or its arguments settle keeps its impl" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let bound_recv = "fn r[C: Put[T], T](c: C, a: T) -> Int \{ c.put(a) }\nfn main() \{ io.println(\"\{r(Bx \{ n: 1 }, 4)}\") }\n"
+    let mirror = "fn r[T: Into[Int]](a: T, b: Bx) -> Int \{ b.put(a.into()) }\nfn main() \{ io.println(\"\{r(4, Bx \{ n: 1 })}\") }\n"
+    let concrete = "fn r[T](_a: T, b: Bx) -> Int \{ b.put(3) }\nfn main() \{ io.println(\"\{r(\"q\", Bx \{ n: 1 })}\") }\n"
+    report([
+        expect_runs("put_bound_on_receiver", "{PUT_SRC}{PUT_INT}{bound_recv}", "5"),
+        expect_runs("put_mirror_bound_argument", "{PUT_SRC}{PUT_INT}{mirror}", "5"),
+        expect_runs("put_concrete_argument_in_generic_body", "{PUT_SRC}{PUT_INT}{concrete}", "4"),
+    ])
+}
+
+let PUT_W = "type Wp[T] \{ v: T, b: Bx }\ntrait Go \{ fn go(self) -> Int }\n"
+
+test "a where item on the impl proves the method call of a user trait its body makes" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let no_where = "impl[T] Go for Wp[T] \{ fn go(self) -> Int \{ self.b.put(self.v) } }\n"
+    let body = "impl[T] Go for Wp[T] where Bx: Put[T] \{ fn go(self) -> Int \{ self.b.put(self.v) } }\n"
+    let main_int = "fn main() \{ io.println(\"\{Wp \{ v: 3, b: Bx \{ n: 1 } }.go()}\") }\n"
+    let main = "fn main() \{ io.println(\"\{Wp \{ v: 3, b: Bx \{ n: 1 } }.go()} \{Wp \{ v: \"ab\", b: Bx \{ n: 1 } }.go()}\") }\n"
+    let main_bool = "fn main() \{ io.println(\"\{Wp \{ v: true, b: Bx \{ n: 1 } }.go()}\") }\n"
+    report([
+        expect_where_help("put_impl_t_no_where", "{PUT_SRC}{PUT_INT}{PUT_W}{no_where}{MAIN_X}", "6:", "`Bx.put` needs `impl Put[T] for Bx`", "write `where Bx: Put[T]` on the impl"),
+        expect_runs("put_impl_t_where_no_impl", "{PUT_SRC}{PUT_W}{body}{MAIN_X}", "x"),
+        expect_runs("put_impl_t_where_one_impl", "{PUT_SRC}{PUT_INT}{PUT_W}{body}{main_int}", "4"),
+        expect_runs("put_impl_t_where_two_impls", "{PUT_SRC}{PUT_INT}{PUT_STR}{PUT_W}{body}{main}", "4 3"),
+        expect_one_error("put_impl_t_where_unmet_use", "{PUT_SRC}{PUT_INT}{PUT_W}{body}{main_bool}", "TraitBoundNotSatisfied", "7:", "Put[Bool]"),
+    ])
+}
+
+// The receiver form owes the obligation only for a method the receiver's type has: a type with
+// no impl of the trait keeps its unresolved method, a field keeps its hint, and a sealed trait's
+// refused impl is not reported twice.
+fn expect_report_says(name: Str, src: Str, code: Str, at: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    let beside = expect_report_beside(name, src, code, at, false)
+    if beside != "" { return beside }
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if !out.contains(says) { return "{name}: want the text `{says}`\n{out}" }
+    ""
+}
+
+test "a method call of a user trait owes no impl on a type that has no method of that name" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let other = "type Other \{ m: Int }\nfn r[T](a: T, o: Other) -> Int \{ o.put(a) }\n"
+    let field = "type Fh \{ put: fn(Int) -> Int }\nfn r[T](a: T, f: Fh) -> Int \{ f.put(a) }\n"
+    let sealed = "type Bag \{ n: Int }\nimpl Contains[Int] for Bag \{ fn contains(self, x: Int) -> Bool \{ x == self.n } }\nfn r[T](a: T, b: Bag) -> Bool \{ b.contains(a) }\n{MAIN_X}"
+    report([
+        expect_one_error("put_t_no_impl", "{PUT_SRC}{put_no_impl_main()}", "UnresolvedMethod", "3:31", "unresolved method `.put` on type Bx"),
+        expect_one_error("put_t_type_without_impl", "{PUT_SRC}{PUT_INT}{other}{MAIN_X}", "UnresolvedMethod", "5:34", "unresolved method `.put` on type Other"),
+        expect_report_says("put_t_field_of_fn_type", "{PUT_SRC}{PUT_INT}{field}{MAIN_X}", "UnresolvedMethod", "5:31", "`put` is a field, not a method"),
+        expect_report_beside("put_t_sealed_trait_impl", sealed, "TraitContractSealedBuiltin", "2:", false),
+    ])
+}
+
+fn put_no_impl_main() -> Str { "fn r[T](a: T, b: Bx) -> Int \{ b.put(a) }\n{MAIN_X}" }
+
+let PUT_ON_STR = "impl Put[Int] for Str \{ fn put(self, s: Int) -> Int \{ s + self.len() } }\n"
+
+test "a method call of a user trait on a builtin receiver owes the impl the static form owes" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let trait_src = "trait Put[S] \{ fn put(self, s: S) -> Int }\n"
+    let on_str2 = "impl Put[Str] for Str \{ fn put(self, s: Str) -> Int \{ s.len() * 10 + self.len() } }\n"
+    let on_int = "impl Put[Int] for Int \{ fn put(self, s: Int) -> Int \{ self + s } }\n"
+    let r_str = "fn r[T](a: T, s: Str) -> Int \{ s.put(a) }\n"
+    let r_int = "fn r[T](a: T, b: Int) -> Int \{ b.put(a) }\n"
+    let wp = "type Wp[T] \{ v: T, s: Str }\ntrait Go \{ fn go(self) -> Int }\nimpl[T] Go for Wp[T] where Str: Put[T] \{ fn go(self) -> Int \{ self.s.put(self.v) } }\n"
+    let bound = "fn rb[C: Put[T], T](c: C, a: T) -> Int \{ c.put(a) }\n"
+    let main = "fn main() \{ io.println(\"\{Wp \{ v: 3, s: \"ab\" }.go()} \{Wp \{ v: \"xyz\", s: \"ab\" }.go()} \{rb(\"q\", 4)}\") }\n"
+    report([
+        expect_no_bound_fixes("put_t_on_str_one_impl", "{trait_src}{PUT_ON_STR}{r_str}{MAIN_X}", "3:32", "`Str.put` needs `impl Put[T] for Str`"),
+        expect_no_bound_fixes("put_t_on_str_two_impls", "{trait_src}{PUT_ON_STR}{on_str2}{r_str}{MAIN_X}", "4:32", "`Str.put` needs `impl Put[T] for Str`"),
+        expect_no_bound_fixes("put_t_on_int", "{trait_src}{on_int}{r_int}{MAIN_X}", "3:32", "`Int.put` needs `impl Put[T] for Int`"),
+        expect_runs("put_on_str_where_and_bound", "{trait_src}{PUT_ON_STR}{on_str2}{wp}{bound}{main}", "5 32 5"),
+    ])
+}
