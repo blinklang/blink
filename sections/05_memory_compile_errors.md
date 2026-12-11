@@ -94,7 +94,7 @@ This subsection fixes four semantic points of the arena effect: return-value pro
 
 A value that crosses a `with arena { }` boundary is copied out of the arena. The copy is deep: the copy of a value includes everything the value refers to (struct fields, list elements, map entries). The copy goes into the nearest enclosing arena. If no arena is active, it goes into the garbage-collected heap.
 
-A type that contains a cycle, directly or through other types, cannot cross an arena boundary. The compiler rejects it with `error[E0701]: arena type contains a cycle`.
+A type that contains a cycle, directly or through other types, cannot cross an arena boundary. The compiler rejects it with E0701, for example ``error[ArenaTypeContainsCycle]: `Node` leaves the arena, and `Node` holds a value of its own type``.
 
 When the type of a crossing value holds no type parameter, the rule is judged once, in the body. When it holds a type parameter, the rule is judged on each instance (§3.6 *Rules judged on each instance*), and the error points at the call that gives the type parameter a type with a cycle. The rule is the same for the value of the block, for a value whose type holds `T`, and for each capture of a closure that leaves the block. `blink check` and `blink build` give the same verdict.
 
@@ -139,6 +139,9 @@ The error for `n`, from both `blink check` and `blink build`, with exit code `1`
 ```
 error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
   --> main.bl:30:13
+   |
+30 |     let n = wrap(fn() { Node { v: 1, next: None } })
+   |             ^
   note: required by `keep[T]`, called at main.bl:9:5
   note: `T` leaves the arena in `keep`, at main.bl:5:18
   note: `Node` holds itself through field `next: Option[Node]`

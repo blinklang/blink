@@ -7497,8 +7497,27 @@ pub fn tc_evfield_tid(slot: Int) -> Int ! State {
     evfield_pool.get(slot).unwrap().type_id
 }
 
+// Every field a struct or enum declares, in the order of tc_declared_field_tids: for a
+// struct, (-1, sfield slot); for an enum, (evar slot, evfield slot) of each variant's fields.
+pub fn tc_declared_field_slots(tid0: Int) -> List[(Int, Int)] ! State {
+    let tid = tc_resolve(tid0)
+    let k = type_kind(tid)
+    let mut out: List[(Int, Int)] = []
+    if k == TyKind.Struct {
+        for slot in tc_struct_field_slots(tid) { out.push((-1, slot)) }
+    }
+    if k == TyKind.Enum {
+        for v in tc_enum_variant_slots(tc_enum_base_tid(tid)) {
+            for f in tc_evar_field_slots(v) { out.push((v, f)) }
+        }
+    }
+    out
+}
+
 // Every field type a struct or enum declares, as written over its own binders: a struct's
-// fields, or every variant's payload fields. Any other kind declares none.
+// fields, or every variant's payload fields. Any other kind declares none. It walks the slots
+// itself, in the order of tc_declared_field_slots, because the type walks call it on every
+// member and only a report needs the slots.
 pub fn tc_declared_field_tids(tid0: Int) -> List[Int] ! State {
     let tid = tc_resolve(tid0)
     let k = type_kind(tid)
@@ -7535,7 +7554,8 @@ pub fn tc_tid_is_pointer_bearing(tid: Int) -> Int ! State {
 // entry, the field declarations and the instances they map to are fixed once interned, so
 // only init_types, which clears them, clears this. The one entry that can still change is a
 // metavar a later unify binds, so a walk that meets an unbound one is not kept.
-// decl_grows caches tc_tid_decl_grows, and is fixed once interned for the same reason.
+// decl_grows caches tc_tid_decl_grows, and reaches_self caches tc_tid_self_reach; each is
+// fixed once interned for the same reason.
 // derive_facts keeps the finished answers of tc_applied_fields_derive_fact by
 // "{resolved tid}:{trait}", under the same rule for a metavar. An answer reads only the
 // @derive lists and the declaration of each type, which tc_register_type_decls holds in full
@@ -7544,10 +7564,14 @@ pub fn tc_tid_is_pointer_bearing(tid: Int) -> Int ! State {
 type TypeWalkMemos {
     ptr_bearing: Map[Int, Int]
     decl_grows: Map[Int, Bool]
+    reaches_self: Map[Int, SelfReach]
     derive_facts: Map[Str, Int]
     std_trait_built: Map[Str, Bool]
 }
-let mut tc_type_walks: TypeWalkMemos = TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), derive_facts: Map(), std_trait_built: Map() }
+
+fn new_type_walk_memos() -> TypeWalkMemos { TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), reaches_self: Map(), derive_facts: Map(), std_trait_built: Map() } }
+
+let mut tc_type_walks: TypeWalkMemos = new_type_walk_memos()
 let PTR_BEARING_MET_METAVAR = -2
 
 fn ptr_bearing_walk(r: Int, seen: Map[Int, Int]) -> Int {
@@ -7645,44 +7669,81 @@ fn decl_grows_field_walk(target: Int, tid0: Int, grown: Bool, seen: Map[Int, Int
     false
 }
 
-// The first struct or enum a value of this type holds inside itself, or -1. A function,
-// iterator, pointer or template context is opaque to a copy of the value, so the search
-// stops there. The
-// declaration is the identity, so `Tree[Int]` holding `Tree[List[Int]]` counts too.
-pub fn tc_tid_reaches_itself(tid: Int) -> Int ! State {
-    let mut open: List[Int] = []
-    let mut done: Map[Int, Int] = Map()
-    reach_self_walk(tc_resolve(tid), open, done)
+// Where a type holds itself: `owner` is the struct or enum instance met again inside itself,
+// and the closing field is field `field` (an index into tc_declared_field_slots) of instance
+// `via`, the field whose type reaches `owner`. `owner` is -1 when the type holds no cycle.
+pub type SelfReach {
+    owner: Int
+    via: Int
+    field: Int
 }
 
-fn reach_self_walk(r: Int, open: List[Int], done: Map[Int, Int]) -> Int {
-    if r < 0 || r >= ty_pool.len() { return -1 }
+// Where the first struct or enum a value of this type holds inside itself closes its cycle.
+// A function, iterator, pointer or template context is opaque to a copy of the value, so the
+// search stops there. The declaration is the identity, so `Tree[Int]` holding
+// `Tree[List[Int]]` counts too. Escape asks once per crossing and mono once per instance of
+// each crossing, so the answer is kept by resolved tid under the rule of tc_type_walks: a
+// type that holds an unbound metavar is not kept.
+pub fn tc_tid_self_reach(tid: Int) -> SelfReach ! State {
+    let r = tc_resolve(tid)
+    match tc_type_walks.reaches_self.get(r) {
+        Some(hit) => { return hit }
+        None => {}
+    }
+    let mut walk = SelfReachWalk { open: [], at_inst: [], at_field: [], done: Map() }
+    let answer = reach_self_walk(r, walk)
+    if r >= 0 && tc_tid_has_unbound_metavar(r) == 0 { tc_type_walks.reaches_self.insert(r, answer) }
+    answer
+}
+
+// `open` holds the declarations on the path, and at_inst / at_field the instance and the
+// field index the path goes through at each of them.
+type SelfReachWalk {
+    open: List[Int]
+    at_inst: List[Int]
+    at_field: List[Int]
+    done: Map[Int, Int]
+}
+
+fn reach_self_walk(r: Int, walk: SelfReachWalk) -> SelfReach {
+    let none = SelfReach { owner: -1, via: -1, field: -1 }
+    if r < 0 || r >= ty_pool.len() { return none }
     let k = type_kind(r)
     if k == TyKind.Struct || k == TyKind.Enum {
         let base = if k == TyKind.Struct { tc_struct_base_tid(r) } else { tc_enum_base_tid(r) }
-        for o in open {
-            if o == base { return r }
+        for o in walk.open {
+            if o == base {
+                let n = walk.at_inst.len()
+                return SelfReach { owner: r, via: walk.at_inst.get(n - 1).unwrap(), field: walk.at_field.get(n - 1).unwrap() }
+            }
         }
-        if done.contains_key(r) { return -1 }
-        open.push(base)
+        if walk.done.contains_key(r) { return none }
+        walk.open.push(base)
+        walk.at_inst.push(r)
+        walk.at_field.push(0)
+        let mut i = 0
         for f in tc_declared_field_tids(r) {
-            let hit = reach_self_walk(tc_resolve(tc_member_tid_at_instance(f, r)), open, done)
-            if hit >= 0 { return hit }
+            walk.at_field.set(walk.at_field.len() - 1, i)
+            let hit = reach_self_walk(tc_resolve(tc_member_tid_at_instance(f, r)), walk)
+            if hit.owner >= 0 { return hit }
+            i = i + 1
         }
-        let _ = open.pop()
-        done.insert(r, 1)
-        return -1
+        let _ = walk.open.pop()
+        let _ = walk.at_inst.pop()
+        let _ = walk.at_field.pop()
+        walk.done.insert(r, 1)
+        return none
     }
     if k == TyKind.Fn || k == TyKind.Iterator || k == TyKind.Ptr || k == TyKind.Handle || k == TyKind.Channel || k == TyKind.Template {
-        return -1
+        return none
     }
     let mut i = 0
     while i < tc_tid_child_count(r) {
-        let hit = reach_self_walk(tc_resolve(tc_tid_child(r, i)), open, done)
-        if hit >= 0 { return hit }
+        let hit = reach_self_walk(tc_resolve(tc_tid_child(r, i)), walk)
+        if hit.owner >= 0 { return hit }
         i = i + 1
     }
-    -1
+    none
 }
 
 // The declared tid of a named field on an enum variant, for codegen match binding.
@@ -26980,7 +27041,7 @@ fn tc_impl_recv_args_fail(im: Int) -> Bool {
 
 fn init_types() ! TypeCheck.Register {
     ty_pool.clear()
-    tc_type_walks = TypeWalkMemos { ptr_bearing: Map(), decl_grows: Map(), derive_facts: Map(), std_trait_built: Map() }
+    tc_type_walks = new_type_walk_memos()
     tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
     tc_arg_binds_free.clear()
     tc_reports = new_report_facts()

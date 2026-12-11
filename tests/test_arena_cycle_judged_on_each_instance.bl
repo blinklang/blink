@@ -1,0 +1,388 @@
+// A value that crosses a `with arena { }` boundary and whose type holds a type parameter is
+// judged for E0701 on each instance (sections/03_types.md §3.6 *Rules judged on each
+// instance*, entry 2; §5.2.1 *Promotion*). `blink check` runs the judgment, so check and build
+// give the same verdict, and the build stops before it makes code: E0701 alone, exit 1.
+//
+// Rows run the compiler in a SUBPROCESS: a refused program is a compile error.
+
+import std.process.{ProcessResult, ChildEnd}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn path_of(tag: Str) -> Str { "build/_arena_cycle_inst_{tag}.bl" }
+
+fn check(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink check {path} 2>&1")
+    let _ = sh("rm -f {path}")
+    r
+}
+
+fn build(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    let bin = "build/_arena_cycle_inst_{tag}"
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink build {path} -o {bin} 2>&1")
+    let _ = sh("rm -f {path} {bin}")
+    r
+}
+
+fn run(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let path = path_of(tag)
+    fs.write(path, src).unwrap()
+    let r = sh("build/blink run {path} 2>&1")
+    let bin = "build/_arena_cycle_inst_{tag}"
+    let _ = sh("rm -rf {path} {bin} {bin}.units")
+    r
+}
+
+fn count_of(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+fn expect_has(out: Str, want: Str) ! IO.Eprint {
+    if !out.contains(want) { io.eprintln("want `{want}` in:\n{out}") }
+    assert(out.contains(want))
+}
+
+fn expect_refused(tag: Str, r: ProcessResult, cycles: Int) ! IO.Eprint {
+    let n = count_of(r.out, "error[ArenaTypeContainsCycle]")
+    let ok = r.end == ChildEnd.Exited(1) && n == cycles && !r.out.contains("internal compiler error")
+    if !ok { io.eprintln("FAIL[{tag}] want exit 1 with {cycles} E0701 and no ice, got {r.end}:\n{r.out}") }
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(n, cycles)
+    assert(!r.out.contains("internal compiler error"))
+}
+
+fn expect_runs(tag: Str, r: ProcessResult, want: Str) ! IO.Eprint {
+    if r.end != ChildEnd.Exited(0) || !r.out.contains(want) {
+        io.eprintln("FAIL[{tag}] want exit 0 printing `{want}`, got {r.end}:\n{r.out}")
+    }
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert(r.out.contains(want))
+}
+
+// The diagnostic lines of an output, with the file path made the same for check and build.
+fn diag_lines(out: Str) -> List[Str] {
+    let mut keep: List[Str] = []
+    for line in out.split("\n") {
+        if line.starts_with("error[") || line.starts_with("  -->") || line.starts_with("  note:") || line.starts_with("  help:") {
+            keep.push(line)
+        }
+    }
+    keep
+}
+
+// Returns the check result, so a row can assert on it without a second check.
+fn expect_parity(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn, IO.Eprint {
+    let c = check(tag, src)
+    let b = build(tag, src)
+    expect_refused("{tag}/check", c, 1)
+    expect_refused("{tag}/build", b, 1)
+    let cl = diag_lines(c.out)
+    let bl = diag_lines(b.out)
+    if cl != bl { io.eprintln("FAIL[{tag}] check and build differ:\n--check--\n{c.out}\n--build--\n{b.out}") }
+    assert_eq(cl, bl)
+    c
+}
+
+// The §5.2.1 example, with the values used so that no warning joins the output.
+let SPEC = #"type Node { v: Int, next: Option[Node] }
+type Pair { a: Int, b: Int }
+
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+
+fn wrap[T](mk: fn() -> T) -> T {
+    keep(mk)
+}
+
+fn list_of[T](x: T) -> List[T] {
+    with arena { [x] }
+}
+
+fn later[T](x: T) -> fn() -> T {
+    with arena {
+        let f = fn() { x }
+        f
+    }
+}
+
+fn local() -> Node {
+    with arena { Node { v: 1, next: None } }
+}
+
+fn main() {
+    let p = keep(fn() { Pair { a: 1, b: 2 } })
+    let k = keep(fn() { 7 })
+    let n = wrap(fn() { Node { v: 1, next: None } })
+    let xs = list_of(Node { v: 2, next: None })
+    let f = later(Node { v: 3, next: None })
+    io.println("{p.a} {k} {n.v} {xs.len()} {f().v} {local().v}")
+}
+"#
+
+let TAIL = #"type Node { v: Int, next: Option[Node] }
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+fn main() {
+    let n = keep(fn() { Node { v: 1, next: None } })
+    io.println("{n.v}")
+}
+"#
+
+let LIST = #"type Node { v: Int, next: Option[Node] }
+fn list_of[T](x: T) -> List[T] {
+    with arena { [x] }
+}
+fn main() {
+    let xs = list_of(Node { v: 2, next: None })
+    io.println("{xs.len()}")
+}
+"#
+
+let CAPTURE = #"type Node { v: Int, next: Option[Node] }
+fn later[T](x: T) -> fn() -> T {
+    with arena {
+        let f = fn() { x }
+        f
+    }
+}
+fn main() {
+    let f = later(Node { v: 3, next: None })
+    io.println("{f().v}")
+}
+"#
+
+test "the spec example gives one E0701 for each refused instance and for the concrete body" {
+    expect_refused("spec_check", check("spec_check", SPEC), 4)
+    expect_refused("spec_build", build("spec_build", SPEC), 4)
+}
+
+// One check of SPEC serves every row on its location shape.
+test "the spec example points each crossing at its concrete call: tail, List of T, closure capture, and a concrete body" {
+    let r = check("spec_shape", SPEC)
+    let p = path_of("spec_shape")
+    let want = "error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
+  --> {p}:30:13
+   |
+30 |     let n = wrap(fn() \{ Node \{ v: 1, next: None } })
+   |             ^
+  note: required by `keep[T]`, called at {p}:9:5
+  note: `T` leaves the arena in `keep`, at {p}:5:18
+  note: `Node` holds itself through field `next: Option[Node]`
+  help: build this value outside the `with arena \{ }` block, or return a part of it whose type does not hold itself
+"
+    expect_has(r.out, want)
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `List[Node]` leaves the arena as `List[T]`, and `Node` holds a value of its own type\n  --> {p}:31:14")
+    expect_has(r.out, "  note: `List[T]` leaves the arena in `list_of`, at {p}:13:18")
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type\n  --> {p}:32:13")
+    expect_has(r.out, "  note: `T` leaves the arena in `later` as capture `x`, at {p}:18:24")
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Node` leaves the arena, and `Node` holds a value of its own type\n  --> {p}:24:")
+}
+
+test "a generic arena helper runs for a type with no cycle" {
+    let src = #"type Pair { a: Int, b: Int }
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+fn list_of[T](x: T) -> List[T] {
+    with arena { [x] }
+}
+fn later[T](x: T) -> fn() -> T {
+    with arena {
+        let f = fn() { x }
+        f
+    }
+}
+fn main() {
+    let k = keep(fn() { 7 })
+    let p = keep(fn() { Pair { a: 1, b: 2 } })
+    let xs = list_of("s")
+    let f = later(Pair { a: 3, b: 4 })
+    io.println("{k} {p.b} {xs.len()} {f().a}")
+}
+"#
+    expect_runs("ok", run("ok", src), "7 2 1 3")
+}
+
+test "every refused instance is reported even when another instance of the same body passes" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+type Tree { kids: List[Tree] }
+type Pair { a: Int, b: Int }
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+fn main() {
+    let p = keep(fn() { Pair { a: 1, b: 2 } })
+    let n = keep(fn() { Node { v: 1, next: None } })
+    let t = keep(fn() { Tree { kids: [] } })
+    io.println("{p.a} {n.v} {t.kids.len()}")
+}
+"#
+    let r = check("two", src)
+    expect_refused("two/check", r, 2)
+    expect_has(r.out, "`Tree` holds itself through field `kids: List[Tree]`")
+    expect_refused("two/build", build("two", src), 2)
+}
+
+test "a cycle through another type names the field of that type" {
+    let src = #"type A { b: Option[B] }
+type B { a: A }
+fn keep[T](x: T) -> T {
+    with arena { x }
+}
+fn main() {
+    let a = keep(A { b: None })
+    io.println("{a.b.is_none()}")
+}
+"#
+    let r = check("mutual", src)
+    expect_refused("mutual", r, 1)
+    expect_has(r.out, "through field `a: A` of `B`")
+}
+
+test "a generic method instance is judged at its concrete call" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+type Maker { k: Int }
+trait Kp { fn keepit[T](self, x: T) -> T }
+impl Kp for Maker {
+    fn keepit[T](self, x: T) -> T {
+        let _ = self.k
+        with arena { x }
+    }
+}
+fn main() {
+    let m = Maker { k: 1 }
+    io.println("{m.keepit(Node { v: 2, next: None }).v}")
+}
+"#
+    let _ = expect_parity("method", src)
+}
+
+test "check and build agree on a generic block value" {
+    let _ = expect_parity("tail", TAIL)
+}
+
+test "check and build agree on a List of the type parameter" {
+    let _ = expect_parity("list", LIST)
+}
+
+test "check and build agree on a closure capture of the type parameter" {
+    let _ = expect_parity("capture", CAPTURE)
+}
+
+test "an instance made from a non-generic method body is judged at the call in that method" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+type Maker { k: Int }
+trait Make { fn make(self) -> Int }
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+impl Make for Maker {
+    fn make(self) -> Int {
+        keep(fn() { Node { v: self.k, next: None } }).v
+    }
+}
+fn main() {
+    io.println("{Maker { k: 1 }.make()}")
+}
+"#
+    let r = expect_parity("in_method", src)
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type\n  --> {path_of("in_method")}:9:9")
+}
+
+test "an instance made from a module let is judged at the call in that let" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+fn keep[T](mk: fn() -> T) -> T {
+    with arena { mk() }
+}
+let N = keep(fn() { Node { v: 4, next: None } })
+fn main() {
+    io.println("{N.v}")
+}
+"#
+    let r = expect_parity("module_let", src)
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type\n  --> {path_of("module_let")}:5:9")
+}
+
+let TREE = #"type Tree[T] { v: T, kids: List[Tree[T]] }
+fn keep_tree[T](t: Tree[T]) -> Tree[T] {
+    with arena { t }
+}
+"#
+
+test "a generic type that holds itself is judged on each instance, so an unused body is accepted" {
+    let src = "{TREE}fn main() \{
+    io.println(\"none\")
+}
+"
+    expect_runs("tree_unused", run("tree_unused", src), "none")
+}
+
+test "a generic type that holds itself is refused at its instance" {
+    let src = "{TREE}fn main() \{
+    let t = keep_tree(Tree \{ v: 1, kids: [] })
+    io.println(\"\{t.v}\")
+}
+"
+    let r = expect_parity("tree_used", src)
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Tree[Int]` leaves the arena as `Tree[T]`, and `Tree[Int]` holds a value of its own type")
+    expect_has(r.out, "`Tree[Int]` holds itself through field `kids: List[Tree[Int]]`")
+}
+
+test "a return and a question mark that leave the arena of a generic body are judged on each instance" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+fn early[T](x: T, stop: Bool) -> T {
+    with arena {
+        if stop { return x }
+    }
+    x
+}
+fn tryit[T](r: Result[T, Str]) -> Result[T, Str] {
+    with arena {
+        let v = r?
+        let _ = v
+    }
+    r
+}
+fn main() {
+    let n = early(Node { v: 1, next: None }, true)
+    let m = tryit(Ok(Node { v: 2, next: None }))
+    io.println("{n.v} {m.is_ok()}")
+}
+"#
+    let p = path_of("exits")
+    let r = check("exits", src)
+    expect_refused("exits/check", r, 2)
+    expect_has(r.out, "  --> {p}:16:13")
+    expect_has(r.out, "  note: `T` leaves the arena in `early`, at {p}:4:19")
+    expect_has(r.out, "error[ArenaTypeContainsCycle]: `Result[Node, Str]` leaves the arena as `Result[T, Str]`, and `Node` holds a value of its own type\n  --> {p}:17:13")
+    expect_has(r.out, "  note: `Result[T, Str]` leaves the arena in `tryit`, at {p}:10:17")
+    expect_refused("exits/build", build("exits", src), 2)
+}
+
+test "a concrete body judges each crossing apart, so a return and the block value give two errors" {
+    let src = #"type Node { v: Int, next: Option[Node] }
+fn make(stop: Bool) -> Node {
+    with arena {
+        if stop { return Node { v: 1, next: None } }
+        Node { v: 2, next: None }
+    }
+}
+fn main() {
+    io.println("{make(true).v}")
+}
+"#
+    let p = path_of("concrete_exits")
+    let r = check("concrete_exits", src)
+    expect_refused("concrete_exits/check", r, 2)
+    expect_has(r.out, "  --> {p}:4:19")
+    expect_has(r.out, "  --> {p}:6:6")
+    expect_refused("concrete_exits/build", build("concrete_exits", src), 2)
+}

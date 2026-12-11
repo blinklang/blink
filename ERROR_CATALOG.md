@@ -231,7 +231,7 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | MutableCaptureInSpawn | E0650 | A closure passed to `async.spawn` captures a mutable root: a `let mut` binding, a `mut` pattern binder, a `mut` parameter, a `mut` binder in a parameter pattern or `mut self`. Reported at the capture, in `blink check`. For a parameter or a pattern binder, a note points at its `mut` | Closures | §2.8 |
 | SpawnTouchesModuleState | E0651 | A function value passed to `async.spawn`, closure literal or named function, whose effective row contains `State`. The help says to pass the data in, return it from the task, or use a `Channel` | Closures | §4.16.6, §2.8 |
 | ArenaValueEscapes | E0700 | Arena-scoped value escapes arena scope | Arena | §5.2 |
-| ArenaTypeContainsCycle | E0701 | Type crossing `with arena { }` boundary contains a cycle | Arena | §5.2 |
+| ArenaTypeContainsCycle | E0701 | Type crossing `with arena { }` boundary contains a cycle; the compiler judges a type that holds a type parameter on each instance, at the first call with no type parameter | Arena | §5.2, §3.6 |
 | ArenaClosureTailUnsupported | E0702 | Closure-typed arena tail cannot be promoted (umbrella) | Arena | §5.2 |
 | ArenaClosureTailNonLiteral | E0702a | Closure-typed arena tail isn't a literal bound in this block | Arena | §5.2 |
 | ArenaClosureUnsupportedCapture | E0702d | Closure-tail capture kind unsupported by descriptor walker | Arena | §5.2 |

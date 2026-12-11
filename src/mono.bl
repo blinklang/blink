@@ -28,7 +28,7 @@ import parser.{
     sublist_get, sublist_length, fn_def_owner, fn_def_display_name,
 }
 import typecheck.{
-    TyKind, ImplPolicy, impl_instance_policy, impl_policy_is_per_instance, impl_policy_is_supported, impl_policy_is_shared, tc_impl_recv_decl, DECL_NODE_AMBIGUOUS, is_import_module_name, make_channel_type, make_enum_instance_type,
+    TyKind, tc_tid_self_reach, ImplPolicy, impl_instance_policy, impl_policy_is_per_instance, impl_policy_is_supported, impl_policy_is_shared, tc_impl_recv_decl, DECL_NODE_AMBIGUOUS, is_import_module_name, make_channel_type, make_enum_instance_type,
     make_fn_type, make_handle_type, make_iterator_type, make_range_type, make_list_type, make_map_type, make_option_type,
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
@@ -43,7 +43,7 @@ import typecheck.{
     tc_void_tid, tc_requires_preds_of, tc_ensures_preds_of, tc_source_text, tc_module_display_name,
 }
 import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name}
-import escape.{is_async_spawn}
+import escape.{is_async_spawn, ea_crossing_at, ea_report_cycle}
 import diagnostics.{
     Diag, DiagEdge, diag_error_at, diag_error_at_notes, diag_error_span_label_at_notes, diag_entry_count, diag_file_for_node, diag_normalize_path, diag_ice_at, diag_set_edges_since,
     INSTANCE_LIMIT, INSTANTIATION_CYCLE, INVALID_PTR_TYPE, UNSOLVED_TYPEVAR_AT_CODEGEN,
@@ -71,9 +71,16 @@ let mut type_insts_done: Map[Int, Int] = Map()
 // node. The body is part of the key because one call node inside a generic body reaches a
 // different instance for every instance of that body.
 let mut mono_call_target: Map[Int, Int] = Map()
-// Raw tids already searched for a Ptr over a type parameter, keyed by instance and tid. Every
-// node that carries the same type shares one search, so a refused pointee reports once.
-let mut ptr_tids_judged: Map[Int, Int] = Map()
+// The per-instance rules already judged. `ptr_tids`: raw tids searched for a Ptr over a type
+// parameter, keyed by instance and tid, so every node that carries the same type shares one
+// search and a refused pointee reports once. `arena_crossings`: arena crossings, keyed by
+// instance and node, so a body walked twice for one instance reports once.
+type InstanceJudged {
+    ptr_tids: Map[Int, Int]
+    arena_crossings: Map[Int, Int]
+}
+
+let mut instance_judged: InstanceJudged = InstanceJudged { ptr_tids: Map(), arena_crossings: Map() }
 // Whether any body the walk reaches calls async.spawn, and trace.log. main starts the thread
 // pool on the first and reads BLINK_TRACE_CHANNELS on the second, and main must not depend on
 // which units a build lowered or in what order, so the answers come from the walk over the
@@ -365,7 +372,7 @@ fn mono_reset() {
     mono_binds = []
     type_insts_done = Map()
     mono_call_target = Map()
-    ptr_tids_judged = Map()
+    instance_judged = InstanceJudged { ptr_tids: Map(), arena_crossings: Map() }
     mono_saw = ProgramCalls { spawn: false, trace_log: false }
     generic_fns = GenericFnLookup { by_module: Map() }
     generic_fn_nodes = Map()
@@ -1629,13 +1636,36 @@ fn discover_method_call(ctx: Int, node: Int) ! Diag.Report {
 // ── The walk ───────────────────────────────────────────────────────────────────
 
 // Record the node's substituted type for the instance and register any generic type
-// instance that type reaches. Roots record nothing: typecheck's stamp is their truth.
+// instance that type reaches. Roots record nothing: typecheck's stamp is their truth. The
+// arena crossing is judged before the tid check because a `return` has no type of its own.
 fn mono_record(ctx: Int, node: Int) ! Diag.Report {
+    if ctx >= 0 { judge_arena_crossing(ctx, node) }
     let tid = ctx_node_tid(ctx, node)
     if tid < 0 { return }
     if ctx >= 0 { mono_node_tids.get(ctx).unwrap().insert(node, tid) }
     register_type_instances_in(tid)
     if ctx >= 0 { judge_ptr_pointees_in(ctx, node, tc_lookup_node_tid(node)) }
+}
+
+// E0701 on one instance of a body (sections/03_types.md §3.6): a value whose type the escape
+// pass saw only over a type parameter crosses an arena boundary here, and the instance's
+// type holds itself.
+fn judge_arena_crossing(ctx: Int, node: Int) ! Diag.Report {
+    let crossing = match ea_crossing_at(node) {
+        Some(c) => c
+        None => return
+    }
+    let key = call_site_key(ctx, node)
+    if instance_judged.arena_crossings.contains_key(key) { return }
+    instance_judged.arena_crossings.insert(key, 1)
+    let sub = canon_tid(substitute_typevar_tid(crossing.raw, ctx_binds(ctx)))
+    let hit = tc_tid_self_reach(sub)
+    if hit.owner < 0 { return }
+    let decl = mono_table.get(ctx).unwrap().base_decl_node
+    let how = if crossing.capture != "" { " as capture `{crossing.capture}`" } else { "" }
+    let rule = "`{tc_type_str(crossing.raw)}` leaves the arena in `{shown_name(decl)}`{how}, at {site_at(crossing.at)}"
+    let (primary, notes) = per_instance_site(ctx, node, rule)
+    ea_report_cycle(primary, notes, sub, crossing.raw, hit)
 }
 
 // The pointee rule (E0810) for a Ptr whose pointee typecheck could not judge: one that
@@ -1644,9 +1674,9 @@ fn mono_record(ctx: Int, node: Int) ! Diag.Report {
 fn judge_ptr_pointees_in(ctx: Int, node: Int, raw0: Int) ! Diag.Report {
     if raw0 < 0 { return }
     let raw = tc_resolve(raw0)
-    let key = (ctx + 1) * 4294967296 + raw
-    if ptr_tids_judged.contains_key(key) { return }
-    ptr_tids_judged.insert(key, 1)
+    let key = call_site_key(ctx, raw)
+    if instance_judged.ptr_tids.contains_key(key) { return }
+    instance_judged.ptr_tids.insert(key, 1)
     if tc_tid_kind(raw) == TyKind.Ptr {
         let pointee = tc_tid_child(raw, 0)
         if tid_is_open(pointee) { judge_ptr_pointee(ctx, node, pointee) }
@@ -1663,7 +1693,7 @@ fn judge_ptr_pointee(ctx: Int, node: Int, pointee: Int) ! Diag.Report {
     let sub = canon_tid(substitute_typevar_tid(pointee, ctx_binds(ctx)))
     if tc_ptr_pointee_is_valid(sub) != 0 { return }
     let shown = tc_type_str(sub)
-    let rule = "required by `Ptr[{tc_type_str(pointee)}]` in `{node_name(mono_table.get(ctx).unwrap().base_decl_node)}`, at {site_at(node)}"
+    let rule = "required by `Ptr[{tc_type_str(pointee)}]` in `{shown_name(mono_table.get(ctx).unwrap().base_decl_node)}`, at {site_at(node)}"
     let (primary, notes) = per_instance_site(ctx, node, rule)
     diag_error_at_notes("InvalidPtrTypeParam", INVALID_PTR_TYPE,
         "invalid Ptr type parameter `{shown}` in {instance_label(ctx)}: only Void, U8-U64, I8-I64, Int, Float, Ptr, @ffi.struct, or @ffi.opaque types are allowed", primary,
@@ -1895,14 +1925,14 @@ fn ice_unwalkable(node: Int, kind: NodeKind) ! Diag.Report {
         "walk_roots owns the program node; this is a compiler bug")
 }
 
-// One arm per NodeKind. A kind added to the enum fails to compile here until it is
-// placed, and the two kinds that never sit inside a body are an ICE at runtime.
 fn note_walk_site(ctx: Int, node: Int) {
     decl_check.site = node
     instance_budget.ctx = ctx
     instance_budget.site = node
 }
 
+// One arm per NodeKind. A kind added to the enum fails to compile here until it is
+// placed, and the two kinds that never sit inside a body are an ICE at runtime.
 fn mono_walk(ctx: Int, node: Int) ! Diag.Report {
     if node == -1 || over_budget() { return }
     note_walk_site(ctx, node)

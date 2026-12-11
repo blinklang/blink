@@ -2249,8 +2249,25 @@ still destroys the inner arena), then propagate. See spec §5.2.1 pt 2.
   target, argument to a non-arena-local parameter, etc.). E0700 prints the
   resolved promotion target (`GC heap` or `outer arena`) so nested-arena
   escapes are debuggable.
-- `E0701 ArenaTypeContainsCycle` — a type crossing the boundary has a cyclic
-  field graph; the walker cannot materialize it into another allocator.
+- `E0701 ArenaTypeContainsCycle` — a type crossing the boundary holds a
+  value of its own type; the walker cannot copy it into another allocator.
+  The compiler checks a crossing type with no type parameter in the body. It
+  checks a generic arena helper at each call, with the concrete type, so
+  `keep(fn() { 7 })` passes and `keep(fn() { Node { … } })` fails. The error
+  points at the first call with no type parameter. A note names each generic
+  call on the way, the arena line and the field that closes the cycle:
+
+  ```
+  error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
+    --> main.bl:30:13
+     |
+  30 |     let n = wrap(fn() { Node { v: 1, next: None } })
+     |             ^
+    note: required by `keep[T]`, called at main.bl:9:5
+    note: `T` leaves the arena in `keep`, at main.bl:5:18
+    note: `Node` holds itself through field `next: Option[Node]`
+    help: build this value outside the `with arena { }` block, or return a part of it whose type does not hold itself
+  ```
 - `E0702a ArenaClosureTailNonLiteral` — the tail evaluates to a closure whose
   origin isn't a closure literal bound in this block (e.g. returned from a
   call, or reassigned through a variable). Fix: construct the closure outside

@@ -17,10 +17,11 @@
 // when the literal is lowered, whether or not the closure ever crosses an arena, because
 // the table is fixed when the closure is made.
 //
-// A recursive type at a boundary is E0701: the escape pass refuses it in the source, and
-// cg_promote_value refuses it again in each instance of a generic body, where the type
-// first becomes known. So a walker never meets its own type below itself. Meeting it here is an internal error, never a loop and never a
-// shallow copy: a shallow copy compiles, and then reads freed memory.
+// A recursive type at a boundary is E0701: the escape pass judges it in the source, and mono
+// judges it on each instance of a generic body, where the type first becomes known; either
+// stops the build before lowering. So a walker never meets its own type below itself. Meeting
+// it here is an internal error, never a loop and never a shallow copy: a shallow copy
+// compiles, and then reads freed memory.
 
 import diagnostics.{
     Diag, diag_ice_at, diag_is_ice_seg,
@@ -39,7 +40,7 @@ import cname.{
     c_capture_table_name, c_effect_vtable_slot_name, c_vtable_userdata_member, c_vtable_promoter_name,
 }
 import cg_print.{print_fn, print_fn_decl, print_capture_desc_table}
-import escape.{ea_closure_is_promoted, ea_refuse_recursive_crossing}
+import escape.{ea_closure_is_promoted}
 import cg_reg.{cg_reg_root_op_names, cg_reg_tid_for_decl}
 import cg_call.{cg_call_element_from_runtime, cg_call_element_from_word, cg_call_element_to_slot_in}
 import ir.{
@@ -52,7 +53,7 @@ import typecheck.{
     TYPE_BOOL, TYPE_INT, TYPE_STR, TYPE_VOID, TyKind, tc_enum_variant_slots, tc_evar_field_slots,
     tc_evar_name, tc_evfield_name, tc_evfield_tid, tc_member_tid_at_instance, tc_resolve, range_repr_tid,
     tc_sfield_name, tc_sfield_tid, tc_struct_field_slots, tc_tid_child_count,
-    tc_tid_decl_node, tc_tid_handler_effect, tc_tid_kind, tc_tid_reaches_itself, tc_type_str,
+    tc_tid_decl_node, tc_tid_handler_effect, tc_tid_kind, tc_tid_self_reach, tc_type_str,
     TYPE_NEVER, tk_is_valueless_context,
 }
 import parser.{
@@ -418,7 +419,10 @@ fn layout_declined(rec: LayoutRecord, tid: Int, span: Int) -> Bool ! Diag.Report
 pub fn cg_promote_value(tid: Int, value: Int, ctx: Int, span: Int) -> Int ! State, Diag.Report {
     if value < 0 { return -1 }
     if !cg_promote_needs_walk(tid) { return value }
-    if ea_refuse_recursive_crossing(span, tid) { return -1 }
+    if tc_tid_self_reach(tid).owner >= 0 {
+        invariant(span, "a value of {tc_type_str(promote_res(tid))}, which holds itself, crosses an arena boundary, and no check refused it")
+        return -1
+    }
     let rec = layout_of(tid, Position.Return)
     if layout_declined(rec, tid, span) { return -1 }
     match walk_class(tid) {
@@ -862,9 +866,8 @@ fn boxed_member_fix(w: Walk, inner: Int, mrec: LayoutRecord, member: Str) -> Int
 // word is the address of a `let mut` cell. A capture whose type has no walker gets a
 // refused row, which panics naming the capture if the closure is ever promoted: most
 // closures never cross an arena, so only a closure escape.bl promotes is refused here.
-// escape.bl refuses a capture whose type holds itself, and is asked again here for a type
-// it saw only as a type parameter; any other capture with no walker is an ICE. "" after a
-// report.
+// A capture whose type holds itself is E0701 before lowering, so a promoted closure with a
+// capture that has no walker is an ICE. "" after a report.
 pub fn cg_promote_capture_table(closure_symbol: Str, names: List[Str], tids: List[Int], celled: List[Int], span: Int) -> Str ! State, Diag.Report {
     if names.len() == 0 { return "" }
     let mut t = PendingTable { symbol: c_capture_table_name(closure_symbol), name_lits: [], sizes: [],
@@ -877,10 +880,7 @@ pub fn cg_promote_capture_table(closure_symbol: Str, names: List[Str], tids: Lis
         let buildable = walker_buildable(tid, span)
         if buildable == BUILD_REPORTED { return "" }
         if buildable == BUILD_NO && ea_closure_is_promoted(span) {
-            let name = names.get(i).unwrap()
-            if !ea_refuse_recursive_crossing(span, tid) {
-                invariant(span, "a promoted closure captures `{name}` of {tc_type_str(promote_res(tid))}, which has no walker, and no check refused it")
-            }
+            invariant(span, "a promoted closure captures `{names.get(i).unwrap()}` of {tc_type_str(promote_res(tid))}, which has no walker, and no check refused it")
             return ""
         }
         if buildable == BUILD_NO {
@@ -930,7 +930,7 @@ fn walker_buildable(tid: Int, span: Int) -> Int ! Diag.Report {
         Some(v) => return v
         None => {}
     }
-    // A member still being answered is a recursive type, which reaches_itself refuses.
+    // A member still being answered is a recursive type, which tc_tid_self_reach refuses.
     buildable_memo.insert(r, BUILD_NO)
     let v = buildable_uncached(r, span)
     buildable_memo.insert(r, v)
@@ -940,7 +940,7 @@ fn walker_buildable(tid: Int, span: Int) -> Int ! Diag.Report {
 fn buildable_uncached(r: Int, span: Int) -> Int ! Diag.Report {
     if layout_declined(layout_of(r, Position.Return), r, span) { return BUILD_REPORTED }
     if !cg_promote_needs_walk(r) { return BUILD_YES }
-    if tc_tid_reaches_itself(r) >= 0 { return BUILD_NO }
+    if tc_tid_self_reach(r).owner >= 0 { return BUILD_NO }
     let c = walk_class(r)
     if c == WalkClass.Text { return BUILD_YES }
     let symbol = if c == WalkClass.Closure { c_promote_closure_walker_name(r) } else { c_promote_walker_name(r) }

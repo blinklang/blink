@@ -9,7 +9,7 @@ import parser.{
     has_annotation, fn_def_display_name,
 }
 import diagnostics.{
-    Diag, diag_error_at, diag_warn_at, diag_set_last_fix,
+    Diag, diag_error_at, diag_error_at_notes, diag_warn_at, diag_set_last_fix,
     diag_source_file, diag_file_for_node, diag_error_label_at_notes, diag_add_label_since, diag_entry_count,
     diag_source_line,
     diag_push_allows, diag_clear_allows,
@@ -19,9 +19,10 @@ import diagnostics.{
 import typecheck.{
     TyKind, tc_call_decl_is_fn, tc_call_decl_node, tc_call_declared_name, tc_call_has_effect,
     tc_lookup_node_tid, tc_resolve, tc_tid_child, tc_tid_decl_node, tc_tid_kind,
-    tc_global_decl_node, tc_ident_binder_node, tc_tid_is_pointer_bearing, tc_tid_reaches_itself,
+    tc_global_decl_node, tc_ident_binder_node, tc_tid_is_pointer_bearing, SelfReach, tc_tid_self_reach,
     tc_type_str, tc_qualified_carrier, tc_decl_param_count, tc_decl_param_name, tc_decl_param_tid,
     tc_struct_field_slots, tc_sfield_name, tc_sfield_tid, tc_member_tid_at_instance, tc_declared_field_tids, tc_tid_decl_grows,
+    tc_declared_field_slots, tc_evar_name, tc_evfield_name, tc_evfield_tid,
     tc_tid_child_count, tc_tid_is_no_info, tc_tid_has_bare_typevar, tc_arg_value_at, tc_ptr_pointee_is_void, tc_decl_is_ffi_fn,
     tc_node_is_empty_ctor, tc_is_builtin_head_call,
 }
@@ -70,7 +71,6 @@ fn record_promote(node_id: Int, type_name: Str) {
 // the closure was written in.
 let mut ea_body_ret_tids: List[Int] = []
 let mut ea_body_frame_base: List[Int] = []
-let mut ea_cycle_reported: Map[Int, Int] = Map()
 
 fn ea_push_body(ret_tid: Int) {
     ea_body_ret_tids.push(ret_tid)
@@ -90,34 +90,75 @@ fn ea_exit_crossing_tid() -> Int {
     ea_body_ret_tids.get(n - 1).unwrap()
 }
 
-fn check_promote_cycle(node: Int, tid: Int) ! Diag.Report {
-    let _ = ea_refuse_recursive_crossing(node, tid)
+// A crossing whose type holds a type parameter: `raw` is its type as the body spells it,
+// `at` the node a note points to, and `capture` the name when the crossing is a capture of a
+// closure that leaves the block. Keyed by a node mono visits in each instance of the body.
+pub type ArenaCrossing {
+    raw: Int
+    at: Int
+    capture: Str
 }
 
-// Whether `tid` holds itself, reporting E0701 at `node` the first time a type does. Code
-// generation asks too, for the instances of a generic body: this pass sees the body once,
-// over its type parameters, and a parameter can stand for a recursive type.
-@allow(UnrestoredMutation, IncompleteStateRestore)
-pub fn ea_refuse_recursive_crossing(node: Int, tid: Int) -> Bool ! State, Diag.Report {
-    if tid < 0 { return false }
-    let hit = tc_tid_reaches_itself(tid)
-    if hit < 0 { return false }
-    let decl = tc_tid_decl_node(hit)
-    let key = if decl >= 0 { decl } else { hit }
-    if ea_cycle_reported.contains_key(key) { return true }
-    ea_cycle_reported.insert(key, 1)
-    let crossing = tc_type_str(tc_resolve(tid))
-    let owner = tc_type_str(hit)
-    let saved = diag_source_file
-    diag_source_file = diag_file_for_node(node)
-    diag_error_at(
+// `reported`: concrete crossings already given E0701, keyed by node. `generic`: the crossings
+// left for mono to judge on each instance.
+type CycleCrossings {
+    reported: Map[Int, Int]
+    generic: Map[Int, ArenaCrossing]
+}
+
+let mut ea_cycles: CycleCrossings = CycleCrossings { reported: Map(), generic: Map() }
+
+// The crossing escape recorded at `node` for mono to judge on each instance, if any.
+pub fn ea_crossing_at(node: Int) -> Option[ArenaCrossing] ! State {
+    // mono asks at every node of every instance, and most programs record no crossing.
+    if ea_cycles.generic.len() == 0 { return None }
+    ea_cycles.generic.get(node)
+}
+
+// E0701 for one crossing. A type that holds a type parameter is judged by mono on each
+// instance instead (sections/03_types.md §3.6), because the parameter can stand for a
+// type that holds itself and this pass sees the body once, over its parameters.
+fn judge_crossing(key: Int, at: Int, tid: Int, capture: Str) ! Diag.Report {
+    if tid < 0 { return }
+    if tc_tid_has_bare_typevar(tid) != 0 {
+        ea_cycles.generic.insert(key, ArenaCrossing { raw: tid, at: at, capture: capture })
+        return
+    }
+    if ea_cycles.reported.contains_key(key) { return }
+    let hit = tc_tid_self_reach(tid)
+    if hit.owner < 0 { return }
+    ea_cycles.reported.insert(key, 1)
+    ea_report_cycle(key, [], tid, -1, hit)
+}
+
+// The field that closes the cycle, as the field note names it: its owner is named when it is
+// another type than the one that holds itself, and its variant when it is an enum's.
+fn closing_field_text(hit: SelfReach) -> Str ! State {
+    let (v, f) = tc_declared_field_slots(hit.via).get(hit.field).unwrap()
+    let name = if v < 0 { tc_sfield_name(f) } else { tc_evfield_name(f) }
+    let declared = if v < 0 { tc_sfield_tid(f) } else { tc_evfield_tid(f) }
+    let field = "field `{name}: {tc_type_str(tc_member_tid_at_instance(declared, hit.via))}`"
+    let via = tc_type_str(hit.via)
+    if v >= 0 { return "{field} of `{via}.{tc_evar_name(v)}`" }
+    if tc_tid_decl_node(hit.via) == tc_tid_decl_node(hit.owner) { return field }
+    "{field} of `{via}`"
+}
+
+// The one E0701 report, for a crossing judged in its body and for one judged on an instance.
+// `raw` is the type as a generic body spells it, or -1 when the body names `shown` itself.
+pub fn ea_report_cycle(primary: Int, notes: List[Str], shown: Int, raw: Int, hit: SelfReach) ! State, Diag.Report {
+    let as_raw = if raw >= 0 { " as `{tc_type_str(raw)}`" } else { "" }
+    let owner = tc_type_str(hit.owner)
+    let mut all: List[Str] = []
+    for n in notes { all.push(n) }
+    all.push("`{owner}` holds itself through {closing_field_text(hit)}")
+    diag_error_at_notes(
         "ArenaTypeContainsCycle", ARENA_TYPE_CONTAINS_CYCLE,
-        "`{crossing}` leaves the arena, and type `{owner}` holds a value of its own type; arena promotion cannot copy a recursive type",
-        node,
-        "build this value outside the `with arena \{ }` block, or return a part of it whose type does not hold itself"
+        "`{tc_type_str(tc_resolve(shown))}` leaves the arena{as_raw}, and `{owner}` holds a value of its own type",
+        primary,
+        "build this value outside the `with arena \{ }` block, or return a part of it whose type does not hold itself",
+        all
     )
-    diag_source_file = saved
-    true
 }
 
 let mut ea_safe_intrinsics: Map[Str, Int] = Map()
@@ -441,8 +482,7 @@ fn promote_closure_literal(closure: Int, floor: Int) ! Diag.Report {
     for ident in closure_read_idents(closure) {
         let b = ea_lookup_bind(node_name(ident))
         if b >= 0 {
-            let tid = tc_lookup_node_tid(ident)
-            let _ = ea_refuse_recursive_crossing(ident, tid)
+            judge_crossing(ident, ident, tc_lookup_node_tid(ident), node_name(ident))
             if is_fn_typed(ident) && ea_bind_depths.get(b).unwrap() >= floor {
                 let _ = fn_origin_is_call(ea_bind_values.get(b).unwrap(), floor)
             }
@@ -2361,7 +2401,8 @@ fn walk_with_block(node: Int, outer_tail: Int) ! Diag.Report {
         }
     }
     if is_arena != 0 {
-        check_promote_cycle(node, tc_lookup_node_tid(node))
+        let tail = block_tail_node(body)
+        judge_crossing(node, if tail >= 0 { tail } else { node }, tc_lookup_node_tid(node), "")
         ea_push_frame()
         ea_assigned.push([])
         ea_push_closeable_scope()
@@ -2493,7 +2534,7 @@ fn walk_expr(node: Int, tail_flag: Int) ! Diag.Report {
     }
     if kind == NodeKind.UnaryOp {
         if node_op(node) == "?" {
-            check_promote_cycle(node, ea_exit_crossing_tid())
+            judge_crossing(node, node, ea_exit_crossing_tid(), "")
             check_question_err_closure(node)
         }
         walk_expr(node_left(node), 0)
@@ -2563,7 +2604,7 @@ fn walk_expr(node: Int, tail_flag: Int) ! Diag.Report {
     }
     if kind == NodeKind.Return {
         let rv = node_value(node)
-        if rv != -1 { check_promote_cycle(node, ea_exit_crossing_tid()) }
+        if rv != -1 { judge_crossing(node, node, ea_exit_crossing_tid(), "") }
         walk_tail_above_floor(rv, ea_body_frame_base.get(ea_body_frame_base.len() - 1).unwrap() + 1)
         check_ffi_ptr_return_escape(rv)
         check_with_binder_return(rv)
@@ -3014,7 +3055,7 @@ pub fn analyze_escapes(program: Int) ! State, Diag.Report {
     ea_frames = []
     ea_closeable_scopes = []
     ea_reset_ffi_scope_state()
-    ea_cycle_reported = Map()
+    ea_cycles = CycleCrossings { reported: Map(), generic: Map() }
     ea_promoted_closures = Map()
     ea_closure_parent = Map()
 
