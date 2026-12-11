@@ -445,11 +445,9 @@ type TpFrame {
     methods: Str
 }
 let mut tc_tp_frames: List[TpFrame] = []
-// The trait whose default body is being checked, for the E0305 diagnostic; "" when no
-// `Self` frame is active. tc_trait_node_idx maps each registered trait name to its AST node,
-// so the guarantee-set closure can traverse user supertraits transitively and a call can read
-// where a bound's trait is declared.
-let mut tc_current_self_trait: Str = ""
+// tc_trait_node_idx maps each registered trait name to its AST node, so the guarantee-set
+// closure can traverse user supertraits transitively and a call can read where a bound's trait
+// is declared.
 let mut tc_trait_node_idx: Map[Str, Int] = Map()
 
 type FnSigEntry {
@@ -2659,11 +2657,22 @@ let mut tc_current_fn_node: Int = -1
 let mut tc_current_fn_name: Str = ""
 // The built-in method whose signature holds the closure now being walked ("List.fold"), or "".
 let mut tc_closure_held_by: Str = ""
-// The receiver type of the impl block whose method body is being checked, or -1 outside one
+// What `Self` names where the checker now reads. tc_self_set swaps the whole record, so a saved
+// copy is never changed under its holder.
+// trait_name: the trait whose default body is being checked, for the E0305 diagnostic; "" when
+// no trait `Self` frame is active.
+// tid: the receiver type of the impl block whose method body is being checked, or -1 outside one
 // (free functions, trait default bodies, test blocks). `self` is the only parameter with no
-// annotation to resolve, so this is where its type comes from — see tc_record_impl_recv_tid. Set and
-// restored by tc_infer_program's impl loop, which is the only place the impl node is in hand.
-let mut tc_current_self_tid: Int = -1
+// annotation to resolve, so this is where its type comes from — see tc_record_impl_recv_tid.
+// impl_node: the impl block whose body is being read, or -1: a written `Self.X` is the type this
+// impl binds to its associated type X (tc_self_assoc_tid). The signature, contract and name
+// walks set it with no tid, because each reads `Self` itself as the trait's abstract type.
+type SelfNow {
+    trait_name: Str
+    tid: Int
+    impl_node: Int
+}
+let mut tc_self_now: SelfNow = SelfNow { trait_name: "", tid: -1, impl_node: -1 }
 // The receiver tid of every impl block that has a `for` clause, keyed by impl node. Written
 // once, while validate_trait_impls checks the header; read through tc_impl_recv_tid.
 let mut tc_impl_recv_tids: Map[Int, Int] = Map()
@@ -6039,29 +6048,34 @@ type BodyFrames {
     own_tps: Int
     saved_fn_node: Int
     saved_module: Str
-    self_frame: SelfFrame
+    saved_self: SelfNow
 }
 
-// A saved `Self`: the trait and the type that `Self` names. A walk of a trait's default body
-// enters the abstract `Self`, bounded by the trait's guarantee set, so a check reads the same
-// `Self` in every pass. A bound scope (BoundScope) enters the `Self` of the bound's writer.
-type SelfFrame {
-    saved_trait: Str
-    saved_tid: Int
-}
-
-fn tc_enter_trait_self(tr: Int) -> SelfFrame {
-    let saved = SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid }
-    tc_current_self_trait = node_name(tr)
-    tc_current_self_tid = make_typevar_bound("Self", SELF_BINDER_NODE)
-    tc_push_self_frame(tr)
+// Makes `Self` name what `now` says, and answers what it named before, for the caller to put
+// back with `tc_self_now = saved`.
+@allow(UnrestoredMutation)
+fn tc_self_set(now: SelfNow) -> SelfNow {
+    let saved = tc_self_now
+    tc_self_now = now
     saved
 }
 
-fn tc_leave_trait_self(f: SelfFrame) {
+// Makes a written `Self.X` read impl `im`'s binding of X, with the rest of `Self` as it was.
+fn tc_self_in_impl(im: Int) -> SelfNow {
+    tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_self_now.tid, impl_node: im })
+}
+
+// A walk of a trait's default body enters the abstract `Self`, bounded by the trait's guarantee
+// set, so a check reads the same `Self` in every pass.
+fn tc_enter_trait_self(tr: Int) -> SelfNow {
+    tc_push_self_frame(tr)
+    tc_self_set(SelfNow { trait_name: node_name(tr), tid: make_typevar_bound("Self", SELF_BINDER_NODE), impl_node: -1 })
+}
+
+@allow(UnrestoredMutation)
+fn tc_leave_trait_self(saved: SelfNow) {
     tc_pop_self_frame()
-    tc_current_self_trait = f.saved_trait
-    tc_current_self_tid = f.saved_tid
+    tc_self_now = saved
 }
 
 fn tc_enter_body_frames(enclosing: Int) -> BodyFrames ! TypeCheck.Resolve, Diag.Report {
@@ -6075,19 +6089,20 @@ fn tc_enter_body_frames(enclosing: Int) -> BodyFrames ! TypeCheck.Resolve, Diag.
     let saved_fn_node = tc_current_fn_node
     tc_current_fn_node = enclosing
     // A judge that names `Self` or its trait in a report reads these, as the body's walk set them.
-    let self_frame = if in_trait {
+    let saved_self = if in_trait {
         tc_enter_trait_self(block)
+    } else if in_impl {
+        tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_recv_tid(block), impl_node: block })
     } else {
-        SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid }
+        tc_self_now
     }
-    if in_impl { tc_current_self_tid = tc_impl_recv_tid(block) }
     let saved_module = if enclosing >= 0 { tc_enter_body_module(enclosing) } else { nr_current_module }
     if enclosing >= 0 { diag_enter_allows(enclosing) }
     tc_push_tparam_scope(trait_tps)
     tc_push_tparam_scope(impl_binders)
     tc_push_where_frames(impl_where)
     tc_push_tparam_scope(own_tps)
-    BodyFrames { enclosing: enclosing, in_trait: in_trait, trait_tps: trait_tps, impl_binders: impl_binders, impl_where: impl_where, own_tps: own_tps, saved_fn_node: saved_fn_node, saved_module: saved_module, self_frame: self_frame }
+    BodyFrames { enclosing: enclosing, in_trait: in_trait, trait_tps: trait_tps, impl_binders: impl_binders, impl_where: impl_where, own_tps: own_tps, saved_fn_node: saved_fn_node, saved_module: saved_module, saved_self: saved_self }
 }
 
 fn tc_leave_body_frames(f: BodyFrames) {
@@ -6097,12 +6112,7 @@ fn tc_leave_body_frames(f: BodyFrames) {
     tc_pop_tparam_scope(f.trait_tps)
     if f.enclosing >= 0 { diag_exit_allows() }
     tc_current_fn_node = f.saved_fn_node
-    if f.in_trait {
-        tc_leave_trait_self(f.self_frame)
-    } else {
-        tc_current_self_trait = f.self_frame.saved_trait
-        tc_current_self_tid = f.self_frame.saved_tid
-    }
+    if f.in_trait { tc_leave_trait_self(f.saved_self) } else { tc_self_now = f.saved_self }
     tc_leave_body_module(f.saved_module)
 }
 
@@ -7282,7 +7292,7 @@ fn tc_struct_head_in_scope(sname: Str) -> Bool {
 fn tc_report_unconstructible_head(stid: Int, sname: Str, node: Int) ! Diag.Report {
     // The declaration that left the head with no type has its own report (E1016, UnknownType),
     // and so does a `Self` outside a trait or impl (E0569).
-    if sname == "Self" && tc_current_self_tid == -1 { return }
+    if sname == "Self" && tc_self_now.tid == -1 { return }
     if sname == "Self" && stid >= 0 && tc_type_name(stid) != "" {
         tc_report_unconstructible_head(stid, tc_self_shown(stid), node)
         return
@@ -8854,7 +8864,9 @@ fn tc_check_bounds_in_anns(anns_sl: Int) ! TypeCheck.Resolve, Diag.Report {
     }
 }
 
-// An impl's receiver, its trait's arguments and its associated types are written types.
+// An impl's receiver, its trait's arguments and its associated types are written types. The
+// associated types are read with their checks off (tc_record_impl_assoc_types), so the names they
+// use are checked here too.
 fn tc_check_impl_header_bounds(im: Int) ! TypeCheck.Resolve, Diag.Report {
     let recv_args = node_recv_type_args(im)
     if node_name(im) != "" && impl_binder_declared(node_impl_binders(im), node_name(im)) == 0 && tc_compiler_known_type_meant(node_name(im), -1) == "" {
@@ -8866,7 +8878,7 @@ fn tc_check_impl_header_bounds(im: Int) ! TypeCheck.Resolve, Diag.Report {
     if assoc_sl == -1 { return }
     let mut i = 0
     while i < sublist_length(assoc_sl) {
-        tc_check_bounds_in_ann(node_type_ann(sublist_get(assoc_sl, i)))
+        nr_check_type_ann_visibility(node_type_ann(sublist_get(assoc_sl, i)))
         i = i + 1
     }
 }
@@ -10192,15 +10204,18 @@ type BoundScope {
     saved_frames: List[TpFrame]
     saved_active: Map[Str, Int]
     saved_suppress: Int
-    saved_self: SelfFrame
+    saved_self: SelfNow
 }
 
 // The `Self` a bound of `writer` reads: the target type for a method in an impl body, and the
 // trait's abstract `Self` anywhere else, which the call's binds replace. The bound arguments of
 // an impl header have no `Self` (E0569). A generic impl's target keeps its binders, which the
-// call's binds give by binder key (tc_with_impl_binder_keys).
-fn tc_bound_self_tid(writer: Int) -> Int ! State, Diag.Report {
-    tc_impl_recv_tid(tc_method_block.get(writer) ?? -1)
+// call's binds give by binder key (tc_with_impl_binder_keys). In an impl, `Self.X` is the
+// impl's binding of X.
+fn tc_bound_self(writer: Int) -> SelfNow ! State, Diag.Report {
+    let block = tc_method_block.get(writer) ?? -1
+    let tid = tc_impl_recv_tid(block)
+    SelfNow { trait_name: "", tid: tid, impl_node: if tid == -1 { -1 } else { block } }
 }
 
 // A bound's names mean what they mean where `writer` writes it, and not in the body being
@@ -10208,10 +10223,9 @@ fn tc_bound_self_tid(writer: Int) -> Int ! State, Diag.Report {
 // `fn g[U: Conv[K]]`, `K` is the K of g's module even where the caller has a binder `K`.
 @allow(UnrestoredMutation)
 fn tc_enter_bound_scope(writer: Int) -> BoundScope ! TypeCheck.Resolve, Diag.Report {
-    let s = BoundScope { binders: tc_bound_binders(writer), saved_module: nr_current_module, saved_frames: tc_tp_frames, saved_active: tc_active_tparams, saved_suppress: tc_suppress_ann_validation, saved_self: SelfFrame { saved_trait: tc_current_self_trait, saved_tid: tc_current_self_tid } }
+    let s = BoundScope { binders: tc_bound_binders(writer), saved_module: nr_current_module, saved_frames: tc_tp_frames, saved_active: tc_active_tparams, saved_suppress: tc_suppress_ann_validation, saved_self: tc_self_now }
     nr_current_module = tc_body_module(writer)
-    tc_current_self_trait = ""
-    tc_current_self_tid = tc_bound_self_tid(writer)
+    let _ = tc_self_set(tc_bound_self(writer))
     tc_tp_frames = []
     tc_active_tparams = Map()
     tc_suppress_ann_validation = 1
@@ -10225,8 +10239,7 @@ fn tc_leave_bound_scope(s: BoundScope) {
     tc_pop_tparam_scope(s.binders.own)
     tc_pop_tparam_scope(s.binders.outer)
     tc_suppress_ann_validation = s.saved_suppress
-    tc_current_self_tid = s.saved_self.saved_tid
-    tc_current_self_trait = s.saved_self.saved_trait
+    tc_self_now = s.saved_self
     tc_active_tparams = s.saved_active
     tc_tp_frames = s.saved_frames
     nr_current_module = s.saved_module
@@ -12839,7 +12852,7 @@ fn tc_report_missing_display_unkeyed(arg: Int, t: Int, leaf: Int, sink: Str, not
         let held = tc_pipe_joined(tc_typevar_held_traits(leaf))
         // `Self` has no binder to write on; its bounds are the trait's supertraits.
         let mut help = tc_add_bound_help(leaf, ls, "Display", held != "", "render it")
-        if ls == "Self" && tc_current_self_trait != "" { help = "make `Display` a supertrait: `trait {tc_current_self_trait}: Display`" }
+        if ls == "Self" && tc_self_now.trait_name != "" { help = "make `Display` a supertrait: `trait {tc_self_now.trait_name}: Display`" }
         let before = diag_entry_count()
         diag_error_label_at_notes("MissingDisplayImpl", MISSING_DISPLAY_IMPL, msg, arg, label, help, notes)
         if ls != "Self" && !tc_is_projection(leaf) { tc_attach_binder_fix(before, leaf, tc_bound_fix_name("Display"), arg) }
@@ -17586,8 +17599,8 @@ fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) ! TypeCheck.Repor
         let imp = tc_core_import_in(bt, nr_current_module)
         let lead = if imp == "" { "" } else { "{imp}\nthen " }
         diag_error_at_notes("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-            "`{op}` on `Self` is not licensed by `{tc_current_self_trait}` (`{op}` desugars to {bm}, but `{tc_current_self_trait}` does not require {tc_core_trait_shown(bt)})", node,
-            "{lead}declare the supertrait so every implementor provides `{op}`: trait {tc_current_self_trait}: {tc_core_name_in(bt, nr_current_module)} \{ ... \}",
+            "`{op}` on `Self` is not licensed by `{tc_self_now.trait_name}` (`{op}` desugars to {bm}, but `{tc_self_now.trait_name}` does not require {tc_core_trait_shown(bt)})", node,
+            "{lead}declare the supertrait so every implementor provides `{op}`: trait {tc_self_now.trait_name}: {tc_core_name_in(bt, nr_current_module)} \{ ... \}",
             tc_shadowed_trait_notes(bt))
         return
     }
@@ -17847,11 +17860,11 @@ fn tc_resolve_compiler_known_type(name: Str, elems_sl: Int, ann_node: Int) -> In
     // all get it from one implementation; the container arms below recurse back in here.
     //
     // Inside a TRAIT declaration there is no receiver yet, so `Self` stays the abstract type
-    // variable that subst_trait_type_tid binds per impl. tc_current_self_tid is the gate: the
+    // variable that subst_trait_type_tid binds per impl. tc_self_now.tid is the gate: the
     // impl walk sets it to the receiver, the trait default-body walk sets it to that same
     // abstract typevar, and it is -1 everywhere else. First, so no user name can take `Self`.
     if name == "Self" {
-        if tc_current_self_tid != -1 { return tc_current_self_tid }
+        if tc_self_now.tid != -1 { return tc_self_now.tid }
         return make_typevar(name)
     }
     if name == "List" {
@@ -18067,6 +18080,25 @@ fn tc_aliased_compiler_known_type(written: Str, core: Str, ann_node: Int) -> Int
     tc_error_recovery_tid()
 }
 
+// In an impl, `Self.X` is the type that the impl binds to its associated type X
+// (sections/03_types.md *The `Self` Type*: `Self` names the target type in every position).
+// -1 outside an impl, and for an X that the impl does not bind. While the impl's bindings are
+// read (tc_record_impl_assoc_types), one not yet read is read here, so a binding can read a
+// later one.
+fn tc_self_assoc_tid(name: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
+    let im = tc_self_now.impl_node
+    if im == -1 || !name.starts_with("Self.") { return -1 }
+    let x = name.byte_slice(5, name.byte_len())
+    match tc_trait_args.impl_assoc.get(im) {
+        Some(done) => if !done.contains_key(x) {
+            let at_node = tc_impl_assoc_node(im, x)
+            if at_node != -1 { tc_read_impl_assoc(im, at_node) }
+        }
+        None => {}
+    }
+    tc_impl_assoc_tid(im, x)
+}
+
 fn resolve_type_parts(name: Str, elems_sl: Int, ann_node: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
     resolve_type_parts_at(name, elems_sl, ann_node, false)
 }
@@ -18112,6 +18144,8 @@ fn resolve_type_parts_at(name: Str, elems_sl: Int, ann_node: Int, at_context: Bo
     // structureless type variable.
     let tp_binder = tc_active_binder_node(name)
     if tp_binder != NO_BINDER_NODE { return make_typevar_bound(name, tp_binder) }
+    let self_assoc = tc_self_assoc_tid(name)
+    if self_assoc != -1 { return self_assoc }
 
     // A transparent `type Alias = X` peels to X's tid HERE, at the leaf the
     // recursion reaches for every child position — so `Map[Port, Int]` gets Int
@@ -18364,8 +18398,8 @@ fn tc_note_self_head(node: Int, obj: Int) {
 // local or a type parameter that has the target's name does not change it (§3.6). In a trait
 // default body `Self` is abstract, and outside a trait or impl it names nothing: both are -1.
 fn tc_self_target_tid() -> Int {
-    if tc_current_self_tid < 0 { return -1 }
-    let st = resolve_alias_tid(tc_current_self_tid)
+    if tc_self_now.tid < 0 { return -1 }
+    let st = resolve_alias_tid(tc_self_now.tid)
     if type_kind(st) == TyKind.Typevar { -1 } else { st }
 }
 
@@ -18893,23 +18927,83 @@ fn tc_drop_impls_on_poisoned_aliases(program: Int) {
     sublist_remove_members(impls_sl, drop)
 }
 
-// Each associated type impl `im` binds, by name. The caller has the impl's binders in scope
-// and annotation checks suppressed.
-fn tc_impl_assoc_tids(im: Int) -> Map[Str, Int] ! TypeCheck.Resolve, Diag.Report {
+// The name the receiver of impl `im` is looked up by. An aliased compiler-known receiver
+// resolves through its alias: the builtin's own spelling would mean a declaration that takes the
+// name in this module. An alias of a declared type does too, because its target's own name may
+// not be in scope here. Any other receiver is the module-resolved name, because a namesake type
+// is keyed under its module, not its bare name.
+fn tc_impl_recv_lookup_name(im: Int) -> Str {
+    let written = node_name(im)
+    let via_alias = tc_impl_recv_spelling(im) != written || tc_impl_alias_target(im) != -1
+    if via_alias { written } else { tc_impl_target_name(im) }
+}
+
+// The receiver type impl `im` writes, or -1 for a header with no `for` clause. The caller has the
+// impl's binders in scope and annotation checks suppressed.
+fn tc_impl_written_recv(im: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+    if node_name(im) == "" { return -1 }
+    tc_impl_recv_structural(resolve_type_parts(tc_impl_recv_lookup_name(im), node_recv_type_args(im), -1), node_recv_type_args(im))
+}
+
+// What the impl's associated type X is, while its binding is still being read: a `Self.X` that
+// reads it back has no answer yet.
+let IMPL_ASSOC_READING: Int = -2
+
+// The type impl `im` binds to its associated type X, or -1 when it binds no X or X is still
+// being read. Mono reads the same record to put an instance's type in for a projection.
+fn tc_impl_assoc_tid(im: Int, name: Str) -> Int {
+    match tc_trait_args.impl_assoc.get(im) {
+        Some(m) => {
+            let t = m.get(name) ?? -1
+            if t == IMPL_ASSOC_READING { -1 } else { t }
+        }
+        None => -1
+    }
+}
+
+fn tc_put_impl_assoc(im: Int, name: Str, t: Int) {
+    let mut m = tc_trait_args.impl_assoc.get(im) ?? Map()
+    m.insert(name, t)
+    tc_trait_args.impl_assoc.insert(im, m)
+}
+
+// The binding `type X = ...` that impl `im` writes for `name`, or -1.
+fn tc_impl_assoc_node(im: Int, name: Str) -> Int {
     let assoc_sl = node_assoc_types(im)
-    let mut assoc: Map[Str, Int] = Map()
     let mut ai = 0
     while assoc_sl != -1 && ai < sublist_length(assoc_sl) {
         let at_node = sublist_get(assoc_sl, ai)
-        assoc.insert(node_name(at_node), resolve_type_ann(node_type_ann(at_node)))
+        if node_name(at_node) == name { return at_node }
         ai = ai + 1
     }
-    assoc
+    -1
 }
 
-// Mono reads these to put an instance's type in for a projection (tc_projection_binds).
+// Reads one binding `type X = ...` of impl `im`, with `Self` set for that impl.
+fn tc_read_impl_assoc(im: Int, at_node: Int) ! TypeCheck.Resolve, Diag.Report {
+    tc_put_impl_assoc(im, node_name(at_node), IMPL_ASSOC_READING)
+    tc_put_impl_assoc(im, node_name(at_node), resolve_type_ann(node_type_ann(at_node)))
+}
+
+// Reads each associated type impl `im` binds, once, before any signature of the impl. `Self` is
+// the receiver, so `type Out = Self` is the receiver's type. A binding can read another through
+// `Self.X` in any order: tc_self_assoc_tid reads a later one when it is first asked for. The
+// caller has the impl's binders in scope.
 fn tc_record_impl_assoc_types(im: Int) ! TypeCheck.Resolve, Diag.Report {
-    tc_trait_args.impl_assoc.insert(im, tc_impl_assoc_tids(im))
+    tc_trait_args.impl_assoc.insert(im, Map())
+    let saved_suppress = tc_suppress_ann_validation
+    tc_suppress_ann_validation = 1
+    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_written_recv(im), impl_node: im })
+    let assoc_sl = node_assoc_types(im)
+    let mut ai = 0
+    while assoc_sl != -1 && ai < sublist_length(assoc_sl) {
+        let at_node = sublist_get(assoc_sl, ai)
+        let done = tc_trait_args.impl_assoc.get(im) ?? Map()
+        if !done.contains_key(node_name(at_node)) { tc_read_impl_assoc(im, at_node) }
+        ai = ai + 1
+    }
+    tc_self_now = saved_self
+    tc_suppress_ann_validation = saved_suppress
 }
 
 // The one write of an impl block's receiver tid — i.e. what `self` is — made while the header
@@ -18944,13 +19038,7 @@ fn tc_record_impl_recv_tid(im: Int) ! TypeCheck.Resolve, Diag.Report {
     let written = node_name(im)
     if written == "" { return }
     let binders_sl = node_impl_binders(im)
-    // The module-resolved name: a namesake type is keyed under its module, not its bare name.
-    let name = tc_impl_target_name(im)
-    // An aliased compiler-known receiver resolves through its alias: the builtin's own
-    // spelling would mean a declaration that takes the name in this module. An alias of a
-    // declared type does too, because its target's own name may not be in scope here.
-    let via_alias = tc_impl_recv_spelling(im) != written || tc_impl_alias_target(im) != -1
-    let resolved = if via_alias { written } else { name }
+    let resolved = tc_impl_recv_lookup_name(im)
     let unbound = impl_binder_declared(binders_sl, written) == 0
     let reserved = if unbound { tc_report_reserved_unbuilt(written, im) } else { 0 }
     if reserved == 0 && unbound && is_known_type(written) == 0 && lookup_named_type(resolved) == -1 {
@@ -18959,8 +19047,7 @@ fn tc_record_impl_recv_tid(im: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_push_tparam_scope(binders_sl)
     let saved_suppress = tc_suppress_ann_validation
     tc_suppress_ann_validation = 1
-    let t = tc_impl_recv_structural(resolve_type_parts(resolved, node_recv_type_args(im), -1), node_recv_type_args(im))
-    tc_record_impl_assoc_types(im)
+    let t = tc_impl_written_recv(im)
     tc_record_where_subjects(im, t)
     tc_suppress_ann_validation = saved_suppress
     tc_read_impl_bound_insts(im)
@@ -19946,7 +20033,7 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     if tp < 0 { tp = tc_unbounded_key_tparam(key_tid, role, [], true) }
     if tp < 0 { return }
     let binder = ty_pool.get(tp).unwrap().inner1
-    let seen_key = if binder == SELF_BINDER_NODE { "Self@{tc_current_self_trait}" } else { "{binder}" }
+    let seen_key = if binder == SELF_BINDER_NODE { "Self@{tc_self_now.trait_name}" } else { "{binder}" }
     if tc_calls.key_binders_reported.contains_key(seen_key) { return }
     let name = type_to_str(tp)
     let projection = tc_is_projection(tp)
@@ -19958,7 +20045,7 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     let help = if projection {
         tc_projection_use_help(name, "key a Set or Map by it")
     } else if binder == SELF_BINDER_NODE {
-        "make `Hash` a supertrait of `{tc_trait_shown(tc_current_self_trait)}`"
+        "make `Hash` a supertrait of `{tc_trait_shown(tc_self_now.trait_name)}`"
     } else if trait_method != "" {
         "put `{name}: Hash` on the trait method `{trait_method}`, and repeat it on this method"
     } else {
@@ -20321,7 +20408,7 @@ fn validate_keyed_ann(key_ann: Int, key_tid: Option[Int], role: HashRole) ! Diag
     let decl_name = node_name(key_ann)
     if tc_name_is_tparam_in_scope(decl_name) != 0 { return }
     // A `Self` outside a trait or impl has its own report (E0569).
-    if decl_name == "Self" && tc_current_self_tid == -1 { return }
+    if decl_name == "Self" && tc_self_now.tid == -1 { return }
     // A poisoned alias has no key type to judge.
     if tc_aliases.poisoned.contains(tc_alias_decl_of_written(decl_name)) { return }
     // A name imported from blink.core under another name is the builtin (§10.6), and is judged
@@ -25295,7 +25382,7 @@ fn subst_trait_type_tid(type_tid: Int, impl_recv_tid: Int, tmsig_idx: Int, impl_
             k = k + 1
         }
     }
-    let assoc = tc_impl_assoc_tids(impl_node)
+    let assoc = tc_trait_args.impl_assoc.get(impl_node) ?? Map()
     for name in assoc.keys() {
         let at_tid = assoc.get(name).unwrap()
         binds.insert("Self.{name}", at_tid)
@@ -25479,10 +25566,7 @@ pub fn tc_projection_binds(binds: Map[Str, Int]) -> Map[Str, Int] ! State {
         let ims = tc_impls_of_trait_on(p.trait_key, owner, want)
         if ims.len() != 1 { continue }
         let im = ims.get(0).unwrap()
-        let at = match tc_trait_args.impl_assoc.get(im) {
-            Some(m) => m.get(p.assoc) ?? -1
-            None => -1
-        }
+        let at = tc_impl_assoc_tid(im, p.assoc)
         if at < 0 { continue }
         match tc_impl_instance_binds(im, owner, want) {
             Some(ibinds) => out.insert(key, substitute_typevar_tid(at, ibinds))
@@ -26509,6 +26593,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         // idiom of its own.
         tc_push_tparam_scope(binders_sl)
         let impl_recv_tid = tc_impl_recv_tid(im)
+        let saved_self = tc_self_in_impl(im)
         let mut si = 0
         while si < tc_tmsig_pool.len() {
             let tmsig = tc_tmsig_pool.get(si).unwrap()
@@ -26597,6 +26682,7 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
             }
             si = si + 1
         }
+        tc_self_now = saved_self
         tc_pop_tparam_scope(binders_sl)
         // E0911: an impl of a subtrait must satisfy every supertrait (transitively)
         // for the receiver. This is the soundness basis of the E0305 Self-licensing
@@ -26988,7 +27074,7 @@ fn init_types() ! TypeCheck.Register {
     tc_with_resource_node = -1
     tc_ffi_scope_binder = ""
     tc_current_fn_node = -1
-    tc_current_self_tid = -1
+    tc_self_now = SelfNow { trait_name: "", tid: -1, impl_node: -1 }
     tc_closure_scope_base = []
     tc_fn_body_block = 0
     tc_suppress_ann_validation = 0
@@ -27334,6 +27420,8 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             let impl_binders_sl = node_impl_binders(im)
             tc_push_tparam_scope(impl_binders_sl)
             tc_index_impl(im, impl_type, trait_id)
+            tc_record_impl_assoc_types(im)
+            let saved_self = tc_self_in_impl(im)
             let methods_sl = node_methods(im)
             if methods_sl != -1 {
                 let mut j = 0
@@ -27346,6 +27434,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
                     j = j + 1
                 }
             }
+            tc_self_now = saved_self
             tc_pop_tparam_scope(impl_binders_sl)
             nr_current_module = saved_impl_module
             i = i + 1
@@ -27547,12 +27636,12 @@ fn tc_report_unknown_type_qualified_call(n: Int, method: Str) ! Diag.Report {
     let site_module = tc_method_calls.type_qualified_module.get(n) ?? tc_site_module(n)
     let site_self = tc_method_calls.type_qualified.get(n) ?? -1
     let saved_module = nr_current_module
-    let saved_self = tc_current_self_tid
     nr_current_module = site_module
-    tc_current_self_tid = site_self
+    // The report reads only the head `Self`, so impl_node can stay as it is.
+    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: site_self, impl_node: tc_self_now.impl_node })
     let head = tc_static_head(written)
     tc_report_unknown_member(n, written, head, method, 1)
-    tc_current_self_tid = saved_self
+    tc_self_now = saved_self
     nr_current_module = saved_module
 }
 
@@ -37240,7 +37329,7 @@ fn tc_report_unknown_member(node: Int, as_written: Str, head: StaticHead, member
 
 // The type a type path names, alias resolved, or -1 for a type parameter.
 fn tc_path_subject_tid(written: Str) -> Int {
-    if written == "Self" { return if tc_current_self_tid < 0 { -1 } else { resolve_alias_tid(tc_current_self_tid) } }
+    if written == "Self" { return if tc_self_now.tid < 0 { -1 } else { resolve_alias_tid(tc_self_now.tid) } }
     if tc_name_is_tparam_in_scope(written) != 0 { return -1 }
     let named = lookup_named_type(written)
     if named == -1 { -1 } else { resolve_alias_tid(named) }
@@ -39098,6 +39187,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
             nr_record_impl_receiver(im)
             nr_check_binder_bounds(impl_binders_sl)
             nr_check_binder_bounds(node_impl_where_bounds(im))
+            let saved_self = tc_self_in_impl(im)
             tc_check_impl_header_bounds(im)
             nr_check_where_subjects(im)
             if methods_sl != -1 {
@@ -39109,6 +39199,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
                     j = j + 1
                 }
             }
+            tc_self_now = saved_self
             tc_pop_tparam_scope(impl_binders_sl)
             nr_walk.self_target = -1
             nr_walk.in_trait_or_impl = false
@@ -40193,6 +40284,7 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
     if (tc_active_tparams.get(name) ?? 0) > 0 { return }
     // A projection of the abstract `Self` of a trait, as its signature check accepts it.
     if tc_in_default_body() && name.starts_with("Self.") { return }
+    if tc_self_assoc_tid(name) != -1 { return }
     if tc_report_reserved_unbuilt(name, at) != 0 { return }
     match name.byte_index_of(".", 0) {
         Some(dot) => {
@@ -42708,7 +42800,7 @@ fn reject_non_numeric_arith_operand(op: Str, tid: Int, node: Int, is_unary: Int)
             // the help does NOT suggest it (Q5=B) — it names the seal and the real options.
             if tpname == "Self" {
                 diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-                    "`{op}` on `Self` is not licensed by `{tc_current_self_trait}` (`{op}` desugars to {bt}.{bm}, but `{tc_current_self_trait}` does not require {bt})", node,
+                    "`{op}` on `Self` is not licensed by `{tc_self_now.trait_name}` (`{op}` desugars to {bt}.{bm}, but `{tc_self_now.trait_name}` does not require {bt})", node,
                     "{bt} is a sealed arithmetic trait — only built-in numeric types implement it, so no user type could satisfy it; make this a required method (drop the default body) so each implementor defines it, or use a concrete numeric type instead of `Self`")
                 return
             }
@@ -43487,8 +43579,8 @@ fn tc_refuse_unlicensed_self_method(node: Int, obj_t: Int, method: Str) -> Bool 
     if gm == "" || tc_pipe_has(gm, method) != 0 { return false }
     tc_method_calls.hard.insert(node, 1)
     diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-        "method `.{method}` on `Self` is not licensed by `{tc_current_self_trait}`", node,
-        "`{tc_current_self_trait}` does not declare `{method}`, and no supertrait it names provides it; declare the method on `{tc_current_self_trait}` (or a supertrait that has it) so every implementor supplies it")
+        "method `.{method}` on `Self` is not licensed by `{tc_self_now.trait_name}`", node,
+        "`{tc_self_now.trait_name}` does not declare `{method}`, and no supertrait it names provides it; declare the method on `{tc_self_now.trait_name}` (or a supertrait that has it) so every implementor supplies it")
     true
 }
 
@@ -43522,13 +43614,13 @@ fn tc_trait_self_static_call(node: Int, head: Str, method: Str, args_sl: Int) ->
         let gm = tc_tparam_bound_methods("Self")
         if gm == "" || tc_pipe_has(gm, method) != 0 { return -1 }
         diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-            "`Self.{method}` is not licensed by `{tc_current_self_trait}`", node,
-            "`{tc_current_self_trait}` does not declare `{method}`, and no supertrait it names provides it; declare it on `{tc_current_self_trait}` (or a supertrait that has it) so every implementor supplies it")
+            "`Self.{method}` is not licensed by `{tc_self_now.trait_name}`", node,
+            "`{tc_self_now.trait_name}` does not declare `{method}`, and no supertrait it names provides it; declare it on `{tc_self_now.trait_name}` (or a supertrait that has it) so every implementor supplies it")
         return tc_error_recovery_tid()
     }
     let tm = tc_tmsig_pool.get(found).unwrap()
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
-    tc_bound_method_call("Self.{method}", found, node, args_sl, 0, tc_bound_call_binds(tc_current_self_tid, found, []))
+    tc_bound_method_call("Self.{method}", found, node, args_sl, 0, tc_bound_call_binds(tc_self_now.tid, found, []))
 }
 
 // `T.f(..)` where T is a type parameter in scope. T's bound licenses the call and answers it from
@@ -48489,7 +48581,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // The flush reports the call after its impl is checked, under the `Self` it is
             // written in.
             if tc_method_calls.type_qualified.contains_key(node) {
-                tc_method_calls.type_qualified.insert(node, tc_current_self_tid)
+                tc_method_calls.type_qualified.insert(node, tc_self_now.tid)
                 tc_method_calls.type_qualified_module.insert(node, tc_site_module(node))
             }
             let static_head = if nr_has_binding(obj_written) != 0 { StaticHead { owner: obj_written, alias: -1, decl: -1, builtin: false, inst: -1 } } else { tc_static_head(obj_written) }
@@ -49863,7 +49955,7 @@ fn tc_is_default_body_self(tid: Int) -> Bool {
 
 // Whether the body being checked is a trait default body, where `Self` is a type parameter.
 fn tc_in_default_body() -> Bool {
-    tc_current_self_trait != "" && type_kind(tc_current_self_tid) == TyKind.Typevar
+    tc_self_now.trait_name != "" && type_kind(tc_self_now.tid) == TyKind.Typevar
 }
 
 // Whether `tid0` holds `Self` of the trait default body being checked, or with
@@ -50038,12 +50130,12 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
     // `Self` in a default body has the trait's guarantee set only (sections/03_types.md 3.6).
     if tc_holds_default_body_self(src, false) {
         let help = if tc_is_default_body_self(src) {
-            "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {shown}`; or convert in each impl, where `Self` is its type"
+            "declare the supertrait so every implementor converts: `trait {tc_self_now.trait_name}: {shown}`; or convert in each impl, where `Self` is its type"
         } else {
             "no supertrait can prove `{s}: {shown}`; convert in each impl, where `Self` is its type"
         }
         diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-            "{call} on `Self` is not licensed by `{tc_current_self_trait}`", node, help)
+            "{call} on `Self` is not licensed by `{tc_self_now.trait_name}`", node, help)
         return
     }
     if type_kind(src) == TyKind.Typevar && tc_is_projection(src) {
@@ -50059,12 +50151,12 @@ fn tc_report_unproved_conversion(node: Int, call: Str, trait_name: Str, source: 
     let need = "{trait_name}[{s}]"
     if tc_holds_default_body_self(tgt, false) {
         let help = if tc_is_default_body_self(tgt) {
-            "declare the supertrait so every implementor converts: `trait {tc_current_self_trait}: {need}`; or convert in each impl, where `Self` is its type"
+            "declare the supertrait so every implementor converts: `trait {tc_self_now.trait_name}: {need}`; or convert in each impl, where `Self` is its type"
         } else {
             "no supertrait can prove `impl {need} for {t}`; convert in each impl, where `Self` is its type"
         }
         diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-            "{call} into `Self` is not licensed by `{tc_current_self_trait}`", node, help)
+            "{call} into `Self` is not licensed by `{tc_self_now.trait_name}`", node, help)
         return
     }
     if type_kind(tgt) == TyKind.Typevar && tc_is_projection(tgt) {
@@ -52090,8 +52182,8 @@ fn tc_check_param_defaults(fn_node: Int) ! Diag.Report {
 // `tid` with the abstract `Self` replaced by the impl receiver in scope, or `tid` itself outside
 // an impl.
 fn tc_self_as_receiver(tid: Int) -> Int {
-    if tc_current_self_tid == -1 { return tid }
-    substitute_typevar_tid(tid, tc_self_binds(tc_current_self_tid))
+    if tc_self_now.tid == -1 { return tid }
+    substitute_typevar_tid(tid, tc_self_binds(tc_self_now.tid))
 }
 
 // Binds that read `Self` as `target`, under both keys a signature may spell it by.
@@ -52244,10 +52336,10 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
             // the receiver `_self` to mark it unused, and the receiver is still the receiver.
             // Keying on the name `self` left `_self` bound to TYPE_UNKNOWN and every field
             // read through it untyped. Only param 0 of an impl method can be the receiver,
-            // and tc_current_self_tid is -1 outside an impl, so a free function's
+            // and tc_self_now.tid is -1 outside an impl, so a free function's
             // un-annotated first param is untouched.
-            if i == 0 && ann == -1 && tc_tid_is_no_info(ptid_final) != 0 && tc_current_self_tid != -1 {
-                ptid_final = tc_current_self_tid
+            if i == 0 && ann == -1 && tc_tid_is_no_info(ptid_final) != 0 && tc_self_now.tid != -1 {
+                ptid_final = tc_self_now.tid
             }
             // An FFI extern fn has an empty body, so it needs no scope binding or argument
             // machinery — but its param node must still carry a tid so codegen's param_fmt
@@ -56923,7 +57015,7 @@ fn tc_variant_owner_of(h: Int) -> Option[VariantOwner] {
 // / `Result` when no declared type takes that name, also under a name a core import gives it.
 fn tc_qualifier_owner(qual: Str) -> Option[VariantOwner] {
     if qual == "Self" {
-        return if tc_current_self_tid < 0 { None } else { tc_variant_owner_of(resolve_alias_tid(tc_current_self_tid)) }
+        return if tc_self_now.tid < 0 { None } else { tc_variant_owner_of(resolve_alias_tid(tc_self_now.tid)) }
     }
     if tc_name_is_tparam_in_scope(qual) != 0 { return None }
     let qtid = lookup_named_type(qual)
@@ -57074,7 +57166,7 @@ fn tc_tid_has_orphan_typevar(tid0: Int) -> Bool {
 
 // The type a qualifier names, alias resolved; `Self` is the type of the impl it is in.
 fn tc_qualifier_tid(qual: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
-    if qual == "Self" { return if tc_current_self_tid < 0 { -1 } else { resolve_alias_tid(tc_current_self_tid) } }
+    if qual == "Self" { return if tc_self_now.tid < 0 { -1 } else { resolve_alias_tid(tc_self_now.tid) } }
     resolve_alias_tid(resolve_type_name(qual))
 }
 
@@ -57398,7 +57490,7 @@ fn tc_report_pattern_fault(pat: Int, fault: PatternFault, hint: Int, subject: St
     let qual = if qualified { node_name(pat) } else { "" }
     let name = if k == NodeKind.StructPattern || qualified { node_type_name(pat) } else { node_name(pat) }
     // A `Self` head outside a trait or impl has its own report (E0569).
-    if (if qualified { qual } else { name }) == "Self" && tc_current_self_tid == -1 { return }
+    if (if qualified { qual } else { name }) == "Self" && tc_self_now.tid == -1 { return }
     // `mut Name` starts at `mut`; the name ends where the node does.
     let ident_end = k == NodeKind.IdentPattern && node_end_col(pat) > 0 && node_end_line(pat) == node_line(pat)
     let col = if qualified { tc_qualified_name_col(pat, qual, name) } else if ident_end { node_end_col(pat) - name.byte_len() } else { node_col(pat) }
@@ -58346,7 +58438,7 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
             // the bounded `where T` frame shadows the unbounded binder `T` frame.
             let impl_where_sl = node_impl_where_bounds(im)
             tc_push_where_frames(impl_where_sl)
-            tc_current_self_tid = tc_impl_recv_tid(im)
+            let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_recv_tid(im), impl_node: im })
             let methods_sl = node_methods(im)
             if methods_sl != -1 {
                 let mut j = 0
@@ -58365,7 +58457,7 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
             }
             tc_pop_arith_frames(impl_where_sl)
             tc_pop_tparam_scope(impl_binders_sl)
-            tc_current_self_tid = -1
+            tc_self_now = saved_self
             i = i + 1
         }
     }
