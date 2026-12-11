@@ -1045,20 +1045,36 @@ pub fn diag_add_last_fix_edit_in(file: Str, line: Int, col: Int, end_line: Int, 
     diag_entries.set(idx, DiagEntry { fix_more: more, ..d })
 }
 
+// Sets the fix of the last diagnostic to `edits`, each with its rank and file. The first edit
+// is the fix's own and must be in the diagnostic's file.
+pub fn diag_set_last_fix_edits(action: Str, edits: List[DiagFixEdit]) ! State {
+    diag_set_fix_edits_whole(diag_entries.len() - 1, action, edits)
+}
+
+// Sets the fix of entry `idx` to `edits`, as diag_set_last_fix_edits.
+fn diag_set_fix_edits_whole(idx: Int, action: Str, edits: List[DiagFixEdit]) ! State {
+    if idx < 0 || edits.len() == 0 { return }
+    let d = diag_entries.get(idx).unwrap()
+    let own = edits.get(0).unwrap()
+    if own.file != "" && own.file != d.file { return }
+    let mut more: List[DiagFixEdit] = []
+    for i in 1..edits.len() {
+        let m = edits.get(i).unwrap()
+        more.push(DiagFixEdit { file: if m.file == d.file { "" } else { m.file }, ..m })
+    }
+    diag_entries.set(idx, DiagEntry {
+        fix_action: action, fix_text: own.text,
+        fix_line: own.line, fix_col: own.col, fix_end_line: own.end_line, fix_end_col: own.end_col, fix_more: more, fix_rank: own.rank,
+        ..d
+    })
+}
+
 // Sets the rank of the last diagnostic's own fix edit.
 pub fn diag_set_last_fix_rank(rank: Int) ! State {
     let idx = diag_entries.len() - 1
     if idx < 0 { return }
     let d = diag_entries.get(idx).unwrap()
     diag_entries.set(idx, DiagEntry { fix_rank: rank, ..d })
-}
-
-// Sets the rank of the own fix edit of diagnostic `idx`, as DiagFixEdit.rank.
-pub fn diag_set_fix_rank_at(idx: Int, rank: Int) ! State {
-    match diag_entries.get(idx) {
-        Some(d) => diag_entries.set(idx, DiagEntry { fix_rank: rank, ..d })
-        None => {}
-    }
 }
 
 // Sets the action of the fix of diagnostic `idx`, and the edits it makes after its own.
@@ -1076,6 +1092,66 @@ pub fn diag_fix_edits(d: DiagEntry) -> List[DiagFixEdit] {
     let mut out = [DiagFixEdit { line: d.fix_line, col: d.fix_col, end_line: d.fix_end_line, end_col: d.fix_end_col, text: d.fix_text, rank: d.fix_rank, file: d.file }]
     for m in d.fix_more { out.push(DiagFixEdit { file: diag_fix_edit_file(d, m), ..m }) }
     out
+}
+
+// The edits of the fix of `d` as diag_fix_edits gives them, with the inserts at one place made
+// one insert whose text joins theirs in rank order, as `blink fix` applies them. A client that
+// takes a fix as a list of edits keeps no order among inserts at one place.
+pub fn diag_fix_edits_merged(d: DiagEntry) -> List[DiagFixEdit] {
+    let mut out: List[DiagFixEdit] = []
+    let mut at: Map[Str, Int] = Map()
+    let mut members: List[List[DiagFixEdit]] = []
+    for e in diag_fix_edits(d) {
+        if e.line != e.end_line || e.col != e.end_col {
+            out.push(e)
+            members.push([])
+            continue
+        }
+        let key = "{e.file}|{e.line}|{e.col}"
+        match at.get(key) {
+            Some(i) => {
+                let mut ms = members.get(i).unwrap()
+                ms.push(e)
+                members.set(i, ms)
+            }
+            None => {
+                at.insert(key, out.len())
+                out.push(e)
+                members.push([e])
+            }
+        }
+    }
+    for i in 0..out.len() {
+        let ms = members.get(i).unwrap()
+        if ms.len() < 2 { continue }
+        let mut text = ""
+        let mut placed: List[Int] = []
+        while placed.len() < ms.len() {
+            let mut pick = -1
+            for j in 0..ms.len() {
+                if placed.contains(j) { continue }
+                if pick < 0 || ms.get(j).unwrap().rank < ms.get(pick).unwrap().rank { pick = j }
+            }
+            placed.push(pick)
+            text = text.concat(ms.get(pick).unwrap().text)
+        }
+        out.set(i, DiagFixEdit { text: text, ..out.get(i).unwrap() })
+    }
+    out
+}
+
+// Replaces the first `old` in the help of the last diagnostic with `new`.
+pub fn diag_replace_last_help(old: Str, new: Str) ! State {
+    let idx = diag_entries.len() - 1
+    if idx < 0 { return }
+    let d = diag_entries.get(idx).unwrap()
+    match d.help.byte_index_of(old, 0) {
+        Some(at) => {
+            let help = "{d.help.byte_slice(0, at)}{new}{d.help.byte_slice(at + old.byte_len(), d.help.byte_len())}"
+            diag_entries.set(idx, DiagEntry { help: help, ..d })
+        }
+        None => {}
+    }
 }
 
 // The file that the edit `m` of the fix of `d` edits.
@@ -1249,13 +1325,7 @@ pub fn diag_move_last_to(idx: Int) -> Bool ! State {
     diag_filter.seen.insert("{d.severity}|{d.code}|{d.file}|{d.line}|{d.col}|{d.message}", 1)
     diag_entries.set(idx, d)
     if d.fix_action == "" {
-        let edits = diag_fix_edits(old)
-        if edits.len() > 0 {
-            let own = edits.get(0).unwrap()
-            diag_set_fix_at(idx, old.fix_action, own.text, own.line, own.col, own.end_line, own.end_col)
-            diag_set_fix_edits_at(idx, old.fix_action, old.fix_more)
-            diag_set_fix_rank_at(idx, own.rank)
-        }
+        diag_set_fix_edits_whole(idx, old.fix_action, diag_fix_edits(old))
     }
     true
 }
@@ -1884,15 +1954,19 @@ fn diag_json_line(idx: Int) -> Str {
     }
     if d.fix_action != "" {
         let fix_act = json_escape(d.fix_action)
-        let fix_txt = json_escape(d.fix_text)
+        let mut fix_txt = json_escape(d.fix_text)
         let mut fix_span = ""
-        if d.fix_line > 0 {
-            fix_span = ",\"span\":\{\"file\":\"{file}\",\"line\":{d.fix_line},\"col\":{d.fix_col},\"end_line\":{d.fix_end_line},\"end_col\":{d.fix_end_col}}"
-        }
         let mut more = ""
-        for m in d.fix_more {
-            let sep = if more == "" { "" } else { "," }
-            more = more.concat("{sep}\{\"span\":\{\"file\":\"{json_escape(diag_fix_edit_file(d, m))}\",\"line\":{m.line},\"col\":{m.col},\"end_line\":{m.end_line},\"end_col\":{m.end_col}},\"text\":\"{json_escape(m.text)}\"}")
+        if d.fix_line > 0 {
+            let edits = diag_fix_edits_merged(d)
+            let own = edits.get(0).unwrap()
+            fix_txt = json_escape(own.text)
+            fix_span = ",\"span\":\{\"file\":\"{file}\",\"line\":{own.line},\"col\":{own.col},\"end_line\":{own.end_line},\"end_col\":{own.end_col}}"
+            for i in 1..edits.len() {
+                let m = edits.get(i).unwrap()
+                let sep = if more == "" { "" } else { "," }
+                more = more.concat("{sep}\{\"span\":\{\"file\":\"{json_escape(m.file)}\",\"line\":{m.line},\"col\":{m.col},\"end_line\":{m.end_line},\"end_col\":{m.end_col}},\"text\":\"{json_escape(m.text)}\"}")
+            }
         }
         if more != "" { more = ",\"more_edits\":[{more}]" }
         json = json.concat(",\"fix\":\{\"action\":\"{fix_act}\",\"text\":\"{fix_txt}\"{fix_span}{more}}")

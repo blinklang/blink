@@ -163,16 +163,139 @@ test "a need that a container of a type parameter passes on fixes the binder" {
 }
 
 // A `where` item that names the binder is a second place the bound could go, an impl method's
-// binder repeats its trait method's binder, and a module whose own trait takes the core name
+// binder repeats its trait method's binder, an impl that overrides a default body repeats the
+// binder that body has, and a module whose own trait takes the core name
 // needs an import first: the help says what to write, and no one edit at the binder does it.
 test "a bound no one binder edit writes has help and no fix" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let where_item = "{G_DEBUG}type H[T] \{ v: T }\ntrait Show \{ fn show(self) -> Str }\nimpl[T] Show for H[T] where T: Eq \{ fn show(self) -> Str \{ g(self.v) } }\nfn main() \{ io.println(H \{ v: 1 }.show()) }\n"
     let trait_method = "{G_DEBUG}trait Tr \{ fn m[U](u: U) -> Str }\nimpl Tr for Int \{ fn m[U](u: U) -> Str \{ g(u) } }\nfn main() \{ io.println(Int.m(1)) }\n"
+    let default_body = "trait Tr \{ fn m[U](self, u: U) -> Bool \{ u == u } }\ntype P \{ n: Int }\nimpl Tr for P \{ fn m[U](self, _u: U) -> Bool \{ false } }\nfn main() \{ io.println(\"\{P \{ n: 1 }.m(2)}\") }\n"
     let shadowed = "trait Eq \{ fn same(self) -> Bool }\nfn f[T](a: T, b: T) -> Bool \{ a == b }\nfn main() \{ io.println(\"\{f(1, 2)}\") }\n"
     report([
         expect_no_fix("where_item", where_item, 1),
         expect_no_fix("trait_method_binder", trait_method, 1),
+        expect_no_fix("trait_default_body_binder", default_body, 1),
         expect_no_fix("shadowed_core_trait", shadowed, 1),
     ])
+}
+
+// Each report's fix repeats the bound an earlier fix inserts at the binder and writes ` + Tr`
+// after it, so the later fix is correct alone, and one `blink fix` run writes both bounds.
+test "two bounds asked of one bare type parameter take one fix run" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn f[T](a: T, b: T) -> Str \{ if a == b \{ g(a) } else \{ \"\" } }\nfn main() \{ io.println(f(1, 2)) }\n"
+    report([
+        expect_json("two_bounds_bare", src, 2, [fix_at("two_bounds_bare", ": Eq", 2, 7), "\"action\":\"add `T: Eq + Debug`\",{fix_at("two_bounds_bare", ": Eq + Debug", 2, 7)}}"]),
+        expect_fixed("two_bounds_bare", "fn f[T: Eq + Debug](a: T, b: T)"),
+    ])
+}
+
+test "two bounds asked of one bounded type parameter take one fix run" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn f[T: Display](a: T, b: T) -> Str \{ if a == b \{ g(a) } else \{ \"\" } }\nfn main() \{ io.println(f(1, 2)) }\n"
+    report([
+        expect_json("two_bounds_bounded", src, 2, [fix_at("two_bounds_bounded", " + Eq", 2, 16)]),
+        expect_fixed("two_bounds_bounded", "fn f[T: Display + Eq + Debug](a: T, b: T)"),
+    ])
+}
+
+// A Display report on a type parameter writes the bound on the binder as any other bound does
+// (sections/03_types.md §3.6), and it joins the bounds that other reports ask of that binder.
+test "a Display bound asked of a bare type parameter fixes the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hole = "fn f[T](x: T) -> Str \{ \"\{x}\" }\nfn main() \{ io.println(f(1)) }\n"
+    let both = "{G_DEBUG}fn h[U: Display](u: U) -> Str \{ \"\{u}\" }\nfn f[T](x: T) -> Str \{ g(x).concat(h(x)) }\nfn main() \{ io.println(f(1)) }\n"
+    report([
+        expect_json("display_hole", hole, 1, ["\"code\":\"E0523\"", fix_at("display_hole", ": Display", 1, 7)]),
+        expect_fixed("display_hole", "fn f[T: Display](x: T)"),
+        expect_json("debug_and_display", both, 2, ["\"code\":\"E0523\"", fix_at("debug_and_display", ": Debug + Display", 3, 7)]),
+        expect_fixed("debug_and_display", "fn f[T: Debug + Display](x: T)"),
+    ])
+}
+
+// A bound that a bound the fix already writes gives through its supertrait is not written again:
+// `T: Ord` gives `Eq`.
+test "a bound that an earlier bound's supertrait gives is not written again" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = [
+        "type H[T] \{ v: T }",
+        "impl[T: Eq] Eq for H[T] \{ fn eq(self, o: H[T]) -> Bool \{ self.v == o.v } }",
+        "impl[T: Ord] Ord for H[T] \{ fn cmp(self, o: H[T]) -> Ordering \{ self.v.cmp(o.v) } }",
+        "trait Big: Ord \{ fn big(self) -> Str }",
+        "fn g[U: Debug](u: U) -> Str \{ u.debug() }",
+        "impl[T] Big for H[T] \{ fn big(self) -> Str \{ if self.v == self.v \{ g(self.v) } else \{ \"\" } } }",
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    report([
+        expect_json("super_gives_bound", src, 3, ["\"action\":\"add `T: Ord`\"", fix_at("super_gives_bound", ": Ord + Debug", 6, 7)]),
+        expect_fixed("super_gives_bound", "impl[T: Ord + Debug] Big for H[T]"),
+    ])
+}
+
+// The help of a report whose fix writes more than its own bound names the whole bound list.
+test "the help of a chained report names every bound its fix writes" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn k[U: Hash](u: U) -> U64 \{ u.hash() }\nfn f[T](a: T, b: T) -> Str \{ if a == b \{ \"\{k(a)}\{g(a)}\" } else \{ \"\" } }\nfn main() \{ io.println(f(1, 2)) }\n"
+    report([
+        expect_json("three_bounds", src, 3, ["`[T: Eq + Hash]`", "`[T: Eq + Hash + Debug]`", fix_at("three_bounds", ": Eq + Hash + Debug", 3, 7)]),
+        expect_fixed("three_bounds", "fn f[T: Eq + Hash + Debug](a: T, b: T)"),
+    ])
+}
+
+// A fn type in a bound's argument is written as the source writes it, row and all.
+test "a bound whose argument is a fn type is written in source syntax" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let conv = "trait Conv[A] \{ fn conv(self) -> Int }\n"
+    let plain = "{conv}fn g[U: Conv[fn(Int) -> Int]](u: U) -> Int \{ u.conv() }\nfn f[T](x: T) -> Int \{ g(x) }\nfn main() \{ }\n"
+    let row = "{conv}fn g[U: Conv[fn(Int) -> Int ! IO.Print]](u: U) -> Int \{ u.conv() }\nfn f[T](x: T) -> Int \{ g(x) }\nfn main() \{ }\n"
+    report([
+        expect_json("fn_type_arg", plain, 1, [fix_at("fn_type_arg", ": Conv[fn(Int) -> Int]", 3, 7)]),
+        expect_fixed("fn_type_arg", "fn f[T: Conv[fn(Int) -> Int]](x: T)"),
+        expect_json("fn_type_row_arg", row, 1, [fix_at("fn_type_row_arg", ": Conv[fn(Int) -> Int ! IO.Print]", 3, 7)]),
+        expect_fixed("fn_type_row_arg", "fn f[T: Conv[fn(Int) -> Int ! IO.Print]](x: T)"),
+    ])
+}
+
+// A binder named like a type in the bound would make the written bound name the binder.
+test "a bound that names a type a binder of the list shadows has no fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = [
+        "trait Conv[X] \{ fn c(self) -> X }",
+        "type K \{ n: Int }",
+        "fn g[U: Conv[K]](u: U) -> Int \{ 1 }",
+        "fn h[T, K](x: T, k: K) -> Int \{ g(x) }",
+        "fn main() \{ }",
+        "",
+    ].join("\n")
+    report([expect_no_fix("shadowed_bound_arg", src, 1)])
+}
+
+fn lsp_msg(body: Str) -> Str {
+    "Content-Length: {body.byte_len()}\r\n\r\n{body}"
+}
+
+// The LSP code action of a chained report is one edit, so the order of a change's edits cannot
+// put the bounds out of order.
+test "the LSP code action of a chained report writes the bound list as one edit" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{G_DEBUG}fn k[U: Hash](u: U) -> U64 \{ u.hash() }\nfn f[T](a: T, b: T) -> Str \{ if a == b \{ \"\{k(a)}\{g(a)}\" } else \{ \"\" } }\nfn main() \{ io.println(f(1, 2)) }\n"
+    fs.write("{DIR}/lsp_three.bl", src).unwrap()
+    let uri = "file://{DIR}/lsp_three.bl"
+    let td = "\"textDocument\":\{\"uri\":\"{uri}\"}"
+    let input = [
+        lsp_msg(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{{td}}}"),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":\{{td},\"range\":\{\"start\":\{\"line\":0,\"character\":0},\"end\":\{\"line\":4,\"character\":0}},\"context\":\{\"diagnostics\":[]}}}"),
+        lsp_msg(#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"exit","params":{}}"#),
+    ].join("")
+    fs.write("{DIR}/lsp_input.bin", input).unwrap()
+    let r = blink_in_dir("lsp < lsp_input.bin")
+    let edit = #"{"range":{"start":{"line":2,"character":6},"end":{"line":2,"character":6}},"newText":": Eq + Hash + Debug"}"#
+    let want = "\"title\":\"add `T: Eq + Hash + Debug`\",\"kind\":\"quickfix\",\"edit\":\{\"changes\":\{\"{uri}\":[{edit}]}}}"
+    if !r.out.contains(want) { io.eprintln("want: {want}\nstdout:\n{r.out}\nstderr:\n{r.err_out}") }
+    assert(r.out.contains(want))
 }
