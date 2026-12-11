@@ -1710,6 +1710,73 @@ fn tc_type_satisfies_trait(tname: Str, sname: Str, impls_sl: Int) -> Int {
     tc_impl_exists(impls_sl, sname, tname)
 }
 
+// The help when impl `im` of `trait_name` cannot show its supertrait `sname` under its own
+// bounds: the binders and `where` items it writes, and their supertraits (sections/03_types.md
+// §3.6). Empty unless the impls of `sname` give a definite no; a trait judged by name is left to
+// tc_type_satisfies_trait.
+fn tc_impl_super_shown(im: Int, trait_name: Str, sname: Str) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let tr = tc_trait_node_idx.get(trait_name) ?? -1
+    let sup = if tr >= 0 { node_supertraits(tr) } else { -1 }
+    let recv = tc_impl_recv_tids.get(im) ?? -1
+    if sup == -1 || recv < 0 { return "" }
+    let tparams_sl = node_type_params(tr)
+    let mut binds = tc_trait_tparam_binds(tparams_sl, tc_impl_trait_args(im))
+    binds.insert("Self", recv)
+    binds.insert(tc_binder_key(SELF_BINDER_NODE, "Self"), recv)
+    let binders_sl = node_impl_binders(im)
+    let where_sl = node_impl_where_bounds(im)
+    tc_push_tparam_scope(binders_sl)
+    tc_push_where_frames(where_sl)
+    let mut why = ""
+    for i in 0..sublist_length(sup) {
+        let b = sublist_get(sup, i)
+        if tc_bound_trait(b) != sname { continue }
+        let at = match tc_bound_at_use(b, tparams_sl, -1, binds) {
+            Some(a) => a
+            None => { continue }
+        }
+        if !tc_trait_judged_by_impls(at.trait_name, tc_trait_node_idx.get(at.trait_name) ?? -1) { continue }
+        match tc_bound_holds(at, recv, true) {
+            No(m) => {
+                let shown = tc_trait_shown(sname)
+                let r = type_to_str(recv)
+                why = if !tc_bound_miss_blocked(m) { "write `impl {shown} for {r}`" } else if tc_tid_holds_typevar(recv) { "the impl of {shown} for {r} needs a bound that this impl does not write; write it on this impl too" } else { "a bound on the impl of {shown} for {r} does not hold at {r}" }
+                break
+            }
+            _ => {}
+        }
+        why = tc_super_impl_binder_miss(recv, sname)
+        if why != "" { break }
+    }
+    tc_pop_arith_frames(where_sl)
+    tc_pop_tparam_scope(binders_sl)
+    why
+}
+
+// The impls of `sname` judge a bound on their binders only at a concrete type, so at a type
+// parameter of the impl being checked, its own bounds must hold each such bound, as at a use
+// in a body (tc_rigid_typevar_misses_bounds). Names the first bound not held, else empty.
+fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> Str ! TypeCheck.Resolve, Diag.Report {
+    for im in tc_impl_recv_tids.keys() {
+        if tc_impl_trait_id(im) != sname { continue }
+        let binders = node_impl_binders(im)
+        if binders == -1 || sublist_length(binders) == 0 { continue }
+        let raw = tc_impl_recv_tids.get(im) ?? -1
+        if tc_tid_kind(raw) == TyKind.Typevar { continue }
+        let binds: Map[Str, Int] = Map()
+        unify_typevar_binds(raw, recv, binds)
+        if !tc_tid_same_type(tc_resolve(substitute_typevar_tid(raw, binds)), recv) { continue }
+        for c in tc_impl_carriers_at(im, binds) {
+            if c.arg < 0 { continue }
+            let tid = tc_resolve(c.arg)
+            if tc_typevar_binds_here(tid) == 0 { continue }
+            let missed = tc_first_unheld_bound(tid, c.carrier, tc_typevar_held_traits(tid), binders, -1, binds)
+            if missed >= 0 { return "the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(tc_bound_trait(missed))}`; write that bound on this impl too" }
+        }
+    }
+    ""
+}
+
 // Is `sname` a trait the compiler can auto-derive? Steers the E0911 fix hint.
 fn tc_is_derivable_trait(sname: Str) -> Int {
     if sname == "Eq" || sname == "Ord" || sname == "Hash" || sname == "Clone" { return 1 }
@@ -5890,7 +5957,7 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
         let want = tc_bound_args_at_call(outer_sl, own_sl, args_sl, binds)
         if got > 0 && want.len() == got {
             let lists = tc_held_arg_lists_here(binder, want_trait)
-            if lists.len() > 0 && !tc_arg_lists_hold(lists, want) {
+            if lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_mirror_where_proves(tid, want_trait, want) {
                 tc_report_held_misses_bound(tid, carrier, bnode, tc_trait_at_text(tc_trait_shown(want_trait), want), decl, node, true)
                 return true
             }
@@ -5901,8 +5968,6 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
 }
 
 // The first bound of `carrier` whose trait is not in `held`, or -1.
-// A `where` item in the mirror form (`where Str: From[U]`) proves `U: Into[Str]` too, as it
-// proves the conversion in the body (tc_conversion_proved_by_bound).
 fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, outer_sl: Int, own_sl: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
     if carrier < 0 { return -1 }
     let bounds = node_elements(carrier)
@@ -5912,14 +5977,17 @@ fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, outer_sl: Int, own_s
         i = i + 1
         let tr = tc_bound_trait(bnode)
         if tc_pipe_has(held, tr) != 0 { continue }
-        let from = tc_mirror_impl_trait(tr)
-        if from != "" {
-            let want = tc_bound_args_at_call(outer_sl, own_sl, node_elements(bnode), binds)
-            if want.len() == 1 && tc_where_states_impl(want.get(0).unwrap(), from, [tid]) { continue }
-        }
+        if tc_mirror_impl_trait(tr) != "" && tc_mirror_where_proves(tid, tr, tc_bound_args_at_call(outer_sl, own_sl, node_elements(bnode), binds)) { continue }
         return bnode
     }
     -1
+}
+
+// A `where` item in the mirror form (`where Str: From[U]`) proves `U: Into[Str]` too, as it
+// proves the conversion in the body (tc_conversion_proved_by_bound).
+fn tc_mirror_where_proves(tid: Int, tr: Str, want: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let from = tc_mirror_impl_trait(tr)
+    from != "" && want.len() == 1 && tc_where_states_impl(want.get(0).unwrap(), from, [tid])
 }
 
 // The message, note and help take the shape that section 3 gives an E0306 on a declared bound.
@@ -8059,7 +8127,9 @@ fn tc_check_user_bounds(decl: Int, idx: Int, concrete: Int, binds: Map[Str, Int]
 // at the type `ibinds` reach it at. A clause on a type (`where Self: Tr`, `where Box[T]: Tr`)
 // holds Tr at that type, and mono builds the body only where it holds (§3.6), so `im`'s bounds
 // are met there and are not judged again at the body's type parameters. At any other type the
-// clause gives nothing. The clauses read as at a use (tc_where_states_impl), with their supertraits.
+// clause gives nothing. The clauses read as at a use (tc_where_states_impl), with their
+// supertraits, which an impl proves under its own bounds (E0911). A clause with no type parameter
+// in it gives only the trait it writes: no instance checks it.
 fn tc_impl_given_by_where_type(im: Int, ibinds: Map[Str, Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
     if tc_current_fn_node < 0 { return false }
     let block = tc_method_block.get(tc_current_fn_node) ?? -1
@@ -8070,7 +8140,7 @@ fn tc_impl_given_by_where_type(im: Int, ibinds: Map[Str, Int]) -> Bool ! TypeChe
     let tr = tc_impl_trait_id(im)
     let mut want: List[Int] = []
     for a in tc_impl_trait_args(im) { want.push(tc_resolve(substitute_typevar_tid(a, ibinds))) }
-    tc_where_states_impl(at, tr, want)
+    tc_where_states_impl_from(at, tr, want, tc_bound_holds_typevar(at, want))
 }
 
 fn tc_check_impl_bounds(im: Int, ibinds: Map[Str, Int], node: Int) ! TypeCheck.Resolve, Diag.Report {
@@ -25718,6 +25788,11 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                                 "add `impl {tc_trait_shown(sname)} for {impl_type}`"
                             }
                             diag_error_at("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, "impl {tc_trait_shown(trait_name)} for {impl_type} requires {impl_type} to also implement supertrait `{tc_trait_shown(sname)}` (trait {tc_trait_shown(trait_name)}: {tc_trait_shown(sname)})", im, fix)
+                        } else {
+                            let shown_super = tc_impl_super_shown(im, trait_name, sname)
+                            if shown_super != "" {
+                                diag_error_at("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, "impl {tc_trait_shown(trait_name)} for {impl_type} requires {impl_type} to also implement supertrait `{tc_trait_shown(sname)}` (trait {tc_trait_shown(trait_name)}: {tc_trait_shown(sname)})", im, shown_super)
+                            }
                         }
                     }
                     seg_start = ci + 1
@@ -48971,6 +49046,12 @@ fn tc_conversion_proved_by_bound(trait_name: Str, source: Int, target: Int) -> B
 // Whether a `where` item of the impl around the body states `impl {trait_name}[args] for
 // head`, with `head` as its subject (sections/03_types.md §3.6).
 fn tc_where_states_impl(head: Int, trait_name: Str, args: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    tc_where_states_impl_from(head, trait_name, args, true)
+}
+
+// As tc_where_states_impl; with `supers` false, only the trait an item writes counts, not its
+// supertraits.
+fn tc_where_states_impl_from(head: Int, trait_name: Str, args: List[Int], supers: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
     for f in tc_tp_frames {
         if !tc_frame_is_where(f) { continue }
         let subject = tc_where_subject_at(f.bounds_node, Map())
@@ -48978,7 +49059,9 @@ fn tc_where_states_impl(head: Int, trait_name: Str, args: List[Int]) -> Bool ! T
         // `where Cfg: Load[Int] + Load[T]` states each of its instances, as two items do.
         let bounds = if node_kind(f.bounds_node) == NodeKind.TypeParam { node_elements(f.bounds_node) } else { -1 }
         for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
-            for inst in tc_bound_insts_of(sublist_get(bounds, i), subject) {
+            let insts = tc_bound_insts_of(sublist_get(bounds, i), subject)
+            for k in 0..(if supers || insts.len() < 1 { insts.len() } else { 1 }) {
+                let inst = insts.get(k).unwrap()
                 if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { return true }
             }
         }
