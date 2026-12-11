@@ -2,7 +2,7 @@ import module_table.{module_is_entry}
 import std.json
 import std.json.{JsonValue}
 import std.num.{parse_int}
-import diagnostics.{Diag, DiagEntry, diag_entries, diag_count, json_escape, diag_set_abort_lsp}
+import diagnostics.{Diag, DiagEntry, diag_entries, diag_count, json_escape, diag_set_abort_lsp, diag_fix_edit_file}
 import lsp_protocol.{lsp_frame, lsp_to_zero_based, lsp_end_line, lsp_end_col, lsp_build_diagnostics_json}
 import compiler.{compile_to_program}
 import lexer.{Lex, lex, token_count, token_at, tokens}
@@ -1142,10 +1142,15 @@ fn lsp_text_edit_json(line: Int, col: Int, end_line: Int, end_col: Int, text: St
 // A code action whose edits, TextEdits joined by commas, all apply to the text before any of
 // them, as one change.
 fn lsp_code_action_json(title: Str, kind: Str, escaped_uri: Str, edits: Str) -> Str {
-    "\{\"title\":\"{json_escape(title)}\",\"kind\":\"{kind}\",\"edit\":\{\"changes\":\{\"{escaped_uri}\":[{edits}]\}\}\}"
+    lsp_code_action_changes_json(title, kind, "\"{escaped_uri}\":[{edits}]")
 }
 
-fn lsp_handle_code_action(id: Int, root: JsonValue) ! IO {
+// A code action whose `changes` map is `changes`: each escaped uri with its TextEdits.
+fn lsp_code_action_changes_json(title: Str, kind: Str, changes: Str) -> Str {
+    "\{\"title\":\"{json_escape(title)}\",\"kind\":\"{kind}\",\"edit\":\{\"changes\":\{{changes}\}\}\}"
+}
+
+fn lsp_handle_code_action(id: Int, root: JsonValue) ! IO, Env.Read {
     let uri = lsp_extract_document_uri(root)
     if uri == "" {
         lsp_send_response_int(id, "[]")
@@ -1192,12 +1197,43 @@ fn lsp_handle_code_action(id: Int, root: JsonValue) ! IO {
                 edit_end_col = lsp_to_zero_based(d.fix_end_col)
             }
             let mut edits = lsp_text_edit_json(edit_line, edit_col, edit_end_line, edit_end_col, d.fix_text)
+            // The edits in the diagnostic's file go under the request's uri; each other file of
+            // the fix gets its own entry, so no edit lands in a document it does not name.
+            let mut other_files: List[Str] = []
+            let mut other_edits: List[Str] = []
+            let mut placed = true
+            // The check read a relative path against this process's cwd, so the uri names it from there.
+            let cwd = env.cwd()
             for m in d.fix_more {
-                edits = edits.concat(",").concat(lsp_text_edit_json(lsp_to_zero_based(m.line), lsp_to_zero_based(m.col), lsp_to_zero_based(m.end_line), lsp_to_zero_based(m.end_col), m.text))
+                let e = lsp_text_edit_json(lsp_to_zero_based(m.line), lsp_to_zero_based(m.col), lsp_to_zero_based(m.end_line), lsp_to_zero_based(m.end_col), m.text)
+                let f = diag_fix_edit_file(d, m)
+                if f == d.file {
+                    edits = edits.concat(",").concat(e)
+                } else if !f.starts_with("/") && cwd == "" {
+                    // A relative path with no cwd names no uri, and half a fix is not offered.
+                    placed = false
+                } else {
+                    let at = if f.starts_with("/") { f } else { "{cwd}/{f}" }
+                    match other_files.index_of(at) {
+                        Some(k) => other_edits.set(k, other_edits.get(k).unwrap().concat(",").concat(e))
+                        None => {
+                            other_files.push(at)
+                            other_edits.push(e)
+                        }
+                    }
+                }
             }
-            if first == 0 { sb.write(",") }
-            sb.write(lsp_code_action_json(d.fix_action, "quickfix", escaped_uri, edits))
-            first = 0
+            if placed {
+                let mut changes = "\"{escaped_uri}\":[{edits}]"
+                let mut k = 0
+                while k < other_files.len() {
+                    changes = changes.concat(",\"{json_escape("file://{other_files.get(k).unwrap()}")}\":[{other_edits.get(k).unwrap()}]")
+                    k = k + 1
+                }
+                if first == 0 { sb.write(",") }
+                sb.write(lsp_code_action_changes_json(d.fix_action, "quickfix", changes))
+                first = 0
+            }
         }
         // An assist leaves text a person must finish, so it takes a refactor kind: a client's
         // "fix all" applies only quickfixes.

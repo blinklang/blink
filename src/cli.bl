@@ -68,7 +68,7 @@ import trace_filter.{trace_filter_error, trace_filter_has_items, trace_filter_na
 import cg_trace_names.{cg_trace_names}
 import escape.{ffi_scope_resource_name}
 import check_pipeline.{check_source, run_build_analyses, check_exit_code, check_status_line, build_passed_check}
-import fix_edits.{FixEdit, fix_plan, fix_apply, fix_byte_offset}
+import fix_edits.{FixEdit, FixGather, fix_gather, fix_plan, fix_apply}
 import foreign_decl_probe
 import foreign_proto_probe.{ForeignPrototypes, foreign_prototypes_in, report_prototype_mismatch}
 import foreign_proto_probe
@@ -6705,38 +6705,47 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     exit_if_input_unread()
 
     let editable = fix_editable_sources(source_path)
+    let mut texts: Map[Str, Str] = Map.new()
+    for f in editable.keys() {
+        texts.insert(f, loaded_inputs.source_texts.get(editable.get(f).unwrap()).unwrap())
+    }
+    // The edits name bytes of the text the check read. A file changed since then, or one that
+    // does not read, is left alone, as they may no longer name what the diagnostics meant; so is
+    // every other file of a fix with an edit in it, as a fix applies whole or not at all.
+    let mut unsafe_files: List[Str] = []
+    let mut checked_files: List[Str] = []
     let mut edits: List[FixEdit] = []
+    // The diagnostics whose fix edits a file that is not in the package, with that file.
+    let mut outside: List[(Int, Str)] = []
     let mut i = 0
     while i < diag_entries.len() {
         let d = diag_entries.get(i).unwrap()
-        if d.fix_action != "" && d.fix_line > 0 && d.severity != "ice" {
-            match editable.get(d.file) {
-                Some(src_idx) => {
-                    let text = loaded_inputs.source_texts.get(src_idx).unwrap()
-                    // A fix applies whole or not at all, so an edit that names no place in the
-                    // text drops every edit of the fix.
-                    let mut fix: List[FixEdit] = []
+        if d.fix_action != "" && d.fix_line > 0 && d.severity != "ice" && texts.contains_key(d.file) {
+            match fix_gather(i, diag_fix_edits(d), texts) {
+                FixGather.Placed(fix) => {
                     let mut whole = true
-                    for m in diag_fix_edits(d) {
-                        let start = fix_byte_offset(text, m.line, m.col)
-                        let end = fix_byte_offset(text, m.end_line, m.end_col)
-                        if start < 0 || end < start { whole = false }
-                        fix.push(FixEdit { file: d.file, start: start, end: end, text: m.text, diag: i, rank: m.rank })
+                    for e in fix {
+                        if !checked_files.contains(e.file) {
+                            checked_files.push(e.file)
+                            if !fix_source_unchanged(editable, e.file) { unsafe_files.push(e.file) }
+                        }
+                        if unsafe_files.contains(e.file) { whole = false }
                     }
                     if whole {
                         for e in fix { edits.push(e) }
                     }
                 }
-                None => {}
+                FixGather.Outside(f) => outside.push((i, f))
+                FixGather.Unplaced => {}
             }
         }
         i = i + 1
     }
+    let mut left_errors = unsafe_files.len()
     let plan = fix_plan(edits)
 
     // Rendered before any file changes, so each quoted source line is the one the span names.
     let mut report = StringBuilder.new()
-    let mut left_errors = 0
     let mut left_warnings = 0
     let mut left_ices = 0
     i = 0
@@ -6748,6 +6757,11 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
                 if c.diag == i {
                     let o = diag_entries.get(c.other).unwrap()
                     report.write("  note: its fix overlaps the different fix of the {o.severity} at {o.file}:{o.line}:{o.col}, so `blink fix` applied neither\n")
+                }
+            }
+            for (k, f) in outside {
+                if k == i {
+                    report.write("  note: its fix also edits {f}, which is not a file of this package, so `blink fix` applied none of it\n")
                 }
             }
             if d.severity == "ice" {
@@ -6765,42 +6779,45 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     for e in plan.applied {
         if !files.contains(e.file) { files.push(e.file) }
     }
-    let mut applied_lines: List[Str] = []
+    // A write that fails puts back each file already written, so no fix is left half applied.
+    let mut written: List[Str] = []
+    let mut write_failed = false
     for f in files {
-        let src_idx = editable.get(f).unwrap()
-        let path = loaded_inputs.source_paths.get(src_idx).unwrap()
-        let text = loaded_inputs.source_texts.get(src_idx).unwrap()
-        // The edits name bytes of the text the check read; a file changed since then is left
-        // alone, as they may no longer name what the diagnostics meant.
-        let now = match fs.read(path) {
-            Ok(t) => t
+        let path = loaded_inputs.source_paths.get(editable.get(f).unwrap()).unwrap()
+        match fs.write(path, fix_apply(texts.get(f).unwrap(), plan.applied.filter(fn(e) { e.file == f }))) {
+            Ok(_) => written.push(f)
             Err(e) => {
                 io.eprintln("error: {e}")
                 left_errors = left_errors + 1
-                continue
+                write_failed = true
+                break
             }
         }
-        if now != text {
-            io.eprintln("error: {f} changed while `blink fix` checked it; it was left as it was")
-            left_errors = left_errors + 1
-            continue
-        }
-        let file_edits = plan.applied.filter(fn(e) { e.file == f })
-        match fs.write(path, fix_apply(text, file_edits)) {
-            Ok(_) => {}
-            Err(e) => {
-                io.eprintln("error: {e}")
-                left_errors = left_errors + 1
-                continue
+    }
+    if write_failed {
+        for f in written {
+            let path = loaded_inputs.source_paths.get(editable.get(f).unwrap()).unwrap()
+            match fs.write(path, texts.get(f).unwrap()) {
+                Ok(_) => {}
+                Err(e) => {
+                    io.eprintln("error: {e}; {f} keeps the fixes `blink fix` wrote to it")
+                    left_errors = left_errors + 1
+                }
             }
         }
-        // A fix with more than one edit gets one line.
+        if written.len() > 0 { io.eprintln("error: `blink fix` put back the files it wrote, so it applied no fix") }
+    }
+    // A fix gets one line, whatever number of edits and files it has.
+    let mut applied_lines: List[Str] = []
+    if !write_failed {
         let mut listed: List[Int] = []
-        for e in file_edits {
-            if listed.contains(e.diag) { continue }
-            listed.push(e.diag)
-            let d = diag_entries.get(e.diag).unwrap()
-            applied_lines.push("{d.file}:{d.fix_line}:{d.fix_col}: {d.code} {d.fix_action}")
+        for f in files {
+            for e in plan.applied {
+                if e.file != f || listed.contains(e.diag) { continue }
+                listed.push(e.diag)
+                let d = diag_entries.get(e.diag).unwrap()
+                applied_lines.push("{d.file}:{d.fix_line}:{d.fix_col}: {d.code} {d.fix_action}")
+            }
         }
     }
     io.eprint(report.to_str())
@@ -6811,6 +6828,23 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     let code = check_exit_code(0, left_ices, left_errors, left_warnings)
     if code != 0 {
         env.exit(code)
+    }
+}
+
+// Whether the source `file` of the last check still reads as the text the check read. Says
+// why on stderr when it does not.
+fn fix_source_unchanged(editable: Map[Str, Int], file: Str) -> Bool ! FS.Read, IO.Eprint {
+    let src_idx = editable.get(file).unwrap()
+    match fs.read(loaded_inputs.source_paths.get(src_idx).unwrap()) {
+        Ok(now) => {
+            if now == loaded_inputs.source_texts.get(src_idx).unwrap() { return true }
+            io.eprintln("error: {file} changed while `blink fix` checked it; it was left as it was")
+            false
+        }
+        Err(e) => {
+            io.eprintln("error: {e}")
+            false
+        }
     }
 }
 

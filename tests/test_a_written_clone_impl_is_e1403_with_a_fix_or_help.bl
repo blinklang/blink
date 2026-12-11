@@ -358,8 +358,50 @@ pub type Qt { y: Int }
 "#
 }
 
-// The fix edits only the file of the diagnostic, so the derive on a type of another file is help.
-test "a copy body for a type in another file of the package gets help that names the type there" {
+fn package_fix(dir: Str) -> Str ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B fix src/main.bl < /dev/null 2>&1").out
+}
+
+test "a copy body for a type in another file of the package gets a fix that edits both files" {
+    let dir = package(#"import geo.{Pt}
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x } }
+}
+
+fn main() {
+    let p = Pt { x: 1 }
+    let _ = p.clone()
+}
+"#, geo_src())
+    let e = only_error_line(package_check(dir))
+    assert(e.contains("\"code\":\"E1403\""), e)
+    assert(e.contains("\"action\":\"remove this impl and add `@derive(Clone)` above `type Pt` in `geo`\""), e)
+    assert(e.contains("\"text\":\"\",\"span\":\{\"file\":\"src/main.bl\",\"line\":3,\"col\":1,\"end_line\":7,\"end_col\":1}"), e)
+    assert(e.contains("\"more_edits\":[\{\"span\":\{\"file\":\"src/geo.bl\",\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1},\"text\":\"@derive(Clone)\\n\"}]"), e)
+    assert(!e.contains("\"help\":"), e)
+    let fixed = package_fix(dir)
+    let main_text = fs.read("{dir}/src/main.bl").unwrap()
+    let geo_text = fs.read("{dir}/src/geo.bl").unwrap()
+    let out = package_check(dir)
+    let again = package_fix(dir)
+    let main_again = fs.read("{dir}/src/main.bl").unwrap()
+    let geo_again = fs.read("{dir}/src/geo.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    assert(fixed.contains("src/main.bl:3:1: E1403 remove this impl and add `@derive(Clone)` above `type Pt` in `geo`\n1 fix(es) applied, 0 diagnostic(s) left"), fixed)
+    assert_eq(main_text, "import geo.\{Pt}\n\nfn main() \{\n    let p = Pt \{ x: 1 }\n    let _ = p.clone()\n}\n")
+    assert_eq(geo_text, "@derive(Clone)\n{geo_src()}")
+    assert_eq(error_lines(out).len(), 0)
+    assert(again.contains("0 fix(es) applied, 0 diagnostic(s) left"), again)
+    assert_eq(main_again, main_text)
+    assert_eq(geo_again, geo_text)
+}
+
+fn lsp_msg(body: Str) -> Str {
+    "Content-Length: {body.byte_len()}\r\n\r\n{body}"
+}
+
+test "the LSP code action for a type in another file of the package puts each edit under its own file" {
     let dir = package(#"import geo.{Pt}
 
 impl Clone for Pt {
@@ -368,10 +410,70 @@ impl Clone for Pt {
 
 fn main() { }
 "#, geo_src())
+    let main_uri = "file://{dir}/src/main.bl"
+    let geo_uri = "file://{dir}/src/geo.bl"
+    let td = "\"textDocument\":\{\"uri\":\"{main_uri}\"}"
+    let input = [
+        lsp_msg(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{{td}}}"),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":\{{td},\"range\":\{\"start\":\{\"line\":2,\"character\":0},\"end\":\{\"line\":2,\"character\":0}},\"context\":\{\"diagnostics\":[]}}}"),
+        lsp_msg(#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"exit","params":{}}"#),
+    ].join("")
+    fs.write("{dir}/input.bin", input).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 60 $B lsp < input.bin 2>&1")
+    let _ = sh("rm -rf {dir}")
+    let cut = #"{"range":{"start":{"line":2,"character":0},"end":{"line":6,"character":0}},"newText":""}"#
+    let derive = #"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"@derive(Clone)\n"}"#
+    let want = "\"title\":\"remove this impl and add `@derive(Clone)` above `type Pt` in `geo`\",\"kind\":\"quickfix\",\"edit\":\{\"changes\":\{\"{main_uri}\":[{cut}],\"{geo_uri}\":[{derive}]}}}"
+    assert(r.out.contains("published 1 diagnostic(s)"), r.out)
+    assert(r.out.contains(want), "want: {want}\nstdout:\n{r.out}")
+}
+
+// A relative document uri makes the other file's path relative too; the check read it against
+// the server's cwd, so the code action names that file from there.
+test "the LSP code action resolves a relative path of another file against the server's cwd" {
+    let dir = package(#"import geo.{Pt}
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x } }
+}
+
+fn main() { }
+"#, geo_src())
+    let td = "\"textDocument\":\{\"uri\":\"file://src/main.bl\"}"
+    let input = [
+        lsp_msg(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{{td}}}"),
+        lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":\{{td},\"range\":\{\"start\":\{\"line\":2,\"character\":0},\"end\":\{\"line\":2,\"character\":0}},\"context\":\{\"diagnostics\":[]}}}"),
+        lsp_msg(#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        lsp_msg(#"{"jsonrpc":"2.0","method":"exit","params":{}}"#),
+    ].join("")
+    fs.write("{dir}/input.bin", input).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 60 $B lsp < input.bin 2>&1")
+    let _ = sh("rm -rf {dir}")
+    let cut = #"{"range":{"start":{"line":2,"character":0},"end":{"line":6,"character":0}},"newText":""}"#
+    let derive = #"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"@derive(Clone)\n"}"#
+    let want = "\"edit\":\{\"changes\":\{\"file://src/main.bl\":[{cut}],\"file://{dir}/src/geo.bl\":[{derive}]}}"
+    assert(r.out.contains("published 1 diagnostic(s)"), r.out)
+    assert(r.out.contains(want), "want: {want}\nstdout:\n{r.out}")
+}
+
+test "a body that does more work for a type in another file of the package gets help that names the type there" {
+    let dir = package(#"import geo.{Pt}
+
+impl Clone for Pt {
+    fn clone(self) -> Self { Pt { x: self.x + 1 } }
+}
+
+fn main() { }
+"#, geo_src())
     let e = only_error_line(package_check(dir))
     let _ = sh("rm -rf {dir}")
     assert(e.contains("\"code\":\"E1403\""), e)
-    assert(e.contains("\"help\":\"for a copy that does more work, write a method with its own name: `fn dup(self) -> Pt`\\nfor a plain copy, derive it: `@derive(Clone)` on `type Pt` in `geo`, and remove this impl\""), e)
+    assert(e.contains("\"help\":\"for a copy that does more work, write a method with its own name: `fn dup(self) -> Pt`\\nfor a plain copy, derive it: `@derive(Clone)` on `type Pt` in `geo`\""), e)
     assert(!e.contains("\"fix\":"), e)
     assert(!e.contains("only its owner"), e)
 }
