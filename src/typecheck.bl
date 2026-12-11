@@ -29,7 +29,7 @@ import parser.{
 }
 import diagnostics.{
     Diag, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
-    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_add_notes_since, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
+    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
     diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
@@ -445,6 +445,10 @@ type TpFrame {
     methods: Str
 }
 let mut tc_tp_frames: List[TpFrame] = []
+// A bound that a type parameter has in the rest of its item after an E0306 on it
+// (sections/03_types.md §3.6, "The count of reports"). `self_trait` names the trait of a `Self`,
+// whose binder every trait shares.
+type BoundRecovery { binder: Int, self_trait: Str, traits: Str }
 // tc_trait_node_idx maps each registered trait name to its AST node, so the guarantee-set
 // closure can traverse user supertraits transitively and a call can read where a bound's trait
 // is declared.
@@ -2661,6 +2665,7 @@ let mut tc_closure_held_by: Str = ""
 // copy is never changed under its holder.
 // trait_name: the trait whose default body is being checked, for the E0305 diagnostic; "" when
 // no trait `Self` frame is active.
+// trait_node: that trait's declaration, or -1. Two modules can each declare a trait of one name.
 // tid: the receiver type of the impl block whose method body is being checked, or -1 outside one
 // (free functions, trait default bodies, test blocks). `self` is the only parameter with no
 // annotation to resolve, so this is where its type comes from — see tc_record_impl_recv_tid.
@@ -2669,10 +2674,11 @@ let mut tc_closure_held_by: Str = ""
 // walks set it with no tid, because each reads `Self` itself as the trait's abstract type.
 type SelfNow {
     trait_name: Str
+    trait_node: Int
     tid: Int
     impl_node: Int
 }
-let mut tc_self_now: SelfNow = SelfNow { trait_name: "", tid: -1, impl_node: -1 }
+let mut tc_self_now: SelfNow = SelfNow { trait_name: "", trait_node: -1, tid: -1, impl_node: -1 }
 // The receiver tid of every impl block that has a `for` clause, keyed by impl node. Written
 // once, while validate_trait_impls checks the header; read through tc_impl_recv_tid.
 let mut tc_impl_recv_tids: Map[Int, Int] = Map()
@@ -4557,6 +4563,8 @@ type CallFacts {
     instance_sites: List[Int]
     // The expected type at each instance site, -1 for none.
     instance_hints: Map[Int, Int]
+    // The item whose body holds each instance site, for a type parameter fixed after the walk passed it.
+    instance_owners: Map[Int, Int]
     // The links of section 3.6, "When a literal does not report": a union of keys (literal and
     // binding nodes at or above 0, a call's type parameter below -1) that inference joins.
     // Each walk only adds links, so a later walk never unsays an earlier one.
@@ -4582,6 +4590,11 @@ type CallFacts {
     // The type declaration a derived static's signature (from_json, from_str) is made from. The
     // signature has no declaration of its own, and the binders' bounds are that type's.
     derived_sig_decl: Map[Int, Int]
+    // The recovered bounds of the program's E0306 reports on a type parameter, by obligation key.
+    bound_recoveries: Map[Str, BoundRecovery]
+    rigid_judged: Map[Int, List[Int]]
+    // The type declaration or impl whose header the walk checks, outside any function, or -1.
+    decl_fix_owner: Int
 }
 // The impl a call reached, the method it ran (-1 for none), its binder tids in header order,
 // the type `Self` reads as (a method call's receiver, a conversion's target), and the fn whose
@@ -4632,7 +4645,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_chains: Map(), body_obligations_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_chains: Map(), body_obligations_reported: Map(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), instance_owners: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map(), bound_recoveries: Map(), rigid_judged: Map(), decl_fix_owner: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -6062,14 +6075,14 @@ fn tc_self_set(now: SelfNow) -> SelfNow {
 
 // Makes a written `Self.X` read impl `im`'s binding of X, with the rest of `Self` as it was.
 fn tc_self_in_impl(im: Int) -> SelfNow {
-    tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_self_now.tid, impl_node: im })
+    tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, trait_node: tc_self_now.trait_node, tid: tc_self_now.tid, impl_node: im })
 }
 
 // A walk of a trait's default body enters the abstract `Self`, bounded by the trait's guarantee
 // set, so a check reads the same `Self` in every pass.
 fn tc_enter_trait_self(tr: Int) -> SelfNow {
     tc_push_self_frame(tr)
-    tc_self_set(SelfNow { trait_name: node_name(tr), tid: make_typevar_bound("Self", SELF_BINDER_NODE), impl_node: -1 })
+    tc_self_set(SelfNow { trait_name: node_name(tr), trait_node: tr, tid: make_typevar_bound("Self", SELF_BINDER_NODE), impl_node: -1 })
 }
 
 @allow(UnrestoredMutation)
@@ -6092,7 +6105,7 @@ fn tc_enter_body_frames(enclosing: Int) -> BodyFrames ! TypeCheck.Resolve, Diag.
     let saved_self = if in_trait {
         tc_enter_trait_self(block)
     } else if in_impl {
-        tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_recv_tid(block), impl_node: block })
+        tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, trait_node: tc_self_now.trait_node, tid: tc_impl_recv_tid(block), impl_node: block })
     } else {
         tc_self_now
     }
@@ -6317,8 +6330,15 @@ fn tc_mirror_where_proves(tid: Int, tr: Str, want: List[Int]) -> Bool ! TypeChec
     from != "" && want.len() == 1 && tc_where_states_impl(want.get(0).unwrap(), from, [tid])
 }
 
+// Where a note says `decl` writes bound `bnode` on `carrier`. A type declaration's place has the
+// column, as the note on a concrete argument's report does (tc_bound_declared_note).
+fn tc_bound_note_place(decl: Int, carrier: Int, bnode: Int) -> Str {
+    if node_kind(decl) == NodeKind.TypeDef { return "{diag_file_for_node(carrier)}:{node_line(carrier)}:{node_col(carrier)}" }
+    "{diag_file_for_node(carrier)}:{node_line(bnode)}"
+}
+
 // The message, note and help take the shape that section 3 gives an E0306 on a declared bound.
-// The note gives no column: a bound node carries the column of the token after it.
+// A fn's note gives no column: a bound node carries the column of the token after it.
 // The callee is named because its parameter may have the same name as the one passed.
 // `fix` is the bound the binder edit writes, or "" when no text writes it at the binder.
 fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, at_call: Str, decl: Int, node: Int, help_add: Bool, fix: Str) ! TypeCheck.Resolve, Diag.Report {
@@ -6328,7 +6348,7 @@ fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, at_call: Str,
         let sig = if decl >= 0 && !by_impl { fnsig_decls.fns.get(decl) ?? -1 } else { -1 }
         let at = if sig >= 0 { tc_bound_arg_at(sig, p, node) } else { node }
         let mut dnotes: List[Str] = []
-        if decl >= 0 { dnotes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: Display` at {diag_file_for_node(carrier)}:{node_line(bnode)}") }
+        if decl >= 0 { dnotes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: Display` at {tc_bound_note_place(decl, carrier, bnode)}") }
         tc_report_missing_display(at, tid, tid, if by_impl { "" } else { tc_bound_sink_name(decl) }, dnotes)
         return
     }
@@ -6340,7 +6360,7 @@ fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, at_call: Str,
     let t = type_to_str(tid)
     let help = tc_add_bound_help(tid, t, shown, help_add, "pass it to a function that needs {shown}")
     let mut notes: List[Str] = []
-    if decl >= 0 { notes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: {tc_bound_written(bnode)}` at {diag_file_for_node(carrier)}:{node_line(bnode)}") }
+    if decl >= 0 { notes.push("{tc_bound_writer(decl)} declares `{tc_bound_subject_text(carrier)}: {tc_bound_written(bnode)}` at {tc_bound_note_place(decl, carrier, bnode)}") }
     tc_once_per_obligation(key, node, fn() {
         let before = diag_entry_count()
         diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
@@ -8737,6 +8757,17 @@ fn tc_declared_user_miss(carrier: Int, writer: Int, concrete: Int, binds: Map[St
     tc_no_declared_miss()
 }
 
+// Each type parameter of `decl`, by its binder key, bound to its argument in `args`.
+fn tc_decl_arg_binds(decl: Int, args: List[Int]) -> Map[Str, Int] {
+    let tps = node_type_params(decl)
+    let mut binds: Map[Str, Int] = Map()
+    for k in 0..sublist_length(tps) {
+        let tp = sublist_get(tps, k)
+        binds.insert(tc_binder_key(tp, node_name(tp)), args.get(k).unwrap())
+    }
+    binds
+}
+
 // How the bounds on parameter `i` of `decl` fail at `args`. The bounds read in the module of
 // `decl`, as its body would (tc_body_module), so a renamed import does not change what they mean.
 fn tc_declared_bound_miss(decl: Int, i: Int, args: List[Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
@@ -8745,15 +8776,8 @@ fn tc_declared_bound_miss(decl: Int, i: Int, args: List[Int]) -> DeclaredMiss ! 
     let tps = node_type_params(decl)
     let carrier = sublist_get(tps, i)
     if node_elements(carrier) == -1 { return tc_no_declared_miss() }
-    let mut binds: Map[Str, Int] = Map()
-    let mut k = 0
-    while k < sublist_length(tps) {
-        let tp = sublist_get(tps, k)
-        binds.insert(tc_binder_key(tp, node_name(tp)), args.get(k).unwrap())
-        k = k + 1
-    }
     let saved_module = tc_enter_body_module(decl)
-    let m = tc_declared_bound_miss_at(carrier, decl, concrete, binds)
+    let m = tc_declared_bound_miss_at(carrier, decl, concrete, tc_decl_arg_binds(decl, args))
     tc_leave_body_module(saved_module)
     m
 }
@@ -8837,10 +8861,153 @@ fn tc_report_declared_bound(decl: Int, i: Int, args: List[Int], m: DeclaredMiss,
     }
 }
 
+// Whether the argument `t` is a type parameter of the item being checked, which meets a bound
+// only through a bound its own binder writes (sections/03_types.md §3.6, "No implied bounds").
+fn tc_tid_is_rigid_here(t: Int) -> Bool ! State {
+    tc_typevar_binds_here(t) != 0 && !tc_is_projection(t)
+}
+
+// Each bound of parameter `i` of `decl` that the type parameter `args[i]` misses, reported at
+// `node` by the judge a call's bounds use, once for each binder and trait. The rest of the item
+// then holds the bound, also where an earlier site in source order made the report. false, with
+// nothing judged, when `args[i]` is not a type parameter of the item.
+fn tc_check_rigid_declared_bounds(decl: Int, i: Int, args: List[Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    if !tc_tid_is_rigid_here(args.get(i).unwrap()) { return false }
+    tc_check_rigid_declared_bounds_at(decl, i, args, node, false)
+    true
+}
+
+// Where a rigid argument's report goes, the notes it adds, and the written value whose span
+// gets the label that it fixes the parameter (-1 for none).
+type RigidPlace {
+    line: Int
+    col: Int
+    end_col: Int
+    notes: List[Str]
+    label_at: Int
+}
+
+// The place of a literal's or constructor's report on parameter `i` of `decl`: its head, the
+// argument it infers, and the field value that fixes the parameter.
+fn tc_instance_place(node: Int, decl: Int, i: Int, args: List[Int]) -> RigidPlace ! State, Diag.Report {
+    let param = node_name(sublist_get(node_type_params(decl), i))
+    let (line, col, head) = tc_instance_head(node)
+    RigidPlace { line: line, col: col, end_col: col + head.len(), notes: ["{param} := {type_to_str(args.get(i).unwrap())}"], label_at: tc_value_fixing_param(node, decl, head, param) }
+}
+
+// Entry `at` gets the label on the written value `v` that fixes parameter `i` of `decl`.
+fn tc_label_fixing_value(at: Int, decl: Int, i: Int, v: Int) ! State, Diag.Report {
+    if at < 0 || v == -1 { return }
+    let (vl, vc, ve) = tc_written_place(v)
+    diag_add_label_at(at, vl, vc, ve, "`{node_name(sublist_get(node_type_params(decl), i))}` is fixed by this field")
+}
+
+// Entry `at` is the report on parameter `i` of `decl` at `node`. A written argument's report spans
+// it, as a concrete argument's does; an instance's goes on its head (tc_instance_place).
+fn tc_dress_rigid_report(at: Int, decl: Int, i: Int, args: List[Int], node: Int, inst: Bool) ! State, Diag.Report {
+    if at < 0 { return }
+    if !inst {
+        let (line, col, end_col) = tc_written_place(node)
+        diag_set_span_at(at, line, col, end_col)
+        return
+    }
+    let p = tc_instance_place(node, decl, i, args)
+    diag_set_span_at(at, p.line, p.col, p.end_col)
+    diag_add_notes_at(at, p.notes)
+    tc_label_fixing_value(at, decl, i, p.label_at)
+}
+
+// The entry a once-rule report made after `before` entries: the newest, or the slot `old` of the
+// key's earlier report when the new one took its place (tc_obligation_claim), else -1.
+fn tc_report_slot(before: Int, old: Int, old_file: Str, old_line: Int, old_col: Int) -> Int ! State {
+    if diag_entry_count() > before { return diag_entry_count() - 1 }
+    if old < 0 { return -1 }
+    let (file, line, col) = diag_entry_site(old)
+    if file != old_file || line != old_line || col != old_col { return old }
+    -1
+}
+
+fn tc_check_rigid_declared_bounds_at(decl: Int, i: Int, args: List[Int], node: Int, inst: Bool) ! TypeCheck.Resolve, Diag.Report {
+    let tid = tc_resolve(args.get(i).unwrap())
+    let carrier = sublist_get(node_type_params(decl), i)
+    if node_elements(carrier) == -1 { return }
+    let binds = tc_decl_arg_binds(decl, args)
+    let binder = tc_tid_binder(tid)
+    let mut last = -1
+    loop {
+        let missed = tc_first_unheld_bound(tid, carrier, tc_typevar_held_traits(tid), decl, binds)
+        if missed < 0 {
+            let before = diag_entry_count()
+            let _ = tc_check_held_meets_bound_args(tid, binder, carrier, decl, binds, node)
+            tc_dress_rigid_report(tc_report_slot(before, -1, "", 0, 0), decl, i, args, node, inst)
+            return
+        }
+        // A miss that holds after its recovery is one this loop cannot clear.
+        if missed == last { return }
+        last = missed
+        let at_call = tc_missed_bound_text(missed, decl, binds)
+        let key = if at_call == "" { "" } else { tc_obligation_key(binder, at_call) }
+        let spent = tc_obligation_spent(key, node)
+        let old = if key == "" { -1 } else { tc_calls.body_obligations_reported.get(key) ?? -1 }
+        let (old_file, old_line, old_col) = diag_entry_site(old)
+        let before = diag_entry_count()
+        let _ = tc_rigid_typevar_misses_bounds(tid, carrier, decl, binds, node)
+        let at = tc_report_slot(before, old, old_file, old_line, old_col)
+        // A walk whose reports are dropped assumes nothing.
+        if at < 0 && !spent { return }
+        tc_dress_rigid_report(at, decl, i, args, node, inst)
+        tc_recover_bound(binder, tc_bound_trait(missed))
+    }
+}
+
+// The trait that tells a `Self` binder's recoveries apart, as every trait's `Self` shares one binder.
+fn tc_self_key_for(binder: Int) -> Str {
+    if binder == SELF_BINDER_NODE { tc_self_trait_key() } else { "" }
+}
+
+// After the E0306 on `binder` for the trait `tr`, the rest of the item is checked as if the
+// bound were written (sections/03_types.md §3.6, "The count of reports").
+fn tc_recover_bound(binder: Int, tr: Str) {
+    let traits = tc_trait_guarantee_set(tr)
+    tc_calls.bound_recoveries.insert(tc_obligation_key(binder, tr), BoundRecovery { binder: binder, self_trait: tc_self_key_for(binder), traits: traits })
+    tc_merge_recovered_traits(binder, traits)
+}
+
+// `traits` with each bound recovered for `binder`, which every frame of it holds.
+fn tc_recovered_traits(binder: Int, self_trait: Str, traits: Str) -> Str {
+    let mut out = traits
+    for r in tc_calls.bound_recoveries.values() {
+        if r.binder == binder && r.self_trait == self_trait { out = tc_pipe_merge(out, r.traits) }
+    }
+    out
+}
+
+// Each active frame that binds `binder` holds `traits` too, a `where` item's frame as well, since a
+// lookup by name finds the innermost frame. The implicit `Self` frame also gives their methods.
+fn tc_merge_recovered_traits(binder: Int, traits: Str) {
+    for i in 0..tc_tp_frames.len() {
+        let f = tc_tp_frames.get(i).unwrap()
+        if f.binder != binder { continue }
+        let merged = tc_pipe_merge(f.traits, traits)
+        let methods = if binder == SELF_BINDER_NODE && !tc_frame_is_where(f) { tc_guarantee_methods(merged) } else { f.methods }
+        tc_tp_frames.set(i, TpFrame { traits: merged, methods: methods, ..f })
+    }
+}
+
 // A node's line, column and, when it ends on that line, end column; else 0 for the end column.
 fn tc_written_place(n: Int) -> (Int, Int, Int) {
     let (wl, wc, wel, wec) = node_written_span(n)
     if wl > 0 { (wl, wc, if wel == wl { wec } else { 0 }) } else { (node_line(n), node_col(n), 0) }
+}
+
+// A written type argument as the check judges it. In an impl, `Self` is the receiver, which the
+// walk over the impl's methods leaves abstract.
+fn tc_written_arg(t: Int) -> Int ! State, Diag.Report {
+    let r = tc_resolve(resolve_alias_tid(t))
+    if r < 0 || tc_self_now.tid != -1 || tc_self_now.impl_node < 0 || !tc_tid_mentions_binder(r, SELF_BINDER_NODE) { return r }
+    let recv = tc_impl_recv_tid(tc_self_now.impl_node)
+    if recv < 0 { return r }
+    tc_resolve(resolve_alias_tid(substitute_typevar_tid(r, tc_self_binds(recv))))
 }
 
 // The written `name[elems...]`, judged against the bounds its declaration writes. `ann` is the
@@ -8861,11 +9028,15 @@ fn tc_check_written_bounds_of(name: Str, elems_sl: Int, ann: Int) ! TypeCheck.Re
     let mut args: List[Int] = []
     let mut a = 0
     while a < n {
-        args.push(tc_resolve(resolve_alias_tid(resolve_type_ann(sublist_get(elems_sl, a)))))
+        args.push(tc_written_arg(resolve_type_ann(sublist_get(elems_sl, a))))
         a = a + 1
     }
     let mut i = 0
     while i < n {
+        if tc_check_rigid_declared_bounds(decl, i, args, sublist_get(elems_sl, i)) {
+            i = i + 1
+            continue
+        }
         let m = tc_declared_bound_miss(decl, i, args)
         if m.trait_key != "" {
             let arg = sublist_get(elems_sl, i)
@@ -8884,7 +9055,7 @@ fn tc_check_written_bounds_of(name: Str, elems_sl: Int, ann: Int) ! TypeCheck.Re
 fn tc_check_written_alias_bounds(head: Int, ann: Int) ! TypeCheck.Resolve, Diag.Report {
     let saved_suppress = tc_suppress_ann_validation
     tc_suppress_ann_validation = 1
-    let t = resolve_alias_tid(tc_resolve(resolve_type_ann(ann)))
+    let t = tc_written_arg(resolve_type_ann(ann))
     tc_suppress_ann_validation = saved_suppress
     if t < 0 || tc_tid_decl_node(t) == tc_tid_decl_node(head) { return }
     let args = tc_instance_args(t)
@@ -8893,6 +9064,10 @@ fn tc_check_written_alias_bounds(head: Int, ann: Int) ! TypeCheck.Resolve, Diag.
     let (line, col, end_col) = tc_written_place(ann)
     let mut i = 0
     while i < args.len() {
+        if tc_check_rigid_declared_bounds(decl, i, args, ann) {
+            i = i + 1
+            continue
+        }
         let m = tc_declared_bound_miss(decl, i, args)
         if m.trait_key != "" {
             let param = node_name(sublist_get(node_type_params(decl), i))
@@ -9615,6 +9790,7 @@ fn tc_note_instance_site(node: Int) ! State {
     if !tc_calls.instance_hints.contains_key(node) {
         tc_calls.instance_sites.push(node)
         tc_calls.instance_hints.insert(node, -1)
+        tc_calls.instance_owners.insert(node, tc_current_fn_node)
     }
     // An open hint is only inference's answer, and may later name a type no program wrote here.
     if tc_construct_hint != -1 && tc_tid_has_unbound_metavar(tc_construct_hint) == 0 { tc_calls.instance_hints.insert(node, tc_construct_hint) }
@@ -9733,15 +9909,51 @@ fn tc_value_fixing_param(node: Int, decl: Int, head: Str, param: Str) -> Int {
     tc_instance_field_value(node, found, node_name(sublist_get(flds, found)))
 }
 
+// A literal or constructor whose type argument is a type parameter of the item is judged where
+// the walk meets it, not at the flush: the recovery after its report holds from there on
+// (sections/03_types.md §3.6, "The count of reports").
+fn tc_check_rigid_instance(node: Int, t0: Int) ! TypeCheck.Resolve, Diag.Report {
+    if t0 < 0 || tc_tp_frames.len() == 0 { return }
+    let t = resolve_alias_tid(tc_resolve(t0))
+    let args = tc_instance_args(t)
+    let decl = tc_bounded_decl_of_tid(t, args.len())
+    if decl == -1 { return }
+    tc_check_rigid_instance_args(node, decl, args)
+}
+
+// The arguments as judged are kept, so the flush judges again only one that inference changed.
+fn tc_check_rigid_instance_args(node: Int, decl: Int, args: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    let mut judged: List[Int] = []
+    for i in 0..args.len() {
+        let a = tc_resolve(args.get(i).unwrap())
+        judged.push(a)
+        if tc_tid_is_rigid_here(a) { tc_check_rigid_declared_bounds_at(decl, i, args, node, true) }
+    }
+    tc_calls.rigid_judged.insert(node, judged)
+}
+
+// A type parameter that inference gave the site after the walk passed it is judged in the frames
+// of the item that holds the site.
+fn tc_check_rigid_instance_late(node: Int, decl: Int, args: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    let owner = tc_calls.instance_owners.get(node) ?? -1
+    if owner < 0 { return }
+    let judged = tc_calls.rigid_judged.get(node) ?? []
+    let mut changed = false
+    for i in 0..args.len() {
+        let a = tc_resolve(args.get(i).unwrap())
+        if tc_tid_kind(a) == TyKind.Typevar && (judged.get(i) ?? -1) != a { changed = true }
+    }
+    if !changed { return }
+    let frames = tc_enter_body_frames(owner)
+    tc_check_rigid_instance_args(node, decl, args)
+    tc_leave_body_frames(frames)
+}
+
 fn tc_report_instance_bound(node: Int, decl: Int, i: Int, args: List[Int], m: DeclaredMiss) ! TypeCheck.Resolve, Diag.Report {
-    let param = node_name(sublist_get(node_type_params(decl), i))
-    let (line, col, head) = tc_instance_head(node)
+    let p = tc_instance_place(node, decl, i, args)
     let before = diag_entries.len()
-    tc_report_declared_bound(decl, i, args, m, node, line, col, col + head.len(), ["{param} := {type_to_str(args.get(i).unwrap())}"])
-    let v = tc_value_fixing_param(node, decl, head, param)
-    if v == -1 { return }
-    let (vl, vc, ve) = tc_written_place(v)
-    diag_add_label_since(before, vl, vc, ve, "`{param}` is fixed by this field")
+    tc_report_declared_bound(decl, i, args, m, node, p.line, p.col, p.end_col, p.notes)
+    if diag_entries.len() > before { tc_label_fixing_value(diag_entries.len() - 1, decl, i, p.label_at) }
 }
 
 // Each literal and variant constructor, now that inference has fixed what it can. An argument
@@ -9762,6 +9974,7 @@ fn tc_flush_instance_sites() ! TypeCheck.Resolve, Diag.Report {
         let mut never = false
         for a in args { if type_kind(a) == TyKind.Never { never = true } }
         if never { continue }
+        tc_check_rigid_instance_late(node, decl, args)
         let wrote = if hint != -1 { resolve_alias_tid(hint) } else { tc_alias_head_target(node) }
         // A head that names an alias writes the alias's type at the literal.
         let (_, _, head) = tc_instance_head(node)
@@ -10276,7 +10489,7 @@ type BoundScope {
 fn tc_bound_self(writer: Int) -> SelfNow ! State, Diag.Report {
     let block = tc_method_block.get(writer) ?? -1
     let tid = tc_impl_recv_tid(block)
-    SelfNow { trait_name: "", tid: tid, impl_node: if tid == -1 { -1 } else { block } }
+    SelfNow { trait_name: "", trait_node: -1, tid: tid, impl_node: if tid == -1 { -1 } else { block } }
 }
 
 // A bound's names mean what they mean where `writer` writes it, and not in the body being
@@ -12912,8 +13125,7 @@ fn tc_report_missing_display_unkeyed(arg: Int, t: Int, leaf: Int, sink: Str, not
     if lk == TyKind.Typevar {
         let held = tc_pipe_joined(tc_typevar_held_traits(leaf))
         // `Self` has no binder to write on; its bounds are the trait's supertraits.
-        let mut help = tc_add_bound_help(leaf, ls, "Display", held != "", "render it")
-        if ls == "Self" && tc_self_now.trait_name != "" { help = "make `Display` a supertrait: `trait {tc_self_now.trait_name}: Display`" }
+        let help = if tc_is_default_body_self(leaf) { "make `Display` a supertrait: `{tc_self_bound_header("Display")}`" } else { tc_add_bound_help(leaf, ls, "Display", held != "", "render it") }
         let before = diag_entry_count()
         diag_error_label_at_notes("MissingDisplayImpl", MISSING_DISPLAY_IMPL, msg, arg, label, help, notes)
         if ls != "Self" && !tc_is_projection(leaf) { tc_attach_binder_fix(before, leaf, tc_bound_fix_name("Display"), arg) }
@@ -17162,7 +17374,7 @@ fn tc_push_arith_frames(sl: Int) {
     let mut i = 0
     while i < sublist_length(sl) {
         let tp = sublist_get(sl, i)
-        tc_tp_frames.push(TpFrame { name: node_name(tp), binder: tp, bounds_node: tp, traits: tparam_node_bound_traits(tp), methods: "|" })
+        tc_tp_frames.push(TpFrame { name: node_name(tp), binder: tp, bounds_node: tp, traits: tc_recovered_traits(tp, "", tparam_node_bound_traits(tp)), methods: "|" })
         i = i + 1
     }
 }
@@ -17179,7 +17391,8 @@ fn tc_push_where_frames(sl: Int) {
         // A frame keyed "" is a type subject's: it names no binder, and an earlier one's "" must
         // not be taken for this one's.
         let binder = if key == "" { NO_BINDER_NODE } else { tc_active_binder_node(key) }
-        tc_tp_frames.push(TpFrame { name: key, binder: if binder == NO_BINDER_NODE { wc } else { binder }, bounds_node: wc, traits: tparam_node_bound_traits(wc), methods: "|" })
+        let traits = if binder == NO_BINDER_NODE { tparam_node_bound_traits(wc) } else { tc_recovered_traits(binder, tc_self_key_for(binder), tparam_node_bound_traits(wc)) }
+        tc_tp_frames.push(TpFrame { name: key, binder: if binder == NO_BINDER_NODE { wc } else { binder }, bounds_node: wc, traits: traits, methods: "|" })
         i = i + 1
     }
 }
@@ -17354,7 +17567,8 @@ fn tc_add_node_methods(set: Str, tr_node: Int) -> Str {
 // trait's guarantee set (own methods + the transitive supertrait closure's methods),
 // with an arithmetic bit set when any arithmetic trait is in the closure.
 fn tc_push_self_frame(tr_node: Int) {
-    let traits = tc_trait_guarantee_set(tc_trait_key_of(tr_node))
+    let key = tc_trait_key_of(tr_node)
+    let traits = tc_recovered_traits(SELF_BINDER_NODE, key, tc_trait_guarantee_set(key))
     let methods = tc_guarantee_methods(traits)
     tc_tp_frames.push(TpFrame { name: "Self", binder: SELF_BINDER_NODE, bounds_node: NO_BINDER_NODE, traits: traits, methods: methods })
 }
@@ -19054,7 +19268,7 @@ fn tc_record_impl_assoc_types(im: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_trait_args.impl_assoc.insert(im, Map())
     let saved_suppress = tc_suppress_ann_validation
     tc_suppress_ann_validation = 1
-    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_written_recv(im), impl_node: im })
+    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, trait_node: tc_self_now.trait_node, tid: tc_impl_written_recv(im), impl_node: im })
     let assoc_sl = node_assoc_types(im)
     let mut ai = 0
     while assoc_sl != -1 && ai < sublist_length(assoc_sl) {
@@ -20239,27 +20453,35 @@ fn tc_attach_binder_fix(before: Int, tv: Int, bound: Str, node: Int) ! TypeCheck
 }
 
 // Whether the binder edit on `binder` is the one place a bound goes, for the error at `node`: a
-// binder of the function or impl being checked, in the error's file, that no trait method's
-// binder repeats and no `where` item names.
+// binder in the error's file that no `where` item names, of the function being checked that no
+// trait method's binder repeats, or outside a function, of the type declaration or impl whose
+// header is checked.
 fn tc_binder_fix_writable(binder: Int, node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
-    if binder < 0 || tc_current_fn_node < 0 || tc_binder_of_trait(binder) { return false }
+    if binder < 0 || tc_binder_of_trait(binder) { return false }
     if diag_file_for_node(binder) != diag_file_for_node(node) { return false }
-    // An impl method repeats its trait method's binders (E0906), so one edit is not enough.
-    if tc_trait_method_owning_binder(binder) != "" { return false }
-    // Each impl that overrides a trait method repeats the binders of its default body, so a bound
-    // written only on the default body breaks those impls.
-    let block = tc_method_block.get(tc_current_fn_node) ?? -1
-    if block >= 0 && node_kind(block) == NodeKind.TraitDef && tc_sublist_holds(node_type_params(tc_current_fn_node), binder) { return false }
-    if tc_binder_of_impl(binder) {
-        // An outer impl binder seen from a method with binders of its own.
-        let own = node_type_params(tc_current_fn_node)
-        if own != -1 && sublist_length(own) > 0 { return false }
-        if block < 0 || node_kind(block) != NodeKind.ImplBlock || !tc_sublist_holds(node_impl_binders(block), binder) { return false }
+    let f_node = tc_current_fn_node
+    if f_node < 0 {
+        let owner = tc_calls.decl_fix_owner
+        if owner < 0 { return false }
+        let tps = if node_kind(owner) == NodeKind.ImplBlock { node_impl_binders(owner) } else { node_type_params(owner) }
+        if !tc_sublist_holds(tps, binder) { return false }
+    } else {
+        // An impl method repeats its trait method's binders (E0906), so one edit is not enough.
+        if tc_trait_method_owning_binder(binder) != "" { return false }
+        // Each impl that overrides a trait method repeats the binders of its default body, so a bound
+        // written only on the default body breaks those impls.
+        let block = tc_method_block.get(f_node) ?? -1
+        if block >= 0 && node_kind(block) == NodeKind.TraitDef && tc_sublist_holds(node_type_params(f_node), binder) { return false }
+        if tc_binder_of_impl(binder) {
+            // An outer impl binder seen from a method with binders of its own.
+            let own = node_type_params(f_node)
+            if own != -1 && sublist_length(own) > 0 { return false }
+            if block < 0 || node_kind(block) != NodeKind.ImplBlock || !tc_sublist_holds(node_impl_binders(block), binder) { return false }
+        }
     }
     // A `where` item that states a fact about `T` is a second place the bound could go.
     for f in tc_tp_frames {
-        if !tc_frame_is_where(f) { continue }
-        if f.binder == binder || tc_where_names_binder(f.bounds_node, binder) { return false }
+        if tc_frame_is_where(f) && (f.binder == binder || tc_where_names_binder(f.bounds_node, binder)) { return false }
     }
     true
 }
@@ -25593,11 +25815,28 @@ fn tc_context_bound_help(ctx: Int, shown: Str) -> Str {
     "`{t}` names a trait as a template context, a type with no values, so it implements no trait; pass a template whose context implements {shown}, or drop the bound"
 }
 
+// The header of the trait whose `Self` is in scope, with `shown` added to its supertraits:
+// `Self` takes its bounds there.
+fn tc_self_bound_header(shown: Str) -> Str ! State {
+    let tr = tc_self_now.trait_node
+    let mut list = ""
+    let mut params = ""
+    if tr >= 0 {
+        params = type_param_list_text(node_type_params(tr))
+        let sup = node_supertraits(tr)
+        if sup != -1 {
+            for i in 0..sublist_length(sup) { list = "{list}{tc_bound_written(sublist_get(sup, i))} + " }
+        }
+    }
+    "trait {strip_module_qualifier(tc_self_now.trait_name)}{params}: {list}{shown}"
+}
+
 // The help for a type parameter `t` that lacks the bound `shown`: add it to the bound list
 // when `t` has bounds already, else write it on the binder. A projection cannot be bounded,
 // so it gets the use help with `what`.
 fn tc_add_bound_help(tid: Int, t: Str, shown: Str, has_bounds: Bool, what: Str) -> Str {
     if tc_is_projection(tid) { return tc_projection_use_help(t, what) }
+    if tc_is_default_body_self(tid) { return "write the bound on the trait: `{tc_self_bound_header(shown)}`" }
     if has_bounds { return "write ` + {shown}` on the bound list of `{t}`" }
     "write the bound on the binder: `[{t}: {shown}]`"
 }
@@ -27135,7 +27374,7 @@ fn init_types() ! TypeCheck.Register {
     tc_with_resource_node = -1
     tc_ffi_scope_binder = ""
     tc_current_fn_node = -1
-    tc_self_now = SelfNow { trait_name: "", tid: -1, impl_node: -1 }
+    tc_self_now = SelfNow { trait_name: "", trait_node: -1, tid: -1, impl_node: -1 }
     tc_closure_scope_base = []
     tc_fn_body_block = 0
     tc_suppress_ann_validation = 0
@@ -27699,7 +27938,7 @@ fn tc_report_unknown_type_qualified_call(n: Int, method: Str) ! Diag.Report {
     let saved_module = nr_current_module
     nr_current_module = site_module
     // The report reads only the head `Self`, so impl_node can stay as it is.
-    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: site_self, impl_node: tc_self_now.impl_node })
+    let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, trait_node: tc_self_now.trait_node, tid: site_self, impl_node: tc_self_now.impl_node })
     let head = tc_static_head(written)
     tc_report_unknown_member(n, written, head, method, 1)
     tc_self_now = saved_self
@@ -35203,7 +35442,9 @@ fn tc_infer_bare_variant_call(node: Int, fn_name: Str, vpick: BareVariantPick) -
             // A generic-enum variant (`Leaf(1)`) reverse-infers its concrete
             // instance tid (`Tree[Int]`) from the ctor args so codegen mono's
             // it; a non-generic enum keeps the bare tid.
-            Some(tc_note_open_value(node, tc_enum_ctor_instance_tid(venum, var_idx, node_args(node), payload_tids)))
+            let inst = tc_enum_ctor_instance_tid(venum, var_idx, node_args(node), payload_tids)
+            tc_check_rigid_instance(node, inst)
+            Some(tc_note_open_value(node, inst))
         }
         BareVariantPick.Unqualified(enums) => {
             tc_report_unqualified_variant(fn_name, enums, node)
@@ -39245,11 +39486,16 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
             let methods_sl = node_methods(im)
             let impl_binders_sl = node_impl_binders(im)
             tc_push_tparam_scope(impl_binders_sl)
+            // A `where` item bounds a binder as its bound list does, for the header and the methods.
+            tc_push_where_frames(node_impl_where_bounds(im))
             nr_record_impl_receiver(im)
             nr_check_binder_bounds(impl_binders_sl)
             nr_check_binder_bounds(node_impl_where_bounds(im))
             let saved_self = tc_self_in_impl(im)
+            let saved_owner = tc_calls.decl_fix_owner
+            tc_calls.decl_fix_owner = im
             tc_check_impl_header_bounds(im)
+            tc_calls.decl_fix_owner = saved_owner
             nr_check_where_subjects(im)
             if methods_sl != -1 {
                 let mut j = 0
@@ -39261,6 +39507,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
                 }
             }
             tc_self_now = saved_self
+            tc_pop_arith_frames(node_impl_where_bounds(im))
             tc_pop_tparam_scope(impl_binders_sl)
             nr_walk.self_target = -1
             nr_walk.in_trait_or_impl = false
@@ -39395,6 +39642,8 @@ fn nr_check_test_bodies_in_test(tests_sl: Int) ! TypeCheck.Resolve, TypeCheck.Re
 // they are pushed for the walk: `[T]` declares `T`, and `T` is then a type, not a gap.
 fn nr_check_type_decl(td: Int) ! TypeCheck.Resolve, Diag.Report {
     let tparams = node_type_params(td)
+    let saved_owner = tc_calls.decl_fix_owner
+    tc_calls.decl_fix_owner = td
     tc_push_tparam_scope(tparams)
     nr_check_binder_bounds(tparams)
     // A type alias keeps its underlying annotation in the value slot and has no fields.
@@ -39425,6 +39674,7 @@ fn nr_check_type_decl(td: Int) ! TypeCheck.Resolve, Diag.Report {
         }
     }
     tc_pop_tparam_scope(tparams)
+    tc_calls.decl_fix_owner = saved_owner
 }
 
 // A field default is read in the module that declares the type, whichever literal leaves the
@@ -47322,7 +47572,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         // A generic-enum qualified ctor (`Tree.Leaf(1)`) reverse-infers
                         // its concrete instance tid; a non-generic enum keeps the bare
                         // ctor_tid.
-                        return tc_note_open_value(node, tc_enum_ctor_instance_tid(ctor_tid, cvar_idx, cargs_sl, payload_tids))
+                        let inst = tc_enum_ctor_instance_tid(ctor_tid, cvar_idx, cargs_sl, payload_tids)
+                        tc_check_rigid_instance(node, inst)
+                        return tc_note_open_value(node, inst)
                     }
                 }
                 if tc_report_bad_variant_value(node, cname, method, 1) {
@@ -49497,6 +49749,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         tc_note_instance_site(node)
         let lit_t = tc_infer_struct_lit_type(node)
         tc_check_lit_field_values(node, lit_t)
+        tc_check_rigid_instance(node, lit_t)
         return tc_note_open_value(node, lit_t)
     }
 
@@ -50663,9 +50916,17 @@ fn tc_once_per_obligation(key: Str, node: Int, emit: fn() ! _) ! _ {
     tc_obligation_claim(key, before)
 }
 
+// The trait whose `Self` is in scope, by its key, so two modules' traits of one name stay apart.
+fn tc_self_trait_key() -> Str {
+    if tc_self_now.trait_node < 0 { return tc_self_now.trait_name }
+    tc_trait_key_of(tc_self_now.trait_node)
+}
+
 // The key of the one E0306 for the binder `binder` and the trait `shown` in a body. Every
 // report on a binder's missing bound reads and writes it, whether at a call, an impl or a use.
 fn tc_obligation_key(binder: Int, shown: Str) -> Str {
+    // Every trait's `Self` shares one binder, so the trait tells them apart.
+    if binder == SELF_BINDER_NODE { return "Self@{tc_self_trait_key()}|{shown}" }
     "{binder}|{shown}"
 }
 
@@ -58503,7 +58764,7 @@ fn tc_infer_program_body(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Di
             // the bounded `where T` frame shadows the unbounded binder `T` frame.
             let impl_where_sl = node_impl_where_bounds(im)
             tc_push_where_frames(impl_where_sl)
-            let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, tid: tc_impl_recv_tid(im), impl_node: im })
+            let saved_self = tc_self_set(SelfNow { trait_name: tc_self_now.trait_name, trait_node: tc_self_now.trait_node, tid: tc_impl_recv_tid(im), impl_node: im })
             let methods_sl = node_methods(im)
             if methods_sl != -1 {
                 let mut j = 0

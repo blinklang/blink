@@ -1,0 +1,317 @@
+// A type parameter of the enclosing item meets the bound of a type declaration only through a
+// bound that its own binder writes (section 3.6, "Bounds on a Type Declaration", "No implied
+// bounds"). It reports once for each binder and trait, with a fix on the binder, and the rest
+// of the item is checked as if the bound were written.
+
+import compile_test_helpers.{compile_and_capture, compile_xmod_capture, expect_compiles_clean}
+
+let PRE = "trait Tr \{ fn m(self) -> Int \}\ntype Good \{ x: Int \}\nimpl Tr for Good \{ fn m(self) -> Int \{ self.x \} \}\ntype Bad \{ x: Int \}\ntype S[T: Tr] \{ v: T \}\ntrait Tr3 \{ fn z(self) -> Int \}\ntrait Tr2 \{ fn n(self) -> Int \}\n"
+// A row of a program starts on this line, after PRE.
+let ROW = 8
+let MAIN = "fn main() \{ io.println(\"hi\") \}\n"
+
+fn count(out: Str, code: Str) -> Int {
+    out.split("\"code\":\"{code}\"").len() - 1
+}
+
+fn errors(out: Str) -> Int {
+    out.split("\"severity\":\"error\"").len() - 1
+}
+
+fn line_at(out: Str, code: Str, line: Int, col: Int) -> Str {
+    for l in out.split("\n") {
+        if l.contains("\"code\":\"{code}\"") && l.contains("\"line\":{line},\"col\":{col}") { return l }
+    }
+    ""
+}
+
+// The report of `code` at this place that names this trait.
+fn report_for(out: Str, code: Str, line: Int, col: Int, tr: Str) -> Str {
+    for l in out.split("\n") {
+        if l.contains("\"code\":\"{code}\"") && l.contains("\"line\":{line},\"col\":{col}") && l.contains("satisfy the {tr} bound") { return l }
+    }
+    ""
+}
+
+// The fix of a report inserts `text` at this place.
+fn has_fix(l: Str, text: Str, line: Int, col: Int) -> Bool {
+    l.contains("\"fix\":") && l.contains("\"text\":\"{text}\"") && l.contains("\"line\":{line},\"col\":{col},\"end_line\":{line},\"end_col\":{col}")
+}
+
+fn compile(rows: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_and_capture("{PRE}{rows}\n{MAIN}", tag)
+}
+
+// The program's only error is one E0306 at this place, for `U` and Tr, with the binder fix.
+fn expect_rigid(out: Str, tv: Str, line: Int, col: Int, fix_line: Int, fix_col: Int, fix: Str) {
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", line, col)
+    assert(l != "", out)
+    assert(l.contains("`{tv}` does not satisfy the Tr bound on type parameter T of S: `{tv}` has no Tr bound"), out)
+    assert(l.contains("`S` declares `T: Tr` at "), out)
+    // A bare binder takes a bound list; a binder with a list takes one more trait on it.
+    let help = if fix == ": Tr" { "write the bound on the binder" } else { "write ` + Tr` on the bound list of `{tv}`" }
+    assert(l.contains(help), out)
+    assert(has_fix(l, fix, fix_line, fix_col), out)
+}
+
+test "a parameter type that names a bare type parameter reports at the argument, with the binder fix" {
+    let out = compile("fn k1[U](s: S[U]) -> Int \{ 1 \}", "_r_param")
+    expect_rigid(out, "U", ROW, 15, ROW, 8, ": Tr")
+}
+
+test "a return type that names a bare type parameter is checked" {
+    let out = compile("fn r1[U](u: U) -> S[U] \{ S \{ v: u \} \}", "_r_ret")
+    // The literal in the body is checked as if `U: Tr` were written, so it adds no report.
+    expect_rigid(out, "U", ROW, 21, ROW, 8, ": Tr")
+}
+
+test "a binder that writes the bound passes" {
+    expect_compiles_clean(compile("fn k2[U: Tr](s: S[U]) -> Int \{ s.v.m() \}", "_r_pass_fn"), "a fn binder writes the bound")
+    expect_compiles_clean(compile("type W3[T: Tr] \{ s: S[T] \}", "_r_pass_type"), "a type binder writes the bound")
+    expect_compiles_clean(compile("type A2[X: Tr] = S[X]", "_r_pass_alias"), "an alias binder writes the bound")
+    expect_compiles_clean(compile("type R[T: Tr] \{ next: Option[R[T]] \}", "_r_pass_self_ref"), "a type that names itself writes the bound")
+    expect_compiles_clean(compile("trait Q \{ fn q(self) -> Int \}\nimpl[T: Tr] Q for S[T] \{ fn q(self) -> Int \{ self.v.m() \} \}", "_r_pass_impl"), "an impl binder writes the bound")
+    expect_compiles_clean(compile("trait Q \{ fn q(self) -> Int \}\nimpl[T] Q for S[T] where T: Tr \{ fn q(self) -> Int \{ self.v.m() \} \}", "_r_pass_impl_where"), "an impl where clause writes the bound")
+    expect_compiles_clean(compile("trait Foo: Tr \{ fn g(self) -> S[Self] \}", "_r_pass_supertrait"), "a supertrait gives Self the bound")
+}
+
+test "a type parameter reports once for each binder and trait, at the first occurrence" {
+    let out = compile("fn f[U](a: S[U], b: S[U]) -> S[U] \{ S \{ v: a.v \} \}", "_r_once")
+    expect_rigid(out, "U", ROW, 14, ROW, 7, ": Tr")
+}
+
+test "a binder with a bound list gets the missing trait added to the list" {
+    let out = compile("type S3[T: Tr + Tr3] \{ v: T \}\nfn p[U: Tr](s: S3[U]) -> Int \{ 1 \}", "_r_bound_list")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = report_for(out, "E0306", ROW + 1, 19, "Tr3")
+    assert(l != "", out)
+    assert(has_fix(l, " + Tr3", ROW + 1, 11), out)
+}
+
+test "a bare binder that misses two traits reports each trait once" {
+    let out = compile("type S3[T: Tr + Tr3] \{ v: T \}\nfn p2[U](s: S3[U], t: S3[U]) -> Int \{ 1 \}", "_r_two_traits")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert_eq(errors(out), 2, out)
+    let tr = report_for(out, "E0306", ROW + 1, 16, "Tr")
+    assert(tr != "", out)
+    assert(has_fix(tr, ": Tr", ROW + 1, 8), out)
+    // The second report is checked as if `U: Tr` were written. Its fix writes the whole list,
+    // so it applies on its own to the source as it stands.
+    let tr3 = report_for(out, "E0306", ROW + 1, 16, "Tr3")
+    assert(tr3 != "", out)
+    assert(has_fix(tr3, ": Tr + Tr3", ROW + 1, 8), out)
+}
+
+test "after the report, a method of the bound resolves in the body" {
+    let out = compile("fn d[U](s: S[U]) -> Int \{ s.v.m() \}", "_r_recover_method")
+    expect_rigid(out, "U", ROW, 14, ROW, 7, ": Tr")
+}
+
+test "a literal after the report is checked as if the bound were written" {
+    let out = compile("fn e[U](u: U) -> S[U] \{ S \{ v: u \} \}", "_r_recover_literal")
+    expect_rigid(out, "U", ROW, 20, ROW, 7, ": Tr")
+}
+
+test "a method outside the bound still reports after the report" {
+    let out = compile("fn g[U](s: S[U]) -> Int \{ s.v.nope() \}", "_r_recover_nope")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(line_at(out, "E0306", ROW, 14) != "", out)
+    assert_eq(errors(out), 2, out)
+    assert(out.contains("nope"), out)
+}
+
+test "the recovery holds only in the item that owns the binder" {
+    let out = compile("fn d1[U](s: S[U]) -> Int \{ 1 \}\nfn d2[U](u: U) -> Int \{ u.m() \}", "_r_recover_item")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(line_at(out, "E0306", ROW, 15) != "", out)
+    assert_eq(count(out, "E0505"), 1, out)
+    assert_eq(errors(out), 2, out)
+}
+
+test "a use before the first report is not recovered, and the literal after it reports at its head" {
+    let out = compile("fn j[U](u: U) -> Int \{\n    let n = u.m()\n    let s = S \{ v: u \}\n    n\n\}", "_r_late_literal")
+    assert_eq(errors(out), 2, out)
+    assert_eq(count(out, "E0306"), 1, out)
+    let l = line_at(out, "E0306", ROW + 2, 13)
+    assert(l != "", out)
+    assert(l.contains("T := U"), out)
+    let first = out.split("\"code\":\"E0306\"").get(0).unwrap()
+    assert(first.contains("\"line\":{ROW + 1},"), out)
+}
+
+// The recovery checks the rest of the item and comes only after the report
+// (sections/03_types.md §3.6, "The count of reports"), so the use above the annotation still reports.
+test "a use above an annotation that reports is not recovered" {
+    let out = compile("fn ja[U](u: U) -> Int \{\n    let n = u.m()\n    let s: S[U] = S \{ v: u \}\n    n\n\}", "_r_late_ann")
+    assert_eq(count(out, "E0505"), 1, out)
+    assert_eq(errors(out), 2, out)
+    assert_eq(count(out, "E0306"), 1, out)
+    assert(line_at(out, "E0306", ROW + 2, 14) != "", out)
+}
+
+test "a use after the literal that reports is recovered" {
+    let out = compile("fn ka[U](u: U) -> Int \{\n    let s = S \{ v: u \}\n    s.v.m() + u.m()\n\}", "_r_after_literal")
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", ROW + 1, 13)
+    assert(l != "", out)
+    assert(l.contains("T := U"), out)
+    assert(l.contains("`T` is fixed by this field"), out)
+    assert(has_fix(l, ": Tr", ROW, 8), out)
+}
+
+test "a variant constructor reports at its head once for the binder" {
+    let out = compile("type E[T: Tr] \{ A(T), B \}\nfn kv[U](u: U) -> Int \{\n    let _e = E.A(u)\n    let _f = A(u)\n    u.m()\n\}", "_r_variant")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", ROW + 2, 14)
+    assert(l != "", out)
+    assert(l.contains("T := U"), out)
+}
+
+test "a literal whose argument inference fixes to a type parameter later is checked" {
+    let out = compile("fn kl[U](u: U) -> Int \{\n    let mut xs = []\n    let _s = S \{ v: xs.get(0).unwrap() \}\n    xs.push(u)\n    1\n\}", "_r_late_fixed")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", ROW + 2, 14)
+    assert(l != "", out)
+    assert(l.contains("T := U"), out)
+}
+
+test "an annotation in a body that names a bare type parameter is checked" {
+    let out = compile("fn r[U](u: U) -> Int \{\n    let s: S[U] = S \{ v: u \}\n    1\n\}", "_r_body_ann")
+    expect_rigid(out, "U", ROW + 1, 14, ROW, 7, ": Tr")
+}
+
+test "a field, a variant payload and an alias of a type declaration are checked" {
+    expect_rigid(compile("type W2[T] \{ s: S[T] \}", "_r_field"), "T", ROW, 19, ROW, 10, ": Tr")
+    expect_rigid(compile("type V2[T] \{ A(S[T]), B \}", "_r_payload"), "T", ROW, 18, ROW, 10, ": Tr")
+    expect_rigid(compile("type A3[X] = S[X]", "_r_alias"), "X", ROW, 16, ROW, 10, ": Tr")
+}
+
+test "a bound of the outer declaration gives no other bound" {
+    let out = compile("type O2[T: Tr2] \{ s: S[T] \}", "_r_other_bound")
+    expect_rigid(out, "T", ROW, 24, ROW, 15, " + Tr")
+}
+
+test "an impl header that names a bare impl binder is checked, and its body is recovered" {
+    let out = compile("trait Q \{ fn q(self) -> Int \}\nimpl[T] Q for S[T] \{ fn q(self) -> Int \{ self.v.m() \} \}", "_r_impl")
+    expect_rigid(out, "T", ROW + 1, 17, ROW + 1, 7, ": Tr")
+}
+
+test "Self in a trait signature reports until the trait has the supertrait, with a help and no fix" {
+    let out = compile("trait Foo \{ fn g(self) -> S[Self] \}", "_r_trait_self")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", ROW, 29)
+    assert(l != "", out)
+    assert(l.contains("`Self` does not satisfy the Tr bound on type parameter T of S"), out)
+    assert(l.contains("write the bound on the trait: `trait Foo: Tr`"), out)
+    assert(!l.contains("\"fix\":"), out)
+}
+
+test "Self reports once in each trait that writes it" {
+    let out = compile("trait Foo \{ fn g(self) -> S[Self] \}\ntrait Bar \{ fn h(self) -> S[Self] \}", "_r_two_selfs")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert_eq(errors(out), 2, out)
+    assert(line_at(out, "E0306", ROW, 29) != "", out)
+    assert(line_at(out, "E0306", ROW + 1, 29) != "", out)
+}
+
+test "Self in an impl for a concrete type is that type, and each site reports" {
+    let out = compile("trait Q \{ fn q(self) -> Int \}\nimpl Q for Bad \{\n    fn q(self) -> Int \{\n        let s: S[Self] = S \{ v: self \}\n        let t: S[Self] = S \{ v: self \}\n        s.v.x + t.v.x\n    \}\n\}", "_r_impl_self")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert_eq(errors(out), 2, out)
+    for row in [ROW + 3, ROW + 4] {
+        let l = line_at(out, "E0306", row, 18)
+        assert(l != "", out)
+        assert(l.contains("`Bad` does not satisfy the Tr bound on type parameter T of S: it has no impl of Tr"), out)
+        assert(!l.contains("\"fix\":"), out)
+    }
+}
+
+test.failing(
+    "a type argument that holds a type parameter is judged through the impls that hold for it",
+    reason: "the rigid check does not yet judge a type parameter held inside another type argument",
+) {
+    let bx = "type Bx[X] \{ v: X \}\n"
+    let blanket = compile("{bx}impl[X: Tr] Tr for Bx[X] \{ fn m(self) -> Int \{ self.v.m() \} \}\nfn sb[U](s: S[Bx[U]]) -> Int \{ 1 \}", "_r_box_blanket")
+    assert_eq(count(blanket, "E0306"), 1, blanket)
+    assert_eq(errors(blanket), 1, blanket)
+    let l = line_at(blanket, "E0306", ROW + 2, 15)
+    assert(l != "", blanket)
+    assert(l.contains("`U` has no Tr bound"), blanket)
+    assert(has_fix(l, ": Tr", ROW + 2, 8), blanket)
+    let none = compile("{bx}fn sn[U](s: S[Bx[U]]) -> Int \{ 1 \}", "_r_box_none")
+    assert_eq(count(none, "E0306"), 1, none)
+    assert_eq(errors(none), 1, none)
+    let n = line_at(none, "E0306", ROW + 1, 15)
+    assert(n != "", none)
+    assert(n.contains("`Bx[U]` does not satisfy the Tr bound on type parameter T of S"), none)
+    assert(!n.contains("\"fix\":"), none)
+}
+
+test "a Display bound reports E0523, and Hash and Ord bounds report E0306" {
+    let disp = compile("type L[T: Display] \{ v: T \}\nfn dl[U](l: L[U]) -> Int \{ 1 \}", "_r_display")
+    assert_eq(count(disp, "E0523"), 1, disp)
+    assert_eq(errors(disp), 1, disp)
+    assert(line_at(disp, "E0523", ROW + 1, 15) != "", disp)
+    let hash = compile("type Bag[T: Hash] \{ s: Set[T] \}\nfn pass[U](b: Bag[U]) -> Int \{ 0 \}", "_r_hash")
+    assert_eq(count(hash, "E0306"), 1, hash)
+    assert(line_at(hash, "E0306", ROW + 1, 19) != "", hash)
+    let ord = compile("type SL[T: Ord] \{ xs: List[T] \}\nfn cnt[U](xs: SL[U]) -> Int \{ 0 \}\nfn first[U: Ord](xs: SL[U]) -> Int \{ 0 \}", "_r_ord")
+    assert_eq(count(ord, "E0306"), 1, ord)
+    assert_eq(errors(ord), 1, ord)
+    assert(line_at(ord, "E0306", ROW + 1, 18) != "", ord)
+}
+
+test "the note gives the line and column of the declared bound, as for a concrete argument" {
+    let out = compile("fn kn[U](s: S[U]) -> Int \{ 1 \}", "_r_note_place")
+    let l = line_at(out, "E0306", ROW, 15)
+    assert(l != "", out)
+    assert(l.contains("`S` declares `T: Tr` at "), out)
+    assert(l.contains(".bl:5:8"), out)
+}
+
+test "a binder bounded in an impl where clause is recovered after the report" {
+    let out = compile("trait Q \{ fn q(self) -> Int \}\ntype Box[X] \{ x: X \}\nimpl[X] Q for Box[X] where X: Tr2 \{\n    fn q(self) -> Int \{\n        let s: S[X] = S \{ v: self.x \}\n        s.v.m() + self.x.n()\n    \}\n\}", "_r_where_recover")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    assert(line_at(out, "E0306", ROW + 4, 18) != "", out)
+}
+
+test "a literal settled late keeps its note and label when it takes the place of a later report" {
+    let out = compile("fn nt[X: Tr](x: X) -> Int \{ x.m() \}\nfn kl2[U](u: U) -> Int \{\n    let mut xs = []\n    let _s = S \{ v: xs.get(0).unwrap() \}\n    xs.push(u)\n    nt(u)\n\}", "_r_late_moved")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    let l = line_at(out, "E0306", ROW + 3, 14)
+    assert(l != "", out)
+    assert(l.contains("T := U"), out)
+    assert(l.contains("`T` is fixed by this field"), out)
+}
+
+test "the Self help writes the trait's type parameters and keeps its supertraits" {
+    let out = compile("trait Q[A]: Tr3 \{ fn g(self, a: A) -> S[Self] \}", "_r_self_tparams")
+    assert_eq(count(out, "E0306"), 1, out)
+    assert_eq(errors(out), 1, out)
+    assert(out.contains("write the bound on the trait: `trait Q[A]: Tr3 + Tr`"), out)
+}
+
+test "the Self help for a Display bound keeps the trait's supertraits" {
+    let out = compile("type L[T: Display] \{ v: T \}\ntrait Q: Tr3 \{ fn g(self) -> L[Self] \}", "_r_self_display")
+    assert_eq(count(out, "E0523"), 1, out)
+    assert_eq(errors(out), 1, out)
+    assert(out.contains("`trait Q: Tr3 + Display`"), out)
+}
+
+test "Self reports once in each of two traits of the same name in two modules" {
+    let helper = "pub trait Tr \{ fn m(self) -> Int \}\npub type S[T: Tr] \{ v: T \}\npub trait Q \{ fn g(self) -> S[Self] \}\n"
+    let entry = "import hq\nimport hq.\{Tr, S\}\ntrait Tr3 \{ fn z(self) -> Int \}\ntrait Q: Tr3 \{ fn h(self) -> S[Self] \}\n{MAIN}"
+    let out = compile_xmod_capture(entry, "hq", helper, "r_self_two_modules")
+    assert_eq(count(out, "E0306"), 2, out)
+    assert_eq(errors(out), 2, out)
+    assert(out.contains("write the bound on the trait: `trait Q: Tr`"), out)
+    assert(out.contains("write the bound on the trait: `trait Q: Tr3 + Tr`"), out)
+}
