@@ -1705,29 +1705,56 @@ fn tc_type_satisfies_trait(tname: Str, sname: Str, impls_sl: Int) -> Int {
         if tc_type_writes_trait_method(tname, "clone", "Clone") { return 1 }
         return 0
     }
+    if tc_decl_derives(td, sname) != 0 { return 1 }
     // Arithmetic traits are sealed to numerics; a user type can never satisfy one.
     if is_arith_trait_name(sname) != 0 { return 0 }
     tc_impl_exists(impls_sl, sname, tname)
 }
 
-// The help when impl `im` of `trait_name` cannot show its supertrait `sname` under its own
-// bounds: the binders and `where` items it writes, and their supertraits (sections/03_types.md
-// §3.6). Empty unless the impls of `sname` give a definite no; a trait judged by name is left to
-// tc_type_satisfies_trait.
-fn tc_impl_super_shown(im: Int, trait_name: Str, sname: Str) -> Str ! TypeCheck.Resolve, Diag.Report {
+// A bound that an impl must write on its type parameter `tv` to show a supertrait.
+type SuperBinderMiss { tv: Int, tr: Str }
+
+// What impl `im` lacks to show a supertrait under its own bounds. `misses` are the bounds to
+// write on its type parameters. Else `help` is non-empty when no bound on a type parameter
+// would show it. Both empty when the impl shows it. `notes` say why; `derived_at` is the
+// `@derive` argument that gives the supertrait impl, or -1.
+type SuperShown { misses: List[SuperBinderMiss], help: Str, notes: List[Str], derived_at: Int }
+
+fn tc_super_shown_none() -> SuperShown {
+    SuperShown { misses: [], help: "", notes: [], derived_at: -1 }
+}
+
+// Judges whether impl `im` of `trait_name` shows its supertrait `sname` under its own bounds:
+// the binders and `where` items it writes, and their supertraits (sections/03_types.md §3.6).
+// A trait with a need rule (Eq, Ord, Hash, Clone, ...) is judged by that rule, which also
+// reads a derived impl's bounds; any other trait by its impls.
+fn tc_impl_super_shown(im: Int, trait_name: Str, sname: Str) -> SuperShown ! TypeCheck.Resolve, Diag.Report {
     let tr = tc_trait_node_idx.get(trait_name) ?? -1
     let sup = if tr >= 0 { node_supertraits(tr) } else { -1 }
     let recv = tc_impl_recv_tids.get(im) ?? -1
-    if sup == -1 || recv < 0 { return "" }
-    let tparams_sl = node_type_params(tr)
-    let mut binds = tc_trait_tparam_binds(tparams_sl, tc_impl_trait_args(im))
-    binds.insert("Self", recv)
-    binds.insert(tc_binder_key(SELF_BINDER_NODE, "Self"), recv)
+    if recv < 0 { return tc_super_shown_none() }
     let binders_sl = node_impl_binders(im)
     let where_sl = node_impl_where_bounds(im)
     tc_push_tparam_scope(binders_sl)
     tc_push_where_frames(where_sl)
-    let mut why = ""
+    let shown = if tc_trait_has_need_rule(sname) && tc_trait_is_compiler_known(sname) {
+        tc_super_need_shown(recv, sname)
+    } else if sup == -1 {
+        tc_super_shown_none()
+    } else {
+        tc_super_impls_shown(im, tr, sup, recv, sname)
+    }
+    tc_pop_arith_frames(where_sl)
+    tc_pop_tparam_scope(binders_sl)
+    shown
+}
+
+fn tc_super_impls_shown(im: Int, tr: Int, sup: Int, recv: Int, sname: Str) -> SuperShown ! TypeCheck.Resolve, Diag.Report {
+    let mut shown = tc_super_shown_none()
+    let tparams_sl = node_type_params(tr)
+    let mut binds = tc_trait_tparam_binds(tparams_sl, tc_impl_trait_args(im))
+    binds.insert("Self", recv)
+    binds.insert(tc_binder_key(SELF_BINDER_NODE, "Self"), recv)
     for i in 0..sublist_length(sup) {
         let b = sublist_get(sup, i)
         if tc_bound_trait(b) != sname { continue }
@@ -1738,25 +1765,24 @@ fn tc_impl_super_shown(im: Int, trait_name: Str, sname: Str) -> Str ! TypeCheck.
         if !tc_trait_judged_by_impls(at.trait_name, tc_trait_node_idx.get(at.trait_name) ?? -1) { continue }
         match tc_bound_holds(at, recv, true) {
             No(m) => {
-                let shown = tc_trait_shown(sname)
+                let s = tc_trait_shown(sname)
                 let r = type_to_str(recv)
-                why = if !tc_bound_miss_blocked(m) { "write `impl {shown} for {r}`" } else if tc_tid_holds_typevar(recv) { "the impl of {shown} for {r} needs a bound that this impl does not write; write it on this impl too" } else { "a bound on the impl of {shown} for {r} does not hold at {r}" }
+                shown.help = if !tc_bound_miss_blocked(m) { "write `impl {s} for {r}`" } else if tc_tid_holds_typevar(recv) { "the impl of {s} for {r} needs a bound that this impl does not write; write it on this impl too" } else { "a bound on the impl of {s} for {r} does not hold at {r}" }
                 break
             }
             _ => {}
         }
-        why = tc_super_impl_binder_miss(recv, sname)
-        if why != "" { break }
+        shown = tc_super_impl_binder_miss(recv, sname)
+        if shown.misses.len() > 0 { break }
     }
-    tc_pop_arith_frames(where_sl)
-    tc_pop_tparam_scope(binders_sl)
-    why
+    shown
 }
 
 // The impls of `sname` judge a bound on their binders only at a concrete type, so at a type
 // parameter of the impl being checked, its own bounds must hold each such bound, as at a use
-// in a body (tc_rigid_typevar_misses_bounds). Names the first bound not held, else empty.
-fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> Str ! TypeCheck.Resolve, Diag.Report {
+// in a body (tc_rigid_typevar_misses_bounds). Gives each bound not held.
+fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Resolve, Diag.Report {
+    let mut shown = tc_super_shown_none()
     for im in tc_impl_recv_tids.keys() {
         if tc_impl_trait_id(im) != sname { continue }
         let binders = node_impl_binders(im)
@@ -1770,17 +1796,249 @@ fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> Str ! TypeCheck.Resolve, 
             if c.arg < 0 { continue }
             let tid = tc_resolve(c.arg)
             if tc_typevar_binds_here(tid) == 0 { continue }
-            let missed = tc_first_unheld_bound(tid, c.carrier, tc_typevar_held_traits(tid), binders, -1, binds)
-            if missed >= 0 { return "the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(tc_bound_trait(missed))}`; write that bound on this impl too" }
+            let mut held = tc_typevar_held_traits(tid)
+            let mut missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
+            while missed >= 0 {
+                let t = tc_bound_trait(missed)
+                shown.misses.push(SuperBinderMiss { tv: tid, tr: t })
+                shown.notes.push("the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(t)}`")
+                held = tc_pipe_add(held, t)
+                missed = tc_first_unheld_bound(tid, c.carrier, held, binders, -1, binds)
+            }
+        }
+        if shown.misses.len() > 0 { return shown }
+    }
+    shown
+}
+
+// The need rule of `sname` at the receiver, under the impl's own bounds (the caller pushes
+// them). Each type parameter the need ends at gets the trait it lacks, and the walk goes on as
+// if the impl wrote it, so one report names every missing bound. A need that ends at a type
+// that is not a type parameter of the impl gets the help that the use of a type would get.
+fn tc_super_need_shown(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Resolve, Diag.Report {
+    let mut shown = tc_super_shown_none()
+    while shown.misses.len() < 64 {
+        let path = tc_trait_need(recv, sname, [])
+        if path.len() == 0 { break }
+        let leaf = tc_resolve(path.get(path.len() - 1).unwrap())
+        let ask = tc_need_fix_trait(path, sname)
+        for n in tc_trait_need_notes(path, sname) {
+            if !shown.notes.contains(n) { shown.notes.push(n) }
+        }
+        if tc_typevar_binds_here(leaf) == 0 {
+            if shown.misses.len() == 0 {
+                shown.help = tc_trait_need_fixes(leaf, ask).join("\n")
+                if shown.help == "" { shown.help = "`{type_to_str(leaf)}` does not implement `{ask.text}`" }
+            }
+            break
+        }
+        let mut repeat = false
+        for m in shown.misses {
+            if m.tv == leaf && m.tr == ask.tr { repeat = true }
+        }
+        if repeat { break }
+        shown.misses.push(SuperBinderMiss { tv: leaf, tr: ask.tr })
+        let traits = tc_pipe_merge(tc_typevar_held_traits(leaf), tc_trait_guarantee_set(ask.tr))
+        tc_tp_frames.push(TpFrame { name: type_to_str(leaf), binder: tc_tid_binder(leaf), bounds_node: NO_BINDER_NODE, traits: traits, methods: "|" })
+    }
+    // Each miss pushed one frame.
+    for _ in 0..shown.misses.len() { let _ = tc_tp_frames.pop() }
+    if shown.misses.len() > 0 || shown.help != "" { shown.derived_at = tc_super_derive_arg(recv, sname) }
+    shown
+}
+
+// The `@derive` argument that gives the receiver's head its impl of `sname`, or -1 when the
+// head writes one or derives none.
+fn tc_super_derive_arg(recv: Int, sname: Str) -> Int ! TypeCheck.Resolve {
+    let k = type_kind(recv)
+    if k != TyKind.Struct && k != TyKind.Enum { return -1 }
+    let base = if k == TyKind.Struct { tc_struct_base_tid(recv) } else { tc_enum_base_tid(recv) }
+    let bname = strip_module_qualifier(tc_type_name(base))
+    if tc_type_writes_trait_method(bname, tc_trait_method(sname), sname) { return -1 }
+    for a in tc_decl_derive_args(tc_type_decl_nodes.get(bname) ?? -1) {
+        if tc_derive_obliges(tc_derive_arg_trait(a), sname) != 0 { return a }
+    }
+    -1
+}
+
+// The E0911 report on impl `im` (sections/03_types.md §3.6, ERROR_CATALOG.md).
+fn tc_report_super_unshown(im: Int, trait_name: Str, sname: Str, recv_s: Str, shown: SuperShown) ! TypeCheck.Resolve, Diag.Report {
+    let t = tc_trait_shown(trait_name)
+    let s = tc_trait_shown(sname)
+    let msg = "impl {t} for {recv_s} requires {recv_s} to also implement supertrait `{s}` (trait {t}: {s})"
+    let mut notes = shown.notes
+    if shown.derived_at >= 0 {
+        let a = shown.derived_at
+        let listed = tc_derive_arg_trait(a)
+        let how = if listed == sname { "" } else { " (`{tc_trait_shown(listed)}` gives `{s}`)" }
+        notes.push("the impl of `{s}` comes from `@derive({node_name(a)})` at {diag_file_for_node(a)}:{node_line(a)}:{node_col(a)}{how}")
+    }
+    let binders_sl = node_impl_binders(im)
+    let adds = tc_super_adds(binders_sl, shown.misses)
+    if adds.len() == 0 {
+        tc_report_at_impl_trait_ref(im, msg, shown.help, notes)
+        return
+    }
+    let where_sl = node_impl_where_bounds(im)
+    let mut binder_parts: List[Str] = []
+    let mut where_parts: List[Str] = []
+    let mut edits: List[BoundEdit] = []
+    for bi in 0..sublist_length(binders_sl) {
+        let tp = sublist_get(binders_sl, bi)
+        let name = node_name(tp)
+        let mut written = tc_bounds_written(tp)
+        let mut add = ""
+        for a in adds {
+            if a.tp == tp { add = a.add }
+        }
+        // A type parameter bounded only in a `where` item takes the bound there, in the form it already uses.
+        let wc = if add != "" && written.len() == 0 { tc_where_item_on(where_sl, name) } else { -1 }
+        let edit = if wc >= 0 { tc_bound_carrier_edit(wc, add, false) } else if add != "" { tc_bound_carrier_edit(tp, add, true) } else { None }
+        match edit {
+            Some(e) => edits.push(e)
+            None => {}
+        }
+        if wc >= 0 {
+            let mut wwritten = tc_bounds_written(wc)
+            wwritten.push(add)
+            where_parts.push("{name}: {wwritten.join(" + ")}")
+        } else if add != "" {
+            written.push(add)
+        }
+        binder_parts.push(if written.len() == 0 { name } else { "{name}: {written.join(" + ")}" })
+    }
+    let mut help_parts: List[Str] = []
+    if where_parts.len() < adds.len() { help_parts.push("`impl[{binder_parts.join(", ")}] {tc_impl_trait_ref_shown(im, trait_name)} for {recv_s}`") }
+    if where_parts.len() > 0 { help_parts.push("`where {where_parts.join(", ")}`") }
+    let before = diag_entry_count()
+    let primary = adds.get(0).unwrap().tp
+    let label = "`{recv_s}` is `{s}` only where `{node_name(primary)}: {adds.get(0).unwrap().add}`"
+    diag_error_span_label_at_notes("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, msg, im, node_line(primary), node_col(primary), node_col(primary) + node_name(primary).byte_len(), label, "add the bound: {help_parts.join(" and ")}", notes)
+    if diag_entry_count() == before { return }
+    for a in adds {
+        if a.tp == primary || node_line(a.tp) != node_line(primary) { continue }
+        diag_add_label_since(before, node_line(a.tp), node_col(a.tp), node_col(a.tp) + node_name(a.tp).byte_len(), "`{recv_s}` is `{s}` only where `{node_name(a.tp)}: {a.add}`")
+    }
+    tc_attach_super_fix(adds, edits)
+    // A use in the impl's own body that needs one of these bounds is the same fault, with the same fix.
+    for m in shown.misses {
+        let binder = tc_tid_binder(m.tv)
+        for a in adds {
+            if a.tp == binder { tc_calls.body_obligations_reported.insert("{binder}|{tc_trait_shown(m.tr)}") }
         }
     }
-    ""
+}
+
+// One type parameter of an impl that lacks bounds to show a supertrait, and those bounds as a
+// bound list writes them: `Eq + Display`.
+type SuperAdd { tp: Int, add: Str }
+
+// The type parameters of `binders_sl` that `misses` name, in the order the impl writes them.
+fn tc_super_adds(binders_sl: Int, misses: List[SuperBinderMiss]) -> List[SuperAdd] {
+    let mut adds: List[SuperAdd] = []
+    let n = if binders_sl == -1 { 0 } else { sublist_length(binders_sl) }
+    for bi in 0..n {
+        let tp = sublist_get(binders_sl, bi)
+        let mut want: List[Str] = []
+        for m in misses {
+            let shown = tc_trait_shown(m.tr)
+            if tc_tid_binder(m.tv) == tp && !want.contains(shown) { want.push(shown) }
+        }
+        if want.len() > 0 { adds.push(SuperAdd { tp: tp, add: want.join(" + ") }) }
+    }
+    adds
+}
+
+// The machine fix of an E0911: every edit, or none, since a fix that leaves a bound out is no
+// fix. A type parameter takes one machine fix across all reports (tc_attach_bound_fix).
+fn tc_attach_super_fix(adds: List[SuperAdd], edits: List[BoundEdit]) {
+    if edits.len() != adds.len() { return }
+    for a in adds {
+        if tc_calls.bound_fix_binders.contains(a.tp) { return }
+    }
+    for a in adds { tc_calls.bound_fix_binders.insert(a.tp) }
+    let first = edits.get(0).unwrap()
+    diag_set_last_fix_at("add the bound", first.text, first.line, first.col, first.line, first.col)
+    for ei in 1..edits.len() {
+        let e = edits.get(ei).unwrap()
+        diag_add_last_fix_edit(e.line, e.col, e.line, e.col, e.text)
+    }
+}
+
+// Each bound of `carrier` (a binder or a `where` item) as its declaration writes it.
+fn tc_bounds_written(carrier: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    let bounds = node_elements(carrier)
+    let n = if bounds == -1 { 0 } else { sublist_length(bounds) }
+    for i in 0..n { out.push(tc_bound_written(sublist_get(bounds, i))) }
+    out
+}
+
+// The `where` item of `where_sl` on the type parameter `name`, or -1.
+fn tc_where_item_on(where_sl: Int, name: Str) -> Int {
+    let n = if where_sl == -1 { 0 } else { sublist_length(where_sl) }
+    for i in 0..n {
+        let wc = sublist_get(where_sl, i)
+        if tc_where_key(wc) == name && node_name(wc) == name { return wc }
+    }
+    -1
+}
+
+// The trait an impl names, with its arguments: `Ord`, or `Conv[Int]`.
+fn tc_impl_trait_ref_shown(im: Int, trait_name: Str) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let args = tc_impl_trait_args(im)
+    if args.len() == 0 { return tc_trait_shown(trait_name) }
+    let mut parts: List[Str] = []
+    for a in args { parts.push(type_to_str(a)) }
+    "{tc_trait_shown(trait_name)}[{parts.join(", ")}]"
+}
+
+// E0911 with its caret on the trait an impl names, for a fault no bound on a type parameter
+// of the impl repairs (ERROR_CATALOG.md). The whole impl when the line does not hold the
+// header as parsed.
+fn tc_report_at_impl_trait_ref(im: Int, msg: Str, help: Str, notes: List[Str]) ! Diag.Report {
+    let line = node_line(im)
+    let src = diag_source_line(diag_file_for_node(im), line)
+    let mut i = node_col(im) - 1
+    let ok = i >= 0 && i + 4 <= src.byte_len() && src.byte_slice(i, i + 4) == "impl"
+    if ok {
+        i = i + 4
+        if i < src.byte_len() && src.byte_at(i).to_int() == 91 {
+            let mut depth = 0
+            while i < src.byte_len() {
+                let c = src.byte_at(i).to_int()
+                if c == 91 { depth = depth + 1 }
+                if c == 93 {
+                    depth = depth - 1
+                    if depth == 0 {
+                        i = i + 1
+                        break
+                    }
+                }
+                i = i + 1
+            }
+        }
+        while i < src.byte_len() && tc_is_blank_byte(src.byte_at(i).to_int()) { i = i + 1 }
+        let start = i
+        let mut depth = 0
+        while i < src.byte_len() {
+            let c = src.byte_at(i).to_int()
+            if c == 91 { depth = depth + 1 }
+            if c == 93 { depth = depth - 1 }
+            if tc_is_blank_byte(c) && depth == 0 { break }
+            i = i + 1
+        }
+        if i > start {
+            diag_error_span_at_notes("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, msg, im, line, start + 1, i + 1, help, notes)
+            return
+        }
+    }
+    diag_error_at_notes("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, msg, im, help, notes)
 }
 
 // Is `sname` a trait the compiler can auto-derive? Steers the E0911 fix hint.
 fn tc_is_derivable_trait(sname: Str) -> Int {
-    if sname == "Eq" || sname == "Ord" || sname == "Hash" || sname == "Clone" { return 1 }
-    0
+    if tc_derive_names().contains(sname) && tc_trait_is_compiler_known(sname) { 1 } else { 0 }
 }
 
 // Can `.{method}()` resolve on a KNOWN struct/enum type `tname`?
@@ -4262,6 +4520,8 @@ type CallFacts {
     // The obligations of a generic body that no bound proves, by binder node and trait: one
     // report each, at the first occurrence.
     body_obligations_reported: Set[Str]
+    // "{binder}|{trait}" for each bound an E0911 report asked an impl to write. A use in the
+    // impl's own body that needs that bound is the same fault, so it gets no report of its own.
     // Each template literal a callee's open `Template[C]` gave a context metavar, as that
     // metavar and the literal, at the same index: an unsolved context is reported at the
     // literal (§3b.5).
@@ -6016,6 +6276,8 @@ fn tc_report_held_misses_bound(tid: Int, carrier: Int, bnode: Int, shown: Str, d
         tc_report_missing_display(at, tid, tid, if by_impl { "" } else { tc_bound_sink_name(decl) }, dnotes)
         return
     }
+    // An E0911 on the impl around this body names the bound already.
+    if tc_calls.body_obligations_reported.contains("{tc_tid_binder(tid)}|{tc_trait_shown(tc_bound_trait(bnode))}") { return }
     let callee = if by_impl { tc_bound_writer_suffix(decl) } else if decl >= 0 { " of {tc_decl_shown_name(decl)}" } else { "" }
     let t = type_to_str(tid)
     let help = tc_add_bound_help(tid, t, shown, help_add, "pass it to a function that needs {shown}")
@@ -17161,10 +17423,11 @@ fn arith_backing_method(op: Str, is_unary: Int) -> Str {
 // parameter reports the missing bound (E0300). Fails open only when the name is not an
 // active type parameter (unmodeled builtin lowered to a typevar) — matching the
 // arithmetic check (reject_non_numeric_arith_operand).
-fn reject_unlicensed_comparison(op: Str, tid: Int, node: Int) ! TypeCheck.Report, Diag.Report {
-    if type_kind(resolve_alias_tid(tid)) != TyKind.Typevar { return }
+fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) ! TypeCheck.Report, Diag.Report {
+    let tid = resolve_alias_tid(tc_resolve(tid0))
+    if type_kind(tid) != TyKind.Typevar { return }
     let name = type_to_str(tid)
-    let traits = tc_tparam_bound_traits(name)
+    let traits = if name == "Self" { tc_tparam_bound_traits(name) } else { tc_typevar_bound_set(tid) }
     if traits == "" { return }
     let relational = if op == "==" || op == "!=" { 0 } else { 1 }
     if relational != 0 {
@@ -19600,33 +19863,54 @@ type BoundEdit { line: Int, col: Int, text: Str }
 // the last bound of a bounded one. None when its line does not hold the binder as parsed, such as
 // a bound list that goes on to the next line.
 fn tc_bound_edit(tp: Int, bound: Str) -> Option[BoundEdit] {
-    if tp < 0 { return None }
-    let name = node_name(tp)
-    let line = node_line(tp)
-    let col = node_col(tp)
-    let src = diag_source_line(diag_file_for_node(tp), line)
+    tc_bound_carrier_edit(tp, bound, true)
+}
+
+// The edit that writes `bound` on `carrier`: a binder when `in_binder`, else a `where` item, which
+// must already have a bound list. None when its line does not hold the carrier as parsed.
+fn tc_bound_carrier_edit(carrier: Int, bound: Str, in_binder: Bool) -> Option[BoundEdit] {
+    if carrier < 0 { return None }
+    let name = node_name(carrier)
+    let line = node_line(carrier)
+    let col = node_col(carrier)
+    let src = diag_source_line(diag_file_for_node(carrier), line)
     let name_end = col - 1 + name.byte_len()
     if col < 1 || name_end > src.byte_len() || src.byte_slice(col - 1, name_end) != name { return None }
     let mut i = name_end
-    while i < src.byte_len() && src.byte_at(i).to_int() == 32 { i = i + 1 }
-    if i >= src.byte_len() || src.byte_at(i).to_int() != 58 { return Some(BoundEdit { line: line, col: name_end + 1, text: ": {bound}" }) }
-    // The bound list ends at a `,` or the closing `]` of the binder list, outside any brackets
-    // of a bound's own arguments.
+    while i < src.byte_len() && tc_is_blank_byte(src.byte_at(i).to_int()) { i = i + 1 }
+    if i >= src.byte_len() || src.byte_at(i).to_int() != 58 {
+        if in_binder { return Some(BoundEdit { line: line, col: name_end + 1, text: ": {bound}" }) }
+        return None
+    }
+    let last = tc_bound_list_end(src, i + 1, in_binder)
+    if last < 0 { return None }
+    Some(BoundEdit { line: line, col: last + 1, text: " + {bound}" })
+}
+
+// The byte offset just past the last bound of the bound list that starts at `from`, outside any
+// brackets of a bound's own arguments. A binder's list ends at a `,` or the `]` of the binder
+// list, and -1 when the line ends first. A `where` item ends at a `,`, the `{` of the impl body,
+// a `//` comment or the end of the line.
+fn tc_bound_list_end(src: Str, from: Int, in_binder: Bool) -> Int {
     let mut depth = 0
-    let mut last = i + 1
-    i = i + 1
+    let mut last = from
+    let mut i = from
     while i < src.byte_len() {
         let c = src.byte_at(i).to_int()
+        if depth == 0 && c == 44 { return last }
+        if in_binder && depth == 0 && (c == 93 || c == 41) { return last }
+        if !in_binder && depth == 0 && c == 123 { return last }
+        if !in_binder && c == 47 && i + 1 < src.byte_len() && src.byte_at(i + 1).to_int() == 47 { return last }
         if c == 91 || c == 40 { depth = depth + 1 }
-        if c == 93 || c == 41 {
-            if depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + {bound}" }) }
-            depth = depth - 1
-        }
-        if c == 44 && depth == 0 { return Some(BoundEdit { line: line, col: last + 1, text: " + {bound}" }) }
-        if c != 32 { last = i + 1 }
+        if c == 93 || c == 41 { depth = depth - 1 }
+        if !tc_is_blank_byte(c) { last = i + 1 }
         i = i + 1
     }
-    None
+    if in_binder { -1 } else { last }
+}
+
+fn tc_is_blank_byte(c: Int) -> Bool {
+    c == 32 || c == 9
 }
 
 // Whether node `n` is written inside the body being checked, so a type it names is a body use
@@ -20244,10 +20528,20 @@ fn tc_hash_fact_by_bounds(tid: Int) -> Int {
     fact
 }
 
+// The traits a type parameter has from its bounds. By binder when it binds here, as a `where`
+// frame shadows the binder's frame of the same name; else by name. "" when no active type
+// parameter has the name.
+fn tc_typevar_bound_set(tid0: Int) -> Str {
+    // A solved variable names its solution only once resolved, and the held traits read the binder from it.
+    let tid = tc_resolve(tid0)
+    if tc_typevar_binds_here(tid) != 0 { return tc_typevar_held_traits(tid) }
+    tc_tparam_bound_traits(type_to_str(tid))
+}
+
 fn tc_typevar_hash_fact(tid: Int) -> Int {
     if !tc_calls.hash_by_bounds { return 0 }
     // "" is a name that is not an active type parameter, so its bounds say nothing.
-    let traits = tc_tparam_bound_traits(type_to_str(tid))
+    let traits = tc_typevar_bound_set(tid)
     if traits == "" { return 0 }
     if tc_pipe_has(traits, "Hash") != 0 { 1 } else { -1 }
 }
@@ -25957,6 +26251,8 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                 if ci == supers.byte_len() || supers.byte_at(ci) == 124 {
                     if ci > seg_start {
                         let sname = supers.byte_slice(seg_start, ci)
+                        let recv = tc_impl_recv_tids.get(im) ?? -1
+                        let recv_s = if recv >= 0 { type_to_str(recv) } else { impl_type }
                         if tc_type_satisfies_trait(impl_type, sname, impls_sl) == 0 {
                             let fix = if is_arith_trait_name(sname) != 0 {
                                 "{tc_trait_shown(sname)} is a sealed arithmetic trait — only built-in numeric types implement it, so no user type can satisfy `{tc_trait_shown(trait_name)}: {tc_trait_shown(sname)}`; implement `{tc_trait_shown(trait_name)}` only for a numeric type, or drop the `: {tc_trait_shown(sname)}` supertrait if `{tc_trait_shown(trait_name)}` does not need it"
@@ -25965,12 +26261,10 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                             } else {
                                 "add `impl {tc_trait_shown(sname)} for {impl_type}`"
                             }
-                            diag_error_at("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, "impl {tc_trait_shown(trait_name)} for {impl_type} requires {impl_type} to also implement supertrait `{tc_trait_shown(sname)}` (trait {tc_trait_shown(trait_name)}: {tc_trait_shown(sname)})", im, fix)
+                            tc_report_super_unshown(im, trait_name, sname, recv_s, SuperShown { misses: [], help: fix, notes: [], derived_at: -1 })
                         } else {
-                            let shown_super = tc_impl_super_shown(im, trait_name, sname)
-                            if shown_super != "" {
-                                diag_error_at("MissingSupertraitImpl", MISSING_SUPERTRAIT_IMPL, "impl {tc_trait_shown(trait_name)} for {impl_type} requires {impl_type} to also implement supertrait `{tc_trait_shown(sname)}` (trait {tc_trait_shown(trait_name)}: {tc_trait_shown(sname)})", im, shown_super)
-                            }
+                            let shown = tc_impl_super_shown(im, trait_name, sname)
+                            if shown.misses.len() > 0 || shown.help != "" { tc_report_super_unshown(im, trait_name, sname, recv_s, shown) }
                         }
                     }
                     seg_start = ci + 1
@@ -42258,6 +42552,11 @@ fn tc_hash_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     if (k == TyKind.Struct || k == TyKind.Enum) && tc_tid_base_derives(tid, "Hash") {
         return tc_derived_need_through_fields(tid, "Hash", visiting)
     }
+    // A written impl that does not hold here lacks a bound at an argument, which the chain names.
+    if k == TyKind.Struct || k == TyKind.Enum {
+        let base = if k == TyKind.Struct { tc_struct_base_tid(tid) } else { tc_enum_base_tid(tid) }
+        return tc_hand_impl_need(tid, base, "Hash", "hash", visiting) ?? [tid]
+    }
     if k != TyKind.Tuple { return [tid] }
     for p in tc_tuple_elem_tids(tid) {
         let need = tc_hash_need(p, visiting)
@@ -43593,7 +43892,7 @@ fn tc_eq_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     if k == TyKind.Typevar {
         // "" is a name that is not an active type parameter (a builtin lowered to a
         // typevar); it passes, as reject_unlicensed_comparison lets it pass.
-        let traits = tc_tparam_bound_traits(type_to_str(tid))
+        let traits = tc_typevar_bound_set(tid)
         if traits == "" || tc_pipe_has(traits, "Eq") != 0 || tc_pipe_has(traits, "Ord") != 0 { return [] }
         return [tid]
     }
@@ -44138,7 +44437,7 @@ fn tc_ord_need(tid0: Int, visiting: List[Int]) -> List[Int] {
     }
     if k == TyKind.Typevar {
         // "" is a name that is not an active type parameter; it passes, as in tc_eq_need.
-        let traits = tc_tparam_bound_traits(type_to_str(tid))
+        let traits = tc_typevar_bound_set(tid)
         if traits == "" || tc_pipe_has(traits, "Ord") != 0 { return [] }
         return [tid]
     }
@@ -49775,13 +50074,7 @@ fn tc_report_body_obligation(tv: Int, shown: Str, node: Int, msg: Str, help: Str
 // with `shown` added, on the impl when the impl binds `tv` (sections/03_types.md §3.6).
 fn tc_add_to_binder_help(tv: Int, shown: Str) -> Str {
     let binder = tc_tid_binder(tv)
-    let mut parts: List[Str] = []
-    let bounds = if binder >= 0 { node_elements(binder) } else { -1 }
-    let mut i = 0
-    while bounds != -1 && i < sublist_length(bounds) {
-        parts.push(tc_bound_written(sublist_get(bounds, i)))
-        i = i + 1
-    }
+    let mut parts = if binder >= 0 { tc_bounds_written(binder) } else { [] }
     parts.push(shown)
     let list = "[{type_to_str(tv)}: {parts.join(" + ")}]"
     if tc_binder_of_impl(binder) { return "write `impl{list}`" }

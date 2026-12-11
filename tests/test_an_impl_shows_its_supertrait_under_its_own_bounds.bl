@@ -1,0 +1,303 @@
+// An impl proves each supertrait under its own bounds: its binder bounds, its `where` items and
+// their supertraits, and no bound it does not write (sections/03_types.md §3.6). Else it is
+// MissingSupertraitImpl (E0911), with the caret on the type parameter that lacks the bound and a
+// fix that writes only that bound, in the form the impl already uses (ERROR_CATALOG.md).
+//
+// The caret stays on the type parameter in `impl[...]` also when the fix goes to a `where` item.
+// When two type parameters lack a bound, the first one the impl writes takes the caret, the
+// other takes a label, and the one fix writes both bounds.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_impl_shows_its_supertrait_under_its_own_bounds"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl is refused with exactly one error, E0911, at `at`, and the output has each of `says`.
+fn expect_e0911(name: Str, src: Str, at: Str, says: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[MissingSupertraitImpl]") { problems.push("{name}: want error[MissingSupertraitImpl]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    for s in says {
+        if !out.contains(s) { problems.push("{name}: want the text `{s}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// The JSON report of `name`.bl has each of `has` and none of `lacks`.
+fn expect_json(name: Str, has: List[Str], lacks: List[Str]) -> Str ! Process.Spawn {
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    for s in has {
+        if !out.contains(s) { problems.push("{name}: want the JSON to have `{s}`") }
+    }
+    for s in lacks {
+        if out.contains(s) { problems.push("{name}: want the JSON to lack `{s}`") }
+    }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `blink fix` on `name`.bl writes `line`, and the file then checks clean.
+fn expect_fixed(name: Str, line: Str) -> Str ! FS.Read, Process.Spawn {
+    let _ = sh("cd {DIR} && cp {name}.bl fixed_{name}.bl")
+    let _ = blink_in_dir("fix fixed_{name}.bl")
+    let fixed = fs.read("{DIR}/fixed_{name}.bl").unwrap()
+    if !fixed.contains(line) { return "{name}: want the fix to write `{line}`, got\n{fixed}" }
+    let r = blink_in_dir("check fixed_{name}.bl")
+    if r.end != ChildEnd.Exited(0) { return "{name}: want the fixed file to check clean, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+// `blink fix` on `name`.bl writes `line` and no bound list with two colons, such as `[T: A: B]`.
+fn expect_one_fix(name: Str, src: Str, line: Str) -> Str ! FS.Write, FS.Read, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let _ = sh("cd {DIR} && cp {name}.bl fixed_{name}.bl")
+    let _ = blink_in_dir("fix fixed_{name}.bl")
+    let fixed = fs.read("{DIR}/fixed_{name}.bl").unwrap()
+    if !fixed.contains(line) { return "{name}: want the fix to write `{line}`, got\n{fixed}" }
+    for l in fixed.split("\n") {
+        if l.starts_with("impl[") {
+            let head = l.split("]").get(0).unwrap()
+            if head.split(":").len() > head.split(",").len() + 1 { return "{name}: want one bound list per binder, got `{l}`" }
+        }
+    }
+    ""
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+let H_SRC = "type H[T] \{ v: T }\n"
+let H_EQ = "impl[T: Eq] Eq for H[T] \{ fn eq(self, o: H[T]) -> Bool \{ self.v == o.v } }\n"
+let H_CMP = "\{ fn cmp(self, o: H[T]) -> Ordering \{ if self.v == o.v \{ Ordering.Equal } else \{ Ordering.Less } } }\n"
+let H_MAIN = "fn main() \{ io.println(if H \{ v: 1 }.cmp(H \{ v: 1 }) == Ordering.Equal \{ \"Equal\" } else \{ \"other\" }) }\n"
+
+test "an impl of Ord whose binder lacks Eq is refused beside a written Eq that needs it" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{H_SRC}{H_EQ}impl[T] Ord for H[T] {H_CMP}{H_MAIN}"
+    report([
+        expect_e0911("ord_binder_lacks_eq", src, "3:6", ["impl Ord for H[T] requires H[T] to also implement supertrait `Eq` (trait Ord: Eq)", "`H[T]` is `Eq` only where `T: Eq`", "help: add the bound: `impl[T: Eq] Ord for H[T]`"]),
+        expect_json("ord_binder_lacks_eq", ["\"action\":\"add the bound\",\"text\":\": Eq\",\"span\":\{\"file\":\"ord_binder_lacks_eq.bl\",\"line\":3,\"col\":7,"], []),
+        expect_fixed("ord_binder_lacks_eq", "impl[T: Eq] Ord for H[T]"),
+    ])
+}
+
+test "an impl of Ord whose binder has Eq or Ord shows Eq" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_runs("ord_binder_has_eq", "{H_SRC}{H_EQ}impl[T: Eq] Ord for H[T] {H_CMP}{H_MAIN}", "Equal"),
+        expect_runs("ord_binder_has_ord", "{H_SRC}{H_EQ}impl[T: Ord] Ord for H[T] {H_CMP}{H_MAIN}", "Equal"),
+        expect_runs("ord_binder_eq_beside_a_where_item", "{H_SRC}{H_EQ}impl[T: Eq] Ord for H[T] where T: Display {H_CMP}{H_MAIN}", "Equal"),
+    ])
+}
+
+test "the fix adds the bound after the bounds the binder writes" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{H_SRC}{H_EQ}impl[T: Display] Ord for H[T] {H_CMP}{H_MAIN}"
+    report([
+        expect_e0911("ord_binder_adds_eq", src, "3:6", ["help: add the bound: `impl[T: Display + Eq] Ord for H[T]`"]),
+        expect_fixed("ord_binder_adds_eq", "impl[T: Display + Eq] Ord for H[T]"),
+    ])
+}
+
+test "the fix adds the bound to the where item that bounds the type parameter, and the caret stays on the binder" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{H_SRC}{H_EQ}impl[T] Ord for H[T] where T: Display {H_CMP}{H_MAIN}"
+    report([
+        expect_e0911("ord_where_adds_eq", src, "3:6", ["help: add the bound: `where T: Display + Eq`"]),
+        expect_fixed("ord_where_adds_eq", "impl[T] Ord for H[T] where T: Display + Eq \{"),
+    ])
+}
+
+test "the first type parameter that lacks a bound takes the caret, and the fix writes each bound" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let p_src = "type P[A, B] \{ a: A, b: B }\nimpl[A: Eq, B: Eq] Eq for P[A, B] \{ fn eq(self, o: P[A, B]) -> Bool \{ self.a == o.a && self.b == o.b } }\n"
+    let p_cmp = "\{ fn cmp(self, o: P[A, B]) -> Ordering \{ Ordering.Equal } }\nfn main() \{ }\n"
+    let binders = "{p_src}impl[A, B] Ord for P[A, B] {p_cmp}"
+    let wheres = "{p_src}impl[A, B] Ord for P[A, B]\n    where A: Display, B: Display {p_cmp}"
+    report([
+        expect_e0911("two_binders_lack_eq", binders, "3:6", ["`P[A, B]` is `Eq` only where `A: Eq`", "`P[A, B]` is `Eq` only where `B: Eq`", "help: add the bound: `impl[A: Eq, B: Eq] Ord for P[A, B]`"]),
+        expect_json("two_binders_lack_eq", ["\"labels\":[\{\"span\":\{\"line\":3,\"col\":6,", "\{\"span\":\{\"line\":3,\"col\":9,\"end_line\":3,\"end_col\":10},\"message\":\"`P[A, B]` is `Eq` only where `B: Eq`\"}"], []),
+        expect_fixed("two_binders_lack_eq", "impl[A: Eq, B: Eq] Ord for P[A, B]"),
+        expect_e0911("two_where_items_lack_eq", wheres, "3:6", ["help: add the bound: `where A: Display + Eq, B: Display + Eq`"]),
+        expect_fixed("two_where_items_lack_eq", "where A: Display + Eq, B: Display + Eq \{"),
+    ])
+}
+
+test "a receiver with no impl of the supertrait gets the caret on the trait and a fix that is not applied" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type N \{ x: Int }\nimpl Ord for N \{ fn cmp(self, o: N) -> Ordering \{ Ordering.Equal } }\nfn main() \{ }\n"
+    report([
+        expect_e0911("ord_without_eq", src, "2:6", ["help: derive it: `@derive(Eq)` on `N`, or write `impl Eq for N`"]),
+        expect_json("ord_without_eq", ["\"span\":\{\"file\":\"ord_without_eq.bl\",\"line\":2,\"col\":6,\"end_line\":2,\"end_col\":9}"], ["\"fix\""]),
+    ])
+}
+
+test "a derived supertrait impl has the bounds of its derive, and the report names the derive" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let big = "trait Big: Eq \{ fn big(self) -> Int }\n"
+    let main_big = "fn main() \{ io.println(\"\{H \{ v: 1 }.big()}\") }\n"
+    report([
+        expect_e0911("derived_eq_binder_lacks_eq", "@derive(Eq)\n{H_SRC}impl[T] Ord for H[T] {H_CMP}{H_MAIN}", "3:6", ["`H[T]` is `Eq` only where `T: Eq`", "the impl of `Eq` comes from `@derive(Eq)` at derived_eq_binder_lacks_eq.bl:1:9"]),
+        expect_runs("derived_eq_binder_has_eq", "@derive(Eq)\n{H_SRC}impl[T: Eq] Ord for H[T] {H_CMP}{H_MAIN}", "Equal"),
+        expect_e0911("eq_from_derived_ord_lacks_eq", "@derive(Ord)\n{H_SRC}{big}impl[T] Big for H[T] \{ fn big(self) -> Int \{ 1 } }\n{main_big}", "4:6", ["the impl of `Eq` comes from `@derive(Ord)` at eq_from_derived_ord_lacks_eq.bl:1:9 (`Ord` gives `Eq`)"]),
+        expect_e0911("eq_from_derived_hash_lacks_eq", "@derive(Hash)\n{H_SRC}{big}impl[T] Big for H[T] \{ fn big(self) -> Int \{ 1 } }\n{main_big}", "4:6", ["the impl of `Eq` comes from `@derive(Hash)` at eq_from_derived_hash_lacks_eq.bl:1:9 (`Hash` gives `Eq`)"]),
+        expect_runs("eq_from_derived_ord_has_eq", "@derive(Ord)\n{H_SRC}{big}impl[T: Eq] Big for H[T] \{ fn big(self) -> Int \{ 1 } }\n{main_big}", "1"),
+    ])
+}
+
+test "a Hash or Clone supertrait is shown under the impl's own bounds" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hash = "impl[T: Hash] Hash for H[T] \{ fn hash(self) -> U64 \{ self.v.hash() } }\ntrait Keyed: Hash \{ fn k(self) -> Int }\n"
+    let dup = "trait Dup: Clone \{ fn dup(self) -> Int }\n"
+    report([
+        expect_e0911("keyed_binder_lacks_hash", "{H_SRC}{H_EQ}{hash}impl[T] Keyed for H[T] \{ fn k(self) -> Int \{ 1 } }\nfn main() \{ }\n", "5:6", ["`H[T]` is `Hash` only where `T: Hash`", "help: add the bound: `impl[T: Hash] Keyed for H[T]`"]),
+        expect_runs("keyed_binder_has_hash", "{H_SRC}{H_EQ}{hash}impl[T: Hash] Keyed for H[T] \{ fn k(self) -> Int \{ 1 } }\nfn main() \{ io.println(\"\{H \{ v: 1 }.k()}\") }\n", "1"),
+        expect_e0911("dup_binder_lacks_clone", "@derive(Clone)\n{H_SRC}{dup}impl[T] Dup for H[T] \{ fn dup(self) -> Int \{ 1 } }\nfn main() \{ }\n", "4:6", ["`H[T]` is `Clone` only where `T: Clone`", "help: add the bound: `impl[T: Clone] Dup for H[T]`"]),
+    ])
+}
+
+// The body of the impl uses the supertrait at its receiver, which needs the same missing bound:
+// the impl's report says it once, with the one fix.
+test "a use in the impl's body that needs the missing bound adds no report" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let tag = "trait Tag \{ fn tag(self) -> Int }\nimpl Tag for Int \{ fn tag(self) -> Int \{ self } }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Int }\nimpl[T: Tag] Sh for W[T] \{ fn n(self) -> Int \{ self.v.tag() } }\ntrait Deriv: Sh \{ fn m(self) -> Int }\n"
+    report([
+        expect_e0911("eq_use_in_body", "{H_SRC}{H_EQ}impl[T] Ord for H[T] \{ fn cmp(self, o: H[T]) -> Ordering \{ if self == o \{ Ordering.Equal } else \{ Ordering.Less } } }\n{H_MAIN}", "3:6", ["help: add the bound: `impl[T: Eq] Ord for H[T]`"]),
+        expect_e0911("sh_use_in_body", "{tag}impl[T] Deriv for W[T] \{ fn m(self) -> Int \{ self.n() } }\nfn main() \{ io.println(W \{ v: 4 }.m()) }\n", "7:6", ["`W[T]` is `Sh` only where `T: Tag`", "the impl of Sh for W[T] needs `T: Tag`", "help: add the bound: `impl[T: Tag] Deriv for W[T]`"]),
+        expect_fixed("sh_use_in_body", "impl[T: Tag] Deriv for W[T]"),
+    ])
+}
+
+// The impl's report covers only that impl's own bodies: another impl or fn that needs the same
+// bound for the same type still gets its own report.
+test "a use outside the impl that needs the missing bound keeps its report" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Tag \{ fn tag(self) -> Int }\nimpl Tag for Int \{ fn tag(self) -> Int \{ self } }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Int }\nimpl[T: Tag] Sh for W[T] \{ fn n(self) -> Int \{ self.v.tag() } }\ntrait Deriv: Sh \{ fn m(self) -> Int }\nimpl[T] Deriv for W[T] \{ fn m(self) -> Int \{ self.n() } }\ntrait Other \{ fn o(self) -> Int }\nimpl[T] Other for W[T] \{ fn o(self) -> Int \{ self.n() } }\nfn use_n[T](w: W[T]) -> Int \{ w.n() }\nfn main() \{ }\n"
+    fs.write("{DIR}/sh_use_elsewhere.bl", src).unwrap()
+    let r = blink_in_dir("check sh_use_elsewhere.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if out.split("error[").len() != 4 { problems.push("sh_use_elsewhere: want exactly three errors") }
+    if !out.contains("error[MissingSupertraitImpl]") || !out.contains("sh_use_elsewhere.bl:7:6\n") { problems.push("sh_use_elsewhere: want E0911 at 7:6") }
+    if !out.contains("sh_use_elsewhere.bl:9:46\n") { problems.push("sh_use_elsewhere: want the use in impl Other at 9:46 reported") }
+    if !out.contains("sh_use_elsewhere.bl:10:31\n") { problems.push("sh_use_elsewhere: want the use in fn use_n at 10:31 reported") }
+    if problems.len() > 0 { problems.push(out) }
+    report(problems)
+}
+
+test "a where item that goes on past the bound, or onto the next line, takes the bound before its comment" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let comment = "{H_SRC}{H_EQ}impl[T] Ord for H[T]\n    where T: Display // shown in logs\n{H_CMP}{H_MAIN}"
+    let p_src = "type P[A, B] \{ a: A, b: B }\nimpl[A: Eq, B: Eq] Eq for P[A, B] \{ fn eq(self, o: P[A, B]) -> Bool \{ self.a == o.a && self.b == o.b } }\n"
+    let lines = "{p_src}impl[A, B] Ord for P[A, B]\n    where A: Display,\n          B: Display\n\{ fn cmp(self, o: P[A, B]) -> Ordering \{ Ordering.Equal } }\nfn main() \{ }\n"
+    report([
+        expect_e0911("where_item_with_comment", comment, "3:6", ["help: add the bound: `where T: Display + Eq`"]),
+        expect_fixed("where_item_with_comment", "    where T: Display + Eq // shown in logs\n"),
+        expect_e0911("where_items_on_two_lines", lines, "3:6", ["help: add the bound: `where A: Display + Eq, B: Display + Eq`"]),
+        expect_fixed("where_items_on_two_lines", "    where A: Display + Eq,\n          B: Display + Eq\n"),
+    ])
+}
+
+// Two reports that each add a bound to one type parameter would write `[T: A: B]` together, so
+// only the first carries the machine fix.
+test "a type parameter takes one machine fix across the reports that ask for a bound on it" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let ord_hash = "impl[T: Ord] Ord for H[T] \{ fn cmp(self, o: H[T]) -> Ordering \{ self.v.cmp(o.v) } }\nimpl[T: Hash] Hash for H[T] \{ fn hash(self) -> U64 \{ self.v.hash() } }\n"
+    let big = "{H_SRC}{H_EQ}{ord_hash}trait Big: Ord + Hash \{ fn big(self) -> Int }\nimpl[T] Big for H[T] \{ fn big(self) -> Int \{ 1 } }\nfn main() \{ }\n"
+    let key = "{H_SRC}{H_EQ}impl[T] Ord for H[T] \{\n    fn cmp(self, o: H[T]) -> Ordering \{\n        let mut s: Set[T] = Set()\n        s.insert(self.v)\n        if s.len() == 1 \{ Ordering.Equal } else \{ Ordering.Less }\n    }\n}\nfn main() \{ }\n"
+    report([
+        expect_one_fix("two_supertraits_one_binder", big, "impl[T: Ord] Big for H[T]"),
+        expect_one_fix("supertrait_and_map_key_one_binder", key, "impl[T: Eq] Ord for H[T]"),
+    ])
+}
+
+test "the note names every bound the type parameter lacks" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{H_SRC}impl[T: Eq + Display] Eq for H[T] \{ fn eq(self, o: H[T]) -> Bool \{ self.v == o.v } }\nimpl[T] Ord for H[T] {H_CMP}fn main() \{ }\n"
+    report([
+        expect_e0911("note_names_each_bound", src, "3:6", ["`H[T]` is `Eq` only where `T: Eq + Display`", "note: `H[T]` is `Eq` only if `T` is `Eq`", "note: `H[T]` is `Eq` only if `T` is `Display`", "help: add the bound: `impl[T: Eq + Display] Ord for H[T]`"]),
+        expect_fixed("note_names_each_bound", "impl[T: Eq + Display] Ord for H[T]"),
+    ])
+}
+
+test "a tab after the trait an impl names ends the caret" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "type N \{ x: Int }\nimpl Ord\tfor N \{ fn cmp(self, o: N) -> Ordering \{ Ordering.Equal } }\nfn main() \{ }\n"
+    report([
+        expect_e0911("tab_after_trait_ref", src, "2:6", []),
+        expect_json("tab_after_trait_ref", ["\"line\":2,\"col\":6,\"end_line\":2,\"end_col\":9}"], []),
+    ])
+}
+
+test "a derived supertrait that the receiver gives under the impl's bounds is shown" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_runs("derived_debug_shown", "@derive(Debug)\n{H_SRC}trait D: Debug \{ fn d(self) -> Int }\nimpl[T: Debug] D for H[T] \{ fn d(self) -> Int \{ 1 } }\nfn main() \{ io.println(\"\{H \{ v: 1 }.d()}\") }\n", "1"),
+    ])
+}
+
+// A builtin container is Eq, Debug or Clone only when its elements are (sections/03_types.md
+// §3.6), so an impl on it shows that supertrait only under a bound on its element type.
+test "an impl on a builtin container shows a supertrait under a bound on its element type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let x = "trait X: Eq \{ fn x(self) -> Int }\n"
+    report([
+        expect_e0911("list_binder_lacks_eq", "{x}impl[T] X for List[T] \{ fn x(self) -> Int \{ 1 } }\nfn main() \{ }\n", "2:6", ["help: add the bound: `impl[T: Eq] X for List[T]`"]),
+        expect_fixed("list_binder_lacks_eq", "impl[T: Eq] X for List[T]"),
+        expect_runs("list_binder_has_eq", "{x}impl[T: Eq] X for List[T] \{ fn x(self) -> Int \{ 1 } }\nfn main() \{ io.println(\"\{[1].x()}\") }\n", "1"),
+    ])
+}
+
+// A type parameter's bounds hold however the checker reaches its type: through a solved
+// variable such as an element read back from a list, or past an impl's `where` item on the same
+// name.
+test "a comparison or a map key at a type parameter reads the bounds of the type parameter" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let eq = "fn f[T: Eq](a: T, b: T) -> Bool \{ a == b }\nfn g[T: Ord](a: T, b: T) -> Bool \{ a < b }\n"
+    let via = "fn fv[T: Eq](a: T, b: T) -> Bool \{\n    let mut xs = []\n    xs.push(b)\n    xs.get(0).unwrap() == a\n}\nfn gv[T: Ord](a: T, b: T) -> Bool \{\n    let mut xs = []\n    xs.push(b)\n    xs.get(0).unwrap() < a\n}\nfn hv[T: Hash](a: T) -> Int \{\n    let mut xs = []\n    xs.push(a)\n    let mut m = Map()\n    m.insert(xs.get(0).unwrap(), 1)\n    m.len()\n}\n"
+    let shadow = "{H_SRC}trait Same \{ fn same(self, o: Self) -> Bool }\ntrait Less \{ fn less(self, o: Self) -> Bool }\nimpl[T: Eq] Same for H[T] where T: Display \{ fn same(self, o: H[T]) -> Bool \{ self.v == o.v } }\nimpl[T: Ord] Less for H[T] where T: Display \{ fn less(self, o: H[T]) -> Bool \{ self.v < o.v } }\n"
+    report([
+        expect_runs("compare_at_bound", "{eq}fn main() \{ io.println(\"\{f(1, 1)} \{g(1, 2)}\") }\n", "true true"),
+        expect_runs("compare_through_solved_variable", "{via}fn main() \{ io.println(\"\{fv(1, 1)} \{gv(1, 2)} \{hv(1)}\") }\n", "true false 1"),
+        expect_runs("compare_past_where_item", "{shadow}fn main() \{ io.println(\"\{H \{ v: 1 }.same(H \{ v: 1 })} \{H \{ v: 1 }.less(H \{ v: 2 })}\") }\n", "true true"),
+    ])
+}
+
+test "the explain text states the own-bounds rule" {
+    let r = sh("timeout 60 build/blink explain E0911")
+    report([if r.out.contains("An impl proves each supertrait under its own bounds") { "" } else { "want the own-bounds rule in the explain text, got\n{r.out}" }])
+}
