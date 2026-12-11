@@ -1048,6 +1048,213 @@ test "a method bound naming the trait parameter of a generic impl is met at the 
     assert_eq(trait_param_of_generic_impl_bound("trait_param_met", ["b.m(true)", "Tr.m(b, true)"]), [])
 }
 
+// A method a user impl puts on a built-in receiver (`impl Tr for Int`) owes its own bounds at a
+// dotted call, as the same method on a user type does and as `Tr.m(3, x)` does.
+
+fn builtin_recv_bound(name: Str, impl_line: Str, calls: List[Str]) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let mut lines = [
+        "trait Tr \{ fn m[T: Conv[A]](self, x: T) -> Int }",
+        impl_line,
+    ]
+    for c in calls { lines.push(c) }
+    self_bound_errors(name, lines.join("\n"))
+}
+
+fn int_impl_conv_a() -> Str {
+    "impl Tr for Int \{ fn m[T: Conv[A]](self, x: T) -> Int \{ x.cv().a } }"
+}
+
+test "a method bound of an impl for Int is judged at a dotted call on an Int" {
+    let got = builtin_recv_bound("int_miss", int_impl_conv_a(), ["fn main() \{ let _ = 3.m(B \{ b: 2 }) }"])
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 6:"), e)
+    assert(e.contains("Conv[A]"), e)
+}
+
+test "a method bound of an impl for Int gives the same error at a dotted call and at Tr.m" {
+    let got = builtin_recv_bound("int_parity", int_impl_conv_a(), [
+        "fn main() \{ let _ = 3.m(B \{ b: 2 }) }",
+        "fn f() -> Int \{ Tr.m(3, B \{ b: 2 }) }",
+    ])
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("E0306 6:"), got.get(0).unwrap())
+    assert(got.get(1).unwrap().starts_with("E0306 7:"), got.get(1).unwrap())
+    for e in got { assert(e.contains("Conv[A]"), e) }
+}
+
+test "a method bound of an impl for Int is met at a dotted call on an Int" {
+    assert_eq(builtin_recv_bound("int_met", int_impl_conv_a(), [
+        "impl Conv[A] for B \{ fn cv(self) -> A \{ A \{ a: self.b } } }",
+        "fn main() \{ let _ = 3.m(B \{ b: 2 }) }",
+    ]), [])
+}
+
+test "a method bound of an impl for Int is judged at a type parameter of the calling fn" {
+    let got = builtin_recv_bound("int_generic_miss", int_impl_conv_a(), [
+        "fn go[U](u: U) -> Int \{ 3.m(u) }",
+        "fn main() \{ }",
+    ])
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 6:"), e)
+    assert(e.contains("Conv[A]"), e)
+}
+
+test "a method bound of an impl for Int is met by the bound of the calling fn" {
+    assert_eq(builtin_recv_bound("int_generic_met", int_impl_conv_a(), [
+        "fn go[U: Conv[A]](u: U) -> Int \{ 3.m(u) }",
+        "fn main() \{ }",
+    ]), [])
+}
+
+fn self_bound_impl_for(recv: Str, body: Str) -> Str {
+    [
+        "trait Tr \{ fn m[T: Conv[Self]](self, x: T) -> Int }",
+        "impl Tr for {recv} \{ fn m[T: Conv[Self]](self, x: T) -> Int \{ {body} } }",
+    ].join("\n")
+}
+
+test "a Self bound of an impl method for Int is judged at Int at a dotted call" {
+    let got = self_bound_errors("int_self_miss", [
+        self_bound_impl_for("Int", "x.cv()"),
+        "fn main() \{ let _ = 3.m(B \{ b: 2 }) }",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 6:"), e)
+    assert(e.contains("Conv[Int]"), e)
+}
+
+test "a Self bound of an impl method for Str is judged at Str at a dotted call" {
+    let got = self_bound_errors("str_self_miss", [
+        self_bound_impl_for("Str", "x.cv().len()"),
+        "fn main() \{ let _ = \"s\".m(B \{ b: 2 }) }",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 6:"), e)
+    assert(e.contains("Conv[Str]"), e)
+}
+
+test "a Self bound of an impl method for Str is met at Str at a dotted call" {
+    assert_eq(self_bound_errors("str_self_met", [
+        self_bound_impl_for("Str", "x.cv().len()"),
+        "impl Conv[Str] for B \{ fn cv(self) -> Str \{ \"bb\" } }",
+        "fn main() \{ let _ = \"s\".m(B \{ b: 2 }) }",
+    ].join("\n")), [])
+}
+
+test "a Self bound of a generic impl method for List is judged at the receiver's List type" {
+    let got = self_bound_errors("list_self_miss", [
+        "trait Tr \{ fn m[T: Conv[Self]](self, x: T) -> Int }",
+        "impl[E] Tr for List[E] \{ fn m[T: Conv[Self]](self, x: T) -> Int \{ x.cv().len() } }",
+        "fn main() \{",
+        "    let xs: List[Int] = [1]",
+        "    let _ = xs.m(B \{ b: 2 })",
+        "}",
+    ].join("\n"))
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 8:"), e)
+    assert(e.contains("Conv[List[Int]]"), e)
+}
+
+// `impl[X] Tr[X] for List[X]` is answered by the List generic-impl arm. Its method bounds read the
+// impl's binder `X` and `Self` at the receiver's element type, as on a user type.
+
+fn list_generic_impl_bound(name: Str, decls: List[Str], calls: List[Str]) -> List[Str] ! FS, Env.Exit, Env.Read, IO {
+    let mut lines = decls
+    lines.push("fn main() \{")
+    lines.push("    let xs: List[Int] = [1]")
+    for c in calls { lines.push("    let _ = {c}") }
+    lines.push("}")
+    self_bound_errors(name, lines.join("\n"))
+}
+
+fn list_impl_binder_bound() -> List[Str] {
+    [
+        "trait Mark[T] \{ fn mark(self) -> Int }",
+        "impl Mark[Int] for Bool \{ fn mark(self) -> Int \{ 1 } }",
+        "trait Tr[X] \{ fn m[U: Mark[X]](self, u: U) -> Int }",
+        "impl[X] Tr[X] for List[X] \{ fn m[U: Mark[X]](self, u: U) -> Int \{ u.mark() } }",
+    ]
+}
+
+fn list_impl_self_bound() -> List[Str] {
+    [
+        "trait Tr[X] \{ fn m[U: Conv[Self]](self, u: U) -> Int }",
+        "impl[X] Tr[X] for List[X] \{ fn m[U: Conv[Self]](self, u: U) -> Int \{ u.cv().len() } }",
+    ]
+}
+
+test "a method bound naming the binder of a generic impl for List is judged at the receiver's element type" {
+    let got = list_generic_impl_bound("list_binder_miss", list_impl_binder_bound(), ["xs.m(\"s\")"])
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 10:"), e)
+    assert(e.contains("Mark[Int]"), e)
+}
+
+test "a method bound naming the binder of a generic impl for List is met at the receiver's element type" {
+    assert_eq(list_generic_impl_bound("list_binder_met", list_impl_binder_bound(), ["xs.m(true)"]), [])
+}
+
+test "a Self bound of a generic impl method for List is judged at the receiver through the generic-impl arm" {
+    let got = list_generic_impl_bound("list_arm_self_miss", list_impl_self_bound(), ["xs.m(B \{ b: 2 })"])
+    assert_eq(got.len(), 1)
+    let e = got.get(0).unwrap()
+    assert(e.starts_with("E0306 8:"), e)
+    assert(e.contains("Conv[List[Int]]"), e)
+}
+
+test "a Self bound of a generic impl method for List is met at the receiver through the generic-impl arm" {
+    let mut decls = list_impl_self_bound()
+    decls.push("impl Conv[List[Int]] for B \{ fn cv(self) -> List[Int] \{ [self.b] } }")
+    assert_eq(list_generic_impl_bound("list_arm_self_met", decls, ["xs.m(B \{ b: 2 })"]), [])
+}
+
+test "a Self bound of an impl method for Int and for Str is met and the calls run" {
+    let src = [
+        "import std.io",
+        "trait Conv[X] \{ fn cv(self) -> X }",
+        "type B \{ b: Int }",
+        "trait Tr \{ fn m[T: Conv[Self]](self, x: T) -> Int }",
+        "impl Tr for Int \{ fn m[T: Conv[Self]](self, x: T) -> Int \{ self + x.cv() } }",
+        "impl Tr for Str \{ fn m[T: Conv[Self]](self, x: T) -> Int \{ self.len() + x.cv().len() } }",
+        "impl Conv[Int] for B \{ fn cv(self) -> Int \{ self.b } }",
+        "impl Conv[Str] for B \{ fn cv(self) -> Str \{ \"bb\" } }",
+        "fn main() \{",
+        "    io.println(\"\{3.m(B \{ b: 2 })} \{\"s\".m(B \{ b: 2 })}\")",
+        "}",
+        "",
+    ].join("\n")
+    let run = compile_test_helpers.compile_and_run(src, "builtin_recv_self_bound_run")
+    assert_eq(run.err_out, "")
+    assert_eq(run.exit_code, 0)
+    assert_eq(run.out, "5 3\n")
+}
+
+test "a method bound of an impl for Int is met with a closure argument and the call runs" {
+    let src = [
+        "import std.io",
+        "trait Conv[X] \{ fn cv(self) -> X }",
+        "type A \{ a: Int }",
+        "type B \{ b: Int }",
+        "trait Tr \{ fn m[T: Conv[A]](self, x: T, f: fn(A) -> Int) -> Int }",
+        "impl Tr for Int \{ fn m[T: Conv[A]](self, x: T, f: fn(A) -> Int) -> Int \{ self + f(x.cv()) } }",
+        "impl Conv[A] for B \{ fn cv(self) -> A \{ A \{ a: self.b } } }",
+        "fn main() \{",
+        "    io.println(\"\{3.m(B \{ b: 2 }, fn(a) \{ a.a * 10 })}\")",
+        "}",
+        "",
+    ].join("\n")
+    let run = compile_test_helpers.compile_and_run(src, "builtin_recv_closure_bound_run")
+    assert_eq(run.err_out, "")
+    assert_eq(run.exit_code, 0)
+    assert_eq(run.out, "23\n")
+}
+
 // Accepted: the parameter holds the trait at the bound's arguments.
 
 test "a bound written on the binder at a body parameter meets the bound at each path" {
