@@ -4028,9 +4028,11 @@ pub fn tc_sealed_ops_head_name(node: Int) -> Option[Str] ! State {
 // a second, derived error about a type the program never had.
 fn tc_method_call_unanswered(node: Int, method: Str, obj_t: Int, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if args_sl != -1 {
+        // No method answered yet, so the call's slot says nothing of its arguments. Under that
+        // slot a later answer would find an argument already joined with the call's result.
         let mut i = 0
         while i < sublist_length(args_sl) {
-            infer_type(sublist_get(args_sl, i))
+            tc_infer_unhinted(sublist_get(args_sl, i))
             i = i + 1
         }
     }
@@ -4289,12 +4291,20 @@ type CallFacts {
     link_parent: Map[Int, Int]
     // The written type nodes linked to each root of link_parent.
     link_sites: Map[Int, List[Int]]
-    // Per class root, the keys whose written types also cover that class, but not the reverse.
-    link_covered_by: Map[Int, List[Int]]
     // The key of each type parameter of each call, by "call:name".
     link_binder_keys: Map[Str, Int]
     // The key of the one slot each receiver call or `??` node owns, by node.
     link_node_keys: Map[Int, Int]
+    // The key of type argument `i` of the values in a class, by "root#i", so a literal in one
+    // type argument shares no class with a literal in another.
+    link_slot_keys: Map[Str, Int]
+    // Per class root, the type argument indexes link_slot_keys holds for it.
+    link_slot_idx: Map[Int, List[Int]]
+    // Per class root, the keys of the classes it is a type argument of. A written type of such
+    // a class covers this one, but not the reverse: a site on a class writes that class's whole
+    // value, type arguments and all, while a site on one type argument writes nothing of the
+    // value around it.
+    link_slot_of: Map[Int, List[Int]]
     link_next: Int
     // Each written type node that reported a declared bound, with the type and trait key of each
     // missing impl it reported.
@@ -4352,7 +4362,7 @@ type UseJudge {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_covered_by: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_next: -2, bound_covers: Map() }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), fn_row_atom_misses: Map(), fn_row_read_owner: [], fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_fix_binders: Set(), body_obligations_reported: Set(), tpl_ctx: [], tpl_lit: [], errored: Map(), answers_after_report: 0, lost_to_error: Map(), row_unknown_at: -1, late_rereads: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slot_keys: Map(), link_slot_idx: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map() }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -8567,6 +8577,11 @@ fn tc_link_here() -> HintLink {
     HintLink { site: tc_calls.hint_site, key: tc_calls.hint_key }
 }
 
+// A hint for type argument `i` of the value the hint now installed gives: a payload, an element.
+fn tc_link_here_part(i: Int) -> HintLink {
+    HintLink { site: tc_calls.hint_site, key: tc_link_slot(tc_calls.hint_key, i) }
+}
+
 // The hint of the value a binding declared at `decl` takes, which `ann` writes or -1.
 fn tc_link_binding(ann: Int, decl: Int) -> HintLink {
     HintLink { site: ann, key: decl }
@@ -8675,23 +8690,126 @@ fn tc_link_join(a: Int, b: Int) {
     let moved = if from == ra { sa } else { sb }
     let _ = tc_calls.link_sites.remove(from)
     for s in moved { tc_link_attach(to, s) }
-    let edges = tc_calls.link_covered_by.get(from) ?? []
-    if edges.len() > 0 {
-        let _ = tc_calls.link_covered_by.remove(from)
-        let mut into = tc_calls.link_covered_by.get(to) ?? []
-        for e in edges { into.push(e) }
-        tc_calls.link_covered_by.insert(to, into)
+    let ups = tc_calls.link_slot_of.get(from) ?? []
+    if ups.len() > 0 {
+        let _ = tc_calls.link_slot_of.remove(from)
+        let mut into = tc_calls.link_slot_of.get(to) ?? []
+        for u in ups { into.push(u) }
+        tc_calls.link_slot_of.insert(to, into)
+    }
+    // Two values in one class have one type, so each type argument of one is that of the other.
+    let idx = tc_calls.link_slot_idx.get(from) ?? []
+    if idx.len() == 0 { return }
+    let _ = tc_calls.link_slot_idx.remove(from)
+    let mut joins: List[(Int, Int)] = []
+    for i in idx {
+        let sf = tc_calls.link_slot_keys.remove("{from}#{i}") ?? -1
+        let st = tc_calls.link_slot_keys.get("{to}#{i}") ?? -1
+        if st == -1 {
+            tc_calls.link_slot_keys.insert("{to}#{i}", sf)
+            let mut have = tc_calls.link_slot_idx.get(to) ?? []
+            have.push(i)
+            tc_calls.link_slot_idx.insert(to, have)
+        } else {
+            joins.push((sf, st))
+        }
+    }
+    for (sf, st) in joins { tc_link_join(sf, st) }
+}
+
+// The key of type argument `i` (in tc_tid_child order) of the values in the class of key `k`,
+// minted on first use; -1 for no key. A literal there is covered by the written types of its
+// own class and of each class it is a type argument of, but not by those of a sibling argument.
+fn tc_link_slot(k: Int, i: Int) -> Int {
+    if k == -1 { return -1 }
+    let r = tc_link_root(k)
+    let have = tc_calls.link_slot_keys.get("{r}#{i}") ?? 0
+    if have != 0 { return have }
+    let fresh = tc_link_fresh()
+    tc_calls.link_slot_keys.insert("{r}#{i}", fresh)
+    let mut idx = tc_calls.link_slot_idx.get(r) ?? []
+    idx.push(i)
+    tc_calls.link_slot_idx.insert(r, idx)
+    tc_calls.link_slot_of.insert(fresh, [r])
+    fresh
+}
+
+// A key that no node or binder owns.
+fn tc_link_fresh() -> Int {
+    let fresh = tc_calls.link_next
+    tc_calls.link_next = fresh - 1
+    fresh
+}
+
+
+fn tc_link_holds_typevar(t: Int) -> Bool {
+    let mut keys: List[Str] = []
+    tc_link_typevar_keys(t, keys)
+    keys.len() > 0
+}
+
+// Joins the binder of each type parameter that `formal0` holds, at call `call`, with the key of
+// the part of the value of key `k` that the parameter types: `Result[T, E]` joins `T` with the
+// first type argument of the value and `E` with the second.
+fn tc_link_formal(call: Int, formal0: Int, k: Int) ! State {
+    if k == -1 { return }
+    let formal = resolve_alias_tid(tc_resolve(formal0))
+    if formal < 0 || formal >= ty_pool.len() { return }
+    if type_kind(formal) == TyKind.Typevar {
+        tc_link_join(tc_link_binder_key(call, tc_tid_typevar_key(formal)), k)
+        return
+    }
+    // A closure's key is the key of what it returns (tc_closure_ret_site), so a function type
+    // reaches its type arguments through its return, under the key of the function value. What a
+    // parameter takes is no value the function holds, so a parameter's type links nothing.
+    if type_kind(formal) == TyKind.Fn {
+        tc_link_formal(call, tc_tid_child(formal, 0), k)
+        return
+    }
+    let mut i = 0
+    while i < tc_tid_child_count(formal) {
+        let c = tc_tid_child(formal, i)
+        if tc_link_holds_typevar(c) { tc_link_formal(call, c, tc_link_slot(k, i)) }
+        i = i + 1
     }
 }
 
-// The written types of the class of key `by` cover the class of key `k`. It is followed when a
-// literal's report is decided, not copied here, so a site that joins `by` later still counts.
-fn tc_link_covered_by(k: Int, by: Int) {
-    if k == -1 || by == -1 { return }
-    let r = tc_link_root(k)
-    let mut edges = tc_calls.link_covered_by.get(r) ?? []
-    edges.push(by)
-    tc_calls.link_covered_by.insert(r, edges)
+// The index of the type parameter of declaration `decl` that the typevar `tv` names, or -1.
+fn tc_link_tparam_index(decl: Int, tv: Int) -> Int ! State {
+    if decl < 0 { return -1 }
+    let tps = node_type_params(decl)
+    if tps == -1 { return -1 }
+    let want = tc_tid_typevar_key(tv)
+    let mut j = 0
+    while j < sublist_length(tps) {
+        let tp = sublist_get(tps, j)
+        if tc_binder_key(tp, node_name(tp)) == want { return j }
+        j = j + 1
+    }
+    -1
+}
+
+// Joins key `at`, of a part typed `t` of a field of a value of key `owner`, with the type
+// argument of the owner that each parameter of `decl` in `t` names.
+fn tc_link_decl_parts(t0: Int, at: Int, owner: Int, decl: Int) ! State {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || t >= ty_pool.len() { return }
+    if type_kind(t) == TyKind.Typevar {
+        let j = tc_link_tparam_index(decl, t)
+        tc_link_join(at, if j == -1 { owner } else { tc_link_slot(owner, j) })
+        return
+    }
+    // A function type reaches its type arguments through its return (see tc_link_formal).
+    if type_kind(t) == TyKind.Fn {
+        tc_link_decl_parts(tc_tid_child(t, 0), at, owner, decl)
+        return
+    }
+    let mut i = 0
+    while i < tc_tid_child_count(t) {
+        let c = tc_tid_child(t, i)
+        if tc_link_holds_typevar(c) { tc_link_decl_parts(c, tc_link_slot(at, i), owner, decl) }
+        i = i + 1
+    }
 }
 
 // Links written type node `site` to the class of key `k`.
@@ -8711,8 +8829,7 @@ fn tc_link_binder_key(call: Int, bkey: Str) -> Int {
     let k = "{call}#{bkey}"
     let have = tc_calls.link_binder_keys.get(k) ?? 0
     if have != 0 { return have }
-    let fresh = tc_calls.link_next
-    tc_calls.link_next = fresh - 1
+    let fresh = tc_link_fresh()
     tc_calls.link_binder_keys.insert(k, fresh)
     fresh
 }
@@ -8744,16 +8861,16 @@ fn tc_link_param(decl: Int, pidx: Int, formal: Int, value: Int) -> HintLink ! St
 }
 
 // A value checked at `formal` in call `call` fixes each type parameter `formal` holds, so the
-// value joins the class of each: `put(b, x)` with `fn put[T](b: Box[T], x: T)` joins `b` and
-// `x` through `T`. The join takes the whole value, not the part at `T`; a written type covers
-// a literal when any part of it reports the literal's missing impl.
+// value joins the class of each: `put(b, x)` with `fn put[T](b: Box[T], x: T)` joins the type
+// argument of `b` and `x` through `T`. Only the part at `T` joins, so a literal in another type
+// argument of `b` is not covered by what `T` reaches.
 fn tc_link_value_binders(call: Int, formal: Int, value: Int) ! State {
     if call < 0 || value < 0 { return }
     let v = if node_kind(value) == NodeKind.NamedArg { node_value(value) } else { value }
-    let mut keys: List[Str] = []
-    tc_link_typevar_keys(formal, keys)
-    if keys.len() == 0 { return }
-    for k in keys { tc_link_binder_value(tc_link_binder_key(call, k), v) }
+    if !tc_link_holds_typevar(formal) { return }
+    tc_link_join(value, v)
+    tc_link_whole_value(v, HintLink { site: -1, key: v })
+    tc_link_formal(call, formal, v)
 }
 
 // The binder key `b` takes the value `v` whole, with the binding or field `v` reads.
@@ -8762,14 +8879,36 @@ fn tc_link_binder_value(b: Int, v: Int) ! State {
     tc_link_whole_value(v, HintLink { site: -1, key: b })
 }
 
-// The receiver of method call `call` fixes the binders of the impl the method is in, which
-// `rbinds` holds by key, as an argument fixes those of its parameter.
-fn tc_link_self_binders(call: Int, rbinds: Map[Str, Int], recv: Int) ! State {
-    if recv < 0 { return }
+// The receiver of method call `call` fixes the binders of the impl that method `sig` is in,
+// which `rbinds` holds by key, as an argument fixes those of its parameter. A binder the impl's
+// head does not name, such as `Self`, takes the receiver whole.
+fn tc_link_self_binders(call: Int, sig: Int, rbinds: Map[Str, Int], recv: Int) ! State {
+    if recv < 0 || rbinds.len() == 0 { return }
+    let rk = tc_link_receiver_key(call)
+    tc_link_binder_value(rk, recv)
+    let im = if sig < 0 { -1 } else { tc_method_block.get(fnsig_pool.get(sig).unwrap().decl) ?? -1 }
+    let head = if im == -1 { -1 } else { tc_impl_recv_tids.get(im) ?? -1 }
+    let mut reached: List[Str] = []
+    if head >= 0 {
+        tc_link_typevar_keys(head, reached)
+        tc_link_formal(call, head, rk)
+    }
     for (k, _) in rbinds {
-        let b = tc_link_binder_key(call, k)
-        tc_link_binder_value(b, recv)
-        tc_link_join(b, tc_link_receiver_key(call))
+        if reached.contains(k) { continue }
+        let name = k.split("|").last() ?? k
+        // With no impl head to read (a trait's default body), nothing tells which part of the
+        // receiver a binder is, so it takes the receiver whole.
+        if name == "Self" || head < 0 {
+            tc_link_join(tc_link_binder_key(call, k), rk)
+            continue
+        }
+        // The binds hold a binder under its bare name beside its scoped key, and the two are one
+        // binder. A binder the head reaches under neither name holds no part of the receiver, so
+        // it links nothing: joining it to the whole receiver would let a written type cover a
+        // literal it does not write.
+        let mut twin = ""
+        for r in reached { if r.ends_with("|{name}") || r == name { twin = r } }
+        if twin != "" { tc_link_join(tc_link_binder_key(call, k), tc_link_binder_key(call, twin)) }
     }
 }
 
@@ -8783,8 +8922,7 @@ fn tc_link_receiver_key(call: Int) -> Int {
 fn tc_link_node_key(n: Int) -> Int {
     let have = tc_calls.link_node_keys.get(n) ?? 0
     if have != 0 { return have }
-    let fresh = tc_calls.link_next
-    tc_calls.link_next = fresh - 1
+    let fresh = tc_link_fresh()
     tc_calls.link_node_keys.insert(n, fresh)
     fresh
 }
@@ -8812,7 +8950,25 @@ fn tc_link_builtin_result(call: Int) ! State {
     }
     match builtin_result_receiver_reach(id) {
         ReceiverReach.TakenWhole => tc_link_slot_takes(tc_link_receiver_key(call))
-        ReceiverReach.TakenInPart => tc_link_covered_by(tc_calls.hint_key, tc_link_receiver_key(call))
+        ReceiverReach.TakenArg(i) => tc_link_slot_takes(tc_link_slot(tc_link_receiver_key(call), i))
+        ReceiverReach.TakenArgIn(i) => tc_link_join(tc_link_result_arg(), tc_link_slot(tc_link_receiver_key(call), i))
+        ReceiverReach.TakenEntries => {
+            let rk = tc_link_receiver_key(call)
+            let pair = tc_link_result_arg()
+            tc_link_join(tc_link_slot(pair, 0), tc_link_slot(rk, 0))
+            tc_link_join(tc_link_slot(pair, 1), tc_link_slot(rk, 1))
+        }
+        ReceiverReach.TakenEnumerated => tc_link_join(tc_link_slot(tc_link_result_arg(), 1), tc_link_slot(tc_link_receiver_key(call), 0))
+        ReceiverReach.TakenZipped => {
+            let pair = tc_link_result_arg()
+            tc_link_join(tc_link_slot(pair, 0), tc_link_slot(tc_link_receiver_key(call), 0))
+            let args = node_args(call)
+            if args != -1 && sublist_length(args) > 0 {
+                let other = tc_link_zip_arg(sublist_get(args, 0))
+                tc_link_whole_value(other, HintLink { site: -1, key: other })
+                tc_link_join(tc_link_slot(pair, 1), tc_link_slot(other, 0))
+            }
+        }
         ReceiverReach.Untaken => {}
     }
     let args = node_args(call)
@@ -8827,13 +8983,26 @@ fn tc_link_builtin_result(call: Int) ! State {
                 if node_kind(v) == NodeKind.Closure {
                     tc_link_arg_to_slot(v)
                     let ps = node_params(v)
-                    if ps != -1 && elem_param < sublist_length(ps) { tc_link_join(sublist_get(ps, elem_param), tc_link_receiver_key(call)) }
+                    if ps != -1 && elem_param < sublist_length(ps) { tc_link_join(sublist_get(ps, elem_param), tc_link_slot(tc_link_receiver_key(call), 0)) }
                 }
             }
             BuiltinArgFlow.NoFlow => {}
         }
         j = j + 1
     }
+}
+
+// The other sequence of a `zip`, which its arm infers under its own key.
+fn tc_link_zip_arg(a: Int) -> Int {
+    if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+}
+
+// The key of the type argument of the value that fills the slot of the hint now installed. A
+// written type with no key of its own still covers that argument through a fresh one.
+fn tc_link_result_arg() -> Int {
+    let k = if tc_calls.hint_key == -1 { tc_link_fresh() } else { tc_calls.hint_key }
+    tc_link_attach(k, tc_calls.hint_site)
+    tc_link_slot(k, 0)
 }
 
 // The slot of the hint now installed takes argument `v` whole.
@@ -8877,17 +9046,15 @@ fn tc_link_call_return(sig: Int, call: Int) ! State {
     if tc_calls.hint_site == -1 && tc_calls.hint_key == -1 { return }
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.ret < 0 { return }
-    let mut keys: List[Str] = []
-    tc_link_typevar_keys(fs.ret, keys)
-    if keys.len() == 0 {
+    if !tc_link_holds_typevar(fs.ret) {
         if fs.decl >= 0 { tc_link_attach(tc_calls.hint_key, node_type_ann(fs.decl)) }
         return
     }
-    for k in keys {
-        let b = tc_link_binder_key(call, k)
-        tc_link_attach(b, tc_calls.hint_site)
-        tc_link_join(b, tc_calls.hint_key)
-    }
+    // Not the call's own node key: a method call's node key is its receiver.
+    let k = tc_link_binder_key(call, "#ret")
+    tc_link_attach(k, tc_calls.hint_site)
+    tc_link_join(k, tc_calls.hint_key)
+    tc_link_formal(call, fs.ret, k)
 }
 
 // Each type argument written at `call_node` links the arguments of its type parameter.
@@ -8947,11 +9114,19 @@ fn tc_link_place(e: Int) -> HintLink ! State {
 // The hint of a value that fills a declared field or payload whose declaration writes `ann`
 // and types `declared`. A type the declaration writes in full is that value's written type; one
 // that names the declaration's own type parameter is written only where the parameter is, so
-// the value keeps the link of the hint it narrows from. Either way it still joins the enclosing
-// value's key, since it fills a part of that value too.
-fn tc_link_field(ann: Int, declared: Int) -> HintLink ! State {
-    if ann == -1 || declared < 0 || tc_tid_has_bare_typevar(declared) != 0 { return tc_link_here() }
-    HintLink { site: ann, key: tc_calls.hint_key }
+// the value keeps the link of the hint it narrows from, and joins the type argument of the
+// enclosing value that the parameter names: in `P2 { a: x, b: y }` of `type P2[A, B]`, `x`
+// joins the first type argument and `y` the second. `decl` declares the parameters.
+fn tc_link_field(ann: Int, declared: Int, decl: Int) -> HintLink ! State {
+    if ann == -1 || declared < 0 || tc_tid_has_bare_typevar(declared) != 0 {
+        let owner = tc_calls.hint_key
+        if owner == -1 || declared < 0 || !tc_link_holds_typevar(declared) { return tc_link_here() }
+        let at = tc_link_fresh()
+        tc_link_decl_parts(declared, at, owner, decl)
+        return HintLink { site: tc_calls.hint_site, key: at }
+    }
+    // A field the declaration writes in full is no part of the enclosing value's type arguments.
+    tc_link_written(ann)
 }
 
 // The written type of payload `i` of variant `var_idx` at a construction whose arguments are
@@ -9025,9 +9200,14 @@ fn tc_site_reported(n: Int, ty: Int, trait_key: Str) -> Bool ! State {
 }
 
 // Whether a written type that inference links literal `node` to reported that `ty` misses
-// `trait_key`, so the literal's own failure is that report again.
-fn tc_literal_covered(node: Int, ty: Int, trait_key: Str) -> Bool ! State {
-    let mut todo = [tc_link_root(node)]
+// `trait_key`, so the literal's own failure is that report again. The failing type argument is
+// argument `i` of the literal, so a written type that writes that argument covers it too, as
+// `W[Bad]` covers the `S[Bad]` its field `s: S[A]` holds.
+fn tc_literal_covered(node: Int, i: Int, ty: Int, trait_key: Str) -> Bool ! State {
+    let r0 = tc_link_root(node)
+    let mut todo = [r0]
+    let arg = tc_calls.link_slot_keys.get("{r0}#{i}") ?? 0
+    if arg != 0 { todo.push(tc_link_root(arg)) }
     let mut seen: Set[Int] = Set()
     while todo.len() > 0 {
         let r = todo.pop().unwrap()
@@ -9036,7 +9216,7 @@ fn tc_literal_covered(node: Int, ty: Int, trait_key: Str) -> Bool ! State {
         for s in tc_calls.link_sites.get(r) ?? [] {
             if tc_site_reported(s, ty, trait_key) { return true }
         }
-        for by in tc_calls.link_covered_by.get(r) ?? [] { todo.push(tc_link_root(by)) }
+        for up in tc_calls.link_slot_of.get(r) ?? [] { todo.push(tc_link_root(up)) }
     }
     false
 }
@@ -9203,7 +9383,7 @@ fn tc_flush_instance_sites() ! TypeCheck.Resolve, Diag.Report {
         let mut i = 0
         while i < args.len() {
             let m = tc_declared_bound_miss(decl, i, args)
-            if m.trait_key != "" && !tc_literal_covered(node, args.get(i).unwrap(), m.trait_key) { tc_report_instance_bound(node, decl, i, args, m) }
+            if m.trait_key != "" && !tc_literal_covered(node, i, args.get(i).unwrap(), m.trait_key) { tc_report_instance_bound(node, decl, i, args, m) }
             i = i + 1
         }
     }
@@ -12847,10 +13027,19 @@ fn check_builtin_arg(method: Str, arg_idx: Int, expected_t: Int, args_sl: Int, c
     check_arg_value("{container_label}.{method}", arg_idx, expected_t, sublist_get(args_sl, arg_idx), true, tc_link_receiver())
 }
 
+// An argument that fills type argument `part` of the receiver, as the element `List.push` takes
+// or the value `Map.insert` takes, so it joins that type argument and not the whole receiver.
+fn check_builtin_part_arg(method: Str, arg_idx: Int, expected_t: Int, args_sl: Int, container_label: Str, part: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if args_sl == -1 { return }
+    if arg_idx >= sublist_length(args_sl) { return }
+    let recv = tc_link_receiver()
+    check_arg_value("{container_label}.{method}", arg_idx, expected_t, sublist_get(args_sl, arg_idx), true, HintLink { site: recv.site, key: tc_link_slot(recv.key, part) })
+}
+
 // The key argument of a Map or Set method, a body use of the container's key type: the
 // argument fixes a key inference left open, so the key is judged after it.
 fn tc_check_key_arg(method: Str, key_t: Int, args_sl: Int, container_label: Str) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    check_builtin_arg(method, 0, key_t, args_sl, container_label)
+    check_builtin_part_arg(method, 0, key_t, args_sl, container_label, 0)
     if args_sl == -1 || sublist_length(args_sl) == 0 { return }
     let role = if container_label == "Map" { HashRole.MapKey } else { HashRole.SetElement }
     tc_refuse_unbounded_key(key_t, role, sublist_get(args_sl, 0))
@@ -18975,7 +19164,7 @@ fn tc_bind_struct_lit_field(stid: Int, bare: Str, f: Int, declared: Int, binds: 
     // spread may yet determine.
     let at_inst = tc_field_target_hint(bare, declared)
     tc_seed_declared_field(declared, at_inst, node_value(f), tc_fr_slot(FR_SLOT_FIELD, bare, node_name(f), -1, 0))
-    let ftid = tc_infer_field_value_under(at_inst, node_value(f), tc_link_field(tc_struct_field_type_ann(stid, node_name(f)), declared))
+    let ftid = tc_infer_field_value_under(at_inst, node_value(f), tc_link_field(tc_struct_field_type_ann(stid, node_name(f)), declared, tc_struct_decl_of_tid(stid)))
     // A field type still naming the struct's own parameter is only half solved, so the
     // walk must not carry it into the value's tails and pin each arm from it. A value
     // that is itself a return-only call or an empty container still meets it at the
@@ -33761,7 +33950,7 @@ fn tc_alias_carrier_call_tid(head: Int, spelled: Str, variant: Str, args_sl: Int
     let h = ty_pool.get(tc_resolve(head)).unwrap()
     let slot = if variant == "Err" { h.inner2 } else { h.inner1 }
     if args_sl != -1 && sublist_length(args_sl) == 1 {
-        check_arg_value(spelled, 0, slot, sublist_get(args_sl, 0), false, tc_link_here())
+        check_arg_value(spelled, 0, slot, sublist_get(args_sl, 0), false, tc_link_here_part(if variant == "Err" { 1 } else { 0 }))
     }
     tc_note_open_value(node, head)
 }
@@ -34196,7 +34385,7 @@ fn tc_check_variant_payload_values_at(label: Str, var_idx: Int, args_sl: Int, in
         // reported; a mismatch against no field would be a second report of one mistake.
         if p.field != -1 && tc_tid_is_no_info(p.field) == 0 {
             // A payload typed by the enum's own type parameter joins; projection is no join.
-            check_arg_value(label, i, tc_subst_evfield_from_instance(p.field, inst), p.value, tc_handler_effect_of(p.field) != "", tc_link_field(tc_variant_payload_ann(var_idx, args_sl, i), p.field))
+            check_arg_value(label, i, tc_subst_evfield_from_instance(p.field, inst), p.value, tc_handler_effect_of(p.field) != "", tc_link_field(tc_variant_payload_ann(var_idx, args_sl, i), p.field, evar_pool.get(var_idx).unwrap().enum_decl))
             tids.push(tc_pin_tail_tid(p.value))
         } else {
             tids.push(infer_type(p.value))
@@ -35145,7 +35334,7 @@ fn tc_infer_enum_structlit_field_values(enum_tid: Int, vname: Str, flds_sl: Int)
                 let _ = infer_type(v)
             } else {
                 let hint_declared = declared != -1 && tc_tid_is_no_info(declared) == 0
-                let frame = if hint_declared { tc_hint_enter(declared, tc_link_field(tc_variant_field_ann(var_idx, node_name(f)), raw)) } else { tc_hint_enter(tc_construct_hint, tc_link_here()) }
+                let frame = if hint_declared { tc_hint_enter(declared, tc_link_field(tc_variant_field_ann(var_idx, node_name(f)), raw, evar_pool.get(var_idx).unwrap().enum_decl)) } else { tc_hint_enter(tc_construct_hint, tc_link_here()) }
                 if hint_declared { tc_seed_declared_field(raw, declared, v, tc_fr_variant_slot(enum_tid, vname, node_name(f))) }
                 let vt = infer_type(v)
                 tc_hint_leave(frame)
@@ -35182,7 +35371,7 @@ fn tc_enum_structlit_instance_tid(enum_tid: Int, vname: Str, flds_sl: Int) -> In
         if declared != -1 {
             let at_inst = tc_field_target_hint(tc_instance_base_name(enum_tid), declared)
             tc_seed_declared_field(declared, at_inst, node_value(f), tc_fr_variant_slot(enum_tid, vname, node_name(f)))
-            let ftid = tc_infer_field_value_under(at_inst, node_value(f), tc_link_field(tc_variant_field_ann(var_idx, node_name(f)), declared))
+            let ftid = tc_infer_field_value_under(at_inst, node_value(f), tc_link_field(tc_variant_field_ann(var_idx, node_name(f)), declared, decl))
             unify_value_typevar_binds(declared, ftid, binds)
         } else {
             // A field name the variant does not declare is still an expression that must carry
@@ -44749,14 +44938,17 @@ fn tc_carrier_slot_from_hint(want: TyKind, slot: Int) -> Int {
 // types those descents publish ARE this function's effect.
 @allow(UnrestoredMutation)
 fn tc_infer_coalesce(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    // The default and the left's value both fill the slot of the whole `??`, so they share one
-    // key, which the slot joins. A left that is a call has no place, and links its answer here.
+    // The default and the value the left holds both fill the slot of the whole `??`, so they
+    // share one key, which the slot joins. The left is the Option of that value, so its type
+    // argument is that key. A left that is a call has no place, and links its answer here.
     let kq = tc_link_node_key(node)
     tc_link_slot_takes(kq)
-    let fl = tc_hint_enter(tc_construct_hint, HintLink { site: tc_calls.hint_site, key: kq })
+    let kl = tc_link_fresh()
+    tc_link_join(tc_link_slot(kl, 0), kq)
+    let fl = tc_hint_enter(tc_construct_hint, HintLink { site: tc_calls.hint_site, key: kl })
     let lt = infer_type(node_left(node))
     tc_hint_leave(fl)
-    tc_link_whole_value(node_left(node), HintLink { site: -1, key: kq })
+    tc_link_whole_value(node_left(node), HintLink { site: -1, key: kl })
     let place = tc_link_place(node_left(node))
     let right_link = HintLink { site: if place.site != -1 { place.site } else { tc_calls.hint_site }, key: kq }
     let left_k = type_kind(lt)
@@ -44848,6 +45040,13 @@ fn tc_infer_under_hint(node: Int, hint: Int, link: HintLink) -> Int ! TypeCheck.
     t
 }
 
+// The other sequence of a `zip` fills the second part of each pair, not the slot of the call, so
+// it is inferred under its own key, which the call's result joins part by part.
+fn tc_infer_zip_arg(a: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let other = tc_link_zip_arg(a)
+    tc_infer_under_hint(a, tc_construct_hint, HintLink { site: -1, key: other })
+}
+
 fn infer_carrier_arg(arg_node: Int, carrier: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let k = type_kind(tc_construct_hint)
     let mut inner_hint = tc_construct_hint
@@ -44856,7 +45055,7 @@ fn infer_carrier_arg(arg_node: Int, carrier: Str) -> Int ! TypeCheck.Resolve, Ty
     } else if (carrier == "Some" && k == TyKind.Option) || (carrier == "Ok" && k == TyKind.Result) {
         if tc_construct_hint >= 0 { inner_hint = ty_pool.get(tc_construct_hint).unwrap().inner1 }
     }
-    let inner = tc_infer_under_hint(arg_node, inner_hint, tc_link_here())
+    let inner = tc_infer_under_hint(arg_node, inner_hint, tc_link_here_part(if carrier == "Err" { 1 } else { 0 }))
     // Inference never picks Never for an open slot (§3.2): a diverging payload leaves the
     // slot to the hint or to a later use.
     if tc_resolve(inner) == TYPE_NEVER {
@@ -44912,8 +45111,8 @@ fn tc_list_elem_contribution(elem: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Re
             let h = resolve_alias_tid(tc_construct_hint)
             if type_kind(h) == TyKind.List { elem_hint = tc_tid_child(h, 0) }
         }
-        let t = tc_infer_under_hint(elem, elem_hint, tc_link_here())
-        tc_link_whole_value(elem, tc_link_here())
+        let t = tc_infer_under_hint(elem, elem_hint, tc_link_here_part(0))
+        tc_link_whole_value(elem, tc_link_here_part(0))
         return t
     }
     let src_t = tc_resolve(infer_type(node_value(elem)))
@@ -46530,7 +46729,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             if method == "zip" {
                 if check_builtin_arity("Iterator", method, 1, args_sl, node) == 0 { return tc_error_recovery_tid() }
-                let other_t = tc_resolve(infer_type(sublist_get(args_sl, 0)))
+                let other_t = tc_resolve(tc_infer_zip_arg(sublist_get(args_sl, 0)))
                 // tc_tid_iter_elem answers the give-up singleton, not -1, for a receiver that is
                 // not iterable, so the singleton is the predicate for "not an iterable" here.
                 // An argument whose own type is not yet determined is not yet known to be wrong.
@@ -46603,12 +46802,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 return obj_t
             }
             if method == "push" {
-                check_builtin_arg(method, 0, elem, args_sl, "List")
+                check_builtin_part_arg(method, 0, elem, args_sl, "List", 0)
                 return TYPE_VOID
             }
             if method == "set" || method == "insert" {
                 check_builtin_arg(method, 0, TYPE_INT, args_sl, "List")
-                check_builtin_arg(method, 1, elem, args_sl, "List")
+                check_builtin_part_arg(method, 1, elem, args_sl, "List", 0)
                 return TYPE_VOID
             }
             // Bare T, not Option: an index out of range panics, as `xs[i]` does.
@@ -46657,7 +46856,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // sublist_get panics out of bounds — so the arity is reported first and
                 // the arm stops.
                 if check_builtin_arity("List", method, 1, args_sl, node) == 0 { return tc_error_recovery_tid() }
-                let other_t = tc_resolve(infer_type(sublist_get(args_sl, 0)))
+                let other_t = tc_resolve(tc_infer_zip_arg(sublist_get(args_sl, 0)))
                 let other_elem = tc_tid_list_elem(other_t)
                 if other_elem < 0 {
                     tc_error_at("argument 1 of `List.zip` expects a List, got {type_to_str(other_t)}", sublist_get(args_sl, 0))
@@ -46739,7 +46938,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_note_deferred_use(node, elem, obj_t, UseJudge.ListScan(method))
                 let need = tc_list_scan_elem_need(elem)
                 if need.len() > 0 { return tc_refuse_list_scan(node, obj_t, need, method) }
-                check_builtin_arg(method, 0, elem, args_sl, "List")
+                check_builtin_part_arg(method, 0, elem, args_sl, "List", 0)
                 if method == "index_of" { return make_option_type(TYPE_INT) }
                 return TYPE_BOOL
             }
@@ -46798,7 +46997,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let im_binders = if im != -1 { node_impl_binders(im) } else { -1 }
                     if im != -1 && im_binders != -1 && sublist_length(im_binders) == 1 {
                         let binds = tc_builtin_recv_call_binds(sig, obj_t)
-                        tc_link_self_binders(node, binds, recv_node)
+                        tc_link_self_binders(node, sig, binds, recv_node)
                         // The effect check charges the trait's row, which bounds every impl's.
                         nr_note_call_decl(node, tc_trait_method_decl(sole_trait, method))
                         // binds must exist before this call: a bare-literal argument whose
@@ -46990,7 +47189,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             if method == "insert" {
                 tc_check_key_arg(method, key_t, args_sl, "Map")
-                check_builtin_arg(method, 1, val_t, args_sl, "Map")
+                check_builtin_part_arg(method, 1, val_t, args_sl, "Map", 1)
                 return TYPE_VOID
             }
             if method == "clear" { return TYPE_VOID }
@@ -47027,7 +47226,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_k == TyKind.Channel {
             let elem = ty_pool.get(tc_resolve(obj_t)).unwrap().inner1
             if method == "send" {
-                check_builtin_arg(method, 0, elem, args_sl, "Channel")
+                check_builtin_part_arg(method, 0, elem, args_sl, "Channel", 0)
                 return TYPE_VOID
             }
             // An Option: None only once the channel is closed and drained, so closed is
@@ -47168,7 +47367,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if tc_ptr_pointee_is_void(pointee) {
                     tc_report_void_pointee_access(node, false)
                 } else {
-                    check_builtin_arg(method, 0, pointee, args_sl, "Ptr")
+                    check_builtin_part_arg(method, 0, pointee, args_sl, "Ptr", 0)
                 }
                 return TYPE_VOID
             }
@@ -47392,7 +47591,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         tc_check_method_impl_bounds(bsig, obj_t, node)
                         let bview = tc_call_view_sig(bsig)
                         let bbinds = tc_builtin_recv_call_binds(bsig, obj_t)
-                        tc_link_self_binders(node, bbinds, recv_node)
+                        tc_link_self_binders(node, bsig, bbinds, recv_node)
                         let btids = check_arg_shapes_with_binds("{bname}.{method}", bview, node_args(node), 1, node, bbinds)
                         // Which declaration this call reached. Phase 1 could not say: it has
                         // no receiver type, and the receiver is the only thing that tells two
@@ -47456,7 +47655,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // A parameter that spells `Self` takes the receiver's type, so an argument
                 // for it is checked against the receiver.
                 let rbinds = tc_impl_binds_at_call(sig, obj_t)
-                tc_link_self_binders(node, rbinds, recv_node)
+                tc_link_self_binders(node, sig, rbinds, recv_node)
                 let ibinds = tc_with_self_binds(rbinds, obj_t)
                 tc_check_method_impl_bounds(sig, obj_t, node)
                 let sdecl = fnsig_pool.get(sig).unwrap().decl
@@ -48470,7 +48669,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         let mut i = 0
         while i < sublist_length(elems_sl) {
             let elem = sublist_get(elems_sl, i)
-            elem_types.push(if tl_narrow != 0 { tc_infer_under_hint(elem, tc_tid_child(tl_hint, i), tl_written) } else { infer_type(elem) })
+            let part = HintLink { site: tl_written.site, key: tc_link_slot(tl_written.key, i) }
+            elem_types.push(tc_infer_under_hint(elem, if tl_narrow != 0 { tc_tid_child(tl_hint, i) } else { tc_construct_hint }, part))
             i = i + 1
         }
         return make_tuple_type(elem_types)
