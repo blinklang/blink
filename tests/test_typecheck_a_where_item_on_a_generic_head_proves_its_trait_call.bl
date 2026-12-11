@@ -1,0 +1,177 @@
+// An impl's `where` item can name a generic type at the impl's binders (`where Cfg[T]: Load[T]`).
+// It proves a static call of the trait on the bare head (`Cfg.load(self.v)`) and a method call on
+// a value of that type, and fixes the head's own arguments as an impl would. A `where` item at
+// other type arguments (`Cfg[Int]`) states another type and proves nothing about `Cfg[T]`. With
+// no item, the E0306 names the call's types and writes the item as help (sections/03_types.md
+// §3.6 *In an impl body*). A head that nothing fixes is under-determined (§3.4).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_where_item_on_a_generic_head_proves_its_trait_call"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl is refused with exactly one error, `code`, at `at` that has `says` and, when it is
+// set, the help `help`, and no no-bound note.
+fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str, help: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if help != "" && !out.contains("help: {help}") { problems.push("{name}: want the help `{help}`") }
+    if out.contains("no bound fixes this") { problems.push("{name}: want no no-bound note") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_where_help(name: Str, src: Str, at: Str, says: Str, help: Str) -> Str ! FS.Write, Process.Spawn {
+    expect_one_error(name, src, "TraitBoundNotSatisfied", at, says, help)
+}
+
+fn expect_checks(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    if r.end != ChildEnd.Exited(0) { return "{name}: want exit 0, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// Four lines, so the impl is on line 5.
+let LOAD_SRC = "trait Load[S] \{ fn load(s: S) -> Self }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+let MIX_SRC = "trait Mix[S] \{ fn mix(self, s: S) -> Str }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+let MAIN_X = "fn main() \{ io.println(\"x\") }\n"
+
+test "a where item on a generic head proves a static call that leaves the head's argument open" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let bare = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
+    let hinted = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(self.v)\n c.name } }\n"
+    let list_arg = "impl[T] Sh for W[T] where Cfg[List[T]]: Load[List[T]] \{ fn n(self) -> Str \{ let c: Cfg[List[T]] = Cfg.load([self.v])\n c.name } }\n"
+    // The item fixes the head's argument, so the value has the item's type.
+    let fixed = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let c = Cfg.load(self.v)\n let a: List[T] = c.a\n c.name } }\n"
+    report([
+        expect_runs("generic_head_where_bare", "{LOAD_SRC}{bare}{MAIN_X}", "x"),
+        expect_runs("generic_head_where_hinted", "{LOAD_SRC}{hinted}{MAIN_X}", "x"),
+        expect_runs("generic_head_where_list_arg", "{LOAD_SRC}{list_arg}{MAIN_X}", "x"),
+        expect_runs("generic_head_where_fixes_arg", "{LOAD_SRC}{fixed}{MAIN_X}", "x"),
+    ])
+}
+
+test "a call a where item on a generic head proves runs through the impl it names" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let any = "impl[A] Load[A] for Cfg[A] \{ fn load(s: A) -> Cfg[A] \{ Cfg \{ name: \"p\", a: [s] } } }\n"
+    let bare = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
+    let main = "fn main() \{ io.println(W \{ v: 3 }.n()) }\n"
+    // A literal argument leaves the head's argument to the expected type.
+    let int_any = "impl[A] Load[Int] for Cfg[A] \{ fn load(s: Int) -> Cfg[A] \{ Cfg \{ name: \"q\{s}\", a: [] } } }\n"
+    let lit = "impl[T] Sh for W[T] where Cfg[T]: Load[Int] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(5)\n c.name } }\n"
+    report([
+        expect_runs("generic_head_where_runs", "{LOAD_SRC}{bare}{any}{main}", "p"),
+        expect_runs("generic_head_where_literal_runs", "{LOAD_SRC}{lit}{int_any}{main}", "q5"),
+    ])
+}
+
+test "the expected type of a call fixes a generic head and not a receiver's head" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let to_int = "trait Rs \{ fn rs(self) -> Cfg[Int] }\nimpl[A] Rs for Cfg[A] \{ fn rs(self) -> Cfg[Int] \{ Cfg \{ name: self.name, a: [] } } }\n"
+    // The `Cfg[Int]` expected of `.rs()` says nothing of the head of `Cfg.load`.
+    let recv = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let x: Cfg[Int] = Cfg.load(self.v).rs()\n x.name } }\n"
+    let load_int = "trait Load[S] \{ fn load(s: S) -> Cfg[Int] }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+    // The expected type meets the trait function's result, which is not `Self`.
+    let ret = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let x: Cfg[Int] = Cfg.load(self.v)\n x.name } }\n"
+    report([
+        expect_checks("generic_head_hint_not_receiver", "{LOAD_SRC}{recv}{to_int}{MAIN_X}"),
+        expect_checks("generic_head_hint_meets_result", "{load_int}{ret}{MAIN_X}"),
+    ])
+}
+
+test "a where item on a generic head proves a method call on a value of that type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let body = "impl[T] Sh for W[T] where Cfg[T]: Mix[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.mix(self.v) } }\n"
+    // A literal argument does not hide the head's type parameter.
+    let lit = "impl[T] Sh for W[T] where Cfg[T]: Mix[Int] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.mix(1) } }\n"
+    report([
+        expect_runs("generic_head_where_receiver", "{MIX_SRC}{body}{MAIN_X}", "x"),
+        expect_runs("generic_head_where_receiver_literal", "{MIX_SRC}{lit}{MAIN_X}", "x"),
+    ])
+}
+
+test "a where item on a builtin generic head proves a method call on it" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Mix[S] \{ fn mix(self, s: S) -> Str }\ntype W[T] \{ v: T, xs: List[T] }\ntrait Sh \{ fn n(self) -> Str }\nimpl[A] Mix[A] for List[A] \{ fn mix(self, s: A) -> Str \{ \"m\{self.len()}\" } }\n"
+    let body = "impl[T] Sh for W[T] where List[T]: Mix[T] \{ fn n(self) -> Str \{ self.xs.mix(self.v) } }\n"
+    let main = "fn main() \{ io.println(W \{ v: 1, xs: [1, 2] }.n()) }\n"
+    report([expect_runs("builtin_head_where_receiver", "{src}{body}{main}", "m2")])
+}
+
+test "a where item at other type arguments of the head does not prove the call" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hinted = "impl[T] Sh for W[T] where Cfg[Int]: Load[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(self.v)\n c.name } }\n"
+    let says = "`Cfg.load` needs `impl Load[T] for Cfg[T]`, and no impl of it holds for every type"
+    let help = "write `where Cfg[T]: Load[T]` on the impl"
+    report([expect_where_help("generic_head_where_other_arg", "{LOAD_SRC}{hinted}{MAIN_X}", "5:83", says, help)])
+}
+
+test "a static call on a generic head with no where item names the call's types and the where item" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hinted = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(self.v)\n c.name } }\n"
+    let says = "`Cfg.load` needs `impl Load[T] for Cfg[T]`, and no impl of it holds for every type"
+    let help = "write `where Cfg[T]: Load[T]` on the impl"
+    let lit = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(5)\n c.name } }\n"
+    let lit_says = "`Cfg.load` needs `impl Load[Int] for Cfg[T]`, and no impl of it holds for every type"
+    report([
+        expect_where_help("generic_head_no_where_hinted", "{LOAD_SRC}{hinted}{MAIN_X}", "5:59", says, help),
+        expect_where_help("generic_head_no_where_literal", "{LOAD_SRC}{lit}{MAIN_X}", "5:59", lit_says, "write `where Cfg[T]: Load[Int]` on the impl"),
+    ])
+}
+
+// The impl the call owes depends on the head's argument, so the argument is reported, and no
+// head is guessed for an E0306.
+test "a static call on a generic head that nothing fixes is under-determined" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let bare = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
+    // Two items that both fit fix nothing.
+    let two = "impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
+    let says = "type parameter `A` of `Cfg` is unbound at this call and nothing supplies it"
+    report([
+        expect_one_error("generic_head_open_no_where", "{LOAD_SRC}{bare}{MAIN_X}", "CannotInferType", "5:43", says, "give the result a type annotation"),
+        expect_one_error("generic_head_open_two_where", "{LOAD_SRC}{two}{MAIN_X}", "CannotInferType", "5:84", says, "give the result a type annotation"),
+    ])
+}
+
+test "a method call on a generic head with no where item and no impl is unresolved" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let body = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n c.mix(self.v) } }\n"
+    report([expect_one_error("generic_head_receiver_no_where", "{MIX_SRC}{body}{MAIN_X}", "UnresolvedMethod", "6:2", "unresolved method `.mix` on type Cfg[T]", "")])
+}

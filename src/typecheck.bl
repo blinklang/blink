@@ -49242,21 +49242,35 @@ fn tc_where_states_impl(head: Int, trait_name: Str, args: List[Int]) -> Bool ! T
 // As tc_where_states_impl; with `supers` false, only the trait an item writes counts, not its
 // supertraits.
 fn tc_where_states_impl_from(head: Int, trait_name: Str, args: List[Int], supers: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    tc_where_subject_stating(head, trait_name, args, supers, false) >= 0
+}
+
+// The subject of the `where` item that states `impl {trait_name}[args]` for `head`, or -1. With
+// `open`, an argument `head` leaves open fits any type, and the subject must be the only one
+// that fits: the item fixes that argument, as an impl would, and two items fix nothing.
+fn tc_where_subject_stating(head: Int, trait_name: Str, args: List[Int], supers: Bool, open: Bool) -> Int ! TypeCheck.Resolve, Diag.Report {
+    let mut found = -1
     for f in tc_tp_frames {
         if !tc_frame_is_where(f) { continue }
         let subject = tc_where_subject_at(f.bounds_node, Map())
-        if subject < 0 || !tc_tid_same_type(subject, head) { continue }
+        if subject < 0 || !tc_tid_same_type_at(head, subject, open, Map()) { continue }
+        if found >= 0 && tc_tid_same_type(found, subject) { continue }
         // `where Cfg: Load[Int] + Load[T]` states each of its instances, as two items do.
         let bounds = if node_kind(f.bounds_node) == NodeKind.TypeParam { node_elements(f.bounds_node) } else { -1 }
+        let mut states = false
         for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
             let insts = tc_bound_insts_of(sublist_get(bounds, i), subject)
             for k in 0..(if supers || insts.len() < 1 { insts.len() } else { 1 }) {
                 let inst = insts.get(k).unwrap()
-                if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { return true }
+                if inst.tr == trait_name && tc_tids_same_types(inst.args, args) { states = true }
             }
         }
+        if !states { continue }
+        if !open { return subject }
+        if found >= 0 { return -1 }
+        found = subject
     }
-    false
+    found
 }
 
 // Whether a `where` item of the impl around the body states some instance of `trait_name`
@@ -49405,11 +49419,11 @@ fn tc_static_trait_body_obligation(node: Int, written: Str, head: StaticHead, he
 // generic body may owe an impl for every type; the index is -1 when the call cannot owe one.
 fn tc_body_obligation_trait_fn(head: StaticHead, head_type: Int, method: Str, args_sl: Int) -> (Int, Int) ! TypeCheck.Resolve, Diag.Report {
     let none = (-1, -1)
-    if !tc_call_may_owe_body_obligation(args_sl) { return none }
+    if tc_tp_frames.len() == 0 || args_sl == -1 { return none }
     if tc_static_head_sig(head, method) != -1 || tc_name_is_tparam_in_scope(head.owner) != 0 { return none }
     // A builtin head (`Int.load(a)`) has no named-type entry, so the head resolves as a type.
     let recv = if head_type != -1 { head_type } else { resolve_alias_tid(resolve_type_name(head.owner)) }
-    if recv < 0 || !tc_conversion_side_settled(recv) { return none }
+    if recv < 0 || !tc_call_may_owe_body_obligation(recv, args_sl) { return none }
     let idx = tc_body_obligation_trait_idx(recv, head.owner, method, false)
     if idx < 0 { none } else { (recv, idx) }
 }
@@ -49419,7 +49433,7 @@ fn tc_body_obligation_trait_fn(head: StaticHead, head_type: Int, method: Str, ar
 // (tc_static_trait_body_obligation). Answers the call's type when it reports, else -1.
 fn tc_receiver_trait_body_obligation(node: Int, recv: Int, method: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let args_sl = node_args(node)
-    if !tc_call_may_owe_body_obligation(args_sl) || !tc_conversion_side_settled(recv) { return -1 }
+    if !tc_call_may_owe_body_obligation(recv, args_sl) { return -1 }
     // A builtin receiver keys its user impls by its kind's name (tc_builtin_receiver_name).
     let builtin = tc_builtin_receiver_name(recv)
     let tname = if builtin != "" { builtin } else { ty_pool.get(recv).unwrap().name }
@@ -49428,10 +49442,14 @@ fn tc_receiver_trait_body_obligation(node: Int, recv: Int, method: Str) -> Int !
     tc_body_obligation_trial(node, "{tc_head_shown(recv)}.{method}", recv, idx, args_sl, true)
 }
 
-// No obligation can hold a type parameter outside a generic body or in a literal, so those
-// calls skip the trial check of their arguments.
-fn tc_call_may_owe_body_obligation(args_sl: Int) -> Bool {
-    tc_tp_frames.len() > 0 && args_sl != -1 && !tc_args_all_literals(args_sl)
+// No obligation can hold a type parameter outside a generic body, or in a call whose head is
+// concrete and whose arguments are literals, so those calls skip the trial check of their
+// arguments. A generic head (`Cfg` or `Cfg[T]`) may hold one whatever its arguments are.
+fn tc_call_may_owe_body_obligation(recv: Int, args_sl: Int) -> Bool {
+    if tc_tp_frames.len() == 0 || args_sl == -1 { return false }
+    let c = tc_conversion_side_class(recv)
+    if c < 0 { return false }
+    c == 1 || tc_fresh_instance_tid(recv) != recv || !tc_args_all_literals(args_sl)
 }
 
 // The trait function, as a tc_tmsig_pool index, that a call of `method` on `recv` (whose
@@ -49480,15 +49498,18 @@ fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bo
 }
 
 // Checks the arguments against the trait function `idx` with each trait argument open, and
-// reports E0306 when they put a type parameter of the function into one. Answers the call's
-// type when it reports, else -1, and the usual path checks the arguments again against its impl.
+// reports E0306 when they or the head put a type parameter of the function into the impl the
+// call owes, or E0301 when nothing fixes the head. Answers the call's type when it reports or a
+// `where` item proves the call, else -1, and the usual path checks the arguments again against
+// its impl.
 fn tc_body_obligation_trial(node: Int, call: Str, recv: Int, idx: Int, args_sl: Int, receiver: Bool) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let tm = tc_tmsig_pool.get(idx).unwrap()
     // The receiver is the trait function's `self`, so its arguments start one parameter in.
     let self_offset = if receiver { 1 } else { 0 }
+    let self_t = tc_fresh_instance_tid(recv)
     let mut targs: List[Int] = []
     for _ in 0..tm.tparams_count { targs.push(make_metavar()) }
-    let binds = tc_bound_call_binds(recv, idx, targs)
+    let binds = tc_bound_call_binds(self_t, idx, targs)
     let mark = tc_report_mark()
     // A trial fixes no type parameter for good, so it links nothing (call -1): the usual path
     // links the arguments once it picks the impl.
@@ -49508,27 +49529,72 @@ fn tc_body_obligation_trial(node: Int, call: Str, recv: Int, idx: Int, args_sl: 
         if c == 1 { holds_param = true }
         if tc_holds_fn_binder(t) { fn_binder = true }
     }
-    if !holds_param { return -1 }
     let ret = substitute_typevar_tid(tm.ret_tid, binds)
+    // A bare generic head (`Cfg.load(..)`) leaves its arguments open. The type expected of the
+    // call's value fixes them; a receiver's expected type is its call's, so it fixes nothing.
+    if tc_construct_hint >= 0 && tc_calls.hint_site >= 0 {
+        let hint = resolve_alias_tid(tc_resolve(tc_construct_hint))
+        if tc_tid_same_type_at(ret, hint, true, Map()) { let _ = tc_unify(ret, hint) }
+    }
+    // Else the one `where` item of the impl around the body that states the call for the head
+    // fixes them, as an impl would.
+    if tc_tid_has_unbound_metavar(self_t) != 0 && !fn_binder {
+        let subject = tc_where_subject_stating(self_t, tm.trait_name, targs, true, true)
+        if subject >= 0 { let _ = tc_unify(self_t, subject) }
+    }
+    // A head at the impl's binders (`Cfg[T]`) owes the impl as a trait argument that holds one does.
+    let head_open = tc_tid_has_unbound_metavar(self_t) != 0
+    if !head_open {
+        if tc_holds_default_body_self(self_t, tc_in_default_body()) { return -1 }
+        if tc_conversion_side_class(self_t) == 1 { holds_param = true }
+        if tc_holds_fn_binder(self_t) { fn_binder = true }
+    }
+    if !holds_param { return -1 }
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, tm.method))
     // A label or a count the trait function does not take is its own report, as on the usual
     // path. That check fills the defaults, and the second argument check types the fills.
     let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, self_offset, node, binds)
-    let head = tc_head_shown(recv)
-    // An impl's `where` item states the obligation when it names only the impl's binders and a
-    // head with no binders of its own; each instance then picks the impl by the trait arguments.
-    let where_can_state = !fn_binder && head == type_to_str(recv)
-    if where_can_state && tc_where_states_impl(recv, tm.trait_name, targs) {
+    if head_open {
+        tc_report_open_obligation_head(node, recv, self_t, ret)
+        return ret
+    }
+    // An impl's `where` item states the obligation when it names only the impl's binders; each
+    // instance then picks the impl by the head and the trait arguments.
+    if !fn_binder && tc_where_states_impl(self_t, tm.trait_name, targs) {
         let mut args: List[Int] = []
         for t in targs { args.push(tc_resolve(t)) }
         tc_record_instance_trait(node, tm.trait_name, args)
-        tc_calls.where_heads.insert(node, recv)
+        tc_calls.where_heads.insert(node, tc_resolve(self_t))
         return ret
     }
     let inst = tc_trait_instance_shown(tm.trait_name, targs)
-    let help = if where_can_state { "write `where {head}: {inst}` on the impl" } else { "" }
+    let head = type_to_str(self_t)
+    let help = if fn_binder { "" } else { "write `where {head}: {inst}` on the impl" }
     tc_report_no_impl_for_every_type(node, "`{call}`", inst, head, help)
     ret
+}
+
+// A static call on a generic head that leaves an argument of the head open while it owes an
+// impl: the impl it owes depends on that argument, so the argument is under-determined
+// (sections/03_types.md §3.4 *Where the error is reported*). A call head cannot write type
+// arguments, so the repair is the expected type, or an alias that names them.
+fn tc_report_open_obligation_head(node: Int, recv: Int, self_t: Int, ret: Int) ! TypeCheck.Resolve, Diag.Report {
+    let decl = tc_tid_decl_node(self_t)
+    let tps = node_type_params(decl)
+    let mut names: List[Str] = []
+    let mut in_ret = false
+    for i in 0..tc_tid_struct_arg_count(self_t) {
+        let a = tc_tid_struct_arg_tid(self_t, i)
+        if tc_tid_has_unbound_metavar(a) == 0 { continue }
+        names.push(node_name(sublist_get(tps, i)))
+        if tc_occurs_in(tc_resolve(a), tc_resolve(ret)) != 0 { in_ret = true }
+        tc_ud_mark_blamed(a)
+    }
+    let shown = tc_head_shown(recv)
+    let msg = tc_unbound_binders_msg(["{tc_ticked_names(names)} of `{node_name(decl)}`"], names.len(), "at this call")
+    let alias = "call the function through a type alias that names the type's arguments, such as `type Named = {shown}` with each parameter written"
+    let help = if in_ret { "give the result a type annotation, or {alias}" } else { alias }
+    diag_error_at("CannotInferType", CANNOT_INFER_TYPE, msg, node, help)
 }
 
 // Whether `tid0` holds a type parameter of the function being checked, which no `where` item of
