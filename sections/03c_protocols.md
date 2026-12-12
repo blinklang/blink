@@ -354,7 +354,7 @@ impl[T] From[List[List[T]]] for Box[T] {
 
 **Two things pick the impl:**
 
-- **The expected type of the call.** An annotation on a binding, a parameter type, a return type and a field type all fix the type parameters, and then one impl matches.
+- **The expected type of the call.** An annotation on a binding, a parameter type, a return type and a field type all fix the type parameters, and then one impl matches. When the argument matches impls but the expected type fits none of them, the call is `error[TypeError]` (E0300) at the call, not E0301 or E0306 (§3.6 *A Bound Fixes the Types of a Call*).
 - **The impl-qualified head** (*Impl-Qualified Calls* below). It names one impl by its full instance and needs no expected type.
 
 Nothing else picks. A type list on the callee, as in `Box.from[Int](xs)`, binds the type parameters of `from`. `from` has none, so the call stays E0301. A type list on the type head, as in `Box[Int].from(xs)`, is an error (§3.4 *Postfix Brackets That Are Not a Type Application*).
@@ -385,6 +385,8 @@ fn main() {
     let n: Int = f.v.get(0).unwrap()
     let g = Box.from[Int]([[1, 2], [3]])   // COMPILE ERROR E0301: `from` has no type parameter for `[Int]`
     let h = Box[Int].from([[1, 2], [3]])   // COMPILE ERROR: a type head takes no type list in a term position
+    let i: Box[Str] = Box.from([[1, 2], [3]])   // COMPILE ERROR E0300 at `Box.from(...)`: no impl gives Box[Str]
+    let j: Box[Str] = Box.from([1, 2])          // COMPILE ERROR E0300 at `Box.from([1, 2])`: the one impl gives Box[Int]
 }
 ```
 
@@ -410,6 +412,8 @@ fn main() {
 - A note that a later use does not choose between them.
 - One `help:`. When a `let` receives the result of the call directly, the help is an annotation, and it names each type that a candidate gives, as in `let a: Box[Int] = ...`. When no `let` receives the result (a statement, or a call that a method chain continues, as in `Box.from(xs).v.len()`), the help is one impl-qualified head for each candidate.
 - For `x.into()`, the diagnostic points at `.into()` and names the `From` impls, not `Into`.
+
+A binding that already has an annotation never gets the annotation help: when the annotation fits none of the impls, the error is E0300, with the notes and the help order of §3.6 *A Bound Fixes the Types of a Call*.
 
 ```
 error[CannotInferType]: `Box.from` on `List[List[Int]]` matches more than one impl

@@ -4292,6 +4292,27 @@ The `Err(e) => n` arm does not rescue the scrutinee. It binds `e` but discards i
 
 There is no "an Ok-only value proves the error type is uninhabited, so resolve it to a bottom type" rule. Inferring a type the program never wrote — whether the erased unit `Void` or a bottom `Never` — into an unconstrained slot is the same unlicensed substitution the two-state model forbids; a `Never` error type is reached only when a program *writes* `Result[Int, Never]`, never chosen by inference for an open slot. A genuine `Result[(), Str]` or an explicitly-written `Result[Int, Never]` is unaffected.
 
+#### Where a Type Mismatch Is Reported
+
+A written type gives an expression its expected type: the annotation of a `let` for its value, a parameter type for an argument, a return type for a returned value, and a field type for a field of a literal. When the type of the expression does not fit, the error is `error[TypeError]` (E0300). The primary span is the expression. A label marks the written type: "expected because of this". The rule is the same for each kind of written type, and for each kind of expression: a call, a literal or a name.
+
+```blink
+type P { name: Str }
+fn take(s: Str) -> Str { s }
+
+// intentional-error example
+fn f(xs: List[Int]) -> Str {
+    let s: Str = xs.len()     // error[TypeError] (E0300) at `xs.len()`: expected Str, got Int
+                              //   label at `Str`: expected because of this
+    let n: Int = true         // error[TypeError] (E0300) at `true`, label at `Int`
+    let t = take(xs.len())    // error[TypeError] (E0300) at `xs.len()`, label at the `Str` of the parameter of `take`
+    let p = P { name: 1 }     // error[TypeError] (E0300) at `1`, label at the `Str` of the field `name`
+    xs.len()                  // error[TypeError] (E0300) at `xs.len()`, label at the return type `Str`
+}
+```
+
+The error is never at the `let`. A call on a `let` line can also be `error[TraitBoundNotSatisfied]` (E0306) or `error[CannotInferType]` (E0301) when it selects a candidate (§3.6 *A Bound Fixes the Types of a Call*). Those errors are at the call too, so an edit that changes the code of the error does not move it. When a candidate fixed a type argument of the call, the E0300 also has a `note:` that names the candidate (§3.6 *A Bound Fixes the Types of a Call*). A late fill follows this rule too (*Under-Determined Types*).
+
 #### Type Name Resolution (normative)
 
 A type name denotes **one declaration identity**.
@@ -7836,11 +7857,16 @@ error[InvalidPtrTypeParam]: `Str` is not FFI-compatible as the pointee of `Ptr[T
 
 #### A Bound Fixes the Types of a Call
 
-A call in a generic body can have type arguments that nothing else fixes. Here no argument, annotation or later use gives `A` in `Cfg.load(self.v)`. In the body of an impl, a `where` item is a candidate for a call, the same as a global impl. A bound on a type parameter is a candidate too, as in `[T: Conv[U]]`. The rule of §3c.2 *A Generic Qualifier That Matches Two Impls* then decides the call:
+A call in a generic body can have type arguments that nothing else fixes. Here no argument, annotation or later use gives `A` in `Cfg.load(self.v)`. In the body of an impl, a `where` item is a candidate for a call, the same as a global impl. A bound on a type parameter is a candidate too, as in `[T: Conv[U]]`. The rule of §3c.2 *A Generic Qualifier That Matches Two Impls* then decides the call, in two stages:
 
-- One candidate fits: it fixes the open type arguments of the call.
-- Candidates that fit give different types: `error[CannotInferType]` (E0301) at the call.
-- No candidate fits: `error[TraitBoundNotSatisfied]` (E0306) at the call.
+1. The receiver and the arguments select the candidates that fit them. The expected type takes no part in this stage. No candidate fits: `error[TraitBoundNotSatisfied]` (E0306) at the call.
+2. The expected type of the call (an annotation, or a parameter, return or field type) removes each candidate that does not give that type. A type argument that a candidate leaves open can take its type from the expected type. A call with no expected type keeps every candidate from stage 1.
+
+The candidates that are left decide the call:
+
+- One candidate is left: it fixes the open type arguments of the call.
+- Candidates that are left give different types: `error[CannotInferType]` (E0301) at the call.
+- Stage 2 removed every candidate: `error[TypeError]` (E0300) at the call (*The expected type fits no candidate*, below).
 
 A later use never picks a candidate. The same rule holds for a call through a type head (`Cfg.load(x)`), for a call on a receiver (`self.c.get()`) and for a bound on a binder (`a.conv()`).
 
@@ -7955,6 +7981,96 @@ fn g[T: Conv[Int] + Conv[Str]](a: T) -> Str {
     y
 }
 ```
+
+**The expected type fits no candidate.** The call is `error[TypeError]` (E0300), and not E0306: a candidate fits the receiver and the arguments, so the written type is what does not fit. The site is the rule of §3.4 *Where a Type Mismatch Is Reported*: the primary span is the call, and a label marks the written type. The error has one `note:` for each candidate, with its line or impl and the type it gives. The note is required when a candidate fixed an open type argument of the call. A call whose result type has no open type argument, such as `xs.len()`, has no candidate note.
+
+```blink
+// intentional-error example
+impl[T] Sh for H[T] where Cfg[T]: Get[T] {
+    fn n(self) -> Str {
+        let s: Int = self.c.get()                    // error[TypeError] (E0300) at `self.c.get()`: expected Int, got T
+                                                     //   label at `Int`: expected because of this
+                                                     //   note: the `where` item `Cfg[T]: Get[T]` at line N gives T
+                                                     //   help: change the annotation to `T`
+                                                     //   help: if the impl should also give Int, write `where Cfg[T]: Get[Int]`;
+                                                     //         every user of the impl must then meet it
+        self.c.name
+    }
+}
+```
+
+When two or more candidates are left after stage 1 and the expected type removes all of them, the error is the same. It has one note for each candidate. The message says that no candidate gives the expected type, and it does not name one type that the call gives. The first help names each type that a candidate gives, in one line:
+
+```blink
+// intentional-error example
+impl[T] Sh for H[T] where Cfg[T]: Get[T], Cfg[T]: Get[Str] {
+    fn n(self) -> Str {
+        let s: Int = self.c.get()                    // error[TypeError] (E0300) at `self.c.get()`: expected Int, and no candidate gives Int
+                                                     //   label at `Int`: expected because of this
+                                                     //   note: the `where` item `Cfg[T]: Get[T]` at line N gives T
+                                                     //   note: the `where` item `Cfg[T]: Get[Str]` at line M gives Str
+                                                     //   help: change the annotation to `T` or `Str`
+                                                     //   help: if the impl should also give Int, write `where Cfg[T]: Get[Int]`;
+                                                     //         every user of the impl must then meet it
+        self.c.name
+    }
+}
+```
+
+The rule is the same for a global impl, a bound on a binder, and each kind of expected type. Two bounds on a binder are not `AmbiguousMethodCall` (E0522): with an expected type that removes both, the call is E0300, and with no expected type it is E0301.
+
+```blink
+impl[A] Get[A] for Cfg[A] { fn get(self) -> A { self.a.get(0).unwrap() } }
+fn take(i: Str) -> Str { i }
+
+// intentional-error example
+fn main() {
+    let c = Cfg { name: "x", a: [1] }
+    let s: Str = c.get()                             // error[TypeError] (E0300) at `c.get()`: expected Str, got Int
+                                                     //   label at `Str`: expected because of this
+                                                     //   note: `impl Get[A] for Cfg[A]` gives Int
+                                                     //   help: change the annotation to `Int`
+    let t = take(c.get())                            // error[TypeError] (E0300) at `c.get()`, label at the parameter type of `take`
+}
+
+// intentional-error example
+fn one[T: Conv[Int]](a: T) -> Str {
+    a.conv()                                         // error[TypeError] (E0300) at `a.conv()`: expected Str, got Int
+                                                     //   label at the return type `Str`
+                                                     //   note: the bound `T: Conv[Int]` at line N gives Int
+                                                     //   help: change the return type to `Int`
+                                                     //   help: if `T` should also give Str, write the bound `T: Conv[Str]`;
+                                                     //         every caller of `one` must then meet it
+}
+
+// intentional-error example
+fn two[T: Conv[Int] + Conv[Str]](a: T) -> Str {
+    let y: Bool = a.conv()                           // error[TypeError] (E0300) at `a.conv()`: expected Bool, and no candidate gives Bool
+                                                     //   one note for each bound
+    "x"
+}
+```
+
+**One edit can show the next error.** Stage 1 comes before stage 2. So when the arguments fit no candidate and the written type is also wrong, the first error is E0306. When the arguments are fixed, the call reaches stage 2, and the error is E0300 at the same call:
+
+```blink
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[T]: Load[T] {
+    fn n(self) -> Str {
+        let d: Cfg[Str] = Cfg.load(1)                // error[TraitBoundNotSatisfied] (E0306) at `Cfg.load`: the argument Int fits no candidate
+        let e: Cfg[Str] = Cfg.load(self.v)           // error[TypeError] (E0300) at `Cfg.load(self.v)`: expected Cfg[Str], got Cfg[T]
+                                                     //   note: the `where` item `Cfg[T]: Load[T]` at line N gives Cfg[T]
+        e.name
+    }
+}
+```
+
+**The help.** The order of the `help:` lines is part of the rule:
+
+1. The first help changes the written type that the label marks to the type that a candidate gives. With two or more candidates, it is one line that names each type.
+2. In a generic body only, a second help gives the `where` item or the bound that would make a candidate give the expected type. It says that each user of the impl, or each caller of the function, must then meet it.
+
+The error never has a help that adds an annotation to a binding that already has one.
 
 **The diagnostic.** The E0301 has the content that §3c.2 gives it. It has one `note:` at each candidate, a `where` item or a bound with its line, or an impl. It has a note that a later use does not choose, and the same `help:` lines: an annotation when a `let` receives the result, otherwise one impl-qualified head for each candidate, as in `(Load[T] for Cfg[Int]).load(self.v)`.
 
