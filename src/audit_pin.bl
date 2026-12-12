@@ -1,0 +1,593 @@
+// The pin and the pin key of each audited item of a parsed file (§9.1 *Pins* and *Pin Keys*).
+// An item is a fn, a method of a trait impl, or a test block that carries
+// `@trusted(audit: "K")`. A record in audits.toml keeps one pin for each such item, and the
+// suppression holds only while the pin equals the item's current one.
+//
+// The input of the hash is a compatibility promise: a change to it makes every pin on disk
+// stale, so it changes only under a new prefix. Four parts, each written as `s` BYTES `:` TEXT
+// so that no part can end early or run into the next:
+//
+//     "ast1", K, the item's tree, then each import line the item uses (in file order)
+//
+// One node of a tree is written as
+//
+//     node  = "(" KIND { " " FIELD "=" value } ")"
+//     value = "s" BYTES ":" TEXT     a string field: its byte length, then its bytes
+//           | "i" DECIMAL            an integer field
+//           | node                   a child node
+//           | "[" { node } "]"       a child list, in order
+//
+// KIND is node_kind_name of the node's kind. FIELD is the AstNode field name, and the fields
+// come in AstNode declaration order: that order, like each name, is part of ast1. A field that
+// holds its default ("", 0, -1 for a child, an empty list) is left out, so a field that a later
+// parser adds keeps every existing pin. The one exception is `effects`: an empty row written
+// as `! ()` is `effects=[]`, because `fn f() -> Int` and `fn f() -> Int ! ()` mean different
+// things. Positions, comments and `module` are never written:
+// the loader and the checker stamp `module`, so it says how a file was loaded and not what the
+// item says. Annotations are written in the canonical order (annotation_order.bl), and the
+// item's own `@trusted(audit:)` tag is left out, because K stands in for it.
+
+import ast.{AstNode, NodeKind, ChildWalk, node_kind_name, node_child_ids_into}
+import annotation_order.{annotation_rank, ANNOTATION_UNLISTED}
+import parser.{node_at, sublist_get, sublist_length, get_str_named_arg}
+import sha256.{sha256_hex}
+import unparse.{type_ann_text_renamed, fn_type_row_text}
+
+pub let PIN_PREFIX: Str = "ast1"
+
+// One audited item. `node` is its fn, impl method or test node. `line` and `col` give the
+// place of its `@trusted(audit:)` tag, where a diagnostic about the tag points.
+pub type PinnedItem {
+    audit: Str
+    key: Str
+    pin: Str
+    node: Int
+    line: Int
+    col: Int
+}
+
+// An item that can carry a tag; `impl_node` is its impl, or -1.
+type Candidate {
+    node: Int
+    impl_node: Int
+    line: Int
+    col: Int
+}
+
+// Each item of `program` with an `@trusted(audit: K)` tag, in source order. `module_name` is
+// the module name of the file, or "" when it has none: the key then starts with `rel_path`,
+// the path of the file from the package root, written as a Blink string literal. Call it on the
+// parse tree, before the check: the checker rewrites nodes in place, so a checked tree hashes
+// differently.
+pub fn pinned_items(program: Int, module_name: Str, rel_path: Str) -> List[PinnedItem] ! State {
+    let prog = node_at(program)
+    let prefix = if module_name != "" { module_name } else { "\"{escape_text(rel_path)}\"" }
+    let mut cands: List[Candidate] = []
+    for f in list_ids(prog.params) {
+        collect_candidate(cands, f, -1)
+    }
+    for imp in list_ids(prog.methods) {
+        for m in list_ids(node_at(imp).methods) {
+            collect_candidate(cands, m, imp)
+        }
+    }
+    for t in list_ids(prog.captures) {
+        collect_candidate(cands, t, -1)
+    }
+    let ordered = sort_by_place(cands)
+    let imports = list_ids(prog.elements)
+    let declared = declared_names(prog)
+    let mut out: List[PinnedItem] = []
+    for c in ordered {
+        let tag = audit_tag(c.node)
+        let k = get_str_named_arg(tag, "audit")
+        let tn = node_at(tag)
+        let key = "{prefix}.{item_key_tail(c, imports, declared)}"
+        out.push(PinnedItem { audit: k, key: key, pin: pin_of(c.node, k, imports), node: c.node, line: tn.line, col: tn.col })
+    }
+    out
+}
+
+fn collect_candidate(cands: List[Candidate], id: Int, impl_node: Int) ! State {
+    if audit_tag(id) == -1 { return }
+    let n = node_at(id)
+    cands.push(Candidate { node: id, impl_node: impl_node, line: n.line, col: n.col })
+}
+
+// Insertion sort by place; the lists of a Program hold items apart, so a sort by position puts
+// them back in the order the file wrote them.
+fn sort_by_place(cands: List[Candidate]) -> List[Candidate] {
+    let mut out: List[Candidate] = []
+    for c in cands {
+        let mut pos = out.len()
+        while pos > 0 && place_after(out.get(pos - 1).unwrap(), c) { pos = pos - 1 }
+        out.insert(pos, c)
+    }
+    out
+}
+
+fn place_after(a: Candidate, b: Candidate) -> Bool {
+    a.line > b.line || (a.line == b.line && a.col > b.col)
+}
+
+fn list_ids(sl: Int) -> List[Int] ! State {
+    let mut out: List[Int] = []
+    if sl == -1 { return out }
+    let mut i = 0
+    while i < sublist_length(sl) {
+        out.push(sublist_get(sl, i))
+        i = i + 1
+    }
+    out
+}
+
+// The first `@trusted` annotation of `id` that has a non-empty `audit:`, or -1.
+fn audit_tag(id: Int) -> Int ! State {
+    let n = node_at(id)
+    for ann in list_ids(n.handlers) {
+        if node_at(ann).name == "trusted" && get_str_named_arg(ann, "audit") != "" { return ann }
+    }
+    -1
+}
+
+// ── Keys ────────────────────────────────────────────────────────────────────────────────────
+
+fn item_key_tail(c: Candidate, imports: List[Int], declared: Map[Str, Int]) -> Str ! State {
+    let n = node_at(c.node)
+    if n.kind == NodeKind.TestBlock { return "test \"{escape_text(n.name)}\"" }
+    if c.impl_node != -1 { return "({impl_head(c.impl_node, imports, declared)}).{n.name}" }
+    if n.type_name != "" { return "{n.type_name}.{n.name}" }
+    n.name
+}
+
+// The names that the file declares itself: a type, a trait or an effect.
+fn declared_names(prog: AstNode) -> Map[Str, Int] ! State {
+    let mut out: Map[Str, Int] = Map()
+    for sl in [prog.fields, prog.arms, prog.args] {
+        for d in list_ids(sl) { out.insert(node_at(d).name, 1) }
+    }
+    out
+}
+
+// The closed set of names that every module sees without an import (sections/07 §10.6: the
+// compiler-known type names, and the prelude traits). A name that a `std` or `blink` import
+// takes from this set is the prelude name, so a key spells it bare.
+let PRELUDE_NAMES: List[Str] = [
+    "Int", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "Float", "F32", "F64", "Str", "Char", "Bool",
+    "Void", "Self", "List", "Map", "Set", "Option", "Result", "Ordering", "Iterator", "Never", "Bytes",
+    "StringBuilder", "Handle", "Channel", "Template", "Raw", "TemplateValue", "ConversionError", "Range",
+    "Handler", "Ptr", "Buf",
+    "Eq", "Ord", "Hash", "Display", "Clone", "Debug", "Serialize", "Deserialize", "Add", "Sub", "Mul", "Div",
+    "Rem", "Neg", "From", "Into", "TryFrom", "TryInto", "Closeable", "IntoIterator", "Sized", "Contains",
+    "StrOps", "BytesOps", "StringBuildOps", "ListOps", "MapOps", "SetOps", "Joinable",
+]
+
+// The impl head as `blink fmt` writes it, after the `impl` and the binders: `Trait[Args] for
+// Type[Args]`, each name that an import binds spelled with the path of that import.
+fn impl_head(impl_id: Int, imports: List[Int], declared: Map[Str, Int]) -> Str ! State {
+    let n = node_at(impl_id)
+    let mut names: List[Str] = [n.trait_name, n.name]
+    for a in list_ids(n.type_params) { type_names_into(names, a) }
+    for a in list_ids(n.recv_type_args) { type_names_into(names, a) }
+    let mut renames: Map[Str, Str] = Map()
+    for nm in names {
+        if nm == "" || declared.contains_key(nm) { continue }
+        let q = spelled_by_import(nm, imports)
+        if q != "" { renames.insert(nm, q) }
+    }
+    let mut line = renames.get(n.trait_name) ?? n.trait_name
+    let targs = list_ids(n.type_params)
+    if targs.len() > 0 {
+        line = "{line}[{join_types(targs, renames)}]"
+    }
+    if n.name != "" {
+        line = "{line} for {renames.get(n.name) ?? n.name}"
+        let rargs = list_ids(n.recv_type_args)
+        let slot = fn_type_row_text(impl_id)
+        if rargs.len() > 0 || slot != "" {
+            let inner = if rargs.len() > 0 { "{join_types(rargs, renames)}{slot}" } else { slot.trim() }
+            line = "{line}[{inner}]"
+        }
+    }
+    line
+}
+
+fn join_types(ids: List[Int], renames: Map[Str, Str]) -> Str ! State {
+    let mut out = ""
+    let mut i = 0
+    while i < ids.len() {
+        if i > 0 { out = "{out}, " }
+        out = "{out}{type_ann_text_renamed(ids.get(i).unwrap(), renames)}"
+        i = i + 1
+    }
+    out
+}
+
+fn type_names_into(names: List[Str], id: Int) ! State {
+    let n = node_at(id)
+    if n.name != "" { names.push(n.name) }
+    if n.return_type != "" { names.push(n.return_type) }
+    let kids: List[Int] = []
+    node_child_ids_into(n, ChildWalk.Slots, kids)
+    for slot in kids {
+        for child in slot_nodes(slot) { type_names_into(names, child) }
+    }
+}
+
+// How a key spells `name` when an import binds it, or "" when none does (the name stays as
+// written). A selective import binds the alias of an item, or its name; a whole-module import
+// binds the last segment of its path, or its `as` alias, for a dotted name `m.Item`. A `std`
+// or `blink` import of a member in PRELUDE_NAMES is the prelude name: bare, spelled with the
+// member and never the alias. Any other import gives `<path>.<Member>`.
+fn spelled_by_import(name: Str, imports: List[Int]) -> Str ! State {
+    let segs = name.split(".")
+    if segs.len() > 1 {
+        let member = segs.get(segs.len() - 1).unwrap()
+        let qual = name.byte_slice(0, name.byte_len() - member.byte_len() - 1)
+        for imp in imports {
+            let i = node_at(imp)
+            if list_ids(i.args).len() > 0 { continue }
+            let path_segs = i.str_val.split(".")
+            let last = path_segs.get(path_segs.len() - 1).unwrap()
+            let bound = if i.name != "" { i.name } else { last }
+            if bound == qual { return spelled_member(i.str_val, member) }
+        }
+        return ""
+    }
+    for imp in imports {
+        let i = node_at(imp)
+        for item in list_ids(i.args) {
+            let it = node_at(item)
+            let bound = if it.str_val != "" { it.str_val } else { it.name }
+            if bound == name { return spelled_member(i.str_val, it.name) }
+        }
+    }
+    ""
+}
+
+fn spelled_member(path: Str, member: Str) -> Str {
+    if (path.starts_with("std.") || path.starts_with("blink.")) && PRELUDE_NAMES.contains(member) { return member }
+    "{path}.{member}"
+}
+
+// The nodes a slot of node_child_ids_into names: one node, or the members of a sublist.
+fn slot_nodes(slot: Int) -> List[Int] ! State {
+    let id = slot / 4
+    if slot % 4 == 1 || slot % 4 == 3 { return list_ids(id) }
+    [id]
+}
+
+// The text a key, a test name or a path uses: `\"`, `\\`, `\{`, and `\u{..}` for a control
+// character (category Cc: U+0000 to U+001F and U+007F to U+009F), with lowercase hex and no
+// leading zeros.
+pub fn escape_text(s: Str) -> Str {
+    let mut out = ""
+    for c in s.into_iter() {
+        let code = c.to_int()
+        if code == 34 {
+            out = "{out}\\\""
+        } else if code == 92 {
+            out = "{out}\\\\"
+        } else if code == 123 {
+            out = "{out}\\\{"
+        } else if code < 32 || (code >= 127 && code < 160) {
+            out = "{out}\\u\{{hex_lower(code)}\}"
+        } else {
+            out = "{out}{c.to_str()}"
+        }
+    }
+    out
+}
+
+fn hex_lower(v: Int) -> Str {
+    if v == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    let mut x = v
+    while x > 0 {
+        out = "{digits.byte_slice(x % 16, x % 16 + 1)}{out}"
+        x = x / 16
+    }
+    out
+}
+
+// The key as a shell word: bare when it holds only letters, digits and `. _ / -`, else in
+// single quotes with each `'` written `'\''`.
+pub fn key_for_shell(key: Str) -> Str {
+    let mut plain = true
+    let mut i = 0
+    while i < key.byte_len() {
+        let b = key.byte_at(i).to_int()
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 47 || b == 45
+        if !ok { plain = false }
+        i = i + 1
+    }
+    if plain && key != "" { return key }
+    "'{key.replace("'", "'\\''")}'"
+}
+
+// ── Pins ────────────────────────────────────────────────────────────────────────────────────
+
+// The pin of the item `id` under the record `k`: `ast1:` and the first 12 lowercase hex
+// digits of the SHA-256 of the hash input.
+pub fn pin_of(id: Int, k: Str, imports: List[Int]) -> Str ! State {
+    "{PIN_PREFIX}:{sha256_hex(hash_input(id, k, imports)).byte_slice(0, 12)}"
+}
+
+pub fn hash_input(id: Int, k: Str, imports: List[Int]) -> Str ! State {
+    let sb = StringBuilder.new()
+    write_part(sb, PIN_PREFIX)
+    write_part(sb, k)
+    let tree = StringBuilder.new()
+    write_node(tree, id, true)
+    write_part(sb, tree.to_str())
+    let used = used_names(id)
+    for imp in imports {
+        if import_is_used(imp, used) {
+            let line = StringBuilder.new()
+            write_node(line, imp, false)
+            write_part(sb, line.to_str())
+        }
+    }
+    sb.to_str()
+}
+
+fn write_part(sb: StringBuilder, text: Str) {
+    sb.write("s{text.byte_len()}:")
+    sb.write(text)
+}
+
+// `root` is the item itself: its own audit tag is not part of the hash.
+fn write_node(sb: StringBuilder, id: Int, root: Bool) ! State {
+    let n = node_at(id)
+    // Every field is named here, so a field added to AstNode fails the build until this walk
+    // says whether the pin covers it. Positions, comments and `module` are the fields it never
+    // covers.
+    match n {
+        AstNode {
+            str_val: _, name: _, op: _, var_name: _, module: _, method: _, return_type: _,
+            type_name: _, trait_name: _, leading_comments: _, trailing_comments: _,
+            doc_comment: _, xfail_reason: _, kind: _, int_val: _, left: _, right: _, body: _,
+            condition: _, then_body: _, else_body: _, scrutinee: _, pattern: _, guard: _,
+            value: _, target: _, iterable: _, is_mut: _, is_pub: _, is_const: _, inclusive: _,
+            start: _, end: _, obj: _, index: _, params: _, args: _, stmts: _, arms: _,
+            fields: _, elements: _, methods: _, type_params: _, effects: _, captures: _,
+            type_ann: _, handlers: _, line: _, col: _, end_line: _, end_col: _,
+            assoc_types: _, impl_binders: _, recv_type_args: _, impl_where_bounds: _,
+            for_binder: _, supertraits: _, binder_col: _, empty_row_line: _, empty_row_col: _,
+            empty_row_end_col: _, impl_trait_at: _, impl_target_at: _,
+        } => {}
+    }
+    sb.write("(")
+    sb.write(node_kind_name(n.kind))
+    write_str(sb, "str_val", n.str_val)
+    write_str(sb, "name", n.name)
+    write_str(sb, "op", n.op)
+    write_str(sb, "var_name", n.var_name)
+    write_str(sb, "method", n.method)
+    write_str(sb, "return_type", n.return_type)
+    write_str(sb, "type_name", n.type_name)
+    write_str(sb, "trait_name", n.trait_name)
+    write_str(sb, "xfail_reason", n.xfail_reason)
+    write_int(sb, "int_val", n.int_val)
+    write_child(sb, "left", n.left)
+    write_child(sb, "right", n.right)
+    write_child(sb, "body", n.body)
+    write_child(sb, "condition", n.condition)
+    write_child(sb, "then_body", n.then_body)
+    write_child(sb, "else_body", n.else_body)
+    write_child(sb, "scrutinee", n.scrutinee)
+    write_child(sb, "pattern", n.pattern)
+    write_child(sb, "guard", n.guard)
+    write_child(sb, "value", n.value)
+    write_child(sb, "target", n.target)
+    write_child(sb, "iterable", n.iterable)
+    write_int(sb, "is_mut", n.is_mut)
+    write_int(sb, "is_pub", n.is_pub)
+    write_int(sb, "is_const", n.is_const)
+    write_int(sb, "inclusive", n.inclusive)
+    write_child(sb, "start", n.start)
+    write_child(sb, "end", n.end)
+    write_child(sb, "obj", n.obj)
+    write_child(sb, "index", n.index)
+    write_list(sb, "params", n.params)
+    write_list(sb, "args", n.args)
+    write_list(sb, "stmts", n.stmts)
+    write_list(sb, "arms", n.arms)
+    write_list(sb, "fields", n.fields)
+    // `elements` holds a pattern node on a `let` and a `for`, and a list on every other kind,
+    // as the child table in ast.bl files it.
+    if elements_is_node(n) {
+        write_child(sb, "elements", n.elements)
+    } else {
+        write_list(sb, "elements", n.elements)
+    }
+    write_list(sb, "methods", n.methods)
+    write_list(sb, "type_params", n.type_params)
+    // A row written as `! ()` is an empty sublist, and a row never written is -1.
+    if n.effects != -1 && sublist_length(n.effects) == 0 {
+        sb.write(" effects=[]")
+    } else {
+        write_list(sb, "effects", n.effects)
+    }
+    write_list(sb, "captures", n.captures)
+    write_child(sb, "type_ann", n.type_ann)
+    write_handlers(sb, n.handlers, root)
+    write_list(sb, "assoc_types", n.assoc_types)
+    write_list(sb, "impl_binders", n.impl_binders)
+    write_list(sb, "recv_type_args", n.recv_type_args)
+    write_list(sb, "impl_where_bounds", n.impl_where_bounds)
+    write_child(sb, "for_binder", n.for_binder)
+    write_list(sb, "supertraits", n.supertraits)
+    sb.write(")")
+}
+
+// Node ids and sublist ids are counted apart, so the same number can name both; only the kind
+// says which one `elements` holds.
+fn elements_is_node(n: AstNode) -> Bool {
+    n.kind == NodeKind.LetBinding || n.kind == NodeKind.ForIn
+}
+
+// `handlers` holds the annotations of a decl, and the handlers of a `with`. Annotations are
+// written in the canonical order, so `blink fmt` never makes a pin stale; a name the table
+// lacks sorts after the table by name, and annotations of one name keep their source order.
+fn write_handlers(sb: StringBuilder, sl: Int, root: Bool) ! State {
+    let mut ids: List[Int] = []
+    let mut all_annotations = true
+    for h in list_ids(sl) {
+        if node_at(h).kind != NodeKind.Annotation { all_annotations = false }
+        if root && h == audit_tag_in(sl) { continue }
+        ids.push(h)
+    }
+    if ids.len() == 0 { return }
+    let ordered = if all_annotations { sort_annotations(ids) } else { ids }
+    sb.write(" handlers=[")
+    for h in ordered { write_node(sb, h, false) }
+    sb.write("]")
+}
+
+// The annotation of the list `sl` that is the item's audit tag, or -1.
+fn audit_tag_in(sl: Int) -> Int ! State {
+    for ann in list_ids(sl) {
+        if node_at(ann).name == "trusted" && get_str_named_arg(ann, "audit") != "" { return ann }
+    }
+    -1
+}
+
+fn sort_annotations(ids: List[Int]) -> List[Int] ! State {
+    let mut out: List[Int] = []
+    for id in ids {
+        let mut pos = out.len()
+        while pos > 0 && annotation_after(out.get(pos - 1).unwrap(), id) { pos = pos - 1 }
+        out.insert(pos, id)
+    }
+    out
+}
+
+// Whether `a` sorts strictly after `b`; equal annotations are not after each other, so the
+// later one in source stays later.
+fn annotation_after(a: Int, b: Int) -> Bool ! State {
+    let na = node_at(a).name
+    let nb = node_at(b).name
+    let ra = annotation_rank(na)
+    let rb = annotation_rank(nb)
+    if ra != rb { return ra > rb }
+    if ra != ANNOTATION_UNLISTED { return false }
+    na.cmp(nb) == Ordering.Greater
+}
+
+fn write_str(sb: StringBuilder, field: Str, v: Str) {
+    if v == "" { return }
+    sb.write(" {field}=s{v.byte_len()}:")
+    sb.write(v)
+}
+
+fn write_int(sb: StringBuilder, field: Str, v: Int) {
+    if v == 0 { return }
+    sb.write(" {field}=i{v}")
+}
+
+fn write_child(sb: StringBuilder, field: Str, id: Int) ! State {
+    if id == -1 { return }
+    sb.write(" {field}=")
+    write_node(sb, id, false)
+}
+
+fn write_list(sb: StringBuilder, field: Str, sl: Int) ! State {
+    if sl == -1 || sublist_length(sl) == 0 { return }
+    sb.write(" {field}=[")
+    let mut i = 0
+    while i < sublist_length(sl) {
+        write_node(sb, sublist_get(sl, i), false)
+        i = i + 1
+    }
+    sb.write("]")
+}
+
+// ── Names the item uses ─────────────────────────────────────────────────────────────────────
+
+// The two lookups of §9.1 *Names the item uses*. `qualifiers` holds the names a dotted use
+// puts before a `.`: an identifier that is the receiver of a method call or a field access, and
+// each segment but the last of a dotted name in a type, a pattern, a struct literal or a row.
+// `bare` holds every identifier, and the first segment of a dotted name. The walk takes no
+// account of a local that shadows an import, so it takes in too much, which only makes a pin
+// stale. A literal chunk of a string is text, and a declared name binds nothing.
+type Used {
+    qualifiers: Map[Str, Int]
+    bare: Map[Str, Int]
+}
+
+fn used_names(id: Int) -> Used ! State {
+    let out = Used { qualifiers: Map(), bare: Map() }
+    names_into(out, id)
+    out
+}
+
+fn names_into(out: Used, id: Int) ! State {
+    let n = node_at(id)
+    let literal = n.kind == NodeKind.Ident && n.str_val == n.name
+    if !literal && !declares_only(n.kind) { tokens_into(out, n.name) }
+    tokens_into(out, n.type_name)
+    tokens_into(out, n.trait_name)
+    tokens_into(out, n.return_type)
+    if n.kind == NodeKind.EnumPattern && n.name != "" { out.qualifiers.insert(n.name, 1) }
+    if (n.kind == NodeKind.MethodCall || n.kind == NodeKind.FieldAccess) && n.obj != -1 {
+        let recv = node_at(n.obj)
+        if recv.kind == NodeKind.Ident && recv.name != "" { out.qualifiers.insert(recv.name, 1) }
+    }
+    let kids: List[Int] = []
+    node_child_ids_into(n, ChildWalk.Slots, kids)
+    for slot in kids {
+        for child in slot_nodes(slot) { names_into(out, child) }
+    }
+}
+
+// Kinds whose `name` is a name that the node declares or a label, and not a name it reads.
+fn declares_only(k: NodeKind) -> Bool {
+    k == NodeKind.FnDef || k == NodeKind.Param || k == NodeKind.TestBlock || k == NodeKind.Annotation || k == NodeKind.FieldAccess || k == NodeKind.NamedArg
+}
+
+// Each run of identifier bytes and dots in `text` is one name: its first segment is a bare
+// name, and each segment but the last is a qualifier.
+fn tokens_into(out: Used, text: Str) {
+    let mut start = -1
+    let mut i = 0
+    while i <= text.byte_len() {
+        let in_name = i < text.byte_len() && (is_ident_byte(text.byte_at(i).to_int()) || text.byte_at(i).to_int() == 46)
+        if in_name && start == -1 { start = i }
+        if !in_name && start != -1 {
+            let segs = text.byte_slice(start, i).split(".")
+            let mut k = 0
+            while k < segs.len() {
+                let seg = segs.get(k).unwrap()
+                if seg != "" {
+                    if k == 0 { out.bare.insert(seg, 1) }
+                    if k < segs.len() - 1 { out.qualifiers.insert(seg, 1) }
+                }
+                k = k + 1
+            }
+            start = -1
+        }
+        i = i + 1
+    }
+}
+
+fn is_ident_byte(b: Int) -> Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+// Whether the import line binds a name that the item uses: its last path segment or its `as`
+// alias as a qualifier, a name that a selective item binds (its alias, else its name) as a
+// bare name, or the `as` alias of the whole import as a bare name.
+fn import_is_used(imp: Int, used: Used) -> Bool ! State {
+    let i = node_at(imp)
+    let segs = i.str_val.split(".")
+    if segs.len() > 0 && used.qualifiers.contains_key(segs.get(segs.len() - 1).unwrap()) { return true }
+    if i.name != "" && (used.qualifiers.contains_key(i.name) || used.bare.contains_key(i.name)) { return true }
+    for item in list_ids(i.args) {
+        let it = node_at(item)
+        let bound = if it.str_val != "" { it.str_val } else { it.name }
+        if used.bare.contains_key(bound) { return true }
+    }
+    false
+}

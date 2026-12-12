@@ -1,0 +1,314 @@
+// The pin hash and the pin keys of @trusted(audit:) items (§9.1 Pins, Pin Keys), read from a
+// parsed file alone.
+
+import audit_pin.{PinnedItem, pinned_items, key_for_shell}
+import annotation_order.{annotation_rank, ANNOTATION_UNLISTED}
+import comment_attach.{attach_comments_pass}
+import compiler.{reset_compiler_state}
+import diagnostics.{Diag, diag_reset}
+import formatter.{Format, format}
+import lexer.{Lex, lex}
+import parser.{Parse, parse_program, node_count, parse_desugar_enabled}
+
+fn items_of(src: Str, module_name: Str, rel: Str) -> List[PinnedItem] ! State, FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        reset_compiler_state()
+        diag_reset()
+        lex(src)
+        let first = node_count()
+        let program = parse_program()
+        attach_comments_pass(program, first)
+        pinned_items(program, module_name, rel)
+    }
+}
+
+fn pin_of(src: Str, k: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    for it in items_of(src, "m", "") {
+        if it.audit == k { return it.pin }
+    }
+    "none"
+}
+
+fn keys_of(src: Str, module_name: Str, rel: Str) -> List[Str] ! State, FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Str] = []
+    for it in items_of(src, module_name, rel) { out.push(it.key) }
+    out
+}
+
+fn key_of(src: Str, module_name: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    let keys = keys_of(src, module_name, "")
+    if keys.len() != 1 { return "count={keys.len()}" }
+    keys.get(0).unwrap()
+}
+
+fn formatted(src: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler Format {} {
+        reset_compiler_state()
+        diag_reset()
+        lex(src)
+        let first = node_count()
+        parse_desugar_enabled = 0
+        let program = parse_program()
+        parse_desugar_enabled = 1
+        attach_comments_pass(program, first)
+        format(program)
+    }
+}
+
+fn one_fn(anns: Str, head: Str, body: Str) -> Str {
+    "{anns}\n{head} \{\n    {body}\n\}\n"
+}
+
+let BASE_ANNS: Str = "@trusted(audit: \"K1\")"
+let BASE_HEAD: Str = "fn f(x: Int) -> Int"
+let BASE_BODY: Str = "x + 1"
+
+fn base_pin() -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    pin_of(one_fn(BASE_ANNS, BASE_HEAD, BASE_BODY), "K1")
+}
+
+test "a pin is ast1 and twelve lowercase hex digits" {
+    let p = base_pin()
+    assert(p.starts_with("ast1:"))
+    assert_eq(p.len(), 17)
+}
+
+test "one literal pin locks the serialization" {
+    // A change to this text is a change to the hash input, and that needs the prefix ast2.
+    assert_eq(base_pin(), "ast1:7fcc72896bca")
+}
+
+test "formatting and comments leave the pin alone" {
+    let loose = "// a comment\n@allow(UnusedParam)\n// between\n@trusted(audit: \"K1\")\n@requires(x > 0)\n\n/// doc\nfn f(x:Int)->Int\{\n  // inside\n  x+1   // trailing\n\}\n"
+    let tight = "@requires(x > 0)\n@trusted(audit: \"K1\")\n@allow(UnusedParam)\nfn f(x: Int) -> Int \{ x + 1 \}\n"
+    assert_eq(pin_of(loose, "K1"), pin_of(tight, "K1"))
+    assert_eq(pin_of(loose, "K1"), pin_of(formatted(loose), "K1"))
+    assert(pin_of(loose, "K1") != "none")
+}
+
+test "annotations shuffled give the pin of the formatted text" {
+    let shuffled = "@allow(UnusedParam)\n@trusted(audit: \"K1\")\n@ffi(\"sqlite3\", \"sqlite3_open\")\n@alt(\"A\", \"b\")\n@pure\nfn raw(x: Int) -> Int\n"
+    assert_eq(pin_of(shuffled, "K1"), pin_of(formatted(shuffled), "K1"))
+    let rev = "@pure\n@alt(\"A\", \"b\")\n@allow(UnusedParam)\n@ffi(\"sqlite3\", \"sqlite3_open\")\n@trusted(audit: \"K1\")\nfn raw(x: Int) -> Int\n"
+    assert_eq(pin_of(shuffled, "K1"), pin_of(rev, "K1"))
+}
+
+test "annotations the table lacks come last by name and same name keeps source order" {
+    let a = "@zeta(1)\n@alpha(2)\n@trusted(audit: \"K1\")\nfn f() -> Int \{ 1 \}\n"
+    let b = "@alpha(2)\n@trusted(audit: \"K1\")\n@zeta(1)\nfn f() -> Int \{ 1 \}\n"
+    assert_eq(pin_of(a, "K1"), pin_of(b, "K1"))
+    let c = "@allow(A)\n@allow(B)\n@trusted(audit: \"K1\")\nfn f() -> Int \{ 1 \}\n"
+    let d = "@allow(B)\n@allow(A)\n@trusted(audit: \"K1\")\nfn f() -> Int \{ 1 \}\n"
+    assert(pin_of(c, "K1") != pin_of(d, "K1"))
+}
+
+test "a change to the body, the signature, the row, K or an annotation changes the pin" {
+    let base = base_pin()
+    assert(pin_of(one_fn(BASE_ANNS, BASE_HEAD, "x + 2"), "K1") != base)
+    assert(pin_of(one_fn(BASE_ANNS, "fn f(y: Int) -> Int", "y + 1"), "K1") != base)
+    assert(pin_of(one_fn(BASE_ANNS, "fn f(x: Int) -> Int ! IO", BASE_BODY), "K1") != base)
+    assert(pin_of(one_fn("@trusted(audit: \"K2\")", BASE_HEAD, BASE_BODY), "K2") != base)
+    assert(pin_of(one_fn("{BASE_ANNS}\n@allow(UnusedParam)", BASE_HEAD, BASE_BODY), "K1") != base)
+    assert(pin_of(one_fn("{BASE_ANNS}\n@requires(x > 0)", BASE_HEAD, BASE_BODY), "K1") != base)
+    let ffi_a = "@ffi(\"sqlite3\", \"sqlite3_open\")\n@trusted(audit: \"K1\")\nfn raw(x: Int) -> Int\n"
+    let ffi_b = "@ffi(\"sqlite3\", \"sqlite3_open_v2\")\n@trusted(audit: \"K1\")\nfn raw(x: Int) -> Int\n"
+    assert(pin_of(ffi_a, "K1") != pin_of(ffi_b, "K1"))
+}
+
+test "another item's tag is out of the hash and the place of the item's own tag does not matter" {
+    let base = base_pin()
+    let other = "@trusted(audit: \"K9\")\nfn g() -> Int \{ 0 \}\n\n{one_fn(BASE_ANNS, BASE_HEAD, BASE_BODY)}"
+    assert_eq(pin_of(other, "K1"), base)
+    let first = "@trusted(audit: \"K1\")\n@allow(UnusedParam)\nfn f(x: Int) -> Int \{ x + 1 \}\n"
+    let last = "@allow(UnusedParam)\n@trusted(audit: \"K1\")\nfn f(x: Int) -> Int \{ x + 1 \}\n"
+    assert_eq(pin_of(first, "K1"), pin_of(last, "K1"))
+}
+
+test "an import the item uses is in the pin and one it does not use is out" {
+    let item = "@trusted(audit: \"K1\")\nfn f(t: Str) -> Int \{ query(t) \}\n"
+    let none = pin_of(item, "K1")
+    let used = pin_of("import db.\{query\}\n{item}", "K1")
+    assert(used != none)
+    assert(pin_of("import cache.\{query\}\n{item}", "K1") != used)
+    assert_eq(pin_of("import time\n{item}", "K1"), none)
+    assert_eq(pin_of("import db.\{other\}\n{item}", "K1"), none)
+    assert(pin_of("import db.\{query, exec\}\n{item}", "K1") != used)
+    assert(pin_of("import db.\{query as q\}\n{item}", "K1") != used)
+    assert_eq(pin_of("import time\nimport db.\{query\}\n{item}", "K1"), used)
+}
+
+test "a qualifier takes the import by last segment or alias" {
+    let item = "@trusted(audit: \"K1\")\nfn f(t: Str) -> Int \{ sql.run(t) \}\n"
+    let none = pin_of(item, "K1")
+    assert(pin_of("import db.sql\n{item}", "K1") != none)
+    assert(pin_of("import db.sql\n{item}", "K1") != pin_of("import cache.sql\n{item}", "K1"))
+    assert(pin_of("import db.engine as sql\n{item}", "K1") != none)
+    assert_eq(pin_of("import db.engine\n{item}", "K1"), none)
+}
+
+test "a name used only in an annotation expression takes its import" {
+    let item = "@trusted(audit: \"K1\")\n@requires(limit(t) > 0)\nfn f(t: Str) -> Int \{ 1 \}\n"
+    assert(pin_of("import db.\{limit\}\n{item}", "K1") != pin_of(item, "K1"))
+}
+
+test "pin keys: one row per key form" {
+    let free = "@trusted(audit: \"K\")\nfn raw_open() -> Int \{ 1 \}\n"
+    assert_eq(key_of(free, "db.sqlite"), "db.sqlite.raw_open")
+    let scoped = "type Thing \{ n: Int \}\n\n@trusted(audit: \"K\")\nfn Thing.make() -> Thing \{ Thing \{ n: 1 \} \}\n"
+    assert_eq(key_of(scoped, "report"), "report.Thing.make")
+    let imp = "type Thing \{ n: Int \}\n\nimpl Show for Thing \{\n    @trusted(audit: \"K\")\n    fn show(self) -> Str \{ \"t\" \}\n\}\n"
+    assert_eq(key_of(imp, "report"), "report.(Show for Thing).show")
+    let generic = "type Box[T] \{ v: T \}\n\nimpl[T] From[List[T]] for Box[T] \{\n    @trusted(audit: \"K\")\n    fn from(v: List[T]) -> Box[T] \{ Box \{ v: v.get(0).unwrap() \} \}\n\}\n"
+    assert_eq(key_of(generic, "conv"), "conv.(From[List[T]] for Box[T]).from")
+    let t1 = "@trusted(audit: \"K\")\ntest \"fetch rejects unknown table\" \{ assert(true) \}\n"
+    assert_eq(key_of(t1, "report"), "report.test \"fetch rejects unknown table\"")
+    let t2 = "@trusted(audit: \"K\")\ntest \"says \\\"hi\\\"\" \{ assert(true) \}\n"
+    assert_eq(key_of(t2, "report"), "report.test \"says \\\"hi\\\"\"")
+}
+
+test "pin keys: a file with no module name starts with its path as a string literal" {
+    let free = "@trusted(audit: \"K\")\nfn raw_open() -> Int \{ 1 \}\n"
+    let ks = keys_of(free, "", "tests/db_test.bl")
+    assert_eq(ks.get(0).unwrap(), "\"tests/db_test.bl\".raw_open")
+    let t = "@trusted(audit: \"K\")\ntest \"opens: 12\" \{ assert(true) \}\n"
+    assert_eq(keys_of(t, "", "tests/db_test.bl").get(0).unwrap(), "\"tests/db_test.bl\".test \"opens: 12\"")
+    assert_eq(keys_of(free, "", "a\"b\\c.bl").get(0).unwrap(), "\"a\\\"b\\\\c.bl\".raw_open")
+}
+
+test "pin keys: a name in an impl head is bare when declared and import-qualified otherwise" {
+    let src = "import x.y.\{Show\}\n\ntype Conn \{ n: Int \}\n\nimpl Show for Conn \{\n    @trusted(audit: \"K\")\n    fn show(self) -> Str \{ \"c\" \}\n\}\n"
+    assert_eq(key_of(src, "pg"), "pg.(x.y.Show for Conn).show")
+    let aliased = "import x.y.\{Show as S\}\n\ntype Conn \{ n: Int \}\n\nimpl S for Conn \{\n    @trusted(audit: \"K\")\n    fn show(self) -> Str \{ \"c\" \}\n\}\n"
+    assert_eq(key_of(aliased, "pg"), "pg.(x.y.Show for Conn).show")
+    let declared = "import x.y.\{Conn\}\n\ntype Conn \{ n: Int \}\n\nimpl Show for Conn \{\n    @trusted(audit: \"K\")\n    fn show(self) -> Str \{ \"c\" \}\n\}\n"
+    assert_eq(key_of(declared, "pg"), "pg.(Show for Conn).show")
+}
+
+test "items come in source order and an unmarked item has no key" {
+    let src = "fn plain() -> Int \{ 0 \}\n\n@trusted(audit: \"B\")\nfn second() -> Int \{ 2 \}\n\n@trusted(audit: \"A\")\ntest \"first test\" \{ assert(true) \}\n\n@trusted(audit: \"C\")\nfn third() -> Int \{ 3 \}\n"
+    assert_eq(keys_of(src, "m", ""), ["m.second", "m.test \"first test\"", "m.third"])
+}
+
+test "a pinned item reports its audit id, line and column" {
+    let src = "fn plain() -> Int \{ 0 \}\n\n@trusted(audit: \"B\")\nfn second() -> Int \{ 2 \}\n"
+    let its = items_of(src, "m", "")
+    assert_eq(its.len(), 1)
+    assert_eq(its.get(0).unwrap().audit, "B")
+    assert(its.get(0).unwrap().line >= 3)
+    assert(its.get(0).unwrap().col >= 1)
+}
+
+test "key_for_shell leaves a plain key bare and quotes any other" {
+    assert_eq(key_for_shell("db.sqlite.raw_open"), "db.sqlite.raw_open")
+    assert_eq(key_for_shell("a/b-c_d.e"), "a/b-c_d.e")
+    assert_eq(key_for_shell("report.test \"says \\\"hi\\\"\""), "'report.test \"says \\\"hi\\\"\"'")
+    assert_eq(key_for_shell("it's"), "'it'\\''s'")
+    assert_eq(key_for_shell("\"tests/db_test.bl\".raw_open"), "'\"tests/db_test.bl\".raw_open'")
+}
+
+test "the annotation order is the row order of the section 11.1 table" {
+    let names = ["capabilities", "derive", "handle_all", "src", "requires", "ensures", "where", "invariant", "pure", "perf", "ffi", "ffi.struct", "ffi.opaque", "runtime", "trusted", "alt", "verify", "tags", "skip", "allow", "deprecated", "deprecate_override"]
+    let mut i = 1
+    while i < names.len() {
+        assert(annotation_rank(names.get(i - 1).unwrap()) < annotation_rank(names.get(i).unwrap()))
+        assert(annotation_rank(names.get(i).unwrap()) < ANNOTATION_UNLISTED)
+        i = i + 1
+    }
+    assert_eq(annotation_rank("nothing_like_it"), ANNOTATION_UNLISTED)
+}
+
+test "an explicit empty effect row changes the pin of a fn, a closure and a fn type" {
+    let without = "@trusted(audit: \"K1\")\nfn f() -> Int \{ 1 \}\n"
+    let with_row = "@trusted(audit: \"K1\")\nfn f() -> Int ! () \{ 1 \}\n"
+    assert(pin_of(without, "K1") != pin_of(with_row, "K1"))
+    let cls = "@trusted(audit: \"K1\")\nfn f() -> Int \{\n    let g = fn(y: Int) -> Int \{ y \}\n    g(1)\n\}\n"
+    let cls_row = "@trusted(audit: \"K1\")\nfn f() -> Int \{\n    let g = fn(y: Int) -> Int ! () \{ y \}\n    g(1)\n\}\n"
+    assert(pin_of(cls, "K1") != pin_of(cls_row, "K1"))
+    let ty = "@trusted(audit: \"K1\")\nfn f(g: fn(Int) -> Int) -> Int \{ 1 \}\n"
+    let ty_row = "@trusted(audit: \"K1\")\nfn f(g: fn(Int) -> Int ! ()) -> Int \{ 1 \}\n"
+    assert(pin_of(ty, "K1") != pin_of(ty_row, "K1"))
+}
+
+fn impl_src(imports: Str, head: Str) -> Str {
+    "{imports}type Conn \{ n: Int \}\n\nimpl {head} \{\n    @trusted(audit: \"K\")\n    fn mk() -> Int \{ 1 \}\n\}\n"
+}
+
+test "pin keys: a std name that is not a prelude name is qualified by its import" {
+    let src = "import std.time.\{Duration\}\n\ntrait Mk \{\n    fn mk() -> Int\n\}\n\nimpl Mk for Duration \{\n    @trusted(audit: \"K\")\n    fn mk() -> Int \{ 1 \}\n\}\n"
+    assert_eq(key_of(src, "m"), "m.(Mk for std.time.Duration).mk")
+}
+
+test "pin keys: a prelude name from a std import stays bare and takes its member name" {
+    let bare = impl_src("import std.traits.\{Display\}\n\n", "Display for Conn")
+    assert_eq(key_of(bare, "m"), "m.(Display for Conn).mk")
+    let aliased = impl_src("import std.traits.\{Display as D\}\n\n", "D for Conn")
+    assert_eq(key_of(aliased, "m"), "m.(Display for Conn).mk")
+    let core = impl_src("import blink.core.\{Handle as TaskHandle\}\n\n", "Mk for TaskHandle[Int]")
+    assert_eq(key_of(core, "m"), "m.(Mk for Handle[Int]).mk")
+}
+
+test "pin keys: a prelude name needs no import and a declared name is bare" {
+    assert_eq(key_of(impl_src("", "Display for Conn"), "m"), "m.(Display for Conn).mk")
+    let declared = impl_src("import std.time.\{Duration\}\n\ntype Duration2 \{ n: Int \}\n\n", "Mk for Duration2")
+    assert_eq(key_of(declared, "m"), "m.(Mk for Duration2).mk")
+}
+
+test "pin keys: an import from another package qualifies even a prelude trait name" {
+    let src = impl_src("import mylib.\{Display\}\n\n", "Display for Conn")
+    assert_eq(key_of(src, "m"), "m.(mylib.Display for Conn).mk")
+}
+
+test "pin keys: a std import of a name outside the closed set is qualified" {
+    let src = impl_src("import std.fs.\{FsError\}\n\n", "Mk for FsError")
+    assert_eq(key_of(src, "m"), "m.(Mk for std.fs.FsError).mk")
+}
+
+test "pin keys: a module qualifier in a type argument is replaced by the module path" {
+    let whole = impl_src("import std.time\n\n", "From[time.Duration] for Conn")
+    assert_eq(key_of(whole, "m"), "m.(From[std.time.Duration] for Conn).mk")
+    let aliased = impl_src("import db.engine as t\n\n", "From[t.Row] for Conn")
+    assert_eq(key_of(aliased, "m"), "m.(From[db.engine.Row] for Conn).mk")
+}
+
+test "an import that binds no free name of the item is out of the pin" {
+    let item = "@trusted(audit: \"K1\")\nfn f(t: Str) -> Int \{\n    let time = 3\n    time + t.len()\n\}\n"
+    assert_eq(pin_of("import time\n{item}", "K1"), pin_of(item, "K1"))
+    let q = "@trusted(audit: \"K1\")\nfn f(t: Str) -> Int \{ query(t) \}\n"
+    let qq = "@trusted(audit: \"K1\")\nfn f(t: Str) -> Int \{ q(t) \}\n"
+    assert_eq(pin_of("import db.\{query as q\}\n{q}", "K1"), pin_of(q, "K1"))
+    assert(pin_of("import db.\{query as q\}\n{qq}", "K1") != pin_of(qq, "K1"))
+}
+
+test "a qualifier in a type, a pattern, a struct literal and a row takes its import" {
+    let sig = "@trusted(audit: \"K1\")\nfn f(t: sql.Conn) -> Int \{ 1 \}\n"
+    assert(pin_of("import db.sql\n{sig}", "K1") != pin_of(sig, "K1"))
+    let pat = "@trusted(audit: \"K1\")\nfn f(t: Int) -> Int \{\n    match t \{\n        sql.Kind.A => 1\n        _ => 0\n    \}\n\}\n"
+    assert(pin_of("import db.sql\n{pat}", "K1") != pin_of(pat, "K1"))
+    let lit = "@trusted(audit: \"K1\")\nfn f() -> Int \{\n    let _ = sql.Conn \{ n: 1 \}\n    1\n\}\n"
+    assert(pin_of("import db.sql\n{lit}", "K1") != pin_of(lit, "K1"))
+    let row = "@trusted(audit: \"K1\")\nfn f() -> Int ! sql.Db \{ 1 \}\n"
+    assert(pin_of("import db.sql\n{row}", "K1") != pin_of(row, "K1"))
+}
+
+test "a name used only inside an interpolation or a match pattern takes its import" {
+    let interp = "@trusted(audit: \"K1\")\nfn f() -> Str \{ \"v \{limit(1)}\" \}\n"
+    assert(pin_of("import db.\{limit\}\n{interp}", "K1") != pin_of(interp, "K1"))
+    let pat = "@trusted(audit: \"K1\")\nfn f(t: Int) -> Int \{\n    match t \{\n        LIMIT => 1\n        _ => 0\n    \}\n\}\n"
+    assert(pin_of("import db.\{LIMIT\}\n{pat}", "K1") != pin_of(pat, "K1"))
+    let lit = "@trusted(audit: \"K1\")\nfn f() -> Int \{\n    let _ = Conn \{ n: 1 \}\n    1\n\}\n"
+    assert(pin_of("import db.\{Conn\}\n{lit}", "K1") != pin_of(lit, "K1"))
+}
+
+test "a control character in a test name is escaped, and so is a brace" {
+    let c1 = "@trusted(audit: \"K\")\ntest \"a\\u\{85\}b\" \{ assert(true) \}\n"
+    assert_eq(key_of(c1, "m"), "m.test \"a\\u\{85\}b\"")
+    let c0 = "@trusted(audit: \"K\")\ntest \"a\\u\{1\}b\" \{ assert(true) \}\n"
+    assert_eq(key_of(c0, "m"), "m.test \"a\\u\{1\}b\"")
+    let br = "@trusted(audit: \"K\")\ntest \"a \\\{x}\" \{ assert(true) \}\n"
+    assert_eq(key_of(br, "m"), "m.test \"a \\\{x}\"")
+}
+
+test "a larger item has a locked pin" {
+    let src = "import db.\{query\}\nimport time\n\ntype Row \{ n: Int \}\n\n@requires(t.len() > 0)\n@trusted(audit: \"K1\")\n@allow(UnusedParam)\nfn f(t: Str, g: fn(Int) -> Int ! ()) -> Int ! IO \{\n    let c = fn(y: Int) -> Int ! () \{ y + 1 \}\n    let _ = time.now()\n    let r = match query(t) \{\n        Some(v) => c(v)\n        None => 0\n    \}\n    println(\"row \{r} of \{t}\")\n    r\n\}\n"
+    assert_eq(pin_of(src, "K1"), "ast1:a739a291ba4c")
+}
