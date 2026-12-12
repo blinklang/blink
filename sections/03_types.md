@@ -1189,7 +1189,7 @@ Instant implements: `Eq`, `Ord`, `Hash`, `Display`, `Clone`, `Debug`. Does NOT i
 
 Instant's `Display` writes RFC 9557 in UTC with a `Z` offset: `2026-02-14T12:00:00Z`. A zero fraction of a second is left out. Any other fraction is written without trailing zeros: `2026-02-14T12:00:00.5Z`, `2026-02-14T12:00:00.000000001Z`. An instant before the epoch rounds down to the earlier second: 500 ms before the epoch is `1969-12-31T23:59:59.5Z`. `to_rfc3339` does not change: it always drops the fraction.
 
-**Monotonic** is an opaque type, declared `pub opaque type Monotonic` in `std.time`. Code reads the clock through `time.monotonic()`. A `Time` handler builds the reading it returns with the type-scoped function `Monotonic.from_offset`, and any other code can call it too. `Monotonic` has no `Display` and no conversion to or from `Instant`, so a monotonic reading cannot be mixed with a wall-clock time. The clock has no epoch: the origin of the built-in clock is unspecified and can change from one run to the next. Code must not depend on its value.
+**Monotonic** is an opaque type, declared `pub opaque type Monotonic` in `std.time`. Code reads the clock through `time.monotonic()`. A `Time` handler builds the reading it returns with the type-scoped function `Monotonic.from_offset`, and any other code can call it too. `Monotonic` has no `Display` and no conversion to or from `Instant`, so a monotonic reading cannot be mixed with a wall-clock time. `Monotonic` is `Clone`, as every standard library type is (§3.6.1 *Which types are `Clone`*). A clone copies the reading and does not read the clock again, so `m.clone().since(m)` is a zero `Duration`. The clock has no epoch: the origin of the built-in clock is unspecified and can change from one run to the next. Code must not depend on its value.
 
 | Function | Signature | Notes |
 |----------|-----------|-------|
@@ -8473,7 +8473,7 @@ fn keep(r: Result[List[Int], Str]) -> (Result[List[Int], Str], Result[List[Int],
 }
 ```
 
-**Which types are `Clone`.** A type is `Clone` when every value its type says it holds is `Clone`. A user type holds the values of its fields. A built-in generic type holds values of the type arguments that it stores. A type argument that a type does not store adds no condition. So a type is not `Clone` only when it is a user type with no `@derive(Clone)`, or when it holds a value of such a type, at any depth.
+**Which types are `Clone`.** A type is `Clone` when every value its type says it holds is `Clone`. A user type holds the values of its fields. A built-in generic type holds values of the type arguments that it stores. A type argument that a type does not store adds no condition. So a type is not `Clone` only when it is a user type (a type declared outside `std`) with no `@derive(Clone)`, or when it holds a value of such a type, at any depth.
 
 Every built-in type in v1 is `Clone` under this rule. The table gives the condition for each one:
 
@@ -8495,7 +8495,33 @@ Every built-in type in v1 is `Clone` under this rule. The table gives the condit
 | `Iterator[T]` | `T: Clone` | values of `T` that it gives |
 | `Buf[T]` | `T: Clone` | elements of `T` (§9.1.3.2) |
 
-A standard library type, such as `Instant` or `UUID`, states its own traits (§3.2.3). A later version can add a built-in type with other copy rules, such as a linear or resource type. That type states its own `Clone` status. The table covers v1 only.
+**Every standard library type in v1 is `Clone`.** This holds for each type that a `std` module declares, whether or not its declaration in this spec shows `@derive(Clone)`. It covers a plain type such as `Ordering`, `Errno`, `FsError` or `JsonValue`, an opaque type such as `Monotonic` or `Child`, and a type that holds a runtime resource such as `TcpConn` or `Stmt`. A generic standard library type gets the fewest conditions under the rule above: a type parameter that a field stores adds a `Clone` condition, and a type parameter that no field stores adds none. A row slot, such as the `_` in `Route[! _]`, is an effect row and not a stored value, so `Route[! _]` and `Cleanup[! _]` are `Clone` with no condition. A standard library type states its other traits itself (§3.2.3).
+
+A clone of a type that holds a runtime resource gives the same resource, as `let y = x` does. `conn.clone()` opens no second socket, and `child.clone()` starts no second process. The two names refer to one socket or one process, the same as a clone of a `Channel[T]` or a `Handle[T]`.
+
+```blink
+import std.fs.{FsError}
+import std.json.{JsonValue}
+import std.process.{Child}
+import std.time.{Monotonic}
+
+@derive(Clone)
+type Job { name: Str, child: Child, last: Ordering, started: Monotonic }    // OK
+
+@derive(Clone)
+type Report { body: Result[JsonValue, FsError] }                              // OK
+
+fn dup[T: Clone](x: T) -> T { x.clone() }
+
+fn main() {
+    let orders = dup([1.cmp(2), 2.cmp(2)])    // OK: `Ordering` is `Clone`
+    let start = time.monotonic()
+    let again = start.clone()                 // copies the reading; it does not read the clock
+    print(again.since(start))                 // 0s
+}
+```
+
+**A built-in or standard library type that is not `Clone` also refuses the bind copy.** A later version can add a type with other copy rules, such as a linear or resource type. Such a type can lack `Clone` where the rules above give it `Clone` only if the same declaration also refuses `let y = x` for it. So no built-in or standard library type has a `let y = x` that compiles while `x.clone()` is E0306. A user type with no `@derive(Clone)` is not covered by this paragraph: its author chose not to derive `Clone`, and `let y = x` still copies it. The table and the rules in this section cover v1 only.
 
 ```blink
 type NoClone { y: Int }

@@ -2586,7 +2586,7 @@ pub type ProcessError {
     code: Errno
 }
 
-/// Opaque. Has no methods. Implements Eq, Hash and Debug.
+/// Opaque. Has no methods. Implements Eq, Hash, Clone and Debug.
 pub opaque type Child
 
 /// Make a Child in a handler. "mock" means "made by a handler", not "used only in tests".
@@ -2969,7 +2969,7 @@ fn describe(end: ChildEnd) -> Str {
 }
 ```
 
-**`Child` is a handle-op value.** `process.spawn` makes a `Child`, so the operations that consume one, `process.wait` and `process.signal`, are `process` handle ops too (§4.4, rule 3). Code with no `Process` effect can hold a `Child` but cannot wait on it or signal it. `Child` is opaque and has no methods. It implements `Eq`, `Hash` and `Debug`. The signal numbers are constants in `std.process`: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL`, `SIGTERM`, `SIGSEGV`, `SIGBUS`, `SIGABRT` and `SIGXCPU`. They are foreign constants and not literals, because their numbers differ between hosts: the C headers of the build target set each value (§9.1, *`@ffi let` — Foreign Constants*).
+**`Child` is a handle-op value.** `process.spawn` makes a `Child`, so the operations that consume one, `process.wait` and `process.signal`, are `process` handle ops too (§4.4, rule 3). Code with no `Process` effect can hold a `Child` but cannot wait on it or signal it. `Child` is opaque and has no methods. It implements `Eq`, `Hash`, `Clone` and `Debug`. A clone refers to the same child process; it starts no new one (§3.6.1 *Which types are `Clone`*). The signal numbers are constants in `std.process`: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL`, `SIGTERM`, `SIGSEGV`, `SIGBUS`, `SIGABRT` and `SIGXCPU`. They are foreign constants and not literals, because their numbers differ between hosts: the C headers of the build target set each value (§9.1, *`@ffi let` — Foreign Constants*).
 
 **Making a `Child` in a handler.** `Child.mock(id)` is a pure function of `std.process`. It has no effect row and it takes an `Int` key. "mock" means that a handler made the `Child`. It does not mean that the `Child` is for tests only: a handler that wraps the real runtime can make `Child` values too. A handler clause for `spawn` returns `Ok(Child.mock(1))`, and the clauses for `wait` and `signal` answer for that `Child`. There is no getter that reads the key back.
 
