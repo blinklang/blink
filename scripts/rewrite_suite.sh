@@ -53,8 +53,9 @@ if [ "$(readlink -f build/lib 2>/dev/null)" != "$(readlink -f lib)" ]; then
         fi
     done
     mkdir -p build/lib/std build/lib/pkg || exit 2
-    rm -f build/lib/std/*.bl build/lib/pkg/*.bl || exit 2
+    rm -f build/lib/std/*.bl build/lib/std/*.toml build/lib/pkg/*.bl || exit 2
     cp lib/std/*.bl build/lib/std/ || exit 2
+    cp lib/std/*.toml build/lib/std/ || exit 2
     cp lib/pkg/*.bl build/lib/pkg/ || exit 2
 fi
 for root in lib build/lib "$comp/lib"; do

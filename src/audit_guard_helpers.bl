@@ -1,0 +1,126 @@
+// Shared harness for the tests that hold a tree to its audits.toml: every `@trusted(audit: K)`
+// item names a record K that has a claim and a current pin for it, and every record and every
+// pin has an item. A test names the directory, the audits.toml and the command that its failure
+// text tells a reader to run.
+
+import audit_pin.{PinnedItem, pinned_items, key_for_shell, std_module_of_rel}
+import audit_records.{audit_records_parse}
+import comment_attach.{attach_comments_pass}
+import compiler.{reset_compiler_state}
+import diagnostics.{Diag, diag_reset}
+import lexer.{Lex, lex}
+import parser.{Parse, parse_program, node_count}
+import std_cache_key.{sorted_strs}
+import build_fs
+
+// Where to look and what to tell a reader. `std_package` makes the modules of the files the
+// import paths `std.<path>`; else a file is the module of its stem.
+pub type AuditGuard {
+    dir: Str
+    audits_path: Str
+    pin_command: Str
+    std_package: Bool
+}
+
+type Carrier {
+    rel: Str
+    item: PinnedItem
+}
+
+fn carriers_of(rel: Str, source: Str, module_name: Str) -> List[Carrier] ! State, FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Carrier] = []
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        reset_compiler_state()
+        diag_reset()
+        lex(source)
+        let first = node_count()
+        let program = parse_program()
+        attach_comments_pass(program, first)
+        for it in pinned_items(program, module_name, rel) { out.push(Carrier { rel: rel, item: it }) }
+    }
+    out
+}
+
+// The `.bl` files under `dir` as paths from `dir`, in byte order, with each directory below it
+// walked too.
+fn files_under(dir: Str, rel_dir: Str, out: List[Str]) ! FS.Read {
+    let abs = if rel_dir == "" { dir } else { "{dir}/{rel_dir}" }
+    for name in sorted_strs(fs.list_dir(abs).unwrap()) {
+        let rel = if rel_dir == "" { name } else { "{rel_dir}/{name}" }
+        if name.ends_with(".bl") {
+            out.push(rel)
+        } else if build_fs.path_is_dir("{dir}/{rel}") {
+            files_under(dir, rel, out)
+        }
+    }
+}
+
+fn all_carriers(g: AuditGuard) -> List[Carrier] ! State, FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Carrier] = []
+    let mut files: List[Str] = []
+    files_under(g.dir, "", files)
+    for rel in files {
+        let path = "{g.dir}/{rel}"
+        let source = fs.read(path).unwrap()
+        if !source.contains("@trusted(audit:") { continue }
+        let module_name = if g.std_package { std_module_of_rel(rel) } else { rel.byte_slice(0, rel.byte_len() - 3) }
+        for c in carriers_of(path, source, module_name) { out.push(c) }
+    }
+    out
+}
+
+// Each way the tree and its audits.toml disagree, as text that says what to run.
+pub fn audit_guard_faults(g: AuditGuard) -> List[Str] ! State, FS, Env.Exit, Env.Read, IO {
+    let mut out: List[Str] = []
+    let recs = audit_records_parse(fs.read(g.audits_path).unwrap())
+    if recs.syntax_error.is_some() || recs.duplicates.len() > 0 {
+        out.push("{g.audits_path} does not parse; run `{g.pin_command} audit` to see where")
+        return out
+    }
+    let mut used: Set[Str] = Set()
+    let carriers = all_carriers(g)
+    for c in carriers {
+        let it = c.item
+        used.insert(it.audit)
+        let at = "{c.rel}:{it.line}"
+        let pin = "{g.pin_command} audit pin {key_for_shell(it.audit)} {key_for_shell(it.key)}"
+        match recs.records.get(it.audit) {
+            None => out.push("{at}: `@trusted(audit: \"{it.audit}\")` names no record in {g.audits_path}\n  fix: add a [{it.audit}] table with a `claim`, then run `{pin}`")
+            Some(r) => {
+                if r.claim == "" { out.push("{at}: the record `{it.audit}` has no claim\n  fix: write in `claim` why the audit holds") }
+                match r.pins.get(it.key) {
+                    None => out.push("{at}: the record `{it.audit}` has no pin for `{it.key}`\n  fix: run `{pin}`")
+                    Some(p) => {
+                        if p != it.pin {
+                            out.push("{at}: the pin of `{it.key}` in record `{it.audit}` is stale\n  {g.audits_path} has {p}, the item hashes to {it.pin}\n  The pin covers the annotations of the item (not its `@trusted` tag), the imports it uses, its signature and its body; one of them changed.\n  fix: read the claim of `{it.audit}` again. If it still holds for the new code, run\n       {pin}\n       If it does not, change the claim, then pin.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in recs.order {
+        if !used.contains(name) {
+            out.push("{g.audits_path}: the record `{name}` has no item in {g.dir}/\n  fix: delete the record, or tag the item with `@trusted(audit: \"{name}\")`")
+        }
+    }
+    for name in recs.order {
+        for key in recs.records.get(name).unwrap().pins.keys().sort() {
+            let mut found = false
+            for d in carriers {
+                if d.item.key == key && d.item.audit == name { found = true }
+            }
+            if !found { out.push("{g.audits_path}: the record `{name}` pins `{key}`, which no item in {g.dir}/ carries `@trusted(audit: \"{name}\")`\n  fix: delete that pin") }
+        }
+    }
+    out
+}
+
+// Fails the calling test with every fault, printed whole because a panic text is cut short.
+pub fn assert_audit_guard(g: AuditGuard) ! State, FS, Env.Exit, Env.Read, IO {
+    let found = audit_guard_faults(g)
+    if found.len() > 0 {
+        io.eprintln("{g.audits_path} and {g.dir}/ disagree ({found.len()} faults):\n{found.join("\n")}\n")
+        assert_eq(found.len(), 0)
+    }
+}
