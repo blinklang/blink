@@ -20,7 +20,7 @@
 # names `build/blink` and `build/blinkc` (src/compile_test_helpers.bl), and
 # the compiler writes the objects of a native dependency under
 # `build/native-cache`. Each file therefore runs with its own working directory
-# that carries symlinks to the real `tests/`, `src/`, `lib/` and `blink.toml`,
+# that carries symlinks to the real `tests/`, `src/`, `lib/`, `blink.toml` and `audits.toml`,
 # and a private `build/` whose `blink`/`blinkc` point at the compiler under
 # test. A private `build/` also means a private object cache, so concurrent
 # files cannot poison each other's cache entries. BLINK_ROOT is never exported:
@@ -124,7 +124,7 @@ export TMPDIR="$scratch"
 # tests that hold the doc examples to what the compiler does.
 # The spec is not linked: it leads the compiler, so no test may hold the
 # compiler to its text.
-for d in tests src lib bootstrap scripts llms.md llms-full.md blink.toml; do
+for d in tests src lib bootstrap scripts llms.md llms-full.md blink.toml audits.toml; do
     [ -e "$root/$d" ] && ln -s "$root/$d" "$work/$d"
 done
 # src/cli.bl embeds ../build/gc_unity.c; corpus.sh generates it once.
