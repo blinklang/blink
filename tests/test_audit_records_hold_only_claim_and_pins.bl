@@ -2,7 +2,8 @@
 // (§9.1 *Audit Records*). The parser returns each record by K, and each other key as an issue
 // spanned on that key, which the loader reports as AuditRecordUnknownKey (E0830).
 
-import audit_records.{audit_records_parse, AuditRecords}
+import audit_records.{audit_records_parse, audit_record_issues, audit_record_claim, AuditRecords, AuditIssueKind}
+import std.toml.{TomlFault}
 
 let CLEAN: Str = "# audits.toml\n[DB-003]\nclaim = \"Checked against sqlite3.h 3.45.\"\npins = \{ \"db.sqlite.sqlite3_open\" = \"ast1:3f9c0a4e1b7d\" \}\n\n[RPT-002]\nclaim = \"table is checked before Raw().\"\npins = \{ \"report.fetch_table\" = \"ast1:c08e51aa2d90\" \}\n"
 
@@ -97,9 +98,14 @@ test "a quoted dotted header is one record" {
     assert(recs.records.get("a").is_none())
 }
 
-test "a pins list holds no pin" {
+test "a pins list holds no pin and is a bad value at the list" {
     let recs = audit_records_parse("[K]\nclaim = \"c\"\npins = [\"x\"]\n")
-    assert_eq(recs.issues.len(), 0)
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.kind, AuditIssueKind.BadPins)
+    assert_eq(issue.found, "an array")
+    assert_eq(issue.span.line, 3)
+    assert_eq(issue.span.col, 8)
     assert_eq(recs.records.get("K").unwrap().pins.len(), 0)
 }
 
@@ -116,18 +122,34 @@ test "an array of tables inside a record is an unknown key at its header, and th
     assert_eq(recs.records.get("A").unwrap().claim, "x")
 }
 
-test "an array of tables under pins holds no pin and keeps the pins table" {
+test "an array of tables under a pins table that is already written is a duplicate, and the file has no record" {
     let recs = audit_records_parse("[A]\nclaim = \"x\"\npins = \{ \"m.f\" = \"ast1:ab\" \}\n[[A.pins]]\nid = 1\n")
+    assert(recs.syntax_error.is_none())
+    assert_eq(recs.duplicates.len(), 1)
+    assert_eq(recs.records.len(), 0)
     assert_eq(recs.issues.len(), 0)
-    let r = recs.records.get("A").unwrap()
-    assert_eq(r.claim, "x")
-    assert_eq(r.pins.len(), 1)
-    assert_eq(r.pins.get("m.f") ?? "", "ast1:ab")
 }
 
-test "a top-level array of tables is not a record" {
-    let recs = audit_records_parse("[[A]]\nclaimz = \"x\"\n")
-    assert_eq(recs.issues.len(), 0)
+test "an array of tables under pins is a bad value at its header" {
+    let recs = audit_records_parse("[A]\nclaim = \"x\"\n[[A.pins]]\nid = 1\n")
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.kind, AuditIssueKind.BadPins)
+    assert_eq(issue.found, "an array")
+    assert_eq(issue.span.line, 3)
+    assert_eq(issue.span.col, 1)
+    assert(recs.records.get("A").unwrap().has_fault)
+}
+
+test "a top-level array of tables is not a record and is one bad value at its first header" {
+    let recs = audit_records_parse("[[A]]\nclaimz = \"x\"\n[[A]]\nclaim = \"y\"\n")
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.kind, AuditIssueKind.TopLevelNotTable)
+    assert_eq(issue.key, "A")
+    assert_eq(issue.found, "an array")
+    assert_eq(issue.span.line, 1)
+    assert_eq(issue.span.col, 1)
     assert(recs.records.get("A").is_none())
 }
 
@@ -141,8 +163,16 @@ test "a dotted unknown key that holds an inline table is spanned on its first se
     assert_eq(issue.span.end_col, 2)
 }
 
-test "an unknown key written twice is reported at the first one" {
+test "a key written twice is a duplicate, and the file has no record and no issue" {
     let recs = audit_records_parse("[K]\nfoo = 1\nfoo = 2\n")
+    assert_eq(recs.duplicates.len(), 1)
+    assert_eq(recs.duplicates.get(0).unwrap().span.line, 3)
+    assert_eq(recs.records.len(), 0)
+    assert_eq(recs.issues.len(), 0)
+}
+
+test "an unknown key that two dotted lines write is reported once, at the first one" {
+    let recs = audit_records_parse("[K]\nfoo.a = 1\nfoo.b = 2\n")
     assert_eq(recs.issues.len(), 1)
     assert_eq(recs.issues.get(0).unwrap().span.line, 2)
 }
@@ -155,22 +185,25 @@ test "the empty quoted key is a record like any other" {
     assert_eq(audit_records_parse("[\"\"]\nclaim = \"x\"\n").records.get("").unwrap().claim, "x")
 }
 
-test "a key the parser could not read is not reported, but a quoted empty key is" {
-    assert_eq(audit_records_parse("[K]\n= 1\n").issues.len(), 0)
-    assert_eq(audit_records_parse("[K]\n.x = 1\n").issues.len(), 0)
-    assert_eq(audit_records_parse("[K.]\n").issues.len(), 0)
+test "a key the parser could not read is a syntax error and no issue, but a quoted empty key is an issue" {
+    for text in ["[K]\n= 1\n", "[K]\n.x = 1\n", "[K.]\n"] {
+        let recs = audit_records_parse(text)
+        assert(recs.syntax_error.is_some(), text)
+        assert_eq(recs.issues.len(), 0)
+        assert_eq(recs.records.len(), 0)
+    }
     let quoted = audit_records_parse("[K]\n\"\" = 1\n")
     assert_eq(quoted.issues.len(), 1)
     assert_eq(quoted.issues.get(0).unwrap().key, "")
 }
 
-test "a bare key with a slash is spanned whole" {
+test "a bare key with a slash is a syntax error, and the file has no record" {
     let recs = audit_records_parse("[DB-1]\nclaim = \"x\"\nfoo/bar = \"y\"\n")
-    assert_eq(recs.issues.len(), 1)
-    let issue = recs.issues.get(0).unwrap()
-    assert_eq(issue.key, "foo/bar")
-    assert_eq(issue.span.col, 1)
-    assert_eq(issue.span.end_col, 8)
+    let err = recs.syntax_error.unwrap()
+    assert_eq(err.fault, TomlFault.BareKeySlash)
+    assert_eq(err.span.line, 3)
+    assert_eq(recs.records.len(), 0)
+    assert_eq(recs.issues.len(), 0)
 }
 
 test "a record header with no keys under it is still a record" {
@@ -183,4 +216,191 @@ test "a record header with no keys under it is still a record" {
     let unread = audit_records_parse("[]\nclaim = \"x\"\nnote = 1\n")
     assert(unread.records.get("").is_none())
     assert_eq(unread.issues.len(), 0)
+}
+
+test "a record has the same data in the three layouts" {
+    let text = "A-2 = \{ claim = \"c\", pins = \{ \"m.f\" = \"ast1:ab\" \} \}\nA-3.claim = \"c\"\nA-3.pins.\"m.f\" = \"ast1:ab\"\n\n[A-1]\nclaim = \"c\"\npins = \{ \"m.f\" = \"ast1:ab\" \}\n"
+    let recs = audit_records_parse(text)
+    assert_eq(recs.issues.len(), 0)
+    assert_eq(recs.order, ["A-2", "A-3", "A-1"])
+    for k in recs.order {
+        let r = recs.records.get(k).unwrap()
+        assert_eq(r.claim, "c", k)
+        assert_eq(r.pins.get("m.f") ?? "", "ast1:ab", k)
+        assert(!r.has_fault)
+    }
+}
+
+test "an empty inline record is a record" {
+    let recs = audit_records_parse("A = \{\}\n")
+    assert_eq(recs.issues.len(), 0)
+    assert_eq(recs.records.get("A").unwrap().claim, "")
+}
+
+test "an unknown key is spanned on its own segment in the dotted and the inline layout" {
+    let dotted = audit_records_parse("A-1.claimz = \"q\"\n")
+    assert_eq(dotted.issues.len(), 1)
+    let d = dotted.issues.get(0).unwrap()
+    assert_eq(d.kind, AuditIssueKind.UnknownKey)
+    assert_eq(d.record, "A-1")
+    assert_eq(d.key, "claimz")
+    assert_eq(d.span.col, 5)
+    assert_eq(d.span.end_col, 11)
+    let inline = audit_records_parse("A = \{ claimz = \"q\" \}\n")
+    assert_eq(inline.issues.len(), 1)
+    let i = inline.issues.get(0).unwrap()
+    assert_eq(i.record, "A")
+    assert_eq(i.span.col, 7)
+    assert_eq(i.span.end_col, 13)
+    assert(dotted.records.get("A-1").unwrap().has_fault)
+}
+
+test "a quoted dotted segment of a dotted unknown key keeps its dots" {
+    let recs = audit_records_parse("A.\"x.y\".z = 1\n")
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.key, "x.y")
+    assert_eq(issue.span.col, 3)
+    assert_eq(issue.span.end_col, 8)
+}
+
+test "a top-level key that is not a table is one issue at the key, and the records stay" {
+    let recs = audit_records_parse("claim = \"x\"\n\n[A-1]\nclaim = \"c\"\n")
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.kind, AuditIssueKind.TopLevelNotTable)
+    assert_eq(issue.key, "claim")
+    assert_eq(issue.found, "a string")
+    assert_eq(issue.span.line, 1)
+    assert_eq(issue.span.col, 1)
+    assert_eq(issue.span.end_col, 6)
+    assert(recs.records.get("claim").is_none())
+    assert(!recs.records.get("A-1").unwrap().has_fault)
+    assert_eq(recs.order, ["A-1"])
+}
+
+test "a top-level array value is an array found, at the key" {
+    let recs = audit_records_parse("A = [\"x\", \"y\"]\n")
+    assert_eq(recs.issues.len(), 1)
+    assert_eq(recs.issues.get(0).unwrap().found, "an array")
+    assert_eq(recs.issues.get(0).unwrap().span.end_col, 2)
+    assert_eq(recs.records.len(), 0)
+}
+
+test "a claim of the wrong type is an issue at the value, with the type found" {
+    let cases = [("42", "an integer"), ("1.5", "a float"), ("true", "a boolean"), ("1979-05-27", "a date-time"), ("[1]", "an array"), ("\{ a = 1 \}", "a table")]
+    for c in cases {
+        let recs = audit_records_parse("[A]\nclaim = {c.0}\n")
+        assert_eq(recs.issues.len(), 1, c.0)
+        let issue = recs.issues.get(0).unwrap()
+        assert_eq(issue.kind, AuditIssueKind.BadClaim, c.0)
+        assert_eq(issue.found, c.1, c.0)
+        assert_eq(issue.span.line, 2)
+        assert_eq(issue.span.col, 9)
+        assert_eq(recs.records.get("A").unwrap().claim, "")
+    }
+}
+
+test "a claim that is a table written in parts is one issue, at its header or key" {
+    let header = audit_records_parse("[A]\n[A.claim]\nx = 1\n[A.claim.y]\n")
+    assert_eq(header.issues.len(), 1)
+    assert_eq(header.issues.get(0).unwrap().kind, AuditIssueKind.BadClaim)
+    assert_eq(header.issues.get(0).unwrap().found, "a table")
+    assert_eq(header.issues.get(0).unwrap().span.line, 2)
+    let dotted = audit_records_parse("[A]\nclaim.x = 1\nclaim.y = 2\n")
+    assert_eq(dotted.issues.len(), 1)
+    assert_eq(dotted.issues.get(0).unwrap().span.line, 2)
+    assert_eq(dotted.issues.get(0).unwrap().span.col, 1)
+    assert_eq(dotted.issues.get(0).unwrap().span.end_col, 6)
+}
+
+test "a claim that is an array of tables is an array found, at its header" {
+    let recs = audit_records_parse("[A]\n[[A.claim]]\nx = 1\n")
+    assert_eq(recs.issues.len(), 1)
+    assert_eq(recs.issues.get(0).unwrap().found, "an array")
+    assert_eq(recs.issues.get(0).unwrap().span.line, 2)
+}
+
+test "pins that is not a table is an issue at the value" {
+    let recs = audit_records_parse("[A-2]\nclaim = \"c\"\npins = \"x\"\n")
+    assert_eq(recs.issues.len(), 1)
+    let issue = recs.issues.get(0).unwrap()
+    assert_eq(issue.kind, AuditIssueKind.BadPins)
+    assert_eq(issue.record, "A-2")
+    assert_eq(issue.found, "a string")
+    assert_eq(issue.span.line, 3)
+    assert_eq(issue.span.col, 8)
+    assert_eq(issue.span.end_col, 11)
+    assert_eq(recs.records.get("A-2").unwrap().claim, "c")
+}
+
+test "a pin that is not a string is unreadable and no issue" {
+    let recs = audit_records_parse("[A]\nclaim = \"c\"\npins = \{ \"m.f\" = 3, \"m.g\" = \"ast1:ab\", \"m.h\" = true, \"m.i\" = \{ x = 1 \}, \"m.j\" = [1] \}\n")
+    assert_eq(recs.issues.len(), 0)
+    let r = recs.records.get("A").unwrap()
+    assert(!r.has_fault)
+    assert_eq(r.pins.len(), 1)
+    assert_eq(r.unreadable_pins.len(), 4)
+    assert_eq(r.unreadable_pins.get("m.f").unwrap().found, "an integer")
+    assert_eq(r.unreadable_pins.get("m.f").unwrap().span.col, 18)
+    assert_eq(r.unreadable_pins.get("m.h").unwrap().found, "a boolean")
+    assert_eq(r.unreadable_pins.get("m.i").unwrap().found, "a table")
+    assert_eq(r.unreadable_pins.get("m.j").unwrap().found, "an array")
+}
+
+test "a pin that is a table in any layout is an unreadable pin of type table" {
+    let header = audit_records_parse("[K.pins.x]\ny = \"z\"\n")
+    assert_eq(header.issues.len(), 0)
+    assert_eq(header.records.get("K").unwrap().unreadable_pins.get("x").unwrap().found, "a table")
+    let dotted = audit_records_parse("[K]\npins.a.b = \"..\"\npins.a.c = \"..\"\n")
+    assert_eq(dotted.issues.len(), 0)
+    assert_eq(dotted.records.get("K").unwrap().unreadable_pins.len(), 1)
+    assert_eq(dotted.records.get("K").unwrap().unreadable_pins.get("a").unwrap().found, "a table")
+    let inline = audit_records_parse("[K]\npins = \{ a = \{ b = \"..\" \} \}\n")
+    assert_eq(inline.issues.len(), 0)
+    assert_eq(inline.records.get("K").unwrap().unreadable_pins.get("a").unwrap().found, "a table")
+    let arr = audit_records_parse("[K]\n[[K.pins.x]]\ny = 1\n")
+    assert_eq(arr.issues.len(), 0)
+    assert_eq(arr.records.get("K").unwrap().unreadable_pins.get("x").unwrap().found, "an array")
+}
+
+test "a syntax error gives no record and no issue" {
+    let recs = audit_records_parse("[A-1]\nclaim = \"getpid\n[B]\nclaimz = 1\n")
+    let err = recs.syntax_error.unwrap()
+    assert_eq(err.fault, TomlFault.UnclosedString)
+    assert_eq(err.span.line, 2)
+    assert_eq(err.span.col, 9)
+    assert_eq(recs.records.len(), 0)
+    assert_eq(recs.issues.len(), 0)
+    assert_eq(recs.duplicates.len(), 0)
+}
+
+test "a duplicate table or key gives no record and no issue, and every duplicate is listed" {
+    let recs = audit_records_parse("[A]\nclaim = \"a\"\nclaim = \"b\"\n[A]\nx = 1\n")
+    assert(recs.syntax_error.is_none())
+    assert_eq(recs.duplicates.len(), 2)
+    assert_eq(recs.duplicates.get(0).unwrap().span.line, 3)
+    assert_eq(recs.duplicates.get(1).unwrap().span.line, 4)
+    assert_eq(recs.records.len(), 0)
+    assert_eq(recs.issues.len(), 0)
+}
+
+test "the issues and the claim of one record are easy to read" {
+    let recs = audit_records_parse("[A]\nclaim = \"c\"\nzz = 1\n[B]\nclaim = 2\n[C]\nclaim = \"d\"\n")
+    assert_eq(audit_record_issues(recs, "A").len(), 1)
+    assert_eq(audit_record_issues(recs, "B").len(), 1)
+    assert_eq(audit_record_issues(recs, "C").len(), 0)
+    assert_eq(audit_record_issues(recs, "D").len(), 0)
+    assert_eq(audit_record_claim(recs, "A"), Some("c"))
+    assert_eq(audit_record_claim(recs, "B"), Some(""))
+    assert_eq(audit_record_claim(recs, "D"), None)
+}
+
+test "the issues of the three layouts come in source order" {
+    let recs = audit_records_parse("B = \{ claimz = \"q\" \}\nC.pins = \"x\"\nD = 3\n[A]\nclaim = 1\n")
+    assert_eq(recs.issues.len(), 4)
+    assert_eq(recs.issues.get(0).unwrap().kind, AuditIssueKind.UnknownKey)
+    assert_eq(recs.issues.get(1).unwrap().kind, AuditIssueKind.BadPins)
+    assert_eq(recs.issues.get(2).unwrap().kind, AuditIssueKind.TopLevelNotTable)
+    assert_eq(recs.issues.get(3).unwrap().kind, AuditIssueKind.BadClaim)
 }

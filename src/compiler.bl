@@ -12,7 +12,7 @@ import diagnostics.{
     diag_error_at, diag_file_for_node, diag_warn_in_file_notes, SHADOWED_DEPENDENCY,
     diag_emit_in_file, diag_error_in_file_label_notes, diag_error_no_loc_notes, diag_entries, diag_entry_count, diag_ice_count, diag_cutoff_count,
     INVALID_LINT_LEVEL, UNKNOWN_MANIFEST_SECTION, NOT_A_WARNING_NAME, INVALID_PACKAGE_NAME, TOML_SYNTAX, DEPENDENCY_NAME_MISMATCH,
-    diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, UNKNOWN_MANIFEST_KEY, AUDIT_RECORD_UNKNOWN_KEY,
+    diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, UNKNOWN_MANIFEST_KEY, AUDIT_RECORD_UNKNOWN_KEY, AUDIT_RECORD_BAD_VALUE,
     CIRCULAR_DEPENDENCY, VERSION_CONFLICT, INVALID_MODULE_ANNOTATION,
     PACKAGE_ENTRY_NOT_FOUND, ORPHAN_FILE, MODULE_NOT_FOUND, UNUSED_IMPORT,
     FILE_NOT_FOUND, sqlite_driver_help, diag_add_help_line, diag_truncate, diag_truncate_cutoffs,
@@ -23,7 +23,7 @@ import std.path.{path_join, path_dirname, path_parent, path_basename, path_stem}
 import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TomlSpan, TOML_STRING, TOML_INLINE_TABLE}
 import comment_attach.{attach_comments_pass}
 import limit_values.{limit_kind_named, limit_key_help}
-import audit_records.{audit_records_parse, audit_records_empty, AuditRecords}
+import audit_records.{audit_records_parse, audit_records_empty, AuditRecords, AuditIssueKind}
 import build_fs
 
 // compiler.bl — Self-hosting Blink compiler driver
@@ -786,16 +786,63 @@ pub fn load_audit_records() ! State, Diag.Report, FS.Read {
     }
 }
 
-fn report_audit_record_issues(path: Str, recs: AuditRecords) ! Diag.Report {
+fn report_audit_record_issues(path: Str, recs: AuditRecords) ! State, Diag.Report {
     let file = display_config_path(path)
+    match recs.syntax_error {
+        Some(err) => {
+            diag_error_in_file_label_notes("TomlSyntax", TOML_SYNTAX, "{err.message} in {file}",
+                file, err.span.line, err.span.col, err.span.end_line, err.span.end_col,
+                err.label, "", [])
+        }
+        None => {}
+    }
+    for d in recs.duplicates {
+        let message = if d.is_table {
+            "the table `{d.name}` is defined twice"
+        } else if d.table == "" {
+            "the key `{d.name}` is defined twice"
+        } else {
+            "the key `{d.name}` is defined twice in the table `{d.table}`"
+        }
+        diag_error_in_file_label_notes("TomlSyntax", TOML_SYNTAX, message,
+            file, d.span.line, d.span.col, d.span.end_line, d.span.end_col,
+            "second definition", "", ["first defined at {file}:{d.first.line}:{d.first.col}"])
+    }
+    let example = match recs.order.get(0) {
+        Some(k) => "add a `[K]` header above this line, for example `[{k}]`"
+        None => "add a `[K]` header above this line"
+    }
     for issue in recs.issues {
-        let near = nearest_name(issue.key, ["claim", "pins"])
-        let help = if near != "" { "did you mean `{near}`?" } else { "" }
-        diag_error_in_file_label_notes("AuditRecordUnknownKey", AUDIT_RECORD_UNKNOWN_KEY,
-            "unknown key `{issue.key}` in audit record `{issue.record}`",
-            file, issue.span.line, issue.span.col, issue.span.end_line, issue.span.end_col,
-            "a record holds only `claim` and `pins`", help,
-            ["put ticket links and authorship in the `claim` text; version control records who wrote it"])
+        let span = issue.span
+        match issue.kind {
+            AuditIssueKind.UnknownKey => {
+                let near = nearest_name(issue.key, ["claim", "pins"])
+                let help = if near != "" { "did you mean `{near}`?" } else { "" }
+                diag_error_in_file_label_notes("AuditRecordUnknownKey", AUDIT_RECORD_UNKNOWN_KEY,
+                    "unknown key `{issue.key}` in audit record `{issue.record}`",
+                    file, span.line, span.col, span.end_line, span.end_col,
+                    "a record holds only `claim` and `pins`", help,
+                    ["put ticket links and authorship in the `claim` text; version control records who wrote it"])
+            }
+            AuditIssueKind.BadClaim => {
+                diag_error_in_file_label_notes("AuditRecordBadValue", AUDIT_RECORD_BAD_VALUE,
+                    "`claim` in audit record `{issue.record}` must be a string, found {issue.found}",
+                    file, span.line, span.col, span.end_line, span.end_col,
+                    "not a string", "write the claim as text, for example `claim = \"<why this holds>\"`", [])
+            }
+            AuditIssueKind.BadPins => {
+                diag_error_in_file_label_notes("AuditRecordBadValue", AUDIT_RECORD_BAD_VALUE,
+                    "`pins` in audit record `{issue.record}` must be a table, found {issue.found}",
+                    file, span.line, span.col, span.end_line, span.end_col,
+                    "not a table", "run `blink audit pin {issue.record}`", [])
+            }
+            AuditIssueKind.TopLevelNotTable => {
+                diag_error_in_file_label_notes("AuditRecordBadValue", AUDIT_RECORD_BAD_VALUE,
+                    "top-level key `{issue.key}` is {issue.found}, not an audit record",
+                    file, span.line, span.col, span.end_line, span.end_col,
+                    "an audit record is a table", example, [])
+            }
+        }
     }
 }
 

@@ -1,149 +1,373 @@
-// The records of a package's audits.toml (§9.1 *Audit Records*). A record is the table [K]
-// and holds only `claim` and `pins`; any other key is an issue that the loader reports as
-// AuditRecordUnknownKey. This module reads text and returns values, so a test can drive it
-// without a file.
+// The records of a package's audits.toml (§9.1 *Audit Records*). A record is a top-level key
+// whose value is a table, written as `[K]`, as `K = { ... }` or as `K.claim = ...`, and it
+// holds only `claim` and `pins`. This module reads text and returns values, so a test can
+// drive it without a file. It reports nothing itself: the loader turns the syntax error, the
+// duplicates and the issues into diagnostics (§9.1 *Audit Record Faults*).
 
-import std.toml.{toml_parse_doc, TomlDoc, TomlEntry, TomlSpan, TOML_STRING}
+import std.toml.{toml_parse_doc, TomlEntry, TomlSpan, TomlError, TomlDuplicate, TOML_STRING, TOML_INT, TOML_BOOL, TOML_ARRAY, TOML_INLINE_TABLE, TOML_FLOAT, TOML_DATETIME}
 
-pub type AuditRecord {
-    claim: Str
-    pins: Map[Str, Str]
-}
-
-// A key in record `record` that the schema does not allow, spanned on its first segment.
-pub type AuditRecordIssue {
-    record: Str
-    key: Str
+// A pin value that is not a string: the compiler cannot read it, and no diagnostic of the
+// file reports it. `found` is the TOML type with its article ("an integer", "a table") and
+// `span` is the value, or the header or the key when the pin is a table written in parts.
+pub type UnreadablePin {
+    found: Str
     span: TomlSpan
 }
 
+pub type AuditRecord {
+    name: Str
+    claim: Str
+    pins: Map[Str, Str]
+    unreadable_pins: Map[Str, UnreadablePin]
+    has_fault: Bool
+}
+
+@derive(Eq, Debug)
+pub type AuditIssueKind {
+    // A key of a record other than `claim` and `pins` (E0830).
+    UnknownKey
+    // `claim` that is not a string (E0852).
+    BadClaim
+    // `pins` that is not a table (E0852).
+    BadPins
+    // A top-level key whose value is not a table (E0852).
+    TopLevelNotTable
+}
+
+// One fault of the file. `record` is the K that holds it; for TopLevelNotTable it is the
+// top-level key itself, which is no record. `key` is the unknown key, or the key whose value
+// is wrong. `found` is the TOML type found, with its article, for BadClaim, BadPins and
+// TopLevelNotTable, and "" for UnknownKey. `span` is where the diagnostic points.
+pub type AuditRecordIssue {
+    record: Str
+    key: Str
+    kind: AuditIssueKind
+    found: Str
+    span: TomlSpan
+}
+
+// `syntax_error` and `duplicates` come from the TOML reader. With either one the file gives
+// no record and no issue. `order` holds the keys of `records` in source order.
 pub type AuditRecords {
+    syntax_error: Option[TomlError]
+    duplicates: List[TomlDuplicate]
+    order: List[Str]
     records: Map[Str, AuditRecord]
     issues: List[AuditRecordIssue]
 }
 
 pub fn audit_records_empty() -> AuditRecords {
-    AuditRecords { records: Map(), issues: [] }
+    AuditRecords { syntax_error: None, duplicates: [], order: [], records: Map(), issues: [] }
 }
 
-pub fn audit_records_parse(text: Str) -> AuditRecords {
-    let doc = toml_parse_doc(text)
-    let arrays = array_names(doc)
-    let mut records: Map[Str, AuditRecord] = Map()
-    let mut issues: List[AuditRecordIssue] = []
-    let mut issue_at: Map[Str, Int] = Map()
-    // A header makes its record exist even with no keys under it, as TOML does. A bare `[K.x]`
-    // is the table x inside record K, so x is a key of K the same as `x = ...` under `[K]`. It
-    // is reported at the header, which names it, and before the entries under that header,
-    // which name it again.
-    for h in doc.headers {
-        let k = match h.path.get(0) {
-            Some(name) => name
-            None => continue
-        }
-        if arrays.contains(k) || (k == "" && !quoted_empty(text, h.span)) { continue }
-        if !records.contains_key(k) {
-            records.insert(k, AuditRecord { claim: "", pins: Map() })
-        }
-        if h.path.len() < 2 { continue }
-        let first = h.path.get(1).unwrap()
-        if first == "claim" || first == "pins" { continue }
-        if first == "" && !quoted_empty(text, h.span) { continue }
-        let id = "{k}\n{first}"
-        if !issue_at.contains_key(id) {
-            issue_at.insert(id, issues.len())
-            issues.push(AuditRecordIssue { record: k, key: first, span: h.span })
-        }
-    }
-    for e in doc.entries {
-        let k = match record_of(arrays, e) {
-            Some(name) => name
-            None => continue
-        }
-        // Its header made the record, unless the header was one the parser could not read.
-        if !records.contains_key(k) { continue }
-        let rel = e.path.slice(1, e.path.len())
-        let seg = rel.get(0).unwrap()
-        if seg.index >= 0 { continue }
-        let first = seg.key
-        if first == "claim" {
-            if rel.len() == 1 && e.vtype == TOML_STRING {
-                let r = records.get(k).unwrap()
-                records.insert(k, AuditRecord { claim: e.value, ..r })
-            }
-        } else if first == "pins" {
-            // `pins = { ... }` and `[K.pins]` give one entry for each pin in the table.
-            if rel.len() == 2 && rel.get(1).unwrap().index < 0 && e.vtype == TOML_STRING {
-                let pin = rel.get(1).unwrap()
-                let r = records.get(k).unwrap()
-                let mut pins = r.pins
-                pins.insert(pin.key, e.value)
-                records.insert(k, AuditRecord { pins: pins, ..r })
-            }
-        } else if first != "" || quoted_empty(text, e.key_span) {
-            // A dotted or inline-table key gives several entries; the record key is reported
-            // once, at the first place it is written. An inline table records its inner keys
-            // before the key that holds them, so the earliest span wins and not the first entry.
-            let id = "{k}\n{first}"
-            let span = first_segment_span(text, e.key_span, first)
-            match issue_at.get(id) {
-                Some(i) => {
-                    if span.start_byte < issues.get(i).unwrap().span.start_byte {
-                        issues.set(i, AuditRecordIssue { record: k, key: first, span: span })
-                    }
-                }
-                None => {
-                    issue_at.insert(id, issues.len())
-                    issues.push(AuditRecordIssue { record: k, key: first, span: span })
-                }
-            }
-        }
-    }
-    let ordered = issues.sort_by(fn(a: AuditRecordIssue, b: AuditRecordIssue) -> Ordering {
-        a.span.start_byte.cmp(b.span.start_byte)
-    })
-    AuditRecords { records: records, issues: ordered }
-}
-
-// The K of the record an entry sits in, or None when the entry is outside every record: above
-// the first header, or in a K that a `[[K]]` header makes an array.
-fn record_of(arrays: Set[Str], e: TomlEntry) -> Option[Str] {
-    if e.header < 0 || e.path.len() < 2 { return None }
-    let k = e.path.get(0).unwrap().key
-    if arrays.contains(k) { None } else { Some(k) }
-}
-
-// The name of each top-level `[[name]]` header, which makes that name an array and not a
-// record. A longer `[[K.x]]` is the key x inside record K.
-fn array_names(doc: TomlDoc) -> Set[Str] {
-    let mut out: Set[Str] = Set()
-    for h in doc.headers {
-        if h.is_array && h.path.len() == 1 { out.insert(h.path.get(0).unwrap()) }
+// The issues that sit in record K, in source order.
+pub fn audit_record_issues(recs: AuditRecords, k: Str) -> List[AuditRecordIssue] {
+    let mut out: List[AuditRecordIssue] = []
+    for issue in recs.issues {
+        if issue.record == k { out.push(issue) }
     }
     out
 }
 
-// The parser gives an empty key both for `"" = 1` and for a line it could not read, such as
-// `= 1` or `.x = 1`. Only the written `""` or `''` is a key the record does not allow.
-fn quoted_empty(text: Str, span: TomlSpan) -> Bool {
-    let src = text.byte_slice(span.start_byte, span.end_byte)
-    src.contains("\"\"") || src.contains("''")
+// The claim of record K when it is a string, and None when K has no record.
+pub fn audit_record_claim(recs: AuditRecords, k: Str) -> Option[Str] {
+    match recs.records.get(k) {
+        Some(r) => Some(r.claim)
+        None => None
+    }
 }
 
-// The span of the first segment of a key: `a` in `a.b = 1`, `"a.b"` in `"a.b".c = 1`. The
-// caret then marks the key the record does not allow, not the whole dotted path.
-fn first_segment_span(text: Str, span: TomlSpan, first: Str) -> TomlSpan {
-    let start = span.start_byte
-    let mut p = start + first.byte_len()
-    let q = text.byte_at(start)
-    if q == 34 || q == 39 {
-        p = start + 1
-        while p < span.end_byte && text.byte_at(p) != q {
-            if q == 34 && text.byte_at(p) == 92 { p = p + 1 }
-            p = p + 1
-        }
-        p = p + 1
+type Cand {
+    id: Str
+    strong: Bool
+    issue: AuditRecordIssue
+}
+
+type PinCand {
+    id: Str
+    strong: Bool
+    record: Str
+    pin: Str
+    unreadable: UnreadablePin
+}
+
+type PinRow {
+    record: Str
+    pin: Str
+    value: Str
+}
+
+pub fn audit_records_parse(text: Str) -> AuditRecords {
+    let doc = toml_parse_doc(text)
+    if doc.error.is_some() || doc.duplicates.len() > 0 {
+        return AuditRecords { syntax_error: doc.error, duplicates: doc.duplicates, order: [], records: Map(), issues: [] }
     }
-    if p >= span.end_byte || span.end_line != span.line { return span }
-    TomlSpan { end_col: span.col + (p - start), end_byte: p, ..span }
+    // A top-level key whose value is no table is reported once, at its first place. A
+    // `[[A]]` header and an `A = [...]` value both make A an array, and `A = 1` a scalar.
+    let mut tops: List[Cand] = []
+    for h in doc.headers {
+        if h.is_array && h.path.len() == 1 {
+            tops.push(top_cand(h.path.get(0).unwrap(), "an array", h.span))
+        }
+    }
+    for e in doc.entries {
+        if e.path.len() == 1 && e.vtype != TOML_INLINE_TABLE {
+            tops.push(top_cand(e.path.get(0).unwrap().key, type_word(e.vtype), e.key_span))
+        }
+    }
+    let top_issues = reduce_issues(tops)
+    let mut not_record: Set[Str] = Set()
+    for t in top_issues { not_record.insert(t.record) }
+
+    let mut first_at: Map[Str, Int] = Map()
+    let mut cands: List[Cand] = []
+    let mut pin_cands: List[PinCand] = []
+    let mut rows: List[PinRow] = []
+    let mut claims: Map[Str, Str] = Map()
+    for h in doc.headers {
+        let k = h.path.get(0).unwrap()
+        if not_record.contains(k) { continue }
+        first_at.insert(k, earlier(first_at.get(k), h.span.start_byte))
+        if h.path.len() < 2 { continue }
+        let first = h.path.get(1).unwrap()
+        if first == "claim" {
+            let found = if h.path.len() == 2 && h.is_array { "an array" } else { "a table" }
+            cands.push(bad_cand(k, "claim", AuditIssueKind.BadClaim, found, h.span, false))
+        } else if first == "pins" {
+            if h.path.len() == 2 {
+                if h.is_array { cands.push(bad_cand(k, "pins", AuditIssueKind.BadPins, "an array", h.span, false)) }
+            } else {
+                let found = if h.path.len() == 3 && h.is_array { "an array" } else { "a table" }
+                pin_cands.push(pin_cand(k, h.path.get(2).unwrap(), found, h.span, false))
+            }
+        } else {
+            cands.push(bad_cand(k, first, AuditIssueKind.UnknownKey, "", h.span, false))
+        }
+    }
+    for e in doc.entries {
+        let k = e.path.get(0).unwrap().key
+        if not_record.contains(k) { continue }
+        first_at.insert(k, earlier(first_at.get(k), e.key_span.start_byte))
+        if e.path.len() < 2 { continue }
+        // The items of an array have no place of their own: the array's header or key does.
+        if has_index_after_head(e) { continue }
+        let n = e.path.len() - 1
+        let first = e.path.get(1).unwrap().key
+        if first == "claim" {
+            if n == 1 {
+                if e.vtype == TOML_STRING {
+                    claims.insert(k, e.value)
+                } else {
+                    cands.push(bad_cand(k, "claim", AuditIssueKind.BadClaim, type_word(e.vtype), e.value_span, true))
+                }
+            } else {
+                let at = segment_span(text, e, 1)
+                if at.start_byte >= 0 {
+                    cands.push(bad_cand(k, "claim", AuditIssueKind.BadClaim, "a table", at.span, false))
+                }
+            }
+        } else if first == "pins" {
+            if n == 1 {
+                if e.vtype != TOML_INLINE_TABLE {
+                    cands.push(bad_cand(k, "pins", AuditIssueKind.BadPins, type_word(e.vtype), e.value_span, true))
+                }
+            } else {
+                let pin = e.path.get(2).unwrap().key
+                if n == 2 {
+                    if e.vtype == TOML_STRING {
+                        rows.push(PinRow { record: k, pin: pin, value: e.value })
+                    } else {
+                        pin_cands.push(pin_cand(k, pin, type_word(e.vtype), e.value_span, true))
+                    }
+                } else {
+                    let at = segment_span(text, e, 2)
+                    if at.start_byte >= 0 {
+                        pin_cands.push(pin_cand(k, pin, "a table", at.span, false))
+                    }
+                }
+            }
+        } else {
+            let at = segment_span(text, e, 1)
+            if at.start_byte >= 0 {
+                cands.push(bad_cand(k, first, AuditIssueKind.UnknownKey, "", at.span, false))
+            }
+        }
+    }
+    let record_issues = reduce_issues(cands)
+    let mut faulty: Set[Str] = Set()
+    for i in record_issues { faulty.insert(i.record) }
+
+    let mut unreadable: Map[Str, Map[Str, UnreadablePin]] = Map()
+    for p in reduce_pins(pin_cands) {
+        let mut m = unreadable.get(p.record) ?? Map()
+        m.insert(p.pin, p.unreadable)
+        unreadable.insert(p.record, m)
+    }
+    let mut pin_map: Map[Str, Map[Str, Str]] = Map()
+    for r in rows {
+        let mut m = pin_map.get(r.record) ?? Map()
+        m.insert(r.pin, r.value)
+        pin_map.insert(r.record, m)
+    }
+    let names = first_at.keys().sort_by(fn(a: Str, b: Str) -> Ordering {
+        first_at.get(a).unwrap().cmp(first_at.get(b).unwrap())
+    })
+    let mut records: Map[Str, AuditRecord] = Map()
+    for k in names {
+        records.insert(k, AuditRecord {
+            name: k
+            claim: claims.get(k) ?? ""
+            pins: pin_map.get(k) ?? Map()
+            unreadable_pins: unreadable.get(k) ?? Map()
+            has_fault: faulty.contains(k)
+        })
+    }
+    let mut all: List[AuditRecordIssue] = []
+    for i in top_issues { all.push(i) }
+    for i in record_issues { all.push(i) }
+    let ordered = all.sort_by(fn(a: AuditRecordIssue, b: AuditRecordIssue) -> Ordering {
+        a.span.start_byte.cmp(b.span.start_byte)
+    })
+    AuditRecords { syntax_error: None, duplicates: [], order: names, records: records, issues: ordered }
+}
+
+fn earlier(cur: Option[Int], pos: Int) -> Int {
+    match cur {
+        Some(c) => if pos < c { pos } else { c }
+        None => pos
+    }
+}
+
+fn top_cand(name: Str, found: Str, span: TomlSpan) -> Cand {
+    Cand { id: name, strong: false, issue: AuditRecordIssue { record: name, key: name, kind: AuditIssueKind.TopLevelNotTable, found: found, span: span } }
+}
+
+fn bad_cand(record: Str, key: Str, kind: AuditIssueKind, found: Str, span: TomlSpan, strong: Bool) -> Cand {
+    Cand { id: "{record}\n{key}", strong: strong, issue: AuditRecordIssue { record: record, key: key, kind: kind, found: found, span: span } }
+}
+
+fn pin_cand(record: Str, pin: Str, found: Str, span: TomlSpan, strong: Bool) -> PinCand {
+    PinCand { id: "{record}\n{pin}", strong: strong, record: record, pin: pin, unreadable: UnreadablePin { found: found, span: span } }
+}
+
+// Of several places that give one fault, the value of the key itself beats a place that only
+// implies it (a table written in parts), and the earlier of two equals wins. An inline table
+// records its inner keys before the key that holds them, so order in the list is no order of
+// the source.
+fn beats(a_strong: Bool, a_start: Int, b_strong: Bool, b_start: Int) -> Bool {
+    if a_strong != b_strong { a_strong } else { a_start < b_start }
+}
+
+fn reduce_issues(cands: List[Cand]) -> List[AuditRecordIssue] {
+    let mut at: Map[Str, Int] = Map()
+    let mut kept: List[Cand] = []
+    for c in cands {
+        match at.get(c.id) {
+            Some(i) => {
+                let cur = kept.get(i).unwrap()
+                if beats(c.strong, c.issue.span.start_byte, cur.strong, cur.issue.span.start_byte) { kept.set(i, c) }
+            }
+            None => {
+                at.insert(c.id, kept.len())
+                kept.push(c)
+            }
+        }
+    }
+    let mut out: List[AuditRecordIssue] = []
+    for c in kept { out.push(c.issue) }
+    out
+}
+
+fn reduce_pins(cands: List[PinCand]) -> List[PinCand] {
+    let mut at: Map[Str, Int] = Map()
+    let mut kept: List[PinCand] = []
+    for c in cands {
+        match at.get(c.id) {
+            Some(i) => {
+                let cur = kept.get(i).unwrap()
+                if beats(c.strong, c.unreadable.span.start_byte, cur.strong, cur.unreadable.span.start_byte) { kept.set(i, c) }
+            }
+            None => {
+                at.insert(c.id, kept.len())
+                kept.push(c)
+            }
+        }
+    }
+    kept
+}
+
+fn has_index_after_head(e: TomlEntry) -> Bool {
+    let mut i = 1
+    while i < e.path.len() {
+        if e.path.get(i).unwrap().index >= 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn type_word(vtype: Int) -> Str {
+    if vtype == TOML_STRING { return "a string" }
+    if vtype == TOML_INT { return "an integer" }
+    if vtype == TOML_FLOAT { return "a float" }
+    if vtype == TOML_BOOL { return "a boolean" }
+    if vtype == TOML_DATETIME { return "a date-time" }
+    if vtype == TOML_ARRAY { return "an array" }
+    "a table"
+}
+
+type Located {
+    start_byte: Int
+    span: TomlSpan
+}
+
+// The span of the segment at path position `pos` of an entry's own key, or a Located with
+// start_byte -1 when that segment is not in the key. A segment before the key's own is in the
+// header, or in the key that holds an inline table, and that place reports it.
+fn segment_span(text: Str, e: TomlEntry, pos: Int) -> Located {
+    let segs = key_segments(text, e.key_span)
+    let idx = pos - (e.path.len() - segs.len())
+    if idx < 0 || idx >= segs.len() {
+        return Located { start_byte: -1, span: e.key_span }
+    }
+    let s = segs.get(idx).unwrap()
+    Located { start_byte: s.start_byte, span: s }
+}
+
+// The segments of a key, each with its own span: `a` and `"b.c"` in `a . "b.c" = 1`. A quoted
+// segment keeps its quotes and its dots. A key sits on one line.
+fn key_segments(text: Str, span: TomlSpan) -> List[TomlSpan] {
+    let mut out: List[TomlSpan] = []
+    let end = span.end_byte
+    let mut p = span.start_byte
+    while p < end {
+        while p < end && is_blank(text.byte_at(p)) { p = p + 1 }
+        if p >= end { break }
+        let start = p
+        let q = text.byte_at(p)
+        if q == 34 || q == 39 {
+            p = p + 1
+            while p < end && text.byte_at(p) != q {
+                if q == 34 && text.byte_at(p) == 92 { p = p + 1 }
+                p = p + 1
+            }
+            p = p + 1
+        } else {
+            while p < end && text.byte_at(p) != 46 && !is_blank(text.byte_at(p)) { p = p + 1 }
+        }
+        let stop = if p > end { end } else { p }
+        out.push(TomlSpan {
+            col: span.col + (start - span.start_byte)
+            end_col: span.col + (stop - span.start_byte)
+            start_byte: start
+            end_byte: stop
+            ..span
+        })
+        while p < end && is_blank(text.byte_at(p)) { p = p + 1 }
+        if p < end && text.byte_at(p) == 46 { p = p + 1 }
+    }
+    out
+}
+
+fn is_blank(b: U8) -> Bool {
+    b == 32 || b == 9
 }

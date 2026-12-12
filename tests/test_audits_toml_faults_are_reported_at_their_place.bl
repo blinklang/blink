@@ -1,0 +1,199 @@
+// The compiler checks the whole audits.toml of a package once and reports every fault in it
+// (§9.1 *Audit Record Faults — Layout, Values and Syntax*): a syntax error, a table or a key
+// that the file defines twice, an unknown key, a value of the wrong type, and a top-level key
+// that is not a table. Each one is spanned where the spec says, in all three layouts of a
+// record, and the diagnostics of audits.toml print before those of the .bl files.
+
+import std.process.{ProcessResult, ChildEnd}
+
+let PACKAGE = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+let MAIN = "fn main() \{\n    io.println(\"hi\")\n}\n"
+let NOTE = "put ticket links and authorship in the `claim` text; version control records who wrote it"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// Checks src/main.bl of a fresh package whose audits.toml holds `audits` and whose main.bl
+// holds `main`.
+fn check_with(audits: Str, main: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_audits_faults.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", PACKAGE).unwrap()
+    // A lock no older than blink.toml keeps dependency resolution out of the check.
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/main.bl", main).unwrap()
+    fs.write("{dir}/audits.toml", audits).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B check src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    r
+}
+
+fn check(audits: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    check_with(audits, MAIN)
+}
+
+fn count(text: Str, needle: Str) -> Int {
+    text.split(needle).len() - 1
+}
+
+test "an unclosed string is E1024 at the quote, and the file gives no other fault" {
+    let r = check("[A-1]\nclaim = \"getpid has no side effects\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[TomlSyntax]: unclosed string in audits.toml\n  --> audits.toml:2:9\n"), r.err_out)
+    assert(r.err_out.contains("2 | claim = \"getpid has no side effects\n  |         ^ the string starts here and has no closing `\"` on this line\n"), r.err_out)
+    assert_eq(count(r.err_out, "error["), 1, r.err_out)
+}
+
+test "a table defined twice is E1024 at the second header with a note at the first" {
+    let r = check("[A-1]\nclaim = \"reads only\"\n\n[A-1]\nclaim = \"writes\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[TomlSyntax]: the table `A-1` is defined twice\n  --> audits.toml:4:1\n"), r.err_out)
+    assert(r.err_out.contains("4 | [A-1]\n  | ^^^^^ second definition\n"), r.err_out)
+    assert(r.err_out.contains("  note: first defined at audits.toml:1:1\n"), r.err_out)
+}
+
+test "a key defined twice is E1024 at the second key with a note at the first" {
+    let r = check("[A-1]\nclaim = \"reads only\"\nclaim = \"writes\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[TomlSyntax]: the key `claim` is defined twice in the table `A-1`\n  --> audits.toml:3:1\n"), r.err_out)
+    assert(r.err_out.contains("3 | claim = \"writes\"\n  | ^^^^^ second definition\n"), r.err_out)
+    assert(r.err_out.contains("  note: first defined at audits.toml:2:1\n"), r.err_out)
+}
+
+test "every duplicate is reported, in source order" {
+    let r = check("[A-1]\nclaim = \"a\"\nclaim = \"b\"\n[A-2]\nclaim = \"c\"\n[A-2]\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(count(r.err_out, "error[TomlSyntax]"), 2, r.err_out)
+    let first = r.err_out.index_of("audits.toml:3:1") ?? -1
+    let second = r.err_out.index_of("audits.toml:6:1") ?? -1
+    assert(first >= 0 && second > first, r.err_out)
+}
+
+test "a syntax error hides the duplicates of the same file" {
+    let r = check("[A-1]\nclaim = \"reads only\"\nclaim = \"writes\"\npins = \"x\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(count(r.err_out, "error["), 1, r.err_out)
+    assert(r.err_out.contains("error[TomlSyntax]: unclosed string in audits.toml\n  --> audits.toml:4:8\n"), r.err_out)
+}
+
+test "an unknown key is E0830 at the key in a dotted layout" {
+    let r = check("A-1.claimz = \"getpid has no side effects\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordUnknownKey]: unknown key `claimz` in audit record `A-1`\n  --> audits.toml:1:5\n"), r.err_out)
+    assert(r.err_out.contains("1 | A-1.claimz = \"getpid has no side effects\"\n  |     ^^^^^^ a record holds only `claim` and `pins`\n"), r.err_out)
+    assert(r.err_out.contains("  help: did you mean `claim`?\n"), r.err_out)
+}
+
+test "an unknown key is E0830 at the inner key of an inline record" {
+    let r = check("A = \{ claimz = \"q\" \}\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordUnknownKey]: unknown key `claimz` in audit record `A`\n  --> audits.toml:1:7\n"), r.err_out)
+    assert(r.err_out.contains("  |       ^^^^^^ a record holds only `claim` and `pins`\n"), r.err_out)
+    assert_eq(count(r.err_out, "error["), 1, r.err_out)
+}
+
+test "an unknown key in the table layout keeps its note" {
+    let r = check("[A]\nclaimz = \"q\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("audits.toml:2:1\n"), r.err_out)
+    assert(r.err_out.contains("  note: {NOTE}\n"), r.err_out)
+}
+
+test "a top-level key that is a string is E0852 at the key, and the record below is unchanged" {
+    let r = check("claim = \"x\"\n\n[A-1]\nclaim = \"getpid has no side effects\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordBadValue]: top-level key `claim` is a string, not an audit record\n  --> audits.toml:1:1\n"), r.err_out)
+    assert(r.err_out.contains("1 | claim = \"x\"\n  | ^^^^^ an audit record is a table\n"), r.err_out)
+    assert(r.err_out.contains("  help: add a `[K]` header above this line, for example `[A-1]`\n"), r.err_out)
+    assert_eq(count(r.err_out, "error["), 1, r.err_out)
+}
+
+test "a top-level array of tables is E0852 once, at the first header" {
+    let r = check("[[A]]\nclaim = \"x\"\n\n[[A]]\nclaim = \"y\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordBadValue]: top-level key `A` is an array, not an audit record\n  --> audits.toml:1:1\n"), r.err_out)
+    assert_eq(count(r.err_out, "error["), 1, r.err_out)
+}
+
+test "a top-level array value is E0852 at the key" {
+    let r = check("A = [\"x\"]\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordBadValue]: top-level key `A` is an array, not an audit record\n  --> audits.toml:1:1\n"), r.err_out)
+}
+
+test "a claim that is an integer is E0852 at the value" {
+    let r = check("[A-3]\nclaim = 42\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordBadValue]: `claim` in audit record `A-3` must be a string, found an integer\n  --> audits.toml:2:9\n"), r.err_out)
+    assert(r.err_out.contains("2 | claim = 42\n  |         ^^ not a string\n"), r.err_out)
+    assert(r.err_out.contains("  help: write the claim as text, for example `claim = \"<why this holds>\"`\n"), r.err_out)
+}
+
+test "pins that is a string is E0852 at the value, and its help is blink audit pin" {
+    let r = check("[A-2]\nclaim = \"reads only\"\npins = \"x\"\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.contains("error[AuditRecordBadValue]: `pins` in audit record `A-2` must be a table, found a string\n  --> audits.toml:3:8\n"), r.err_out)
+    assert(r.err_out.contains("3 | pins = \"x\"\n  |        ^^^ not a table\n"), r.err_out)
+    assert(r.err_out.contains("  help: run `blink audit pin A-2`\n"), r.err_out)
+}
+
+test "a claim that is a table is E0852 in the inline and the dotted layout" {
+    let inline = check("A = \{ claim = \{ x = 1 \} \}\n")
+    assert(inline.err_out.contains("`claim` in audit record `A` must be a string, found a table\n  --> audits.toml:1:15\n"), inline.err_out)
+    let header = check("[A]\n[A.claim]\nx = 1\n")
+    assert(header.err_out.contains("`claim` in audit record `A` must be a string, found a table\n  --> audits.toml:2:1\n"), header.err_out)
+    assert_eq(count(header.err_out, "error["), 1, header.err_out)
+}
+
+test "pins that is an array is E0852" {
+    let r = check("[A]\nclaim = \"c\"\n[[A.pins]]\nx = 1\n")
+    assert(r.err_out.contains("`pins` in audit record `A` must be a table, found an array\n  --> audits.toml:3:1\n"), r.err_out)
+}
+
+test "a pin that is not a string is no error" {
+    let r = check("[A-1]\nclaim = \"c\"\npins = \{ \"m.f\" = 3 \}\n[A-2]\nclaim = \"d\"\n[A-2.pins.x]\ny = \"z\"\n")
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    assert_eq(r.err_out, "")
+}
+
+test "a record in each of the three layouts checks clean" {
+    let r = check("A-2 = \{ claim = \"getpid has no side effects\" \}\nA-3.claim = \"getpid has no side effects\"\n\n[A-1]\nclaim = \"getpid has no side effects\"\n")
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    assert_eq(r.err_out, "")
+}
+
+test "the faults of every layout of one file are all reported, in source order" {
+    let r = check("B = \{ claimz = \"q\" \}\nC.pins = \"x\"\n[A]\nclaim = 1\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(count(r.err_out, "error["), 3, r.err_out)
+    let a = r.err_out.index_of("audits.toml:1:7") ?? -1
+    let b = r.err_out.index_of("audits.toml:2:10") ?? -1
+    let c = r.err_out.index_of("audits.toml:4:9") ?? -1
+    assert(a >= 0 && b > a && c > b, r.err_out)
+}
+
+test "the diagnostics of audits.toml print before those of the .bl files" {
+    let r = check_with("[A]\nclaim = 1\n", "fn main() \{\n    let x: Int = \"s\"\n}\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    let at = r.err_out.index_of("error[AuditRecordBadValue]") ?? -1
+    let bl = r.err_out.index_of("src/main.bl") ?? -1
+    assert(at >= 0 && bl > at, r.err_out)
+}
+
+test "a syntax error in audits.toml still lets the .bl files report" {
+    let r = check_with("[A]\nclaim = \"x\n", "fn main() \{\n    let x: Int = \"s\"\n}\n")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    let at = r.err_out.index_of("error[TomlSyntax]") ?? -1
+    let bl = r.err_out.index_of("src/main.bl") ?? -1
+    assert(at >= 0 && bl > at, r.err_out)
+}
+
+test "E0852 and E1024 have explain text" {
+    let a = process.run("build/blink", ["explain", "E0852"])?
+    assert_eq(a.end, ChildEnd.Exited(0))
+    assert(a.out.starts_with("E0852 -- AuditRecordBadValue\n"), a.out)
+    let b = process.run("build/blink", ["explain", "E1024"])?
+    assert_eq(b.end, ChildEnd.Exited(0))
+    assert(b.out.starts_with("E1024 -- TomlSyntax\n"), b.out)
+}
