@@ -48861,7 +48861,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_k != TyKind.Struct && obj_k != TyKind.Enum {
             let bname = tc_builtin_receiver_name(obj_t)
             if bname != "" {
-                let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method)
+                let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method, TraitCallForm.DottedCall, "")
                 if body_obligation != -1 { return body_obligation }
                 let btrait = tc_trait_names_visible_here(tc_method_trait_names(bname, method))
                 let owners = tc_trait_names_visible_here(tc_method_distinct_trait_names(bname, method))
@@ -48897,7 +48897,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             let tname = ty_pool.get(obj_t).unwrap().name
             // Before the instance ambiguity and the argument check: a type parameter in a trait
             // argument owes an impl for every type, whatever concrete impls the type has.
-            let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method)
+            let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method, TraitCallForm.DottedCall, "")
             if body_obligation != -1 { return body_obligation }
             // §3c rule-3: an unqualified call to a method defined by two
             // or more traits this type implements is ambiguous. Reject before
@@ -49319,7 +49319,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_error_recovery_tid()
                 }
                 // Resolved as the dotted receiver is: an earlier use may have filled its metavar.
-                let qt_recv = tc_resolve(infer_type(tc_arg_value_at(qt_args, 0)))
+                // The receiver is argument 0, so the type expected of the call says nothing of it.
+                let qt_recv = tc_resolve(tc_infer_unhinted(tc_arg_value_at(qt_args, 0)))
                 let qt_k = type_kind(qt_recv)
                 // A receiver that is a BOUNDED type parameter — the spec's own
                 // `fn show[T: Describe](v: T) { Describe.describe(v) }` form (:706). No impl
@@ -49387,6 +49388,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     if late != -1 { return late }
                 }
                 if qt_tname != "" {
+                    // Before the impl lookup, as on the dotted path: a `where` item of the impl
+                    // around the body may state the impl the call owes (§3.6).
+                    let qt_body = tc_receiver_trait_body_obligation(node, qt_recv, method, TraitCallForm.QualifiedCall(obj_name), qt_trait)
+                    if qt_body != -1 { return qt_body }
                     let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method))
                     // A type that holds the trait at two instances gets no answer from
                     // tc_impl_sig, as the trait alone does not say which instance runs.
@@ -50698,7 +50703,7 @@ fn tc_report_no_impl_for_every_type(node: Int, call: Str, inst: Str, head: Str, 
 fn tc_static_trait_body_obligation(node: Int, written: Str, head: StaticHead, head_type: Int, method: Str, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let (recv, idx) = tc_body_obligation_trait_fn(head, head_type, method, args_sl)
     if idx < 0 { return -1 }
-    tc_body_obligation_trial(node, recv, idx, args_sl, Some(head), written)
+    tc_body_obligation_trial(node, recv, idx, args_sl, TraitCallForm.StaticHeadCall(head, written))
 }
 
 // The head's type and the trait function, as a tc_tmsig_pool index, that a static call in a
@@ -50710,22 +50715,23 @@ fn tc_body_obligation_trait_fn(head: StaticHead, head_type: Int, method: Str, ar
     // A builtin head (`Int.load(a)`) has no named-type entry, so the head resolves as a type.
     let recv = if head_type != -1 { head_type } else { resolve_alias_tid(resolve_type_name(head.owner)) }
     if recv < 0 || !tc_call_may_owe_body_obligation(recv, args_sl) { return none }
-    let idx = tc_body_obligation_trait_idx(recv, head.owner, method, false)
+    let idx = tc_body_obligation_trait_idx(recv, head.owner, method, false, "")
     if idx < 0 { none } else { (recv, idx) }
 }
 
-// `recv.m(..)` on a value of a concrete or builtin type, where `m` is a method of a user trait:
-// the obligation, its judge and its report are the static form's
+// `recv.m(..)` on a value of a concrete or builtin type, where `m` is a method of a user trait,
+// or the trait-qualified `Tr.m(recv, ..)`, which passes the trait's key as `named`; a dotted
+// call passes "". The obligation, its judge and its report are the static form's
 // (tc_static_trait_body_obligation). Answers the call's type when it reports, else -1.
-fn tc_receiver_trait_body_obligation(node: Int, recv: Int, method: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_receiver_trait_body_obligation(node: Int, recv: Int, method: Str, form: TraitCallForm, named: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let args_sl = node_args(node)
     if !tc_call_may_owe_body_obligation(recv, args_sl) { return -1 }
     // A builtin receiver keys its user impls by its kind's name (tc_builtin_receiver_name).
     let builtin = tc_builtin_receiver_name(recv)
     let tname = if builtin != "" { builtin } else { ty_pool.get(recv).unwrap().name }
-    let idx = tc_body_obligation_trait_idx(recv, tname, method, true)
+    let idx = tc_body_obligation_trait_idx(recv, tname, method, true, named)
     if idx < 0 { return -1 }
-    tc_body_obligation_trial(node, recv, idx, args_sl, None, "")
+    tc_body_obligation_trial(node, recv, idx, args_sl, form)
 }
 
 // No obligation can hold a type parameter outside a generic body, or in a call whose head is
@@ -50740,27 +50746,30 @@ fn tc_call_may_owe_body_obligation(recv: Int, args_sl: Int) -> Bool {
 
 // The trait function, as a tc_tmsig_pool index, that a call of `method` on `recv` (whose
 // owner is spelled `owner`) may owe an impl for every type; -1 when it cannot owe one.
-// `receiver` is true for `recv.m(..)`, which reaches only a trait function that takes `self`.
-fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bool) -> Int ! TypeCheck.Resolve, Diag.Report {
+// `receiver` is true for `recv.m(..)` and `Tr.m(recv, ..)`, which reach only a trait function
+// that takes `self`. `named` is the trait a qualified call names, else "".
+fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bool, named: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
     // The first signature of each visible trait that declares the function, as
     // tc_trait_fn_tmsig finds it, in one pass over the pool.
     let mut seen: List[Str] = []
     let mut found: List[Int] = []
     for i in 0..tc_tmsig_pool.len() {
         let tm = tc_tmsig_pool.get(i).unwrap()
-        if tm.method != method || seen.contains(tm.trait_name) { continue }
+        if tm.method != method || seen.contains(tm.trait_name) || (named != "" && tm.trait_name != named) { continue }
         seen.push(tm.trait_name)
         // A conversion and its mirror pick their impl by the source (tc_static_conversion).
         if tc_is_conversion_trait(tm.trait_name) || tc_mirror_impl_trait(tm.trait_name) != "" { return -1 }
         if tc_trait_names_visible_here(tm.trait_name) != "" { found.push(i) }
     }
     // Of several, the call names the one trait whose impls the head has, as the ambiguity
-    // check of the usual path reads it (tc_path_name_owners).
-    if found.len() >= 2 {
+    // check of the usual path reads it (tc_path_name_owners), or that a `where` item of the impl
+    // around the body states for the head.
+    if named == "" && found.len() >= 2 {
         let on_head = tc_mt_traits(owner, method)
         let mut picked: List[Int] = []
         for i in found {
-            if on_head.contains(tc_tmsig_pool.get(i).unwrap().trait_name) { picked.push(i) }
+            let tr = tc_tmsig_pool.get(i).unwrap().trait_name
+            if on_head.contains(tr) || tc_where_names_trait(recv, tr) { picked.push(i) }
         }
         found = picked
     }
@@ -50787,16 +50796,24 @@ fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bo
 // call owes, or E0301 when nothing fixes the head; a static head that settles at a type with no
 // impl of the trait is an unknown member. Answers the call's type when it reports or a
 // `where` item proves the call, else -1, and the usual path checks the arguments again against
-// its impl. A static call passes its head, as written; a receiver call passes None.
-fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, static_head: Option[StaticHead], written: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+// its impl.
+fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, form: TraitCallForm) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let tm = tc_tmsig_pool.get(idx).unwrap()
+    let static_head = match form {
+        TraitCallForm.StaticHeadCall(h, _) => Some(h)
+        _ => None
+    }
     let receiver = static_head.is_none()
-    let call = tc_obligation_call_shown(receiver, written, recv, tm.method)
+    let call = tc_obligation_call_shown(form, recv, tm.method)
     // A later walk of the call answers it again, so an open head an earlier walk left waits on
     // that walk's answer alone.
     let _ = tc_calls.open_obligation_at.remove(node)
-    // The receiver is the trait function's `self`, so its arguments start one parameter in.
-    let self_offset = if receiver { 1 } else { 0 }
+    // A dotted receiver is the trait function's `self`, so its arguments start one parameter
+    // in; a qualified call passes `self` as its first argument.
+    let self_offset = match form {
+        TraitCallForm.DottedCall => 1
+        _ => 0
+    }
     let self_t = tc_fresh_instance_tid(recv)
     let mut targs: List[Int] = []
     for _ in 0..tm.tparams_count { targs.push(make_metavar()) }
@@ -50804,10 +50821,35 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, static
     let mark = tc_report_mark()
     // A trial fixes no type parameter for good, so it links nothing (call -1): the usual path
     // links the arguments once it picks the impl.
-    let _ = tc_check_arg_types_with_binds(call, tm.sig, args_sl, self_offset, -1, binds)
+    let tids = tc_check_arg_types_with_binds(call, tm.sig, args_sl, self_offset, -1, binds)
     // An argument that failed keeps its own report, which answers the call: the usual path
     // would report it again.
     if tc_reported_since(mark) { return tc_error_recovery_tid() }
+    // The function's own type parameters are the call's to fix, by a written list or by the
+    // arguments, as through a bound (tc_bound_method_call).
+    let own = tc_decl_has_own_type_params(fnsig_pool.get(tm.sig).unwrap().decl) != 0
+    let written_targs = own && node_type_params(node) != -1
+    let mut mbinds = binds
+    let ret = if !own {
+        substitute_typevar_tid(tm.ret_tid, binds)
+    } else if written_targs {
+        tc_call_with_type_args(call, tm.sig, node, self_offset, binds)
+    } else {
+        mbinds = build_typevar_binds(tm.sig, args_sl, tids, self_offset)
+        for (k, v) in binds {
+            if !mbinds.contains_key(k) { mbinds.insert(k, v) }
+        }
+        substitute_typevar_tid(tc_instantiate_generic_call(tm.sig, args_sl, tids, node, self_offset, binds), binds)
+    }
+    // The type the place of this call expects fixes what the arguments leave open: a bare
+    // generic head (`Cfg.load(..)`), or a trait argument only the result holds (`Get[R]`). Only
+    // the call's own place counts, as an enclosing expression's type is not the call's. A
+    // `where` item proves the call once they are fixed, but is not a source of them (§3.4).
+    let want = tc_helper_call_want(node)
+    if want >= 0 {
+        let hint = resolve_alias_tid(tc_resolve(want))
+        if tc_tid_same_type_at(ret, hint, true, Map()) { let _ = tc_unify(ret, hint) }
+    }
     let mut holds_param = false
     let mut fn_binder = false
     for t in targs {
@@ -50820,14 +50862,6 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, static
         if c < 0 || tc_holds_default_body_self(t, tc_in_default_body()) { return -1 }
         if c == 1 { holds_param = true }
         if tc_holds_fn_binder(t) { fn_binder = true }
-    }
-    let ret = substitute_typevar_tid(tm.ret_tid, binds)
-    // A bare generic head (`Cfg.load(..)`) leaves its arguments open. The type expected of the
-    // call's value fixes them; a receiver's expected type is its call's, so it fixes nothing. A
-    // `where` item proves the call once they are fixed, but is not a source of them (§3.4).
-    if tc_construct_hint >= 0 && tc_calls.hint_site >= 0 {
-        let hint = resolve_alias_tid(tc_resolve(tc_construct_hint))
-        if tc_tid_same_type_at(ret, hint, true, Map()) { let _ = tc_unify(ret, hint) }
     }
     let head_open = tc_tid_has_unbound_metavar(self_t) != 0
     // An open head may come to hold a type parameter, so only a settled one returns early.
@@ -50852,7 +50886,8 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, static
     // A label or a count the trait function does not take is its own report, as on the usual
     // path. That check fills the defaults, and the second argument check types the fills.
     let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, self_offset, node, binds)
-    let ob = OpenObligation { idx: idx, recv: recv, self_t: self_t, targs: targs, ret: ret, fn_binder: fn_binder, enclosing: tc_current_fn_node, static_head: static_head, written: written }
+    if own && !written_targs { tc_check_bounds_for_binds(tm.sig, mbinds, node) }
+    let ob = OpenObligation { idx: idx, recv: recv, self_t: self_t, targs: targs, ret: ret, fn_binder: fn_binder, enclosing: tc_current_fn_node, form: form }
     // A later use may fix the head's arguments (sections/03_types.md §3.4), so the end of
     // inference judges an open head.
     if head_open {
@@ -50860,8 +50895,10 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, static
         tc_calls.open_obligation_at.insert(node, ob)
         return ret
     }
+    let judged = tc_report_mark()
     tc_judge_body_obligation(node, ob)
-    ret
+    // A call the judge refused has no type for a later line to check against.
+    if tc_reported_since(judged) { tc_error_recovery_tid() } else { ret }
 }
 
 // A trait call of a generic body that owes an impl at the head `self_t` and trait arguments
@@ -50875,9 +50912,17 @@ type OpenObligation {
     ret: Int
     fn_binder: Bool
     enclosing: Int
-    // A static call's head and its text as written; None and "" for a receiver call.
-    static_head: Option[StaticHead]
-    written: Str
+    form: TraitCallForm
+}
+
+// How a trait call names the trait function: its first argument and its reports follow it.
+type TraitCallForm {
+    // `Head.f(..)`: the head, and the call's text as written.
+    StaticHeadCall(head: StaticHead, written: Str)
+    // `recv.m(..)`: the receiver is `self`.
+    DottedCall
+    // `Tr.m(recv, ..)`: the trait as written; the receiver is argument 0.
+    QualifiedCall(written: Str)
 }
 
 // The flush half of tc_body_obligation_trial, in the body that made each call.
@@ -50912,9 +50957,9 @@ fn tc_judge_body_obligation(node: Int, ob: OpenObligation) ! TypeCheck.Resolve, 
     // here with none: settled at a concrete type, the head has no impl of the trait, as the call
     // written at that type reports.
     if !holds_param {
-        match ob.static_head {
-            Some(h) => tc_report_unknown_member(node, ob.written, h, tm.method, 1)
-            None => {}
+        match ob.form {
+            TraitCallForm.StaticHeadCall(h, written) => tc_report_unknown_member(node, written, h, tm.method, 1)
+            _ => {}
         }
         return
     }
@@ -50928,13 +50973,17 @@ fn tc_judge_body_obligation(node: Int, ob: OpenObligation) ! TypeCheck.Resolve, 
     let inst = tc_trait_instance_shown(tm.trait_name, ob.targs)
     let head = type_to_str(ob.self_t)
     let help = if fn_binder { "" } else { "write `where {head}: {inst}` on the impl" }
-    let call = tc_obligation_call_shown(ob.static_head.is_none(), ob.written, ob.recv, tm.method)
+    let call = tc_obligation_call_shown(ob.form, ob.recv, tm.method)
     tc_report_no_impl_for_every_type(node, "`{call}`", inst, head, help)
 }
 
-// A trait call as its reports show it: the head as written, or the receiver's type.
-fn tc_obligation_call_shown(receiver: Bool, written: Str, recv: Int, method: Str) -> Str {
-    if receiver { "{tc_head_shown(recv)}.{method}" } else { "{written}.{method}" }
+// A trait call as its reports show it: the head or the trait as written, or the receiver's type.
+fn tc_obligation_call_shown(form: TraitCallForm, recv: Int, method: Str) -> Str {
+    match form {
+        TraitCallForm.StaticHeadCall(_, written) => "{written}.{method}"
+        TraitCallForm.QualifiedCall(written) => "{written}.{method}"
+        TraitCallForm.DottedCall => "{tc_head_shown(recv)}.{method}"
+    }
 }
 
 // A static call on a generic head that leaves an argument of the head open while it owes an

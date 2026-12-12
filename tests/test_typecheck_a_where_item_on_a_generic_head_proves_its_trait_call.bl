@@ -29,7 +29,7 @@ fn expect_one_error(name: Str, src: Str, code: Str, at: Str, says: Str, help: St
     if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
     if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
     if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
-    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
     if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
     if help != "" && !out.contains("help: {help}") { problems.push("{name}: want the help `{help}`") }
     if out.contains("no bound fixes this") { problems.push("{name}: want no no-bound note") }
@@ -48,8 +48,38 @@ fn expect_errors(name: Str, src: Str, total: Int, code: Str, at: Str, says: Str)
     if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
     if out.split("error[").len() != total + 1 { problems.push("{name}: want exactly {total} errors") }
     if out.split("error[{code}]").len() != 2 { problems.push("{name}: want exactly one error[{code}]") }
-    if !out.contains("{name}.bl:{at}") { problems.push("{name}: want the error at {at}") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
     if !out.contains(says) { problems.push("{name}: want the text `{says}`") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `name`.bl is refused with exactly one error, at `at`, whatever its code.
+fn expect_one_error_at(name: Str, src: Str, at: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `name`.bl has at most one error, at `at`, and it is not a bound error: the type that an
+// enclosing expression expects did not fix the trait argument of the inner call.
+fn expect_no_outer_hint(name: Str, src: Str, at: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let errors = out.split("error[").len() - 1
+    let mut problems: List[Str] = []
+    if errors > 1 { problems.push("{name}: want at most one error, got {errors}") }
+    if errors == 1 && !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    if out.contains("error[TraitBoundNotSatisfied]") { problems.push("{name}: want no error[TraitBoundNotSatisfied]") }
     if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
     if problems.len() > 0 { problems.push(out) }
     problems.join("\n")
@@ -338,4 +368,180 @@ test "a call of a trait with no type parameters with an argument too many is rep
         expect_errors("argless_extra_arg_count", src, 2, "TypeError", "6:51", "expects 1 argument(s), got 2"),
         expect_errors("argless_extra_arg_impl", src, 2, "TraitBoundNotSatisfied", "6:51", "`Cfg.mk` needs `impl Mk for Cfg[T]`"),
     ])
+}
+
+// A trait argument that only the result holds (`Get[R]`) is fixed by the type expected of the
+// call, and the `where` item then proves the call, in the receiver form and in the
+// trait-qualified form (sections/03_types.md §3.6 *A Bound Fixes the Types of a Call*). Four
+// lines, so the impl is on line 5.
+let GET_SRC = "trait Get[R] \{ fn get(self) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype H[T] \{ c: Cfg[T] }\ntrait Sh \{ fn n(self) -> Str }\n"
+let GET_ANY = "impl[A] Get[Int] for Cfg[A] \{ fn get(self) -> Int \{ self.a.len() } }\n"
+let GET_MAIN = "fn main() \{ io.println(H \{ c: Cfg \{ name: \"c\", a: [4, 5, 6] } }.n()) }\n"
+
+test "a where item on a generic head proves a receiver call whose expected type fixes the trait argument" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s: T = self.c.get()\n self.c.name } }\n"
+    let recv_int = "impl[T] Sh for H[T] where Cfg[T]: Get[Int] \{ fn n(self) -> Str \{ let s: Int = self.c.get()\n \"\{s}\" } }\n"
+    report([
+        expect_checks("get_where_receiver_hinted", "{GET_SRC}{recv}{MAIN_X}"),
+        expect_runs("get_where_receiver_hinted_runs", "{GET_SRC}{recv_int}{GET_ANY}{GET_MAIN}", "3"),
+    ])
+}
+
+
+test "a where item on a generic head proves a trait-qualified call" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let hinted = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let t: T = Get.get(self.c)\n self.c.name } }\n"
+    let hinted_int = "impl[T] Sh for H[T] where Cfg[T]: Get[Int] \{ fn n(self) -> Str \{ let t: Int = Get.get(self.c)\n \"\{t}\" } }\n"
+    // The argument fixes the trait argument, so no annotation is needed.
+    let mix = "impl[T] Sh for W[T] where Cfg[T]: Mix[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n Mix.mix(c, self.v) } }\n"
+    let mix_any = "impl[A] Mix[A] for Cfg[A] \{ fn mix(self, s: A) -> Str \{ self.name } }\nfn main() \{ io.println(W \{ v: 1 }.n()) }\n"
+    report([
+        expect_checks("get_where_qualified_hinted", "{GET_SRC}{hinted}{MAIN_X}"),
+        expect_runs("get_where_qualified_hinted_runs", "{GET_SRC}{hinted_int}{GET_ANY}{GET_MAIN}", "3"),
+        expect_runs("mix_where_qualified", "{MIX_SRC}{mix}{mix_any}", "a"),
+    ])
+}
+
+// The argument `5` fixes `S` as Int, so the call needs `Mix[Int]`. Five lines, so the call is on
+// line 6.
+test "a trait-qualified call needs a where item at the trait argument its arguments fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let at_t = "impl[T] Sh for W[T] where Cfg[T]: Mix[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg \{ name: \"a\", a: [] }\n Mix.mix(c, 5) } }\n"
+    let src_c = "trait Mix[S] \{ fn mix(self, s: S) -> Str }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T, c: Cfg[T] }\ntrait Sh \{ fn n(self) -> Str }\n"
+    let any_int = "impl[A] Mix[Int] for Cfg[A] \{ fn mix(self, s: Int) -> Str \{ \"\{self.name}\{s}\" } }\n"
+    let at_int = "impl[T] Sh for W[T] where Cfg[T]: Mix[Int] \{ fn n(self) -> Str \{ Mix.mix(self.c, 5) } }\n"
+    let main_c = "fn main() \{ io.println(W \{ v: 1, c: Cfg \{ name: \"c\", a: [1] } }.n()) }\n"
+    report([
+        expect_where_help("mix_where_qualified_other_arg", "{MIX_SRC}{at_t}{MAIN_X}", "6:2", "`Mix.mix` needs `impl Mix[Int] for Cfg[T]`", "write `where Cfg[T]: Mix[Int]` on the impl"),
+        expect_runs("mix_where_qualified_int_runs", "{src_c}{any_int}{at_int}{main_c}", "c5"),
+    ])
+}
+
+// An argument fixes `R` as Int against the where item's `T`: the bound error is the one error,
+// with no second error for the result. Four lines, so the call is on line 7.
+test "a receiver call whose argument fixes another trait argument than the where item is one bound error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Mix[R] \{ fn mix(self, x: R, n: Int) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ c: Cfg[T], v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+    let body = "impl[T] Sh for W[T] where Cfg[T]: Mix[T] \{\n    fn n(self) -> Str \{\n        let d: T = self.c.mix(1, 1)\n        \"x\"\n    }\n}\n"
+    report([expect_where_help("mix_where_receiver_other_arg", "{src}{body}{MAIN_X}", "7:20", "needs `impl Mix[Int] for Cfg[T]`", "write `where Cfg[T]: Mix[Int]` on the impl")])
+}
+
+// The where item names `Get`, not `Get2`, and no item at all proves nothing. Each call is
+// unresolved, as on a concrete type with no impl.
+test "a trait-qualified call that no where item names is unresolved" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let get2 = "trait Get[R] \{ fn get(self) -> R }\ntrait Get2[R] \{ fn get(self) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype H[T] \{ c: Cfg[T] }\ntrait Sh \{ fn n(self) -> Str }\n"
+    let other = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let t: T = Get2.get(self.c)\n self.c.name } }\n"
+    let none = "impl[T] Sh for H[T] \{ fn n(self) -> Str \{ let t: T = Get.get(self.c)\n self.c.name } }\n"
+    let says = "unresolved method `.get` on type Cfg[T]"
+    report([
+        expect_one_error("get2_where_names_get", "{get2}{other}{MAIN_X}", "UnresolvedMethod", "6:75", says, ""),
+        expect_one_error("get_qualified_no_where", "{GET_SRC}{none}{MAIN_X}", "UnresolvedMethod", "5:54", says, ""),
+    ])
+}
+
+// `pick` has its own type parameter `U`. The call's arguments fix it, and its bound holds.
+// Four lines, so the call is on line 6.
+let PK_SRC = "trait Pk[R] \{ fn pick[U: Display](self, u: U, r: R) -> U }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype H[T] \{ c: Cfg[T], t: T }\ntrait Sh \{ fn n(self) -> Str }\n"
+let PK_HEAD = "impl[T] Sh for H[T] where Cfg[T]: Pk[T] \{ fn n(self) -> Str \{\n"
+
+test "a call a where item proves fixes the method's own type parameters from its arguments" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let qual = "  let i: Int = Pk.pick(self.c, 3, self.t)\n  \"\{i}\" } }\n"
+    let recv = "  let i: Int = self.c.pick(3, self.t)\n  \"\{i}\" } }\n"
+    let qual_str = "  let i = Pk.pick(self.c, \"ab\", self.t)\n  \"\{i.len()}\" } }\n"
+    let recv_str = "  let i = self.c.pick(\"ab\", self.t)\n  \"\{i.len()}\" } }\n"
+    let pk_any = "impl[A] Pk[A] for Cfg[A] \{ fn pick[U: Display](self, u: U, r: A) -> U \{ u } }\nfn main() \{ io.println(H \{ c: Cfg \{ name: \"a\", a: [] }, t: 1 }.n()) }\n"
+    let later = "  let i = Pk.pick(self.c, \"s\", self.t)\n  let j: Int = i\n  \"x\" } }\n"
+    let qual_bound = "  let i = Pk.pick(self.c, self.c, self.t)\n  \"x\" } }\n"
+    let recv_bound = "  let i = self.c.pick(self.c, self.t)\n  \"x\" } }\n"
+    let display = "does not implement `Display`"
+    report([
+        expect_checks("pick_where_qualified", "{PK_SRC}{PK_HEAD}{qual}{MAIN_X}"),
+        expect_checks("pick_where_receiver", "{PK_SRC}{PK_HEAD}{recv}{MAIN_X}"),
+        expect_runs("pick_where_qualified_str", "{PK_SRC}{PK_HEAD}{qual_str}{pk_any}", "2"),
+        expect_runs("pick_where_receiver_str", "{PK_SRC}{PK_HEAD}{recv_str}{pk_any}", "2"),
+        expect_runs("pick_where_qualified_runs", "{PK_SRC}{PK_HEAD}{qual}{pk_any}", "3"),
+        expect_one_error("pick_where_later_use", "{PK_SRC}{PK_HEAD}{later}{MAIN_X}", "TypeError", "7:3", "declared type Int but got Str", ""),
+        expect_one_error("pick_where_qualified_bound", "{PK_SRC}{PK_HEAD}{qual_bound}{MAIN_X}", "MissingDisplayImpl", "6:27", display, ""),
+        expect_one_error("pick_where_receiver_bound", "{PK_SRC}{PK_HEAD}{recv_bound}{MAIN_X}", "MissingDisplayImpl", "6:23", display, ""),
+    ])
+}
+
+// The type an enclosing call, interpolation or branch expects belongs to that expression. It
+// must not reach the inner call as its own expected type. Five lines, so the call is on line 7.
+let CNT = "fn cnt[X: Display](x: X) -> Int \{ 1 }\n"
+let GET_DISPLAY_HEAD = "impl[T: Display] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{\n"
+let CNT_QUAL = "  let n: Int = cnt(Get.get(self.c))\n  \"\{n}\" } }\n"
+let CNT_RECV = "  let n: Int = cnt(self.c.get())\n  \"\{n}\" } }\n"
+let INTERP_RECV = "  let s: Str = \"\{self.c.get()}\"\n  s } }\n"
+
+test "the type an enclosing expression expects does not fix the trait argument of an inner call" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let branch_head = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{\n    fn n(self) -> Str \{\n"
+    let branch_recv = "        let m: Str = if true \{ self.c.get() } else \{ \"a\" }\n        self.c.name\n    }\n}\n"
+    let branch_qual = "        let m: Str = if true \{ Get.get(self.c) } else \{ \"a\" }\n        self.c.name\n    }\n}\n"
+    report([
+        expect_no_outer_hint("get_where_in_call_qualified", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{CNT_QUAL}{MAIN_X}", "7:20"),
+        expect_no_outer_hint("get_where_in_call_receiver", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{CNT_RECV}{MAIN_X}", "7:20"),
+        expect_no_outer_hint("get_where_in_interpolation", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{INTERP_RECV}{MAIN_X}", "7:18"),
+        expect_one_error_at("get_where_in_branch_receiver", "{GET_SRC}{branch_head}{branch_recv}{MAIN_X}", "7:32"),
+        expect_one_error_at("get_where_in_branch_qualified", "{GET_SRC}{branch_head}{branch_qual}{MAIN_X}", "7:32"),
+    ])
+}
+
+test.failing(
+    "a where item alone fixes the trait argument of a receiver or trait-qualified call",
+    reason: "an open trait argument still needs the call's own expected type",
+) {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let bare_recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s = self.c.get()\n self.c.name } }\n"
+    let bare_qual = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s = Get.get(self.c)\n self.c.name } }\n"
+    report([
+        expect_checks("get_where_bare_receiver", "{GET_SRC}{bare_recv}{MAIN_X}"),
+        expect_checks("get_where_bare_qualified", "{GET_SRC}{bare_qual}{MAIN_X}"),
+        expect_checks("get_where_in_call_qualified_fixed", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{CNT_QUAL}{MAIN_X}"),
+        expect_checks("get_where_in_call_receiver_fixed", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{CNT_RECV}{MAIN_X}"),
+        expect_checks("get_where_in_interpolation_fixed", "{GET_SRC}{CNT}{GET_DISPLAY_HEAD}{INTERP_RECV}{MAIN_X}"),
+    ])
+}
+
+// The where item fixes `R` as T, so an expected Int does not fit: E0300 at the call, with a
+// note that names the call and the where item (sections/03_types.md §3.6).
+test.failing(
+    "an expected type that the where item does not fix is a type error with a note at the call",
+    reason: "the expected type still picks the trait argument, so the call is a bound error",
+) {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s: Int = self.c.get()\n \"\{s}\" } }\n"
+    let qual = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s: Int = Get.get(self.c)\n \"\{s}\" } }\n"
+    report([
+        expect_one_error("get_where_receiver_other_hint", "{GET_SRC}{recv}{MAIN_X}", "TypeError", "5:77", "note:", ""),
+        expect_one_error("get_where_qualified_other_hint", "{GET_SRC}{qual}{MAIN_X}", "TypeError", "5:77", "`Cfg[T]: Get[T]`", ""),
+    ])
+}
+
+// A builtin head takes a where item the same way as a user head.
+test "a where item on a builtin generic head proves a receiver and a trait-qualified call" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "trait Pick[R] \{ fn pick(self) -> R }\ntype H[T] \{ xs: List[T] }\ntrait Sh \{ fn n(self) -> Str }\n"
+    let get = "impl[T] Sh for H[T] where List[T]: Pick[T] \{ fn n(self) -> Str \{ let t: T = Pick.pick(self.xs)\n \"x\" } }\n"
+    let both = "impl[T] Sh for H[T] where List[T]: Pick[T] \{ fn n(self) -> Str \{ let t: T = Pick.pick(self.xs)\n let u: T = self.xs.pick()\n \"x\" } }\n"
+    report([
+        expect_checks("pick_where_list_qualified", "{src}{get}{MAIN_X}"),
+        expect_checks("pick_where_list_both", "{src}{both}{MAIN_X}"),
+    ])
+}
+
+// The trait comes from another module through a selective import.
+test "a where item proves a trait-qualified call of a trait from another module" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}/mq/src")
+    fs.write("{DIR}/mq/blink.toml", "[package]\nname = \"mq\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{DIR}/mq/src/gm.bl", "pub trait Get[R] \{ fn get(self) -> R }\n").unwrap()
+    let src = "import gm.\{Get}\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype H[T] \{ c: Cfg[T] }\ntrait Sh \{ fn n(self) -> Str }\nimpl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let t: T = Get.get(self.c)\n let u: T = self.c.get()\n self.c.name } }\n{MAIN_X}"
+    fs.write("{DIR}/mq/src/m.bl", src).unwrap()
+    let r = blink_in_dir("check mq/src/m.bl")
+    let problem = if r.end != ChildEnd.Exited(0) { "mq/src/m.bl: want exit 0, got {r.end}\n{r.out}{r.err_out}" } else { "" }
+    report([problem])
 }
