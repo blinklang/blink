@@ -71,11 +71,28 @@ pub fn scratch_root() -> Str ! Env.Read, Process.Spawn {
     dir
 }
 
+// The text a compiler run gives: stdout plus stderr. A run that did not exit 0 and left no
+// error or ice record (a crash, a signal, a limit) gets one synthetic ice record, so a check
+// of the text sees the failed run with no change at the call site.
+pub fn compiler_capture(result: ProcessResult) -> Str {
+    let text = "{result.out}{result.err_out}"
+    if result.end == ChildEnd.Exited(0) || !is_clean_compile(text) {
+        return text
+    }
+    let nl = if text == "" || text.ends_with("\n") { "" } else { "\n" }
+    "{text}{nl}\{\"severity\":\"ice\",\"code\":\"ICE\",\"message\":\"the compiler ended with {result.end} and gave no error record\"\}\n"
+}
+
+// True when the text holds no error record and no ice record.
+pub fn is_clean_compile(output: Str) -> Bool {
+    !output.contains("\"severity\":\"error\"") && !output.contains("\"severity\":\"ice\"")
+}
+
 fn run_compile(path: Str, src: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, FS.Read, Env.Read {
     fs.write(path, src).unwrap()
     let args = [path, "/dev/null", "--format", "json"]
     let result = process.run(blinkc_path(), args).unwrap()
-    let output = "{result.out}{result.err_out}"
+    let output = compiler_capture(result)
     let _ = fs.delete(path)
     output
 }
@@ -136,7 +153,13 @@ pub fn expect_warning(output: Str, code: Str, label: Str) {
     assert(ok, "FAIL: {label} — expected {code} at severity warning in output")
 }
 
+// The program may have other errors; only an internal error fails this check.
+pub fn expect_no_ice(output: Str, label: Str) {
+    assert(!output.contains("\"severity\":\"ice\""), "FAIL: {label} — the compiler hit an internal error:\n{output}")
+}
+
 pub fn expect_clean(output: Str, label: Str) {
+    expect_no_ice(output, label)
     let dirty = output.contains("E0900") || output.contains("E0901") || output.contains("E0902") || output.contains("E0903") || output.contains("E0905")
     assert(!dirty, "FAIL: {label} — unexpected trait contract error in output")
 }
@@ -146,8 +169,7 @@ pub fn expect_clean(output: Str, label: Str) {
 // must compile" cannot use it: any other error, a parse error included, would leave the
 // row green and the claim unproven.
 pub fn expect_compiles_clean(output: Str, label: Str) {
-    let dirty = output.contains("\"severity\":\"error\"")
-    assert(!dirty, "FAIL: {label} — expected a clean compile, got an error")
+    assert(is_clean_compile(output), "FAIL: {label} — expected a clean compile, got:\n{output}")
 }
 
 pub fn expect_compile_error(src: Str, tag: Str, error_code: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
@@ -157,6 +179,7 @@ pub fn expect_compile_error(src: Str, tag: Str, error_code: Str) ! FS.Delete, FS
 
 pub fn expect_no_error(src: Str, tag: Str, error_code: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
     let output = run_compile("{scratch_root()}/_test_{tag}.bl", src)
+    expect_no_ice(output, tag)
     assert(!output.contains(error_code))
 }
 
@@ -190,8 +213,8 @@ pub fn expect_no_error_xmod(entry_src: Str, helper_name: Str, helper_src: Str, t
     let entry_path = "{src_dir}/{tag}.bl"
     fs.write(entry_path, entry_src).unwrap()
     let result = process.run(blinkc_path(), [entry_path, "/dev/null", "--format", "json"]).unwrap()
-    let output = "{result.out}{result.err_out}"
-    assert(!output.contains("\"severity\":\"error\""))
+    let output = compiler_capture(result)
+    expect_compiles_clean(output, tag)
     assert(!output.contains(error_code))
 }
 
@@ -206,7 +229,7 @@ pub fn compile_xmod_capture(entry_src: Str, helper_name: Str, helper_src: Str, t
     let entry_path = "{src_dir}/{tag}.bl"
     fs.write(entry_path, entry_src).unwrap()
     let result = process.run(blinkc_path(), [entry_path, "/dev/null", "--format", "json"]).unwrap()
-    "{result.out}{result.err_out}"
+    compiler_capture(result)
 }
 
 // Stage a single-file package under <scratch>/<tag>/ whose blink.toml carries a
@@ -221,7 +244,7 @@ pub fn compile_pkg_and_capture(src: Str, lints: Str, tag: Str) -> Str ! Process.
     let entry_path = "{src_dir}/{tag}.bl"
     fs.write(entry_path, src).unwrap()
     let result = process.run(blinkc_path(), [entry_path, "/dev/null", "--format", "json"]).unwrap()
-    "{result.out}{result.err_out}"
+    compiler_capture(result)
 }
 
 // Stage a two-file package under <scratch>/<tag>/ and drive the FULL pipeline
@@ -274,7 +297,7 @@ pub fn check_via_cli(src: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.De
     let path = "{scratch_root()}/_chk_{tag}.bl"
     fs.write(path, src).unwrap()
     let result = process.run("build/blink", ["check", path, "--format", "json"]).unwrap()
-    let output = "{result.out}{result.err_out}"
+    let output = compiler_capture(result)
     let _ = fs.delete(path)
     output
 }
@@ -287,7 +310,7 @@ pub fn fix_and_recheck(src: Str, tag: Str) -> (Str, Str) ! Process.Spawn, FS.Wri
     fs.write(path, src).unwrap()
     let _ = process.run("build/blink", ["fix", path]).unwrap()
     let r = process.run("build/blink", ["check", path, "--format", "json"]).unwrap()
-    (fs.read(path).unwrap(), "{r.out}{r.err_out}")
+    (fs.read(path).unwrap(), compiler_capture(r))
 }
 
 // The place `line:col` of each EffectMismatchInFnType (E0574) that `blink check` gives for
