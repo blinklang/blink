@@ -189,6 +189,9 @@ fn new_instance_budget() -> InstanceBudget {
 // A root walk has no instance; it reads types straight from typecheck.
 let ROOT_BINDS: Map[Str, Int] = Map()
 let ROOT_CTX: Int = -1
+// The root walk of the trait default bodies. A default body is generic over `Self` and its own
+// binders, so a call whose type arguments hold one has no instance here; it is left to the impls.
+let TRAIT_DEFAULTS_CTX: Int = -2
 
 // An absent sublist is -1 in the AST; treat it as empty everywhere.
 fn sl_len(sl: Int) -> Int {
@@ -201,8 +204,8 @@ fn seen_key(base_decl_node: Int, arg_tids: Int) -> Int {
     base_decl_node * 4294967296 + arg_tids
 }
 
-// The same packing for a call site. A root walk is ctx -1, so the context is shifted up
-// by one to keep the high half non-negative.
+// The same packing for a call site. The root walks are ctx -1 and -2; the shift keeps the
+// two apart and the high half of a -1 or instance key non-negative.
 fn call_site_key(ctx: Int, call_node: Int) -> Int {
     (ctx + 1) * 4294967296 + call_node
 }
@@ -275,15 +278,15 @@ pub fn instance_node_tids(inst_index: Int) -> List[(Int, Int)] ! State {
 }
 
 // The instance a generic call reaches, as an index into `instances()`. `ctx_inst` is the
-// body the call sits in: -1 for a body the pass walked as a root, else the index of the
-// instance being walked. -1 comes back when the walk resolved no generic callee at this
-// call, which is every call of a plain function.
+// body the call sits in: -1 for a body the pass walked as a root (-2 for a trait default
+// body), else the index of the instance being walked. -1 comes back when the walk resolved
+// no generic callee at this call, which is every call of a plain function.
 pub fn instance_for_call(ctx_inst: Int, call_node: Int) -> Int ! State {
     mono_call_target.get(call_site_key(ctx_inst, call_node)) ?? -1
 }
 
 // A type the generic body writes, as the instance `ctx` reads it, for a type typecheck
-// recorded beside a node and not on it. -1 is a body the pass walked as a root.
+// recorded beside a node and not on it. A negative ctx is a body the pass walked as a root.
 pub fn tid_in_instance(ctx: Int, tid: Int) -> Int ! State {
     canon_tid(substitute_typevar_tid(tc_tid_resolved(tid), ctx_binds(ctx)))
 }
@@ -481,7 +484,8 @@ fn poly_user_key(decl: Int, method: Str) -> Str {
 // Every body that is emitted exactly once: non-generic functions and type
 // declarations (field defaults are expressions), non-poly impl and trait-default
 // methods, derived effect operations, module lets, and test blocks. A generic body is walked only per instance,
-// in the drain.
+// in the drain. A trait default is generic over `Self`, but its calls with closed types still
+// need their instances, so it is walked here too, and leaves the rest to its impls.
 fn walk_roots(program: Int) ! Diag.Report {
     let fns_sl = node_params(program)
     let mut i = 0
@@ -504,7 +508,7 @@ fn walk_roots(program: Int) ! Diag.Report {
         if !is_poly_impl(im) { walk_impl_root_methods(im) }
         ii = ii + 1
     }
-    walk_sl(ROOT_CTX, node_arms(program))
+    walk_sl(TRAIT_DEFAULTS_CTX, node_arms(program))
     walk_sl(ROOT_CTX, node_stmts(program))
     for op in effect_derived_ops(program) { walk_fn_parts(ROOT_CTX, op) }
     let tests_sl = node_captures(program)
@@ -619,6 +623,12 @@ fn tid_is_open(tid0: Int) -> Bool {
     false
 }
 
+// A binder a trait's default body leaves open through `Self` or a binder of the body, and not
+// through an unsolved metavar. The root walk has no instance for it, so it is left to the impls.
+fn left_to_impl(ctx: Int, t: Int) -> Bool {
+    ctx == TRAIT_DEFAULTS_CTX && t >= 0 && !tid_holds_unknown(t)
+}
+
 // Binds the type variables of a default's declared type to the parts of the type the call
 // gives that default. A default the call leaves out is no reference typecheck records binders
 // at, so its instance reads them off these two types, and off nothing else.
@@ -662,7 +672,8 @@ fn bind_default_typevars(declared: Int, given0: Int, binds: Map[Str, Int]) {
 // binders, which the instance's binds substitute. A record mono cannot read, or an unsolved
 // binder, is an ICE: the instance cannot be named, so nothing is registered. Inside a generic
 // body a type parameter is the answer, and a binder whose type is unknown there leaves the
-// edge out.
+// edge out. In a trait default body, a binder that holds `Self` or a binder of the body leaves
+// the call to the impls.
 fn binder_args(ctx: Int, gfn: Int, call_node: Int) -> List[Int] ! Diag.Report {
     let reading_decl = decl_check.walking >= 0
     let out = match recorded_own_binders(ctx, gfn, call_node) {
@@ -670,11 +681,14 @@ fn binder_args(ctx: Int, gfn: Int, call_node: Int) -> List[Int] ! Diag.Report {
         None => return []
     }
     let tparams = node_type_params(gfn)
+    let mut left_open = false
     let mut pi = 0
     while pi < out.len() {
         let t = out.get(pi).unwrap()
         if reading_decl && (t < 0 || tid_holds_unknown(t)) { return [] }
-        if !reading_decl && (t < 0 || tid_is_open(t)) {
+        if !reading_decl && left_to_impl(ctx, t) && tid_is_open(t) {
+            left_open = true
+        } else if !reading_decl && (t < 0 || tid_is_open(t)) {
             diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
                 "type parameter `{node_name(sublist_get(tparams, pi))}` of `{node_name(gfn)}` is unsolved at this call", call_node,
                 "typecheck must reject a call it cannot fully type; this is a compiler bug")
@@ -682,6 +696,7 @@ fn binder_args(ctx: Int, gfn: Int, call_node: Int) -> List[Int] ! Diag.Report {
         }
         pi = pi + 1
     }
+    if left_open { return [] }
     out
 }
 
@@ -1488,7 +1503,7 @@ fn discover_instance_conversion(ctx: Int, node: Int, obj: Int) ! Diag.Report {
     let m = conversion_method_of(im)
     if (poly_methods.block_of.get(m) ?? -1) != im || impl_instance_policy(im) != ImplPolicy.PerConversion { return }
     let binds = tc_conversion_match_binds(im, source, target) ?? Map()
-    let impl_tids = conversion_impl_tids(im, node, binds)
+    let impl_tids = conversion_impl_tids(ctx, im, node, binds)
     if impl_tids.len() > 0 { note_call_target(ctx, node, register_poly_method(m, impl_tids)) }
 }
 
@@ -1499,15 +1514,19 @@ fn recorded_side(ctx: Int, r: Int) -> Int {
 }
 
 // Impl `im`'s binders read off `binds` in their declared order, or [] where the decl walk
-// leaves one open. An instance that leaves one open is an internal error.
-fn conversion_impl_tids(im: Int, node: Int, binds: Map[Str, Int]) -> List[Int] ! Diag.Report {
+// or a trait default body leaves one open. Any other walk that leaves one open is an internal
+// error.
+fn conversion_impl_tids(ctx: Int, im: Int, node: Int, binds: Map[Str, Int]) -> List[Int] ! Diag.Report {
     let binders_sl = node_impl_binders(im)
     let mut impl_tids: List[Int] = []
+    let mut left_open = false
     for i in 0..sl_len(binders_sl) {
         let b = sublist_get(binders_sl, i)
         let t = binds.get(tc_binder_key(b, node_name(b))) ?? -1
         if decl_check.walking >= 0 && t < 0 { return [] }
-        if decl_check.walking < 0 && (t < 0 || tid_is_open(t)) {
+        if decl_check.walking < 0 && left_to_impl(ctx, t) && tid_is_open(t) {
+            left_open = true
+        } else if decl_check.walking < 0 && (t < 0 || tid_is_open(t)) {
             diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
                 "type parameter `{node_name(b)}` of `{tc_impl_trait_id(im)}` for `{node_name(im)}` is unsolved at this call", node,
                 "typecheck must reject a conversion it cannot fully type; this is a compiler bug")
@@ -1515,13 +1534,15 @@ fn conversion_impl_tids(im: Int, node: Int, binds: Map[Str, Int]) -> List[Int] !
         }
         impl_tids.push(t)
     }
+    if left_open { return [] }
     impl_tids
 }
 
 // The binders of `im` typecheck recorded at `node` for its method `m`, under the instance's
 // binds, or [] where the decl walk leaves one unknown. A record of no impl, of another impl,
 // or of a count of binders `im` does not have, and a binder still open at an instance, is an
-// ICE, as for a callee's own binders.
+// ICE, as for a callee's own binders. A trait default body leaves a binder that holds `Self`
+// or a binder of the body to the impls, as binder_args does.
 fn recorded_impl_tids(ctx: Int, im: Int, m: Int, node: Int) -> List[Int] ! Diag.Report {
     let rec = match tc_binder_record(node) {
         Some(r) => r
@@ -1547,11 +1568,14 @@ fn recorded_impl_tids(ctx: Int, im: Int, m: Int, node: Int) -> List[Int] ! Diag.
     }
     let reading_decl = decl_check.walking >= 0
     let mut out: List[Int] = []
+    let mut left_open = false
     for i in 0..rec.impl_tids.len() {
         let r = rec.impl_tids.get(i).unwrap()
         let t = if r < 0 { r } else { substitute_typevar_tid(tc_tid_resolved(r), ctx_binds(ctx)) }
         if reading_decl && t < 0 { return [] }
-        if !reading_decl && (t < 0 || tid_is_open(t)) {
+        if !reading_decl && left_to_impl(ctx, t) && tid_is_open(t) {
+            left_open = true
+        } else if !reading_decl && (t < 0 || tid_is_open(t)) {
             let b = sublist_get(node_impl_binders(im), i)
             diag_ice_at("MonoUnsolvedTypeParam", UNSOLVED_TYPEVAR_AT_CODEGEN,
                 "type parameter `{node_name(b)}` of `{tc_impl_trait_id(im)}` for `{node_name(im)}` is unsolved at this call", node,
@@ -1560,6 +1584,7 @@ fn recorded_impl_tids(ctx: Int, im: Int, m: Int, node: Int) -> List[Int] ! Diag.
         }
         out.push(t)
     }
+    if left_open { return [] }
     out
 }
 
