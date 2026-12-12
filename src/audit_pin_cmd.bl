@@ -1,0 +1,547 @@
+// `blink audit pin K [key]` (§9.1 *`blink audit pin` — Writing Pins*): finds the items that carry
+// `@trusted(audit: "K")` in the package of the working directory and writes their pins into the
+// record K of its audits.toml. It reads each `.bl` file alone, as a parse tree, and never loads
+// a program, so a name error or a type error in a file does not stop it.
+
+import audit_pin.{PinnedItem, audited_items, key_for_shell, escape_text}
+import audit_records.{AuditRecords, AuditRecord, AuditRecordIssue, AuditIssueKind, audit_records_parse, audit_records_write_pins}
+import comment_attach.{attach_comments_pass}
+import compiler.{reset_compiler_state, entry_module_path, report_audit_record_issues}
+import diagnostics.{Diag, diag_reset, diag_register_source, diag_entries, diag_entry_count, diag_entry_text, diag_source_file, json_escape}
+import lexer.{Lex, lex}
+import parser.{Parse, parse_program, node_count}
+import typecheck.{nearest_name}
+import std_cache_key.{sorted_strs}
+import std.path.{path_join, path_dirname}
+import std.str.{str_from_code_point}
+import build_fs
+
+// One scanned file: its path from the package root, why it did not scan ("" when it did), and
+// the items of its parse tree.
+type Scanned {
+    rel: Str
+    fault: Str
+    items: List[PinnedItem]
+    key_path_ok: Bool
+    read_error: Bool
+}
+
+// What a run reports. `error` is the first message of a refusal, "" on success.
+type Report {
+    record: Str
+    claim: Str
+    pinned: List[Str]
+    unchanged: List[Str]
+    dropped: List[Str]
+    kept: List[Str]
+    notes: List[Str]
+    error: Str
+}
+
+fn report_new() -> Report {
+    Report { record: "", claim: "", pinned: [], unchanged: [], dropped: [], kept: [], notes: [], error: "" }
+}
+
+// The package root of `dir`: the nearest directory at or above it that holds a blink.toml, as
+// `blink check` finds the package of a file. "" when there is none.
+pub fn audit_package_root(dir: Str) -> Str ! FS.Read {
+    let mut d = dir
+    while d != "" && d != "." {
+        if build_fs.path_exists(path_join(d, "blink.toml")) { return d }
+        let up = path_dirname(d)
+        if up == d { break }
+        d = up
+    }
+    ""
+}
+
+fn is_valid_utf8(s: Str) -> Bool {
+    match Bytes.from_str(s).to_str() {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+// Whether directory `dir` holds a blink.toml. A directory that cannot be searched holds none that
+// the scan can see, and its listing then gives the fault.
+fn has_manifest(dir: Str) -> Bool ! FS.Read {
+    fs.stat(path_join(dir, "blink.toml")).is_ok()
+}
+
+// The `.bl` files under `rel_dir` as candidate paths from the package root. The scan does not
+// enter `build/` of the root, a directory whose name starts with `.`, or a directory below the
+// root that has its own blink.toml: its items name their own audits.toml. A directory that
+// cannot be listed gives a fault in `faults`. `stack` holds the real paths of the directories
+// above, so a link back up ends the walk.
+fn scan_dir(root: Str, rel_dir: Str, stack: List[Str], files: List[Str], faults: List[Scanned]) ! FS.Read {
+    let abs = if rel_dir == "" { root } else { path_join(root, rel_dir) }
+    let real = build_fs.real_path(abs) ?? abs
+    if stack.contains(real) { return }
+    let mut inner: List[Str] = []
+    for x in stack { inner.push(x) }
+    inner.push(real)
+    let names = match fs.list_dir(abs) {
+        Ok(ns) => ns
+        Err(e) => {
+            faults.push(Scanned { rel: if rel_dir == "" { "." } else { rel_dir }, fault: "{e}", items: [], key_path_ok: true, read_error: true })
+            return
+        }
+    }
+    for name in sorted_strs(names) {
+        let rel = if rel_dir == "" { name } else { "{rel_dir}/{name}" }
+        let full = path_join(root, rel)
+        if build_fs.path_is_dir(full) {
+            if name.starts_with(".") { continue }
+            if rel_dir == "" && name == "build" { continue }
+            if has_manifest(full) { continue }
+            scan_dir(root, rel, inner, files, faults)
+        } else if name.ends_with(".bl") && build_fs.path_exists(full) {
+            files.push(rel)
+        }
+    }
+}
+
+// Every file of the package once, by its real path. When a link reaches a file, the path that
+// goes through no link gives the key.
+fn package_files(root: Str, faults: List[Scanned]) -> List[Str] ! FS.Read {
+    let mut cands: List[Str] = []
+    scan_dir(root, "", [], cands, faults)
+    let root_real = build_fs.real_path(root) ?? root
+    let mut chosen: Map[Str, Str] = Map()
+    let mut order: List[Str] = []
+    for rel in cands {
+        let real = build_fs.real_path(path_join(root, rel)) ?? path_join(root, rel)
+        match chosen.get(real) {
+            Some(prev) => {
+                if real == path_join(root_real, rel) && real != path_join(root_real, prev) { chosen.insert(real, rel) }
+            }
+            None => {
+                chosen.insert(real, rel)
+                order.push(real)
+            }
+        }
+    }
+    let mut out: List[Str] = []
+    for real in order { out.push(chosen.get(real).unwrap()) }
+    sorted_strs(out)
+}
+
+// Where the file a key names lies: 0 in a place the scan enters, 1 in a place it skips (`build/`
+// of the root, a directory whose name starts with `.`), 2 in a package of its own below the
+// root, 3 when `p` is not a path from the root in normal form and so names no file.
+fn place_of(root: Str, p: Str) -> Int ! FS.Read {
+    if p.starts_with("/") { return 3 }
+    let parts = p.split("/")
+    let mut skipped = false
+    let mut prefix = ""
+    let mut i = 0
+    while i < parts.len() {
+        let seg = parts.get(i).unwrap()
+        if seg == "" || seg == "." || seg == ".." { return 3 }
+        if i < parts.len() - 1 {
+            prefix = if prefix == "" { seg } else { "{prefix}/{seg}" }
+            if has_manifest(path_join(root, prefix)) { return 2 }
+            if seg.starts_with(".") || (i == 0 && seg == "build") { skipped = true }
+        }
+        i = i + 1
+    }
+    if skipped { 1 } else { 0 }
+}
+
+// The path a file key names, or "" when `key` is not a file key. The key reads `"<path>".item`
+// with the path escaped as escape_text does.
+fn file_key_path(key: Str) -> Str {
+    if !key.starts_with("\"") { return "" }
+    let sb = StringBuilder.new()
+    let mut run = 1
+    let mut i = 1
+    while i < key.byte_len() {
+        let c = key.byte_at(i).to_int()
+        if c == 34 {
+            if i > run { sb.write(key.byte_slice(run, i)) }
+            return sb.to_str()
+        }
+        if c == 92 && i + 1 < key.byte_len() {
+            if i > run { sb.write(key.byte_slice(run, i)) }
+            if key.byte_at(i + 1).to_int() == 117 && i + 2 < key.byte_len() && key.byte_at(i + 2).to_int() == 123 {
+                let close = key.byte_index_of("\}", i + 3) ?? key.byte_len()
+                sb.write(str_of_hex(key.byte_slice(i + 3, close)))
+                i = close + 1
+                run = i
+                continue
+            }
+            run = i + 1
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn str_of_hex(hex: Str) -> Str {
+    let mut v = 0
+    let mut i = 0
+    while i < hex.byte_len() {
+        let b = hex.byte_at(i).to_int()
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { b - 55 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    str_from_code_point(v)
+}
+
+// The module name of file `rel`, "" when it has none: the key of its items then names the file.
+fn module_of(root: Str, rel: Str) -> Str ! FS.Read {
+    entry_module_path(path_join(root, rel), path_join(root, "src/"))
+}
+
+// Parses one file alone and lists its items. The parse tree is read before any check, because
+// a check rewrites nodes in place and so changes the hash.
+fn scan_file(root: Str, rel: Str) -> Scanned ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, FS.Read, Env.Read, IO.Eprint {
+    let path = path_join(root, rel)
+    let source = match fs.read(path) {
+        Ok(text) => text
+        Err(e) => { return Scanned { rel: rel, fault: "{e}", items: [], key_path_ok: true, read_error: true } }
+    }
+    reset_compiler_state()
+    diag_reset()
+    diag_source_file = path
+    lex(source)
+    let first = node_count()
+    let program = parse_program()
+    attach_comments_pass(program, first)
+    let mut fault = ""
+    for d in diag_entries {
+        if fault == "" && d.severity == "error" { fault = "{d.line}:{d.col}: {d.message}" }
+    }
+    if fault != "" { return Scanned { rel: rel, fault: fault, items: [], key_path_ok: true, read_error: false } }
+    let module = module_of(root, rel)
+    let items = audited_items(program, module, rel)
+    Scanned { rel: rel, fault: "", items: items, key_path_ok: module != "" || is_valid_utf8(rel), read_error: false }
+}
+
+// One item with the file it came from.
+type Site {
+    rel: Str
+    item: PinnedItem
+    key_path_ok: Bool
+}
+
+fn sites_of(scanned: List[Scanned]) -> List[Site] {
+    let mut out: List[Site] = []
+    for s in scanned {
+        for it in s.items { out.push(Site { rel: s.rel, item: it, key_path_ok: s.key_path_ok }) }
+    }
+    out
+}
+
+// The keys of record pins, readable or not, in byte order.
+fn old_keys_of(rec: AuditRecord) -> List[Str] {
+    let mut keys: List[Str] = []
+    for k in rec.pins.keys() { keys.push(k) }
+    for k in rec.unreadable_pins.keys() {
+        if !rec.pins.contains_key(k) { keys.push(k) }
+    }
+    sorted_strs(keys)
+}
+
+// The files in a skipped place that a pin key of `keys` names and that exist: the scan does
+// not read them, and a key into one is the way to pin its items.
+fn skipped_files_of(root: Str, keys: List[Str]) -> List[Str] ! FS.Read {
+    let mut out: List[Str] = []
+    for key in keys {
+        let p = file_key_path(key)
+        if p == "" || !p.ends_with(".bl") || out.contains(p) { continue }
+        if place_of(root, p) == 1 && build_fs.path_exists(path_join(root, p)) { out.push(p) }
+    }
+    out
+}
+
+fn label(word: Str) -> Str {
+    let mut out = word
+    while out.byte_len() < 9 { out = "{out} " }
+    out
+}
+
+fn diag_text() -> Str ! State {
+    let mut out = ""
+    let mut i = 0
+    while i < diag_entry_count() {
+        out = "{out}{diag_entry_text(i, 0)}"
+        i = i + 1
+    }
+    out
+}
+
+fn diag_first_message() -> Str {
+    match diag_entries.get(0) {
+        Some(d) => d.message
+        None => ""
+    }
+}
+
+fn refuse(json: Bool, rep: Report, text: Str, first: Str) -> Int ! IO {
+    io.eprint(text)
+    if json { io.println(report_json(Report { error: first, ..rep })) }
+    1
+}
+
+fn str_list_json(xs: List[Str]) -> Str {
+    let mut parts: List[Str] = []
+    for x in xs { parts.push("\"{json_escape(x)}\"") }
+    "[{parts.join(",")}]"
+}
+
+fn report_json(rep: Report) -> Str {
+    let err = if rep.error != "" { ",\"error\":\"{json_escape(rep.error)}\"" } else { "" }
+    "\{\"record\":\"{json_escape(rep.record)}\",\"claim\":\"{json_escape(rep.claim)}\",\"pinned\":{str_list_json(rep.pinned)},\"unchanged\":{str_list_json(rep.unchanged)},\"dropped\":{str_list_json(rep.dropped)},\"kept\":{str_list_json(rep.kept)}{err}}"
+}
+
+fn refuse_diags(json: Bool, rep: Report) -> Int ! State, IO {
+    refuse(json, rep, "{diag_text()}error: audits.toml was not changed\n", diag_first_message())
+}
+
+fn refuse_plain(json: Bool, rep: Report, message: Str, help: Str) -> Int ! IO {
+    let help_line = if help != "" { "  = help: {help}\n" } else { "" }
+    refuse(json, rep, "error: {message}\n{help_line}", message)
+}
+
+fn cannot_scan(json: Bool, rep: Report, s: Scanned, k: Str) -> Int ! IO {
+    let todo = if s.read_error { "make it readable" } else { "fix the syntax error" }
+    refuse_plain(json, rep, "cannot scan `{s.rel}`: {s.fault}", "{todo}, then run `blink audit pin {key_for_shell(k)}` again")
+}
+
+fn count_of(sites: List[Site], key: Str) -> List[Site] {
+    let mut out: List[Site] = []
+    for s in sites {
+        if s.item.key == key { out.push(s) }
+    }
+    out
+}
+
+// Runs `blink audit pin k [key]` and returns the exit code. `key` is "" for the bulk form.
+pub fn audit_pin_run(k: Str, key: Str, json: Bool) -> Int ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, FS.Read, FS.Write, IO, Env.Read {
+    let mut rep = report_new()
+    rep = Report { record: k, ..rep }
+    let cwd = env.cwd()
+    let root = audit_package_root(cwd)
+    if root == "" {
+        return refuse_plain(json, rep, "no blink.toml in `{cwd}` or above", "run `blink audit pin` inside a package")
+    }
+    let apath = path_join(root, "audits.toml")
+    let shown = "audits.toml"
+    if !build_fs.path_exists(apath) {
+        return refuse_plain(json, rep, "no audits.toml in `{root}`", "create it with a record `[{k}]` that has a `claim`")
+    }
+    let text = match fs.read(apath) {
+        Ok(t) => t
+        Err(e) => { return refuse_plain(json, rep, "{e}", "") }
+    }
+    diag_reset()
+    diag_register_source(shown, text)
+    let recs = audit_records_parse(text)
+    if recs.syntax_error.is_some() || recs.duplicates.len() > 0 {
+        report_audit_record_issues(shown, recs)
+        return refuse_diags(json, rep)
+    }
+    let mut blocking: List[AuditRecordIssue] = []
+    for issue in recs.issues {
+        if issue.record == k && issue.kind != AuditIssueKind.BadPins { blocking.push(issue) }
+    }
+    if blocking.len() > 0 {
+        report_audit_record_issues(shown, AuditRecords { issues: blocking, syntax_error: None, duplicates: [], order: recs.order, records: recs.records })
+        return refuse_diags(json, rep)
+    }
+    let rec = match recs.records.get(k) {
+        Some(r) => r
+        None => {
+            return refuse(json, rep, "error: no record `{k}` in audits.toml\n  = help: add a `[{k}]` table with a `claim`\nerror: audits.toml was not changed\n", "no record `{k}` in audits.toml")
+        }
+    }
+    rep = Report { claim: rec.claim, ..rep }
+    if rec.claim.trim() == "" {
+        return refuse(json, rep, "error: the record `{k}` has an empty `claim`\n  = help: write why the audit holds in `claim`\nerror: audits.toml was not changed\n", "the record `{k}` has an empty `claim`")
+    }
+
+    let mut scanned: List[Scanned] = []
+    let files = package_files(root, scanned)
+    for f in files { scanned.push(scan_file(root, f)) }
+    let old_keys = old_keys_of(rec)
+    let key_form = key != ""
+    if key_form {
+        for f in skipped_files_of(root, [key]) { scanned.push(scan_file(root, f)) }
+    }
+    let mut first_fault: Scanned = Scanned { rel: "", fault: "", items: [], key_path_ok: true, read_error: false }
+    let mut any_fault = false
+    for s in scanned {
+        if s.fault != "" && !any_fault {
+            first_fault = s
+            any_fault = true
+        }
+    }
+    if any_fault && !key_form {
+        return cannot_scan(json, rep, first_fault, k)
+    }
+    let sites = sites_of(scanned)
+
+    let mut carriers: List[Site] = []
+    for s in sites {
+        if s.item.audit == k { carriers.push(s) }
+    }
+
+    let mut targets: List[Site] = []
+    if key_form {
+        targets = count_of(sites, key)
+        if targets.len() == 0 {
+            if any_fault {
+                return cannot_scan(json, rep, first_fault, k)
+            }
+            let mut all: List[Str] = []
+            for s in sites { all.push(s.item.key) }
+            let near = nearest_name(key, all)
+            let help = if near != "" { "did you mean `{near}`? run `blink audit pin {key_for_shell(k)} {key_for_shell(near)}`" } else { "" }
+            return refuse_plain(json, rep, "no item has the key `{key}`", help)
+        }
+    } else {
+        targets = carriers
+        if carriers.len() == 0 {
+            return refuse_plain(json, rep, "no item carries `@trusted(audit: \"{k}\")` (scanned {files.len()} files)", "add the tag to the item, or delete the record `{k}` from audits.toml if no one needs it")
+        }
+    }
+
+    for t in targets {
+        if !t.key_path_ok {
+            return refuse_plain(json, rep, "cannot key items in `{t.rel}`: the path is not valid UTF-8", "rename the file")
+        }
+    }
+
+    let mut written_keys: List[Str] = []
+    for t in targets {
+        if !written_keys.contains(t.item.key) { written_keys.push(t.item.key) }
+    }
+    for wk in written_keys {
+        let same = count_of(sites, wk)
+        if same.len() > 1 {
+            let mut lines = "error: two items have the key `{wk}`\n"
+            for s in same { lines = "{lines}  --> {s.rel}:{s.item.item_line}:{s.item.item_col}\n" }
+            return refuse(json, rep, "{lines}  = help: rename one of them\n", "two items have the key `{wk}`")
+        }
+    }
+
+    let mut wanted: Map[Str, Str] = Map()
+    let mut order: List[Str] = []
+    let mut carry: List[Str] = []
+    let mut kept: List[Str] = []
+    let mut dropped: List[Str] = []
+    let mut notes: List[Str] = []
+    if key_form {
+        let item = targets.get(0).unwrap().item
+        if item.audit != k {
+            let help = if item.audit != "" { "run `blink audit pin {key_for_shell(item.audit)} {key_for_shell(key)}`, or change the tag" } else { "add `@trusted(audit: \"{k}\")` to the item" }
+            let carries = if item.audit != "" { "; it carries `{item.audit}`" } else { "" }
+            return refuse_plain(json, rep, "`{key}` does not carry `@trusted(audit: \"{k}\")`{carries}", help)
+        }
+        wanted.insert(key, item.pin)
+        order.push(key)
+        let mut live: Set[Str] = Set()
+        for c in carriers { live.insert(c.item.key) }
+        for ok in old_keys {
+            if ok == key { continue }
+            carry.push(ok)
+            let p = file_key_path(ok)
+            let skipped = p != "" && place_of(root, p) == 1
+            if !any_fault && !live.contains(ok) && !skipped {
+                notes.push("{ok} has no carrier: run `blink audit pin {key_for_shell(k)}` to drop it")
+            }
+        }
+    } else {
+        for c in carriers {
+            wanted.insert(c.item.key, c.item.pin)
+            if !order.contains(c.item.key) { order.push(c.item.key) }
+        }
+        for ok in old_keys {
+            if wanted.contains_key(ok) { continue }
+            let p = file_key_path(ok)
+            if p != "" && place_of(root, p) == 1 {
+                kept.push(ok)
+                carry.push(ok)
+            } else {
+                dropped.push(ok)
+            }
+        }
+    }
+
+    let mut pinned: List[Str] = []
+    let mut unchanged: List[Str] = []
+    for wk in order {
+        if rec.pins.get(wk) == Some(wanted.get(wk).unwrap()) { unchanged.push(wk) } else { pinned.push(wk) }
+    }
+    let changed = pinned.len() > 0 || dropped.len() > 0
+    let mut new_text = text
+    if changed {
+        match audit_records_write_pins(text, k, wanted, carry) {
+            Ok(t) => { new_text = t }
+            Err(m) => {
+                let first = m.split("\n").get(0).unwrap()
+                return refuse(json, rep, "error: {m}\nerror: audits.toml was not changed\n", first)
+            }
+        }
+    }
+    if changed && new_text != text {
+        match fs.write(apath, new_text) {
+            Ok(_) => {}
+            Err(e) => { return refuse(json, rep, "error: {e}\nerror: audits.toml was not changed\n", "{e}") }
+        }
+    }
+    let done = Report { record: k, claim: rec.claim, pinned: pinned, unchanged: unchanged, dropped: dropped, kept: kept, notes: notes, error: "" }
+    if !json {
+        io.println("{label("claim")}{rec.claim}")
+        for p in pinned { io.println("{label("pinned")}{p}") }
+        for d in dropped { io.println("{label("dropped")}{d}      (no item carries {k})") }
+        for kp in kept { io.println("{label("kept")}{kp}   (kept, not scanned)") }
+        for n in notes { io.println("{label("note")}{n}") }
+        if !changed { io.println("unchanged {unchanged.len()}") }
+    }
+    if json { io.println(report_json(done)) }
+    0
+}
+
+// The `note` lines that a plain `blink audit` prints: each key of each record that no item
+// carries. Empty when there is no audits.toml, when it does not read, or when a file does
+// not parse, because the carriers are then not known.
+pub fn audit_orphan_lines() -> List[Str] ! State, Lex.Tokenize, Parse, Parse.Build, Diag.Report, FS.Read, Env.Read, IO.Eprint {
+    let mut out: List[Str] = []
+    let root = audit_package_root(env.cwd())
+    if root == "" { return out }
+    let apath = path_join(root, "audits.toml")
+    let text = match fs.read(apath) {
+        Ok(t) => t
+        Err(_) => { return out }
+    }
+    let recs = audit_records_parse(text)
+    if recs.syntax_error.is_some() || recs.duplicates.len() > 0 { return out }
+    let mut scanned: List[Scanned] = []
+    let files = package_files(root, scanned)
+    for f in files { scanned.push(scan_file(root, f)) }
+    for s in scanned {
+        if s.fault != "" { return out }
+    }
+    let sites = sites_of(scanned)
+    for k in recs.order {
+        let rec = match recs.records.get(k) {
+            Some(r) => r
+            None => { continue }
+        }
+        let mut live: Set[Str] = Set()
+        for s in sites {
+            if s.item.audit == k { live.insert(s.item.key) }
+        }
+        for ok in old_keys_of(rec) {
+            let p = file_key_path(ok)
+            if live.contains(ok) || (p != "" && place_of(root, p) == 1) { continue }
+            out.push("{label("note")}{ok} has no carrier: run `blink audit pin {key_for_shell(k)}` to drop it")
+        }
+    }
+    out
+}

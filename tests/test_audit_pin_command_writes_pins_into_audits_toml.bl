@@ -1,0 +1,498 @@
+// `blink audit pin K [key]` (§9.1 *`blink audit pin` — Writing Pins*): it scans the package of
+// the working directory, writes the pins of one record of audits.toml, and leaves the file as
+// it was on every refusal and when no pin changes. Each row runs the built `blink` in a
+// fresh package under /tmp.
+
+import std.process.{ProcessResult, ChildEnd}
+import audit_pin.{pinned_items}
+import comment_attach.{attach_comments_pass}
+import compiler.{reset_compiler_state}
+import diagnostics.{Diag, diag_reset}
+import lexer.{Lex, lex}
+import parser.{Parse, parse_program, node_count}
+
+fn package_toml() -> Str { "[package]\nname = \"app\"\nversion = \"0.1.0\"\n" }
+fn lock_toml() -> Str { "[metadata]\nlockfile-version = 1\n" }
+
+fn report_src() -> Str { "@trusted(audit: \"RPT-002\")\npub fn fetch_table() -> Int ! FS.Read \{ 1 }\n\n@trusted(audit: \"DB-003\")\npub fn raw_open() -> Int ! FS.Read \{ 2 }\n\npub fn plain() -> Int \{ 3 }\n" }
+
+type Run {
+    r: ProcessResult
+    audits: Str
+}
+
+fn file(path: Str, text: Str) -> (Str, Str) {
+    (path, text)
+}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// Writes `files` (path, text, relative to a fresh sandbox dir) and a package at `base` of the
+// sandbox, runs `setup` (a shell snippet) in the sandbox, then runs `blink <args>` from `cwd`
+// inside the package and returns the result with the audits.toml left behind.
+fn pin_with(files: List[(Str, Str)], setup: Str, base: Str, cwd: Str, args: Str) -> Run ! FS.Read, FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_audit_pin.XXXXXX").out.trim()
+    let pkg = if base == "" { dir } else { "{dir}/{base}" }
+    let _ = sh("mkdir -p {pkg}")
+    fs.write("{pkg}/blink.toml", package_toml()).unwrap()
+    fs.write("{pkg}/blink.lock", lock_toml()).unwrap()
+    for f in files {
+        let (path, text) = f
+        let _ = sh("mkdir -p \"$(dirname \"{dir}/{path}\")\"")
+        fs.write("{dir}/{path}", text).unwrap()
+    }
+    if setup != "" {
+        let st = sh("cd {dir} && {setup}")
+        assert_eq(st.end, ChildEnd.Exited(0), st.err_out)
+    }
+    let r = sh("B=$(pwd)/build/blink; cd {pkg}/{cwd} && $B {args}")
+    let audits = match fs.read("{pkg}/audits.toml") {
+        Ok(t) => t
+        Err(_) => ""
+    }
+    let _ = sh("chmod -R u+rwX {dir}; rm -rf {dir}")
+    Run { r: r, audits: audits }
+}
+
+fn pin_in(files: List[(Str, Str)], cwd: Str, args: Str) -> Run ! FS.Read, FS.Write, Process.Spawn {
+    pin_with(files, "", "", cwd, args)
+}
+
+fn pin(files: List[(Str, Str)], args: Str) -> Run ! FS.Read, FS.Write, Process.Spawn {
+    pin_in(files, ".", args)
+}
+
+fn record(name: Str, claim: Str) -> Str {
+    "[{name}]\nclaim = \"{claim}\"\n"
+}
+
+fn count(text: Str, needle: Str) -> Int {
+    text.split(needle).len() - 1
+}
+
+test "bulk pin prints the claim and each new pin, writes one sorted table, and exits 0" {
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", record("RPT-002", "reads rows only"))], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   report.fetch_table\n")
+    assert_eq(run.r.err_out, "")
+    assert(run.audits.starts_with("[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'report.fetch_table' = \"ast1:"), run.audits)
+}
+
+test "a second bulk pin changes nothing, leaves the modification time alone and says unchanged" {
+    let files = [file("src/report.bl", report_src()), file("audits.toml", record("RPT-002", "reads rows only"))]
+    let dir = sh("mktemp -d /tmp/blink_audit_pin.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", package_toml()).unwrap()
+    fs.write("{dir}/blink.lock", lock_toml()).unwrap()
+    for f in files {
+        let (path, text) = f
+        let _ = sh("mkdir -p \"$(dirname \"{dir}/{path}\")\"")
+        fs.write("{dir}/{path}", text).unwrap()
+    }
+    let first = sh("B=$(pwd)/build/blink; cd {dir} && $B audit pin RPT-002")
+    assert_eq(first.end, ChildEnd.Exited(0), first.err_out)
+    let _ = sh("touch -d @1577836800 {dir}/audits.toml")
+    let before = fs.read("{dir}/audits.toml").unwrap()
+    let again = sh("B=$(pwd)/build/blink; cd {dir} && $B audit pin RPT-002")
+    let stamp = sh("stat -c %Y {dir}/audits.toml").out.trim()
+    let after = fs.read("{dir}/audits.toml").unwrap()
+    let _ = sh("rm -rf {dir}")
+    assert_eq(again.end, ChildEnd.Exited(0), again.err_out)
+    assert_eq(again.out, "claim    reads rows only\nunchanged 1\n")
+    assert_eq(stamp, "1577836800")
+    assert_eq(after, before)
+}
+
+test "bulk pin drops a key with no carrier and keeps the key of a skipped file" {
+    let audits = "[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'report.fetch_old' = \"ast1:000000000000\"\n'\"build/fix.bl\".raw_open' = \"ast1:111111111111\"\n"
+    let run = pin([file("src/report.bl", report_src()), file("build/fix.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   report.fetch_table\ndropped  report.fetch_old      (no item carries RPT-002)\nkept     \"build/fix.bl\".raw_open   (kept, not scanned)\n")
+    assert(run.audits.contains("'\"build/fix.bl\".raw_open' = \"ast1:111111111111\"\n"), run.audits)
+    assert(!run.audits.contains("report.fetch_old"), run.audits)
+}
+
+test "a key of a skipped file is kept even when the file is gone" {
+    let audits = "[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'\"build/gone.bl\".raw_open' = \"ast1:111111111111\"\n"
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   report.fetch_table\nkept     \"build/gone.bl\".raw_open   (kept, not scanned)\n")
+    assert(run.audits.contains("'\"build/gone.bl\".raw_open' = \"ast1:111111111111\"\n"), run.audits)
+}
+
+test "the key form pins one item and notes an orphan without dropping it" {
+    let audits = "[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'report.fetch_old' = \"ast1:000000000000\"\n"
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002 report.fetch_table")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   report.fetch_table\nnote     report.fetch_old has no carrier: run `blink audit pin RPT-002` to drop it\n")
+    assert(run.audits.contains("'report.fetch_old' = \"ast1:000000000000\"\n"), run.audits)
+    assert(run.audits.contains("'report.fetch_table' = \"ast1:"), run.audits)
+}
+
+test "the key form of a mistyped key suggests the near key and writes nothing" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002 report.fetch_tabel")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.err_out, "error: no item has the key `report.fetch_tabel`\n  = help: did you mean `report.fetch_table`? run `blink audit pin RPT-002 report.fetch_table`\n")
+    assert_eq(run.r.out, "")
+    assert_eq(run.audits, audits)
+}
+
+test "the key form of an item with another K names that K and writes nothing" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002 report.raw_open")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.err_out, "error: `report.raw_open` does not carry `@trusted(audit: \"RPT-002\")`; it carries `DB-003`\n  = help: run `blink audit pin DB-003 report.raw_open`, or change the tag\n")
+    assert_eq(run.audits, audits)
+}
+
+test "the key form of an item with no tag omits the it-carries part" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-002 report.plain")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: `report.plain` does not carry `@trusted(audit: \"RPT-002\")`\n"), run.r.err_out)
+    assert(!run.r.err_out.contains("it carries"), run.r.err_out)
+    assert_eq(run.audits, audits)
+}
+
+test "a bulk pin of a record with no carrier refuses and writes no empty pins table" {
+    let audits = record("RPT-009", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin RPT-009")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.err_out, "error: no item carries `@trusted(audit: \"RPT-009\")` (scanned 1 files)\n  = help: add the tag to the item, or delete the record `RPT-009` from audits.toml if no one needs it\n")
+    assert_eq(run.audits, audits)
+}
+
+test "two items with one key refuse and list both sites" {
+    let src = "@trusted(audit: \"PG-001\")\nfn connect() -> Int ! DB \{ 1 }\n\nfn connect() -> Int ! DB \{ 2 }\n"
+    let audits = record("PG-001", "opens a socket")
+    let run = pin([file("src/pg/conn.bl", src), file("audits.toml", audits)], "audit pin PG-001")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.err_out, "error: two items have the key `pg.conn.connect`\n  --> src/pg/conn.bl:2:1\n  --> src/pg/conn.bl:4:1\n  = help: rename one of them\n")
+    assert_eq(run.audits, audits)
+}
+
+test "a file that does not parse makes the bulk pin refuse with the first error" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("src/broken.bl", "fn f() -> Int \{\n"), file("audits.toml", audits)], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: cannot scan `src/broken.bl`: "), run.r.err_out)
+    assert(run.r.err_out.contains("\n  = help: fix the syntax error, then run `blink audit pin RPT-002` again\n"), run.r.err_out)
+    assert_eq(count(run.r.err_out, "error:"), 1, run.r.err_out)
+    assert_eq(run.audits, audits)
+}
+
+test "the key form goes on past a file that does not parse when it finds the key" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("src/broken.bl", "fn f() -> Int \{\n"), file("audits.toml", audits)], "audit pin RPT-002 report.fetch_table")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   report.fetch_table\n")
+}
+
+test "the key form that finds no key in a package with a broken file says it cannot scan" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("src/broken.bl", "fn f() -> Int \{\n"), file("audits.toml", audits)], "audit pin RPT-002 report.missing")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: cannot scan `src/broken.bl`: "), run.r.err_out)
+    assert_eq(run.audits, audits)
+}
+
+test "an unknown key in the record refuses with the diagnostic and the not-changed line" {
+    let audits = "[A-3]\nclaim = \"reads only\"\nclaimz = \"typo\"\n"
+    let src = "@trusted(audit: \"A-3\")\nfn f() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin([file("src/m.bl", src), file("audits.toml", audits)], "audit pin A-3")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.err_out, "error[AuditRecordUnknownKey]: unknown key `claimz` in audit record `A-3`\n  --> audits.toml:3:1\n  |\n3 | claimz = \"typo\"\n  | ^^^^^^ a record holds only `claim` and `pins`\n  note: put ticket links and authorship in the `claim` text; version control records who wrote it\n  help: did you mean `claim`?\nerror: audits.toml was not changed\n")
+    assert_eq(run.audits, audits)
+}
+
+test "a syntax error in audits.toml refuses with E1024 and writes nothing" {
+    let audits = "[A-1]\nclaim = \"reads\n"
+    let src = "@trusted(audit: \"A-1\")\nfn f() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin([file("src/m.bl", src), file("audits.toml", audits)], "audit pin A-1")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.contains("error[TomlSyntax]: unclosed string in audits.toml"), run.r.err_out)
+    assert(run.r.err_out.contains("error: audits.toml was not changed\n"), run.r.err_out)
+    assert_eq(run.audits, audits)
+}
+
+test "an empty claim refuses and a claim of only spaces counts as empty" {
+    let audits = "[A-1]\nclaim = \"  \"\n"
+    let src = "@trusted(audit: \"A-1\")\nfn f() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin([file("src/m.bl", src), file("audits.toml", audits)], "audit pin A-1")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: the record `A-1` has an empty `claim`\n"), run.r.err_out)
+    assert_eq(run.audits, audits)
+}
+
+test "a fault in another record does not block the pin and stays as it was" {
+    let audits = "[A-1]\nclaim = \"getpid has no side effects\"\npins = \{ \"m.f\" = 3 }\n\n[A-2]\nclaim = \"reads only\"\n"
+    let src = "@trusted(audit: \"A-2\")\nfn read_rows() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin([file("src/report.bl", src), file("audits.toml", audits)], "audit pin A-2")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads only\npinned   report.read_rows\n")
+    assert(run.audits.starts_with("[A-1]\nclaim = \"getpid has no side effects\"\npins = \{ \"m.f\" = 3 }\n"), run.audits)
+}
+
+test "a missing audits.toml and a missing package refuse" {
+    let none = pin([file("src/report.bl", report_src())], "audit pin RPT-002")
+    assert_eq(none.r.end, ChildEnd.Exited(1))
+    assert(none.r.err_out.starts_with("error: no audits.toml in `"), none.r.err_out)
+    let dir = sh("mktemp -d /tmp/blink_audit_pin.XXXXXX").out.trim()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B audit pin RPT-002")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.starts_with("error: no blink.toml in `"), r.err_out)
+}
+
+test "no K and too many arguments are a usage error with exit 2" {
+    let none = pin([file("audits.toml", "")], "audit pin")
+    assert_eq(none.r.end, ChildEnd.Exited(2))
+    let many = pin([file("audits.toml", "")], "audit pin A B C")
+    assert_eq(many.r.end, ChildEnd.Exited(2))
+}
+
+test "the scan skips the root build dir, dot dirs and nested packages but not src/build" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([
+        file("src/report.bl", report_src()),
+        file("src/build/inner.bl", report_src()),
+        file("build/out.bl", report_src()),
+        file(".hidden/h.bl", report_src()),
+        file("vendor/blink.toml", package_toml()),
+        file("vendor/src/v.bl", report_src()),
+        file("audits.toml", audits)
+    ], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads rows only\npinned   build.inner.fetch_table\npinned   report.fetch_table\n")
+}
+
+test "run from src/ the command finds the package root and keys a tests file from it" {
+    let src = "@trusted(audit: \"T-1\")\nfn helper() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin_in([file("src/keep.bl", "fn k() -> Int \{ 1 }\n"), file("tests/db_test.bl", src), file("audits.toml", record("T-1", "tests only"))], "src", "audit pin T-1")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    tests only\npinned   \"tests/db_test.bl\".helper\n")
+    assert(run.audits.contains("'\"tests/db_test.bl\".helper' = \"ast1:"), run.audits)
+}
+
+test "a test block and an item with expect_panic get their keys and pins" {
+    let src = "@trusted(audit: \"T-1\")\n@expect_panic(\"boom\")\ntest \"boom check\" \{\n    panic(\"boom\")\n}\n"
+    let run = pin([file("tests/t_test.bl", src), file("audits.toml", record("T-1", "tests only"))], "audit pin T-1")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    tests only\npinned   \"tests/t_test.bl\".test \"boom check\"\n")
+}
+
+fn pin_of_source(src: Str, k: Str, module_name: Str, rel: Str) -> Str ! State, FS, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        reset_compiler_state()
+        diag_reset()
+        lex(src)
+        let first = node_count()
+        let program = parse_program()
+        attach_comments_pass(program, first)
+        for it in pinned_items(program, module_name, rel) {
+            if it.audit == k { return it.pin }
+        }
+        ""
+    }
+}
+
+test "the pin the command writes equals the pin of the same file parsed as the compile path parses it" {
+    let src = "import std.str\n\n// note\n@trusted(audit: \"RPT-002\")\n@expect_panic(\"x\")\npub fn fetch_table() -> Int ! FS.Read \{ 1 }\n"
+    let run = pin([file("src/report.bl", src), file("audits.toml", record("RPT-002", "reads rows only"))], "audit pin RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    let want = pin_of_source(src, "RPT-002", "report", "src/report.bl")
+    assert(want != "")
+    assert(run.audits.contains("'report.fetch_table' = \"{want}\"\n"), run.audits)
+}
+
+test "json prints one object on success and none of the human lines" {
+    let audits = "[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'report.fetch_old' = \"ast1:000000000000\"\n"
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin --json RPT-002")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "\{\"record\":\"RPT-002\",\"claim\":\"reads rows only\",\"pinned\":[\"report.fetch_table\"],\"unchanged\":[],\"dropped\":[\"report.fetch_old\"],\"kept\":[]}\n")
+    assert_eq(count(run.r.out, "\n"), 1, run.r.out)
+    assert(!run.r.out.contains("error"), run.r.out)
+}
+
+test "json on a refusal puts the first message in error" {
+    let audits = record("RPT-002", "reads rows only")
+    let run = pin([file("src/report.bl", report_src()), file("audits.toml", audits)], "audit pin --json RPT-002 report.fetch_tabel")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.out, "\{\"record\":\"RPT-002\",\"claim\":\"reads rows only\",\"pinned\":[],\"unchanged\":[],\"dropped\":[],\"kept\":[],\"error\":\"no item has the key `report.fetch_tabel`\"}\n")
+    assert_eq(run.audits, audits)
+}
+
+test "a plain audit lists the orphan keys of every record, with no blink.lock" {
+    let audits = "[RPT-002]\nclaim = \"reads rows only\"\n\n[RPT-002.pins]\n'report.fetch_old' = \"ast1:000000000000\"\n"
+    let dir = sh("mktemp -d /tmp/blink_audit_pin.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", package_toml()).unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/report.bl", report_src()).unwrap()
+    fs.write("{dir}/audits.toml", audits).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B audit")
+    let _ = sh("rm -rf {dir}")
+    assert(r.out.starts_with("note     report.fetch_old has no carrier: run `blink audit pin RPT-002` to drop it\n"), r.out)
+}
+
+test "a file called pin still audits when given as ./pin" {
+    let run = pin([file("pin", "fn main() \{ io.println(\"hi\") }\n")], "audit ./pin")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert(run.r.out.contains("FFI Audit Report"), run.r.out)
+}
+
+test "an item in a file whose path is not valid UTF-8 refuses with the spec text" {
+    let src = "@trusted(audit: \"T-1\")\nfn helper() -> Int ! FS.Read \{ 1 }\n"
+    let dir = sh("mktemp -d /tmp/blink_audit_pin.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", package_toml()).unwrap()
+    fs.write("{dir}/blink.lock", lock_toml()).unwrap()
+    fs.write("{dir}/audits.toml", record("T-1", "tests only")).unwrap()
+    let _ = sh("mkdir -p {dir}/tests")
+    fs.write("{dir}/tests/ok.bl", "fn plain() -> Int \{ 1 }\n").unwrap()
+    let _ = sh("cp {dir}/tests/ok.bl \"{dir}/tests/$(printf 'caf\\351_test.bl')\"")
+    let _ = sh("printf '%s' '{src.replace("'", "'\\''")}' > \"{dir}/tests/$(printf 'caf\\351_test.bl')\"")
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B audit pin T-1")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert(r.err_out.starts_with("error: cannot key items in `tests/caf"), r.err_out)
+    assert(r.err_out.contains("_test.bl`: the path is not valid UTF-8\n  = help: rename the file\n"), r.err_out)
+}
+
+fn gsrc() -> Str {
+    "@trusted(audit: \"K-1\")\nfn g() -> Int ! FS.Read \{ 1 }\n"
+}
+
+fn k1() -> Str {
+    record("K-1", "reads only")
+}
+
+fn with_pins(keys: List[Str]) -> Str {
+    let mut out = "{k1()}\n[K-1.pins]\n"
+    for key in keys { out = "{out}'{key}' = \"ast1:000000000000\"\n" }
+    out
+}
+
+test "a key with a non-ASCII char and a quote pins in bulk and in the key form without a panic" {
+    let files = [file("tests/é'q.bl", gsrc()), file("build/é.bl", gsrc()), file("audits.toml", k1())]
+    let bulk = pin(files, "audit pin K-1")
+    assert_eq(bulk.r.end, ChildEnd.Exited(0), bulk.r.err_out)
+    assert_eq(bulk.r.err_out, "")
+    assert(bulk.audits.contains("é'q.bl"), bulk.audits)
+    let one = pin(files, "audit pin K-1 '\"build/é.bl\".g'")
+    assert_eq(one.r.end, ChildEnd.Exited(0), one.r.err_out)
+    assert_eq(one.r.out, "claim    reads only\npinned   \"build/é.bl\".g\n")
+}
+
+test "a key path that is not in normal form names no file and no item" {
+    let files = [file("pkg/src/a.bl", gsrc()), file("o/a.bl", gsrc()), file("pkg/tests/t.bl", gsrc()), file("pkg/audits.toml", k1())]
+    for key in ["../o/a.bl", "./tests/t.bl", "tests//t.bl", "tests/../tests/t.bl", "/tmp/x.bl"] {
+        let run = pin_with(files, "", "pkg", ".", "audit pin K-1 '\"{key}\".g'")
+        assert_eq(run.r.end, ChildEnd.Exited(1), key)
+        assert(run.r.err_out.starts_with("error: no item has the key `\"{key}\".g`\n"), run.r.err_out)
+        assert_eq(run.audits, k1())
+    }
+}
+
+test "bulk pin drops a key whose path is not in normal form" {
+    let audits = with_pins(["\"./tests/t.bl\".g", "\"../o/a.bl\".g"])
+    let run = pin([file("tests/t.bl", gsrc()), file("audits.toml", audits)], "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert(run.r.out.contains("dropped  \"./tests/t.bl\".g      (no item carries K-1)\n"), run.r.out)
+    assert(run.r.out.contains("dropped  \"../o/a.bl\".g      (no item carries K-1)\n"), run.r.out)
+    assert(!run.audits.contains("./tests"), run.audits)
+}
+
+test "a nested package is not scanned, and a key into it is no item and is dropped in bulk" {
+    let files = [file("sub/blink.toml", package_toml()), file("sub/a.bl", gsrc()), file("build/x/blink.toml", package_toml()), file("build/x/a.bl", gsrc()), file("tests/t.bl", gsrc()), file("audits.toml", k1())]
+    for key in ["sub/a.bl", "build/x/a.bl"] {
+        let run = pin(files, "audit pin K-1 '\"{key}\".g'")
+        assert_eq(run.r.end, ChildEnd.Exited(1), key)
+        assert(run.r.err_out.starts_with("error: no item has the key `\"{key}\".g`\n"), run.r.err_out)
+    }
+    let old = [file("sub/blink.toml", package_toml()), file("sub/a.bl", gsrc()), file("tests/t.bl", gsrc()), file("audits.toml", with_pins(["\"sub/a.bl\".g"]))]
+    let run = pin(old, "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads only\npinned   \"tests/t.bl\".g\ndropped  \"sub/a.bl\".g      (no item carries K-1)\n")
+}
+
+test "a directory that cannot be listed refuses the bulk pin and keeps audits.toml as it was" {
+    let files = [file("src/a.bl", gsrc()), file("tests/t.bl", gsrc()), file("audits.toml", with_pins(["\"tests/t.bl\".g"]))]
+    let run = pin_with(files, "chmod 000 tests", "", ".", "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: cannot scan `tests`: "), run.r.err_out)
+    assert(run.r.err_out.ends_with("\n  = help: make it readable, then run `blink audit pin K-1` again\n"), run.r.err_out)
+    assert_eq(run.r.out, "")
+    assert_eq(run.audits, with_pins(["\"tests/t.bl\".g"]))
+}
+
+test "a file that cannot be read says to make it readable, not to fix the syntax" {
+    let files = [file("src/a.bl", gsrc()), file("src/b.bl", gsrc()), file("audits.toml", k1())]
+    let run = pin_with(files, "chmod 000 src/b.bl", "", ".", "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert(run.r.err_out.starts_with("error: cannot scan `src/b.bl`: "), run.r.err_out)
+    assert(run.r.err_out.ends_with("\n  = help: make it readable, then run `blink audit pin K-1` again\n"), run.r.err_out)
+}
+
+test "the key form goes on past a directory that cannot be listed when it finds the key" {
+    let files = [file("src/a.bl", gsrc()), file("tests/t.bl", gsrc()), file("audits.toml", k1())]
+    let run = pin_with(files, "chmod 000 tests", "", ".", "audit pin K-1 a.g")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads only\npinned   a.g\n")
+    let miss = pin_with(files, "chmod 000 tests", "", ".", "audit pin K-1 a.h")
+    assert_eq(miss.r.end, ChildEnd.Exited(1))
+    assert(miss.r.err_out.starts_with("error: cannot scan `tests`: "), miss.r.err_out)
+}
+
+test "a plain audit prints no orphan note when a directory cannot be listed" {
+    let files = [file("src/a.bl", gsrc()), file("tests/t.bl", gsrc()), file("audits.toml", with_pins(["gone.f"]))]
+    let run = pin_with(files, "chmod 000 tests", "", ".", "audit")
+    assert(!run.r.out.contains("note"), run.r.out)
+}
+
+test "a symbolic link to a scanned file or directory gives no second key and no false duplicate" {
+    let files = [file("src/main.bl", gsrc()), file("audits.toml", k1())]
+    let setup = "mkdir tests && ln -s ../src/main.bl tests/l.bl && ln -s src a_link && ln -s .. src/loop"
+    let run = pin_with(files, setup, "", ".", "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads only\npinned   main.g\n")
+}
+
+test "a read-only audits.toml gives no result line, an empty json list, and the not-changed line" {
+    let files = [file("src/a.bl", gsrc()), file("audits.toml", k1())]
+    let run = pin_with(files, "chmod 444 audits.toml", "", ".", "audit pin K-1")
+    assert_eq(run.r.end, ChildEnd.Exited(1))
+    assert_eq(run.r.out, "")
+    assert(run.r.err_out.starts_with("error: "), run.r.err_out)
+    assert(run.r.err_out.ends_with("\nerror: audits.toml was not changed\n"), run.r.err_out)
+    assert_eq(run.audits, k1())
+    let js = pin_with(files, "chmod 444 audits.toml", "", ".", "audit pin K-1 --json")
+    assert_eq(js.r.end, ChildEnd.Exited(1))
+    assert(js.r.out.starts_with("\{\"record\":\"K-1\",\"claim\":\"reads only\",\"pinned\":[],\"unchanged\":[],\"dropped\":[],\"kept\":[],\"error\":\""), js.r.out)
+    assert_eq(count(js.r.out, "\n"), 1, js.r.out)
+}
+
+test "a fault in audits.toml shows the name audits.toml from a subdirectory too" {
+    let audits = "[K-1]\nclaim = \"reads only\"\nclaimz = \"typo\"\n"
+    let files = [file("src/a.bl", gsrc()), file("audits.toml", audits)]
+    let top = pin_in(files, ".", "audit pin K-1")
+    let sub = pin_in(files, "src", "audit pin K-1")
+    assert_eq(sub.r.end, ChildEnd.Exited(1))
+    assert(sub.r.err_out.contains("  --> audits.toml:3:1\n  |\n3 | claimz = \"typo\"\n"), sub.r.err_out)
+    assert_eq(sub.r.err_out, top.r.err_out)
+}
+
+test "the key form notes an orphan key although a skipped file holds a key that does not parse" {
+    let audits = with_pins(["old.f", "\"build/bad.bl\".g"])
+    let files = [file("src/a.bl", gsrc()), file("build/bad.bl", "fn f( \{\n"), file("audits.toml", audits)]
+    let run = pin(files, "audit pin K-1 a.g")
+    assert_eq(run.r.end, ChildEnd.Exited(0), run.r.err_out)
+    assert_eq(run.r.out, "claim    reads only\npinned   a.g\nnote     old.f has no carrier: run `blink audit pin K-1` to drop it\n")
+}
+
+test "a plain audit notes an orphan key although a skipped file holds a key that does not parse" {
+    let audits = with_pins(["old.f", "\"build/bad.bl\".g"])
+    let files = [file("src/a.bl", gsrc()), file("build/bad.bl", "fn f( \{\n"), file("audits.toml", audits)]
+    let run = pin(files, "audit")
+    assert(run.r.out.starts_with("note     old.f has no carrier: run `blink audit pin K-1` to drop it\n"), run.r.out)
+}
