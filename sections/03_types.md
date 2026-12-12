@@ -4247,7 +4247,7 @@ fn h() {
 
 There is no exception for a value that is "never used in a way that would expose the missing type." Whether the under-determined value is later observed is a whole-function property; making the binding's legality depend on it would break locality of reasoning (§1) — you could no longer tell whether `let x = []` is valid without reading the rest of the body, and a later edit adding `x.push(y)` could retroactively change the binding's status. The binding is judged at the binding, once.
 
-**A later use does not choose an impl.** `xs.push(1)` fixes the type that `xs` holds. It does not reopen the choice of an impl. A call through a generic type's qualifier that matches two impls, such as `Box.from(xs)`, is E0301 at the call, whatever a later statement does with the result (§3c.2 *A Generic Qualifier That Matches Two Impls*).
+**A later use does not choose an impl.** `xs.push(1)` fixes the type that `xs` holds. It does not reopen the choice of an impl. A call through a generic type's qualifier that matches two impls, such as `Box.from(xs)`, is E0301 at the call, whatever a later statement does with the result (§3c.2 *A Generic Qualifier That Matches Two Impls*). In a generic body, a `where` item or a bound can fix the type arguments of a call, by the same rule (§3.6 *A Bound Fixes the Types of a Call*).
 
 **Under-determination flows through construction.** An under-constrained generic construction is the same error, reported at the binding, with the enclosing constructor's parameters named:
 
@@ -7833,6 +7833,132 @@ error[InvalidPtrTypeParam]: `Str` is not FFI-compatible as the pointee of `Ptr[T
 ```
 
 **A per-instance error stops the build.** `blink check` and `blink build` both judge the list, so both print the same errors and exit `1` (§6.7). The compiler judges every instance first, then stops before it makes code. No internal error follows a per-instance error, and its exit code is never `101`.
+
+#### A Bound Fixes the Types of a Call
+
+A call in a generic body can have type arguments that nothing else fixes. Here no argument, annotation or later use gives `A` in `Cfg.load(self.v)`. In the body of an impl, a `where` item is a candidate for a call, the same as a global impl. A bound on a type parameter is a candidate too, as in `[T: Conv[U]]`. The rule of §3c.2 *A Generic Qualifier That Matches Two Impls* then decides the call:
+
+- One candidate fits: it fixes the open type arguments of the call.
+- Candidates that fit give different types: `error[CannotInferType]` (E0301) at the call.
+- No candidate fits: `error[TraitBoundNotSatisfied]` (E0306) at the call.
+
+A later use never picks a candidate. The same rule holds for a call through a type head (`Cfg.load(x)`), for a call on a receiver (`self.c.get()`) and for a bound on a binder (`a.conv()`).
+
+```blink
+trait Load[S] { fn load(s: S) -> Self }
+type Cfg[A] { name: Str, a: List[A] }
+type W[T] { v: T }
+trait Sh { fn n(self) -> Str }
+
+impl[T] Sh for W[T] where Cfg[T]: Load[T] {
+    fn n(self) -> Str { Cfg.load(self.v).name }      // OK: the `where` item fixes `A` as `T`
+}
+```
+
+**Two candidates that give different types.** The call is E0301. The expected type picks one, as in §3c.2:
+
+```blink
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] {
+    fn n(self) -> Str {
+        let c = Cfg.load(self.v)                     // error[CannotInferType] (E0301) at `Cfg.load`: two `where` items fit
+        let d: Cfg[T] = Cfg.load(self.v)             // OK: the annotation leaves one candidate
+        d.name
+    }
+}
+
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] {
+    fn n(self) -> Str {
+        let c = Cfg.load(self.v)                     // error[CannotInferType] (E0301) at `Cfg.load`
+        let a: List[T] = c.a                         //   this later use does not pick
+        c.name
+    }
+}
+```
+
+A `where` item and a global impl count as one candidate when they give the same type to each open type argument of the call. Impls do not overlap (*No Impl Overlap*), so the global impl proves the `where` item at each instance, and the same body runs. A candidate that leaves a type argument open does not give the same type as a candidate that fixes it. The compiler compares the types after it expands each type alias and resolves its own inference variables.
+
+```blink
+impl[A] Load[A] for Cfg[A] { fn load(s: A) -> Cfg[A] { Cfg { name: "g", a: [s] } } }
+
+impl[T] Sh for W[T] where Cfg[T]: Load[T] {
+    fn n(self) -> Str { Cfg.load(self.v).name }      // OK: the impl and the `where` item both give `A` as `T`
+}
+
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[Str]: Load[T] {
+    fn n(self) -> Str {
+        let x = Cfg.load(self.v)                     // error[CannotInferType] (E0301) at `Cfg.load`:
+                                                     //   the impl gives Cfg[T], the `where` item gives Cfg[Str]
+        let c: Cfg[Str] = Cfg.load(self.v)           // OK: the annotation leaves one candidate
+        c.name
+    }
+}
+```
+
+```blink
+trait Load2[S] { fn load2(s: S) -> Self }
+impl[A, X] Load2[X] for Cfg[A] { fn load2(s: X) -> Cfg[A] { Cfg { name: "g", a: [] } } }
+
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[T]: Load2[T] {
+    fn n(self) -> Str { Cfg.load2(self.v).name }     // error[CannotInferType] (E0301) at `Cfg.load2`:
+                                                     //   the impl leaves `A` open, the `where` item gives `A` as `T`
+}
+```
+
+**A later line that does not fit the fixed type.** The candidate fixes the type at the call. A later line that needs another type is `error[TypeError]` (E0300) at that line. The error has a `note:` that names the call and the candidate that fixed the type. The note is required, for the same reason as in §3.4 *Under-Determined Types*: without it the message does not say where the type came from.
+
+```blink
+// intentional-error example
+impl[T] Sh for W[T] where Cfg[Int]: Load[T] {
+    fn n(self) -> Str {
+        let c = Cfg.load(self.v)                     // OK: `c` is Cfg[Int]
+        let a: List[T] = c.a                         // error[TypeError] (E0300) at `c.a`: expected List[T], got List[Int]
+                                                     //   note: `c` is Cfg[Int] because the `where` item
+                                                     //   `Cfg[Int]: Load[T]` at line N is the one candidate at `Cfg.load`
+        c.name
+    }
+}
+```
+
+**A call on a receiver.** The rule is the same when the head of the receiver type is concrete:
+
+```blink
+trait Get[R] { fn get(self) -> R }
+type H[T] { c: Cfg[T] }
+
+impl[T] Sh for H[T] where Cfg[T]: Get[T] {
+    fn n(self) -> Str {
+        let s = self.c.get()                         // OK: `s` is T
+        let t: T = Get.get(self.c)                   // OK
+        self.c.name
+    }
+}
+```
+
+**A bound on a binder.** A function has no `where` clause, so its bounds are on its binders. Each bound is a candidate:
+
+```blink
+trait Conv[X] { fn conv(self) -> X }
+
+fn f[T: Conv[U], U: Display](a: T) -> Str {
+    let u = a.conv()                                 // OK: one bound fits, so `u` is U
+    "{u}"
+}
+
+// intentional-error example
+fn g[T: Conv[Int] + Conv[Str]](a: T) -> Str {
+    let x = a.conv()                                 // error[CannotInferType] (E0301) at `a.conv`: two bounds fit
+    let y: Str = a.conv()                            // OK: the annotation leaves one candidate
+    y
+}
+```
+
+**The diagnostic.** The E0301 has the content that §3c.2 gives it. It has one `note:` at each candidate, a `where` item or a bound with its line, or an impl. It has a note that a later use does not choose, and the same `help:` lines: an annotation when a `let` receives the result, otherwise one impl-qualified head for each candidate, as in `(Load[T] for Cfg[Int]).load(self.v)`.
+
+This rule is about the types of a call in a body. It does not change how the compiler selects an impl: a `where` item still does not fill an impl binder that the header does not name (E0909, *Polymorphic Trait Implementations*).
 
 #### Bounds on a Type Declaration
 

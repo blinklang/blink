@@ -361,6 +361,8 @@ Nothing else picks. A type list on the callee, as in `Box.from[Int](xs)`, binds 
 
 **A later use does not pick.** In §3.4 *Under-Determined Types*, a later use can fix the type of a binding: `xs.push(1)` fixes `let mut xs = []`. An impl is not a type variable. The call chooses which function body runs, and the choice is complete at the call. A later statement does not reopen it, so a distant edit never changes which body a call runs.
 
+**In a generic body, a `where` item and a bound are candidates too.** They have the same rank as an impl, and this rule decides between them. A `where` item and an impl that give the same types count as one candidate (§3.6 *A Bound Fixes the Types of a Call*).
+
 ```blink
 fn count(b: Box[Int]) -> Int { b.v.len() }
 
