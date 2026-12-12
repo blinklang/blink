@@ -1,0 +1,226 @@
+// toml_parse_doc names the first syntax error of a text by fault, line and column, and the column
+// counts bytes. After the error the parse goes on, and toml_parse returns -1.
+
+import std.toml.{toml_parse_doc, toml_parse, toml_clear, toml_get, toml_has, TomlDoc, TomlEntry, TomlError, TomlFault}
+
+fn fault_name(f: TomlFault) -> Str {
+    match f {
+        TomlFault.BareKeySlash => "BareKeySlash"
+        TomlFault.BadKey => "BadKey"
+        TomlFault.BadHeader => "BadHeader"
+        TomlFault.UnexpectedToken => "UnexpectedToken"
+        TomlFault.MissingValue => "MissingValue"
+        TomlFault.InvalidValue => "InvalidValue"
+        TomlFault.IntOutOfRange => "IntOutOfRange"
+        TomlFault.UnclosedString => "UnclosedString"
+        TomlFault.InvalidEscape => "InvalidEscape"
+        TomlFault.ControlChar => "ControlChar"
+        TomlFault.UnclosedArray => "UnclosedArray"
+        TomlFault.UnclosedInlineTable => "UnclosedInlineTable"
+    }
+}
+
+// One row: "line:col Fault" of the first error, or "ok" when the text has none.
+fn first_error(src: Str) -> Str {
+    match toml_parse_doc(src).error {
+        Some(e) => "{e.span.line}:{e.span.col} {fault_name(e.fault)}"
+        None => "ok"
+    }
+}
+
+fn check(src: Str, want: Str) {
+    let got = first_error(src)
+    if got != want {
+        panic("want {want}, got {got}, text: {src}")
+    }
+}
+
+test "each malformed form is an error at the first token the parser cannot read" {
+    check("[package", "1:9 BadHeader")
+    check("[[[", "1:3 BadKey")
+    check("x = [1, 2", "1:5 UnclosedArray")
+    check("= = =", "1:1 BadKey")
+    check("x =", "1:4 MissingValue")
+    check("x", "1:2 UnexpectedToken")
+    check("timeout = bad", "1:11 InvalidValue")
+    check("[]", "1:2 BadKey")
+    check("a..b = 1", "1:3 BadKey")
+    check("x = 1 y = 2", "1:7 UnexpectedToken")
+    check("x = \{a = 1", "1:5 UnclosedInlineTable")
+    check("[[a]", "1:5 BadHeader")
+}
+
+test "a header or a value takes only whitespace and a comment before the newline" {
+    check("[a] x", "1:5 UnexpectedToken")
+    check("[a]]", "1:4 UnexpectedToken")
+    check("[a b]", "1:4 BadHeader")
+    check("[[a] ]", "1:5 BadHeader")
+    check("x = \"s\" \"t\"", "1:9 UnexpectedToken")
+    check("x = [1] 2", "1:9 UnexpectedToken")
+    check("x = 1 # fine\ny = 2 # fine too\n", "ok")
+}
+
+test "an error on a later line is placed on that line, and a column counts bytes" {
+    check("[package]\nname = \"app\n", "2:8 UnclosedString")
+    check("a = 1\nb = 2\nc = bad\n", "3:5 InvalidValue")
+    check("\"é€\" = bad", "1:11 InvalidValue")
+}
+
+test "the first error wins and a later one is not recorded" {
+    check("a = 1\nb = \nc = bad\n", "2:5 MissingValue")
+    check("a = \"x\nb = [1\n", "1:5 UnclosedString")
+}
+
+test "an unclosed string names the opening quote, a multi-line one too" {
+    check("a = \"abc", "1:5 UnclosedString")
+    check("a = 'abc\nb = 1", "1:5 UnclosedString")
+    check("a = \"\"\"\nabc\n", "1:5 UnclosedString")
+    check("a = '''\nabc\n", "1:5 UnclosedString")
+    check("\"abc = 1", "1:1 UnclosedString")
+}
+
+test "the message and the label of the two named faults" {
+    let s = toml_parse_doc("[package]\nname = \"app\n").error.unwrap()
+    assert_eq(s.message, "unclosed string")
+    assert_eq(s.label, "the string starts here and has no closing `\"` on this line")
+    assert_eq(s.span.end_col, 9)
+    let k = toml_parse_doc("[dependencies]\nblinklang/sqlite = \{ git = \"u\" \}\n").error.unwrap()
+    assert_eq(fault_name(k.fault), "BareKeySlash")
+    assert_eq(k.message, "a bare key cannot hold `/`")
+    assert_eq(k.label, "a bare key holds only letters, digits, `_` and `-`")
+    assert_eq(k.span.line, 2)
+    assert_eq(k.span.col, 10)
+    assert_eq(k.span.end_col, 11)
+}
+
+test "a bare key with a slash is the error at its first slash" {
+    check("a/b/c = 1", "1:2 BareKeySlash")
+    check("[x/y]\nk = 1", "1:3 BareKeySlash")
+    check("a.b/c = 1", "1:4 BareKeySlash")
+}
+
+test "a bare key with a slash still gives its entries and what follows" {
+    let doc = toml_parse_doc("[dependencies]\nstd/http = \"1.2\"\nok = 1\n")
+    assert(doc.error.is_some())
+    assert_eq(doc.entries.map(fn(e: TomlEntry) -> Str { e.key }), ["dependencies.std/http", "dependencies.ok"])
+}
+
+test "the parse goes on after an error, so a line after a bad value is still read" {
+    let doc = toml_parse_doc("a = tru€\nb = 1\nc = [1,\n2\nd = 5\n")
+    assert_eq(doc.entries.map(fn(e: TomlEntry) -> Str { e.key }), ["b"])
+    check("a = tru€\nb = 1", "1:5 InvalidValue")
+}
+
+test "toml_parse returns -1 on an error and still fills the store" {
+    toml_clear()
+    assert_eq(toml_parse("a = tru€\nb = 1\nc = \"x\"\n"), -1)
+    assert_eq(toml_get("b"), "1")
+    assert_eq(toml_get("c"), "x")
+    assert_eq(toml_has("a"), 0)
+}
+
+test "an error hides the duplicates" {
+    let doc = toml_parse_doc("a = 1\na = 2\nb = bad\n")
+    assert(doc.error.is_some())
+    assert_eq(doc.duplicates.len(), 0)
+}
+
+test "a bad escape is an error at its backslash" {
+    check("a = \"\\q\"", "1:6 InvalidEscape")
+    check("a = \"x\\uD800\"", "1:7 InvalidEscape")
+    check("a = \"\\U00110000\"", "1:6 InvalidEscape")
+    check("a = \"\\u12\"", "1:6 InvalidEscape")
+    check("a = \"\\u00G0\"", "1:6 InvalidEscape")
+    check("a = \"\"\"x\\ y\"\"\"", "1:9 InvalidEscape")
+    check("a = 'ok\\q'", "ok")
+}
+
+test "a raw control character is an error in a string and in a comment, a tab is not" {
+    check("a = \"x\u{01}y\"", "1:7 ControlChar")
+    check("a = 'x\u{7f}y'", "1:7 ControlChar")
+    check("a = \"\"\"x\u{02}y\"\"\"", "1:9 ControlChar")
+    check("# c\u{01}\n", "1:4 ControlChar")
+    check("a = 1 # c\u{7f}\n", "1:10 ControlChar")
+    check("a = \"x\ty\" # c\td\n", "ok")
+    check("a = \"x\ry\"", "1:7 ControlChar")
+}
+
+test "a bad integer is an error at its first byte" {
+    check("x = 01", "1:5 InvalidValue")
+    check("x = 1__0", "1:5 InvalidValue")
+    check("x = _1", "1:5 InvalidValue")
+    check("x = 1_", "1:5 InvalidValue")
+    check("x = 0x", "1:5 InvalidValue")
+    check("x = 0xG", "1:5 InvalidValue")
+    check("x = 0b102", "1:5 InvalidValue")
+    check("x = +0x1", "1:5 InvalidValue")
+    check("x = 0o8", "1:5 InvalidValue")
+    check("x = 1_000_", "1:5 InvalidValue")
+}
+
+test "an integer that does not fit in 64 bits is IntOutOfRange" {
+    check("x = 9223372036854775808", "1:5 IntOutOfRange")
+    check("x = -9223372036854775809", "1:5 IntOutOfRange")
+    check("x = 0xFFFFFFFFFFFFFFFF", "1:5 IntOutOfRange")
+    check("x = 0b1111111111111111111111111111111111111111111111111111111111111111", "1:5 IntOutOfRange")
+    check("x = -9223372036854775808\ny = 9223372036854775807", "ok")
+}
+
+test "a bad float is an error" {
+    check("x = .5", "1:5 InvalidValue")
+    check("x = 5.", "1:5 InvalidValue")
+    check("x = 1.e3", "1:5 InvalidValue")
+    check("x = 1e", "1:5 InvalidValue")
+    check("x = 01.5", "1:5 InvalidValue")
+    check("x = 1._5", "1:5 InvalidValue")
+    check("x = 1e_5", "1:5 InvalidValue")
+    check("x = INF", "1:5 InvalidValue")
+    check("x = 1.5.2", "1:5 InvalidValue")
+}
+
+test "a date or a time out of range is an error" {
+    check("x = 1979-13-01", "1:5 InvalidValue")
+    check("x = 1979-00-01", "1:5 InvalidValue")
+    check("x = 1979-02-30", "1:5 InvalidValue")
+    check("x = 2023-02-29", "1:5 InvalidValue")
+    check("x = 1900-02-29", "1:5 InvalidValue")
+    check("x = 1979-04-31", "1:5 InvalidValue")
+    check("x = 25:00:00", "1:5 InvalidValue")
+    check("x = 07:60:00", "1:5 InvalidValue")
+    check("x = 07:32:61", "1:5 InvalidValue")
+    check("x = 07:32", "1:5 InvalidValue")
+    check("x = 1979-05-27T07:32:00+24:00", "1:5 InvalidValue")
+    check("x = 1979-05-27T07:32:00+01:60", "1:5 InvalidValue")
+    check("x = 1979-05-27T07:32:00.", "1:5 InvalidValue")
+    check("x = 1979-5-27", "1:5 InvalidValue")
+    check("x = 1979-05-27T", "1:5 InvalidValue")
+}
+
+test "an inline table is one line with a separator between entries and no trailing comma" {
+    check("x = \{a = 1,\}", "1:12 BadKey")
+    check("x = \{a = 1 b = 2\}", "1:12 UnexpectedToken")
+    check("x = \{a = 1,\n b = 2\}", "1:5 UnclosedInlineTable")
+    check("x = \{a = 1\n\}", "1:5 UnclosedInlineTable")
+    check("x = \{a\}", "1:7 UnexpectedToken")
+    check("x = \{a = \}", "1:10 InvalidValue")
+    check("x = \{, a = 1\}", "1:6 BadKey")
+    check("x = \{a = 1, b = 2\}", "ok")
+}
+
+test "an array takes a comma between items and closes with a bracket" {
+    check("x = [1 2]", "1:8 UnexpectedToken")
+    check("x = [,]", "1:6 InvalidValue")
+    check("x = [1,,2]", "1:8 InvalidValue")
+    check("x = [1,\n2\ny = 3\n", "3:1 UnexpectedToken")
+    check("x = [\n1,\n2,\n]\ny = 3\n", "ok")
+}
+
+test "a key must be non-empty, and a multi-line string is not a key" {
+    check("\"\"\"a\"\"\" = 1", "1:1 BadKey")
+    check("'''a''' = 1", "1:1 BadKey")
+    check("é = 1", "1:1 BadKey")
+    check("a. = 1", "1:4 BadKey")
+    check(".a = 1", "1:1 BadKey")
+    check("a = 1\n\"x\"y = 2", "2:4 UnexpectedToken")
+    check("\"\" = 1", "ok")
+}

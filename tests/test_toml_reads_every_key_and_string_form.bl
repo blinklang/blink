@@ -1,0 +1,147 @@
+// std.toml reads every TOML 1.0 key form and string form, and reads a file that holds them
+// with no error and no duplicate.
+
+import std.toml.{toml_parse_doc, toml_parse, toml_clear, toml_get, toml_keys, TomlDoc, TomlEntry, TomlSeg}
+
+fn doc_ok(src: Str) -> TomlDoc {
+    let doc = toml_parse_doc(src)
+    assert(doc.error.is_none())
+    assert_eq(doc.duplicates.len(), 0)
+    doc
+}
+
+fn value_of(doc: TomlDoc, key: Str) -> Str {
+    doc.entries.find(fn(e: TomlEntry) -> Bool { e.key == key }).unwrap().value
+}
+
+fn shape(e: TomlEntry) -> Str {
+    e.path.map(fn(s: TomlSeg) -> Str { if s.index >= 0 { "#{s.index}" } else { s.key } }).join("|")
+}
+
+fn shape_of(doc: TomlDoc, key: Str) -> Str {
+    shape(doc.entries.find(fn(e: TomlEntry) -> Bool { e.key == key }).unwrap())
+}
+
+test "bare, basic and literal keys read the same name" {
+    let doc = doc_ok(#"a-b_1 = 1
+"quoted" = 2
+'literal' = 3
+"#)
+    assert_eq(doc.entries.map(fn(e: TomlEntry) -> Str { e.key }), ["a-b_1", "quoted", "literal"])
+}
+
+test "dotted keys mix the three key forms and allow spaces around the dots" {
+    let doc = doc_ok(#"a . "b.c" . 'd e' = 1
+x."y".z = 2
+"#)
+    assert_eq(shape_of(doc, "a.b.c.d e"), "a|b.c|d e")
+    assert_eq(shape_of(doc, "x.y.z"), "x|y|z")
+}
+
+test "a quoted key can be empty" {
+    let doc = doc_ok("\"\" = 1\n[t]\n'' = 2\n")
+    assert_eq(doc.entries.len(), 2)
+    assert_eq(doc.entries.get(0).unwrap().path.get(0).unwrap().key, "")
+    assert_eq(doc.entries.get(0).unwrap().path.len(), 1)
+}
+
+test "a pin key that holds quotes, dots, spaces and a colon stays one segment under its header" {
+    let doc = doc_ok(#"[R.pins]
+'"tests/db_test.bl".test "opens: 12"' = "v"
+"#)
+    let e = doc.entries.get(0).unwrap()
+    assert_eq(e.path.len(), 3)
+    assert_eq(shape(e), #"R|pins|"tests/db_test.bl".test "opens: 12""#)
+    assert_eq(e.value, "v")
+}
+
+test "a literal key keeps a backslash and a basic key reads its escapes" {
+    let doc = doc_ok(#"'a\b' = 1
+"a\tb" = 2
+"#)
+    assert_eq(doc.entries.get(0).unwrap().key, #"a\b"#)
+    assert_eq(doc.entries.get(1).unwrap().key, "a\tb")
+}
+
+test "a basic string reads every escape" {
+    let doc = doc_ok(#"s = "q\" b\\ t\t n\n r\r f\f bs\b e\u00e9 u\U0001F600 z\u0041"
+"#)
+    assert_eq(value_of(doc, "s"), "q\" b\\ t\t n\n r\r f\u{0C} bs\u{08} e\u{e9} u\u{1F600} zA")
+}
+
+test "a literal string takes backslashes and double quotes as they are" {
+    let doc = doc_ok(#"s = 'C:\Users\n "q"'
+"#)
+    assert_eq(value_of(doc, "s"), #"C:\Users\n "q""#)
+}
+
+test "a multi-line basic string trims the first newline and keeps the others" {
+    let doc = doc_ok("s = \"\"\"\nline1\nline2\n\"\"\"\n")
+    assert_eq(value_of(doc, "s"), "line1\nline2\n")
+}
+
+test "a backslash at the end of a line eats the whitespace and newlines that follow" {
+    let doc = doc_ok("s = \"\"\"\nThe quick \\\n   \n\n   brown \\  \n fox\"\"\"\n")
+    assert_eq(value_of(doc, "s"), "The quick brown fox")
+}
+
+test "one or two quotes next to the closing quotes belong to the text" {
+    let doc = doc_ok("a = \"\"\"x\"\"\"\"\nb = \"\"\"y\"\"\"\"\"\nc = \"\"\"\"z\"\"\"\n")
+    assert_eq(value_of(doc, "a"), "x\"")
+    assert_eq(value_of(doc, "b"), "y\"\"")
+    assert_eq(value_of(doc, "c"), "\"z")
+}
+
+test "a multi-line literal string keeps backslashes and trims the first newline" {
+    let doc = doc_ok("s = '''\nC:\\a\n  'q' ''q''\n'''\n")
+    assert_eq(value_of(doc, "s"), "C:\\a\n  'q' ''q''\n")
+}
+
+test "a CRLF file reads the same entries and the same multi-line text as an LF file" {
+    let src = "a = 1\n# c\nb = \"\"\"\nx\ny\"\"\"\n[t]\nc = 'd'\n"
+    let lf = doc_ok(src)
+    let crlf = doc_ok(src.replace("\n", "\r\n"))
+    assert_eq(crlf.entries.map(fn(e: TomlEntry) -> Str { e.key }), lf.entries.map(fn(e: TomlEntry) -> Str { e.key }))
+    assert_eq(value_of(crlf, "b"), "x\r\ny")
+    assert_eq(value_of(crlf, "t.c"), "d")
+}
+
+test "a multi-byte codepoint stays whole in every string form" {
+    let doc = doc_ok("a = \"é€😀\"\nb = 'é€😀'\nc = \"\"\"é€😀\"\"\"\nd = '''é€😀'''\n\"é€\" = 1\n")
+    assert_eq(value_of(doc, "a"), "é€😀")
+    assert_eq(value_of(doc, "b"), "é€😀")
+    assert_eq(value_of(doc, "c"), "é€😀")
+    assert_eq(value_of(doc, "d"), "é€😀")
+    assert_eq(doc.entries.get(4).unwrap().key, "é€")
+}
+
+test "a multi-line claim that holds text shaped like a key adds no entry" {
+    let doc = doc_ok(#"[DB-003]
+claim = """
+checked
+note = "x"
+"""
+"#)
+    assert_eq(doc.entries.map(fn(e: TomlEntry) -> Str { e.key }), ["DB-003.claim"])
+    assert_eq(value_of(doc, "DB-003.claim"), "checked\nnote = \"x\"\n")
+}
+
+test "a literal-string key named claims is read as the key claims" {
+    let doc = doc_ok(#"[DB-003]
+'claims' = "lit"
+"#)
+    assert_eq(value_of(doc, "DB-003.claims"), "lit")
+}
+
+test "comments after a header, a key and a value are skipped" {
+    let doc = doc_ok("[a] # one\nk = 1 # two\n# three\n")
+    assert_eq(value_of(doc, "a.k"), "1")
+}
+
+test "toml_parse returns 0 for a file with no fault and fills the store" {
+    toml_clear()
+    assert_eq(toml_parse("a = \"x\"\n'b' = 'y'\n"), 0)
+    assert_eq(toml_get("a"), "x")
+    assert_eq(toml_get("b"), "y")
+    assert(toml_keys.contains("a"))
+}
