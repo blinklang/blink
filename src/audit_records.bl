@@ -4,7 +4,7 @@
 // drive it without a file. It reports nothing itself: the loader turns the syntax error, the
 // duplicates and the issues into diagnostics (§9.1 *Audit Record Faults*).
 
-import std.toml.{toml_parse_doc, TomlEntry, TomlSpan, TomlError, TomlDuplicate, TOML_STRING, TOML_INT, TOML_BOOL, TOML_ARRAY, TOML_INLINE_TABLE, TOML_FLOAT, TOML_DATETIME}
+import std.toml.{toml_parse_doc, TomlDoc, TomlEntry, TomlHeader, TomlSpan, TomlError, TomlDuplicate, TOML_STRING, TOML_INT, TOML_BOOL, TOML_ARRAY, TOML_INLINE_TABLE, TOML_FLOAT, TOML_DATETIME}
 
 // A pin value that is not a string: the compiler cannot read it, and no diagnostic of the
 // file reports it. `found` is the TOML type with its article ("an integer", "a table") and
@@ -370,4 +370,498 @@ fn key_segments(text: Str, span: TomlSpan) -> List[TomlSpan] {
 
 fn is_blank(b: U8) -> Bool {
     b == 32 || b == 9
+}
+
+// One replacement of the bytes [start, end) of a text.
+type TextEdit {
+    start: Int
+    end: Int
+    text: Str
+}
+
+// A statement of the file: a header, or a key with its value. It covers whole lines, with the
+// comment that ends the last one. `entry` is the index in doc.entries, -1 for a header.
+type Stmt {
+    start: Int
+    end: Int
+    entry: Int
+    header: Int
+}
+
+// What the rewrite keeps of a pin line in a `[K.pins]` table: the comment lines above it and
+// the comment that ends its line.
+type PinLine {
+    comments: Str
+    trail: Str
+}
+
+// The text of audits.toml with the pins of record `k` set to `wanted`, plus the pins named in
+// `carry`, which keep their value as written. The pins end up in one `[K.pins]` table, sorted
+// by key. The result is the text itself when the record's pins already hold that data, whatever
+// their layout. The result is read back before it is returned. Err names why the file cannot
+// take the pins and says nothing was changed.
+pub fn audit_records_write_pins(text: Str, k: Str, wanted: Map[Str, Str], carry: List[Str]) -> Result[Str, Str] {
+    let before = audit_records_parse(text)
+    if before.syntax_error.is_some() || before.duplicates.len() > 0 {
+        return Err("audits.toml does not parse")
+    }
+    if before.records.get(k).is_none() { return Err("audits.toml has no record `{k}`") }
+    let rec = before.records.get(k).unwrap()
+
+    let mut keys: List[Str] = []
+    let mut seen: Set[Str] = Set()
+    for key in wanted.keys() {
+        if !seen.contains(key) {
+            seen.insert(key)
+            keys.push(key)
+        }
+    }
+    for key in carry {
+        if !seen.contains(key) {
+            seen.insert(key)
+            keys.push(key)
+        }
+    }
+    let keys = keys.sort()
+    if pins_hold(before, rec, k, wanted, keys) { return Ok(text) }
+    if keys.len() == 0 { return Err("no pin to write in record `{k}`") }
+
+    let doc = toml_parse_doc(text)
+    let nl = newline_of(text)
+    for h in doc.headers {
+        if h.is_array && h.path.len() == 1 && h.path.get(0).unwrap() == k {
+            return Err("record `{k}` is an array of tables, not a table")
+        }
+    }
+    let stmts = statements(text, doc)
+    let mut kst: List[Stmt] = []
+    let mut old_val: Map[Str, TomlEntry] = Map()
+    let mut claim_at: Option[TomlEntry] = None
+    for e in doc.entries {
+        if !in_record(e, k) { continue }
+        if e.path.len() == 3 && e.path.get(1).unwrap().key == "pins" && e.path.get(1).unwrap().index < 0 && e.path.get(2).unwrap().index < 0 {
+            old_val.insert(e.path.get(2).unwrap().key, e)
+        }
+        if e.path.len() == 2 && e.path.get(1).unwrap().key == "claim" && e.path.get(1).unwrap().index < 0 {
+            claim_at = Some(e)
+        }
+    }
+    for s in stmts {
+        if s.entry >= 0 && in_record(doc.entries.get(s.entry).unwrap(), k) { kst.push(s) }
+    }
+    for key in keys {
+        if old_val.get(key).is_none() && !wanted.contains_key(key) {
+            return Err("cannot keep the pin `{key}` of record `{k}`: it is a table written in parts\n  = help: remove it from audits.toml, or write it as one string")
+        }
+    }
+
+    let mut pins_hdr = -1
+    let mut k_hdr = -1
+    let mut i = 0
+    while i < doc.headers.len() {
+        let h = doc.headers.get(i).unwrap()
+        if !h.is_array && h.path.get(0).unwrap() == k {
+            if h.path.len() == 2 && h.path.get(1).unwrap() == "pins" && pins_hdr < 0 { pins_hdr = i }
+            if h.path.len() == 1 && k_hdr < 0 { k_hdr = i }
+        }
+        i = i + 1
+    }
+    let mut whole: Option[TomlEntry] = None
+    let mut dotted = false
+    for s in kst {
+        let e = doc.entries.get(s.entry).unwrap()
+        if e.header >= 0 { continue }
+        if e.path.len() == 1 {
+            if e.vtype == TOML_INLINE_TABLE { whole = Some(e) }
+        } else {
+            dotted = true
+        }
+    }
+
+    let mut edits: List[TextEdit] = []
+    let mut dels: List[TextEdit] = []
+    for s in stmts {
+        if s.entry >= 0 { continue }
+        let h = doc.headers.get(s.header).unwrap()
+        if s.header != pins_hdr && !h.path.is_empty() && h.path.get(0).unwrap() == k && h.path.len() >= 2 && h.path.get(1).unwrap() == "pins" {
+            dels.push(TextEdit { start: s.start, end: s.end, text: "" })
+        }
+    }
+    for s in kst {
+        let e = doc.entries.get(s.entry).unwrap()
+        let is_pins = e.path.len() >= 2 && e.path.get(1).unwrap().key == "pins" && !(pins_hdr >= 0 && e.header == pins_hdr)
+        let is_whole = e.path.len() == 1 && e.header < 0 && e.vtype == TOML_INLINE_TABLE
+        if is_pins || is_whole {
+            dels.push(TextEdit { start: s.start, end: s.end, text: "" })
+        }
+    }
+
+    let kq = quote_header(k)
+    if pins_hdr >= 0 {
+        let hs = stmt_of_header(stmts, pins_hdr)
+        let h = doc.headers.get(pins_hdr).unwrap()
+        let mut lines: Map[Str, PinLine] = Map()
+        let mut prev_end = hs.end
+        let mut tail_start = hs.end
+        for s in kst {
+            let e = doc.entries.get(s.entry).unwrap()
+            if e.header != pins_hdr { continue }
+            if e.path.len() == 3 && e.path.get(2).unwrap().index < 0 {
+                lines.insert(e.path.get(2).unwrap().key, PinLine {
+                    comments: comment_lines(text, prev_end, s.start, nl)
+                    trail: trailing_comment(text, e.value_span.end_byte)
+                })
+            }
+            prev_end = s.end
+            tail_start = s.end
+        }
+        let sb = StringBuilder.new()
+        sb.write("[{kq}.pins]{trailing_comment(text, h.span.end_byte)}{nl}")
+        for key in keys {
+            let line = lines.get(key) ?? PinLine { comments: "", trail: "" }
+            sb.write(line.comments)
+            sb.write("{quote_key(key)} = {pin_text(text, old_val, wanted, key)}{line.trail}{nl}")
+        }
+        edits.push(TextEdit { start: hs.start, end: tail_start, text: sb.to_str() })
+        for d in dels { edits.push(d) }
+    } else if k_hdr >= 0 || whole.is_some() || dotted {
+        let mut at = 0
+        let sb = StringBuilder.new()
+        let mut pins_trail = ""
+        let mut whole_trail = ""
+        for s in kst {
+            let e = doc.entries.get(s.entry).unwrap()
+            if e.path.len() == 2 && e.path.get(1).unwrap().key == "pins" && e.path.get(1).unwrap().index < 0 && e.header != pins_hdr && pins_trail == "" {
+                pins_trail = trailing_comment(text, e.value_span.end_byte)
+            }
+        }
+        if whole.is_some() { whole_trail = trailing_comment(text, whole.unwrap().value_span.end_byte) }
+        if k_hdr >= 0 {
+            at = stmt_of_header(stmts, k_hdr).end
+            for s in kst {
+                let e = doc.entries.get(s.entry).unwrap()
+                if e.header == k_hdr && s.end > at { at = s.end }
+            }
+        } else {
+            for s in stmts {
+                if s.entry >= 0 && doc.entries.get(s.entry).unwrap().header < 0 && s.end > at { at = s.end }
+            }
+        }
+        if at == text.byte_len() && at > 0 && text.byte_at(at - 1) != 10 { sb.write(nl) }
+        sb.write(nl)
+        if whole.is_some() && k_hdr < 0 {
+            if claim_at.is_none() { return Err("record `{k}` has no claim to keep") }
+            let c = claim_at.unwrap()
+            sb.write("[{kq}]{whole_trail}{nl}claim = {text.byte_slice(c.value_span.start_byte, c.value_span.end_byte)}{nl}{nl}")
+        }
+        sb.write("[{kq}.pins]{pins_trail}{nl}")
+        for key in keys {
+            let trail = match old_val.get(key) {
+                Some(e) => trailing_comment(text, e.value_span.end_byte)
+                None => ""
+            }
+            sb.write("{quote_key(key)} = {pin_text(text, old_val, wanted, key)}{trail}{nl}")
+        }
+        let mut q = at
+        let mut moved = true
+        while moved {
+            moved = false
+            for d in dels {
+                if d.start <= q && q < d.end {
+                    q = d.end
+                    moved = true
+                }
+            }
+        }
+        if q < text.byte_len() && !blank_line(text, q) { sb.write(nl) }
+        edits.push(TextEdit { start: at, end: at, text: sb.to_str() })
+        for d in dels { edits.push(d) }
+    } else {
+        return Err("record `{k}` has no table to hold its pins")
+    }
+
+    let out = apply_edits(text, edits)
+    match read_back_fault(out, k, wanted, keys, before) {
+        Some(why) => Err("the new audits.toml does not read back as expected ({why})")
+        None => Ok(out)
+    }
+}
+
+fn pins_hold(before: AuditRecords, rec: AuditRecord, k: Str, wanted: Map[Str, Str], keys: List[Str]) -> Bool {
+    for issue in audit_record_issues(before, k) {
+        if issue.kind == AuditIssueKind.BadPins { return false }
+    }
+    if rec.pins.len() + rec.unreadable_pins.len() != keys.len() { return false }
+    for key in keys {
+        match wanted.get(key) {
+            Some(v) => {
+                if rec.pins.get(key) != Some(v) { return false }
+            }
+            None => {
+                if rec.pins.get(key).is_none() && rec.unreadable_pins.get(key).is_none() { return false }
+            }
+        }
+    }
+    true
+}
+
+// A reason, or None when the new text holds what the old one held, apart from the pins of K.
+fn read_back_fault(out: Str, k: Str, wanted: Map[Str, Str], keys: List[Str], before: AuditRecords) -> Option[Str] {
+    let after = audit_records_parse(out)
+    if after.syntax_error.is_some() || after.duplicates.len() > 0 { return Some("it does not parse") }
+    if after.records.len() != before.records.len() { return Some("the records changed") }
+    for name in before.order {
+        let was = before.records.get(name).unwrap()
+        match after.records.get(name) {
+            None => return Some("record `{name}` is gone")
+            Some(now) => {
+                if name == k {
+                    if now.claim != was.claim { return Some("the claim of `{k}` changed") }
+                    for key in keys {
+                        match wanted.get(key) {
+                            Some(v) => {
+                                if now.pins.get(key) != Some(v) { return Some("pin `{key}` is wrong") }
+                            }
+                            None => {
+                                let a = was.pins.get(key)
+                                if a.is_some() && now.pins.get(key) != a { return Some("pin `{key}` changed") }
+                                if a.is_none() {
+                                    let b = was.unreadable_pins.get(key)
+                                    let c = now.unreadable_pins.get(key)
+                                    if b.is_none() || c.is_none() || b.unwrap().found != c.unwrap().found { return Some("pin `{key}` changed") }
+                                }
+                            }
+                        }
+                    }
+                    if now.pins.len() + now.unreadable_pins.len() != keys.len() { return Some("`{k}` holds other pins") }
+                } else {
+                    if now.claim != was.claim { return Some("the claim of `{name}` changed") }
+                    if now.pins.len() != was.pins.len() { return Some("the pins of `{name}` changed") }
+                    for key in was.pins.keys() {
+                        if now.pins.get(key) != was.pins.get(key) { return Some("the pins of `{name}` changed") }
+                    }
+                    if now.unreadable_pins.len() != was.unreadable_pins.len() { return Some("the pins of `{name}` changed") }
+                    for key in was.unreadable_pins.keys() {
+                        match now.unreadable_pins.get(key) {
+                            None => return Some("the pins of `{name}` changed")
+                            Some(u) => {
+                                if u.found != was.unreadable_pins.get(key).unwrap().found { return Some("the pins of `{name}` changed") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let was_issues = issue_ids(before, k)
+    let now_issues = issue_ids(after, k)
+    if was_issues.join("\n") != now_issues.join("\n") { return Some("the faults of audits.toml changed") }
+    None
+}
+
+// The faults of every record, and of record K but BadPins, as sorted text. Spans are left out:
+// they move when a line is added or removed.
+fn issue_ids(recs: AuditRecords, k: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for i in recs.issues {
+        if i.record == k && i.kind == AuditIssueKind.BadPins { continue }
+        out.push("{i.record}|{i.key}|{i.kind.debug()}|{i.found}")
+    }
+    out.sort()
+}
+
+fn in_record(e: TomlEntry, k: Str) -> Bool {
+    let first = e.path.get(0).unwrap()
+    first.key == k && first.index < 0
+}
+
+fn pin_text(text: Str, old_val: Map[Str, TomlEntry], wanted: Map[Str, Str], key: Str) -> Str {
+    let old = old_val.get(key)
+    match wanted.get(key) {
+        Some(v) => {
+            match old {
+                Some(e) => {
+                    if e.vtype == TOML_STRING && e.value == v { return text.byte_slice(e.value_span.start_byte, e.value_span.end_byte) }
+                }
+                None => {}
+            }
+            toml_quote(v)
+        }
+        None => {
+            let e = old.unwrap()
+            text.byte_slice(e.value_span.start_byte, e.value_span.end_byte)
+        }
+    }
+}
+
+fn stmt_of_header(stmts: List[Stmt], header: Int) -> Stmt {
+    for s in stmts {
+        if s.entry < 0 && s.header == header { return s }
+    }
+    stmts.get(0).unwrap()
+}
+
+// Every header and every key with a value that no other value holds, in the order of the file.
+fn statements(text: Str, doc: TomlDoc) -> List[Stmt] {
+    let mut out: List[Stmt] = []
+    let mut i = 0
+    while i < doc.headers.len() {
+        let h = doc.headers.get(i).unwrap()
+        out.push(Stmt { start: line_start(text, h.span.start_byte), end: line_end(text, h.span.end_byte), entry: -1, header: i })
+        i = i + 1
+    }
+    i = 0
+    while i < doc.entries.len() {
+        let e = doc.entries.get(i).unwrap()
+        if !is_inner(doc, i) {
+            out.push(Stmt { start: line_start(text, e.key_span.start_byte), end: line_end(text, e.value_span.end_byte), entry: i, header: e.header })
+        }
+        i = i + 1
+    }
+    out.sort_by(fn(a: Stmt, b: Stmt) -> Ordering { a.start.cmp(b.start) })
+}
+
+// An entry is inner when its key sits in the value of another entry (an inline table), or
+// when it is an item of an array: that item shares the array's key.
+fn is_inner(doc: TomlDoc, i: Int) -> Bool {
+    let e = doc.entries.get(i).unwrap()
+    let mut j = 0
+    while j < doc.entries.len() {
+        if j != i {
+            let f = doc.entries.get(j).unwrap()
+            let fv = f.value_span
+            if fv.start_byte <= e.key_span.start_byte && e.key_span.end_byte <= fv.end_byte { return true }
+            if f.key_span.start_byte == e.key_span.start_byte && fv.start_byte <= e.value_span.start_byte && e.value_span.end_byte <= fv.end_byte {
+                if fv.start_byte != e.value_span.start_byte || fv.end_byte != e.value_span.end_byte { return true }
+            }
+        }
+        j = j + 1
+    }
+    false
+}
+
+fn line_start(text: Str, p: Int) -> Int {
+    let mut q = p
+    while q > 0 && text.byte_at(q - 1) != 10 { q = q - 1 }
+    q
+}
+
+// The byte after the newline of the line that holds byte `p`, or the end of the text.
+fn line_end(text: Str, p: Int) -> Int {
+    let n = text.byte_len()
+    let mut q = p
+    while q < n && text.byte_at(q) != 10 { q = q + 1 }
+    if q < n { q + 1 } else { n }
+}
+
+fn blank_line(text: Str, p: Int) -> Bool {
+    let n = text.byte_len()
+    let mut q = p
+    while q < n && text.byte_at(q) != 10 {
+        let b = text.byte_at(q)
+        if b != 32 && b != 9 && b != 13 { return false }
+        q = q + 1
+    }
+    true
+}
+
+fn newline_of(text: Str) -> Str {
+    let n = text.byte_len()
+    let mut q = 0
+    while q < n && text.byte_at(q) != 10 { q = q + 1 }
+    if q < n && q > 0 && text.byte_at(q - 1) == 13 { "\r\n" } else { "\n" }
+}
+
+// The lines in [a, b) that are comments, one per line, in the file's newline style.
+fn comment_lines(text: Str, a: Int, b: Int, nl: Str) -> Str {
+    let sb = StringBuilder.new()
+    let mut p = a
+    while p < b {
+        let e = line_end(text, p)
+        let line = text.byte_slice(p, e).trim()
+        if line.starts_with("#") { sb.write("{line}{nl}") }
+        p = e
+    }
+    sb.to_str()
+}
+
+// What follows the byte `p` on its line when that is a comment, with the blanks before it.
+fn trailing_comment(text: Str, p: Int) -> Str {
+    let rest = text.byte_slice(p, line_end(text, p)).trim_right()
+    if rest.trim_left().starts_with("#") { rest } else { "" }
+}
+
+fn bare_key(s: Str) -> Bool {
+    if s.byte_len() == 0 { return false }
+    let mut i = 0
+    while i < s.byte_len() {
+        let c = s.byte_at(i).to_int()
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A key as a literal string, and as a basic string when it holds a quote or a control byte.
+fn quote_key(s: Str) -> Str {
+    let mut plain = true
+    let mut i = 0
+    while i < s.byte_len() {
+        let c = s.byte_at(i).to_int()
+        if c == 39 || c == 127 || (c < 32 && c != 9) { plain = false }
+        i = i + 1
+    }
+    if plain { "'{s}'" } else { toml_quote(s) }
+}
+
+fn quote_header(s: Str) -> Str {
+    if bare_key(s) { s } else { quote_key(s) }
+}
+
+fn apply_edits(text: Str, edits: List[TextEdit]) -> Str {
+    let ordered = edits.sort_by(fn(a: TextEdit, b: TextEdit) -> Ordering {
+        if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) }
+    })
+    let sb = StringBuilder.new()
+    let mut at = 0
+    for e in ordered {
+        if e.start > at { sb.write(text.byte_slice(at, e.start)) }
+        sb.write(e.text)
+        if e.end > at { at = e.end }
+    }
+    sb.write(text.byte_slice(at, text.byte_len()))
+    sb.to_str()
+}
+
+// A TOML basic string that holds `s`.
+fn toml_quote(s: Str) -> Str {
+    let sb = StringBuilder.new()
+    sb.write("\"")
+    let mut run = 0
+    let mut i = 0
+    while i < s.byte_len() {
+        let c = s.byte_at(i).to_int()
+        let plain = !(c == 34 || c == 92 || c < 32 || c == 127)
+        if !plain {
+            if i > run { sb.write(s.byte_slice(run, i)) }
+            if c == 34 || c == 92 {
+                sb.write("\\")
+                sb.write(s.byte_slice(i, i + 1))
+            } else {
+                sb.write("\\u00")
+                sb.write(hex_digit(c / 16))
+                sb.write(hex_digit(c % 16))
+            }
+            run = i + 1
+        }
+        i = i + 1
+    }
+    if s.byte_len() > run { sb.write(s.byte_slice(run, s.byte_len())) }
+    sb.write("\"")
+    sb.to_str()
+}
+
+fn hex_digit(n: Int) -> Str {
+    "0123456789abcdef".byte_slice(n, n + 1)
 }
