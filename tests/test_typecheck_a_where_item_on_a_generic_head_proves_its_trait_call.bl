@@ -85,6 +85,30 @@ fn expect_no_outer_hint(name: Str, src: Str, at: Str) -> Str ! FS.Write, Process
     problems.join("\n")
 }
 
+// `name`.bl is refused with exactly one E0300, at the call at `at`. Its output holds each of
+// `has` in order, and no help that annotates the binding.
+fn expect_call_type_error(name: Str, src: Str, at: Str, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[TypeError]") { problems.push("{name}: want error[TypeError]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    let mut from = 0
+    for h in has {
+        match out.byte_index_of(h, from) {
+            Some(i) => { from = i + h.byte_len() }
+            None => { problems.push("{name}: want the text `{h}` after the texts before it") }
+        }
+    }
+    if out.contains("annotate the binding") { problems.push("{name}: want no help that annotates the binding") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
 fn expect_where_help(name: Str, src: Str, at: Str, says: Str, help: Str) -> Str ! FS.Write, Process.Spawn {
     expect_one_error(name, src, "TraitBoundNotSatisfied", at, says, help)
 }
@@ -130,7 +154,7 @@ test "a where item on a generic head proves a static call whose expected type fi
     ])
 }
 
-test "a later use fixes a generic head the call leaves open" {
+test "a where item fixes a generic head the call leaves open, and a later use agrees with it" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let later = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let c = Cfg.load(self.v)\n let a: List[T] = c.a\n c.name } }\n"
     // The item at `Cfg[Int]` proves the call once a later use fixes the head there.
@@ -163,7 +187,7 @@ test "a call a where item on a generic head proves runs through the impl it name
     ])
 }
 
-test "the expected type of a receiver or of a result that is not Self does not fix a generic head" {
+test "a where item fixes a generic head that the expected type of a receiver or of a result that is not Self leaves open" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let to_int = "trait Rs \{ fn rs(self) -> Cfg[Int] }\nimpl[A] Rs for Cfg[A] \{ fn rs(self) -> Cfg[Int] \{ Cfg \{ name: self.name, a: [] } } }\n"
     // The `Cfg[Int]` expected of `.rs()` says nothing of the head of `Cfg.load`.
@@ -171,10 +195,9 @@ test "the expected type of a receiver or of a result that is not Self does not f
     let load_int = "trait Load[S] \{ fn load(s: S) -> Cfg[Int] }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n"
     // The expected type meets the trait function's result, which is not `Self`.
     let ret = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ let x: Cfg[Int] = Cfg.load(self.v)\n x.name } }\n"
-    let says = "type parameter `A` of `Cfg` is unbound at this call and nothing supplies it"
     report([
-        expect_one_error("generic_head_hint_not_receiver", "{LOAD_SRC}{recv}{to_int}{MAIN_X}", "CannotInferType", "5:83", says, ""),
-        expect_one_error("generic_head_hint_meets_result", "{load_int}{ret}{MAIN_X}", "CannotInferType", "5:83", says, ""),
+        expect_checks("generic_head_hint_not_receiver", "{LOAD_SRC}{recv}{to_int}{MAIN_X}"),
+        expect_checks("generic_head_hint_meets_result", "{load_int}{ret}{MAIN_X}"),
     ])
 }
 
@@ -197,12 +220,17 @@ test "a where item on a builtin generic head proves a method call on it" {
     report([expect_runs("builtin_head_where_receiver", "{src}{body}{main}", "m2")])
 }
 
+// The item fits the argument, so it is a candidate, and the annotation removes it: E0300 at
+// the call (sections/03_types.md §3.6 *The expected type fits no candidate*).
 test "a where item at other type arguments of the head does not prove the call" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let hinted = "impl[T] Sh for W[T] where Cfg[Int]: Load[T] \{ fn n(self) -> Str \{ let c: Cfg[T] = Cfg.load(self.v)\n c.name } }\n"
-    let says = "`Cfg.load` needs `impl Load[T] for Cfg[T]`, and no impl of it holds for every type"
-    let help = "write `where Cfg[T]: Load[T]` on the impl"
-    report([expect_where_help("generic_head_where_other_arg", "{LOAD_SRC}{hinted}{MAIN_X}", "5:83", says, help)])
+    report([expect_call_type_error("generic_head_where_other_arg", "{LOAD_SRC}{hinted}{MAIN_X}", "5:83", [
+        "expected Cfg[T], got Cfg[Int]",
+        "expected because of this",
+        "note: the `where` item `Cfg[Int]: Load[T]` at line 5 gives Cfg[Int]",
+        "help: change the annotation to `Cfg[Int]`",
+    ])])
 }
 
 test "a static call on a generic head with no where item names the call's types and the where item" {
@@ -218,9 +246,9 @@ test "a static call on a generic head with no where item names the call's types 
     ])
 }
 
-// The impl the call owes depends on the head's argument, so the argument is reported, and no
-// head is guessed for an E0306. A `where` item is not a source of the argument.
-test "a static call on a generic head that nothing fixes is under-determined" {
+// The impl the call owes depends on the head's argument. The one `where` item that fits fixes
+// it; with none, or with two that give different types, the call is under-determined.
+test "a static call on a generic head is fixed by the one where item that fits" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let bare = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
     // Two items that both fit fix nothing.
@@ -228,9 +256,9 @@ test "a static call on a generic head that nothing fixes is under-determined" {
     let one = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{ Cfg.load(self.v).name } }\n"
     let says = "type parameter `A` of `Cfg` is unbound at this call and nothing supplies it"
     report([
-        expect_one_error("generic_head_open_one_where", "{LOAD_SRC}{one}{MAIN_X}", "CannotInferType", "5:65", says, "give the result a type annotation"),
+        expect_checks("generic_head_open_one_where", "{LOAD_SRC}{one}{MAIN_X}"),
         expect_one_error("generic_head_open_no_where", "{LOAD_SRC}{bare}{MAIN_X}", "CannotInferType", "5:43", says, "give the result a type annotation"),
-        expect_one_error("generic_head_open_two_where", "{LOAD_SRC}{two}{MAIN_X}", "CannotInferType", "5:84", says, "give the result a type annotation"),
+        expect_one_error("generic_head_open_two_where", "{LOAD_SRC}{two}{MAIN_X}", "CannotInferType", "5:84", "2 candidates fit and give different types", "use an impl-qualified call to choose one"),
     ])
 }
 
@@ -290,25 +318,25 @@ test "a call of a trait with no type parameters that no where item at the head s
     ])
 }
 
-test "a call of a trait with no type parameters on a generic head that nothing fixes is under-determined" {
+test "a call of a trait with no type parameters on a generic head is fixed by the one where item that fits" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let one = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ Cfg.mk(\"a\").name } }\n"
     let bare = "impl[T] Sh for W[T] \{ fn n(self) -> Str \{ Cfg.mk(\"a\").name } }\n"
     let says = "type parameter `A` of `Cfg` is unbound at this call and nothing supplies it"
     report([
-        expect_one_error("argless_open_one_where", "{NM_SRC}{one}{MAIN_X}", "CannotInferType", "6:60", says, "give the result a type annotation"),
+        expect_checks("argless_open_one_where", "{NM_SRC}{one}{MAIN_X}"),
         expect_one_error("argless_open_no_where", "{NM_SRC}{bare}{MAIN_X}", "CannotInferType", "6:43", says, "give the result a type annotation"),
     ])
 }
 
-test "a later use fixes a generic head whose trait arguments hold no type parameter" {
+test "a later use does not change the generic head that a where item fixed" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let lit = "impl[T] Sh for W[T] where Cfg[T]: Load[Int] \{ fn n(self) -> Str \{ let c = Cfg.load(5)\n let a: List[T] = c.a\n c.name } }\n"
-    // Fixed at `Cfg[Int]`, the call owes `impl Mk for Cfg[Int]`, and `Cfg` has no impl of `Mk`.
+    // The where item fixes `Cfg[T]` at the call, so the later `List[Int]` contradicts it.
     let at_int = "impl[T] Sh for W[T] where Cfg[T]: Mk \{ fn n(self) -> Str \{ let c = Cfg.mk(\"a\")\n let a: List[Int] = c.a\n c.name } }\n"
     report([
         expect_runs("generic_head_where_later_use_literal", "{LOAD_SRC}{lit}{MAIN_X}", "x"),
-        expect_one_error("argless_where_later_use_at_int", "{NM_SRC}{at_int}{MAIN_X}", "UnresolvedMethod", "6:72", "no member `mk` on type `Cfg`", ""),
+        expect_one_error("argless_where_later_use_at_int", "{NM_SRC}{at_int}{MAIN_X}", "TypeError", "7:2", "`c` is Cfg[T] because the `where` item `Cfg[T]: Mk` at line 6 is the one candidate at `Cfg.mk` on line 6", ""),
     ])
 }
 
@@ -324,8 +352,18 @@ test "a generic head that settles at a type with no impl of the trait gives one 
     report([
         expect_one_error("argless_settled_let", "{NM_SRC}{let_at}{MAIN_X}", "UnresolvedMethod", "6:65", "no member `mk` on type `Cfg`", ""),
         expect_one_error("argless_settled_arg", "{NM_SRC}{g}{arg_at}{MAIN_X}", "UnresolvedMethod", "7:68", "no member `mk` on type `Cfg`", ""),
-        expect_one_error("literal_settled_let", "{LOAD_SRC}{lit_let}{MAIN_X}", "UnresolvedMethod", "5:89", "no member `load` on type `Cfg`", ""),
-        expect_one_error("literal_settled_arg", "{LOAD_SRC}{g}{lit_arg}{MAIN_X}", "UnresolvedMethod", "6:73", "no member `load` on type `Cfg`", ""),
+        // A `where` item at `Cfg[T]` is a candidate the expected type removes: E0300 at the call.
+        expect_call_type_error("literal_settled_let", "{LOAD_SRC}{lit_let}{MAIN_X}", "5:85", [
+            "expected Cfg[Int], got Cfg[T]",
+            "expected because of this",
+            "note: the `where` item `Cfg[T]: Load[Int]` at line 5 gives Cfg[T]",
+            "help: change the annotation to `Cfg[T]`",
+        ]),
+        expect_call_type_error("literal_settled_arg", "{LOAD_SRC}{g}{lit_arg}{MAIN_X}", "6:69", [
+            "expected Cfg[Int], got Cfg[T]",
+            "expected because of this",
+            "note: the `where` item `Cfg[T]: Load[Int]` at line 6 gives Cfg[T]",
+        ]),
     ])
 }
 
@@ -491,10 +529,7 @@ test "the type an enclosing expression expects does not fix the trait argument o
     ])
 }
 
-test.failing(
-    "a where item alone fixes the trait argument of a receiver or trait-qualified call",
-    reason: "an open trait argument still needs the call's own expected type",
-) {
+test "a where item alone fixes the trait argument of a receiver or trait-qualified call" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let bare_recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s = self.c.get()\n self.c.name } }\n"
     let bare_qual = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s = Get.get(self.c)\n self.c.name } }\n"
@@ -507,18 +542,56 @@ test.failing(
     ])
 }
 
-// The where item fixes `R` as T, so an expected Int does not fit: E0300 at the call, with a
-// note that names the call and the where item (sections/03_types.md §3.6).
-test.failing(
-    "an expected type that the where item does not fix is a type error with a note at the call",
-    reason: "the expected type still picks the trait argument, so the call is a bound error",
-) {
+// The where item fixes `R` as T, so an expected Int removes the one candidate: E0300 at the call,
+// with a label at the annotation and a note that names the where item (sections/03_types.md §3.6
+// *The expected type fits no candidate*).
+test "an expected type that the where item does not give is E0300 at the call with a note" {
     let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
     let recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s: Int = self.c.get()\n \"\{s}\" } }\n"
     let qual = "impl[T] Sh for H[T] where Cfg[T]: Get[T] \{ fn n(self) -> Str \{ let s: Int = Get.get(self.c)\n \"\{s}\" } }\n"
+    let has = [
+        "expected Int, got T",
+        "expected because of this",
+        "note: the `where` item `Cfg[T]: Get[T]` at line 5 gives T",
+        "help: change the annotation to `T`",
+        "help: if the impl should also give Int, write `where Cfg[T]: Get[Int]`; every user of the impl must then meet it",
+    ]
     report([
-        expect_one_error("get_where_receiver_other_hint", "{GET_SRC}{recv}{MAIN_X}", "TypeError", "5:77", "note:", ""),
-        expect_one_error("get_where_qualified_other_hint", "{GET_SRC}{qual}{MAIN_X}", "TypeError", "5:77", "`Cfg[T]: Get[T]`", ""),
+        expect_call_type_error("get_where_receiver_other_hint", "{GET_SRC}{recv}{MAIN_X}", "5:77", has),
+        expect_call_type_error("get_where_qualified_other_hint", "{GET_SRC}{qual}{MAIN_X}", "5:77", has),
+    ])
+}
+
+// Two where items fit the receiver, and the expected Int removes both.
+test "an expected type that removes two where items is one E0300 at the call with a note for each" {
+    let _ = sh("mkdir -p {DIR}")
+    let recv = "impl[T] Sh for H[T] where Cfg[T]: Get[T], Cfg[T]: Get[Str] \{ fn n(self) -> Str \{ let s: Int = self.c.get()\n \"\{s}\" } }\n"
+    report([
+        expect_call_type_error("get_two_where_items_other_hint", "{GET_SRC}{recv}{MAIN_X}", "5:95", [
+            "expected Int, and no candidate gives Int",
+            "expected because of this",
+            "note: the `where` item `Cfg[T]: Get[T]` at line 5 gives T",
+            "note: the `where` item `Cfg[T]: Get[Str]` at line 5 gives Str",
+            "help: change the annotation to `T` or `Str`",
+            "help: if the impl should also give Int, write `where Cfg[T]: Get[Int]`; every user of the impl must then meet it",
+        ]),
+    ])
+}
+
+// Stage 1 comes before stage 2: an argument that fits no candidate is E0306, and once it fits,
+// the expected type that the where item does not give is E0300 at the same call.
+test "a static call whose argument fits and whose expected type does not is E0300 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let arg = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{\n        let d: Cfg[Str] = Cfg.load(1)\n        d.name\n    }\n}\n"
+    let hint = "impl[T] Sh for W[T] where Cfg[T]: Load[T] \{ fn n(self) -> Str \{\n        let e: Cfg[Str] = Cfg.load(self.v)\n        e.name\n    }\n}\n"
+    report([
+        expect_one_error("static_where_arg_fits_no_candidate", "{LOAD_SRC}{arg}{MAIN_X}", "TraitBoundNotSatisfied", "6:27", "`Cfg.load`", ""),
+        expect_call_type_error("static_where_other_hint", "{LOAD_SRC}{hint}{MAIN_X}", "6:27", [
+            "expected Cfg[Str], got Cfg[T]",
+            "expected because of this",
+            "note: the `where` item `Cfg[T]: Load[T]` at line 5 gives Cfg[T]",
+            "help: change the annotation to `Cfg[T]`",
+        ]),
     ])
 }
 

@@ -1,0 +1,656 @@
+// In a generic body, a `where` item and a bound on a binder are candidates for a trait call, with
+// the same rank as a global impl (sections/03_types.md §3.6 *A Bound Fixes the Types of a Call*).
+// One candidate that fits fixes the open type arguments of the call. Candidates that fit and give
+// different types are E0301 at the call; the expected type of the call picks one, and a later use
+// never does. An expected type that no candidate gives is E0300 at the call. A `where` item and
+// an impl that give the same types count as one candidate.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_bound_fixes_the_types_of_a_call"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    compile_test_helpers.blink_in_dir(DIR, args)
+}
+
+fn check_out(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    blink_in_dir("check {name}.bl")
+}
+
+// `name`.bl is refused with exactly one error, `code`, at `at`, and its output holds each of
+// `has`.
+fn expect_one_error(name: Str, src: Str, code: Str, at: Str, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let r = check_out(name, src)
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[{code}]") { problems.push("{name}: want error[{code}]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    for h in has {
+        if !out.contains(h) { problems.push("{name}: want the text `{h}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// Exactly the errors `want`, each a code with its line and column, such as "TypeError 3:25".
+fn expect_errors_at(name: Str, src: Str, want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let r = check_out(name, src)
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if out.split("error[").len() != want.len() + 1 { problems.push("{name}: want exactly {want.len()} errors") }
+    for w in want {
+        let parts = w.split(" ")
+        let code = parts.get(0).unwrap()
+        let at = parts.get(1).unwrap()
+        let mut found = false
+        for e in out.split("error[") {
+            if e.starts_with("{code}]") && e.contains("{name}.bl:{at}\n") { found = true }
+        }
+        if !found { problems.push("{name}: want error[{code}] at {at}") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// The E0301 of two candidates that fit: one error at the call, a note for each candidate, the
+// note that a later use does not choose, and the help.
+fn expect_tie(name: Str, src: Str, at: Str, candidates: List[Str], help: Str) -> Str ! FS.Write, Process.Spawn {
+    let mut has: List[Str] = ["a later use does not choose", "help: {help}"]
+    for c in candidates { has.push("note: {c}") }
+    expect_one_error(name, src, "CannotInferType", at, has)
+}
+
+// `name`.bl is refused with exactly one E0300, at the call at `at`. Its output holds each of
+// `has` in order, none of `lacks`, and no help that annotates the binding.
+fn expect_call_type_error(name: Str, src: Str, at: Str, has: List[Str], lacks: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let r = check_out(name, src)
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if !out.contains("error[TypeError]") { problems.push("{name}: want error[TypeError]") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("{name}.bl:{at}\n") { problems.push("{name}: want the error at {at}") }
+    let mut from = 0
+    for h in has {
+        match out.byte_index_of(h, from) {
+            Some(i) => { from = i + h.byte_len() }
+            None => { problems.push("{name}: want the text `{h}` after the texts before it") }
+        }
+    }
+    for l in lacks {
+        if out.contains(l) { problems.push("{name}: want no text `{l}`") }
+    }
+    if out.contains(ANNOTATE) { problems.push("{name}: want no help that annotates the binding") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn expect_checks(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_out(name, src)
+    if r.end != ChildEnd.Exited(0) { return "{name}: want exit 0, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("run {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// Four lines, then a blank line, so the first item after it is on line 6.
+let LOAD_SRC = "trait Load[S] \{ fn load(s: S) -> Self }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\n\n"
+let MAIN = "\nfn main() \{ }\n"
+let ANNOTATE = "annotate the binding that receives the result with the type it should have"
+
+test "one where item fixes the open type argument of a call through a type head" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "{LOAD_SRC}impl[T] Sh for W[T] where Cfg[T]: Load[T] \{\n    fn n(self) -> Str \{ Cfg.load(self.v).name }\n}\n{MAIN}"
+    report([expect_checks("one_where_item_fixes_the_head", src)])
+}
+
+test "two where items that fit a call with no expected type are one E0301 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let body = "impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] \{\n    fn n(self) -> Str \{\n        let c = Cfg.load(self.v)\n        let d: Cfg[T] = Cfg.load(self.v)\n        d.name\n    }\n}\n"
+    let later = "impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] \{\n    fn n(self) -> Str \{\n        let c = Cfg.load(self.v)\n        let a: List[T] = c.a\n        c.name\n    }\n}\n"
+    let no_let = "impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] \{\n    fn n(self) -> Str \{ Cfg.load(self.v).name }\n}\n"
+    let cands = ["the `where` item `Cfg[T]: Load[T]` at line 6 fits", "the `where` item `Cfg[Int]: Load[T]` at line 6 fits"]
+    report([
+        expect_tie("two_where_items_tie", "{LOAD_SRC}{body}{MAIN}", "8:17", cands, ANNOTATE),
+        expect_tie("two_where_items_a_later_use_does_not_pick", "{LOAD_SRC}{later}{MAIN}", "8:17", cands, ANNOTATE),
+        expect_tie("two_where_items_tie_with_no_let", "{LOAD_SRC}{no_let}{MAIN}", "7:25", cands, "use an impl-qualified call to choose one: `(Load[T] for Cfg[T]).load(s)` or `(Load[T] for Cfg[Int]).load(s)`"),
+    ])
+}
+
+test "the expected type of the call picks one of two where items" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "{LOAD_SRC}impl[T] Sh for W[T] where Cfg[T]: Load[T], Cfg[Int]: Load[T] \{\n    fn n(self) -> Str \{\n        let d: Cfg[T] = Cfg.load(self.v)\n        let e: Cfg[Int] = Cfg.load(self.v)\n        let a: List[Int] = e.a\n        d.name\n    }\n}\n{MAIN}"
+    report([expect_checks("the_annotation_picks_a_where_item", src)])
+}
+
+test "a where item and a global impl that give the same types are one candidate" {
+    let _ = sh("mkdir -p {DIR}")
+    let impl_a = "impl[A] Load[A] for Cfg[A] \{ fn load(s: A) -> Cfg[A] \{ Cfg \{ name: \"g\", a: [s] } } }\n"
+    let src = "{LOAD_SRC}{impl_a}impl[T] Sh for W[T] where Cfg[T]: Load[T] \{\n    fn n(self) -> Str \{ Cfg.load(self.v).name }\n}\nfn main() \{ io.println(W \{ v: 3 }.n()) }\n"
+    report([expect_runs("a_where_item_and_an_impl_agree", src, "g")])
+}
+
+test "a where item and a global impl that give different types are E0301, and the expected type picks" {
+    let _ = sh("mkdir -p {DIR}")
+    let impl_a = "impl[A] Load[A] for Cfg[A] \{ fn load(s: A) -> Cfg[A] \{ Cfg \{ name: \"g\", a: [s] } } }\n"
+    let src = "{LOAD_SRC}{impl_a}impl[T] Sh for W[T] where Cfg[Str]: Load[T] \{\n    fn n(self) -> Str \{\n        let x = Cfg.load(self.v)\n        let c: Cfg[Str] = Cfg.load(self.v)\n        c.name\n    }\n}\n{MAIN}"
+    report([expect_tie("a_where_item_and_an_impl_differ", src, "9:17", ["`impl Load[A] for Cfg[A]` at line 6 fits", "the `where` item `Cfg[Str]: Load[T]` at line 7 fits"], ANNOTATE)])
+}
+
+test "one where item fixes the type, and a later line that needs another type is E0300 with a note" {
+    let _ = sh("mkdir -p {DIR}")
+    let name = "a_later_line_contradicts_the_fixed_type"
+    let src = "{LOAD_SRC}impl[T] Sh for W[T] where Cfg[Int]: Load[T] \{\n    fn n(self) -> Str \{\n        let c = Cfg.load(self.v)\n        let a: List[T] = c.a\n        c.name\n    }\n}\n{MAIN}"
+    let r = check_out(name, src)
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if out.split("error[").len() != 2 { problems.push("{name}: want exactly one error") }
+    if !out.contains("error[TypeError]") { problems.push("{name}: want error[TypeError]") }
+    if !out.contains("{name}.bl:9:") { problems.push("{name}: want the error on line 9") }
+    if !out.contains("note: `c` is Cfg[Int] because the `where` item `Cfg[Int]: Load[T]` at line 6 is the one candidate at `Cfg.load` on line 8") { problems.push("{name}: want the note that names the call and the candidate") }
+    if problems.len() > 0 { problems.push(out) }
+    report(problems)
+}
+
+test "a where item fixes the type of a receiver call and a trait-qualified call" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "{LOAD_SRC}trait Get[R] \{ fn get(self) -> R }\ntype H[T] \{ c: Cfg[T] }\nimpl[T] Sh for H[T] where Cfg[T]: Get[T] \{\n    fn n(self) -> Str \{\n        let s = self.c.get()\n        let t = Get.get(self.c)\n        let u: List[T] = [s, t]\n        self.c.name\n    }\n}\n{MAIN}"
+    report([expect_checks("a_where_item_fixes_a_receiver_call", src)])
+}
+
+test "one bound on a binder fixes the open type argument of a call" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Conv[X] \{ fn conv(self) -> X }\nfn f[T: Conv[U], U: Display](a: T) -> Str \{\n    let u = a.conv()\n    let v = Conv.conv(a)\n    \"\{u}\{v}\"\n}\n{MAIN}"
+    report([expect_checks("one_bound_fixes_the_call", src)])
+}
+
+test "two bounds that fit a call with no expected type are one E0301, and the expected type picks" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Conv[X] \{ fn conv(self) -> X }\nfn g[T: Conv[Int] + Conv[Str]](a: T) -> Str \{\n    let x = a.conv()\n    let y: Str = a.conv()\n    y\n}\n{MAIN}"
+    let picked = "trait Conv[X] \{ fn conv(self) -> X }\nfn g[T: Conv[Int] + Conv[Str]](a: T) -> Str \{\n    let n: Int = a.conv()\n    let y: Str = Conv.conv(a)\n    \"\{n}\{y}\"\n}\n{MAIN}"
+    report([
+        expect_tie("two_bounds_tie", src, "3:13", ["the bound `T: Conv[Int]` at line 2 fits", "the bound `T: Conv[Str]` at line 2 fits"], ANNOTATE),
+        expect_checks("the_annotation_picks_a_bound", picked),
+    ])
+}
+
+test "two bounds of one generic trait that the argument tells apart are not ambiguous" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "fn w[T: From[U8] + From[U16]](b: U8, c: U16) -> List[T] \{ [T.from(b), T.from(c)] }\n{MAIN}"
+    report([expect_checks("the_argument_picks_a_from_bound", src)])
+}
+
+test "two bounds of one generic trait that the call cannot tell apart are E0301" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Mk[X] \{ fn mk() -> Self }\nfn w[T: Mk[U8] + Mk[U16]]() -> T \{ T.mk() }\n{MAIN}"
+    report([expect_one_error("two_bounds_no_argument_tie", src, "CannotInferType", "2:36", ["note: the bound `T: Mk[U8]` at line 2 fits", "note: the bound `T: Mk[U16]` at line 2 fits"])])
+}
+
+// A literal checked against the open trait argument makes it `Int` (§3.2), which fits neither
+// candidate.
+test "a literal argument that fits no candidate is E0306 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let bound = "fn w[T: From[U8] + From[U16]]() -> T \{ T.from(1) }\n{MAIN}"
+    let cv = "trait Cv[S] \{ fn cv(s: S) -> Self }\ntype P \{ n: Int }\nimpl Cv[U8] for P \{ fn cv(_s: U8) -> P \{ P \{ n: 1 } } }\nimpl Cv[U16] for P \{ fn cv(_s: U16) -> P \{ P \{ n: 2 } } }\n"
+    let impls = "{cv}fn main() \{\n    let p = P.cv(1)\n    io.println(\"\{p.n}\")\n}\n"
+    report([
+        expect_one_error("literal_fits_no_bound", bound, "TraitBoundNotSatisfied", "1:40", [
+            "`T.from` needs `impl From[Int] for T`, and no candidate fits",
+            "note: the bound `T: From[U8]` at line 1 does not fit",
+            "note: the bound `T: From[U16]` at line 1 does not fit",
+            "help: use an impl-qualified call to choose one: `(From[U8] for T).from(value)` or `(From[U16] for T).from(value)`",
+        ]),
+        expect_one_error("literal_fits_no_impl", impls, "TraitBoundNotSatisfied", "6:13", [
+            "`P.cv` needs `impl Cv[Int] for P`, and no candidate fits",
+            "note: `impl Cv[U8] for P` at line 3 does not fit",
+            "note: `impl Cv[U16] for P` at line 4 does not fit",
+            "help: use an impl-qualified call to choose one: `(Cv[U8] for P).cv(s)` or `(Cv[U16] for P).cv(s)`",
+        ]),
+    ])
+}
+
+test "two global impls of one trait for one type are E0301 at a call with no expected type" {
+    let _ = sh("mkdir -p {DIR}")
+    let two = "trait Conv[T] \{ fn conv(self) -> T }\ntype Foo \{ n: Int }\nimpl Conv[Int] for Foo \{ fn conv(self) -> Int \{ self.n } }\nimpl Conv[Str] for Foo \{ fn conv(self) -> Str \{ \"s\" } }\n"
+    let recv = "{two}fn main() \{\n    let a = Foo \{ n: 1 }.conv()\n    let b = Conv.conv(Foo \{ n: 1 })\n    io.println(\"\{a}\{b}\")\n}\n"
+    let picked = "{two}fn main() \{\n    let a: Int = Foo \{ n: 1 }.conv()\n    let b: Str = Conv.conv(Foo \{ n: 1 })\n    io.println(\"\{a}\{b}\")\n}\n"
+    let r = check_out("two_global_impls_tie", recv)
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    if out.split("error[CannotInferType]").len() != 3 { problems.push("two_global_impls_tie: want two error[CannotInferType]\n{out}") }
+    if out.contains("error[AmbiguousMethodCall]") { problems.push("two_global_impls_tie: want no error[AmbiguousMethodCall]\n{out}") }
+    if !out.contains("two_global_impls_tie.bl:6:13\n") || !out.contains("two_global_impls_tie.bl:7:13\n") { problems.push("two_global_impls_tie: want the errors at 6:13 and 7:13\n{out}") }
+    problems.push(expect_runs("two_global_impls_annotation_picks", picked, "1s"))
+    report(problems)
+}
+
+// The global impl fits at any `A`, and the `where` item fits at `A = T`: two fits that give
+// different types are E0301 at the call.
+test.failing(
+    "a where item and a global impl whose receiver binder the call leaves open are E0301",
+    reason: "an impl with a binder only in the trait arguments is refused as PolyImplUnsupported",
+) {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Load2[S] \{ fn load2(s: S) -> Self }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\nimpl[A, X] Load2[X] for Cfg[A] \{ fn load2(s: X) -> Cfg[A] \{ Cfg \{ name: \"g\", a: [] } } }\nimpl[T] Sh for W[T] where Cfg[T]: Load2[T] \{\n    fn n(self) -> Str \{ Cfg.load2(self.v).name }\n}\n{MAIN}"
+    report([expect_one_error("where_item_and_open_global_impl_tie", src, "CannotInferType", "7:25", [])])
+}
+
+// The expected type removes each candidate that does not give it (sections/03_types.md §3.6
+// *The expected type fits no candidate*): E0300 at the call, a label at the written type, one
+// note for each candidate, and the help that changes the written type first.
+test "a return type that the one bound does not give is E0300 at the call with a bound help" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Conv[X] \{ fn conv(self) -> X }\nfn one[T: Conv[Int]](a: T) -> Str \{\n    a.conv()\n}\n{MAIN}"
+    report([expect_call_type_error("the_return_type_fits_no_bound", src, "3:5", [
+        "expected Str, got Int",
+        "expected because of this",
+        "note: the bound `T: Conv[Int]` at line 2 gives Int",
+        "help: change the return type to `Int`",
+        "help: if `T` should also give Str, write the bound `T: Conv[Str]`; every caller of `one` must then meet it",
+    ], [])])
+}
+
+test "an annotation that removes two bounds is E0300 at the call, not E0522" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Conv[X] \{ fn conv(self) -> X }\nfn two[T: Conv[Int] + Conv[Str]](a: T) -> Str \{\n    let y: Bool = a.conv()\n    \"x\"\n}\n{MAIN}"
+    report([expect_call_type_error("the_annotation_removes_two_bounds", src, "3:19", [
+        "expected Bool, and no candidate gives Bool",
+        "expected because of this",
+        "note: the bound `T: Conv[Int]` at line 2 gives Int",
+        "note: the bound `T: Conv[Str]` at line 2 gives Str",
+        "help: change the annotation to `Int` or `Str`",
+        "help: if `T` should also give Bool, write the bound `T: Conv[Bool]`; every caller of `two` must then meet it",
+    ], ["AmbiguousMethodCall"])])
+}
+
+test "an annotation that the one global impl does not give is E0300 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let head = "trait Get[R] \{ fn get(self) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\nimpl[A] Get[A] for Cfg[A] \{ fn get(self) -> A \{ self.a.get(0).unwrap() } }\nfn take(i: Str) -> Str \{ i }\nfn main() \{\n    let c = Cfg \{ name: \"x\", a: [1] }\n"
+    let has = ["expected Str, got Int", "expected because of this", "note: `impl Get[A] for Cfg[A]` gives Int"]
+    let let_has = ["expected Str, got Int", "expected because of this", "note: `impl Get[A] for Cfg[A]` gives Int", "help: change the annotation to `Int`"]
+    let lacks = ["every user of the impl", "every caller of"]
+    report([
+        expect_call_type_error("the_annotation_fits_no_global_impl", "{head}    let s: Str = c.get()\n}\n", "7:18", let_has, lacks),
+        expect_call_type_error("the_parameter_type_fits_no_global_impl", "{head}    let t = take(c.get())\n}\n", "7:18", has, lacks),
+    ])
+}
+
+test "an annotation that removes two global impls is E0300 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let two = "trait Conv[T] \{ fn conv(self) -> T }\ntype Foo \{ n: Int }\nimpl Conv[Int] for Foo \{ fn conv(self) -> Int \{ self.n } }\nimpl Conv[Str] for Foo \{ fn conv(self) -> Str \{ \"s\" } }\n"
+    let src = "{two}fn main() \{\n    let s: Bool = Foo \{ n: 1 }.conv()\n}\n"
+    report([expect_call_type_error("the_annotation_removes_two_global_impls", src, "6:19", [
+        "expected Bool, and no candidate gives Bool",
+        "expected because of this",
+        "note: `impl Conv[Int] for Foo` gives Int",
+        "note: `impl Conv[Str] for Foo` gives Str",
+        "help: change the annotation to `Int` or `Str`",
+    ], ["AmbiguousMethodCall", "every user of the impl"])])
+}
+
+// `Self` in a trait's default body has no written bound for a note to name, so the call keeps
+// the plain mismatch of its argument.
+test "a call on self in a trait default body that the place does not take keeps the plain mismatch" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Load[S] \{ fn load(s: S) -> Self }\ntype Cfg \{ name: Str }\nimpl Load[Int] for Cfg \{ fn load(s: Int) -> Cfg \{ Cfg \{ name: \"i\" } } }\ntrait Tr[A] \{ fn get(self) -> A\n fn d(self) -> Cfg \{ Cfg.load(self.get()) } }\n{MAIN}"
+    report([expect_one_error("self_in_a_trait_default_body", src, "TypeError", "5:31", ["argument 1 of `Cfg.load` expects Int, got A"])])
+}
+
+test "an annotation that no matching From impl gives is E0300 at the conversion call" {
+    let _ = sh("mkdir -p {DIR}")
+    let box = "type Box[T] \{ v: List[T] }\nimpl[T] From[List[T]] for Box[T] \{ fn from(x: List[T]) -> Box[T] \{ Box \{ v: x } } }\nimpl[T] From[List[List[T]]] for Box[T] \{ fn from(x: List[List[T]]) -> Box[T] \{ Box \{ v: x.flat_map(fn(e) \{ e }) } } }\n"
+    let lacks = ["CannotInferType", "declared type"]
+    report([
+        expect_call_type_error("two_from_impls_match_and_neither_gives_the_annotation", "{box}fn main() \{\n    let i: Box[Str] = Box.from([[1, 2], [3]])\n}\n", "5:23", [
+            "expected Box[Str], and no candidate gives Box[Str]",
+            "expected because of this",
+            "note: `impl From[List[T]] for Box[T]` gives Box[List[Int]]",
+            "note: `impl From[List[List[T]]] for Box[T]` gives Box[Int]",
+            "help: change the annotation to `Box[List[Int]]` or `Box[Int]`",
+        ], lacks),
+        expect_call_type_error("one_from_impl_matches_and_does_not_give_the_annotation", "{box}fn main() \{\n    let j: Box[Str] = Box.from([1, 2])\n}\n", "5:23", [
+            "expected Box[Str], got Box[Int]",
+            "expected because of this",
+            "note: `impl From[List[T]] for Box[T]` gives Box[Int]",
+            "help: change the annotation to `Box[Int]`",
+        ], lacks),
+    ])
+}
+
+// Each form of a trait call weighs its candidates by the one rule, with one candidate as with
+// two: a call through a type head and a trait-qualified call give the E0300 that a receiver
+// call gives.
+test "a call through a type head or a trait-qualified call that the one candidate does not fit is E0300 at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let mk = "trait Mk[X] \{ fn mk() -> X }\n"
+    let conv = "trait Conv[X] \{ fn conv(self) -> X }\n"
+    let foo = "{mk}type Foo \{ n: Int }\nimpl Mk[Int] for Foo \{ fn mk() -> Int \{ 1 } }\n"
+    let cfg = "trait Get[R] \{ fn get(self) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\nimpl[A] Get[A] for Cfg[A] \{ fn get(self) -> A \{ self.a.get(0).unwrap() } }\n"
+    let impl_lacks = ["every user of the impl", "every caller of", "declared type"]
+    report([
+        expect_call_type_error("one_bound_through_a_type_head", "{mk}fn f[T: Mk[Str]](_a: T) -> Int \{\n    let s: Int = T.mk()\n    s\n}\n{MAIN}", "3:18", [
+            "expected Int, got Str",
+            "expected because of this",
+            "note: the bound `T: Mk[Str]` at line 2 gives Str",
+            "help: change the annotation to `Str`",
+            "help: if `T` should also give Int, write the bound `T: Mk[Int]`; every caller of `f` must then meet it",
+        ], ["declared type"]),
+        expect_call_type_error("one_bound_through_a_type_head_at_a_return", "{mk}fn f[T: Mk[Str]](_a: T) -> Int \{\n    T.mk()\n}\n{MAIN}", "3:5", [
+            "expected Int, got Str",
+            "expected because of this",
+            "note: the bound `T: Mk[Str]` at line 2 gives Str",
+            "help: change the return type to `Str`",
+        ], ["return value type"]),
+        expect_call_type_error("one_bound_through_a_trait_qualified_call", "{conv}fn f[T: Conv[Str]](a: T) -> Int \{\n    let s: Int = Conv.conv(a)\n    s\n}\n{MAIN}", "3:18", [
+            "expected Int, got Str",
+            "expected because of this",
+            "note: the bound `T: Conv[Str]` at line 2 gives Str",
+            "help: change the annotation to `Str`",
+            "help: if `T` should also give Int, write the bound `T: Conv[Int]`; every caller of `f` must then meet it",
+        ], ["declared type"]),
+        expect_call_type_error("one_impl_through_a_type_head", "{foo}fn main() \{\n    let s: Bool = Foo.mk()\n}\n", "5:19", [
+            "expected Bool, got Int",
+            "expected because of this",
+            "note: `impl Mk[Int] for Foo` gives Int",
+            "help: change the annotation to `Int`",
+        ], impl_lacks),
+        expect_call_type_error("one_impl_through_a_trait_qualified_call", "{cfg}fn main() \{\n    let c = Cfg \{ name: \"x\", a: [1] }\n    let s: Str = Get.get(c)\n}\n", "6:18", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], impl_lacks),
+        expect_call_type_error("one_impl_through_a_trait_qualified_call_on_a_field", "{cfg}type H \{ c: Cfg[Int] }\nfn m(h: H) -> Str \{\n    let s: Str = Get.get(h.c)\n    s\n}\n{MAIN}", "6:18", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], impl_lacks),
+    ])
+}
+
+// One candidate is the signature of the call: an argument that fails it is the usual argument
+// error, with or without an expected type. It is not E0306, and the expected type adds no E0300.
+test "an argument that the one bound does not fit is the usual argument error" {
+    let _ = sh("mkdir -p {DIR}")
+    let put = "trait Put[S, R] \{ fn put(self, s: S) -> R }\nfn f[T: Put[Str, Str]](a: T) -> Str \{\n"
+    report([
+        expect_errors_at("one_bound_argument_fits_no_candidate", "{put}    let _d: Int = a.put(1)\n    \"x\"\n}\n{MAIN}", ["TypeError 3:25", "TypeError 3:5"]),
+        expect_one_error("one_bound_argument_of_a_plain_param_type", "trait Conv[X] \{ fn conv(self, k: Int) -> X }\nfn g[T: Conv[Str]](a: T) -> Str \{\n    let y: Str = a.conv(true)\n    y\n}\n{MAIN}", "TypeError", "3:25", ["expects Int, got Bool"]),
+        expect_errors_at("one_bound_argument_fits_no_candidate_qualified", "{put}    let _e: Int = Put.put(a, 1)\n    \"x\"\n}\n{MAIN}", ["TypeError 3:30", "TypeError 3:5"]),
+        expect_one_error("one_bound_argument_without_an_expected_type", "{put}    a.put(1)\n}\n{MAIN}", "TypeError", "3:11", ["argument 1 of `Put.put` expects Str, got Int"]),
+    ])
+}
+
+// The arguments are checked once per call: a mismatch the weighing finds is the one report,
+// and a call whose arguments failed weighs no candidate.
+test "an argument that fails through two candidates is one error at the call" {
+    let _ = sh("mkdir -p {DIR}")
+    let put = "trait Put[X] \{ fn put(self, i: Int) -> X }\n"
+    let two = "{put}fn g[T: Put[Int] + Put[Str]](a: T) -> Str \{\n"
+    let foo = "{put}type Foo \{ n: Int }\nimpl Put[Int] for Foo \{ fn put(self, _i: Int) -> Int \{ 1 } }\nimpl Put[Str] for Foo \{ fn put(self, _i: Int) -> Str \{ \"s\" } }\n"
+    let conv = "trait Conv[X] \{ fn conv(self, k: Int) -> X }\nfn g[T: Conv[Int] + Conv[Str]](a: T) -> Str \{\n"
+    report([
+        expect_one_error("two_bounds_bad_argument_in_a_let", "{two}    let y: Str = a.put(\"s\")\n    y\n}\n{MAIN}", "TypeError", "3:24", ["argument 1 of `.put` expects Int, got Str"]),
+        expect_one_error("two_bounds_bad_argument_in_an_annotated_let", "{two}    let _z: Str = a.put(true)\n    \"x\"\n}\n{MAIN}", "TypeError", "3:25", ["argument 1 of `.put` expects Int, got Bool"]),
+        expect_one_error("two_bounds_bad_argument_in_a_bare_let", "{two}    let _z = a.put(true)\n    \"x\"\n}\n{MAIN}", "TypeError", "3:20", ["argument 1 of `.put` expects Int, got Bool"]),
+        expect_one_error("two_impls_bad_argument_in_a_let", "{foo}fn main() \{\n    let _a: Int = Foo \{ n: 1 }.put(\"s\")\n}\n", "TypeError", "6:36", ["argument 1 of `.put` expects Int, got Str"]),
+        expect_one_error("two_bounds_bad_argument_in_a_let_of_conv", "{conv}    let y: Str = a.conv(\"no\")\n    y\n}\n{MAIN}", "TypeError", "3:25", ["argument 1 of `.conv` expects Int, got Str"]),
+    ])
+}
+
+// The help that widens a bound names the function that declares it, also from a closure in its
+// body.
+test "the help for a bound in a closure names the enclosing function" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Conv[X] \{ fn conv(self) -> X }\nfn one[T: Conv[Int]](a: T) -> Str \{\n    let f = fn() -> Str \{ a.conv() }\n    f()\n}\n{MAIN}"
+    let two = "trait Conv[X] \{ fn conv(self) -> X }\nfn two[T: Conv[Int] + Conv[Str]](a: T) -> Str \{\n    let _f = fn() -> Bool \{ a.conv() }\n    \"x\"\n}\n{MAIN}"
+    report([
+        expect_call_type_error("bound_in_a_closure", src, "3:27", [
+            "expected Str, got Int",
+            "note: the bound `T: Conv[Int]` at line 2 gives Int",
+            "help: change the return type to `Int`",
+            "help: if `T` should also give Str, write the bound `T: Conv[Str]`; every caller of `one` must then meet it",
+        ], ["`closure`"]),
+        expect_call_type_error("two_bounds_in_a_closure", two, "3:29", [
+            "expected Bool, and no candidate gives Bool",
+            "help: change the return type to `Int` or `Str`",
+            "help: if `T` should also give Bool, write the bound `T: Conv[Bool]`; every caller of `two` must then meet it",
+        ], ["`closure`"]),
+    ])
+}
+
+// A `where` item on a type param of an impl is a `where` item: its note gives its own line, and
+// the help widens it with a `where` item.
+test "a where item on a type param of an impl is named as a where item" {
+    let _ = sh("mkdir -p {DIR}")
+    let head = "trait Conv[X] \{ fn conv(self) -> X }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\nimpl[T] Sh for W[T]\n    where T: Conv[Int] \{\n"
+    let one = "{head}    fn n(self) -> Str \{ self.v.conv() }\n}\n{MAIN}"
+    let two = "trait Conv[X] \{ fn conv(self) -> X }\ntype W[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\nimpl[T] Sh for W[T]\n    where T: Conv[Int], T: Conv[Str] \{\n    fn n(self) -> Str \{\n        let _x = self.v.conv()\n        \"x\"\n    }\n}\n{MAIN}"
+    let bound = "trait Conv[X] \{ fn conv(self) -> X }\ntype V[T] \{ v: T }\ntrait Sh \{ fn n(self) -> Str }\nimpl[T: Conv[Int]] Sh for V[T] \{\n    fn n(self) -> Str \{ self.v.conv() }\n}\n{MAIN}"
+    report([
+        expect_call_type_error("where_item_on_a_type_param", one, "6:25", [
+            "expected Str, got Int",
+            "note: the `where` item `T: Conv[Int]` at line 5 gives Int",
+            "help: change the return type to `Int`",
+            "help: if the impl should also give Str, write `where T: Conv[Str]`; every user of the impl must then meet it",
+        ], ["the bound"]),
+        expect_tie("two_where_items_on_a_type_param", two, "7:18", [
+            "the `where` item `T: Conv[Int]` at line 5 fits",
+            "the `where` item `T: Conv[Str]` at line 5 fits",
+        ], ANNOTATE),
+        expect_call_type_error("bound_on_an_impl_binder", bound, "5:25", [
+            "expected Str, got Int",
+            "note: the bound `T: Conv[Int]` at line 4 gives Int",
+            "help: if `T` should also give Str, write the bound `T: Conv[Str]`; every user of the impl must then meet it",
+        ], ["the `where` item"]),
+    ])
+}
+
+// A closed `where` item (no type param in it) is no candidate: no instance of the impl checks it,
+// so it proves nothing, and the global impl alone answers the call.
+test "a closed where item is no candidate next to the global impl" {
+    let _ = sh("mkdir -p {DIR}")
+    let head = "trait Get[R] \{ fn get(self) -> R }\ntype Cfg[A] \{ name: Str, a: List[A] }\nimpl[A] Get[A] for Cfg[A] \{ fn get(self) -> A \{ self.a.get(0).unwrap() } }\ntype H[T] \{ c: Cfg[Int], t: T }\ntrait Sh \{ fn n(self) -> Str }\nimpl[T] Sh for H[T] where Cfg[Int]: Get[Str] \{\n    fn n(self) -> Str \{\n"
+    let impl_type = "{head}        let i: Int = self.c.get()\n        \"\{i}\"\n    }\n}\n{MAIN}"
+    let where_type = "{head}        let s: Str = self.c.get()\n        s\n    }\n}\n{MAIN}"
+    report([
+        expect_checks("closed_where_item_the_impl_answers", impl_type),
+        expect_call_type_error("closed_where_item_is_no_candidate", where_type, "8:22", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], ["the `where` item"]),
+    ])
+}
+
+// A method with its own type params takes them from its arguments, so the report never names one
+// outside its scope.
+test "a method type param that the arguments fix is not named in the report" {
+    let _ = sh("mkdir -p {DIR}")
+    let head = "trait Conv[X] \{ fn conv[Y](self, y: Y) -> (X, Y) }\nfn one[T: Conv[Int]](a: T) -> Str \{\n"
+    report([
+        expect_call_type_error("method_type_param_fixed_by_the_argument", "{head}    let _x: (Str, Bool) = a.conv(true)\n    \"x\"\n}\n{MAIN}", "3:27", [
+            "expected (Str, Bool), got (Int, Bool)",
+            "note: the bound `T: Conv[Int]` at line 2 gives (Int, Bool)",
+            "help: change the annotation to `(Int, Bool)`",
+            "help: if `T` should also give (Str, Bool), write the bound `T: Conv[Str]`; every caller of `one` must then meet it",
+        ], ["Y)"]),
+        expect_call_type_error("method_type_param_no_bound_gives_it", "{head}    let _z: (Int, Str) = a.conv(true)\n    \"x\"\n}\n{MAIN}", "3:26", [
+            "expected (Int, Str), got (Int, Bool)",
+            "help: change the annotation to `(Int, Bool)`",
+        ], ["Y)", "write the bound"]),
+    ])
+}
+
+// The label and the help that changes a written type need a written type: a closure with no
+// return type has neither. A branch of an `if` or `match` takes the expected type of the `let`.
+test "the label and the first help follow the written type" {
+    let _ = sh("mkdir -p {DIR}")
+    let cfg = "type Cfg[A] \{ name: Str, a: List[A] }\ntrait Get[R] \{ fn get(self) -> R }\nimpl[A] Get[A] for Cfg[A] \{ fn get(self) -> A \{ self.a.get(0).unwrap() } }\n"
+    let c = "fn main() \{\n    let c = Cfg \{ name: \"x\", a: [1] }\n"
+    let conv = "trait Conv[X] \{ fn conv(self) -> X }\ntype Foo \{ n: Int }\nimpl Conv[Int] for Foo \{ fn conv(self) -> Int \{ self.n } }\nimpl Conv[Str] for Foo \{ fn conv(self) -> Str \{ \"s\" } }\n"
+    let load = "trait Load[S] \{ fn load(s: S) -> Self }\ntype Cfg[A] \{ name: Str, a: List[A] }\ntrait Sh \{ fn n(self) -> Str }\ntype H[T] \{ c: Cfg[T] }\nimpl[T] Sh for H[T] where Cfg[T]: Load[T] \{\n    fn n(self) -> Str \{\n        let _l: List[Cfg[Str]] = [Cfg.load(self.c.a.get(0).unwrap())]\n        self.c.name\n    }\n}\n{MAIN}"
+    report([
+        expect_call_type_error("closure_with_no_return_type", "{cfg}{c}    let _g: fn() -> Str = fn() \{ c.get() }\n}\n", "6:34", [
+            "expected Str, got Int",
+            " ^^^^^^^^^^^ expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+        ], ["help: change the return type", "help: change the annotation"]),
+        expect_call_type_error("if_branch_under_a_let_type", "{cfg}{c}    let b = true\n    let s: Str = if b \{ c.get() } else \{ \"a\" }\n    io.println(s)\n}\n", "7:25", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], []),
+        expect_call_type_error("else_branch_under_a_let_type", "{cfg}{c}    let b = true\n    let u: Str = if b \{ \"a\" } else \{ c.get() }\n    io.println(u)\n}\n", "7:38", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], []),
+        expect_call_type_error("match_arm_under_a_let_type", "{cfg}{c}    let b = true\n    let t: Str = match b \{\n        true => c.get()\n        false => \"b\"\n    }\n    io.println(t)\n}\n", "8:17", [
+            "expected Str, got Int",
+            "expected because of this",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "help: change the annotation to `Int`",
+        ], []),
+        expect_call_type_error("top_level_let_type", "{conv}let G: Bool = Foo \{ n: 1 }.conv()\n{MAIN}", "5:15", [
+            "expected Bool, and no candidate gives Bool",
+            "^^^^ expected because of this",
+            "note: `impl Conv[Int] for Foo` gives Int",
+            "note: `impl Conv[Str] for Foo` gives Str",
+            "help: change the annotation to `Int` or `Str`",
+        ], []),
+        expect_call_type_error("part_of_a_written_type", load, "7:35", [
+            "expected Cfg[Str], got Cfg[T]",
+            " ^^^^^^^^^^^^^^ expected because of this",
+            "note: the `where` item `Cfg[T]: Load[T]` at line 5 gives Cfg[T]",
+        ], ["help: change the annotation"]),
+    ])
+}
+
+// The written type can be in another file; the note names its file, line and column.
+test "an expected type written in another file is named with its file, line and column" {
+    let _ = sh("mkdir -p {DIR}/xfile/src")
+    fs.write("{DIR}/xfile/blink.toml", "[package]\nname = \"tcxfileplace\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{DIR}/xfile/src/lib.bl", "pub fn take(i: Str) -> Str \{ i }\n").unwrap()
+    let src = "import lib\ntype Cfg[A] \{ name: Str, a: List[A] }\ntrait Get[R] \{ fn get(self) -> R }\nimpl[A] Get[A] for Cfg[A] \{ fn get(self) -> A \{ self.a.get(0).unwrap() } }\nfn main() \{\n    let c = Cfg \{ name: \"x\", a: [1] }\n    io.println(lib.take(c.get()))\n}\n"
+    report([
+        expect_call_type_error("xfile/src/main", src, "7:25", [
+            "expected Str, got Int",
+            "note: `impl Get[A] for Cfg[A]` gives Int",
+            "note: expected because of this, at xfile/src/lib.bl:1:16",
+        ], []),
+    ])
+}
+
+// An argument that is the candidate's own associated type fits the call through that candidate.
+test "an associated type of the bound is an argument the call through the bound takes" {
+    let _ = sh("mkdir -p {DIR}")
+    let conv = "trait Conv[T] \{\n    type Out\n    fn conv(self, t: T) -> Self.Out\n    fn back(self, o: Self.Out) -> Str\n}\n"
+    let x = "type X \{ a: Int }\nimpl Conv[Int] for X \{\n    type Out = Str\n    fn conv(self, t: Int) -> Str \{ \"i\{t}\{self.a}\" }\n    fn back(self, o: Str) -> Str \{ \"<\{o}>\" }\n}\nimpl Conv[Str] for X \{\n    type Out = Int\n    fn conv(self, t: Str) -> Int \{ t.len() + self.a }\n    fn back(self, o: Int) -> Str \{ \"n\{o}\" }\n}\n"
+    let fns = "fn dotted[S: Conv[Int]](s: S) -> Str \{ s.back(s.conv(1)) }\nfn qualified[S: Conv[Int]](s: S) -> Str \{ Conv.back(s, s.conv(2)) }\nfn two[S: Conv[Int] + Conv[Str]](s: S) -> Str \{ s.back(s.conv(\"ab\")) }\n"
+    let main = "fn main() \{\n    let x = X \{ a: 7 }\n    assert_eq(dotted(x), \"<i17>\")\n    assert_eq(qualified(x), \"<i27>\")\n    assert_eq(two(x), \"n9\")\n}\n"
+    report([expect_runs("an_associated_type_of_the_bound_is_an_argument", "{conv}{x}{fns}{main}", "")])
+}
+
+// An argument of a concrete associated type fits only the candidates that bind it to that type.
+test "an argument of an associated type picks the candidate that binds it" {
+    let _ = sh("mkdir -p {DIR}")
+    let conv = "trait Conv[T] \{\n    type Out\n    fn conv(self, t: T) -> Self.Out\n    fn back(self, o: Self.Out) -> Str\n}\n"
+    let x = "type X \{ a: Int }\nimpl Conv[Int] for X \{\n    type Out = Str\n    fn conv(self, t: Int) -> Str \{ \"i\{t}\{self.a}\" }\n    fn back(self, o: Str) -> Str \{ \"<\{o}>\" }\n}\nimpl Conv[Str] for X \{\n    type Out = Int\n    fn conv(self, t: Str) -> Int \{ t.len() + self.a }\n    fn back(self, o: Int) -> Str \{ \"n\{o}\" }\n}\n"
+    let picks = "fn by_str(x: X) -> Str \{ x.back(\"s\") }\nfn by_int(x: X) -> Str \{ x.back(1) }\nfn main() \{\n    let x = X \{ a: 7 }\n    assert_eq(by_str(x), \"<s>\")\n    assert_eq(by_int(x), \"n1\")\n}\n"
+    let no_impl = "fn g(x: X) -> Str \{ x.back(true) }\nfn main() \{\n    io.println(g(X \{ a: 7 }))\n}\n"
+    let no_bound = "fn g[S: Conv[Int] + Conv[Str]](s: S) -> Str \{ s.back(5) }\nfn main() \{\n    io.println(g(X \{ a: 7 }))\n}\n"
+    report([
+        expect_runs("an_associated_type_argument_picks_the_impl", "{conv}{x}{picks}", ""),
+        expect_one_error("an_associated_type_argument_fits_no_impl", "{conv}{x}{no_impl}", "TraitBoundNotSatisfied", "17:21", ["`.back` needs an impl of Conv for X, and no candidate fits", "note: `impl Conv[Int] for X` at line 7 does not fit"]),
+        expect_one_error("an_associated_type_argument_fits_no_bound", "{conv}{x}{no_bound}", "TraitBoundNotSatisfied", "17:47", ["`.back` needs an impl of Conv for S, and no candidate fits", "note: the bound `S: Conv[Str]` at line 17 does not fit"]),
+    ])
+}
+
+// An argument that is already an error stops the call: the weighing adds no second error.
+test "an undefined argument of a call with two candidates is one error" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Put[T] \{ fn put(self, t: T) -> Str }\nfn g[S: Put[Int] + Put[Str]](s: S) -> Str \{ s.put(undefined_name) }\nfn main() \{}\n"
+    report([expect_one_error("an_undefined_argument_of_two_candidates", src, "UndefinedVariable", "2:51", [])])
+}
+
+// The concrete form: an argument that is already an error is the one error of the call.
+test "an undefined argument of a call with two impls is one error" {
+    let _ = sh("mkdir -p {DIR}")
+    let src = "trait Put[T] \{ fn put(self, t: T) -> Str }\ntype X \{ a: Int }\nimpl Put[Int] for X \{ fn put(self, t: Int) -> Str \{ \"i\{t}\{self.a}\" } }\nimpl Put[Str] for X \{ fn put(self, t: Str) -> Str \{ \"s\{t}\{self.a}\" } }\nfn g(x: X) -> Str \{ x.put(undefined_name) }\nfn main() \{}\n"
+    report([expect_one_error("an_undefined_argument_of_two_impls", src, "UndefinedVariable", "5:27", [])])
+}
+
+// The arguments fix the result through the one candidate left; the expected type then removes
+// it, so the error is at the call with the candidate's note (sections/03_types.md §3.6).
+test "an expected type removes the candidate that the arguments fixed" {
+    let _ = sh("mkdir -p {DIR}")
+    let id = "trait Id[T] \{ fn id(self, t: T) -> T }\n"
+    let one = "fn g[S: Id[Int]](s: S) -> Str \{\n    let x: Str = s.id(1)\n    x\n}\nfn main() \{}\n"
+    let two = "fn g[S: Id[Int] + Id[Str]](s: S) -> Bool \{\n    let x: Bool = s.id(1)\n    x\n}\nfn main() \{}\n"
+    report([
+        expect_call_type_error("the_arguments_fix_the_one_bound", "{id}{one}", "3:18", [
+            "expected Str, got Int",
+            "note: the bound `S: Id[Int]` at line 2 gives Int",
+        ], []),
+        expect_call_type_error("the_arguments_fix_one_of_two_bounds", "{id}{two}", "3:19", [
+            "expected Bool, got Int",
+            "note: the bound `S: Id[Int]` at line 2 gives Int",
+        ], ["Id[Str]` at line 2 gives"]),
+    ])
+}
+
+// An associated type in the result is the type the picked candidate binds it to.
+test "an associated type in the result is the one the picked candidate gives" {
+    let _ = sh("mkdir -p {DIR}")
+    let conv = "trait Conv[T] \{\n    type Out\n    fn conv(self, t: T) -> Self.Out\n}\n"
+    let x = "type X \{ a: Int }\nimpl Conv[Int] for X \{\n    type Out = Str\n    fn conv(self, t: Int) -> Str \{ \"i\{t}\{self.a}\" }\n}\nimpl Conv[Str] for X \{\n    type Out = Int\n    fn conv(self, t: Str) -> Int \{ t.len() + self.a }\n}\n"
+    let runs = "fn g(x: X) -> Str \{\n    let n: Str = x.conv(1)\n    n\n}\nfn h(x: X) -> Int \{ x.conv(\"ab\") }\nfn main() \{\n    let x = X \{ a: 7 }\n    assert_eq(g(x), \"i17\")\n    assert_eq(h(x), 9)\n    assert_eq(x.conv(5), \"i57\")\n}\n"
+    let wrong = "fn g(x: X) -> Int \{\n    let n: Int = x.conv(1)\n    n\n}\nfn main() \{}\n"
+    let bound = "fn g[S: Conv[Int]](s: S) -> Int \{\n    let n: Int = s.conv(1)\n    n\n}\nfn main() \{}\n"
+    report([
+        expect_runs("an_associated_type_result_runs", "{conv}{x}{runs}", ""),
+        expect_call_type_error("an_associated_type_result_fits_no_impl", "{conv}{x}{wrong}", "15:18", [
+            "expected Int, got Str",
+            "note: `impl Conv[Int] for X` gives Str",
+        ], []),
+        expect_call_type_error("an_associated_type_result_fits_no_bound", "{conv}{x}{bound}", "15:18", [
+            "expected Int, got S.Out",
+            "note: the bound `S: Conv[Int]` at line 14 gives S.Out",
+        ], []),
+    ])
+}

@@ -13672,7 +13672,7 @@ fn tc_ffi_arg_passes_as_void_ptr(ptid: Int, arg_t: Int) -> Bool {
 // `ffi_call` says the call names an `@ffi` function, where a `Ptr` argument may pass to a
 // `Ptr[Void]` parameter. The argument keeps its own type, which the E0601 scope check reads.
 fn check_one_arg_shape_at(fn_name: Str, idx: Int, arg_node: Int, ptid: Int, projects: Bool, ffi_call: Bool, link: HintLink) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    tc_seed_expected_into_value(arg_node, ptid)
+    tc_seed_expected_at_place(arg_node, ptid, link.site, PlaceKind.Other)
     let arg_hint = resolve_alias_tid(ptid)
     let f = tc_hint_enter(arg_hint, link)
     let arg_t = infer_type(arg_node)
@@ -13764,7 +13764,7 @@ fn check_one_arg_shape_at(fn_name: Str, idx: Int, arg_node: Int, ptid: Int, proj
 fn check_arg_value(label: Str, arg_idx: Int, expected_t: Int, value_node: Int, projects: Bool, link: HintLink) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_tid_is_no_info(expected_t) != 0 { return }
     tc_note_fn_row_flow(value_node, expected_t, tc_fr_arg_slot(label, -1, arg_idx))
-    tc_seed_expected_into_value(value_node, expected_t)
+    tc_seed_expected_at_place(value_node, expected_t, link.site, PlaceKind.Other)
     let f = tc_hint_enter(resolve_alias_tid(expected_t), link)
     let arg_t = infer_type(value_node)
     tc_hint_leave(f)
@@ -15076,6 +15076,35 @@ fn tc_check_closure_ann_against_declared(cls: Int, declared_fn: Int) ! TypeCheck
     tc_mismatch_at("closure return type: declared type {type_to_str(want_ret)} but written {type_to_str(got_ret)}", cls, want_ret, got_ret)
 }
 
+// Seeds a returned value `v` with the declared return. A closure with no `-> R` of its own
+// takes its return from the fn type it meets, so that whole type is the place, and a repair
+// that names only its return would be wrong.
+fn tc_seed_expected_at_return(v: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_calls.ret_ann != -1 || tc_calls.ret_key < 0 { return tc_seed_expected_at_place(v, tc_current_fn_ret, tc_calls.ret_ann, PlaceKind.Return) }
+    tc_seed_expected_at_place(v, tc_current_fn_ret, tc_calls.closure_written_fn.get(tc_calls.ret_key) ?? -1, PlaceKind.Other)
+}
+
+// Seeds `v` as tc_seed_expected_into_value does, and records that the written type node
+// `site` gives the expected type, at a place of kind `kind` (ExpectedPlace).
+fn tc_seed_expected_at_place(v: Int, expected: Int, site: Int, kind: PlaceKind) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if v >= 0 && (node_kind(v) == NodeKind.MethodCall || node_kind(v) == NodeKind.FieldAccess) {
+        tc_method_calls.expected_place.insert(v, ExpectedPlace { site: site, kind: kind })
+    }
+    let saved = tc_method_calls.seed_place_site
+    tc_method_calls.seed_place_site = site
+    tc_seed_part(v, expected, kind)
+    tc_method_calls.seed_place_site = saved
+}
+
+// Seeds `v`, a position under the place, with the kind of place it is: a branch tail that
+// meets the whole expected type keeps the place's kind, and any other part is Other.
+fn tc_seed_part(v: Int, expected: Int, kind: PlaceKind) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let saved = tc_method_calls.seed_place_kind
+    tc_method_calls.seed_place_kind = kind
+    tc_seed_expected_into_value(v, expected)
+    tc_method_calls.seed_place_kind = saved
+}
+
 // Carry a declared type along the path the VALUE takes to reach the position that declared
 // it, and hand it to the int literal or the closure that finally sits there. This runs before
 // the value is inferred, so a literal's type and a closure's signature are known when
@@ -15102,24 +15131,29 @@ fn tc_seed_expected_into_value(val: Int, expected: Int) ! TypeCheck.Resolve, Typ
     if node_kind(v) == NodeKind.NamedArg { v = node_value(v) }
     if v == -1 { return }
     // A type-path read `K.x` that no member answers reads it too: its fix needs the place's type.
-    if node_kind(v) == NodeKind.MethodCall || node_kind(v) == NodeKind.FieldAccess { tc_method_calls.seeded_expected.insert(v, expected) }
+    if node_kind(v) == NodeKind.MethodCall || node_kind(v) == NodeKind.FieldAccess {
+        tc_method_calls.seeded_expected.insert(v, expected)
+        if tc_method_calls.seed_place_site >= 0 && !tc_method_calls.expected_place.contains_key(v) {
+            tc_method_calls.expected_place.insert(v, ExpectedPlace { site: tc_method_calls.seed_place_site, kind: tc_method_calls.seed_place_kind })
+        }
+    }
     // A literal tree is typed whole by tc_literal_takes; descending into it as well would walk
     // each subtree again from every level above it.
     if tc_is_f32_tid(expected) && is_number_tree_node(v) { return tc_f32_tree_takes(v) }
     if is_literal_tree_node(v) { return tc_literal_takes(v, expected) }
     for p in tc_expected_parts(v, expected) {
-        tc_seed_expected_into_value(p.value, p.expected)
+        tc_seed_part(p.value, p.expected, if p.expected == expected { tc_method_calls.seed_place_kind } else { PlaceKind.Other })
     }
     for p in tc_call_arg_parts(v, expected) {
-        tc_seed_expected_into_value(p.value, p.expected)
+        tc_seed_part(p.value, p.expected, PlaceKind.Other)
     }
     if node_kind(v) == NodeKind.BinOp {
         let op = node_op(v)
         // F32 reaches the operands of `+ - * / %` as an integer type does; a number tree beside
         // an operand that is not one takes that operand's type instead.
         if tc_is_f32_tid(expected) && is_arith_op(op) {
-            if !is_number_tree_node(node_left(v)) { tc_seed_expected_into_value(node_left(v), expected) }
-            if !is_number_tree_node(node_right(v)) { tc_seed_expected_into_value(node_right(v), expected) }
+            if !is_number_tree_node(node_left(v)) { tc_seed_part(node_left(v), expected, PlaceKind.Other) }
+            if !is_number_tree_node(node_right(v)) { tc_seed_part(node_right(v), expected, PlaceKind.Other) }
             return
         }
         if !is_integer_type(resolve_alias_tid(tc_resolve(expected))) { return }
@@ -15132,10 +15166,10 @@ fn tc_seed_expected_into_value(val: Int, expected: Int) ! TypeCheck.Resolve, Typ
         if is_arith_op(op) || op == "&" || op == "|" || op == "^" {
             let l = node_left(v)
             let r = node_right(v)
-            if !is_literal_tree_node(l) { tc_seed_expected_into_value(l, expected) }
-            if !is_literal_tree_node(r) { tc_seed_expected_into_value(r, expected) }
+            if !is_literal_tree_node(l) { tc_seed_part(l, expected, PlaceKind.Other) }
+            if !is_literal_tree_node(r) { tc_seed_part(r, expected, PlaceKind.Other) }
         } else if op == "<<" || op == ">>" {
-            tc_seed_expected_into_value(node_left(v), expected)
+            tc_seed_part(node_left(v), expected, PlaceKind.Other)
         }
         return
     }
@@ -19868,7 +19902,7 @@ fn tc_infer_struct_lit_field_values(stid: Int, node: Int) ! TypeCheck.Resolve, T
     while fi < sublist_length(flds_sl) {
         let f = sublist_get(flds_sl, fi)
         let declared = get_struct_field_tid(stid, node_name(f))
-        if tc_tid_is_no_info(declared) == 0 { tc_seed_expected_into_value(node_value(f), declared) }
+        if tc_tid_is_no_info(declared) == 0 { tc_seed_expected_at_place(node_value(f), declared, tc_struct_field_type_ann(stid, node_name(f)), PlaceKind.Other) }
         let frame = if tc_tid_is_no_info(declared) == 0 { tc_hint_enter(resolve_alias_tid(declared), tc_link_written(tc_struct_field_type_ann(stid, node_name(f)))) } else { tc_hint_enter(tc_construct_hint, tc_link_here()) }
         let vt = infer_type(node_value(f))
         tc_hint_leave(frame)
@@ -37196,6 +37230,21 @@ fn tc_receiver_names_no_value(recv: Int) -> Bool ! State {
 let mut nr_impl_type_names: List[Str] = []
 let mut nr_impl_method_names: List[Str] = []
 
+// The written type node that gives a value its expected type, or -1, and the kind of place
+// that writes it. The kind picks the repair.
+type ExpectedPlace {
+    site: Int
+    kind: PlaceKind
+}
+
+type PlaceKind {
+    Annotation
+    Return
+    // A parameter or field type, or a part of the value such as an operand or an argument: the
+    // written type can still be marked, but no repair names it.
+    Other
+}
+
 // What one check_types records of method calls for the reports on them.
 type MethodCallFacts {
     // Method calls whose NAME resolves nowhere, found in Phase 1. Phase 1 has no receiver
@@ -37213,6 +37262,15 @@ type MethodCallFacts {
     // The construction hint is no stand-in, since a call's receiver and the operands of `??`
     // inherit the hint of the expression around them.
     seeded_expected: Map[Int, Int]
+    // The written type that gives a method call its expected type, by the call's node, so an
+    // E0300 at the call can mark it and name the repair (sections/03_types.md *Where a Type
+    // Mismatch Is Reported*).
+    expected_place: Map[Int, ExpectedPlace]
+    // The written type node tc_seed_expected_at_place is seeding from, or -1, so a call that
+    // is a part of the value records the place too.
+    seed_place_site: Int
+    // The kind of place the value under seed_place_site is (ExpectedPlace).
+    seed_place_kind: PlaceKind
     // The method calls whose result their statement drops: an expression statement other
     // than the tail of a block that gives its value, the tail of a fn with no result type,
     // and the value of `let _` with no type. Marked before the statement is checked.
@@ -37233,6 +37291,12 @@ type MethodCallFacts {
     // not typed a local bound to a literal yet, so a check that needs an argument's type waits
     // for the body walk.
     let_value_first_walk: Bool
+    // The value of each `let` with no type: a call there that two candidates tie on takes the
+    // annotation as its repair.
+    unannotated_let_values: Map[Int, Int]
+    // Each call one `where` item or bound fixed the types of, to the note a later mismatch
+    // takes (§3.6): which candidate it was, and where the call is.
+    fixed_by: Map[Int, Str]
     // Each sealed ops qualified call the name pass rewrote into method form, to the Ident
     // node of the trait name the user wrote at its head.
     sealed_heads: Map[Int, Int]
@@ -37246,7 +37310,7 @@ type HelperFix {
 let mut tc_method_calls: MethodCallFacts = new_method_call_facts()
 
 fn new_method_call_facts() -> MethodCallFacts {
-    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, sealed_heads: Map() }
+    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), expected_place: Map(), seed_place_site: -1, seed_place_kind: PlaceKind.Other, dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, unannotated_let_values: Map(), fixed_by: Map(), sealed_heads: Map() }
 }
 
 // Mark a method call the inference pass could not type and did not report on: the name
@@ -41427,8 +41491,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     // The expected type reaches a call's type variables before its arguments
                     // are checked (sections/03_types.md *Integer literal range*), and this is
                     // the first check of them.
-                    if vk != NodeKind.Ident { tc_seed_expected_into_value(val, ann_tid) }
+                    if vk != NodeKind.Ident { tc_seed_expected_at_place(val, ann_tid, let_type_ann, PlaceKind.Annotation) }
                 }
+                if let_type_ann == -1 { tc_method_calls.unannotated_let_values.insert(val, 1) }
                 let saved_first_walk = tc_method_calls.let_value_first_walk
                 tc_method_calls.let_value_first_walk = true
                 let inferred = infer_type(val)
@@ -44153,7 +44218,13 @@ fn tc_tparam_static_call(node: Int, head_node: Int, method: Str) -> Option[Int] 
     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
     let binder = tc_tid_binder(tv)
     let insts = tc_bound_trait_instances(binder, tm.trait_name)
-    if insts.len() >= 2 { return Some(tc_bound_instance_ambiguity(node, "{head}.{method}", head, tm.trait_name, method, insts)) }
+    // Each bound is a candidate (§3.6). One bound names the call as its own check does.
+    if insts.len() >= 1 {
+        let call = if insts.len() >= 2 { "{head}.{method}" } else { "{tc_trait_shown(tm.trait_name)}.{method}" }
+        let picked = tc_pick_instance_call(CandidateCall { node: node, call: call, recv: tv, idx: found, args_sl: node_args(node), self_offset: 0, cands: tc_bound_call_candidates(tv, tm.trait_name) })
+        if picked != -1 { return Some(picked) }
+        if insts.len() >= 2 { return Some(tc_bound_instance_ambiguity(node, "{head}.{method}", head, tm.trait_name, method, insts)) }
+    }
     let bound_args = tc_bound_trait_arg_tids(binder, tm.trait_name)
     tc_record_instance_trait(node, tm.trait_name, bound_args)
     // `T.from(x)` through `T: From[S]` converts S to the head T.
@@ -47067,6 +47138,48 @@ fn tc_ffi_alloc_unhinted_tid(node: Int) -> Int ! Diag.Report {
     -1
 }
 
+// `Head.f(..)` answered by the impl whose function is `q_sig`: the call names the head,
+// and its arguments or the expected type fill the impl's binders.
+fn tc_static_impl_sig_call(node: Int, obj_node: Int, obj_written: Str, obj_name: Str, method: Str, head_type: Int, q_sig: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let q_decl = fnsig_pool.get(q_sig).unwrap().decl
+    nr_note_call_decl(node, q_decl)
+    let q_args = node_args(node)
+    let self_tid = tc_static_head_instance(head_type, obj_name, node)
+    if self_tid < 0 {
+        let _ = check_arg_shapes("{obj_written}.{method}", q_sig, q_args, 0, node)
+        return fnsig_pool.get(q_sig).unwrap().ret
+    }
+    // The impl's signature still says `Self` and the impl's binders; the
+    // call names the type, and its arguments or the expected type fill them.
+    let q_binds = tc_static_impl_binds(q_sig, self_tid, node)
+    // A method's signature leaves its receiver untyped, so `T.sh(1)` would
+    // pass the receiver unchecked. Checked first, the receiver also takes the
+    // head's type as its hint.
+    let q_recv = if tc_fn_decl_takes_self(q_decl) && q_args != -1 && sublist_length(q_args) > 0 && node_kind(sublist_get(q_args, 0)) != NodeKind.NamedArg { sublist_get(q_args, 0) } else { -1 }
+    if q_recv != -1 {
+        let _ = check_one_arg_shape("{obj_written}.{method}", 0, q_recv, self_tid, false, tc_link_none())
+    }
+    // A receiver whose type nothing settles leaves the impl's binders open,
+    // and no binding receives it, so the flush blames the receiver itself.
+    if q_recv != -1 { let _ = tc_note_open_value(q_recv, tc_lookup_node_tid(q_recv)) }
+    let q_im = tc_method_block.get(q_decl) ?? -1
+    if q_im != -1 { tc_note_static_impl_call(obj_node, q_im, node, q_recv, q_binds) }
+    // Judged after the arguments, which fill the head's open arguments
+    // when no `self` receiver did.
+    if node_type_params(node) != -1 {
+        let q_ta = tc_call_with_type_args("{obj_written}.{method}", q_sig, node, 0, q_binds)
+        tc_check_static_impl_bounds(q_im, q_sig, self_tid, node)
+        return q_ta
+    }
+    let q_tids = check_arg_shapes_with_binds("{obj_written}.{method}", q_sig, q_args, 0, node, q_binds)
+    tc_check_static_impl_bounds(q_im, q_sig, self_tid, node)
+    if tc_decl_has_own_type_params(q_decl) != 0 {
+        tc_check_bounds_for_binds(q_sig, tc_with_impl_binder_keys(build_typevar_binds(q_sig, q_args, q_tids, 0), q_sig, q_binds), node)
+        return substitute_typevar_tid(tc_instantiate_generic_call(q_sig, q_args, q_tids, node, 0, q_binds), q_binds)
+    }
+    tc_note_open_value(node, substitute_typevar_tid(fnsig_pool.get(q_sig).unwrap().ret, q_binds))
+}
+
 // §2.9: `incoming` is 1 when this node's value is used, so its else-less `if` needs an `else`.
 // Only the arms that hand the node on to a tail (block, with and async tails, if branches,
 // match-arm bodies) put it back in tc_if_value_ctx, so a discarded statement's else-less `if`
@@ -48824,7 +48937,14 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // type may hold another trait of one spelling with a method of this name.
                     nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, method))
                     let bound_insts = tc_bound_trait_instances(tc_tid_binder(obj_t), tm.trait_name)
-                    if bound_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, ".{method}", tv_name, tm.trait_name, method, bound_insts) }
+                    // Each bound is a candidate (§3.6). One bound names the call as its own check
+                    // does. `Self` in a trait's default body has no written bound to weigh.
+                    if bound_insts.len() >= 1 {
+                        let call = if bound_insts.len() >= 2 { ".{method}" } else { "{tc_trait_shown(tm.trait_name)}.{method}" }
+                        let picked = tc_pick_instance_call(CandidateCall { node: node, call: call, recv: obj_t, idx: found, args_sl: args_sl, self_offset: 1, cands: tc_bound_call_candidates(obj_t, tm.trait_name) })
+                        if picked != -1 { return picked }
+                        if bound_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, ".{method}", tv_name, tm.trait_name, method, bound_insts) }
+                    }
                     let bound_args = tc_bound_trait_arg_tids(tc_tid_binder(obj_t), tm.trait_name)
                     let binds = tc_bound_call_binds(obj_t, found, bound_args)
                     tc_record_instance_trait(node, tm.trait_name, bound_args)
@@ -48906,7 +49026,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 let inst_key = tc_method_distinct_trait_names(tname, method)
                 if !tc_is_conversion_trait(inst_key) {
                     let inst_ims = tc_impls_of_trait_on(inst_key, obj_t, [])
-                    if inst_ims.len() >= 2 { return tc_instance_ambiguity(node, ".{method}", tc_type_str(obj_t), inst_key, method, inst_ims) }
+                    if inst_ims.len() >= 2 {
+                        let inst_idx = tc_trait_fn_tmsig(inst_key, method)
+                        let picked = if inst_idx < 0 { -1 } else { tc_pick_instance_call(CandidateCall { node: node, call: ".{method}", recv: obj_t, idx: inst_idx, args_sl: args_sl, self_offset: 1, cands: tc_impl_call_candidates(inst_key, obj_t) }) }
+                        if picked != -1 { return picked }
+                        return tc_instance_ambiguity(node, ".{method}", tc_type_str(obj_t), inst_key, method, inst_ims)
+                    }
                 }
             }
             if tc_method_trait_count(tname, method) >= 2 {
@@ -48986,7 +49111,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 }
                 // A return declared over the receiver type's own binders, as a derived clone
                 // is, stands for the receiver's instance. A no-op for a monomorphic receiver.
-                return substitute_typevar_tid(tc_member_tid_at_instance(mfs.ret, obj_t), ibinds)
+                let got = substitute_typevar_tid(tc_member_tid_at_instance(mfs.ret, obj_t), ibinds)
+                if sole_trait != "" && !tc_is_conversion_trait(sole_trait) {
+                    let misfit = tc_one_impl_want_check(CandidateCall { node: node, call: "{tname}.{method}", recv: obj_t, idx: tc_trait_fn_tmsig(sole_trait, member), args_sl: node_args(node), self_offset: 1, cands: tc_impl_call_candidates(sole_trait, obj_t) }, got)
+                    if misfit != -1 { return misfit }
+                }
+                return got
             }
             // Synthesized @derive(Eq)/@derive(Ord) methods have no user
             // fnsig. eq -> Bool, cmp -> Ordering. (User `impl Eq/Ord` resolves
@@ -49358,7 +49488,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                             let qtm = tc_tmsig_pool.get(qv).unwrap()
                             if qtm.trait_name == qt_trait && qtm.method == method {
                                 let qt_insts = tc_bound_trait_instances(tc_tid_binder(qt_recv), qt_trait)
-                                if qt_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, "{obj_name}.{method}", qt_tp, qt_trait, method, qt_insts) }
+                                // Each bound is a candidate (§3.6).
+                                if qt_insts.len() >= 1 {
+                                    let picked = tc_pick_instance_call(CandidateCall { node: node, call: "{obj_name}.{method}", recv: qt_recv, idx: qv, args_sl: qt_args, self_offset: 0, cands: tc_bound_call_candidates(qt_recv, qt_trait) })
+                                    if picked != -1 { return picked }
+                                    if qt_insts.len() >= 2 { return tc_bound_instance_ambiguity(node, "{obj_name}.{method}", qt_tp, qt_trait, method, qt_insts) }
+                                }
                                 let qt_bound_args = tc_bound_trait_arg_tids(tc_tid_binder(qt_recv), qt_trait)
                                 let qtm_binds = tc_bound_call_binds(qt_recv, qv, qt_bound_args)
                                 tc_record_instance_trait(node, qt_trait, qt_bound_args)
@@ -49397,7 +49532,12 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // tc_impl_sig, as the trait alone does not say which instance runs.
                     if qt_sig == -1 && !tc_is_conversion_trait(qt_trait) {
                         let qt_ims = tc_impls_of_trait_on(qt_trait, qt_recv, [])
-                        if qt_ims.len() >= 2 { return tc_instance_ambiguity(node, "{obj_name}.{method}", tc_type_str(qt_recv), qt_trait, method, qt_ims) }
+                        if qt_ims.len() >= 2 {
+                            let qt_idx = tc_trait_fn_tmsig(qt_trait, method)
+                            let picked = if qt_idx < 0 { -1 } else { tc_pick_instance_call(CandidateCall { node: node, call: "{obj_name}.{method}", recv: qt_recv, idx: qt_idx, args_sl: qt_args, self_offset: 0, cands: tc_impl_call_candidates(qt_trait, qt_recv) }) }
+                            if picked != -1 { return picked }
+                            return tc_instance_ambiguity(node, "{obj_name}.{method}", tc_type_str(qt_recv), qt_trait, method, qt_ims)
+                        }
                     }
                     if qt_sig != -1 {
                         tc_note_open_method_receiver(tc_arg_value_at(qt_args, 0), qt_recv)
@@ -49415,7 +49555,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                             tc_check_bounds_for_binds(qt_sig, tc_with_impl_binder_keys(build_typevar_binds(qt_sig, qt_args, qt_tids, 0), qt_sig, qt_ibinds), node)
                             return substitute_typevar_tid(tc_instantiate_generic_call(qt_sig, qt_args, qt_tids, node, 0, qt_ibinds), qt_ibinds)
                         }
-                        return substitute_typevar_tid(qt_fs.ret, qt_ibinds)
+                        let qt_got = substitute_typevar_tid(qt_fs.ret, qt_ibinds)
+                        if tc_is_conversion_trait(qt_trait) { return qt_got }
+                        let qt_misfit = tc_one_impl_want_check(CandidateCall { node: node, call: "{obj_name}.{method}", recv: qt_recv, idx: tc_trait_fn_tmsig(qt_trait, method), args_sl: qt_args, self_offset: 0, cands: tc_impl_call_candidates(qt_trait, qt_recv) }, qt_got)
+                        return if qt_misfit != -1 { qt_misfit } else { qt_got }
                     }
                     // The named trait does not define this method at all. Without this,
                     // `B.go(p)` where only `A` defines `go` silently dispatched to
@@ -49498,51 +49641,40 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // this type, or two impls of one trait give it, so the call names no one
                 // declaration. A conversion's argument picks its impl. A function value reads
                 // the name by the same rule (tc_type_path_fn_value).
-                let st_owners = tc_path_name_owners(obj_name, method, if head_type != -1 { head_type } else { lookup_named_type(obj_name) })
+                let st_head = if head_type != -1 { head_type } else { lookup_named_type(obj_name) }
+                let st_owners = tc_path_name_owners(obj_name, method, st_head)
                 if st_owners.keys.len() >= 2 || (st_owners.ims.len() >= 2 && !tc_is_conversion_trait(st_owners.keys.get(0).unwrap())) {
+                    // One trait at two instances: the impls are candidates (§3.6). Two traits
+                    // name two functions, which no type picks between.
+                    if st_owners.keys.len() == 1 && st_head >= 0 {
+                        let st_trait = st_owners.keys.get(0).unwrap()
+                        let st_idx = tc_trait_fn_tmsig(st_trait, method)
+                        let st_recv = tc_fresh_instance_tid(st_head)
+                        // The picked impl answers as the one impl of a type does, so the call
+                        // records that impl's own function.
+                        if st_idx >= 0 {
+                            match tc_weigh_instance_call(CandidateCall { node: node, call: "{obj_name}.{method}", recv: st_recv, idx: st_idx, args_sl: args_sl, self_offset: 0, cands: tc_impl_call_candidates(st_trait, st_recv) }) {
+                                InstancePick.NoFit => {}
+                                InstancePick.Settled(t) => return t
+                                InstancePick.Picked(c) => {
+                                    let st_sig = tc_call_view_sig(tc_conversion_method_sig(c.im, method))
+                                    if st_sig != -1 { return tc_static_impl_sig_call(node, obj_node, obj_written, obj_name, method, head_type, st_sig) }
+                                }
+                            }
+                        }
+                    }
                     return tc_report_ambiguous_static(node, "{obj_name}.{method}", obj_name, method, st_owners, false)
                 }
                 let static_trait = tc_method_trait_names(obj_name, method)
                 if static_trait != "" && tc_method_trait_count(obj_name, method) == 1 {
                     let q_sig = tc_call_view_sig(tc_impl_sig(obj_name, static_trait, method))
                     if q_sig != -1 {
-                        let q_decl = fnsig_pool.get(q_sig).unwrap().decl
-                        nr_note_call_decl(node, q_decl)
-                        let q_args = node_args(node)
-                        let self_tid = tc_static_head_instance(head_type, obj_name, node)
-                        if self_tid < 0 {
-                            let _ = check_arg_shapes("{obj_written}.{method}", q_sig, q_args, 0, node)
-                            return fnsig_pool.get(q_sig).unwrap().ret
-                        }
-                        // The impl's signature still says `Self` and the impl's binders; the
-                        // call names the type, and its arguments or the expected type fill them.
-                        let q_binds = tc_static_impl_binds(q_sig, self_tid, node)
-                        // A method's signature leaves its receiver untyped, so `T.sh(1)` would
-                        // pass the receiver unchecked. Checked first, the receiver also takes the
-                        // head's type as its hint.
-                        let q_recv = if tc_fn_decl_takes_self(q_decl) && q_args != -1 && sublist_length(q_args) > 0 && node_kind(sublist_get(q_args, 0)) != NodeKind.NamedArg { sublist_get(q_args, 0) } else { -1 }
-                        if q_recv != -1 {
-                            let _ = check_one_arg_shape("{obj_written}.{method}", 0, q_recv, self_tid, false, tc_link_none())
-                        }
-                        // A receiver whose type nothing settles leaves the impl's binders open,
-                        // and no binding receives it, so the flush blames the receiver itself.
-                        if q_recv != -1 { let _ = tc_note_open_value(q_recv, tc_lookup_node_tid(q_recv)) }
-                        let q_im = tc_method_block.get(q_decl) ?? -1
-                        if q_im != -1 { tc_note_static_impl_call(obj_node, q_im, node, q_recv, q_binds) }
-                        // Judged after the arguments, which fill the head's open arguments
-                        // when no `self` receiver did.
-                        if node_type_params(node) != -1 {
-                            let q_ta = tc_call_with_type_args("{obj_written}.{method}", q_sig, node, 0, q_binds)
-                            tc_check_static_impl_bounds(q_im, q_sig, self_tid, node)
-                            return q_ta
-                        }
-                        let q_tids = check_arg_shapes_with_binds("{obj_written}.{method}", q_sig, q_args, 0, node, q_binds)
-                        tc_check_static_impl_bounds(q_im, q_sig, self_tid, node)
-                        if tc_decl_has_own_type_params(q_decl) != 0 {
-                            tc_check_bounds_for_binds(q_sig, tc_with_impl_binder_keys(build_typevar_binds(q_sig, q_args, q_tids, 0), q_sig, q_binds), node)
-                            return substitute_typevar_tid(tc_instantiate_generic_call(q_sig, q_args, q_tids, node, 0, q_binds), q_binds)
-                        }
-                        return tc_note_open_value(node, substitute_typevar_tid(fnsig_pool.get(q_sig).unwrap().ret, q_binds))
+                        let q_got = tc_static_impl_sig_call(node, obj_node, obj_written, obj_name, method, head_type, q_sig)
+                        let q_head = if head_type != -1 { head_type } else { lookup_named_type(obj_name) }
+                        if q_head < 0 || tc_is_conversion_trait(static_trait) { return q_got }
+                        let q_recv = tc_fresh_instance_tid(q_head)
+                        let q_misfit = tc_one_impl_want_check(CandidateCall { node: node, call: "{obj_written}.{method}", recv: q_recv, idx: tc_trait_fn_tmsig(static_trait, method), args_sl: args_sl, self_offset: 0, cands: tc_impl_call_candidates(static_trait, q_recv) }, q_got)
+                        return if q_misfit != -1 { q_misfit } else { q_got }
                     }
                 }
                 let static_sig = tc_call_view_sig(tc_static_head_sig(static_head, method))
@@ -50377,14 +50509,45 @@ fn tc_defer_conversion(node: Int, im: Int, source: Int, target: Int) -> Bool {
     false
 }
 
+// E0300 at `Box.from(x)` whose source matches impls of the bare generic qualifier, none of
+// which gives the expected type (sections/03c_protocols.md §3c.2), or -1 when that is not so.
+// A closed head fixes no type here, so a mismatch there stays the place's own.
+fn tc_report_conversion_misfit(node: Int, trait_name: Str, method: Str, src_t: Int, named: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_tid_struct_arg_count(tc_resolve(named)) != 0 || !tc_conversion_side_settled(src_t) || tc_tid_has_unbound_metavar(src_t) != 0 { return -1 }
+    let want = tc_call_hint(node)
+    let idx = tc_trait_fn_tmsig(trait_name, method)
+    if want < 0 || idx < 0 { return -1 }
+    let mut cands: List[CallCandidate] = []
+    for im in tc_conversion_impls_matching(trait_name, src_t, named) {
+        let impl_recv = tc_impl_recv_tids.get(im) ?? -1
+        let binds = tc_conversion_match_binds(im, src_t, named) ?? Map()
+        let head = substitute_typevar_tid(impl_recv, binds)
+        if tc_tid_struct_arg_count(head) == 0 || tc_tid_has_bare_typevar(head) != 0 { return -1 }
+        if types_compatible(want, head) != 0 { return -1 }
+        let shown = tc_trait_instance_shown(trait_name, tc_impl_trait_args(im))
+        let head_shown = tc_type_str(impl_recv)
+        cands.push(CallCandidate { head: head, args: [], shown: "`impl {shown} for {head_shown}` at line {node_line(im)}", line: node_line(im), inst: shown, head_shown: head_shown, im: im, kind: CAND_IMPL })
+    }
+    if cands.len() == 0 { return -1 }
+    tc_drop_deferred_conversion(node)
+    // The body walk reports it; the first walk only keeps the let from a second mismatch.
+    if tc_method_calls.let_value_first_walk { return tc_error_recovery_tid() }
+    tc_calls.reported.insert(node, 1)
+    tc_report_expected_fits_no_candidate(node, idx, named, want, cands, Map())
+}
+
 // `Type.from(x)` / `Type.try_from(x)`. The target is the type the qualifier names; a
 // declared impl answers with its method's return, Self read as that target. The impl's
 // binders take what the source fills in, and a binder the source leaves open gets a fresh
 // metavar, so a bare generic qualifier (`Box.from(xs)`) answers `Box[Int]` for a List[Int].
-fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if named < 0 { return -1 }
     let trait_name = tc_conversion_trait_of(method)
     let named_target = tc_static_conversion_target(trait_name, src_t, named)
+    if named_target == named {
+        let misfit = tc_report_conversion_misfit(node, trait_name, method, src_t, named)
+        if misfit != -1 { return misfit }
+    }
     let found = tc_conversion_impl_for(trait_name, src_t, named_target)
     // A deferred choice may fill the receiver's arguments a bare generic qualifier leaves
     // open, so they get metavariables of their own.
@@ -50567,6 +50730,31 @@ fn tc_where_states_impl_from(head: Int, trait_name: Str, args: List[Int], supers
     false
 }
 
+// The instances a `where` item states for `subject` that hold a type parameter. Each instance of
+// the impl checks such an item, but none checks a closed one, so a closed item proves nothing
+// (as tc_where_proves_bound).
+fn tc_where_open_insts(bounds_node: Int, subject: Int) -> List[BoundInst] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[BoundInst] = []
+    let bounds = if node_kind(bounds_node) == NodeKind.TypeParam { node_elements(bounds_node) } else { -1 }
+    for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
+        for inst in tc_bound_insts_of(sublist_get(bounds, i), subject) {
+            if tc_bound_holds_typevar(subject, inst.args) { out.push(inst) }
+        }
+    }
+    out
+}
+
+// Whether a `where` item of the impl around the body states a bound for `head` that holds a
+// type parameter.
+fn tc_where_item_on_head(head: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    for f in tc_tp_frames {
+        if !tc_frame_is_where(f) { continue }
+        let subject = tc_where_subject_at(f.bounds_node, Map())
+        if subject >= 0 && tc_tid_same_type(subject, head) && tc_where_open_insts(f.bounds_node, subject).len() > 0 { return true }
+    }
+    false
+}
+
 // Whether a `where` item of the impl around the body states some instance of `trait_name`
 // for `head`, whatever its arguments.
 fn tc_where_names_trait(head: Int, trait_name: Str) -> Bool ! TypeCheck.Resolve, Diag.Report {
@@ -50725,7 +50913,8 @@ fn tc_body_obligation_trait_fn(head: StaticHead, head_type: Int, method: Str, ar
 // (tc_static_trait_body_obligation). Answers the call's type when it reports, else -1.
 fn tc_receiver_trait_body_obligation(node: Int, recv: Int, method: Str, form: TraitCallForm, named: Str) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let args_sl = node_args(node)
-    if !tc_call_may_owe_body_obligation(recv, args_sl) { return -1 }
+    // A `where` item on a concrete head is a candidate next to its impls (§3.6).
+    if !tc_call_may_owe_body_obligation(recv, args_sl) && !tc_where_item_on_head(recv) { return -1 }
     // A builtin receiver keys its user impls by its kind's name (tc_builtin_receiver_name).
     let builtin = tc_builtin_receiver_name(recv)
     let tname = if builtin != "" { builtin } else { ty_pool.get(recv).unwrap().name }
@@ -50783,12 +50972,594 @@ fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bo
         if !tc_fn_decl_takes_self(fnsig_pool.get(tm.sig).unwrap().decl) || is_sealed_builtin_trait(tm.trait_name) != 0 { return -1 }
         if !tc_mt_traits(owner, method).contains(tm.trait_name) && !tc_where_names_trait(recv, tm.trait_name) { return -1 }
     }
-    // An impl with binders may hold for every type; its own checks judge the call.
+    // An impl with binders may hold for every type; its own checks judge the call, unless a
+    // `where` item is a candidate of the same rank (§3.6).
+    if tc_where_call_candidates(tc_fresh_instance_tid(recv), tm.trait_name).len() > 0 { return idx }
     for im in tc_impls_of_trait_on(tm.trait_name, recv, []) {
         let b = node_impl_binders(im)
         if b != -1 && sublist_length(b) > 0 { return -1 }
     }
     idx
+}
+
+// Records that the one candidate `c` fixed the types of the call `node`, for the note a later
+// line that needs another type takes (§3.6).
+fn tc_note_call_fixed_by(node: Int, call: Str, c: CallCandidate) ! State {
+    tc_method_calls.fixed_by.insert(node, "{c.shown} is the one candidate at `{call}` on line {node_line(node)}")
+}
+
+// The notes of a mismatch at the value `val` whose type a binding gives, when one candidate
+// fixed that binding's type at its call: `c.a` reads `c`, and `c` is the call's result.
+fn tc_fixed_type_notes(val: Int) -> List[Str] ! State {
+    let mut e = val
+    while e >= 0 && node_kind(e) == NodeKind.FieldAccess { e = node_obj(e) }
+    if e < 0 || node_kind(e) != NodeKind.Ident { return [] }
+    let binder = tc_ident_binder_node(e)
+    if binder < 0 || node_kind(binder) != NodeKind.LetBinding { return [] }
+    let tail = tc_method_calls.fixed_by.get(node_value(binder)) ?? ""
+    if tail == "" { return [] }
+    ["`{node_name(e)}` is {type_to_str(tc_lookup_node_tid(binder))} because {tail}"]
+}
+
+// The type the place of the call `node` expects, as a candidate weighs it, or -1 when the
+// place sets none or a type that says nothing. The formal of a callee's own type parameter is
+// no type of this body, so an argument slot typed by one expects nothing here.
+fn tc_call_hint(node: Int) -> Int {
+    let want = tc_helper_call_want(node)
+    if want < 0 { return -1 }
+    let hint = resolve_alias_tid(tc_resolve(want))
+    if tc_tid_is_no_info(hint) != 0 || tc_tid_has_foreign_typevar(hint) != 0 { -1 } else { hint }
+}
+
+// A candidate for a trait call in a generic body: a `where` item, a bound on a binder or an
+// impl, read as the head and the trait arguments it states (sections/03_types.md §3.6).
+type CallCandidate {
+    // The head the candidate states the trait for.
+    head: Int
+    args: List[Int]
+    // The candidate as its note names it.
+    shown: Str
+    line: Int
+    // The trait instance and the head, as an impl-qualified call writes them.
+    inst: Str
+    head_shown: Str
+    // The impl node of a candidate that is an impl; -1 for a `where` item or a bound.
+    im: Int
+    // CAND_IMPL, CAND_WHERE or CAND_BOUND: a `where` item and a bound both have no impl node,
+    // and their notes and repairs differ.
+    kind: Int
+}
+
+const CAND_IMPL = 0
+const CAND_WHERE = 1
+const CAND_BOUND = 2
+
+// Whether candidate `c` could answer a call at the head `self_t` with the trait arguments
+// `targs`, and, when `want` is a type, give the result `ret` that type. `holes` keeps what each
+// open type stood for, so one map shared by two candidates asks whether both fit at once.
+fn tc_call_candidate_fits(c: CallCandidate, self_t: Int, targs: List[Int], ret: Int, want: Int, holes: Map[Int, Int]) -> Bool {
+    if !tc_tid_same_type_at(c.head, self_t, true, holes) || c.args.len() != targs.len() { return false }
+    for i in 0..targs.len() {
+        if !tc_tid_same_type_at(c.args.get(i).unwrap(), targs.get(i).unwrap(), true, holes) { return false }
+    }
+    if want < 0 || tc_tid_same_type_at(ret, want, true, holes) { return true }
+    // A result with no open part fits as any value of that type would.
+    tc_tid_has_unbound_metavar(ret) == 0 && types_compatible(want, ret) != 0
+}
+
+// The candidates that fit a call, two that give the same types counted once. Of a `where` item
+// or a bound and an impl that agree, the item is the one kept: it is what the body wrote.
+fn tc_fitting_candidates(cands: List[CallCandidate], self_t: Int, targs: List[Int]) -> List[CallCandidate] {
+    let mut groups: List[CallCandidate] = []
+    for c in cands {
+        if !tc_call_candidate_fits(c, self_t, targs, -1, -1, Map()) { continue }
+        let mut joined = false
+        for i in 0..groups.len() {
+            if joined { continue }
+            let g = groups.get(i).unwrap()
+            let holes: Map[Int, Int] = Map()
+            if tc_call_candidate_fits(g, self_t, targs, -1, -1, holes) && tc_call_candidate_fits(c, self_t, targs, -1, -1, holes) {
+                if g.im >= 0 && c.im < 0 { groups.set(i, c) }
+                joined = true
+            }
+        }
+        if !joined { groups.push(c) }
+    }
+    groups
+}
+
+// What the two stages of sections/03_types.md §3.6 leave of the candidates for a call.
+type CandidateVerdict {
+    // The receiver and the arguments fit no candidate.
+    NoneFits
+    // The expected type removed each candidate in `groups`, which the arguments fit.
+    WantFitsNone(groups: List[CallCandidate])
+    // Two or more fit and give different types.
+    Tie(kept: List[CallCandidate])
+    One(c: CallCandidate)
+}
+
+// The receiver and the arguments select the candidates that fit (`self_t`, `targs`), then the
+// expected type `want`, when it is a type, removes each whose result (`ret_of`) is not it.
+fn tc_candidate_verdict(cands: List[CallCandidate], self_t: Int, targs: List[Int], ret_of: fn(CallCandidate) -> Int ! State, want: Int) -> CandidateVerdict ! State {
+    let groups = tc_fitting_candidates(cands, self_t, targs)
+    if groups.len() == 0 { return CandidateVerdict.NoneFits }
+    let mut kept: List[CallCandidate] = []
+    for g in groups {
+        if tc_call_candidate_fits(g, self_t, targs, ret_of(g), want, Map()) { kept.push(g) }
+    }
+    if kept.len() == 0 { return CandidateVerdict.WantFitsNone(groups) }
+    if kept.len() >= 2 { return CandidateVerdict.Tie(kept) }
+    CandidateVerdict.One(kept.get(0).unwrap())
+}
+
+// A trait call whose candidates the two stages weigh: the trait function `idx` called as
+// `call` on the head `recv`, its arguments `self_offset` parameters in.
+type CandidateCall {
+    node: Int
+    call: Str
+    recv: Int
+    idx: Int
+    args_sl: Int
+    self_offset: Int
+    cands: List[CallCandidate]
+}
+
+// The error for a verdict that leaves the call no one candidate, with the trait arguments
+// `targs` the trial left, what the arguments fixed of the function's own type parameters
+// (`own`), and the expected type `want`; -1 for one candidate.
+fn tc_report_candidate_verdict(cc: CandidateCall, targs: List[Int], own: Map[Str, Int], want: Int, v: CandidateVerdict) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tm = tc_tmsig_pool.get(cc.idx).unwrap()
+    match v {
+        CandidateVerdict.One(_) => return -1
+        _ => {}
+    }
+    // The first walk of a `let` value may not have the annotation's hint yet; the body walk
+    // reports.
+    if tc_method_calls.let_value_first_walk { return tc_error_recovery_tid() }
+    tc_method_calls.hard.insert(cc.node, 1)
+    match v {
+        CandidateVerdict.NoneFits => tc_report_no_candidate_fits(cc.node, cc.call, tm.trait_name, tm.method, cc.recv, targs, cc.cands)
+        CandidateVerdict.WantFitsNone(groups) => tc_report_expected_fits_no_candidate(cc.node, cc.idx, cc.recv, want, groups, own)
+        CandidateVerdict.Tie(kept) => tc_report_candidate_tie(cc.node, cc.call, tm.trait_name, tm.method, kept)
+        CandidateVerdict.One(_) => -1
+    }
+}
+
+// `cands` in the order the source writes them.
+fn tc_candidates_in_source_order(cands: List[CallCandidate]) -> List[CallCandidate] {
+    cands.sort_by(fn(a: CallCandidate, b: CallCandidate) -> Ordering { a.line.cmp(b.line) })
+}
+
+// The impl-qualified call that picks each of `ordered`.
+fn tc_candidate_qualified_calls(trait_key: Str, method: Str, ordered: List[CallCandidate]) -> List[Str] {
+    let mut lines: List[Str] = []
+    for c in ordered {
+        for l in tc_impl_qualified_calls([trait_key], [c.inst], c.head_shown, method, false) { lines.push(l) }
+    }
+    lines
+}
+
+// E0306 for a call that no candidate fits (sections/03_types.md §3.6): the call names the
+// instance its arguments need, and a note names each candidate. An impl-qualified call gives
+// the arguments the parameter types of the one it names, so it is the help even for a literal
+// that the open trait argument made `Int`.
+fn tc_report_no_candidate_fits(node: Int, call: Str, trait_key: Str, method: Str, recv: Int, targs: List[Int], cands: List[CallCandidate]) -> Int ! TypeCheck.Resolve, Diag.Report {
+    let ordered = tc_candidates_in_source_order(cands)
+    let mut notes: List[Str] = []
+    for c in ordered { notes.push("{c.shown} does not fit") }
+    let mut need: List[Int] = []
+    for t in targs { need.push(tc_resolve(t)) }
+    let help = "use an impl-qualified call to choose one: {tc_candidate_qualified_calls(trait_key, method, ordered).join(" or ")}"
+    // An argument of an associated type leaves the trait arguments open: name the trait alone.
+    let open = need.len() > 0 && need.all(fn(t: Int) -> Bool { tc_tid_has_unbound_metavar(t) != 0 })
+    let needs = if open { "an impl of {tc_trait_shown(trait_key)} for {tc_type_str(recv)}" } else { "`impl {tc_trait_instance_shown(trait_key, need)} for {tc_type_str(recv)}`" }
+    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
+        "`{call}` needs {needs}, and no candidate fits", node, help, notes)
+    tc_error_recovery_tid()
+}
+
+// E0301 for candidates that fit a call and give different types: a note names each, in the
+// order the source writes them, and the help is the repair that picks one.
+fn tc_report_candidate_tie(node: Int, call: Str, trait_key: Str, method: Str, kept: List[CallCandidate]) -> Int ! Diag.Report {
+    let ordered = tc_candidates_in_source_order(kept)
+    let mut notes: List[Str] = []
+    for c in ordered { notes.push("{c.shown} fits") }
+    let lines = tc_candidate_qualified_calls(trait_key, method, ordered)
+    // A binding that receives the result takes the annotation; a call with no binding takes an
+    // impl-qualified call.
+    let help = if tc_method_calls.unannotated_let_values.contains_key(node) {
+        "annotate the binding that receives the result with the type it should have"
+    } else {
+        "use an impl-qualified call to choose one: {lines.join(" or ")}"
+    }
+    diag_error_at_notes("CannotInferType", CANNOT_INFER_TYPE, "cannot infer the types of `{call}`: {ordered.len()} candidates fit and give different types, and a later use does not choose", node, help, notes)
+    tc_error_recovery_tid()
+}
+
+// Puts in `binds` each associated type that the impl `im` of `trait_key` binds, read under the
+// impl's binders `ibinds`. A head that is no type parameter has no projection to give them.
+fn tc_bind_impl_assocs(binds: Map[Str, Int], im: Int, trait_key: Str, ibinds: Map[Str, Int]) {
+    for assoc in tc_trait_assoc_of(trait_key) {
+        let at = tc_impl_assoc_tid(im, assoc)
+        if at < 0 { continue }
+        let t = substitute_typevar_tid(at, ibinds)
+        binds.insert("Self.{assoc}", t)
+        binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), t)
+    }
+}
+
+// The binds of a call of the trait function `idx` at the head `recv` that candidate `c` answers.
+fn tc_candidate_call_binds(c: CallCandidate, idx: Int, recv: Int) -> Map[Str, Int] {
+    let binds = tc_bound_call_binds(recv, idx, c.args)
+    if c.im < 0 { return binds }
+    let none: Map[Str, Int] = Map()
+    let ibinds = tc_impl_instance_binds(c.im, recv, c.args) ?? none
+    tc_bind_impl_assocs(binds, c.im, tc_tmsig_pool.get(idx).unwrap().trait_name, ibinds)
+    binds
+}
+
+// The type the call of the trait function `idx` gives through candidate `c`, at the head
+// `recv`. An impl's binders take what the head fixes; one the head leaves open stays as the
+// impl writes it.
+// `own` holds what the arguments fixed of the function's own type parameters.
+fn tc_candidate_gives(c: CallCandidate, idx: Int, recv: Int, own: Map[Str, Int]) -> Int {
+    let tm = tc_tmsig_pool.get(idx).unwrap()
+    if c.im < 0 { return substitute_typevar_tid(tc_trait_fn_ret_with_own(tm, own), tc_bound_call_binds(c.head, idx, c.args)) }
+    let impl_recv = tc_impl_recv_tids.get(c.im) ?? -1
+    let found: Map[Str, Int] = Map()
+    unify_typevar_binds(impl_recv, recv, found)
+    // A conversion's source fixes the head per candidate, which `recv` leaves open.
+    let from_head: Map[Str, Int] = Map()
+    unify_typevar_binds(impl_recv, c.head, from_head)
+    let mut b: Map[Str, Int] = Map()
+    for (k, v) in from_head {
+        if tc_tid_has_unbound_metavar(v) == 0 { b.insert(k, v) }
+    }
+    for (k, v) in found {
+        if tc_tid_has_unbound_metavar(v) == 0 { b.insert(k, v) }
+    }
+    let mut args: List[Int] = []
+    for a in tc_impl_trait_args(c.im) { args.push(substitute_typevar_tid(a, b)) }
+    let binds = tc_bound_call_binds(substitute_typevar_tid(impl_recv, b), idx, args)
+    tc_bind_impl_assocs(binds, c.im, tm.trait_name, b)
+    substitute_typevar_tid(tc_trait_fn_ret_with_own(tm, own), binds)
+}
+
+// The note that names candidate `c` and the type `gives` it gives (sections/03_types.md §3.6
+// *The expected type fits no candidate*).
+fn tc_candidate_gives_note(c: CallCandidate, gives: Int) -> Str {
+    let shown = if c.kind == CAND_WHERE {
+        "the `where` item `{c.head_shown}: {c.inst}` at line {c.line}"
+    } else if c.kind == CAND_BOUND {
+        "the bound `{c.head_shown}: {c.inst}` at line {c.line}"
+    } else {
+        "`impl {c.inst} for {c.head_shown}`"
+    }
+    "{shown} gives {tc_type_str(gives)}"
+}
+
+// The repair that makes the `where` item or the bound `c` also give `want`, and what it costs,
+// or "" for an impl, or when no other instance of the trait gives `want`: a result that holds
+// no trait argument, or one whose other parts already differ from `want`.
+fn tc_candidate_widen_help(c: CallCandidate, idx: Int, want: Int, own: Map[Str, Int]) -> Str ! State {
+    if c.kind == CAND_IMPL { return "" }
+    let tm = tc_tmsig_pool.get(idx).unwrap()
+    let b: Map[Str, Int] = Map()
+    unify_typevar_binds(tm.ret_tid, want, b)
+    let mut args: List[Int] = []
+    let mut widened = false
+    for k in 0..tm.tparams_count {
+        let name = tc_trait_tparam_names.get(tm.tparams_start + k).unwrap()
+        let tp_node = tc_trait_tparam_nodes.get(tm.tparams_start + k) ?? NO_BINDER_NODE
+        match b.get(tc_binder_key(tp_node, name)) {
+            Some(t) => {
+                args.push(t)
+                widened = true
+            }
+            None => args.push(c.args.get(k) ?? TYPE_UNKNOWN)
+        }
+    }
+    if !widened { return "" }
+    let widened_gives = substitute_typevar_tid(tc_trait_fn_ret_with_own(tm, own), tc_bound_call_binds(c.head, idx, args))
+    if !tc_tid_same_type_at(widened_gives, want, false, Map()) { return "" }
+    let inst = tc_trait_instance_shown(tm.trait_name, args)
+    if inst == c.inst { return "" }
+    let w = tc_type_str(want)
+    if c.kind == CAND_WHERE {
+        return "if the impl should also give {w}, write `where {c.head_shown}: {inst}`; every user of the impl must then meet it"
+    }
+    let binder = tc_tid_binder(c.head)
+    let on_fn = binder >= 0 && tc_current_fn_node >= 0 && !tc_binder_of_impl(binder)
+    // In a closure the binder is still the enclosing function's, which its callers meet.
+    let cost = if on_fn { "every caller of `{tc_calls.written_names.get(tc_current_fn_node) ?? node_name(tc_current_fn_node)}` must then meet it" } else { "every user of the impl must then meet it" }
+    "if `{c.head_shown}` should also give {w}, write the bound `{c.head_shown}: {inst}`; {cost}"
+}
+
+// The one impl a call resolves to is a candidate as well (§3.6): when the call's result `got`
+// does not fit the expected type, the judge says whether that impl fixed the result, and the
+// error is then E0300 at the call with the impl's note. -1 leaves the usual mismatch.
+fn tc_one_impl_want_check(cc: CandidateCall, got: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if cc.idx < 0 || got < 0 { return -1 }
+    // Read first: most calls have no expected type, or one the result fits.
+    let want = tc_call_hint(cc.node)
+    if want < 0 || types_compatible(want, got) != 0 { return -1 }
+    match tc_weigh_instance_call(cc) {
+        InstancePick.Settled(t) => t
+        _ => -1
+    }
+}
+
+// E0300 for a call whose expected type `want` removes every candidate that fits its receiver
+// and arguments (sections/03_types.md §3.6 *The expected type fits no candidate*): the error
+// is at the call, a label marks the written type, and a note names each candidate with the
+// type it gives.
+fn tc_report_expected_fits_no_candidate(node: Int, idx: Int, recv: Int, want: Int, groups: List[CallCandidate], own: Map[Str, Int]) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let ordered = tc_candidates_in_source_order(groups)
+    let mut notes: List[Str] = []
+    let mut gives_shown: List[Str] = []
+    let mut widen = ""
+    for c in ordered {
+        let gives = tc_candidate_gives(c, idx, recv, own)
+        notes.push(tc_candidate_gives_note(c, gives))
+        let g = "`{tc_type_str(gives)}`"
+        if !gives_shown.contains(g) { gives_shown.push(g) }
+        if widen == "" { widen = tc_candidate_widen_help(c, idx, want, own) }
+    }
+    let w = tc_type_str(want)
+    let msg = if ordered.len() == 1 {
+        "expected {w}, got {tc_type_str(tc_candidate_gives(ordered.get(0).unwrap(), idx, recv, own))}"
+    } else {
+        "expected {w}, and no candidate gives {w}"
+    }
+    let place = tc_method_calls.expected_place.get(node) ?? ExpectedPlace { site: -1, kind: PlaceKind.Other }
+    let mut helps: List[Str] = []
+    match place.kind {
+        PlaceKind.Annotation => helps.push("change the annotation to {gives_shown.join(" or ")}")
+        PlaceKind.Return => helps.push("change the return type to {gives_shown.join(" or ")}")
+        PlaceKind.Other => {}
+    }
+    if widen != "" { helps.push(widen) }
+    let help = helps.join("\n")
+    tc_errors.push(msg)
+    let label = "expected because of this"
+    let site = place.site
+    if site < 0 {
+        diag_error_at_notes("TypeError", TYPE_ERROR, msg, node, help, notes)
+        return tc_error_recovery_tid()
+    }
+    let wo = tc_written_operand(site)
+    if diag_file_for_node(site) != diag_file_for_node(node) {
+        notes.push("{label}, at {diag_normalize_path(diag_file_for_node(site))}:{wo.line}:{wo.col}")
+        diag_error_at_notes("TypeError", TYPE_ERROR, msg, node, help, notes)
+        return tc_error_recovery_tid()
+    }
+    let before = diag_entry_count()
+    diag_error_at_notes("TypeError", TYPE_ERROR, msg, node, help, notes)
+    let end_col = if wo.end_line == wo.line && wo.end_col > 0 { wo.end_col } else { wo.col + 1 }
+    diag_add_label_since(before, wo.line, wo.col, end_col, label)
+    tc_error_recovery_tid()
+}
+
+// The `where` items of the impl around the body that state an instance of `trait_name` for a
+// head that could be `self_t`, each a candidate for a call.
+fn tc_where_call_candidates(self_t: Int, trait_name: Str) -> List[CallCandidate] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[CallCandidate] = []
+    for f in tc_tp_frames {
+        if !tc_frame_is_where(f) { continue }
+        let subject = tc_where_subject_at(f.bounds_node, Map())
+        if subject < 0 || !tc_tid_same_type_at(subject, self_t, true, Map()) { continue }
+        let head_shown = tc_type_str(subject)
+        let line = node_line(f.bounds_node)
+        for inst in tc_where_open_insts(f.bounds_node, subject) {
+            if inst.tr != trait_name { continue }
+            let shown = tc_trait_instance_shown(trait_name, inst.args)
+            out.push(CallCandidate { head: subject, args: inst.args, shown: "the `where` item `{head_shown}: {shown}` at line {line}", line: line, inst: shown, head_shown: head_shown, im: -1, kind: CAND_WHERE })
+        }
+    }
+    out
+}
+
+// Each impl of `trait_name` on the type of `recv` as a candidate for a call, its binders fresh
+// so a candidate binds no type parameter of the impl.
+fn tc_impl_call_candidates(trait_name: Str, recv: Int) -> List[CallCandidate] {
+    let mut out: List[CallCandidate] = []
+    for im in tc_impls_of_trait_on(trait_name, recv, []) {
+        let impl_recv = tc_impl_recv_tids.get(im) ?? -1
+        if impl_recv < 0 { continue }
+        let mut fresh: Map[Str, Int] = Map()
+        let b = node_impl_binders(im)
+        for i in 0..(if b == -1 { 0 } else { sublist_length(b) }) {
+            let bn = sublist_get(b, i)
+            fresh.insert(tc_binder_key(bn, node_name(bn)), make_metavar())
+        }
+        let written = tc_impl_trait_args(im)
+        let mut args: List[Int] = []
+        for a in written { args.push(substitute_typevar_tid(a, fresh)) }
+        let shown = tc_trait_instance_shown(trait_name, written)
+        let head_shown = tc_type_str(impl_recv)
+        let line = node_line(im)
+        out.push(CallCandidate { head: substitute_typevar_tid(impl_recv, fresh), args: args, shown: "`impl {shown} for {head_shown}` at line {line}", line: line, inst: shown, head_shown: head_shown, im: im, kind: CAND_IMPL })
+    }
+    out
+}
+
+// Each instance of `trait_name` the bounds and `where` items of the type parameter `tv` name
+// as a candidate.
+fn tc_bound_call_candidates(tv: Int, trait_name: Str) -> List[CallCandidate] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[CallCandidate] = []
+    let binder = tc_tid_binder(tv)
+    if binder < 0 { return out }
+    let tp = tc_type_str(tv)
+    let mut seen: List[List[Int]] = []
+    // A `where` item on the parameter is its own candidate, named and repaired as one.
+    for bn in tc_binder_bound_nodes(binder) {
+        if bn < 0 || node_kind(bn) != NodeKind.TypeParam { continue }
+        let where_item = bn != binder && tc_trait_args.where_keys.contains_key(bn)
+        let line = node_line(bn)
+        let bounds = node_elements(bn)
+        for i in 0..(if bounds == -1 { 0 } else { sublist_length(bounds) }) {
+            let b = sublist_get(bounds, i)
+            if tc_bound_trait(b) != trait_name { continue }
+            let args = tc_resolve_type_args(node_elements(b))
+            if args.len() == 0 || tc_arg_lists_hold(seen, args) { continue }
+            seen.push(args)
+            let shown = tc_trait_instance_shown(trait_name, args)
+            let what = if where_item { "the `where` item" } else { "the bound" }
+            out.push(CallCandidate { head: tv, args: args, shown: "{what} `{tp}: {shown}` at line {line}", line: line, inst: shown, head_shown: tp, im: -1, kind: if where_item { CAND_WHERE } else { CAND_BOUND } })
+        }
+    }
+    out
+}
+
+// What weighing the candidates for a call of the trait function `idx` gives.
+type InstancePick {
+    // No candidate fits: the caller reports as it does with none.
+    NoFit
+    // The weighing reported, or leaves the call to the body walk: the call's type.
+    Settled(tid: Int)
+    // One candidate fits.
+    Picked(c: CallCandidate)
+}
+
+// The trait function's result with what the arguments fixed of its own type parameters
+// (`own`). The signature's result names those parameters as the arguments bind them.
+fn tc_trait_fn_ret_with_own(tm: TraitMethodSigEntry, own: Map[Str, Int]) -> Int {
+    if own.len() == 0 { return tm.ret_tid }
+    substitute_typevar_tid(fnsig_pool.get(tm.sig).unwrap().ret, own)
+}
+
+// Two projections that a bound gives at the same trait arguments are one type, though each call
+// builds its own.
+fn tc_same_assoc_type(a: Int, b: Int) -> Bool {
+    match (tc_projection_of(tc_resolve(a)), tc_projection_of(tc_resolve(b))) {
+        (Some(p), Some(q)) => {
+            if p.trait_key != q.trait_key || p.assoc != q.assoc || p.owner_binder != q.owner_binder || p.args.len() != q.args.len() { return false }
+            for k in 0..p.args.len() {
+                if !tc_tid_same_type_at(p.args.get(k).unwrap(), q.args.get(k).unwrap(), true, Map()) { return false }
+            }
+            true
+        }
+        _ => tc_tid_same_type_at(a, b, true, Map())
+    }
+}
+
+// The candidates of `cc` that give each associated type in `open_assocs` the type the arguments
+// gave it. An associated type no argument fixed keeps every candidate.
+fn tc_candidates_with_assocs(cc: CandidateCall, open_assocs: List[(Str, Int)]) -> List[CallCandidate] {
+    let mut out: List[CallCandidate] = []
+    for c in cc.cands {
+        let binds = tc_candidate_call_binds(c, cc.idx, cc.recv)
+        let mut fits = true
+        for (assoc, open) in open_assocs {
+            let got = tc_resolve(open)
+            if tc_tid_is_metavar(got) { continue }
+            let own = binds.get("Self.{assoc}") ?? -1
+            // An impl's binding that names a type parameter the head leaves open is decided per instance.
+            if own < 0 || tc_tid_has_bare_typevar(own) != 0 && c.im >= 0 { continue }
+            if !tc_same_assoc_type(own, got) { fits = false }
+        }
+        if fits { out.push(c) }
+    }
+    out
+}
+
+// A call through a type parameter, or on a type, that holds the trait of the function at two
+// or more instances: the arguments and the expected type weigh the candidates
+// (sections/03_types.md §3.6). Two that fit and give different types are E0301.
+fn tc_weigh_instance_call(cc: CandidateCall) -> InstancePick ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let tm = tc_tmsig_pool.get(cc.idx).unwrap()
+    // Written type arguments answer the function's own type parameters; the usual path reads them.
+    let own_tps = tc_decl_has_own_type_params(fnsig_pool.get(tm.sig).unwrap().decl) != 0
+    if own_tps && node_type_params(cc.node) != -1 { return InstancePick.NoFit }
+    // A let's value is walked twice: the second trial's error is a duplicate the report drops,
+    // so the mark below would not see it.
+    if tc_method_calls.hard.contains_key(cc.node) { return InstancePick.Settled(tc_error_recovery_tid()) }
+    let mut targs: List[Int] = []
+    for _ in 0..tm.tparams_count { targs.push(make_metavar()) }
+    let mut binds = tc_bound_call_binds(cc.recv, cc.idx, targs)
+    // Each candidate gives its own type for an associated type: an impl the type it binds, a
+    // bound its projection, which at the open trait arguments is another type. The trial leaves
+    // each open, and the type an argument gives it removes the candidates that give another.
+    let mut open_assocs: List[(Str, Int)] = []
+    for assoc in tc_trait_assoc_of(tm.trait_name) {
+        let open = make_metavar()
+        binds.insert("Self.{assoc}", open)
+        binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), open)
+        open_assocs.push((assoc, open))
+    }
+    // A result that names no trait argument and no associated type is the same through each
+    // candidate, so the expected type removes none: a mismatch is the usual one.
+    let ret_by_candidate = tc_tid_has_unbound_metavar(substitute_typevar_tid(tm.ret_tid, binds)) != 0
+    let mark = tc_report_mark()
+    // A trial links nothing (call -1): the chosen instance's check links the arguments.
+    let tids = tc_check_arg_types_with_binds(cc.call, tm.sig, cc.args_sl, cc.self_offset, -1, binds)
+    // An argument that is an error was reported where it was walked, so the weighing adds none.
+    if tc_reported_since(mark) || tids.any(fn(t: Int) -> Bool { tc_tid_is_no_info(t) != 0 }) {
+        tc_method_calls.hard.insert(cc.node, 1)
+        return InstancePick.Settled(tc_error_recovery_tid())
+    }
+    for (assoc, open) in open_assocs {
+        match tc_projection_of(tc_resolve(open)) {
+            Some(p) => {
+                if p.trait_key == tm.trait_name && p.assoc == assoc && p.owner_binder == tc_tid_binder(cc.recv) && p.args.len() == targs.len() {
+                    for k in 0..targs.len() { let _ = tc_unify(targs.get(k).unwrap(), p.args.get(k).unwrap()) }
+                }
+            }
+            None => {}
+        }
+    }
+    let fit = tc_candidates_with_assocs(cc, open_assocs)
+    // The arguments fix the function's own type parameters, the same through each candidate.
+    let own = if own_tps { build_typevar_binds(tm.sig, cc.args_sl, tids, cc.self_offset) } else { Map() }
+    let sig_ret = tc_trait_fn_ret_with_own(tm, own)
+    // An associated type in the result is the one each candidate gives.
+    let ret_of = fn(c: CallCandidate) -> Int {
+        let cb = tc_candidate_call_binds(c, cc.idx, cc.recv)
+        let mut rb: Map[Str, Int] = Map()
+        for (k, t) in binds { rb.insert(k, t) }
+        for (assoc, _) in open_assocs {
+            match cb.get("Self.{assoc}") {
+                Some(t) => {
+                    rb.insert("Self.{assoc}", t)
+                    rb.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), t)
+                }
+                None => {}
+            }
+        }
+        substitute_typevar_tid(sig_ret, rb)
+    }
+    let hint = if ret_by_candidate { tc_call_hint(cc.node) } else { -1 }
+    let v = tc_candidate_verdict(fit, cc.recv, targs, ret_of, hint)
+    match v {
+        CandidateVerdict.One(c) => return InstancePick.Picked(c)
+        CandidateVerdict.NoneFits => {
+            if cc.cands.len() == 0 { return InstancePick.NoFit }
+            // One candidate is the signature the call has: an argument that fails it is the
+            // usual argument error, which the check through that candidate reports.
+            if cc.cands.len() == 1 { return InstancePick.Picked(cc.cands.get(0).unwrap()) }
+        }
+        _ => {}
+    }
+    InstancePick.Settled(tc_report_candidate_verdict(cc, targs, own, hint, v))
+}
+
+// The call `tc_weigh_instance_call` weighs, answered through the candidate it picks. -1 when
+// the weighing leaves the call to the caller's own path.
+fn tc_pick_instance_call(cc: CandidateCall) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let picked = match tc_weigh_instance_call(cc) {
+        InstancePick.NoFit => return -1
+        InstancePick.Settled(t) => return t
+        InstancePick.Picked(c) => c
+    }
+    let args = picked.args
+    let tm = tc_tmsig_pool.get(cc.idx).unwrap()
+    nr_note_call_decl(cc.node, tc_trait_method_decl(tm.trait_name, tm.method))
+    tc_record_instance_trait(cc.node, tm.trait_name, args)
+    // `T.from(x)` converts the source to the head T, and `x.into()` the receiver to the target.
+    if args.len() == 1 && tc_is_conversion_trait(tm.trait_name) { tc_record_conversion_sides(cc.node, args.get(0).unwrap(), cc.recv) }
+    if args.len() == 1 && tc_mirror_impl_trait(tm.trait_name) != "" { tc_record_conversion_sides(cc.node, cc.recv, args.get(0).unwrap()) }
+    tc_bound_method_call("{tc_trait_shown(tm.trait_name)}.{tm.method}", cc.idx, cc.node, cc.args_sl, cc.self_offset, tc_candidate_call_binds(picked, cc.idx, cc.recv))
 }
 
 // Checks the arguments against the trait function `idx` with each trait argument open, and
@@ -50843,12 +51614,43 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, form: 
     }
     // The type the place of this call expects fixes what the arguments leave open: a bare
     // generic head (`Cfg.load(..)`), or a trait argument only the result holds (`Get[R]`). Only
-    // the call's own place counts, as an enclosing expression's type is not the call's. A
-    // `where` item proves the call once they are fixed, but is not a source of them (§3.4).
+    // the call's own place counts, as an enclosing expression's type is not the call's.
+    let hint = tc_call_hint(node)
+    // A `where` item and the impls of the head are candidates of one rank (§3.6): one that
+    // fits fixes the head and the trait arguments; two that give different types tie. The
+    // first walk of a `let` value may not have the annotation's hint yet; the body walk weighs.
+    let where_cands = tc_where_call_candidates(self_t, tm.trait_name)
+    let weighs_later = tc_method_calls.let_value_first_walk && where_cands.len() > 0
+    let mut picked = false
+    if where_cands.len() > 0 && !tc_method_calls.let_value_first_walk {
+        let mut cands = where_cands
+        for c in tc_impl_call_candidates(tm.trait_name, recv) { cands.push(c) }
+        let cc = CandidateCall { node: node, call: call, recv: recv, idx: idx, args_sl: args_sl, self_offset: self_offset, cands: cands }
+        let v = tc_candidate_verdict(cands, self_t, targs, fn(_: CallCandidate) -> Int { ret }, hint)
+        match v {
+            CandidateVerdict.One(c) => {
+                // An impl answers the call on the usual path, as it does with no `where` item.
+                if c.im >= 0 { return -1 }
+                let _ = tc_unify(self_t, c.head)
+                for i in 0..targs.len() { let _ = tc_unify(targs.get(i).unwrap(), c.args.get(i).unwrap()) }
+                tc_note_call_fixed_by(node, call, c)
+                picked = true
+            }
+            // When the arguments fit none, a receiver or a trait-qualified call takes the usual
+            // path, which names the `where` item they need; a static head has no member to
+            // reach there.
+            CandidateVerdict.NoneFits => {
+                if !receiver { return tc_report_candidate_verdict(cc, targs, Map(), hint, v) }
+            }
+            _ => return tc_report_candidate_verdict(cc, targs, Map(), hint, v)
+        }
+    }
     let want = tc_helper_call_want(node)
-    if want >= 0 {
-        let hint = resolve_alias_tid(tc_resolve(want))
-        if tc_tid_same_type_at(ret, hint, true, Map()) { let _ = tc_unify(ret, hint) }
+    // On the first walk a `where` item is not weighed yet, so the expected type must not settle
+    // a head the body walk may find the item does not give (E0300 there, not E0306 here).
+    if !picked && want >= 0 && !weighs_later {
+        let expected = resolve_alias_tid(tc_resolve(want))
+        if tc_tid_same_type_at(ret, expected, true, Map()) { let _ = tc_unify(ret, expected) }
     }
     let mut holds_param = false
     let mut fn_binder = false
@@ -50864,6 +51666,13 @@ fn tc_body_obligation_trial(node: Int, recv: Int, idx: Int, args_sl: Int, form: 
         if tc_holds_fn_binder(t) { fn_binder = true }
     }
     let head_open = tc_tid_has_unbound_metavar(self_t) != 0
+    // A `where` item on a concrete head answers the call itself; the usual path knows only
+    // the impls.
+    if picked && !head_open && !holds_param && tc_conversion_side_class(self_t) != 1 {
+        nr_note_call_decl(node, tc_trait_method_decl(tm.trait_name, tm.method))
+        let _ = check_arg_shapes_with_binds(call, tm.sig, args_sl, self_offset, node, binds)
+        return ret
+    }
     // An open head may come to hold a type parameter, so only a settled one returns early.
     if !head_open && !holds_param && tc_conversion_side_class(self_t) != 1 {
         if !receiver { tc_calls.settled_static_calls.insert(node) }
@@ -56667,7 +57476,7 @@ fn tc_infer_returned_value(val: Int, returns_value: Bool) -> Int ! TypeCheck.Res
     if returns_value {
         tc_note_fn_row_flow(val, tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", tc_current_fn_node, 0))
         tc_note_closure_expected_at(val, tc_calls.ret_ann, tc_current_fn_ret)
-        tc_seed_expected_into_value(val, tc_current_fn_ret)
+        tc_seed_expected_at_return(val)
     }
     if returns_value { tc_infer_value(val) } else { infer_type(val) }
 }
@@ -56783,7 +57592,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 if tc_block_tail_value(seed_tail) != -1 { hint_tail = seed_tail }
                 tc_note_fn_row_flow(tc_block_tail_value(seed_tail), tc_current_fn_ret, tc_fr_slot(FR_SLOT_RETURN, tc_current_fn_name, "", tc_current_fn_node, 0))
                 tc_note_closure_expected_at(tc_block_tail_value(seed_tail), tc_calls.ret_ann, tc_current_fn_ret)
-                tc_seed_expected_into_value(tc_block_tail_value(seed_tail), tc_current_fn_ret)
+                tc_seed_expected_at_return(tc_block_tail_value(seed_tail))
             }
         }
         let value_tail = tc_value_tail_stmt(node, value_fn_body || in_value != 0)
@@ -56893,7 +57702,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         if val != -1 {
             tc_note_fn_row_flow(val, declared_tid, tc_fr_slot(FR_SLOT_BIND, node_name(node), "", -1, 0))
             tc_note_closure_expected_at(val, type_ann, declared_tid)
-            tc_seed_expected_into_value(val, declared_tid)
+            tc_seed_expected_at_place(val, declared_tid, type_ann, PlaceKind.Annotation)
             // With no annotation the value has no expected type: the expectation of the block
             // this `let` sits in is the block's TAIL's, not this value's.
             let let_hint = if tc_tid_is_no_info(declared_tid) == 0 { resolve_alias_tid(declared_tid) } else { -1 }
@@ -56908,7 +57717,9 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             if assignment_types_compatible(declared_tid, inferred_tid, val) == 0 {
                 if !tc_closure_checked_against(val, declared_tid) {
                     let (declared_s, got_s) = tc_type_pair_strs(declared_tid, inferred_tid)
+                    let before = diag_entries.len()
                     tc_report_declared_mismatch("{tc_let_subject(node)}: declared type {declared_s} but got {got_s}{tc_fn_mismatch_suffix(declared_tid, inferred_tid)}", node, val, declared_tid, inferred_tid)
+                    diag_add_notes_since(before, tc_fixed_type_notes(val))
                 }
             } else {
                 // A declared let type is an expected-type source for the value's
@@ -58748,7 +59559,7 @@ fn tc_stamp_annotated_global_init(l: Int, l_val: Int) ! TypeCheck.Resolve, TypeC
     // initializer still answers to its own annotation, so an empty `[]` there is not open.
     let declared = if tc_value_decl_poisoned(l) { tc_module_let_written_tid(l) } else { tc_lookup_node_tid(l) }
     tc_note_fn_row_flow(l_val, declared, tc_fr_slot(FR_SLOT_BIND, node_name(l), "", -1, 0))
-    tc_seed_expected_into_value(l_val, declared)
+    tc_seed_expected_at_place(l_val, declared, node_target(l), PlaceKind.Annotation)
     let hint = if tc_tid_is_no_info(declared) == 0 { resolve_alias_tid(declared) } else { tc_construct_hint }
     let written = if tc_tid_is_no_info(declared) == 0 { tc_link_binding(node_target(l), l) } else { tc_link_here() }
     let v_tid = tc_infer_walked_let_value(l_val, tc_let_binder_name(l), hint, written)
