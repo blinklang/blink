@@ -1,0 +1,74 @@
+// A name in `@capabilities(...)` is an effect slot like a row entry: an unknown name is one
+// E0538 at the name (sections/04_effects.md §4.3), and the budget check adds nothing for it.
+
+import std.fs
+import compiler.{compile_to_program, check_unused_imports}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+import typecheck_probe_helpers.{sh}
+
+let LIB: Str = "pub effect Log \{ effect Emit \{ fn emit(msg: Str) } }\n\npub effect Store \{\n    effect Read \{ fn get(key: Str) -> Int }\n}\n"
+
+fn reports(main_src: Str) -> List[Str] ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_caps_slots.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", LIB).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        check_unused_imports()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" || d.name == "UnusedImport" {
+                out.push("{d.code} {d.name} {d.line}:{d.col}-{d.end_line}:{d.end_col}: {d.message}")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+test "an unknown name in a budget is one E0538 at the name" {
+    assert_eq(reports("@capabilities(Nope, IO.Print)\n\nfn main() \{ io.println(\"x\") }\n"), ["E0538 UnknownEffect 1:15-1:19: unknown effect `Nope`"])
+}
+
+test "a function that spells the rejected name gets no budget error" {
+    let src = "@capabilities(Nope)\n\nfn work() ! Nope \{ }\n\nfn main() \{ }\n"
+    assert_eq(reports(src), ["E0538 UnknownEffect 1:15-1:19: unknown effect `Nope`", "E0538 UnknownEffect 3:13-3:17: unknown effect `Nope`"])
+}
+
+test "a real effect outside the budget still gives the budget error" {
+    let src = "@capabilities(IO.Print)\n\nfn work() ! FS.Read \{ }\n\nfn main() \{ }\n"
+    let got = reports(src)
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("E0501 CapabilityBudgetExceeded"))
+}
+
+test "a rejected name beside a real effect outside the budget gives both errors once" {
+    let src = "@capabilities(Nope)\n\nfn work() ! FS.Read \{ }\n\nfn main() \{ }\n"
+    let got = reports(src)
+    assert_eq(got.len(), 2)
+    assert(got.get(0).unwrap().starts_with("E0538 UnknownEffect 1:15-1:19"))
+    assert(got.get(1).unwrap().starts_with("E0501 CapabilityBudgetExceeded"))
+}
+
+test "a module effect that does not exist in the budget is one E0538" {
+    assert_eq(reports("import lib\n\n@capabilities(lib.Nope)\n\nfn main() \{ }\n"), ["E0538 UnknownEffect 3:15-3:23: module `lib` does not export an effect `Nope`"])
+}
+
+test "FFI in a budget is an unknown effect" {
+    assert_eq(reports("@capabilities(FFI)\n\nfn main() \{ }\n"), ["E0538 UnknownEffect 1:15-1:18: unknown effect `FFI`"])
+}
+
+test "a budget of real effects stays clean" {
+    let src = "import lib\nimport lib.\{Log}\n\n@capabilities(IO.Print, lib.Log, Log.Emit, FS)\n\nfn work() ! lib.Log, Log.Emit \{ }\n\nfn main() \{ }\n"
+    assert_eq(reports(src), [])
+}
