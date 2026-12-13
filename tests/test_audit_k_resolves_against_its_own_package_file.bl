@@ -1,9 +1,10 @@
 // A package resolves an audit key K only against the audits.toml at its own root (§9.1 *Audit
 // Records*). An app and a path dependency each have their own file, so a K that one of them
 // records is not found from the files of the other, and a stdlib file finds neither, even a K
-// that the app records under the same name as one the stdlib file uses.
+// that the app records under the same name as one the stdlib file uses: it finds the K of the
+// audits.toml of the std tree it came from, and the app never does.
 
-import compiler.{compile_to_program, compile_entry_to_program, loaded_inputs}
+import compiler.{compile_to_program, compile_entry_to_program, loaded_inputs, note_audit_dir, load_audit_records, embedded_stdlib_modules}
 import diagnostics.{diag_entries, diag_reset, Diag}
 import embedded_stdlib_registry.{init_embedded_stdlib}
 import std.process.{ProcessResult}
@@ -69,9 +70,10 @@ test "each package finds only the records in its own audits.toml" {
         // The stdlib loads from the embedded registry or from a lib/std on disk.
         let sb_file = loaded_inputs.files.find(fn(f) { f == "<embedded:std/sb>" || f.ends_with("/lib/std/sb.bl") }) ?? ""
         assert(sb_file != "", loaded_inputs.files.join("\n"))
-        assert(!loaded_inputs.audit_dirs.contains_key(sb_file))
         assert_eq(claim_for(app, "STD-SB"), "app claim on a stdlib key")
-        assert_eq(claim_for(sb_file, "STD-SB"), "")
+        let std_claim = claim_for(sb_file, "STD-SB")
+        assert(std_claim.starts_with("Each C function gets a live StringBuilder box"), std_claim)
+        assert(loaded_inputs.audit_dirs.get(sb_file) != loaded_inputs.audit_dirs.get(app))
     }
 }
 
@@ -133,5 +135,92 @@ test "an entry file the toolchain writes in a build dir does not take the packag
         assert(found, as_package)
         assert(diag_entries.len() == 0, diag_lines())
         assert(!loaded_inputs.audit_dirs.contains_key(entry))
+    }
+}
+
+// The compiler finds a std file on disk before the embedded copy, so a run beside a lib/std
+// loads the disk file and one without it loads the embedded one. Each takes its records from
+// the tree the file came from.
+test "a std file resolves K against the audits.toml of the std tree it was loaded from" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_audit_k_std_tree.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src {dir}/app/src")
+        fs.write("{dir}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/app/src/main.bl", "import std.sb\n\nfn main() \{\}\n").unwrap()
+        fs.write("{dir}/app/audits.toml", "[STD-SB]\nclaim = \"app claim on a stdlib key\"\n").unwrap()
+        init_embedded_stdlib()
+        diag_reset()
+        let _ = compile_to_program("{dir}/app/src/main.bl", 1)
+        let _ = sh("rm -rf {dir}")
+        assert(diag_entries.len() == 0, diag_lines())
+
+        let sb_file = loaded_inputs.files.find(fn(f) { f == "<embedded:std/sb>" || f.ends_with("/lib/std/sb.bl") }) ?? ""
+        assert(sb_file != "", loaded_inputs.files.join("\n"))
+        let std_dir = loaded_inputs.audit_dirs.get(sb_file) ?? ""
+        if sb_file == "<embedded:std/sb>" {
+            assert_eq(std_dir, "<embedded:std>")
+        } else {
+            assert(std_dir.ends_with("/lib/std"), std_dir)
+        }
+        let claim = claim_for(sb_file, "STD-SB")
+        assert(claim.starts_with("Each C function gets a live StringBuilder box"), claim)
+        assert_eq(claim_for(loaded_file("/app/src/main.bl"), "STD-SB"), "app claim on a stdlib key")
+        assert(!loaded_inputs.config_paths.any(fn(p) { p.starts_with("<embedded:") }))
+    }
+}
+
+test "a std file under a lib/std below a src dir takes that lib/std's records, not the src root's" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_audit_k_std_below_src.XXXXXX").out.trim()
+        let root = "{dir}/src/checkout"
+        let _ = sh("mkdir -p {root}/lib/std {dir}/src/lib && touch {root}/lib/std/sb.bl")
+        fs.write("{root}/lib/std/audits.toml", "[STD-SB]\nclaim = \"disk std claim\"\n").unwrap()
+        fs.write("{dir}/blink.toml", "[package]\nname = \"outer\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/audits.toml", "[STD-SB]\nclaim = \"outer claim\"\n").unwrap()
+        let saved_root = env.var("BLINK_ROOT") ?? ""
+        env.set_var("BLINK_ROOT", root)
+        diag_reset()
+        loaded_inputs.files = []
+        loaded_inputs.audit_dirs = Map()
+        loaded_inputs.audit_records = Map()
+        let sb_file = "{root}/lib/std/sb.bl"
+        note_audit_dir(sb_file)
+        loaded_inputs.files.push(loaded_inputs.audit_dirs.keys().get(0) ?? "")
+        load_audit_records()
+        env.set_var("BLINK_ROOT", saved_root)
+        let _ = sh("rm -rf {dir}")
+        assert(diag_entries.len() == 0, diag_lines())
+        assert_eq(loaded_inputs.audit_dirs.get(loaded_inputs.files.get(0).unwrap()) ?? "", "{root}/lib/std")
+        assert_eq(claim_for(loaded_inputs.files.get(0).unwrap(), "STD-SB"), "disk std claim")
+    }
+}
+
+test "an embedded std file takes the records the compiler carries, never a lib/std on disk" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = sh("mktemp -d /tmp/blink_audit_k_embedded_only.XXXXXX").out.trim()
+        let root = "{dir}/root"
+        let _ = sh("mkdir -p {root}/lib/std")
+        fs.write("{root}/lib/std/audits.toml", "[STD-SB]\nclaim = \"disk std claim\"\n").unwrap()
+        let saved_root = env.var("BLINK_ROOT") ?? ""
+        env.set_var("BLINK_ROOT", root)
+        init_embedded_stdlib()
+        diag_reset()
+        loaded_inputs.files = []
+        loaded_inputs.config_paths = []
+        loaded_inputs.audit_dirs = Map()
+        loaded_inputs.audit_records = Map()
+        note_audit_dir("<embedded:std/sb>")
+        let key = loaded_inputs.audit_dirs.keys().get(0) ?? ""
+        loaded_inputs.files.push(key)
+        load_audit_records()
+        env.set_var("BLINK_ROOT", saved_root)
+        let _ = sh("rm -rf {dir}")
+        assert(diag_entries.len() == 0, diag_lines())
+        assert_eq(key, "<embedded:std/sb>")
+        assert_eq(loaded_inputs.audit_dirs.get(key) ?? "", "<embedded:std>")
+        let claim = claim_for(key, "STD-SB")
+        assert(claim.starts_with("Each C function gets a live StringBuilder box"), claim)
+        assert(!loaded_inputs.config_paths.any(fn(p) { p.starts_with("<embedded:") }))
+        assert(!embedded_stdlib_modules().any(fn(m) { m.contains("audits") }), embedded_stdlib_modules().join(","))
     }
 }

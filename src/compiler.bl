@@ -730,10 +730,16 @@ fn unknown_key_help(section: Str, key: Str, suggestion: Str?) -> Str {
 }
 
 // Notes the package root of a loaded file: the directory of the blink.toml its src root
-// belongs to. The standard library and the toolchain packages resolve K only against their
-// own records, never against the audits.toml of the program that imports them. A file with
-// no blink.toml over it is in no package, so it has no records.
+// belongs to. A file of the standard library resolves K against the audits.toml of the std
+// tree it came from (the lib/std dir it was found in, or the embedded copy), never against the
+// program's own, and a program's file never against std's. A toolchain package has no records.
+// A file with no blink.toml over it is in no package, so it has no records.
 pub fn note_audit_dir(file_path: Str) ! State, Env.Read, FS.Read {
+    let std_dir = toolchain_std_dir(file_path)
+    if std_dir != "" {
+        loaded_inputs.audit_dirs.insert(source_identity(file_path), std_dir)
+        return
+    }
     if is_toolchain_file(file_path) { return }
     let root = find_src_root(file_path)
     if root == "" { return }
@@ -744,15 +750,31 @@ pub fn note_audit_dir(file_path: Str) ! State, Env.Read, FS.Read {
     }
 }
 
+// The place of the records of the std file at file_path: the lib/std dir that
+// under_toolchain_lib matched, or the pseudo place of the embedded copy. "" for any other file.
+fn toolchain_std_dir(file_path: Str) -> Str ! Env.Read {
+    if file_path.starts_with("<embedded:std/") { return EMBEDDED_STD_AUDITS_DIR }
+    let root = toolchain_root_of(file_path)
+    if root == "" { return "" }
+    let std_dir = path_join(root, "lib/std/")
+    if file_path.starts_with(std_dir) { std_dir.byte_slice(0, std_dir.byte_len() - 1) } else { "" }
+}
+
+let EMBEDDED_STD_AUDITS_DIR: Str = "<embedded:std>"
+
+// The toolchain root (the compiler's dir, then BLINK_ROOT) whose lib/std or lib/pkg holds
+// file_path, or "". Both questions about a toolchain file read it, so they cannot disagree.
+fn toolchain_root_of(file_path: Str) -> Str ! Env.Read {
+    let compiler_dir = path_dirname(env.args().get(0).unwrap())
+    if under_toolchain_lib(file_path, compiler_dir) { return compiler_dir }
+    let blink_root = env.var("BLINK_ROOT") ?? ""
+    if blink_root != "" && under_toolchain_lib(file_path, blink_root) { blink_root } else { "" }
+}
+
 // Whether resolve_module_path found a file in the toolchain's own lib/std or lib/pkg. A local
 // src/pkg/x.bl that an import `pkg.x` loads is the program's file, and so is not one.
 fn is_toolchain_file(file_path: Str) -> Bool ! Env.Read {
-    let argv = env.args()
-    if file_path.starts_with("<embedded:") { return true }
-    let compiler_dir = path_dirname(argv.get(0).unwrap())
-    if under_toolchain_lib(file_path, compiler_dir) { return true }
-    let blink_root = env.var("BLINK_ROOT") ?? ""
-    blink_root != "" && under_toolchain_lib(file_path, blink_root)
+    file_path.starts_with("<embedded:") || toolchain_root_of(file_path) != ""
 }
 
 fn under_toolchain_lib(file_path: Str, root: Str) -> Bool {
@@ -766,6 +788,10 @@ pub fn load_audit_records() ! State, Diag.Report, FS.Read {
     for f in loaded_inputs.files {
         let dir = loaded_inputs.audit_dirs.get(f) ?? ""
         if dir == "" || loaded_inputs.audit_records.contains_key(dir) { continue }
+        if dir == EMBEDDED_STD_AUDITS_DIR {
+            load_embedded_audit_records(dir)
+            continue
+        }
         let path = path_join(dir, "audits.toml")
         if !probe_file(path) {
             loaded_inputs.audit_records.insert(dir, audit_records_empty())
@@ -783,6 +809,23 @@ pub fn load_audit_records() ! State, Diag.Report, FS.Read {
                 loaded_inputs.audit_records.insert(dir, audit_records_empty())
             }
         }
+    }
+}
+
+// The records the compiler carries for an embedded tree. The text is part of the compiler
+// binary, so it is not a config input: no edit can change it, and the checked-input and
+// emit-record lists, which name files, do not hold it.
+fn load_embedded_audit_records(dir: Str) ! State, Diag.Report {
+    let name = dir.byte_slice("<embedded:".byte_len(), dir.byte_len() - 1)
+    match embedded_trees.audits.get(name) {
+        Some(text) => {
+            let path = "{dir}/audits.toml"
+            diag_register_source(path, text)
+            let recs = audit_records_parse(text)
+            loaded_inputs.audit_records.insert(dir, recs)
+            report_audit_record_issues(path, recs)
+        }
+        None => loaded_inputs.audit_records.insert(dir, audit_records_empty())
     }
 }
 
@@ -2165,22 +2208,34 @@ pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()
 pub let mut import_map_paths: List[Str] = []
 pub let mut import_map_modules: List[Str] = []
 pub let mut import_map_qualifiers: List[Str] = []
-let mut embedded_stdlib: Map[Str, Str] = Map()
+// What the compiler binary carries: the modules by key ("std/sb", "pkg/audit"), and apart from
+// them the audits.toml of an embedded tree by name ("std"), because each std/ key of the
+// modules stands for a module.
+type EmbeddedTrees {
+    stdlib: Map[Str, Str]
+    audits: Map[Str, Str]
+}
+
+let mut embedded_trees: EmbeddedTrees = EmbeddedTrees { stdlib: Map(), audits: Map() }
 
 pub fn register_embedded(key: Str, source: Str) ! State {
-    embedded_stdlib.insert(key, source)
+    embedded_trees.stdlib.insert(key, source)
+}
+
+pub fn register_embedded_audits(name: Str, text: Str) ! State {
+    embedded_trees.audits.insert(name, text)
 }
 
 pub fn embedded_contains(key: Str) -> Bool ! State {
-    embedded_stdlib.contains_key(key)
+    embedded_trees.stdlib.contains_key(key)
 }
 
 pub fn embedded_get_source(key: Str) -> Str ! State {
-    embedded_stdlib.get(key).unwrap()
+    embedded_trees.stdlib.get(key).unwrap()
 }
 
 pub fn embedded_keys() -> List[Str] ! State {
-    embedded_stdlib.keys()
+    embedded_trees.stdlib.keys()
 }
 
 // The std modules this compiler embeds, as `std.<stem>`, in registry order. A pkg/* entry is a
