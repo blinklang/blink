@@ -85,4 +85,44 @@ BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen) {
 }
 #endif
 
+// The path and process calls the compiler's own fd and file code makes. Each returns its
+// result (0, an fd, a pid or a length, never negative on success) or -errno, so a caller tests
+// `< 0` and reads the code from the result, with no later read of errno.
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+BLINK_RT_FN int64_t blink_rmdir(const void* path);
+BLINK_RT_FN int64_t blink_mkdir(const void* path, uint32_t mode);
+BLINK_RT_FN int64_t blink_open(const void* path, int32_t flags);
+BLINK_RT_FN int64_t blink_access(const void* path, int32_t mode);
+BLINK_RT_FN int64_t blink_waitpid(int32_t pid, int32_t* status, int32_t options);
+BLINK_RT_FN int64_t blink_readlink(const void* path, void* buf, uint64_t size);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int64_t blink_rmdir(const void* path) {
+    return rmdir((const char*)path) == 0 ? 0 : -(int64_t)errno;
+}
+BLINK_RT_FN int64_t blink_mkdir(const void* path, uint32_t mode) {
+    return mkdir((const char*)path, (mode_t)mode) == 0 ? 0 : -(int64_t)errno;
+}
+BLINK_RT_FN int64_t blink_open(const void* path, int32_t flags) {
+    int fd = open((const char*)path, flags);
+    return fd < 0 ? -(int64_t)errno : (int64_t)fd;
+}
+BLINK_RT_FN int64_t blink_access(const void* path, int32_t mode) {
+    return access((const char*)path, mode) == 0 ? 0 : -(int64_t)errno;
+}
+BLINK_RT_FN int64_t blink_waitpid(int32_t pid, int32_t* status, int32_t options) {
+    int st = 0;
+    pid_t r = waitpid((pid_t)pid, &st, options);
+    if (r < 0) return -(int64_t)errno;
+    if (status) *status = (int32_t)st;
+    return (int64_t)r;
+}
+BLINK_RT_FN int64_t blink_readlink(const void* path, void* buf, uint64_t size) {
+    ssize_t n = readlink((const char*)path, (char*)buf, (size_t)size);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+#endif
+
 #endif

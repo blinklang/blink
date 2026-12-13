@@ -1,0 +1,114 @@
+// The runtime shims for rmdir, mkdir, open, access, waitpid and readlink return the value of the
+// call (0, an fd, a pid or a length) or -errno, so a caller reads the code from the result and
+// no zero-arg reader of errno is left (§9.1 *Hidden C State — Which Row*). A value on success is
+// never negative, so `< 0` is the failure test.
+
+import std.libc.{ERR_NOENT, ERR_EXIST, ERR_NOTEMPTY, ERR_INVAL}
+
+@ffi("blink_rmdir")
+@trusted(audit: "TEST-SHIM-RMDIR")
+fn t_rmdir(path: Ptr[U8]) -> I64 ! FS.Delete {}
+
+@ffi("blink_mkdir")
+@trusted(audit: "TEST-SHIM-MKDIR")
+fn t_mkdir(path: Ptr[U8], mode: U32) -> I64 ! FS.Write {}
+
+@ffi("blink_open")
+@trusted(audit: "TEST-SHIM-OPEN")
+fn t_open(path: Ptr[U8], flags: I32) -> I64 ! FS.Read {}
+
+@ffi("blink_access")
+@trusted(audit: "TEST-SHIM-ACCESS")
+fn t_access(path: Ptr[U8], mode: I32) -> I64 ! FS.Read {}
+
+@ffi("blink_waitpid")
+@trusted(audit: "TEST-SHIM-WAITPID")
+fn t_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I64 ! Process.Spawn {}
+
+@ffi("blink_readlink")
+@trusted(audit: "TEST-SHIM-READLINK")
+fn t_readlink(path: Ptr[U8], buf: Ptr[U8], size: U64) -> I64 ! FS.Read {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "TEST-SHIM-CLOSE-OPENED-FD")
+fn t_close(fd: I32) -> I32 ! FS.Read {}
+
+fn scratch(name: Str) -> Str ! IO, FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let dir = "/tmp/zz_path_process_shims_{name}"
+    let _ = process.run("rm", ["-rf", dir])
+    dir
+}
+
+test "rmdir returns 0, or -ENOENT for a missing dir and -ENOTEMPTY for a dir with an entry" {
+    let dir = scratch("rmdir")
+    with ffi.scope() as scope {
+        let p = scope.cstr(dir)
+        assert_eq(t_rmdir(p), -ERR_NOENT)
+        assert_eq(t_mkdir(p, 448.to_u32()), 0)
+        fs.write("{dir}/a", "x").unwrap()
+        assert_eq(t_rmdir(p), -ERR_NOTEMPTY)
+        fs.delete("{dir}/a").unwrap()
+        assert_eq(t_rmdir(p), 0)
+    }
+}
+
+test "mkdir returns 0, or -EEXIST for a dir that exists and -ENOENT for a missing parent" {
+    let dir = scratch("mkdir")
+    with ffi.scope() as scope {
+        let p = scope.cstr(dir)
+        assert_eq(t_mkdir(p, 448.to_u32()), 0)
+        assert_eq(t_mkdir(p, 448.to_u32()), -ERR_EXIST)
+        assert_eq(t_mkdir(scope.cstr("{dir}/no/parent"), 448.to_u32()), -ERR_NOENT)
+        assert_eq(t_rmdir(p), 0)
+    }
+}
+
+test "open returns an fd, or -ENOENT for a missing path" {
+    let dir = scratch("open")
+    with ffi.scope() as scope {
+        assert_eq(t_open(scope.cstr("{dir}/none"), 0.to_i32()), -ERR_NOENT)
+        assert_eq(t_mkdir(scope.cstr(dir), 448.to_u32()), 0)
+        fs.write("{dir}/f", "x").unwrap()
+        // 0 is O_RDONLY on Linux and macOS.
+        let fd = t_open(scope.cstr("{dir}/f"), 0.to_i32())
+        assert(fd >= 0, "an fd is never negative")
+        assert_eq(t_close(fd.to_i32()).to_int(), 0)
+    }
+    let _ = process.run("rm", ["-rf", dir])
+}
+
+test "access returns 0 for a path that exists and -ENOENT for one that does not" {
+    let dir = scratch("access")
+    with ffi.scope() as scope {
+        assert_eq(t_mkdir(scope.cstr(dir), 448.to_u32()), 0)
+        // 0 is F_OK on Linux and macOS.
+        assert_eq(t_access(scope.cstr(dir), 0.to_i32()), 0)
+        assert_eq(t_access(scope.cstr("{dir}/none"), 0.to_i32()), -ERR_NOENT)
+    }
+    let _ = process.run("rm", ["-rf", dir])
+}
+
+test "readlink returns the length of the link text, or -EINVAL for a path that is no link" {
+    let dir = scratch("readlink")
+    with ffi.scope() as scope {
+        assert_eq(t_mkdir(scope.cstr(dir), 448.to_u32()), 0)
+        let _ = process.run("ln", ["-s", "target-of-link", "{dir}/l"])
+        let buf = scope.alloc_n[U8](64)
+        assert_eq(t_readlink(scope.cstr("{dir}/l"), buf, 64.to_u64()), "target-of-link".byte_len())
+        assert_eq(t_readlink(scope.cstr(dir), buf, 64.to_u64()), -ERR_INVAL)
+        assert_eq(t_readlink(scope.cstr("{dir}/none"), buf, 64.to_u64()), -ERR_NOENT)
+    }
+    let _ = process.run("rm", ["-rf", dir])
+}
+
+test "waitpid returns the pid of a child it reaped, or -ECHILD when none is left" {
+    let _ = process.spawn("/usr/bin/env", ["true"]).unwrap()
+    with ffi.scope() as scope {
+        let status = scope.alloc_n[I32](1)
+        let first = t_waitpid(-1.to_i32(), status, 0.to_i32())
+        assert(first > 0, "a reaped child has a pid above 0")
+        assert_eq(status.deref().to_int(), 0)
+        // ECHILD is 10 on Linux and macOS.
+        assert_eq(t_waitpid(-1.to_i32(), status, 0.to_i32()), -10)
+    }
+}
