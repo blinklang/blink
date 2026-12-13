@@ -2752,9 +2752,97 @@ test "built-in, Arena, declared, imported and sub-effect names check" {
     assert(!got.contains("E0538"), "every name here is an effect, got: {got}")
 }
 
-test "FFI is still a known row name" {
+let FFI_ROW_HELP = "a foreign call is not an effect of its own; declare the effects the foreign code has (`IO`, `FS`, `Net`, ...); `State` if it changes process-wide C state no argument reaches (the fd table, errno, a C global); or `! ()` if it has none (§9.1)"
+
+fn only_error(got: Str) -> Str {
+    let mut lines: List[Str] = []
+    for l in got.split("\n") {
+        if l != "" { lines.push(l) }
+    }
+    assert_eq(lines.len(), 1, "want exactly one error, got: {got}")
+    lines.get(0).unwrap()
+}
+
+test "FFI names no effect: the row entry is E0538 with the foreign-call help" {
     let got = probe("fn f() ! FFI \{ }\n\nfn main() \{ }\n")
-    assert(!got.contains("E0538"), "got: {got}")
+    assert_eq(only_error(got), "E0538 UnknownEffect 1:10-13: unknown effect `FFI` | help: {FFI_ROW_HELP}")
+}
+
+test "FFI on an @ffi decl is exactly one E0538" {
+    let got = probe("@ffi(\"getpid\")\nfn c_getpid() -> Int ! FFI\n\nfn main() \{ }\n")
+    assert_eq(only_error(got), "E0538 UnknownEffect 2:24-27: unknown effect `FFI` | help: {FFI_ROW_HELP}")
+}
+
+test "a decl with an FFI entry adds no error at its callers" {
+    let src = "fn f() ! FFI \{ }\n\nfn a() \{ f() }\n\nfn b() \{ a() }\n\nfn main() \{ b() }\n"
+    let got = probe(src)
+    assert_eq(only_error(got), "E0538 UnknownEffect 1:10-13: unknown effect `FFI` | help: {FFI_ROW_HELP}")
+}
+
+test "FFI beside a real effect in one row is E0538 at the FFI entry only" {
+    let got = probe("fn f() ! IO, FFI \{ }\n\nfn main() \{ }\n")
+    assert_eq(only_error(got), "E0538 UnknownEffect 1:14-17: unknown effect `FFI` | help: {FFI_ROW_HELP}")
+}
+
+test "a sub-effect of FFI is E0538 with the same help" {
+    let got = probe("fn f() ! FFI.Foo \{ }\n\nfn main() \{ }\n")
+    assert(only_error(got).starts_with("E0538 UnknownEffect"), "got: {got}")
+    assert(got.contains("help: {FFI_ROW_HELP}"), "got: {got}")
+}
+
+// Each shape holds a row entry that names no effect. The entry has its one E0538, and nothing that
+// reads the row adds a second error.
+let ROW_SHAPES: List[Str] = [
+    "fn call(f: fn() -> Int ! NAME) -> Int \{ f() }\n\nfn main() \{ }\n",
+    "fn mk() -> (fn() -> Int ! NAME) \{ fn() \{ 1 } }\n\nfn main() \{\n    let g = mk()\n    let _ = g()\n}\n",
+    "trait Tr \{ fn m(self) -> Int ! NAME }\n\nfn use_it[T: Tr](t: T) -> Int \{ t.m() }\n\nfn main() \{ }\n",
+    "trait Tr \{ fn m(self) -> Int }\n\ntype P \{ x: Int }\n\nimpl Tr for P \{\n    fn m(self) -> Int ! NAME \{ self.x }\n}\n\nfn main() \{ }\n",
+    "fn main() \{\n    let c = fn() -> Int ! NAME \{ 1 }\n    let _ = c()\n}\n",
+    "fn f() -> Int ! NAME \{ 1 }\n\nfn main() \{\n    let g = f\n    let _ = g()\n}\n",
+    "fn f() -> Int ! NAME \{ 1 }\n\nfn a() -> Int \{ f() }\n\nfn b() -> Int \{ a() }\n\nfn main() \{ let _ = b() }\n",
+    "fn f() -> Int ! IO, NAME \{ 1 }\n\nfn a() -> Int ! IO \{ f() }\n\nfn main() \{ let _ = a() }\n",
+    "fn main() \{\n    with handler IO.Log \{\n        fn log(_msg: Str) ! NAME \{ }\n    } \{\n        io.log(\"x\")\n    }\n}\n",
+]
+
+test "a row entry that names no effect gives exactly one error in every shape that reads the row" {
+    for name in ["FFI", "Bogus"] {
+        for shape in ROW_SHAPES {
+            let src = shape.replace("NAME", name)
+            let got = probe(src)
+            assert(got.starts_with("E0538 UnknownEffect"), "{name}: want E0538 first, source: {src} got: {got}")
+            assert_eq(got.split("\n").len(), 2, "{name}: want one error, source: {src} got: {got}")
+        }
+    }
+}
+
+test "a row entry that names no effect leaves the other entries of the row in force" {
+    for name in ["FFI", "Bogus"] {
+        let got = lib_probe("import lib\n\nfn f() -> Int ! lib.Log, {name} \{ 1 }\n\nfn g() -> Int \{ f() }\n\nfn main() \{ let _ = g() }\n")
+        assert(got.contains("E0538 UnknownEffect"), "{name}: got: {got}")
+        assert(got.contains("E0500 UndeclaredEffect"), "{name}: g lacks lib.Log, got: {got}")
+    }
+}
+
+test "a row whose only entry names no effect still counts as a written row" {
+    for name in ["FFI", "Bogus"] {
+        let got = probe("@ffi(\"getpid\", header: \"unistd.h\")\nfn c_getpid() -> I32 ! {name}\n\nfn main() \{ }\n")
+        assert(got.starts_with("E0538 UnknownEffect"), "{name}: got: {got}")
+        assert(!got.contains("E0802"), "{name}: the decl has a row, got: {got}")
+    }
+}
+
+test "a caller of an @ffi decl with a real row needs that row" {
+    let bad = probe("@ffi(\"unlink\", header: \"unistd.h\")\nfn c_unlink(path: Ptr[U8]) -> I32 ! FS.Delete\n\nfn go(p: Ptr[U8]) -> I32 \{ c_unlink(p) }\n\nfn main() \{ }\n")
+    assert(bad.contains("E0500"), "got: {bad}")
+    let ok = probe("@ffi(\"cos\")\nfn c_cos(x: Float) -> Float ! ()\n\nfn go() -> Float \{ c_cos(1.0) }\n\nfn main() \{ }\n")
+    assert(!ok.contains("E0500"), "got: {ok}")
+}
+
+test "a user effect named FFI is that effect and its callers need it" {
+    let src = "effect FFI \{\n    effect Poke \{\n        fn poke() -> Int\n    }\n}\n\nfn f() ! FFI \{ }\n\nfn g() \{ f() }\n\nfn main() \{ }\n"
+    let got = probe(src)
+    assert(!got.contains("E0538"), "a declared effect FFI is a name, got: {got}")
+    assert(got.contains("E0500"), "g lacks FFI, got: {got}")
 }
 
 test "the E0538 explainer names the diagnostic and each cause" {

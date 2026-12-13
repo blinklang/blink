@@ -479,7 +479,7 @@ The self-hosting compiler (`src/codegen_types.bl`, `src/codegen_expr.bl`) curren
 | E0502 | QuestionMarkInvalidOperand | `codegen_expr.bl` — `?` operator type check (to move to typecheck phase) |
 | E0513 | CoalesceRequiresOption | `codegen_expr.bl` — `??` operator type check |
 | E0551 | UnsourcedEffectWildcard | `typecheck.bl` — `tc_er_check_wild_source`, from the effect-row walk, on the first `_` in the row of each fn and impl method, `main` included, that has no type parameter whose bound has a `_` method. Skips open trait-method declarations and the `exit` the compiler writes for a `Closeable`. Not yet checked: the `_` of a `final` trait method, which has no source; a `! _` callback or handler parameter, which no fn type or `Handler` type can write yet |
-| E0904 | TraitContractEffectMismatch | `typecheck.bl` — `tc_er_check_impl_rows`, after the effect-row walk, on each method of a trait impl whose trait method row has no `_`, at each effect of the impl row that the trait row does not hold (FFI aside). Skips the impl the parser writes for a Closeable and an impl `_` with no source |
+| E0904 | TraitContractEffectMismatch | `typecheck.bl` — `tc_er_check_impl_rows`, after the effect-row walk, on each method of a trait impl whose trait method row has no `_`, at each effect of the impl row that the trait row does not hold. Skips the impl the parser writes for a Closeable and an impl `_` with no source |
 | E0827 | SkipOutsideTest | `typecheck.bl` — rejects `skip()` outside a test body (via the §2.20 test-only symbol fence) |
 | E0835 | XfailMissingReason | `typecheck.bl` — rejects `test.failing(...)` with a missing or empty `reason:` |
 | E0508 | QuestionMarkResultInNonResult | `codegen_expr.bl` — `?` on Result in non-Result function |

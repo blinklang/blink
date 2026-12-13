@@ -27516,7 +27516,7 @@ fn tc_impl_recv_args_fail(im: Int) -> Bool {
 fn init_types() ! TypeCheck.Register {
     ty_pool.clear()
     tc_type_walks = new_type_walk_memos()
-    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
+    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [] }
     tc_arg_binds_free.clear()
     tc_reports = new_report_facts()
     ty_param_list.clear()
@@ -28235,8 +28235,11 @@ type UserEffects {
     decls: Int
     collisions: Map[Int, Int]
     with_effects: List[Str]
+    // The names of the row entries reported as no effect, as written and as read. The row check
+    // holds such a name as met, so a row that names one adds no error to the entry's own.
+    rejected: List[Str]
 }
-let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [] }
+let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [] }
 
 fn register_ue_handle(name: Str, ed: Int) {
     tc_ue.handles.push(UeHandle { handle: name, decl: ed })
@@ -39528,6 +39531,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     tc_global_read_decl = Map()
     tc_local_binder = tc_local_binders_new()
     tc_ue.row_names = Map()
+    tc_ue.rejected = []
     nr_read_budget_effects(program)
     nr_push_scope()
 
@@ -40038,7 +40042,7 @@ fn tc_names_row_spill(item: Int) -> Bool {
 // reports an effect this module does not reach. So a declared effect anywhere counts here, and a
 // spilled `Log` gets the parenthesized-row fix before its E0538.
 fn nr_names_effect(name: Str) -> Bool {
-    if name == "_" || name == "FFI" { return true }
+    if name == "_" { return true }
     match name.byte_index_of(".", 0) {
         Some(dot) => {
             let head = name.byte_slice(0, dot)
@@ -41061,15 +41065,19 @@ fn nr_check_effect_row(fn_node: Int) ! TypeCheck.Resolve, Diag.Report {
 // A row entry is checked, then recorded once its row name is known. An entry the check
 // reported names no effect, so its effect is not recorded.
 fn nr_check_effect_entry(at: Int) ! TypeCheck.Resolve, Diag.Report {
-    if nr_check_effect_name(node_name(at), at) { let _ = nr_record_effect_name(at) }
+    if nr_check_effect_name(node_name(at), at) {
+        let _ = nr_record_effect_name(at)
+        return
+    }
+    tc_ue.rejected.push(node_name(at))
+    tc_ue.rejected.push(tc_row_effect_name(at))
 }
 
 // Whether the row entry `name` at `at` names an effect; false once it reported why not.
 fn nr_check_effect_name(name: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
-    // An empty name already has its parse error. `_` is the row wildcard (§4.15.2). `FFI` stays
-    // known while `@ffi` decls move to `! ()`.
+    // An empty name already has its parse error. `_` is the row wildcard (§4.15.2).
     if name == "" { return false }
-    if name == "_" || name == "FFI" { return true }
+    if name == "_" { return true }
     match name.byte_index_of(".", 0) {
         Some(dot) => nr_check_dotted_effect_name(name, name.byte_slice(0, dot), name.byte_slice(dot + 1, name.byte_len()), at)
         None => {
@@ -41081,10 +41089,23 @@ fn nr_check_effect_name(name: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Re
                 nr_unknown_effect(at, node_end_col(at), "`{name}` is not an effect", "`{name}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
                 return false
             }
-            nr_unknown_effect(at, node_end_col(at), "unknown effect `{name}`", "no effect named `{name}`", "", [])
+            nr_unknown_effect(at, node_end_col(at), "unknown effect `{name}`", "no effect named `{name}`", nr_foreign_call_help(name), [])
             false
         }
     }
+}
+
+fn nr_unknown_module_help(head: Str) -> Str {
+    let foreign = nr_foreign_call_help(head)
+    if foreign != "" { return foreign }
+    nr_missing_import_help(head)
+}
+
+// `FFI` was once a row name. A row that still writes it gets the rows a foreign call has instead
+// (§4.3); any other unknown name gets no help here.
+fn nr_foreign_call_help(name: Str) -> Str {
+    if name != "FFI" { return "" }
+    "a foreign call is not an effect of its own; declare the effects the foreign code has (`IO`, `FS`, `Net`, ...); `State` if it changes process-wide C state no argument reaches (the fd table, errno, a C global); or `! ()` if it has none (§9.1)"
 }
 
 // The first part of a dotted name is a module when an import qualifier in scope has that
@@ -41120,7 +41141,7 @@ fn nr_check_dotted_effect_name(name: Str, head: Str, tail: Str, at: Int) -> Bool
                     nr_unknown_effect(at, node_col(at) + head.byte_len(), "`{head}` is not an effect", "`{head}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
                     return false
                 }
-                nr_unknown_effect(at, node_col(at) + head.byte_len(), "unknown module `{head}` in effect `{name}`", "no module `{head}` is imported; an effect was expected", nr_missing_import_help(head), [])
+                nr_unknown_effect(at, node_col(at) + head.byte_len(), "unknown module `{head}` in effect `{name}`", "no module `{head}` is imported; an effect was expected", nr_unknown_module_help(head), [])
                 return false
             }
             nr_sub_effect_names(decl)
@@ -55260,7 +55281,7 @@ fn tc_tm_handler_op(node: Int) -> Str {
     }
     if tc_call_user_effect(node) >= 0 || tc_call_builtin_default(node) >= 0 { return shown }
     if !tc_call_is_handle_op(node) { return "" }
-    // `ffi.scope` opens an arena, which is the FFI row, not a handler.
+    // `ffi.scope` opens an arena, not a handler.
     let ns = node_name(node_obj(node))
     if ns == "trace" || ns == "ffi" { return "" }
     shown
@@ -55375,7 +55396,7 @@ fn tc_tm_path_shown(node: Int) -> Str {
 }
 
 // Why a call inside a closure `msg` runs has a row, as "calls `f`, which has the row `! IO`",
-// or "". FFI counts, since an FFI call is no read of state either.
+// or "".
 fn tc_tm_row_why(node: Int, f: ReachedCall) -> Str ! TypeCheck.Resolve, Diag.Report {
     match f.kind {
         CallReach.HandleOp | CallReach.UserOp | CallReach.DefaultOp => {
@@ -62655,6 +62676,7 @@ fn tc_er_user_children(program: Int, root: Str) -> List[Str] {
 // Holding a parent grants each of its children; holding every child of a parent grants
 // the parent (§4.3).
 fn tc_er_satisfied(program: Int, held: List[Str], req: Str) -> Bool {
+    if tc_ue.rejected.contains(req) { return true }
     for h in held {
         if h == req || req.starts_with("{h}.") { return true }
     }
@@ -63239,7 +63261,7 @@ fn tc_derived_sig(recv: Int, method: Str) -> Int {
 }
 
 // The declared row a call runs: the impl's for a concrete receiver, the trait method's for a
-// bound, and otherwise the signature's, with `_` read off this call's instance and FFI kept.
+// bound, and otherwise the signature's, with `_` read off this call's instance.
 fn tc_call_row(node: Int, f: ReachedCall) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     match f.kind {
         CallReach.TraitImpl => tc_er_impl_row(tc_er_call_receiver(node), f.decl, tc_er_call_want(node, tc_no_binds), 0)
@@ -63306,7 +63328,7 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], owner: ErOwner, f
             // the type parameter stands for every impl (§4.15.3).
             let shown = "{tc_er_receiver_shown(node, tc_method_block.get(f.decl) ?? -1)}.{node_name(f.decl)}"
             for req in tc_call_row(node, f) {
-                if req != "FFI" && !req.starts_with("FFI.") { tc_er_require(program, node, held, owner, shown, req) }
+                tc_er_require(program, node, held, owner, shown, req)
             }
         }
         // A method call on a `Stmt` reaches the impl method of std.db.
@@ -63408,7 +63430,6 @@ fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwne
     let mut i = 0
     while i < fs.effects_count {
         let req = fnsig_effect_names.get(fs.effects_start + i).unwrap()
-        // FFI is not an effect, so no call is charged it.
         if req == "_" {
             // A direct call also runs the row of each fn value it gives a `! _` fn param
             // (§4.15.2 rule 5), which is charged here and not where the value was made.
@@ -63421,7 +63442,7 @@ fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], owner: ErOwne
             for w in wild {
                 tc_er_require(program, node, held, owner, tc_decl_shown_name(decl), w)
             }
-        } else if req != "FFI" && !req.starts_with("FFI.") {
+        } else {
             tc_er_require(program, node, held, owner, tc_decl_shown_name(decl), req)
         }
         i = i + 1
@@ -63551,7 +63572,7 @@ fn tc_er_report_run(program: Int, site: Int, held: List[Str], owner: ErOwner, sh
     let mut row: List[Str] = []
     for m in misses {
         let e = m.eff
-        if e != FR_ROW_UNKNOWN && e != "FFI" && !e.starts_with("FFI.") {
+        if e != FR_ROW_UNKNOWN {
             if e != "State" && !row.contains(e) { row.push(e) }
             if !unmet.contains(e) && !tc_er_satisfied(program, held, e) { unmet.push(e) }
         }
@@ -63854,7 +63875,7 @@ fn tc_er_decl_row(a: Int, decl: Int, depth: Int, mut memo: Map[Str, List[Str]]) 
             } else if !out.contains("_") {
                 out.push("_")
             }
-        } else if e != "FFI" && !e.starts_with("FFI.") && !out.contains(e) {
+        } else if !out.contains(e) {
             out.push(e)
         }
     }
@@ -64051,8 +64072,7 @@ fn tc_er_check_with_item(program: Int, item: Int, tid0: Int, held: List[Str], ow
             j = 0
             while j < row.len() {
                 let req = row.get(j).unwrap()
-                // FFI is left out here for the reason tc_er_check_call gives.
-                if req != "FFI" && !req.starts_with("FFI.") && !tc_er_satisfied(program, held, req) {
+                if !tc_er_satisfied(program, held, req) {
                     let named = "`{tname}.{mn}`"
                     let mut k = 0
                     while k < missing.len() && missing.get(k).unwrap() != req { k = k + 1 }
@@ -64185,7 +64205,7 @@ fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str
     }
     let mut missing: List[Str] = []
     for req in row {
-        if req != "FFI" && !req.starts_with("FFI.") && !tc_er_satisfied(program, held, req) { missing.push(req) }
+        if !tc_er_satisfied(program, held, req) { missing.push(req) }
     }
     if missing.len() == 0 { return }
     if owner.collect {
@@ -64309,7 +64329,6 @@ fn tc_er_with_item_shown(vn: Int, i: Int, e: Str) -> Str {
 
 // The E0505 of a helper call hides the call's effect check, so its fix would add an
 // UndeclaredEffect where the row the call runs under lacks an effect of the helper (§4.4.7).
-// FFI is left out, as tc_er_check_call leaves it out.
 fn tc_er_check_helper_fix(program: Int, node: Int, held: List[Str]) {
     let fix = match tc_method_calls.helper_fixes.get(node) {
         Some(f) => f
@@ -64320,7 +64339,7 @@ fn tc_er_check_helper_fix(program: Int, node: Int, held: List[Str]) {
     let mut i = 0
     while i < fs.effects_count {
         let req = fnsig_effect_names.get(fs.effects_start + i).unwrap()
-        if req != "FFI" && !req.starts_with("FFI.") && !tc_er_satisfied(program, held, req) {
+        if !tc_er_satisfied(program, held, req) {
             diag_drop_fix_at(fix.diag, "UnresolvedMethod", node_line(node), node_col(node))
             return
         }
@@ -64837,9 +64856,7 @@ fn tc_er_check_impl_row(program: Int, m: Int, tm: Int, trait_name: Str) ! Diag.R
     while k < sublist_length(effs) {
         let e = sublist_get(effs, k)
         let en = tc_row_effect_name(e)
-        // FFI is left out here for the reason tc_er_check_call gives.
-        let ffi = en == "FFI" || en.starts_with("FFI.")
-        if !ffi && (en == "_" || !tc_er_satisfied(program, rt, en)) { wide.push(e) }
+        if en == "_" || !tc_er_satisfied(program, rt, en) { wide.push(e) }
         k = k + 1
     }
     if wide.len() == 0 { return }
@@ -65188,7 +65205,7 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
                 // As a call through the value reads it (tc_er_require_sig_row).
                 if e == "_" {
                     row.push(FR_ROW_UNKNOWN)
-                } else if e != "FFI" && !e.starts_with("FFI.") && !row.contains(e) {
+                } else if !row.contains(e) {
                     row.push(e)
                 }
                 i = i + 1
