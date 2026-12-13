@@ -3726,7 +3726,56 @@ fn wait_ready(fds: List[Pollfd]) -> Result[List[Pollfd], Str] ! IO.Read, IO.Prin
 
 `@ffi.struct` is the implementation primitive used inside `std.libc.*`. User-defined `@ffi.struct` outside stdlib is **discouraged but not banned**. `blink audit` reports a `user-defined @ffi.struct count` metric per project. If, within 12 months of v1 ship, the registry shows >50 distinct user-defined `@ffi.struct` types across third-party projects (or 5+ projects vendoring functionally-equivalent `@ffi.struct` declarations for the same syscall family), the panel reconvenes to consider stdlib expansion of `std.libc.*` to absorb them.
 
-For C surfaces β cannot reach (varargs, signal handlers, glibc-version-conditional dispatch, packed structs, bitfields, unions, alignment overrides), `blink shim init` scaffolds a vendored C source file plus the `[native-dependencies]` registration plus the `@trusted` wrapper template. This is the third tier — used after `std.libc.*` and `@ffi.struct` are both inadequate.
+For C surfaces β cannot reach (varargs, signal handlers, glibc-version-conditional dispatch, packed structs, bitfields, unions, alignment overrides), `blink shim init` scaffolds a vendored C source file, its header, the `[native-dependencies]` registration and a Blink wrapper file. This is the third tier — used after `std.libc.*` and `@ffi.struct` are both inadequate.
+
+**The scaffold is not audited.** No one has reviewed a new stub, so `blink shim init` writes no `@trusted` on the binding, and it does not create or change `audits.toml`. The binding is an ordinary unaudited `@ffi` fn. `blink shim init mylib` writes this `src/mylib.bl`:
+
+```blink
+@ffi("mylib", "mylib_hello")
+fn raw_mylib_hello() -> I32 ! ()
+
+pub fn mylib_hello() -> Int {
+    raw_mylib_hello().to_int()
+}
+```
+
+`blink check` reports W0800 and the `ZeroArgPureForeign` lint at the binding, and no error, so the author can build and test the C before the review. `blink audit --require-all` fails until the review is recorded:
+
+```
+$ blink check src/mylib.bl
+warning[ZeroArgPureForeign]: foreign function `raw_mylib_hello` has no params and the row `! ()`
+  ...
+warning[W0800]: unaudited foreign function
+  ...
+ok: src/mylib.bl
+$ echo $?
+0
+$ blink audit --require-all > /dev/null
+$ echo $?
+1
+```
+
+**The printed review steps.** The command prints how to record the review. The steps come after the steps that write the C and correct the signature and the effect row, because a pin does not cover the C source. The `K` in the steps is the shim name in upper case plus `-1`, so the author replaces only the claim text, and two shims do not share a record:
+
+```
+Next steps:
+  1. Implement vendor/mylib.c and vendor/mylib.h.
+  2. Make the signature and effect row in src/mylib.bl match the C code.
+  3. Check the binding against the C code, then record the review:
+       add to audits.toml:        [MYLIB-1]
+                                  claim = "<why this holds>"
+       add to raw_mylib_hello:    @trusted(audit: "MYLIB-1")
+       run:                       blink audit pin MYLIB-1
+```
+
+The words of the steps are not fixed. What is fixed is that the review comes last, how `K` is made, and the bulk form of the pin command. `MYLIB-1` is an example for the author, not a required format, and the command does not check whether it is free. If `audits.toml` already has a record `MYLIB-1`, the author picks another name: a bulk pin under a shared `K` also pins items that this review did not cover. The pin step is the bulk form, so it still works after the author renames `raw_mylib_hello` or adds bindings to the shim:
+
+```
+$ blink audit pin MYLIB-1
+claim    mylib_open returns a new handle or null; mylib_close frees it once
+pinned   mylib.raw_mylib_close
+pinned   mylib.raw_mylib_open
+```
 
 #### Diagnostic codes added by §9.1.3
 
