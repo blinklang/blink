@@ -1,0 +1,127 @@
+// Every failure in an effect slot is E0538, one error at the name (sections/04_effects.md §4.3).
+// This file covers `handler E { ... }` and `with handler E { ... } { ... }`. The caret sits under
+// the name, the clause bodies are still checked, and an unknown name gives no follow-up error.
+
+import std.fs
+import compiler.{compile_to_program, check_unused_imports}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+import typecheck_probe_helpers.{sh}
+
+let LIB: Str = "pub effect Log \{ effect Emit \{ fn emit(msg: Str) } }\n\npub effect Q \{ }\n\neffect Priv \{ }\n\npub effect Store \{\n    effect Read \{ fn get(key: Str) -> Int }\n}\n\npub type Foo \{ a: Int }\n"
+let OTHER: Str = "pub effect Log \{ effect Emit \{ fn emit(msg: Str) } }\n"
+let TLIB: Str = "import lib.\{Log}\n"
+
+// The errors and unused imports of the package, each as "code name line:col-end_line:end_col: message".
+fn reports(main_src: Str) -> List[Str] ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_effect_slots.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", LIB).unwrap()
+        fs.write("{dir}/src/other.bl", OTHER).unwrap()
+        fs.write("{dir}/src/tlib.bl", TLIB).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        check_unused_imports()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" || d.name == "UnusedImport" {
+                out.push("{d.code} {d.name} {d.line}:{d.col}-{d.end_line}:{d.end_col}: {d.message}")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+fn helps(main_src: Str) -> List[Str] ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_effect_slots.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/src")
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{dir}/src/lib.bl", LIB).unwrap()
+        fs.write("{dir}/src/other.bl", OTHER).unwrap()
+        let main_path = "{dir}/src/main.bl"
+        fs.write(main_path, main_src).unwrap()
+        diag_reset()
+        let program = compile_to_program(main_path, 1)
+        check_types(program)
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.file == main_path && d.severity == "error" { out.push(d.help) }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+test "an unknown effect in a handler expression is one E0538 at the name" {
+    assert_eq(reports("fn main() \{\n    let _h = handler Nope \{ fn x() \{ } }\n}\n"), ["E0538 UnknownEffect 2:22-2:26: unknown effect `Nope`"])
+}
+
+test "an unknown effect in with handler is one E0538 at the name" {
+    assert_eq(reports("fn main() \{ with handler Nope \{ fn x() \{ } } \{ } }\n"), ["E0538 UnknownEffect 1:26-1:30: unknown effect `Nope`"])
+}
+
+test "a qualifier that no import brings in is named in a handler expression" {
+    assert_eq(reports("fn main() \{ with handler nosuch.Log \{ fn x() \{ } } \{ } }\n"), ["E0538 UnknownEffect 1:26-1:32: unknown module `nosuch` in effect `nosuch.Log`"])
+}
+
+test "a type, a missing export and a private effect are each one E0538 in a handler" {
+    let src = "import lib\n\nfn main() \{\n    let _a = handler lib.Foo \{ fn x() \{ } }\n    let _b = handler lib.Nope \{ fn x() \{ } }\n    let _c = handler lib.Priv \{ fn x() \{ } }\n}\n"
+    assert_eq(reports(src), [
+        "E0538 UnknownEffect 4:22-4:29: `lib.Foo` is not an effect",
+        "E0538 UnknownEffect 5:22-5:30: module `lib` does not export an effect `Nope`",
+        "E0538 UnknownEffect 6:22-6:30: module `lib` does not export an effect `Priv`",
+    ])
+}
+
+test "an alias that has no such effect is one E0538 in a handler" {
+    assert_eq(reports("import lib as l\n\nfn main() \{\n    let _h = handler l.Gone \{ fn x() \{ } }\n}\n"), ["E0538 UnknownEffect 4:22-4:28: module `l` does not export an effect `Gone`"])
+}
+
+test "a bare name that two whole imports declare is E0538 with no help in a handler" {
+    let src = "import lib\nimport other\n\nfn q(h: Handler[lib.Q]) \{ }\nfn r(h: Handler[other.Log]) \{ }\n\nfn main() \{\n    let _h = handler Log \{ fn emit(msg: Str) \{ } }\n}\n"
+    assert_eq(reports(src), ["E0538 UnknownEffect 8:22-8:25: unknown effect `Log`"])
+    assert_eq(helps(src), [""])
+}
+
+test "FFI in a handler is E0538 with the help of a row" {
+    let got = helps("fn main() \{\n    let _h = handler FFI \{ fn x() \{ } }\n}\n")
+    assert_eq(got.len(), 1)
+    assert_eq(got.get(0).unwrap().contains("foreign call"), true)
+}
+
+test "a handler of an unknown effect still checks its clause bodies" {
+    let got = reports("fn main() \{\n    let _h = handler Nope \{\n        fn x() \{ let y: Int = \"s\" }\n    }\n}\n")
+    assert_eq(got.len(), 2)
+    assert_eq(got.get(0).unwrap(), "E0538 UnknownEffect 2:22-2:26: unknown effect `Nope`")
+    assert_eq(got.get(1).unwrap().starts_with("E0300 TypeError 3:"), true)
+}
+
+test "an unknown handler effect gives no operation or coverage follow-up" {
+    let src = "fn work() -> Int ! Nope \{ 1 }\n\nfn main() \{\n    with handler Nope \{\n        fn go() \{ }\n        fn extra(x: Int) -> Int \{ x }\n    } \{\n        let _a = work()\n    }\n}\n"
+    assert_eq(reports(src), ["E0538 UnknownEffect 1:20-1:24: unknown effect `Nope`", "E0538 UnknownEffect 4:18-4:22: unknown effect `Nope`"])
+}
+
+test "a handler of a declared effect is clean through each way to name it" {
+    assert_eq(reports("effect Mine \{ effect Op \{ fn m() } }\n\nfn main() \{ let _h = handler Mine \{ fn m() \{ } } }\n"), [])
+    assert_eq(reports("import lib.\{Log}\n\nfn main() \{ let _h = handler Log \{ fn emit(msg: Str) \{ } } }\n"), [])
+    assert_eq(reports("import lib as l\n\nfn main() \{ let _h = handler l.Log \{ fn emit(msg: Str) \{ } } }\n"), [])
+    assert_eq(reports("import lib\n\nfn main() \{ with handler lib.Log \{ fn emit(msg: Str) \{ } } \{ } }\n"), [])
+    assert_eq(reports("import lib.\{Store}\n\nfn main() \{ let _h = handler Store.Read \{ fn get(key: Str) -> Int \{ 1 } } }\n"), [])
+}
+
+test "a handler value and a built-in handler stay clean in with" {
+    assert_eq(reports("fn main() ! IO \{\n    let h = handler IO \{ }\n    with h \{\n        let _z = 1\n    }\n}\n"), [])
+    assert_eq(reports("fn main() \{\n    with arena \{\n        let _z = 1\n    }\n}\n"), [])
+}

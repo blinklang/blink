@@ -16218,6 +16218,18 @@ fn tc_check_handler_clauses(he: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag
     }
 }
 
+// The clause bodies of a handler whose effect is no effect: each is still checked, and none is
+// matched against the effect.
+fn tc_check_rejected_handler_bodies(he: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let sl = node_methods(he)
+    if sl == -1 { return }
+    let mut i = 0
+    while i < sublist_length(sl) {
+        tc_check_handler_method(sublist_get(sl, i))
+        i = i + 1
+    }
+}
+
 // `State` has no operations, so a handler of it has nothing to handle, and nothing takes
 // `State` out of a row (§4.16.1).
 fn tc_report_state_not_handleable(at: Int) ! Diag.Report {
@@ -27530,7 +27542,7 @@ fn tc_impl_recv_args_fail(im: Int) -> Bool {
 fn init_types() ! TypeCheck.Register {
     ty_pool.clear()
     tc_type_walks = new_type_walk_memos()
-    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [] }
+    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_handlers: [] }
     tc_arg_binds_free.clear()
     tc_reports = new_report_facts()
     ty_param_list.clear()
@@ -28252,8 +28264,11 @@ type UserEffects {
     // The names of the row entries reported as no effect, as written and as read. The row check
     // holds such a name as met, so a row that names one adds no error to the entry's own.
     rejected: List[Str]
+    // The handler expressions whose effect was reported as no effect. Their clauses are not
+    // matched against that effect, since it gives them nothing to match.
+    rejected_handlers: List[Int]
 }
-let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [] }
+let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_handlers: [] }
 
 fn register_ue_handle(name: Str, ed: Int) {
     tc_ue.handles.push(UeHandle { handle: name, decl: ed })
@@ -39546,6 +39561,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     tc_local_binder = tc_local_binders_new()
     tc_ue.row_names = Map()
     tc_ue.rejected = []
+    tc_ue.rejected_handlers = []
     nr_read_budget_effects(program)
     nr_push_scope()
 
@@ -40492,8 +40508,19 @@ fn nr_check_type_ann_names(ann_node: Int) ! TypeCheck.Resolve, Diag.Report {
 
 // The effect a `Handler[E]` names is read as a row entry is, and recorded once it is one.
 fn nr_check_handler_arg(child: Int) ! TypeCheck.Resolve, Diag.Report {
-    let _ = tc_handler_effect_at(child)
-    nr_check_effect_entry(child)
+    let _ = nr_check_written_effect(child)
+}
+
+// Checks the effect name of a handler type or expression; true when it is no effect. A name
+// that is rejected keeps the spelling the signatures already read it by, so the type of a
+// handler value and the type of a parameter that names it stay one type.
+fn nr_check_written_effect(at: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let written = tc_handler_effect_at(at)
+    let rejected_before = tc_ue.rejected.len()
+    nr_check_effect_entry(at)
+    if tc_ue.rejected.len() == rejected_before { return false }
+    tc_ue.row_names.insert(at, written)
+    true
 }
 
 // The effect names a written type carries, with no check of its type names: a trait method
@@ -41313,6 +41340,7 @@ fn nr_effect_line(at: Int) -> Int {
 }
 
 fn nr_effect_col(at: Int) -> Int {
+    if node_kind(at) == NodeKind.HandlerExpr { return node_binder_col(at) & 16777215 }
     if node_kind(at) == NodeKind.TypeAnn {
         let (line, col, _, _) = node_written_span(at)
         if line != 0 { return col }
@@ -41321,6 +41349,7 @@ fn nr_effect_col(at: Int) -> Int {
 }
 
 fn nr_effect_end_col(at: Int) -> Int {
+    if node_kind(at) == NodeKind.HandlerExpr { return node_binder_col(at) >> 24 }
     if node_kind(at) == NodeKind.TypeAnn {
         let (line, _, _, end_col) = node_written_span(at)
         if line != 0 { return end_col }
@@ -42423,8 +42452,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
 
     if kind == NodeKind.HandlerExpr {
         if node_name(node) != "" {
-            let _ = tc_handler_effect_at(node)
-            let _ = nr_record_effect_name(node)
+            if nr_check_written_effect(node) { tc_ue.rejected_handlers.push(node) }
         }
         let methods_sl = node_methods(node)
         if methods_sl != -1 {
@@ -58187,6 +58215,10 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     // call argument, written inline in a `with`, or bound to a `let`. The WithBlock arm
     // above already routes an inline handler here, so this arm is what actually walks it.
     if kind == NodeKind.HandlerExpr {
+        if tc_ue.rejected_handlers.contains(node) {
+            tc_check_rejected_handler_bodies(node)
+            return
+        }
         if tc_handler_effect_root(tc_handler_effect_at(node)) == "State" {
             tc_report_state_not_handleable(node)
             return
@@ -62772,6 +62804,10 @@ fn tc_er_user_children(program: Int, root: Str) -> List[Str] {
 // the parent (§4.3).
 fn tc_er_satisfied(program: Int, held: List[Str], req: Str) -> Bool {
     if tc_ue.rejected.contains(req) { return true }
+    // A sub-effect of a name that is no effect is as unknown as the name, and was reported with it.
+    for r in tc_ue.rejected {
+        if req.starts_with("{r}.") { return true }
+    }
     for h in held {
         if h == req || req.starts_with("{h}.") { return true }
     }
