@@ -33,7 +33,10 @@
 # Pass rule: as in `blink test` directory mode, make a --debug test build, then
 # run the binary, which runs the tests and never main. One exception, which
 # `blink test` does not make: a file with a main and no test blocks is a plain
-# program, so build it and run main.
+# program, so build it and run main. A plain program also fails when its run
+# prints a line that starts with FAIL, whatever its exit code: the file reports
+# its own failures that way. A child process whose output a plain program echoes
+# can print such a line too, so a plain program must not do that.
 # The build runs with the cc corpus.sh makes first on PATH, which drops the -g
 # that --debug passes (see corpus.sh). The run keeps the real PATH, so a test
 # that runs a build of its own gets what a user's `blink build --debug` gets.
@@ -270,6 +273,16 @@ else
         [ -z "$first_error" ] && first_error="test binary exited $run_rc with no output"
     else
         status=pass
+        # A plain program reports a failure by printing a FAIL line, and a
+        # return after it exits 0. A file with test blocks may print such a
+        # line in a passing run (a test.failing row does), so it is not judged.
+        if [ "$has_main" -eq 1 ] && [ "$has_tests" -eq 0 ]; then
+            fail_line=$(first_line "$run_log" '^[[:space:]]*FAIL\b' || true)
+            if [ -n "$fail_line" ]; then
+                status=run_fail
+                first_error=$fail_line
+            fi
+        fi
     fi
 fi
 known=null

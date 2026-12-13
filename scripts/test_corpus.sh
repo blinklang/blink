@@ -52,6 +52,10 @@ done
 if grep -q SELFTEST_COMPILE_FAIL "$src"; then echo "error[E0000]: fake compile failure"; exit 1; fi
 if grep -q SELFTEST_RUN_FAIL "$src"; then
     printf '#!/bin/sh\necho "FAIL: fake run failure"\nexit 1\n' > "$out"
+elif grep -q SELFTEST_PRINTS_FAIL "$src"; then
+    printf '#!/bin/sh\necho "setup done"\necho "  FAIL: x"\nexit 0\n' > "$out"
+elif grep -q SELFTEST_PRINTS_PASS_LINE "$src"; then
+    printf '#!/bin/sh\necho "PASS: no FAIL here"\nexit 0\n' > "$out"
 elif grep -q SELFTEST_RUN_HANGS "$src"; then
     printf '#!/bin/sh\nexec sleep 30\n' > "$out"
 elif grep -q SELFTEST_RUN_HOG "$src"; then
@@ -164,6 +168,29 @@ fi
 
 run_corpus --only "$WORK/compile_fail.txt" --no-lint
 expect "only-compile-fail" 1 $?
+
+# A plain program (a main, no test block) reports a failure by printing a FAIL
+# line and may still exit 0. A file with test blocks may print the same line in
+# a passing run (a test.failing row does), and a PASS line that holds the word
+# FAIL is no failure.
+printf '// SELFTEST_PRINTS_FAIL\nfn main() {}\n' > "$R/tests/test_selftest_main_prints_fail.bl"
+printf '// SELFTEST_PRINTS_FAIL\ntest "x" {\n}\n' > "$R/tests/test_selftest_test_block_prints_fail.bl"
+printf '// SELFTEST_PRINTS_PASS_LINE\nfn main() {}\n' > "$R/tests/test_selftest_main_prints_pass_line.bl"
+printf 'tests/test_selftest_main_prints_fail.bl\n' > "$WORK/main_fail.txt"
+printf 'tests/test_selftest_test_block_prints_fail.bl\ntests/test_selftest_main_prints_pass_line.bl\n' > "$WORK/fail_line_ok.txt"
+
+run_corpus --only "$WORK/main_fail.txt" --no-lint
+expect "main-prints-fail-line" 1 $?
+if [ "$(jq -r '.files[0].status + "|" + .files[0].first_error_line' "$R/build/corpus_subset.json" 2>/dev/null)" != "run_fail|  FAIL: x" ]; then
+    echo "FAIL main-prints-fail-line-record: want run_fail with the FAIL line"
+    jq -c '.files[0]' "$R/build/corpus_subset.json" 2>&1 | sed 's/^/    /'
+    fail=1
+else
+    echo "PASS main-prints-fail-line-record: run_fail holds the FAIL line"
+fi
+
+run_corpus --only "$WORK/fail_line_ok.txt" --no-lint
+expect "test-block-or-pass-line-keeps-passing" 0 $?
 
 # A full run's judge is corpus-check, so a failing file leaves the exit at 0.
 # The fixture root has no lint script, so --no-lint keeps this about corpus.sh.
