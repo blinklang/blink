@@ -37,17 +37,7 @@ BLINK_RT_FN const char* blink_strerror(int64_t code) {
 }
 #endif
 
-// Portable errno read. glibc spells the thread-local accessor __errno_location()
-// and macOS spells it __error(), so no single @ffi symbol names it on both.
-// The compiler binds this where it reads errno; read it right after the failing call.
 #include <errno.h>
-
-BLINK_RT_FN int64_t blink_errno_get(void);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_errno_get(void) {
-    return (int64_t)errno;
-}
-#endif
 
 // The fd and entropy calls std.libc binds. Each returns its count (0 for getentropy) or
 // -errno, so the code comes back in the call's own result and no later read of errno, a

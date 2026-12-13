@@ -95,13 +95,12 @@ pub fn remove_unheld_tree(path: Str) -> Bool ! IO, FS.Delete, FS.Read {
 }
 
 fn remove_entries(path: Str) -> Bool ! IO, FS.Delete, FS.Read {
-    let mut rc = 0
     let mut err = 0
     with ffi.scope() as scope {
-        rc = bfs_unlink(scope.cstr(path)).to_int()
-        if rc != 0 { err = bfs_errno() }
+        // blink_fs_remove gives 0, or the positive errno.
+        err = bfs_unlink(scope.cstr(path))
     }
-    if rc == 0 || err == BFS_ENOENT { return true }
+    if err == 0 || err == BFS_ENOENT { return true }
     let e = rmdir_errno(path)
     if e == 0 || e == BFS_ENOENT { return true }
     // Only a directory with entries fails rmdir with these, so the walk below never reads
@@ -114,14 +113,12 @@ fn remove_entries(path: Str) -> Bool ! IO, FS.Delete, FS.Read {
     again == 0 || again == BFS_ENOENT
 }
 
-// 0 when rmdir(2) removed path, else its errno, or -1 when it set none.
+// 0 when rmdir(2) removed path, else its errno.
 fn rmdir_errno(path: Str) -> Int ! IO, FS.Delete {
     let mut e = 0
     with ffi.scope() as scope {
-        if bfs_rmdir(scope.cstr(path)).to_int() != 0 {
-            e = bfs_errno()
-            if e == 0 { e = -1 }
-        }
+        let r = bfs_rmdir(scope.cstr(path))
+        if r < 0 { e = 0 - r }
     }
     e
 }
@@ -232,8 +229,8 @@ pub fn private_dir(parent: Str, prefix: Str) -> Str ! State, IO, FS.Write, FS.Re
         let mut err = 0
         with ffi.scope() as scope {
             // 448 is 0700, as mktemp makes it.
-            rc = bfs_mkdir(scope.cstr(path), 448.to_u32()).to_int()
-            if rc != 0 { err = bfs_errno() }
+            rc = bfs_mkdir(scope.cstr(path), 448.to_u32())
+            if rc < 0 { err = 0 - rc }
         }
         if rc == 0 {
             hold_live(path)
@@ -268,12 +265,12 @@ pub fn is_live_mark(name: Str) -> Bool {
 fn hold_live(path: Str) ! IO, FS.Read, FS.Write {
     let mut fd = -1
     with ffi.scope() as scope {
-        fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
+        fd = bfs_open_read(scope.cstr(path), 0.to_i32())
     }
     if fd < 0 { return }
     // No child gets a descriptor of the build: a cc that outlives it would pin the dir.
-    if bfs_fcntl(fd.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 || bfs_flock(fd.to_i32(), BFS_LOCK_EX_NB.to_i32()).to_int() != 0 {
-        let _ = bfs_close(fd.to_i32())
+    if bfs_fcntl_read(fd.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 || bfs_flock(fd.to_i32(), BFS_LOCK_EX_NB.to_i32()).to_int() != 0 {
+        let _ = bfs_close_read(fd.to_i32())
         return
     }
     let _ = fs.write("{path}/{LIVE_MARK}", "")
@@ -282,21 +279,21 @@ fn hold_live(path: Str) ! IO, FS.Read, FS.Write {
 
 // Drops the mark and the lock of a private dir this process holds live, before it renames
 // the dir to a name no reaper looks at. The dir stays.
-pub fn unmark(path: Str) ! State, IO, FS.Delete {
+pub fn unmark(path: Str) ! State, IO, FS.Delete, FS.Read {
     match live_locks.get(path) {
         Some(fd) => {
             let _ = fs.delete("{path}/{LIVE_MARK}")
-            let _ = bfs_close(fd.to_i32())
+            let _ = bfs_close_read(fd.to_i32())
             live_locks.remove(path)
         }
         None => {}
     }
 }
 
-fn drop_lock(path: Str) ! IO {
+fn drop_lock(path: Str) ! IO, FS.Read {
     match live_locks.get(path) {
         Some(fd) => {
-            let _ = bfs_close(fd.to_i32())
+            let _ = bfs_close_read(fd.to_i32())
             live_locks.remove(path)
         }
         None => {}
@@ -306,7 +303,7 @@ fn drop_lock(path: Str) ! IO {
 // Removes each private dir {parent}/{prefix}.*, for each of prefixes, that a dead build left:
 // one that holds the mark and whose lock this process takes. It holds the lock while it
 // removes the dir.
-pub fn reap_dead(parent: Str, prefixes: List[Str]) ! State, IO, FS.Read, FS.Delete {
+pub fn reap_dead(parent: Str, prefixes: List[Str]) ! State, IO, FS.Read, FS.Delete, FS.Write {
     for name in list_or_empty(parent) {
         let mut ours = false
         for prefix in prefixes {
@@ -317,7 +314,7 @@ pub fn reap_dead(parent: Str, prefixes: List[Str]) ! State, IO, FS.Read, FS.Dele
         if live_locks.contains_key(path) || !path_exists("{path}/{LIVE_MARK}") { continue }
         let mut fd = -1
         with ffi.scope() as scope {
-            fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
+            fd = bfs_open_read(scope.cstr(path), 0.to_i32())
         }
         if fd < 0 { continue }
         // The mark is checked again under the lock: a reaper that removed the dir first
@@ -325,7 +322,7 @@ pub fn reap_dead(parent: Str, prefixes: List[Str]) ! State, IO, FS.Read, FS.Dele
         if bfs_flock(fd.to_i32(), BFS_LOCK_EX_NB.to_i32()).to_int() == 0 && path_exists("{path}/{LIVE_MARK}") {
             let _ = remove_tree(path)
         }
-        let _ = bfs_close(fd.to_i32())
+        let _ = bfs_close_read(fd.to_i32())
     }
 }
 
@@ -337,8 +334,8 @@ pub fn touch(path: Str) -> Bool ! State, IO, FS.Read, FS.Write, Net.Connect, Net
     let mut err = 0
     with ffi.scope() as scope {
         // 2 is O_RDWR on Linux and macOS.
-        fd = bfs_open_write(scope.cstr(path), 2.to_i32()).to_int()
-        if fd < 0 { err = bfs_errno() }
+        fd = bfs_open_write(scope.cstr(path), 2.to_i32())
+        if fd < 0 { err = 0 - fd }
     }
     if fd < 0 {
         if err != BFS_ENOENT { return false }
@@ -359,7 +356,7 @@ pub fn touch(path: Str) -> Bool ! State, IO, FS.Read, FS.Write, Net.Connect, Net
         }
         Err(_) => {}
     }
-    let _ = bfs_close(fd.to_i32())
+    let _ = bfs_close_write(fd.to_i32())
     if empty {
         // There is no byte to write back; truncating an empty file moves its mtime.
         ok = fs.write(path, "").is_ok()
@@ -383,14 +380,14 @@ pub fn hard_link(from: Str, to: Str) -> Bool ! IO, FS.Write {
 pub fn copy_file(from: Str, to: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Net.Connect, Net.Listen {
     let mut src = -1
     with ffi.scope() as scope {
-        src = bfs_open_read(scope.cstr(from), 0.to_i32()).to_int()
+        src = bfs_open_read(scope.cstr(from), 0.to_i32())
     }
     if src < 0 { return false }
     let _ = fs.write(to, "")
     let mut dst = -1
     with ffi.scope() as scope {
         // 1 is O_WRONLY on Linux and macOS.
-        dst = bfs_open_write(scope.cstr(to), 1.to_i32()).to_int()
+        dst = bfs_open_write(scope.cstr(to), 1.to_i32())
     }
     let mut ok = dst >= 0
     let mut done = false
@@ -406,9 +403,9 @@ pub fn copy_file(from: Str, to: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.
             Err(_) => { ok = false }
         }
     }
-    let _ = bfs_close(src.to_i32())
+    let _ = bfs_close_read(src.to_i32())
     if dst >= 0 {
-        let _ = bfs_close(dst.to_i32())
+        let _ = bfs_close_write(dst.to_i32())
     }
     if !ok {
         let _ = remove_tree(to)
@@ -435,11 +432,11 @@ fn write_all(fd: Int, data: Bytes) -> Bool ! IO, FS.Write, Net.Connect, Net.List
 pub fn file_size(path: Str) -> Int ! IO, FS.Read {
     let mut size = -1
     with ffi.scope() as scope {
-        let fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
+        let fd = bfs_open_read(scope.cstr(path), 0.to_i32())
         if fd >= 0 {
             // 2 is SEEK_END on Linux and macOS.
             size = bfs_lseek(fd.to_i32(), 0, 2.to_i32())
-            let _ = bfs_close(fd.to_i32())
+            let _ = bfs_close_read(fd.to_i32())
         }
     }
     size
@@ -476,11 +473,11 @@ pub fn same_bytes(a: Str, b: Str) -> Bool ! State, IO, FS.Read, Net.Connect, Net
 pub fn read_all(path: Str) -> Option[Bytes] ! State, IO, FS.Read, Net.Connect, Net.Listen {
     let mut fd = -1
     with ffi.scope() as scope {
-        fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
+        fd = bfs_open_read(scope.cstr(path), 0.to_i32())
     }
     if fd < 0 { return None }
     let (all, ok) = read_rest(fd, regular_size(path))
-    let _ = bfs_close(fd.to_i32())
+    let _ = bfs_close_read(fd.to_i32())
     if ok { Some(all) } else { None }
 }
 
@@ -490,7 +487,7 @@ pub fn read_all(path: Str) -> Option[Bytes] ! State, IO, FS.Read, Net.Connect, N
 pub fn read_from(path: Str, offset: Int) -> Bytes ! State, IO, FS.Read, Net.Connect, Net.Listen {
     let mut fd = -1
     with ffi.scope() as scope {
-        fd = bfs_open_read(scope.cstr(path), 0.to_i32()).to_int()
+        fd = bfs_open_read(scope.cstr(path), 0.to_i32())
     }
     if fd < 0 { return Bytes.new() }
     // 0 is SEEK_SET on Linux and macOS.
@@ -499,7 +496,7 @@ pub fn read_from(path: Str, offset: Int) -> Bytes ! State, IO, FS.Read, Net.Conn
     } else {
         Bytes.new()
     }
-    let _ = bfs_close(fd.to_i32())
+    let _ = bfs_close_read(fd.to_i32())
     all
 }
 
@@ -559,7 +556,7 @@ fn is_executable(path: Str) -> Bool ! IO, FS.Read {
     let mut rc = -1
     with ffi.scope() as scope {
         // 1 is X_OK on Linux and macOS.
-        rc = bfs_access(scope.cstr(path), 1.to_i32()).to_int()
+        rc = bfs_access(scope.cstr(path), 1.to_i32())
     }
     rc == 0
 }
@@ -569,7 +566,8 @@ pub fn write_access_errno(path: Str) -> Int ! IO, FS.Read {
     let mut err = 0
     with ffi.scope() as scope {
         // 2 is W_OK on Linux and macOS.
-        if bfs_access(scope.cstr(path), 2.to_i32()).to_int() != 0 { err = bfs_errno() }
+        let r = bfs_access(scope.cstr(path), 2.to_i32())
+        if r < 0 { err = 0 - r }
     }
     err
 }
@@ -631,13 +629,13 @@ pub fn run_program(program: Str, args: List[Str]) -> Int ! IO, Process.Spawn, En
     with ffi.scope() as scope {
         let cell = scope.alloc[I32]()
         loop {
-            let r = bfs_waitpid(pid.to_i32(), cell, 0.to_i32()).to_int()
+            let r = bfs_waitpid(pid.to_i32(), cell, 0.to_i32())
             if r == pid {
                 status = cell.deref().to_int()
                 break
             }
-            // EINTR is 4 on Linux and macOS.
-            if r > 0 || bfs_errno() != 4 { break }
+            // -4 is EINTR on Linux and macOS.
+            if r != -4 { break }
         }
     }
     if status < 0 || (status & 127) != 0 { return -1 }
@@ -675,7 +673,7 @@ pub type FileChild {
 // Starts program with args, its stdout and stderr written to out_path and err_path and its
 // stdin this process's own. Files, not pipes: a pipe this process does not drain while it
 // waits for another child fills, and its child stops.
-pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: Str) -> FileChild ! IO, FS.Read, FS.Write, Process.Spawn, Env.Exit {
+pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: Str) -> FileChild ! IO, FS.Read, FS.Write, Process.Spawn, Env.Exit, State {
     // open() here never creates.
     let _ = fs.write(out_path, "")
     let _ = fs.write(err_path, "")
@@ -684,8 +682,8 @@ pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: St
     let mut live = -1
     let mut live_w = -1
     with ffi.scope() as scope {
-        out_fd = bfs_open_write(scope.cstr(out_path), 1.to_i32()).to_int()
-        err_fd = bfs_open_write(scope.cstr(err_path), 1.to_i32()).to_int()
+        out_fd = bfs_open_write(scope.cstr(out_path), 1.to_i32())
+        err_fd = bfs_open_write(scope.cstr(err_path), 1.to_i32())
         let ends = scope.alloc_n[I32](2)
         if bfs_pipe(ends).to_int() == 0 {
             live = ends.deref().to_int()
@@ -694,9 +692,9 @@ pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: St
     }
     // This process holds live while later children start, and a child that held it would
     // keep the pipe of another open. F_SETFD and FD_CLOEXEC are 2 and 1 on Linux and macOS.
-    if live >= 0 && bfs_fcntl(live.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 {
-        let _ = bfs_close(live.to_i32())
-        let _ = bfs_close(live_w.to_i32())
+    if live >= 0 && bfs_fcntl_pipe(live.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 {
+        let _ = bfs_close_pipe(live.to_i32())
+        let _ = bfs_close_pipe(live_w.to_i32())
         live = -1
         live_w = -1
     }
@@ -709,18 +707,19 @@ pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: St
             let _ = bfs_dup2(out_fd.to_i32(), 1.to_i32())
             let _ = bfs_dup2(err_fd.to_i32(), 2.to_i32())
             // With stdout or stderr closed, open() can hand out 1 or 2 itself.
-            if out_fd > 2 { let _ = bfs_close(out_fd.to_i32()) }
-            if err_fd > 2 { let _ = bfs_close(err_fd.to_i32()) }
-            let _ = bfs_close(live.to_i32())
+            if out_fd > 2 { let _ = bfs_close_write(out_fd.to_i32()) }
+            if err_fd > 2 { let _ = bfs_close_write(err_fd.to_i32()) }
+            let _ = bfs_close_pipe(live.to_i32())
             exec_in_child(program, args)
         }
     }
     // Before the next spawn: a later child that inherits live_w would hold this pipe open.
-    for fd in [out_fd, err_fd, live_w] {
-        if fd >= 0 { let _ = bfs_close(fd.to_i32()) }
+    for fd in [out_fd, err_fd] {
+        if fd >= 0 { let _ = bfs_close_write(fd.to_i32()) }
     }
+    if live_w >= 0 { let _ = bfs_close_pipe(live_w.to_i32()) }
     if pid < 0 && live >= 0 {
-        let _ = bfs_close(live.to_i32())
+        let _ = bfs_close_pipe(live.to_i32())
     }
     FileChild { pid: pid, live: if pid < 0 { -1 } else { live }, status: -1, out_path: out_path, err_path: err_path }
 }
@@ -728,7 +727,7 @@ pub fn spawn_to_files(program: Str, args: List[Str], out_path: Str, err_path: St
 // A pipe with FD_CLOEXEC on both ends, as (read end, write end), or (-1, -1). A process that
 // forks, and whose child holds the write end and never execs, reads the end of the pipe once
 // the child ends: the child's own children drop the ends when they exec.
-pub fn exit_pipe() -> (Int, Int) ! IO {
+pub fn exit_pipe() -> (Int, Int) ! IO, State {
     let mut r = -1
     let mut w = -1
     with ffi.scope() as scope {
@@ -740,12 +739,17 @@ pub fn exit_pipe() -> (Int, Int) ! IO {
     }
     if r < 0 { return (-1, -1) }
     // F_SETFD and FD_CLOEXEC are 2 and 1 on Linux and macOS.
-    if bfs_fcntl(r.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 || bfs_fcntl(w.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 {
-        let _ = bfs_close(r.to_i32())
-        let _ = bfs_close(w.to_i32())
+    if bfs_fcntl_pipe(r.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 || bfs_fcntl_pipe(w.to_i32(), 2.to_i32(), 1.to_i32()).to_int() != 0 {
+        let _ = bfs_close_pipe(r.to_i32())
+        let _ = bfs_close_pipe(w.to_i32())
         return (-1, -1)
     }
     (r, w)
+}
+
+// Waits out ms with no fd to watch: poll skips a negative fd, and its result does not matter.
+fn wait_idle(ms: Int) ! IO, FS.Read, FS.Write, Net.Connect, Net.Listen, State, Time.Sleep {
+    let _ = poll([Pollfd { fd: (-1).to_i32(), events: 0.to_i16(), revents: 0.to_i16() }], ms)
 }
 
 // The longest wait_children waits between two waitpid sweeps. A process a child started can
@@ -756,8 +760,8 @@ let BFS_SWEEP_MS = 50
 // each pipe that hung up closed, and each child that ended with its status. A pipe hangs up
 // as the child ends, a moment before waitpid can see it, so a sweep follows each wake, and a
 // child whose pipe hung up but that no sweep has seen end is swept again a millisecond later.
-// When poll fails for more than a signal, it waits on the first running child. Answers
-// children as they were when none runs.
+// When poll fails, it waits a millisecond and sweeps again, so the first child to end is the
+// one it answers with. Answers children as they were when none runs.
 pub fn wait_children(children: List[FileChild]) -> List[FileChild] ! State, IO, Process.Spawn, FS.Read, FS.Write, Net.Connect, Net.Listen, Time.Sleep {
     let mut kids: List[FileChild] = []
     for c in children { kids.push(c) }
@@ -783,8 +787,7 @@ pub fn wait_children(children: List[FileChild]) -> List[FileChild] ! State, IO, 
         if running == 0 { return kids }
         let wait_ms = if hung_up { 1 } else { BFS_SWEEP_MS }
         if fds.len() == 0 {
-            // poll skips a negative fd, so this only waits out wait_ms.
-            let _ = poll([Pollfd { fd: (-1).to_i32(), events: 0.to_i16(), revents: 0.to_i16() }], wait_ms)
+            wait_idle(wait_ms)
         } else {
             match poll(fds, wait_ms) {
                 Ok(got) => {
@@ -795,23 +798,16 @@ pub fn wait_children(children: List[FileChild]) -> List[FileChild] ! State, IO, 
                         if got.get(j).unwrap().revents.to_int() != 0 {
                             let at = places.get(j).unwrap()
                             let c = kids.get(at).unwrap()
-                            let _ = bfs_close(c.live.to_i32())
+                            let _ = bfs_close_pipe(c.live.to_i32())
                             kids.set(at, FileChild { live: -1, ..c })
                         }
                         j = j + 1
                     }
                 }
                 Err(_) => {
-                    // EINTR is 4 on Linux and macOS: a signal handler ran.
-                    if bfs_errno() != 4 {
-                        let mut k = 0
-                        while kids.get(k).unwrap().pid <= 0 || kids.get(k).unwrap().status != -1 {
-                            k = k + 1
-                        }
-                        let c = kids.get(k).unwrap()
-                        kids.set(k, FileChild { status: wait_status(c.pid, 0), ..c })
-                        return kids
-                    }
+                    // A signal, or a set poll cannot take. The sweep below needs no pipe, so
+                    // wait a moment and let it find the child that ended.
+                    wait_idle(1)
                 }
             }
         }
@@ -841,7 +837,7 @@ fn wait_status(pid: Int, options: Int) -> Int ! IO, Process.Spawn {
     with ffi.scope() as scope {
         let cell = scope.alloc[I32]()
         loop {
-            let r = bfs_waitpid(pid.to_i32(), cell, options.to_i32()).to_int()
+            let r = bfs_waitpid(pid.to_i32(), cell, options.to_i32())
             if r == pid {
                 status = cell.deref().to_int()
                 break
@@ -850,8 +846,8 @@ fn wait_status(pid: Int, options: Int) -> Int ! IO, Process.Spawn {
                 status = -1
                 break
             }
-            // EINTR is 4 on Linux and macOS.
-            if r > 0 || bfs_errno() != 4 { break }
+            // -4 is EINTR on Linux and macOS.
+            if r != -4 { break }
         }
     }
     status
@@ -869,9 +865,9 @@ pub type ReapedChild {
 // Waits for child to end, unless wait_children saw it end, and answers its exit code (128
 // plus the signal that ended it, as a captured run gives) and its output, then removes its
 // output files.
-pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.Delete, FS.Read {
+pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.Delete, FS.Read, State {
     if child.live >= 0 {
-        let _ = bfs_close(child.live.to_i32())
+        let _ = bfs_close_pipe(child.live.to_i32())
     }
     let mut exit_code = -1
     let mut err_note = ""
@@ -899,17 +895,17 @@ pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.De
 @trusted(audit: "BLINKC-FS-EXIT-NOW")
 fn bfs_exit_now(code: I32) -> Never ! Env.Exit {}
 
-@ffi("mkdir", header: "sys/stat.h")
+@ffi("blink_mkdir")
 @trusted(audit: "BLINKC-FS-MKDIR")
-fn bfs_mkdir(path: Ptr[U8], mode: U32) -> I32 ! FS.Write {}
+fn bfs_mkdir(path: Ptr[U8], mode: U32) -> Int ! FS.Write {}
 
-@ffi("unlink", header: "unistd.h")
+@ffi("blink_fs_remove")
 @trusted(audit: "BLINKC-FS-UNLINK")
-fn bfs_unlink(path: Ptr[U8]) -> I32 ! FS.Delete {}
+fn bfs_unlink(path: Ptr[U8]) -> Int ! FS.Delete {}
 
-@ffi("rmdir", header: "unistd.h")
+@ffi("blink_rmdir")
 @trusted(audit: "BLINKC-FS-RMDIR")
-fn bfs_rmdir(path: Ptr[U8]) -> I32 ! FS.Delete {}
+fn bfs_rmdir(path: Ptr[U8]) -> Int ! FS.Delete {}
 
 @ffi("rename", header: "stdio.h")
 @trusted(audit: "BLINKC-FS-RENAME")
@@ -924,17 +920,25 @@ fn bfs_chmod(path: Ptr[U8], mode: U32) -> I32 ! FS.Write {}
 fn bfs_link(from: Ptr[U8], to: Ptr[U8]) -> I32 ! FS.Write {}
 
 // open(2) is bound twice so that a caller that only reads does not need the write row.
-@ffi("open", header: "fcntl.h")
+@ffi("blink_open")
 @trusted(audit: "BLINKC-FS-OPEN-READ")
-fn bfs_open_read(path: Ptr[U8], flags: I32) -> I32 ! FS.Read {}
+fn bfs_open_read(path: Ptr[U8], flags: I32) -> Int ! FS.Read {}
 
-@ffi("open", header: "fcntl.h")
+@ffi("blink_open")
 @trusted(audit: "BLINKC-FS-OPEN-WRITE")
-fn bfs_open_write(path: Ptr[U8], flags: I32) -> I32 ! FS.Read, FS.Write {}
+fn bfs_open_write(path: Ptr[U8], flags: I32) -> Int ! FS.Read, FS.Write {}
 
 @ffi("close", header: "unistd.h")
-@trusted(audit: "BLINKC-FS-CLOSE")
-fn bfs_close(fd: I32) -> I32 ! FFI {}
+@trusted(audit: "BLINKC-FS-CLOSE-READ")
+fn bfs_close_read(fd: I32) -> I32 ! FS.Read {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "BLINKC-FS-CLOSE-WRITE")
+fn bfs_close_write(fd: I32) -> I32 ! FS.Read, FS.Write {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "BLINKC-FS-CLOSE-PIPE")
+fn bfs_close_pipe(fd: I32) -> I32 ! State {}
 
 @ffi("realpath", header: "stdlib.h")
 @trusted(audit: "BLINKC-FS-REALPATH")
@@ -944,34 +948,34 @@ fn bfs_realpath(path: Ptr[U8], resolved: Ptr[U8]) -> Ptr[U8] ! FS.Read {}
 @trusted(audit: "BLINKC-FS-LSEEK")
 fn bfs_lseek(fd: I32, offset: Int, whence: I32) -> Int ! FS.Read {}
 
-@ffi("access", header: "unistd.h")
+@ffi("blink_access")
 @trusted(audit: "BLINKC-FS-ACCESS")
-fn bfs_access(path: Ptr[U8], mode: I32) -> I32 ! FS.Read {}
-
-@ffi("blink_errno_get")
-@trusted(audit: "BLINKC-FS-ERRNO")
-fn bfs_errno() -> Int ! FFI {}
+fn bfs_access(path: Ptr[U8], mode: I32) -> Int ! FS.Read {}
 
 @ffi("fork", header: "unistd.h")
 @trusted(audit: "BLINKC-FS-FORK")
 fn bfs_fork() -> I32 ! Process.Spawn {}
 
-@ffi("waitpid", header: "sys/wait.h")
+@ffi("blink_waitpid")
 @trusted(audit: "BLINKC-FS-WAITPID")
-fn bfs_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 ! Process.Spawn {}
+fn bfs_waitpid(pid: I32, status: Ptr[I32], options: I32) -> Int ! Process.Spawn {}
 
 @ffi("pipe", header: "unistd.h")
 @trusted(audit: "BLINKC-FS-PIPE")
-fn bfs_pipe(fds: Ptr[I32]) -> I32 ! FFI {}
+fn bfs_pipe(fds: Ptr[I32]) -> I32 ! State {}
 
 @ffi("fcntl", header: "fcntl.h")
-@trusted(audit: "BLINKC-FS-FCNTL")
-fn bfs_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 ! FFI {}
+@trusted(audit: "BLINKC-FS-FCNTL-READ")
+fn bfs_fcntl_read(fd: I32, cmd: I32, arg: I32) -> I32 ! FS.Read {}
+
+@ffi("fcntl", header: "fcntl.h")
+@trusted(audit: "BLINKC-FS-FCNTL-PIPE")
+fn bfs_fcntl_pipe(fd: I32, cmd: I32, arg: I32) -> I32 ! State {}
 
 @ffi("flock", header: "sys/file.h")
 @trusted(audit: "BLINKC-FS-FLOCK")
-fn bfs_flock(fd: I32, op: I32) -> I32 ! FFI {}
+fn bfs_flock(fd: I32, op: I32) -> I32 ! FS.Read, FS.Write {}
 
 @ffi("dup2", header: "unistd.h")
 @trusted(audit: "BLINKC-FS-DUP2")
-fn bfs_dup2(from: I32, to: I32) -> I32 ! FFI {}
+fn bfs_dup2(from: I32, to: I32) -> I32 ! FS.Read, FS.Write, IO.Print, IO.Log, IO.Eprint {}

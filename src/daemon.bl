@@ -325,8 +325,8 @@ pub fn daemon_clear_stale_socket(path: Str) -> Str ! FS.Read, FS.Delete, Net.Con
     let mut err = 0
     with ffi.scope() as scope {
         // One byte is enough: readlink answers whether path is a link, not where it goes.
-        link = daemon_readlink(scope.cstr(path), scope.alloc[U8](), 1)
-        if link < 0 { err = daemon_errno() }
+        link = daemon_readlink(scope.cstr(path), scope.alloc[U8](), 1.to_u64())
+        if link < 0 { err = 0 - link }
     }
     if link >= 0 {
         return "{path} is a symbolic link, not a socket the daemon made"
@@ -646,15 +646,15 @@ fn daemon_fork() -> I32 ! Process.Spawn {}
 // starts them again.
 @ffi("GC_start_mark_threads")
 @trusted(audit: "BLINKC-DAEMON-GC-START-MARKERS")
-fn daemon_gc_start_markers() ! FFI {}
+fn daemon_gc_start_markers() ! State {}
 
 @ffi("GC_gcollect")
 @trusted(audit: "BLINKC-DAEMON-GC-COLLECT")
-fn daemon_gc_collect() ! FFI {}
+fn daemon_gc_collect() ! State {}
 
-@ffi("waitpid", header: "sys/wait.h")
+@ffi("blink_waitpid")
 @trusted(audit: "BLINKC-DAEMON-WAITPID")
-fn daemon_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 ! Process.Spawn {}
+fn daemon_waitpid(pid: I32, status: Ptr[I32], options: I32) -> Int ! Process.Spawn {}
 
 @ffi("open", header: "fcntl.h")
 @trusted(audit: "BLINKC-DAEMON-OPEN-WRITE")
@@ -692,35 +692,39 @@ fn daemon_getuid() -> U32 ! Env.Read {}
 
 @ffi("dup", header: "unistd.h")
 @trusted(audit: "BLINKC-DAEMON-DUP")
-fn daemon_dup(fd: I32) -> I32 ! FFI {}
+fn daemon_dup(fd: I32) -> I32 ! IO.Print, IO.Log, IO.Eprint {}
 
 @ffi("dup2", header: "unistd.h")
 @trusted(audit: "BLINKC-DAEMON-DUP2")
-fn daemon_dup2(old_fd: I32, new_fd: I32) -> I32 ! FFI {}
+fn daemon_dup2(old_fd: I32, new_fd: I32) -> I32 ! FS.Read, FS.Write, IO.Print, IO.Log, IO.Eprint {}
 
 @ffi("setpgid", header: "unistd.h")
 @trusted(audit: "BLINKC-DAEMON-SETPGID")
-fn daemon_setpgid(pid: I32, pgid: I32) -> I32 ! FFI {}
+fn daemon_setpgid(pid: I32, pgid: I32) -> I32 ! Process.Spawn {}
 
 @ffi("kill", header: "signal.h")
 @trusted(audit: "BLINKC-DAEMON-KILL")
 fn daemon_kill(pid: I32, sig: I32) -> I32 ! Process.Signal {}
 
-@ffi("blink_errno_get")
-@trusted(audit: "BLINKC-DAEMON-ERRNO")
-fn daemon_errno() -> Int ! FFI {}
-
 // The descriptors it closes are no sockets (a pipe, a file, a dup of stdout or stderr), so
 // std.net, which closes only the sockets it made, has no call for them.
 @ffi("close", header: "unistd.h")
-@trusted(audit: "BLINKC-DAEMON-CLOSE")
-fn daemon_close(fd: I32) -> I32 ! FFI {}
+@trusted(audit: "BLINKC-DAEMON-CLOSE-FILE")
+fn daemon_close_file(fd: I32) -> I32 ! FS.Read, FS.Write {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "BLINKC-DAEMON-CLOSE-DUP")
+fn daemon_close_dup(fd: I32) -> I32 ! IO.Print, IO.Log, IO.Eprint {}
+
+@ffi("close", header: "unistd.h")
+@trusted(audit: "BLINKC-DAEMON-CLOSE-PIPE")
+fn daemon_close_pipe(fd: I32) -> I32 ! State {}
 
 // readlink(2) tells a symbolic link from any other node without following it, which no
 // std.fs call does.
-@ffi("readlink", header: "unistd.h")
+@ffi("blink_readlink")
 @trusted(audit: "BLINKC-DAEMON-READLINK")
-fn daemon_readlink(path: Ptr[U8], buf: Ptr[U8], size: Int) -> Int ! FS.Read {}
+fn daemon_readlink(path: Ptr[U8], buf: Ptr[U8], size: U64) -> Int ! FS.Read {}
 
 // ECONNREFUSED differs by host: 111 on Linux, 61 on macOS and the BSDs.
 @ffi("ECONNREFUSED", header: "errno.h")
@@ -764,7 +768,7 @@ fn redirect_to(path: Str, fd: Int) -> Bool ! IO, FS.Read, FS.Write {
         let file = daemon_open_write(scope.cstr(path), 1.to_i32()).to_int()
         if file >= 0 {
             ok = daemon_dup2(file.to_i32(), fd.to_i32()).to_int() == fd
-            if file != fd { let _ = daemon_close(file.to_i32()) }
+            if file != fd { let _ = daemon_close_file(file.to_i32()) }
         }
     }
     ok
@@ -788,17 +792,17 @@ fn capture_output(out_path: Str, err_path: Str) -> (Int, Int) ! IO, FS.Read, FS.
 
 // Points stdout and stderr back where capture_output found them; whether both files hold
 // all that was printed between the two calls.
-fn restore_output(saved: (Int, Int)) -> Bool ! IO {
+fn restore_output(saved: (Int, Int)) -> Bool ! IO, FS.Read, FS.Write {
     io.print_raw("")
     let (saved_out, saved_err) = saved
     let mut ok = saved_out >= 0 && saved_err >= 0
     if saved_out >= 0 {
         ok = daemon_dup2(saved_out.to_i32(), 1.to_i32()).to_int() == 1 && ok
-        let _ = daemon_close(saved_out.to_i32())
+        let _ = daemon_close_dup(saved_out.to_i32())
     }
     if saved_err >= 0 {
         ok = daemon_dup2(saved_err.to_i32(), 2.to_i32()).to_int() == 2 && ok
-        let _ = daemon_close(saved_err.to_i32())
+        let _ = daemon_close_dup(saved_err.to_i32())
     }
     ok
 }
@@ -819,7 +823,7 @@ fn reap(pid: Int) -> Int ! IO, Process.Spawn {
     with ffi.scope() as scope {
         let cell = scope.alloc[I32]()
         loop {
-            let r = daemon_waitpid(pid.to_i32(), cell, options.to_i32()).to_int()
+            let r = daemon_waitpid(pid.to_i32(), cell, options.to_i32())
             if r == pid {
                 status = cell.deref().to_int()
                 break
@@ -828,8 +832,8 @@ fn reap(pid: Int) -> Int ! IO, Process.Spawn {
                 status = -2
                 break
             }
-            // EINTR is 4 on every host the daemon runs on.
-            if r > 0 || daemon_errno() != 4 { break }
+            // -4 is EINTR on every host the daemon runs on.
+            if r != -4 { break }
         }
     }
     status
@@ -904,13 +908,13 @@ fn daemon_handle_build(request: Str, client: UnixConn, builds: DaemonBuilds) -> 
     let (wake, wake_w) = build_fs.exit_pipe()
     let pid = daemon_fork().to_int()
     // Before the next fork: a later child that held wake_w would keep this pipe open.
-    if pid != 0 && wake_w >= 0 { let _ = daemon_close(wake_w.to_i32()) }
+    if pid != 0 && wake_w >= 0 { let _ = daemon_close_pipe(wake_w.to_i32()) }
     if pid < 0 {
-        if wake >= 0 { let _ = daemon_close(wake.to_i32()) }
+        if wake >= 0 { let _ = daemon_close_pipe(wake.to_i32()) }
         return BuildTurn.Reply(daemon_not_served("the daemon could not fork a build"))
     }
     if pid == 0 {
-        if wake >= 0 { let _ = daemon_close(wake.to_i32()) }
+        if wake >= 0 { let _ = daemon_close_pipe(wake.to_i32()) }
         // The child keeps no socket, so each client hears from the daemon alone, and a stop
         // that removes the socket file is the daemon's.
         client.close()
@@ -946,7 +950,7 @@ fn daemon_handle_build(request: Str, client: UnixConn, builds: DaemonBuilds) -> 
 // Replies to the client of the build child that ended with status, and removes the child's
 // files, whether it built, declined or died.
 fn daemon_end_child(child: DaemonChild, status: Int) ! IO, FS.Delete, FS.Read, Net.Listen {
-    if child.wake >= 0 { let _ = daemon_close(child.wake.to_i32()) }
+    if child.wake >= 0 { let _ = daemon_close_pipe(child.wake.to_i32()) }
     let out = build_fs.read_or_empty(child.out)
     let err = build_fs.read_or_empty(child.err)
     let declined = build_fs.path_exists(child.declined)
@@ -1198,7 +1202,7 @@ fn daemon_accept_during_build(child: DaemonChild) -> (DaemonChild, UnixConn?) ! 
             let mut c = child
             // No one writes to the pipe, so it is ready only at its end.
             if ready.contains(1) {
-                let _ = daemon_close(c.wake.to_i32())
+                let _ = daemon_close_pipe(c.wake.to_i32())
                 c = DaemonChild { wake: -1, ..c }
             }
             if !ready.contains(0) {
@@ -1722,9 +1726,9 @@ fn daemon_group_gone(e: DaemonEntry) -> Bool ! IO, Process.Spawn, Process.Signal
         let cell = scope.alloc[I32]()
         loop {
             // WNOHANG is 1 on every host the daemon runs on.
-            let w = daemon_waitpid((0 - e.pid).to_i32(), cell, 1.to_i32()).to_int()
-            // EINTR is 4 on every host the daemon runs on.
-            if w <= 0 && (w == 0 || daemon_errno() != 4) { break }
+            let w = daemon_waitpid((0 - e.pid).to_i32(), cell, 1.to_i32())
+            // -4 is EINTR on every host the daemon runs on.
+            if w == 0 || (w < 0 && w != -4) { break }
         }
     }
     if daemon_kill((0 - e.pid).to_i32(), 0.to_i32()).to_int() != 0 { return true }
