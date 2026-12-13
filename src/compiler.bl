@@ -135,13 +135,13 @@ pub fn set_strict_struct_layout(flag: Int) ! State {
 }
 
 // Load [lints] overrides from the blink.toml sibling to `src_root`
-// (falling back to cwd for loose files, src_root == ""). No caching: other
+// (none for a file in no package, src_root == ""). No caching: other
 // callers of manifest_load() (resolver, pathdeps, cli) repopulate
 // lint_names/lint_levels with a different manifest's contents, so a cache
 // keyed on this file's mtime could re-apply stale overrides.
 pub fn load_lint_overrides(src_root: Str) ! State, Diag.Report, FS.Read, IO, Env.Read {
     let manifest_path = manifest_path_for_src_root(src_root)
-    if probe_file(manifest_path) {
+    if manifest_path != "" && probe_file(manifest_path) {
         manifest_clear()
         note_config_file(manifest_path)
         // The compile reports the issues of this load through diag, so the lib must not print
@@ -1307,28 +1307,63 @@ fn leaf_module_name(dotted_path: Str) -> Str {
     dotted_path
 }
 
+// The src/ dir of the package that holds source_path, spelled as the caller spelled the path,
+// or "" when the file is in no package (sections/07 §10.5 *Project root discovery*).
 pub fn find_src_root(source_path: Str) -> Str ! State, FS.Read {
-    match source_path.byte_index_of("/src/", 0) {
-        Some(at) => { return source_path.byte_slice(0, at + 5) }
-        None => {}
+    match package_dir_above(path_dir_as_spelled(source_path)) {
+        Some(dir) => path_join(dir, "src/")
+        None => ""
     }
-    if source_path.byte_len() >= 4 && source_path.byte_slice(0, 4) == "src/" {
-        return "src/"
+}
+
+// The blink.toml of the nearest package at or above directory dir, or "".
+pub fn manifest_above(dir: Str) -> Str ! State, FS.Read {
+    match package_dir_above(dir) {
+        Some(root) => path_join(root, "blink.toml")
+        None => ""
     }
-    // For files outside src/ (e.g. tests/), walk up to find the package root
-    // via blink.toml. No fallback — orphan files (no enclosing blink.toml)
-    // return "" and the resolver rejects bare external imports with E1010.
-    let mut dir = path_dirname(source_path)
-    while dir != "" && dir != "." && dir != "/" {
-        if probe_file(path_join(dir, "blink.toml")) {
-            return path_join(dir, "src/")
+}
+
+// The directory of a path, without making the path absolute: "" for a bare file name, so that
+// a result stays a textual prefix of the path.
+fn path_dir_as_spelled(path: Str) -> Str {
+    let mut end = path.byte_len()
+    while end > 0 && path.byte_at(end - 1) != 47 { end = end - 1 }
+    if end == 0 { return "" }
+    if end == 1 { return "/" }
+    path.byte_slice(0, end - 1)
+}
+
+// The nearest directory at or above dir that holds a blink.toml, spelled as dir is. The cwd is
+// no input: a relative dir climbs by `..` past its own segments, and the walk ends at the
+// filesystem root, which it searches too. A dir that no longer resolves ends it as well.
+fn package_dir_above(dir: Str) -> Option[Str] ! State, FS.Read {
+    let mut d = dir
+    while d.byte_len() > 1 && d.ends_with("/") { d = d.byte_slice(0, d.byte_len() - 1) }
+    while true {
+        if probe_file(path_join(d, "blink.toml")) { return Some(d) }
+        if d == "/" { return None }
+        if !d.starts_with("/") || has_dotdot_segment(d) {
+            match build_fs.real_path(if d == "" { "." } else { d }) {
+                Some(real) => { if real == "/" { return None } }
+                None => { return None }
+            }
         }
-        dir = path_dirname(dir)
+        d = dir_above(d)
     }
-    if probe_file("blink.toml") {
-        return "src/"
-    }
-    ""
+    None
+}
+
+fn has_dotdot_segment(d: Str) -> Bool {
+    d == ".." || d.starts_with("../") || d.ends_with("/..") || d.contains("/../")
+}
+
+// The step up from d: off its last segment when that is an ordinary name, else one `..` more.
+fn dir_above(d: Str) -> Str {
+    if d == "" { return ".." }
+    let up = path_dir_as_spelled(d)
+    let last = d.byte_slice(if up == "" { 0 } else if up == "/" { 1 } else { up.byte_len() + 1 }, d.byte_len())
+    if last == ".." { "{d}/.." } else { up }
 }
 
 fn read_pkg_name_from_toml(path: Str) -> Str ! FS.Read, Diag.Report {
@@ -1383,11 +1418,10 @@ fn note_config_text(path: Str, text: Str) -> Str {
 }
 
 // Given a src_root like "examples/with_deps/mathlib/src/", return the path
-// of the sibling blink.toml. Falls back to cwd "blink.toml" for loose files
-// (src_root == "").
+// of the sibling blink.toml. "" for src_root == "": a file in no package has no manifest.
 fn manifest_path_for_src_root(src_root: Str) -> Str {
     if src_root == "" {
-        return "blink.toml"
+        return ""
     }
     let mut pkg_dir = src_root
     if pkg_dir.ends_with("/") {
@@ -1439,6 +1473,7 @@ fn ensure_lockfile_loaded(src_root: Str) ! Diag.Report, FS.Read, IO, Env.Read {
         return
     }
     lockfile_loaded = 1
+    if src_root == "" { return }
     let mut project_root = src_root
     if src_root.ends_with("src/") {
         project_root = src_root.byte_slice(0, src_root.byte_len() - 4)
@@ -1876,7 +1911,7 @@ fn bare_import_dep_help(dotted_path: Str, src_root: Str) -> Str ! FS.Read, Diag.
 fn declared_dependencies(src_root: Str) -> List[Str] ! FS.Read, Diag.Report {
     let mut deps: List[Str] = []
     let manifest_path = manifest_path_for_src_root(src_root)
-    if !probe_file(manifest_path) { return deps }
+    if manifest_path == "" || !probe_file(manifest_path) { return deps }
     let text = match noted_config_text(manifest_path) {
         Some(t) => t
         None => match fs.read(manifest_path) {

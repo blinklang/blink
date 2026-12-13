@@ -1,0 +1,195 @@
+// The package root of a file is the nearest ancestor directory with a blink.toml, found from the
+// path of the file itself, made absolute. The cwd is never an input, a `src/` dir with no
+// blink.toml above it is no package, and a checkout below a dir named `src` is no different from
+// any other (sections/07 §10.5 *Project root discovery*).
+
+import compiler.{compile_to_program, find_src_root, loaded_inputs}
+
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import std.process.{ProcessResult}
+import lexer.{Lex}
+import parser.{Parse}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn tmp(tag: Str) -> Str ! Process.Spawn {
+    sh("mktemp -d /tmp/blink_pkgroot_{tag}.XXXXXX").out.trim()
+}
+
+// The output of `blink check` run from `cwd` on `file`, as the user sees it, and its exit code.
+fn check(cwd: Str, file: Str, flags: Str) -> ProcessResult ! Process.Spawn, Env.Read {
+    let blink = "{env.cwd()}/build/blink"
+    sh("cd {cwd} && env -u BLINK_ROOT {blink} check {flags} {file} 2>&1")
+}
+
+fn write_package(dir: Str, name: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n").unwrap()
+}
+
+fn diag_lines() -> Str {
+    diag_entries.map(fn(d) { "{d.line}:{d.col}: {d.code} {d.message}" }).join("\n")
+}
+
+fn loaded_file(suffix: Str) -> Str {
+    loaded_inputs.files.find(fn(f) { f.ends_with(suffix) }) ?? ""
+}
+
+test "a package below a dir named src compiles, by absolute and by relative path" {
+    let dir = tmp("below_src")
+    let app = "{dir}/src/app"
+    write_package(app, "app")
+    fs.write("{app}/src/main.bl", "import helper\n\nfn main() \{\n    io.println(helper.f())\n}\n").unwrap()
+    fs.write("{app}/src/helper.bl", "pub fn f() -> Str \{\n    \"x\"\n}\n").unwrap()
+    let by_abs = check("/", "{app}/src/main.bl", "")
+    let by_rel = check(app, "src/main.bl", "")
+    let _ = sh("rm -rf {dir}")
+    assert(by_abs.success(), by_abs.out)
+    assert(by_rel.success(), by_rel.out)
+}
+
+test "a path dependency whose path holds an earlier src dir finds its own records" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = tmp("dep_below_src")
+        let _ = sh("mkdir -p {dir}/src/w/app/src {dir}/src/w/deps/mylib/src")
+        let w = "{dir}/src/w"
+        fs.write("{w}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/mylib\" = \{ path = \"../deps/mylib\" \}\n").unwrap()
+        fs.write("{w}/app/blink.lock", "[metadata]\nlockfile-version = 1\n\n[[package]]\nname = \"acme/mylib\"\nversion = \"0.1.0\"\nsource = \"path:{w}/deps/mylib\"\nhash = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n").unwrap()
+        fs.write("{w}/app/src/main.bl", "import acme.mylib.\{greet\}\n\nfn main() \{\n    io.println(greet())\n}\n").unwrap()
+        fs.write("{w}/app/audits.toml", "[APP-1]\nclaim = \"app claim\"\n").unwrap()
+        fs.write("{w}/deps/mylib/blink.toml", "[package]\nname = \"acme/mylib\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{w}/deps/mylib/src/mylib.bl", "pub fn greet() -> Str \{\n    \"hello\"\n}\n").unwrap()
+        fs.write("{w}/deps/mylib/audits.toml", "[LIB-1]\nclaim = \"lib claim\"\n").unwrap()
+        init_embedded_stdlib()
+        diag_reset()
+        let _ = compile_to_program("{w}/app/src/main.bl", 1)
+        let _ = sh("rm -rf {dir}")
+        assert(diag_entries.len() == 0, diag_lines())
+        let app_file = loaded_file("/app/src/main.bl")
+        let lib_file = loaded_file("/deps/mylib/src/mylib.bl")
+        assert(app_file != "" && lib_file != "", loaded_inputs.files.join("\n"))
+        let lib_dir = loaded_inputs.audit_dirs.get(lib_file) ?? ""
+        let app_dir = loaded_inputs.audit_dirs.get(app_file) ?? ""
+        assert(lib_dir.ends_with("/deps/mylib"), lib_dir)
+        assert(app_dir.ends_with("/src/w/app"), app_dir)
+        assert(loaded_inputs.audit_records.get(lib_dir).unwrap().records.contains_key("LIB-1"))
+        assert(!loaded_inputs.audit_records.get(lib_dir).unwrap().records.contains_key("APP-1"))
+    }
+}
+
+test "two packages below one src dir are two packages" {
+    let dir = tmp("two_pkgs")
+    write_package("{dir}/src/geo", "acme/geo")
+    write_package("{dir}/src/app", "app")
+    fs.write("{dir}/src/geo/src/geo.bl", "pub type Pt \{ x: Int \}\npub fn origin() -> Pt \{ Pt \{ x: 0 \} \}\n").unwrap()
+    fs.write("{dir}/src/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/geo\" = \{ path = \"../geo\" \}\n").unwrap()
+    fs.write("{dir}/src/app/blink.lock", "[metadata]\nlockfile-version = 1\n\n[[package]]\nname = \"acme/geo\"\nversion = \"0.1.0\"\nsource = \"path:{dir}/src/geo\"\nhash = \"0000000000000000000000000000000000000000000000000000000000000000\"\ncapabilities = []\n").unwrap()
+    fs.write("{dir}/src/app/src/main.bl", "import acme.geo\n\ntype Mark \{ Pt(Int), Blank \}\n\nfn main() \{\n    let m = Mark.Pt(1)\n    io.println(\"\{geo.origin().x\}\")\n}\n").unwrap()
+    let out = check("/", "{dir}/src/app/src/main.bl", "")
+    let _ = sh("rm -rf {dir}")
+    assert(!out.out.contains("NameCollision"), out.out)
+    assert(out.success(), out.out)
+}
+
+test "an import that only a file outside src would answer names the src dir of its own package" {
+    let dir = tmp("outside_src")
+    write_package("{dir}/src/proj", "proj")
+    let _ = sh("mkdir -p {dir}/src/proj/examples {dir}/tools")
+    fs.write("{dir}/src/proj/examples/e.bl", "import util\n\nfn main() \{\n    io.println(\"x\")\n}\n").unwrap()
+    fs.write("{dir}/tools/util.bl", "pub fn f() -> Int \{\n    1\n}\n").unwrap()
+    let out = check("/", "{dir}/src/proj/examples/e.bl", "")
+    let _ = sh("rm -rf {dir}")
+    assert(out.out.contains("ModuleNotFound"), out.out)
+    assert(!out.out.contains("move the file under `src/`"), out.out)
+    assert(out.out.contains("{dir}/src/proj/src/util.bl"), out.out)
+}
+
+test "a loose file checked from a package dir gets none of that package" {
+    let dir = tmp("loose")
+    write_package("{dir}/pkg", "pkg")
+    fs.write("{dir}/pkg/blink.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[lints]\nW0551 = \"error\"\n").unwrap()
+    fs.write("{dir}/pkg/src/m.bl", "pub fn f() -> Int \{\n    1\n}\n").unwrap()
+    let _ = sh("mkdir -p {dir}/loose")
+    fs.write("{dir}/loose/bare.bl", "import m\n\nfn main() \{\n    io.println(\"\{m.f()\}\")\n}\n").unwrap()
+    let w0551 = "let mut counter: Int = 0\nlet mut name: Str = \"\"\nfn increment() \{\n    counter = counter + 1\n}\nfn set_name(s: Str) \{\n    name = s\n}\nfn bad() \{\n    let saved_counter = counter\n    increment()\n    counter = saved_counter\n    set_name(\"oops\")\n}\nfn main() \{\n}\n"
+    fs.write("{dir}/loose/lint.bl", w0551).unwrap()
+    let bare = check("{dir}/pkg", "{dir}/loose/bare.bl", "")
+    let lint = check("{dir}/pkg", "{dir}/loose/lint.bl", "--json")
+    let _ = sh("rm -rf {dir}")
+    assert(bare.out.contains("OrphanFile"), bare.out)
+    assert(lint.out.contains("UnrestoredMutation"), lint.out)
+    assert(!lint.out.contains("\"severity\":\"error\""), lint.out)
+}
+
+test "a loose file has no audit records even when the cwd is a package with an audits.toml" {
+    with handler Diag {}, handler Lex {}, handler Parse {} {
+        let dir = tmp("loose_records")
+        fs.write("{dir}/loose.bl", "fn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
+        init_embedded_stdlib()
+        diag_reset()
+        let _ = compile_to_program("{dir}/loose.bl", 1)
+        let _ = sh("rm -rf {dir}")
+        assert(diag_entries.len() == 0, diag_lines())
+        assert(!loaded_inputs.audit_dirs.contains_key(loaded_file("/loose.bl")), loaded_inputs.audit_dirs.keys().join("\n"))
+    }
+}
+
+test "a file under tests gives one result from the root, from tests and from another dir" {
+    let dir = tmp("from_anywhere")
+    let root = "{dir}/pkg"
+    write_package(root, "pkg")
+    let _ = sh("mkdir -p {root}/tests")
+    fs.write("{root}/src/helper.bl", "pub fn f() -> Int \{\n    1\n}\n").unwrap()
+    fs.write("{root}/tests/t.bl", "import helper\n\nfn main() \{\n    io.println(\"\{helper.f()\}\")\n}\n").unwrap()
+    let from_root = check(root, "tests/t.bl", "")
+    let from_tests = check("{root}/tests", "t.bl", "")
+    let from_up = check("{dir}", "pkg/tests/t.bl", "")
+    let from_slash = check("/", "{root}/tests/t.bl", "")
+    let _ = sh("rm -rf {dir}")
+    assert(from_root.success(), from_root.out)
+    assert(from_tests.success(), from_tests.out)
+    assert(from_up.success(), from_up.out)
+    assert(from_slash.success(), from_slash.out)
+}
+
+test "a src dir with no blink.toml above it is no package" {
+    let dir = tmp("no_manifest")
+    let _ = sh("mkdir -p {dir}/x/src")
+    fs.write("{dir}/x/src/main.bl", "import helper\n\nfn main() \{\n    io.println(\"hi\")\n}\n").unwrap()
+    fs.write("{dir}/x/src/helper.bl", "pub fn f() -> Int \{\n    1\n}\n").unwrap()
+    let by_abs = check("/", "{dir}/x/src/main.bl", "")
+    let by_rel = check("{dir}/x", "src/main.bl", "")
+    let _ = sh("rm -rf {dir}")
+    assert(by_abs.out.contains("OrphanFile"), by_abs.out)
+    assert(by_rel.out.contains("OrphanFile"), by_rel.out)
+}
+
+test "find_src_root keeps the spelling of the path it is given" {
+    let dir = tmp("spelling")
+    write_package("{dir}/p", "p")
+    assert_eq(find_src_root("{dir}/p/src/a.bl"), "{dir}/p/src/")
+    assert_eq(find_src_root("{dir}/p/tests/t.bl"), "{dir}/p/src/")
+    assert_eq(find_src_root("{dir}/p/src/deep/er/a.bl"), "{dir}/p/src/")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "find_src_root climbs past dotdot and never looks in a dir that is not above the file" {
+    let dir = tmp("dotdot")
+    let _ = sh("mkdir -p {dir}/p/a")
+    fs.write("{dir}/p/a/blink.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap()
+    assert_eq(find_src_root("{dir}/p/a/../x.bl"), "")
+    fs.write("{dir}/p/blink.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap()
+    assert_eq(find_src_root("{dir}/p/a/../x.bl"), "{dir}/p/a/../src/")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "find_src_root of a relative path is a prefix of the path as written" {
+    // The cwd of a test run is the repo root: it holds a blink.toml and a src/.
+    assert_eq(find_src_root("src/a.bl"), "src/")
+    assert_eq(find_src_root("./src/a.bl"), "./src/")
+    assert_eq(find_src_root("tests/t.bl"), "src/")
+    assert_eq(find_src_root("a.bl"), "src/")
+}
