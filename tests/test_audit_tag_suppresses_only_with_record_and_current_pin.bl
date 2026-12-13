@@ -1,0 +1,203 @@
+// `@trusted(audit: K)` suppresses an audit-gated warning only when the package's audits.toml has
+// a record K with a claim and K holds a pin for the item equal to the item's current hash
+// (§9.1 *Audit Records*). A missing record or an empty claim is E0829 on the tag; a pin that
+// lapsed fires the original warning again, with a note that says which part of the pin failed.
+// Each row stages a package on disk and runs `blink check` in it.
+
+import std.fs
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let ROOT = "{compile_test_helpers.scratch_root()}/audit_tag_suppresses_only_with_record_and_current_pin"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args} < /dev/null")
+}
+
+fn text_of(r: ProcessResult) -> Str {
+    "{r.out}{r.err_out}"
+}
+
+fn ffi_src() -> Str {
+    "@ffi(\"c\", \"getpid\")\n@trusted(audit: \"PID-1\")\nfn getpid() -> Int ! IO\n\nfn main() \{\n    let _ = getpid()\n}\n"
+}
+
+fn raw_src() -> Str {
+    "import std.db\n\n@trusted(audit: \"RAW-1\")\nfn run() ! DB.Read \{\n    let table = \"items\"\n    let rows = db.query(\"SELECT * FROM \{Raw(table)}\")\n    let _ = rows\n}\n\nfn main() \{}\n"
+}
+
+fn stage(name: Str, src: Str, audits: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = "{ROOT}/{name}"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/main.bl", src).unwrap()
+    if audits != "" { fs.write("{dir}/audits.toml", audits).unwrap() }
+    dir
+}
+
+fn record(k: Str) -> Str {
+    "[{k}]\nclaim = \"checked against the header\"\n"
+}
+
+fn staged_and_pinned(name: Str, src: Str, k: Str, key: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = stage(name, src, record(k))
+    let r = blink_in(dir, "audit pin {k} {key}")
+    assert(r.success(), text_of(r))
+    dir
+}
+
+fn check_in(dir: Str) -> ProcessResult ! Process.Spawn {
+    blink_in(dir, "check src/main.bl")
+}
+
+fn edit(dir: Str, from: Str, to: Str) ! Process.Spawn {
+    let r = sh("cd {dir} && sed -i 's|{from}|{to}|' src/main.bl")
+    assert(r.success(), text_of(r))
+}
+
+test "a tag whose K has no record is E0829 at the audit value" {
+    let dir = stage("no_record", ffi_src(), "")
+    let r = check_in(dir)
+    let t = text_of(r)
+    assert(!r.success(), t)
+    assert(t.contains("error[AuditRecordNotFound]: no audit record `PID-1`"), t)
+    assert(t.contains("--> src/main.bl:2:17"), t)
+    assert(t.contains("note: looked in audits.toml (package `fixture`)"), t)
+    assert(t.contains("warning[UnauditedFfi]"), t)
+}
+
+test "a record with an empty claim is E0829" {
+    let dir = stage("empty_claim", ffi_src(), "[PID-1]\nclaim = \"\"\n")
+    let t = text_of(check_in(dir))
+    assert(t.contains("error[AuditRecordNotFound]"), t)
+    assert(t.contains("warning[UnauditedFfi]"), t)
+}
+
+test "a file in no package gets E0829 with the no-package note and a sibling audits.toml does not count" {
+    let dir = "{ROOT}/no_package"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/m.bl", ffi_src()).unwrap()
+    fs.write("{dir}/audits.toml", record("PID-1")).unwrap()
+    let t = text_of(blink_in(dir, "check m.bl"))
+    assert(t.contains("error[AuditRecordNotFound]"), t)
+    assert(t.contains("no blink.toml was found above this file, so it is in no package"), t)
+    assert(t.contains("an audits.toml without a blink.toml does not count"), t)
+    assert(t.contains("remove `@trusted`; W0800 stays a warning and the script runs"), t)
+    assert(t.contains("blink init"), t)
+    assert(t.contains("warning[UnauditedFfi]"), t)
+}
+
+test "a record, a claim and a current pin make the tag silent" {
+    let dir = staged_and_pinned("holds", ffi_src(), "PID-1", "main.getpid")
+    let r = check_in(dir)
+    assert(r.success(), text_of(r))
+    assert(!text_of(r).contains("UnauditedFfi"), text_of(r))
+    assert(!text_of(r).contains("AuditRecordNotFound"), text_of(r))
+}
+
+test "an edited signature fires W0800 again and names the pin that no longer matches" {
+    let dir = staged_and_pinned("stale_signature", ffi_src(), "PID-1", "main.getpid")
+    edit(dir, "-> Int", "-> I32")
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("does not match"), t)
+    assert(t.contains("run `blink audit pin PID-1 main.getpid`"), t)
+    assert(!t.contains("AuditRecordNotFound"), t)
+}
+
+test "an edited annotation fires W0800 again" {
+    let dir = staged_and_pinned("stale_annotation", ffi_src(), "PID-1", "main.getpid")
+    edit(dir, "\"getpid\"", "\"getppid\"")
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("does not match"), t)
+}
+
+test "a record with no pin for the item fires W0800 again" {
+    let dir = stage("pin_missing", ffi_src(), record("PID-1"))
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("has no pin for `main.getpid`"), t)
+    assert(!t.contains("AuditRecordNotFound"), t)
+}
+
+test "a pin written with the ast0 prefix fires W0800 again and names the prefix" {
+    let dir = staged_and_pinned("pin_other_prefix", ffi_src(), "PID-1", "main.getpid")
+    let r = sh("cd {dir} && sed -i 's|ast1:|ast0:|' audits.toml")
+    assert(r.success(), text_of(r))
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("was written with `ast0`; this compiler writes `ast1`"), t)
+}
+
+test "a pin that is an integer fires W0800 again and names its place in audits.toml" {
+    let dir = staged_and_pinned("pin_unreadable", ffi_src(), "PID-1", "main.getpid")
+    let r = sh("cd {dir} && sed -i \"s|= \\\"ast1:.*\\\"|= 3|\" audits.toml")
+    assert(r.success(), text_of(r))
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("is an integer, not a pin string (audits.toml:"), t)
+}
+
+test "a record that does not parse suppresses nothing and gives no E0829" {
+    let dir = stage("record_fault", ffi_src(), "x = 1\n[PID-1]\nclaim = \"c\"\n")
+    let t = text_of(check_in(dir))
+    assert(t.contains("error[AuditRecordBadValue]"), t)
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(!t.contains("AuditRecordNotFound"), t)
+}
+
+test "an edited body fires W0310 again" {
+    let dir = staged_and_pinned("raw_stale_body", raw_src(), "RAW-1", "main.run")
+    let ok = check_in(dir)
+    assert(!text_of(ok).contains("RawBypassesParam"), text_of(ok))
+    edit(dir, "\"items\"", "\"other\"")
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[RawBypassesParam]"), t)
+    assert(t.contains("does not match"), t)
+}
+
+test "a missing record for a W0310 tag is E0829 and the warning stays" {
+    let dir = stage("raw_no_record", raw_src(), "")
+    let t = text_of(check_in(dir))
+    assert(t.contains("error[AuditRecordNotFound]"), t)
+    assert(t.contains("warning[RawBypassesParam]"), t)
+}
+
+test "a lapsed pin keeps the fn an FFI region so Ptr in the signature stays legal" {
+    let src = "@ffi(\"c\", \"puts\")\n@trusted(audit: \"PUTS-1\")\nfn c_puts(s: Ptr[U8]) -> I32 ! IO\n\nfn main() \{}\n"
+    let dir = stage("lapse_keeps_ptr", src, record("PUTS-1"))
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(!t.contains("PtrOutsideFfi"), t)
+}
+
+test "an edit to audits.toml alone changes the verdict of the next check" {
+    let dir = staged_and_pinned("audits_edit_only", ffi_src(), "PID-1", "main.getpid")
+    assert(check_in(dir).success())
+    let r = sh("cd {dir} && sed -i 's|ast1:|ast0:|' audits.toml")
+    assert(r.success(), text_of(r))
+    assert(text_of(check_in(dir)).contains("warning[UnauditedFfi]"))
+}
+
+test "a tag inside a test block suppresses when its pin holds and fires again when it lapses" {
+    let src = "import std.db\n\nfn main() \{}\n\n@trusted(audit: \"RAW-T\")\ntest \"t\" \{\n    let table = \"items\"\n    let rows = db.query(\"SELECT * FROM \{Raw(table)}\")\n    let _ = rows\n}\n"
+    let dir = staged_and_pinned("test_block", src, "RAW-T", "'main.test \"t\"'")
+    let held = text_of(check_in(dir))
+    assert(!held.contains("RawBypassesParam"), held)
+    edit(dir, "\"items\"", "\"other\"")
+    let t = text_of(check_in(dir))
+    assert(t.contains("warning[RawBypassesParam]"), t)
+    assert(t.contains("does not match"), t)
+}
+
+test "a tag on an impl method resolves in the package records" {
+    let src = "type Box \{ n: Int }\n\nimpl Box \{\n    @ffi(\"c\", \"getpid\")\n    @trusted(audit: \"PID-1\")\n    fn pid() -> Int ! IO\n}\n\nfn main() \{}\n"
+    let dir = stage("impl_method", src, record("PID-1"))
+    let t = text_of(check_in(dir))
+    assert(!t.contains("AuditRecordNotFound"), t)
+}

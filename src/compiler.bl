@@ -4,7 +4,7 @@ import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_r
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
 import tokens.{is_ident_bytes}
 import module_table.{module_table_add, module_table_clear, module_key, toolchain_module_key, ModuleOrigin, module_table_key_of_file, module_path_is_ident, entry_module_key, module_is_entry, module_file_of_key, UNNAMED_ENTRY_KEY}
-import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_headers, CanonicalHeaders, nearest_name, UnboundBareCall, tc_unbound_bare_call_list}
+import typecheck.{builtin_op_helper_module, builtin_op_module, clear_module_imports, handles_io_derived, io_derived_module, is_intrinsic_method, tc_handler_effect_root, record_module_import, tc_import_modules, tc_import_qualifiers, tc_reexport_source, tc_reexport_modules, tc_unused_import_stmts, record_failed_import, record_dropped_test, tc_get_symbol_module, tc_set_prelude_modules, tc_record_module_headers, CanonicalHeaders, nearest_name, UnboundBareCall, tc_unbound_bare_call_list, tc_set_audit_verdicts}
 import diagnostics.{
     Diag, diag_register_file_range, diag_register_source, lint_set_override, diag_normalize_path,
     diag_set_last_fix, diag_set_fix_at, diag_error_span_at_notes, diag_error_no_loc, diag_warn_at, diag_reset,
@@ -23,6 +23,8 @@ import std.path.{path_join, path_dirname, path_parent, path_basename, path_stem}
 import std.toml.{toml_read_value, toml_parse_doc, TomlDoc, TomlEntry, TomlSpan, TOML_STRING, TOML_INLINE_TABLE}
 import comment_attach.{attach_comments_pass}
 import limit_values.{limit_kind_named, limit_key_help}
+import audit_check.{AuditFile, audit_check_files}
+import audit_pin.{PinnedItem, tagged_items_unkeyed, key_prefix, std_module_of_rel}
 import audit_records.{audit_records_parse, audit_records_empty, AuditRecords, AuditIssueKind}
 import build_fs
 
@@ -806,7 +808,7 @@ pub fn load_audit_records() ! State, Diag.Report, FS.Read {
             }
             Err(e) => {
                 diag_error_no_loc("FileNotFound", FILE_NOT_FOUND, "{e}", "")
-                loaded_inputs.audit_records.insert(dir, audit_records_empty())
+                loaded_inputs.audit_records.insert(dir, AuditRecords { unreadable: true, ..audit_records_empty() })
             }
         }
     }
@@ -827,6 +829,56 @@ fn load_embedded_audit_records(dir: Str) ! State, Diag.Report {
         }
         None => loaded_inputs.audit_records.insert(dir, audit_records_empty())
     }
+}
+
+// The module an item key starts with, for the file at `rel` below the package root `root`: the
+// std module of a std file, else the import path of a file under src/. "" when the file has
+// none, and the key then starts with its path. `blink audit pin` and the check both read it.
+pub fn audit_module_of(root: Str, rel: Str, is_std: Bool) -> Str ! FS.Read {
+    if is_std { std_module_of_rel(rel) } else { entry_module_path(path_join(root, rel), path_join(root, "src/")) }
+}
+
+// Gives each tagged item of the loaded files its verdict (§9.1 *Audit Records*) and reports the
+// tags whose record is missing. It runs after load_audit_records and before the merge and the
+// check, which rewrite the tree the pins were taken from.
+pub fn run_audit_check() ! State, Diag.Report, FS.Read, Env.Read {
+    // Sorted, so a kept tree and a cold load report in one order whatever the load history.
+    let mut files: List[AuditFile] = []
+    for path in loaded_inputs.pin_paths.sort() {
+        let at = loaded_inputs.pin_paths.index_of(path) ?? 0
+        files.push(audit_file_of(path, loaded_inputs.pin_items.get(at).unwrap()))
+    }
+    tc_set_audit_verdicts(audit_check_files(files, loaded_inputs.audit_records))
+}
+
+// Takes the tagged items a parse of `path` left, for the verdict pass of this load.
+fn note_pins(path: Str, pins: List[PinnedItem]) ! State {
+    if pins.len() == 0 || loaded_inputs.pin_paths.contains(path) { return }
+    loaded_inputs.pin_paths.push(path)
+    loaded_inputs.pin_items.push(pins)
+}
+
+// For a driver that parses the entry file itself, so the loader never lists it.
+pub fn note_entry_pins(path: Str, program: Int) ! State {
+    note_pins(path, tagged_items_unkeyed(program))
+}
+
+fn audit_file_of(path: Str, items: List[PinnedItem]) -> AuditFile ! State, Env.Read, FS.Read {
+    let dir = loaded_inputs.audit_dirs.get(source_identity(path)) ?? ""
+    if dir == "" {
+        return AuditFile { path: path, dir: "", toolchain: is_toolchain_file(path), prefix: "", package: "", items: items }
+    }
+    let is_std = toolchain_std_dir(path) != ""
+    if is_std {
+        let rel = if path.starts_with("<embedded:std/") { "{path.byte_slice("<embedded:std/".byte_len(), path.byte_len() - 1)}.bl" } else { path.byte_slice(dir.byte_len() + 1, path.byte_len()) }
+        return AuditFile { path: path, dir: dir, toolchain: false, prefix: key_prefix(audit_module_of(dir, rel, true), rel), package: "std", items: items }
+    }
+    let rel = path_under_dir(path, dir) ?? path
+    let name = match fs.read(path_join(dir, "blink.toml")) {
+        Ok(text) => toml_read_value(text, "package", "name") ?? ""
+        Err(_) => ""
+    }
+    AuditFile { path: path, dir: dir, toolchain: false, prefix: key_prefix(audit_module_of(dir, rel, false), rel), package: name, items: items }
 }
 
 pub fn report_audit_record_issues(path: Str, recs: AuditRecords) ! State, Diag.Report {
@@ -1027,6 +1079,7 @@ pub fn compile_entry_to_program(file_path: Str, use_prelude: Int, package_root: 
 
     check_embed_targets()
     load_audit_records()
+    run_audit_check()
 
     let cycle_path = detect_package_cycles()
     if cycle_path != "" {
@@ -2207,6 +2260,9 @@ pub type LoadedInputs {
     // standard library or of a toolchain package has no root here.
     audit_dirs: Map[Str, Str]
     audit_records: Map[Str, AuditRecords]
+    // The files of this load that have tagged items, and the items as each parse left them.
+    pin_paths: List[Str]
+    pin_items: List[List[PinnedItem]]
     // The first error of an entry file that is there but cannot be read, or of a blink.toml or
     // blink.lock that is there but does not load, or "".
     input_read_error: Str
@@ -2236,7 +2292,7 @@ pub type LoadedInputs {
 }
 
 fn loaded_inputs_empty() -> LoadedInputs {
-    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), bundled_files: Map(), dep_manifests: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
+    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), pin_paths: [], pin_items: [], input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), bundled_files: Map(), dep_manifests: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
 }
 
 pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()
@@ -2426,6 +2482,7 @@ pub fn reset_compiler_state() ! State {
         parser_reset()
     }
     loaded_inputs = loaded_inputs_empty()
+    tc_set_audit_verdicts(Map())
     import_map_paths.clear()
     import_map_modules.clear()
     import_map_qualifiers.clear()
@@ -2502,7 +2559,9 @@ fn record_source_nodes(module: Str, parsed: ParsedSource) {
         source_keep.next.anns_out.push(parsed.anns_out)
         source_keep.next.parts.push(parts)
         source_keep.next.interfaces.push(text)
+        source_keep.next.pins.push(parsed.pins)
     }
+    note_pins(path, parsed.pins)
 }
 
 // A daemon recheck keeps the nodes of each source whose bytes did not change since the last
@@ -2520,6 +2579,7 @@ type KeptSources {
     anns_out: List[List[Int]]
     parts: List[List[Str]]
     interfaces: List[Str]
+    pins: List[List[PinnedItem]]
     // How the parser was asked for interface texts, which the kept ones were written for.
     wanted: Bool
     deferred: Bool
@@ -2528,7 +2588,7 @@ type KeptSources {
 }
 
 fn kept_sources_empty() -> KeptSources {
-    KeptSources { paths: [], texts: [], programs: [], firsts: [], ends: [], anns_in: [], anns_out: [], parts: [], interfaces: [], wanted: false, deferred: false, order: [] }
+    KeptSources { paths: [], texts: [], programs: [], firsts: [], ends: [], anns_in: [], anns_out: [], parts: [], interfaces: [], pins: [], wanted: false, deferred: false, order: [] }
 }
 
 // The sources the last load left to keep, and those this load leaves for the next.
@@ -2561,6 +2621,7 @@ type ParsedSource {
     cacheable: Bool
     anns_in: List[Int]
     anns_out: List[Int]
+    pins: List[PinnedItem]
 }
 
 fn kept_source_index(path: Str, text: Str, anns_in: List[Int]) -> Int {
@@ -2589,7 +2650,7 @@ fn parse_source(path: Str, source: Str) -> ParsedSource ! Lex.Tokenize, Parse, D
     if k >= 0 {
         source_keep.reused = source_keep.reused + 1
         parser_set_program_annotations(source_keep.kept.anns_out.get(k).unwrap())
-        return ParsedSource { program: source_keep.kept.programs.get(k).unwrap(), first: source_keep.kept.firsts.get(k).unwrap(), end: source_keep.kept.ends.get(k).unwrap(), kept: k, cacheable: true, anns_in: anns_in, anns_out: source_keep.kept.anns_out.get(k).unwrap() }
+        return ParsedSource { program: source_keep.kept.programs.get(k).unwrap(), first: source_keep.kept.firsts.get(k).unwrap(), end: source_keep.kept.ends.get(k).unwrap(), kept: k, cacheable: true, anns_in: anns_in, anns_out: source_keep.kept.anns_out.get(k).unwrap(), pins: source_keep.kept.pins.get(k).unwrap() }
     }
     // A source whose parse reported anything is parsed again, so the next load reports it too.
     let before = diag_tally()
@@ -2598,11 +2659,12 @@ fn parse_source(path: Str, source: Str) -> ParsedSource ! Lex.Tokenize, Parse, D
     let first = node_count()
     let program = parse_program()
     attach_comments_pass(program, first)
+    let pins = tagged_items_unkeyed(program)
     let end = node_count()
     parser_mark_parsed()
     let clean = diag_tally() == before
     if !clean { source_keep.dirty = true }
-    ParsedSource { program: program, first: first, end: end, kept: -1, cacheable: clean && parser_keeps_parsed(), anns_in: anns_in, anns_out: parser_program_annotations() }
+    ParsedSource { program: program, first: first, end: end, kept: -1, cacheable: clean && parser_keeps_parsed(), anns_in: anns_in, anns_out: parser_program_annotations(), pins: pins }
 }
 
 // The sources of this load become the kept ones. A load that kept a source but read other

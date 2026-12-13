@@ -1,0 +1,127 @@
+// The verdict pass of §9.1 *Audit Records*: for each `@trusted(audit: K)` item of a loaded file,
+// does record K exist with a claim, hold a pin for the item, and does the pin equal the hash of
+// the item as the file wrote it? The pins are taken when a file is parsed, because the checker
+// rewrites nodes and a kept parse tree can be checked more than once; the verdicts come from
+// them and the current records on every load.
+
+import audit_pin.{PinnedItem, key_for_shell, PIN_PREFIX}
+import audit_records.{AuditRecords, AuditRecord, UnreadablePin}
+import audit_verdict.{AuditVerdict, AuditVerdictKind}
+import diagnostics.{Diag, AUDIT_RECORD_NOT_FOUND, diag_error_in_file_label_notes, diag_normalize_path}
+
+// One loaded file that has tagged items. `dir` is the package root whose audits.toml it reads,
+// "" when it has none; `toolchain` says that such a file is in the toolchain's lib/pkg.
+// `prefix` starts each key of the file; `package` names the package in a diagnostic. `items`
+// are the tagged items as the parse left them, their keys not yet finished by `prefix`.
+pub type AuditFile {
+    path: Str
+    dir: Str
+    toolchain: Bool
+    prefix: Str
+    package: Str
+    items: List[PinnedItem]
+}
+
+// The verdict of every tagged item of `files`, by item node. A tag whose record is missing is
+// reported as it is found.
+pub fn audit_check_files(files: List[AuditFile], records: Map[Str, AuditRecords]) -> Map[Int, AuditVerdict] ! State, Diag.Report {
+    let mut verdicts: Map[Int, AuditVerdict] = Map()
+    for f in files {
+        let recs = if f.dir == "" { None } else { records.get(f.dir) }
+        for it in f.items {
+            let keyed = PinnedItem { key: "{f.prefix}{it.key}", ..it }
+            verdicts.insert(it.node, check_item(f, recs, keyed))
+        }
+    }
+    verdicts
+}
+
+fn no_record_verdict(k: Str) -> AuditVerdict {
+    AuditVerdict { kind: AuditVerdictKind.NoRecord, notes: ["`@trusted` does not apply: audit record `{k}` is missing or has no claim"], help: "fix the audit-record error reported for this tag" }
+}
+
+fn record_fault_verdict(k: Str) -> AuditVerdict {
+    AuditVerdict { kind: AuditVerdictKind.RecordFault, notes: ["`@trusted` does not apply: audit record `{k}` has a fault in audits.toml and suppresses nothing"], help: "fix the audits.toml error reported first" }
+}
+
+fn check_item(f: AuditFile, recs: Option[AuditRecords], it: PinnedItem) -> AuditVerdict ! State, Diag.Report {
+    let k = it.audit
+    if f.dir == "" {
+        report_not_found(f, it, "no audit record `{k}`", "this file belongs to a toolchain package, which keeps no audits.toml", no_package_label(f), no_package_help(f, it))
+        return no_record_verdict(k)
+    }
+    // Records of the package that no load read are no records: nothing is known, so nothing holds.
+    let r = match recs {
+        Some(x) => x
+        None => return record_fault_verdict(k)
+    }
+    if r.unreadable || r.syntax_error.is_some() || r.duplicates.len() > 0 {
+        return record_fault_verdict(k)
+    }
+    let rec = match r.records.get(k) {
+        Some(x) => x
+        None => {
+            report_not_found(f, it, "no audit record `{k}`", "looked in audits.toml (package `{f.package}`)", "no record `{k}` in audits.toml", missing_record_help(k, it))
+            return no_record_verdict(k)
+        }
+    }
+    if rec.has_fault { return record_fault_verdict(k) }
+    if rec.claim == "" {
+        report_not_found(f, it, "audit record `{k}` has an empty claim", "looked in audits.toml (package `{f.package}`)", "record `{k}` has no claim", missing_record_help(k, it))
+        return no_record_verdict(k)
+    }
+    pin_verdict(f, rec, it)
+}
+
+fn pin_verdict(f: AuditFile, rec: AuditRecord, it: PinnedItem) -> AuditVerdict {
+    let k = it.audit
+    let key = it.key
+    let help = "re-read the claim; if it still holds, run `blink audit pin {k} {key_for_shell(key)}`"
+    let claim_note = "`{k}` claims: \"{rec.claim}\""
+    match rec.unreadable_pins.get(key) {
+        Some(u) => {
+            return AuditVerdict { kind: AuditVerdictKind.PinUnreadable, notes: ["the pin for `{key}` in audit record `{k}` is {u.found}, not a pin string (audits.toml:{u.span.line}:{u.span.col}, package `{f.package}`)"], help: "run `blink audit pin {k} {key_for_shell(key)}`" }
+        }
+        None => {}
+    }
+    match rec.pins.get(key) {
+        None => {
+            AuditVerdict { kind: AuditVerdictKind.PinMissing, notes: ["audit record `{k}` (audits.toml, package `{f.package}`) has no pin for `{key}`", claim_note], help: help }
+        }
+        Some(pin) => {
+            if pin == it.pin {
+                return AuditVerdict { kind: AuditVerdictKind.Holds, notes: [], help: "" }
+            }
+            let colon = pin.byte_index_of(":", 0) ?? -1
+            if colon > 0 && pin.byte_slice(0, colon) != PIN_PREFIX {
+                return AuditVerdict { kind: AuditVerdictKind.PinOtherPrefix, notes: ["the pin of `{key}` in audit record `{k}` was written with `{pin.byte_slice(0, colon)}`; this compiler writes `{PIN_PREFIX}`"], help: help }
+            }
+            AuditVerdict { kind: AuditVerdictKind.PinStale, notes: [
+                "the pin of `{key}` in audit record `{k}` (audits.toml, package `{f.package}`) does not match",
+                "the pin covers the annotations of the item (not its `@trusted` tag), the imports it uses, its signature and its body; one of them changed",
+                claim_note], help: help }
+        }
+    }
+}
+
+fn missing_record_help(k: Str, it: PinnedItem) -> Str {
+    "add this table to audits.toml:\n    [{k}]\n    claim = \"<why this holds>\"\nthen run `blink audit pin {k} {key_for_shell(it.key)}`"
+}
+
+fn no_package_label(f: AuditFile) -> Str {
+    if f.toolchain { "no record: a toolchain package has no audits.toml" } else { "file is in no package" }
+}
+
+fn no_package_help(f: AuditFile, it: PinnedItem) -> Str {
+    if f.toolchain {
+        return "remove `@trusted` from this file; a toolchain package keeps no audit records"
+    }
+    "remove `@trusted`; W0800 stays a warning and the script runs\nor add a blink.toml (`blink init`), then add a `[{it.audit}]` record with a `claim` to audits.toml"
+}
+
+fn report_not_found(f: AuditFile, it: PinnedItem, message: Str, note: Str, label: Str, help: Str) ! State, Diag.Report {
+    let end = if it.arg_end_col > it.arg_col { it.arg_end_col } else { it.arg_col + 1 }
+    let notes = if f.dir == "" && !f.toolchain { ["no blink.toml was found above this file, so it is in no package", "an audits.toml without a blink.toml does not count"] } else { [note] }
+    diag_error_in_file_label_notes("AuditRecordNotFound", AUDIT_RECORD_NOT_FOUND, message,
+        diag_normalize_path(f.path), it.arg_line, it.arg_col, it.arg_line, end, label, help, notes)
+}

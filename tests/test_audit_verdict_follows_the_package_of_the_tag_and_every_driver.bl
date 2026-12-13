@@ -1,0 +1,238 @@
+// The verdict of `@trusted(audit: K)` is read from the records of the package that holds the
+// file, never from the root package's (§9.1 *Audit Records*): a dependency's tag resolves in the
+// dependency, std resolves in std's own records on disk and embedded, and a pin taken from a lone
+// file equals the pin the loader computes. `blink audit --require-all` fails on a lapse. Each row
+// stages packages on disk and runs the CLI, or loads in this process.
+
+import std.fs
+import std.process.{ProcessResult}
+import compile_test_helpers
+import compiler.{compile_to_program}
+import typecheck.{TypeCheck, check_types}
+import diagnostics.{Diag, diag_entries, diag_reset}
+import lexer.{Lex}
+import parser.{Parse}
+
+let ROOT = "{compile_test_helpers.scratch_root()}/audit_verdict_follows_the_package_of_the_tag"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args} < /dev/null")
+}
+
+fn text_of(r: ProcessResult) -> Str {
+    "{r.out}{r.err_out}"
+}
+
+fn manifest(name: Str, deps: Str) -> Str {
+    "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n{deps}"
+}
+
+fn record(k: Str) -> Str {
+    "[{k}]\nclaim = \"checked against the header\"\n"
+}
+
+fn pin(dir: Str, k: Str, key: Str) ! Process.Spawn {
+    let r = blink_in(dir, "audit pin {k} {key}")
+    assert(r.success(), text_of(r))
+}
+
+fn dep_src() -> Str {
+    "@ffi(\"c\", \"getpid\")\n@trusted(audit: \"D-1\")\npub fn pid() -> Int ! IO\n"
+}
+
+// An app that imports acme/dep from ../lib; `dep_audits` is the dependency's audits.toml and
+// `app_audits` the app's.
+fn stage_pair(name: Str, dep_audits: Str, app_audits: Str) -> Str ! FS.Write, Process.Spawn {
+    let base = "{ROOT}/{name}"
+    let _ = sh("rm -rf {base} && mkdir -p {base}/app/src {base}/lib/src")
+    fs.write("{base}/app/blink.toml", manifest("acme/app", "\n[dependencies]\n\"acme/dep\" = \{ path = \"../lib\" }\n")).unwrap()
+    fs.write("{base}/lib/blink.toml", manifest("acme/dep", "")).unwrap()
+    fs.write("{base}/app/src/main.bl", "import acme.dep\n\nfn main() \{\n    let _ = dep.pid()\n}\n").unwrap()
+    fs.write("{base}/lib/src/dep.bl", dep_src()).unwrap()
+    if dep_audits != "" { fs.write("{base}/lib/audits.toml", dep_audits).unwrap() }
+    if app_audits != "" { fs.write("{base}/app/audits.toml", app_audits).unwrap() }
+    base
+}
+
+test "a dependency's tag holds against the dependency's own records" {
+    let base = stage_pair("dep_holds", record("D-1"), "")
+    pin("{base}/lib", "D-1", "dep.pid")
+    let t = text_of(blink_in("{base}/app", "check src/main.bl"))
+    assert(!t.contains("AuditRecordNotFound"), t)
+    assert(!t.contains("UnauditedFfi"), t)
+}
+
+test "a dependency's lapsed pin fires the warning at the dependency's file, naming its package" {
+    let base = stage_pair("dep_lapses", record("D-1"), "")
+    pin("{base}/lib", "D-1", "dep.pid")
+    let r = sh("cd {base}/lib && sed -i 's|! IO|! FS.Read|' src/dep.bl")
+    assert(r.success(), text_of(r))
+    let t = text_of(blink_in("{base}/app", "check src/main.bl"))
+    assert(t.contains("warning[UnauditedFfi]"), t)
+    assert(t.contains("package `acme/dep`"), t)
+    assert(t.contains("dep.bl:1:1"), t)
+}
+
+test "a record in the app's audits.toml does not stand for a dependency's tag" {
+    let base = stage_pair("dep_record_in_app", "", record("D-1"))
+    let t = text_of(blink_in("{base}/app", "check src/main.bl"))
+    assert(t.contains("error[AuditRecordNotFound]"), t)
+    assert(t.contains("acme/dep"), t)
+}
+
+fn std_probe_src() -> Str {
+    "import std.libc\nimport std.num\n\nfn main() \{}\n"
+}
+
+test "std tags stay silent against std's records on disk" {
+    let dir = "{ROOT}/std_on_disk"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", std_probe_src()).unwrap()
+    let t = text_of(blink_in(dir, "check src/main.bl"))
+    assert(!t.contains("AuditRecordNotFound"), t)
+    assert(!t.contains("UnauditedFfi"), t)
+}
+
+test "std tags stay silent against the records embedded in a toolchain with no lib dir" {
+    let dir = "{ROOT}/std_embedded"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src {dir}/bin")
+    let cp = sh("cp -L build/blink {dir}/bin/blink")
+    assert(cp.success(), text_of(cp))
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", std_probe_src()).unwrap()
+    let r = sh("cd {dir} && env -u BLINK_ROOT timeout 120 ./bin/blink check src/main.bl < /dev/null")
+    let t = text_of(r)
+    assert(!t.contains("AuditRecordNotFound"), t)
+    assert(!t.contains("UnauditedFfi"), t)
+}
+
+test "a pin taken from a lone file equals the loader's pin, whatever comments sit in the item" {
+    let src = "// above the tag\n@ffi(\"c\", \"getpid\") // after ffi\n// between\n@trusted(audit: \"C-1\") // after trusted\n// before fn\nfn getpid(unused: Int) -> Int ! IO // eol\n\nfn main() \{\n    let _ = getpid(0) // call\n}\n"
+    let dir = "{ROOT}/comments"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", src).unwrap()
+    fs.write("{dir}/audits.toml", record("C-1")).unwrap()
+    pin(dir, "C-1", "main.getpid")
+    let t = text_of(blink_in(dir, "check src/main.bl"))
+    assert(!t.contains("UnauditedFfi"), t)
+    assert(!t.contains("AuditRecordNotFound"), t)
+}
+
+fn count_named(name: Str) -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.name == name { n = n + 1 }
+    }
+    n
+}
+
+fn load(path: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        diag_reset()
+        let program = compile_to_program(path, 1)
+        check_types(program)
+    }
+}
+
+test "two loads in one process give the same verdict, and an audits.toml edit between them changes it" {
+    let dir = "{ROOT}/two_loads"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", "@ffi(\"c\", \"getpid\")\n@trusted(audit: \"L-1\")\nfn getpid() -> Int ! IO\n\nfn main() \{\n    let _ = getpid()\n}\n").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    load("{dir}/src/main.bl")
+    assert_eq(count_named("UnauditedFfi"), 0)
+    assert_eq(count_named("AuditRecordNotFound"), 0)
+    load("{dir}/src/main.bl")
+    assert_eq(count_named("UnauditedFfi"), 0)
+    assert_eq(count_named("AuditRecordNotFound"), 0)
+    let r = sh("sed -i 's|ast1:|ast0:|' {dir}/audits.toml")
+    assert(r.success(), text_of(r))
+    load("{dir}/src/main.bl")
+    assert_eq(count_named("UnauditedFfi"), 1)
+}
+
+fn audit_pkg(name: Str, src: Str, k: Str, key: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = "{ROOT}/{name}"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", src).unwrap()
+    fs.write("{dir}/audits.toml", record(k)).unwrap()
+    pin(dir, k, key)
+    dir
+}
+
+fn pid_src() -> Str {
+    "@ffi(\"c\", \"getpid\")\n@trusted(audit: \"Q-1\")\nfn getpid() -> Int ! IO\n\nfn main() \{\n    let _ = getpid()\n}\n"
+}
+
+test "audit --require-all exits 1 and names each lapsed tag, and 0 when every tag holds" {
+    let dir = audit_pkg("require_all", pid_src(), "Q-1", "main.getpid")
+    let held = blink_in(dir, "audit --require-all src/main.bl")
+    assert(held.success(), text_of(held))
+    let _ = sh("cd {dir} && sed -i 's|! IO|! FS.Read|' src/main.bl")
+    let lapsed = blink_in(dir, "audit --require-all src/main.bl")
+    assert(!lapsed.success(), text_of(lapsed))
+    assert(text_of(lapsed).contains("`getpid`"), text_of(lapsed))
+    assert(text_of(lapsed).contains("PinStale"), text_of(lapsed))
+}
+
+test "audit --require-all names an @ffi fn that has no tag" {
+    let src = "@ffi(\"c\", \"getppid\")\nfn getppid() -> Int ! IO\n\nfn main() \{\n    let _ = getppid()\n}\n"
+    let dir = "{ROOT}/require_all_untagged"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", manifest("acme/probe", "")).unwrap()
+    fs.write("{dir}/src/main.bl", src).unwrap()
+    let r = blink_in(dir, "audit --require-all src/main.bl")
+    assert(!r.success(), text_of(r))
+    assert(text_of(r).contains("unaudited @ffi fn `getppid`"), text_of(r))
+}
+
+test "audit --ffi reports a lapsed tag as unaudited and leaves the exit code alone" {
+    let dir = audit_pkg("ffi_report", pid_src(), "Q-1", "main.getpid")
+    let _ = sh("cd {dir} && sed -i 's|! IO|! FS.Read|' src/main.bl")
+    let text = blink_in(dir, "audit --ffi src/main.bl")
+    assert(text.success(), text_of(text))
+    assert(text_of(text).contains("getpid [UNAUDITED]"), text_of(text))
+    assert(text_of(text).contains("record or pin does not hold"), text_of(text))
+    let json = blink_in(dir, "audit --json --ffi src/main.bl")
+    assert(json.success(), text_of(json))
+    assert(text_of(json).contains("\"name\":\"getpid\""), text_of(json))
+    assert(text_of(json).contains("\"trusted\":false"), text_of(json))
+}
+
+test "naming the audit-gated warning in @allow still cannot suppress it" {
+    let src = "@allow(UnauditedFfi)\n@ffi(\"c\", \"getpid\")\n@trusted(audit: \"Q-1\")\nfn getpid() -> Int ! IO\n\nfn main() \{\n    let _ = getpid()\n}\n"
+    let dir = audit_pkg("allow_cannot", src, "Q-1", "main.getpid")
+    let t = text_of(blink_in(dir, "check src/main.bl"))
+    assert(t.contains("AuditGatedSuppression"), t)
+}
+
+test "a build and a check agree on a lapsed pin, and a changed audits.toml alone is not hidden by the build cache" {
+    let dir = audit_pkg("build_agrees", pid_src(), "Q-1", "main.getpid")
+    let first = blink_in(dir, "build src/main.bl")
+    assert(!text_of(first).contains("UnauditedFfi"), text_of(first))
+    let _ = sh("cd {dir} && sed -i 's|ast1:|ast0:|' audits.toml")
+    let second = blink_in(dir, "build src/main.bl")
+    assert(text_of(second).contains("warning[UnauditedFfi]"), text_of(second))
+    let checked = blink_in(dir, "check src/main.bl")
+    assert(text_of(checked).contains("warning[UnauditedFfi]"), text_of(checked))
+}
+
+test "blinkc, which loads a program on its own, gives the verdicts a check gives" {
+    let dir = audit_pkg("blinkc_agrees", pid_src(), "Q-1", "main.getpid")
+    let held = sh("B=$(pwd)/build/blinkc; cd {dir} && env -u BLINK_ROOT timeout 120 $B src/main.bl {dir}/out.c < /dev/null 2>&1")
+    assert(!text_of(held).contains("UnauditedFfi"), text_of(held))
+    let _ = sh("cd {dir} && sed -i 's|! IO|! FS.Read|' src/main.bl")
+    let lapsed = sh("B=$(pwd)/build/blinkc; cd {dir} && env -u BLINK_ROOT timeout 120 $B src/main.bl {dir}/out.c < /dev/null 2>&1")
+    assert(text_of(lapsed).contains("warning[UnauditedFfi]"), text_of(lapsed))
+    let _ = sh("cd {dir} && rm audits.toml")
+    let none = sh("B=$(pwd)/build/blinkc; cd {dir} && env -u BLINK_ROOT timeout 120 $B src/main.bl {dir}/out.c < /dev/null 2>&1")
+    assert(text_of(none).contains("error[AuditRecordNotFound]"), text_of(none))
+}

@@ -2,6 +2,7 @@ import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typ
 import builtin_effects.{env_op_for_old_slot, env_op_names, env_op_rows, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
 import builtin_methods.{BuiltinMethod, BuiltinArgFlow, ReceiverReach, builtin_result_receiver_reach, builtin_result_arg_flow, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_enum_head_method_index, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, builtin_kind_head_method_index, builtin_kind_head_method_names, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
 import std.str.{str_to_lower}
+import audit_verdict.{AuditVerdict, audit_holds, audit_verdict_for}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
 import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
 import free_names.{closure_read_names}
@@ -12471,10 +12472,14 @@ type HoleParts {
     f32_seen: Map[Int, Int]
     template_interps: Map[Int, Int]
     hole_interp: Map[Int, Int]
+    // The `test` block whose body is being checked, or -1: its tag speaks for a hole in the body.
+    test_node: Int
+    // The audit verdict of each tagged item, by node. The loader sets it, so a check keeps it.
+    audit_verdicts: Map[Int, AuditVerdict]
 }
 
 fn new_hole_parts() -> HoleParts {
-    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map() }
+    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map(), test_node: -1, audit_verdicts: Map() }
 }
 
 let mut tc_holes: HoleParts = new_hole_parts()
@@ -12536,14 +12541,29 @@ fn tc_f32_report_unconsumed() ! TypeCheck.Resolve, Diag.Report {
     }
 }
 
-// The audit identifier recorded on the function the checker is inside, or "" when there is
-// none. A bare `@trusted` reads as "" on purpose: §9.1 makes the RECORD the thing that
-// suppresses, so a channel that records nothing must not silence. -1 is a body with no
-// enclosing user function — a test body, or the top level — where there is nothing to read.
-fn tc_enclosing_audit_id() -> Str {
-    if tc_current_fn_node == -1 { return "" }
-    if has_annotation(tc_current_fn_node, "trusted") == 0 { return "" }
-    trusted_audit_id(get_annotation(tc_current_fn_node, "trusted"))
+// The item whose `@trusted` tag speaks for the code being checked: the enclosing fn or method,
+// else the enclosing `test` block, else -1.
+fn tc_audit_item() -> Int {
+    if tc_current_fn_node != -1 { tc_current_fn_node } else { tc_holes.test_node }
+}
+
+// Hands the checker the verdict of each tagged item, by node, which the loader computed.
+pub fn tc_set_audit_verdicts(verdicts: Map[Int, AuditVerdict]) ! State {
+    tc_holes.audit_verdicts = verdicts
+}
+
+pub fn tc_audit_verdicts() -> Map[Int, AuditVerdict] ! State {
+    tc_holes.audit_verdicts
+}
+
+// The verdict of the tag on `item` when it does not suppress an audit-gated diagnostic, and
+// None when the tag suppresses. A tag with no audit id is no tag here: it records nothing. A tag
+// that no driver gave a verdict does not suppress.
+fn tc_audit_lapse(item: Int) -> Option[AuditVerdict] {
+    if item == -1 || has_annotation(item, "trusted") == 0 { return None }
+    if trusted_audit_id(get_annotation(item, "trusted")) == "" { return None }
+    if audit_holds(tc_holes.audit_verdicts, item) { return None }
+    Some(audit_verdict_for(tc_holes.audit_verdicts, item))
 }
 
 // The literal `interp` is being coerced to a `Template[C]`, so every Raw in it is folded into
@@ -12558,11 +12578,21 @@ fn tc_raw_consume_template(interp: Int) ! Diag.Report {
                 tc_holes.raw_consumed.insert(part, 1)
                 // -1 is a body with no enclosing user function — a test body, or the top
                 // level. No function means no audit to find, so the warning stands.
-                if tc_enclosing_audit_id() == "" {
+                let item = tc_audit_item()
+                let tagged = item != -1 && has_annotation(item, "trusted") != 0 && trusted_audit_id(get_annotation(item, "trusted")) != ""
+                if !tagged || !audit_holds(tc_holes.audit_verdicts, item) {
                     let input = tc_raw_call_arg_name(part)
                     let parameterize = if input == "" { "if this value comes from user input, parameterize it instead of passing it through `Raw()`" } else { "if `{input}` comes from user input, parameterize it instead: `\{{input}\}`" }
-                    diag_warn_label_at_notes("RawBypassesParam", RAW_BYPASSES_PARAM, "Raw() bypasses parameterization", part, "concatenated into the query text, not parameterized",
-                        "{parameterize}\nonly if no parameterized form exists, record the review: add @trusted(audit: \"AUDIT-ID\") to the enclosing function; it needs a record `AUDIT-ID` in audits.toml", [])
+                    let lapse = tc_audit_lapse(item)
+                    let help = match lapse {
+                        Some(v) => v.help
+                        None => "{parameterize}\nonly if no parameterized form exists, record the review: add @trusted(audit: \"AUDIT-ID\") to the enclosing function; it needs a record `AUDIT-ID` in audits.toml"
+                    }
+                    let notes = match lapse {
+                        Some(v) => v.notes
+                        None => []
+                    }
+                    diag_warn_label_at_notes("RawBypassesParam", RAW_BYPASSES_PARAM, "Raw() bypasses parameterization", part, "concatenated into the query text, not parameterized", help, notes)
                 }
             }
         }
@@ -24684,8 +24714,12 @@ fn validate_ffi_fn(fn_node: Int) ! Diag.Report {
         if has_ensures != 0 {
             diag_error_at("ContractOnFfi", CONTRACT_ON_FFI, "@ensures cannot be used on FFI function `{name}` — contracts cannot verify foreign code", ensures_node, "remove @ensures from the FFI function")
         }
-        if has_trusted == 0 {
-            let mut notes = ["FFI function `{name}` has no @trusted annotation"]
+        let lapse = tc_audit_lapse(fn_node)
+        if has_trusted == 0 || lapse.is_some() {
+            let mut notes = match lapse {
+                Some(v) => v.notes
+                None => ["FFI function `{name}` has no @trusted annotation"]
+            }
             // A `-> Never` result is a claim too, and the one the compiler checks at run time
             // (§9.1), so the warning names what the review must confirm. The resolved return
             // decides, since an alias of Never declares `-> Never` too.
@@ -24693,9 +24727,11 @@ fn validate_ffi_fn(fn_node: Int) ! Diag.Report {
             if sig != -1 && tc_resolve(resolve_alias_tid(fnsig_pool.get(sig).unwrap().ret)) == TYPE_NEVER {
                 notes.push("`-> Never` claims that `{name}` never returns; if it returns, the program panics at the call (`FfiNeverReturned`)")
             }
-            diag_warn_at_notes("UnauditedFfi", UNAUDITED_FFI, "unaudited foreign function", ffi_node,
-                "if `std.libc` already binds this symbol, call that binding instead\nafter you check the binding against the C header, record the review: add @trusted(audit: \"AUDIT-ID\") and a record `AUDIT-ID` in audits.toml",
-                notes)
+            let help = match lapse {
+                Some(v) => v.help
+                None => "if `std.libc` already binds this symbol, call that binding instead\nafter you check the binding against the C header, record the review: add @trusted(audit: \"AUDIT-ID\") and a record `AUDIT-ID` in audits.toml"
+            }
+            diag_warn_at_notes("UnauditedFfi", UNAUDITED_FFI, "unaudited foreign function", ffi_node, help, notes)
         }
     }
 
@@ -27546,7 +27582,9 @@ fn init_types() ! TypeCheck.Register {
     fnsig_param_names.clear()
     fnsig_param_kw.clear()
     fnsig_param_default.clear()
+    let audit_verdicts = tc_holes.audit_verdicts
     tc_holes = new_hole_parts()
+    tc_holes.audit_verdicts = audit_verdicts
     fnsig_type_param_names.clear()
     fnsig_tparam_nodes.clear()
     fnsig_tparam_ret_only.clear()
@@ -39861,7 +39899,10 @@ fn nr_check_test_bodies_in_test(tests_sl: Int) ! TypeCheck.Resolve, TypeCheck.Re
         let tb = sublist_get(tests_sl, i)
         let tbody = node_body(tb)
         if tbody != -1 {
+            let prev_test_node = tc_holes.test_node
+            tc_holes.test_node = tb
             nr_check_node(tbody)
+            tc_holes.test_node = prev_test_node
         }
         i = i + 1
     }
@@ -59413,6 +59454,8 @@ fn tc_check_test_block(tb: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repo
     let prev_fn_ret = tc_current_fn_ret
     let prev_in_test = tc_in_test_body
     let prev_in_test_lex = tc_in_test_lexical
+    let prev_test_node = tc_holes.test_node
+    tc_holes.test_node = tb
     tc_current_fn_name = "__test_{sanitized}"
     tc_in_test_body = 1
     tc_in_test_lexical = 1
@@ -59444,6 +59487,7 @@ fn tc_check_test_block(tb: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repo
     tc_current_fn_ret = prev_fn_ret
     tc_in_test_body = prev_in_test
     tc_in_test_lexical = prev_in_test_lex
+    tc_holes.test_node = prev_test_node
 }
 
 

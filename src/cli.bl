@@ -18,6 +18,7 @@ import std.process.{ChildEnd, ChildLimits, LimitKind, ProcessError, ProcessOp}
 import std.time.{Duration}
 import std.net.{UnixStream, unix_connect}
 import audit_pin_cmd.{audit_pin_run, audit_orphan_lines}
+import audit_verdict.{audit_holds, audit_lapsed_nodes, audit_verdict_for}
 import pkg.audit.{audit_load_baseline, audit_check, audit_report}
 import pkg.lockfile.{lockfile_load}
 import pkg.manifest.{
@@ -42,7 +43,7 @@ import parser.{
     parser_want_interface_text,
 }
 import ast.{NodeKind, agreement_checks_read, compiler_gates, trace_gate_read, trace_mode}
-import typecheck.{TypeCheck, check_types, strip_module_qualifier, tc_builtin_trait_names}
+import typecheck.{TypeCheck, check_types, tc_audit_verdicts, strip_module_qualifier, tc_builtin_trait_names}
 import sha256.{sha256_hex}
 import compiler.{
     compile_to_program, reset_compiler_state, resolve_module_path, add_entry_module_row,
@@ -4904,7 +4905,20 @@ fn print_header_values(hv: List[HeaderValue]) ! IO.Print {
     }
 }
 
-fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
+fn audit_lapsed_lines() -> List[Str] ! State {
+    let mut out: List[Str] = []
+    let verdicts = tc_audit_verdicts()
+    for n in audit_lapsed_nodes(verdicts) {
+        let k = audit_verdict_for(verdicts, n).kind
+        out.push("`@trusted(audit:)` on `{node_name(n)}` at {diag_file_for_node(n)}:{node_line(n)} does not hold ({k.debug()})")
+    }
+    out
+}
+
+// Returns one line per @ffi fn that is not audited and per tag whose pin or record lapsed.
+fn do_ffi_audit(program: Int, json_output: Int) -> List[Str] ! State, IO.Print {
+    let mut problems: List[Str] = []
+    let verdicts = tc_audit_verdicts()
     let hv = collect_header_values(program)
     let fns_sl = node_params(program)
     if fns_sl == -1 {
@@ -4915,13 +4929,14 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
         } else {
             print_header_values(hv)
         }
-        return
+        return audit_lapsed_lines()
     }
 
     let mut names: List[Str] = []
     let mut libs: List[Str] = []
     let mut symbols: List[Str] = []
     let mut trusted_infos: List[Str] = []
+    let mut held_list: List[Bool] = []
     let mut effects_list: List[Str] = []
     let mut ptr_params_list: List[Str] = []
     let mut ptr_returns: List[Str] = []
@@ -4971,8 +4986,12 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
 
             let trusted = ffi_extract_trusted_info(fn_node)
             trusted_infos.push(trusted)
-            if trusted != "" {
+            let held = audit_holds(verdicts, fn_node)
+            held_list.push(held)
+            if held {
                 audited = audited + 1
+            } else if trusted == "" {
+                problems.push("unaudited @ffi fn `{fn_name}` at {fn_file}:{fn_line}")
             }
 
             effects_list.push(collect_effects(fn_node))
@@ -5186,7 +5205,7 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             let ptr_ret = ptr_returns.get(k).unwrap()
             let line = lines.get(k).unwrap()
             let file = files.get(k).unwrap()
-            let trusted_json = if trusted != "" { "true" } else { "false" }
+            let trusted_json = if held_list.get(k).unwrap() { "true" } else { "false" }
             out = out.concat("\{\"name\":\"{n}\",\"lib\":\"{lib}\",\"symbol\":\"{sym}\",\"trusted\":{trusted_json}")
             if trusted != "" && trusted != "true" {
                 out = out.concat(",\"audit\":\"{trusted}\"")
@@ -5236,7 +5255,7 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             } else {
                 print_header_values(hv)
             }
-            return
+            return audit_lapsed_lines()
         }
         io.println("FFI Audit Report")
         io.println("================")
@@ -5252,12 +5271,13 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             let ptr_ret = ptr_returns.get(k).unwrap()
             let line = lines.get(k).unwrap()
             let file = files.get(k).unwrap()
-            let status = if trusted != "" { "AUDITED" } else { "UNAUDITED" }
+            let status = if held_list.get(k).unwrap() { "AUDITED" } else { "UNAUDITED" }
             io.println("  {n} [{status}]")
             io.println("    lib: {lib}  symbol: {sym}")
             io.println("    effects: {effs}  file: {file}:{line}")
             if trusted != "" && trusted != "true" {
-                io.println("    audit: {trusted}")
+                let lapse = if held_list.get(k).unwrap() { "" } else { "  (record or pin does not hold)" }
+                io.println("    audit: {trusted}{lapse}")
             }
             if ptrs != "" {
                 io.println("    ptr params: {ptrs}")
@@ -5306,6 +5326,8 @@ fn do_ffi_audit(program: Int, json_output: Int) ! IO.Print {
             print_header_values(hv)
         }
     }
+    for l in audit_lapsed_lines() { problems.push(l) }
+    problems
 }
 
 fn cmd_build(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, Codegen, IO, FS.Write, FS.Read, Env.Read, Process.Spawn, FS.Delete, Net.Connect, Env.Exit, Time, Rand, Net.Listen {
@@ -7343,13 +7365,18 @@ fn cmd_audit(_p: ArgParser, a: Args) ! State, Lex.Tokenize, Parse, Parse.Build, 
     let json_output = if args_has(a, "json") { 1 } else { 0 }
     let ffi_flag = if args_has(a, "ffi") { 1 } else { 0 }
 
-    if ffi_flag != 0 || source_path != "" {
+    if ffi_flag != 0 || source_path != "" || args_has(a, "require-all") {
         let audit_path = if source_path != "" { source_path } else { "src/main.bl" }
         check_file_exists(audit_path)
         let final_program = compile_to_program(audit_path, 1)
         exit_if_input_unread()
 
-        do_ffi_audit(final_program, json_output)
+        let problems = do_ffi_audit(final_program, json_output)
+        if args_has(a, "require-all") && problems.len() > 0 {
+            for l in problems { io.eprintln("audit: {l}") }
+            diag_flush()
+            env.exit(1)
+        }
         if diag_ice_count > 0 {
             diag_flush()
             env.exit(101)
@@ -8459,6 +8486,7 @@ fn cli_parser() -> ArgParser {
     p = command_add_option(p, "audit", "--baseline", "", "Audit baseline path")
     p = command_add_flag(p, "audit", "--json", "-j", "JSON output")
     p = command_add_flag(p, "audit", "--ffi", "", "Audit FFI usage in source files")
+    p = command_add_flag(p, "audit", "--require-all", "", "Exit 1 when an @ffi fn is unaudited or an audit tag does not hold")
     p = command_add_positional(p, "audit", "file", "Source file to audit (default: src/main.bl with --ffi)")
     p = command_add_positional(p, "audit.pin", "K", "The audit record to pin, the K of @trusted(audit: \"K\")")
     p = command_add_positional(p, "audit.pin", "key", "The pin key of one item to pin (default: every item that carries K)")
