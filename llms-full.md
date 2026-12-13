@@ -252,7 +252,7 @@ fn send_all(fd: I32, data: Bytes) -> I64 ! IO {
 build/blink shim init <name>
 ```
 
-Scaffolds `vendor/<name>.c`, `vendor/<name>.h`, and `src/<name>.bl` with a `@trusted(audit:"TODO")` Blink wrapper around vendored C. Use this when neither `std.libc.*` nor `@ffi.struct` covers the case — varargs, signal handlers, packed structs, alignment overrides.
+Scaffolds `vendor/<name>.c`, `vendor/<name>.h`, and `src/<name>.bl` with an unaudited `@ffi` binding (`-> I32 ! ()`) and a safe `pub` wrapper around vendored C. `blink check` warns W0800 until you review the binding and do the review steps the command prints: add a record to `audits.toml`, put `@trusted(audit: "<NAME>-1")` on the binding, and run `blink audit pin <NAME>-1`. The command writes no `@trusted` and does not create `audits.toml`. Use this when neither `std.libc.*` nor `@ffi.struct` covers the case — varargs, signal handlers, packed structs, alignment overrides.
 
 ### Native Dependencies (blink.toml)
 

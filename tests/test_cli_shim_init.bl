@@ -1,8 +1,10 @@
 // End-to-end test for `blink shim init <name>`.
 // Spec: §9.1.3 γ-doctrine — third-tier escape after std.libc.* and @ffi.struct.
-// Scaffolds vendored C shim + [native-dependencies] block + @trusted/@ffi wrapper.
+// Scaffolds vendored C shim + [native-dependencies] block + an unaudited @ffi wrapper (§9.1.3,
+// "The scaffold is not audited"). The review steps it prints must turn the warning into a pass.
 
 import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
 
 fn trim_newlines(s: Str) -> Str {
     let mut end = s.byte_len()
@@ -17,6 +19,16 @@ fn trim_newlines(s: Str) -> Str {
     ""
 }
 
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// A failed check ends the program with exit 1, which the corpus reads as a failed row.
+fn fail(base: Str) ! Process.Spawn, Env.Exit {
+    let _ = sh("rm -rf {base}")
+    env.exit(1)
+}
+
 fn main() {
     let base = "{compile_test_helpers.scratch_root()}/_test_cli_shim_init"
     process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
@@ -29,39 +41,34 @@ fn main() {
     let init_result = process.run("sh", ["-c", "cd {base} && {blink_root}/build/blink init shimproj 2>&1"]).unwrap()
     if !init_result.success() {
         io.println("FAIL: blink init failed: {init_result.out}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
 
     // Step 2: Run `blink shim init mylib`.
     let shim_result = process.run("sh", ["-c", "cd {base} && {blink_root}/build/blink shim init mylib 2>&1"]).unwrap()
     if !shim_result.success() {
         io.println("FAIL: blink shim init failed: {shim_result.out}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: blink shim init exit=0")
 
     // Step 3: Vendored C source + header exist.
     if !compile_test_helpers.path_exists("{base}/vendor/mylib.c") {
         io.println("FAIL: vendor/mylib.c not created")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: vendor/mylib.c created")
 
     if !compile_test_helpers.path_exists("{base}/vendor/mylib.h") {
         io.println("FAIL: vendor/mylib.h not created")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: vendor/mylib.h created")
 
     // Step 4: Wrapper file exists under src/.
     if !compile_test_helpers.path_exists("{base}/src/mylib.bl") {
         io.println("FAIL: src/mylib.bl not created")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: src/mylib.bl created")
 
@@ -69,75 +76,158 @@ fn main() {
     let toml_content = fs.read("{base}/blink.toml").unwrap()
     if !toml_content.contains("[native-dependencies]") {
         io.println("FAIL: blink.toml missing [native-dependencies] section")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     if !toml_content.contains("mylib") {
         io.println("FAIL: blink.toml missing mylib native-dep entry")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     if !toml_content.contains("vendor/mylib.c") {
         io.println("FAIL: blink.toml mylib entry missing vendor path")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: [native-dependencies] mylib entry present")
 
-    // Step 6: Wrapper has @trusted(audit:'TODO') + @ffi() decls.
+    // Step 6: Wrapper has an unaudited @ffi decl: no @trusted, no audit marker, no `blink_` symbol.
     let wrapper = fs.read("{base}/src/mylib.bl").unwrap()
     if !wrapper.contains("@ffi(") {
         io.println("FAIL: wrapper missing @ffi() declaration")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
-    if !wrapper.contains("@trusted") {
-        io.println("FAIL: wrapper missing @trusted")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+    if wrapper.contains("@trusted") || wrapper.contains("TODO") {
+        io.println("FAIL: the scaffold is not audited, so the wrapper has no @trusted and no TODO: {wrapper}")
+        fail(base)
     }
-    if !wrapper.contains("TODO") {
-        io.println("FAIL: wrapper missing TODO marker")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+    if wrapper.contains("blink_") || wrapper.contains("\"mylib\", \"mylib_hello\")") == false {
+        io.println("FAIL: the symbol is `mylib_hello`, a `blink_` symbol is reserved: {wrapper}")
+        fail(base)
     }
-    io.println("PASS: wrapper has @trusted + @ffi + TODO")
+    io.println("PASS: wrapper has @ffi and no @trusted")
 
     // Step 6b: FFI is not an effect (§4.3). The C stub has no effects, so the binding claims
     // the empty row `! ()` and has no body; the Blink wrapper omits its row, which means the
     // same thing for a Blink fn (`! ()` there is E0564).
     if wrapper.contains("FFI \{") || wrapper.contains("! FFI") {
         io.println("FAIL: wrapper writes an FFI effect row: {wrapper}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
-    if !wrapper.contains("fn raw_mylib_hello() -> Int ! ()\n") {
-        io.println("FAIL: binding must be `fn raw_mylib_hello() -> Int ! ()` with no body: {wrapper}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+    if !wrapper.contains("fn raw_mylib_hello() -> I32 ! ()\n") {
+        io.println("FAIL: binding must be `fn raw_mylib_hello() -> I32 ! ()` with no body: {wrapper}")
+        fail(base)
     }
     if !wrapper.contains("pub fn mylib_hello() -> Int \{") {
         io.println("FAIL: safe wrapper must omit its row: {wrapper}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
+    }
+    if !wrapper.contains("raw_mylib_hello().to_int()") {
+        io.println("FAIL: the wrapper must widen the I32 with .to_int(): {wrapper}")
+        fail(base)
     }
     io.println("PASS: wrapper writes `! ()` on the binding and no FFI row")
 
-    // Step 7: Generated wrapper passes `blink check`.
-    let check_result = process.run("sh", ["-c", "cd {base} && {blink_root}/build/blink check src/mylib.bl 2>&1"]).unwrap()
+    // Step 7: `blink check` exits 0 and warns that the binding is unaudited (W0800) and has no params.
+    let check_result = sh("cd {base} && {blink_root}/build/blink check src/mylib.bl 2>&1")
     if !check_result.success() {
         io.println("FAIL: blink check on wrapper failed: {check_result.out}")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
-    io.println("PASS: blink check passes on generated wrapper")
+    if !check_result.out.contains("UnauditedFfi") || !check_result.out.contains("ZeroArgPureForeign") {
+        io.println("FAIL: blink check must warn UnauditedFfi and ZeroArgPureForeign: {check_result.out}")
+        fail(base)
+    }
+    io.println("PASS: blink check exits 0 and warns on the generated wrapper")
+
+    // Step 7b: the printed text: key, steps in order, the review last.
+    let out = shim_result.out
+    let pos_c = out.byte_index_of("1. Implement vendor/mylib.c", 0)
+    let pos_sig = out.byte_index_of("2. Make the signature and effect row", 0)
+    let pos_review = out.byte_index_of("3. Check the binding", 0)
+    if pos_c.is_none() || pos_sig.is_none() || pos_review.is_none() || pos_c.unwrap() > pos_sig.unwrap() || pos_sig.unwrap() > pos_review.unwrap() {
+        io.println("FAIL: the printed steps must write the C, fix the signature, then review: {out}")
+        fail(base)
+    }
+    if !out.contains("[MYLIB-1]") || !out.contains("@trusted(audit: \"MYLIB-1\")") || !out.contains("blink audit pin MYLIB-1") || !out.contains("claim = \"<why this holds>\"") {
+        io.println("FAIL: the review steps must name MYLIB-1 and the pin command: {out}")
+        fail(base)
+    }
+    if out.contains("TODO") || out.contains("audit:\"") {
+        io.println("FAIL: no step tells the author to replace TODO: {out}")
+        fail(base)
+    }
+    io.println("PASS: printed steps name MYLIB-1, the review comes last")
+
+    // Step 7c: the scaffold creates no audits.toml.
+    if compile_test_helpers.path_exists("{base}/audits.toml") {
+        io.println("FAIL: shim init created audits.toml")
+        fail(base)
+    }
+    io.println("PASS: audits.toml not created")
+
+    // Step 7d: a main that calls the wrapper builds and runs; the C stub returns 0.
+    fs.write("{base}/src/main.bl", "import mylib.\{mylib_hello}\n\nfn main() \{\n    io.println(\"\{mylib_hello()}\")\n}\n").unwrap()
+    let run0 = sh("cd {base} && {blink_root}/build/blink run src/main.bl 2>/dev/null")
+    if !run0.success() || trim_newlines(run0.out) != "0" {
+        io.println("FAIL: the scaffold must build and print 0, got {run0.out}")
+        fail(base)
+    }
+    io.println("PASS: scaffold builds and prints 0")
+
+    // A stub that returns -1 reads back as -1: the binding is I32, not a 64-bit read.
+    fs.write("{base}/vendor/mylib.c", "#include \"mylib.h\"\n\nint mylib_hello(void) \{\n    return -1;\n}\n").unwrap()
+    let run1 = sh("cd {base} && {blink_root}/build/blink run src/main.bl 2>/dev/null")
+    if !run1.success() || trim_newlines(run1.out) != "-1" {
+        io.println("FAIL: a stub returning -1 must print -1, got {run1.out}")
+        fail(base)
+    }
+    io.println("PASS: C int -1 reads as -1")
+
+    // Step 7e: the release gate fails until the review is recorded, then passes after the printed steps.
+    let gate0 = sh("cd {base} && {blink_root}/build/blink audit --require-all >/dev/null 2>&1")
+    if gate0.end != ChildEnd.Exited(1) {
+        io.println("FAIL: audit --require-all must exit 1 on the fresh scaffold, got {gate0.end}")
+        fail(base)
+    }
+    fs.write("{base}/audits.toml", "[MYLIB-1]\nclaim = \"the stub returns a constant int\"\n").unwrap()
+    fs.write("{base}/src/mylib.bl", wrapper.replace("fn raw_mylib_hello", "@trusted(audit: \"MYLIB-1\")\nfn raw_mylib_hello")).unwrap()
+    let pin = sh("cd {base} && {blink_root}/build/blink audit pin MYLIB-1 2>&1")
+    if !pin.success() {
+        io.println("FAIL: blink audit pin MYLIB-1 failed: {pin.out}")
+        fail(base)
+    }
+    let check2 = sh("cd {base} && {blink_root}/build/blink check src/mylib.bl 2>&1")
+    if !check2.success() || check2.out.contains("UnauditedFfi") {
+        io.println("FAIL: after the printed steps check must not warn UnauditedFfi: {check2.out}")
+        fail(base)
+    }
+    let gate1 = sh("cd {base} && {blink_root}/build/blink audit --require-all >/dev/null 2>&1")
+    if gate1.end != ChildEnd.Exited(0) {
+        io.println("FAIL: audit --require-all must exit 0 after the printed steps, got {gate1.end}")
+        fail(base)
+    }
+    io.println("PASS: the printed steps record the review and the gate passes")
+
+    // Step 7f: a name with an underscore gives an upper-case key with the underscore, and a project
+    // that has an audits.toml keeps its bytes.
+    let base2 = "{base}/second"
+    let _ = sh("mkdir -p {base2} && cd {base2} && {blink_root}/build/blink init second >/dev/null 2>&1")
+    let toml_text = "[AUD-9]\nclaim = \"other\"\n"
+    fs.write("{base2}/audits.toml", toml_text).unwrap()
+    let shim2 = sh("cd {base2} && {blink_root}/build/blink shim init my_lib 2>&1")
+    if !shim2.success() || !shim2.out.contains("[MY_LIB-1]") || !shim2.out.contains("blink audit pin MY_LIB-1") {
+        io.println("FAIL: shim init my_lib must print MY_LIB-1: {shim2.out}")
+        fail(base)
+    }
+    if fs.read("{base2}/audits.toml").unwrap() != toml_text {
+        io.println("FAIL: shim init changed audits.toml")
+        fail(base)
+    }
+    io.println("PASS: my_lib gives MY_LIB-1 and audits.toml is untouched")
 
     // Step 8: Re-running shim init for the same name is a clean error (no clobber).
     let dup_result = process.run("sh", ["-c", "cd {base} && {blink_root}/build/blink shim init mylib 2>&1"]).unwrap()
     if dup_result.success() {
         io.println("FAIL: duplicate shim init should fail, got success")
-        process.run("sh", ["-c", "rm -rf {base}"]).unwrap()
-        return
+        fail(base)
     }
     io.println("PASS: duplicate shim init rejected")
 
