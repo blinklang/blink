@@ -1,9 +1,10 @@
 // A build compiles a program whose load started from an empty node pool, or one whose load
 // kept a source. A check whose load undid the last one in place but kept no source gives the
-// program the same sources at other node ids, and a build does not compile it. Here the
-// entry declares @capabilities, and every source after it hands that annotation on, so an
-// edit of the entry keeps no source; the build after that check must check once more. A
-// settle hook writes a line for each check the daemon runs.
+// program the same sources at other node ids, and a build does not compile it. Editing every
+// source of the program between two checks is that case: the load undoes the last one in
+// place and has no source left to keep, so the build after it must check once more. The entry
+// declares @capabilities, and no source takes it from another, so an edit of the entry alone
+// keeps the sources it did not edit. A settle hook writes a line for each check the daemon runs.
 
 import std.process.{ProcessResult, ChildEnd}
 import std.testing.{cleanup}
@@ -22,7 +23,9 @@ fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
     process.run("sh", ["-c", "mkdir -p {tree}/build {tree}/app/src"]).unwrap()
     // A copy, not a link: the install root comes from realpath(argv[0]).
     process.run("sh", ["-c", "cp {sh("readlink -f build/blink")} {tree}/build/blink"]).unwrap()
-    process.run("sh", ["-c", "ln -s {root}/lib {tree}/build/lib && ln -s {root}/lib {tree}/lib"]).unwrap()
+    // A copy through links: the corpus runs a test where lib/ is a link to the repo's, and the
+    // test edits the library sources the program loads.
+    process.run("sh", ["-c", "cp -rL {root}/lib {tree}/lib && ln -s {tree}/lib {tree}/build/lib"]).unwrap()
     for f in ["runtime.h", "libblink_std.a", "libblink_std.h", "skip_modules.txt", ".archive-id"] {
         process.run("sh", ["-c", "[ -e {root}/build/{f} ] && cp -L {root}/build/{f} {tree}/build/{f}"]).unwrap()
     }
@@ -97,18 +100,34 @@ fn settles_past(tree: Str, than: Int) -> Int ! Process.Spawn {
     settles(tree)
 }
 
-test "a build after a check that kept no source of an unemptied node pool checks again" {
+type Run {
+    started: Int,
+    first: ProcessResult,
+    checked: ProcessResult,
+    built: ProcessResult,
+    reused_before: Int,
+    reused_after: Int,
+    before_build: Int,
+    after_build: Int,
+    builds_before: Int,
+    builds: Int,
+    ran: Str,
+}
+
+// Edits the entry between two checks, then builds. With `edit_leaf` it edits every other
+// source the program loads as well, library sources included.
+fn run_scenario(tag: Str, edit_leaf: Bool) -> Run ! Process.Spawn, FS.Write, FS.Read, Env {
     let root = sh("pwd -P")
-    let tree = "{compile_test_helpers.scratch_root()}/_daemon_unemptied_pool_{env.pid()}"
+    let tree = "{compile_test_helpers.scratch_root()}/_daemon_{tag}_{env.pid()}"
     dev_tree(root, tree)
     let pid = start_daemon(tree)
     let mut started = -1
-    let mut first = process.run("true", [])?
-    let mut checked = process.run("true", [])?
+    let mut first = process.run("true", []).unwrap()
+    let mut checked = process.run("true", []).unwrap()
     let mut reused_before = -1
     let mut reused_after = -1
     let mut before_build = -1
-    let mut built = process.run("true", [])?
+    let mut built = process.run("true", []).unwrap()
     let mut after_build = -1
     let mut ran = ""
     let mut builds_before = -1
@@ -123,6 +142,11 @@ test "a build after a check that kept no source of an unemptied node pool checks
         let _ = blink_in(tree, "check src/main.bl")
         let pre = settles(tree)
         fs.write("{tree}/app/src/main.bl", main_text("two")).unwrap()
+        if edit_leaf {
+            // The library sources the program loads are kept too, so each is edited as well.
+            process.run("sh", ["-c", "for f in $(find {tree}/lib/ -name '*.bl'); do echo '// edited' >> $f; done"]).unwrap()
+            fs.write("{tree}/app/src/leaf.bl", "pub fn leaf_value() -> Str \{\n    \"leaf two\"\n}\n").unwrap()
+        }
         reused_before = served(tree, "reused")
         checked = blink_in(tree, "check src/main.bl")
         // A check request settles after its reply.
@@ -134,17 +158,33 @@ test "a build after a check that kept no source of an unemptied node pool checks
         ran = sh("{tree}/app/out/app")
         builds = served(tree, "builds")
     }
-    process.run("sh", ["-c", "rm -rf {tree}"])?
+    process.run("sh", ["-c", "rm -rf {tree}"]).unwrap()
+    Run { started: started, first: first, checked: checked, built: built, reused_before: reused_before, reused_after: reused_after, before_build: before_build, after_build: after_build, builds_before: builds_before, builds: builds, ran: ran }
+}
 
-    assert(started > 0, "the worker settled no check")
-    assert_eq(first.end, ChildEnd.Exited(0))
-    assert_eq(checked.end, ChildEnd.Exited(0))
-    assert_eq(built.end, ChildEnd.Exited(0))
-    assert_eq(ran, "two leaf")
+test "a build after a check that kept no source of an unemptied node pool checks again" {
+    let r = run_scenario("unemptied_pool", true)
+    assert(r.started > 0, "the worker settled no check")
+    assert_eq(r.first.end, ChildEnd.Exited(0))
+    assert_eq(r.checked.end, ChildEnd.Exited(0))
+    assert_eq(r.built.end, ChildEnd.Exited(0))
+    assert_eq(r.ran, "two leaf two")
     // The check after the edit kept no source, so only the place of its nodes can tell its
     // program from a cold one.
-    assert_eq(reused_after, reused_before)
+    assert_eq(r.reused_after, r.reused_before)
     // The daemon built the program itself, so the settle count is its own.
-    assert_eq(builds, builds_before + 1)
-    assert_eq(after_build, before_build + 1)
+    assert_eq(r.builds, r.builds_before + 1)
+    assert_eq(r.after_build, r.before_build + 1)
+}
+
+test "an edit of an entry that declares a capabilities budget keeps the sources it did not edit" {
+    let r = run_scenario("kept_after_entry_edit", false)
+    assert(r.started > 0, "the worker settled no check")
+    assert_eq(r.checked.end, ChildEnd.Exited(0))
+    assert_eq(r.built.end, ChildEnd.Exited(0))
+    assert_eq(r.ran, "two leaf")
+    assert(r.reused_after > r.reused_before, "the check kept no source: {r.reused_before} then {r.reused_after}")
+    assert_eq(r.builds, r.builds_before + 1)
+    // The check kept sources, so the program is the one the build compiles and it checks no more.
+    assert_eq(r.after_build, r.before_build)
 }

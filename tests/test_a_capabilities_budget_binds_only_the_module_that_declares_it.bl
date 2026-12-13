@@ -1,0 +1,190 @@
+// A `@capabilities` budget is a hard upper bound on the effects of any function in the module
+// that declares it (sections/07_modules.md §10.3). A module with no budget has no limit, and a
+// budget binds no other module: not an import of its module, and not the entry module.
+
+import std.fs
+import compiler.{compile_to_program, check_unused_imports}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_reset, Diag}
+import embedded_stdlib_registry.{init_embedded_stdlib}
+import lexer.{Lex}
+import parser.{Parse}
+import typecheck_probe_helpers.{sh}
+import compile_test_helpers
+
+let APP_TOML: Str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+
+// Each error as "file:line:col code name: message", the file relative to the package root.
+// `files` is path, text, path, text, ... below the root; `deps` is the extra manifest text.
+fn reports(deps: Str, files: List[Str]) -> List[Str] ! FS, Process.Spawn, Env.Exit, Env.Read, IO {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        init_embedded_stdlib()
+        let dir = sh("mktemp -d /tmp/blink_caps_modules.XXXXXX").out.trim()
+        let _ = sh("mkdir -p {dir}/app/src")
+        fs.write("{dir}/app/blink.toml", "{APP_TOML}{deps}").unwrap()
+        let mut i = 0
+        while i < files.len() {
+            let path = "{dir}/{files.get(i).unwrap()}"
+            let _ = sh("mkdir -p $(dirname {path})")
+            fs.write(path, files.get(i + 1).unwrap()).unwrap()
+            i = i + 2
+        }
+        diag_reset()
+        let program = compile_to_program("{dir}/app/src/main.bl", 1)
+        check_types(program)
+        check_unused_imports()
+        let mut out: List[Str] = []
+        for d in diag_entries {
+            if d.severity == "error" || d.severity == "ice" {
+                let file = d.file.replace("{dir}/", "")
+                out.push("{file}:{d.line}:{d.col} {d.code} {d.name}: {d.message}")
+            }
+        }
+        let _ = sh("rm -rf {dir}")
+        out
+    }
+}
+
+fn over(name: Str, eff: Str) -> Str {
+    "function `{name}` uses effect `{eff}` which is not in @capabilities budget"
+}
+
+test "a function over the budget of an imported module is an error at that function" {
+    let lib = "@capabilities(IO.Print)\n\npub fn read() ! FS.Read \{ }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ lib.read() }\n"])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("app/src/lib.bl:3:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with("E0501 CapabilityBudgetExceeded: {over("read", "FS.Read")}"), got.get(0).unwrap())
+}
+
+test "a function within the budget of an imported module is no error" {
+    let lib = "@capabilities(IO.Print, FS)\n\npub fn read() ! FS.Read \{ }\n\npub fn say() ! IO.Print \{ }\n"
+    assert_eq(reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ lib.read()\n lib.say() }\n"]), [])
+}
+
+test "two modules each answer to their own budget" {
+    let a = "@capabilities(FS.Read)\n\npub fn a_read() ! FS.Read \{ }\n"
+    let b = "@capabilities(IO.Print)\n\npub fn b_read() ! FS.Read \{ }\n"
+    let main = "import a\nimport b\n\nfn main() \{\n    a.a_read()\n    b.b_read()\n}\n"
+    let got = reports("", ["app/src/a.bl", a, "app/src/b.bl", b, "app/src/main.bl", main])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("app/src/b.bl:3:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with("{over("b_read", "FS.Read")}"), got.get(0).unwrap())
+}
+
+test "the entry budget does not bind an imported module and still binds the entry" {
+    let lib = "pub fn read() ! FS.Read \{ }\n"
+    let main = "@capabilities(IO.Print)\n\nimport lib\n\nfn work() ! FS.Write \{ }\n\nfn main() \{ lib.read() }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", main])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("app/src/main.bl:5:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with("{over("work", "FS.Write")}"), got.get(0).unwrap())
+}
+
+test "the budget of an imported module does not bind the entry" {
+    let lib = "@capabilities(IO.Print)\n\npub fn say() ! IO.Print \{ }\n"
+    let main = "import lib\n\nfn work() ! FS.Write \{ }\n\nfn main() \{ lib.say() }\n"
+    assert_eq(reports("", ["app/src/lib.bl", lib, "app/src/main.bl", main]), [])
+}
+
+test "an unknown name in the budget of an imported module is E0538 in that file" {
+    let lib = "@capabilities(Nope, IO.Print)\n\npub fn say() ! IO.Print \{ }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ lib.say() }\n"])
+    assert_eq(got, ["app/src/lib.bl:1:15 E0538 UnknownEffect: unknown effect `Nope`"])
+}
+
+test "a name rejected in one module does not excuse the same spelling in another" {
+    let a = "pub fn bad() ! Nope \{ }\n"
+    let b = "@capabilities(IO.Print)\n\npub effect Nope \{ effect Emit \{ fn emit() } }\n\npub fn real() ! Nope \{ }\n"
+    let main = "import a\nimport b\n\nfn main() \{\n    a.bad()\n    b.real()\n}\n"
+    let got = reports("", ["app/src/a.bl", a, "app/src/b.bl", b, "app/src/main.bl", main])
+    assert_eq(got.len(), 2, got.debug())
+    assert(got.get(0).unwrap().starts_with("app/src/a.bl:1:16 E0538 UnknownEffect"), got.get(0).unwrap())
+    assert(got.get(1).unwrap().starts_with("app/src/b.bl:5:"), got.get(1).unwrap())
+    assert(got.get(1).unwrap().contains("E0501 CapabilityBudgetExceeded: function `real` uses effect `Nope`"), got.get(1).unwrap())
+}
+
+test "a name rejected in a module is still excused by that module's own budget check" {
+    let lib = "@capabilities(IO.Print)\n\npub fn bad() ! Nope \{ }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ lib.bad() }\n"])
+    assert_eq(got, ["app/src/lib.bl:3:16 E0538 UnknownEffect: unknown effect `Nope`"])
+}
+
+test "the budget of a module an import reaches through another import binds it" {
+    let leaf = "@capabilities(IO.Print)\n\npub fn read() ! FS.Read \{ }\n"
+    let mid = "import leaf\n\npub fn go() ! FS.Read \{ leaf.read() }\n"
+    let got = reports("", ["app/src/leaf.bl", leaf, "app/src/mid.bl", mid, "app/src/main.bl", "import mid\n\nfn main() \{ mid.go() }\n"])
+    assert_eq(got.len(), 1)
+    assert(got.get(0).unwrap().starts_with("app/src/leaf.bl:3:"), got.get(0).unwrap())
+}
+
+test "the budget of a path dependency binds that package" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_budget_path_dependency"
+    let _ = sh("rm -rf {base} && mkdir -p {base}/geo/src {base}/app/src")
+    fs.write("{base}/geo/blink.toml", "[package]\nname = \"acme/geo\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{base}/geo/src/geo.bl", "@capabilities(IO.Print)\n\npub fn read() ! FS.Read \{ }\n").unwrap()
+    fs.write("{base}/app/blink.toml", "{APP_TOML}\n[dependencies]\n\"acme/geo\" = \{ path = \"../geo\" }\n").unwrap()
+    fs.write("{base}/app/src/main.bl", "import acme.geo\n\nfn main() \{ geo.read() }\n").unwrap()
+    let r = compile_test_helpers.blink_in_project("{base}/app", "check src/main.bl 2>&1")
+    let _ = sh("rm -rf {base}")
+    assert(r.out.contains("CapabilityBudgetExceeded"), r.out)
+    assert(r.out.contains("geo/src/geo.bl:3:5"), r.out)
+    assert(r.out.contains(over("read", "FS.Read")), r.out)
+}
+
+test "a method of an impl and a type-scoped fn answer to the budget of their module" {
+    let lib = "@capabilities(IO.Print)\n\npub type T \{ x: Int }\n\npub trait Tr \{\n    fn req(self) ! FS.Read\n}\n\nimpl Tr for T \{\n    fn req(self) ! FS.Read \{ }\n}\n\npub fn T.make() ! FS.Delete \{ }\n"
+    let main = "import lib\n\nfn main() \{ }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", main])
+    assert_eq(got.len(), 2, got.debug())
+    assert(got.get(0).unwrap().starts_with("app/src/lib.bl:13:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with(over("T.make", "FS.Delete")), got.get(0).unwrap())
+    assert(got.get(1).unwrap().starts_with("app/src/lib.bl:10:"), got.get(1).unwrap())
+    assert(got.get(1).unwrap().ends_with(over("req", "FS.Read")), got.get(1).unwrap())
+}
+
+test "a budget of an imported module names an effect that module declares" {
+    let lib = "@capabilities(Mine)\n\npub effect Mine \{ effect Op \{ fn op() } }\n\npub fn work() ! Mine \{ }\n"
+    assert_eq(reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ }\n"]), [])
+}
+
+test "a method of an impl in the entry module answers to the entry budget" {
+    let main = "@capabilities(IO.Print)\n\ntype U \{ y: Int }\n\ntrait Tr \{\n    fn req(self) ! FS.Read\n}\n\nimpl Tr for U \{\n    fn req(self) ! FS.Read \{ }\n}\n\nfn main() \{ }\n"
+    let got = reports("", ["app/src/main.bl", main])
+    assert_eq(got.len(), 1, got.debug())
+    assert(got.get(0).unwrap().starts_with("app/src/main.bl:10:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with(over("req", "FS.Read")), got.get(0).unwrap())
+}
+
+test "a default method of a trait answers to the budget of the module that declares the trait" {
+    let lib = "@capabilities(IO.Print)\n\npub trait Tr \{\n    fn dflt(self) -> Int ! FS.Delete \{ 1 }\n}\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ }\n"])
+    assert_eq(got.len(), 1, got.debug())
+    assert(got.get(0).unwrap().starts_with("app/src/lib.bl:4:"), got.get(0).unwrap())
+    assert(got.get(0).unwrap().ends_with(over("dflt", "FS.Delete")), got.get(0).unwrap())
+}
+
+test "a trait method with no body is no function of the module" {
+    let lib = "@capabilities(IO.Print)\n\npub trait Tr \{\n    fn req(self) -> Int ! FS.Delete\n}\n"
+    assert_eq(reports("", ["app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ }\n"]), [])
+}
+
+test "a default method over the budget is reported once, at the trait, when an impl in another module overrides it" {
+    let lib = "@capabilities(IO.Print)\n\npub trait Tr \{\n    fn dflt(self) -> Int ! FS.Delete \{ 1 }\n}\n"
+    let main = "import lib.\{Tr}\n\ntype U \{ y: Int }\n\nimpl Tr for U \{\n    fn dflt(self) -> Int ! FS.Delete \{ 2 }\n}\n\nfn main() \{ }\n"
+    let got = reports("", ["app/src/lib.bl", lib, "app/src/main.bl", main])
+    assert_eq(got.len(), 1, got.debug())
+    assert(got.get(0).unwrap().starts_with("app/src/lib.bl:4:"), got.get(0).unwrap())
+}
+
+test "a budgeted module that overrides a default of another module is not charged for the default" {
+    let lib = "pub trait Tr \{\n    fn dflt(self) -> Int ! FS.Delete \{ 1 }\n}\n"
+    let main = "@capabilities(IO.Print)\n\nimport lib.\{Tr}\n\ntype U \{ y: Int }\n\nimpl Tr for U \{\n    fn dflt(self) -> Int \{ 2 }\n}\n\nfn main() \{ }\n"
+    assert_eq(reports("", ["app/src/lib.bl", lib, "app/src/main.bl", main]), [])
+}
+
+test "a default method whose row names an effect through its module is within a budget that names it so" {
+    let eff = "pub effect Log \{ effect Emit \{ fn emit() } }\n"
+    let lib = "@capabilities(eff.Log)\n\nimport eff\n\npub trait Tr \{\n    fn req(self) -> Int ! eff.Log \{ 1 }\n}\n"
+    assert_eq(reports("", ["app/src/eff.bl", eff, "app/src/lib.bl", lib, "app/src/main.bl", "import lib\n\nfn main() \{ }\n"]), [])
+}

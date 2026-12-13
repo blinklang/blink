@@ -24797,53 +24797,121 @@ fn budget_effect_satisfies(budget_eff: Str, fn_eff: Str) -> Int {
     0
 }
 
-fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
-    let cap_node = get_annotation(program, "capabilities")
-    if cap_node == -1 { return }
-    let mut budget_names: List[Str] = []
-    let ann_args_sl = node_args(cap_node)
-    if ann_args_sl != -1 {
-        let mut ai = 0
-        while ai < sublist_length(ann_args_sl) {
-            budget_names.push(tc_row_effect_name(sublist_get(ann_args_sl, ai)))
-            ai = ai + 1
-        }
+// The `@capabilities` budgets of the program, each with the key of the module that wrote it.
+// A program of one file has the entry's budget alone, with no module recorded on it.
+fn program_budgets(program: Int) -> List[Int] ! State {
+    let mut out: List[Int] = []
+    let anns = node_handlers(program)
+    if anns == -1 { return out }
+    for i in 0..sublist_length(anns) {
+        let ann = sublist_get(anns, i)
+        if node_name(ann) == "capabilities" { out.push(ann) }
     }
-    if fns_sl == -1 { return }
-    let mut fi = 0
-    while fi < sublist_length(fns_sl) {
-        let fn_node = sublist_get(fns_sl, fi)
-        let fn_name = node_name(fn_node)
-        let fn_mod = node_module(fn_node)
-        // `fn T.main` and `fn T.__test_x` are neither the entry point nor a test.
-        let exempt = fn_def_owner(fn_node) == "" && (fn_name == "main" || fn_name.starts_with("__test_"))
-        if !exempt && module_is_entry(fn_mod) {
-            let sig = fnsig_decls.fns.get(fn_node) ?? -1
-            if sig != -1 && sig < fnsig_pool.len() {
-                let fs = fnsig_pool.get(sig).unwrap()
-                let eff_start = fs.effects_start
-                let eff_count = fs.effects_count
-                let mut ei = 0
-                while ei < eff_count {
-                    let eff = fnsig_effect_names.get(eff_start + ei).unwrap()
-                    // A name reported as no effect has its own error; it is no effect to budget.
-                    let mut allowed = if tc_ue.rejected.contains(eff) { 1 } else { 0 }
-                    let mut bi = 0
-                    while bi < budget_names.len() {
-                        if budget_effect_satisfies(budget_names.get(bi).unwrap(), eff) != 0 {
-                            allowed = 1
-                        }
-                        bi = bi + 1
-                    }
-                    if allowed == 0 {
-                        let shown = tc_effect_spelling_at(eff, fn_node)
-                        diag_error_at("CapabilityBudgetExceeded", CAPABILITY_BUDGET, "function `{fn_def_display_name(fn_node)}` uses effect `{shown}` which is not in @capabilities budget", fn_node, "add `{shown}` to @capabilities")
-                    }
-                    ei = ei + 1
-                }
+    out
+}
+
+fn budget_module(cap_node: Int) -> Str ! State {
+    let m = node_module(cap_node)
+    if m == "" { entry_module_key() } else { m }
+}
+
+fn validate_capabilities_budget(program: Int, fns_sl: Int) ! Diag.Report {
+    // The effect names of the first budget of each module that has one.
+    let mut budgets: Map[Str, List[Str]] = Map()
+    for cap_node in program_budgets(program) {
+        let key = budget_module(cap_node)
+        if budgets.contains_key(key) { continue }
+        let mut names: List[Str] = []
+        let ann_args_sl = node_args(cap_node)
+        if ann_args_sl != -1 {
+            let mut ai = 0
+            while ai < sublist_length(ann_args_sl) {
+                names.push(tc_row_effect_name(sublist_get(ann_args_sl, ai)))
+                ai = ai + 1
             }
         }
-        fi = fi + 1
+        budgets.insert(key, names)
+    }
+    if budgets.len() == 0 { return }
+    if fns_sl != -1 {
+        let mut fi = 0
+        while fi < sublist_length(fns_sl) {
+            let fn_node = sublist_get(fns_sl, fi)
+            let fn_name = node_name(fn_node)
+            // `fn T.main` and `fn T.__test_x` are neither the entry point nor a test.
+            let exempt = fn_def_owner(fn_node) == "" && (fn_name == "main" || fn_name.starts_with("__test_"))
+            if !exempt { check_fn_against_budget(fn_node, node_module(fn_node), budgets) }
+            fi = fi + 1
+        }
+    }
+    // A method of an impl is a fn of the module that writes the impl.
+    let impls_sl = node_methods(program)
+    if impls_sl != -1 {
+        let mut ii = 0
+        while ii < sublist_length(impls_sl) {
+            let im = sublist_get(impls_sl, ii)
+            let methods_sl = node_methods(im)
+            if methods_sl != -1 {
+                let mut mi = 0
+                while mi < sublist_length(methods_sl) {
+                    check_fn_against_budget(sublist_get(methods_sl, mi), node_module(im), budgets)
+                    mi = mi + 1
+                }
+            }
+            ii = ii + 1
+        }
+    }
+    // A default method is a fn of the module that declares its trait, whatever module an impl
+    // is in. A method with no body is a signature only.
+    let traits_sl = node_arms(program)
+    if traits_sl != -1 {
+        for ti in 0..sublist_length(traits_sl) {
+            let tr = sublist_get(traits_sl, ti)
+            let methods_sl = node_methods(tr)
+            if methods_sl == -1 { continue }
+            for mi in 0..sublist_length(methods_sl) {
+                let m = sublist_get(methods_sl, mi)
+                if node_body(m) == -1 { continue }
+                let mut effs: List[Str] = []
+                let effects_sl = node_effects(m)
+                if effects_sl != -1 {
+                    for ei in 0..sublist_length(effects_sl) { effs.push(tc_row_effect_name(sublist_get(effects_sl, ei))) }
+                }
+                check_effects_against_budget(m, node_module(tr), effs, budgets)
+            }
+        }
+    }
+}
+
+fn check_fn_against_budget(fn_node: Int, fn_mod: Str, budgets: Map[Str, List[Str]]) ! Diag.Report {
+    let sig = fnsig_decls.fns.get(fn_node) ?? -1
+    if sig == -1 || sig >= fnsig_pool.len() { return }
+    let fs = fnsig_pool.get(sig).unwrap()
+    let mut effs: List[Str] = []
+    for ei in 0..fs.effects_count { effs.push(fnsig_effect_names.get(fs.effects_start + ei).unwrap()) }
+    check_effects_against_budget(fn_node, fn_mod, effs, budgets)
+}
+
+fn check_effects_against_budget(fn_node: Int, fn_mod: Str, effs: List[Str], budgets: Map[Str, List[Str]]) ! Diag.Report {
+    if !budgets.contains_key(fn_mod) { return }
+    let budget_names = budgets.get(fn_mod) ?? []
+    let mut ei = 0
+    while ei < effs.len() {
+        let eff = effs.get(ei).unwrap()
+        // A name reported as no effect has its own error; it is no effect to budget.
+        let mut allowed = if tc_ue.rejected_in.contains("{fn_mod}\n{eff}") { 1 } else { 0 }
+        let mut bi = 0
+        while bi < budget_names.len() {
+            if budget_effect_satisfies(budget_names.get(bi).unwrap(), eff) != 0 {
+                allowed = 1
+            }
+            bi = bi + 1
+        }
+        if allowed == 0 {
+            let shown = tc_effect_spelling_at(eff, fn_node)
+            diag_error_at("CapabilityBudgetExceeded", CAPABILITY_BUDGET, "function `{fn_def_display_name(fn_node)}` uses effect `{shown}` which is not in @capabilities budget", fn_node, "add `{shown}` to @capabilities")
+        }
+        ei = ei + 1
     }
 }
 
@@ -27543,7 +27611,7 @@ fn tc_impl_recv_args_fail(im: Int) -> Bool {
 fn init_types() ! TypeCheck.Register {
     ty_pool.clear()
     tc_type_walks = new_type_walk_memos()
-    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_handlers: [] }
+    tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_in: [], rejected_handlers: [] }
     tc_arg_binds_free.clear()
     tc_reports = new_report_facts()
     ty_param_list.clear()
@@ -28265,11 +28333,14 @@ type UserEffects {
     // The names of the row entries reported as no effect, as written and as read. The row check
     // holds such a name as met, so a row that names one adds no error to the entry's own.
     rejected: List[Str]
+    // The same names, each as "<module>\n<name>": a name is no effect in the module that wrote
+    // it, and a module that declares an effect of that spelling has a real one.
+    rejected_in: List[Str]
     // The handler expressions whose effect was reported as no effect. Their clauses are not
     // matched against that effect, since it gives them nothing to match.
     rejected_handlers: List[Int]
 }
-let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_handlers: [] }
+let mut tc_ue: UserEffects = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_in: [], rejected_handlers: [] }
 
 fn register_ue_handle(name: Str, ed: Int) {
     tc_ue.handles.push(UeHandle { handle: name, decl: ed })
@@ -39562,6 +39633,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     tc_local_binder = tc_local_binders_new()
     tc_ue.row_names = Map()
     tc_ue.rejected = []
+    tc_ue.rejected_in = []
     tc_ue.rejected_handlers = []
     nr_read_budget_effects(program)
     nr_push_scope()
@@ -41124,19 +41196,20 @@ pub fn tc_builtin_effect_paths() -> List[Str] {
     out
 }
 
-// A `@capabilities` budget names effects as a row does, in the main file, and each name is
-// checked as a row entry is.
+// A `@capabilities` budget names effects as a row does, in the module that writes it, and each
+// name is checked as a row entry is, in that module's scope.
 fn nr_read_budget_effects(program: Int) ! TypeCheck.Resolve, Diag.Report {
-    let cap_node = get_annotation(program, "capabilities")
-    if cap_node == -1 { return }
-    let args = node_args(cap_node)
-    if args == -1 { return }
-    nr_current_module = entry_module_key()
-    let mut i = 0
-    while i < sublist_length(args) {
-        nr_check_effect_entry(sublist_get(args, i))
-        i = i + 1
+    for cap_node in program_budgets(program) {
+        let args = node_args(cap_node)
+        if args == -1 { continue }
+        nr_current_module = budget_module(cap_node)
+        let mut i = 0
+        while i < sublist_length(args) {
+            nr_check_effect_entry(sublist_get(args, i))
+            i = i + 1
+        }
     }
+    nr_current_module = entry_module_key()
 }
 
 // Every name in the effect row of `fn_node` must name an effect (§4.3): a built-in one, `Arena`
@@ -41161,6 +41234,8 @@ fn nr_check_effect_entry(at: Int) ! TypeCheck.Resolve, Diag.Report {
     }
     tc_ue.rejected.push(node_name(at))
     tc_ue.rejected.push(tc_row_effect_name(at))
+    tc_ue.rejected_in.push("{nr_current_module}\n{node_name(at)}")
+    tc_ue.rejected_in.push("{nr_current_module}\n{tc_row_effect_name(at)}")
 }
 
 // Whether the row entry `name` at `at` names an effect; false once it reported why not.

@@ -1,6 +1,6 @@
 import ast.{NodeKind, phase_trace, trace_mode}
 import lexer.{Lex, lex}
-import parser.{Parse, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_trait_name, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_program_annotations, parser_set_program_annotations, parser_set_load_order, parser_live_ranges}
+import parser.{Parse, get_annotation, node_line, node_col, node_end_line, node_end_col, parser_reset, parse_program, new_node, new_sublist, sublist_push, finalize_sublist, sublist_get, sublist_length, pos, node_count, node_kind, node_name, node_obj, node_method, node_trait_name, node_args, node_elements, node_handlers, node_params, node_fields, node_stmts, node_arms, node_methods, node_module, node_captures, node_str_val, node_is_pub, node_set_module, node_set_is_pub, node_set_name, node_set_handlers, node_set_params, node_set_fields, node_set_stmts, node_set_arms, node_set_methods, node_set_args, node_set_captures, record_source_module, embed_path_of, parsed_interface_text, parsed_interface_parts, interface_text_of, parser_interface_text_deferred, parser_interface_text_wanted, parser_keeps_parsed, parser_has_parsed_end, parser_parsed_end, parser_mark_parsed, DetachedFnDecl, parse_detached_fn_decls, parser_rewind, parser_keep_parsed, parser_keep_load_order_only, parser_set_load_order, parser_live_ranges}
 import builtin_effects.{builtin_effect_handle, builtin_op_roots}
 import tokens.{is_ident_bytes}
 import module_table.{module_table_add, module_table_clear, module_key, toolchain_module_key, ModuleOrigin, module_table_key_of_file, module_path_is_ident, entry_module_key, module_is_entry, module_file_of_key, UNNAMED_ENTRY_KEY}
@@ -2018,6 +2018,7 @@ pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse
     let mut all_traits: List[Int] = []
     let mut all_impls: List[Int] = []
     let mut all_effects: List[Int] = []
+    let mut imported_budgets: List[Int] = []
 
     let modules = imported_program_modules()
     let mut pi = 0
@@ -2027,6 +2028,11 @@ pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse
         let tests_sl = node_captures(prog)
         if tests_sl != -1 {
             for ti in 0..sublist_length(tests_sl) { record_dropped_test(mod_name, sublist_get(tests_sl, ti)) }
+        }
+        let budget = get_annotation(prog, "capabilities")
+        if budget != -1 {
+            node_set_module(budget, mod_name)
+            imported_budgets.push(budget)
         }
 
         let fns_sl = node_params(prog)
@@ -2215,8 +2221,23 @@ pub fn merge_programs(main_prog: Int, imported: List[Int]) -> Int ! State, Parse
         }
     }
     node_set_captures(merged, main_tests)
+    // The program's annotations are each module's `@capabilities` budget, which binds the fns of
+    // the module it is written in (sections/07 §10.3), and the entry's own annotations.
     let main_anns = node_handlers(main_prog)
-    node_set_handlers(merged, main_anns)
+    let mut merged_anns = -1
+    if main_anns != -1 || imported_budgets.len() > 0 {
+        merged_anns = new_sublist()
+        if main_anns != -1 {
+            for ai in 0..sublist_length(main_anns) {
+                let ann = sublist_get(main_anns, ai)
+                if node_name(ann) == "capabilities" { node_set_module(ann, main_mod) }
+                sublist_push(merged_anns, ann)
+            }
+        }
+        for budget in imported_budgets { sublist_push(merged_anns, budget) }
+        finalize_sublist(merged_anns)
+    }
+    node_set_handlers(merged, merged_anns)
     merged
 }
 
@@ -2555,8 +2576,6 @@ fn record_source_nodes(module: Str, parsed: ParsedSource) {
         source_keep.next.programs.push(parsed.program)
         source_keep.next.firsts.push(parsed.first)
         source_keep.next.ends.push(parsed.end)
-        source_keep.next.anns_in.push(parsed.anns_in)
-        source_keep.next.anns_out.push(parsed.anns_out)
         source_keep.next.parts.push(parts)
         source_keep.next.interfaces.push(text)
         source_keep.next.pins.push(parsed.pins)
@@ -2567,16 +2586,13 @@ fn record_source_nodes(module: Str, parsed: ParsedSource) {
 // A daemon recheck keeps the nodes of each source whose bytes did not change since the last
 // load: the parser rewinds them to what the parse wrote, and the loader parses only the
 // sources that changed, at the end of the pool. A kept source carries what its parse left
-// beyond its nodes: its interface text, and the program-level annotations the parse handed
-// on to the parses after it. A parse reads the ones handed to it, so they are part of its key.
+// beyond its nodes: its interface text.
 type KeptSources {
     paths: List[Str]
     texts: List[Str]
     programs: List[Int]
     firsts: List[Int]
     ends: List[Int]
-    anns_in: List[List[Int]]
-    anns_out: List[List[Int]]
     parts: List[List[Str]]
     interfaces: List[Str]
     pins: List[List[PinnedItem]]
@@ -2588,7 +2604,7 @@ type KeptSources {
 }
 
 fn kept_sources_empty() -> KeptSources {
-    KeptSources { paths: [], texts: [], programs: [], firsts: [], ends: [], anns_in: [], anns_out: [], parts: [], interfaces: [], pins: [], wanted: false, deferred: false, order: [] }
+    KeptSources { paths: [], texts: [], programs: [], firsts: [], ends: [], parts: [], interfaces: [], pins: [], wanted: false, deferred: false, order: [] }
 }
 
 // The sources the last load left to keep, and those this load leaves for the next.
@@ -2619,18 +2635,16 @@ type ParsedSource {
     end: Int
     kept: Int
     cacheable: Bool
-    anns_in: List[Int]
-    anns_out: List[Int]
     pins: List[PinnedItem]
 }
 
-fn kept_source_index(path: Str, text: Str, anns_in: List[Int]) -> Int {
+fn kept_source_index(path: Str, text: Str) -> Int {
     if !parser_has_parsed_end() { return -1 }
     if source_keep.kept.wanted != parser_interface_text_wanted() || source_keep.kept.deferred != parser_interface_text_deferred() { return -1 }
     let mut i = 0
     while i < source_keep.kept.paths.len() {
         if source_keep.kept.paths.get(i).unwrap() == path {
-            if source_keep.kept.texts.get(i).unwrap() != text || source_keep.kept.anns_in.get(i).unwrap() != anns_in { return -1 }
+            if source_keep.kept.texts.get(i).unwrap() != text { return -1 }
             return i
         }
         i = i + 1
@@ -2645,12 +2659,10 @@ fn diag_tally() -> List[Int] {
 }
 
 fn parse_source(path: Str, source: Str) -> ParsedSource ! Lex.Tokenize, Parse, Diag.Report, IO.Eprint, Env.Read {
-    let anns_in = parser_program_annotations()
-    let k = kept_source_index(path, source, anns_in)
+    let k = kept_source_index(path, source)
     if k >= 0 {
         source_keep.reused = source_keep.reused + 1
-        parser_set_program_annotations(source_keep.kept.anns_out.get(k).unwrap())
-        return ParsedSource { program: source_keep.kept.programs.get(k).unwrap(), first: source_keep.kept.firsts.get(k).unwrap(), end: source_keep.kept.ends.get(k).unwrap(), kept: k, cacheable: true, anns_in: anns_in, anns_out: source_keep.kept.anns_out.get(k).unwrap(), pins: source_keep.kept.pins.get(k).unwrap() }
+        return ParsedSource { program: source_keep.kept.programs.get(k).unwrap(), first: source_keep.kept.firsts.get(k).unwrap(), end: source_keep.kept.ends.get(k).unwrap(), kept: k, cacheable: true, pins: source_keep.kept.pins.get(k).unwrap() }
     }
     // A source whose parse reported anything is parsed again, so the next load reports it too.
     let before = diag_tally()
@@ -2664,7 +2676,7 @@ fn parse_source(path: Str, source: Str) -> ParsedSource ! Lex.Tokenize, Parse, D
     parser_mark_parsed()
     let clean = diag_tally() == before
     if !clean { source_keep.dirty = true }
-    ParsedSource { program: program, first: first, end: end, kept: -1, cacheable: clean && parser_keeps_parsed(), anns_in: anns_in, anns_out: parser_program_annotations(), pins: pins }
+    ParsedSource { program: program, first: first, end: end, kept: -1, cacheable: clean && parser_keeps_parsed(), pins: pins }
 }
 
 // The sources of this load become the kept ones. A load that kept a source but read other
