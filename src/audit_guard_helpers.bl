@@ -3,23 +3,22 @@
 // pin has an item. A test names the directory, the audits.toml and the command that its failure
 // text tells a reader to run.
 
-import audit_pin.{PinnedItem, pinned_items, key_for_shell, std_module_of_rel}
+import audit_pin.{PinnedItem, pinned_items, key_for_shell}
+import audit_pin_cmd.{Scanned, package_files, module_of}
 import audit_records.{audit_records_parse}
 import comment_attach.{attach_comments_pass}
 import compiler.{reset_compiler_state}
-import diagnostics.{Diag, diag_reset}
+import diagnostics.{Diag, diag_reset, diag_entries}
 import lexer.{Lex, lex}
 import parser.{Parse, parse_program, node_count}
-import std_cache_key.{sorted_strs}
-import build_fs
+import std.path.{path_join}
 
-// Where to look and what to tell a reader. `std_package` makes the modules of the files the
-// import paths `std.<path>`; else a file is the module of its stem.
+// Where to look and what to tell a reader. `dir` is a package root: the files are those that
+// `blink audit pin` scans there, each keyed as that command keys it.
 pub type AuditGuard {
     dir: Str
     audits_path: Str
     pin_command: Str
-    std_package: Bool
 }
 
 type Carrier {
@@ -27,8 +26,9 @@ type Carrier {
     item: PinnedItem
 }
 
-fn carriers_of(rel: Str, source: Str, module_name: Str) -> List[Carrier] ! State, FS, Env.Exit, Env.Read, IO {
-    let mut out: List[Carrier] = []
+fn items_of(rel: Str, source: Str, module_name: Str) -> (List[PinnedItem], Str) ! State, FS, Env.Exit, Env.Read, IO {
+    let mut out: List[PinnedItem] = []
+    let mut fault = ""
     with handler Diag {}, handler Lex {}, handler Parse {} {
         reset_compiler_state()
         diag_reset()
@@ -36,36 +36,30 @@ fn carriers_of(rel: Str, source: Str, module_name: Str) -> List[Carrier] ! State
         let first = node_count()
         let program = parse_program()
         attach_comments_pass(program, first)
-        for it in pinned_items(program, module_name, rel) { out.push(Carrier { rel: rel, item: it }) }
-    }
-    out
-}
-
-// The `.bl` files under `dir` as paths from `dir`, in byte order, with each directory below it
-// walked too.
-fn files_under(dir: Str, rel_dir: Str, out: List[Str]) ! FS.Read {
-    let abs = if rel_dir == "" { dir } else { "{dir}/{rel_dir}" }
-    for name in sorted_strs(fs.list_dir(abs).unwrap()) {
-        let rel = if rel_dir == "" { name } else { "{rel_dir}/{name}" }
-        if name.ends_with(".bl") {
-            out.push(rel)
-        } else if build_fs.path_is_dir("{dir}/{rel}") {
-            files_under(dir, rel, out)
+        for d in diag_entries {
+            if fault == "" && d.severity == "error" { fault = "{d.line}:{d.col}: {d.message}" }
         }
+        if fault == "" { out = pinned_items(program, module_name, rel) }
     }
+    (out, fault)
 }
 
-fn all_carriers(g: AuditGuard) -> List[Carrier] ! State, FS, Env.Exit, Env.Read, IO {
+fn all_carriers(g: AuditGuard, faults: List[Str]) -> List[Carrier] ! State, FS, Env.Exit, Env.Read, IO {
     let mut out: List[Carrier] = []
-    let mut files: List[Str] = []
-    files_under(g.dir, "", files)
-    for rel in files {
-        let path = "{g.dir}/{rel}"
+    let mut scan_faults: List[Scanned] = []
+    for rel in package_files(g.dir, scan_faults) {
+        let path = path_join(g.dir, rel)
         let source = fs.read(path).unwrap()
-        if !source.contains("@trusted(audit:") { continue }
-        let module_name = if g.std_package { std_module_of_rel(rel) } else { rel.byte_slice(0, rel.byte_len() - 3) }
-        for c in carriers_of(path, source, module_name) { out.push(c) }
+        // The argument can sit on its own line, so the tag and the argument are looked for apart.
+        if !source.contains("@trusted(") || !source.contains("audit:") { continue }
+        let (items, fault) = items_of(rel, source, module_of(g.dir, rel))
+        if fault != "" {
+            faults.push("{path}:{fault}\n  The file names an audit record, so it must parse for the guard to read its items.")
+            continue
+        }
+        for it in items { out.push(Carrier { rel: path, item: it }) }
     }
+    for s in scan_faults { faults.push("{g.dir}/{s.rel}: {s.fault}") }
     out
 }
 
@@ -78,7 +72,7 @@ pub fn audit_guard_faults(g: AuditGuard) -> List[Str] ! State, FS, Env.Exit, Env
         return out
     }
     let mut used: Set[Str] = Set()
-    let carriers = all_carriers(g)
+    let carriers = all_carriers(g, out)
     for c in carriers {
         let it = c.item
         used.insert(it.audit)
