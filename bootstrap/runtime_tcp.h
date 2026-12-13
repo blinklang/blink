@@ -39,6 +39,42 @@ BLINK_RT_FN int64_t blink_tcp_handle_take(blink_tcp_handle* h) {
 }
 #endif
 
+/* Where send() has no MSG_NOSIGNAL (macOS), the socket itself must be told not to raise
+   SIGPIPE. Set on each fd, since accept() need not pass the option on. Shared with the
+   Unix sockets of runtime_unix_socket.h. */
+BLINK_RT_FN void blink_socket_nosigpipe(int fd);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_socket_nosigpipe(int fd) {
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#else
+    (void)fd;
+#endif
+}
+#endif
+
+/* A write to a socket whose peer is gone returns -1 with EPIPE. A plain write(2) would
+   raise SIGPIPE and end the process. Returns 0 when all len bytes went out. */
+BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
+#ifdef MSG_NOSIGNAL
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
+    int64_t total = 0;
+    while (total < len) {
+        ssize_t n = send((int)fd, data + total, (size_t)(len - total), flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        total += (int64_t)n;
+    }
+    return 0;
+}
+#endif
+
 /* Returns the fd, -1 when the port is out of range or the socket, bind or listen call
    failed, and -2 when host does not resolve. The host is never replaced by INADDR_ANY: a
    caller that wants every interface says "0.0.0.0". */
@@ -60,6 +96,7 @@ BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
         freeaddrinfo(res);
         return -1;
     }
+    blink_socket_nosigpipe(fd);
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
@@ -80,6 +117,7 @@ BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd) {
     int client = accept((int)listen_fd, NULL, NULL);
+    if (client >= 0) blink_socket_nosigpipe(client);
     return (int64_t)client;
 }
 #endif
@@ -101,13 +139,7 @@ BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes) {
 BLINK_RT_FN void blink_tcp_write(int64_t fd, const char* data);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_tcp_write(int64_t fd, const char* data) {
-    size_t len = strlen(data);
-    size_t written = 0;
-    while (written < len) {
-        ssize_t n = write((int)fd, data + written, len - written);
-        if (n <= 0) break;
-        written += (size_t)n;
-    }
+    (void)blink_tcp_send_all(fd, data, blink_str_len(data));
 }
 #endif
 
@@ -136,13 +168,7 @@ BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
 BLINK_RT_FN int64_t blink_tcp_write_bytes(int64_t fd, blink_bytes* b);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_tcp_write_bytes(int64_t fd, blink_bytes* b) {
-    int64_t total = 0;
-    while (total < b->len) {
-        ssize_t n = write((int)fd, b->data + total, (size_t)(b->len - total));
-        if (n <= 0) return -1;
-        total += (int64_t)n;
-    }
-    return 0;
+    return blink_tcp_send_all(fd, (const char*)b->data, b->len) == 0 ? 0 : -1;
 }
 #endif
 
@@ -189,6 +215,7 @@ BLINK_RT_FN int64_t blink_tcp_connect(const char* host, int64_t port) {
         return -1;
     }
     freeaddrinfo(res);
+    blink_socket_nosigpipe(fd);
     return (int64_t)fd;
 }
 #endif

@@ -21,20 +21,6 @@ BLINK_RT_FN int blink_unix_socket_addr(struct sockaddr_un* addr, const char* pat
 }
 #endif
 
-/* Where send() has no MSG_NOSIGNAL (macOS), the socket itself must be told not to raise
-   SIGPIPE. Set on each fd, since accept() need not pass the option on. */
-BLINK_RT_FN void blink_unix_socket_nosigpipe(int fd);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_unix_socket_nosigpipe(int fd) {
-#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#else
-    (void)fd;
-#endif
-}
-#endif
-
 /* The call that gives the uid at the other end of a Unix socket comes from the platform
    macros of the target, so no arch table or file read is needed.
    Linux: a libc that gets _POSIX_C_SOURCE alone from runtime_core.h hides SO_PEERCRED and
@@ -75,7 +61,7 @@ BLINK_RT_FN int64_t blink_unix_stream_socket(void) {
     if (fd < 0) return -(int64_t)errno;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
-    blink_unix_socket_nosigpipe(fd);
+    blink_socket_nosigpipe(fd);
     return (int64_t)fd;
 }
 #endif
@@ -149,7 +135,7 @@ BLINK_RT_FN int64_t blink_unix_accept_once(int fd) {
         }
 #endif
         if (client >= 0) {
-            blink_unix_socket_nosigpipe(client);
+            blink_socket_nosigpipe(client);
             return (int64_t)client;
         }
         if (errno == EINTR) continue;
