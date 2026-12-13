@@ -2,6 +2,7 @@
 // Net.Connect, and `TcpListener.accept` gives a TcpConn with Net.Listen. No socket comes from
 // or gives out an fd, so the round trips here go over loopback.
 import std.net.{TcpStream, TcpConn, TcpListener, NetError, tcp_connect, tcp_listen}
+import std.process
 import compile_test_helpers
 
 // The ports sit below the 32768-60999 ephemeral range, apart from the ports of the other
@@ -192,4 +193,81 @@ fn main() { }
     compile_test_helpers.expect_contains(out, "call to `write` needs effect `Net.Connect`, which `client` does not declare", "the stream method asks for Net.Connect")
     compile_test_helpers.expect_contains(out, "call to `write` needs effect `Net.Listen`, which `server` does not declare", "the conn method asks for Net.Listen")
     assert_eq(out.split("\"severity\":\"error\"").len() - 1, 2)
+}
+
+// The local address column of /proc/net/tcp is the address in host byte order as hex, so
+// 127.0.0.1 reads 0100007F and 0.0.0.0 reads 00000000. A host with no such file fails the
+// test: a listen test that cannot look at the socket proves nothing.
+fn hex4(n: Int) -> Str {
+    let digits = "0123456789ABCDEF"
+    let a = digits.substring(n / 4096, n / 4096 + 1)
+    let b = digits.substring((n / 256) % 16, (n / 256) % 16 + 1)
+    let c = digits.substring((n / 16) % 16, (n / 16) % 16 + 1)
+    let d = digits.substring(n % 16, n % 16 + 1)
+    "{a}{b}{c}{d}"
+}
+
+fn listening_addrs(port: Int) -> List[Str] ! Process.Spawn {
+    // fs.read gives "" for a /proc file, as the stat size of one is 0.
+    let table = match process.run("cat", ["/proc/net/tcp"]) {
+        Ok(r) => r.out
+        Err(_) => {
+            assert(false, "cat /proc/net/tcp failed: this test reads the bound address there")
+            ""
+        }
+    }
+    assert(table.contains("local_address"), "/proc/net/tcp has no table")
+    let suffix = ":{hex4(port)}"
+    let mut found: List[Str] = []
+    for line in table.lines() {
+        let fields = line.split(" ").filter(fn(f) { !f.is_empty() })
+        if fields.len() > 3 && fields.get(3).unwrap() == "0A" && fields.get(1).unwrap().ends_with(suffix) {
+            let local = fields.get(1).unwrap()
+            found.push(local.substring(0, local.len() - suffix.len()))
+        }
+    }
+    found
+}
+
+test "tcp_listen on 127.0.0.1 binds the loopback address alone" {
+    let listener = tcp_listen("127.0.0.1", 29830).unwrap()
+    assert_eq(listening_addrs(29830), ["0100007F"])
+    listener.close()
+}
+
+test "tcp_listen on 0.0.0.0 binds every interface" {
+    let listener = tcp_listen("0.0.0.0", 29831).unwrap()
+    assert_eq(listening_addrs(29831), ["00000000"])
+    listener.close()
+}
+
+test "tcp_listen on a host that does not resolve is DnsFailure" {
+    match tcp_listen("no-such-host.invalid", 29832) {
+        Err(NetError.DnsFailure(msg)) => assert_eq(msg, "DNS resolution failed for no-such-host.invalid")
+        Err(_) => assert(false, "expected DnsFailure")
+        Ok(_) => assert(false, "a host that does not resolve listened")
+    }
+}
+
+test "tcp_listen on an empty host is an Err and binds nothing" {
+    assert(tcp_listen("", 29833).is_err())
+    assert_eq(listening_addrs(29833), [])
+}
+
+test "tcp_listen on a port above 65535 is BindError, not a cut port" {
+    // 70000 cut to 16 bits is 4464.
+    match tcp_listen("127.0.0.1", 70000) {
+        Err(NetError.BindError(_)) => ()
+        Err(_) => assert(false, "expected BindError")
+        Ok(_) => assert(false, "port 70000 listened")
+    }
+    assert_eq(listening_addrs(4464), [])
+}
+
+test "tcp_listen on a negative port is BindError" {
+    match tcp_listen("127.0.0.1", -1) {
+        Err(NetError.BindError(_)) => ()
+        Err(_) => assert(false, "expected BindError")
+        Ok(_) => assert(false, "port -1 listened")
+    }
 }

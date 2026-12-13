@@ -39,23 +39,35 @@ BLINK_RT_FN int64_t blink_tcp_handle_take(blink_tcp_handle* h) {
 }
 #endif
 
+/* Returns the fd, -1 when the port is out of range or the socket, bind or listen call
+   failed, and -2 when host does not resolve. The host is never replaced by INADDR_ANY: a
+   caller that wants every interface says "0.0.0.0". */
 BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
-    (void)host;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (port < 0 || port > 65535) return -1;
+    if (host[0] == '\0') return -2;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+    struct addrinfo hints, *res;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0) return -2;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+    if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        freeaddrinfo(res);
         close(fd);
         return -1;
     }
+    freeaddrinfo(res);
     if (listen(fd, 128) < 0) {
         close(fd);
         return -1;

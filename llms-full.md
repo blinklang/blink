@@ -607,7 +607,7 @@ let text = #"{{x}}"#                    // a lone { is text: "{{x}}"
 | `str_from_code_point(n)` | Str | Convert char code to 1-char string (was `str_from_char_code`) |
 | ~~`unix_socket_listen(path)`~~, ~~`unix_socket_connect(path)`~~, ~~`unix_socket_accept(fd)`~~, ~~`unix_socket_accept_timeout(fd, ms)`~~, ~~`socket_read_line(fd)`~~, ~~`socket_write(fd, data)`~~, ~~`unix_socket_close(fd)`~~ | — | **Removed** — use `std.net`: `unix_listen(path)` (effect `Net.Listen`) and `unix_connect(path)` (effect `Net.Connect`) return a `Result`, and `listener.accept()`, `listener.accept_timeout(wait)`, `read_line()`, `write(x)` and `close()` are methods of `UnixListener`, `UnixConn` and `UnixStream` (§4.4.6); a bare call is E0504 |
 
-TCP sockets live in `std.net`: `import std.net` (see Standard Library). `tcp_connect(host, port)` returns `Result[TcpStream, NetError]` and needs `Net.Connect`; `tcp_listen(host, port)` returns `Result[TcpListener, NetError]`, and `listener.accept()` returns `Result[TcpConn, NetError]`, both with `Net.Listen`. `TcpStream` and `TcpConn` have `read(n)`, `read_all()`, `read_bytes(n)`, `write(x)`, `write_bytes(b)`, `set_timeout(ms)` and `close()`; each `TcpStream` method needs `Net.Connect` and each `TcpConn` method needs `Net.Listen`. A socket is a value, not an fd: no method gives out its fd, and no function takes a socket as an `Int`.
+TCP sockets live in `std.net`: `import std.net` (see Standard Library). `tcp_connect(host, port)` returns `Result[TcpStream, NetError]` and needs `Net.Connect`; `tcp_listen(host, port)` returns `Result[TcpListener, NetError]`, and `listener.accept()` returns `Result[TcpConn, NetError]`, both with `Net.Listen`. `host` picks the interface to listen on: `"127.0.0.1"` takes loopback connections only, and `"0.0.0.0"` takes them on every interface; a host that does not resolve, and an empty host, give `NetError.DnsFailure`, and a port outside 0 to 65535 gives `BindError`. `TcpStream` and `TcpConn` have `read(n)`, `read_all()`, `read_bytes(n)`, `write(x)`, `write_bytes(b)`, `set_timeout(ms)` and `close()`; each `TcpStream` method needs `Net.Connect` and each `TcpConn` method needs `Net.Listen`. A socket is a value, not an fd: no method gives out its fd, and no function takes a socket as an `Int`.
 
 ## Namespace Methods
 
@@ -768,11 +768,11 @@ db.rollback()                   // -> Result[(), DBError]
 // DBError enum variants: QueryError, ExecError, ConnectionError, NotFound
 
 // Net (effect: Net.Listen for listen, Net.Connect for connect)
-net.listen(host, port)          // -> Int (listen fd)
+net.listen(host, port)          // -> Int (listen fd); binds `host`; a negative Int on failure (-2: host does not resolve)
 // The handle gives out no other fd. Sockets are std.net values:
 import std.net.{tcp_connect, tcp_listen}
 tcp_connect(host, port)         // -> Result[TcpStream, NetError] (Net.Connect)
-tcp_listen(host, port)          // -> Result[TcpListener, NetError] (Net.Listen)
+tcp_listen(host, port)          // -> Result[TcpListener, NetError] (Net.Listen); host "127.0.0.1" = loopback only, "0.0.0.0" = all interfaces
 listener.accept()               // -> Result[TcpConn, NetError] (Net.Listen)
 stream.read(max_bytes)          // -> Str; also read_all, read_bytes, write, write_bytes, close, set_timeout
 // net.connect, net.read, net.write, net.accept, net.close and the other raw fd calls are E0505
