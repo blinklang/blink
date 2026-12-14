@@ -33,7 +33,7 @@ import typecheck.{
     make_ptr_type, make_result_type, make_set_type, make_struct_instance_type, make_template_type,
     make_tuple_type,
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
-    tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_bound_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
+    tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_bound_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_left_out_default_binds, tc_left_out_impls_of, tc_left_out_for_impl, tc_decl_is_left_out_default, tc_default_trait_node, LeftOut, tc_decl_trait, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
     tc_conversion_impl_for, tc_check_instance_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_call_conversion_trait, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
     tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
     tc_tid_child, tc_tid_child_count, tc_binder_record,
@@ -42,7 +42,7 @@ import typecheck.{
     tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows, tc_tid_base_derives,
     tc_void_tid, tc_requires_preds_of, tc_ensures_preds_of, tc_source_text, tc_module_display_name,
 }
-import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name}
+import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name, c_default_method_name}
 import escape.{is_async_spawn, ea_crossing_at, ea_report_cycle}
 import diagnostics.{
     Diag, DiagEdge, diag_error_at, diag_error_at_notes, diag_error_span_label_at_notes, diag_entry_count, diag_file_for_node, diag_normalize_path, diag_ice_at, diag_set_edges_since,
@@ -129,6 +129,8 @@ let mut poly_methods: PolyMethods = PolyMethods { by_qualified: Map(), block_of:
 type DeclEdge {
     from: Int
     to: Int
+    from_decl: Int
+    to_decl: Int
     params: List[Str]
     args: List[Int]
     site: Int
@@ -154,12 +156,23 @@ type DeclCheck {
     scc_stack: List[Int]
     scc_on_stack: Map[Int, Int]
     scc_of: Map[Int, Int]
+    node_decl: Map[Int, Int]
+    node_impl: Map[Int, Int]
+    node_ids: Map[Str, Int]
+    root_binds: Map[Str, Int]
+    impl_walk: Bool
 }
+
+// A root walk has no instance; it reads types straight from typecheck. Module lets start in
+// written order, and decl_check reads this one.
+let ROOT_BINDS: Map[Str, Int] = Map()
+
 let mut decl_check: DeclCheck = new_decl_check()
 
 fn new_decl_check() -> DeclCheck {
     DeclCheck { walking: -1, site: -1, edges: [], edge_seen: Map(), edges_from: Map(), method_impl: Map(),
-        shared_methods: Map(), scc_next: 0, scc_index: Map(), scc_low: Map(), scc_stack: [], scc_on_stack: Map(), scc_of: Map() }
+        shared_methods: Map(), scc_next: 0, scc_index: Map(), scc_low: Map(), scc_stack: [], scc_on_stack: Map(), scc_of: Map(),
+        node_decl: Map(), node_impl: Map(), node_ids: Map(), root_binds: ROOT_BINDS, impl_walk: false }
 }
 
 // What the build walk has spent of the budget on instances (§3.4 *Limit on Generic Instances*).
@@ -186,8 +199,6 @@ fn new_instance_budget() -> InstanceBudget {
     InstanceBudget { weight: 0, sizes: Map(), ctx: -1, site: -1, made_by: [], made_at: [], namers: [], over_decl: -1, over_args: [] }
 }
 
-// A root walk has no instance; it reads types straight from typecheck.
-let ROOT_BINDS: Map[Str, Int] = Map()
 let ROOT_CTX: Int = -1
 // The root walk of the trait default bodies. A default body is generic over `Self` and its own
 // binders, so a call whose type arguments hold one has no instance here; it is left to the impls.
@@ -546,7 +557,7 @@ fn mono_drain() ! Diag.Report {
 // ── Substitution ───────────────────────────────────────────────────────────────
 
 fn ctx_binds(ctx: Int) -> Map[Str, Int] {
-    if ctx < 0 { return ROOT_BINDS }
+    if ctx < 0 { return decl_check.root_binds }
     mono_binds.get(ctx).unwrap()
 }
 
@@ -981,6 +992,111 @@ fn register_poly_method(m: Int, impl_tids0: List[Int]) -> Int {
     register(m, binders_sl, impl_tids, inst_tid, fn() -> Str { c_poly_method_name(im, node_name(m), args_tid, trait_args) })
 }
 
+// A trait's default body run for one receiver whose impl leaves the method out. The key is the
+// body, the receiver, the impl's trait arguments and the method's own type arguments, so each
+// receiver gets its own instance of the one shared body, and the binds say what `Self`, the
+// trait's arguments and its associated types are there.
+fn register_left_out_default(decl: Int, recv0: Int, lo: LeftOut, own_args0: List[Int]) -> Int {
+    let mut key0 = [recv0]
+    for t in lo.trait_args { key0.push(t) }
+    for t in own_args0 { key0.push(t) }
+    if decl_check.walking >= 0 {
+        // The impl's binders and the method's own, as for a method the impl writes: what the
+        // check compares is what each binder becomes, and the receiver is the impl's own.
+        let mut args: List[Int] = []
+        let binders_sl = node_impl_binders(lo.im)
+        for i in 0..sl_len(binders_sl) {
+            let b = sublist_get(binders_sl, i)
+            let t = lo.impl_binds.get(tc_binder_key(b, node_name(b))) ?? (lo.impl_binds.get(node_name(b)) ?? -1)
+            if t < 0 { return -1 }
+            args.push(t)
+        }
+        for t in own_args0 { args.push(t) }
+        let mut params = binder_names(binders_sl)
+        for name in binder_names(node_type_params(decl)) { params.push(name) }
+        if args.len() == 0 { return -1 }
+        note_decl_edge(left_out_node(decl, lo.im), params, args)
+        return -1
+    }
+    for t in key0 { if tid_is_open(t) { return -1 } }
+    if !args_fit(decl, key0) { return -1 }
+    let key = canon_tids(key0)
+    let args_tid = make_tuple_type(key)
+    let seen = seen_or_paid(decl, args_tid, key)
+    if seen != NEW_INSTANCE { return seen }
+    let mut binds = lo.binds
+    let own = binds_from_binders(node_type_params(decl), canon_tids(own_args0))
+    for k in own.keys() { binds.insert(k, own.get(k).unwrap()) }
+    let trait_key = tc_decl_trait(decl) ?? ""
+    let inst_tid = canon_tid(fn_signature_tid(decl, binds))
+    register_with_binds(decl, binds, key, inst_tid, fn() -> Str { c_default_method_name(decl, trait_key, args_tid) })
+}
+
+// The receiver a default body runs for: the object of `x.m()`, the first argument of
+// `Tr.m(x)`, or the type a head `T.m()` names at this instance.
+fn left_out_receiver(ctx: Int, node: Int, obj: Int) -> Int {
+    if node_kind(obj) == NodeKind.Ident && tc_mc_obj_is_value(node) == 0 {
+        let head = tc_bound_head_tid(node)
+        if head >= 0 { return tid_in_instance(ctx, head) }
+        let args_sl = node_args(node)
+        if sl_len(args_sl) == 0 { return -1 }
+        return ctx_node_tid(ctx, sublist_get(args_sl, 0))
+    }
+    ctx_node_tid(ctx, obj)
+}
+
+// `x.m()` where typecheck read the call through a user trait's body and the receiver's impl
+// leaves `m` out: the call runs that body at the receiver the instance gives it, through the
+// impl the call's trait arguments name.
+fn discover_left_out_default(ctx: Int, node: Int, obj: Int) -> Bool ! Diag.Report {
+    let decl = tc_call_decl_node(node)
+    if decl < 0 || !tc_decl_is_left_out_default(decl) { return false }
+    let recv = left_out_receiver(ctx, node, obj)
+    if recv < 0 { return false }
+    register_left_out_at_node(ctx, node, decl, recv)
+}
+
+// The graph node for the default `decl` run for the impl `im` that leaves it out: two impls
+// that leave one default out are two bodies of the check, as they are two instances.
+const LEFT_OUT_NODE_BASE = 1099511627776
+
+fn left_out_node(decl: Int, im: Int) -> Int {
+    let key = "{decl}|{im}"
+    match decl_check.node_ids.get(key) {
+        Some(id) => return id
+        None => {}
+    }
+    let id = LEFT_OUT_NODE_BASE + decl_check.node_ids.len()
+    decl_check.node_ids.insert(key, id)
+    decl_check.node_decl.insert(id, decl)
+    decl_check.node_impl.insert(id, im)
+    id
+}
+
+fn real_decl(node: Int) -> Int {
+    decl_check.node_decl.get(node) ?? node
+}
+
+// Runs the default `decl` for `recv` at the node that reaches it, through the impl the node's
+// recorded trait arguments name at this instance. False when no impl of `recv` leaves the
+// method out, so the caller tries the written impl.
+fn register_left_out_at_node(ctx: Int, node: Int, decl: Int, recv: Int) -> Bool ! Diag.Report {
+    let mut want: List[Int] = []
+    for t in tc_call_bound_trait_args(node) { want.push(tid_in_instance(ctx, t)) }
+    let lo = match tc_left_out_default_binds(decl, canon_tid(recv), want) {
+        Some(lo) => lo
+        None => return false
+    }
+    let has_own = sl_len(node_type_params(decl)) > 0
+    let own = if has_own { binder_args(ctx, decl, node) } else { [] }
+    // An empty answer for a method with binders has three causes: the record was missing or
+    // misshapen, which binder_args already reported; a declaration read that found a binder
+    // unknown; or a generic body still open, which the instance that closes it discovers again.
+    if has_own && own.len() == 0 { return true }
+    note_call_target(ctx, node, register_left_out_default(decl, recv, lo, own))
+    true
+}
+
 // The trait arguments of an impl's instance, with the instance's binders put in, or [] for a
 // trait that takes none.
 fn impl_trait_arg_tids(im: Int, binds: Map[Str, Int]) -> List[Int] {
@@ -1187,6 +1303,10 @@ fn discover_fn_value(ctx: Int, node: Int) ! Diag.Report {
     }
     let linked = tc_fn_value_decl_node(node)
     if linked < 0 { return }
+    if tc_decl_is_left_out_default(linked) {
+        let head = tc_bound_head_tid(node)
+        if head >= 0 && register_left_out_at_node(ctx, node, linked, tid_in_instance(ctx, head)) { return }
+    }
     if discover_static_head_poly(ctx, linked, node) { return }
     if !own_generic_methods.impl_of.contains_key(linked) && !generic_fn_nodes.contains_key(linked) { return }
     let gfn = reference_decl(node)
@@ -1210,6 +1330,10 @@ fn discover_method_value(ctx: Int, node: Int, trait_key: Str) ! Diag.Report {
     let recv_tid = tc_tid_child(tid, 1)
     if recv_tid < 0 { return }
     let method = node_name(node)
+    let default_decl = tc_call_decl_node(node)
+    if default_decl >= 0 && tc_decl_is_left_out_default(default_decl) {
+        if register_left_out_at_node(ctx, node, default_decl, recv_tid) { return }
+    }
     if decl_check.walking < 0 {
         let m = own_generic_method_for(ctx, node, method, recv_tid, Some(trait_key))
         if m >= 0 {
@@ -1410,8 +1534,9 @@ fn own_generic_method_at(ctx: Int, node: Int, obj: Int, qualified: Bool) -> Int 
         return if own_generic_methods.impl_of.contains_key(d) { d } else { -1 }
     }
     // The declaration check notes a call on a shared impl through note_shared_impl_call, with
-    // the impl's binders, and a call on a bound is no edge, so only an instance picks here.
-    if decl_check.walking >= 0 { return -1 }
+    // the impl's binders, and a call on a bound is no edge, so only an instance picks here. A
+    // default body walked for one impl has its receiver, so that impl picks the method too.
+    if decl_check.walking >= 0 && !decl_check.impl_walk { return -1 }
     let ms = own_generic_methods.by_name.get(node_method(node)) ?? []
     if ms.len() == 0 { return -1 }
     let args_sl = node_args(node)
@@ -1641,6 +1766,7 @@ fn discover_method_call(ctx: Int, node: Int) ! Diag.Report {
     let obj = node_obj(node)
     if obj == -1 { return }
     if tc_call_user_effect(node) >= 0 { return }
+    if discover_left_out_default(ctx, node, obj) { return }
     // A type parameter hides a module of its spelling, as it does in codegen.
     if tc_bound_head_tid(node) >= 0 {
         discover_tparam_static_call(ctx, node, obj)
@@ -2126,6 +2252,47 @@ fn walk_generic_decls(program: Int) ! Diag.Report {
         }
         ii = ii + 1
     }
+    walk_generic_trait_defaults(program)
+}
+
+// A default body with binders of its own, or under a trait with arguments, can grow what it
+// passes to the next default; the walk records that edge as an impl method's body does. It
+// runs once for each impl that leaves the default out, with `Self`, the trait's arguments and
+// its associated types as that impl gives them, so a call on `self` reaches the impl's own
+// method or the default as an instance does. A default no impl leaves out has no body to run.
+fn walk_generic_trait_defaults(program: Int) ! Diag.Report {
+    let traits_sl = node_arms(program)
+    let mut ti = 0
+    while ti < sl_len(traits_sl) {
+        let tr = sublist_get(traits_sl, ti)
+        let methods_sl = node_methods(tr)
+        let mut j = 0
+        while j < sl_len(methods_sl) {
+            let m = sublist_get(methods_sl, j)
+            if tc_decl_is_left_out_default(m) {
+                let generic = sl_len(node_type_params(m)) > 0 || sl_len(node_type_params(tr)) > 0
+                for im in tc_left_out_impls_of(m) {
+                    if generic || sl_len(node_impl_binders(im)) > 0 { walk_left_out_body(m, im) }
+                }
+            }
+            j = j + 1
+        }
+        ti = ti + 1
+    }
+}
+
+fn walk_left_out_body(decl: Int, im: Int) ! Diag.Report {
+    let lo = match tc_left_out_for_impl(decl, im) {
+        Some(lo) => lo
+        None => return
+    }
+    decl_check.root_binds = lo.binds
+    decl_check.impl_walk = true
+    decl_check.walking = left_out_node(decl, im)
+    type_insts_done = Map()
+    mono_walk(ROOT_CTX, decl)
+    decl_check.root_binds = ROOT_BINDS
+    decl_check.impl_walk = false
 }
 
 // A type recorded as done for one declaration is still a new edge from the next one.
@@ -2215,8 +2382,14 @@ fn note_decl_edge(to: Int, params: List[Str], args0: List[Int]) {
     let key = "{decl_check.walking}|{to}|{make_tuple_type(args)}"
     if decl_check.edge_seen.contains_key(key) { return }
     decl_check.edge_seen.insert(key, 1)
+    if trace_gate_on("blink.mono") {
+        let from_name = node_name(real_decl(decl_check.walking))
+        let to_name = node_name(real_decl(to))
+        let shown = tc_type_str(make_tuple_type(args))
+        trace.log("blink.mono", "edge {from_name}#{decl_check.walking} -> {to_name}#{to} {shown}")
+    }
     let idx = decl_check.edges.len()
-    decl_check.edges.push(DeclEdge { from: decl_check.walking, to: to, params: params, args: args, site: decl_check.site })
+    decl_check.edges.push(DeclEdge { from: decl_check.walking, to: to, from_decl: real_decl(decl_check.walking), to_decl: real_decl(to), params: params, args: args, site: decl_check.site })
     let mut out = decl_check.edges_from.get(decl_check.walking) ?? []
     out.push(idx)
     decl_check.edges_from.insert(decl_check.walking, out)
@@ -2399,7 +2572,33 @@ fn decl_at(decl: Int, params: List[Str], args: List[Str]) -> Str {
     if args.len() > n_impl { "{header}.{name}[{args.slice(n_impl, args.len()).join(", ")}]" } else { header }
 }
 
-fn own_params_of(decl: Int) -> List[Str] {
+// A node of the check as an error names it. A default run for an impl reads as that impl's
+// method: the impl as written, its binders at the arguments given, then the method's own.
+fn node_at(node: Int, params: List[Str], args: List[Str]) -> Str {
+    let im = decl_check.node_impl.get(node) ?? -1
+    if im < 0 { return decl_at(node, params, args) }
+    let decl = real_decl(node)
+    let binders = binder_names(node_impl_binders(im))
+    let mut at: Map[Str, Str] = Map()
+    let mut i = 0
+    while i < binders.len() && i < args.len() {
+        at.insert(binders.get(i).unwrap(), args.get(i).unwrap())
+        i = i + 1
+    }
+    let own = if args.len() > binders.len() { args.slice(binders.len(), args.len()) } else { [] }
+    let header = impl_header_text(im, at)
+    let name = shown_name(decl)
+    if own.len() > 0 { "{header}.{name}[{own.join(", ")}]" } else { header }
+}
+
+fn own_params_of(node: Int) -> List[Str] {
+    let default_impl = decl_check.node_impl.get(node) ?? -1
+    let decl = real_decl(node)
+    if default_impl >= 0 {
+        let mut out = binder_names(node_impl_binders(default_impl))
+        for name in binder_names(node_type_params(decl)) { out.push(name) }
+        return out
+    }
     if node_kind(decl) == NodeKind.TypeDef { return binder_names(node_type_params(decl)) }
     match decl_check.method_impl.get(decl) {
         Some(im) => {
@@ -2412,10 +2611,10 @@ fn own_params_of(decl: Int) -> List[Str] {
 }
 
 // The declaration a parameter name belongs to, for the line `T` of `Deep for Box[T]`.
-fn param_owner(decl: Int, param: Str) -> Str {
-    let im = impl_of_method(decl)
+fn param_owner(node: Int, param: Str) -> Str {
+    let im = decl_check.node_impl.get(node) ?? impl_of_method(node)
     if im >= 0 && binder_names(node_impl_binders(im)).contains(param) { return impl_header_text(im, Map()) }
-    shown_name(decl)
+    shown_name(real_decl(node))
 }
 
 // How an error names a declaration: `T.name` for a type-scoped fn, else its own name.
@@ -2512,28 +2711,28 @@ fn report_cycle(grown: Int) ! Diag.Report {
         notes = notes.slice(0, CYCLE_NOTE_LINES)
         notes.push("and {hidden} more; `--json` lists each edge")
     }
-    let inside = decl_at(e.from, own_params_of(e.from), own_params_of(e.from))
-    let needs = decl_at(e.to, e.params, shown_types(e.args))
+    let inside = node_at(e.from, own_params_of(e.from), own_params_of(e.from))
+    let needs = node_at(e.to, e.params, shown_types(e.args))
     let (line, col, end_line, end_col) = site_span(e.site)
     let before = diag_entry_count()
     diag_error_span_label_at_notes("InstantiationCycle", INSTANTIATION_CYCLE,
-        "`{node_name(e.from)}` needs `{needs}` inside `{inside}`, without end", e.site, line, col, if end_line == line { end_col } else { 0 },
+        "`{node_name(e.from_decl)}` needs `{needs}` inside `{inside}`, without end", e.site, line, col, if end_line == line { end_col } else { 0 },
         "{edge_line(e)} here", cycle_help(e), notes)
     diag_set_edges_since(before, edges)
 }
 
 fn cycle_help(e: DeclEdge) -> Str {
-    let d = node_name(e.from)
+    let d = node_name(e.from_decl)
     let p = edge_param(e)
-    if node_kind(e.from) == NodeKind.TypeDef {
-        let head = "{d}[{own_params_of(e.from).join(", ")}]"
+    if node_kind(e.from_decl) == NodeKind.TypeDef {
+        let head = "{d}[{own_params_of(e.from_decl).join(", ")}]"
         if tc_tid_kind(tc_resolve(telling_arg(e))) == TyKind.Tuple {
-            return "write a recursive type: `type {head} \{ Leaf(v: {p}), Node(l: {head}, r: {head}) }`.\nThis gives up the guarantee of `{decl_at(e.to, e.params, shown_types(e.args))}` that both sides have the same depth"
+            return "write a recursive type: `type {head} \{ Leaf(v: {p}), Node(l: {head}, r: {head}) }`.\nThis gives up the guarantee of `{decl_at(e.to_decl, e.params, shown_types(e.args))}` that both sides have the same depth"
         }
         return "write a recursive type: `type {head} \{ One(v: {p}), Many(items: List[{head}]) }`"
     }
     let nest = "`type Nest[T] \{ One(v: T), Many(items: List[Nest[T]]) }`"
-    if impl_of_method(e.from) >= 0 {
+    if impl_of_method(e.from_decl) >= 0 || decl_check.node_impl.contains_key(e.from) {
         return "take a recursive type in place of `{p}`, as in {nest}. A receiver of that type has a type argument that does not grow"
     }
     "take a recursive type in place of `{p}`, as in {nest} with `fn {d}[T](x: Nest[T], n: Int)`.\nThen `{d}(Nest.Many([x]), n - 1)` has a type argument that does not grow"
@@ -2692,6 +2891,11 @@ fn instance_params(decl: Int) -> List[Str] {
         Some(im) => { for name in binder_names(node_impl_binders(im)) { out.push(name) } }
         None => {}
     }
+    let tr = tc_default_trait_node(decl)
+    if tr >= 0 {
+        out.push("Self")
+        for name in binder_names(node_type_params(tr)) { out.push(name) }
+    }
     for name in binder_names(node_type_params(decl)) { out.push(name) }
     out
 }
@@ -2828,7 +3032,7 @@ fn report_instance_limit() ! Diag.Report {
         let link = chain.get(span_link).unwrap()
         let before = link_before(chain, span_link)
         let (param, becomes) = link_growth(link, before)
-        label = "`{param}` of `{node_name(link.decl)}` becomes `{becomes}` here"
+        label = "`{param}` of `{shown_name(link.decl)}` becomes `{becomes}` here"
         notes.push(repeat_note(chain, chain.get(later).unwrap().decl))
         help = "write the growing part as a recursive type, such as\n`type Nest[T] \{ One(v: T), Wrap(inner: Nest[T]) }`"
     } else {

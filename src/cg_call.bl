@@ -31,7 +31,7 @@ import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLow
 import typecheck.{
     TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_of, tc_builtin_fn_of, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
     tc_std_trait_built, tc_std_trait_owns, tc_std_trait_method_id, tc_decl_is_mirror_conversion, tc_decl_conversion_trait, tc_binder_record, tc_trait_method_decl, tc_call_reaches_user_trait, tc_written_impl_holds, tc_decl_derives, tc_builtin_to_json, tc_type_derives, tc_tid_base_derives, tc_decl_is_json_trait_method, tc_is_default_fill,
-    tc_decl_is_trait_method,
+    tc_decl_is_trait_method, tc_default_trait_node,
     is_import_module_name, is_builtin_namespace, tc_call_declared_name,
     tc_type_str, tc_ptr_offset_stride_known, tc_arg_value_at, tc_derived_static_value_owner,
     tc_enum_variant_slots, tc_evar_name, tc_tid_child_count, tc_tid_child,
@@ -2372,6 +2372,11 @@ pub fn lower_method_value(node: Int) -> Int ! State, Diag.Report {
         }
         ImplOwner.Refused => return -1
         ImplOwner.NoImpl => {}
+        ImplOwner.LeftToDefault => {
+            let symbol = cc_call_symbol(node, decl, "")
+            if symbol == "" { return -1 }
+            return cg_eff_lower_fn_value(node, decl, symbol, cg_decl_takes_ev(decl))
+        }
     }
     match tc_std_trait_method_id(decl) {
         Some(id) => {
@@ -3744,6 +3749,10 @@ fn lower_trait_qualified_call(node: Int) -> Int ! Diag.Report {
         }
         ImplOwner.Refused => return -1
         ImplOwner.NoImpl => {}
+        ImplOwner.LeftToDefault => {
+            cc_check_reach(node, LowerArm.TraitQualified)
+            return cc_left_out_static_call(node, decl)
+        }
     }
     cc_check_reach(node, LowerArm.TraitQualified)
     // A std trait answered by the compiler's own impl or by a derive, as `recv.method(..)` is.
@@ -3788,18 +3797,31 @@ fn lower_tparam_static_call(node: Int) -> Int ! Diag.Report {
 }
 
 // A static call a bound proves: the type `head` has at this instance picks the impl, by the
-// trait arguments typecheck recorded.
+// trait arguments typecheck recorded. A concrete head is checked here and not by the caller: no
+// bound proves the call where its impl leaves the method out, and only the owner step tells that.
 fn cc_bound_static_call(node: Int, head: Int) -> Int ! Diag.Report {
     let owner_tid = tid_in_instance(current_inst(), head)
     if owner_tid < 0 { return -1 }
     let decl = cc_recorded_trait_method(node, "static call through a bound")
     if decl < 0 { return -1 }
-    if cc_decl_is_json_method(decl) { return cc_json_from_json_call(node, owner_tid, decl) }
+    let concrete = tc_where_head_tid(node) >= 0
+    if cc_decl_is_json_method(decl) {
+        if concrete { cc_check_reach(node, LowerArm.WhereCall) }
+        return cc_json_from_json_call(node, owner_tid, decl)
+    }
     let trait_name = tc_decl_trait(decl) ?? ""
-    match cc_impl_owner(node, owner_tid, decl) {
+    let owner = cc_impl_owner(node, owner_tid, decl)
+    if concrete {
+        cc_check_reach(node, match owner {
+            ImplOwner.LeftToDefault => LowerArm.LeftOutDefault
+            _ => LowerArm.WhereCall
+        })
+    }
+    match owner {
         ImplOwner.Written(im, m) => cc_impl_static_call(node, im, m)
         ImplOwner.Refused => -1
         ImplOwner.NoImpl => cc_trait_impl_not_found(node, trait_name, node_name(decl), owner_tid)
+        ImplOwner.LeftToDefault => cc_left_out_static_call(node, decl)
     }
 }
 
@@ -4545,7 +4567,6 @@ fn lower_method_call(node: Int) -> Int ! Diag.Report {
             }
             let where_head = tc_where_head_tid(node)
             if where_head >= 0 {
-                cc_check_reach(node, LowerArm.WhereCall)
                 return cc_bound_static_call(node, where_head)
             }
             // A derived or written from_json records Deserialize's method, which the JSON owner
@@ -4852,6 +4873,9 @@ type ImplOwner {
     // The lookup reported its own fault.
     Refused
     NoImpl
+    // The impl is found and leaves the method out, and the trait's body answers: one instance
+    // of that body per receiver.
+    LeftToDefault
 }
 
 // The owner step: the one impl lookup lowering makes. Its key is the trait of the recorded
@@ -4869,7 +4893,10 @@ fn cc_impl_owner(node: Int, recv_tid: Int, decl: Int) -> ImplOwner ! Diag.Report
     if im == IMPL_REFUSED { return ImplOwner.Refused }
     if im < 0 { return ImplOwner.NoImpl }
     let at = cc_method_index(im, name)
-    if at < 0 { return ImplOwner.NoImpl }
+    if at < 0 {
+        if tc_default_trait_node(decl) >= 0 { return ImplOwner.LeftToDefault }
+        return ImplOwner.NoImpl
+    }
     ImplOwner.Written(im, sublist_get(node_methods(im), at))
 }
 
@@ -4907,6 +4934,12 @@ fn cc_owner_method_call(node: Int, obj: Int, recv_tid: Int, kind: TyKind, decl: 
         }
         ImplOwner.Refused => return -1
         ImplOwner.NoImpl => {}
+        ImplOwner.LeftToDefault => {
+            cc_check_reach(node, LowerArm.LeftOutDefault)
+            let symbol = cc_call_symbol(node, decl, "")
+            if symbol == "" { return -1 }
+            return cc_build_declared_call(node, symbol, obj, decl)
+        }
     }
     if tc_decl_is_mirror_conversion(decl) {
         cc_check_reach(node, LowerArm.ImplFallback)
@@ -5148,6 +5181,11 @@ fn cc_json_written_symbol(node: Int, tid: Int, decl: Int) -> Option[Str] ! Diag.
         }
         ImplOwner.Refused => Some("")
         ImplOwner.NoImpl => None
+        ImplOwner.LeftToDefault => {
+            diag_ice_at("LeftToDefaultJson", UNSOLVED_TYPEVAR_AT_CODEGEN, "the JSON trait method `{node_name(decl)}` was left to a default, which no std trait method is", node,
+                "a std trait keeps its own table path; typecheck must not route it through a trait default")
+            Some("")
+        }
     }
 }
 
@@ -7015,6 +7053,7 @@ type LowerArm {
     StdImplMethod
     ImplDecl
     ImplFallback
+    LeftOutDefault
     DerivedMethod
     ClosureCall
     FreeCall
@@ -7038,6 +7077,7 @@ fn lower_arm_name(arm: LowerArm) -> Str {
         LowerArm.StdImplMethod => "std impl method"
         LowerArm.ImplDecl => "method of the recorded impl"
         LowerArm.ImplFallback => "method with no impl"
+        LowerArm.LeftOutDefault => "trait default the impl leaves out"
         LowerArm.DerivedMethod => "method a derive made"
         LowerArm.ClosureCall => "call through a value"
         LowerArm.FreeCall => "fn call"
@@ -7063,6 +7103,7 @@ fn lower_arm_allows(arm: LowerArm, k: CallReach) -> Bool {
         LowerArm.StdImplMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound || k == CallReach.BuiltinRecvImpl || k == CallReach.BuiltinMethod
         LowerArm.ImplDecl => k == CallReach.Fn
         LowerArm.ImplFallback => k == CallReach.BuiltinMethod || k == CallReach.Fn || k == CallReach.Value
+        LowerArm.LeftOutDefault => k == CallReach.TraitImpl || k == CallReach.TraitBound
         // A derive answers a std trait method or a JSON trait's method as an impl would, dotted
         // or through a bound.
         LowerArm.DerivedMethod => k == CallReach.TraitImpl || k == CallReach.TraitBound
@@ -7228,6 +7269,14 @@ fn cc_impl_for(node: Int, recv_tid: Int, trait_name: Str) -> Int ! Diag.Report {
     }
     if clashes == 0 { return found }
     cc_impl_ambiguous(node, recv_tid, "the trait `{trait_name}`")
+}
+
+// A call to a trait's default body that the impl over the receiver leaves out, with no receiver
+// before the arguments: the instance mono registered for the call holds the body.
+fn cc_left_out_static_call(node: Int, decl: Int) -> Int ! Diag.Report {
+    let symbol = cc_call_symbol(node, decl, "")
+    if symbol == "" { return -1 }
+    cc_build_declared_call(node, symbol, NO_RECEIVER, decl)
 }
 
 // `c.into()` reads its target from the call node's own type, not from the receiver: the

@@ -551,6 +551,12 @@ that holds the method. It then builds, in the order typecheck resolves:
 | `Fn` | a nominal free fn named after the receiver's declared type | the call reaches that fn declaration |
 | `Value` | a struct field of a closure type, called as a method | the call runs the value the field holds |
 
+**`LeftOutDefault`.** Lowering takes this arm when the receiver's impl leaves
+out a method that the trait gives a body. The call runs that body's instance for
+the receiver. It allows `TraitImpl` (a dotted call on the type, or a static call
+through its concrete head) and `TraitBound` (a call through a bound, at an
+instance). A static call through a type parameter keeps `TparamCall`.
+
 **`DerivedMethod`.** Lowering takes this arm when the receiver type has no impl
 that holds the method and its declaration derives the trait the record names.
 It allows `TraitImpl` (a dotted or late-filled call on the type), `TraitBound`

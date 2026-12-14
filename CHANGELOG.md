@@ -2,6 +2,12 @@
 
 Single source of truth for release history. `blink llms` and `blink llms --full` both append this file after the reference text, and every release version is indexed as a topic (e.g. `blink llms --topic v0.36`). **Edit only here** — `llms.md` and `llms-full.md` hold only a `## Recent Changes` stub pointing at this file.
 
+## Changes (unreleased)
+
+### What's New
+
+- **An impl may leave out a trait method that has a default body (section 3.6).** The call runs the trait's body with `Self` set to the impl's type, through a method call, `Trait.m(x)`, `Trait.m` as a value, `T.m()` and a bound. Only a method with no default body is required (E0900). A caller is charged the effects of the default body it runs, not of the impl. A method call that two traits answer, where one or both leave the method out, gives E0522. The trace frame is `module.Trait.method`, with `module` the trait's module. The traits of the standard library keep their own path.
+
 ## Breaking Changes (v0.63.0)
 
 - **`tcp_listen(host, port)` listens on `host`, and a bad port is an error (section 4.4.6).** Before, the host was ignored: every call bound all interfaces, so `tcp_listen("127.0.0.1", p)` took connections from the network, and a port was cut to 16 bits, so `70000` listened on `4464`. Now the host is resolved to an IPv4 address and that address is bound. `"127.0.0.1"` takes loopback connections only, and `"0.0.0.0"` takes them on every interface. A host that does not resolve, and an empty host, are `Err(NetError.DnsFailure("DNS resolution failed for <host>"))`, as for `tcp_connect`; a port below 0 or above 65535 is `Err(NetError.BindError(..))`. A server that relied on the old behavior must say `"0.0.0.0"`. `std.http_server` passes `Server.host` to the same call, so `server_new("localhost", p)` now listens on loopback only. The built-in `net.listen(host, port)` calls the same function, so it also binds `host` now, and it returns a negative Int on failure (-2 when the host does not resolve).
