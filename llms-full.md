@@ -16,7 +16,7 @@ Tags: `latest`, `0.63`, `0.63.0` (semver). Image is `debian:bookworm-slim` with 
 
 ## Recent Changes
 
-See `CHANGELOG.md` (also printed by `blink llms --full`).
+Release history is not in this output. Run `blink llms --topic breaking` or `blink llms --topic new` to print it.
 
 **CRITICAL — Read before writing any Blink code:**
 - `fn` keyword, `{ }` braces, NO semicolons — newlines separate statements
