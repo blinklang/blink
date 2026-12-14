@@ -300,8 +300,8 @@ blink daemon stop               # Stop running daemon
 blink ast <file>                # Dump parsed AST as JSON
 
 # LLM reference
-blink llms                      # Print short language reference
-blink llms --full               # Print full language reference
+blink llms                      # Print the index: commands and topic names
+blink llms --full               # Print the core language reference
 blink llms --list               # List available topics
 blink llms --topic <name>       # Print a specific topic
 

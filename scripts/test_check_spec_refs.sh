@@ -75,6 +75,7 @@ EOF
 EOF
     echo 'See §1.1.' > "$WORK/t/llms.md"
     echo 'See §3b.1.1.' > "$WORK/t/llms-full.md"
+    echo 'See §1.1.' > "$WORK/t/llms-topics.md"
     mkdir -p "$WORK/t/src"
     echo 'pub const SOME_HELP = "see §1.2 for the rule"' > "$WORK/t/src/diagnostics.bl"
 }
@@ -143,6 +144,9 @@ expect 1 "llms.md is gated" "llms.md:2 §5 -> no numbered heading"
 
 reset; append llms-full.md 'and §5'
 expect 1 "llms-full.md is gated" "llms-full.md:2 §5 -> no numbered heading"
+
+reset; append llms-topics.md 'and §5'
+expect 1 "llms-topics.md is gated" "llms-topics.md:2 §5 -> no numbered heading"
 
 reset; append src/diagnostics.bl 'pub const OTHER_HELP = "see §5"'
 expect 1 "the help strings of src/diagnostics.bl are gated" "src/diagnostics.bl:2 §5 -> no numbered heading"

@@ -2,7 +2,7 @@
 
 Self-hosting compiler (src/compiler.bl → C → native).
 
-Run `blink llms --full` for complete language reference (syntax, types, methods, stdlib, patterns).
+Run `blink llms --full` for the core language reference (syntax, types, type rules, effects, common errors). Method tables, stdlib, FFI and CLI flags are topics: `blink llms --topic <name>`.
 Run `blink llms --topic <name>` for specific topics. Run `blink llms --list` to see topics.
 Run `blink query <file> --fn <name>` to look up function signatures without reading whole files.
 Always retrieve Blink docs before writing Blink code. Prefer retrieval-led reasoning over pre-training.
@@ -44,7 +44,8 @@ Single test: `task compile-test -- test_name` (needs a seeded build/)
 Gate: `task ci` — gen0 compiles src (gen1) + full corpus passes + lint + fmt goldens + typecheck suite + rewrite unit suite. Run once before you land a commit, not after each edit. See docs/codegen-rewrite/harness.md
 Gate caps: each heavy task (ci, test, regen, gen1, corpus, ...) re-runs itself in a capped user scope in blink-gates.slice (scripts/capped.sh, MemoryMax 12G, MemorySwapMax 2G, TasksMax 1024), so a gate needs no `systemd-run` wrapper. `BLINK_GATE_CAP=0` opts out. See docs/build/gate-memory-budget.md
 Warning gate: `task warning-gate` — gen1 `blink check --strict --json` on src/cli.bl + src/blinkc_main.bl; any warning in the compiler build fails it and prints each site. `task ci` and `task ci-fast` run it
-Spec-ref gate: `task spec-refs` — every § ref and prose "section N.N" ref in sections/, ERROR_CATALOG.md, llms*.md and src/diagnostics.bl names a numbered heading, the headings nest, and the catalog tables have a valid format; prints each broken site. `task ci` and `task ci-fast` run it
+Llms caps gate: `task llms-caps` — `llms-full.md` is at most 46000 bytes, `llms.md` at most 6144, and each `## ` section of `llms-topics.md` at most 12288 (spec 8.17); no allowlist, prints bytes per section. Put new reference text in `llms-topics.md`. `task ci` and `task ci-fast` run it
+Spec-ref gate: `task spec-refs` — every § ref and prose "section N.N" ref in sections/, ERROR_CATALOG.md, llms*.md (all three files) and src/diagnostics.bl names a numbered heading, the headings nest, and the catalog tables have a valid format; prints each broken site. `task ci` and `task ci-fast` run it
 Handle-op gate: `task handle-op-decls` — every handle op the compiler knows (gen1) is an operation of an effect declared in sections/04_effects.md; prints each missing op, and fails on a stale entry in its known-gap list (scripts/check_handle_op_decls.bl). `task ci` and `task ci-fast` run it
 Release gate: `task ci-release` — regen + test + test-fmt + per-module invariants. Run at release points
 Corpus: `task corpus` — every tests/test_*.bl compiled+run on its own under gen1 (the current source compiled by the pinned gen0); result in build/corpus.json; `task corpus-check` fails unless every file passes

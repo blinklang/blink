@@ -127,7 +127,7 @@ export TMPDIR="$scratch"
 # tests that hold the doc examples to what the compiler does.
 # The spec is not linked: it leads the compiler, so no test may hold the
 # compiler to its text.
-for d in tests src lib bootstrap scripts llms.md llms-full.md blink.toml audits.toml; do
+for d in tests src lib bootstrap scripts llms.md llms-full.md llms-topics.md blink.toml audits.toml; do
     [ -e "$root/$d" ] && ln -s "$root/$d" "$work/$d"
 done
 # src/cli.bl embeds ../build/gc_unity.c; corpus.sh generates it once.

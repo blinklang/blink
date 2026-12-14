@@ -86,23 +86,23 @@ Prepend a new section to `CHANGELOG.md` (at repo root). Format matches prior ent
 
 End every CHANGELOG heading for the release with `(vX.Y.Z)`. `task release` prints those sections as the GitHub release notes (`scripts/release_notes.sh`) and refuses to start when it finds none.
 
-`CHANGELOG.md` is the single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it. `llms.md` and `llms-full.md` hold only a `## Recent Changes` stub pointing here. **Do not edit the stub in `llms.md` / `llms-full.md`.**
+`CHANGELOG.md` is the single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it. `llms.md`, `llms-full.md` and `llms-topics.md` hold no release history, so do not copy any into them.
 
 Also bump the version in the header of `llms-full.md` (line 3, `**Compiler vX.Y.Z**`).
 
-Also bump the Docker tag list in `llms.md` and `llms-full.md` (the `Tags: \`latest\`, \`X.Y\`, \`X.Y.Z\`` line in the Install section).
+Also bump the Docker tag list in `llms.md` and `llms-topics.md` (the `Tags: \`latest\`, \`X.Y\`, \`X.Y.Z\`` line in the Install section).
 
-## Step 6: Refresh the full reference
+## Step 6: Refresh the reference
 
-In `llms-full.md`, check what changed since the last release tag (`git diff v<last>..HEAD -- <path>`):
-1. **Builtin functions** — `is_builtin_fn` and `get_builtin_fn_ret` in `src/typecheck.bl` against the Builtin Functions table.
-2. **Builtin namespaces** — `is_builtin_namespace` in `src/typecheck.bl` against Namespace Methods.
-3. **Methods** — `is_builtin_method` in `src/typecheck.bl`, and the sealed ops traits (`StrOps`, `BytesOps`, `StringBuildOps`) in `lib/std/traits.bl`, against the per-type method tables.
-4. **Stdlib** — `pub fn` in `lib/std/*.bl` against the Standard Library section.
-5. **CLI** — new flags and env vars (`src/cli.bl`, `build/gen1/bin/blink --help`) against Build & Run.
+The method tables, the builtin and namespace tables, the standard library, the CLI and the Docker tags are in `llms-topics.md`. The core `llms-full.md` holds syntax, types, rules and common errors. Check what changed since the last release tag (`git diff v<last>..HEAD -- <path>`):
+1. **Builtin functions** — `is_builtin_fn` and `get_builtin_fn_ret` in `src/typecheck.bl` against the Builtin Functions topic.
+2. **Builtin namespaces** — `is_builtin_namespace` in `src/typecheck.bl` against the Namespace Methods topic.
+3. **Methods** — `is_builtin_method` in `src/typecheck.bl`, and the sealed ops traits (`StrOps`, `BytesOps`, `StringBuildOps`) in `lib/std/traits.bl`, against the per-type method tables (the `* Methods` topics).
+4. **Stdlib** — `pub fn` in `lib/std/*.bl` against the Standard Library topic.
+5. **CLI** — new flags and env vars (`src/cli.bl`, `build/gen1/bin/blink --help`) against the Build & Run topic.
 6. **Diagnostics** — new codes in `ERROR_CATALOG.md` that a user can hit.
 
-Add what is missing. Remove what no longer exists. `src/codegen.bl` and `src/codegen_methods.bl` are gone since the codegen rewrite; do not look for `reg_fn`.
+Add what is missing. Remove what no longer exists. Keep each file under its size cap (`task llms-caps`, spec 8.17): put new method text in `llms-topics.md`, not in the core. `src/codegen.bl` and `src/codegen_methods.bl` are gone since the codegen rewrite; do not look for `reg_fn`.
 
 ## Step 7: Review CLAUDE.md
 
@@ -145,9 +145,10 @@ After the run is green, run `gh release view vX.Y.Z` and show the user the relea
 - [ ] VERSION bumped
 - [ ] `CHANGELOG.md` updated with new release section (the unreleased section folded in)
 - [ ] `llms-full.md` header `**Compiler vX.Y.Z**` bumped
-- [ ] Docker tag list bumped in `llms.md` and `llms-full.md`
-- [ ] `llms-full.md` builtins, namespaces and method tables match `src/typecheck.bl` and `lib/std/traits.bl`
-- [ ] `llms-full.md` stdlib docs match `lib/std/*.bl` pub functions
+- [ ] Docker tag list bumped in `llms.md` and `llms-topics.md`
+- [ ] `llms-topics.md` builtins, namespaces and method tables match `src/typecheck.bl` and `lib/std/traits.bl`
+- [ ] `llms-topics.md` stdlib docs match `lib/std/*.bl` pub functions
+- [ ] `task llms-caps` passes
 - [ ] New CLI flags, env vars and user diagnostics documented
 - [ ] CLAUDE.md paths and tasks current
 - [ ] No new br IDs in the pushed range

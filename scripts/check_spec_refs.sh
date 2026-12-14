@@ -51,7 +51,7 @@ if [ ! -f "${specs[0]}" ]; then
     echo "spec-refs: cannot read: no sections/*.md under $PWD" >&2
     exit 2
 fi
-gated=("${specs[@]}" ERROR_CATALOG.md llms.md llms-full.md src/diagnostics.bl)
+gated=("${specs[@]}" ERROR_CATALOG.md llms.md llms-full.md llms-topics.md src/diagnostics.bl)
 for f in "${gated[@]}"; do
     if [ ! -f "$f" ] || [ ! -r "$f" ]; then
         echo "spec-refs: cannot read $f" >&2

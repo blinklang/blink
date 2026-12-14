@@ -23,7 +23,7 @@ Read the output and note all available CLI commands and documentation topics.
 
 ### Step 2: Retrieve Language Reference
 
-Run `blink llms --full` to get the complete language reference. Read through it carefully — this is your primary source of truth for Blink syntax and semantics.
+Run `blink llms --full` to get the core language reference, and `blink llms --list` to list the topics (method tables, stdlib, FFI, CLI). Read through it carefully — this is your primary source of truth for Blink syntax and semantics.
 
 ### Step 3: Understand the Project
 
