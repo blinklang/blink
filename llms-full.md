@@ -1,6 +1,6 @@
 # Blink Language Reference
 
-> Blink is a statically-typed, effect-tracked language compiling to C. **Compiler v0.63.0**.
+> Blink is a statically-typed, effect-tracked language compiling to C. **Compiler v0.64.0**.
 
 **CRITICAL — Read before writing any Blink code:**
 - `fn` keyword, `{ }` braces, NO semicolons — newlines separate statements
