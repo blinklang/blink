@@ -4,6 +4,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Changes (unreleased)
 
+### Breaking Changes
+
+- **A trait method default body that touches module state, and whose row does not name `State`, is now UndeclaredModuleState (E0552) at the trait method (section 4.16.1).** Before, `trait Counted { fn count(self) -> Int { hits } }` with a module `let mut hits` passed `blink check`, so the row was false for each caller. Add `! State` (or `! State, _`) to the trait method row, or remove the access. The error is reported once, in the trait, for a `pub` or private trait and for an open or `final` default. This E0552 has no machine-applicable fix, so `blink fix` does not repair it.
+
 ### What's New
 
 - **An impl may leave out a trait method that has a default body (section 3.6).** The call runs the trait's body with `Self` set to the impl's type, through a method call, `Trait.m(x)`, `Trait.m` as a value, `T.m()` and a bound. Only a method with no default body is required (E0900). A caller is charged the effects of the default body it runs, not of the impl. A method call that two traits answer, where one or both leave the method out, gives E0522. The trace frame is `module.Trait.method`, with `module` the trait's module. The traits of the standard library keep their own path.

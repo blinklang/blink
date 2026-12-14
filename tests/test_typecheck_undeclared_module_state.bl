@@ -1,6 +1,6 @@
-// A pub fn or a method of a trait impl that touches module state declares `State`
-// in its row (UndeclaredModuleState, E0552, sections/04_effects.md §4.16.1). A private fn,
-// a closure, a test block, `main` and a trait default body need no row.
+// A pub fn, a method of a trait impl or a trait method with a default body that touches module
+// state declares `State` in its row (UndeclaredModuleState, E0552, sections/04_effects.md
+// §4.16.1). A private fn, a closure, a test block and `main` need no row.
 
 import std.fs
 import std.process
@@ -591,7 +591,32 @@ fn main() {
     lacks(out, HEAD, "the impl gets no second report for the same fault")
 }
 
-test "a trait default body that touches module state gets no error until the panel decides its rule" {
+test "a trait default body that touches module state is one error, at the method name" {
+    let out = state_check(#"let mut hits = 0
+
+trait Counted {
+    fn count(self) -> Int { hits }
+}
+
+type A { n: Int }
+
+impl Counted for A {}
+
+fn main() {
+    io.println("{A { n: 1 }.count()}")
+}
+"#, "state_default_body")
+    has(out, head("Counted.count", "build/state_default_body.bl:4:8"), "the error is at the trait")
+    has(out, "^^^^^ a trait method with a default body declares `State` in its row", "the label names the kind of fn")
+    has(out, "note: reads `hits` at build/state_default_body.bl:4:29", "the note names the touch")
+    has(out, "help: add `State` to the row: `fn count(self) -> Int ! State` (every call through `T: Counted` is then charged `State`)", "the first help gives the row")
+    has(out, "help: or remove the module-state access from the default body, or remove the default body and write `count` in each impl", "the second help gives the other repairs")
+    lacks(out, "fix:", "the writer picks the repair")
+    assert(out.split("error[").len() == 2, "the impl that keeps the default gets no error:\n{out}")
+    has(out, "exit=1", "the check fails")
+}
+
+test "a trait default body is checked when every impl overrides it, and when none exists" {
     let out = state_check(#"let mut count = 0
 
 pub trait Tick {
@@ -599,6 +624,10 @@ pub trait Tick {
         count = count + 1
         count
     }
+}
+
+trait Alone {
+    fn alone(self) -> Int { count }
 }
 
 pub type Clock { n: Int }
@@ -610,9 +639,215 @@ impl Tick for Clock {
 fn main() {
     let _ = Clock { n: 1 }.tick()
 }
-"#, "state_undeclared_default_body")
-    lacks(out, HEAD, "a default body is not a boundary fn here")
+"#, "state_default_body_overridden")
+    has(out, head("Tick.tick", "build/state_default_body_overridden.bl:4:8"), "a default in a pub trait")
+    has(out, "writes `count` at build/state_default_body_overridden.bl:5:9", "the note names the write")
+    has(out, "`fn tick(self) -> Int ! State` (", "a method of a pub trait takes no `pub`")
+    has(out, head("Alone.alone", "build/state_default_body_overridden.bl:11:8"), "a default in a private trait with no impl")
+    assert(out.split("error[").len() == 3, "one error for each default body:\n{out}")
+}
+
+test "a trait default body that touches module state through a call names the call" {
+    let out = state_check(#"let mut hits = 0
+
+fn bump() {
+    hits = hits + 1
+}
+
+trait Counted {
+    fn count(self) -> Int {
+        bump()
+        1
+    }
+}
+
+fn main() {}
+"#, "state_default_body_callee")
+    has(out, head("Counted.count", "build/state_default_body_callee.bl:8:8"), "the default reaches the state")
+    has(out, "note: writes `hits` at build/state_default_body_callee.bl:4:5, through the call to `bump` at build/state_default_body_callee.bl:9:9", "the note names the call")
+}
+
+test "a trait default body that calls a trait method whose row has State is an error" {
+    let out = state_check(#"trait Counted {
+    fn step(self) -> Int ! State
+    fn count(self) -> Int { self.step() }
+}
+
+fn main() {}
+"#, "state_default_body_self_call")
+    has(out, head("Counted.count", "build/state_default_body_self_call.bl:3:8"), "the callee row charges State")
+}
+
+test "a default body whose row has State passes, for an impl that keeps it and one that overrides it" {
+    let src = #"let mut hits = 0
+
+trait Good {
+    fn count(self) -> Int ! State { hits }
+}
+
+type A { n: Int }
+impl Good for A {}
+
+type B { n: Int }
+impl Good for B {
+    fn count(self) -> Int { self.n }
+}
+
+fn main() {
+    hits = 3
+    io.println("{A { n: 1 }.count()} {B { n: 7 }.count()}")
+}
+"#
+    let out = state_check(src, "state_default_body_declared")
+    lacks(out, "error[", "State is declared, and an empty row fits in it")
     has(out, "exit=0", "the program compiles")
+    let path = "build/state_default_body_declared_run.bl"
+    fs.write(path, src).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    let _ = fs.delete(path)
+    assert_eq(r.out.trim(), "3 7")
+}
+
+test "a trait method with no body is not checked" {
+    let out = state_check(#"let mut hits = 0
+
+trait Counted {
+    fn count(self) -> Int
+}
+
+fn main() {
+    hits = 1
+}
+"#, "state_required_method")
+    lacks(out, "error[", "a required method touches nothing")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "a final default body that touches module state is an error" {
+    let out = state_check(#"let mut hits = 0
+
+trait Counted {
+    final fn count(self) -> Int { hits }
+}
+
+fn main() {}
+"#, "state_default_body_final")
+    has(out, head("Counted.count", "build/state_default_body_final.bl:4:14"), "the span is the method name, not `final`")
+    has(out, "^^^^^ a trait method with a default body declares `State` in its row", "the carets cover the name")
+    has(out, "help: add `State` to the row: `final fn count(self) -> Int ! State` (", "the help keeps `final`")
+    has(out, "or remove `final` and the default body, and write `count` in each impl", "no impl can write a final method")
+}
+
+test "a default body under a row of `_` is E0552 and not E0500, and the help keeps `_`" {
+    let out = state_check(#"let mut hits = 0
+
+trait Hook {
+    fn bump(self) ! _ { hits = hits + 1 }
+}
+
+trait Tick {
+    fn tick(self) ! State, _ { hits = hits + 1 }
+}
+
+fn main() {}
+"#, "state_default_body_wild")
+    has(out, head("Hook.bump", "build/state_default_body_wild.bl:4:8"), "`_` holds no State in a default body")
+    has(out, "help: add `State` to the row: `fn bump(self) ! State, _` (every call through `T: Hook` is then charged `State`)", "the help keeps `_`")
+    lacks(out, "UndeclaredEffect", "State is never E0500")
+    assert(out.split("error[").len() == 2, "`! State, _` declares State:\n{out}")
+}
+
+test "the help of a default body gives the row when the signature is on more than one line" {
+    let out = state_check(#"let mut hits = 0
+
+trait Counted {
+    fn count(
+        self,
+        by: Int
+    ) -> Int {
+        hits + by
+    }
+    fn show(
+        self,
+        by: Int
+    ) ! IO.Print, _ {
+        io.println("{hits + by}")
+    }
+    fn none(
+        self
+    ) ! () {
+        hits = 0
+    }
+    fn adder(
+        self
+    ) -> fn(Int) -> Int {
+        let by = hits
+        fn(n: Int) -> Int { n + by }
+    }
+    fn scaler(
+        self
+    ) -> fn(
+        Int
+    ) -> Str {
+        let by = hits
+        fn(n: Int) -> Str { "{n * by}" }
+    }
+}
+
+fn main() {}
+"#, "state_default_body_lines")
+    has(out, "help: add `State` to the row: `-> (fn(Int) -> Str) ! State` (", "a fn type on more than one line is joined")
+    has(out, "help: add `State` to the row: `-> (fn(Int) -> Int) ! State` (", "a returned fn type takes parentheses")
+    has(out, "help: add `State` to the row: `! State` (", "a method with no row")
+    has(out, "help: add `State` to the row: `! State, IO.Print, _` (", "a method with a row")
+    assert(out.split("help: add `State` to the row: `! State` (").len() == 3, "an empty row is replaced:\n{out}")
+}
+
+test "the help of a default body in a generic trait names no bound without type arguments" {
+    let out = state_check(#"let mut hits = 0
+
+trait Conv[T] {
+    fn conv(self, x: T) -> Int { hits }
+}
+
+fn main() {}
+"#, "state_default_body_generic")
+    has(out, "`Conv.conv` touches module state but does not declare `State`", "the check reaches a generic trait")
+    has(out, "(every call through a bound on `Conv` is then charged `State`)", "the help")
+}
+
+test "a @pure default body that touches module state is E1307 alone" {
+    let out = state_check(#"let mut hits = 0
+
+trait Counted {
+    @pure
+    fn count(self) -> Int { hits }
+}
+
+fn main() {}
+"#, "state_default_body_pure")
+    has(out, "error[ImpureBodyForPureAnnotation]", "a @pure fn holds no State")
+    lacks(out, HEAD, "one fault, one error")
+}
+
+test "blink fix leaves a default body that touches module state as it is" {
+    let src = #"let mut hits = 0
+
+trait Counted {
+    fn count(self) -> Int { hits }
+}
+
+pub fn total() -> Int { hits }
+
+fn main() {}
+"#
+    let path = "build/state_default_body_fix.bl"
+    fs.write(path, src).unwrap()
+    let _ = process.run("build/blink", ["fix", path]).unwrap()
+    let after = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    // The edit to the pub fn proves that the fixer ran.
+    assert_eq(after, src.replace("pub fn total() -> Int \{", "pub fn total() -> Int ! State \{"))
 }
 
 test "the error gives the label, the note, the help and the fix" {

@@ -65444,7 +65444,7 @@ fn tc_er_check_impl_state(program: Int, assigns: Map[Int, List[Int]]) ! TypeChec
                     let t = tc_tm_walk_touch(w, assigns)
                     if t.name != "" || w.stated.len() > 0 {
                         let verb = if t.writes { "writes" } else { "reads" }
-                        let notes = if t.name != "" { ["{verb} the module `let mut` `{t.name}`"] } else { tc_er_impl_state_notes(m, assigns) }
+                        let notes = if t.name != "" { ["{verb} the module `let mut` `{t.name}`"] } else { tc_su_walk_notes(m, assigns) }
                         let tshown = "{node_name(tr)}.{node_name(m)}"
                         let mut rt_shown: List[Str] = []
                         for r in rt { rt_shown.push(tc_effect_spelling_at(r, m)) }
@@ -65463,20 +65463,20 @@ fn tc_er_check_impl_state(program: Int, assigns: Map[Int, List[Int]]) ! TypeChec
     }
 }
 
-// The notes of an impl method whose State comes from a callee row or a handler clause row, not
-// from a module binding.
-fn tc_er_impl_state_notes(m: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+// The notes for the module state `f` touches. State from a callee row or a handler clause row
+// gives a note too.
+fn tc_su_walk_notes(f: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let w = tc_tm_walk_new(true)
-    tc_tm_touch_fn(m, tc_no_binds, 0, w.seen, w.todo)
+    tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
     tc_tm_touch_drain(w, assigns)
     tc_su_notes(w.sites, w.withs)
 }
 
-// A boundary fn that touches module state declares State: each pub fn and each method of a
-// trait impl (§4.16.1). A pub method is the third kind, but the parser takes no method outside
-// a trait impl yet. A trait default body is not a boundary fn here: the panel has not said
-// whether it must declare State.
+// A boundary fn that touches module state declares State: each pub fn, each method of a trait
+// impl and each trait method with a default body (§4.16.1). A pub method is one more kind, but
+// the parser takes no method outside a trait impl yet.
 fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    tc_su_check_defaults(program, assigns)
     let fns = node_params(program)
     if fns != -1 {
         let mut i = 0
@@ -65515,40 +65515,103 @@ fn tc_su_check(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, 
     }
 }
 
+// The row of a trait method is a contract, so State is never added to it: each default body is
+// checked once, at the trait, whatever its impls write (§4.16.1).
+fn tc_su_check_defaults(program: Int, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
+    let traits = node_arms(program)
+    if traits == -1 { return }
+    let mut i = 0
+    while i < sublist_length(traits) {
+        let tr = sublist_get(traits, i)
+        let ms = node_methods(tr)
+        let mut j = 0
+        while ms != -1 && j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            if node_body(m) != -1 {
+                let notes = tc_su_undeclared_notes(m, assigns)
+                // No fix: a wider trait row charges every call through a bound, and to drop the
+                // default is as good a repair, so the writer picks.
+                if notes.len() > 0 {
+                    let _ = tc_su_report(m, "{node_name(tr)}.{node_name(m)}", "a trait method with a default body", tc_su_default_help(tr, m), notes)
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
 fn tc_su_check_fn(f: Int, shown: Str, kind: Str, assigns: Map[Int, List[Int]]) ! TypeCheck.Resolve, Diag.Report {
-    // A @pure fn that touches module state is E1307 already.
-    if node_kind(f) != NodeKind.FnDef || has_annotation(f, "pure") != 0 || tc_er_fn_row(f).contains("State") { return }
-    let w = tc_tm_walk_new(true)
-    tc_tm_touch_fn(f, tc_no_binds, 0, w.seen, w.todo)
-    tc_tm_touch_drain(w, assigns)
-    let notes = tc_su_notes(w.sites, w.withs)
+    let notes = tc_su_undeclared_notes(f, assigns)
     if notes.len() == 0 { return }
-    let name_col = tc_clause_name_col(f)
-    let col = if name_col > 0 { name_col } else { node_col(f) }
     let fix = tc_su_fix(f)
-    let before = diag_entry_count()
-    diag_error_span_label_at_notes("UndeclaredModuleState", UNDECLARED_MODULE_STATE,
-        "`{shown}` touches module state but does not declare `State`", f, node_line(f), col,
-        col + node_name(f).byte_len(), "{kind} declares `State` in its row", tc_su_help(f, fix), notes)
-    if diag_entry_count() > before {
+    if tc_su_report(f, shown, kind, tc_su_help(f, fix), notes) {
         diag_set_last_fix_at("add `State` to the row", fix.text, fix.line, fix.col, fix.end_line, fix.end_col)
     }
 }
 
-// The signature of `f` with the fix applied, when the signature and the edit sit on one line.
+// The notes for the module state `f` touches, or none when its row has State.
+fn tc_su_undeclared_notes(f: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    // A @pure fn that touches module state is E1307 already.
+    if node_kind(f) != NodeKind.FnDef || has_annotation(f, "pure") != 0 || tc_er_fn_row(f).contains("State") { return [] }
+    tc_su_walk_notes(f, assigns)
+}
+
+// Reports E0552 at the name of `f`. Returns whether it made a new entry.
+fn tc_su_report(f: Int, shown: Str, kind: Str, help: Str, notes: List[Str]) -> Bool ! Diag.Report {
+    let name_col = tc_clause_name_col(f)
+    let col = if name_col > 0 { name_col } else { node_col(f) }
+    let before = diag_entry_count()
+    diag_error_span_label_at_notes("UndeclaredModuleState", UNDECLARED_MODULE_STATE,
+        "`{shown}` touches module state but does not declare `State`", f, node_line(f), col,
+        col + node_name(f).byte_len(), "{kind} declares `State` in its row", help, notes)
+    diag_entry_count() > before
+}
+
+// The help lines for the default body of `m` in trait `tr`.
+fn tc_su_default_help(tr: Int, m: Int) -> Str ! State {
+    let fix = tc_su_fix(m)
+    let sig = tc_su_signature(m, fix)
+    let row = if sig != "" { sig } else { tc_su_row(m, fix) }
+    // An impl may not write a `final` method, so the seal goes with the body.
+    let drop = if fn_def_is_final(m) { "remove `final` and the default body, and" } else { "remove the default body and" }
+    // A bound on a generic trait needs type arguments, which the trait does not give.
+    let bound = if node_type_params(tr) == -1 { "`T: {node_name(tr)}`" } else { "a bound on `{node_name(tr)}`" }
+    "add `State` to the row: `{row}` (every call through {bound} is then charged `State`)\nor remove the module-state access from the default body, or {drop} write `{node_name(m)}` in each impl"
+}
+
+// The row of `f` with the fix applied, on one line. A bare fn type that the method returns comes
+// with it, because the fix puts that type in parentheses.
+fn tc_su_row(f: Int, fix: SuFix) -> Str {
+    let effs = tc_er_fn_row(f)
+    if effs.is_empty() {
+        let mut parts: List[Str] = []
+        for l in fix.text.split("\n") { parts.push(l.trim()) }
+        let row = parts.join(" ").replace("( ", "(").replace(" )", ")").trim()
+        return if row.starts_with("!") { row } else { "-> {row}" }
+    }
+    let mut names = ["State"]
+    for e in effs { names.push(tc_effect_spelling_at(e, f)) }
+    "! {names.join(", ")}"
+}
+
 fn tc_su_help(f: Int, fix: SuFix) -> Str ! State {
+    let sig = tc_su_signature(f, fix)
+    if sig == "" { "add `State` to the row" } else { "add `State` to the row: `{sig}`" }
+}
+
+// The signature of `f` with the fix applied, or "" when the signature and the edit do not sit
+// on one line.
+fn tc_su_signature(f: Int, fix: SuFix) -> Str ! State {
     let line = node_line(f)
     let b = node_body(f)
-    if b == -1 || node_line(b) != line || fix.line != line || fix.end_line != line {
-        return "add `State` to the row"
-    }
+    if b == -1 || node_line(b) != line || fix.line != line || fix.end_line != line { return "" }
     let file = diag_file_for_node(f)
     let head = tc_source_text(file, line, node_col(f), line, fix.col)
     let tail = tc_source_text(file, line, fix.end_col, line, node_col(b))
     // The signature starts at `fn`: the line may hold an annotation or an impl head before it.
     let vis = if node_is_pub(f) != 0 { "pub " } else { "" }
-    let sig = "{vis}{head}{fix.text}{tail}".trim()
-    "add `State` to the row: `{sig}`"
+    "{vis}{head}{fix.text}{tail}".trim()
 }
 
 // The edit that adds State to the row of `f`: the text from line:col to end_line:end_col, empty
