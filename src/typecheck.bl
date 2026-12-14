@@ -54,7 +54,7 @@ import diagnostics.{
     COALESCE_REQUIRES_OPT, MISSING_KEYWORD_ARG, INVALID_KEYWORD_ARG,
     FFI_SCOPE_NOT_WITH_RESOURCE, RAW_BYPASSES_PARAM, RAW_OUTSIDE_TEMPLATE, TEMPLATE_HOLE_TYPE,
     PTR_OUTSIDE_FFI, FFI_STRUCT_GC_FIELD, BUF_OUTSIDE_FFI_SURFACE, BYTES_GROW_IN_WITH_PTR,
-    MISSING_CANONICAL_HEADER, ZERO_ARG_PURE_FOREIGN, FOREIGN_ROW_NAMES_ROUTING_EFFECT,
+    MISSING_CANONICAL_HEADER, ZERO_ARG_PURE_FOREIGN, FOREIGN_ROW_NAMES_ROUTING_EFFECT, MODULE_LET_MUT_NEVER_WRITTEN, diag_warn_span_label_from_at_notes,
     PINNED_BYTES_ESCAPE, BYTES_PTR_CAST_FORBIDDEN,
     FFI_OFFSET_ON_SINGLETON, FFI_OFFSET_UNKNOWN_STRIDE, VOID_POINTEE_ACCESS, VOID_OUTSIDE_PTR, WITH_ITEM_NOT_A_HANDLER, EFFECT_HANDLE_COLLISION, INSUFFICIENT_HANDLER_COVERAGE,
     TRAIT_CONTRACT_900, TRAIT_CONTRACT_901, TRAIT_CONTRACT_902,
@@ -66088,6 +66088,193 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
         }
     }
     tc_fr_check_flows(program, msg_ran, assigns, hook)
+    tc_warn_module_mut_never_written(program)
+}
+
+// W0552 (sections/04_effects.md §4.16.2): a module `let mut` that no code writes gives `State` to
+// each of its readers for no reason. The fix drops the `mut`, so what may be a write counts as
+// one: a call through a fn value may take its argument as a `mut` parameter. Runs only on a
+// program with no error. `pub let mut` is E1013's to report, and code this program does not hold
+// may write it.
+fn tc_warn_module_mut_never_written(program: Int) ! TypeCheck.Resolve, Diag.Report {
+    let lets = node_stmts(program)
+    if lets == -1 || diag_count > 0 { return }
+    let writes = tc_module_mut_writes()
+    let mut i = 0
+    while i < sublist_length(lets) {
+        let l = sublist_get(lets, i)
+        i = i + 1
+        if node_kind(l) != NodeKind.LetBinding || node_is_mut(l) == 0 || node_is_pub(l) != 0 || node_elements(l) != -1 { continue }
+        if !tc_module_let_is_written(l, writes) { tc_report_module_mut_never_written(l) }
+    }
+}
+
+fn tc_report_module_mut_never_written(l: Int) ! Diag.Report {
+    let name = node_name(l)
+    let line = node_line(l)
+    let col = node_binder_col(l)
+    // The line to write is shown only when the source gives all of it.
+    let mut to_write = ""
+    let mut edit_ok = false
+    let text = diag_source_line(diag_file_for_node(l), line)
+    if col > node_col(l) && col - 1 <= text.byte_len() {
+        edit_ok = text.byte_slice(node_col(l) - 1, col - 1).replace("\t", " ").split(" ").filter(fn(w) { w != "" }).join(" ") == "let mut"
+        let value = tc_written_operand(node_value(l))
+        if edit_ok && value.text != "" && value.end_line == line { to_write = ": `let {text.byte_slice(col - 1, value.end_col - 1)}`" }
+    }
+    let before = diag_entry_count()
+    diag_warn_span_label_from_at_notes("ModuleLetMutNeverWritten", MODULE_LET_MUT_NEVER_WRITTEN,
+        "module-level `let mut` `{name}` is never written", l, col, col + name.byte_len(),
+        "no code in this module writes `{name}`", "declare it with `let`{to_write}",
+        ["each function that reads `{name}` has `State` in its row"])
+    if edit_ok && diag_entry_count() > before {
+        diag_set_last_fix_at("remove `mut`", "let ", line, node_col(l), line, col)
+    }
+}
+
+// What some code of the program writes: the module `let` declarations, and the names that reach
+// no declaration. The body of an `@ffi fn` and an imported module's test block are not checked,
+// so a name in one is known only by its spelling.
+type ModuleWrites {
+    decls: Set[Int]
+    unresolved: List[Int]
+}
+
+fn tc_module_let_is_written(l: Int, writes: ModuleWrites) -> Bool {
+    if writes.decls.contains(l) { return true }
+    for n in writes.unresolved {
+        if node_name(n) == node_name(l) && diag_file_for_node(n) == diag_file_for_node(l) { return true }
+    }
+    false
+}
+
+fn tc_module_mut_writes() -> ModuleWrites ! TypeCheck.Resolve, Diag.Report {
+    let mut written = ModuleWrites { decls: Set(), unresolved: [] }
+    let ranges = parser_live_ranges()
+    let mut r = 0
+    while r + 1 < ranges.len() {
+        let mut id = ranges.get(r).unwrap()
+        while id < ranges.get(r + 1).unwrap() {
+            let k = node_kind(id)
+            if k == NodeKind.Assignment || k == NodeKind.CompoundAssign {
+                tc_note_module_write(node_target(id), written)
+            } else if k == NodeKind.Call || k == NodeKind.MethodCall {
+                tc_note_call_writes(id, written)
+            } else if k == NodeKind.WithBlock {
+                tc_note_with_writes(id, written)
+            } else if k == NodeKind.LetBinding && node_is_mut(id) != 0 && tc_shares_cells(node_value(id)) {
+                // `let mut b = a` shares the collections of `a`, so a write to `b` changes `a`
+                // (§3.6 *Shared cells*).
+                tc_note_module_write(node_value(id), written)
+            }
+            id = id + 1
+        }
+        r = r + 2
+    }
+    written
+}
+
+// Whether a copy of `v` can share a collection with it: a number, a Bool and a Str cannot.
+fn tc_shares_cells(v: Int) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    !tc_is_builtin_scalar(t) && tc_tid_kind(t) != TyKind.Str
+}
+
+// Adds the module `let` that `place` starts at, or each one that a branch of it starts at.
+fn tc_note_module_write(place: Int, mut written: ModuleWrites) {
+    let mut root = if place >= 0 && node_kind(place) == NodeKind.NamedArg { node_value(place) } else { place }
+    while root >= 0 {
+        let decl = match tc_module_global_decl(root) {
+            Some(d) => d
+            None => tc_global_decl_node(root)
+        }
+        if decl >= 0 {
+            written.decls.insert(decl)
+            return
+        }
+        let k = node_kind(root)
+        if k == NodeKind.FieldAccess || k == NodeKind.IndexExpr {
+            root = node_obj(root)
+            continue
+        }
+        if k == NodeKind.Ident && tc_ident_binder_node(root) < 0 { written.unresolved.push(root) }
+        if k == NodeKind.UnaryOp && node_op(root) == "?" { tc_note_module_write(node_left(root), written) }
+        if k == NodeKind.BinOp && node_op(root) == "??" {
+            tc_note_module_write(node_left(root), written)
+            tc_note_module_write(node_right(root), written)
+        }
+        if k == NodeKind.Block { tc_note_module_write(tc_arm_tail_value_node(root), written) }
+        if k == NodeKind.WithBlock || k == NodeKind.AsyncScope { tc_note_module_write(tc_arm_tail_value_node(node_body(root)), written) }
+        if k == NodeKind.IfExpr {
+            tc_note_module_write(tc_arm_tail_value_node(node_then_body(root)), written)
+            tc_note_module_write(tc_arm_tail_value_node(node_else_body(root)), written)
+        }
+        if k == NodeKind.MatchExpr && node_arms(root) != -1 {
+            let mut i = 0
+            while i < sublist_length(node_arms(root)) {
+                tc_note_module_write(tc_arm_tail_value_node(node_body(sublist_get(node_arms(root), i))), written)
+                i = i + 1
+            }
+        }
+        return
+    }
+}
+
+// In code the check did not read, a call may write its receiver and each argument.
+fn tc_note_call_writes(call: Int, mut written: ModuleWrites) ! TypeCheck.Resolve {
+    let decl = tc_call_decl_node(call)
+    let method = node_kind(call) == NodeKind.MethodCall
+    let unread = decl < 0 && tc_tid_is_no_info(tc_lookup_node_tid(call)) != 0
+    if method && (unread || tc_tm_call_writes_receiver(call, decl)) { tc_note_module_write(node_obj(call), written) }
+    let args = node_args(call)
+    if args == -1 { return }
+    let through_value = unread || tc_call_is_through_value(call) || (decl >= 0 && node_kind(decl) == NodeKind.LetBinding) || (decl < 0 && !method && tc_tid_kind(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_left(call))))) == TyKind.Fn)
+    let params = if decl >= 0 { node_params(decl) } else { -1 }
+    let has_self = method && params != -1 && sublist_length(params) > 0 && node_name(sublist_get(params, 0)) == "self"
+    // `Trait.m(x, a)` gives `self` as its first argument, and its receiver has no value type. A
+    // receiver of unknown type has none either, so then an argument may fill either parameter.
+    let self_given = has_self && tc_tid_is_no_info(tc_lookup_node_tid(node_obj(call))) != 0
+    let mut i = 0
+    while i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let mut writes = through_value || tc_arg_fills_mut_param(arg, if has_self { i + 1 } else { i }, params)
+        if self_given { writes = writes || (i == 0 && tc_decl_has_mut_self(decl)) || tc_arg_fills_mut_param(arg, i, params) }
+        if writes { tc_note_module_write(arg, written) }
+        i = i + 1
+    }
+}
+
+// Whether `arg` fills a `mut` parameter: the one it names, else the one at index `at`.
+fn tc_arg_fills_mut_param(arg: Int, at: Int, params: Int) -> Bool {
+    if params == -1 { return false }
+    let n = sublist_length(params)
+    if node_kind(arg) == NodeKind.NamedArg {
+        let mut p = 0
+        while p < n {
+            if node_name(sublist_get(params, p)) == node_name(arg) { return node_is_mut(sublist_get(params, p)) != 0 }
+            p = p + 1
+        }
+        return false
+    }
+    at < n && node_is_mut(sublist_get(params, at)) != 0
+}
+
+// A `with` item runs its `enter` and `exit`, or its `close`, and one that takes `mut self` may
+// change the item.
+fn tc_note_with_writes(block: Int, mut written: ModuleWrites) ! TypeCheck.Resolve, Diag.Report {
+    let items = node_handlers(block)
+    if items == -1 { return }
+    let mut i = 0
+    while i < sublist_length(items) {
+        let v = tc_with_item_value(sublist_get(items, i))
+        let im = tc_er_scoped_impl(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v))))
+        if im >= 0 {
+            for m in tc_tm_with_methods(im) {
+                if tc_decl_has_mut_self(m) { tc_note_module_write(v, written) }
+            }
+        }
+        i = i + 1
+    }
 }
 
 // ── Rows of fn types (§4.15.1) ───────────────────────────────────────

@@ -1,0 +1,449 @@
+// A module-level `let mut` that no code of its module writes is ModuleLetMutNeverWritten (W0552,
+// sections/04_effects.md §4.16.2). Its machine fix is `let`, so a binding that something may
+// write gets no warning.
+
+import std.fs
+import std.process
+import compile_test_helpers
+
+let HEAD = "warning[ModuleLetMutNeverWritten]: module-level `let mut` "
+
+fn check_out(source: Str, tag: Str) -> Str ! FS.Write, FS.Delete, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, source).unwrap()
+    let r = process.run("sh", ["-c", "build/blink check {path} 2>&1; echo exit=$?"]).unwrap()
+    let _ = fs.delete(path)
+    r.out
+}
+
+fn has(out: Str, needle: Str, label: Str) {
+    assert(out.contains(needle), "{label}: want `{needle}` in:\n{out}")
+}
+
+fn is_silent(source: Str, tag: Str, label: Str) ! FS.Write, FS.Delete, Process.Spawn {
+    let out = check_out(source, tag)
+    assert(!out.contains("ModuleLetMutNeverWritten"), "{label}: want no W0552 in:\n{out}")
+    has(out, "exit=0", "{label}: the probe is a valid program")
+}
+
+test "a module let mut that is only read gets the warning the spec shows" {
+    let out = check_out(#"fn load_limit() -> Int { 10 }
+
+let mut limit = 10
+
+fn main() {
+    io.println("{limit + load_limit()}")
+}
+"#, "w0552_read_only")
+    has(out, HEAD.concat("`limit` is never written\n  --> build/w0552_read_only.bl:3:9"), "the head names the binding and its name is the span")
+    has(out, "^^^^^ no code in this module writes `limit`", "the label says why")
+    has(out, "note: each function that reads `limit` has `State` in its row", "the note says what it costs")
+    has(out, "help: declare it with `let`: `let limit = 10`", "the help shows the line to write")
+    has(out, "exit=0", "a warning does not fail the check")
+}
+
+test "a binding that nothing names gets the warning too" {
+    let out = check_out("let mut idle: List[Int] = []\n\nfn main() \{}\n", "w0552_unused")
+    has(out, HEAD.concat("`idle` is never written"), "a binding with no reader has no writer")
+    has(out, "`let idle: List[Int] = []`", "the help keeps the type")
+}
+
+test "an assignment, a compound assignment and a field write are writes" {
+    is_silent(#"type Box { n: Int }
+
+let mut a = 0
+let mut b = 0
+let mut c = Box { n: 1 }
+
+fn main() {
+    a = 1
+    b += 1
+    c.n = 2
+    io.println("{a} {b} {c.n}")
+}
+"#, "w0552_assigned", "each place root")
+}
+
+test "a call of a mutating method is a write, on the binding and on a field of it" {
+    is_silent(#"type Box { xs: List[Int] }
+
+trait Grow {
+    fn grow(mut self)
+}
+
+impl Grow for Box {
+    fn grow(mut self) { self.xs.push(1) }
+}
+
+let mut xs: List[Int] = []
+let mut m: Map[Str, Int] = Map()
+let mut buf = StringBuilder.new()
+let mut inner = Box { xs: [] }
+let mut user = Box { xs: [] }
+
+fn main() {
+    xs.push(1)
+    m.insert("a", 1)
+    buf.write("x")
+    inner.xs.push(1)
+    user.grow()
+    io.println("{xs.len()} {m.len()} {inner.xs.len()} {user.xs.len()} {buf.to_str()}")
+}
+"#, "w0552_methods", "each receiver")
+}
+
+test "a binding passed to a mut parameter is written, by position and through a fn value" {
+    is_silent(#"let mut xs: List[Int] = []
+let mut ys: List[Int] = []
+
+fn fill(n: Int, mut l: List[Int]) { l.push(n) }
+
+fn main() {
+    fill(1, xs)
+    let f = fill
+    f(1, ys)
+    io.println("{xs.len()} {ys.len()}")
+}
+"#, "w0552_mut_param", "each argument")
+}
+
+test "a binding passed to a plain parameter is only read" {
+    let out = check_out(#"let mut xs: List[Int] = [1]
+let mut ys: List[Int] = []
+
+fn add(mut to: List[Int], from: List[Int]) {
+    for x in from { to.push(x) }
+}
+
+fn main() {
+    add(ys, xs)
+    io.println("{ys.len()}")
+}
+"#, "w0552_plain_param")
+    has(out, HEAD.concat("`xs` is never written"), "the argument of the plain parameter")
+    assert(!out.contains("`ys` is never written"), "the argument of the mut parameter is written:\n{out}")
+}
+
+test "a write in a test block, a closure, an impl method or a trait default body counts" {
+    is_silent(#"let mut a = 0
+let mut b = 0
+let mut c = 0
+let mut d = 0
+
+type One { n: Int }
+
+trait Bump {
+    fn bump(self) ! State
+    fn twice(self) ! State { d = 2 }
+}
+
+impl Bump for One {
+    fn bump(self) ! State { c = 1 }
+}
+
+test "sets a" {
+    a = 1
+    assert_eq(a, 1)
+}
+
+fn main() {
+    let set = fn() { b = 1 }
+    set()
+    One { n: 1 }.bump()
+    One { n: 1 }.twice()
+    io.println("{a} {b} {c} {d}")
+}
+"#, "w0552_bodies", "each body")
+}
+
+test "a write to a local that shadows the binding is no write of the binding" {
+    let out = check_out(#"let mut count = 0
+
+fn local() -> Int {
+    let mut count = 1
+    count = 2
+    count
+}
+
+fn main() {
+    io.println("{count} {local()}")
+}
+"#, "w0552_shadow")
+    has(out, HEAD.concat("`count` is never written"), "the local took the write")
+}
+
+test "the help shows the value with no trailing comment, and no line to write for a value of many lines" {
+    let out = check_out(#"let mut   port = 80 // the default
+let mut url = "http://x" // a string with //
+let mut sum = (1 + 2)
+let mut many = [
+    1,
+    2,
+]
+
+fn main() {
+    io.println("{port} {url} {sum} {many.len()}")
+}
+"#, "w0552_help")
+    has(out, "`let port = 80`", "the comment is cut")
+    has(out, "`let url = \"http://x\"`", "a string is kept whole")
+    has(out, "`let sum = (1 + 2)`", "the closing parenthesis is kept")
+    has(out, "help: declare it with `let`\n", "a long value is not shown")
+}
+
+test "blink fix writes let, and the program then passes with no warning" {
+    let path = "build/w0552_fix.bl"
+    fs.write(path, "let mut   port = 80 // the default\nlet mut many = [\n    1,\n]\n\nfn main() \{\n    io.println(\"\{port} \{many.len()}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink fix {path} 2>&1; build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let fixed = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    has(fixed, "let port = 80 // the default\nlet many = [\n    1,\n]\n", "only `mut` and its space go")
+    has(r.out, "exit=0", "the fixed program is clean")
+}
+
+test "an argument to a fn value in a field or a list, a keyword parameter and a bound's method is a write" {
+    is_silent(#"type Holder { f: fn(List[Int]) }
+type Item { n: Int }
+
+trait Fill {
+    fn fill(self, mut to: List[Int])
+}
+
+impl Fill for Item {
+    fn fill(self, mut to: List[Int]) { to.push(self.n) }
+}
+
+let mut in_field: List[Int] = []
+let mut in_list: List[Int] = []
+let mut keyword: List[Int] = []
+let mut bound: List[Int] = []
+let mut generic: List[Int] = []
+
+fn one(mut to: List[Int]) { to.push(1) }
+fn kw(n: Int, -- mut to: List[Int]) { to.push(n) }
+fn add[A](mut to: List[A], a: A) { to.push(a) }
+fn via[F: Fill](f: F) ! State { f.fill(bound) }
+
+fn main() ! State {
+    let h = Holder { f: one }
+    (h.f)(in_field)
+    let fs = [one]
+    (fs.get(0).unwrap())(in_list)
+    kw(1, to: keyword)
+    via(Item { n: 2 })
+    add(generic, 1)
+    io.println("{in_field.len()} {in_list.len()} {keyword.len()} {bound.len()} {generic.len()}")
+}
+"#, "w0552_args", "each argument")
+}
+
+test "a with item whose enter or exit takes mut self is written" {
+    is_silent(#"type Res { xs: List[Int] }
+
+impl Closeable for Res {
+    fn close(mut self) { self.xs.push(1) }
+}
+
+let mut res = Res { xs: [] }
+
+fn main() ! State {
+    with res as r {
+        io.println("{r.xs.len()}")
+    }
+}
+"#, "w0552_with", "the item")
+}
+
+test "[lints] sets the level, by code and by name" {
+    let src = "let mut limit = 10\n\nfn main() \{\n    io.println(\"\{limit}\")\n}\n"
+    let by_code = compile_test_helpers.compile_pkg_and_capture(src, "W0552 = \"error\"", "w0552_lint_error")
+    has(by_code, "\"severity\":\"error\",\"name\":\"ModuleLetMutNeverWritten\"", "an error by code")
+    let off = compile_test_helpers.compile_pkg_and_capture(src, "ModuleLetMutNeverWritten = \"off\"", "w0552_lint_off")
+    assert(!off.contains("ModuleLetMutNeverWritten"), "off by name:\n{off}")
+}
+
+test "a call through the trait's name writes the self and the mut argument it is given" {
+    is_silent(#"type Box { xs: List[Int] }
+
+trait Grow {
+    fn grow(mut self)
+    fn fill(self, mut to: List[Int])
+}
+
+impl Grow for Box {
+    fn grow(mut self) { self.xs.push(1) }
+    fn fill(self, mut to: List[Int]) { to.push(self.xs.len()) }
+}
+
+let mut grown = Box { xs: [] }
+let mut filled: List[Int] = []
+
+fn main() ! State {
+    Grow.grow(grown)
+    Grow.fill(Box { xs: [] }, filled)
+    io.println("{grown.xs.len()} {filled.len()}")
+}
+"#, "w0552_trait_call", "each argument")
+}
+
+test "an argument of a method is matched past self, so a plain parameter beside a mut one is no write" {
+    let out = check_out(#"type Item { n: Int }
+
+trait Copy2 {
+    fn copy(self, mut to: List[Int], from: List[Int])
+}
+
+impl Copy2 for Item {
+    fn copy(self, mut to: List[Int], from: List[Int]) {
+        for x in from { to.push(x + self.n) }
+    }
+}
+
+let mut dest: List[Int] = []
+let mut source = [1, 2]
+
+fn main() ! State {
+    Item { n: 1 }.copy(dest, source)
+    io.println("{dest.len()}")
+}
+"#, "w0552_method_args")
+    has(out, HEAD.concat("`source` is never written"), "the plain parameter")
+    assert(!out.contains("`dest` is never written"), "the mut parameter:\n{out}")
+}
+
+test "a write through a parameter, a returned fn, an inherited default body and a branch argument counts" {
+    is_silent(#"type Box { xs: List[Int] }
+
+trait Grow {
+    fn items(self) -> List[Int]
+    fn grow(mut self) { self.items().push(1) }
+}
+
+impl Grow for Box {
+    fn items(self) -> List[Int] { self.xs }
+}
+
+let mut by_param: List[Int] = []
+let mut by_return: List[Int] = []
+let mut by_default = Box { xs: [] }
+let mut by_branch: List[Int] = []
+let mut by_arm: List[Int] = []
+
+fn one(mut to: List[Int]) { to.push(1) }
+fn pick() -> fn(List[Int]) { one }
+fn run(f: fn(List[Int])) ! State { f(by_param) }
+
+fn main() ! State {
+    run(one)
+    pick()(by_return)
+    by_default.grow()
+    one(if by_return.len() > 0 { by_branch } else { [] })
+    one(match by_return.len() {
+        0 => []
+        _ => by_arm
+    })
+    io.println("{by_param.len()} {by_default.xs.len()} {by_branch.len()} {by_arm.len()}")
+}
+"#, "w0552_callees", "each argument")
+}
+
+test "a write in the body of a foreign fn, which the check does not read, counts" {
+    is_silent(#"let mut seen = 0
+
+@ffi("abs")
+fn c_abs(n: Int) -> Int ! () { seen = n }
+
+fn main() ! State {
+    io.println("{seen}")
+}
+"#, "w0552_foreign", "the assigned name")
+}
+
+// Checks `main`, which imports `state`, in a package of its own, then the fix on the same entry.
+fn check_two(state: Str, tag: Str) -> Str ! FS.Write, FS.Read, Process.Spawn {
+    let dir = "build/{tag}"
+    let _ = process.run("mkdir", ["-p", "{dir}/src"]).unwrap()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/state.bl", state).unwrap()
+    fs.write("{dir}/src/main.bl", "import state\n\nfn main() ! State \{\n    io.println(\"\{state.get()}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "b=$PWD/build/blink; cd {dir}; $b check src/main.bl 2>&1; echo exit=$?; rm -rf ../{tag}"]).unwrap()
+    r.out
+}
+
+test "a check of the importer sees the writes in the imported module's test blocks" {
+    let out = check_two(#"let mut assigned = 1
+let mut pushed: List[Int] = []
+let mut filled: List[Int] = []
+let mut idle = 1
+
+fn fill(mut to: List[Int]) { to.push(1) }
+
+pub fn get() -> Int ! State { assigned + pushed.len() + filled.len() + idle }
+
+test "writes" {
+    assigned = 2
+    pushed.push(1)
+    fill(filled)
+    assert_eq(get(), 5)
+}
+"#, "w0552_imported")
+    has(out, HEAD.concat("`idle` is never written\n  --> src/state.bl:4:9"), "the imported module's own binding")
+    has(out, "exit=0", "the package is valid")
+    for name in ["assigned", "pushed", "filled"] {
+        assert(!out.contains("`{name}` is never written"), "a test block writes `{name}`:\n{out}")
+    }
+}
+
+test "a write through `??`, `?`, a `with` block or a scope counts" {
+    is_silent(#"type Box { xs: List[Int] }
+
+impl Closeable for Box {
+    fn close(self) {}
+}
+
+let mut by_default: List[Int] = []
+let mut by_argument: List[Int] = []
+let mut by_question: Option[List[Int]] = Some([])
+let mut by_with: List[Int] = []
+let mut by_scope: List[Int] = []
+
+fn fill(mut to: List[Int]) { to.push(1) }
+
+fn question() -> Option[Int] ! State {
+    fill(by_question?)
+    Some(1)
+}
+
+fn main() ! State, Async {
+    let none: Option[List[Int]] = None
+    (none ?? by_default).push(1)
+    fill(none ?? by_argument)
+    let _ = question()
+    fill(with Box { xs: [] } as _b { by_with })
+    fill(async.scope { by_scope })
+    io.println("{by_default.len()} {by_argument.len()} {by_with.len()} {by_scope.len()}")
+}
+"#, "w0552_steps", "the binding each step gives")
+}
+
+test "a `let mut` that shares a module collection counts as a write, and a copy of a scalar does not" {
+    let out = check_out(#"let mut shared: List[Int] = []
+let mut start = 3
+
+fn main() ! State {
+    let mut also = shared
+    also.push(1)
+    let mut n = start
+    n = n + 1
+    io.println("{shared.len()} {n}")
+}
+"#, "w0552_alias")
+    assert(!out.contains("`shared` is never written"), "a push to `also` changes `shared`:\n{out}")
+    has(out, HEAD.concat("`start` is never written"), "`n` is a copy")
+}
+
+test "a value of more than one line is not in the help, and a tab after `mut` is dropped with it" {
+    let out = check_out("let mut table: List[Int] = [\n    1,\n]\nlet mut\tlimit = 10\n\nfn main() ! State \{\n    io.println(\"\{table.len()} \{limit}\")\n}\n", "w0552_lines")
+    has(out, "help: declare it with `let`\n", "the first line of `table` is not a whole declaration")
+    has(out, "help: declare it with `let`: `let limit = 10`", "a tab is a space")
+}

@@ -13,6 +13,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ### What's New
 
+- **A module-level `let mut` that no code writes is warning W0552 ModuleLetMutNeverWritten (section 4.16.2).** Each function that reads such a binding has `State` in its row for no reason. The warning shows the `let` to write, and `blink fix` makes the edit. An assignment, a call of a method that changes its receiver, an argument to a `mut` parameter, and a `let mut b = a` that shares the collection are writes. Set its level with `W0552` under `[lints]`.
 - **An impl may leave out a trait method that has a default body (section 3.6).** The call runs the trait's body with `Self` set to the impl's type, through a method call, `Trait.m(x)`, `Trait.m` as a value, `T.m()` and a bound. Only a method with no default body is required (E0900). A caller is charged the effects of the default body it runs, not of the impl. A method call that two traits answer, where one or both leave the method out, gives E0522. The trace frame is `module.Trait.method`, with `module` the trait's module. The traits of the standard library keep their own path.
 
 ## Breaking Changes (v0.63.0)
