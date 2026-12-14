@@ -1003,6 +1003,323 @@ fn main() {
     has(out, "calls `f` at build/state_undeclared_fn_param_call.bl:2:5; its fn type has `State` in its row", "the note names the call and why")
 }
 
+test "a pub fn that calls a fn value whose type has State declares State, for each way to reach the value" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State }
+type In { h: Holder }
+type Gen[T] { g: T }
+
+fn maker() -> (fn() -> Int ! State) { fn() -> Int ! State { 1 } }
+
+pub fn via_field(h: Holder) -> Int { (h.f)() }
+pub fn via_nested(i: In) -> Int { (i.h.f)() }
+pub fn via_generic(h: Gen[fn() -> Int ! State]) -> Int { (h.g)() }
+pub fn via_tuple(t: (fn() -> Int ! State, Int)) -> Int { (t.0)() }
+pub fn via_unwrap(xs: List[fn() -> Int ! State]) -> Int { (xs.get(0).unwrap())() }
+pub fn via_result() -> Int { maker()() }
+
+fn main() {}
+"#, "state_undeclared_fn_value_shapes")
+    has(out, head("via_field", "build/state_undeclared_fn_value_shapes.bl:7:8"), "a struct field")
+    has(out, "calls `h.f` at build/state_undeclared_fn_value_shapes.bl:7:", "the note names the field")
+    has(out, head("via_nested", "build/state_undeclared_fn_value_shapes.bl:8:8"), "a field of a field")
+    has(out, head("via_generic", "build/state_undeclared_fn_value_shapes.bl:9:8"), "a field whose type an argument gives")
+    has(out, head("via_tuple", "build/state_undeclared_fn_value_shapes.bl:10:8"), "a tuple part")
+    has(out, head("via_unwrap", "build/state_undeclared_fn_value_shapes.bl:11:8"), "the result of a method call")
+    has(out, head("via_result", "build/state_undeclared_fn_value_shapes.bl:12:8"), "the result of a fn call")
+    has(out, "calls a fn value at build/state_undeclared_fn_value_shapes.bl:12:", "the note of a callee with no name")
+}
+
+test "an impl method and a trait default body that call a State field declare State" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State }
+
+trait Run {
+    fn run(self) -> Int
+    fn twice(self, h: Holder) -> Int { (h.f)() * 2 }
+}
+
+impl Run for Holder {
+    fn run(self) -> Int { (self.f)() }
+}
+
+fn main() {}
+"#, "state_undeclared_field_call_impl")
+    has(out, "`Run.twice` touches module state but does not declare `State`", "the default body")
+    has(out, "calls `self.f` at build/state_undeclared_field_call_impl.bl:9:", "the impl method")
+}
+
+test "a pub fn reaches State through a private fn that calls a State field" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State }
+
+fn inner(h: Holder) -> Int { (h.f)() }
+
+pub fn outer(h: Holder) -> Int { inner(h) }
+
+fn main() {}
+"#, "state_undeclared_field_call_callee")
+    has(out, head("outer", "build/state_undeclared_field_call_callee.bl:5:8"), "the private fn has State in its effective row")
+    has(out, "through the call to `inner`", "the note names the call that leads to it")
+}
+
+test "a call of a field with State is clean when State is declared, and a field with no State needs none" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State, p: fn() -> Int }
+
+pub fn declared(h: Holder) -> Int ! State { (h.f)() }
+pub fn plain(h: Holder) -> Int { (h.p)() }
+pub fn stored(h: Holder) -> Holder { Holder { f: h.f, p: h.p } }
+
+fn main() {}
+"#, "state_field_call_clean")
+    lacks(out, HEAD, "a read of the field runs nothing")
+    has(out, "exit=0", "the program compiles")
+}
+
+test "a call of a State field of a module let mut gives one note, for the binding" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State }
+
+let mut held = Holder { f: fn() -> Int ! State { 1 } }
+
+pub fn run() -> Int { (held.f)() }
+
+fn main() {
+    held = Holder { f: fn() -> Int ! State { 2 } }
+}
+"#, "state_field_call_module_root")
+    has(out, "reads `held` at", "the read of the binding")
+    lacks(out, "its fn type has `State`", "the read tells the reader enough")
+}
+
+test "a pub fn that calls a State fn value held in a module let declares State" {
+    let out = state_check(#"type Holder { f: fn() -> Int ! State }
+
+let g: fn() -> Int ! State = fn() -> Int ! State { 1 }
+let held = Holder { f: fn() -> Int ! State { 1 } }
+
+pub fn bare() -> Int { g() }
+pub fn field() -> Int { (held.f)() }
+
+fn main() {}
+"#, "state_undeclared_module_let_fn_value")
+    has(out, head("bare", "build/state_undeclared_module_let_fn_value.bl:6:8"), "the let itself")
+    has(out, "calls `g` at build/state_undeclared_module_let_fn_value.bl:6:24; its fn type has `State` in its row", "the note names the let")
+    has(out, head("field", "build/state_undeclared_module_let_fn_value.bl:7:8"), "a field of the let")
+}
+
+test "a call through a _ field charges the State of the row slot" {
+    let out = state_check(#"type Slot[! _] { f: fn() -> Int ! _, plain: fn() -> Int }
+
+pub fn named(s: Slot[! State]) -> Int { (s.f)() }
+pub fn other(s: Slot[! IO]) -> Int ! IO { (s.f)() }
+pub fn plain_field(s: Slot[! State]) -> Int { (s.plain)() }
+pub fn forwards(s: Slot[! _]) -> Int ! _ { (s.f)() }
+
+fn main() {}
+"#, "state_undeclared_row_slot")
+    has(out, head("named", "build/state_undeclared_row_slot.bl:3:8"), "the slot names State")
+    assert_eq(out.split("error[").len(), 2)
+}
+
+test "a row slot filled by a State callback charges the call of its field" {
+    let out = state_check(#"type Slot[! _] { f: fn() -> Int ! _ }
+
+let mut n = 0
+
+fn bump() -> Int ! State {
+    n += 1
+    n
+}
+
+fn make(f: fn() -> Int ! _) -> Slot[! _] { Slot { f: f } }
+
+pub fn from_fn() -> Int {
+    let s = Slot { f: bump }
+    (s.f)()
+}
+
+pub fn from_closure() -> Int {
+    let s = Slot { f: fn() -> Int { n } }
+    (s.f)()
+}
+
+pub fn from_call() -> Int {
+    let s = make(bump)
+    (s.f)()
+}
+
+pub fn in_place() -> Int { (make(bump).f)() }
+
+pub fn clean() -> Int {
+    let s = Slot { f: fn() -> Int { 1 } }
+    (s.f)()
+}
+
+pub fn stores() -> Slot[! State] { Slot { f: bump } }
+
+fn main() {}
+"#, "state_undeclared_filled_slot")
+    for name in ["from_fn", "from_closure", "from_call", "in_place"] {
+        has(out, "`{name}` touches module state but does not declare `State`", name)
+    }
+    assert_eq(out.split("error[").len(), 5)
+}
+
+test "a fn value with an inferred row charges the State of the fn it names, for each way to reach it" {
+    let out = state_check(#"type Gen[T] { g: T }
+
+let mut n = 0
+
+fn bump() -> Int ! State {
+    n += 1
+    n
+}
+fn reads() -> Int { n }
+fn plain() -> Int { 1 }
+fn id[T](x: T) -> T { x }
+
+pub fn gen_named() -> Int {
+    let h = Gen { g: bump }
+    (h.g)()
+}
+pub fn gen_closure() -> Int {
+    let h = Gen { g: fn() -> Int { n } }
+    (h.g)()
+}
+pub fn gen_unwritten() -> Int {
+    let h = Gen { g: reads }
+    (h.g)()
+}
+pub fn part() -> Int {
+    let t = (bump, 1)
+    (t.0)()
+}
+pub fn item() -> Int {
+    let xs = [bump]
+    (xs.get(0).unwrap())()
+}
+pub fn result() -> Int { id(bump)() }
+pub fn destructured() -> Int {
+    let (f, _) = (bump, 1)
+    f()
+}
+pub fn clean() -> Int {
+    let h = Gen { g: plain }
+    (h.g)()
+}
+
+fn main() {}
+"#, "state_undeclared_inferred_row")
+    for name in ["gen_named", "gen_closure", "gen_unwritten", "part", "item", "result", "destructured"] {
+        has(out, "`{name}` touches module state but does not declare `State`", name)
+    }
+    assert_eq(out.split("error[").len(), 8)
+}
+
+test "two fns that fill each other's row slots both charge State, in either order" {
+    let aa = "fn aa(k: Int) -> Int \{
+    if k == 0 \{ return 0 }
+    let s = Slot \{ f: bb }
+    let r = (s.f)(k - 1)
+    r + n
+}
+"
+    let bb = "fn bb(k: Int) -> Int \{
+    if k == 0 \{ return 0 }
+    let s = Slot \{ f: aa }
+    (s.f)(k - 1)
+}
+"
+    for fns in ["{aa}{bb}", "{bb}{aa}"] {
+        let out = state_check("type Slot[! _] \{ f: fn(Int) -> Int ! _ }
+let mut n = 0
+{fns}
+pub fn ua() -> Int \{
+    let s = Slot \{ f: aa }
+    (s.f)(3)
+}
+pub fn ub() -> Int \{
+    let s = Slot \{ f: bb }
+    (s.f)(3)
+}
+fn main() \{}
+", "state_undeclared_slot_cycle")
+        has(out, "`ua` touches module state but does not declare `State`", "ua")
+        has(out, "`ub` touches module state but does not declare `State`", "ub")
+    }
+}
+
+test "the State walk of a row slot takes no effect from the row of another fn" {
+    let out = state_check(#"type Slot[! _] { f: fn(Int) -> Int ! _ }
+type Gen[T] { g: T }
+
+let cc = fn(k: Int) -> Int {
+    let h = Gen { g: aa }
+    (h.g)(k)
+}
+
+fn first() -> Int ! IO {
+    let h = Gen { g: aa }
+    (h.g)(1)
+}
+
+fn aa(k: Int) -> Int ! IO {
+    io.println("x")
+    if k == 0 { return 0 }
+    let s = Slot { f: cc }
+    (s.f)(k - 1)
+}
+
+pub fn u() -> Int { cc(1) }
+
+fn main() { let _ = first() }
+"#, "state_walk_keeps_effect_rows")
+    has(out, "`u` may not perform `IO`", "E0500 does not depend on the State walk")
+}
+
+test "a State value given to a callee with a row of _ charges the caller" {
+    let out = state_check(#"type Slot[! _] { f: fn() -> Int ! _ }
+type Holder { f: fn() -> Int ! State, m: fn(Int) -> Int ! State }
+
+fn run(f: fn() -> Int ! _) -> Int ! _ { f() }
+fn two(a: Slot[! _]) -> Int ! _ { (a.f)() }
+fn keep(f: fn() -> Int ! _) -> Slot[! _] { Slot { f: f } }
+
+pub fn param(g: fn() -> Int ! State) -> Int { run(g) }
+pub fn field(h: Holder) -> Int { run(h.f) }
+pub fn slot(s: Slot[! State]) -> Int { two(s) }
+pub fn mapped(xs: List[Int], g: fn(Int) -> Int ! State) -> List[Int] { xs.map(g) }
+pub fn mapped_field(xs: List[Int], h: Holder) -> List[Int] { xs.map(h.m) }
+pub fn pure_arg(g: fn() -> Int) -> Int { run(g) }
+pub fn forwards(g: fn() -> Int ! _) -> Int ! _ { run(g) }
+pub fn stores(g: fn() -> Int ! State) -> Slot[! State] { keep(g) }
+
+fn main() {}
+"#, "state_undeclared_forwarded")
+    for name in ["param", "field", "slot", "mapped", "mapped_field"] {
+        has(out, "`{name}` touches module state but does not declare `State`", name)
+    }
+    has(out, "calls `run` at build/state_undeclared_forwarded.bl:8:47; a value given to it has `State` in its row", "the note names the callee")
+    assert_eq(out.split("error[").len(), 6)
+}
+
+test "a pub fn that calls a State fn value of another module declares State" {
+    let _ = process.run("mkdir", ["-p", "build/state_fn_value_mod/src"]).unwrap()
+    fs.write("build/state_fn_value_mod/blink.toml", "[package]\nname = \"state_fn_value_mod\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("build/state_fn_value_mod/src/held.bl", #"pub let g: fn() -> Int ! State = fn() -> Int ! State { 1 }
+"#).unwrap()
+    fs.write("build/state_fn_value_mod/src/main.bl", #"import held
+
+pub fn qual() -> Int { held.g() }
+pub fn field() -> Int { (held.g)() }
+
+fn main() {}
+"#).unwrap()
+    let r = process.run("build/blink", ["check", "build/state_fn_value_mod/src/main.bl"]).unwrap()
+    let out = "{r.out}{r.err_out}"
+    let _ = process.run("rm", ["-rf", "build/state_fn_value_mod"]).unwrap()
+    has(out, "`qual` touches module state but does not declare `State`", "a call qualified by the module")
+    has(out, "`field` touches module state but does not declare `State`", "the same value in parentheses")
+    has(out, "calls `held.g` at", "the note names the value")
+}
+
 test "a pub fn that calls a parameter with a row of _ is not E0552" {
     let out = state_check(#"pub fn apply(f: fn() -> Int ! _) -> Int ! _ {
     f()
@@ -1013,4 +1330,194 @@ fn main() {
 }
 "#, "state_fn_param_wild_call")
     lacks(out, HEAD, "the caller pays a row of `_`")
+}
+
+let PART_HEAD = #"let mut n = 0
+fn bump() -> Int ! State {
+    n += 1
+    n
+}
+fn plain() -> Int { 1 }
+fn run(f: fn() -> Int ! _) -> Int ! _ { f() }
+type Holder { f: fn() -> Int ! State, q: fn() -> Int }
+type Two[T] { a: T, b: T }
+"#
+
+test "a pure part of a value pays nothing for a State part beside it" {
+    let out = state_check(PART_HEAD.concat(#"fn pair() -> (fn() -> Int ! State, fn() -> Int) { (bump, plain) }
+let G = Holder { f: bump, q: plain }
+
+pub fn field() -> Int {
+    let h = Holder { f: bump, q: plain }
+    run(h.q)
+}
+pub fn field_local() -> Int {
+    let h = Holder { f: bump, q: plain }
+    let q = h.q
+    run(q)
+}
+pub fn global() -> Int { run(G.q) }
+pub fn tuple() -> Int {
+    let t = (bump, plain)
+    run(t.1)
+}
+pub fn tuple_call() -> Int {
+    let t = (bump, plain)
+    (t.1)()
+}
+pub fn nested() -> Int {
+    let t = (1, (bump, plain))
+    run((t.1).1)
+}
+pub fn returned() -> Int { run(pair().1) }
+pub fn item() -> Int { run([(bump, plain)].get(0).unwrap().1) }
+pub fn walked() -> Int {
+    let mut s = 0
+    for p in [(bump, plain)] { s += run(p.1) }
+    s
+}
+pub fn generic() -> Int {
+    let b = Two { a: bump, b: plain }
+    run(b.b)
+}
+pub fn generic_call() -> Int {
+    let b = Two { a: bump, b: plain }
+    (b.b)()
+}
+pub fn spread() -> Int {
+    let b = Two { a: bump, b: bump }
+    let c = Two { b: plain, ..b }
+    run(c.b)
+}
+pub fn in_closure() -> Int {
+    let h = Holder { f: bump, q: plain }
+    [1].map(fn(i) { i + run(h.q) }).len()
+}
+trait Runs { fn both(self, h: Holder) -> Int }
+impl Runs for Holder {
+    fn both(self, h: Holder) -> Int {
+        let made = Holder { f: bump, q: plain }
+        run(self.q) + run(h.q) + run(made.q)
+    }
+}
+pub fn spawned() -> Int ! Async {
+    async.scope {
+        let h = Holder { f: bump, q: plain }
+        let task = async.spawn(fn() { run(h.q) })
+        task.await
+    }
+}
+
+fn main() {}
+"#), "state_pure_part")
+    lacks(out, "error", "each fn runs `plain` only")
+}
+
+test "a State part of a value is charged whatever its place beside a pure part" {
+    let out = state_check(PART_HEAD.concat(#"pub fn tuple() -> Int {
+    let t = (plain, bump)
+    run(t.1)
+}
+pub fn nested() -> Int {
+    let t = (1, (bump, plain))
+    run((t.1).0)
+}
+pub fn generic() -> Int {
+    let b = Two { a: plain, b: bump }
+    run(b.b)
+}
+pub fn generic_call() -> Int {
+    let b = Two { a: plain, b: bump }
+    (b.b)()
+}
+pub fn spread() -> Int {
+    let b = Two { a: bump, b: plain }
+    let c = Two { b: plain, ..b }
+    run(c.a)
+}
+pub fn matched() -> Int {
+    let t = (1, (bump, plain))
+    match t { (_, b) => run(b.0) }
+}
+pub fn fallback() -> Int {
+    let o = Some(plain)
+    run(o ?? bump)
+}
+pub fn from_map() -> Int {
+    let mut m = Map()
+    m.insert("a", bump)
+    run(m.get("a").unwrap())
+}
+
+fn main() {}
+"#), "state_state_part")
+    for name in ["tuple", "nested", "generic", "generic_call", "spread", "matched", "fallback", "from_map"] {
+        has(out, "`{name}` touches module state but does not declare `State`", name)
+    }
+    assert_eq(out.split("error[").len(), 9)
+}
+
+test "a part the check cannot trace and the right side of `??` keep their State" {
+    let out = state_check(PART_HEAD.concat(#"fn reads() -> Int { n }
+fn both[T](a: T) -> Two[T] { Two { a: a, b: a } }
+pub fn made() -> Int {
+    let b = both(reads)
+    run(b.b)
+}
+pub fn made_call() -> Int {
+    let b = both(reads)
+    (b.b)()
+}
+pub fn given(o: Option[fn() -> Int]) -> Int { run(o ?? bump) }
+pub fn given_call(o: Option[fn() -> Int]) -> Int { (o ?? bump)() }
+pub fn clean(o: Option[fn() -> Int]) -> Int { run(o ?? plain) + (o ?? plain)() }
+
+fn main() {}
+"#), "state_untraced_part")
+    for name in ["made", "made_call", "given", "given_call"] {
+        has(out, "`{name}` touches module state but does not declare `State`", name)
+    }
+    assert_eq(out.split("error[").len(), 5)
+}
+
+test "a value that fns which call each other reach gets its State however the walk enters them" {
+    let out = state_check(#"let mut n = 0
+fn a() -> Int { if n > 3 { 0 } else { b() } }
+fn b() -> Int { c() }
+fn c() -> Int { a() }
+fn d() -> Int { e() }
+fn e() -> Int { if 1 > 2 { d() } else { 1 } }
+
+pub fn from_a() -> Int {
+    let xs = [d, a]
+    xs.get(1).unwrap()()
+}
+pub fn from_c() -> Int {
+    let xs = [e, c]
+    xs.get(1).unwrap()()
+}
+pub fn clean() -> Int {
+    let xs = [d, e]
+    xs.get(1).unwrap()()
+}
+
+fn main() {}
+"#, "state_cycle_values")
+    has(out, "`from_a` touches module state but does not declare `State`", "from_a")
+    has(out, "`from_c` touches module state but does not declare `State`", "from_c")
+    assert_eq(out.split("error[").len(), 3)
+}
+
+test "a tuple made again from its own parts ends the walk and gives each part" {
+    let out = state_check(PART_HEAD.concat(#"pub fn swapped() -> Int {
+    let mut t = (plain, bump)
+    t = (t.1, t.0)
+    run(t.0)
+}
+
+fn main() {}
+"#), "state_swapped_parts")
+    has(out, "`swapped` touches module state but does not declare `State`", "the first part may now be `bump`")
+    has(out, "expected pure `fn() -> Int`, found `fn() -> Int ! State`", "the first part was made with a pure fn")
+    assert_eq(out.split("error[").len(), 3)
 }
