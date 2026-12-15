@@ -1,5 +1,5 @@
 import lsp_protocol.{lsp_abort_frames}
-import parser.{node_args, node_name, node_module, node_line, node_col, node_count, sublist_length, sublist_get, get_annotation}
+import parser.{node_args, node_name, node_module, node_line, node_col, node_count, node_op, sublist_length, sublist_get, get_annotation, EQUALS_LABEL_OP}
 import module_table.{module_file_of_key}
 import diag_catalog.{diag_catalog_kind, diag_catalog_name, diag_catalog_code, diag_catalog_repair}
 
@@ -1235,6 +1235,19 @@ pub fn diag_errors_since(n: Int, code: Str) -> Int ! State {
     count
 }
 
+// The errors after the first `n` with this code and message. A parse error that has its own
+// message is told from the rest of its code by it.
+pub fn diag_errors_since_message(n: Int, code: Str, message: Str) -> Int ! State {
+    let mut count = 0
+    let mut i = n
+    while i < diag_entries.len() {
+        let d = diag_entries.get(i).unwrap()
+        if d.severity == "error" && d.code == code && d.message == message { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
 // The errors among the entries after the first `n`, whatever their code. A warning is not
 // one, so a caller that asks whether a read went clean is not turned back by a lint.
 pub fn diag_any_errors_since(n: Int) -> Int ! State {
@@ -1440,8 +1453,16 @@ pub fn diag_file_node_range(node_id: Int, node_total: Int) -> (Int, Int) ! State
     (start, end)
 }
 
+// An argument written `name = value` has the parse error already, so a label error about the
+// same argument would say it a second time.
+fn diag_label_already_reported(name: Str, node_id: Int) -> Bool ! State {
+    if name != "InvalidKeywordArg" && name != "DuplicateKeywordArg" && name != "PositionalAfterKeyword" && name != "NoSuchField" { return false }
+    node_id >= 0 && node_op(node_id) == EQUALS_LABEL_OP
+}
+
 @allow(UnrestoredMutation, IncompleteStateRestore)
 pub fn diag_error_at(name: Str, code: Str, message: Str, node_id: Int, help: Str) ! State, Diag.Report {
+    if diag_label_already_reported(name, node_id) { return }
     let line = node_line(node_id)
     let col = node_col(node_id)
     let saved_file = diag_source_file
@@ -1670,6 +1691,7 @@ pub fn diag_error_in_file_label_notes(name: Str, code: Str, message: Str, file: 
 // at `node_id` (the binding), and each note points the reader at a
 // contributing sub-expression (e.g. the empty `Map()` whose element is open).
 pub fn diag_error_at_notes(name: Str, code: Str, message: Str, node_id: Int, help: Str, notes: List[Str]) ! State, Diag.Report {
+    if diag_label_already_reported(name, node_id) { return }
     diag_error_span_at_notes(name, code, message, node_id, node_line(node_id), node_col(node_id), 0, help, notes)
 }
 
@@ -2940,7 +2962,7 @@ pub fn diag_explain(code: Str) -> Str {
         return "E0528 -- DuplicateKeywordArg\n\nThe same label appears twice in one call. Keyword arguments are\norder-independent, so two arguments carrying one label hand the\nparameter two values with no rule that picks between them.\n\nFix: delete the repeated argument.\n\n  fn transfer(amount: Int, -- from: Int, to: Int) \{ ... \}\n  transfer(300, from: 1, from: 2)    // E0528\n  transfer(300, from: 1, to: 2)      // OK"
     }
     if code == UNLABELED_KEYWORD_ARG {
-        return "E0529 -- UnlabeledKeywordArg\n\nA keyword parameter received its argument positionally. The `--`\nseparator exists to make the swap in `transfer(300, bob, alice)`\nimpossible; an unlabelled value in a keyword slot is that swap, written\nwithout the label that would have caught it.\n\nFix: label the argument already written. Both the parameter names and\ntheir positions are known here, so this is the one call-shape repair a\ntool can apply unaided.\n\n  fn transfer(amount: Int, -- from: Int, to: Int) \{ ... \}\n  transfer(300, 1, 2)                // E0529 -- `from` and `to` are keyword parameters\n  transfer(300, from: 1, to: 2)      // OK"
+        return "E0529 -- UnlabeledKeywordArg\n\nA keyword parameter received its argument positionally. The `*`\nmarker exists to make the swap in `transfer(300, bob, alice)`\nimpossible; an unlabelled value in a keyword slot is that swap, written\nwithout the label that would have caught it.\n\nThere is no fix. The label for each value follows from its position,\nand the position is the thing in doubt: a tool that wrote `from: bob,\nto: alice` would put the swap in under labels that look deliberate.\nCheck which value is which, then write the labels.\n\n  fn transfer(amount: Int, *, from: Int, to: Int) \{ ... \}\n  transfer(300, 1, 2)                // E0529 -- `from` and `to` are keyword parameters\n  transfer(300, from: 1, to: 2)      // OK"
     }
     if code == CLOSEABLE_ESCAPES_SCOPE {
         return "E0601 -- CloseableEscapesScope / PtrEscapesFfiScope\n\nCloseableEscapesScope: a `Closeable` value escapes the `with ... as`\nblock that owns it. Closeable resources are released when the\nwith-block exits, so references that survive would be use-after-close.\n\nFix: keep the value inside the with-block, or copy out only the\ndata you need before the block ends.\n\n  with open(\"f.txt\") as f \{\n      let bytes = f.read_all()  // OK -- bytes is plain data\n      // return f               // E0601 -- f outlives the scope\n  \}\n\nPtrEscapesFfiScope: a `Ptr` allocated inside a `with ffi.scope() as\nscope` block escapes the block. The scope frees its allocations when\nthe block exits, so the escaped Ptr would dangle.\n\nFix: call `scope.take(p)` to detach the Ptr from the scope before it\nleaves the block.\n\n  with ffi.scope() as scope \{\n      let p: Ptr[Pollfd] = scope.alloc()\n      scope.take(p)             // OK -- detached, may now escape\n  \}\n\nTag-mismatch: a Ptr from an inner scope is stored into a cell declared\nin an outer scope. The inner scope frees the pointer first, so the\nouter cell would dangle. The error names the store form.\n\nWrite: `.write()` stores into the pointee.\n\n  with ffi.scope() as outer \{\n      let pp = outer.alloc[Ptr[U8]]()\n      with ffi.scope() as inner \{\n          pp.write(inner.alloc[U8]())     // E0601 -- write\n      \}\n  \}\n\nAssignment: `place = v` or `place op= v` stores into the root `let mut`\nof the place. A store into `v.iov_base` or `t.0` is a store into `v` or\n`t`, and `v` or `t` has the scope around its declaration.\n\n  with ffi.scope() as outer \{\n      let mut v = IoVec \{ iov_base: outer.alloc[U8](), iov_len: 1 \}\n      let mut t = (outer.alloc[U8](), 1)\n      with ffi.scope() as inner \{\n          v.iov_base = inner.alloc[U8]()  // E0601 -- assignment to a field path\n          t.0 = inner.alloc[U8]()         // E0601 -- assignment to a tuple field\n      \}\n  \}\n\nCapture: a closure that captures a Ptr from `inner` may not be stored\nin a cell that `inner` does not enclose.\n\n  with ffi.scope() as outer \{\n      let mut f = fn() \{ 0 \}\n      with ffi.scope() as inner \{\n          let p: Ptr[U8] = inner.alloc[U8]()\n          f = fn() \{ if p.is_null() \{ 1 \} else \{ 0 \} \}  // E0601 -- capture\n      \}\n  \}\n\nCall: a Ptr passed next to an argument whose parameter type can hold\npointers (`Ptr[Ptr[T]]`, `Ptr[S]` for a struct with a `Ptr` field, or\na `List`, `Map` or `Set` of pointers) counts as stored into that\nargument. A method receiver is an argument, so `xs.push(v)` and\n`m.insert(k, v)` are call stores. Two `Ptr[U8]` arguments never pair.\n\n  with ffi.scope() as outer \{\n      let iov = outer.alloc_n[IoVec](2)\n      let mut ps: List[Ptr[U8]] = []\n      with ffi.scope() as inner \{\n          let buf = inner.alloc_n[U8](64)\n          set_iov(iov, buf, 64)           // E0601 -- call\n          ps.push(buf)                    // E0601 -- call\n      \}\n  \}\n\nFix: allocate the value from the cell's scope (`outer.alloc`), declare\nthe cell inside the inner scope, or detach the value with\n`inner.take(p)`.\n\nThese checks see only stores the Blink program makes. A C function\nthat keeps a pointer after it returns (`aio_write`, an `io_uring`\nsubmission, `setvbuf`) is part of the audited trust base, the same as\nan `@trusted` body. `blink audit` lists each `@ffi` function that takes\na pointer-bearing argument."

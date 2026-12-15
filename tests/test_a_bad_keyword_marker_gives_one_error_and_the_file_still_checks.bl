@@ -1,0 +1,280 @@
+// sections/02_syntax.md §2.13: a misplaced or misspelled keyword marker gives one error, and
+// the parser reads on, so a later mistake in the same file still shows. `name = value` in a
+// call is one error with a machine fix to `name: value`, and `blink fix` leaves a file that
+// checks clean.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_bad_keyword_marker_gives_one_error"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+// `name`.bl gives exactly `errors` errors in its JSON report, and that report has each of `has`.
+fn expect_json(name: Str, src: Str, errors: Int, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    let got = out.split("\"severity\":\"error\"").len() - 1
+    if got != errors { problems.push("{name}: want {errors} error(s), got {got}") }
+    for s in has {
+        if !out.contains(s) { problems.push("{name}: want the JSON to have `{s}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `name`.bl gives exactly `errors` errors, and the JSON has none of `lacks`.
+fn expect_json_without(name: Str, src: Str, errors: Int, has: List[Str], lacks: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let found = expect_json(name, src, errors, has)
+    if found != "" { return found }
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    for s in lacks {
+        if out.contains(s) { return "{name}: want the JSON to lack `{s}`, got\n{out}" }
+    }
+    ""
+}
+
+// `name`.bl gives exactly `errors` errors, and no report has a fix.
+fn expect_no_fix(name: Str, src: Str, errors: Int) -> Str ! FS.Write, Process.Spawn {
+    let found = expect_json(name, src, errors, [])
+    if found != "" { return found }
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if out.contains("\"fix\"") { return "{name}: want no fix, got\n{out}" }
+    ""
+}
+
+// One `blink fix` run on `name`.bl writes `line`, and the file then checks clean.
+fn expect_fixed(name: Str, line: Str) -> Str ! FS.Read, Process.Spawn {
+    let _ = sh("cd {DIR} && cp {name}.bl fixed_{name}.bl")
+    let _ = blink_in_dir("fix fixed_{name}.bl")
+    let fixed = fs.read("{DIR}/fixed_{name}.bl").unwrap()
+    if !fixed.contains(line) { return "{name}: want the fix to write `{line}`, got\n{fixed}" }
+    let r = blink_in_dir("check fixed_{name}.bl")
+    if r.end != ChildEnd.Exited(0) { return "{name}: want the fixed file to check clean, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+
+let TAIL = "fn main() \{ let bad: Int = \"s\" }\n"
+
+test "a star with no keyword parameter after it is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("marker_last", "fn f(a: Int, *) -> Int \{ a }\nfn main() \{ io.println(\"\{f(1)}\") }\n", 1, ["no keyword parameter follows `*`"]),
+        expect_json("marker_last_comma", "fn f(a: Int, *,) -> Int \{ a }\nfn main() \{ io.println(\"\{f(1)}\") }\n", 1, ["no keyword parameter follows `*`"]),
+        expect_json("marker_alone", "fn f(*) -> Int \{ 1 }\nfn main() \{ io.println(\"\{f()}\") }\n", 1, ["no keyword parameter follows `*`"]),
+    ])
+}
+
+test "a second marker is one error at the second" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("two_markers", "fn f(a: Int, *, b: Int, *, c: Int) -> Int \{ a + b + c }\nfn main() \{ io.println(\"\{f(1, b: 2, c: 3)}\") }\n", 1, ["\"line\":1,\"col\":25"]),
+        expect_json("marker_twice_in_a_row", "fn f(a: Int, *, *) -> Int \{ a }\nfn main() \{ io.println(\"\{f(1)}\") }\n", 1, ["\"line\":1,\"col\":17"]),
+    ])
+}
+
+test "a variadic parameter is one error that names the list type and has no fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_no_fix("star_args", "fn f(a: Int, *rest: Str) -> Int \{ a + rest.len() }\nfn main() \{ io.println(\"\{f(1, [\"x\"])}\") }\n", 1),
+        expect_json("star_args_message", "fn f(a: Int, *rest: Str) -> Int \{ a + rest.len() }\nfn main() \{ io.println(\"\{f(1, [\"x\"])}\") }\n", 1, ["Blink has no variadic parameters; take `List[Str]`"]),
+        expect_no_fix("star_star_kw", "fn f(a: Int, **opts: Map[Str, Int]) -> Int \{ a + opts.len() }\nfn main() \{}\n", 1),
+        expect_json("star_star_message", "fn f(a: Int, **opts: Map[Str, Int]) -> Int \{ a + opts.len() }\nfn main() \{}\n", 1, ["take `List[Map[Str, Int]]`"]),
+    ])
+}
+
+test "the file still checks after each marker error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("after_marker_last", "fn f(a: Int, *) -> Int \{ a }\n{TAIL}", 2, ["no keyword parameter follows `*`", "E0300"]),
+        expect_json("after_two_markers", "fn f(a: Int, *, b: Int, *, c: Int) -> Int \{ a + b + c }\n{TAIL}", 2, ["a parameter list has one keyword marker", "E0300"]),
+        expect_json("after_variadic", "fn f(a: Int, *rest: Str) -> Int \{ a + rest.len() }\n{TAIL}", 2, ["no variadic parameters", "E0300"]),
+        expect_json("after_closure_marker", "fn main() \{\n    let h = fn(a: Int, *) -> Int \{ a }\n    let bad: Int = \"s\"\n}\n", 2, ["no keyword parameter follows `*`", "E0300"]),
+    ])
+}
+
+test "a closure and a trait method take the same marker errors" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("closure_two_markers", "fn main() \{\n    let h = fn(a: Int, *, b: Int, *, c: Int) -> Int \{ a }\n}\n", 1, ["a parameter list has one keyword marker"]),
+        expect_json("trait_marker_last", "trait T \{ fn m(self, a: Int, *) -> Int }\nfn main() \{}\n", 1, ["no keyword parameter follows `*`"]),
+        expect_json("impl_variadic", "type S \{ v: Int }\ntrait Tr \{ fn m(self, xs: List[Int]) -> Int }\nimpl Tr for S \{ fn m(self, *xs: Int) -> Int \{ self.v } }\nfn main() \{}\n", 1, ["take `List[Int]`"]),
+    ])
+}
+
+test "name = value in a call is one error with a colon fix and blink fix leaves a clean file" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn g(a: Int, *, b: Int) -> Int \{ a + b }\nfn main() \{\n    let r = g(1, b = 2)\n    io.println(\"\{r}\")\n}\n"
+    report([
+        expect_json("eq_in_call", src, 1, ["keyword arguments use `:`", "\"text\":\":\"", "\"line\":3,\"col\":19,\"end_line\":3,\"end_col\":21"]),
+        expect_fixed("eq_in_call", "g(1, b: 2)"),
+    ])
+}
+
+test "name = value in a call to a method or a variant is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("eq_in_method", "type S \{ v: Int }\ntrait Tr \{ fn m(self, *, k: Int) -> Int }\nimpl Tr for S \{ fn m(self, *, k: Int) -> Int \{ self.v + k } }\nfn main() \{\n    let s = S \{ v: 1 }\n    let r = s.m(k = 2)\n    io.println(\"\{r}\")\n}\n", 1, ["keyword arguments use `:`"]),
+    ])
+}
+
+test "a variadic parameter with no type is one error each" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_no_fix("untyped_star_args", "fn f(*args) -> Int \{ 0 }\nfn main() \{}\n", 1),
+        expect_json("untyped_star_args_msg", "fn f(*args) -> Int \{ 0 }\nfn main() \{}\n", 1, ["Blink has no variadic parameters"]),
+        expect_no_fix("untyped_args_and_kwargs", "fn f(*args, **kwargs) -> Int \{ 0 }\nfn main() \{}\n", 2),
+        expect_no_fix("untyped_after_param", "fn f(a: Int, *rest) -> Int \{ a }\nfn main() \{}\n", 1),
+    ])
+}
+
+test "a variadic parameter keeps the type as it is written" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("variadic_fn_type", "fn f(*cb: fn(Int) -> Int) -> Int \{ 0 }\nfn main() \{}\n", 1, ["take `List[fn(Int) -> Int]`"]),
+        expect_json("variadic_fn_type_row", "fn f(*cb: fn(Int) -> Int ! IO) -> Int \{ 0 }\nfn main() \{}\n", 1, ["take `List[fn(Int) -> Int ! IO]`"]),
+    ])
+}
+
+test "a star and a name with a space between them is a marker with a missing comma" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let call = "fn main() \{ io.println(\"\{f(1, b: 2)}\") }\n"
+    report([
+        expect_no_fix("star_space_name", "fn f(a: Int, * b: Int) -> Int \{ a + b }\n{call}", 1),
+        expect_json("star_space_name_msg", "fn f(a: Int, * b: Int) -> Int \{ a + b }\n{call}", 1, ["a comma must follow the keyword marker `*`", "write `*, b: ...`"]),
+        expect_no_fix("star_newline_name", "fn f(\n    a: Int,\n    *\n    b: Int,\n) -> Int \{ a + b }\n{call}", 1),
+        expect_json("star_name_adjacent", "fn f(a: Int, *b: Int) -> Int \{ a }\nfn main() \{}\n", 1, ["take `List[Int]`"]),
+    ])
+}
+
+test "an argument with an equals sign gets the colon error and no second label error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let defs = "fn f(a: Int) -> Int \{ a }\nfn g(a: Int, *, b: Int = 0) -> Int \{ a + b }\n"
+    report([
+        expect_json("eq_positional", "{defs}fn main() \{\n    let r = f(a = 2)\n    io.println(\"\{r}\")\n}\n", 1, ["keyword arguments use `:`"]),
+        expect_json("eq_unknown", "{defs}fn main() \{\n    let r = g(1, c = 2)\n    io.println(\"\{r}\")\n}\n", 1, ["keyword arguments use `:`"]),
+        expect_json("eq_builtin", "fn main() \{ io.println(x = 2) }\n", 1, ["keyword arguments use `:`"]),
+        expect_json("eq_other_arg_still_reports", "{defs}fn main() \{\n    let r = g(1, b = 2, c: 3)\n    io.println(\"\{r}\")\n}\n", 2, ["keyword arguments use `:`", "E0511"]),
+    ])
+}
+
+test "after blink fix writes the colon the label error still shows" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    fs.write("{DIR}/after_fix.bl", "fn f(a: Int) -> Int \{ a }\nfn main() \{\n    let r = f(a = 2)\n    io.println(\"\{r}\")\n}\n").unwrap()
+    let _ = blink_in_dir("fix after_fix.bl")
+    let fixed = fs.read("{DIR}/after_fix.bl").unwrap()
+    assert(fixed.contains("f(a: 2)"), fixed)
+    let r = blink_in_dir("check --json after_fix.bl")
+    let out = "{r.out}{r.err_out}"
+    assert(out.contains("E0511"), out)
+    assert_eq(out.split("\"severity\":\"error\"").len() - 1, 1, out)
+}
+
+test "name = value in a variant constructor is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("eq_in_variant", "type Shape \{ Circle(r: Float) }\nfn main() \{\n    let c = Shape.Circle(r = 2.0)\n}\n", 1, ["keyword arguments use `:`"]),
+    ])
+}
+
+test "a marker with the comma forgotten before mut is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("star_space_mut", "fn f(a: Int, * mut xs: List[Int]) -> Int \{ a }\n{TAIL}", 2, ["a comma must follow the keyword marker `*`", "write `*, mut xs: ...`", "E0300"]),
+        expect_json("star_newline_mut", "fn f(a: Int, *\n    mut xs: List[Int]) -> Int \{ a }\n{TAIL}", 2, ["a comma must follow the keyword marker `*`", "E0300"]),
+        expect_json("star_adjacent_mut", "fn f(a: Int, *mut xs: Int) -> Int \{ a }\n{TAIL}", 2, ["no variadic parameters", "E0300"]),
+    ])
+}
+
+test "a variadic parameter that does not parse is one error and the file still checks" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("variadic_with_default", "fn f(*args: Int = 3) -> Int \{ 1 }\n{TAIL}", 2, ["take `List[Int]`", "E0300"]),
+        expect_json_without("variadic_keyword_name", "fn f(a: Int, *type: Str) -> Int \{ 1 }\n{TAIL}", 2, ["no variadic parameters", "E0300"], ["`args: List"]),
+        expect_json("variadic_no_name", "fn f(*: Int) -> Int \{ 1 }\n{TAIL}", 2, ["take `List[Int]`", "E0300"]),
+        expect_json("variadic_number", "fn f(a: Int, *5) -> Int \{ 1 }\n{TAIL}", 2, ["no variadic parameters", "E0300"]),
+        expect_json("variadic_default_then_param", "fn f(*xs: Int = [1, 2], b: Int) -> Int \{ b }\n{TAIL}", 2, ["take `List[Int]`", "E0300"]),
+    ])
+}
+
+test "a call to a fn with a variadic parameter adds no error to the signature error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("call_variadic_extra", "fn f(a: Int, *rest: Int) -> Int \{ a + rest.len() }\nfn main() \{ io.println(\"\{f(1, 2, 3)}\") }\n", 1, ["take `List[Int]`"]),
+        expect_json("call_variadic_untyped", "fn f(*args) -> Int \{ 0 }\nfn main() \{ io.println(\"\{f(1, 2)}\") }\n", 1, ["no variadic parameters"]),
+        expect_json("call_variadic_kw", "fn f(**kw) -> Int \{ 0 }\nfn main() \{ io.println(\"\{f(a: 1)}\") }\n", 1, ["no variadic parameters"]),
+        expect_json("call_variadic_method", "type S \{ v: Int }\ntrait Tr \{ fn m(self, xs: List[Int]) -> Int }\nimpl Tr for S \{ fn m(self, *xs: Int) -> Int \{ self.v } }\nfn main() \{\n    let s = S \{ v: 1 }\n    io.println(\"\{s.m(1, 2)}\")\n}\n", 1, ["no variadic parameters"]),
+        expect_json("call_variadic_closure", "fn main() \{\n    let h = fn(a: Int, *rest: Int) -> Int \{ a }\n    io.println(\"\{h(1, 2, 3)}\")\n}\n", 1, ["no variadic parameters"]),
+    ])
+}
+
+test "a call to a fn with a variadic parameter still checks its arguments" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("call_variadic_undefined_arg", "fn f(a: Int, *rest: Int) -> Int \{ a + rest.len() }\nfn main() \{ io.println(\"\{f(1, nope)}\") }\n", 2, ["no variadic parameters", "undefined variable `nope`"]),
+        expect_json("call_variadic_result_type", "fn f(a: Int, *rest: Int) -> Int \{ a + rest.len() }\nfn main() \{\n    let s: Str = f(1, 2)\n    io.println(s)\n}\n", 2, ["no variadic parameters", "declared type Str but got Int"]),
+    ])
+}
+
+test "a bare double star is read as the marker after its one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("double_star_marker", "fn f(a: Int, **, b: Int) -> Int \{ a + b }\nfn main() \{ io.println(\"\{f(1, b: 2)}\") }\n", 1, ["no variadic parameters"]),
+    ])
+}
+
+test "an older marker next to the star marker is one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("dashes_then_star", "fn f(a: Int, -- *, b: Int) -> Int \{ a + b }\n{TAIL}", 2, ["a parameter list has one keyword marker", "E0300"]),
+    ])
+}
+
+test "an equals sign in a variant constructor is one error even when the field is unknown" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("eq_variant_unknown_field", "type Shape \{ Circle(r: Float) }\nfn main() \{\n    let c = Shape.Circle(q = 2.0)\n}\n", 1, ["keyword arguments use `:`"]),
+        expect_json("eq_some", "fn main() \{\n    let c = Some(x = 2)\n}\n", 1, ["keyword arguments use `:`"]),
+        expect_json_without("eq_variant_other_field_still_reports", "type Shape \{ Circle(r: Float, d: Float) }\nfn main() \{\n    let c = Shape.Circle(q = 2.0, z: 1.0)\n}\n", 3, ["keyword arguments use `:`", "has no field `z`"], ["has no field `q`"]),
+    ])
+}
+
+test "an equals sign in a call inside a string hole is one error at its place with a fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = "fn g(a: Int, *, b: Int) -> Int \{ a + b }\nfn main() \{\n    io.println(\"\{g(1, b = 2)}\")\n}\n"
+    report([
+        expect_json_without("eq_in_hole", src, 1, ["keyword arguments use `:`", "\"line\":3,\"col\":23"], ["InterpParseFailure"]),
+        expect_fixed("eq_in_hole", "g(1, b: 2)"),
+    ])
+}
+
+test "another parse failure in a string hole stays an interpolation error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("hole_bad_expr", "fn main() \{\n    io.println(\"\{1 +}\")\n}\n", 1, ["InterpParseFailure"]),
+    ])
+}

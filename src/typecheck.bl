@@ -12337,6 +12337,30 @@ fn tc_fnsig_kw_names(param_start: Int, param_count: Int, kw_start: Int) -> Str {
     out
 }
 
+// The callee's keyword parameters as a phrase: `a`, `a` and `b`, or `a`, `b` and `c`.
+fn tc_fnsig_kw_phrase(param_start: Int, param_count: Int, kw_start: Int) -> Str {
+    let mut names: List[Str] = []
+    let mut k = kw_start
+    while k < param_count {
+        names.push("`{fnsig_param_names.get(param_start + k) ?? ""}`")
+        k = k + 1
+    }
+    if names.len() < 2 { return names.join("") }
+    let last = names.pop().unwrap()
+    "{names.join(", ")} and {last}"
+}
+
+// The callee's keyword labels as written at a call, comma-joined: `from:`, `to:`.
+fn tc_fnsig_kw_labels(param_start: Int, param_count: Int, kw_start: Int) -> Str {
+    let mut out: List[Str] = []
+    let mut k = kw_start
+    while k < param_count {
+        out.push("`{fnsig_param_names.get(param_start + k) ?? ""}:`")
+        k = k + 1
+    }
+    out.join(", ")
+}
+
 // Both keyword-argument rules of sections/02_syntax.md 2.13, over one call against one
 // declared signature: a label resolves in the keyword-parameter namespace and nowhere else,
 // and a keyword parameter is reached by its label and never by position.
@@ -12423,9 +12447,10 @@ fn tc_check_keyword_args(fn_name: Str, sig: Int, args_sl: Int, self_offset: Int,
 
     if positional > declared_positional && kw_start < param_count {
         let arg = sublist_get(args_sl, declared_positional)
-        let nm = fnsig_param_names.get(param_start + kw_start) ?? ""
-        let declared = tc_fnsig_kw_names(param_start, param_count, kw_start)
-        diag_error_at("UnlabeledKeywordArg", UNLABELED_KEYWORD_ARG, "{declared} of `{fn_name}` are keyword parameters and take their arguments by label", arg, "label the argument already written: `{nm}: ...`")
+        let declared = tc_fnsig_kw_phrase(param_start, param_count, kw_start)
+        let verb = if param_count - kw_start == 1 { "is a keyword parameter and takes its argument" } else { "are keyword parameters and take their arguments" }
+        let labels = tc_fnsig_kw_labels(param_start, param_count, kw_start)
+        diag_error_at("UnlabeledKeywordArg", UNLABELED_KEYWORD_ARG, "{declared} of `{fn_name}` {verb} by label", arg, "label each argument with the parameter it is for ({labels}); check which value is which, as a label does not move a value")
         return 1
     }
 
@@ -13550,6 +13575,35 @@ fn tc_infer_module_qualified_call(node: Int, obj_name: Str, method: Str, obj_t: 
     tc_method_call_unanswered(node, method, obj_t, args_sl)
 }
 
+// Whether the fn or closure `decl` has a variadic parameter, which the parser has already
+// reported. A call to it has no parameter list to check against, so its one error stands alone.
+fn tc_params_have_variadic(decl: Int) -> Bool ! State {
+    if decl < 0 { return false }
+    let k = node_kind(decl)
+    if k != NodeKind.FnDef && k != NodeKind.Closure { return false }
+    let params = node_params(decl)
+    if params == -1 { return false }
+    let mut i = 0
+    while i < sublist_length(params) {
+        if node_op(sublist_get(params, i)) == parser.VARIADIC_PARAM_OP { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Whether a call's callee is a closure literal with a variadic parameter, written in place or
+// held by a `let`.
+fn tc_callee_closure_is_variadic(callee: Int) -> Bool ! State {
+    if callee < 0 { return false }
+    let k = node_kind(callee)
+    if k == NodeKind.Closure { return tc_params_have_variadic(callee) }
+    if k != NodeKind.Ident { return false }
+    let binder = tc_ident_binder_node(callee)
+    if binder < 0 || node_kind(binder) != NodeKind.LetBinding { return false }
+    let init = node_value(binder)
+    init >= 0 && node_kind(init) == NodeKind.Closure && tc_params_have_variadic(init)
+}
+
 // Validate a call against a fnsig: its keyword shape, its argument count, and each
 // argument's type. `self_offset` skips leading implicit params: 0 for free functions, 1 for
 // methods whose fnsig carries `self` as param 0 (so explicit arg `i` aligns to
@@ -13574,6 +13628,10 @@ fn check_arg_shapes_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offset
     // Every call against a declared signature reaches here, which is what makes the keyword
     // and count rules hold for `b.f(x: 1)` and not only for `f(x: 1)`. A call with no
     // arguments at all still owes a signature its keyword arguments and its count.
+    if tc_params_have_variadic(fnsig_pool.get(sig).unwrap().decl) {
+        tc_link_call_return(sig, call_node)
+        return tc_infer_arg_tids(args_sl)
+    }
     let kw_bad = tc_check_keyword_args(fn_name, sig, args_sl, self_offset, call_node)
     tc_link_call_return(sig, call_node)
     if kw_bad == 0 { tc_check_call_arity(fn_name, sig, args_sl, self_offset, call_node) }
@@ -16084,7 +16142,8 @@ fn tc_builtin_clause_header(eff: Str, root: Str, op: Str, m: Int) -> Option[Clau
         if name == "" { name = "_" }
         let text = "{name}: {type_to_str(fnsig_param_list.get(sig.params_start + i).unwrap())}"
         texts.push(text)
-        written.push(if i == kw_start { "-- {text}" } else { text })
+        if i == kw_start { written.push("*") }
+        written.push(text)
         i = i + 1
     }
     let ret = if sig.ret == TYPE_VOID { "" } else { " -> {type_to_str(sig.ret)}" }
@@ -16777,6 +16836,10 @@ fn tc_check_call_against_fn_tid(fn_tid: Int, args_sl: Int, label: Str, node: Int
     tc_link_value_call(node_left(node))
     let expected = fn_ty.params_count
     let got = if args_sl != -1 { sublist_length(args_sl) } else { 0 }
+    if tc_callee_closure_is_variadic(node_left(node)) {
+        let _ = tc_infer_arg_tids(args_sl)
+        return fn_ty.inner1
+    }
     if tc_report_label_through_value(args_sl, label) == 1 { return fn_ty.inner1 }
     if got != expected {
         tc_error_at("{label} expects {expected} argument(s), got {got}", node)
@@ -40345,7 +40408,7 @@ fn nr_report_row_spill(owner: Int, more: List[Str], end_line: Int, end_col: Int)
 }
 
 fn nr_param_is_untyped(p: Int) -> Bool {
-    node_type_ann(p) == -1 && node_type_name(p) == "" && !nr_walk.untyped_params.contains(p)
+    node_op(p) != parser.VARIADIC_PARAM_OP && node_type_ann(p) == -1 && node_type_name(p) == "" && !nr_walk.untyped_params.contains(p)
 }
 
 // E0328 at the name of `p`. When `want` names the type the parameter must have, the help names
@@ -45336,6 +45399,7 @@ fn tc_left_out_run(c: CandidateCall, im: Int) -> Int ! TypeCheck.Resolve, TypeCh
 // count is the call's count. The keyword names, then the count, then each type; a wrong label
 // is named alone, as a method call names it.
 fn tc_check_qualified_trait_args(shown: Str, sig: Int, args_sl: Int, node: Int, binds: Map[Str, Int]) -> List[Int] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_params_have_variadic(fnsig_pool.get(sig).unwrap().decl) { return tc_infer_arg_tids(args_sl) }
     let want = fnsig_pool.get(sig).unwrap().params_count
     let kw_bad = tc_check_keyword_args(shown, sig, args_sl, 0, node)
     // Counted after the keyword check, which appends each omitted defaulted keyword.
@@ -54317,7 +54381,7 @@ fn tc_check_param_defaults(fn_node: Int) ! Diag.Report {
             if node_int_val(pn) == 0 {
                 diag_error_at("PositionalParamDefault", POSITIONAL_PARAM_DEFAULT,
                     "`{nm}` is a positional parameter and cannot carry a default value", pn,
-                    "move it after the `--` separator, which also makes it keyword-required")
+                    "move it after the `*` marker, which also makes it keyword-required")
             } else if tc_is_const_expr(dflt, true) == 0 {
                 // A keyword default is filled at each call, so a foreign constant's bare name
                 // there needs no value now (§9.1). Anything built over one does.
@@ -61817,7 +61881,7 @@ fn tc_check_field_default_const(td: Int, f: Int, dflt: Int, field_tid: Int) ! Di
         let fcn = tc_foreign_const_spelling(fc)
         // A keyword default admits the bare name only, so anything built over it, even
         // `Some(SIGBUS)`, is computed in the body.
-        let help = if fc == dflt { "use a keyword default on a constructor fn: `fn {tc_snake_case(tname)}{binders}(-- {fname}: {fty} = {fcn}) -> {ret}`{or_option}" } else { in_body }
+        let help = if fc == dflt { "use a keyword default on a constructor fn: `fn {tc_snake_case(tname)}{binders}(*, {fname}: {fty} = {fcn}) -> {ret}`{or_option}" } else { in_body }
         diag_error_at("NonConstExpr", NON_CONST_EXPR,
             "a field default must be const, because `const X = {tname} \{}` fills it. `{fcn}` is a foreign constant (the target's C headers set it)", fc, help)
         return

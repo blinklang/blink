@@ -6,6 +6,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A bare variant of a user enum in an expression is now error E0554 UnqualifiedVariant (sections 3.4 and 2.12.1).** Before, `let c = Red`, `Circle(1.0)` and `NotFound { msg: m }` built the variant when one enum in reach declared it, and a name that two enums declared was E0519 AmbiguousConstruction. Now each form needs its enum: `Color.Red`, `Shape.Circle(1.0)`, `QueryError.NotFound { msg: m }`, also with an expected type and also for stdlib enums (`Ordering.Less`). `blink fix` writes the enum when only one fits. Only `Some`, `None`, `Ok` and `Err` stay bare, and a bare one is always the prelude variant. Patterns do not change. A `let`, `const`, `fn` or type named like a user variant is now legal. A module-scope name that is one of the four is error E1016 DuplicateModuleBinding, and a local one is warning W1011 ShadowedVariant. E0519 is retired.
 
+## What's New (v0.65.0)
+
+- **`*` is the marker that starts the keyword parameters (section 2.13).** `fn move(a: Int, *, to: Int = 0)` takes `a` by place and `to` by label, in a fn, a closure, a trait method and an impl method. The older `--` marker still parses and means the same, and the formatter, `blink doc`, `blink query` and the language server print `*,` for both. A `*` with no keyword parameter after it, a `*` with no comma after it, a second marker, and `*args` or `**kw` are each one error, and a call `f(1, name = 2)` is one error that `blink fix` repairs to `name: 2`. E0529 now names the keyword parameters, in the singular or plural, and gives no fix.
+
 ## Breaking Changes (v0.64.0)
 
 - **`blink llms` and `blink llms --full` no longer print the release history.** Before, each printed the whole CHANGELOG.md after the reference text, about 480 KB. Now each prints the reference file alone. `blink llms --topic breaking`, `--topic new`, `--topic v0.63` and `blink llms --list` still read the history. A script that read the history from `blink llms --full` must call `--topic`.

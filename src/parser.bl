@@ -5,7 +5,7 @@ import lexer.{Lex, TokenColumns, lex, tokens, tokens_swap, is_utf8_text, numeric
 import std.path.{path_dirname}
 import diagnostics.{
     Diag, diag_error, diag_error_range, diag_error_range_label, diag_source_file, diag_ice_abort, PARSER_INTERNAL_LIMIT, PARSER_INTERNAL_LIMIT_NAME,
-    diag_error_span_label_at_notes, diag_count, diag_entry_count, diag_errors_since, diag_any_errors_since, diag_truncate, diag_file_for_node,
+    diag_error_span_label_at_notes, diag_count, diag_entry_count, diag_errors_since, diag_errors_since_message, diag_any_errors_since, diag_truncate, diag_file_for_node,
     INLINE_MODULE_NOT_SUPPORTED, UNEXPECTED_ANNOTATION, UNEXPECTED_TOKEN, FINAL_REQUIRES_BODY,
     UNEXPECTED_TOKEN_STRING, UNEXPECTED_TOKEN_PATTERN, KEYWORD_AS_IDENTIFIER,
     diag_error_span, diag_set_last_fix_at, MUT_ON_PATTERN,
@@ -4659,37 +4659,8 @@ fn parse_fn_def(owner_ok: Bool) -> Int ! Parse.Advance, Parse.Build, Diag.Report
         tparams = parse_type_params()
     }
     expect(TokenKind.LParen)
-    let params = new_sublist()
-    let mut kw_only = false
-    skip_newlines()
-    if at(TokenKind.DashDash) {
-        advance()
-        kw_only = true
-    }
-    if !at(TokenKind.RParen) {
-        let p = parse_param()
-        if kw_only { node_set_int_val(p, 1) }
-        sublist_push(params, p)
-        let mut prev_param = p
-        while at(TokenKind.Comma) {
-            advance()
-            skip_newlines()
-            if at(TokenKind.RParen) {
-                break
-            }
-            if at(TokenKind.DashDash) {
-                advance()
-                kw_only = true
-            }
-            let p2 = parse_param_after(prev_param)
-            if kw_only { node_set_int_val(p2, 1) }
-            sublist_push(params, p2)
-            prev_param = p2
-        }
-        skip_newlines()
-    }
+    let params = parse_fn_params()
     expect(TokenKind.RParen)
-    finalize_sublist(params)
     let mut ret_str = ""
     let mut ret_ann = -1
     if at(TokenKind.Arrow) {
@@ -5038,42 +5009,228 @@ fn parse_decl_row(ret_ann: Int) -> DeclRow ! Parse.Advance, Parse.Build, Diag.Re
     DeclRow { effects: effects_sl, empty_line: empty_row_line, empty_col: empty_row_col, empty_end_col: empty_row_end_col }
 }
 
+// The source text of tokens `from` up to `to`, with the spacing the source has. A message names
+// a type with it where no node holds the spelling.
+fn tokens_text(from: Int, to: Int) -> Str {
+    let mut out = ""
+    let mut i = from
+    while i < to && i < tokens.values.len() {
+        if i > from {
+            let same_line = tokens.lines.get(i).unwrap() == tokens.lines.get(i - 1).unwrap()
+            if !same_line || tokens.cols.get(i).unwrap() != tokens.end_cols.get(i - 1).unwrap() { out = out.concat(" ") }
+        }
+        out = out.concat(tokens.values.get(i).unwrap())
+        i = i + 1
+    }
+    out
+}
+
+// The `op` of a variadic parameter the parser read as `List[T]`. The one error for it is the
+// parse error, so a missing type is not a second one.
+pub const VARIADIC_PARAM_OP = "variadic"
+
+// Whether the run of `*` at `pos` is the keyword marker: a comma or the end of the list
+// follows it. `**` has no meaning of its own, so a bare run reads as the marker too.
+fn star_is_marker() -> Bool {
+    let mut p = pos
+    while peek_kind_at(p) == TokenKind.Star { p = p + 1 }
+    while peek_kind_at(p) == TokenKind.Newline { p = p + 1 }
+    let k = peek_kind_at(p)
+    k == TokenKind.Comma || k == TokenKind.RParen
+}
+
+// A `*` and a parameter with a space or a newline between them: the marker, the comma
+// forgotten. `*name` with nothing between is a variadic parameter.
+fn star_before_name_apart() -> Bool {
+    let k1 = peek_kind_at(pos + 1)
+    if k1 == TokenKind.Ident || k1 == TokenKind.Mut {
+        return tokens.cols.get(pos + 1).unwrap() != tokens.end_cols.get(pos).unwrap()
+    }
+    let mut p = pos + 1
+    if peek_kind_at(p) != TokenKind.Newline { return false }
+    while peek_kind_at(p) == TokenKind.Newline { p = p + 1 }
+    peek_kind_at(p) == TokenKind.Ident || peek_kind_at(p) == TokenKind.Mut
+}
+
+// Skips to the `,` or `)` that ends the parameter, at depth 0 of (), [] and {}. The one error for
+// a parameter is already reported, so what is left of it is read no further.
+fn skip_to_param_end() ! Parse.Advance {
+    let mut depth = 0
+    while !at(TokenKind.EOF) {
+        let k = peek_kind()
+        if depth == 0 && (k == TokenKind.Comma || k == TokenKind.RParen) { return }
+        if k == TokenKind.LParen || k == TokenKind.LBracket || k == TokenKind.LBrace {
+            depth = depth + 1
+        } else if k == TokenKind.RParen || k == TokenKind.RBracket || k == TokenKind.RBrace {
+            if depth > 0 { depth = depth - 1 }
+        }
+        advance()
+    }
+}
+
+// `*args: T` or `**kw: T`. Blink has no variadic parameters; the parameter is read as the
+// `List[T]` the message asks for, so the body checks with it and the error stands alone.
+fn parse_variadic_param() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    let line = peek_line()
+    let col = peek_col()
+    while at(TokenKind.Star) { advance() }
+    let mut name = ""
+    let mut keyword_name = false
+    if at(TokenKind.Ident) {
+        name = advance_value()
+    } else if is_keyword(peek_kind()) {
+        keyword_name = true
+        advance()
+    }
+    let mut elem = "T"
+    let mut elem_ann = -1
+    if at(TokenKind.Colon) {
+        advance()
+        let from = pos
+        elem_ann = parse_type_annotation()
+        elem = tokens_text(from, pos)
+    }
+    let end_pos = pos - 1
+    let end_col = if tokens.lines.get(end_pos).unwrap() == line { tokens.end_cols.get(end_pos).unwrap() } else { col + 1 }
+    let help = if keyword_name { "name the parameter and pass a list" } else {
+        let shown = if name == "" { "args" } else { name }
+        "write `{shown}: List[{elem}]` and pass a list"
+    }
+    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "Blink has no variadic parameters; take `List[{elem}]`", line, col, end_col, help)
+    skip_to_param_end()
+    let mut list_ann = -1
+    if elem_ann != -1 {
+        let elems = new_sublist()
+        sublist_push(elems, elem_ann)
+        finalize_sublist(elems)
+        list_ann = node_count()
+        node_push(AstNode { kind: NodeKind.TypeAnn, name: "List", op: COMPILER_KNOWN_TYPE_ANN, elements: elems, line: line, col: col })
+        let (l0, c0, l1, c1) = node_written_span(elem_ann)
+        written_put(list_ann, written_pack(l0, c0), written_pack(l1, c1))
+    }
+    let type_name = if list_ann == -1 { "" } else { "List" }
+    let nd = node_count()
+    node_push(AstNode { kind: NodeKind.Param, name: name, type_name: type_name, type_ann: list_ann, value: -1, op: VARIADIC_PARAM_OP, line: line, col: col })
+    nd
+}
+
+// Reads the marker: its `*` (a bare `**` too), the newlines after it, and the comma that follows.
+fn skip_marker_run() ! Parse.Advance {
+    while at(TokenKind.Star) { advance() }
+    skip_newlines()
+    if at(TokenKind.Comma) {
+        advance()
+        skip_newlines()
+    }
+}
+
+// Everything between `(` and `)` of a fn or closure signature. The marker (§2.13) is one item
+// of the list: `*` and a comma. The older `--` leads the first keyword parameter and takes no
+// comma. Each parameter after either is a keyword parameter.
+fn parse_fn_params() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    let params = new_sublist()
+    let mut kw_only = false
+    let mut star_marked = false
+    let mut dd_marked = false
+    let mut marker_err = false
+    let mut last_marker_line = 0
+    let mut last_marker_col = 0
+    let mut ends_in_marker = false
+    let mut need_sep = false
+    let mut prev_param = -1
+    skip_newlines()
+    while true {
+        if need_sep {
+            if !at(TokenKind.Comma) { break }
+            advance()
+            skip_newlines()
+        }
+        if at(TokenKind.RParen) || at(TokenKind.EOF) { break }
+        if at(TokenKind.DashDash) {
+            if star_marked {
+                marker_err = true
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", peek_line(), peek_col(), peek_end_col(), "remove this marker; every parameter after the first one is a keyword parameter")
+            }
+            advance()
+            dd_marked = true
+            kw_only = true
+            if !need_sep && at(TokenKind.RParen) { break }
+            if at(TokenKind.Star) && star_is_marker() {
+                marker_err = true
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", peek_line(), peek_col(), peek_col() + 1, "remove this `*`; every parameter after the first one is a keyword parameter")
+                skip_marker_run()
+                need_sep = false
+                prev_param = -1
+                continue
+            }
+        } else if at(TokenKind.Star) {
+            if star_is_marker() {
+                let (ml, mc) = (peek_line(), peek_col())
+                let mut run_end = pos
+                while peek_kind_at(run_end) == TokenKind.Star { run_end = run_end + 1 }
+                if run_end - pos > 1 {
+                    marker_err = true
+                    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "Blink has no variadic parameters; the keyword marker is one `*`", ml, mc, mc + run_end - pos, "write `*,`")
+                }
+                if star_marked || dd_marked {
+                    marker_err = true
+                    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", ml, mc, mc + 1, "remove this `*`; every parameter after the first one is a keyword parameter")
+                }
+                star_marked = true
+                kw_only = true
+                ends_in_marker = true
+                last_marker_line = ml
+                last_marker_col = mc
+                skip_marker_run()
+                need_sep = false
+                prev_param = -1
+                continue
+            }
+            if star_before_name_apart() {
+                let (ml, mc) = (peek_line(), peek_col())
+                let mut np = pos + 1
+                while peek_kind_at(np) == TokenKind.Newline { np = np + 1 }
+                let shown = if peek_kind_at(np) == TokenKind.Mut && peek_kind_at(np + 1) == TokenKind.Ident { "mut {tokens.values.get(np + 1).unwrap()}" } else { tokens.values.get(np).unwrap() }
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a comma must follow the keyword marker `*`", ml, mc, mc + 1, "write `*, {shown}: ...`")
+                marker_err = true
+                star_marked = true
+                kw_only = true
+                advance()
+                skip_newlines()
+                need_sep = false
+                prev_param = -1
+                continue
+            }
+            let v = parse_variadic_param()
+            if kw_only { node_set_int_val(v, 1) }
+            sublist_push(params, v)
+            prev_param = v
+            ends_in_marker = false
+            need_sep = true
+            continue
+        }
+        let p = if prev_param == -1 { parse_param() } else { parse_param_after(prev_param) }
+        if kw_only { node_set_int_val(p, 1) }
+        sublist_push(params, p)
+        prev_param = p
+        ends_in_marker = false
+        need_sep = true
+    }
+    skip_newlines()
+    if ends_in_marker && !marker_err {
+        diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "no keyword parameter follows `*`", last_marker_line, last_marker_col, last_marker_col + 1, "write the keyword parameters after `*,`, or remove it")
+    }
+    finalize_sublist(params)
+    params
+}
+
 fn parse_closure() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let line = peek_line()
     let col = peek_col()
     expect(TokenKind.Fn)
     expect(TokenKind.LParen)
-    let params = new_sublist()
-    let mut cl_kw_only = false
-    skip_newlines()
-    if at(TokenKind.DashDash) {
-        advance()
-        cl_kw_only = true
-    }
-    if !at(TokenKind.RParen) {
-        let cp = parse_param()
-        if cl_kw_only { node_set_int_val(cp, 1) }
-        sublist_push(params, cp)
-        let mut prev_param = cp
-        while at(TokenKind.Comma) {
-            advance()
-            skip_newlines()
-            if at(TokenKind.RParen) {
-                break
-            }
-            if at(TokenKind.DashDash) {
-                advance()
-                cl_kw_only = true
-            }
-            let cp2 = parse_param_after(prev_param)
-            if cl_kw_only { node_set_int_val(cp2, 1) }
-            sublist_push(params, cp2)
-            prev_param = cp2
-        }
-        skip_newlines()
-    }
+    let params = parse_fn_params()
     expect(TokenKind.RParen)
-    finalize_sublist(params)
     let mut ret_str = ""
     let mut ret_ann = -1
     if at(TokenKind.Arrow) {
@@ -6768,6 +6925,11 @@ fn skip_named_arg_label() ! Parse.Advance {
     }
 }
 
+// The `op` of a keyword argument written `name = value`. Its one error is the parse error, so a
+// check of the label does not report the same argument again.
+pub const EQUALS_LABEL_OP = "="
+const EQUALS_LABEL_MESSAGE = "keyword arguments use `:`"
+
 @allow(UnrestoredMutation, IncompleteStateRestore)
 fn parse_maybe_named_arg() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     if at(TokenKind.Ident) {
@@ -6776,12 +6938,21 @@ fn parse_maybe_named_arg() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
         let na_col = peek_col()
         let label = peek_value()
         advance()
-        if at(TokenKind.Colon) {
+        if at(TokenKind.Colon) || at(TokenKind.Equals) {
+            let mut op = ""
+            if at(TokenKind.Equals) {
+                op = EQUALS_LABEL_OP
+                let label_end = tokens.end_cols.get(pos - 1).unwrap()
+                let eq_end = peek_end_col()
+                let before = diag_entry_count()
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, EQUALS_LABEL_MESSAGE, na_line, na_col, eq_end, "write `{label}: ...`")
+                if diag_entry_count() > before { diag_set_last_fix_at("write `:` for `=`", ":", na_line, label_end, na_line, eq_end) }
+            }
             advance()
             skip_newlines()
             let inner = parse_expr()
             let nd = node_count()
-            node_push(AstNode { kind: NodeKind.NamedArg, name: label, value: inner, line: na_line, col: na_col })
+            node_push(AstNode { kind: NodeKind.NamedArg, name: label, value: inner, op: op, line: na_line, col: na_col })
             return nd
         } else {
             pos = saved
@@ -7182,7 +7353,8 @@ fn parse_interp_string() -> Int ! Diag.Report, Parse.Advance, Parse.Build {
             // A mix of operator groups leaves a whole expression behind, so its E1127 stands
             // instead of collapsing into InterpParseFailure. An E1130 belongs to a string nested
             // in this hole, which recovered on its own.
-            let kept = diag_errors_since(entries_before, MIXED_OPERATOR_PRECEDENCE) + diag_errors_since(entries_before, INTERP_DOUBLE_BRACE)
+            // A `name = value` argument is one error with a fix at its own place, so it stands too.
+            let kept = diag_errors_since(entries_before, MIXED_OPERATOR_PRECEDENCE) + diag_errors_since(entries_before, INTERP_DOUBLE_BRACE) + diag_errors_since_message(entries_before, UNEXPECTED_TOKEN, EQUALS_LABEL_MESSAGE)
             if diag_count - errs_before > kept {
                 interp_failed = 1
             } else if !at(TokenKind.InterpEnd) {

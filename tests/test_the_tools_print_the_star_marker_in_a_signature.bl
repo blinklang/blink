@@ -1,0 +1,119 @@
+// sections/02_syntax.md §2.13: the formatter, `blink doc`, `blink query` and the language
+// server print the keyword marker as `*,` before the first keyword parameter, whichever
+// spelling the source used, and the formatter's output is a fixed point. A closure keeps its
+// marker too.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/the_tools_print_the_star_marker_in_a_signature"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn lines(xs: List[Str]) -> Str {
+    xs.join("\n").concat("\n")
+}
+
+fn project(src: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}/src")
+    fs.write("{DIR}/src/m.bl", src).unwrap()
+}
+
+fn go_source() -> Str {
+    lines([
+        "pub fn go(a: Int, *, b: Int) -> Int \{ a + b }",
+        "",
+        "fn main() \{",
+        "    io.println(\"\{go(1, b: 2)}\")",
+        "}",
+    ])
+}
+
+test "fmt keeps a star marker and rewrites a double dash marker to it" {
+    project(lines([
+        "fn f(a: Int, *, b: Int) -> Int \{ a + b }",
+        "fn g(a: Int, -- b: Int, c: Int = 3) -> Int \{ a + b + c }",
+        "fn h(-- a: Int) -> Int \{ a }",
+        "trait T \{ fn m(self, a: Int, *, k: Int = 2) -> Int }",
+        "fn main() \{",
+        "    let c = fn(a: Int, *, b: Int) -> Int \{ a + b }",
+        "    let d = fn(a: Int, -- b: Int) -> Int \{ a + b }",
+        "    io.println(\"\{f(1, b: 2)}\{g(1, b: 2)}\{h(a: 1)}\{c(1, 2)}\{d(1, 2)}\")",
+        "}",
+    ]))
+    let r = blink_in_dir("fmt src/m.bl")
+    assert_eq(r.end, ChildEnd.Exited(0), "{r.out}{r.err_out}")
+    let once = fs.read("{DIR}/src/m.bl").unwrap()
+    assert(once.contains("fn f(a: Int, *, b: Int) -> Int"), once)
+    assert(once.contains("fn g(a: Int, *, b: Int, c: Int = 3) -> Int"), once)
+    assert(once.contains("fn h(*, a: Int) -> Int"), once)
+    assert(once.contains("fn m(self, a: Int, *, k: Int = 2) -> Int"), once)
+    assert(once.contains("let c = fn(a: Int, *, b: Int) -> Int"), once)
+    assert(once.contains("let d = fn(a: Int, *, b: Int) -> Int"), once)
+    assert(!once.contains("--"), once)
+    let _ = blink_in_dir("fmt src/m.bl")
+    let twice = fs.read("{DIR}/src/m.bl").unwrap()
+    assert_eq(twice, once)
+    let chk = blink_in_dir("check src/m.bl")
+    assert_eq(chk.end, ChildEnd.Exited(0), "{chk.out}{chk.err_out}")
+}
+
+test "fmt puts the marker on its own line in a wrapped signature" {
+    project(lines([
+        "fn long_name_for_wrapping(first_parameter: Int, second_parameter: Int, *, third_parameter: Int, fourth_parameter: Int = 4) -> Int \{",
+        "    first_parameter + second_parameter + third_parameter + fourth_parameter",
+        "}",
+        "fn main() \{ io.println(\"\{long_name_for_wrapping(1, 2, third_parameter: 3)}\") }",
+    ]))
+    let _ = blink_in_dir("fmt src/m.bl")
+    let once = fs.read("{DIR}/src/m.bl").unwrap()
+    assert(once.contains("\n    *,\n    third_parameter: Int,"), once)
+    let _ = blink_in_dir("fmt src/m.bl")
+    assert_eq(fs.read("{DIR}/src/m.bl").unwrap(), once)
+    let chk = blink_in_dir("check src/m.bl")
+    assert_eq(chk.end, ChildEnd.Exited(0), "{chk.out}{chk.err_out}")
+}
+
+test "blink doc prints the marker in a signature" {
+    project(go_source())
+    let r = blink_in_dir("doc m")
+    assert(r.out.contains("fn go(a: Int, *, b: Int) -> Int"), "{r.out}{r.err_out}")
+}
+
+test "blink query prints the marker in the signature" {
+    project(go_source())
+    let r = blink_in_dir("query src/m.bl --fn go")
+    assert(r.out.contains("\"signature\":\"go(Int,*,Int) -> Int\""), "{r.out}{r.err_out}")
+}
+
+fn lsp_msg(body: Str) -> Str {
+    "Content-Length: {body.byte_len()}\r\n\r\n{body}"
+}
+
+fn at(id: Int, method: Str, uri: Str, line: Int, ch: Int) -> Str {
+    lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/{method}\",\"params\":\{\"textDocument\":\{\"uri\":\"{uri}\"\},\"position\":\{\"line\":{line},\"character\":{ch}\}\}\}")
+}
+
+test "hover and signature help show the marker and count only the parameters" {
+    project(go_source())
+    let uri = "file://{DIR}/src/m.bl"
+    let mut input = lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{\"capabilities\":\{\}\}\}")
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":\{\}\}"))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":\{\"textDocument\":\{\"uri\":\"{uri}\",\"languageId\":\"blink\",\"version\":1,\"text\":\"\"\}\}\}"))
+    input = input.concat(at(3, "hover", uri, 3, 18))
+    input = input.concat(at(4, "signatureHelp", uri, 3, 25))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null\}"))
+    input = input.concat(lsp_msg("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":\{\}\}"))
+    fs.write("{DIR}/in.bin", input).unwrap()
+    let out = sh("cd {DIR} && timeout 60 $(cd - >/dev/null; pwd)/build/blink lsp < {DIR}/in.bin").out
+    assert(out.contains("fn go(Int,*,Int) -> Int"), out)
+    assert(out.contains("\"label\":\"fn go(Int,*,Int) -> Int\""), out)
+    assert_eq(out.split("\"label\":[").len() - 1, 2, out)
+    assert(out.contains("\"activeParameter\":1"), out)
+}
