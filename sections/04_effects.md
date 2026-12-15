@@ -4812,10 +4812,10 @@ The second note is the same for every marked effect. The compiler fills in one o
 `Time` is the case that needs this line. A `Time` handler that answers `read` and omits `monotonic`:
 
 ```blink
-fn fixed_clock() -> Handler[Time] {
+fn fixed_clock() -> Handler[Time ! Time.Read] {
     handler Time {
         fn read() -> Instant { Instant.from_epoch_secs(0) }
-        fn sleep(d: Duration) { }
+        fn sleep(_d: Duration) { }
     }
 }
 ```

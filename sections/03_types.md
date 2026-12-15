@@ -1885,7 +1885,7 @@ fn trees(x: I8, u: U8, m: U64) -> U64 {
                                 //   warning[LiteralArithmeticOverflow]; RUNTIME PANIC: U8 overflow in addition
     let k = u + (300 - 100)     // error[IntLiteralOutOfRange]: 300 does not fit in U8 (0 to 255)
     let n = 1 + (2 * 3)         // OK: both operands are literal trees and no type reaches them, so Int
-    let p = x + (n * 3)         // error: `n` is a name, so (n * 3) is not a literal tree; it is Int
+    let p = x + (n * 3)         // error[TypeError]: `n` is a name, so (n * 3) is not a literal tree; it is Int
     m
 }
 ```
@@ -2145,7 +2145,7 @@ let doubled = names.map(fn(n) {   // List[Str]
 ```blink
 fn bad(x) -> Int { 1 }                      // error[E0328]: `x` has no type
 fn good(x: Int) -> Int { 1 }                // OK
-let f = fn(x) { x }                         // OK: a closure takes the type from its context
+let f: fn(Int) -> Int = fn(x) { x }         // OK: a closure takes the type from its context
 effect Ee { effect Op { fn op(x) -> Int } } // error[E0328]: an operation is a signature
 ```
 
@@ -2153,7 +2153,7 @@ effect Ee { effect Op { fn op(x) -> Int } } // error[E0328]: an operation is a s
 
 **Bidirectional inference.** Type information flows both forward (from definitions to uses) and backward (from uses to definitions). This handles common patterns without annotation:
 
-```blink
+```blink fragment
 // Forward: type of map's output inferred from closure body
 let lengths = names.map(fn(n) { n.len() })   // List[Int]
 
@@ -7582,6 +7582,10 @@ fn f[T, T](a: T) -> Int { 1 }
 //   note: `T` is first declared here
 //   help: rename it
 
+trait Wrap {
+    fn wrap[U](self, u: U) -> (Int, U)
+}
+
 impl[T] Wrap for List[T] {
     fn wrap[T](self, u: T) -> (Int, T) { (self.len(), u) }
     // error[DuplicateTypeParam] (E0326): `T` is already a type parameter of this impl
@@ -8111,8 +8115,10 @@ type W { s: S[Bad] }                     // E0306 at `Bad`
 type A = S[Bad]                          // E0306 at `Bad`
 fn f2(s: S[Good]) -> Int { s.v.m() }     // OK: `Good` has its own impl of `Tr`
 
-let mut xs = []
-xs.push(S { v: Good { x: 1 } })          // OK: inference fixes T := Good
+fn f3() {
+    let mut xs = []
+    xs.push(S { v: Good { x: 1 } })      // OK: inference fixes T := Good
+}
 ```
 
 A `Display` bound gives E0523 in the same places:
@@ -8495,7 +8501,7 @@ A polymorphic impl is parameterized over one or more type variables and may appl
 
 ```blink
 impl[T] Display for List[T] where T: Display {
-    fn fmt(self, mut sb: StringBuilder) ! Fmt {
+    fn fmt(self, mut sb: StringBuilder) {
         sb.write("[")
         let mut first = true
         for item in self {
@@ -8581,7 +8587,7 @@ impl[T] Sum for List[T] where T: Add[T, Output = T] + Zero {
 
 // Compile error: body inspects T's identity
 impl[T] Display for List[T] where T: Display {
-    fn fmt(self, mut sb: StringBuilder) ! Fmt {
+    fn fmt(self, mut sb: StringBuilder) {
         if T == Int { sb.write("(ints)") }  // ERROR: cannot dispatch on T
         // ...
     }

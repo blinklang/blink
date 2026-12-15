@@ -103,3 +103,40 @@ md_table_rows() {
         }
     ' "$1"
 }
+
+# md_blink_blocks <dir> <file>...: writes the text of each ```blink fence to
+# <dir>/<n>.bl, n = 00001, 00002, ... in file order, and prints one line per
+# block: <n>\t<file>\t<line of the opening fence>\t<info string after `blink`>.
+# The indent of the fence comes off each line, as CommonMark renders it, so
+# a block inside a list item has the same text as one outside it.
+md_blink_blocks() {
+    awk -v dir="$1" "$_spec_md_fence"'
+        {
+            was = fmark
+            in_fence()
+            if (was == "" && fmark != "") {
+                inblink = 0
+                info = $0
+                match(info, /^[ \t]*/); indent = RLENGTH
+                info = substr(info, indent + length(fmark) + 1)
+                sub(/^[ \t]+/, "", info); sub(/[ \t]+$/, "", info); gsub(/\t/, " ", info)
+                if (info !~ /^blink( |$)/) next
+                sub(/^blink */, "", info)
+                inblink = 1
+                out = sprintf("%s/%05d.bl", dir, ++n)
+                printf "" > out
+                printf "%05d\t%s\t%d\t%s\n", n, FILENAME, FNR, info
+                next
+            }
+            if (was != "" && fmark == "") {
+                if (inblink) close(out)
+                inblink = 0
+                next
+            }
+            if (!inblink) next
+            s = $0
+            for (i = 0; i < indent && s ~ /^[ \t]/; i++) s = substr(s, 2)
+            print s > out
+        }
+    ' "${@:2}"
+}

@@ -569,8 +569,8 @@ pub let SIGBUS: Str                     // error[ForeignConstForm]: a foreign co
 pub let mut last_sig: Int               // error[ForeignConstForm]: a foreign constant is not `mut`
                                         // help: remove `mut`
 
-@ffi("SIGBUS")
-pub let SIGBUS: Int                     // error[ForeignConstNoHeader]: `SIGBUS` is a C macro, and a macro has no linkage
+@ffi("SIGSEGV")
+pub let SIGSEGV: Int                    // error[ForeignConstNoHeader]: `SIGSEGV` is a C macro, and a macro has no linkage
                                         // help: add `header: "signal.h"`
 ```
 
@@ -1409,7 +1409,7 @@ A handful of diagnostics exist to force a **record**, not to report a mistake. T
 
 **`audit:` is mandatory and non-empty.** `@trusted` without an `audit:` argument, or with an empty one, is rejected. A bare `@trusted` would silence the diagnostic and record nothing, which is the one outcome the annotation exists to prevent.
 
-```blink
+```blink package=audited
 @ffi("sqlite3", "sqlite3_open")
 @trusted(audit: "DB-003")           // OK
 fn sqlite3_open(filename: Ptr[U8], db: Ptr[Ptr[Void]]) -> Int ! FS.Read, FS.Write, FS.Delete
@@ -3670,19 +3670,19 @@ type Ts { tv_sec: I64, tv_nsec: I64 }       // passes on x86_64-linux-gnu
 
 @ffi.struct(header: "time.h", name: "timespec")
 type TsSmall { tv_sec: I64, tv_nsec: I32 }
-// error[ForeignStructMismatch] (E0862) at the @ffi.struct line
+// blink build: error[ForeignStructMismatch] (E0862) at the @ffi.struct line
 //   `@ffi.struct` `TsSmall` does not match C struct `timespec` on x86_64-linux-gnu:
 //   FieldSize: field `tv_nsec` has another size in C (`I32` is 4 bytes)
 
 @ffi.struct(header: "time.h", name: "timespec")
 type TsExtra { tv_sec: I64, tv_nsec: I64, extra: I64 }
-// error[ForeignStructMismatch] (E0862) at the @ffi.struct line
+// blink build: error[ForeignStructMismatch] (E0862) at the @ffi.struct line
 //   `@ffi.struct` `TsExtra` does not match C struct `timespec` on x86_64-linux-gnu:
 //   NoField: C struct `timespec` has no field `extra`, or `extra` is a bit-field
 
 @ffi.struct(header: "time.h", name: "timespek")
 type TsTypo { tv_sec: I64, tv_nsec: I64 }
-// error[ForeignStructMismatch] (E0862) at the @ffi.struct line
+// blink build: error[ForeignStructMismatch] (E0862) at the @ffi.struct line
 //   `TsTypo` names `timespek`, but `time.h` declares no complete struct tag and no
 //   complete typedef name `timespek` on x86_64-linux-gnu
 //   help: check the spelling of `name:`; a C type with no visible fields is an `@ffi.opaque`
@@ -4604,7 +4604,7 @@ error[ModuleNotFound]: module not found: sqlite
 
 **Two dependencies with one last segment.** `acme/json` and `zed/json` are two packages, and a program can use both. Both imports bind the qualifier `json`, so the second import is `AmbiguousImport` (E1005, *Imported Names* below), and the help gives an `as` alias. There is no other code for this case:
 
-```blink
+```blink package=imports
 import acme.json
 import zed.json               // error[E1005]: the qualifier `json` is imported twice
 ```
@@ -4929,7 +4929,7 @@ pub import c1
 pub import c2        // error[E1005]: the same; the kind of the item does not matter
 ```
 
-```blink
+```blink package=imports
 // facade.bl
 pub import b1.{G}
 pub import b2.{G}    // error[E1005]: the same rule for selective re-exports
@@ -5017,7 +5017,7 @@ error[E1012]: `G` is both re-exported and declared in module `facade`
   |         ^ also declared here
 ```
 
-```blink
+```blink package=imports
 import alpha.{Point}
 
 type Point {    // error[E1012]: `Point` is imported from `alpha`
@@ -5040,7 +5040,7 @@ error[E1012]: `Point` is both imported and declared in module `main`
 
 The check uses the name that the import binds, which is the name after `as` when there is one:
 
-```blink
+```blink package=imports
 import alpha.{Point as P}
 type P { b: Int }        // error[E1012]: `P` is both imported and declared
 ```
@@ -5054,7 +5054,7 @@ type Point { b: Int }    // OK: the import binds `AlphaPoint`, not `Point`
 
 A qualifier collides the same way. A whole-module import binds its qualifier, the leaf name or the name after `as`. A selective import binds its qualifier too, because it also gives qualified access (§10.1 *Qualified Access*). Its qualifier is the leaf name, or the name after an `as` that comes before the list (*Import Aliases*):
 
-```blink
+```blink package=imports
 import alpha
 import beta as b
 import gamma.{Point}
@@ -5089,7 +5089,7 @@ When several import entries collide with one declaration, each entry gets its ow
 
 Each file has its own binding table. A selective import binds each listed name and its qualifier, and a whole-module import binds only its qualifier. The qualifier is the leaf name of the module path, or the name after the `as` that follows the path (*Import Aliases*). Bare names and qualifiers share one table, because `X.y` can be qualified access or access through a type. Two imports in one file that bind one name to different items are a compile error, `AmbiguousImport` (E1005). One entry never collides with itself: when an entry lists a name equal to its own qualifier, the listed item hides the qualifier (*A listed name that equals its own qualifier*, below). The check uses the name that each import binds, which is the name after `as` when there is one. It covers both namespaces and applies to `import` and `pub import` alike. Every check on an import entry runs when the compiler reads the import, whether or not the file uses the name. This holds for E1003 (import form), E1005 and E1023. Two `pub import` entries can also give one name to different items of the export set without binding it in this file's table. That is E1005 too, at the second entry (*Re-exports*, *Export set*).
 
-```blink
+```blink package=imports
 import auth.{Error}
 import db.{Error}             // error[E1005]: `Error` is imported twice
 ```
@@ -5119,7 +5119,7 @@ error[E1005]: `Error` is imported twice in module `main`
 
 The same rule covers qualifiers:
 
-```blink
+```blink package=imports
 import http
 import http2 as http          // error[E1005]: `http` is imported twice
 

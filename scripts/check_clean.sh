@@ -57,7 +57,7 @@
 # rejects it, an outside cause, another name, a signal, a time limit or no
 # binary. A new fault with the same name stays green, as the row compares only
 # the name. A listed file that is gone goes red too.
-# scripts/check_clean_shrink.sh makes the list fail the gate when it grows.
+# scripts/check_list_shrink.sh makes the list fail the gate when it grows.
 #
 #   scripts/check_clean.sh
 #

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Proves scripts/check_clean.sh goes red on each broken promise, accepts only
 # what it should, and exits 2 when it cannot judge; and that
-# scripts/check_clean_shrink.sh fails when the list grows. The row runs against
+# scripts/check_list_shrink.sh fails when the list grows. The row runs against
 # a fake blink that reads each program's own first line for what to do, so this
 # takes seconds and never touches build/.
 set -u
@@ -284,7 +284,7 @@ L=scripts/check_clean_known_failures.txt
 new_repo() {
     rm -rf "$R"
     mkdir -p "$R/scripts" "$R/p"
-    cp scripts/check_clean_shrink.sh "$R/scripts/"
+    cp scripts/check_list_shrink.sh "$R/scripts/"
     (
         cd "$R" && git init -q -b main . && git config user.email t@t && git config user.name t
         touch p/a.bl p/b.bl p/c.bl
@@ -295,7 +295,7 @@ new_repo() {
 }
 shrink_expect() {
     want=$1; label=$2; pat=$3
-    out=$(cd "$R" && env -u CHECK_CLEAN_BASE_REF ./scripts/check_clean_shrink.sh 2>&1)
+    out=$(cd "$R" && env -u LIST_SHRINK_BASE_REF ./scripts/check_list_shrink.sh check-clean "$L" --keys-are-files 2>&1)
     rc=$?
     if [ "$rc" = "$want" ] && grep -qF -- "$pat" <<< "$out"; then
         echo "PASS: $label"
@@ -340,12 +340,12 @@ shrink_expect 1 "adding the list again goes red" "adds the list again"
 new_repo; (cd "$R" && git checkout -q main && git branch -qD work && git branch -q trunk && git checkout -q trunk && git branch -qD main)
 shrink_expect 2 "a base ref that does not resolve goes red" "does not resolve"
 
-rm -rf "$R"; mkdir -p "$R/scripts"; cp scripts/check_clean_shrink.sh "$R/scripts/"
+rm -rf "$R"; mkdir -p "$R/scripts"; cp scripts/check_list_shrink.sh "$R/scripts/"
 (cd "$R" && git init -q -b main . && git config user.email t@t && git config user.name t && git add -A && git commit -qm only)
 shrink_expect 2 "HEAD on the base with no parent goes red" "has no parent"
 
 # The commit that first adds the list has no parent list to compare.
-rm -rf "$R"; mkdir -p "$R/scripts" "$R/p"; cp scripts/check_clean_shrink.sh "$R/scripts/"
+rm -rf "$R"; mkdir -p "$R/scripts" "$R/p"; cp scripts/check_list_shrink.sh "$R/scripts/"
 (cd "$R" && git init -q -b main . && git config user.email t@t && git config user.name t && git add -A && git commit -qm base && git checkout -qb work && touch p/a.bl && printf 'p/a.bl x\n' > "$L" && git add -A && git commit -qm seed)
 shrink_expect 0 "the commit that first adds the list is exempt" "check-clean-shrink: ok"
 
@@ -360,7 +360,7 @@ new_repo; (cd "$R" && git checkout -q main && git update-ref refs/remotes/origin
 shrink_expect 1 "on the base, a commit below the tip that is not pushed goes red" "adds p/c.bl"
 
 new_repo; rm -rf "$R.shallow"; git clone -q --depth 1 "file://$R" "$R.shallow" 2> /dev/null
-out=$(cd "$R.shallow" && git branch -q main 2> /dev/null; env -u CHECK_CLEAN_BASE_REF ./scripts/check_clean_shrink.sh 2>&1); rc=$?
+out=$(cd "$R.shallow" && git branch -q main 2> /dev/null; env -u LIST_SHRINK_BASE_REF ./scripts/check_list_shrink.sh check-clean "$L" --keys-are-files 2>&1); rc=$?
 if [ "$rc" = 2 ] && grep -qF "shallow clone" <<< "$out"; then
     echo "PASS: a shallow clone stops the shrink check"
 else
