@@ -633,12 +633,9 @@ this exception.
   the enum the access is typed at is `LoweringRecordDisagrees`. With the
   switch on, `x_check_variant_value` reads the variant off the spelled head,
   on both paths, and reports a variant the record lacks or names otherwise. A
-  bare unit variant read (`Pending` where a `JobState` is expected) builds
-  from the `decl` that inference recorded for it. No `decl` is
-  `CallRecordIncomplete`, and a variant of another enum is
-  `LoweringRecordDisagrees`. With the switch on, `x_check_decl` finds the
-  variant again from the read's type and spelling, and reports a record that
-  names another variant of that enum. A built-in type's static named as a
+  bare user variant (`Pending` for `JobState.Pending`) is error E0554 in typecheck, so
+  lowering has no arm that builds one: a bare call whose record says variant is
+  `LoweringRecordDisagrees`, and a bare read that reaches lowering is an internal error. A built-in type's static named as a
   value builds its thunk from the head row in its `decl`. No row is
   `CallRecordIncomplete`. A row of no built-in type's head, or a head row
   whose type or arity differs from the value's function, is

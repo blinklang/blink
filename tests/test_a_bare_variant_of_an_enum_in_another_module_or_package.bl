@@ -1,0 +1,105 @@
+// Which enums a bare variant name can mean, for the help (sections/03_types.md §3.4
+// *Candidates for the help*): the enums of the module, the pub enums of the other modules of the
+// package, the prelude enums, and each enum of another package that an import entry names. A
+// non-pub enum is never one. A name that matches no candidate but matches a pub enum of another
+// package that no import entry names is an undefined name, with the import in the help.
+
+import compile_test_helpers
+
+fn cleanup(base: Str) ! Process.Spawn {
+    let _ = process.run("rm", ["-rf", base]).unwrap()
+}
+
+// A two-package fixture: `acme/geo` declares a pub enum and a private one, and `app` depends on it.
+fn stage_packages(base: Str, app_main: Str) ! FS.Write, Process.Spawn {
+    cleanup(base)
+    let _ = process.run("mkdir", ["-p", "{base}/geo/src", "{base}/app/src"]).unwrap()
+    fs.write("{base}/geo/blink.toml", "[package]\nname = \"acme/geo\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{base}/geo/src/geo.bl", #"pub type Shape { Point(Int), Empty, Ring { r: Int } }
+type Hidden { Secret(Int), Quiet }
+pub fn origin() -> Int { 0 }
+"#).unwrap()
+    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/geo\" = \{ path = \"../geo\" }\n").unwrap()
+    fs.write("{base}/app/src/main.bl", app_main).unwrap()
+}
+
+fn check_app(base: Str) -> Str ! Process.Spawn {
+    let blink_root = process.run("sh", ["-c", "pwd -P"]).unwrap().out.trim_right()
+    let r = process.run("sh", ["-c", "cd {base}/app && {blink_root}/build/blink check src/main.bl --format json 2>&1"]).unwrap()
+    "{r.out}{r.err_out}"
+}
+
+test "a bare variant of a pub enum in another module of the package is E0554" {
+    let helper = "pub type Shade \{ Dark, Light(Int) }\n"
+    let entry = "import shades\n\nfn main() \{\n    let a = Dark\n    let b = Light(1)\n    let _ = a\n    let _ = b\n}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "shades", helper, "bare_variant_pub_enum_same_package")
+    assert_eq(compile_test_helpers.count_of(out, "E0554"), 2, out)
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 2, out)
+    compile_test_helpers.expect_contains(out, "Shade.Dark", "help names the enum")
+}
+
+test "a bare variant of a non-pub enum in another module is an undefined name" {
+    let helper = "type Shade \{ Dark, Light(Int) }\npub fn lit() -> Int \{ 1 }\n"
+    let entry = "import shades\n\nfn main() \{\n    let a = Dark\n    let b = Light(1)\n    let _ = a\n    let _ = b\n}\n"
+    let out = compile_test_helpers.compile_xmod_capture(entry, "shades", helper, "bare_variant_private_enum_other_module")
+    assert(!out.contains("E0554"), out)
+    compile_test_helpers.expect_error(out, "E0506", "bare value name")
+    compile_test_helpers.expect_error(out, "E0504", "bare call name")
+    assert(!out.contains("Shade"), out)
+}
+
+test "a bare variant of a pub enum of another package that no entry names is E0506 or E0504 with the import in the help" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_bare_variant_other_package_unnamed"
+    stage_packages(base, "import acme.geo\n\nfn main() \{\n    let a = Empty\n    let b = Point(1)\n    let _ = a\n    let _ = b\n}\n")
+    let out = check_app(base)
+    cleanup(base)
+    assert(!out.contains("E0554"), out)
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 2, out)
+    compile_test_helpers.expect_error(out, "E0506", "unit name")
+    compile_test_helpers.expect_error(out, "E0504", "call name")
+    compile_test_helpers.expect_contains(out, "import acme.geo.\{Shape}", "the import entry")
+    compile_test_helpers.expect_contains(out, "Shape.Empty", "the qualified unit form")
+    compile_test_helpers.expect_contains(out, "Shape.Point(1)", "the qualified call form")
+}
+
+test "a bare variant of an enum of another package that an entry names is E0554" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_bare_variant_other_package_named"
+    stage_packages(base, "import acme.geo.\{Shape}\n\nfn main() \{\n    let a = Empty\n    let b = Point(1)\n    let c = Ring \{ r: 2 }\n    let _ = a\n    let _ = b\n    let _ = c\n}\n")
+    let out = check_app(base)
+    cleanup(base)
+    assert_eq(compile_test_helpers.count_of(out, "E0554"), 3, out)
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 3, out)
+    compile_test_helpers.expect_contains(out, "Shape.Empty", "unit help")
+}
+
+test "a bare variant of a non-pub enum of another package is a plain undefined name" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_bare_variant_other_package_private"
+    stage_packages(base, "import acme.geo\n\nfn main() \{\n    let a = Quiet\n    let b = Secret(1)\n    let _ = a\n    let _ = b\n}\n")
+    let out = check_app(base)
+    cleanup(base)
+    assert(!out.contains("E0554"), out)
+    assert(!out.contains("Hidden"), out)
+    compile_test_helpers.expect_error(out, "E0506", "unit name")
+    compile_test_helpers.expect_error(out, "E0504", "call name")
+}
+
+test "the qualified variant of an enum of another package builds and runs" {
+    let base = "{compile_test_helpers.scratch_root()}/_test_qualified_variant_other_package"
+    stage_packages(base, #"import acme.geo.{Shape}
+
+fn main() {
+    let a = Shape.Point(4)
+    let n = match a {
+        Point(k) => k
+        Empty => 0
+        Ring { r } => r
+    }
+    io.println("{n}")
+}
+"#)
+    let blink_root = process.run("sh", ["-c", "pwd -P"]).unwrap().out.trim_right()
+    let r = process.run("sh", ["-c", "cd {base}/app && {blink_root}/build/blink run src/main.bl 2>&1"]).unwrap()
+    cleanup(base)
+    assert(r.success(), r.out)
+    assert(r.out.trim_right().ends_with("4"), r.out)
+}

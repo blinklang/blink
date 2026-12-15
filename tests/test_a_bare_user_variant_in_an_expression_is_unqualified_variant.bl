@@ -1,0 +1,167 @@
+// A bare user variant in an expression is E0554, in all three forms and at every position, with
+// or without an expected type (sections/03_types.md §3.4 *Unqualified variant*). Each site gives
+// one error and no follow-on error.
+
+import compile_test_helpers
+
+type Form {
+    label: Str
+    bare: Str
+    name: Str
+}
+
+fn forms() -> List[Form] {
+    [
+        Form { label: "unit", bare: "Red", name: "Red" }
+        Form { label: "paren", bare: "Green(1)", name: "Green" }
+        Form { label: "brace", bare: "Blob \{ n: 1 }", name: "Blob" }
+    ]
+}
+
+fn decls() -> Str {
+    "type Color \{ Red, Green(Int), Blob \{ n: Int } }\ntype Holder \{ c: Color }\nfn take(c: Color) \{ let _ = c }\nfn id[T](x: T) -> T \{ x }\n"
+}
+
+// One program for `bare` at the position `body`, where `@E` stands for the expression.
+fn program(body: Str, bare: Str) -> Str {
+    let filled = body.replace("@E", bare)
+    "{decls()}{filled}\n"
+}
+
+type Position {
+    label: Str
+    body: Str
+}
+
+fn positions() -> List[Position] {
+    [
+        Position { label: "let with no expected type", body: "fn main() \{\n    let c = @E\n    let _ = c\n}" }
+        Position { label: "let with an expected type", body: "fn main() \{\n    let c: Color = @E\n    let _ = c\n}" }
+        Position { label: "argument of a declared parameter", body: "fn main() \{\n    take(@E)\n}" }
+        Position { label: "argument of a type parameter", body: "fn main() \{\n    let c = id(@E)\n    let _ = c\n}" }
+        Position { label: "return operand", body: "fn make() -> Color \{\n    return @E\n}\nfn main() \{\n    let _ = make()\n}" }
+        Position { label: "function tail", body: "fn make() -> Color \{\n    @E\n}\nfn main() \{\n    let _ = make()\n}" }
+        Position { label: "struct field value", body: "fn main() \{\n    let h = Holder \{ c: @E }\n    let _ = h\n}" }
+        Position { label: "inside Err with an expected type", body: "fn make() -> Result[Int, Color] \{\n    Err(@E)\n}\nfn main() \{\n    let _ = make()\n}" }
+        Position { label: "inside Err with no expected type", body: "fn count() -> Int \{\n    Err(@E).unwrap_or(0)\n}\nfn main() \{\n    let _ = count()\n}" }
+        Position { label: "inside Some", body: "fn main() \{\n    let s = Some(@E)\n    let _ = s\n}" }
+        Position { label: "comparison operand", body: "fn main() \{\n    let c = Color.Red\n    if c == (@E) \{\n        return\n    }\n}" }
+        Position { label: "module-scope let", body: "let top = @E\nfn main() \{\n    let _ = top\n}" }
+        Position { label: "module-scope const", body: "const TOP = @E\nfn main() \{\n    let _ = TOP\n}" }
+        Position { label: "string interpolation", body: "fn main() ! IO \{\n    io.println(\"\{@E}\")\n}" }
+    ]
+}
+
+// A row that fails adds a line; the test then reports every failed row at once.
+test "a bare user variant is one E0554 in every form at every position" {
+    let mut n = 0
+    let mut bad: List[Str] = []
+    for p in positions() {
+        for f in forms() {
+            let out = compile_test_helpers.compile_and_capture(program(p.body, f.bare), "bare_variant_row_{n}")
+            n = n + 1
+            let errors = compile_test_helpers.count_of(out, "\"severity\":\"error\"")
+            let said = out.contains("variant `{f.name}` needs its enum in an expression")
+            if !out.contains("E0554") || errors != 1 || !said {
+                bad.push("{f.label} variant, {p.label}: {errors} errors, E0554 {out.contains("E0554")}")
+            }
+        }
+    }
+    assert_eq(bad.len(), 0, "rows that fail:\n{bad.join("\n")}")
+}
+
+test "the help writes the one qualified form and carries a machine fix" {
+    let src = "type Color \{ Red, Green(Int) }\nfn main() \{\n    let a = Red\n    let b = Green(2)\n    let _ = a\n    let _ = b\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "bare_variant_help_one")
+    assert_eq(compile_test_helpers.count_of(out, "E0554"), 2, out)
+    compile_test_helpers.expect_contains(out, "write `Color.Red`", "unit help")
+    compile_test_helpers.expect_contains(out, "write `Color.Green(2)`", "paren help")
+    assert_eq(compile_test_helpers.count_of(out, "\"fix\""), 2, out)
+}
+
+test "the help lists each qualified form when two enums have the variant, with no machine fix" {
+    let src = "type Color \{ Red, Blue }\ntype Light \{ Red, Off }\nfn main() \{\n    let a = Red\n    let _ = a\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "bare_variant_help_two")
+    compile_test_helpers.expect_error(out, "E0554", "two candidates")
+    compile_test_helpers.expect_contains(out, "`Color.Red`", "first form")
+    compile_test_helpers.expect_contains(out, "`Light.Red`", "second form")
+    assert(!out.contains("E0519"), out)
+    assert(!out.contains("\"fix\""), out)
+}
+
+test "an enum of the standard library is a candidate, so a bare Less names Ordering" {
+    let src = "fn main() \{\n    let o = Less\n    let _ = o\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "bare_variant_help_prelude_enum")
+    compile_test_helpers.expect_error(out, "E0554", "bare Less")
+    compile_test_helpers.expect_contains(out, "write `Ordering.Less`", "prelude enum form")
+}
+
+test "a call-form unit variant and a brace-form unit variant are E0554" {
+    let src = "type Color \{ Red, Blue }\nfn main() \{\n    let a = Red()\n    let b = Blue \{ }\n    let _ = a\n    let _ = b\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "bare_unit_variant_call_and_brace")
+    assert_eq(compile_test_helpers.count_of(out, "E0554"), 2, out)
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 2, out)
+}
+
+test "a bare name at the head of a dotted path is E0554, and the qualified path is fine" {
+    let bare = "type Color \{ Red, Green }\ntrait Label \{ fn label(self) -> Str }\nimpl Label for Color \{\n    fn label(self) -> Str \{\n        match self \{\n            Red => \"r\"\n            Green => \"g\"\n        }\n    }\n}\nfn main() ! IO \{\n    io.println(Green.label())\n}\n"
+    let out = compile_test_helpers.compile_and_capture(bare, "bare_variant_dotted_head")
+    compile_test_helpers.expect_error(out, "E0554", "Green.label()")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1, out)
+    compile_test_helpers.expect_contains(out, "write `Color.Green`", "dotted head help")
+
+    let qualified = "type Color \{ Red, Green }\ntrait Label \{ fn label(self) -> Str }\nimpl Label for Color \{\n    fn label(self) -> Str \{\n        match self \{\n            Red => \"r\"\n            Green => \"g\"\n        }\n    }\n}\nfn main() ! IO \{\n    io.println(Color.Green.label())\n}\n"
+    let ok = compile_test_helpers.compile_and_capture(qualified, "qualified_variant_dotted_head")
+    compile_test_helpers.expect_compiles_clean(ok, "Color.Green.label()")
+}
+
+test "Some, None, Ok and Err stay bare, also when a user enum declares a variant of that name" {
+    let plain = "fn main() \{\n    let a = Some(1)\n    let b: Option[Int] = None\n    let c: Result[Int, Str] = Ok(1)\n    let d: Result[Int, Str] = Err(\"e\")\n    let _ = a\n    let _ = b\n    let _ = c\n    let _ = d\n}\n"
+    compile_test_helpers.expect_compiles_clean(compile_test_helpers.compile_and_capture(plain, "bare_prelude_four"), "the four bare variants")
+
+    let namesake = "type Mine \{ None, Some(Int) }\nfn main() \{\n    let m: Mine = None\n    let _ = m\n}\n"
+    let out = compile_test_helpers.compile_and_capture(namesake, "bare_prelude_four_namesake")
+    assert(!out.contains("E0554"), out)
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1, out)
+    compile_test_helpers.expect_error(out, "E0300", "the bare name is Option.None, not Mine.None")
+
+    let qualified = "type Mine \{ None, Some(Int) }\nfn main() \{\n    let m: Mine = Mine.None\n    let n = Mine.Some(1)\n    let _ = m\n    let _ = n\n}\n"
+    compile_test_helpers.expect_compiles_clean(compile_test_helpers.compile_and_capture(qualified, "qualified_namesake_of_prelude_four"), "Mine.None")
+}
+
+test "a bare variant name in a pattern is still the variant of the matched type" {
+    let src = "type Color \{ Red, Green(Int), Blob \{ n: Int } }\nfn weigh(c: Color) -> Int \{\n    match c \{\n        Red => 1\n        Green(k) => k\n        Blob \{ n } => n\n    }\n}\nfn main() \{\n    let _ = weigh(Color.Red)\n}\n"
+    compile_test_helpers.expect_compiles_clean(compile_test_helpers.compile_and_capture(src, "bare_variant_pattern_legal"), "bare pattern")
+}
+
+test "a value with the name of a variant is the value, and the variant is Enum.Variant" {
+    let src = "type Color \{ Red, Green(Int) }\nconst Red = 7\nfn Green() -> Int \{ 2 }\nfn main() ! IO \{\n    let n: Int = Red\n    let g: Int = Green()\n    let c = Color.Red\n    let d = Color.Green(3)\n    let _ = c\n    let _ = d\n    io.println(\"\{n} \{g}\")\n}\n"
+    let r = compile_test_helpers.compile_and_run(src, "value_and_variant_share_a_name")
+    assert_eq(r.exit_code, 0, "{r.out}{r.err_out}")
+    assert_eq(r.out, "7 2\n")
+}
+
+test "a local with the name of a variant is the local, and the variant is Enum.Variant" {
+    let src = "type Color \{ Red, Green }\nfn main() ! IO \{\n    let Red = 5\n    let c = Color.Red\n    let _ = c\n    io.println(\"\{Red}\")\n}\n"
+    let r = compile_test_helpers.compile_and_run(src, "local_and_variant_share_a_name")
+    assert_eq(r.exit_code, 0, "{r.out}{r.err_out}")
+    assert_eq(r.out, "5\n")
+}
+
+test "a hinted site that meets a value of the variant's name gets the hint to write Enum.Variant" {
+    let src = "type Tone \{ Warm, Cool }\nconst Warm = 1\nfn main() \{\n    let u: Tone = Warm\n    let _ = u\n}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "value_beside_variant_type_error")
+    assert(!out.contains("E0554"), out)
+    compile_test_helpers.expect_error(out, "E0300", "the value is an Int")
+    compile_test_helpers.expect_contains(out, "write `Tone.Warm` for the variant", "help names the variant")
+}
+
+test "blink fix writes the enum in front of each bare variant, and the file then checks clean" {
+    let src = "type Color \{ Red, Green(Int), Blob \{ n: Int } }\nfn main() \{\n    let a = Red\n    let b = Green(2)\n    let c = Blob \{ n: 3 }\n    let _ = a\n    let _ = b\n    let _ = c\n}\n"
+    let r = compile_test_helpers.fix_and_recheck(src, "bare_variant_fix_applies")
+    let fixed = r.0
+    compile_test_helpers.expect_contains(fixed, "let a = Color.Red", "unit fixed")
+    compile_test_helpers.expect_contains(fixed, "let b = Color.Green(2)", "paren fixed")
+    compile_test_helpers.expect_contains(fixed, "let c = Color.Blob \{ n: 3 }", "brace fixed")
+    compile_test_helpers.expect_compiles_clean(r.1, "fixed file")
+}

@@ -94,7 +94,7 @@ awk -F'\t' '
 # Four kinds of table. A `Name | Code | ...` table defines codes (live,
 # retired, ICE), and no code or name may appear twice across them. A
 # `Code | Name | Implementation` table lists defined codes again, so each of
-# its rows must match a defining row. A `Range | Category` table is the
+# its rows must match a live defining row (one not under Retired). A `Range | Category` table is the
 # legend. A `Name | Repair` table gives the E0847 help of a defined name, so
 # each of its names must have a defining row. A table with any other header
 # stops the gate with exit 2, so a new
@@ -105,7 +105,7 @@ awk -F'\t' -v f=ERROR_CATALOG.md -v bad="$work/unreadable" '
         next
     }
     $2 == "head" {
-        ncol = $3; kind = ""; spec = 0
+        ncol = $3; kind = ""; spec = 0; retired = 0
         hdr = $4
         for (i = 2; i <= ncol; i++) hdr = hdr " | " $(3 + i)
         if ($4 == "Name" && $5 == "Code") kind = "def"
@@ -113,6 +113,7 @@ awk -F'\t' -v f=ERROR_CATALOG.md -v bad="$work/unreadable" '
         else if (hdr == "Range | Category") kind = "legend"
         else if (hdr == "Name | Repair") kind = "repair"
         else print f ":" $1 " -> a table header the gate does not know: " hdr > bad
+        if (kind == "def" && hdr ~ /Retired because/) retired = 1
         for (i = 1; i <= ncol; i++) {
             if (kind != "def") continue
             h = $(3 + i)
@@ -147,7 +148,7 @@ awk -F'\t' -v f=ERROR_CATALOG.md -v bad="$work/unreadable" '
         cd = $5
         if (cd ~ /^[EWVI][0-9][0-9][0-9][0-9][a-z]?$/) {
             if (cd in codes) print f ":" $1 " " cd " -> code also at " f ":" codes[cd]
-            else { codes[cd] = $1; named[cd] = $4 }
+            else { codes[cd] = $1; named[cd] = $4; if (retired) gone[cd] = 1 }
         } else if (cd != "—" || spec) {
             print f ":" $1 " " cd " -> not a diagnostic code (a letter E, W, V or I, four digits, an optional lower-case letter)"
         }
@@ -159,12 +160,14 @@ awk -F'\t' -v f=ERROR_CATALOG.md -v bad="$work/unreadable" '
         if (!nspec) print f " -> no table with a Spec ref column" > bad
         for (i = 1; i <= nr; i++)
             if (!(rname[i] in names)) print f ":" rline[i] " " rname[i] " -> a repair row whose name no defining table has"
-        # A Retired row is a match too: the compiler can still emit a code
-        # until the work that retires it lands.
+        # A retired code has no implementation row: the work that retires a
+        # code removes its row in the same change.
         for (i = 1; i <= nl; i++) {
             cd = lcode[i]
             if (!(cd in codes))
                 print f ":" lline[i] " " cd " -> no defining table has this code"
+            else if (cd in gone)
+                print f ":" lline[i] " " cd " -> a retired code, so no implementation row may list it"
             else if (named[cd] != lname[i])
                 print f ":" lline[i] " " cd " -> named " lname[i] " here, " named[cd] " at " f ":" codes[cd]
         }

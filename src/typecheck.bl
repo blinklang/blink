@@ -73,10 +73,10 @@ import diagnostics.{
     DERIVE_DEBUG_FIELD_NO_DEBUG, STR_PLUS_UNSUPPORTED,
     PRIVATE_ITEM_ACCESS, AMBIGUOUS_IMPORT, IMPORT_NOT_SELECTED,
     MODULE_QUALIFIED_TYPE,
-    UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, DUPLICATE_SYMBOL,
+    UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, SHADOWED_VARIANT, DUPLICATE_SYMBOL,
     DISCARDED_COLLECTION_COPY, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON, diag_warn_span_label_at_notes,
     UNREACHABLE_CODE, UNAUDITED_FFI, DEPRECATED_USAGE,
-    UNQUALIFIED_VARIANT, AMBIGUOUS_CONSTRUCTION, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, STATE_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
+    UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, STATE_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
     INT_LITERAL_OUT_OF_RANGE, diag_has_error_at,
     OVERLAPPING_IMPLS, DUPLICATE_EFFECT_OP,
@@ -17487,7 +17487,7 @@ fn tc_hidden_variant_help(val: Int, declared: Int) -> Str {
     let named = if node_kind(val) == NodeKind.Call { node_left(val) } else { val }
     if named < 0 || node_kind(named) != NodeKind.Ident { return "" }
     let name = node_name(named)
-    match tc_bare_variant_from_type(name, None, declared) {
+    match tc_bare_variant_from_type(name, declared) {
         BareVariantPick.Declared(_, var_idx) => "write `{node_name(evar_pool.get(var_idx).unwrap().enum_decl)}.{name}` for the variant"
         _ => ""
     }
@@ -32600,15 +32600,6 @@ fn nr_note_fn_value_decl(ident_node: Int, decl_node: Int) {
     tc_global_read_decl.insert(ident_node, decl_node)
 }
 
-// The unit variant declaration this bare ident read names, or -1. Which enum a bare variant
-// means comes from the type at its position (§3.4), so inference writes it, not the name pass.
-fn tc_bare_variant_decl_node(ident_node: Int) -> Int ! State {
-    if node_kind(ident_node) != NodeKind.Ident { return -1 }
-    let decl = tc_global_read_decl.get(ident_node) ?? -1
-    if decl < 0 || node_kind(decl) != NodeKind.TypeVariant { return -1 }
-    decl
-}
-
 // A bare carrier read as a value (`None`) records its constructor and the builtin kind, as a
 // carrier call does, so neither its spelling nor a user variant of that name says anything later.
 fn tc_note_bare_carrier_value(ident_node: Int, name: Str) ! Diag.Report {
@@ -32636,11 +32627,6 @@ fn tc_carrier_ctor_or_ice(node: Int, name: Str, spelled: Str) -> Option[BuiltinC
 fn tc_forget_bare_carrier_value(ident_node: Int) {
     let _ = tc_local_binder.builtin_ctor.remove(ident_node)
     let _ = tc_local_binder.call_kind.remove(ident_node)
-}
-
-fn tc_note_bare_variant_decl(ident_node: Int, decl_node: Int) {
-    if decl_node < 0 { return }
-    tc_global_read_decl.insert(ident_node, decl_node)
 }
 
 // Points a read at a declaration of any kind, so a test can give lowering a record that
@@ -32911,8 +32897,6 @@ pub fn tc_decl_of(node: Int) -> Option[Decl] ! State {
         Some(leaf) => return Some(Decl.Node(leaf))
         None => {}
     }
-    let v = tc_bare_variant_decl_node(node)
-    if v >= 0 { return Some(Decl.Node(v)) }
     None
 }
 
@@ -33614,10 +33598,12 @@ fn nr_decl_owner(decl: Int) -> Str ! Diag.Report {
     }
 }
 
-// Whether `decl` is a declaration a use in namespace `space` can mean.
+// Whether `decl` is a declaration a use in namespace `space` can mean. A variant is no value:
+// a bare use of a variant name in an expression is E0554 or an undefined name, never a
+// private access.
 fn nr_decl_fits(decl: Int, space: Str) -> Bool {
     let d = nr_privacy.space.get(decl) ?? ""
-    if space == "value" { d == "value" || d == "variant" } else { d == space }
+    d == space
 }
 
 // Whether a QUALIFIED access in namespace `space` reaches a private declaration. The question
@@ -33798,6 +33784,7 @@ fn nr_private_access_here(space: Str, name: Str) -> Int ! Diag.Report {
 // every one it can mean is. Declarations in modules the file does not bind are no reading of it.
 fn nr_bound_use_private(decl: Int, space: Str, name: Str) -> Int ! Diag.Report {
     if nr_decl_fits(decl, space) { return nr_decl_private(decl) }
+    if space == "value" && (nr_privacy.space.get(decl) ?? "") == "variant" { return 0 }
     let owner = nr_decl_owner(decl)
     let mut fits = false
     for c in nr_decls_by_name.get(name) ?? [] {
@@ -34184,7 +34171,23 @@ fn nr_define_at(name: Str, node: Int) ! Diag.Report {
         node_set_module(node, nr_current_module)
     }
     nr_check_shadow(name, node)
+    nr_check_hides_prelude_variant(name, node)
     nr_scope_push_entry(name, 0, TYPE_UNKNOWN, node)
+}
+
+// W1011 at a local binding named like one of the four bare prelude variants.
+fn nr_check_hides_prelude_variant(name: Str, node: Int) ! Diag.Report {
+    if node == -1 || nr_scope_frames.len() < 2 { return }
+    match tc_prelude_carrier_of(name) {
+        Some(k) => {
+            let enum_name = tc_prelude_carrier_name(k)
+            diag_warn_at_notes("ShadowedVariant", SHADOWED_VARIANT,
+                "`{name}` hides the prelude variant `{enum_name}.{name}`", node,
+                "rename the local, or write `{enum_name}.{name}` for the variant",
+                ["`{name}` in a pattern still means `{enum_name}.{name}`"])
+        }
+        None => {}
+    }
 }
 
 fn nr_define_mut(name: Str, is_mut: Int) {
@@ -34196,6 +34199,7 @@ fn nr_define_mut_at(name: Str, is_mut: Int, node: Int) ! Diag.Report {
         node_set_module(node, nr_current_module)
     }
     nr_check_shadow(name, node)
+    nr_check_hides_prelude_variant(name, node)
     nr_scope_push_entry(name, is_mut, TYPE_UNKNOWN, node)
 }
 
@@ -35008,6 +35012,31 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
     }
 }
 
+// The help for a bare name that is a variant of a `pub` enum of another package that no import
+// entry names (§3.4): the entry that would name the enum and the qualified form. "" when no
+// enum is like that.
+fn tc_importable_variant_help(name: Str, node: Int) -> Str {
+    let reader = nr_current_module
+    let std_site = tc_site_in_std(node)
+    let shown = if node_kind(node) == NodeKind.Call { tc_bare_call_written(node, name) } else { name }
+    for i in evar_slots_by_name.get(name) ?? [] {
+        let decl = evar_pool.get(i).unwrap().enum_decl
+        if std_site && !tc_decl_in_std(decl) { continue }
+        if node_is_pub(decl) == 0 || tc_enum_is_candidate(decl, reader) { continue }
+        match tc_enum_reach(decl, node_name(decl), reader) {
+            EnumReach.Importable => return tc_import_help(node_name(decl), tc_module_import_path(node_module(decl), reader), shown)
+            _ => {}
+        }
+    }
+    ""
+}
+
+// Whether a bare name in an expression is a variant the type check reads: one of the four
+// prelude names, or the variant of an enum in reach, which it reports as E0554.
+fn nr_expr_names_variant(name: Str, node: Int) -> Bool {
+    tc_prelude_carrier_of(name).is_some() || tc_variant_candidates(name, node).len() > 0
+}
+
 // A bare call that no scope binds, by the entry of its E0504. The loader adds the help that
 // names the other files of the package that declare the name: typecheck reads no file.
 pub type UnboundBareCall {
@@ -35032,7 +35061,7 @@ fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
         }
         None => {
             let before = diag_entry_count()
-            diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, "")
+            diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, tc_importable_variant_help(fn_name, node))
             if diag_entry_count() > before {
                 tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
             }
@@ -35440,8 +35469,12 @@ fn tc_declared_variant_value_tid(enum_tid: Int, var_idx: Int, spelled: Str, node
 // No rule makes a variant constructor a function value, so a payload variant named as one is
 // refused rather than given the enum's type, which would build a variant with no payload.
 fn tc_report_payload_variant_value(variant: Str, want: Str, closure: Str, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
+    // A prelude name is the prelude variant even where the expected type is a user enum that
+    // has a variant of that name, so the help also writes the qualified one.
+    let alt = tc_hidden_variant_help(node, tc_construct_hint)
+    let wrap = "wrap the constructor in a closure: `{closure}`"
     tc_error_at_code("variant `{variant}` takes {want} argument(s) and is not a function value", node,
-        "TypeError", TYPE_ERROR, "wrap the constructor in a closure: `{closure}`")
+        "TypeError", TYPE_ERROR, if alt == "" { wrap } else { "{alt}; or {wrap}" })
     tc_error_recovery_tid()
 }
 
@@ -35562,26 +35595,27 @@ fn get_variant_enum_tid(name: Str) -> Int {
     evar_pool.get(i).unwrap().enum_id
 }
 
-// What a bare variant name in value position constructs (sections/03_types.md §3.4).
+// What a bare variant name is, for a pattern and for help text. A bare name in an expression
+// is a prelude variant or E0554 (sections/03_types.md §3.4).
 type BareVariantPick {
     NotAVariant
     Carrier(kind: TyKind)
     Declared(enum_tid: Int, var_idx: Int)
     // The prelude carrier that also has the variant, if one does, and the declaration of each
-    // enum that has it.
+    // enum that has it. A pattern that the scrutinee type does not settle reads this.
     Ambiguous(carrier: Option[TyKind], enums: List[Int])
-    // A struct of the name is in scope, so the bare name is not the variant: E0554. The
-    // declaration of each enum that has the variant, for the help.
+    // A bare user variant in an expression: E0554. The declaration of each candidate enum, for
+    // the help. Only a pattern or a help reads the other picks of a user variant.
     Unqualified(enums: List[Int])
 }
 
-// Step 2 of the resolution order: the expected type names the carrier or an enum that has a
-// variant `name`. `carrier` is the prelude carrier `name` constructs, or None.
-fn tc_bare_variant_from_type(name: Str, carrier: Option[TyKind], t: Int) -> BareVariantPick {
+// The variant `name` of the enum that type `t` is, or NotAVariant. Only help text and the
+// namesake struct-literal note read it: a bare user variant in an expression is E0554 whatever
+// the expected type.
+fn tc_bare_variant_from_type(name: Str, t: Int) -> BareVariantPick {
     if t < 0 { return BareVariantPick.NotAVariant }
     let h = resolve_alias_tid(t)
     let hk = type_kind(h)
-    if (carrier ?? TyKind.Unknown) == hk && hk != TyKind.Unknown { return BareVariantPick.Carrier(hk) }
     if hk != TyKind.Enum { return BareVariantPick.NotAVariant }
     let base = tc_enum_base_tid(h)
     let vi = get_variant_by_name(base, name)
@@ -35589,24 +35623,25 @@ fn tc_bare_variant_from_type(name: Str, carrier: Option[TyKind], t: Int) -> Bare
     BareVariantPick.Declared(base, vi)
 }
 
-// The type that picks `name` at `site`: the expected type, else the type an earlier walk
-// stamped on the site under its expected type. A site denotes one variant, so a later walk
-// that reaches it with no expected type (an `if` branch walked after its let) keeps that
-// answer. -1 when neither picks.
-fn tc_bare_variant_site_type(name: Str, site: Int, carrier: Option[TyKind]) -> Int {
-    match tc_bare_variant_from_type(name, carrier, tc_construct_hint) {
+// The enum type that has a variant `name` at `site`: the expected type, else the type an
+// earlier walk stamped on the site. A site is walked more than once, and a later walk with no
+// expected type (an `if` branch walked after its let) keeps that answer. -1 when neither has
+// the variant. It serves the help of a struct literal that names a variant.
+fn tc_bare_variant_site_type(name: Str, site: Int) -> Int {
+    match tc_bare_variant_from_type(name, tc_construct_hint) {
         BareVariantPick.NotAVariant => {}
         _ => return tc_construct_hint
     }
     let stamped = tc_lookup_node_tid(site)
-    match tc_bare_variant_from_type(name, carrier, stamped) {
+    match tc_bare_variant_from_type(name, stamped) {
         BareVariantPick.NotAVariant => -1
         _ => stamped
     }
 }
 
-// Step 3: the one constructible name of that spelling in the program. A std module never
-// depends on the program that uses it, so its sites do not see the program's enums.
+// What a bare `name` is across the program, for a pattern whose scrutinee type cannot say:
+// the prelude carrier, or the enums that have the variant. A std module never depends on the
+// program that uses it, so its sites do not see the program's enums.
 fn tc_bare_variant_from_program(name: Str, site: Int, carrier: Option[TyKind]) -> BareVariantPick {
     let mut enums: List[Int] = []
     let mut only = match carrier {
@@ -35682,26 +35717,47 @@ fn tc_bare_name_is_value(name: Str, site: Int) -> Bool {
     k == NodeKind.FnDef || k == NodeKind.LetBinding
 }
 
+// A bare name in an expression is never a user variant (§3.4): a value of the name wins, then
+// the prelude variant the four names mean, and any other site is E0554 when an enum in reach
+// has the variant. Nothing else decides, so an expected type never moves the name.
 fn tc_pick_bare_variant(name: Str, site: Int, carrier: Option[TyKind]) -> BareVariantPick {
-    if carrier.is_none() && tc_first_variant_slot(name) == -1 { return BareVariantPick.NotAVariant }
     if tc_bare_name_is_value(name, site) { return BareVariantPick.NotAVariant }
-    let site_t = tc_bare_variant_site_type(name, site, carrier)
-    let pick = if site_t >= 0 { tc_bare_variant_from_type(name, carrier, site_t) } else { tc_bare_variant_from_program(name, site, carrier) }
-    let names_variant = match pick {
-        BareVariantPick.Declared(_, _) => true
-        BareVariantPick.Ambiguous(_, _) => true
-        _ => false
+    match carrier {
+        Some(k) => return BareVariantPick.Carrier(k)
+        None => {}
     }
-    // A bare user variant is E0554 in every expression (§3.4 *Unqualified variant*); for now
-    // the check holds only where a struct of the name is in scope, the case in which a struct
-    // and a variant share a name.
-    if names_variant && tc_struct_named_in_scope(name) { return BareVariantPick.Unqualified(tc_bare_variant_enums(name, site)) }
-    pick
+    let enums = tc_variant_candidates(name, site)
+    if enums.len() == 0 { return BareVariantPick.NotAVariant }
+    BareVariantPick.Unqualified(enums)
 }
 
-fn tc_struct_named_in_scope(name: Str) -> Bool {
-    let t = tc_value_head_tid(name)
-    t != -1 && tc_head_constructible_struct(t) != 0 && tc_struct_head_in_scope(name)
+// Whether the enum `decl` is one the module can be told to qualify a variant with (§3.4
+// *Candidates*): an enum of the module, a prelude enum, a `pub` enum of another module of the
+// package, or an enum of another package that an import entry names. A candidate only writes
+// the help of E0554 and gives the name no meaning.
+fn tc_enum_is_candidate(decl: Int, reader: Str) -> Bool {
+    let m = node_module(decl)
+    if m == reader || (tc_module_key_is_main(m) != 0 && tc_module_key_is_main(reader) != 0) { return true }
+    if tc_prelude_modules.contains_key(m) { return true }
+    if node_is_pub(decl) == 0 { return false }
+    if tc_same_package(m, reader) { return true }
+    match tc_enum_reach(decl, node_name(decl), reader) {
+        EnumReach.Named(_) => true
+        _ => false
+    }
+}
+
+// The declaration of each enum that is a candidate for a bare `name` at `site`. A std module
+// never depends on the program that uses it, so its sites do not see the program's enums.
+fn tc_variant_candidates(name: Str, site: Int) -> List[Int] {
+    let mut enums: List[Int] = []
+    let std_site = tc_site_in_std(site)
+    for i in evar_slots_by_name.get(name) ?? [] {
+        let decl = evar_pool.get(i).unwrap().enum_decl
+        if std_site && !tc_decl_in_std(decl) { continue }
+        if tc_enum_is_candidate(decl, nr_current_module) && !enums.contains(decl) { enums.push(decl) }
+    }
+    enums
 }
 
 // A bare call `name(...)` as written on its line, up to its closing parenthesis; `name(...)` when
@@ -35713,18 +35769,20 @@ fn tc_bare_call_written(node: Int, name: Str) -> Str {
     if from < 0 || from + name.byte_len() + 1 > line.byte_len() { return fallback }
     let text = line.byte_slice(from, line.byte_len())
     if !text.starts_with("{name}(") { return fallback }
+    // Bytes, not slices: only an ASCII delimiter ends a quote or the call, and a slice cuts at
+    // one, so a multi-byte character is never split.
     let mut depth = 0
-    let mut quote = ""
+    let mut quote = 0
     let mut i = name.byte_len()
     while i < text.byte_len() {
-        let c = text.byte_slice(i, i + 1)
-        if quote != "" {
-            if c == "\\" { i = i + 1 } else if c == quote { quote = "" }
-        } else if c == "\"" || c == "'" {
+        let c = text.byte_at(i).to_int()
+        if quote != 0 {
+            if c == 92 { i = i + 1 } else if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 {
             quote = c
-        } else if c == "(" || c == "[" || c == "\{" {
+        } else if c == 40 || c == 91 || c == 123 {
             depth = depth + 1
-        } else if c == ")" || c == "]" || c == "}" {
+        } else if c == 41 || c == 93 || c == 125 {
             depth = depth - 1
             if depth == 0 { return text.byte_slice(0, i + 1) }
         }
@@ -35745,24 +35803,35 @@ fn tc_bare_variant_enums(name: Str, site: Int) -> List[Int] {
     enums
 }
 
-// The help writes the site as written behind each enum the module can name; with one such
-// enum the fix inserts its qualifier.
+// The help lists every candidate enum: the site as written behind each one the module can
+// name, and the import that reaches each one it cannot name yet. A machine fix exists only
+// when there is one candidate and the module can name it; with two or more, no one qualifier
+// is the right one.
 fn tc_report_unqualified_variant(name: Str, enums: List[Int], node: Int) ! Diag.Report {
-    let shown = if node_kind(node) == NodeKind.Call { tc_bare_call_written(node, name) } else { name }
+    let shown = match node_kind(node) {
+        NodeKind.Call => tc_bare_call_written(node, name)
+        NodeKind.StructLit => "{name} \{ ... }"
+        _ => name
+    }
     let mut quals: List[Str] = []
+    let mut imports: List[Str] = []
     for e in enums {
         match tc_enum_reach(e, node_name(e), nr_current_module) {
             EnumReach.Named(q) => if !quals.contains(q) { quals.push(q) }
-            _ => {}
+            EnumReach.Importable => imports.push(tc_import_help(node_name(e), tc_module_import_path(node_module(e), nr_current_module), shown))
+            EnumReach.Unreachable => {}
         }
     }
     let mut forms: List[Str] = []
     for q in quals { forms.push("`{q}.{shown}`") }
-    let help = if forms.len() == 0 { "" } else { "write {tc_series(forms, "or")}" }
+    let mut parts: List[Str] = []
+    if forms.len() > 0 { parts.push("write {tc_series(forms, "or")}") }
+    for imp in imports { parts.push(imp) }
+    let help = parts.join("; or ")
     let before = diag_entry_count()
     diag_error_at("UnqualifiedVariant", UNQUALIFIED_VARIANT, "variant `{name}` needs its enum in an expression", node, help)
     // A site checked twice adds no second entry, and the last entry is then another one.
-    if quals.len() == 1 && diag_entry_count() > before {
+    if enums.len() == 1 && quals.len() == 1 && diag_entry_count() > before {
         diag_set_fix_at(before, help, "{quals.get(0).unwrap()}.", node_line(node), node_col(node), node_line(node), node_col(node))
     }
 }
@@ -35840,42 +35909,12 @@ fn tc_check_variant_payload_values_at(label: Str, var_idx: Int, args_sl: Int, in
     tids
 }
 
-// A call `Name(...)` whose name resolved to a declared variant or to no single one; None for
-// any other pick.
+// A call `Name(...)` that names a user variant is E0554; None for any other pick.
 fn tc_infer_bare_variant_call(node: Int, fn_name: Str, vpick: BareVariantPick) -> Option[Int] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     match vpick {
-        BareVariantPick.Declared(venum, var_idx) => {
-            if tc_report_unit_variant_parens(var_idx, fn_name, node) { return Some(tc_error_recovery_tid()) }
-            // The name pass records a name only one enum declares. A name two enums declare is
-            // picked here, from the expected type (§3.4), so the pick is the record.
-            nr_note_call_decl(node, tc_variant_decl_node(var_idx))
-            tc_note_instance_site(node)
-            tc_check_variant_paren_payload(var_idx, fn_name, node)
-            let payload_tids = tc_check_variant_payload_values(fn_name, var_idx, node_args(node))
-            // A generic-enum variant (`Leaf(1)`) reverse-infers its concrete
-            // instance tid (`Tree[Int]`) from the ctor args so codegen mono's
-            // it; a non-generic enum keeps the bare tid.
-            let inst = tc_enum_ctor_instance_tid(venum, var_idx, node_args(node), payload_tids)
-            tc_check_rigid_instance(node, inst)
-            Some(tc_note_open_value(node, inst))
-        }
         BareVariantPick.Unqualified(enums) => {
             tc_report_unqualified_variant(fn_name, enums, node)
             tc_infer_args_without_hint(node_args(node))
-            Some(tc_error_recovery_tid())
-        }
-        BareVariantPick.Ambiguous(carrier, enums) => {
-            tc_report_ambiguous_construction(fn_name, carrier, enums, node)
-            let args_sl = node_args(node)
-            if args_sl != -1 {
-                let f = tc_hint_enter(-1, tc_link_none())
-                let mut ai = 0
-                while ai < sublist_length(args_sl) {
-                    infer_type(sublist_get(args_sl, ai))
-                    ai = ai + 1
-                }
-                tc_hint_leave(f)
-            }
             Some(tc_error_recovery_tid())
         }
         _ => None
@@ -35926,44 +35965,6 @@ fn tc_enum_reach(decl: Int, bare: Str, reader: Str) -> EnumReach {
     if tc_prelude_modules.contains_key(src_mod) { return EnumReach.Named(bare) }
     if tc_module_is_unnamed_entry(src_mod) || node_is_pub(decl) == 0 { return EnumReach.Unreachable }
     EnumReach.Importable
-}
-
-// The prelude carrier comes first, then the enums. Two of one bare name print with their
-// modules. The qualify list holds only what resolves at the site; an enum an import would
-// reach gets a note with that import, and one whose name means something else there gets
-// nothing, since no spelling of it resolves.
-fn tc_report_ambiguous_construction(name: Str, carrier: Option[TyKind], enums: List[Int], node: Int) ! Diag.Report {
-    let carrier_name = match carrier {
-        Some(k) => tc_prelude_carrier_name(k)
-        None => ""
-    }
-    let mut cands: List[Int] = []
-    if carrier_name != "" { cands.push(-1) }
-    for e in enums {
-        cands.push(e)
-    }
-    let mut seen: Map[Str, Int] = Map()
-    for c in cands {
-        let bare = if c == -1 { carrier_name } else { node_name(c) }
-        seen.insert(bare, (seen.get(bare) ?? 0) + 1)
-    }
-    let mut owners: List[Str] = []
-    let mut quals: List[Str] = []
-    let mut notes: List[Str] = []
-    for c in cands {
-        let bare = if c == -1 { carrier_name } else { node_name(c) }
-        // The home sections/07_trust_modules_metadata.md gives the compiler-known types.
-        let m = if c == -1 { BLINK_CORE_KEY } else { node_module(c) }
-        owners.push(if (seen.get(bare) ?? 0) > 1 { tc_name_with_module(bare, m) } else { bare })
-        match tc_enum_reach(c, bare, nr_current_module) {
-            EnumReach.Named(q) => quals.push("{q}.{name}")
-            EnumReach.Importable => notes.push(tc_import_help(bare, tc_module_import_path(m, nr_current_module), name))
-            EnumReach.Unreachable => {}
-        }
-    }
-    let both = if owners.len() == 2 { "both " } else { "" }
-    let qualify = if quals.len() == 0 { "" } else { "; qualify as {tc_series(quals, "or")}" }
-    diag_error_at_notes("AmbiguousConstruction", AMBIGUOUS_CONSTRUCTION, "`{name}` is a variant of {both}{tc_series(owners, "and")}{qualify}", node, "write the enum before the variant, or give the site an expected type", notes)
 }
 
 // How to reach `ty.member` when `ty` is not selected: the same words wherever a type
@@ -39674,9 +39675,9 @@ fn tc_recv_type_is_determined(obj_k: TyKind, obj_t: Int) -> Int {
 
 // ── Name resolution walker ──────────────────────────────────────────
 
-// A module-scope value must not take the name of a variant of a prelude enum or of an enum
-// its own package declares (sections/02_syntax.md §2.12.1). A dependency's variant is not
-// covered: there the value comes first at a bare use (sections/03_types.md §3.4).
+// A module-scope value, type or import entry must not take one of the four bare names `Some`,
+// `None`, `Ok` and `Err` (sections/02_syntax.md §2.12.1). A user variant is always written
+// with its enum, so a value of its name is no collision.
 fn tc_check_values_named_like_variants(program: Int) ! Diag.Report {
     let fns = node_params(program)
     if fns != -1 {
@@ -39744,8 +39745,8 @@ fn tc_check_imports_named_like_prelude_variants() ! Diag.Report {
     }
 }
 
-// Reports E1016 for the value `decl` binds under `name` when that name is a colliding
-// variant, naming the first such variant; true when it reported.
+// Reports E1016 for the value `decl` binds under `name` when that name is a prelude variant;
+// true when it reported.
 fn tc_check_value_named_like_variant(name: Str, decl: Int) -> Bool ! Diag.Report {
     match tc_prelude_carrier_of(name) {
         Some(k) => {
@@ -39754,39 +39755,19 @@ fn tc_check_value_named_like_variant(name: Str, decl: Int) -> Bool ! Diag.Report
         }
         None => {}
     }
-    let vmod = node_module(decl)
-    for slot in evar_slots_by_name.get(name) ?? [] {
-        let enum_decl = evar_pool.get(slot).unwrap().enum_decl
-        let emod = node_module(enum_decl)
-        if tc_prelude_modules.contains_key(emod) {
-            tc_report_prelude_variant_collision(name, node_name(enum_decl), decl)
-            return true
-        }
-        if tc_same_package(vmod, emod) {
-            let qual = "{node_name(enum_decl)}.{name}"
-            let shown = tc_module_display_name(emod)
-            let vnode = tc_variant_decl_node(slot)
-            let at = "{diag_file_for_node(vnode)}:{node_line(vnode)}:{node_col(vnode)}"
-            diag_error_at_notes("DuplicateModuleBinding", DUPLICATE_MODULE_BINDING,
-                "`{name}` collides with variant `{qual}` (module `{shown}`)", decl,
-                "rename the value; a bare `{name}` in this package must have one meaning",
-                ["variant `{qual}` is declared at {at}"])
-            return true
-        }
-    }
     false
 }
 
 fn tc_report_prelude_variant_collision(name: Str, enum_name: Str, decl: Int) ! Diag.Report {
     diag_error_at_notes("DuplicateModuleBinding", DUPLICATE_MODULE_BINDING,
         "`{name}` collides with variant `{enum_name}.{name}` (prelude)", decl, "rename the value",
-        ["`{name}` is a variant of the prelude type `{enum_name}`", "the variants of a prelude enum count as declared in every module"])
+        ["`{name}` is a variant of the prelude type `{enum_name}`", "`Some`, `None`, `Ok` and `Err` are bare in every module"])
 }
 
 fn tc_report_prelude_variant_collision_at(name: Str, enum_name: Str, node: Int, line: Int, col: Int, end_col: Int, help: Str) ! Diag.Report {
     diag_error_span_at_notes("DuplicateModuleBinding", DUPLICATE_MODULE_BINDING,
         "`{name}` collides with variant `{enum_name}.{name}` (prelude)", node, line, col, end_col, help,
-        ["`{name}` is a variant of the prelude type `{enum_name}`", "the variants of a prelude enum count as declared in every module"])
+        ["`{name}` is a variant of the prelude type `{enum_name}`", "`Some`, `None`, `Ok` and `Err` are bare in every module"])
 }
 
 fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
@@ -42075,14 +42056,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             nr_report_ue_handle_value(node, name, "")
             return
         }
-        if is_variant_name(name) != 0 {
-            if nr_check_selective_access(name, node) != 0 { return }
-            if is_private_access("value", name) != 0 {
-                let real = nr_private_use_name(name)
-                tc_errors.push("cannot access private variant `{real}`")
-                diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private variant `{real}` from another module", node, "mark the enum as `pub` in its module")
-                return
-            }
+        if nr_expr_names_variant(name, node) {
             tc_mark_symbol_used(name)
             return
         }
@@ -42123,7 +42097,10 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             nr_missing_import_help(name)
         } else {
             let name_help = tc_undefined_name_help(name)
-            if name_help == "" && nr_name_top.contains_key(NR_ITEM_WITHOUT_AS) {
+            let variant_help = tc_importable_variant_help(name, node)
+            if variant_help != "" {
+                variant_help
+            } else if name_help == "" && nr_name_top.contains_key(NR_ITEM_WITHOUT_AS) {
                 // A scoped value entered without `as` has its Context discarded, so a name the
                 // body expected from it is not there (sections/04_effects.md §4.7). Name
                 // resolution runs before item types are known, and a handler item gives no
@@ -42193,16 +42170,12 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     let reached = nr_resolve_bare_call_decl(fn_name, nr_current_module)
                     // Another module's private declaration is not in this file's scope, so the
                     // name is undefined here; the help says why.
-                    let hidden_private = !defined && is_builtin_fn(fn_name) == 0 && is_variant_name(fn_name) == 0 && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 && is_private_access("value", fn_name) != 0
+                    let hidden_private = !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 && is_private_access("value", fn_name) != 0
                     if (global && is_private_access("value", fn_name) != 0) || hidden_private {
                         let private_decl = nr_bare_private_use_decl(fn_name, reached)
                         // A module-level `let` that holds a closure is a value, not a function.
                         let what = if private_decl >= 0 && node_kind(private_decl) == NodeKind.LetBinding { "item" } else { "function" }
                         nr_report_private_value(fn_name, private_decl, node, what)
-                    } else if !defined && is_variant_name(fn_name) != 0 && is_private_access("value", fn_name) != 0 {
-                        let real = nr_private_use_name(fn_name)
-                        tc_errors.push("cannot access private variant `{real}`")
-                        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private variant `{real}` from another module", node, "mark the enum as `pub` in its module")
                     } else if (!defined || global) && nr_is_unimported_prelude_free_fn(fn_name) != 0 {
                         // A local or a parameter of the name binds the call, whatever std declares.
                         tc_errors.push("undefined function `{fn_name}`")
@@ -42222,7 +42195,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                         let shown = if fn_name == "Self" && nr_walk.self_target >= 0 && tc_type_name(nr_walk.self_target) != "" { tc_self_shown(nr_walk.self_target) } else { fn_name }
                         tc_errors.push("undefined function `{shown}`")
                         diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{shown}`", node, tc_no_call_form_repair(shown))
-                    } else if !defined && is_builtin_fn(fn_name) == 0 && is_variant_name(fn_name) == 0 && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 {
+                    } else if !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 {
                         tc_errors.push("undefined function `{fn_name}`")
                         tc_report_undefined_fn(fn_name, node, callee)
                     } else {
@@ -47059,7 +47032,7 @@ fn tc_names_bare_variant(n: Int) -> Bool {
     let mut name = ""
     if k == NodeKind.Ident { name = node_name(n) }
     if k == NodeKind.Call && node_left(n) != -1 && node_kind(node_left(n)) == NodeKind.Ident { name = node_name(node_left(n)) }
-    name != "" && nr_top_index(name) == -1 && is_variant_name(name) != 0
+    name != "" && nr_top_index(name) == -1 && tc_prelude_carrier_of(name).is_some()
 }
 
 fn is_comparison_op(op: Str) -> Int {
@@ -47591,38 +47564,20 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                     tc_note_namesake_variant_site(sname, node)
                     return tc_struct_lit_at_head(in_scope_tid, node)
                 }
-                // 1) hint before the program-wide search (monotonicity: a distant enum decl
-                //    must never retroactively rebind a locally-determined site).
-                let site_t = tc_bare_variant_site_type(sname, node, None)
-                match tc_bare_variant_from_type(sname, None, site_t) {
-                    BareVariantPick.Declared(_, hint_var_idx) => {
-                        tc_check_brace_literal(tc_variant_literal_owner(hint_var_idx), node)
-                        // A hint that still names an enclosing literal's own T (`b: Tree[T]`
-                        // before T is settled) says nothing about the arguments, so the values
-                        // settle them, as with no hint at all. Values that settle nothing keep
-                        // the hint, which is right inside a generic fn.
-                        let hint_t = resolve_alias_tid(site_t)
-                        if tc_tid_has_bare_typevar(hint_t) != 0 {
-                            let base = tc_enum_base_tid(hint_t)
-                            let inst = tc_enum_structlit_instance_tid(base, sname, node_fields(node))
-                            if inst != base { return tc_note_open_value(node, inst) }
-                            return site_t
-                        }
-                        // The hint answers the literal's own type without looking inside it, so the
-                        // field VALUES still need typing — `QeHolder { err: NotFound { msg: "x" } }`
-                        // left the inner literal's fields with nothing.
-                        tc_infer_enum_structlit_field_values(hint_t, sname, node_fields(node))
-                        return site_t
-                    }
-                    _ => {}
-                }
-                // 2) struct (Kind A guarantees a name is never both a struct AND a variant).
-                //    User-first: a user type shadowing a builtin name (`type Char { .. }`)
+                // 1) struct. User-first: a user type shadowing a builtin name (`type Char { .. }`)
                 //    resolves here and stays constructible, matching how the annotation and
                 //    field-access paths resolve the same name.
                 if tc_name_is_tparam_in_scope(sname) != 0 {
                     tc_infer_orphan_field_values(node_fields(node))
                     tc_report_unconstructible_head(-1, sname, node)
+                    return tc_error_recovery_tid()
+                }
+                // A struct that is not in scope here never takes the literal from a variant of
+                // an enum that is (§3.4): that site is E0554, not a struct of another module.
+                let enums = tc_variant_candidates(sname, node)
+                if enums.len() > 0 && !tc_struct_head_in_scope(sname) {
+                    tc_report_unqualified_variant(sname, enums, node)
+                    tc_infer_orphan_field_values(node_fields(node))
                     return tc_error_recovery_tid()
                 }
                 let stid = tc_value_head_tid(sname)
@@ -47647,20 +47602,6 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                     tc_report_unconstructible_head(-1, sname, node)
                     return tc_error_recovery_tid()
                 }
-                // 3) global-unique variant.
-                match tc_bare_variant_from_program(sname, node, None) {
-                    BareVariantPick.Declared(venum, var_idx) => {
-                        // A generic-enum struct-style ctor (`Leaf { value: 1 }`) reverse-
-                        // infers its concrete instance tid; non-generic keeps bare.
-                        tc_check_brace_literal(tc_variant_literal_owner(var_idx), node)
-                        return tc_note_open_value(node, tc_enum_structlit_instance_tid(venum, sname, node_fields(node)))
-                    }
-                    BareVariantPick.Ambiguous(carrier, enums) => {
-                        tc_report_ambiguous_construction(sname, carrier, enums, node)
-                        return tc_error_recovery_tid()
-                    }
-                    _ => {}
-                }
             }
         }
     }
@@ -47680,8 +47621,8 @@ type NamesakeVariantSite {
 fn tc_note_namesake_variant_site(sname: Str, node: Int) {
     // A call argument is inferred twice, and one literal takes the help once.
     for s in tc_reports.namesake_variant_sites { if s.node == node { return } }
-    let site_t = tc_bare_variant_site_type(sname, node, None)
-    let var_idx = match tc_bare_variant_from_type(sname, None, site_t) {
+    let site_t = tc_bare_variant_site_type(sname, node)
+    let var_idx = match tc_bare_variant_from_type(sname, site_t) {
         BareVariantPick.Declared(_, v) => v
         _ => return
     }
@@ -48140,19 +48081,11 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_note_bare_carrier_value(node, name)
                 return tc_carrier_nullary_tid(name, name, node)
             }
-            BareVariantPick.Declared(enum_tid, var_idx) => {
-                tc_note_bare_variant_decl(node, tc_variant_decl_node(var_idx))
-                return tc_declared_variant_value_tid(enum_tid, var_idx, name, node)
-            }
-            BareVariantPick.Ambiguous(carrier, enums) => {
-                tc_report_ambiguous_construction(name, carrier, enums, node)
-                return tc_error_recovery_tid()
-            }
             BareVariantPick.Unqualified(enums) => {
                 tc_report_unqualified_variant(name, enums, node)
                 return tc_error_recovery_tid()
             }
-            BareVariantPick.NotAVariant => {}
+            _ => {}
         }
         // A binding in an inner frame IS what the name reads, even while it carries no type yet:
         // the name-resolution walk registers a local before anything types it, and reads types as
@@ -48314,14 +48247,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // Only the built-in branches below write what a bare builtin call builds.
                 let _ = tc_local_binder.builtin_ctor.remove(node)
                 let _ = tc_local_binder.builtin_fn.remove(node)
-                // A prelude carrier name some enum also declares resolves here, before the
-                // builtins below, which would take it for the carrier.
-                if !as_carrier && tc_prelude_carrier_of(fn_name).is_some() {
-                    match tc_infer_bare_variant_call(node, fn_name, vpick) {
-                        Some(t) => return t
-                        None => {}
-                    }
-                }
                 if as_carrier {
                     match tc_carrier_ctor_or_ice(node, fn_name, fn_name) {
                         Some(c) => tc_calls.carrier_calls.insert(node, c)
@@ -59624,7 +59549,7 @@ fn tc_is_unannotated_param(name: Str) -> Bool {
 }
 
 // The prelude carrier a bare variant pattern names when the scrutinee's type cannot say:
-// only when no visible enum also declares `name`, the same pick a bare value makes.
+// only when no visible enum also declares `name`.
 fn tc_bare_carrier_pattern(name: Str, site: Int) -> Option[TyKind] {
     match tc_bare_variant_from_program(name, site, tc_prelude_carrier_of(name)) {
         BareVariantPick.Carrier(k) => Some(k)
@@ -64082,7 +64007,6 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
         if node_kind(callee) != NodeKind.Ident { return CallReach.Value }
         if tc_ident_binder_node(callee) >= 0 || tc_global_decl_node(callee) >= 0 { return CallReach.Value }
         if is_builtin_fn(node_name(callee)) != 0 { return CallReach.Builtin }
-        if tc_call_builds_variant(node, node_name(callee)) { return CallReach.Variant }
         return CallReach.Unknown
     }
     if k == NodeKind.MethodCall {

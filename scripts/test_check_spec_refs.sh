@@ -280,6 +280,9 @@ expect 1 "a live row with no code goes red" "ERROR_CATALOG.md:25 — -> not a di
 reset; sed -i 's/^| Gamma | W0001 | no ref yet | Cat |  |$/&\n\n| Name | Code | One-line | Spec Ref |\n|---|---|---|---|\n| Eta | E0005 | x | §9.9 |/' "$WORK/t/ERROR_CATALOG.md"
 expect 2 "a misspelt Spec ref column cannot be read" "ERROR_CATALOG.md:26 -> a Spec ref column spelt Spec Ref"
 
+reset; sed -i 's/^| E0001 | Alpha | here |$/&\n| E0003 | Old | the old way |/' "$WORK/t/ERROR_CATALOG.md"
+expect 1 "an implementation row for a retired code goes red" "ERROR_CATALOG.md:10 E0003 -> a retired code, so no implementation row may list it"
+
 reset; sed -i 's/^| E0001 | Alpha | here |$/&\n| E0001 | Alpha | again |/' "$WORK/t/ERROR_CATALOG.md"
 expect 1 "a code listed twice in the implemented-codes table goes red" "ERROR_CATALOG.md:10 E0001 -> also listed at ERROR_CATALOG.md:9"
 
