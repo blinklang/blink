@@ -42,12 +42,12 @@ fn add(a: Int, b: Int) -> Int {
     a + b                        // last expression is return value
 }
 
-fn greet(name: Str, -- greeting: Str = "Hello") ! IO {   // ! declares effects
+fn greet(name: Str, *, greeting: Str = "Hello") ! IO {   // ! declares effects
     io.println("{greeting}, {name}!")
 }
 
-// Keyword arguments: parameters after `--` must be passed by label.
-// A default must be a constant, and may only follow `--`.
+// Keyword arguments: parameters after `*,` must be passed by label.
+// A default must be a constant, and may only follow `*,`.
 greet("Alice", greeting: "Hi")
 greet("Bob")                     // greeting gets "Hello"
 
@@ -174,7 +174,7 @@ test "addition works" {
 ### Type Inference and Checking Rules
 
 - **A type that nothing fixes is `E0301 CannotInferType`.** This covers an empty `[]`, a bare `None`, `Map.new()` or `Set.new()` that no use types, a `channel.new` whose element type nothing fixes, an unannotated closure parameter that no context types, `for x in []`, and a generic call whose type parameter no argument or return names. Fix it with an annotation (`let xs: List[Int] = []`) or an explicit type argument (`Map.new[Str, Int]()`, `Set.new[Int]()`, `channel.new[Int](buffer: 4)`).
-- **A keyword default must fit every instance of the parameter type.** `fn h[T](-- x: T = 3)` is `E0300`; `x: Option[T] = None` and `xs: List[T] = []` fit. `[]` is a const only as a keyword or field default.
+- **A keyword default must fit every instance of the parameter type.** `fn h[T](*, x: T = 3)` is `E0300`; `x: Option[T] = None` and `xs: List[T] = []` fit. `[]` is a const only as a keyword or field default.
 - **A type parameter is rigid inside its generic body.** `T` is not `Int`: using it as one is `E0300` at the definition. Arithmetic on `T` needs the trait in the bound (`+` needs `Add`, `-` `Sub`, `*` `Mul`, `/` `Div`, `%` `Rem`, unary `-` `Neg`): `fn add[T: Add](a: T, b: T) -> T { a + b }`.
 - **Bounds and arguments are checked at the call.** `sum("a", "b")` for `fn sum[T: Add]` is `E0306`. Arguments must agree on each type parameter: `pick(1, "a")` is `E0300`.
 - **A conversion, an operator or `==` in a generic body is checked once, at the definition (§3.6).** A bound proves it, or an impl that holds for every type. `a == b` with `a: T` needs `[T: Eq]`, `a < b` needs `[T: Ord]`, `a + b` needs `[T: Add]`, and `Int.from(a)` needs `[T: Into[Int]]`; else `E0306` in the body, whether or not any code calls it. The same holds when `T` is inside the operand: `xs == ys` with `xs: List[T]` needs `[T: Eq]`.

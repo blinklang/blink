@@ -1,0 +1,217 @@
+// sections/02_syntax.md §2.13 and §2.19: `--` in a parameter list is the keyword marker of an
+// earlier Blink version. It is one parse error at the `--` with a machine fix to `*,`. The
+// parser reads on at the marker, so the rest of the file still checks, a call adds no error,
+// and `blink fix` writes text that parses.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_dash_dash_marker_is_one_error"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn program(lines: List[Str]) -> Str {
+    "{lines.join("\n")}\n"
+}
+
+// `name`.bl gives exactly `errors` errors in its JSON report, and that report has each of `has`.
+fn expect_json(name: Str, src: Str, errors: Int, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    let got = out.split("\"severity\":\"error\"").len() - 1
+    if got != errors { problems.push("{name}: want {errors} error(s), got {got}") }
+    for s in has {
+        if !out.contains(s) { problems.push("{name}: want the JSON to have `{s}`") }
+    }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+// `name`.bl gives exactly `errors` errors, and no report has a fix.
+fn expect_no_fix(name: Str, src: Str, errors: Int, has: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let found = expect_json(name, src, errors, has)
+    if found != "" { return found }
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if out.contains("\"fix\"") { return "{name}: want no fix, got\n{out}" }
+    ""
+}
+
+// One `blink fix` run on `name`.bl writes `line`, and the file then checks clean.
+fn expect_fixed(name: Str, line: Str) -> Str ! FS.Read, Process.Spawn {
+    let _ = sh("cd {DIR} && cp {name}.bl fixed_{name}.bl")
+    let _ = blink_in_dir("fix fixed_{name}.bl")
+    let fixed = fs.read("{DIR}/fixed_{name}.bl").unwrap()
+    if !fixed.contains(line) { return "{name}: want the fix to write `{line}`, got\n{fixed}" }
+    if fixed.contains("--") { return "{name}: want no `--` left, got\n{fixed}" }
+    let r = blink_in_dir("check fixed_{name}.bl")
+    if r.end != ChildEnd.Exited(0) { return "{name}: want the fixed file to check clean, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+let MAIN = #"fn main() { io.println("{f(1, b: 2)}") }"#
+let TAIL = #"fn other() { let bad: Int = "s" }"#
+let MARKER = "`--` is not the keyword marker"
+let FIX_STAR_COMMA = #""text":"*,""#
+let FIX_STAR = #""text":"*""#
+
+test "a dash dash in a fn signature is one error with a fix to star comma" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = program([#"fn f(a: Int, -- b: Int) -> Int { a + b }"#, MAIN])
+    report([
+        expect_json("fn_marker", src, 1, [MARKER, FIX_STAR_COMMA, "\"line\":1,\"col\":14,\"end_line\":1,\"end_col\":16"]),
+        expect_fixed("fn_marker", "fn f(a: Int, *, b: Int)"),
+    ])
+}
+
+test "a dash dash is one error in an impl method, a trait method, a type-scoped function and a closure" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("method_marker", program([
+            #"type S { v: Int }"#,
+            #"trait T { fn m(self, *, k: Int) -> Int }"#,
+            #"impl T for S { fn m(self, -- k: Int) -> Int { self.v + k } }"#,
+            #"fn main() {"#,
+            #"    let s = S { v: 1 }"#,
+            #"    io.println("{s.m(k: 2)}")"#,
+            #"}"#,
+        ]), 1, [MARKER, FIX_STAR_COMMA]),
+        expect_fixed("method_marker", "fn m(self, *, k: Int)"),
+        expect_json("trait_marker", program([
+            #"trait T { fn m(self, -- k: Int) -> Int }"#,
+            #"fn main() {}"#,
+        ]), 1, [MARKER, FIX_STAR_COMMA]),
+        expect_fixed("trait_marker", "fn m(self, *, k: Int)"),
+        expect_json("scoped_marker", program([
+            #"type S { v: Int }"#,
+            #"fn S.m(v: Int, -- k: Int) -> Int { v + k }"#,
+            #"fn main() { io.println("{S.m(1, k: 2)}") }"#,
+        ]), 1, [MARKER, FIX_STAR_COMMA, "\"line\":2,\"col\":16"]),
+        expect_fixed("scoped_marker", "fn S.m(v: Int, *, k: Int)"),
+        expect_json("closure_marker", program([
+            #"fn main() {"#,
+            #"    let h = fn(a: Int, -- b: Int) -> Int { a + b }"#,
+            #"    io.println("{h(1, 2)}")"#,
+            #"}"#,
+        ]), 1, [MARKER, FIX_STAR_COMMA]),
+        expect_fixed("closure_marker", "fn(a: Int, *, b: Int)"),
+    ])
+}
+
+test "a dash dash first in the list is one error and the fix keeps the list" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = program([#"fn f(-- b: Int) -> Int { b }"#, #"fn main() { io.println("{f(b: 2)}") }"#])
+    report([
+        expect_json("first_marker", src, 1, [MARKER, FIX_STAR_COMMA]),
+        expect_fixed("first_marker", "fn f(*, b: Int)"),
+    ])
+}
+
+test "a dash dash with the comma already written is fixed to one star and one comma" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = program([#"fn f(a: Int, --, b: Int) -> Int { a + b }"#, MAIN])
+    report([
+        expect_json("comma_marker", src, 1, [MARKER, FIX_STAR]),
+        expect_fixed("comma_marker", "fn f(a: Int, *, b: Int)"),
+        expect_json("comma_later_line", program([#"fn f(a: Int, --"#, #"    , b: Int) -> Int { a + b }"#, MAIN]), 1, [MARKER, FIX_STAR]),
+        expect_fixed("comma_later_line", "*"),
+    ])
+}
+
+test "a dash dash before a line break is one error and the fix parses" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = program([#"fn f("#, #"    a: Int,"#, #"    --"#, #"    b: Int,"#, #") -> Int { a + b }"#, MAIN])
+    report([
+        expect_json("newline_marker", src, 1, [MARKER, FIX_STAR_COMMA, "\"line\":3,\"col\":5"]),
+        expect_fixed("newline_marker", "*,"),
+    ])
+}
+
+test "the parameters after a dash dash stay keyword parameters and the file still checks" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("after_marker", program([#"fn f(a: Int, -- b: Int) -> Int { a + b }"#, MAIN, TAIL]), 2, [MARKER, "E0300"]),
+        expect_json("after_marker_call", program([#"fn f(a: Int, -- b: Int, c: Int = 0) -> Int { a + b + c }"#, #"fn main() { io.println("{f(1, b: 2, c: 3)}") }"#]), 1, [MARKER]),
+        expect_json("after_marker_wrong_label", program([#"fn f(a: Int, -- b: Int) -> Int { a + b }"#, #"fn main() { io.println("{f(1, c: 2)}") }"#]), 2, [MARKER, "E0511"]),
+        expect_json("after_marker_unlabelled", program([#"fn f(a: Int, -- b: Int) -> Int { a + b }"#, #"fn main() { io.println("{f(1, 2)}") }"#]), 2, [MARKER, "E0529"]),
+    ])
+}
+
+test "a dash dash with no parameter after it is one error with no fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_no_fix("marker_last", program([#"fn f(a: Int, --) -> Int { a }"#, #"fn main() { io.println("{f(1)}") }"#]), 1, [MARKER]),
+        expect_no_fix("marker_last_comma", program([#"fn f(a: Int, --,) -> Int { a }"#, #"fn main() { io.println("{f(1)}") }"#]), 1, [MARKER]),
+        expect_no_fix("marker_alone", program([#"fn f(--) -> Int { 1 }"#, #"fn main() { io.println("{f()}") }"#]), 1, [MARKER]),
+        expect_no_fix("marker_last_then_tail", program([#"fn f(a: Int, --) -> Int { a }"#, TAIL]), 2, [MARKER, "E0300"]),
+    ])
+}
+
+test "a dash dash next to another marker is one error with no fix" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_no_fix("star_then_dashes", program([#"fn f(a: Int, *, -- b: Int) -> Int { a + b }"#, MAIN, TAIL]), 2, ["a parameter list has one keyword marker", "\"line\":1,\"col\":17", "E0300"]),
+        expect_no_fix("dashes_then_star", program([#"fn f(a: Int, -- *, b: Int) -> Int { a + b }"#, MAIN, TAIL]), 2, ["a parameter list has one keyword marker", "\"line\":1,\"col\":14", "E0300"]),
+        expect_no_fix("dashes_comma_star", program([#"fn f(a: Int, --, *, b: Int) -> Int { a + b }"#, MAIN]), 1, ["a parameter list has one keyword marker", "\"line\":1,\"col\":14"]),
+        expect_no_fix("dashes_comma_newline_star", program([#"fn f(a: Int, --,"#, #"    *, b: Int) -> Int { a + b }"#, MAIN]), 1, ["a parameter list has one keyword marker", "\"line\":1,\"col\":14"]),
+        expect_no_fix("dashes_newline_star", program([#"fn f(a: Int, --"#, #"    *, b: Int) -> Int { a + b }"#, MAIN]), 1, ["a parameter list has one keyword marker"]),
+        expect_json("dashes_twice", program([#"fn f(a: Int, -- b: Int, -- c: Int) -> Int { a + b + c }"#, #"fn main() { io.println("{f(1, b: 2, c: 3)}") }"#]), 2, ["a parameter list has one keyword marker", "\"line\":1,\"col\":25"]),
+    ])
+}
+
+test "blink fix repairs a file with several dash dash markers and the file then checks clean" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = program([
+        #"type S { v: Int }"#,
+        #"trait T { fn m(self, *, k: Int) -> Int }"#,
+        #"impl T for S { fn m(self, --, k: Int) -> Int { self.v + k } }"#,
+        #"fn f(a: Int, -- b: Int) -> Int { a + b }"#,
+        #"fn g("#,
+        #"    a: Int,"#,
+        #"    --"#,
+        #"    b: Int = 4,"#,
+        #") -> Int { a + b }"#,
+        #"fn main() {"#,
+        #"    let h = fn(a: Int, -- b: Int) -> Int { a + b }"#,
+        #"    let s = S { v: 1 }"#,
+        #"    io.println("{f(1, b: 2)} {g(1)} {h(1, 2)} {s.m(k: 3)}")"#,
+        #"}"#,
+    ])
+    fs.write("{DIR}/many.bl", src).unwrap()
+    let before = blink_in_dir("check --json many.bl")
+    let n = "{before.out}{before.err_out}".split("\"severity\":\"error\"").len() - 1
+    assert_eq(n, 4, "{before.out}{before.err_out}")
+    report([expect_fixed("many", "fn f(a: Int, *, b: Int)")])
+    let fixed = fs.read("{DIR}/fixed_many.bl").unwrap()
+    assert(fixed.contains("fn m(self, *, k: Int)"), fixed)
+    assert(fixed.contains("let h = fn(a: Int, *, b: Int)"), fixed)
+    assert(!fixed.contains("*,,"), fixed)
+}
+
+test "a keyword marker written as a star comma is not an error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_json("star_marker_ok", program([#"fn f(a: Int, *, b: Int) -> Int { a + b }"#, MAIN]), 0, []),
+    ])
+}

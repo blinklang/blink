@@ -223,7 +223,7 @@ First-class. No test framework to import. Just `test "name" { ... }`.
 @src(req: "BANK-004")
 @requires(amount > 0)
 @verify(fallback: "runtime")
-pub fn transfer(amount: Int, -- from: Account, to: Account) -> Result[(Account, Account), AccountError] {
+pub fn transfer(amount: Int, *, from: Account, to: Account) -> Result[(Account, Account), AccountError] {
     let updated_from = withdraw(from, amount)?
     let updated_to = deposit(to, amount)?
     Ok((updated_from, updated_to))
@@ -335,7 +335,7 @@ See [`examples/`](examples/) for complete programs:
 | Concept | Syntax |
 |---------|--------|
 | Function | `fn name(x: T) -> R { }` |
-| Keyword args | `fn f(x: T, -- y: U = val)` |
+| Keyword args | `fn f(x: T, *, y: U = val)` |
 | Effects | `fn name() ! IO, DB { }` |
 | Let binding | `let x = 1` / `let mut x = 1` |
 | Generics | `List[T]`, `Map[K, V]` |

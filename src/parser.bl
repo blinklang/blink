@@ -5032,7 +5032,11 @@ pub const VARIADIC_PARAM_OP = "variadic"
 // Whether the run of `*` at `pos` is the keyword marker: a comma or the end of the list
 // follows it. `**` has no meaning of its own, so a bare run reads as the marker too.
 fn star_is_marker() -> Bool {
-    let mut p = pos
+    star_is_marker_at(pos)
+}
+
+fn star_is_marker_at(start: Int) -> Bool {
+    let mut p = start
     while peek_kind_at(p) == TokenKind.Star { p = p + 1 }
     while peek_kind_at(p) == TokenKind.Newline { p = p + 1 }
     let k = peek_kind_at(p)
@@ -5114,6 +5118,8 @@ fn parse_variadic_param() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     nd
 }
 
+const DASH_DASH_MARKER_MESSAGE = "`--` is not the keyword marker"
+
 // Reads the marker: its `*` (a bare `**` too), the newlines after it, and the comma that follows.
 fn skip_marker_run() ! Parse.Advance {
     while at(TokenKind.Star) { advance() }
@@ -5125,13 +5131,12 @@ fn skip_marker_run() ! Parse.Advance {
 }
 
 // Everything between `(` and `)` of a fn or closure signature. The marker (§2.13) is one item
-// of the list: `*` and a comma. The older `--` leads the first keyword parameter and takes no
-// comma. Each parameter after either is a keyword parameter.
+// of the list: `*` and a comma. Each parameter after it is a keyword parameter. The older `--`
+// is one error, and the list reads on as if it were `*,`.
 fn parse_fn_params() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let params = new_sublist()
     let mut kw_only = false
     let mut star_marked = false
-    let mut dd_marked = false
     let mut marker_err = false
     let mut last_marker_line = 0
     let mut last_marker_col = 0
@@ -5147,22 +5152,39 @@ fn parse_fn_params() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
         }
         if at(TokenKind.RParen) || at(TokenKind.EOF) { break }
         if at(TokenKind.DashDash) {
-            if star_marked {
-                marker_err = true
-                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", peek_line(), peek_col(), peek_end_col(), "remove this marker; every parameter after the first one is a keyword parameter")
-            }
+            let (dl, dc, dec) = (peek_line(), peek_col(), peek_end_col())
             advance()
-            dd_marked = true
-            kw_only = true
-            if !need_sep && at(TokenKind.RParen) { break }
-            if at(TokenKind.Star) && star_is_marker() {
-                marker_err = true
-                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", peek_line(), peek_col(), peek_col() + 1, "remove this `*`; every parameter after the first one is a keyword parameter")
-                skip_marker_run()
-                need_sep = false
-                prev_param = -1
-                continue
+            // The marker of an earlier version is read as `*,`, so the parameters after it stay
+            // keyword parameters and a call to the fn adds no error.
+            let mut after = first_token_past_newlines(pos)
+            let comma_next = peek_kind_at(after) == TokenKind.Comma
+            if comma_next { after = first_token_past_newlines(after + 1) }
+            let nothing_after = peek_kind_at(after) == TokenKind.RParen || peek_kind_at(after) == TokenKind.EOF
+            let star_follows = peek_kind_at(after) == TokenKind.Star && star_is_marker_at(after)
+            marker_err = true
+            if star_marked {
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", dl, dc, dec, "remove this `--`; every parameter after the first one is a keyword parameter")
+            } else if star_follows {
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", dl, dc, dec, "remove this `--`; `*,` is the keyword marker")
+            } else if nothing_after {
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, DASH_DASH_MARKER_MESSAGE, dl, dc, dec, "write the keyword parameters after `*,`, or remove the marker")
+            } else {
+                let before = diag_entry_count()
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, DASH_DASH_MARKER_MESSAGE, dl, dc, dec, "write `*,`")
+                if diag_entry_count() > before { diag_set_last_fix_at("write `*,` for `--`", if comma_next { "*" } else { "*," }, dl, dc, dl, dec) }
             }
+            kw_only = true
+            need_sep = false
+            prev_param = -1
+            skip_newlines()
+            if at(TokenKind.Comma) {
+                advance()
+                skip_newlines()
+            }
+            if star_follows { continue }
+            star_marked = true
+            ends_in_marker = true
+            continue
         } else if at(TokenKind.Star) {
             if star_is_marker() {
                 let (ml, mc) = (peek_line(), peek_col())
@@ -5172,7 +5194,7 @@ fn parse_fn_params() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
                     marker_err = true
                     diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "Blink has no variadic parameters; the keyword marker is one `*`", ml, mc, mc + run_end - pos, "write `*,`")
                 }
-                if star_marked || dd_marked {
+                if star_marked {
                     marker_err = true
                     diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "a parameter list has one keyword marker", ml, mc, mc + 1, "remove this `*`; every parameter after the first one is a keyword parameter")
                 }
@@ -6265,7 +6287,7 @@ fn range_open_help() -> Str {
 fn starts_operand(kind: TokenKind) -> Bool {
     if kind == TokenKind.Int || kind == TokenKind.Float || kind == TokenKind.CharLit || kind == TokenKind.StringStart { return true }
     if kind == TokenKind.Ident || kind == TokenKind.LParen || kind == TokenKind.LBracket || kind == TokenKind.LBrace { return true }
-    if kind == TokenKind.Hash || kind == TokenKind.Minus || kind == TokenKind.Bang || kind == TokenKind.Tilde { return true }
+    if kind == TokenKind.Hash || kind == TokenKind.Minus || kind == TokenKind.DashDash || kind == TokenKind.Bang || kind == TokenKind.Tilde { return true }
     is_keyword(kind)
 }
 
@@ -6547,23 +6569,19 @@ fn report_mixed_operators(ops: List[Str], op_toks: List[Int], firsts: List[Int],
     diag_error_range("MixedOperatorPrecedence", MIXED_OPERATOR_PRECEDENCE, msg, tokens.lines.get(tok).unwrap(), tokens.cols.get(tok).unwrap(), tokens.end_cols.get(tok).unwrap(), help)
 }
 
-fn parse_int_ops() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
-    let first_tok = pos
-    let first = parse_unary()
-    if !at_int_op() { return first }
-    let mut operands: List[Int] = [first]
-    let mut firsts: List[Int] = [first_tok]
-    let mut lasts: List[Int] = [last_token_before(pos)]
-    let mut ops: List[Str] = []
-    let mut op_toks: List[Int] = []
-    while at_int_op() {
-        op_toks.push(pos)
-        ops.push(advance_value())
-        skip_newlines()
-        firsts.push(pos)
-        operands.push(parse_unary())
-        lasts.push(last_token_before(pos))
-    }
+const NO_DECREMENT_MESSAGE = "Blink has no decrement operator"
+const DASH_DASH_INFIX_MESSAGE = "`--` is not an operator"
+
+// Whether the token after a `--` begins an operand on the same line: then the `--` sits between
+// two operands, and not after the last one.
+fn operand_follows_dash_dash() -> Bool {
+    let k = peek_kind_at(pos + 1)
+    k == TokenKind.Int || k == TokenKind.Float || k == TokenKind.CharLit || k == TokenKind.StringStart || k == TokenKind.Ident || k == TokenKind.LParen || k == TokenKind.LBracket || k == TokenKind.Minus || k == TokenKind.DashDash || k == TokenKind.Bang || k == TokenKind.Tilde || k == TokenKind.Hash || k == TokenKind.Self
+}
+
+// Builds the tree for one run of operators, with one report when the run mixes groups.
+fn collapse_int_ops(operands: List[Int], ops: List[Str], op_toks: List[Int], firsts: List[Int], lasts: List[Int]) -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    if ops.len() == 0 { return operands.get(0).unwrap() }
     let group = int_op_group(ops.get(0).unwrap())
     let mut mix = 1
     while mix < ops.len() && int_op_group(ops.get(mix).unwrap()) == group {
@@ -6576,6 +6594,50 @@ fn parse_int_ops() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     int_ops_tree(operands, ops, op_toks, 0, ops.len())
 }
 
+fn parse_int_ops() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    let first_tok = pos
+    let first = parse_unary()
+    if !at_int_op() && !at(TokenKind.DashDash) { return first }
+    let mut operands: List[Int] = [first]
+    let mut firsts: List[Int] = [first_tok]
+    let mut lasts: List[Int] = [last_token_before(pos)]
+    let mut ops: List[Str] = []
+    let mut op_toks: List[Int] = []
+    while at_int_op() || at(TokenKind.DashDash) {
+        if at(TokenKind.DashDash) {
+            let (dl, dc, dec) = (peek_line(), peek_col(), peek_end_col())
+            if operand_follows_dash_dash() {
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, DASH_DASH_INFIX_MESSAGE, dl, dc, dec, "write `a - -b`; Blink has no decrement operator")
+                // The `--` joins its two operands in a node of its own, so the run around it is
+                // not judged for mixed operators and the typechecker gives the node no type.
+                let seg_first = firsts.get(0).unwrap()
+                let left = collapse_int_ops(operands, ops, op_toks, firsts, lasts)
+                advance()
+                let right = parse_unary()
+                let nd = node_count()
+                node_push(AstNode { kind: NodeKind.BinOp, op: "--", left: left, right: right, line: dl, col: dc })
+                operands = [nd]
+                firsts = [seg_first]
+                lasts = [last_token_before(pos)]
+                ops = []
+                op_toks = []
+            } else {
+                let shown = decrement_target(operands.get(operands.len() - 1).unwrap(), firsts.get(firsts.len() - 1).unwrap(), lasts.get(lasts.len() - 1).unwrap())
+                diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, NO_DECREMENT_MESSAGE, dl, dc, dec, "write `{shown} -= 1`")
+                advance()
+            }
+            continue
+        }
+        op_toks.push(pos)
+        ops.push(advance_value())
+        skip_newlines()
+        firsts.push(pos)
+        operands.push(parse_unary())
+        lasts.push(last_token_before(pos))
+    }
+    collapse_int_ops(operands, ops, op_toks, firsts, lasts)
+}
+
 fn parse_unary() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let start = written_pack(peek_line(), peek_col())
     let id = parse_unary_unwritten()
@@ -6585,7 +6647,48 @@ fn parse_unary() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     id
 }
 
+// The node a `--` leaves: the typechecker gives it no type, so no second error follows it.
+fn dash_dash_node(left: Int, right: Int, line: Int, col: Int) -> Int ! Parse.Build {
+    let nd = node_count()
+    node_push(AstNode { kind: NodeKind.BinOp, op: "--", left: left, right: right, line: line, col: col })
+    nd
+}
+
+// The text a decrement help writes before `-= 1`: the place the operand names, with prefix
+// operators and parentheses taken off. A value that cannot be assigned gives `x`.
+fn decrement_target(operand: Int, first: Int, last: Int) -> Str {
+    let mut node = operand
+    let mut f = first
+    let mut l = last
+    while node_kind(node) == NodeKind.UnaryOp && (node_op(node) == "-" || node_op(node) == "!" || node_op(node) == "~") {
+        node = node_left(node)
+        f = f + 1
+    }
+    let kind = node_kind(node)
+    if kind != NodeKind.Ident && kind != NodeKind.FieldAccess && kind != NodeKind.IndexExpr { return "x" }
+    while peek_kind_at(f) == TokenKind.LParen && peek_kind_at(l) == TokenKind.RParen {
+        f = f + 1
+        l = l - 1
+    }
+    let shown = operand_text(f, l)
+    if shown == "" { "x" } else { shown }
+}
+
 fn parse_unary_unwritten() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    if at(TokenKind.DashDash) {
+        let (dl, dc, dec) = (peek_line(), peek_col(), peek_end_col())
+        advance()
+        if !starts_operand(peek_kind()) && !at(TokenKind.Self) {
+            diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, NO_DECREMENT_MESSAGE, dl, dc, dec, "write `x -= 1`")
+            let hole = new_node(NodeKind.IntLit)
+            return dash_dash_node(hole, hole, dl, dc)
+        }
+        let operand_tok = pos
+        let operand = parse_unary()
+        let target = decrement_target(operand, operand_tok, last_token_before(pos))
+        diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, NO_DECREMENT_MESSAGE, dl, dc, dec, "write `{target} -= 1`")
+        return dash_dash_node(operand, operand, dl, dc)
+    }
     if at(TokenKind.Minus) {
         let op_line = peek_line()
         let op_col = peek_col()
@@ -7353,8 +7456,9 @@ fn parse_interp_string() -> Int ! Diag.Report, Parse.Advance, Parse.Build {
             // A mix of operator groups leaves a whole expression behind, so its E1127 stands
             // instead of collapsing into InterpParseFailure. An E1130 belongs to a string nested
             // in this hole, which recovered on its own.
-            // A `name = value` argument is one error with a fix at its own place, so it stands too.
-            let kept = diag_errors_since(entries_before, MIXED_OPERATOR_PRECEDENCE) + diag_errors_since(entries_before, INTERP_DOUBLE_BRACE) + diag_errors_since_message(entries_before, UNEXPECTED_TOKEN, EQUALS_LABEL_MESSAGE)
+            // A `name = value` argument is one error with a fix at its own place, so it stands too, and
+            // so does a `--` that names no decrement.
+            let kept = diag_errors_since(entries_before, MIXED_OPERATOR_PRECEDENCE) + diag_errors_since(entries_before, INTERP_DOUBLE_BRACE) + diag_errors_since_message(entries_before, UNEXPECTED_TOKEN, EQUALS_LABEL_MESSAGE) + diag_errors_since_message(entries_before, UNEXPECTED_TOKEN, NO_DECREMENT_MESSAGE) + diag_errors_since_message(entries_before, UNEXPECTED_TOKEN, DASH_DASH_INFIX_MESSAGE)
             if diag_count - errs_before > kept {
                 interp_failed = 1
             } else if !at(TokenKind.InterpEnd) {
