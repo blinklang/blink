@@ -749,12 +749,16 @@ let after = tcp_handle_fd(h)    // can differ from `before`
 
 **A write is not a read.** A write that no Blink code can read is not visible, so it does not disqualify `! ()`. No binding reads `errno`. A shim returns `-errno` on failure, and Blink code reads the result. So `strtod`, `cos`, `sqrt` and `atoi` are `! ()`, even though they can set `errno`:
 
-```blink
+```blink fragment
 @ffi("shim", "shim_read")
 fn c_read(fd: I32, p: Ptr[U8], n: U64) -> I64 ! FS.Read {}   // <0 means -errno
 
-let rc = buf.with_ptr(fn(p) -> I64 { c_read(fd.to_i32(), p, max.to_u64()) })
-if rc < 0 { return Err(Errno((-rc).to_int())) }
+@trusted(audit: "LIBC-READ")
+fn read_into(fd: Int, buf: Bytes, max: Int) -> Result[Int, Errno] ! FS.Read {
+    let rc = buf.with_ptr(fn(p) -> I64 { c_read(fd.to_i32(), p, max.to_u64()) })
+    if rc < 0 { return Err(Errno { code: (-rc).to_int() }) }
+    Ok(rc.to_int())
+}
 ```
 
 A binding that reads `errno` in a separate call is not `! ()`. Fix it as the next subsection says.
@@ -2459,13 +2463,13 @@ The region is a **purely syntactic**, per-function structural property, decided 
 - A **named** nested `fn` item does **not** inherit the enclosing region: it is its own function and needs its own `@ffi`/`@trusted` annotation or its own `ffi.scope` block. Blink does not parse named nested `fn` items today; this rule fixes their region behavior in advance, and it does not apply to handler clauses.
 - A closure passed to `Bytes.with_ptr` or `Bytes.with_mut_ptr` (§9.1.3) is an ordinary closure literal. It is **not** a region of its own: it inherits the region it is written in, or it has none. Its parameter is a `Ptr[U8]`, so outside a region that parameter is an E0811 site, whether it is named or `_`. So a `with_ptr` or `with_mut_ptr` call is legal only inside a region.
 
-```blink
+```blink fragment
 @trusted(audit: "LIBC-WRITE")
 pub fn write_bytes(fd: Int, data: Bytes) -> Result[Int, Errno] ! IO.Print, IO.Log, IO.Eprint, FS.Write, Net.Connect, Net.Listen, State {
     // the closure inherits the region of the @trusted body
     let rc = data.with_ptr(fn(p) -> I64 { c_write(fd.to_i32(), p, data.len().to_u64()) })
     if rc < 0 {
-        return Err(Errno(-rc))   // c_write returns the count or -errno
+        return Err(Errno { code: -rc })   // c_write returns the count or -errno
     }
     Ok(rc)
 }
