@@ -1,0 +1,219 @@
+// A comment between a postfix link and the `.` that continues it on a later line is part of
+// the chain. The parser reads past it, the comment stays beside the link it was written next
+// to, and a comment after the last link does not pull the next statement into the chain.
+//
+// The sources sit in strings: a literal construct here would hang a compiler that lacks the fix.
+
+import compile_test_helpers.{scratch_root}
+import std.process.{ChildEnd, ChildLimits, ProcessResult}
+import std.time.{Duration}
+
+fn lim() -> ChildLimits {
+    ChildLimits { timeout: Some(Duration.seconds(60)) }
+}
+
+fn lines(parts: List[Str]) -> Str {
+    "{parts.join("\n")}\n"
+}
+
+fn stage(tag: Str, src: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let path = "{scratch_root()}/_chain_{tag}.bl"
+    fs.write(path, src).unwrap()
+    path
+}
+
+fn run_capped(cmd: Str, args: List[Str]) -> ProcessResult ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    // The address-space cap stops a looping parser before it eats the host: a cgroup memory
+    // limit is not available on every host, `ulimit` is.
+    let wrapped = ["-c", "ulimit -v 8388608; exec \"$0\" \"$@\"", cmd].append(args)
+    process.run("sh", wrapped, limits: lim()).unwrap()
+}
+
+fn expect_exit_ok(r: ProcessResult, what: Str) {
+    assert_eq(r.end, ChildEnd.Exited(0), "{what}: {r.out}{r.err_out}")
+}
+
+fn check_ok(tag: Str, src: Str) ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let r = run_capped("build/blink", ["check", stage(tag, src)])
+    expect_exit_ok(r, "blink check {tag}")
+}
+
+fn run_out(tag: Str, src: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let r = run_capped("build/blink", ["run", stage(tag, src)])
+    expect_exit_ok(r, "blink run {tag}")
+    r.out
+}
+
+fn fmt_of(tag: Str, src: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let out = "{scratch_root()}/_chain_{tag}_out.bl"
+    let r = run_capped("build/blinkc", [stage(tag, src), out, "--emit", "blink"])
+    expect_exit_ok(r, "fmt {tag}")
+    fs.read(out).unwrap()
+}
+
+fn fmt_twice(tag: Str, src: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let once = fmt_of(tag, src)
+    assert_eq(fmt_of("{tag}_again", once), once, "fmt of {tag} is not idempotent")
+    once
+}
+
+test "a comment at the end of a line before a method call parses and runs" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let n = s // c",
+        "        .len()",
+        "    io.println(\"\{n}\")",
+        "\}",
+    ])
+    check_ok("eol", src)
+    assert_eq(run_out("eol", src), "3\n")
+}
+
+test "an own-line comment and a doc comment inside a chain parse and run" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let n = s",
+        "        // own line",
+        "        .len()",
+        "        /// doc line",
+        "        .max(5)",
+        "    io.println(\"\{n}\")",
+        "\}",
+    ])
+    check_ok("own", src)
+    assert_eq(run_out("own", src), "5\n")
+}
+
+test "a comment after every link of a long chain parses and runs" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let n = s // a",
+        "        .len() // b",
+        "        .max(2) // c",
+        "        .min(9) // d",
+        "    io.println(\"\{n}\")",
+        "\}",
+    ])
+    check_ok("long", src)
+    assert_eq(run_out("long", src), "3\n")
+}
+
+test "a comment before a field access and after a question mark parses and runs" {
+    let src = lines([
+        "type Pt \{ x: Int, y: Int \}",
+        "fn twice(n: Int) -> Result[Int, Str] \{ Ok(n * 2) \}",
+        "fn go() -> Result[Int, Str] \{",
+        "    let a = twice(3)? // q",
+        "        .max(1)",
+        "    Ok(a)",
+        "\}",
+        "fn main() \{",
+        "    let p = Pt \{ x: 4, y: 5 \}",
+        "    let x = p // f",
+        "        .x",
+        "    io.println(\"\{x} \{go().unwrap()\}\")",
+        "\}",
+    ])
+    check_ok("field_q", src)
+    assert_eq(run_out("field_q", src), "4 6\n")
+}
+
+test "a comment after the last link leaves the next statement out of the chain" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let n = s",
+        "        .len() // end",
+        "    let k = 40",
+        "    io.println(\"\{n + k\}\")",
+        "\}",
+    ])
+    check_ok("tail", src)
+    assert_eq(run_out("tail", src), "43\n")
+}
+
+test "fmt keeps each chain comment beside its link, in order" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let m = s",
+        "        // own line",
+        "        .len()",
+        "        /// doc line",
+        "        .max(2) // after max",
+        "        // before min",
+        "        .min(9) // end",
+        "    io.println(\"\{m\}\")",
+        "\}",
+    ])
+    assert_eq(fmt_twice("fmt_order", src), src)
+}
+
+test "fmt lays a chain with a comment on one line per link" {
+    let src = lines([
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let n = s // c",
+        "        .len()",
+        "    io.println(\"\{n\}\")",
+        "\}",
+    ])
+    assert_eq(fmt_twice("fmt_one", src), src)
+    assert_eq(run_out("fmt_one_run", fmt_of("fmt_one_src", src)), "3\n")
+}
+
+test "fmt keeps a chain comment in a return, a call argument, an operand and a closure body" {
+    let src = lines([
+        "fn show(n: Int) -> Int \{",
+        "    n",
+        "\}",
+        "",
+        "fn back(s: Str) -> Int \{",
+        "    return s // r",
+        "        .len()",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let s = \"abc\"",
+        "    let a = show(s // arg",
+        "        .len())",
+        "    let b = 1 + s // op",
+        "        .len() + 2",
+        "    let f = fn(v: Str) -> Int \{",
+        "        v // body",
+        "            .len()",
+        "    \}",
+        "    io.println(\"\{a\} \{b\} \{f(\"ab\")\} \{back(s)\}\")",
+        "\}",
+    ])
+    assert_eq(fmt_twice("fmt_pos", src), src)
+    assert_eq(run_out("fmt_pos_run", src), "3 6 2 3\n")
+}
+
+test "fmt keeps the parentheses of a field callee that holds a comment" {
+    let src = lines([
+        "type G \{",
+        "    g: fn(Int) -> Int",
+        "\}",
+        "",
+        "type H \{",
+        "    f: fn(Int) -> G",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let h = H \{ f: fn(n: Int) -> G \{ G \{ g: fn(m: Int) -> Int \{ m + n \} \} \} \}",
+        "    let one = G \{ g: fn(m: Int) -> Int \{ m * 2 \} \}",
+        "    let a = (one // field callee",
+        "        .g)(3)",
+        "    let b = ((h // outer",
+        "        .f)(1) // inner",
+        "        .g)(2)",
+        "    io.println(\"\{a\} \{b\}\")",
+        "\}",
+    ])
+    assert_eq(fmt_twice("fmt_callee", src), src)
+    assert_eq(run_out("fmt_callee_run", src), "6 3\n")
+}

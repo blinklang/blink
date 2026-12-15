@@ -1132,6 +1132,34 @@ fn is_multiline_form(node: Int) -> Bool {
     if kind == NodeKind.IfExpr {
         return if_needs_multiline(node) != 0
     }
+    chain_has_comments(node)
+}
+
+// A comment the parser kept on an operand that a later line continues with `.`.
+fn has_chain_comment(operand: Int) -> Bool {
+    node_trailing_comments(operand) != "" || node_leading_comments(operand) != ""
+}
+
+// The operand a postfix link applies to, or -1 when the node is no link.
+fn chain_operand(node: Int) -> Int {
+    let kind = node_kind(node)
+    if kind == NodeKind.MethodCall || kind == NodeKind.FieldAccess || kind == NodeKind.AwaitExpr || kind == NodeKind.IndexExpr {
+        return node_obj(node)
+    }
+    if kind == NodeKind.Call || (kind == NodeKind.UnaryOp && node_op(node) == "?") {
+        return node_left(node)
+    }
+    -1
+}
+
+// Whether a comment sits inside the postfix chain, between a link and the `.` after it. The
+// outermost node is not an operand, so its comments belong to the statement.
+fn chain_has_comments(node: Int) -> Bool {
+    let mut cur = chain_operand(node)
+    while cur != -1 {
+        if has_chain_comment(cur) { return true }
+        cur = chain_operand(cur)
+    }
     false
 }
 
@@ -1449,9 +1477,118 @@ fn fmt_append_last(suffix: Str) ! Format.Emit {
     fmt_lines.set(last, fmt_lines.get(last).unwrap().concat(suffix))
 }
 
+fn chain_link_text(link: Int) -> Str {
+    let kind = node_kind(link)
+    let mut sb = StringBuilder.new()
+    if kind == NodeKind.MethodCall {
+        sb.write(".{node_method(link)}{call_type_args_text(link)}(")
+        let args_sl = node_args(link)
+        if args_sl != -1 { render_args_inline(sb, args_sl) }
+        sb.write(")")
+    } else if kind == NodeKind.FieldAccess {
+        sb.write(".{node_name(link)}")
+    } else if kind == NodeKind.AwaitExpr {
+        sb.write(".await")
+    } else if kind == NodeKind.IndexExpr {
+        sb.write("[{format_expr(node_index(link))}]")
+    } else if kind == NodeKind.Call {
+        sb.write("{call_type_args_text(link)}(")
+        let args_sl = node_args(link)
+        if args_sl != -1 { render_args_inline(sb, args_sl) }
+        sb.write(")")
+    } else {
+        sb.write("?")
+    }
+    sb.to_str()
+}
+
+// Whether the link is a call of a field's fn value, whose callee keeps its parens (callee_text).
+fn is_field_callee(link: Int) -> Bool {
+    node_kind(link) == NodeKind.Call && node_kind(node_left(link)) == NodeKind.FieldAccess
+}
+
+fn emit_chain_line(prefix: Str, text: Str, holes: List[Int], suffix: Str) ! Format.Emit {
+    if holes.len() == 0 {
+        fmt_emit(prefix.concat(text).concat(suffix))
+        return
+    }
+    emit_text_with_holes(text, holes, prefix, suffix, "commented chain")
+}
+
+// Own-line comment lines, kept with their slashes.
+fn emit_chain_own_lines(lines: Str) ! Format.Emit {
+    if lines == "" { return }
+    let mut start = 0
+    let mut i = 0
+    while i <= lines.byte_len() {
+        if i == lines.byte_len() || lines.byte_at(i) == 10 {
+            fmt_emit(lines.byte_slice(start, i))
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+// A chain with comments: the base on the first line, then one `.link` per line, each comment
+// beside the link it follows. A line that holds a multi-line form goes through the holes.
+fn emit_commented_chain(node: Int, prefix: Str, suffix: Str) ! Format.Emit {
+    let mut spine: List[Int] = []
+    let mut cur = node
+    while chain_operand(cur) != -1 {
+        spine.push(cur)
+        cur = chain_operand(cur)
+    }
+    fmt_holes = []
+    fmt_collect_holes = true
+    // A field callee's parens open at the base, since every callee on the spine starts there.
+    let mut opens = ""
+    for link in spine {
+        if is_field_callee(link) { opens = opens.concat("(") }
+    }
+    let mut line = opens.concat(left_spine_text(cur))
+    let mut line_prefix = prefix
+    let mut operand = cur
+    let mut indented = false
+    let mut i = spine.len() - 1
+    while i >= 0 {
+        let link = spine.get(i).unwrap()
+        let lk = node_kind(link)
+        let dotted = lk == NodeKind.MethodCall || lk == NodeKind.FieldAccess || lk == NodeKind.AwaitExpr
+        if dotted {
+            fmt_collect_holes = false
+            let holes = fmt_holes
+            let trailing = node_trailing_comments(operand)
+            emit_chain_line(line_prefix, line, holes, if trailing == "" { "" } else { " //".concat(trailing) })
+            if !indented {
+                fmt_indent = fmt_indent + 1
+                indented = true
+            }
+            emit_chain_own_lines(node_leading_comments(operand))
+            line_prefix = ""
+            fmt_holes = []
+            fmt_collect_holes = true
+            line = chain_link_text(link)
+        } else {
+            if is_field_callee(link) { line = line.concat(")") }
+            line = line.concat(chain_link_text(link))
+        }
+        operand = link
+        i = i - 1
+    }
+    fmt_collect_holes = false
+    let holes = fmt_holes
+    fmt_holes = []
+    emit_chain_line(line_prefix, line, holes, suffix)
+    if indented { fmt_indent = fmt_indent - 1 }
+}
+
 fn emit_expr_wrapped(node: Int, prefix: Str, suffix: Str) ! Format.Emit {
     let kind = node_kind(node)
     if block_needs_multiline(node) != 0 {
+        if chain_has_comments(node) {
+            emit_commented_chain(node, prefix, suffix)
+            return
+        }
         if kind == NodeKind.MatchExpr {
             emit_match_expr_wrapped(node, prefix, suffix)
             return
