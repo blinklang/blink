@@ -1,14 +1,12 @@
-// xtest — uses unimplemented features (custom Iterator impl)
 // log_analyzer.bl — Log parsing + statistics
 //
-// Demonstrates: while/loop/break/continue, custom Iterator impl,
-//               lazy adapters (.filter, .fold, .count, .enumerate),
+// Demonstrates: for/while/break, iterators and lazy adapters
+//               (.into_iter, .flat_map, .filter, .count, .enumerate),
 //               tuples (construction, .0 access, destructuring, return),
-//               pipe operator |>, OR-patterns, range patterns,
-//               @derive(Eq), mutable closure captures,
-//               inclusive ranges ..=, [T] sugar, IntoIterator
+//               OR-patterns, range patterns, @derive(Eq, Debug),
+//               mutable closure captures, inclusive ranges ..=
 
-@derive(Eq)
+@derive(Eq, Debug)
 type LogLevel {
     Debug
     Info
@@ -25,7 +23,7 @@ type LogEntry {
 
 /// Parse a log level from string.
 /// OR-patterns collapse multiple matches into one arm.
-fn parse_level(s: Str) -> Option[LogLevel] {
+fn parse_level(s: Str) -> LogLevel? {
     match s {
         "DEBUG" => Some(LogLevel.Debug)
         "INFO" => Some(LogLevel.Info)
@@ -46,45 +44,29 @@ fn classify_status(code: Int) -> Str {
     }
 }
 
-// Custom iterator: parses raw lines into LogEntry values on demand
-
-type LineParser {
-    lines: [Str]
-    index: Int
-}
-
-fn line_parser(lines: [Str]) -> LineParser {
-    LineParser { lines: lines, index: 0 }
-}
-
-impl Iterator[LogEntry] for LineParser {
-    fn next(self) -> Option[LogEntry] {
-        loop {
-            if self.index >= self.lines.len() {
-                return None
-            }
-            let line = self.lines.get(self.index).unwrap() ?? ""
-            self.index += 1
-
-            let parts = line.split(" ")
-            let level = parse_level(parts.get(0).unwrap() ?? "")
-            match level {
-                Some(lvl) => {
-                    let code = match (parts.get(1).unwrap() ?? "0").parse_int() {
-                        Ok(n) => n
-                        Err(_) => 0
-                    }
-                    let msg = parts.get(2).unwrap() ?? ""
-                    return Some(LogEntry { level: lvl, message: msg, status_code: code })
-                }
-                None => continue
-            }
-        }
+/// Parse one line, `LEVEL status message`. A line with no known level is `None`.
+fn parse_line(line: Str) -> LogEntry? {
+    let parts = line.split(" ")
+    let level = parse_level(parts.get(0) ?? "")?
+    let status_code = match (parts.get(1) ?? "0").parse_int() {
+        Ok(n) => n
+        Err(_) => 0
     }
+    Some(LogEntry { level: level, message: parts.get(2) ?? "", status_code: status_code })
+}
+
+/// Parse lines on demand and skip the ones that do not parse.
+fn parse_lines(lines: List[Str]) -> Iterator[LogEntry] {
+    lines.into_iter().flat_map(fn(line) {
+        match parse_line(line) {
+            Some(entry) => [entry].into_iter()
+            None => [].into_iter()
+        }
+    })
 }
 
 /// Summarize entries: returns (total, error_count, warn_count) tuple.
-fn summarize(entries: [LogEntry]) -> (Int, Int, Int) {
+fn summarize(entries: List[LogEntry]) -> (Int, Int, Int) {
     let mut errors = 0
     let mut warns = 0
 
@@ -101,16 +83,15 @@ fn summarize(entries: [LogEntry]) -> (Int, Int, Int) {
     (total, errors, warns)
 }
 
-/// Count entries per status class using pipe operator and adapters.
-fn count_successes(entries: [LogEntry]) -> Int {
-    entries
-        |> fn(e) { e.into_iter() }
-        |> fn(iter) { iter.filter(fn(e) { e.status_code >= 200 && e.status_code <= 299 }) }
-        |> fn(iter) { iter.count() }
+/// Count entries per status class using lazy adapters.
+fn count_successes(entries: List[LogEntry]) -> Int {
+    entries.into_iter()
+        .filter(fn(e) { e.status_code >= 200 && e.status_code <= 299 })
+        .count()
 }
 
 /// Find first entry matching a level.
-fn find_first(entries: [LogEntry], level: LogLevel) -> Option[LogEntry] {
+fn find_first(entries: List[LogEntry], level: LogLevel) -> LogEntry? {
     entries.into_iter().find(fn(e) { e.level == level })
 }
 
@@ -126,14 +107,13 @@ fn main() {
         "ERROR 502 bad_gateway"
     ]
 
-    // Custom iterator: lazily parse lines, skip unparseable
-    let entries = line_parser(raw_lines).collect()
+    let entries = parse_lines(raw_lines).collect()
 
     // Tuple destructuring from summarize()
     let (total, errors, warns) = summarize(entries)
     io.println("Total: {total}, Errors: {errors}, Warnings: {warns}")
 
-    // Pipe operator chain
+    // Lazy adapter chain
     let successes = count_successes(entries)
     io.println("Successful requests: {successes}")
 
@@ -147,31 +127,26 @@ fn main() {
     // Enumerate: yields (Int, T) tuples
     for (i, entry) in entries.into_iter().enumerate() {
         let class = classify_status(entry.status_code)
-        io.println("[{i}] {entry.level}: {class}")
+        io.println("[{i}] {entry.level.debug()}: {class}")
     }
 
-    // Loop with break: process until we hit a server error
-    let mut iter = entries.into_iter()
+    // For loop with break: process until we hit a server error
     let mut processed = 0
-    loop {
-        match iter.next() {
-            None => break
-            Some(e) => {
-                if classify_status(e.status_code) == "server_error" {
-                    io.println("Stopping at server error: {e.message}")
-                    break
-                }
-                processed += 1
-            }
+    for e in entries {
+        if classify_status(e.status_code) == "server_error" {
+            io.println("Stopping at server error: {e.message}")
+            break
         }
+        processed += 1
     }
     io.println("Processed {processed} entries before server error")
 
-    // While loop: skip entries until we find a warning
-    let mut iter2 = entries.into_iter()
-    while iter2.next().map(fn(e) { e.level != LogLevel.Warn }) ?? false {
-        // skip
+    // While loop: count entries until we find a warning
+    let mut before_warning = 0
+    while before_warning < entries.len() && entries.get(before_warning).unwrap().level != LogLevel.Warn {
+        before_warning += 1
     }
+    io.println("{before_warning} entries before the first warning")
 }
 
 // -- Tests --
@@ -192,12 +167,12 @@ test "classify_status range patterns" {
     assert_eq(classify_status(999), "unknown")
 }
 
-test "custom iterator parses valid lines" {
+test "parse_lines skips lines that do not parse" {
     let lines = ["INFO 200 ok", "INVALID skip", "ERROR 500 fail"]
-    let entries = line_parser(lines).collect()
+    let entries = parse_lines(lines).collect()
     assert_eq(entries.len(), 2)
-    assert_eq(entries.get(0).unwrap().unwrap().level, LogLevel.Info)
-    assert_eq(entries.get(1).unwrap().unwrap().level, LogLevel.Error)
+    assert_eq(entries.get(0).unwrap().level, LogLevel.Info)
+    assert_eq(entries.get(1).unwrap().level, LogLevel.Error)
 }
 
 test "summarize returns correct tuple" {
@@ -222,7 +197,7 @@ test "mutable closure captures are visible" {
     assert_eq(count, 2)
 }
 
-test "pipe operator with iterator chain" {
+test "count_successes counts the 2xx entries" {
     let entries = [
         LogEntry { level: LogLevel.Info, message: "a", status_code: 200 }
         LogEntry { level: LogLevel.Info, message: "b", status_code: 201 }

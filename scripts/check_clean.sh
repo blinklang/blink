@@ -1,11 +1,12 @@
 #!/bin/bash
 # The check-clean row of `task ci`: a program that `blink check` accepts must
-# build (spec §6.7.1, §6.7.6). Each program runs in a private copy of its
-# directory with the same default flags for both commands, so the only shared
-# state is the compiler.
+# build (spec §6.7.1, §6.7.6), and check must accept each program in examples/.
+# Each program runs in a private copy of its directory with the same default
+# flags for both commands, so the only shared state is the compiler.
 #
-# Sweeps tests/check_clean/ (<name>.bl, or a package <name>/src/main.bl) and
-# examples/*.bl with gen1.
+# Sweeps tests/check_clean/ (<name>.bl, or a package <name>/src/main.bl),
+# examples/*.bl and examples/with_deps/<name>/src/main.bl with gen1. An example
+# package keeps its siblings in the copy, as it names them by path.
 #
 # The copy has two reasons. A build writes build/ into its cwd, and a vendored
 # native dependency's path resolves against the cwd, so the cwd must be the
@@ -21,17 +22,19 @@
 #   - code that only a test block reaches, since `blink build` leaves it out;
 #   - run-time behaviour, and flags other than the default;
 #   - §6.7.2's promise that the cwd is not an input, since the row uses one cwd;
-#   - a package with a path dependency outside its own directory, such as
-#     examples/with_deps/app: the copy does not hold it;
-#   - a program that check wrongly rejects and that is not on the list: the row
-#     does not judge it, and the corpus covers that fault.
+#   - a package in tests/check_clean/ with a path dependency outside its own
+#     directory: the copy does not hold it;
+#   - a program in tests/check_clean/ that check wrongly rejects and that is not
+#     on the list: the row does not judge it, and the corpus covers that fault.
 #
 # A generic fn in a judged program needs at least one instance (§6.7.6), or the
 # build types only its signature. An author must keep to this; the row does not
 # test it.
 #
 # Verdict of one program:
-#   check 1                          not judged, named in the summary
+#   check 1 on an example            red, unless the rejected-example list has
+#                                    the same error names
+#   check 1 on any other program     not judged, named in the summary
 #   check other than 0 or 1          red: the check did not run clean
 #   build 0 and an executable output ok, unless the build printed the
 #                                    no-main note: then red
@@ -57,7 +60,10 @@
 # rejects it, an outside cause, another name, a signal, a time limit or no
 # binary. A new fault with the same name stays green, as the row compares only
 # the name. A listed file that is gone goes red too.
-# scripts/check_list_shrink.sh makes the list fail the gate when it grows.
+# scripts/check_clean_rejected_examples.txt holds the examples that use a feature
+# the compiler does not have yet, with every error name that check gives. Another
+# set of names is red, and so is a check that accepts the example.
+# scripts/check_list_shrink.sh makes either list fail the gate when it grows.
 #
 #   scripts/check_clean.sh
 #
@@ -77,6 +83,7 @@ root=$(cd "${CHECK_CLEAN_ROOT:-$script_dir/..}" && pwd) || exit 2
 blink="${CHECK_CLEAN_BLINK:-$root/build/gen1/bin/blink}"
 case "$blink" in /*) ;; *) blink="$root/$blink" ;; esac
 list="$root/scripts/check_clean_known_failures.txt"
+rejects="$root/scripts/check_clean_rejected_examples.txt"
 capped="$script_dir/capped.sh"
 
 if [ ! -x "$blink" ]; then
@@ -85,6 +92,10 @@ if [ ! -x "$blink" ]; then
 fi
 if [ ! -f "$list" ]; then
     echo "check-clean: no known-failure list at $list" >&2
+    exit 2
+fi
+if [ ! -f "$rejects" ]; then
+    echo "check-clean: no rejected-example list at $rejects" >&2
     exit 2
 fi
 
@@ -110,8 +121,25 @@ awk '!/^[[:space:]]*(#|$)/ {
     print $1 "\t" stop
 }' "$list" | LC_ALL=C sort > "$work/listed"
 
+bad=$(awk '!/^[[:space:]]*(#|$)/ {
+    if (NF < 3) print "no reason: " $0
+    else if (seen[$1]++) print "listed twice: " $1
+    else if ($1 !~ /^examples\//) print "not an example: " $1
+    else if ($2 !~ /^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*:$/) print "no error names: " $0
+}' "$rejects")
+awk '!/^[[:space:]]*(#|$)/ { sub(/:$/, "", $2); print $1 "\t" $2 }' "$rejects" | LC_ALL=C sort > "$work/listed_rejects"
+while IFS=$'\t' read -r path names; do
+    [ "$(tr ',' '\n' <<< "$names" | LC_ALL=C sort -u | paste -sd,)" = "$names" ] ||
+        bad="${bad:+$bad$'\n'}error names not sorted: $path $names"
+done < "$work/listed_rejects"
+if [ -n "$bad" ]; then
+    echo "check-clean: malformed list $rejects:" >&2
+    printf '%s\n' "$bad" >&2
+    exit 2
+fi
+
 : > "$work/programs"
-for f in "$root"/tests/check_clean/*.bl "$root"/examples/*.bl; do
+for f in "$root"/tests/check_clean/*.bl "$root"/examples/*.bl "$root"/examples/with_deps/*/src/main.bl; do
     [ -f "$f" ] && printf '%s\n' "${f#"$root"/}" >> "$work/programs"
 done
 for d in "$root"/tests/check_clean/*/; do
@@ -129,17 +157,19 @@ LC_ALL=C sort -o "$work/programs" "$work/programs"
 # up gives no line, and the count check below stops the row.
 judge_one() {
     path="$1"
+    sub=.
     case "$path" in
+        examples/with_deps/*) from=examples/with_deps sub="${path#examples/with_deps/}" sub="${sub%%/*}" entry=src/main.bl ;;
         */src/main.bl) from="${path%/src/main.bl}" entry=src/main.bl ;;
         *) from="${path%/*}" entry="${path##*/}" ;;
     esac
     w=$(mktemp -d "$CHECK_CLEAN_WORK/w.XXXXXX") || return
     cp -r "$CHECK_CLEAN_TREE/$from" "$w/p" || return
-    cd "$w/p" || return
+    cd "$w/p/$sub" || return
     "$CHECK_CLEAN_CAPPED" --child --timeout 120 "$CHECK_CLEAN_BLINKBIN" check "$entry" > "$w/c.out" 2>&1
     c=$?
     if [ "$c" = 1 ]; then
-        printf '%s\trejected\t\n' "$path"
+        printf '%s\trejected\t%s\n' "$path" "$(error_names "$w/c.out" | paste -sd,)"
     elif [ "$c" != 0 ]; then
         printf '%s\tcheck-abnormal\tcheck exit %s: %s\n' "$path" "$c" "$(first_stop "$w/c.out")"
     else
@@ -235,7 +265,7 @@ fi
 LC_ALL=C sort -o "$work/results" "$work/results"
 
 fail=0
-built=0 library=0 known=0 outside=0
+built=0 library=0 known=0 outside=0 known_rejects=0
 rejected=""
 stale() {
     if [ -n "$want" ]; then
@@ -250,6 +280,11 @@ stop_of() {
 }
 while IFS=$'\t' read -r path verdict detail; do
     want=$(awk -F'\t' -v p="$path" '$1 == p { print $2 }' "$work/listed")
+    want_reject=$(awk -F'\t' -v p="$path" '$1 == p { print $2 }' "$work/listed_rejects")
+    if [ -n "$want_reject" ] && [ "$verdict" != rejected ] && [ "$verdict" != check-abnormal ]; then
+        echo "check-clean: RED $path: on the list but check accepts it now; take its line off"
+        fail=1
+    fi
     case "$verdict" in
         built)
             built=$((built + 1))
@@ -260,8 +295,18 @@ while IFS=$'\t' read -r path verdict detail; do
             stale "it builds now as a library with no fn main"
             ;;
         rejected)
-            rejected="$rejected ${path#tests/check_clean/}"
             stale "check rejects it now"
+            if [[ "$path" != examples/* ]]; then
+                rejected="$rejected ${path#tests/check_clean/}"
+            elif [ -z "$want_reject" ]; then
+                echo "check-clean: RED $path: check rejects it: ${detail:-no error name}"
+                fail=1
+            elif [ "$detail" = "$want_reject" ]; then
+                known_rejects=$((known_rejects + 1))
+            else
+                echo "check-clean: RED $path: on the list for $want_reject, but check now gives ${detail:-no error name}"
+                fail=1
+            fi
             ;;
         outside)
             outside=$((outside + 1))
@@ -286,7 +331,7 @@ while IFS=$'\t' read -r path verdict detail; do
     esac
 done < "$work/results"
 
-for path in $(cut -f1 "$work/listed" | LC_ALL=C comm -23 - "$work/programs"); do
+for path in $(cut -f1 "$work/listed" "$work/listed_rejects" | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$work/programs"); do
     echo "check-clean: RED $path: on the list but the row does not sweep it; is the file gone?"
     fail=1
 done
@@ -294,11 +339,11 @@ done
 judged=$((built + library + known + outside))
 secs=$(printf '%.1f' "$(echo "$(date +%s.%N) - $start" | bc)")
 [ -n "$rejected" ] && echo "check-clean: not judged, check rejects:$rejected"
-if [ "$judged" = 0 ]; then
+if [ "$judged" = 0 ] && [ "$fail" = 0 ]; then
     echo "check-clean: no program passed check, so the row judged nothing" >&2
     exit 2
 fi
-summary="$judged judged: $built built, $library library, $known listed, $outside outside cause; $(wc -w <<< "$rejected") not judged; ${secs}s"
+summary="$judged judged: $built built, $library library, $known listed, $outside outside cause; $known_rejects rejected and listed; $(wc -w <<< "$rejected") not judged; ${secs}s"
 if [ "$fail" -ne 0 ]; then
     echo "check-clean: FAIL ($summary)"
     exit 1

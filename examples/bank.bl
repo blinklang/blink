@@ -1,16 +1,25 @@
-// xtest — uses unimplemented features (keyword args, @invariant)
 // bank.bl — Modules, capabilities, invariants, keyword args
 //
 // Demonstrates: @invariant, @capabilities, @src,
 //               @requires, @ensures, @verify, old(), module system,
 //               declaration-site keyword args (--)
 
-@capabilities(DB.Read, DB.Write, IO.Log)
+@capabilities(DB.Read, DB.Write, IO)
+
+import std.db
+import std.db_error.{DBError}
 
 type AccountError {
     InsufficientFunds(available: Int, requested: Int)
     NotFound(id: Int)
     InvalidAmount
+    Storage(msg: Str)
+}
+
+impl From[DBError] for AccountError {
+    fn from(e: DBError) -> AccountError {
+        AccountError.Storage("{e}")
+    }
 }
 
 type Account {
@@ -31,7 +40,7 @@ pub fn open_account(id: Int, owner: Str) -> Account {
 /// Deposit funds into an account.
 @src(req: "BANK-002")
 @requires(amount > 0)
-@ensures(result.is_ok() => result.unwrap().balance == old(acct.balance) + amount)
+@ensures(result.is_err() || result.unwrap().balance == old(acct.balance) + amount)
 @verify(fallback: "runtime")
 pub fn deposit(acct: Account, amount: Int) -> Result[Account, AccountError] {
     if amount <= 0 {
@@ -43,7 +52,7 @@ pub fn deposit(acct: Account, amount: Int) -> Result[Account, AccountError] {
 /// Withdraw funds from an account.
 @src(req: "BANK-003")
 @requires(amount > 0)
-@ensures(result.is_ok() => result.unwrap().balance == old(acct.balance) - amount)
+@ensures(result.is_err() || result.unwrap().balance == old(acct.balance) - amount)
 @verify(fallback: "runtime")
 pub fn withdraw(acct: Account, amount: Int) -> Result[Account, AccountError] {
     if amount <= 0 {
@@ -68,16 +77,28 @@ pub fn transfer(amount: Int, -- from: Account, to: Account) -> Result[(Account, 
 /// Look up an account by ID.
 /// The string literal auto-parameterizes: {id} becomes a bound parameter, not concatenation.
 fn find_account(id: Int) -> Result[Account, AccountError] ! DB.Read {
-    db.query_one("SELECT * FROM accounts WHERE id = {id}")
-        ?? Err(AccountError.NotFound(id))
+    match db.query_one("SELECT owner, balance FROM accounts WHERE id = {id}") {
+        Ok(Some(row)) => Ok(Account {
+            id: id
+            owner: row.get_str("owner") ?? ""
+            balance: row.get_int("balance") ?? 0
+        })
+        Ok(None) => Err(AccountError.NotFound(id))
+        Err(e) => Err(AccountError.from(e))
+    }
 }
 
 /// Persist account state.
-/// db.execute receives Query[DB] — {acct.balance} and {acct.id} are bound parameters.
+/// db.execute receives Template[DB] — {acct.balance} and {acct.id} are bound parameters.
 /// The io.log call receives Str — normal interpolation (concatenation).
-fn save_account(acct: Account) ! DB.Write, IO.Log {
-    db.execute("UPDATE accounts SET balance = {acct.balance} WHERE id = {acct.id}")
-    io.log("Account {acct.id} updated: balance={acct.balance}")
+fn save_account(acct: Account) -> Result[(), AccountError] ! DB.Write, IO.Log {
+    match db.execute("UPDATE accounts SET balance = {acct.balance} WHERE id = {acct.id}") {
+        Ok(_) => {
+            io.log("Account {acct.id} updated: balance={acct.balance}")
+            Ok(())
+        }
+        Err(e) => Err(AccountError.from(e))
+    }
 }
 
 fn main() {

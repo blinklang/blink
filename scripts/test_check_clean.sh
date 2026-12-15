@@ -37,7 +37,10 @@ fi
 head=$(head -n 1 "$1")
 get() { sed -n "s/.*$1=\([^ ]*\).*/\1/p" <<< "$head"; }
 say=$(sed -n 's/.* say=//p' <<< "$head")
-if [ "$cmd" = check ]; then exit "$(get check)"; fi
+if [ "$cmd" = check ]; then
+    [ "$(get check)" = 0 ] || printf '%b\n' "$say" >&2
+    exit "$(get check)"
+fi
 if [ "$(get hang)" = 1 ]; then
     [ -z "${FAKE_PIDS:-}" ] || echo "$$" >> "$FAKE_PIDS"
     exec sleep 30
@@ -59,10 +62,13 @@ reset() {
     rm -rf "$T"
     mkdir -p "$T/tests/check_clean" "$T/examples" "$T/scripts"
     : > "$T/scripts/check_clean_known_failures.txt"
+    : > "$T/scripts/check_clean_rejected_examples.txt"
     prog ok check=0 build=0 binary=1
 }
 prog() { n=$1; shift; printf '// %s\nfn main() { }\n' "$*" > "$T/tests/check_clean/$n.bl"; }
 list() { printf '%s\n' "$1" >> "$T/scripts/check_clean_known_failures.txt"; }
+example() { n=$1; shift; printf '// %s\nfn main() { }\n' "$*" > "$T/examples/$n.bl"; }
+reject_list() { printf '%s\n' "$1" >> "$T/scripts/check_clean_rejected_examples.txt"; }
 ICE='say=internal compiler error[NoTypeForNode]: node 1'
 
 expect() {
@@ -274,6 +280,46 @@ expect 1 "the row sweeps a package" "RED tests/check_clean/pkg/src/main.bl"
 
 reset; printf '// check=0 build=101 binary=0 %s\n' "$ICE" > "$T/examples/e.bl"
 expect 1 "the row sweeps examples" "RED examples/e.bl"
+
+# An example has no negative to show, so check must accept it.
+TWO='say=error[TypeError]: a\nwarning[Unused]: c\nerror[NoField]: b\nerror[TypeError]: d'
+reset; example rej check=1 build=0 binary=0 "$TWO"
+expect 1 "an example that check rejects goes red with each error name" "RED examples/rej.bl: check rejects it: NoField,TypeError"
+
+reset; example rej check=1 build=0 binary=0
+expect 1 "an example that check rejects with no error name goes red" "RED examples/rej.bl: check rejects it"
+
+reset; example rej check=1 build=0 binary=0 "$TWO"; reject_list "examples/rej.bl NoField,TypeError: x"
+expect 0 "a listed example with the same error names stays green" "1 rejected and listed"
+
+reset; example rej check=1 build=0 binary=0 "$TWO"; reject_list "examples/rej.bl TypeError: x"
+expect 1 "a listed example with a new error name goes red" "RED examples/rej.bl: on the list for TypeError, but check now gives NoField,TypeError"
+
+reset; example rej check=1 build=0 binary=0 'say=error[NoField]: b'; reject_list "examples/rej.bl NoField,TypeError: x"
+expect 1 "a listed example that lost an error name goes red" "RED examples/rej.bl: on the list for NoField,TypeError, but check now gives NoField"
+
+reset; example rej check=0 build=0 binary=1; reject_list "examples/rej.bl TypeError: x"
+expect 1 "a listed example that check accepts goes red until its line leaves" "RED examples/rej.bl: on the list but check accepts it now"
+
+reset; example rej check=101 build=0 binary=0 'say=internal compiler error[X]: b'; reject_list "examples/rej.bl X: x"
+expect 1 "a listed example that ICEs in check goes red" "RED examples/rej.bl: the check did not run clean"
+
+reset; reject_list "examples/gone.bl TypeError: x"
+expect 1 "a listed example that is gone goes red" "RED examples/gone.bl: on the list but the row does not sweep it"
+
+reset; prog rej check=1 build=0 binary=0 "$TWO"; reject_list "tests/check_clean/rej.bl NoField,TypeError: x"
+expect 2 "only an example can be on the rejected list" "not an example: tests/check_clean/rej.bl"
+
+reset; example rej check=1 build=0 binary=0 "$TWO"; reject_list "examples/rej.bl TypeError,NoField: x"
+expect 2 "error names out of order are malformed" "not sorted"
+
+reset; rm "$T/scripts/check_clean_rejected_examples.txt"
+expect 2 "a missing rejected list stops the row" "no rejected-example list"
+
+reset; mkdir -p "$T/examples/with_deps/app/src" "$T/examples/with_deps/mathlib"
+printf '// check=0 build=0 binary=1 need=../mathlib/blink.toml\nfn main() { }\n' > "$T/examples/with_deps/app/src/main.bl"
+: > "$T/examples/with_deps/mathlib/blink.toml"
+expect 0 "an example package builds beside its path dependency" "2 judged: 2 built"
 
 out=$(CHECK_CLEAN_ROOT="$T" CHECK_CLEAN_BLINK="$WORK/none" "$script" 2>&1); rc=$?
 if [ "$rc" = 2 ]; then echo "PASS: no compiler stops the row"; else echo "FAIL: no compiler: exit $rc"; echo "$out"; fail=1; fi

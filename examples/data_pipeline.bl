@@ -1,18 +1,16 @@
-// xtest — uses unimplemented features (keyword args, TryFrom, numeric types)
 // data_pipeline.bl — Sensor data processing with generics
 //
-// Demonstrates: TryFrom/Into conversions, numeric types (U16, .to_float(),
-//               .to_int_checked()), trait bounds (fn max[T: Ord]),
-//               struct patterns in match, pattern binding (as),
-//               qualified method calls (Display.display), property-based
+// Demonstrates: TryFrom conversions, refinement types, .to_float(),
+//               trait bounds (fn max[T: Ord]), struct patterns in match,
+//               pattern binding (as), @derive(Eq, Debug), property-based
 //               testing (prop_check), @tags, iterator adapters
 //               (.zip, .chain, .find, .all, .flat_map)
 
 import blink.core.{ConversionError}
 
-type SensorId = U16 @where(self > 0)
+type SensorId = Int @where(self > 0)
 
-@derive(Eq)
+@derive(Eq, Debug)
 type SensorKind {
     Temperature
     Humidity
@@ -25,11 +23,23 @@ type RawReading {
     raw_value: Int
 }
 
-@derive(Eq)
+@derive(Eq, Debug)
 type Reading {
     sensor: SensorId
     kind: SensorKind
     value: Float
+}
+
+/// Check a number from outside the program before it becomes a SensorId.
+fn sensor_id(n: Int) -> Result[SensorId, ConversionError] {
+    if n <= 0 {
+        return Err(ConversionError {
+            message: "sensor id {n} is not positive"
+            source_type: "Int"
+            target_type: "SensorId"
+        })
+    }
+    Ok(n)
 }
 
 type PipelineError {
@@ -45,11 +55,10 @@ impl From[ConversionError] for PipelineError {
 }
 
 /// Convert a raw reading to a validated Reading.
-/// Uses TryFrom for SensorId, numeric .to_float() for value conversion.
+/// A bad sensor id or kind code is an error; .to_float() scales the value.
 impl TryFrom[RawReading] for Reading {
     fn try_from(raw: RawReading) -> Result[Reading, ConversionError] {
-        let sensor = SensorId.try_from(raw.sensor_id.to_u16_checked()
-            .map_err(fn(e) { ConversionError { message: "sensor id: {e.message}", source_type: "Int", target_type: "SensorId" } })?)?
+        let sensor = sensor_id(raw.sensor_id)?
 
         let kind = match raw.kind_code {
             1 => SensorKind.Temperature
@@ -85,15 +94,14 @@ fn min[T: Ord](a: T, b: T) -> T {
 }
 
 /// Find anomalies using struct patterns + pattern binding (as).
-fn find_anomalies(readings: [Reading], -- threshold: Float = 50.0) -> [Reading] {
+fn find_anomalies(readings: List[Reading], -- threshold: Float = 50.0) -> List[Reading] {
     readings.into_iter()
         .filter(fn(r) {
             match r {
-                // Struct pattern with 'as' binding: capture the whole reading
-                // while destructuring to check the value
-                reading as Reading { value, kind: Temperature, .. } =>
-                    value > threshold
-                reading as Reading { value, kind: Humidity, .. } =>
+                // 'as' binds the whole reading; a field name in the pattern binds one field
+                reading as Reading { kind: Temperature, .. } =>
+                    reading.value > threshold
+                Reading { value, kind: Humidity, .. } =>
                     value > 95.0
                 _ => false
             }
@@ -102,7 +110,7 @@ fn find_anomalies(readings: [Reading], -- threshold: Float = 50.0) -> [Reading] 
 }
 
 /// Compute stats using .zip and .chain adapters.
-fn compute_stats(a: [Reading], b: [Reading]) -> (Float, Float) {
+fn compute_stats(a: List[Reading], b: List[Reading]) -> (Float, Float) {
     let combined = a.into_iter()
         .chain(b.into_iter())
         .collect()
@@ -120,29 +128,26 @@ fn compute_stats(a: [Reading], b: [Reading]) -> (Float, Float) {
 }
 
 /// Check all readings are from valid sensors using .all adapter.
-fn all_valid_sensors(readings: [Reading]) -> Bool {
+fn all_valid_sensors(readings: List[Reading]) -> Bool {
     readings.into_iter().all(fn(r) {
-        r.sensor.to_int() > 0
+        r.sensor > 0
     })
 }
 
 /// Find first reading of a specific kind using .find adapter.
-fn first_of_kind(readings: [Reading], kind: SensorKind) -> Option[Reading] {
+fn first_of_kind(readings: List[Reading], kind: SensorKind) -> Reading? {
     readings.into_iter().find(fn(r) { r.kind == kind })
 }
 
 /// Group readings by sensor using .flat_map to expand multi-sensor batches.
-fn flatten_batches(batches: [List[Reading]]) -> [Reading] {
+fn flatten_batches(batches: List[List[Reading]]) -> List[Reading] {
     batches.into_iter()
         .flat_map(fn(batch) { batch.into_iter() })
         .collect()
 }
 
-/// Qualified method call: Display.display(x) instead of x.display()
 fn format_reading(r: Reading) -> Str {
-    let kind_str = Display.display(r.kind)
-    let sensor_str = Display.display(r.sensor)
-    "Sensor {sensor_str} ({kind_str}): {r.value}"
+    "Sensor {r.sensor} ({r.kind.debug()}): {r.value}"
 }
 
 fn main() {
@@ -156,12 +161,12 @@ fn main() {
 
     // Convert raw readings, collecting successes
     let readings = raw_data.into_iter()
-        .filter_map(fn(raw) {
+        .flat_map(fn(raw) {
             match Reading.try_from(raw) {
-                Ok(r) => Some(r)
+                Ok(r) => [r].into_iter()
                 Err(e) => {
                     io.println("Skipping invalid: {e.message}")
-                    None
+                    [].into_iter()
                 }
             }
         })
@@ -176,7 +181,7 @@ fn main() {
 
     // Zip two iterator streams: pairs readings with their index
     let indexed = readings.into_iter()
-        .zip(0..100)
+        .zip((0..100).into_iter())
         .collect()
 
     for (reading, idx) in indexed {
@@ -215,9 +220,9 @@ test "generic max with trait bounds" {
 
 test "struct pattern matching in find_anomalies" {
     let readings = [
-        Reading { sensor: SensorId.try_from(1).unwrap(), kind: SensorKind.Temperature, value: 60.0 }
-        Reading { sensor: SensorId.try_from(2).unwrap(), kind: SensorKind.Temperature, value: 20.0 }
-        Reading { sensor: SensorId.try_from(3).unwrap(), kind: SensorKind.Humidity, value: 98.0 }
+        Reading { sensor: sensor_id(1).unwrap(), kind: SensorKind.Temperature, value: 60.0 }
+        Reading { sensor: sensor_id(2).unwrap(), kind: SensorKind.Temperature, value: 20.0 }
+        Reading { sensor: sensor_id(3).unwrap(), kind: SensorKind.Humidity, value: 98.0 }
     ]
     let anomalies = find_anomalies(readings, threshold: 50.0)
     assert_eq(anomalies.len(), 2)
@@ -225,10 +230,10 @@ test "struct pattern matching in find_anomalies" {
 
 test "chain combines two iterator streams" {
     let a = [
-        Reading { sensor: SensorId.try_from(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
+        Reading { sensor: sensor_id(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
     ]
     let b = [
-        Reading { sensor: SensorId.try_from(2).unwrap(), kind: SensorKind.Humidity, value: 20.0 }
+        Reading { sensor: sensor_id(2).unwrap(), kind: SensorKind.Humidity, value: 20.0 }
     ]
     let (mean, max_val) = compute_stats(a, b)
     assert_eq(mean, 15.0)
@@ -237,25 +242,25 @@ test "chain combines two iterator streams" {
 
 test "all adapter checks every element" {
     let readings = [
-        Reading { sensor: SensorId.try_from(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
-        Reading { sensor: SensorId.try_from(5).unwrap(), kind: SensorKind.Humidity, value: 50.0 }
+        Reading { sensor: sensor_id(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
+        Reading { sensor: sensor_id(5).unwrap(), kind: SensorKind.Humidity, value: 50.0 }
     ]
     assert(all_valid_sensors(readings))
 }
 
 test "flat_map flattens nested batches" {
-    let r1 = Reading { sensor: SensorId.try_from(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
-    let r2 = Reading { sensor: SensorId.try_from(2).unwrap(), kind: SensorKind.Humidity, value: 20.0 }
-    let r3 = Reading { sensor: SensorId.try_from(3).unwrap(), kind: SensorKind.Pressure, value: 30.0 }
+    let r1 = Reading { sensor: sensor_id(1).unwrap(), kind: SensorKind.Temperature, value: 10.0 }
+    let r2 = Reading { sensor: sensor_id(2).unwrap(), kind: SensorKind.Humidity, value: 20.0 }
+    let r3 = Reading { sensor: sensor_id(3).unwrap(), kind: SensorKind.Pressure, value: 30.0 }
     let batches = [[r1, r2], [r3]]
     let flat = flatten_batches(batches)
     assert_eq(flat.len(), 3)
 }
 
-test "qualified method call Display.display" {
-    let r = Reading { sensor: SensorId.try_from(1).unwrap(), kind: SensorKind.Temperature, value: 25.0 }
+test "format_reading gives the sensor, the kind and the value" {
+    let r = Reading { sensor: sensor_id(1).unwrap(), kind: SensorKind.Temperature, value: 25.0 }
     let s = format_reading(r)
-    assert(s.len() > 0)
+    assert_eq(s, "Sensor 1 (Temperature): 25.0")
 }
 
 @tags("slow")

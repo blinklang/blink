@@ -1,13 +1,22 @@
-// xtest — uses unimplemented features (@requires on handlers, response patterns)
-// web_api.bl — HTTP handler + system boundaries
+// web_api.bl — HTTP handlers + database
 //
-// Demonstrates: Request -> Response pattern, @requires as HTTP 400,
+// Demonstrates: Request -> Response handlers, contracts,
 //               refinement types, struct field defaults,
-//               struct construction shorthand, effect composition,
-//               mock handlers for Net and DB in tests
+//               effect composition, parameterized SQL,
+//               a mock DB handler in tests
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.http_server.{server_new, server_get, server_post, server_serve, req_path_param}
+import std.http_types.{Request, Response, request_new, request_with_body, response_json, response_bad_request, response_not_found, response_internal_error}
+import std.json
+import std.json.{JsonValueOps}
+import std.testing.{capture_log}
 
 type Port = Int @where(self > 0 && self <= 65535)
 
+@derive(Serialize)
 type User {
     id: Int
     name: Str
@@ -16,7 +25,6 @@ type User {
 
 type ApiError {
     NotFound(msg: Str)
-    BadRequest(msg: Str)
     Internal(msg: Str)
 }
 
@@ -28,98 +36,135 @@ type ServerConfig {
 
 impl From[DBError] for ApiError {
     fn from(e: DBError) -> ApiError {
-        ApiError.Internal(e.message())
+        ApiError.Internal("{e}")
     }
 }
 
-/// Look up a user by ID. The @requires becomes a 400 at the system boundary.
-/// db.query_one accepts Query[DB] — {id} auto-parameterizes.
-/// The Err string is Str context — {id} concatenates normally.
+/// Look up a user by ID.
+/// db.query_one takes a Template[DB]: {id} becomes a bound parameter.
+/// The Err string is a Str: {id} concatenates normally.
 @requires(id > 0)
 @verify(fallback: "runtime")
 pub fn get_user(id: Int) -> Result[User, ApiError] ! DB.Read {
-    db.query_one("SELECT * FROM users WHERE id = {id}")
-        ?? Err(ApiError.NotFound("User {id} not found"))
+    match db.query_one("SELECT name, email FROM users WHERE id = {id}") {
+        Ok(Some(row)) => Ok(User {
+            id: id
+            name: row.get_str("name") ?? ""
+            email: row.get_str("email") ?? ""
+        })
+        Ok(None) => Err(ApiError.NotFound("User {id} not found"))
+        Err(e) => Err(ApiError.from(e))
+    }
 }
 
-/// Create a new user. Inputs are validated by contracts.
-/// {name} and {email} in db.execute become bound parameters (Query[DB] context).
-/// {id} and {name} in io.log are concatenated (Str context).
+/// Create a new user.
+/// {name} and {email} in the SQL are bound parameters; in io.log they concatenate.
 @requires(name.len() > 0)
 @requires(email.len() > 0)
 @verify(fallback: "runtime")
-pub fn create_user(name: Str, email: Str) -> Result[User, ApiError] ! DB.Write, IO.Log {
-    let id = db.execute("INSERT INTO users (name, email) VALUES ({name}, {email})")
-    io.log("Created user {id}: {name}")
-    Ok(User { id: id, name: name, email: email })
+pub fn create_user(name: Str, email: Str) -> Result[User, ApiError] ! DB, IO.Log {
+    match db.query_one("INSERT INTO users (name, email) VALUES ({name}, {email}) RETURNING id") {
+        Ok(Some(row)) => {
+            let id = row.get_int("id") ?? 0
+            io.log("Created user {id}: {name}")
+            Ok(User { id: id, name: name, email: email })
+        }
+        Ok(None) => Err(ApiError.Internal("insert returned no row"))
+        Err(e) => Err(ApiError.from(e))
+    }
+}
+
+fn error_response(e: ApiError) -> Response {
+    match e {
+        NotFound(msg) => response_not_found(msg)
+        Internal(msg) => response_internal_error(msg)
+    }
 }
 
 /// HTTP handler: GET /users/:id
-/// At this system boundary, @requires on get_user auto-generates a 400 response.
-pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
-    let id = match req.param("id").parse_int() {
-        Ok(n) => n
-        Err(_) => return Response.bad_request("Invalid user ID")
+/// The handler checks the input, so a bad id is a 400 and never breaks a contract.
+pub fn handle_get_user(req: Request) -> Response ! DB.Read {
+    match req_path_param(req, "id").parse_int() {
+        Ok(id) if id > 0 => match get_user(id) {
+            Ok(user) => response_json(json.encode(user))
+            Err(e) => error_response(e)
+        }
+        _ => response_bad_request("Invalid user ID")
     }
-    match get_user(id) {
-        Ok(user) => Response.json(user)
-        Err(ApiError.NotFound(msg)) => Response.not_found(msg)
-        Err(e) => Response.internal_error("{e}")
+}
+
+/// A JSON body field that must be there and must not be empty.
+fn required_field(req: Request, name: Str) -> Str? {
+    match json.parse(req.body) {
+        Ok(doc) => match doc.get(name)?.as_str() {
+            Some(text) if !text.is_empty() => Some(text)
+            _ => None
+        }
+        Err(_) => None
     }
 }
 
 /// HTTP handler: POST /users
-pub fn handle_create_user(req: Request) -> Response ! IO, DB.Write {
-    let name = req.body().get("name")?.as_str() ?? return Response.bad_request("Missing name")
-    let email = req.body().get("email")?.as_str() ?? return Response.bad_request("Missing email")
-    match create_user(name, email) {
-        Ok(user) => Response.json(user).with_status(201)
-        Err(e) => Response.internal_error("{e}")
+pub fn handle_create_user(req: Request) -> Response ! DB, IO.Log {
+    match (required_field(req, "name"), required_field(req, "email")) {
+        (Some(name), Some(email)) => match create_user(name, email) {
+            Ok(user) => Response { status: 201, ..response_json(json.encode(user)) }
+            Err(e) => error_response(e)
+        }
+        (None, _) => response_bad_request("Missing name")
+        _ => response_bad_request("Missing email")
     }
 }
 
 /// Start the server with the given config.
-fn start_server(config: ServerConfig) ! Net.Listen, IO {
+fn start_server(config: ServerConfig) ! Net.Listen, DB, IO {
     if config.debug {
         io.println("Debug mode enabled")
     }
     io.println("Starting server on port {config.port}")
-    let server = net.listen(config.host, config.port)
-    server.route("GET", "/users/:id", handle_get_user)
-    server.route("POST", "/users", handle_create_user)
-    server.serve()
+    let server = server_new(config.host, config.port)
+    let server = server_get(server, "/users/:id", handle_get_user)
+    let server = server_post(server, "/users", handle_create_user)
+    server_serve(server)
+}
+
+/// The port from the environment, or the default when it is not a valid port.
+fn port_from(text: Str?) -> Port {
+    match (text ?? "").parse_int() {
+        Ok(n) if n > 0 && n <= 65535 => n
+        _ => 8080
+    }
+}
+
+/// An in-memory handler for the two statements this program runs.
+fn memory_db(users: List[User]) -> Handler[DB ! (DB.Read, DB.Write)] {
+    handler DB {
+        fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] {
+            if sql.parts().join("").starts_with("INSERT") {
+                let id = users.len() + 1
+                users.push(User { id: id, name: sql.get_str(0), email: sql.get_str(1) })
+                return Ok(Some(Row { columns: ["id"], data: ["{id}"] }))
+            }
+            let id = sql.get_int(0)
+            match users.find(fn(u) { u.id == id }) {
+                Some(u) => Ok(Some(Row { columns: ["name", "email"], data: [u.name, u.email] }))
+                None => Ok(None)
+            }
+        }
+    }
 }
 
 fn main() {
-    let port = match env.var("PORT") {
-        Some(text) => match text.parse_int() {
-            Ok(n) => n
-            Err(_) => 8080
-        }
-        None => 8080
-    }
-    // Struct construction shorthand — compiler infers ServerConfig
-    start_server({ port: port, debug: env.var("DEBUG").is_some() })
-}
-
-// -- Tests with mock handlers --
-
-fn mock_db_with_users(users: List[User]) -> Handler[DB] {
-    handler DB {
-        fn query_one(query: Query[DB]) -> Result[User?, DBError] {
-            let id = extract_id_from_query(query)
-            Ok(users.find(fn(u) { u.id == id }))
-        }
-        fn execute(query: Query[DB]) -> Result[Int, DBError] {
-            Ok(users.len() + 1)
-        }
+    let config = ServerConfig { port: port_from(env.var("PORT")), debug: env.var("DEBUG").is_some() }
+    with memory_db([User { id: 1, name: "Alice", email: "alice@example.com" }]) {
+        start_server(config)
     }
 }
 
 test "get_user returns user" {
     let users = [User { id: 1, name: "Alice", email: "alice@example.com" }]
 
-    with mock_db_with_users(users) {
+    with memory_db(users) {
         let result = get_user(1)
         assert(result.is_ok())
         assert_eq(result.unwrap().name, "Alice")
@@ -127,16 +172,25 @@ test "get_user returns user" {
 }
 
 test "get_user not found" {
-    with mock_db_with_users([]) {
+    with memory_db([]) {
         let result = get_user(99)
         assert(result.is_err())
     }
 }
 
 test "create_user succeeds" {
-    with mock_db_with_users([]), capture_log([]) {
+    with memory_db([]), capture_log([]) {
         let result = create_user("Bob", "bob@example.com")
         assert(result.is_ok())
         assert_eq(result.unwrap().name, "Bob")
+    }
+}
+
+test "a POST body with no email is a 400" {
+    with memory_db([]), capture_log([]) {
+        let req = request_with_body(request_new("POST", "/users"), "\{\"name\":\"Bob\"\}")
+        let resp = handle_create_user(req)
+        assert_eq(resp.status, 400)
+        assert_eq(resp.body, "Missing email")
     }
 }

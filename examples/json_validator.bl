@@ -1,22 +1,19 @@
-// xtest — uses unimplemented features (recursive types, doc-tests)
 // json_validator.bl — Recursive types, schema validation, doc-tests
 //
 // Demonstrates: recursive types (JsonValue), doc-tests (/// with code),
-//               @deprecated, struct construction shorthand, Closeable trait,
-//               operator semantics, Display impl, keyword args
+//               @deprecated, Closeable trait, operator semantics,
+//               Display impl, keyword args
 //
 // In a larger project, SchemaType/SchemaRule/ValidationError would live
 // in a separate file (e.g. json_validator/schema.bl) per §10.1.
 // Here they're in one file since this is a self-contained example.
-
-import blink.core.{ConversionError}
 
 /// A recursive JSON value type.
 /// Covers all JSON data types as an algebraic data type.
 ///
 /// ```
 /// let val = JsonValue.Number(42.0)
-/// assert_eq(val.is_number(), true)
+/// assert(is_number(val))
 /// ```
 type JsonValue {
     Null
@@ -31,33 +28,38 @@ impl Display for JsonValue {
     /// Render a JsonValue as a string.
     ///
     /// ```
-    /// assert_eq(JsonValue.Null.display(), "null")
-    /// assert_eq(JsonValue.Boolean(true).display(), "true")
-    /// assert_eq(JsonValue.Number(3.14).display(), "3.14")
+    /// assert_eq("{JsonValue.Null}", "null")
+    /// assert_eq("{JsonValue.Boolean(true)}", "true")
+    /// assert_eq("{JsonValue.Number(3.14)}", "3.14")
     /// ```
-    fn display(self) -> Str {
+    fn fmt(self, sb: StringBuilder) {
         match self {
-            Null => "null"
-            Boolean(b) => if b { "true" } else { "false" }
-            Number(n) => "{n}"
-            JsonValue.Str(s) => "\"{s}\""
+            Null => sb.write("null")
+            Boolean(b) => sb.write("{b}")
+            Number(n) => sb.write("{n}")
+            JsonValue.Str(s) => sb.write("\"{s}\"")
             Array(items) => {
-                let parts = items.into_iter()
-                    .map(fn(v) { v.display() })
-                    .collect()
-                "[{parts.join(", ")}]"
+                let parts = items.map(fn(v) { "{v}" })
+                sb.write("[{parts.join(", ")}]")
             }
             Object(entries) => {
-                let parts = entries.into_iter()
-                    .map(fn(kv) {
-                        let (k, v) = kv
-                        "\"{k}\": {v.display()}"
-                    })
-                    .collect()
-                "\{{parts.join(", ")}\}"
+                let parts = entries.entries().map(fn(kv) {
+                    let (k, v) = kv
+                    "\"{k}\": {v}"
+                })
+                sb.write("\{{parts.join(", ")}\}")
             }
         }
     }
+}
+
+/// Build an object from key-value pairs.
+fn object(pairs: List[(Str, JsonValue)]) -> JsonValue {
+    let mut entries: Map[Str, JsonValue] = Map.new()
+    for (key, value) in pairs {
+        entries.insert(key, value)
+    }
+    JsonValue.Object(entries)
 }
 
 /// Check if a JsonValue is a number.
@@ -86,6 +88,19 @@ type SchemaType {
     ArrayType
     ObjectType
     NullType
+}
+
+impl Display for SchemaType {
+    fn fmt(self, sb: StringBuilder) {
+        sb.write(match self {
+            StringType => "string"
+            NumberType => "number"
+            BooleanType => "boolean"
+            ArrayType => "array"
+            ObjectType => "object"
+            NullType => "null"
+        })
+    }
 }
 
 type SchemaRule {
@@ -139,66 +154,71 @@ pub fn validate_field(obj: Map[Str, JsonValue], rule: SchemaRule) -> Result[(), 
 // -- ValidationContext with Closeable --
 
 type ValidationContext {
-    errors: [ValidationError]
+    errors: List[ValidationError]
     strict: Bool = false
 }
 
 impl Closeable for ValidationContext {
     fn close(self) {
-        // Flush collected errors to log
+        // The caller owns the list of errors, so there is nothing to free.
+        let _ = self
     }
 }
 
-/// Old validation function, superseded by validate_v2.
-@deprecated("Use validate_v2 instead")
-fn validate(val: JsonValue, rules: [SchemaRule]) -> [ValidationError] {
+/// Collect every rule that the value breaks.
+fn check_rules(val: JsonValue, rules: List[SchemaRule]) -> List[ValidationError] {
     match val {
         Object(obj) => {
-            rules.into_iter()
-                .filter_map(fn(rule) {
-                    match validate_field(obj, rule) {
-                        Err(e) => Some(e)
-                        Ok(_) => None
-                    }
-                })
-                .collect()
+            let mut errors = []
+            for rule in rules {
+                match validate_field(obj, rule) {
+                    Err(e) => errors.push(e)
+                    Ok(_) => {}
+                }
+            }
+            errors
         }
         _ => [ValidationError { path: "", message: "expected object" }]
     }
 }
 
-/// Validate a JSON value against schema rules.
-/// Uses Closeable context + struct construction shorthand.
-fn validate_v2(val: JsonValue, rules: [SchemaRule], -- strict: Bool = false) -> Result[(), [ValidationError]] {
-    with ValidationContext { strict: strict, errors: [] } as ctx {
-        let errors = match val {
-            Object(obj) => {
-                rules.into_iter()
-                    .filter_map(fn(rule) {
-                        match validate_field(obj, rule) {
-                            Err(e) => Some(e)
-                            Ok(_) => None
-                        }
-                    })
-                    .collect()
-            }
-            _ => [ValidationError { path: "", message: "expected object" }]
-        }
+/// Old validation function, superseded by validate_v2.
+@deprecated("Use validate_v2 instead")
+pub fn validate(val: JsonValue, rules: List[SchemaRule]) -> List[ValidationError] {
+    check_rules(val, rules)
+}
 
-        if errors.len() > 0 {
-            Err(errors)
-        } else {
+/// Validate a JSON value against schema rules.
+/// In strict mode, a field that no rule names is an error too.
+fn validate_v2(val: JsonValue, rules: List[SchemaRule], -- strict: Bool = false) -> Result[(), List[ValidationError]] {
+    with ValidationContext { strict: strict, errors: check_rules(val, rules) } as ctx {
+        if ctx.strict {
+            for path in unknown_fields(val, rules) {
+                ctx.errors.push(ValidationError { path: path, message: "unknown field" })
+            }
+        }
+        if ctx.errors.is_empty() {
             Ok(())
+        } else {
+            Err(ctx.errors)
         }
     }
 }
 
+/// The object's fields that no rule names.
+fn unknown_fields(val: JsonValue, rules: List[SchemaRule]) -> List[Str] {
+    match val {
+        Object(obj) => obj.keys().filter(fn(key) { !rules.any(fn(rule) { rule.field == key }) })
+        _ => []
+    }
+}
+
 fn main() {
-    let user_json = JsonValue.Object(Map.from([
+    let user_json = object([
         ("name", JsonValue.Str("Alice"))
         ("age", JsonValue.Number(30.0))
         ("active", JsonValue.Boolean(true))
-    ]))
+    ])
 
     io.println("User JSON: {user_json}")
 
@@ -218,55 +238,55 @@ fn main() {
     }
 
     // Recursive structure: nested JSON
-    let nested = JsonValue.Object(Map.from([
+    let nested = object([
         ("users", JsonValue.Array([
-            JsonValue.Object(Map.from([
+            object([
                 ("name", JsonValue.Str("Bob"))
-            ]))
+            ])
             JsonValue.Null
         ]))
-    ]))
+    ])
     io.println("Nested: {nested}")
 }
 
 // -- Tests --
 
 test "JsonValue Display for primitives" {
-    assert_eq(JsonValue.Null.display(), "null")
-    assert_eq(JsonValue.Boolean(true).display(), "true")
-    assert_eq(JsonValue.Boolean(false).display(), "false")
-    assert_eq(JsonValue.Str("hello").display(), "\"hello\"")
+    assert_eq("{JsonValue.Null}", "null")
+    assert_eq("{JsonValue.Boolean(true)}", "true")
+    assert_eq("{JsonValue.Boolean(false)}", "false")
+    assert_eq("{JsonValue.Str("hello")}", "\"hello\"")
 }
 
 test "JsonValue Display for array" {
     let arr = JsonValue.Array([JsonValue.Number(1.0), JsonValue.Number(2.0)])
-    assert_eq(arr.display(), "[1.0, 2.0]")
+    assert_eq("{arr}", "[1.0, 2.0]")
 }
 
 test "recursive JsonValue construction" {
-    let val = JsonValue.Object(Map.from([
+    let val = object([
         ("nested", JsonValue.Array([JsonValue.Null, JsonValue.Boolean(true)]))
-    ]))
-    let s = val.display()
+    ])
+    let s = "{val}"
     assert(s.len() > 0)
 }
 
 test "validate_field catches missing required field" {
-    let obj = Map.new()
+    let obj: Map[Str, JsonValue] = Map.new()
     let rule = SchemaRule { field: "name", expected: SchemaType.StringType }
     let result = validate_field(obj, rule)
     assert(result.is_err())
 }
 
 test "validate_field allows missing optional field" {
-    let obj = Map.new()
+    let obj: Map[Str, JsonValue] = Map.new()
     let rule = SchemaRule { field: "nickname", expected: SchemaType.StringType, required: false }
     let result = validate_field(obj, rule)
     assert(result.is_ok())
 }
 
 test "validate_field checks type mismatch" {
-    let mut obj = Map.new()
+    let mut obj: Map[Str, JsonValue] = Map.new()
     obj.insert("age", JsonValue.Str("not a number"))
     let rule = SchemaRule { field: "age", expected: SchemaType.NumberType }
     let result = validate_field(obj, rule)
@@ -274,9 +294,9 @@ test "validate_field checks type mismatch" {
 }
 
 test "validate_v2 catches missing fields" {
-    let val = JsonValue.Object(Map.from([
+    let val = object([
         ("name", JsonValue.Str("Alice"))
-    ]))
+    ])
     let rules = [
         SchemaRule { field: "name", expected: SchemaType.StringType }
         SchemaRule { field: "email", expected: SchemaType.StringType }
@@ -287,10 +307,10 @@ test "validate_v2 catches missing fields" {
 }
 
 test "validate_v2 passes for valid object" {
-    let val = JsonValue.Object(Map.from([
+    let val = object([
         ("name", JsonValue.Str("Alice"))
         ("age", JsonValue.Number(30.0))
-    ]))
+    ])
     let rules = [
         SchemaRule { field: "name", expected: SchemaType.StringType }
         SchemaRule { field: "age", expected: SchemaType.NumberType }
@@ -304,6 +324,15 @@ test "validate_v2 rejects non-object" {
     let rules = [SchemaRule { field: "x", expected: SchemaType.NumberType }]
     let result = validate_v2(val, rules)
     assert(result.is_err())
+}
+
+test "validate_v2 rejects an unknown field in strict mode" {
+    let val = object([("name", JsonValue.Str("Alice")), ("extra", JsonValue.Null)])
+    let rules = [SchemaRule { field: "name", expected: SchemaType.StringType }]
+    assert(validate_v2(val, rules).is_ok())
+    let errors = validate_v2(val, rules, strict: true).unwrap_err()
+    assert_eq(errors.len(), 1)
+    assert_eq(errors.get(0).unwrap().path, "extra")
 }
 
 test "is_number and is_null helpers" {

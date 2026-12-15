@@ -1,15 +1,41 @@
-// xtest — uses unimplemented features (effect handlers, with blocks)
-// fetch.bl — Effects, handlers, scoped resources, testing
+// fetch.bl — Effects, handlers, testing
 //
 // Demonstrates: effect declarations, handlers, with blocks,
-//               with...as scoped resources (Closeable),
-//               mock handlers for testing, DI via effects
+//               mock handlers for testing, DI via effects,
+//               JSON decoding, file cache
+
+import std.fs.{FsError}
+import std.http_client
+import std.json
+import std.json.{JsonValue, JsonValueOps}
+import std.net_error.{net_error_display}
+import std.testing.{capture_log}
+
+/// The one thing this program needs from the network. A test handles it
+/// with canned answers; `main` handles it with the real HTTP client.
+effect Web {
+    effect Get {
+        fn fetch_body(url: Str) -> Result[Str, WeatherError]
+    }
+}
 
 type WeatherError {
     NetworkFailed(msg: Str)
     ParseFailed(msg: Str)
+    CacheFailed(err: FsError)
 }
 
+impl Display for WeatherError {
+    fn fmt(self, sb: StringBuilder) {
+        sb.write(match self {
+            NetworkFailed(msg) => "network failed: {msg}"
+            ParseFailed(msg) => "parse failed: {msg}"
+            CacheFailed(err) => "cache failed: {err}"
+        })
+    }
+}
+
+@derive(Serialize)
 type Forecast {
     city: Str
     temp_c: Float
@@ -17,80 +43,103 @@ type Forecast {
 }
 
 /// Fetch weather data for a city.
-fn fetch_forecast(city: Str) -> Result[Forecast, WeatherError] ! Net.Connect, IO.Log {
+fn fetch_forecast(city: Str) -> Result[Forecast, WeatherError] ! Web.Get, IO.Log {
     io.log("Fetching weather for {city}")
-    let url = "https://api.weather.example/v1/forecast?city={city}"
-    let response = net.get(url)?
-    parse_forecast(city, response.body)
+    let body = web.fetch_body("http://api.weather.example/v1/forecast?city={city}")?
+    parse_forecast(city, body)
 }
 
 /// Parse a JSON response into a Forecast.
 fn parse_forecast(city: Str, body: Str) -> Result[Forecast, WeatherError] {
-    let json = json.parse(body) ?? return Err(WeatherError.ParseFailed("invalid JSON"))
-    Ok(Forecast {
+    match json.parse(body) {
+        Ok(doc) => match forecast_from(city, doc) {
+            Some(forecast) => Ok(forecast)
+            None => Err(WeatherError.ParseFailed("no temp_c or summary"))
+        }
+        Err(_) => Err(WeatherError.ParseFailed("invalid JSON"))
+    }
+}
+
+/// `?` on an Option leaves the function with None when a field is missing.
+fn forecast_from(city: Str, doc: JsonValue) -> Forecast? {
+    Some(Forecast {
         city: city
-        temp_c: json.get("temp_c")?.as_float() ?? 0.0
-        summary: json.get("summary")?.as_str() ?? "Unknown"
+        temp_c: doc.get("temp_c")?.as_float()?
+        summary: doc.get("summary")?.as_str()?
     })
 }
 
 /// Fetch multiple cities and print results.
-fn fetch_and_print(cities: List[Str]) ! Net.Connect, IO {
+fn fetch_and_print(cities: List[Str]) ! Web.Get, IO {
     let mut count = 0
     for city in cities {
         match fetch_forecast(city) {
-            Ok(f) => io.println("{f.city}: {f.temp_c}°C — {f.summary}")
+            Ok(f) => {
+                io.println("{f.city}: {f.temp_c}°C — {f.summary}")
+                count += 1
+            }
             Err(e) => io.println("Failed for {city}: {e}")
         }
-        count = count + 1
     }
-    io.println("Fetched {count} cities.")
+    io.println("Fetched {count} of {cities.len()} cities.")
 }
 
-/// Create a mock Net handler that returns canned responses.
-fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
-    handler Net.Connect {
-        fn request(req: Request) -> Result[Response, NetError] {
-            match responses.get(req.url) {
-                Some(body) => Ok(Response { status: 200, body: body, headers: Map.new() })
-                None => Err(NetError.ConnectionRefused("mock: no response for {req.url}"))
-            }
-        }
-    }
-}
-
-/// Fetch forecast with file-based caching.
-fn fetch_cached(city: Str, cache_dir: Str) -> Result[Forecast, WeatherError] ! Net.Connect, FS, IO.Log {
+/// Fetch a forecast, or read it from the cache directory when it is there.
+pub fn fetch_cached(city: Str, cache_dir: Str) -> Result[Forecast, WeatherError] ! Web.Get, FS, IO.Log {
     let cache_path = "{cache_dir}/{city}.json"
-    match fs.exists(cache_path) {
-        true => {
-            with fs.open(cache_path)? as file {
-                let body = fs.read(file)?
-                parse_forecast(city, body)
+    match fs.read(cache_path) {
+        Ok(body) => parse_forecast(city, body)
+        Err(e) => {
+            if !e.not_found() {
+                return Err(WeatherError.CacheFailed(e))
+            }
+            let forecast = fetch_forecast(city)?
+            match fs.write(cache_path, json.encode(forecast)) {
+                Ok(_) => Ok(forecast)
+                Err(write_err) => Err(WeatherError.CacheFailed(write_err))
             }
         }
-        false => {
-            let forecast = fetch_forecast(city)?
-            with fs.create(cache_path)? as file {
-                fs.write(file, json.serialize(forecast))?
+    }
+}
+
+/// The real handler: each request goes to the network.
+fn live_web() -> Handler[Web.Get ! (Net.Connect, Net.DNS)] {
+    handler Web.Get {
+        fn fetch_body(url: Str) -> Result[Str, WeatherError] {
+            match http_client.get(url) {
+                Ok(resp) => Ok(resp.body)
+                Err(e) => Err(WeatherError.NetworkFailed(net_error_display(e)))
             }
-            Ok(forecast)
+        }
+    }
+}
+
+/// A mock handler that returns canned responses.
+fn mock_web(responses: Map[Str, Str]) -> Handler[Web.Get] {
+    handler Web.Get {
+        fn fetch_body(url: Str) -> Result[Str, WeatherError] {
+            match responses.get(url) {
+                Some(body) => Ok(body)
+                None => Err(WeatherError.NetworkFailed("mock: no response for {url}"))
+            }
         }
     }
 }
 
 fn main() {
-    let cities = ["London", "Tokyo", "Portland"]
-    fetch_and_print(cities)
+    with live_web() {
+        fetch_and_print(["London", "Tokyo", "Portland"])
+    }
 }
 
 test "fetch_forecast with mock" {
-    let body = "\{\"temp_c\": 18.5, \"summary\": \"Partly cloudy\"\}"
-    let responses = Map.of([
-        ("https://api.weather.example/v1/forecast?city=London", body)
-    ])
+    let mut responses: Map[Str, Str] = Map.new()
+    responses.insert(
+        "http://api.weather.example/v1/forecast?city=London",
+        "\{\"temp_c\": 18.5, \"summary\": \"Partly cloudy\"\}",
+    )
 
-    with mock_net(responses), capture_log([]) {
+    with mock_web(responses), capture_log([]) {
         let result = fetch_forecast("London")
         assert(result.is_ok())
         let forecast = result.unwrap()
@@ -101,9 +150,7 @@ test "fetch_forecast with mock" {
 }
 
 test "fetch_forecast network failure" {
-    let responses = Map.of([])
-
-    with mock_net(responses), capture_log([]) {
+    with mock_web(Map.new()), capture_log([]) {
         let result = fetch_forecast("Atlantis")
         assert(result.is_err())
     }
