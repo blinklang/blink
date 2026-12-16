@@ -1,0 +1,164 @@
+// `blink fix` rewrites the removed `str_*` function forms (sections/03_types.md *Removed
+// function forms*) to the method on the first argument, and `int_to_str(n)` and `float_to_str(x)`
+// to an interpolated string. It rewrites a call only when the edit is right for the argument as
+// written: an argument that holds a quote, a brace, a backslash, a comment or a line break in
+// an interpolation hole stays as written. A row whose replacement changes the result type
+// (`parse_int`, `parse_float`, `str_from_code_point`, `json_escape_str`) is never edited, and
+// neither is its import entry.
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn package(stem: Str, src: Str) -> Str ! Process.Spawn, IO, FS.Write {
+    let dir = sh("mktemp -d /tmp/blink_removed_str_{stem}.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    dir
+}
+
+fn fix_then_run(stem: Str, src: Str, want: Str, printed: Str) ! Process.Spawn, IO, FS.Read, FS.Write {
+    let dir = package(stem, src)
+    let fix = blink_in(dir, "fix src/calc.bl")
+    let fixed = fix.out.concat(fix.err_out)
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let run = blink_in(dir, "run src/calc.bl")
+    let ran = run.out.concat(run.err_out)
+    let _ = sh("rm -rf {dir}")
+    let good = got == want && run.success() && run.out.trim() == printed
+    if !good { io.eprintln("got file:\n{got}\nwant:\n{want}\nfix:\n{fixed}\nrun:\n{ran}") }
+    assert(good)
+}
+
+fn fix_leaves(stem: Str, src: Str) ! Process.Spawn, IO, FS.Read, FS.Write {
+    let dir = package(stem, src)
+    let fix = blink_in(dir, "fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    if got != src { io.eprintln("the fix changed the file:\n{got}\nfix:\n{fix.out.concat(fix.err_out)}") }
+    assert_eq(got, src)
+}
+
+let PRELUDE = "fn show(s: Str) ! IO \{ io.println(s) }\n\nfn showi(n: Int) ! IO \{ io.println(\"\{n}\") }\n\nfn main() ! IO \{\n    let s = \"  Ab,c  \"\n    let parts = [\"x\", \"y\"]\n    let n = 7\n    let x = 1.5\n"
+
+fn program(calls: List[Str]) -> Str {
+    let mut body = PRELUDE
+    for c in calls { body = body.concat("    {c}\n") }
+    body.concat("}\n")
+}
+
+test "each removed str call becomes the method on its first argument" {
+    let pairs = [
+        ("show(str_trim(s))", "show(s.trim())", "Ab,c"),
+        ("showi(str_trim_left(s).len())", "showi(s.trim_start().len())", "6"),
+        ("showi(str_trim_right(s).len())", "showi(s.trim_end().len())", "6"),
+        ("show(str_to_upper(\"abc\"))", "show(\"abc\".to_upper())", "ABC"),
+        ("show(str_to_lower(\"ABC\"))", "show(\"ABC\".to_lower())", "abc"),
+        ("showi(str_split(s, \",\").len())", "showi(s.split(\",\").len())", "2"),
+        ("showi(str_lines(s).len())", "showi(s.lines().len())", "1"),
+        ("show(str_replace(s, \"A\", \"Z\").trim())", "show(s.replace(\"A\", \"Z\").trim())", "Zb,c"),
+        ("show(str_join(parts, \"-\"))", "show(parts.join(\"-\"))", "x-y"),
+        ("showi(str_cp_index_of(s, \"A\").unwrap())", "showi(s.index_of(\"A\").unwrap())", "2"),
+        ("showi(str_byte_index_of(s, \"b\", 0).unwrap())", "showi(s.byte_index_of(\"b\", 0).unwrap())", "3"),
+        ("show(str_char_at_opt(s, 2).unwrap().to_str())", "show(s.char_at(2).unwrap().to_str())", "A"),
+        ("show(str_trim(str_to_upper(s)))", "show(s.to_upper().trim())", "AB,C")
+    ]
+    let mut src: List[Str] = []
+    let mut want: List[Str] = []
+    let mut printed: List[Str] = []
+    for (a, b, c) in pairs {
+        src.push(a)
+        want.push(b)
+        printed.push(c)
+    }
+    fix_then_run("rows", program(src), program(want), printed.join("\n"))
+}
+
+test "int_to_str and float_to_str of a plain argument become an interpolated string" {
+    let pairs = [
+        ("show(int_to_str(n))", "show(\"\{n}\")", "7"),
+        ("show(int_to_str(n + 1))", "show(\"\{n + 1}\")", "8"),
+        ("show(int_to_str(-n).concat(\"!\"))", "show(\"\{-n}\".concat(\"!\"))", "-7!"),
+        ("show(int_to_str(parts.len()))", "show(\"\{parts.len()}\")", "2"),
+        ("show(float_to_str(x))", "show(\"\{x}\")", "1.5"),
+        ("show(float_to_str(x * 2.0))", "show(\"\{x * 2.0}\")", "3.0")
+    ]
+    let mut src: List[Str] = []
+    let mut want: List[Str] = []
+    let mut printed: List[Str] = []
+    for (a, b, c) in pairs {
+        src.push(a)
+        want.push(b)
+        printed.push(c)
+    }
+    fix_then_run("interp", program(src), program(want), printed.join("\n"))
+}
+
+test "int_to_str of an argument with a string literal stays as written" {
+    fix_leaves("lit", program(["show(int_to_str(\"ab\".len()))"]))
+}
+
+test "int_to_str of an argument with a brace stays as written" {
+    let src = "type P \{\n    v: Int\n}\n\nfn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    show(int_to_str(P \{ v: 1 }.v))\n}\n"
+    fix_leaves("brace", src)
+}
+
+test "int_to_str of an argument with a backslash or a comment stays as written" {
+    fix_leaves("backslash", program(["show(int_to_str('\\n'.to_int()))"]))
+    fix_leaves("comment", program(["show(int_to_str(n + /* one */ 1))"]))
+}
+
+test "int_to_str of an argument over two lines stays as written" {
+    fix_leaves("lines", program(["show(int_to_str(n +\n        1))"]))
+}
+
+test "a first argument that needs parentheses gets them" {
+    let src = "fn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    let t = true\n    let a = \"ab\"\n    show(str_to_upper(if t \{ a } else \{ \"z\" }))\n    show(str_to_upper(a.concat(\"c\")))\n}\n"
+    let want = "fn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    let t = true\n    let a = \"ab\"\n    show((if t \{ a } else \{ \"z\" }).to_upper())\n    show(a.concat(\"c\").to_upper())\n}\n"
+    fix_then_run("parens", src, want, "AB\nABC")
+}
+
+test "a call through the std.str qualifier is rewritten and the import stays" {
+    let src = "import std.str\n\nfn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    show(str.str_trim(\"  a \"))\n}\n"
+    let want = "import std.str\n\nfn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    show(\"  a \".trim())\n}\n"
+    fix_then_run("qualified", src, want, "a")
+}
+
+test "an import entry of a rewritten name goes with its call" {
+    let src = "import std.str.\{str_trim, str_to_upper}\n\nfn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    show(str_to_upper(str_trim(\"  a \")))\n}\n"
+    let want = "\nfn show(s: Str) ! IO \{ io.println(s) }\n\nfn main() ! IO \{\n    show(\"  a \".trim().to_upper())\n}\n"
+    fix_then_run("import", src, want, "A")
+}
+
+test "a call of parse_int, parse_float, str_from_code_point or json_escape_str stays as written" {
+    let src = "import std.num.\{parse_int, parse_float}\nimport std.str.\{str_from_code_point, json_escape_str}\n\nfn main() ! IO \{\n    let a = parse_int(\"12\")\n    let b = parse_float(\"1.5\")\n    let c = str_from_code_point(65)\n    let d = json_escape_str(\"q\")\n    io.println(\"\{a}\{b}\{c}\{d}\")\n}\n"
+    fix_leaves("yes_rows", src)
+}
+
+test "a qualified call of a yes row stays as written" {
+    let src = "import std.num\nimport std.str\n\nfn main() ! IO \{\n    let a = num.parse_int(\"12\")\n    let c = str.str_from_code_point(65)\n    io.println(\"\{a}\{c}\")\n}\n"
+    fix_leaves("yes_qualified", src)
+}
+
+test "a yes row left in a file does not stop the rewrite of a no row beside it" {
+    let src = "import std.num.\{parse_int}\n\nfn main() ! IO \{\n    let a = parse_int(\"12\")\n    io.println(str_trim(\" x \"))\n    io.println(\"\{a}\")\n}\n"
+    let want = "import std.num.\{parse_int}\n\nfn main() ! IO \{\n    let a = parse_int(\"12\")\n    io.println(\" x \".trim())\n    io.println(\"\{a}\")\n}\n"
+    let dir = package("mixed", src)
+    let _ = blink_in(dir, "fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    if got != want { io.eprintln("got:\n{got}") }
+    assert_eq(got, want)
+}
+
+test "a program's own parse_int is not touched" {
+    let src = "fn parse_int(s: Str) -> Int \{ s.len() }\n\nfn main() ! IO \{\n    io.println(\"\{parse_int(\"abc\")}\")\n}\n"
+    fix_then_run("own", src, src, "3")
+}

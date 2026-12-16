@@ -415,7 +415,7 @@ No implicit promotion between sized types and `Int`. Always use `.to_int()` to w
 | ~~`arg_count()`~~, ~~`get_arg(idx)`~~ | — | **Removed** — use `env.args()` (effect `Env.Read`), which returns `List[Str]`; a bare call is E0504 |
 | ~~`time_ms()`~~ | — | **Removed** — use `time.monotonic()` (effect `Time.Read`), which returns a `Monotonic`; `b.since(a).to_ms()` gives the milliseconds between two readings, and `time.read().to_unix_ms()` a timestamp; a bare call is E0504 |
 | ~~`getpid()`~~ | — | **Removed** — use `env.pid()` (effect `Env.Read`); a bare call is E0504 |
-| `str_from_code_point(n)` | Str | Convert char code to 1-char string (was `str_from_char_code`) |
+| ~~`str_from_code_point(n)`~~ | — | **Removed** — use `Char.from_code_point(n)?`, then `"{c}"`; a bare call is E0504 |
 | ~~`unix_socket_listen(path)`~~, ~~`unix_socket_connect(path)`~~, ~~`unix_socket_accept(fd)`~~, ~~`unix_socket_accept_timeout(fd, ms)`~~, ~~`socket_read_line(fd)`~~, ~~`socket_write(fd, data)`~~, ~~`unix_socket_close(fd)`~~ | — | **Removed** — use `std.net`: `unix_listen(path)` (effect `Net.Listen`) and `unix_connect(path)` (effect `Net.Connect`) return a `Result`, and `listener.accept()`, `listener.accept_timeout(wait)`, `read_line()`, `write(x)` and `close()` are methods of `UnixListener`, `UnixConn` and `UnixStream` (§4.4.6); a bare call is E0504 |
 
 TCP sockets live in `std.net`: `import std.net` (see Standard Library). `tcp_connect(host, port)` returns `Result[TcpStream, NetError]` and needs `Net.Connect`; `tcp_listen(host, port)` returns `Result[TcpListener, NetError]`, and `listener.accept()` returns `Result[TcpConn, NetError]`, both with `Net.Listen`. `host` picks the interface to listen on: `"127.0.0.1"` takes loopback connections only, and `"0.0.0.0"` takes them on every interface; a host that does not resolve, and an empty host, give `NetError.DnsFailure`, and a port outside 0 to 65535 gives `BindError`. `TcpStream` and `TcpConn` have `read(n)`, `read_all()`, `read_bytes(n)`, `write(x)`, `write_bytes(b)`, `set_timeout(ms)` and `close()`; each `TcpStream` method needs `Net.Connect` and each `TcpConn` method needs `Net.Listen`. A socket is a value, not an fd: no method gives out its fd, and no function takes a socket as an `Int`.
@@ -622,8 +622,8 @@ checks each result of a handler and panics with `Rand handler contract violated`
 | `.split(sep)` | List[Str] | Split by separator |
 | `.lines()` | List[Str] | Split at `\n` and `\r\n`; no empty last item |
 | `.trim()` | Str | Strip leading and trailing whitespace |
-| `.trim_right()` | Str | Strip trailing whitespace |
-| `.trim_left()` | Str | Strip leading whitespace |
+| `.trim_right()`, `.trim_end()` | Str | Strip trailing whitespace |
+| `.trim_left()`, `.trim_start()` | Str | Strip leading whitespace |
 | `.to_upper()` | Str | Uppercase |
 | `.to_lower()` | Str | Lowercase |
 | `.replace(old, new)` | Str | Replace all occurrences |
@@ -653,7 +653,6 @@ checks each result of a handler and panics with `Rand handler contract violated`
 let c: Char = 'a'
 let result = Char.from_code_point(65)   // -> Result[Char, ConversionError]
 let result2 = Char.try_from(65)         // -> Result[Char, ConversionError] (TryFrom[Int] trait impl)
-let s = str_from_code_point(65)         // -> Str ("A"), from std.str
 ```
 
 ## List[T] Methods
@@ -1400,8 +1399,8 @@ A scoped value must reach exactly one `with`. W0611 `ScopedValueEnteredTwice` wa
 
 | Module | Functions |
 |--------|-----------|
-| `std.str` | `str_split`, `str_join`, `str_replace`, `str_lines`, `str_trim`, `str_to_upper`, `str_to_lower`, `json_escape_str` |
-| `std.num` | `parse_int`, `parse_float`, `int_to_str`, `float_to_str` |
+| `std.str` | Methods of `Str` live here; it has no `pub` free functions (§3.2 *Removed function forms*) |
+| `std.num` | Number parsing is `Str.parse_int()` and `Str.parse_float()`; it has no `pub` free functions |
 | `std.sb` | StringBuilder extensions |
 | `std.bytes` | Bytes type operations |
 | `std.time` | Duration/Instant constructors and methods; `Monotonic` (`time.monotonic()`, `Monotonic.from_offset(d)`, `b.since(a) -> Duration`) |

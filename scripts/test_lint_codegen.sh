@@ -22,7 +22,7 @@ write_clean() {
     # scripts/lint_import_dag.sh governs this file, so the fixture has to carry
     # it or its rule is never exercised. layout.bl and cname.bl are deliberately
     # absent: an empty stand-in for either would owe every producer L7 names.
-    printf 'import ast.{NodeKind}\nimport parser.{node_kind}\nimport diagnostics.{Diag}\nimport std.str.{str_from_code_point}\n' > "$1/src/unparse.bl"
+    printf 'import ast.{NodeKind}\nimport parser.{node_kind}\nimport diagnostics.{Diag}\n' > "$1/src/unparse.bl"
     : > "$1/tests/test_fixture.bl"
 }
 
