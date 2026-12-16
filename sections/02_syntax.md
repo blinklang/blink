@@ -2643,13 +2643,14 @@ test "closure return without ?" {
 **Composition with HOFs.** Ordinary higher-order functions are *not* a test grammar form. A closure passed to `for_each` or any user-callable HOF follows the normal `?` rules from §3c.2 — the closure's own return type governs whether `?` is valid inside it, **not** the enclosing test body. A closure that uses `?` must itself return `Result[T, E]` or `Option[T]`:
 
 ```blink
+import std.testing.{for_each}
+
 test "all rows parse" {
-    for_each([("a", "1"), ("b", "2")], fn(case) {
-        let (label, raw) = case
-        // E0508: `?` inside a closure returning `()`.
+    for_each([("a", "1"), ("b", "2")], fn(raw) {
+        // error[QuestionMarkResultInNonResult]: `?` inside a closure returning `()`.
         // Fix: change closure return to Result, or call .unwrap() / match.
-        let n = parse_int(raw)?
-        assert_eq(n.display().len(), 1, label)
+        let n = raw.parse_int()?
+        assert(n > 0)
     })
 }
 ```

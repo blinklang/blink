@@ -10788,9 +10788,9 @@ fn get_config(key: Str) -> Str?           // same as Option[Str]
 
 There is no `throw`, no `try/catch`, no unchecked exceptions, no exception hierarchy. Operations that can fail return `Result[T, E]`:
 
-```blink
+```blink fragment
 fn parse_port(s: Str) -> Result[Int, ParseError] {
-    let n = parse_int(s)?
+    let n = s.parse_int().map_err(fn(e) { ParseError { message: e.message } })?
     if n < 1 || n > 65535 {
         Err(ParseError { message: "port out of range: {n}" })
     } else {
