@@ -84,7 +84,7 @@ method name and never the arm:
 | method | args | reads |
 |---|---|---|
 | `get`, `push`, `remove`, `take`, `skip`, `chain`, `append`, `join`, `contains`, `index_of` | 1 | typed |
-| `map`, `flat_map`, `filter`, `for_each`, `any`, `all`, `find`, `sort_by` | 1 | closure |
+| `map`, `flat_map`, `filter`, `any`, `all`, `find`, `sort_by` | 1 | closure |
 | `zip` | 1 | arity |
 | `set`, `insert`, `slice` | 2 | typed |
 | `fold` | 2 | arity |

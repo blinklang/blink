@@ -1,0 +1,190 @@
+// There is no `for_each` method on `List` or `Map` (sections/03_types.md *Removed methods*): a
+// loop over a collection is a `for` loop. The call is E0505 with help that shows the loop.
+// `Iterator.for_each` stays.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry}
+
+fn line_of(src: Str, marker: Str) -> Int {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains("// {marker}") { return i + 1 }
+        i = i + 1
+    }
+    -1
+}
+
+fn errors_on(line: Int) -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { out.push(d) }
+    }
+    out
+}
+
+fn one_error(src: Str, marker: Str) -> DiagEntry ! IO.Eprint {
+    let errs = errors_on(line_of(src, marker))
+    if errs.len() != 1 {
+        io.eprintln("want one error at {marker}; got:")
+        for d in diag_entries { io.eprintln("  {d.severity} {d.line}:{d.col} {d.code} {d.message} | {d.help}") }
+    }
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+let SRC = #"
+fn show(n: Int) {}
+fn show_pair(k: Str, v: Int) {}
+
+fn on_list(xs: List[Int]) {
+    xs.for_each(show)  // L:list
+}
+
+fn on_closure(xs: List[Int]) {
+    xs.for_each(fn(x: Int) { show(x) })  // L:closure
+}
+
+fn on_map(m: Map[Str, Int]) {
+    m.for_each(show_pair)  // L:map
+}
+
+fn on_iterator(xs: List[Int]) {
+    xs.into_iter().for_each(show)  // L:iter
+}
+
+fn main() {}
+"#
+
+test "for_each on a List is E0505 and the help shows the for loop" {
+    let _ = probe("build/tc_for_each_list_src.bl", SRC)
+    let d = one_error(SRC, "L:list")
+    assert_eq(d.code, "E0505")
+    assert_eq(d.message, "unresolved method `.for_each` on type List[Int]")
+    assert(d.help.contains("for x in xs \{ show(x) }"))
+    assert_eq(d.fix_action, "")
+}
+
+test "for_each on a List with a closure shows the loop with a call of the callback" {
+    let _ = probe("build/tc_for_each_closure_src.bl", SRC)
+    let d = one_error(SRC, "L:closure")
+    assert_eq(d.code, "E0505")
+    assert(d.help.contains("for x in xs \{ f(x) }"))
+}
+
+test "for_each on a Map is E0505 and the help shows the for loop over its entries" {
+    let _ = probe("build/tc_for_each_map_src.bl", SRC)
+    let d = one_error(SRC, "L:map")
+    assert_eq(d.code, "E0505")
+    assert_eq(d.message, "unresolved method `.for_each` on type Map[Str, Int]")
+    assert(d.help.contains("for (k, v) in m \{ show_pair(k, v) }"))
+}
+
+test "for_each on an Iterator still resolves" {
+    let _ = probe("build/tc_for_each_iter_src.bl", SRC)
+    assert_eq(errors_on(line_of(SRC, "L:iter")).len(), 0)
+}
+
+test "the for loop of a removed for_each runs" {
+    let mut total = 0
+    for x in [1, 2, 3] { total = total + x }
+    assert_eq(total, 6)
+    let mut seen = 0
+    for (k, v) in [("a", 1), ("b", 2)] { seen = seen + v + k.len() }
+    assert_eq(seen, 5)
+}
+
+let UNTYPED = #"
+fn untyped(xs: List[Int], m: Map[Str, Int]) {
+    xs.for_each(fn(x) { let _ = x })  // L:list_closure
+    m.for_each(fn(k, v) {  // L:map_closure
+        let _ = k
+        let _ = v
+    })
+    xs.map(fn(x) { x + 1 }).for_each(fn(x) { let _ = x })  // L:chained
+    let f = fn(a) { let _ = a }
+    xs.for_each(f)  // L:value
+}
+
+fn main() {}
+"#
+
+test "for_each on a callback with no written param types gives the one E0505" {
+    let _ = probe("build/tc_for_each_untyped_src.bl", UNTYPED)
+    for marker in ["list_closure", "map_closure", "chained", "value"] {
+        let d = one_error(UNTYPED, "L:{marker}")
+        assert_eq(d.code, "E0505")
+    }
+    let mut errors = 0
+    for d in diag_entries { if d.severity == "error" { errors = errors + 1 } }
+    assert_eq(errors, 4)
+}
+
+let NAMED = #"
+fn on_x(xs: List[Int], x: fn(Int)) {
+    xs.for_each(x)  // L:x
+}
+
+fn on_kv(m: Map[Str, Int], k: fn(Str, Int), v: fn(Str, Int)) {
+    m.for_each(k)  // L:k
+    m.for_each(v)  // L:v
+}
+
+fn main() {}
+"#
+
+test "the help shows the callback in backticks and a loop variable of another name" {
+    let _ = probe("build/tc_for_each_names_src.bl", NAMED)
+    let a = one_error(NAMED, "L:x")
+    assert(a.help.contains("write `for item in xs \{ x(item) }`"))
+    let b = one_error(NAMED, "L:k")
+    assert(b.help.contains("write `for (key, v) in m \{ k(key, v) }`"))
+    let c = one_error(NAMED, "L:v")
+    assert(c.help.contains("write `for (k, val) in m \{ v(k, val) }`"))
+}
+
+let WRONG_SHAPE = #"
+fn pair(a: Int, b: Int) {}
+
+fn shapes(xs: List[Int], m: Map[Str, Int]) {
+    xs.for_each(fn(a, b) { a })  // L:two
+    xs.for_each(fn() { 1 })  // L:none
+    m.for_each(fn(k) { k })  // L:map_one
+    xs.for_each(pair)  // L:named
+}
+
+fn main() {}
+"#
+
+test "for_each on a callback of the wrong parameter count gives the one E0505" {
+    let _ = probe("build/tc_for_each_wrong_shape_src.bl", WRONG_SHAPE)
+    for marker in ["two", "none", "map_one", "named"] {
+        let d = one_error(WRONG_SHAPE, "L:{marker}")
+        assert_eq(d.code, "E0505")
+    }
+    let mut errors = 0
+    for d in diag_entries { if d.severity == "error" { errors = errors + 1 } }
+    assert_eq(errors, 4)
+}
+
+let WRONG_SHAPE_BODY = #"
+fn body(xs: List[Int]) {
+    xs.for_each(fn(a, b) {
+        let c: Int = "s"  // L:bad
+        let _ = a
+        let _ = b
+        let _ = c
+    })
+}
+
+fn main() {}
+"#
+
+test "a real error inside the body of a for_each callback of the wrong parameter count stays" {
+    let _ = probe("build/tc_for_each_wrong_shape_body_src.bl", WRONG_SHAPE_BODY)
+    let d = one_error(WRONG_SHAPE_BODY, "L:bad")
+    assert(d.message.contains("declared type Int but got Str"))
+    let mut errors = 0
+    for e in diag_entries { if e.severity == "error" { errors = errors + 1 } }
+    assert_eq(errors, 2)
+}

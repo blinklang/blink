@@ -30,7 +30,7 @@ import parser.{
 }
 import diagnostics.{
     Diag, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
-    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
+    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_all_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
     diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
@@ -701,7 +701,7 @@ fn tc_type_writes_trait_method(tname: Str, method: Str, tr: Str) -> Bool {
 // sections/03_types.md:531). A user poly-impl method reusing one of these names
 // collides with the sealed method, so the name counts as one ambiguity owner.
 fn tc_is_sealed_list_hof(method: Str) -> Int {
-    if method == "fold" || method == "for_each" || method == "any" || method == "all" || method == "map" || method == "filter" { return 1 }
+    if method == "fold" || method == "any" || method == "all" || method == "map" || method == "filter" { return 1 }
     0
 }
 
@@ -2828,6 +2828,12 @@ type ReportFacts {
     // The E0504 entry of each removed call whose replacement is no code, by its call node. The
     // name walk reports it before the body walk knows whether the call's value is dropped.
     delete_if_dropped: Map[Int, Int]
+    // The E0504 of each removed `for_each` function call whose edit is a `for` loop, by its call
+    // node. The loop is a statement, so the body walk, which knows the call stands alone, decides.
+    loop_fix: Map[Int, LoopFixSite]
+    // The calls that stand alone as a statement, by call node. A qualified call is reported after
+    // its statement was walked, so the fix is made by whichever of the two comes last.
+    loop_stmt_seen: Map[Int, Int]
     // Each written `Void` (§9.1.1) in the order resolution met it, and what its parent made
     // of it. Judged after inference: a pointee can resolve before or apart from its `Ptr`, so
     // the verdict waits until every parent has said what its children are.
@@ -2840,8 +2846,16 @@ type ReportFacts {
     void_infer_reported: Map[Int, Int]
 }
 
+type LoopFixSite {
+    entry: Int
+    line: Int
+    col: Int
+    head: Str
+    over_map: Bool
+}
+
 fn new_report_facts() -> ReportFacts {
-    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), void_written: [], void_written_seen: Map(), void_use: Map(), void_infer_order: [], void_infer_sites: Map(), void_infer_reported: Map() }
+    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), loop_fix: Map(), loop_stmt_seen: Map(), void_written: [], void_written_seen: Map(), void_use: Map(), void_infer_order: [], void_infer_sites: Map(), void_infer_reported: Map() }
 }
 
 let mut tc_reports: ReportFacts = new_report_facts()
@@ -2954,7 +2968,7 @@ pub fn tc_module_let_decl_node(module_name: Str, name: Str) -> Int ! State {
 // Prelude modules (by key) and the set of *free
 // function* names they export. The prelude provides compiler-known
 // types/traits/impls unconditionally (§10.6), but its free functions
-// (list_map, parse_int, …) require an explicit import per §3.2.3 — they are
+// (parse_int, str_trim, …) require an explicit import per §3.2.3 — they are
 // filtered out of name-resolution scope. compiler.bl seeds the module
 // set via tc_set_prelude_modules before check_types.
 let mut tc_prelude_modules: Map[Str, Int] = Map()
@@ -4327,7 +4341,9 @@ pub fn tc_sealed_ops_head_name(node: Int) -> Option[Str] ! State {
 // a second, derived error about a type the program never had.
 fn tc_method_call_unanswered(node: Int, method: Str, obj_t: Int, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let mut first_arg_t = -1
-    if args_sl != -1 {
+    let recv_k = type_kind(obj_t)
+    let typed_cb = method == "for_each" && (recv_k == TyKind.List || recv_k == TyKind.Map) && tc_type_removed_for_each_callback(node, obj_t, recv_k)
+    if args_sl != -1 && !typed_cb {
         // No method answered yet, so the call's slot says nothing of its arguments. Under that
         // slot a later answer would find an argument already joined with the call's result.
         let mut i = 0
@@ -13466,7 +13482,7 @@ fn tc_check_free_call(fn_name: Str, sig0: Int, node: Int) -> Int ! TypeCheck.Res
     let sig = tc_call_view_sig(sig0)
     let fs = fnsig_pool.get(sig).unwrap()
     check_deprecated_fn(fn_name, fs.decl, node)
-    if tc_value_decl_poisoned(fs.decl) {
+    if tc_value_decl_poisoned(fs.decl) || tc_call_is_removed_std_name(node, fs.decl, fs.params_count) {
         return tc_check_poisoned_call_args(node)
     }
     if node_type_params(node) != -1 {
@@ -13486,6 +13502,15 @@ fn tc_check_free_call(fn_name: Str, sig0: Int, node: Int) -> Int ! TypeCheck.Res
     // a typevar is genuinely unbound (no arg pins it), the arg's α stays unbound and E0301
     // fires at its own binding/boundary.
     tc_instantiate_generic_call(sig, args_sl, arg_tids, node, 0, Map())
+}
+
+// A removed name resolves to its private std helper, but its call already has the one E0504. With
+// the wrong argument count nothing of the helper's signature is judged; with the right one the call
+// keeps the type of the replacement, so a chain of removed calls reports each once.
+fn tc_call_is_removed_std_name(node: Int, decl: Int, params: Int) -> Bool ! State {
+    let args = node_args(node)
+    let given = if args == -1 { 0 } else { sublist_length(args) }
+    given != params && tc_calls.reported.contains(node) && decl != -1 && node_is_pub(decl) == 0 && tc_module_in_std(node_module(decl)) && tc_removed_name_row(node_name(decl)).is_some()
 }
 
 // A call of a function its module declares twice (E1016) may have meant either declaration,
@@ -14949,6 +14974,13 @@ fn tc_closure_param_count_fits(label: Str, pos: Int, cls: Int, params: List[Int]
     if n == params.len() { return true }
     tc_arg_mismatch(label, pos, cls, make_fn_type(want_ret, params), infer_type(cls))
     false
+}
+
+// Whether `cls` is no closure literal, or a closure literal with `want` parameters.
+fn tc_closure_has_param_count(cls: Int, want: Int) -> Bool {
+    if cls == -1 || node_kind(cls) != NodeKind.Closure { return true }
+    let params_sl = node_params(cls)
+    (if params_sl == -1 { 0 } else { sublist_length(params_sl) }) == want
 }
 
 // A call whose closure has no walk has no body to bind its result. The element stays unknown:
@@ -16688,7 +16720,7 @@ fn tc_label_args_take_value_type(args_sl: Int) {
 
 // A statement-position SUBEXPRESSION that its arm only inferred and never body-walked: an
 // `if`/`while` condition, a `for` iterable, an assignment right-hand side. A HOF there
-// (`if list_any(xs, fn(s) { ... })`, `for v in xs.filter(fn(n) { ... })`) reached
+// (`if xs.any(fn(s) { ... })`, `for v in xs.filter(fn(n) { ... })`) reached
 // check_closure_body from nowhere, so its closure bound no params and its body carried no
 // types. Every such arm wants the same two steps in the same order, so they share one name.
 // A value that reads a closure's result is inferred again once the walk has bound it.
@@ -33134,22 +33166,156 @@ fn tc_check_removed_name_imports() ! Diag.Report {
         let ordered = found.sort_by(fn(a: ImportBinding, b: ImportBinding) -> Ordering {
             tc_er_source_order(nr_binding_site(a)).cmp(tc_er_source_order(nr_binding_site(b)))
         })
-        for b in ordered { tc_report_removed_import_entry(reader, b) }
+        // Entries that go together must make edits that do not overlap.
+        let mut gone: Map[Int, List[Str]] = Map()
+        for b in ordered {
+            if !tc_removed_name_call_has_edit(b.member) { continue }
+            let mut names = gone.get(b.stmt) ?? []
+            names.push(b.member)
+            gone.insert(b.stmt, names)
+        }
+        for b in ordered { tc_report_removed_import_entry(reader, b, gone.get(b.stmt) ?? []) }
     }
 }
 
-fn tc_report_removed_import_entry(reader: Str, b: ImportBinding) ! Diag.Report {
+fn tc_report_removed_import_entry(reader: Str, b: ImportBinding, gone: List[Str]) ! Diag.Report {
     match tc_removed_name_row(b.member) {
         Some(row) => {
             let line = node_line(b.item)
             let col = node_col(b.item)
+            let before = diag_entries.len()
             diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{b.member}`",
                 b.item, line, col, col + b.member.byte_len(), "`{node_str_val(b.stmt)}` has no function `{b.member}`", row.help, row.notes)
+            if tc_removed_name_call_has_edit(b.member) {
+                let (removal, whole) = tc_import_entry_removal(diag_file_for_node(b.item), b.stmt, line, col, b.member, gone)
+                if removal.len() > 0 { tc_attach_fix(before, if whole { "remove the import" } else { "remove the entry" }, removal) }
+            }
             // The error already says to change the entry, so it is not also called unused.
             tc_mark_binding_used(reader, b)
         }
         None => {}
     }
+}
+
+// The edit that removes the entry `name` at line:col from the braced import `stmt`: the entry
+// with the comma that sets it apart from its neighbour, or, when no entry remains, the
+// whole import (the second result is true). [] for an entry that has more than its name (`name as other`) or that this
+// cannot find in the text.
+fn tc_import_entry_removal(file: Str, stmt: Int, line: Int, col: Int, name: Str, gone: List[Str]) -> (List[DiagFixEdit], Bool) ! State {
+    let lines = diag_source_lines(file)
+    let first = node_line(stmt)
+    if first < 1 || line < first || line > lines.len() { return ([], false) }
+    let mut starts: List[Int] = []
+    // The source with each comment blanked to the same length, so a `,` or `}` in a comment
+    // misleads nothing and every offset is the same as in the file.
+    let mut scan = ""
+    let mut i = first - 1
+    while i < lines.len() {
+        starts.push(scan.byte_len())
+        let src_line = lines.get(i).unwrap()
+        let mut blanked = src_line
+        match src_line.byte_index_of("//", 0) {
+            Some(cut) => {
+                blanked = src_line.byte_slice(0, cut)
+                let mut pad = cut
+                while pad < src_line.byte_len() {
+                    blanked = "{blanked} "
+                    pad = pad + 1
+                }
+            }
+            None => {}
+        }
+        scan = "{scan}{blanked}\n"
+        if i + 1 >= line && scan.byte_slice(starts.get(line - first).unwrap(), scan.byte_len()).contains("}") { break }
+        i = i + 1
+    }
+    let at_entry = starts.get(line - first).unwrap() + col - 1
+    let mut open = at_entry
+    while open >= 0 && scan.byte_at(open).to_int() != 123 { open = open - 1 }
+    let mut close = at_entry
+    while close < scan.byte_len() && scan.byte_at(close).to_int() != 125 { close = close + 1 }
+    if open < 0 || close >= scan.byte_len() { return ([], false) }
+    // Each entry as a (start, end) pair with no blanks around it.
+    let mut spans: List[(Int, Int)] = []
+    let mut seg = open + 1
+    let mut j = open + 1
+    while j <= close {
+        if j == close || scan.byte_at(j).to_int() == 44 {
+            let mut a = seg
+            let mut z = j
+            while a < z && scan.byte_slice(a, a + 1).trim() == "" { a = a + 1 }
+            while z > a && scan.byte_slice(z - 1, z).trim() == "" { z = z - 1 }
+            if z > a { spans.push((a, z)) }
+            seg = j + 1
+        }
+        j = j + 1
+    }
+    let mut at = -1
+    let mut k = 0
+    while k < spans.len() {
+        if spans.get(k).unwrap().0 == at_entry { at = k }
+        k = k + 1
+    }
+    if at == -1 { return ([], false) }
+    let me = spans.get(at).unwrap()
+    if scan.byte_slice(me.0, me.1) != name { return ([], false) }
+    let mut kept_after = false
+    let mut kept = 0
+    k = 0
+    while k < spans.len() {
+        let kept_here = !gone.contains(scan.byte_slice(spans.get(k).unwrap().0, spans.get(k).unwrap().1))
+        if kept_here { kept = kept + 1 }
+        if kept_here && k > at { kept_after = true }
+        k = k + 1
+    }
+    let (from, to) = if kept == 0 {
+        (-1, -1)
+    } else if kept_after {
+        (me.0, spans.get(at + 1).unwrap().0)
+    } else {
+        (spans.get(at - 1).unwrap().1, me.1)
+    }
+    if from == -1 {
+        let mut ss = open
+        while ss > 0 && !scan.byte_slice(ss, scan.byte_len()).starts_with("import") { ss = ss - 1 }
+        // `pub` is part of the declaration, and what follows it would take its visibility.
+        let mut before_import = ss
+        while before_import > 0 && scan.byte_slice(before_import - 1, before_import).trim() == "" { before_import = before_import - 1 }
+        if before_import >= 3 && scan.byte_slice(before_import - 3, before_import) == "pub" && (before_import == 3 || scan.byte_slice(before_import - 4, before_import - 3).trim() == "") { ss = before_import - 3 }
+        let e = close + 1
+        let mut tail = e
+        while tail < scan.byte_len() && scan.byte_at(tail).to_int() != 10 { tail = tail + 1 }
+        let line_start = tc_flat_line_start(starts, ss)
+        let alone = scan.byte_slice(line_start, ss).trim() == "" && scan.byte_slice(e, tail).trim() == ""
+        // An annotation line above belongs to the import, and would apply to the next declaration.
+        let mut notes = 0
+        while first - 2 - notes >= 0 && lines.get(first - 2 - notes).unwrap().trim().starts_with("@") { notes = notes + 1 }
+        if notes > 0 && !alone { return ([], false) }
+        let (l0, c0) = if notes > 0 { (first - notes, 1) } else { tc_flat_position(starts, first, ss) }
+        let (mut l1, mut c1) = tc_flat_position(starts, first, e)
+        if alone && l1 < lines.len() {
+            l1 = l1 + 1
+            c1 = 1
+        }
+        return ([DiagFixEdit { line: l0, col: c0, end_line: l1, end_col: c1, text: "" }], true)
+    }
+    let (l0, c0) = tc_flat_position(starts, first, from)
+    let (l1, c1) = tc_flat_position(starts, first, to)
+    ([DiagFixEdit { line: l0, col: c0, end_line: l1, end_col: c1, text: "" }], false)
+}
+
+// The offset where the line holding `off` starts.
+fn tc_flat_line_start(starts: List[Int], off: Int) -> Int {
+    let mut k = starts.len() - 1
+    while k > 0 && starts.get(k).unwrap() > off { k = k - 1 }
+    starts.get(k).unwrap()
+}
+
+// The line and column of offset `off` in text whose line n starts at `starts[n - first]`.
+fn tc_flat_position(starts: List[Int], first: Int, off: Int) -> (Int, Int) {
+    let mut k = starts.len() - 1
+    while k > 0 && starts.get(k).unwrap() > off { k = k - 1 }
+    (first + k, off - starts.get(k).unwrap() + 1)
 }
 
 // A facade such as std.net declares nothing and only re-exports, so it counts as loaded too.
@@ -35232,6 +35398,7 @@ pub fn tc_unbound_bare_call_list() -> List[UnboundBareCall] ! State {
 fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
     match tc_removed_name_row(fn_name) {
         Some(row) => {
+            tc_calls.reported.insert(node, 1)
             let before = diag_entry_count()
             diag_error_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, row.help, row.notes)
             // An allowed or deduplicated error records no entry, and a fix must not land on the one before it.
@@ -35256,9 +35423,16 @@ type RemovedNameRow {
     notes: List[Str]
 }
 
+// Whether `blink fix` rewrites a call of the removed `name`. Only then does it also remove the
+// import entry: with the calls left as written, the edit would not repair the program.
+fn tc_removed_name_call_has_edit(name: Str) -> Bool {
+    tc_removed_collection_row(name).is_some()
+}
+
 fn tc_removed_name_row(name: Str) -> Option[RemovedNameRow] {
-    if name == "list_concat" {
-        return Some(RemovedNameRow { help: "`a.append(b)` makes a new list of the elements of `a`, then those of `b` (§3.2.2)", notes: ["`list_concat` is not a built-in function; write `a.append(b)`"] })
+    match tc_removed_collection_row(name) {
+        Some(row) => return Some(RemovedNameRow { help: tc_removed_collection_help(row), notes: ["`{name}` is not a built-in function; write `{row.form}`"] })
+        None => {}
     }
     let tcp_method = tc_removed_tcp_fn_method(name)
     if tcp_method != "" {
@@ -35285,9 +35459,12 @@ fn tc_removed_name_row(name: Str) -> Option[RemovedNameRow] {
 
 // The edit of the E0504 at entry `before` for a bare call of a removed name.
 fn tc_removed_bare_call_fix(fn_name: Str, node: Int, callee: Int, before: Int) ! Diag.Report {
-    if fn_name == "list_concat" {
-        tc_list_concat_fix(node, callee, before)
-        return
+    match tc_removed_collection_row(fn_name) {
+        Some(row) => {
+            tc_collection_fix_at(row, node, node_line(callee), node_col(callee), "{fn_name}(", before)
+            return
+        }
+        None => {}
     }
     let tcp_method = tc_removed_tcp_fn_method(fn_name)
     if tcp_method != "" {
@@ -35317,13 +35494,192 @@ fn tc_removed_bare_call_fix(fn_name: Str, node: Int, callee: Int, before: Int) !
     }
 }
 
-// `list_concat(a, b)` becomes `a.append(b)`: the name and `(` before `a` go, and the comma after
-// `a` becomes `.append(`, so `a` and `b` run in the order they were written. A first argument that
-// is not a primary expression gets parentheses. A call over several lines or with a trailing
-// comma is rewritten the same way. Any other shape (type arguments, a keyword argument, a
-// comment in the call) gets no edit.
-fn tc_list_concat_fix(node: Int, callee: Int, before: Int) ! Diag.Report {
-    tc_list_concat_fix_at(node, node_line(callee), node_col(callee), "list_concat(", before)
+// The removed free functions of List and Map. One row says what replaces a name, and the note,
+// the help and the edit all read it (sections/03_types.md *Removed function forms*). A method
+// row moves the first argument to the receiver; a loop row (`for_each`) becomes a `for` loop.
+type RemovedCollectionRow {
+    method: Str
+    arity: Int
+    form: Str
+    is_loop: Bool
+    over_map: Bool
+}
+
+fn tc_crow(method: Str, arity: Int, form: Str) -> Option[RemovedCollectionRow] {
+    Some(RemovedCollectionRow { method: method, arity: arity, form: form, is_loop: false, over_map: false })
+}
+
+fn tc_removed_collection_row(name: Str) -> Option[RemovedCollectionRow] {
+    match name {
+        "list_map" => tc_crow("map", 2, "xs.map(f)")
+        "list_filter" => tc_crow("filter", 2, "xs.filter(p)")
+        "list_flat_map" => tc_crow("flat_map", 2, "xs.flat_map(f)")
+        "list_fold" => tc_crow("fold", 3, "xs.fold(init, f)")
+        "list_any" => tc_crow("any", 2, "xs.any(p)")
+        "list_all" => tc_crow("all", 2, "xs.all(p)")
+        "list_find" => tc_crow("find", 2, "xs.find(p)")
+        "list_enumerate" => tc_crow("enumerate", 1, "xs.enumerate()")
+        "list_zip" => tc_crow("zip", 2, "a.zip(b)")
+        "list_skip" => tc_crow("skip", 2, "xs.skip(n)")
+        "list_slice" => tc_crow("slice", 3, "xs.slice(a, b)")
+        "list_sort" => tc_crow("sort", 1, "xs.sort()")
+        "list_sort_by" => tc_crow("sort_by", 2, "xs.sort_by(cmp)")
+        "list_concat" => tc_crow("append", 2, "a.append(b)")
+        "map_filter" => tc_crow("filter", 2, "m.filter(p)")
+        "map_map_values" => tc_crow("map_values", 2, "m.map_values(f)")
+        "map_fold" => tc_crow("fold", 3, "m.fold(init, f)")
+        "map_merge" => tc_crow("merge", 2, "a.merge(b)")
+        "list_for_each" => Some(RemovedCollectionRow { method: "for_each", arity: 2, form: "for x in xs \{ f(x) }", is_loop: true, over_map: false })
+        "map_for_each" => Some(RemovedCollectionRow { method: "for_each", arity: 2, form: "for (k, v) in m \{ f(k, v) }", is_loop: true, over_map: true })
+        _ => None
+    }
+}
+
+fn tc_removed_collection_help(row: RemovedCollectionRow) -> Str {
+    if row.is_loop { return "a loop over a collection is a `for` loop: `{row.form}`" }
+    if row.method == "append" { return "`a.append(b)` makes a new list of the elements of `a`, then those of `b` (§3.2.2)" }
+    "`{row.form}` is the method form of the call"
+}
+
+// The edit of the E0504 at entry `before` for a call of a removed collection function that
+// starts at `line`:`col`, whose text up to the first argument is `head_text` with no spaces: the
+// bare name, or the name through a module qualifier. A method row moves the first argument ahead
+// of the name; the arguments after it stay as written. A first argument that is not a primary
+// expression gets parentheses. A call over several lines or with a trailing comma is rewritten the
+// same way. Any other shape (type arguments, a keyword argument, a comment between the first two
+// arguments, a count other than the row's) gets no edit. A loop row waits for the body walk.
+fn tc_collection_fix_at(row: RemovedCollectionRow, node: Int, line: Int, col: Int, head_text: Str, before: Int) ! Diag.Report {
+    let args = node_args(node)
+    if args == -1 || sublist_length(args) != row.arity { return }
+    let mut i = 0
+    while i < row.arity {
+        if node_kind(sublist_get(args, i)) == NodeKind.NamedArg { return }
+        i = i + 1
+    }
+    if row.is_loop {
+        tc_reports.loop_fix.insert(node, LoopFixSite { entry: before, line: line, col: col, head: head_text, over_map: row.over_map })
+        if tc_reports.loop_stmt_seen.contains(node) { tc_apply_loop_fix(node) }
+        return
+    }
+    let a0 = sublist_get(args, 0)
+    let last = sublist_get(args, row.arity - 1)
+    let p0 = tc_written_operand(a0)
+    let pl = tc_written_operand(last)
+    if p0.text == "" || pl.text == "" { return }
+    let file = diag_file_for_node(node)
+    let head = tc_source_text(file, line, col, p0.line, p0.col)
+    if tc_strip_blanks(head) != head_text { return }
+    let (close_line, close_col) = tc_call_close_site(file, pl.end_line, pl.end_col)
+    if close_line == 0 { return }
+    let recv = tc_receiver_text(a0, p0.text)
+    let wrapped = recv != p0.text
+    let open = DiagFixEdit { line: line, col: col, end_line: p0.line, end_col: p0.col, text: if wrapped { "(" } else { "" } }
+    let dot = if wrapped { ").{row.method}(" } else { ".{row.method}(" }
+    let mut edits = [open]
+    if row.arity == 1 {
+        edits.push(DiagFixEdit { line: p0.end_line, col: p0.end_col, end_line: close_line, end_col: close_col, text: dot })
+        tc_attach_fix(before, "rewrite the call", edits)
+        return
+    }
+    let p1 = tc_written_operand(sublist_get(args, 1))
+    if p1.text == "" { return }
+    let between = tc_source_text(file, p0.end_line, p0.end_col, p1.line, p1.col)
+    if tc_strip_blanks(between) != "," { return }
+    // A line break after the comma is a legal one after `(`, so it stays; blanks on one line go.
+    let (join_line, join_col) = if tc_text_after_comma_breaks(between) {
+        tc_comma_end(between, p0.end_line, p0.end_col)
+    } else {
+        (p1.line, p1.col)
+    }
+    edits.push(DiagFixEdit { line: p0.end_line, col: p0.end_col, end_line: join_line, end_col: join_col, text: dot })
+    if close_line != pl.end_line || close_col != pl.end_col {
+        edits.push(DiagFixEdit { line: pl.end_line, col: pl.end_col, end_line: close_line, end_col: close_col, text: "" })
+    }
+    tc_attach_fix(before, "rewrite the call", edits)
+}
+
+// A removed `list_for_each(xs, f)` or `map_for_each(m, f)` that stands alone as a statement and
+// names its callback becomes a `for` loop. A closure literal as the callback gets no edit: its
+// parameters and body would have to move into the loop. A call whose value is used gets none either.
+fn tc_fix_collection_loop(stmt: Int) ! Diag.Report {
+    if stmt == -1 || node_kind(stmt) != NodeKind.ExprStmt { return }
+    let call = node_value(stmt)
+    tc_reports.loop_stmt_seen.insert(call, 1)
+    tc_apply_loop_fix(call)
+}
+
+fn tc_apply_loop_fix(call: Int) ! Diag.Report {
+    let site = match tc_reports.loop_fix.get(call) {
+        Some(x) => x
+        None => return
+    }
+    let args = node_args(call)
+    if args == -1 || sublist_length(args) != 2 { return }
+    let a0 = sublist_get(args, 0)
+    let a1 = sublist_get(args, 1)
+    if node_kind(a1) != NodeKind.Ident { return }
+    let p0 = tc_written_operand(a0)
+    let p1 = tc_written_operand(a1)
+    if p0.text == "" || p1.text == "" { return }
+    let file = diag_file_for_node(call)
+    let head = tc_source_text(file, site.line, site.col, p0.line, p0.col)
+    if tc_strip_blanks(head) != site.head { return }
+    let between = tc_source_text(file, p0.end_line, p0.end_col, p1.line, p1.col)
+    if tc_strip_blanks(between) != "," { return }
+    let (close_line, close_col) = tc_call_close_site(file, p1.end_line, p1.end_col)
+    if close_line == 0 { return }
+    let cb = p1.text
+    let recv = tc_receiver_text(a0, p0.text)
+    let wrapped = recv != p0.text || (!tc_text_is_one_paren(recv) && tc_has_top_level_brace(recv))
+    let (binding, call_args) = tc_loop_names(cb, site.over_map)
+    // Small edits, so an edit inside the collection or the callback stays apart from them.
+    let edits = [
+        DiagFixEdit { line: site.line, col: site.col, end_line: p0.line, end_col: p0.col, text: "for {binding} in {if wrapped { "(" } else { "" }}" },
+        DiagFixEdit { line: p0.end_line, col: p0.end_col, end_line: p1.line, end_col: p1.col, text: "{if wrapped { ")" } else { "" }} \{ " },
+        DiagFixEdit { line: p1.end_line, col: p1.end_col, end_line: close_line, end_col: close_col + 1, text: "({call_args}) }" }
+    ]
+    diag_set_fix_all_edits_at(site.entry, "rewrite the call", edits)
+}
+
+// The loop binding and the arguments of the callback call in the `for` loop that replaces a
+// removed `for_each` over a list or a map, with names that differ from the callback's.
+fn tc_loop_names(cb: Str, over_map: Bool) -> (Str, Str) {
+    if over_map {
+        let k = if cb == "k" { "key" } else { "k" }
+        let v = if cb == "v" { "val" } else { "v" }
+        return ("({k}, {v})", "{k}, {v}")
+    }
+    let x = if cb == "x" { "item" } else { "x" }
+    (x, x)
+}
+
+fn tc_loop_text(recv: Str, cb: Str, over_map: Bool) -> Str {
+    let (binding, call_args) = tc_loop_names(cb, over_map)
+    "for {binding} in {recv} \{ {cb}({call_args}) }"
+}
+
+// True when `text` has a `{` outside every bracket pair and string: a struct literal there
+// would read as the body of the loop.
+fn tc_has_top_level_brace(text: Str) -> Bool {
+    let mut depth = 0
+    let mut in_str = false
+    let mut i = 0
+    while i < text.byte_len() {
+        let c = text.byte_at(i).to_int()
+        if in_str {
+            if c == 92 { i = i + 1 } else if c == 34 { in_str = false }
+        } else if c == 34 {
+            in_str = true
+        } else if c == 40 || c == 91 {
+            depth = depth + 1
+        } else if c == 41 || c == 93 {
+            depth = depth - 1
+        } else if c == 123 && depth == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
 }
 
 // True when the text after the first comma of `between` holds a line break.
@@ -35340,41 +35696,6 @@ fn tc_comma_end(between: Str, line: Int, col: Int) -> (Int, Int) {
     let lines = between.byte_slice(0, i).split("\n")
     if lines.len() == 1 { return (line, col + i + 1) }
     (line + lines.len() - 1, lines.get(lines.len() - 1).unwrap().byte_len() + 2)
-}
-
-// The same edit for a call that starts at `line`:`col` and whose text up to the first argument is `head`
-// with no spaces: the bare name, or the name through a module qualifier.
-fn tc_list_concat_fix_at(node: Int, line: Int, col: Int, head_text: Str, before: Int) ! Diag.Report {
-    let args = node_args(node)
-    if args == -1 || sublist_length(args) != 2 { return }
-    let a0 = sublist_get(args, 0)
-    let a1 = sublist_get(args, 1)
-    if node_kind(a0) == NodeKind.NamedArg || node_kind(a1) == NodeKind.NamedArg { return }
-    let p0 = tc_written_operand(a0)
-    let p1 = tc_written_operand(a1)
-    if p0.text == "" || p1.text == "" { return }
-    let file = diag_file_for_node(node)
-    let head = tc_source_text(file, line, col, p0.line, p0.col)
-    if tc_strip_blanks(head) != head_text { return }
-    let between = tc_source_text(file, p0.end_line, p0.end_col, p1.line, p1.col)
-    if tc_strip_blanks(between) != "," { return }
-    let (close_line, close_col) = tc_call_close_site(file, p1.end_line, p1.end_col)
-    if close_line == 0 { return }
-    let recv = tc_receiver_text(a0, p0.text)
-    let wrapped = recv != p0.text
-    let open = DiagFixEdit { line: line, col: col, end_line: p0.line, end_col: p0.col, text: if wrapped { "(" } else { "" } }
-    // A line break after the comma is a legal one after `(`, so it stays; blanks on one line go.
-    let (join_line, join_col) = if tc_text_after_comma_breaks(between) {
-        tc_comma_end(between, p0.end_line, p0.end_col)
-    } else {
-        (p1.line, p1.col)
-    }
-    let join = DiagFixEdit { line: p0.end_line, col: p0.end_col, end_line: join_line, end_col: join_col, text: if wrapped { ").append(" } else { ".append(" } }
-    let mut edits = [open, join]
-    if close_line != p1.end_line || close_col != p1.end_col {
-        edits.push(DiagFixEdit { line: p1.end_line, col: p1.end_col, end_line: close_line, end_col: close_col, text: "" })
-    }
-    tc_attach_fix(before, "replace with", edits)
 }
 
 // `text` with every space, tab, carriage return and newline removed.
@@ -38095,6 +38416,7 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
 fn tc_removed_method_result(recv: Int, method: Str) -> Int {
     let k = type_kind(recv)
     if tc_removed_method_replacement(k, method) == "" { return -1 }
+    if method == "for_each" { return TYPE_VOID }
     if k == TyKind.Map { TYPE_BOOL } else { recv }
 }
 
@@ -38104,6 +38426,7 @@ fn tc_removed_method_result(recv: Int, method: Str) -> Int {
 fn tc_removed_method_replacement(k: TyKind, method: Str) -> Str {
     if k == TyKind.Map && method == "contains_key" { return "contains" }
     if k == TyKind.List && method == "chain" { return "append" }
+    if (k == TyKind.List || k == TyKind.Map) && method == "for_each" { return "for" }
     ""
 }
 
@@ -38198,6 +38521,7 @@ fn tc_report_removed_method(node: Int, recv: Int, tname: Str, method: Str, k: Ty
     if node_kind(node) != NodeKind.MethodCall { return false }
     let to = tc_removed_method_replacement(k, method)
     if to == "" { return false }
+    if method == "for_each" { return tc_report_removed_for_each(node, recv, tname, k) }
     let args = node_args(node)
     let n = if args == -1 { 0 } else { sublist_length(args) }
     let single = n == 1 && node_kind(sublist_get(args, 0)) != NodeKind.NamedArg
@@ -38235,6 +38559,64 @@ fn tc_report_removed_method(node: Int, recv: Int, tname: Str, method: Str, k: Ty
     if renames {
         tc_attach_fix(before, "replace with", [DiagFixEdit { line: line, col: col, end_line: line, end_col: col + method.byte_len(), text: to }])
     }
+    true
+}
+
+// The callback of a removed `.for_each` takes the element type of its collection (the key and the
+// value of a map), so a callback with no written param types is not also a second error.
+// True when it did, so the caller does not infer the argument again.
+fn tc_type_removed_for_each_callback(node: Int, obj_t: Int, k: TyKind) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let args = node_args(node)
+    if args == -1 || sublist_length(args) != 1 || node_kind(sublist_get(args, 0)) == NodeKind.NamedArg { return false }
+    let cb = closure_arg_at(args, 0)
+    let ent = ty_pool.get(obj_t).unwrap()
+    let params = if k == TyKind.Map { [ent.inner1, ent.inner2] } else { [ent.inner1] }
+    let want = make_fn_type(TYPE_UNKNOWN, params)
+    if node_kind(cb) == NodeKind.Closure {
+        // The method does not exist, so its callback has no shape to judge: a closure of another
+        // parameter count gets poisoned parameters, and only its body is checked.
+        let params_sl = node_params(cb)
+        let n = if params_sl == -1 { 0 } else { sublist_length(params_sl) }
+        if n == params.len() {
+            check_closure_body(cb, want)
+        } else {
+            let mut unknown: List[Int] = []
+            while unknown.len() < n { unknown.push(tc_error_recovery_tid()) }
+            check_closure_body(cb, make_fn_type(TYPE_UNKNOWN, unknown))
+            // A parameter nothing types is no second error: the method is the one.
+            let mut pi = 0
+            while pi < n {
+                tc_ud_mark_blamed(tc_lookup_node_tid(sublist_get(params_sl, pi)))
+                pi = pi + 1
+            }
+        }
+        return true
+    }
+    let got = tc_resolve(resolve_alias_tid(tc_infer_unhinted(cb)))
+    if tc_tid_kind(got) == TyKind.Fn && tc_tid_child_count(got) == params.len() + 1 { let _ = tc_unify(want, got) }
+    true
+}
+
+// E0505 for `.for_each` on a List or a Map: a loop over a collection is a `for` loop, and the
+// help shows it with the receiver and the callback as written when the source gives them.
+// No edit: the call and the loop differ in shape, so the rewrite is the user's.
+fn tc_report_removed_for_each(node: Int, recv: Int, tname: Str, k: TyKind) -> Bool ! Diag.Report {
+    let args = node_args(node)
+    let one = args != -1 && sublist_length(args) == 1 && node_kind(sublist_get(args, 0)) != NodeKind.NamedArg
+    let (line, col) = tc_removed_method_site(node, "for_each")
+    let mut recv_text = if line != 0 { tc_method_receiver_text(node, line, col) } else { "" }
+    let mut cb = "f"
+    if one {
+        let a0 = sublist_get(args, 0)
+        if node_kind(a0) == NodeKind.Ident { cb = tc_written_operand(a0).text }
+    }
+    let is_map = k == TyKind.Map
+    if recv_text == "" { recv_text = if is_map { "m" } else { "xs" } }
+    let looped = tc_loop_text(recv_text, cb, is_map)
+    let what = if is_map { "a map" } else { "a list" }
+    let help = "write `{looped}`"
+    let note = "`for_each` is not a method of {what}; a loop over {what} is a `for` loop"
+    tc_error_naming_types_noted("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.for_each` on type {tname}", node, help, [recv], [note])
     true
 }
 
@@ -42627,8 +43009,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     } else if (!defined || global) && nr_is_unimported_prelude_free_fn(fn_name) != 0 {
                         // A local or a parameter of the name binds the call, whatever std declares.
                         tc_errors.push("undefined function `{fn_name}`")
-                        if tc_removed_json_fn(fn_name).is_some() {
-                            // std.str still declares `json_escape_str`, but it is a removed form, so the
+                        if tc_removed_json_fn(fn_name).is_some() || tc_removed_collection_row(fn_name).is_some() {
+                            // std still declares these, but each is a removed form, so the
                             // error names the replacement and not the import.
                             tc_report_undefined_fn(fn_name, node, callee)
                         } else {
@@ -42651,7 +43033,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     }
                     // A local binding of the same spelling holds a value, not a declaration,
                     // so a call through it is a call through a closure and records nothing.
-                    if global || !defined {
+                    // A removed name is already its one error, so the call keeps no declaration to judge.
+                    if (global || !defined) && !tc_calls.reported.contains(node) {
                         nr_note_call_decl(node, reached)
                         // A module-level `let` holds a value as a local does, so the callee is a
                         // read of that global, and codegen calls the closure the read gives.
@@ -43449,7 +43832,7 @@ pub fn resolve_alias_tid(tid: Int) -> Int ! State {
     if tid < 0 || tid >= ty_pool.len() { return tid }
     let entry = ty_pool.get(tid).unwrap()
     // A type parameter named like an alias binds its own type: a program's `type K = List[Int]`
-    // says nothing about the `K` of `fn map_filter[K, V]`.
+    // says nothing about the `K` of `fn first_of[K, V]`.
     if entry.kind == TyKind.Typevar { return tid }
     let name = entry.name
     // The builtin's own tid has the compiler-known name too, but it is not the alias that
@@ -49431,13 +49814,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // builds (src/codegen_methods.bl:1285).
             if method == "pop" { return make_option_type(elem) }
             if method == "clear" { return TYPE_VOID }
-            if method == "for_each" {
-                let cls = closure_arg_at(args_sl, 0)
-                check_closure_param(cls, 0, elem, method, "List")
-                check_closure_ret(cls, TYPE_VOID, method, "List")
-                let _ = tc_check_callback_value("List.for_each", 1, cls, [elem], TYPE_VOID)
-                return TYPE_VOID
-            }
             if method == "take" || method == "skip" {
                 check_builtin_arg(method, 0, TYPE_INT, args_sl, "List")
                 return obj_t
@@ -50391,7 +50767,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if tc_method_resolvable_on_type(obj_k, tname, method) == 0 {
                 tc_method_calls.hard.insert(node, 1)
                 let mut first_arg_t = -1
-                if tc_removed_method_replacement(obj_k, method) != "" && node_args(node) != -1 {
+                if tc_removed_method_replacement(obj_k, method) != "" && method != "for_each" && node_args(node) != -1 {
                     let removed_args = node_args(node)
                     let mut ri = 0
                     while ri < sublist_length(removed_args) {
@@ -57112,7 +57488,7 @@ fn tc_tm_callback_args(node: Int) -> List[Int] {
 // Iterator, Option, Result, Str and Bytes rows of §3.2, §3c.1, §7.6 and §9.1.3. A fn-typed field of the same
 // name is a call through a rowless fn type, so the name alone says nothing.
 fn tc_tm_builtin_runs_callback(recv: TyKind, method: Str) -> Bool {
-    if recv == TyKind.List { return ["map", "filter", "flat_map", "fold", "for_each", "any", "all", "find", "sort_by"].contains(method) }
+    if recv == TyKind.List { return ["map", "filter", "flat_map", "fold", "any", "all", "find", "sort_by"].contains(method) }
     if recv == TyKind.Iterator { return ["map", "filter", "flat_map", "fold", "for_each", "any", "all", "find"].contains(method) }
     if recv == TyKind.Map { return ["filter", "map_values", "fold"].contains(method) }
     if recv == TyKind.Option { return method == "map" }
@@ -57547,6 +57923,7 @@ fn tc_check_dropped_value(node: Int) ! Diag.Report {
     if k == NodeKind.Block {
         // A braceless arm body is no block, so its call is not deleted: that would leave `X =>`.
         tc_fix_delete_dropped_call(tc_block_tail_stmt(node))
+        tc_fix_collection_loop(tc_block_tail_stmt(node))
         tc_check_dropped_value(tc_block_tail_stmt(node))
         return
     }
@@ -58973,6 +59350,7 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 if stmt != last_stmt || drops_tail {
                     tc_check_dropped_value(stmt)
                     tc_fix_delete_dropped_call(stmt)
+                    tc_fix_collection_loop(stmt)
                 }
                 if sk == NodeKind.Return || sk == NodeKind.Break || sk == NodeKind.Continue {
                     _found_terminal = 1
@@ -59546,7 +59924,9 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 let want_ret = tc_elem_hof_closure_ret(method)
                 let diag_before = diag_count
                 hof_arg = 0
-                if !tc_closure_param_count_fits(label, 1, hof_cls, [elem], want_ret) {
+                if method == "for_each" && type_kind(obj_t) == TyKind.List && !tc_closure_has_param_count(hof_cls, 1) {
+                    // The List method does not exist (E0505), so the shape of its callback is no error.
+                } else if !tc_closure_param_count_fits(label, 1, hof_cls, [elem], want_ret) {
                     tc_close_hof_result(node)
                 } else {
                     check_closure_body_held_by(label, hof_cls, make_fn_type(want_ret, [elem]))
@@ -62881,9 +63261,16 @@ fn tc_report_no_module_member(node: Int, q: Str, member: Str) ! Diag.Report {
             Some(row) => {
                 let before = diag_entry_count()
                 diag_error_span_label_at_notes("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{q}.{member}`", node, node_line(node), start, start + member.byte_len(), "`{q}` has no function `{member}`", row.help, row.notes)
-                if member == "list_concat" && diag_entry_count() > before {
-                    let obj = node_obj(node)
-                    tc_list_concat_fix_at(node, node_line(obj), node_col(obj), "{q}.list_concat(", before)
+                if diag_entry_count() > before {
+                    match tc_removed_collection_row(member) {
+                        Some(crow) => {
+                            // The call is the one E0504; no later check of its arguments adds an error.
+                            tc_calls.reported.insert(node, 1)
+                            let obj = node_obj(node)
+                            tc_collection_fix_at(crow, node, node_line(obj), node_col(obj), "{q}.{member}(", before)
+                        }
+                        None => {}
+                    }
                 }
                 return
             }

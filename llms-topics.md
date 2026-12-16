@@ -684,7 +684,6 @@ let s = str_from_code_point(65)         // -> Str ("A"), from std.str
 | `.any(fn(T)->Bool)` | Bool | Any match? |
 | `.all(fn(T)->Bool)` | Bool | All match? |
 | `.count()` | Int | Count elements |
-| `.for_each(fn(T)->())` | () | Apply to each element |
 | `.flat_map(fn(T)->List[U])` | List[U] | Map then flatten (eager) |
 | `.zip(other)` | List[(T,U)] | Pair elements (eager, list of tuples) |
 | `.enumerate()` | List[(Int,T)] | Index each element (eager, list of tuples) |
@@ -1402,8 +1401,6 @@ A scoped value must reach exactly one `with`. W0611 `ScopedValueEnteredTwice` wa
 | Module | Functions |
 |--------|-----------|
 | `std.str` | `str_split`, `str_join`, `str_replace`, `str_lines`, `str_trim`, `str_to_upper`, `str_to_lower`, `json_escape_str` |
-| `std.list` | `list_map[T,U]`, `list_filter[T]`, `list_fold[T,U]`, `list_any[T]`, `list_all[T]`, `list_for_each[T]`, `list_slice[T]` |
-| `std.map` | `map_for_each[K: Hash,V]`, `map_filter[K: Hash,V]`, `map_fold[K: Hash,V,U]`, `map_map_values[K: Hash,V,U]`, `map_merge[K: Hash,V]` |
 | `std.num` | `parse_int`, `parse_float`, `int_to_str`, `float_to_str` |
 | `std.sb` | StringBuilder extensions |
 | `std.bytes` | Bytes type operations |
