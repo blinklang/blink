@@ -28,6 +28,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A closure that captures an arena value is checked after an inner block that shadows the name (section 5.2).** With `let data = [1, 2, 3]` in `with arena { }`, a closure that held `if c { let data = [9] }` and then read the outer `data` passed `blink check` when it left the block. It is now error E0700 ArenaValueEscapes.
 - **A `std.args`, `std.http_types` or `std.toml` function that returns a changed copy leaves its argument as it was.** `add_command` added the command to the parser it was given too, and `request_with_header` added the header to the request it was given.
+- **A comment between the links of a method chain no longer hangs the compiler.** A comment on the line before a `.method()` continuation line made `blink check`, `blink build` and `blink fmt` run without end. The chain now parses, and `blink fmt` writes one link per line and keeps each comment beside its link.
 
 ## Breaking Changes (v0.64.0)
 
