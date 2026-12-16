@@ -1,0 +1,144 @@
+// A call of a method that declares `mut self` needs a root that is `let mut`, a `mut` binder or
+// a `mut` parameter (sections/03_types.md §3.2.2 and §3.6). Each row is one program through
+// `blink check`; a row counts the E0610 records in the output.
+
+import compile_test_helpers
+
+fn prelude() -> Str {
+    #"type Box { items: List[Int] }
+type Outer { inner: Box }
+type Pack { xs: List[Int], sb: StringBuilder }
+type Cells = List[Int]
+trait Push { fn push(mut self, x: Int) }
+impl Push for Box { fn push(mut self, x: Int) { self.items.push(x) } }
+trait Grow {
+    fn add(mut self, x: Int)
+    fn peek(self) -> Int
+}
+impl Grow for Box {
+    fn add(mut self, x: Int) { self.items.push(x) }
+    fn peek(self) -> Int { self.items.len() }
+}
+type Quiet { n: Int }
+trait Plain {
+    fn push(self, x: Int) -> Int
+    fn write(self, x: Int) -> Int
+}
+impl Plain for Quiet {
+    fn push(self, x: Int) -> Int { x }
+    fn write(self, x: Int) -> Int { x }
+}
+fn tmp_list() -> List[Int] { [1] }
+let mut shared: List[Int] = []
+let frozen: List[Int] = []
+"#
+}
+
+fn e0610_in(body: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = "{prelude()}{body}\nfn main() \{\}\n"
+    let out = compile_test_helpers.check_via_cli(src, tag)
+    compile_test_helpers.expect_no_ice(out, tag)
+    let n = compile_test_helpers.count_of(out, "\"code\":\"E0610\"")
+    let errors = compile_test_helpers.count_of(out, "\"severity\":\"error\"")
+    assert(errors == n, "FAIL: {tag} has an error that is not E0610:\n{out}")
+    n
+}
+
+fn one(label: Str, body: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let n = e0610_in(body, "mutroot_{label}")
+    assert(n == 1, "FAIL: {label} wanted one E0610, got {n}")
+}
+
+fn none(label: Str, body: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let n = e0610_in(body, "mutroot_{label}")
+    assert(n == 0, "FAIL: {label} wanted no E0610, got {n}")
+}
+
+test "a plain parameter is no root for a collection method" {
+    one("param_list", "fn f(xs: List[Int]) \{ xs.push(1) \}")
+    one("param_map", "fn f(m: Map[Str, Int]) \{ m.insert(\"a\", 1) \}")
+    one("param_set", "fn f(s: Set[Int]) \{ s.insert(1) \}")
+    one("param_sb", "fn f(sb: StringBuilder) \{ sb.write(\"a\") \}")
+    one("param_sb_clear", "fn f(sb: StringBuilder) \{ sb.clear() \}")
+    one("param_bytes", "fn f(b: Bytes) \{ b.push(1) \}")
+    one("param_alias", "fn f(xs: Cells) \{ xs.push(1) \}")
+}
+
+test "a mut parameter is a root" {
+    none("mut_param_list", "fn f(mut xs: List[Int]) \{ xs.push(1) \}")
+    none("mut_param_sb", "fn f(mut sb: StringBuilder) \{ sb.write(\"a\") \}")
+    none("mut_param_bytes", "fn f(mut b: Bytes) \{ b.push(1) \}")
+    none("mut_param_user", "fn f(mut b: Box) \{ b.add(1) \}")
+}
+
+test "a user mut self method needs a mut root" {
+    one("user_plain_param", "fn f(b: Box) \{ b.add(1) \}")
+    one("user_plain_let", "fn f() \{\n    let b = Box \{ items: [] \}\n    b.add(1)\n\}")
+    none("user_mut_let", "fn f() \{\n    let mut b = Box \{ items: [] \}\n    b.add(1)\n\}")
+    one("user_trait_method", "fn f(b: Box) \{ b.push(1) \}")
+}
+
+test "a trait bound method that declares mut self needs a mut root" {
+    one("bound_plain", "fn f[T: Push](t: T) \{ t.push(1) \}")
+    none("bound_mut", "fn f[T: Push](mut t: T) \{ t.push(1) \}")
+}
+
+test "a field path starts at its first name" {
+    one("path1_param", "fn f(b: Box) \{ b.items.push(1) \}")
+    one("path2_param", "fn f(o: Outer) \{ o.inner.items.push(1) \}")
+    one("path1_let", "fn f() \{\n    let b = Box \{ items: [] \}\n    b.items.push(1)\n\}")
+    none("path2_mut_param", "fn f(mut o: Outer) \{ o.inner.items.push(1) \}")
+    none("path1_mut_let", "fn f() \{\n    let mut b = Box \{ items: [] \}\n    b.items.push(1)\n\}")
+    one("path_sb", "fn f(p: Pack) \{ p.sb.write(\"a\") \}")
+}
+
+test "self is a root like any parameter" {
+    one("self_plain", "trait Gr \{ fn grow(self) \}\nimpl Gr for Box \{ fn grow(self) \{ self.items.push(1) \} \}")
+    none("self_mut", "trait Gr \{ fn grow(mut self) \}\nimpl Gr for Box \{ fn grow(mut self) \{ self.items.push(1) \} \}")
+}
+
+test "a closure parameter is a root" {
+    one("closure_param", "fn f() \{\n    let g = fn(xs: List[Int]) \{ xs.push(1) \}\n    let mut a: List[Int] = []\n    g(a)\n\}")
+    none("closure_mut_param", "fn f() \{\n    let g = fn(mut xs: List[Int]) \{ xs.push(1) \}\n    let mut a: List[Int] = []\n    g(a)\n\}")
+}
+
+test "a binder that is not mut is no root" {
+    one("for_binder", "fn f(rows: List[List[Int]]) \{\n    for r in rows \{ r.push(1) \}\n\}")
+    none("for_mut_binder", "fn f(rows: List[List[Int]]) \{\n    for mut r in rows \{ r.push(1) \}\n\}")
+    one("match_binder", "fn f(o: List[Int]?) \{\n    match o \{\n        Some(xs) => \{ xs.push(1) \}\n        None => \{\}\n    \}\n\}")
+    none("match_mut_binder", "fn f(o: List[Int]?) \{\n    match o \{\n        Some(mut xs) => \{ xs.push(1) \}\n        None => \{\}\n    \}\n\}")
+    one("tuple_binder", "fn f(p: (List[Int], Int)) \{\n    let (xs, n) = p\n    xs.push(n)\n\}")
+}
+
+test "a module level let is a root only when it is mut" {
+    one("global_plain", "fn f() \{ frozen.push(1) \}")
+    none("global_mut", "fn f() \{ shared.push(1) \}")
+}
+
+test "a temporary is no root" {
+    none("tmp_call", "fn f() \{ tmp_list().push(1) \}")
+    none("tmp_literal", "fn f() \{ [1].push(2) \}")
+}
+
+test "a method that takes a plain self needs no mut" {
+    none("quiet_push", "fn f(q: Quiet) -> Int \{ q.push(1) \}")
+    none("quiet_write", "fn f(q: Quiet) -> Int \{ q.write(1) \}")
+}
+
+test "a call in an interpolation hole and in a capturing closure is judged" {
+    one("hole", "fn f(xs: List[Int]) -> Str \{ \"\{xs.remove(0)\}\" \}")
+    one("capture", "fn f(xs: List[Int]) \{\n    let g = fn() \{ xs.push(1) \}\n    g()\n\}")
+    none("capture_mut", "fn f(mut xs: List[Int]) \{\n    let g = fn() \{ xs.push(1) \}\n    g()\n\}")
+}
+
+test "a function type carries no mut" {
+    none("fn_type_erased", "fn grow(mut xs: List[Int]) \{ xs.push(1) \}\nfn run(g: fn(List[Int])) \{\}\nfn f() \{ run(grow) \}")
+}
+
+test "one error per call in a generic function with two instances" {
+    one("generic_instances", "fn f[T](xs: List[T], x: T) \{ xs.push(x) \}\nfn g() \{\n    let mut a: List[Int] = []\n    let mut b: List[Str] = []\n    f(a, 1)\n    f(b, \"s\")\n\}")
+}
+
+test "one error per call for a receiver the late replay judges" {
+    one("late_replay", "fn f(rows: List[List[Int]]) \{\n    rows.map(fn(r) \{ r.push(1) \})\n\}")
+}

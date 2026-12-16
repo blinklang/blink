@@ -132,7 +132,7 @@ let val = maybe_val ?? "default"  // unwrap Option with default
 
 // Traits
 impl Display for Point {
-    fn fmt(self, sb: StringBuilder) { sb.write("({self.x}, {self.y})") }
+    fn fmt(self, mut sb: StringBuilder) { sb.write("({self.x}, {self.y})") }
 }
 let s = Point { x: 1, y: 2 }.display()   // "(1, 2)" — display() is synthesized from fmt
 
@@ -188,7 +188,8 @@ test "addition works" {
 - **A method that takes `self` is called on a value, not through its type.** `Int.abs(-3)`, `Str.len(s)` and `let f = Str.len` are `E0567 MethodThroughTypeName`: "`abs` is a method of `Int`, not a function of the type". Write `(-3).abs()` or `s.len()`, or name the trait: `Clone.clone(x)`. A type-scoped function with no `self` (`Duration.ms(5)`) is still called through the type.
 - **An integer literal must fit the type it takes, else `E0318 IntLiteralOutOfRange`** (`300` does not fit in `U8`). A literal with no expected type is `Int`. `-128` is one literal, so `let b: I8 = -128` is valid; under an unsigned type every negative literal is `E0318`.
 - **A statement that drops the result of `append`, `slice`, `reverse`, `sort`, `sort_by` (List) or `union` (Set) warns `W0606 DiscardedCollectionCopy`:** they return a new value and do not mutate.
-- **A write through a name that is not `mut` is `E0610`.** This covers `=`, `op=` and a mutating method (`push`, `pop`, `set`, `clear`, `insert`, `remove`) on a plain `let` or on a pattern binder. Use `let mut x`, or `mut` before the binder: `Some(mut ys) => ys.push(1)`.
+- **A write through a name that is not `mut` is `E0610`.** This covers `=`, `op=` and a call of a method that declares `mut self` (`push`, `pop`, `set`, `clear`, `insert`, `remove`, `StringBuilder.write`, the `Bytes` writers, and your own `mut self` methods). The root is the first name of the path: `s.xs.push(3)` needs `s` to be `mut`. A parameter, `self` and a closure parameter are roots too: write `fn add(mut xs: List[Int])`. Use `let mut x`, or `mut` before the binder: `Some(mut ys) => ys.push(1)`. A path from a call or a literal needs nothing, and `Ptr.write` takes a plain `self`. `blink fix` inserts the `mut`.
+- **An impl may drop a `mut` of its trait, never add one: `E0614 ImplAddsMut`.** `impl Display` writes `fn fmt(self, mut sb: StringBuilder)`.
 - **A parameter is never assigned.** `c.at = 5` or `self.n += 1` on a parameter is `E0612 ParamAssign`, with or without `mut`: the write changes only this function's copy. Copy it with `let mut a = a` at the top of the body, or return a new value. `blink fix` inserts that line, except for a write to `self` and a write in `Scoped.enter()`, which get help only. W0603 does not fire on that line. E0612 is an error, not a warning.
 - **The left side of `=` or `op=` must be a place: a `let mut` name, or a field path from one.** Anything else is `E0611 NotAPlace`, with no fix: a call (`mk() = c`), a literal, an operator result (`a + b = 3`), and a path that starts in a tuple or struct literal (`(a, 2).0 = 5`). `mk() += 1` is one error. A name in parentheses, `(a) = 3`, is a place.
 - **Blink has no destructuring assignment.** `(a, b) = (b, a)` is `E0611`. `let (a, b) = (b, a)` is valid, but it declares two new names and swaps nothing. To swap, use a temporary: `let t = a`, then `a = b`, then `b = t`.
@@ -506,13 +507,13 @@ impl BlockHandler for Transaction {
 
 ## Display Trait
 
-`Display` (from `std.traits`) is the canonical "make my type printable" trait. You implement **one** method — `fn fmt(self, sb: StringBuilder)` — rendering your value into the given `StringBuilder`. The compiler synthesizes a sealed `fn display(self) -> Str` for every impl (it allocates a fresh `StringBuilder`, calls your `fmt`, and returns the result), so you never write `display()` yourself.
+`Display` (from `std.traits`) is the canonical "make my type printable" trait. You implement **one** method — `fn fmt(self, mut sb: StringBuilder)` — rendering your value into the given `StringBuilder`. The compiler synthesizes a sealed `fn display(self) -> Str` for every impl (it allocates a fresh `StringBuilder`, calls your `fmt`, and returns the result), so you never write `display()` yourself.
 
 ```blink
 import std.traits
 
 impl Display for Point {
-    fn fmt(self, sb: StringBuilder) {
+    fn fmt(self, mut sb: StringBuilder) {
         sb.write("({self.x}, {self.y})")
     }
 }

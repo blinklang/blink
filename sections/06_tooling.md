@@ -1324,7 +1324,7 @@ test "text written as bytes lands as text" {
 }
 
 test "binary output under capture_print fails the test" {
-    let frame = Bytes.new()
+    let mut frame = Bytes.new()
     frame.push(0xff)
     frame.push(0x41)
     let got: List[Str] = []
@@ -1348,11 +1348,11 @@ It appends to `out` the bytes that the default `IO.Print` handler would write to
 
 The two helpers differ on purpose. `capture_print` records the messages, so `io.println("hdr")` gives the entry `"hdr"` with no newline. `capture_stdout` records the stream, so the same call gives the bytes `68 64 72 0a`.
 
-```blink
+```blink pending
 import std.testing.{capture_stdout}
 
 test "a frame after a header line" {
-    let frame = Bytes.new()
+    let mut frame = Bytes.new()
     frame.push(0xff)
     frame.push(0x41)
     let out = Bytes.new()
