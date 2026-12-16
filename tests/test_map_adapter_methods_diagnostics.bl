@@ -1,0 +1,125 @@
+// What the compiler says about a call of Map.filter, Map.map_values, Map.fold or Map.merge:
+// the discarded-copy warning, the effect row of the callback, an ambiguous user method, and
+// the checks of the callback's parameters and result (sections/03_types.md, *Map adapters*).
+
+import compile_test_helpers
+
+fn check(body: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    compile_test_helpers.check_via_cli(body, "_test_map_adapters_{tag}")
+}
+
+fn prelude() -> Str {
+    "fn sample() -> Map[Str, Int] \{\n    let mut m: Map[Str, Int] = Map()\n    m.insert(\"a\", 1)\n    m\n}\n"
+}
+
+test "a discarded filter draws the discarded-copy warning" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    m.filter(fn(k, v) \{ v > 0 })\n}\n", "w_filter")
+    compile_test_helpers.expect_warning(out, "DiscardedCollectionCopy", "m.filter(..) as a statement")
+}
+
+test "a discarded merge draws the discarded-copy warning" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    m.merge(m)\n}\n", "w_merge")
+    compile_test_helpers.expect_warning(out, "DiscardedCollectionCopy", "m.merge(m) as a statement")
+}
+
+test "a discarded map_values draws no discarded-copy warning" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    m.map_values(fn(k, v) \{ v + 1 })\n}\n", "w_map_values")
+    assert_eq(compile_test_helpers.count_of(out, "DiscardedCollectionCopy"), 0)
+    compile_test_helpers.expect_compiles_clean(out, "no error in the program")
+}
+
+test "a discarded fold draws no discarded-copy warning" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    m.fold(0, fn(acc, k, v) \{ acc + v })\n}\n", "w_fold")
+    assert_eq(compile_test_helpers.count_of(out, "DiscardedCollectionCopy"), 0)
+    compile_test_helpers.expect_compiles_clean(out, "no error in the program")
+}
+
+test "a result bound with let draws no discarded-copy warning" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _a = m.filter(fn(k, v) \{ v > 0 })\n    let _b = m.merge(m)\n}\n", "w_bound")
+    assert_eq(compile_test_helpers.count_of(out, "DiscardedCollectionCopy"), 0)
+    compile_test_helpers.expect_compiles_clean(out, "no error in the program")
+}
+
+test "a callback that prints is refused in a caller without the effect" {
+    let out = check("{prelude()}fn show(m: Map[Str, Int]) -> Map[Str, Int] \{\n    m.filter(fn(k, v) \{\n        io.println(k)\n        true\n    })\n}\nfn main() ! IO.Print \{\n    let _r = show(sample())\n}\n", "eff_missing")
+    compile_test_helpers.expect_error(out, "UndeclaredEffect", "the caller of filter lacks IO.Print")
+}
+
+test "a callback that prints is accepted in a caller that declares the effect" {
+    let out = check("{prelude()}fn show(m: Map[Str, Int]) -> Map[Str, Int] ! IO.Print \{\n    m.filter(fn(k, v) \{\n        io.println(k)\n        true\n    })\n}\nfn main() ! IO.Print \{\n    let _r = show(sample())\n}\n", "eff_declared")
+    assert_eq(compile_test_helpers.count_of(out, "UndeclaredEffect"), 0)
+    compile_test_helpers.expect_compiles_clean(out, "no error in the program")
+}
+
+test "a fold callback that prints is refused in a caller without the effect" {
+    let out = check("{prelude()}fn total(m: Map[Str, Int]) -> Int \{\n    m.fold(0, fn(acc, k, v) \{\n        io.println(k)\n        acc + v\n    })\n}\nfn main() ! IO.Print \{\n    let _r = total(sample())\n}\n", "eff_fold")
+    compile_test_helpers.expect_error(out, "UndeclaredEffect", "the caller of fold lacks IO.Print")
+}
+
+test "a map_values callback that prints is refused in a caller without the effect" {
+    let out = check("{prelude()}fn bump(m: Map[Str, Int]) -> Map[Str, Int] \{\n    m.map_values(fn(k, v) \{\n        io.println(k)\n        v + 1\n    })\n}\nfn main() ! IO.Print \{\n    let _r = bump(sample())\n}\n", "eff_map_values")
+    compile_test_helpers.expect_error(out, "UndeclaredEffect", "the caller of map_values lacks IO.Print")
+}
+
+test "a pure callback is accepted in a pure function" {
+    let out = check("{prelude()}fn keep(m: Map[Str, Int]) -> Map[Str, Int] \{\n    m.filter(fn(k, v) \{ v > 0 })\n}\nfn main() \{\n    let _r = keep(sample())\n}\n", "eff_pure")
+    assert_eq(compile_test_helpers.count_of(out, "UndeclaredEffect"), 0)
+    compile_test_helpers.expect_compiles_clean(out, "no error in the program")
+    compile_test_helpers.expect_compiles_clean(out, "a pure filter in a pure function")
+}
+
+test "a user method named fold on Map makes the call ambiguous" {
+    let src = "trait Folder \{ fn fold(self) -> Int }\nimpl[K, V] Folder for Map[K, V] \{ fn fold(_self) -> Int \{ 99 } }\nfn main() \{\n    let m: Map[Str, Int] = Map()\n    let n = m.fold()\n    io.println(\"\{n}\")\n}\n"
+    compile_test_helpers.expect_compile_error(src, "map_adapter_user_fold_ambiguous", "E0522")
+}
+
+test "a user method named filter on Map makes the call ambiguous" {
+    let src = "trait Filterer \{ fn filter(self) -> Int }\nimpl[K, V] Filterer for Map[K, V] \{ fn filter(_self) -> Int \{ 99 } }\nfn main() \{\n    let m: Map[Str, Int] = Map()\n    let n = m.filter()\n    io.println(\"\{n}\")\n}\n"
+    compile_test_helpers.expect_compile_error(src, "map_adapter_user_filter_ambiguous", "E0522")
+}
+
+test "a user method on Map with another name is not ambiguous" {
+    let src = "trait Sizer \{ fn measure(self) -> Int }\nimpl[K, V] Sizer for Map[K, V] \{ fn measure(_self) -> Int \{ 7 } }\nfn main() \{\n    let m: Map[Str, Int] = Map()\n    let n = m.measure()\n    io.println(\"\{n}\")\n}\n"
+    compile_test_helpers.expect_no_error(src, "map_adapter_user_measure_ok", "E0522")
+}
+
+test "a filter predicate with the wrong parameter count is refused" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _r = m.filter(fn(k) \{ true })\n}\n", "bad_count")
+    compile_test_helpers.expect_contains(out, "error", "a one-parameter predicate is an error")
+}
+
+test "a filter predicate that does not return Bool is refused" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _r = m.filter(fn(k, v) \{ v + 1 })\n}\n", "bad_ret")
+    compile_test_helpers.expect_contains(out, "error", "an Int predicate is an error")
+}
+
+test "a closure parameter annotation that does not match the key is refused" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _r = m.filter(fn(k: Int, v: Int) \{ true })\n}\n", "bad_key_ann")
+    compile_test_helpers.expect_contains(out, "closure parameter 1 `k`: declared type Str but written Int", "the key type")
+}
+
+test "a merge argument of another Map type is refused" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let other: Map[Int, Int] = Map()\n    let _r = m.merge(other)\n}\n", "bad_merge_arg")
+    compile_test_helpers.expect_contains(out, "error", "a Map[Int, Int] argument is an error")
+}
+
+test "a fold with the wrong argument count reports the arity of Map.fold" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _r = m.fold(0)\n}\n", "bad_fold_arity")
+    compile_test_helpers.expect_contains(out, "`Map.fold` expects 2 argument(s), got 1", "the arity report")
+}
+
+test "a named function is accepted as the filter predicate" {
+    let out = check("{prelude()}fn big(k: Str, v: Int) -> Bool \{ v > 0 }\nfn main() \{\n    let m = sample()\n    let r = m.filter(big)\n    io.println(\"\{r.len()}\")\n}\n", "named_filter")
+    compile_test_helpers.expect_compiles_clean(out, "a named fn as the predicate")
+}
+
+test "a named generic function is accepted as the map_values callback" {
+    let out = check("{prelude()}fn keep[K, V](k: K, v: V) -> V \{ v }\nfn main() \{\n    let m = sample()\n    let r = m.map_values(keep)\n    io.println(\"\{r.len()}\")\n}\n", "named_generic")
+    compile_test_helpers.expect_compiles_clean(out, "a named generic fn as the callback")
+}
+
+test "a fold callback that writes a wrong key type with an empty seed gives one error" {
+    let out = check("{prelude()}fn main() \{\n    let m = sample()\n    let _r = m.fold([], fn(a: List[Str], k: Int, v) \{ a })\n}\n", "fold_wrong_key_empty_seed")
+    assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+    assert_eq(compile_test_helpers.count_of(out, "closure parameter 2 `k`: declared type Str but written Int"), 1)
+}

@@ -131,7 +131,8 @@ but it does not check the type of the argument.
 
 | method | args | reads |
 |---|---|---|
-| `Map.get`, `Map.contains`, `Map.remove` | 1 | typed |
+| `Map.get`, `Map.contains`, `Map.remove`, `Map.filter`, `Map.map_values`, `Map.merge` | 1 | typed |
+| `Map.fold` | 2 | typed |
 | `Map.insert` | 2 | typed |
 | `Map.len`, `Map.clear`, `Map.is_empty`, `Map.keys`, `Map.values`, `Map.entries` | 0 | none |
 | `Set.contains`, `Set.insert`, `Set.remove`, `Set.union` | 1 | typed |

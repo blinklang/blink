@@ -12,6 +12,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## What's New (v0.65.0)
 
+- **`Map` has the methods `filter`, `map_values`, `fold` and `merge` (section 3.2).** `m.filter(fn(k, v) { v > 0 })` gives a new map of the entries the predicate accepts. `m.map_values(fn(k, v) { ... })` gives a new map with the same keys. `m.fold(init, fn(acc, k, v) { ... })` reduces the entries to one value. `a.merge(b)` gives a new map where the value of `b` wins for a key in both, and a `Map` value is replaced, not merged. Each walks the map when it is called, and the receiver does not change. The effect row of the call is the row of the callback. A call of `filter` or `merge` whose result is dropped is warning W0606. `map_filter`, `map_map_values`, `map_fold` and `map_merge` stay.
 - **`*` is the marker that starts the keyword parameters (section 2.13).** `fn move(a: Int, *, to: Int = 0)` takes `a` by place and `to` by label, in a fn, a closure, a trait method and an impl method. The formatter, `blink doc`, `blink query` and the language server print `*,`. A `*` with no keyword parameter after it, a `*` with no comma after it, a second marker, and `*args` or `**kw` are each one error, and a call `f(1, name = 2)` is one error that `blink fix` repairs to `name: 2`. E0529 now names the keyword parameters, in the singular or plural, and gives no fix.
 
 ## Breaking Changes (v0.64.0)

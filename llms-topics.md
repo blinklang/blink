@@ -748,6 +748,10 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.values()` | List[V] | All values |
 | `.entries()` | List[(K,V)] | All (key, value) pairs, in the order `for (k, v) in m` gives |
 | `.clear()` | () | Remove all entries (mutates) |
+| `.filter(pred)` | Map[K,V] | New map of the entries where `pred(k, v)` is true; the receiver is unchanged |
+| `.map_values(f)` | Map[K,U] | New map with the same keys; each value is `f(k, v)` |
+| `.fold(init, f)` | U | `f(acc, k, v)` for each entry in iteration order, from `init` |
+| `.merge(other)` | Map[K,V] | New map; `other`'s value wins for a key in both. Shallow: a `Map` value is replaced |
 
 ## Set[T] Methods
 

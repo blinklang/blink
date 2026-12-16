@@ -705,6 +705,13 @@ fn tc_is_sealed_list_hof(method: Str) -> Int {
     0
 }
 
+// The sealed built-in Map adapters (sections/03_types.md, *Map adapters*), which count as one
+// ambiguity owner as the List ones do.
+fn tc_is_sealed_map_adapter(method: Str) -> Int {
+    if method == "fold" || method == "filter" || method == "map_values" || method == "merge" { return 1 }
+    0
+}
+
 // Eager List adapters are typed by the List dispatch block below, not the sealed
 // HOF table above. tc_stdlib_route reads this row for typecheck, mono and cg_call.
 fn tc_is_list_generic_adapter(method: Str) -> Int {
@@ -716,7 +723,9 @@ fn tc_is_list_generic_adapter(method: Str) -> Int {
 // The std.map generic a Map method stands for, or "". tc_stdlib_route reads this row for
 // typecheck, mono and cg_call.
 fn tc_map_generic_adapter(kind: TyKind, method: Str) -> Str {
-    if kind == TyKind.Map && method == "entries" { return "map_entries" }
+    if kind == TyKind.Map && (method == "entries" || method == "filter" || method == "map_values" || method == "fold" || method == "merge") {
+        return "map_{method}"
+    }
     ""
 }
 
@@ -5447,6 +5456,26 @@ fn tc_with_impl_binder_keys(binds: Map[Str, Int], sig: Int, impl_binds: Map[Str,
         }
     }
     out
+}
+
+// A call of generic `sig` whose first parameter is the receiver, which has given `binds`:
+// the call's own arguments are read against them, the method's own bounds are judged, and each
+// closure argument is seeded again once every argument has been read. A type parameter the
+// arguments leave open (a closure's stamp that does not write it) takes the receiver's bind.
+fn tc_call_receiver_generic(label: Str, sig: Int, node: Int, args_sl: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if node_type_params(node) != -1 { return tc_call_with_type_args(label, sig, node, 1, binds) }
+    let mut tids = check_arg_shapes_with_binds(label, sig, args_sl, 1, node, binds)
+    let fs = fnsig_pool.get(sig).unwrap()
+    if tc_decl_has_own_type_params(fs.decl) != 0 {
+        let mut own_binds = tc_check_method_own_bounds(sig, args_sl, tids, binds, node)
+        for (k, v) in binds {
+            let held = own_binds.get(k) ?? -1
+            if held < 0 || tc_tid_is_no_info(held) != 0 || tc_is_unbound_metavar(tc_resolve(held)) != 0 { own_binds.insert(k, v) }
+        }
+        tids = tc_seed_closure_args_with_binds(sig, args_sl, tids, 1, own_binds)
+        return substitute_typevar_tid(tc_instantiate_generic_call(sig, args_sl, tids, node, 1, binds), binds)
+    }
+    substitute_typevar_tid(fs.ret, binds)
 }
 
 // Check the bounds a method declares on its own binders at a dotted call (E0306), and give the
@@ -15129,12 +15158,16 @@ fn tc_seed_closure_expected_fn(arg0: Int, expected: Int) ! TypeCheck.Resolve, Ty
     // what a return the declaration leaves open is: a generic formal's `-> U` then unifies with
     // the slot, and the body walk that binds it solves U, as it does for a slot a list literal
     // captured.
-    let mut published = seed
+    // A position the closure writes and the declaration leaves open (a generic formal's
+    // masked slot) is the closure's own: the seed must carry it, because a seed with
+    // the position open and a re-mint with the position written each refine nothing of the
+    // other, and the re-mint then drops the declared positions.
+    let mut published = tc_seed_with_written_positions(a, seed)
     if node_type_ann(a) == -1 {
         tc_calls.under_fn_type.insert(a, 1)
         let want_ret = tc_fn_tid_ret(seed)
         if tc_tid_is_no_info(want_ret) != 0 {
-            published = make_fn_type(tc_closure_ret_slot(a), tc_fn_tid_param_hints(seed))
+            published = make_fn_type(tc_closure_ret_slot(a), tc_fn_tid_param_hints(published))
         } else {
             let old_ret = tc_fn_tid_ret(tc_lookup_node_tid(a))
             if old_ret >= 0 && old_ret != TYPE_UNKNOWN && tc_tid_kind(old_ret) == TyKind.Unknown {
@@ -15146,6 +15179,42 @@ fn tc_seed_closure_expected_fn(arg0: Int, expected: Int) ! TypeCheck.Resolve, Ty
     // the parameters the body pinned, which the masked seed leaves open.
     if tc_fn_tid_more_specific(tc_lookup_node_tid(a), published) != 0 { return }
     tc_publish_node_tid(a, published)
+}
+
+// `seed` with each open position that closure `cls` writes (a parameter annotation, a
+// `-> R`) filled in with what it wrote. Only a position the seed leaves with no type is
+// filled; one that holds a type with an open part (`List[?a]`) is left to tc_fn_tid_more_specific.
+fn tc_seed_with_written_positions(cls: Int, seed: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+    let hints = tc_fn_tid_param_hints(seed)
+    let mut params: List[Int] = []
+    let params_sl = node_params(cls)
+    let mut changed = false
+    let mut i = 0
+    while i < hints.len() {
+        let mut t = hints.get(i).unwrap()
+        if params_sl != -1 && i < sublist_length(params_sl) && tc_tid_is_no_info(t) != 0 {
+            let p = sublist_get(params_sl, i)
+            if node_type_ann(p) != -1 || node_type_name(p) != "" {
+                let written = resolve_param_type(p)
+                if tc_tid_is_no_info(written) == 0 {
+                    t = written
+                    changed = true
+                }
+            }
+        }
+        params.push(t)
+        i = i + 1
+    }
+    let mut ret = tc_fn_tid_ret(seed)
+    if node_type_ann(cls) != -1 && tc_tid_is_no_info(ret) != 0 {
+        let written_ret = tc_closure_declared_ret(cls)
+        if tc_tid_is_no_info(written_ret) == 0 {
+            ret = written_ret
+            changed = true
+        }
+    }
+    if !changed { return seed }
+    make_fn_type_with_row(ret, params, ty_pool.get(tc_tid_resolved(seed)).unwrap().row)
 }
 
 // A closure may spell a position the context has already declared. Two types for one position
@@ -34984,8 +35053,8 @@ fn is_builtin_method(name: Str) -> Int {
     0
 }
 
-// The Map method surface, sections/03_types.md "The MapOps Trait": the nine MapOps methods,
-// plus len and is_empty from Sized and contains from Contains. One of the nine,
+// The Map method surface, sections/03_types.md "The MapOps Trait": the twelve MapOps methods,
+// plus len and is_empty from Sized and contains from Contains. One of the twelve,
 // get_or_default, is not callable yet, and it stays listed here: this answers what the SPEC
 // gives a Map, which is what the discarded-copy rule is drawn by.
 fn tc_map_surface_has(name: Str) -> Int {
@@ -34993,6 +35062,7 @@ fn tc_map_surface_has(name: Str) -> Int {
     if name == "entries" || name == "get_or_default" { return 1 }
     if name == "insert" || name == "remove" { return 1 }
     if name == "clear" { return 1 }
+    if name == "filter" || name == "map_values" || name == "fold" || name == "merge" { return 1 }
     if name == "len" || name == "is_empty" || name == "contains" { return 1 }
     0
 }
@@ -47770,6 +47840,9 @@ fn tc_check_list_elem_compat(elem: Int, elem_t: Int, idx: Int, first: Int, first
 // disagrees with means these are DIFFERENT signatures (e.g. the same closure node re-minted under
 // another mono T) — not a refinement — so the answer is 0 and the fresh mint stands.
 //
+// Two positions are the same when they name one type once the metavariables inside them are
+// followed: `List[?a]` with `?a` solved to Str equals the `List[Str]` a closure wrote.
+//
 // `pub` FOR THE TEST ONLY — same precedent as make_fn_type: the sole live caller is infer_type's
 // Closure arm, and the test pins the positional refinement rule directly.
 pub fn tc_fn_tid_more_specific(existing0: Int, fresh0: Int) -> Int ! State {
@@ -47788,12 +47861,12 @@ pub fn tc_fn_tid_more_specific(existing0: Int, fresh0: Int) -> Int ! State {
     // The return refines only when fresh defaulted to VOID (omitted arrow) AND existing supplies
     // a real return. An existing UNKNOWN is LESS specific than a concrete VOID, so it must not win
     // — that would keep a divergence-cell UNKNOWN where the honest VOID default was available.
-    if fr != er && (fr != TYPE_VOID || tc_tid_is_no_info(er) != 0) { return 0 }
+    if fr != er && !tc_tid_same_type(fr, er) && (fr != TYPE_VOID || tc_tid_is_no_info(er) != 0) { return 0 }
     let mut i = 0
     while i < fe.params_count {
         let fp = tc_resolve(ty_param_list.get(fe.params_start + i).unwrap())
         let ep = tc_resolve(ty_param_list.get(ee.params_start + i).unwrap())
-        if fp != ep && tc_tid_is_no_info(fp) == 0 { return 0 }
+        if fp != ep && !tc_tid_same_type(fp, ep) && tc_tid_is_no_info(fp) == 0 { return 0 }
         i = i + 1
     }
     1
@@ -49125,16 +49198,17 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // shadowing fold/map/... must not first be counted as the sealed one. Mirrors the
         // struct/enum guard below. A qualified call names its owner, so it is never
         // ambiguous: a sealed one skips this, and any other has obj = Ident(Trait).
-        if obj_k == TyKind.List && sealed_head.is_none() {
-            let list_owners = tc_method_owners(obj_t, "List", method)
+        if (obj_k == TyKind.List || obj_k == TyKind.Map) && sealed_head.is_none() {
+            let recv_label = if obj_k == TyKind.Map { "Map" } else { "List" }
+            let list_owners = tc_method_owners(obj_t, recv_label, method)
             let user_traits = list_owners.len()
-            let sealed_hof = tc_is_sealed_list_hof(method)
+            let sealed_hof = if obj_k == TyKind.Map { tc_is_sealed_map_adapter(method) } else { tc_is_sealed_list_hof(method) }
             if user_traits + sealed_hof >= 2 {
                 let user_names = tc_traits_shown(tc_mt_join(list_owners))
                 let names = if sealed_hof != 0 {
-                    if user_names != "" { "{user_names} and the sealed built-in List.{method}" } else { "the sealed built-in List.{method}" }
+                    if user_names != "" { "{user_names} and the sealed built-in {recv_label}.{method}" } else { "the sealed built-in {recv_label}.{method}" }
                 } else { user_names }
-                diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous method call: `.{method}` is defined in multiple traits implemented by List ({names})", node, "use a qualified call to disambiguate, e.g. `Trait.{method}(receiver)`")
+                diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous method call: `.{method}` is defined in multiple traits implemented by {recv_label} ({names})", node, "use a qualified call to disambiguate, e.g. `Trait.{method}(receiver)`")
                 return tc_error_recovery_tid()
             }
         }
@@ -49531,17 +49605,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         // static param type is the impl's own Typevar(T) needs the RECEIVER's
                         // concrete element type as its hint, not the raw unsubstituted binder.
                         // Brackets fill the method's own binders only; the receiver fills `T`.
-                        if node_type_params(node) != -1 {
-                            return tc_call_with_type_args("List.{method}", sig, node, 1, binds)
-                        }
-                        let mut ltids = check_arg_shapes_with_binds("List.{method}", sig, args_sl, 1, node, binds)
-                        let lfs = fnsig_pool.get(sig).unwrap()
-                        if tc_decl_has_own_type_params(lfs.decl) != 0 {
-                            let mbinds = tc_check_method_own_bounds(sig, args_sl, ltids, binds, node)
-                            ltids = tc_seed_closure_args_with_binds(sig, args_sl, ltids, 1, mbinds)
-                            return substitute_typevar_tid(tc_instantiate_generic_call(sig, args_sl, ltids, node, 1, binds), binds)
-                        }
-                        return substitute_typevar_tid(lfs.ret, binds)
+                        return tc_call_receiver_generic("List.{method}", sig, node, args_sl, binds)
                     }
                 }
             }
@@ -49729,6 +49793,25 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if method == "keys" { return make_list_type(key_t) }
             if method == "values" { return make_list_type(val_t) }
             if method == "entries" { return make_list_type(make_tuple_type([key_t, val_t])) }
+            // The adapters are typed by the signature of the std generic they stand for, with
+            // the receiver as its first parameter, so a closure result and the callback's
+            // effects are solved as for a call written to that generic.
+            if tc_map_generic_adapter(obj_k, method) != "" {
+                let route = tc_stdlib_route(obj_t, method)
+                let adapter_sig = match nr_module_names.get(route.module) {
+                    Some(names) => names.sigs.get(route.name) ?? -1
+                    None => -1
+                }
+                if adapter_sig >= 0 {
+                    let mut adapter_binds: Map[Str, Int] = Map()
+                    unify_value_typevar_binds(fnsig_param_list.get(fnsig_pool.get(adapter_sig).unwrap().params_start).unwrap(), obj_t, adapter_binds)
+                    return tc_call_receiver_generic("Map.{method}", adapter_sig, node, args_sl, adapter_binds)
+                }
+                diag_ice_at("MapAdapterSignatureMissing", UNSOLVED_TYPEVAR_AT_CODEGEN,
+                    "Map.{method} has no std generic {route.module}.{route.name} to take its signature from", node,
+                    "the Map adapters are typed by the std.map generics, which the loader always brings in; this is a compiler defect, not a program error")
+                return TYPE_UNKNOWN
+            }
         }
 
         if obj_k == TyKind.Set {
@@ -57383,7 +57466,9 @@ fn tc_collection_ops_row(k: TyKind, method: Str) -> Bool {
         if method == "push" || method == "pop" || method == "set" || method == "insert" || method == "remove" || method == "clear" { return true }
         return method == "append" || method == "slice" || method == "reverse" || method == "sort" || method == "sort_by"
     }
-    if k == TyKind.Map { return tc_map_surface_has(method) != 0 }
+    // `map_values` and `fold` answer what their callback makes, which can have the receiver's type
+    // without being a copy of it.
+    if k == TyKind.Map { return tc_map_surface_has(method) != 0 && method != "map_values" && method != "fold" }
     if k == TyKind.Set { return method == "insert" || method == "remove" || method == "union" }
     false
 }
