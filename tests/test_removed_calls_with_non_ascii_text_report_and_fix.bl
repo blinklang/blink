@@ -1,0 +1,107 @@
+// A removed call (sections/03_types.md *Removed function forms*, *Removed methods*) with
+// non-ASCII text in or before it reports and gets its fix, as the same call in ASCII does. The
+// scans over the source line read bytes, so an offset may fall inside a codepoint.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry}
+import std.process.{ProcessResult}
+
+fn line_of(src: Str, marker: Str) -> Int {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains("// {marker}") { return i + 1 }
+        i = i + 1
+    }
+    -1
+}
+
+fn errors_at(src: Str, marker: Str) -> List[DiagEntry] {
+    let line = line_of(src, marker)
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { out.push(d) }
+    }
+    out
+}
+
+let SRC = #"
+type Holder { f: fn(Str) -> Int }
+
+fn key_arg(m: Map[Str, Int]) -> Bool {
+    m.contains_key("ü")  // L:key
+}
+
+fn chain_literals() -> List[Str] {
+    ["é"].chain(["ü"])  // L:chain
+}
+
+fn chain_twice() -> List[Str] {
+    ["üüü"].chain(["ü"]).chain(["é"])  // L:twice
+}
+
+fn in_string(m: Map[Str, Int]) -> Str {
+    "é{m.contains_key("ü")}é"  // L:interp
+}
+
+fn field_call(h: Holder) -> Int {
+    h.f("ü")  // L:field
+}
+
+fn main() {}
+"#
+
+test "a removed method call with non-ASCII text reports one error with its rename" {
+    let _ = probe("build/tc_removed_non_ascii_src.bl", SRC)
+    for m in ["L:key", "L:interp"] {
+        let errs = errors_at(SRC, m)
+        assert_eq(errs.len(), 1)
+        assert_eq(errs.get(0).unwrap().code, "E0505")
+        assert_eq(errs.get(0).unwrap().fix_text, "contains")
+    }
+    let c = errors_at(SRC, "L:chain")
+    assert_eq(c.len(), 1)
+    assert_eq(c.get(0).unwrap().fix_text, "append")
+    assert(c.get(0).unwrap().help.contains("[\"é\"].into_iter().chain([\"ü\"].into_iter())"))
+    let t = errors_at(SRC, "L:twice")
+    assert_eq(t.len(), 2)
+}
+
+test "a call of a function field with non-ASCII text names the parenthesized call" {
+    let _ = probe("build/tc_removed_non_ascii_field_src.bl", SRC)
+    let errs = errors_at(SRC, "L:field")
+    assert_eq(errs.len(), 1)
+    assert(errs.get(0).unwrap().help.contains("(h.f)(\"ü\")"))
+}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn fix_and_check(stem: Str, src: Str, want: Str) ! Process.Spawn, IO, FS.Read, FS.Write {
+    let dir = sh("mktemp -d /tmp/blink_removed_{stem}.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    let env = "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE"
+    let fix = sh("B=$(pwd)/build/blink; cd {dir} && {env} timeout 120 $B fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let chk = sh("B=$(pwd)/build/blink; cd {dir} && {env} timeout 120 $B check src/calc.bl")
+    let _ = sh("rm -rf {dir}")
+    let said = fix.out.concat(fix.err_out)
+    let good = got == want && chk.success()
+    if !good { io.eprintln("got file:\n{got}\nfix:\n{said}\ncheck:\n{chk.out.concat(chk.err_out)}") }
+    assert(good)
+}
+
+test "blink fix rewrites removed calls with non-ASCII text and the result checks clean" {
+    let src = "fn main() \{\n    let m: Map[Str, Int] = Map()\n    let a = [\"é\"].chain([\"ü\"]).chain([\"üü\"])\n    let b = \"é\{m.contains_key(\"ü\")}é\"\n    io.println(\"\{a.len()} \{b}\")\n}\n"
+    let want = "fn main() \{\n    let m: Map[Str, Int] = Map()\n    let a = [\"é\"].append([\"ü\"]).append([\"üü\"])\n    let b = \"é\{m.contains(\"ü\")}é\"\n    io.println(\"\{a.len()} \{b}\")\n}\n"
+    fix_and_check("non_ascii_methods", src, want)
+}
+
+test "blink fix rewrites a multi-line list_concat with non-ASCII arguments" {
+    let src = "fn main() \{\n    let b = list_concat(\n        [\"é\"],\n        [\"ü\"],\n    )\n    let c = list_concat([\"é\"],\n        [\"ü\"])\n    io.println(\"\{b.len()} \{c.len()}\")\n}\n"
+    let want = "fn main() \{\n    let b = [\"é\"].append(\n        [\"ü\"])\n    let c = [\"é\"].append(\n        [\"ü\"])\n    io.println(\"\{b.len()} \{c.len()}\")\n}\n"
+    fix_and_check("non_ascii_concat", src, want)
+}

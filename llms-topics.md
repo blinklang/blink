@@ -674,7 +674,7 @@ let s = str_from_code_point(65)         // -> Str ("A"), from std.str
 | `.insert(idx, val)` | () | Insert at idx, shift the rest right (mutates); idx == len appends, idx outside 0..=len panics |
 | `.remove(idx)` | T | Remove and return the element at idx, shift the rest left (mutates); idx outside 0..len panics |
 | `.contains(elem)` | Bool | Membership check by `==`; needs `T: Eq` |
-| `.append(other)` | List[T] | Concatenate, returns a new list. Two lists join with this, not `[..a, ..b]` (`W0709 BareSpreadConcat`) |
+| `.append(other)` | List[T] | Concatenate, returns a new list. Two lists join with this, not `[..a, ..b]` (`W0709 BareSpreadConcat`); spread `[..a, x, ..b]` is for a mix of lists and elements |
 | `.slice(start, end)` | List[T] | Sub-list |
 | `.join(sep)` | Str | Join as string (List[Str]) |
 | `.map(fn(T)->U)` | List[U] | Transform each |
@@ -685,7 +685,6 @@ let s = str_from_code_point(65)         // -> Str ("A"), from std.str
 | `.all(fn(T)->Bool)` | Bool | All match? |
 | `.count()` | Int | Count elements |
 | `.for_each(fn(T)->())` | () | Apply to each element |
-| `.chain(other)` | List[T] | Concatenate, returns a new list (eager) |
 | `.flat_map(fn(T)->List[U])` | List[U] | Map then flatten (eager) |
 | `.zip(other)` | List[(T,U)] | Pair elements (eager, list of tuples) |
 | `.enumerate()` | List[(Int,T)] | Index each element (eager, list of tuples) |
@@ -742,8 +741,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `Map.new()` / `Map.new[K, V]()` | Map[K,V] | Create empty map (NOT `{}`). Index assignment `m[k] = v` is an error; use `insert` |
 | `.insert(key, val)` | () | Insert/update (method form) |
 | `.get(key)` | Option[V] | Safe lookup — pattern-match `Some(v)` / `None` |
-| `.contains_key(key)` | Bool | Key exists? |
-| `.contains(key)` | Bool | Key exists? (alias of `contains_key`) |
+| `.contains(key)` | Bool | Key exists? |
 | `.remove(key)` | Option[V] | Remove key, returns the old value, or `None` if absent |
 | `.len()` | Int | Entry count |
 | `.keys()` | List[K] | All keys |
@@ -1400,7 +1398,7 @@ A scoped value must reach exactly one `with`. W0611 `ScopedValueEnteredTwice` wa
 | Module | Functions |
 |--------|-----------|
 | `std.str` | `str_split`, `str_join`, `str_replace`, `str_lines`, `str_trim`, `str_to_upper`, `str_to_lower`, `json_escape_str` |
-| `std.list` | `list_map[T,U]`, `list_filter[T]`, `list_fold[T,U]`, `list_any[T]`, `list_all[T]`, `list_for_each[T]`, `list_concat[T]`, `list_slice[T]` |
+| `std.list` | `list_map[T,U]`, `list_filter[T]`, `list_fold[T,U]`, `list_any[T]`, `list_all[T]`, `list_for_each[T]`, `list_slice[T]` |
 | `std.map` | `map_for_each[K: Hash,V]`, `map_filter[K: Hash,V]`, `map_fold[K: Hash,V,U]`, `map_map_values[K: Hash,V,U]`, `map_merge[K: Hash,V]` |
 | `std.num` | `parse_int`, `parse_float`, `int_to_str`, `float_to_str` |
 | `std.sb` | StringBuilder extensions |

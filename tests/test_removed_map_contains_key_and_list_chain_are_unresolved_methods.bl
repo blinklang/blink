@@ -1,0 +1,191 @@
+// `m.contains_key(k)` on a Map and `xs.chain(ys)` on a List are E0505 (sections/03_types.md
+// *Removed function forms*), each with the table row's note and an edit that renames the
+// method. The row is read only when method lookup fails, and only for its receiver type: a
+// user trait method of that name, `Iterator.chain` and a user type's method keep working.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry}
+
+fn line_of(src: Str, marker: Str) -> Int {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains("// {marker}") { return i + 1 }
+        i = i + 1
+    }
+    -1
+}
+
+fn errors_on(line: Int) -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { out.push(d) }
+    }
+    out
+}
+
+fn one_error(src: Str, marker: Str) -> DiagEntry ! IO.Eprint {
+    let line = line_of(src, marker)
+    let errs = errors_on(line)
+    if errs.len() != 1 {
+        io.eprintln("want one error at {marker} (line {line}); got:")
+        for d in diag_entries { io.eprintln("  {d.severity} {d.line}:{d.col} {d.code} {d.message}") }
+    }
+    assert_eq(errs.len(), 1)
+    errs.get(0).unwrap()
+}
+
+fn line_text_col(src: Str, marker: Str) -> Int {
+    let line = src.split("\n").get(line_of(src, marker) - 1).unwrap()
+    (line.index_of(".") ?? 0) + 2
+}
+
+fn error_count() -> Int {
+    let mut n = 0
+    for d in diag_entries {
+        if d.severity == "error" { n = n + 1 }
+    }
+    n
+}
+
+fn assert_rename(d: DiagEntry, to: Str) ! IO.Eprint {
+    assert_eq(d.code, "E0505")
+    assert_eq(d.fix_action, "replace with")
+    assert_eq(d.fix_text, to)
+    assert_eq(d.fix_end_col - d.fix_col, if to == "contains" { 12 } else { 5 })
+}
+
+let SRC = #"
+type Bag { items: Map[Str, Int] }
+
+trait Probe { fn has(self, k: Str) -> Bool }
+
+impl Probe for Bag {
+    fn has(self, k: Str) -> Bool { self.items.contains_key(k) }  // L:self
+}
+
+type Pair { a: Int }
+
+trait Linked { fn chain(self, other: Self) -> Self }
+
+impl Linked for Pair {
+    fn chain(self, other: Pair) -> Pair { Pair { a: self.a + other.a } }
+}
+
+type Ages = Map[Str, Int]
+
+fn direct(m: Map[Str, Int]) -> Bool {
+    m.contains_key("ann")  // L:direct
+}
+
+fn generic[K: Hash + Eq, V](m: Map[K, V], k: K) -> Bool {
+    m.contains_key(k)  // L:generic
+}
+
+fn aliased(m: Ages) -> Bool {
+    m.contains_key("a")  // L:alias
+}
+
+fn field_call(b: Bag) -> Bool {
+    b.items.contains_key("a")  // L:field
+}
+
+fn list_chain(xs: List[Int], ys: List[Int]) -> List[Int] {
+    xs.chain(ys)  // L:chain
+}
+
+fn real_names(left: List[Int], right: List[Int]) -> List[Int] {
+    left.chain(right)  // L:names
+}
+
+fn iterator_arg(left: List[Int], it: Iterator[Int]) -> Int {
+    left.chain(it).count()  // L:iterarg
+}
+
+fn no_args(m: Map[Str, Int]) -> Bool {
+    m.contains_key()  // L:noargs
+}
+
+fn keyword_arg(m: Map[Str, Int]) -> Bool {
+    m.contains_key(k: "a")  // L:kwarg
+}
+
+fn two_args(left: List[Int], a: List[Int], b: List[Int]) -> List[Int] {
+    left.chain(a, b)  // L:twoargs
+}
+
+fn chained(xs: List[Int], ys: List[Int]) -> Int {
+    xs.chain(ys).len()  // L:chained
+}
+
+fn multi(m: Map[Str, Int]) -> Bool {
+    m
+        .contains_key("a")  // L:multi
+}
+
+fn string_hole(m: Map[Str, Int]) -> Str {
+    "{m.contains_key("a")}"  // L:hole
+}
+
+fn undefined_arg(m: Map[Str, Int]) -> Bool {
+    m.contains_key(nope)  // L:undef
+}
+
+fn used_local(m: Map[Str, Int]) -> Bool {
+    let k = "a"
+    m.contains_key(k)  // L:used
+}
+
+fn on_user_type(p: Pair) -> Bool {
+    p.contains_key(1)  // L:usertype
+}
+
+fn iterators(xs: List[Int]) -> Int {
+    xs.into_iter().chain(xs.into_iter()).count()
+}
+
+fn main() {}
+"#
+
+test "removed method rows are E0505 on their receiver type only" {
+    let _ = probe("build/tc_removed_method_rows_src.bl", SRC)
+    let d = one_error(SRC, "L:direct")
+    assert_rename(d, "contains")
+    assert_eq(d.notes, ["`contains_key` was removed; `contains` tests key presence on a `Map`"])
+    for m in ["L:self", "L:generic", "L:alias", "L:field", "L:multi", "L:hole", "L:used"] {
+        assert_rename(one_error(SRC, m), "contains")
+    }
+    let c = one_error(SRC, "L:chain")
+    assert_rename(c, "append")
+    assert(c.help.contains("xs.into_iter().chain(ys.into_iter())"))
+    assert_rename(one_error(SRC, "L:chained"), "append")
+    // The lazy help names the operands as written.
+    let n = one_error(SRC, "L:names")
+    assert_rename(n, "append")
+    assert_eq(n.help, "for a lazy sequence that does not copy, write `left.into_iter().chain(right.into_iter())`")
+    // An Iterator argument has no `append` rewrite: the note and the lazy help only.
+    let it = one_error(SRC, "L:iterarg")
+    assert_eq(it.code, "E0505")
+    assert_eq(it.fix_action, "")
+    assert_eq(it.notes, ["`chain` was removed; `append` joins two lists"])
+    assert(it.help.contains("left.into_iter().chain(it)"))
+    // A wrong argument count or a keyword argument keeps the note, has no rewrite, and puts the
+    // caret on the method name.
+    for m in ["L:noargs", "L:kwarg", "L:twoargs"] {
+        let w = one_error(SRC, m)
+        assert_eq(w.code, "E0505")
+        assert_eq(w.fix_action, "")
+        assert_eq(w.notes.len(), 1)
+        assert_eq(w.col, line_text_col(SRC, m))
+    }
+    // A user type has no row: a plain E0505 with no note and no edit.
+    let t = one_error(SRC, "L:usertype")
+    assert_eq(t.code, "E0505")
+    assert_eq(t.notes.len(), 0)
+    assert_eq(t.fix_action, "")
+    // The undefined name reports; nothing else does, and no warning appears.
+    assert(errors_on(line_of(SRC, "L:undef")).len() >= 1)
+    for e in diag_entries { assert(e.severity != "warning", "unexpected warning: {e.message}") }
+    // Fifteen rows, the undefined name and the user type: nothing else is an error.
+    assert_eq(error_count(), 15 + errors_on(line_of(SRC, "L:undef")).len() + 1)
+}

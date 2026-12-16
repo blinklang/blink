@@ -1,0 +1,77 @@
+// `blink fix` rewrites the removed forms of sections/03_types.md *Removed function forms*:
+// `m.contains_key(k)` to `m.contains(k)`, `xs.chain(ys)` on a List to `xs.append(ys)` and
+// `list_concat(a, b)` to `a.append(b)`. The edit keeps the order in which the operands run,
+// puts parentheses around a receiver that needs them, and works across lines and inside a
+// string hole. The file then passes `blink check`.
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The child runs outside the corpus harness, so it must not read the corpus variables.
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn package(stem: Str, src: Str) -> Str ! Process.Spawn, IO, FS.Write {
+    let dir = sh("mktemp -d /tmp/blink_removed_forms_{stem}.XXXXXX").out.trim()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    dir
+}
+
+fn fix_then_run(stem: Str, src: Str, want: Str, fixes: Int, printed: Str) ! Process.Spawn, IO, FS.Read, FS.Write {
+    let dir = package(stem, src)
+    let fix = blink_in(dir, "fix src/calc.bl")
+    let fixed = fix.out.concat(fix.err_out)
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let run = blink_in(dir, "run src/calc.bl")
+    let ran = run.out.concat(run.err_out)
+    let _ = sh("rm -rf {dir}")
+    let good = got == want && fixed.contains("{fixes} fix(es) applied") && run.success() && run.out.trim() == printed
+    if !good { io.eprintln("got file:\n{got}\nfix:\n{fixed}\nrun:\n{ran}") }
+    assert(good)
+}
+
+fn wrap(body: Str) -> Str {
+    "fn main() \{\n{body}}\n"
+}
+
+test "a Map contains_key call becomes contains" {
+    let src = wrap("    let mut m: Map[Str, Int] = Map.new()\n    m.insert(\"a\", 1)\n    io.println(\"\{m.contains_key(\"a\")}\")\n")
+    let want = wrap("    let mut m: Map[Str, Int] = Map.new()\n    m.insert(\"a\", 1)\n    io.println(\"\{m.contains(\"a\")}\")\n")
+    fix_then_run("ck_hole", src, want, 1, "true")
+}
+
+test "a contains_key call on a later line of a call chain becomes contains" {
+    let src = wrap("    let mut m: Map[Str, Int] = Map.new()\n    m.insert(\"a\", 1)\n    let r = m\n        .contains_key(\n            \"a\")\n    io.println(\"\{r}\")\n")
+    let want = wrap("    let mut m: Map[Str, Int] = Map.new()\n    m.insert(\"a\", 1)\n    let r = m\n        .contains(\n            \"a\")\n    io.println(\"\{r}\")\n")
+    fix_then_run("ck_multi", src, want, 1, "true")
+}
+
+test "a List chain call becomes append" {
+    let src = wrap("    let xs = [1]\n    let ys = [2]\n    io.println(\"\{xs.chain(ys).len()}\")\n")
+    let want = wrap("    let xs = [1]\n    let ys = [2]\n    io.println(\"\{xs.append(ys).len()}\")\n")
+    fix_then_run("chain", src, want, 1, "2")
+}
+
+test "a list_concat call becomes append on its first argument" {
+    let src = wrap("    let a = [1]\n    let b = [2]\n    io.println(\"\{list_concat(a, b).len()}\")\n")
+    let want = wrap("    let a = [1]\n    let b = [2]\n    io.println(\"\{a.append(b).len()}\")\n")
+    fix_then_run("concat", src, want, 1, "2")
+}
+
+test "a list_concat first argument that is not a primary expression gets parentheses and runs first" {
+    let src = wrap("    let t = true\n    let b = [2]\n    io.println(\"\{list_concat(if t \{ [1] } else \{ [0] }, b).len()}\")\n")
+    let want = wrap("    let t = true\n    let b = [2]\n    io.println(\"\{(if t \{ [1] } else \{ [0] }).append(b).len()}\")\n")
+    fix_then_run("concat_paren", src, want, 1, "2")
+}
+
+test "a list_concat call across lines keeps its layout" {
+    let src = wrap("    let a = [1]\n    let b = [2]\n    let c = list_concat(a,\n        b)\n    io.println(\"\{c.len()}\")\n")
+    let want = wrap("    let a = [1]\n    let b = [2]\n    let c = a.append(\n        b)\n    io.println(\"\{c.len()}\")\n")
+    fix_then_run("concat_multi", src, want, 1, "2")
+}

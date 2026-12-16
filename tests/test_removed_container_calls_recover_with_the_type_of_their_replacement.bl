@@ -1,0 +1,225 @@
+// A removed call (sections/03_types.md *Removed function forms*, *Removed methods*) reports once
+// and then has the type of its replacement, so a removed call on its result, or one in an
+// argument, reports too and one `blink fix` run repairs them all. The recovery adds no error.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry}
+import std.process.{ProcessResult}
+
+fn line_of(src: Str, marker: Str) -> Int {
+    let lines = src.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if lines.get(i).unwrap().contains("// {marker}") { return i + 1 }
+        i = i + 1
+    }
+    -1
+}
+
+fn codes_on(src: Str, marker: Str) -> List[Str] {
+    let line = line_of(src, marker)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { out.push(d.code) }
+    }
+    out
+}
+
+let SRC = #"
+fn take(xs: List[Int]) -> Int { xs.len() }
+
+fn two_chains(a: List[Int]) -> List[Int] {
+    a.chain([2]).chain([3])  // L:chains
+}
+
+fn undefined_arg(a: List[Int]) -> Int {
+    let u = a.chain(nope)  // L:undef
+    u.len()
+}
+
+fn concat_then_chain(a: List[Int], b: List[Int], c: List[Int]) -> List[Int] {
+    list_concat(a, b).chain(c)  // L:mixed
+}
+
+fn concat_in_argument(a: List[Int], b: List[Int]) -> Int {
+    take(list_concat(a, b))  // L:arg
+}
+
+fn key_in_condition(m: Map[Str, Int]) -> Int {
+    if m.contains_key("a") && m.contains_key("b") { 1 } else { 0 }  // L:cond
+}
+
+fn main() {}
+"#
+
+test "a removed call has the type of its replacement, so a removed call on its result reports too" {
+    let _ = probe("build/tc_removed_recover_src.bl", SRC)
+    assert_eq(codes_on(SRC, "L:chains"), ["E0505", "E0505"])
+    assert_eq(codes_on(SRC, "L:mixed"), ["E0504", "E0505"])
+    assert_eq(codes_on(SRC, "L:arg"), ["E0504"])
+    assert_eq(codes_on(SRC, "L:cond"), ["E0505", "E0505"])
+}
+
+test "an undefined name in the argument of a removed call and the call each report once" {
+    let _ = probe("build/tc_removed_recover_undef_src.bl", SRC)
+    let codes = codes_on(SRC, "L:undef")
+    assert_eq(codes.len(), 2)
+    assert(codes.contains("E0505"))
+    assert(codes.contains("E0506"))
+}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+test "one blink fix run repairs a chain of removed calls" {
+    let dir = sh("mktemp -d /tmp/blink_removed_recover.XXXXXX").out.trim()
+    let src = "fn main() \{\n    let a = [1]\n    let b = list_concat(a, [2]).chain([3]).chain([4])\n    io.println(\"\{b.len()}\")\n}\n"
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    let fix = sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    let said = fix.out.concat(fix.err_out)
+    let good = got == "fn main() \{\n    let a = [1]\n    let b = a.append([2]).append([3]).append([4])\n    io.println(\"\{b.len()}\")\n}\n" && said.contains("3 fix(es) applied") && said.contains("0 diagnostic(s) left")
+    if !good { io.eprintln("got file:\n{got}\nfix:\n{said}") }
+    assert(good)
+}
+
+let QUALIFIED = #"
+import std.list
+
+fn joined() -> List[Int] {
+    list.list_concat([1], [2])  // L:call
+}
+
+fn main() {}
+"#
+
+test "list_concat through the std.list qualifier is E0504 with the append fix, not a privacy error" {
+    let _ = probe("build/tc_removed_qualified_concat_src.bl", QUALIFIED)
+    let line = line_of(QUALIFIED, "L:call")
+    let mut found: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { found.push(d) }
+    }
+    assert_eq(found.len(), 1)
+    let d = found.get(0).unwrap()
+    assert_eq(d.code, "E0504")
+    assert(d.notes.get(0).unwrap().contains("a.append(b)"))
+    assert_eq(d.fix_action, "replace with")
+}
+
+test "blink fix rewrites list_concat through the std.list qualifier" {
+    let dir = sh("mktemp -d /tmp/blink_removed_qualified.XXXXXX").out.trim()
+    let src = "import std.list\n\nfn main() \{\n    let b = list.list_concat([1], [2])\n    io.println(\"\{b.len()}\")\n}\n"
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    let fix = sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    let said = fix.out.concat(fix.err_out)
+    let want = "import std.list\n\nfn main() \{\n    let b = [1].append([2])\n    io.println(\"\{b.len()}\")\n}\n"
+    if got != want { io.eprintln("got file:\n{got}\nfix:\n{said}") }
+    assert_eq(got, want)
+}
+
+let USER_TRAIT = #"
+trait X { fn chain(self, o: Self) -> Int }
+impl[T] X for List[T] { fn chain(self, o: List[T]) -> Int { 7 } }
+
+trait Y[K] { fn contains_key(self, k: K) -> Int }
+impl[K, V] Y[K] for Map[K, V] { fn contains_key(self, k: K) -> Int { 9 } }
+
+fn use_them(a: List[Int], m: Map[Str, Int]) -> Int {
+    a.chain([2]) + m.contains_key("a")  // L:use
+}
+
+fn main() {}
+"#
+
+test "a user trait method named like a removed method resolves on List and Map with no removed-method error" {
+    let _ = probe("build/tc_removed_user_trait_src.bl", USER_TRAIT)
+    for d in diag_entries {
+        if d.code == "E0505" || d.code == "E0504" { assert(false) }
+    }
+}
+
+let VALUE_FORMS = #"
+import std.list
+import std.list.{list_concat as lc}
+
+fn through_qualifier() {
+    let f = list.list_concat  // L:qualvalue
+}
+
+fn through_alias() -> List[Int] {
+    lc([1], [2])  // L:aliascall
+}
+
+fn main() {}
+"#
+
+fn errors_at(src: Str, marker: Str) -> List[DiagEntry] {
+    let line = line_of(src, marker)
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.line == line && d.severity == "error" { out.push(d) }
+    }
+    out
+}
+
+test "a removed std function read as a value is one E0504 with the row's note and no fix" {
+    let _ = probe("build/tc_removed_value_form_src.bl", VALUE_FORMS)
+    let errs = errors_at(VALUE_FORMS, "L:qualvalue")
+    assert_eq(errs.len(), 1)
+    let d = errs.get(0).unwrap()
+    assert_eq(d.code, "E0504")
+    assert(d.notes.get(0).unwrap().contains("a.append(b)"))
+    assert_eq(d.fix_action, "")
+}
+
+test "a call through an alias of a removed std function is reported at the import entry only" {
+    let _ = probe("build/tc_removed_alias_call_src.bl", VALUE_FORMS)
+    assert_eq(errors_at(VALUE_FORMS, "L:aliascall").len(), 0)
+    let mut at_import = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.line == 3 && d.code == "E0504" { at_import = at_import + 1 }
+    }
+    assert_eq(at_import, 1)
+}
+
+let SELECTIVE_VALUE = #"
+import std.list.{list_concat}
+
+fn read_it() {
+    let f = list_concat  // L:selvalue
+}
+
+fn main() {}
+"#
+
+test "a removed std function read as a value through a selective import is one E0504 at the read" {
+    let _ = probe("build/tc_removed_selective_value_src.bl", SELECTIVE_VALUE)
+    let errs = errors_at(SELECTIVE_VALUE, "L:selvalue")
+    assert_eq(errs.len(), 1)
+    assert_eq(errs.get(0).unwrap().code, "E0504")
+    assert_eq(errs.get(0).unwrap().fix_action, "")
+}
+
+test "blink fix rewrites list_concat over several lines and with a trailing comma" {
+    let dir = sh("mktemp -d /tmp/blink_removed_multiline.XXXXXX").out.trim()
+    let src = "fn main() \{\n    let a = [1]\n    let b = list_concat(\n        a,\n        [2],\n    )\n    let c = list_concat(a,\n        b)\n    io.println(\"\{b.len()} \{c.len()}\")\n}\n"
+    fs.write("{dir}/blink.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/src/calc.bl", src).unwrap()
+    let fix = sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B fix src/calc.bl")
+    let got = fs.read("{dir}/src/calc.bl").unwrap()
+    let _ = sh("rm -rf {dir}")
+    let said = fix.out.concat(fix.err_out)
+    let want = "fn main() \{\n    let a = [1]\n    let b = a.append(\n        [2])\n    let c = a.append(\n        b)\n    io.println(\"\{b.len()} \{c.len()}\")\n}\n"
+    if got != want { io.eprintln("got file:\n{got}\nfix:\n{said}") }
+    assert_eq(got, want)
+}
