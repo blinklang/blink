@@ -344,6 +344,8 @@ pub const SET_BUT_NOT_READ        = "W0601"
 pub const UNUSED_IMPORT           = "W0602"
 pub const SHADOWED_VARIABLE       = "W0603"
 pub const DISCARDED_COLLECTION_COPY = "W0606"
+pub const UNUSED_MUT              = "W0607"
+pub const MUT_ALIAS_OF_IMMUTABLE  = "W0608"
 pub const UNREACHABLE_CODE        = "W0700"
 pub const ARENA_EFFECT_REDUNDANT  = "W0701"
 pub const TODO_IN_CODE            = "W0703"
@@ -1041,7 +1043,7 @@ pub fn diag_add_last_fix_edit(line: Int, col: Int, end_line: Int, end_col: Int, 
 pub fn diag_add_last_fix_edit_in(file: Str, line: Int, col: Int, end_line: Int, end_col: Int, text: Str) ! State {
     let idx = diag_entries.len() - 1
     if idx < 0 { return }
-    let d = diag_entries.get(idx).unwrap()
+    let mut d = diag_entries.get(idx).unwrap()
     if d.fix_action == "" || d.fix_line == 0 { return }
     let mut more = d.fix_more
     let in_file = if file == d.file { "" } else { file }
@@ -1274,6 +1276,43 @@ pub fn diag_has_error_at(code: Str, node_id: Int, col: Int) -> Bool ! State {
         if d.severity == "error" && d.code == code && d.line == line && d.col == col && d.file == file { return true }
     }
     false
+}
+
+// Whether a warning with this code is recorded on `line` of `file` for the variable `name`.
+pub fn diag_has_warning_named(code: Str, file: Str, line: Int, name: Str) -> Bool ! State {
+    let needle = "`{name}`"
+    for d in diag_entries {
+        if d.severity == "warning" && d.code == code && d.line == line && d.file == file && d.message.contains(needle) { return true }
+    }
+    false
+}
+
+// The fix of entry `idx`: action, text and its span; empty when it has none.
+pub fn diag_entry_fix(idx: Int) -> (Str, Str, Int, Int, Int, Int) ! State {
+    match diag_entries.get(idx) {
+        Some(d) => (d.fix_action, d.fix_text, d.fix_line, d.fix_col, d.fix_end_line, d.fix_end_col)
+        None => ("", "", 0, 0, 0, 0)
+    }
+}
+
+// Removes every warning with this code. A lint that holds for a program with no error calls
+// it once a later pass finds one.
+pub fn diag_drop_warnings(code: Str) ! State {
+    let mut kept: List[DiagEntry] = []
+    let mut kept_flushed = 0
+    let mut i = 0
+    for d in diag_entries {
+        if d.severity == "warning" && d.code == code {
+            diag_filter.seen.remove("{d.severity}|{d.code}|{d.file}|{d.line}|{d.col}|{d.message}")
+            diag_warn_count = diag_warn_count - 1
+        } else {
+            kept.push(d)
+            if i < diag_filter.flushed { kept_flushed = kept_flushed + 1 }
+        }
+        i = i + 1
+    }
+    diag_entries = kept
+    diag_filter.flushed = kept_flushed
 }
 
 // The errors recorded in `file` on lines `line` through `end_line`, whatever their code.
@@ -2568,6 +2607,12 @@ pub fn diag_explain(code: Str) -> Str {
     }
     if code == DISCARDED_COLLECTION_COPY {
         return "W0606 -- DiscardedCollectionCopy\n\nA collection method that returns a new collection was called as a\nstatement, so the new collection is dropped. The receiver does not\nchange, so the call does nothing.\n\n  let mut xs = [1, 2]\n  xs.append([3])               // W0606 -- xs is still [1, 2]\n\nThe lint covers the sealed built-in collection methods only: a row\nof the ListOps, MapOps or SetOps table that does not mutate and\nreturns the receiver's own type, such as `append`, `slice` and\n`union`. It does not cover user functions or any other method, so\nthe absence of this warning does not mean a result was used.\n\nFix: use the result. Assign it back to a `let mut` binding, or bind\nit to a new name.\n\n  xs = xs.append([3])          // OK\n  let longer = xs.append([3])  // OK\n\n`let _ = xs.append([3])` drops the result on purpose and does not\nwarn."
+    }
+    if code == MUT_ALIAS_OF_IMMUTABLE {
+        return "W0608 -- MutAliasOfImmutable\n\nA place whose root is not `mut` is passed to a `mut` parameter, or is the\nright side of `let mut b = a`, and its type holds a `List`, `Map`, `Set`\nor `StringBuilder`. Those are shared cells (section 3.6), so the callee\nor `b` can change the collection that the immutable name `a` shows.\n\n  fn fill(mut out: List[Int]) \{ out.push(1) }\n\n  fn run(xs: List[Int]) \{\n      fill(xs)                 // W0608 -- `xs` is not `mut`\n  \}\n\n  let a = [1]\n  let mut b = a               // W0608 -- a change through `b` shows through `a`\n\nThe lint checks direct aliases only. An alias made through a call result\n(`id(a)`) or a struct literal (`W \{ xs: a }`) passes it, so its silence\ndoes not prove that no alias exists. It is silent when the type is not\nknown, is a type parameter, or holds no shared cell, such as `Bytes`,\n`Str` or a number.\n\nFix for an argument: declare the root `mut`. `blink fix` makes the edit,\nexcept where an impl method would add a `mut` that its trait lacks: the\ntrait must declare it first. Fix for `let mut b = a`: none. If `b` should\nalias `a`, make `a` `mut`. If not, make a new collection: `[..a]` for a\nlist. `a.clone()` is no fix, as it shares the same cells (section 3.6.1).\n\nSuppress with `@allow(MutAliasOfImmutable)` or `W0608 = \"off\"` under\n`[lints]`."
+    }
+    if code == UNUSED_MUT {
+        return "W0607 -- UnusedMut\n\nA binder is declared `mut`, and nothing in its body writes it. A write is\nan assignment, a compound assignment, a call of a `mut self` method, or\nthe name passed to a `mut` parameter. A `mut` that nothing uses asks\nthe reader to look for a change that never comes.\n\n  fn total(xs: List[Int]) -> Int \{\n      let mut sum = 0          // W0607 -- nothing writes `sum`\n      sum\n  \}\n\nThe lint covers a `let mut`, a `mut` in a pattern, a `mut` parameter\nand a closure's `mut` parameter. It is silent on an impl method whose\ntrait declares the `mut`, on a method that a trait declares, on a\nparameter of an `@ffi` or `@runtime` fn and of a fn with no body, and\non a module-level `let mut` (W0552). A binder that nothing reads or writes is W0600 only.\n\nFix: remove `mut` from that name. `blink fix` makes the edit. A callee\nthat loses a `mut` parameter can free the caller's `let mut`, so run\n`blink fix` until the output is clean.\n\n  let sum = 0                  // OK\n\nSuppress with `@allow(UnusedMut)` or `W0607 = \"off\"` under `[lints]`."
     }
     if code == UNREACHABLE_CODE {
         return "W0700 -- UnreachableCode\n\nCode appears after an unconditional return, break, or continue\nstatement and will never execute.\n\nCommon causes:\n  - Leftover code from refactoring\n  - Early return added without removing subsequent code\n\nFix: remove the unreachable code or move it before the control\nflow statement."

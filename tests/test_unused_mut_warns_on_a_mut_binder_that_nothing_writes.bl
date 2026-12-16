@@ -1,0 +1,332 @@
+// A `mut` binder that the body never writes is UnusedMut (W0607, sections/03_types.md §3.6
+// *Lints*). A write is `=`, `op=`, a call of a `mut self` method, or the name handed to a `mut`
+// parameter. Where the check cannot tell, it counts a write.
+
+import std.fs
+import std.process
+
+let HEAD = "warning[UnusedMut]: `mut` on `"
+
+fn check_out(source: Str, tag: Str) -> Str ! FS.Write, FS.Delete, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, source).unwrap()
+    let r = process.run("sh", ["-c", "build/blink check {path} 2>&1; echo exit=$?"]).unwrap()
+    let _ = fs.delete(path)
+    r.out
+}
+
+// The binder of each UnusedMut line, in order.
+fn flagged(out: Str) -> List[Str] {
+    let mut names: List[Str] = []
+    for line in out.split("\n") {
+        if line.starts_with(HEAD) {
+            let rest = line.byte_slice(HEAD.byte_len(), line.byte_len())
+            names.push(rest.split("`").get(0).unwrap())
+        }
+    }
+    names
+}
+
+fn fires_on(source: Str, tag: Str, want: List[Str]) ! FS.Write, FS.Delete, Process.Spawn {
+    let out = check_out(source, tag)
+    assert_eq(flagged(out), want, "{tag}: in\n{out}")
+    assert(out.contains("exit=0"), "{tag}: a warning does not fail the check:\n{out}")
+}
+
+fn is_silent(source: Str, tag: Str) ! FS.Write, FS.Delete, Process.Spawn {
+    fires_on(source, tag, [])
+}
+
+test "a let mut that is only read gets the warning, with the span on its name" {
+    let out = check_out(#"fn main() {
+    let mut total = 3
+    io.println("{total}")
+}
+"#, "w0607_let")
+    assert(out.contains("warning[UnusedMut]: `mut` on `total` is never used\n  --> build/w0607_let.bl:2:13"), "head and span in:\n{out}")
+    assert(out.contains("^^^^^ nothing in the body writes `total`"), "label in:\n{out}")
+    assert(out.contains("help: remove `mut` from `total`"), "help in:\n{out}")
+    assert(out.contains("exit=0"), "a warning does not fail the check:\n{out}")
+}
+
+test "each kind of binder is judged alone" {
+    fires_on(#"type P { a: Int, b: Int }
+
+fn first(mut p: P) -> Int { p.a }
+
+fn pair() -> Int {
+    let (mut a, mut b) = (1, 2)
+    a = a + 1
+    a + b
+}
+
+fn matched(o: Int?) -> Int {
+    match o {
+        Some(mut v) => v
+        None => 0
+    }
+}
+
+fn looped(xs: List[Int]) -> Int {
+    let mut s = 0
+    for mut x in xs { s = s + x }
+    s
+}
+
+fn destructure(p: P) -> Int {
+    match p {
+        P { a: mut x, b } => x + b
+    }
+}
+
+fn closure() -> Int {
+    let f = fn(mut n: Int) -> Int { n + 1 }
+    f(1)
+}
+
+type Bin { n: Int }
+
+trait Get {
+    fn get(mut self) -> Int
+}
+
+impl Get for Bin {
+    fn get(mut self) -> Int { self.n }
+}
+
+fn main() {
+    io.println("{first(P { a: 1, b: 2 })} {pair()} {matched(Some(1))} {looped([1])} {destructure(P { a: 1, b: 2 })} {closure()} {Bin { n: 1 }.get()}")
+}
+"#, "w0607_kinds", ["p", "b", "v", "x", "x", "n"])
+}
+
+test "a write of any form counts" {
+    is_silent(#"type Bin { xs: List[Int], n: Int }
+
+trait Grow {
+    fn grow(mut self)
+}
+
+impl Grow for Bin {
+    fn grow(mut self) { self.xs.push(1) }
+}
+
+fn assign() -> Int {
+    let mut a = 0
+    a = 1
+    let mut b = 0
+    b += 1
+    let mut c = Bin { xs: [], n: 0 }
+    c.n = 2
+    a + b + c.n
+}
+
+fn calls() -> Int {
+    let mut xs: List[Int] = []
+    xs.push(1)
+    let mut m: Map[Str, Int] = Map()
+    m.insert("a", 1)
+    let mut sb = StringBuilder.new()
+    sb.write("x")
+    let mut bx = Bin { xs: [], n: 0 }
+    bx.grow()
+    let mut deep = Bin { xs: [], n: 0 }
+    deep.xs.push(1)
+    xs.len() + m.len() + bx.xs.len() + deep.xs.len() + sb.to_str().len()
+}
+
+fn fill(n: Int, mut l: List[Int]) { l.push(n) }
+
+fn fill_by(n: Int, *, mut l: List[Int]) { l.push(n) }
+
+fn args() -> Int {
+    let mut a: List[Int] = []
+    let mut b: List[Int] = []
+    let mut c: List[Int] = []
+    fill(1, a)
+    fill_by(1, l: b)
+    let f = fill
+    f(1, c)
+    a.len() + b.len() + c.len()
+}
+
+fn main() {
+    io.println("{assign()} {calls()} {args()}")
+}
+"#, "w0607_writes")
+}
+
+test "a write in a nested closure, an interpolation hole or a handler body counts" {
+    is_silent(#"fn nested() -> Int {
+    let mut n = 0
+    let bump = fn() { n = n + 1 }
+    bump()
+    n
+}
+
+fn hole() -> Str {
+    let mut xs: List[Int] = []
+    "{xs.pop() ?? 0}"
+}
+
+fn main() {
+    io.println("{nested()} {hole()}")
+}
+"#, "w0607_nested")
+}
+
+test "a mut parameter that is written, passed on or used through a bound is silent" {
+    is_silent(#"trait Fill {
+    fn fill(mut self)
+}
+
+type Bin { xs: List[Int] }
+
+impl Fill for Bin {
+    fn fill(mut self) { self.xs.push(1) }
+}
+
+fn through[T: Fill](mut t: T) { t.fill() }
+
+fn same(mut sb: StringBuilder, s: Str) { sb.write(s) }
+
+fn pass_on(mut sb: StringBuilder) { same(sb, "a") }
+
+fn static_form(mut b: Bin) { Fill.fill(b) }
+
+fn main() {
+    let mut b = Bin { xs: [] }
+    through(b)
+    static_form(b)
+    let mut sb = StringBuilder.new()
+    pass_on(sb)
+    io.println("{b.xs.len()} {sb.to_str()}")
+}
+"#, "w0607_param_writes")
+}
+
+test "let mut b = a shares the collection of a, so a is written" {
+    is_silent(#"fn share(mut a: List[Int]) -> Int {
+    let mut b = a
+    b.push(1)
+    b.len()
+}
+
+fn main() {
+    let mut xs: List[Int] = []
+    io.println("{share(xs)}")
+}
+"#, "w0607_share")
+}
+
+test "a mut an impl keeps from its trait, a trait's own method, an @ffi parameter and a bodiless declaration are silent" {
+    is_silent(#"trait Show {
+    fn show(self, mut sb: StringBuilder)
+    fn twice(mut self) { }
+}
+
+type Dot { n: Int }
+
+impl Show for Dot {
+    fn show(self, mut sb: StringBuilder) { }
+}
+
+effect Sink {
+    effect Put {
+        fn put(mut buf: StringBuilder)
+    }
+}
+
+@ffi("c", "abs")
+fn c_fill(mut b: Ptr[U8]) -> Int ! ()
+
+fn main() {
+    io.println("{Dot { n: 1 }.n}")
+}
+"#, "w0607_silent")
+}
+
+test "an unused mut and an unread name get one warning, W0600" {
+    let out = check_out(#"fn main() {
+    let mut never = 1
+}
+"#, "w0607_unread")
+    assert(out.contains("warning[UnusedVariable]"), "W0600 wins in:\n{out}")
+    assert_eq(flagged(out), [], "one warning per cause:\n{out}")
+}
+
+test "a module-level let mut is W0552, never UnusedMut" {
+    let out = check_out("let mut limit = 10\n\nfn main() \{\n    io.println(\"\{limit}\")\n}\n", "w0607_module")
+    assert(out.contains("ModuleLetMutNeverWritten"), "W0552 in:\n{out}")
+    assert_eq(flagged(out), [], "no W0607 in:\n{out}")
+}
+
+test "a program with an error gets no UnusedMut" {
+    let out = check_out(#"fn main() {
+    let mut x = 1
+    let y: Str = x
+}
+"#, "w0607_error")
+    assert_eq(flagged(out), [], "in:\n{out}")
+}
+
+test "@allow(UnusedMut) silences it" {
+    is_silent(#"@allow(UnusedMut)
+fn main() {
+    let mut x = 1
+    io.println("{x}")
+}
+"#, "w0607_allow")
+}
+
+test "blink fix removes mut and its space, for that binder alone, and the program then passes" {
+    let path = "build/w0607_fix.bl"
+    fs.write(path, "fn main() \{\n    let (mut a, mut b) = (1, 2)\n    a = a + 1\n    let mut   c = 3\n    io.println(\"\{a} \{b} \{c}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink fix {path} 2>&1; build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let fixed = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    assert(fixed.contains("let (mut a, b) = (1, 2)\n"), "only b loses `mut`:\n{fixed}")
+    assert(fixed.contains("let c = 3\n"), "the gap goes with `mut`:\n{fixed}")
+    assert(r.out.contains("exit=0"), "the fixed program passes in:\n{r.out}")
+    assert(!r.out.contains("UnusedMut") && !r.out.contains("MutationRequiresMut"), "no new W0607 or E0610 in:\n{r.out}")
+}
+
+test "blink fix settles a cascade: a callee that loses its mut frees the caller's" {
+    let path = "build/w0607_cascade.bl"
+    fs.write(path, "fn size(mut xs: List[Int]) -> Int \{ xs.len() }\n\nfn main() \{\n    let mut xs: List[Int] = [1]\n    io.println(\"\{size(xs)}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink fix {path} 2>&1; build/blink fix {path} 2>&1; build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let fixed = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    assert(!fixed.contains("mut"), "both `mut` go:\n{fixed}")
+    assert(r.out.contains("exit=0"), "the fixed program passes in:\n{r.out}")
+}
+
+test "a write to an OR-pattern binder counts for the mut of every alternative" {
+    is_silent(#"type Shape { Circle(Int), Square(Int) }
+
+fn bumped(s: Shape) -> Int {
+    match s {
+        Circle(mut n) | Square(mut n) => {
+            n += 100
+            n
+        }
+    }
+}
+
+fn main() {
+    io.println("{bumped(Shape.Circle(1))}")
+}
+"#, "w0607_or_written")
+    fires_on(#"type Shape { Circle(Int), Square(Int) }
+
+fn read(s: Shape) -> Int {
+    match s {
+        Circle(mut n) | Square(mut n) => n
+    }
+}
+
+fn main() {
+    io.println("{read(Shape.Circle(1))}")
+}
+"#, "w0607_or_read", ["n", "n"])
+}

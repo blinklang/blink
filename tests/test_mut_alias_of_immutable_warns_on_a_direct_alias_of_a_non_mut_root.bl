@@ -1,0 +1,301 @@
+// A place whose root is not `mut` that goes to a `mut` parameter, or is the right side of
+// `let mut b = a`, shares its collections with a name that may change them: MutAliasOfImmutable
+// (W0608, sections/03_types.md §3.6 *Lints*). It is silent where the types share no collection
+// and where the check cannot tell.
+
+import std.fs
+import std.process
+
+let HEAD = "warning[MutAliasOfImmutable]: "
+
+fn check_out(source: Str, tag: Str) -> Str ! FS.Write, FS.Delete, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, source).unwrap()
+    let r = process.run("sh", ["-c", "build/blink check {path} 2>&1; echo exit=$?"]).unwrap()
+    let _ = fs.delete(path)
+    r.out
+}
+
+// The line of each MutAliasOfImmutable warning, in order.
+fn lines_of(out: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut take = false
+    for line in out.split("\n") {
+        if line.starts_with(HEAD) {
+            take = true
+            continue
+        }
+        if take {
+            let t = line.trim()
+            let parts = t.split(":")
+            at.push(parts.get(1).unwrap().parse_int().unwrap())
+            take = false
+        }
+    }
+    at
+}
+
+fn fires_on(source: Str, tag: Str, want: List[Int]) ! FS.Write, FS.Delete, Process.Spawn {
+    let out = check_out(source, tag)
+    assert_eq(lines_of(out), want, "{tag}: in\n{out}")
+    assert(out.contains("exit=0"), "{tag}: a warning does not fail the check:\n{out}")
+}
+
+fn is_silent(source: Str, tag: Str) ! FS.Write, FS.Delete, Process.Spawn {
+    fires_on(source, tag, [])
+}
+
+test "an argument to a mut parameter whose root is not mut gets the warning with the E0610 edit" {
+    let out = check_out(#"fn inner(mut out: List[Int]) { out.push(1) }
+
+fn mid(out: List[Int]) { inner(out) }
+
+fn main() {
+    let o: List[Int] = []
+    mid(o)
+    io.println("{o.len()}")
+}
+"#, "w0608_arg")
+    assert(out.contains("{HEAD}`out` goes to a `mut` parameter, but its root `out` is not `mut`\n  --> build/w0608_arg.bl:3:32"), "head and span in:\n{out}")
+    assert(out.contains("help: the function may change the collections of `out`"), "help in:\n{out}")
+    assert(out.contains("fix: insert `mut`"), "edit in:\n{out}")
+    assert(out.contains("exit=0"), "a warning does not fail the check:\n{out}")
+}
+
+test "blink fix puts mut on the parameter, and the caller's let mut then gets no W0607" {
+    let path = "build/w0608_fix.bl"
+    fs.write(path, "fn inner(mut out: List[Int]) \{ out.push(1) }\n\nfn mid(out: List[Int]) \{ inner(out) }\n\nfn main() \{\n    let mut o: List[Int] = []\n    mid(o)\n    io.println(\"\{o.len()}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink fix {path} 2>&1; build/blink fix {path} 2>&1; build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let fixed = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    assert(fixed.contains("fn mid(mut out: List[Int])"), "mid has `mut out`:\n{fixed}")
+    assert(fixed.contains("let mut o"), "the caller keeps `mut`:\n{fixed}")
+    assert(!r.out.contains("UnusedMut") && !r.out.contains("MutAliasOfImmutable"), "no warning is left in:\n{r.out}")
+    assert(r.out.contains("exit=0"), "the fixed program passes in:\n{r.out}")
+}
+
+test "a let binding that is passed on gets the edit that makes it let mut" {
+    let path = "build/w0608_letfix.bl"
+    fs.write(path, "fn inner(mut out: List[Int]) \{ out.push(1) }\n\nfn main() \{\n    let o: List[Int] = []\n    inner(o)\n    io.println(\"\{o.len()}\")\n}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink fix {path} 2>&1; build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let fixed = fs.read(path).unwrap()
+    let _ = fs.delete(path)
+    assert(fixed.contains("let mut o"), "the binding is `let mut`:\n{fixed}")
+    assert(r.out.contains("exit=0"), "the fixed program passes in:\n{r.out}")
+}
+
+test "let mut b = a with a non-mut a gets the warning and help, but no edit" {
+    let out = check_out(#"fn main() {
+    let a: List[Int] = [1]
+    let mut b = a
+    b.push(2)
+    io.println("{a.len()}")
+}
+"#, "w0608_let")
+    assert(out.contains("{HEAD}`b` shares the collections of `a`"), "head in:\n{out}")
+    assert(out.contains("help: `b` shares `a`'s collections; a change through `b` is visible through `a`"), "help in:\n{out}")
+    assert(!out.contains("fix:"), "no edit in:\n{out}")
+    assert_eq(lines_of(out), [3], "one warning, on the right side:\n{out}")
+}
+
+test "let mut b = a where nothing writes b gets W0607 on b and nothing else" {
+    let out = check_out(#"fn main() {
+    let a: List[Int] = [1]
+    let mut b = a
+    io.println("{b.len()}")
+}
+"#, "w0608_letunused")
+    assert(out.contains("warning[UnusedMut]: `mut` on `b`"), "W0607 in:\n{out}")
+    assert(out.contains(HEAD), "W0608 too in:\n{out}")
+}
+
+test "named and positional arguments, a method receiver form and a field path all fire" {
+    fires_on(#"type Bag { xs: List[Int], n: Int }
+
+fn fill(n: Int, mut l: List[Int]) { l.push(n) }
+fn fill_named(n: Int, *, mut l: List[Int]) { l.push(n) }
+
+trait Fill { fn put(self, mut l: List[Int]) }
+
+impl Fill for Bag {
+    fn put(self, mut l: List[Int]) { l.push(self.n) }
+}
+
+fn main() {
+    let a: List[Int] = []
+    let bag = Bag { xs: [], n: 1 }
+    fill(1, a)
+    fill_named(1, l: a)
+    fill(1, bag.xs)
+    bag.put(a)
+    Fill.put(bag, a)
+    io.println("{a.len()}")
+}
+"#, "w0608_forms", [15, 16, 17, 18, 19])
+}
+
+test "the type must reach a List, Map, Set or StringBuilder, also through fields, tuples, enums and aliases" {
+    fires_on(#"type Inner { items: List[Int] }
+type Outer { inner: Inner }
+type Pair = (Int, Map[Str, Int])
+type Shape { Dot(Set[Int]), Empty }
+type Tree { Node(List[Tree]), Leaf }
+type Names = List[Str]
+
+fn a(mut x: Outer) { }
+fn b(mut x: Pair) { }
+fn c(mut x: Shape) { }
+fn d(mut x: Tree) { }
+fn e(mut x: Names) { }
+fn f(mut x: StringBuilder) { }
+
+fn main() {
+    let o: Outer = Outer { inner: Inner { items: [] } }
+    let p: Pair = (1, Map())
+    let s: Shape = Shape.Empty
+    let t: Tree = Tree.Leaf
+    let n: Names = []
+    let sb = StringBuilder.new()
+    a(o)
+    b(p)
+    c(s)
+    d(t)
+    e(n)
+    f(sb)
+}
+"#, "w0608_reach", [22, 23, 24, 25, 26, 27])
+}
+
+test "types with no shared collection, a type parameter and an unknown type are silent" {
+    is_silent(#"type Plain { n: Int, s: Str, b: Bytes }
+type Next { next: Next?, tag: Str }
+
+fn pl(mut p: Plain) { }
+fn nx(mut p: Next) { }
+fn by(mut b: Bytes) { }
+fn st(mut s: Str) { }
+fn nm(mut n: Int) { }
+fn gen[T](mut v: T) { }
+fn gen_call[T](v: T) { gen(v) }
+
+fn main() {
+    let p = Plain { n: 1, s: "a", b: Bytes.new() }
+    let n = Next { next: None, tag: "a" }
+    let b = Bytes.new()
+    pl(p)
+    nx(n)
+    by(b)
+    st("x")
+    nm(1)
+    gen_call(1)
+}
+"#, "w0608_nocell")
+}
+
+test "a call result, a literal, a temporary, a fn value and a plain let are silent" {
+    is_silent(#"type Bag { xs: List[Int] }
+
+fn inner(mut out: List[Int]) { out.push(1) }
+fn id(xs: List[Int]) -> List[Int] { xs }
+
+fn main() {
+    let a: List[Int] = []
+    inner(id(a))
+    inner([1, 2])
+    inner(a.clone())
+    let f = inner
+    f(a)
+    let b = a
+    let mut c = a.clone()
+    c.push(1)
+    let mut d = [3]
+    d.push(4)
+    io.println("{b.len()} {c.len()} {d.len()}")
+}
+"#, "w0608_silent")
+}
+
+test "a root that is mut is silent" {
+    is_silent(#"type Bag { xs: List[Int] }
+
+fn inner(mut out: List[Int]) { out.push(1) }
+fn mid(mut out: List[Int]) { inner(out) }
+
+fn main() {
+    let mut a: List[Int] = []
+    let mut bag = Bag { xs: [] }
+    inner(a)
+    inner(bag.xs)
+    mid(a)
+    let mut b = a
+    b.push(2)
+    io.println("{a.len()}")
+}
+"#, "w0608_mutroot")
+}
+
+test "an impl method whose trait lacks mut gets the warning with no edit" {
+    let out = check_out(#"trait Tool { fn run(self, out: List[Int]) }
+
+type T { n: Int }
+
+fn inner(mut out: List[Int]) { out.push(1) }
+
+impl Tool for T {
+    fn run(self, out: List[Int]) { inner(out) }
+}
+
+fn main() {
+    let t = T { n: 1 }
+    let l: List[Int] = []
+    t.run(l)
+}
+"#, "w0608_trait")
+    assert(out.contains(HEAD), "warning in:\n{out}")
+    assert(!out.contains("fix:"), "no edit where the trait lacks mut in:\n{out}")
+}
+
+test "a program with an error gets no MutAliasOfImmutable" {
+    let out = check_out(#"fn inner(mut out: List[Int]) { out.push(1) }
+
+fn main() {
+    let a: List[Int] = []
+    inner(a)
+    let y: Str = 1
+}
+"#, "w0608_error")
+    assert_eq(lines_of(out), [], "in:\n{out}")
+}
+
+test "@allow(MutAliasOfImmutable) silences it" {
+    is_silent(#"fn inner(mut out: List[Int]) { out.push(1) }
+
+@allow(MutAliasOfImmutable)
+fn main() {
+    let a: List[Int] = []
+    inner(a)
+}
+"#, "w0608_allow")
+}
+
+test "one program that needs both lints settles under repeated blink fix" {
+    let path = "build/w0608_both.bl"
+    fs.write(path, "fn inner(mut out: List[Int]) \{ out.push(1) }\n\nfn size(mut xs: List[Int]) -> Int \{ xs.len() }\n\nfn mid(out: List[Int]) \{ inner(out) }\n\nfn main() \{\n    let mut o: List[Int] = []\n    let mut p: List[Int] = []\n    mid(o)\n    io.println(\"\{size(p)}\")\n}\n").unwrap()
+    let mut prev = ""
+    let mut rounds = 0
+    let mut stable = false
+    while rounds < 5 && !stable {
+        let _ = process.run("sh", ["-c", "build/blink fix {path} 2>&1"]).unwrap()
+        let now = fs.read(path).unwrap()
+        stable = now == prev
+        prev = now
+        rounds = rounds + 1
+    }
+    let r = process.run("sh", ["-c", "build/blink check --strict {path} 2>&1; echo exit=$?"]).unwrap()
+    let _ = fs.delete(path)
+    assert(stable, "blink fix reaches a fixed point in {rounds} rounds:\n{prev}")
+    assert(prev.contains("fn mid(mut out: List[Int])"), "mid has mut out:\n{prev}")
+    assert(prev.contains("let mut o"), "o keeps mut:\n{prev}")
+    assert(!prev.contains("let mut p"), "p loses mut:\n{prev}")
+    assert(r.out.contains("exit=0"), "the settled program passes in:\n{r.out}")
+}
