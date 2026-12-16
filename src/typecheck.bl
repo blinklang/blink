@@ -38469,6 +38469,8 @@ fn tc_removed_method_result(recv: Int, method: Str) -> Int {
     let k = type_kind(recv)
     if tc_removed_method_replacement(k, method) == "" { return -1 }
     if method == "for_each" { return TYPE_VOID }
+    // The replacement gives a `Result`, so the call has no type that a use of an `Int` could judge.
+    if k == TyKind.Str { return -1 }
     if k == TyKind.Map { TYPE_BOOL } else { recv }
 }
 
@@ -38479,6 +38481,7 @@ fn tc_removed_method_replacement(k: TyKind, method: Str) -> Str {
     if k == TyKind.Map && method == "contains_key" { return "contains" }
     if k == TyKind.List && method == "chain" { return "append" }
     if (k == TyKind.List || k == TyKind.Map) && method == "for_each" { return "for" }
+    if k == TyKind.Str && method == "to_int" { return "parse_int" }
     ""
 }
 
@@ -38574,6 +38577,7 @@ fn tc_report_removed_method(node: Int, recv: Int, tname: Str, method: Str, k: Ty
     let to = tc_removed_method_replacement(k, method)
     if to == "" { return false }
     if method == "for_each" { return tc_report_removed_for_each(node, recv, tname, k) }
+    if k == TyKind.Str && method == "to_int" { return tc_report_removed_str_to_int(node, recv, tname) }
     let args = node_args(node)
     let n = if args == -1 { 0 } else { sublist_length(args) }
     let single = n == 1 && node_kind(sublist_get(args, 0)) != NodeKind.NamedArg
@@ -38611,6 +38615,23 @@ fn tc_report_removed_method(node: Int, recv: Int, tname: Str, method: Str, k: Ty
     if renames {
         tc_attach_fix(before, "replace with", [DiagFixEdit { line: line, col: col, end_line: line, end_col: col + method.byte_len(), text: to }])
     }
+    true
+}
+
+// E0505 for `s.to_int()` on a `Str` (sections/03_types.md §3.2.1 *Parsing*). The replacement gives
+// a `Result`, so the error has a note and help and no edit.
+fn tc_report_removed_str_to_int(node: Int, recv: Int, tname: Str) -> Bool ! Diag.Report {
+    let (line, col) = tc_removed_method_site(node, "to_int")
+    let mut recv_text = if line != 0 { tc_method_receiver_text(node, line, col) } else { "" }
+    if recv_text == "" || recv_text.contains("\n") { recv_text = "s" }
+    let help = "call `{recv_text}.parse_int()` in its place; it gives `Result[Int, ConversionError]`, not an `Int`: add `?` or match on the result, and text such as `\"12x\"` or `\"\"` gives `Err`"
+    let note = "`to_int` was removed from `Str`; `parse_int` reads the whole text and fails on text that is no `Int`"
+    let msg = "unresolved method `.to_int` on type {tname}"
+    if line == 0 {
+        tc_error_naming_types_noted("UnresolvedMethod", UNRESOLVED_METHOD, msg, node, help, [recv], [note])
+        return true
+    }
+    diag_error_span_label_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, msg, node, line, col, col + "to_int".byte_len(), "not found", help, [note])
     true
 }
 
@@ -47667,7 +47688,10 @@ fn tc_check_shift_literal_amount(node: Int) ! TypeCheck.Report, Diag.Report {
     if stamped < 0 { return }
     let t = tc_resolve(resolve_alias_tid(stamped))
     if !is_integer_type(t) { return }
-    let amt = node_str_val(rhs).to_int()
+    let amt = match node_str_val(rhs).parse_int() {
+        Ok(v) => v
+        Err(_) => return
+    }
     let bw = type_bit_width(t)
     if amt < 0 || amt >= bw {
         tc_error_at("shift `{node_op(node)}` amount {amt} out of range for {type_to_str(t)} (must be 0..{bw})", node)
@@ -50087,7 +50111,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 check_builtin_arg(method, 0, TYPE_STR, args_sl, "Str")
                 return make_option_type(TYPE_INT)
             }
-            if method == "to_int" { return TYPE_INT }
             if method == "char_at" {
                 check_builtin_arg(method, 0, TYPE_INT, args_sl, "Str")
                 return make_option_type(TYPE_CHAR)
@@ -54294,9 +54317,10 @@ fn tc_index_pin_open(operand_t: Int, want: Int) -> Int {
 fn tc_tuple_position(item: Int) -> Int {
     if node_kind(item) != NodeKind.IntLit { return -1 }
     let text = node_str_val(item)
-    let n = text.to_int()
-    if "{n}" != text { return -1 }
-    n
+    match text.parse_int() {
+        Ok(n) => if "{n}" == text { n } else { -1 }
+        Err(_) => -1
+    }
 }
 
 fn tc_report_no_index(node: Int, help: Str, notes: List[Str]) ! Diag.Report {
@@ -67211,7 +67235,10 @@ fn tc_er_handler_clause_row(program: Int, key: Str) -> List[Str] ! TypeCheck.Res
 }
 
 fn tc_fr_atom_node(part: Str) -> Int {
-    part.byte_slice(1, part.byte_len()).to_int()
+    match part.byte_slice(1, part.byte_len()).parse_int() {
+        Ok(n) => n
+        Err(_) => -1
+    }
 }
 
 // The effects in the row of fn type `t` with its atoms read; none for a type that is no fn
@@ -68347,7 +68374,10 @@ fn tc_er_part_sources(obj: Int, name: Str, owner: ErOwner, open: Set[Int]) -> Li
 fn tc_er_literal_part(lit: Int, name: Str) -> Int {
     if node_kind(lit) == NodeKind.TupleLit {
         let items = node_elements(lit)
-        let at = name.to_int()
+        let at = match name.parse_int() {
+            Ok(v) => v
+            Err(_) => return -1
+        }
         return if items != -1 && at >= 0 && at < sublist_length(items) { sublist_get(items, at) } else { -1 }
     }
     if node_kind(lit) != NodeKind.StructLit { return -1 }

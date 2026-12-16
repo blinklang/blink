@@ -124,8 +124,8 @@ while count < 10 { count += 1 }
 loop { if done { break } }
 
 // Error handling
-fn parse(s: Str) -> Result[Int, Str] {
-    if s == "" { Err("empty") } else { Ok(s.to_int()) }
+fn parse(s: Str) -> Result[Int, ConversionError] {
+    s.trim().parse_int()
 }
 let val = parse(input)?           // propagate error (in Result-returning fn)
 let val = maybe_val ?? "default"  // unwrap Option with default
