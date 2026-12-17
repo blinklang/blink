@@ -2941,10 +2941,46 @@ fn flag_ref(span: Int, name: Str) -> Int ! Diag.Report {
 // effect handler installed for the body. `as` only binds a name to what the item gives;
 // an `ffi.scope()` bound by it frees its arena on every exit. The items nest outside in,
 // so the first item written is the outermost.
-fn lower_with_block(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag.Report {
+fn lower_with_block(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! State, Diag.Report {
     let items = node_handlers(node)
     let n = if items == -1 { 0 } else { sublist_length(items) }
+    if tail == TAIL_RETURN && with_exit_reads_ok(items, n) {
+        let tid = stmt_tid(node)
+        if tid >= 0 && !cs_is_void_like(tid) && tc_tid_kind(tid) != TyKind.Never {
+            return lower_with_then_return(node, items, n, tid)
+        }
+    }
     wrap_with_items(node, items, n, 0, tail, dest, dest_tid)
+}
+
+// A block handler's scope marks `ok` after its body falls off the end, so a body that
+// returns from inside leaves the mark unset and exit sees false. No other item passes `ok`
+// to what it runs on the way out.
+fn with_exit_reads_ok(items: Int, n: Int) -> Bool ! State, Diag.Report {
+    let mut i = 0
+    while i < n {
+        let item = sublist_get(items, i)
+        if !tc_is_panic_hook_item(item) {
+            let expr = if node_kind(item) == NodeKind.WithResource { node_value(item) } else { item }
+            if cg_eff_block_handler_impl(expr) >= 0 { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// The body stores its value into a local and the scope ends; the fn returns the local
+// after that, so every exit of the scope has run and `ok` was marked first.
+fn lower_with_then_return(node: Int, items: Int, n: Int, tid: Int) -> Int ! State, Diag.Report {
+    let rec = layout_at(tid, Position.Local, node)
+    let _ = ensure_typedef_for(tid)
+    let name = c_mint_local("val")
+    let decl = ir_let(tid, node, rec.c_spelling, name, rec.slot_form, -1)
+    let scope = wrap_with_items(node, items, n, 0, TAIL_ASSIGN, name, tid)
+    if scope < 0 { return -1 }
+    let ret = cg_stmt_return_value(node, ir_var_ref(tid, node, rec.c_spelling, name, rec.slot_form))
+    if ret < 0 { return -1 }
+    ir_block(node, [decl, scope, ret])
 }
 
 fn wrap_with_items(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag.Report {
