@@ -42,6 +42,7 @@ fn probe_main_body(stem: Str, body: Str) -> List[Str] ! FS, Env.Exit, Env.Read, 
     with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
         let path = "build/{stem}_probe.bl"
         let staged_1 = stage_fixture(path, "fn main() \{\n    {body}\n}\n")
+        init_embedded_stdlib()
         diag_reset()
         let program = compile_to_program(staged_1, 1)
         check_types(program)
@@ -96,6 +97,52 @@ test "a mistake inside a labelled argument is still reported" {
 
 test "an io print call without a label stays clean" {
     let got = probe_main_body("tc_lio_clean", #"io.println("k")"#)
+    if got.len() != 0 { io.println("FAIL: clean: drew {got.join(" ; ")}") }
+    assert(got.len() == 0)
+}
+
+// A built-in method declares no keyword parameter, so a label on a call to one is
+// InvalidKeywordArg (E0511), as it is on a user method (§2.13 *Extent of enforcement*). It is
+// one report at the label. Without it the call checked clean and the build stopped on a
+// NamedArg node that the lowering cannot take.
+
+fn stmts(lines: List[Str]) -> Str { lines.join("\n    ") }
+
+test "a label naming the positional parameter of a built-in method is refused" {
+    expect_one_labelled_error("List.set(index:)", probe_main_body("tc_lbm_set", stmts([#"let mut xs = [1]"#, #"xs.set(index: 0, value: 9)"#])),
+        "InvalidKeywordArg: `index` is a positional parameter of `List.set` | pass it without a label")
+    expect_one_labelled_error("List.push(value:)", probe_main_body("tc_lbm_push", stmts([#"let mut xs = [1]"#, #"xs.push(value: 9)"#])),
+        "InvalidKeywordArg: `value` is a positional parameter of `List.push` | pass it without a label")
+    expect_one_labelled_error("List.get(index:)", probe_main_body("tc_lbm_get", stmts([#"let xs = [1]"#, #"let _v = xs.get(index: 0)"#])),
+        "InvalidKeywordArg: `index` is a positional parameter of `List.get` | pass it without a label")
+    expect_one_labelled_error("List.insert(index:)", probe_main_body("tc_lbm_ins", stmts([#"let mut xs = [1]"#, #"xs.insert(index: 0, value: 9)"#])),
+        "InvalidKeywordArg: `index` is a positional parameter of `List.insert` | pass it without a label")
+    expect_one_labelled_error("Map.insert(key:)", probe_main_body("tc_lbm_mins", stmts([#"let mut m: Map[Int, Int] = Map()"#, #"m.insert(key: 1, value: 2)"#])),
+        "InvalidKeywordArg: `key` is a positional parameter of `Map.insert` | pass it without a label")
+    expect_one_labelled_error("Str.byte_at(index:)", probe_main_body("tc_lbm_bat", stmts([#"let s = "abc""#, #"let _b = s.byte_at(index: 1)"#])),
+        "InvalidKeywordArg: `index` is a positional parameter of `Str.byte_at` | pass it without a label")
+}
+
+test "a label naming no parameter of a built-in method is refused" {
+    expect_one_labelled_error("Str.byte_at(i:)", probe_main_body("tc_lbm_i", stmts([#"let s = "abc""#, #"let _b = s.byte_at(i: 1)"#])),
+        "InvalidKeywordArg: `i` names no keyword parameter of `Str.byte_at` | `Str.byte_at` declares no keyword parameters")
+    expect_one_labelled_error("Int.min(other:)", probe_main_body("tc_lbm_min", stmts([#"let n = 3"#, #"let _m = n.min(other: 4)"#])),
+        "InvalidKeywordArg: `other` names no keyword parameter of `Int.min` | `Int.min` declares no keyword parameters")
+}
+
+test "a label on a built-in higher-order method is refused and does not stop the build" {
+    expect_one_labelled_error("List.fold(init:)", probe_main_body("tc_lbm_fold", stmts([#"let plain = fn(a: Int, b: Int) -> Int { a + b }"#, #"let _r = [1].fold(0, init: plain)"#])),
+        "InvalidKeywordArg: `init` names no keyword parameter of `List.fold` | `List.fold` declares no keyword parameters")
+    expect_one_labelled_error("List.fold(zzz:)", probe_main_body("tc_lbm_fold2", stmts([#"let plain = fn(a: Int, b: Int) -> Int { a + b }"#, #"let _r = [1].fold(zzz: 0, plain)"#])),
+        "InvalidKeywordArg: `zzz` names no keyword parameter of `List.fold` | `List.fold` declares no keyword parameters")
+    expect_one_labelled_error("List.map(f:)", probe_main_body("tc_lbm_map", stmts([#"let g = fn(x: Int) -> Int { x }"#, #"let _r = [1].map(f: g)"#])),
+        "InvalidKeywordArg: `f` names no keyword parameter of `List.map` | `List.map` declares no keyword parameters")
+    expect_one_labelled_error("Iterator.map(f:)", probe_main_body("tc_lbm_imap", stmts([#"let g = fn(x: Int) -> Int { x }"#, #"let _r = [1].into_iter().map(f: g)"#])),
+        "InvalidKeywordArg: `f` names no keyword parameter of `Iterator.map` | `Iterator.map` declares no keyword parameters")
+}
+
+test "a built-in method call without a label stays clean" {
+    let got = probe_main_body("tc_lbm_clean", stmts([#"let mut xs = [1]"#, #"xs.set(0, 9)"#, #"xs.push(2)"#, #"let _s = xs.fold(0, fn(a: Int, b: Int) -> Int { a + b })"#]))
     if got.len() != 0 { io.println("FAIL: clean: drew {got.join(" ; ")}") }
     assert(got.len() == 0)
 }
@@ -3551,10 +3598,10 @@ fn label_types(src: Str) -> List[Str] ! FS, Env.Exit, Env.Read, IO, Process.Spaw
     }
 }
 
-test "a closure given by keyword to a built-in method has the type the method gives it" {
-    let got = label_types("fn main() \{\n    let a = [1, 2].map(f: fn(x) \{ \"\{x}\" })\n    let b = [1, 2].fold(0, f: fn(acc, x) \{ acc + x })\n    io.println(\"\{a.len()} \{b}\")\n}\n")
+test "a closure given by keyword to a method has the type the method gives it" {
+    let got = label_types("type Kb \{ w: Int }\ntrait Kr \{ fn run(self, *, f: fn(Int) -> Str) -> Str }\nimpl Kr for Kb \{ fn run(self, *, f: fn(Int) -> Str) -> Str \{ f(self.w) } }\nfn main() \{\n    let a = Kb \{ w: 1 }.run(f: fn(x) \{ \"\{x}\" })\n    io.println(a)\n}\n")
     for g in got { io.println(g) }
-    assert_eq(got, ["Fn(Int) -> Str = Fn(Int) -> Str", "Fn(Int, Int) -> Int = Fn(Int, Int) -> Int"])
+    assert_eq(got, ["Fn(Int) -> Str = Fn(Int) -> Str"])
 }
 
 // Section 3.3 decides this, 5-0: keyword labels are not part of a function type. A
