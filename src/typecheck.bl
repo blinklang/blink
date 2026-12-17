@@ -34524,8 +34524,11 @@ type NrWalkContext {
     // How many handler clauses and `with` bodies enclose the walk; §4.12 decides no site in
     // either.
     handler_depth: Int
+    // The Ident being walked as the head of a path (`Pt.mk()`, `Color.Red`), where a type name is
+    // legal, or -1.
+    type_head: Int
 }
-let mut nr_walk: NrWalkContext = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0 }
+let mut nr_walk: NrWalkContext = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0, type_head: -1 }
 let mut nr_warn_unused: Int = 0
 // The E0301 region-boundary check must run ONLY in the type-inference
 // pass (tc_check_fn/tc_check_body), where annotations are honored (final_tid =
@@ -40968,7 +40971,7 @@ fn resolve_names(program: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Repor
     nr_name_top.clear()
     nr_scope_frames = []
     nr_scope_depth = 0
-    nr_walk = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0 }
+    nr_walk = NrWalkContext { loop_depth: 0, closure_depth: 0, with_ptr_depth: 0, in_trait_or_impl: false, self_target: -1, untyped_params: Set(), handler_depth: 0, type_head: -1 }
     nr_warn_unused = 1
     nr_impl_type_names = []
     nr_impl_method_names = []
@@ -43048,6 +43051,27 @@ fn is_interp_literal_part(part: Int) -> Int {
     0
 }
 
+// The head of `Pt.mk()` or `Color.Red` is a name, and the walk of its object reaches the Ident arm
+// as it reaches a read. The caller marks the head first, so the arm tells the two apart.
+fn nr_mark_type_head(obj: Int) {
+    if obj != -1 && node_kind(obj) == NodeKind.Ident { nr_walk.type_head = obj }
+}
+
+// A type, alias or trait name read as a value: the name names no value.
+fn nr_report_type_read(node: Int, name: Str, is_trait: Bool) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if nr_walk.type_head == node { return }
+    let decl = nr_resolve_bare_decl(name, nr_current_module)
+    let what = if is_trait {
+        "a trait"
+    } else if decl != -1 && node_kind(decl) == NodeKind.TypeDef && node_value(decl) != -1 {
+        "a type alias"
+    } else {
+        "a type"
+    }
+    tc_errors.push("undefined variable `{name}`")
+    diag_error_at("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{name}`", node, tc_type_name_help(name, what))
+}
+
 @allow(UnrestoredMutation, IncompleteStateRestore)
 fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if node == -1 { return }
@@ -43254,7 +43278,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         }
         // A binder shadows a type of the same name, and a type parameter is not a value.
         let names_type = tc_name_is_tparam_in_scope(name) == 0
-        if names_type && is_builtin_fn(name) != 0 { return }
+        // `Map` and `Set` are in both lists: the call arm reads the call, so a read is of the type.
+        if names_type && is_builtin_fn(name) != 0 && is_known_type(name) == 0 { return }
         if names_type && is_known_type(name) != 0 {
             if nr_check_selective_access(name, node) != 0 { return }
             if is_private_access("type", name) != 0 {
@@ -43264,6 +43289,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 return
             }
             tc_mark_symbol_used(name)
+            nr_report_type_read(node, name, false)
             return
         }
         if is_trait_name(name) != 0 {
@@ -43275,6 +43301,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 return
             }
             tc_mark_bare_use(name, nr_resolve_trait_decl(name))
+            nr_report_type_read(node, name, true)
             return
         }
         // §10.5: a qualifier is used only in `q.y`, and the arms of `q.y` do not reach here.
@@ -43406,6 +43433,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     }
                 }
             } else if callee_kind == NodeKind.IndexExpr && tc_index_is_type_application(callee) == 0 {
+                nr_mark_type_head(node_obj(callee))
                 nr_check_node(node_obj(callee))
                 nr_note_index_site(callee, node_index(callee), INDEX_CALLED_READ)
             } else {
@@ -43483,6 +43511,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 tc_method_calls.receiver_failed.insert(node, 1)
             } else if !ue_handle_recv &&!nr_names_tparam_head(obj) && (node_kind(obj) != NodeKind.Ident || is_builtin_namespace(tc_call_head_name(node)) == 0 || (nr_top_index(node_name(obj)) != -1 && !nr_namespace_binding_out_of_scope(node_name(obj)))) {
                 let receiver_diags = diag_entry_count()
+                nr_mark_type_head(obj)
                 nr_check_node(obj)
                 if diag_any_errors_since(receiver_diags) > 0 { tc_method_calls.receiver_failed.insert(node, 1) }
             }
@@ -43597,6 +43626,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 }
             }
             if is_mod_fa == 0 && !nr_names_tparam_head(obj) {
+                nr_mark_type_head(obj)
                 nr_check_node(obj)
             }
         }
@@ -43612,6 +43642,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             tc_errors.push("type arguments with no call")
             diag_error_at("TypeArgsWithoutCall", TYPE_ARGS_WITHOUT_CALL, "type argument `[{ty_name}]` has no call to apply to", node, "type arguments belong to a call, as in `{fn_text}[{ty_name}]()`; to keep the function as a value, annotate the binding with its function type")
             if tc_module_type_level_hit(obj) != -1 { tc_calls.reported.insert(obj, 1) }
+            nr_mark_type_head(obj)
             nr_check_node(obj)
             return
         }
@@ -64150,14 +64181,18 @@ fn tc_variant_read_help(module: Str, member: Str) -> Str ! Diag.Report {
     if how == "" { "{head}, but this file cannot name an enum that has it" } else { "{head}: {how}" }
 }
 
+fn tc_type_name_help(name: Str, what: Str) -> Str {
+    "`{name}` is {what}, not a value"
+}
+
 // A built-in call and an effect have a name in the module, and no value to read. So have a
 // type, an alias, a trait and a variant (`hit` is its declaration, or -1).
 fn tc_report_member_read_as_value(node: Int, q: Str, member: Str, qual_mod: Str, hit: Int) ! Diag.Report {
     if hit != -1 {
         let help = match node_kind(hit) {
             NodeKind.TypeVariant => tc_variant_read_help(qual_mod, member)
-            NodeKind.TraitDef => "`{member}` is a trait, not a value"
-            _ => if node_value(hit) != -1 { "`{member}` is a type alias, not a value" } else { "`{member}` is a type, not a value" }
+            NodeKind.TraitDef => tc_type_name_help(member, "a trait")
+            _ => tc_type_name_help(member, if node_value(hit) != -1 { "a type alias" } else { "a type" })
         }
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` cannot be read as a value", node, help)
         return

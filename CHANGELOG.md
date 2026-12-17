@@ -21,6 +21,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 ## Fixes (v0.66.0)
 
 - **A type, alias, trait or variant read as a value through a module, `let x = hlp.Pt`, is an error, not an internal compiler error.** It was `internal compiler error[NodeCarriesNoType]`, and `[1].map(hlp.Blue)` gave a wrong `CannotInferType`. Now the error is "`hlp.Pt` cannot be read as a value", and the help says that the name is a type, a type alias or a trait. For a variant, the help names the pub enum to import and the form `Color.Red`.
+- **A type, alias or trait name read as a value, `let p = Pt`, `"\{Pt}"`, `[1].map(Pt)`, is an error, not an internal compiler error.** This holds for the built-in names too (`Int`, `List`, `Eq`). The error is "undefined variable `Pt`", and the help says "`Pt` is a type, not a value" (or "a type alias", "a trait"). A name that heads a path, such as `Pt.mk()` or `Color.Red`, is still legal.
 
 - **A built-in call through an import alias, `import std.fs as f` then `f.write(..)`, is the built-in call (section 10.5).** It was error E0505 "no member `write` on module `f`". Now `f.m(..)` is the call `fs.m(..)` when `fs.m` is a built-in call: it needs the same effect row, a `with` handler for the effect answers it, and its argument and result types are checked. A message names the call as you wrote it (`f.write`). A name that is not a built-in call, such as `f.nope()` or `r.int(..)` with `import std.random as r`, is still an error.
 
