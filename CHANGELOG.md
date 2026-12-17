@@ -20,6 +20,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (v0.66.0)
 
+- **A type, alias, trait or variant read as a value through a module, `let x = hlp.Pt`, is an error, not an internal compiler error.** It was `internal compiler error[NodeCarriesNoType]`, and `[1].map(hlp.Blue)` gave a wrong `CannotInferType`. Now the error is "`hlp.Pt` cannot be read as a value", and the help says that the name is a type, a type alias or a trait. For a variant, the help names the pub enum to import and the form `Color.Red`.
+
 - **A built-in call through an import alias, `import std.fs as f` then `f.write(..)`, is the built-in call (section 10.5).** It was error E0505 "no member `write` on module `f`". Now `f.m(..)` is the call `fs.m(..)` when `fs.m` is a built-in call: it needs the same effect row, a `with` handler for the effect answers it, and its argument and result types are checked. A message names the call as you wrote it (`f.write`). A name that is not a built-in call, such as `f.nope()` or `r.int(..)` with `import std.random as r`, is still an error.
 
 - **`fs.read` of a directory gives `Err` with EISDIR, and `fs.read` reads a pipe or a `/proc` file in full.** A directory ended the program with "out of memory", and so did an `import` whose `.bl` path is a directory. Now `fs.read` gives `Err(FsError)` with EISDIR, and the import gives the error `read src/d.bl: Is a directory` at the import. `fs.read` took the size from `ftell`, so a pipe or a `/proc` file gave an empty string. It now reads to end of file.

@@ -36705,16 +36705,14 @@ fn tc_bare_variant_enums(name: Str, site: Int) -> List[Int] {
     enums
 }
 
-// The help lists every candidate enum: the site as written behind each one the module can
-// name, and the import that reaches each one it cannot name yet. A machine fix exists only
-// when there is one candidate and the module can name it; with two or more, no one qualifier
-// is the right one.
-fn tc_report_unqualified_variant(name: Str, enums: List[Int], node: Int) ! Diag.Report {
-    let shown = match node_kind(node) {
-        NodeKind.Call => tc_bare_call_written(node, name)
-        NodeKind.StructLit => "{name} \{ ... }"
-        _ => name
-    }
+// What the file may write to reach a variant through each of `enums`: the qualifier an enum
+// already has here, or the import that would give it one. `shown` is the variant as written.
+type VariantReach {
+    help: Str
+    quals: List[Str]
+}
+
+fn tc_variant_reach_help(enums: List[Int], shown: Str) -> VariantReach ! Diag.Report {
     let mut quals: List[Str] = []
     let mut imports: List[Str] = []
     for e in enums {
@@ -36729,7 +36727,22 @@ fn tc_report_unqualified_variant(name: Str, enums: List[Int], node: Int) ! Diag.
     let mut parts: List[Str] = []
     if forms.len() > 0 { parts.push("write {tc_series(forms, "or")}") }
     for imp in imports { parts.push(imp) }
-    let help = parts.join("; or ")
+    VariantReach { help: parts.join("; or "), quals: quals }
+}
+
+// The help lists every candidate enum: the site as written behind each one the module can
+// name, and the import that reaches each one it cannot name yet. A machine fix exists only
+// when there is one candidate and the module can name it; with two or more, no one qualifier
+// is the right one.
+fn tc_report_unqualified_variant(name: Str, enums: List[Int], node: Int) ! Diag.Report {
+    let shown = match node_kind(node) {
+        NodeKind.Call => tc_bare_call_written(node, name)
+        NodeKind.StructLit => "{name} \{ ... }"
+        _ => name
+    }
+    let reach = tc_variant_reach_help(enums, shown)
+    let quals = reach.quals
+    let help = reach.help
     let before = diag_entry_count()
     diag_error_at("UnqualifiedVariant", UNQUALIFIED_VARIANT, "variant `{name}` needs its enum in an expression", node, help)
     // A site checked twice adds no second entry, and the last entry is then another one.
@@ -38341,7 +38354,26 @@ fn tc_receiver_type(recv: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Dia
     t
 }
 
-fn tc_receiver_names_no_value(recv: Int) -> Bool ! State {
+// The declaration of `q.Name`, read through a module qualifier that no local hides, when it is
+// a type-level name the reading module may name, or -1.
+fn tc_module_type_level_hit(node: Int) -> Int ! State, Diag.Report {
+    if node_kind(node) != NodeKind.FieldAccess { return -1 }
+    let q = node_obj(node)
+    if q == -1 || node_kind(q) != NodeKind.Ident { return -1 }
+    let qual_mod = tc_site_qualifier_module(node_name(q), node)
+    if qual_mod == "" || nr_receiver_is_defined(node_name(q)) != 0 { return -1 }
+    let hit = tc_qualified_name_hit(qual_mod, node_name(node), tc_global_read_decl.get(node) ?? -1)
+    if tc_hit_is_type_level_name(hit) { hit } else { -1 }
+}
+
+// `q.Trait` as the receiver of a call. The call reports that the receiver has no type.
+fn tc_receiver_is_module_trait(recv: Int) -> Bool ! State, Diag.Report {
+    let hit = tc_module_type_level_hit(recv)
+    hit != -1 && node_kind(hit) == NodeKind.TraitDef
+}
+
+fn tc_receiver_names_no_value(recv: Int) -> Bool ! State, Diag.Report {
+    if recv != -1 && tc_receiver_is_module_trait(recv) { return true }
     if recv == -1 || node_kind(recv) != NodeKind.Ident { return false }
     let name = node_name(recv)
     if is_variant_name(name) != 0 && tc_names_a_type(name) && tc_tid_is_no_info(nr_get_type(name)) != 0 { return true }
@@ -43438,6 +43470,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                             tc_mark_symbol_used(outer_field)
                             let dotted_mod = tc_module_import_path(nr_qualifier_module_here(inner_name), node_module(node))
                             diag_error_at("ModuleQualifiedType", MODULE_QUALIFIED_TYPE, "cannot access type member `{mid_field}.{outer_field}` via module qualifier — {tc_import_help(mid_field, dotted_mod, outer_field)}", node, "enum variants and type members use type qualifiers, not module qualifiers")
+                            tc_calls.reported.insert(obj, 1)
                             return
                         }
                     }
@@ -43557,6 +43590,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                             tc_mark_symbol_used(outer_field)
                             let dotted_mod = tc_module_import_path(nr_qualifier_module_here(inner_name), node_module(node))
                             diag_error_at("ModuleQualifiedType", MODULE_QUALIFIED_TYPE, "cannot access type member `{mid_field}.{outer_field}` via module qualifier — {tc_import_help(mid_field, dotted_mod, outer_field)}", node, "enum variants and type members use type qualifiers, not module qualifiers")
+                            tc_calls.reported.insert(obj, 1)
                             return
                         }
                     }
@@ -43577,6 +43611,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             tc_bracket_sites.insert(node, BRACKET_TYPE_ARGS)
             tc_errors.push("type arguments with no call")
             diag_error_at("TypeArgsWithoutCall", TYPE_ARGS_WITHOUT_CALL, "type argument `[{ty_name}]` has no call to apply to", node, "type arguments belong to a call, as in `{fn_text}[{ty_name}]()`; to keep the function as a value, annotate the binding with its function type")
+            if tc_module_type_level_hit(obj) != -1 { tc_calls.reported.insert(obj, 1) }
             nr_check_node(obj)
             return
         }
@@ -51836,10 +51871,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                     // A walk before the boundary check does not see a local that hides the
                     // module, and each later one reads this node again.
-                    if qual_hit == -1 && tc_boundary_check_active != 0 && !nr_is_call_on_collided_qualifier(node) {
+                    if tc_boundary_check_active != 0 && (qual_hit == -1 || tc_hit_is_type_level_name(qual_hit)) && !nr_is_call_on_collided_qualifier(node) {
                         if !tc_calls.reported.contains(node) {
                             tc_calls.reported.insert(node, 1)
-                            tc_report_member_read_as_value(node, obj_name, fname)
+                            tc_report_member_read_as_value(node, obj_name, fname, qual_mod, qual_hit)
                         }
                         return tc_error_recovery_tid()
                     }
@@ -64091,8 +64126,42 @@ fn tc_is_removed_fs_errno(q: Str, imported: Str, member: Str) -> Bool {
     member == "errno" && (imported == STD_FS_KEY || (q == "fs" && imported == ""))
 }
 
-// A built-in call and an effect have a name in the module, and no value to read.
-fn tc_report_member_read_as_value(node: Int, q: Str, member: Str) ! Diag.Report {
+// A type, an alias, a trait or a variant that the reading module may name. It has no value to
+// read. A private one keeps the report of its privacy check.
+fn tc_hit_is_type_level_name(hit: Int) -> Bool ! Diag.Report {
+    if hit < 0 { return false }
+    let k = node_kind(hit)
+    if k != NodeKind.TypeDef && k != NodeKind.TypeVariant && k != NodeKind.TraitDef { return false }
+    nr_decl_private(hit) == 0
+}
+
+// The help for a variant read as a value: a variant is reached through its type (section 10.1
+// of sections/07_trust_modules_metadata.md). The pub enums of the module that have it say how.
+fn tc_variant_read_help(module: Str, member: Str) -> Str ! Diag.Report {
+    let mut enums: List[Int] = []
+    for c in nr_decls_by_name.get(member) ?? [] {
+        if node_kind(c) != NodeKind.TypeVariant || nr_decl_owner(c) != module { continue }
+        let en = nr_privacy.variant_enum.get(c) ?? -1
+        if en == -1 || node_is_pub(en) == 0 || enums.contains(en) { continue }
+        enums.push(en)
+    }
+    let how = tc_variant_reach_help(enums, member).help
+    let head = "`{member}` is a variant, and a variant is reached through its type"
+    if how == "" { "{head}, but this file cannot name an enum that has it" } else { "{head}: {how}" }
+}
+
+// A built-in call and an effect have a name in the module, and no value to read. So have a
+// type, an alias, a trait and a variant (`hit` is its declaration, or -1).
+fn tc_report_member_read_as_value(node: Int, q: Str, member: Str, qual_mod: Str, hit: Int) ! Diag.Report {
+    if hit != -1 {
+        let help = match node_kind(hit) {
+            NodeKind.TypeVariant => tc_variant_read_help(qual_mod, member)
+            NodeKind.TraitDef => "`{member}` is a trait, not a value"
+            _ => if node_value(hit) != -1 { "`{member}` is a type alias, not a value" } else { "`{member}` is a type, not a value" }
+        }
+        diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` cannot be read as a value", node, help)
+        return
+    }
     // An alias spelled like a built-in namespace names its own module (section 10.5).
     let module = tc_qualifier_module_at(q, node)
     if tc_alias_namespace(q, member, node) != "" || tc_module_is_namespace_call(module, q, member) {

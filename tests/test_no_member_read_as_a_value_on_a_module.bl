@@ -3,7 +3,7 @@
 
 import compile_test_helpers
 
-let HELPER = "pub fn inc(x: Int) -> Int \{ x + 1 }\nfn secret(x: Int) -> Int \{ x }\npub type Color \{ Red, Blue }\npub let K = 3\npub effect Lg\n"
+let HELPER = "pub fn inc(x: Int) -> Int \{ x + 1 }\nfn secret(x: Int) -> Int \{ x }\npub type Color \{ Red, Blue, Pay(Int) }\npub type Shade \{ Red }\npub type Pt \{ x: Int }\npub type Al = Pt\npub trait Tr \{ fn m(self) -> Int }\npub let K = 3\npub effect Lg\n"
 
 fn no_member(body: Str, tag: Str) ! Process.Spawn, FS.Write, FS.Read, FS.Delete, Env.Read, IO.Print {
     let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ {body} }\n", "nmv", HELPER, tag)
@@ -108,4 +108,168 @@ test "an alias spelled like another import's module does not get that module's h
     let out = compile_test_helpers.compile_xmod_capture(src, "nmv", helper, "nmv_alias_other")
     compile_test_helpers.expect_contains(out, "no member `Write` on module `fs`", "nmv_alias_other")
     assert(!out.contains("cannot be read as a value"), out)
+}
+
+// A type, an alias, a trait or a variant has a name in the module and no value to read. The
+// report is one, at the member, and the help says what the name is.
+fn type_name_read(body: Str, tag: Str, member: Str, help: Str) ! Process.Spawn, FS.Write, FS.Read, FS.Delete, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ {body} }\n", "nmv", HELPER, tag)
+    compile_test_helpers.expect_contains(out, "`nmv.{member}` cannot be read as a value", tag)
+    compile_test_helpers.expect_contains(out, help, tag)
+    assert(!out.contains("internal compiler error"), out)
+    assert(!out.contains("no member"), out)
+    assert(!out.contains("CannotInferType"), out)
+    assert_eq(out.split("cannot be read as a value").len(), 2)
+}
+
+test "a struct type read as a value is a type, not a value" {
+    type_name_read("let _ = nmv.Pt", "nmv_struct", "Pt", "`Pt` is a type, not a value")
+}
+
+test "an enum type read as a value is a type, not a value" {
+    type_name_read("let _ = nmv.Color", "nmv_enum", "Color", "`Color` is a type, not a value")
+}
+
+test "a type alias read as a value is a type alias, not a value" {
+    type_name_read("let _ = nmv.Al", "nmv_alias", "Al", "`Al` is a type alias, not a value")
+}
+
+test "a trait read as a value is a trait, not a value" {
+    type_name_read("let _ = nmv.Tr", "nmv_trait", "Tr", "`Tr` is a trait, not a value")
+}
+
+test "a payload variant read as a value says the variant is reached through its type" {
+    type_name_read("let _ = nmv.Pay", "nmv_payload", "Pay", "add `Color` to your import: `import nmv.\{Color}` then use `Color.Pay`")
+}
+
+test "a variant that two pub enums share names each enum in the help" {
+    let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ let _ = nmv.Red }\n", "nmv", HELPER, "nmv_two_enums")
+    compile_test_helpers.expect_contains(out, "`nmv.Red` cannot be read as a value", "nmv_two_enums")
+    compile_test_helpers.expect_contains(out, "`Color.Red`", "nmv_two_enums")
+    compile_test_helpers.expect_contains(out, "`Shade.Red`", "nmv_two_enums")
+    assert(!out.contains("`nmv.Color.Red`"), out)
+    assert(!out.contains("internal compiler error"), out)
+}
+
+test "a type name read in an interpolation, a map and a call argument reports once" {
+    type_name_read("let _ = \"\{nmv.Pt}\"", "nmv_t_interp", "Pt", "`Pt` is a type, not a value")
+    type_name_read("let _ = [1].map(nmv.Pt)", "nmv_t_map", "Pt", "`Pt` is a type, not a value")
+    type_name_read("let _ = [1].map(nmv.Pay)", "nmv_v_map", "Pay", "`Color.Pay`")
+    type_name_read("io.println(nmv.Al)", "nmv_t_arg", "Al", "`Al` is a type alias, not a value")
+}
+
+test "a type name read through an import alias is reported with the module path" {
+    let out = compile_test_helpers.compile_xmod_capture("import nmv as q\nfn main() \{ let _ = q.Pay\n let _ = q.Pt }\n", "nmv", HELPER, "nmv_alias_type")
+    compile_test_helpers.expect_contains(out, "`q.Pay` cannot be read as a value", "nmv_alias_type")
+    compile_test_helpers.expect_contains(out, "`q.Pt` cannot be read as a value", "nmv_alias_type")
+    compile_test_helpers.expect_contains(out, "import nmv.\{Color}", "nmv_alias_type")
+    assert(!out.contains("internal compiler error"), out)
+}
+
+test "a struct literal and a type annotation through the module still compile" {
+    let src = "import nmv\nfn get(p: nmv.Pt) -> Int \{ p.x }\nfn main() \{ let p = nmv.Pt \{ x: 3 }\n io.println(\"\{get(p)}\") }\n"
+    compile_test_helpers.expect_compiles_clean(compile_test_helpers.compile_xmod_capture(src, "nmv", HELPER, "nmv_type_ok"), "nmv_type_ok")
+}
+
+test "a private variant read as a value keeps its privacy report" {
+    let helper = "type Hidden \{ Hid, Hid2(Int) }\npub fn f() \{ }\n"
+    let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ let _ = nmv.Hid2 }\n", "nmv", helper, "nmv_private_variant")
+    compile_test_helpers.expect_contains(out, "PrivateItemAccess", "nmv_private_variant")
+    assert(!out.contains("cannot be read as a value"), out)
+    assert(!out.contains("`Hidden`"), out)
+}
+
+// A type-level name at the head of a longer path gets one user error, from the form that
+// owns the path or from the read, and never an internal compiler error.
+fn one_error(body: Str, tag: Str, want: Str) ! Process.Spawn, FS.Write, FS.Read, FS.Delete, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ {body} }\n", "nmv", HELPER, tag)
+    compile_test_helpers.expect_contains(out, want, tag)
+    assert(!out.contains("internal compiler error"), out)
+    assert_eq(out.split("\"severity\":\"error\"").len(), 2, out)
+}
+
+test "a variant at the head of a path is read as a value" {
+    one_error("let _ = nmv.Pay.x", "nmv_h_var_field", "`nmv.Pay` cannot be read as a value")
+    one_error("let _ = nmv.Pay.foo()", "nmv_h_var_call", "`nmv.Pay` cannot be read as a value")
+    one_error("let _ = nmv.Pay.a.b", "nmv_h_var_deep", "`nmv.Pay` cannot be read as a value")
+    one_error("nmv.Pay.x = 1", "nmv_h_var_assign", "`nmv.Pay` cannot be read as a value")
+}
+
+test "a trait at the head of a path is read as a value unless a call holds it" {
+    one_error("let _ = nmv.Tr.m", "nmv_h_trait_field", "`nmv.Tr` cannot be read as a value")
+    one_error("let _ = nmv.Tr.a.b", "nmv_h_trait_deep", "`nmv.Tr` cannot be read as a value")
+    one_error("nmv.Tr.x = 1", "nmv_h_trait_assign", "`nmv.Tr` cannot be read as a value")
+    one_error("let _ = nmv.Tr.m(1)", "nmv_h_trait_call", "the type of the receiver is not known")
+}
+
+test "a type or an alias at the head of a path keeps the report of the path" {
+    one_error("let _ = nmv.Pt.nope", "nmv_h_t_field", "ModuleQualifiedType")
+    one_error("let _ = nmv.Pt.x", "nmv_h_t_x", "ModuleQualifiedType")
+    one_error("let _ = nmv.Pt.nope()", "nmv_h_t_call", "ModuleQualifiedType")
+    one_error("let _ = nmv.Al.x", "nmv_h_a_field", "ModuleQualifiedType")
+    one_error("let _ = nmv.Al.mk()", "nmv_h_a_call", "ModuleQualifiedType")
+    one_error("let _ = nmv.Color.Nope", "nmv_h_e_nope", "ModuleQualifiedType")
+    one_error("let _ = nmv.Pt.a.b", "nmv_h_t_deep", "ModuleQualifiedType")
+    one_error("nmv.Pt.x = 1", "nmv_h_t_assign", "ModuleQualifiedType")
+}
+
+test "a type-level name read as an assignment target, a match subject or an operand reports once" {
+    one_error("nmv.Pt = 1", "nmv_u_assign", "`nmv.Pt` cannot be read as a value")
+    one_error("match nmv.Pay \{ _ => \{} }", "nmv_u_match", "`nmv.Pay` cannot be read as a value")
+    one_error("let _ = nmv.Pt + 1", "nmv_u_binop", "`nmv.Pt` cannot be read as a value")
+    one_error("let _ = 1 + nmv.Pay", "nmv_u_binop_v", "`nmv.Pay` cannot be read as a value")
+    one_error("let _ = nmv.Tr == 1", "nmv_u_eq", "`nmv.Tr` cannot be read as a value")
+}
+
+test "a place method on a type head is reported once, by the path" {
+    one_error("let _ = nmv.Pt.x.read(1)", "nmv_p_read", "ModuleQualifiedType")
+    one_error("let _ = nmv.Al.x.read(1)", "nmv_p_alias_read", "ModuleQualifiedType")
+    one_error("let _ = nmv.Color.x.write(1, 2, 3)", "nmv_p_write", "ModuleQualifiedType")
+}
+
+test "type arguments on a type head are reported once, by the index" {
+    one_error("let _ = nmv.Pt[Int]", "nmv_p_targs", "TypeArgsWithoutCall")
+}
+
+test "type arguments on a name the module does not have also report the missing name" {
+    let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ let _ = nmv.nope[Int] }\n", "nmv", "pub fn f() \{ }\n", "nmv_missing_targs")
+    compile_test_helpers.expect_contains(out, "TypeArgsWithoutCall", "nmv_missing_targs")
+    compile_test_helpers.expect_contains(out, "no member `nope`", "nmv_missing_targs")
+}
+
+test "an optional chain on a type-level head reports once" {
+    one_error("let _ = nmv.Pt?.x", "nmv_q_field", "`nmv.Pt` cannot be read as a value")
+    one_error("let _ = nmv.Pt?.mk()", "nmv_q_call", "`nmv.Pt` cannot be read as a value")
+    one_error("let _ = nmv.Tr?.m(1)", "nmv_q_trait", "`nmv.Tr` cannot be read as a value")
+}
+
+test "a private type, alias and trait read as a value keep the privacy report only" {
+    let helper = "type Hp \{ x: Int }\ntype Ha = Hp\ntrait Ht \{ fn m(self) -> Int }\npub fn f() \{ }\n"
+    for (i, m) in ["Hp", "Ha", "Ht"].enumerate() {
+        let out = compile_test_helpers.compile_xmod_capture("import nmv\nfn main() \{ let _ = nmv.{m} }\n", "nmv", helper, "nmv_priv_{i}")
+        compile_test_helpers.expect_contains(out, "PrivateItemAccess", "nmv_priv_{i}")
+        assert(!out.contains("cannot be read as a value"), out)
+        assert(!out.contains("internal compiler error"), out)
+        assert_eq(out.split("\"severity\":\"error\"").len(), 2, out)
+    }
+}
+
+test "a local that hides the module reads its field named like a type" {
+    let src = "import nmv\ntype Nh \{ Pt: Int }\nfn main() \{ let nmv = Nh \{ Pt: 1 }\n let _ = nmv.Pt }\n"
+    compile_test_helpers.expect_compiles_clean(compile_test_helpers.compile_xmod_capture(src, "nmv", HELPER, "nmv_hide_type"), "nmv_hide_type")
+}
+
+test "a variant whose enum the file imports is reached by writing the enum" {
+    let src = "import nmv.\{Color}\nfn main() \{ let _ = nmv.Pay }\n"
+    let out = compile_test_helpers.compile_xmod_capture(src, "nmv", HELPER, "nmv_imported_enum")
+    compile_test_helpers.expect_contains(out, "`nmv.Pay` cannot be read as a value", "nmv_imported_enum")
+    compile_test_helpers.expect_contains(out, "write `Color.Pay`", "nmv_imported_enum")
+    assert(!out.contains("to your import"), out)
+}
+
+test "a variant whose enum name the file declares itself offers no enum to write" {
+    let src = "import nmv\ntype Color \{ Grey }\nfn main() \{ let _ = nmv.Red }\n"
+    let out = compile_test_helpers.compile_xmod_capture(src, "nmv", "pub type Color \{ Red }\n", "nmv_own_enum")
+    compile_test_helpers.expect_contains(out, "this file cannot name an enum that has it", "nmv_own_enum")
+    assert(!out.contains("write `Color.Red`"), out)
 }
