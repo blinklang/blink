@@ -1,0 +1,110 @@
+// A method the compiler makes for a type (a derived eq, debug, clone, hash, to_json, from_json,
+// a str-backed enum's from_str or an enum's to_int) is not removed by a private trait of another
+// module that has a method of the same name (sections/07 section 10.6): that trait gives the
+// caller nothing, so the made method answers. A trait the caller can see still wins.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+}
+
+fn new_package(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_hidden_trait_method.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files {
+        fs.write("{dir}/src/{f.0}.bl", f.1).unwrap()
+    }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn expect_runs(files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check", "run --no-per-module", "run --per-module"] {
+        let r = blink_in(dir, args)
+        let good = r.success() && (args == "check" || r.out.trim().ends_with(want))
+        if !good {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+// A refused program whose report has `want` and does not have `absent`.
+fn expect_refused_without(files: List[(Str, Str)], want: Str, absent: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in(dir, "check")
+    cleanup(dir)
+    let good = !r.success() && r.out.contains(want) && !r.out.contains(absent)
+    if !good { io.eprintln(r.out) }
+    assert(good)
+}
+
+test "a private trait of another module does not remove the derived eq" {
+    expect_runs([("lib_m", "@derive(Eq)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn eq(self, o: Int) -> Int }\nimpl Hid for Cfg \{ fn eq(self, o: Int) -> Int \{ 6 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{Cfg, cfg}\nfn main() \{\n    let c = cfg()\n    io.println(\"\{c.eq(c)}\")\n}\n")], "true")
+}
+
+test "a private trait of another module does not remove the derived debug" {
+    expect_runs([("lib_m", "@derive(Debug)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn debug(self) -> Int }\nimpl Hid for Cfg \{ fn debug(self) -> Int \{ 6 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{Cfg, cfg}\nfn main() \{\n    let c = cfg()\n    io.println(\"\{c.debug()}\")\n}\n")], "Cfg \{ n: 1 }")
+}
+
+test "a private trait of another module does not remove the derived clone" {
+    expect_runs([("lib_m", "@derive(Clone)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn clone(self) -> Int }\nimpl Hid for Cfg \{ fn clone(self) -> Int \{ 6 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{Cfg, cfg}\nfn main() \{\n    let c = cfg()\n    io.println(\"\{c.clone().n}\")\n}\n")], "1")
+}
+
+test "a private trait of another module does not remove the derived hash" {
+    expect_runs([("lib_m", "@derive(Eq, Hash)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn hash(self) -> Int }\nimpl Hid for Cfg \{ fn hash(self) -> Int \{ 6 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{Cfg, cfg}\nfn main() \{\n    let c = cfg()\n    io.println(\"\{c.hash() == c.hash()}\")\n}\n")], "true")
+}
+
+test "a private trait of another module does not remove the derived to_json and from_json" {
+    expect_runs([("lib_m", "@derive(Serialize, Deserialize, Debug)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn to_json(self) -> Int\n  fn from_json(s: Str) -> Int }\nimpl Hid for Cfg \{ fn to_json(self) -> Int \{ 6 }\n  fn from_json(s: Str) -> Int \{ 7 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{Cfg, cfg}\nfn main() \{\n    let c = cfg()\n    let r = Cfg.from_json(c.to_json())\n    io.println(\"\{r.unwrap().debug()}\")\n}\n")], "Cfg \{ n: 1 }")
+}
+
+test "a private trait of another module does not remove the to_int of an enum" {
+    expect_runs([("lib_m", "trait Hid \{ fn to_int(self) -> Int\n  fn name(self) -> Int }\npub type En \{ Aa\n  Bb }\nimpl Hid for En \{ fn to_int(self) -> Int \{ 60 }\n  fn name(self) -> Int \{ 61 } }\npub fn en() -> En \{ En.Bb }\n"), ("main", "import lib_m.\{en}\nfn main() \{ io.println(\"\{en().to_int()}\") }\n")], "1")
+}
+
+test "a private trait of another module does not remove the from_str and to_str of a str-backed enum" {
+    expect_runs([("lib_m", "trait Hid \{ fn from_str(s: Str) -> Int\n  fn to_str(self) -> Int }\npub type En \{\n    Aa = \"a\"\n    Bb = \"b\"\n}\nimpl Hid for En \{ fn from_str(s: Str) -> Int \{ 5 }\n  fn to_str(self) -> Int \{ 6 } }\npub fn en() -> En \{ En.Bb }\n"), ("main", "import lib_m.\{En, en}\nfn main() \{ io.println(\"\{En.from_str(\\\"a\\\").is_some()} \{en().to_str()}\") }\n")], "true b")
+}
+
+test "a trait in a third module that gives a derived type a same-named method does not remove the derived one" {
+    expect_runs([("lib_a", "import lib_m.\{Cfg, cfg}\ntrait Hid \{ fn debug(self) -> Int }\nimpl Hid for Cfg \{ fn debug(self) -> Int \{ 6 } }\npub fn a() -> Int \{ cfg().debug() }\n"), ("lib_m", "@derive(Debug)\npub type Cfg \{ n: Int }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\npub fn own() -> Str \{ cfg().debug() }\n"), ("main", "import lib_m.\{own}\nimport lib_a.\{a}\nfn main() \{ io.println(\"\{own()} \{a()}\") }\n")], "Cfg \{ n: 1 } 6")
+}
+
+test "the declaring module calls its private trait method and another module calls the derived one" {
+    expect_runs([("lib_m", "@derive(Eq)\npub type Cfg \{ n: Int }\ntrait Hid \{ fn eq(self, o: Int) -> Int }\nimpl Hid for Cfg \{ fn eq(self, o: Int) -> Int \{ 6 + o } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\npub fn own() -> Int \{ cfg().eq(1) }\n"), ("main", "import lib_m.\{cfg, own}\nfn main() \{\n    let c = cfg()\n    io.println(\"\{c.eq(c)} \{own()}\")\n}\n")], "true 7")
+}
+
+test "a private trait of the entry module does not remove a derived method or enum row called in another module" {
+    expect_runs([("lib_m", "@derive(Eq)\npub type Cfg \{ n: Int }\npub type En \{\n    Aa = \"a\"\n    Bb = \"b\"\n}\npub fn same(a: Cfg) -> Bool \{ a.eq(a) }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\npub fn pick() -> Bool \{ En.from_str(\"Aa\").is_some() }\npub fn tag() -> Int \{ En.Bb.to_int() }\n"), ("main", "import lib_m.\{Cfg, En, same, cfg, pick, tag}\ntrait HidCfg \{ fn eq(self, o: Int) -> Int }\ntrait HidEn \{ fn from_str(s: Str) -> Int\n  fn to_int(self) -> Int }\nimpl HidCfg for Cfg \{ fn eq(self, o: Int) -> Int \{ 5 } }\nimpl HidEn for En \{ fn from_str(s: Str) -> Int \{ 5 }\n  fn to_int(self) -> Int \{ 6 } }\nfn main() \{ io.println(\"\{same(cfg())} \{pick()} \{tag()} \{cfg().eq(1)} \{En.from_str(\\\"x\\\")} \{En.Aa.to_int()}\") }\n")], "true false 1 5 5 6")
+}
+
+test "a pub trait of another module still gives a derived type its same-named method" {
+    expect_runs([("lib_m", "@derive(Debug)\npub type Cfg \{ n: Int }\npub trait Hid \{ fn debug(self) -> Int }\nimpl Hid for Cfg \{ fn debug(self) -> Int \{ 6 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{cfg}\nfn main() \{ io.println(\"\{cfg().debug()}\") }\n")], "6")
+}
+
+test "the operators and containers of a derived type use the derived methods beside a private same-named trait" {
+    expect_runs([("lib_m", "@derive(Eq, Hash, Debug, Clone)\npub type Cfg \{ n: Int }\n@derive(Eq, Hash, Debug, Clone)\npub type Outer \{ c: Cfg }\ntrait Hid \{ fn eq(self, o: Int) -> Int\n  fn hash(self) -> Int\n  fn debug(self) -> Int\n  fn clone(self) -> Int }\nimpl Hid for Cfg \{ fn eq(self, o: Int) -> Int \{ 6 }\n  fn hash(self) -> Int \{ 7 }\n  fn debug(self) -> Int \{ 8 }\n  fn clone(self) -> Int \{ 9 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\npub fn outer() -> Outer \{ Outer \{ c: cfg() } }\n"), ("main", "import lib_m.\{cfg, outer}\nfn main() \{\n    let c = cfg()\n    let o = outer()\n    let mut m: Map[lib_m.Cfg, Int] = Map()\n    m.insert(c, 3)\n    io.println(\"\{c == c} \{c.eq(c)} \{c.hash() == c.hash()} \{c.debug()} \{c.clone().n} \{o.eq(o)} \{o.debug()} \{o.clone().c.n} \{m.get(c) ?? 0}\")\n}\n")], "true true true Cfg \{ n: 1 } 1 true Outer \{ c: Cfg \{ n: 1 } } 1 3")
+}
+
+test "the near-miss help for a method does not name a method of another module's private trait" {
+    expect_refused_without([("lib_m", "trait Hid \{ fn hid(self) -> Int }\npub type Cfg \{ n: Int }\nimpl Hid for Cfg \{ fn hid(self) -> Int \{ 1 } }\npub fn cfg() -> Cfg \{ Cfg \{ n: 1 } }\n"), ("main", "import lib_m.\{cfg}\nfn main() \{ io.println(\"\{cfg().hidd()}\") }\n")], "UnresolvedMethod", "did you mean")
+}
+
+test "the bound help for a type parameter does not name another module's private trait" {
+    expect_refused_without([("lib_m", "trait Hid \{ fn hid(self) -> Int\n  fn mk() -> Int }\nimpl Hid for Int \{ fn hid(self) -> Int \{ 1 }\n  fn mk() -> Int \{ 2 } }\npub fn keep() -> Int \{ 1 }\n"), ("main", "import lib_m.\{keep}\nfn g[T](x: T) -> Int \{ x.hid() }\nfn h[T](x: T) -> Int \{ T.mk() }\nfn main() \{ io.println(\"\{g(1)} \{h(1)} \{keep()}\") }\n")], "has no bound", "[T: Hid]")
+}

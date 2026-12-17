@@ -1,0 +1,78 @@
+// A private trait hides from other modules only: its own module still calls through it, a trait
+// both modules see still counts toward ambiguity, and a derived method is untouched.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+}
+
+fn new_package(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_hidden_trait_scope.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files {
+        fs.write("{dir}/src/{f.0}.bl", f.1).unwrap()
+    }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn expect_runs(files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check", "run --no-per-module", "run --per-module"] {
+        let r = blink_in(dir, args)
+        let good = r.success() && (args == "check" || r.out.trim().ends_with(want))
+        if !good {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+// An unresolved method, reported once, with no internal error behind it.
+fn expect_unresolved_method(files: List[(Str, Str)]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check", "build --per-module"] {
+        let r = blink_in(dir, args)
+        let good = !r.success() && compile_test_helpers.count_of(r.out, "UnresolvedMethod") == 1 && !r.out.contains("I0") && !r.out.contains("internal") && !r.out.contains("NodeCarriesNoType")
+        if !good {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+fn expect_ambiguous(files: List[(Str, Str)]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in(dir, "check")
+    cleanup(dir)
+    if r.success() || !r.out.contains("AmbiguousMethodCall") { io.eprintln(r.out) }
+    assert(!r.success() && r.out.contains("AmbiguousMethodCall"))
+}
+
+test "two visible traits with one method name are still ambiguous" {
+    expect_ambiguous([("lib_m", "pub trait Hid \{\n    fn hid(self) -> Int\n}\npub type Cfg \{\n    n: Int\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\n"), ("main", "import lib_m.\{Cfg, Hid, cfg}\ntrait Vis \{\n    fn hid(self) -> Int\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n}\nfn main() \{\n    io.println(\"\{cfg().hid()}\")\n}\n")])
+}
+
+test "the module that declares a private trait calls through it" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn via_instance(c: Cfg) -> Int \{ c.hid() }\npub fn via_static() -> Int \{ Cfg.mk().n }\npub fn via_value() -> Int \{\n    let f = Cfg.mk\n    f().n\n}\npub fn via_generic[T](a: T) -> Int \{\n    let _ = a\n    Cfg.mk().n + Cfg.mk().hid()\n}\n"), ("main", "import lib_m.\{cfg, via_instance, via_static, via_value, via_generic}\nfn main() \{\n    io.println(\"\{via_instance(cfg())} \{via_static()} \{via_value()} \{via_generic(1)}\")\n}\n")], "1 9 9 10")
+}
+
+test "a derived method and a visible trait method run beside a private trait on the same type" {
+    expect_runs([("lib_m", "@derive(Eq)\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\npub trait Shown \{\n    fn shown(self) -> Int\n}\nimpl Shown for Cfg \{\n    fn shown(self) -> Int \{ 3 }\n}\ntrait Hid \{\n    fn hid(self) -> Int\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\n"), ("main", "import lib_m.\{Cfg, cfg, Shown}\nfn main() \{\n    io.println(\"\{cfg().eq(cfg())} \{cfg().shown()}\")\n}\n")], "true 3")
+}

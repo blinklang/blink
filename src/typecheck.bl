@@ -617,6 +617,17 @@ fn tc_mt_traits(tname: Str, method: Str) -> List[Str] ! State {
     out
 }
 
+// The rows of tc_mt_traits whose trait the module being checked can name, and the rows with no
+// trait key (a derived method). Another module's private trait gives no method here, so it
+// takes no part in a count, a pick or an ambiguity.
+fn tc_mt_visible_traits(tname: Str, method: Str) -> List[Str] ! State {
+    let mut out: List[Str] = []
+    for key in tc_mt_traits(tname, method) {
+        if tc_trait_key_visible_here(key) { out.push(key) }
+    }
+    out
+}
+
 // Each trait once: ambiguity is two different traits, not two impls of one.
 fn tc_mt_distinct(traits: List[Str]) -> List[Str] {
     let mut out: List[Str] = []
@@ -634,17 +645,17 @@ fn tc_mt_join(traits: List[Str]) -> Str {
 // How many DIFFERENT traits declare `method` for `tname`. >=2 is ambiguity; several impls
 // of one trait are not.
 fn tc_method_distinct_trait_count(tname: Str, method: Str) -> Int ! State {
-    tc_mt_distinct(tc_mt_traits(tname, method)).len()
+    tc_mt_distinct(tc_mt_visible_traits(tname, method)).len()
 }
 
 fn tc_method_distinct_trait_names(tname: Str, method: Str) -> Str ! State {
-    tc_mt_join(tc_mt_distinct(tc_mt_traits(tname, method)))
+    tc_mt_join(tc_mt_distinct(tc_mt_visible_traits(tname, method)))
 }
 
 // Count of distinct traits defining `method` for `tname` (the synthesized
 // sealed Display.display() is folded in at record time). >=2 ⇒ ambiguous.
 fn tc_method_trait_count(tname: Str, method: Str) -> Int ! State {
-    tc_mt_traits(tname, method).len()
+    tc_mt_visible_traits(tname, method).len()
 }
 
 // The name a user `impl Trait for <builtin>` header writes for a builtin receiver — "Str",
@@ -666,7 +677,7 @@ fn tc_builtin_receiver_name(tid: Int) -> Str {
 }
 
 fn tc_method_trait_names(tname: Str, method: Str) -> Str ! State {
-    tc_mt_join(tc_mt_traits(tname, method))
+    tc_mt_join(tc_mt_visible_traits(tname, method))
 }
 
 // The traits of a " and "-joined list that the module being checked can name. Another module's
@@ -676,10 +687,19 @@ fn tc_trait_names_visible_here(names: Str) -> Str {
     if names == "" { return "" }
     let mut seen: List[Str] = []
     for key in names.split(" and ") {
-        let tr = tc_trait_node_idx.get(key) ?? -1
-        if tr == -1 || node_is_pub(tr) == 1 || tc_same_module(node_module(tr), nr_current_module) { seen.push(key) }
+        if tc_trait_key_visible_here(key) { seen.push(key) }
     }
     seen.join(" and ")
+}
+
+fn tc_trait_key_visible_here(key: Str) -> Bool {
+    tc_trait_key_visible_in(key, nr_current_module)
+}
+
+// `module` is for a report made after the walk, which runs in the entry module and not the call's.
+fn tc_trait_key_visible_in(key: Str, module: Str) -> Bool {
+    let tr = tc_trait_node_idx.get(key) ?? -1
+    tr == -1 || node_is_pub(tr) == 1 || tc_same_module(node_module(tr), module)
 }
 
 fn tc_same_module(a: Str, b: Str) -> Bool {
@@ -693,7 +713,7 @@ fn tc_module_is_unnamed_entry(m: Str) -> Bool ! State {
 // Whether an impl of `tr` written for `tname` records `method`. Matched by whole name, so a
 // trait `MyEq` with an `eq` method is not taken for `Eq`.
 fn tc_type_writes_trait_method(tname: Str, method: Str, tr: Str) -> Bool {
-    tc_method_trait_names(tname, method).split(" and ").contains(tr)
+    tc_mt_join(tc_mt_traits(tname, method)).split(" and ").contains(tr)
 }
 
 // The sealed built-in List HOF surface (sections/03c_protocols.md:38,
@@ -14530,10 +14550,12 @@ fn register_enum_row_sigs(td: Int, ttid: Int, self_t: Int) {
 // instance path at the struct/enum receiver arm and the static path at the type-name receiver
 // arm read it. The pool name is `{Type}_{method}`, for messages only.
 //
-// A trait impl that gives the type the method wins (it is found through the method→traits
-// index and tc_impl_sig), so the made one is left out. A type that both
-// derives and hand-writes a same-named method is a duplicate-impl question, not this
-// function's to answer.
+// Registration keeps the made signature whatever traits give the type the method, since the
+// choice depends on the module that calls: tc_made_sig answers -1 where a trait the caller can
+// see gives the type the method, as that trait's impl wins there (it is found through the
+// method→traits index and tc_impl_sig), and answers the made one where only a private trait
+// of another module does. A type that both derives and hand-writes a same-named method is a
+// duplicate-impl question, not this function's to answer.
 fn register_derive_method_sig(td: Int, method: Str, params: List[Int], ret: Int) -> Bool {
     register_made_sig(td, method, params, ret, true) != -1
 }
@@ -14542,8 +14564,7 @@ fn register_derive_method_sig(td: Int, method: Str, params: List[Int], ret: Int)
 // Answers the new signature's index, or -1 when the type already has the member.
 fn register_made_sig(td: Int, name: Str, params: List[Int], ret: Int, method: Bool) -> Int {
     let tname = tc_nominal_type_name(td)
-    if tc_made_sig(td, name) != -1 { return -1 }
-    if tc_method_trait_count(tname, name) >= 1 { return -1 }
+    if tc_made_sig_registered(td, name) != -1 { return -1 }
     let sig = push_undeclared_fn_sig("{tname}_{name}", params, [], ret, method)
     let mut by_name = fnsig_decls.made.get(td) ?? Map()
     by_name.insert(name, sig)
@@ -14551,8 +14572,16 @@ fn register_made_sig(td: Int, name: Str, params: List[Int], ret: Int, method: Bo
     sig
 }
 
-// The signature the compiler made for member `name` of the type declared by `td`, or -1.
+// The signature the compiler made for member `name` of the type declared by `td`, or -1. A trait
+// the current module can see that gives the type the member wins over it (a private trait of
+// another module gives nothing here, so it does not).
 fn tc_made_sig(td: Int, name: Str) -> Int {
+    let sig = tc_made_sig_registered(td, name)
+    if sig == -1 || tc_method_trait_count(tc_nominal_type_name(td), name) > 0 { return -1 }
+    sig
+}
+
+fn tc_made_sig_registered(td: Int, name: Str) -> Int {
     if td < 0 { return -1 }
     match fnsig_decls.made.get(td) {
         Some(by_name) => by_name.get(name) ?? -1
@@ -18092,6 +18121,19 @@ fn tc_traits_declaring(method: Str) -> List[Str] {
         if tm.method == method && !owners.contains(tm.trait_name) { owners.push(tm.trait_name) }
     }
     owners
+}
+
+// The traits that declare a method of this name that `module` can name.
+fn tc_traits_declaring_in(method: Str, module: Str) -> List[Str] {
+    let mut owners: List[Str] = []
+    for t in tc_traits_declaring(method) {
+        if tc_trait_key_visible_in(t, module) { owners.push(t) }
+    }
+    owners
+}
+
+fn tc_traits_declaring_here(method: Str) -> List[Str] {
+    tc_traits_declaring_in(method, nr_current_module)
 }
 
 // 1 when a type parameter of this name is in scope. A type variable with no frame is not a
@@ -28555,7 +28597,7 @@ fn tc_flush_unresolved_methods(type_qualified: Bool) ! Diag.Report {
             if type_qualified {
                 tc_report_unknown_type_qualified_call(n, m)
             } else {
-                let owners = tc_traits_declaring(m)
+                let owners = tc_traits_declaring_in(m, node_source_module(n))
                 if owners.len() == 0 {
                     diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "no type or trait declares method `{m}`", n, "correct the method name")
                 } else {
@@ -38671,6 +38713,10 @@ fn tc_suggest_method(obj_k: TyKind, tname: Str, method: Str) -> Str {
     while i < nr_impl_type_names.len() {
         if nr_impl_type_names.get(i).unwrap() == head {
             let cand = nr_impl_method_names.get(i).unwrap()
+            if !tc_impl_method_visible(head, cand) {
+                i = i + 1
+                continue
+            }
             let d = str_levenshtein(method, cand)
             if best_dist == -1 || d < best_dist {
                 best_dist = d
@@ -39242,7 +39288,7 @@ fn tc_report_unknown_member(node: Int, as_written: Str, head: StaticHead, member
         // has a std trait gets its sealed method with no impl writing it, so the note would be
         // false there.
         for t in tc_traits_declaring(member) {
-            if is_sealed_builtin_trait(t) != 0 { continue }
+            if is_sealed_builtin_trait(t) != 0 || !tc_trait_key_visible_here(t) { continue }
             if subject >= 0 {
                 match tc_sealed_std_method(tc_trait_method_decl(t, member)) {
                     Some(id) => { if tc_std_trait_holds(subject, id) { continue } }
@@ -40165,7 +40211,7 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
             }
         }
     }
-    let names = tc_trait_names_visible_here(tc_method_distinct_trait_names(owner, name))
+    let names = tc_method_distinct_trait_names(owner, name)
     if names != "" {
         for key in names.split(" and ") {
             let takes = tc_fn_decl_takes_self(tc_trait_method_decl(key, name))
@@ -45964,7 +46010,7 @@ fn tc_report_tparam_head_member_unknown(node: Int, head: Str, method: Str, trait
     let joined = tc_pipe_joined(traits)
     if joined == "" {
         let conv_help = tc_tparam_head_conversion_help(node, head, method)
-        let owners = tc_traits_declaring(method)
+        let owners = tc_traits_declaring_here(method)
         let example = if owners.len() == 1 { ", such as `[{head}: {tc_trait_shown(owners.get(0).unwrap())}]`" } else { "" }
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "type parameter `{head}` has no bound, so it has no member `{method}`", node, conv_help ?? "add a bound whose trait declares `{method}`{example}")
     } else if tc_guarantee_lists_all_methods(traits) {
@@ -46016,7 +46062,7 @@ fn tc_refuse_tparam_method(node: Int, obj_t: Int, method: Str) -> Bool ! TypeChe
     }
     if tv_name == "Self" || tc_tparam_in_scope(tv_name) == 0 { return false }
     tc_method_calls.hard.insert(node, 1)
-    let owners = tc_traits_declaring(method)
+    let owners = tc_traits_declaring_here(method)
     let example = if owners.len() == 1 { ", such as `[{tv_name}: {tc_trait_shown(owners.get(0).unwrap())}]`" } else { "" }
     diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "type parameter `{tv_name}` has no bound, so it has no method `{method}`", node, tc_tparam_into_help(obj_t, method) ?? "add a bound whose trait declares `{method}`{example}")
     true
@@ -50996,8 +51042,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if bname != "" {
                 let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method, TraitCallForm.DottedCall, "")
                 if body_obligation != -1 { return body_obligation }
-                let btrait = tc_trait_names_visible_here(tc_method_trait_names(bname, method))
-                let owners = tc_trait_names_visible_here(tc_method_distinct_trait_names(bname, method))
+                let btrait = tc_method_trait_names(bname, method)
+                let owners = tc_method_distinct_trait_names(bname, method)
                 let left_out_amb = tc_left_out_ambiguity(node, obj_t, bname, method, args_sl, 1)
                 if left_out_amb != -1 { return left_out_amb }
                 if owners.contains(" and ") {
@@ -51080,12 +51126,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if sig != -1 {
                 // A derived method answers only when no impl leaves a default of that name out.
                 if sole_trait == "" && fnsig_pool.get(sig).unwrap().decl < 0 {
-                    let left_out = tc_left_out_default_call(node, obj_t, method, args_sl)
-                    if left_out != -1 { return left_out }
-                }
-                // A method written for a trait this module cannot name does not answer here, so a
-                // default another visible trait leaves out does.
-                if sole_trait != "" && tc_trait_names_visible_here(sole_trait) == "" {
                     let left_out = tc_left_out_default_call(node, obj_t, method, args_sl)
                     if left_out != -1 { return left_out }
                 }
@@ -51713,12 +51753,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     return tc_report_ambiguous_static(node, "{obj_name}.{method}", obj_name, method, st_owners, false)
                 }
                 let static_trait = tc_method_trait_names(obj_name, method)
-                // An impl written for a trait this module cannot name does not answer here, so a
-                // default another visible trait leaves out does.
-                if static_trait != "" && tc_trait_names_visible_here(static_trait) == "" {
-                    let hidden_left_out = tc_left_out_static_head(node, obj_node, obj_name, obj_written, head_type, method, args_sl)
-                    if hidden_left_out != -1 { return hidden_left_out }
-                }
                 if static_trait != "" && tc_method_trait_count(obj_name, method) == 1 {
                     let q_sig = tc_call_view_sig(tc_impl_sig(obj_name, static_trait, method))
                     if q_sig != -1 {
@@ -56108,8 +56142,8 @@ fn tc_static_enum_head_row(node: Int) -> Option[Int] ! State {
 
 // The row the member `method` of the type head of `td` runs, as a call or named as a value, or
 // None. The type must be an enum of the row's shape, and the member must be the compiler's: a
-// program trait that gives the type a member of the name leaves no made signature, and its
-// method answers instead.
+// program trait the calling module can see that gives the type a member of the name leaves no
+// made signature there (tc_made_sig), and its method answers instead.
 fn tc_enum_head_row(td: Int, method: Str) -> Option[Int] ! State {
     let i = match builtin_enum_head_method_index(method) {
         Some(i) => i
@@ -61253,7 +61287,15 @@ fn tc_float_const_names() -> List[Str] {
 // Whether a call `owner.name(...)` reaches a function of the type's namespace: the type's own
 // (through its declaring module, §2.12.3) or a trait impl's.
 fn tc_static_method_named(owner: Str, name: Str) -> Bool {
-    tc_static_head_sig(tc_static_head(owner), name) != -1 || nr_has_impl_method(owner, name) != 0
+    if tc_static_head_sig(tc_static_head(owner), name) != -1 { return true }
+    nr_has_impl_method(owner, name) != 0 && tc_impl_method_visible(owner, name)
+}
+
+// Whether a method of the impl-name table is one this module can use. The table does not know
+// which module may name a trait, so a method only a private trait of another module writes
+// does not count.
+fn tc_impl_method_visible(owner: Str, name: Str) -> Bool {
+    tc_method_trait_count(owner, name) > 0 || tc_mt_traits(owner, name).len() == 0
 }
 
 fn tc_report_no_such_variant_value(node: Int, owner: VariantOwner, qual: Str, name: Str, form: Int) ! Diag.Report {
@@ -65622,6 +65664,17 @@ fn tc_call_is_builtin_trait_method(node: Int, decl: Int) -> Bool ! TypeCheck.Res
     }
 }
 
+// Whether the walk of `node` took it as a row of an enum's type head. Which module's traits can
+// hide the made member depends on the call's module, and the effect check runs in the entry
+// module, so it reads the walk's answer.
+fn tc_walked_as_enum_head_row(node: Int) -> Bool {
+    if !tc_calls.static_owners.contains(node) { return false }
+    match tc_local_binder.call_kind.get(node) {
+        Some(k) => k == CallReach.BuiltinMethod
+        None => false
+    }
+}
+
 fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
     if tc_tid_is_no_info(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node)))) != 0 { return CallReach.Poison }
     if tc_call_is_through_value(node) { return CallReach.Value }
@@ -65648,7 +65701,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             // The site's spelling of a core type can be an alias (`CoreBytes.from_str`); the
             // call recorded the type it named.
             if tc_calls.builtin_heads.contains(node) { return CallReach.Builtin }
-            if tc_static_enum_head_row(node).is_some() { return CallReach.BuiltinMethod }
+            if tc_static_enum_head_row(node).is_some() || tc_walked_as_enum_head_row(node) { return CallReach.BuiltinMethod }
             // A conversion with no declaration yet takes its impl at each instance of a generic
             // body (`X.from(x)`, x: T), and runs what its compiler-known trait declares.
             let conv = tc_conversion_trait_of(method)

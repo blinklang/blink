@@ -1,0 +1,103 @@
+// Another module's private trait is not counted beside the caller's own trait that has the same
+// method names: the call runs the visible impl, with the import before or after the impls.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} src/main.bl < /dev/null 2>&1")
+}
+
+fn new_package(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_hidden_trait_beside_visible.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for f in files {
+        fs.write("{dir}/src/{f.0}.bl", f.1).unwrap()
+    }
+    dir
+}
+
+fn cleanup(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn expect_refused_naming(files: List[(Str, Str)], named: Str, hidden: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in(dir, "check")
+    cleanup(dir)
+    let good = !r.success() && r.out.contains("MethodThroughTypeName") && r.out.contains(named) && !r.out.contains(hidden)
+    if !good { io.eprintln(r.out) }
+    assert(good)
+}
+
+fn expect_runs(files: List[(Str, Str)], want: Str) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check", "run --no-per-module", "run --per-module"] {
+        let r = blink_in(dir, args)
+        let good = r.success() && (args == "check" || r.out.trim().ends_with(want))
+        if !good {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+// An unresolved method, reported once, with no internal error behind it.
+fn expect_unresolved_method(files: List[(Str, Str)]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let mut ok = true
+    for args in ["check", "build --per-module"] {
+        let r = blink_in(dir, args)
+        let good = !r.success() && compile_test_helpers.count_of(r.out, "UnresolvedMethod") == 1 && !r.out.contains("I0") && !r.out.contains("internal") && !r.out.contains("NodeCarriesNoType")
+        if !good {
+            io.eprintln("blink {args}: {r.end}\n{r.out}")
+            ok = false
+        }
+    }
+    cleanup(dir)
+    assert(ok)
+}
+
+fn expect_ambiguous(files: List[(Str, Str)]) ! IO, FS.Write, Process.Spawn {
+    let dir = new_package(files)
+    let r = blink_in(dir, "check")
+    cleanup(dir)
+    if r.success() || !r.out.contains("AmbiguousMethodCall") { io.eprintln(r.out) }
+    assert(!r.success() && r.out.contains("AmbiguousMethodCall"))
+}
+
+test "an instance call runs the caller's trait where the other module's private trait has the name, the import before the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "import lib_m.\{Cfg, En, cfg, en}\ntrait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nfn main() \{\n    io.println(\"\{cfg().hid()}\")\n}\n")], "70")
+}
+
+test "an instance call runs the caller's trait where the other module's private trait has the name, the import after the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "trait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nimport lib_m.\{Cfg, En, cfg, en}\nfn main() \{\n    io.println(\"\{cfg().hid()}\")\n}\n")], "70")
+}
+
+test "a static call runs the caller's trait where the other module's private trait has the name, the import before the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "import lib_m.\{Cfg, En, cfg, en}\ntrait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nfn main() \{\n    io.println(\"\{Cfg.mk().n}\")\n}\n")], "80")
+}
+
+test "a static call runs the caller's trait where the other module's private trait has the name, the import after the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "trait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nimport lib_m.\{Cfg, En, cfg, en}\nfn main() \{\n    io.println(\"\{Cfg.mk().n}\")\n}\n")], "80")
+}
+
+test "a static fn read as a value runs the caller's trait where the other module's private trait has the name, the import before the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "import lib_m.\{Cfg, En, cfg, en}\ntrait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nfn main() \{\n    let f = Cfg.mk\n    io.println(\"\{f().n}\")\n}\n")], "80")
+}
+
+test "a static fn read as a value runs the caller's trait where the other module's private trait has the name, the import after the impls" {
+    expect_runs([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "trait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nimport lib_m.\{Cfg, En, cfg, en}\nfn main() \{\n    let f = Cfg.mk\n    io.println(\"\{f().n}\")\n}\n")], "80")
+}
+
+test "an instance method read through the type name names the caller's trait and not the private one" {
+    expect_refused_naming([("lib_m", "trait Hid \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\npub type Cfg \{\n    n: Int\n}\npub type En \{\n    A\n    B\n}\nimpl Hid for Cfg \{\n    fn hid(self) -> Int \{ 1 }\n    fn mk() -> Cfg \{ Cfg \{ n: 9 } }\n}\nimpl Hid for En \{\n    fn hid(self) -> Int \{ 2 }\n    fn mk() -> En \{ En.A }\n}\npub fn cfg() -> Cfg \{ Cfg \{ n: 5 } }\npub fn en() -> En \{ En.B }\n"), ("main", "import lib_m.\{Cfg, En, cfg, en}\ntrait Vis \{\n    fn hid(self) -> Int\n    fn mk() -> Self\n}\nimpl Vis for Cfg \{\n    fn hid(self) -> Int \{ 70 }\n    fn mk() -> Cfg \{ Cfg \{ n: 80 } }\n}\nfn main() \{\n    io.println(\"\{[cfg()].map(Cfg.hid).len()}\")\n}\n")], "Vis.hid", "Hid.hid")
+}
