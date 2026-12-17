@@ -28997,12 +28997,17 @@ fn tc_head_reads_module(role: Option[Receiver], ns: Str, method: Str) -> Bool {
 fn tc_alias_namespace(q: Str, member: Str, site: Int) -> Str {
     if is_builtin_namespace(q) != 0 || is_user_effect_handle_name(q) != 0 { return "" }
     let module = nr_qualifier_module_in(q, tc_site_module(site))
-    if module == "" { return "" }
-    for ns in BUILTIN_NAMESPACES {
-        let name = builtin_namespace_name(ns)
-        if name != "default" && module == std_key(name) && is_intrinsic_method(name, member) != 0 { return name }
-    }
-    ""
+    let prefix = std_key("")
+    if !module.starts_with(prefix) { return "" }
+    let name = module.byte_slice(prefix.byte_len(), module.byte_len())
+    if name == "default" || builtin_namespace_of(name).is_none() { return "" }
+    if tc_module_is_namespace_call(module, name, member) { name } else { "" }
+}
+
+// Whether `module` is the module of the built-in namespace `k` and `k.member` is a built-in call.
+// is_intrinsic_method holds only for a built-in namespace name, so std_key gets an identifier.
+fn tc_module_is_namespace_call(module: Str, k: Str, member: Str) -> Bool {
+    is_intrinsic_method(k, member) != 0 && module == std_key(k)
 }
 
 // The built-in namespace the head of this call reads through an alias, or "".
@@ -33226,6 +33231,21 @@ fn tc_check_import_binding_clashes() ! Diag.Report {
     }
 }
 
+// Each entry of a selective import in `reader`, in source order. The index is keyed by
+// spelling, so the entries are put back in the order the file writes them.
+fn tc_import_entries_in_source_order(reader: Str) -> List[ImportBinding] {
+    let r = nr_module_imports_built(reader)
+    let mut entries: List[ImportBinding] = []
+    for spelling in r.imports.keys() {
+        for b in r.imports.get(spelling) ?? [] {
+            if b.item != -1 { entries.push(b) }
+        }
+    }
+    entries.sort_by(fn(a: ImportBinding, b: ImportBinding) -> Ordering {
+        tc_er_source_order(nr_binding_site(a)).cmp(tc_er_source_order(nr_binding_site(b)))
+    })
+}
+
 // E0504 at each import entry that lists a removed name its std module does not declare
 // (sections/03_types.md *Removed function forms*), with the notes and help of a bare call of
 // it. A call of the name is still its own error, since each needs a change. A module that did
@@ -33233,21 +33253,14 @@ fn tc_check_import_binding_clashes() ! Diag.Report {
 fn tc_check_removed_name_imports() ! Diag.Report {
     for reader in nr_module_names.keys() {
         if nr_module_names_of(reader).clash.import_stmts.len() == 0 { continue }
-        let r = nr_module_imports_built(reader)
-        let mut found: List[ImportBinding] = []
-        for spelling in r.imports.keys() {
-            for b in r.imports.get(spelling) ?? [] {
-                if b.item == -1 || !tc_module_in_std(b.source_mod) { continue }
-                let hit = nr_resolve_decl_in_module(b.source_mod, b.member, 0)
-                // A removed name may stay as a private helper of its module.
-                if hit != -1 && !(node_is_pub(hit) == 0 && tc_removed_name_row(b.member).is_some()) { continue }
-                if tc_module_loaded(b.source_mod) { found.push(b) }
-            }
+        let mut ordered: List[ImportBinding] = []
+        for b in tc_import_entries_in_source_order(reader) {
+            if !tc_module_in_std(b.source_mod) { continue }
+            let hit = nr_resolve_decl_in_module(b.source_mod, b.member, 0)
+            // A removed name may stay as a private helper of its module.
+            if hit != -1 && !(node_is_pub(hit) == 0 && tc_removed_name_row(b.member).is_some()) { continue }
+            if tc_module_loaded(b.source_mod) { ordered.push(b) }
         }
-        // The table is keyed by spelling, so put the errors back in source order.
-        let ordered = found.sort_by(fn(a: ImportBinding, b: ImportBinding) -> Ordering {
-            tc_er_source_order(nr_binding_site(a)).cmp(tc_er_source_order(nr_binding_site(b)))
-        })
         // Entries that go together must make edits that do not overlap.
         let mut gone: Map[Int, List[Str]] = Map()
         for b in ordered {
@@ -33267,24 +33280,14 @@ fn tc_check_private_name_imports() ! Diag.Report {
     for reader in nr_module_names.keys() {
         nr_clash_of(reader).failed_entries.clear()
         if nr_module_names_of(reader).clash.import_stmts.len() == 0 { continue }
-        let r = nr_module_imports_built(reader)
-        let mut found: List[(ImportBinding, Int, Bool)] = []
-        for spelling in r.imports.keys() {
-            for b in r.imports.get(spelling) ?? [] {
-                let (decl, own) = tc_private_import_decl(b)
-                if decl != -1 { found.push((b, decl, own)) }
-            }
-        }
-        // The table is keyed by spelling, so put the errors back in source order.
-        let ordered = found.sort_by(fn(a: (ImportBinding, Int, Bool), b: (ImportBinding, Int, Bool)) -> Ordering {
-            tc_er_source_order(nr_binding_site(a.0)).cmp(tc_er_source_order(nr_binding_site(b.0)))
-        })
-        for pair in ordered {
-            if pair.2 { nr_emit_private_access(pair.0.member, pair.1, pair.0.item) }
-            tc_mark_binding_used(reader, pair.0)
+        for b in tc_import_entries_in_source_order(reader) {
+            let (decl, own) = tc_private_import_decl(b)
+            if decl == -1 { continue }
+            if own { nr_emit_private_access(b.member, decl, b.item) }
+            tc_mark_binding_used(reader, b)
             // The first entry of a spelling in the file is the one the resolver keeps among private ones.
-            if nr_clash_of(reader).failed_entries.get(nr_item_bound(pair.0.item)).is_none() {
-                nr_clash_of(reader).failed_entries.insert(nr_item_bound(pair.0.item), pair.1)
+            if nr_clash_of(reader).failed_entries.get(nr_item_bound(b.item)).is_none() {
+                nr_clash_of(reader).failed_entries.insert(nr_item_bound(b.item), decl)
             }
         }
     }
@@ -33307,11 +33310,15 @@ fn tc_private_import_decl(b: ImportBinding) -> (Int, Bool) ! Diag.Report {
         return (ed, !effect_through_named_reexport)
     }
     let owner = nr_decl_owner(decl)
+    let mut same_owner: List[Int] = []
+    for c in nr_decls_by_name.get(b.member) ?? [] {
+        if nr_decl_owner(c) == owner { same_owner.push(c) }
+    }
     // An item of the name is what the entry brings in, and a bare variant is not: the item
     // decides, whichever of the two the module declares first.
     if (nr_privacy.space.get(decl) ?? "") == "variant" {
-        for c in nr_decls_by_name.get(b.member) ?? [] {
-            if nr_decl_owner(c) == owner && (nr_privacy.space.get(c) ?? "") != "variant" {
+        for c in same_owner {
+            if (nr_privacy.space.get(c) ?? "") != "variant" {
                 decl = c
                 break
             }
@@ -33320,8 +33327,8 @@ fn tc_private_import_decl(b: ImportBinding) -> (Int, Bool) ! Diag.Report {
     if !tc_decl_listed_private(decl) { return (-1, false) }
     if tc_module_in_std(b.source_mod) && tc_removed_name_row(b.member).is_some() { return (-1, false) }
     let is_variant = (nr_privacy.space.get(decl) ?? "") == "variant"
-    for c in nr_decls_by_name.get(b.member) ?? [] {
-        if c == decl || nr_decl_owner(c) != owner { continue }
+    for c in same_owner {
+        if c == decl { continue }
         if is_variant == false && (nr_privacy.space.get(c) ?? "") == "variant" { continue }
         if !tc_decl_listed_private(c) { return (-1, false) }
     }
@@ -33332,17 +33339,7 @@ fn tc_private_import_decl(b: ImportBinding) -> (Int, Bool) ! Diag.Report {
 // nr_resolve_decl_in_module, with privacy read from the declarations: a `pub` hit of one source
 // of a facade wins over a private hit of another.
 fn tc_entry_decl(target: Str, member: Str, depth: Int) -> Int {
-    let direct = nr_module_decl(target, member)
-    if direct != -1 { return direct }
-    if depth >= 8 { return -1 }
-    let mut private_hit = -1
-    for src in nr_reexport_sources(target, member) {
-        let hit = tc_entry_decl(src, member, depth + 1)
-        if hit == -1 { continue }
-        if !tc_decl_listed_private(hit) { return hit }
-        if private_hit == -1 { private_hit = hit }
-    }
-    private_hit
+    nr_decl_in_module_by(target, member, depth, tc_decl_listed_private)
 }
 
 // Whether `decl` is declared without `pub`; a variant is as private as its enum.
@@ -33940,17 +33937,24 @@ fn nr_same_named_arm(td: Int, name: Str) -> Int {
 // it. A facade module holds no declaration of its own: the re-export makes the name reachable
 // under the facade's qualifier while the declaration stays in the module that wrote it.
 fn nr_resolve_decl_in_module(target: Str, member: Str, depth: Int) -> Int {
+    nr_decl_in_module_by(target, member, depth, fn(hit: Int) -> Bool {
+        nr_is_private_in(nr_privacy.space.get(hit) ?? "any", member, node_module(hit)) != 0
+    })
+}
+
+// nr_resolve_decl_in_module with the privacy test a parameter. A `pub` import forwards only the
+// pub items of its source, so a private hit there must not hide a pub one that another source
+// forwards. A private one alone still answers, so that the privacy check (nr_reexport_reach)
+// names it and no second error follows.
+fn nr_decl_in_module_by(target: Str, member: Str, depth: Int, is_private: fn(Int) -> Bool ! _) -> Int ! _ {
     let direct = nr_module_decl(target, member)
     if direct != -1 { return direct }
     if depth >= 8 { return -1 }
-    // A `pub import` forwards only the pub items of its source, so a private one there must not
-    // hide a pub one that another source forwards. A private one alone still answers, so that
-    // the privacy check (nr_reexport_reach) names it and no second error follows.
     let mut private_hit = -1
     for src in nr_reexport_sources(target, member) {
-        let hit = nr_resolve_decl_in_module(src, member, depth + 1)
+        let hit = nr_decl_in_module_by(src, member, depth + 1, is_private)
         if hit == -1 { continue }
-        if nr_is_private_in(nr_privacy.space.get(hit) ?? "any", member, node_module(hit)) == 0 { return hit }
+        if !is_private(hit) { return hit }
         if private_hit == -1 { private_hit = hit }
     }
     private_hit
@@ -34343,23 +34347,24 @@ fn nr_emit_private_access(name: Str, decl: Int, node: Int) ! Diag.Report {
     if nr_report_removed_std_use(name, decl, node) { return }
     if nr_emit_default_body_access(name, decl, node) { return }
     let space = nr_privacy.space.get(decl) ?? ""
+    let mut noun = ""
+    // What the help tells the author to mark `pub`: a variant is as private as its enum.
+    let mut marked = ""
     if decl != -1 && node_kind(decl) == NodeKind.EffectDecl {
-        tc_errors.push("cannot access private effect `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private effect `{name}` from another module", node, "mark the effect as `pub` in its module")
+        noun = "effect"
     } else if space == "variant" || (space == "" && is_variant_name(name) != 0) {
-        tc_errors.push("cannot access private variant `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private variant `{name}` from another module", node, "mark the enum as `pub` in its module")
+        noun = "variant"
+        marked = "enum"
     } else if (space == "type" && node_kind(decl) != NodeKind.TraitDef) || (space == "" && is_known_type(name) != 0) {
-        tc_errors.push("cannot access private type `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private type `{name}` from another module", node, "mark the type as `pub` in its module")
+        noun = "type"
     } else if space == "type" || (space == "" && is_trait_name(name) != 0) {
-        tc_errors.push("cannot access private trait `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private trait `{name}` from another module", node, "mark the trait as `pub` in its module")
+        noun = "trait"
     } else {
-        let noun = tc_private_value_noun(decl)
-        tc_errors.push("cannot access private {noun} `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private {noun} `{name}` from another module", node, "mark the {noun} as `pub` in its module")
+        noun = tc_private_value_noun(decl)
     }
+    if marked == "" { marked = noun }
+    tc_errors.push("cannot access private {noun} `{name}`")
+    diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private {noun} `{name}` from another module", node, "mark the {marked} as `pub` in its module")
 }
 
 // What a private value declaration is called: a fn, a `const`, or a module-level `let`.
@@ -63993,8 +63998,7 @@ fn tc_is_removed_fs_errno(q: Str, imported: Str, member: Str) -> Bool {
 fn tc_report_member_read_as_value(node: Int, q: Str, member: Str) ! Diag.Report {
     // An alias spelled like a built-in namespace names its own module (section 10.5).
     let module = tc_qualifier_module_at(q, node)
-    // is_intrinsic_method holds only for a built-in namespace name, so std_key gets an identifier.
-    if tc_alias_namespace(q, member, node) != "" || (is_intrinsic_method(q, member) != 0 && module == std_key(q)) {
+    if tc_alias_namespace(q, member, node) != "" || tc_module_is_namespace_call(module, q, member) {
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` is a built-in call and cannot be read as a value", node, "wrap the call in a closure")
     } else if suggest_module_member(module, member) == member {
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` cannot be read as a value", node, "")
