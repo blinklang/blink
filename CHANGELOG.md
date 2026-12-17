@@ -2,6 +2,10 @@
 
 Single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it, `blink llms --list` names each section, and every release version is indexed as a topic (e.g. `blink llms --topic v0.36`). **Edit only here**: `llms.md`, `llms-full.md` and `llms-topics.md` hold no release history.
 
+## Fixes (v0.66.0)
+
+- **A call to an impl method takes the keyword default that the trait declares (section 3.6).** With `trait Kw { fn mk(self, *, n: Int = 1) -> Int }` and an impl that writes `*, n: Int`, the direct call `b.mk()` and the qualified call `Kw.mk(b)` were error E0510 MissingKeywordArg; only a call through a bound worked. Now each call path fills `n` with `1`. The names in the default read in the module of the trait. When the impl writes another default, the trait's default is the one that the call passes.
+
 ## Breaking Changes (v0.65.0)
 
 - **A parameter needs `mut` to be changed, and a call of a `mut self` method needs a `mut` root on every path (sections 3.2.2 and 3.6).** Before, `blink check` accepted a mutating call on a plain parameter, on a field path (`s.xs.push(3)`), on a `StringBuilder` (`sb.write(x)`) or a `Bytes` value, and on a user `mut self` method, when the root was a plain `let`, a parameter, `self` or a closure parameter. Now each is error E0610 MutationRequiresMut. The root is the first name of the receiver path, and it must be `let mut`, a `mut` binder or a `mut` parameter. A path from a call or a literal, and a call through a `Ptr`, need nothing. `impl Display` writes `fn fmt(self, mut sb: StringBuilder)`. An impl method that adds a `mut` its trait does not declare is error E0614 ImplAddsMut, and an impl may drop one. `blink fix` inserts the `mut` (`let mut`, or `mut` before the parameter), except in an impl whose trait lacks it: declare `mut` in the trait first.
