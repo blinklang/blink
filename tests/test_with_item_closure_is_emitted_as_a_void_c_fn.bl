@@ -1,0 +1,73 @@
+// The closure passed in a `with` item is emitted as the C fn its parameter type declares. An
+// `Int` tail can print the right thing with a wrong C return type, so the rows read the emitted C.
+
+import compile_test_helpers
+import std.process.{ProcessResult}
+
+fn root() -> Str ! Process.Spawn {
+    compile_test_helpers.sh("pwd -P")
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE -u BLINK_EMIT_REUSE_VERIFY BLINK_CACHE_DIR={dir}/objcache {root()}/build/blink {args}"]).unwrap()
+}
+
+fn emitted_c(src: Str, stem: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/withclo_{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/{stem}.bl", src).unwrap()
+    let b = blink_in(dir, "build --emit c {stem}.bl")
+    assert(b.success(), "emit c failed: {b.out}{b.err_out}")
+    let c = fs.read("{dir}/build/{stem}.c").unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    c
+}
+
+fn closure_defs(c: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for line in c.split("\n") {
+        if line.starts_with("static ") && line.contains(" _cg_closure") && line.ends_with(") \{") { out.push(line) }
+    }
+    out
+}
+
+fn assert_all_void(c: Str, want: Int) {
+    let defs = closure_defs(c)
+    assert_eq(defs.len(), want)
+    for d in defs { assert(d.starts_with("static void _cg_closure"), "closure not void: {d}") }
+}
+
+fn prelude() -> Str {
+    #"import std.testing.{cleanup}
+type P { a: Str, b: Str, c: Int }
+fn mkp(s: Str) -> P { P { a: s, b: s, c: 1 } }
+type Runner { action: fn() -> () }
+impl BlockHandler for Runner {
+    type Context = Int
+    fn enter(self) -> Int {
+        let _ = self
+        0
+    }
+    fn exit(self, ok: Bool) {
+        let _ = ok
+        (self.action)()
+    }
+}
+fn runner(f: fn() -> ()) -> Runner { Runner { action: f } }
+"#
+}
+
+test "a with item closure with a struct tail and a capture is a void C fn" {
+    let c = emitted_c("{prelude()}fn main() \{\n    let g = \"abc\"\n    with cleanup(fn() \{ mkp(g) }) \{ io.println(\"b\") }\n    with runner(fn() \{ mkp(g) }) as _c \{ io.println(\"b\") }\n}\n", "cap")
+    assert_all_void(c, 2)
+}
+
+test "a with item closure with an Int tail is a void C fn" {
+    let c = emitted_c("{prelude()}fn main() \{\n    let n = 4\n    with cleanup(fn() \{ n + 1 }) \{ io.println(\"b\") }\n}\n", "inttail")
+    assert_all_void(c, 1)
+}
+
+test "a closure bound by let is a void C fn" {
+    let c = emitted_c("{prelude()}fn main() \{\n    let g = \"abc\"\n    let _c = cleanup(fn() \{ mkp(g) })\n}\n", "letform")
+    assert_all_void(c, 1)
+}

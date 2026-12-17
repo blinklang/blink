@@ -57842,6 +57842,23 @@ fn tc_tid_has_scoped_impl(tid: Int) -> Bool ! Diag.Report {
     false
 }
 
+// Types a `with` item and walks it, and returns the item's type. An inline handler is walked
+// first: its clause bodies are only reached by the walk, and their errors come before one on the
+// handler itself. Any other item is typed first, as in a `let` or a statement, so a closure
+// argument is walked after its parameter's declared fn type is published on it, and not typed
+// from its own tail.
+fn tc_type_and_walk_with_item(item: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if node_kind(item) == NodeKind.HandlerExpr {
+        tc_check_body(item)
+        return infer_type(item)
+    }
+    let tid = infer_type(item)
+    // Read before the walk, which binds the open return.
+    let reread = tc_value_awaits_closure_ret(item)
+    tc_check_body(item)
+    if reread { infer_type(item) } else { tid }
+}
+
 fn tc_bind_with_resource(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let res_expr = node_value(item)
     if tc_is_panic_hook_item(res_expr) {
@@ -57852,8 +57869,7 @@ fn tc_bind_with_resource(item: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.
     let before = diag_entry_count()
     let prev_res = tc_with_resource_node
     tc_with_resource_node = res_expr
-    tc_check_body(res_expr)
-    let res_tid = infer_type(res_expr)
+    let res_tid = tc_type_and_walk_with_item(res_expr)
     tc_with_resource_node = prev_res
     // A refused item binds its name with no type, so uses in the body do not repeat the error.
     let bind_tid = if tc_check_with_item(res_expr, res_tid, true) { tc_with_binder_tid(res_tid) } else { tc_unknown_tid() }
@@ -59988,19 +60004,13 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     tc_check_panic_hook_item(wh_item2)
                 } else {
                     let before_item = diag_entry_count()
-                    tc_check_body(wh_item2)
-                    // tc_check_body WALKS the operand but never types it (no Ident arm, no
-                    // FieldAccess arm), so its tid must be memoized here instead: the operand of
-                    // a `with` is an ordinary expression whose type is `Handler[E]`, and typecheck
-                    // is the layer that knows it. This lets the spec's own rule
-                    // (sections/04_effects.md:1102 — "the compiler checks `Handler[E]` first, then
-                    // `BlockHandler`") be enforced against a type instead of against a C string.
-                    //
-                    // tc_check_body stays and runs FIRST: for an inline handler operand it routes to
-                    // the HandlerExpr arm that walks the method bodies, which infer_type does not
-                    // do. The two are complements, and the order keeps handler-body diagnostics
-                    // reported before any type error on the operand itself.
-                    let item_tid = infer_type(wh_item2)
+                    // The walk never types the operand (no Ident arm, no FieldAccess arm), so
+                    // its tid is memoized by the typing here: the operand of a `with` is an
+                    // ordinary expression whose type is `Handler[E]`, and typecheck is the layer
+                    // that knows it. This lets the spec's own rule (sections/04_effects.md:1102,
+                    // "the compiler checks `Handler[E]` first, then `BlockHandler`") be enforced
+                    // against a type instead of against a C string.
+                    let item_tid = tc_type_and_walk_with_item(wh_item2)
                     let _ = tc_check_with_item(wh_item2, item_tid, false)
                     tc_note_on_panic_hiding_since(before_item, wh_item2)
                     let item_eff = tc_tid_handler_effect(item_tid)
