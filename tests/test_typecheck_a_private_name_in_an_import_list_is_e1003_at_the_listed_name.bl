@@ -1,0 +1,224 @@
+// A selective import (`import` or `pub import`) that lists a name its module declares without
+// `pub` is PrivateItemAccess (E1003) at the listed name, whether or not the file uses the name
+// (sections/07_trust_modules_metadata.md §10.5, "Imported Names" and "Import Errors").
+import typecheck.{TypeCheck, check_types}
+import compiler.{compile_to_program}
+import diagnostics.{Diag, diag_entries, diag_reset, DiagEntry}
+import std.io
+import lexer.{Lex}
+import parser.{Parse}
+
+let PKG = "build/tc_private_import_pkg"
+
+let VAULT = "fn pf() -> Int \{ 1 \}\npub fn pubf() -> Int \{ 2 \}\ntype PT \{ a: Int \}\npub type PubT \{ b: Int \}\nconst PC: Int = 3\nlet PL: Int = 4\ntrait PTr \{ fn m(self) -> Int \}\neffect PEff \{\n    effect Op\n\}\npub effect PubEff \{\n    effect Op\n\}\ntype PE \{ PVa, PVb \}\npub type PubE \{ PuA, PuB \}\n"
+
+fn probe(files: List[(Str, Str)]) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        let _rm = process.run("rm", ["-rf", PKG]).unwrap()
+        let _mk = process.run("mkdir", ["-p", "{PKG}/src"]).unwrap()
+        fs.write("{PKG}/blink.toml", "[package]\nname = \"tcprivimp\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{PKG}/src/vault.bl", VAULT).unwrap()
+        fs.write("{PKG}/src/facade.bl", "pub import vault.\{pubf, PubT\}\n").unwrap()
+        for f in files {
+            fs.write("{PKG}/src/{f.0}.bl", f.1).unwrap()
+        }
+        diag_reset()
+        let program = compile_to_program("{PKG}/src/main.bl", 1)
+        check_types(program)
+    }
+    let _rm2 = process.run("rm", ["-rf", PKG]).unwrap()
+}
+
+fn errors() -> List[DiagEntry] {
+    let mut out: List[DiagEntry] = []
+    for d in diag_entries {
+        if d.severity == "error" || d.severity == "ice" { out.push(d) }
+    }
+    out
+}
+
+// Exactly one error: PrivateItemAccess on line `line` of `file`, naming `name`.
+fn assert_one_private_at(label: Str, file: Str, line: Int, name: Str) ! IO.Eprint {
+    let got = errors()
+    let ok = got.len() == 1 && got.get(0).unwrap().name == "PrivateItemAccess" && got.get(0).unwrap().file.ends_with("/{file}") && got.get(0).unwrap().line == line && got.get(0).unwrap().message.contains("`{name}`")
+    if !ok {
+        io.eprintln("FAIL: {label}: want one PrivateItemAccess for `{name}` at {file}:{line}, got:")
+        for e in got { io.eprintln("    {e.name} {e.file}:{e.line}: {e.message}") }
+    }
+    assert(ok)
+}
+
+fn assert_no_errors(label: Str) ! IO.Eprint {
+    let got = errors()
+    if got.len() != 0 {
+        io.eprintln("FAIL: {label}: want no errors, got:")
+        for e in got { io.eprintln("    {e.name} {e.file}:{e.line}: {e.message}") }
+    }
+    assert(got.len() == 0)
+}
+
+fn unused_row(label: Str, entry: Str, name: Str) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    probe([("main", "import vault.\{{entry}\}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_one_private_at("{label}, not used", "main.bl", 1, name)
+}
+
+test "a private fn in an import list is E1003 when it is not used" {
+    unused_row("fn", "pf", "pf")
+}
+
+test "a private type in an import list is E1003 when it is not used" {
+    unused_row("type", "PT", "PT")
+}
+
+test "a private const in an import list is E1003 when it is not used" {
+    unused_row("const", "PC", "PC")
+}
+
+test "a private let in an import list is E1003 when it is not used" {
+    unused_row("let", "PL", "PL")
+}
+
+test "a private trait in an import list is E1003 when it is not used" {
+    unused_row("trait", "PTr", "PTr")
+}
+
+test "a private effect in an import list is E1003 when it is not used" {
+    unused_row("effect", "PEff", "PEff")
+}
+
+test "a private fn that the file uses twice gives one E1003, at the listed name" {
+    probe([("main", "import vault.\{pf\}\nfn main() \{ assert(pf() + pf() >= 0) \}\n")])
+    assert_one_private_at("used twice", "main.bl", 1, "pf")
+}
+
+test "a private fn under an alias that the file uses gives one E1003, at the listed name" {
+    probe([("main", "import vault.\{pf as g\}\nfn main() \{ assert(g() + g() >= 0) \}\n")])
+    assert_one_private_at("alias used", "main.bl", 1, "pf")
+}
+
+test "a private type that a signature uses gives one E1003 and no unknown-type error" {
+    probe([("main", "import vault.\{PT\}\nfn id(t: PT) -> PT \{ t \}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_one_private_at("type in a signature", "main.bl", 1, "PT")
+}
+
+test "a private const that the file reads gives one E1003, at the listed name" {
+    probe([("main", "import vault.\{PC\}\nfn main() \{ assert(PC >= 0) \}\n")])
+    assert_one_private_at("const read", "main.bl", 1, "PC")
+}
+
+test "a qualified use of a private fn beside the list is its own E1003" {
+    probe([("main", "import vault\nimport vault.\{pf\}\nfn main() \{ assert(vault.pf() >= 0) \}\n")])
+    let got = errors()
+    if got.len() != 2 {
+        for e in got { io.eprintln("    {e.name} {e.file}:{e.line}: {e.message}") }
+    }
+    assert(got.len() == 2)
+    assert(got.get(0).unwrap().name == "PrivateItemAccess" && got.get(0).unwrap().line == 2)
+    assert(got.get(1).unwrap().name == "PrivateItemAccess" && got.get(1).unwrap().line == 3)
+}
+
+test "a private name in a pub import is E1003 at the listed name" {
+    probe([("main", "import relay\nfn main() \{ assert(1 >= 0) \}\n"), ("relay", "pub import vault.\{pf\}\n")])
+    assert_one_private_at("pub import", "relay.bl", 1, "pf")
+}
+
+test "a private name that an import renames is E1003 at the listed name" {
+    unused_row("alias", "pf as g", "pf")
+}
+
+test "a list with one pub name and one private name gives one error at the private name" {
+    probe([("main", "import vault.\{pubf, pf\}\nfn main() \{ assert(pubf() >= 0) \}\n")])
+    assert_one_private_at("mixed list", "main.bl", 1, "pf")
+    assert(errors().get(0).unwrap().col == 21)
+}
+
+test "a pub name that a facade re-exports passes" {
+    probe([("main", "import facade.\{pubf, PubT\}\nfn main() \{ assert(pubf() >= 0) \}\n")])
+    assert_no_errors("a facade's pub re-export")
+}
+
+test "a pub effect in an import list passes" {
+    probe([("main", "import vault.\{PubEff\}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_no_errors("pub effect")
+}
+
+test "a private name of a std module in an import list is E1003" {
+    probe([("main", "import std.fs_ops.\{fs_do_write\}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_one_private_at("std private name", "main.bl", 1, "fs_do_write")
+}
+
+test "a variant of a private enum in an import list is E1003 when it is not used" {
+    probe([("main", "import vault.\{PVa\}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_one_private_at("private variant", "main.bl", 1, "PVa")
+    assert(diag_entries.len() == 1)
+}
+
+test "a variant of a private enum that the file reads gives one E1003 and no unknown-name error" {
+    probe([("main", "import vault.\{PVa\}\nfn main() \{\n    let _x = PVa\n    assert(1 >= 0)\n\}\n")])
+    assert_one_private_at("private variant read", "main.bl", 1, "PVa")
+}
+
+test "a variant of a pub enum in an import list is not E1003" {
+    probe([("main", "import vault.\{PuA\}\nfn main() \{ assert(1 >= 0) \}\n")])
+    for e in errors() { assert(e.name != "PrivateItemAccess") }
+}
+
+test "a private name that a re-export lists gives one E1003, in the re-exporting file" {
+    probe([("main", "import relay.\{pf\}\nfn main() \{ assert(pf() >= 0) \}\n"), ("relay", "pub import vault.\{pf\}\n")])
+    assert_one_private_at("re-export chain", "relay.bl", 1, "pf")
+}
+
+test "a private name that a re-export lists gives one E1003 in the re-exporting file when the file that lists it does not use it" {
+    probe([("main", "import relay.\{pf\}\nfn main() \{ assert(1 >= 0) \}\n"), ("relay", "pub import vault.\{pf\}\n")])
+    assert_one_private_at("re-export chain, unused", "relay.bl", 1, "pf")
+}
+
+test "a bare use and a qualified use of a private fn give one E1003 each" {
+    probe([("main", "import vault\nimport vault.\{pf\}\nfn main() \{\n    assert(pf() >= 0)\n    assert(vault.pf() >= 0)\n\}\n")])
+    let got = errors()
+    assert(got.len() == 2)
+    assert(got.get(0).unwrap().line == 2)
+    assert(got.get(1).unwrap().line == 5)
+}
+
+test "a private const and a private let are named for what they are" {
+    probe([("main", "import vault\nfn main() \{\n    assert(vault.PC >= 0)\n    assert(vault.PL >= 0)\n\}\n")])
+    let got = errors()
+    assert(got.len() == 2)
+    assert(got.get(0).unwrap().message.contains("private constant `PC`"))
+    assert(got.get(1).unwrap().message.contains("private let `PL`"))
+    assert(got.get(1).unwrap().help.contains("mark the let as `pub`"))
+}
+
+fn variant_namesake_row(label: Str, order: Str, use_it: Bool) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    let item = "type PN \{ a: Int \}\n"
+    let en = "pub type Sh \{ PN, PU \}\n"
+    let body = if order == "item first" { "{item}{en}" } else { "{en}{item}" }
+    let main = if use_it { "import dm.\{PN\}\nfn f(t: PN) -> PN \{ t \}\nfn main() \{ assert(1 >= 0) \}\n" } else { "import dm.\{PN\}\nfn main() \{ assert(1 >= 0) \}\n" }
+    probe([("main", main), ("dm", body)])
+    assert_one_private_at("{label}, {order}", "main.bl", 1, "PN")
+    assert(diag_entries.len() == 1)
+}
+
+test "a private type that a pub enum's variant shares its name with is E1003 when it is not used" {
+    variant_namesake_row("namesake variant", "item first", false)
+    variant_namesake_row("namesake variant", "enum first", false)
+}
+
+test "a private type that a pub enum's variant shares its name with is one E1003 when a signature uses it" {
+    variant_namesake_row("namesake variant used", "item first", true)
+    variant_namesake_row("namesake variant used", "enum first", true)
+}
+
+test "a private effect that a row uses gives one E1003, at the listed name" {
+    probe([("main", "import vault.\{PEff\}\nfn f() ! PEff \{ assert(1 >= 0) \}\nfn main() \{ assert(1 >= 0) \}\n")])
+    assert_one_private_at("effect in a row", "main.bl", 1, "PEff")
+}
+
+test "a private entry in one file does not silence a qualified use in another" {
+    probe([("main", "import vault\nimport other\nfn main() \{ assert(vault.pf() >= 0) \}\n"), ("other", "import vault.\{pf\}\nfn g() \{ assert(1 >= 0) \}\n")])
+    let got = errors()
+    assert(got.len() == 2)
+    assert(got.get(0).unwrap().file.ends_with("/other.bl") || got.get(1).unwrap().file.ends_with("/other.bl"))
+    assert(got.get(0).unwrap().file.ends_with("/main.bl") || got.get(1).unwrap().file.ends_with("/main.bl"))
+}

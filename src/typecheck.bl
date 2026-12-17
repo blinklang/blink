@@ -21,7 +21,7 @@ import parser.{
     node_start, node_stmts, node_str_val, node_target, node_then_body, node_trait_name,
     node_type_ann, node_type_name, node_type_params, node_value, node_var_name, node_literal_spelling,
     node_impl_binders, node_recv_type_args, node_impl_where_bounds, node_impl_trait_at, node_impl_target_at, written_unpack, copy_type_list_at, node_set_elements, node_source_module,
-    node_set_module, node_set_name, node_supertraits, node_empty_row_line, node_empty_row_col, node_empty_row_end_col, node_end_line, node_end_col, node_inclusive, BINDER_MUT_RECOVERED,
+    node_set_is_pub, node_set_module, node_set_name, node_supertraits, node_empty_row_line, node_empty_row_col, node_empty_row_end_col, node_end_line, node_end_col, node_inclusive, BINDER_MUT_RECOVERED,
     synth_named_arg, sublist_append, sublist_of, node_set_obj, node_set_args,
     node_set_params, node_set_stmts, node_set_fields, node_set_arms,
     node_xfail_reason, node_value_child_ids, node_push_value_child_ids, node_spell_child_ids, node_push_spell_child_ids,
@@ -28200,6 +28200,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
 
     tc_check_import_binding_clashes()
     tc_check_removed_name_imports()
+    tc_check_private_name_imports()
 
     // Build symbol-to-module map for unused import detection
     if types_sl != -1 {
@@ -30936,6 +30937,7 @@ pub fn clear_module_imports() ! State {
         nr_module_names_of(mod_name).clash.import_stmts.clear()
         nr_module_names_of(mod_name).clash.use_keys.clear()
         nr_module_names_of(mod_name).clash.failed.clear()
+        nr_module_names_of(mod_name).clash.failed_entries.clear()
         nr_module_names_of(mod_name).clash.dropped_tests.clear()
         nr_drop_import_index(mod_name)
     }
@@ -31529,9 +31531,10 @@ type PrivacyFacts {
     // The module of each variant's enum. Only top-level declarations carry a module, and a
     // variant is as private as its enum.
     variant_owner: Map[Int, Str]
+    variant_enum: Map[Int, Int]
 }
 
-let mut nr_privacy: PrivacyFacts = PrivacyFacts { private: Map(), space: Map(), variant_owner: Map() }
+let mut nr_privacy: PrivacyFacts = PrivacyFacts { private: Map(), space: Map(), variant_owner: Map(), variant_enum: Map() }
 let mut nr_current_module: Str = ""
 // What one module's bare names mean inside it. Filed by module and then by bare name because
 // name resolution asks these per name reference, and building a "module|name" key there cost
@@ -31617,6 +31620,10 @@ type ModuleClash {
     // The import statements whose module did not load (E1200, E1025). The error is the one
     // report on such an import, so it gets no W0602.
     failed: Map[Int, Int]
+    // The import entries a check rejected (E1003 at the listed name), by the spelling they bind
+    // -> the declaration they named, or -1 for none. The failed entry still binds its spelling
+    // but denotes no item, so a use of it adds no report of its own.
+    failed_entries: Map[Str, Int]
     // The file's test blocks, which the build drops unchecked (only the entry file's tests
     // run). A use inside them is never seen, so no import of the file can be judged unused.
     dropped_tests: Map[Int, Int]
@@ -31628,7 +31635,7 @@ fn nr_module_names_of(mod_name: Str) -> ModuleNames {
     match nr_module_names.get(mod_name) {
         Some(r) => r
         None => {
-            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), canonical_headers: None, poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map(), used: Map(), use_keys: Map(), failed: Map(), dropped_tests: Map() } }
+            let r = ModuleNames { decls: Map(), sigs: Map(), imports: Map(), selects: Map(), qualifiers: Map(), qualifier_binds: Map(), imports_built: false, unselected: Map(), private_access: Map(), bare_decl: Map(), canonical_headers: None, poisoned: Map(), clash: ModuleClash { import_stmts: Map(), nodes: Map(), qualifiers: Map(), rejected_literals: Map(), used: Map(), use_keys: Map(), failed: Map(), failed_entries: Map(), dropped_tests: Map() } }
             nr_module_names.insert(mod_name, r)
             r
         }
@@ -31705,6 +31712,7 @@ fn nr_record_program_decls(program: Int) {
     nr_decls_by_name = Map()
     nr_privacy.space.clear()
     nr_privacy.variant_owner.clear()
+    nr_privacy.variant_enum.clear()
     let fns_sl = node_params(program)
     if fns_sl != -1 {
         let mut i = 0
@@ -31733,6 +31741,7 @@ fn nr_record_program_decls(program: Int) {
                         nr_record_decl(node_name(v), mod_name, v)
                         nr_privacy.space.insert(v, "variant")
                         nr_privacy.variant_owner.insert(v, mod_name)
+                        nr_privacy.variant_enum.insert(v, td)
                         vi = vi + 1
                     }
                 }
@@ -31765,6 +31774,7 @@ fn nr_record_program_decls(program: Int) {
             for leaf in leaves {
                 if node_name(leaf) == "_" || node_name(leaf) == "" { continue }
                 node_set_module(leaf, node_module(l))
+                node_set_is_pub(leaf, node_is_pub(l))
                 nr_record_decl(node_name(leaf), node_module(l), leaf)
                 nr_privacy.space.insert(leaf, "value")
             }
@@ -33210,6 +33220,95 @@ fn tc_check_removed_name_imports() ! Diag.Report {
     }
 }
 
+// E1003 at each import entry that lists an item its module declares without `pub` (sections/07,
+// *Import Errors*), whether or not the file uses the name. A removed std name is E0504 in
+// tc_check_removed_name_imports, and a module that did not load has its own error.
+fn tc_check_private_name_imports() ! Diag.Report {
+    for reader in nr_module_names.keys() {
+        nr_clash_of(reader).failed_entries.clear()
+        if nr_module_names_of(reader).clash.import_stmts.len() == 0 { continue }
+        let r = nr_module_imports_built(reader)
+        let mut found: List[(ImportBinding, Int, Bool)] = []
+        for spelling in r.imports.keys() {
+            for b in r.imports.get(spelling) ?? [] {
+                let (decl, own) = tc_private_import_decl(b)
+                if decl != -1 { found.push((b, decl, own)) }
+            }
+        }
+        // The table is keyed by spelling, so put the errors back in source order.
+        let ordered = found.sort_by(fn(a: (ImportBinding, Int, Bool), b: (ImportBinding, Int, Bool)) -> Ordering {
+            tc_er_source_order(nr_binding_site(a.0)).cmp(tc_er_source_order(nr_binding_site(b.0)))
+        })
+        for pair in ordered {
+            if pair.2 { nr_emit_private_access(pair.0.member, pair.1, pair.0.item) }
+            tc_mark_binding_used(reader, pair.0)
+            nr_clash_of(reader).failed_entries.insert(nr_item_bound(pair.0.item), pair.1)
+        }
+    }
+}
+
+// The private declaration the entry `b` selects, with whether this entry reports it; (-1, false)
+// when it selects a `pub` item, a variant of a `pub` enum (a variant the module also declares as
+// an item is the item), a removed std name or nothing.
+// Privacy is read from the declaration, as nr_privacy.private is filled only after the import
+// checks run. A name that the module declares in both namespaces is private only when neither
+// declaration is `pub`. An entry that reaches the declaration through another module's named
+// `pub import` is the same mistake as that re-export entry, which reports it, so it only fails.
+fn tc_private_import_decl(b: ImportBinding) -> (Int, Bool) ! Diag.Report {
+    if b.item == -1 { return (-1, false) }
+    let mut decl = tc_entry_decl(b.source_mod, b.member, 0)
+    if decl == -1 {
+        let ed = nr_effect_decl_in_module(b.source_mod, b.member, 0)
+        return if ed != -1 && node_is_pub(ed) == 0 { (ed, true) } else { (-1, false) }
+    }
+    let owner = nr_decl_owner(decl)
+    // An item of the name is what the entry brings in, and a bare variant is not: the item
+    // decides, whichever of the two the module declares first.
+    if (nr_privacy.space.get(decl) ?? "") == "variant" {
+        for c in nr_decls_by_name.get(b.member) ?? [] {
+            if nr_decl_owner(c) == owner && (nr_privacy.space.get(c) ?? "") != "variant" {
+                decl = c
+                break
+            }
+        }
+    }
+    if !tc_decl_listed_private(decl) { return (-1, false) }
+    if tc_module_in_std(b.source_mod) && tc_removed_name_row(b.member).is_some() { return (-1, false) }
+    let is_variant = (nr_privacy.space.get(decl) ?? "") == "variant"
+    for c in nr_decls_by_name.get(b.member) ?? [] {
+        if c == decl || nr_decl_owner(c) != owner { continue }
+        if is_variant == false && (nr_privacy.space.get(c) ?? "") == "variant" { continue }
+        if !tc_decl_listed_private(c) { return (-1, false) }
+    }
+    let through_named_reexport = owner != b.source_mod && tc_reexport_source.get("{b.source_mod}:{b.member}").is_some()
+    (decl, !through_named_reexport)
+}
+
+// nr_resolve_decl_in_module, with privacy read from the declarations: a `pub` hit of one source
+// of a facade wins over a private hit of another.
+fn tc_entry_decl(target: Str, member: Str, depth: Int) -> Int {
+    let direct = nr_module_decl(target, member)
+    if direct != -1 { return direct }
+    if depth >= 8 { return -1 }
+    let mut private_hit = -1
+    for src in nr_reexport_sources(target, member) {
+        let hit = tc_entry_decl(src, member, depth + 1)
+        if hit == -1 { continue }
+        if !tc_decl_listed_private(hit) { return hit }
+        if private_hit == -1 { private_hit = hit }
+    }
+    private_hit
+}
+
+// Whether `decl` is declared without `pub`; a variant is as private as its enum.
+fn tc_decl_listed_private(decl: Int) -> Bool {
+    if (nr_privacy.space.get(decl) ?? "") == "variant" {
+        let en = nr_privacy.variant_enum.get(decl) ?? -1
+        return en != -1 && node_is_pub(en) == 0
+    }
+    node_is_pub(decl) == 0
+}
+
 fn tc_report_removed_import_entry(reader: Str, b: ImportBinding, gone: List[Str]) ! Diag.Report {
     match tc_removed_name_row(b.member) {
         Some(row) => {
@@ -34095,6 +34194,11 @@ fn nr_private_access_here(space: Str, name: Str) -> Int ! Diag.Report {
     // user variant must not poison the verdict. Mirrors nr_check_selective_access.
     if is_builtin_name(name) != 0 { return 0 }
     let decl = nr_resolve_bare_decl(name, nr_current_module)
+    // The import entry that binds this spelling got its E1003 where it is listed.
+    match nr_clash_of(nr_current_module).failed_entries.get(name) {
+        Some(failed) => { if decl == -1 || decl == failed || (nr_decl_owner(decl) == nr_decl_owner(failed) && node_name(decl) == node_name(failed)) { return 0 } }
+        None => {}
+    }
     // An import can bind the declaration under another name, and its module records it under
     // the name it declares.
     if decl != -1 { return nr_bound_use_private(decl, space, node_name(decl)) }
@@ -34178,7 +34282,10 @@ fn nr_emit_private_access(name: Str, decl: Int, node: Int) ! Diag.Report {
     if nr_report_removed_std_use(name, decl, node) { return }
     if nr_emit_default_body_access(name, decl, node) { return }
     let space = nr_privacy.space.get(decl) ?? ""
-    if space == "variant" || (space == "" && is_variant_name(name) != 0) {
+    if decl != -1 && node_kind(decl) == NodeKind.EffectDecl {
+        tc_errors.push("cannot access private effect `{name}`")
+        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private effect `{name}` from another module", node, "mark the effect as `pub` in its module")
+    } else if space == "variant" || (space == "" && is_variant_name(name) != 0) {
         tc_errors.push("cannot access private variant `{name}`")
         diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private variant `{name}` from another module", node, "mark the enum as `pub` in its module")
     } else if (space == "type" && node_kind(decl) != NodeKind.TraitDef) || (space == "" && is_known_type(name) != 0) {
@@ -34188,9 +34295,16 @@ fn nr_emit_private_access(name: Str, decl: Int, node: Int) ! Diag.Report {
         tc_errors.push("cannot access private trait `{name}`")
         diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private trait `{name}` from another module", node, "mark the trait as `pub` in its module")
     } else {
-        tc_errors.push("cannot access private function `{name}`")
-        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private function `{name}` from another module", node, "mark the function as `pub` in its module")
+        let noun = tc_private_value_noun(decl)
+        tc_errors.push("cannot access private {noun} `{name}`")
+        diag_error_at("PrivateItemAccess", PRIVATE_ITEM_ACCESS, "cannot access private {noun} `{name}` from another module", node, "mark the {noun} as `pub` in its module")
     }
+}
+
+// What a private value declaration is called: a fn, a `const`, or a module-level `let`.
+fn tc_private_value_noun(decl: Int) -> Str {
+    if decl == -1 || node_kind(decl) == NodeKind.FnDef { return "function" }
+    if node_kind(decl) == NodeKind.LetBinding && node_is_const(decl) != 0 { "constant" } else { "let" }
 }
 
 // The handle and operation whose default body is the declaration `decl` that the use of
@@ -43033,6 +43147,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             diag_error_at("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{name}`", node, "`{name}` is a module qualifier, not a value: write `{name}.y`")
             return
         }
+        // The import entry that binds the name got its E1003 where it is listed.
+        if nr_clash_of(nr_current_module).failed_entries.get(name).is_some() { return }
         if nr_report_value_out_of_scope(name, node) { return }
         tc_errors.push("undefined variable `{name}`")
         let help = if is_import_module_name(name) != 0 {
