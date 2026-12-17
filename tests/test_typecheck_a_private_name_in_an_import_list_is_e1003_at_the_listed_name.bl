@@ -222,3 +222,84 @@ test "a private entry in one file does not silence a qualified use in another" {
     assert(got.get(0).unwrap().file.ends_with("/other.bl") || got.get(1).unwrap().file.ends_with("/other.bl"))
     assert(got.get(0).unwrap().file.ends_with("/main.bl") || got.get(1).unwrap().file.ends_with("/main.bl"))
 }
+
+test "a private effect that a re-export lists gives one E1003, in the re-exporting file" {
+    probe([("main", "import relay.\{PEff\}\nfn main() \{ assert(1 >= 0) \}\n"), ("relay", "pub import vault.\{PEff\}\n")])
+    assert_one_private_at("effect, named re-export", "relay.bl", 1, "PEff")
+    assert(diag_entries.len() == 1)
+}
+
+test "a private effect that a whole pub import forwards is E1003 at the file that lists it" {
+    probe([("main", "import relay.\{PEff\}\nfn main() \{ assert(1 >= 0) \}\n"), ("relay", "pub import vault\n")])
+    assert_one_private_at("effect, whole pub import", "main.bl", 1, "PEff")
+    assert(diag_entries.len() == 1)
+}
+
+// Two entries bind the spelling `g`; the entry of a private item fails and denotes no item, so
+// `g` means the item of the other entry, and the use gets no second error.
+fn clash_row(label: Str, first: Str, second: Str, use_g: Str, decls: List[(Str, Str)]) ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Process.Spawn {
+    probe([("main", "{first}\n{second}\n{use_g}\n"), decls.get(0).unwrap(), decls.get(1).unwrap()])
+    assert_one_private_at(label, "main.bl", if first.contains("pa.") { 1 } else { 2 }, "pf")
+    assert(diag_entries.len() == 1)
+}
+
+let PA_FN = ("pa", "fn pf() -> Int \{ 1 \}\n")
+let PB_FN = ("pb", "pub fn pf() -> Int \{ 3 \}\n")
+
+test "a private entry and a pub entry for one alias give one E1003 and the use means the pub item, private first" {
+    clash_row("fn, private first", "import pa.\{pf as g\}", "import pb.\{pf as g\}", "fn main() \{ assert(g() >= 0) \}", [PA_FN, PB_FN])
+}
+
+test "a private entry and a pub entry for one alias give one E1003 and the use means the pub item, pub first" {
+    clash_row("fn, pub first", "import pb.\{pf as g\}", "import pa.\{pf as g\}", "fn main() \{ assert(g() >= 0) \}", [PA_FN, PB_FN])
+}
+
+test "a private type entry and a pub type entry for one alias give one E1003 in either order" {
+    let decls = [("pa", "type PT \{ a: Int \}\n"), ("pb", "pub type PT \{ a: Int \}\n")]
+    let use_g = "fn f(x: G) -> G \{ x \}\nfn main() \{ assert(1 >= 0) \}"
+    probe([("main", "import pa.\{PT as G\}\nimport pb.\{PT as G\}\n{use_g}\n"), decls.get(0).unwrap(), decls.get(1).unwrap()])
+    assert_one_private_at("type, private first", "main.bl", 1, "PT")
+    assert(diag_entries.len() == 1)
+    probe([("main", "import pb.\{PT as G\}\nimport pa.\{PT as G\}\n{use_g}\n"), decls.get(0).unwrap(), decls.get(1).unwrap()])
+    assert_one_private_at("type, pub first", "main.bl", 2, "PT")
+    assert(diag_entries.len() == 1)
+}
+
+test "a private const entry and a pub const entry for one alias give one E1003 in either order" {
+    let decls = [("pa", "const PC: Int = 1\n"), ("pb", "pub const PC: Int = 2\n")]
+    let use_k = "fn main() \{ assert(K >= 0) \}"
+    probe([("main", "import pa.\{PC as K\}\nimport pb.\{PC as K\}\n{use_k}\n"), decls.get(0).unwrap(), decls.get(1).unwrap()])
+    assert_one_private_at("const, private first", "main.bl", 1, "PC")
+    assert(diag_entries.len() == 1)
+    probe([("main", "import pb.\{PC as K\}\nimport pa.\{PC as K\}\n{use_k}\n"), decls.get(0).unwrap(), decls.get(1).unwrap()])
+    assert_one_private_at("const, pub first", "main.bl", 2, "PC")
+    assert(diag_entries.len() == 1)
+}
+
+test "two private entries for one alias give one E1003 each and no error on the use" {
+    probe([("main", "import pa.\{pf as g\}\nimport pa2.\{pf as g\}\nfn main() \{ assert(g() >= 0) \}\n"), PA_FN, ("pa2", "fn pf() -> Int \{ 2 \}\n")])
+    let got = errors()
+    assert(got.len() == 2)
+    assert(got.get(0).unwrap().name == "PrivateItemAccess" && got.get(0).unwrap().line == 1)
+    assert(got.get(1).unwrap().name == "PrivateItemAccess" && got.get(1).unwrap().line == 2)
+    assert(diag_entries.len() == 2)
+}
+
+test "two pub entries for one alias that name different items are still E1005" {
+    probe([("main", "import pb.\{pf as g\}\nimport pb2.\{pf as g\}\nfn main() \{ assert(g() >= 0) \}\n"), PB_FN, ("pb2", "pub fn pf() -> Int \{ 4 \}\n")])
+    let got = errors()
+    assert(got.len() >= 1)
+    assert(got.get(0).unwrap().name == "AmbiguousImport")
+}
+
+test "two private entries for one alias of a type and a const give one E1003 each in either order" {
+    let pa = ("pa", "type PT \{ a: Int \}\nconst PC: Int = 1\n")
+    let pa2 = ("pa2", "type PT \{ a: Int \}\nconst PC: Int = 2\n")
+    let body = "fn f(x: G) -> G \{ x \}\nfn main() \{ assert(K >= 0) \}\n"
+    probe([("main", "import pa.\{PT as G, PC as K\}\nimport pa2.\{PT as G, PC as K\}\n{body}"), pa, pa2])
+    assert(errors().len() == 4)
+    assert(diag_entries.len() == 4)
+    probe([("main", "import pa2.\{PT as G, PC as K\}\nimport pa.\{PT as G, PC as K\}\n{body}"), pa, pa2])
+    assert(errors().len() == 4)
+    assert(diag_entries.len() == 4)
+}
