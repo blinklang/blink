@@ -14114,7 +14114,7 @@ fn tc_check_time_op_args(node: Int, op: Str) ! TypeCheck.Resolve, TypeCheck.Repo
             "every intrinsic `time` method needs a signature in builtin_handler_op_sig")
         return
     }
-    let fn_name = "time.{op}"
+    let fn_name = "{node_name(node_obj(node))}.{op}"
     let args_sl = node_args(node)
     if tc_check_keyword_args(fn_name, sig, args_sl, 0, node) == 0 {
         let entry = fnsig_pool.get(sig).unwrap()
@@ -17291,7 +17291,7 @@ fn tc_let_bound_value(val: Int) -> Int {
 fn tc_is_read_line_call(val: Int) -> Bool {
     if val < 0 || node_kind(val) != NodeKind.MethodCall || node_method(val) != "read_line" { return false }
     let obj = node_obj(val)
-    node_kind(obj) == NodeKind.Ident && node_name(obj) == "io" && nr_top_index("io") == -1
+    node_kind(obj) == NodeKind.Ident && tc_call_head_name(val) == "io" && nr_top_index(node_name(obj)) == -1
 }
 
 // A binding declared as T whose value is a channel `recv()`: recv answers Option[T], and the
@@ -28989,6 +28989,37 @@ fn tc_head_reads_module(role: Option[Receiver], ns: Str, method: Str) -> Bool {
     }
 }
 
+// The built-in namespace the head `q` of `q.member` reads through an import alias, or "". A
+// std module that is the module of a built-in namespace K, bound under another spelling, makes
+// `q.member` the built-in `K.member` when `K.member` is a built-in call. A head spelled as a
+// namespace or a user handle is no alias; a local binding is the caller's to rule out first.
+// This is the one place that maps an alias to its namespace.
+fn tc_alias_namespace(q: Str, member: Str, site: Int) -> Str {
+    if is_builtin_namespace(q) != 0 || is_user_effect_handle_name(q) != 0 { return "" }
+    let module = nr_qualifier_module_in(q, tc_site_module(site))
+    if module == "" { return "" }
+    for ns in BUILTIN_NAMESPACES {
+        let name = builtin_namespace_name(ns)
+        if name != "default" && module == std_key(name) && is_intrinsic_method(name, member) != 0 { return name }
+    }
+    ""
+}
+
+// The built-in namespace the head of this call reads through an alias, or "".
+pub fn tc_call_head_namespace(call: Int) -> Str ! State {
+    tc_local_binder.ns_head.get(call) ?? ""
+}
+
+// The namespace spelling the head of this call has for the built-in tables: the namespace an
+// alias maps to, else the head as written.
+pub fn tc_call_head_name(call: Int) -> Str ! State {
+    let ns = tc_call_head_namespace(call)
+    if ns != "" { return ns }
+    let obj = node_obj(call)
+    if obj < 0 || node_kind(obj) != NodeKind.Ident { return "" }
+    node_name(obj)
+}
+
 // The role of the head `x` of the call `x.m(..)`, in the order of the spec: a binding holds a
 // value (§10.1); a handle the fn reserves wins over a module qualifier of its spelling, and
 // outside such a fn the qualifier holds (§4.12 *A handle wins over a module qualifier*); a
@@ -29009,6 +29040,11 @@ fn nr_receiver_role(call: Int, x: Str) -> Option[Receiver] {
     // so inference decides.
     if namespace && module == "" && tc_ue_handle_declared(x) { return None }
     let method = node_method(call)
+    let alias_ns = tc_alias_namespace(x, method, call)
+    if alias_ns != "" {
+        tc_local_binder.ns_head.insert(call, alias_ns)
+        return Some(Receiver.Namespace)
+    }
     if user_handle {
         if module == "" || !nr_row_decides_site() { return None }
         let handle_op = nr_module_declares(module, method) == 0 && nr_ue_handle_has_op(x, method)
@@ -32879,6 +32915,10 @@ type LocalBinders {
     // codegen read it and do not decide again, so one file's import cannot change what another
     // file's call reaches.
     receiver_role: Map[Int, Receiver]
+    // The built-in namespace a call's head reads through an import alias (`import std.fs as f`
+    // makes `f.write(..)` the call `fs.write(..)`), keyed by the call. A head spelled as written
+    // has no entry.
+    ns_head: Map[Int, Str]
     // The resolution record (docs/build/resolution-record.md), filled for each method call,
     // call, payload-free variant read as a value, and `Self` head that inference checks.
     // Lowering builds the head of a method call by `head_role`, and reads the other slots only
@@ -32923,7 +32963,7 @@ type LocalBinders {
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_fn: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), ns_head: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_fn: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -43344,7 +43384,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             let ue_handle_recv = node_kind(obj) == NodeKind.Ident && nr_names_ue_handle(node_name(obj))
             if !ue_handle_recv && nr_report_removed_term_call(node, obj) {
                 tc_method_calls.receiver_failed.insert(node, 1)
-            } else if !ue_handle_recv &&!nr_names_tparam_head(obj) && (node_kind(obj) != NodeKind.Ident || is_builtin_namespace(node_name(obj)) == 0 || (nr_top_index(node_name(obj)) != -1 && !nr_namespace_binding_out_of_scope(node_name(obj)))) {
+            } else if !ue_handle_recv &&!nr_names_tparam_head(obj) && (node_kind(obj) != NodeKind.Ident || is_builtin_namespace(tc_call_head_name(node)) == 0 || (nr_top_index(node_name(obj)) != -1 && !nr_namespace_binding_out_of_scope(node_name(obj)))) {
                 let receiver_diags = diag_entry_count()
                 nr_check_node(obj)
                 if diag_any_errors_since(receiver_diags) > 0 { tc_method_calls.receiver_failed.insert(node, 1) }
@@ -43374,7 +43414,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     // name on another type. Adding `exit` there would be the wrong key: it would
                     // silence `.exit()` on every type. A namespace intrinsic has to be recognized
                     // by NAMESPACE AND METHOD, which is what is_intrinsic_method answers.
-                    if is_intrinsic_method(node_name(obj), method_name) != 0 && nr_receiver_is_defined(node_name(obj)) == 0 {
+                    if is_intrinsic_method(tc_call_head_name(node), method_name) != 0 && nr_receiver_is_defined(node_name(obj)) == 0 {
                         is_ue_call = 1
                     }
                     // A type its module declares twice (E1016) may have meant the member of
@@ -51074,7 +51114,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 tc_method_calls.type_qualified.insert(node, tc_self_now.tid)
                 tc_method_calls.type_qualified_module.insert(node, tc_site_module(node))
             }
-            let static_head = if nr_has_binding(obj_written) != 0 { StaticHead { owner: obj_written, alias: -1, decl: -1, builtin: false, inst: -1 } } else { tc_static_head(obj_written) }
+            let alias_ns = tc_call_head_namespace(node)
+            let static_head = if nr_has_binding(obj_written) != 0 { StaticHead { owner: obj_written, alias: -1, decl: -1, builtin: false, inst: -1 } } else { tc_static_head(if alias_ns != "" { alias_ns } else { obj_written }) }
             let obj_name = static_head.owner
             if tc_report_reserved_head(obj_node) {
                 // The type has no members, so its type arguments name nothing to check.
@@ -51198,7 +51239,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // The count check inside is not a nicety: codegen indexes the argument
                     // list positionally and unconditionally, so `net.listen("localhost")`
                     // panics the compiler instead of reporting anything.
-                    let _ = check_arg_shapes("{obj_name}.{method}", nsi, node_args(node), 0, node)
+                    let _ = check_arg_shapes("{obj_written}.{method}", nsi, node_args(node), 0, node)
                     if type_kind(nsi_fs.ret) == TyKind.FfiScope && node != tc_with_resource_node {
                         tc_report_ffi_scope(node, tc_ffi_scope_value_repair(tc_ffi_scope_binder))
                     }
@@ -51229,9 +51270,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                             }
                             let pf_t = infer_type(pf_arg)
                             if method == "print_raw" || method == "eprint_raw" {
-                                tc_check_raw_print_arg(obj_name, method, pf_arg, pf_t)
+                                tc_check_raw_print_arg(obj_written, method, pf_arg, pf_t)
                             } else {
-                                tc_check_display_sink_arg(pf_arg, pf_t, "{obj_name}.{method}")
+                                tc_check_display_sink_arg(pf_arg, pf_t, "{obj_written}.{method}")
                             }
                             pf_i = pf_i + 1
                         }
@@ -51241,7 +51282,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // so a second argument is dropped along with its side effects and a
                     // missing one prints nothing. Only the PARAMETER TYPE is open.
                     if pf_got != 1 && !pf_labelled {
-                        tc_error_at("function `{obj_name}.{method}` expects 1 argument(s), got {pf_got}", node)
+                        tc_error_at("function `{obj_written}.{method}` expects 1 argument(s), got {pf_got}", node)
                     }
                     return TYPE_VOID
                 }
@@ -55779,7 +55820,7 @@ fn tc_note_handle_op_row(node: Int, f: ReachedCall) ! TypeCheck.Resolve, Diag.Re
     let found: Option[Int] = if f.kind == CallReach.DefaultOp {
         handle_op_row_index_of_op(tc_handler_effect_root(tc_tid_handler_effect(tc_call_builtin_default(node))), node_method(node))
     } else {
-        match builtin_namespace_of(node_name(node_obj(node))) {
+        match builtin_namespace_of(tc_call_head_name(node)) {
             Some(ns) => handle_op_row_index(ns, node_method(node))
             None => None
         }
@@ -57099,7 +57140,7 @@ fn tc_tm_handler_op(node: Int) -> Str {
     if tc_call_user_effect(node) >= 0 || tc_call_builtin_default(node) >= 0 { return shown }
     if !tc_call_is_handle_op(node) { return "" }
     // `ffi.scope` opens an arena, not a handler.
-    let ns = node_name(node_obj(node))
+    let ns = tc_call_head_name(node)
     if ns == "trace" || ns == "ffi" { return "" }
     shown
 }
@@ -57113,7 +57154,7 @@ fn tc_call_is_handle_op(node: Int) -> Bool {
     if tc_mc_obj_is_value(node) != 0 { return false }
     // An effect a file declares itself may take the name `Term`, and then `term` is its handle.
     if tc_call_user_effect(node) >= 0 { return false }
-    let ns = node_name(obj)
+    let ns = tc_call_head_name(node)
     if tc_local_binder.receiver_role.get(node) == Some(Receiver.Module) && !tc_tm_calls_op_wrapper(node, ns) { return false }
     // A `rand.op(..)` call reaches the op through its wrapper declaration, and is still the op.
     if tc_namespace_call_reads_module(node) && !tc_tm_calls_op_wrapper(node, ns) { return false }
@@ -57124,7 +57165,7 @@ fn tc_call_is_handle_op(node: Int) -> Bool {
 // a name the spec gives no row: raw `net.read`, `ffi.scope`, `trace.log`.
 fn tc_handle_op_row(node: Int) -> List[Str] {
     if !tc_call_is_handle_op(node) { return [] }
-    tc_handle_ns_op_row(node_name(node_obj(node)), node_method(node))
+    tc_handle_ns_op_row(tc_call_head_name(node), node_method(node))
 }
 
 // The row of op `op` of the built-in handle `ns`.
@@ -63932,7 +63973,7 @@ fn tc_report_member_read_as_value(node: Int, q: Str, member: Str) ! Diag.Report 
     // An alias spelled like a built-in namespace names its own module (section 10.5).
     let module = tc_qualifier_module_at(q, node)
     // is_intrinsic_method holds only for a built-in namespace name, so std_key gets an identifier.
-    if is_intrinsic_method(q, member) != 0 && module == std_key(q) {
+    if tc_alias_namespace(q, member, node) != "" || (is_intrinsic_method(q, member) != 0 && module == std_key(q)) {
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` is a built-in call and cannot be read as a value", node, "wrap the call in a closure")
     } else if suggest_module_member(module, member) == member {
         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "`{q}.{member}` cannot be read as a value", node, "")
@@ -65186,7 +65227,7 @@ fn tc_er_eprints_then_exits(fn_node: Int) -> Bool {
         let n = nodes.get(i).unwrap()
         node_push_value_child_ids(n, nodes)
         if tc_call_is_handle_op(n) {
-            let ns = node_name(node_obj(n))
+            let ns = tc_call_head_name(n)
             let op = node_method(n)
             let at = tc_er_source_order(n)
             if ns == "io" && (op == "eprintln" || op == "eprint" || op == "eprint_raw") {

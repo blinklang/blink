@@ -1,0 +1,351 @@
+// `import std.K as x` makes `x.m(..)` the call `K.m(..)` of `import std.K` when `K.m` is a
+// built-in call (sections/07_trust_modules_metadata.md §10.5, "Import Aliases"). The call keeps
+// its row, its handler, its types and its arity checks, and a message names it as written.
+
+import compile_test_helpers.{compile_and_run, compile_and_capture, expect_error, expect_contains, expect_no_ice, run_xmod}
+
+test "a write and a read through an alias of std.fs run" {
+    let src = #"
+import std.fs as f
+
+fn main() ! IO, FS {
+    let p = "/tmp/blink_alias_call_rw.txt"
+    f.write(p, "hello").unwrap()
+    io.println(f.read(p).unwrap())
+    f.delete(p).unwrap()
+}
+"#
+    let r = compile_and_run(src, "_alias_call_fs_roundtrip")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "hello\n")
+}
+
+test "a built-in call through an alias needs the row of the operation" {
+    let src = #"
+import std.fs as f
+
+fn go() {
+    f.write("a", "b")
+}
+
+fn main() ! FS.Write {
+    go()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_no_row")
+    expect_error(out, "E0500", "f.write in a fn with no row")
+    expect_contains(out, "f.write", "the message names the call as written")
+    expect_no_ice(out, "alias call without a row")
+}
+
+test "a row that holds another operation of the effect does not pay for the call" {
+    let src = #"
+import std.fs as f
+
+fn go() ! FS.Read {
+    f.write("a", "b")
+}
+
+fn main() ! FS {
+    go()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_wrong_row")
+    expect_error(out, "E0500", "f.write in a fn with FS.Read only")
+}
+
+test "a row that holds the operation pays for the call" {
+    let src = #"
+import std.fs as f
+
+fn go() ! FS.Write {
+    f.write("/tmp/blink_alias_call_row.txt", "b").unwrap()
+}
+
+fn main() ! FS {
+    go()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_with_row")
+    assert(!out.contains("\"severity\":\"error\""), "expected no error, got:\n{out}")
+}
+
+test "a with handler for FS answers a call through an alias" {
+    let src = #"
+import std.fs as f
+import std.fs.{FsError}
+
+fn mock_fs() -> Handler[FS ! (FS.Delete, FS.Read, IO.Print)] ! IO.Print {
+    handler FS {
+        fn write(path: Str, content: Str) -> Result[(), FsError] {
+            io.println("[mock write] {path} <- {content}")
+            Ok(())
+        }
+    }
+}
+
+fn main() ! IO, FS {
+    with mock_fs() {
+        f.write("/no/such/dir/out.txt", "hi").unwrap()
+    }
+}
+"#
+    let r = compile_and_run(src, "_alias_call_fs_handler")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "[mock write] /no/such/dir/out.txt <- hi\n")
+}
+
+test "a built-in call through an alias cannot be read as a value" {
+    let src = #"
+import std.fs as f
+
+fn main() {
+    let g = f.write
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_read_as_value")
+    expect_contains(out, "`f.write` is a built-in call and cannot be read as a value", "read as a value")
+}
+
+test "a call through an alias of std.time has the type of the built-in call" {
+    let src = #"
+import std.time as t
+
+fn main() ! IO, Time {
+    let n = t.read()
+    io.println("{n.to_unix_ms() > 0}")
+}
+"#
+    let r = compile_and_run(src, "_alias_call_time_runs")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "true\n")
+}
+
+test "an Instant from a call through an alias is no Int" {
+    let src = #"
+import std.time as t
+
+fn main() ! IO, Time {
+    io.println("{t.read() > 0}")
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_time_type")
+    expect_error(out, "\"severity\":\"error\"", "t.read() > 0")
+    assert(!out.contains("no member"), "the alias call must resolve, got:\n{out}")
+    expect_contains(out, "Instant", "the type error names Instant")
+    expect_no_ice(out, "t.read() > 0")
+}
+
+test "a wrong argument type through an alias is an error" {
+    let src = #"
+import std.fs as f
+
+fn main() ! FS.Write {
+    f.write(1, "b")
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_arg_type")
+    expect_error(out, "\"severity\":\"error\"", "f.write(1, ..)")
+    assert(!out.contains("no member"), "the alias call must resolve, got:\n{out}")
+    expect_no_ice(out, "f.write(1, ..)")
+}
+
+test "a wrong argument count through an alias is an error that names the call as written" {
+    let src = #"
+import std.fs as f
+
+fn main() ! FS.Write {
+    f.write("a")
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_arg_count")
+    expect_contains(out, "f.write", "the count error names the call as written")
+    expect_error(out, "\"severity\":\"error\"", "f.write(\"a\")")
+    assert(!out.contains("no member"), "the alias call must resolve, got:\n{out}")
+    expect_no_ice(out, "f.write(\"a\")")
+}
+
+test "a name that is no member of the aliased module is still no member" {
+    let src = #"
+import std.fs as f
+
+fn main() {
+    f.nope()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_no_member")
+    expect_contains(out, "no member `nope` on module `f`", "f.nope()")
+}
+
+test "a local that shares the alias spelling hides the alias" {
+    let src = #"
+import std.fs as f
+
+fn main() ! IO {
+    let f = [1, 2]
+    io.println("{f.len()}")
+}
+"#
+    let r = compile_and_run(src, "_alias_call_local_hides")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "2\n")
+}
+
+test "an alias spelled like a handle, for a user module, calls the user's fn" {
+    let helper = "pub fn connect(x: Int) -> Int \{ x + 41 }\n"
+    let entry = "import nett as net\nfn main() ! IO \{ io.println(\"\{net.connect(1)}\") }\n"
+    let r = run_xmod(entry, "", "nett", helper, "alias_call_user_module_as_net")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "42\n")
+}
+
+test "a std function that is no built-in call still works through an alias" {
+    let src = #"
+import std.random as r
+
+fn main() ! IO, Rand {
+    let mut d = [1, 2, 3]
+    r.shuffle(d)
+    io.println("{d.len()}")
+}
+"#
+    let r = compile_and_run(src, "_alias_call_random_shuffle")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "3\n")
+}
+
+test "a name that std.random lacks stays a missing member through an alias" {
+    let src = #"
+import std.random as r
+
+fn main() ! IO, Rand {
+    io.println("{r.int(1, 1)}")
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_random_int")
+    expect_contains(out, "no member `int` on module `r`", "r.int(1, 1)")
+}
+
+test "a call through an alias runs inside a closure and inside a generic fn" {
+    let src = #"
+import std.fs as f
+
+fn put[T: Display](p: Str, v: T) ! FS.Write {
+    f.write(p, "{v}").unwrap()
+}
+
+fn main() ! IO, FS {
+    let p = "/tmp/blink_alias_call_generic.txt"
+    let w = fn(s: Str) { f.write(p, s).unwrap() }
+    w("closure")
+    io.println(f.read(p).unwrap())
+    put(p, 42)
+    io.println(f.read(p).unwrap())
+    f.delete(p).unwrap()
+}
+"#
+    let r = compile_and_run(src, "_alias_call_closure_generic")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "closure\n42\n")
+}
+
+test "a closure body and a generic body through an alias need the row" {
+    let src = #"
+import std.fs as f
+
+fn put[T: Display](p: Str, v: T) {
+    f.write(p, "{v}").unwrap()
+}
+
+fn main() ! FS {
+    put("a", 1)
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_generic_no_row")
+    expect_error(out, "E0500", "f.write in a generic fn with no row")
+}
+
+test "an alias of std.json named like a handle keeps the handle" {
+    let src = #"
+import std.json as io
+
+fn go() {
+    io.println("x")
+}
+
+fn main() {
+    go()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_json_as_io")
+    expect_error(out, "E0500", "io.println under an alias spelled io")
+}
+
+test "a whole import and an alias of one module in one file both reach the built-in" {
+    let src = #"
+import std.fs
+import std.fs as f
+
+fn main() ! IO, FS {
+    let p = "/tmp/blink_alias_call_both.txt"
+    f.write(p, "one").unwrap()
+    fs.write(p, "{fs.read(p).unwrap()}+two").unwrap()
+    io.println(f.read(p).unwrap())
+    f.delete(p).unwrap()
+}
+"#
+    let r = compile_and_run(src, "_alias_call_whole_and_alias")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "one+two\n")
+}
+
+test "an alias that only a built-in call uses is a used import" {
+    let src = #"
+import std.fs as f
+
+fn main() ! FS.Write {
+    f.write("/tmp/blink_alias_call_used.txt", "b").unwrap()
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_import_used")
+    assert(!out.contains("UnusedImport"), "the alias is used, got:\n{out}")
+    assert(!out.contains("\"severity\":\"error\""), "expected no error, got:\n{out}")
+}
+
+test "an alias that nothing uses is still an unused import" {
+    let src = #"
+import std.fs as f
+
+fn main() ! IO {
+    io.println("x")
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_import_unused")
+    expect_contains(out, "UnusedImport", "an alias nothing reads")
+}
+
+test "the help of a raw print through an alias names the call as written" {
+    let src = #"
+import std.io as c
+
+fn main() ! IO {
+    c.print_raw(1)
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_print_raw_help")
+    expect_contains(out, "render it first: `c.print_raw(", "help names c.print_raw")
+}
+
+test "a read_line through an alias gets the help that io.read_line gets" {
+    let src = #"
+import std.io as c
+
+fn main() ! IO {
+    let l = c.read_line()
+    let s: Str = l
+    c.println(s)
+}
+"#
+    let out = compile_and_capture(src, "_alias_call_read_line_help")
+    expect_contains(out, "returns `None` at end of input", "the read_line help")
+}
