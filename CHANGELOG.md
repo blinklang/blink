@@ -6,6 +6,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`assert_matches` is now a reserved word (section 2.20).** A function, variable or field with that name is a parse error. Rename it.
 
+- **`wrapping_add`, `wrapping_sub` and `wrapping_mul` on a sized integer now check their argument (section 3.2).** The argument must have the type of the receiver. Before, `u.wrapping_add(i)` with `u: U8` and `i: Int` passed `blink check` and used an unchecked value. Now it is a type error. Convert the argument first, for example `i.to_u8()`.
+
 ## What's New (v0.66.0)
 
 - **`assert_matches(value, pattern)` tests a value against a match pattern (section 2.20).** `assert_matches(r, Err(OrderError.InsufficientStock(_, _)))` passes when the value fits the pattern, and fails with the value and the pattern shown. A third argument is a message that runs only on failure. The second operand is a pattern, not an expression: a bare uppercase name is a variant, never a binding, and a lowercase name binds but cannot be read after the pattern. The call works inside and outside a `test` block, like `assert`. A failure shows the value as `debug()` text for the types whose debug text the compiler builds; the `Debug` bound is not checked yet.
