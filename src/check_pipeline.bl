@@ -1,12 +1,13 @@
-import compiler.{compile_to_program, check_unused_imports, add_sibling_decl_help, loaded_inputs, loader_keeps_sources, loader_must_redo, loader_load_cold_next}
+import compiler.{GraphNativeDep, graph_native_dep, package_native_deps, package_of_node, compile_to_program, check_unused_imports, add_sibling_decl_help, loaded_inputs, loader_keeps_sources, loader_must_redo, loader_load_cold_next}
 import lexer.{Lex}
 import parser.{Parse}
 import typecheck.{TypeCheck, check_types}
 import mutation_analysis.{analyze_mutations, analyze_save_restore}
 import escape.{analyze_escapes}
 import mono.{run_mono, check_instance_cycles}
-import diagnostics.{Diag, diag_count, diag_warn_count, diag_ice_count, diag_render, diag_entry_count, json_escape, diag_mark_check_passed, diag_ice_stage_not_built}
+import diagnostics.{Diag, is_plain_lib_name, is_runtime_lib, diag_count, diag_warn_count, diag_ice_count, diag_render, diag_entry_count, json_escape, diag_mark_check_passed, diag_ice_stage_not_built}
 import build_fs
+import foreign_const_probe.{foreign_consts_in, foreign_fns_in, report_invalid_lib_name_at, report_undeclared_lib_at}
 
 // check_pipeline.bl — the one check every path answers with
 //
@@ -28,6 +29,32 @@ pub fn run_build_analyses(program: Int) ! State, Diag.Report {
     // The build walk reads types at their instances, and a growing cycle has no last instance.
     if has_cycle { return }
     run_mono(program)
+}
+
+// §9.1.2: each library that `@ffi` names, on a fn or on a foreign constant, is a plain name and
+// is either a runtime library or a key of the manifest of the package that declares it. Check
+// and build both run this, so a fix reaches the editor and a program that passes check builds.
+pub fn check_ffi_libs(program: Int) ! State, Diag.Report, FS.Read {
+    let has_manifest = build_fs.path_exists("blink.toml")
+    let natives = loaded_inputs.native_deps
+    for f in foreign_fns_in(program) {
+        check_ffi_lib(f.decl, f.lib, f.line, f.col, f.end_col, natives, has_manifest)
+    }
+    for fc in foreign_consts_in(program) {
+        if fc.lib == "" { continue }
+        check_ffi_lib(fc.decl, fc.lib, fc.lib_line, fc.lib_col, fc.lib_end_col, natives, has_manifest)
+    }
+}
+
+fn check_ffi_lib(decl: Int, lib: Str, line: Int, col: Int, end_col: Int, natives: List[GraphNativeDep], has_manifest: Bool) ! State, Diag.Report {
+    if is_runtime_lib(lib) { return }
+    if !is_plain_lib_name(lib) {
+        report_invalid_lib_name_at(decl, lib, line, col, end_col)
+        return
+    }
+    let own = package_native_deps(natives, package_of_node(decl))
+    if graph_native_dep(own, lib).is_some() { return }
+    report_undeclared_lib_at(decl, lib, line, col, end_col, has_manifest)
 }
 
 // A build calls this once its front end and build analyses found no error, before the back
@@ -112,6 +139,7 @@ pub fn check_source_once(source_path: Str) -> Option[(Int, FrontEndReport)] ! St
         return None
     }
     check_types(program)
+    check_ffi_libs(program)
     check_unused_imports()
     add_sibling_decl_help()
     let front = FrontEndReport { errors: diag_count, warnings: diag_warn_count, ices: diag_ice_count, human: diag_render(0), json: diag_render(1), entries: diag_entry_count() }

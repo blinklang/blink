@@ -539,7 +539,7 @@ error[E1110]: `@ffi` does not apply to a method
 
 Some integer constants have a different value on each host. `SIGBUS` is 7 on Linux and 10 on macOS. `ENOTSUP` is 95 on Linux and 45 on macOS. No Blink source can write the right number for every target, and Blink has no conditional compilation. A **foreign constant** is a module-level `let` with no initializer. The C compiler of the build target sets its value from the target's C headers.
 
-```blink
+```blink package=nativelibs
 @ffi("SIGBUS", header: "signal.h")
 pub let SIGBUS: Int
 
@@ -1108,7 +1108,7 @@ test "session uses a fixed token" {
 
 An op that closes the OS file descriptor, or does other I/O, writes state outside the language. It keeps its effect row:
 
-```blink
+```blink package=nativelibs
 @ffi("shim", "shim_close_socket") fn c_close_socket(fd: Int) -> Int ! Net.Connect {}
 ```
 
@@ -1139,7 +1139,7 @@ warning[ZeroArgPureForeign]: foreign function `c_fs_stat_size` has no params and
   = help: if the value is a real constant, write `@allow(ZeroArgPureForeign)` on the decl
 ```
 
-```blink
+```blink package=nativelibs
 @ffi("shim", "shim_fs_stat_size") fn c_fs_stat_size() -> Int ! () {}   // warning
 
 @allow(ZeroArgPureForeign)
@@ -3111,6 +3111,7 @@ The runtime row of the *Compiler-Managed Dependency List* (below) names libc and
 - `@ffi("c", ...)` and `@ffi("m", ...)` need no `[native-dependencies]` entry, and they add no link flag. The one-argument form `@ffi("symbol")` binds from the same two libraries (§9.1).
 - `@ffi("libc", ...)` and `@ffi("libm", ...)` are E0820. The library is not declared, and the fix changes only the library argument to `"c"` or `"m"`. The fix is machine-applicable, and it never changes the symbol argument.
 - A `[native-dependencies]` key that names a runtime library (`c`, `m`, `libc` or `libm`) is a compile error (E0841). The compiler already links that library, so the entry can only add a second copy to the link or be ignored. The diagnostic points at the key in `blink.toml`, and its machine-applicable fix deletes the line.
+- A `[native-dependencies]` key, or the library argument of a two-argument `@ffi`, that is not a plain library name is a compile error (E0864). A plain name has only ASCII letters, digits and `_ . + -`, and does not start with `-`, because the name goes into a link flag. The diagnostic points at the key or at the literal, and has no fix.
 
 ```blink
 @ffi("c", "getenv")
@@ -3734,7 +3735,7 @@ For C surfaces β cannot reach (varargs, signal handlers, glibc-version-conditio
 
 **The scaffold is not audited.** No one has reviewed a new stub, so `blink shim init` writes no `@trusted` on the binding, and it does not create or change `audits.toml`. The binding is an ordinary unaudited `@ffi` fn. `blink shim init mylib` writes this `src/mylib.bl`:
 
-```blink
+```blink package=nativelibs
 @ffi("mylib", "mylib_hello")
 fn raw_mylib_hello() -> I32 ! ()
 

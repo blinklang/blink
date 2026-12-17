@@ -1,0 +1,275 @@
+// The runtime libraries `c` and `m` (§9.1.2): `@ffi` names them with no [native-dependencies]
+// entry, even with no blink.toml. A manifest key that names one is CompilerManagedNativeDep
+// (E0841); `libc`/`libm` in `@ffi` is MissingNativeDep (E0820) with a fix to "c"/"m".
+import std.process.{ProcessResult}
+import foreign_const_probe.{ForeignFn, linked_libs_of}
+import diagnostics.{is_plain_lib_name, is_runtime_lib, runtime_lib_of_key}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+type Run {
+    json: Str
+    text: Str
+    ok: Bool
+    ran: Str
+}
+
+// A project dir with `manifest` (none when empty) and `main_src`; runs `blink <verb>
+// src/main.bl` once for the text and once for --json, and runs the program of a build that works.
+fn run_in(verb: Str, manifest: Str, main_src: Str) -> Run ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_ffi_rt.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    if manifest != "" {
+        fs.write("{dir}/blink.toml", manifest).unwrap()
+        fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    }
+    fs.write("{dir}/src/main.bl", main_src).unwrap()
+    let tail = if verb == "build" { " -o {dir}/out" } else { "" }
+    let j = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {verb} src/main.bl{tail} --json 2>&1; true")
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {verb} src/main.bl{tail} 2>&1")
+    let ran = if r.success() && verb == "build" { sh("{dir}/out").out } else { "" }
+    let _ = sh("rm -rf {dir}")
+    Run { json: j.out, text: "{r.out}{r.err_out}", ok: r.success(), ran: ran }
+}
+
+fn manifest_with(entry: Str) -> Str {
+    "[package]\nname = \"rt\"\nversion = \"0.1.0\"\n\n[native-dependencies]\n{entry}\n"
+}
+
+let HELLO = "fn main() \{\n    io.println(\"hi\")\n}\n"
+
+let PID = "@ffi(\"c\", \"getpid\")\nfn getpid() -> Int ! State\n\n@ffi(\"m\", \"cos\")\nfn cos(x: Float) -> Float ! ()\n\n@ffi(\"getppid\")\nfn getppid() -> Int ! State\n\nfn main() \{\n    io.println(\"\{getpid() > 0} \{getppid() > 0} \{cos(0.0)}\")\n}\n"
+
+fn sodium(lib: Str) -> Str {
+    "@ffi(\"{lib}\", \"sodium_init\")\nfn sodium_init() -> Int ! ()\n\nfn main() \{\n    io.println(\"\{sodium_init()}\")\n}\n"
+}
+
+test "a runtime-library key in the manifest is E0841 for each of c, m, libc and libm" {
+    for key in ["c", "m", "libc", "libm"] {
+        let r = run_in("check", manifest_with("{key} = \{ type = \"system\" \}"), HELLO)
+        assert(!r.ok, "{key}: {r.text}")
+        assert(r.text.contains("error[CompilerManagedNativeDep]"), "{key}: {r.text}")
+        assert(r.text.contains("blink.toml:6:1"), "the span is the key, {key}: {r.text}")
+        let runtime = if key.ends_with("m") { "m" } else { "c" }
+        assert(r.text.contains("@ffi(\"{runtime}\", ...) needs no [native-dependencies] entry"), "{key}: {r.text}")
+        assert(r.json.contains("\"code\":\"E0841\""), "{key}: {r.json}")
+        assert(r.json.contains("\"fix\":\{\"action\":\"delete this line\",\"text\":\"\",\"span\":\{\"file\":\"blink.toml\",\"line\":6,\"col\":1,\"end_line\":7,\"end_col\":1\}\}"), "{key}: {r.json}")
+        assert(r.json.contains("\"end_col\":{1 + key.byte_len()}"), "the span ends with the key, {key}: {r.json}")
+    }
+}
+
+test "the E0841 fix of a table header deletes the header and every key under it" {
+    let m = "[package]\nname = \"rt\"\nversion = \"0.1.0\"\n\n[native-dependencies.libm]\ntype = \"system\"\nlink = \"dynamic\"\n\n[lints]\n"
+    let r = run_in("check", m, HELLO)
+    assert(r.text.contains("error[CompilerManagedNativeDep]"), "got: {r.text}")
+    assert(r.text.contains("blink.toml:5:"), "the span is on the header line, got: {r.text}")
+    assert(r.json.contains("\"span\":\{\"file\":\"blink.toml\",\"line\":5,\"col\":1,\"end_line\":8,\"end_col\":1\}"), "got: {r.json}")
+}
+
+test "the E0841 text says why and does not suggest a rename" {
+    let r = run_in("check", manifest_with("m = \{ type = \"system\" \}"), HELLO)
+    assert(r.text.contains("is a runtime library; the compiler links it into every program"), "got: {r.text}")
+    assert(!r.text.contains("glibc"), "got: {r.text}")
+}
+
+test "@ffi names libc and libm as runtime libraries and E0820 fixes only the library argument" {
+    for pair in [("libc", "c"), ("libm", "m")] {
+        let (lib, rt) = pair
+        let src = "@ffi(\"{lib}\", \"getpid\")\nfn getpid() -> Int ! ()\n\nfn main() \{\n    io.println(\"\{getpid()}\")\n}\n"
+        let r = run_in("build", "", src)
+        assert(!r.ok, "{lib}: {r.text}")
+        assert(r.text.contains("error[MissingNativeDep]"), "{lib}: {r.text}")
+        assert(r.text.contains("{lib} is a runtime library; @ffi names it \"{rt}\""), "{lib}: {r.text}")
+        assert(r.text.contains("replace \"{lib}\" with \"{rt}\""), "{lib}: {r.text}")
+        assert(r.json.contains("\"text\":\"\\\"{rt}\\\"\""), "the fix text is the quoted name only, {lib}: {r.json}")
+        assert(r.json.contains("\"line\":1,\"col\":6,\"end_line\":1,\"end_col\":{6 + lib.byte_len() + 2}"), "the fix span is the argument, {lib}: {r.json}")
+    }
+}
+
+test "a program with no manifest builds and runs against c and m" {
+    let r = run_in("build", "", PID)
+    assert(r.ok, "got: {r.text}")
+    assert_eq(r.ran, "true true 1.0\n")
+}
+
+test "a libsodium binding with no manifest is E0820 and the help shows a whole blink.toml" {
+    let r = run_in("build", "", sodium("sodium"))
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+    assert(r.text.contains("create blink.toml (blink init writes one)"), "got: {r.text}")
+    assert(r.text.contains("[package]"), "got: {r.text}")
+    assert(r.text.contains("[native-dependencies]"), "got: {r.text}")
+    assert(r.text.contains("sodium = \{ type = \"system\" \}"), "got: {r.text}")
+    assert(!r.text.contains("system = true"), "got: {r.text}")
+}
+
+test "a libsodium binding that a manifest does not declare is E0820 with a key to add" {
+    let r = run_in("build", manifest_with("other = \{ type = \"system\" \}"), sodium("sodium"))
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+    assert(r.text.contains("sodium = \{ type = \"system\" \}"), "got: {r.text}")
+    assert(!r.text.contains("create blink.toml"), "got: {r.text}")
+}
+
+test "a declared system library is linked, so a missing one fails at link and not with E0820" {
+    let r = run_in("build", manifest_with("sodium = \{ type = \"system\" \}"), sodium("sodium"))
+    assert(!r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+}
+
+test "the libraries to link leave out c and m, name each other library once, and skip nothing else" {
+    let fns = [
+        ForeignFn { decl: 0, lib: "c", line: 1, col: 6, end_col: 9 },
+        ForeignFn { decl: 0, lib: "sodium", line: 1, col: 6, end_col: 14 },
+        ForeignFn { decl: 0, lib: "m", line: 1, col: 6, end_col: 9 },
+        ForeignFn { decl: 0, lib: "sodium", line: 2, col: 6, end_col: 14 },
+        ForeignFn { decl: 0, lib: "z", line: 3, col: 6, end_col: 9 },
+    ]
+    assert_eq(linked_libs_of(fns), ["sodium", "z"])
+    assert_eq(linked_libs_of([]).len(), 0)
+}
+
+test "the runtime libraries are exactly c and m, and libc and libm name them" {
+    assert(is_runtime_lib("c"))
+    assert(is_runtime_lib("m"))
+    assert(!is_runtime_lib("libc"))
+    assert(!is_runtime_lib("sodium"))
+    assert_eq(runtime_lib_of_key("libc"), "c")
+    assert_eq(runtime_lib_of_key("libm"), "m")
+    assert_eq(runtime_lib_of_key("m"), "m")
+    assert_eq(runtime_lib_of_key("libsodium"), "")
+}
+
+// `@ffi` binds module-level fns only, so no impl method can name a library.
+test "an @ffi impl method is rejected, so foreign_fns_in has no method to cover" {
+    let src = "type Sodium \{ n: Int }\n\nimpl Sodium \{\n    @ffi(\"sodium\", \"sodium_init\")\n    fn init(self) -> Int ! ()\n}\n\nfn main() \{\n    io.println(\"\{Sodium \{ n: 1 }.init()}\")\n}\n"
+    let r = run_in("build", "", src)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[UnexpectedAnnotation]"), "got: {r.text}")
+}
+
+fn dep_project(lib_manifest_native: Str, app_native: Str) -> (Run, Str) ! FS.Write, Process.Spawn {
+    let root = sh("mktemp -d /tmp/blink_ffi_rt_dep.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {root}/lib/src {root}/app/src")
+    fs.write("{root}/lib/blink.toml", "[package]\nname = \"acme/zl\"\nversion = \"0.1.0\"\n{lib_manifest_native}").unwrap()
+    fs.write("{root}/lib/audits.toml", "[Z-1]\nclaim = \"no arguments, returns a long\"\n").unwrap()
+    fs.write("{root}/lib/src/zl.bl", "@ffi(\"z\", \"zlibCompileFlags\")\n@trusted(audit: \"Z-1\")\nfn raw_flags() -> Int ! State\n\npub fn flags() -> Int ! State \{ raw_flags() }\n").unwrap()
+    fs.write("{root}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/zl\" = \{ path = \"../lib\" \}\n{app_native}").unwrap()
+    fs.write("{root}/app/src/main.bl", "import acme.zl\n\nfn main() -> () ! State \{\n    io.println(\"\{zl.flags() > 0}\")\n}\n").unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {root}/app && timeout 300 $B build src/main.bl -o {root}/out 2>&1")
+    let ran = if r.success() { sh("{root}/out").out } else { "" }
+    let _ = sh("rm -rf {root}")
+    (Run { json: "", text: "{r.out}{r.err_out}", ok: r.success(), ran: ran }, ran)
+}
+
+test "a dependency's system library is linked when that package declares it" {
+    let (r, ran) = dep_project("\n[native-dependencies]\nz = \{ type = \"system\" \}\n", "")
+    assert(r.ok, "got: {r.text}")
+    assert_eq(ran, "true\n")
+}
+
+test "a dependency's library is checked against that package's manifest, not the root's" {
+    let (r, _) = dep_project("", "\n[native-dependencies]\nz = \{ type = \"system\" \}\n")
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+}
+
+// The libraries that two-argument `@ffi` text names, other than c and m, in one source text.
+fn non_runtime_ffi_libs(text: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let parts = text.split("@ffi(\"")
+    let mut i = 1
+    while i < parts.len() {
+        let rest = parts.get(i).unwrap()
+        i = i + 1
+        let end = rest.byte_index_of("\"", 0) ?? -1
+        if end < 0 { continue }
+        let name = rest.byte_slice(0, end)
+        if rest.byte_slice(end, rest.byte_len()).starts_with("\", \"") && name != "c" && name != "m" {
+            out.push(name)
+        }
+    }
+    out
+}
+
+test "the stdlib's own @ffi bindings name no library but the runtime's" {
+    let names = fs.list_dir("lib/std").unwrap()
+    let mut seen = 0
+    for n in names {
+        if !n.ends_with(".bl") { continue }
+        let text = fs.read("lib/std/{n}").unwrap()
+        seen = seen + 1
+        assert_eq(non_runtime_ffi_libs(text).len(), 0, "{n}: {non_runtime_ffi_libs(text).join(",")}")
+    }
+    assert(seen > 10, "the scan found no std files")
+}
+
+test "the scan finds a library other than c and m" {
+    assert_eq(non_runtime_ffi_libs("@ffi(\"c\", \"a\")\n@ffi(\"z\", \"b\")\n@ffi(\"y\")\n"), ["z"])
+}
+
+test "a foreign constant's E0820 fix replaces the library literal, not the declaration name" {
+    let src = "@ffi(\"libc\", \"EINVAL\", header: \"errno.h\")\npub let EINVAL: Int\n\nfn main() \{\n    io.println(\"\{EINVAL}\")\n}\n"
+    let r = run_in("build", "", src)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+    assert(r.json.contains("\"text\":\"\\\"c\\\"\""), "got: {r.json}")
+    assert(r.json.contains("\"line\":1,\"col\":6,\"end_line\":1,\"end_col\":12"), "the fix span is the \"libc\" literal, got: {r.json}")
+}
+
+test "E0841 on a table header points at the key and not at a match inside the table name" {
+    for key in ["c", "m"] {
+        let m = "[package]\nname = \"rt\"\nversion = \"0.1.0\"\n\n[native-dependencies.{key}]\ntype = \"system\"\n"
+        let r = run_in("check", m, HELLO)
+        assert(r.text.contains("blink.toml:5:22"), "{key}: {r.text}")
+        assert(r.json.contains("\"line\":5,\"col\":22,\"end_line\":5,\"end_col\":23"), "{key}: {r.json}")
+    }
+}
+
+test "blink check gives E0820 with the fix for an @ffi fn and a foreign constant" {
+    let fn_src = "@ffi(\"libc\", \"getpid\")\nfn getpid() -> Int ! ()\n\nfn main() \{\n    io.println(\"\{getpid()}\")\n}\n"
+    let r = run_in("check", "", fn_src)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+    assert(r.json.contains("\"text\":\"\\\"c\\\"\""), "got: {r.json}")
+    let const_src = "@ffi(\"libm\", \"EINVAL\", header: \"errno.h\")\npub let EINVAL: Int\n\nfn main() \{\n    io.println(\"\{EINVAL}\")\n}\n"
+    let c = run_in("check", "", const_src)
+    assert(!c.ok, "got: {c.text}")
+    assert(c.text.contains("error[MissingNativeDep]"), "got: {c.text}")
+    let u = run_in("check", "", sodium("sodium"))
+    assert(u.text.contains("error[MissingNativeDep]"), "got: {u.text}")
+}
+
+test "a library name is plain: letters, digits and _ . + - with no leading dash" {
+    assert(is_plain_lib_name("sodium"))
+    assert(is_plain_lib_name("stdc++"))
+    assert(is_plain_lib_name("z.1_a-b"))
+    assert(!is_plain_lib_name(""))
+    assert(!is_plain_lib_name("a b"))
+    assert(!is_plain_lib_name("z;touch x"))
+    assert(!is_plain_lib_name("a$b"))
+    assert(!is_plain_lib_name("a/b"))
+    assert(!is_plain_lib_name("-lz"))
+}
+
+test "a library name with a shell byte is refused at the manifest and at @ffi, and no command runs" {
+    let marker = sh("mktemp -u /tmp/blink_ffi_rt_pwn.XXXXXX").out.trim()
+    let evil = "z;touch {marker}"
+    let m = manifest_with("\"{evil}\" = \{ type = \"system\" }")
+    let r = run_in("build", m, sodium(evil))
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[InvalidNativeDepName]"), "got: {r.text}")
+    assert_eq(sh("test -e {marker}; echo $?").out.trim(), "1", "the injected command ran")
+    let c = run_in("check", m, HELLO)
+    assert(c.text.contains("error[InvalidNativeDepName]"), "manifest alone, got: {c.text}")
+    let a = run_in("build", "", sodium(evil))
+    assert(a.text.contains("error[InvalidNativeDepName]"), "@ffi alone, got: {a.text}")
+    assert_eq(sh("test -e {marker}; echo $?").out.trim(), "1", "the injected command ran")
+}
+
+test "a manifest key with a space is refused" {
+    let r = run_in("check", manifest_with("\"a b\" = \{ type = \"system\" }"), HELLO)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[InvalidNativeDepName]"), "got: {r.text}")
+}

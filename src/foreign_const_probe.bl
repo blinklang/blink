@@ -12,7 +12,7 @@ import parser.{get_annotation, get_str_named_arg, node_args, node_fields, node_p
 import ast.{NodeKind}
 import cname.{c_ffi_struct_c_name, c_ffi_struct_macro, c_ffi_symbol, is_c_identifier}
 import typecheck.{TyKind, tc_decl_in_std, tc_lookup_node_tid, resolve_alias_tid, type_kind, tk_name}
-import diagnostics.{Diag, diag_add_label_since, diag_entry_count, diag_error_span_at_notes, diag_file_for_node, diag_source_line, FOREIGN_CONST_INVALID, FOREIGN_HEADER_DID_NOT_COMPILE, FOREIGN_HEADER_NOT_FOUND, MISSING_NATIVE_DEP}
+import diagnostics.{Diag, diag_set_last_fix_at, is_runtime_lib, runtime_lib_of_key, diag_add_label_since, diag_entry_count, diag_error_span_at_notes, diag_file_for_node, diag_source_line, FOREIGN_CONST_INVALID, FOREIGN_HEADER_DID_NOT_COMPILE, FOREIGN_HEADER_NOT_FOUND, MISSING_NATIVE_DEP, INVALID_NATIVE_DEP_NAME}
 
 pub type ForeignConst {
     decl: Int
@@ -21,6 +21,10 @@ pub type ForeignConst {
     // The `[native-dependencies]` key of the two-argument form, or "" for the runtime's `c`
     // and `m`.
     lib: Str
+    // The span of the library argument, quotes included; 0 when `lib` is "".
+    lib_line: Int
+    lib_col: Int
+    lib_end_col: Int
     // The Blink name of the integer type the value must fit, and C's bounds of it.
     type_name: Str
     min: Str
@@ -83,7 +87,12 @@ pub fn foreign_consts_in(program: Int) -> List[ForeignConst] ! State {
         let header = foreign_const_header(d)
         if header == "" { continue }
         match bounds_of(resolve_alias_tid(tc_lookup_node_tid(d))) {
-            Some(b) => out.push(ForeignConst { decl: d, c_name: c_ffi_symbol(d), header: header, lib: lib_of(d), type_name: b.0, min: b.1, max: b.2 })
+            Some(b) => {
+                let arg = lib_arg_of(d)
+                let lib = if arg == -1 { "" } else { positional_str_arg(node_args(get_annotation(d, "ffi")), 0) }
+                let at = if arg == -1 { (0, 0, 0) } else { (node_line(arg), node_col(arg), node_end_col(arg)) }
+                out.push(ForeignConst { decl: d, c_name: c_ffi_symbol(d), header: header, lib: lib, lib_line: at.0, lib_col: at.1, lib_end_col: at.2, type_name: b.0, min: b.1, max: b.2 })
+            }
             None => {}
         }
     }
@@ -270,22 +279,91 @@ fn header_arg(ann: Int) -> Int ! State {
     -1
 }
 
+// The library literal of a two-argument `@ffi`, or -1.
+fn lib_arg_of(d: Int) -> Int ! State {
+    let args = node_args(get_annotation(d, "ffi"))
+    if positional_str_arg_count(args) >= 2 { positional_str_arg_node(args, 0) } else { -1 }
+}
+
 fn lib_of(d: Int) -> Str {
     let args = node_args(get_annotation(d, "ffi"))
     if positional_str_arg_count(args) >= 2 { positional_str_arg(args, 0) } else { "" }
 }
 
-// A two-argument foreign constant whose key the manifest does not declare is E0820 at the
-// declaration, as for an `@ffi` function (§9.1.2). The runtime's `c` and `m` need no entry, and
-// a program with no manifest may name only those two.
-pub fn report_undeclared_lib(fc: ForeignConst) ! State, Diag.Report {
-    let d = fc.decl
-    let col = name_col(d)
-    diag_error_span_at_notes("MissingNativeDep", MISSING_NATIVE_DEP, "@ffi references undeclared native dependency \"{fc.lib}\"", d, node_line(d), col, col + node_name(d).byte_len(), "add to blink.toml:\n  [native-dependencies]\n  {fc.lib} = \{ system = true \}", [])
+// An `@ffi` fn that names a library: the span of the library argument, quotes included.
+pub type ForeignFn {
+    decl: Int
+    lib: Str
+    line: Int
+    col: Int
+    end_col: Int
 }
 
-pub fn is_runtime_lib(lib: Str) -> Bool {
-    lib == "c" || lib == "m"
+fn positional_str_arg_node(args: Int, idx: Int) -> Int ! State {
+    if args == -1 { return -1 }
+    let mut seen = 0
+    let mut i = 0
+    while i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        i = i + 1
+        if node_kind(arg) == NodeKind.InterpString && node_name(arg) == "" {
+            if seen == idx { return arg }
+            seen = seen + 1
+        }
+    }
+    -1
+}
+
+// The program's own `@ffi` fns of the two-argument form, in declaration order. The stdlib's
+// are left out: they bind `c` and `m` only. The one-argument form names no library.
+pub fn foreign_fns_in(program: Int) -> List[ForeignFn] ! State {
+    let mut out: List[ForeignFn] = []
+    for d in own_ffi_decls(program) {
+        if node_kind(d) != NodeKind.FnDef { continue }
+        let ann = get_annotation(d, "ffi")
+        if ann == -1 { continue }
+        let args = node_args(ann)
+        if positional_str_arg_count(args) < 2 { continue }
+        let arg = positional_str_arg_node(args, 0)
+        out.push(ForeignFn { decl: d, lib: positional_str_arg(args, 0), line: node_line(arg), col: node_col(arg), end_col: node_end_col(arg) })
+    }
+    out
+}
+
+// The libraries that `fns` link, each once, the runtime's `c` and `m` left out: they add no
+// link flag.
+pub fn linked_libs_of(fns: List[ForeignFn]) -> List[Str] {
+    let mut libs: List[Str] = []
+    for f in fns {
+        if !is_runtime_lib(f.lib) && !libs.contains(f.lib) { libs.push(f.lib) }
+    }
+    libs
+}
+
+// E0864 for an `@ffi` library argument that cannot sit in a link flag.
+pub fn report_invalid_lib_name_at(decl: Int, lib: Str, line: Int, col: Int, end_col: Int) ! State, Diag.Report {
+    diag_error_span_at_notes("InvalidNativeDepName", INVALID_NATIVE_DEP_NAME, "@ffi library name \"{lib}\" is not a plain library name", decl, line, col, end_col, "write the name of the library: ASCII letters, digits and _ . + - only", [])
+}
+
+// E0820 for an `@ffi` library that no `[native-dependencies]` entry declares (§9.1.2), for a fn
+// and for a foreign constant. `libc` and `libm` are runtime libraries under their `@ffi` names
+// `c` and `m`; the fix rewrites the library argument and nothing else. With no blink.toml the
+// check ran against an empty manifest, and the help shows a whole file to create.
+pub fn report_undeclared_lib_at(decl: Int, lib: Str, line: Int, col: Int, end_col: Int, has_manifest: Bool) ! State, Diag.Report {
+    let runtime = runtime_lib_of_key(lib)
+    let message = "@ffi references undeclared native dependency \"{lib}\""
+    if runtime != "" {
+        diag_error_span_at_notes("MissingNativeDep", MISSING_NATIVE_DEP, message, decl, line, col, end_col, "replace \"{lib}\" with \"{runtime}\"", ["{lib} is a runtime library; @ffi names it \"{runtime}\""])
+        diag_set_last_fix_at("replace \"{lib}\" with \"{runtime}\"", "\"{runtime}\"", line, col, line, end_col)
+        return
+    }
+    let entry = "[native-dependencies]\n  {lib} = \{ type = \"system\" \}"
+    let help = if has_manifest {
+        "add to blink.toml:\n  {entry}"
+    } else {
+        "create blink.toml (blink init writes one):\n  [package]\n  name = \"app\"\n  version = \"0.1.0\"\n\n  {entry}"
+    }
+    diag_error_span_at_notes("MissingNativeDep", MISSING_NATIVE_DEP, message, decl, line, col, end_col, help, [])
 }
 
 fn name_col(d: Int) -> Int {

@@ -15,6 +15,7 @@ import diagnostics.{
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, UNKNOWN_MANIFEST_KEY, AUDIT_RECORD_UNKNOWN_KEY, AUDIT_RECORD_BAD_VALUE,
     CIRCULAR_DEPENDENCY, VERSION_CONFLICT, INVALID_MODULE_ANNOTATION,
     PACKAGE_ENTRY_NOT_FOUND, ORPHAN_FILE, MODULE_NOT_FOUND, UNUSED_IMPORT,
+    COMPILER_MANAGED_NATIVE_DEP, INVALID_NATIVE_DEP_NAME, is_plain_lib_name, runtime_lib_of_key, DiagFixEdit, diag_set_last_fix_edits,
     FILE_NOT_FOUND, sqlite_driver_help, diag_add_help_line, diag_truncate, diag_truncate_cutoffs,
 }
 import pkg.lockfile.{lockfile_load, lockfile_clear, lockfile_find_pkg, lockfile_pkg_count, lock_pkg_sources, lock_pkg_names, lock_pkg_versions}
@@ -157,6 +158,8 @@ pub fn load_lint_overrides(src_root: Str) ! State, Diag.Report, FS.Read, IO, Env
         manifest_print_name_errors = names_was
         if load_rc == 0 {
             apply_manifest_lints(manifest_path)
+            let manifest_text = noted_config_text(manifest_path) ?? ""
+            report_runtime_lib_native_deps(manifest_path, manifest_text, toml_parse_doc(manifest_text))
             note_root_native_deps(path_dirname(manifest_path))
         } else if !report_failed_manifest(manifest_path) {
             report_config_unloaded(manifest_path)
@@ -181,9 +184,105 @@ pub type GraphNativeDep {
     headers: List[Str]
 }
 
+// The first entry of the graph with this key, the root's before a dependency's.
+pub fn graph_native_dep(natives: List[GraphNativeDep], key: Str) -> Option[GraphNativeDep] {
+    for e in natives {
+        if e.key == key { return Some(e) }
+    }
+    None
+}
+
+// The entries that one package's own manifest declares; pkg "" is the root.
+pub fn package_native_deps(natives: List[GraphNativeDep], pkg: Str) -> List[GraphNativeDep] {
+    let mut out: List[GraphNativeDep] = []
+    for e in natives {
+        if e.pkg == pkg { out.push(e) }
+    }
+    out
+}
+
 // A manifest `path` names a file relative to the dir of the package that declares it.
 fn rebase_native_path(dir: Str, path: Str) -> Str {
     if path == "" || dir == "" || dir == "." || path.starts_with("/") { path } else { path_join(dir, path) }
+}
+
+// E0841 (§9.1.2): a [native-dependencies] key that names a runtime library. The span is on the
+// key, and the fix deletes the whole entry: the line of an inline or dotted key, or the header
+// and the keys under it.
+fn report_runtime_lib_native_deps(path: Str, text: Str, doc: TomlDoc) ! State, Diag.Report {
+    let file = display_config_path(path)
+    let lines = text.split("\n")
+    let mut names: List[Str] = []
+    for e in doc.entries {
+        let name = native_dep_key_of(e)
+        if name != "" && (runtime_lib_of_key(name) != "" || !is_plain_lib_name(name)) && !names.contains(name) { names.push(name) }
+    }
+    for name in names {
+        let runtime = runtime_lib_of_key(name)
+        let mut first: Option[TomlEntry] = None
+        let mut header = -1
+        let mut touched: Map[Int, Bool] = Map()
+        let mut last_line = 0
+        for e in doc.entries {
+            if native_dep_key_of(e) != name { continue }
+            if first.is_none() || e.path.len() == 2 { first = Some(e) }
+            if e.header >= 0 && doc.headers.get(e.header).unwrap().path.len() == 2 { header = e.header }
+            let mut l = e.key_span.line
+            while l <= e.value_span.end_line {
+                touched.insert(l, true)
+                if l > last_line { last_line = l }
+                l = l + 1
+            }
+        }
+        let f = first.unwrap()
+        let mut line = f.key_span.line
+        let mut col = f.key_span.col
+        let mut end_col = if f.path.len() == 2 { f.key_span.end_col } else { col + name.byte_len() }
+        if header >= 0 {
+            let h = doc.headers.get(header).unwrap()
+            line = h.span.line
+            let hline = lines.get(line - 1) ?? ""
+            let table = (hline.byte_index_of("native-dependencies", h.span.col - 1) ?? (h.span.col - 1)) + "native-dependencies".byte_len()
+            let at = hline.byte_index_of(name, table) ?? table
+            col = at + 1
+            end_col = col + name.byte_len()
+            touched.insert(line, true)
+        }
+        if runtime == "" {
+            diag_error_in_file_label_notes("InvalidNativeDepName", INVALID_NATIVE_DEP_NAME,
+                "native dependency name is not a plain library name", file, line, col, line, end_col,
+                "the name goes into a link flag; use ASCII letters, digits and _ . + - only",
+                "write the name of the library", [])
+            continue
+        }
+        let mut edits: List[DiagFixEdit] = []
+        let mut l = 1
+        while l <= last_line {
+            if !touched.contains(l) {
+                l = l + 1
+                continue
+            }
+            let start = l
+            while touched.contains(l + 1) { l = l + 1 }
+            if l < lines.len() {
+                edits.push(DiagFixEdit { line: start, col: 1, end_line: l + 1, end_col: 1, text: "" })
+            } else {
+                edits.push(DiagFixEdit { line: start, col: 1, end_line: l, end_col: (lines.get(l - 1) ?? "").byte_len() + 1, text: "" })
+            }
+            l = l + 1
+        }
+        diag_error_in_file_label_notes("CompilerManagedNativeDep", COMPILER_MANAGED_NATIVE_DEP,
+            "native dependency names a runtime library", file, line, col, line, end_col,
+            "\"{name}\" is a runtime library; the compiler links it into every program",
+            "delete this line", ["@ffi(\"{runtime}\", ...) needs no [native-dependencies] entry"])
+        diag_set_last_fix_edits("delete this line", edits)
+    }
+}
+
+// The key under [native-dependencies] that an entry belongs to, or "".
+fn native_dep_key_of(e: TomlEntry) -> Str {
+    if e.path.len() < 2 || e.path.get(0).unwrap().key != "native-dependencies" { return "" }
+    e.path.get(1).unwrap().key
 }
 
 fn note_root_native_deps(dir: Str) {
@@ -223,6 +322,7 @@ fn note_lock_native_deps(lock_path: Str) ! Diag.Report, FS.Read, Env.Read {
             continue
         }
         check_locked_dep_name(name, manifest, entries, root_manifest)
+        report_runtime_lib_native_deps(manifest, text, doc)
         loaded_inputs.dep_manifests.insert(name, manifest)
         for e in native_deps_of_entries(name, dir, entries) {
             loaded_inputs.native_deps.push(e)

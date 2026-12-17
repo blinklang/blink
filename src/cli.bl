@@ -51,7 +51,7 @@ import compiler.{
     collect_imports, inject_prelude, merge_programs,
     set_strict_struct_layout, tune_compiler_gc, apply_manifest_lints, quiet_manifest_lib,
     report_manifest_load_failure, report_invalid_dep_key_arg, report_dep_name_faults, report_failed_dep_manifest,
-    GraphNativeDep, package_of_node,
+    GraphNativeDep, package_of_node, graph_native_dep,
 }
 import cg.{Codegen, CgConfig, HeaderPreamble, ProgramFacts, generate, generate_archive_header, generate_types_header, generate_module_headers_from, generate_module_headers_with, header_preamble, generate_module_object_with, generate_module_chunks_with, program_facts, enumerate_program_modules, archive_unit_modules, module_instance_names, entry_unit_facts}
 import build_unit_headers.{HeaderIndex, index_headers, unit_declarations, splice_declarations}
@@ -68,7 +68,7 @@ import formatter.{Format, format}
 import trace_filter.{trace_filter_error, trace_filter_has_items, trace_filter_names_code, trace_names_error}
 import cg_trace_names.{cg_trace_names}
 import ffi_region.{fn_opens_ffi_region, with_item_is_ffi_scope}
-import check_pipeline.{check_source, run_build_analyses, check_exit_code, check_status_line, build_passed_check}
+import check_pipeline.{check_source, check_ffi_libs, run_build_analyses, check_exit_code, check_status_line, build_passed_check}
 import fix_edits.{FixEdit, FixGather, fix_gather, fix_plan, fix_write_all}
 import std.fs_error.{FsError, FsOp}
 import foreign_decl_probe
@@ -76,7 +76,7 @@ import foreign_proto_probe.{ForeignPrototypes, foreign_prototypes_in, report_pro
 import foreign_proto_probe
 import ffi_layout_probe.{LayoutMismatch, layout_probe_of, layout_mismatches, layout_mismatch_text}
 import cc_flags.{unit_cc_flags, generated_c_flags, pin_flags, pins_last, cc_error_limit_flag}
-import foreign_const_probe.{ForeignConst, ForeignHeader, ProbeVerdict, SPELLING_PROBE_FILE, ffi_struct_mirrors_in, mirrors_named, spelling_ask, spelling_probe_of, foreign_const_header, foreign_consts_in, foreign_headers_in, own_ffi_note, has_ffi_fn, feature_macro_lines, report_header_not_found, report_header_did_not_compile, is_runtime_lib, report_undeclared_lib, probe_of, probe_verdicts, report_verdicts, text_verdict, triple_of_machine}
+import foreign_const_probe.{ForeignConst, ForeignHeader, ProbeVerdict, SPELLING_PROBE_FILE, ffi_struct_mirrors_in, mirrors_named, spelling_ask, spelling_probe_of, foreign_const_header, foreign_consts_in, foreign_headers_in, own_ffi_note, has_ffi_fn, feature_macro_lines, report_header_not_found, report_header_did_not_compile, ForeignFn, foreign_fns_in, linked_libs_of, probe_of, probe_verdicts, report_verdicts, text_verdict, triple_of_machine}
 import symbol_index.{collect_effects}
 import query.{query_index_source, query_answer}
 import limit_values.{
@@ -90,7 +90,7 @@ import diagnostics.{
     diag_count, diag_warn_count, diag_ice_count, diag_flush, diag_mark_flushed, diag_reset, diag_entry_count,
     diag_source_file, diag_file_for_node, diag_error_no_loc, diag_ice, diag_ice_at, diag_format, diag_explain, diag_set_abort_status_line,
     embedded_inner_key, diag_entry_text, diag_normalize_path, diag_usage_error_text, diag_register_source, json_escape,
-    MISSING_NATIVE_DEP, NATIVE_DEP_UNAVAILABLE_CROSS, INCOMPATIBLE_STDLIB_ARCHIVE,
+    MISSING_NATIVE_DEP, NATIVE_DEP_UNAVAILABLE_CROSS, is_runtime_lib, is_plain_lib_name, INCOMPATIBLE_STDLIB_ARCHIVE,
     TEST_RESULT_LOST, TEST_BINARY_DID_NOT_RUN, TEST_BUILD_ENDED_WITHOUT_DIAGNOSTIC, GENERATED_C_DID_NOT_COMPILE,
     LINK_FAILED, NATIVE_DEPENDENCY_BUILD_FAILED, diag_panic_exit, diag_passed_check, PASSES_CHECK_NOTE,
 }
@@ -273,53 +273,11 @@ fn detect_async(source: Str) -> Int {
 }
 
 
-fn detect_ffi_libs(c_source: Str) -> List[Str] {
-    let mut libs: List[Str] = []
-    let line_marker = "// BLINK_FFI_LIB:"
-    let marker = "\n{line_marker}"
-    let mut remaining = c_source
-    if remaining.starts_with(line_marker) {
-        let tail = remaining.byte_slice(line_marker.byte_len(), remaining.byte_len())
-        match tail.byte_index_of("\n", 0) {
-            Some(nl) => {
-                libs.push(tail.byte_slice(0, nl))
-                remaining = tail.byte_slice(nl + 1, tail.byte_len())
-            }
-            None => {}
-        }
-    }
-    let mut from = 0
-    loop {
-        match remaining.byte_index_of(marker, from) {
-            Some(idx) => {
-                let start = idx + marker.byte_len()
-                match remaining.byte_index_of("\n", start) {
-                    Some(nl) => {
-                        libs.push(remaining.byte_slice(start, nl))
-                        from = nl + 1
-                    }
-                    None => { break }
-                }
-            }
-            None => { break }
-        }
-    }
-    libs
-}
-
 fn try_pkg_config(lib: Str) -> Option[Str] ! Process.Spawn {
     match process.run("pkg-config", ["--libs", lib]) {
         Ok(result) => if result.success() { Some(result.out.trim()) } else { None }
         Err(_) => None
     }
-}
-
-// The first entry of the graph with this key, the root's before a dependency's.
-fn graph_native_dep(natives: List[GraphNativeDep], key: Str) -> Option[GraphNativeDep] {
-    for e in natives {
-        if e.key == key { return Some(e) }
-    }
-    None
 }
 
 // The entry of each key that a build uses: the first, as in graph_native_dep.
@@ -330,15 +288,6 @@ fn graph_native_winners(natives: List[GraphNativeDep]) -> List[GraphNativeDep] {
         if seen.contains(e.key) { continue }
         seen.insert(e.key, true)
         out.push(e)
-    }
-    out
-}
-
-// The entries that one package's own manifest declares; pkg "" is the root.
-fn package_native_deps(natives: List[GraphNativeDep], pkg: Str) -> List[GraphNativeDep] {
-    let mut out: List[GraphNativeDep] = []
-    for e in natives {
-        if e.pkg == pkg { out.push(e) }
     }
     out
 }
@@ -412,7 +361,8 @@ fn build_link_flags(target: Str, has_async: Int, ffi_libs: List[Str], natives: L
     let mut i = 0
     while i < ffi_libs.len() {
         let lib = ffi_libs.get(i).unwrap()
-        let lib_flags = resolve_ffi_link_flags(lib, target, natives)
+        // The front end refuses these names; a flag that is not one word must still never reach sh.
+        let lib_flags = if is_plain_lib_name(lib) { resolve_ffi_link_flags(lib, target, natives) } else { "" }
         if lib_flags != "" {
             flags = "{flags} {lib_flags}"
         }
@@ -616,6 +566,7 @@ fn compile_front_end(source_path: Str, strict_mode: Int) -> Result[Int, Int] ! L
     exit_if_input_unread()
 
     let _tc_err_count = check_types(final_program)
+    check_ffi_libs(final_program)
 
     check_unused_imports()
     add_sibling_decl_help()
@@ -757,6 +708,7 @@ fn format_to_text(source_path: Str) -> Result[Str, Int] ! Lex.Tokenize, Parse, P
 type CompiledText {
     c: Str
     foreign: List[ForeignConst]
+    foreign_fns: List[ForeignFn]
     headers: List[ForeignHeader]
     // Every mirror the units can name, stdlib ones too, for the layout check.
     mirrors: List[ForeignHeader]
@@ -967,7 +919,7 @@ fn compile_to_text(source_path: Str, debug_mode: Int, strict_mode: Int, test_bui
     }
 
     let prototypes = prototypes_of(final_program, test_build)?
-    Ok(CompiledText { c: c_output, foreign: foreign, headers: foreign_headers_in(final_program), mirrors: ffi_struct_mirrors_in(final_program), prototypes: prototypes, ffi_note: own_ffi_note(final_program), has_ffi_fn: has_ffi_fn(final_program), entry: entry_main_of(final_program), natives: natives })
+    Ok(CompiledText { c: c_output, foreign: foreign, foreign_fns: foreign_fns_in(final_program), headers: foreign_headers_in(final_program), mirrors: ffi_struct_mirrors_in(final_program), prototypes: prototypes, ffi_note: own_ffi_note(final_program), has_ffi_fn: has_ffi_fn(final_program), entry: entry_main_of(final_program), natives: natives })
 }
 
 // Whether the compiler archive's evidence vector has a slot for every effect `program`
@@ -1900,31 +1852,12 @@ fn report_link_target_failure(link_output: Str, cached_o: Str, snap: Str, includ
     1
 }
 
-fn validate_ffi_native_deps(ffi_libs: List[Str], winners: List[GraphNativeDep]) -> Int ! Diag.Report, IO {
-    let root = package_native_deps(winners, "")
-    let mut errors = 0
-    let mut i = 0
-    while i < ffi_libs.len() {
-        let lib = ffi_libs.get(i).unwrap()
-        if graph_native_dep(root, lib).is_none() {
-            diag_error_no_loc("MissingNativeDep", MISSING_NATIVE_DEP, "@ffi references undeclared native dependency \"{lib}\"", "add to blink.toml:\n  [native-dependencies]\n  {lib} = \{ system = true \}")
-            errors = errors + 1
-        }
-        i = i + 1
-    }
-    if errors > 0 {
-        diag_flush()
-        return 1
-    }
-    0
-}
-
 fn validate_cross_target_deps(target: Str, winners: List[GraphNativeDep]) -> Int ! Diag.Report, IO {
     let mut errors = 0
     for e in winners {
         if e.dep_type != "system" || e.link == "dynamic" { continue }
         let name = e.key
-        let fix = "provide source: {name} = \{ path = \"vendor/{name}.c\" \}\n  or override linking: {name} = \{ system = true, link = \"dynamic\" \}"
+        let fix = "provide source: {name} = \{ path = \"vendor/{name}.c\" \}\n  or override linking: {name} = \{ type = \"system\", link = \"dynamic\" \}"
         let (of_pkg, help) = if e.pkg == "" {
             ("", fix)
         } else {
@@ -1992,44 +1925,13 @@ fn stamp_blink_version() ! Diag.Report, FS.Write, FS.Read, IO, Env.Exit, Env.Rea
     }
 }
 
-// A foreign constant's key is checked whether or not the program has a manifest: with no
-// link flag, nothing later would catch a key that names no dependency.
-// The key is looked up in the manifest of the package whose file declares the constant.
-fn check_foreign_const_libs(foreign: List[ForeignConst], natives: List[GraphNativeDep]) -> Int ! Diag.Report, IO {
-    let mut errors = 0
-    for fc in foreign {
-        if fc.lib == "" || is_runtime_lib(fc.lib) { continue }
-        let own = package_native_deps(natives, package_of_node(fc.decl))
-        if graph_native_dep(own, fc.lib).is_some() { continue }
-        report_undeclared_lib(fc)
-        errors = errors + 1
-    }
-    if errors > 0 {
-        diag_flush()
-        return 1
-    }
-    0
-}
-
-fn validate_build_deps(ffi_libs: List[Str], targets: List[Str], winners: List[GraphNativeDep]) -> Int ! Diag.Report, FS.Read, Process.Spawn, IO {
-    let has_toml = if resolve_manifest_path() != "" { 1 } else { 0 }
-    if has_toml == 1 && ffi_libs.len() > 0 {
-        let vrc = validate_ffi_native_deps(ffi_libs, winners)
-        if vrc != 0 {
-            return vrc
-        }
-    }
-
-    if has_toml == 1 && targets.len() > 0 {
-        let first_target = resolve_target_triple(targets.get(0).unwrap())
-        if first_target != "" {
-            let crc = validate_cross_target_deps(first_target, winners)
-            if crc != 0 {
-                return crc
-            }
-        }
-    }
-    0
+// A cross build needs each system library of the graph to have source or a static archive. The
+// `@ffi` library names are checked in the front end, which `blink check` runs too.
+fn validate_build_deps(targets: List[Str], winners: List[GraphNativeDep]) -> Int ! Diag.Report, FS.Read, Process.Spawn, IO {
+    if resolve_manifest_path() == "" || targets.len() == 0 { return 0 }
+    let first_target = resolve_target_triple(targets.get(0).unwrap())
+    if first_target == "" { return 0 }
+    validate_cross_target_deps(first_target, winners)
 }
 
 // §9.1, the header test: before the unit compile, each header that the program's `@ffi`
@@ -2591,18 +2493,14 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     let source = build_fs.read_or_empty(source_path)
     let has_async = detect_async(source)
     let winners = graph_native_winners(compiled.natives)
-    let ffi_libs = detect_ffi_libs(c_source)
+    let ffi_libs = linked_libs_of(compiled.foreign_fns)
     let compiler_archive = compiler_archive_of_unit(c_source)
     // A test binary's main runs the tests, so only a program build reads the entry point.
     let link = test_build || compiled.entry.has_main
 
-    let vrc = validate_build_deps(ffi_libs, targets, winners)
+    let vrc = validate_build_deps(targets, winners)
     if vrc != 0 {
         return vrc
-    }
-    let flrc = check_foreign_const_libs(compiled.foreign, compiled.natives)
-    if flrc != 0 {
-        return flrc
     }
     let hrc = check_foreign_headers(compiled.headers, targets, output_path, winners, debug_mode, release_mode)
     if hrc != 0 {
@@ -2950,6 +2848,7 @@ type CompiledUnits {
     entry_key: Str
     // Read from the checked program, so a build that reuses its units checks them too.
     foreign: List[ForeignConst]
+    foreign_fns: List[ForeignFn]
     headers: List[ForeignHeader]
     // Every mirror the units can name, stdlib ones too, for the layout check.
     mirrors: List[ForeignHeader]
@@ -3022,7 +2921,7 @@ fn do_compile_units(source_path: Str, dir: Str, last_dir: Str, debug_mode: Int, 
                 let wrc = units_flush_warnings(strict_mode)
                 if wrc != 0 { return Err(wrc) }
                 let prototypes = prototypes_of(program, test_build)?
-                return Ok(CompiledUnits { units: r.units, inputs: inputs, shas: Some(r.shas), recordable: true, order: r.order, header_keys: r.header_keys, entry_key: r.entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
+                return Ok(CompiledUnits { units: r.units, inputs: inputs, shas: Some(r.shas), recordable: true, order: r.order, header_keys: r.header_keys, entry_key: r.entry_key, foreign: foreign, foreign_fns: foreign_fns_in(program), headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
             }
             None => {}
         }
@@ -3178,7 +3077,7 @@ fn do_compile_units(source_path: Str, dir: Str, last_dir: Str, debug_mode: Int, 
     let wrc = units_flush_warnings(strict_mode)
     if wrc != 0 { return Err(wrc) }
     let prototypes = prototypes_of(program, test_build)?
-    Ok(CompiledUnits { units: out, inputs: inputs, shas: shas, recordable: recordable, order: hs.order.join(","), header_keys: hs.keys, entry_key: entry_key, foreign: foreign, headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
+    Ok(CompiledUnits { units: out, inputs: inputs, shas: shas, recordable: recordable, order: hs.order.join(","), header_keys: hs.keys, entry_key: entry_key, foreign: foreign, foreign_fns: foreign_fns_in(program), headers: foreign_headers_in(program), mirrors: ffi_struct_mirrors_in(program), prototypes: prototypes, ffi_note: own_ffi_note(program), has_ffi_fn: has_ffi_fn(program), entry: entry_main_of(program), natives: natives })
 }
 
 // BLINK_EMIT_REUSE_VERIFY=1 makes each per-module build emit the whole program again and fail
@@ -3461,37 +3360,16 @@ fn do_build_units(source_path: Str, output_path: Str, debug_mode: Int, release_m
 }
 
 fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_dir: Str, compiled: CompiledUnits, shas: Option[Map[Str, Str]], debug_mode: Int, release_mode: Int, targets: List[Str], status_mode: Int, unit_jobs: Int, test_build: Bool) -> Int ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Rand, Net.Connect, Net.Listen, Time.Sleep {
-    // The scans below read what the one-unit build reads from its single C file: each unit
-    // and each header a unit includes, which is all cc compiles. A marker the scans look
-    // for starts a line, so each file starts one.
-    let mut c_parts: List[Str] = []
-    let mut seen: Map[Str, Bool] = Map()
-    for u in compiled.units {
-        for f in emit_record.unit_files(u) {
-            for h in f.headers {
-                if !seen.contains(h) {
-                    seen.insert(h, true)
-                    c_parts.push(build_fs.read_or_empty("{work}/{h}"))
-                }
-            }
-            c_parts.push(build_fs.read_or_empty("{work}/{f.stem}.c"))
-        }
-    }
-    let c_source = c_parts.join("\n")
     let types_file = "{work}/{c_program_types_header_name()}"
     let types_text = types_header_spelling_text(build_fs.read_or_empty(types_file))
     // A test binary's main runs the tests, so only a program build reads the compiled.entry point.
     let link = test_build || compiled.entry.has_main
     let has_async = detect_async(build_fs.read_or_empty(source_path))
     let winners = graph_native_winners(compiled.natives)
-    let ffi_libs = detect_ffi_libs(c_source)
-    let vrc = validate_build_deps(ffi_libs, targets, winners)
+    let ffi_libs = linked_libs_of(compiled.foreign_fns)
+    let vrc = validate_build_deps(targets, winners)
     if vrc != 0 {
         return vrc
-    }
-    let flrc = check_foreign_const_libs(compiled.foreign, compiled.natives)
-    if flrc != 0 {
-        return flrc
     }
     let hrc = check_foreign_headers(compiled.headers, targets, output_path, winners, debug_mode, release_mode)
     if hrc != 0 {

@@ -160,6 +160,36 @@ pub const BYTES_PTR_CAST_FORBIDDEN = "E0817"
 pub const FFI_SCOPE_NOT_WITH_RESOURCE = "E0819"
 pub const MISSING_NATIVE_DEP       = "E0820"
 pub const NATIVE_DEP_UNAVAILABLE_CROSS = "E0821"
+pub const COMPILER_MANAGED_NATIVE_DEP = "E0841"
+pub const INVALID_NATIVE_DEP_NAME = "E0864"
+
+// The runtime libraries of §9.1.2: the one list that `@ffi` checks, link flags and the
+// [native-dependencies] key check all read.
+pub let RUNTIME_LIBS = ["c", "m"]
+
+pub fn is_runtime_lib(lib: Str) -> Bool {
+    RUNTIME_LIBS.contains(lib)
+}
+
+// A library name that can sit in a link flag: ASCII letters, digits and `_ . + -`, and no
+// leading dash. Anything else could end a word of the link command or start a flag.
+pub fn is_plain_lib_name(name: Str) -> Bool {
+    if name == "" || name.starts_with("-") { return false }
+    for c in name {
+        let b = c.to_str().byte_at(0).to_int()
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 43 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+// "c" or "m" when `key` names a runtime library as `c`, `m`, `libc` or `libm`, else "".
+pub fn runtime_lib_of_key(key: Str) -> Str {
+    for lib in RUNTIME_LIBS {
+        if key == lib || key == "lib{lib}" { return lib }
+    }
+    ""
+}
 pub const FOREIGN_CONST_FORM       = "E0853"
 pub const FOREIGN_CONST_NO_HEADER  = "E0854"
 pub const FOREIGN_CONST_INVALID    = "E0855"
@@ -2665,7 +2695,7 @@ pub fn diag_explain(code: Str) -> Str {
         return "W0553 -- ForeignRowNamesRoutingEffect\n\nThe row of an @ffi decl names `DB`, `Crypto`, a child of either, or a\nuser-declared effect. Only a handler implements these. A foreign call does\nnot run through a handler, so the row is charged to the caller's handler\nand this call never discharges it.\n\n  @ffi(\"pq\", \"PQexec\")\n  @trusted(audit: \"PG-001\")\n  fn pq_exec(conn: Ptr[U8], sql: Ptr[U8]) -> Ptr[U8] ! DB     // W0553\n\nFix: name what the C library touches, or write `! ()`.\n\n  fn pq_exec(conn: Ptr[U8], sql: Ptr[U8]) -> Ptr[U8] ! Net.Connect\n\nIf the C library calls back into Blink where a `DB` operation runs, the\nrow can be true. Suppress the warning on the decl. `@trusted` does not\nsuppress it.\n\n  @allow(ForeignRowNamesRoutingEffect)"
     }
     if code == MISSING_CANONICAL_HEADER {
-        return "W0812 -- MissingCanonicalHeader\n\nAn @ffi.struct annotation declares a canonical header that is not\nlisted in any [native-dependencies].<dep>.headers entry of\nblink.toml. Without that declaration the build cannot guarantee the\nheader will be available on the target system, so layout asserts\nmay fail to compile out-of-tree.\n\nFix: list the header in blink.toml:\n\n  [native-dependencies]\n  libname = \{ system = true, headers = [\"poll.h\"] \}\n\nUnder --strict-struct-layout the warning is escalated to error."
+        return "W0812 -- MissingCanonicalHeader\n\nAn @ffi.struct annotation declares a canonical header that is not\nlisted in any [native-dependencies].<dep>.headers entry of\nblink.toml. Without that declaration the build cannot guarantee the\nheader will be available on the target system, so layout asserts\nmay fail to compile out-of-tree.\n\nFix: list the header in blink.toml:\n\n  [native-dependencies]\n  libname = \{ type = \"system\", headers = [\"poll.h\"] \}\n\nUnder --strict-struct-layout the warning is escalated to error."
     }
     if code == FFI_STRUCT_GC_FIELD {
         return "E0812 -- FfiStructGcField\n\nAn @ffi.struct field uses a GC-managed or non-FFI-compatible type.\n@ffi.struct types must mirror C structs exactly, so fields must use\nsized FFI-compatible types only.\n\nValid field types: I8/I16/I32/I64, U8/U16/U32/U64, Int, Float, F32,\nF64, Bool, Ptr[T], and other @ffi.struct types.\n\nRejected: Str, Bytes, List, Map, Set, Result, Option, traits, and\nany user-defined type without @ffi.struct. A Buf field is E0822: a Buf\nis not the C pointer the field declares, so use Ptr[T].\n\nA struct with a Ptr field, directly or through a nested @ffi.struct,\nmay appear only in an FFI region, as Ptr[T] may (E0811).\n\nFix: use a sized integer/float/bool type, or wrap the GC-managed\nvalue in a Blink-side struct outside the @ffi boundary.\n\n  @ffi.struct(header: \"sys/uio.h\", name: \"iovec\")\n  pub type IoVec \{\n      iov_base: Ptr[U8], // OK\n      iov_len: U64,      // OK\n      // name: Str,      // E0812\n  \}"
@@ -2764,10 +2794,16 @@ pub fn diag_explain(code: Str) -> Str {
         return "I0019 -- PreludeTypeNotLoaded\n\nAn internal error of the type checker: a builtin returns a type that the\nprelude declares, such as `std_time.Instant` or\n`std_traits.ConversionError`, and that declaration is not loaded. The\nprelude always loads, so this is a compiler bug, not an error in the\nprogram. Please report it with the message, which names the missing\ndeclaration."
     }
     if code == MISSING_NATIVE_DEP {
-        return "E0820 -- MissingNativeDep\n\nAn @ffi annotation references a C library that is not declared in\nthe [native-dependencies] section of blink.toml.\n\nFix: add the library to blink.toml:\n\n  [native-dependencies]\n  libname = \{ system = true \}"
+        return "E0820 -- MissingNativeDep\n\nAn @ffi annotation references a C library that is not declared in\nthe [native-dependencies] section of blink.toml.\n\nFix: add the library to blink.toml:\n\n  [native-dependencies]\n  libname = \{ type = \"system\" \}\n\nThe runtime libraries `c` and `m` need no entry. `@ffi` names them \"c\" and\n\"m\", never \"libc\" or \"libm\"; the fix rewrites the library argument.\n\nWith no blink.toml, the check runs as if [native-dependencies] were empty.\nCreate the file (`blink init` writes one) and add the entry:\n\n  [package]\n  name = \"app\"\n  version = \"0.1.0\"\n\n  [native-dependencies]\n  libname = \{ type = \"system\" \}"
     }
     if code == NATIVE_DEP_UNAVAILABLE_CROSS {
-        return "E0821 -- NativeDepUnavailableCrossTarget\n\nA native dependency declared as system-only cannot be resolved for\na cross-compilation target. Cross-compilation requires vendored\nsource or a static archive.\n\nFix: provide vendored source:\n  libname = \{ path = \"vendor/libname.c\" \}\n\nOr explicitly opt in to dynamic linking on the target:\n  libname = \{ system = true, link = \"dynamic\" \}"
+        return "E0821 -- NativeDepUnavailableCrossTarget\n\nA native dependency declared as system-only cannot be resolved for\na cross-compilation target. Cross-compilation requires vendored\nsource or a static archive.\n\nFix: provide vendored source:\n  libname = \{ path = \"vendor/libname.c\" \}\n\nOr explicitly opt in to dynamic linking on the target:\n  libname = \{ type = \"system\", link = \"dynamic\" \}"
+    }
+    if code == COMPILER_MANAGED_NATIVE_DEP {
+        return "E0841 -- CompilerManagedNativeDep\n\nA [native-dependencies] key of blink.toml is `c`, `m`, `libc` or `libm`.\nThese are the runtime libraries. The compiler links them into every\nprogram, so an entry can only add a second copy to the link or be\nignored. Do not rename the key (to `glibc`, for example): the library\nis already linked, and no entry is needed.\n\n  [native-dependencies]\n  m = \{ type = \"system\" \}      // E0841\n\nFix: delete the entry. `@ffi(\"m\", \"cos\")` and `@ffi(\"c\", \"getenv\")` bind\nthese libraries with no entry. The error points at the key in blink.toml,\nand its machine-applicable fix deletes the entry."
+    }
+    if code == INVALID_NATIVE_DEP_NAME {
+        return "E0864 -- InvalidNativeDepName\n\nA [native-dependencies] key of blink.toml, or the library argument of a\ntwo-argument @ffi, holds a byte that a link flag cannot hold. The name goes\ninto `-l<name>`, so it may hold only ASCII letters, digits and `_ . + -`,\nand it may not start with `-`.\n\nFix: write the name of the library, as in `sodium`, `z` or `stdc++`."
     }
     if code == BUF_OUTSIDE_FFI_SURFACE {
         return "E0822 -- BufOutsideFfiSurface\n\n`Buf[T]` is the byte bridge's own type, and it is nameable only on the\nFFI surface: `@ffi.fn` parameter and return types. An inferred binding\nmay hold one, because the typechecker computes that type and nobody\nwrites it. Writing the name anywhere else -- an annotated binding, a\nparameter or return type in Blink code, a struct field, an @ffi.struct\nfield, a generic bound -- is rejected. In an @ffi.struct field a Buf\nwould be a `blink_buf_t*`, not the C pointer the field declares: use\n`Ptr[T]` there.\n\nThe buffer and its payload are malloc'd, tied to the enclosing\n`ffi.scope`, and freed when that scope unwinds. Naming the type outside\nthe bridge lets it outlive the scope that frees it, so the restriction\nis what keeps the lifetime purely lexical.\n\nFix: for a byte payload, use the helper that returns `Bytes`.\n\n  let bs = libc.recv_bytes(fd, 4096)     // OK -- also read_bytes,\n                                         //       getentropy_bytes\n\nFix: for a typed scope-tied region, use `scope.alloc_n[T]`.\n\n  let p = scope.alloc_n[Pollfd](8)       // OK\n\nSee `blink doc bytes-bridge` for the whole byte bridge."
