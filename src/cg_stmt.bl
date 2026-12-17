@@ -77,7 +77,8 @@ import cg_call.{
     cg_call_channel_take, cg_call_cursor_walk, cg_call_str_step, for_in_iteration_of, lower_spread_copy,
     cg_call_lower_unstated, cg_call_state_events, cg_call_order_sign_helper,
 }
-import unparse.{unparse_expr}
+import unparse.{unparse_covers, unparse_expr}
+import formatter.{format_pattern}
 import cg_derive.{cg_derive_range_debug_fn, cg_derive_debug_renders, cg_derive_debug_text}
 import cg_promote.{
     cg_promote_arena_enter, cg_promote_arena_exit, cg_promote_body_enter, cg_promote_body_exit,
@@ -692,6 +693,7 @@ fn lower_stmt_tail(node: Int, tail: Int, dest: Str, dest_tid: Int) -> Int ! Diag
         NodeKind.WithBlock => lower_with_block(node, tail, dest, dest_tid)
         NodeKind.AsyncScope => lower_async_scope(node, tail, dest, dest_tid)
         NodeKind.AssertPanics => lower_assert_panics(node)
+        NodeKind.AssertMatches => lower_assert_matches(node)
         NodeKind.Call => lower_call_stmt(node, tail, dest, dest_tid)
         NodeKind.MethodCall => lower_method_call_stmt(node, tail, dest, dest_tid)
         _ => lower_value_stmt(node, tail, dest, dest_tid)
@@ -1169,7 +1171,11 @@ fn assert_msg_index(node: Int) -> Int ! State {
 fn lower_assert_user_msg(node: Int, mut fail: List[Int]) -> Int ! Diag.Report {
     let at = assert_msg_index(node)
     if at < 0 { return str_const(node, "") }
-    let msg_node = sublist_get(node_args(node), at)
+    lower_msg_node(node, sublist_get(node_args(node), at), fail)
+}
+
+// The message expression of an assertion, lowered into its failing branch. -1 on a stop.
+fn lower_msg_node(node: Int, msg_node: Int, mut fail: List[Int]) -> Int ! Diag.Report {
     let mark = cg_expr_pending_count()
     if !cg_stmt_materialise_where_run(msg_node) {
         let _dropped = cg_expr_take_pending(mark)
@@ -1901,6 +1907,8 @@ fn mv_stmt(s: Int) -> Bool ! Diag.Report {
         NodeKind.Return => mv_expr(node_value(s))
         NodeKind.IfExpr => mv_expr(node_condition(s))
         NodeKind.MatchExpr => mv_expr(node_scrutinee(s))
+        // The message runs on the failing branch only, so lower_msg_node walks it there.
+        NodeKind.AssertMatches => mv_expr(node_scrutinee(s))
         // The ends of a counted range are read once above the loop, so a temp in front of
         // the statement is read exactly as often as they are.
         NodeKind.ForIn => mv_expr(node_iterable(s))
@@ -3268,6 +3276,55 @@ fn lower_assert_panics(node: Int) -> Int ! Diag.Report {
     let col = ir_const(TYPE_INT, node, int_rec.c_spelling, "{ir_col(node)}")
     out.push(ir_panic_catch(node, frame, file, line, col, matcher, as_block(body)))
     ir_block(node, out)
+}
+
+// `assert_matches(value, pattern)` binds the value once and tests it with the match
+// lowering's own pattern test, so a pattern means here what it means in a match arm. The
+// value renders only on the failing path. A binder in the pattern is never read, so no
+// arm bindings are built.
+fn lower_assert_matches(node: Int) -> Int ! Diag.Report {
+    let value_node = node_scrutinee(node)
+    // A Never value has nothing to test, and C cannot bind a `void` call.
+    if leaves_by_type(value_node) && !cg_expr_is_registered(value_node) { return leave_through(node, value_node) }
+    let stid = stmt_tid(value_node)
+    if stid < 0 { return -1 }
+    let rec = layout_at(stid, Position.Local, value_node)
+    let _ = ensure_typedef_for(stid)
+    let holder = c_mint_local("scrut")
+    let ctx = MatchCtx { tid: stid, holder: holder, rec: rec, tail: TAIL_DISCARD, dest: "", dest_tid: -1, value: -1 }
+    let bound = ir_let(stid, value_node, rec.c_spelling, holder, rec.slot_form, lower_value(value_node))
+    let pat = node_pattern(node)
+    let mark = cg_expr_pending_count()
+    let cond = pattern_test(ctx, pat)
+    if cond == -1 { return ir_block(node, [bound]) }
+    let mut stmts: List[Int] = [bound]
+    cg_expr_drain_pending(mark, stmts)
+    let bool_rec = layout_at(TYPE_BOOL, Position.Local, node)
+    let neg = ir_unary(TYPE_BOOL, node, bool_rec.c_spelling, "!", cond)
+    let mut fail: List[Int] = []
+    let value_ref = ir_var_ref(stid, node, rec.c_spelling, holder, rec.slot_form)
+    ir_mark_materialize(value_ref)
+    let render_mark = cg_expr_pending_count()
+    let shown = agg_render_side(node, stid, value_ref, fail)
+    cg_expr_drain_pending(render_mark, fail)
+    if shown < 0 { return -1 }
+    let pat_src = format_pattern(pat)
+    // An `if`, a `match` or a block has no one-line source text, so it is left out.
+    let value_src = if unparse_covers(value_node) { unparse_expr(value_node) } else { "..." }
+    let intro = call_str_format(node, "  value:   %s\n  pattern: {pct_escape(pat_src)}", [shown])
+    let msg_node = node_value(node)
+    let user_msg = if msg_node >= 0 { lower_msg_node(node, msg_node, fail) } else { str_const(node, "") }
+    if user_msg < 0 { return -1 }
+    fail.push(call_runtime_void(node, c_assert_fail_intro_name(), [
+        str_const(node, "assert_matches({value_src}, {pat_src})"),
+        intro,
+        str_const(node, diag_file_for_node(node)),
+        int_const(node, ir_line_text(node)),
+        int_const(node, "{ir_col(node)}"),
+        user_msg,
+    ]))
+    stmts.push(ir_if(node, neg, ir_block(node, fail), -1))
+    ir_block(node, stmts)
 }
 
 // `async.scope { body }` opens a handle list before the body and drains it on every exit

@@ -2,6 +2,14 @@
 
 Single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it, `blink llms --list` names each section, and every release version is indexed as a topic (e.g. `blink llms --topic v0.36`). **Edit only here**: `llms.md`, `llms-full.md` and `llms-topics.md` hold no release history.
 
+## Breaking Changes (v0.66.0)
+
+- **`assert_matches` is now a reserved word (section 2.20).** A function, variable or field with that name is a parse error. Rename it.
+
+## What's New (v0.66.0)
+
+- **`assert_matches(value, pattern)` tests a value against a match pattern (section 2.20).** `assert_matches(r, Err(OrderError.InsufficientStock(_, _)))` passes when the value fits the pattern, and fails with the value and the pattern shown. A third argument is a message that runs only on failure. The second operand is a pattern, not an expression: a bare uppercase name is a variant, never a binding, and a lowercase name binds but cannot be read after the pattern. The call works inside and outside a `test` block, like `assert`. A failure shows the value as `debug()` text for the types whose debug text the compiler builds; the `Debug` bound is not checked yet.
+
 ## Fixes (v0.66.0)
 
 - **A call to an impl method takes the keyword default that the trait declares (section 3.6).** With `trait Kw { fn mk(self, *, n: Int = 1) -> Int }` and an impl that writes `*, n: Int`, the direct call `b.mk()` and the qualified call `Kw.mk(b)` were error E0510 MissingKeywordArg; only a call through a bound worked. Now each call path fills `n` with `1`. The names in the default read in the module of the trait. When the impl writes another default, the trait's default is the one that the call passes.

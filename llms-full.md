@@ -601,5 +601,6 @@ Each line below names a topic. `blink llms --topic <name>` prints it, and `blink
 - `let mut` required for any variable you want to reassign. In a pattern, `mut` goes on each name: `let (mut x, y) = pair`, not `let mut (x, y) = pair`
 - Function args separated by commas in calls, but by newlines in multi-line definitions
 - `assert`, `assert_eq`, `assert_ne` only available inside `test` blocks and debug mode
+- `assert_matches(value, pattern)` and `assert_matches(value, pattern, "msg")` test a value against a match pattern. The second operand is a pattern, not an expression: a bare uppercase name is a variant, never a binding. A lowercase name binds, but nothing after the pattern can read it, the message included. The message runs only on failure
 - `assert_panics { ... }` (and `assert_panics(matching: "substr") { ... }`) is a compiler-recognized, test-only block assertion that passes only if its body panics — valueless and non-nestable
 - A test body returns () for `return`, with or without `?`. `return` and `return ()` end the test as a pass. `return 5`, `return Ok(())` and `return Err("x")` are E0300. `return panic("x")` fails the test. To fail a test, use assert, panic or `?`. A `return` in a closure uses the closure's own type.
