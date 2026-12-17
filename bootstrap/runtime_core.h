@@ -4096,18 +4096,48 @@ BLINK_RT_FN int64_t blink_str_cp_index_of(const char* s, const char* needle) {
 BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return (int64_t)errno;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size < 0) size = 0;
-    char* buf = blink_str_alloc((int64_t)size);
-    size_t got = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    /* The file can shrink between ftell and fread, and a NUL byte ends a Str. */
-    const char* nul = got > 0 ? (const char*)memchr(buf, 0, got) : NULL;
-    blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : (int64_t)got);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return (int64_t)errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return (int64_t)e;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        return (int64_t)EISDIR;
+    }
+    /* st_size is a size hint only: a pipe, a /proc file or a file that changes reports a wrong
+       one, so the read runs to end of file. The extra byte lets a read see end of file with no
+       regrow. */
+    int64_t cap = 4096;
+    if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < ((int64_t)1 << 30)) cap = (int64_t)st.st_size + 1;
+    char* buf = blink_str_alloc(cap);
+    int64_t got = 0;
+    for (;;) {
+        if (got == cap) {
+            int64_t ncap = cap * 2;
+            char* nbuf = blink_str_alloc(ncap);
+            memcpy(nbuf, buf, (size_t)got);
+            buf = nbuf;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + got, (size_t)(cap - got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return (int64_t)e;
+        }
+        if (n == 0) break;
+        got += n;
+    }
+    close(fd);
+    /* A NUL byte ends a Str. */
+    const char* nul = got > 0 ? (const char*)memchr(buf, 0, (size_t)got) : NULL;
+    blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : got);
     blink_str_count_and_set_cps(buf);
     blink_list_push(out, (void*)buf);
     return 0;
