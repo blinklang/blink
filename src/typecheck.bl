@@ -58638,6 +58638,7 @@ fn tc_check_mutating_method(node: Int, obj: Int, obj_t: Int) ! TypeCheck.Resolve
     while node_kind(root) == NodeKind.FieldAccess || node_kind(root) == NodeKind.IndexExpr {
         let step_obj = node_obj(root)
         if step_obj == -1 { return }
+        if tc_report_qualified_let_root(root, obj, "cannot call mutating method `.{node_method(node)}` on", true) { return }
         let step_t = if step_obj == obj { obj_t } else { tc_resolve(tc_lookup_node_tid(step_obj)) }
         if type_kind(resolve_alias_tid(step_t)) == TyKind.Ptr { return }
         root = step_obj
@@ -58835,6 +58836,7 @@ fn tc_check_assign_root(node: Int, block: Int, at: Int) ! Diag.Report {
         if node_kind(root) == NodeKind.IndexExpr { steps_typed = false }
         let obj = node_obj(root)
         if obj == -1 { return }
+        if tc_report_qualified_let_root(root, target, "cannot assign to", false) { return }
         let obj_t = tc_resolve(tc_lookup_node_tid(obj))
         if type_kind(resolve_alias_tid(obj_t)) == TyKind.Ptr {
             // A step the pointee does not have is reported where it is typed, and `.write()`
@@ -58861,6 +58863,37 @@ fn tc_check_assign_root(node: Int, block: Int, at: Int) ! Diag.Report {
     let message = if root == target { "cannot assign to `{name}`, which is not `mut`" } else { "cannot assign to `{unparse_expr(target)}`, whose root `{name}` is not `mut`" }
     if tc_report_immutable_binder(name, message, target) { return }
     tc_report_plain_let_root(name, message, target, idx)
+}
+
+// E0610 when `step` is `module.name` and `name` is a module-level `let` that the writer may not
+// change: a `pub let` of another module, `mut` or not (§2.12.1 forbids `pub let mut`, and a
+// module's state is changed by its own functions, §2.22), or a plain `let` of this module.
+// `whole` is the written place or receiver, `lead` the start of the message. True once reported.
+fn tc_report_qualified_let_root(step: Int, whole: Int, lead: Str, is_call: Bool) -> Bool ! Diag.Report {
+    if node_kind(step) != NodeKind.FieldAccess { return false }
+    let decl = match tc_module_global_decl(step) {
+        Some(d) => d
+        None => return false
+    }
+    if node_elements(decl) != -1 || node_is_const(decl) != 0 { return false }
+    let decl_module = node_module(decl)
+    let imported = decl_module != "" && decl_module != nr_current_module
+    if node_is_mut(decl) != 0 && !imported { return false }
+    let shown = unparse_expr(step)
+    let name = node_name(decl)
+    let direct = if is_call { "{lead} immutable binding `{shown}`" } else { "{lead} `{shown}`, which is not `mut`" }
+    let message = if step == whole { direct } else { "{lead} `{unparse_expr(whole)}`, whose root `{shown}` is not `mut`" }
+    tc_errors.push(message)
+    if imported {
+        let notes = ["declared here: `pub let {name}` at {diag_normalize_path(diag_file_for_node(decl))}:{node_line(decl)}"]
+        diag_error_at_notes("MutationRequiresMut", MUTATION_REQUIRES_MUT, message, step,
+            "`{name}` is a `pub let` of module `{tc_module_display_name(decl_module)}`, and `pub let mut` is not allowed (E1013); copy it into a local `let mut`", notes)
+        return true
+    }
+    diag_error_at_notes("MutationRequiresMut", MUTATION_REQUIRES_MUT, message, step,
+        "declare it `let mut {name}` only if it must change: `mut` adds `State` to the row of each function that reads or writes it (§4.16)",
+        ["declared here: `let {name}` at line {node_line(decl)}"])
+    true
 }
 
 // E0610 for a root that is a `let` binding with no `mut`, a module-level `let` or a `pub let` of
