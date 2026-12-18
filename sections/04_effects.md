@@ -6112,6 +6112,95 @@ The runtime schedules tasks implicitly. Every other function that suspends must 
 
 **Panel vote: 5-0** for `handle.await`. See [OPEN_QUESTIONS.md](../OPEN_QUESTIONS.md).
 
+**A task that waits does not stop other tasks.** A task waits in two ways:
+
+- A **Blink wait** waits for another task: `handle.await`, the exit of an `async.scope` while its tasks run, `ch.send` on a full buffer, and `ch.recv` on an empty channel.
+- A **foreign wait** is a call into foreign code that can wait for the world: each call of an `@ffi` fn whose row is not `! ()` (§9.1 *The Effect Row — Declared by the Author*). The built-in operations that reach the world, such as `time.sleep` and `process.run`, are foreign waits too. A call of an `@ffi` fn with the row `! ()` is not a wait. It runs as Blink code runs (§9.1 *What `! ()` Claims on an `@ffi` Decl*).
+
+The rule: while a task waits, the other tasks that can run go on running. A task in a Blink wait holds no place that another task needs. So the number of tasks in Blink waits has no limit other than memory, and that number can change how long a program takes, but not whether it ends. Each task in this program waits in `h.await` for a task that it spawned:
+
+```blink
+fn child(n: Int) -> Int ! Async {
+    async.scope {
+        let h = async.spawn(fn() { n * 2 })
+        h.await
+    }
+}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let mut outer: List[Handle[Int]] = []
+        for i in 0..64 {
+            outer.push(async.spawn(fn() { child(i) }))
+        }
+        let mut readers: List[Handle[Int]] = []
+        for _ in 0..8 {
+            readers.push(async.spawn(fn() { ch.recv() ?? 0 }))
+        }
+        for i in 0..8 {
+            ch.send(i)
+        }
+        let mut total = 0
+        for h in outer {
+            total += h.await
+        }
+        for h in readers {
+            total += h.await
+        }
+        io.println("{total}")
+    }
+}
+```
+
+It prints `4060` and ends, on every machine.
+
+The rule names tasks, not threads. It does not say how the runtime runs them, and it gives no figure for time. Foreign waits in different tasks overlap: 8 tasks that each call `time.sleep` for 0.5 s end after about 0.5 s, when the count of foreign waits is at or below the limit (below).
+
+**No preemption.** The runtime does not stop a task that runs without a wait. Such a task can keep other tasks from running until it waits or ends. Tasks share no mutable state (§2.8), so a task cannot wait for a change by testing a value in a loop. A task that must wait for another task uses `handle.await` or a channel.
+
+**The limit on foreign waits.** The runtime lets at least 64 foreign waits run at the same time. That number is a minimum, not the default: a runtime may let many more run, and the env var below sets the limit. A foreign wait past the limit waits until another foreign wait ends, and then it starts. It does not panic. The first time a foreign wait must wait in this way, the runtime writes one line to stderr. It writes the line once per process, and the line names `BLINK_MAX_FOREIGN_WAITS`. The spec requires those two facts and no other words. Example output (the words are an example; the spec does not require them):
+
+```
+warning: 64 tasks wait in foreign calls (BLINK_MAX_FOREIGN_WAITS=64); other foreign calls wait for a free place
+```
+
+This is the one exception to the rule above. A program whose foreign waits wait for each other can stop past the limit. Here 64 tasks wait in `accept` for a client, and the task that would connect as that client is a foreign wait that cannot start. Below the limit, the same program ends. The line on stderr is the clue: raise the limit.
+
+**Setting the limit.** The env var `BLINK_MAX_FOREIGN_WAITS` sets the limit. Its value is ASCII digits for a number of 64 or more. The program reads the var once, when it starts, as for `BLINK_TRACE_CHANNELS` (§8.15.7). A later `env.set_var` does not change it. If the var is unset, the runtime picks the limit, at 64 or more. A bad value is a usage error, as a bad `BLINK_TRACE` is (§8.15.12): the program prints text on stderr that names the var and the value, and it exits with code `2` before `main` starts. Every program checks the value, also a program that spawns no task:
+
+```
+$ BLINK_MAX_FOREIGN_WAITS=512 ./server     # 512 foreign waits at once
+$ BLINK_MAX_FOREIGN_WAITS=16 ./hello       # exit 2: below 64
+$ BLINK_MAX_FOREIGN_WAITS=abc ./hello      # exit 2: not a number
+```
+
+The var counts foreign waits only. Tasks in Blink waits do not count toward it, and it does not set how many tasks run Blink code at the same time. No manifest key and no call in the language sets the limit.
+
+**Deadlock.** When no task runs, no task is in a foreign wait, and one or more tasks are in a Blink wait, no event can wake any task. The runtime then panics. The report names each task that waits and the place in the source where it waits. It is a panic as in §2.20: a panic hook runs if `main` installs one, and with no hook the exit code is 101. Here the only task that could send on `ch` is `main`, and `main` waits for the task:
+
+```blink
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let h = async.spawn(fn() { ch.recv() })
+        io.println("{h.await.unwrap()}")
+    }
+}
+```
+
+Output on stderr, exit 101 (the words are an example; the spec does not require them):
+
+```
+panic: deadlock: 2 tasks wait and no task can wake them
+  task 1 waits in ch.recv() at p.bl:4:36
+  main waits in h.await at p.bl:5:30
+```
+
+The check covers the whole program only. If one task is in a foreign wait, such as `accept` with no client, the runtime does not panic, because that call can end and wake a task. Two tasks that wait for each other while a third task runs are not reported.
+
+**Panel vote: 6-0** that a task that waits does not stop other tasks, **5-1** that an `@ffi` call with the row `! ()` is not a wait (Web/Scripting dissented: every `@ffi` call), **6-0** for the floor of 64, the queue with one line on stderr, and `BLINK_MAX_FOREIGN_WAITS`, **5-1** that every program checks the value (Systems dissented: only a program that uses tasks), **6-0** for the deadlock panic. See [decisions/waiting-tasks-progress.md](../decisions/waiting-tasks-progress.md).
+
 ---
 
 ### 4.14 Full Example: Effect System in Practice

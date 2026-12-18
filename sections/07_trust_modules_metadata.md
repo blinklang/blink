@@ -765,6 +765,18 @@ A binding that reads `errno` in a separate call is not `! ()`. Fix it as the nex
 
 **Other bindings that are `! ()`.** An allocator that reads the current arena only to choose where to place a value is `! ()`: placement does not change the value (§5.2). `free(p)` is `! ()`: the write goes through its argument.
 
+**The row decides if a call is a wait.** A call of an `@ffi` fn whose row is not `! ()` is a foreign wait (§4.13 *A task that waits does not stop other tasks*): while it runs, other tasks go on running. A call with the row `! ()` is not a wait. It runs as Blink code runs, so a slow `! ()` call holds its task's place as a loop of Blink code does. A call that can block on the world reads hidden state, so it is never `! ()`:
+
+```blink fragment
+@ffi("usleep", header: "unistd.h")
+@trusted(audit: "UNISTD-USLEEP")
+fn c_usleep(us: U32) -> I32 ! Time.Sleep // a foreign wait
+
+@ffi("abs", header: "stdlib.h")
+@trusted(audit: "STDLIB-ABS")
+fn c_abs(x: I32) -> I32 ! ()             // not a wait
+```
+
 #### Hidden C State — Which Row
 
 When an `@ffi` decl reads state that no argument reaches, use the first of these three fixes that applies.
