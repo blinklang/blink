@@ -1,0 +1,265 @@
+// SHA-256 (FIPS 180-4), pure Blink.
+//
+//     import std.digest.{Sha256, Sha256State}
+//
+// One shot:
+//
+//     let d = Sha256.of(Bytes.from_str("abc"))
+//     io.println(d.to_hex())    // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+//
+// A hasher that takes the input in parts:
+//
+//     let mut h = Sha256State.new()
+//     h.update(first)
+//     h.update(second)
+//     let d = h.finish()        // equals Sha256.of(first.concat(second))
+//
+// to_hex gives the text that `sha256sum` prints. A copy of a Sha256State shares its buffer
+// until Bytes has value semantics; call `.clone()` for an independent hasher.
+
+let SHA256_K: List[Int] = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+]
+
+// 32 bytes, always.
+pub type Sha256 {
+    raw: Bytes
+}
+
+// One fixed 104-byte Bytes: the chain (8 words, bytes 0-31), the input length so far
+// (u64 big-endian, bytes 32-39) and the block buffer (bytes 40-103; the first length % 64
+// bytes are live). `mut self` cannot assign a field, so update writes into the buffer in
+// place, and the size does not depend on the input length.
+pub type Sha256State {
+    st: Bytes
+}
+
+pub trait Digest {
+    fn to_hex(self) -> Str
+    fn to_bytes(self) -> Bytes
+}
+
+pub trait DigestWriter {
+    fn update(mut self, data: Bytes)
+    fn finish(self) -> Sha256
+}
+
+fn sha256_initial_state() -> Bytes {
+    let mut c = Bytes.new()
+    c.write_u32_be(1779033703)
+    c.write_u32_be(3144134277)
+    c.write_u32_be(1013904242)
+    c.write_u32_be(2773480762)
+    c.write_u32_be(1359893119)
+    c.write_u32_be(2600822924)
+    c.write_u32_be(528734635)
+    c.write_u32_be(1541459225)
+    c.write_i64_be(0)
+    let mut i = 0
+    while i < 64 {
+        c.push(0)
+        i = i + 1
+    }
+    c
+}
+
+pub fn Sha256.of(data: Bytes) -> Sha256 {
+    let mut h = Sha256State.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn Sha256.from_hex(s: Str) -> Option[Sha256] {
+    if s.byte_len() != 64 { return None }
+    let mut raw = Bytes.new()
+    let mut i = 0
+    while i < 64 {
+        let hi = sha256_hex_value(s.byte_at(i).to_int())
+        let lo = sha256_hex_value(s.byte_at(i + 1).to_int())
+        if hi < 0 || lo < 0 { return None }
+        raw.push(hi * 16 + lo)
+        i = i + 2
+    }
+    Some(Sha256 { raw: raw })
+}
+
+// -1 for anything but 0-9 and a-f.
+fn sha256_hex_value(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+impl Digest for Sha256 {
+    fn to_hex(self) -> Str { self.raw.to_hex() }
+    fn to_bytes(self) -> Bytes { self.raw.slice(0, 32) }
+}
+
+impl Eq for Sha256 {
+    fn eq(self, other: Sha256) -> Bool { self.raw.to_hex() == other.raw.to_hex() }
+}
+
+impl Clone for Sha256 {
+    fn clone(self) -> Sha256 { Sha256 { raw: self.raw.slice(0, 32) } }
+}
+
+impl Debug for Sha256 {
+    fn debug(self) -> Str { "Sha256({self.raw.to_hex()})" }
+}
+
+pub fn Sha256State.new() -> Sha256State {
+    Sha256State { st: sha256_initial_state() }
+}
+
+impl Eq for Sha256State {
+    fn eq(self, other: Sha256State) -> Bool { self.st.to_hex() == other.st.to_hex() }
+}
+
+impl Clone for Sha256State {
+    fn clone(self) -> Sha256State { Sha256State { st: self.st.slice(0, 104) } }
+}
+
+impl Debug for Sha256State {
+    fn debug(self) -> Str { "Sha256State({self.st.read_i64_be(32).unwrap()} bytes)" }
+}
+
+impl DigestWriter for Sha256State {
+    fn update(mut self, data: Bytes) {
+        let total = self.st.read_i64_be(32).unwrap()
+        let n = data.len()
+        let mut fill = total % 64
+        let mut h = sha256_load(self.st)
+        let mut w = sha256_schedule()
+        let mut i = 0
+        if fill > 0 {
+            while fill < 64 && i < n {
+                self.st.set(40 + fill, data.get(i).unwrap())
+                fill = fill + 1
+                i = i + 1
+            }
+            if fill == 64 {
+                sha256_block(h, w, self.st, 40)
+                fill = 0
+            }
+        }
+        while n - i >= 64 {
+            sha256_block(h, w, data, i)
+            i = i + 64
+        }
+        while i < n {
+            self.st.set(40 + fill, data.get(i).unwrap())
+            fill = fill + 1
+            i = i + 1
+        }
+        sha256_store(self.st, h)
+        self.st.set_i64_be(32, total + n).unwrap()
+    }
+
+    fn finish(self) -> Sha256 {
+        let mut c = self.st.slice(0, 104)
+        let total = c.read_i64_be(32).unwrap()
+        let fill = total % 64
+        let mut h = sha256_load(c)
+        let mut w = sha256_schedule()
+        c.set(40 + fill, 128)
+        let mut k = fill + 1
+        while k < 64 {
+            c.set(40 + k, 0)
+            k = k + 1
+        }
+        if fill >= 56 {
+            sha256_block(h, w, c, 40)
+            k = 0
+            while k < 56 {
+                c.set(40 + k, 0)
+                k = k + 1
+            }
+        }
+        c.set_i64_be(96, total * 8).unwrap()
+        sha256_block(h, w, c, 40)
+        sha256_store(c, h)
+        Sha256 { raw: c.slice(0, 32) }
+    }
+}
+
+fn sha256_schedule() -> List[Int] {
+    let mut w: List[Int] = []
+    while w.len() < 64 { w.push(0) }
+    w
+}
+
+fn sha256_load(st: Bytes) -> List[Int] {
+    let mut h: List[Int] = []
+    let mut i = 0
+    while i < 8 {
+        h.push(st.read_u32_be(i * 4).unwrap())
+        i = i + 1
+    }
+    h
+}
+
+fn sha256_store(mut st: Bytes, h: List[Int]) {
+    let mut i = 0
+    while i < 8 {
+        st.set_u32_be(i * 4, h.get(i).unwrap()).unwrap()
+        i = i + 1
+    }
+}
+
+// Words are U32 in the rounds so a wrapping add stays in 32 bits with no mask; the lists hold Int.
+fn sha256_block(mut h: List[Int], mut w: List[Int], data: Bytes, off: Int) {
+    let mut t = 0
+    while t < 16 {
+        w.set(t, data.read_u32_be(off + t * 4).unwrap())
+        t = t + 1
+    }
+    while t < 64 {
+        let x = w.get(t - 15).unwrap().to_u32()
+        let y = w.get(t - 2).unwrap().to_u32()
+        let s0 = ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)
+        let s1 = ((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10)
+        w.set(t, w.get(t - 16).unwrap().to_u32().wrapping_add(s0).wrapping_add(w.get(t - 7).unwrap().to_u32()).wrapping_add(s1).to_int())
+        t = t + 1
+    }
+    let mut a = h.get(0).unwrap().to_u32()
+    let mut b = h.get(1).unwrap().to_u32()
+    let mut c = h.get(2).unwrap().to_u32()
+    let mut d = h.get(3).unwrap().to_u32()
+    let mut e = h.get(4).unwrap().to_u32()
+    let mut f = h.get(5).unwrap().to_u32()
+    let mut g = h.get(6).unwrap().to_u32()
+    let mut hh = h.get(7).unwrap().to_u32()
+    let mut r = 0
+    while r < 64 {
+        let s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))
+        let ch = (e & f) ^ (~e & g)
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K.get(r).unwrap().to_u32()).wrapping_add(w.get(r).unwrap().to_u32())
+        let s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0.wrapping_add(maj)
+        hh = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+        r = r + 1
+    }
+    h.set(0, h.get(0).unwrap().to_u32().wrapping_add(a).to_int())
+    h.set(1, h.get(1).unwrap().to_u32().wrapping_add(b).to_int())
+    h.set(2, h.get(2).unwrap().to_u32().wrapping_add(c).to_int())
+    h.set(3, h.get(3).unwrap().to_u32().wrapping_add(d).to_int())
+    h.set(4, h.get(4).unwrap().to_u32().wrapping_add(e).to_int())
+    h.set(5, h.get(5).unwrap().to_u32().wrapping_add(f).to_int())
+    h.set(6, h.get(6).unwrap().to_u32().wrapping_add(g).to_int())
+    h.set(7, h.get(7).unwrap().to_u32().wrapping_add(hh).to_int())
+}
