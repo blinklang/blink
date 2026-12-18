@@ -1,0 +1,411 @@
+// sections/07_trust_modules_metadata.md §9.1.1: E0811 covers bodies. An expression or binding
+// whose checked type holds a `Ptr[T]` must sit in an FFI region: an `@ffi` or `@trusted` fn
+// body, or a `with ffi.scope()` block. Closure literals and handler clauses inherit the
+// region they are written in. E0810 (a pointee that cannot cross C) holds in a body too.
+import cg_test_helpers.{cg_probe_begin}
+import compiler.{compile_to_program}
+import typecheck.{check_types, TypeCheck}
+import diagnostics.{diag_entries, diag_ice_count, Diag}
+import std.io
+import lexer.{Lex}
+import parser.{Parse}
+import compile_test_helpers.{stage_fixture, check_via_cli, scratch_root, compiler_capture}
+
+fn errors_in(stem: Str, src: Str) -> Str ! Env.Exit, Env.Read, FS.Read, IO, FS.Write, Env.Write, Process.Spawn {
+    with handler Diag {}, handler Lex {}, handler Parse {}, handler TypeCheck {} {
+        env.set_var("BLINK_ROOT", process.run("pwd", []).unwrap().out.trim())
+        let path = "build/{stem}_probe.bl"
+        cg_probe_begin(path)
+        let staged_1 = stage_fixture(path, src)
+        let program = compile_to_program(staged_1, 1)
+        check_types(program)
+        let _rm = process.run("rm", ["-f", path]).unwrap()
+        assert_eq(diag_ice_count, 0)
+        let mut out = ""
+        for d in diag_entries {
+            if d.severity == "error" { out = "{out}{d.name}@{d.line}\n" }
+        }
+        io.println("{stem}: {out}")
+        out
+    }
+}
+
+let OPAQUE = #"@ffi.opaque(header: "stdio.h", name: "FILE")
+type CFile
+
+"#
+
+let POLL = #"@ffi.struct(header: "poll.h", name: "pollfd")
+pub type Pollfd {
+    fd: I32,
+    events: I16,
+    revents: I16,
+}
+
+"#
+
+test "a plain fn that binds a Ptr is E0811 at the binding" {
+    assert_eq(errors_in("pbn_bare", #"pub fn bare() -> Int {
+    let p: Ptr[Int] = alloc_ptr[Int]()
+    p.deref()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@2\n")
+}
+
+test "an unannotated let of a Ptr call is E0811 once, at the call" {
+    assert_eq(errors_in("pbn_unannotated", #"pub fn bare() -> Int {
+    let p = alloc_ptr[Int]()
+    p.deref()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@2\n")
+}
+
+test "an @trusted fn body and a with ffi.scope block are regions" {
+    assert_eq(errors_in("pbn_regions", #"@trusted(audit: "MEM-1")
+fn trusted_body() -> Int {
+    let p: Ptr[Int] = alloc_ptr[Int]()
+    p.deref()
+}
+pub fn scoped() -> Int {
+    with ffi.scope() as scope {
+        let p: Ptr[Int] = scope.alloc()
+        p.write(1)
+        p.deref()
+    }
+}
+fn main() { }
+"#), "")
+}
+
+test "a closure literal inherits the region it is written in" {
+    assert_eq(errors_in("pbn_closure", #"@trusted(audit: "MEM-2")
+fn trusted_closure() -> Int {
+    let f = fn() -> Int {
+        let p: Ptr[Int] = alloc_ptr[Int]()
+        p.deref()
+    }
+    f()
+}
+pub fn scoped_closure() -> Int {
+    with ffi.scope() as scope {
+        let f = fn() -> Int {
+            let p: Ptr[Int] = alloc_ptr[Int]()
+            p.deref()
+        }
+        f()
+    }
+}
+fn main() { }
+"#), "")
+}
+
+test "a closure literal in a plain fn does not make a region" {
+    assert_eq(errors_in("pbn_closure_plain", #"pub fn plain() -> Int {
+    let f = fn() -> Int {
+        let p: Ptr[Int] = alloc_ptr[Int]()
+        p.deref()
+    }
+    f()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@3\n")
+}
+
+test "a handler clause inherits the region it is written in" {
+    assert_eq(errors_in("pbn_handler", #"@trusted(audit: "MEM-3")
+fn trusted_handler() -> Int {
+    with handler IO.Read {
+        fn read_bytes(_n: Int) -> Bytes {
+            let p: Ptr[Int] = alloc_ptr[Int]()
+            let _ = p.deref()
+            Bytes.new()
+        }
+        fn read_line() -> Str? { None }
+        fn read_all() -> Str { "" }
+    } {
+        0
+    }
+}
+pub fn scoped_handler() -> Int {
+    with ffi.scope() as scope {
+        with handler IO.Read {
+            fn read_bytes(_n: Int) -> Bytes {
+                let p: Ptr[Int] = alloc_ptr[Int]()
+                let _ = p.deref()
+                Bytes.new()
+            }
+            fn read_line() -> Str? { None }
+            fn read_all() -> Str { "" }
+        } {
+            0
+        }
+    }
+}
+fn main() { }
+"#), "")
+}
+
+test "a handler clause in a plain fn does not make a region" {
+    assert_eq(errors_in("pbn_handler_plain", #"pub fn plain() -> Int {
+    with handler IO.Read {
+        fn read_bytes(_n: Int) -> Bytes {
+            let p: Ptr[Int] = alloc_ptr[Int]()
+            let _ = p.deref()
+            Bytes.new()
+        }
+        fn read_line() -> Str? { None }
+        fn read_all() -> Str { "" }
+    } {
+        0
+    }
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@4\n")
+}
+
+test "scope.alloc of an Option opaque pointee is E0810 in a body" {
+    assert_eq(errors_in("pbn_option_pointee", OPAQUE.concat(#"pub fn opt() -> Int {
+    with ffi.scope() as scope {
+        let q = scope.alloc[Option[CFile]]()
+        0
+    }
+}
+fn main() { }
+"#)), "InvalidPtrTypeParam@6\n")
+}
+
+test "the Ptr result of an @ffi call is E0811 outside a region" {
+    assert_eq(errors_in("pbn_ffi_call_result", #"@ffi("c", "malloc", header: "stdlib.h")
+fn c_malloc(n: Int) -> Ptr[U8] ! ()
+pub fn leak() -> Bool {
+    let p = c_malloc(8)
+    p.is_null()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@4\n")
+}
+
+test "a Ptr field of an @ffi.struct read outside a region is E0811" {
+    assert_eq(errors_in("pbn_field_projection", #"@ffi.struct(header: "sys/uio.h", name: "iovec")
+pub type IoVec {
+    iov_base: Ptr[U8],
+    iov_len: U64,
+}
+pub fn base_of(v: IoVec) -> Bool {
+    v.iov_base.is_null()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@6\n")
+}
+
+test "a body with no Ptr stays clean" {
+    assert_eq(errors_in("pbn_no_ptr", POLL.concat(#"pub fn plain(p: Pollfd) -> Int {
+    let f = fn(x: Int) -> Int { x + 1 }
+    f(p.fd.to_int())
+}
+fn main() { }
+"#)), "")
+}
+
+test "a module-level let annotated with a Ptr type is E0811 once, at the annotation" {
+    assert_eq(errors_in("pbn_global_ann", #"let zh: Ptr[Int] = null_ptr[Int]()
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+test "a module-level let annotated with a list of Ptr is E0811 once" {
+    assert_eq(errors_in("pbn_global_list_ann", #"let zg: List[Ptr[Int]] = []
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+test "a module-level let of a Ptr call with no annotation is E0811 once" {
+    assert_eq(errors_in("pbn_global_unann", #"let zh = null_ptr[Int]()
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+test "a module-level let with an invalid pointee is the one E0810" {
+    assert_eq(errors_in("pbn_global_bad_pointee", #"type Zs { zf: Int }
+let zg: Ptr[Zs] = null_ptr[Zs]()
+fn main() { }
+"#), "InvalidPtrTypeParam@2\n")
+}
+
+test "an initializer of an annotated module-level let is walked" {
+    assert_eq(errors_in("pbn_global_ann_init", #"let N: Int = alloc_ptr[Int]().addr()
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+test "a method call on a Ptr that a let already holds is not a second source" {
+    assert_eq(errors_in("pbn_derived_method", #"pub fn walk() -> Bool {
+    let p = alloc_ptr[Int]()
+    let q = p.offset(1)
+    q.is_null()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@2\n")
+}
+
+test "a handler clause parameter that holds a Ptr is E0811 in a plain fn" {
+    assert_eq(errors_in("pbn_handler_param", #"effect Raw {
+    effect Op {
+        fn op(p: Ptr[U8]) -> Int
+    }
+}
+pub fn plain() -> Int {
+    with handler Raw.Op {
+        fn op(p: Ptr[U8]) -> Int { p.deref().to_int() }
+    } {
+        0
+    }
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@8\n")
+}
+
+test "an impl method parameter that holds a Ptr is E0811 in a plain impl" {
+    assert_eq(errors_in("pbn_impl_param", #"trait Probe {
+    fn raw(self, p: Ptr[U8]) -> Bool
+}
+type S {
+    n: Int
+}
+impl Probe for S {
+    fn raw(self, p: Ptr[U8]) -> Bool { p.is_null() }
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@8\n")
+}
+
+test "a trait default method parameter that holds a Ptr is E0811 in a plain trait" {
+    assert_eq(errors_in("pbn_trait_param", #"trait T {
+    fn raw(self, p: Ptr[U8]) -> Bool { p.is_null() }
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@2\n")
+}
+
+test "E0810 for a pointee that a written type reported is not repeated at a call or a closure" {
+    assert_eq(errors_in("pbn_bad_pointee_once", #"@trusted(audit: "MEM-4")
+fn mk() -> Ptr[Str] { null_ptr[Str]() }
+@trusted(audit: "MEM-5")
+fn user() -> Int {
+    let p = mk()
+    let f = fn(q: Ptr[Str]) -> Int { 0 }
+    f(p)
+}
+fn main() { }
+"#), "InvalidPtrTypeParam@2\nInvalidPtrTypeParam@6\n")
+}
+
+test "a fn name that holds a Ptr in its type is a source when it is read as a value" {
+    assert_eq(errors_in("pbn_fn_value", #"@ffi("c", "malloc", header: "stdlib.h")
+fn c_malloc(n: Int) -> Ptr[U8] ! ()
+@trusted(audit: "MEM-6")
+fn apply(f: fn(Int) -> Ptr[U8]) -> Int { 0 }
+pub fn go() -> Int {
+    apply(c_malloc)
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@6\n")
+}
+
+test "an effect op default body is walked for a Ptr" {
+    assert_eq(errors_in("pbn_derived_op", #"effect Probe {
+    effect Op {
+        fn op(n: Int) -> Int {
+            let p = alloc_ptr[Int]()
+            p.deref()
+        }
+    }
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@4\n")
+}
+
+test "a module-qualified read of a module let that holds a Ptr is not a new source" {
+    assert_eq(errors_in("pbn_qualified_read", #"let G = null_ptr[U8]()
+pub fn read() -> Bool {
+    G.is_null()
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+test "a keyword default that holds a Ptr is judged at its declaration, not at each call" {
+    assert_eq(errors_in("pbn_keyword_default", #"@trusted(audit: "MEM-7")
+pub fn send(n: Int, *, buf: Ptr[U8] = null_ptr[U8]()) -> Int { n }
+pub fn plain() -> Int {
+    send(1)
+}
+fn main() { }
+"#), "NonConstParamDefault@2\n")
+}
+
+test "a keyword default in a plain fn is judged in the region of that fn" {
+    assert_eq(errors_in("pbn_keyword_default_plain", #"pub fn send(n: Int, *, k: Int = alloc_ptr[Int]().addr()) -> Int { n + k }
+fn main() { }
+"#), "NonConstParamDefault@1\nPtrOutsideFfiContext@1\n")
+}
+
+test "an empty list literal that takes its Ptr element type from a reported signature is not a source" {
+    assert_eq(errors_in("pbn_empty_list_sig", #"pub fn mk() -> List[Ptr[U8]] {
+    []
+}
+fn main() { }
+"#), "PtrOutsideFfiContext@1\n")
+}
+
+fn full_diag(stem: Str, src: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check_via_cli(src, stem)
+}
+
+test "a with_ptr closure outside a region reports once, on the closure, with the parameter named" {
+    let out = full_diag("pbn_pin_closure", #"pub fn peek(b: Bytes) -> U8 {
+    b.with_ptr(fn(p) -> U8 { p.deref() })
+}
+fn main() { }
+"#)
+    assert(out.contains("closure takes a `Ptr[U8]`"))
+    assert(out.contains("parameter `p` is a `Ptr[U8]`"))
+    assert(out.contains("a `with_ptr` closure is not an FFI region; it inherits the region it is written in"))
+    assert(out.contains("use `b.get(i)`"))
+    assert(!out.contains("with ffi.scope()` as") )
+}
+
+test "the b.get help is left out when the closure passes the pointer to a call" {
+    let out = full_diag("pbn_pin_closure_arg", #"pub fn peek(b: Bytes) -> Int {
+    b.with_ptr(fn(p) -> Int { p.addr() })
+}
+fn main() { }
+"#)
+    assert(out.contains("closure takes a `Ptr[U8]`"))
+    assert(!out.contains(".get(i)"))
+}
+
+test "a let annotation in a body names the with ffi.scope region" {
+    let out = full_diag("pbn_let_ann_msg", #"pub fn f() -> Int {
+    let x: Ptr[Int] = null_ptr[Int]()
+    0
+}
+fn main() { }
+"#)
+    assert(out.contains("or a `with ffi.scope()` block"))
+}
+
+test "a module-qualified read of another module's let is not a second source" {
+    let dir = "{scratch_root()}/pbn_qualified_pkg"
+    let _mk = process.run("mkdir", ["-p", "{dir}/src"]).unwrap()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/cfg.bl", "pub let G = null_ptr[U8]()\n").unwrap()
+    fs.write("{dir}/src/main.bl", "import cfg\n\npub fn read() -> Bool \{\n    cfg.G.is_null()\n\}\n\nfn main() \{ }\n").unwrap()
+    let out = compiler_capture(process.run("build/blink", ["check", "{dir}/src/main.bl"]).unwrap())
+    let _ = process.run("rm", ["-rf", dir])
+    assert(out.contains("cfg.bl:1:"))
+    assert(!out.contains("main.bl:"))
+    assert(out.contains("1 error(s) found"))
+}

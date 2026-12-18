@@ -67,7 +67,7 @@ import ast_dump.{ast_to_json}
 import formatter.{Format, format}
 import trace_filter.{trace_filter_error, trace_filter_has_items, trace_filter_names_code, trace_names_error}
 import cg_trace_names.{cg_trace_names}
-import escape.{ffi_scope_resource_name}
+import ffi_region.{fn_opens_ffi_region, with_item_is_ffi_scope}
 import check_pipeline.{check_source, run_build_analyses, check_exit_code, check_status_line, build_passed_check}
 import fix_edits.{FixEdit, FixGather, fix_gather, fix_plan, fix_write_all}
 import std.fs_error.{FsError, FsOp}
@@ -4480,19 +4480,6 @@ type FfiAuditSink {
     opaque_set: Map[Str, Int]
 }
 
-// A function body is an FFI region when it carries @ffi or @trusted
-// (sections/07_trust_modules_metadata.md:211, region forms 1 and 2). The third
-// form — a `with ffi.scope() as _ { }` block — is a within-body sub-region the
-// walker detects via ffi_scope_resource_name, shared with escape.bl's E0601 pass
-// so the two cannot drift. E0811's signature gate (validate_ffi_fn) uses the same
-// @ffi-or-@trusted rule: it governs where a Ptr[T] may sit in a signature; this
-// governs where a body deref mints a handle.
-fn fn_is_ffi_region(fn_node: Int) -> Int {
-    if get_annotation(fn_node, "ffi") != -1 { return 1 }
-    if get_annotation(fn_node, "trusted") != -1 { return 1 }
-    0
-}
-
 // The pointer-minting intrinsics this audit recognises, keyed by call SHAPE so
 // the caller matches the right callee base: 1 = bare free-fn form (alloc_ptr[T](),
 // null_ptr[T]()); 2 = ffi.scope method form (scope.alloc[T](), scope.alloc_n[T](n));
@@ -4585,7 +4572,7 @@ fn seed_ptr_opaque_params(params_sl: Int, mut ptr_env: Map[Str, Str], opaque_set
 // so the driver walks those directly with in_region 0.
 fn scan_fn_ffi_audit(fn_node: Int, mut w: FfiAuditSink) {
     if fn_node == -1 { return }
-    let region = fn_is_ffi_region(fn_node)
+    let region = if fn_opens_ffi_region(fn_node) { 1 } else { 0 }
     let mut ptr_env: Map[Str, Str] = Map()
     seed_ptr_opaque_params(node_params(fn_node), ptr_env, w.opaque_set)
     walk_ffi_audit(node_body(fn_node), diag_file_for_node(fn_node), region, node_name(fn_node), ptr_env, w)
@@ -4599,9 +4586,8 @@ fn scan_fn_ffi_audit(fn_node: Int, mut w: FfiAuditSink) {
 // each mint), and `ptr_env` (binder name -> opaque pointee, grown from params and
 // pointer-producing lets); the byte-pin side ignores all three. A closure literal
 // inherits the region (R-PROP-CLOSURE) after its own Ptr[opaque] params are
-// seeded. A handler method is the witness for R-NO-PROP-FNITEM (a named nested
-// `fn` does not inherit): its body is walked with region 0 and a fresh env. Each
-// block copies the binder env so a binding never leaks to a sibling. A plain Call routes
+// seeded. A handler clause inherits the region the same way: it is a member of an
+// expression value, not an item. Each block copies the binder env so a binding never leaks to a sibling. A plain Call routes
 // through node_left (the callee); node_obj is the MethodCall receiver, not a
 // Call's callee, so descending it would miss a call sitting in callee position.
 fn walk_ffi_audit(node: Int, file: Str, in_region: Int, fn_name: Str, mut ptr_env: Map[Str, Str], mut w: FfiAuditSink) {
@@ -4779,7 +4765,7 @@ fn walk_ffi_audit(node: Int, file: Str, in_region: Int, fn_name: Str, mut ptr_en
             while i < sublist_length(handlers_sl) {
                 let h = sublist_get(handlers_sl, i)
                 walk_ffi_audit(h, file, in_region, fn_name, ptr_env, w)
-                if ffi_scope_resource_name(h) != "" { region = 1 }
+                if with_item_is_ffi_scope(h) { region = 1 }
                 i = i + 1
             }
         }
@@ -4841,19 +4827,16 @@ fn walk_ffi_audit(node: Int, file: Str, in_region: Int, fn_name: Str, mut ptr_en
     }
 
     if kind == NodeKind.HandlerExpr {
-        // A handler method is a named `fn` item, so by R-NO-PROP-FNITEM it does
-        // NOT inherit the enclosing FFI region: its body is walked with region 0
-        // and a fresh env seeded only from its own params. Byte-pins are still
-        // found (they are region-independent); a mint is tagged only if the
-        // method body opens its own region.
+        // A handler clause closes over its environment like a closure literal, so it
+        // inherits the enclosing region and env.
         let methods_sl = node_methods(node)
         if methods_sl != -1 {
             let mut i = 0
             while i < sublist_length(methods_sl) {
                 let mth = sublist_get(methods_sl, i)
-                let mut menv: Map[Str, Str] = Map()
+                let mut menv = copy_str_env(ptr_env)
                 seed_ptr_opaque_params(node_params(mth), menv, w.opaque_set)
-                walk_ffi_audit(node_body(mth), file, 0, node_name(mth), menv, w)
+                walk_ffi_audit(node_body(mth), file, in_region, fn_name, menv, w)
                 i = i + 1
             }
         }
@@ -5125,8 +5108,8 @@ fn do_ffi_audit(program: Int, json_output: Int) -> List[Str] ! State, IO.Print {
     // §9.1.3.3, any Bytes.with_ptr call, region-independent) and the opaque-handle
     // MINT sites (spec §9.1.4, a Ptr[opaque].deref() inside an FFI region). A pin
     // or mint can live in any body — a top-level fn, an impl method, a test block,
-    // or a top-level let initializer — so all four Program sublists are walked.
-    // Top-level fns and impl methods enter through scan_fn_ffi_audit, which decides
+    // or a top-level let initializer — so every Program sublist that holds a body is walked.
+    // Top-level fns, impl methods and trait default methods enter through scan_fn_ffi_audit, which decides
     // the fn-level region (@ffi / @trusted) and seeds the Ptr[opaque] binder env
     // from params; test blocks and top-level lets have no fn-level region, so they
     // start outside one (in_region 0) and a mint is tagged only under an inner
@@ -5170,6 +5153,17 @@ fn do_ffi_audit(program: Int, json_output: Int) -> List[Str] ! State, IO.Print {
                 }
             }
             ii = ii + 1
+        }
+    }
+
+    // trait default-method bodies (node_arms(program) -> each trait's node_methods)
+    let traits_sl = node_arms(program)
+    if traits_sl != -1 {
+        for ti in 0..sublist_length(traits_sl) {
+            let tmethods_sl = node_methods(sublist_get(traits_sl, ti))
+            if tmethods_sl != -1 {
+                for mi in 0..sublist_length(tmethods_sl) { scan_fn_ffi_audit(sublist_get(tmethods_sl, mi), w) }
+            }
         }
     }
 
