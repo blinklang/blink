@@ -1164,17 +1164,24 @@ loop-only carve-out) 6-0. `while true` not special (loop-only divergence) 5-1. S
 
 All items (functions, types, constants, modules) are **private by default**. The `pub` keyword makes an item visible outside its module.
 
-```blink
+```blink fragment
+import std.password.{PasswordHash}
+
 // Private — only accessible within this module
-fn hash_password(pwd: Str) -> Str ! Crypto {
-    crypto.hash(pwd)
+fn password_ok(stored: Str, pwd: Str) -> Bool {
+    match PasswordHash.parse(stored) {
+        Some(h) => h.verify(pwd)
+        None => false
+    }
 }
 
 // Public — part of the module's API
-pub fn login(email: Str, pwd: Str) -> Result[User, AuthError] ! DB, Crypto {
+pub fn login(email: Str, pwd: Str) -> Result[User, AuthError] ! DB {
     let user = find_user(email)?
-    let hashed = hash_password(pwd)
-    verify(user, hashed)
+    if !password_ok(user.password_hash, pwd) {
+        return Err(AuthError.BadCredentials)
+    }
+    Ok(user)
 }
 
 // Public type
@@ -1185,9 +1192,9 @@ pub type AuthError {
 }
 
 // Private type — implementation detail
-type HashedPassword {
-    value: Str
-    algorithm: Str
+type LoginAttempt {
+    email: Str
+    at: Int
 }
 ```
 

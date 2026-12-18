@@ -3511,7 +3511,7 @@ fn send_bytes(fd: Int, data: Bytes, *, flags: MsgFlags = MsgFlags.NONE) -> Resul
 
 Each member ships at v1; the set **blocks the v1 release**.
 
-**Random bytes are not a `libc` member.** A program that needs random bytes calls `rand.bytes(n)` (§4.4.7). `Rand` is the effect of random bytes, and a `with mock_rand(...)` handler makes the bytes fixed in a test. A `libc` wrapper for `getentropy` would be a second path to the same bytes, and a handler could not see it.
+**Random bytes are not a `libc` member.** A program that needs random bytes calls `rand.bytes(n)` (§4.4.7). `Rand` is the effect of random bytes, and a `with mock_rand(...)` handler makes the bytes fixed in a test. A `libc` wrapper for `getentropy` would be a second path to the same bytes, and a handler could not see it. For a key, a salt or a token, call `crypto.random_bytes(n)` (§4.4.12): it reads the operating system, and no handler replaces it.
 
 ```blink
 let entropy = rand.bytes(32)    // 32 CSPRNG bytes; mock_rand makes it fixed in a test
@@ -4391,17 +4391,24 @@ error[E1015]: inline modules are not supported
 
 All items (functions, types, constants, let bindings, traits) are **module-private by default**. The `pub` keyword makes an item visible to other modules.
 
-```blink
+```blink fragment
+import std.password.{PasswordHash}
+
 // Private — only this module can call it
-fn hash_password(pwd: Str) -> Str ! Crypto {
-    crypto.argon2(pwd)
+fn password_ok(stored: Str, pwd: Str) -> Bool {
+    match PasswordHash.parse(stored) {
+        Some(h) => h.verify(pwd)
+        None => false
+    }
 }
 
 // Public — importable by other modules
-pub fn login(email: Str, pwd: Str) -> Result[Session, AuthError] ! DB, Crypto {
+pub fn login(email: Str, pwd: Str) -> Result[Session, AuthError] ! DB, Crypto.Random {
     let user = find_user(email)?
-    let hashed = hash_password(pwd)
-    verify(user, hashed)
+    if !password_ok(user.password_hash, pwd) {
+        return Err(AuthError.BadCredentials)
+    }
+    Ok(new_session(user, crypto.random_bytes(32)))
 }
 
 // Public type — part of the module's API
@@ -4412,10 +4419,10 @@ pub type AuthError {
 }
 
 // Private type — implementation detail, invisible outside this file
-type PasswordHash {
-    value: Str
-    algorithm: Str
-    salt: Str
+type LoginAttempt {
+    email: Str
+    at: Int
+    ok: Bool
 }
 ```
 

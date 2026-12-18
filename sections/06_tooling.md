@@ -130,7 +130,7 @@ Total tokens consumed: ~2,320 instead of ~50,000. That is a **20x reduction** fo
 
 The first line of a `///` doc comment serves as the intent declaration — it captures *what* a function does and *why* it exists, in natural language:
 
-```blink
+```blink pending
 /// Validate user credentials against stored hash, returning the user on success
 fn verify_creds(email: Str, pwd: Str) -> Result[User, AuthError] ! DB {
     let user = db.query_one(t"SELECT * FROM users WHERE email = {email}")
@@ -138,7 +138,7 @@ fn verify_creds(email: Str, pwd: Str) -> Result[User, AuthError] ! DB {
     if user.locked {
         return Err(AuthError.Locked)
     }
-    if !crypto.verify(pwd, user.hash) {
+    if !user.hash.verify(pwd) {
         return Err(AuthError.BadCreds)
     }
     Ok(user)
@@ -376,12 +376,12 @@ The effect on the generate-compile-fix loop is dramatic. In Python, an AI reads 
 
 AI agents frequently generate multiple valid solutions to a problem. In current workflows, only one survives — the others are discarded, lost to the chat history. Blink's alternatives system preserves all valid implementations as first-class entities in the codebase.
 
-```blink
+```blink pending
 /// Validate user credentials against stored hash
 fn verify_creds(email: Str, pwd: Str) -> Result[User, AuthError] ! DB {
     let user = db.query_one(t"SELECT * FROM users WHERE email = {email}")
         ?? return Err(AuthError.NotFound)
-    if !crypto.verify(pwd, user.hash) {
+    if !user.hash.verify(pwd) {
         return Err(AuthError.BadCreds)
     }
     Ok(user)
@@ -400,7 +400,7 @@ fn verify_creds(email: Str, pwd: Str) -> Result[User, AuthError] ! DB, Cache {
             u
         }
     }
-    if !crypto.verify(pwd, user.hash) {
+    if !user.hash.verify(pwd) {
         return Err(AuthError.BadCreds)
     }
     Ok(user)
@@ -435,7 +435,7 @@ blink alt compare auth.verify_creds
                 CRED-ALT-001: ! DB, Cache (+Cache)
 
   Contract diff:
-    Both satisfy @ensures(result.is_ok => crypto.verify(pwd, result.unwrap().hash))
+    Both satisfy @ensures(result.is_ok => result.unwrap().hash.verify(pwd))
     CRED-ALT-001 does NOT satisfy: "always uses latest DB data" (stale cache)
 ```
 

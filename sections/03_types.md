@@ -1484,15 +1484,17 @@ A method marked *grows* in the table above can change `len` and move the storage
 
 Bytes implements: `Sized`, `Eq`, `Clone`, `Debug`, `IntoIterator[U8]`.
 
+`==` on two `Bytes`, and on two `Str`, is not constant-time: it can stop at the first byte that differs. To compare a secret, such as a token or a key, use `mac.equal(a, b)` (§3.2.3 *HMAC*).
+
 The `Debug` text of a `Bytes` is the `Bytes` row of *Container Debug Rendering* (§3.6.1): `Bytes.from_str("hi").debug()` is `Bytes(6869)`.
 
 **Why a separate type from `List[U8]`.** `Bytes` is the type for I/O, FFI, and crypto. `List[U8]` makes no contiguous-memory guarantee, so it cannot give FFI a `Ptr[U8]` view. (Panel vote: 5-0.)
 
-**Why Tier 1, not prelude.** `Bytes` is needed by core effects (`FS.Read`, `Net.Connect`, `Crypto.Hash`) but not every program does binary I/O. Tier 1 means it ships with the compiler and is version-locked. The API surface should remain minimal in Tier 1; richer operations (base64, compression) belong in higher tiers. (Panel vote: 5-0.)
+**Why Tier 1, not prelude.** `Bytes` is needed by core effects (`FS.Read`, `Net.Connect`, `Crypto.Random`) but not every program does binary I/O. Tier 1 means it ships with the compiler and is version-locked. The API surface should remain minimal in Tier 1; richer operations (base64, compression) belong in higher tiers. (Panel vote: 5-0.)
 
-##### Sha256 and Sha256State (`std.digest`)
+##### Sha256, Sha512 and Their Hashers (`std.digest`)
 
-`Sha256` is the SHA-256 digest of a byte sequence. It is always 32 bytes. `Sha256State` is a hasher that takes the input in parts. Both types are `opaque` (§2.12.2). The output is equal to SHA-256 as FIPS 180-4 defines it, and `to_hex` writes the same text that `sha256sum` prints. A digest is a pure function of its input: no function in this subsection has an effect row.
+`Sha256` is the SHA-256 digest of a byte sequence. It is always 32 bytes. `Sha256State` is a hasher that takes the input in parts. `Sha512` and `Sha512State` are the same for SHA-512, with 64 bytes. The four types are `opaque` (§2.12.2). The output is equal to SHA-256 and SHA-512 as FIPS 180-4 defines them, and `to_hex` writes the same text that `sha256sum` and `sha512sum` print. A digest is a pure function of its input: no function in this subsection has an effect row.
 
 ```blink
 import std.digest.{Sha256, Sha256State}
@@ -1517,7 +1519,18 @@ fn main() ! IO.Print {
 }
 ```
 
-The impls of `Digest` and `DigestWriter` are in the package that defines the types, so `to_hex`, `to_bytes`, `update` and `finish` need no trait import (§3.6 *Impl visibility*). `import std.digest` or the selective import above is enough.
+```blink pending
+import std.digest.{Sha512}
+
+fn main() ! IO.Print {
+    let d = Sha512.of(Bytes.from_str("abc"))
+    io.println(d.to_hex())
+    // ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+    io.println("{d.to_bytes().len()}")  // 64
+}
+```
+
+The impls of `Digest` and `DigestWriter[D]` are in the package that defines the types, so `to_hex`, `to_bytes`, `update` and `finish` need no trait import (§3.6 *Impl visibility*). `import std.digest` or the selective import above is enough.
 
 | Function | Signature | Notes |
 |----------|-----------|-------|
@@ -1527,7 +1540,28 @@ The impls of `Digest` and `DigestWriter` are in the package that defines the typ
 | `to_bytes` | `fn(self) -> Bytes` | A new 32-byte buffer (`Digest`) |
 | `Sha256State.new` | `fn() -> Sha256State` | A hasher that has read no input |
 | `update` | `fn(mut self, Bytes)` | Add bytes to the input (`DigestWriter`) |
-| `finish` | `fn(self) -> Sha256` | Digest of all input so far (`DigestWriter`) |
+| `finish` | `fn(self) -> Sha256` | Digest of all input so far (`DigestWriter[Sha256]`) |
+
+`Sha512.of`, `Sha512.from_hex` and `Sha512State.new` are the same for `Sha512`. `Sha512.from_hex` takes exactly 128 lower-case hex digits, `to_bytes` gives 64 bytes, and `finish` on a `Sha512State` gives a `Sha512`. The rules and laws below hold for `Sha512`, with 64 bytes and 128 digits in place of 32 and 64.
+
+`DigestWriter[D]` has a type parameter, the digest that `finish` gives. `Sha256State` implements `DigestWriter[Sha256]` and `Sha512State` implements `DigestWriter[Sha512]`; the MAC hashers of `std.mac` implement it too (§3.2.3 *HMAC*). So one generic function feeds each hasher:
+
+```blink pending
+import std.digest.{DigestWriter, Sha256, Sha256State, Sha512, Sha512State}
+
+fn feed_all[D, W: DigestWriter[D]](mut w: W, parts: List[Bytes]) -> D {
+    for p in parts { w.update(p) }
+    w.finish()
+}
+
+fn main() ! IO.Print {
+    let parts = [Bytes.from_str("a"), Bytes.from_str("bc")]
+    let d256: Sha256 = feed_all(Sha256State.new(), parts)
+    let d512: Sha512 = feed_all(Sha512State.new(), parts)
+    io.println("{d256 == Sha256.of(Bytes.from_str("abc"))}")    // true
+    io.println("{d512 == Sha512.of(Bytes.from_str("abc"))}")    // true
+}
+```
 
 The list of `Digest` methods is closed: it has no `len`, no `algorithm` and no `Display`. `Sha256.of`, `Sha256.from_hex` and `finish` are the only ways to make a `Sha256`; there is no `from_bytes`. Every `Sha256.<fn>` returns a `Sha256`, or an `Option[Sha256]`. `Sha256` implements `Eq`, `Clone` and `Debug`. It does not implement `Display`, `Hash` or `Ord`. `==` on a `Sha256` is not constant-time: use it only where timing does not matter.
 
@@ -1568,8 +1602,10 @@ fn copy_demo() ! IO.Print {
 | `import std.sha256` | E1200 | `import std.digest` |
 | a `Sha256` where `Bytes` is expected | type mismatch | `.to_bytes()` |
 | `h.update(x)` with `let h = Sha256State.new()` | E0610 | declare the hasher with `let mut` |
+| `crypto.hash(data)` | E0505 | `Sha256.of(data)` in `std.digest`; a digest needs no effect |
+| `Sha512.new()` | E0504 | `Sha512State.new()` makes a hasher; `Sha512.of(data)` hashes in one call |
 
-**Why one module with SHA-256 only.** The module is `std.digest`. There is no `std.crypto`, no `std.hash` and no algorithm named by a string, so a wrong algorithm name cannot compile. `Crypto.Hash` (§4.2) stays in the effect list; plain digests do not use it. (Panel vote: 6-0.)
+**Why one module with named algorithms.** The module is `std.digest`. There is no `std.crypto`, no `std.hash` and no algorithm named by a string, so a wrong algorithm name cannot compile. `Crypto.Hash` (§4.3) stays in the effect list with no operations; plain digests do not use it. (Panel vote: 6-0.) `Sha512` and `Sha512State` came later, for HMAC-SHA-512 and for protocols that name SHA-512. (Panel vote: 5-1; Minimalism dissented, for SHA-256 only.)
 
 **Why an opaque `Sha256` and not `Bytes`.** A `Bytes` value has any length and any content. A `Sha256` has 32 bytes by construction, so a signature that takes one needs no length check. A `Sha256` cannot be built from arbitrary bytes, so a function that returns one has computed it or parsed it. (Panel vote: 5-1; Minimalism dissented, for `Bytes`.)
 
@@ -1578,6 +1614,269 @@ fn copy_demo() ! IO.Print {
 **Why `Sha256.of`.** One call form for the one-shot case, type-scoped and without a trait or an import beyond the type. (Panel vote: 5-1; Minimalism voted for a free function and asked that the vote count for this form once the opaque type won. The type names `Sha256` and `Sha256State`: 6-0.)
 
 **Why `update` and `finish` are `DigestWriter` methods.** The panel did not vote on trait names. The names `Digest` and `DigestWriter` come from the PLT and DevOps proposals. See [SHA-256 in std rationale](../decisions/sha256-std.md).
+
+**Why `DigestWriter[D]`.** With the digest as a type parameter, `finish` gives `Sha256`, `Sha512` or a MAC tag, and one generic function serves each hasher. (Panel vote: 6-0.) See [crypto MAC and password hashing rationale](../decisions/crypto-mac-password.md).
+
+##### HMAC (`std.mac`)
+
+`std.mac` computes and checks message authentication codes: HMAC with SHA-256 or SHA-512, as RFC 2104 defines it. A tag proves that the sender of a message holds the key. `HmacKey`, `HmacSha256`, `HmacSha512`, `HmacSha256State` and `HmacSha512State` are `opaque` (§2.12.2). A MAC is a pure function of the key and the input; only `HmacKey.generate` has an effect.
+
+```blink pending
+import std.mac.{HmacKey, HmacSha256}
+
+fn sign(key: HmacKey, body: Bytes) -> Str {
+    HmacSha256.of(key, body).to_hex()
+}
+
+fn check_webhook(key: HmacKey, body: Bytes, header: Str) -> Bool {
+    match HmacSha256.from_hex(header) {
+        Some(got) => HmacSha256.of(key, body).verify(got)
+        None => false
+    }
+}
+
+fn main() ! IO.Print {
+    let key = HmacKey.from_bytes(Bytes.from_str("key"))
+    let body = Bytes.from_str("The quick brown fox jumps over the lazy dog")
+    io.println(sign(key, body))
+    // f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+    io.println("{check_webhook(key, body, sign(key, body))}")    // true
+    io.println("{check_webhook(key, body, "f7bc")}")             // false
+    io.println("{HmacSha256.of(key, body).debug()}")             // HmacSha256(..)
+}
+```
+
+To check a tag that comes in as text, parse it with `from_hex` or `from_bytes`, then call `verify`. This is the only form of the check.
+
+| Function | Signature | Notes |
+|----------|-----------|-------|
+| `HmacKey.from_bytes` | `fn(Bytes) -> HmacKey` | A key of any length, 0 included |
+| `HmacKey.generate` | `fn() -> HmacKey ! Crypto.Random` | 32 bytes from `crypto.random_bytes` (§4.4.12) |
+| `HmacSha256.of` | `fn(HmacKey, Bytes) -> HmacSha256` | Tag of the bytes under the key |
+| `HmacSha256.from_hex` | `fn(Str) -> Option[HmacSha256]` | Exactly 64 lower-case hex digits; else `None` |
+| `HmacSha256.from_bytes` | `fn(Bytes) -> Option[HmacSha256]` | Exactly 32 bytes; else `None` |
+| `verify` | `fn(self, HmacSha256) -> Bool` | `true` when the two tags are equal; constant-time |
+| `to_hex` | `fn(self) -> Str` | 64 lower-case hex digits (`Digest`) |
+| `to_bytes` | `fn(self) -> Bytes` | A new 32-byte buffer (`Digest`) |
+| `HmacSha256State.new` | `fn(HmacKey) -> HmacSha256State` | A hasher under the key that has read no input |
+| `update` | `fn(mut self, Bytes)` | Add bytes to the input (`DigestWriter[HmacSha256]`) |
+| `finish` | `fn(self) -> HmacSha256` | Tag of all input so far (`DigestWriter[HmacSha256]`) |
+| `mac.equal` | `fn(Bytes, Bytes) -> Bool` | `true` when the two buffers are equal; its time depends only on the two lengths |
+
+`HmacSha512`, `HmacSha512.of`, `HmacSha512.from_hex`, `HmacSha512.from_bytes` and `HmacSha512State` are the same with SHA-512: a tag has 64 bytes and 128 hex digits.
+
+`verify` reads every byte of both tags, so its time does not tell an attacker how many leading bytes match. A tag has no `Eq`, so `==` on two tags does not compile:
+
+```blink pending
+import std.mac.{HmacKey, HmacSha256}
+
+fn same(a: HmacSha256, b: HmacSha256) -> Bool {
+    a == b      // error[TypeError]
+}
+```
+
+```
+error[TypeError]: `==` needs `Eq`, and `HmacSha256` does not implement it
+ --> src/main.bl:4:5
+  |
+4 |     a == b
+  |     ^^^^^^
+  |
+  = help: compare a MAC with `.verify(other)`, which runs in constant time: `a.verify(b)`
+```
+
+`HmacKey` implements `Clone` and `Debug`; its `Debug` text is `HmacKey(..)`, so a log line does not show the key. It has no `Eq`, no `to_bytes` and no `Display`. The tags implement `Digest`, `Clone` and `Debug`, with `Debug` text `HmacSha256(..)` and `HmacSha512(..)`. A tag does not implement `Eq`, `Display`, `Hash` or `Ord`. `HmacSha256State` and `HmacSha512State` are values with the rules of `Sha256State`: `let s2 = s` makes a copy, and `finish` does not consume the hasher.
+
+A `Bytes` where an `HmacKey` is expected is a type mismatch: `HmacSha256.of(Bytes.from_str("k"), body)` does not compile, and the help is `HmacKey.from_bytes(b)`.
+
+`HmacKey` is the only key type of std in v1, and it is the only type with a `generate`. A key type of std gets a `generate` only by its own line in this spec. No trait gives one to a user type.
+
+`mac.equal` is for secrets that are not tags, such as a session token or an API key:
+
+```blink pending
+import std.mac
+
+fn token_ok(stored: Bytes, sent: Bytes) -> Bool {
+    mac.equal(stored, sent)
+}
+
+fn main() ! IO.Print {
+    let t = Bytes.from_str("s3cr3t")
+    io.println("{token_ok(t, Bytes.from_str("s3cr3t"))}")    // true
+    io.println("{token_ok(t, Bytes.from_str("s3cr3"))}")     // false
+    io.println("{mac.equal(Bytes.new(), Bytes.new())}")      // true
+}
+```
+
+When the lengths differ, `mac.equal` gives `false`. Its time can tell the two lengths, but not the content.
+
+**Laws.** For every `k: HmacKey`, every tag `t: HmacSha256`, and all `a: Bytes` and `b: Bytes`:
+
+- `HmacSha256.of(k, a)` is HMAC-SHA-256 of `a` under the bytes of `k`, as RFC 2104 defines it; the test cases of RFC 4231 hold
+- `t.to_bytes().len() == 32`
+- `HmacSha256.from_hex(t.to_hex())` gives `Some(x)`, and `x.verify(t)` is `true`
+- `HmacSha256.from_bytes(t.to_bytes())` gives `Some(x)`, and `x.verify(t)` is `true`
+- `t.verify(t)` is `true`
+- `HmacSha256State.new(k)`, then `update(a)`, then `update(b)`, then `finish()`, gives a tag `x` with `x.verify(HmacSha256.of(k, a.concat(b)))`
+
+The same laws hold for `HmacSha512`, with 64 bytes and RFC 4231 for SHA-512.
+
+**Tag text compare (`MacTagCompare`, W0311).** A tag compared as text skips `verify`, and so loses the constant-time check. W0311 fires on such a compare:
+
+```blink pending
+import std.mac.{HmacKey, HmacSha256}
+
+fn check_webhook(key: HmacKey, body: Bytes, header: Str) -> Bool {
+    let expected = HmacSha256.of(key, body).to_hex()
+    expected == header      // warning[MacTagCompare]
+}
+```
+
+```
+warning[MacTagCompare]: a MAC tag compared with `==` as text
+ --> src/main.bl:5:5
+  |
+5 |     expected == header
+  |     ^^^^^^^^^^^^^^^^^^ `==` can stop at the first byte that differs, and the time it takes tells an attacker how much of a forged tag is correct
+  |
+  = help: parse the header and use `verify`: `HmacSha256.from_hex(header)`, then `HmacSha256.of(key, body).verify(got)`
+```
+
+The warning sees only these forms, in one function body:
+
+- An operand of `==` or `!=` is a call `t.to_hex()` or `t.to_bytes()`, with `t` an `HmacSha256` or an `HmacSha512`. Parentheses around the call do not change this.
+- An operand of `==` or `!=` is a name that an immutable `let` binds directly to such a call, as `expected` above.
+
+It does not follow the value through other forms. None of these warns:
+
+```blink pending
+import std.mac.{HmacKey, HmacSha256}
+
+fn hex_of(key: HmacKey, body: Bytes) -> Str {
+    HmacSha256.of(key, body).to_hex()
+}
+
+fn not_caught(key: HmacKey, body: Bytes, header: Str) -> Bool {
+    let t = HmacSha256.of(key, body)
+    let a = t.to_hex()
+    let b = a                               // a copy of a marked name is not marked
+    let d = t.to_hex().to_lower()           // a further method call is not marked
+    let e = if header.len() > 0 { t.to_hex() } else { "" }    // an if or match is not marked
+    b == header || d == header || e == header || hex_of(key, body) == header
+}
+```
+
+A name that `let mut` binds is not marked, and a later `let` of the same name binds a new, unmarked name. A value that goes through a call or a return, a field, a collection, a closure body or a pattern of a `match` arm is not marked. So the absence of the warning does not prove a compare safe; the safe form is `verify`. `@allow(MacTagCompare)` on the function silences W0311, as does `W0311 = "off"` under `[lints]` (§4.16.8).
+
+**Help texts.** The codes are the existing ones.
+
+| Wrote | Code | Help |
+|-------|------|------|
+| `a == b` on two `HmacSha256` | E0300 | compare a MAC with `.verify(other)`, which runs in constant time |
+| `a.ct_eq(b)` on two `Bytes` | E0505 | `mac.equal(a, b)` |
+| `import std.hmac` | E1200 | `import std.mac` |
+| `import std.digest.{HmacSha256}` | E1023 | `import std.mac.{HmacSha256}` |
+| a `Bytes` where an `HmacKey` is expected | type mismatch | `HmacKey.from_bytes(b)` |
+
+**Why `verify` and no `Eq` on a tag.** With no `Eq`, the short form `a == b` cannot compile, and the error names the constant-time form. (Panel vote: 6-0.) The help text: 5-1; Minimalism dissented. There is no `verify_hex`: `from_hex` and then `verify` is one form for each input, text or bytes. (Panel vote: 5-1; Web/Scripting dissented, for a one-call check of a header.)
+
+**Why W0311.** A tag that goes out as text is often checked as text, and the type rule does not see a compare of two `Str` values. The warning catches the direct forms. Its scope is small so that it is exact: it has no false positive, and the spec lists what it does not catch. (Panel vote: 5-1; Minimalism dissented, for no warning.)
+
+**Why an opaque `HmacKey`.** A key is not a `Bytes`, so a key and a message cannot change places in a call, and a key does not show in a log. (Panel vote: 6-0.) `HmacKey.generate`: 5-1; Minimalism dissented, for `HmacKey.from_bytes(crypto.random_bytes(32))` only.
+
+**Why `std.mac`.** The module holds the MAC types and `mac.equal`, and no other crypto. (Panel vote: 6-0.) The hashers: 5-1; HMAC-SHA-512: 5-1. `mac.equal`: 6-0. See [crypto MAC and password hashing rationale](../decisions/crypto-mac-password.md).
+
+##### Password Hashes (`std.password`)
+
+`std.password` stores and checks passwords with Argon2id, as RFC 9106 defines it. `PasswordHash` is `opaque` (§2.12.2). Its text form is a PHC string, the format that other stacks store and read.
+
+```blink pending
+import std.password.{PasswordHash}
+
+fn register(pwd: Str) -> Str ! Crypto.Random {
+    PasswordHash.new(pwd).to_str()      // store this text
+}
+
+fn login(stored: Str, pwd: Str) -> Bool {
+    match PasswordHash.parse(stored) {
+        Some(h) => h.verify(pwd)
+        None => false
+    }
+}
+
+fn main() ! IO.Print, Crypto.Random {
+    let stored = register("hunter2")
+    io.println("{login(stored, "hunter2")}")    // true
+    io.println("{login(stored, "hunter3")}")    // false
+    io.println("{login("not a hash", "hunter2")}")    // false
+    io.println("{PasswordHash.parse(stored).unwrap().debug()}")    // PasswordHash(..)
+}
+```
+
+| Function | Signature | Notes |
+|----------|-----------|-------|
+| `PasswordHash.new` | `fn(Str) -> PasswordHash ! Crypto.Random` | Hash of the password with a new salt |
+| `PasswordHash.parse` | `fn(Str) -> Option[PasswordHash]` | A stored PHC string; else `None` |
+| `to_str` | `fn(self) -> Str` | The PHC string to store |
+| `verify` | `fn(self, Str) -> Bool` | `true` when the password made this hash |
+
+`PasswordHash.new` takes a 16-byte salt from `crypto.random_bytes` (§4.4.12) and makes a 32-byte hash with `m=19456` (KiB), `t=2` and `p=1`. Two calls with the same password give two different strings. `to_str` gives the form `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`, with the salt and the hash in base64 with no `=` padding. `verify` is pure. It uses the parameters and the salt in the hash, and it compares the result in constant time.
+
+`parse` accepts each canonical `argon2id` PHC string with `v=19` and with parameters in the ranges of RFC 9106, with three limits: `m` is at most `262144` (256 MiB), `t` is at most `16` and `p` is at most `16`. The limits stop a stored string from making `verify` use a very large amount of memory or time. So a hash that another stack made verifies, also with other parameters:
+
+```blink pending
+import std.password.{PasswordHash}
+
+test "a stored hash from another stack verifies" {
+    let s = "$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$nUxirfVK2I/vOT6f2ly2wSgjwZ1oqwTLCmrcpDyjicA"
+    match PasswordHash.parse(s) {
+        Some(h) => {
+            assert(h.verify("hunter2"))
+            assert(!h.verify("Hunter2"))
+            assert_eq(h.to_str(), s)
+        }
+        None => assert(false)
+    }
+}
+
+test "other algorithms and forms do not parse" {
+    assert(PasswordHash.parse("$argon2i$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$nUxirfVK2I/vOT6f2ly2wSgjwZ1oqwTLCmrcpDyjicA").is_none())
+    assert(PasswordHash.parse("$2b$12$abcdefghijklmnopqrstuu5Wb0rG2I0Kp7hW4n9nJ1b7HqL3Qy2e").is_none())
+    assert(PasswordHash.parse("$argon2id$v=16$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$nUxirfVK2I/vOT6f2ly2wSgjwZ1oqwTLCmrcpDyjicA").is_none())
+    assert(PasswordHash.parse("").is_none())
+    assert(PasswordHash.parse("$argon2id$v=19$m=262145,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$nUxirfVK2I/vOT6f2ly2wSgjwZ1oqwTLCmrcpDyjicA").is_none())
+}
+```
+
+`parse` gives `None` for another algorithm (`argon2i`, `argon2d`, bcrypt, scrypt), for another version, for a `keyid` or `data` field, for parameters out of range or above the limits, and for a string that is not canonical: padding, an upper-case name, or parameters in another order.
+
+`PasswordHash` implements `Clone` and `Debug`; its `Debug` text is `PasswordHash(..)`. It does not implement `Eq`, `Display`, `Hash` or `Ord`. To check a password, call `verify`; two hashes of one password are not equal.
+
+There is no way to choose the parameters of a new hash, and there is no `needs_rehash`. A later version of std can raise the parameters of `new`. A stored hash with the old parameters still verifies, because `verify` reads them from the string.
+
+Each call of `new` or `verify` with the parameters of `new` uses 19 MiB of work memory and frees it before it returns. `std.password` needs no system library: a program that imports it builds with no extra package.
+
+**Laws.** For every `pwd: Str`, every `h: PasswordHash` and every `s: Str` that `parse` accepts:
+
+- `PasswordHash.parse(h.to_str())` gives `Some(x)` with `x.to_str() == h.to_str()`
+- `PasswordHash.parse(s)` gives `Some(x)` with `x.to_str() == s`
+- `PasswordHash.new(pwd).verify(pwd)` is `true`
+- The hash in `h.to_str()` equals Argon2id of RFC 9106 for the password, the salt and the parameters in the string
+
+**Help texts.** The codes are the existing ones.
+
+| Wrote | Code | Help |
+|-------|------|------|
+| `a == b` on two `PasswordHash` | E0300 | check a password with `h.verify(pwd)`; two hashes of one password differ |
+| `crypto.argon2(pwd)` | E0505 | `PasswordHash.new(pwd)` in `std.password` |
+| `crypto.verify(pwd, stored)` | E0505 | `PasswordHash.parse(stored)`, then `h.verify(pwd)` |
+| `import std.argon2` | E1200 | `import std.password` |
+
+**Why Argon2id with these parameters.** Argon2id is the first choice of RFC 9106, and `m=19456`, `t=2`, `p=1` is the minimum that OWASP gives for it. (Panel vote: 5-0; PLT cast no vote on the algorithm.) The salt from `Crypto.Random`: 6-0. The opaque `PasswordHash` with no `Eq`: 6-0.
+
+**Why `parse` returns `Option`.** A stored string is checked once, at the boundary, and `None` has one meaning: this is not a hash that std can verify. (Panel vote: 5-1; DevOps dissented, for a `Result` with a reason.)
+
+**Why no parameter choice and no `needs_rehash`.** One call form makes a hash, so code cannot choose weak parameters. (Panel vote: 6-0.) `needs_rehash`: 5-1; Web/Scripting dissented, for a way to find old hashes. No system library: 6-0; the work memory: 5-1. See [crypto MAC and password hashing rationale](../decisions/crypto-mac-password.md).
 
 ##### Numeric Extensions
 

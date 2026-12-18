@@ -122,7 +122,7 @@ In a fn type the help says the same thing: `let f: fn(Ptr[U8]) -> Int ! () = c_s
 
 Effects are declared as hierarchical trees. A parent effect grants all of its children. Children are independent capabilities that can be granted individually.
 
-```blink
+```blink fragment
 effect FS {
     effect Read       // read file contents, list directories, read file metadata
     effect Write      // create files, write contents, rename
@@ -170,10 +170,13 @@ effect Time {          // the types and the operations are in §3.2.3
 effect Rand           // generate random numbers (leaf effect, operations in §4.4.7)
 
 effect Crypto {
-    effect Hash       // hash functions (SHA, BLAKE, etc.); a plain digest is a pure function in std.digest and needs no effect
-    effect Sign       // digital signatures
-    effect Encrypt    // symmetric/asymmetric encryption
-    effect Decrypt    // decryption
+    effect Hash       // no operations in v1; a digest is a pure function in std.digest and needs no effect
+    effect Sign       // no operations in v1
+    effect Encrypt    // no operations in v1
+    effect Decrypt    // no operations in v1
+    effect Random {   // random bytes from the operating system; only the root handler (§4.4.12)
+        fn random_bytes(n: Int) -> Bytes
+    }
 }
 
 effect Process {
@@ -359,14 +362,14 @@ A flat list of 30+ effects is unusable. Hierarchy provides two things: (1) group
 
 Declaring an effect in a function signature brings a **handle** into scope. The handle is the only way to access the effect's operations. There are no free functions for IO, no global `print` -- only `io.print(...)`, available when the function declares `! IO.Print` or `! IO`.
 
-```blink
-fn example() ! IO.Print, FS.Read, DB.Read, Net.Connect, Crypto.Hash {
+```blink pending
+fn example() ! IO.Print, FS.Read, DB.Read, Net.Connect, Crypto.Random {
     io.print("Starting...")          // IO.Print handle (no newline)
     io.println("Done!")              // IO.Print handle (with newline)
     let data = fs.read("input.txt")? // FS.Read handle
     let rows = db.query(t"SELECT *..")? // DB.Read handle — t"..." builds a Template[DB]
     let resp = net.get(url)?          // Net.Connect handle
-    let hash = crypto.hash(data)     // Crypto.Hash handle
+    let salt = crypto.random_bytes(16) // Crypto.Random handle
 }
 ```
 
@@ -521,7 +524,7 @@ fn main() ! IO {
 | `Env` / `Env.*` | `env` | `env.args()`, `env.var(...)`, `env.vars()`, `env.cwd()`, `env.pid()`, `env.set_var(...)`, `env.remove_var(...)`, `env.exit(...)` (§4.4.3) |
 | `Time` / `Time.*` | `time` | `time.read() -> Instant` (wall clock), `time.monotonic() -> Monotonic`, `time.sleep(Duration)` (§3.2.3) |
 | `Rand` | `rand` | `rand.int(Range[Int])`, `rand.float()`, `rand.bytes(Int)` (§4.4.7) |
-| `Crypto` / `Crypto.*` | `crypto` | `crypto.hash(...)`, `crypto.sign(...)`, `crypto.encrypt(...)`, `crypto.decrypt(...)`; a plain SHA-256 digest is the pure `Sha256.of` in `std.digest` and needs no effect |
+| `Crypto` / `Crypto.*` | `crypto` | `crypto.random_bytes(Int)` (§4.4.12). `Crypto.Hash`, `Crypto.Sign`, `Crypto.Encrypt` and `Crypto.Decrypt` have no operations in v1. A digest is the pure `Sha256.of` or `Sha512.of` in `std.digest`, a MAC is in `std.mac` and a password hash is in `std.password` (§3.2.3); none of them needs an effect |
 | `Process` / `Process.*` | `process` | `process.run(...)`, `process.spawn(...)`, `process.wait(...)`, `process.signal(...)`, `process.exec(...)`, `process.can_limit(...)` (§4.4.8) |
 
 `State` and `Async` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
@@ -2170,7 +2173,7 @@ A failed check panics with `Rand handler contract violated`, then the operation,
 - No two threads share a stream.
 - After a process fork, the child does not repeat the stream of the parent.
 
-The spec names no algorithm. The default handler is suitable for secret material such as keys and tokens. An installed `with` handler replaces it, so code that makes secrets must not run under a handler it does not trust.
+The spec names no algorithm. The default handler is suitable for secret material such as keys and tokens. An installed `with` handler replaces it, so code that makes secrets must not run under a handler it does not trust. No handler replaces `crypto.random_bytes` (§4.4.12), so std makes its keys and salts with it, not with `Rand`.
 
 **Seeding is a handler concern.** `Rand` has no seed, reseed or fork operation. To get a deterministic stream, install a handler, for example `with mock_rand(seed).as_handler() { ... }` in a test (§8.10.4). The stdlib has no production seeded handler.
 
@@ -3794,6 +3797,66 @@ import std.term.{terminal_width}
 fn w() -> Int ! IO.Print { terminal_width() }
 ```
 
+#### 4.4.12 Crypto.Random Operations
+
+`Crypto.Random` gives random bytes from the operating system. It is the source for keys, salts and tokens. It is a sub-effect of `Crypto` (§4.3) with one operation, `random_bytes`:
+
+```blink pending
+fn new_api_token() -> Bytes ! Crypto.Random {
+    crypto.random_bytes(32)
+}
+
+fn main() ! IO.Print {
+    let t = new_api_token()
+    io.println("{t.len()}")             // 32
+    io.println("{crypto.random_bytes(0).len()}")   // 0
+}
+```
+
+- `crypto.random_bytes(n)` returns `n` bytes. Each call reads the entropy source of the operating system again. The spec names no system call and no algorithm.
+- `n == 0` gives an empty `Bytes`. `n < 0` panics with `crypto.random_bytes: negative length -1`, as `rand.bytes` does (§4.4.7).
+- When the entropy source is not ready yet, for example early in a boot, the call waits for it. When the source fails, for example because a sandbox denies it, the call panics with `crypto.random_bytes: the OS entropy source failed: ` and the text of the host. The call never returns bytes from another source.
+
+**Only the root handler.** `main` (§4.6) and each test block (§2.20) hold `Crypto.Random`, and the root handler answers each call. No `with` replaces it, in a test too. A handler with a clause for `random_bytes` is `EffectNotHandleable` (E0545, §4.16.1), in every module and in a test block. One E0545 is at each such clause. A `handler Crypto { ... }` with no `random_bytes` clause is legal; its calls of `crypto.random_bytes` reach the root handler (§4.7.1 *Completeness and auto-delegation*).
+
+```blink pending
+fn fixed_token() -> Bytes ! Crypto.Random {
+    with handler Crypto {
+        fn random_bytes(n: Int) -> Bytes { Bytes.zeroed(n) }   // error[EffectNotHandleable]
+    } {
+        crypto.random_bytes(32)
+    }
+}
+```
+
+```
+error[EffectNotHandleable]: `Crypto.Random` has only the root handler
+ --> src/main.bl:3:9
+  |
+3 |         fn random_bytes(n: Int) -> Bytes { Bytes.zeroed(n) }
+  |         ^^^^^^^^^^^^^^^ a clause for `random_bytes` would replace the entropy source of the operating system
+  |
+  = note: `crypto.random_bytes` reads the entropy source of the operating system in `main` and in tests (§4.4.12)
+  = help: a test that needs fixed bytes passes them in, for example `HmacKey.from_bytes(b)` (§3.2.3 *HMAC*) or `PasswordHash.parse(s)` (§3.2.3 *Password Hashes*)
+```
+
+A test of code that makes a secret does not fix the secret. It checks what the secret does:
+
+```blink pending
+import std.mac.{HmacKey, HmacSha256}
+
+test "a tag verifies under its own key" {
+    let key = HmacKey.generate()
+    let body = Bytes.from_str("payload")
+    let tag = HmacSha256.of(key, body)
+    assert(tag.verify(HmacSha256.of(key, body)))
+}
+```
+
+**Why only the root handler.** With one handler, `! Crypto.Random` in a row always means entropy from the operating system. A row that names it is a site that a reviewer can find with grep, and no `with` above the site can make its bytes weak. Tests use the explicit-input forms: `HmacKey.from_bytes` takes a key, and `PasswordHash.parse` takes a stored hash. (Panel vote: 6-0.)
+
+**Why not `Rand`.** A `with` can replace the `Rand` handler: `mock_rand` and a seeded handler give a stream that is known (§8.10.4). So `HmacKey.from_bytes(rand.bytes(32))` compiles, and under such a handler it makes a weak key. Each key type of std has a `generate` that reads `Crypto.Random`, so the shortest form is also the safe form (§3.2.3 *HMAC*). See [crypto MAC and password hashing rationale](../decisions/crypto-mac-password.md).
+
 ---
 
 ### 4.5 Effect Composition Rules
@@ -3875,7 +3938,7 @@ This is the one normative statement of these rules. §9.1 (*The Effect Row*, *`@
 
 ### 4.6 Effects on `main`
 
-`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State` and `Async`, and those are the capabilities `main` holds. `main` also holds `State` and `Async`, which have no handler (§4.16.1, §4.13). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below).
+`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State` and `Async`, and those are the capabilities `main` holds. `main` also holds `State` and `Async`, which have no handler (§4.16.1, §4.13). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below). For `Crypto.Random` the root handler is the only handler (§4.4.12).
 
 **A root holds the effects that the runtime installs a handler for, plus `State` and `Async`.** `main` is a root. A test block (§2.20) is the other root. A test block holds every built-in effect that `main`'s root holds, plus `State` and `Async`, so a test needs no `with` and no effect row for a built-in effect. The runner's seeded `Rand` handler (§8.10.4) is the root `Rand` handler of a test. A `with` in the body of `main` or of a test overrides a root handler for the calls in its block.
 
@@ -7094,7 +7157,7 @@ pub fn next_id() -> Int ! State {    // public: `State` is declared
 
 `State` is not like the other effects:
 
-- **No operations and no handler.** `State` has no handle and no operations. A `handler State { ... }`, or a `with` that names `State`, is `EffectNotHandleable` (E0545). Nothing discharges `State`: it stays in the row of every caller up to the root. E0545 covers each built-in effect that has no operations: `State`, and `Async` in v1 (§4.13 *`Async` has no handler*). The message names the effect that the program wrote, and the reason fits that effect. A user-declared effect with no operations is a label (§4.16.5), and E0545 does not apply to it.
+- **No operations and no handler.** `State` has no handle and no operations. A `handler State { ... }`, or a `with` that names `State`, is `EffectNotHandleable` (E0545). Nothing discharges `State`: it stays in the row of every caller up to the root. E0545 covers each built-in effect that has no operations: `State`, and `Async` in v1 (§4.13 *`Async` has no handler*). It also covers a handler clause for `random_bytes`, because `Crypto.Random` has only the root handler (§4.4.12). The message names the effect that the program wrote, and the reason fits that effect. A user-declared effect with no operations is a label (§4.16.5), and E0545 does not apply to it.
 - **The roots hold it.** `main` (§4.6) and each test block (§2.20) hold `State`. `UnhandledEffect` (E0539) never fires for `State`.
 - **Not a capability.** Module capability budgets (§4.8, §4.9) ignore `State`. Module state stays inside its module and does not cross a trust boundary, so a package that declares `capabilities = []` can still use module-level `let mut`.
 - **No run-time cost.** `State` changes no generated code (§4.16.9).
