@@ -1,0 +1,149 @@
+// assert_eq, assert_ne and assert_matches show a failed value by its debug text and need
+// `Debug` on the compared type (sections/03_types.md §3.6.1, "Debug vs Display" and
+// "Container Debug Rendering"). A type with no Debug is refused at the call.
+
+import compile_test_helpers.{compile_and_run, compile_and_capture, expect_error, expect_contains, count_of}
+
+fn failure_of(decls: Str, body: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let src = "{decls}fn main() \{\n{body}}\n"
+    let r = compile_and_run(src, "{tag}_{env.pid()}")
+    assert_eq(r.exit_code, 101, "exit {r.exit_code}: {r.out}{r.err_out}")
+    r.err_out
+}
+
+fn refusal_of(decls: Str, body: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_and_capture("{decls}fn main() \{\n{body}}\n", "{tag}_{env.pid()}")
+}
+
+test "a failed assert_eq on a Result of a list shows Ok and Err with their payloads" {
+    let body = "    let a: Result[List[Int], Str] = Ok([1, 2])\n    let b: Result[List[Int], Str] = Err(\"x\")\n    assert_eq(a, b)\n"
+    assert_eq(failure_of("", body, "assert_dbg_result"), "ASSERT_EQ FAILED: Ok([1, 2]) != Err(\"x\") (line 4)\n")
+    let same_arm = "    let a: Result[List[Int], Str] = Ok([1, 2])\n    let b: Result[List[Int], Str] = Ok([1, 3])\n    assert_eq(a, b)\n"
+    assert_eq(failure_of("", same_arm, "assert_dbg_result_arm"), "ASSERT_EQ FAILED: Ok([1, 2]) != Ok([1, 3]) (line 4)\n")
+}
+
+test "assert_eq on a unit value passes and a unit in a tuple shows as ()" {
+    let ok = "    let u = ()\n    assert_eq(u, ())\n    assert_ne((1, ()), (2, ()))\n    io.println(u.debug())\n"
+    let r = compile_and_run("fn main() ! IO \{\n{ok}}\n", "assert_dbg_unit_ok_{env.pid()}")
+    assert_eq(r.exit_code, 0, "exit {r.exit_code}: {r.out}{r.err_out}")
+    assert_eq(r.out, "()\n")
+    let body = "    assert_eq((1, ()), (2, ()))\n"
+    assert_eq(failure_of("", body, "assert_dbg_tuple_unit"), "ASSERT_EQ FAILED: (1, ()) != (2, ()) (line 2)\n")
+}
+
+test "a type with neither Eq nor Debug has one fix that derives both" {
+    let out = refusal_of("type Bare \{ x: Int }\n\n", "    assert_eq(Bare \{ x: 1 }, Bare \{ x: 1 })\n", "assert_dbg_both_fix")
+    expect_error(out, "E0306", "both missing")
+    expect_contains(out, "add `@derive(Eq, Debug)` to `type Bare`", "one fix for both")
+    let listed = "@derive(Clone)\ntype Bare \{ x: Int }\n\n"
+    let out2 = refusal_of(listed, "    assert_eq(Bare \{ x: 1 }, Bare \{ x: 1 })\n", "assert_dbg_both_fix_list")
+    expect_contains(out2, "add `Eq, Debug` to the `@derive` of `type Bare`", "added to the list")
+}
+
+test "a failed assert_eq on a Str shows it quoted and escaped" {
+    let body = "    assert_eq(\"a\\\"b\", \"c\")\n"
+    assert_eq(failure_of("", body, "assert_dbg_str"), "ASSERT_EQ FAILED: \"a\\\"b\" != \"c\" (line 2)\n")
+}
+
+test "a failed assert_eq on sets shows the elements ordered by their debug text" {
+    let body = "    let mut a: Set[Int] = Set()\n    a.insert(1)\n    a.insert(10)\n    a.insert(2)\n    let mut b: Set[Int] = Set()\n    b.insert(2)\n    b.insert(1)\n    assert_eq(a, b)\n"
+    assert_eq(failure_of("", body, "assert_dbg_set"), "ASSERT_EQ FAILED: \{1, 10, 2} != \{1, 2} (line 9)\n")
+}
+
+test "two equal sets built in a different order show the same text" {
+    let body = "    let mut a: Set[Int] = Set()\n    a.insert(3)\n    a.insert(1)\n    a.insert(2)\n    let mut b: Set[Int] = Set()\n    b.insert(2)\n    b.insert(3)\n    b.insert(1)\n    println(a.debug())\n    println(b.debug())\n    assert(a.debug() == b.debug())\n    let e: Set[Str] = Set()\n    println(e.debug())\n"
+    let r = compile_and_run("import std.io\nfn main() ! IO \{\n{body.replace("println(", "io.println(")}}\n", "assert_dbg_set_same_{env.pid()}")
+    assert_eq(r.exit_code, 0, "exit {r.exit_code}: {r.out}{r.err_out}")
+    assert_eq(r.out, "\{1, 2, 3}\n\{1, 2, 3}\n\{}\n")
+}
+
+test "a written Debug impl is used in the failure text" {
+    let decls = "type P \{ v: Int }\n\nimpl Eq for P \{\n    fn eq(self, o: P) -> Bool \{ self.v == o.v }\n}\n\nimpl Debug for P \{\n    fn debug(self) -> Str \{ \"P#\{self.v}\" }\n}\n\n"
+    assert_eq(failure_of(decls, "    assert_eq(P \{ v: 1 }, P \{ v: 2 })\n", "assert_dbg_written"), "ASSERT_EQ FAILED: P#1 != P#2 (line 12)\n")
+}
+
+test "a failed assert_matches shows the value by its debug text" {
+    let body = "    let r: Result[Int, Str] = Err(\"x\")\n    assert_matches(r, Ok(_))\n"
+    let err = failure_of("", body, "assert_dbg_matches")
+    expect_contains(err, "Err(\"x\")", "assert_matches shows the Err arm with its payload")
+}
+
+fn eq_only() -> Str {
+    "@derive(Eq)\ntype Q \{ x: Int }\n\n"
+}
+
+test "a type with Eq and no Debug is refused at assert_eq with a note naming it" {
+    let out = refusal_of(eq_only(), "    assert_eq(Q \{ x: 1 }, Q \{ x: 2 })\n", "assert_dbg_eq_only")
+    expect_error(out, "E0306", "Eq-only struct")
+    expect_contains(out, "`Q` does not implement `Debug`", "message names Debug")
+    expect_contains(out, "@derive(Debug)", "help derives Debug")
+    assert_eq(count_of(out, "\"severity\":\"error\""), 1, out)
+}
+
+test "a type with neither Eq nor Debug gets one diagnostic naming both traits" {
+    let out = refusal_of("type N \{ x: Int }\n\n", "    assert_eq(N \{ x: 1 }, N \{ x: 2 })\n", "assert_dbg_neither")
+    expect_error(out, "E0306", "neither struct")
+    expect_contains(out, "`Eq`", "names Eq")
+    expect_contains(out, "`Debug`", "names Debug")
+    assert_eq(count_of(out, "\"severity\":\"error\""), 1, out)
+}
+
+test "a type with Debug and no Eq is refused once, naming Eq only" {
+    let out = refusal_of("@derive(Debug)\ntype D \{ x: Int }\n\n", "    assert_eq(D \{ x: 1 }, D \{ x: 2 })\n", "assert_dbg_debug_only")
+    expect_error(out, "E0306", "Debug-only struct")
+    assert_eq(count_of(out, "\"severity\":\"error\""), 1, out)
+    assert_eq(count_of(out, "does not implement `Debug`"), 0, out)
+}
+
+test "assert_ne and assert_matches need Debug as well" {
+    let ne = refusal_of(eq_only(), "    assert_ne(Q \{ x: 1 }, Q \{ x: 1 })\n", "assert_dbg_ne")
+    expect_error(ne, "E0306", "assert_ne")
+    let m = refusal_of("type M \{ x: Int }\n\n", "    assert_matches(M \{ x: 1 }, M \{ x: _ })\n", "assert_dbg_matches_bound")
+    expect_error(m, "E0306", "assert_matches")
+}
+
+test "a type argument without Debug is named as the innermost type" {
+    let decls = "@derive(Eq)\ntype Q \{ x: Int }\n\n"
+    let body = "    let a: List[Q] = [Q \{ x: 1 }]\n    assert_eq(a, a)\n"
+    let out = refusal_of(decls, body, "assert_dbg_inner")
+    expect_error(out, "E0306", "list of Eq-only")
+    expect_contains(out, "`Q`", "names the inner type")
+    expect_contains(out, "@derive(Debug)", "fix at the inner type")
+}
+
+test "a Map with a container key is refused with the key rule" {
+    let body = "    let mut m: Map[List[Int], Int] = Map()\n    m.insert([1], 1)\n    assert_eq(m, m)\n"
+    let out = refusal_of("", body, "assert_dbg_map_key")
+    expect_error(out, "E0306", "container key")
+    expect_contains(out, "Map key", "key rule in the note")
+}
+
+test "a generic helper bound by Eq alone cannot call assert_eq" {
+    let decls = "fn same[T: Eq](a: T, b: T) \{\n    assert_eq(a, b)\n}\n\n"
+    let out = refusal_of(decls, "    same(1, 1)\n", "assert_dbg_generic")
+    expect_error(out, "E0306", "type parameter without Debug")
+    let ok = "fn same[T: Eq + Debug](a: T, b: T) \{\n    assert_eq(a, b)\n}\n\n"
+    let fine = compile_and_run("{ok}fn main() \{\n    same(1, 1)\n}\n", "assert_dbg_generic_ok_{env.pid()}")
+    assert_eq(fine.exit_code, 0, "{fine.out}{fine.err_out}")
+}
+
+test "an assertion on a type whose debug text is not built is a check error, not a build stop" {
+    for body in [
+        "    let o: Option[Never] = None\n    assert_eq(o, o)\n",
+        "    let t: (Int, Never) = (1, panic(\"x\"))\n    assert_eq(t, t)\n",
+        "    let l: List[Never] = []\n    assert_eq(l, l)\n",
+        "    let o: Option[Never] = None\n    assert_matches(o, None)\n",
+        "    let m: Map[Str, Never] = Map()\n    assert_eq(m, m)\n",
+        "    let o: Option[Option[Never]] = None\n    assert_eq(o, o)\n",
+    ] {
+        let out = refusal_of("", body, "assert_dbg_unbuilt_{env.pid()}")
+        expect_error(out, "TypeError", body)
+        assert(!out.contains("AssertSideNoDebug"), out)
+    }
+}
+
+test "a failed assert_eq on two Errno shows both codes" {
+    let decls = "import std.errno.\{Errno}\n\n"
+    let body = "    assert_eq(Errno.Errno(2), Errno.Errno(3))\n"
+    assert_eq(failure_of(decls, body, "assert_dbg_errno"), "ASSERT_EQ FAILED: Errno(2) != Errno(3) (line 4)\n")
+}

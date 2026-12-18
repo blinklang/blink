@@ -1443,7 +1443,8 @@ fn load(path: Str) -> Result[Config, FsError] ! FS.Read {
 
 **The error type: `FsError`.** A filesystem failure carries three fields — the operation that failed, the path it failed on, and the underlying OS error:
 
-```blink
+```blink fragment
+@derive(Debug)
 pub type FsOp {
     Read
     Write
@@ -1452,6 +1453,7 @@ pub type FsOp {
     Delete
 }
 
+@derive(Debug)
 pub type FsError {
     op: FsOp
     path: Str
@@ -1490,13 +1492,14 @@ fn read_cache(cache_path: Str) -> Result[Option[Str], FsError] ! FS.Read {
 **File metadata: `fs.stat`.** `fs.stat` returns the metadata of the file at `path`. It follows symbolic links.
 
 ```blink
-@derive(Eq)
+@derive(Eq, Debug)
 pub type FileKind {
     File
     Dir
     Other
 }
 
+@derive(Debug)
 pub type FileInfo {
     kind: FileKind
     size: Int        // length in bytes
@@ -2544,7 +2547,8 @@ The shell reads `dir` here, so a `dir` from user input can inject commands. Pref
 
 **A non-zero exit is data.** The types live in `std.process`:
 
-```blink
+```blink pending
+@derive(Debug)
 pub type ProcessResult {
     out: Str          // everything the child wrote to standard output
     err_out: Str      // everything the child wrote to standard error
@@ -2565,6 +2569,7 @@ pub type LimitKind {
     Processes
 }
 
+@derive(Debug)
 pub type ChildLimits {
     timeout: Duration? = None
     grace: Duration = Duration { nanos: 2000000000 }
@@ -2572,6 +2577,7 @@ pub type ChildLimits {
     processes: Int? = None
 }
 
+@derive(Debug)
 pub type ProcessOp {
     Run
     Spawn
@@ -2580,6 +2586,7 @@ pub type ProcessOp {
     Signal
 }
 
+@derive(Debug)
 pub type ProcessError {
     op: ProcessOp
     cmd: Str
@@ -2720,6 +2727,7 @@ process.run("make", [], limits: ChildLimits {})?
 ```
 
 ```blink
+@derive(Debug)
 pub type ChildLimits {
     /// Time from the start of the child, on a monotonic clock: time that the system spends
     /// suspended does not count. At the deadline the runtime sends SIGTERM, and after `grace`

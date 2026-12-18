@@ -3578,6 +3578,44 @@ BLINK_RT_FN const char* blink_str_concat(const char* a, const char* b) {
 }
 #endif
 
+/* The debug text of a Set (spec 3.6.1 "Set and Map order"): the element debug strings
+ * sorted by their UTF-8 bytes, joined by ", " inside braces. Equal sets give equal text
+ * whatever their iteration order. */
+BLINK_RT_FN const char* blink_set_debug_join(const blink_list* items);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+static int blink_set_debug_cmp(const void* pa, const void* pb) {
+    const char* a = *(const char* const*)pa;
+    const char* b = *(const char* const*)pb;
+    int64_t la = blink_str_len(a);
+    int64_t lb = blink_str_len(b);
+    int c = memcmp(a, b, (size_t)(la < lb ? la : lb));
+    if (c != 0) return c;
+    return (la > lb) - (la < lb);
+}
+BLINK_RT_FN const char* blink_set_debug_join(const blink_list* items) {
+    int64_t n = blink_list_len(items);
+    const char** v = (const char**)blink_alloc(n > 0 ? n * (int64_t)sizeof(const char*) : 1);
+    int64_t total = 2 + (n > 1 ? 2 * (n - 1) : 0);
+    for (int64_t i = 0; i < n; i++) {
+        v[i] = (const char*)blink_list_get(items, i);
+        total += blink_str_len(v[i]);
+    }
+    if (n > 1) qsort((void*)v, (size_t)n, sizeof(const char*), blink_set_debug_cmp);
+    char* buf = blink_str_alloc(total);
+    int64_t w = 0;
+    buf[w++] = '{';
+    for (int64_t i = 0; i < n; i++) {
+        if (i > 0) { buf[w++] = ','; buf[w++] = ' '; }
+        int64_t len = blink_str_len(v[i]);
+        memcpy(buf + w, v[i], (size_t)len);
+        w += len;
+    }
+    buf[w++] = '}';
+    blink_str_count_and_set_cps(buf);
+    return buf;
+}
+#endif
+
 BLINK_RT_FN const char* blink_str_format(const char* fmt, ...);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN const char* blink_str_format(const char* fmt, ...) {

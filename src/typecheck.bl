@@ -103,6 +103,7 @@ pub effect TypeCheck {
 // the chain ends in, which is how a speller comes to answer a plausible-wrong
 // tag for TyKind.Fn. Typed as TyKind end to end — never
 // stored back into an Int: widening an enum to Int throws exhaustiveness away.
+@derive(Debug)
 pub type TyKind {
     Int, Float, Bool, Str, Void,
     List, Option, Result, Fn, Struct, Enum,
@@ -4699,6 +4700,7 @@ type UseJudge {
     StdMethod(id: StdTraitMethod, self_offset: Int)
     Comparison(op: Str)
     AssertEq
+    AssertMatches
     // A list's `contains` or `index_of`, which compare elements with `==`.
     ListScan(method: Str)
     // A list's `sort`, at the node of its receiver.
@@ -12876,7 +12878,7 @@ fn tc_use_is_late(judge: UseJudge) -> Bool {
 
 // Two judges can wait on one node (a hole that also compares), so each variant needs its own key:
 // this must be greater than the largest slot in tc_deferred_use_key.
-const DEFERRED_USE_SLOTS = 10
+const DEFERRED_USE_SLOTS = 11
 
 fn tc_deferred_use_key(node: Int, judge: UseJudge) -> Int {
     let slot = match judge {
@@ -12884,6 +12886,7 @@ fn tc_deferred_use_key(node: Int, judge: UseJudge) -> Int {
         StdMethod(_, _) => 1
         Comparison(_) => 2
         AssertEq => 3
+        AssertMatches => 10
         ListScan(_) => 4
         Sort(_) => 5
         MethodCall(_, _, _) => 6
@@ -12941,6 +12944,7 @@ fn tc_flush_deferred_uses() ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             }
             Comparison(op) => tc_check_comparison_operands(node, op, tid, tid2)
             AssertEq => reject_eq_less_assert_args(tid, tid2, node)
+            AssertMatches => reject_debug_less_assert_arg(tid, node)
             ListScan(method) => {
                 let need = tc_list_scan_elem_need(tid)
                 if need.len() > 0 { let _ = tc_refuse_list_scan(node, tid2, need, method) }
@@ -22440,7 +22444,7 @@ fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what:
         let elems_sl = node_elements(ann)
         let part = if elems_sl != -1 && sublist_length(elems_sl) >= 1 { type_ann_text(sublist_get(elems_sl, 0)) } else { type_to_str(tc_tid_child(t, 0)) }
         let place = if k == TyKind.Map { "Map key type" } else { "Set element type" }
-        tc_refuse_debug_field(f, field, tname, place, part, "which a debug text cannot hold: a Map key or a Set element must be a Str, Char, Int, Bool or sized-int, or a struct that implements Debug, Hash and Eq", "use a scalar or a struct for this part, or implement Debug manually for this field's type", [])
+        tc_refuse_debug_field(f, field, tname, place, part, "which a debug text cannot hold: {tc_debug_key_rule_text()}", "use a scalar or a struct for this part, or implement Debug manually for this field's type", [])
         return
     }
     if need.len() == 1 && (k == TyKind.Struct || k == TyKind.Enum) {
@@ -45333,7 +45337,8 @@ fn tc_debug_need(tid0: Int, visiting: List[Int]) -> List[Int] {
             [t.inner1]
         }
         TyKind.Tuple => tc_tuple_elem_tids(tid)
-        TyKind.Void | TyKind.Fn | TyKind.Iterator | TyKind.Handle | TyKind.Channel | TyKind.Ptr | TyKind.Handler | TyKind.Effect | TyKind.TraitContext => { return [tid] }
+        TyKind.Fn | TyKind.Iterator | TyKind.Handle | TyKind.Channel | TyKind.Ptr | TyKind.Handler | TyKind.Effect | TyKind.TraitContext => { return [tid] }
+        TyKind.Void => { return [] }
         TyKind.StringBuilder | TyKind.Template | TyKind.FfiScope | TyKind.Raw => { return [tid] }
     }
     for p in parts {
@@ -45437,6 +45442,8 @@ fn tc_builtin_kind_owns(k: TyKind, id: StdTraitMethod) -> Bool {
     if k == TyKind.F32 { return id != StdTraitMethod.Hash }
     // Every built-in value type is `Clone` (§3.6.1 *Which types are `Clone`*).
     if id == StdTraitMethod.Clone { return tc_kind_is_builtin_value(k) }
+    // The unit type is the 0-tuple, and a tuple is `Debug` when every element is (§3.6.1).
+    if k == TyKind.Void { return id == StdTraitMethod.Debug }
     tc_kind_has_std_traits(k)
 }
 
@@ -45489,14 +45496,13 @@ fn tc_debug_unbuilt_in(tid0: Int) -> Option[Str] {
     let t = ty_pool.get(tid).unwrap()
     match t.kind {
         TyKind.Tuple => tc_debug_tuple_unbuilt(tid)
-        TyKind.Result => Some("write the debug text of a Result")
-        TyKind.Set => Some("write the debug text of a Set")
+        TyKind.Result => tc_debug_result_unbuilt(t.inner1, t.inner2)
         TyKind.Never => Some("write the debug text of a Never")
         TyKind.Struct | TyKind.Enum => {
             if tc_tid_base_derives(tid, "Debug") { return tc_debug_fields_unbuilt(tid) }
             None
         }
-        TyKind.List | TyKind.Option | TyKind.Range => tc_debug_unbuilt_in(t.inner1)
+        TyKind.List | TyKind.Option | TyKind.Range | TyKind.Set => tc_debug_unbuilt_in(t.inner1)
         TyKind.Map => {
             match tc_debug_unbuilt_in(t.inner1) {
                 Some(why) => Some(why)
@@ -45509,6 +45515,20 @@ fn tc_debug_unbuilt_in(tid0: Int) -> Option[Str] {
         TyKind.Void | TyKind.Fn | TyKind.Iterator | TyKind.Handle | TyKind.Channel | TyKind.Ptr | TyKind.Handler | TyKind.Effect | TyKind.TraitContext => None
         TyKind.StringBuilder | TyKind.Template | TyKind.FfiScope | TyKind.Raw => None
     }
+}
+
+// A Result renders each arm by the arm's own text. A Never arm holds no value, so its text
+// is a trap and needs no build.
+fn tc_debug_result_unbuilt(ok: Int, err: Int) -> Option[Str] {
+    let kinds = [ok, err]
+    for arm in kinds {
+        if tc_tid_kind(tc_resolve(arm)) == TyKind.Never { continue }
+        match tc_debug_unbuilt_in(arm) {
+            Some(why) => { return Some(why) }
+            None => {}
+        }
+    }
+    None
 }
 
 // A tuple renders each element by the element's own text, so it is built where each one is.
@@ -47528,25 +47548,178 @@ fn tc_need_obligation_key(path: List[Int], tr: Str) -> Str {
     tc_obligation_key(tc_tid_binder(leaf), tc_need_fix_trait(path, tr).text)
 }
 
-// assert_eq and assert_ne carry a `T: Eq` bound, checked the way `==` is checked, so a
-// type `==` refuses is refused here as an unmet bound (02_syntax.md, test assertions).
-// A type parameter is asked here as well: `==` asks it in reject_unlicensed_comparison,
-// which an assertion does not reach. Arguments of different types are left to the
-// argument check.
+// assert_eq and assert_ne carry a `T: Eq + Debug` bound, and assert_matches a `T: Debug`
+// bound (02_syntax.md, test assertions). `Eq` is checked the way `==` is checked, so a type
+// `==` refuses is refused here as an unmet bound; `Debug` is the one the failure text reads. A
+// type parameter is asked here as well: `==` asks it in reject_unlicensed_comparison, which
+// an assertion does not reach. Arguments of different types are left to the argument check.
 fn reject_eq_less_assert_args(lt: Int, rt: Int, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let a = resolve_alias_tid(tc_resolve(lt))
     let b = resolve_alias_tid(tc_resolve(rt))
     let k = type_kind(a)
     if k != type_kind(b) { return }
-    if !tc_kind_takes_eq_need(k) && k != TyKind.Typevar { return }
     if types_compatible(a, b) == 0 { return }
-    let mut path = tc_eq_need(a, [])
-    if path.len() == 0 { path = tc_eq_need(b, []) }
-    if path.len() == 0 { return }
-    let msg = "`{type_to_str(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown("Eq")}`"
-    let help = tc_eq_need_fixes(path).join("\n")
-    if tc_report_need_as_obligation(path, "Eq", node, msg, help, tc_eq_need_notes(path)) { return }
-    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, help, tc_eq_need_notes(path))
+    let mut eq_path: List[Int] = []
+    if tc_kind_takes_eq_need(k) || k == TyKind.Typevar {
+        eq_path = tc_eq_need(a, [])
+        if eq_path.len() == 0 { eq_path = tc_eq_need(b, []) }
+    }
+    let mut debug_path = tc_debug_need(a, [])
+    if debug_path.len() == 0 { debug_path = tc_debug_need(b, []) }
+    tc_report_assert_needs(eq_path, debug_path, node)
+    if eq_path.len() == 0 && debug_path.len() == 0 { tc_report_assert_debug_unbuilt(a, node) }
+}
+
+// assert_matches shows its value by its debug text on a failure, so the value needs `Debug`.
+fn reject_debug_less_assert_arg(tid: Int, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let need = tc_debug_need(tid, [])
+    tc_report_assert_needs([], need, node)
+    if need.len() == 0 { tc_report_assert_debug_unbuilt(tid, node) }
+}
+
+// A type that has `Debug` but whose text the compiler cannot build yet, such as a Never inside
+// an Option, is refused at the assertion, as a `.debug()` call on it is, so no build stops later.
+fn tc_report_assert_debug_unbuilt(tid: Int, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    // A bare Never value never returns, so its failure text is never shown.
+    if type_kind(resolve_alias_tid(tc_resolve(tid))) == TyKind.Never { return }
+    match tc_std_trait_unbuilt(tid, "Debug") {
+        Some(why) => {
+            tc_error_at_code(tc_not_built_text("the failure text of an assertion on `{type_to_str(tid)}`", "", why), node, "TypeError", TYPE_ERROR,
+                tc_std_trait_unbuilt_help(StdTraitMethod.Debug))
+        }
+        None => {}
+    }
+}
+
+// One diagnostic for an assertion whose type lacks `Eq`, `Debug` or both. A need that ends at
+// a type parameter is an obligation of the body, reported once per binder and trait; each
+// other need goes into the one E0306 that names every trait it lacks.
+fn tc_report_assert_needs(eq_path: List[Int], debug_path: List[Int], node: Int) ! TypeCheck.Resolve, Diag.Report {
+    if tc_report_assert_needs_at_one_binder(eq_path, debug_path, node) { return }
+    let mut paths: List[List[Int]] = []
+    let mut traits: List[Str] = []
+    if eq_path.len() > 0 {
+        paths.push(eq_path)
+        traits.push("Eq")
+    }
+    if debug_path.len() > 0 {
+        paths.push(debug_path)
+        traits.push("Debug")
+    }
+    let mut rest: List[List[Int]] = []
+    let mut rest_traits: List[Str] = []
+    let mut i = 0
+    while i < paths.len() {
+        let path = paths.get(i).unwrap()
+        let tr = traits.get(i).unwrap()
+        let msg = "`{type_to_str(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown(tr)}`"
+        let fixes = tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, tr)).join("\n")
+        if !tc_report_need_as_obligation(path, tr, node, msg, fixes, tc_assert_need_notes(path, tr)) {
+            rest.push(path)
+            rest_traits.push(tr)
+        }
+        i = i + 1
+    }
+    if rest.len() == 0 { return }
+    let mut names: List[Str] = []
+    for t in rest_traits { names.push("`{tc_core_trait_shown(t)}`") }
+    let shown = names.join(" and ")
+    let msg = "`{type_to_str(rest.get(0).unwrap().get(0).unwrap())}` does not implement {shown}"
+    let mut helps: List[Str] = []
+    let mut notes: List[Str] = []
+    let mut j = 0
+    while j < rest.len() {
+        let path = rest.get(j).unwrap()
+        let tr = rest_traits.get(j).unwrap()
+        let fixes = tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, tr))
+        for line in fixes { helps.push(line) }
+        for line in tc_assert_need_notes(path, tr) { notes.push(line) }
+        j = j + 1
+    }
+    diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, helps.join("\n"), notes)
+    // A diagnostic holds one fix, and the one that lets the failure text render comes first.
+    if rest.len() == 2 {
+        let a = rest.get(0).unwrap()
+        let b = rest.get(1).unwrap()
+        let leaf = a.get(a.len() - 1).unwrap()
+        if tc_resolve(leaf) == tc_resolve(b.get(b.len() - 1).unwrap()) && tc_fix_last_by_derive_both(leaf, node) { return }
+    }
+    let at = rest_traits.index_of("Debug") ?? 0
+    tc_fix_last_by_derive(rest.get(at).unwrap().get(rest.get(at).unwrap().len() - 1).unwrap(), rest_traits.get(at).unwrap(), node)
+}
+
+// One fix that derives both Eq and Debug on `leaf`, so applying it clears an assert that
+// lacked both. False when the leaf is not a type this package can edit, or a trait needs an
+// import first.
+fn tc_fix_last_by_derive_both(leaf: Int, node: Int) -> Bool ! State {
+    if leaf < 0 || !tc_derive_leaf_is_ours(leaf, "Eq", nr_current_module) || !tc_derive_leaf_is_ours(leaf, "Debug", nr_current_module) { return false }
+    let bname = tc_leaf_base_name(leaf)
+    let file = diag_file_for_node(node)
+    let decl = tc_tid_decl_node(leaf)
+    if decl < 0 || diag_file_for_node(decl) != file || tc_derive_fix_imports(["Eq", "Debug"], bname) != "" { return false }
+    let arg = "{tc_derive_arg_for("Eq", bname)}, {tc_derive_arg_for("Debug", bname)}"
+    match tc_derive_insert_edit(decl, arg, file) {
+        Some(e) => {
+            let (l, c, t) = e
+            let shown = tc_type_name_shown(bname)
+            let action = if tc_last_derive_ann(decl) != -1 { "add `{arg}` to the `@derive` of `type {shown}`" } else { "add `@derive({arg})` to `type {shown}`" }
+            diag_set_last_fix_at(action, t, l, c, l, c)
+            true
+        }
+        None => false
+    }
+}
+
+// Both traits missing at one binder of the body: one E0306 names both and its fix writes both
+// bounds. True after the report. A need that a bound edit cannot take, such as a trait at
+// arguments or one that asks an import, keeps the report of each trait on its own.
+fn tc_report_assert_needs_at_one_binder(eq_path: List[Int], debug_path: List[Int], node: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let el = tc_need_obligation_leaf(eq_path)
+    let dl = tc_need_obligation_leaf(debug_path)
+    if el < 0 || dl < 0 || tc_tid_binder(el) != tc_tid_binder(dl) { return false }
+    let eask = tc_need_fix_trait(eq_path, "Eq")
+    let dask = tc_need_fix_trait(debug_path, "Debug")
+    if eask.text != tc_trait_shown(eask.tr) || dask.text != tc_trait_shown(dask.tr) { return false }
+    if tc_core_import_in(eask.tr, nr_current_module) != "" || tc_core_import_in(dask.tr, nr_current_module) != "" { return false }
+    let ekey = tc_obligation_key(tc_tid_binder(el), eask.text)
+    let dkey = tc_obligation_key(tc_tid_binder(dl), dask.text)
+    if tc_obligation_spent(ekey, node) || tc_obligation_spent(dkey, node) { return false }
+    let ename = tc_core_name_in(eask.tr, nr_current_module)
+    let dname = tc_core_name_in(dask.tr, nr_current_module)
+    let tv = type_to_str(el)
+    let held = tc_typevar_binds_here(el) != 0 && tc_pipe_joined(tc_typevar_held_traits(el)) != ""
+    let help = if held { "write ` + {ename} + {dname}` on the bound list of `{tv}`" } else { "add the bound `[{tv}: {ename} + {dname}]`" }
+    let msg = "`{type_to_str(eq_path.get(0).unwrap())}` does not implement `{tc_core_trait_shown("Eq")}` and `{tc_core_trait_shown("Debug")}`"
+    let mut notes = tc_assert_need_notes(eq_path, "Eq")
+    for line in tc_assert_need_notes(debug_path, "Debug") { notes.push(line) }
+    let fix = "{tc_bound_fix_name(eask.tr)} + {tc_bound_fix_name(dask.tr)}"
+    tc_once_per_obligation(dkey, node, fn() {
+        tc_once_per_obligation(ekey, node, fn() {
+            let before = diag_entry_count()
+            diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, help, notes)
+            tc_attach_binder_fix(before, el, fix, node)
+        })
+    })
+    true
+}
+
+// The chain from the asserted type to the innermost type that lacks `tr`. A Map or a Set that
+// ends the chain holds a key or an element the debug text cannot hold, and the note says which
+// types it can.
+fn tc_assert_need_notes(path: List[Int], tr: Str) -> List[Str] {
+    let mut notes = tc_trait_need_notes(path, tr)
+    let leaf = resolve_alias_tid(tc_resolve(path.get(path.len() - 1).unwrap()))
+    let k = type_kind(leaf)
+    if tr == "Debug" && (k == TyKind.Map || k == TyKind.Set) {
+        notes.push("`{type_to_str(leaf)}` holds a key or an element which a debug text cannot hold: {tc_debug_key_rule_text()}")
+    }
+    notes
+}
+
+// The rule for what a debug text can hold as a Map key or a Set element. One sentence for
+// both codes that state it: E0306 at an assertion and E0520 at a derive.
+fn tc_debug_key_rule_text() -> Str {
+    "a Map key or a Set element must be a Str, Char, Int, Bool or sized-int, or a struct that implements Debug, Hash and Eq"
 }
 
 fn tc_tuple_elem_tids(tid: Int) -> List[Int] {
@@ -60506,6 +60679,8 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         if !tc_stmt_value_walks_body(node_kind(am_value)) { tc_walk_nested_hof_bodies(am_value) }
         let am_tid = infer_type(am_value)
         tc_hint_leave(am_frame)
+        reject_debug_less_assert_arg(am_tid, node)
+        tc_note_deferred_use(node, am_tid, am_tid, UseJudge.AssertMatches)
         nr_push_scope()
         tc_pattern_binding_type = am_tid
         let _ = tc_check_pattern_types(node_pattern(node), tc_match_subject(node), false, true)
