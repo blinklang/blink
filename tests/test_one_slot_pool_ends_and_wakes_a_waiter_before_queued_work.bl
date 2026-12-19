@@ -1,0 +1,93 @@
+// sections/04_effects.md §4.13: with one run slot, a task that wakes from a Blink wait gets the
+// slot before queued work does, and a program that ends while such a task waits for its slot
+// still lets it finish. Each program runs under `taskset -c 0`, so the pool has one slot.
+
+import compile_test_helpers
+import std.process.{ProcessResult}
+
+fn run_one_slot(src: Str, stem: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    let bin = "{dir}/{stem}_bin"
+    fs.write(path, src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    let r = process.run("timeout", ["60", "taskset", "-c", "0", bin]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    r
+}
+
+test "a program that ends while a woken task waits for the only slot lets the task finish" {
+    let r = run_one_slot(#"
+fn main() ! Async, IO {
+    let ch = channel.new[Int](buffer: 1)
+    let _a = async.spawn(fn() {
+        let v = ch.recv() ?? 0
+        io.println("done {v}")
+        0
+    })
+    let go = channel.new[Int](buffer: 1)
+    let _b = async.spawn(fn() {
+        go.send(1)
+        0
+    })
+    let _ = go.recv()
+    ch.send(7)
+    let mut i = 0
+    let mut s = 0
+    while i < 200000000 {
+        s += i % 7
+        i += 1
+    }
+    io.println("main {s > 0}")
+}
+"#, "one_slot_shutdown")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("done 7"), r.out)
+}
+
+test "a task woken from a wait takes the only slot before queued tasks do" {
+    let r = run_one_slot(#"
+fn spin() -> Int {
+    let mut i = 0
+    let mut s = 0
+    while i < 3000000 {
+        s += i % 7
+        i += 1
+    }
+    s
+}
+
+fn main() ! Async, IO {
+    let ch = channel.new[Int](buffer: 1)
+    let cnt = channel.new[Int](buffer: 1)
+    cnt.send(0)
+    async.scope {
+        let waiter = async.spawn(fn() { ch.recv() ?? 0 })
+        let _sender = async.spawn(fn() {
+            ch.send(1)
+            0
+        })
+        for _ in 0..300 {
+            let _t = async.spawn(fn() {
+                let _x = spin()
+                let c = cnt.recv() ?? 0
+                cnt.send(c + 1)
+                0
+            })
+        }
+        let _w = waiter.await
+        let ran = cnt.recv() ?? 0
+        io.println("ran {ran}")
+        cnt.send(ran)
+    }
+}
+"#, "one_slot_wake")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    let n = r.out.replace("ran ", "").trim().parse_int()
+    match n {
+        Ok(v) => assert(v < 150, "the waiter got the slot after {v} of 300 queued tasks")
+        Err(_) => assert(false, r.out)
+    }
+}

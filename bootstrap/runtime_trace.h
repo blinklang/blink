@@ -1034,4 +1034,43 @@ BLINK_RT_FN void blink_trace_fn_close(int* unused) {
 }
 #endif
 
+/* A task that await runs on the waiting thread must see what it sees on a pool thread: no armed
+   assert_panics, test hook or cleanup drain (a panic of the task must not reach a catch point of
+   the waiter), no arena (its allocations must not land in the waiter's), and an empty trace stack
+   (its depth is 0 on its own thread). The waiter's state comes back when the task ends.
+   Only where the pool header is in: a unit that takes this header alone has no await. */
+#ifdef BLINK_RUNTIME_THREAD_H
+BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg) {
+    int armed = __blink_panic_armed;
+    int draining = __blink_in_cleanup_drain;
+    void (*hook)(const char*) = __blink_panic_test_hook;
+    blink_arena_t* arena = __blink_current_arena;
+    blink_trace_frame* frames = __blink_trace_frames;
+    int64_t frame_cap = __blink_trace_frame_cap;
+    int64_t frame_top = __blink_trace_frame_top;
+    int64_t mute = __blink_trace_mute_count;
+    __blink_panic_armed = 0;
+    __blink_in_cleanup_drain = 0;
+    __blink_panic_test_hook = NULL;
+    __blink_current_arena = NULL;
+    __blink_trace_frames = NULL;
+    __blink_trace_frame_cap = 0;
+    __blink_trace_frame_top = 0;
+    __blink_trace_mute_count = 0;
+    fn(arg);
+    free(__blink_trace_frames);
+    __blink_trace_frames = frames;
+    __blink_trace_frame_cap = frame_cap;
+    __blink_trace_frame_top = frame_top;
+    __blink_trace_mute_count = mute;
+    __blink_panic_armed = armed;
+    __blink_in_cleanup_drain = draining;
+    __blink_panic_test_hook = hook;
+    __blink_current_arena = arena;
+}
+#endif
+#endif
+
 #endif /* BLINK_RUNTIME_TRACE_H */

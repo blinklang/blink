@@ -2,6 +2,9 @@
 #define BLINK_RUNTIME_THREAD_H
 
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 /* ── Task queue for thread pool ─────────────────────────────────────── */
 
@@ -9,25 +12,39 @@ typedef struct blink_task {
     void (*fn)(void*);
     void* arg;
     struct blink_task* next;
+    struct blink_handle* handle;
 } blink_task;
 
+/* Run slots bound how many threads run Blink code at once: one per online CPU, held by a task
+   while it runs and given back while it waits for another task (a Blink wait). Workers are
+   detached so one that idles out leaves no handle behind; shutdown waits on `workers` reaching
+   zero. Every field below is guarded by `mutex`. */
 typedef struct {
-    pthread_t* threads;
-    int thread_count;
+    int base;
+    int workers;
+    int idle;
+    int queued;
+    int slots_free;
+    int slot_waiters;
     blink_task* queue_head;
     blink_task* queue_tail;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
+    pthread_cond_t slot_cond;
+    pthread_cond_t exited_cond;
     int shutdown;
 } blink_threadpool;
+
+#define BLINK_POOL_KEEPALIVE_SEC 10
 
 /* ── Handle[T]: async result ────────────────────────────────────────── */
 
 #define BLINK_HANDLE_RUNNING  0
 #define BLINK_HANDLE_DONE     1
 
-typedef struct {
+typedef struct blink_handle {
     pthread_t thread;
+    blink_task* task;
     void* result;
     int status;
     pthread_mutex_t mutex;
@@ -53,60 +70,161 @@ typedef struct {
     pthread_cond_t recv_cond;
 } blink_channel;
 
+/* 1 while this thread holds a run slot. The main thread takes one in init; a worker takes one
+   for each task it runs. A thread outside the pool holds none, so a wait on it gives nothing back. */
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread int __blink_holds_slot = 0;
+  #else
+    extern __thread int __blink_holds_slot;
+  #endif
+#else
+static __thread int __blink_holds_slot = 0;
+#endif
+
 BLINK_RT_FN void* blink_threadpool_worker(void* arg);
+BLINK_RT_FN int blink_threadpool_spawn_worker_locked(blink_threadpool* pool);
+BLINK_RT_FN int blink_threadpool_grow_locked(blink_threadpool* pool);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+/* Caller holds pool->mutex. A new worker counts as idle at once, so one task is not met by two
+   threads. */
+BLINK_RT_FN int blink_threadpool_spawn_worker_locked(blink_threadpool* pool) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    int rc = pthread_create(&t, &attr, blink_threadpool_worker, pool);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return 0;
+    pool->workers++;
+    pool->idle++;
+    return 1;
+}
+
+/* Caller holds pool->mutex. Starts threads until each task that could run now has one; a
+   task with no free slot starts none, so CPU-bound work never grows the pool. Returns 0 only
+   when a thread was needed, none was idle, and the start failed: the work would wait for
+   ever, so the caller panics once it has let go of the lock. */
+BLINK_RT_FN int blink_threadpool_grow_locked(blink_threadpool* pool) {
+    while (1) {
+        int free_now = pool->slots_free - pool->slot_waiters;
+        if (free_now < 0) free_now = 0;
+        int runnable = pool->queued < free_now ? pool->queued : free_now;
+        if (pool->idle >= runnable) break;
+        if (!blink_threadpool_spawn_worker_locked(pool)) return pool->idle > 0;
+    }
+    return 1;
+}
+
+BLINK_RT_FN void blink_threadpool_grow_failed(int workers);
+BLINK_RT_FN void blink_threadpool_grow_failed(int workers) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "cannot start a thread for queued tasks (the pool has %d threads)", workers);
+    __blink_panic_dispatch(msg);
+}
+
 BLINK_RT_FN void* blink_threadpool_worker(void* arg) {
     blink_threadpool* pool = (blink_threadpool*)arg;
+    pthread_mutex_lock(&pool->mutex);
     while (1) {
-        pthread_mutex_lock(&pool->mutex);
-        while (!pool->queue_head && !pool->shutdown) {
-            pthread_cond_wait(&pool->cond, &pool->mutex);
-        }
-        if (pool->shutdown && !pool->queue_head) {
-            pthread_mutex_unlock(&pool->mutex);
-            break;
+        /* A slot goes to a task that waits for one before it goes to queued work. */
+        while (!(pool->queued > 0 && pool->slots_free > pool->slot_waiters)) {
+            if (pool->shutdown && pool->queued == 0) goto exit_worker;
+            if (pool->workers > pool->base) {
+                struct timespec deadline;
+                /* A default condvar times against the wall clock; macOS has no way to change that.
+                   A clock jump only moves when an idle worker leaves. */
+                clock_gettime(CLOCK_REALTIME, &deadline);
+                deadline.tv_sec += BLINK_POOL_KEEPALIVE_SEC;
+                int rc = pthread_cond_timedwait(&pool->cond, &pool->mutex, &deadline);
+                if (rc == ETIMEDOUT && !(pool->queued > 0 && pool->slots_free > pool->slot_waiters) && pool->workers > pool->base) {
+                    goto exit_worker;
+                }
+            } else {
+                pthread_cond_wait(&pool->cond, &pool->mutex);
+            }
         }
         blink_task* task = pool->queue_head;
         pool->queue_head = task->next;
-        if (!pool->queue_head) {
-            pool->queue_tail = NULL;
-        }
+        if (!pool->queue_head) pool->queue_tail = NULL;
+        if (task->handle) task->handle->task = NULL;
+        pool->queued--;
+        pool->idle--;
+        pool->slots_free--;
+        __blink_holds_slot = 1;
+        int grown = blink_threadpool_grow_locked(pool);
+        int n = pool->workers;
         pthread_mutex_unlock(&pool->mutex);
+        if (!grown) blink_threadpool_grow_failed(n);
         task->fn(task->arg);
         GC_FREE(task);
+        pthread_mutex_lock(&pool->mutex);
+        if (__blink_holds_slot) {
+            __blink_holds_slot = 0;
+            pool->slots_free++;
+        }
+        pool->idle++;
+        if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
+        if (pool->queued > 1) pthread_cond_signal(&pool->cond);
     }
+exit_worker:
+    pool->workers--;
+    pool->idle--;
+    if (pool->workers == 0) pthread_cond_signal(&pool->exited_cond);
+    pthread_mutex_unlock(&pool->mutex);
     return NULL;
 }
 #endif
 
+/* thread_count is the number of run slots; 0 or less picks the online CPU count. The calling
+   thread is the main task and holds one slot. */
 BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
     if (thread_count <= 0) {
-        thread_count = 4;
+        long n = 0;
+#ifdef __linux__
+        /* The CPUs this process may run on: taskset and cgroup cpusets lower it. */
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+#endif
+        if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
+        thread_count = n >= 1 ? (int)n : 1;
     }
     blink_threadpool* pool = (blink_threadpool*)blink_alloc_shared(sizeof(blink_threadpool));
-    pool->thread_count = thread_count;
+    pool->base = thread_count;
+    pool->workers = 0;
+    pool->idle = 0;
+    pool->queued = 0;
+    pool->slots_free = thread_count - 1;
+    pool->slot_waiters = 0;
     pool->queue_head = NULL;
     pool->queue_tail = NULL;
     pool->shutdown = 0;
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->cond, NULL);
-    pool->threads = (pthread_t*)blink_alloc_shared(sizeof(pthread_t) * thread_count);
+    pthread_cond_init(&pool->slot_cond, NULL);
+    pthread_cond_init(&pool->exited_cond, NULL);
+    __blink_holds_slot = 1;
+    pthread_mutex_lock(&pool->mutex);
     for (int i = 0; i < thread_count; i++) {
-        pthread_create(&pool->threads[i], NULL, blink_threadpool_worker, pool);
+        if (!blink_threadpool_spawn_worker_locked(pool)) break;
     }
+    int n = pool->workers;
+    pthread_mutex_unlock(&pool->mutex);
+    if (n == 0) blink_threadpool_grow_failed(0);
     return pool;
 }
 #endif
 
-BLINK_RT_FN void blink_threadpool_submit(blink_threadpool* pool, void (*fn)(void*), void* arg);
+BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_threadpool_submit(blink_threadpool* pool, void (*fn)(void*), void* arg) {
+BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle) {
     blink_task* task = (blink_task*)blink_alloc_shared(sizeof(blink_task));
     task->fn = fn;
     task->arg = arg;
     task->next = NULL;
+    task->handle = handle;
     pthread_mutex_lock(&pool->mutex);
     if (pool->queue_tail) {
         pool->queue_tail->next = task;
@@ -114,8 +232,22 @@ BLINK_RT_FN void blink_threadpool_submit(blink_threadpool* pool, void (*fn)(void
         pool->queue_head = task;
     }
     pool->queue_tail = task;
+    if (handle) handle->task = task;
+    pool->queued++;
+    int grown = blink_threadpool_grow_locked(pool);
+    int n = pool->workers;
     pthread_cond_signal(&pool->cond);
     pthread_mutex_unlock(&pool->mutex);
+    if (!grown) blink_threadpool_grow_failed(n);
+}
+#endif
+
+/* The entry a compiler built before submit_task emits: a task with no handle, so an await of
+   it waits for a thread to run it. */
+BLINK_RT_FN void blink_threadpool_submit(blink_threadpool* pool, void (*fn)(void*), void* arg);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_threadpool_submit(blink_threadpool* pool, void (*fn)(void*), void* arg) {
+    blink_threadpool_submit_task(pool, fn, arg, NULL);
 }
 #endif
 
@@ -124,14 +256,27 @@ BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool);
 BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool) {
     pthread_mutex_lock(&pool->mutex);
     pool->shutdown = 1;
-    pthread_cond_broadcast(&pool->cond);
-    pthread_mutex_unlock(&pool->mutex);
-    for (int i = 0; i < pool->thread_count; i++) {
-        pthread_join(pool->threads[i], NULL);
+    int grown = 1;
+    if (__blink_holds_slot) {
+        __blink_holds_slot = 0;
+        pool->slots_free++;
+        if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
+        grown = blink_threadpool_grow_locked(pool);
     }
+    pthread_cond_broadcast(&pool->cond);
+    if (!grown) {
+        int n = pool->workers;
+        pthread_mutex_unlock(&pool->mutex);
+        blink_threadpool_grow_failed(n);
+    }
+    while (pool->workers > 0) {
+        pthread_cond_wait(&pool->exited_cond, &pool->mutex);
+    }
+    pthread_mutex_unlock(&pool->mutex);
     pthread_mutex_destroy(&pool->mutex);
     pthread_cond_destroy(&pool->cond);
-    GC_FREE(pool->threads);
+    pthread_cond_destroy(&pool->slot_cond);
+    pthread_cond_destroy(&pool->exited_cond);
     GC_FREE(pool);
 }
 #endif
@@ -150,6 +295,56 @@ BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool) {
 BLINK_UNUSED static blink_threadpool* __blink_pool = NULL;
 #endif
 
+/* ── Blink waits: give the run slot back ───────────────────────────────
+   Every Blink wait (handle await, scope join, send on a full buffer, recv on an empty one) calls
+   enter before it sleeps and exit after it has let go of its own mutex, so a task that waits holds
+   no slot another task needs. A foreign wait will extend this pair with a counted limit. Homed
+   handlers (sections/04_effects.md §4.15.4) are serviced at enter. `held` is the caller's mutex:
+   enter lets go of it before it panics, so a caught panic leaves it free. */
+BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held);
+BLINK_RT_FN void blink_wait_exit(int entered);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held) {
+    blink_threadpool* pool = __blink_pool;
+    if (!pool || !__blink_holds_slot) return 0;
+    pthread_mutex_lock(&pool->mutex);
+    __blink_holds_slot = 0;
+    pool->slots_free++;
+    int grown = blink_threadpool_grow_locked(pool);
+    int n = pool->workers;
+    if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
+    if (pool->queued > 0) pthread_cond_signal(&pool->cond);
+    pthread_mutex_unlock(&pool->mutex);
+    if (!grown) {
+        pthread_mutex_unlock(held);
+        blink_wait_exit(1);
+        blink_threadpool_grow_failed(n);
+    }
+    return 1;
+}
+#endif
+
+BLINK_RT_FN void blink_wait_exit(int entered);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_wait_exit(int entered) {
+    if (!entered) return;
+    blink_threadpool* pool = __blink_pool;
+    pthread_mutex_lock(&pool->mutex);
+    pool->slot_waiters++;
+    while (pool->slots_free == 0) {
+        pthread_cond_wait(&pool->slot_cond, &pool->mutex);
+    }
+    pool->slot_waiters--;
+    pool->slots_free--;
+    __blink_holds_slot = 1;
+    pthread_mutex_unlock(&pool->mutex);
+}
+#endif
+
+/* Runs a queued task on the calling thread as a pool thread would. Defined in
+   runtime_trace.h, after the thread-local state it has to set aside. */
+BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg);
+
 /* ── Handle operations ──────────────────────────────────────────────── */
 
 BLINK_RT_FN blink_handle* blink_handle_new(void);
@@ -157,6 +352,7 @@ BLINK_RT_FN blink_handle* blink_handle_new(void);
 BLINK_RT_FN blink_handle* blink_handle_new(void) {
     blink_handle* h = (blink_handle*)blink_alloc_shared(sizeof(blink_handle));
     memset(&h->thread, 0, sizeof(pthread_t));
+    h->task = NULL;
     h->result = NULL;
     h->status = BLINK_HANDLE_RUNNING;
     pthread_mutex_init(&h->mutex, NULL);
@@ -179,12 +375,40 @@ BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result) {
 BLINK_RT_FN void* blink_handle_await(blink_handle* h);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_handle_await(blink_handle* h) {
+    /* A task nobody has started is the one task this waiter needs, so it runs here on the
+       waiter's own slot. No other queued task runs inline: one run inside a wait can need the
+       waiter to go on. */
+    blink_threadpool* pool = __blink_pool;
+    if (pool) {
+        pthread_mutex_lock(&pool->mutex);
+        blink_task* task = h->task;
+        if (task) {
+            blink_task** link = &pool->queue_head;
+            blink_task* prev = NULL;
+            while (*link != task) {
+                prev = *link;
+                link = &prev->next;
+            }
+            *link = task->next;
+            if (pool->queue_tail == task) pool->queue_tail = prev;
+            h->task = NULL;
+            pool->queued--;
+        }
+        pthread_mutex_unlock(&pool->mutex);
+        if (task) {
+            blink_task_run_inline(task->fn, task->arg);
+            GC_FREE(task);
+        }
+    }
     pthread_mutex_lock(&h->mutex);
+    int entered = 0;
     while (h->status == BLINK_HANDLE_RUNNING) {
+        if (!entered) entered = blink_wait_enter(&h->mutex);
         pthread_cond_wait(&h->cond, &h->mutex);
     }
     void* result = h->result;
     pthread_mutex_unlock(&h->mutex);
+    blink_wait_exit(entered);
     return result;
 }
 #endif
@@ -232,11 +456,14 @@ BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value) {
     pthread_mutex_lock(&ch->mutex);
+    int entered = 0;
     while (ch->count >= ch->capacity && !ch->closed) {
+        if (!entered) entered = blink_wait_enter(&ch->mutex);
         pthread_cond_wait(&ch->send_cond, &ch->mutex);
     }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
         return -1;
     }
     ch->buffer[ch->tail] = value;
@@ -244,6 +471,7 @@ BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value) {
     ch->count++;
     pthread_cond_signal(&ch->recv_cond);
     pthread_mutex_unlock(&ch->mutex);
+    blink_wait_exit(entered);
     return 0;
 }
 #endif
@@ -252,11 +480,14 @@ BLINK_RT_FN void* blink_channel_recv(blink_channel* ch);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_channel_recv(blink_channel* ch) {
     pthread_mutex_lock(&ch->mutex);
+    int entered = 0;
     while (ch->count == 0 && !ch->closed) {
+        if (!entered) entered = blink_wait_enter(&ch->mutex);
         pthread_cond_wait(&ch->recv_cond, &ch->mutex);
     }
     if (ch->count == 0 && ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
         return NULL;
     }
     void* value = ch->buffer[ch->head];
@@ -264,6 +495,7 @@ BLINK_RT_FN void* blink_channel_recv(blink_channel* ch) {
     ch->count--;
     pthread_cond_signal(&ch->send_cond);
     pthread_mutex_unlock(&ch->mutex);
+    blink_wait_exit(entered);
     return value;
 }
 #endif
@@ -288,11 +520,14 @@ BLINK_RT_FN int blink_channel_send_open(blink_channel* ch, const void* value);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_send_open(blink_channel* ch, const void* value) {
     pthread_mutex_lock(&ch->mutex);
+    int entered = 0;
     while (ch->count >= ch->capacity && !ch->closed) {
+        if (!entered) entered = blink_wait_enter(&ch->mutex);
         pthread_cond_wait(&ch->send_cond, &ch->mutex);
     }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
         return 0;
     }
     if (ch->elem_size > 0) memcpy(ch->slots + ch->tail * ch->elem_size, value, (size_t)ch->elem_size);
@@ -300,6 +535,7 @@ BLINK_RT_FN int blink_channel_send_open(blink_channel* ch, const void* value) {
     ch->count++;
     pthread_cond_signal(&ch->recv_cond);
     pthread_mutex_unlock(&ch->mutex);
+    blink_wait_exit(entered);
     return 1;
 }
 #endif
@@ -340,11 +576,14 @@ BLINK_RT_FN int blink_channel_recv_value(blink_channel* ch, void* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_recv_value(blink_channel* ch, void* out) {
     pthread_mutex_lock(&ch->mutex);
+    int entered = 0;
     while (ch->count == 0 && !ch->closed) {
+        if (!entered) entered = blink_wait_enter(&ch->mutex);
         pthread_cond_wait(&ch->recv_cond, &ch->mutex);
     }
     if (ch->count == 0) {
         pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
         return 0;
     }
     if (ch->elem_size > 0) memcpy(out, ch->slots + ch->head * ch->elem_size, (size_t)ch->elem_size);
@@ -352,6 +591,7 @@ BLINK_RT_FN int blink_channel_recv_value(blink_channel* ch, void* out) {
     ch->count--;
     pthread_cond_signal(&ch->send_cond);
     pthread_mutex_unlock(&ch->mutex);
+    blink_wait_exit(entered);
     return 1;
 }
 #endif
