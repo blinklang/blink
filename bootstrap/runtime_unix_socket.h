@@ -108,12 +108,19 @@ BLINK_RT_FN int64_t blink_unix_listen_fd(int64_t fd) {
    signal handlers set SA_RESTART, so only a handler without it can cause EINTR here. */
 BLINK_RT_FN int64_t blink_unix_connect_fd(int64_t fd, const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_connect_fd(int64_t fd, const char* path) {
+BLINK_UNUSED static int64_t blink_unix_connect_fd_blocking(int64_t fd, const char* path) {
     struct sockaddr_un addr;
     int64_t rc = blink_unix_path_addr(&addr, path);
     if (rc < 0) return rc;
     if (connect((int)fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) return -(int64_t)errno;
     return 0;
+}
+
+BLINK_RT_FN int64_t blink_unix_connect_fd(int64_t fd, const char* path) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_connect_fd_blocking(fd, path);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -122,7 +129,7 @@ BLINK_RT_FN int64_t blink_unix_connect_fd(int64_t fd, const char* path) {
    O_NONBLOCK on from the listener, and Linux does not. */
 BLINK_RT_FN int64_t blink_unix_accept_once(int fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_accept_once(int fd) {
+BLINK_UNUSED static int64_t blink_unix_accept_once_blocking(int fd) {
     for (;;) {
 #if defined(__linux__)
         int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
@@ -144,6 +151,13 @@ BLINK_RT_FN int64_t blink_unix_accept_once(int fd) {
         return -(int64_t)errno;
     }
 }
+
+BLINK_RT_FN int64_t blink_unix_accept_once(int fd) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_accept_once_blocking(fd);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 BLINK_RT_FN int64_t blink_unix_monotonic_ns(void);
@@ -162,7 +176,7 @@ BLINK_RT_FN int64_t blink_unix_monotonic_ns(void) {
    (EINTR) makes the poll wait again for the time left, not for all of it. */
 BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
+BLINK_UNUSED static int64_t blink_unix_accept_wait_blocking(int64_t fd, int64_t wait_ns) {
     if (wait_ns < -1) return -(int64_t)EINVAL;
     int64_t start = blink_unix_monotonic_ns();
     int64_t deadline = INT64_MAX;
@@ -198,6 +212,13 @@ BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
         }
     }
 }
+
+BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_accept_wait_blocking(fd, wait_ns);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* wait_any's one wait (sections/04_effects.md §4.4.6): polls every fd of `fds` for input
@@ -210,7 +231,7 @@ BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
    a close in another thread during the poll does not wake it. */
 BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out) {
+BLINK_UNUSED static int64_t blink_unix_wait_any_blocking(blink_list* fds, int64_t wait_ns, blink_list* out) {
     if (wait_ns < 0) return -(int64_t)EINVAL;
     int64_t n = fds->len;
     struct pollfd* pfds = NULL;
@@ -253,6 +274,13 @@ BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_
     }
     free(pfds);
     return 0;
+}
+
+BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_wait_any_blocking(fds, wait_ns, out);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -313,7 +341,7 @@ BLINK_RT_FN void blink_unix_close_fd(int64_t fd) {
    the bytes already taken from the socket. */
 BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out) {
+BLINK_UNUSED static int64_t blink_unix_read_line_blocking(int64_t fd, blink_list* out) {
     size_t cap = 8192;
     size_t len = 0;
     char* buf = (char*)malloc(cap);
@@ -355,13 +383,20 @@ BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out) {
     free(buf);
     return status;
 }
+
+BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_read_line_blocking(fd, out);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* Sends all of `data`, looping over partial sends. A peer that has closed gives -EPIPE,
    not SIGPIPE. Returns 0 or -errno. */
 BLINK_RT_FN int64_t blink_unix_write(int64_t fd, const char* data);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_unix_write(int64_t fd, const char* data) {
+BLINK_UNUSED static int64_t blink_unix_write_blocking(int64_t fd, const char* data) {
 #ifdef MSG_NOSIGNAL
     int flags = MSG_NOSIGNAL;
 #else
@@ -376,6 +411,13 @@ BLINK_RT_FN int64_t blink_unix_write(int64_t fd, const char* data) {
         written += (size_t)n;
     }
     return 0;
+}
+
+BLINK_RT_FN int64_t blink_unix_write(int64_t fd, const char* data) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_unix_write_blocking(fd, data);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 

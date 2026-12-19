@@ -58,7 +58,7 @@ BLINK_RT_FN void blink_socket_nosigpipe(int fd) {
    raise SIGPIPE and end the process. Returns 0 when all len bytes went out. */
 BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
+BLINK_UNUSED static int blink_tcp_send_all_blocking(int64_t fd, const char* data, int64_t len) {
 #ifdef MSG_NOSIGNAL
     int flags = MSG_NOSIGNAL;
 #else
@@ -73,6 +73,13 @@ BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
     }
     return 0;
 }
+
+BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
+    int w = blink_foreign_wait_enter();
+    int r = blink_tcp_send_all_blocking(fd, data, len);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* Returns the fd, -1 when the port is out of range or the socket, bind or listen call
@@ -80,7 +87,7 @@ BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
    caller that wants every interface says "0.0.0.0". */
 BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
+BLINK_UNUSED static int64_t blink_tcp_listen_blocking(const char* host, int64_t port) {
     if (port < 0 || port > 65535) return -1;
     if (host[0] == '\0') return -2;
     char port_str[16];
@@ -111,20 +118,34 @@ BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
     }
     return (int64_t)fd;
 }
+
+BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_tcp_listen_blocking(host, port);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd) {
+BLINK_UNUSED static int64_t blink_tcp_accept_blocking(int64_t listen_fd) {
     int client = accept((int)listen_fd, NULL, NULL);
     if (client >= 0) blink_socket_nosigpipe(client);
     return (int64_t)client;
+}
+
+BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_tcp_accept_blocking(listen_fd);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
 BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes) {
+BLINK_UNUSED static const char* blink_tcp_read_blocking(int64_t fd, int64_t max_bytes) {
     if (max_bytes < 0) max_bytes = 0;
     char* buf = blink_str_alloc(max_bytes);
     ssize_t n = read((int)fd, buf, (size_t)max_bytes);
@@ -133,6 +154,13 @@ BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes) {
     blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : (int64_t)n);
     blink_str_count_and_set_cps(buf);
     return buf;
+}
+
+BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes) {
+    int w = blink_foreign_wait_enter();
+    const char* r = blink_tcp_read_blocking(fd, max_bytes);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -149,7 +177,7 @@ BLINK_RT_FN void blink_tcp_write(int64_t fd, const char* data) {
    so the Blink wrapper can distinguish error from EOF (len == 0). */
 BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
+BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64_t max_bytes) {
     blink_bytes* b = blink_bytes_new();
     if (max_bytes <= 0) return b;
     blinkrt_bytes_reserve(b, max_bytes);
@@ -160,6 +188,13 @@ BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
         b->len = (int64_t)n;
     }
     return b;
+}
+
+BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
+    int w = blink_foreign_wait_enter();
+    blink_bytes* r = blink_tcp_read_bytes_blocking(fd, max_bytes);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -193,7 +228,7 @@ BLINK_RT_FN void blink_tcp_close(int64_t fd) {
 
 BLINK_RT_FN int64_t blink_tcp_connect(const char* host, int64_t port);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_tcp_connect(const char* host, int64_t port) {
+BLINK_UNUSED static int64_t blink_tcp_connect_blocking(const char* host, int64_t port) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
     struct addrinfo hints, *res;
@@ -218,6 +253,13 @@ BLINK_RT_FN int64_t blink_tcp_connect(const char* host, int64_t port) {
     blink_socket_nosigpipe(fd);
     return (int64_t)fd;
 }
+
+BLINK_RT_FN int64_t blink_tcp_connect(const char* host, int64_t port) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_tcp_connect_blocking(host, port);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 BLINK_RT_FN void blink_tcp_set_timeout(int64_t fd, int64_t ms);
@@ -234,7 +276,7 @@ BLINK_RT_FN void blink_tcp_set_timeout(int64_t fd, int64_t ms) {
 
 BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd) {
+BLINK_UNUSED static const char* blink_tcp_read_all_blocking(int64_t fd) {
     int64_t cap = 4096;
     int64_t len = 0;
     char* buf = (char*)blink_alloc_atomic(cap);
@@ -248,6 +290,13 @@ BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd) {
         len += n;
     }
     return blink_str_from_bytes(buf, len);
+}
+
+BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd) {
+    int w = blink_foreign_wait_enter();
+    const char* r = blink_tcp_read_all_blocking(fd);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 

@@ -85,6 +85,11 @@ extern char* realpath(const char* __restrict path, char* __restrict resolved);
   #define BLINK_RT_FN BLINK_UNUSED static
 #endif
 
+/* Defined in runtime_thread.h. A runtime call that can block on the world brackets itself with
+   the pair, as an `@ffi` wrapper does (see blink_foreign_wait_enter). */
+BLINK_RT_FN int blink_foreign_wait_enter(void);
+BLINK_RT_FN void blink_foreign_wait_exit(int entered);
+
 #define BLINK_ARENA_DEFAULT_CHUNK_SIZE ((int64_t)(64 * 1024))
 #define BLINK_ARENA_ALIGN ((int64_t)16)
 
@@ -4134,17 +4139,20 @@ BLINK_RT_FN int64_t blink_str_cp_index_of(const char* s, const char* needle) {
 BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out) {
+    int w = blink_foreign_wait_enter();
     int fd;
     do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return (int64_t)errno;
+    if (fd < 0) { int e = errno; blink_foreign_wait_exit(w); return (int64_t)e; }
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int e = errno;
         close(fd);
+        blink_foreign_wait_exit(w);
         return (int64_t)e;
     }
     if (S_ISDIR(st.st_mode)) {
         close(fd);
+        blink_foreign_wait_exit(w);
         return (int64_t)EISDIR;
     }
     /* st_size is a size hint only: a pipe, a /proc file or a file that changes reports a wrong
@@ -4167,12 +4175,14 @@ BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out) {
             if (errno == EINTR) continue;
             int e = errno;
             close(fd);
+            blink_foreign_wait_exit(w);
             return (int64_t)e;
         }
         if (n == 0) break;
         got += n;
     }
     close(fd);
+    blink_foreign_wait_exit(w);
     /* A NUL byte ends a Str. */
     const char* nul = got > 0 ? (const char*)memchr(buf, 0, (size_t)got) : NULL;
     blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : got);
@@ -4184,7 +4194,7 @@ BLINK_RT_FN int64_t blink_read_file(const char* path, blink_list* out) {
 
 BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content) {
+BLINK_UNUSED static int64_t blink_write_file_blocking(const char* path, const char* content) {
     FILE* f = fopen(path, "wb");
     if (!f) return (int64_t)errno;
     size_t len = strlen(content);
@@ -4196,6 +4206,13 @@ BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content) {
     }
     if (fclose(f) != 0) return (int64_t)errno;
     return 0;
+}
+
+BLINK_RT_FN int64_t blink_write_file(const char* path, const char* content) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_write_file_blocking(path, content);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -4225,7 +4242,7 @@ BLINK_RT_FN blink_list* blink_env_args(void) {
 
 BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out) {
+BLINK_UNUSED static int64_t blink_list_dir_blocking(const char* path, blink_list* out) {
     DIR* d = opendir(path);
     if (!d) return (int64_t)errno;
     struct dirent* entry;
@@ -4236,6 +4253,13 @@ BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out) {
     }
     closedir(d);
     return 0;
+}
+
+BLINK_RT_FN int64_t blink_list_dir(const char* path, blink_list* out) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_list_dir_blocking(path, out);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
@@ -5421,7 +5445,9 @@ BLINK_RT_FN void blink_time_default_sleep(void* __self, blink_Duration d) {
     struct timespec ts;
     ts.tv_sec  = (time_t)(ns / 1000000000LL);
     ts.tv_nsec = (long)(ns % 1000000000LL);
+    int w = blink_foreign_wait_enter();
     nanosleep(&ts, NULL);
+    blink_foreign_wait_exit(w);
 }
 #endif
 

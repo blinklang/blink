@@ -1960,7 +1960,7 @@ static void blink_child_box_set_end(blink_child_box* box, int status, int limit)
  * the child the null device for its input. */
 BLINK_RT_FN blink_child_box* blink_child_run(const char* cmd, const blink_list* args, int64_t has_stdin, const char* stdin_data);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_child_box* blink_child_run(const char* cmd, const blink_list* args, int64_t has_stdin, const char* stdin_data) {
+BLINK_UNUSED static blink_child_box* blink_child_run_blocking(const char* cmd, const blink_list* args, int64_t has_stdin, const char* stdin_data) {
     blink_child_box* box = blink_child_box_new(cmd);
     if (!blink_child_strings_ok(cmd, args)) { box->err = EINVAL; return box; }
     char** argv = blink_process_build_argv(cmd, args);
@@ -2009,13 +2009,20 @@ BLINK_RT_FN blink_child_box* blink_child_run(const char* cmd, const blink_list* 
     if (blink_got_sigint) raise(SIGINT);
     return box;
 }
+
+BLINK_RT_FN blink_child_box* blink_child_run(const char* cmd, const blink_list* args, int64_t has_stdin, const char* stdin_data) {
+    int w = blink_foreign_wait_enter();
+    blink_child_box* r = blink_child_run_blocking(cmd, args, has_stdin, stdin_data);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* process.spawn: err is EAGAIN when the pid table has no free slot, else the errno of the
  * pipe, fork or exec. A slot is taken only for a child that exec'd. */
 BLINK_RT_FN blink_child_box* blink_child_spawn(const char* cmd, const blink_list* args);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_child_box* blink_child_spawn(const char* cmd, const blink_list* args) {
+BLINK_UNUSED static blink_child_box* blink_child_spawn_blocking(const char* cmd, const blink_list* args) {
     blink_child_box* box = blink_child_box_new(cmd);
     if (!blink_child_strings_ok(cmd, args)) { box->err = EINVAL; return box; }
     char** argv = blink_process_build_argv(cmd, args);
@@ -2065,6 +2072,13 @@ BLINK_RT_FN blink_child_box* blink_child_spawn(const char* cmd, const blink_list
     box->handle = h;
     return box;
 }
+
+BLINK_RT_FN blink_child_box* blink_child_spawn(const char* cmd, const blink_list* args) {
+    int w = blink_foreign_wait_enter();
+    blink_child_box* r = blink_child_spawn_blocking(cmd, args);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* process.run with limits: timeout_ns, memory and processes < 0 are no such limit, and
@@ -2076,7 +2090,7 @@ BLINK_RT_FN blink_child_box* blink_child_run_limited2(const char* cmd, const bli
                                                       const char* stdin_data, int64_t timeout_ns, int64_t grace_ns,
                                                       int64_t memory, int64_t processes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_child_box* blink_child_run_limited2(const char* cmd, const blink_list* args, int64_t has_stdin,
+BLINK_UNUSED static blink_child_box* blink_child_run_limited2_blocking(const char* cmd, const blink_list* args, int64_t has_stdin,
                                                       const char* stdin_data, int64_t timeout_ns, int64_t grace_ns,
                                                       int64_t memory, int64_t processes) {
     if (timeout_ns < 0 && memory < 0 && processes < 0) return blink_child_run(cmd, args, has_stdin, stdin_data);
@@ -2122,6 +2136,15 @@ BLINK_RT_FN blink_child_box* blink_child_run_limited2(const char* cmd, const bli
     }
     return box;
 }
+
+BLINK_RT_FN blink_child_box* blink_child_run_limited2(const char* cmd, const blink_list* args, int64_t has_stdin,
+                                                      const char* stdin_data, int64_t timeout_ns, int64_t grace_ns,
+                                                      int64_t memory, int64_t processes) {
+    int w = blink_foreign_wait_enter();
+    blink_child_box* r = blink_child_run_limited2_blocking(cmd, args, has_stdin, stdin_data, timeout_ns, grace_ns, memory, processes);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* process.spawn with limits: < 0 is no such limit, and with none it is blink_child_spawn.
@@ -2130,7 +2153,7 @@ BLINK_RT_FN blink_child_box* blink_child_run_limited2(const char* cmd, const bli
 BLINK_RT_FN blink_child_box* blink_child_spawn_limited2(const char* cmd, const blink_list* args, int64_t timeout_ns,
                                                         int64_t grace_ns, int64_t memory, int64_t processes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_child_box* blink_child_spawn_limited2(const char* cmd, const blink_list* args, int64_t timeout_ns,
+BLINK_UNUSED static blink_child_box* blink_child_spawn_limited2_blocking(const char* cmd, const blink_list* args, int64_t timeout_ns,
                                                         int64_t grace_ns, int64_t memory, int64_t processes) {
     if (timeout_ns < 0 && memory < 0 && processes < 0) return blink_child_spawn(cmd, args);
     blink_child_box* box = blink_child_box_new(cmd);
@@ -2187,6 +2210,14 @@ BLINK_RT_FN blink_child_box* blink_child_spawn_limited2(const char* cmd, const b
     box->handle = h;
     return box;
 }
+
+BLINK_RT_FN blink_child_box* blink_child_spawn_limited2(const char* cmd, const blink_list* args, int64_t timeout_ns,
+                                                        int64_t grace_ns, int64_t memory, int64_t processes) {
+    int w = blink_foreign_wait_enter();
+    blink_child_box* r = blink_child_spawn_limited2_blocking(cmd, args, timeout_ns, grace_ns, memory, processes);
+    blink_foreign_wait_exit(w);
+    return r;
+}
 #endif
 
 /* The timeout-only entry points, which a std built before memory and processes calls. */
@@ -2213,7 +2244,7 @@ BLINK_RT_FN blink_child_box* blink_child_spawn_limited(const char* cmd, const bl
  * cannot reach a later process that the OS gave the same pid. */
 BLINK_RT_FN int64_t blink_child_wait(blink_child_box* box);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_child_wait(blink_child_box* box) {
+BLINK_UNUSED static int64_t blink_child_wait_blocking(blink_child_box* box) {
     pthread_mutex_lock(&box->mu);
     if (box->waited) {
         pthread_mutex_unlock(&box->mu);
@@ -2293,6 +2324,13 @@ BLINK_RT_FN int64_t blink_child_wait(blink_child_box* box) {
     box->err = e;
     pthread_mutex_unlock(&box->mu);
     return e;
+}
+
+BLINK_RT_FN int64_t blink_child_wait(blink_child_box* box) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_child_wait_blocking(box);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 

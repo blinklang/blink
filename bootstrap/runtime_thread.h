@@ -26,11 +26,21 @@ typedef struct {
     int queued;
     int slots_free;
     int slot_waiters;
+    /* Counters for the deadlock check, each kept under `mutex`. The tasks that run Blink code
+       are the slots in use (`base - slots_free`). `blink_waiting` counts tasks in a Blink wait.
+       `foreign_waiting` counts tasks in a foreign wait: those that hold a place (`foreign_held`,
+       at most the limit) and those that wait for one. Places go out in ticket order. */
+    int blink_waiting;
+    int foreign_waiting;
+    int foreign_held;
+    unsigned long ticket_next;
+    unsigned long ticket_serve;
     blink_task* queue_head;
     blink_task* queue_tail;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     pthread_cond_t slot_cond;
+    pthread_cond_t foreign_cond;
     pthread_cond_t exited_cond;
     int shutdown;
 } blink_threadpool;
@@ -80,6 +90,60 @@ typedef struct {
   #endif
 #else
 static __thread int __blink_holds_slot = 0;
+#endif
+
+/* 1 while this thread is inside a foreign wait, so a runtime call made under a wrapped @ffi
+   call, or one world operation made of several, is one wait and not two. */
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread int __blink_in_foreign = 0;
+  #else
+    extern __thread int __blink_in_foreign;
+  #endif
+#else
+static __thread int __blink_in_foreign = 0;
+#endif
+
+/* The most tasks that may be inside a foreign call at once (sections/04_effects.md §4.13) and
+   whether the warning for a call that had to queue has been written. The limit is read from
+   BLINK_MAX_FOREIGN_WAITS once, before main, by blink_foreign_limit_init. */
+#define BLINK_FOREIGN_WAITS_DEFAULT 256
+#define BLINK_FOREIGN_WAITS_FLOOR 64
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    int __blink_max_foreign_waits = BLINK_FOREIGN_WAITS_DEFAULT;
+    int __blink_foreign_warned = 0;
+  #else
+    extern int __blink_max_foreign_waits;
+    extern int __blink_foreign_warned;
+  #endif
+#else
+static int __blink_max_foreign_waits = BLINK_FOREIGN_WAITS_DEFAULT;
+static int __blink_foreign_warned = 0;
+#endif
+
+/* Reads BLINK_MAX_FOREIGN_WAITS: ASCII digits only, 64 or more, and no larger than an int
+   holds. Anything else is a usage error that stops the program before main with exit code 2,
+   as a bad BLINK_TRACE does. Every program calls this, one with no async too. */
+BLINK_RT_FN void blink_foreign_limit_init(void);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_foreign_limit_init(void) {
+    const char* env = getenv("BLINK_MAX_FOREIGN_WAITS");
+    if (!env) return;
+    long long v = 0;
+    int ok = env[0] != '\0';
+    for (const char* p = env; ok && *p; p++) {
+        if (*p < '0' || *p > '9') { ok = 0; break; }
+        v = v * 10 + (*p - '0');
+        if (v > 2147483647LL) { ok = 0; break; }
+    }
+    if (ok && v < BLINK_FOREIGN_WAITS_FLOOR) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "error: BLINK_MAX_FOREIGN_WAITS=\"%s\" is not a count of %d or more\n", env, BLINK_FOREIGN_WAITS_FLOOR);
+        exit(2);
+    }
+    __blink_max_foreign_waits = (int)v;
+}
 #endif
 
 BLINK_RT_FN void* blink_threadpool_worker(void* arg);
@@ -198,12 +262,18 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
     pool->queued = 0;
     pool->slots_free = thread_count - 1;
     pool->slot_waiters = 0;
+    pool->blink_waiting = 0;
+    pool->foreign_waiting = 0;
+    pool->foreign_held = 0;
+    pool->ticket_next = 0;
+    pool->ticket_serve = 0;
     pool->queue_head = NULL;
     pool->queue_tail = NULL;
     pool->shutdown = 0;
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->cond, NULL);
     pthread_cond_init(&pool->slot_cond, NULL);
+    pthread_cond_init(&pool->foreign_cond, NULL);
     pthread_cond_init(&pool->exited_cond, NULL);
     __blink_holds_slot = 1;
     pthread_mutex_lock(&pool->mutex);
@@ -276,6 +346,7 @@ BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool) {
     pthread_mutex_destroy(&pool->mutex);
     pthread_cond_destroy(&pool->cond);
     pthread_cond_destroy(&pool->slot_cond);
+    pthread_cond_destroy(&pool->foreign_cond);
     pthread_cond_destroy(&pool->exited_cond);
     GC_FREE(pool);
 }
@@ -295,21 +366,41 @@ BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool) {
 BLINK_UNUSED static blink_threadpool* __blink_pool = NULL;
 #endif
 
-/* ── Blink waits: give the run slot back ───────────────────────────────
+/* ── Waits: give the run slot back ─────────────────────────────────────
    Every Blink wait (handle await, scope join, send on a full buffer, recv on an empty one) calls
    enter before it sleeps and exit after it has let go of its own mutex, so a task that waits holds
-   no slot another task needs. A foreign wait will extend this pair with a counted limit. Homed
-   handlers (sections/04_effects.md §4.15.4) are serviced at enter. `held` is the caller's mutex:
-   enter lets go of it before it panics, so a caught panic leaves it free. */
+   no slot another task needs. A foreign wait (a call that can wait for the world) gives the slot
+   back the same way and then takes one of the limited places for foreign calls. Homed handlers
+   (sections/04_effects.md §4.15.4) are serviced at enter. `held` is the caller's mutex: enter
+   lets go of it before it panics, so a caught panic leaves it free. */
+BLINK_RT_FN void blink_slot_give_locked(blink_threadpool* pool);
+BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool);
 BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held);
 BLINK_RT_FN void blink_wait_exit(int entered);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+/* Caller holds pool->mutex and the thread holds a slot. */
+BLINK_RT_FN void blink_slot_give_locked(blink_threadpool* pool) {
+    __blink_holds_slot = 0;
+    pool->slots_free++;
+}
+
+/* Caller holds pool->mutex. A task that waits for a slot goes before queued work. */
+BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool) {
+    pool->slot_waiters++;
+    while (pool->slots_free == 0) {
+        pthread_cond_wait(&pool->slot_cond, &pool->mutex);
+    }
+    pool->slot_waiters--;
+    pool->slots_free--;
+    __blink_holds_slot = 1;
+}
+
 BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held) {
     blink_threadpool* pool = __blink_pool;
     if (!pool || !__blink_holds_slot) return 0;
     pthread_mutex_lock(&pool->mutex);
-    __blink_holds_slot = 0;
-    pool->slots_free++;
+    blink_slot_give_locked(pool);
+    pool->blink_waiting++;
     int grown = blink_threadpool_grow_locked(pool);
     int n = pool->workers;
     if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
@@ -322,21 +413,79 @@ BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held) {
     }
     return 1;
 }
-#endif
 
-BLINK_RT_FN void blink_wait_exit(int entered);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_wait_exit(int entered) {
     if (!entered) return;
     blink_threadpool* pool = __blink_pool;
     pthread_mutex_lock(&pool->mutex);
-    pool->slot_waiters++;
-    while (pool->slots_free == 0) {
-        pthread_cond_wait(&pool->slot_cond, &pool->mutex);
+    pool->blink_waiting--;
+    blink_slot_take_locked(pool);
+    pthread_mutex_unlock(&pool->mutex);
+}
+#endif
+
+/* A foreign wait: the call about to run can wait for the world. Enter gives the slot back,
+   then takes a place under BLINK_MAX_FOREIGN_WAITS. Past the limit the task waits for a place
+   in ticket order, holding no slot, and the first call that queues writes one warning line.
+   Exit gives the place back and takes a slot as a Blink wait does. Both return at once in a
+   thread that holds no slot (a program with no async, a thread outside the pool) and in a
+   call made under another foreign wait of the same thread. */
+BLINK_RT_FN int blink_foreign_wait_enter(void);
+BLINK_RT_FN void blink_foreign_wait_exit(int entered);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int blink_foreign_wait_enter(void) {
+    blink_threadpool* pool = __blink_pool;
+    if (!pool || !__blink_holds_slot || __blink_in_foreign) return 0;
+    pthread_mutex_lock(&pool->mutex);
+    blink_slot_give_locked(pool);
+    pool->foreign_waiting++;
+    int grown = blink_threadpool_grow_locked(pool);
+    int n = pool->workers;
+    if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
+    if (pool->queued > 0) pthread_cond_signal(&pool->cond);
+    if (!grown) {
+        pool->foreign_waiting--;
+        blink_slot_take_locked(pool);
+        pthread_mutex_unlock(&pool->mutex);
+        blink_threadpool_grow_failed(n);
     }
-    pool->slot_waiters--;
-    pool->slots_free--;
-    __blink_holds_slot = 1;
+    unsigned long ticket = pool->ticket_next++;
+    int queued = 0;
+    while (ticket != pool->ticket_serve || pool->foreign_held >= __blink_max_foreign_waits) {
+        if (!queued) {
+            queued = 1;
+            if (!__blink_foreign_warned) {
+                __blink_foreign_warned = 1;
+                char msg[200];
+                snprintf(msg, sizeof msg,
+                    "warning: %d tasks wait in foreign calls (BLINK_MAX_FOREIGN_WAITS=%d); other foreign calls wait for a free place\n",
+                    __blink_max_foreign_waits, __blink_max_foreign_waits);
+                /* The pool never writes out under its lock. */
+                pthread_mutex_unlock(&pool->mutex);
+                fputs(msg, stderr);
+                pthread_mutex_lock(&pool->mutex);
+                continue;
+            }
+        }
+        pthread_cond_wait(&pool->foreign_cond, &pool->mutex);
+    }
+    pool->ticket_serve++;
+    pool->foreign_held++;
+    pthread_cond_broadcast(&pool->foreign_cond);
+    pthread_mutex_unlock(&pool->mutex);
+    __blink_in_foreign = 1;
+    return 1;
+}
+
+BLINK_RT_FN void blink_foreign_wait_exit(int entered) {
+    if (!entered) return;
+    blink_threadpool* pool = __blink_pool;
+    __blink_in_foreign = 0;
+    pthread_mutex_lock(&pool->mutex);
+    pool->foreign_held--;
+    pool->foreign_waiting--;
+    pthread_cond_broadcast(&pool->foreign_cond);
+    blink_slot_take_locked(pool);
     pthread_mutex_unlock(&pool->mutex);
 }
 #endif

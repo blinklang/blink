@@ -1,0 +1,71 @@
+// sections/04_effects.md §4.13: a task in a foreign wait gives its run slot back. Each program
+// runs under `taskset -c 0-1`, so the pool has two slots, and eight tasks must be inside a
+// foreign wait together. With a slot held during the call the third task never starts.
+
+import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
+
+fn run_two_slots(src: Str, stem: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    let bin = "{dir}/{stem}_bin"
+    fs.write(path, src.replace("@DIR@", dir)).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    let r = process.run("sh", ["-c", "timeout 60 taskset -c 0-1 {bin}"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    r
+}
+
+test "eight tasks wait in child processes at once on a two-slot pool" {
+    let r = run_two_slots(#"
+fn wait_for_all(i: Int) -> Int ! Process.Spawn {
+    let script = "touch @DIR@/m{i}; n=0; while [ $(ls @DIR@ | grep -c '^m') -lt 8 ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; [ $(ls @DIR@ | grep -c '^m') -ge 8 ]"
+    let res = process.run("sh", ["-c", script])
+    match res {
+        Ok(p) => if p.success() { 1 } else { 0 }
+        Err(_) => 0
+    }
+}
+
+fn main() ! Async, IO, Process.Spawn {
+    let mut hs: List[Handle[Int]] = []
+    for i in 0..8 {
+        hs.push(async.spawn(fn() { wait_for_all(i) }))
+    }
+    let mut ok = 0
+    for h in hs { ok += h.await }
+    io.println("overlapped {ok}")
+}
+"#, "foreign_overlap_process")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("overlapped 8"), "out [{r.out}] err [{r.err_out}]")
+}
+
+test "eight tasks wait in an @ffi call at once on a two-slot pool" {
+    let r = run_two_slots(#"
+@ffi("usleep", header: "unistd.h")
+fn c_usleep(us: U32) -> I32 ! Time.Sleep
+
+fn main() ! Async, IO, Env.Exit {
+    let ch = channel.new[Int](buffer: 8)
+    for i in 0..8 {
+        let _h = async.spawn(fn() {
+            ch.send(i)
+            let _r = c_usleep(600000000)
+            0
+        })
+    }
+    let mut seen = 0
+    for _ in 0..8 {
+        let _v = ch.recv()
+        seen += 1
+    }
+    io.println("in {seen}")
+    env.exit(0)
+}
+"#, "foreign_overlap_ffi")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("in 8"), "out [{r.out}] err [{r.err_out}]")
+}

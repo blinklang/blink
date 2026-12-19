@@ -1,0 +1,43 @@
+// A read of stdin waits for the world, so the task gives its run slot back. The reader holds the
+// stdin lock for the whole read, so a second reader that takes the free slot must wait for that
+// lock without a slot: if it kept the slot, the first reader could not take one back to finish
+// and unlock. The program runs under `taskset -c 0`, a one-slot pool. A helper writes the two
+// input lines only after both tasks have started, and the first read is still waiting then.
+
+import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
+
+test "two tasks that read a line of stdin on a one-slot pool each get one" {
+    let dir = "{compile_test_helpers.scratch_root()}/stdin_one_slot_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/prog.bl"
+    let bin = "{dir}/prog_bin"
+    let src = #"
+fn reader(i: Int) -> Str ! IO, FS.Write {
+    fs.write("@DIR@/m{i}", "x").unwrap()
+    match io.read_line() {
+        Some(l) => l
+        None => "eof"
+    }
+}
+
+fn main() ! Async, IO, FS.Write {
+    let mut hs: List[Handle[Str]] = []
+    for i in 0..2 {
+        hs.push(async.spawn(fn() { reader(i) }))
+    }
+    let mut got: List[Str] = []
+    for h in hs { got.push(h.await) }
+    got.sort()
+    io.println("lines {got.join(",")}")
+}
+"#
+    fs.write(path, src.replace("@DIR@", dir)).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    let feed = "n=0; while [ $(ls {dir} | grep -c '^m') -lt 2 ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; sleep 1; echo first; echo second"
+    let r = process.run("sh", ["-c", "( {feed} ) | timeout 60 taskset -c 0 {bin}"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("lines first,second"), "out [{r.out}] err [{r.err_out}]")
+}

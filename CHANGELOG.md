@@ -26,6 +26,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A `[native-dependencies]` key `c`, `m`, `libc` or `libm` is now error E0841 CompilerManagedNativeDep (section 9.1.2).** The runtime already links these libraries. Delete the entry.
 - **A `[native-dependencies]` key, or the library argument of a two-argument `@ffi`, with a byte other than an ASCII letter, a digit or `_ . + -` is now error E0864 InvalidNativeDepName (section 9.1.2).** The name goes into a link flag. Rename the library to a plain name.
 
+- **A bad `BLINK_MAX_FOREIGN_WAITS` now stops every program before `main` (section 4.13).** The variable caps how many tasks wait in foreign calls at once. A value that is empty, has a byte other than an ASCII digit, has a sign, is below 64 or does not fit in an `Int` prints `error: BLINK_MAX_FOREIGN_WAITS="<value>" is not a count of 64 or more` on stderr and exits 2. Before, the name had no meaning. Unset it, or set a count of 64 or more. The default is 256.
+
 ## What's New (v0.66.0)
 
 - **`assert_matches(value, pattern)` tests a value against a match pattern (section 2.20).** `assert_matches(r, Err(OrderError.InsufficientStock(_, _)))` passes when the value fits the pattern, and fails with the value and the pattern shown. A third argument is a message that runs only on failure. The second operand is a pattern, not an expression: a bare uppercase name is a variant, never a binding, and a lowercase name binds but cannot be read after the pattern. The call works inside and outside a `test` block, like `assert`. A failure shows the value as `debug()` text, and the value's type needs `Debug`.

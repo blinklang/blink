@@ -98,3 +98,19 @@ continuations. It removes the thread per Blink wait. Out of scope here.
 - More foreign waits than the limit: the program ends and stderr has the line once.
 - 1 000 CPU-bound tasks keep the thread count at base plus a small constant.
 - A `! ()` `@ffi` call emits no enter/exit; a call with a world row does.
+
+## As built
+
+**Hook.** `blink_foreign_wait_enter()` and `blink_foreign_wait_exit(int)` (bootstrap/runtime_thread.h). Enter, under the pool lock: give the slot back (the same helper a Blink wait uses, so a slot waiter or queued work gets it), count the task as in a foreign wait, start a worker if work is queued and none is idle, take a ticket, and wait on `foreign_cond` until the ticket is next and fewer than the limit hold a place. The loop runs without a slot, so a queued call never blocks other tasks. The ticket order is FIFO. The first call that has to queue writes the one warning line (pool lock released, once per process) and re-checks. Exit clears the thread-local flag, frees the place, wakes the queue and takes a slot as `blink_wait_exit` does. Enter returns 0 and exit does nothing when the thread holds no slot (a program with no async, a thread outside the pool) and when the thread is already in a foreign wait, so a nested call (an `@ffi` call inside a runtime op that is itself wrapped) brackets once.
+
+**Counters** (under the pool mutex, for the deadlock check): running = `base - slots_free`; `foreign_waiting` = tasks that hold a place or queue for one; `foreign_held` = places in use; `blink_waiting` = tasks in a Blink wait.
+
+**Limit.** `blink_foreign_limit_init()` runs in the generated `main` shim right after `GC_INIT`, in every program. It reads the variable once into `__blink_max_foreign_waits`; a later `env.set_var` has no effect.
+
+**`@ffi` calls.** The pair sits in the per-fn C wrapper that the compiler writes for each `@ffi` fn (`foreign_call_block` and `foreign_cast_back_block` in src/cg_decl.bl), not at each call site. One site covers a direct call and a call through a fn value. The wrapper brackets only a fn whose row is not the spelled empty row `! ()`. The place is given back before the answer is returned, and before the cast-back of a pointer or string answer. A binding whose symbol is the runtime's own `blink_<name>` has no wrapper; the runtime brackets its own blocking calls instead.
+
+**Runtime sites that bracket themselves** (each wraps its whole op, so its inner reads, polls and sleeps count once): `time` sleep; `blink_read_file`, `blink_write_file`, `blink_list_dir`; stdin read_bytes, read_line and read_all; `blink_read`, `blink_write`, `blink_recv`, `blink_send`, `blink_open`, `blink_waitpid`; TCP listen, accept, connect, read, read_bytes, read_all, send_all; unix socket connect, accept (once and with a wait), wait_any, read_line, write; process run, spawn, wait and their limited variants. The limits thread, the SIGCHLD helper and other runtime threads hold no slot, so the hook does nothing there.
+
+**Locks.** The pair goes outside any runtime lock the op takes: exit takes a slot back, and a task that holds a slot may wait for that lock. The stdin reads bracket the stdin lock (enter before the lock, exit after the unlock). No other wrapped site holds a runtime lock across the pair: the pid table, box and limits locks are taken inside ops that are bracketed from outside, and the file, socket, errno and sleep sites take none.
+
+**Cost.** A file read of a task now gives its slot back, so a task that reads a file can make the pool start a thread for queued work. A test that counts pool threads must not read `/proc` inside a task.

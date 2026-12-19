@@ -1,0 +1,88 @@
+// sections/04_effects.md §4.13 "Setting the limit": BLINK_MAX_FOREIGN_WAITS is read once before
+// main, in every program. A value below 64 or one that is not a plain count stops the program
+// with exit code 2, a line on stderr naming the variable and the value, and no output from main.
+
+import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
+
+fn build_program(src: Str, stem: Str) -> Str ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    let bin = "{dir}/{stem}_bin"
+    fs.write(path, src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    bin
+}
+
+fn run_with_limit(bin: Str, setting: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "{setting} timeout 60 {bin}"]).unwrap()
+}
+
+fn exit_code(r: ProcessResult) -> Int {
+    match r.end {
+        ChildEnd.Exited(n) => n
+        _ => -1
+    }
+}
+
+fn assert_refused(bin: Str, value: Str) ! Process.Spawn {
+    let r = run_with_limit(bin, "BLINK_MAX_FOREIGN_WAITS='{value}'")
+    assert(exit_code(r) == 2, "value [{value}]: exit {exit_code(r)} out [{r.out}] err [{r.err_out}]")
+    assert(r.err_out.contains("BLINK_MAX_FOREIGN_WAITS"), "value [{value}]: err [{r.err_out}]")
+    assert(r.err_out.contains(value), "value [{value}]: err [{r.err_out}]")
+    assert(!r.out.contains("main ran"), "value [{value}]: main ran")
+}
+
+fn assert_accepted(bin: Str, setting: Str) ! Process.Spawn {
+    let r = run_with_limit(bin, setting)
+    assert(exit_code(r) == 0, "setting [{setting}]: exit {exit_code(r)} err [{r.err_out}]")
+    assert(r.out.contains("main ran"), "setting [{setting}]: out [{r.out}]")
+}
+
+test "a program with no async refuses a bad limit before main and accepts a good one" {
+    let bin = build_program(#"
+fn main() ! IO {
+    io.println("main ran")
+}
+"#, "foreign_limit_plain")
+    assert_accepted(bin, "env -u BLINK_MAX_FOREIGN_WAITS")
+    assert_accepted(bin, "BLINK_MAX_FOREIGN_WAITS=64")
+    assert_accepted(bin, "BLINK_MAX_FOREIGN_WAITS=512")
+    assert_refused(bin, "16")
+    assert_refused(bin, "63")
+    assert_refused(bin, "abc")
+    assert_refused(bin, "+100")
+    assert_refused(bin, "-100")
+    assert_refused(bin, "99999999999999999999999")
+    assert_refused(bin, "6 4")
+    let empty = run_with_limit(bin, "BLINK_MAX_FOREIGN_WAITS=")
+    assert(exit_code(empty) == 2, "empty value: exit {exit_code(empty)} out [{empty.out}]")
+    assert(empty.err_out.contains("BLINK_MAX_FOREIGN_WAITS"), empty.err_out)
+    compile_test_helpers.sh("rm -rf $(dirname {bin})")
+}
+
+test "a program that spawns tasks refuses a bad limit before main and runs with a good one" {
+    let bin = build_program(#"
+fn main() ! Async, IO {
+    let h = async.spawn(fn() { 7 })
+    io.println("main ran {h.await}")
+}
+"#, "foreign_limit_async")
+    assert_accepted(bin, "BLINK_MAX_FOREIGN_WAITS=512")
+    assert_refused(bin, "16")
+    assert_refused(bin, "abc")
+    compile_test_helpers.sh("rm -rf $(dirname {bin})")
+}
+
+test "a later env.set_var does not change the limit" {
+    let bin = build_program(#"
+fn main() ! Env.Write, IO {
+    env.set_var("BLINK_MAX_FOREIGN_WAITS", "1")
+    io.println("main ran")
+}
+"#, "foreign_limit_set_var")
+    assert_accepted(bin, "BLINK_MAX_FOREIGN_WAITS=100")
+    compile_test_helpers.sh("rm -rf $(dirname {bin})")
+}

@@ -1,0 +1,75 @@
+// sections/07_trust_modules_metadata.md §9.1 "The row decides if a call is a wait": the C wrapper
+// of an @ffi fn with a row other than `! ()` brackets its call with the foreign-wait hook, and
+// the wrapper of a `! ()` fn does not. A fn value of the first kind calls the same wrapper, so
+// an indirect call is bracketed once.
+
+import compile_test_helpers
+
+fn emit_c(src: Str, stem: Str) -> Str ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    fs.write(path, src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build --emit c {path} -o {dir}/out"]).unwrap()
+    assert(b.success(), "emit failed: {b.out}{b.err_out}")
+    let c = fs.read("{dir}/out.c").unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    c
+}
+
+// The text of the C function whose definition line starts with `head`, up to its closing brace.
+fn body_of(c: Str, head: Str) -> Str {
+    let start = c.index_of("\n{head}") ?? -1
+    assert(start >= 0, "no definition of {head}")
+    let rest = c.substring(start + 1, c.len())
+    let end = rest.index_of("\n}\n") ?? -1
+    assert(end >= 0, "unterminated {head}")
+    rest.substring(0, end)
+}
+
+fn count_of(text: Str, needle: Str) -> Int {
+    text.split(needle).len() - 1
+}
+
+test "an @ffi wrapper with a world row brackets its call and one with an empty row does not" {
+    let c = emit_c(#"
+@ffi("abs", header: "stdlib.h")
+fn c_abs(x: I32) -> I32 ! ()
+
+@ffi("usleep", header: "unistd.h")
+fn c_usleep(us: U32) -> I32 ! Time.Sleep
+
+fn main() ! IO, Time.Sleep {
+    let f = c_usleep
+    let _a = f(1)
+    io.println("{c_abs(-3)}")
+}
+"#, "ffi_wait_hook_by_row")
+    let sleep_body = body_of(c, "int32_t blink_2c_1usleep(uint32_t b_us) \{")
+    let abs_body = body_of(c, "int32_t blink_2c_1abs(int32_t b_x) \{")
+    assert(sleep_body.contains("blink_foreign_wait_enter"), sleep_body)
+    assert(sleep_body.contains("blink_foreign_wait_exit"), sleep_body)
+    assert(!abs_body.contains("blink_foreign_wait"), abs_body)
+    let enters = count_of(c, "blink_foreign_wait_enter(")
+    let exits = count_of(c, "blink_foreign_wait_exit(")
+    assert(enters == 1, "enter sites: {enters}")
+    assert(exits == 1, "exit sites: {exits}")
+}
+
+test "a wrapper that returns a pointer brackets the call before the answer is cast back" {
+    let c = emit_c(#"
+@ffi("getenv", header: "stdlib.h")
+fn c_getenv(name: Ptr[U8]) -> Ptr[U8] ! Env.Read
+
+fn main() ! IO, Env.Read {
+    with ffi.scope() as scope {
+        let p = c_getenv(scope.cstr("HOME"))
+        io.println("{p.is_null()}")
+    }
+}
+"#, "ffi_wait_hook_pointer_answer")
+    let enters = count_of(c, "blink_foreign_wait_enter(")
+    let exits = count_of(c, "blink_foreign_wait_exit(")
+    assert(enters == 1, "enter sites: {enters}")
+    assert(exits == 1, "exit sites: {exits}")
+}

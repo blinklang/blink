@@ -54,21 +54,49 @@ BLINK_RT_FN int64_t blink_recv(int32_t fd, void* buf, uint64_t len, int32_t flag
 BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_t flags);
 BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int64_t blink_read(int32_t fd, void* buf, uint64_t count) {
+BLINK_UNUSED static int64_t blink_read_blocking(int32_t fd, void* buf, uint64_t count) {
     ssize_t n = read(fd, buf, (size_t)count);
     return n < 0 ? -(int64_t)errno : (int64_t)n;
 }
-BLINK_RT_FN int64_t blink_write(int32_t fd, const void* buf, uint64_t count) {
+
+BLINK_RT_FN int64_t blink_read(int32_t fd, void* buf, uint64_t count) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_read_blocking(fd, buf, count);
+    blink_foreign_wait_exit(w);
+    return r;
+}
+BLINK_UNUSED static int64_t blink_write_blocking(int32_t fd, const void* buf, uint64_t count) {
     ssize_t n = write(fd, buf, (size_t)count);
     return n < 0 ? -(int64_t)errno : (int64_t)n;
 }
-BLINK_RT_FN int64_t blink_recv(int32_t fd, void* buf, uint64_t len, int32_t flags) {
+
+BLINK_RT_FN int64_t blink_write(int32_t fd, const void* buf, uint64_t count) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_write_blocking(fd, buf, count);
+    blink_foreign_wait_exit(w);
+    return r;
+}
+BLINK_UNUSED static int64_t blink_recv_blocking(int32_t fd, void* buf, uint64_t len, int32_t flags) {
     ssize_t n = recv(fd, buf, (size_t)len, flags);
     return n < 0 ? -(int64_t)errno : (int64_t)n;
 }
-BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_t flags) {
+
+BLINK_RT_FN int64_t blink_recv(int32_t fd, void* buf, uint64_t len, int32_t flags) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_recv_blocking(fd, buf, len, flags);
+    blink_foreign_wait_exit(w);
+    return r;
+}
+BLINK_UNUSED static int64_t blink_send_blocking(int32_t fd, const void* buf, uint64_t len, int32_t flags) {
     ssize_t n = send(fd, buf, (size_t)len, flags);
     return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+
+BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_t flags) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_send_blocking(fd, buf, len, flags);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen) {
     return getentropy(buf, (size_t)buflen) == 0 ? 0 : -(int32_t)errno;
@@ -95,19 +123,33 @@ BLINK_RT_FN int64_t blink_rmdir(const void* path) {
 BLINK_RT_FN int64_t blink_mkdir(const void* path, uint32_t mode) {
     return mkdir((const char*)path, (mode_t)mode) == 0 ? 0 : -(int64_t)errno;
 }
-BLINK_RT_FN int64_t blink_open(const void* path, int32_t flags) {
+BLINK_UNUSED static int64_t blink_open_blocking(const void* path, int32_t flags) {
     int fd = open((const char*)path, flags);
     return fd < 0 ? -(int64_t)errno : (int64_t)fd;
+}
+
+BLINK_RT_FN int64_t blink_open(const void* path, int32_t flags) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_open_blocking(path, flags);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 BLINK_RT_FN int64_t blink_access(const void* path, int32_t mode) {
     return access((const char*)path, mode) == 0 ? 0 : -(int64_t)errno;
 }
-BLINK_RT_FN int64_t blink_waitpid(int32_t pid, int32_t* status, int32_t options) {
+BLINK_UNUSED static int64_t blink_waitpid_blocking(int32_t pid, int32_t* status, int32_t options) {
     int st = 0;
     pid_t r = waitpid((pid_t)pid, &st, options);
     if (r < 0) return -(int64_t)errno;
     if (status) *status = (int32_t)st;
     return (int64_t)r;
+}
+
+BLINK_RT_FN int64_t blink_waitpid(int32_t pid, int32_t* status, int32_t options) {
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_waitpid_blocking(pid, status, options);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 BLINK_RT_FN int64_t blink_readlink(const void* path, void* buf, uint64_t size) {
     ssize_t n = readlink((const char*)path, (char*)buf, (size_t)size);

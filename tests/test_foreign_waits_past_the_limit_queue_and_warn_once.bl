@@ -1,0 +1,80 @@
+// sections/04_effects.md §4.13 "The limit on foreign waits": with BLINK_MAX_FOREIGN_WAITS=64 and
+// 100 tasks that start a child process, 64 wait in the call and 36 wait for a place. Each child
+// ends once 64 children are alive, so the program ends. Stderr has one warning line, however
+// many calls queue.
+
+import compile_test_helpers
+import std.process.{ProcessResult}
+
+fn run_limited(src: Str, stem: Str, limit: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    let bin = "{dir}/{stem}_bin"
+    fs.write(path, src.replace("@DIR@", dir)).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    let r = process.run("sh", ["-c", "BLINK_MAX_FOREIGN_WAITS={limit} timeout 120 {bin}"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    r
+}
+
+fn count_lines_with(text: Str, needle: Str) -> Int {
+    let mut n = 0
+    for line in text.split("\n") {
+        if line.contains(needle) { n += 1 }
+    }
+    n
+}
+
+test "calls past the limit wait for a place and the program writes one warning line" {
+    let r = run_limited(#"
+fn wait_for_limit(i: Int) -> Int ! Process.Spawn {
+    let script = "touch @DIR@/m{i}; n=0; while [ ! -e @DIR@/go ] && [ $n -lt 400 ]; do if [ $(ls @DIR@ | grep -c '^m') -ge 64 ]; then touch @DIR@/go; fi; sleep 0.05; n=$((n+1)); done; [ -e @DIR@/go ]"
+    let res = process.run("sh", ["-c", script])
+    match res {
+        Ok(p) => if p.success() { 1 } else { 0 }
+        Err(_) => 0
+    }
+}
+
+fn main() ! Async, IO, Process.Spawn {
+    let mut hs: List[Handle[Int]] = []
+    for i in 0..100 {
+        hs.push(async.spawn(fn() { wait_for_limit(i) }))
+    }
+    let mut ok = 0
+    for h in hs { ok += h.await }
+    io.println("finished {ok}")
+}
+"#, "foreign_past_limit", "64")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("finished 100"), "out [{r.out}] err [{r.err_out}]")
+    let warned = count_lines_with(r.err_out, "BLINK_MAX_FOREIGN_WAITS")
+    assert(warned == 1, "warning lines {warned}, err [{r.err_out}]")
+    assert(r.err_out.contains("64"), r.err_out)
+    assert(r.err_out.starts_with("warning:"), r.err_out)
+}
+
+test "no warning is written while every foreign wait finds a place" {
+    let r = run_limited(#"
+fn main() ! Async, IO, Process.Spawn {
+    let mut hs: List[Handle[Int]] = []
+    for i in 0..10 {
+        hs.push(async.spawn(fn() {
+            let res = process.run("true", [])
+            match res {
+                Ok(_) => i
+                Err(_) => 0
+            }
+        }))
+    }
+    let mut n = 0
+    for h in hs { n += h.await }
+    io.println("finished {n}")
+}
+"#, "foreign_under_limit", "64")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("finished 45"), "out [{r.out}] err [{r.err_out}]")
+    assert(!r.err_out.contains("BLINK_MAX_FOREIGN_WAITS"), r.err_out)
+}

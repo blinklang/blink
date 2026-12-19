@@ -70,7 +70,9 @@ typedef struct {
 } blink_stdin_fault_t;
 
 /* Reads more of fd 0 onto the end of the buffer. Returns the count read, 0 at end of input,
-   or -errno when the read fails. The caller holds blink_stdin_mu. */
+   or -errno when the read fails. The caller holds blink_stdin_mu, so the caller brackets the
+   lock with a foreign wait: enter before the lock, exit after the unlock. A wait that ended
+   under the lock would take a slot back while a reader that holds a slot waits for the lock. */
 BLINK_RT_FN int64_t blink_stdin_fill(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_stdin_fill(void) {
@@ -189,6 +191,7 @@ BLINK_RT_FN blink_bytes* blink_stdin_read_bytes(int64_t n) {
     }
     blink_stdin_reader_t* r = &blink_stdin_reader;
     blink_stdin_fault_t f = {0, NULL, 0};
+    int w = blink_foreign_wait_enter();
     pthread_mutex_lock(&blink_stdin_mu);
     blink_stdin_fill_to(n, &f);
     blink_bytes* b = NULL;
@@ -204,6 +207,7 @@ BLINK_RT_FN blink_bytes* blink_stdin_read_bytes(int64_t n) {
         blink_stdin_advance(take);
     }
     pthread_mutex_unlock(&blink_stdin_mu);
+    blink_foreign_wait_exit(w);
     blink_stdin_raise("io.read_bytes", &f, site);
     return b;
 }
@@ -217,6 +221,7 @@ BLINK_RT_FN const char* blink_stdin_read_line(void) {
     blink_stdin_reader_t* r = &blink_stdin_reader;
     blink_stdin_fault_t f = {0, NULL, 0};
     const char* line = NULL;
+    int w = blink_foreign_wait_enter();
     pthread_mutex_lock(&blink_stdin_mu);
     int64_t scanned = 0;
     for (;;) {
@@ -240,6 +245,7 @@ BLINK_RT_FN const char* blink_stdin_read_line(void) {
         }
     }
     pthread_mutex_unlock(&blink_stdin_mu);
+    blink_foreign_wait_exit(w);
     blink_stdin_raise("io.read_line", &f, site);
     return line;
 }
@@ -252,12 +258,14 @@ BLINK_RT_FN const char* blink_stdin_read_all(void) {
     blink_stdin_site_t site = blink_stdin_take_site();
     blink_stdin_fault_t f = {0, NULL, 0};
     const char* all = NULL;
+    int w = blink_foreign_wait_enter();
     pthread_mutex_lock(&blink_stdin_mu);
     blink_stdin_fill_to(INT64_MAX, &f);
     if (f.err == 0) {
         all = blink_stdin_take_text(blink_stdin_reader.end - blink_stdin_reader.start, 0, &f);
     }
     pthread_mutex_unlock(&blink_stdin_mu);
+    blink_foreign_wait_exit(w);
     blink_stdin_raise("io.read_all", &f, site);
     return all;
 }

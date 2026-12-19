@@ -53,7 +53,7 @@ import ir.{
 }
 import mono.{has_own_binders, instances, is_poly_impl}
 import typecheck.{
-    TyKind, tc_default_trait_node, tc_decl_is_ffi_fn, tc_decl_param_tid, tc_enum_has_payload, tc_enum_variant_slots, tc_evar_field_slots,
+    TyKind, TYPE_INT, tc_default_trait_node, tc_decl_is_ffi_fn, tc_decl_param_tid, tc_enum_has_payload, tc_enum_variant_slots, tc_evar_field_slots,
     tc_evar_name, tc_evfield_name,
     tc_evfield_tid, tc_resolve, tc_sfield_name, tc_sfield_tid, tc_struct_field_slots,
     make_handler_type, tc_effect_ident, tc_member_tid_at_instance, tc_impl_trait_id, builtin_op_module,
@@ -61,7 +61,7 @@ import typecheck.{
     tc_lookup_node_tid, tc_type_str, tc_void_tid, DECL_NODE_AMBIGUOUS, TYPE_STR, io_derived_ops,
 }
 import parser.{
-    get_annotation, is_foreign_binding, is_handle_type, get_str_named_arg, node_effects, parser_live_ranges, node_elements, node_fields,
+    get_annotation, is_foreign_binding, is_handle_type, get_str_named_arg, node_effects, node_empty_row_line, parser_live_ranges, node_elements, node_fields,
     node_body, node_is_pub, node_methods, node_name, node_params, node_type_ann,
     node_type_params, node_value, sublist_get, sublist_length,
 }
@@ -1140,9 +1140,44 @@ fn foreign_call_block(fn_node: Int, symbol: Str, ret: Str, pass: ForeignPass, an
     } else {
         direct
     }
+    let waits = foreign_call_waits(fn_node)
+    let wait = c_mint_local("ffi_wait")
     let mut stmts = [..pass.prep]
-    stmts.push(if drops { ir_expr_stmt(fn_node, call) } else { ir_return(fn_node, call) })
+    if waits { stmts.push(foreign_wait_enter_stmt(fn_node, wait)) }
+    if drops {
+        stmts.push(ir_expr_stmt(fn_node, call))
+        if waits { stmts.push(foreign_wait_exit_stmt(fn_node, wait)) }
+    } else if waits {
+        // The place is given back before the answer leaves the wrapper.
+        let answer_local = c_mint_local("ffi_ans")
+        stmts.push(ir_let(tid, fn_node, ret, answer_local, SlotForm.Inline, call))
+        stmts.push(foreign_wait_exit_stmt(fn_node, wait))
+        stmts.push(ir_return(fn_node, ir_var_ref(tid, fn_node, ret, answer_local, SlotForm.Inline)))
+    } else {
+        stmts.push(ir_return(fn_node, call))
+    }
     ir_block(fn_node, stmts)
+}
+
+// Whether a call of this `@ffi` fn is a foreign wait (sections/07_trust_modules_metadata.md
+// §9.1, *The row decides if a call is a wait*): its row is not the empty row `! ()`. The
+// wrapper carries the hook, so a call through a fn value is bracketed as a direct call is.
+// A binding whose symbol is the runtime's own `blink_<name>` has no wrapper; the runtime
+// brackets each of its blocking calls itself.
+fn foreign_call_waits(fn_node: Int) -> Bool ! State {
+    tc_decl_is_ffi_fn(fn_node) && node_empty_row_line(fn_node) == -1
+}
+
+fn foreign_wait_enter_stmt(fn_node: Int, local: Str) -> Int ! State {
+    let enter = ir_call_runtime(TYPE_INT, fn_node, "int", c_runtime_helper("foreign_wait_enter"), SlotForm.Inline, [])
+    ir_let(TYPE_INT, fn_node, "int", local, SlotForm.Inline, enter)
+}
+
+fn foreign_wait_exit_stmt(fn_node: Int, local: Str) -> Int ! State {
+    let void_lay = layout_of(tc_void_tid(), Position.Return)
+    let entered = ir_var_ref(TYPE_INT, fn_node, "int", local, SlotForm.Inline)
+    ir_expr_stmt(fn_node, ir_call_runtime(tc_void_tid(), fn_node, void_lay.c_spelling,
+        c_runtime_helper("foreign_wait_exit"), void_lay.slot_form, [entered]))
 }
 
 // A mirror that comes back arrives as the C struct the header names, a pointer to a
@@ -1158,8 +1193,12 @@ fn foreign_cast_back_block(fn_node: Int, tid: Int, symbol: Str, ret: Str, header
     let held = c_mint_local("ffi_ret")
     let call = ir_call_direct(tid, fn_node, held_type, symbol, SlotForm.Inline, pass.args)
     let answer = ir_var_ref(tid, fn_node, held_type, held, SlotForm.Inline)
+    let waits = foreign_call_waits(fn_node)
+    let wait = c_mint_local("ffi_wait")
     let mut stmts = [..pass.prep]
+    if waits { stmts.push(foreign_wait_enter_stmt(fn_node, wait)) }
     stmts.push(ir_let(tid, fn_node, held_type, held, SlotForm.Inline, call))
+    if waits { stmts.push(foreign_wait_exit_stmt(fn_node, wait)) }
     if header_type.ends_with("*") {
         stmts.push(ir_return(fn_node, ir_cast(tid, fn_node, ret, ir_cast(tid, fn_node, "uintptr_t", answer))))
         return ir_block(fn_node, stmts)
