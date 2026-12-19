@@ -1,0 +1,402 @@
+// sections/04_effects.md §4.13 *Deadlock*: when no task runs, no task is in a foreign wait and one
+// or more tasks are in a Blink wait, the runtime panics and names each waiting task and its
+// place in the source. A program in which some task can still wake another is never reported.
+// Each program is built and run alone; a program that hangs ends at the timeout (exit 124).
+
+import compile_test_helpers
+import std.process.{ProcessResult, ChildEnd}
+
+fn build_program(src: Str, stem: Str) -> Str ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let path = "{dir}/{stem}.bl"
+    let bin = "{dir}/{stem}_bin"
+    fs.write(path, src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    dir
+}
+
+fn run_in(dir: Str, stem: Str, prefix: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "timeout 60 {prefix} {dir}/{stem}_bin"]).unwrap()
+}
+
+fn run_program(src: Str, stem: Str, prefix: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    let dir = build_program(src, stem)
+    let r = run_in(dir, stem, prefix)
+    compile_test_helpers.sh("rm -rf {dir}")
+    r
+}
+
+fn code_of(r: ProcessResult) -> Int {
+    match r.end {
+        ChildEnd.Exited(n) => n
+        _ => -1
+    }
+}
+
+fn count_lines_with(text: Str, needle: Str) -> Int {
+    let mut n = 0
+    for line in text.split("\n") {
+        if line.contains(needle) { n += 1 }
+    }
+    n
+}
+
+// The program of the spec: the only task that could send on `ch` is `main`, and `main` waits.
+let spec_example = #"fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let h = async.spawn(fn() { ch.recv() })
+        io.println("{h.await.unwrap()}")
+    }
+}
+"#
+
+test "the spec example panics with exit 101 and names both waits and their places" {
+    let r = run_program(spec_example, "deadlock_spec_example", "")
+    assert_eq(code_of(r), 101)
+    assert(r.err_out.starts_with("panic: deadlock: 2 tasks wait and no task can wake them\n"), r.err_out)
+    assert_eq(count_lines_with(r.err_out, "task 1 waits in recv at "), 1)
+    assert_eq(count_lines_with(r.err_out, "main waits in await at "), 1)
+    assert(r.err_out.contains(".bl:4:36"), r.err_out)
+    assert(r.err_out.contains(".bl:5:22"), r.err_out)
+    assert_eq(r.out, "")
+}
+
+test "a panic hook installed in main runs for a deadlock" {
+    let r = run_program(#"fn main() {
+    with on_panic(fn(p) {
+        io.println("hook: {p.message}")
+        env.exit(70)
+    }) {
+        let ch = channel.new[Int](buffer: 1)
+        async.scope {
+            let h = async.spawn(fn() { ch.recv() })
+            io.println("{h.await.unwrap()}")
+        }
+    }
+}
+"#, "deadlock_with_hook", "")
+    assert_eq(code_of(r), 70)
+    assert(r.out.contains("hook: deadlock: 2 tasks wait and no task can wake them"), r.out)
+    assert(r.out.contains("task 1 waits in recv at "), r.out)
+    assert(r.out.contains("main waits in await at "), r.out)
+}
+
+test "a task that waits to send on a full channel is named with its send" {
+    let r = run_program(#"fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let h = async.spawn(fn() {
+        ch.send(1)
+        ch.send(2)
+        0
+    })
+    io.println("{h.await}")
+}
+"#, "deadlock_in_send", "")
+    assert_eq(code_of(r), 101)
+    assert(r.err_out.contains("task 1 waits in send at "), r.err_out)
+    assert(r.err_out.contains(".bl:5:"), r.err_out)
+    assert(r.err_out.contains("main waits in await at "), r.err_out)
+}
+
+test "the main task that leaves an async.scope while a task waits is named at the scope" {
+    let r = run_program(#"fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let _h = async.spawn(fn() { ch.recv() })
+    }
+    io.println("unreachable")
+}
+"#, "deadlock_at_scope_exit", "")
+    assert_eq(code_of(r), 101)
+    assert(r.err_out.contains("task 1 waits in recv at "), r.err_out)
+    assert(r.err_out.contains("main waits in scope exit at "), r.err_out)
+    assert(r.err_out.contains(".bl:3:"), r.err_out)
+    assert_eq(r.out, "")
+}
+
+test "tasks are numbered in the order they were spawned" {
+    let r = run_program(#"fn main() {
+    let a = channel.new[Int](buffer: 1)
+    let b = channel.new[Int](buffer: 1)
+    async.scope {
+        let _x = async.spawn(fn() { a.recv() })
+        let _y = async.spawn(fn() { b.recv() })
+    }
+}
+"#, "deadlock_task_numbers", "")
+    assert_eq(code_of(r), 101)
+    assert(r.err_out.contains("3 tasks wait and no task can wake them"), r.err_out)
+    assert(r.err_out.contains("task 1 waits in recv at "), r.err_out)
+    assert(r.err_out.contains("task 2 waits in recv at "), r.err_out)
+    assert(r.err_out.contains("main waits in scope exit at "), r.err_out)
+}
+
+test "no panic while one task is in a foreign wait that ends later" {
+    let r = run_program(#"import std.time.{Duration}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let h = async.spawn(fn() { ch.recv() ?? 0 })
+    time.sleep(Duration.ms(300))
+    ch.send(41)
+    io.println("got {h.await}")
+}
+"#, "no_panic_main_in_foreign_wait", "")
+    assert_eq(code_of(r), 0)
+    assert_eq(r.out, "got 41\n")
+}
+
+test "two tasks that wait for each other do not panic while a third task runs" {
+    let src = #"fn spin() -> Int {
+    let mut i = 0
+    let mut s = 0
+    while i < 200000000 {
+        s += i % 7
+        i += 1
+    }
+    s
+}
+
+fn main() {
+    let to_a = channel.new[Int](buffer: 1)
+    let to_b = channel.new[Int](buffer: 1)
+    async.scope {
+        let a = async.spawn(fn() {
+            let v = to_a.recv() ?? 0
+            to_b.send(v + 1)
+            v
+        })
+        let b = async.spawn(fn() { to_b.recv() ?? 0 })
+        let c = async.spawn(fn() {
+            let s = spin()
+            to_a.send(10)
+            s
+        })
+        let _ = c.await
+        io.println("a {a.await} b {b.await}")
+    }
+}
+"#
+    let dir = build_program(src, "no_panic_third_task_runs")
+    let one = run_in(dir, "no_panic_third_task_runs", "taskset -c 0")
+    let all = run_in(dir, "no_panic_third_task_runs", "")
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert_eq(code_of(one), 0)
+    assert_eq(one.out, "a 10 b 11\n")
+    assert_eq(code_of(all), 0)
+    assert_eq(all.out, "a 10 b 11\n")
+}
+
+test "closing a channel wakes every reader and no deadlock is reported" {
+    let src = #"fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let go = channel.new[Int](buffer: 8)
+    async.scope {
+        let mut hs: List[Handle[Int]] = []
+        for _ in 0..8 {
+            hs.push(async.spawn(fn() {
+                go.send(1)
+                ch.recv() ?? -1
+            }))
+        }
+        for _ in 0..8 {
+            let _ = go.recv()
+        }
+        ch.close()
+        let mut total = 0
+        for h in hs { total += h.await }
+        io.println("total {total}")
+    }
+}
+"#
+    let dir = build_program(src, "no_panic_close_wakes_readers")
+    let one = run_in(dir, "no_panic_close_wakes_readers", "taskset -c 0")
+    let all = run_in(dir, "no_panic_close_wakes_readers", "")
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert_eq(code_of(one), 0)
+    assert_eq(one.out, "total -8\n")
+    assert_eq(code_of(all), 0)
+    assert_eq(all.out, "total -8\n")
+}
+
+test "many short send, recv and await rounds never report a deadlock" {
+    let src = #"fn main() {
+    let req = channel.new[Int](buffer: 1)
+    let rep = channel.new[Int](buffer: 1)
+    let mut sum = 0
+    for round in 0..1500 {
+        async.scope {
+            let worker = async.spawn(fn() {
+                let v = req.recv() ?? 0
+                rep.send(v + 1)
+                v
+            })
+            let relay = async.spawn(fn() { rep.recv() ?? 0 })
+            req.send(round)
+            sum += worker.await + relay.await
+        }
+    }
+    io.println("sum {sum}")
+}
+"#
+    let dir = build_program(src, "no_panic_churn")
+    let mut i = 0
+    while i < 4 {
+        let one = run_in(dir, "no_panic_churn", "taskset -c 0")
+        let all = run_in(dir, "no_panic_churn", "")
+        assert_eq(code_of(one), 0, one.err_out)
+        assert_eq(code_of(all), 0, all.err_out)
+        assert_eq(one.out, "sum 2250000\n")
+        assert_eq(all.out, "sum 2250000\n")
+        i += 1
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+}
+
+test "64 tasks that await a child and 8 readers end on one slot and on all slots" {
+    let src = #"fn child(n: Int) -> Int ! Async {
+    async.scope {
+        let h = async.spawn(fn() { n * 2 })
+        h.await
+    }
+}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let mut total = 0
+    async.scope {
+        let mut outer: List[Handle[Int]] = []
+        for i in 0..64 {
+            outer.push(async.spawn(fn() { child(i) }))
+        }
+        let mut readers: List[Handle[Int]] = []
+        for _ in 0..8 {
+            readers.push(async.spawn(fn() { ch.recv() ?? 0 }))
+        }
+        for i in 0..8 {
+            ch.send(i)
+        }
+        for h in outer { total += h.await }
+        for h in readers { total += h.await }
+    }
+    io.println("total {total}")
+}
+"#
+    let dir = build_program(src, "no_panic_nested_awaits")
+    let mut i = 0
+    while i < 3 {
+        let one = run_in(dir, "no_panic_nested_awaits", "taskset -c 0")
+        let all = run_in(dir, "no_panic_nested_awaits", "")
+        assert_eq(code_of(one), 0, one.err_out)
+        assert_eq(code_of(all), 0, all.err_out)
+        assert_eq(one.out, "total 4060\n")
+        assert_eq(all.out, "total 4060\n")
+        i += 1
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+}
+
+test "a lone waiting main is reported in the singular" {
+    let r = run_program(#"fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let h = async.spawn(fn() { 7 })
+    let _ = h.await
+    let v = ch.recv() ?? 0
+    io.println("{v}")
+}
+"#, "deadlock_lone_main", "")
+    assert_eq(code_of(r), 101)
+    assert(r.err_out.contains("deadlock: 1 task waits and no task can wake it"), r.err_out)
+    assert(r.err_out.contains("main waits in recv at "), r.err_out)
+}
+
+test "a panic hook runs for a deadlock found on a worker thread, on one slot and on all slots" {
+    let dir = build_program(#"fn main() {
+    with on_panic(fn(p) {
+        io.println("hook: {p.message}")
+        env.exit(70)
+    }) {
+        let ch = channel.new[Int](buffer: 1)
+        async.scope {
+            let a = async.spawn(fn() { ch.recv() ?? 0 })
+            let b = async.spawn(fn() { ch.recv() ?? 0 })
+            let c = async.spawn(fn() { ch.recv() ?? 0 })
+            io.println("{a.await + b.await + c.await}")
+        }
+    }
+}
+"#, "deadlock_hook_on_worker")
+    for _ in 0..8 {
+        for prefix in ["taskset -c 0", ""] {
+            let r = run_in(dir, "deadlock_hook_on_worker", prefix)
+            assert_eq(code_of(r), 70)
+            assert(r.out.contains("hook: deadlock: 4 tasks wait and no task can wake them"), r.out)
+            assert(r.out.contains("task 3 waits in recv at "), r.out)
+            assert(r.out.contains("main waits in await at "), r.out)
+        }
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+}
+
+let deadlock_test_file = #"test "a deadlock inside assert_panics is caught" {
+    let ch = channel.new[Int](buffer: 1)
+    assert_panics(matching: "deadlock") {
+        async.scope {
+            let h = async.spawn(fn() { ch.recv() })
+            let _ = h.await
+        }
+    }
+}
+
+test "a deadlock in a test block ends only that test" {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let a = async.spawn(fn() { ch.recv() })
+        let b = async.spawn(fn() { ch.recv() })
+        let _ = a.await
+        let _ = b.await
+    }
+}
+
+test "the test after a deadlock still runs" {
+    assert(true)
+}
+"#
+
+test "a deadlock is caught by assert_panics and by a test block on every run, on one slot and on all slots" {
+    let dir = "{compile_test_helpers.scratch_root()}/deadlock_in_test_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/deadlock_in_test_{env.pid()}.bl", deadlock_test_file).unwrap()
+    for _ in 0..20 {
+        for prefix in ["taskset -c 0", ""] {
+            let r = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache timeout 120 {prefix} build/blink test {dir}/deadlock_in_test_{env.pid()}.bl"]).unwrap()
+            let text = "{r.out}{r.err_out}"
+            assert(text.contains("2 passed, 0 failed, 1 panicked (of 3)"), text)
+            assert(!text.contains("ABORTED"), text)
+        }
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+}
+
+test "a task asleep at the end of main is a deadlock that exits 101 with its report, on every run" {
+    let dir = build_program(#"import std.time.{Duration}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    let _ = async.spawn(fn() { ch.recv() ?? 0 })
+    time.sleep(Duration.ms(100))
+}
+"#, "deadlock_at_shutdown")
+    for _ in 0..20 {
+        for prefix in ["taskset -c 0", ""] {
+            let r = run_in(dir, "deadlock_at_shutdown", prefix)
+            assert_eq(code_of(r), 101, r.err_out)
+            assert(r.err_out.contains("task 1 waits in recv at "), r.err_out)
+            assert_eq(count_lines_with(r.err_out, "panic: deadlock"), 1)
+        }
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+}

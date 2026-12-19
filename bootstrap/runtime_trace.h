@@ -1041,16 +1041,29 @@ BLINK_RT_FN void blink_trace_fn_close(int* unused) {
    Only where the pool header is in: a unit that takes this header alone has no await. */
 #ifdef BLINK_RUNTIME_THREAD_H
 BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg);
+BLINK_RT_FN void blink_task_inline_unwind(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+/* The state of the waiter, kept for the outermost inline run on this thread. */
+typedef struct {
+    int armed;
+    int draining;
+    void (*hook)(const char*);
+    blink_arena_t* arena;
+    blink_trace_frame* frames;
+    int64_t frame_cap;
+    int64_t frame_top;
+    int64_t mute;
+} blink_inline_saved;
+static __thread blink_inline_saved* blink_inline_outer = NULL;
+
 BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg) {
-    int armed = __blink_panic_armed;
-    int draining = __blink_in_cleanup_drain;
-    void (*hook)(const char*) = __blink_panic_test_hook;
-    blink_arena_t* arena = __blink_current_arena;
-    blink_trace_frame* frames = __blink_trace_frames;
-    int64_t frame_cap = __blink_trace_frame_cap;
-    int64_t frame_top = __blink_trace_frame_top;
-    int64_t mute = __blink_trace_mute_count;
+    blink_inline_saved saved = {
+        __blink_panic_armed, __blink_in_cleanup_drain, __blink_panic_test_hook,
+        __blink_current_arena, __blink_trace_frames, __blink_trace_frame_cap,
+        __blink_trace_frame_top, __blink_trace_mute_count,
+    };
+    blink_inline_saved* prev_outer = blink_inline_outer;
+    if (!prev_outer) blink_inline_outer = &saved;
     __blink_panic_armed = 0;
     __blink_in_cleanup_drain = 0;
     __blink_panic_test_hook = NULL;
@@ -1061,14 +1074,32 @@ BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg) {
     __blink_trace_mute_count = 0;
     fn(arg);
     free(__blink_trace_frames);
-    __blink_trace_frames = frames;
-    __blink_trace_frame_cap = frame_cap;
-    __blink_trace_frame_top = frame_top;
-    __blink_trace_mute_count = mute;
-    __blink_panic_armed = armed;
-    __blink_in_cleanup_drain = draining;
-    __blink_panic_test_hook = hook;
-    __blink_current_arena = arena;
+    __blink_trace_frames = saved.frames;
+    __blink_trace_frame_cap = saved.frame_cap;
+    __blink_trace_frame_top = saved.frame_top;
+    __blink_trace_mute_count = saved.mute;
+    __blink_panic_armed = saved.armed;
+    __blink_in_cleanup_drain = saved.draining;
+    __blink_panic_test_hook = saved.hook;
+    __blink_current_arena = saved.arena;
+    blink_inline_outer = prev_outer;
+}
+
+/* A deadlock is the waiter's panic, not the panic of the task that happens to run on its
+   thread: the waiter's state comes back before the panic, so its catch point sees it. */
+BLINK_RT_FN void blink_task_inline_unwind(void) {
+    blink_inline_saved* o = blink_inline_outer;
+    if (!o) return;
+    free(__blink_trace_frames);
+    __blink_trace_frames = o->frames;
+    __blink_trace_frame_cap = o->frame_cap;
+    __blink_trace_frame_top = o->frame_top;
+    __blink_trace_mute_count = o->mute;
+    __blink_panic_armed = o->armed;
+    __blink_in_cleanup_drain = o->draining;
+    __blink_panic_test_hook = o->hook;
+    __blink_current_arena = o->arena;
+    blink_inline_outer = NULL;
 }
 #endif
 #endif

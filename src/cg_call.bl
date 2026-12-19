@@ -67,7 +67,7 @@ import cname.{
     c_values_eq_name, c_tuple_member,
 }
 import ir.{
-    ir_line_text, ir_note_source, ir_call_direct, ir_call_runtime, ir_call_closure, ir_call_indirect, ir_cast, ir_unary, ir_unbox, ir_box, ir_box_into, ir_box_in, ir_container_owner,
+    ir_line_text, ir_col, ir_note_source, ir_call_direct, ir_call_runtime, ir_call_closure, ir_call_indirect, ir_cast, ir_unary, ir_unbox, ir_box, ir_box_into, ir_box_in, ir_container_owner,
     ir_assign, ir_binary, ir_block, ir_break, ir_carrier_tag, ir_carrier_wrap,
     ir_const, ir_global_ref, ir_if, ir_let, ir_loop, ir_struct_new, ir_var_ref, ir_field_get,
     ir_field_set, ir_enum_new, ir_container_new, ir_container_spread, ir_sized_alloc, ir_heap_alloc, ir_select, ir_switch, ir_expr_stmt,
@@ -1307,10 +1307,10 @@ fn cc_channel_take(node: Int, shape: ElementShape, channel: Int) -> ChannelTake 
 
 // The runtime copies the next element into the named local and answers true, or answers
 // false once the channel is closed and drained and leaves the local as it was.
-fn cc_channel_recv_call(node: Int, shape: ElementShape, answer: LayoutRecord, channel: Int, elem: Str) -> Int {
+fn cc_channel_recv_call(node: Int, shape: ElementShape, answer: LayoutRecord, channel: Int, elem: Str) -> Int ! Diag.Report {
     let into = ir_unary(shape.tid, node, pointer_spelling(shape.value.c_spelling), "&",
         cc_temp_ref(node, shape.tid, shape.value, elem))
-    ir_call_runtime(TYPE_BOOL, node, answer.c_spelling, c_runtime_helper(channel_recv_op), answer.slot_form, [channel, into])
+    ir_call_runtime(TYPE_BOOL, node, answer.c_spelling, c_runtime_helper(channel_recv_op), answer.slot_form, cc_wait_args(node, [channel, into]))
 }
 
 // One walk over an Iterator: the statement that starts a cursor from the recipe, then per
@@ -2841,7 +2841,7 @@ pub fn lower_await_expr(node: Int) -> Int ! State, Diag.Report {
     if handle_val < 0 { return -1 }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
-    cg_call_element_from_runtime(node, tid, c_runtime_helper("handle_await"), [handle_val])
+    cg_call_element_from_runtime(node, tid, c_runtime_helper("handle_await_sited"), cc_wait_args(node, [handle_val]))
 }
 
 // An operation of a compiled builtin root, FS (§4.4.5) or Process (§4.4.8), performed
@@ -5314,10 +5314,10 @@ fn cc_template_method(node: Int, obj: Int, op: Str, want: Int) -> Int ! Diag.Rep
 }
 
 // The one entry point every receive calls, a direct `ch.recv()` and a for-in drain alike.
-let channel_recv_op = "channel_recv_value"
+let channel_recv_op = "channel_recv_value_sited"
 // A for-in over a Str decodes one Char per call and moves a byte position past it.
 let str_next_char_op = "str_next_char"
-let channel_send_op = "channel_send_value_parts"
+let channel_send_op = "channel_send_value_parts_sited"
 let channel_new_op = "channel_new_sized"
 let channel_send_closed = "send on a closed channel"
 
@@ -5351,7 +5351,7 @@ fn cc_channel_send(node: Int, obj: Int) -> Int ! Diag.Report {
     let args = [receiver, from,
         ir_const(TYPE_STR, node, said.c_spelling, c_str_const(channel_send_closed)),
         ir_const(TYPE_STR, node, said.c_spelling, c_str_const(cc_panic_file(node))),
-        cc_panic_line_value(node)]
+        cc_panic_line_value(node), cc_panic_col_value(node)]
     ir_call_runtime(tid, node, result.c_spelling, c_runtime_helper(channel_send_op), result.slot_form, args)
 }
 
@@ -6712,6 +6712,24 @@ fn cc_panic_file(node: Int) -> Str {
     let named = diag_file_for_node(node)
     if named != "" { return named }
     diag_source_file
+}
+
+// The column of the node, as a C Int expression.
+fn cc_panic_col_value(node: Int) -> Int {
+    ir_const(TYPE_INT, node, layout_of(TYPE_INT, Position.Local).c_spelling, "{ir_col(node)}")
+}
+
+// The place of a Blink wait that the runtime reports in a deadlock: the file, line and column
+// of the call, added after the arguments an entry point already takes.
+fn cc_wait_args(node: Int, lead: List[Int]) -> List[Int] ! Diag.Report {
+    let said = cc_local(TYPE_STR, node)
+    if cc_stopped(said) { return lead }
+    let mut args: List[Int] = []
+    for a in lead { args.push(a) }
+    args.push(ir_const(TYPE_STR, node, said.c_spelling, c_str_const(cc_panic_file(node))))
+    args.push(cc_panic_line_value(node))
+    args.push(cc_panic_col_value(node))
+    args
 }
 
 // The line a panic names, as a C Int expression: a number, or a read of the split file's table.
