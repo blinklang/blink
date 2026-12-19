@@ -6194,7 +6194,7 @@ Output on stderr, exit 101 (the words are an example; the spec does not require 
 ```
 panic: deadlock: 2 tasks wait and no task can wake them
   task 1 waits in ch.recv() at p.bl:4:36
-  main waits in h.await at p.bl:5:30
+  main waits in h.await at p.bl:5:22
 ```
 
 The check covers the whole program only. If one task is in a foreign wait, such as `accept` with no client, the runtime does not panic, because that call can end and wake a task. Two tasks that wait for each other while a third task runs are not reported.
