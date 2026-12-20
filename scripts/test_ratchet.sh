@@ -593,6 +593,46 @@ write_file("{tree}/.tmp/x.o", "")' fail
 check_repo_tmp script-private-tree scripts/some_gate.sh 'mkdir -p "$work/.tmp/"' fail
 check_repo_tmp taskfile-scratch Taskfile.yml '      - mkdir -p .tmp/x' fail
 check_repo_tmp test-object-read tests/test_scratch_user.bl 'process.run("sh", ["-c", "cp .tmp/*.o {dir}/"])' fail
+# fixed_paths_in_tests is an absolute zero gate: a fixed /tmp name or a ~/.blink path
+# in a test fails on that row; a scratch_root path, a mktemp template, an interpolated
+# /tmp name and a comment do not.
+check_fixed_path() {
+  label="$1"; extra="$2"; want="$3"
+  d="$WORK/fixedpath_$label"
+  rm -rf "$d"
+  cp -r "$BASE" "$d"
+  mkdir -p "$d/tests"
+  printf '%s\n' "$extra" >> "$d/tests/test_scratch_user.bl"
+  out=$(RATCHET_SRC_DIR="$d" RATCHET_BASELINE="$BASELINE" RATCHET_HEAD1_DIR="$BASE" ./scripts/ratchet.sh 2>&1)
+  hit=0
+  printf '%s\n' "$out" | rg -q '^fixed_paths_in_tests .*NONZERO' && hit=1
+  if [ "$want" = fail ] && [ "$hit" = 0 ]; then
+    echo "FAIL fixed_path-$label: a fixed shared path did not fail on fixed_paths_in_tests"
+    printf '%s\n' "$out"
+    fail=1
+  elif [ "$want" = pass ] && [ "$hit" = 1 ]; then
+    echo "FAIL fixed_path-$label: a unique path was counted"
+    printf '%s\n' "$out"
+    fail=1
+  else
+    echo "PASS fixed_path-$label"
+  fi
+}
+
+check_fixed_path tmp-name 'let p = "/tmp/zz_probe.bl"' fail
+check_fixed_path tmp-dir-in-command 'process.run("sh", ["-c", "rm -rf /tmp/_blink_test_git"])' fail
+check_fixed_path home-tilde 'process.run("sh", ["-c", "rm -rf ~/.blink/cache/git/*_x"])' fail
+check_fixed_path home-var 'let c = "$HOME/.blink/cache"' fail
+check_fixed_path scratch-root 'let p = "{compile_test_helpers.scratch_root()}/zz_probe.bl"' pass
+check_fixed_path mktemp 'let d = sh("mktemp -d /tmp/blink_probe.XXXXXX")' pass
+check_fixed_path tmp-pid 'let p = "/tmp/bsk_{env.pid()}"' pass
+check_fixed_path comment '// blink build x.bl -o /tmp/f' pass
+check_fixed_path home-under-scratch 'let h = "HOME={base}/home"' pass
+check_fixed_path file-url 'let u = "file:///tmp/_blink_test_git/mylib"' fail
+check_fixed_path fixed-stem-tail 'let p = "/tmp/zz_asserteq_{stem}.bl"' fail
+check_fixed_path fixed-src-in-command 'let c = "cp /tmp/fixed {dir}/"' fail
+check_fixed_path pid-in-tail 'let p = "/tmp/bsk_{env.pid()}/sock"' pass
+check_fixed_path file-url-pid 'let u = "file:///tmp/bsk_{env.pid()}/lib"' pass
 check_pool_write parser-column-field src/parser.bl 'fn scratch() { columns.child_slots = [] }'
 check_pool_write parser-column-whole src/parser.bl 'fn scratch() { columns = NodeColumns { kinds: [], child_at: [], child_slots: [] } }'
 

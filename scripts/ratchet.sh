@@ -120,6 +120,20 @@
 #                            Blink runtime in the old form. `@runtime` (§9.1) is
 #                            the form for these, so the count only goes down, to 0
 #
+#   fixed_paths_in_tests
+#                            a fixed `/tmp/<name>` path, or a `~/.blink` or
+#                            `$HOME/.blink` path, in a tests/*.bl file; absolute
+#                            zero gate. Two runs at once (two worktrees, or the
+#                            plain and per-module copies of one file in a gate)
+#                            share a fixed name and delete or overwrite each
+#                            other's files, and a test that reads or deletes the
+#                            user's ~/.blink breaks a parallel run. A test puts
+#                            its files under compile_test_helpers.scratch_root(),
+#                            and moves the package cache with HOME. A path made
+#                            by `mktemp` (`.XXXXXX`), a `/tmp/` name with an
+#                            interpolated `{`, and a `//` comment line are not
+#                            counted
+#
 #   repo_tmp_in_tests_and_scripts
 #                            a `.tmp/` path in a tests/*.bl or scripts/*.sh file
 #                            or in Taskfile.yml;
@@ -288,6 +302,16 @@ repo_tmp_uses() {
     '(?<![\w.])\.tmp/' $dirs 2>/dev/null | wc -l | tr -d ' '
 }
 
+# A fixed shared path in a test. The lookahead leaves out a string with a
+# mktemp template or {env.pid()}; any other interpolation does not make a
+# stem unique. `file://` may come before /tmp. A `//` line is a comment.
+fixed_path_uses() {
+  [ -d "$1/tests" ] || { echo 0; return; }
+  rg -o -P -g '*.bl' \
+    '^(?!\s*//).*?((?<![\w.{}/-])|(?<=file://))(/tmp/(?![^"]*(XXXX|\{env\.pid\(\)\}))[A-Za-z_]|~/\.blink|\$HOME/\.blink)' \
+    "$1/tests" 2>/dev/null | wc -l | tr -d ' '
+}
+
 SPEC_TYPES=sections/07_trust_modules_metadata.md
 
 # First-column names of the closed table, one per line, without backticks or `[...]`.
@@ -367,6 +391,7 @@ str_substring_callers $(( $(cnt '\.(substring|substr)\(' "$allbl") + $(lib_subst
 str_len_in_byte_args $(len_in_byte_args "$root")
 primitive_type_names_outside_spec $(primitive_names_outside_spec "$root")
 repo_tmp_in_tests_and_scripts $(repo_tmp_uses "$root")
+fixed_paths_in_tests $(fixed_path_uses "$root")
 lib_std_ffi_bridge_decls $(cnt '^@ffi\("(__)?blink(rt)?_' "$root/lib/std/*.bl")
 ROWS
 }
@@ -485,7 +510,7 @@ printf '%s\n' "$rows_now" | while read -r name now; do
   # Absolute zero gates: an id means nothing to another reader or to training
   # data, and a swallowed decline is a wrong answer waiting to be found.
   case "$name" in
-    br_ids_in_source|br_ids_in_tests|layout_decline_unhandled|node_pool_writes|str_substring_callers|str_len_in_byte_args|primitive_type_names_outside_spec|repo_tmp_in_tests_and_scripts)
+    br_ids_in_source|br_ids_in_tests|layout_decline_unhandled|node_pool_writes|str_substring_callers|str_len_in_byte_args|primitive_type_names_outside_spec|repo_tmp_in_tests_and_scripts|fixed_paths_in_tests)
       [ "$now" -gt 0 ] && mark="$mark NONZERO(must-be-zero)" ;;
   esac
   printf '%-26s %8s %8s %8s%s\n' "$name" "$base" "$h1" "$now" "$mark"
