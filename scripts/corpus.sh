@@ -12,6 +12,7 @@
 # Env:
 #   CORPUS_COMPILER  dir holding blink/blinkc/libblink_std.* (default build/gen1)
 #   CORPUS_JOBS      parallel workers (default: scripts/default_jobs.sh)
+#   CORPUS_DIR       working dir of the sweep (default build/corpus)
 #   CORPUS_OUT       output JSON (default build/corpus.json)
 #   CORPUS_PRELUDE_LIB  lib/ root each sandbox exposes as the prelude, passed
 #                    through to corpus_one.sh (default: the compiler's own)
@@ -64,6 +65,13 @@
 # corpus-sample) accepts 1 and reads the JSON.
 set -u
 cd "$(dirname "$0")/.." || exit 2
+
+# Where the sweep keeps its sandboxes, logs, cc wrapper, PCH and compiler archive. A caller
+# that runs beside `task ci` (ci-impact) names its own, since this run clears the dir.
+cdir="${CORPUS_DIR:-build/corpus}"
+case "$cdir" in /*) ;; *) cdir="$(pwd)/$cdir" ;; esac
+case "$cdir" in *[[:space:]]*) echo "corpus: CORPUS_DIR has whitespace: $cdir" >&2; exit 2 ;; esac
+export CORPUS_DIR="$cdir"
 
 only=""
 run_lint=1
@@ -170,9 +178,9 @@ stop_running() {
         [ "$(ps -o ppid= -p "$p" | tr -d ' ')" = "$$" ] && mine+=("$p")
     done
     # A daemon a row starts leaves the tree when it detaches. Each row runs in its
-    # own dir under build/corpus/work, and a test's scratch tree is under the sweep root,
+    # own dir under $cdir/work, and a test's scratch tree is under the sweep root,
     # so either working dir finds it.
-    mine+=($(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$(pwd)/build/corpus/work/*" -o -lname "$sweep_tmp/*" \) 2>/dev/null \
+    mine+=($(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$cdir/work/*" -o -lname "$sweep_tmp/*" \) 2>/dev/null \
         | awk -F/ '{ print $3 }'))
     for _ in 1 2 3 4 5; do
         now=$(tree "${mine[@]}")
@@ -233,9 +241,9 @@ slice_total=$(wc -l < "$slice_list" | tr -d ' ')
 
 [ -f build/gc_unity.c ] || ./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
 
-results="build/corpus/results"
-rm -rf "$results" build/corpus/work build/corpus/native build/corpus/compiler_archive build/corpus/cc build/corpus/pch build/corpus/pch.*log build/corpus/locks
-mkdir -p "$results" build/corpus
+results="$cdir/results"
+rm -rf "$results" "$cdir"/work "$cdir"/native "$cdir"/compiler_archive "$cdir"/cc "$cdir"/pch "$cdir"/pch.*log
+mkdir -p "$results" "$cdir"
 
 # The corpus builds with --debug for debug_assert and the runtime's debug
 # checks. The -g that --debug also passes changes no code, nothing in the
@@ -250,9 +258,9 @@ mkdir -p "$results" build/corpus
 # first on the include path. The install dir stays as it is: a .gch in it
 # changes what the compiler itself does.
 real_cc="$(command -v cc)" || { echo "corpus: no cc on PATH" >&2; exit 2; }
-mkdir -p build/corpus/cc
-printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch ${CORPUS_STD_PCH_DIR:+"-I$CORPUS_STD_PCH_DIR"} "$@"\n' "'$real_cc'" > build/corpus/cc/cc
-chmod +x build/corpus/cc/cc
+mkdir -p $cdir/cc
+printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch ${CORPUS_STD_PCH_DIR:+"-I$CORPUS_STD_PCH_DIR"} "$@"\n' "'$real_cc'" > $cdir/cc/cc
+chmod +x $cdir/cc/cc
 
 # The PCH and the compiler archive read nothing the other writes, and each is
 # one cc on one core, so they build at once.
@@ -274,7 +282,7 @@ chmod +x build/corpus/cc/cc
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp")
 pch_pid=""
 if [ -n "$pch_key" ]; then
-    pch_dir="build/corpus/pch/$(sed -n 1p <<< "$pch_key")"
+    pch_dir="$cdir/pch/$(sed -n 1p <<< "$pch_key")"
     mkdir -p "$pch_dir/libblink_std.h.gch.tmp"
     ln -s "$(sed -n 2p <<< "$pch_key")" "$pch_dir/libblink_std.h"
     ln -s "$(sed -n 3p <<< "$pch_key")" "$pch_dir/runtime.h"
@@ -285,9 +293,9 @@ if [ -n "$pch_key" ]; then
             trap - INT QUIT
             local out="$pch_dir/libblink_std.h.gch.tmp/$1"
             cc -pipe -O0 -DBLINK_USE_EXTERN_RUNTIME_STORAGE=1 "${@:2}" -x c-header \
-                -o "$out" "$pch_dir/libblink_std.h" > "build/corpus/pch.$1.log" 2>&1 && return
+                -o "$out" "$pch_dir/libblink_std.h" > "$cdir/pch.$1.log" 2>&1 && return
             rm -f "$out"
-            echo "corpus: no $1 PCH of libblink_std.h (see build/corpus/pch.$1.log)" >&2
+            echo "corpus: no $1 PCH of libblink_std.h (see $cdir/pch.$1.log)" >&2
         }
         pch_cc debug -DBLINK_DEBUG -pthread &
         pch_cc debug-nothread -DBLINK_DEBUG &
@@ -309,21 +317,21 @@ fi
 # compiler module, and a file that links the archive pays to read its header.
 # No fallback when this fails: a run that quietly built each file in one unit
 # would report the old cost as if it were the new.
-carchive="$(pwd)/build/corpus/compiler_archive"
+carchive="$cdir/compiler_archive"
 if [ "${CORPUS_COMPILER_ARCHIVE:-1}" = 0 ] || [ "$per_module" = 1 ]; then
     unset BLINK_COMPILER_ARCHIVE
 else
     roots=$(sed -n 's/^import \([a-z_][a-z_0-9]*\).*/\1/p' src/blinkc_main.bl | grep -vx std | sort -u)
-    (trap - INT QUIT; unset BLINK_ROOT BLINK_COMPILER_ARCHIVE; PATH="$(pwd)/build/corpus/cc:$PATH" \
+    (trap - INT QUIT; unset BLINK_ROOT BLINK_COMPILER_ARCHIVE; PATH="$cdir/cc:$PATH" \
         exec "$comp/blink" __build-compiler-archive "$carchive" \
-        $roots cg_test_helpers lower_test_helpers cname_test_helpers typecheck_probe_helpers) > build/corpus/compiler_archive.log 2>&1 &
+        $roots cg_test_helpers lower_test_helpers cname_test_helpers typecheck_probe_helpers) > $cdir/compiler_archive.log 2>&1 &
     archive_pid=$!
     running+=("$archive_pid")
     wait "$archive_pid"
     archive_rc=$?
     if [ "$archive_rc" -ne 0 ] || [ ! -f "$carchive/libblink_compiler.a" ]; then
-        echo "corpus: ERROR the compiler archive did not build, see build/corpus/compiler_archive.log" >&2
-        tail -20 build/corpus/compiler_archive.log >&2
+        echo "corpus: ERROR the compiler archive did not build, see $cdir/compiler_archive.log" >&2
+        tail -20 $cdir/compiler_archive.log >&2
         exit 2
     fi
     export BLINK_COMPILER_ARCHIVE="$carchive"
@@ -336,7 +344,7 @@ fi
 # archive or the PCH before it. Wall time moves with machine load; user-space
 # instructions do not. The measurement is optional: a perf that is missing or
 # denied (a probe run decides) leaves the sweep unwrapped and the fields null.
-perf_out="build/corpus/perf_stat.txt"
+perf_out="$cdir/perf_stat.txt"
 rm -f "$perf_out"
 perf_cmd=()
 perf_bin="${PERF:-perf}"

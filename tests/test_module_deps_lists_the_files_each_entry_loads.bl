@@ -1,0 +1,83 @@
+// The hidden `blink __module-deps <entry>...` prints `<entry>\t<file>` for each source file an
+// entry loads, the entry first. The impact gate reads it to learn which tests reach a changed
+// library module, so it must follow the build's own resolver: a local module that an imported
+// local module imports (a transitive import) must be listed, and so must a std module.
+
+import std.process.{ProcessResult, ChildEnd}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn make_fixture() -> Str ! Process.Spawn, FS.Write {
+    let dir = sh("mktemp -d /tmp/blink_module_deps_fixture.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/src/leaf.bl", "pub fn b() -> Int \{ 1 }\n").unwrap()
+    fs.write("{dir}/src/mid.bl", "import leaf.\{b}\npub fn a() -> Int \{ b() }\n").unwrap()
+    fs.write("{dir}/main.bl", "import std.io\nimport mid.\{a}\nfn main() \{\n    io.println(\"\{a()}\")\n}\n").unwrap()
+    fs.write("{dir}/plain.bl", "fn main() \{\n}\n").unwrap()
+    fs.write("{dir}/broken.bl", "fn main() \{\n  let =\n").unwrap()
+    dir
+}
+
+// The base names of the files listed for `entry`, in the order printed.
+fn files_for(out: Str, entry: Str) -> List[Str] {
+    let mut files: List[Str] = []
+    for line in out.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 2 || parts.get(0).unwrap() != entry {
+            continue
+        }
+        let segs = parts.get(1).unwrap().split("/")
+        files.push(segs.get(segs.len() - 1).unwrap())
+    }
+    files
+}
+
+test "__module-deps lists the entry first, then a transitive local import and a std module" {
+    let dir = make_fixture()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B __module-deps main.bl")
+    let _ = sh("rm -rf {dir}")
+
+    assert_eq(r.end, ChildEnd.Exited(0))
+    let files = files_for(r.out, "main.bl")
+    assert_eq(files.get(0).unwrap(), "main.bl")
+    assert(files.contains("mid.bl"))
+    assert(files.contains("leaf.bl"))
+    assert(files.contains("io.bl"))
+}
+
+test "__module-deps lists the prelude for a program with no import and keeps each entry apart" {
+    let dir = make_fixture()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B __module-deps main.bl plain.bl")
+    let _ = sh("rm -rf {dir}")
+
+    assert_eq(r.end, ChildEnd.Exited(0))
+    let plain = files_for(r.out, "plain.bl")
+    let main = files_for(r.out, "main.bl")
+    assert(plain.contains("str.bl"))
+    assert(!plain.contains("io.bl"))
+    assert(!plain.contains("mid.bl"))
+    assert(main.contains("mid.bl"))
+}
+
+test "__module-deps on a path that does not exist is a usage error" {
+    let dir = make_fixture()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B __module-deps nothing.bl")
+    let _ = sh("rm -rf {dir}")
+
+    assert_eq(r.end, ChildEnd.Exited(2))
+}
+
+test "__module-deps prints its own line for an entry that does not load and goes on to the next" {
+    let dir = make_fixture()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B __module-deps broken.bl main.bl")
+    let _ = sh("rm -rf {dir}")
+
+    assert_eq(r.end, ChildEnd.Exited(0))
+    let broken = files_for(r.out, "broken.bl")
+    assert_eq(broken.get(0).unwrap(), "broken.bl")
+    assert(!broken.contains("mid.bl"))
+    assert(files_for(r.out, "main.bl").contains("mid.bl"))
+}

@@ -71,6 +71,7 @@
 # Env:
 #   CORPUS_BUILD_TIMEOUT  seconds per compile (default 900)
 #   CORPUS_RUN_TIMEOUT    seconds per run (default 600)
+#   CORPUS_DIR            the sweep's working dir (default build/corpus)
 #   CORPUS_PRELUDE_LIB    lib/ root the sandbox exposes as the prelude
 #                         (default: the compiler's own lib/)
 #   BLINK_COMPILER_ARCHIVE  the compiler archive corpus.sh built for the run;
@@ -88,6 +89,9 @@ cd "$(dirname "$0")/.." || exit 2
 root="$(pwd)"
 case "$root" in *[[:space:]]*) echo "corpus_one: root path has whitespace: $root" >&2; exit 2;; esac
 
+corpdir="${CORPUS_DIR:-build/corpus}"
+case "$corpdir" in /*) ;; *) corpdir="$root/$corpdir" ;; esac
+
 comp_dir="$(cd "$comp_dir" && pwd)"
 results_dir="$(mkdir -p "$results_dir" && cd "$results_dir" && pwd)"
 base="$(basename "$file" .bl)"
@@ -104,12 +108,14 @@ esac
 build_timeout="${CORPUS_BUILD_TIMEOUT:-900}"
 run_timeout="${CORPUS_RUN_TIMEOUT:-600}"
 
-work="$root/build/corpus/work/$key"
-log_dir="$root/build/corpus/logs"
-mkdir -p "$log_dir" "$root/build/corpus/locks"
+work="$corpdir/work/$key"
+log_dir="$corpdir/logs"
+lock_dir="$root/build/corpus-locks"
+mkdir -p "$log_dir" "$lock_dir"
 # A few tests write fixed paths outside their sandbox, under /tmp, so the two
-# rows of one file must not run at once.
-exec 9> "$root/build/corpus/locks/$base.lock"
+# rows of one file must not run at once, in any sweep: the lock dir does not follow
+# CORPUS_DIR, and no sweep clears it, as a held lock must keep its file.
+exec 9> "$lock_dir/$base.lock"
 flock 9
 rm -rf "$work"
 mkdir -p "$work/build/native-cache"
@@ -164,7 +170,7 @@ ln -s "$(readlink -f "$prelude_lib")" "$work/build/lib"
 # it. The row's own build includes the header from the compiler's install
 # dir; CORPUS_STD_PCH_DIR makes the corpus cc search the PCH dir first.
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp_dir" | head -1)
-pch_dir="$root/build/corpus/pch/$pch_key"
+pch_dir="$corpdir/pch/$pch_key"
 pch_inc=""
 if [ -n "$pch_key" ] && [ -d "$pch_dir/libblink_std.h.gch" ]; then
     ln -s "$pch_dir/libblink_std.h.gch" "$work/build/libblink_std.h.gch"
@@ -176,7 +182,7 @@ if [ ! -x "$work/build/blink" ]; then
 fi
 
 blink_bin="$(readlink -f "$work/build/blink")"
-ccdir="$root/build/corpus/cc"
+ccdir="$corpdir/cc"
 if [ ! -x "$ccdir/cc" ]; then
     echo "corpus_one: no $ccdir/cc; scripts/corpus.sh makes it" >&2
     exit 2

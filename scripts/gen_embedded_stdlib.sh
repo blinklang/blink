@@ -2,6 +2,7 @@
 # Regenerates src/embedded_stdlib_registry.bl from lib/std/*.bl, lib/std/audits.toml and
 # lib/pkg/*.bl.
 # Run via `task gen-stdlib-registry`. CI fails if output differs from committed file.
+# --check writes nothing: it exits 1 when the file on disk differs from the fresh output.
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/src/embedded_stdlib_registry.bl"
@@ -46,6 +47,16 @@ trap 'rm -f "$TMP"' EXIT
     echo "    register_embedded_audits(\"std\", embedded_audits_std)"
     echo "}"
 } > "$TMP"
+
+# --check writes nothing: exit 1 when the file on disk differs from what this would write.
+if [ "${1:-}" = "--check" ]; then
+    if [ -f "$OUT" ] && cmp -s "$TMP" "$OUT"; then
+        echo "stdlib-registry: ok"
+        exit 0
+    fi
+    echo "ERROR: src/embedded_stdlib_registry.bl is stale. Run: task gen-stdlib-registry" >&2
+    exit 1
+fi
 
 # Atomic, mtime-stable write: don't touch OUT if content is identical
 # (avoids invalidating task's sources/generates tracking on no-op runs).

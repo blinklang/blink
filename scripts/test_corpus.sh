@@ -21,7 +21,7 @@ fail=0
 
 R="$WORK/root"
 mkdir -p "$R/scripts" "$R/tests" "$R/build" "$R/fakec/lib/std" "$R/src"
-cp scripts/capped.sh scripts/corpus.sh scripts/corpus_one.sh scripts/default_jobs.sh scripts/inner_jobs.sh scripts/corpus_std_pch_key.sh scripts/corpus_sample.sh scripts/corpus_check.sh scripts/corpus_per_module_check.sh scripts/corpus_per_module_slice_entries.sh "$R/scripts/"
+cp scripts/capped.sh scripts/corpus.sh scripts/corpus_one.sh scripts/default_jobs.sh scripts/inner_jobs.sh scripts/corpus_std_pch_key.sh scripts/corpus_sample.sh scripts/corpus_sample_floor.sh scripts/corpus_check.sh scripts/corpus_per_module_check.sh scripts/corpus_per_module_slice_entries.sh "$R/scripts/"
 : > "$R/build/gc_unity.c"
 # corpus.sh takes the compiler archive roots from the compiler binary's imports.
 printf 'import std.fs\nimport lexer.{Lex}\nimport cg\n\nfn main() {}\n' > "$R/src/blinkc_main.bl"
@@ -191,6 +191,33 @@ fi
 
 run_corpus --only "$WORK/fail_line_ok.txt" --no-lint
 expect "test-block-or-pass-line-keeps-passing" 0 $?
+
+# CORPUS_DIR moves the sweep's whole work tree, so a gate that runs beside a corpus run
+# does not clear that run's results.
+mkdir -p "$R/build/corpus/results"
+echo keep > "$R/build/corpus/results/marker"
+(cd "$R" && CORPUS_DIR=build/other CORPUS_COMPILER=fakec CORPUS_JOBS=2 ./scripts/corpus.sh --only "$WORK/all_pass.txt" --no-lint) > "$WORK/out.log" 2>&1
+expect "corpus-dir-run" 0 $?
+if [ ! -f "$R/build/corpus/results/marker" ]; then
+    echo "FAIL corpus-dir-keeps-default-results: the run cleared build/corpus/results"
+    fail=1
+elif [ -z "$(ls -A "$R/build/other/results" 2>/dev/null)" ]; then
+    echo "FAIL corpus-dir-writes-its-own-results: build/other/results is empty"
+    fail=1
+else
+    echo "PASS corpus-dir: results land in build/other and build/corpus/results stays"
+fi
+# Some tests write fixed paths under /tmp, so the per-file lock is one for every sweep:
+# a CORPUS_DIR run takes it where `task ci` takes it, and clears nothing of it.
+if [ ! -f "$R/build/corpus-locks/test_selftest_ok.lock" ]; then
+    echo "FAIL corpus-dir-shares-lock: no lock in build/corpus-locks after a CORPUS_DIR run"
+    fail=1
+elif [ -e "$R/build/other/locks" ]; then
+    echo "FAIL corpus-dir-shares-lock: the CORPUS_DIR run made its own lock dir"
+    fail=1
+else
+    echo "PASS corpus-dir-shares-lock: the per-file lock is in build/corpus-locks"
+fi
 
 # A full run's judge is corpus-check, so a failing file leaves the exit at 0.
 # The fixture root has no lint script, so --no-lint keeps this about corpus.sh.

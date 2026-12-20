@@ -14,16 +14,7 @@ set -euo pipefail
 
 list="${1:-scripts/corpus_sample.txt}"
 
-if [ ! -f "$list" ]; then
-    echo "corpus-sample: no such list file: $list" >&2
-    exit 2
-fi
-
-floor=$(sed -n 's/^# *floor: *\([0-9][0-9]*\).*/\1/p' "$list" | head -1)
-if [ -z "$floor" ]; then
-    echo "corpus-sample: $list records no '# floor: N' line" >&2
-    exit 2
-fi
+floor=$(./scripts/corpus_sample_floor.sh "$list") || exit 2
 
 out=build/corpus_sample.json
 # Exit 1 is a failing file, which the floor below judges; only 2 stops here.
