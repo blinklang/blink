@@ -988,7 +988,7 @@ type TlsFailure {
 
 **HTTPS.** `net.get` and the other request operations take an `https://` URL with no other change. The request checks the server certificate with the default settings of §4.4.6 *TLS stream sockets*: the system trust store, the name in the URL, TLS 1.2 or later. A failure is `Err(NetError.TlsError(kind, msg))`. A request has no TLS settings of its own in v1; a program that needs its own trust roots, a client certificate or a different check makes the connection with `tls_connect`.
 
-```blink pending
+```blink
 import std.net.{NetError, TlsFailure}
 
 fn fetch(url: Str) -> Result[Str, Str] ! Net.Connect {

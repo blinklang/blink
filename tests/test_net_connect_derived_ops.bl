@@ -1,0 +1,141 @@
+// Net.Connect has one primitive, `request`, and the verbs get, post, put, delete, head and patch
+// are derived from it (sections/04_effects.md §4.4.1, §4.7.1). A handler that writes only
+// `request` answers every verb.
+import compile_test_helpers.{compile_and_run}
+
+fn run_net(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    let r = compile_and_run(src, tag)
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    r.out
+}
+
+test "a handler that writes only request answers each derived verb" {
+    let src = #"
+import std.net_error.{NetError}
+import std.http_types.{Request, Response, response_new}
+
+fn echo() -> Handler[Net.Connect] {
+    handler Net.Connect {
+        fn request(req: Request) -> Result[Response, NetError] {
+            Ok(response_new(200, "{req.method} {req.url} [{req.body}]"))
+        }
+    }
+}
+
+fn main() ! Net, IO {
+    with echo() {
+        io.println(net.get("u1").unwrap().body)
+        io.println(net.post("u2", "b2").unwrap().body)
+        io.println(net.put("u3", "b3").unwrap().body)
+        io.println(net.delete("u4").unwrap().body)
+        io.println(net.head("u5").unwrap().body)
+        io.println(net.patch("u6", "b6").unwrap().body)
+    }
+}
+"#
+    let out = run_net(src, "_net_derived_verbs")
+    assert_eq(out, "GET u1 []\nPOST u2 [b2]\nPUT u3 [b3]\nDELETE u4 []\nHEAD u5 []\nPATCH u6 [b6]\n")
+}
+
+test "a handler that writes get and omits request still runs the other verbs through the default" {
+    let src = #"
+import std.net_error.{NetError}
+import std.http_types.{Request, Response, response_new}
+
+fn only_get() -> Handler[Net.Connect ! Net.Connect] {
+    handler Net.Connect {
+        fn get(url: Str) -> Result[Response, NetError] {
+            Ok(response_new(200, "mine {url}"))
+        }
+    }
+}
+
+fn main() ! Net, IO {
+    with only_get() {
+        io.println(net.get("a").unwrap().body)
+    }
+}
+"#
+    assert_eq(run_net(src, "_net_derived_get_clause"), "mine a\n")
+}
+
+test "a handler request clause that calls default.request reaches the std client" {
+    let src = #"
+import std.net_error.{NetError}
+import std.http_types.{Request, Response}
+
+fn passthrough() -> Handler[Net.Connect ! Net.Connect] {
+    handler Net.Connect {
+        fn request(req: Request) -> Result[Response, NetError] {
+            default.request(req)
+        }
+    }
+}
+
+fn main() ! Net, IO {
+    with passthrough() {
+        match net.get("not a url") {
+            Ok(_) => io.println("ok")
+            Err(_) => io.println("err")
+        }
+    }
+}
+"#
+    assert_eq(run_net(src, "_net_default_request"), "err\n")
+}
+
+// std.net has no way to read back the port of a listener bound to port 0, so the port is
+// fixed and apart from the other TCP tests.
+test "the default handler answers net.get over a loopback socket" {
+    let src = #"
+import std.net.{tcp_listen}
+
+fn main() ! Net, IO, Async {
+    let listener = tcp_listen("127.0.0.1", 18437).unwrap()
+    async.scope {
+        let server = async.spawn(fn() ! Net.Listen {
+            let conn = listener.accept().unwrap()
+            let _ = conn.read(4096)
+            let _ = conn.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+            conn.close()
+        })
+        match net.get("http://127.0.0.1:18437/x") {
+            Ok(r) => io.println("{r.status} {r.body}")
+            Err(_) => io.println("err")
+        }
+        server.await
+    }
+}
+"#
+    assert_eq(run_net(src, "_net_default_get_loopback"), "200 hello\n")
+}
+
+test "a function that declares only Net.Connect may call net.get" {
+    let src = #"
+import std.net_error.{NetError}
+import std.http_types.{Response}
+
+fn fetch(u: Str) -> Result[Response, NetError] ! Net.Connect {
+    net.get(u)
+}
+
+fn main() { }
+"#
+    let out = run_net(src, "_net_connect_only_sig")
+    assert_eq(out, "")
+}
+
+test "the http client functions need Net.Connect and no Net.DNS" {
+    let src = #"
+import std.net_error.{NetError}
+import std.http_types.{Response}
+import std.http_client
+
+fn fetch(u: Str) -> Result[Response, NetError] ! Net.Connect {
+    http_client.get(u)
+}
+
+fn main() { }
+"#
+    assert_eq(run_net(src, "_http_client_no_dns"), "")
+}
