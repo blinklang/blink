@@ -1,0 +1,352 @@
+// TLS client streams (sections/04_effects.md §4.4.6 "TLS stream sockets"). A TlsStream is
+// second-tier like TcpStream: std functions and methods with a row, not `net` handle ops.
+// The engine and the handshake live in the C runtime; this file maps its outcome to the
+// spec's NetError values.
+import std.errno.{Errno}
+import std.net_error.{NetError, TlsFailure}
+
+/// The runtime box that holds one open session. A clone shares the session, and close takes
+/// it out of the box, so every copy of a stream sees the close.
+@derive(Clone)
+@runtime("blink_tls_slot")
+pub type TlsSlot
+
+/// The outcome of one runtime call: a stage, a kind, an errno and a message.
+@derive(Clone)
+@runtime("blink_tls_err")
+type TlsOutcome
+
+@runtime("blink_tlsrt_slot_new")
+@trusted(audit: "STD-NET-TLS")
+fn tls_slot_new() -> TlsSlot
+
+@runtime("blink_tlsrt_err_new")
+@trusted(audit: "STD-NET-TLS")
+fn tls_outcome_new() -> TlsOutcome
+
+@runtime("blink_tlsrt_err_stage")
+@trusted(audit: "STD-NET-TLS")
+fn tls_outcome_stage(o: TlsOutcome) -> Int
+
+@runtime("blink_tlsrt_err_kind")
+@trusted(audit: "STD-NET-TLS")
+fn tls_outcome_kind(o: TlsOutcome) -> Int
+
+@runtime("blink_tlsrt_err_errno")
+@trusted(audit: "STD-NET-TLS")
+fn tls_outcome_errno(o: TlsOutcome) -> Int
+
+@runtime("blink_tlsrt_err_text")
+@trusted(audit: "STD-NET-TLS")
+fn tls_outcome_text(o: TlsOutcome) -> Str
+
+// 0 when the stream is open; else the outcome holds the failure.
+@runtime("blink_tlsrt_open")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_open(slot: TlsSlot, o: TlsOutcome, host: Str, port: Int, name: Str, verify: Int, alpn: Str, roots: Bytes, has_roots: Int, cert: Bytes, key: Bytes, has_identity: Int, timeout_ms: Int) -> Int ! Net.Connect
+
+// "" when the PEM is good, else the message of the first fault.
+@runtime("blink_tlsrt_check_roots")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_check_roots(pem: Bytes) -> Str
+
+@runtime("blink_tlsrt_check_identity")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_check_identity(cert: Bytes, key: Bytes) -> Str
+
+// The bytes read; a length below 0 is a failed read, and 0 bytes is a TLS close message.
+@runtime("blink_tlsrt_read_bytes")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_read_bytes(slot: TlsSlot, o: TlsOutcome, max_bytes: Int) -> Bytes ! Net.Connect
+
+@runtime("blink_tlsrt_read")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_read(slot: TlsSlot, o: TlsOutcome, max_bytes: Int) -> Str ! Net.Connect
+
+// 0 when every byte went out, else -1.
+@runtime("blink_tlsrt_write_bytes")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_write_bytes(slot: TlsSlot, o: TlsOutcome, data: Bytes) -> Int ! Net.Connect
+
+@runtime("blink_tlsrt_write")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_write(slot: TlsSlot, o: TlsOutcome, data: Str) -> Int ! Net.Connect
+
+@runtime("blink_tlsrt_set_timeout")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_set_timeout(slot: TlsSlot, ms: Int) ! Net.Connect
+
+@runtime("blink_tlsrt_alpn")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_alpn(slot: TlsSlot) -> Str ! Net.Connect
+
+@runtime("blink_tlsrt_close")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_close(slot: TlsSlot) ! Net.Connect
+
+@runtime("blink_tlsrt_roots_note")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_roots_note() -> Str
+
+@runtime("blink_strerror")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_strerror(code: Int) -> Str
+
+/// What the client checks in the certificate of the server.
+@derive(Clone, Debug)
+pub type TlsVerify {
+    Full
+    ChainOnly
+    Insecure
+}
+
+/// Trust roots that replace the system store. `TlsRoots.from_pem` makes them.
+// The body types are private, so no other module can name them or build a value by a struct
+// literal (the `opaque` keyword of sections/02_syntax.md 2.12.2 is not in the compiler yet).
+@derive(Clone)
+type RootsBody {
+    pem: Bytes
+}
+
+@derive(Clone)
+pub type TlsRoots {
+    body: RootsBody
+}
+
+/// A client certificate chain and its private key. `ClientIdentity.from_pem` makes them.
+@derive(Clone)
+type IdentityBody {
+    cert_pem: Bytes
+    key_pem: Bytes
+}
+
+@derive(Clone)
+pub type ClientIdentity {
+    body: IdentityBody
+}
+
+/// Reads each `CERTIFICATE` block of `pem`. Text outside the blocks and blocks with
+/// another label are skipped; one block that cannot be read fails the call, and so does
+/// a text with no certificate. The dates of a certificate are checked at the handshake.
+pub fn TlsRoots.from_pem(pem: Bytes) -> Result[TlsRoots, NetError] {
+    let why = c_tls_check_roots(pem)
+    if why != "" {
+        return Err(NetError.InvalidCredential(why))
+    }
+    Ok(TlsRoots { body: RootsBody { pem: pem } })
+}
+
+/// Reads a certificate chain and its private key. The key must match the first certificate.
+pub fn ClientIdentity.from_pem(cert_pem: Bytes, key_pem: Bytes) -> Result[ClientIdentity, NetError] {
+    let why = c_tls_check_identity(cert_pem, key_pem)
+    if why != "" {
+        return Err(NetError.InvalidCredential(why))
+    }
+    Ok(ClientIdentity { body: IdentityBody { cert_pem: cert_pem, key_pem: key_pem } })
+}
+
+// A trace shows Debug text, so neither type shows its PEM.
+impl Debug for TlsRoots {
+    fn debug(_self) -> Str {
+        "TlsRoots"
+    }
+}
+
+impl Debug for ClientIdentity {
+    fn debug(_self) -> Str {
+        "ClientIdentity"
+    }
+}
+
+@derive(Clone, Debug)
+pub type TlsOptions {
+    verify: TlsVerify = TlsVerify.Full
+    roots: TlsRoots? = None
+    identity: ClientIdentity? = None
+    alpn: List[Str] = []
+    timeout_ms: Int = 30000
+}
+
+/// A TLS client stream made by `tls_connect`. A clone shares the stream and opens no new one.
+@derive(Clone, Debug)
+pub type TlsStream {
+    slot: TlsSlot
+}
+
+pub trait TlsStreamOps {
+    fn read(self, n: Int) -> Str ! Net.Connect
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Connect
+    fn write(self, data: Str) ! Net.Connect
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Connect
+    fn set_timeout(self, ms: Int) ! Net.Connect
+    fn close(self) ! Net.Connect
+    fn alpn(self) -> Str? ! Net.Connect
+}
+
+fn tls_failure_of_index(i: Int) -> TlsFailure? {
+    match i {
+        0 => Some(TlsFailure.Untrusted)
+        1 => Some(TlsFailure.Expired)
+        2 => Some(TlsFailure.NameMismatch)
+        3 => Some(TlsFailure.NoTrustRoots)
+        4 => Some(TlsFailure.Handshake)
+        5 => Some(TlsFailure.Protocol)
+        6 => Some(TlsFailure.Truncated)
+        _ => None
+    }
+}
+
+fn verify_code(v: TlsVerify) -> Int {
+    match v {
+        TlsVerify.Full => 0
+        TlsVerify.ChainOnly => 1
+        TlsVerify.Insecure => 2
+    }
+}
+
+// The C side splits the list at newlines, so an entry that is empty, holds a newline or a
+// null byte, or is longer than the 255 bytes of the wire format cannot go through.
+fn alpn_fault(protocols: List[Str]) -> Str? {
+    for p in protocols {
+        if p == "" {
+            return Some("an ALPN protocol name is empty")
+        }
+        if p.byte_len() > 255 {
+            return Some("the ALPN protocol name {p} is longer than 255 bytes")
+        }
+        if p.contains("\n") {
+            return Some("the ALPN protocol name {p} holds a newline")
+        }
+    }
+    None
+}
+
+fn alpn_text(protocols: List[Str]) -> Str {
+    protocols.join("\n")
+}
+
+// The failure of the call that filled `o`. A failed entropy read or a fault of the library
+// is a bug or a broken host, not a network failure, so it panics.
+fn outcome_error(o: TlsOutcome, host: Str) -> NetError {
+    let stage = tls_outcome_stage(o)
+    let text = tls_outcome_text(o)
+    match stage {
+        1 => NetError.DnsFailure("DNS resolution failed for {host}")
+        2 => NetError.ConnectionRefused(text)
+        3 => NetError.Timeout(text)
+        4 => NetError.Timeout(text)
+        5 => match tls_failure_of_index(tls_outcome_kind(o)) {
+            Some(kind) => NetError.TlsError(kind, text)
+            None => panic("tls: internal error: {text}")
+        }
+        6 => NetError.Os(text, Errno.Errno(tls_outcome_errno(o)))
+        7 => panic("tls: the OS entropy source failed: {c_tls_strerror(tls_outcome_errno(o))}")
+        8 => panic("tls: internal error: {text}")
+        9 => NetError.InvalidAddr(text)
+        10 => NetError.IoError("socket is closed")
+        _ => NetError.Timeout(text)
+    }
+}
+
+fn note_skipped_roots() {
+    let note = c_tls_roots_note()
+    if note != "" {
+        trace.log("blink.tls", note)
+    }
+}
+
+/// Connects to `host:port`, runs the TLS handshake and checks the server certificate.
+/// `server_name` replaces `host` as the name that the client sends (SNI) and that the
+/// certificate must hold. One deadline of `opts.timeout_ms` covers the TCP connect and the
+/// handshake, and not the DNS lookup.
+pub fn tls_connect(host: Str, port: Int, *, server_name: Str? = None, opts: TlsOptions = TlsOptions {}) -> Result[TlsStream, NetError] ! Net.Connect {
+    let name = server_name ?? host
+    if name == "" {
+        return Err(NetError.InvalidAddr(""))
+    }
+    match alpn_fault(opts.alpn) {
+        Some(why) => return Err(NetError.InvalidAddr(why))
+        None => {}
+    }
+    let slot = tls_slot_new()
+    let o = tls_outcome_new()
+    let (roots, has_roots) = match opts.roots {
+        Some(r) => (r.body.pem, 1)
+        None => (Bytes.new(), 0)
+    }
+    let (cert, key, has_identity) = match opts.identity {
+        Some(id) => (id.body.cert_pem, id.body.key_pem, 1)
+        None => (Bytes.new(), Bytes.new(), 0)
+    }
+    let rc = c_tls_open(slot, o, host, port, name, verify_code(opts.verify), alpn_text(opts.alpn), roots, has_roots, cert, key, has_identity, opts.timeout_ms)
+    note_skipped_roots()
+    if rc != 0 {
+        return Err(outcome_error(o, host))
+    }
+    Ok(TlsStream { slot: slot })
+}
+
+fn read_bytes_result(b: Bytes, o: TlsOutcome) -> Result[Bytes, NetError] {
+    if b.len() < 0 {
+        return Err(outcome_error(o, ""))
+    }
+    Ok(b)
+}
+
+fn write_bytes_result(rc: Int, o: TlsOutcome) -> Result[(), NetError] {
+    if rc != 0 {
+        return Err(outcome_error(o, ""))
+    }
+    Ok(())
+}
+
+impl TlsStreamOps for TlsStream {
+    /// Up to `n` bytes; "" at a TLS close message, on an error and once the stream is closed.
+    fn read(self, n: Int) -> Str ! Net.Connect {
+        c_tls_read(self.slot, tls_outcome_new(), n)
+    }
+
+    /// Up to `n` bytes in one read, with null bytes and bytes that are not UTF-8 kept. No
+    /// bytes means the server sent a TLS close message. A connection cut with no close
+    /// message is `TlsError(Truncated, ...)`.
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Connect {
+        let o = tls_outcome_new()
+        read_bytes_result(c_tls_read_bytes(self.slot, o, n), o)
+    }
+
+    /// Does nothing once the stream is closed.
+    fn write(self, data: Str) ! Net.Connect {
+        let _rc = c_tls_write(self.slot, tls_outcome_new(), data)
+    }
+
+    /// Sends all of `data`.
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Connect {
+        let o = tls_outcome_new()
+        write_bytes_result(c_tls_write_bytes(self.slot, o, data), o)
+    }
+
+    /// The bound of each read and write in milliseconds; 0 or less removes it.
+    fn set_timeout(self, ms: Int) ! Net.Connect {
+        c_tls_set_timeout(self.slot, ms)
+    }
+
+    /// Sends a TLS close message and closes the socket. Closing a closed stream does nothing.
+    fn close(self) ! Net.Connect {
+        c_tls_close(self.slot)
+    }
+
+    /// The application protocol that the server picked, or `None`.
+    fn alpn(self) -> Str? ! Net.Connect {
+        let p = c_tls_alpn(self.slot)
+        if p == "" {
+            return None
+        }
+        Some(p)
+    }
+}
+
+impl Debug for TlsSlot {
+    fn debug(_self) -> Str {
+        "TlsSlot"
+    }
+}

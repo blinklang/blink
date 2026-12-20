@@ -127,6 +127,15 @@ if [ -f "$src/share/blink/monolith.c" ]; then
     $sudo_cmd cp "$src/share/blink/monolith.c" "$PREFIX/share/blink/"
 fi
 
+# The TLS engine for this target, and the engines for the cross targets of blink build -T.
+# Guard for absence so an older tarball still installs.
+if [ -f "$src/share/blink/libblink_tls.a" ]; then
+    $sudo_cmd cp "$src/share/blink/libblink_tls.a" "$PREFIX/share/blink/"
+fi
+if [ -d "$src/share/blink/tls" ]; then
+    $sudo_cmd cp -R "$src/share/blink/tls" "$PREFIX/share/blink/"
+fi
+
 info "Installed blink to $PREFIX/bin/blink"
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;

@@ -2174,7 +2174,7 @@ pub trait TlsStreamOps {
 
 The usual call needs a host and a port only. The defaults check the certificate chain against the system trust store, check that the certificate names the host, and use TLS 1.2 or later:
 
-```blink pending
+```blink
 import std.net.{NetError, tls_connect}
 
 fn fetch_page(host: Str) -> Result[Bytes, NetError] ! Net.Connect {
@@ -2234,7 +2234,7 @@ error[InvalidKeywordArg]: `tls_upgrade` has no keyword parameter `server_name`
 - `Insecure` gives no compiler warning. `blink audit` lists each use of `TlsVerify.Insecure`.
 - `verify` takes a `TlsVerify`, not a `Bool`. A `Bool` gets E0300, and the help names the variants:
 
-```blink pending
+```blink
 import std.net.{TlsOptions}
 
 const DEV_TLS = TlsOptions { verify: false }   // error[TypeError]
@@ -2390,7 +2390,7 @@ TLS handshake with legacy.example.com:443 failed: the server offers TLS 1.0 and 
 
 `TlsStream` has no `read_all`. Many HTTPS servers end the connection with no TLS close message, so a `read_all` that gives a `Str` cannot tell a full body from a cut one. A call gets E0505, and the help shows the `read_bytes` loop:
 
-```blink pending
+```blink
 import std.net.{NetError, TlsStream}
 
 fn body(s: TlsStream) -> Str ! Net.Connect {
@@ -2418,7 +2418,7 @@ error[UnresolvedMethod]: no method `read_all` on `TlsStream`
 
 `TcpStream` and `TlsStream` share no trait. A program that takes either kind of stream wraps them in its own enum:
 
-```blink pending
+```blink
 import std.net.{NetError, TcpStream, TlsStream, tcp_connect, tls_connect}
 
 type Conn {

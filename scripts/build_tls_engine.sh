@@ -39,12 +39,16 @@ if [ -f "$out/.stamp" ] && [ -f "$out/libblink_tls.a" ] && [ "$(cat "$out/.stamp
     exit 0
 fi
 
-rm -rf "$out"
-mkdir -p "$out/obj"
+# Built beside <out-dir> and moved in, so two builds of one cache dir never see each other's
+# half-written files.
+mkdir -p "$(dirname "$out")"
+work=$(mktemp -d "$out.tmp.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/obj"
 
 # The flags travel in the environment: a quoted -D value must reach cc with its quotes intact.
 ENGINE_FLAGS="-c -O2 -w -ffunction-sections -fdata-sections -DMBEDTLS_CONFIG_FILE=\"blink_mbedtls_config.h\" -I$vendor -I$vendor/include -I$vendor/library -Ibootstrap"
-ENGINE_OBJ="$out/obj"
+ENGINE_OBJ="$work/obj"
 export ENGINE_FLAGS ENGINE_OBJ
 jobs=$(./scripts/default_jobs.sh)
 
@@ -59,5 +63,13 @@ jobs=$(./scripts/default_jobs.sh)
 ' _ {} "$@"
 
 # shellcheck disable=SC2086
-$ar_cmd rcs "$out/libblink_tls.a" "$out"/obj/*.o
-echo "$key" > "$out/.stamp"
+$ar_cmd rcs "$work/libblink_tls.a" "$work"/obj/*.o
+
+# A run that lost the race to a finished build leaves the winner's output alone.
+if [ -f "$out/.stamp" ] && [ -f "$out/libblink_tls.a" ] && [ "$(cat "$out/.stamp")" = "$key" ]; then
+    exit 0
+fi
+echo "$key" > "$work/stamp"
+mkdir -p "$out"
+mv -f "$work/libblink_tls.a" "$out/libblink_tls.a"
+mv -f "$work/stamp" "$out/.stamp"

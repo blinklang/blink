@@ -1,0 +1,49 @@
+// The system store is the first source that yields a certificate: $SSL_CERT_FILE, then
+// $SSL_CERT_DIR, then the OS paths (sections/04_effects.md §4.4.6 "Trust roots"). A variable
+// that names a missing file falls through, and a directory that holds only hash-named files
+// (as `c_rehash` makes them) loads. The store loads once per process, so this case has its own file.
+
+import std.net
+import std.net.{TlsStreamOps}
+import std.process.{Child, ChildLimits}
+import std.time.{Duration}
+
+let CERTS = "tests/tls_fixture/certs"
+
+test "a missing SSL_CERT_FILE falls through to an SSL_CERT_DIR that holds only hash-named files" {
+    let built = process.run("scripts/build_tls_fixture.sh", ["build/tls-fixture"]).unwrap()
+    assert(built.success(), "fixture build failed: {built.err_out}")
+    let dir = process.run("mktemp", ["-d"]).unwrap().out.trim()
+    // A c_rehash directory: the file name is the subject hash, and a link repeats it.
+    let _ = process.run("mkdir", ["{dir}/certs.d"])
+    let _ = process.run("cp", ["{CERTS}/ca.pem", "{dir}/certs.d/5ad8a5d6.0"])
+    let _ = process.run("ln", ["-s", "5ad8a5d6.0", "{dir}/certs.d/5ad8a5d6.1"])
+    env.set_var("SSL_CERT_FILE", "{dir}/nonexistent.pem")
+    env.set_var("SSL_CERT_DIR", "{dir}/certs.d")
+    let args = ["--cert", "{CERTS}/good.pem", "--key", "{CERTS}/good.key", "--port-file", "{dir}/port", "--log-file", "{dir}/log"]
+    let lim = ChildLimits { timeout: Some(Duration.seconds(120)), grace: Duration.nanos(0) }
+    let child = process.spawn("build/tls-fixture/tls_fixture_server", args, limits: lim).unwrap()
+    let mut port = 0
+    let mut tries = 0
+    while port == 0 && tries < 200 {
+        match fs.read("{dir}/port") {
+            Ok(text) => {
+                match text.trim().parse_int() {
+                    Ok(n) => port = n
+                    Err(_) => time.sleep(Duration.ms(25))
+                }
+            }
+            Err(_) => time.sleep(Duration.ms(25))
+        }
+        tries = tries + 1
+    }
+    assert(port > 0, "the fixture server did not report a port")
+    let r = net.tls_connect("127.0.0.1", port, server_name: Some("good.test"))
+    let _ = process.signal(child, 15)
+    let _ = process.wait(child)
+    let _ = process.run("rm", ["-rf", dir])
+    match r {
+        Ok(s) => s.close()
+        Err(e) => panic("expected a connect, got {e.debug()}")
+    }
+}

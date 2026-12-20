@@ -64,7 +64,42 @@ layer) takes the errno with `blink_tls_random_error_take()` and panics with
 compile (`#error`).
 
 A handshake against `openssl s_server` (TLS 1.2 and 1.3, SNI host check, ALPN `h2`) passed
-with this configuration when the engine was vendored. The test suite has no network test.
+with this configuration when the engine was vendored. The test suite has no network test; `tests/test_tls_connect_checks_the_server_and_moves_data.bl` uses a local server.
+
+## How a program uses the engine
+
+`lib/std/net_tls.bl` calls `blink_tlsrt_*` wrappers (`bootstrap/runtime_tls.h`), which call the
+plain-C session API in `blink_tls_glue.c` (`blink_tls_open`, `read`, `write`, `close`, and the
+rest). The wrappers are in `monolith.o`, so `libblink_std.a` refers to the engine. A program
+that does not call `net.tls_connect` keeps none of those references after `--gc-sections`, so
+its binary has no `mbedtls_` or `psa_` symbol and does not change in size.
+
+`blink build` passes `libblink_tls.a` after `libblink_std.a`:
+
+- Installed blink: `share/blink/libblink_tls.a` for the host, and
+  `share/blink/tls/<os>-<arch>/libblink_tls.a` for `blink build -T`.
+- Source tree: `scripts/build_tls_engine.sh` builds the archive into
+  `build/native-cache/tls-<host|target>` when none is shipped. A link that fails with an
+  undefined `blink_tls_` symbol builds it and links again. `task build` also installs the host
+  archive.
+
+The system trust store loads once per process. The first source that gives a certificate wins:
+`SSL_CERT_FILE`, then `SSL_CERT_DIR`, then the OS paths. A variable that names a missing or empty
+source falls through to the next one. A directory loads each file, hash-named links (`c_rehash`)
+included, and a file reached by two names loads once (device and inode). When no source gives a
+certificate, the `NoTrustRoots` message names each source with its state.
+
+The connect resolves the host with `AF_UNSPEC` and tries each address under one deadline. A
+client identity goes to the engine as PEM and is checked before the connect.
+
+`scripts/build_tls_engine.sh` builds in a private directory beside the output and moves the
+archive and its stamp in, so two builds into one cache directory do not break each other.
+
+## Tests
+
+`tests/tls_fixture/server.c` is a small TLS server built from the vendored sources with its own
+configuration (`scripts/build_tls_fixture.sh`). It does not change the shipped configuration.
+The certificates in `tests/tls_fixture/certs/` come from `gen_certs.sh`.
 
 ## Bump to a new 3.6.x release
 

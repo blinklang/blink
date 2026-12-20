@@ -1,0 +1,246 @@
+// net.tls_connect against the local TLS server in tests/tls_fixture (sections/04_effects.md
+// §4.4.6): what each certificate fault, version and stall gives, what the client sends as SNI
+// and ALPN, and how a cut connection reads. The trust store is one PEM file that holds the
+// fixture CA, named by SSL_CERT_FILE before the first connect, since the store loads once.
+
+import std.net
+import std.net.{NetError, TlsFailure, TlsOptions, TlsVerify, TlsStreamOps}
+import std.process.{Child, ChildEnd, ChildLimits}
+import std.time.{Duration}
+
+let CERTS = "tests/tls_fixture/certs"
+
+type Fixture {
+    child: Child
+    port: Int
+    log: Str
+    dir: Str
+}
+
+fn use_fixture_store() ! Env.Write {
+    env.set_var("SSL_CERT_FILE", "{CERTS}/ca.pem")
+    env.remove_var("SSL_CERT_DIR")
+}
+
+fn start(cert: Str, extra: List[Str]) -> Fixture ! Process.Spawn, FS.Read, Time.Sleep {
+    let built = process.run("scripts/build_tls_fixture.sh", ["build/tls-fixture"]).unwrap()
+    assert(built.success(), "fixture build failed: {built.err_out}")
+    let dir = process.run("mktemp", ["-d"]).unwrap().out.trim()
+    let mut args = ["--cert", "{CERTS}/{cert}.pem", "--key", "{CERTS}/{cert}.key", "--port-file", "{dir}/port", "--log-file", "{dir}/log"]
+    for a in extra { args.push(a) }
+    let lim = ChildLimits { timeout: Some(Duration.seconds(120)), grace: Duration.nanos(0) }
+    let child = process.spawn("build/tls-fixture/tls_fixture_server", args, limits: lim).unwrap()
+    let mut port = 0
+    let mut tries = 0
+    while port == 0 && tries < 200 {
+        match fs.read("{dir}/port") {
+            Ok(text) => {
+                match text.trim().parse_int() {
+                    Ok(n) => port = n
+                    Err(_) => time.sleep(Duration.ms(25))
+                }
+            }
+            Err(_) => time.sleep(Duration.ms(25))
+        }
+        tries = tries + 1
+    }
+    assert(port > 0, "the fixture server did not report a port")
+    Fixture { child: child, port: port, log: "{dir}/log", dir: dir }
+}
+
+fn stop(f: Fixture) ! Process.Spawn, Process.Signal {
+    let _ = process.signal(f.child, 15)
+    let _ = process.wait(f.child)
+    let _ = process.run("rm", ["-rf", f.dir])
+}
+
+fn log_text(f: Fixture) -> Str ! FS.Read, Time.Sleep {
+    // The server writes its log line for a closed connection after the client has left.
+    time.sleep(Duration.ms(150))
+    match fs.read(f.log) {
+        Ok(text) => text
+        Err(_) => ""
+    }
+}
+
+fn kind_of(r: Result[net.TlsStream, NetError]) -> Option[TlsFailure] {
+    match r {
+        Err(NetError.TlsError(kind, _)) => Some(kind)
+        _ => None
+    }
+}
+
+fn message_of(r: Result[net.TlsStream, NetError]) -> Str {
+    match r {
+        Err(NetError.TlsError(_, msg)) => msg
+        Err(NetError.Timeout(msg)) => msg
+        Err(e) => e.debug()
+        Ok(_) => "connected"
+    }
+}
+
+test "a connect to a server with a good certificate reads and writes data" {
+    use_fixture_store()
+    let f = start("good", [])
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test")).unwrap()
+    s.write_bytes(Bytes.from_str("ping")).unwrap()
+    let got = s.read_bytes(64).unwrap()
+    assert_eq(got.to_str().unwrap(), "echo:ping")
+    s.write("pong")
+    assert_eq(s.read(64), "echo:pong")
+    assert_eq(s.alpn(), None)
+    s.close()
+    s.close()
+    assert_eq(s.read(8), "")
+    assert(s.read_bytes(8).is_err())
+    assert(s.write_bytes(Bytes.from_str("x")).is_err())
+    stop(f)
+}
+
+test "a connect sends the server name as SNI and the client protocol list as ALPN" {
+    use_fixture_store()
+    let f = start("good", ["--alpn", "h2,http/1.1"])
+    let opts = TlsOptions { alpn: ["h2", "http/1.1"] }
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"), opts: opts).unwrap()
+    assert_eq(s.alpn(), Some("h2"))
+    s.close()
+    let log = log_text(f)
+    assert(log.contains("sni good.test"), log)
+    assert(log.contains("alpn h2"), log)
+    stop(f)
+}
+
+test "a connect to an IP address sends no SNI and accepts an IP SAN" {
+    use_fixture_store()
+    let f = start("ip", [])
+    let s = net.tls_connect("127.0.0.1", f.port).unwrap()
+    s.close()
+    let log = log_text(f)
+    assert(log.contains("sni none"), log)
+    stop(f)
+}
+
+test "a certificate with a DNS name only does not name an IP address" {
+    use_fixture_store()
+    let f = start("good", [])
+    let r = net.tls_connect("127.0.0.1", f.port)
+    assert_eq(kind_of(r), Some(TlsFailure.NameMismatch))
+    let msg = message_of(r)
+    assert(msg.contains("TLS certificate does not name 127.0.0.1: it names good.test, www.good.test"), msg)
+    assert(msg.contains("server_name: Some("), msg)
+    stop(f)
+}
+
+test "a self-signed certificate is Untrusted" {
+    use_fixture_store()
+    let f = start("selfsigned", [])
+    let r = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"))
+    assert_eq(kind_of(r), Some(TlsFailure.Untrusted))
+    stop(f)
+}
+
+test "an expired certificate is Expired" {
+    use_fixture_store()
+    let f = start("expired", [])
+    let r = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"))
+    assert_eq(kind_of(r), Some(TlsFailure.Expired))
+    stop(f)
+}
+
+test "a certificate for another name is NameMismatch and names what it holds" {
+    use_fixture_store()
+    let f = start("wrong_name", [])
+    let r = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"))
+    assert_eq(kind_of(r), Some(TlsFailure.NameMismatch))
+    assert_eq(message_of(r), "TLS certificate does not name good.test: it names other.test, www.other.test")
+    stop(f)
+}
+
+test "ChainOnly accepts a wrong name and Insecure accepts an untrusted chain" {
+    use_fixture_store()
+    let f = start("wrong_name", [])
+    let chain = TlsOptions { verify: TlsVerify.ChainOnly }
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"), opts: chain).unwrap()
+    s.close()
+    stop(f)
+
+    let g = start("selfsigned", [])
+    let r = net.tls_connect("127.0.0.1", g.port, server_name: Some("good.test"), opts: chain)
+    assert_eq(kind_of(r), Some(TlsFailure.Untrusted))
+    let insecure = TlsOptions { verify: TlsVerify.Insecure }
+    let t = net.tls_connect("127.0.0.1", g.port, server_name: Some("good.test"), opts: insecure).unwrap()
+    t.close()
+    stop(g)
+}
+
+test "no shared ALPN protocol is a Handshake failure" {
+    use_fixture_store()
+    let f = start("good", ["--alpn", "h2"])
+    let opts = TlsOptions { alpn: ["spdy"] }
+    let r = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"), opts: opts)
+    assert_eq(kind_of(r), Some(TlsFailure.Handshake))
+    stop(f)
+}
+
+test "a connection cut with no close message reads as Truncated after its data" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "send-drop"])
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test")).unwrap()
+    assert_eq(s.read_bytes(64).unwrap().to_str().unwrap(), "hello")
+    match s.read_bytes(64) {
+        Err(NetError.TlsError(kind, msg)) => {
+            assert_eq(kind, TlsFailure.Truncated)
+            assert(msg.contains("ended with no TLS close message"), msg)
+        }
+        other => panic("expected Truncated, got {other.debug()}")
+    }
+    s.close()
+    stop(f)
+}
+
+test "a TLS close message reads as no bytes" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "send-close"])
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test")).unwrap()
+    assert_eq(s.read_bytes(64).unwrap().to_str().unwrap(), "hello")
+    assert_eq(s.read_bytes(64).unwrap().len(), 0)
+    s.close()
+    stop(f)
+}
+
+test "a server that takes the connection and never answers ends the handshake at the deadline" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "silent"])
+    let opts = TlsOptions { timeout_ms: 300 }
+    let r = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test"), opts: opts)
+    match r {
+        Err(NetError.Timeout(msg)) => assert_eq(msg, "TLS handshake with 127.0.0.1:{f.port} did not finish in 300 ms")
+        other => panic("expected Timeout, got {message_of(other)}")
+    }
+    stop(f)
+}
+
+test "a read that gets no data in the set time gives Timeout" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "hold"])
+    let s = net.tls_connect("127.0.0.1", f.port, server_name: Some("good.test")).unwrap()
+    s.set_timeout(200)
+    match s.read_bytes(64) {
+        Err(NetError.Timeout(_)) => {}
+        other => panic("expected Timeout, got {other.debug()}")
+    }
+    s.close()
+    stop(f)
+}
+
+test "an empty server name is InvalidAddr and a connection that refuses is ConnectionRefused" {
+    use_fixture_store()
+    match net.tls_connect("127.0.0.1", 1, server_name: Some("")) {
+        Err(NetError.InvalidAddr(_)) => {}
+        other => panic("expected InvalidAddr, got {message_of(other)}")
+    }
+    match net.tls_connect("127.0.0.1", 1) {
+        Err(NetError.ConnectionRefused(_)) => {}
+        other => panic("expected ConnectionRefused, got {message_of(other)}")
+    }
+}
