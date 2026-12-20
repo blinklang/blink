@@ -34,6 +34,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## What's New (v0.66.0)
 
+- **The release now ships a TLS engine for `std.net` (no API yet).** Each release archive holds `share/blink/libblink_tls.a` and the engine licence. A program that does not use TLS links none of it, and the size of its binary does not change.
 - **`assert_matches(value, pattern)` tests a value against a match pattern (section 2.20).** `assert_matches(r, Err(OrderError.InsufficientStock(_, _)))` passes when the value fits the pattern, and fails with the value and the pattern shown. A third argument is a message that runs only on failure. The second operand is a pattern, not an expression: a bare uppercase name is a variant, never a binding, and a lowercase name binds but cannot be read after the pattern. The call works inside and outside a `test` block, like `assert`. A failure shows the value as `debug()` text, and the value's type needs `Debug`.
 
 ## Fixes (v0.66.0)

@@ -14,6 +14,7 @@
 #include "runtime_db.h"
 #include "runtime_stdio.h"
 #include "runtime_term.h"
+#include "runtime_tls.h"
 #include "runtime_trace.h"
 #include "runtime_trace_log.h"
 

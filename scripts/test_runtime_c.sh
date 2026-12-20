@@ -10,11 +10,28 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 fail=0
 count=0
+tls_lib=""
 for src in tests/runtime_c/*.c; do
     [ -e "$src" ] || continue
     name=$(basename "$src" .c)
     count=$((count + 1))
-    if ! ${CC:-cc} -DBLINK_DEBUG -Ibootstrap -o "$WORK/$name" "$src" -lm -lgc -pthread > "$WORK/$name.cc.log" 2>&1; then
+    extra=""
+    case "$name" in
+        tls_*)
+            # The engine is a separate archive; only these tests link it.
+            if [ -z "$tls_lib" ]; then
+                if ! scripts/build_tls_engine.sh "$WORK/tls" ar ${CC:-cc} > "$WORK/tls.log" 2>&1; then
+                    echo "FAIL runtime-c $name: engine does not build"
+                    cat "$WORK/tls.log"
+                    fail=1
+                    continue
+                fi
+                tls_lib="$WORK/tls/libblink_tls.a"
+            fi
+            extra="$tls_lib"
+            ;;
+    esac
+    if ! ${CC:-cc} -DBLINK_DEBUG -Ibootstrap -o "$WORK/$name" "$src" $extra -lm -lgc -pthread > "$WORK/$name.cc.log" 2>&1; then
         echo "FAIL runtime-c $name: does not compile"
         cat "$WORK/$name.cc.log"
         fail=1
