@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (v0.66.0)
 
+- **`std.digest.DigestWriter` now has a type parameter: `DigestWriter[D]` (section 3.2.3).** `D` is the digest that `finish` gives. `impl DigestWriter for Sha256State` is now `impl DigestWriter[Sha256] for Sha256State`, and a bound `W: DigestWriter` is now `W: DigestWriter[Sha256]`, or `W: DigestWriter[D]` with `D` a type parameter of the function. `std.digest` also adds `Sha512` and `Sha512State`.
+
 - **`assert_matches` is now a reserved word (section 2.20).** A function, variable or field with that name is a parse error. Rename it.
 
 - **`wrapping_add`, `wrapping_sub` and `wrapping_mul` on a sized integer now check their argument (section 3.2).** The argument must have the type of the receiver. Before, `u.wrapping_add(i)` with `u: U8` and `i: Int` passed `blink check` and used an unchecked value. Now it is a type error. Convert the argument first, for example `i.to_u8()`.

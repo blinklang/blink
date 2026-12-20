@@ -1519,7 +1519,7 @@ fn main() ! IO.Print {
 }
 ```
 
-```blink pending
+```blink
 import std.digest.{Sha512}
 
 fn main() ! IO.Print {
@@ -1546,7 +1546,7 @@ The impls of `Digest` and `DigestWriter[D]` are in the package that defines the 
 
 `DigestWriter[D]` has a type parameter, the digest that `finish` gives. `Sha256State` implements `DigestWriter[Sha256]` and `Sha512State` implements `DigestWriter[Sha512]`; the MAC hashers of `std.mac` implement it too (§3.2.3 *HMAC*). So one generic function feeds each hasher:
 
-```blink pending
+```blink
 import std.digest.{DigestWriter, Sha256, Sha256State, Sha512, Sha512State}
 
 fn feed_all[D, W: DigestWriter[D]](mut w: W, parts: List[Bytes]) -> D {
