@@ -1746,43 +1746,64 @@ fn tls_target_name(target: Str) -> Str {
     "{os}-{arch}"
 }
 
-// The TLS engine archive a link for target takes, or "" when none exists. A shipped one
-// comes first: share/blink/libblink_tls.a for the host, share/blink/tls/<os>-<arch>/ for a
-// cross target. A source tree builds one into build/native-cache when `build` is set and none
-// is shipped. Only a program that uses TLS needs it: the stdlib archive refers to the engine,
-// and --gc-sections drops those references from any other program.
-fn tls_archive_path(arc_dir: Str, target: Str, build: Bool) -> Str ! IO, FS.Write, FS.Read, Process.Spawn, Env.Read {
+// The TLS engine archive a link for target takes, or "" when there is none. It lives beside
+// libblink_std.a, so the lookup is the stdlib archive's own: share/blink/libblink_tls.a for the
+// host, share/blink/tls/<os>-<arch>/ for a cross target. A cross target the install does not
+// ship is built on demand, as ensure_target_archive builds its stdlib archive. Only a program
+// that uses TLS needs it: the stdlib archive refers to the engine, and --gc-sections drops
+// those references from any other program.
+fn ensure_target_tls_engine(arc_dir: Str, target: Str) -> Str ! IO, FS.Read, Process.Spawn {
     let shipped = if target == "" { "{arc_dir}/libblink_tls.a" } else { "{arc_dir}/tls/{tls_target_name(target)}/libblink_tls.a" }
     if build_fs.path_exists(shipped) {
         return shipped
     }
-    let blink_root = env.var("BLINK_ROOT") ?? ""
-    let root = if blink_root != "" { blink_root } else { build_fs.real_path(".") ?? "." }
-    let script = "{root}/scripts/build_tls_engine.sh"
-    if !build || !build_fs.path_exists(script) {
+    if target == "" {
         return ""
     }
-    let out = "{root}/{native_cache_dir()}/tls-{if target == "" { "host" } else { target }}"
-    let mut args = [script, out]
-    if target == "" {
-        args.push("ar")
-        args.push("cc")
-    } else {
-        args.push("zig ar")
-        for w in ["zig", "cc", "-target", target] { args.push(w) }
+    // tls_engine_source names the source tree whose scripts/ and vendored Mbed TLS build the
+    // engine. The tree that staged this arc_dir writes it; a release install has none, and
+    // ships every engine instead.
+    let marker = "{arc_dir}/tls_engine_source"
+    if !build_fs.path_exists(marker) {
+        return ""
     }
-    let _ = build_fs.mkdir_p("{root}/{native_cache_dir()}")
-    match process.run("bash", args) {
+    let root = match fs.read(marker) {
+        Ok(t) => t.trim()
+        Err(_) => return ""
+    }
+    let script = "{root}/scripts/build_tls_engine.sh"
+    if root == "" || !build_fs.path_exists(script) {
+        return ""
+    }
+    if process_cc_id(target) == "" {
+        io.eprintln("error: cannot build the TLS engine for {target}: `zig cc -target {target}` does not run (is zig on PATH?)")
+        return ""
+    }
+    let out = "{root}/build/native-cache/tls-{tls_target_name(target)}"
+    match process.run(script, [out, "zig ar", "zig", "cc", "-target", target]) {
         Ok(r) => {
-            if r.success() {
-                return "{out}/libblink_tls.a"
+            if !r.success() {
+                io.eprint(r.err_out)
+                io.eprintln("error: building the TLS engine for {target} failed ({r.end})")
+                return ""
             }
-            io.eprint(r.err_out)
         }
-        Err(e) => io.eprintln("error: cannot run {script}: {e}")
+        Err(e) => {
+            io.eprintln("error: cannot run {script}: {e}")
+            return ""
+        }
     }
-    io.eprintln("error: cannot build the TLS engine archive for {if target == "" { "this host" } else { target }}")
-    ""
+    "{out}/libblink_tls.a"
+}
+
+// Names the missing engine archive when a link fails on a TLS symbol, so the user sees the
+// cause and not a list of undefined references.
+fn tls_engine_missing_note(link_output: Str, arc_dir: Str, target: Str) -> Str {
+    if !link_output.contains("blink_tls_") {
+        return ""
+    }
+    let want = if target == "" { "{arc_dir}/libblink_tls.a" } else { "{arc_dir}/tls/{tls_target_name(target)}/libblink_tls.a" }
+    "the program uses TLS, and the TLS engine archive {want} is missing from this install\n"
 }
 
 fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, compiler_archive: Str, test_build: Bool, ffi_note: Str, link: Bool) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Rand, Net.Connect, Net.Listen {
@@ -1808,7 +1829,7 @@ fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_fil
     }
     // The layer goes ahead of the stdlib archive, whose symbols it uses.
     let layer = if compiler_archive != "" { " {compiler_archive_link_args(compiler_archive)}" } else { "" }
-    let tls_archive = if link { tls_archive_path(arc_dir, target, false) } else { "" }
+    let tls_archive = if link { ensure_target_tls_engine(arc_dir, target) } else { "" }
     let tls_arg = if tls_archive != "" { " {tls_archive}" } else { "" }
     let archive = "{layer} -I{arc_dir} {std_archive}{tls_arg} -Wl,--gc-sections"
     let mut effective_link_flags = link_flags
@@ -1863,12 +1884,9 @@ fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_fil
         trace.log("blink.build.units", "dev evict link")
     }
     let link_pins = if cached_o != "" { "" } else { pins_last() }
-    let mut ran = run_cc_step("-o {out} {compile_input}{objs}{unit_includes}{archive} {effective_link_flags}{link_pins}", debug_mode, release_mode, target, test_build)
-    if ran.rc != 0 && tls_archive == "" && ran.output.contains("blink_tls_") {
-        let built = tls_archive_path(arc_dir, target, true)
-        if built != "" {
-            ran = run_cc_step("-o {out} {compile_input}{objs}{unit_includes}{layer} -I{arc_dir} {std_archive} {built} -Wl,--gc-sections {effective_link_flags}{link_pins}", debug_mode, release_mode, target, test_build)
-        }
+    let ran = run_cc_step("-o {out} {compile_input}{objs}{unit_includes}{archive} {effective_link_flags}{link_pins}", debug_mode, release_mode, target, test_build)
+    if ran.rc != 0 && tls_archive == "" {
+        io.eprint(tls_engine_missing_note(ran.output, arc_dir, target))
     }
     let failed_rc = if ran.rc != 0 { report_link_target_failure(ran.output, cached_o, snap, unit_includes, archive, debug_mode, release_mode, target, ffi_note) } else { 0 }
     let _ = build_fs.remove_tree(snap_dir)
@@ -4067,19 +4085,16 @@ fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.Emitt
         trace.log("blink.build.units", "dev evict link")
     }
     // A program with no `fn main` compiles its units and links nothing (§6.7.7).
-    let tls_archive = if link { tls_archive_path(arc_dir, target, false) } else { "" }
+    let tls_archive = if link { ensure_target_tls_engine(arc_dir, target) } else { "" }
     let tls_arg = if tls_archive != "" { " {tls_archive}" } else { "" }
-    let mut ran = if link { run_cc_step("-o {out} {link_objs.join(" ")}{incl} -I{arc_dir} {std_archive}{tls_arg} -Wl,--gc-sections {effective_link_flags}", debug_mode, release_mode, target, test_build) } else { CcRun { rc: 0, output: "" } }
-    if ran.rc != 0 && tls_archive == "" && ran.output.contains("blink_tls_") {
-        let built = tls_archive_path(arc_dir, target, true)
-        if built != "" {
-            ran = run_cc_step("-o {out} {link_objs.join(" ")}{incl} -I{arc_dir} {std_archive} {built} -Wl,--gc-sections {effective_link_flags}", debug_mode, release_mode, target, test_build)
-        }
-    }
+    let ran = if link { run_cc_step("-o {out} {link_objs.join(" ")}{incl} -I{arc_dir} {std_archive}{tls_arg} -Wl,--gc-sections {effective_link_flags}", debug_mode, release_mode, target, test_build) } else { CcRun { rc: 0, output: "" } }
     if finish_pch(run) {
         stored = true
     }
     drop_link_holds(hold, store_paths, installed)
+    if ran.rc != 0 && tls_archive == "" {
+        io.eprint(tls_engine_missing_note(ran.output, arc_dir, target))
+    }
     if ran.rc != 0 {
         build_step_failed("error", "LinkFailed", LINK_FAILED, "linking", [], ran.output)
         return 1

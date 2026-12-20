@@ -1,0 +1,290 @@
+// An https:// URL in the HTTP client goes through tls_connect with the default options
+// (sections/04_effects.md §4.4.1 "HTTPS", §4.4.6 "TLS stream sockets"). The server is the local
+// TLS fixture in tests/tls_fixture; its `--http-reply` mode answers one request with the bytes of a
+// file and ends the stream with a close message or, with `--http-end drop`, with none. The
+// system trust store is the fixture CA, named by SSL_CERT_FILE before the first connect.
+// The certificate "ip" holds the address 127.0.0.1, so the URL host is also the checked name.
+
+import std.http_client.{get, post, head, request, parse_url}
+import std.http_types.{Response, request_new, request_with_timeout}
+import std.net_error.{NetError, TlsFailure}
+import std.process.{Child, ChildLimits}
+import std.time.{Duration}
+
+let CERTS = "tests/tls_fixture/certs"
+
+type Fixture {
+    child: Child
+    port: Int
+    log: Str
+    dir: Str
+}
+
+fn use_fixture_store() ! Env.Write {
+    env.set_var("SSL_CERT_FILE", "{CERTS}/ca.pem")
+    env.remove_var("SSL_CERT_DIR")
+}
+
+fn start(cert: Str, reply: Str, end: Str, extra: List[Str]) -> Fixture ! Process.Spawn, FS.Read, FS.Write, Time.Sleep, Env.Write {
+    use_fixture_store()
+    let built = process.run("scripts/build_tls_fixture.sh", ["build/tls-fixture"]).unwrap()
+    assert(built.success(), "fixture build failed: {built.err_out}")
+    let dir = process.run("mktemp", ["-d"]).unwrap().out.trim()
+    fs.write("{dir}/reply", reply).unwrap()
+    let mut args = ["--cert", "{CERTS}/{cert}.pem", "--key", "{CERTS}/{cert}.key", "--port-file", "{dir}/port", "--log-file", "{dir}/log", "--http-reply", "{dir}/reply", "--http-end", end]
+    for a in extra { args.push(a) }
+    let lim = ChildLimits { timeout: Some(Duration.seconds(120)), grace: Duration.nanos(0) }
+    let child = process.spawn("build/tls-fixture/tls_fixture_server", args, limits: lim).unwrap()
+    let mut port = 0
+    let mut tries = 0
+    while port == 0 && tries < 200 {
+        match fs.read("{dir}/port") {
+            Ok(text) => {
+                match text.trim().parse_int() {
+                    Ok(n) => port = n
+                    Err(_) => time.sleep(Duration.ms(25))
+                }
+            }
+            Err(_) => time.sleep(Duration.ms(25))
+        }
+        tries = tries + 1
+    }
+    assert(port > 0, "the fixture server did not report a port")
+    Fixture { child: child, port: port, log: "{dir}/log", dir: dir }
+}
+
+fn stop(f: Fixture) ! Process.Spawn, Process.Signal {
+    let _ = process.signal(f.child, 15)
+    let _ = process.wait(f.child)
+    let _ = process.run("rm", ["-rf", f.dir])
+}
+
+fn log_text(f: Fixture) -> Str ! FS.Read, Time.Sleep {
+    time.sleep(Duration.ms(150))
+    match fs.read(f.log) {
+        Ok(text) => text
+        Err(_) => ""
+    }
+}
+
+fn url(f: Fixture) -> Str {
+    "https://127.0.0.1:{f.port}/x"
+}
+
+let OK_BODY = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nhello over tls"
+
+test "an https url gets the status, the headers and the body of a Content-Length response" {
+    let f = start("ip", OK_BODY, "notify", [])
+    let r = get(url(f)).unwrap()
+    let log = log_text(f)
+    stop(f)
+    assert_eq(r.status, 200)
+    assert_eq(r.body, "hello over tls")
+    assert_eq(r.headers.get("content-type") ?? "", "text/plain")
+    assert(log.contains("request GET /x HTTP/1.1"), "the server saw: {log}")
+}
+
+test "an https post sends its method and path over the TLS stream" {
+    let f = start("ip", OK_BODY, "notify", [])
+    let r = post(url(f), "payload").unwrap()
+    let log = log_text(f)
+    stop(f)
+    assert_eq(r.status, 200)
+    assert(log.contains("request POST /x HTTP/1.1"), "the server saw: {log}")
+}
+
+test "a chunked response over TLS is joined into one body" {
+    let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let f = start("ip", reply, "notify", [])
+    let r = get(url(f)).unwrap()
+    stop(f)
+    assert_eq(r.body, "hello world")
+}
+
+test "a server that drops the connection after the whole Content-Length body is not an error" {
+    let f = start("ip", OK_BODY, "drop", [])
+    let r = get(url(f)).unwrap()
+    stop(f)
+    assert_eq(r.status, 200)
+    assert_eq(r.body, "hello over tls")
+}
+
+test "a chunked response that ends with its terminator and then drops is not an error" {
+    let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f)).unwrap()
+    stop(f)
+    assert_eq(r.body, "hello")
+}
+
+fn truncated(r: Result[Response, NetError]) -> Bool {
+    match r {
+        Err(NetError.TlsError(TlsFailure.Truncated, _)) => true
+        _ => false
+    }
+}
+
+test "a drop in the middle of a Content-Length body is a Truncated error" {
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nonly ten b"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a drop before the final chunk is a Truncated error" {
+    let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a drop inside the headers is a Truncated error" {
+    let f = start("ip", "HTTP/1.1 200 OK\r\nContent-Le", "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a response with no length that ends in a drop is a Truncated error" {
+    let f = start("ip", "HTTP/1.1 200 OK\r\n\r\nbody until close", "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a response with no length that ends in a close message reads to the end" {
+    let f = start("ip", "HTTP/1.1 200 OK\r\n\r\nbody until close", "notify", [])
+    let r = get(url(f)).unwrap()
+    stop(f)
+    assert_eq(r.body, "body until close")
+}
+
+test "a HEAD response has no body, so its Content-Length does not make a drop a Truncated error" {
+    let f = start("ip", "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n", "drop", [])
+    let r = head(url(f)).unwrap()
+    stop(f)
+    assert_eq(r.status, 200)
+    assert_eq(r.body, "")
+}
+
+test "a certificate from an unknown CA is an Untrusted error" {
+    let f = start("selfsigned", OK_BODY, "notify", [])
+    let r = get(url(f))
+    stop(f)
+    match r {
+        Err(NetError.TlsError(kind, _)) => assert_eq(kind, TlsFailure.Untrusted)
+        _ => panic("expected Untrusted, got {r.debug()}")
+    }
+}
+
+test "a certificate for another name is a NameMismatch error" {
+    let f = start("wrong_name", OK_BODY, "notify", [])
+    let r = get(url(f))
+    stop(f)
+    match r {
+        Err(NetError.TlsError(kind, _)) => assert_eq(kind, TlsFailure.NameMismatch)
+        _ => panic("expected NameMismatch, got {r.debug()}")
+    }
+}
+
+test "the request timeout bounds the TLS handshake" {
+    let f = start("ip", OK_BODY, "notify", ["--mode", "silent"])
+    let req = request_with_timeout(request_new("GET", url(f)), 300)
+    let r = request(req)
+    stop(f)
+    match r {
+        Err(NetError.Timeout(_)) => {}
+        _ => panic("expected Timeout, got {r.debug()}")
+    }
+}
+
+test "parse_url gives https the port 443 and keeps an explicit port" {
+    let a = parse_url("https://example.com/p?q=1").unwrap()
+    assert_eq(a.scheme, "https")
+    assert_eq(a.host, "example.com")
+    assert_eq(a.port, 443)
+    assert_eq(a.path, "/p?q=1")
+    let b = parse_url("https://example.com:8443").unwrap()
+    assert_eq(b.port, 8443)
+    assert_eq(b.path, "/")
+}
+
+test "parse_url keeps port 80 for http" {
+    let a = parse_url("http://example.com/p").unwrap()
+    assert_eq(a.scheme, "http")
+    assert_eq(a.port, 80)
+    let b = parse_url("example.com").unwrap()
+    assert_eq(b.scheme, "http")
+    assert_eq(b.port, 80)
+}
+
+fn protocol_error(r: Result[Response, NetError]) -> Bool {
+    match r {
+        Err(NetError.ProtocolError(_)) => true
+        _ => false
+    }
+}
+
+test "a chunk size line of 17 hex digits, cut off, is a Truncated error and not a panic" {
+    let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n11111111111111111\r\nabc"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a whole response with a chunk size line of 17 hex digits is a ProtocolError" {
+    let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n11111111111111111\r\nabc\r\n0\r\n\r\n"
+    let f = start("ip", reply, "notify", [])
+    let r = get(url(f))
+    stop(f)
+    assert(protocol_error(r), "expected ProtocolError, got {r.debug()}")
+}
+
+test "a stream cut after only a 103 interim head is a Truncated error" {
+    let f = start("ip", "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n", "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+test "a stream cut after a 100 head and then a whole response is not an error" {
+    let reply = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(r.is_ok(), "expected Ok, got {r.debug()}")
+}
+
+test "a stream cut after a 100 head and the head of a response with a short body is a Truncated error" {
+    let reply = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nok"
+    let f = start("ip", reply, "drop", [])
+    let r = get(url(f))
+    stop(f)
+    assert(truncated(r), "expected Truncated, got {r.debug()}")
+}
+
+fn repeat_to(unit: Str, len: Int) -> Str {
+    let mut s = unit
+    while s.byte_len() < len {
+        s = s.concat(s)
+    }
+    s.byte_slice(0, len)
+}
+
+// 48 MiB over TLS is about 3000 records. A read loop that copies the whole buffer for each
+// record moves over 70 GiB for it; a pairwise join moves about 24 times the body.
+test "a body of 48 MiB over TLS arrives whole and in under 10 seconds" {
+    let size = 50331648
+    let body = repeat_to("0123456789abcdef", size)
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{body}"
+    let f = start("ip", reply, "drop", [])
+    let t0 = time.read()
+    let r = get(url(f)).unwrap()
+    let ms = t0.elapsed().to_ms()
+    stop(f)
+    assert_eq(r.body.byte_len(), size)
+    assert(ms < 10000, "the 48 MiB read took {ms} ms")
+}

@@ -1,7 +1,11 @@
 import std.http_types.{UrlParts, Request, Response, request_new, request_with_body}
-import std.net_error.{NetError}
-import std.net_tcp.{tcp_connect}
+import std.net_error.{NetError, TlsFailure}
+import std.net_tcp.{TcpStream, TcpStreamOps, tcp_connect}
+import std.net_tls.{TlsOptions, TlsStream, TlsStreamOps, tls_connect}
 import std.sb.{sb_write_int}
+
+// 15 hex digits stay below 2^60, so a chunk size never overflows Int.
+let MAX_CHUNK_SIZE_DIGITS = 15
 
 fn hex_char_val(c: Int) -> Int {
     if c >= 48 && c <= 57 { return c - 48 }
@@ -10,26 +14,15 @@ fn hex_char_val(c: Int) -> Int {
     -1
 }
 
-fn parse_hex(s: Str) -> Int {
-    let slen = s.byte_len()
-    let mut result = 0
-    let mut i = 0
-    while i < slen {
-        let v = hex_char_val(s.byte_at(i).to_int())
-        if v < 0 { break }
-        result = result * 16 + v
-        i = i + 1
-    }
-    result
-}
-
 pub fn parse_url(url: Str) -> Result[UrlParts, NetError] {
     let mut p = url
-    let scheme = "http"
+    let mut scheme = "http"
+    let mut port = 80
     if p.starts_with("https://") {
-        return Err(NetError.InvalidUrl("https:// is not supported yet"))
-    }
-    if p.starts_with("http://") {
+        scheme = "https"
+        port = 443
+        p = p.byte_slice(8, p.byte_len())
+    } else if p.starts_with("http://") {
         p = p.byte_slice(7, p.byte_len())
     }
     let mut host_port = p
@@ -42,7 +35,6 @@ pub fn parse_url(url: Str) -> Result[UrlParts, NetError] {
         None => {}
     }
     let mut host = host_port
-    let mut port = 80
     match host_port.byte_index_of(":", 0) {
         Some(colon_idx) => {
             host = host_port.byte_slice(0, colon_idx)
@@ -123,8 +115,13 @@ fn decode_chunked(raw: Str) -> Result[Str, NetError] {
             h = h + 1
         }
         let mut chunk_size = 0
+        let mut digits = 0
         while h < crlf && hex_char_val(raw.byte_at(h).to_int()) >= 0 {
             chunk_size = chunk_size * 16 + hex_char_val(raw.byte_at(h).to_int())
+            digits = digits + 1
+            if digits > MAX_CHUNK_SIZE_DIGITS {
+                return Err(NetError.ProtocolError("chunk size is too large"))
+            }
             h = h + 1
         }
         if chunk_size <= 0 { break }
@@ -215,6 +212,201 @@ pub fn parse_response(raw: Str) -> Result[Response, NetError] {
     Ok(Response { status: status_code, body: body, headers: hdrs })
 }
 
+// One connection for both schemes, so the request code exists once.
+@derive(Clone)
+type Conn {
+    Plain(TcpStream)
+    Tls(TlsStream)
+}
+
+fn conn_open(parts: UrlParts, timeout_ms: Int) -> Result[Conn, NetError] ! Net.Connect {
+    if parts.scheme == "https" {
+        let opts = TlsOptions { timeout_ms: timeout_ms }
+        return Ok(Conn.Tls(tls_connect(parts.host, parts.port, opts: opts)?))
+    }
+    Ok(Conn.Plain(tcp_connect(parts.host, parts.port)?))
+}
+
+fn conn_set_timeout(c: Conn, ms: Int) ! Net.Connect {
+    match c {
+        Conn.Plain(s) => s.set_timeout(ms)
+        Conn.Tls(s) => s.set_timeout(ms)
+    }
+}
+
+fn conn_write(c: Conn, data: Str) -> Result[(), NetError] ! Net.Connect {
+    match c {
+        Conn.Plain(s) => {
+            s.write(data)
+            Ok(())
+        }
+        Conn.Tls(s) => s.write_bytes(Bytes.from_str(data))
+    }
+}
+
+fn conn_close(c: Conn) ! Net.Connect {
+    match c {
+        Conn.Plain(s) => s.close()
+        Conn.Tls(s) => s.close()
+    }
+}
+
+fn conn_read_all(c: Conn, method: Str) -> Result[Str, NetError] ! Net.Connect {
+    match c {
+        Conn.Plain(s) => Ok(s.read_all())
+        Conn.Tls(s) => tls_read_all(s, method)
+    }
+}
+
+fn int_or(text: Str, fallback: Int) -> Int {
+    match text.parse_int() {
+        Ok(n) => n
+        Err(_) => fallback
+    }
+}
+
+fn find_crlf(raw: Bytes, from: Int) -> Int {
+    let n = raw.len()
+    let mut i = from
+    while i + 1 < n {
+        if (raw.get(i) ?? 0) == 13 && (raw.get(i + 1) ?? 0) == 10 { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// The index of the CRLF that opens the blank line after the headers, or -1.
+fn find_head_end(raw: Bytes) -> Int {
+    let mut at = find_crlf(raw, 0)
+    while at >= 0 {
+        if (raw.get(at + 2) ?? 0) == 13 && (raw.get(at + 3) ?? 0) == 10 { return at }
+        at = find_crlf(raw, at + 2)
+    }
+    -1
+}
+
+// True when `raw` holds a whole chunked body: every chunk, the zero chunk and the trailer.
+fn chunked_complete(raw: Bytes, start: Int) -> Bool {
+    let n = raw.len()
+    let mut pos = start
+    while true {
+        let eol = find_crlf(raw, pos)
+        if eol < 0 { return false }
+        let mut size = 0
+        let mut digits = 0
+        let mut i = pos
+        while i < eol {
+            let v = hex_char_val(raw.get(i) ?? 0)
+            if v < 0 { break }
+            size = size * 16 + v
+            digits = digits + 1
+            if digits > MAX_CHUNK_SIZE_DIGITS { return false }
+            i = i + 1
+        }
+        if digits == 0 { return false }
+        if size == 0 {
+            let mut t = eol + 2
+            while true {
+                let e2 = find_crlf(raw, t)
+                if e2 < 0 { return false }
+                if e2 == t { return true }
+                t = e2 + 2
+            }
+        }
+        pos = eol + 2 + size + 2
+        if pos > n { return false }
+    }
+    false
+}
+
+// True when the HTTP framing says the response in `raw` is whole, so a stream that ends with
+// no TLS close message after it lost nothing. A response that ends at the close has no framing.
+fn response_complete(whole: Bytes, method: Str) -> Bool {
+    let mut raw = whole
+    while true {
+        let head_end = find_head_end(raw)
+        if head_end < 0 { return false }
+        let head_text = match raw.slice(0, head_end).to_str() {
+            Ok(t) => t
+            Err(_) => { return false }
+        }
+        let lines = head_text.split("\r\n")
+        let status_parts = lines.get(0).unwrap().split(" ")
+        let status = if status_parts.len() > 1 { int_or(status_parts.get(1).unwrap(), 0) } else { 0 }
+        // An interim head (100 to 199, but not 101) comes before the final response.
+        if status >= 100 && status < 200 && status != 101 {
+            raw = raw.slice(head_end + 4, raw.len())
+            continue
+        }
+        if method == "HEAD" || status < 200 || status == 204 || status == 304 { return true }
+        let mut length = -1
+        let mut chunked = false
+        let mut i = 1
+        while i < lines.len() {
+            let line = lines.get(i).unwrap()
+            match line.byte_index_of(":", 0) {
+                Some(colon) => {
+                    let key = line.byte_slice(0, colon).to_lower()
+                    let val = line.byte_slice(colon + 1, line.byte_len()).trim().to_lower()
+                    if key == "content-length" {
+                        length = int_or(val, -1)
+                    }
+                    if key == "transfer-encoding" && val.contains("chunked") {
+                        chunked = true
+                    }
+                }
+                None => {}
+            }
+            i = i + 1
+        }
+        let body_start = head_end + 4
+        if chunked { return chunked_complete(raw, body_start) }
+        if length >= 0 { return raw.len() - body_start >= length }
+        return false
+    }
+    false
+}
+
+// Joins the chunks pairwise, so each byte is copied about log2(n) times and not n times.
+fn join_chunks(chunks: List[Bytes]) -> Bytes {
+    let mut level = chunks
+    if level.len() == 0 { return Bytes.new() }
+    while level.len() > 1 {
+        let mut next: List[Bytes] = []
+        let mut i = 0
+        while i + 1 < level.len() {
+            next.push(level.get(i).unwrap().concat(level.get(i + 1).unwrap()))
+            i = i + 2
+        }
+        if i < level.len() { next.push(level.get(i).unwrap()) }
+        level = next
+    }
+    level.get(0).unwrap()
+}
+
+// TlsStream has no read_all: a server may end the stream with no close message, and that is
+// normal only after a whole response.
+fn tls_read_all(s: TlsStream, method: Str) -> Result[Str, NetError] ! Net.Connect {
+    let mut chunks: List[Bytes] = []
+    while true {
+        match s.read_bytes(65536) {
+            Ok(chunk) => {
+                if chunk.len() == 0 { break }
+                chunks.push(chunk)
+            }
+            Err(NetError.TlsError(TlsFailure.Truncated, msg)) => {
+                if response_complete(join_chunks(chunks), method) { break }
+                return Err(NetError.TlsError(TlsFailure.Truncated, msg))
+            }
+            Err(e) => { return Err(e) }
+        }
+    }
+    match join_chunks(chunks).to_str() {
+        Ok(text) => Ok(text)
+        Err(why) => Err(NetError.ProtocolError("response is not text: {why}"))
+    }
+}
+
 pub fn http_do_request(req: Request) -> Result[Response, NetError] ! Net.Connect, Net.DNS {
     let url_result = parse_url(req.url)
     if url_result.is_err() {
@@ -222,21 +414,23 @@ pub fn http_do_request(req: Request) -> Result[Response, NetError] ! Net.Connect
     }
     let parts = url_result.unwrap()
 
-    let connect_result = tcp_connect(parts.host, parts.port)
-    if connect_result.is_err() {
-        return Err(connect_result.unwrap_err())
-    }
-    let sock = connect_result.unwrap()
-
+    let conn = conn_open(parts, req.timeout_ms)?
     if req.timeout_ms > 0 {
-        sock.set_timeout(req.timeout_ms)
+        conn_set_timeout(conn, req.timeout_ms)
     }
 
     let request_str = format_request(req, parts.host, parts.path)
-    sock.write(request_str)
+    match conn_write(conn, request_str) {
+        Ok(_) => {}
+        Err(e) => {
+            conn_close(conn)
+            return Err(e)
+        }
+    }
 
-    let raw = sock.read_all()
-    sock.close()
+    let read = conn_read_all(conn, req.method)
+    conn_close(conn)
+    let raw = read?
 
     if raw.is_empty() {
         return Err(NetError.ProtocolError("empty response"))

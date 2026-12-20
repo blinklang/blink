@@ -78,10 +78,18 @@ its binary has no `mbedtls_` or `psa_` symbol and does not change in size.
 
 - Installed blink: `share/blink/libblink_tls.a` for the host, and
   `share/blink/tls/<os>-<arch>/libblink_tls.a` for `blink build -T`.
-- Source tree: `scripts/build_tls_engine.sh` builds the archive into
-  `build/native-cache/tls-<host|target>` when none is shipped. A link that fails with an
-  undefined `blink_tls_` symbol builds it and links again. `task build` also installs the host
-  archive.
+- Source tree: `scripts/stage_tls_engine.sh <dir>` builds the host archive into
+  `build/native-cache/tls-host` and links it as `<dir>/libblink_tls.a`. `task build-cli`,
+  `task regen` and `scripts/gen1.sh` run it for `build/` and `build/gen1/share/blink`, so the
+  engine sits beside every `libblink_std.a` the compiler or a test reads. It also writes
+  `<dir>/tls_engine_source`, the path of this tree.
+- Cross build with no shipped engine: `blink build -T` for a target with no
+  `tls/<os>-<arch>/` beside the stdlib archive runs `<tree>/scripts/build_tls_engine.sh` for
+  that target (zig cc) where `ensure_target_archive` builds the stdlib archive, into
+  `<tree>/build/native-cache/tls-<os>-<arch>`, and links it. The tree is the one in
+  `tls_engine_source`. A release install has no such file and ships every engine. `task install`
+  copies the host engine and each cross engine the tree has built, and writes the file.
+- A link that fails on a `blink_tls_` symbol with no engine names the missing file.
 
 The system trust store loads once per process. The first source that gives a certificate wins:
 `SSL_CERT_FILE`, then `SSL_CERT_DIR`, then the OS paths. A variable that names a missing or empty

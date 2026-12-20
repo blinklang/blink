@@ -21,6 +21,8 @@ enum mode { MODE_ECHO, MODE_SEND_DROP, MODE_SEND_CLOSE, MODE_HOLD, MODE_SILENT }
 
 static FILE* g_log;
 static int g_sni_seen;
+static const char* g_http_reply;
+static int g_http_drop;
 
 static void log_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void log_line(const char* fmt, ...) {
@@ -34,7 +36,7 @@ static void log_line(const char* fmt, ...) {
 
 static void usage(void) {
     fprintf(stderr, "usage: tls_fixture_server --cert FILE --key FILE --port-file FILE --log-file FILE "
-                    "[--alpn LIST] [--bind ADDR] [--client-ca FILE] [--version 1.2|1.3] [--mode echo|send-drop|send-close|hold|silent]\n");
+                    "[--alpn LIST] [--bind ADDR] [--client-ca FILE] [--version 1.2|1.3] [--mode echo|send-drop|send-close|hold|silent] [--http-reply FILE] [--http-end notify|drop]\n");
     exit(2);
 }
 
@@ -104,6 +106,34 @@ static void serve_after_handshake(mbedtls_ssl_context* ssl, int fd, enum mode mo
     close(fd);
 }
 
+/* Reads one HTTP request head, logs its request line, and answers with the bytes of the reply file.
+ * The connection then ends with a close message, or with none when --http-end drop is set. */
+static void serve_http_reply(mbedtls_ssl_context* ssl, int fd) {
+    unsigned char req[8192];
+    size_t have = 0;
+    while (have < sizeof req - 1) {
+        int n = mbedtls_ssl_read(ssl, req + have, sizeof req - 1 - have);
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (n <= 0) break;
+        have += (size_t)n;
+        req[have] = 0;
+        if (strstr((const char*)req, "\r\n\r\n")) break;
+    }
+    req[have] = 0;
+    char* eol = strstr((char*)req, "\r\n");
+    if (eol) *eol = 0;
+    log_line("request %s", (const char*)req);
+    FILE* f = fopen(g_http_reply, "rb");
+    if (f) {
+        static unsigned char reply[1 << 16];
+        size_t len;
+        while ((len = fread(reply, 1, sizeof reply, f)) > 0) write_all(ssl, reply, len);
+        fclose(f);
+    }
+    if (!g_http_drop) mbedtls_ssl_close_notify(ssl);
+    close(fd);
+}
+
 static void handle(mbedtls_ssl_config* conf, int fd, enum mode mode) {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_init(&ssl);
@@ -142,7 +172,8 @@ static void handle(mbedtls_ssl_config* conf, int fd, enum mode mode) {
         log_line("client_cert none");
     }
     log_line("version %s", mbedtls_ssl_get_version_number(&ssl) == MBEDTLS_SSL_VERSION_TLS1_3 ? "TLSv1.3" : "TLSv1.2");
-    serve_after_handshake(&ssl, fd, mode);
+    if (g_http_reply) serve_http_reply(&ssl, fd);
+    else serve_after_handshake(&ssl, fd, mode);
 done:
     mbedtls_ssl_free(&ssl);
     log_line("closed");
@@ -163,6 +194,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(name, "--alpn")) alpn_arg = val;
         else if (!strcmp(name, "--bind")) bind_arg = val;
         else if (!strcmp(name, "--client-ca")) client_ca = val;
+        else if (!strcmp(name, "--http-reply")) g_http_reply = val;
+        else if (!strcmp(name, "--http-end")) {
+            if (!strcmp(val, "drop")) g_http_drop = 1;
+            else if (strcmp(val, "notify")) usage();
+        }
         else if (!strcmp(name, "--version")) {
             if (strcmp(val, "1.2") && strcmp(val, "1.3")) usage();
             ver = val;

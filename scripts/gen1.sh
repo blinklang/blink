@@ -47,6 +47,8 @@ gen0_share="$gen0/share/blink"
 for f in libblink_std.a libblink_std.h skip_modules.txt runtime.h .archive-id monolith.c; do
     [ -e "$gen0_share/$f" ] && ln -s "$(readlink -f "$gen0_share/$f")" "$out/share/blink/$f"
 done
+# The TLS engine sits beside the stdlib archive in every dir the compiler reads one from.
+./scripts/stage_tls_engine.sh "$out/share/blink" || { echo "gen1: FAIL cannot stage the TLS engine" >&2; exit 2; }
 archive_h="$out/share/blink/libblink_std.h"
 archive_a="$out/share/blink/libblink_std.a"
 if [ ! -f "$archive_h" ] || [ ! -f "$archive_a" ]; then
@@ -112,7 +114,7 @@ wait "$cli_pid" || fail=1
 # dangling link that a later -e test reads as present.
 ln -s bin/blinkc "$out/blinkc"
 ln -s bin/blink "$out/blink"
-for f in libblink_std.a libblink_std.h skip_modules.txt; do
+for f in libblink_std.a libblink_std.h skip_modules.txt libblink_tls.a tls_engine_source; do
     [ -e "$out/share/blink/$f" ] && ln -s "share/blink/$f" "$out/$f"
 done
 echo "gen1: built $out/bin/blinkc and $out/bin/blink"
@@ -160,4 +162,5 @@ for f in libblink_std.a libblink_std.h skip_modules.txt .archive-id monolith.c; 
     rm -f "$out/share/blink/$f"
     ln -s "$cache_dir/$f" "$out/share/blink/$f"
 done
+./scripts/stage_tls_engine.sh "$root/build" || { echo "gen1: FAIL cannot stage the TLS engine in build/" >&2; exit 1; }
 echo "gen1: built its own stdlib archive at $cache_dir"
