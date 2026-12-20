@@ -953,25 +953,52 @@ match net.get(url)? {
 
 **The `NetError` type** covers transport-level failures:
 
-```blink
+```blink fragment
 type NetError {
     Timeout(msg: Str)
     ConnectionRefused(msg: Str)
     DnsFailure(msg: Str)
-    TlsError(msg: Str)
+    TlsError(kind: TlsFailure, msg: Str)
     InvalidUrl(msg: Str)
     BindError(msg: Str)
     ProtocolError(msg: Str)
     IoError(msg: Str)
     Os(op: Str, code: Errno)
     InvalidAddr(input: Str)
+    InvalidCredential(msg: Str)
+}
+
+type TlsFailure {
+    Untrusted
+    Expired
+    NameMismatch
+    NoTrustRoots
+    Handshake
+    Protocol
+    Truncated
 }
 ```
 
 - `Os(op, code)` reports an OS error from a socket call. `op` names the call (for example `"recvfrom"`), and `code` is the `Errno` (§9.1.3.3), so a caller can match on the errno value. `IoError` is not used for errno failures.
 - `InvalidAddr(input)` reports a string that `SockAddr.parse` (§4.4.6) cannot read. `input` is the string as given.
 - An `EAGAIN` or `EWOULDBLOCK` after a socket timeout (`set_timeout`) is `Timeout`, not `Os`.
+- `TlsError(kind, msg)` reports a failure of a TLS stream (§4.4.6 *TLS stream sockets*). `kind` tells when and why the failure occurred; `msg` gives the detail and the fix. The table *TLS failure kinds* in §4.4.6 gives the kind of each failure.
+- `InvalidCredential(msg)` reports PEM data that `TlsRoots.from_pem` or `ClientIdentity.from_pem` (§4.4.6) cannot load. No connection function returns it.
 - A wait that one call takes as an argument ends in `Ok(None)` for `UnixListener.accept_timeout` and in `Ok([])` for `wait_any` (§4.4.6), not in `Timeout`.
+
+**HTTPS.** `net.get` and the other request operations take an `https://` URL with no other change. The request checks the server certificate with the default settings of §4.4.6 *TLS stream sockets*: the system trust store, the name in the URL, TLS 1.2 or later. A failure is `Err(NetError.TlsError(kind, msg))`. A request has no TLS settings of its own in v1; a program that needs its own trust roots, a client certificate or a different check makes the connection with `tls_connect`.
+
+```blink pending
+import std.net.{NetError, TlsFailure}
+
+fn fetch(url: Str) -> Result[Str, Str] ! Net.Connect {
+    match net.get(url) {
+        Ok(resp) => Ok(resp.body)
+        Err(NetError.TlsError(TlsFailure.Untrusted, msg)) => Err("certificate not trusted: {msg}")
+        Err(_) => Err("request failed")
+    }
+}
+```
 
 HTTP error status codes (4xx, 5xx) are **not** `NetError` variants — they are successful responses with non-2xx status codes. The application decides what constitutes an error via pattern matching on `response.status`.
 
@@ -2094,6 +2121,325 @@ error[TypeError]: mismatched types
    |                ^^^^ expected `TcpStream`, found `TcpConn`
    |
    = note: `TcpStream` is made by `tcp_connect`; `TcpConn` is made by `TcpListener.accept`
+```
+
+##### TLS stream sockets
+
+A `TlsStream` is a client stream that encrypts its data with TLS and checks the identity of the server. It has the second-tier shape of `TcpStream` and one maker row, `Net.Connect` (see *Rows of socket methods* above). A handler does not intercept a TLS method or function (§4.4 rule 2, §4.10).
+
+```
+pub fn tls_connect(host: Str, port: Int, *, server_name: Option[Str] = None, opts: TlsOptions = TlsOptions {}) -> Result[TlsStream, NetError] ! Net.Connect
+pub fn tls_upgrade(tcp: TcpStream, host: Str, *, opts: TlsOptions = TlsOptions {}) -> Result[TlsStream, NetError] ! Net.Connect
+```
+
+```blink fragment
+pub type TlsOptions {
+    verify: TlsVerify = TlsVerify.Full
+    roots: Option[TlsRoots] = None
+    identity: Option[ClientIdentity] = None
+    alpn: List[Str] = []
+    timeout_ms: Int = 30000
+}
+
+pub type TlsVerify {
+    Full
+    ChainOnly
+    Insecure
+}
+
+pub trait TlsStreamOps {
+    fn read(self, n: Int) -> Str ! Net.Connect
+    fn read_bytes(self, n: Int) -> Result[Bytes, NetError] ! Net.Connect
+    fn write(self, data: Str) ! Net.Connect
+    fn write_bytes(self, data: Bytes) -> Result[(), NetError] ! Net.Connect
+    fn set_timeout(self, ms: Int) ! Net.Connect
+    fn close(self) ! Net.Connect
+    fn alpn(self) -> Option[Str] ! Net.Connect
+}
+```
+
+| Type | Made by | Method | Row |
+|---|---|---|---|
+| `TlsStream` | `tls_connect`, `tls_upgrade` | `read`, `read_bytes`, `write`, `write_bytes`, `set_timeout`, `close`, `alpn` | `Net.Connect` |
+| `TlsRoots` | `TlsRoots.from_pem(pem: Bytes) -> Result[TlsRoots, NetError]` | none | none |
+| `ClientIdentity` | `ClientIdentity.from_pem(cert_pem: Bytes, key_pem: Bytes) -> Result[ClientIdentity, NetError]` | none | none |
+
+- The methods of `TlsStream` that `TcpStream` also has do the same work, with TLS between the program and the socket. `read` and `write` report no error, as on `TcpStream`. A program that must see each error uses `read_bytes` and `write_bytes`.
+- `TlsStream` has no `read_all` (see *No `read_all`* below) and no `is_closed`. `wait_any` does not take a `TlsStream` (*Wait on several handles*).
+- `alpn()` gives the protocol that the server agreed to (see *ALPN* below), or `None`.
+- `from_pem` reads only the bytes it gets, so it has no row.
+- The library supports TLS 1.2 and TLS 1.3, and never an older version. No option changes this.
+- TLS needs random numbers. The library reads them from the operating system, not from `Rand` (§4.4.7). The row stays `Net.Connect` alone, and a `Rand` handler has no effect on them.
+- v1 has no TLS server. `std.net` has no TLS listener, and the name `TlsConn` is kept for the server-side stream of a later version. A server that must serve TLS puts a TLS proxy in front of a `TcpListener`.
+
+The usual call needs a host and a port only. The defaults check the certificate chain against the system trust store, check that the certificate names the host, and use TLS 1.2 or later:
+
+```blink pending
+import std.net.{NetError, tls_connect}
+
+fn fetch_page(host: Str) -> Result[Bytes, NetError] ! Net.Connect {
+    let s = tls_connect(host, 443)?
+    s.write("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+    let page = s.read_bytes(65536)?
+    s.close()
+    Ok(page)
+}
+```
+
+###### The server name
+
+The server name is the name that the client sends to the server (SNI) and the name that the certificate must hold. `tls_connect` uses `host` as the server name. When `host` is an IP address, the client sends no SNI, and the certificate must hold that address as an IP entry.
+
+| Call | Connects to | SNI sent | Certificate must name |
+|---|---|---|---|
+| `tls_connect("api.example.com", 443)` | `api.example.com` | `api.example.com` | `api.example.com` |
+| `tls_connect("10.0.0.7", 443)` | `10.0.0.7` | none | IP `10.0.0.7` |
+| `tls_connect("10.0.0.7", 443, server_name: Some("api.example.com"))` | `10.0.0.7` | `api.example.com` | `api.example.com` |
+| `tls_connect("10.0.0.7", 443, server_name: Some(""))` | nothing | none | none: the result is `Err(NetError.InvalidAddr(""))` |
+
+- `server_name: Some(name)` replaces `host` as the server name. The client uses `host` only to connect. When `name` is an IP address, the IP rule above applies to `name`.
+- `server_name: Some("")` gives `Err(NetError.InvalidAddr(""))` before the client connects.
+- `server_name` is a parameter of `tls_connect`, not a field of `TlsOptions`, because the name belongs to one connection and one `TlsOptions` value often serves many hosts.
+- The `host` argument of `tls_upgrade` is the server name, and it is required, so `tls_upgrade` has no `server_name` parameter. A call that gives one gets E0511, and the help names the `host` argument:
+
+```blink pending
+import std.net.{NetError, TcpStream, TlsStream, tls_upgrade}
+
+fn secure(tcp: TcpStream) -> Result[TlsStream, NetError] ! Net.Connect {
+    tls_upgrade(tcp, "db.internal", server_name: Some("db.example.com"))   // error[InvalidKeywordArg]
+}
+```
+
+```
+error[InvalidKeywordArg]: `tls_upgrade` has no keyword parameter `server_name`
+ --> upgrade.bl:4:37
+  |
+4 |     tls_upgrade(tcp, "db.internal", server_name: Some("db.example.com"))
+  |                                     ^^^^^^^^^^^ no such parameter
+  |
+  = help: the second argument of `tls_upgrade` is the server name: `tls_upgrade(tcp, "db.example.com")`
+```
+
+###### Verification
+
+`TlsVerify` picks what the client checks in the certificate of the server:
+
+| `verify` | Chain to a trust root, and dates | Server name |
+|---|---|---|
+| `TlsVerify.Full` (default) | checked | checked |
+| `TlsVerify.ChainOnly` | checked | not checked |
+| `TlsVerify.Insecure` | not checked | not checked |
+
+- Under `ChainOnly` and `Insecure` the client still sends the server name as SNI. It does not check that the certificate holds the name.
+- `Insecure` gives no compiler warning. `blink audit` lists each use of `TlsVerify.Insecure`.
+- `verify` takes a `TlsVerify`, not a `Bool`. A `Bool` gets E0300, and the help names the variants:
+
+```blink pending
+import std.net.{TlsOptions}
+
+const DEV_TLS = TlsOptions { verify: false }   // error[TypeError]
+```
+
+```
+error[TypeError]: mismatched types
+ --> dev.bl:3:38
+  |
+3 | const DEV_TLS = TlsOptions { verify: false }
+  |                                      ^^^^^ expected `TlsVerify`, found `Bool`
+  |
+  = help: `verify` takes `TlsVerify.Full`, `TlsVerify.ChainOnly` or `TlsVerify.Insecure`
+```
+
+###### Trust roots
+
+When `roots` is `None`, the client trusts the system trust store. It looks for the store when the program runs, in this order: the file that `SSL_CERT_FILE` names, the directory that `SSL_CERT_DIR` names, then the usual paths of the operating system. Reading the store needs no `FS.Read` row. A certificate in the store that the client cannot read is skipped. The library has no store of its own to fall back on.
+
+When the client finds no store, the connection fails with `Err(NetError.TlsError(TlsFailure.NoTrustRoots, msg))` before the handshake. The message names the paths it tried and the fixes. It never suggests `TlsVerify.Insecure`:
+
+```
+no TLS trust store found: tried $SSL_CERT_FILE (not set), $SSL_CERT_DIR (not set),
+/etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem
+fix: install the CA certificates (`apk add ca-certificates` or `apt-get install ca-certificates`),
+set SSL_CERT_FILE to a PEM bundle, or give trust roots with `TlsOptions { roots: Some(...) }`
+```
+
+`roots: Some(r)` replaces the system store. The client then trusts the certificates in `r` and no others.
+
+`TlsRoots.from_pem(pem)` reads each `CERTIFICATE` block in `pem`:
+
+- Text outside the blocks, and blocks with a different label, are skipped.
+- One block that it cannot read fails the whole call.
+- When `pem` holds no certificate, the call fails.
+- It does not check the dates of a certificate. The handshake checks them.
+- Each failure is `Err(NetError.InvalidCredential(msg))`. The message names the problem and the fix. For DER input it gives the command that converts it: `openssl x509 -inform der -in ca.der -out ca.pem`.
+
+`ClientIdentity.from_pem(cert_pem, key_pem)` reads a client certificate chain and its private key, under the same rules. When the key does not match the certificate, the message says "key does not match the certificate" and names the subject of the certificate. A client that gives `identity: Some(id)` sends the certificate when the server asks for one.
+
+`from_pem` takes `Bytes`. A `Str` gets E0300, and the help says to pass the PEM text as `Bytes.from_str(text)`.
+
+Loading a certificate file can fail in two ways: the file read gives an `FsError`, and `from_pem` gives a `NetError`. Each has its own arm. `InvalidCredential` comes only from `from_pem`, so it has an arm apart from the connection errors:
+
+```blink pending
+import std.fs.{FsError}
+import std.net.{NetError, TlsOptions, TlsRoots, TlsStream, tls_connect}
+
+type DbError {
+    CaFile(FsError)
+    BadCa(Str)
+    Connect(NetError)
+}
+
+fn connect_db(ca_path: Str) -> Result[TlsStream, DbError] ! Net.Connect, FS.Read {
+    let text = fs.read(ca_path).map_err(fn(e) { DbError.CaFile(e) })?
+    let roots = match TlsRoots.from_pem(Bytes.from_str(text)) {
+        Ok(r) => r
+        Err(NetError.InvalidCredential(msg)) => return Err(DbError.BadCa(msg))
+        Err(e) => return Err(DbError.Connect(e))
+    }
+    tls_connect("db.example.com", 5432, opts: TlsOptions { roots: Some(roots) })
+        .map_err(fn(e) { DbError.Connect(e) })
+}
+```
+
+###### ALPN
+
+`alpn` lists the application protocols that the client offers, in order of preference. After the handshake, `alpn()` gives the protocol that the server picked, or `None` when the list is empty or the server picked none. A server that accepts none of the offered protocols can end the handshake; that failure is `Handshake`.
+
+```blink pending
+import std.net.{NetError, TlsOptions, tls_connect}
+
+fn proto(host: Str) -> Result[Str, NetError] ! Net.Connect {
+    let s = tls_connect(host, 443, opts: TlsOptions { alpn: ["h2", "http/1.1"] })?
+    let p = s.alpn().unwrap_or("http/1.1")
+    s.close()
+    Ok(p)
+}
+```
+
+###### Timeouts
+
+`timeout_ms` bounds the steps that open the stream, and `set_timeout` bounds each read and write after it opens.
+
+- On `tls_connect`, one deadline covers the TCP connect and the handshake.
+- On `tls_upgrade`, the deadline covers the handshake only.
+- The deadline does not cover the DNS lookup.
+- When the deadline passes, the result is `Err(NetError.Timeout(msg))`, and the message names the step that stalled: `TLS handshake with db.example.com:5432 did not finish in 30000 ms`.
+- `tls_upgrade` keeps the `set_timeout` value of the `TcpStream` for the new `TlsStream`.
+
+###### Upgrade an open TCP stream
+
+`tls_upgrade(tcp, host)` runs the handshake on a `TcpStream` that is already open. Protocols such as SMTP STARTTLS and the PostgreSQL `SSLRequest` send plain text first and then start TLS on the same connection.
+
+After the call, the `TcpStream` is used up, whether the call succeeds or fails. Each method on it then panics with a message that names the upgrade site, except `close`, which does nothing. When the upgrade fails, the call closes the TCP connection.
+
+```blink pending
+import std.net.{NetError, TlsStream, tcp_connect, tls_upgrade}
+
+fn pg_connect(host: Str) -> Result[TlsStream, NetError] ! Net.Connect {
+    let tcp = tcp_connect(host, 5432)?
+    tcp.write_bytes(Bytes.from_list([0, 0, 0, 8, 4, 210, 22, 47]))?   // SSLRequest
+    let reply = tcp.read_bytes(1)?
+    if reply != Bytes.from_str("S") {
+        tcp.close()
+        return Err(NetError.ProtocolError("server refused TLS"))
+    }
+    let tls = tls_upgrade(tcp, host)?
+    tcp.close()          // does nothing
+    Ok(tls)
+}
+```
+
+A call such as `tcp.write("SELECT 1")` after line 11 panics:
+
+```
+panic: TcpStream was upgraded to TLS at pg.bl:11:15; use the TlsStream
+```
+
+###### TLS failure kinds
+
+A TLS failure is `NetError.TlsError(kind, msg)`. The kinds split by phase. The handshake is complete when `tls_connect` or `tls_upgrade` returns `Ok`. Each TLS failure that those two functions return has one of the first five kinds. Each TLS failure that a method of `TlsStream` returns is `Protocol` or `Truncated`.
+
+| `TlsFailure` | Phase | Cause |
+|---|---|---|
+| `NoTrustRoots` | before the handshake | `roots` is `None` and the client found no system store |
+| `Untrusted` | handshake | the chain does not lead to a trust root (a self-signed or unknown CA) |
+| `Expired` | handshake | a certificate in the chain is past its end date, or before its start date |
+| `NameMismatch` | handshake | under `Full`, the certificate does not hold the server name |
+| `Handshake` | handshake | any other failure before the handshake is complete: no shared version or cipher, an alert from the server, a client certificate that the server refuses, no shared ALPN protocol |
+| `Protocol` | after the handshake | a bad record, a failed integrity check, a message out of order, or a failed renegotiation or TLS 1.3 post-handshake message (a session ticket, a key update) |
+| `Truncated` | after the handshake | the connection ended with no TLS close message |
+
+- A socket failure keeps its own `NetError` variant (`ConnectionRefused`, `DnsFailure`, `Timeout`, `Os`), not `TlsError`.
+- A fault inside the TLS library itself is a bug, not a network failure, and it panics.
+- `read_bytes` on a stream that the peer cut with no TLS close message gives `Err(NetError.TlsError(TlsFailure.Truncated, msg))`. After a TLS close message, `read_bytes` gives `Ok` with no bytes, as at the end of a `TcpStream`. The bytes that came before the cut are in the results of the earlier calls.
+
+The message names what the client checked. A `NameMismatch` message gives the server name and the names in the certificate; when the host is an IP address, the help names `server_name:`:
+
+```
+TLS certificate does not name 10.0.0.7: it names api.example.com, www.example.com
+help: to connect to an address and check a host name, use `tls_connect("10.0.0.7", 443, server_name: Some("api.example.com"))`
+```
+
+A `Handshake` message for a version failure gives the versions that each side offered:
+
+```
+TLS handshake with legacy.example.com:443 failed: the server offers TLS 1.0 and TLS 1.1; this client needs TLS 1.2 or TLS 1.3
+```
+
+###### No `read_all`
+
+`TlsStream` has no `read_all`. Many HTTPS servers end the connection with no TLS close message, so a `read_all` that gives a `Str` cannot tell a full body from a cut one. A call gets E0505, and the help shows the `read_bytes` loop:
+
+```blink pending
+import std.net.{NetError, TlsStream}
+
+fn body(s: TlsStream) -> Str ! Net.Connect {
+    s.read_all()   // error[UnresolvedMethod]
+}
+```
+
+```
+error[UnresolvedMethod]: no method `read_all` on `TlsStream`
+ --> body.bl:4:7
+  |
+4 |     s.read_all()
+  |       ^^^^^^^^ no such method
+  |
+  = help: read until `read_bytes` gives no bytes:
+          let mut all = Bytes.new()
+          loop {
+              let chunk = s.read_bytes(65536)?
+              if chunk.len() == 0 { break }
+              all = all.concat(chunk)
+          }
+```
+
+###### One stream type for plain and TLS
+
+`TcpStream` and `TlsStream` share no trait. A program that takes either kind of stream wraps them in its own enum:
+
+```blink pending
+import std.net.{NetError, TcpStream, TlsStream, tcp_connect, tls_connect}
+
+type Conn {
+    Plain(TcpStream)
+    Tls(TlsStream)
+}
+
+fn open(host: Str, port: Int, tls: Bool) -> Result[Conn, NetError] ! Net.Connect {
+    if tls {
+        Ok(Conn.Tls(tls_connect(host, port)?))
+    } else {
+        Ok(Conn.Plain(tcp_connect(host, port)?))
+    }
+}
+
+fn send(c: Conn, data: Bytes) -> Result[(), NetError] ! Net.Connect {
+    match c {
+        Conn.Plain(s) => s.write_bytes(data)
+        Conn.Tls(s) => s.write_bytes(data)
+    }
+}
 ```
 
 #### 4.4.7 Rand Operations
