@@ -12,30 +12,83 @@
  * given to a new socket. The box is never in an arena: promotion copies the handle out of a
  * `with arena` block but cannot copy an opaque box, so an arena box would die at the `}`. */
 typedef struct {
-    int64_t fd;            /* -1 once closed */
+    int64_t fd;            /* -1 once closed, -2 once upgraded to TLS, -3 while an upgrade stores its site */
+    int64_t timeout_ms;    /* the last set_timeout value, 0 when none */
+    const char* upgraded_at; /* file:line:col of the tls_upgrade call; stored by the one upgrade that won, before fd becomes -2 */
 } blink_tcp_handle;
 
 BLINK_RT_FN blink_tcp_handle* blink_tcp_handle_new(int64_t fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+/* The box holds a pointer to the upgrade site text, so the collector must scan it. */
 BLINK_RT_FN blink_tcp_handle* blink_tcp_handle_new(int64_t fd) {
-    blink_tcp_handle* h = (blink_tcp_handle*)blink_alloc_atomic_in(NULL, sizeof(blink_tcp_handle));
+    blink_tcp_handle* h = (blink_tcp_handle*)blink_alloc_in(NULL, sizeof(blink_tcp_handle));
     h->fd = fd < 0 ? -1 : fd;
     return h;
 }
 #endif
 
+/* The fd, or -1 once the handle was closed. A handle that was upgraded to TLS panics: every
+ * method of the old stream reads the fd here, so this is the one place that names the upgrade
+ * site. The hot path is one load and one compare. */
 BLINK_RT_FN int64_t blink_tcp_handle_fd(blink_tcp_handle* h);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_UNUSED static void blink_tcp_handle_upgraded_panic(blink_tcp_handle* h) {
+    /* The winner publishes -2 right after it stores the site, so wait out the -3 between. */
+    while (__atomic_load_n(&h->fd, __ATOMIC_ACQUIRE) == -3) { }
+    __blink_panic_dispatch(blink_str_format("panic: TcpStream was upgraded to TLS at %s; use the TlsStream", h->upgraded_at ? h->upgraded_at : "<unknown>"));
+}
 BLINK_RT_FN int64_t blink_tcp_handle_fd(blink_tcp_handle* h) {
-    return h ? __atomic_load_n(&h->fd, __ATOMIC_ACQUIRE) : -1;
+    if (!h) return -1;
+    int64_t v = __atomic_load_n(&h->fd, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    if (v == -2 || v == -3) blink_tcp_handle_upgraded_panic(h);
+    return -1;
 }
 #endif
 
-/* The exchange lets exactly one close, of any copy on any thread, get the live fd. */
+/* The exchange lets exactly one close, of any copy on any thread, get the live fd. A close
+ * after an upgrade must leave the upgrade mark, so it takes the fd only while it is live. */
 BLINK_RT_FN int64_t blink_tcp_handle_take(blink_tcp_handle* h);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_tcp_handle_take(blink_tcp_handle* h) {
-    return h ? __atomic_exchange_n(&h->fd, (int64_t)-1, __ATOMIC_ACQ_REL) : -1;
+    if (!h) return -1;
+    int64_t v = __atomic_load_n(&h->fd, __ATOMIC_ACQUIRE);
+    while (v >= 0) {
+        if (__atomic_compare_exchange_n(&h->fd, &v, (int64_t)-1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return v;
+    }
+    return -1;
+}
+#endif
+
+/* Records the value that set_timeout was given, so an upgrade can carry it over. */
+BLINK_RT_FN void blink_tcp_handle_note_timeout(blink_tcp_handle* h, int64_t ms);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_tcp_handle_note_timeout(blink_tcp_handle* h, int64_t ms) {
+    if (h && ms > 0) __atomic_store_n(&h->timeout_ms, ms, __ATOMIC_RELEASE);
+}
+#endif
+
+/* Marks the handle as upgraded and takes the fd out of it. The one upgrade that wins the
+ * exchange claims the handle with -3, stores its site, and then publishes -2, so a loser
+ * never overwrites the site and a method that sees the mark reads the winner's site. Returns
+ * the fd, -1 when the handle was closed, and panics when it was upgraded already. The
+ * timeout goes out through timeout_ms. The exchange lets exactly one upgrade, of any copy
+ * on any thread, take the fd. */
+BLINK_RT_FN int64_t blink_tcp_handle_upgrade(blink_tcp_handle* h, const char* site, int64_t* timeout_ms);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int64_t blink_tcp_handle_upgrade(blink_tcp_handle* h, const char* site, int64_t* timeout_ms) {
+    if (!h) return -1;
+    int64_t v = __atomic_load_n(&h->fd, __ATOMIC_ACQUIRE);
+    while (v >= 0) {
+        if (__atomic_compare_exchange_n(&h->fd, &v, (int64_t)-3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&h->upgraded_at, site, __ATOMIC_RELEASE);
+            *timeout_ms = __atomic_load_n(&h->timeout_ms, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&h->fd, (int64_t)-2, __ATOMIC_RELEASE);
+            return v;
+        }
+    }
+    if (v == -2 || v == -3) blink_tcp_handle_upgraded_panic(h);
+    return -1;
 }
 #endif
 

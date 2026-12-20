@@ -17,7 +17,7 @@ import parser.{
     sublist_length,
 }
 import typecheck.{
-    TyKind, TYPE_INT, TYPE_VOID, make_ffi_scope_type, make_fn_type, make_handler_type, tc_resolve, tc_type_str,
+    TyKind, TYPE_INT, TYPE_STR, TYPE_VOID, make_ffi_scope_type, make_fn_type, make_handler_type, tc_resolve, tc_type_str,
     tc_tid_child_count, impl_instance_policy, impl_policy_is_supported, tc_impl_owner_decl, tc_tid_decl_node, tc_tid_handler_effect, tc_tid_kind, tc_void_tid, tk_name, ty_pool,
     tc_call_decl_node, tc_call_user_effect, tc_decl_ret_tid, tc_effect_ident, tc_handler_effect_root, tc_impl_trait_id, io_op_rows, handles_io_row, is_io_read_derived_op, IO_READ_PRIMITIVE,
     io_op_renders_its_argument,
@@ -30,7 +30,7 @@ import layout.{
     layout_of, pointer_spelling, tid_of_binder, tid_of_node, spawn_pair_spelling,
 }
 import cname.{
-    c_builtin_derived_op_name, c_builtin_effect_slot, c_cell_name, c_effect_default_op_name, c_effect_vtable_slot_name, c_ev_field_name, c_ev_current,
+    c_builtin_derived_op_name, c_builtin_effect_slot, c_cell_name, c_str_const, c_effect_default_op_name, c_effect_vtable_slot_name, c_ev_field_name, c_ev_current,
     c_vtable_userdata_member,
     c_ev_type_name,
     c_impl_method_name, c_local_name, c_local_name_nth, c_mint_local, c_param_name, c_runtime_helper,
@@ -383,6 +383,10 @@ type PendingThunk {
     forward_to: Int
     forward_symbol: Str
     forward_ev: Bool
+    // "" except for a function with a call_site parameter named as a value: the file:line:col
+    // where the value was made. The thunk passes it after the written parameters, so the fn
+    // reads the place that made the value, and the value's own type lists no such parameter.
+    forward_site: Str
     // The Str-backed enum whose from_str this thunk is, named as a value, or -1. from_str
     // has no C function to forward to, so the body is the one a direct call inlines, and
     // its parameters are read off fn_tid.
@@ -487,6 +491,7 @@ pub fn cg_eff_spawn_value_task(arg: Int) -> Str ! State, Diag.Report {
     }
     let task_symbol = c_mint_local("spawn_task")
     eff_thunks.push(PendingThunk {
+        forward_site: "",
         closure: arg, symbol: "", fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: task_symbol, forward_to: -1,
         forward_symbol: "", forward_ev: false, lowered: false, body: -1,
@@ -527,6 +532,7 @@ fn lower_closure_thunk(node: Int, task_symbol: Str) -> Int ! Diag.Report {
     let descs = cg_promote_capture_table(symbol, free, tids, celled, node)
     if descs == "" && free.len() > 0 { return -1 }
     eff_thunks.push(PendingThunk {
+        forward_site: "",
         closure: node, symbol: symbol, fn_tid: tid, cap_names: free, cap_tids: tids, cap_nodes: cg_eff_capture_nodes(free),
         cap_celled: celled, handler_tid: -1, outer_name: "", task_symbol: task_symbol,
         forward_to: -1, forward_symbol: "", forward_ev: false, lowered: false, body: -1,
@@ -552,12 +558,18 @@ fn closure_layout(tid: Int, node: Int) -> LayoutRecord ! Diag.Report {
 // forwards to the function rather than the function's own symbol. It captures nothing.
 // `decl` is -1 for a function the compiler makes with no declaration.
 pub fn cg_eff_lower_fn_value(node: Int, decl: Int, symbol: Str, takes_ev: Bool) -> Int ! State, Diag.Report {
+    cg_eff_lower_fn_value_at(node, decl, symbol, takes_ev, "")
+}
+
+// The same, for a function with a call_site parameter: `site` is the text the thunk passes for it.
+pub fn cg_eff_lower_fn_value_at(node: Int, decl: Int, symbol: Str, takes_ev: Bool, site: Str) -> Int ! State, Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let rec = closure_layout(tid, node)
     if rec.c_spelling == "" { return -1 }
     let thunk = c_mint_local("fn_value")
     eff_thunks.push(PendingThunk {
+        forward_site: site,
         closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: "", forward_to: decl, forward_symbol: symbol,
         forward_ev: takes_ev, lowered: false, body: -1,
@@ -590,6 +602,7 @@ fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_row: Opti
     if rec.c_spelling == "" { return -1 }
     let thunk = c_mint_local("fn_value")
     eff_thunks.push(PendingThunk {
+        forward_site: "",
         closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: "", forward_to: -1, forward_symbol: "",
         forward_ev: false, lowered: false, body: -1, from_str_enum: enum_tid, builtin_static: builtin_row,
@@ -778,6 +791,7 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
     for b in built {
         let sig = b.sig
         eff_thunks.push(PendingThunk {
+        forward_site: "",
             closure: sig.op, symbol: b.symbol, fn_tid: sig.fn_tid, cap_names: sig.free, cap_tids: b.tids, cap_nodes: cg_eff_capture_nodes(sig.free),
             cap_celled: b.celled, handler_tid: tid, outer_name: outer, task_symbol: "", forward_to: -1,
             forward_symbol: "", forward_ev: false, lowered: false, body: -1,
@@ -1134,7 +1148,7 @@ fn inlines_static(th: PendingThunk) -> Bool {
 
 fn thunk_param_count(th: PendingThunk) -> Int {
     if forwards_undeclared(th) { return tc_tid_child_count(tc_resolve(th.fn_tid)) - 1 }
-    declared_param_count(thunk_sig_node(th))
+    declared_param_count(thunk_sig_node(th)) - (if th.forward_site != "" { 1 } else { 0 })
 }
 
 fn thunk_param_c_name(th: PendingThunk, k: Int) -> Str {
@@ -1230,6 +1244,11 @@ pub fn cg_eff_forwarding_body(i: Int) -> Option[Int] ! State, Diag.Report {
     match th.method_value {
         Some(id) => return Some(lower_method_value_body(span, id, args))
         None => {}
+    }
+    if th.forward_site != "" {
+        let str_rec = layout_or_ice(TYPE_STR, Position.Local, span, "UnspellableThunkSlot", "call site text")
+        if str_rec.c_spelling == "" { return Some(-1) }
+        args.push(ir_const(TYPE_STR, span, str_rec.c_spelling, c_str_const(th.forward_site)))
     }
     if th.forward_ev { args.push(cg_eff_ev_argument(span)) }
     let ret = layout_or_ice(ret_tid, Position.Local, span, "UnspellableThunkSlot", "forwarded result")
@@ -1478,7 +1497,7 @@ fn bind_thunk_params(th: PendingThunk, scope: Int, mut cells: List[Int]) -> Bool
     let ps = node_params(thunk_sig_node(th))
     if ps == -1 { return true }
     let mut k = 0
-    while k < sublist_length(ps) {
+    while k < thunk_param_count(th) {
         let p = sublist_get(ps, k)
         let tid = if th.handler_tid >= 0 { tid_of_node(p) } else { child_tid(th.fn_tid, Slot.Param(k)) }
         if tid < 0 {

@@ -4,6 +4,7 @@
 // spec's NetError values.
 import std.errno.{Errno}
 import std.net_error.{NetError, TlsFailure}
+import std.net_tcp.{TcpStream, TcpHandle}
 
 /// The runtime box that holds one open session. A clone shares the session, and close takes
 /// it out of the box, so every copy of a stream sees the close.
@@ -44,6 +45,13 @@ fn tls_outcome_text(o: TlsOutcome) -> Str
 @runtime("blink_tlsrt_open")
 @trusted(audit: "STD-NET-TLS")
 fn c_tls_open(slot: TlsSlot, o: TlsOutcome, host: Str, port: Int, name: Str, verify: Int, alpn: Str, roots: Bytes, has_roots: Int, cert: Bytes, key: Bytes, has_identity: Int, timeout_ms: Int) -> Int ! Net.Connect
+
+// Like c_tls_open for a TcpStream that is open. The handle is used up on every path; `site`
+// is where the call was written. When has_fault is 1 the call fails with fault_text as the
+// message of an InvalidAddr, after it closed the socket.
+@runtime("blink_tlsrt_upgrade")
+@trusted(audit: "STD-NET-TLS")
+fn c_tls_upgrade(slot: TlsSlot, o: TlsOutcome, tcp: TcpHandle, site: Str, host: Str, verify: Int, alpn: Str, roots: Bytes, has_roots: Int, cert: Bytes, key: Bytes, has_identity: Int, timeout_ms: Int, has_fault: Int, fault_text: Str) -> Int ! Net.Connect
 
 // "" when the PEM is good, else the message of the first fault.
 @runtime("blink_tlsrt_check_roots")
@@ -279,6 +287,37 @@ pub fn tls_connect(host: Str, port: Int, *, server_name: Str? = None, opts: TlsO
         None => (Bytes.new(), Bytes.new(), 0)
     }
     let rc = c_tls_open(slot, o, host, port, name, verify_code(opts.verify), alpn_text(opts.alpn), roots, has_roots, cert, key, has_identity, opts.timeout_ms)
+    note_skipped_roots()
+    if rc != 0 {
+        return Err(outcome_error(o, host))
+    }
+    Ok(TlsStream { slot: slot })
+}
+
+/// Runs the TLS handshake on a `TcpStream` that is open, for protocols that send plain text
+/// first. `host` is the server name. The deadline of `opts.timeout_ms` covers the handshake
+/// only, and the `set_timeout` value of the `TcpStream` goes to the new `TlsStream`.
+///
+/// The `TcpStream` is used up, whether the call succeeds or fails: each later method of it
+/// except `close` panics with the place of this call, and `close` does nothing. A failed
+/// call closes the connection.
+pub fn tls_upgrade(tcp: TcpStream, host: Str, *, opts: TlsOptions = TlsOptions {}, site: Str = call_site()) -> Result[TlsStream, NetError] ! Net.Connect {
+    let fault = if host == "" { Some("") } else { alpn_fault(opts.alpn) }
+    let (has_fault, fault_text) = match fault {
+        Some(why) => (1, why)
+        None => (0, "")
+    }
+    let slot = tls_slot_new()
+    let o = tls_outcome_new()
+    let (roots, has_roots) = match opts.roots {
+        Some(r) => (r.body.pem, 1)
+        None => (Bytes.new(), 0)
+    }
+    let (cert, key, has_identity) = match opts.identity {
+        Some(id) => (id.body.cert_pem, id.body.key_pem, 1)
+        None => (Bytes.new(), Bytes.new(), 0)
+    }
+    let rc = c_tls_upgrade(slot, o, tcp.handle, site, host, verify_code(opts.verify), alpn_text(opts.alpn), roots, has_roots, cert, key, has_identity, opts.timeout_ms, has_fault, fault_text)
     note_skipped_roots()
     if rc != 0 {
         return Err(outcome_error(o, host))

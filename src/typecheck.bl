@@ -4,7 +4,7 @@ import builtin_methods.{BuiltinMethod, BuiltinArgFlow, ReceiverReach, builtin_re
 import ffi_region.{fn_opens_ffi_region, with_item_is_ffi_scope}
 import audit_verdict.{AuditVerdict, audit_holds, audit_verdict_for}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
-import unparse.{type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
+import unparse.{unparse_covers, type_ann_text, type_ann_text_renamed, fn_type_row_text, unparse_expr, unparse_binop_with_lhs, unparse_range_membership, unparse_coalesce_start}
 import free_names.{closure_read_names}
 import formatter.{effect_op_sig_text, format_param_renamed, fn_sig_text, fn_sig_text_renamed, type_param_list_text, format_type_param_binder, format_pattern}
 import layout.{tid_has_c_shape}
@@ -8372,7 +8372,12 @@ fn tc_sig_fn_tid(sig: Int) -> Int {
 
 fn tc_fs_fn_tid(fs: FnSigEntry) -> Int {
     let mut fn_param_types: List[Int] = []
-    for i in 0..fs.params_count { fn_param_types.push(fnsig_param_list.get(fs.params_start + i).unwrap()) }
+    // A call_site parameter is no part of the type a caller sees: a value of the fn takes the
+    // written parameters only, and the thunk that forwards to the fn supplies the site.
+    for i in 0..fs.params_count {
+        if tc_param_is_call_site(fs.params_start + i) { continue }
+        fn_param_types.push(fnsig_param_list.get(fs.params_start + i).unwrap())
+    }
     make_fn_type(fs.ret, fn_param_types)
 }
 
@@ -12380,7 +12385,7 @@ fn tc_fill_at(args_sl: Int, i: Int) -> Bool {
 fn tc_fnsig_kw_start(param_start: Int, param_count: Int, self_offset: Int) -> Int {
     let mut k = self_offset
     while k < param_count {
-        if (fnsig_param_kw.get(param_start + k) ?? 0) == 1 { return k }
+        if (fnsig_param_kw.get(param_start + k) ?? 0) >= 1 { return k }
         k = k + 1
     }
     param_count
@@ -12404,10 +12409,39 @@ fn tc_fnsig_kw_names(param_start: Int, param_count: Int, kw_start: Int) -> Str {
     let mut k = kw_start
     while k < param_count {
         let nm = fnsig_param_names.get(param_start + k) ?? ""
-        if out == "" { out = "`{nm}`" } else { out = "{out}, `{nm}`" }
+        if !tc_param_is_call_site(param_start + k) {
+            if out == "" { out = "`{nm}`" } else { out = "{out}, `{nm}`" }
+        }
         k = k + 1
     }
     out
+}
+
+// How many keyword parameters a caller can write: the hidden call-site parameter is not one.
+fn tc_fnsig_kw_visible_count(param_start: Int, param_count: Int, kw_start: Int) -> Int {
+    let mut n = 0
+    let mut k = kw_start
+    while k < param_count {
+        if !tc_param_is_call_site(param_start + k) { n = n + 1 }
+        k = k + 1
+    }
+    n
+}
+
+// The value of a `server_name:` label as written, with a `Some(..)` around it taken off: it
+// is what the second argument of `tls_upgrade` takes in its place.
+fn tc_server_name_as_written(arg: Int) -> Str ! State, Diag.Report {
+    let mut v = node_value(arg)
+    if node_kind(v) == NodeKind.Call {
+        let callee = node_left(v)
+        let args = node_args(v)
+        if callee != -1 && node_kind(callee) == NodeKind.Ident && node_name(callee) == "Some" && sublist_length_or_zero(args) == 1 {
+            v = sublist_get(args, 0)
+        }
+    }
+    if node_kind(v) == NodeKind.Ident && node_name(v) == "None" { return "host" }
+    if !unparse_covers(v) { return "host" }
+    unparse_expr(v)
 }
 
 // The callee's keyword parameters as a phrase: `a`, `a` and `b`, or `a`, `b` and `c`.
@@ -12415,7 +12449,7 @@ fn tc_fnsig_kw_phrase(param_start: Int, param_count: Int, kw_start: Int) -> Str 
     let mut names: List[Str] = []
     let mut k = kw_start
     while k < param_count {
-        names.push("`{fnsig_param_names.get(param_start + k) ?? ""}`")
+        if !tc_param_is_call_site(param_start + k) { names.push("`{fnsig_param_names.get(param_start + k) ?? ""}`") }
         k = k + 1
     }
     if names.len() < 2 { return names.join("") }
@@ -12428,7 +12462,7 @@ fn tc_fnsig_kw_labels(param_start: Int, param_count: Int, kw_start: Int) -> Str 
     let mut out: List[Str] = []
     let mut k = kw_start
     while k < param_count {
-        out.push("`{fnsig_param_names.get(param_start + k) ?? ""}:`")
+        if !tc_param_is_call_site(param_start + k) { out.push("`{fnsig_param_names.get(param_start + k) ?? ""}:`") }
         k = k + 1
     }
     out.join(", ")
@@ -12499,13 +12533,17 @@ fn tc_check_keyword_args(fn_name: Str, sig: Int, args_sl: Int, self_offset: Int,
         if node_kind(arg) == NodeKind.NamedArg {
             if first_label == -1 { first_label = i }
             let label = node_name(arg)
-            if tc_fnsig_kw_index_by_name(param_start, param_count, kw_start, label) == -1 {
+            let named_kw = tc_fnsig_kw_index_by_name(param_start, param_count, kw_start, label)
+            if named_kw == -1 || (tc_param_is_call_site(param_start + named_kw) && !tc_is_default_fill(arg)) {
                 if tc_fnsig_param_index_by_name(param_start, kw_start, self_offset, label) != -1 {
                     diag_error_at("InvalidKeywordArg", INVALID_KEYWORD_ARG, "`{label}` is a positional parameter of `{fn_name}`", arg, "pass it without a label")
                 } else {
                     let declared = tc_fnsig_kw_names(param_start, param_count, kw_start)
                     let mut hint = "`{fn_name}` declares no keyword parameters"
                     if declared != "" { hint = "the keyword parameters of `{fn_name}` are {declared}" }
+                    if label == "server_name" && (fn_name == "tls_upgrade" || fn_name.ends_with(".tls_upgrade")) {
+                        hint = "the second argument of `tls_upgrade` is the server name: `tls_upgrade(tcp, {tc_server_name_as_written(arg)})`"
+                    }
                     diag_error_at("InvalidKeywordArg", INVALID_KEYWORD_ARG, "`{label}` names no keyword parameter of `{fn_name}`", arg, hint)
                 }
                 return 1
@@ -12542,7 +12580,7 @@ fn tc_check_keyword_args(fn_name: Str, sig: Int, args_sl: Int, self_offset: Int,
     if positional > declared_positional && kw_start < param_count {
         let arg = sublist_get(args_sl, declared_positional)
         let declared = tc_fnsig_kw_phrase(param_start, param_count, kw_start)
-        let verb = if param_count - kw_start == 1 { "is a keyword parameter and takes its argument" } else { "are keyword parameters and take their arguments" }
+        let verb = if tc_fnsig_kw_visible_count(param_start, param_count, kw_start) == 1 { "is a keyword parameter and takes its argument" } else { "are keyword parameters and take their arguments" }
         let labels = tc_fnsig_kw_labels(param_start, param_count, kw_start)
         diag_error_at("UnlabeledKeywordArg", UNLABELED_KEYWORD_ARG, "{declared} of `{fn_name}` {verb} by label", arg, "label each argument with the parameter it is for ({labels}); check which value is which, as a label does not move a value")
         return 1
@@ -23104,7 +23142,7 @@ fn build_fn_sig(fn_node: Int, name: Str) -> Int ! TypeCheck.Register, TypeCheck.
             }
             fnsig_param_list.push(ptid)
             fnsig_param_names.push(node_name(p))
-            fnsig_param_kw.push(node_int_val(p))
+            fnsig_param_kw.push(if node_int_val(p) == 1 && tc_is_call_site_default(node_value(p), fn_node) { 2 } else { node_int_val(p) })
             fnsig_param_default.push(node_value(p))
             count = count + 1
             i = i + 1
@@ -33178,6 +33216,7 @@ pub type BuiltinFn {
 pub type IntrinsicForm {
     OldSnapshot
     RangeBounds
+    CallSite
     OnPanic
     TraceLog
 }
@@ -36662,6 +36701,79 @@ fn tc_range_into_iter_type(range_t: Int, node: Int) -> Int ! Diag.Report {
 // the same name wins over it there as everywhere else.
 pub fn tc_call_is_range_bounds(call_node: Int) -> Bool ! State {
     tc_intrinsic_calls.get(call_node) == Some(IntrinsicForm.RangeBounds)
+}
+
+// `call_site()` is the keyword default of a lib/std fn that wants the file:line:col of the
+// call that omitted it. Each call lowers the default to the text of its own position, so the
+// callee reads where it was called from. A user fn of the same name wins over it, and outside
+// lib/std the name is undefined.
+pub fn tc_call_is_call_site(call_node: Int) -> Bool ! State {
+    tc_intrinsic_calls.get(call_node) == Some(IntrinsicForm.CallSite)
+}
+
+// Whether `node` is the default of a call-site parameter of some signature: the one place the
+// intrinsic is legal, since codegen lowers it only as that default's fill.
+fn tc_node_is_call_site_default(node: Int) -> Bool {
+    let mut i = 0
+    while i < fnsig_param_default.len() {
+        if fnsig_param_default.get(i) == Some(node) { return tc_param_is_call_site(i) }
+        i = i + 1
+    }
+    false
+}
+
+fn tc_check_call_site_call(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if !tc_node_is_call_site_default(node) {
+        tc_error_at("`call_site()` is only valid as the default of a keyword parameter", node)
+        return tc_error_recovery_tid()
+    }
+    tc_intrinsic_calls.insert(node, IntrinsicForm.CallSite)
+    let args_sl = node_args(node)
+    let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
+    if got != 0 {
+        tc_error_at("`call_site` expects 0 arguments, got {got}", node)
+        return tc_error_recovery_tid()
+    }
+    TYPE_STR
+}
+
+// An expression that is the intrinsic `call_site()`: no arguments, no fn of that name in
+// scope, and written in lib/std (`m` is the module of the fn that declares it), the only
+// place it is defined.
+fn tc_is_call_site_expr(e: Int, m: Str) -> Bool ! State {
+    if e == -1 || node_kind(e) != NodeKind.Call { return false }
+    let callee = node_left(e)
+    if callee == -1 || node_kind(callee) != NodeKind.Ident || node_name(callee) != "call_site" || sublist_length_or_zero(node_args(e)) != 0 { return false }
+    tc_module_in_std(m) && nr_resolve_bare_decl("call_site", m) < 0
+}
+
+// `call_site()` as a keyword default of a lib/std fn, the only place it is const.
+fn tc_is_call_site_default(dflt: Int, fn_node: Int) -> Bool ! State {
+    tc_is_call_site_expr(dflt, tc_decl_module(fn_node))
+}
+
+// A keyword parameter whose default is `call_site()`: the signature records it as keyword
+// kind 2, by the same test as above. The caller never writes it, so the parameter list and
+// the keyword help leave it out.
+fn tc_param_is_call_site(param_index: Int) -> Bool {
+    (fnsig_param_kw.get(param_index) ?? 0) == 2
+}
+
+// Whether fn `decl` has a call_site parameter, which is its last: a value of it passes the
+// site last, after the written parameters.
+pub fn tc_decl_has_call_site_param(decl: Int) -> Bool ! State {
+    match fnsig_decls.fns.get(decl) {
+        Some(idx) => {
+            let fs = fnsig_pool.get(idx).unwrap()
+            fs.params_count > 0 && tc_param_is_call_site(fs.params_start + fs.params_count - 1)
+        }
+        None => false
+    }
+}
+
+fn sublist_length_or_zero(sl: Int) -> Int {
+    if sl == -1 { return 0 }
+    sublist_length(sl)
 }
 
 fn tc_check_range_bounds_call(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
@@ -43457,7 +43569,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 // In a std module that declares no range_bounds of its own, the name is the
                 // intrinsic: a user fn of that spelling, pub or not, is never in scope there, so
                 // it must not be reported as unselected or private, nor take the intrinsic's place.
-                let range_intrinsic = fn_name == "range_bounds" && tc_site_in_std(node) && nr_resolve_bare_decl(fn_name, nr_current_module) < 0
+                let range_intrinsic = (fn_name == "range_bounds" || fn_name == "call_site") && tc_site_in_std(node) && nr_resolve_bare_decl(fn_name, nr_current_module) < 0
                 // Inference reads `old` in an @ensures as the entry snapshot, not a call, so the
                 // name pass must not resolve it either; its argument is walked below.
                 if fn_name == "old" && tc_in_ensures_predicate != 0 {
@@ -49798,6 +49910,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if fn_name == "range_bounds" && tc_site_in_std(node) && !tc_call_decl_is_fn(node) {
                     return tc_check_range_bounds_call(node)
                 }
+                if fn_name == "call_site" && tc_site_in_std(node) && !tc_call_decl_is_fn(node) {
+                    return tc_check_call_site_call(node)
+                }
                 let skip_is_intrinsic = fn_name != "skip" || tc_call_is_skip_intrinsic(node)
                 if fn_name == "skip" && skip_is_intrinsic { return tc_check_skip_call(node) }
                 // A resolved fn declaration always wins over a builtin's spelling: see
@@ -55838,7 +55953,7 @@ fn tc_check_param_defaults(fn_node: Int) ! Diag.Report {
                 diag_error_at("PositionalParamDefault", POSITIONAL_PARAM_DEFAULT,
                     "`{nm}` is a positional parameter and cannot carry a default value", pn,
                     "move it after the `*` marker, which also makes it keyword-required")
-            } else if tc_is_const_expr(dflt, true) == 0 {
+            } else if tc_is_const_expr(dflt, true) == 0 && !tc_is_call_site_default(dflt, fn_node) {
                 // A keyword default is filled at each call, so a foreign constant's bare name
                 // there needs no value now (§9.1). Anything built over one does.
                 let fc = tc_foreign_const_blocking_const(dflt, true)

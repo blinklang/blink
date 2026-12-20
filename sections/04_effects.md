@@ -2202,7 +2202,7 @@ The server name is the name that the client sends to the server (SNI) and the na
 - `server_name` is a parameter of `tls_connect`, not a field of `TlsOptions`, because the name belongs to one connection and one `TlsOptions` value often serves many hosts.
 - The `host` argument of `tls_upgrade` is the server name, and it is required, so `tls_upgrade` has no `server_name` parameter. A call that gives one gets E0511, and the help names the `host` argument:
 
-```blink pending
+```blink
 import std.net.{NetError, TcpStream, TlsStream, tls_upgrade}
 
 fn secure(tcp: TcpStream) -> Result[TlsStream, NetError] ! Net.Connect {

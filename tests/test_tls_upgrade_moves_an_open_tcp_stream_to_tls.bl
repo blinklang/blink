@@ -1,0 +1,329 @@
+// net.tls_upgrade against the local TLS server in tests/tls_fixture, started with --starttls
+// (sections/04_effects.md §4.4.6, "Upgrade an open TCP stream"): the server reads one plain
+// line, answers READY, and starts the handshake on the same socket. After the call the
+// TcpStream is used up: each method except close panics with the place of the call.
+
+import std.net
+import std.net.{NetError, TlsFailure, TlsOptions, TcpStreamOps, TlsStreamOps, tls_upgrade}
+import std.process.{Child, ChildLimits}
+import std.time.{Duration}
+
+let CERTS = "tests/tls_fixture/certs"
+let USED = "TcpStream was upgraded to TLS at "
+let TAIL = "; use the TlsStream"
+
+type Fixture {
+    child: Child
+    port: Int
+    log: Str
+    dir: Str
+}
+
+fn use_fixture_store() ! Env.Write {
+    env.set_var("SSL_CERT_FILE", "{CERTS}/ca.pem")
+    env.remove_var("SSL_CERT_DIR")
+}
+
+fn start(cert: Str, extra: List[Str]) -> Fixture ! Process.Spawn, FS.Read, Time.Sleep {
+    let built = process.run("scripts/build_tls_fixture.sh", ["build/tls-fixture"]).unwrap()
+    assert(built.success(), "fixture build failed: {built.err_out}")
+    let dir = process.run("mktemp", ["-d"]).unwrap().out.trim()
+    let mut args = ["--cert", "{CERTS}/{cert}.pem", "--key", "{CERTS}/{cert}.key", "--port-file", "{dir}/port", "--log-file", "{dir}/log", "--starttls", "on"]
+    for a in extra { args.push(a) }
+    let lim = ChildLimits { timeout: Some(Duration.seconds(120)), grace: Duration.nanos(0) }
+    let child = process.spawn("build/tls-fixture/tls_fixture_server", args, limits: lim).unwrap()
+    let mut port = 0
+    let mut tries = 0
+    while port == 0 && tries < 200 {
+        match fs.read("{dir}/port") {
+            Ok(text) => {
+                match text.trim().parse_int() {
+                    Ok(n) => port = n
+                    Err(_) => time.sleep(Duration.ms(25))
+                }
+            }
+            Err(_) => time.sleep(Duration.ms(25))
+        }
+        tries = tries + 1
+    }
+    assert(port > 0, "the fixture server did not report a port")
+    Fixture { child: child, port: port, log: "{dir}/log", dir: dir }
+}
+
+fn stop(f: Fixture) ! Process.Spawn, Process.Signal {
+    let _ = process.signal(f.child, 15)
+    let _ = process.wait(f.child)
+    let _ = process.run("rm", ["-rf", f.dir])
+}
+
+fn log_text(f: Fixture) -> Str ! FS.Read, Time.Sleep {
+    time.sleep(Duration.ms(150))
+    match fs.read(f.log) {
+        Ok(text) => text
+        Err(_) => ""
+    }
+}
+
+// Opens the stream and takes the plain step, so the next thing on the wire is the handshake.
+fn plain_step(f: Fixture) -> net.TcpStream ! Net.Connect {
+    let tcp = net.tcp_connect("127.0.0.1", f.port).unwrap()
+    tcp.write("HELLO\n")
+    assert_eq(tcp.read(6), "READY\n")
+    tcp
+}
+
+fn kind_of(r: Result[net.TlsStream, NetError]) -> Option[TlsFailure] {
+    match r {
+        Err(NetError.TlsError(kind, _)) => Some(kind)
+        _ => None
+    }
+}
+
+// The upgrade call sits alone on line 84 of this file, at column 13.
+fn upgrade_here(tcp: net.TcpStream, host: Str) -> Result[net.TlsStream, NetError] ! Net.Connect {
+    let r = tls_upgrade(tcp, host)
+    r
+}
+
+fn site_of_upgrade() -> Str {
+    "tests/test_tls_upgrade_moves_an_open_tcp_stream_to_tls.bl:84:13"
+}
+
+test "an upgrade after a plain step gives a TLS stream that moves data" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let tls = upgrade_here(tcp, "good.test").unwrap()
+    tls.write("ping")
+    assert_eq(tls.read(64), "echo:ping")
+    tls.close()
+    let log = log_text(f)
+    assert(log.contains("starttls"), log)
+    assert(log.contains("sni good.test"), log)
+    stop(f)
+}
+
+test "each method of an upgraded TcpStream except close panics with the place of the call" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let tls = upgrade_here(tcp, "good.test").unwrap()
+    let want = "{USED}{site_of_upgrade()}{TAIL}"
+    assert_panics(matching: want) { tcp.write("x") }
+    assert_panics(matching: want) { let _ = tcp.read(4) }
+    assert_panics(matching: want) { let _ = tcp.read_all() }
+    assert_panics(matching: want) { let _ = tcp.read_bytes(4) }
+    assert_panics(matching: want) { let _ = tcp.write_bytes(Bytes.from_str("x")) }
+    assert_panics(matching: want) { tcp.set_timeout(100) }
+    tls.close()
+    stop(f)
+}
+
+test "close of an upgraded TcpStream does nothing and the TlsStream still works" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let tls = upgrade_here(tcp, "good.test").unwrap()
+    tcp.close()
+    tcp.close()
+    tls.write("after")
+    assert_eq(tls.read(64), "echo:after")
+    assert_panics(matching: "{USED}{site_of_upgrade()}{TAIL}") { tcp.write("x") }
+    tls.close()
+    stop(f)
+}
+
+test "a failed upgrade gives the TLS error, uses up the stream and closes the socket once" {
+    use_fixture_store()
+    let f = start("selfsigned", [])
+    let tcp = plain_step(f)
+    let r = upgrade_here(tcp, "good.test")
+    assert_eq(kind_of(r), Some(TlsFailure.Untrusted))
+    // A second stream takes the number of the closed socket. A second close of the first
+    // stream would close this one.
+    let g = start("good", [])
+    let other = plain_step(g)
+    tcp.close()
+    tcp.close()
+    let ok = upgrade_here(other, "good.test").unwrap()
+    ok.write("still")
+    assert_eq(ok.read(64), "echo:still")
+    assert_panics(matching: "{USED}{site_of_upgrade()}{TAIL}") { tcp.write("x") }
+    ok.close()
+    stop(f)
+    stop(g)
+}
+
+test "an early failure of the upgrade closes the socket and uses up the stream" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let r = upgrade_here(tcp, "")
+    assert(r.is_err())
+    // The server sees the socket close, so its handshake fails and it logs the close.
+    let log = log_text(f)
+    assert(log.contains("handshake_failed"), log)
+    assert_panics(matching: "{USED}{site_of_upgrade()}{TAIL}") { tcp.write("x") }
+    tcp.close()
+    stop(f)
+}
+
+test "a bad ALPN list fails the upgrade before the handshake and closes the socket" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let r = tls_upgrade(tcp, "good.test", opts: TlsOptions { alpn: [""] })
+    assert(r.is_err())
+    let log = log_text(f)
+    assert(log.contains("handshake_failed"), log)
+    assert_panics(matching: USED) { tcp.write("x") }
+    stop(f)
+}
+
+test "the set_timeout value of the TcpStream carries over to the TlsStream" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "hold"])
+    let tcp = plain_step(f)
+    tcp.set_timeout(300)
+    let tls = upgrade_here(tcp, "good.test").unwrap()
+    let r = tls.read_bytes(8)
+    match r {
+        Err(NetError.Timeout(_)) => {}
+        _ => assert(false, "want Timeout, got a different result")
+    }
+    tls.close()
+    stop(f)
+}
+
+test "the opts timeout covers the handshake and names the stalled step" {
+    use_fixture_store()
+    let f = start("good", ["--mode", "silent"])
+    let tcp = plain_step(f)
+    let r = tls_upgrade(tcp, "good.test", opts: TlsOptions { timeout_ms: 300 })
+    match r {
+        Err(NetError.Timeout(msg)) => assert(msg.contains("TLS handshake"), msg)
+        _ => assert(false, "want Timeout")
+    }
+    assert_panics(matching: USED) { tcp.write("x") }
+    stop(f)
+}
+
+test "a TcpStream that was closed cannot be upgraded" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    tcp.close()
+    let r = upgrade_here(tcp, "good.test")
+    assert(r.is_err())
+    stop(f)
+}
+
+fn open_fds() -> Int ! FS.Read {
+    fs.list_dir("/proc/self/fd").unwrap().len()
+}
+
+// A fd count before the connect and after the failed call. Each failed upgrade must close the
+// socket, and only once: a leak leaves the count higher, and a second close of the same number
+// is caught by the row about a second stream.
+fn expect_no_leak(f: Fixture, host: Str, opts: TlsOptions) ! Net.Connect, FS.Read {
+    let before = open_fds()
+    let tcp = plain_step(f)
+    let r = tls_upgrade(tcp, host, opts: opts)
+    assert(r.is_err())
+    assert(open_fds() <= before, "the failed upgrade left a socket open")
+}
+
+test "each failed upgrade closes the socket: the fd count returns to where it began" {
+    use_fixture_store()
+    let bad = start("selfsigned", [])
+    expect_no_leak(bad, "good.test", TlsOptions {})
+    stop(bad)
+    let f = start("good", [])
+    expect_no_leak(f, "", TlsOptions {})
+    expect_no_leak(f, "good.test", TlsOptions { alpn: [""] })
+    stop(f)
+    let silent = start("good", ["--mode", "silent"])
+    expect_no_leak(silent, "good.test", TlsOptions { timeout_ms: 200 })
+    stop(silent)
+}
+
+test "a good upgrade and its close leave no fd open" {
+    use_fixture_store()
+    let f = start("good", [])
+    let before = open_fds()
+    let tcp = plain_step(f)
+    let tls = upgrade_here(tcp, "good.test").unwrap()
+    tcp.close()
+    tls.close()
+    assert(open_fds() <= before, "the stream left a socket open")
+    stop(f)
+}
+
+test "net.tls_upgrade and a call under the question mark name the column of the call" {
+    use_fixture_store()
+    let f = start("good", [])
+    let g = start("good", [])
+    let a = plain_step(f)
+    let _ = net.tls_upgrade(a, "good.test").unwrap()
+    assert_panics(matching: ".bl:267:13; use the TlsStream") { a.write("x") }
+    let b = plain_step(g)
+    let _ = question_call(b).unwrap()
+    assert_panics(matching: ".bl:277:15; use the TlsStream") { b.write("x") }
+    stop(f)
+    stop(g)
+}
+
+fn question_call(tcp: net.TcpStream) -> Result[net.TlsStream, NetError] ! Net.Connect {
+    let tls = tls_upgrade(tcp, "good.test")?
+    Ok(tls)
+}
+
+test "a second upgrade of the same stream panics with the place of the first" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let _ = upgrade_here(tcp, "good.test").unwrap()
+    assert_panics(matching: "{USED}{site_of_upgrade()}{TAIL}") { let _ = upgrade_here(tcp, "good.test") }
+    stop(f)
+}
+
+test "a name mismatch on an IP host gives no tls_connect help, since tls_upgrade has no server_name" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let r = tls_upgrade(tcp, "127.0.0.1")
+    match r {
+        Err(NetError.TlsError(kind, msg)) => {
+            assert_eq(kind, TlsFailure.NameMismatch)
+            assert(msg.contains("TLS certificate does not name 127.0.0.1"), msg)
+            assert(!msg.contains("server_name"), msg)
+        }
+        _ => assert(false, "want NameMismatch")
+    }
+    stop(f)
+}
+
+test "tls_upgrade named as a value reports the place that made the value" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let up = tls_upgrade
+    let tls = up(tcp, "good.test", TlsOptions {}).unwrap()
+    assert_panics(matching: ".bl:310:14; use the TlsStream") { tcp.write("x") }
+    tls.close()
+    stop(f)
+}
+
+fn run_upgrade(up: fn(net.TcpStream, Str, TlsOptions) -> Result[net.TlsStream, NetError] ! Net.Connect, tcp: net.TcpStream) -> Result[net.TlsStream, NetError] ! Net.Connect {
+    up(tcp, "good.test", TlsOptions {})
+}
+
+test "a qualified tls_upgrade passed as an argument reports the place that named it" {
+    use_fixture_store()
+    let f = start("good", [])
+    let tcp = plain_step(f)
+    let tls = run_upgrade(net.tls_upgrade, tcp).unwrap()
+    assert_panics(matching: ".bl:325:27; use the TlsStream") { tcp.write("x") }
+    tls.close()
+    stop(f)
+}

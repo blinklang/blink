@@ -76,6 +76,16 @@ int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* err, const char* hos
                        const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len,
                        int64_t timeout_ms);
 
+/* The handshake on an open socket, with the rules of blink_tls_open. The session owns fd from
+ * the call on: any failure closes it once, and so does a later close. The deadline of
+ * timeout_ms covers the handshake only. host is the server name. io_timeout_ms is the first
+ * bound of each read and write. Fills the slot and returns 0, or returns -1 with err set. */
+int64_t blink_tls_upgrade(blink_tls_slot* slot, blink_tls_err* err, int64_t fd, const char* host,
+                          int64_t verify, const char* alpn,
+                          const char* roots_pem, int64_t roots_len,
+                          const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len,
+                          int64_t timeout_ms, int64_t io_timeout_ms);
+
 /* Checks PEM text the way TlsRoots.from_pem and ClientIdentity.from_pem must: every CERTIFICATE
  * block is read, none is skipped, and a key must match the first certificate. Returns 0, or -1
  * with a message in msg. */
@@ -173,6 +183,46 @@ BLINK_TLS_RT_FN int64_t blink_tlsrt_open(blink_tls_slot* slot, blink_tls_err* er
                                has_roots ? (const char*)roots->data : NULL, has_roots ? roots->len : 0,
                                has_identity ? (const char*)cert->data : NULL, has_identity ? cert->len : 0,
                                has_identity ? (const char*)key->data : NULL, has_identity ? key->len : 0, timeout_ms);
+    blink_foreign_wait_exit(w);
+    return r;
+}
+#endif
+
+/* The upgrade of an open TcpStream. The handle goes out of use whatever happens: it is marked
+ * as upgraded (site is where tls_upgrade was called), and the fd is the new session's, or is
+ * closed here when a check failed before the handshake (fault_text is then its message, and
+ * has_fault is 1). A stream that was closed already gives stage 10. */
+BLINK_TLS_RT_FN int64_t blink_tlsrt_upgrade(blink_tls_slot* slot, blink_tls_err* err, blink_tcp_handle* tcp, const char* site,
+                                        const char* host, int64_t verify, const char* alpn,
+                                        blink_bytes* roots, int64_t has_roots,
+                                        blink_bytes* cert, blink_bytes* key, int64_t has_identity, int64_t timeout_ms,
+                                        int64_t has_fault, const char* fault_text);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_TLS_RT_FN int64_t blink_tlsrt_upgrade(blink_tls_slot* slot, blink_tls_err* err, blink_tcp_handle* tcp, const char* site,
+                                        const char* host, int64_t verify, const char* alpn,
+                                        blink_bytes* roots, int64_t has_roots,
+                                        blink_bytes* cert, blink_bytes* key, int64_t has_identity, int64_t timeout_ms,
+                                        int64_t has_fault, const char* fault_text) {
+    int64_t io_timeout_ms = 0;
+    int64_t fd = blink_tcp_handle_upgrade(tcp, site, &io_timeout_ms);
+    if (fd < 0) {
+        memset(err, 0, sizeof *err);
+        err->stage = 10;
+        return -1;
+    }
+    if (has_fault) {
+        close((int)fd);
+        memset(err, 0, sizeof *err);
+        err->stage = 9;
+        snprintf(err->text, sizeof err->text, "%s", fault_text);
+        return -1;
+    }
+    int w = blink_foreign_wait_enter();
+    int64_t r = blink_tls_upgrade(slot, err, fd, host, verify, alpn,
+                                  has_roots ? (const char*)roots->data : NULL, has_roots ? roots->len : 0,
+                                  has_identity ? (const char*)cert->data : NULL, has_identity ? cert->len : 0,
+                                  has_identity ? (const char*)key->data : NULL, has_identity ? key->len : 0,
+                                  timeout_ms, io_timeout_ms);
     blink_foreign_wait_exit(w);
     return r;
 }

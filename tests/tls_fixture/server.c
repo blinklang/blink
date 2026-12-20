@@ -36,7 +36,7 @@ static void log_line(const char* fmt, ...) {
 
 static void usage(void) {
     fprintf(stderr, "usage: tls_fixture_server --cert FILE --key FILE --port-file FILE --log-file FILE "
-                    "[--alpn LIST] [--bind ADDR] [--client-ca FILE] [--version 1.2|1.3] [--mode echo|send-drop|send-close|hold|silent] [--http-reply FILE] [--http-end notify|drop]\n");
+                    "[--alpn LIST] [--bind ADDR] [--client-ca FILE] [--version 1.2|1.3] [--starttls on] [--mode echo|send-drop|send-close|hold|silent] [--http-reply FILE] [--http-end notify|drop]\n");
     exit(2);
 }
 
@@ -134,11 +134,27 @@ static void serve_http_reply(mbedtls_ssl_context* ssl, int fd) {
     close(fd);
 }
 
+/* --starttls: the client sends one plain text line before the handshake, and the server
+ * answers READY and then starts TLS on the same socket. */
+static int g_starttls = 0;
+
+static void starttls_greeting(int fd) {
+    char c;
+    for (;;) {
+        ssize_t n = read(fd, &c, 1);
+        if (n <= 0 || c == '\n') break;
+    }
+    ssize_t w = write(fd, "READY\n", 6);
+    (void)w;
+    log_line("starttls");
+}
+
 static void handle(mbedtls_ssl_config* conf, int fd, enum mode mode) {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_init(&ssl);
     g_sni_seen = 0;
     log_line("accept");
+    if (g_starttls) starttls_greeting(fd);
     if (mode == MODE_SILENT) {
         /* Takes the connection and never answers, so the client's handshake stalls. */
         sleep(30);
@@ -199,6 +215,7 @@ int main(int argc, char** argv) {
             if (!strcmp(val, "drop")) g_http_drop = 1;
             else if (strcmp(val, "notify")) usage();
         }
+        else if (!strcmp(name, "--starttls")) g_starttls = !strcmp(val, "on");
         else if (!strcmp(name, "--version")) {
             if (strcmp(val, "1.2") && strcmp(val, "1.3")) usage();
             ver = val;

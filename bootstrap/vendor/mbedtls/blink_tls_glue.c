@@ -201,6 +201,7 @@ typedef struct blink_tls_session {
     unsigned char target_ip[16];
     size_t target_ip_len;
     int64_t timeout_ms;
+    int adopted; /* the socket came from tls_upgrade, so the tls_connect help does not apply */
     int io_errno;
     pthread_mutex_t mu;
     mbedtls_ssl_context ssl;
@@ -622,7 +623,7 @@ static int64_t finish_engine_error(blink_tls_session* s, blink_tls_err* e, int r
     case 2:
         snprintf(e->text, sizeof e->text, "TLS certificate does not name %s: it names %s", s->name,
                  s->peer_names[0] ? s->peer_names : "no host name");
-        if (s->target_is_ip) {
+        if (s->target_is_ip && !s->adopted) {
             size_t n = strlen(e->text);
             snprintf(e->text + n, sizeof e->text - n,
                      "\nhelp: to connect to an address and check a host name, use `tls_connect(\"%s\", %lld, server_name: Some(\"api.example.com\"))`",
@@ -774,22 +775,33 @@ static int64_t open_fail_errno(blink_tls_err* e, int fd, int err, const char* ho
     return -1;
 }
 
-int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* e, const char* host, int64_t port, const char* name,
-                       int64_t verify, const char* alpn, const char* roots_pem, int64_t roots_len,
-                       const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len, int64_t timeout_ms) {
+/* The one path of tls_connect and tls_upgrade, so the name, certificate and error rules cannot
+ * differ. adopt_fd < 0 connects to host:port first; adopt_fd >= 0 is an open socket whose
+ * handshake starts at once, and the session owns it from the call on: every failure closes it
+ * once. io_timeout_ms is the first read and write bound of an adopted socket. */
+static int64_t open_session(blink_tls_slot* slot, blink_tls_err* e, const char* host, int64_t port, const char* name,
+                            int64_t verify, const char* alpn, const char* roots_pem, int64_t roots_len,
+                            const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len, int64_t timeout_ms,
+                            int adopt_fd, int64_t io_timeout_ms) {
     pthread_once(&g_engine_once, engine_once);
     if (g_engine_rc != 0) {
+        if (adopt_fd >= 0) close(adopt_fd);
         err_set(e, 8, 0, g_engine_rc, "the TLS engine did not start (code %lld)", (long long)g_engine_rc);
         return -1;
     }
     if (strlen(host) >= 256 || strlen(name) >= 256 || port < 0 || port > 65535) {
+        if (adopt_fd >= 0) close(adopt_fd);
         err_set(e, 9, 0, 0, "%s", host);
         return -1;
     }
     int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : -1;
 
     blink_tls_session* s = (blink_tls_session*)calloc(1, sizeof *s);
-    if (s == NULL) { err_set(e, 8, 0, 0, "out of memory"); return -1; }
+    if (s == NULL) {
+        if (adopt_fd >= 0) close(adopt_fd);
+        err_set(e, 8, 0, 0, "out of memory");
+        return -1;
+    }
     s->fd = -1;
     s->refs = 1;
     s->verify = (int)verify;
@@ -803,6 +815,16 @@ int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* e, const char* host,
     mbedtls_x509_crt_init(&s->own_chain);
     mbedtls_pk_init(&s->own_key);
     s->has_own_roots = 1;
+    if (adopt_fd >= 0) {
+        s->fd = adopt_fd;
+        s->adopted = 1;
+        s->timeout_ms = io_timeout_ms;
+        fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
+        fcntl(s->fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        { int one = 1; setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    }
     s->target_is_ip = name_is_ip(name, s->target_ip, &s->target_ip_len);
 
     const mbedtls_x509_crt* ca = NULL;
@@ -823,48 +845,51 @@ int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* e, const char* host,
         }
     }
 
-    char port_str[16];
-    snprintf(port_str, sizeof port_str, "%lld", (long long)port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        err_set(e, 1, 0, 0, NULL);
-        goto fail;
-    }
-    /* Each address gets a try under the one deadline; the error of the last one is the answer. */
-    int cerr = 0;
-    for (struct addrinfo* ai = res; ai != NULL; ai = ai->ai_next) {
-        s->fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s->fd < 0) { cerr = errno; continue; }
-        fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
-        fcntl(s->fd, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-        { int one = 1; setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
-#endif
-        int cr = connect(s->fd, ai->ai_addr, ai->ai_addrlen);
-        cerr = cr < 0 ? errno : 0;
-        if (cr < 0 && cerr == EINPROGRESS) {
-            int w = wait_fd(s->fd, 1, deadline);
-            if (w == 0) {
-                freeaddrinfo(res);
-                err_set(e, 3, 0, 0, "TCP connect to %s:%lld did not finish in %lld ms", host, (long long)port, (long long)timeout_ms);
-                goto fail;
-            }
-            int soerr = 0;
-            socklen_t sl = sizeof soerr;
-            getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-            cerr = w < 0 ? errno : soerr;
+    if (adopt_fd < 0) {
+        char port_str[16];
+        snprintf(port_str, sizeof port_str, "%lld", (long long)port);
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
+            err_set(e, 1, 0, 0, NULL);
+            goto fail;
         }
-        if (cerr == 0) break;
-        close(s->fd);
-        s->fd = -1;
-    }
-    freeaddrinfo(res);
-    if (cerr != 0 || s->fd < 0) {
-        open_fail_errno(e, -1, cerr != 0 ? cerr : EIO, host, port, timeout_ms);
-        goto fail;
+        /* Each address gets a try under the one deadline; the error of the last one is the answer. */
+        int cerr = 0;
+        for (struct addrinfo* ai = res; ai != NULL; ai = ai->ai_next) {
+            s->fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s->fd < 0) { cerr = errno; continue; }
+            fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
+            fcntl(s->fd, F_SETFD, FD_CLOEXEC);
+    #ifdef SO_NOSIGPIPE
+            { int one = 1; setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+    #endif
+            int cr = connect(s->fd, ai->ai_addr, ai->ai_addrlen);
+            cerr = cr < 0 ? errno : 0;
+            if (cr < 0 && cerr == EINPROGRESS) {
+                int w = wait_fd(s->fd, 1, deadline);
+                if (w == 0) {
+                    freeaddrinfo(res);
+                    err_set(e, 3, 0, 0, "TCP connect to %s:%lld did not finish in %lld ms", host, (long long)port, (long long)timeout_ms);
+                    goto fail;
+                }
+                int soerr = 0;
+                socklen_t sl = sizeof soerr;
+                getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                cerr = w < 0 ? errno : soerr;
+            }
+            if (cerr == 0) break;
+            close(s->fd);
+            s->fd = -1;
+        }
+        freeaddrinfo(res);
+        if (cerr != 0 || s->fd < 0) {
+            open_fail_errno(e, -1, cerr != 0 ? cerr : EIO, host, port, timeout_ms);
+            goto fail;
+        }
+
     }
 
     int rc = mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
@@ -937,6 +962,28 @@ int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* e, const char* host,
 fail:
     session_free(s);
     return -1;
+}
+
+int64_t blink_tls_open(blink_tls_slot* slot, blink_tls_err* e, const char* host, int64_t port, const char* name,
+                       int64_t verify, const char* alpn, const char* roots_pem, int64_t roots_len,
+                       const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len, int64_t timeout_ms) {
+    return open_session(slot, e, host, port, name, verify, alpn, roots_pem, roots_len, cert_pem, cert_len, key_pem, key_len,
+                        timeout_ms, -1, 0);
+}
+
+int64_t blink_tls_upgrade(blink_tls_slot* slot, blink_tls_err* e, int64_t fd, const char* host,
+                          int64_t verify, const char* alpn, const char* roots_pem, int64_t roots_len,
+                          const char* cert_pem, int64_t cert_len, const char* key_pem, int64_t key_len,
+                          int64_t timeout_ms, int64_t io_timeout_ms) {
+    int64_t port = 0;
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    if (getpeername((int)fd, (struct sockaddr*)&peer, &pl) == 0) {
+        if (peer.ss_family == AF_INET) port = ntohs(((struct sockaddr_in*)&peer)->sin_port);
+        else if (peer.ss_family == AF_INET6) port = ntohs(((struct sockaddr_in6*)&peer)->sin6_port);
+    }
+    return open_session(slot, e, host, port, host, verify, alpn, roots_pem, roots_len, cert_pem, cert_len, key_pem, key_len,
+                        timeout_ms, (int)fd, io_timeout_ms);
 }
 
 static int64_t op_closed(blink_tls_err* e) {

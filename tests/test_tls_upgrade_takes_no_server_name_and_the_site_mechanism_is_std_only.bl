@@ -1,0 +1,89 @@
+// tls_upgrade has one keyword parameter, opts: the server name is the host (sections/04_effects.md
+// §4.4.6). The compiler fills the call-site text of its std-only hidden parameter, and that
+// parameter is neither a label a caller can write nor syntax outside lib/std.
+
+import compile_test_helpers.{check_via_cli, scratch_root, stage_fixture}
+import std.process
+import std.fs
+
+let HEAD = "import std.net.\{tcp_connect, tls_upgrade, TlsOptions}\nfn main() ! Net.Connect \{\n    let t = tcp_connect(\"h\", 1).unwrap()\n"
+
+fn errors(out: Str) -> List[Str] {
+    out.split("\n").filter(fn(l) { l.contains("\"severity\":\"error\"") })
+}
+
+test "a server_name label on tls_upgrade is InvalidKeywordArg" {
+    let e = errors(check_via_cli("{HEAD}    let _r = tls_upgrade(t, \"h\", server_name: Some(\"x\"))\n}\n", "tls_up_server_name"))
+    assert_eq(e.len(), 1)
+    let r = e.get(0).unwrap()
+    assert(r.contains("\"name\":\"InvalidKeywordArg\",\"code\":\"E0511\""), r)
+    assert(r.contains("`server_name` names no keyword parameter of `tls_upgrade`"), r)
+}
+
+test "a label that names the hidden call-site parameter is refused and the help does not list it" {
+    let e = errors(check_via_cli("{HEAD}    let _r = tls_upgrade(t, \"h\", site: \"x\")\n}\n", "tls_up_site_label"))
+    assert_eq(e.len(), 1)
+    let r = e.get(0).unwrap()
+    assert(r.contains("\"name\":\"InvalidKeywordArg\",\"code\":\"E0511\""), r)
+    assert(r.contains("`site` names no keyword parameter of `tls_upgrade`"), r)
+    assert(r.contains("keyword parameters of `tls_upgrade` are `opts`"), r)
+}
+
+test "call_site outside lib/std is an undefined function" {
+    let e = errors(check_via_cli("fn here() -> Str \{ call_site() }\nfn main() \{ let _a = here() }\n", "call_site_in_user_code"))
+    assert(e.len() >= 1)
+    assert(e.get(0).unwrap().contains("\"name\":\"UndefinedFunction\""), e.get(0).unwrap())
+}
+
+test "call_site as a keyword default outside lib/std is not a const expression" {
+    let e = errors(check_via_cli("fn with_site(*, site: Str = call_site()) -> Str \{ site }\nfn main() \{ let _a = with_site() }\n", "call_site_default_in_user_code"))
+    assert(e.len() >= 1)
+    let all = e.join(" ")
+    assert(all.contains("NonConstParamDefault"), all)
+}
+
+test "a user fn named call_site is an ordinary function" {
+    let out = check_via_cli("fn call_site() -> Str \{ \"mine\" }\nfn main() \{ let _a = call_site() }\n", "user_fn_named_call_site")
+    assert_eq(errors(out).len(), 0)
+}
+
+test "a third positional argument after opts is UnlabeledKeywordArg and names one keyword parameter, not the hidden one" {
+    let e = errors(check_via_cli("{HEAD}    let _r = tls_upgrade(t, \"h\", TlsOptions \{})\n}\n", "tls_up_extra_positional"))
+    assert_eq(e.len(), 1)
+    let r = e.get(0).unwrap()
+    assert(r.contains("\"name\":\"UnlabeledKeywordArg\""), r)
+    assert(r.contains("`opts` of `tls_upgrade` is a keyword parameter and takes its argument by label"), r)
+    assert(!r.contains("site"), r)
+}
+
+test "a server_name label on tls_upgrade gives the help of the spec" {
+    let e = errors(check_via_cli("{HEAD}    let _r = tls_upgrade(t, \"db.internal\", server_name: Some(\"db.example.com\"))\n}\n", "tls_up_server_name_help"))
+    assert_eq(e.len(), 1)
+    let r = e.get(0).unwrap()
+    assert(r.contains("the second argument of `tls_upgrade` is the server name: `tls_upgrade(tcp, \\\"db.example.com\\\")`"), r)
+}
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    "{r.out}{r.err_out}"
+}
+
+test "call_site in the body of a lib/std fn is refused and as a keyword default is accepted" {
+    let root = "{scratch_root()}/call_site_std_root"
+    let _ = sh("rm -rf {root} && mkdir -p {root}/lib/std")
+    fs.write("{root}/lib/std/callsite_probe.bl", "pub fn bad() -> Str \{\n    call_site()\n}\n\npub fn good(*, site: Str = call_site()) -> Str \{\n    site\n}\n").unwrap()
+    fs.write("{root}/main.bl", "import std.callsite_probe\n\nfn main() \{\n    let _a = callsite_probe.bad()\n    let _b = callsite_probe.good()\n}\n").unwrap()
+    let out = sh("BLINK_ROOT={root} build/blink check {root}/main.bl --format json")
+    let _ = sh("rm -rf {root}")
+    let e = errors(out)
+    assert_eq(e.len(), 1)
+    assert(e.get(0).unwrap().contains("callsite_probe.bl"), out)
+    assert(e.get(0).unwrap().contains("call_site"), out)
+}
+
+test "tls_upgrade named as a value has the type of its written signature and no site parameter" {
+    let ok = "import std.net.\{TcpStream, TlsStream, NetError, TlsOptions, tls_upgrade}\nfn main() ! Net.Connect \{\n    let _f: fn(TcpStream, Str, TlsOptions) -> Result[TlsStream, NetError] ! Net.Connect = tls_upgrade\n}\n"
+    assert_eq(errors(check_via_cli(ok, "tls_up_value_type")).len(), 0)
+    let bad = "import std.net.\{TcpStream, TlsStream, NetError, TlsOptions, tls_upgrade}\nfn main() ! Net.Connect \{\n    let _f: fn(TcpStream, Str, TlsOptions, Str) -> Result[TlsStream, NetError] ! Net.Connect = tls_upgrade\n}\n"
+    assert(errors(check_via_cli(bad, "tls_up_value_type_with_site")).len() >= 1)
+}
