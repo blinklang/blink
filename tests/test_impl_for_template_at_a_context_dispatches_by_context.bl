@@ -1,0 +1,198 @@
+// `impl Trait for Template[C]` at a concrete context checks, builds and answers by the
+// context: an effect from this file, a type, or an effect from std.db. A name that is no
+// type still gives UnknownType, and two impls at one context still overlap.
+
+import compile_test_helpers.{check_via_cli}
+import std.process.{ProcessResult}
+import std.db.{DB, DB as Store}
+
+effect Alpha { }
+effect Beta { }
+type Gamma {}
+type Delta {}
+
+trait Kind { fn kind(self) -> Str }
+
+impl Kind for Template[Alpha] { fn kind(self) -> Str { "alpha" } }
+impl Kind for Template[Beta] { fn kind(self) -> Str { "beta" } }
+impl Kind for Template[Gamma] { fn kind(self) -> Str { "gamma" } }
+impl Kind for Template[Delta] { fn kind(self) -> Str { "delta" } }
+impl Kind for Template[DB] { fn kind(self) -> Str { "db" } }
+
+fn kind_alpha(t: Template[Alpha]) -> Str { t.kind() }
+fn kind_beta(t: Template[Beta]) -> Str { t.kind() }
+fn kind_gamma(t: Template[Gamma]) -> Str { t.kind() }
+fn kind_delta(t: Template[Delta]) -> Str { t.kind() }
+fn kind_db(t: Template[DB]) -> Str { t.kind() }
+
+trait Conv[T] { fn conv(self) -> T }
+impl Conv[Int] for Template[Alpha] { fn conv(self) -> Int { 1 } }
+impl Conv[Str] for Template[Alpha] { fn conv(self) -> Str { "one" } }
+impl Conv[Str] for Template[Beta] { fn conv(self) -> Str { "beta" } }
+
+fn conv_beta(t: Template[Beta]) -> Str { t.conv() }
+
+type GAlias = Gamma
+type GTemplate = Template[Gamma]
+
+fn kind_store(t: Template[Store]) -> Str { t.kind() }
+fn kind_alias(t: Template[GAlias]) -> Str { t.kind() }
+fn kind_template_alias(t: GTemplate) -> Str { t.kind() }
+
+trait Dk {
+    fn tag(self) -> Str
+    fn twice(self) -> Str { "{self.tag()}{self.tag()}" }
+    fn over(self) -> Str { "default" }
+}
+impl Dk for Template[Alpha] {
+    fn tag(self) -> Str { "a" }
+}
+impl Dk for Template[Beta] {
+    fn tag(self) -> Str { "b" }
+    fn over(self) -> Str { "own" }
+}
+
+fn twice_alpha(t: Template[Alpha]) -> Str { t.twice() }
+fn twice_beta(t: Template[Beta]) -> Str { t.twice() }
+fn twice_qualified(t: Template[Beta]) -> Str { Dk.twice(t) }
+fn twice_bound[T: Dk](t: T) -> Str { t.twice() }
+fn bound_alpha(t: Template[Alpha]) -> Str { twice_bound(t) }
+fn bound_beta(t: Template[Beta]) -> Str { twice_bound(t) }
+fn over_alpha(t: Template[Alpha]) -> Str { t.over() }
+fn over_beta(t: Template[Beta]) -> Str { t.over() }
+
+fn conv_int[T: Conv[Int]](t: T) -> Int { t.conv() }
+fn conv_str[T: Conv[Str]](t: T) -> Str { t.conv() }
+fn conv_alpha_int(t: Template[Alpha]) -> Int { conv_int(t) }
+fn conv_alpha_str(t: Template[Alpha]) -> Str { conv_str(t) }
+
+let LEAK_SRC = "effect Alpha \{ }\ntrait K1 \{ fn kind(self) -> Str }\ntrait K2 \{ fn kind(self) -> Str }\ntrait Ar \{ fn ar(self, n: Int) -> Str }\nimpl K1 for Template[Alpha] \{ fn kind(self) -> Str \{ \"1\" } }\nimpl K2 for Template[Alpha] \{ fn kind(self) -> Str \{ \"2\" } }\nimpl Ar for Template[Alpha] \{ fn ar(self, n: Int) -> Str \{ \"\{n}\" } }\nfn a(t: Template[Alpha]) -> Str \{ t.kind() }\nfn b(t: Template[Alpha]) -> Str \{ t.ar(\"no\") }\nfn c(t: Template[Alpha]) -> Str \{ t.ar() }\nfn main() \{ }\n"
+
+let ONLY_ALPHA = "effect Alpha \{ }\neffect Beta \{ }\ntrait Kind \{ fn kind(self) -> Str }\nimpl Kind for Template[Alpha] \{ fn kind(self) -> Str \{ \"alpha\" } }\n"
+
+let MISS_SRC = "{ONLY_ALPHA}fn b(t: Template[Beta]) -> Str \{ t.kind() }\nfn main() \{ }\n"
+
+let MISS_QUALIFIED_SRC = "{ONLY_ALPHA}fn b(t: Template[Beta]) -> Str \{ Kind.kind(t) }\nfn main() \{ }\n"
+
+let OTHER_TRAIT_SRC = "effect Alpha \{ }\neffect Beta \{ }\ntrait K1 \{ fn kind(self) -> Str }\ntrait K2 \{ fn kind(self) -> Str }\nimpl K1 for Template[Alpha] \{ fn kind(self) -> Str \{ \"k1\" } }\nimpl K2 for Template[Beta] \{ fn kind(self) -> Str \{ \"k2\" } }\nfn a(t: Template[Alpha]) -> Str \{ t.kind() }\nfn q(t: Template[Alpha]) -> Str \{ K2.kind(t) }\nfn main() \{ }\n"
+
+let UNKNOWN_SRC = "trait Kind \{ fn kind(self) -> Str }\nimpl Kind for Template[Nope] \{ fn kind(self) -> Str \{ \"x\" } }\nfn main() \{ }\n"
+
+let OVERLAP_SRC = "effect Alpha \{ }\ntrait Kind \{ fn kind(self) -> Str }\nimpl Kind for Template[Alpha] \{ fn kind(self) -> Str \{ \"a\" } }\nimpl Kind for Template[Alpha] \{ fn kind(self) -> Str \{ \"b\" } }\nfn main() \{ }\n"
+
+let BINDER_SRC = "trait K \{ fn kind(self) -> Str }\nimpl[C] K for Template[C] \{ fn kind(self) -> Str \{ \"any\" } }\nfn main() \{ }\n"
+
+let HANDLER_SRC = "fn f[C](h: Handler[C]) -> Int \{ 1 }\nfn main() \{ }\n"
+
+let SUB_EFFECT_SRC = "effect Rd \{ effect Read \{ fn r() -> Int } }\ntrait Kind \{ fn kind(self) -> Str }\nimpl Kind for Template[Rd.Read] \{ fn kind(self) -> Str \{ \"x\" } }\nfn main() \{ }\n"
+
+test "an impl at an effect context answers by the receiver's context" {
+    let n = 1
+    assert_eq(kind_alpha("a {n}"), "alpha")
+    assert_eq(kind_beta("b {n}"), "beta")
+    assert_eq(kind_db("c {n}"), "db")
+}
+
+test "an impl at a type context answers by the receiver's context" {
+    let n = 1
+    assert_eq(kind_gamma("a {n}"), "gamma")
+    assert_eq(kind_delta("b {n}"), "delta")
+}
+
+test "a name that is no type or effect is still UnknownType" {
+    let out = check_via_cli(UNKNOWN_SRC, "tmpl_impl_unknown_{env.pid()}")
+    assert(out.contains("UnknownType"), out)
+}
+
+test "two impls of one trait at one template context still overlap" {
+    let out = check_via_cli(OVERLAP_SRC, "tmpl_impl_overlap_{env.pid()}")
+    assert(out.contains("OverlappingImpls"), out)
+}
+
+test "an impl at a sub-effect context is still refused" {
+    let out = check_via_cli(SUB_EFFECT_SRC, "tmpl_impl_sub_effect_{env.pid()}")
+    assert(out.contains("SubEffectAsType"), out)
+}
+
+test "an impl over a template with a bound context stays PolyImplUnsupported" {
+    let out = check_via_cli(BINDER_SRC, "tmpl_impl_binder_{env.pid()}")
+    assert(out.contains("PolyImplUnsupported"), out)
+}
+
+test "a generic Handler context stays UnknownEffect" {
+    let out = check_via_cli(HANDLER_SRC, "tmpl_impl_handler_{env.pid()}")
+    assert(out.contains("UnknownEffect"), out)
+}
+
+test "a template with no impl at its context is UnresolvedMethod, not another context's impl" {
+    let out = check_via_cli(MISS_SRC, "tmpl_impl_miss_{env.pid()}")
+    assert(out.contains("UnresolvedMethod"), out)
+    assert(!out.contains("\"severity\":\"ice\""), out)
+}
+
+test "the trait-qualified call at a context with no impl is refused by check" {
+    let out = check_via_cli(MISS_QUALIFIED_SRC, "tmpl_impl_miss_q_{env.pid()}")
+    assert(out.contains("UnresolvedMethod"), out)
+    assert(!out.contains("CodegenStageNotBuilt"), out)
+}
+
+test "two traits at two contexts are no ambiguity, and the other trait's call is refused" {
+    let out = check_via_cli(OTHER_TRAIT_SRC, "tmpl_impl_two_traits_{env.pid()}")
+    assert(!out.contains("AmbiguousMethodCall"), out)
+    assert(out.contains("UnresolvedMethod"), out)
+    assert_eq(out.split("UnresolvedMethod").len(), 2)
+}
+
+test "trait arguments tell impls at one context apart" {
+    assert_eq(conv_beta("b {1}"), "beta")
+}
+
+fn run_fixture(name: Str) -> ProcessResult ! Process.Spawn {
+    process.run("build/blink", ["run", "tests/zz_template_impl_context/src/{name}.bl"]).unwrap()
+}
+
+test "an effect from an imported user module is a context an impl serves" {
+    let r = run_fixture("main_impl_at_module_effect")
+    assert(r.success(), r.err_out)
+    assert_eq(r.out, "log local\n")
+}
+
+test "an effect context is the same context under an import alias" {
+    let n = 1
+    assert_eq(kind_store("a {n}"), "db")
+}
+
+test "a type context is the same context under a type alias" {
+    let n = 1
+    assert_eq(kind_alias("a {n}"), "gamma")
+    assert_eq(kind_template_alias("b {n}"), "gamma")
+}
+
+test "a default method of a trait runs once per context, over that context's own method" {
+    let n = 1
+    assert_eq(twice_alpha("a {n}"), "aa")
+    assert_eq(twice_beta("b {n}"), "bb")
+    assert_eq(twice_qualified("b {n}"), "bb")
+    assert_eq(bound_alpha("a {n}"), "aa")
+    assert_eq(bound_beta("b {n}"), "bb")
+}
+
+test "a context impl may override a default method, and another leaves it" {
+    let n = 1
+    assert_eq(over_alpha("a {n}"), "default")
+    assert_eq(over_beta("b {n}"), "own")
+}
+
+test "a bound with trait arguments picks among impls at one context" {
+    let n = 1
+    assert_eq(conv_alpha_int("a {n}"), 1)
+    assert_eq(conv_alpha_str("a {n}"), "one")
+}
+
+test "an error about a template receiver names it as Template[Alpha]" {
+    let out = check_via_cli(LEAK_SRC, "tmpl_impl_leak_{env.pid()}")
+    assert(out.contains("AmbiguousMethodCall"), out)
+    assert(out.contains("Template[Alpha]"), out)
+    assert(out.contains("`Template[Alpha].ar`"), out)
+    assert(!out.contains("#"), out)
+}

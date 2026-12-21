@@ -512,6 +512,7 @@ type MethodTraitRow {
     recv: Str
     method: Str
     trait_key: Str
+    im: Int
 }
 let mut fnsig_decls: DeclSigs = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map(), scoped: Map() }
 let mut fnsig_param_list: List[Int] = []
@@ -597,12 +598,30 @@ fn tc_display_impls_for(tid: Int) -> List[Int] {
 // through to TYPE_UNKNOWN.
 let mut tc_poly_list_impl_node: Map[Int, Int] = Map()
 
+// The context tid of a Template receiver, or -1 for any other receiver or a context not yet
+// known; an impl at a context serves a receiver of that context only.
+fn tc_recv_context(tid: Int) -> Int {
+    let r = tc_resolve(tid)
+    if tc_tid_kind(r) != TyKind.Template || tc_tid_child_count(r) != 1 { return -1 }
+    let c = tc_resolve(tc_tid_child(r, 0))
+    if tc_tid_kind(c) == TyKind.Typevar { return -1 }
+    c
+}
+
+// An impl at a Template context serves a receiver of that context only; any other impl, and a
+// receiver of no known context, match.
+fn tc_impl_serves_context(im: Int, ctx: Int) -> Bool ! State {
+    if ctx < 0 || im < 0 { return true }
+    let ic = tc_impl_template_context(im)
+    ic < 0 || tc_tid_same_type(ic, ctx)
+}
+
 // Records that the impl of `trait_name` on `tname` gives it `method`. A Display impl files the
 // sealed `display()` too, so a foreign trait's `display` counts as a second owner.
-fn tc_record_method_trait(tname: Str, method: Str, trait_name: Str) ! State {
+fn tc_record_method_trait(tname: Str, method: Str, trait_name: Str, im: Int) ! State {
     let rk = tc_impl_recv_key(tname)
     let mut rows = fnsig_decls.methods.get(rk) ?? []
-    rows.push(MethodTraitRow { recv: tname, method: method, trait_key: trait_name })
+    rows.push(MethodTraitRow { recv: tname, method: method, trait_key: trait_name, im: im })
     fnsig_decls.methods.insert(rk, rows)
 }
 
@@ -610,11 +629,11 @@ fn tc_record_method_trait(tname: Str, method: Str, trait_name: Str) ! State {
 // trait can give one type a method through several impls, so a trait shows once per impl.
 // Rows under -1 belong to receivers that are neither a declared nor a compiler-known type,
 // so they match by spelling.
-fn tc_mt_traits(tname: Str, method: Str) -> List[Str] ! State {
+fn tc_mt_traits(tname: Str, method: Str, ctx: Int) -> List[Str] ! State {
     let rk = tc_impl_recv_key(tname)
     let mut out: List[Str] = []
     for row in fnsig_decls.methods.get(rk) ?? [] {
-        if row.method == method && (rk != -1 || row.recv == tname) { out.push(row.trait_key) }
+        if row.method == method && (rk != -1 || row.recv == tname) && tc_impl_serves_context(row.im, ctx) { out.push(row.trait_key) }
     }
     out
 }
@@ -622,9 +641,9 @@ fn tc_mt_traits(tname: Str, method: Str) -> List[Str] ! State {
 // The rows of tc_mt_traits whose trait the module being checked can name, and the rows with no
 // trait key (a derived method). Another module's private trait gives no method here, so it
 // takes no part in a count, a pick or an ambiguity.
-fn tc_mt_visible_traits(tname: Str, method: Str) -> List[Str] ! State {
+fn tc_mt_visible_traits(tname: Str, method: Str, ctx: Int) -> List[Str] ! State {
     let mut out: List[Str] = []
-    for key in tc_mt_traits(tname, method) {
+    for key in tc_mt_traits(tname, method, ctx) {
         if tc_trait_key_visible_here(key) { out.push(key) }
     }
     out
@@ -646,18 +665,21 @@ fn tc_mt_join(traits: List[Str]) -> Str {
 
 // How many DIFFERENT traits declare `method` for `tname`. >=2 is ambiguity; several impls
 // of one trait are not.
-fn tc_method_distinct_trait_count(tname: Str, method: Str) -> Int ! State {
-    tc_mt_distinct(tc_mt_visible_traits(tname, method)).len()
+fn tc_method_distinct_trait_count(tname: Str, method: Str, ctx: Int) -> Int ! State {
+    tc_mt_distinct(tc_mt_visible_traits(tname, method, ctx)).len()
 }
 
-fn tc_method_distinct_trait_names(tname: Str, method: Str) -> Str ! State {
-    tc_mt_join(tc_mt_distinct(tc_mt_visible_traits(tname, method)))
+fn tc_method_distinct_trait_names(tname: Str, method: Str, ctx: Int) -> Str ! State {
+    tc_mt_join(tc_mt_distinct(tc_mt_visible_traits(tname, method, ctx)))
 }
 
 // Count of distinct traits defining `method` for `tname` (the synthesized
 // sealed Display.display() is folded in at record time). >=2 ⇒ ambiguous.
-fn tc_method_trait_count(tname: Str, method: Str) -> Int ! State {
-    tc_mt_visible_traits(tname, method).len()
+fn tc_method_trait_count(tname: Str, method: Str, ctx: Int) -> Int ! State {
+    let traits = tc_mt_visible_traits(tname, method, ctx)
+    // Impls of one trait at different Template contexts are one trait, not an ambiguity.
+    if tname == "Template" { return tc_mt_distinct(traits).len() }
+    traits.len()
 }
 
 // The name a user `impl Trait for <builtin>` header writes for a builtin receiver — "Str",
@@ -678,8 +700,10 @@ fn tc_builtin_receiver_name(tid: Int) -> Str {
     ""
 }
 
-fn tc_method_trait_names(tname: Str, method: Str) -> Str ! State {
-    tc_mt_join(tc_mt_visible_traits(tname, method))
+fn tc_method_trait_names(tname: Str, method: Str, ctx: Int) -> Str ! State {
+    let traits = tc_mt_visible_traits(tname, method, ctx)
+    if tname == "Template" { return tc_mt_join(tc_mt_distinct(traits)) }
+    tc_mt_join(traits)
 }
 
 // The traits of a " and "-joined list that the module being checked can name. Another module's
@@ -715,7 +739,7 @@ fn tc_module_is_unnamed_entry(m: Str) -> Bool ! State {
 // Whether an impl of `tr` written for `tname` records `method`. Matched by whole name, so a
 // trait `MyEq` with an `eq` method is not taken for `Eq`.
 fn tc_type_writes_trait_method(tname: Str, method: Str, tr: Str) -> Bool {
-    tc_mt_join(tc_mt_traits(tname, method)).split(" and ").contains(tr)
+    tc_mt_join(tc_mt_traits(tname, method, -1)).split(" and ").contains(tr)
 }
 
 // The sealed built-in List HOF surface (sections/03c_protocols.md:38,
@@ -808,10 +832,13 @@ fn tc_mangle_impl_fnsig(impl_type: Str, trait_key: Str, mname: Str, im: Int) -> 
 // single method. A From or TryFrom impl never answers here, since a conversion picks its impl
 // by the source on every path. Overlapping impls of a trait with no arguments are an error
 // reported elsewhere; the last one that declares the method answers, as its body is checked.
-fn tc_impl_sig(impl_type: Str, trait_key: Str, mname: Str) -> Int ! State {
+fn tc_impl_sig(impl_type: Str, trait_key: Str, mname: Str, ctx: Int) -> Int ! State {
     if tc_is_conversion_trait(trait_key) { return -1 }
     let tr = tc_trait_node_idx.get(trait_key) ?? -1
-    let ims = (fnsig_decls.impls.get(tc_impl_recv_key(impl_type)) ?? Map()).get(tr) ?? []
+    let mut ims: List[Int] = []
+    for im in (fnsig_decls.impls.get(tc_impl_recv_key(impl_type)) ?? Map()).get(tr) ?? [] {
+        if tc_impl_serves_context(im, ctx) { ims.push(im) }
+    }
     if ims.len() == 0 { return -1 }
     if (tc_trait_args.impl_args.get(ims.get(0).unwrap()) ?? []).len() > 0 {
         if ims.len() != 1 { return -1 }
@@ -2087,7 +2114,7 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     // (a) ALL trait-impl methods. Trait-impl methods register by their impl, not by a name,
     //     so consult the method→traits index; a method the compiler made
     //     for a value of the type still counts. A free fn spelled `{T}_{m}` does not (§2.12.3).
-    if tc_method_trait_count(tname, method) >= 1 { return 1 }
+    if tc_method_trait_count(tname, method, -1) >= 1 { return 1 }
     if tc_made_receiver_sig_named(tname, method).is_some() || tc_home_receiver_sig(tname, method) != -1 { return 1 }
     // (c) @derive-generated methods — query the annotation via the decl node.
     //     tc_type_decl_nodes covers BOTH structs (850) and enums (902).
@@ -11630,7 +11657,7 @@ fn tc_receiver_method_sig(call: Int) -> Int {
         let rk = tc_tid_kind(r)
         let tname = if rk == TyKind.Struct || rk == TyKind.Enum { ty_pool.get(r).unwrap().name } else { tc_builtin_receiver_name(r) }
         if tname == "" { return -1 }
-        return tc_impl_sig(tname, tc_trait_ref_key(node_name(obj), nr_current_module), node_method(call))
+        return tc_impl_sig(tname, tc_trait_ref_key(node_name(obj), nr_current_module), node_method(call), tc_recv_context(r))
     }
     let mut t = tc_lookup_node_tid(obj)
     if t < 0 && node_kind(obj) == NodeKind.Ident { t = nr_get_type(node_name(obj)) }
@@ -11647,9 +11674,9 @@ fn tc_receiver_method_sig(call: Int) -> Int {
 // trait's impl, else the one the compiler made for a value of the type. -1 when there is none or two
 // traits declare it (§3c rule 3). Method syntax never reaches a free fn (§2.12.3).
 fn tc_type_method_sig(tname: Str, method: Str) -> Int {
-    if tc_method_trait_count(tname, method) >= 2 { return -1 }
-    let sole_trait = tc_method_trait_names(tname, method)
-    if sole_trait != "" { return tc_impl_sig(tname, sole_trait, method) }
+    if tc_method_trait_count(tname, method, -1) >= 2 { return -1 }
+    let sole_trait = tc_method_trait_names(tname, method, -1)
+    if sole_trait != "" { return tc_impl_sig(tname, sole_trait, method, -1) }
     match tc_made_receiver_sig_named(tname, method) {
         Some(made) => made
         None => tc_home_receiver_sig(tname, method)
@@ -14639,7 +14666,7 @@ fn register_made_sig(td: Int, name: Str, params: List[Int], ret: Int, method: Bo
 // another module gives nothing here, so it does not).
 fn tc_made_sig(td: Int, name: Str) -> Int {
     let sig = tc_made_sig_registered(td, name)
-    if sig == -1 || tc_method_trait_count(tc_nominal_type_name(td), name) > 0 { return -1 }
+    if sig == -1 || tc_method_trait_count(tc_nominal_type_name(td), name, -1) > 0 { return -1 }
     sig
 }
 
@@ -27326,7 +27353,9 @@ fn check_impl_type_arg_names(args_sl: Int, binders_sl: Int, trait_name: Str, whe
         let arg_name = node_name(sublist_get(args_sl, i))
         let unbound = impl_binder_declared(binders_sl, arg_name) == 0
         let reserved = if unbound { tc_report_reserved_unbuilt(arg_name, im) } else { 0 }
-        if reserved == 0 && arg_name != "" && unbound && is_known_type(arg_name) == 0 && is_trait_name(arg_name) == 0 {
+        // An effect name denotes a type (§3b.5), so it may be a receiver argument.
+        let names_effect = reserved == 0 && arg_name != "" && unbound && is_known_type(arg_name) == 0 && is_trait_name(arg_name) == 0 && tc_effect_context_type(arg_name, im) != -1
+        if reserved == 0 && arg_name != "" && unbound && is_known_type(arg_name) == 0 && is_trait_name(arg_name) == 0 && !names_effect {
             let before = diag_entry_count()
             if where == "receiver" {
                 diag_error_at("UnknownType", UNKNOWN_TYPE, "unknown type `{arg_name}` in receiver of impl `{trait_name}`", im, "receiver type arguments must be concrete types or names declared in `impl[...]` binders")
@@ -28581,7 +28610,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
                 while j < sublist_length(methods_sl) {
                     let m = sublist_get(methods_sl, j)
                     let orig_name = node_name(m)
-                    tc_record_method_trait(impl_type, orig_name, trait_id)
+                    tc_record_method_trait(impl_type, orig_name, trait_id, im)
                     tc_method_block.insert(m, im)
                     let _ = build_fn_sig(m, tc_mangle_impl_fnsig(impl_type, trait_id, orig_name, im))
                     j = j + 1
@@ -38652,6 +38681,7 @@ fn tc_impl_fits_receiver(im: Int, recv: Int, want: List[Int]) -> Bool {
     } else if impl_recv < 0 || type_kind(tc_resolve(impl_recv)) != type_kind(tc_resolve(recv)) {
         return false
     }
+    if !tc_impl_context_answers(im, recv) { return false }
     want.len() == 0 || tc_impl_takes_trait_args(im, recv, want)
 }
 
@@ -38706,7 +38736,20 @@ pub fn tc_impl_answers_call(im: Int, recv_tid: Int, call_trait: Option[Str], wan
     let builtin = tc_builtin_owner_name(recv_tid)
     if want < 0 && builtin == "" { return false }
     if !tc_impl_answers_for(im, want, builtin) { return false }
+    if !tc_impl_context_answers(im, recv_tid) { return false }
     tc_impl_takes_trait_args(im, recv_tid, want_args)
+}
+
+// An impl for Template[C] answers for a template of that one context. Two impls of a trait
+// for two contexts share the receiver's name, so the context tells them apart.
+fn tc_impl_context_answers(im: Int, recv_tid: Int) -> Bool ! State {
+    let ctx = tc_impl_template_context(im)
+    if ctx < 0 { return true }
+    let r = tc_resolve(recv_tid)
+    if tc_tid_kind(r) != TyKind.Template || tc_tid_child_count(r) != 1 { return false }
+    let rc = tc_resolve(tc_tid_child(r, 0))
+    if tc_tid_kind(rc) == TyKind.Typevar { return false }
+    tc_unify(rc, ctx) != 0
 }
 
 // A receiver identifies the impls written over it in one of two ways. A struct or enum is
@@ -39814,8 +39857,8 @@ fn tc_assoc_fn_names(owner: Str) -> List[Str] ! State {
     for row in fnsig_decls.methods.get(rk) ?? [] {
         if (rk != -1 || row.recv == owner) && !seen.contains(row.method) {
             seen.push(row.method)
-            if tc_method_trait_count(owner, row.method) == 1 {
-                let sig = tc_impl_sig(owner, tc_method_trait_names(owner, row.method), row.method)
+            if tc_method_trait_count(owner, row.method, -1) == 1 {
+                let sig = tc_impl_sig(owner, tc_method_trait_names(owner, row.method, -1), row.method, -1)
                 let decl = if sig == -1 { -1 } else { fnsig_pool.get(sig).unwrap().decl }
                 if decl >= 0 && !tc_fn_decl_takes_self(decl) { out.push(row.method) }
             }
@@ -39910,7 +39953,7 @@ fn tc_report_unknown_member(node: Int, as_written: Str, head: StaticHead, member
         notes.push("`{member}` is a field of `{written}`; read it on a value, such as `{value}.{member}`")
     }
     let mut shown: List[Str] = []
-    if tc_method_trait_count(head.owner, member) == 0 {
+    if tc_method_trait_count(head.owner, member, -1) == 0 {
         // A user type can not implement a sealed trait, so naming one helps no one. A type that
         // has a std trait gets its sealed method with no impl writing it, so the note would be
         // false there.
@@ -40002,8 +40045,8 @@ fn tc_variant_owner_takes_want(o: VariantOwner, want: Int) -> Bool {
 fn tc_path_fn_sig(head: StaticHead, name: Str) -> Int {
     let own = tc_static_head_sig(head, name)
     if own != -1 { return own }
-    if tc_method_trait_count(head.owner, name) != 1 { return -1 }
-    tc_impl_sig(head.owner, tc_method_trait_names(head.owner, name), name)
+    if tc_method_trait_count(head.owner, name, -1) != 1 { return -1 }
+    tc_impl_sig(head.owner, tc_method_trait_names(head.owner, name, -1), name, -1)
 }
 
 // `qual.name` with no argument list, where `name` is a function in the `qual.` namespace
@@ -40164,7 +40207,7 @@ fn tc_type_path_impl_value(node: Int, obj_node: Int, head: StaticHead, head_type
     let trait_key = owners.keys.get(0).unwrap()
     trace.log("blink.tc.pathvalue", "`{qual}.{name}`: owner {head.owner}, trait `{trait_key}`")
     // A conversion impl keys its signature by the impl, since one target has several.
-    let sig = if !tc_is_conversion_trait(trait_key) { tc_impl_sig(head.owner, trait_key, name) } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
+    let sig = if !tc_is_conversion_trait(trait_key) { tc_impl_sig(head.owner, trait_key, name, -1) } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
     if sig == -1 { return None }
     let decl = fnsig_pool.get(sig).unwrap().decl
     if tc_fn_decl_takes_self(decl) { return None }
@@ -40195,13 +40238,13 @@ type PathNameOwners {
 }
 
 fn tc_path_name_owners(owner: Str, name: Str, on: Int) -> PathNameOwners {
-    let distinct = tc_method_distinct_trait_count(owner, name)
+    let distinct = tc_method_distinct_trait_count(owner, name, -1)
     if distinct == 0 { return PathNameOwners { keys: [], ims: [] } }
-    let names = tc_method_distinct_trait_names(owner, name)
+    let names = tc_method_distinct_trait_names(owner, name, -1)
     if distinct >= 2 { return PathNameOwners { keys: names.split(" and "), ims: [] } }
     // Only a trait with two impls on the type, or a conversion, which keys each impl apart,
     // asks which impls they are.
-    let asks = on != -1 && (tc_method_trait_count(owner, name) >= 2 || tc_is_conversion_trait(names))
+    let asks = on != -1 && (tc_method_trait_count(owner, name, -1) >= 2 || tc_is_conversion_trait(names))
     PathNameOwners { keys: [names], ims: if asks { tc_impls_of_trait_on(names, on, []) } else { [] } }
 }
 
@@ -40634,7 +40677,7 @@ fn tc_assoc_fn_fix_checks(node: Int, type_name: Str, self_tid: Int, trait_key: S
     let owners = tc_path_name_owners(head.owner, name, at)
     if owners.keys.len() != 1 || owners.keys.get(0).unwrap() != trait_key || owners.ims.len() >= 2 { return false }
     let sig = if !tc_is_conversion_trait(trait_key) {
-        if tc_method_trait_count(head.owner, name) != 1 { -1 } else { tc_impl_sig(head.owner, trait_key, name) }
+        if tc_method_trait_count(head.owner, name, -1) != 1 { -1 } else { tc_impl_sig(head.owner, trait_key, name, -1) }
     } else if owners.ims.len() == 1 { tc_conversion_method_sig(owners.ims.get(0).unwrap(), name) } else { -1 }
     if sig == -1 { return false }
     let decl = fnsig_pool.get(sig).unwrap().decl
@@ -40730,7 +40773,7 @@ fn tc_type_path_member_unknown(qual: Str, name: Str, node: Int) -> Bool {
     if qual == "Self" && head.owner == "Self" { return false }
     let owner = head.owner
     if tc_static_head_sig(head, name) != -1 || tc_static_method_named(qual, name) || tc_static_method_named(owner, name) { return false }
-    if tc_method_trait_count(owner, name) > 0 || tc_conversion_trait_of(name) != "" { return false }
+    if tc_method_trait_count(owner, name, -1) > 0 || tc_conversion_trait_of(name) != "" { return false }
     if tc_left_out_head_traits(qual, head, name).len() > 0 { return false }
     if tc_builtin_static_row(qual, head, name).is_some() { return false }
     match tc_qualifier_owner(qual) {
@@ -40770,7 +40813,7 @@ fn tc_type_path_names_member(qual: Str, head: StaticHead, name: Str) -> Bool {
     if sig != -1 && !tc_fnsig_takes_receiver(fnsig_pool.get(sig).unwrap()) { return true }
     if tc_conversion_trait_of(name) != "" { return true }
     if tc_builtin_static_row(qual, head, name).is_some() { return true }
-    let names = tc_method_distinct_trait_names(head.owner, name)
+    let names = tc_method_distinct_trait_names(head.owner, name, -1)
     if names != "" {
         for key in names.split(" and ") {
             let decl = tc_trait_method_decl(key, name)
@@ -40838,7 +40881,7 @@ fn tc_self_method_owners_of(subject: Int, owner: Str, name: Str) -> List[SelfMet
             }
         }
     }
-    let names = tc_method_distinct_trait_names(owner, name)
+    let names = tc_method_distinct_trait_names(owner, name, -1)
     if names != "" {
         for key in names.split(" and ") {
             let takes = tc_fn_decl_takes_self(tc_trait_method_decl(key, name))
@@ -41412,7 +41455,7 @@ fn tc_static_names(head: StaticHead) -> List[Str] {
         if tc_sig_on_type(fs, prefix, head.decl) && !tc_fnsig_takes_receiver(fs) {
             let own = if fs.decl >= 0 { node_name(fs.decl) } else { fs.name }
             let short = if own != fs.name { own } else { fs.name.byte_slice(prefix.byte_len(), fs.name.byte_len()) }
-            let reached = tc_static_head_sig(head, short) != -1 || tc_method_trait_count(head.owner, short) == 1
+            let reached = tc_static_head_sig(head, short) != -1 || tc_method_trait_count(head.owner, short, -1) == 1
             if reached && !out.contains(short) { out.push(short) }
         }
     }
@@ -46464,7 +46507,7 @@ fn tc_judge_late_std_method(node: Int, tid: Int, id: StdTraitMethod, self_offset
         if tc_type_writes_trait_method(tname, method, tr) {
             // The call reaches the impl's method, the declaration the typed path records.
             if self_offset == 1 {
-                let sig = tc_impl_sig(tname, tr, method)
+                let sig = tc_impl_sig(tname, tr, method, -1)
                 if sig != -1 { nr_note_call_decl(node, fnsig_pool.get(sig).unwrap().decl) }
             }
             return true
@@ -47177,7 +47220,7 @@ fn tc_left_out_traits(recv: Int, method: Str) -> List[Int] {
 // two impls of one trait count twice, and one entry per trait that is left out.
 fn tc_method_owners(recv: Int, tname: Str, method: Str) -> List[Str] {
     let mut owners: List[Str] = []
-    for key in tc_mt_traits(tname, method) {
+    for key in tc_mt_traits(tname, method, tc_recv_context(recv)) {
         if key != "" && tc_trait_names_visible_here(key) != "" { owners.push(key) }
     }
     for si in tc_left_out_traits(recv, method) { owners.push(tc_tmsig_pool.get(si).unwrap().trait_name) }
@@ -51388,9 +51431,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // TYPE_UNKNOWN — no path regresses. A sealed qualified call names the
         // sealed owner, so a user impl never answers it.
         if obj_k == TyKind.List && sealed_head.is_none() {
-            let sole_trait = tc_method_trait_names("List", method)
-            if sole_trait != "" && tc_method_trait_count("List", method) == 1 {
-                let sig = tc_call_view_sig(tc_impl_sig("List", sole_trait, method))
+            let sole_trait = tc_method_trait_names("List", method, -1)
+            if sole_trait != "" && tc_method_trait_count("List", method, -1) == 1 {
+                let sig = tc_call_view_sig(tc_impl_sig("List", sole_trait, method, -1))
                 if sig != -1 {
                     tc_check_method_impl_bounds(sig, obj_t, node)
                     let im = tc_poly_list_impl_node.get(fnsig_pool.get(sig).unwrap().decl) ?? -1
@@ -51997,25 +52040,27 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // method still wins over a same-named user impl.
         if obj_k != TyKind.Struct && obj_k != TyKind.Enum {
             let bname = tc_builtin_receiver_name(obj_t)
+            let bctx = tc_recv_context(obj_t)
+            let bshown = if bctx >= 0 { tc_type_str(obj_t) } else { bname }
             if bname != "" {
                 let body_obligation = tc_receiver_trait_body_obligation(node, obj_t, method, TraitCallForm.DottedCall, "")
                 if body_obligation != -1 { return body_obligation }
-                let btrait = tc_method_trait_names(bname, method)
-                let owners = tc_method_distinct_trait_names(bname, method)
+                let btrait = tc_method_trait_names(bname, method, bctx)
+                let owners = tc_method_distinct_trait_names(bname, method, bctx)
                 let left_out_amb = tc_left_out_ambiguity(node, obj_t, bname, method, args_sl, 1)
                 if left_out_amb != -1 { return left_out_amb }
                 if owners.contains(" and ") {
-                    diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous method call: `.{method}` is defined in multiple traits implemented by {bname} ({tc_traits_shown(owners)})", node, "use a qualified call to disambiguate, e.g. `Trait.{method}(receiver)`")
+                    diag_error_at("AmbiguousMethodCall", AMBIGUOUS_METHOD_CALL, "ambiguous method call: `.{method}` is defined in multiple traits implemented by {bshown} ({tc_traits_shown(owners)})", node, "use a qualified call to disambiguate, e.g. `Trait.{method}(receiver)`")
                     return tc_error_recovery_tid()
                 }
                 if btrait != "" {
-                    let bsig = tc_impl_sig(bname, btrait, method)
+                    let bsig = tc_impl_sig(bname, btrait, method, bctx)
                     if bsig != -1 {
                         tc_check_method_impl_bounds(bsig, obj_t, node)
                         let bview = tc_call_view_sig(bsig)
                         let bbinds = tc_builtin_recv_call_binds(bsig, obj_t)
                         tc_link_self_binders(node, bsig, bbinds, recv_node)
-                        let btids = check_arg_shapes_with_binds("{bname}.{method}", bview, node_args(node), 1, node, bbinds)
+                        let btids = check_arg_shapes_with_binds("{bshown}.{method}", bview, node_args(node), 1, node, bbinds)
                         // Which declaration this call reached. Phase 1 could not say: it has
                         // no receiver type, and the receiver is the only thing that tells two
                         // impls of one method name apart. The signature names it: the first
@@ -52045,8 +52090,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // resolving — the qualified call `Trait.method(receiver)` selects one.
             let left_out_amb = tc_left_out_ambiguity(node, obj_t, tname, method, args_sl, 1)
             if left_out_amb != -1 { return left_out_amb }
-            if tc_method_trait_count(tname, method) >= 2 && tc_method_distinct_trait_count(tname, method) == 1 {
-                let inst_key = tc_method_distinct_trait_names(tname, method)
+            if tc_method_trait_count(tname, method, -1) >= 2 && tc_method_distinct_trait_count(tname, method, -1) == 1 {
+                let inst_key = tc_method_distinct_trait_names(tname, method, -1)
                 if !tc_is_conversion_trait(inst_key) {
                     let inst_ims = tc_impls_of_trait_on(inst_key, obj_t, [])
                     if inst_ims.len() >= 2 {
@@ -52057,8 +52102,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                 }
             }
-            if tc_method_trait_count(tname, method) >= 2 {
-                let names = tc_traits_shown(tc_method_trait_names(tname, method))
+            if tc_method_trait_count(tname, method, -1) >= 2 {
+                let names = tc_traits_shown(tc_method_trait_names(tname, method, -1))
                 // The program may not spell BlockHandler at all: `impl Closeable` provides it
                 // (sections/04_effects.md §4.7.2), so the note names the impl that was written.
                 let mut notes: List[Str] = []
@@ -52079,7 +52124,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 Some(id) => std_trait_method_name(id)
                 None => method
             }
-            let sole_trait = tc_method_trait_names(tname, member)
+            let sole_trait = tc_method_trait_names(tname, member, -1)
             let sig = tc_call_view_sig(tc_type_method_sig(tname, member))
             if sig != -1 {
                 // A derived method answers only when no impl leaves a default of that name out.
@@ -52579,7 +52624,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // around the body may state the impl the call owes (§3.6).
                     let qt_body = tc_receiver_trait_body_obligation(node, qt_recv, method, TraitCallForm.QualifiedCall(obj_name), qt_trait)
                     if qt_body != -1 { return qt_body }
-                    let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method))
+                    let qt_sig = tc_call_view_sig(tc_impl_sig(qt_tname, qt_trait, method, tc_recv_context(qt_recv)))
                     // A type that holds the trait at two instances gets no answer from
                     // tc_impl_sig, as the trait alone does not say which instance runs.
                     if qt_sig == -1 && !tc_is_conversion_trait(qt_trait) {
@@ -52620,7 +52665,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     // Gated on the TRAIT's declaration rather than on the missing fnsig, so
                     // a declared-but-unregistered method keeps its existing answer.
                     if tc_trait_declares_method(qt_trait, method) == 0 {
-                        let qt_owner = tc_traits_shown(tc_method_trait_names(qt_tname, method))
+                        let qt_owner = tc_traits_shown(tc_method_trait_names(qt_tname, method, tc_recv_context(qt_recv)))
                         let qt_help = if qt_owner != "" { "`{method}` on {qt_tname} is defined by {qt_owner}" } else { "" }
                         tc_method_calls.hard.insert(node, 1)
                         diag_error_at("UnresolvedMethod", UNRESOLVED_METHOD, "trait `{obj_name}` does not define method `{method}`", node, qt_help)
@@ -52719,9 +52764,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                     return tc_report_ambiguous_static(node, "{obj_name}.{method}", obj_name, method, st_owners, false)
                 }
-                let static_trait = tc_method_trait_names(obj_name, method)
-                if static_trait != "" && tc_method_trait_count(obj_name, method) == 1 {
-                    let q_sig = tc_call_view_sig(tc_impl_sig(obj_name, static_trait, method))
+                let static_trait = tc_method_trait_names(obj_name, method, -1)
+                if static_trait != "" && tc_method_trait_count(obj_name, method, -1) == 1 {
+                    let q_sig = tc_call_view_sig(tc_impl_sig(obj_name, static_trait, method, -1))
                     if q_sig != -1 {
                         let q_got = tc_static_impl_sig_call(node, obj_node, obj_written, obj_name, method, head_type, q_sig)
                         let q_head = if head_type != -1 { head_type } else { lookup_named_type(obj_name) }
@@ -54014,7 +54059,7 @@ fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bo
     // check of the usual path reads it (tc_path_name_owners), or that a `where` item of the impl
     // around the body states for the head.
     if named == "" && found.len() >= 2 {
-        let on_head = tc_mt_traits(owner, method)
+        let on_head = tc_mt_traits(owner, method, tc_recv_context(recv))
         let mut picked: List[Int] = []
         for i in found {
             let tr = tc_tmsig_pool.get(i).unwrap().trait_name
@@ -54030,7 +54075,7 @@ fn tc_body_obligation_trait_idx(recv: Int, owner: Str, method: Str, receiver: Bo
     // already refused at its header.
     if receiver {
         if !tc_fn_decl_takes_self(fnsig_pool.get(tm.sig).unwrap().decl) || is_sealed_builtin_trait(tm.trait_name) != 0 { return -1 }
-        if !tc_mt_traits(owner, method).contains(tm.trait_name) && !tc_where_names_trait(recv, tm.trait_name) { return -1 }
+        if !tc_mt_traits(owner, method, tc_recv_context(recv)).contains(tm.trait_name) && !tc_where_names_trait(recv, tm.trait_name) { return -1 }
     }
     // An impl with binders may hold for every type; its own checks judge the call, unless a
     // `where` item is a candidate of the same rank (§3.6).
@@ -55641,7 +55686,7 @@ fn tc_type_has_get(tid: Int) -> Bool {
     let k = type_kind(tid)
     if k != TyKind.Struct && k != TyKind.Enum { return false }
     let tname = ty_pool.get(tid).unwrap().name
-    tc_method_trait_count(tname, "get") >= 1
+    tc_method_trait_count(tname, "get", -1) >= 1
 }
 
 // The element type `.get` answers an Option of on a List, Map or Bytes, or -1.
@@ -62271,7 +62316,7 @@ fn tc_static_method_named(owner: Str, name: Str) -> Bool {
 // which module may name a trait, so a method only a private trait of another module writes
 // does not count.
 fn tc_impl_method_visible(owner: Str, name: Str) -> Bool {
-    tc_method_trait_count(owner, name) > 0 || tc_mt_traits(owner, name).len() == 0
+    tc_method_trait_count(owner, name, -1) > 0 || tc_mt_traits(owner, name, -1).len() == 0
 }
 
 fn tc_report_no_such_variant_value(node: Int, owner: VariantOwner, qual: Str, name: Str, form: Int) ! Diag.Report {
@@ -66105,6 +66150,7 @@ pub fn impl_instance_policy(im: Int) -> ImplPolicy ! State {
     let binders_sl = node_impl_binders(im)
     let recv_args_sl = node_recv_type_args(im)
     if binders_sl == -1 && recv_args_sl == -1 && !tc_impl_names_alias_of_instance(im) { return ImplPolicy.Shared }
+    if tc_impl_is_template_at_context(im) { return ImplPolicy.Shared }
     let agnostic = impl_is_element_agnostic(im) != 0
     let list_arm = tc_impl_is_list_over_its_binder(im)
     let poly_user = tc_impl_is_poly_user(im)
@@ -66149,6 +66195,22 @@ fn impl_needs_body_per_instance(im: Int) -> Bool ! State {
         ImplPolicy.PerConversion => tc_impl_is_poly_user(im) || impl_is_element_agnostic(im) == 0
         ImplPolicy.Unsupported => impl_is_element_agnostic(im) == 0
     }
+}
+
+// `impl Tr for Template[C]` with no binders: C names one declared type or effect, so the impl
+// is one body for one receiver, as an impl for a plain type is.
+pub fn tc_impl_is_template_at_context(im: Int) -> Bool ! State {
+    if node_impl_binders(im) != -1 && sublist_length(node_impl_binders(im)) > 0 { return false }
+    let args = node_recv_type_args(im)
+    args != -1 && sublist_length(args) == 1 && tc_impl_target_name(im) == "Template"
+}
+
+// The context type of an impl that `tc_impl_is_template_at_context` holds for, or -1.
+pub fn tc_impl_template_context(im: Int) -> Int ! State {
+    if !tc_impl_is_template_at_context(im) { return -1 }
+    let recv = tc_impl_recv_tids.get(im) ?? -1
+    if recv < 0 || tc_tid_child_count(recv) != 1 { return -1 }
+    tc_tid_child(recv, 0)
 }
 
 // `impl[T] Tr for List[T]`, read from the header: check_types registers these for binder
@@ -67076,7 +67138,7 @@ fn tc_call_kind_no_decl(node: Int) -> CallReach ! TypeCheck.Resolve {
             if tc_is_into_method(method) { return CallReach.BuiltinMethod }
             if (rk == TyKind.Struct || rk == TyKind.Enum || rk == TyKind.Typevar) && std_id.is_some() { return CallReach.Unknown }
             let bname = tc_builtin_receiver_name(recv)
-            if bname != "" && tc_method_trait_names(bname, method) != "" { return CallReach.BuiltinRecvImpl }
+            if bname != "" && tc_method_trait_names(bname, method, tc_recv_context(recv)) != "" { return CallReach.BuiltinRecvImpl }
         }
         return CallReach.Unknown
     }
@@ -67759,7 +67821,7 @@ fn tc_er_impl_decls(a: Int, tm: Int, want: List[Int]) -> List[Int] ! Diag.Report
     }
     let k = tc_tid_kind(a)
     let tname = if k == TyKind.Struct || k == TyKind.Enum { ty_pool.get(a).unwrap().name } else { tc_builtin_receiver_name(a) }
-    let sig = if tname != "" { tc_impl_sig(tname, tkey, mname) } else { -1 }
+    let sig = if tname != "" { tc_impl_sig(tname, tkey, mname, tc_recv_context(a)) } else { -1 }
     if sig >= 0 {
         out.push(fnsig_pool.get(sig).unwrap().decl)
         return out
