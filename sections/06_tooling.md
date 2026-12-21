@@ -1191,6 +1191,38 @@ test rejects bad header ... ok
   warning: E0824 cleanup panicked during unwind: close on released handle
 ```
 
+A deadlock panic in a cleanup that runs after `?` or `return` is not a cleanup warning. It sets the status to `panicked` (§4.13 *A deadlock in a cleanup*).
+
+**Other panics.** A test can spawn tasks, and more than one of them can panic or fail an assertion. The first one that the runtime records is the result of the test (§4.13 *More than one outcome*). Each later one is an entry in the `other_panics` array, in the order recorded. An entry holds the `message` and, when known, the `span`, as a `panicked` record does. For a failed assertion, `message` holds the full text of the failure. The field is absent when there is no such entry. It can be on a record of any status, and it does not change the status or the exit code:
+
+```blink
+test "two bad rows" {
+    async.scope {
+        async.spawn(fn() { panic("no id") })
+        async.spawn(fn() { panic("bad row") })
+    }
+}
+```
+
+If the two tasks panic at the same time, one record holds both:
+
+```json
+{"name": "two bad rows", "status": "panicked", "duration_ms": 1,
+ "message": "no id", "span": {"file": "t.bl", "line": 3, "col": 28},
+ "other_panics": [{"message": "bad row", "span": {"file": "t.bl", "line": 4, "col": 28}}]}
+```
+
+```
+test two bad rows ... PANIC
+  no id
+  at t.bl:3:28
+  also panicked: bad row at t.bl:4:28
+```
+
+On another run `bad row` can be first, or the stop can end one task before it panics, and then the record has no `other_panics`.
+
+`cleanup_warnings` and `other_panics` do not overlap. A fault in `exit()` or `close()` goes in `cleanup_warnings`, also when a stopped task runs that cleanup. A fault in any other code of a task goes in `other_panics`.
+
 A signal crash (for example `SIGSEGV`) is not a Blink panic and gives no `test` line. It ends the test binary, and the `file` line reports it with `outcome: "aborted"` (§8.10.5). A limit that ends the binary (§8.10.7) gives the same `outcome`.
 
 ```sh
@@ -1493,12 +1525,14 @@ test "add handles signs" {
 | `panicked` | `message` and, when known, `span` (§8.10, *Panicked records*) |
 | `skipped` | `reason` |
 
+An entry also holds the `other_panics` of its own case, if there are any (§8.10, *Other panics*).
+
 A case that fails or panics does not stop the loop. The runner records the case and runs the next one, so every case runs on every invocation.
 
 **The parent record.** The outcomes of a test are its cases and the body's own outcome. The body's own outcome is the result of the code that is outside every case, such as code after the `for_each` call. The parent record reports one outcome:
 
 - The parent `status` is the most severe status among the outcomes, in the order `panicked > failed > passed`.
-- The parent takes `message`, `span`, `cause` and every field of that `cause` from one outcome: the first outcome, in execution order, that has the parent's status. The parent never takes fields from two outcomes.
+- The parent takes `message`, `span`, `cause`, every field of that `cause`, and `other_panics` from one outcome: the first outcome, in execution order, that has the parent's status. The parent never takes fields from two outcomes.
 - The parent is `skipped` only when at least one case ran, every case skipped, and the body did not fail or panic. Its `reason` is the `reason` of the first skipped case.
 - A `for_each` call with an empty case list adds no outcome. If nothing else fails, the test passes.
 

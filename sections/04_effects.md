@@ -1877,11 +1877,27 @@ fn get_lease(req: Request) -> Response ! IO.Print {
 // the server goes on, and the next request gets served
 ```
 
-- **The stderr line.** The server writes one line to stderr for each panic that the frame catches. The line holds the method, the route pattern (`/users/:id`, not the raw path), the panic message and its location. A panic in middleware before the router finds a route gives `no route` in place of the pattern. As for the drain lines, the spec requires those facts and not the words.
+- **The stderr line.** The server writes one line to stderr for each panic that the frame catches. The line holds the method, the route pattern (`/users/:id`, not the raw path), the panic message and its location. A panic in middleware before the router finds a route gives `no route` in place of the pattern. As for the drain lines, the spec requires those facts and not the words. If the panic came from a spawned task, the line also names its `async.spawn` site. If more tasks of the request panic before the scope has ended, the server writes one more line for each of them, and each line names the route.
 - **A panic in `error_handler`.** The frame does not catch a second time. The client gets the plain-text 500 of the default error handler, the server closes the connection, and the server goes on.
 - **A panic in cleanup.** A `close()` or `exit(false)` that panics during this unwind follows the rule for a cleanup that panics during an armed unwind (§4.7.2): the first panic stays the cause, the other cleanups run, and the client gets the 500.
 - **`on_panic`.** The hook (§2.20) does not run for a panic that this frame catches. It runs only for a panic that no frame catches.
-- **Tasks.** A panic in an `async.scope` that the handler opens follows the rules of §4.13 first. If the panic leaves the call of the handler, this frame catches it.
+- **Tasks.** A panic in a task that the handler spawned stops the other tasks of its `async.scope`. When they have ended, the panic goes on in the handler, and this frame catches it (§4.13 *A panic in a task*). The client gets the 500 only then, so a long `process.run`, a long `@ffi` call or a loop with no stop point in one of the tasks delays it:
+
+```blink pending
+import std.http.{Request, Response}
+import std.time.{Duration}
+
+fn get_report(req: Request) -> Response ! Async, Time.Sleep {
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.seconds(10)) })
+        async.spawn(fn() { panic("no rows") })
+    }
+    Response.ok("done")
+}
+// GET /report: the client gets the default 500 at once, because the stop ends the sleep early
+// stderr: blink: panic in GET /report: no rows at src/main.bl:7 (task spawned at src/main.bl:7)
+// the server goes on, and no task of this request is left
+```
 - **Faults that are not panics.** A fatal runtime error (out of memory, stack overflow) still ends the process (§4.7.2).
 
 ##### @requires Validation at System Boundaries
@@ -6857,6 +6873,8 @@ Both methods have an impl-chosen row (§4.15.2): each impl declares the effects 
 | Expected panic caught by `assert_panics` (the *armed* boundary, §2.20) | `false` |
 | Panic caught by the case frame of `std.testing.for_each` (§8.10.2) | `false` |
 | Panic caught by the request frame of the built-in `Net.Listen` handler (§4.4.2 *A panic in a request*) | `false` |
+| Panic in a spawned task, when one of these frames is around its `async.scope` (§4.13 *A panic in a task*) | `false` |
+| A task or the body of an `async.scope` that its scope stops (§4.13 *Where a stopped task stops*) | `false` |
 | Uncaught panic (`panic()`, arithmetic overflow, OOB index) outside a runtime catch frame, or a fatal runtime error | *bypasses `exit()` entirely* |
 
 A failed assertion in the cleanup that runs on any of these paths can change the test result. *Cleanup that fails an assertion*, below, gives the rule.
@@ -6873,9 +6891,11 @@ The `panic: Never` typing claim (§2.20, *`panic()` Function*) is preserved: the
 
 The cleanup asymmetry is intentional and must be read carefully: an **armed** (expected) panic runs in-scope `exit(false)`/`close()`; an **unarmed/uncaught** panic still terminates and bypasses them. A resource opened inside an `assert_panics` body is therefore released on the expected panic, whereas the same panic escaping a plain test body is not — armed test boundaries are controlled, like `skip()`, and uncaught divergence is not.
 
-**Concurrency.** The armed state is **per-test (thread-local)**. An `assert_panics` in one test or task must never catch a panic raised on a different spawned task; arming is scoped to the calling frame's thread. This is normative, not implementation-defined.
+**Concurrency.** Each test and each task has its own armed state. An `assert_panics` block catches a panic of the task that runs the block. It catches a panic of a spawned task only if the `async.scope` of that task opened inside the block: the panic then goes on in the task that opened the scope, and so it reaches the block. A block never catches a panic of another test, or of a task whose scope is outside the block. §4.13 *A panic in a task* has a test for each case. This is normative, not implementation-defined.
 
-**Cleanup that itself panics during an armed unwind.** If an in-scope `exit(false)`/`close()` *itself* panics while unwinding an armed expected panic, the original body panic remains "the expected panic" for `matching:` (E0832) purposes and stays load-bearing as the test's result and unwind cause; the cleanup fault surfaces as a **secondary `warning`-severity `E0824`** on the **same trace frame** (the test runner records it in the per-test record's `cleanup_warnings[]`, additive to the original status — see E0824, §5.5), not as a separate failing record. The panicking cleanup body's own control flow is abandoned at the panic point; remaining LIFO handlers still run (`continue-drain`, per line below). In this rule, *cleanup fault* means a panic. A failed assertion in a cleanup follows the next rule.
+**Cleanup that itself panics during an armed unwind.** If an in-scope `exit(false)`/`close()` *itself* panics while unwinding an armed expected panic, the original body panic remains "the expected panic" for `matching:` (E0832) purposes and stays load-bearing as the test's result and unwind cause; the cleanup fault surfaces as a **secondary `warning`-severity `E0824`** on the **same trace frame** (the test runner records it in the per-test record's `cleanup_warnings[]`, additive to the original status — see E0824, §5.5), not as a separate failing record. The panicking cleanup body's own control flow is abandoned at the panic point; remaining LIFO handlers still run (`continue-drain`, per line below). In this rule, *cleanup fault* means a panic. A failed assertion in a cleanup follows the next rule. A deadlock panic in a cleanup is a cleanup fault only during an unwind by a panic, a failed assertion or a `skip()`, or in a stopped task. After `?` or `return` it is the result of the test (§4.13 *A deadlock in a cleanup*).
+
+**Cleanup of a stopped task.** The cleanups of a stopped task are part of the unwind that stopped it. So this rule and the next one apply to them, with the outcome that stopped the scope as the first outcome. A panic or a failed assertion in the *body* of another task is not a cleanup fault: it goes in `other_panics` (§8.10 *Other panics*).
 
 **Cleanup that fails an assertion.** A failed `assert`, `assert_eq`, `assert_ne`, `assert_matches` or (in a debug build) `debug_assert` in `exit(false)`/`close()` is the test's first failure, unless the unwind already carries a failure. An assertion failure and an E0832 mismatch are failures. An expected panic that `assert_panics` catches, and `skip()`, are not failures. So:
 
@@ -7350,7 +7370,7 @@ A failed acquisition uses `?` on the item: `with sqlite.connect(p)? { }`. The `?
 - **Inspect or suppress the unwind value** — `exit(self, ok: Bool)` receives only the success bit; it cannot read the panic message, the propagated error, or the `skip()` reason
 - **Retry the block** — no mechanism to re-enter the block body
 - **Transform the block's result** — `exit()` returns `()`, not a modified value
-- **Replace errors** — if `exit()` itself panics on a catchable-unwind path, the original panic is preserved as the unwind cause; the test runner reports the original failure as the test's result, not the cleanup panic. The cleanup panic surfaces as a secondary `warning`-severity `E0824` (`CleanupPanickedDuringUnwind`) on the same trace frame, so the author can see the cleanup bug without losing the primary cause. A failed assertion in `exit()` is not a panic: it fails the test unless the unwind already carries a failure, and then it is an E0824 entry (*Cleanup that fails an assertion*, above). On a stacked `with...as` chain, remaining handlers in the LIFO stack still run — the ordering matches the multi-cleanup test registrar decision's Q2 ruling (`continue-drain`, 6-0): short-circuiting would leak resources held by deeper-stacked handlers
+- **Replace errors** — if `exit()` itself panics on a catchable-unwind path, the original panic is preserved as the unwind cause; the test runner reports the original failure as the test's result, not the cleanup panic. The cleanup panic surfaces as a secondary `warning`-severity `E0824` (`CleanupPanickedDuringUnwind`) on the same trace frame, so the author can see the cleanup bug without losing the primary cause. The path has no primary cause when the block leaves by `?` or `return`, and then a deadlock panic in `exit()` is the test's result (§4.13 *A deadlock in a cleanup*). A failed assertion in `exit()` is not a panic: it fails the test unless the unwind already carries a failure, and then it is an E0824 entry (*Cleanup that fails an assertion*, above). On a stacked `with...as` chain, remaining handlers in the LIFO stack still run — the ordering matches the multi-cleanup test registrar decision's Q2 ruling (`continue-drain`, 6-0): short-circuiting would leak resources held by deeper-stacked handlers
 - **Catch uncaught panics** — process-terminating panics bypass `exit()` entirely
 
 Because `exit(false)` cannot observe *which* path triggered the unwind, handler authors must design `exit` to be safe under every catchable-unwind path. A handler that should commit on success and roll back on any failure pattern-matches on `ok`; a handler that always releases (timer, lock) ignores `ok`.
@@ -7380,7 +7400,7 @@ A task that is spawned inside the block does not need `tx`. Its `db.*` ops reach
 | `db.transaction { }` | `Scoped` | Migrated — uses `with db.transaction()? { }` |
 | `async.scope { }` | Special syntax | v1: remains special syntax. v2: migrate to `Scoped` |
 
-`async.scope` is not a `Scoped` type in v1, because its structured concurrency semantics (task cancellation, panic propagation, implicit join at scope exit) need more than `enter()/exit()` provides. Once `Scoped` proves itself on simpler use cases, `async.scope` migration will be evaluated for v2.
+`async.scope` is not a `Scoped` type in v1, because its structured concurrency semantics (the wait for each task at scope exit, and the stop of the other tasks when a panic leaves the scope) need more than `enter()/exit()` provides. Once `Scoped` proves itself on simpler use cases, `async.scope` migration will be evaluated for v2.
 
 **Panel vote: 5-0 (runoff).** See [decisions/scoped-block-mechanism.md](../decisions/scoped-block-mechanism.md).
 
@@ -8011,7 +8031,7 @@ fn main() {
 
 A later version can give `Async` operations, so that a handler can run spawned tasks in a different way (for example, in order, in a test). A program that is valid in v1 stays valid after that change.
 
-**Handle[T].** A `Handle[T]` is a synchronized object (§3.6 *Synchronized objects*): a copy names the same task. A second `.await`, on the same handle or on a copy, returns the same result again. It does not run the task again. The shared cells that the result reaches are shared between the two results, as with a bind (§3.6 *Shared cells*).
+**Handle[T].** A `Handle[T]` is a synchronized object (§3.6 *Synchronized objects*): a copy names the same task. A second `.await`, on the same handle or on a copy, returns the same result again. It does not run the task again. The shared cells that the result reaches are shared between the two results, as with a bind (§3.6 *Shared cells*). An `.await` on a task that its scope stopped panics (*An await on a stopped task*, below).
 
 A `Handle[T]` stays in the task that spawned its task. It cannot reach another task through a `ch.send` value or an `async.spawn` capture:
 
@@ -8045,16 +8065,99 @@ Blink uses namespaced functions for *creating* concurrent primitives (`async.sco
 let user = user_handle.await?   // await, then propagate error
 ```
 
-**Why not implicit join at scope exit:**
+**The end of a scope.** An `async.scope` ends when its body and every task spawned in it have ended. The scope waits for each task, also for one that no code awaits. This holds when the body leaves early: by `?`, `return` or `break`, the scope first waits for its tasks, and then the leave goes on. The scope never drops a task that still runs, and no task outlives its scope.
 
-Implicit join only works when you don't need individual task results. The common case — using spawned results to build a composite value — requires explicit access to each task's return value. Implicit join would force a separate mechanism (futures, promises) to extract values, merely renaming the problem.
+```blink
+import std.time.{Duration}
+
+fn main() {
+    async.scope {
+        async.spawn(fn() {
+            time.sleep(Duration.ms(20))
+            io.println("saved")
+        })
+    }
+    io.println("done")
+}
+// prints "saved", then "done": the scope waits for the task, and no code awaits it
+```
+
+The scope waits, but it does not hand back the values. `h.await` gives the value of a task. So use `h.await` where the program needs a result, and let the scope wait for the rest. If a task gives a `Result` that no code awaits, nothing reports its `Err`.
+
+A task that no event can wake keeps its scope open. A common cause is a `?` that skips `ch.close()`:
+
+```blink
+fn load() -> Result[Int, Str] {
+    Err("no file")
+}
+
+fn copy_rows() -> Result[(), Str] ! Async, IO.Print {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            for n in ch {
+                io.println("{n}")
+            }
+        })
+        let n = load()?         // leaves here, so ch.close() does not run
+        ch.send(n)
+        ch.close()
+    }
+    Ok(())
+}
+
+fn main() {
+    let _ = copy_rows()
+}
+// panics: the reader waits in recv, main waits at the scope exit, and no task can wake them (*Deadlock*, below)
+```
+
+The runtime reports this only when the whole program waits. While some other task is in a foreign wait, such as `accept`, the program hangs with no report. The repair is to close the channel in a cleanup, which runs on every way out of the block:
+
+```blink
+type Closing { ch: Channel[Int] }
+
+impl Closeable for Closing {
+    fn close(self) {
+        self.ch.close()
+    }
+}
+
+fn load() -> Result[Int, Str] {
+    Err("no file")
+}
+
+fn copy_rows() -> Result[(), Str] ! Async, IO.Print {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            for n in ch {
+                io.println("{n}")
+            }
+        })
+        with Closing { ch: ch } as _c {
+            let n = load()?     // close() runs, the reader ends, and the scope ends
+            ch.send(n)
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    match copy_rows() {
+        Ok(_) => io.println("copied")
+        Err(e) => io.println("failed: {e}")
+    }
+}
+// prints "failed: no file"
+```
 
 **Structured concurrency guarantees:**
 
-- No spawn without a scope — tasks cannot outlive their parent
-- Scope exit waits for all spawned tasks (awaited or not)
-- Un-awaited tasks are cancelled when the scope exits, not silently leaked
-- Task panic propagates to the scope, which cancels sibling tasks
+- No spawn without a scope: a task cannot outlive its scope.
+- A scope waits for all its tasks, awaited or not. It never stops a task because no code awaits it.
+- A panic in a task never gets lost. It ends the process, or it goes on in the task that opened the scope (*A panic in a task*, below).
+- When a panic, a failed assertion or a `skip()` leaves a scope, the scope stops its other tasks and waits until they end. No other event stops a task, and the language has no call that stops one.
 
 **Channels — inter-task communication:**
 
@@ -8244,9 +8347,343 @@ panic: deadlock: 2 tasks wait and no task can wake them
   main waits in h.await at p.bl:5:22
 ```
 
+*A deadlock in a cleanup*, below, says in which task the panic is raised, and what a catch frame then does.
+
 The check covers the whole program only. If one task is in a foreign wait, such as `accept` with no client, the runtime does not panic, because that call can end and wake a task. Two tasks that wait for each other while a third task runs are not reported.
 
 **Panel vote: 6-0** that a task that waits does not stop other tasks, **5-1** that an `@ffi` call with the row `! ()` is not a wait (Web/Scripting dissented: every `@ffi` call), **6-0** for the floor of 64, the queue with one line on stderr, and `BLINK_MAX_FOREIGN_WAITS`, **5-1** that every program checks the value (Systems dissented: only a program that uses tasks), **6-0** for the deadlock panic. See [decisions/waiting-tasks-progress.md](../decisions/waiting-tasks-progress.md).
+
+**A panic in a task.** What a panic does depends on the catch frames that catch a panic (§4.7.2): the test boundary, `assert_panics`, the case frame of `for_each`, and the request frame of the HTTP server. The runtime looks for one in the task that panicked, then around the `async.scope` that holds the task, then around the scope that holds that one, and so on. In a program that is not a test and has no HTTP server, there is none.
+
+*No frame around.* The process ends at the panic point, as for a panic in `main` (§2.20). The hook runs once if there is one, the exit code is 101, and no `exit()` or `close()` runs in any task. If a second task panics at the same time, it reports nothing.
+
+```blink
+import std.time.{Duration}
+
+type Lease { id: Int }
+
+impl Closeable for Lease {
+    fn close(self) ! IO.Print {
+        io.println("released {self.id}")
+    }
+}
+
+fn main() {
+    async.scope {
+        async.spawn(fn() {
+            with Lease { id: 1 } as _l {
+                time.sleep(Duration.seconds(10))
+            }
+        })
+        time.sleep(Duration.ms(20))
+        async.spawn(fn() { panic("bad row") })
+    }
+    io.println("done")
+}
+// exit 101 at once, with "bad row" on stderr; "released 1" and "done" do not print
+```
+
+*A frame around.* The task that panicked unwinds, and its cleanups run with `ok` = `false`. The scope then **stops** its other tasks, the tasks of scopes inside them, and its own body. Each of them unwinds and runs its cleanups with `ok` = `false`. The scope waits until all have ended. Then the same panic, with its message and its location, goes on in the task that opened the scope, up to the frame. A panic in the body of the scope stops the tasks in the same way.
+
+```blink
+import std.time.{Duration}
+
+type Lease { id: Int }
+
+impl Closeable for Lease {
+    fn close(self) ! IO.Print {
+        io.println("released {self.id}")
+    }
+}
+
+fn load_rows() ! Async, IO.Print, Time.Sleep {
+    async.scope {
+        async.spawn(fn() {
+            with Lease { id: 1 } as _l {
+                time.sleep(Duration.seconds(10))
+            }
+        })
+        time.sleep(Duration.ms(20))
+        async.spawn(fn() { panic("bad row") })
+    }
+}
+
+test "the block is around the scope" {
+    assert_panics(matching: "bad row") {
+        load_rows()
+    }
+    // passed, after about 20 ms: the sleep ends early, "released 1" prints, and no task is left
+}
+
+test "the block is in the scope" {
+    async.scope {
+        let h = async.spawn(fn() { panic("bad row") })
+        assert_panics(matching: "bad row") {
+            h.await
+        }
+    }
+    // panicked, "bad row": the scope is outside the block, so the block does not see the panic
+}
+```
+
+`released 1` prints because the task was in its `with` block. A task that has not started when the scope stops never starts.
+
+A failed assertion or a `skip()` that leaves a scope stops the tasks in the same way. A stop is not a panic: it has no record and no E0824 entry, no hook runs for it, and `assert_panics` does not see it.
+
+**Where a stopped task stops.** A task that its scope stops goes on until its next *stop point*. There it unwinds, and no other code of its body runs. A task that already waits in one of the calls of the first item below, such as a `recv` on an empty channel, wakes and unwinds there. The stop points are:
+
+- A call of `h.await`, `ch.send`, `ch.recv` or `async.spawn`, and the exit of an `async.scope`. The task stops at the call, also when the call would not have to wait. A `recv` takes no value: the value stays in the channel. `async.spawn` is on this list although it is not a wait, so a stopped body can have spawned only the first part of a group of tasks.
+- The start of a foreign wait. `io.println` is a foreign wait, so a debug print after the stop does not show. If a user handler answers the operation, such as `capture_print`, there is no foreign wait and no stop point there.
+
+A foreign wait that has started runs to its end, except on this closed list: `time.sleep`, `accept` and a read from a socket end early, but only while nothing has arrived. The task then unwinds at that call. If a connection or bytes have arrived, the call returns them, and the task stops at its next stop point. So a stop never loses a connection or bytes. `process.run`, file I/O, `connect` and each `@ffi` call are not on the list and run to their end.
+
+```blink
+import std.time.{Duration}
+
+fn work() ! IO.Print {
+    io.println("row")
+}
+
+test "a loop of spawns ends" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { panic("bad row") })
+            loop {
+                async.spawn(work)       // a stop point: the body stops here
+            }
+        }
+    }
+    // passed
+}
+
+test "a stopped task takes no value" {
+    let ch = channel.new[Int](buffer: 1)
+    ch.send(7)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            let reader = async.spawn(fn() {
+                time.sleep(Duration.seconds(10))    // the task stops here
+                ch.recv()                           // never runs
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+            reader.await
+        }
+    }
+    assert_eq(ch.recv(), Some(7))
+    // passed
+}
+```
+
+A loop with no stop point never stops, because the runtime does not preempt a task (above). The scope, and so the test result or the 500 of a request, waits for it. It also waits for a long `process.run` or `@ffi` call.
+
+A stop does not stop a cleanup. A Blink wait or a foreign wait in `exit()` or `close()` of a stopped task works as at any other time:
+
+```blink
+import std.time.{Duration}
+
+type Lease { id: Int }
+
+impl Closeable for Lease {
+    fn close(self) ! IO.Print, Time.Sleep {
+        time.sleep(Duration.ms(5))              // runs to its end: a stop does not stop a cleanup
+        io.println("released {self.id}")
+    }
+}
+
+test "a cleanup can wait" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                with Lease { id: 1 } as _l {
+                    time.sleep(Duration.seconds(10))
+                }
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    // passed, and "released 1" prints
+}
+```
+
+A cleanup that waits for a value from a task that the same stop ended waits for nothing. That is a deadlock (*A deadlock in a cleanup*, below), and it hangs while another task is in a foreign wait.
+
+**More than one outcome.** One scope can see several outcomes. These rules pick the result:
+
+| In one scope | Result |
+|--------------|--------|
+| A panic in a task, and the body leaves by `?`, `return`, `break` or its last value | The panic. It wins also when it comes while the scope waits for its tasks. The value or the `Err` is dropped |
+| A failed assertion or a panic, and a `skip()`, in either order | The failure |
+| Two failures (panics or failed assertions) | The first that the runtime records. The others are in `other_panics` (§8.10), or on their own stderr lines in a request (§4.4.2) |
+
+```blink
+import std.testing
+import std.time.{Duration}
+
+type Lease { held: Bool }
+
+impl Closeable for Lease {
+    fn close(self) {
+        assert(!self.held, "lease still held")
+    }
+}
+
+fn load() -> Result[Int, Str] {
+    Err("no file")
+}
+
+fn run_job() -> Result[Int, Str] ! Async, Time.Sleep {
+    async.scope {
+        async.spawn(fn() {
+            time.sleep(Duration.ms(20))
+            panic("bad row")
+        })
+        let n = load()?         // leaves, and the scope waits for its task
+        Ok(n)
+    }
+}
+
+test "a panic wins over an Err" {
+    assert_panics(matching: "bad row") {
+        let _ = run_job()
+    }
+    // passed: "bad row" goes on, and Err("no file") is dropped
+}
+
+test "a failed assert wins over a skip" {
+    async.scope {
+        async.spawn(fn() { testing.skip("no database") })
+        async.spawn(fn() { assert(false, "bad row") })
+    }
+    // failed: "bad row", also when the skip came first. If the skip stops
+    // the second task before its assert, the test is skipped
+}
+
+test "a failure in a cleanup wins over a skip" {
+    async.scope {
+        async.spawn(fn() {
+            with Lease { held: true } as _l {
+                time.sleep(Duration.seconds(10))
+            }
+        })
+        time.sleep(Duration.ms(20))
+        testing.skip("no database")
+    }
+    // failed: "lease still held", from the cleanup of the stopped task; the skip reason is dropped
+}
+```
+
+Which outcome is first depends on time. A stop can also end a task before it reaches an assertion that would fail. So a test whose tasks can fail in more than one way can give a different result on another run.
+
+**An await on a stopped task.** A handle can outlive its scope when a frame catches the panic. If the task ended with a value, `h.await` gives the value, as always. If the scope stopped it, or it never started, `h.await` panics. The message says that the task was stopped, names its `async.spawn` site, and names the panic, failed assertion or `skip()` that ended the scope, with its site. The words are free:
+
+```blink
+import std.time.{Duration}
+
+test "a handle after a caught panic" {
+    let mut handles: List[Handle[Int]] = []
+    assert_panics(matching: "bad row") {
+        async.scope {
+            handles.push(async.spawn(fn() { 42 }))
+            handles.push(async.spawn(fn() {
+                time.sleep(Duration.seconds(10))
+                43
+            }))
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert_eq(handles.get(0).unwrap().await, 42)        // this task ended with a value
+    handles.get(1).unwrap().await                       // PANIC
+}
+// panicked: await on a stopped task (spawned at t.bl:8:26); its scope ended by a panic: bad row at t.bl:13:32
+```
+
+The message holds the text of the first cause, so an `assert_panics` with `matching: "bad row"` around the second await matches this panic too.
+
+**What the report says.** With no hook, the report of a panic in a spawned task names the panic message and location (§2.20) and the `async.spawn` site of the task. The words are free. It names only the nearest spawn site, so tasks that a loop spawns share one site. `PanicInfo` and the test record do not hold the spawn site. The first program above could write:
+
+```
+panic: bad row at load.bl:19:28
+  in the task spawned at load.bl:19:9
+```
+
+**A deadlock in a cleanup.** The deadlock panic is raised on `main`, or in a test on the task that runs the test, at the place where that task waits. There is one exception. If a waiting task is in a cleanup while its task unwinds or is stopped, the panic is raised at the wait in that cleanup:
+
+- *Unwinds* means an unwind by a panic, a failed assertion or a `skip()`. A leave by `?` or `return` does not count.
+- *Is stopped* holds from the moment the scope stops its tasks. It holds also for a cleanup that began earlier, on a normal exit.
+- *A waiting task* includes `main` and the task that runs the test.
+
+A panic in such a cleanup is a cleanup panic, so it becomes an E0824 entry and the first cause stays the result (§4.7.2). If several cleanups wait, the runtime raises the panic in one of them and checks again. With this rule, no deadlock leaves a task asleep: the panic stops the scope, and each task ends.
+
+```blink
+import std.time.{Duration}
+
+type Waits { ch: Channel[Int] }
+
+impl Closeable for Waits {
+    fn close(self) ! Async {
+        let _ = self.ch.recv()          // nothing sends on this channel
+    }
+}
+
+test "a deadlock in the cleanup of a stopped task" {
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            with Waits { ch: never } as _w {}
+        })
+        time.sleep(Duration.ms(20))
+        panic("boom")
+    }
+    // panicked: "boom"; the deadlock is one E0824 entry
+}
+
+test "a deadlock in a cleanup with no other fault" {
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            with Waits { ch: never } as _w {}
+        })
+    }
+    // panicked: the deadlock, raised where the scope waits for its task.
+    // The scope then stops the task. Its cleanup still waits, so a second
+    // deadlock panic is raised there, and that one is an E0824 entry.
+}
+
+fn load() -> Result[Int, Str] {
+    Err("no file")
+}
+
+fn leave_early() -> Result[Int, Str] ! Async {
+    let never = channel.new[Int](buffer: 1)
+    with Waits { ch: never } as _w {
+        let n = load()?
+        Ok(n)
+    }
+}
+
+test "a deadlock in a cleanup after ?" {
+    let _ = leave_early()
+    // panicked: the deadlock. A leave by ? is not a fault, so the deadlock is
+    // the result and not an E0824 entry.
+}
+
+test "a deadlock can be the expected panic" {
+    assert_panics(matching: "deadlock") {
+        async.scope {
+            let ch = channel.new[Int](buffer: 1)
+            async.spawn(fn() { ch.recv() })
+        }
+    }
+    // passed, with no E0824 entry, and the reader has ended
+}
+```
+
+The word `deadlock` is in the message of every deadlock panic, so `matching: "deadlock"` finds it.
+
+**Panel vote: 6-0** on every question of this rule: the join at the end of a scope, the stop of the other tasks when a frame catches a panic, the stop points, `other_panics`, the await on a stopped task, and the place of a deadlock panic. See [decisions/task-panic-and-scope-join.md](../decisions/task-panic-and-scope-join.md).
 
 ---
 

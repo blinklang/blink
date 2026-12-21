@@ -818,6 +818,48 @@ An op body that blocks can wait on a task that waits on an op of the same handle
 
 A cycle through a channel has no task to name. If the op body blocks in `recv` or `send`, and only a task that waits on an op of the same handler would end that wait, the two deadlock. The runtime does not detect every such cycle.
 
+An op that a task calls belongs to that task, also when it runs on the home task. So:
+
+- A panic in the op goes on in the task that called it, and the catch frames around that task count (§4.13 *A panic in a task*). The home task goes on, and it runs the next waiting op.
+- If no catch frame is around the caller, the process ends inside the op. The panic hook runs on the thread of the home task. The default report also names the `async.spawn` site of the caller.
+- If a scope stops the home task while it runs an op for another task, the op ends first, and then the home task stops. If a scope stops the caller, the op stops at its own next stop point, as the rest of the caller does.
+
+```blink
+import std.time.{Duration}
+
+effect Stock {
+    effect Take { fn take(n: Int) -> Int }
+}
+
+test "a panic in an op belongs to the caller" {
+    let mut left: List[Int] = [5]
+    with handler Stock {
+        fn take(n: Int) -> Int {
+            let now = left.get(0).unwrap()
+            if n > now {
+                panic("only {now} left")
+            }
+            left.set(0, now - n)
+            now - n
+        }
+    } {
+        async.scope {
+            let bad = async.spawn(fn() {
+                assert_panics(matching: "only 5 left") {
+                    stock.take(9)       // runs on the home task, panics here
+                }
+            })
+            bad.await
+            let good = async.spawn(fn() { stock.take(2) })
+            assert_eq(good.await, 3)    // the home task went on
+        }
+    }
+    // passed
+}
+```
+
+A caught panic can leave the state of the handler half changed, if the op changed a cell before it panicked. In this example the check comes before the change.
+
 #### Closures and Scoped Resources
 
 Closure captures compose with `Closeable` and arena escape rules. A closure that captures a `Closeable` binding cannot escape the `with...as` scope — this is already enforced by E0601:
@@ -2988,7 +3030,7 @@ type PanicInfo {                         // error[DuplicateSymbol] E1012
 }
 ```
 
-**Where the hook runs.** The hook runs at the panic point, on the thread that panicked. Nothing unwinds: no `exit()` of a `with` item and no `close()` runs (§4.7.2). The hook cannot return, because its type is `-> Never`. A hook body that can fall through is the error of §3.3 *Divergence and Body Completeness*. The process ends when the hook calls `env.exit`.
+**Where the hook runs.** The hook runs at the panic point, on the thread that panicked. For a panic in a spawned task, that is the thread of the task; for a panic in an op of a homed handler, it is the thread of the home task (§2.8 *Handlers in a spawned task*). The hook runs once, and no other task runs its cleanups (§4.13 *A panic in a task*). Nothing unwinds: no `exit()` of a `with` item and no `close()` runs (§4.7.2). The hook cannot return, because its type is `-> Never`. A hook body that can fall through is the error of §3.3 *Divergence and Body Completeness*. The process ends when the hook calls `env.exit`.
 
 **What the hook gets.** It gets each panic that no runtime catch frame takes (§4.7.2): `panic()`, `todo()`, `unreachable()`, a failed contract, a failed `debug_assert` (*`debug_assert`*, below), an overflow, an index out of bounds. A fatal runtime error (out of memory, stack overflow) is not a panic. The hook does not run for it.
 
@@ -3187,7 +3229,7 @@ fn main() ! IO, Env {
 
 A module `let mut` is one cell for all threads, and the language has no per-thread state (§4.16). If several threads handle requests at the same time, the cell holds the request of the thread that wrote last, and the report can name the wrong request. This section does not say whether the hook calls of two threads that panic at the same time overlap.
 
-**No hook.** With no hook, a panic writes a report to stderr and the process exits with code 101. The report holds the panic message, and `file:line` when the line is known. The form and the layout of the report are not normative: the lead-in `panic: `, the suffix ` at file:line` and the order of the parts are free. A message can hold a newline, and then the message and the location can be on different lines. The report need not hold a stack trace. A `--debug` build may add a backtrace. The code differs from `env.exit(1)`, so a caller can tell a crash from a reported failure. The test runner keeps its own rule: a panic has no exit code of its own there (§8.10).
+**No hook.** With no hook, a panic writes a report to stderr and the process exits with code 101. The report holds the panic message, and `file:line` when the line is known. The form and the layout of the report are not normative: the lead-in `panic: `, the suffix ` at file:line` and the order of the parts are free. A message can hold a newline, and then the message and the location can be on different lines. For a panic in a spawned task, the report also names the `async.spawn` site of the task (§4.13 *A panic in a task*). The report need not hold a stack trace. A `--debug` build may add a backtrace. The code differs from `env.exit(1)`, so a caller can tell a crash from a reported failure. The test runner keeps its own rule: a panic has no exit code of its own there (§8.10).
 
 ```blink
 fn main() {
@@ -3264,7 +3306,30 @@ test "rolls back on the expected panic" {
 }
 ```
 
-This is the one place in the language where a `panic` unwind runs cleanup. An *unexpected* panic (outside any `assert_panics` body) still terminates the process and bypasses cleanup, exactly as before. The one exception outside a test is the request frame of an HTTP server (§4.4.2 *A panic in a request*). With a panic hook in `main`, the hook runs at the panic point and cleanup is still bypassed. See §4.7.2 for the catchable-unwind set and the fence amendment.
+**A panic in a spawned task.** An `assert_panics` block catches it if the `async.scope` opened inside the block. A block inside the scope, for example around only `h.await`, does not catch it (§4.13 *A panic in a task*):
+
+```blink
+test "the scope is inside the block" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    // passed
+}
+
+test "the scope is outside the block" {
+    async.scope {
+        let h = async.spawn(fn() { panic("bad row") })
+        assert_panics(matching: "bad row") {
+            h.await
+        }
+    }
+    // panicked: "bad row"
+}
+```
+
+An *unexpected* panic in a program that is not a test terminates the process and bypasses cleanup, exactly as before. In a test, a panic that leaves an `async.scope` runs the cleanups of the tasks and of the body of that scope, also with no `assert_panics` block (§4.13). The one exception outside a test is the request frame of an HTTP server (§4.4.2 *A panic in a request*). With a panic hook in `main`, the hook runs at the panic point and cleanup is still bypassed. See §4.7.2 for the catchable-unwind set and the fence amendment.
 
 **Why a block, not a closure.** A closure (`fn() { ... }`) is a first-class value: a user could bind it (`let g = ...`) and hold a value whose invocation is panic-catchable, leaking panic recovery into ordinary code. The only guarantee the compiler enforces is about where a catch frame is **created**: a catch frame can only be created by code written lexically inside a `test { ... }` block (**E0833**). A recognized block is never a value, so no expression in the language has a panic-catching type, and `panic: Never` stays sound in the narrow sense that no signature can promise recovery. A closure written inside a test may still *contain* an `assert_panics` block. Nothing confines the resulting function value after that. It may be passed to ordinary code, stored in module-level mutable state, and invoked later from a plain `fn` with no test on the call stack. The block form also keeps the surface familiar: like `pytest.raises(...)` / Rust `#[should_panic(expected = "...")]`, you wrap the region and optionally assert the message.
 
