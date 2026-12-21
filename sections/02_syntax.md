@@ -2750,7 +2750,7 @@ Assertion failure panics — unwinding to the test runner, which marks the test 
 
 #### `panic()` Function
 
-`panic(msg: Str) -> Never` is a built-in available in all code — not just tests. It triggers an unwind with the given message. In test blocks, the test runner catches the unwind and marks the test as failed. In production code, panic ends the process with exit code 101 and writes a report to stderr (*Panic Hook*, below, says what the report holds). The spec does not require a stack trace in the report. A `--debug` build may add a backtrace. A program may install a panic hook in `main` (*Panic Hook*, below). With a hook, a panic calls the hook, and the hook ends the process.
+`panic(msg: Str) -> Never` is a built-in available in all code — not just tests. It triggers an unwind with the given message. In test blocks, the test runner catches the unwind and marks the test as failed. In production code, panic ends the process with exit code 101 and writes a report to stderr (*Panic Hook*, below, says what the report holds). The one exception is a panic in a request that an HTTP server handles: the server's request frame catches it (§4.4.2 *A panic in a request*). The spec does not require a stack trace in the report. A `--debug` build may add a backtrace. A program may install a panic hook in `main` (*Panic Hook*, below). With a hook, a panic calls the hook, and the hook ends the process.
 
 ```blink
 fn divide(a: Int, b: Int) -> Int {
@@ -2759,7 +2759,7 @@ fn divide(a: Int, b: Int) -> Int {
 }
 ```
 
-`panic` returns `Never` (§3.2), the bottom type. `Never` has no values and is a subtype of every type, so a call to `panic` fits in any expression position. Panic is *not* an algebraic effect — it is untracked divergence, like integer division by zero or array bounds violations. It cannot be caught or handled in normal code (only the test runner catches it). A panic hook is not a catch: it runs at the panic point, it cannot return, and the process still ends.
+`panic` returns `Never` (§3.2), the bottom type. `Never` has no values and is a subtype of every type, so a call to `panic` fits in any expression position. Panic is *not* an algebraic effect — it is untracked divergence, like integer division by zero or array bounds violations. It cannot be caught or handled in normal code. Only the runtime catches it: the test runner, and the request frame of the built-in `Net.Listen` handler (§4.7.2). A panic hook is not a catch: it runs at the panic point, it cannot return, and the process still ends.
 
 **Use `Result[T, E]` for recoverable errors.** `panic` is reserved for programmer errors, violated invariants, and genuinely unreachable states. In a library package, `PanicInLibrary` (W0705, below) warns on each `panic`. It does not fire on `todo()` or `unreachable()`.
 
@@ -3264,7 +3264,7 @@ test "rolls back on the expected panic" {
 }
 ```
 
-This is the one place in the language where a `panic` unwind runs cleanup. An *unexpected* panic (outside any `assert_panics` body) still terminates the process and bypasses cleanup, exactly as before. With a panic hook in `main`, the hook runs at the panic point and cleanup is still bypassed. See §4.7.2 for the catchable-unwind set and the fence amendment.
+This is the one place in the language where a `panic` unwind runs cleanup. An *unexpected* panic (outside any `assert_panics` body) still terminates the process and bypasses cleanup, exactly as before. The one exception outside a test is the request frame of an HTTP server (§4.4.2 *A panic in a request*). With a panic hook in `main`, the hook runs at the panic point and cleanup is still bypassed. See §4.7.2 for the catchable-unwind set and the fence amendment.
 
 **Why a block, not a closure.** A closure (`fn() { ... }`) is a first-class value: a user could bind it (`let g = ...`) and hold a value whose invocation is panic-catchable, leaking panic recovery into ordinary code. The only guarantee the compiler enforces is about where a catch frame is **created**: a catch frame can only be created by code written lexically inside a `test { ... }` block (**E0833**). A recognized block is never a value, so no expression in the language has a panic-catching type, and `panic: Never` stays sound in the narrow sense that no signature can promise recovery. A closure written inside a test may still *contain* an `assert_panics` block. Nothing confines the resulting function value after that. It may be passed to ordinary code, stored in module-level mutable state, and invoked later from a plain `fn` with no test on the call stack. The block form also keeps the surface familiar: like `pytest.raises(...)` / Rust `#[should_panic(expected = "...")]`, you wrap the region and optionally assert the message.
 

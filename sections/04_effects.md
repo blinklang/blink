@@ -184,6 +184,7 @@ effect Crypto {
 effect Process {
     effect Spawn      // spawn child processes
     effect Signal     // send signals to processes
+    effect Trap       // take signals sent to this program (§4.4.8)
 }
 
 effect State          // reads or writes module-level `let mut` (leaf effect: no operations, no handler, §4.16)
@@ -527,7 +528,7 @@ fn main() ! IO {
 | `Time` / `Time.*` | `time` | `time.read() -> Instant` (wall clock), `time.monotonic() -> Monotonic`, `time.sleep(Duration)` (§3.2.3) |
 | `Rand` | `rand` | `rand.int(Range[Int])`, `rand.float()`, `rand.bytes(Int)` (§4.4.7) |
 | `Crypto` / `Crypto.*` | `crypto` | `crypto.random_bytes(Int)` (§4.4.12). `Crypto.Hash`, `Crypto.Sign`, `Crypto.Encrypt` and `Crypto.Decrypt` have no operations in v1. A digest is the pure `Sha256.of` or `Sha512.of` in `std.digest`, a MAC is in `std.mac` and a password hash is in `std.password` (§3.2.3); none of them needs an effect |
-| `Process` / `Process.*` | `process` | `process.run(...)`, `process.spawn(...)`, `process.wait(...)`, `process.signal(...)`, `process.exec(...)`, `process.can_limit(...)` (§4.4.8) |
+| `Process` / `Process.*` | `process` | `process.run(...)`, `process.spawn(...)`, `process.wait(...)`, `process.signal(...)`, `process.trap(...)`, `process.exec(...)`, `process.can_limit(...)` (§4.4.8) |
 
 `State` and `Async` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
 
@@ -1408,7 +1409,7 @@ HTTP error status codes (4xx, 5xx) are **not** `NetError` variants — they are 
 
 #### 4.4.2 Net.Listen Operations
 
-**Status: v1. Resolved by panel vote: 3-2 minimal value-server, 4-1 functional middleware, 3-2 typed error handler, 4-1 validation effect.**
+**Status: v1. Resolved by panel vote: 3-2 minimal value-server, 4-1 functional middleware, 3-2 typed error handler, 4-1 validation effect. Limits, stop and the request frame: see *Server limits*, *Stopping a server* and *A panic in a request* below.**
 
 The `Net.Listen` effect provides HTTP server capabilities. It has two operations: `listen` makes a `Server`, and `serve` starts it. Convenience methods register routes:
 
@@ -1434,6 +1435,7 @@ type Server {
     routes: List[Route]
     middleware: List[fn(fn(Request) -> Response) -> fn(Request) -> Response]
     error_handler: fn(Request, ServerError) -> Response = default_error_handler
+    limits: ServerLimits = ServerLimits {}
 }
 ```
 
@@ -1628,8 +1630,11 @@ type ServerError {
     HandlerPanic(msg: Str)
     Timeout(msg: Str)
     Internal(msg: Str)
+    Bind(msg: Str)
 }
 ```
+
+`serve` returns `Bind(msg)` when it cannot bind its host and port, for example when another process holds the port. `msg` names the address and the reason: `Bind("0.0.0.0:8080: address already in use")`. The error handler never gets `Bind`, because no request exists before the bind.
 
 Error handling is configurable via the `error_handler` field on `Server`:
 
@@ -1654,9 +1659,11 @@ fn json_response(status: Int, body: Str) -> Response {
 
 fn json_error_handler(req: Request, err: ServerError) -> Response {
     match err {
-        ServerError.HandlerPanic(msg) => json_response(500, error_json("internal_error", msg))
-        ServerError.Timeout(msg) => json_response(504, error_json("timeout", msg))
+        // The panic message stays in the server's log; the client does not see it.
+        ServerError.HandlerPanic(_) => json_response(500, error_json("internal_error", "internal error"))
+        ServerError.Timeout(msg) => json_response(503, error_json("timeout", msg))
         ServerError.Internal(msg) => json_response(500, error_json("internal_error", msg))
+        ServerError.Bind(msg) => json_response(500, error_json("internal_error", msg))   // serve returns Bind; this arm never runs
     }
 }
 
@@ -1677,7 +1684,205 @@ server.get("/api/users/:id", handle_get_user).on_error(json_error_handler)
 server.get("/pages/:slug", handle_page).on_error(html_error_handler)
 ```
 
-The default error handler returns a plain-text 500 response. The server catches a panic in a route handler, so the panic does not stop the server.
+The default error handler returns a plain-text response: 500 for `HandlerPanic` and `Internal`, 503 for `Timeout`. Its body never holds the text of a panic message. A panic in a route handler does not stop the server (*A panic in a request*, below).
+
+##### Server limits
+
+Each `Server` has a field `limits`. The type lives in `std.http`, and each field has a default:
+
+```blink pending
+import std.time.{Duration}
+
+pub type ServerLimits {
+    read: Duration = Duration.seconds(10)
+    idle: Duration = Duration.seconds(75)
+    write: Duration = Duration.seconds(10)
+    handler: Duration? = None
+    header_bytes: Int = 65536
+    body_bytes: Int = 1048576
+    connections: Int = 1024
+    drain: Duration = Duration.seconds(20)
+}
+```
+
+A program that needs a different limit sets only that field:
+
+```blink pending
+import std.time.{Duration}
+import std.http.{Request, Response, ServerLimits}
+
+fn start_upload_server() ! Net.Listen {
+    let mut server = net.listen("0.0.0.0", 8080)
+    server.limits = ServerLimits { body_bytes: 10485760, handler: Some(Duration.seconds(30)) }
+    server.post("/upload", handle_upload)
+    net.serve(server)
+}
+```
+
+Each limit, when it starts and stops, and what the client gets when the limit is reached:
+
+| Field | Default | Start and stop | What the client gets |
+|---|---|---|---|
+| `read` | 10 s | from the accept of the connection, or for a later request on a keep-alive connection from its first byte, to the last byte of its body | 408, then the server closes the connection |
+| `idle` | 75 s | from the last byte of a response on a keep-alive connection to the first byte of the next request | the server closes the connection; no response |
+| `write` | 10 s | from the first byte of a response to its last byte: the whole response, not each write | the server closes the connection; the response stops before its end |
+| `handler` | none | from the call of the middleware chain to its return | `error_handler(req, Timeout(msg))`, by default 503 (see below) |
+| `header_bytes` | 64 KiB | the bytes of the request line and all header lines | 431, then the server closes the connection |
+| `body_bytes` | 1 MiB | the bytes of the body | 413, then the server closes the connection |
+| `connections` | 1024 | the connections that are open at one time | the new client waits (see below) |
+| `drain` | 20 s | from the stop to the drain deadline | *Stopping a server*, below |
+
+A client that connects and sends no bytes gets 408 at 10 s, and the server closes the connection: the `read` clock starts at accept.
+
+A `Content-Length` above `body_bytes` gets 413 before the server reads the body. A chunked body gets 413 when the bytes that the server has read pass `body_bytes`.
+
+The `write` limit times the whole response. A large download on a slow client can reach it. A server that sends large bodies raises `write`:
+
+```blink fragment
+server.limits = ServerLimits { write: Duration.seconds(300) }
+```
+
+**Bad values.** A `Duration` of zero or less, or an `Int` of zero or less, is not a limit. `serve` then returns `Err(ServerError.Internal(msg))` before it binds, and `msg` names the field. No value of a field means "no limit", as for `timeout_ms` (§4.4.1 *Timeouts*). Only `handler` can be off, and `None` turns it off:
+
+```blink fragment
+server.limits = ServerLimits { body_bytes: 0 }
+net.serve(server)    // Err(ServerError.Internal("limits.body_bytes is 0: a limit must be above 0; 0 does not mean no limit"))
+```
+
+**A limit before a request exists.** The 408, 431 and 413 responses, and the 400 responses of *How the server reads a request*, come from the server. The server sends them before it has a `Request`, so `error_handler` does not run for them. When a request fails more than one check, the client gets the first answer in this order: 400, then 431, then 413.
+
+| Request | Answer |
+|---|---|
+| `GET /users/%FF` with 80 KiB of headers | 400 |
+| `POST /upload` with 80 KiB of headers and a 2 MiB body | 431 |
+| `POST /upload` with 1 KiB of headers and a 2 MiB body | 413 |
+
+The server writes no stderr line for each 408, 431 or 413. It counts them, and the drain-end line gives the counts (*Stopping a server*).
+
+**The handler limit.** `handler` is off by default, because a handler that the server stops waiting for can still finish its work: a `POST /charge` that takes 31 s under a 30 s limit charges the card, and the client gets 503 and can send the request again. When `handler` is set and the middleware chain has not returned in time, the server sends `error_handler(req, ServerError.Timeout(msg))`, and by default the client gets 503. The handler is not stopped. It runs on, and the server drops the `Response` that it returns late. The `timeout_ms` field of the `Request` that the handler gets keeps its default (§4.4.1); it does not show the handler limit.
+
+```blink pending
+import std.time.{Duration}
+import std.http.{Request, Response, ServerLimits}
+
+fn slow(req: Request) -> Response ! Time.Sleep {
+    time.sleep(Duration.seconds(5))
+    Response.ok("done")
+}
+// server.limits = ServerLimits { handler: Some(Duration.seconds(2)) }
+// GET /slow: the client gets 503 at t=2; `slow` returns at t=5, and the server drops "done"
+```
+
+**The connection cap.** `connections` counts the connections that are open, idle keep-alive connections too. At the cap, the server closes the keep-alive connection that has been idle for the longest time, and then accepts the new client. If no connection is idle, the server stops accepting. The new client waits in the queue of the operating system, and it gets normal service when a connection closes. The server does not send 503 at the cap.
+
+**Memory.** While a request is in progress, the server reads no bytes from its connection past the head and body of that request. A client that sends a second request before the first one has its response waits for the server to read it. So the request bytes that the server holds at one time are at most `connections × (header_bytes + body_bytes)`, about 1.06 GiB at the defaults. That figure does not include the memory that handlers use.
+
+**Waits of the server.** The waits of the server on its sockets (accept, read and write) do not use the places for foreign waits of §4.13, so the limit `BLINK_MAX_FOREIGN_WAITS` does not apply to them. A thousand idle keep-alive clients do not make a handler's own foreign wait wait for a place.
+
+##### Stopping a server
+
+`serve` runs until a stop. It never returns `Ok(())` without one. A stop comes from one of two places:
+
+- **SIGTERM or SIGINT, with no code.** While `serve` runs under the built-in `Net.Listen` handler, the server holds SIGTERM and SIGINT, and each one starts a drain. When `serve` returns, the default action of each signal comes back. A program that has opened a trap on a signal (§4.4.8 *Trapping signals*) before it calls `serve` keeps that signal, and `serve` does not hold it. A mock handler holds no signal.
+- **`server.stop_on(ch)`.** `ch` is a `Channel[T]` of any `T`. A drain starts when a value arrives on `ch`, or when `ch` closes. A program that calls `stop_on` keeps the SIGTERM and SIGINT drain as well.
+
+A program that needs no stop code writes none:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn main() ! Net.Listen {
+    let server = net.listen("0.0.0.0", 8080)
+    server.get("/slow", slow_handler)        // takes 3 s
+    net.serve(server)
+}
+// GET /slow at t=0; `kill -TERM <pid>` at t=1
+// the client gets 200 at t=3; serve returns Ok(()); exit 0
+```
+
+A program that stops the server itself passes a channel:
+
+```blink pending
+fn serve_until(server: Server, stop: Channel[()]) -> Result[(), ServerError] ! Net.Listen {
+    server.stop_on(stop)
+    net.serve(server)    // another task calls stop.send(()) or stop.close(): the drain starts
+}
+```
+
+**The drain.** A drain does these steps:
+
+1. The server closes its listener, so it accepts no new connection.
+2. The server closes each idle keep-alive connection.
+3. Each request in progress runs on. Its response holds `Connection: close`, and the server closes the connection after the response.
+4. When the last request ends before the drain deadline, `serve` returns `Ok(())`.
+
+When two `serve` calls run at the same time, one signal starts a drain in each. A drain stops the server only. A task that the program started next to `serve` runs on, and the program stops it itself.
+
+**The drain deadline.** `limits.drain` (20 s by default) after the stop, the requests that are still open end:
+
+- A request that has no started response gets `error_handler(req, ServerError.Timeout(msg))`, by default 503. The server sends it under the `write` limit, then closes the connection. The handler runs on, and the server drops the `Response` that it returns late. The `error_handler` call runs under the request frame (*A panic in a request*).
+- A request whose response has started gets no new response. The server closes its connection.
+
+`serve` then returns `Err(ServerError.Timeout(msg))`, and `msg` gives the number of requests that were still open. It returns only after the last handler task has ended, because a task does not outlive its scope (§4.13). So the drain time does not limit how long `serve` takes. A handler that never waits keeps `serve` from returning. Then only a second signal (below) or SIGKILL ends the process.
+
+```blink pending
+import std.time.{Duration}
+import std.http.{Request, Response, ServerLimits}
+
+fn stuck(req: Request) -> Response ! Time.Sleep {
+    time.sleep(Duration.seconds(60))
+    Response.ok("late")
+}
+// server.limits = ServerLimits { drain: Duration.seconds(5) }
+// GET /stuck at t=0; SIGTERM at t=1
+// t=6: the client gets 503, and the server closes the connection
+// t=60: `stuck` returns; serve returns Err(ServerError.Timeout("drain: 1 request still open after 5s"))
+```
+
+**A second signal.** While a drain that the server's own SIGTERM or SIGINT started runs, a second SIGTERM or SIGINT ends the process at once. The exit code is 128 plus the number of the signal: 143 for SIGTERM, 130 for SIGINT. No `exit()` or `close()` runs. When the program holds the signal with its own trap, this rule does not apply: the program decides what a second signal does.
+
+**What the server writes to stderr.** The server writes one line when a drain starts, one line at the drain deadline if requests are still open, and one line when the drain ends. The spec requires these facts and no other words:
+
+- At the start: what started the drain (the signal, or `stop_on`), the number of open requests, the drain time, and, for a signal that the server holds, that a second signal ends the process.
+- At the deadline: the number of requests that are still open, and that `serve` waits for their handlers.
+- At the end: the time that the drain took, and the counts of 408, 413 and 431 responses since `serve` started.
+
+Example output (the words are an example; the spec does not require them):
+
+```
+blink: SIGTERM: draining 3 open requests (up to 20s); a second SIGTERM or SIGINT ends the process
+blink: drain: 1 request still open after 20s; waiting for its handler
+blink: drain done in 23.4s; 408: 2, 413: 0, 431: 1
+```
+
+##### A panic in a request
+
+The built-in `Net.Listen` handler puts a frame of the runtime around each request: the middleware chain, the route handler and `error_handler`. It is a catch frame of §4.7.2. A panic in the frame unwinds. Each `with` in the frame runs `exit(false)` or `close()`, in LIFO order. Then the server calls `error_handler(req, ServerError.HandlerPanic(msg))`, by default a 500, and the server goes on. Other requests that run at the same time are not cancelled. No user code can make this frame or name it, and a mock `Net.Listen` handler has no frame: in a test, a panic in a handler that a mock calls is an ordinary panic.
+
+```blink
+import std.http.{Request, Response}
+
+type Lease { id: Int }
+impl Closeable for Lease {
+    fn close(self) ! IO.Print { io.println("released {self.id}") }
+}
+
+fn get_lease(req: Request) -> Response ! IO.Print {
+    with Lease { id: 7 } as lease {
+        panic("lease table is broken")
+    }
+}
+// GET /lease: stdout gets "released 7"; the client gets the default 500, with no panic text
+// stderr: blink: panic in GET /lease: lease table is broken at src/main.bl:10
+// the server goes on, and the next request gets served
+```
+
+- **The stderr line.** The server writes one line to stderr for each panic that the frame catches. The line holds the method, the route pattern (`/users/:id`, not the raw path), the panic message and its location. A panic in middleware before the router finds a route gives `no route` in place of the pattern. As for the drain lines, the spec requires those facts and not the words.
+- **A panic in `error_handler`.** The frame does not catch a second time. The client gets the plain-text 500 of the default error handler, the server closes the connection, and the server goes on.
+- **A panic in cleanup.** A `close()` or `exit(false)` that panics during this unwind follows the rule for a cleanup that panics during an armed unwind (§4.7.2): the first panic stays the cause, the other cleanups run, and the client gets the 500.
+- **`on_panic`.** The hook (§2.20) does not run for a panic that this frame catches. It runs only for a panic that no frame catches.
+- **Tasks.** A panic in an `async.scope` that the handler opens follows the rules of §4.13 first. If the panic leaves the call of the handler, this frame catches it.
+- **Faults that are not panics.** A fatal runtime error (out of memory, stack overflow) still ends the process (§4.7.2).
 
 ##### @requires Validation at System Boundaries
 
@@ -3364,7 +3569,7 @@ error[TypeError]: mismatched types
 
 #### 4.4.8 Process Operations
 
-The `process` handle is in scope when a function declares `! Process` or one of its sub-effects. `Process.Spawn` runs other programs, waits for them, and replaces this program with another one. It also covers the set-up of the process tree, such as `setpgid` (§9.1 *fd-Table and Process-Control Calls — Which Row*), and the limits on a child (*Child limits* below). `Process.Signal` sends signals to child processes.
+The `process` handle is in scope when a function declares `! Process` or one of its sub-effects. `Process.Spawn` runs other programs, waits for them, and replaces this program with another one. It also covers the set-up of the process tree, such as `setpgid` (§9.1 *fd-Table and Process-Control Calls — Which Row*), and the limits on a child (*Child limits* below). `Process.Signal` sends signals to child processes. `Process.Trap` takes signals that are sent to this program (*Trapping signals* below).
 
 `ChildEnv` says which environment variables a child gets. It describes the child's environment only. The type lives in `std.process`:
 
@@ -3412,6 +3617,7 @@ effect Process {
 | `process.exec` | `process.exec(cmd: Str, args: List[Str], *, env: ChildEnv = ChildEnv.Inherit, cwd: Str? = None) -> Result[Never, ProcessError]` | `Process.Spawn`, `Env.Exit` |
 | `process.can_limit` | `process.can_limit(which: LimitKind) -> Bool` | `Process.Spawn` |
 | `process.signal` | `process.signal(child: Child, sig: Int) -> Result[(), ProcessError]` | `Process.Signal` |
+| `process.trap` | `process.trap(sigs: List[Int]) -> Result[SignalTrap, ProcessError]` | `Process.Trap` |
 | `signal_name` | `signal_name(n: Int) -> Str` | none (a function of `std.process`, not an op) |
 
 **`cmd` is a program, not a command line.** `process.run("git", ["status", "--short"])` runs `git` with two arguments. No shell reads the arguments, so a space or a `$` in an argument is not special. Blink has no shell op. To run a shell command line, run the shell:
@@ -3464,6 +3670,7 @@ pub type ProcessOp {
     Wait
     Exec
     Signal
+    Trap
 }
 
 @derive(Debug)
@@ -3854,6 +4061,92 @@ fn describe(end: ChildEnd) -> Str {
         Signaled(n) => "killed by {signal_name(n)}"
         _ => "{end}"
     }
+}
+```
+
+**Trapping signals.** `process.trap(sigs)` takes the listed signals from their default action for the extent of a `with`. The operation is in `Process.Trap`, and the types live in `std.process`:
+
+```blink pending
+effect Process {
+    effect Trap {
+        /// Take each listed signal from its default action until the trap closes.
+        fn trap(sigs: List[Int]) -> Result[SignalTrap, ProcessError]
+    }
+}
+
+/// Closeable. close() gives back the default action of each signal and closes the channel.
+pub opaque type SignalTrap
+
+/// Each signal that arrives while the trap is open, as its number.
+pub fn SignalTrap.channel(self) -> Channel[Int]
+
+/// Make a SignalTrap in a handler. A test sends a fake signal on ch.
+pub fn SignalTrap.mock(ch: Channel[Int]) -> SignalTrap
+```
+
+While the trap is open, each listed signal arrives on the channel as its number, and its default action does not run. Two signals of one kind that arrive before the program reads one give one value, as POSIX merges them. `close()` gives back the default action and closes the channel, on each exit of the `with` (§4.7). A Ctrl-C that ends a script cleanly:
+
+```blink pending
+import std.process.{SIGINT}
+
+fn count_until_stopped() -> Result[(), ProcessError] ! Process.Trap, IO.Print {
+    with process.trap([SIGINT])? as trap {
+        let sigs = trap.channel()
+        sigs.recv()          // waits for Ctrl-C
+        io.println("stopped")
+    }
+    Ok(())
+}
+```
+
+A server with its own trap passes the channel to `stop_on` (§4.4.2 *Stopping a server*). Its trap takes the signal from `serve`, so a program that traps SIGTERM and does not pass the channel to `stop_on` turns off the drain on SIGTERM:
+
+```blink pending
+import std.process.{SIGTERM}
+
+fn run(server: Server) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, IO.Print {
+    with process.trap([SIGTERM])? as trap {
+        server.stop_on(trap.channel())
+        match net.serve(server) {
+            Ok(()) => io.println("drained")
+            Err(_) => io.println("serve failed")
+        }
+    }
+    Ok(())
+}
+```
+
+The errors of `process.trap` have `op: ProcessOp.Trap`, and `cmd` holds the name of the signal that failed:
+
+| Call | Result |
+|---|---|
+| `process.trap([SIGKILL])` | `Err` with `EINVAL`: SIGKILL and SIGSTOP cannot be trapped |
+| `process.trap([999])`, on a host with no signal 999 | `Err` with `EINVAL` |
+| `process.trap([SIGTERM])` while another trap on SIGTERM is open | `Err` with `EBUSY`: one trap for each signal |
+| `process.trap([SIGTERM])` while `serve` holds SIGTERM | `Err` with `EBUSY` |
+| `process.trap([SIGTERM])` before `serve` starts | `Ok`: the trap keeps SIGTERM, and `serve` does not hold it |
+
+`serve` takes SIGTERM and SIGINT only when it starts. A trap that closes while `serve` runs, for example a trap that another task opened, gives the signal back to its default action, not to `serve`. From then on that signal ends the process at once.
+
+A trap stays open until its `with` ends. A trap that `main` opens around the whole program keeps its signals from each `serve` that runs inside it.
+
+A server that must end at once on SIGTERM, with no drain, traps the signal and exits when it arrives. Exit code 143 is 128 + 15, the code that the default action gives:
+
+```blink pending
+import std.process.{SIGTERM}
+
+fn run_no_drain(server: Server) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, Env.Exit, Async {
+    with process.trap([SIGTERM])? as trap {
+        let sigs = trap.channel()
+        async.scope {
+            async.spawn(fn() {
+                sigs.recv()
+                env.exit(143)        // no drain
+            })
+            let _ = net.serve(server)
+        }
+    }
+    Ok(())
 }
 ```
 
@@ -4560,7 +4853,7 @@ fn cases(s: Stmt) -> Result[(), DBError] ! DB.Read {
 
 The first case is also the result when a program keeps a `Stmt` past the `with` of one connection and uses it under the handler of a second connection. §4.7.2 (*Scoped effect handlers*) shows this with the connections of a driver package.
 
-**Release.** `s.finalize()` frees the statement at once. A second `finalize` does nothing and gives `Ok(())`. `finalize` keeps the `Stmt` in the record of the handler and marks it as finalized. A later operation on it then gets the third Err above, not the first. When the `with` of a driver's connection exits, the driver finalizes every `Stmt` that is still open. That holds when the `with` exits by `?`, by `return`, by `break`, and by a panic that a catch frame catches (`assert_panics`, or a case of `for_each`). An uncaught panic skips `exit()` (§4.7.2, *`exit()` constraints*): the process ends, and the OS gets the memory back. The exit does not finalize a `Stmt` again that `finalize` freed, or that an earlier exit finalized.
+**Release.** `s.finalize()` frees the statement at once. A second `finalize` does nothing and gives `Ok(())`. `finalize` keeps the `Stmt` in the record of the handler and marks it as finalized. A later operation on it then gets the third Err above, not the first. When the `with` of a driver's connection exits, the driver finalizes every `Stmt` that is still open. That holds when the `with` exits by `?`, by `return`, by `break`, and by a panic that a catch frame catches (`assert_panics`, a case of `for_each`, or the request frame of `Net.Listen`). An uncaught panic skips `exit()` (§4.7.2, *`exit()` constraints*): the process ends, and the OS gets the memory back. The exit does not finalize a `Stmt` again that `finalize` freed, or that an earlier exit finalized.
 
 `Stmt` is `Closeable` (§3.6, §5.5). Its `close` performs the `finalize` operation through the handler. It never calls the driver directly, so `with ... as` works under a mock handler:
 
@@ -6174,17 +6467,18 @@ Both methods have an impl-chosen row (§4.15.2): each impl declares the effects 
 | `skip()` in a test block | `false` |
 | Expected panic caught by `assert_panics` (the *armed* boundary, §2.20) | `false` |
 | Panic caught by the case frame of `std.testing.for_each` (§8.10.2) | `false` |
+| Panic caught by the request frame of the built-in `Net.Listen` handler (§4.4.2 *A panic in a request*) | `false` |
 | Uncaught panic (`panic()`, arithmetic overflow, OOB index) outside a runtime catch frame, or a fatal runtime error | *bypasses `exit()` entirely* |
 
 A failed assertion in the cleanup that runs on any of these paths can change the test result. *Cleanup that fails an assertion*, below, gives the rule.
 
 A **fatal runtime error** is a fault the runtime cannot recover from: OOM, stack overflow, foreign code that ends the process, or a fault in a check inside the runtime that has no site in Blink code (§2.20, *A fault that the runtime raises*). The runtime ends the process at once. Nothing unwinds, and no `exit()` or `close()` runs.
 
-The runtime catch frames are the test runner's per-test boundary, the `?`/`return` desugar, and — within a test only — the boundary armed by an `assert_panics` block (§2.20) and the frame that the test runner puts around each case of `std.testing.for_each` (§8.10.2). The case frame records a panic in its case as `panicked` and the loop goes on. An enclosing `assert_panics` block does not see that panic. The case frame belongs to the test runner, and user code cannot create a frame of its own. The set of runtime catch boundaries is **exhaustively defined by this spec and cannot be extended by user code**. Introducing user-level panic recovery (e.g., `recover`, `catch_panic`) would require a separate spec amendment that re-evaluates `exit()`/`close()` semantics under the new boundary set.
+The runtime catch frames are the test runner's per-test boundary, the `?`/`return` desugar, and — within a test only — the boundary armed by an `assert_panics` block (§2.20) and the frame that the test runner puts around each case of `std.testing.for_each` (§8.10.2). Outside a test there is one more: the request frame that the built-in `Net.Listen` handler puts around each request (§4.4.2 *A panic in a request*). It turns a panic into a call of `error_handler` with `HandlerPanic`, and the server goes on. The case frame records a panic in its case as `panicked` and the loop goes on. An enclosing `assert_panics` block does not see that panic. The case frame belongs to the test runner, the request frame belongs to the runtime, and user code cannot create a frame of its own. The set of runtime catch boundaries is **exhaustively defined by this spec and cannot be extended by user code**. Introducing user-level panic recovery (e.g., `recover`, `catch_panic`) would require a separate spec amendment that re-evaluates `exit()`/`close()` semantics under the new boundary set.
 
 **A panic hook is not a catch boundary.** A hook installed with `on_panic` (§2.20) runs at the panic point. It cannot return, no frame unwinds, and no `exit()` or `close()` runs. So the last row of the table above holds with a hook, too: the hook only replaces the default report and the exit code (101).
 
-**Amendment — `assert_panics` extends the catchable-unwind set (compiler-managed, not user-extensible).** Be precise about what changed: outside a test, a real `panic()` does *not* unwind to any in-process catch frame — it terminates the process and bypasses `exit()`/`close()` (the last row above). `assert_panics` (§2.20) genuinely *adds* a new catch boundary: within the dynamic extent of its block, a panic is caught and converted to a test pass/fail rather than terminating the process. This boundary is **compiler-managed and test-only** — only an `assert_panics` block arms it, is rejected outside a test (E0833), is not nestable (E0834), and exposes **no user-nameable symbol** (there is no `recover`/`catch_panic` a user can call). It therefore does not extend the set of catch boundaries reachable by *user code*; the user-extensible set remains empty, and the fence above holds.
+**Amendment — `assert_panics` extends the catchable-unwind set (compiler-managed, not user-extensible).** Be precise about what changed: outside a test, a real `panic()` does *not* unwind to any in-process catch frame, except the request frame of the built-in `Net.Listen` handler — it terminates the process and bypasses `exit()`/`close()` (the last row above). `assert_panics` (§2.20) genuinely *adds* a new catch boundary: within the dynamic extent of its block, a panic is caught and converted to a test pass/fail rather than terminating the process. This boundary is **compiler-managed and test-only** — only an `assert_panics` block arms it, is rejected outside a test (E0833), is not nestable (E0834), and exposes **no user-nameable symbol** (there is no `recover`/`catch_panic` a user can call). It therefore does not extend the set of catch boundaries reachable by *user code*; the user-extensible set remains empty, and the fence above holds.
 
 The `panic: Never` typing claim (§2.20, *`panic()` Function*) is preserved: the `assert_panics` construct has type `()`, its body is a recognized block (not a reified `fn` value), and the `matching:` argument binds nothing into user scope — so no user expression acquires a type that witnesses the panic. As with `Scoped.exit(false)` itself, the cleanup that runs during an armed-panic unwind cannot receive the panic value, cannot inspect any discriminant beyond `ok: Bool`, cannot suppress the unwind, and cannot rescue the test.
 
