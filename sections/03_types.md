@@ -2202,7 +2202,7 @@ fn f(u: U64) {
 
 **Low bits.** No method drops bits to make a value fit. Mask the value, then convert it. The mask makes the `unwrap` safe:
 
-```blink pending
+```blink
 fn main() {
     let n = 300
     let low = (n & 0xFF).to_u8_checked().unwrap()   // U8: 44

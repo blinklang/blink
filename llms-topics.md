@@ -383,6 +383,8 @@ Value methods on the sized ints and `Int`:
 conversion matrix between sized ints — see the `From` / `TryFrom`
 traits in `std.traits`.
 
+Each pair below has a method `.to_X_checked()` that returns `Result[X, ConversionError]` and is the same call as `X.try_from(x)`. The pairs are the narrowings of the table in §3c.3 and three more that have an impl (`I32` to `I8` and `I16`, `I16` to `I8`). The pairs: `Int` to `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`; `U64` to `Int`, `U8`, `U16`, `U32`; `I32` to `I8`, `I16`, `U8`, `U16`, `U32`; `I16` to `I8`, `U8`, `U16`; `I8` to `U8`; `U32` to `I32`, `U8`, `U16`; `U16` to `I16`, `U8`; `U8` to `I8`. A pair not listed (such as `U16` to `I8` or `I8` to `U16`) has no checked method. `Float` has `.to_int_checked()`, `.to_i8_checked()` to `.to_i32_checked()` and `.to_u8_checked()` to `.to_u64_checked()`: `Err` for a NaN, an infinity, a fraction (`-0.5` too) and a value out of range; `-0.0` gives `Ok(0)`.
+
 No implicit promotion between sized types and `Int`. Always use `.to_int()` to widen.
 
 `Int`, the sized ints, `Char` and `Str` have `.eq(other) -> Bool` and `.cmp(other) -> Ordering`. `Bool` has `.eq(other)`.
@@ -846,7 +848,7 @@ A tuple's `debug()` is each element's debug text, joined by `", "` in parenthese
 | `.is_finite()` | Bool | `true` unless the value is a NaN or an infinity; built-in, no import (`F32` too) |
 | `.is_infinite()` | Bool | `true` for `inf` and `-inf` only; a NaN is neither finite nor infinite |
 | `.truncate()` | Int | Drop the fraction |
-| `.to_int_checked()` | Result | Float to Int; fails out of range |
+| `.to_int_checked()` / `.to_u64_checked()` | Result[T, ConversionError] | Float to an integer type (also `to_i8_checked` to `to_u32_checked`); `Err` for NaN, infinity, a fraction or out of range; `-0.0` is `Ok(0)`. Same as `T.try_from(f)` |
 | `.to_f32_checked()` | Result[F32, ConversionError] | Nearest `F32` (ties to even); `Err` only for a finite value too large for `F32`; NaN and infinities convert. Same as `F32.try_from(f)`. `x.to_float()` on an `F32` widens exactly |
 | `.to_bits()` | U64 | IEEE 754 bit pattern (`F32`: `U32`); not a conversion |
 | `Float.from_bits(b)` | Float | Value with bit pattern `b: U64` (`F32.from_bits(U32)`); every pattern is valid, NaN payloads are kept |
