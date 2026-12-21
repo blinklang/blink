@@ -4055,8 +4055,11 @@ pub fn create_user(id: Int, email: Str) -> Result[User, ValidationError] ! DB {
 
 // When called from an HTTP handler, the compiler inserts runtime checks:
 pub fn handle_create_user(req: Request) -> Response ! IO, DB {
-    let id = req.param("id").parse_int()?
-    let email = req.param("email")?
+    let id = match (req.param("id") ?? "").parse_int() {
+        Ok(n) => n
+        Err(_) => return Response.bad_request("id must be an integer")
+    }
+    let email = req.query("email") ?? ""
     // Compiler inserts: runtime check that id > 0 and email.len() > 0
     // Violation returns a structured 400 error, not a panic
     let user = create_user(id, email)?
@@ -4130,7 +4133,7 @@ import std.http.{Request, Response}
 
 // FUTURE SYNTAX — not finalized
 fn handle_query(req: Request) -> Response ! IO, DB {
-    let user_input = req.param("q")           // tainted: Net.Read
+    let user_input = req.query("q") ?? ""     // tainted: Net.Read
     // let results = db.query(user_input)      // ERROR: Net.Read value flows to DB.Write
     let sanitized = sql.escape(user_input)     // sanitized: taint cleared
     let results = db.query(sanitized)          // OK

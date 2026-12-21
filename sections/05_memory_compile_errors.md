@@ -10,7 +10,7 @@ The programmer does not think about memory. There are no lifetime annotations, n
 import std.http.{Request, Response}
 
 fn process_request(req: Request) -> Response ! DB, IO {
-    let user = db.find_user(req.user_id)?
+    let user = db.find_user(req.param("id") ?? "")?
     let items = db.get_items(user.id)?
     let summary = build_summary(items)     // the runtime frees it when it is no longer in use
     io.println("Processed {items.len()} items")
@@ -1271,16 +1271,17 @@ fn get_display_name(user_id: Int) -> Result[Str, DBError] ! DB {
 
 **Simple propagation through a call chain:**
 
-```blink
+```blink fragment
 type AppError {
     DB(DBError)
     Net(NetError)
+    Text(ConversionError)
     Parse(ParseError)
 }
 
 fn fetch_weather(city: Str) -> Result[Weather, AppError] ! Net {
     let response = net.get("https://api.weather.com/{city}")?
-    let weather = json.parse[Weather](response.body)?
+    let weather = json.parse[Weather](response.body.to_str()?)?
     Ok(weather)
 }
 

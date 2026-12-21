@@ -3946,7 +3946,7 @@ The name keeps its type, effect row included. Const means that the value is fixe
 
 A generic function, and a trait-qualified method, needs an expected type that fixes each type parameter (§3.4 *A generic function named as a value*). With no expected type, the error is `CannotInferType` (E0301).
 
-```blink
+```blink pending
 import std.http.{Request, Response}
 
 type ServerError {
@@ -3955,7 +3955,7 @@ type ServerError {
 
 fn default_error_handler(req: Request, err: ServerError) -> Response {
     match err {
-        ServerError.Internal(msg) => Response { status: 500, body: msg, headers: Map.new() }
+        ServerError.Internal(msg) => Response.new(500, msg)
     }
 }
 fn log_line(s: Str) ! IO { io.println(s) }
@@ -4518,7 +4518,7 @@ impl Matcher for Route {
 }
 
 fn dispatch(r: Route, req: Request, fallback: Route) -> Response {
-    let h = if r.match(req.path) { r.handler } else { fallback.handler }
+    let h = if r.match(req.path()) { r.handler } else { fallback.handler }
     h(req)
 }
 

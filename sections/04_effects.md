@@ -871,7 +871,7 @@ effect Net {
 
 **Handler implementors implement `request()` only.** The verb methods are derived operations (§4.7.1): each one builds a `Request` and calls `net.request`. When a handler omits a verb, the verb's body runs and its `net.request` call reaches that same handler. A handler can also implement a verb directly (e.g., for caching GET responses) and omit `request`; the omitted `request` then goes to the enclosing handler.
 
-```blink
+```blink pending
 import std.http.{NetError, Request, Response}
 
 // Minimal mock — one method covers all HTTP verbs
@@ -879,7 +879,7 @@ fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
     handler Net.Connect {
         fn request(req: Request) -> Result[Response, NetError] {
             match responses.get(req.url) {
-                Some(body) => Ok(Response { status: 200, body: body, headers: Map.new() })
+                Some(body) => Ok(Response.new(200, body))
                 None => Err(NetError.ConnectionRefused("mock: no response for {req.url}"))
             }
         }
@@ -887,31 +887,75 @@ fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
 }
 ```
 
-**The `Request` type** is a struct in `std.http`. `Request.new` is an ordinary type-scoped function (§2.12.3). The methods of the `RequestOps` trait each return a changed copy, so calls chain:
+**The message types.** `Request` and `Response` are structs in `std.http`. `Headers` is an opaque type of `std.http` (§2.12.2) that holds the header lines of a message in order. `Request.new`, `Headers.new` and the `Response` constructors are ordinary type-scoped functions (§2.12.3). Each `with_` method returns a changed copy, so calls chain:
 
-```blink
+```blink pending
+import std.json.{JsonError, JsonValue}
+
 pub type Request {
     method: Str
-    url: Str
-    body: Str = ""
-    headers: Map[Str, Str]
+    url: Str                            // as sent: scheme, host, path and query
+    headers: Headers = Headers {}
+    body: Bytes
+    params: List[(Str, Str)] = []       // route parameters, which the router fills
     timeout_ms: Int = 30000
 }
 
-pub fn Request.new(method: Str, url: Str) -> Request {
-    Request { method: method, url: url, headers: Map.new() }
+pub type Response {
+    status: Int
+    headers: Headers = Headers {}
+    body: Bytes
+}
+
+/// Opaque. The header lines of a message, in order. Implements Clone and Debug.
+pub opaque type Headers
+
+pub fn Headers.new() -> Headers                         // no lines
+pub fn Request.new(method: Str, url: Str) -> Request    // no header lines, an empty body
+
+pub trait HeadersOps {
+    fn get(self, name: Str) -> Option[Str]
+    fn get_all(self, name: Str) -> List[Str]
+    fn entries(self) -> List[(Str, Str)]
 }
 
 pub trait RequestOps {
+    fn path(self) -> Str
+    fn param(self, name: Str) -> Option[Str]
+    fn query(self, name: Str) -> Option[Str]
+    fn query_all(self, name: Str) -> List[Str]
+    fn header(self, name: Str) -> Option[Str]
+    fn cookie(self, name: Str) -> Option[Str]
+    fn json(self) -> Result[JsonValue, JsonError]
     fn with_body(self, body: Str) -> Request
+    fn with_body_bytes(self, body: Bytes) -> Request
     fn with_header(self, name: Str, value: Str) -> Request
+    fn with_added_header(self, name: Str, value: Str) -> Request
+    fn with_query(self, name: Str, value: Str) -> Request
+    fn with_param(self, name: Str, value: Str) -> Request
     fn with_timeout(self, ms: Int) -> Request
+}
+
+pub trait ResponseOps {
+    fn header(self, name: Str) -> Option[Str]
+    fn json(self) -> Result[JsonValue, JsonError]
+    fn is_ok(self) -> Bool
+    fn with_header(self, name: Str, value: Str) -> Response
+    fn with_added_header(self, name: Str, value: Str) -> Response
+}
+```
+
+`Headers {}` is the empty value. Only `std.http` can write that literal, because the type is opaque; a program writes `Headers.new()`. Because `headers` has a default, a literal can leave it out. `body` has no default, so a `Request` literal writes it, and `Request.new` gives an empty body:
+
+```blink pending
+fn png(data: Bytes) -> Response {
+    Response { status: 200, body: data }.with_header("Content-Type", "image/png")
 }
 ```
 
 Simple cases stay simple. Complex cases use the builder:
 
-```blink
+```blink pending
 import std.http.{NetError, Request, Response}
 
 fn list_users() -> Result[Response, NetError] ! Net.Connect {
@@ -920,6 +964,7 @@ fn list_users() -> Result[Response, NetError] ! Net.Connect {
 
 fn list_users_as(token: Str) -> Result[Response, NetError] ! Net.Connect {
     let req = Request.new("GET", "https://api.example.com/users")
+        .with_query("page", "2")
         .with_header("Authorization", "Bearer {token}")
         .with_timeout(5000)
     net.request(req)
@@ -930,30 +975,140 @@ fn add_user(user_json: Str) -> Result[Response, NetError] ! Net.Connect {
 }
 ```
 
-**The `Response` type** is a struct in `std.http`. Its fields are directly accessible and pattern-matchable, and the `ResponseOps` trait gives its methods:
+**Reads give an `Option`.** `param`, `query` and `header` give `Some(value)` when the message has the item and `None` when it does not. No read panics. A name with no value (`?q`) and a name with an empty value (`?q=`) both give `Some("")`. `param` reads route parameters only, and `query` reads the query string only:
 
-```blink
-import std.json.{JsonError, JsonValue}
+```blink pending
+import std.http.{Request}
 
-pub type Response {
-    status: Int
-    body: Str
-    headers: Map[Str, Str]
+test "reads give Option, and absent is None" {
+    let r = Request.new("GET", "https://x.dev/users/7?q=&flag&tag=a+b&tag=c%2Bd")
+        .with_param("id", "7")
+        .with_header("X-Trace", "t1")
+    assert_eq(r.param("id"), Some("7"))
+    assert_eq(r.param("q"), None)                   // `q` is in the query, not in the route
+    assert_eq(r.query("id"), None)                  // `id` is in the route, not in the query
+    assert_eq(r.query("q"), Some(""))               // `q=`
+    assert_eq(r.query("flag"), Some(""))            // `flag` with no `=`
+    assert_eq(r.query("tag"), Some("a b"))          // the first; `+` is a space in a query
+    assert_eq(r.query_all("tag"), ["a b", "c+d"])   // each value, in order
+    assert_eq(r.query_all("page"), [])
+    assert_eq(r.header("x-trace"), Some("t1"))      // names compare without ASCII case
+    assert_eq(r.header("X-Other"), None)
 }
+```
 
-pub trait ResponseOps {
-    fn json(self) -> Result[JsonValue, JsonError]
-    fn header(self, name: Str) -> Option[Str]
-    fn is_ok(self) -> Bool
+In a handler that the server runs, `r.query("x") == None` means only that the query string has no `x`. A request with a bad escape never reaches a handler (§4.4.2 *How the server reads a request*).
+
+**`path()` and `url`.** `url` holds the text as it was sent. `path()` is a method that reads the path from `url` at each call. It gives no scheme, host, query or fragment, and it does not decode. An empty path gives `"/"`:
+
+```blink pending
+import std.http.{Request}
+
+test "path() is raw and has no query" {
+    assert_eq(Request.new("GET", "https://x.dev").path(), "/")
+    assert_eq(Request.new("GET", "https://x.dev/a/b?x=1#top").path(), "/a/b")
+    assert_eq(Request.new("GET", "/users/a%2Fb").path(), "/users/a%2Fb")
+}
+```
+
+**Decoding.** `param`, `query` and `query_all` give decoded text: each `%XX` escape decodes once, and in a query `+` is a space. A bad escape is a `%` that two hex digits do not follow (`%zz`, `100%`), or an escape whose bytes are not a valid `Str` (`%FF`, `%00`). On a request that a program builds, a query pair with a bad escape is skipped, so the read gives `None`. The server answers 400 to such a request before a handler runs (§4.4.2):
+
+```blink pending
+import std.http.{Request}
+
+test "a query pair with a bad escape is skipped" {
+    let r = Request.new("GET", "/x?q=%zz&n=1&p=a%FF")
+    assert_eq(r.query("q"), None)
+    assert_eq(r.query("p"), None)
+    assert_eq(r.query("n"), Some("1"))
+}
+```
+
+**Route parameters.** The router fills `params` (§4.4.2). A request that no router matched has no parameters, so `param` gives `None`. `with_param(name, value)` sets a route parameter, for a test of a route handler: it replaces a parameter of that name, or adds one. It does not change `url`. To add a value to the query string, use `with_query`:
+
+```blink pending
+import std.http.{Request}
+
+test "with_param sets a route parameter" {
+    let r = Request.new("GET", "/users/7").with_param("id", "7")
+    assert_eq(r.param("id"), Some("7"))
+    assert_eq(r.with_param("id", "8").param("id"), Some("8"))     // replaces
+    assert_eq(r.query("id"), None)                                // not in the query string
+    assert_eq(Request.new("GET", "/users/7").param("id"), None)   // no router matched
+    assert_eq(Request { params: [("id", "9")], ..r }.param("id"), Some("9"))
+}
+```
+
+**Query values.** `with_query(name, value)` encodes the name and the value, and appends the pair to `url` after a `?` or an `&`. It encodes a space as `%20`:
+
+```blink pending
+import std.http.{Request}
+
+test "with_query encodes and appends" {
+    let r = Request.new("GET", "https://x.dev/s").with_query("q", "a&b c")
+    assert_eq(r.url, "https://x.dev/s?q=a%26b%20c")
+    assert_eq(r.with_query("n", "1").url, "https://x.dev/s?q=a%26b%20c&n=1")
+    assert_eq(r.query("q"), Some("a&b c"))
+}
+```
+
+**Header lines.** `headers` keeps each line in order, with the name as it was written or received. Header names compare without ASCII case. `header(name)` and `headers.get(name)` give the first line of that name; lines are never joined. `headers.get_all(name)` gives each value of the name, in order, and `headers.entries()` gives each line. `with_header` replaces all lines of the name, and `with_added_header` adds a line. `Headers` has no method that changes it. This spec writes `r.header(name)` for one value:
+
+```blink pending
+import std.http.{Response}
+
+test "header lines" {
+    let resp = Response.new(200, "ok")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("set-cookie", "b=2")
+    assert_eq(resp.header("SET-COOKIE"), Some("a=1"))             // the first line
+    assert_eq(resp.headers.get_all("Set-Cookie"), ["a=1", "b=2"])
+    assert_eq(resp.headers.entries(), [("Set-Cookie", "a=1"), ("set-cookie", "b=2")])
+
+    let one = resp.with_header("Set-Cookie", "c=3")              // replaces both lines
+    assert_eq(one.headers.get_all("set-cookie"), ["c=3"])
+}
+```
+
+**Cookies.** `cookie(name)` reads the `Cookie` lines of a request. It gives the value of the first cookie with exactly that name, from all `Cookie` lines in order. Cookie names compare with case, and the value is not decoded. There is no other cookie method: a response sets a cookie with `with_added_header("Set-Cookie", ...)`:
+
+```blink pending
+import std.http.{Request}
+
+test "cookie" {
+    let r = Request.new("GET", "/").with_header("Cookie", "xsid=9; sid=abc")
+    assert_eq(r.cookie("sid"), Some("abc"))
+    assert_eq(r.cookie("SID"), None)                  // cookie names compare with case
+    assert_eq(r.cookie("x"), None)
+    let two = r.with_added_header("Cookie", "sid=def; t=%41")
+    assert_eq(two.cookie("sid"), Some("abc"))         // the first match
+    assert_eq(two.cookie("t"), Some("%41"))           // from the second line, not decoded
+}
+```
+
+**The body.** `body` holds bytes on both messages. A body that is not UTF-8 is not a transport failure and not a 400: the client gets `Ok(resp)`, and a route handler runs. For the body as text, call `body.to_str()` (§3.2); it gives `Err` for bytes that are not UTF-8. `json()` gives `Err(JsonError)` for such a body, as for text that is not JSON. `with_body(Str)` sets a text body, and `with_body_bytes(Bytes)` sets any body:
+
+```blink pending
+import std.http.{Request}
+
+test "a body that is not UTF-8" {
+    let r = Request.new("POST", "/upload").with_body_bytes(Bytes.from_list([0xFF, 0x00]))
+    assert_eq(r.body.len(), 2)
+    assert(r.body.to_str().is_err())
+    assert(r.json().is_err())
+    assert_eq(Request.new("POST", "/").with_body("{\"a\":1}").body.to_str().is_ok(), true)
 }
 ```
 
 Pattern matching on a response is natural. The type of the matched value decides what `Response` names in the pattern (§3.5 *Brace patterns*), so this file needs no import:
 
-```blink
+```blink pending
 fn page(url: Str) -> Result[Str, Str] ! Net.Connect {
     match net.get(url) {
-        Ok(Response { status: 200, body, .. }) => Ok(body)
+        Ok(Response { status: 200, body, .. }) => match body.to_str() {
+            Ok(text) => Ok(text)
+            Err(_) => Err("the page is not text")
+        }
         Ok(Response { status: 404, .. }) => Err("not found")
         Ok(Response { status, .. }) => Err("unexpected status {status}")
         Err(_) => Err("request failed")
@@ -961,7 +1116,62 @@ fn page(url: Str) -> Result[Str, Str] ! Net.Connect {
 }
 ```
 
-**Where the names come from.** `Request`, `Response`, `RequestOps` and `ResponseOps` are ordinary `pub` items of `std.http`. They are not in the prelude and are not compiler-known type names (§10.6). A file imports one of them only to write its name. A call to a `net` operation, a field read and a method call write no such name, so they need no import:
+**`Response` constructors.** `Response.new` sets no header. `ok` and the four error forms set `Content-Type: text/plain; charset=utf-8`. `Response.json` encodes its argument as JSON (§3.6.2) and sets `Content-Type: application/json`:
+
+```blink pending
+pub fn Response.new(status: Int, body: Str) -> Response               // no header lines
+pub fn Response.ok(body: Str) -> Response                             // 200
+pub fn Response.bad_request(msg: Str) -> Response                     // 400
+pub fn Response.unauthorized(msg: Str) -> Response                    // 401
+pub fn Response.not_found(msg: Str) -> Response                       // 404
+pub fn Response.internal_error(msg: Str) -> Response                  // 500
+pub fn Response.json[T: Serialize](value: T) -> Response              // 200
+```
+
+```blink pending
+import std.http.{Response}
+
+test "the constructors" {
+    assert_eq(Response.new(200, "hi").headers.entries(), [])
+    assert_eq(Response.ok("hi").header("content-type"), Some("text/plain; charset=utf-8"))
+    assert_eq(Response.not_found("no user").status, 404)
+    let j = Response.json([1, 2])
+    assert_eq(j.header("Content-Type"), Some("application/json"))
+    assert_eq(j.body, Bytes.from_str("[1,2]"))
+}
+```
+
+`Response.json(value)` is a type-scoped function, and `resp.json()` is a method that reads a body. The two names do not collide (§2.12.3, §3.4 *A method called through its type name*).
+
+**The send check.** `with_header` and `with_added_header` take any `Str` and cannot fail. The check runs when a message is sent, before its first byte. A header line fails when its name is empty or is not an HTTP token, or when its value holds a control character other than tab (CR, LF and NUL are such characters). The check does not remove or change a line. Its message names the header and never shows the value. On the client, a bad header line or a method that is not an HTTP token gives `Err(NetError.InvalidRequest(msg))`, and a `url` with a space or a control character gives `Err(NetError.InvalidUrl(msg))`. No byte goes out in either case:
+
+```blink pending
+import std.http.{NetError, Request}
+
+fn me(token: Str) -> Str ! Net.Connect {
+    let req = Request.new("GET", "https://api.example.com/me")
+        .with_header("Authorization", "Bearer {token}")
+    match net.request(req) {
+        Ok(resp) => "status {resp.status}"
+        // token "a\r\nX-Admin: 1" gives: header `Authorization`: the value holds a control character (CR)
+        Err(NetError.InvalidRequest(msg)) => msg
+        Err(_) => "failed"
+    }
+}
+```
+
+The check is part of the std handler that sends the message. A `Net.Connect` handler that a program writes, such as `mock_net` above, gets the `Request` as it is, and no check runs. The server side of the check is in §4.4.2 *Sending a response*.
+
+A header value that the client receives and that is not a valid `Str` gives `Err(NetError.ProtocolError(msg))`.
+
+**Timeouts.** `timeout_ms` limits a client call. A value of `0` or less gives `Err(NetError.Timeout(msg))` at once, with no connection. The message states the value and says that `0` does not mean "no limit". No value of `timeout_ms` means "no limit":
+
+```blink fragment
+let req = Request.new("GET", "https://x.dev").with_timeout(0)
+net.request(req)    // Err(NetError.Timeout("timeout_ms is 0: a timeout must be above 0; 0 does not mean no limit"))
+```
+
+**Where the names come from.** `Request`, `Response`, `Headers`, `RequestOps`, `ResponseOps` and `HeadersOps` are ordinary `pub` items of `std.http`. They are not in the prelude and are not compiler-known type names (§10.6). A file imports one of them only to write its name. A call to a `net` operation, a field read and a method call write no such name, so they need no import:
 
 ```blink
 fn is_up(url: Str) -> Bool ! Net.Connect {      // no import in this file
@@ -992,7 +1202,7 @@ fn status(url: Str) -> Int ! Net.Connect {
 }
 ```
 
-`std.http` is the only import path of the four items. `std.net` does not re-export them:
+`std.http` is the only import path of the six items. `std.net` does not re-export them:
 
 ```blink
 import std.net.{NetError, Request}              // error[UnknownImportName]: `Request` is in `std.http`
@@ -1016,21 +1226,43 @@ fn no_trust() -> Handler[Net.Connect] {
 }
 ```
 
-The two traits are not sealed (compare §3.2 *Trait Summary*). A program can implement them for its own type:
+The three traits are not sealed (compare §3.2 *Trait Summary*). A program can implement them for its own type. An impl of `RequestOps` gives every method of the trait:
 
-```blink
+```blink pending
 import std.http.{Request, RequestOps}
+import std.json.{JsonError, JsonValue}
 
 type Draft {
     base: Request
 }
 
 impl RequestOps for Draft {
+    fn path(self) -> Str { self.base.path() }
+    fn param(self, name: Str) -> Option[Str] { self.base.param(name) }
+    fn query(self, name: Str) -> Option[Str] { self.base.query(name) }
+    fn query_all(self, name: Str) -> List[Str] { self.base.query_all(name) }
+    fn header(self, name: Str) -> Option[Str] { self.base.header(name) }
+    fn cookie(self, name: Str) -> Option[Str] { self.base.cookie(name) }
+    fn json(self) -> Result[JsonValue, JsonError] { self.base.json() }
     fn with_body(self, body: Str) -> Request { self.base.with_body(body) }
+    fn with_body_bytes(self, body: Bytes) -> Request { self.base.with_body_bytes(body) }
     fn with_header(self, name: Str, value: Str) -> Request { self.base.with_header(name, value) }
+    fn with_added_header(self, name: Str, value: Str) -> Request { self.base.with_added_header(name, value) }
+    fn with_query(self, name: Str, value: Str) -> Request { self.base.with_query(name, value) }
+    fn with_param(self, name: Str, value: Str) -> Request { self.base.with_param(name, value) }
     fn with_timeout(self, ms: Int) -> Request { self.base.with_timeout(ms) }
 }
 ```
+
+**Mistakes with the message types.** Each has one code and one repair:
+
+| Mistake | Error | Help |
+|---------|-------|------|
+| `req.path`, with no `()` | E0525 | `path` is a method: `req.path()` |
+| `Response { status: 200, body: "x" }` | E0300 | `body` is `Bytes`: `Bytes.from_str("x")`, or `Response.new(200, "x")` |
+| `resp.text()` | E0505 | `resp.body.to_str()` |
+| `resp.header_all("set-cookie")` | E0505 | `resp.headers.get_all("set-cookie")` |
+| `Response.json(resp)`, with `resp` a `Response` | E0306 | to read a body as JSON, write `resp.json()` |
 
 **A missing import.** Each mistake has one code and one repair:
 
@@ -1064,17 +1296,17 @@ fn build(url: Str) -> Str {
 }
 ```
 
-```blink
+```blink pending
 import std.http.{Request}
 
 fn answer(r: Request) -> Response {             // error[ImportNotSelected]: help: add `Response` to the import list of `std.http`
-    Response { status: 200, body: r.url, headers: Map.new() }
+    Response { status: 200, body: Bytes.from_str(r.url) }
 }
 ```
 
 **One type for client and server.** A route handler (§4.4.2) gets the same `Request` that a client sends, and returns the same `Response` that a client receives. So a test can send client calls to a route handler with no server and no conversion:
 
-```blink
+```blink pending
 import std.http.{NetError, Request, Response}
 
 fn in_process(h: fn(Request) -> Response) -> Handler[Net.Connect] {
@@ -1086,20 +1318,20 @@ fn in_process(h: fn(Request) -> Response) -> Handler[Net.Connect] {
 }
 
 fn echo(req: Request) -> Response {
-    Response { status: 200, body: req.url, headers: Map.new() }
+    Response.ok(req.path())
 }
 
 test "a client call reaches the route handler" {
     with in_process(echo) {
-        match net.get("/health") {
-            Ok(r) => assert_eq(r.body, "/health")
+        match net.get("/health?x=1") {
+            Ok(r) => assert_eq(r.body.to_str(), Ok("/health"))
             Err(_) => assert(false)
         }
     }
 }
 ```
 
-Some data has a use on one side only. For example, `timeout_ms` limits a client call.
+Some data has a use on one side only. For example, `timeout_ms` limits a client call, and the router fills `params` on the server. A request that the server parses holds the default `timeout_ms` of 30000, so a handler that passes it on to `net.request` gets that limit.
 
 **The `NetError` type** of `std.net` covers transport-level failures:
 
@@ -1116,6 +1348,7 @@ type NetError {
     Os(op: Str, code: Errno)
     InvalidAddr(input: Str)
     InvalidCredential(msg: Str)
+    InvalidRequest(msg: Str)
 }
 
 type TlsFailure {
@@ -1134,14 +1367,17 @@ type TlsFailure {
 - An `EAGAIN` or `EWOULDBLOCK` after a socket timeout (`set_timeout`) is `Timeout`, not `Os`.
 - `TlsError(kind, msg)` reports a failure of a TLS stream (§4.4.6 *TLS stream sockets*). `kind` tells when and why the failure occurred; `msg` gives the detail and the fix. The table *TLS failure kinds* in §4.4.6 gives the kind of each failure.
 - `InvalidCredential(msg)` reports PEM data that `TlsRoots.from_pem` or `ClientIdentity.from_pem` (§4.4.6) cannot load. No connection function returns it.
+- `InvalidRequest(msg)` reports a request that the send check rejects before its first byte: a bad header line, or a method that is not an HTTP token (*The send check* above). `msg` names the header or the method, and never shows a header value.
+- `Timeout(msg)` also reports a `timeout_ms` of `0` or less, at once and with no connection (*Timeouts* above).
+- `ProtocolError(msg)` also reports a received header value that is not a valid `Str`.
 - A wait that one call takes as an argument ends in `Ok(None)` for `UnixListener.accept_timeout` and in `Ok([])` for `wait_any` (§4.4.6), not in `Timeout`.
 
 **HTTPS.** `net.get` and the other request operations take an `https://` URL with no other change. The request checks the server certificate with the default settings of §4.4.6 *TLS stream sockets*: the system trust store, the name in the URL, TLS 1.2 or later. A failure is `Err(NetError.TlsError(kind, msg))`. A request has no TLS settings of its own in v1; a program that needs its own trust roots, a client certificate or a different check makes the connection with `tls_connect`.
 
-```blink
+```blink pending
 import std.net.{NetError, TlsFailure}
 
-fn fetch(url: Str) -> Result[Str, Str] ! Net.Connect {
+fn fetch(url: Str) -> Result[Bytes, Str] ! Net.Connect {
     match net.get(url) {
         Ok(resp) => Ok(resp.body)
         Err(NetError.TlsError(TlsFailure.Untrusted, msg)) => Err("certificate not trusted: {msg}")
@@ -1219,7 +1455,7 @@ server.post("/users", handle_create_user)
 import std.http.{Request, Response}
 
 pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
-    let id = match req.param("id").parse_int() {
+    let id = match (req.param("id") ?? "").parse_int() {
         Ok(n) => n
         Err(_) => return Response.bad_request("Invalid ID")
     }
@@ -1244,6 +1480,69 @@ type Route {
 }
 ```
 
+##### How the server reads a request
+
+The router matches the path of a request and never its query. It splits the raw path at `/`, then decodes each segment once. A literal segment of a pattern compares with the decoded segment. A `:name` segment takes the decoded segment as `param("name")`. A `*` at the end of a pattern takes the decoded rest of the path as `param("*")`. The router fills `params` of the `Request` that the handler gets (§4.4.1 *Route parameters*).
+
+The server answers 400 before middleware and before the handler runs, in three cases:
+
+- The path or the query holds a bad escape (§4.4.1 *Decoding*). The body of the 400 names the bad text.
+- The path holds a `..` piece. The rule: split the raw path at `/`, decode each segment, split each result at `/` again; if a piece is `..`, the answer is 400. The rule applies to every route. It does not look at the query or the body.
+- A received header value is not a valid `Str`.
+
+With the routes `/health`, `/users/:id`, `/static/*` and `/files/:name`:
+
+| Request line | Result |
+|---|---|
+| `GET /health?x=1` | `/health` runs: the router matches the path only |
+| `GET /he%61lth` | `/health` runs: the literal segment compares with the decoded `health` |
+| `GET /users/a%2Fb` | `param("id")` is `Some("a/b")`: split first, then decode; `path()` is `"/users/a%2Fb"` |
+| `GET /users/a+b?q=a+b` | `param("id")` is `Some("a+b")` and `query("q")` is `Some("a b")`: `+` is a space only in a query |
+| `GET /static/css/a%20b.css` | `param("*")` is `Some("css/a b.css")` |
+| `GET /users/1?q=100%` | 400: a bad escape |
+| `GET /users/%FF` | 400: the escape is not a valid `Str` |
+| `GET /static/%2e%2e/x` | 400: the segment decodes to `..` |
+| `GET /files/..%2Fx` | 400: the segment decodes to `../x`, which has a `..` piece |
+| `GET /files/a..b` | `param("name")` is `Some("a..b")`: `..` must be a whole piece |
+| `GET /x?next=../y` | the route for `/x` runs: the query is not checked for `..` |
+
+The `..` rule protects a handler that makes a file path from the path of a request. It does not protect a file path made from a query value or from the body, and it does not run on a request that a program builds. A handler that makes a file path from such a value checks the value itself.
+
+A pattern that has one parameter name twice panics when the route is registered:
+
+```blink fragment
+server.get("/a/:id/b/:id", handle_pair)    // panic: route "/a/:id/b/:id" has two parameters named "id"
+```
+
+##### Sending a response
+
+The server runs the send check of §4.4.1 on each response before its first byte. When a line of the handler's `Response` fails, the error handler runs with `ServerError.Internal(msg)`, and the server sends its response. If that response fails the check too, the server sends the plain-text 500 of the default error handler. `msg` names the header and never shows its value. A received value can pass the received-header rule and still fail the send check, for example a value with the control character `0x01`. A handler that copies such a value into its response gets this error:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn trace(req: Request) -> Response {
+    match req.header("X-Trace") {
+        Some(t) => Response.ok("ok").with_header("X-Trace", t)
+        None => Response.ok("ok")
+    }
+}
+// A request with an X-Trace value that holds 0x01 reaches `trace`.
+// The error handler gets ServerError.Internal("header `X-Trace`: the value holds a control character (0x01)").
+```
+
+**Framing lines.** The sender writes `Content-Length` and `Transfer-Encoding` from the real body, for a request and for a response, and ignores the lines of those two names in `headers`. This is the one exception to the rule that the send check does not remove a line. A response that has no body by rule, which is a response to a `HEAD` request or a 304, is the exception to the exception: the server sends the handler's `Content-Length` line. If the handler gives none, the server sends no `Content-Length` line, and does not write `0`. A 204 has no `Content-Length` line:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn report(req: Request) -> Response {
+    Response.new(200, "").with_header("Content-Length", "5120")
+}
+// GET /report     Content-Length: 0      (the real body; the line in headers is ignored)
+// HEAD /report    Content-Length: 5120   (the handler's line)
+```
+
 ##### Middleware
 
 Middleware uses functional wrapping: `fn(handler) -> handler`. A middleware function takes a handler and returns a new handler that wraps it:
@@ -1253,7 +1552,7 @@ import std.http.{Request, Response}
 
 fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.Log) {
     fn(req: Request) -> Response {
-        io.log("Request: {req.method} {req.path}")
+        io.log("Request: {req.method} {req.path()}")
         let resp = next(req)
         io.log("Response: {resp.status}")
         resp
@@ -1319,11 +1618,16 @@ fn error_json(error: Str, message: Str) -> Str {
     json.encode(ErrorBody { error: error, message: message })
 }
 
+// The text constructors set `text/plain`, so a JSON error response sets its own type.
+fn json_response(status: Int, body: Str) -> Response {
+    Response.new(status, body).with_header("Content-Type", "application/json")
+}
+
 fn json_error_handler(req: Request, err: ServerError) -> Response {
     match err {
-        ServerError.HandlerPanic(msg) => Response.internal_error(error_json("internal_error", msg))
-        ServerError.Timeout(msg) => Response { status: 504, body: error_json("timeout", msg), headers: Map.new() }
-        ServerError.Internal(msg) => Response.internal_error(error_json("internal_error", msg))
+        ServerError.HandlerPanic(msg) => json_response(500, error_json("internal_error", msg))
+        ServerError.Timeout(msg) => json_response(504, error_json("timeout", msg))
+        ServerError.Internal(msg) => json_response(500, error_json("internal_error", msg))
     }
 }
 
@@ -1387,7 +1691,7 @@ fn custom_validation_handler() -> Handler[Validation] {
             let body = ValidationBody {
                 errors: [FieldError { field: param, rule: constraint, received: value }]
             }
-            Response { status: 422, body: json.encode(body), headers: Map.new() }
+            Response.new(422, json.encode(body)).with_header("Content-Type", "application/json")
         }
     }
 }
@@ -1418,7 +1722,7 @@ test "validation collects violations" {
         }
     }
     with mock_validation, mock_db_with_users([]) {
-        let resp = handle_get_user(Request.new("GET", "/users/-1"))
+        let resp = handle_get_user(Request.new("GET", "/users/-1").with_param("id", "-1"))
         assert_eq(params, ["id"])
     }
 }
@@ -1459,9 +1763,10 @@ test "server starts with routes" {
 ```blink fragment
 import std.http.{Request, Response}
 
+// The server answers 400 to a path with a `..` piece, so `param("*")` holds none.
 fn static_files(root: Str) -> (fn(Request) -> Response ! FS.Read) {
     fn(req: Request) -> Response {
-        let path = "{root}/{req.path}"
+        let path = "{root}/{req.param("*") ?? ""}"
         match fs.read(path) {
             Ok(content) => Response.ok(content)
             Err(_) => Response.not_found("File not found")
@@ -5514,14 +5819,14 @@ The compiler desugars the above as if `write` and `admin` were defined with `def
 
 **Derived operations.** A call to an operation goes to the innermost handler of its effect. If that handler implements the operation, its body answers. If the handler omits a derived operation, the body from the effect declaration runs at the call site, with the same handlers in force. The calls that this body makes through the effect's handle therefore reach the same innermost handler. The body does not run as an operation of that handler, so the rule that a handler does not handle its own operations (below) does not apply to it. Only an omitted primitive operation forwards to the enclosing handler.
 
-```blink
+```blink pending
 import std.http.{NetError, Request, Response}
 
 fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
     handler Net.Connect {
         fn request(req: Request) -> Result[Response, NetError] {
             match responses.get(req.url) {
-                Some(body) => Ok(Response { status: 200, body: body, headers: Map.new() })
+                Some(body) => Ok(Response.new(200, body))
                 None => Err(NetError.ConnectionRefused("mock: no response for {req.url}"))
             }
         }
@@ -7277,7 +7582,7 @@ import std.http.{Request, Response}
 // The returned fn has the row. `with_logging` itself is pure.
 fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.Log) {
     fn(req: Request) -> Response {
-        io.log("Request: {req.path}")
+        io.log("Request: {req.path()}")
         next(req)
     }
 }
