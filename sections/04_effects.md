@@ -907,8 +907,10 @@ pub type Response {
     body: Bytes
 }
 
-/// Opaque. The header lines of a message, in order. Implements Clone and Debug.
-pub opaque type Headers
+/// The header lines of a message, in order. Only std.http reads `lines`.
+pub opaque type Headers {
+    lines: List[(Str, Str)] = []
+}
 
 pub fn Headers.new() -> Headers                         // no lines
 pub fn Request.new(method: Str, url: Str) -> Request    // no header lines, an empty body
@@ -1096,7 +1098,7 @@ test "a body that is not UTF-8" {
     assert_eq(r.body.len(), 2)
     assert(r.body.to_str().is_err())
     assert(r.json().is_err())
-    assert_eq(Request.new("POST", "/").with_body("{\"a\":1}").body.to_str().is_ok(), true)
+    assert_eq(Request.new("POST", "/").with_body("\{\"a\":1\}").body.to_str().is_ok(), true)
 }
 ```
 
@@ -1160,9 +1162,21 @@ fn me(token: Str) -> Str ! Net.Connect {
 }
 ```
 
+Each case of the check, on the client:
+
+| Request | Result of `net.request` |
+|---|---|
+| `.with_header("X-Note", "a\tb")` | sent: a tab is not a bad character |
+| `.with_header("X-Note", "a\nb")` | `Err(NetError.InvalidRequest("header `X-Note`: the value holds a control character (LF)"))` |
+| `.with_header("", "1")` | `Err(NetError.InvalidRequest(..))`: the name is empty |
+| `.with_header("X Note", "1")` | `Err(NetError.InvalidRequest(..))`: a space is not a token character |
+| `Request.new("GE T", "https://x.dev")` | `Err(NetError.InvalidRequest(..))`: the method is not a token |
+| `Request.new("GET", "https://x.dev/a b")` | `Err(NetError.InvalidUrl(..))` |
+| a received line `X-Name: caf\xE9` (not UTF-8) | `Err(NetError.ProtocolError(..))` |
+
 The check is part of the std handler that sends the message. A `Net.Connect` handler that a program writes, such as `mock_net` above, gets the `Request` as it is, and no check runs. The server side of the check is in §4.4.2 *Sending a response*.
 
-A header value that the client receives and that is not a valid `Str` gives `Err(NetError.ProtocolError(msg))`.
+A header value that the client receives and that is not a valid `Str` gives `Err(NetError.ProtocolError(msg))`, as in the last row of the table.
 
 **Timeouts.** `timeout_ms` limits a client call. A value of `0` or less gives `Err(NetError.Timeout(msg))` at once, with no connection. The message states the value and says that `0` does not mean "no limit". No value of `timeout_ms` means "no limit":
 
@@ -1531,6 +1545,12 @@ fn trace(req: Request) -> Response {
 // The error handler gets ServerError.Internal("header `X-Trace`: the value holds a control character (0x01)").
 ```
 
+| The handler's response | The error handler's response | Sent |
+|---|---|---|
+| passes the check | not called | the handler's response |
+| fails the check | passes the check | the error handler's response |
+| fails the check | fails the check too | the plain-text 500 of the default error handler |
+
 **Framing lines.** The sender writes `Content-Length` and `Transfer-Encoding` from the real body, for a request and for a response, and ignores the lines of those two names in `headers`. This is the one exception to the rule that the send check does not remove a line. A response that has no body by rule, which is a response to a `HEAD` request or a 304, is the exception to the exception: the server sends the handler's `Content-Length` line. If the handler gives none, the server sends no `Content-Length` line, and does not write `0`. A 204 has no `Content-Length` line:
 
 ```blink pending
@@ -1542,6 +1562,15 @@ fn report(req: Request) -> Response {
 // GET /report     Content-Length: 0      (the real body; the line in headers is ignored)
 // HEAD /report    Content-Length: 5120   (the handler's line)
 ```
+
+| Response | `Content-Length` line that the server sends |
+|---|---|
+| 200 to `GET`, body of 5 bytes, `headers` says `9` | `5` |
+| 200 to `HEAD`, `headers` says `5120` | `5120` |
+| 200 to `HEAD`, no `Content-Length` in `headers` | none, not `0` |
+| 304, `headers` says `5120` | `5120` |
+| 304, no `Content-Length` in `headers` | none |
+| 204, `headers` says `5120` | none |
 
 ##### Middleware
 
@@ -1654,7 +1683,7 @@ The default error handler returns a plain-text 500 response. The server catches 
 
 When a route handler calls a function with `@requires` contracts, the compiler generates `validation.contract_violation()` effect operations instead of panics. The default handler returns a structured 400 JSON response. Users can swap the handler for custom behavior (422, localized messages, JSON:API format).
 
-```blink
+```blink fragment
 @requires(id > 0)
 pub fn get_user(id: Int) -> Result[User, ApiError] ! DB.Read {
     // ...
@@ -1664,7 +1693,8 @@ pub fn get_user(id: Int) -> Result[User, ApiError] ! DB.Read {
 // It generates: validation.contract_violation("id", "id > 0", id)
 // when the contract would fail.
 // Default handler returns:
-// Response { status: 400, body: '{"error":"validation_failed","violations":[{"param":"id","constraint":"id > 0","value":-1}]}' }
+// a 400 with Content-Type: application/json and the body
+// {"error":"validation_failed","violations":[{"param":"id","constraint":"id > 0","value":-1}]}
 ```
 
 Custom validation handler via effect system:
@@ -1763,11 +1793,15 @@ test "server starts with routes" {
 ```blink fragment
 import std.http.{Request, Response}
 
-// The server answers 400 to a path with a `..` piece, so `param("*")` holds none.
+// The server answers 400 to a path with a `..` piece. A request that a program
+// builds does not pass that check, so the handler checks the value itself.
 fn static_files(root: Str) -> (fn(Request) -> Response ! FS.Read) {
     fn(req: Request) -> Response {
-        let path = "{root}/{req.param("*") ?? ""}"
-        match fs.read(path) {
+        let rest = req.param("*") ?? ""
+        if rest.split("/").contains("..") {
+            return Response.not_found("File not found")
+        }
+        match fs.read("{root}/{rest}") {
             Ok(content) => Response.ok(content)
             Err(_) => Response.not_found("File not found")
         }
