@@ -1621,7 +1621,7 @@ fn copy_demo() ! IO.Print {
 
 `std.mac` computes and checks message authentication codes: HMAC with SHA-256 or SHA-512, as RFC 2104 defines it. A tag proves that the sender of a message holds the key. `HmacKey`, `HmacSha256`, `HmacSha512`, `HmacSha256State` and `HmacSha512State` are `opaque` (§2.12.2). A MAC is a pure function of the key and the input; only `HmacKey.generate` has an effect.
 
-```blink pending
+```blink
 import std.mac.{HmacKey, HmacSha256}
 
 fn sign(key: HmacKey, body: Bytes) -> Str {
@@ -1667,7 +1667,7 @@ To check a tag that comes in as text, parse it with `from_hex` or `from_bytes`, 
 
 `verify` reads every byte of both tags, so its time does not tell an attacker how many leading bytes match. A tag has no `Eq`, so `==` on two tags does not compile:
 
-```blink pending
+```blink
 import std.mac.{HmacKey, HmacSha256}
 
 fn same(a: HmacSha256, b: HmacSha256) -> Bool {
@@ -1693,7 +1693,7 @@ A `Bytes` where an `HmacKey` is expected is a type mismatch: `HmacSha256.of(Byte
 
 `mac.equal` is for secrets that are not tags, such as a session token or an API key:
 
-```blink pending
+```blink
 import std.mac
 
 fn token_ok(stored: Bytes, sent: Bytes) -> Bool {
@@ -1723,7 +1723,7 @@ The same laws hold for `HmacSha512`, with 64 bytes and RFC 4231 for SHA-512.
 
 **Tag text compare (`MacTagCompare`, W0311).** A tag compared as text skips `verify`, and so loses the constant-time check. W0311 fires on such a compare:
 
-```blink pending
+```blink
 import std.mac.{HmacKey, HmacSha256}
 
 fn check_webhook(key: HmacKey, body: Bytes, header: Str) -> Bool {
@@ -1749,7 +1749,7 @@ The warning sees only these forms, in one function body:
 
 It does not follow the value through other forms. None of these warns:
 
-```blink pending
+```blink
 import std.mac.{HmacKey, HmacSha256}
 
 fn hex_of(key: HmacKey, body: Bytes) -> Str {

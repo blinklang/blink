@@ -74,7 +74,7 @@ import diagnostics.{
     PRIVATE_ITEM_ACCESS, AMBIGUOUS_IMPORT, IMPORT_NOT_SELECTED,
     MODULE_QUALIFIED_TYPE,
     UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, SHADOWED_VARIANT, DUPLICATE_SYMBOL,
-    DISCARDED_COLLECTION_COPY, UNUSED_MUT, MUT_ALIAS_OF_IMMUTABLE, diag_has_warning_named, diag_entry_fix, diag_drop_warnings, diag_warn_span_label_at_notes, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON,
+    DISCARDED_COLLECTION_COPY, MAC_TAG_COMPARE, UNKNOWN_IMPORT_NAME, UNUSED_MUT, MUT_ALIAS_OF_IMMUTABLE, diag_has_warning_named, diag_entry_fix, diag_drop_warnings, diag_warn_span_label_at_notes, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON,
     UNREACHABLE_CODE, UNAUDITED_FFI, DEPRECATED_USAGE,
     UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, EFFECT_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
@@ -17307,6 +17307,10 @@ fn tc_value_help(val: Int, want: Int, got: Int) -> Str {
     if tc_tid_kind(resolve_alias_tid(tc_resolve(want))) == TyKind.Bytes && tc_tid_is_std_digest_type(got, "Sha512") {
         return "a `Sha512` is not `Bytes`: call `.to_bytes()` for its 64 bytes"
     }
+    if tc_tid_kind(resolve_alias_tid(tc_resolve(got))) == TyKind.Bytes && tc_tid_is_std_mac_type(want, "HmacKey") {
+        let text = tc_written_operand(val).text
+        return "a key is not `Bytes`: write `HmacKey.from_bytes({if text == "" { "b" } else { text }})`"
+    }
     if resolve_alias_tid(tc_resolve(got)) == TYPE_BOOL && tc_tid_is_std_net_tls_type(want, "TlsVerify") {
         return "`verify` takes `TlsVerify.Full`, `TlsVerify.ChainOnly` or `TlsVerify.Insecure`"
     }
@@ -33198,10 +33202,14 @@ type LocalBinders {
     // The handle-op row a call through a built-in handle (`io.println(..)`) or a `default.op(..)`
     // of a built-in root performs, keyed by the call: an index into handle_op_row.
     handle_op: Map[Int, Int]
+    // The closure nesting at an immutable `let` whose value is a method call, and at each read
+    // of its name, so W0311 follows a name only inside the body that binds it.
+    let_depth: Map[Int, Int]
+    use_depth: Map[Int, Int]
 }
 
 fn tc_local_binders_new() -> LocalBinders {
-    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), ns_head: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_fn: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map() }
+    LocalBinders { of_ident: Map(), match_scrutinee: Map(), receiver_role: Map(), ns_head: Map(), head_role: Map(), call_kind: Map(), self_target: Map(), builtin_ctor: Map(), builtin_fn: Map(), builtin_method: Map(), type_ref: Map(), trait_ref: Map(), effect_ref: Map(), pattern_ref: Map(), recv_ref: Map(), handle_op: Map(), let_depth: Map(), use_depth: Map() }
 }
 
 let mut tc_local_binder: LocalBinders = tc_local_binders_new()
@@ -33443,6 +33451,9 @@ fn nr_note_local_binder_at(ident_node: Int, idx: Int) {
     let binder = nr_scope_nodes.get(idx).unwrap()
     if binder < 0 { return }
     tc_local_binder.of_ident.insert(ident_node, binder)
+    if node_kind(binder) == NodeKind.LetBinding && tc_local_binder.let_depth.contains(binder) {
+        tc_local_binder.use_depth.insert(ident_node, nr_walk.closure_depth)
+    }
 }
 
 // Two imports in one file that bind one name to different items (sections/07, "Imported
@@ -33600,8 +33611,27 @@ fn tc_report_removed_import_entry(reader: Str, b: ImportBinding, gone: List[Str]
             // The error already says to change the entry, so it is not also called unused.
             tc_mark_binding_used(reader, b)
         }
-        None => {}
+        None => {
+            let moved = tc_moved_std_item_help(node_str_val(b.stmt), b.member)
+            if moved == "" { return }
+            let line = node_line(b.item)
+            let col = node_col(b.item)
+            diag_error_span_label_at_notes("UnknownImportName", UNKNOWN_IMPORT_NAME, "module `{node_str_val(b.stmt)}` has no item `{b.member}`",
+                b.item, line, col, col + b.member.byte_len(), "not declared in `{node_str_val(b.stmt)}`", moved, [])
+            tc_mark_binding_used(reader, b)
+        }
     }
+}
+
+// The import that names where a std item a user may expect in `module` lives, or "" when the
+// pair is no known mistake. E1023 has this one reach only: a listed name of any other module
+// that the module does not declare is not yet reported.
+fn tc_moved_std_item_help(module: Str, name: Str) -> Str {
+    if module != "std.digest" { return "" }
+    if name == "HmacKey" || name == "HmacSha256" || name == "HmacSha512" || name == "HmacSha256State" || name == "HmacSha512State" {
+        return "`import std.mac.\{{name}\}`"
+    }
+    ""
 }
 
 // The edit that removes the entry `name` at line:col from the braced import `stmt`: the entry
@@ -39015,6 +39045,9 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
     if tc_report_removed_method(node, recv, tname, method, k, first_arg_t) { return }
     let field_call = tc_fn_field_call_help(node, recv, method)
     let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
+    if k == TyKind.Bytes && method == "ct_eq" && node_kind(node) == NodeKind.MethodCall {
+        help = "compare secrets with `mac.equal(a, b)` from `std.mac`"
+    }
     // There is no From[Float] for F32, so no `to_f32` (sections/03c_protocols.md §3c.3).
     if k == TyKind.Float && method == "to_f32" && node_kind(node) == NodeKind.MethodCall {
         help = "Float to F32 can fail: {tc_float_to_f32_help(node_obj(node), false)}"
@@ -39482,6 +39515,19 @@ fn tc_path_members_listed(written: Str, members: List[PathMember]) -> Str {
 // True when `decl` is a declaration of std.digest.
 fn tc_decl_in_std_digest(decl: Int) -> Bool {
     decl >= 0 && tc_module_display_name(tc_decl_module(decl)) == "std.digest"
+}
+
+// True when `decl` is a declaration of std.mac.
+fn tc_decl_in_std_mac(decl: Int) -> Bool {
+    decl >= 0 && tc_module_display_name(tc_decl_module(decl)) == "std.mac"
+}
+
+// True when `tid` is the std.mac type `name`, or one of the two MAC tags when `name` is "".
+fn tc_tid_is_std_mac_type(tid: Int, name: Str) -> Bool {
+    let d = tc_tid_decl_node(resolve_alias_tid(tc_resolve(tid)))
+    if d < 0 || !tc_decl_in_std_mac(d) { return false }
+    if name != "" { return node_name(d) == name }
+    node_name(d) == "HmacSha256" || node_name(d) == "HmacSha512"
 }
 
 // error[UnresolvedMethod] for a lowercase member `K.x` that `K` does not declare, as a read
@@ -43389,6 +43435,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         }
         let let_is_mut = node_is_mut(node)
         let let_binds = tc_let_binder_is_discard(node) == 0
+        if let_binds && let_is_mut == 0 && val != -1 && node_kind(val) == NodeKind.MethodCall {
+            tc_local_binder.let_depth.insert(node, nr_walk.closure_depth)
+        }
         if let_binds {
             nr_define_mut_at(node_name(node), let_is_mut, node)
         }
@@ -47320,6 +47369,14 @@ fn tc_eq_need_help(path: List[Int], op: Str, node: Int) -> Str {
             lines.push("to test for `None`, call `.{call}()`")
         }
     }
+    if path.len() == 1 && tc_tid_is_std_mac_type(path.get(0).unwrap(), "") {
+        let mut shown = ""
+        if node_kind(lhs) == NodeKind.Ident && node_kind(rhs) == NodeKind.Ident {
+            shown = ": `{if op == "==" { "" } else { "!" }}{node_name(lhs)}.verify({node_name(rhs)})`"
+        }
+        lines.push("compare a MAC with `.verify(other)`, which runs in constant time{shown}")
+        return lines.join("\n")
+    }
     for line in tc_eq_need_fixes(path) { lines.push(line) }
     lines.join("\n")
 }
@@ -48572,6 +48629,47 @@ fn tc_check_comparison_operands(node: Int, op: Str, lt: Int, rt: Int) ! TypeChec
             tc_warn_negative_zero_pair(node_left(node), node_right(node), tc_negative_zero_family(op))
         }
     }
+    if op == "==" || op == "!=" { tc_warn_mac_tag_compare(node) }
+}
+
+// The MAC type of the receiver when `n` is a call `t.to_hex()` or `t.to_bytes()` on a std.mac
+// tag, else "". Parentheses leave no node, so they need no case.
+fn tc_mac_tag_text_call(n: Int) -> Str {
+    if n == -1 || node_kind(n) != NodeKind.MethodCall { return "" }
+    let m = node_method(n)
+    if m != "to_hex" && m != "to_bytes" { return "" }
+    let args = node_args(n)
+    if args != -1 && sublist_length(args) != 0 { return "" }
+    let recv = tc_lookup_node_tid(node_obj(n))
+    if recv < 0 || !tc_tid_is_std_mac_type(recv, "") { return "" }
+    node_name(tc_tid_decl_node(resolve_alias_tid(tc_resolve(recv))))
+}
+
+// The MAC type a compare operand carries as text for W0311: a direct call, or a name that an
+// immutable `let` of the same body binds to one. A `let mut`, a pattern, a copy and every
+// other form are left alone (sections/03_types.md §3.2.3 *Tag text compare*).
+fn tc_mac_tag_operand(n: Int) -> Str ! State {
+    if n == -1 { return "" }
+    if node_kind(n) == NodeKind.MethodCall { return tc_mac_tag_text_call(n) }
+    if node_kind(n) != NodeKind.Ident { return "" }
+    let binder = tc_ident_binder_node(n)
+    if binder < 0 || node_kind(binder) != NodeKind.LetBinding || node_is_mut(binder) != 0 || node_elements(binder) != -1 { return "" }
+    let at_let = tc_local_binder.let_depth.get(binder) ?? -1
+    if at_let == -1 || at_let != (tc_local_binder.use_depth.get(n) ?? -2) { return "" }
+    tc_mac_tag_text_call(node_value(binder))
+}
+
+fn tc_warn_mac_tag_compare(node: Int) ! Diag.Report {
+    let tag = tc_mac_tag_operand(node_left(node))
+    let kind = if tag != "" { tag } else { tc_mac_tag_operand(node_right(node)) }
+    if kind == "" { return }
+    let other = if tag != "" { node_right(node) } else { node_left(node) }
+    let other_text = tc_written_operand(other).text
+    let parsed = if other_text == "" { "text" } else { other_text }
+    let p = tc_written_operand(node)
+    let end_col = if p.end_line == p.line { p.end_col } else { 0 }
+    let help = "parse the {parsed} and use `verify`: `{kind}.from_hex({parsed})`, then `{kind}.of(key, body).verify(got)`"
+    diag_warn_span_label_from_at_notes("MacTagCompare", MAC_TAG_COMPARE, "a MAC tag compared with `{node_op(node)}` as text", node, p.col, end_col, "`{node_op(node)}` can stop at the first byte that differs, and the time it takes tells an attacker how much of a forged tag is correct", help, [])
 }
 
 // A bare range beside a comparison or equality operator (§2.19) asks for the two bound

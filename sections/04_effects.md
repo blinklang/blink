@@ -4188,7 +4188,7 @@ error[EffectNotHandleable]: `Crypto.Random` has only the root handler
 
 A test of code that makes a secret does not fix the secret. It checks what the secret does:
 
-```blink pending
+```blink
 import std.mac.{HmacKey, HmacSha256}
 
 test "a tag verifies under its own key" {

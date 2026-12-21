@@ -1,0 +1,127 @@
+// The laws of std.mac: pieces equal one shot, a tag round-trips, verify is exact, a key hides
+// its bytes, generate gives fresh 32-byte keys (sections/03_types.md §3.2.3 *HMAC*).
+
+import std.digest.{DigestWriter}
+import std.mac.{HmacKey, HmacSha256, HmacSha256State, HmacSha512, HmacSha512State}
+import std.mac
+
+fn s(text: Str) -> Bytes {
+    Bytes.from_str(text)
+}
+
+fn key() -> HmacKey {
+    HmacKey.from_bytes(s("key"))
+}
+
+fn flip_bit(b: Bytes) -> Bytes {
+    let mut out = b.slice(0, b.len())
+    out.set(0, b.get(0).unwrap() ^ 1)
+    out
+}
+
+test "update a then update b equals of a.concat(b) for splits across block edges" {
+    let a = Bytes.zeroed(127)
+    let c = Bytes.zeroed(70)
+    let mut cut = 0
+    while cut <= 5 {
+        let left = a.slice(0, 127 - cut)
+        let right = a.slice(127 - cut, 127).concat(c)
+        let mut h = HmacSha256State.new(key())
+        h.update(left)
+        h.update(right)
+        assert(h.finish().verify(HmacSha256.of(key(), left.concat(right))))
+        let mut h5 = HmacSha512State.new(key())
+        h5.update(left)
+        h5.update(right)
+        assert(h5.finish().verify(HmacSha512.of(key(), left.concat(right))))
+        cut = cut + 1
+    }
+}
+
+test "a new hasher finishes to the tag of the empty input" {
+    assert(HmacSha256State.new(key()).finish().verify(HmacSha256.of(key(), Bytes.new())))
+    assert(HmacSha512State.new(key()).finish().verify(HmacSha512.of(key(), Bytes.new())))
+}
+
+test "finish twice gives the same tag, and a copy is a separate hasher" {
+    let mut h = HmacSha256State.new(key())
+    h.update(s("abc"))
+    let t1 = h.finish()
+    assert(h.finish().verify(t1))
+    let mut h2 = h.clone()
+    h2.update(s("d"))
+    assert(h.finish().verify(t1))
+    assert(!h2.finish().verify(t1))
+}
+
+fn feed_all[D, W: DigestWriter[D]](mut w: W, parts: List[Bytes]) -> D {
+    for p in parts { w.update(p) }
+    w.finish()
+}
+
+test "a generic function feeds each MAC hasher through DigestWriter" {
+    let t5: HmacSha256 = feed_all(HmacSha256State.new(key()), [s("ab"), s("c")])
+    assert(t5.verify(HmacSha256.of(key(), s("abc"))))
+    let t6: HmacSha512 = feed_all(HmacSha512State.new(key()), [s("ab"), s("c")])
+    assert(t6.verify(HmacSha512.of(key(), s("abc"))))
+}
+
+test "from_hex of to_hex and from_bytes of to_bytes verify the tag" {
+    let t = HmacSha256.of(key(), s("m"))
+    assert_eq(t.to_bytes().len(), 32)
+    assert(HmacSha256.from_hex(t.to_hex()).unwrap().verify(t))
+    assert(HmacSha256.from_bytes(t.to_bytes()).unwrap().verify(t))
+    assert(t.verify(t))
+    let u = HmacSha512.of(key(), s("m"))
+    assert_eq(u.to_bytes().len(), 64)
+    assert(HmacSha512.from_hex(u.to_hex()).unwrap().verify(u))
+    assert(HmacSha512.from_bytes(u.to_bytes()).unwrap().verify(u))
+    assert(u.verify(u))
+}
+
+test "from_hex and from_bytes refuse a wrong length or a bad digit" {
+    let t = HmacSha256.of(key(), s("m"))
+    assert(HmacSha256.from_hex("f7bc").is_none())
+    assert(HmacSha256.from_hex(t.to_hex().to_upper()).is_none())
+    assert(HmacSha256.from_hex(t.to_hex().byte_slice(0, 63).concat("g")).is_none())
+    assert(HmacSha256.from_bytes(Bytes.zeroed(31)).is_none())
+    assert(HmacSha256.from_bytes(Bytes.zeroed(33)).is_none())
+    assert(HmacSha512.from_hex(t.to_hex()).is_none())
+    assert(HmacSha512.from_bytes(Bytes.zeroed(32)).is_none())
+}
+
+test "verify is false for a flipped bit, a flipped last bit and another message" {
+    let t = HmacSha256.of(key(), s("m"))
+    let raw = t.to_bytes()
+    assert(!t.verify(HmacSha256.from_bytes(flip_bit(raw)).unwrap()))
+    let mut last = raw.slice(0, 32)
+    last.set(31, raw.get(31).unwrap() ^ 128)
+    assert(!t.verify(HmacSha256.from_bytes(last).unwrap()))
+    assert(!t.verify(HmacSha256.of(key(), s("n"))))
+    assert(!t.verify(HmacSha256.of(HmacKey.from_bytes(s("kex")), s("m"))))
+    let u = HmacSha512.of(key(), s("m"))
+    assert(!u.verify(HmacSha512.from_bytes(flip_bit(u.to_bytes())).unwrap()))
+}
+
+test "mac.equal is exact and false for different lengths" {
+    assert(mac.equal(s("s3cr3t"), s("s3cr3t")))
+    assert(!mac.equal(s("s3cr3t"), s("s3cr3")))
+    assert(!mac.equal(s("s3cr3"), s("s3cr3t")))
+    assert(!mac.equal(s("s3cr3t"), s("s3cr3x")))
+    assert(!mac.equal(s("x3cr3t"), s("s3cr3t")))
+    assert(mac.equal(Bytes.new(), Bytes.new()))
+}
+
+test "generate gives keys that differ and a key that clones to the same tag" {
+    let a = HmacKey.generate()
+    let b = HmacKey.generate()
+    let t1 = HmacSha256.of(a, s("m"))
+    assert(!t1.verify(HmacSha256.of(b, s("m"))))
+    assert(t1.verify(HmacSha256.of(a.clone(), s("m"))))
+}
+
+test "Debug of a key, a tag and a hasher hides the content" {
+    assert_eq(key().debug(), "HmacKey(..)")
+    assert_eq(HmacSha256.of(key(), s("m")).debug(), "HmacSha256(..)")
+    assert_eq(HmacSha512.of(key(), s("m")).debug(), "HmacSha512(..)")
+}

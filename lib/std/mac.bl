@@ -1,0 +1,221 @@
+// HMAC-SHA-256 and HMAC-SHA-512 (RFC 2104), pure Blink on std.digest.
+//
+//     import std.mac.{HmacKey, HmacSha256}
+//
+//     let key = HmacKey.from_bytes(Bytes.from_str("key"))
+//     let tag = HmacSha256.of(key, body)
+//     io.println(tag.to_hex())
+//
+// To check a tag that came in as text, parse it, then verify. A tag has no `Eq`: `verify` and
+// `mac.equal` read every byte, so their time does not tell where two buffers first differ.
+//
+//     match HmacSha256.from_hex(header) {
+//         Some(got) => HmacSha256.of(key, body).verify(got)
+//         None => false
+//     }
+
+import std.digest.{Digest, DigestWriter, Sha256, Sha256State, Sha512, Sha512State}
+
+// A key of any length. The bytes are not readable: no `to_bytes`, no `Eq`, no `Display`.
+pub type HmacKey {
+    raw: Bytes
+}
+
+// 32 bytes, always.
+pub type HmacSha256 {
+    raw: Bytes
+}
+
+// The hasher of the inner hash, with the key block already read, and the key block of the
+// outer hash (the key XOR 0x5c).
+pub type HmacSha256State {
+    inner: Sha256State
+    opad: Bytes
+}
+
+// 64 bytes, always.
+pub type HmacSha512 {
+    raw: Bytes
+}
+
+pub type HmacSha512State {
+    inner: Sha512State
+    opad: Bytes
+}
+
+// Methods belong to traits (no inherent methods); the tags carry `verify` through this one.
+pub trait MacVerify {
+    fn verify(self, other: Self) -> Bool
+}
+
+// The time depends on the lengths only: every byte of both buffers is read, and the result
+// of the compare is one OR of XORs.
+pub fn equal(a: Bytes, b: Bytes) -> Bool {
+    if a.len() != b.len() { return false }
+    let mut diff = 0
+    let mut i = 0
+    while i < a.len() {
+        diff = diff | (a.get(i).unwrap() ^ b.get(i).unwrap())
+        i = i + 1
+    }
+    diff == 0
+}
+
+// The key, hashed first when longer than the block, zero-padded to the block, then XOR pad.
+fn mac_key_block(key: Bytes, block: Int, hashed: Bytes, pad: Int) -> Bytes {
+    let k = if key.len() > block { hashed } else { key }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < block {
+        let kb = if i < k.len() { k.get(i).unwrap() } else { 0 }
+        out.push(kb ^ pad)
+        i = i + 1
+    }
+    out
+}
+
+pub fn HmacKey.from_bytes(b: Bytes) -> HmacKey {
+    HmacKey { raw: b.slice(0, b.len()) }
+}
+
+pub fn HmacKey.generate() -> HmacKey ! Crypto.Random {
+    HmacKey { raw: crypto.random_bytes(32) }
+}
+
+impl Clone for HmacKey {
+    fn clone(self) -> HmacKey { HmacKey { raw: self.raw.slice(0, self.raw.len()) } }
+}
+
+impl Debug for HmacKey {
+    fn debug(_self) -> Str { "HmacKey(..)" }
+}
+
+pub fn HmacSha256.of(key: HmacKey, data: Bytes) -> HmacSha256 {
+    let mut h = HmacSha256State.new(key)
+    h.update(data)
+    h.finish()
+}
+
+pub fn HmacSha256.from_hex(s: Str) -> Option[HmacSha256] {
+    match Sha256.from_hex(s) {
+        Some(d) => Some(HmacSha256 { raw: d.to_bytes() })
+        None => None
+    }
+}
+
+pub fn HmacSha256.from_bytes(b: Bytes) -> Option[HmacSha256] {
+    if b.len() != 32 { return None }
+    Some(HmacSha256 { raw: b.slice(0, 32) })
+}
+
+impl MacVerify for HmacSha256 {
+    fn verify(self, other: HmacSha256) -> Bool { equal(self.raw, other.raw) }
+}
+
+impl Digest for HmacSha256 {
+    fn to_hex(self) -> Str { self.raw.to_hex() }
+    fn to_bytes(self) -> Bytes { self.raw.slice(0, 32) }
+}
+
+impl Clone for HmacSha256 {
+    fn clone(self) -> HmacSha256 { HmacSha256 { raw: self.raw.slice(0, 32) } }
+}
+
+impl Debug for HmacSha256 {
+    fn debug(_self) -> Str { "HmacSha256(..)" }
+}
+
+pub fn HmacSha256State.new(key: HmacKey) -> HmacSha256State {
+    let hashed = if key.raw.len() > 64 { Sha256.of(key.raw).to_bytes() } else { Bytes.new() }
+    let mut inner = Sha256State.new()
+    inner.update(mac_key_block(key.raw, 64, hashed, 54))
+    HmacSha256State { inner: inner, opad: mac_key_block(key.raw, 64, hashed, 92) }
+}
+
+impl Clone for HmacSha256State {
+    fn clone(self) -> HmacSha256State {
+        HmacSha256State { inner: self.inner.clone(), opad: self.opad.slice(0, 64) }
+    }
+}
+
+impl Debug for HmacSha256State {
+    fn debug(_self) -> Str { "HmacSha256State(..)" }
+}
+
+impl DigestWriter[HmacSha256] for HmacSha256State {
+    fn update(mut self, data: Bytes) {
+        self.inner.update(data)
+    }
+
+    fn finish(self) -> HmacSha256 {
+        let mut outer = Sha256State.new()
+        outer.update(self.opad)
+        outer.update(self.inner.finish().to_bytes())
+        HmacSha256 { raw: outer.finish().to_bytes() }
+    }
+}
+
+pub fn HmacSha512.of(key: HmacKey, data: Bytes) -> HmacSha512 {
+    let mut h = HmacSha512State.new(key)
+    h.update(data)
+    h.finish()
+}
+
+pub fn HmacSha512.from_hex(s: Str) -> Option[HmacSha512] {
+    match Sha512.from_hex(s) {
+        Some(d) => Some(HmacSha512 { raw: d.to_bytes() })
+        None => None
+    }
+}
+
+pub fn HmacSha512.from_bytes(b: Bytes) -> Option[HmacSha512] {
+    if b.len() != 64 { return None }
+    Some(HmacSha512 { raw: b.slice(0, 64) })
+}
+
+impl MacVerify for HmacSha512 {
+    fn verify(self, other: HmacSha512) -> Bool { equal(self.raw, other.raw) }
+}
+
+impl Digest for HmacSha512 {
+    fn to_hex(self) -> Str { self.raw.to_hex() }
+    fn to_bytes(self) -> Bytes { self.raw.slice(0, 64) }
+}
+
+impl Clone for HmacSha512 {
+    fn clone(self) -> HmacSha512 { HmacSha512 { raw: self.raw.slice(0, 64) } }
+}
+
+impl Debug for HmacSha512 {
+    fn debug(_self) -> Str { "HmacSha512(..)" }
+}
+
+pub fn HmacSha512State.new(key: HmacKey) -> HmacSha512State {
+    let hashed = if key.raw.len() > 128 { Sha512.of(key.raw).to_bytes() } else { Bytes.new() }
+    let mut inner = Sha512State.new()
+    inner.update(mac_key_block(key.raw, 128, hashed, 54))
+    HmacSha512State { inner: inner, opad: mac_key_block(key.raw, 128, hashed, 92) }
+}
+
+impl Clone for HmacSha512State {
+    fn clone(self) -> HmacSha512State {
+        HmacSha512State { inner: self.inner.clone(), opad: self.opad.slice(0, 128) }
+    }
+}
+
+impl Debug for HmacSha512State {
+    fn debug(_self) -> Str { "HmacSha512State(..)" }
+}
+
+impl DigestWriter[HmacSha512] for HmacSha512State {
+    fn update(mut self, data: Bytes) {
+        self.inner.update(data)
+    }
+
+    fn finish(self) -> HmacSha512 {
+        let mut outer = Sha512State.new()
+        outer.update(self.opad)
+        outer.update(self.inner.finish().to_bytes())
+        HmacSha512 { raw: outer.finish().to_bytes() }
+    }
+}
