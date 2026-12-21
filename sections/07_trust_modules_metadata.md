@@ -5381,7 +5381,7 @@ The help uses the nearest-name rule (ERROR_CATALOG.md, *Conventions*). The candi
 
 When the listed name is a public item of another module of the standard library, the help names the home of that item (§6.3.5 *A type that another module declares*) in place of a near name:
 
-```blink pending
+```blink
 import std.net.{Request}       // error[UnknownImportName]
 ```
 

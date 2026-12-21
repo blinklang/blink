@@ -2865,6 +2865,10 @@ type ReportFacts {
     void_infer_order: List[Int]
     void_infer_sites: Map[Int, List[VoidInferSite]]
     void_infer_reported: Map[Int, Int]
+    // The library's home data as text, parsed into `std_homes` when a diagnostic needs a home.
+    std_homes_text: Str
+    std_homes: Map[Str, Str]
+    std_homes_read: Bool
 }
 
 type LoopFixSite {
@@ -2876,7 +2880,7 @@ type LoopFixSite {
 }
 
 fn new_report_facts() -> ReportFacts {
-    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), loop_fix: Map(), loop_stmt_seen: Map(), void_written: [], void_written_seen: Map(), void_use: Map(), void_infer_order: [], void_infer_sites: Map(), void_infer_reported: Map() }
+    ReportFacts { unbound_bare_calls: [], namesake_variant_sites: [], mismatch_value_entry: Map(), open_head_metavars: [], delete_if_dropped: Map(), loop_fix: Map(), loop_stmt_seen: Map(), void_written: [], void_written_seen: Map(), void_use: Map(), void_infer_order: [], void_infer_sites: Map(), void_infer_reported: Map(), std_homes_text: "", std_homes: Map(), std_homes_read: false }
 }
 
 let mut tc_reports: ReportFacts = new_report_facts()
@@ -19979,7 +19983,9 @@ fn tc_record_impl_recv_tid(im: Int) ! TypeCheck.Resolve, Diag.Report {
     let unbound = impl_binder_declared(binders_sl, written) == 0
     let reserved = if unbound { tc_report_reserved_unbuilt(written, im) } else { 0 }
     if reserved == 0 && unbound && is_known_type(written) == 0 && lookup_named_type(resolved) == -1 {
+        let before = diag_entry_count()
         diag_error_at("UnknownType", UNKNOWN_TYPE, "unknown type `{written}` in receiver of impl `{node_trait_name(im)}`", im, "the receiver must be a declared type, a builtin type, or a name declared in `impl[...]` binders")
+        nr_note_unbound_type_use(written, im, NR_USE_TYPE_REPLACING_HELP, before)
     }
     tc_push_tparam_scope(binders_sl)
     let saved_suppress = tc_suppress_ann_validation
@@ -25471,8 +25477,10 @@ fn tc_check_trait_sig_ann(ann: Int, tr: Int, trait_name: Str, mname: Str, m: Int
     }
     if name != "" && tc_trait_sig_name_declared(name, m) == 0 {
         tc_trait_sig_poisoned.insert(tr, 1)
+        let before = diag_entry_count()
         nr_type_name_error("UnknownType", UNKNOWN_TYPE, "unknown type `{name}` in method `{mname}` of trait `{tc_trait_shown(trait_name)}`", ann,
             "a trait signature may name a declared type, a builtin type, `Self`, an associated type, or one of the trait's or method's own type parameters")
+        nr_note_unbound_type_use(name, ann, NR_USE_TYPE_REPLACING_HELP, before)
         return
     }
     // `Template[E]` and `Handler[E]` carry an EFFECT in their argument position. An effect
@@ -25666,7 +25674,16 @@ fn tc_trait_shown(key: Str) -> Str {
 // `Name (module)`: how a diagnostic tells apart two declarations of one name
 // (sections/07_trust_modules_metadata.md, "Diagnostics that involve a shadowing name").
 fn tc_name_with_module(name: Str, mod_key: Str) -> Str {
-    "{name} ({tc_module_display_name(mod_key)})"
+    "{name} ({tc_shown_module_path(name, mod_key)})"
+}
+
+// The module a diagnostic shows for a declaration: a std item shows its home (sections/07
+// 10.6), never the internal module that declares it.
+fn tc_shown_module_path(name: Str, mod_key: Str) -> Str {
+    let display = tc_module_display_name(mod_key)
+    if !display.starts_with("std.") { return display }
+    let home = tc_std_home_of(display, name)
+    if home == "" { display } else { home }
 }
 
 // THE name a diagnostic, a help and a trace give a module: its dotted import path, or the
@@ -27309,11 +27326,13 @@ fn check_impl_type_arg_names(args_sl: Int, binders_sl: Int, trait_name: Str, whe
         let unbound = impl_binder_declared(binders_sl, arg_name) == 0
         let reserved = if unbound { tc_report_reserved_unbuilt(arg_name, im) } else { 0 }
         if reserved == 0 && arg_name != "" && unbound && is_known_type(arg_name) == 0 && is_trait_name(arg_name) == 0 {
+            let before = diag_entry_count()
             if where == "receiver" {
                 diag_error_at("UnknownType", UNKNOWN_TYPE, "unknown type `{arg_name}` in receiver of impl `{trait_name}`", im, "receiver type arguments must be concrete types or names declared in `impl[...]` binders")
             } else {
                 diag_error_at("UnknownType", UNKNOWN_TYPE, "unknown type `{arg_name}` in impl `{trait_name}`", im, "trait type arguments must be concrete types; for a polymorphic impl write `impl[{arg_name}] {trait_name}[{arg_name}] for ReceiverType[{arg_name}]`")
             }
+            nr_note_unbound_type_use(arg_name, im, NR_USE_TYPE_REPLACING_HELP, before)
         }
         i = i + 1
     }
@@ -28111,7 +28130,9 @@ fn init_types() ! TypeCheck.Register {
     tc_type_walks = new_type_walk_memos()
     tc_ue = UserEffects { handles: [], op_root: Map(), shared: Map(), row_names: Map(), decls: -1, collisions: Map(), with_effects: [], rejected: [], rejected_in: [], rejected_handlers: [] }
     tc_arg_binds_free.clear()
+    let homes_text = tc_reports.std_homes_text
     tc_reports = new_report_facts()
+    tc_reports.std_homes_text = homes_text
     ty_param_list.clear()
     // The method-call facts span all three phases of one check_types, so they are cleared
     // here rather than in resolve_names with the registries that feed them.
@@ -29707,7 +29728,7 @@ fn tc_decl_kind_word(decl: Int) -> Str {
 
 // The lines (0-based, in order) on which the import statements of `file` start, for an import
 // edit: the parser, not the text, knows which lines are imports and which are inside a string.
-fn tc_import_lines_of_file(file: Str) -> List[Int] {
+pub fn tc_import_lines_of_file(file: Str) -> List[Int] ! State {
     let mut out: List[Int] = []
     let mut n = 0
     while n < node_count() {
@@ -31713,15 +31734,24 @@ pub fn tc_qualifier_to_module_or_self(qualifier: Str) -> Str ! State {
     }
 }
 
-fn nr_check_selective_access(name: Str, node: Int) -> Int ! Diag.Report {
+// `use_kind` is the place the name is read in: NR_USE_TYPE, NR_USE_VALUE or NR_USE_CALL.
+fn nr_check_selective_access(name: Str, node: Int, use_kind: Int) -> Int ! Diag.Report {
     if nr_current_module == "" { return 0 }
     if is_builtin_name(name) != 0 { return 0 }
-    nr_check_selective_access_at(name, node, nr_top_index(name))
+    nr_check_selective_access_at(name, node, nr_top_index(name), use_kind)
 }
+
+let NR_USE_TYPE: Int = 0
+let NR_USE_VALUE: Int = 1
+let NR_USE_CALL: Int = 2
+let NR_USE_QUALIFIER: Int = 3
+let NR_USE_IMPORT_ENTRY: Int = 4
+// Like a type use, but the site already wrote a help of its own: the import line replaces it.
+let NR_USE_TYPE_REPLACING_HELP: Int = 5
 
 // nr_check_selective_access for a binding already looked up; `idx` is -1 when nothing binds
 // the name.
-fn nr_check_selective_access_at(name: Str, node: Int, idx: Int) -> Int ! Diag.Report {
+fn nr_check_selective_access_at(name: Str, node: Int, idx: Int, use_kind: Int) -> Int ! Diag.Report {
     if nr_current_module == "" { return 0 }
     // A local binding holds a value, not a declaration some module exported. It may be spelled
     // like an exported name, and an import list has nothing to say about a local. Asked before
@@ -31737,6 +31767,8 @@ fn nr_check_selective_access_at(name: Str, node: Int, idx: Int) -> Int ! Diag.Re
         }
         return 1
     }
+    // An entry that E1023 rejected is the one report on its name.
+    if tc_name_is_unknown_entry(name) { return 1 }
     let mut answers = nr_module_names_of(nr_current_module).unselected
     let source_mod = match answers.get(name) {
         Some(m) => m
@@ -31748,18 +31780,146 @@ fn nr_check_selective_access_at(name: Str, node: Int, idx: Int) -> Int ! Diag.Re
     }
     if source_mod == "" { return 0 }
     if node != -1 && node_kind(node) == NodeKind.StructLit { nr_clash_of(node_module(node)).rejected_literals.insert(node, 1) }
-    let qual = nr_qualifier_of_module_in(source_mod, nr_current_module)
-    if qual == "" && source_mod == STD_PANIC_KEY {
-        nr_report_panic_info_needs_import(name, node)
+    let exporters = nr_importing_exporters(name)
+    if exporters.len() == 0 {
+        if source_mod == STD_PANIC_KEY {
+            nr_report_panic_info_needs_import(name, node)
+        } else {
+            nr_report_name_no_import_exports(name, node, use_kind)
+        }
         return 1
     }
+    let qual = nr_qualifier_of_module_in(source_mod, nr_current_module)
     let fix = if qual == "" { "add it to the import list" } else { "add it to the import list or use qualified access `{qual}.{name}`" }
+    let target = nr_import_list_target(name, exporters)
+    let path = tc_module_import_path(target, nr_current_module)
+    let help = "add `{name}` to the import list of `{path}`"
+    let before = diag_entry_count()
     if node == -1 {
-        diag_error_no_loc("ImportNotSelected", IMPORT_NOT_SELECTED, "`{name}` is not in scope — {fix}", "add `{name}` to your selective import")
+        diag_error_no_loc("ImportNotSelected", IMPORT_NOT_SELECTED, "`{name}` is not in scope — {fix}", help)
     } else {
-        diag_error_at("ImportNotSelected", IMPORT_NOT_SELECTED, "`{name}` is not in scope — {fix}", node, "add `{name}` to your selective import")
+        diag_error_at("ImportNotSelected", IMPORT_NOT_SELECTED, "`{name}` is not in scope — {fix}", node, help)
+        if diag_entry_count() > before {
+            let file = diag_file_for_node(node)
+            match import_need(diag_source_lines(file), tc_import_lines_of_file(file), path, [name]) {
+                ImportNeed.Add(e) => diag_set_last_fix_at(help, e.text, e.line, e.col, e.end_line, e.end_col)
+                _ => {}
+            }
+        }
     }
     1
+}
+
+// The modules this file imports, in source order, that export `name`: one that declares it
+// `pub`, or a facade that re-exports it.
+fn nr_importing_exporters(name: Str) -> List[Str] ! Diag.Report {
+    let stmts_map = nr_module_names_of(nr_current_module).clash.import_stmts
+    let stmts = stmts_map.keys().sort_by(fn(a: Int, b: Int) -> Ordering {
+        tc_er_source_order(a).cmp(tc_er_source_order(b))
+    })
+    let mut out: List[Str] = []
+    for stmt in stmts {
+        let m = stmts_map.get(stmt).unwrap()
+        if out.contains(m) { continue }
+        let declares = nr_module_decl(m, name) != -1 && nr_is_private_in("any", name, m) == 0
+        if declares || nr_reexport_reach("any", m, name, 0) == 2 { out.push(m) }
+    }
+    out
+}
+
+// The module that declares `name`, following the `pub import` re-exports of `from`, or "".
+fn nr_declaring_module(name: Str, from: Str, depth: Int) -> Str ! Diag.Report {
+    if nr_module_decl(from, name) != -1 { return from }
+    if depth >= 8 { return "" }
+    for src in nr_reexport_sources(from, name) {
+        let found = nr_declaring_module(name, src, depth + 1)
+        if found != "" { return found }
+    }
+    ""
+}
+
+// The module whose import list the help of E1006 adds `name` to. With more than one candidate
+// it is the home of the item when the file imports it, else the module that declares it when
+// the file imports that, else the first import.
+fn nr_import_list_target(name: Str, exporters: List[Str]) -> Str ! Diag.Report {
+    if exporters.len() > 1 {
+        let declaring = nr_declaring_module(name, exporters.get(0).unwrap(), 0)
+        if declaring != "" {
+            let home = tc_std_home_of(tc_module_display_name(declaring), name)
+            if home != "" {
+                for m in exporters {
+                    if tc_module_display_name(m) == home { return m }
+                }
+            }
+            if exporters.contains(declaring) { return declaring }
+        }
+    }
+    exporters.get(0).unwrap()
+}
+
+// The library's home data (lib/std/homes.toml), kept as text: a check that reports no
+// diagnostic needing a home never parses it.
+pub fn tc_set_std_homes_text(text: Str) ! State {
+    tc_reports.std_homes_text = text
+    tc_reports.std_homes_read = false
+}
+
+// Keys of the map: "<declaring module>.<name>" or "<declaring module>.*", each to the dotted
+// path of the home.
+fn tc_read_std_homes() ! State {
+    if tc_reports.std_homes_read { return }
+    tc_reports.std_homes_read = true
+    let mut homes: Map[Str, Str] = Map()
+    let mut section = ""
+    for raw in tc_reports.std_homes_text.split("\n") {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line.byte_slice(1, line.byte_len() - 1)
+            continue
+        }
+        let eq = line.byte_index_of("=", 0) ?? -1
+        if eq < 0 { continue }
+        let key = line.byte_slice(0, eq).trim()
+        let quoted = line.byte_slice(eq + 1, line.byte_len()).trim()
+        let value = if quoted.starts_with("\"") && quoted.ends_with("\"") && quoted.byte_len() >= 2 { quoted.byte_slice(1, quoted.byte_len() - 1) } else { quoted }
+        if section == "modules" {
+            homes.insert("std.{key}.*", value)
+        } else if section.starts_with("items.") {
+            homes.insert("std.{section.byte_slice(6, section.byte_len())}.{key}", value)
+        }
+    }
+    tc_reports.std_homes = homes
+}
+
+pub fn tc_std_home_of(declaring: Str, name: Str) -> Str ! State {
+    tc_read_std_homes()
+    match tc_reports.std_homes.get("{declaring}.{name}") {
+        Some(h) => return h
+        None => {}
+    }
+    tc_reports.std_homes.get("{declaring}.*") ?? ""
+}
+
+// No module this file imports exports `name`, so the name is unknown here (§6.3.5): E0507 in
+// a type position, E0506 in a value position and E0504 for a call. The driver adds the help
+// that names the modules declaring it, for typecheck reads no file.
+fn nr_report_name_no_import_exports(name: Str, node: Int, use_kind: Int) ! Diag.Report {
+    if tc_name_is_unknown_entry(name) { return }
+    let before = diag_entry_count()
+    if use_kind == NR_USE_TYPE {
+        tc_errors.push("unknown type `{name}`")
+        nr_type_name_error("UnknownType", UNKNOWN_TYPE, "unknown type `{name}`", node, "")
+    } else if use_kind == NR_USE_VALUE {
+        tc_errors.push("undefined variable `{name}`")
+        nr_error("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{name}`", node, "")
+    } else {
+        tc_errors.push("undefined function `{name}`")
+        nr_error("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{name}`", node, "")
+    }
+    if node != -1 && diag_entry_count() > before {
+        tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: name, node: node, kind: use_kind })
+    }
 }
 
 // The import-list half of nr_check_selective_access, for a name no local binding holds: the
@@ -33517,6 +33677,7 @@ fn tc_check_removed_name_imports() ! Diag.Report {
         for b in tc_import_entries_in_source_order(reader) {
             if !tc_module_in_std(b.source_mod) { continue }
             let hit = nr_resolve_decl_in_module(b.source_mod, b.member, 0)
+            if hit == -1 && nr_effect_decl_in_module(b.source_mod, b.member, 0) != -1 { continue }
             // A removed name may stay as a private helper of its module.
             if hit != -1 && !(node_is_pub(hit) == 0 && tc_removed_name_row(b.member).is_some()) { continue }
             if tc_module_loaded(b.source_mod) { ordered.push(b) }
@@ -33627,15 +33788,116 @@ fn tc_report_removed_import_entry(reader: Str, b: ImportBinding, gone: List[Str]
             tc_mark_binding_used(reader, b)
         }
         None => {
-            let moved = tc_moved_std_item_help(node_str_val(b.stmt), b.member)
-            if moved == "" { return }
+            let module = node_str_val(b.stmt)
+            if !tc_import_entry_in_e1023_scope(b) { return }
+            let moved = tc_moved_std_item_help(module, b.member)
             let line = node_line(b.item)
             let col = node_col(b.item)
-            diag_error_span_label_at_notes("UnknownImportName", UNKNOWN_IMPORT_NAME, "module `{node_str_val(b.stmt)}` has no item `{b.member}`",
-                b.item, line, col, col + b.member.byte_len(), "not declared in `{node_str_val(b.stmt)}`", moved, [])
+            let before = diag_entry_count()
+            let help = if moved != "" { moved } else { tc_unknown_import_help(reader, module, b) }
+            diag_error_span_label_at_notes("UnknownImportName", UNKNOWN_IMPORT_NAME, "module `{module}` has no item `{b.member}`",
+                b.item, line, col, col + b.member.byte_len(), "not declared in `{module}`", help, tc_unknown_import_notes(module, b.source_mod, b.member))
+            // The driver names the home of a std item that another module declares.
+            if moved == "" { nr_note_unbound_type_use(b.member, b.item, NR_USE_IMPORT_ENTRY, before) }
             tc_mark_binding_used(reader, b)
         }
     }
+}
+
+// The one test of which modules E1023 reaches. Only the standard library has it for now: a
+// package module or a dependency is still judged by its own later uses. The later slice that
+// extends E1023 to every module deletes this test and nothing else.
+fn tc_import_entry_in_e1023_scope(b: ImportBinding) -> Bool ! Diag.Report {
+    tc_module_in_std(b.source_mod)
+}
+
+// Whether the entry `b` lists a name that its module neither declares nor re-exports, so
+// E1023 holds it. A private declaration is E1003, and a removed name is E0504.
+fn tc_import_entry_names_nothing(b: ImportBinding) -> Bool ! Diag.Report {
+    if b.item == -1 || !tc_import_entry_in_e1023_scope(b) || !tc_module_loaded(b.source_mod) { return false }
+    if tc_removed_name_row(b.member).is_some() { return false }
+    nr_resolve_decl_in_module(b.source_mod, b.member, 0) == -1 && nr_effect_decl_in_module(b.source_mod, b.member, 0) == -1
+}
+
+// Whether `name` in the current module is bound by an entry that E1023 rejected. Such a name
+// denotes no item, and the entry is the one report on it.
+fn tc_name_is_unknown_entry(name: Str) -> Bool ! Diag.Report {
+    if nr_module_declares(nr_current_module, name) != 0 { return false }
+    let mut rejected = false
+    for b in nr_module_import_index(nr_current_module).get(name) ?? [] {
+        if !tc_import_entry_names_nothing(b) { return false }
+        rejected = true
+    }
+    rejected
+}
+
+// The names a selective import already lists from the same statement.
+fn tc_entry_names_of_stmt(reader: Str, b: ImportBinding) -> List[Str] ! Diag.Report {
+    let mut out: List[Str] = []
+    for e in tc_import_entries_in_source_order(reader) {
+        if e.stmt == b.stmt { out.push(e.member) }
+    }
+    out
+}
+
+fn tc_unknown_import_candidates(reader: Str, b: ImportBinding) -> List[Str] ! Diag.Report {
+    let listed = tc_entry_names_of_stmt(reader, b)
+    let mut out: List[Str] = []
+    for n in tc_pub_member_names(b.source_mod, 0) {
+        if !listed.contains(n) && !out.contains(n) { out.push(n) }
+    }
+    out.sort()
+}
+
+// The names `target` offers to an import: its `pub` items in both namespaces and what it
+// re-exports. Privacy is read from the declarations, as nr_privacy is filled after the import
+// checks run.
+fn tc_pub_member_names(target: Str, depth: Int) -> List[Str] ! Diag.Report {
+    let mut out: List[Str] = []
+    if depth >= 8 { return out }
+    for name in nr_module_names_of(target).decls.keys() {
+        let decl = tc_entry_decl(target, name, 0)
+        if decl == -1 || tc_decl_listed_private(decl) || out.contains(name) { continue }
+        // A variant is no item of the module, so it is no candidate.
+        if (nr_privacy.space.get(decl) ?? "") == "variant" { continue }
+        out.push(name)
+    }
+    let prefix = "{target}:"
+    let wildcard = "*:"
+    for key in tc_reexport_source.keys() {
+        if !key.starts_with(prefix) { continue }
+        let rest = key.byte_slice(prefix.byte_len(), key.byte_len())
+        if rest.starts_with(wildcard) {
+            for n in tc_pub_member_names(rest.byte_slice(wildcard.byte_len(), rest.byte_len()), depth + 1) {
+                if !out.contains(n) { out.push(n) }
+            }
+        } else if !out.contains(rest) && tc_entry_decl(target, rest, 0) != -1 {
+            out.push(rest)
+        }
+    }
+    out
+}
+
+// The nearest-name help of E1023, else the candidates, else none.
+fn tc_unknown_import_help(reader: Str, module: Str, b: ImportBinding) -> Str ! Diag.Report {
+    let cands = tc_unknown_import_candidates(reader, b)
+    if cands.len() == 0 { return "" }
+    let near = nr_near_of(b.member, cands)
+    if near != "" { return "did you mean `{near}`?" }
+    "`{module}` declares: {cands.join(", ")}"
+}
+
+// A private item of the module that differs from `name` only in case.
+fn tc_unknown_import_notes(module: Str, key: Str, name: Str) -> List[Str] ! Diag.Report {
+    let lower = name.to_lower()
+    let keys = nr_module_names_of(key).decls.keys().sort()
+    for k in keys {
+        if k == name || k.to_lower() != lower { continue }
+        let decl = tc_entry_decl(key, k, 0)
+        if decl == -1 || !tc_decl_listed_private(decl) { continue }
+        return ["a private item `{k}` exists in `{module}`; names are case-sensitive"]
+    }
+    []
 }
 
 // The import that names where a std item a user may expect in `module` lives, or "" when the
@@ -34284,6 +34546,12 @@ fn nr_reachable_member_names(target: Str, depth: Int, mut out: List[Str]) ! Diag
 fn nr_near_module_member(target: Str, member: Str) -> Str ! Diag.Report {
     let mut names: List[Str] = []
     nr_reachable_member_names(target, 0, names)
+    nr_near_of(member, names)
+}
+
+// The nearest of `names` to `member`, "" when none is near enough. A name at the far edge of
+// the distance is more often a different name than a typo.
+fn nr_near_of(member: Str, names: List[Str]) -> Str {
     let near = nearest_name(member, names)
     if near == "" { return "" }
     let key = nearest_name_key(member)
@@ -35174,7 +35442,7 @@ fn nr_value_decl_in_scope_here(name: Str) -> Bool {
 // undefined here. Reports why, when it is so: the import list does not select it, or it is
 // private. False when nothing explains the miss.
 fn nr_report_value_out_of_scope(name: Str, node: Int) -> Bool ! Diag.Report {
-    if nr_check_selective_access(name, node) != 0 { return true }
+    if nr_check_selective_access(name, node, NR_USE_VALUE) != 0 { return true }
     if is_private_access("value", name) == 0 { return false }
     nr_report_private_value(name, nr_bare_private_use_decl(name, -1), node, "item")
     true
@@ -35865,6 +36133,8 @@ pub type UnboundBareCall {
     entry: Int
     name: Str
     node: Int
+    // NR_USE_TYPE, NR_USE_VALUE or NR_USE_CALL: where the unbound name is read.
+    kind: Int
 }
 
 pub fn tc_unbound_bare_call_list() -> List[UnboundBareCall] ! State {
@@ -35883,10 +36153,11 @@ fn tc_report_undefined_fn(fn_name: Str, node: Int, callee: Int) ! Diag.Report {
             if diag_entry_count() > before { tc_removed_bare_call_fix(fn_name, node, callee, before) }
         }
         None => {
+            if tc_name_is_unknown_entry(fn_name) { return }
             let before = diag_entry_count()
             diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{fn_name}`", node, tc_importable_variant_help(fn_name, node))
             if diag_entry_count() > before {
-                tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
+                tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node, kind: NR_USE_CALL })
             }
         }
     }
@@ -35954,7 +36225,7 @@ fn tc_removed_bare_call_fix(fn_name: Str, node: Int, callee: Int, before: Int) !
             // A program's own fn of the name in another file is the likelier intent than the
             // removed form. A no-code row may get a delete later, from the body walk, which knows
             // where the value drops.
-            tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node })
+            tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: fn_name, node: node, kind: NR_USE_CALL })
             if row.no_code { tc_reports.delete_if_dropped.insert(node, before) }
             return
         }
@@ -42775,7 +43046,7 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
         return
     }
     if is_known_type(name) != 0 {
-        if nr_check_selective_access(name, at) != 0 { return }
+        if nr_check_selective_access(name, at, NR_USE_TYPE) != 0 { return }
         if is_private_access("type", name) != 0 {
             let real = nr_private_use_name(name)
             tc_errors.push("cannot access private type `{real}`")
@@ -42788,7 +43059,7 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
         return
     }
     if is_trait_name(name) != 0 {
-        if nr_check_selective_access(name, at) != 0 { return }
+        if nr_check_selective_access(name, at, NR_USE_TYPE) != 0 { return }
         if is_private_access("type", name) != 0 {
             let real = nr_private_use_name(name)
             tc_errors.push("cannot access private trait `{real}`")
@@ -42800,8 +43071,18 @@ fn nr_check_type_ref(name: Str, at: Int) ! TypeCheck.Resolve, Diag.Report {
         tc_mark_bare_use(name, decl)
         return
     }
+    if tc_name_is_unknown_entry(name) { return }
+    let before = diag_entry_count()
     tc_errors.push("unknown type `{name}`")
     nr_type_name_error("UnknownType", UNKNOWN_TYPE, "unknown type `{name}`", at, nr_removed_type_help(name))
+    nr_note_unbound_type_use(name, at, NR_USE_TYPE, before)
+}
+
+// Records an unbound type name for the driver, which looks for the modules that declare it.
+fn nr_note_unbound_type_use(name: Str, node: Int, kind: Int, before: Int) ! Diag.Report {
+    if node != -1 && diag_entry_count() > before {
+        tc_reports.unbound_bare_calls.push(UnboundBareCall { entry: before, name: name, node: node, kind: kind })
+    }
 }
 
 // std.panic is loaded in each program for the hook's type, so its type has a declaration that
@@ -42862,7 +43143,9 @@ fn nr_check_qualified_type_ref(name: Str, qualifier: Str, member: Str, at: Int) 
         let import_help = nr_missing_import_help(qualifier)
         let removed = if qualifier == "net" || qualifier == "net_tcp" { nr_removed_type_help(member) } else { "" }
         let help = if removed == "" { import_help } else if import_help == "" { removed } else { "{removed}\n{import_help}" }
+        let before = diag_entry_count()
         nr_type_name_error("UnknownType", UNKNOWN_TYPE, "unknown type `{name}`: no module `{qualifier}` is imported here", at, help)
+        if help == "" { nr_note_unbound_type_use(qualifier, at, NR_USE_QUALIFIER, before) }
         return
     }
     tc_mark_qualifier_used(qualifier)
@@ -43544,7 +43827,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     return
                 }
                 if nr_top_binding_is_global(assign_name) != 0 {
-                    if nr_check_selective_access(assign_name, assign_target) != 0 { return }
+                    if nr_check_selective_access(assign_name, assign_target, NR_USE_VALUE) != 0 { return }
                     let decl = nr_resolve_bare_decl(assign_name, nr_current_module)
                     nr_note_global_decl(assign_target, decl)
                     tc_mark_bare_use(assign_name, decl)
@@ -43589,7 +43872,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         let top = nr_top_index(name)
         if top != -1 {
             nr_mark_read_at(top)
-            if nr_check_selective_access_at(name, node, top) != 0 { return }
+            if nr_check_selective_access_at(name, node, top, NR_USE_VALUE) != 0 { return }
             nr_note_local_binder_at(node, top)
             // A local binder of the same spelling holds a value, not a declaration, so a
             // read through it names no global.
@@ -43639,7 +43922,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         // `Map` and `Set` are in both lists: the call arm reads the call, so a read is of the type.
         if names_type && is_builtin_fn(name) != 0 && is_known_type(name) == 0 { return }
         if names_type && is_known_type(name) != 0 {
-            if nr_check_selective_access(name, node) != 0 { return }
+            if nr_check_selective_access(name, node, NR_USE_VALUE) != 0 { return }
             if is_private_access("type", name) != 0 {
                 let real = nr_private_use_name(name)
                 tc_errors.push("cannot access private type `{real}`")
@@ -43651,7 +43934,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
             return
         }
         if is_trait_name(name) != 0 {
-            if nr_check_selective_access(name, node) != 0 { return }
+            if nr_check_selective_access(name, node, NR_USE_VALUE) != 0 { return }
             if is_private_access("type", name) != 0 {
                 let real = nr_private_use_name(name)
                 tc_errors.push("cannot access private trait `{real}`")
@@ -43670,6 +43953,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         }
         // The import entry that binds the name got its E1003 where it is listed.
         if nr_clash_of(nr_current_module).failed_entries.get(name).is_some() { return }
+        if tc_name_is_unknown_entry(name) { return }
         if nr_report_value_out_of_scope(name, node) { return }
         tc_errors.push("undefined variable `{name}`")
         let help = if is_import_module_name(name) != 0 {
@@ -43689,7 +43973,10 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 name_help
             }
         }
+        let before = diag_entry_count()
         diag_error_at("UndefinedVariable", UNDEFINED_VARIABLE, "undefined variable `{name}`", node, help)
+        // A capitalized name read as a value is a type with a path call or a variant on it.
+        if name.byte_len() > 0 && name.byte_at(0) >= 65 && name.byte_at(0) <= 90 { nr_note_unbound_type_use(name, node, NR_USE_VALUE, before) }
         return
     }
 
@@ -43739,7 +44026,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 } else if fn_name == "on_panic" && !nr_on_panic_is_bound_here() {
                     tc_type_args_unresolved.insert(node, 1)
                     tc_report_panic_hook_not_with_item(callee)
-                } else if !range_intrinsic && nr_check_selective_access_at(fn_name, node, top) == 0 {
+                } else if !range_intrinsic && nr_check_selective_access_at(fn_name, node, top, NR_USE_CALL) == 0 {
                     // A call through a local closure reads that binding like any other
                     // read, and the escape pass follows it to what the closure captures.
                     nr_note_local_binder_at(callee, top)
@@ -62002,8 +62289,10 @@ fn tc_report_pattern_fault(pat: Int, fault: PatternFault, hint: Int, subject: St
     match fault {
         PatternFault.Clean => {}
         PatternFault.UnknownQualifier => {
+            let before = diag_entry_count()
             diag_error_span_at_notes("UnknownType", UNKNOWN_TYPE, "unknown type `{qual}`", pat, line, node_col(pat), node_col(pat) + qual.byte_len(),
                 "a qualified variant pattern is written `Enum.Variant`, and no type is named `{qual}`", [])
+            nr_note_unbound_type_use(qual, pat, NR_USE_TYPE_REPLACING_HELP, before)
         }
         PatternFault.NoSuchVariant(owner) => {
             let notes = if bare { tc_other_enum_note(name, owner, subject, pat) } else { [] }

@@ -1,0 +1,446 @@
+// A type name that no scope binds is E0507 in a type position and E0506 in a value position.
+// The error gets one `help:` line for each module that declares a type of that name: the files
+// under src/ of the package, then each direct dependency, then the standard library, where an
+// item with two paths is one match at its home. One pub match gives a machine-applicable fix.
+// E1006 needs an imported module that exports the name
+// (sections/05_memory_compile_errors.md *A type that another module declares*,
+// sections/07_trust_modules_metadata.md *Import not selected*, sections/04_effects.md 4.4.1).
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// A package whose src/ holds each (path, text) pair.
+fn project(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_import_help.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for (path, text) in files {
+        let _ = sh("mkdir -p $(dirname {dir}/src/{path})")
+        fs.write("{dir}/src/{path}", text).unwrap()
+    }
+    dir
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} < /dev/null 2>&1")
+}
+
+// The text of `blink check src/main.bl`, which must fail.
+fn check_text(dir: Str) -> Str ! Process.Spawn {
+    let r = blink_in(dir, "check src/main.bl")
+    assert(!r.success(), r.out)
+    r.out
+}
+
+fn check_json(dir: Str) -> Str ! Process.Spawn {
+    blink_in(dir, "check src/main.bl --format json").out
+}
+
+// `blink fix` then `blink check` of the entry: the check must pass.
+fn fixes_clean(dir: Str) ! Process.Spawn, FS.Read, IO.Eprint {
+    let _ = blink_in(dir, "fix src/main.bl")
+    let r = blink_in(dir, "check src/main.bl")
+    if !r.success() { io.eprintln("after blink fix: {r.out}\n{fs.read("{dir}/src/main.bl").unwrap()}") }
+    assert(r.success())
+}
+
+fn file(path: Str, text: Str) -> (Str, Str) { (path, text) }
+
+fn with_main(src: Str, files: List[(Str, Str)]) -> List[(Str, Str)] {
+    let mut all: List[(Str, Str)] = [("main.bl", src)]
+    for f in files { all.push(f) }
+    all
+}
+
+fn done(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn has(out: Str, wants: List[Str]) ! IO.Eprint {
+    let mut from = 0
+    for w in wants {
+        match out.byte_index_of(w, from) {
+            Some(at) => { from = at + w.byte_len() }
+            None => {
+                io.eprintln("missing or out of order: {w}\n{out}")
+                assert(false)
+            }
+        }
+    }
+}
+
+fn lacks(out: Str, nots: List[Str]) ! IO.Eprint {
+    for n in nots {
+        if out.contains(n) {
+            io.eprintln("unwanted: {n}\n{out}")
+            assert(false)
+        }
+    }
+}
+
+fn main_with(body: Str) -> Str {
+    "{body}\n\nfn main() \{ }\n"
+}
+
+let request_user: Str = "fn show(r: Request) -> Int \{\n    r.id\n}"
+
+// ---- the rows of the table in sections/04_effects.md 4.4.1 ----
+
+test "a bare Request in a type position is E0507 with a machine-applicable std.http import" {
+    let dir = project([("main.bl", main_with("fn f(r: Request) -> Int \{ 0 }"))])
+    has(check_text(dir), ["error[UnknownType]: unknown type `Request`", "help: add `import std.http.\{Request}`"])
+    let j = check_json(dir)
+    has(j, ["\"code\":\"E0507\"", "\"fix\":"])
+    lacks(j, ["not machine-applicable"])
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "Request.new with no import is E0506 with the same help" {
+    let dir = project([("main.bl", main_with("fn build(url: Str) -> Str \{\n    let r = Request.new(\"GET\", url)\n    \"built\"\n}"))])
+    let out = check_text(dir)
+    has(out, ["help: add `import std.http.\{Request}`"])
+    lacks(out, ["http.Request.new", "not machine-applicable"])
+    has(check_json(dir), ["\"code\":\"E0506\"", "\"fix\":"])
+    done(dir)
+}
+
+test "importing Request from std.net is E1023 and its help names the home std.http" {
+    let dir = project([("main.bl", main_with("import std.net.\{NetError, Request}\n\nfn show(e: NetError) -> Str \{ \"failed\" }"))])
+    has(check_json(dir), ["\"code\":\"E1023\"", "`Request` is in `std.http`: `import std.http.\{Request}`"])
+    done(dir)
+}
+
+test "a bare Response after a selective import of std.http is E1006 whose help adds it to std.http" {
+    let src = "import std.http.\{Request}\n\nfn answer(r: Request) -> Response \{\n    Response \{ status: 200, body: r.url, headers: Map.new() }\n}\n\nfn main() \{ }\n"
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["ImportNotSelected", "add `Response` to the import list of `std.http`"])
+    has(check_json(dir), ["\"fix\":"])
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "a file that imports only NetError of std.net gets E0507 for Request, not E1006" {
+    let src = "import std.net.\{NetError}\n\nfn send(r: Request) -> Int ! Net.Connect \{\n    match net.get(\"https://example.com\") \{\n        Ok(resp) => resp.status\n        Err(NetError.Timeout(_)) => 408\n        Err(_) => 0\n    }\n}\n\nfn main() \{ }\n"
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["error[UnknownType]: unknown type `Request`", "help: add `import std.http.\{Request}`"])
+    lacks(out, ["ImportNotSelected"])
+    done(dir)
+}
+
+test "an item of the standard library is offered at its home, never at an internal module" {
+    let dir = project([("main.bl", main_with("fn a(e: NetError) -> Int \{ 0 }\n\nfn b(e: FsError) -> Int \{ 0 }"))])
+    let out = check_text(dir)
+    has(out, ["help: add `import std.net.\{NetError}`", "help: add `import std.fs.\{FsError}`"])
+    lacks(out, ["net_error", "fs_error", "std.net_", "std.http_"])
+    done(dir)
+}
+
+test "two names of one module share one import line" {
+    let dir = project([("main.bl", main_with("fn f(a: Request, b: Response) -> Int \{ 0 }"))])
+    let out = check_text(dir)
+    has(out, ["help: add `import std.http.\{Request}`", "help: add `import std.http.\{Response}`"])
+    assert_eq(out.split("import std.http.\{Request, Response}").len(), 3, out)
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "a file with no imports that misses names of two modules gets two import lines" {
+    let dir = project([("main.bl", main_with("fn f(r: Request, e: NetError) -> Int \{ 0 }"))])
+    let out = check_text(dir)
+    has(out, ["help: add `import std.http.\{Request}`"])
+    has(out, ["help: add `import std.net.\{NetError}`"])
+    fixes_clean(dir)
+    let src = fs.read("{dir}/src/main.bl").unwrap()
+    assert(src.contains("import std.http.\{Request}"), src)
+    assert(src.contains("import std.net.\{NetError}"), src)
+    done(dir)
+}
+
+// ---- the files of the package ----
+
+let leave_pub: Str = "pub type Request \{\n    id: Int\n    days: Int\n}\n"
+
+test "a pub type of a package file and the std type are two suggestions, the package first" {
+    let dir = project([("main.bl", main_with(request_user)), file("leave.bl", leave_pub)])
+    let out = check_text(dir)
+    has(out, ["help: add `import leave.\{Request}` (not machine-applicable)", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "a package type with no std namesake is one machine-applicable fix" {
+    let leave = "pub type Balance \{\n    days: Int\n}\n"
+    let src = main_with("fn left(b: Balance) -> Int \{\n    b.days\n}")
+    let dir = project([("main.bl", src), file("leave.bl", leave)])
+    let out = check_text(dir)
+    has(out, ["help: add `import leave.\{Balance}`"])
+    lacks(out, ["not machine-applicable"])
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "a private type of a package file is listed, with the pub repair, and stops the fix" {
+    let dir = project([("main.bl", main_with(request_user)), ("leave.bl", "type Request \{\n    id: Int\n}\n")])
+    let out = check_text(dir)
+    has(out, ["help: `Request` is declared in src/leave.bl (module `leave`): make it `pub` there and add `import leave.\{Request}` (not machine-applicable)", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "a type that a facade re-exports is one match, at the module that declares it" {
+    let src = main_with("fn left(b: Balance) -> Int \{\n    b.days\n}")
+    let dir = project([("main.bl", src), ("leave.bl", "pub type Balance \{\n    days: Int\n}\n"), ("api.bl", "pub import leave.\{Balance}\n")])
+    let out = check_text(dir)
+    has(out, ["help: add `import leave.\{Balance}`"])
+    lacks(out, ["import api", "not machine-applicable"])
+    assert_eq(out.split("help: add `import").len(), 2, out)
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "a file under src/ that does not parse gets a note, and no fix is machine-applicable" {
+    let dir = project([("main.bl", main_with(request_user)), ("leave.bl", "pub type Request \{\n    id: Int\n}\n\nfn (\n")])
+    let out = check_text(dir)
+    has(out, ["note: `src/leave.bl` does not parse, so it was not searched", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "a file in tests/ is not searched" {
+    let dir = project([("main.bl", main_with(request_user))])
+    let _ = sh("mkdir -p {dir}/tests && printf 'pub type Request \{\\n    id: Int\\n}\\n' > {dir}/tests/leave.bl")
+    let out = check_text(dir)
+    has(out, ["help: add `import std.http.\{Request}`"])
+    lacks(out, ["not machine-applicable", "leave"])
+    done(dir)
+}
+
+// ---- direct dependencies ----
+
+fn with_web_dependency(entry: Str) -> Str ! FS.Write, Process.Spawn {
+    let base = sh("mktemp -d /tmp/blink_import_help_dep.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {base}/web/src {base}/app/src")
+    fs.write("{base}/web/blink.toml", "[package]\nname = \"acme/web\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{base}/web/src/web.bl", "pub type Request \{\n    id: Int\n}\n").unwrap()
+    fs.write("{base}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/web\" = \{ path = \"../web\" }\n").unwrap()
+    fs.write("{base}/app/src/main.bl", entry).unwrap()
+    base
+}
+
+test "a direct dependency that declares the type is a suggestion, after the package and before std" {
+    let base = with_web_dependency(main_with(request_user))
+    let r = blink_in("{base}/app", "check src/main.bl")
+    has(r.out, ["help: add `import acme.web.\{Request}` (not machine-applicable)", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    let _ = sh("rm -rf {base}")
+}
+
+test "a direct dependency that is not fetched gets a note" {
+    let base = with_web_dependency(main_with(request_user))
+    let _ = blink_in("{base}/app", "check src/main.bl")
+    let _ = sh("rm -rf {base}/web")
+    let r = blink_in("{base}/app", "check src/main.bl")
+    has(r.out, ["note: `acme/web` is not fetched, so it was not searched", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    let _ = sh("rm -rf {base}")
+}
+
+test "a dependency that was never locked is not fetched either" {
+    let dir = project([("main.bl", main_with(request_user))])
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/web\" = \"1.0.0\"\n").unwrap()
+    let out = check_text(dir)
+    has(out, ["note: `acme/web` is not fetched, so it was not searched", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    done(dir)
+}
+
+// ---- E1006 only for an imported module that exports the name ----
+
+test "a std module loaded only by another file is no import of this file" {
+    let helper = "import std.process\n\npub fn x() -> Int \{ 1 }\n"
+    let src = "import helper\n\nfn f(e: ProcessResult) -> Int \{ 0 }\n\nfn main() \{ let _ = helper.x() }\n"
+    let dir = project([("main.bl", src), ("helper.bl", helper)])
+    let out = check_text(dir)
+    has(out, ["error[UnknownType]: unknown type `ProcessResult`", "help: add `import std.process.\{ProcessResult}`"])
+    lacks(out, ["ImportNotSelected", "qualified access", "std_process"])
+    done(dir)
+}
+
+test "a qualified type of a module the file does not import names the dotted import" {
+    let src = main_with("fn f(e: process.ProcessResult) -> Int \{ 0 }")
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["add `import std.process`"])
+    lacks(out, ["std_process"])
+    done(dir)
+}
+
+test "an error type of a std module that another file loads is E0507, as ProcessError and FsError" {
+    let helper = "import std.process\nimport std.fs\n\npub fn x() -> Int \{ 1 }\n"
+    let src = "import helper\n\nfn f(e: ProcessError, g: FsError) -> Int \{ 0 }\n\nfn main() \{ let _ = helper.x() }\n"
+    let dir = project([("main.bl", src), ("helper.bl", helper)])
+    let out = check_text(dir)
+    has(out, ["help: add `import std.process.\{ProcessError}`", "help: add `import std.fs.\{FsError}`"])
+    lacks(out, ["ImportNotSelected", "qualified access"])
+    done(dir)
+}
+
+test "a free fn of a std module that another file loads is E0504, not E1006" {
+    let helper = "import std.random\n\npub fn x() -> Int ! Rand \{ random.choice([1]) ?? 0 }\n"
+    let src = "import helper\n\nfn main() ! Rand \{\n    let _ = shuffle([1])\n    let _ = helper.x()\n}\n"
+    let dir = project([("main.bl", src), ("helper.bl", helper)])
+    let out = check_text(dir)
+    has(out, ["error[UndefinedFunction]: undefined function `shuffle`"])
+    lacks(out, ["ImportNotSelected", "qualified access"])
+    done(dir)
+}
+
+test "a pub namesake in a module this file does not import is no E1006" {
+    let cards_a = "pub fn shuffle(n: Int) -> Int \{ n }\n"
+    let cards_p = "fn shuffle(n: Int) -> Int \{ n }\n\npub fn three() -> Int \{ shuffle(3) }\n"
+    let helper = "import cards_a.\{shuffle}\n\npub fn h() -> Int \{ shuffle(1) }\n"
+    let src = "import helper.\{h}\nimport cards_p\n\nfn main() \{\n    let _ = shuffle(3)\n    let _ = h()\n    let _ = cards_p.three()\n}\n"
+    let dir = project([("main.bl", src), ("cards_a.bl", cards_a), ("cards_p.bl", cards_p), ("helper.bl", helper)])
+    let out = check_text(dir)
+    lacks(out, ["ImportNotSelected", "cards_a.shuffle"])
+    done(dir)
+}
+
+test "a bare json_parse in a file that derives Deserialize and imports nothing is E0504" {
+    let src = "@derive(Deserialize)\ntype Pl \{ x: Int }\n\nfn main() \{ let r = json_parse(\"1\") }\n"
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["error[UndefinedFunction]: undefined function `json_parse`"])
+    lacks(out, ["ImportNotSelected"])
+    done(dir)
+}
+
+test "a local module named like a std module gives only the orphan file error, with no cascade" {
+    let dir = sh("mktemp -d /tmp/blink_import_help_orphan.XXXXXX").out.trim()
+    fs.write("{dir}/json.bl", "pub fn json_parse(s: Str) -> Int \{ 1 }\n").unwrap()
+    fs.write("{dir}/main.bl", "import json\n\nfn main() \{ let _ = json.json_parse(\"1\") }\n").unwrap()
+    let r = blink_in(dir, "check main.bl")
+    has(r.out, ["OrphanFile"])
+    lacks(r.out, ["UnresolvedMethod", "no member json_parse"])
+    done(dir)
+}
+
+// ---- which import E1006 adds to ----
+
+test "with std.http and std.net both imported, the E1006 help for NetError uses the home std.net" {
+    let src = "import std.http\nimport std.net\n\nfn f(e: NetError) -> Int \{ 0 }\n\nfn main() \{ }\n"
+    let dir = project([("main.bl", src)])
+    has(check_text(dir), ["ImportNotSelected", "add `NetError` to the import list of `std.net`"])
+    done(dir)
+}
+
+test "with only std.http imported, the E1006 help for NetError uses that import" {
+    let src = "import std.http.\{Request}\n\nfn f(e: NetError, r: Request) -> Int \{ 0 }\n\nfn main() \{ }\n"
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["ImportNotSelected", "add `NetError` to the import list of `std.http`"])
+    fixes_clean(dir)
+    done(dir)
+}
+
+test "for a package item, E1006 uses the declaring module if imported, else the first import" {
+    let files = [("leave.bl", "pub type Balance \{\n    days: Int\n}\n"), ("api1.bl", "pub import leave.\{Balance}\n"), ("api2.bl", "pub import leave.\{Balance}\n")]
+    let body = "\n\nfn left(b: Balance) -> Int \{ 0 }\n\nfn main() \{ }\n"
+    let first = project(with_main("import api2\nimport api1{body}", files))
+    has(check_text(first), ["ImportNotSelected", "import list of `api2`"])
+    done(first)
+    let home = project(with_main("import api2\nimport leave\nimport api1{body}", files))
+    has(check_text(home), ["ImportNotSelected", "import list of `leave`"])
+    done(home)
+}
+
+// ---- a user type named like a std type ----
+
+test "a user type Request is legal beside net.get, with no W1010" {
+    let src = "type Request \{\n    id: Int\n    days: Int\n}\n\nfn show(r: Request) -> Str \{\n    \"\{r.id}: \{r.days} days\"\n}\n\nfn status(url: Str) -> Int ! Net.Connect \{\n    match net.get(url) \{\n        Ok(r) => r.status\n        Err(_) => 0\n    }\n}\n\nfn main() \{ }\n"
+    let dir = project([("main.bl", src)])
+    let r = blink_in(dir, "check src/main.bl")
+    assert(r.success(), r.out)
+    lacks(r.out, ["W1010", "warning"])
+    done(dir)
+}
+
+// ---- printed types ----
+
+test "a std type prints its home, never an internal module" {
+    let src = "import std.http.\{Request}\n\ntype Response \{\n    id: Int\n}\n\nfn f(r: Response) \{ }\n\nfn main() ! Net.Connect \{\n    match net.get(\"u\") \{\n        Ok(resp) => f(resp)\n        Err(_) => \{ }\n    }\n}\n"
+    let dir = project([("main.bl", src)])
+    let out = check_text(dir)
+    has(out, ["Response (std.http)"])
+    lacks(out, ["http_types", "net_error"])
+    done(dir)
+}
+
+// ---- the search runs only for an error that needs it ----
+
+test "a clean check starts no search and a check with an unknown type starts one" {
+    let clean = project([("main.bl", "fn f(x: Int) -> Int \{ x }\n\nfn main() \{ }\n"), file("leave.bl", leave_pub)])
+    let r = blink_in(clean, "check src/main.bl")
+    assert(r.success(), r.out)
+    let traced = sh("B=$(pwd)/build/blink; cd {clean} && BLINK_TRACE_CHANNELS=blink.import_help timeout 120 $B check src/main.bl < /dev/null 2>&1")
+    lacks(traced.out, ["import_help"])
+    done(clean)
+    let bad = project([("main.bl", main_with(request_user)), file("leave.bl", leave_pub)])
+    let t2 = sh("B=$(pwd)/build/blink; cd {bad} && BLINK_TRACE_CHANNELS=blink.import_help timeout 120 $B check src/main.bl < /dev/null 2>&1")
+    has(t2.out, ["[trace:blink.import_help] search"])
+    assert_eq(t2.out.split("[trace:blink.import_help] search").len(), 2, t2.out)
+    done(bad)
+}
+
+test "two unknown types in one run share one search" {
+    let dir = project([("main.bl", main_with("fn f(r: Request, e: NetError, g: FsError) -> Int \{ 0 }")), file("leave.bl", leave_pub)])
+    let t = sh("B=$(pwd)/build/blink; cd {dir} && BLINK_TRACE_CHANNELS=blink.import_help timeout 120 $B check src/main.bl < /dev/null 2>&1")
+    assert_eq(t.out.split("[trace:blink.import_help] search").len(), 2, t.out)
+    done(dir)
+}
+
+test "a file in no package still gets the std import help" {
+    let dir = sh("mktemp -d /tmp/blink_import_help.XXXXXX").out.trim()
+    fs.write("{dir}/one.bl", main_with("fn f(r: Request) -> Int \{ 0 }")).unwrap()
+    let r = blink_in(dir, "check one.bl")
+    assert(!r.success(), r.out)
+    has(r.out, ["error[UnknownType]: unknown type `Request`", "help: add `import std.http.\{Request}`"])
+    done(dir)
+}
+
+test "a qualified variant pattern on a type no import names gets the import help in place of the pattern help" {
+    let dir = project([("main.bl", main_with("fn f(x: Int) \{ match x \{ TlsFailure.Expired => \{} _ => \{} } }"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownType]: unknown type `TlsFailure`", "help: add `import std.net.\{TlsFailure}`"])
+    lacks(out, ["a qualified variant pattern is written"])
+    done(dir)
+}
+
+test "a qualified variant pattern on a name no module declares keeps its own help" {
+    let dir = project([("main.bl", main_with("fn f(x: Int) \{ match x \{ Mystery.Expired => \{} _ => \{} } }"))])
+    let out = check_text(dir)
+    has(out, ["unknown type `Mystery`", "a qualified variant pattern is written `Enum.Variant`, and no type is named `Mystery`"])
+    lacks(out, ["add `import"])
+    done(dir)
+}
+
+test "an impl receiver, an impl type argument and a trait signature get the import help" {
+    for body in ["impl Display for Request \{ fn fmt(self) -> Str \{ \"\" } }", "impl Eq for List[Request] \{ fn eq(self, o: List[Request]) -> Bool \{ true } }", "trait T \{ fn m(self, r: Request) }"] {
+        let dir = project([("main.bl", main_with(body))])
+        let out = check_text(dir)
+        has(out, ["error[UnknownType]: unknown type `Request`", "help: add `import std.http.\{Request}`"])
+        done(dir)
+    }
+}
+
+test "a file under src that cannot be read gets a note that says so, not that it does not parse" {
+    let dir = project([("main.bl", main_with("fn f(r: Request) -> Int \{ 0 }"))])
+    let _ = sh("ln -s /nonexistent {dir}/src/leave.bl")
+    let out = check_text(dir)
+    has(out, ["note: `src/leave.bl` could not be read, so it was not searched", "help: add `import std.http.\{Request}` (not machine-applicable)"])
+    lacks(out, ["does not parse"])
+    done(dir)
+}

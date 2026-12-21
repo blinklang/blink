@@ -994,7 +994,7 @@ fn status(url: Str) -> Int ! Net.Connect {
 
 `std.http` is the only import path of the four items. `std.net` does not re-export them:
 
-```blink pending
+```blink
 import std.net.{NetError, Request}              // error[UnknownImportName]: `Request` is in `std.http`
 
 fn show(e: NetError) -> Str {
@@ -1045,7 +1045,7 @@ The first two fixes are machine-applicable (§8.6). They become suggestions when
 
 A file that imports only `std.net.{NetError}` imports no module that exports `Request`. The error is E0507, and a `net` call in the file does not change it:
 
-```blink pending
+```blink
 import std.net.{NetError}
 
 fn send(r: Request) -> Int ! Net.Connect {      // error[UnknownType]: help: add `import std.http.{Request}`

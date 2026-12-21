@@ -1639,7 +1639,7 @@ A `defer` keyword for in-test (and general) teardown is being deliberated separa
 
 Beyond the stateless IO capture handlers (§8.10.1), `std.testing` ships controller-style mocks for the two effects whose default-handler behavior is hostile to tests: `Time` (the real clock is nondeterministic) and `Env` (the real `env.exit` terminates the test runner).
 
-```blink
+```blink pending
 import std.testing.{mock_clock, mock_env}
 ```
 

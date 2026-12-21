@@ -1,0 +1,195 @@
+// A listed name of a selective import of a std module that the module neither declares nor
+// re-exports is E1023, once, whether or not the file uses the name. The help names the home of
+// the item when another std module exports it, else the nearest name, else the candidates.
+// A use of the name adds no report of its own (sections/07_trust_modules_metadata.md, 10.5
+// *Unknown import name*).
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// A package whose src/ holds each (path, text) pair.
+fn project(files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_import_help.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for (path, text) in files {
+        let _ = sh("mkdir -p $(dirname {dir}/src/{path})")
+        fs.write("{dir}/src/{path}", text).unwrap()
+    }
+    dir
+}
+
+fn blink_in(dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B {args} < /dev/null 2>&1")
+}
+
+// The text of `blink check src/main.bl`, which must fail.
+fn check_text(dir: Str) -> Str ! Process.Spawn {
+    let r = blink_in(dir, "check src/main.bl")
+    assert(!r.success(), r.out)
+    r.out
+}
+
+fn check_json(dir: Str) -> Str ! Process.Spawn {
+    blink_in(dir, "check src/main.bl --format json").out
+}
+
+// `blink fix` then `blink check` of the entry: the check must pass.
+fn fixes_clean(dir: Str) ! Process.Spawn, FS.Read, IO.Eprint {
+    let _ = blink_in(dir, "fix src/main.bl")
+    let r = blink_in(dir, "check src/main.bl")
+    if !r.success() { io.eprintln("after blink fix: {r.out}\n{fs.read("{dir}/src/main.bl").unwrap()}") }
+    assert(r.success())
+}
+
+fn done(dir: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {dir}")
+}
+
+fn has(out: Str, wants: List[Str]) ! IO.Eprint {
+    let mut from = 0
+    for w in wants {
+        match out.byte_index_of(w, from) {
+            Some(at) => { from = at + w.byte_len() }
+            None => {
+                io.eprintln("missing or out of order: {w}\n{out}")
+                assert(false)
+            }
+        }
+    }
+}
+
+fn lacks(out: Str, nots: List[Str]) ! IO.Eprint {
+    for n in nots {
+        if out.contains(n) {
+            io.eprintln("unwanted: {n}\n{out}")
+            assert(false)
+        }
+    }
+}
+
+fn main_with(body: Str) -> Str {
+    "{body}\n\nfn main() \{ }\n"
+}
+
+fn count_of(out: Str, what: Str) -> Int {
+    out.split(what).len() - 1
+}
+
+test "an unknown name is E1023 with its span on the name and a nearest-name suggestion" {
+    let dir = project([("main.bl", main_with("import std.net.\{NetEror}"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.net` has no item `NetEror`", "src/main.bl:1:17", "not declared in `std.net`", "help: did you mean `NetError`?"])
+    has(check_json(dir), ["\"code\":\"E1023\""])
+    done(dir)
+}
+
+test "the nearest-name suggestion is not machine-applicable here" {
+    let dir = project([("main.bl", main_with("import std.net.\{NetEror}"))])
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "with no near name the help lists the candidates, and a name the list holds is not one" {
+    let dir = project([("main.bl", main_with("import std.net.\{Hidden, NetError}"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.net` has no item `Hidden`", "help: `std.net` declares:", "TcpStream"])
+    let help = out.split("help: `std.net` declares:").get(1).unwrap().split("\n").get(0).unwrap()
+    assert(!help.contains("NetError,") && !help.ends_with("NetError"), help)
+    done(dir)
+}
+
+test "the std home of the item replaces a near name" {
+    let dir = project([("main.bl", main_with("import std.net.\{Request}"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.net` has no item `Request`", "help: `Request` is in `std.http`: `import std.http.\{Request}`"])
+    assert_eq(count_of(out, "help:"), 1, out)
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "an entry with an alias reports the name left of as" {
+    let dir = project([("main.bl", main_with("import std.net.\{NetEror as E}\nfn f(e: E) -> Int \{ 0 }"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.net` has no item `NetEror`", "src/main.bl:1:17"])
+    lacks(out, ["UnknownType", "UnusedImport"])
+    done(dir)
+}
+
+test "a pub import is checked the same way" {
+    let dir = project([("main.bl", main_with("import api")), ("api.bl", "pub import std.net.\{NetEror}\n")])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.net` has no item `NetEror`", "src/api.bl:1:21", "help: did you mean `NetError`?"])
+    done(dir)
+}
+
+test "an entry the file never uses is reported" {
+    let dir = project([("main.bl", main_with("import std.time.\{Duration, Duratoin}"))])
+    has(check_text(dir), ["module `std.time` has no item `Duratoin`"])
+    done(dir)
+}
+
+test "a use of the name adds no E0504, E0506, E0507, E1006 or W0602" {
+    let body = "import std.time.\{Duration_ms}\nimport std.net.\{NetEror}\nfn f(e: NetEror) -> Int \{ 0 }\nfn g() -> Int \{\n    let d = Duration_ms(5)\n    let n = NetEror\n    0\n}"
+    let dir = project([("main.bl", main_with(body))])
+    let out = check_text(dir)
+    assert_eq(count_of(out, "error["), 2, out)
+    lacks(out, ["UndefinedFunction", "UndefinedVariable", "UnknownType", "ImportNotSelected", "UnusedImport"])
+    done(dir)
+}
+
+test "a name that the std module declares without pub is E1003, not E1023" {
+    let dir = project([("main.bl", main_with("import std.fs.\{fs_do_write}"))])
+    let out = check_text(dir)
+    has(out, ["error[PrivateItemAccess]"])
+    lacks(out, ["UnknownImportName"])
+    done(dir)
+}
+
+test "a name that differs from a private item only in case gets the note and no fix" {
+    let dir = project([("main.bl", main_with("import std.time.\{Time_pad}"))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]: module `std.time` has no item `Time_pad`", "note: a private item `time_pad` exists in `std.time`; names are case-sensitive"])
+    lacks(out, ["make it pub", "mark it pub"])
+    lacks(check_json(dir), ["\"fix\":\{"])
+    done(dir)
+}
+
+test "every kind of item of a std module that re-exports imports with no E1023" {
+    let body = "import std.net.\{NetError, TcpStream, tcp_connect, TlsOptions}\nimport std.http.\{Request, Response, NetError as HttpNetError}\nimport std.fs.\{FsError}\nimport std.db.\{DB}\nimport std.time.\{Duration, Date}\nimport std.term.\{bold}"
+    let dir = project([("main.bl", main_with(body))])
+    let r = blink_in(dir, "check src/main.bl")
+    lacks(r.out, ["UnknownImportName", "E1023"])
+    done(dir)
+}
+
+test "the check reaches only std modules: a package module is not judged by E1023 yet" {
+    let dir = project([("main.bl", main_with("import other.\{nothre}\nfn f() -> Int \{ 0 }")), ("other.bl", "pub fn nothere() -> Int \{ 1 }\n")])
+    let r = blink_in(dir, "check src/main.bl")
+    lacks(r.out, ["UnknownImportName"])
+    done(dir)
+}
+
+test "a rejected entry does not hide the good import of the same name, in either order" {
+    let use_it = "fn f(r: Request) -> Str \{ r.url }"
+    for head in ["import std.net.\{Request}\nimport std.http.\{Request}", "import std.http.\{Request}\nimport std.net.\{Request}"] {
+        let dir = project([("main.bl", main_with("{head}\n{use_it}"))])
+        let out = check_text(dir)
+        has(out, ["error[UnknownImportName]: module `std.net` has no item `Request`"])
+        assert_eq(count_of(out, "error["), 1, out)
+        lacks(out, ["UnusedImport", "Remove unused import", "DuplicateSymbol", "UnknownType"])
+        done(dir)
+    }
+}
+
+test "a rejected entry and a local declaration of its name: the declaration answers, and its misuse is reported" {
+    let body = "import std.net.\{Request}\ntype Request \{ id: Int }\nfn f(r: Request) -> Int \{ r.idd }"
+    let dir = project([("main.bl", main_with(body))])
+    let out = check_text(dir)
+    has(out, ["error[UnknownImportName]", "`Request` has no field `idd`"])
+    lacks(out, ["DuplicateSymbol", "UnknownType"])
+    done(dir)
+}
