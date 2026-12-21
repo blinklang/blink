@@ -47,6 +47,16 @@ pub fn poll(fds: List[Pollfd], timeout_ms: Int) -> Result[List[Pollfd], Str] ! I
     if n == 0 {
         return Ok([])
     }
+    // Every negative timeout blocks forever, so one of them stands for all. A positive one past
+    // what poll(2) takes is an error, not a shorter wait.
+    let timeout: I32 = if timeout_ms < 0 {
+        -1
+    } else {
+        match timeout_ms.to_i32_checked() {
+            Ok(ms) => ms
+            Err(_) => return Err("poll timeout is above 2147483647 ms")
+        }
+    }
     with ffi.scope() as scope {
         let buf: Ptr[Pollfd] = scope.alloc_n(n)
         let mut i = 0
@@ -62,7 +72,7 @@ pub fn poll(fds: List[Pollfd], timeout_ms: Int) -> Result[List[Pollfd], Str] ! I
             }
             i = i + 1
         }
-        let rc = c_poll(buf, n.to_u64(), timeout_ms.to_i32())
+        let rc = c_poll(buf, n.to_bits(), timeout)
         if rc < 0 {
             return Err("poll failed")
         }
@@ -159,6 +169,14 @@ fn c_send(fd: I32, buf: Ptr[U8], len: U64, flags: I32) -> I64 ! Net.Connect, Net
 @trusted(audit: "STD-LIBC-GETENTROPY")
 fn c_getentropy(buf: Ptr[U8], buflen: U64) -> I32 ! Rand
 
+// An `Int` fd that does not fit a C `int` names no open file, so it is the same error as a bad fd.
+fn fd_to_c(fd: Int) -> Result[I32, Errno] {
+    match fd.to_i32_checked() {
+        Ok(v) => Ok(v)
+        Err(_) => Err(Errno.Errno(ERR_BADF))
+    }
+}
+
 // Read up to `max` bytes from `fd` into a fresh `Bytes`.
 //
 // On success the returned `Bytes.len()` is the syscall's reported count, which
@@ -169,14 +187,15 @@ fn c_getentropy(buf: Ptr[U8], buflen: U64) -> I32 ! Rand
 @trusted(audit: "STD-LIBC-READ-BYTES")
 pub fn read_bytes(fd: Int, max: Int) -> Result[Bytes, Errno] ! IO.Read, FS.Read, Net.Connect, Net.Listen, State {
     // A negative `max` would reach the syscall as a huge unsigned `size_t`
-    // (`to_u64` is a reinterpreting cast) over a buffer `Bytes.zeroed` clamps to
-    // length 0 — a heap overflow if `fd` is readable. Reject as ERR_INVAL up front.
+    // over a buffer `Bytes.zeroed` clamps to length 0 — a heap overflow if `fd` is
+    // readable. Reject as ERR_INVAL up front.
     if max < 0 {
         return Err(Errno.Errno(ERR_INVAL))
     }
+    let cfd = fd_to_c(fd)?
     let buf = Bytes.zeroed(max)
     // C writes through a with_ptr pin until with_mut_ptr exists.
-    let rc = buf.with_ptr(fn(p) -> I64 { c_read(fd.to_i32(), p, max.to_u64()) })
+    let rc = buf.with_ptr(fn(p) -> I64 { c_read(cfd, p, max.to_bits()) })
     if rc < 0 {
         return Err(Errno.Errno(-rc))
     }
@@ -194,9 +213,10 @@ pub fn recv_bytes(fd: Int, max: Int) -> Result[Bytes, Errno] ! Net.Connect, Net.
     if max < 0 {
         return Err(Errno.Errno(ERR_INVAL))
     }
+    let cfd = fd_to_c(fd)?
     let buf = Bytes.zeroed(max)
     // C writes through a with_ptr pin until with_mut_ptr exists.
-    let rc = buf.with_ptr(fn(p) -> I64 { c_recv(fd.to_i32(), p, max.to_u64(), 0) })
+    let rc = buf.with_ptr(fn(p) -> I64 { c_recv(cfd, p, max.to_bits(), 0) })
     if rc < 0 {
         return Err(Errno.Errno(-rc))
     }
@@ -210,7 +230,8 @@ pub fn recv_bytes(fd: Int, max: Int) -> Result[Bytes, Errno] ! Net.Connect, Net.
 // so only a negative return is `Err(Errno(code))`.
 @trusted(audit: "STD-LIBC-WRITE-BYTES")
 pub fn write_bytes(fd: Int, data: Bytes) -> Result[Int, Errno] ! IO.Print, IO.Log, IO.Eprint, FS.Write, Net.Connect, Net.Listen, State {
-    let rc = data.with_ptr(fn(p) -> I64 { c_write(fd.to_i32(), p, data.len().to_u64()) })
+    let cfd = fd_to_c(fd)?
+    let rc = data.with_ptr(fn(p) -> I64 { c_write(cfd, p, data.len().to_bits()) })
     if rc < 0 {
         return Err(Errno.Errno(-rc))
     }
@@ -223,7 +244,8 @@ pub fn write_bytes(fd: Int, data: Bytes) -> Result[Int, Errno] ! IO.Print, IO.Lo
 // `-1` return is `Err(Errno(code))`.
 @trusted(audit: "STD-LIBC-SEND-BYTES")
 pub fn send_bytes(fd: Int, data: Bytes) -> Result[Int, Errno] ! Net.Connect, Net.Listen, State {
-    let rc = data.with_ptr(fn(p) -> I64 { c_send(fd.to_i32(), p, data.len().to_u64(), 0) })
+    let cfd = fd_to_c(fd)?
+    let rc = data.with_ptr(fn(p) -> I64 { c_send(cfd, p, data.len().to_bits(), 0) })
     if rc < 0 {
         return Err(Errno.Errno(-rc))
     }
@@ -246,7 +268,7 @@ pub fn getentropy_bytes(n: Int) -> Result[Bytes, Errno] ! Rand {
     }
     let buf = Bytes.zeroed(n)
     // C writes through a with_ptr pin until with_mut_ptr exists.
-    let rc = buf.with_ptr(fn(p) -> I32 { c_getentropy(p, n.to_u64()) })
+    let rc = buf.with_ptr(fn(p) -> I32 { c_getentropy(p, n.to_bits()) })
     if rc != 0 {
         return Err(Errno.Errno(-rc.to_int()))
     }

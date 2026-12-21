@@ -229,7 +229,7 @@ fn c_write(fd: I32, buf: Ptr[U8], n: U64) -> I64 ! IO
 
 @trusted(audit: "SEND-ALL")
 fn send_all(fd: I32, data: Bytes) -> I64 ! IO {
-    data.with_ptr(fn(p) -> I64 { c_write(fd, p, data.len().to_u64()) })
+    data.with_ptr(fn(p) -> I64 { c_write(fd, p, data.len().to_bits()) })
 }
 ```
 
@@ -349,18 +349,20 @@ Rows of the type table that the core leaves out.
 ## Sized Integer Type Methods (integer, i8, u8, u32)
 
 
-Conversion methods available on `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, and `Int`:
+A conversion that keeps every value has a plain name: `.to_X()` exists on a receiver only where `X` has a `From` impl for it (§3c.3). It never wraps. Any other pair is `E0505` UnresolvedMethod, and the help names the checked method.
 
-| Method | Returns | Purpose |
-|--------|---------|---------|
-| `.to_i8()` | I8 | Cast to 8-bit signed (wrapping) |
-| `.to_i16()` | I16 | Cast to 16-bit signed (wrapping) |
-| `.to_i32()` | I32 | Cast to 32-bit signed (wrapping) |
-| `.to_u8()` | U8 | Cast to 8-bit unsigned (wrapping) |
-| `.to_u16()` | U16 | Cast to 16-bit unsigned (wrapping) |
-| `.to_u32()` | U32 | Cast to 32-bit unsigned (wrapping) |
-| `.to_u64()` | U64 | Cast to 64-bit unsigned (wrapping) |
-| `.to_int()` | Int | Widen to 64-bit signed `Int` |
+| Receiver | Plain `.to_X()` | Other pairs |
+|----------|-----------------|-------------|
+| `I8` | `to_i16`, `to_i32`, `to_int` | `.to_X_checked()` is `Err` when the value does not fit |
+| `I16` | `to_i32`, `to_int` | same |
+| `I32` | `to_int` | same |
+| `U8` | `to_u16`, `to_u32`, `to_u64`, `to_i16`, `to_i32`, `to_int` | same |
+| `U16` | `to_u32`, `to_u64`, `to_i32`, `to_int` | same |
+| `U32` | `to_u64`, `to_int` | same |
+| `Int` | none (`to_float` only) | `to_X_checked()` keeps the value; `.to_bits()` keeps the bits (to `U64`) |
+| `U64` | none | `to_int_checked()` and `Int.from_bits(u)`; to any other type: `u.to_int_checked()?.to_X_checked()` |
+
+`.to_X()` to the receiver's own type is allowed on a sized integer (`Int.to_int()` is not a method). `Float.to_int()` still cuts toward zero.
 
 Arithmetic on sized ints (`+`, `-`, `*`, `/`, `%`, unary `-`) **traps on
 overflow**, division by zero, and signed `INT_MIN / -1`. Use the

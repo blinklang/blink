@@ -1,0 +1,241 @@
+// sections/03c_protocols.md 3c.3: `.to_X()` on a scalar exists only where X has a `From` impl for
+// the receiver (or X is the receiver). Every other pair is error[UnresolvedMethod], whichever way
+// the call is written, and its help names only methods that exist.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/unchecked_integer_casts"
+
+let SIZED = ["I8", "I16", "I32", "Int", "U8", "U16", "U32", "U64"]
+let TARGETS = ["to_i8", "to_i16", "to_i32", "to_int", "to_u8", "to_u16", "to_u32", "to_u64"]
+
+// The widening table of 3c.3, as "Receiver.method".
+let KEPT = [
+    "I8.to_i16", "I8.to_i32", "I8.to_int",
+    "I16.to_i32", "I16.to_int",
+    "I32.to_int",
+    "U8.to_u16", "U8.to_u32", "U8.to_u64", "U8.to_i16", "U8.to_i32", "U8.to_int",
+    "U16.to_u32", "U16.to_u64", "U16.to_i32", "U16.to_int",
+    "U32.to_u64", "U32.to_int",
+]
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn target_type(method: Str) -> Str {
+    if method == "to_int" { return "Int" }
+    method.substring(3, method.byte_len()).to_upper()
+}
+
+// Identity stays, except `Int.to_int()`, which was never a method.
+fn kept(recv: Str, method: Str) -> Bool {
+    (target_type(method) == recv && recv != "Int") || KEPT.contains("{recv}.{method}")
+}
+
+fn check(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B check {name}.bl")
+}
+
+fn expect_errors(name: Str, src: Str, count: Int, want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    let r = check(name, src)
+    if r.success() { return "{name}: want a failed check, got exit 0" }
+    let mut problems: List[Str] = []
+    if !r.err_out.contains("{count} error(s) found") { problems.push("{name}: want {count} error(s):\n{r.err_out}") }
+    for w in want {
+        if !r.err_out.contains(w) { problems.push("{name}: want `{w}` in:\n{r.err_out}") }
+    }
+    problems.join("\n")
+}
+
+fn expect_clean(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check(name, src)
+    if !r.success() { return "{name}: want a clean check, got:\n{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "every pair outside the widening table is an unresolved method" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mut rejected = ""
+    let mut accepted = ""
+    let mut n_rejected = 0
+    for recv in SIZED {
+        for m in TARGETS {
+            let line = "fn {recv}_{m}(x: {recv}) \{\n    let _ = x.{m}()\n}\n"
+            if kept(recv, m) {
+                accepted = "{accepted}{line}"
+            } else {
+                rejected = "{rejected}{line}"
+                n_rejected = n_rejected + 1
+            }
+        }
+    }
+    report([
+        expect_clean("kept_pairs", accepted),
+        expect_errors("rejected_pairs", rejected, n_rejected, ["error[UnresolvedMethod]"]),
+        expect_clean("float_to_int_stays", #"fn f(x: Float) -> Int {
+    x.to_int()
+}
+"#),
+        expect_clean("char_and_enum_to_int_stay", #"type Color { Red, Green }
+fn f(c: Char, k: Color) -> Int {
+    c.to_int() + k.to_int()
+}
+"#),
+    ])
+}
+
+test "the rule holds on a literal, a generic value, a closure, an interpolation and a function value" {
+    report([
+        expect_errors("on_a_literal", #"fn main() {
+    let a = 1.to_i32()
+    let _ = a
+}
+"#, 1, ["error[UnresolvedMethod]", "write `1` where an I32 goes"]),
+        expect_errors("on_a_generic_value", #"fn id[T](x: T) -> T {
+    x
+}
+fn main() {
+    let a = id(5).to_u8()
+    let _ = a
+}
+"#, 1, ["error[UnresolvedMethod]"]),
+        expect_errors("in_a_closure", #"fn main() {
+    let f = fn(n: Int) { n.to_u8() }
+    let _ = f
+}
+"#, 1, ["error[UnresolvedMethod]", "n.to_u8_checked()"]),
+        expect_errors("in_an_interpolation", #"fn show(n: Int) -> Str {
+    "v={n.to_u8()}"
+}
+fn main() {
+    let _ = show(1)
+}
+"#, 1, ["error[UnresolvedMethod]", "n.to_u8_checked()"]),
+        expect_errors("as_a_function_value", #"fn main() {
+    let h = Int.to_u8
+    let _ = h
+}
+"#, 1, ["error[UnresolvedMethod]"]),
+    ])
+}
+
+test "the help names the value and the bits for Int and U64, and a checked method for the rest" {
+    report([
+        expect_errors("u64_to_int", #"fn f(u: U64) {
+    let _ = u.to_int()
+}
+"#, 1, [
+            "help: u.to_int_checked() keeps the value, and is Err above Int max",
+            "help: Int.from_bits(u) keeps the bits, and a large value becomes negative",
+        ]),
+        expect_errors("int_to_u64", #"fn f(n: Int) {
+    let _ = n.to_u64()
+}
+"#, 1, [
+            "help: n.to_u64_checked() keeps the value, and is Err below 0",
+            "help: n.to_bits() keeps the bits",
+        ]),
+        expect_errors("int_to_u32", #"fn f(n: Int) {
+    let _ = n.to_u32()
+}
+"#, 1, ["help: n.to_u32_checked()"]),
+        expect_errors("i8_to_u16", #"fn f(a: I8) {
+    let _ = a.to_u16()
+}
+"#, 1, ["help: a.to_int().to_u16_checked()"]),
+        expect_errors("i32_to_u64", #"fn f(b: I32) {
+    let _ = b.to_u64()
+}
+"#, 1, ["help: b.to_int().to_u64_checked()"]),
+    ])
+}
+
+test "every integer pair with no row has a help line" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mut problems: List[Str] = []
+    for recv in SIZED {
+        for m in TARGETS {
+            if kept(recv, m) { continue }
+            let name = "help_{recv}_{m}"
+            let r = check(name, "fn f(x: {recv}) \{\n    let _ = x.{m}()\n}\n")
+            if !r.err_out.contains("help: ") { problems.push("{recv}.{m} has no help:\n{r.err_out}") }
+        }
+    }
+    report(problems)
+}
+
+test "a U64 receiver is told to go through its checked Int, and that compiles" {
+    report([
+        expect_errors("u64_to_i8", #"fn f(u: U64) {
+    let _ = u.to_i8()
+}
+"#, 1, ["help: u.to_int_checked()?.to_i8_checked()"]),
+        expect_clean("u64_route_applied", #"fn f(u: U64) -> Result[I8, ConversionError] {
+    u.to_int_checked()?.to_i8_checked()
+}
+fn g(u: U64) -> Result[U32, ConversionError] {
+    u.to_int_checked()?.to_u32_checked()
+}
+"#),
+    ])
+}
+
+test "each help, applied by hand, compiles" {
+    report([
+        expect_clean("help_applied", #"fn f(u: U64, n: Int, a: I8, b: I32, x: Float) {
+    let _ = u.to_int_checked()
+    let _ = Int.from_bits(u)
+    let _ = n.to_u64_checked()
+    let _ = n.to_bits()
+    let _ = n.to_u32_checked()
+    let _ = a.to_int().to_u16_checked()
+    let _ = b.to_int().to_u64_checked()
+    let _ = x.to_int_checked()
+}
+"#),
+    ])
+}
+
+test "Char and enum to_int are separate rules and still compile" {
+    report([
+        expect_clean("char_and_enum_to_int", #"type Color { Red, Green }
+fn f(c: Char, k: Color) {
+    let _ = c.to_int()
+    let _ = k.to_int()
+}
+"#),
+    ])
+}
+
+test "a user trait method named like a removed cast still resolves on a scalar and on a newtype" {
+    report([
+        expect_clean("user_trait_to_u8", #"trait Narrow {
+    fn to_u8(self) -> Str
+}
+impl Narrow for Int {
+    fn to_u8(self) -> Str { "int{self}" }
+}
+type Wrap { v: Int }
+impl Narrow for Wrap {
+    fn to_u8(self) -> Str { "wrap{self.v}" }
+}
+fn f(n: Int, w: Wrap) -> Str {
+    "{n.to_u8()}{w.to_u8()}"
+}
+"#),
+    ])
+}

@@ -697,7 +697,7 @@ A literal rounds one time, and a run-time conversion of the same decimal rounds 
 
 **Integers with no `From` impl.** `U64` to `Int`, and `Int` to an unsigned type, have only the checked methods in the table above. The unchecked name is an error. Between `Int` and `U64` the author can want the value or the bits (§3.2.3 *Bit patterns*). So the help lists both, the value first, and neither fix is machine-applicable:
 
-```blink pending
+```blink
 fn f(u: U64, n: Int) {
     let a = u.to_int()      // error[UnresolvedMethod]: U64 has no method to_int
                             //   help: u.to_int_checked() keeps the value, and is Err above Int max

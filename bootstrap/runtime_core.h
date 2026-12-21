@@ -2902,6 +2902,10 @@ BLINK_RT_FN float blink_f32_from_float(double v);
 BLINK_RT_FN float blink_f32_from_int(int64_t n);
 /* Whether a finite v rounds to an infinity as an F32. */
 BLINK_RT_FN int blink_f32_float_overflows(double v);
+/* The casts std.int_conv makes after it has checked the range. */
+BLINK_RT_FN uint8_t blink_cast_int_to_u8(int64_t n);
+BLINK_RT_FN uint16_t blink_cast_int_to_u16(int64_t n);
+BLINK_RT_FN uint32_t blink_cast_int_to_u32(int64_t n);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 #define BLINK_FT_LIMBS 48
 
@@ -3225,6 +3229,10 @@ BLINK_RT_FN int blink_f32_float_overflows(double v) {
 }
 
 BLINK_RT_FN float blink_f32_from_int(int64_t n) { return (float)n; }
+
+BLINK_RT_FN uint8_t blink_cast_int_to_u8(int64_t n) { return (uint8_t)n; }
+BLINK_RT_FN uint16_t blink_cast_int_to_u16(int64_t n) { return (uint16_t)n; }
+BLINK_RT_FN uint32_t blink_cast_int_to_u32(int64_t n) { return (uint32_t)n; }
 #endif
 
 BLINK_RT_FN void blink_sb_write_float(blink_sb* sb, double val);

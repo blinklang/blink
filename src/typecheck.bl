@@ -1,6 +1,6 @@
 import ast.{NodeKind, node_kind_name, is_block_bearing, trace_gate_on, nk_is_typed, phase_trace, trace_mode, compiler_gates}
 import builtin_effects.{env_op_for_old_slot, env_op_names, env_op_rows, builtin_effect_children, builtin_effect_tree_roots, builtin_effect_handle, reserved_effect_handles, reserved_effect_root_of, builtin_op_root_of_handle, builtin_op_roots, builtin_root_has_handler_ops, builtin_root_is_interface, is_builtin_effect_handle, is_builtin_op_root}
-import builtin_methods.{BuiltinMethod, checked_conv_target, bytes_fixed_method, bytes_fixed_shaped, BytesFixedOp, BuiltinArgFlow, ReceiverReach, builtin_result_receiver_reach, builtin_result_arg_flow, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_enum_head_method_index, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, builtin_kind_head_method_index, builtin_kind_head_method_names, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
+import builtin_methods.{BuiltinMethod, checked_conv_target, plain_conv_target, bytes_fixed_method, bytes_fixed_shaped, BytesFixedOp, BuiltinArgFlow, ReceiverReach, builtin_result_receiver_reach, builtin_result_arg_flow, BuiltinRecv, EnumOp, EnumShape, builtin_enum_op, builtin_method_count, builtin_enum_head_method_index, builtin_method_index, builtin_method_of, builtin_method_row, builtin_place_method_index, builtin_kind_head_method_index, builtin_kind_head_method_names, StdTraitMethod, std_trait_method_named, std_trait_method_of, std_trait_method_trait, std_trait_method_is_final, std_trait_method_name}
 import ffi_region.{fn_opens_ffi_region, with_item_is_ffi_scope}
 import audit_verdict.{AuditVerdict, audit_holds, audit_verdict_for}
 import pkg.manifest.{manifest_name, manifest_header_is_declared}
@@ -14268,6 +14268,7 @@ fn tc_builtin_method_arity(obj_k: TyKind, method: Str) -> Option[Int] {
 // The type of a scalar kind a conversion names as its target.
 fn tc_scalar_type_of_kind(k: TyKind) -> Int ! State {
     if k == TyKind.Int { return TYPE_INT }
+    if k == TyKind.Float { return TYPE_FLOAT }
     if k == TyKind.I8 { return TYPE_I8 }
     if k == TyKind.I16 { return TYPE_I16 }
     if k == TyKind.I32 { return TYPE_I32 }
@@ -39333,7 +39334,58 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
     if k == TyKind.Float && method == "to_f32" && node_kind(node) == NodeKind.MethodCall {
         help = "Float to F32 can fail: {tc_float_to_f32_help(node_obj(node), false)}"
     }
+    if node_kind(node) == NodeKind.MethodCall {
+        let cast = tc_unchecked_cast_help(node, k, method)
+        if cast != "" { help = cast }
+    }
     tc_error_naming_types("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.{method}` on type {tname}", node, help, [recv])
+}
+
+// `to_u16` names U16, and `to_int` names Int.
+fn tc_conv_target_name(method: Str) -> Str {
+    if method == "to_int" { return "an Int" }
+    if method == "to_float" { return "a Float" }
+    let w = method.byte_slice(3, method.byte_len()).to_upper()
+    if w.starts_with("I") { "an {w}" } else { "a {w}" }
+}
+
+// The help of a `.to_X()` that has no From impl behind it (sections/03c_protocols.md §3c.3). A
+// pair with a checked method names it; Int and U64 also name the bit-pattern call, since the
+// author can want the value or the bits. A sized type with no checked method to X goes through
+// Int. "" for a name that is no plain conversion, or a pair with no such route.
+fn tc_unchecked_cast_help(node: Int, k: TyKind, method: Str) -> Str {
+    let target = plain_conv_target(method) ?? TyKind.Unknown
+    if target == TyKind.Unknown { return "" }
+    let obj = node_obj(node)
+    let written = if obj < 0 { "" } else { tc_written_operand(obj).text }
+    let text = if written == "" && obj >= 0 && node_kind(obj) == NodeKind.Ident { node_name(obj) } else { written }
+    let x = if text == "" { "x" } else { tc_receiver_text(obj, text) }
+    // A literal takes the type of its place, so it needs no call.
+    if obj >= 0 && node_kind(obj) == NodeKind.IntLit {
+        return "an integer literal takes the type its place asks for: write `{node_literal_spelling(obj)}` where {tc_conv_target_name(method)} goes"
+    }
+    if k == TyKind.Int && target == TyKind.Int {
+        return "`{x}` is already an Int"
+    }
+    if k == TyKind.U64 && target == TyKind.Int {
+        return "{x}.to_int_checked() keeps the value, and is Err above Int max\nInt.from_bits({x}) keeps the bits, and a large value becomes negative"
+    }
+    if k == TyKind.Int && target == TyKind.U64 {
+        return "{x}.to_u64_checked() keeps the value, and is Err below 0\n{x}.to_bits() keeps the bits"
+    }
+    let checked = "{method}_checked"
+    if tc_has_builtin_method_row(k, checked) { return "{x}.{checked}()" }
+    if target == TyKind.Float && k != TyKind.Int && tc_has_builtin_method_row(k, "to_int") {
+        return "{x}.to_int().to_float()"
+    }
+    if k != TyKind.Int && tc_has_builtin_method_row(k, "to_int") && tc_has_builtin_method_row(TyKind.Int, checked) {
+        return "{x}.to_int().{checked}()"
+    }
+    // A U64 has no plain `to_int`, so the route goes through the checked one, which gives a Result.
+    if k == TyKind.U64 && tc_has_builtin_method_row(k, "to_int_checked") && tc_has_builtin_method_row(TyKind.Int, checked) {
+        return "{x}.to_int_checked()?.{checked}()\nin a fn that returns a Result[T, ConversionError]"
+    }
+    ""
 }
 
 // The type a removed method call has after its report: the type of its replacement, so a
@@ -51439,6 +51491,15 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             None => {}
         }
 
+        // An infallible conversion gives its target type where a scalar kind has a row for it. A non-enum
+        // receiver matches only a Kind row; an enum's `to_int` is checked below, by its shape.
+        match plain_conv_target(method) {
+            Some(target) => if obj_k != TyKind.Enum && tc_has_builtin_method_row(obj_k, method) {
+                return tc_scalar_type_of_kind(target)
+            }
+            None => {}
+        }
+
         // `min` and `max` take and give the receiver's own type (sections/03_types.md, the
         // sized integer method table and §3.2.6 Float Math). No NegativeZeroComparison: on a
         // Float tie the sign of the result depends on which operand comes back.
@@ -51450,21 +51511,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
         if obj_k == TyKind.Int {
             if method == "to_str" { return TYPE_STR }
-            // The two conversions codegen implements for an Int receiver:
-            // `to_string` (codegen_methods.bl:3879, the int branch) and `to_float`
-            // (`:3777`, gated on the Int type). Note `to_string` is NOT answered for a
-            // sized-int or Bool receiver, and `to_float` is NOT answered for a Str one — codegen
-            // implements none of those three, so answering them here would invent surface.
+            // `to_string` is NOT answered for a sized-int or Bool receiver: codegen
+            // implements none, so answering it here would invent surface.
             if method == "to_string" { return TYPE_STR }
-            if method == "to_float" { return TYPE_FLOAT }
             if method == "abs" { return TYPE_INT }
-            if method == "to_i8" { return TYPE_I8 }
-            if method == "to_i16" { return TYPE_I16 }
-            if method == "to_i32" { return TYPE_I32 }
-            if method == "to_u8" { return TYPE_U8 }
-            if method == "to_u16" { return TYPE_U16 }
-            if method == "to_u32" { return TYPE_U32 }
-            if method == "to_u64" { return TYPE_U64 }
         }
 
         // A Float receiver's `to_int` is answered here rather than in the Str block above;
@@ -51497,14 +51547,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
         let is_sized_obj = is_sized_int(obj_k)
         if is_sized_obj {
-            if method == "to_int" { return TYPE_INT }
-            if method == "to_i8" { return TYPE_I8 }
-            if method == "to_i16" { return TYPE_I16 }
-            if method == "to_i32" { return TYPE_I32 }
-            if method == "to_u8" { return TYPE_U8 }
-            if method == "to_u16" { return TYPE_U16 }
-            if method == "to_u32" { return TYPE_U32 }
-            if method == "to_u64" { return TYPE_U64 }
             if method == "wrapping_add" || method == "wrapping_sub" || method == "wrapping_mul" {
                 check_builtin_arg(method, 0, obj_t, args_sl, type_to_str(obj_t))
                 return obj_t
@@ -51512,7 +51554,6 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         }
 
         if obj_k == TyKind.Char {
-            if method == "to_int" { return TYPE_INT }
             if method == "to_str" { return TYPE_STR }
         }
 
