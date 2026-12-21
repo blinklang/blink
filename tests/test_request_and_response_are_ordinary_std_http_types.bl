@@ -1,0 +1,151 @@
+// Request, Response, RequestOps and ResponseOps are ordinary pub items of std.http
+// (sections/04_effects.md §4.4.1 *Where the names come from*). A file imports a name only to
+// write it; a method call and a field read need no import.
+
+import compile_test_helpers.{compile_and_capture, compile_and_run, expect_compiles_clean, is_clean_compile}
+import std.http.{NetError, Request, RequestOps, Response, TlsFailure}
+
+test "Request.new fills the body and timeout defaults" {
+    let r = Request.new("GET", "/users")
+    assert_eq(r.method, "GET")
+    assert_eq(r.url, "/users")
+    assert_eq(r.body, "")
+    assert_eq(r.timeout_ms, 30000)
+    assert_eq(r.headers.len(), 0)
+}
+
+test "the spec struct literal of Request compiles with its field defaults" {
+    let r = Request { method: "GET", url: "/x", headers: Map.new() }
+    assert_eq(r.body, "")
+    assert_eq(r.timeout_ms, 30000)
+}
+
+test "each RequestOps step returns a changed copy and leaves the original alone" {
+    let base = Request.new("POST", "/users").with_header("A", "1")
+    let changed = base.with_body("x").with_header("B", "2").with_timeout(5)
+    assert_eq(base.body, "")
+    assert_eq(base.headers.len(), 1)
+    assert_eq(base.timeout_ms, 30000)
+    assert_eq(changed.body, "x")
+    assert_eq(changed.headers.len(), 2)
+    assert_eq(changed.timeout_ms, 5)
+}
+
+test "ResponseOps reads status, header and JSON body" {
+    let mut headers: Map[Str, Str] = Map.new()
+    headers.insert("X-Id", "7")
+    let ok = Response { status: 204, body: "[1]", headers: headers }
+    let bad = Response { status: 500, body: "", headers: Map.new() }
+    assert(ok.is_ok())
+    assert(!bad.is_ok())
+    assert_eq(ok.header("X-Id"), Some("7"))
+    assert_eq(ok.header("X-None"), None)
+    assert(ok.json().is_ok())
+    assert(bad.json().is_err())
+}
+
+test "std.http names NetError and TlsFailure for one import line" {
+    let e: NetError = NetError.TlsError(TlsFailure.Untrusted, "x")
+    match e {
+        NetError.TlsError(kind, _) => assert_eq(kind, TlsFailure.Untrusted)
+        _ => assert(false)
+    }
+}
+
+type Draft {
+    base: Request
+}
+
+impl RequestOps for Draft {
+    fn with_body(self, body: Str) -> Request { self.base.with_body(body) }
+    fn with_header(self, name: Str, value: Str) -> Request { self.base.with_header(name, value) }
+    fn with_timeout(self, ms: Int) -> Request { self.base.with_timeout(ms) }
+}
+
+test "a program implements RequestOps for its own type" {
+    let d = Draft { base: Request.new("GET", "/d") }
+    assert_eq(d.with_body("b").body, "b")
+    assert_eq(d.with_timeout(9).timeout_ms, 9)
+}
+
+fn in_process(h: fn(Request) -> Response) -> Handler[Net.Connect] {
+    handler Net.Connect {
+        fn request(req: Request) -> Result[Response, NetError] {
+            Ok(h(req))
+        }
+    }
+}
+
+fn echo(req: Request) -> Response {
+    Response { status: 200, body: req.url, headers: Map.new() }
+}
+
+test "a client call reaches a route handler through an in-process handler" {
+    with in_process(echo) {
+        match net.get("/health") {
+            Ok(r) => assert_eq(r.body, "/health")
+            Err(_) => assert(false)
+        }
+    }
+}
+
+test "a file with no import calls r.is_ok() on a net.get result" {
+    let src = #"
+fn is_up(url: Str) -> Bool ! Net.Connect {
+    match net.get(url) {
+        Ok(r) => r.is_ok()
+        Err(_) => false
+    }
+}
+
+fn main() {
+}
+"#
+    expect_compiles_clean(compile_and_capture(src, "std_http_no_import_method"), "method call without import")
+}
+
+test "a program declares its own Request beside net.get with no W1010" {
+    let src = #"
+type Request {
+    id: Int
+    days: Int
+}
+
+fn show(r: Request) -> Str {
+    "{r.id}: {r.days} days"
+}
+
+fn status(url: Str) -> Int ! Net.Connect {
+    match net.get(url) {
+        Ok(r) => r.status
+        Err(_) => 0
+    }
+}
+
+fn main() ! IO.Print {
+    io.println(show(Request { id: 3, days: 2 }))
+}
+"#
+    let out = compile_and_capture(src, "std_http_user_request")
+    expect_compiles_clean(out, "user Request")
+    assert(!out.contains("W1010"), "a user Request must get no W1010: {out}")
+    let r = compile_and_run(src, "std_http_user_request_run")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "3: 2 days\n")
+}
+
+test "std.http does not export the other names of std.net" {
+    let src = #"
+import std.http
+
+fn f(e: http.NetError) -> Str {
+    http.net_error_display(e)
+}
+
+fn main() {
+}
+"#
+    let out = compile_and_capture(src, "std_http_net_error_display")
+    assert(!is_clean_compile(out), "the program must not compile: {out}")
+    assert(out.contains("net_error_display"), "the error must name net_error_display: {out}")
+}

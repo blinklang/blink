@@ -911,7 +911,7 @@ pub trait RequestOps {
 
 Simple cases stay simple. Complex cases use the builder:
 
-```blink pending
+```blink
 import std.http.{NetError, Request, Response}
 
 fn list_users() -> Result[Response, NetError] ! Net.Connect {
@@ -963,7 +963,7 @@ fn page(url: Str) -> Result[Str, Str] ! Net.Connect {
 
 **Where the names come from.** `Request`, `Response`, `RequestOps` and `ResponseOps` are ordinary `pub` items of `std.http`. They are not in the prelude and are not compiler-known type names (§10.6). A file imports one of them only to write its name. A call to a `net` operation, a field read and a method call write no such name, so they need no import:
 
-```blink pending
+```blink
 fn is_up(url: Str) -> Bool ! Net.Connect {      // no import in this file
     match net.get(url) {
         Ok(r) => r.is_ok()
@@ -1018,7 +1018,7 @@ fn no_trust() -> Handler[Net.Connect] {
 
 The two traits are not sealed (compare §3.2 *Trait Summary*). A program can implement them for its own type:
 
-```blink pending
+```blink
 import std.http.{Request, RequestOps}
 
 type Draft {
