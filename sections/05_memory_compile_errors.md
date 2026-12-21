@@ -6,7 +6,9 @@ Blink uses a tracing garbage collector as its default memory management strategy
 
 The programmer does not think about memory. There are no lifetime annotations, no ownership transfers, no borrow checker. You allocate, you use, the runtime cleans up.
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 fn process_request(req: Request) -> Response ! DB, IO {
     let user = db.find_user(req.user_id)?
     let items = db.get_items(user.id)?
@@ -622,6 +624,115 @@ error[UndefinedFunction]: undefined function `helper`
 ```
 
 The repair is `pub fn helper` in `src/pg/util.bl` and `import pg.util.{helper}` in `src/pg/conn.bl`. Two files of the package are two modules, so a name from one is not in the scope of the other.
+
+**A type that another module declares.** A type name that no scope binds is E0507 in a type position (`r: Request`) and E0506 in a value position (`Request.new("GET", url)`). When another module declares a type of that name, the error gets a `help:` line with the import to add, one line for each match. The help is the same for both codes and for every type. The compiler looks in three places, and the help lists the matches in this order:
+
+1. Each file under `src/` of the package that holds the file, in the byte order of the package-relative paths. A file counts whether or not the build loads it. Files in `tests/`, `examples/` and `bench/` do not count.
+2. Each direct dependency in `blink.toml`.
+3. The standard library, by module path. A file in no package has only this place.
+
+One `pub` match gives a machine-applicable fix (§8.6):
+
+```blink
+fn describe(e: FsError) -> Str {      // error[UnknownType]
+    "failed"
+}
+```
+
+```
+error[UnknownType]: unknown type `FsError`
+  = help: add `import std.fs.{FsError}`
+```
+
+*More than one match.* The choice belongs to a person, so each fix is a suggestion:
+
+`src/leave.bl`:
+
+```blink
+pub type Request {
+    id: Int
+    days: Int
+}
+```
+
+`src/app.bl`:
+
+```blink
+fn show(r: Request) -> Str {          // error[UnknownType]
+    "{r.id}"
+}
+```
+
+```
+error[UnknownType]: unknown type `Request`
+  = help: add `import leave.{Request}` (not machine-applicable)
+  = help: add `import std.http.{Request}` (not machine-applicable)
+```
+
+A direct dependency `acme/web` that exports a `Request` is a match too. With it in place of `src/leave.bl`, the help is:
+
+```
+  = help: add `import acme.web.{Request}` (not machine-applicable)
+  = help: add `import std.http.{Request}` (not machine-applicable)
+```
+
+*One type with more than one path.* Two paths to one type are one match, not two. For a type of the package, the help names the module that declares it:
+
+`src/leave.bl`:
+
+```blink
+pub type Balance {
+    days: Int
+}
+```
+
+`src/api.bl`:
+
+```blink fragment
+pub import leave.{Balance}
+```
+
+`src/app.bl`:
+
+```blink
+fn left(b: Balance) -> Int {          // error[UnknownType]: help: add `import leave.{Balance}`
+    b.days
+}
+```
+
+For a public item of the standard library, the help names its **home**: the one public module that this specification gives for the item. `Request` and `Response` have the home `std.http`. `NetError` and `TlsFailure` have the home `std.net`, and `std.http` only re-exports them (§4.4.1). The help never names an internal module of the library. A package module that re-exports a library type adds no match.
+
+```blink
+fn show(e: NetError) -> Str {         // error[UnknownType]: help: add `import std.net.{NetError}`
+    "failed"
+}
+```
+
+*A private match.* A private type of the package is listed, as for E0504. It stops the machine-applicable fix, because the program may need that type. If `Request` in `src/leave.bl` has no `pub`, the use in `src/app.bl` gives:
+
+```
+error[UnknownType]: unknown type `Request`
+  = help: `Request` is declared in src/leave.bl (module `leave`): make it `pub` there and add `import leave.{Request}` (not machine-applicable)
+  = help: add `import std.http.{Request}` (not machine-applicable)
+```
+
+*A place that the compiler cannot search.* If a file under `src/` does not parse, the help shows the matches from the other places, a `note:` names the file, and no fix is machine-applicable. If `src/leave.bl` does not parse:
+
+```
+error[UnknownType]: unknown type `Request`
+  = help: add `import std.http.{Request}` (not machine-applicable)
+  = note: `src/leave.bl` does not parse, so it was not searched
+```
+
+A direct dependency that is not fetched, or that does not parse, follows the same rule:
+
+```
+error[UnknownType]: unknown type `Request`
+  = help: add `import std.http.{Request}` (not machine-applicable)
+  = note: `acme/web` is not fetched, so it was not searched
+```
+
+As for E0504, the help adds no diagnostic and no code, and the compiler reads no other file for it in a build that has no such error. The same sources give the same help from a check of one file, a build and the language server. If a module that the file imports exports the name, the error is E1006, not E0507 or E0506 (§10.5 *Import Errors*).
 
 When a missing import causes cascading errors (one unresolved name triggers many downstream failures), the compiler applies cascade suppression: downstream references to a poison symbol suppress their own diagnostics. A method call on a poison receiver gets no diagnostic: the first error already names the cause, and the call has no type to look the method up in.
 

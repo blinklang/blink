@@ -10841,7 +10841,9 @@ fs.write(file, json_str)?               // effectful: ! FS.Write
 
 ##### Usage
 
-```blink
+```blink fragment
+import std.http.{Response}
+
 @derive(Serialize, Deserialize)
 type User { id: Int, name: Str, email: Str }
 
@@ -10852,7 +10854,7 @@ let json_val = user.to_json()
 // Deserialize
 let parsed = User.from_json(json_val)?
 
-// With Response helper (see HTTP types)
+// With the Response helper (§4.4.2)
 let response = Response.json(user)  // calls user.to_json() internally
 ```
 

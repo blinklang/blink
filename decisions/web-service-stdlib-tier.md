@@ -26,6 +26,8 @@ Five panelists (systems, web/scripting, PLT, DevOps/tooling, AI/ML) voted indepe
 
 **Resolution note:** The PLT/Web dissent highlights that core HTTP types (`Request`, `Response`, `Headers`, `NetError`) must be compiler-known and ship with the compiler as part of the effect system definition (§4.4.1). The `std.http` Tier 2 package provides convenience layers above these types — builder patterns, retry policies, redirect following, connection pooling. The types themselves are not in Tier 2.
 
+**Superseded in part:** the clause "must be compiler-known" no longer holds. The set of compiler-known type names is closed ([builtin-type-name-shadowing.md](builtin-type-name-shadowing.md)), and `Request` and `Response` are ordinary `pub` types of `std.http` ([http-types-home.md](http-types-home.md)). They still ship with the compiler.
+
 **Q3: HTTP server — std.http.server (5-0 for Tier 2)**
 
 - **Systems:** Server module is the largest stdlib module by code volume. Including it in every binary unconditionally is wasteful. The `Net.Listen` effect handle provides the primitive.

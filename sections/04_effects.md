@@ -19,7 +19,9 @@ There is no separate "permissions" system, no runtime ACLs, no sandbox configura
 
 Coarse effects collapse to meaninglessness within three call levels. Consider a real application:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 // Coarse effects: what actually happens in practice
 fn handle_request(req: Request) -> Response ! IO, DB, Net {
     // This function does IO (logging), DB (queries), Net (external API calls)
@@ -870,6 +872,8 @@ effect Net {
 **Handler implementors implement `request()` only.** The verb methods are derived operations (§4.7.1): each one builds a `Request` and calls `net.request`. When a handler omits a verb, the verb's body runs and its `net.request` call reaches that same handler. A handler can also implement a verb directly (e.g., for caching GET responses) and omit `request`; the omitted `request` then goes to the enclosing handler.
 
 ```blink
+import std.http.{NetError, Request, Response}
+
 // Minimal mock — one method covers all HTTP verbs
 fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
     handler Net.Connect {
@@ -883,22 +887,22 @@ fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
 }
 ```
 
-**The `Request` type** is a struct with builder methods for progressive configuration:
+**The `Request` type** is a struct in `std.http`. `Request.new` is an ordinary type-scoped function (§2.12.3). The methods of the `RequestOps` trait each return a changed copy, so calls chain:
 
 ```blink
-type Request {
+pub type Request {
     method: Str
     url: Str
     body: Str = ""
     headers: Map[Str, Str]
     timeout_ms: Int = 30000
 }
-```
 
-`Request.new()` is compiler-provided (same pattern as `Map.new()`, `Set.new()`). Builder methods are provided via the `RequestOps` trait:
+pub fn Request.new(method: Str, url: Str) -> Request {
+    Request { method: method, url: url, headers: Map.new() }
+}
 
-```blink
-trait RequestOps {
+pub trait RequestOps {
     fn with_body(self, body: Str) -> Request
     fn with_header(self, name: Str, value: Str) -> Request
     fn with_timeout(self, ms: Int) -> Request
@@ -907,51 +911,197 @@ trait RequestOps {
 
 Simple cases stay simple. Complex cases use the builder:
 
-```blink
-// Simple GET
-let resp = net.get("https://api.example.com/users")?
+```blink pending
+import std.http.{NetError, Request, Response}
 
-// GET with headers
-let req = Request.new("GET", url)
-    .with_header("Authorization", "Bearer {token}")
-    .with_timeout(5000)
-let resp = net.request(req)?
+fn list_users() -> Result[Response, NetError] ! Net.Connect {
+    net.get("https://api.example.com/users")
+}
 
-// POST with JSON body
-let resp = net.post("https://api.example.com/users", json.stringify(user))?
+fn list_users_as(token: Str) -> Result[Response, NetError] ! Net.Connect {
+    let req = Request.new("GET", "https://api.example.com/users")
+        .with_header("Authorization", "Bearer {token}")
+        .with_timeout(5000)
+    net.request(req)
+}
+
+fn add_user(user_json: Str) -> Result[Response, NetError] ! Net.Connect {
+    net.post("https://api.example.com/users", user_json)
+}
 ```
 
-**The `Response` type** is a transparent struct — fields are directly accessible and pattern-matchable:
+**The `Response` type** is a struct in `std.http`. Its fields are directly accessible and pattern-matchable, and the `ResponseOps` trait gives its methods:
 
 ```blink
-type Response {
+import std.json.{JsonError, JsonValue}
+
+pub type Response {
     status: Int
     body: Str
     headers: Map[Str, Str]
 }
-```
 
-Convenience methods are provided via the `ResponseOps` trait:
-
-```blink
-trait ResponseOps {
+pub trait ResponseOps {
     fn json(self) -> Result[JsonValue, JsonError]
     fn header(self, name: Str) -> Option[Str]
     fn is_ok(self) -> Bool
 }
 ```
 
-Pattern matching on responses is natural:
+Pattern matching on a response is natural. The type of the matched value decides what `Response` names in the pattern (§3.5 *Brace patterns*), so this file needs no import:
 
 ```blink
-match net.get(url)? {
-    Response { status: 200, body, .. } => process(body)
-    Response { status: 404, .. } => Err(AppError.NotFound("resource gone"))
-    Response { status, .. } => Err(AppError.Http("unexpected status {status}"))
+fn page(url: Str) -> Result[Str, Str] ! Net.Connect {
+    match net.get(url) {
+        Ok(Response { status: 200, body, .. }) => Ok(body)
+        Ok(Response { status: 404, .. }) => Err("not found")
+        Ok(Response { status, .. }) => Err("unexpected status {status}")
+        Err(_) => Err("request failed")
+    }
 }
 ```
 
-**The `NetError` type** covers transport-level failures:
+**Where the names come from.** `Request`, `Response`, `RequestOps` and `ResponseOps` are ordinary `pub` items of `std.http`. They are not in the prelude and are not compiler-known type names (§10.6). A file imports one of them only to write its name. A call to a `net` operation, a field read and a method call write no such name, so they need no import:
+
+```blink pending
+fn is_up(url: Str) -> Bool ! Net.Connect {      // no import in this file
+    match net.get(url) {
+        Ok(r) => r.is_ok()
+        Err(_) => false
+    }
+}
+```
+
+A program can declare its own `Request`. The declaration gets no W1010, and `net.get` still uses the `Request` of `std.http`:
+
+```blink
+type Request {                                  // OK: a leave request, no warning
+    id: Int
+    days: Int
+}
+
+fn show(r: Request) -> Str {
+    "{r.id}: {r.days} days"
+}
+
+fn status(url: Str) -> Int ! Net.Connect {
+    match net.get(url) {
+        Ok(r) => r.status
+        Err(_) => 0
+    }
+}
+```
+
+`std.http` is the only import path of the four items. `std.net` does not re-export them:
+
+```blink pending
+import std.net.{NetError, Request}              // error[UnknownImportName]: `Request` is in `std.http`
+
+fn show(e: NetError) -> Str {
+    "failed"
+}
+```
+
+`NetError` and `TlsFailure` belong to `std.net`. `std.http` re-exports these two names and no other name of `std.net`, so an HTTP file needs one import line:
+
+```blink
+import std.http.{NetError, Request, Response, TlsFailure}
+
+fn no_trust() -> Handler[Net.Connect] {
+    handler Net.Connect {
+        fn request(req: Request) -> Result[Response, NetError] {
+            Err(NetError.TlsError(TlsFailure.Untrusted, req.url))
+        }
+    }
+}
+```
+
+The two traits are not sealed (compare §3.2 *Trait Summary*). A program can implement them for its own type:
+
+```blink pending
+import std.http.{Request, RequestOps}
+
+type Draft {
+    base: Request
+}
+
+impl RequestOps for Draft {
+    fn with_body(self, body: Str) -> Request { self.base.with_body(body) }
+    fn with_header(self, name: Str, value: Str) -> Request { self.base.with_header(name, value) }
+    fn with_timeout(self, ms: Int) -> Request { self.base.with_timeout(ms) }
+}
+```
+
+**A missing import.** Each mistake has one code and one repair:
+
+| Mistake | Error | Help |
+|---------|-------|------|
+| `fn f(r: Request)`, and the file imports no module that exports `Request` | E0507 | add `import std.http.{Request}` |
+| `Request.new("GET", url)`, and the file imports no module that exports `Request` | E0506 | add `import std.http.{Request}` |
+| `import std.net.{Request}` | E1023 | `Request` is in `std.http`: `import std.http.{Request}` |
+| `import std.http.{Request}`, then a bare `Response` | E1006 | add `Response` to the import list of `std.http` |
+
+The first two fixes are machine-applicable (§8.6). They become suggestions when the package or a dependency also declares a `Request` (§6.3.5 *A type that another module declares*). No help suggests `http.Request.new`, which is E1007.
+
+A file that imports only `std.net.{NetError}` imports no module that exports `Request`. The error is E0507, and a `net` call in the file does not change it:
+
+```blink pending
+import std.net.{NetError}
+
+fn send(r: Request) -> Int ! Net.Connect {      // error[UnknownType]: help: add `import std.http.{Request}`
+    match net.get("https://example.com") {
+        Ok(resp) => resp.status
+        Err(NetError.Timeout(_)) => 408
+        Err(_) => 0
+    }
+}
+```
+
+```blink
+fn build(url: Str) -> Str {
+    let r = Request.new("GET", url)             // error[UndefinedVariable]: help: add `import std.http.{Request}`
+    "built"
+}
+```
+
+```blink
+import std.http.{Request}
+
+fn answer(r: Request) -> Response {             // error[ImportNotSelected]: help: add `Response` to the import list of `std.http`
+    Response { status: 200, body: r.url, headers: Map.new() }
+}
+```
+
+**One type for client and server.** A route handler (§4.4.2) gets the same `Request` that a client sends, and returns the same `Response` that a client receives. So a test can send client calls to a route handler with no server and no conversion:
+
+```blink
+import std.http.{NetError, Request, Response}
+
+fn in_process(h: fn(Request) -> Response) -> Handler[Net.Connect] {
+    handler Net.Connect {
+        fn request(req: Request) -> Result[Response, NetError] {
+            Ok(h(req))
+        }
+    }
+}
+
+fn echo(req: Request) -> Response {
+    Response { status: 200, body: req.url, headers: Map.new() }
+}
+
+test "a client call reaches the route handler" {
+    with in_process(echo) {
+        match net.get("/health") {
+            Ok(r) => assert_eq(r.body, "/health")
+            Err(_) => assert(false)
+        }
+    }
+}
+```
+
+Some data has a use on one side only. For example, `timeout_ms` limits a client call.
+
+**The `NetError` type** of `std.net` covers transport-level failures:
 
 ```blink fragment
 type NetError {
@@ -1025,7 +1175,9 @@ effect Net {
 
 **The `Server` type** is a value built up by route registration, then started:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 type Server {
     host: Str
     port: Int
@@ -1063,7 +1215,9 @@ server.post("/users", handle_create_user)
 
 **Handler function signature:** Every route handler receives a `Request` and returns a `Response`, declaring whatever effects it needs:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
     let id = match req.param("id").parse_int() {
         Ok(n) => n
@@ -1079,7 +1233,9 @@ pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
 
 **The `Route` type** is internal to `Server`:
 
-```blink
+```blink pending
+import std.http.{Request, Response}
+
 type Route {
     method: Str
     pattern: Str
@@ -1092,7 +1248,9 @@ type Route {
 
 Middleware uses functional wrapping: `fn(handler) -> handler`. A middleware function takes a handler and returns a new handler that wraps it:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.Log) {
     fn(req: Request) -> Response {
         io.log("Request: {req.method} {req.path}")
@@ -1147,26 +1305,33 @@ type ServerError {
 
 Error handling is configurable via the `error_handler` field on `Server`:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+import std.json
+
+@derive(Serialize)
+type ErrorBody {
+    error: Str
+    message: Str
+}
+
+fn error_json(error: Str, message: Str) -> Str {
+    json.encode(ErrorBody { error: error, message: message })
+}
+
 fn json_error_handler(req: Request, err: ServerError) -> Response {
     match err {
-        ServerError.HandlerPanic(msg) => Response.internal_error(json.stringify({
-            error: "internal_error",
-            message: msg
-        }))
-        ServerError.Timeout(msg) => Response { status: 504, body: json.stringify({
-            error: "timeout",
-            message: msg
-        }), headers: Map.new() }
-        ServerError.Internal(msg) => Response.internal_error(json.stringify({
-            error: "internal_error",
-            message: msg
-        }))
+        ServerError.HandlerPanic(msg) => Response.internal_error(error_json("internal_error", msg))
+        ServerError.Timeout(msg) => Response { status: 504, body: error_json("timeout", msg), headers: Map.new() }
+        ServerError.Internal(msg) => Response.internal_error(error_json("internal_error", msg))
     }
 }
 
-let server = net.listen(config.host, config.port)
-server.error_handler = json_error_handler
+fn start_server(config: ServerConfig) ! Net.Listen, IO {
+    let mut server = net.listen(config.host, config.port)
+    server.error_handler = json_error_handler
+    net.serve(server)
+}
 ```
 
 Per-route overrides are supported:
@@ -1200,13 +1365,29 @@ pub fn get_user(id: Int) -> Result[User, ApiError] ! DB.Read {
 
 Custom validation handler via effect system:
 
-```blink
+```blink fragment
+import std.http.{Response}
+import std.json
+
+@derive(Serialize)
+type FieldError {
+    field: Str
+    rule: Str
+    received: Str
+}
+
+@derive(Serialize)
+type ValidationBody {
+    errors: List[FieldError]
+}
+
 fn custom_validation_handler() -> Handler[Validation] {
     handler Validation {
         fn contract_violation(param: Str, constraint: Str, value: Str) -> Response {
-            Response { status: 422, body: json.stringify({
-                errors: [{ field: param, rule: constraint, received: value }]
-            }), headers: Map.new() }
+            let body = ValidationBody {
+                errors: [FieldError { field: param, rule: constraint, received: value }]
+            }
+            Response { status: 422, body: json.encode(body), headers: Map.new() }
         }
     }
 }
@@ -1225,19 +1406,20 @@ The validation effect works outside HTTP contexts too — CLI argument validatio
 
 **Mock validation in tests:**
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 test "validation collects violations" {
-    let violations = []
+    let mut params: List[Str] = []
     let mock_validation = handler Validation {
         fn contract_violation(param: Str, constraint: Str, value: Str) -> Response {
-            violations.push({ param: param, constraint: constraint, value: value })
+            params.push(param)
             Response.bad_request("test")
         }
     }
     with mock_validation, mock_db_with_users([]) {
         let resp = handle_get_user(Request.new("GET", "/users/-1"))
-        assert_eq(violations.len(), 1)
-        assert_eq(violations.get(0).unwrap().param, "id")
+        assert_eq(params, ["id"])
     }
 }
 ```
@@ -1246,7 +1428,9 @@ test "validation collects violations" {
 
 A `Net.Listen` handler implements `listen` and `serve`. Route registration methods build the `Server` value; the handler receives the fully-configured server:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 fn mock_server() -> Handler[Net.Listen] {
     handler Net.Listen {
         fn listen(host: Str, port: Int) -> Server {
@@ -1272,7 +1456,9 @@ test "server starts with routes" {
 
 **Static file serving:** Not a language-level concern. Implement as a handler function:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 fn static_files(root: Str) -> (fn(Request) -> Response ! FS.Read) {
     fn(req: Request) -> Response {
         let path = "{root}/{req.path}"
@@ -1283,7 +1469,9 @@ fn static_files(root: Str) -> (fn(Request) -> Response ! FS.Read) {
     }
 }
 
-server.get("/static/*", static_files("./public"))
+fn add_static_route(server: Server) {
+    server.get("/static/*", static_files("./public"))
+}
 ```
 
 ---
@@ -4979,6 +5167,8 @@ The compiler desugars the above as if `write` and `admin` were defined with `def
 **Derived operations.** A call to an operation goes to the innermost handler of its effect. If that handler implements the operation, its body answers. If the handler omits a derived operation, the body from the effect declaration runs at the call site, with the same handlers in force. The calls that this body makes through the effect's handle therefore reach the same innermost handler. The body does not run as an operation of that handler, so the rule that a handler does not handle its own operations (below) does not apply to it. Only an omitted primitive operation forwards to the enclosing handler.
 
 ```blink
+import std.http.{NetError, Request, Response}
+
 fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
     handler Net.Connect {
         fn request(req: Request) -> Result[Response, NetError] {
@@ -5804,7 +5994,9 @@ In current ecosystems, `npm install` grants a package the full authority of the 
 
 Capabilities can be narrowed but never widened. A handler that receives `Net.Connect` can restrict it to a subset of allowed behaviors:
 
-```blink
+```blink fragment
+import std.http.{NetError, Request, Response}
+
 fn restricted_net(allowed_hosts: List[Str]) -> Handler[Net.Connect ! Net.Connect] {
     handler Net.Connect {
         fn request(req: Request) -> Result[Response, NetError] {
@@ -6731,7 +6923,9 @@ error[RowListNeedsParens]: a row of two or more effects needs parentheses here
 
 A row after a function type belongs to that function type. A row after the return type of a declaration belongs to the declaration. The two rules meet when the return type is itself a function type: in `-> fn(A) -> B ! R`, `R` can belong to the returned function type or to the declaration. The compiler does not pick one. It reports `RowOwnerAmbiguous` (E1135), and the writer chooses with parentheses. Parentheses around a type are grouping (§3.8), so they add no token and no type.
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 // The returned fn has the row. `with_logging` itself is pure.
 fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.Log) {
     fn(req: Request) -> Response {
@@ -7490,7 +7684,9 @@ The error names the row of the closure and the line of the effect call inside th
 
 **A builder returns a new value.** A mutable container never widens in place. `List[Route[! R1]]` does not become `List[Route[! R2]]`, because a holder of the old list would then see a closure with a row that its type does not name. A fn that adds a callback returns a new value with the union row. The old value keeps its old row and does not see the callback added later.
 
-```blink
+```blink pending
+import std.http.{Request, Response}
+
 type Route[! _] {
     path: Str
     handler: fn(Request) -> Response ! _

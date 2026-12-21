@@ -4043,7 +4043,9 @@ Inside Blink, contracts (`@requires`, `@ensures`) are verified statically by the
 
 The compiler detects system boundary functions and **automatically inserts runtime validation** at these points. This is the one place where runtime contract checking is implicit rather than opt-in.
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 @requires(id > 0)
 @requires(email.len() > 0)
 pub fn create_user(id: Int, email: Str) -> Result[User, ValidationError] ! DB {
@@ -4123,7 +4125,9 @@ See [DECISIONS.md](../DECISIONS.md) for the full deliberation record.
 
 The eventual goal is taint tracking via effect provenance. Values originating from certain effects would carry their provenance through the program, and the compiler would enforce sanitization policies:
 
-```blink
+```blink fragment
+import std.http.{Request, Response}
+
 // FUTURE SYNTAX — not finalized
 fn handle_query(req: Request) -> Response ! IO, DB {
     let user_input = req.param("q")           // tainted: Net.Read
@@ -4278,8 +4282,9 @@ import auth.token.{Token, verify}    // import specific items
 
 Namespace usage after import:
 
-```blink
+```blink fragment
 import auth
+import std.http.{Request, Response}
 
 fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
     let session = auth.login(req.email, req.password)?
@@ -4289,8 +4294,9 @@ fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
 
 Or with specific item imports:
 
-```blink
+```blink fragment
 import auth.{login, AuthError}
+import std.http.{Request, Response}
 
 fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
     let session = login(req.email, req.password)?
@@ -4302,8 +4308,9 @@ fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
 
 After importing a module, you can access its `pub` items using `module.name` syntax:
 
-```blink
+```blink fragment
 import auth
+import std.http.{Request, Response}
 
 fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
     let session = auth.login(req.email, req.password)?
@@ -5305,7 +5312,7 @@ When the entry names a type whose methods the file calls, the note says that the
 | E1003 | Private item access | Referencing or importing a function, type, trait, variant or other item that is not `pub` in its declaring module, or using the body of an opaque type outside its declaring module (§2.12.2). The import form is checked when the import is read (§10.5) |
 | E1004 | Version conflict | Diamond dependency with incompatible versions |
 | E1005 | Ambiguous import | Two imports in one file bind one name, bare name or qualifier, to different items. Also two `pub import` entries, whole-module or selective, that give one name to different items of the export set, whatever the kind of the item; the error is on the second entry (§10.5 *Re-exports*). Checked when the import is read (§10.5) |
-| E1006 | Import not selected | A bare name comes from an imported module but is not in the selective import list |
+| E1006 | Import not selected | A module that the file imports exports the bare name, but no import list of the file has it. If no imported module exports the name, the error is E0504, E0506 or E0507 (§6.3.5) |
 | E1007 | Module-qualified type member | A type member or variant is reached through a module qualifier (`mod.Type.Member`) instead of an imported type |
 | E1008 | Invalid module annotation | A file has a `@module(...)` annotation. `@module` is removed syntax; the path of a file names its module (§10.1) |
 | E1009 | Package entry not found | `import <org>.<name>` resolved to a package whose `src/<last segment>.bl` does not exist |
@@ -5326,6 +5333,29 @@ error[E1003]: item `Token` is private in module `auth.internal`
   |                       ^^^^^ not visible — `Token` is not `pub`
   |
   = help: import from the public API: `import auth.{Token}`
+```
+
+**Import not selected.** The help of E1006 adds the name to an import list that the file already has. If two modules that the file imports export the same item, the help uses the home of the item (§6.3.5 *A type that another module declares*) when the file imports the home, and otherwise the first such import in the file. The fix is machine-applicable.
+
+```blink
+import std.http.{Request}
+import std.net.{tcp_connect}
+
+fn log(r: Request, e: NetError) -> Str {     // error[ImportNotSelected]: help: add `NetError` to the import list of `std.net`
+    r.url
+}
+```
+
+Here `std.http` exports `NetError` too, but `std.net` is its home. Without the second import, the help adds `NetError` to the list of `std.http`.
+
+A module that the file does not import has no part in E1006. This file imports no module that exports `Request`, so the error is E0507 and the help gives a new import line:
+
+```blink
+import std.net.{NetError}
+
+fn send(r: Request, e: NetError) -> Str {    // error[UnknownType]: help: add `import std.http.{Request}`
+    "sent"
+}
 ```
 
 **Unknown import name.** A selective import lists the names that it takes from a module. A listed name that the module does not declare is `UnknownImportName` (E1023). The compiler reports it when it reads the import, whether or not the file uses the name (§10.5 *Imported Names*), and it reports `pub import` the same way. A name that the module declares without `pub` is E1003, not E1023. Names are case-sensitive.
@@ -5349,6 +5379,22 @@ The primary span is on the listed name. When the entry has an alias (`nothre as 
 
 The help uses the nearest-name rule (ERROR_CATALOG.md, *Conventions*). The candidates are the `pub` items of the module in both namespaces and the names that the module re-exports with `pub import`. A name that the same list already holds is not a candidate. A private item is never a candidate. With no near candidate, the help lists the candidates. The terminal text may shorten the list and count the rest. Structured output lists every candidate. When the module has no candidate, there is no help line.
 
+When the listed name is a public item of another module of the standard library, the help names the home of that item (§6.3.5 *A type that another module declares*) in place of a near name:
+
+```blink pending
+import std.net.{Request}       // error[UnknownImportName]
+```
+
+```
+error[E1023]: module `std.net` has no item `Request`
+ --> src/main.bl:1:17
+  |
+1 | import std.net.{Request}
+  |                 ^^^^^^^ not declared in `std.net`
+  |
+  = help: `Request` is in `std.http`: `import std.http.{Request}`
+```
+
 When the module declares a private item whose name differs from the listed name only in case, a `note:` says that this private item exists. The note gives no fix: it adds no edit to structured output, no code action in an editor, and it never says to make the item `pub`.
 
 ```blink
@@ -5366,7 +5412,7 @@ error[E1023]: module `other` has no item `Hidden`
   = note: a private item `hidden` exists in `other`; names are case-sensitive
 ```
 
-**Fix.** With one suggestion, the fix is machine-applicable (§8.6). It renames the listed name, and it renames every use in the file that resolves to the name this entry binds. The fix follows name resolution, not text: a local that shadows the name is not a use of the entry, and the fix does not change it. With an alias (`nothre as n`), the uses name the alias, so the fix renames only the listed name. When the new name is already bound in the file, or is bound at any of those uses, the fix is a suggestion only.
+**Fix.** This paragraph is about the nearest-name help. With one suggestion, the fix is machine-applicable (§8.6). It renames the listed name, and it renames every use in the file that resolves to the name this entry binds. The fix follows name resolution, not text: a local that shadows the name is not a use of the entry, and the fix does not change it. With an alias (`nothre as n`), the uses name the alias, so the fix renames only the listed name. When the new name is already bound in the file, or is bound at any of those uses, the fix is a suggestion only.
 
 **Follow-on diagnostics.** The failed entry still binds its name, or its alias, but the name denotes no item. One mistake gives one diagnostic, so:
 
@@ -5760,6 +5806,14 @@ A diagnostic names types, traits, effects, type aliases and functions. This sect
 
 **A type.** A type prints bare when its bare name, in the scope at the site of the diagnostic, resolves to that same type. Otherwise it prints as `Name (module)`, with the full path of the module that declares the type. The suffix means: "this name is not in scope here as written; it lives in module `a.deep`". Traits, effects and type aliases follow the same rule. The site is the source position that the diagnostic points at. Types with the same name in other modules do not change the result.
 
+For an item of the standard library, the module is the home of the item (§6.3.5 *A type that another module declares*), never an internal module. In a file that does not import the name, the `Request` of §4.4.1 prints as `Request (std.http)`:
+
+```blink
+fn main() ! Net.Connect {
+    let n: Int = net.get("https://example.com")     // error[TypeError]: declared type Int but got Result[Response (std.http), NetError (std.net)]
+}
+```
+
 The dotted path `a.deep.Box` never prints as a name. It is not legal source, because qualified access uses the last part of the module path (`deep.Box`, §10.1 *Qualified Access*). The main file has no special case: it takes its module name from its path, as any other file does (§10.1).
 
 **Two types with one name.** When two different types with the same name appear in one diagnostic, each prints as `Name (module)`, also the one whose bare name resolves at the site (rule 3 of *Diagnostics that involve a shadowing name*).
@@ -6014,7 +6068,7 @@ This was decided by panel vote (3-2, see `decisions/stdlib-tier-architecture.md`
 
 #### 10.7.1 Web-Service Module Classification
 
-The following modules ship with the compiler as part of the standard library. `Template[C]` and the traits `Serialize` and `Deserialize` are compiler-known (*Compiler-Known Type Names*, *Prelude Traits*). The other types of the web-service surface are not. `Request`, `Response` and `NetError` live in `std.http`, and `JsonValue` and `JsonError` live in `std.json`. Code reaches each of them through `import`. Convenience modules provide ergonomic layers above these primitives.
+The following modules ship with the compiler as part of the standard library. `Template[C]` and the traits `Serialize` and `Deserialize` are compiler-known (*Compiler-Known Type Names*, *Prelude Traits*). The other types of the web-service surface are not. `Request` and `Response` live in `std.http` (§4.4.1). `NetError` and `TlsFailure` live in `std.net`, and `std.http` re-exports them. `JsonValue` and `JsonError` live in `std.json`. Code reaches each of them through `import`. Convenience modules provide ergonomic layers above these primitives.
 
 | Module | Description |
 |--------|-------------|

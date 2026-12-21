@@ -3947,8 +3947,16 @@ The name keeps its type, effect row included. Const means that the value is fixe
 A generic function, and a trait-qualified method, needs an expected type that fixes each type parameter (§3.4 *A generic function named as a value*). With no expected type, the error is `CannotInferType` (E0301).
 
 ```blink
+import std.http.{Request, Response}
+
+type ServerError {
+    Internal(msg: Str)
+}
+
 fn default_error_handler(req: Request, err: ServerError) -> Response {
-    Response.internal_error("{err}")
+    match err {
+        ServerError.Internal(msg) => Response { status: 500, body: msg, headers: Map.new() }
+    }
 }
 fn log_line(s: Str) ! IO { io.println(s) }
 fn identity[T](x: T) -> T { x }
@@ -4484,7 +4492,9 @@ Every other position that takes a name is a **binding** position, and a keyword 
 - top-level names: `fn`, `type`, `trait`, `effect`, `const` and module-level `let`
 - operation names declared in an `effect` body. A handler and the effect's own module can call an operation by its bare name, so the name is not a member name.
 
-```blink
+```blink pending
+import std.http.{Request, Response}
+
 @derive(Serialize, Deserialize)
 type Event {
     type: Str
