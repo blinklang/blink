@@ -4147,7 +4147,7 @@ fn w() -> Int ! IO.Print { terminal_width() }
 
 `Crypto.Random` gives random bytes from the operating system. It is the source for keys, salts and tokens. It is a sub-effect of `Crypto` (§4.3) with one operation, `random_bytes`:
 
-```blink pending
+```blink
 fn new_api_token() -> Bytes ! Crypto.Random {
     crypto.random_bytes(32)
 }
@@ -4165,7 +4165,7 @@ fn main() ! IO.Print {
 
 **Only the root handler.** `main` (§4.6) and each test block (§2.20) hold `Crypto.Random`, and the root handler answers each call. No `with` replaces it, in a test too. A handler with a clause for `random_bytes` is `EffectNotHandleable` (E0545, §4.16.1), in every module and in a test block. One E0545 is at each such clause. A `handler Crypto { ... }` with no `random_bytes` clause is legal; its calls of `crypto.random_bytes` reach the root handler (§4.7.1 *Completeness and auto-delegation*).
 
-```blink pending
+```blink
 fn fixed_token() -> Bytes ! Crypto.Random {
     with handler Crypto {
         fn random_bytes(n: Int) -> Bytes { Bytes.zeroed(n) }   // error[EffectNotHandleable]

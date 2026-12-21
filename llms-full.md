@@ -364,6 +364,10 @@ let result = process.run("git", ["rev-parse", "HEAD"])?
 if result.success() {
     io.println("Commit: {result.out.trim()}")
 }
+
+// Random bytes from the OS (effect: Crypto.Random). Only the root handler answers: a
+// `with` or a `random_bytes` clause is E0545. n < 0 panics.
+let token = crypto.random_bytes(32)
 ```
 
 ## User-Defined Effects

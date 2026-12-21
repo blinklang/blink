@@ -76,7 +76,7 @@ import diagnostics.{
     UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, SHADOWED_VARIANT, DUPLICATE_SYMBOL,
     DISCARDED_COLLECTION_COPY, UNUSED_MUT, MUT_ALIAS_OF_IMMUTABLE, diag_has_warning_named, diag_entry_fix, diag_drop_warnings, diag_warn_span_label_at_notes, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON,
     UNREACHABLE_CODE, UNAUDITED_FFI, DEPRECATED_USAGE,
-    UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, STATE_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
+    UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, EFFECT_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
     INT_LITERAL_OUT_OF_RANGE, diag_has_error_at,
     OVERLAPPING_IMPLS, DUPLICATE_EFFECT_OP,
@@ -14481,6 +14481,7 @@ fn register_ns_intrinsic_sigs() {
     // of std.net (§4.4.6). `listen` still returns the fd of the runtime call, not the `Server`
     // of §4.4.2.
     register_intrinsic_fn_sig("net", "listen", [TYPE_STR, TYPE_INT], TYPE_INT)
+    register_intrinsic_fn_sig("crypto", "random_bytes", [TYPE_INT], bytes_t)
 
     // The typed column of io_op_rows is the one list of the io.* calls that have a signature:
     // codegen lowers the argument of every other io call as text (io_op_renders_its_argument).
@@ -16533,7 +16534,9 @@ fn tc_check_handler_clauses(he: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag
         let m = sublist_get(sl, i)
         let op = node_name(m)
         let known = ops ?? []
-        if node_kind(m) == NodeKind.FnDef && tc_net_handler_unbuilt(eff) {
+        if node_kind(m) == NodeKind.FnDef && op == "random_bytes" && tc_handler_effect_root(eff) == "Crypto" {
+            tc_report_root_only_handler(m, true)
+        } else if node_kind(m) == NodeKind.FnDef && tc_net_handler_unbuilt(eff) {
             diag_error_at("UnknownHandlerOp", UNKNOWN_HANDLER_OP,
                 "a handler of `{eff}` is not built yet: the compiler cannot run the clause `{op}`", m,
                 "handle `Net.Connect`, or call `{eff}` through its default handler")
@@ -16571,9 +16574,26 @@ fn tc_check_rejected_handler_bodies(he: Int) ! TypeCheck.Resolve, TypeCheck.Repo
 // `State` has no operations, so a handler of it has nothing to handle, and nothing takes
 // `State` out of a row (§4.16.1).
 fn tc_report_state_not_handleable(at: Int) ! Diag.Report {
-    diag_error_at("StateNotHandleable", STATE_NOT_HANDLEABLE,
+    diag_error_at("EffectNotHandleable", EFFECT_NOT_HANDLEABLE,
         "`State` has no handler", at,
         "delete the handler: `State` stays in the row of each caller up to `main` or a test block, which hold it")
+}
+
+// `Crypto.Random` has only the root handler (§4.4.12): `at` is a handler for it, a `with` that
+// names it, or, with `clause` set, the clause for `random_bytes` of a handler for `Crypto`.
+fn tc_report_root_only_handler(at: Int, clause: Bool) ! Diag.Report {
+    let label = if clause { "a clause for `random_bytes` would replace the entropy source of the operating system" } else { "a handler for `Crypto.Random` would replace the entropy source of the operating system" }
+    let notes = ["`crypto.random_bytes` reads the entropy source of the operating system in `main` and in tests (§4.4.12)"]
+    let help = "a test that needs fixed bytes passes them in, for example `HmacKey.from_bytes(b)` (§3.2.3 *HMAC*) or `PasswordHash.parse(s)` (§3.2.3 *Password Hashes*)"
+    let message = "`Crypto.Random` has only the root handler"
+    let col = if clause { tc_clause_name_col(at) } else { -1 }
+    if col == -1 {
+        diag_error_label_at_notes("EffectNotHandleable", EFFECT_NOT_HANDLEABLE, message, at, label, help, notes)
+        return
+    }
+    // The span starts at `fn`, as the spec shows: the clause is what would replace the source.
+    let start = col - 3
+    diag_error_span_label_at_notes("EffectNotHandleable", EFFECT_NOT_HANDLEABLE, message, at, node_line(at), start, col + node_name(at).byte_len(), label, help, notes)
 }
 
 // error[DuplicateHandlerClause] at the clause `m`, a later clause for the operation that the
@@ -31397,6 +31417,7 @@ pub type BuiltinNamespace {
     Env
     Time
     Rand
+    Crypto
     Process
     Async
     Channel
@@ -31410,8 +31431,8 @@ pub type BuiltinNamespace {
 // test_cname_c_symbol_names checks each built-in effect handle against it.
 let BUILTIN_NAMESPACES: List[BuiltinNamespace] = [
     BuiltinNamespace.Io, BuiltinNamespace.Fs, BuiltinNamespace.Net, BuiltinNamespace.Env,
-    BuiltinNamespace.Time, BuiltinNamespace.Rand, BuiltinNamespace.Process, BuiltinNamespace.Async,
-    BuiltinNamespace.Channel, BuiltinNamespace.Default, BuiltinNamespace.Ffi, BuiltinNamespace.Trace,
+    BuiltinNamespace.Time, BuiltinNamespace.Rand, BuiltinNamespace.Crypto, BuiltinNamespace.Process,
+    BuiltinNamespace.Async, BuiltinNamespace.Channel, BuiltinNamespace.Default, BuiltinNamespace.Ffi, BuiltinNamespace.Trace,
 ]
 
 pub fn builtin_namespaces() -> List[BuiltinNamespace] { BUILTIN_NAMESPACES }
@@ -31424,6 +31445,7 @@ pub fn builtin_namespace_name(ns: BuiltinNamespace) -> Str {
         BuiltinNamespace.Env => "env"
         BuiltinNamespace.Time => "time"
         BuiltinNamespace.Rand => "rand"
+        BuiltinNamespace.Crypto => "crypto"
         BuiltinNamespace.Process => "process"
         BuiltinNamespace.Async => "async"
         BuiltinNamespace.Channel => "channel"
@@ -31457,6 +31479,8 @@ pub type HandleOpLower {
     CompiledRootPerform
     // The runtime's listener call.
     NetListen
+    // The runtime's read of the OS entropy source, with no vtable slot in the call.
+    CryptoRandomBytes
     // A new runtime arena.
     FfiScope
     AsyncSpawn
@@ -31506,6 +31530,8 @@ fn handle_op_rows_of(ns: BuiltinNamespace) -> List[HandleOpRow] {
         BuiltinNamespace.Fs => compiled_root_handle_op_rows(ns, "FS")
         BuiltinNamespace.Process => compiled_root_handle_op_rows(ns, "Process")
         BuiltinNamespace.Rand => compiled_root_handle_op_rows(ns, "Rand")
+        // The root handler is the only handler, so the call reaches the runtime and no vtable.
+        BuiltinNamespace.Crypto => [handle_op_row_of_op(ns, "random_bytes", "Crypto", "random_bytes", 1, HandleOpLower.CryptoRandomBytes)]
         BuiltinNamespace.Env => {
             let mut out: List[HandleOpRow] = []
             for row in env_op_rows() { out.push(handle_op_row_of_op(ns, row.op, "Env", row.op, row.arity, HandleOpLower.VtablePerform)) }
@@ -57750,6 +57776,7 @@ fn tc_handle_ns_op_row(ns: Str, op: Str) -> List[Str] {
         // exec replaces the process, so the caller's own exit path ends as env.exit does.
         "process" => if op == "exec" { ["Process.Spawn", "Env.Exit"] } else { tc_op_row("Process", builtin_effect_op_sub("Process", op)) }
         "rand" => ["Rand"]
+        "crypto" => ["Crypto.Random"]
         "async" => ["Async"]
         "net" => if op == "listen" { ["Net.Listen"] } else if builtin_op_exists("Net", op) { ["Net.Connect"] } else { [] }
         _ => []
@@ -60797,6 +60824,9 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                     if wh_kind2 != NodeKind.HandlerExpr && tc_handler_effect_root(item_eff) == "State" {
                         tc_report_state_not_handleable(wh_item2)
                     }
+                    if wh_kind2 != NodeKind.HandlerExpr && item_eff == "Crypto.Random" {
+                        tc_report_root_only_handler(wh_item2, false)
+                    }
                     if item_eff != "" { tc_ue.with_effects.push(item_eff) }
                 }
                 wi2 = wi2 + 1
@@ -60853,6 +60883,10 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         }
         if tc_handler_effect_root(tc_handler_effect_at(node)) == "State" {
             tc_report_state_not_handleable(node)
+            return
+        }
+        if tc_handler_effect_at(node) == "Crypto.Random" {
+            tc_report_root_only_handler(node, false)
             return
         }
         tc_check_partial_handler(node)

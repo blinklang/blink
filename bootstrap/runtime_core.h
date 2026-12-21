@@ -5050,16 +5050,12 @@ BLINK_UNUSED static blink_net_vtable blink_net_vtable_default = {
 };
 
 /* ── Crypto ─────────────────────────────────────────────────────────── */
+/* Crypto.Random has only the root handler (sections/04_effects.md §4.4.12), so no clause
+ * fills the slot and `crypto.random_bytes` calls blink_crypto_random_bytes directly. The
+ * vtable keeps the slot of the Crypto field of the evidence vector. */
 typedef struct {
-    const char* (*hash)(void* __self, const char* data);
-    const char* (*sign)(void* __self, const char* data, const char* key);
-    const char* (*encrypt)(void* __self, const char* data, const char* key);
-    const char* (*decrypt)(void* __self, const char* data, const char* key);
-    /* per-op handler captures — see blink_io_vtable */
-    void* __userdata_hash;
-    void* __userdata_sign;
-    void* __userdata_encrypt;
-    void* __userdata_decrypt;
+    blink_bytes* (*random_bytes)(void* __self, int64_t n);
+    void* __userdata_random_bytes;
 } blink_crypto_vtable;
 
 BLINK_RT_FN blink_crypto_vtable* blink_crypto_vtable_promote(blink_promote_ctx* ctx, blink_crypto_vtable* v);
@@ -5067,55 +5063,16 @@ BLINK_RT_FN blink_crypto_vtable* blink_crypto_vtable_promote(blink_promote_ctx* 
 BLINK_RT_FN blink_crypto_vtable* blink_crypto_vtable_promote(blink_promote_ctx* ctx, blink_crypto_vtable* v) {
     blink_crypto_vtable* out = (blink_crypto_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
     if (out == v) return out;
-    out->__userdata_hash = blink_closure_promote(ctx, (blink_closure*)out->__userdata_hash);
-    out->__userdata_sign = blink_closure_promote(ctx, (blink_closure*)out->__userdata_sign);
-    out->__userdata_encrypt = blink_closure_promote(ctx, (blink_closure*)out->__userdata_encrypt);
-    out->__userdata_decrypt = blink_closure_promote(ctx, (blink_closure*)out->__userdata_decrypt);
+    out->__userdata_random_bytes = blink_closure_promote(ctx, (blink_closure*)out->__userdata_random_bytes);
     return out;
 }
 #endif
 
-BLINK_RT_FN const char* blink_crypto_default_hash(void* __self, const char* data);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_crypto_default_hash(void* __self, const char* data) {
-    (void)data;
-    fprintf(stderr, "blink: crypto.hash not implemented\n");
-    return BLINK_STR_EMPTY;
-}
-#endif
-
-BLINK_RT_FN const char* blink_crypto_default_sign(void* __self, const char* data, const char* key);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_crypto_default_sign(void* __self, const char* data, const char* key) {
-    (void)data; (void)key;
-    fprintf(stderr, "blink: crypto.sign not implemented\n");
-    return BLINK_STR_EMPTY;
-}
-#endif
-
-BLINK_RT_FN const char* blink_crypto_default_encrypt(void* __self, const char* data, const char* key);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_crypto_default_encrypt(void* __self, const char* data, const char* key) {
-    (void)data; (void)key;
-    fprintf(stderr, "blink: crypto.encrypt not implemented\n");
-    return BLINK_STR_EMPTY;
-}
-#endif
-
-BLINK_RT_FN const char* blink_crypto_default_decrypt(void* __self, const char* data, const char* key);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN const char* blink_crypto_default_decrypt(void* __self, const char* data, const char* key) {
-    (void)data; (void)key;
-    fprintf(stderr, "blink: crypto.decrypt not implemented\n");
-    return BLINK_STR_EMPTY;
-}
-#endif
-
+BLINK_RT_FN blink_bytes* blink_crypto_random_bytes(int64_t n);
+BLINK_RT_FN blink_bytes* blink_crypto_default_random_bytes(void* __self, int64_t n);
 BLINK_UNUSED static blink_crypto_vtable blink_crypto_vtable_default = {
-    blink_crypto_default_hash,
-    blink_crypto_default_sign,
-    blink_crypto_default_encrypt,
-    blink_crypto_default_decrypt
+    blink_crypto_default_random_bytes,
+    NULL
 };
 
 /* ── Rand ───────────────────────────────────────────────────────────── */
@@ -5217,25 +5174,39 @@ BLINK_RT_FN void blink_chacha20_block(const uint32_t key[8], uint32_t counter, u
 }
 #endif
 
-BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n);
+/* The one read of the OS entropy source: Rand seeds from it and crypto.random_bytes reads it
+ * on each call. Returns 0, or the errno of a source that failed. */
+BLINK_RT_FN int blink_os_entropy_fill(uint8_t* out, size_t n);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n) {
+BLINK_RT_FN int blink_os_entropy_fill(uint8_t* out, size_t n) {
 #if defined(__APPLE__)
     arc4random_buf(out, n);
+    return 0;
 #else
     size_t got = 0;
     while (got < n) {
         ssize_t r = getrandom(out + got, n - got, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
-            /* A program must not go on with a weak stream, and a panic can be caught. */
-            fprintf(stderr, "blink: fatal: the default Rand handler cannot read OS entropy (getrandom: %s)\n",
-                    strerror(errno));
-            exit(1);
+            return errno;
         }
         got += (size_t)r;
     }
+    return 0;
 #endif
+}
+#endif
+
+BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n) {
+    int err = blink_os_entropy_fill(out, n);
+    if (err != 0) {
+        /* A program must not go on with a weak stream, and a panic can be caught. */
+        fprintf(stderr, "blink: fatal: the default Rand handler cannot read OS entropy (getrandom: %s)\n",
+                strerror(err));
+        exit(1);
+    }
 }
 #endif
 
@@ -5396,6 +5367,23 @@ BLINK_UNUSED static blink_rand_vtable blink_rand_vtable_default = {
     blink_rand_default_float,
     blink_rand_default_bytes
 };
+
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+/* Reads the OS entropy source on every call: no buffer, no seed, no stream shared with Rand.
+ * A failed source panics, and no other source stands in for it. */
+BLINK_RT_FN blink_bytes* blink_crypto_random_bytes(int64_t n) {
+    if (n < 0) __blink_panic_dispatchf("crypto.random_bytes: negative length %lld", (long long)n);
+    blink_bytes* b = blink_bytes_zeroed(n);
+    int err = blink_os_entropy_fill(b->data, (size_t)n);
+    if (err != 0) __blink_panic_dispatchf("crypto.random_bytes: the OS entropy source failed: %s", strerror(err));
+    return b;
+}
+
+BLINK_RT_FN blink_bytes* blink_crypto_default_random_bytes(void* __self, int64_t n) {
+    (void)__self;
+    return blink_crypto_random_bytes(n);
+}
+#endif
 
 /* ── Duration / Instant runtime helpers ─────────────────────────────── */
 /* blink_Duration / blink_Instant / blink_Monotonic are declared by Blink (lib/std/time.bl) as
