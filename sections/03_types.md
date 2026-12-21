@@ -1467,7 +1467,7 @@ The `set_*_le/be(off, v)` family is the symmetric counterpart of the existing `r
 
 **The name gives the type.** In a `read_*`, `set_*` or `write_*` method, the value has the type that the name states: `u16` is `U16`, `i32` is `I32`, `u64` is `U64`, and `i64` is `Int`. An offset is always an `Int`. So a value that does not fit the width is a compile error, and `Err` from `read_*` or `set_*` has one meaning: the bytes at that offset are not all in the buffer.
 
-```blink pending
+```blink
 fn put(n: Int) -> Result[(), Str] {
     let mut b = Bytes.zeroed(8)
     b.set_u16_be(0, 65535)?     // OK: the literal is a U16
@@ -1506,7 +1506,7 @@ If the length comes from outside the program, do not write `.to_u16_checked().un
 - **Round trip.** After `b.set_X(i, v)` gives `Ok`, `b.read_X(i)` is `Ok(v)`, for every `v` of the value type. After `b.write_X(v)`, `b.read_X(n)` is `Ok(v)`, where `n` is the `len` before the write.
 - **Signed and unsigned.** `b.read_i64_be(i)` is `b.read_u64_be(i)` with `Int.from_bits` applied to the value (§3.2.3 *Bit patterns*). The same holds for `i32` with `I32.from_bits`, for `i16` with `I16.from_bits`, and for `_le`.
 
-```blink pending
+```blink
 fn main() {
     let mut b = Bytes.new()
     b.write_i16_be(-2)
@@ -2172,7 +2172,7 @@ Each signed integer type has a pair of methods that keep the bits and change the
 
 Both are total: they never fail and never panic. The unsigned types have neither, because an unsigned value is already its bit pattern. `Float` and `F32` have the same pair (§3.6 *Built-in Float Methods*).
 
-```blink pending
+```blink
 fn main() {
     let u = (-1).to_bits()                      // U64: 18446744073709551615
     assert(u == 0xFFFF_FFFF_FFFF_FFFF)
@@ -2212,7 +2212,7 @@ fn main() {
 
 **Hash and cipher words.** Hold them as `U32` or `U64`, not as `Int`. On an unsigned type `>>` shifts in zeros, and `wrapping_add` adds modulo 2^32 or 2^64. The `Bytes` methods read and write these types, so the code needs no conversion:
 
-```blink pending
+```blink
 fn rotr(x: U64, n: U32) -> U64 { (x >> n) | (x << (64 - n)) }
 
 fn mix(block: Bytes, off: Int) -> Result[Bytes, Str] {

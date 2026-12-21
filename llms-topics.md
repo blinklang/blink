@@ -387,6 +387,8 @@ Each pair below has a method `.to_X_checked()` that returns `Result[X, Conversio
 
 No implicit promotion between sized types and `Int`. Always use `.to_int()` to widen.
 
+`x.to_bits()` on `Int`, `I32`, `I16` and `I8` gives the bit pattern as `U64`, `U32`, `U16` and `U8`: `(-1).to_bits()` is `0xFFFF_FFFF_FFFF_FFFF`. `Int.from_bits(u: U64)`, `I32.from_bits(U32)`, `I16.from_bits(U16)` and `I8.from_bits(U8)` read it back. Both are total and keep the width: `i32_value.to_bits()` is not `i32_value.to_int().to_bits()`. The unsigned types have neither method. A sized integer against an `Int`, as an operand, an argument or a declared type, is a TypeError that names the conversion: `.to_int()` where it widens, and `.to_X_checked()` where the value may not fit. `U64` and `Int` have no widening: the help gives `x.to_int_checked()` (keeps the value) and `Int.from_bits(x)` (keeps the bits), and `n.to_u64_checked()` and `n.to_bits()` the other way.
+
 `Int`, the sized ints, `Char` and `Str` have `.eq(other) -> Bool` and `.cmp(other) -> Ordering`. `Bool` has `.eq(other)`.
 
 ## Operators: the Range Row (range, operators)
@@ -786,35 +788,45 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.to_str()` | Result[Str, Str] | Convert to UTF-8 string; Err on bad UTF-8 or a NUL byte |
 | `.to_hex()` | Str | Hex encoding |
 | `.debug()` | Str | `"Bytes(" + b.to_hex() + ")"`, never cut |
-| `.read_u16_be(offset)` | Result[Int, Str] | Read unsigned 16-bit big-endian at offset |
-| `.read_u16_le(offset)` | Result[Int, Str] | Read unsigned 16-bit little-endian at offset |
-| `.read_u32_be(offset)` | Result[Int, Str] | Read unsigned 32-bit big-endian at offset |
-| `.read_u32_le(offset)` | Result[Int, Str] | Read unsigned 32-bit little-endian at offset |
-| `.read_i32_be(offset)` | Result[Int, Str] | Read signed 32-bit big-endian at offset |
-| `.read_i32_le(offset)` | Result[Int, Str] | Read signed 32-bit little-endian at offset |
-| `.read_i64_be(offset)` | Result[Int, Str] | Read signed 64-bit big-endian at offset |
-| `.read_i64_le(offset)` | Result[Int, Str] | Read signed 64-bit little-endian at offset |
-| `.write_u16_be(val)` | () | Append unsigned 16-bit big-endian (grows buffer) |
-| `.write_u16_le(val)` | () | Append unsigned 16-bit little-endian (grows buffer) |
-| `.write_u32_be(val)` | () | Append unsigned 32-bit big-endian (grows buffer) |
-| `.write_u32_le(val)` | () | Append unsigned 32-bit little-endian (grows buffer) |
-| `.write_i32_be(val)` | () | Append signed 32-bit big-endian (grows buffer) |
-| `.write_i32_le(val)` | () | Append signed 32-bit little-endian (grows buffer) |
-| `.write_i64_be(val)` | () | Append signed 64-bit big-endian (grows buffer) |
-| `.write_i64_le(val)` | () | Append signed 64-bit little-endian (grows buffer) |
-| `.set_u16_be(off, v)` | Result[(), Str] | In-place write unsigned 16-bit big-endian at offset (no growth, bounds-checked) |
-| `.set_u16_le(off, v)` | Result[(), Str] | In-place write unsigned 16-bit little-endian at offset |
-| `.set_i16_be(off, v)` | Result[(), Str] | In-place write signed 16-bit big-endian at offset |
-| `.set_i16_le(off, v)` | Result[(), Str] | In-place write signed 16-bit little-endian at offset |
-| `.set_u32_be(off, v)` | Result[(), Str] | In-place write unsigned 32-bit big-endian at offset |
-| `.set_u32_le(off, v)` | Result[(), Str] | In-place write unsigned 32-bit little-endian at offset |
-| `.set_i32_be(off, v)` | Result[(), Str] | In-place write signed 32-bit big-endian at offset |
-| `.set_i32_le(off, v)` | Result[(), Str] | In-place write signed 32-bit little-endian at offset |
-| `.set_u64_be(off, v)` | Result[(), Str] | In-place write unsigned 64-bit big-endian at offset |
-| `.set_u64_le(off, v)` | Result[(), Str] | In-place write unsigned 64-bit little-endian at offset |
-| `.set_i64_be(off, v)` | Result[(), Str] | In-place write signed 64-bit big-endian at offset |
-| `.set_i64_le(off, v)` | Result[(), Str] | In-place write signed 64-bit little-endian at offset |
+| `.read_u16_be(offset)` | Result[U16, Str] | Read unsigned 16-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_u16_le(offset)` | Result[U16, Str] | Read unsigned 16-bit little-endian at offset; Err only for an offset out of bounds |
+| `.read_i16_be(offset)` | Result[I16, Str] | Read signed 16-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_i16_le(offset)` | Result[I16, Str] | Read signed 16-bit little-endian at offset; Err only for an offset out of bounds |
+| `.read_u32_be(offset)` | Result[U32, Str] | Read unsigned 32-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_u32_le(offset)` | Result[U32, Str] | Read unsigned 32-bit little-endian at offset; Err only for an offset out of bounds |
+| `.read_i32_be(offset)` | Result[I32, Str] | Read signed 32-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_i32_le(offset)` | Result[I32, Str] | Read signed 32-bit little-endian at offset; Err only for an offset out of bounds |
+| `.read_u64_be(offset)` | Result[U64, Str] | Read unsigned 64-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_u64_le(offset)` | Result[U64, Str] | Read unsigned 64-bit little-endian at offset; Err only for an offset out of bounds |
+| `.read_i64_be(offset)` | Result[Int, Str] | Read signed 64-bit big-endian at offset; Err only for an offset out of bounds |
+| `.read_i64_le(offset)` | Result[Int, Str] | Read signed 64-bit little-endian at offset; Err only for an offset out of bounds |
+| `.write_u16_be(val)` | () | Append unsigned 16-bit big-endian (grows buffer); `val: U16` |
+| `.write_u16_le(val)` | () | Append unsigned 16-bit little-endian (grows buffer); `val: U16` |
+| `.write_i16_be(val)` | () | Append signed 16-bit big-endian (grows buffer); `val: I16` |
+| `.write_i16_le(val)` | () | Append signed 16-bit little-endian (grows buffer); `val: I16` |
+| `.write_u32_be(val)` | () | Append unsigned 32-bit big-endian (grows buffer); `val: U32` |
+| `.write_u32_le(val)` | () | Append unsigned 32-bit little-endian (grows buffer); `val: U32` |
+| `.write_i32_be(val)` | () | Append signed 32-bit big-endian (grows buffer); `val: I32` |
+| `.write_i32_le(val)` | () | Append signed 32-bit little-endian (grows buffer); `val: I32` |
+| `.write_u64_be(val)` | () | Append unsigned 64-bit big-endian (grows buffer); `val: U64` |
+| `.write_u64_le(val)` | () | Append unsigned 64-bit little-endian (grows buffer); `val: U64` |
+| `.write_i64_be(val)` | () | Append signed 64-bit big-endian (grows buffer); `val: Int` |
+| `.write_i64_le(val)` | () | Append signed 64-bit little-endian (grows buffer); `val: Int` |
+| `.set_u16_be(off, v)` | Result[(), Str] | In-place write unsigned 16-bit big-endian at offset (no growth, bounds-checked); `v: U16` |
+| `.set_u16_le(off, v)` | Result[(), Str] | In-place write unsigned 16-bit little-endian at offset (no growth, bounds-checked); `v: U16` |
+| `.set_i16_be(off, v)` | Result[(), Str] | In-place write signed 16-bit big-endian at offset (no growth, bounds-checked); `v: I16` |
+| `.set_i16_le(off, v)` | Result[(), Str] | In-place write signed 16-bit little-endian at offset (no growth, bounds-checked); `v: I16` |
+| `.set_u32_be(off, v)` | Result[(), Str] | In-place write unsigned 32-bit big-endian at offset (no growth, bounds-checked); `v: U32` |
+| `.set_u32_le(off, v)` | Result[(), Str] | In-place write unsigned 32-bit little-endian at offset (no growth, bounds-checked); `v: U32` |
+| `.set_i32_be(off, v)` | Result[(), Str] | In-place write signed 32-bit big-endian at offset (no growth, bounds-checked); `v: I32` |
+| `.set_i32_le(off, v)` | Result[(), Str] | In-place write signed 32-bit little-endian at offset (no growth, bounds-checked); `v: I32` |
+| `.set_u64_be(off, v)` | Result[(), Str] | In-place write unsigned 64-bit big-endian at offset (no growth, bounds-checked); `v: U64` |
+| `.set_u64_le(off, v)` | Result[(), Str] | In-place write unsigned 64-bit little-endian at offset (no growth, bounds-checked); `v: U64` |
+| `.set_i64_be(off, v)` | Result[(), Str] | In-place write signed 64-bit big-endian at offset (no growth, bounds-checked); `v: Int` |
+| `.set_i64_le(off, v)` | Result[(), Str] | In-place write signed 64-bit little-endian at offset (no growth, bounds-checked); `v: Int` |
 | `.with_ptr(fn(p) { ... })` | T | Pin buffer and call closure with `Ptr[U8]` (FFI alias path; only inside an FFI region; no growth allowed inside) |
+
+The value of a fixed-width method has the type in its name (`i64` is `Int`), and the offset is an `Int`. A literal must fit the type: `b.write_u16_be(70000)` is `IntLiteralOutOfRange`. An `Int` length converts where it enters or leaves the buffer: `b.write_u16_be(n.to_u16_checked().unwrap())`, and `b.read_u16_be(0)?.to_int()`. `read_i64_be(o)` is `Int.from_bits(read_u64_be(o)?)`, and the same holds for 32 and 16 bits. A did-you-mean for a name of this form never offers another width, sign or byte order.
 
 `Bytes.debug()` is `"Bytes(" + b.to_hex() + ")"`: `Bytes.from_str("hi").debug()` is `Bytes(6869)`, `Bytes.zeroed(2).debug()` is `Bytes(0000)`, empty bytes are `Bytes()`. The text is the same in `@derive(Debug)` fields, in the `debug()` of a `List`, `Option` or `Map`, in traces, and in the `unwrap` and `assert_eq` message of a `Bytes` value. `debug()` never cuts its output (a trace cuts at 200 characters). The text is not source: `Bytes(6869)` is not a call and does not rebuild the value.
 

@@ -168,6 +168,8 @@ test "addition works" {
 
 **One empty form per type.** An empty `List` is `[]`. An empty `Map`, `Set`, `Bytes` or `StringBuilder` is `Type.new()`. These forms do not exist: `Map()`, `Map[K, V]()`, `Set()`, `Set[T]()`, `Bytes()`, `List.new()`, `List.new[T]()`, `List()`, `StringBuilder()`. The first seven are errors (E0504 or E0505) with a fix. `List()` and `StringBuilder()` are E0504 with help that names the one empty form.
 
+**Sized integers and `Int` never mix.** A sized integer against an `Int` is a type error whose help names the conversion: `.to_int()` to widen, `.to_X_checked()` to narrow. `x.to_bits()` on `Int`, `I32`, `I16` or `I8` gives the bit pattern as `U64`, `U32`, `U16` or `U8`, and `Int.from_bits(u)` reads it back. Each fixed-width `Bytes` method uses the type in its name: `read_u16_be` gives `U16`, `write_u16_be` takes `U16`.
+
 **Enums are nominally distinct from `Int`.** An enum value is not interchangeable with `Int` at `let` / argument / return positions — passing one where the other is expected is a type error. Convert a fieldless enum explicitly with `.to_int()` / `Type.from_int(n)`; an enum with a payload variant has neither. (`==` between a fieldless enum and its int still works.)
 **Newtypes.** A newtype is a struct with exactly one field (`pub type Errno { code: Int }`). It is a new type, distinct from its field type, with no implicit conversion. `type X = Int` is an alias, not a newtype.
 

@@ -3904,6 +3904,13 @@ static inline int blink_float_is_sign_negative(double v) {
     return (int)(blink_float_to_bits(v) >> 63);
 }
 
+/* A signed integer from the unsigned value of its width, bit for bit, sections/03_types.md
+   3.2.3 "Bit patterns". The conversion is modular in every compiler the runtime builds with. */
+static inline int64_t blink_int_from_bits(uint64_t u) { return (int64_t)u; }
+static inline int32_t blink_i32_from_bits(uint32_t u) { return (int32_t)u; }
+static inline int16_t blink_i16_from_bits(uint16_t u) { return (int16_t)u; }
+static inline int8_t blink_i8_from_bits(uint8_t u) { return (int8_t)u; }
+
 /* The F32 forms at binary32. A float is never widened to double on the way, since the
    conversion quiets a signaling NaN. */
 static inline uint32_t blink_f32_to_bits(float v) {

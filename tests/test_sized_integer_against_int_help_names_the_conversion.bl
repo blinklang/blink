@@ -1,0 +1,119 @@
+// A sized integer that meets an Int is a TypeError whose help names the conversion
+// (sections/03c_protocols.md, The help names the conversion). Each help is applied by hand to
+// the failing program, and the result must compile, so a help that names a method which does
+// not exist fails here. Bytes did-you-mean never offers another width, sign or byte order.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/sized_int_help"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn check_source(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {DIR}")
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B check {name}.bl")
+}
+
+let HEAD = #"fn takes_int(n: Int) -> Int { n }
+fn takes_u16(n: U16) -> U16 { n }
+fn takes_u64(n: U64) -> U64 { n }
+fn mk_small() -> U16 { 1 }
+"#
+
+// The failing body of `g` must say every text of `want` and none of `refuse`; the same body with
+// `from` swapped for `to` (the help applied) must compile.
+fn case(name: Str, params: Str, body: Str, want: List[Str], refuse: List[Str], from: Str, to: Str) -> Str ! FS.Write, Process.Spawn {
+    let bad = check_source(name, "{HEAD}fn g({params}) \{\n    let _r = {body}\n\}\nfn main() \{\}\n")
+    if bad.success() { return "{name}: want a failed check" }
+    if !bad.err_out.contains("TypeError") { return "{name}: want TypeError in:\n{bad.err_out}" }
+    let mut problems: List[Str] = []
+    for w in want {
+        if !bad.err_out.contains(w) { problems.push("{name}: want `{w}` in:\n{bad.err_out}") }
+    }
+    for r in refuse {
+        if bad.err_out.contains(r) { problems.push("{name}: `{r}` must not be in:\n{bad.err_out}") }
+    }
+    let fixed = body.replace(from, to)
+    let good = check_source("{name}_applied", "{HEAD}fn g({params}) \{\n    let _r = {fixed}\n\}\nfn main() \{\}\n")
+    if !good.success() { problems.push("{name}: the help does not compile:\n{good.err_out}") }
+    problems.join("\n")
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "an Int and a narrower sized integer as operands name to_int" {
+    report([
+        case("op_int_small", "n: Int, small: U16", "n + small", ["small.to_int()"], [], "small", "small.to_int()"),
+        case("op_small_int", "n: Int, small: I32", "small * n", ["small.to_int()"], [], "small *", "small.to_int() *"),
+        case("op_cmp_small", "n: Int, small: U8", "n < small", ["small.to_int()"], [], "small", "small.to_int()"),
+    ])
+}
+
+test "an Int and a U64 as operands never name to_int" {
+    report([
+        case("op_big_int", "n: Int, big: U64", "big + n", ["big.to_int_checked() keeps the value", "Int.from_bits(big) keeps the bits"], [".to_int()"], "big + n", "big.to_int_checked().unwrap() + n"),
+        case("op_cmp_big", "n: Int, big: U64", "n < big", ["big.to_int_checked() keeps the value", "Int.from_bits(big) keeps the bits"], [".to_int()"], "n < big", "n < Int.from_bits(big)"),
+    ])
+}
+
+test "an argument of a sized integer where Int goes names the conversion" {
+    report([
+        case("arg_small_for_int", "small: U16", "takes_int(small)", ["small.to_int()"], [], "takes_int(small)", "takes_int(small.to_int())"),
+        case("arg_big_for_int", "big: U64", "takes_int(big)", ["big.to_int_checked() keeps the value", "Int.from_bits(big) keeps the bits"], [".to_int()"], "takes_int(big)", "takes_int(Int.from_bits(big))"),
+    ])
+}
+
+test "an Int where a sized integer goes names the checked method" {
+    report([
+        case("arg_int_for_small", "n: Int", "takes_u16(n)", ["n.to_u16_checked()"], [], "takes_u16(n)", "takes_u16(n.to_u16_checked().unwrap())"),
+        case("arg_int_for_big", "n: Int", "takes_u64(n)", ["n.to_u64_checked() keeps the value", "n.to_bits() keeps the bits"], [], "takes_u64(n)", "takes_u64(n.to_bits())"),
+    ])
+}
+
+test "a declared type that disagrees names the same conversion" {
+    report([
+        case("let_int_from_small", "small: U16", "\{ let x: Int = small\n    x \}", ["small.to_int()"], [], "= small", "= small.to_int()"),
+        case("let_small_from_int", "n: Int", "\{ let y: U16 = n\n    y \}", ["n.to_u16_checked()"], [], "= n", "= n.to_u16_checked().unwrap()"),
+    ])
+}
+
+test "a written expression is parenthesized in the help" {
+    report([
+        case("op_call_receiver", "n: Int, small: U16", "n + (small + small)", ["(small + small).to_int()"], [], "(small + small)", "(small + small).to_int()"),
+        case("arg_two_groups", "small: U16", "takes_int((small) + (small))", ["((small) + (small)).to_int()"], [], "(small) + (small)", "((small) + (small)).to_int()"),
+        case("arg_neg", "s: I16", "takes_int(-s)", ["(-s).to_int()"], [], "-s", "(-s).to_int()"),
+    ])
+}
+
+test "a call and a field are not parenthesized in the help" {
+    report([
+        case("arg_call", "n: Int", "takes_int(mk_small())", ["mk_small().to_int()"], ["(mk_small()).to_int()"], "mk_small()", "mk_small().to_int()"),
+    ])
+}
+
+test "an unresolved Bytes method never offers another width, sign or byte order" {
+    let src = "fn f(b: Bytes) \{\n    let _a = b.read_i8_be(0)\n    let _c = b.write_u8_le(1)\n    let _d = b.set_u128_be(0, 1)\n\}\nfn main() \{\}\n"
+    let r = check_source("bytes_unresolved_shape", src)
+    assert(!r.success())
+    assert(r.err_out.contains("UnresolvedMethod"))
+    assert(!r.err_out.contains("did you mean"))
+}
+
+test "a Bytes typo that is not a type still gets a suggestion" {
+    let r = check_source("bytes_typo_suggest", "fn f(b: Bytes) \{\n    let _a = b.raed_u16_be(0)\n\}\nfn main() \{\}\n")
+    assert(!r.success())
+    assert(r.err_out.contains("read_u16_be"))
+}
