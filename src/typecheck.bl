@@ -5120,6 +5120,176 @@ fn tc_call_with_list(call_node: Int, callee: Str, list: Str) -> Str {
     ""
 }
 
+// A method call on a std.db `Row` or `Stmt`, as the reader wrote it. `recv` is "" when the
+// receiver or an argument has no known text, and then no help is built from it.
+type DbCall {
+    kind: Str
+    method: Str
+    recv: Str
+    args: List[Str]
+}
+
+// "Row" or "Stmt" for the std.db types, "" for any other type, even one with the same name.
+fn tc_db_kind_of(t: Int) -> Str {
+    let td = tc_tid_decl_node(resolve_alias_tid(tc_resolve(t)))
+    if td < 0 { return "" }
+    if node_name(td) == "Stmt" && node_module(td) == STD_DB_KEY { return "Stmt" }
+    if node_name(td) == "Row" && node_module(td) == std_key("db_row") { return "Row" }
+    ""
+}
+
+fn tc_db_call(node: Int) -> DbCall {
+    let none = DbCall { kind: "", method: "", recv: "", args: [] }
+    if node < 0 || node_kind(node) != NodeKind.MethodCall { return none }
+    let obj = node_obj(node)
+    if obj < 0 { return none }
+    let kind = tc_db_kind_of(tc_lookup_node_tid(obj))
+    if kind == "" { return none }
+    let text = if node_kind(obj) == NodeKind.Ident { node_name(obj) } else { tc_written_operand(obj).text }
+    let mut recv = if text == "" { "" } else { tc_receiver_text(obj, text) }
+    let mut args: List[Str] = []
+    let sl = node_args(node)
+    let n = if sl == -1 { 0 } else { sublist_length(sl) }
+    for i in 0..n {
+        let a = if node_kind(sublist_get(sl, i)) == NodeKind.NamedArg { "" } else { tc_written_arg_text(sublist_get(sl, i)) }
+        if a == "" { recv = "" }
+        args.push(a)
+    }
+    DbCall { kind: kind, method: node_method(node), recv: recv, args: args }
+}
+
+// `recv.method[targs](args)`, with no brackets when `targs` is "".
+fn tc_db_call_text(c: DbCall, method: Str, targs: Str) -> Str {
+    let list = if targs == "" { "" } else { "[{targs}]" }
+    "{c.recv}.{method}{list}({c.args.join(", ")})"
+}
+
+// The `get` or `get_opt` call that `val` is, or `val` under its `?`, on a std.db Row or Stmt.
+fn tc_db_read_of(val: Int) -> Int {
+    let call = if val >= 0 && node_kind(val) == NodeKind.UnaryOp && node_op(val) == "?" { node_left(val) } else { val }
+    if call < 0 || node_kind(call) != NodeKind.MethodCall { return -1 }
+    let m = node_method(call)
+    if (m != "get" && m != "get_opt") || node_type_params(call) != -1 { return -1 }
+    if tc_db_kind_of(tc_lookup_node_tid(node_obj(call))) == "" { return -1 }
+    call
+}
+
+// Whether a `?` is written after the call, read from the source line past any spaces and closing
+// parens. Used only where no node says it: a chain such as `r.get("k")?.abs()`.
+fn tc_db_call_has_question(call: Int, named: Str) -> Bool {
+    let line = diag_source_line(diag_file_for_node(call), node_line(call))
+    let mut i = node_col(call) - 1 + named.byte_len() - 5
+    while i < line.byte_len() && (line.byte_at(i) == 32 || line.byte_at(i) == 41) { i = i + 1 }
+    i < line.byte_len() && line.byte_at(i) == 63
+}
+
+// The help for a `get` or `get_opt` that names no type: the call with its type, and for a `let`
+// that holds the read under its `?` (`tried`) the annotated binding. A binding without the `?`
+// holds a Result, which that annotation would not fit.
+fn tc_db_read_type_help(call: Int, binding: Str, tried: Bool) -> Str {
+    let m = node_method(call)
+    let c = tc_db_call(call)
+    if c.recv == "" {
+        let named = tc_call_with_list(call, m, "Int")
+        if named == "" { return "" }
+        let q = if tc_db_call_has_question(call, named) { "?" } else { "" }
+        return "name the type: `{named}{q}`"
+    }
+    let q = if binding != "" { if tried { "?" } else { "" } } else if tc_db_call_has_question(call, tc_db_call_text(c, m, "Int")) { "?" } else { "" }
+    let mut help = "name the type: `{tc_db_call_text(c, m, "Int")}{q}`"
+    if binding != "" && tried {
+        let ann = if m == "get_opt" { "Int?" } else { "Int" }
+        help = "{help}\nor annotate the binding: `let {binding}: {ann} = {tc_db_call_text(c, m, "")}?`"
+    }
+    help
+}
+
+// The report of an open binder at a std.db `get`, `get_opt` or `bind` call, with the call that
+// compiles. False when the call is no such call.
+fn tc_db_report_open_call(call: Int, callee: Str, msg: Str) -> Bool ! Diag.Report {
+    let db = tc_db_call(call)
+    if db.kind == "" || db.recv == "" { return false }
+    if callee == "bind" && db.args.len() == 2 && db.args.get(1).unwrap() == "None" {
+        let fixed = DbCall { args: [db.args.get(0).unwrap(), "TemplateValue.Null"], ..db }
+        diag_error_at("CannotInferType", CANNOT_INFER_TYPE, msg, call, "a bare `None` has no type; bind a NULL with `{tc_db_call_text(fixed, "bind", "")}`")
+        return true
+    }
+    if tc_db_read_of(call) >= 0 {
+        let help = tc_db_read_type_help(call, "", false)
+        if help != "" {
+            diag_error_at("CannotInferType", CANNOT_INFER_TYPE, tc_db_no_type_message(call), call, help)
+            return true
+        }
+    }
+    false
+}
+
+fn tc_db_no_type_message(call: Int) -> Str {
+    "cannot infer the type that `{node_method(call)}` reads"
+}
+
+// The first field of struct `t` that holds a Str or a Bytes, as (name, found).
+fn tc_db_bindable_field(t: Int) -> Str {
+    let st = resolve_alias_tid(tc_resolve(t))
+    if tc_tid_kind(st) != TyKind.Struct { return "" }
+    for slot in tc_struct_field_slots(st) {
+        let k = tc_tid_kind(resolve_alias_tid(tc_resolve(tc_sfield_tid(slot))))
+        if k == TyKind.Str || k == TyKind.Bytes { return tc_sfield_name(slot) }
+    }
+    ""
+}
+
+// The help for a std.db `get` or `bind` whose type argument fails its bound, from the call as
+// written, or "" when the call is no such call.
+fn tc_db_bound_help(node: Int, concrete: Int) -> Str {
+    let c = tc_db_call(node)
+    if c.kind == "" || c.recv == "" { return "" }
+    if c.method == "get" && c.args.len() == 1 && tc_tid_kind(resolve_alias_tid(tc_resolve(concrete))) == TyKind.Option {
+        let inner = ty_pool.get(resolve_alias_tid(tc_resolve(concrete))).unwrap().inner1
+        return "a NULL is `None` under `get_opt`: `{tc_db_call_text(c, "get_opt", type_to_str(inner))}`"
+    }
+    if c.method == "bind" && c.args.len() == 2 {
+        let arg = sublist_get(node_args(node), 1)
+        let field = tc_db_bindable_field(concrete)
+        let simple = node_kind(arg) == NodeKind.Ident || node_kind(arg) == NodeKind.FieldAccess
+        if field != "" && simple {
+            return "bind its text or its bytes: `{tc_db_call_text(DbCall { args: [c.args.get(0).unwrap(), "{c.args.get(1).unwrap()}.{field}"], ..c }, "bind", "")}`"
+        }
+        return "bind its text or its bytes: pass a `Str` or `Bytes` that the value holds"
+    }
+    ""
+}
+
+// The help for a std.db `get` or `get_opt` given the key of the other kind: a Row reads by name
+// and a Stmt by index. `arg` is the argument the mismatch is at.
+fn tc_db_key_kind_help(arg: Int, got: Int) -> Str {
+    let call = tc_calls.infer_at
+    let c = tc_db_call(call)
+    if c.kind == "" || c.recv == "" || (c.method != "get" && c.method != "get_opt") || c.args.len() != 1 { return "" }
+    if sublist_get(node_args(call), 0) != arg { return "" }
+    let g = resolve_alias_tid(tc_resolve(got))
+    if c.kind == "Row" && g == TYPE_INT { return "a `Row` reads by name; `{c.recv}.value_at({c.args.get(0).unwrap()})` gives the cell" }
+    if c.kind == "Stmt" && g == TYPE_STR { return "a `Stmt` reads by index, counted from 0; `{c.recv}.column(0)` gives the cell" }
+    ""
+}
+
+fn tc_db_coalesce_help_or(node: Int, lt: Int, generic: Str) -> Str {
+    let h = tc_db_coalesce_help(node, lt)
+    if h == "" { generic } else { h }
+}
+
+// `row.get[Int]("age") ?? 0` hides a failure: the default would answer for an error too.
+fn tc_db_coalesce_help(node: Int, lt: Int) -> Str {
+    let left = node_left(node)
+    let c = tc_db_call(left)
+    if c.kind == "" || c.recv == "" || c.method != "get" || c.args.len() != 1 { return "" }
+    let t = resolve_alias_tid(tc_resolve(lt))
+    if tc_tid_kind(t) != TyKind.Result || tc_tid_child_count(t) < 1 { return "" }
+    let dflt = tc_written_operand(node_right(node)).text
+    if dflt == "" { return "" }
+    "a failed read must not become the default; `get_opt` gives `None` for a NULL: `{tc_db_call_text(c, "get_opt", type_to_str(tc_tid_child(t, 0)))}? ?? {dflt}`"
+}
+
 // A binder no parameter and no return type names can get its type only from written
 // type arguments (sections/03_types.md 3.4), so an unbracketed call is an error at
 // once, whatever the rest of the program does.
@@ -5147,6 +5317,7 @@ fn tc_report_unsourced_binders(sig: Int, call_node: Int, self_offset: Int) ! Dia
         if names.len() > 1 {
             mmsg = "type parameters {tc_ticked_names(names)} of `{callee}` are unbound at this call and nothing supplies them"
         }
+        if tc_db_report_open_call(call_node, callee, mmsg) { return }
         let written = tc_call_with_list(call_node, callee, tc_sig_binder_names(sig).join(", "))
         if written != "" {
             diag_error_at("CannotInferType", CANNOT_INFER_TYPE, mmsg, call_node, "write the type arguments at this call: `{written}`")
@@ -6147,7 +6318,9 @@ fn tc_ud_flush_calls() ! TypeCheck.Resolve, Diag.Report {
         // A literal's context is under-determined at the literal itself (§3b.5).
         let at = if tids.len() == 1 { tc_ud_template_lit_of(tids.get(0).unwrap()) ?? call_node } else { call_node }
         let help = if at != call_node && names.len() == 1 { tc_template_context_help(sig, call_node, names.get(0).unwrap()) } else { "" }
-        diag_error_at("CannotInferType", CANNOT_INFER_TYPE, msg, at, if help != "" { help } else { tc_call_type_args_help(sig, tc_calls.open_tids.get(g + 1).unwrap(), call_node, solved) })
+        if !(at == call_node && tc_db_report_open_call(call_node, callee, msg)) {
+            diag_error_at("CannotInferType", CANNOT_INFER_TYPE, msg, at, if help != "" { help } else { tc_call_type_args_help(sig, tc_calls.open_tids.get(g + 1).unwrap(), call_node, solved) })
+        }
         let mut ti = 0
         while ti < tids.len() {
             tc_ud_mark_blamed(tids.get(ti).unwrap())
@@ -6729,6 +6902,17 @@ fn tc_report_under_determined(vname: Str, tid: Int, decl_node: Int) ! Diag.Repor
         tc_hold_method_read_binding(val, vname, decl_node, tid)
         return
     }
+    let db_read = tc_db_read_of(val)
+    if db_read >= 0 && dk == NodeKind.LetBinding {
+        let db_help = tc_db_read_type_help(db_read, vname, node_kind(val) == NodeKind.UnaryOp)
+        if db_help != "" {
+            tc_ud_mark_blamed(tid)
+            if tc_calls.reported.contains(db_read) { return }
+            tc_calls.reported.insert(db_read, 1)
+            diag_error_at("CannotInferType", CANNOT_INFER_TYPE, tc_db_no_type_message(db_read), decl_node, db_help)
+            return
+        }
+    }
     let (source, slot) = tc_ud_open_slot(tid, val)
     let mut notes: List[Str] = []
     if val != -1 {
@@ -6990,6 +7174,17 @@ fn tc_scrut_is_named_place(node: Int) -> Int {
 fn tc_report_under_determined_at(scrut: Int, scrut_tid: Int, note: Str) ! Diag.Report {
     if scrut == -1 { return }
     let culprit = tc_locate_under_determined(scrut)
+    let culprit_read = tc_db_read_of(culprit)
+    if culprit_read >= 0 {
+        let db_help = tc_db_read_type_help(culprit_read, "", false)
+        if db_help != "" && !tc_calls.reported.contains(culprit_read) {
+            tc_calls.reported.insert(culprit_read, 1)
+            tc_ud_mark_blamed(scrut_tid)
+            tc_ud_mark_blamed(tc_lookup_node_tid(culprit))
+            diag_error_at("CannotInferType", CANNOT_INFER_TYPE, tc_db_no_type_message(culprit_read), culprit_read, db_help)
+            return
+        }
+    }
     let culprit_tid = tc_lookup_node_tid(culprit)
     let hint_tid = if tc_tid_is_no_info(culprit_tid) == 0 { culprit_tid } else { scrut_tid }
     let hint = tc_infer_annotation_hint(hint_tid)
@@ -10345,7 +10540,10 @@ fn tc_report_unmet_user_bound(u: UnmetBound, carrier: Int, concrete0: Int, node:
     let why = if kind_fits && u.held.impls == 0 { "a List implements {shown} only where its element {elem_rule}" } else { has }
     // No impl can be written at a type parameter of the body being checked.
     let at_body = tc_args_name_a_body_tparam(u.want)
-    let help = if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) {
+    let db_help = tc_db_bound_help(node, concrete)
+    let help = if db_help != "" {
+        db_help
+    } else if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) {
         tc_context_bound_help(concrete, bound_text)
     } else if u.blocked {
         "pass an argument whose type implements {bound_text}, or meet the bounds on its impl of {shown}"
@@ -17516,6 +17714,8 @@ fn tc_arg_mismatch(callee: Str, pos: Int, node: Int, want: Int, got: Int) ! Type
         return diag_error_at_notes("TypeError", TYPE_ERROR, "mismatched types", node, "", ["expected `{want_s}`, found `{got_s}`"])
     }
     let pem_help = tc_from_pem_str_help(callee, node, want, got)
+    let db_key_help = tc_db_key_kind_help(node, got)
+    if db_key_help != "" { return tc_type_error_naming(msg, node, db_key_help, [want, got]) }
     tc_type_error_naming(msg, node, if pem_help != "" { pem_help } else { tc_value_help(node, want, got) }, [want, got])
 }
 
@@ -39599,6 +39799,22 @@ fn tc_refuse_list_scan(node: Int, obj_t: Int, need: List[Int], method: Str) -> I
     tc_error_recovery_tid()
 }
 
+// The read that replaces a removed Row or Stmt getter, in the reader's own receiver and arguments.
+fn tc_db_removed_getter_help(node: Int, method: Str) -> Str {
+    let c = tc_db_call(node)
+    if c.kind == "" || c.recv == "" { return "" }
+    if c.kind == "Row" {
+        if method == "get_int" && c.args.len() == 1 { return "read it with a type: `{tc_db_call_text(c, "get", "Int")}`" }
+        if method == "get_str" && c.args.len() == 1 { return "read it with a type: `{tc_db_call_text(c, "get", "Str")}`" }
+        if method == "get_at" && c.args.len() == 1 { return "read the cell by index: `{tc_db_call_text(c, "value_at", "")}`" }
+        return ""
+    }
+    if method == "column_int" && c.args.len() == 1 { return "read it with a type: `{tc_db_call_text(c, "get", "Int")}`" }
+    if method == "column_text" && c.args.len() == 1 { return "read it with a type: `{tc_db_call_text(c, "get", "Str")}`" }
+    if (method == "bind_int" || method == "bind_text") && c.args.len() == 2 { return "bind it with `bind`: `{tc_db_call_text(c, "bind", "")}`" }
+    ""
+}
+
 // A call with no method behind it has no binders for its list to count, so the list gets no
 // second report. `tname` is the receiver type as the user sees it, already shown.
 fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, first_arg_t: Int) ! Diag.Report {
@@ -39607,6 +39823,11 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
     tc_type_args_unresolved.insert(node, 1)
     let k = type_kind(recv)
     if k == TyKind.Bool && method == "to_int" { return tc_report_bool_to_int(node) }
+    let db_old = tc_db_removed_getter_help(node, method)
+    if db_old != "" {
+        tc_error_naming_types("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.{method}` on type {tname}", node, db_old, [recv])
+        return
+    }
     if tc_report_removed_method(node, recv, tname, method, k, first_arg_t) { return }
     let field_call = tc_fn_field_call_help(node, recv, method)
     let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
@@ -49726,7 +49947,7 @@ fn tc_infer_coalesce(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Di
     if left_k != TyKind.Option && left_k != TyKind.Unknown {
         tc_error_at_code("`??` operator requires Option value, got {type_to_str(lt)}", node,
             "CoalesceRequiresOption", COALESCE_REQUIRES_OPT,
-            "use `??` only on an Option; for a Result use `match` or `?`")
+            tc_db_coalesce_help_or(node, lt, "use `??` only on an Option; for a Result use `match` or `?`"))
     }
     if left_k != TyKind.Option { return tc_infer_under_hint(node_right(node), tc_construct_hint, right_link) }
     let opt = tc_resolve(lt)
