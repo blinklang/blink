@@ -785,6 +785,8 @@ type TemplateValue {
 }
 ```
 
+It implements `Clone`, `Debug` and `Eq`. It is also the type of a value that comes back from a database: a cell of a `Row` (§4.4.13) and a column of a `Stmt` (§4.4.10). So a value that a hole sent as `TemplateValue.Bytes` reads back as `TemplateValue.Bytes`.
+
 It is the same for every context `C`. To add a variant is a language change, because every handler's exhaustive `match` must then change (E0004 names each site). A handler names each variant; a `_` arm hides the next language change from E0004. A context with no use for a kind still names its arm and rejects the value there, for example with an `Err` that names the kind.
 
 Each interpolation hole in a template literal becomes one value, by the hole's static type:

@@ -139,7 +139,7 @@ effect Net {
 }
 
 effect DB {
-    effect Read       // SELECT, read-only queries; prepare, bind_*, column_*, reset, finalize on a Stmt (§4.4.10)
+    effect Read       // SELECT, read-only queries; prepare; bind, column, reset, finalize on a Stmt (§4.4.10)
     effect Write      // INSERT, UPDATE, DELETE, CREATE, DROP, ALTER — all mutations; step on a Stmt (§4.4.10)
 }
 
@@ -199,7 +199,7 @@ effect Async          // suspends, spawns or joins tasks (leaf effect: no operat
 | `! FS.Read` | `fs.read(...)`, `fs.list_dir(...)`, `fs.stat(...)` -- read-only FS operations |
 | `! FS.Read, FS.Write` | Read and write, but not delete or watch |
 | `! FS` | All FS operations: read, write, delete, watch |
-| `! DB.Read` | Read-only database queries: `db.query(...)`, `db.query_one(...)`; `db.prepare(...)`, `bind_*`, `column_*`, `reset` and `finalize` on a `Stmt` (§4.4.10) |
+| `! DB.Read` | Read-only database queries: `db.query(...)`, `db.query_one(...)`; `db.prepare(...)`, `bind`, `column`, `get`, `get_opt`, `reset` and `finalize` on a `Stmt` (§4.4.10) |
 | `! DB.Write` | Database mutations: `db.exec(...)`, `db.execute(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; `step` on a `Stmt` (§4.4.10) |
 | `! DB` | Full database access: read and write |
 
@@ -521,7 +521,7 @@ fn main() ! IO {
 |---|---|---|
 | `IO` / `IO.*` | `io` | `io.print(...)`, `io.println(...)`, `io.log(...)`, `io.eprintln(...)`, `io.eprint(...)`, `io.print_raw(...)`, `io.eprint_raw(...)`, `io.print_raw_bytes(...)`, `io.read_line()`, `io.read_all()`, `io.read_bytes(...)` (§4.4.9) |
 | `FS` / `FS.*` | `fs` | `fs.read(...)`, `fs.write(...)`, `fs.list_dir(...)`, `fs.stat(...)`, `fs.delete(...)`, `fs.watch(...)` (§4.4.5) |
-| `DB` / `DB.*` | `db` | `db.query(...)`, `db.query_one(...)`, `db.exec(...)`, `db.execute(...)`, `db.prepare(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; on a `Stmt`: `s.bind_int(...)`, `s.bind_text(...)`, `s.column_int(...)`, `s.column_text(...)`, `s.reset()`, `s.finalize()` (`DB.Read`) and `s.step()` (`DB.Write`) (§4.4.10) |
+| `DB` / `DB.*` | `db` | `db.query(...)`, `db.query_one(...)`, `db.exec(...)`, `db.execute(...)`, `db.prepare(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; on a `Stmt`: `s.bind(...)`, `s.column(...)`, `s.get(...)`, `s.get_opt(...)`, `s.reset()`, `s.finalize()` (`DB.Read`) and `s.step()` (`DB.Write`) (§4.4.10) |
 | `Net` / `Net.*` | `net` | `net.request(...)`, `net.get(...)`, `net.post(...)`, `net.listen(...)`, `net.dns(...)` |
 | `Env` / `Env.*` | `env` | `env.args()`, `env.var(...)`, `env.vars()`, `env.cwd()`, `env.pid()`, `env.set_var(...)`, `env.remove_var(...)`, `env.exit(...)` (§4.4.3) |
 | `Time` / `Time.*` | `time` | `time.read() -> Instant` (wall clock), `time.monotonic() -> Monotonic`, `time.sleep(Duration)` (§3.2.3) |
@@ -1602,13 +1602,17 @@ The mock lists all eight operations at one level. A handler for an effect with c
 
 `db.transaction` implements the `Scoped` trait (see §4.7.2), providing automatic `BEGIN`/`COMMIT`/`ROLLBACK` semantics via `with`. It requires the `DB.Write` effect.
 
-```blink
-fn transfer(from_id: Int, to_id: Int, amount: Int) -> Result[(), DBError] ! DB.Write {
-    with db.transaction() {
-        let from = db.query_one(t"SELECT balance FROM accounts WHERE id = {from_id}")?
-        let to_acct = db.query_one(t"SELECT balance FROM accounts WHERE id = {to_id}")?
+```blink pending
+import std.db.{DBError}
 
-        if from.get_int("balance").unwrap() < amount {
+fn transfer(from_id: Int, to_id: Int, amount: Int) -> Result[(), DBError] ! DB.Read, DB.Write {
+    with db.transaction() {
+        let balance: Int = match db.query_one(t"SELECT balance FROM accounts WHERE id = {from_id}")? {
+            Some(row) => row.get("balance")?
+            None => { return Err(DBError.NotFound) }
+        }
+
+        if balance < amount {
             return Err(DBError.ExecError("insufficient funds"))
         }
 
@@ -3961,15 +3965,13 @@ test "echo_upper prints each line in capitals" {
 
 `db.prepare(sql)` returns a `Stmt`, a prepared statement. Every operation on a `Stmt` is an operation of `DB`. The handler of `DB` runs it, as it runs `db.query`. The `Stmt` operations are primitive operations (§4.7.1):
 
-```blink
+```blink fragment
 effect DB {
     effect Read {
         // query, query_one
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError]
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError]
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError]
-        fn column_int(s: Stmt, idx: Int) -> Int
-        fn column_text(s: Stmt, idx: Int) -> Str
+        fn bind(s: Stmt, idx: Int, val: TemplateValue) -> Result[(), DBError]
+        fn column(s: Stmt, idx: Int) -> TemplateValue
         fn reset(s: Stmt) -> Result[(), DBError]
         fn finalize(s: Stmt) -> Result[(), DBError]
     }
@@ -3980,13 +3982,13 @@ effect DB {
 }
 ```
 
-`Stmt` has one method for each operation. The method performs the operation, so `s.step()` performs `db.step(s)`. A call of the method charges the row of its operation to the caller:
+`Stmt` has one method for each operation. The method performs the operation, so `s.step()` performs `db.step(s)`. Two more methods, `get` and `get_opt`, perform `column`. A call of the method charges the row of its operation to the caller:
 
 | Method | Operation | Row |
 |---|---|---|
 | `s.step()` | `step` | `DB.Write` |
-| `s.bind_int(i, v)`, `s.bind_text(i, v)` | `bind_int`, `bind_text` | `DB.Read` |
-| `s.column_int(i)`, `s.column_text(i)` | `column_int`, `column_text` | `DB.Read` |
+| `s.bind(i, v)` | `bind` | `DB.Read` |
+| `s.column(i)`, `s.get[T](i)`, `s.get_opt[T](i)` | `column` | `DB.Read` |
 | `s.reset()`, `s.finalize()` | `reset`, `finalize` | `DB.Read` |
 
 `step` is `DB.Write` because a prepared statement can write, and the type `Stmt` does not say whether it does. Code that only reads rows uses `db.query` and `db.query_one`, which need only `DB.Read`. `! DB` grants all of the rows above. There is one `Stmt` type.
@@ -4042,15 +4044,17 @@ The error names the method that the code wrote, and says which operation the met
 
 The other operations need only `DB.Read`. A fn with `! DB.Read` can bind parameters and read columns. A caller that holds `DB.Write` does the `step` between them:
 
-```blink
+```blink pending
+import std.db.{DBError, Stmt}
+
 fn bind_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read {
-    s.bind_int(1, id)?
-    s.bind_text(2, name)?
+    s.bind(1, id)?
+    s.bind(2, name)?
     Ok(())
 }
 
-fn current_name(s: Stmt) -> Str ! DB.Read {
-    s.column_text(1)
+fn current_name(s: Stmt) -> Result[Str, DBError] ! DB.Read {
+    s.get(1)
 }
 
 fn insert_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read, DB.Write {
@@ -4060,6 +4064,68 @@ fn insert_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read, DB
     Ok(())
 }
 ```
+
+**Binding a value.** `s.bind(i, v)` gives the statement its parameter `i`. The first parameter has index 1, as `?1` does in SQL. An index with no parameter is `Err(ExecError)`. `v` has a hole type of §3b.5, or it is a `TemplateValue`. The method turns `v` into the same `TemplateValue` that a template hole gives, so a `None` binds NULL:
+
+```blink pending
+import std.db.{DBError, Stmt}
+
+fn bind_photo(s: Stmt, id: Int, nickname: Str?, photo: Bytes) -> Result[(), DBError] ! DB.Read {
+    s.bind(1, id)?
+    s.bind(2, nickname)?              // None binds NULL
+    s.bind(3, photo)?                 // the bytes as they are, with no text encoding
+    s.bind(4, TemplateValue.Null)     // always NULL
+}
+
+/// Copy one row. Each cell keeps its kind: a BLOB stays bytes, and NULL stays NULL.
+fn copy_row(src: Stmt, dst: Stmt, columns: Int) -> Result[(), DBError] ! DB.Read, DB.Write {
+    for i in 0..columns {
+        dst.bind(i + 1, src.column(i))?    // bind counts from 1, column counts from 0
+    }
+    dst.step()?
+    dst.reset()
+}
+```
+
+A value of any other type does not compile. The help tells the program to send the text or the bytes. A bare `None` has no type, so the help names `TemplateValue.Null`:
+
+```blink pending
+import std.db.{DBError, Stmt}
+
+type Uuid {
+    text: Str
+}
+
+fn bind_id(s: Stmt, id: Uuid) -> Result[(), DBError] ! DB.Read {
+    s.bind(1, id)      // error[TraitBoundNotSatisfied]: help: bind its text or its bytes: `s.bind(1, id.text)`
+}
+
+fn bind_none(s: Stmt) -> Result[(), DBError] ! DB.Read {
+    s.bind(1, None)    // error[CannotInferType]: help: `s.bind(1, TemplateValue.Null)`
+}
+```
+
+**Reading a column.** `s.column(i)` gives the cell at index `i` of the current row as a `TemplateValue`. The first column has index 0. `s.get[T](i)` and `s.get_opt[T](i)` read the cell as a `T`. They convert as `row.get` and `row.get_opt` do (§4.4.13), so a NULL from `get`, or a cell of the wrong kind, is `Err(ColumnError)`:
+
+```blink pending
+import std.db.{DBError, Stmt}
+
+fn show(s: Stmt) -> Result[Str, DBError] ! DB.Read {
+    let id: Int = s.get(0)?
+    let nickname: Str? = s.get_opt(1)?    // NULL is None
+    let kind = match s.column(2) {
+        TemplateValue.Int(_) => "integer"
+        TemplateValue.Float(_) => "float"
+        TemplateValue.Bool(_) => "bool"
+        TemplateValue.Str(_) => "text"
+        TemplateValue.Bytes(b) => "{b.len()} bytes"
+        TemplateValue.Null => "null"
+    }
+    Ok("{id} {nickname ?? "-"} {kind}")
+}
+```
+
+A `Stmt` reads by index and a `Row` reads by name. `s.get("id")` is a type error, and its help says so. A call of `s.bind` or `s.get` in a fn with no `DB.Read` is E0500, as for `s.step()` above. The message names both the method and the operation: `s.get()` performs the DB operation `column`.
 
 **A `Stmt` is a token that the handler makes.** A `Stmt` has no field that code can read. The handler of `DB` makes it in `prepare` and keeps the real statement. `Stmt.new()` in `std.db` makes a token. It is the only way to make one:
 
@@ -4133,7 +4199,25 @@ An operation on a `Stmt` has three failure cases. An operation that returns a `R
 - The handler that made the `Stmt` gets it after its connection closed: `Err(ConnectionError("connection is closed"))`.
 - The `Stmt` was finalized: `Err(ExecError("statement is finalized"))`.
 
-The `column_*` operations return no `Result`. In each of the three cases above, a `column_*` call panics.
+The `column` operation returns no `Result`. In each of the three cases above, `s.column(i)` panics. It also panics when the program reads a column that is not there:
+
+- The index is below 0, or at the column count or above. The message gives both numbers: `Stmt.column: index 9 is out of range; the statement has 2 columns`.
+- There is no current row: before the first `step`, after a `step` that found no more rows, and after `reset`.
+
+`s.get` and `s.get_opt` perform `column`, so they panic in the same cases. Their `Err` is for the value of a cell that is there. This is not the rule of a `Row`: `s.get[Int](9)` panics, and `row.value_at(9)` is `Err(ColumnError)`.
+
+```blink pending
+import std.db.{DBError, Stmt}
+
+// `SELECT id, nickname FROM users`, on a row where nickname is NULL
+fn cases(s: Stmt) -> Result[(), DBError] ! DB.Read {
+    let a = s.get_opt[Str](1)    // Ok(None)
+    let b = s.get[Str](1)        // Err(ColumnError): the cell is NULL
+    let c = s.get[Str](0)        // Err(ColumnError): the cell holds Int
+    let d = s.get[Str](9)        // panics: the statement has 2 columns
+    Ok(())
+}
+```
 
 The first case is also the result when a program keeps a `Stmt` past the `with` of one connection and uses it under the handler of a second connection. §4.7.2 (*Scoped effect handlers*) shows this with the connections of a driver package.
 
@@ -4173,17 +4257,17 @@ fn finalize_twice() -> Result[(), DBError] ! DB {
 
 **Mock handlers.** A mock `DB` handler makes its tokens with `Stmt.new()` in the fn that builds the handler, before the `handler` expression. Its `prepare` clause returns one of them, and its other clauses see every `Stmt` operation. The builder fn has `State` in its row, and the clause row of the handler stays empty:
 
-```blink
+```blink pending
+import std.db.{DBError, Row, Stmt}
+
 fn scripted_db() -> Handler[DB] ! State {
     let s1 = Stmt.new()
     handler DB {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
-        fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn query_one(sql: Template[DB]) -> Result[Row?, DBError] { Ok(None) }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] { Ok(()) }
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] { Ok(()) }
-        fn column_int(s: Stmt, idx: Int) -> Int { 7 }
-        fn column_text(s: Stmt, idx: Int) -> Str { "ada" }
+        fn bind(s: Stmt, idx: Int, val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(s: Stmt, idx: Int) -> TemplateValue { TemplateValue.Str("ada") }
         fn reset(s: Stmt) -> Result[(), DBError] { Ok(()) }
         fn finalize(s: Stmt) -> Result[(), DBError] { Ok(()) }
         fn exec(sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
@@ -4197,9 +4281,9 @@ fn scripted_db() -> Handler[DB] ! State {
 
 test "a mock answers every Stmt op" {
     with scripted_db() {
-        let s = db.prepare("SELECT name FROM users")?
+        let s = db.prepare(t"SELECT name FROM users")?
         assert_eq(s.step()?, 101)
-        assert_eq(s.column_text(0), "ada")
+        assert_eq(s.get[Str](0)?, "ada")
     }
 }
 ```
@@ -4234,17 +4318,17 @@ To keep the clause row empty, make the tokens before the `handler` expression, a
 
 The enclosing handler did not make the `Stmt`. It answers with the first Err above. A mock that omits `step`, run under the connection of a driver, gives this:
 
-```blink
+```blink pending
+import std.db.{DBError, Row, Stmt}
+
 fn no_step_db() -> Handler[DB ! DB] ! State {
     let s1 = Stmt.new()
     handler DB {
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
-        fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn query_one(sql: Template[DB]) -> Result[Row?, DBError] { Ok(None) }
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
-        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] { Ok(()) }
-        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] { Ok(()) }
-        fn column_int(s: Stmt, idx: Int) -> Int { 7 }
-        fn column_text(s: Stmt, idx: Int) -> Str { "ada" }
+        fn bind(s: Stmt, idx: Int, val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(s: Stmt, idx: Int) -> TemplateValue { TemplateValue.Str("ada") }
         fn reset(s: Stmt) -> Result[(), DBError] { Ok(()) }
         fn finalize(s: Stmt) -> Result[(), DBError] { Ok(()) }
         fn exec(sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
@@ -4259,7 +4343,7 @@ fn no_step_db() -> Handler[DB ! DB] ! State {
 // the caller installs a driver's connection; `no_step_db()` forwards `step` to it
 fn run() -> Result[(), DBError] ! DB, IO {
     with no_step_db() {
-        let s = db.prepare("SELECT 1")?
+        let s = db.prepare(t"SELECT 1")?
         match s.step() {
             Ok(_) => io.println("stepped")
             Err(e) => io.println("{e}")    // prints: exec_error: statement belongs to another connection
@@ -4390,6 +4474,270 @@ test "a tag verifies under its own key" {
 **Why only the root handler.** With one handler, `! Crypto.Random` in a row always means entropy from the operating system. A row that names it is a site that a reviewer can find with grep, and no `with` above the site can make its bytes weak. Tests use the explicit-input forms: `HmacKey.from_bytes` takes a key, and `PasswordHash.parse` takes a stored hash. (Panel vote: 6-0.)
 
 **Why not `Rand`.** A `with` can replace the `Rand` handler: `mock_rand` and a seeded handler give a stream that is known (§8.10.4). So `HmacKey.from_bytes(rand.bytes(32))` compiles, and under such a handler it makes a weak key. Each key type of std has a `generate` that reads `Crypto.Random`, so the shortest form is also the safe form (§3.2.3 *HMAC*). See [crypto MAC and password hashing rationale](../decisions/crypto-mac-password.md).
+
+#### 4.4.13 Database Rows (`Row`)
+
+`db.query` gives a `List[Row]`, and `db.query_one` gives a `Row?`. A cell of a row is a `TemplateValue` (§3b.5), the type that a template hole becomes. So a value goes into a query and comes out of a row as the same kind: a number stays a number, a BLOB stays bytes, and NULL is `TemplateValue.Null`.
+
+```blink pending
+import std.db.{DBError, Row}
+
+type User {
+    id: Int
+    name: Str
+    nickname: Str?    // the column can be NULL
+}
+
+fn load(id: Int) -> Result[User, DBError] ! DB.Read {
+    match db.query_one(t"SELECT id, name, nickname FROM users WHERE id = {id}")? {
+        Some(row) => Ok(User {
+            id: row.get("id")?                // the field gives the type: Int
+            name: row.get("name")?            // NULL here is an Err
+            nickname: row.get_opt("nickname")?    // NULL here is None
+        })
+        None => Err(DBError.NotFound)
+    }
+}
+```
+
+`Row` is an opaque type of `std.db` (§2.12.2): code outside `std.db` cannot read a field or write a struct literal (E1003). `Row.new` makes a row, and these methods read it:
+
+```blink pending
+/// Opaque. Implements Clone and Debug.
+pub opaque type Row
+
+/// Make a Row in a driver or a mock.
+pub fn Row.new(columns: List[Str], values: List[TemplateValue]) -> Row
+
+pub trait RowOps {
+    fn get[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T, DBError]
+    fn get_opt[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T?, DBError]
+    fn value(self, col: Str) -> Result[TemplateValue, DBError]
+    fn value_at(self, idx: Int) -> Result[TemplateValue, DBError]
+    fn column_names(self) -> List[Str]
+    fn len(self) -> Int
+}
+```
+
+**Two typed reads.** `get` is for a column that holds a value in every row. `get_opt` is for a column that can be NULL. `value` gives the cell as it is. Each problem with a column is an `Err`, never a panic and never a `None`:
+
+| The column | `row.get[Int]("c")` | `row.get_opt[Int]("c")` | `row.value("c")` |
+|---|---|---|---|
+| holds `Int(7)` | `Ok(7)` | `Ok(Some(7))` | `Ok(TemplateValue.Int(7))` |
+| is NULL | `Err(ColumnError)` | `Ok(None)` | `Ok(TemplateValue.Null)` |
+| holds another kind, such as `Str("7")` | `Err(ColumnError)` | `Err(ColumnError)` | `Ok(TemplateValue.Str("7"))` |
+| is not in the row | `Err(ColumnError)` | `Err(ColumnError)` | `Err(ColumnError)` |
+| shares its name with another column | `Err(ColumnError)` | `Err(ColumnError)` | `Err(ColumnError)` |
+
+So a column name with a typing error cannot pass as a NULL. To test if a column exists, use `row.column_names().contains("c")`.
+
+**A read with a default.** `get_opt` gives NULL as `None`, and `?` passes on the other failures. A `??` directly on the `Result` is a compile error (E0513), so a default cannot hide a wrong column name:
+
+```blink pending
+import std.db.{DBError, Row}
+
+fn age(row: Row) -> Result[Int, DBError] {
+    Ok(row.get_opt("age")? ?? 0)    // NULL gives 0; a wrong column name is still an Err
+}
+```
+
+**A shared name.** `SELECT u.id, o.id` gives two columns with the name `id`. A read of `id` by name is an `Err`, because the row cannot tell which one the code means. The other columns of the row still read. `AS` in the SQL gives each column its own name. It also names an expression such as `count(*)`:
+
+```blink pending
+import std.db.{DBError, Row}
+
+fn totals() -> Result[Int, DBError] ! DB.Read {
+    let mut sum = 0
+    for row in db.query(t"SELECT u.id AS user_id, count(*) AS n FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.id")? {
+        let n: Int = row.get("n")?
+        sum = sum + n
+    }
+    Ok(sum)
+}
+```
+
+**A read by index.** `row.value_at(i)` gives the cell at index `i`. The first column has index 0. An index below 0, or at `row.len()` or above, is `Err(ColumnError)`. It does not give `None` as `List.get` does: `row.value_at(9) ?? TemplateValue.Null` would turn a wrong index into a NULL. There is no typed read by index on a `Row`. Give the column a name with `AS` and use `get`.
+
+```blink pending
+import std.db.{DBError, Row}
+
+test "each problem with a column is an Err" {
+    let row = Row.new(["id", "nick", "id"], [TemplateValue.Int(1), TemplateValue.Null, TemplateValue.Int(2)])
+    assert(row.get[Str]("nick").is_err())                   // NULL
+    assert_eq(row.get_opt[Str]("nick")?, None)
+    assert_eq(row.value("nick")?, TemplateValue.Null)
+    assert(row.value("nik").is_err())                       // no such column
+    assert(row.get[Int]("id").is_err())                     // two columns have this name
+    assert_eq(row.value_at(2)?, TemplateValue.Int(2))       // the index still reads it
+    assert(row.value_at(3).is_err())                        // out of range
+    assert_eq(row.len(), 3)
+}
+```
+
+**Which types a typed read gives.** `T` is each type with an impl of `TryFrom[TemplateValue]` (§3c). `std` has an impl for each scalar hole type of §3b.5:
+
+| `T` | Cells that give `Ok` |
+|---|---|
+| `Int` | `Int` |
+| `I8`, `I16`, `I32`, `U8`, `U16`, `U32` | `Int`, when the number is in the range of `T` |
+| `Float` | `Float`, `Int` |
+| `F32` | `Float`, `Int`; a finite `Float` that rounds to an infinity is an `Err` |
+| `Bool` | `Bool`; `Int(0)` is `false` and `Int(1)` is `true` |
+| `Str` | `Str` |
+| `Bytes` | `Bytes` |
+
+Each other cell is an `Err`. In particular:
+
+- No type of `std` reads a number from text. `row.get[Int]("n")` on `Str("7")` is an `Err`. A program that wants the number reads a `Str` and calls `parse_int`.
+- `Bool` takes 0 and 1 because SQLite has no Bool kind, and its driver stores `true` as 1. Any other `Int` is an `Err`.
+- `Int` to `Float`, and `Float` or `Int` to `F32`, give the nearest value. This is the rule of §3c.3: a conversion fails only when the target type has no value for the result. The sized integers have no value for a number out of range, so they fail and do not wrap.
+
+```blink pending
+import std.db.{DBError, Row}
+
+test "numbers convert by the rule of 3c.3" {
+    let row = Row.new(["big", "n", "x", "far", "on"], [
+        TemplateValue.Int(9007199254740993),    // 2^53 + 1
+        TemplateValue.Int(300),
+        TemplateValue.Float(0.1),
+        TemplateValue.Float(3.5e38),
+        TemplateValue.Int(1),
+    ])
+    assert_eq(row.get[Float]("big")?, 9007199254740992.0)    // Float has no 2^53 + 1: the nearest value
+    assert_eq(row.get[Int]("big")?, 9007199254740993)        // Int is exact
+    assert(row.get[U8]("n").is_err())                        // 300 is not a U8, and it does not wrap to 44
+    let near: F32 = 0.1
+    assert_eq(row.get[F32]("x")?, near)                      // the F32 nearest to 0.1
+    assert(row.get[F32]("far").is_err())                     // rounds to an infinity
+    let exact: F32 = 300.0
+    assert_eq(row.get[F32]("n")?, exact)                     // an Int cell reads as F32 too
+    assert_eq(row.get[Bool]("on")?, true)
+    assert(row.get[Bool]("n").is_err())                      // 300 is not 0 or 1
+}
+```
+
+**Your own types.** A package adds an impl of `TryFrom[TemplateValue]` for a type that it declares. `get` and `get_opt` then read that type:
+
+```blink pending
+import std.db.{DBError, Row}
+
+type Uuid {
+    text: Str
+}
+
+impl TryFrom[TemplateValue] for Uuid {
+    fn try_from(value: TemplateValue) -> Result[Uuid, ConversionError] {
+        match value {
+            TemplateValue.Str(s) => Ok(Uuid { text: s })
+            _ => Err(ConversionError {
+                message: "a Uuid is stored as text"
+                source_type: "TemplateValue"
+                target_type: "Uuid"
+            })
+        }
+    }
+}
+
+type Session {
+    id: Uuid
+    parent: Uuid?
+}
+
+fn session(row: Row) -> Result[Session, DBError] {
+    Ok(Session { id: row.get("id")?, parent: row.get_opt("parent")? })
+}
+```
+
+`get` and `get_opt` test for NULL before they call `try_from`. So `try_from` never gets `TemplateValue.Null` from them, and the arm `_` above cannot turn a NULL into a value. The `ConversionError` becomes a `DBError.ColumnError` that names the column and holds the message.
+
+The write side is closed. A template hole and `s.bind` (§4.4.10) take the hole types only, and a package cannot write `impl From[Uuid] for TemplateValue` (§3.6 *Orphan Rule*). Send the text or the bytes: `{id.text}`.
+
+**Making a row.** A driver and a mock call `Row.new`. It panics when the two lists have different lengths. It acts as if it copies both lists, and `column_names()` acts as if it copies the names, so a later `push` does not change a row:
+
+```blink pending
+import std.db.{Row}
+
+test "a row does not change after it is made" {
+    let mut names = ["id"]
+    let row = Row.new(names, [TemplateValue.Int(7)])
+    names.push("extra")
+    let mut seen = row.column_names()
+    seen.push("extra")
+    assert_eq(row.len(), 1)
+    assert_eq(row.column_names(), ["id"])
+}
+
+test "a cell for each name" {
+    assert_panics(matching: "Row.new: 2 column names but 1 value") {
+        let _ = Row.new(["id", "name"], [TemplateValue.Int(7)])
+    }
+}
+```
+
+A driver gives each cell the variant for its kind. A database can have a kind with no variant, such as `uuid`, `numeric`, `timestamptz` or `jsonb`. The driver gives such a cell as a `Str` or a `Bytes` that loses nothing, and its documentation says which one. It does not give a `numeric` as a `Float`. A value can also change in the database itself: SQLite stores a `Float` NaN as NULL, and an SQLite column of integers stores `-0.0` as `0`.
+
+**The errors of a read.** `DBError` has a variant for a bad column:
+
+```blink
+pub type DBError {
+    QueryError(msg: Str)
+    ExecError(msg: Str)
+    ConnectionError(msg: Str)
+    ColumnError(msg: Str)    // a read of a Row or a Stmt found no usable value
+    NotFound
+}
+```
+
+The message names the column. It never shows the value of the cell, because a cell can hold a secret:
+
+```
+column_error: no column `nmae`; the row has: name, age, boss_id; did you mean `name`?
+column_error: column `boss_id` is NULL; use `get_opt` to accept NULL
+column_error: column `name` holds Str, not Int
+column_error: column `n` holds an Int that is out of range for U8 (0 to 255)
+column_error: column `id` is ambiguous: columns 0 and 2 have this name; use AS in the SQL to rename one, or `value_at`
+column_error: column index 3 is out of range; the row has 3 columns
+```
+
+**Mistakes that do not compile.** The help of each error shows the read that compiles:
+
+```blink pending
+import std.db.{DBError, Row}
+
+fn no_type(row: Row) -> Result[(), DBError] {
+    let id = row.get("id")?            // error[CannotInferType]: help: `row.get[Int]("id")`
+    Ok(())
+}
+
+fn old_getter(row: Row) -> Result[Int, DBError] {
+    row.get_int("id")                  // error[UnresolvedMethod]: help: `row.get[Int]("id")`
+}
+
+fn option_type(row: Row) -> Result[Int?, DBError] {
+    row.get[Int?]("boss_id")           // error[TraitBoundNotSatisfied]: help: `row.get_opt[Int]("boss_id")`
+}
+
+fn by_index(row: Row) -> Result[Int, DBError] {
+    row.get(0)                         // error[TypeError]: help: a `Row` reads by name; `row.value_at(0)` gives the cell
+}
+
+fn hidden_failure(row: Row) -> Int {
+    row.get[Int]("age") ?? 0           // error[CoalesceRequiresOption]: help: `row.get_opt[Int]("age")? ?? 0`
+}
+```
+
+```
+error[CannotInferType]: cannot infer the type that `get` reads
+ --> app.bl:4:18
+  |
+4 |     let id = row.get("id")?
+  |                  ^^^ nothing here gives the type of the column
+  |
+  = help: name the type: `row.get[Int]("id")?`
+  = help: or annotate the binding: `let id: Int = row.get("id")?`
+```
+
+(Panel vote: 6-0; the rounding of `Int` to `Float` 5-1. See [Database Row Values rationale](../decisions/db-row-values.md).)
 
 ---
 

@@ -2517,11 +2517,11 @@ A test is free of side effects only when its effective row is empty: it reaches 
 
 A test body may use the `?` operator on `Result[T, E]` or `Option[T]` without an explicit return-type annotation. When `?` appears anywhere in the body, the compiler implicitly elaborates the test body's return type to `Result[(), TestError]`. The surface form (`test "name" { body }`) is unchanged — no annotation is written, none is permitted (see [DECISIONS.md](../DECISIONS.md)).
 
-```blink
+```blink fragment
 test "connect and query" {
     let conn = pg.connect(url)?
-    let row = pg.query(conn, "SELECT 1")?
-    assert_eq(row.get_int(0), 1)
+    let row = pg.query(conn, "SELECT 1 AS n")?
+    assert_eq(row.get[Int]("n")?, 1)
 }
 ```
 

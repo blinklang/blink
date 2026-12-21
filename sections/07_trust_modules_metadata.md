@@ -6075,7 +6075,7 @@ The following modules ship with the compiler as part of the standard library. `T
 | `std.json` | JSON codec — `parse`, `stringify`, `decode[T]`, `encode[T]`, `pretty`. Completes `@derive(Serialize)` |
 | `std.http` | HTTP client convenience: builder patterns, retry, redirects, connection pooling |
 | `std.http.server` | HTTP server: routing, middleware, error handling |
-| `std.db` | Database effect API: `DB.Read`, `DB.Write`, `Template[DB]`, `Row`, `DBError`, `Stmt`. No driver: the SQLite driver is the package `blinklang/sqlite` (§4.7.2) |
+| `std.db` | Database effect API: `DB.Read`, `DB.Write`, `Template[DB]`, `Row` and `DBError` (§4.4.13), `Stmt` (§4.4.10). No driver: the SQLite driver is the package `blinklang/sqlite` (§4.7.2) |
 | `std.term` | Terminal styling, ANSI colors, TTY detection, cursor control |
 
 #### Stdlib Errors
