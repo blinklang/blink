@@ -1,0 +1,133 @@
+// s.bind takes the hole types and Option of each; s.get and s.get_opt read a cell as a T
+// (sections/04_effects.md 4.4.10).
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db.{Stmt, STEP_DONE}
+
+// The handler stores each bound value by index, and reads a cell from a list.
+fn recording_db(mut bound: List[TemplateValue], cells: List[TemplateValue]) -> Handler[DB] ! State {
+    let s1 = Stmt.new()
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
+        fn bind(_s: Stmt, _idx: Int, val: TemplateValue) -> Result[(), DBError] {
+            bound.push(val)
+            Ok(())
+        }
+        fn column(_s: Stmt, idx: Int) -> TemplateValue { cells.get(idx).unwrap() }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(1) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(STEP_DONE) }
+    }
+}
+
+fn text[T](r: Result[T, DBError]) -> Str {
+    match r {
+        Ok(_) => "ok"
+        Err(e) => "{e}"
+    }
+}
+
+test "bind turns each hole type into its TemplateValue" {
+    let mut bound: List[TemplateValue] = []
+    let blob = Bytes.from_str("ab")
+    with recording_db(bound, []) {
+        let s = db.prepare("select 1")?
+        let i: I8 = -3
+        let u: U16 = 65535
+        let f: F32 = 0.5
+        s.bind(0, 7)?
+        s.bind(1, i)?
+        s.bind(2, u)?
+        s.bind(3, 2.5)?
+        s.bind(4, f)?
+        s.bind(5, true)?
+        s.bind(6, "x")?
+        s.bind(7, blob)?
+        s.bind(8, TemplateValue.Null)?
+    }
+    assert_eq(bound, [
+        TemplateValue.Int(7), TemplateValue.Int(-3), TemplateValue.Int(65535), TemplateValue.Float(2.5),
+        TemplateValue.Float(0.5), TemplateValue.Bool(true), TemplateValue.Str("x"), TemplateValue.Bytes(blob),
+        TemplateValue.Null,
+    ])
+}
+
+test "bind of an Option gives the value or NULL" {
+    let mut bound: List[TemplateValue] = []
+    with recording_db(bound, []) {
+        let s = db.prepare("select 1")?
+        let some: Int? = Some(4)
+        let none: Int? = None
+        let word: Str? = Some("w")
+        let no_word: Str? = None
+        let flag: Bool? = None
+        let size: U8? = Some(9)
+        s.bind(0, some)?
+        s.bind(1, none)?
+        s.bind(2, word)?
+        s.bind(3, no_word)?
+        s.bind(4, flag)?
+        s.bind(5, size)?
+    }
+    assert_eq(bound, [
+        TemplateValue.Int(4), TemplateValue.Null, TemplateValue.Str("w"), TemplateValue.Null,
+        TemplateValue.Null, TemplateValue.Int(9),
+    ])
+}
+
+test "get and get_opt read a cell through the column operation" {
+    let mut bound: List[TemplateValue] = []
+    let cells = [TemplateValue.Int(1), TemplateValue.Null, TemplateValue.Str("s"), TemplateValue.Int(300)]
+    with recording_db(bound, cells) {
+        let s = db.prepare("select 1")?
+        assert_eq(s.get[Int](0)?, 1)
+        assert_eq(s.get_opt[Int](1)?, None)
+        assert_eq(s.get_opt[Str](2)?, Some("s"))
+        assert_eq(s.get[Str](2)?, "s")
+        let n: Int = s.get(0)?
+        assert_eq(n, 1)
+        assert_eq(s.column(2), TemplateValue.Str("s"))
+    }
+}
+
+test "get on NULL and on another kind is a ColumnError that shows no cell" {
+    let mut bound: List[TemplateValue] = []
+    let cells = [TemplateValue.Null, TemplateValue.Str("secret-value"), TemplateValue.Int(300)]
+    with recording_db(bound, cells) {
+        let s = db.prepare("select 1")?
+        assert_eq(text(s.get[Int](0)), "column_error: column index 0 is NULL; use `get_opt` to accept NULL")
+        assert_eq(text(s.get[Int](1)), "column_error: column index 1 holds Str, not Int")
+        assert_eq(text(s.get_opt[Int](1)), "column_error: column index 1 holds Str, not Int")
+        assert_eq(text(s.get[U8](2)), "column_error: column index 2 holds an Int that is out of range for U8 (0 to 255)")
+    }
+}
+
+// A copy loop reads each cell of one Stmt and binds it to another, and each kind survives.
+test "a copy loop from one Stmt to another keeps each kind" {
+    let mut bound: List[TemplateValue] = []
+    let mut blob = Bytes.new()
+    for b in [0, 255, 7] { blob.push(b) }
+    let cells = [
+        TemplateValue.Int(1), TemplateValue.Float(2.5), TemplateValue.Bool(true), TemplateValue.Str("s"),
+        TemplateValue.Bytes(blob), TemplateValue.Null, TemplateValue.Str(""),
+    ]
+    with recording_db(bound, cells) {
+        let src = db.prepare("select 1")?
+        let dst = db.prepare("insert")?
+        let mut i = 0
+        while i < cells.len() {
+            dst.bind(i, src.column(i))?
+            i = i + 1
+        }
+    }
+    assert_eq(bound, cells)
+}

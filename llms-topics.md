@@ -533,20 +533,18 @@ db.query_one(tpl)               // -> Result[Option[Row], DBError] (first row or
 db.exec(tpl)                    // -> Result[(), DBError] (DDL/DML, no return)
 db.execute(tpl)                 // -> Result[Int, DBError] (returns last insert rowid)
 
-// Row type (named column access)
-row.get("col")                  // -> Option[Str] (by column name)
-row.get_int("col")              // -> Option[Int] (typed access)
-row.get_str("col")              // -> Option[Str] (explicit string)
-row.get_at(idx)                 // -> Option[Str] (positional fallback)
-row.column_names()              // -> List[Str]
+// Row (opaque; Row.new(names, values) builds one). T: Int, I8..U32, Float, F32, Bool, Str, Bytes, or TryFrom[TemplateValue]
+row.get[T]("col")               // -> Result[T, DBError]; NULL, no column, wrong kind, shared name: Err(ColumnError(msg))
+row.get_opt[T]("col")           // -> Result[Option[T], DBError]; NULL is Ok(None)
+row.value("col") / row.value_at(idx)  // -> Result[TemplateValue, DBError]
+row.column_names() / row.len()  // -> List[Str] / Int
 
 // Prepared statements (low-level, for batch operations). Each Stmt method performs a DB op the handler runs.
 db.prepare(tpl)                 // -> Result[Stmt, DBError] (DB.Read; Closeable — use with...as)
-stmt.bind_int(idx, val)         // bind integer parameter (DB.Read)
-stmt.bind_text(idx, val)        // bind string parameter (DB.Read)
+stmt.bind(idx, val)             // val: Int, I8..U32, Float, F32, Bool, Str, Bytes or Option of these; no U64/Char (DB.Read)
 stmt.step()                     // -> Result[Int, DBError] (DB.Write; for reads use db.query / db.query_one)
-stmt.column_int(idx)            // -> Int (DB.Read)
-stmt.column_text(idx)           // -> Str (DB.Read)
+stmt.column(idx)                // -> TemplateValue (DB.Read)
+stmt.get[T](idx) / stmt.get_opt[T](idx)  // -> Result[T, DBError] / Result[Option[T], DBError] (op column)
 stmt.reset()                    // reset for re-use (DB.Read)
 stmt.finalize()                 // free statement (DB.Read); a second finalize does nothing
 // The connection's `with` finalizes every open Stmt when it exits: at the end of the block, by ?,

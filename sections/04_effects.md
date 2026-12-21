@@ -4676,7 +4676,7 @@ The error names the method that the code wrote, and says which operation the met
 
 The other operations need only `DB.Read`. A fn with `! DB.Read` can bind parameters and read columns. A caller that holds `DB.Write` does the `step` between them:
 
-```blink pending
+```blink
 import std.db.{DBError, Stmt}
 
 fn bind_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read {
@@ -4699,7 +4699,7 @@ fn insert_user(s: Stmt, id: Int, name: Str) -> Result[(), DBError] ! DB.Read, DB
 
 **Binding a value.** `s.bind(i, v)` gives the statement its parameter `i`. The first parameter has index 1, as `?1` does in SQL. An index with no parameter is `Err(ExecError)`. `v` has a hole type of §3b.5, or it is a `TemplateValue`. The method turns `v` into the same `TemplateValue` that a template hole gives, so a `None` binds NULL:
 
-```blink pending
+```blink
 import std.db.{DBError, Stmt}
 
 fn bind_photo(s: Stmt, id: Int, nickname: Str?, photo: Bytes) -> Result[(), DBError] ! DB.Read {
@@ -4721,7 +4721,7 @@ fn copy_row(src: Stmt, dst: Stmt, columns: Int) -> Result[(), DBError] ! DB.Read
 
 A value of any other type does not compile. The help tells the program to send the text or the bytes. A bare `None` has no type, so the help names `TemplateValue.Null`:
 
-```blink pending
+```blink
 import std.db.{DBError, Stmt}
 
 type Uuid {
@@ -4739,7 +4739,7 @@ fn bind_none(s: Stmt) -> Result[(), DBError] ! DB.Read {
 
 **Reading a column.** `s.column(i)` gives the cell at index `i` of the current row as a `TemplateValue`. The first column has index 0. `s.get[T](i)` and `s.get_opt[T](i)` read the cell as a `T`. They convert as `row.get` and `row.get_opt` do (§4.4.13), so a NULL from `get`, or a cell of the wrong kind, is `Err(ColumnError)`:
 
-```blink pending
+```blink
 import std.db.{DBError, Stmt}
 
 fn show(s: Stmt) -> Result[Str, DBError] ! DB.Read {
@@ -4838,7 +4838,7 @@ The `column` operation returns no `Result`. In each of the three cases above, `s
 
 `s.get` and `s.get_opt` perform `column`, so they panic in the same cases. Their `Err` is for the value of a cell that is there. This is not the rule of a `Row`: `s.get[Int](9)` panics, and `row.value_at(9)` is `Err(ColumnError)`.
 
-```blink pending
+```blink
 import std.db.{DBError, Stmt}
 
 // `SELECT id, nickname FROM users`, on a row where nickname is NULL
@@ -5165,7 +5165,7 @@ So a column name with a typing error cannot pass as a NULL. To test if a column 
 
 **A read with a default.** `get_opt` gives NULL as `None`, and `?` passes on the other failures. A `??` directly on the `Result` is a compile error (E0513), so a default cannot hide a wrong column name:
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 fn age(row: Row) -> Result[Int, DBError] {
@@ -5190,7 +5190,7 @@ fn totals() -> Result[Int, DBError] ! DB.Read {
 
 **A read by index.** `row.value_at(i)` gives the cell at index `i`. The first column has index 0. An index below 0, or at `row.len()` or above, is `Err(ColumnError)`. It does not give `None` as `List.get` does: `row.value_at(9) ?? TemplateValue.Null` would turn a wrong index into a NULL. There is no typed read by index on a `Row`. Give the column a name with `AS` and use `get`.
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 test "each problem with a column is an Err" {
@@ -5224,7 +5224,7 @@ Each other cell is an `Err`. In particular:
 - `Bool` takes 0 and 1 because SQLite has no Bool kind, and its driver stores `true` as 1. Any other `Int` is an `Err`.
 - `Int` to `Float`, and `Float` or `Int` to `F32`, give the nearest value. This is the rule of §3c.3: a conversion fails only when the target type has no value for the result. The sized integers have no value for a number out of range, so they fail and do not wrap.
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 test "numbers convert by the rule of 3c.3" {
@@ -5250,7 +5250,7 @@ test "numbers convert by the rule of 3c.3" {
 
 **Your own types.** A package adds an impl of `TryFrom[TemplateValue]` for a type that it declares. `get` and `get_opt` then read that type:
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 type Uuid {
@@ -5286,7 +5286,7 @@ The write side is closed. A template hole and `s.bind` (§4.4.10) take the hole 
 
 **Making a row.** A driver and a mock call `Row.new`. It panics when the two lists have different lengths. It acts as if it copies both lists, and `column_names()` acts as if it copies the names, so a later `push` does not change a row:
 
-```blink pending
+```blink
 import std.db.{Row}
 
 test "a row does not change after it is made" {
@@ -5333,7 +5333,7 @@ column_error: column index 3 is out of range; the row has 3 columns
 
 **Mistakes that do not compile.** The help of each error shows the read that compiles:
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 fn no_type(row: Row) -> Result[(), DBError] {

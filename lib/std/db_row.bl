@@ -1,59 +1,217 @@
+import std.db_error.{DBError}
+
+// The fields are private to this module, so no other module can name the body or build a
+// value by a struct literal (the `opaque` keyword of sections/02_syntax.md 2.12.2 is not in
+// the compiler yet). `shared` holds each name that two columns have, found once in `Row.new`
+// so that a read tests it without a scan.
+@derive(Clone, Debug)
+type RowBody {
+    names: List[Str]
+    cells: List[TemplateValue]
+    shared: List[Str]
+}
+
+/// One row of a query result. A cell is a `TemplateValue`, the type that a template hole
+/// becomes (§4.4.13). `Row.new` makes one in a driver or a mock.
 @derive(Clone, Debug)
 pub type Row {
-    data: List[Str]
-    columns: List[Str]
+    body: RowBody
+}
+
+fn count_text(n: Int, one: Str, many: Str) -> Str {
+    if n == 1 { "{n} {one}" } else { "{n} {many}" }
+}
+
+fn shared_names(names: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    if names.len() <= 8 {
+        let mut i = 0
+        while i < names.len() {
+            let name = names.get(i).unwrap()
+            let mut j = i + 1
+            let mut again = false
+            while j < names.len() {
+                if names.get(j).unwrap() == name { again = true }
+                j = j + 1
+            }
+            let mut seen = false
+            for o in out {
+                if o == name { seen = true }
+            }
+            if again && !seen { out.push(name) }
+            i = i + 1
+        }
+        return out
+    }
+    let mut once: Set[Str] = Set()
+    let mut twice: Set[Str] = Set()
+    for name in names {
+        if !once.insert(name) && twice.insert(name) { out.push(name) }
+    }
+    out
+}
+
+/// Make a Row in a driver or a mock. It panics when the two lists have different lengths. Both
+/// lists are copied, so a later `push` to either does not change the row.
+pub fn Row.new(columns: List[Str], values: List[TemplateValue]) -> Row {
+    if columns.len() != values.len() {
+        panic("Row.new: {count_text(columns.len(), "column name", "column names")} but {count_text(values.len(), "value", "values")}")
+    }
+    let names = [..columns]
+    Row { body: RowBody { names: names, cells: [..values], shared: shared_names(names) } }
+}
+
+// The distance that decides a "did you mean": the compiler's rule for a name (a case, `_` and
+// `-` do not count; a tie gives no name).
+fn name_key(s: Str) -> Str {
+    s.to_lower().replace("_", "").replace("-", "")
+}
+
+// Optimal string alignment: a swap of two neighbours costs 1, so `nmae` is one step from `name`.
+fn edit_distance(a: Str, b: Str) -> Int {
+    let n = a.byte_len()
+    let m = b.byte_len()
+    let mut older: List[Int] = []
+    let mut prev: List[Int] = []
+    let mut j = 0
+    while j <= m {
+        older.push(0)
+        prev.push(j)
+        j = j + 1
+    }
+    let mut i = 1
+    while i <= n {
+        let mut cur: List[Int] = [i]
+        let mut k = 1
+        while k <= m {
+            let cost = if a.byte_at(i - 1) == b.byte_at(k - 1) { 0 } else { 1 }
+            let mut best = prev.get(k).unwrap() + 1
+            let ins = cur.get(k - 1).unwrap() + 1
+            let sub = prev.get(k - 1).unwrap() + cost
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            if i > 1 && k > 1 && a.byte_at(i - 1) == b.byte_at(k - 2) && a.byte_at(i - 2) == b.byte_at(k - 1) {
+                let swap = older.get(k - 2).unwrap() + 1
+                if swap < best { best = swap }
+            }
+            cur.push(best)
+            k = k + 1
+        }
+        older = prev
+        prev = cur
+        i = i + 1
+    }
+    prev.get(m).unwrap()
+}
+
+fn nearest_name(written: Str, names: List[Str]) -> Str {
+    let key = name_key(written)
+    let threshold = if key.byte_len() / 3 < 1 { 1 } else { key.byte_len() / 3 }
+    let mut best = ""
+    let mut best_dist = threshold + 1
+    let mut tied = false
+    for c in names {
+        let d = edit_distance(key, name_key(c))
+        if d < best_dist {
+            best = c
+            best_dist = d
+            tied = false
+        } else if d == best_dist && c != best {
+            tied = true
+        }
+    }
+    if tied { "" } else { best }
+}
+
+fn no_column(body: RowBody, col: Str) -> DBError {
+    let has = if body.names.len() == 0 { "the row has no columns" } else { "the row has: {body.names.join(", ")}" }
+    let near = nearest_name(col, body.names)
+    let hint = if near == "" { "" } else { "; did you mean `{near}`?" }
+    DBError.ColumnError("no column `{col}`; {has}{hint}")
+}
+
+fn ambiguous_column(body: RowBody, col: Str) -> DBError {
+    let mut at: List[Str] = []
+    let mut i = 0
+    while i < body.names.len() {
+        if body.names.get(i).unwrap() == col { at.push("{i}") }
+        i = i + 1
+    }
+    let last = at.pop().unwrap()
+    let list = if at.len() == 0 { last } else { "{at.join(", ")} and {last}" }
+    DBError.ColumnError("column `{col}` is ambiguous: columns {list} have this name; use AS in the SQL to rename one, or `value_at`")
+}
+
+fn find_cell(body: RowBody, col: Str) -> Result[TemplateValue, DBError] {
+    let mut i = 0
+    while i < body.names.len() {
+        if body.names.get(i).unwrap() == col {
+            if body.shared.len() > 0 && body.shared.contains(col) {
+                return Err(ambiguous_column(body, col))
+            }
+            return Ok(body.cells.get(i).unwrap())
+        }
+        i = i + 1
+    }
+    Err(no_column(body, col))
+}
+
+fn is_null(v: TemplateValue) -> Bool {
+    match v {
+        TemplateValue.Null => true
+        _ => false
+    }
 }
 
 pub trait RowOps {
-    fn get(self, col: Str) -> Option[Str]
-    fn get_str(self, col: Str) -> Option[Str]
-    fn get_int(self, col: Str) -> Option[Int]
-    fn get_at(self, idx: Int) -> Option[Str]
+    fn get[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T, DBError]
+    fn get_opt[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T?, DBError]
+    fn value(self, col: Str) -> Result[TemplateValue, DBError]
+    fn value_at(self, idx: Int) -> Result[TemplateValue, DBError]
     fn column_names(self) -> List[Str]
     fn len(self) -> Int
 }
 
 impl RowOps for Row {
-    fn get(self, col: Str) -> Option[Str] {
-        let mut i = 0
-        while i < self.columns.len() {
-            if self.columns.get(i).unwrap() == col {
-                if i < self.data.len() {
-                    return Some(self.data.get(i).unwrap())
-                }
-                return None
-            }
-            i = i + 1
+    fn get[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T, DBError] {
+        let v = find_cell(self.body, col)?
+        // NULL is tested here, so a `try_from` of a user type never gets it.
+        if is_null(v) {
+            return Err(DBError.ColumnError("column `{col}` is NULL; use `get_opt` to accept NULL"))
         }
-        None
-    }
-
-    fn get_str(self, col: Str) -> Option[Str] {
-        self.get(col)
-    }
-
-    fn get_int(self, col: Str) -> Option[Int] {
-        let val = self.get(col)
-        if val.is_none() { return None }
-        match val.unwrap().parse_int() {
-            Ok(n) => Some(n)
-            Err(_) => None
+        match T.try_from(v) {
+            Ok(x) => Ok(x)
+            Err(e) => Err(DBError.ColumnError("column `{col}` {e.message}"))
         }
     }
 
-    fn get_at(self, idx: Int) -> Option[Str] {
-        if idx >= 0 && idx < self.data.len() {
-            Some(self.data.get(idx).unwrap())
-        } else {
-            None
+    fn get_opt[T: TryFrom[TemplateValue]](self, col: Str) -> Result[T?, DBError] {
+        let v = find_cell(self.body, col)?
+        if is_null(v) {
+            return Ok(None)
+        }
+        match T.try_from(v) {
+            Ok(x) => Ok(Some(x))
+            Err(e) => Err(DBError.ColumnError("column `{col}` {e.message}"))
+        }
+    }
+
+    fn value(self, col: Str) -> Result[TemplateValue, DBError] {
+        find_cell(self.body, col)
+    }
+
+    fn value_at(self, idx: Int) -> Result[TemplateValue, DBError] {
+        match self.body.cells.get(idx) {
+            Some(v) => Ok(v)
+            None => Err(DBError.ColumnError("column index {idx} is out of range; the row has {count_text(self.body.cells.len(), "column", "columns")}"))
         }
     }
 
     fn column_names(self) -> List[Str] {
-        self.columns
+        [..self.body.names]
     }
 
     fn len(self) -> Int {
-        self.data.len()
+        self.body.cells.len()
     }
 }
