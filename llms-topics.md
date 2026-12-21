@@ -935,6 +935,8 @@ Use `?` operator to propagate errors: `let val = fallible()?`
 
 `TemplateValue` is a prelude enum: `Int(Int)`, `Float(Float)`, `Bool(Bool)`, `Str(Str)`, `Bytes(Bytes)` and `Null`. A narrow hole widens: `I8` to `U32` give `Int` and `F32` gives `Float`. An `Option` hole gives its value, or `Null` for `None`. A `Raw[Str]` hole adds no value. Any other hole type is E0534. Read a template with `match` on each value; there is no indexed reader (`count`, `type_tag`, `get_*` are removed).
 
+The context `C` is an effect name or a marker type. A top-level effect name is legal in any type-argument position (`List[DB]`, `Option[Sql]`, `g[DB]()`) and gives that effect's own type. It is E0535 EffectTypeAsValue anywhere else a type is written (`fn f(x: DB)`, `let x: DB`, a tuple element, an alias target), and it is not an effect position (`Handler[C]` stays an error). A sub-effect (`DB.Read`) is E0536. With no context to infer, E0301 asks for a written one: `ident[DB](...)`.
+
 ```blink
 fn show(t: Template[Sql]) -> Str {
     let mut out = ""
