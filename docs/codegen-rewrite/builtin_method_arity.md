@@ -159,8 +159,7 @@ but it does not check the type of the argument.
 | `Ptr.write` | 1 | raw |
 | `Ptr.offset` | 1 | typed |
 | `Ptr.is_null`, `Ptr.addr`, `Ptr.deref`, `Ptr.to_str` | 0 | none |
-| `Template.type_tag`, `get_int`, `get_float`, `get_bool`, `get_str` | 1 | typed |
-| `Template.parts`, `Template.count` | 0 | none |
+| `Template.parts`, `Template.values` | 0 | none |
 | `scope.cstr`, `scope.alloc_n` | 1 | typed |
 | `scope.take` | 1 | arity |
 | `scope.alloc` | 0 | none |

@@ -931,12 +931,23 @@ Use `?` operator to propagate errors: `let val = fallible()?`
 | Method | Returns | Purpose |
 |--------|---------|---------|
 | `.parts()` | List[Str] | Template string parts (split around interpolation points) |
-| `.count()` | Int | Number of substitution values |
-| `.type_tag(idx)` | Int | Type tag at index (1=INT, 2=FLOAT, 3=BOOL, 4=STR) |
-| `.get_str(idx)` | Str | String value at index |
-| `.get_int(idx)` | Int | Integer value at index |
-| `.get_float(idx)` | Float | Float value at index |
-| `.get_bool(idx)` | Bool | Boolean value at index |
+| `.values()` | List[TemplateValue] | One value per hole, in order |
+
+`TemplateValue` is a prelude enum: `Int(Int)`, `Float(Float)`, `Bool(Bool)`, `Str(Str)`, `Bytes(Bytes)` and `Null`. A narrow hole widens: `I8` to `U32` give `Int` and `F32` gives `Float`. An `Option` hole gives its value, or `Null` for `None`. A `Raw[Str]` hole adds no value. Any other hole type is E0534. Read a template with `match` on each value; there is no indexed reader (`count`, `type_tag`, `get_*` are removed).
+
+```blink
+fn show(t: Template[Sql]) -> Str {
+    let mut out = ""
+    for v in t.values() {
+        match v {
+            TemplateValue.Int(n) => { out = "{out}i{n} " }
+            TemplateValue.Str(s) => { out = "{out}s{s} " }
+            _ => { out = "{out}? " }
+        }
+    }
+    out
+}
+```
 
 These methods enable writing database drivers entirely in Blink without C FFI helpers.
 
