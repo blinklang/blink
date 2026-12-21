@@ -24,7 +24,7 @@ import parser.{
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import compiler.{loaded_inputs}
 import typecheck.{
-    TyKind, tk_name, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_tid_child_count, is_integer_type, type_bit_width, int_lit_node_digits,
+    TyKind, tk_name, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_tid_child_count, tc_tid_child, is_integer_type, type_bit_width, int_lit_node_digits,
     lookup_named_type, tc_head_decl_tid_at, tc_field_tid_at_instance, is_import_module_name,
     tc_tid_struct, tc_type_name_shown, tc_global_decl_node, tc_module_global_decl, tc_fn_value_decl_node, tc_global_leaf_decl_node, tc_method_value_trait, tc_derived_static_value_owner, tc_type_str,
     tc_prelude_carrier_of, tc_enter_body_module, tc_leave_body_module, tc_raw_part_folded,
@@ -2553,9 +2553,16 @@ fn lower_template(node: Int, tid: Int, rec: LayoutRecord) -> Int ! Diag.Report {
             t = x_template_push(node, tid, rec, "template_push_part", cg_expr_sequence([t], [built_end], false).get(0).unwrap(), text)
             if i < n {
                 let value_end = cx_pending.len()
-                let value = x_template_value(sublist_get(parts, i))
-                if value.op == "" { return -1 }
-                t = x_template_push(node, tid, rec, value.op, cg_expr_sequence([t], [value_end], false).get(0).unwrap(), value.arg)
+                let hole = sublist_get(parts, i)
+                let hole_tid = tid_of_node(hole)
+                if hole_tid >= 0 && x_kind(hole_tid) == TyKind.Option {
+                    t = x_template_option_hole(node, tid, rec, cg_expr_sequence([t], [value_end], false).get(0).unwrap(), hole)
+                    if t < 0 { return -1 }
+                } else {
+                    let value = x_template_value(hole)
+                    if value.op == "" { return -1 }
+                    t = x_template_push(node, tid, rec, value.op, cg_expr_sequence([t], [value_end], false).get(0).unwrap(), value.arg)
+                }
             }
             from = i + 1
         }
@@ -2630,23 +2637,32 @@ fn x_template_segment(node: Int, parts: Int, from: Int, to: Int) -> Int ! Diag.R
     ir_call_runtime(TYPE_STR, node, text.c_spelling, c_runtime_helper("str_format"), text.slot_form, call_args)
 }
 
-// The runtime carries four value tags. A narrower integer widens to Int and an F32 to Float,
+// The runtime carries six value tags. A narrower integer widens to Int and an F32 to Float,
 // each of which holds every value it can take; any other kind has no tag, so it stops here
-// rather than read garbage.
+// rather than read garbage. An Option hole has no single push: x_template_option_hole.
 fn x_template_value(part: Int) -> TemplateHoleValue ! Diag.Report {
     let tid = tid_of_node(part)
     if tid < 0 { return TemplateHoleValue {} }
     let k = x_kind(tid)
-    let op = x_template_push_op(k)
-    if op == "" {
-        diag_ice_at("TemplateHoleKindNotBuilt", CODEGEN_STAGE_NOT_BUILT,
-            "a {tk_name(k)} hole has no template value tag", part,
-            "a template carries Int, the narrower integers, Float, F32, Bool and Str values")
-        return TemplateHoleValue {}
+    if x_template_push_op(k) == "" {
+        return x_template_unbuilt(part, k)
     }
     let value = lower_expr(part)
     if value < 0 { return TemplateHoleValue {} }
-    if k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Str {
+    x_template_convert(part, k, value)
+}
+
+fn x_template_unbuilt(part: Int, k: TyKind) -> TemplateHoleValue ! Diag.Report {
+    diag_ice_at("TemplateHoleKindNotBuilt", CODEGEN_STAGE_NOT_BUILT,
+        "a {tk_name(k)} hole has no template value tag", part,
+        "a template carries Int, the narrower integers, Float, F32, Bool, Str and Bytes values, and Option of these")
+    TemplateHoleValue {}
+}
+
+// The push and its argument for `value`, a lowered value of kind `k`.
+fn x_template_convert(part: Int, k: TyKind, value: Int) -> TemplateHoleValue ! Diag.Report {
+    let op = x_template_push_op(k)
+    if k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Str || k == TyKind.Bytes {
         return TemplateHoleValue { op: op, arg: value }
     }
     if k == TyKind.F32 {
@@ -2657,6 +2673,40 @@ fn x_template_value(part: Int) -> TemplateHoleValue ! Diag.Report {
     let word = x_local(TYPE_INT, part)
     if x_stopped(word) { return TemplateHoleValue {} }
     TemplateHoleValue { op: op, arg: ir_cast(TYPE_INT, part, word.c_spelling, value) }
+}
+
+// Some(x) pushes the value of x and None pushes Null, so the push is chosen at run time. The
+// template so far is bound first: both arms assign it.
+fn x_template_option_hole(node: Int, tid: Int, rec: LayoutRecord, t: Int, part: Int) -> Int ! Diag.Report {
+    let opt_tid = tid_of_node(part)
+    if opt_tid < 0 { return -1 }
+    let inner_tid = tc_tid_child(opt_tid, 0)
+    let ik = x_kind(inner_tid)
+    if x_template_push_op(ik) == "" || ik == TyKind.Option {
+        x_template_unbuilt(part, ik)
+        return -1
+    }
+    let tbind = x_bind(tid, node, t)
+    if tbind == "" { return -1 }
+    let opt = lower_expr(part)
+    if opt < 0 { return -1 }
+    let carrier = x_bind(opt_tid, part, opt)
+    if carrier == "" { return -1 }
+    let payload = x_payload_of(part, opt_tid, inner_tid, carrier, Slot.Inner1, member_value)
+    if payload < 0 { return -1 }
+    let value = x_template_convert(part, ik, payload)
+    if value.op == "" { return -1 }
+    let some_ref = x_ref(tid, node, tbind)
+    let none_ref = x_ref(tid, node, tbind)
+    let some_cur = x_ref(tid, node, tbind)
+    let none_cur = x_ref(tid, node, tbind)
+    if some_ref < 0 || none_ref < 0 || some_cur < 0 || none_cur < 0 { return -1 }
+    let some_push = x_template_push(node, tid, rec, value.op, some_cur, value.arg)
+    let none_push = ir_call_runtime(tid, node, rec.c_spelling, c_runtime_helper("template_push_null"), rec.slot_form, [none_cur])
+    let cond = x_tag_is(part, opt_tid, carrier, 1)
+    if cond < 0 { return -1 }
+    x_hoist(ir_if(part, cond, ir_block(part, [ir_assign(part, some_ref, some_push)]), ir_block(part, [ir_assign(part, none_ref, none_push)])))
+    x_ref(tid, node, tbind)
 }
 
 fn x_template_push_op(k: TyKind) -> Str {
@@ -2672,6 +2722,7 @@ fn x_template_push_op(k: TyKind) -> Str {
         TyKind.F32 => "template_push_float"
         TyKind.Bool => "template_push_bool"
         TyKind.Str => "template_push_str"
+        TyKind.Bytes => "template_push_bytes"
         _ => ""
     }
 }

@@ -1378,6 +1378,8 @@ BLINK_RT_FN blink_list* blink_list_slice(blink_list* l, int64_t start, int64_t e
 #define BLINK_TPL_FLOAT  1
 #define BLINK_TPL_BOOL   2
 #define BLINK_TPL_STR    3
+#define BLINK_TPL_BYTES  4
+#define BLINK_TPL_NULL   5
 
 typedef struct {
     blink_list* parts;     /* List of const char* — literal segments */
@@ -4600,6 +4602,89 @@ BLINK_RT_FN blink_sb* blink_sb_copy_shell(blink_promote_ctx* ctx, const blink_sb
 }
 #endif
 
+/* TemplateValue as lib/std/traits.bl declares it. It is runtime-owned (src/layout.bl), so
+ * codegen spells it as this name and skips its own typedef; the shape, tag values and
+ * member names here must match what it would emit. The tags are the BLINK_TPL_* values. */
+#ifndef BLINK_TD_blink_TemplateValue
+#define BLINK_TD_blink_TemplateValue
+typedef struct blink_TemplateValue {
+    int32_t tag;
+    union {
+        struct { int64_t _0; } Int;
+        struct { double _0; } Float;
+        struct { int _0; } Bool;
+        struct { const char* _0; } Str;
+        struct { blink_bytes* _0; } Bytes;
+    } data;
+} blink_TemplateValue;
+#endif
+#ifndef blink_TemplateValue_Int_TAG
+#define blink_TemplateValue_Int_TAG BLINK_TPL_INT
+#endif
+#ifndef blink_TemplateValue_Float_TAG
+#define blink_TemplateValue_Float_TAG BLINK_TPL_FLOAT
+#endif
+#ifndef blink_TemplateValue_Bool_TAG
+#define blink_TemplateValue_Bool_TAG BLINK_TPL_BOOL
+#endif
+#ifndef blink_TemplateValue_Str_TAG
+#define blink_TemplateValue_Str_TAG BLINK_TPL_STR
+#endif
+#ifndef blink_TemplateValue_Bytes_TAG
+#define blink_TemplateValue_Bytes_TAG BLINK_TPL_BYTES
+#endif
+#ifndef blink_TemplateValue_Null_TAG
+#define blink_TemplateValue_Null_TAG BLINK_TPL_NULL
+#endif
+
+/* A Bytes is a shared cell, so a template holds its own copy: a later write through the
+ * source name, or through the Bytes a handler read, cannot change what the template holds. */
+BLINK_RT_FN blink_bytes* blink_bytes_dup(const blink_bytes* b);
+BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, const blink_bytes* v);
+BLINK_RT_FN blink_template* blink_template_push_null(blink_template* t);
+BLINK_RT_FN blink_list* blink_template_values(const blink_template* t);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN blink_bytes* blink_bytes_dup(const blink_bytes* b) {
+    blink_bytes* out = blink_bytes_new();
+    if (b && b->len > 0) {
+        int64_t cap = b->len > out->cap ? b->len : out->cap;
+        if (cap > out->cap) {
+            out->data = (uint8_t*)blink_realloc_in(out->owner, out->data, (size_t)out->cap, (size_t)cap);
+            out->cap = cap;
+        }
+        memcpy(out->data, b->data, (size_t)b->len);
+        out->len = b->len;
+    }
+    return out;
+}
+BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, const blink_bytes* v) {
+    blink_template_push_value(t, (void*)blink_bytes_dup(v), BLINK_TPL_BYTES);
+    return t;
+}
+BLINK_RT_FN blink_template* blink_template_push_null(blink_template* t) {
+    blink_template_push_value(t, NULL, BLINK_TPL_NULL);
+    return t;
+}
+BLINK_RT_FN blink_list* blink_template_values(const blink_template* t) {
+    blink_list* out = blink_list_new();
+    for (int64_t i = 0; t->values && i < t->values->len; i++) {
+        void* word = t->values->items[i];
+        blink_TemplateValue* v = (blink_TemplateValue*)blink_alloc(sizeof(blink_TemplateValue));
+        v->tag = (int32_t)(intptr_t)t->types->items[i];
+        switch (v->tag) {
+        case BLINK_TPL_INT: v->data.Int._0 = (int64_t)(intptr_t)word; break;
+        case BLINK_TPL_FLOAT: memcpy(&v->data.Float._0, &word, sizeof(double)); break;
+        case BLINK_TPL_BOOL: v->data.Bool._0 = (int)(intptr_t)word; break;
+        case BLINK_TPL_STR: v->data.Str._0 = (const char*)word; break;
+        case BLINK_TPL_BYTES: v->data.Bytes._0 = blink_bytes_dup((const blink_bytes*)word); break;
+        default: break;
+        }
+        blink_list_push(out, v);
+    }
+    return out;
+}
+#endif
+
 /* A template's parts and its Str values are strings that may have been built in
    the dying arena: Raw() folds a runtime Str into a part. The tag list says which
    value words are strings; the others are the value itself. */
@@ -4616,8 +4701,11 @@ BLINK_RT_FN blink_template* blink_template_promote(blink_promote_ctx* ctx, const
     out->values = blink_list_copy_shell(ctx, t->values);
     out->types = blink_list_copy_shell(ctx, t->types);
     for (int64_t i = 0; out->values && i < out->values->len; i++) {
-        if ((int64_t)(intptr_t)out->types->items[i] == BLINK_TPL_STR) {
+        int64_t tag = (int64_t)(intptr_t)out->types->items[i];
+        if (tag == BLINK_TPL_STR) {
             out->values->items[i] = (void*)blink_promote_str(ctx, (const char*)out->values->items[i]);
+        } else if (tag == BLINK_TPL_BYTES) {
+            out->values->items[i] = (void*)blink_bytes_copy_shell(ctx, (const blink_bytes*)out->values->items[i]);
         }
     }
     return out;

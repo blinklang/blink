@@ -32,7 +32,7 @@ import diagnostics.{
     Diag, IMPL_ADDS_MUT, DiagRelated, diag_set_related_since, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
     diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_all_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
-    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_entry_count, diag_has_message, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
+    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_drop_errors_at, diag_entry_count, diag_has_message, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, NOT_A_WARNING_NAME, diag_source_line, diag_errors_in_lines, diag_errors_in_lines_before,
     UNDECLARED_MODULE_STATE, SPAWN_TOUCHES_MODULE_STATE,
@@ -12685,6 +12685,12 @@ type HoleParts {
     f32_seen: Map[Int, Int]
     template_interps: Map[Int, Int]
     hole_interp: Map[Int, Int]
+    // Every other hole, in the order seen, with its type; `hole_deferred` marks the ones whose
+    // Display check waits for the caller: a template reports them as E0534, a Str as E0523.
+    hole_nodes: List[Int]
+    hole_tids: List[Int]
+    hole_deferred: Map[Int, Int]
+    hole_seen: Map[Int, Int]
     // The `test` block whose body is being checked, or -1: its tag speaks for a hole in the body.
     test_node: Int
     // The audit verdict of each tagged item, by node. The loader sets it, so a check keeps it.
@@ -12692,7 +12698,7 @@ type HoleParts {
 }
 
 fn new_hole_parts() -> HoleParts {
-    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map(), test_node: -1, audit_verdicts: Map() }
+    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map(), hole_nodes: [], hole_tids: [], hole_deferred: Map(), hole_seen: Map(), test_node: -1, audit_verdicts: Map() }
 }
 
 let mut tc_holes: HoleParts = new_hole_parts()
@@ -12749,6 +12755,154 @@ fn tc_f32_report_unconsumed() ! TypeCheck.Resolve, Diag.Report {
         if !tc_holes.template_interps.contains(tc_holes.f32_interp.get(i).unwrap()) {
             tc_errors.push("type `F32` does not implement `Display`")
             tc_report_missing_display(part, type_f32(), type_f32(), "", [])
+        }
+        i = i + 1
+    }
+}
+
+fn tc_note_hole(part: Int, t: Int) {
+    match tc_holes.hole_seen.get(part) {
+        Some(at) => { tc_holes.hole_tids.set(at, t) }
+        None => {
+            tc_holes.hole_seen.insert(part, tc_holes.hole_nodes.len())
+            tc_holes.hole_nodes.push(part)
+            tc_holes.hole_tids.push(t)
+        }
+    }
+}
+
+// A hole whose type lacks Display is an E0523 in a `Str` literal but may be a legal template
+// value (Bytes, Option of a value type), so the report waits for the literal's caller. Any
+// other type reports at once, and a template that takes it drops that report for its E0534
+// (sections/03b: Display is not invoked on a hole).
+fn tc_check_hole_display(part: Int, t: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_display_missing_leaf(t) >= 0 && tc_hole_value_ok(t) {
+        tc_holes.hole_deferred.insert(part, 1)
+        return
+    }
+    let _ = tc_holes.hole_deferred.remove(part)
+    tc_check_shown_value(part, t, "")
+}
+
+fn tc_template_value_kind(k: TyKind) -> Bool {
+    match k {
+        TyKind.Int => true
+        TyKind.Float => true
+        TyKind.Bool => true
+        TyKind.Str => true
+        TyKind.Bytes => true
+        TyKind.I8 => true
+        TyKind.I16 => true
+        TyKind.I32 => true
+        TyKind.U8 => true
+        TyKind.U16 => true
+        TyKind.U32 => true
+        TyKind.F32 => true
+        _ => false
+    }
+}
+
+// §3b.5 *Template Values*: the hole types a template carries. A type still open or already
+// in error is not judged here.
+fn tc_hole_value_ok(t0: Int) -> Bool ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    let k = type_kind(t)
+    if k == TyKind.Unknown || k == TyKind.Never || k == TyKind.Raw || tc_is_unbound_metavar(t) != 0 { return true }
+    if k == TyKind.Option {
+        let inner = resolve_alias_tid(tc_resolve(tc_tid_child(t, 0)))
+        let ik = type_kind(inner)
+        return ik == TyKind.Unknown || tc_is_unbound_metavar(inner) != 0 || tc_template_value_kind(ik)
+    }
+    tc_template_value_kind(k)
+}
+
+// The first rigid type parameter inside `t`, or -1.
+fn tc_hole_param_leaf(t0: Int) -> Int ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if type_kind(t) == TyKind.Typevar { return if tc_is_unbound_metavar(t) != 0 { -1 } else { t } }
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        let c = tc_tid_child(t, i)
+        if c >= 0 {
+            let leaf = tc_hole_param_leaf(c)
+            if leaf >= 0 { return leaf }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+// The repair for a value of type `t` that is not a template value, written for the name of
+// the value at `part`; "" when no repair is known. One place for the hole and the `Raw` wrap.
+fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    // A help reads `v.display()`, so `v` must be an expression that takes a postfix: any other
+    // hole is bound to a name first.
+    let text = tc_index_text(part)
+    let pk = if part >= 0 { node_kind(part) } else { NodeKind.IntLit }
+    let postfix = text != "" && (pk == NodeKind.Ident || pk == NodeKind.FieldAccess || pk == NodeKind.IndexExpr || pk == NodeKind.Call || pk == NodeKind.MethodCall)
+    let v = if postfix { text } else { "value" }
+    let pre = if postfix { "" } else { "bind it first with `let value = <the hole>`, then " }
+    let k = type_kind(t)
+    let leaf = tc_hole_param_leaf(t)
+    if leaf >= 0 {
+        if type_kind(t) == TyKind.Typevar {
+            let concrete = if pk == NodeKind.Ident { "name a concrete type: `{v}: Int`" } else { "name a concrete type where `{type_to_str(leaf)}` is declared" }
+            return "{pre}with `{type_to_str(leaf)}: Display`, send its text: `\{{v}.display()\}`\nor {concrete}"
+        }
+        return "name a concrete type for `{type_to_str(leaf)}` where it is declared: a value type, such as `Int`"
+    }
+    if k == TyKind.U64 { return "{pre}narrow it first: `let n = Int.try_from({v})?` then `\{n\}`" }
+    if k == TyKind.List && type_kind(resolve_alias_tid(tc_resolve(tc_tid_child(t, 0)))) == TyKind.U8 {
+        return "{pre}send the bytes: `\{Bytes.from_list({v})\}`"
+    }
+    if k == TyKind.Option {
+        let inner = resolve_alias_tid(tc_resolve(tc_tid_child(t, 0)))
+        if type_kind(inner) == TyKind.Option { return "{pre}match `{v}` down to one level of Option first" }
+        return ""
+    }
+    let mut lines: List[Str] = []
+    if tc_type_id_has_display(t) != 0 { lines.push("{pre}send its text: `\{{v}.display()\}`") }
+    let shown = lines.len()
+    if k == TyKind.Struct {
+        for slot in tc_struct_field_slots(t) {
+            if lines.len() == shown && tc_hole_value_ok(tc_sfield_tid(slot)) && tc_hole_param_leaf(tc_sfield_tid(slot)) < 0 {
+                let lead = if shown == 0 { "{pre}send one of its fields" } else { "or send its fields" }
+                lines.push("{lead}: `\{{v}.{tc_sfield_name(slot)}\}`")
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn tc_report_hole_type(part: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
+    let ts = type_to_str(t)
+    let leaf = tc_hole_param_leaf(t)
+    let label = if leaf >= 0 { "`{type_to_str(leaf)}` is a type parameter; a caller may set it to any type" } else { "`{ts}` is not a Template value type" }
+    diag_error_label_at_notes("TemplateHoleType", TEMPLATE_HOLE_TYPE, "`{ts}` cannot be a Template value", part, label,
+        tc_template_value_repair(part, t),
+        ["Template values are Int, Float, Bool, Str, Bytes, the narrower integers, F32, and Option of these"])
+}
+
+// Last, because a literal's caller may be checked after the literal itself.
+fn tc_report_hole_types() ! TypeCheck.Resolve, Diag.Report {
+    let mut i = 0
+    while i < tc_holes.hole_nodes.len() {
+        let part = tc_holes.hole_nodes.get(i).unwrap()
+        let t = tc_resolve(tc_holes.hole_tids.get(i).unwrap())
+        let interp = tc_holes.hole_interp.get(part) ?? -1
+        if tc_holes.template_interps.contains(interp) {
+            if !tc_hole_value_ok(t) {
+                diag_drop_errors_at(MISSING_DISPLAY_IMPL, part)
+                tc_report_hole_type(part, t)
+            }
+        } else if tc_holes.hole_deferred.contains(part) {
+            let leaf = tc_display_missing_leaf(t)
+            if leaf >= 0 {
+                tc_errors.push("type `{type_to_str(t)}` does not implement `Display`")
+                tc_report_missing_display(part, t, leaf, "", [])
+            }
         }
         i = i + 1
     }
@@ -12843,7 +12997,7 @@ fn tc_raw_report_unconsumed() ! Diag.Report {
 // §3b.5: the folded text is the string itself, so `Raw` wraps only a `Str`. A type still
 // open here is settled to Str, so a later use that wants another type reports there. A
 // diverging argument never yields a value, so it has no type to reject.
-fn tc_raw_require_str(arg: Int, t: Int) ! Diag.Report {
+fn tc_raw_require_str(arg: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
     let r = tc_resolve(t)
     if tc_is_unbound_metavar(r) != 0 {
         tc_unify(r, TYPE_STR)
@@ -12851,9 +13005,10 @@ fn tc_raw_require_str(arg: Int, t: Int) ! Diag.Report {
     }
     let k = tc_tid_kind(r)
     if k == TyKind.Str || k == TyKind.Unknown || k == TyKind.Never { return }
+    let repair = if tc_hole_value_ok(r) { "" } else { tc_template_value_repair(arg, r) }
     diag_error_at("TemplateHoleType", TEMPLATE_HOLE_TYPE,
         "`Raw` wraps only a `Str`, found `{type_to_str(r)}`", arg,
-        "send it as a parameter instead of wrapping it in `Raw`")
+        if repair == "" { "send it as a parameter instead of wrapping it in `Raw`" } else { repair })
 }
 
 // True when the type at a template hole was a Raw[Str] that a template folded, so the
@@ -28764,6 +28919,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // consumes one is a caller, and a caller may be checked after the literal it calls with.
     tc_raw_report_unconsumed()
     tc_f32_report_unconsumed()
+    tc_report_hole_types()
     tc_add_namesake_variant_help()
 
     if trace_mode != "" { phase_trace("typecheck", "done ({tc_errors.len()} errors)") }
@@ -34486,6 +34642,7 @@ fn tc_handler_effect_decl_at(he: Int) -> Int {
 fn nr_resolve_bare_call_decl(name: Str, consuming_mod: Str) -> Int {
     let d = nr_resolve_bare_decl(name, consuming_mod)
     if d < 0 { return d }
+    if nr_is_std_scalar_variant(d) { return -1 }
     if node_kind(d) != NodeKind.TypeDef { return d }
     let arm = nr_same_named_arm(d, name)
     if arm >= 0 { arm } else { d }
@@ -36154,7 +36311,10 @@ fn tc_importable_variant_help(name: Str, node: Int) -> Str {
 // Whether a bare name in an expression is a variant the type check reads: one of the four
 // prelude names, or the variant of an enum in reach, which it reports as E0554.
 fn nr_expr_names_variant(name: Str, node: Int) -> Bool {
-    tc_prelude_carrier_of(name).is_some() || tc_variant_candidates(name, node).len() > 0
+    if tc_prelude_carrier_of(name).is_some() { return true }
+    let enums = tc_variant_candidates(name, node)
+    // A scalar type name read as a value is the type, not a std variant of that name.
+    enums.len() > 0 && !tc_names_scalar_type_with_std_variants(name, enums)
 }
 
 // A bare call that no scope binds, by the entry of its E0504. The loader adds the help that
@@ -36725,7 +36885,10 @@ fn tc_builtin_type_call_repair(name: Str) -> Str {
 // Whether a bare call of `name` calls one of those types, and not a declaration or a variant
 // that the program spells the same way.
 fn tc_names_type_without_call_form(name: Str) -> Bool {
-    tc_no_call_form_repair(name) != "" && nr_is_defined(name) == 0 && is_variant_name(name) == 0
+    if tc_no_call_form_repair(name) == "" || nr_is_defined(name) != 0 { return false }
+    if is_variant_name(name) == 0 { return true }
+    // A scalar type name also spells a std variant (TemplateValue.Int), which is no call form.
+    tc_names_scalar_type_with_std_variants(name, tc_variant_candidates(name, -1))
 }
 
 fn get_builtin_fn_ret(name: Str) -> Int {
@@ -37241,7 +37404,7 @@ fn tc_pick_bare_variant(name: Str, site: Int, carrier: Option[TyKind]) -> BareVa
         None => {}
     }
     let enums = tc_variant_candidates(name, site)
-    if enums.len() == 0 { return BareVariantPick.NotAVariant }
+    if enums.len() == 0 || tc_names_scalar_type_with_std_variants(name, enums) { return BareVariantPick.NotAVariant }
     BareVariantPick.Unqualified(enums)
 }
 
@@ -37434,6 +37597,22 @@ fn tc_check_variant_payload_values_at(label: Str, var_idx: Int, args_sl: Int, in
         i = i + 1
     }
     tids
+}
+
+// A std variant spelled like a scalar type (TemplateValue.Int) is no declaration a bare name or an
+// effect entry reaches: the name stays the type's.
+fn nr_is_std_scalar_variant(decl: Int) -> Bool {
+    if node_kind(decl) != NodeKind.TypeVariant { return false }
+    let owner = nr_privacy.variant_enum.get(decl) ?? -1
+    if owner < 0 || !tc_decl_in_std(owner) { return false }
+    let name = node_name(decl)
+    name == "Int" || name == "Float" || name == "Bool" || name == "Str" || name == "Bytes"
+}
+
+fn tc_names_scalar_type_with_std_variants(name: Str, enums: List[Int]) -> Bool {
+    if name != "Int" && name != "Float" && name != "Bool" && name != "Str" && name != "Bytes" { return false }
+    for e in enums { if !tc_decl_in_std(e) { return false } }
+    true
 }
 
 // A call `Name(...)` that names a user variant is E0554; None for any other pick.
@@ -43321,6 +43500,14 @@ fn nr_check_effect_entry(at: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_ue.rejected_in.push("{nr_current_module}\n{tc_row_effect_name(at)}")
 }
 
+fn nr_non_scalar_variant_decls(name: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    for d in nr_decls_by_name.get(name) ?? [] {
+        if !nr_is_std_scalar_variant(d) { out.push(d) }
+    }
+    out
+}
+
 // Whether the row entry `name` at `at` names an effect; false once it reported why not.
 fn nr_check_effect_name(name: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     // An empty name already has its parse error. `_` is the row wildcard (§4.15.2).
@@ -43332,7 +43519,7 @@ fn nr_check_effect_name(name: Str, at: Int) -> Bool ! TypeCheck.Resolve, Diag.Re
             if nr_note_bare_effect_entry(name, "", at) != -1 { return true }
             if tc_builtin_effect_children_here(name).is_some() { return true }
             if nr_report_unreached_effect(name, "", at, nr_effect_end_col(at)) { return false }
-            let other = nr_decls_by_name.get(name) ?? []
+            let other = nr_non_scalar_variant_decls(name)
             if other.len() > 0 {
                 nr_unknown_effect(at, nr_effect_end_col(at), "`{name}` is not an effect", "`{name}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
                 return false
@@ -43384,7 +43571,7 @@ fn nr_check_dotted_effect_name(name: Str, head: Str, tail: Str, at: Int) -> Bool
             let decl = nr_note_bare_effect_entry(head, ".{tail}", at)
             if decl == -1 {
                 if nr_report_unreached_effect(head, ".{tail}", at, nr_effect_col(at) + head.byte_len()) { return false }
-                let other = nr_decls_by_name.get(head) ?? []
+                let other = nr_non_scalar_variant_decls(head)
                 if other.len() > 0 {
                     nr_unknown_effect(at, nr_effect_col(at) + head.byte_len(), "`{head}` is not an effect", "`{head}` is {nr_decl_kind_phrase(other.get(0).unwrap())}; an effect was expected", "", [])
                     return false
@@ -49864,7 +50051,7 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                 // A struct that is not in scope here never takes the literal from a variant of
                 // an enum that is (§3.4): that site is E0554, not a struct of another module.
                 let enums = tc_variant_candidates(sname, node)
-                if enums.len() > 0 && !tc_struct_head_in_scope(sname) {
+                if enums.len() > 0 && !tc_struct_head_in_scope(sname) && !tc_names_scalar_type_with_std_variants(sname, enums) {
                     tc_report_unqualified_variant(sname, enums, node)
                     tc_infer_orphan_field_values(node_fields(node))
                     return tc_error_recovery_tid()
@@ -50285,7 +50472,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                         tc_f32_note_part(node, part)
                     } else {
                         tc_holes.hole_interp.insert(part, node)
-                        tc_check_shown_value(part, ptid, "")
+                        tc_note_hole(part, ptid)
+                        tc_check_hole_display(part, ptid)
                     }
                 }
                 pi = pi + 1
@@ -51883,6 +52071,11 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // Reconciling the two surfaces is a spec question, filed separately.
         if obj_k == TyKind.Template {
             if method == "parts" { return make_list_type(TYPE_STR) }
+            if method == "values" {
+                let tv = tc_compiler_known_tid("TemplateValue")
+                if tv < 0 { return make_list_type(TYPE_UNKNOWN) }
+                return make_list_type(tv)
+            }
             if method == "count" { return TYPE_INT }
             if method == "type_tag" {
                 check_builtin_arg(method, 0, TYPE_INT, args_sl, "Template")
@@ -53113,11 +53306,11 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
 
     if kind == NodeKind.IndexExpr {
         if (tc_bracket_sites.get(node) ?? 0) == BRACKET_TYPE_ARGS {
-            // Reported already, as a type application. The operands are still walked so the
-            // nodes under them carry types, and the answer is the error-recovery type: the
-            // program has no reading in which this expression holds a value.
+            // Reported already, as a type application. The callee is still walked so the nodes
+            // under it carry types; the bracket holds a type name, so reading it as a value
+            // would let a variant of that name answer. The answer is the error-recovery type:
+            // the program has no reading in which this expression holds a value.
             let _ = infer_type(node_obj(node))
-            let _ = infer_type(node_index(node))
             return tc_error_recovery_tid()
         }
         let obj_t = infer_type(node_obj(node))

@@ -1366,6 +1366,29 @@ pub fn diag_drop_warnings(code: Str) ! State {
     diag_filter.flushed = kept_flushed
 }
 
+// Removes the errors with this code at the node's own line and column. A report a later pass
+// finds is the wrong one for that place, as an E0523 on a template hole that is E0534.
+pub fn diag_drop_errors_at(code: Str, node_id: Int) ! State {
+    let file = diag_file_for_node(node_id)
+    let line = node_line(node_id)
+    let col = node_col(node_id)
+    let mut kept: List[DiagEntry] = []
+    let mut kept_flushed = 0
+    let mut i = 0
+    for d in diag_entries {
+        if d.severity == "error" && d.code == code && d.line == line && d.col == col && d.file == file {
+            diag_filter.seen.remove("{d.severity}|{d.code}|{d.file}|{d.line}|{d.col}|{d.message}")
+            diag_count = diag_count - 1
+        } else {
+            kept.push(d)
+            if i < diag_filter.flushed { kept_flushed = kept_flushed + 1 }
+        }
+        i = i + 1
+    }
+    diag_entries = kept
+    diag_filter.flushed = kept_flushed
+}
+
 // The errors recorded in `file` on lines `line` through `end_line`, whatever their code.
 pub fn diag_errors_in_lines(file: Str, line: Int, end_line: Int) -> Int ! State {
     let mut count = 0
@@ -2834,7 +2857,7 @@ pub fn diag_explain(code: Str) -> Str {
         return "E0822 -- BufOutsideFfiSurface\n\n`Buf[T]` is the byte bridge's own type, and it is nameable only on the\nFFI surface: `@ffi.fn` parameter and return types. An inferred binding\nmay hold one, because the typechecker computes that type and nobody\nwrites it. Writing the name anywhere else -- an annotated binding, a\nparameter or return type in Blink code, a struct field, an @ffi.struct\nfield, a generic bound -- is rejected. In an @ffi.struct field a Buf\nwould be a `blink_buf_t*`, not the C pointer the field declares: use\n`Ptr[T]` there.\n\nThe buffer and its payload are malloc'd, tied to the enclosing\n`ffi.scope`, and freed when that scope unwinds. Naming the type outside\nthe bridge lets it outlive the scope that frees it, so the restriction\nis what keeps the lifetime purely lexical.\n\nFix: for a byte payload, use the helper that returns `Bytes`.\n\n  let bs = libc.recv_bytes(fd, 4096)     // OK -- also read_bytes,\n                                         //       getentropy_bytes\n\nFix: for a typed scope-tied region, use `scope.alloc_n[T]`.\n\n  let p = scope.alloc_n[Pollfd](8)       // OK\n\nSee `blink doc bytes-bridge` for the whole byte bridge."
     }
     if code == SUB_EFFECT_AS_TYPE {
-        return "E0536 -- SubEffectAsType\n\nEach `effect` declaration also gives a type of the same name, which a\n`Template[C]` takes as its context. Only a top-level effect gives a\ntype. A sub-effect does not:\n\n  effect DB \{\n      effect Read \{ fn rows() -> Int \}\n  \}\n\n  fn read(t: Template[DB.Read]) -> Int \{ t.count() \}   // E0536\n\nFix: name the parent effect.\n\n  fn read(t: Template[DB]) -> Int \{ t.count() \}"
+        return "E0536 -- SubEffectAsType\n\nEach `effect` declaration also gives a type of the same name, which a\n`Template[C]` takes as its context. Only a top-level effect gives a\ntype. A sub-effect does not:\n\n  effect DB \{\n      effect Read \{ fn rows() -> Int \}\n  \}\n\n  fn read(t: Template[DB.Read]) -> Int \{ t.values().len() \}   // E0536\n\nFix: name the parent effect.\n\n  fn read(t: Template[DB]) -> Int \{ t.values().len() \}"
     }
     if code == JSON_TEXT_FOR_VALUE {
         return "E0537 -- JsonTextForValue\n\n`to_json` gives a `JsonValue`, and `from_json` takes one. Neither works\non JSON text:\n\n  let u = User.from_json(body)?   // E0537: body is Str\n  let text: Str = u.to_json()     // E0537: to_json gives JsonValue\n\nFix: `json.decode[T]` reads text, and `json.encode` writes it.\n\n  let u = json.decode[User](body)?\n  let text = json.encode(u)"
@@ -3182,7 +3205,7 @@ pub fn diag_explain(code: Str) -> Str {
         return "E0530 -- RawOutsideTemplate\n\n`Raw[T]` is a marker type, and the only thing that consumes one is a\n`Template[C]` coercion, which folds the wrapped value into the\nadjacent literal segment of a template. A `Raw[T]` that reaches any\nother position is stranded: it implements no Display, nothing strips\nit back to the `T` it wraps, and no code will ever read it.\n\n  fn log_table(table: Str) ! IO \{\n      io.println(\"scanning \{Raw(table)}\")   // E0530\n  \}\n\nThe marker rides a binding, so the mistake is the same one line\nlater: `let t = Raw(table)` has type `Raw[Str]`, and interpolating\n`t` into an ordinary string is this error too.\n\nFix: drop the wrapper and interpolate the value itself.\n\n  io.println(\"scanning \{table}\")\n\nKeep the wrapper only where a `Template[C]` takes the literal -- a\ntemplated query, for instance -- where folding the value into the\nquery text is the point, and where it raises W0310 RawBypassesParam\nso the bypass leaves a record."
     }
     if code == TEMPLATE_HOLE_TYPE {
-        return "E0534 -- TemplateHoleType\n\nA template hole takes a value a handler can bind, or a `Raw[Str]`\nthat folds into the query text. `Raw` wraps only a `Str`: the folded\ntext is the string, byte for byte, so no other type has a rule for\nits text form.\n\n  db.query(\"SELECT * FROM posts LIMIT \{Raw(n)}\")   // E0534 -- `n` is `Int`\n\nFix: send the value as a parameter.\n\n  db.query(\"SELECT * FROM posts LIMIT \{n}\")        // OK\n\nOnly when the context takes no parameter at that place does the\nauthor build the text, and then the conversion is written out:\n\n  let w = width.display()\n  db.execute(\"CREATE TABLE t (title VARCHAR(\{Raw(w)}))\")"
+        return "E0534 -- TemplateHoleType\n\nA template hole takes a value a handler can bind: an `Int`, `Float`,\n`Bool`, `Str` or `Bytes`, a narrower integer or an `F32`, or an\n`Option` of one of these. Any other type is this error, such as a\n`Char`, a `U64`, a struct, a tuple, a collection, or a type\nparameter, whatever its bounds.\n\n  db.query(\"SELECT * FROM t WHERE p = \{point}\")   // E0534 -- `Point`\n\nFix: send a value of a listed type, such as a field or its text.\n\nA hole may also be a `Raw[Str]` that folds into the query text. `Raw` wraps only a `Str`: the folded\ntext is the string, byte for byte, so no other type has a rule for\nits text form.\n\n  db.query(\"SELECT * FROM posts LIMIT \{Raw(n)}\")   // E0534 -- `n` is `Int`\n\nFix: send the value as a parameter.\n\n  db.query(\"SELECT * FROM posts LIMIT \{n}\")        // OK\n\nOnly when the context takes no parameter at that place does the\nauthor build the text, and then the conversion is written out:\n\n  let w = width.display()\n  db.execute(\"CREATE TABLE t (title VARCHAR(\{Raw(w)}))\")"
     }
     if code == POSITIONAL_PARAM_DEFAULT {
         return "E0531 -- PositionalParamDefault\n\nA default value was written on a positional parameter. Only the\nparameters declared after the `*` marker may carry one.\n\nA positional argument is matched by its place in the call, so every\nparameter before it must be supplied for a later one to be reached.\nA default that can never be taken unless the caller writes the value\nanyway states a rule the call site cannot use.\n\nFix: move the parameter after `*,`, which also makes it keyword-required.\n\n  fn listen(host: Str = \"0.0.0.0\") \{ ... \}       // E0531 -- positional\n  fn listen(*, host: Str = \"0.0.0.0\") \{ ... \}    // OK\n\nOr drop the default and let every caller supply the value.\n\n  fn listen(host: Str) \{ ... \}                   // OK"

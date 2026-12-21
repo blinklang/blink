@@ -1,0 +1,304 @@
+import compile_test_helpers
+
+// A template hole type outside the table of sections/03b_contracts.md 3b.5 is E0534 at
+// typecheck, at the hole, with a help that repairs it and never offers Raw.
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn check(body: Str) -> ProcessResult ! IO, FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_hole_type.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    let head = #"type Ctx {}
+type Point { x: Int  y: Int }
+fn sink(t: Template[Ctx]) -> Int { t.parts().len() }
+"#
+    fs.write("{dir}/src/main.bl", "{head}{body}").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check src/main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    r
+}
+
+fn rejects(body: Str, what: Str, helps: List[Str]) ! IO, FS.Write, Process.Spawn {
+    let r = check(body)
+    let mut ok = !r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains(what)
+    ok = ok && !r.out.contains("internal compiler error") && !r.out.contains("Raw(")
+    // Display is not invoked on a hole, so a bad hole gives one error and no Display error.
+    ok = ok && !r.out.contains("MissingDisplayImpl") && r.out.split("error[").len() == 2
+    for h in helps {
+        if !r.out.contains(h) { ok = false }
+    }
+    if !ok { io.eprintln("want {what}\n{r.out}") }
+    assert(ok)
+}
+
+test "a Char hole is E0534" {
+    rejects(#"fn f(c: Char) -> Int { sink("{c}") }
+fn main() {}
+"#, "`Char` cannot be a Template value", [])
+}
+
+test "a U64 hole is E0534 with the conversion help" {
+    rejects(#"fn f(c: U64) -> Int { sink("{c}") }
+fn main() {}
+"#, "`U64` cannot be a Template value", ["Int.try_from(c)?"])
+}
+
+test "an Option of an Option hole is E0534" {
+    rejects(#"fn f(c: Option[Option[Int]]) -> Int { sink("{c}") }
+fn main() {}
+"#, "cannot be a Template value", ["match"])
+}
+
+test "a struct hole is E0534 with the field help" {
+    rejects(#"fn f(p: Point) -> Int { sink("{p}") }
+fn main() {}
+"#, "`Point` cannot be a Template value", [#"{p.x}"#])
+}
+
+test "a tuple hole is E0534" {
+    rejects(#"fn f(p: (Int, Int)) -> Int { sink("{p}") }
+fn main() {}
+"#, "cannot be a Template value", [])
+}
+
+test "a list hole is E0534" {
+    rejects(#"fn f(p: List[Int]) -> Int { sink("{p}") }
+fn main() {}
+"#, "cannot be a Template value", [])
+}
+
+test "a List of U8 hole is E0534 with the Bytes help" {
+    rejects(#"fn f(p: List[U8]) -> Int { sink("{p}") }
+fn main() {}
+"#, "cannot be a Template value", ["Bytes.from_list(p)"])
+}
+
+test "a type parameter hole is E0534 in the generic definition" {
+    rejects(#"fn f[T](key: T) -> Int { sink("k={key}") }
+fn main() {}
+"#, "`T` cannot be a Template value",
+        ["`T` is a type parameter", #"{key.display()}"#, "key: Int"])
+}
+
+test "a type parameter with a Display bound is still E0534" {
+    rejects(#"fn f[T: Display](key: T) -> Int { sink("k={key}") }
+fn main() {}
+"#, "`T` cannot be a Template value", [])
+}
+
+test "an Option of a type parameter hole is E0534" {
+    rejects(#"fn f[T](key: Option[T]) -> Int { sink("k={key}") }
+fn main() {}
+"#, "cannot be a Template value", [])
+}
+
+test "the table types check" {
+    let r = check(#"fn f(a: I8, b: U32, c: F32, d: Bytes, e: Option[Str], g: Option[Bytes]) -> Int { sink("{a}{b}{c}{d}{e}{g}") }
+fn main() {}
+"#)
+    if !r.success() { io.eprintln(r.out) }
+    assert(r.success())
+}
+
+test "a plain Str literal keeps the Display rule" {
+    let r = check(#"fn f(p: Point) -> Str { "{p}" }
+fn main() {}
+"#)
+    assert(!r.success() && r.out.contains("MissingDisplayImpl"))
+}
+
+test "a match on TemplateValue with five arms is E0004" {
+    let r = check(#"fn f(v: TemplateValue) -> Int {
+    match v {
+        TemplateValue.Int(n) => n
+        TemplateValue.Float(_) => 1
+        TemplateValue.Bool(_) => 2
+        TemplateValue.Str(_) => 3
+        TemplateValue.Bytes(_) => 4
+    }
+}
+fn main() {}
+"#)
+    assert(!r.success() && (r.out.contains("E0004") || r.out.contains("NonExhaustive")))
+}
+
+// TemplateValue has variants named Int, Float, Bool, Str and Bytes. A type name that heads a
+// path, or sits in a type-argument bracket, must not read as one of them.
+test "a scalar type name in a path or a type bracket is not the TemplateValue variant" {
+    let r = check(#"fn main() {
+    let _a = Float.PI
+    let _b = List.new[Int]
+}
+"#)
+    assert(!r.out.contains("UnqualifiedVariant"))
+    assert(!r.out.contains("TemplateValue."))
+}
+
+fn only_error(body: Str, code: Str) ! IO, FS.Write, Process.Spawn {
+    let r = check(body)
+    let ok = !r.success() && r.out.contains("error[{code}]") && r.out.split("error[").len() == 2 && !r.out.contains("internal compiler error")
+    if !ok { io.eprintln("want one {code}\n{r.out}") }
+    assert(ok)
+}
+
+test "a bad Option hole gives one error and no Display error" {
+    rejects(#"fn f(a: Option[U64]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Option[U64]` cannot be a Template value", [])
+    rejects(#"fn f(a: Option[Point]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Option[Point]` cannot be a Template value", [])
+    rejects(#"fn f(a: Option[Option[Int]]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Option[Option[Int]]` cannot be a Template value", [])
+    rejects(#"fn f[T](a: Option[T]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Option[T]` cannot be a Template value", [])
+}
+
+test "a bad hole of any other kind gives one error and no Display error" {
+    rejects(#"fn f(a: List[U8]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`List[U8]`", [])
+    rejects(#"type Shape { Sq  Ci }
+fn f(a: Shape) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Shape`", [])
+    rejects(#"fn f(a: Map[Str, Int]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Map[Str, Int]`", [])
+    rejects(#"fn f(a: Point) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Point`", [])
+    rejects(#"fn f(a: Result[Int, Str]) -> Int { sink("{a}") }
+fn main() {}
+"#, "`Result[Int, Str]`", [])
+    rejects(#"fn f(a: fn() -> Int) -> Int { sink("{a}") }
+fn main() {}
+"#, "cannot be a Template value", [])
+    rejects(#"fn f() -> Int { sink("{()}") }
+fn main() {}
+"#, "`()`", [])
+}
+
+test "a Str literal with a hole that lacks Display is still E0523" {
+    only_error(#"fn f(a: Point) -> Str { "{a}" }
+fn main() {}
+"#, "MissingDisplayImpl")
+}
+
+test "a help for Option offers the one-level match only for Option of Option" {
+    let r = check(#"fn f(a: Option[U64]) -> Int { sink("{a}") }
+fn main() {}
+"#)
+    assert(!r.out.contains("one level of Option"))
+    let r2 = check(#"fn f(a: Option[Option[Int]]) -> Int { sink("{a}") }
+fn main() {}
+"#)
+    assert(r2.out.contains("down to one level of Option first"))
+}
+
+test "a struct with Display and valid fields gets both help lines" {
+    rejects(#"impl Display for Point { fn fmt(self, mut sb: StringBuilder) { sb.write("p") } }
+fn f(p: Point) -> Int { sink("{p}") }
+fn main() {}
+"#, "`Point` cannot be a Template value", [#"send its text: `{p.display()}`"#, #"or send its fields: `{p.x}`"#])
+}
+
+test "a help for a hole that is not a plain name compiles" {
+    let r = check(#"impl Display for Point { fn fmt(self, mut sb: StringBuilder) { sb.write("p") } }
+fn mk() -> Point { Point { x: 1, y: 2 } }
+fn f() -> Int { sink("{mk()}") }
+fn g(a: Int) -> Int { sink("{Point { x: a, y: 2 }}") }
+fn main() {}
+"#)
+    assert(r.out.contains(#"`{mk().display()}`"#))
+    assert(r.out.contains("let value = "))
+}
+
+test "a scalar type name read as a value is the error it was before TemplateValue" {
+    for name in ["Int", "Float", "Bool", "Str", "Bytes"] {
+        only_error("fn main() \{ let c = {name}\n io.println(\"x\") }\n", "UndefinedVariable")
+        only_error("fn id(x: Int) -> Int \{ x }\nfn main() \{ let c = id({name})\n io.println(\"x\") }\n", "UndefinedVariable")
+    }
+}
+
+test "a scalar type name called as a function is not an internal error" {
+    for name in ["Int", "Float", "Bool", "Str", "Bytes"] {
+        let r = check("fn main() \{ let c = {name}(\"x\")\n io.println(\"x\") }\n")
+        assert(!r.out.contains("internal compiler error") && !r.out.contains("UnqualifiedVariant"))
+    }
+}
+
+test "a scalar type name passed to map is undefined" {
+    let r = check(#"fn main() { let xs = [1, 2].map(Str)
+ io.println("{xs.len()}") }
+"#)
+    assert(r.out.contains("error[UndefinedVariable]") && !r.out.contains("internal compiler error"))
+}
+
+test "a let-bound hole of each rejected type is one E0534, annotated or inferred" {
+    let rows = [
+        ("let p: U64 = 1", "U64"),
+        ("let p = Point \{ x: 1, y: 2 }", "Point"),
+        ("let p: Option[Point] = None", "Option[Point]"),
+        ("let p = 'x'", "Char"),
+        ("let p: Option[Option[Int]] = None", "Option[Option[Int]]"),
+        ("let p = [1, 2]", "List[Int]"),
+        ("let p = (1, 2)", "(Int, Int)")
+    ]
+    for row in rows {
+        let (decl, shown) = row
+        let r = check("fn main() \{\n    {decl}\n    let _ = sink(\"\{p}\")\n}\n")
+        let ok = !r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains("`{shown}` cannot be a Template value") && !r.out.contains("MissingDisplayImpl") && !r.out.contains("internal compiler error") && r.out.split("error[").len() == 2
+        if !ok { io.eprintln("want E0534 for {decl}\n{r.out}") }
+        assert(ok)
+    }
+}
+
+test "a hole bound by a loop body let is one E0534" {
+    only_error(#"fn main() {
+    for i in [1, 2] {
+        let u: U64 = 5
+        let _ = sink("{i}{u}")
+    }
+}
+"#, "TemplateHoleType")
+}
+
+test "a hole bound by a match arm is one E0534" {
+    only_error(#"fn main() {
+    let o: Option[Point] = None
+    match o {
+        Some(p) => { let _ = sink("{p}") }
+        None => {}
+    }
+}
+"#, "TemplateHoleType")
+    only_error(#"fn main() {
+    let o: Option[U64] = Some(1)
+    match o {
+        Some(v) => { let _ = sink("{v}") }
+        None => {}
+    }
+}
+"#, "TemplateHoleType")
+}
+
+test "a template hole and a plain Str hole of one type give E0534 and E0523" {
+    let r = check(#"fn main() {
+    let p = Point { x: 1, y: 2 }
+    let _ = sink("{p}")
+    let s = "{p}"
+    io.println(s)
+}
+"#)
+    assert(!r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains("error[MissingDisplayImpl]"))
+    assert(r.out.split("error[").len() == 3 && !r.out.contains("internal compiler error"))
+}
