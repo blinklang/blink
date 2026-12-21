@@ -3371,7 +3371,7 @@ error[InvalidKeywordArg]: `tls_upgrade` has no keyword parameter `server_name`
 | `TlsVerify.Insecure` | not checked | not checked |
 
 - Under `ChainOnly` and `Insecure` the client still sends the server name as SNI. It does not check that the certificate holds the name.
-- `Insecure` gives no compiler warning. `blink audit` lists each use of `TlsVerify.Insecure`.
+- `Insecure` gives no compiler warning. `blink audit` lists each use of `TlsVerify.Insecure`, in the program and in its dependencies. §9.1 (*`blink audit` — Uses of `TlsVerify.Insecure`*) says what a use is and shows the output.
 - `verify` takes a `TlsVerify`, not a `Bool`. A `Bool` gets E0300, and the help names the variants:
 
 ```blink

@@ -2188,7 +2188,7 @@ pub fn compress(data: List[U8]) -> Result[List[U8], CompressError] ! IO {
 
 #### `blink audit` — FFI Inventory
 
-The `blink audit` command lists every FFI call site in the project with its declared effects and audit status:
+The `blink audit` command lists every FFI call site in the project with its declared effects and audit status. It also lists the uses of `TlsVerify.Insecure` (next subsection), which this sample does not have:
 
 ```
 $ blink audit
@@ -2240,6 +2240,160 @@ A plain `blink audit` also lists the orphan keys of each record: pin keys that n
 ```
 
 `blink audit pin K [key]` writes the pins of record `K` in `audits.toml`. See *`blink audit pin` — Writing Pins* above for what it scans, writes and refuses.
+
+#### `blink audit` — Uses of `TlsVerify.Insecure`
+
+`blink audit` lists each place where source can make the value `TlsVerify.Insecure` (§4.4.6, *Verification*). A row does not say that a connection uses the value: which mode a connection gets can depend on data at run time, such as a connection string. The section is in every report that holds the FFI summary, also when the program has no `@ffi` function.
+
+This is `src/main.bl` of an application. It imports `verify_for` from the dependency `acme/pg`:
+
+```blink fragment
+import acme.pg.{verify_for}
+import std.net.{TlsOptions, TlsVerify}
+
+type V = TlsVerify
+
+const DEV_TLS = TlsOptions { verify: TlsVerify.Insecure }
+
+fn is_open(v: TlsVerify) -> Bool {
+    match v {
+        TlsVerify.Insecure => true
+        _ => v == V.Insecure
+    }
+}
+
+fn tag_open[T](x: T) -> (T, TlsVerify) {
+    (x, TlsVerify.Insecure)
+}
+
+fn stub_options() -> TlsOptions {
+    TlsOptions { verify: TlsVerify.Insecure }
+}
+
+fn main() {
+    let (n, a) = tag_open(1)
+    let (s, b) = tag_open("one")
+    io.println("{n} {s} {is_open(a)} {is_open(b)}")
+    io.println("{is_open(DEV_TLS.verify)} {is_open(verify_for("verify-full"))}")
+}
+
+test "the local stub accepts any certificate" {
+    let direct = TlsOptions { verify: TlsVerify.Insecure }
+    assert(is_open(direct.verify))
+    assert(is_open(stub_options().verify))
+}
+```
+
+This is `src/pg.bl` of `acme/pg`:
+
+```blink
+import std.net.{TlsVerify}
+
+pub fn verify_for(sslmode: Str) -> TlsVerify {
+    match sslmode {
+        "require" => TlsVerify.Insecure
+        "verify-ca" => TlsVerify.ChainOnly
+        _ => TlsVerify.Full
+    }
+}
+```
+
+`blink audit src/main.bl` prints this section after the others, and exits 0:
+
+```
+TlsVerify.Insecure: 5 uses (these can turn off the check of the server certificate)
+
+  src/main.bl:6:38
+  src/main.bl:11:19
+  src/main.bl:16:9
+  src/main.bl:20:26
+  src/pg.bl:5:22      (dependency acme/pg)
+```
+
+**What is a row.** An expression that names the variant `Insecure` of `std.net.TlsVerify` is a row. The checked type decides, not the text. The table shows each case in `src/main.bl`:
+
+| Line | Code | Row? |
+|---|---|---|
+| 6 | the value of a field in a `const` | yes. A `let`, an argument, a default and a return value are the same |
+| 10 | the pattern `TlsVerify.Insecure =>` | no: a pattern reads a value and makes none |
+| 11 | the operand of `==`, through the alias `V` | yes: it is an expression |
+| 16 | an expression in a generic function that `main` calls with `Int` and with `Str` | yes, one row: a row is a place in source, not a call or an instance |
+| 20 | an expression in a function that only a test calls | yes: the function is outside the `test` block |
+| 27 | a read of `DEV_TLS` | no: the row is at line 6 |
+| 31 | an expression in the body of a `test` block | no: only a test build holds it (§2.20) |
+
+- The declaration of the variant is not a row. A variant `Insecure` of another enum is not a row.
+- The same rule holds in a dependency and in `std`. The author of `src/main.bl` cannot edit `src/pg.bl:5`, but the row shows that the program holds a driver that can turn the check off.
+- A file that the command names gets the same rule. `blink audit tests/test_tls.bl` lists the functions and the constants of that file, and not the bodies of its `test` blocks.
+
+**`TlsVerify.from_int`.** `TlsVerify.from_int(2)` makes `Insecure` and does not name it (§3.4, *Tag Operations*). So each use of `TlsVerify.from_int` is a row, with any argument. The audit does not evaluate the argument: `from_int(0)`, which gives `Full`, is a row too. This is `src/codes.bl`:
+
+```blink pending
+import std.net.{TlsVerify}
+
+fn verify_of(code: Int) -> TlsVerify {
+    TlsVerify.from_int(code) ?? TlsVerify.Full
+}
+
+fn main() {
+    io.println("{verify_of(0) == TlsVerify.Full}")
+}
+```
+
+The text row names `from_int`, because line 4 does not hold the word `Insecure`:
+
+```
+TlsVerify.Insecure: 1 use (this can turn off the check of the server certificate)
+
+  src/codes.bl:4:5    TlsVerify.from_int
+```
+
+**JSON.** `blink audit src/main.bl --json` adds the array `tls_insecure` and a count in `summary`. The other keys do not change (`...` stands for them):
+
+```json
+{...,
+ "tls_insecure": [
+  {"form": "variant", "file": "src/main.bl", "line": 6, "col": 38, "dependency": null},
+  {"form": "variant", "file": "src/main.bl", "line": 11, "col": 19, "dependency": null},
+  {"form": "variant", "file": "src/main.bl", "line": 16, "col": 9, "dependency": null},
+  {"form": "variant", "file": "src/main.bl", "line": 20, "col": 26, "dependency": null},
+  {"form": "variant", "file": "src/pg.bl", "line": 5, "col": 22, "dependency": "acme/pg"}],
+ "summary": {..., "tls_insecure": 5}}
+```
+
+| Key | Value |
+|---|---|
+| `form` | `"variant"` for an expression that names the variant, `"from_int"` for a use of `TlsVerify.from_int`. The row of `src/codes.bl` is `{"form": "from_int", "file": "src/codes.bl", "line": 4, "col": 5, "dependency": null}` |
+| `file` | the path from the root of the package that holds the file. For a file with no package, the path that the command gives: `blink audit a.bl` gives `a.bl` |
+| `line`, `col` | the start of the expression, counted from 1. Two uses on one line are two rows |
+| `dependency` | `null` for the root package and for a file with no package, the name of the package (§8.9.2) for a dependency, `"std"` for the standard library |
+| `summary.tls_insecure` | the number of rows, with the rows of dependencies |
+
+**Order.** Text and JSON have the same order: the root package, then the dependencies by name, then `std`. In each, the order is file, line, column. So two packages that both have `src/main.bl` do not mix their rows.
+
+**No use.** Text prints no section. JSON prints `"tls_insecure": []` and the count `0`, so a script can tell "none" from "this version of the tool does not check".
+
+**Text or JSON.** The text form always gives the number of uses. For each row it gives the file, the line, the column, the name of the dependency if there is one, and `from_int` if that is the form. Its words and layout can change between versions. A script reads the JSON.
+
+**No approval and no gate.** A row has no audit id and no status word, and the section has no coverage ratio. `@trusted(audit: K)` on the function around a use does not change the row. `blink audit src/main.bl --require-all` also exits 0 when each `@ffi` function has its audit record. Exit code 0 does not say that the program has no use of `Insecure`. A project that wants no use in its own code tests the rows where `dependency` is `null`:
+
+```sh
+blink audit src/main.bl --json |
+  jq -e '[.tls_insecure[] | select(.dependency == null)] | length == 0'
+```
+
+This exits 1 for `src/main.bl`, which has four such rows. A test of `summary.tls_insecure` also counts the rows of `acme/pg`, which the project cannot edit.
+
+**A program with a type error.** The audit typechecks the program first, as in §9.1.4 (*Completeness*). For this program it prints the type error, prints no inventory and exits non-zero:
+
+```blink
+import std.net.{TlsOptions, TlsVerify}
+
+fn main() {
+    let o = TlsOptions { verify: TlsVerify.Insecur }   // error[NoSuchVariant]
+    io.println("{o.timeout_ms}")
+}
+```
 
 #### CPU Baseline and Accelerated Code
 
