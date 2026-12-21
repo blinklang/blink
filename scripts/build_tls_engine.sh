@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the vendored TLS engine and Blink's glue into one static archive, with one object for
+# Builds the vendored TLS engine, the vendored Argon2 core and their glue into one static archive, with one object for
 # each source file, so a program links only the objects it uses. Every object has its own
 # function and data sections, so --gc-sections (-dead_strip on macOS) drops what is left over.
 #
@@ -24,6 +24,9 @@ shift 2
 vendor=bootstrap/vendor/mbedtls
 sources="$vendor/sources.txt"
 glue="$vendor/blink_tls_glue.c"
+argon2=bootstrap/vendor/argon2
+argon2_sources="$argon2/sources.txt"
+argon2_glue="$argon2/blink_argon2_glue.c"
 
 sha() {
     if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi
@@ -33,6 +36,7 @@ key=$({
     echo "cc: $*"
     echo "ar: $ar_cmd"
     cat "$sources" "$glue" "$vendor/blink_mbedtls_config.h" "$vendor/VENDORED.md" bootstrap/runtime_tls.h
+    cat "$argon2_sources" "$argon2_glue" "$argon2/blink_argon2_rename.h" "$argon2/VENDORED.md" bootstrap/runtime_argon2.h
 } | sha | cut -d' ' -f1)
 
 if [ -f "$out/.stamp" ] && [ -f "$out/libblink_tls.a" ] && [ "$(cat "$out/.stamp")" = "$key" ]; then
@@ -60,6 +64,18 @@ jobs=$(./scripts/default_jobs.sh)
     src="$1"; shift
     # shellcheck disable=SC2086
     "$@" $ENGINE_FLAGS -o "$ENGINE_OBJ/$(basename "$src" .c).o" "$src" || { echo "build_tls_engine: cc failed on $src" >&2; exit 255; }
+' _ {} "$@"
+
+# The Argon2 core: portable C with no threads, and every global symbol renamed by -include.
+ARGON2_FLAGS="-c -O2 -w -ffunction-sections -fdata-sections -DARGON2_NO_THREADS -include $argon2/blink_argon2_rename.h -I$argon2/include -I$argon2/src -Ibootstrap"
+export ARGON2_FLAGS
+{
+    sed "s|^|$argon2/|" "$argon2_sources"
+    echo "$argon2_glue"
+} | xargs -P "$jobs" -I{} sh -c '
+    src="$1"; shift
+    # shellcheck disable=SC2086
+    "$@" $ARGON2_FLAGS -o "$ENGINE_OBJ/$(basename "$src" .c).o" "$src" || { echo "build_tls_engine: cc failed on $src" >&2; exit 255; }
 ' _ {} "$@"
 
 # shellcheck disable=SC2086

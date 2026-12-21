@@ -1790,7 +1790,7 @@ A name that `let mut` binds is not marked, and a later `let` of the same name bi
 
 `std.password` stores and checks passwords with Argon2id, as RFC 9106 defines it. `PasswordHash` is `opaque` (§2.12.2). Its text form is a PHC string, the format that other stacks store and read.
 
-```blink pending
+```blink
 import std.password.{PasswordHash}
 
 fn register(pwd: Str) -> Str ! Crypto.Random {
@@ -1824,7 +1824,7 @@ fn main() ! IO.Print, Crypto.Random {
 
 `parse` accepts each canonical `argon2id` PHC string with `v=19` and with parameters in the ranges of RFC 9106, with three limits: `m` is at most `262144` (256 MiB), `t` is at most `16` and `p` is at most `16`. The limits stop a stored string from making `verify` use a very large amount of memory or time. So a hash that another stack made verifies, also with other parameters:
 
-```blink pending
+```blink
 import std.password.{PasswordHash}
 
 test "a stored hash from another stack verifies" {

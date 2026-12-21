@@ -1,0 +1,55 @@
+/* Gives every global symbol of the vendored Argon2 core the prefix blink_vendor_. A user program that
+ * links its own libargon2 or libb2, or defines a name such as `initialize`, then meets no clash. It is
+ * forced into each file of the core by -include; no upstream file is changed. */
+#ifndef BLINK_ARGON2_RENAME_H
+#define BLINK_ARGON2_RENAME_H
+#define allocate_memory blink_vendor_allocate_memory
+#define argon2_ctx blink_vendor_argon2_ctx
+#define argon2d_ctx blink_vendor_argon2d_ctx
+#define argon2d_hash_encoded blink_vendor_argon2d_hash_encoded
+#define argon2d_hash_raw blink_vendor_argon2d_hash_raw
+#define argon2d_verify blink_vendor_argon2d_verify
+#define argon2d_verify_ctx blink_vendor_argon2d_verify_ctx
+#define argon2_encodedlen blink_vendor_argon2_encodedlen
+#define argon2_error_message blink_vendor_argon2_error_message
+#define argon2_hash blink_vendor_argon2_hash
+#define argon2i_ctx blink_vendor_argon2i_ctx
+#define argon2id_ctx blink_vendor_argon2id_ctx
+#define argon2id_hash_encoded blink_vendor_argon2id_hash_encoded
+#define argon2id_hash_raw blink_vendor_argon2id_hash_raw
+#define argon2id_verify blink_vendor_argon2id_verify
+#define argon2id_verify_ctx blink_vendor_argon2id_verify_ctx
+#define argon2i_hash_encoded blink_vendor_argon2i_hash_encoded
+#define argon2i_hash_raw blink_vendor_argon2i_hash_raw
+#define argon2i_verify blink_vendor_argon2i_verify
+#define argon2i_verify_ctx blink_vendor_argon2i_verify_ctx
+#define argon2_type2string blink_vendor_argon2_type2string
+#define argon2_verify blink_vendor_argon2_verify
+#define argon2_verify_ctx blink_vendor_argon2_verify_ctx
+#define b64len blink_vendor_b64len
+#define blake2b blink_vendor_blake2b
+#define blake2b_final blink_vendor_blake2b_final
+#define blake2b_init blink_vendor_blake2b_init
+#define blake2b_init_key blink_vendor_blake2b_init_key
+#define blake2b_init_param blink_vendor_blake2b_init_param
+#define blake2b_long blink_vendor_blake2b_long
+#define blake2b_update blink_vendor_blake2b_update
+#define clear_internal_memory blink_vendor_clear_internal_memory
+#define copy_block blink_vendor_copy_block
+#define decode_string blink_vendor_decode_string
+#define encode_string blink_vendor_encode_string
+#define fill_first_blocks blink_vendor_fill_first_blocks
+#define fill_memory_blocks blink_vendor_fill_memory_blocks
+#define fill_segment blink_vendor_fill_segment
+#define finalize blink_vendor_finalize
+#define FLAG_clear_internal_memory blink_vendor_FLAG_clear_internal_memory
+#define free_memory blink_vendor_free_memory
+#define index_alpha blink_vendor_index_alpha
+#define init_block_value blink_vendor_init_block_value
+#define initial_hash blink_vendor_initial_hash
+#define initialize blink_vendor_initialize
+#define numlen blink_vendor_numlen
+#define secure_wipe_memory blink_vendor_secure_wipe_memory
+#define validate_inputs blink_vendor_validate_inputs
+#define xor_block blink_vendor_xor_block
+#endif

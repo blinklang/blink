@@ -26,6 +26,18 @@ ours:
 Each release archive carries `share/blink/libblink_tls.a` and `share/blink/LICENSE-mbedtls`.
 The Apache-2.0 text must travel with every binary that holds the engine.
 
+## Argon2
+
+`libblink_tls.a` also holds the Argon2 reference core for `std.password`. The archive is already built per target, staged and linked, so the core needs no step of its own.
+
+- Source in this repo: `bootstrap/vendor/argon2/` (`VENDORED.md` has the pin and the SHA-256 of each file).
+- `blink_argon2_glue.c`: the one entry point, `blink_argon2id_raw`, which checks the ranges.
+- `blink_argon2_rename.h`: renames each global symbol of the core to `blink_vendor_<name>`, so no program symbol can clash.
+- `bootstrap/runtime_argon2.h`: the wrapper that the runtime calls.
+- The core builds with `-DARGON2_NO_THREADS`. It allocates its work memory with `malloc`, wipes it and frees it before it returns.
+
+The release archive also carries `share/blink/LICENSE-argon2` (CC0-1.0 or Apache-2.0).
+
 ## Configuration
 
 `blink_mbedtls_config.h` turns on only what a client needs:
