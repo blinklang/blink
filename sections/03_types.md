@@ -1440,37 +1440,96 @@ fn decode(b: Bytes) -> Result[Str, ConversionError] {
 | `from_list` | `fn(List[U8]) -> Bytes` | From list |
 | `new` | `fn() -> Bytes` | Empty buffer, `len == 0` |
 | `zeroed` | `fn(Int) -> Bytes` | Pre-sized buffer with `len == n`, all zero |
-| `read_u16_le` / `read_u16_be` | `fn(self, Int) -> Result[Int, Str]` | Decode 2-byte little/big-endian unsigned at offset |
-| `read_u32_le` / `read_u32_be` | `fn(self, Int) -> Result[Int, Str]` | Decode 4-byte little/big-endian unsigned at offset |
-| `read_i32_le` / `read_i32_be` | `fn(self, Int) -> Result[Int, Str]` | Decode 4-byte little/big-endian signed at offset |
+| `read_i16_le` / `read_i16_be` | `fn(self, Int) -> Result[I16, Str]` | Decode 2-byte little/big-endian signed at offset |
+| `read_u16_le` / `read_u16_be` | `fn(self, Int) -> Result[U16, Str]` | Decode 2-byte little/big-endian unsigned at offset |
+| `read_i32_le` / `read_i32_be` | `fn(self, Int) -> Result[I32, Str]` | Decode 4-byte little/big-endian signed at offset |
+| `read_u32_le` / `read_u32_be` | `fn(self, Int) -> Result[U32, Str]` | Decode 4-byte little/big-endian unsigned at offset |
 | `read_i64_le` / `read_i64_be` | `fn(self, Int) -> Result[Int, Str]` | Decode 8-byte little/big-endian signed at offset |
-| `set_i16_le` / `set_i16_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 2-byte signed at offset (bounds vs `len`) |
-| `set_u16_le` / `set_u16_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 2-byte unsigned at offset (bounds vs `len`) |
-| `set_i32_le` / `set_i32_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 4-byte signed at offset (bounds vs `len`) |
-| `set_u32_le` / `set_u32_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 4-byte unsigned at offset (bounds vs `len`) |
+| `read_u64_le` / `read_u64_be` | `fn(self, Int) -> Result[U64, Str]` | Decode 8-byte little/big-endian unsigned at offset |
+| `set_i16_le` / `set_i16_be` | `fn(mut self, Int, I16) -> Result[(), Str]` | Write 2-byte signed at offset (bounds vs `len`) |
+| `set_u16_le` / `set_u16_be` | `fn(mut self, Int, U16) -> Result[(), Str]` | Write 2-byte unsigned at offset (bounds vs `len`) |
+| `set_i32_le` / `set_i32_be` | `fn(mut self, Int, I32) -> Result[(), Str]` | Write 4-byte signed at offset (bounds vs `len`) |
+| `set_u32_le` / `set_u32_be` | `fn(mut self, Int, U32) -> Result[(), Str]` | Write 4-byte unsigned at offset (bounds vs `len`) |
 | `set_i64_le` / `set_i64_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 8-byte signed at offset (bounds vs `len`) |
-| `set_u64_le` / `set_u64_be` | `fn(mut self, Int, Int) -> Result[(), Str]` | Write 8-byte unsigned at offset (bounds vs `len`) |
+| `set_u64_le` / `set_u64_be` | `fn(mut self, Int, U64) -> Result[(), Str]` | Write 8-byte unsigned at offset (bounds vs `len`) |
 | `set` | `fn(mut self, Int, Int)` | Write the low 8 bits of the value at index; panics when the index is not in `[0, len)` |
 | `push` | `fn(mut self, Int)` | Append the low 8 bits of the value as one byte; *grows* |
-| `write_u16_le` / `write_u16_be` | `fn(mut self, Int)` | Append 2-byte little/big-endian unsigned; *grows* |
-| `write_u32_le` / `write_u32_be` | `fn(mut self, Int)` | Append 4-byte little/big-endian unsigned; *grows* |
-| `write_i32_le` / `write_i32_be` | `fn(mut self, Int)` | Append 4-byte little/big-endian signed; *grows* |
+| `write_i16_le` / `write_i16_be` | `fn(mut self, I16)` | Append 2-byte little/big-endian signed; *grows* |
+| `write_u16_le` / `write_u16_be` | `fn(mut self, U16)` | Append 2-byte little/big-endian unsigned; *grows* |
+| `write_i32_le` / `write_i32_be` | `fn(mut self, I32)` | Append 4-byte little/big-endian signed; *grows* |
+| `write_u32_le` / `write_u32_be` | `fn(mut self, U32)` | Append 4-byte little/big-endian unsigned; *grows* |
 | `write_i64_le` / `write_i64_be` | `fn(mut self, Int)` | Append 8-byte little/big-endian signed; *grows* |
+| `write_u64_le` / `write_u64_be` | `fn(mut self, U64)` | Append 8-byte little/big-endian unsigned; *grows* |
 | `with_ptr` | `fn[R](self, fn(Ptr[U8]) -> R ! _) -> R ! _` | Read-only closure-scoped FFI pin, legal only inside an FFI region (§9.1.1); C must not write through the pointer; forwards the closure's effect row (see §9.1.3) |
 | `with_mut_ptr` | `fn[R](mut self, fn(Ptr[U8]) -> R ! _) -> R ! _` | Closure-scoped FFI pin that C may write through, legal only inside an FFI region (§9.1.1); forwards the closure's effect row (see §9.1.3) |
 
 The `set_*_le/be(off, v)` family is the symmetric counterpart of the existing `read_*_le/be(off)` family: it writes at a given offset, requires `off + width <= len` (returns `Err` otherwise — does not grow), and complements the append-only `write_*_le/be(v)` writers. `set_*` and `write_*` are deliberately distinct verbs: `set` writes at a known offset, `write` appends. (Panel decision: [`ffi-struct-construction`](../decisions/ffi-struct-construction.md), Q-α-bytes-offset-API.)
 
-**`Bytes` is a value.** `Bytes` is not a shared cell (§3.6 *Shared cells*). A write through one name never shows through another name. This holds for every copy: bind, pass, return, `clone()`, a struct field and a template hole. Every writer (`set`, `set_*`, `push`, `write_*` and `with_mut_ptr`) declares `mut self`, so a call to one needs a mutable root (§3.2.2 *Construction and Mutability*). A call on an immutable root is `error[E0610] MutationRequiresMut`.
+**The name gives the type.** In a `read_*`, `set_*` or `write_*` method, the value has the type that the name states: `u16` is `U16`, `i32` is `I32`, `u64` is `U64`, and `i64` is `Int`. An offset is always an `Int`. So a value that does not fit the width is a compile error, and `Err` from `read_*` or `set_*` has one meaning: the bytes at that offset are not all in the buffer.
 
-```blink
-fn header(len: Int) -> Result[Bytes, Str] {
+```blink pending
+fn put(n: Int) -> Result[(), Str] {
+    let mut b = Bytes.zeroed(8)
+    b.set_u16_be(0, 65535)?     // OK: the literal is a U16
+    b.set_u16_be(7, 1)?         // Err: offset 7 has only one byte left
+    b.write_u16_be(70000)       // error[IntLiteralOutOfRange]: 70000 does not fit in U16 (0 to 65535)
+    b.set_u64_be(0, -1)?        // error[IntLiteralOutOfRange]: -1 does not fit in U64
+    b.set_i64_be(0, -1)?        // OK: eight bytes of ff
+    b.write_u16_be(n)           // error[TypeError]: expects U16, got Int
+                                //   help: n.to_u16_checked()
+    Ok(())
+}
+```
+
+A length is usually an `Int`. Convert it where it enters or leaves the buffer:
+
+```blink pending
+// A 2-byte version, a 2-byte length, then the body.
+fn frame(body: Bytes) -> Result[Bytes, Str] {
+    let len = body.len().to_u16_checked().map_err(fn(e) { e.message })?   // Err above 65535
     let mut b = Bytes.zeroed(4)
     b.set_u16_be(0, 1)?
     b.set_u16_be(2, len)?
-    Ok(b)
+    Ok(b.concat(body))
 }
 
+fn body_of(b: Bytes) -> Result[Bytes, Str] {
+    let len = b.read_u16_be(2)?.to_int()    // U16 widened to Int, because slice takes Int
+    Ok(b.slice(4, 4 + len))
+}
+```
+
+If the length comes from outside the program, do not write `.to_u16_checked().unwrap()`: a long length then stops the program.
+
+**Laws.** `X` stands for a width and byte order, such as `u16_be`:
+
+- **Round trip.** After `b.set_X(i, v)` gives `Ok`, `b.read_X(i)` is `Ok(v)`, for every `v` of the value type. After `b.write_X(v)`, `b.read_X(n)` is `Ok(v)`, where `n` is the `len` before the write.
+- **Signed and unsigned.** `b.read_i64_be(i)` is `b.read_u64_be(i)` with `Int.from_bits` applied to the value (§3.2.3 *Bit patterns*). The same holds for `i32` with `I32.from_bits`, for `i16` with `I16.from_bits`, and for `_le`.
+
+```blink pending
+fn main() {
+    let mut b = Bytes.new()
+    b.write_i16_be(-2)
+    io.println(b.to_hex())                          // fffe
+    io.println("{b.read_i16_be(0).unwrap()}")       // -2
+    io.println("{b.read_u16_be(0).unwrap()}")       // 65534: the same bytes, read as unsigned
+    io.println("{b.read_u16_le(0).unwrap()}")       // 65279: the other byte order
+}
+```
+
+A did-you-mean help never offers a method that differs from the written name only in sign, width or byte order. Such a method compiles and gives a different number:
+
+```blink
+fn first(b: Bytes) -> Result[Int, Str] {
+    b.read_i8_be(0)     // error[UnresolvedMethod]: no `did you mean .read_i16_be`, which reads two bytes
+}
+```
+
+(Panel vote: 4-2, Web and Minimalism dissented: only the `u64` methods use a sized type, and the others keep `Int`. See [integer bit patterns rationale](../decisions/integer-bit-patterns.md).)
+
+**`Bytes` is a value.** `Bytes` is not a shared cell (§3.6 *Shared cells*). A write through one name never shows through another name. This holds for every copy: bind, pass, return, `clone()`, a struct field and a template hole. Every writer (`set`, `set_*`, `push`, `write_*` and `with_mut_ptr`) declares `mut self`, so a call to one needs a mutable root (§3.2.2 *Construction and Mutability*). A call on an immutable root is `error[E0610] MutationRequiresMut`.
+
+```blink
 fn main() ! IO {
     let a = Bytes.zeroed(2)
     let mut b = a
@@ -2099,6 +2158,73 @@ let e: U8 = 2
 let f = e.pow(8)             // RUNTIME PANIC: U8 overflow (256 > 255)
 let g = e.pow(7)             // 128
 ```
+
+**Bit patterns:**
+
+Each signed integer type has a pair of methods that keep the bits and change the type to the unsigned type of the same width, and back. They need no import.
+
+| Type | `to_bits` | `from_bits` (static) |
+|------|-----------|----------------------|
+| `Int` | `fn(self) -> U64` | `fn(U64) -> Int` |
+| `I32` | `fn(self) -> U32` | `fn(U32) -> I32` |
+| `I16` | `fn(self) -> U16` | `fn(U16) -> I16` |
+| `I8` | `fn(self) -> U8` | `fn(U8) -> I8` |
+
+Both are total: they never fail and never panic. The unsigned types have neither, because an unsigned value is already its bit pattern. `Float` and `F32` have the same pair (§3.6 *Built-in Float Methods*).
+
+```blink pending
+fn main() {
+    let u = (-1).to_bits()                      // U64: 18446744073709551615
+    assert(u == 0xFFFF_FFFF_FFFF_FFFF)
+    assert(Int.from_bits(u) == -1)
+    assert(u.to_int_checked().is_err())         // the value does not fit in Int
+    assert((5).to_bits() == 5)                  // zero and above: the same number
+
+    let i: I32 = -1
+    assert(i.to_bits() == 0xFFFF_FFFF)          // U32: 32 bits set
+    assert(i.to_int().to_bits() == u)           // U64: widened first, so 64 bits set
+}
+```
+
+```blink
+fn f(u: U64) {
+    let c = u.to_bits()     // error[UnresolvedMethod]: a U64 is already its bit pattern
+}
+```
+
+`to_bits` is not a conversion and has no `From` impl. To convert the value, use the checked method, such as `u.to_int_checked()` (§3c.3).
+
+**Laws.** For every `x: Int` and `u: U64` (and the same for the other three pairs):
+
+- **Round trip.** `Int.from_bits(x.to_bits()) == x`, and `Int.from_bits(u).to_bits() == u`.
+- **Same bits, same result.** `to_bits` gives the same answer before or after `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `&`, `|`, `^`, `~` and `<<`. For example, `x.wrapping_add(y).to_bits() == x.to_bits().wrapping_add(y.to_bits())`.
+- **Different number, different result.** That is not true of `>>`, `<`, `/` and `%`, which read the sign. `-1 >> 1` is `-1`, but `(-1).to_bits() >> 1` is `9223372036854775807`. `-1 < 0` is `true`, but no `U64` is below 0.
+
+**Low bits.** No method drops bits to make a value fit. Mask the value, then convert it. The mask makes the `unwrap` safe:
+
+```blink pending
+fn main() {
+    let n = 300
+    let low = (n & 0xFF).to_u8_checked().unwrap()   // U8: 44
+    let bad = n.to_u8_checked()                     // Err: 300 does not fit in U8
+}
+```
+
+**Hash and cipher words.** Hold them as `U32` or `U64`, not as `Int`. On an unsigned type `>>` shifts in zeros, and `wrapping_add` adds modulo 2^32 or 2^64. The `Bytes` methods read and write these types, so the code needs no conversion:
+
+```blink pending
+fn rotr(x: U64, n: U32) -> U64 { (x >> n) | (x << (64 - n)) }
+
+fn mix(block: Bytes, off: Int) -> Result[Bytes, Str] {
+    let x = block.read_u64_be(off)?                 // U64
+    let s = rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
+    let mut out = Bytes.new()
+    out.write_u64_be(x.wrapping_add(s))
+    Ok(out)
+}
+```
+
+(Panel vote: 6-0. See [integer bit patterns rationale](../decisions/integer-bit-patterns.md).)
 
 **Literal syntax:**
 
@@ -7168,7 +7294,7 @@ fn clamp(x: Float, lo: Float, hi: Float) -> Float {
 
 A NaN is neither finite nor infinite. `0.0`, `-0.0` and every subnormal value are finite.
 
-`from_bits` is total: every bit pattern is a value, so it returns `Float` (`F32`), not an `Option`. `to_bits` is not a conversion and has no `From` impl (§3c.3 *The `to_` rule for scalars*). A bitwise operator on a `Float` is a type error (§3.2.3 *Sized Integer Types*); its help names `to_bits()`.
+`from_bits` is total: every bit pattern is a value, so it returns `Float` (`F32`), not an `Option`. `to_bits` is not a conversion and has no `From` impl (§3c.3 *The `to_` rule for scalars*). The signed integer types have the same pair (§3.2.3 *Bit patterns*). A bitwise operator on a `Float` is a type error (§3.2.3 *Sized Integer Types*); its help names `to_bits()`.
 
 **Laws.** For every `b: U64` and all `x`, `y` of type `Float` (and the same for `F32` over `U32`):
 

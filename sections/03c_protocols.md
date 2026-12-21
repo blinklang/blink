@@ -598,7 +598,7 @@ fn load_user(id: Int) -> Result[User, AppError] ! DB {
 
 Numeric types support both named conversion methods (for discoverability) and From/TryFrom impls (for generic programming). Named methods are sugar over the trait impls — one source of truth.
 
-**The `to_` rule for scalars.** On the built-in scalar types (`Int`, `Float`, `F32`, `Bool`, `Char` and the sized integers), every `to_` conversion method is sugar over a `From` or `TryFrom` impl. `.to_X()` stands for `From` and returns `X`. `.to_X_checked()` stands for `TryFrom` and returns `Result[X, ConversionError]`. A scalar has no `to_` method without such an impl. The rule covers a method `to_X` or `to_X_checked` where `X` names a type (`to_int`, `to_u64`). A `to_` method whose suffix names no type, such as `Float.to_bits` or `Char.to_digit`, is not a conversion and has no `From` impl behind it. Rendering a scalar as text is not a conversion: it goes through `Display` (`x.display()` or `"{x}"`, §3.6 *Display Format Protocol*), not through a `to_str` method.
+**The `to_` rule for scalars.** On the built-in scalar types (`Int`, `Float`, `F32`, `Bool`, `Char` and the sized integers), every `to_` conversion method is sugar over a `From` or `TryFrom` impl. `.to_X()` stands for `From` and returns `X`. `.to_X_checked()` stands for `TryFrom` and returns `Result[X, ConversionError]`. A scalar has no `to_` method without such an impl. The rule covers a method `to_X` or `to_X_checked` where `X` names a type (`to_int`, `to_u64`). A `to_` method whose suffix names no type, such as `Float.to_bits`, `Int.to_bits` or `Char.to_digit`, is not a conversion and has no `From` impl behind it. Rendering a scalar as text is not a conversion: it goes through `Display` (`x.display()` or `"{x}"`, §3.6 *Display Format Protocol*), not through a `to_str` method.
 
 #### Widening Conversions (Infallible — `From`)
 
@@ -695,6 +695,23 @@ let c: F32 = 2.5            // OK: the literal is F32
 
 A literal rounds one time, and a run-time conversion of the same decimal rounds two times. For a small number of decimals the two `F32` values are one unit in the last place apart (§3.2 *Float literal value*).
 
+**Integers with no `From` impl.** `U64` to `Int`, and `Int` to an unsigned type, have only the checked methods in the table above. The unchecked name is an error. Between `Int` and `U64` the author can want the value or the bits (§3.2.3 *Bit patterns*). So the help lists both, the value first, and neither fix is machine-applicable:
+
+```blink pending
+fn f(u: U64, n: Int) {
+    let a = u.to_int()      // error[UnresolvedMethod]: U64 has no method to_int
+                            //   help: u.to_int_checked() keeps the value, and is Err above Int max
+                            //   help: Int.from_bits(u) keeps the bits, and a large value becomes negative
+    let b = n.to_u64()      // error[UnresolvedMethod]: Int has no method to_u64
+                            //   help: n.to_u64_checked() keeps the value, and is Err below 0
+                            //   help: n.to_bits() keeps the bits
+    let c = n.to_u32()      // error[UnresolvedMethod]: Int has no method to_u32
+                            //   help: n.to_u32_checked()
+    let d = n.to_u8()       // error[UnresolvedMethod]: Int has no method to_u8
+                            //   help: n.to_u8_checked()
+}
+```
+
 **Why both methods and trait impls.** Named methods (`.to_float()`, `.to_int_checked()`) are discoverable via LSP autocomplete — type `my_int.to_` and see available conversions. From/TryFrom impls enable generic conversion-bounded functions. Different use cases: methods for explicit call sites, traits for generic programming. (Vote: 4-1, AI/ML dissented wanting traits only.)
 
 #### No Mixed-Type Arithmetic
@@ -711,6 +728,31 @@ let z = x.to_float() + y   // OK
 ```
 
 This is unchanged from §2.19 and §3.6 — stated here for completeness.
+
+**The help names the conversion.** When a sized integer meets an `Int`, as an operand or as an argument, the `TypeError` names the method that converts it. It is `.to_int()` where that widening exists, and the checked method where the value may not fit. `U64` and `Int` have no widening in either direction, so the help is the pair of lines from *Narrowing Conversions*:
+
+```blink
+fn takes_int(n: Int) {}
+fn takes_u16(n: U16) {}
+fn takes_u64(n: U64) {}
+
+fn g(n: Int, small: U16, big: U64) {
+    let a = n + small       // error[TypeError]: Int + U16
+                            //   help: small.to_int()
+    takes_int(small)        // error[TypeError]: expects Int, got U16
+                            //   help: small.to_int()
+    takes_u16(n)            // error[TypeError]: expects U16, got Int
+                            //   help: n.to_u16_checked()
+    takes_int(big)          // error[TypeError]: expects Int, got U64
+                            //   help: big.to_int_checked() keeps the value
+                            //   help: Int.from_bits(big) keeps the bits
+    takes_u64(n)            // error[TypeError]: expects U64, got Int
+                            //   help: n.to_u64_checked() keeps the value
+                            //   help: n.to_bits() keeps the bits
+}
+```
+
+(Panel vote: 6-0. See [integer bit patterns rationale](../decisions/integer-bit-patterns.md).)
 
 #### Char Conversions
 
