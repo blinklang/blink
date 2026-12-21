@@ -1451,7 +1451,8 @@ BLINK_RT_FN blink_template* blink_template_push_str(blink_template* t, const cha
     return t;
 }
 BLINK_RT_FN blink_list* blink_template_parts(const blink_template* t) {
-    return t->parts;
+    /* A List is a shared cell: a copy keeps a caller from changing the literal parts. */
+    return blink_list_slice(t->parts, 0, t->parts->len);
 }
 BLINK_RT_FN int64_t blink_template_count(const blink_template* t) {
     return t->count;
