@@ -1,0 +1,99 @@
+import compiler.{GraphNativeDep}
+import diagnostics.{is_plain_lib_name}
+
+// native_link.bl — the link flags of the [native-dependencies] entries (§9.1.2)
+//
+// The functions here are pure: the host's pkg-config output comes in as an argument, so the
+// order, the dedupe and the group of the link line can be tested with no linker and no tool.
+
+// The names an entry links: `libs` in order, or the key when it gives none.
+pub fn link_names(e: GraphNativeDep) -> List[Str] {
+    if e.libs.len() == 0 { [e.key] } else { e.libs }
+}
+
+// The flags of one entry. `pkg_flags` is the output of the host pkg-config for the entry's
+// package; a cross build never reads it.
+pub fn entry_flags(e: GraphNativeDep, cross: Bool, pkg_flags: Str) -> List[Str] {
+    if e.dep_type == "vendored" { return [] }
+    let mut out: List[Str] = []
+    if e.dep_type == "pkg-config" && !cross {
+        for tok in pkg_flags.split(" ") {
+            if tok != "" { out.push(tok) }
+        }
+        return out
+    }
+    let static_archive = cross && e.dep_type == "pkg-config" && e.link != "dynamic"
+    if cross && e.dep_type == "system" && e.link != "dynamic" { return [] }
+    for name in link_names(e) {
+        // A name that is not one word never reaches the shell; the front end reports it.
+        if !is_plain_lib_name(name) { continue }
+        out.push(if static_archive { "-l:lib{name}.a" } else { "-l{name}" })
+    }
+    out
+}
+
+// The entries a build links: each root entry, in manifest order, and then each package entry
+// that an `@ffi` of the program names.
+pub fn linked_entries(natives: List[GraphNativeDep], ffi_libs: List[Str]) -> List[GraphNativeDep] {
+    let mut out: List[GraphNativeDep] = []
+    for e in natives {
+        if e.pkg == "" { out.push(e) }
+    }
+    for e in natives {
+        if e.pkg != "" && ffi_libs.contains(e.key) { out.push(e) }
+    }
+    out
+}
+
+// Keeps the last copy of each `-l` flag, so a library comes after each library that uses it.
+// Every other token keeps its place.
+pub fn dedupe_keep_last(tokens: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < tokens.len() {
+        let tok = tokens.get(i).unwrap()
+        let mut later = false
+        if tok.starts_with("-l") {
+            let mut j = i + 1
+            while j < tokens.len() {
+                if tokens.get(j).unwrap() == tok { later = true }
+                j = j + 1
+            }
+        }
+        if !later { out.push(tok) }
+        i = i + 1
+    }
+    out
+}
+
+// The tokens of every linked entry, deduped. `pkg_outputs` maps the key of a host pkg-config
+// entry to what pkg-config printed.
+pub fn native_flag_tokens(natives: List[GraphNativeDep], ffi_libs: List[Str], cross: Bool, pkg_outputs: Map[Str, Str]) -> List[Str] {
+    let mut all: List[Str] = []
+    for e in linked_entries(natives, ffi_libs) {
+        for tok in entry_flags(e, cross, pkg_outputs.get(e.key) ?? "") {
+            all.push(tok)
+        }
+    }
+    dedupe_keep_last(all)
+}
+
+// A target that links ELF: the others (Mach-O, COFF, WebAssembly) have no --start-group.
+pub fn is_elf_target(target: Str) -> Bool {
+    for other in ["macos", "darwin", "ios", "tvos", "watchos", "windows", "mingw", "wasm", "wasi", "uefi"] {
+        if target.contains(other) { return false }
+    }
+    true
+}
+
+// The link line of the tokens. On an ELF link the whole native span sits in one group, so a
+// cycle between libraries resolves whatever the order, and the tokens keep their positions:
+// a pkg-config flag such as -Wl,-Bstatic governs the -l flag after it.
+pub fn link_line(tokens: List[Str], elf: Bool) -> Str {
+    let mut has_lib = false
+    for tok in tokens {
+        if tok.starts_with("-l") { has_lib = true }
+    }
+    if !has_lib || !elf { return tokens.join(" ") }
+    "-Wl,--start-group {tokens.join(" ")} -Wl,--end-group"
+}

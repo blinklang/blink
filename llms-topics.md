@@ -250,10 +250,13 @@ Scaffolds `vendor/<name>.c`, `vendor/<name>.h`, and `src/<name>.bl` with an unau
 ```toml
 [native-dependencies]
 mylib = { type = "vendored", path = "vendor/mylib.c" }
-libcurl = { type = "system" }
+curl = { type = "system" }
+z = { type = "pkg-config", pkg-config = "zlib", libs = ["z"] }
 ```
 
-A `vendored` entry compiles the named C file into the program; a `system` entry links the shared library the system has. The stdlib vendors no C library: a package that needs one, such as `blinklang/sqlite`, declares it in its own `blink.toml`.
+The key is the name `@ffi("<key>", ...)` uses. `libs` lists the link names, in link order; it defaults to the key, and a name has no `lib` prefix (`E0844`). A `vendored` entry compiles the named C file into the program. A `system` entry links `-l<name>` for each name and never runs `pkg-config`. A `pkg-config` entry links what `pkg-config --libs <package>` prints on the host (`E0845` when `pkg-config` is missing, `E0846` when the lookup fails). Every entry of the root manifest links.
+
+A cross build (`--target`) links no `system` entry unless it says `link = "dynamic"`, and a `pkg-config` entry needs `libs`: it links the static `lib<name>.a` of each name (`E0821`). The stdlib vendors no C library: a package that needs one, such as `blinklang/sqlite`, declares it in its own `blink.toml`.
 
 ## blink audit (ffi)
 

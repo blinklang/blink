@@ -1,0 +1,251 @@
+// Native dependency keys, `libs` and link names (§9.1.2): the link names of an entry, the flags
+// that each `type` gives on a host and a cross build, the order and dedupe of the link line,
+// and E0820, E0821, E0844, E0845 and E0846.
+import std.process.{ProcessResult}
+import compiler.{GraphNativeDep}
+import native_link.{link_names, entry_flags, linked_entries, native_flag_tokens, dedupe_keep_last, link_line, is_elf_target}
+import compile_test_helpers.{scratch_root}
+import pkg.manifest.{manifest_load, manifest_native_dep_libs, manifest_native_dep_pkg_config}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn dep(pkg: Str, key: Str, dep_type: Str, pkg_config: Str, libs: List[Str], link: Str) -> GraphNativeDep {
+    GraphNativeDep { pkg: pkg, dir: "", key: key, dep_type: dep_type, path: "", link: link, headers: [], pkg_config: pkg_config, libs: libs }
+}
+
+fn no_pkg_output() -> Map[Str, Str] {
+    Map()
+}
+
+test "the link names of an entry are its libs, or its key when libs is empty" {
+    assert_eq(link_names(dep("", "sodium", "system", "", [], "")), ["sodium"])
+    assert_eq(link_names(dep("", "openssl", "pkg-config", "openssl", ["ssl", "crypto"], "")), ["ssl", "crypto"])
+}
+
+test "a host system entry links -l for each link name and never reads pkg-config output" {
+    assert_eq(entry_flags(dep("", "sodium", "system", "", [], ""), false, ""), ["-lsodium"])
+    assert_eq(entry_flags(dep("", "ssl", "system", "", ["ssl", "crypto"], ""), false, "-lother"), ["-lssl", "-lcrypto"])
+}
+
+test "a host pkg-config entry links the pkg-config output and never the key" {
+    let e = dep("", "openssl", "pkg-config", "openssl", [], "")
+    assert_eq(entry_flags(e, false, "-L/opt/ssl/lib -lssl -lcrypto"), ["-L/opt/ssl/lib", "-lssl", "-lcrypto"])
+}
+
+test "a vendored entry gives no flag on a host and on a cross build" {
+    let e = dep("", "frob", "vendored", "", [], "")
+    assert_eq(entry_flags(e, false, "").len(), 0)
+    assert_eq(entry_flags(e, true, "").len(), 0)
+}
+
+test "a cross pkg-config entry links static lib<name>.a for each name in libs and a dynamic one links -l" {
+    let e = dep("", "openssl", "pkg-config", "openssl", ["ssl", "crypto"], "")
+    assert_eq(entry_flags(e, true, ""), ["-l:libssl.a", "-l:libcrypto.a"])
+    let d = dep("", "openssl", "pkg-config", "openssl", ["ssl", "crypto"], "dynamic")
+    assert_eq(entry_flags(d, true, ""), ["-lssl", "-lcrypto"])
+}
+
+test "a cross system entry with link dynamic links -l for each link name" {
+    assert_eq(entry_flags(dep("", "sodium", "system", "", [], "dynamic"), true, ""), ["-lsodium"])
+}
+
+test "the dedupe keeps the last copy of a -l flag and the order of every other flag" {
+    assert_eq(dedupe_keep_last(["-lcrypto", "-lssl", "-lcrypto", "-pthread", "-L/a", "-lm", "-pthread"]), ["-lssl", "-lcrypto", "-pthread", "-L/a", "-lm", "-pthread"])
+}
+
+test "every root entry links, in manifest order, and a package entry links only when an @ffi names it" {
+    let natives = [
+        dep("", "a", "system", "", [], ""),
+        dep("", "b", "vendored", "", [], ""),
+        dep("", "c", "system", "", [], ""),
+        dep("pk", "d", "system", "", [], ""),
+        dep("pk", "e", "system", "", [], ""),
+    ]
+    let keys = linked_entries(natives, ["e"]).map(fn(x) { x.key })
+    assert_eq(keys, ["a", "b", "c", "e"])
+    let none = linked_entries(natives, []).map(fn(x) { x.key })
+    assert_eq(none, ["a", "b", "c"])
+}
+
+test "the tokens of the entries keep the manifest order and the order of libs, and the last duplicate wins" {
+    let natives = [
+        dep("", "ssl", "system", "", ["ssl", "crypto"], ""),
+        dep("", "curl", "system", "", ["curl", "ssl", "crypto"], ""),
+    ]
+    assert_eq(native_flag_tokens(natives, [], false, no_pkg_output()), ["-lcurl", "-lssl", "-lcrypto"])
+}
+
+test "the link line puts the whole native span in one group on an ELF link and none on another" {
+    assert_eq(link_line(["-pthread", "-lssl", "-lcrypto"], true), "-Wl,--start-group -pthread -lssl -lcrypto -Wl,--end-group")
+    assert_eq(link_line(["-pthread", "-lssl", "-lcrypto"], false), "-pthread -lssl -lcrypto")
+    assert_eq(link_line([], true), "")
+    assert_eq(link_line(["-pthread"], true), "-pthread")
+}
+
+test "the link line keeps the position of a flag that a later -l depends on" {
+    assert_eq(link_line(["-Wl,-Bstatic", "-lfoo", "-Wl,-Bdynamic", "-lbar"], true), "-Wl,--start-group -Wl,-Bstatic -lfoo -Wl,-Bdynamic -lbar -Wl,--end-group")
+    assert_eq(link_line(["-Wl,-Bstatic", "-lfoo", "-Wl,-Bdynamic"], false), "-Wl,-Bstatic -lfoo -Wl,-Bdynamic")
+}
+
+test "a target is ELF unless it names macOS, iOS, Windows or WebAssembly" {
+    assert(is_elf_target("x86_64-linux-gnu"))
+    assert(is_elf_target("aarch64-linux-musl"))
+    assert(!is_elf_target("aarch64-macos"))
+    assert(!is_elf_target("x86_64-windows-gnu"))
+    assert(!is_elf_target("wasm32-wasi"))
+}
+
+// ── end to end: a fake pkg-config on PATH, no network, no system library ──
+
+type Run {
+    text: Str
+    json: Str
+    ok: Bool
+    calls: Str
+}
+
+// A project dir with `manifest` and `main_src`, and a fake pkg-config that logs each call and
+// prints `pkg_out` (and exits 1 when `pkg_fail`). `blink <verb> src/main.bl [extra]` runs
+// with the fake first on PATH.
+fn run_in(verb: Str, extra: Str, manifest: Str, main_src: Str, pkg_out: Str, pkg_fail: Bool) -> Run ! FS.Write, Process.Spawn, Env.Read {
+    let dir = sh("mktemp -d {scratch_root()}/nativelibs.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src {dir}/bin")
+    let body = if pkg_fail { "exit 1" } else { "echo '{pkg_out}'" }
+    let tool = "#!/bin/sh\necho \"$@\" >> {dir}/pkg_calls\n{body}\n"
+    fs.write("{dir}/bin/pkg-config", tool).unwrap()
+    let _ = sh("chmod +x {dir}/bin/pkg-config")
+    fs.write("{dir}/blink.toml", manifest).unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/main.bl", main_src).unwrap()
+    let tail = if verb == "build" { " -o {dir}/out" } else { "" }
+    let j = sh("B=$(pwd)/build/blink; cd {dir} && PATH={dir}/bin:$PATH timeout 120 $B {verb} src/main.bl{tail} {extra} --json 2>&1; true")
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && PATH={dir}/bin:$PATH timeout 120 $B {verb} src/main.bl{tail} {extra} 2>&1")
+    let calls = sh("cat {dir}/pkg_calls 2>/dev/null; true").out
+    let _ = sh("rm -rf {dir}")
+    Run { text: "{r.out}{r.err_out}", json: j.out, ok: r.success(), calls: calls }
+}
+
+fn manifest_with(entry: Str) -> Str {
+    "[package]\nname = \"nl\"\nversion = \"0.1.0\"\n\n[native-dependencies]\n{entry}\n"
+}
+
+fn uses(lib: Str) -> Str {
+    "@ffi(\"{lib}\", \"nl_init\")\nfn nl_init() -> Int ! ()\n\nfn main() \{\n    io.println(\"\{nl_init()}\")\n}\n"
+}
+
+let HELLO = "fn main() \{\n    io.println(\"hi\")\n}\n"
+
+test "a system entry never runs pkg-config and its link flag is -l<key>" {
+    let r = run_in("build", "", manifest_with("nlnosuch = \{ type = \"system\" \}"), uses("nlnosuch"), "-lpkgout", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("-lnlnosuch") || r.text.contains("nlnosuch"), "got: {r.text}")
+    assert_eq(r.calls, "")
+}
+
+test "a host pkg-config entry links what pkg-config prints for its package and never the key" {
+    let m = manifest_with("nlkey = \{ type = \"pkg-config\", pkg-config = \"nlpackage\" \}")
+    let r = run_in("build", "", m, uses("nlkey"), "-lnlfromtool", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("nlfromtool"), "got: {r.text}")
+    assert(!r.text.contains("-lnlkey"), "the key is not a link name, got: {r.text}")
+    assert(r.calls.contains("--libs nlpackage"), "got calls: {r.calls}")
+}
+
+test "a failed pkg-config lookup is E0846 at the entry and the key is not a fallback" {
+    let m = manifest_with("nlkey = \{ type = \"pkg-config\", pkg-config = \"nlpackage\" \}")
+    let r = run_in("build", "", m, uses("nlkey"), "", true)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[PkgConfigLookupFailed]"), "got: {r.text}")
+    assert(r.text.contains("blink.toml:6:"), "got: {r.text}")
+    assert(r.text.contains("pkg-config has no package \"nlpackage\""), "got: {r.text}")
+    assert(r.json.contains("\"code\":\"E0846\""), "got: {r.json}")
+    assert(!r.text.contains("-lnlkey"), "got: {r.text}")
+}
+
+test "a pkg-config entry with no pkg-config field is E0845 and the help never suggests the key" {
+    let r = run_in("check", "", manifest_with("nlkey = \{ type = \"pkg-config\" \}"), uses("nlkey"), "", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[PkgConfigPackageMissing]"), "got: {r.text}")
+    assert(r.text.contains("blink.toml:6:"), "got: {r.text}")
+    assert(r.text.contains("pkg-config = \"<package>\""), "the help shows a full entry, got: {r.text}")
+    assert(!r.text.contains("pkg-config = \"nlkey\""), "got: {r.text}")
+    assert(r.json.contains("\"code\":\"E0845\""), "got: {r.json}")
+}
+
+test "a system key that starts with lib is E0844 with a rename fix across the manifest and every @ffi, and a libs fix" {
+    let r = run_in("check", "", manifest_with("libnlx = \{ type = \"system\" \}"), uses("libnlx"), "", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[NativeDepKeyLibPrefix]"), "got: {r.text}")
+    assert(r.text.contains("blink.toml:6:1"), "the span is the key, got: {r.text}")
+    assert(r.text.contains("-llibnlx"), "got: {r.text}")
+    assert(r.json.contains("\"code\":\"E0844\""), "got: {r.json}")
+    assert(r.json.contains("\"text\":\"nlx\""), "the rename edit, got: {r.json}")
+    assert(r.json.contains("\"text\":\"\\\"nlx\\\"\""), "the rename edit of the @ffi argument, got: {r.json}")
+    assert(r.json.contains("libs = [\\\"nlx\\\"]") || r.json.contains("libs = [\"nlx\"]"), "the libs fix, got: {r.json}")
+}
+
+test "a lib key with libs or a vendored lib key is not E0844" {
+    let a = run_in("check", "", manifest_with("libnlx = \{ type = \"system\", libs = [\"nlx\"] \}"), uses("libnlx"), "", false)
+    assert(!a.text.contains("NativeDepKeyLibPrefix"), "got: {a.text}")
+    let b = run_in("check", "", manifest_with("libnly = \{ path = \"vendor/nly.c\" \}"), HELLO, "", false)
+    assert(!b.text.contains("NativeDepKeyLibPrefix"), "got: {b.text}")
+}
+
+test "an @ffi that names a member of libs is E0820 and names the key that owns it" {
+    let m = manifest_with("openssl = \{ type = \"system\", libs = [\"ssl\", \"crypto\"] \}")
+    let r = run_in("check", "", m, uses("crypto"), "", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[MissingNativeDep]"), "got: {r.text}")
+    assert(r.text.contains("\"crypto\" is in the libs of key \"openssl\"; @ffi names the key"), "got: {r.text}")
+    assert(r.text.contains("replace \"crypto\" with \"openssl\""), "got: {r.text}")
+    assert(r.json.contains("\"text\":\"\\\"openssl\\\"\""), "got: {r.json}")
+}
+
+test "a cross build of a pkg-config entry with no libs is E0821 before the link, with or without link dynamic" {
+    for link in ["", ", link = \"dynamic\""] {
+        let m = manifest_with("nlkey = \{ type = \"pkg-config\", pkg-config = \"nlpackage\"{link} \}")
+        let r = run_in("build", "--target x86_64-linux-gnu", m, uses("nlkey"), "-lnlfromtool", false)
+        assert(!r.ok, "got: {r.text}")
+        assert(r.text.contains("error[NativeDepUnavailableCrossTarget]"), "got: {r.text}")
+        assert(r.text.contains("blink.toml:6:1"), "got: {r.text}")
+        assert(r.text.contains("libs = [\"<name>\", ...]"), "the help gives the libs line, got: {r.text}")
+        assert_eq(r.calls, "")
+    }
+}
+
+test "a cross build of a system entry with no link key is E0821" {
+    let r = run_in("build", "--target x86_64-linux-gnu", manifest_with("nlkey = \{ type = \"system\" \}"), uses("nlkey"), "", false)
+    assert(!r.ok, "got: {r.text}")
+    assert(r.text.contains("error[NativeDepUnavailableCrossTarget]"), "got: {r.text}")
+    assert(r.text.contains("blink.toml:6:1"), "got: {r.text}")
+}
+
+test "an entry that no @ffi names still links, as the manifest says" {
+    let r = run_in("build", "", manifest_with("nlunused = \{ type = \"system\" \}"), HELLO, "", false)
+    assert(!r.ok, "the link fails on -lnlunused, got: {r.text}")
+    assert(r.text.contains("nlunused"), "got: {r.text}")
+}
+
+test "the manifest reader keeps the libs of an entry in the order written, and its pkg-config package" {
+    let dir = "{scratch_root()}/nl_manifest_libs"
+    let _ = sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"nlm\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nssl = \{ type = \"pkg-config\", pkg-config = \"openssl\", libs = [\"ssl\", \"crypto\"] \}\nplain = \{ type = \"system\" \}\n").unwrap()
+    let rc = manifest_load("{dir}/blink.toml")
+    let libs = manifest_native_dep_libs("ssl")
+    let package = manifest_native_dep_pkg_config("ssl")
+    let none = manifest_native_dep_libs("plain")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(rc, 0)
+    assert_eq(libs, ["ssl", "crypto"])
+    assert_eq(package, "openssl")
+    assert_eq(none.len(), 0)
+}
+
+test "a runtime-library key is E0841 alone and never E0844" {
+    let r = run_in("check", "", manifest_with("libc = \{ type = \"system\" \}"), HELLO, "", false)
+    assert(r.text.contains("CompilerManagedNativeDep"), "got: {r.text}")
+    assert(!r.text.contains("NativeDepKeyLibPrefix"), "got: {r.text}")
+    assert(!r.json.contains("E0844"), "got: {r.json}")
+}

@@ -1,0 +1,150 @@
+import std.toml.{TomlDoc, TomlEntry, toml_parse_doc}
+import build_fs
+import diagnostics.{diag_register_source}
+
+// native_dep_toml.bl — where an entry of [native-dependencies] sits in blink.toml
+//
+// The manifest store keeps values, not places. A diagnostic about an entry needs the line and
+// column of its key or of one field, so this module scans the text of the manifest for them.
+
+pub type NativeToml {
+    file: Str
+    lines: List[Str]
+    doc: TomlDoc
+}
+
+// One place in the manifest: `col` to `end_col` on `line`.
+pub type NativeSite {
+    line: Int
+    col: Int
+    end_line: Int
+    end_col: Int
+}
+
+// The manifest at `path`, or None when it does not read. Registers its text as a source, so a
+// diagnostic can show the line.
+pub fn native_toml_of(path: Str) -> Option[NativeToml] ! State, FS.Read {
+    if path == "" || !build_fs.path_exists(path) { return None }
+    let text = build_fs.read_or_empty(path)
+    let file = if path.starts_with("./") { path.byte_slice(2, path.byte_len()) } else { path }
+    diag_register_source(file, text)
+    Some(NativeToml { file: file, lines: text.split("\n"), doc: toml_parse_doc(text) })
+}
+
+fn key_of(e: TomlEntry) -> Str {
+    if e.path.len() < 2 || e.path.get(0).unwrap().key != "native-dependencies" { return "" }
+    e.path.get(1).unwrap().key
+}
+
+// The header `[native-dependencies.<key>]` of the entry, or -1.
+fn header_of(t: NativeToml, key: Str) -> Int {
+    let mut i = 0
+    while i < t.doc.headers.len() {
+        let h = t.doc.headers.get(i).unwrap()
+        if h.path.len() == 2 && h.path.get(0).unwrap() == "native-dependencies" && h.path.get(1).unwrap() == key { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// The key of an entry: the key of an inline entry, the name in a header, or the first
+// segment of a dotted key.
+pub fn native_key_site(t: NativeToml, key: Str) -> Option[NativeSite] {
+    let h = header_of(t, key)
+    if h >= 0 {
+        let hs = t.doc.headers.get(h).unwrap().span
+        let hline = t.lines.get(hs.line - 1) ?? ""
+        let table = (hline.byte_index_of("native-dependencies", hs.col - 1) ?? (hs.col - 1)) + "native-dependencies".byte_len()
+        let at = hline.byte_index_of(key, table) ?? table
+        return Some(NativeSite { line: hs.line, col: at + 1, end_line: hs.line, end_col: at + 1 + key.byte_len() })
+    }
+    let mut found: Option[NativeSite] = None
+    for e in t.doc.entries {
+        if key_of(e) != key { continue }
+        if e.path.len() == 2 {
+            return Some(NativeSite { line: e.key_span.line, col: e.key_span.col, end_line: e.key_span.end_line, end_col: e.key_span.end_col })
+        }
+        if found.is_none() {
+            found = Some(NativeSite { line: e.key_span.line, col: e.key_span.col, end_line: e.key_span.line, end_col: e.key_span.col + key.byte_len() })
+        }
+    }
+    found
+}
+
+// The value of an inline entry, braces included. For an entry written under a header or with
+// dotted keys it is the key.
+pub fn native_entry_site(t: NativeToml, key: Str) -> Option[NativeSite] {
+    for e in t.doc.entries {
+        if key_of(e) == key && e.path.len() == 2 {
+            return Some(NativeSite { line: e.value_span.line, col: e.value_span.col, end_line: e.value_span.end_line, end_col: e.value_span.end_col })
+        }
+    }
+    native_key_site(t, key)
+}
+
+// The value of one field of an entry, such as the package string of `pkg-config`.
+pub fn native_field_site(t: NativeToml, key: Str, field: Str) -> Option[NativeSite] {
+    for e in t.doc.entries {
+        if key_of(e) == key && e.path.len() == 3 && e.path.get(2).unwrap().key == field {
+            return Some(NativeSite { line: e.value_span.line, col: e.value_span.col, end_line: e.value_span.end_line, end_col: e.value_span.end_col })
+        }
+    }
+    None
+}
+
+// Whether the entry is an inline table.
+pub fn native_entry_inline(t: NativeToml, key: Str) -> Bool {
+    for e in t.doc.entries {
+        if key_of(e) == key && e.path.len() == 2 { return true }
+    }
+    false
+}
+
+// Where a new field goes: before the `}` of an inline entry, after the last non-space byte of
+// the table; for an entry with a header or dotted keys, the start of the line after it.
+pub type FieldInsert {
+    line: Int
+    col: Int
+    text: Str
+}
+
+pub fn native_field_insert(t: NativeToml, key: Str, field_text: Str) -> Option[FieldInsert] {
+    if native_entry_inline(t, key) {
+        let v = native_entry_site(t, key).unwrap()
+        let text = t.lines.get(v.end_line - 1) ?? ""
+        let mut at = v.end_col - 2
+        while at > 0 && (text.byte_at(at - 1).to_int() == 32) { at = at - 1 }
+        return Some(FieldInsert { line: v.end_line, col: at + 1, text: ", {field_text}" })
+    }
+    let h = header_of(t, key)
+    if h >= 0 {
+        let hs = t.doc.headers.get(h).unwrap().span
+        return Some(FieldInsert { line: hs.line + 1, col: 1, text: "{field_text}\n" })
+    }
+    let mut last = 0
+    for e in t.doc.entries {
+        if key_of(e) == key && e.value_span.end_line > last { last = e.value_span.end_line }
+    }
+    if last == 0 { return None }
+    Some(FieldInsert { line: last + 1, col: 1, text: "{key}.{field_text}\n" })
+}
+
+// Every place that spells the key: the key of an inline entry, the name in a header, or the
+// first segment of each dotted key. A rename edits all of them.
+pub fn native_key_sites(t: NativeToml, key: Str) -> List[NativeSite] {
+    let mut out: List[NativeSite] = []
+    if header_of(t, key) >= 0 || native_entry_inline(t, key) {
+        match native_key_site(t, key) {
+            Some(s) => out.push(s)
+            None => {}
+        }
+        return out
+    }
+    let mut seen: Map[Int, Bool] = Map()
+    for e in t.doc.entries {
+        if key_of(e) != key || seen.contains(e.key_span.line) { continue }
+        seen.insert(e.key_span.line, true)
+        out.push(NativeSite { line: e.key_span.line, col: e.key_span.col, end_line: e.key_span.line, end_col: e.key_span.col + key.byte_len() })
+    }
+    out
+}

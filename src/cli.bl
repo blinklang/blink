@@ -60,6 +60,8 @@ import ir.{ir_track_sources, ir_sources_read}
 import build_compiler_archive.{build_compiler_archive, compiler_archive_env, compiler_archive_link_args, compiler_archive_of_unit, compiler_archive_skip_keys}
 import build_stdlib.{build_stdlib_archive, build_stdlib_archive_in, list_stdlib_module_keys, resolve_runtime_h, stdlib_rebuild_forced, std_kept_of}
 import build_fs
+import native_link.{linked_entries, native_flag_tokens, link_line, is_elf_target}
+import native_dep_toml.{NativeToml, native_toml_of, native_key_site, native_field_site}
 import build_objcache
 import emit_record
 import std_cache_key.{archive_compiler_path, sha256_of_file_first, sorted_strs}
@@ -90,7 +92,7 @@ import diagnostics.{
     diag_count, diag_warn_count, diag_ice_count, diag_flush, diag_mark_flushed, diag_reset, diag_entry_count,
     diag_source_file, diag_file_for_node, diag_error_no_loc, diag_ice, diag_ice_at, diag_format, diag_explain, diag_set_abort_status_line,
     embedded_inner_key, diag_entry_text, diag_normalize_path, diag_usage_error_text, diag_register_source, json_escape,
-    MISSING_NATIVE_DEP, NATIVE_DEP_UNAVAILABLE_CROSS, is_runtime_lib, is_plain_lib_name, INCOMPATIBLE_STDLIB_ARCHIVE,
+    MISSING_NATIVE_DEP, NATIVE_DEP_UNAVAILABLE_CROSS, PKG_CONFIG_LOOKUP_FAILED, diag_error_in_file_label_notes, diag_error_no_loc_notes, is_runtime_lib, is_plain_lib_name, INCOMPATIBLE_STDLIB_ARCHIVE,
     TEST_RESULT_LOST, TEST_BINARY_DID_NOT_RUN, TEST_BUILD_ENDED_WITHOUT_DIAGNOSTIC, GENERATED_C_DID_NOT_COMPILE,
     LINK_FAILED, NATIVE_DEPENDENCY_BUILD_FAILED, diag_panic_exit, diag_passed_check, PASSES_CHECK_NOTE,
 }
@@ -273,10 +275,12 @@ fn detect_async(source: Str) -> Int {
 }
 
 
-fn try_pkg_config(lib: Str) -> Option[Str] ! Process.Spawn {
-    match process.run("pkg-config", ["--libs", lib]) {
-        Ok(result) => if result.success() { Some(result.out.trim()) } else { None }
-        Err(_) => None
+// What the host pkg-config says about a package: Ok(flags), or Err(true) when the tool is
+// missing and Err(false) when it has no such package.
+fn pkg_config_flags(package: Str) -> Result[Str, Bool] ! Process.Spawn {
+    match process.run("pkg-config", ["--libs", package]) {
+        Ok(result) => if result.success() { Ok(result.out.trim()) } else { Err(false) }
+        Err(_) => Err(true)
     }
 }
 
@@ -292,28 +296,25 @@ fn graph_native_winners(natives: List[GraphNativeDep]) -> List[GraphNativeDep] {
     out
 }
 
-fn resolve_ffi_link_flags(lib: Str, target: Str, natives: List[GraphNativeDep]) -> Str ! Process.Spawn {
-    let (dep_type, dep_link) = match graph_native_dep(natives, lib) {
-        Some(e) => (e.dep_type, e.link)
-        None => ("", "")
+// What the host pkg-config prints for each linked entry of `type = "pkg-config"`, by key. An
+// entry whose lookup fails has no row: validate_build_deps reports it.
+fn host_pkg_outputs(linked: List[GraphNativeDep]) -> Map[Str, Str] ! Process.Spawn {
+    let mut out: Map[Str, Str] = Map()
+    for e in linked {
+        if e.dep_type != "pkg-config" || e.pkg_config == "" || !is_plain_lib_name(e.pkg_config) { continue }
+        match pkg_config_flags(e.pkg_config) {
+            Ok(flags) => out.insert(e.key, flags)
+            Err(_) => {}
+        }
     }
+    out
+}
 
-    if dep_type == "vendored" {
-        return ""
+fn host_is_elf() -> Bool ! Process.Spawn {
+    match process.run("uname", ["-s"]) {
+        Ok(r) => r.out.trim() != "Darwin"
+        Err(_) => true
     }
-
-    if dep_link == "dynamic" {
-        return "-l{lib}"
-    }
-
-    if target != "" {
-        return "-l:lib{lib}.a"
-    }
-    let pkg_flags = try_pkg_config(lib)
-    if pkg_flags.is_some() {
-        return pkg_flags.unwrap()
-    }
-    "-l{lib}"
 }
 
 // None when the embedded gc sources cannot be written; the error is printed.
@@ -350,6 +351,8 @@ fn resolve_gc_include() -> Option[Str] ! IO, FS.Write, FS.Read, FS.Delete, Env.R
     Some("{base}/include")
 }
 
+// The link flags of a build: the runtime's, then those of every linked [native-dependencies]
+// entry (§9.1.2). On an ELF link the native `-l` flags sit in one group.
 fn build_link_flags(target: Str, has_async: Int, ffi_libs: List[Str], natives: List[GraphNativeDep]) -> Str ! FS.Read, Env.Read, Process.Spawn {
     let mut flags = "-lm"
     if target == "" {
@@ -358,15 +361,18 @@ fn build_link_flags(target: Str, has_async: Int, ffi_libs: List[Str], natives: L
     if has_async != 0 {
         flags = "{flags} -pthread"
     }
-    let mut i = 0
-    while i < ffi_libs.len() {
-        let lib = ffi_libs.get(i).unwrap()
-        // The front end refuses these names; a flag that is not one word must still never reach sh.
-        let lib_flags = if is_plain_lib_name(lib) { resolve_ffi_link_flags(lib, target, natives) } else { "" }
-        if lib_flags != "" {
-            flags = "{flags} {lib_flags}"
-        }
-        i = i + 1
+    let cross = target != ""
+    let outputs = if cross { Map() } else { host_pkg_outputs(linked_entries(natives, ffi_libs)) }
+    let tokens = native_flag_tokens(natives, ffi_libs, cross, outputs)
+    let mut has_lib = false
+    for t in tokens {
+        if t.starts_with("-l") { has_lib = true }
+    }
+    // The host probe spawns a process, so a build with no native -l flag skips it.
+    let elf = if !has_lib { true } else if cross { is_elf_target(target) } else { host_is_elf() }
+    let line = link_line(tokens, elf)
+    if line != "" {
+        flags = "{flags} {line}"
     }
     flags
 }
@@ -1925,18 +1931,91 @@ fn report_link_target_failure(link_output: Str, cached_o: Str, snap: Str, includ
     1
 }
 
-fn validate_cross_target_deps(target: Str, winners: List[GraphNativeDep]) -> Int ! Diag.Report, IO {
+// Reports `e` at its key in blink.toml when the entry is the project's own and the manifest
+// reads; otherwise with no place.
+fn report_native_dep_error(name: Str, code: Str, message: Str, e: GraphNativeDep, toml: Option[NativeToml], label: Str, help: Str, notes: List[Str]) ! State, Diag.Report {
+    if e.pkg == "" {
+        match toml {
+            Some(t) => match native_key_site(t, e.key) {
+                Some(site) => {
+                    diag_error_in_file_label_notes(name, code, message, t.file, site.line, site.col, site.end_line, site.end_col, label, help, notes)
+                    return
+                }
+                None => {}
+            }
+            None => {}
+        }
+    }
+    diag_error_no_loc_notes(name, code, message, help, notes)
+}
+
+// E0821 (§9.1.2): a cross build links no `system` entry unless it says `link = "dynamic"`, and a
+// `pkg-config` entry that is linked needs `libs`, because the host pkg-config describes the
+// host. `linked` holds the entries that the build links.
+fn validate_cross_target_deps(target: Str, winners: List[GraphNativeDep], linked: List[GraphNativeDep]) -> Int ! State, Diag.Report, IO, FS.Read {
     let mut errors = 0
+    let toml = native_toml_of(resolve_manifest_path())
     for e in winners {
         if e.dep_type != "system" || e.link == "dynamic" { continue }
         let name = e.key
-        let fix = "provide source: {name} = \{ path = \"vendor/{name}.c\" \}\n  or override linking: {name} = \{ type = \"system\", link = \"dynamic\" \}"
+        let fix = "provide source: {name} = \{ type = \"vendored\", path = \"vendor/{name}.c\" \}\nor override linking: {name} = \{ type = \"system\", link = \"dynamic\" \}"
         let (of_pkg, help) = if e.pkg == "" {
             ("", fix)
         } else {
-            (" of package `{e.pkg}`", "in {path_join(e.dir, "blink.toml")}, {fix}\n  or declare {name} in this project's blink.toml, which takes the place of the package's entry")
+            (" of package `{e.pkg}`", "in {path_join(e.dir, "blink.toml")}, {fix}\nor declare {name} in this project's blink.toml, which takes the place of the package's entry")
         }
-        diag_error_no_loc("NativeDepUnavailableCrossTarget", NATIVE_DEP_UNAVAILABLE_CROSS, "native dependency \"{name}\"{of_pkg} is system-only but target is {target}", "cross-compilation requires vendored source or static archive\n  {help}")
+        report_native_dep_error("NativeDepUnavailableCrossTarget", NATIVE_DEP_UNAVAILABLE_CROSS, "native dependency \"{name}\"{of_pkg} is system-only but target is {target}", e, toml, "\"{name}\" is system-only but target is {target}", help, ["cross-compilation requires vendored source or static archive"])
+        errors = errors + 1
+    }
+    for e in linked {
+        if e.dep_type != "pkg-config" || e.libs.len() > 0 { continue }
+        let name = e.key
+        let package = if e.pkg_config == "" { name } else { e.pkg_config }
+        let of_pkg = if e.pkg == "" { "" } else { " of package `{e.pkg}`" }
+        let help = "give the link names in link order: {name} = \{ type = \"pkg-config\", pkg-config = \"{package}\", libs = [\"<name>\", ...] \}\n`pkg-config --static --libs {package}` lists the -l names the package uses on the host"
+        report_native_dep_error("NativeDepUnavailableCrossTarget", NATIVE_DEP_UNAVAILABLE_CROSS, "native dependency \"{name}\"{of_pkg} has no libs for target {target}", e, toml, "\"{name}\" has no libs, and pkg-config does not run for target {target}", help, ["a cross-target build links static lib<name>.a for each name in libs"])
+        errors = errors + 1
+    }
+    if errors > 0 {
+        diag_flush()
+        return 1
+    }
+    0
+}
+
+// E0846 (§9.1.2): a host build runs the pkg-config of each linked `pkg-config` entry. A lookup
+// that fails stops the build at the entry; the key is never a fallback.
+fn validate_host_pkg_config(linked: List[GraphNativeDep]) -> Int ! State, Diag.Report, IO, FS.Read, Process.Spawn {
+    let mut errors = 0
+    let mut toml: Option[NativeToml] = None
+    for e in linked {
+        // E0845 reports an entry with no package; a name that is not plain never reaches the tool.
+        if e.dep_type != "pkg-config" || e.pkg_config == "" || !is_plain_lib_name(e.pkg_config) { continue }
+        let why = match pkg_config_flags(e.pkg_config) {
+            Ok(_) => continue
+            Err(missing_tool) => missing_tool
+        }
+        if toml.is_none() { toml = native_toml_of(resolve_manifest_path()) }
+        let package = e.pkg_config
+        let label = if why { "pkg-config is not installed" } else { "pkg-config has no package \"{package}\"" }
+        let help = "install the package that provides {package}.pc, or set PKG_CONFIG_PATH\nor declare the library directly: {e.key} = \{ type = \"system\" \}"
+        let mut placed = false
+        if e.pkg == "" {
+            match toml {
+                Some(t) => match native_field_site(t, e.key, "pkg-config") {
+                    Some(site) => {
+                        diag_error_in_file_label_notes("PkgConfigLookupFailed", PKG_CONFIG_LOOKUP_FAILED, "pkg-config lookup failed", t.file, site.line, site.col, site.end_line, site.end_col, label, help, [])
+                        placed = true
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        if !placed {
+            let of_pkg = if e.pkg == "" { "" } else { " of package `{e.pkg}`" }
+            diag_error_no_loc("PkgConfigLookupFailed", PKG_CONFIG_LOOKUP_FAILED, "pkg-config lookup failed for \"{e.key}\"{of_pkg}: {label}", help)
+        }
         errors = errors + 1
     }
     if errors > 0 {
@@ -1998,13 +2077,16 @@ fn stamp_blink_version() ! Diag.Report, FS.Write, FS.Read, IO, Env.Exit, Env.Rea
     }
 }
 
-// A cross build needs each system library of the graph to have source or a static archive. The
-// `@ffi` library names are checked in the front end, which `blink check` runs too.
-fn validate_build_deps(targets: List[Str], winners: List[GraphNativeDep]) -> Int ! Diag.Report, FS.Read, Process.Spawn, IO {
-    if resolve_manifest_path() == "" || targets.len() == 0 { return 0 }
-    let first_target = resolve_target_triple(targets.get(0).unwrap())
-    if first_target == "" { return 0 }
-    validate_cross_target_deps(first_target, winners)
+// A cross build needs each system library of the graph to have source or a static archive,
+// and each linked pkg-config entry to name its `libs`; a host build runs each linked
+// pkg-config lookup. The `@ffi` library names are checked in the front end, which `blink
+// check` runs too.
+fn validate_build_deps(targets: List[Str], winners: List[GraphNativeDep], ffi_libs: List[Str]) -> Int ! State, Diag.Report, FS.Read, Process.Spawn, IO {
+    if resolve_manifest_path() == "" { return 0 }
+    let linked = linked_entries(winners, ffi_libs)
+    let first_target = if targets.len() == 0 { "" } else { resolve_target_triple(targets.get(0).unwrap()) }
+    if first_target == "" { return validate_host_pkg_config(linked) }
+    validate_cross_target_deps(first_target, winners, linked)
 }
 
 // §9.1, the header test: before the unit compile, each header that the program's `@ffi`
@@ -2571,7 +2653,7 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     // A test binary's main runs the tests, so only a program build reads the entry point.
     let link = test_build || compiled.entry.has_main
 
-    let vrc = validate_build_deps(targets, winners)
+    let vrc = validate_build_deps(targets, winners, ffi_libs)
     if vrc != 0 {
         return vrc
     }
@@ -3440,7 +3522,7 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
     let has_async = detect_async(build_fs.read_or_empty(source_path))
     let winners = graph_native_winners(compiled.natives)
     let ffi_libs = linked_libs_of(compiled.foreign_fns)
-    let vrc = validate_build_deps(targets, winners)
+    let vrc = validate_build_deps(targets, winners, ffi_libs)
     if vrc != 0 {
         return vrc
     }

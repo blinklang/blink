@@ -5,9 +5,10 @@ import typecheck.{TypeCheck, check_types}
 import mutation_analysis.{analyze_mutations, analyze_save_restore}
 import escape.{analyze_escapes}
 import mono.{run_mono, check_instance_cycles}
-import diagnostics.{Diag, is_plain_lib_name, is_runtime_lib, diag_count, diag_warn_count, diag_ice_count, diag_render, diag_entry_count, json_escape, diag_mark_check_passed, diag_ice_stage_not_built}
+import diagnostics.{Diag, is_plain_lib_name, is_runtime_lib, runtime_lib_of_key, diag_count, diag_warn_count, diag_ice_count, diag_render, diag_entry_count, json_escape, diag_mark_check_passed, diag_ice_stage_not_built, DiagFixEdit, diag_set_last_fix_edits, diag_set_last_assist_at, diag_file_for_node, diag_error_in_file_label_notes, NATIVE_DEP_KEY_LIB_PREFIX, PKG_CONFIG_PACKAGE_MISSING, INVALID_NATIVE_DEP_NAME}
 import build_fs
-import foreign_const_probe.{foreign_consts_in, foreign_fns_in, report_invalid_lib_name_at, report_undeclared_lib_at}
+import native_dep_toml.{NativeToml, native_toml_of, native_key_site, native_key_sites, native_entry_site, native_field_site, native_field_insert}
+import foreign_const_probe.{ForeignFn, ForeignConst, foreign_consts_in, foreign_fns_in, report_invalid_lib_name_at, report_undeclared_lib_at}
 
 // check_pipeline.bl — the one check every path answers with
 //
@@ -37,13 +38,95 @@ pub fn run_build_analyses(program: Int) ! State, Diag.Report {
 pub fn check_ffi_libs(program: Int) ! State, Diag.Report, FS.Read {
     let has_manifest = build_fs.path_exists("blink.toml")
     let natives = loaded_inputs.native_deps
-    for f in foreign_fns_in(program) {
+    let fns = foreign_fns_in(program)
+    let consts = foreign_consts_in(program)
+    if has_manifest { check_native_dep_entries(natives, fns, consts) }
+    for f in fns {
         check_ffi_lib(f.decl, f.lib, f.line, f.col, f.end_col, natives, has_manifest)
     }
-    for fc in foreign_consts_in(program) {
+    for fc in consts {
         if fc.lib == "" { continue }
         check_ffi_lib(fc.decl, fc.lib, fc.lib_line, fc.lib_col, fc.lib_end_col, natives, has_manifest)
     }
+}
+
+// E0844 and E0845 on the entries of the project's own blink.toml (§9.1.2). They hold whether
+// or not an `@ffi` names the entry.
+fn check_native_dep_entries(natives: List[GraphNativeDep], fns: List[ForeignFn], consts: List[ForeignConst]) ! State, Diag.Report, FS.Read {
+    let own = package_native_deps(natives, "")
+    let mut toml: Option[NativeToml] = None
+    for e in own {
+        let bad_prefix = runtime_lib_of_key(e.key) == "" && e.dep_type != "vendored" && e.libs.len() == 0 && e.key.starts_with("lib") && e.key.byte_len() > 3
+        let no_package = e.dep_type == "pkg-config" && e.pkg_config == ""
+        let mut bad_libs = false
+        for l in e.libs {
+            if !is_plain_lib_name(l) { bad_libs = true }
+        }
+        if !bad_prefix && !no_package && !bad_libs { continue }
+        if toml.is_none() { toml = native_toml_of("blink.toml") }
+        let t = match toml {
+            Some(t) => t
+            None => return
+        }
+        if bad_prefix { report_key_lib_prefix(t, e, own, fns, consts) }
+        if no_package { report_pkg_config_missing(t, e) }
+        if bad_libs { report_invalid_libs(t, e) }
+    }
+}
+
+fn report_key_lib_prefix(t: NativeToml, e: GraphNativeDep, own: List[GraphNativeDep], fns: List[ForeignFn], consts: List[ForeignConst]) ! State, Diag.Report {
+    let site = match native_key_site(t, e.key) {
+        Some(s) => s
+        None => return
+    }
+    let name = e.key.byte_slice(3, e.key.byte_len())
+    let entry = "{name} = \{ type = \"{e.dep_type}\" \}"
+    let keep = "{e.key} = \{ type = \"{e.dep_type}\", libs = [\"{name}\"] \}"
+    diag_error_in_file_label_notes("NativeDepKeyLibPrefix", NATIVE_DEP_KEY_LIB_PREFIX, "native dependency key is not a link name", t.file,
+        site.line, site.col, site.end_line, site.end_col, "links -l{e.key}; a link name has no \"lib\" prefix",
+        "rename the key and every @ffi(\"{e.key}\", ...): {entry}\nor keep the key: {keep}", [])
+    if graph_native_dep(own, name).is_none() {
+        let mut edits: List[DiagFixEdit] = []
+        for s in native_key_sites(t, e.key) {
+            edits.push(DiagFixEdit { line: s.line, col: s.col, end_line: s.end_line, end_col: s.end_col, text: name })
+        }
+        for f in fns {
+            if f.lib == e.key && package_of_node(f.decl) == "" {
+                edits.push(DiagFixEdit { line: f.line, col: f.col, end_line: f.line, end_col: f.end_col, text: "\"{name}\"", file: diag_file_for_node(f.decl) })
+            }
+        }
+        for c in consts {
+            if c.lib == e.key && package_of_node(c.decl) == "" {
+                edits.push(DiagFixEdit { line: c.lib_line, col: c.lib_col, end_line: c.lib_line, end_col: c.lib_end_col, text: "\"{name}\"", file: diag_file_for_node(c.decl) })
+            }
+        }
+        diag_set_last_fix_edits("rename the key and every @ffi to \"{name}\"", edits)
+    }
+    match native_field_insert(t, e.key, "libs = [\"{name}\"]") {
+        Some(at) => diag_set_last_assist_at("add libs = [\"{name}\"]", at.text, at.line, at.col)
+        None => {}
+    }
+}
+
+fn report_invalid_libs(t: NativeToml, e: GraphNativeDep) ! State, Diag.Report {
+    let site = match native_field_site(t, e.key, "libs") {
+        Some(s) => s
+        None => return
+    }
+    diag_error_in_file_label_notes("InvalidNativeDepName", INVALID_NATIVE_DEP_NAME, "native dependency link name is not a plain library name", t.file,
+        site.line, site.col, site.end_line, site.end_col, "a link name goes into a link flag",
+        "write the names of the libraries: ASCII letters, digits and _ . + - only", [])
+}
+
+fn report_pkg_config_missing(t: NativeToml, e: GraphNativeDep) ! State, Diag.Report {
+    let site = match native_entry_site(t, e.key) {
+        Some(s) => s
+        None => return
+    }
+    diag_error_in_file_label_notes("PkgConfigPackageMissing", PKG_CONFIG_PACKAGE_MISSING, "pkg-config dependency has no package name", t.file,
+        site.line, site.col, site.end_line, site.end_col, "no `pkg-config` field",
+        "name the package: {e.key} = \{ type = \"pkg-config\", pkg-config = \"<package>\" \}\n`pkg-config --list-all` lists the installed packages",
+        ["the package name often differs from the key: zlib links -lz"])
 }
 
 fn check_ffi_lib(decl: Int, lib: Str, line: Int, col: Int, end_col: Int, natives: List[GraphNativeDep], has_manifest: Bool) ! State, Diag.Report {
@@ -54,7 +137,11 @@ fn check_ffi_lib(decl: Int, lib: Str, line: Int, col: Int, end_col: Int, natives
     }
     let own = package_native_deps(natives, package_of_node(decl))
     if graph_native_dep(own, lib).is_some() { return }
-    report_undeclared_lib_at(decl, lib, line, col, end_col, has_manifest)
+    let mut owner = ""
+    for e in own {
+        if owner == "" && e.libs.contains(lib) { owner = e.key }
+    }
+    report_undeclared_lib_at(decl, lib, line, col, end_col, has_manifest, owner)
 }
 
 // A build calls this once its front end and build analyses found no error, before the back
