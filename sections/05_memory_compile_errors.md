@@ -294,7 +294,7 @@ Desugars to:
 
 `as name` only binds a name. `with expr { body }` runs the same steps, and the compiler discards the value. The call `name.close()` is charged like any call of an impl-chosen row (§4.15.3). The compiler inserts it on **every catchable unwind**: normal completion, `?` propagation, `return`, assertion failure, and `skip()` in test blocks. The catchable-unwind set is closed and runtime-defined — see §4.7.2 for the exhaustive enumeration and the soundness fence around future user-level panic recovery. Uncaught panics (process-terminating divergence) bypass `close()` entirely.
 
-This rule is uniform with `Scoped.exit()` (§4.7.2): both run on every structured catchable exit, and both bypass on uncaught divergence. A `with db.transaction() { assert(...) }` block rolls the transaction back on assertion failure inside a test block, because a failed assertion is a catchable unwind (§4.7.2).
+This rule is uniform with `Scoped.exit()` (§4.7.2): both run on every structured catchable exit, and both bypass on uncaught divergence. A `with db.transaction()? { assert(...) }` block rolls the transaction back on assertion failure inside a test block, because a failed assertion is a catchable unwind (§4.7.2).
 
 #### Multiple resources
 
@@ -308,7 +308,7 @@ Cleanup is LIFO — `b.close()` runs before `a.close()`. If `expr2` fails (via `
 
 **W0610 `ScopedValueWithoutWith`: scoped value that does not go into a `with`**
 
-The lint applies to every **scoped value**: a value whose type implements `Scoped` (§4.7.2). Every `Closeable` type implements `Scoped`. A `Handler[E]` value is not a scoped value. It fires when such a value reaches anything other than a `with` item. The check follows the value, not its construction: `let tx = db.transaction()` followed by `with tx { }` does not warn. A scoped value returned from a function is not reported in that function.
+The lint applies to every **scoped value**: a value whose type implements `Scoped` (§4.7.2). Every `Closeable` type implements `Scoped`. A `Handler[E]` value is not a scoped value. It fires when such a value reaches anything other than a `with` item. The check follows the value, not its construction: `let tx = db.transaction()?` followed by `with tx { }` does not warn. A scoped value returned from a function is not reported in that function.
 
 The code for this lint is W0610. Code W0600 is `UnusedVariable`, and it never refers to this lint.
 
@@ -334,12 +334,12 @@ For a `Scoped` type that is not `Closeable`, the help names the `with` form that
 warning[ScopedValueWithoutWith]: `Scoped` value used without `with`
  --> app.bl:3:9
   |
-3 |     let tx = db.transaction()
-  |         ^^ the value of `db.transaction()` implements `Scoped`, but `tx` never goes into a `with`
+3 |     let tx = db.transaction()?
+  |         ^^ the value of `db.transaction()?` implements `Scoped`, but `tx` never goes into a `with`
   |
   = help: use it as a `with` item so that `exit()` runs:
   |
-3 |     with db.transaction() {
+3 |     with db.transaction()? {
 4 |         // db.* calls here run in this transaction
 5 |     }
 ```
@@ -360,7 +360,7 @@ A scoped value must reach exactly one `with` item. W0611 counts the `with` items
 warning[ScopedValueEnteredTwice]: `Scoped` value goes into more than one `with`
  --> app.bl:4:14
   |
-2 |     let tx = db.transaction()
+2 |     let tx = db.transaction()?
   |         -- `tx` is built once here
 3 |     for job in jobs {
 4 |         with tx {
@@ -369,7 +369,7 @@ warning[ScopedValueEnteredTwice]: `Scoped` value goes into more than one `with`
   = note: `exit()` runs at the end of each `with`, on the same `tx`
   = help: build a new value in each `with` item:
   |
-4 |         with db.transaction() {
+4 |         with db.transaction()? {
   |
   = note: if running `exit()` more than once is intended, add `@allow(ScopedValueEnteredTwice)`
   = note: upgrade to error in blink.toml: [lints] W0611 = "error"

@@ -547,14 +547,14 @@ version = "0.1.0"
 "blinklang/sqlite" = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
 ```
 
-```blink
+```blink pending
 // app/src/myapp.bl
 import std.db
 import blinklang.sqlite               // sqlite/src/sqlite.bl, binds `sqlite`
 import blinklang.sqlite.protocol      // sqlite/src/protocol.bl, binds `protocol`
 
 fn setup() -> Result[(), DBError]
-    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async {
     with sqlite.connect("app.db")? {
         db.exec(t"CREATE TABLE users (name TEXT)")?
     }

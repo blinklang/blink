@@ -73,6 +73,8 @@ Low-level: `Stmt` type with `stmt.bind()`, `stmt.step()`, `stmt.finalize()`. Imp
 Primary: `db.transaction { ... }` (auto-commit/rollback).
 Secondary: `db.begin()`, `db.commit()`, `db.rollback()`.
 
+> **Superseded in part:** `db.begin()`, `db.commit()` and `db.rollback()` outside a transaction block on a driver handler now panic, and inside a block `db.begin()` opens a savepoint. The form is now `with db.transaction()? { }`. See [db-tasks-and-transactions.md](db-tasks-and-transactions.md) (C2, C8a, C9).
+
 ---
 
 ### Follow-up: Effect Hierarchy Simplification

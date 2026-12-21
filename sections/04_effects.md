@@ -139,8 +139,8 @@ effect Net {
 }
 
 effect DB {
-    effect Read       // SELECT, read-only queries; prepare; bind, column, reset, finalize on a Stmt (§4.4.10)
-    effect Write      // INSERT, UPDATE, DELETE, CREATE, DROP, ALTER — all mutations; step on a Stmt (§4.4.10)
+    effect Read       // SELECT, read-only queries; prepare; bind, column, reset, finalize on a Stmt (§4.4.10); their session forms (§4.4.4)
+    effect Write      // INSERT, UPDATE, DELETE, CREATE, DROP, ALTER — all mutations; step on a Stmt (§4.4.10); sessions (§4.4.4)
 }
 
 effect IO {
@@ -200,8 +200,8 @@ effect Async          // suspends, spawns or joins tasks (leaf effect: no operat
 | `! FS.Read` | `fs.read(...)`, `fs.list_dir(...)`, `fs.stat(...)` -- read-only FS operations |
 | `! FS.Read, FS.Write` | Read and write, but not delete or watch |
 | `! FS` | All FS operations: read, write, delete, watch |
-| `! DB.Read` | Read-only database queries: `db.query(...)`, `db.query_one(...)`; `db.prepare(...)`, `bind`, `column`, `get`, `get_opt`, `reset` and `finalize` on a `Stmt` (§4.4.10) |
-| `! DB.Write` | Database mutations: `db.exec(...)`, `db.execute(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; `step` on a `Stmt` (§4.4.10) |
+| `! DB.Read` | Read-only database queries: `db.query(...)`, `db.query_one(...)`; `db.prepare(...)`, `bind`, `column`, `get`, `get_opt`, `reset` and `finalize` on a `Stmt` (§4.4.10); `db.query_on(...)`, `db.query_one_on(...)`, `db.prepare_on(...)` (§4.4.4) |
+| `! DB.Write` | Database mutations: `db.exec(...)`, `db.execute(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; `step` on a `Stmt` (§4.4.10); `db.transaction()`, `db.open_session(...)`, `db.close_session(...)`, `db.exec_on(...)`, `db.execute_on(...)` (§4.4.4) |
 | `! DB` | Full database access: read and write |
 
 **An effect name must exist.** Every name in an effect row must be a built-in effect (above) or one the program declares (§4.12). Any other name is rejected with `UnknownEffect` (E0538). There is no `FFI` effect, so `! FFI` is the usual way to meet this error; for that name the diagnostic adds a help line that points to §9.1:
@@ -522,7 +522,7 @@ fn main() ! IO {
 |---|---|---|
 | `IO` / `IO.*` | `io` | `io.print(...)`, `io.println(...)`, `io.log(...)`, `io.eprintln(...)`, `io.eprint(...)`, `io.print_raw(...)`, `io.eprint_raw(...)`, `io.print_raw_bytes(...)`, `io.read_line()`, `io.read_all()`, `io.read_bytes(...)` (§4.4.9) |
 | `FS` / `FS.*` | `fs` | `fs.read(...)`, `fs.write(...)`, `fs.list_dir(...)`, `fs.stat(...)`, `fs.delete(...)`, `fs.watch(...)` (§4.4.5) |
-| `DB` / `DB.*` | `db` | `db.query(...)`, `db.query_one(...)`, `db.exec(...)`, `db.execute(...)`, `db.prepare(...)`, `db.begin()`, `db.commit()`, `db.rollback()`; on a `Stmt`: `s.bind(...)`, `s.column(...)`, `s.get(...)`, `s.get_opt(...)`, `s.reset()`, `s.finalize()` (`DB.Read`) and `s.step()` (`DB.Write`) (§4.4.10) |
+| `DB` / `DB.*` | `db` | `db.query(...)`, `db.query_one(...)`, `db.exec(...)`, `db.execute(...)`, `db.prepare(...)`, `db.begin()`, `db.commit()`, `db.rollback()`, `db.transaction()` and the session ops (§4.4.4); on a `Stmt`: `s.bind(...)`, `s.column(...)`, `s.get(...)`, `s.get_opt(...)`, `s.reset()`, `s.finalize()` (`DB.Read`) and `s.step()` (`DB.Write`) (§4.4.10) |
 | `Net` / `Net.*` | `net` | `net.request(...)`, `net.get(...)`, `net.post(...)`, `net.listen(...)`, `net.dns(...)` |
 | `Env` / `Env.*` | `env` | `env.args()`, `env.var(...)`, `env.vars()`, `env.cwd()`, `env.pid()`, `env.set_var(...)`, `env.remove_var(...)`, `env.exit(...)` (§4.4.3) |
 | `Time` / `Time.*` | `time` | `time.read() -> Instant` (wall clock), `time.monotonic() -> Monotonic`, `time.sleep(Duration)` (§3.2.3) |
@@ -2144,13 +2144,13 @@ The mock lists all eight operations at one level. A handler for an effect with c
 
 #### 4.4.4 DB.Write Scoped Transaction
 
-`db.transaction` implements the `Scoped` trait (see §4.7.2), providing automatic `BEGIN`/`COMMIT`/`ROLLBACK` semantics via `with`. It requires the `DB.Write` effect.
+`db.transaction()` opens a transaction and returns it as a `Transaction`. `Transaction` implements the `Scoped` trait (see §4.7.2), so `with` gives automatic `BEGIN`/`COMMIT`/`ROLLBACK` semantics. It requires the `DB.Write` effect. The call returns `Result[Transaction, DBError]`, and the `with` item takes a `?`:
 
 ```blink pending
 import std.db.{DBError}
 
 fn transfer(from_id: Int, to_id: Int, amount: Int) -> Result[(), DBError] ! DB.Read, DB.Write {
-    with db.transaction() {
+    with db.transaction()? {
         let balance: Int = match db.query_one(t"SELECT balance FROM accounts WHERE id = {from_id}")? {
             Some(row) => row.get("balance")?
             None => { return Err(DBError.NotFound) }
@@ -2169,18 +2169,406 @@ fn transfer(from_id: Int, to_id: Int, amount: Int) -> Result[(), DBError] ! DB.R
 
 **Semantics:**
 
-- `enter()` calls `db.begin()` before the block body executes
-- On normal completion: `exit(true)` calls `db.commit()`
-- On error (`?` propagation or `return`): `exit(false)` calls `db.rollback()`
+- `db.transaction()` opens a **session** on the `DB` handler in force (*The driver interface* below). On a driver handler, the call waits for a free connection, takes it and runs `BEGIN` on it. Both run in the call, before the block. A failure gives an `Err` at the `with` line through `?`, as `with sqlite.connect(p)? { }` does (§4.7.2, *Acquire before the block*). The block does not run, and no cleanup runs
+- `Transaction` is a scoped effect handler (§4.7.2): `enter()` returns a `DB` handler for the session, and the `with` installs it for the block. Every `db.*` op in the block runs in the session, on the connection that the session holds
+- On normal completion: `exit(true)` closes the session with a commit (`COMMIT`), and the connection goes back to the driver
+- On error (`?` propagation or `return`): `exit(false)` closes the session with a rollback (`ROLLBACK`)
 - `return` inside the block returns from the **enclosing function**, not just the transaction — same as `async.scope`
 - The block's type is `Result[T, DBError]` where `T` is inferred from the last expression
-- The `with db.transaction()` expression is itself an expression — it can appear on the right side of `let`
+- The `with db.transaction()?` expression is itself an expression — it can appear on the right side of `let`
 
 **Block semantics, not closure semantics:** The transaction body is a block that runs in the enclosing function's context. The `?` operator propagates errors directly to the enclosing function's `Result` return type, and `return` exits the enclosing function. This is distinct from a closure, where `?` and `return` would operate within the closure's own scope.
 
-**Effect operations go through handles, not bindings:** When `as tx` is used (e.g., to access a savepoint handle), `db.execute()` still routes through the `db` effect handle — `tx` is the `Scoped.Context` value, not a replacement for the effect handle.
+**Effect operations go through handles, not bindings:** `with db.transaction()? as tx` binds `tx` to the handler that the `with` installs (§4.7.2, *Binding*). `db.execute()` in the block still goes through the `db` effect handle, and it reaches that handler because the `with` installed it. Code does not call ops on `tx`.
 
-**Manual API:** `db.begin()`, `db.commit()`, `db.rollback()` remain available for advanced patterns (nested transactions via SAVEPOINTs, long-running operations). See [db-module-design.md](../decisions/db-module-design.md) Q6.
+**Tasks in a transaction.** A task performs effect operations with the handlers in force at its `async.spawn` site (§2.8, *Handlers in a spawned task*). So a task that is spawned inside the block uses the transaction's handler, and its ops join the transaction. An op from any other task never runs in the transaction: it reaches the handler that is in force for that task, and that handler runs it on a different session, or with no session. Two tasks that each run `bump()` on one connection get two transactions, one after the other:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+import blinklang.sqlite
+
+fn bump() -> Result[Int, DBError] ! DB {
+    with db.transaction()? {
+        let n: Int = match db.query_one(t"SELECT n FROM counter")? {
+            Some(row) => row.get("n")?
+            None => { return Err(DBError.NotFound) }
+        }
+        db.exec(t"UPDATE counter SET n = {n + 1}")?
+        Ok(n + 1)
+    }
+}
+
+fn run() -> Result[(), DBError]
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO.Print {
+    with sqlite.connect(":memory:")? {
+        db.exec(t"CREATE TABLE counter (n INTEGER)")?
+        db.exec(t"INSERT INTO counter VALUES (0)")?
+        async.scope {
+            let a = async.spawn(fn() { bump() })
+            let b = async.spawn(fn() { bump() })
+            io.println("{a.await?} {b.await?}")
+        }
+    }
+    Ok(())
+}
+```
+
+It prints `1 2` or `2 1`. It never prints `2 2`, which would mean that the two calls ran in one transaction, and it never gives an `Err`. The SQLite driver has one connection, so the second `db.transaction()` waits until the first block commits. On a pool, the two blocks run at the same time on two connections, and what each one reads follows the isolation level of the database.
+
+**An op after the block.** A task spawned inside the block can still run after the block ends, when its `async.scope` is outside the `with`. Its ops go through the transaction's handler, and the session has ended. On a driver handler, each such op gives `Err(DBError.ExecError("transaction has ended"))`. It does not run on the connection, which another session can hold by then:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+
+fn late_write() -> Result[(), DBError] ! DB, Async, IO.Print {
+    let go = channel.new[()](buffer: 1)
+    async.scope {
+        let mut hs: List[Handle[Result[(), DBError]]] = []
+        let r = with db.transaction()? {
+            hs.push(async.spawn(fn() {
+                let _ = go.recv()                          // waits until the block has ended
+                db.exec(t"INSERT INTO log VALUES ('late')")
+            }))
+            Ok(())
+        }
+        r?
+        go.send(())
+        match hs[0].await {
+            Ok(_) => {}
+            Err(e) => io.println("{e}")    // prints: exec_error: transaction has ended
+        }
+    }
+    Ok(())
+}
+```
+
+**Nested blocks and savepoints.** A `db.transaction()` inside a transaction block opens a savepoint on the connection of the outer session, not a second connection. On normal completion of the inner block, `exit(true)` releases the savepoint (`RELEASE SAVEPOINT`). On error, `exit(false)` rolls back to it, so only the work of the inner block is undone, and the outer block goes on. Each nested block gets its own savepoint. A failure to open the savepoint gives an `Err` at the inner `with` line, through its `?`. An inner block that gives an `Err` through `?` also leaves the enclosing function, so a loop that must go on after a failed row puts the inner block in a function of its own:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+
+fn add_user(name: Str) -> Result[(), DBError] ! DB {
+    with db.transaction()? {                         // a savepoint in the caller's transaction
+        db.exec(t"INSERT INTO users (name) VALUES ({name})")?
+        if name == "" {
+            return Err(DBError.ExecError("empty name"))    // exit(false): back to the savepoint
+        }
+        Ok(())
+    }
+}
+
+fn import_all(names: List[Str]) -> Result[Int, DBError] ! DB {
+    with db.transaction()? {
+        let mut added = 0
+        for name in names {
+            match add_user(name) {
+                Ok(_) => added += 1
+                Err(_) => {}                         // only this name's row is undone
+            }
+        }
+        Ok(added)
+    }
+}
+```
+
+`import_all(["ada", "", "bob"])` gives `Ok(2)`, and the outer commit keeps the rows for `ada` and `bob`.
+
+**Savepoints form a stack.** The savepoints of one connection form a stack, so a driver handler opens a savepoint only under the innermost open session (*Driver handlers*, rule 6). When two tasks of one transaction each open a nested block, the second `db.transaction()` gives `Err(DBError.ExecError("another savepoint is open in this transaction"))` while the first nested block is still open. To run the work of both tasks, open the nested block in one task at a time, or give each task its own transaction outside the block:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+
+fn inner() -> Result[(), DBError] ! DB {
+    with db.transaction()? {                         // a savepoint
+        db.exec(t"INSERT INTO users (name) VALUES ('bob')")?
+        Ok(())
+    }
+}
+
+fn two_nested() -> Result[(), DBError] ! DB, Async, IO.Print {
+    let held = channel.new[()](buffer: 1)
+    let done = channel.new[()](buffer: 1)
+    with db.transaction()? {
+        async.scope {
+            let a = async.spawn(fn() -> Result[(), DBError] {
+                with db.transaction()? {             // the savepoint of task a
+                    held.send(())
+                    let _ = done.recv()              // holds it open
+                    Ok(())
+                }
+            })
+            let _ = held.recv()
+            match inner() {
+                Ok(_) => {}
+                Err(e) => io.println("{e}")          // prints: exec_error: another savepoint is open in this transaction
+            }
+            done.send(())
+            a.await?
+        }
+        Ok(())
+    }
+}
+```
+
+Inside a transaction block, `db.begin()` opens a savepoint on the same connection. `db.commit()` releases it, and `db.rollback()` rolls back to it. They return `Result`, and a failure, such as a `db.commit()` with no open savepoint, gives an `Err` from the database. These savepoints have one name and no session token, so they are for one task: when two tasks of one block call `db.begin()` at the same time, the savepoints nest in the database, and each `db.commit()` or `db.rollback()` acts on the innermost one, whichever task opened it. A task that needs its own savepoint uses a nested `with db.transaction()? { }`:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+
+fn keep_ada() -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        db.exec(t"INSERT INTO users (name) VALUES ('ada')")?
+        db.begin()?                                  // a savepoint
+        db.exec(t"INSERT INTO users (name) VALUES ('bob')")?
+        db.rollback()?                               // back to the savepoint: no row for bob
+        Ok(())
+    }                                                // COMMIT: the row for ada stays
+}
+```
+
+**`begin`, `commit` and `rollback` outside a block.** On a driver handler, `db.begin()`, `db.commit()` and `db.rollback()` outside a transaction block panic. The rule holds on every run, in every task, `main` too. Its trigger is that the op has no session. It does not look at which task performs the op. Long work that called `db.begin()` and `db.commit()` by hand goes in a transaction block:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+
+fn by_hand() -> Result[(), DBError] ! DB {
+    db.begin()?                                      // panics on a driver handler; the `?` never runs
+    db.exec(t"INSERT INTO users (name) VALUES ('ada')")?
+    db.commit()
+}
+```
+
+Output on stderr, exit 101:
+
+```
+panic: db.begin outside a transaction block
+  = help: use `with db.transaction()? { }`; inside it, db.begin() opens a savepoint
+```
+
+The panic for `db.commit()` and `db.rollback()` names that op. A handler that is not a driver handler, such as a mock or a user handler, gives these ops the meaning its own clauses give them. `db.prepare()` outside a block is not under this rule. A `prepare` and then a `step` in autocommit stay the ordinary use of §4.4.10. A `Stmt` belongs to the session or the connection that made it, and a driver gives the error of §4.4.10 for a `Stmt` that it did not make: `Err(ExecError("statement belongs to another connection"))`.
+
+**The driver interface.** `std.db` declares the session forms of the ops that run SQL, and two ops that open and close a session. A `Session` is a token that the driver makes, on the pattern of `Stmt` (§4.4.10):
+
+```blink pending
+effect DB {
+    effect Read {
+        // query, query_one, prepare, bind, column, reset, finalize (§4.4.10)
+        fn query_on(s: Session, sql: Template[DB]) -> Result[List[Row], DBError] { db.query(sql) }
+        fn query_one_on(s: Session, sql: Template[DB]) -> Result[Row?, DBError] { db.query_one(sql) }
+        fn prepare_on(s: Session, sql: Template[DB]) -> Result[Stmt, DBError] { db.prepare(sql) }
+    }
+    effect Write {
+        // exec, execute, begin, commit, rollback, step (§4.4.10)
+        fn exec_on(s: Session, sql: Template[DB]) -> Result[(), DBError] { db.exec(sql) }
+        fn execute_on(s: Session, sql: Template[DB]) -> Result[Int, DBError] { db.execute(sql) }
+        fn open_session(parent: Session?) -> Result[Session, DBError] {
+            match parent {
+                None => {
+                    db.begin()?
+                    Ok(Session.new(slot: 0))
+                }
+                Some(p) => {
+                    db.exec(t"SAVEPOINT blink_sp")?
+                    Ok(Session.new(slot: p.slot() + 1))
+                }
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            match (s.slot() == 0, commit) {
+                (true, true) => db.commit()
+                (true, false) => db.rollback()
+                (false, true) => db.exec(t"RELEASE SAVEPOINT blink_sp")
+                (false, false) => {
+                    db.exec(t"ROLLBACK TO SAVEPOINT blink_sp")?
+                    db.exec(t"RELEASE SAVEPOINT blink_sp")
+                }
+            }
+        }
+    }
+}
+```
+
+| Operation | What a driver does |
+|---|---|
+| `open_session(None)` | Takes a free connection, runs `BEGIN` on it and returns a new session |
+| `open_session(Some(p))` | Opens a savepoint on the connection of `p` and returns it as a new session |
+| `close_session(s, commit)` | Commits or rolls back `s` (for a savepoint: releases it, or rolls back to it). After the close, `s` has ended. For a top session, the connection goes back to the driver |
+| `query_on`, `query_one_on`, `exec_on`, `execute_on`, `prepare_on` | Runs the op on the connection of `s`, in the session. A `Stmt` from `prepare_on` belongs to `s` |
+
+The new ops are derived operations (§4.7.1, *Derived operations*). A handler that omits them gets the bodies above, which run over its own `query`, `exec`, `begin`, `commit` and `rollback`. So a mock that has no session clauses, such as `scripted_db` (§4.4.10), still serves `with mock_db(fixtures), db.transaction()? { }`: its `begin`, `commit` and `rollback` clauses run, with the meaning that the mock gives them. The `Stmt` ops have no session form, because a `Stmt` names the session or connection that made it.
+
+`Session` is a type in `std.db`:
+
+```blink pending
+pub fn Session.new(slot: Int) -> Session
+pub fn Session.slot(self) -> Int
+```
+
+A `Session` has no field that code can read. Its *slot* is an `Int` that the driver picks and reads back. The slot is the driver's payload: with it, the driver finds the connection and the state of the session in its own native record, and it needs no map of sessions. Two sessions are `==` when their slots are equal, and `Hash` follows the slot. A driver puts in the slot what it needs to tell a live session from an ended one or from one that it did not open, such as an index and a generation count. `Session.new` has no `State` in its row, unlike `Stmt.new` (§4.4.10), because the slot, not a hidden serial, tells two sessions apart.
+
+`db.transaction()` and `Transaction` are part of `std.db`:
+
+```blink pending
+// part of std.db
+pub type Transaction {
+    session: Session
+}
+
+impl Scoped for Transaction {
+    type Context = Handler[DB ! DB]
+
+    fn enter(self) -> Handler[DB ! DB] {
+        tx_handler(self.session)
+    }
+
+    fn exit(self, ok: Bool) ! DB.Write {
+        let _ = db.close_session(self.session, ok)    // the outer handler; an Err here is lost (below)
+    }
+}
+
+pub fn transaction() -> Result[Transaction, DBError] ! DB.Write {
+    let s = db.open_session(None)?
+    Ok(Transaction { session: s })
+}
+
+fn tx_handler(s: Session) -> Handler[DB ! DB] {
+    handler DB {
+        fn query(sql: Template[DB]) -> Result[List[Row], DBError] { default.query_on(s, sql) }
+        fn query_one(sql: Template[DB]) -> Result[Row?, DBError] { default.query_one_on(s, sql) }
+        fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] { default.prepare_on(s, sql) }
+        fn exec(sql: Template[DB]) -> Result[(), DBError] { default.exec_on(s, sql) }
+        fn execute(sql: Template[DB]) -> Result[Int, DBError] { default.execute_on(s, sql) }
+        fn open_session(parent: Session?) -> Result[Session, DBError] {
+            default.open_session(Some(parent ?? s))    // a nested block: a savepoint under s
+        }
+        fn close_session(t: Session, commit: Bool) -> Result[(), DBError] { default.close_session(t, commit) }
+        fn query_on(t: Session, sql: Template[DB]) -> Result[List[Row], DBError] { default.query_on(t, sql) }
+        fn query_one_on(t: Session, sql: Template[DB]) -> Result[Row?, DBError] { default.query_one_on(t, sql) }
+        fn prepare_on(t: Session, sql: Template[DB]) -> Result[Stmt, DBError] { default.prepare_on(t, sql) }
+        fn exec_on(t: Session, sql: Template[DB]) -> Result[(), DBError] { default.exec_on(t, sql) }
+        fn execute_on(t: Session, sql: Template[DB]) -> Result[Int, DBError] { default.execute_on(t, sql) }
+        fn begin() -> Result[(), DBError] { default.exec_on(s, t"SAVEPOINT blink_manual") }
+        fn commit() -> Result[(), DBError] { default.exec_on(s, t"RELEASE SAVEPOINT blink_manual") }
+        fn rollback() -> Result[(), DBError] {
+            default.exec_on(s, t"ROLLBACK TO SAVEPOINT blink_manual")?
+            default.exec_on(s, t"RELEASE SAVEPOINT blink_manual")
+        }
+        // the Stmt ops are omitted: they are primitive, so they forward
+    }
+}
+```
+
+The session forms and `close_session` are derived operations, so the handler forwards each one in a clause of its own. If it omitted one, the body from the effect declaration would run over the `begin`, `commit` and `rollback` clauses of this handler (§4.7.1, *Derived operations*). The handler of a transaction captures only `s`, which is not a shared cell, so it is not homed (§2.8). `exit()` runs after the uninstall (§4.7.2, *Order*), so its `db.close_session` reaches the handler that was in force outside the block.
+
+**Driver handlers.** A **driver handler** is a handler of `DB` that a driver package builds under the rules below. Every driver handler is one, `blinklang/sqlite` too. A rule in this section that names a driver handler holds for all of them, whatever the number of connections:
+
+1. Its captures reach no shared cell (§3.6 *Shared cells*), so it is not homed (§2.8). It finds the state of a session through the slot of the `Session`, not through a map that the handler captures.
+2. `open_session(None)` waits for a connection only in a runtime wait: `recv` on a `Channel` that holds the free connections. It never waits inside an op of a homed handler. A driver with one connection, such as `blinklang/sqlite`, is a pool of size 1: its `Channel` has a buffer of 1 and holds the one connection while it is free (§4.7.2).
+3. An op on a session that has ended gives `Err(DBError.ExecError("transaction has ended"))`.
+4. The ops of one session run one at a time, in the order in which they reach the driver. Tasks of one transaction can perform ops at the same time, and the driver does not run two of them on one connection at once.
+5. `begin`, `commit` and `rollback` panic, with the text above. An op of these three inside a transaction block never reaches the driver, because the handler of the transaction answers it.
+6. `open_session(Some(p))` opens a savepoint only when `p` is the innermost open session of its connection. Otherwise it gives `Err(DBError.ExecError("another savepoint is open in this transaction"))` and opens nothing (*Savepoints form a stack*). Each savepoint has its own name, so `close_session` acts on the savepoint of its own session.
+
+A `Channel` is a synchronized object, not a shared cell (§3.6 *Synchronized objects*), so a handler that captures one is not homed. This driver for a database server is a pool of `size` connections. `pg_open_all`, `pg_begin`, `pg_savepoint`, `pg_end`, `pg_query`, `pg_query_auto` and `outside_block` are private functions of the package. The `pg_*` functions keep the connections and the state of each session in foreign memory, and they lock a connection for each call. `pg_savepoint` meets rule 6:
+
+```blink pending
+// a driver package for a database server
+import std.db.{DBError, Row, Session}
+
+pub type Pool {
+    conns: PgConns              // @ffi.opaque: the connections and their sessions, in foreign memory
+    free: Channel[Int]          // the index of each free connection
+}
+
+pub fn connect(url: Str, *, size: Int = 10) -> Result[Pool, DBError] ! Net.Connect, Async {
+    let conns = pg_open_all(url, size)?
+    let free = channel.new[Int](buffer: size)
+    for i in 0..size {
+        free.send(i)
+    }
+    Ok(Pool { conns: conns, free: free })
+}
+
+fn checkout(free: Channel[Int]) -> Result[Int, DBError] ! Async {
+    match free.recv() {         // a Blink wait: other tasks run while this one waits
+        Some(i) => Ok(i)
+        None => Err(DBError.ConnectionError("pool is closed"))
+    }
+}
+
+fn pool_handler(conns: PgConns, free: Channel[Int]) -> Handler[DB ! (Net.Connect, Async)] {
+    handler DB {
+        fn open_session(parent: Session?) -> Result[Session, DBError] {
+            match parent {
+                None => {
+                    let i = checkout(free)?
+                    match pg_begin(conns, i) {        // BEGIN; the slot holds i and a new generation
+                        Ok(slot) => Ok(Session.new(slot: slot))
+                        Err(e) => {
+                            free.send(i)
+                            Err(e)
+                        }
+                    }
+                }
+                Some(p) => Ok(Session.new(slot: pg_savepoint(conns, p.slot())?))
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            let (r, freed) = pg_end(conns, s.slot(), commit)    // the slot has ended after this call
+            match freed {
+                Some(i) => free.send(i)                         // a top session gives back its connection
+                None => {}
+            }
+            r
+        }
+        fn query_on(s: Session, sql: Template[DB]) -> Result[List[Row], DBError] {
+            pg_query(conns, s.slot(), sql)    // Err(ExecError("transaction has ended")) for an ended slot
+        }
+        fn query(sql: Template[DB]) -> Result[List[Row], DBError] {
+            let i = checkout(free)?
+            let r = pg_query_auto(conns, i, sql)                // autocommit
+            free.send(i)
+            r
+        }
+        fn begin() -> Result[(), DBError] { outside_block("begin") }
+        fn commit() -> Result[(), DBError] { outside_block("commit") }
+        fn rollback() -> Result[(), DBError] { outside_block("rollback") }
+        // the other session forms and the untagged ops follow query_on and query
+    }
+}
+```
+
+`connect(url, size: 1)` gives the one-connection case: the `Channel` holds one index, and a second `open_session(None)` waits until the first session closes. The `Pool` type implements `Scoped`, as the `Connection` of §4.7.2 does: `enter()` returns `pool_handler(self.conns, self.free)`, and `exit()` closes the connections.
+
+**No free connection.** When every connection is in use, `open_session(None)` waits in a Blink wait (§4.13, *A task that waits does not stop other tasks*), and other tasks run. The spec sets no time limit on this wait now, because `recv()` is the only blocking receive and it has no time limit (§4.13, *Channel operations*). A finite limit becomes a rule once a receive with a time limit exists. Known gap: a task that holds the only connection of a pool and then waits for the pool, such as a `bump()` that calls `bump()` from a task it spawns outside its block, waits for ever. The deadlock panic of §4.13 does not fire in a server, because a task in a foreign wait such as `accept` prevents it.
+
+`DBError` has a variant for the end of a driver's own wait limit (§4.4.13, *The errors of a read*). A driver that sets a limit on its wait for a connection gives `Err(DBError.PoolTimeout(msg))` when the limit ends. A server can map it to a status:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+import std.http.{Request, Response}
+
+fn handle(req: Request) -> Response ! DB {
+    match add_user(req.param("name") ?? "") {
+        Ok(_) => Response.ok("added")
+        Err(DBError.PoolTimeout(msg)) => Response.new(503, msg)
+        Err(e) => Response.internal_error("{e}")
+    }
+}
+```
+
+**Cost.** A homed handler runs one op at a time, on its home task (§2.8, *Handlers in a spawned task*). A driver handler is not homed, so tasks that use it run their DB ops at the same time, each on its own connection. The number of DB calls that run at the same time is limited by the size of the pool and by the limit on foreign waits (§4.13, *The limit on foreign waits*).
+
+**Known gap: a failed commit.** `exit(true)` runs the commit, and `exit()` has no error channel (§4.7.2, *`exit()` constraints*). So a commit that the database refuses, such as a Postgres `SERIALIZABLE` commit that fails with `40001`, does not reach the code after the block. The block gives the value of its body.
+
+(Panel vote: 6-0 that a transaction block runs on its own session and that tasks spawned inside it join it, 6-0 for `with db.transaction()? { }`, 6-0 for the session interface, 6-0 for `ExecError` after the block, 6-0 for the rules of a driver handler, 6-0 for a wait with no time limit now, 5-1 for `PoolTimeout` (Minimalism dissented), 6-0 in round 2 for the panic outside a block, 6-0 that `prepare` stays outside that rule, 6-0 for savepoints, 6-0 for the cost model. See [DB Tasks and Transactions rationale](../decisions/db-tasks-and-transactions.md). This replaces the manual-API part of [db-module-design.md](../decisions/db-module-design.md) Q6.)
 
 **History:** Originally specified as special syntax (3-1 vote, see [transaction-block-syntax.md](../decisions/transaction-block-syntax.md)). Superseded by the general `Scoped` mechanism (5-0 vote, see [scoped-block-mechanism.md](../decisions/scoped-block-mechanism.md)), which gives the same block semantics through a trait.
 
@@ -4600,7 +4988,7 @@ test "echo_upper prints each line in capitals" {
 ```blink fragment
 effect DB {
     effect Read {
-        // query, query_one
+        // query, query_one; the session forms (§4.4.4)
         fn prepare(sql: Template[DB]) -> Result[Stmt, DBError]
         fn bind(s: Stmt, idx: Int, val: TemplateValue) -> Result[(), DBError]
         fn column(s: Stmt, idx: Int) -> TemplateValue
@@ -4608,7 +4996,7 @@ effect DB {
         fn finalize(s: Stmt) -> Result[(), DBError]
     }
     effect Write {
-        // exec, execute, begin, commit, rollback
+        // exec, execute, begin, commit, rollback; the session ops (§4.4.4)
         fn step(s: Stmt) -> Result[Int, DBError]
     }
 }
@@ -4765,7 +5153,7 @@ A `Stmt` reads by index and a `Row` reads by name. `s.get("id")` is a type error
 pub fn Stmt.new() -> Stmt ! State
 ```
 
-Each call of `Stmt.new()` gives a new token, and that token is not `==` to any other token. A driver and a mock make tokens in the same way, so a token does not show which handler made it. Each handler keeps its own record of the tokens that it made, usually a `Map[Stmt, ...]` that the handler captures (§4.7.2 shows a driver). A token that is not in this record is a token that the handler did not make. There is no getter that reads a value back from a token.
+Each call of `Stmt.new()` gives a new token, and that token is not `==` to any other token. A driver and a mock make tokens in the same way, so a token does not show which handler made it. Each handler keeps its own record of the tokens that it made: a mock usually keeps a `Map[Stmt, ...]` that it captures, and a driver handler keeps the record where no other task shares it as a cell, such as behind a `Channel` (§4.7.2 shows a driver). A `Stmt` belongs to the session or the connection that made it, not to the pool (§4.4.4). A token that is not in this record is a token that the handler did not make. There is no getter that reads a value back from a token.
 
 **Why `Stmt.new()` has `State` in its row.** A call with an empty row is pure, so a compiler may reuse, merge, move or delete it (§4.16.3; §3.6 *Hash Contract and Seeding*; §9.1 *What `! ()` Claims on an `@ffi` Decl*). With an empty row, two calls of `Stmt.new()` could give the same token. `State` stops this, and it has no run-time cost (§4.16.1). `Map.new()` needs no row: code sees that a map is new through the writes to it, but code sees that a token is new only through `==`. A private fn that calls `Stmt.new()` gets `State` in its effective row with no change to its signature. A `pub fn` writes `State` in its row (E0552). `main` and each test block hold `State`, so a test can call `Stmt.new()` as written. A driver puts `State` in the clause row of its handler for the same reason: its `prepare` clause calls `Stmt.new()`.
 
@@ -5316,6 +5704,7 @@ pub type DBError {
     ExecError(msg: Str)
     ConnectionError(msg: Str)
     ColumnError(msg: Str)    // a read of a Row or a Stmt found no usable value
+    PoolTimeout(msg: Str)    // a driver's own limit on its wait for a connection ended (§4.4.4)
     NotFound
 }
 ```
@@ -5851,7 +6240,7 @@ fn stub() {
 - Without `as`, a scoped value runs `enter()` and `exit(ok)` as before, and the compiler discards the `Context`. This is legal for every `Context`.
 - `on_panic(f)` gives no value, so `with on_panic(f) as x` is E0565 and not E0839 (§2.20 *Panic Hook: `on_panic`*).
 
-```blink
+```blink pending
 with mock_db(fixtures) {
     // Handler[DB]: installed
 }
@@ -5860,12 +6249,12 @@ with mock_db(fixtures) as h {
     // The same install. h is the same handler value
 }
 
-with db.transaction() {
-    // Scoped value: enter() and exit(ok) run. The Context is discarded
+with db.transaction()? {
+    // Scoped effect handler: enter() and exit(ok) run, and the with installs the Context
 }
 
-with db.transaction() as tx {
-    // The same, and tx is the Context
+with db.transaction()? as tx {
+    // The same, and tx is the Context: the handler that the with installs
 }
 ```
 
@@ -5877,17 +6266,17 @@ The rightmost item is the innermost. In `with a, b { body }`, `b` is inside `a`:
 
 All forms can appear in the same comma-separated `with`:
 
-```blink
+```blink pending
 with mock_db(fixtures), fs.open("x.txt")? as f {
     // mock_db provides DB handler, f is a Closeable file handle
 }
 
-with mock_db(fixtures), db.transaction() {
-    // mock_db provides DB handler, transaction is a scoped value
+with mock_db(fixtures), db.transaction()? {
+    // mock_db provides DB handler, the transaction opens its session on it
 }
 
-with pg_connect(url)?, db.transaction() {
-    // pg_connect(url)? installs the DB handler; db.transaction() uses it
+with pg_connect(url)?, db.transaction()? {
+    // pg_connect(url)? installs the DB handler; db.transaction()? opens a session on it
 }
 ```
 
@@ -6555,9 +6944,9 @@ This is the same behavior as `async.scope { }` — the block runs in the caller'
 
 #### Usage
 
-```blink
+```blink pending
 // With binding — Context is meaningful
-with db.transaction() as tx {
+with db.transaction()? as tx {
     db.execute(t"INSERT INTO orders ...")?
 }
 
@@ -6567,7 +6956,7 @@ with metrics.timer("request_duration") {
 }
 
 // As an expression
-let result = with db.transaction() {
+let result = with db.transaction()? {
     db.query_one(t"SELECT count(*) FROM users")?
 }
 ```
@@ -6627,64 +7016,82 @@ A type that writes both `impl Closeable` and `impl Scoped` has two overlapping i
 
 A `Scoped` type whose `Context` is `Handler[E]` is a **scoped effect handler**. The `with` block installs the handler that `enter()` returns, for the block body only. This joins an effect handler and a cleanup in one `with` item.
 
-A database driver is a scoped effect handler for `DB`. `std.db` holds the `DB` interface and no driver; a driver comes from a package. The SQLite driver is the package `blinklang/sqlite`. The example below is part of that package. `sqlite_open`, `sqlite_handler` and `sqlite_close` are private functions of the package. The `@ffi` bindings under them declare their rows (§9.1, *Foreign Rows Inside a Built-in Effect's Handler*). `sqlite_open` returns `Result[Sqlite3, DBError]`, with `Err(ConnectionError(..))` when the open fails:
+A database driver is a scoped effect handler for `DB`. `std.db` holds the `DB` interface and no driver; a driver comes from a package. The SQLite driver is the package `blinklang/sqlite`. The example below is part of that package. `sqlite_open`, `sqlite_handler` and `sqlite_close` are private functions of the package. The `@ffi` bindings under them declare their rows (§9.1, *Foreign Rows Inside a Built-in Effect's Handler*). `sqlite_open` returns `Result[Sqlite3, DBError]`, with `Err(ConnectionError(..))` when the open fails.
 
-```blink
+The handler is a driver handler (§4.4.4, *Driver handlers*), so its captures reach no shared cell. It has one connection, and it keeps the state of that connection in two `Channel`s with a buffer of 1. `free` holds a `()` while no session holds the connection. `state` holds a `ConnState` while no op runs on the connection: an op takes the state out with `recv`, uses it, and puts it back with `send`. A `Channel` is a synchronized object, so the handler is not homed, and each op of a task that waits for the connection waits in `recv`, a Blink wait (§4.13):
+
+```blink pending
 // the package blinklang/sqlite
 type Entry {
-    Open(raw: RawStmt)
+    Open(raw: RawStmt, owner: Int)    // owner: the slot of the session that made it, or 0
     Finalized
+}
+
+type ConnState {
+    stmts: Map[Stmt, Entry]
+    open: List[Int]    // the slots of the open session and its savepoints, outermost first
+    next: Int          // the slot of the next session
+    closed: Bool
 }
 
 pub type Connection {
     handle: Sqlite3
-    stmts: Map[Stmt, Entry]
-    closed: List[Bool]    // empty while the connection is open; one entry after exit closes it
+    free: Channel[()]
+    state: Channel[ConnState]
 }
 
 impl Scoped for Connection {
-    type Context = Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)]
+    type Context = Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)]
 
-    fn enter(self) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)] {
-        sqlite_handler(self.handle, self.stmts, self.closed)
+    fn enter(self) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)] {
+        sqlite_handler(self.handle, self.free, self.state)
     }
 
-    fn exit(self, ok: Bool) ! FS.Read, FS.Write, FS.Delete {
-        let mut stmts = self.stmts    // a second name for the same cell
-        for (s, e) in stmts.entries() {
-            match e {
-                Open(raw) => {
-                    sqlite_finalize(raw)
-                    stmts.insert(s, Entry.Finalized)
+    fn exit(self, ok: Bool) ! FS.Read, FS.Write, FS.Delete, Async {
+        let mut st = lock(self.state)
+        if !st.closed {
+            for (s, e) in st.stmts.entries() {
+                match e {
+                    Open(raw, _) => {
+                        sqlite_finalize(raw)
+                        st.stmts.insert(s, Entry.Finalized)
+                    }
+                    Finalized => {}
                 }
-                Finalized => {}
             }
-        }
-        if self.closed.is_empty() {
             sqlite_close(self.handle)
-            let mut closed = self.closed
-            closed.push(true)
+            st.closed = true
         }
+        self.state.send(st)
     }
 }
 
-pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete {
+pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete, Async {
     let handle = sqlite_open(path)?
-    Ok(Connection { handle: handle, stmts: Map.new(), closed: List.new() })
+    let free = channel.new[()](buffer: 1)
+    free.send(())
+    let state = channel.new[ConnState](buffer: 1)
+    state.send(ConnState { stmts: Map.new(), open: [], next: 1, closed: false })
+    Ok(Connection { handle: handle, free: free, state: state })
+}
+
+// the driver never closes `state`, so `recv` always gives a value
+fn lock(state: Channel[ConnState]) -> ConnState ! Async {
+    state.recv().unwrap()
 }
 ```
 
-The clause row ends in `State`, because the `prepare` clause of the handler calls `Stmt.new()` (§4.4.10).
+The clause row ends in `State` and `Async`. `State` is there because the `prepare` clauses of the handler call `Stmt.new()` (§4.4.10), and `Async` because the clauses wait in `recv`.
 
 A program adds the package to blink.toml and imports it. The package `org/name` is imported as `import org.name` (§8.9.7). The `with` discharges `DB`. The enclosing fn declares the clause row that the package declares. `setup` is private, so its effective row gets `State` with no change to its signature (§4.16.1). A `pub fn` that holds the `with` writes `State` in its row too (E0552):
 
-```blink
+```blink pending
 // blink.toml  [dependencies]  "blinklang/sqlite" = { git = "https://github.com/blinklang/sqlite.git", tag = "v0.1.0" }
 import std.db
 import blinklang.sqlite
 
 fn setup() -> Result[(), DBError]
-    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async {
     with sqlite.connect(":memory:")? {
         db.exec(t"CREATE TABLE users (name TEXT)")?
     }
@@ -6694,61 +7101,179 @@ fn setup() -> Result[(), DBError]
 
 A driver package exports `connect`, and `connect` returns `Result[Connection, DBError]`, where `Connection` implements `Scoped` with a `Context` of `Handler[DB ! R]`. This is a convention for driver packages, not a rule the compiler checks. (Panel vote: 6-0. See [Database Driver Package rationale](../decisions/db-driver-package.md).)
 
-The handler of a driver's connection owns the `Stmt` values that it makes (§4.4.10). It keeps them in a map. `connect` makes the map, `Connection` holds it, and `enter` gives it to the handler. `prepare` makes a token with `Stmt.new()` and adds it to the map. `finalize` keeps the token in the map and marks it as finalized. `prepare` and `step` first check that the connection is open. `step` and `finalize` then look up their token. This part of `sqlite_handler` shows `prepare`, `step` and `finalize`. `sqlite_prepare`, `sqlite_step` and `sqlite_finalize` are private functions of the package:
+The handler of a driver's connection owns the `Stmt` values that it makes (§4.4.10). It keeps them in the map of `ConnState`. `connect` makes the map, and the `state` channel holds it. `prepare` makes a token with `Stmt.new()` and adds it to the map, with the slot of the session that made it. `finalize` keeps the token in the map and marks it as finalized. Each op first checks that the connection is open, and an op on a session checks that the session is still open. An op with no session, such as `exec` or the `step` of a `Stmt` from an autocommit `prepare`, first waits in `free`, so that it never runs in the transaction of another task. `close_session` takes the session out of `open` before it runs the SQL, so the session has ended even if `COMMIT` fails. A savepoint has the name `blink_sp_<slot>`, so `close_session` releases or rolls back the savepoint of its own session. Savepoints of one connection form a stack, so `open_session` opens a savepoint only under the innermost open session. Two tasks of one transaction that each open a nested block at the same time get `Err(ExecError("another savepoint is open in this transaction"))` for the second one. When a connection has closed, `check` gives `ConnectionError` before it looks at the session. This part of `sqlite_handler` shows `open_session`, `close_session`, `exec_on`, `exec`, `step` and `begin`. `sqlite_exec`, `sqlite_savepoint` and `sqlite_step` are private functions of the package. `sqlite_savepoint(handle, verb, slot)` runs `<verb> blink_sp_<slot>`:
 
-```blink
-fn check_open(closed: List[Bool]) -> Result[(), DBError] {
-    if closed.is_empty() { Ok(()) } else { Err(ConnectionError("connection is closed")) }
+```blink pending
+// Err for a closed connection, or for a session that has ended
+fn check(st: ConnState, s: Session?) -> Result[(), DBError] {
+    if st.closed {
+        return Err(ConnectionError("connection is closed"))
+    }
+    match s {
+        None => Ok(())
+        Some(s) => if st.open.contains(s.slot()) { Ok(()) } else { Err(ExecError("transaction has ended")) }
+    }
 }
 
-fn sqlite_handler(handle: Sqlite3, mut stmts: Map[Stmt, Entry], closed: List[Bool])
-    -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)] {
+// savepoints of one connection form a stack, so a new one opens only under the innermost
+fn check_parent(st: ConnState, parent: Session?) -> Result[(), DBError] {
+    check(st, parent)?
+    match parent {
+        None => Ok(())
+        Some(p) => {
+            if st.open.last() == Some(p.slot()) { Ok(()) } else { Err(ExecError("another savepoint is open in this transaction")) }
+        }
+    }
+}
+
+// the slot of the session that made s, or 0
+fn owner(state: Channel[ConnState], s: Stmt) -> Int ! Async {
+    let st = lock(state)
+    let o = match st.stmts.get(s) {
+        Some(Open(_, slot)) => slot
+        _ => 0
+    }
+    state.send(st)
+    o
+}
+
+fn outside_block(op: Str) -> Result[(), DBError] {
+    panic("db.{op} outside a transaction block\n  = help: use `with db.transaction()? \{ }`; inside it, db.begin() opens a savepoint")
+}
+
+fn sqlite_handler(handle: Sqlite3, free: Channel[()], state: Channel[ConnState])
+    -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)] {
     handler DB {
-        fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] {
-            check_open(closed)?
-            let raw = sqlite_prepare(handle, sql)?
-            let s = Stmt.new()
-            stmts.insert(s, Entry.Open(raw))
-            Ok(s)
+        fn open_session(parent: Session?) -> Result[Session, DBError] {
+            if parent == None {
+                let _ = free.recv()           // waits while another session holds the connection
+            }
+            let mut st = lock(state)
+            let slot = st.next
+            let r = match check_parent(st, parent) {
+                Err(e) => Err(e)
+                Ok(_) => match parent {
+                    None => sqlite_exec(handle, t"BEGIN")
+                    Some(_) => sqlite_savepoint(handle, "SAVEPOINT", slot)
+                }
+            }
+            match r {
+                Ok(_) => {
+                    st.open.push(slot)
+                    st.next += 1
+                    state.send(st)
+                    Ok(Session.new(slot: slot))
+                }
+                Err(e) => {
+                    state.send(st)
+                    if parent == None {
+                        free.send(())
+                    }
+                    Err(e)
+                }
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            let mut st = lock(state)
+            match check(st, Some(s)) {
+                Ok(_) => {}
+                Err(e) => {
+                    state.send(st)
+                    return Err(e)
+                }
+            }
+            // s ends here, with each savepoint opened under it, whatever the SQL below gives
+            while st.open.last() != Some(s.slot()) {
+                let _ = st.open.pop()
+            }
+            let _ = st.open.pop()
+            let top = st.open.is_empty()
+            let r = match (top, commit) {
+                (true, true) => sqlite_exec(handle, t"COMMIT")
+                (true, false) => sqlite_exec(handle, t"ROLLBACK")
+                (false, true) => sqlite_savepoint(handle, "RELEASE SAVEPOINT", s.slot())
+                (false, false) => match sqlite_savepoint(handle, "ROLLBACK TO SAVEPOINT", s.slot()) {
+                    Ok(_) => sqlite_savepoint(handle, "RELEASE SAVEPOINT", s.slot())
+                    Err(e) => Err(e)
+                }
+            }
+            if top && r.is_err() {
+                let _ = sqlite_exec(handle, t"ROLLBACK")    // the connection goes back with no open transaction
+            }
+            state.send(st)
+            if top {
+                free.send(())
+            }
+            r
+        }
+        fn exec_on(s: Session, sql: Template[DB]) -> Result[(), DBError] {
+            let st = lock(state)
+            let r = match check(st, Some(s)) {
+                Ok(_) => sqlite_exec(handle, sql)
+                Err(e) => Err(e)
+            }
+            state.send(st)
+            r
+        }
+        fn exec(sql: Template[DB]) -> Result[(), DBError] {
+            let _ = free.recv()               // autocommit: waits while a session holds the connection
+            let st = lock(state)
+            let r = match check(st, None) {
+                Ok(_) => sqlite_exec(handle, sql)
+                Err(e) => Err(e)
+            }
+            state.send(st)
+            free.send(())
+            r
         }
         fn step(s: Stmt) -> Result[Int, DBError] {
-            check_open(closed)?
-            match stmts.get(s) {
-                Some(Open(raw)) => sqlite_step(handle, raw)
-                Some(Finalized) => Err(ExecError("statement is finalized"))
-                None => Err(ExecError("statement belongs to another connection"))
+            let auto = owner(state, s) == 0
+            if auto {
+                let _ = free.recv()           // as for exec
             }
-        }
-        fn finalize(s: Stmt) -> Result[(), DBError] {
-            match stmts.get(s) {
-                Some(Open(raw)) => {
-                    sqlite_finalize(raw)
-                    stmts.insert(s, Entry.Finalized)
-                    Ok(())
+            let st = lock(state)
+            let r = match check(st, None) {
+                Err(e) => Err(e)
+                Ok(_) => match st.stmts.get(s) {
+                    Some(Open(raw, 0)) => sqlite_step(handle, raw)
+                    Some(Open(raw, slot)) => {
+                        if st.open.contains(slot) { sqlite_step(handle, raw) } else { Err(ExecError("transaction has ended")) }
+                    }
+                    Some(Finalized) => Err(ExecError("statement is finalized"))
+                    None => Err(ExecError("statement belongs to another connection"))
                 }
-                Some(Finalized) => Ok(())    // a second finalize does nothing
-                None => Err(ExecError("statement belongs to another connection"))
             }
+            state.send(st)
+            if auto {
+                free.send(())
+            }
+            r
         }
-        // the other operations of DB look up the token in the same way
+        fn begin() -> Result[(), DBError] { outside_block("begin") }
+        fn commit() -> Result[(), DBError] { outside_block("commit") }
+        fn rollback() -> Result[(), DBError] { outside_block("rollback") }
+        // query_on, query_one_on, execute_on and prepare_on follow exec_on, and
+        // query, query_one, execute and prepare follow exec; prepare_on stores
+        // Entry.Open(raw, s.slot()), and prepare stores Entry.Open(raw, 0).
+        // bind, column, reset and finalize look up the token as step does
     }
 }
 ```
 
-A token from a mock, or from the handler of another connection, is not in `stmts`, so the driver gives the first Err of §4.4.10. A finalized token stays in `stmts`, so a later operation on it gives `Err(ExecError("statement is finalized"))`.
+The handler runs one op on the connection at a time, because each op holds the `ConnState` while it runs. That meets rule 4 of a driver handler: the tasks of one transaction can perform ops at the same time, and the second op waits in `recv` until the first one puts the state back. A token from a mock, or from the handler of another connection, is not in `stmts`, so the driver gives the first Err of §4.4.10. A finalized token stays in `stmts`, so a later operation on it gives `Err(ExecError("statement is finalized"))`.
 
-**The exit sweep.** `exit()` runs after the handler is uninstalled (*Order* below), so it cannot call the handler. It reaches the map through `self`. `Map` is a shared cell (§3.6 *Shared cells*), so `self.stmts` in `exit` is the same map that the handler writes. It is not a stale copy: do not copy it or call `clone()`, or the sweep finds no statement. `let mut stmts = self.stmts` makes a second name for that cell, because `self` is not a mutable root (§3.2.2). `closed` is a shared cell in the same way.
+**The exit sweep.** `exit()` runs after the handler is uninstalled (*Order* below), so it cannot call the handler. It reaches the state through `self.state`. The channel holds the one `ConnState`, so `exit()` takes the same state that the handler uses. It does not need to copy it. `recv` and `send` copy the map each time it crosses the channel (§4.13 *Channel operations*), so each op pays for a copy of the map.
 
-The sweep runs before the close, because the native close fails while a statement is open. It finalizes each `Open` entry and writes `Entry.Finalized` for it, so a second sweep over the same map finalizes nothing. The map is made in `connect`, before `enter()`, so it does not break *Acquire before the block*: `enter()` hands nothing new to `exit()`. This is a convention for driver packages, like `connect`. The compiler does not check it. A finalized entry stays in the map for the life of the connection, because a later operation on it must get "statement is finalized". So the map grows by one entry per `prepare`.
+The sweep runs before the close, because the native close fails while a statement is open. It finalizes each `Open` entry and writes `Entry.Finalized` for it, then sets `closed`. A second sweep over the same state sees `closed` and does nothing. The channels are made in `connect`, before `enter()`, so they do not break *Acquire before the block*: `enter()` hands nothing new to `exit()`. `exit()` does not close the channels. A task that still has the handler after the `with` gets `Err(ConnectionError("connection is closed"))`, and a `send` on a closed channel would panic. This is a convention for driver packages, like `connect`. The compiler does not check it. A finalized entry stays in the map for the life of the connection, because a later operation on it must get "statement is finalized". So the map grows by one entry per `prepare`.
 
 When the `with` exits, the driver finalizes every `Stmt` that is still open. A `Stmt` kept past its `with` and used under the handler of a second connection gives `Err(ExecError("statement belongs to another connection"))`:
 
-```blink
+```blink pending
 import std.db
 import blinklang.sqlite
 
 fn late(a: Str, b: Str) -> Result[(), DBError]
-    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, IO {
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO {
     let mut kept: Option[Stmt] = None
     with sqlite.connect(a)? {
         kept = Some(db.prepare("SELECT 1")?)
@@ -6766,11 +7291,11 @@ fn late(a: Str, b: Str) -> Result[(), DBError]
 }
 ```
 
-A second `with` on the same `Connection` runs `exit()` a second time. The marks and `closed` make that safe. The sweep finds no `Open` entry, `closed` is not empty so the close does not run again, and the handler of the second `with` gives `Err(ConnectionError("connection is closed"))` for a new statement. W0611 (§5.5) still warns about the second `with`:
+A second `with` on the same `Connection` runs `exit()` a second time. The marks and `closed` make that safe. The sweep finds `closed` set, so it does nothing and the close does not run again, and the handler of the second `with` gives `Err(ConnectionError("connection is closed"))` for a new statement. W0611 (§5.5) still warns about the second `with`:
 
-```blink
+```blink pending
 fn twice(path: Str) -> Result[(), DBError]
-    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, IO {
+    ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO {
     let c = sqlite.connect(path)?
     with c {
         let s = db.prepare("SELECT 1")?
@@ -6781,7 +7306,7 @@ fn twice(path: Str) -> Result[(), DBError]
             Ok(_) => {}
             Err(e) => io.println("{e}")    // prints: connection_error: connection is closed
         }
-    }    // exit: no Open entry, and no second close
+    }    // exit: closed is set, so no sweep and no second close
     Ok(())
 }
 ```
@@ -6812,7 +7337,7 @@ The rule applies only when `T.Context` normalizes to `Handler[E]` with a concret
 
 **Acquire before the block.** `self` is passed by value, so `enter()` cannot hand new state to `exit()`. A scoped effect handler therefore holds its resource from construction, like a `Closeable`. Build it in the `with` item, as `sqlite.connect` does above. Entering the same value in two `with` blocks runs `exit()` twice; W0611 (§5.5) warns about it.
 
-A second `exit()` on a value whose resource is already released should do nothing, or should fail with a defined error. The stdlib's native handles do this: after `close`, a call on the handle returns an error such as `Err(ConnectionError("connection is closed"))`, not a use-after-free. The `Connection` above does this: the sweep marks each entry, and `closed` guards the close. This is guidance for user impls, not a rule the compiler checks. `std.testing`'s `Cleanup` runs its action on each `exit()`, so a second entry runs the action a second time.
+A second `exit()` on a value whose resource is already released should do nothing, or should fail with a defined error. The stdlib's native handles do this: after `close`, a call on the handle returns an error such as `Err(ConnectionError("connection is closed"))`, not a use-after-free. The `Connection` above does this: the sweep marks each entry, and the `closed` field of its state guards the close. This is guidance for user impls, not a rule the compiler checks. `std.testing`'s `Cleanup` runs its action on each `exit()`, so a second entry runs the action a second time.
 
 The clause row of the handler is part of `Context`. `Handler[DB]` here would claim that the driver performs nothing outside the handler, which is false for a driver that opens files. `":memory:"` does not change this: the row is a bound on every path of the driver, not a prediction for one call (§9.1, *Foreign Rows Inside a Built-in Effect's Handler*).
 
@@ -6834,22 +7359,25 @@ Because `exit(false)` cannot observe *which* path triggered the unwind, handler 
 
 `Scoped` bindings follow the same scoping rules as `Closeable` bindings (E0601, E0602). This includes the `Handler[E]` that `as` binds for a scoped effect handler: that handler uses a resource that `exit()` releases. A `Scoped` binding cannot be sent to a spawned task:
 
-```blink
-fn bad_example() ! DB, Async {
-    with db.transaction() as tx {
+```blink pending
+fn bad_example() -> Result[(), DBError] ! DB, Async {
+    with db.transaction()? as tx {
         async.spawn(fn() {
             // COMPILE ERROR: `tx` escapes Scoped scope
             use_tx(tx)
         })
     }
+    Ok(())
 }
 ```
+
+A task that is spawned inside the block does not need `tx`. Its `db.*` ops reach the handler of the transaction, because that handler is in force at the spawn site, and they join the transaction (§4.4.4, *Tasks in a transaction*).
 
 #### Relationship to existing scoped blocks
 
 | Block form | Mechanism | Migration status |
 |-----------|-----------|-----------------|
-| `db.transaction { }` | `Scoped` | Migrated — uses `with db.transaction() { }` |
+| `db.transaction { }` | `Scoped` | Migrated — uses `with db.transaction()? { }` |
 | `async.scope { }` | Special syntax | v1: remains special syntax. v2: migrate to `Scoped` |
 
 `async.scope` is not a `Scoped` type in v1, because its structured concurrency semantics (task cancellation, panic propagation, implicit join at scope exit) need more than `enter()/exit()` provides. Once `Scoped` proves itself on simpler use cases, `async.scope` migration will be evaluated for v2.
