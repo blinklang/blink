@@ -4150,14 +4150,23 @@ fn cc_enum_variant_call(node: Int, owner: Str, method: Str) -> Int ! Diag.Report
 // lowered. That is what keeps a field with no C form from refusing after the statements
 // lowering an operand can hoist.
 pub fn cc_enum_variant_construct(node: Int, tid: Int, vnode: Int, owner: Str, method: Str, values: List[Int]) -> Int ! State, Diag.Report {
+    let _td = ensure_typedef_for(tid)
+    let arity = values.len()
+    let payload = cc_variant_payload(node, tid, values)
+    if payload.len() != arity { return -1 }
+    cc_enum_variant_build(node, tid, vnode, owner, method, payload)
+}
+
+// The same arm from a payload that is already lowered, in declared order and in the
+// physical form each field was declared with. A caller that holds the value in a local, and
+// not as a written expression, builds the arm here.
+fn cc_enum_variant_build(node: Int, tid: Int, vnode: Int, owner: Str, method: Str, payload: List[Int]) -> Int ! State, Diag.Report {
     let rec = cc_local(tid, node)
     if cc_stopped(rec) { return -1 }
     let _td = ensure_typedef_for(tid)
     let macro = c_variant_discriminant(tid, vnode)
     if diag_is_ice_seg(macro) { return cc_variant_tag_unspellable(node, owner, method, macro) }
-    let arity = values.len()
-    let payload = cc_variant_payload(node, tid, values)
-    if payload.len() != arity { return -1 }
+    let arity = payload.len()
     // A transparent newtype is spelled as the value it wraps: one variant, one field, and
     // no tag beside it in its C shape (tid_holds_tag_member answers false for it the same
     // way it does for a payload-less enum). The construct is that value itself, not a
@@ -4830,6 +4839,7 @@ fn cc_channel_hand(node: Int, obj: Int, op: ChannelOp) -> Int ! Diag.Report {
     match op {
         ChannelOp.Send => cc_channel_send(node, obj)
         ChannelOp.Recv => cc_channel_recv(node, obj)
+        ChannelOp.RecvTimeout => cc_channel_recv_timeout(node, obj)
     }
 }
 
@@ -5317,6 +5327,7 @@ fn cc_template_method(node: Int, obj: Int, op: Str, want: Int) -> Int ! Diag.Rep
 
 // The one entry point every receive calls, a direct `ch.recv()` and a for-in drain alike.
 let channel_recv_op = "channel_recv_value_sited"
+let channel_recv_timeout_op = "channel_recv_timeout_value_op"
 // A for-in over a Str decodes one Char per call and moves a byte position past it.
 let str_next_char_op = "str_next_char"
 let channel_send_op = "channel_send_value_parts_sited"
@@ -5387,6 +5398,64 @@ fn cc_channel_recv(node: Int, obj: Int) -> Int ! Diag.Report {
     cg_expr_push_pending(node, ir_if(node, cc_channel_recv_call(node, shape, answer, receiver, elem),
         ir_block(node, [ir_assign(node, cc_temp_ref(node, tid, carrier, held), some)]),
         ir_block(node, [ir_assign(node, cc_temp_ref(node, tid, carrier, held), none)])))
+    cc_temp_ref(node, tid, carrier, held)
+}
+
+// `ch.recv_timeout(wait)` answers Value for a value taken, Closed once the channel is closed
+// and drained, and TimedOut when `wait` passed with neither. The runtime answers 1, 0 or 2,
+// and the element local is read only for 1.
+fn cc_channel_recv_timeout(node: Int, obj: Int) -> Int ! Diag.Report {
+    let given = sublist_length(node_args(node))
+    if given != 1 { return cc_intrinsic_arity_wrong(node, TyKind.Channel, "recv_timeout", 1, given) }
+    let tid = tid_of_node(node)
+    if tid < 0 { return -1 }
+    let carrier = cc_local(tid, node)
+    if cc_stopped(carrier) { return -1 }
+    let container = tid_of_node(obj)
+    if container < 0 { return -1 }
+    let shape = cc_slot_shape(node, container, TyKind.Channel, Slot.Inner1)
+    if cc_shape_stopped(shape) { return -1 }
+    let status = cc_local(TYPE_INT, node)
+    if cc_stopped(status) { return -1 }
+    let flag = cc_local(TYPE_BOOL, node)
+    if cc_stopped(flag) { return -1 }
+    let decl = tc_tid_decl_node(tid)
+    let value_node = cc_variant_node(decl, "Value")
+    let closed_node = cc_variant_node(decl, "Closed")
+    let timed_node = cc_variant_node(decl, "TimedOut")
+    if value_node < 0 || closed_node < 0 || timed_node < 0 { return cc_variant_not_declared(node, "Received", "Value") }
+    let receiver = lower_expr(obj)
+    if receiver < 0 { return -1 }
+    let wait = lower_expr_as_value(sublist_get(node_args(node), 0))
+    if wait < 0 { return -1 }
+    let _td = ensure_typedef_for(tid)
+    let elem = c_mint_local("recv")
+    cg_expr_push_pending(node, ir_let(shape.tid, node, shape.value.c_spelling, elem, shape.value.slot_form, -1))
+    let held = c_mint_local("recv")
+    cg_expr_push_pending(node, ir_let(tid, node, carrier.c_spelling, held, carrier.slot_form, -1))
+    let into = ir_unary(shape.tid, node, pointer_spelling(shape.value.c_spelling), "&",
+        cc_temp_ref(node, shape.tid, shape.value, elem))
+    let code = c_mint_local("recv")
+    let ran = ir_call_runtime(TYPE_INT, node, status.c_spelling, c_runtime_helper(channel_recv_timeout_op), status.slot_form,
+        cc_wait_args(node, [receiver, into, wait]))
+    cg_expr_push_pending(node, ir_let(TYPE_INT, node, status.c_spelling, code, status.slot_form, ran))
+    let mem = cc_variant_field_layout(node, tid, shape.tid)
+    if cc_stopped(mem) { return -1 }
+    let stored = cg_expr_field_stored(shape.tid, node, mem, cc_temp_ref(node, shape.tid, shape.value, elem))
+    if stored < 0 { return -1 }
+    let got = cc_enum_variant_build(node, tid, value_node, "Received", "Value", [stored])
+    let closed = cc_enum_variant_build(node, tid, closed_node, "Received", "Closed", [])
+    let timed = cc_enum_variant_build(node, tid, timed_node, "Received", "TimedOut", [])
+    if got < 0 || closed < 0 || timed < 0 { return -1 }
+    let is_got = ir_binary(TYPE_BOOL, node, flag.c_spelling, "==",
+        ir_var_ref(TYPE_INT, node, status.c_spelling, code, status.slot_form), ir_const(TYPE_INT, node, status.c_spelling, "1"))
+    let is_closed = ir_binary(TYPE_BOOL, node, flag.c_spelling, "==",
+        ir_var_ref(TYPE_INT, node, status.c_spelling, code, status.slot_form), ir_const(TYPE_INT, node, status.c_spelling, "0"))
+    cg_expr_push_pending(node, ir_if(node, is_got,
+        ir_block(node, [ir_assign(node, cc_temp_ref(node, tid, carrier, held), got)]),
+        ir_block(node, [ir_if(node, is_closed,
+            ir_block(node, [ir_assign(node, cc_temp_ref(node, tid, carrier, held), closed)]),
+            ir_block(node, [ir_assign(node, cc_temp_ref(node, tid, carrier, held), timed)]))])))
     cc_temp_ref(node, tid, carrier, held)
 }
 

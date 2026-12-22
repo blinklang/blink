@@ -615,7 +615,7 @@ fn main() {
 
 **A module named as one of these names.** The std module `std.channel` declares `Received` (§4.13, *Receiving with a time limit*), so its import binds the qualifier `channel`. `channel.new` is still the built-in form, and `std.channel` never declares a `new`. `channel.Received` is the type of the module. A variant behind the qualifier is E1007, as for every module (§3.5):
 
-```blink pending
+```blink
 import std.channel.{Received}
 import std.time.{Duration}
 
@@ -8510,7 +8510,7 @@ The two receives end in these ways:
 
 A `match` on the result needs no import of `Received`, because a bare variant is legal in a pattern (§3.4):
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn next_job(jobs: Channel[Str]) -> Str ! Async {
@@ -8524,7 +8524,7 @@ fn next_job(jobs: Channel[Str]) -> Str ! Async {
 
 A `match` that leaves out `Closed` or `TimedOut` is E0004 (NonExhaustiveMatch). `Received` is not an `Option` or a `Result`, and it has no methods of its own, so the short forms that would treat "closed" and "timed out" as one do not compile:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn take(ch: Channel[Int]) -> Int? ! Async {
@@ -8544,7 +8544,7 @@ A `_` arm compiles and still puts the two endings together, so write all three a
 
 A program imports the type to write its name: in a signature, or to build a value. Without the import the name is E0507 (UnknownType), and the help gives the import line. A type named `Received` in a program is an ordinary type, and it does not change what `recv_timeout` returns:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn poll(ch: Channel[Int]) -> Received[Int] ! Async {    // error[E0507]: help: import std.channel.{Received}
@@ -8560,7 +8560,7 @@ The rules of the wait:
 - **The limit covers one call.** A loop of three calls can wait for three limits.
 - **The clock is the real monotonic clock.** No `Time` handler answers this wait, so the row has no `Time`. Under `mock_clock` (§8.10.3) the call still waits in real time, and `mc.advance(d)` does not end it.
 
-```blink pending
+```blink
 import std.channel.{Received}
 import std.time.{Duration}
 
@@ -8747,7 +8747,7 @@ The check covers the whole program only. If one task is in a foreign wait, such 
 
 A task that waits in `ch.recv_timeout` can wake without another task, because its limit ends. So the runtime does not panic while a task is in that wait, also when every other task waits. When the call has returned, the check applies again. This is the program above with a limit in the task. It has no deadlock:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn main() {
@@ -8765,7 +8765,7 @@ fn main() {
 
 A loop that calls `recv_timeout` for ever on such a channel never ends and is never reported. In this function, `recv()` in place of the loop gives the panic when no task can send:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn wait_for(ch: Channel[Int]) -> Int? ! Async {
@@ -8905,7 +8905,7 @@ test "a stopped task takes no value" {
 
 A task that waits in `recv_timeout` stops in that wait, and not at its limit:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 test "a stop ends a wait with a limit" {

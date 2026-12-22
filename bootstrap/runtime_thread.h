@@ -35,6 +35,8 @@ typedef struct blink_wait_rec {
     pthread_cond_t* cond;
     int is_main;
     int doomed;
+    /* 1 for a wait that ends by itself at a time limit (blink_wait_enter_timed). */
+    int timed;
     struct blink_deadlock* report;
     struct blink_wait_rec* inline_below;
 } blink_wait_rec;
@@ -76,6 +78,9 @@ typedef struct {
        `foreign_waiting` counts tasks in a foreign wait: those that hold a place (`foreign_held`,
        at most the limit) and those that wait for one. Places go out in ticket order. */
     int blink_waiting;
+    /* Tasks in a Blink wait that has a time limit; such a task wakes with no help, so while
+       one exists no deadlock is reported. */
+    int timed_waiting;
     /* Tasks signalled out of a Blink wait or leaving one, that have not yet taken a slot. */
     int pending;
     int64_t spawned;
@@ -351,6 +356,7 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
     pool->slots_free = thread_count - 1;
     pool->slot_waiters = 0;
     pool->blink_waiting = 0;
+    pool->timed_waiting = 0;
     pool->pending = 0;
     pool->spawned = 0;
     pool->waits = NULL;
@@ -477,6 +483,8 @@ BLINK_RT_FN void blink_slot_give_locked(blink_threadpool* pool);
 BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool);
 BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
                                  const char* op, const char* file, int64_t line, int64_t col);
+BLINK_RT_FN int blink_wait_enter_timed(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
+                                       const char* op, const char* file, int64_t line, int64_t col);
 BLINK_RT_FN void blink_wait_leave(blink_waitq* q, blink_wait_rec* rec);
 BLINK_RT_FN void blink_wait_requeue(pthread_mutex_t* held, blink_waitq* q, blink_wait_rec* rec);
 BLINK_RT_FN void blink_wait_exit(int entered);
@@ -506,6 +514,7 @@ BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool) {
    found nothing, a task that ends, and main when it ends. Returns the report, or NULL. */
 BLINK_RT_FN blink_deadlock* blink_deadlock_check_locked(blink_threadpool* pool) {
     if (pool->blink_waiting == 0 || pool->pending != 0 || pool->deadlocked) return NULL;
+    if (pool->timed_waiting != 0) return NULL;
     if (pool->base - pool->slots_free != 0 || pool->foreign_waiting != 0) return NULL;
     if (pool->queued != 0 || pool->slot_waiters != 0) return NULL;
     int n = 0;
@@ -611,8 +620,8 @@ BLINK_RT_FN void blink_waitq_wake_all(blink_waitq* q) {
 /* Called with the object's mutex held, before the first sleep of a wait. Gives the slot back and
    lists the task as waiting. Returns 0 at once in a thread that holds no slot. `held` is the
    caller's mutex: it is let go before a panic, so a caught panic leaves it free. */
-BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
-                                 const char* op, const char* file, int64_t line, int64_t col) {
+static int blink_wait_enter_kind(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
+                                 const char* op, const char* file, int64_t line, int64_t col, int timed) {
     blink_threadpool* pool = __blink_pool;
     if (!pool || !__blink_holds_slot) return 0;
     rec->task = __blink_task_id;
@@ -624,10 +633,12 @@ BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, bl
     rec->cond = cond;
     rec->is_main = pthread_equal(pthread_self(), pool->main_thread);
     rec->doomed = 0;
+    rec->timed = timed;
     rec->report = NULL;
     pthread_mutex_lock(&pool->mutex);
     blink_slot_give_locked(pool);
     pool->blink_waiting++;
+    if (timed) pool->timed_waiting++;
     q->wait++;
     rec->prev = NULL;
     rec->next = pool->waits;
@@ -650,6 +661,18 @@ BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, bl
     return 1;
 }
 
+BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
+                                 const char* op, const char* file, int64_t line, int64_t col) {
+    return blink_wait_enter_kind(held, cond, q, rec, op, file, line, col, 0);
+}
+
+/* A wait that ends at a time limit: the task wakes with no help from another task, so the
+   deadlock check reports nothing while it waits. */
+BLINK_RT_FN int blink_wait_enter_timed(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
+                                       const char* op, const char* file, int64_t line, int64_t col) {
+    return blink_wait_enter_kind(held, cond, q, rec, op, file, line, col, 1);
+}
+
 /* Called with the object's mutex held when the wait is over. The task counts as pending from
    here to blink_wait_exit, so there is no moment in which it counts nowhere. */
 BLINK_RT_FN void blink_wait_leave(blink_waitq* q, blink_wait_rec* rec) {
@@ -658,6 +681,7 @@ BLINK_RT_FN void blink_wait_leave(blink_waitq* q, blink_wait_rec* rec) {
     if (rec->prev) rec->prev->next = rec->next; else pool->waits = rec->next;
     if (rec->next) rec->next->prev = rec->prev;
     if (rec->doomed) pool->deadlocked = 0;
+    if (rec->timed) pool->timed_waiting--;
     if (q->wake > 0) {
         q->wake--;
     } else {
@@ -943,6 +967,31 @@ BLINK_RT_FN void blink_async_scope_drain_sited(blink_list* handles) {
 
 /* ── Channel operations ─────────────────────────────────────────────── */
 
+/* The clock of a receive with a time limit: the real monotonic clock, in nanoseconds. */
+static inline int64_t blink_chan_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+
+/* A condition variable that times against the monotonic clock, so a change of the wall clock
+   neither ends a timed wait early nor makes it longer. Where the platform cannot set the clock of
+   a condition variable, the timed wait times against the wall clock and its caller checks the
+   monotonic clock again after each wake. */
+#if defined(__linux__)
+#define BLINK_COND_CLOCK CLOCK_MONOTONIC
+static inline void blink_cond_init_monotonic(pthread_cond_t* cond) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+}
+#else
+#define BLINK_COND_CLOCK CLOCK_REALTIME
+static inline void blink_cond_init_monotonic(pthread_cond_t* cond) { pthread_cond_init(cond, NULL); }
+#endif
+
 BLINK_RT_FN blink_channel* blink_channel_new(int64_t capacity);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_channel* blink_channel_new(int64_t capacity) {
@@ -956,7 +1005,7 @@ BLINK_RT_FN blink_channel* blink_channel_new(int64_t capacity) {
     ch->closed = 0;
     pthread_mutex_init(&ch->mutex, NULL);
     pthread_cond_init(&ch->send_cond, NULL);
-    pthread_cond_init(&ch->recv_cond, NULL);
+    blink_cond_init_monotonic(&ch->recv_cond);
     return ch;
 }
 #endif
@@ -1147,6 +1196,57 @@ BLINK_RT_FN int blink_channel_recv_value(blink_channel* ch, void* out) {
 
 BLINK_RT_FN int blink_channel_recv_value_sited(blink_channel* ch, void* out, const char* file, int64_t line, int64_t col) {
     return blink_channel_recv_value_op(ch, out, file, line, col);
+}
+#endif
+
+/* A receive with a time limit (sections/04_effects.md §4.13). Answers 1 with the next element
+   copied to out, 0 when the channel is closed and drained, or 2 when `wait` has passed with
+   neither. A value comes before `Closed`, and `Closed` before the limit; a wait of zero or less
+   checks once. A timeout takes no element. */
+BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out, blink_Duration wait,
+                                                    const char* file, int64_t line, int64_t col);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out, blink_Duration wait,
+                                                    const char* file, int64_t line, int64_t col) {
+    pthread_mutex_lock(&ch->mutex);
+    int entered = 0;
+    blink_wait_rec rec;
+    if (ch->count == 0 && !ch->closed && wait.nanos > 0) {
+        int64_t start = blink_chan_now_ns();
+        int64_t end = wait.nanos > INT64_MAX - start ? INT64_MAX : start + wait.nanos;
+        while (ch->count == 0 && !ch->closed) {
+            int64_t left = end - blink_chan_now_ns();
+            if (left <= 0) break;
+            if (!entered) entered = blink_wait_enter_timed(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv_timeout", file, line, col);
+            else blink_wait_requeue(&ch->mutex, &ch->recv_waiters, &rec);
+            /* One slice is at most a day, so the deadline always fits a time_t. */
+            if (left > 86400LL * 1000000000LL) left = 86400LL * 1000000000LL;
+            struct timespec deadline;
+            clock_gettime(BLINK_COND_CLOCK, &deadline);
+            deadline.tv_sec += (time_t)(left / 1000000000LL);
+            deadline.tv_nsec += (long)(left % 1000000000LL);
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec++;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ch->recv_cond, &ch->mutex, &deadline);
+        }
+        if (entered) blink_wait_leave(&ch->recv_waiters, &rec);
+    }
+    if (ch->count == 0) {
+        int closed = ch->closed;
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        return closed ? 0 : 2;
+    }
+    if (ch->elem_size > 0) memcpy(out, ch->slots + ch->head * ch->elem_size, (size_t)ch->elem_size);
+    ch->head = (ch->head + 1) % ch->capacity;
+    ch->count--;
+    blink_waitq_wake_all(&ch->send_waiters);
+    pthread_cond_broadcast(&ch->send_cond);
+    pthread_mutex_unlock(&ch->mutex);
+    blink_wait_exit(entered);
+    return 1;
 }
 #endif
 

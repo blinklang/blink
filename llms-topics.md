@@ -497,13 +497,13 @@ async.spawn(fn() { ... })       // spawn task, returns Handle; see "Async Tasks 
 let ch = channel.new[Int](buffer: 8)  // bounded queue; the buffer size is required
 ch.send(v)                      // blocks while full; panics if ch is closed
 ch.recv()                       // -> Option[T]: Some(next value), None once closed AND drained
+ch.recv_timeout(Duration.ms(50))  // -> Received[T] ! Async: Value(v), Closed or TimedOut; match all three
 ch.close()                      // a second close does nothing
 for v in ch { ... }             // one recv() per turn; ends on the first None
 let v = ch.recv() ?? 0          // handle the closed case; .unwrap() panics on it
 
 // Database (effect: DB) — `import std.db` gives the DB interface and no driver
 // The SQLite driver is the package blinklang/sqlite: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`
-// blink.toml  [dependencies]  blinklang/sqlite = { git = "https://github.com/blinklang/sqlite.git" }  (the line that command writes)
 import blinklang.sqlite
 // The enclosing fn must return a Result whose error takes DBError (`import std.db_error.{DBError}`)
 with sqlite.connect(path)? {    // returns Result[sqlite.Connection, DBError]; `?` unwraps it. Installs the DB handler for the scope
@@ -587,7 +587,7 @@ db.begin()                      // -> Result[(), DBError] (manual)
 db.commit()                     // -> Result[(), DBError]
 db.rollback()                   // -> Result[(), DBError]
 
-// DBError enum variants: QueryError, ExecError, ConnectionError, NotFound
+// DBError enum variants: QueryError, ExecError, ConnectionError, ColumnError, PoolTimeout, NotFound
 
 // Net (effect: Net.Listen for listen, Net.Connect for connect)
 net.listen(host, port)          // -> Int (listen fd); binds `host`; a negative Int on failure (-2: host does not resolve)
@@ -1409,6 +1409,7 @@ A scoped value must reach exactly one `with`. W0611 `ScopedValueEnteredTwice` wa
 |--------|-------------|---------|
 | `std.args` | CLI argument parsing (flags, options, commands) | `import std.args` |
 | `std.arena` | Arena introspection: `bytes_used() -> Int ! Arena` returns live bytes in the innermost active `with arena { }` block | `import std.arena` |
+| `std.channel` | `Received[T]` | `import std.channel.{Received}` |
 | `std.db` | The `DB` effect (`DB.Read`, `DB.Write`) with `Template[DB]` queries, `Stmt`, transactions; no driver: the SQLite driver is the package `blinklang/sqlite` | `import std.db` |
 | `std.float` | Float helpers: `is_nan(x)` is `@pure`; `close_to(x, y, tol)` carries an `@ensures` clause. Methods: `x.is_nan()`, `x.close_to(y, t)`. There is no `fabs`: use the built-in `x.abs()`. Float's `==` and `<` are a total order (NaN == NaN, NaN sorts above every other value, -0.0 == 0.0); the built-in `x.ieee_eq(y)` is the IEEE 754 escape, where NaN is unequal to everything | `import std.float` |
 | `std.http` | HTTP client and server. `Request` (`method`, `url`, `body = ""`, `headers`, `timeout_ms = 30000`) and `Response` (`status`, `body`, `headers`) are ordinary types of this module, for client and server. `Request.new(method, url)` makes a request; `RequestOps` has `with_body(s)`, `with_header(name, value)` and `with_timeout(ms)`, and each returns a changed copy; `ResponseOps` has `json()`, `header(name)` and `is_ok()`. Both traits are not sealed. A `net` call, a field read and a method call need no import (`r.is_ok()`); `import std.http.{Request, Response}` only writes the names. `std.net` does not export them. `std.http` also exports `NetError` and `TlsFailure`, and no other name of `std.net`. | `import std.http` |
@@ -1927,6 +1928,6 @@ See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
 ## Standard Library Modules (standard, stdlib, modules)
 
 
-`std.args` (CLI parsing), `std.db` (the DB effect interface; the SQLite driver is the package `blinklang/sqlite`; the `with` of a connection finalizes each open `Stmt` and closes the database when it exits, also by `?`, `return`, `break` or a caught panic; an uncaught panic skips that exit), `std.http` (HTTP client/server), `std.json` (JSON), `std.net` (TCP and Unix-domain sockets; `wait_any` waits on several Unix handles at once, and on `Os("poll", EBADF)` a loop drops the handles that `is_closed()` reports and waits again; `is_closed()` reports only a close by this program, at the time of the call), `std.panic` (`PanicInfo`), `std.path` (path utilities), `std.random` (`shuffle`, `choice`), `std.semver` (versions), `std.toml` (TOML).
+`std.args` (CLI parsing), `std.db` (the DB effect interface; a driver `connect` takes `pool_timeout`, default 10 s, for each wait for a free connection, and a wait that reaches it gives `Err(DBError.PoolTimeout(msg))`; the SQLite driver is the package `blinklang/sqlite`; the `with` of a connection finalizes each open `Stmt` and closes the database when it exits, also by `?`, `return`, `break` or a caught panic; an uncaught panic skips that exit), `std.http` (HTTP client/server), `std.json` (JSON), `std.net` (TCP and Unix-domain sockets; `wait_any` waits on several Unix handles at once, and on `Os("poll", EBADF)` a loop drops the handles that `is_closed()` reports and waits again; `is_closed()` reports only a close by this program, at the time of the call), `std.channel` (`ch.recv_timeout(wait)` uses the real clock, so mock_clock has no effect; import the type only to write its name; it has no `unwrap`, `ok`, `??` or `?`; a loop that retries after `TimedOut` hides a deadlock that `recv()` reports), `std.panic` (`PanicInfo`), `std.path` (path utilities), `std.random` (`shuffle`, `choice`), `std.semver` (versions), `std.toml` (TOML).
 Prelude (auto-imported): `std.str` (string ops), `std.list` (list HOFs), `std.map` (map HOFs), `std.num`, `std.sb`, `std.bytes`, `std.time`, `std.traits` (core traits).
 Run `blink doc --list` to list modules, `blink doc <module>` for details.

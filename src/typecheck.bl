@@ -8,7 +8,7 @@ import unparse.{unparse_covers, type_ann_text, type_ann_text_renamed, fn_type_ro
 import free_names.{closure_read_names}
 import formatter.{effect_op_sig_text, format_param_renamed, fn_sig_text, fn_sig_text_renamed, type_param_list_text, format_type_param_binder, format_pattern}
 import layout.{tid_has_c_shape}
-import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry, toolchain_module_key, std_key, module_row_of_key, module_package_of_key, module_package_of_file, BLINK_CORE_KEY, STD_DB_KEY, STD_DIGEST_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
+import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry, toolchain_module_key, std_key, module_row_of_key, module_package_of_key, module_package_of_file, BLINK_CORE_KEY, STD_CHANNEL_KEY, STD_DB_KEY, STD_DIGEST_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
@@ -29450,12 +29450,13 @@ fn tc_namespace_takes_a_module(ns: Str) -> Bool { tc_handle_takes_a_module(ns) |
 // Whether this `ns.f(..)` call reads a module the calling file imports as `ns`. A built-in
 // namespace is no import, so a file that binds `process`, `rand` or `trace` to a module of its
 // own calls that module, as any qualified call does; every other file reaches the built-in.
-fn tc_ns_call_reads_module(ns: Str) -> Int {
+fn tc_ns_call_reads_module(ns: Str, method: Str) -> Int {
     if !tc_namespace_takes_a_module(ns) { return 0 }
     let here = nr_qualifier_module_here(ns)
     if here == "" { return 0 }
-    // The built-in `trace` has no module of its own, so any module bound to the name is the file's.
-    if ns == "trace" { return 1 }
+    // The call form `trace.log` keeps its built-in meaning beside a module qualifier `trace`
+    // (sections/04_effects.md §4.4); any other `trace.x` is the module's.
+    if ns == "trace" { return if method == "log" { 0 } else { 1 } }
     if here == builtin_op_module_key(builtin_op_root_of_handle(ns)) { return 0 }
     1
 }
@@ -29469,8 +29470,8 @@ pub fn tc_namespace_call_reads_module(call: Int) -> Bool ! State {
     if obj < 0 || node_kind(obj) != NodeKind.Ident || !tc_namespace_takes_a_module(node_name(obj)) { return false }
     let decl = tc_call_decl_node(call)
     if decl < 0 { return false }
-    // The built-in `trace.log` has no declaration, so any `trace.log` declaration is the file's module.
-    if node_name(obj) == "trace" { return true }
+    // The built-in `trace.log` has no declaration; a `trace.x` that has one is the file's module.
+    if node_name(obj) == "trace" { return node_method(call) != "log" }
     let root = builtin_op_root_of_handle(node_name(obj))
     node_module(decl) != builtin_op_module_key(root) || builtin_op_surface_fn(root, node_method(call)) == node_name(decl)
 }
@@ -29678,7 +29679,7 @@ pub fn tc_receiver_role(call: Int) -> Option[Receiver] ! State {
 fn tc_head_reads_module(role: Option[Receiver], ns: Str, method: Str) -> Bool {
     match role {
         Some(r) => r == Receiver.Module
-        None => is_intrinsic_method(ns, method) == 0 || tc_ns_call_reads_module(ns) != 0
+        None => is_intrinsic_method(ns, method) == 0 || tc_ns_call_reads_module(ns, method) != 0
     }
 }
 
@@ -36326,6 +36327,7 @@ fn is_builtin_method(name: Str) -> Int {
     // Channel methods
     if name == "send" { return 1 }
     if name == "recv" { return 1 }
+    if name == "recv_timeout" { return 1 }
     // Conversion methods
     if tc_is_into_method(name) { return 1 }
     if name == "to_float" { return 1 }
@@ -52253,6 +52255,15 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 return make_option_type(r)
             }
             if method == "close" { return TYPE_VOID }
+            // The answer is std.channel's Received over the element. The module loads
+            // without an import, so the name is found by its declaration (§4.13).
+            if method == "recv_timeout" {
+                check_builtin_part_arg(method, 0, runtime_duration_tid(), args_sl, "Channel", -1)
+                let r = tc_resolve(elem)
+                if tc_tid_has_unbound_metavar(r) != 0 { return -1 }
+                let received = ensure_runtime_struct_type(STD_CHANNEL_KEY, "Received")
+                return make_enum_instance_type(tc_instance_base_name(received), [r])
+            }
         }
 
         if obj_k == TyKind.Bytes {
@@ -52921,7 +52932,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             // `rand.<name>` always means the handle, so a name that is no operation of `Rand` is
             // E0505 here, before the unclaimed-call report can read `rand` as a module (§4.4.7).
-            if nr_receiver_is_defined(obj_written) == 0 && tc_ns_call_reads_module(obj_name) == 0 && builtin_op_root_of_handle(obj_name) == "Rand" && !builtin_op_exists("Rand", method) {
+            if nr_receiver_is_defined(obj_written) == 0 && tc_ns_call_reads_module(obj_name, method) == 0 && builtin_op_root_of_handle(obj_name) == "Rand" && !builtin_op_exists("Rand", method) {
                 return tc_report_not_a_handle_op(node, "Rand", method)
             }
             // Intrinsic time.* methods type even without `import std.time` (they emit as
@@ -58930,7 +58941,7 @@ fn tc_suspension_shown(node: Int) -> Str ! TypeCheck.Resolve {
         let path = tc_tm_path_shown(node_iterable(node))
         return "for .. in {if path != "" { path } else { "a channel" }}"
     }
-    if k == NodeKind.MethodCall && (node_method(node) == "send" || node_method(node) == "recv") && tc_node_is_channel(node_obj(node)) {
+    if k == NodeKind.MethodCall && (node_method(node) == "send" || node_method(node) == "recv" || node_method(node) == "recv_timeout") && tc_node_is_channel(node_obj(node)) {
         return "{tc_tm_path_shown(node_obj(node))}.{node_method(node)}"
     }
     ""
