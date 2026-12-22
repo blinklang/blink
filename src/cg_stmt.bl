@@ -3029,7 +3029,10 @@ fn wrap_resource(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: Str, de
     let rec = layout_at(tid, Position.Local, item)
     let _ = ensure_typedef_for(tid)
     let name = node_name(item)
+    let mark = cg_expr_pending_count()
     let value = lower_value(node_value(item))
+    let mut stmts: List[Int] = []
+    cg_expr_drain_pending(mark, stmts)
     // A with-resource binder has no `mut` form to write, so it is immutable as a
     // matter of syntax, and a closure capturing one may copy it.
     bind_binder_mut(cur_scope(), name, tid, false, item)
@@ -3043,9 +3046,13 @@ fn wrap_resource(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: Str, de
     if cleanup.exit_symbol != "" {
         let resource_ref = ir_var_ref(tid, item, rec.c_spelling, bound_name, rec.slot_form)
         let scoped = ir_with_scope(item, cleanup.exit_symbol, resource_ref, rest_block)
-        return ir_block(item, [bind, scoped])
+        stmts.push(bind)
+        stmts.push(scoped)
+        return ir_block(item, stmts)
     }
-    ir_block(item, [bind, rest_block])
+    stmts.push(bind)
+    stmts.push(rest_block)
+    ir_block(item, stmts)
 }
 
 // `with h as name` on a Handler[E] installs h for the body just as `with h` does, and the
@@ -3055,8 +3062,11 @@ fn wrap_bound_handler(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: St
     let item = sublist_get(items, i)
     let tid = stmt_tid(item)
     if tid < 0 { return -1 }
+    let mark = cg_expr_pending_count()
     let value = lower_value(node_value(item))
     if value < 0 { return -1 }
+    let mut stmts: List[Int] = []
+    cg_expr_drain_pending(mark, stmts)
     let _ = open_scope()
     let bind = bind_context(item, value)
     let rest = if bind < 0 { -1 } else { wrap_with_items(node, items, n, i + 1, tail, dest, dest_tid) }
@@ -3065,7 +3075,9 @@ fn wrap_bound_handler(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: St
     if rest < 0 { return -1 }
     let body = cg_eff_lower_handler_install_of(item, tid, installed, as_block(rest))
     if body < 0 { return -1 }
-    ir_block(item, [bind, body])
+    stmts.push(bind)
+    stmts.push(body)
+    ir_block(item, stmts)
 }
 
 // The handler is held in a hidden local, so enter and the guard's exit(ok) both read the
@@ -3087,8 +3099,11 @@ fn wrap_block_handler(node: Int, items: Int, n: Int, i: Int, bh: Int, tail: Int,
     let calls = cg_eff_block_handler_calls(bh, tid, item)
     if calls.impl_block < 0 { return -1 }
     let _ = ensure_typedef_for(tid)
+    let mark = cg_expr_pending_count()
     let value = lower_value(expr)
     if value < 0 { return -1 }
+    let mut stmts: List[Int] = []
+    cg_expr_drain_pending(mark, stmts)
     let held = bind_temp("bh", tid, item, value)
     let enter = cg_eff_block_handler_enter(calls, held.ref, item)
     if enter < 0 { return -1 }
@@ -3099,7 +3114,7 @@ fn wrap_block_handler(node: Int, items: Int, n: Int, i: Int, bh: Int, tail: Int,
     let void_enter = tc_tid_kind(calls.context_tid) == TyKind.Void
     let binds_handler = void_enter && binds && tc_tid_kind(stmt_tid(item)) != TyKind.Void
     let installs = tc_tid_kind(calls.context_tid) == TyKind.Handler && !item_type_is_abstract(expr)
-    let mut stmts: List[Int] = [held.stmt]
+    stmts.push(held.stmt)
     let mut installed = -1
     if installs && !binds {
         let h = bind_temp("sh", calls.context_tid, item, enter)
@@ -3179,10 +3194,16 @@ fn wrap_panic_hook(node: Int, items: Int, n: Int, i: Int, tail: Int, dest: Str, 
             "typecheck reports each other arity; this is a compiler bug")
         return -1
     }
+    let mark = cg_expr_pending_count()
     let hook = lower_value(sublist_get(args, 0))
+    let mut stmts: List[Int] = []
+    cg_expr_drain_pending(mark, stmts)
     let rest = wrap_with_items(node, items, n, i + 1, tail, dest, dest_tid)
     if rest < 0 { return -1 }
-    ir_panic_hook(item, PANIC_HOOK_ADAPTER, hook, as_block(rest))
+    let scope = ir_panic_hook(item, PANIC_HOOK_ADAPTER, hook, as_block(rest))
+    if stmts.len() == 0 { return scope }
+    stmts.push(scope)
+    ir_block(item, stmts)
 }
 
 // The C fn the runtime calls with a panic's message, file and line: it builds the PanicInfo
@@ -3247,7 +3268,14 @@ pub fn cg_stmt_panic_hook_adapter(at: Int) -> PanicHookAdapter ! State, Diag.Rep
 // and the ICE a with-item that is not actually a handler must report -- this stage's own
 // part is lowering the item to the value that goes in the slot.
 fn wrap_handler(item: Int, inner: Int) -> Int ! Diag.Report {
-    cg_eff_lower_handler_install(item, lower_value(item), inner)
+    let mark = cg_expr_pending_count()
+    let value = lower_value(item)
+    let mut stmts: List[Int] = []
+    cg_expr_drain_pending(mark, stmts)
+    let installed = cg_eff_lower_handler_install(item, value, inner)
+    if installed < 0 || stmts.len() == 0 { return installed }
+    stmts.push(installed)
+    ir_block(item, stmts)
 }
 
 // `assert_panics(matching: m) { body }` runs the body under a catch frame. The matcher
