@@ -750,6 +750,24 @@ BLINK_RT_FN void blink_waitq_wake_all(blink_waitq* q) {
 static int blink_wait_enter_kind(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
                                  const char* op, const char* file, int64_t line, int64_t col, int timed) {
     blink_threadpool* pool = __blink_pool;
+    if (!pool && !timed) {
+        /* No task was ever spawned, so no other thread can wake this wait. */
+        size_t cap = 256 + (file ? strlen(file) : 0);
+        char* text = (char*)malloc(cap);
+        if (file && line > 0) {
+            snprintf(text, cap, "deadlock: 1 task waits and no task can wake it\n  main waits in %s at %s:%lld:%lld",
+                     op, file, (long long)line, (long long)col);
+        } else {
+            snprintf(text, cap, "deadlock: 1 task waits and no task can wake it\n  main waits in %s", op);
+        }
+        blink_deadlock d;
+        memset(&d, 0, sizeof d);
+        d.text = text;
+        d.file = file;
+        d.line = line;
+        pthread_mutex_unlock(held);
+        blink_deadlock_panic(&d);
+    }
     if (!pool || !__blink_holds_slot) return 0;
     rec->task = __blink_task_id;
     rec->op = op;

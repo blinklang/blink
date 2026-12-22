@@ -8,6 +8,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A task panic stops its scope (section 4.13).** When a task panics, the scope sets a stop flag. Its other tasks that wait at a stop point (`await`, `send`, `recv`, `recv_timeout`, `spawn`, `time.sleep`, scope exit) end there, with their cleanups run, and a task that has not started never starts. The scope then raises the first panic at its exit, and the later ones are not reported. A stop is not a panic: `assert_panics` around an `await` in the scope does not catch the panic of the awaited task, because the block is in the scope. Put the frame around the scope. `await` of a task that the stop ended is a panic that names the cause. A stop does not end a cleanup that runs.
 
+- **A wait that no task can end is a deadlock panic also when the program never spawned a task (section 4.13).** `channel.recv` on an empty channel, or `send` on a full one, in a program with no spawned task hung forever. It now panics with the deadlock text. A wait with a time limit (`recv_timeout`, `time.sleep`) is not a deadlock.
+
 ## Breaking Changes (v0.66.0)
 
 - **`trace.log(channel, msg)` keeps its built-in meaning in a file that imports a module named `trace` (sections 4.4, 8.15.7, 10.5).** Before, the call went to the `log` of that module. Any other `trace.x` still uses the module. To call the `log` of the module, import it with an alias, such as `import trace as t`, and write `t.log(..)`.

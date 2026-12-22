@@ -1,0 +1,59 @@
+// §4.13: when every task waits and no task can wake them, the runtime panics with the
+// deadlock text. A program that never spawned a task has no pool, and its recv on an empty
+// channel must still end in that panic, in the body and in a cleanup alike. Each such program
+// runs as its own process under a time limit: under blink test the body runs on a pool task,
+// which hides the missing check.
+
+import std.time.{Duration}
+import compile_test_helpers.{compile_and_run_within}
+
+type Waits { ch: Channel[Int] }
+
+impl Closeable for Waits {
+    fn close(self) ! Async {
+        let _ = self.ch.recv()
+    }
+}
+
+fn run_main(body: Str, tag: Str) -> compile_test_helpers.RunResult ! FS.Write, Process.Spawn, FS.Delete, FS.Read, Env.Read {
+    let src = "type Waits \{ ch: Channel[Int] }\nimpl Closeable for Waits \{\n    fn close(self) ! Async \{ let _ = self.ch.recv() }\n}\nfn load() -> Result[Int, Str] \{ Err(\"no file\") }\nfn leave_early() -> Result[Int, Str] ! Async \{\n    let never = channel.new[Int](buffer: 1)\n    with Waits \{ ch: never } as _w \{\n        let n = load()?\n        Ok(n)\n    }\n}\nfn main() \{\n{body}\n}\n"
+    compile_and_run_within(src, tag, Duration.seconds(20))
+}
+
+fn assert_deadlock(r: compile_test_helpers.RunResult) {
+    assert_eq(r.exit_code, 101)
+    assert(r.err_out.contains("deadlock: 1 task waits and no task can wake it"))
+}
+
+test "a recv on an empty channel with no task spawned is a deadlock" {
+    assert_deadlock(run_main("    let never = channel.new[Int](buffer: 1)\n    let _ = never.recv()", "_deadlock_no_task_recv"))
+}
+
+test "a recv in a cleanup with no task spawned is a deadlock" {
+    assert_deadlock(run_main("    let never = channel.new[Int](buffer: 1)\n    with Waits \{ ch: never } as _w \{ }", "_deadlock_no_task_cleanup"))
+}
+
+test "a recv in a cleanup that runs after an early return is a deadlock" {
+    assert_deadlock(run_main("    let _ = leave_early()", "_deadlock_no_task_early"))
+}
+
+test "a send on a full channel with no task spawned is a deadlock" {
+    assert_deadlock(run_main("    let full = channel.new[Int](buffer: 1)\n    full.send(1)\n    full.send(2)", "_deadlock_no_task_send"))
+}
+
+test "a cleanup of a stopped task that waits for nobody is a deadlock, not a hang" {
+    let never = channel.new[Int](buffer: 1)
+    let ready = channel.new[Int](buffer: 1)
+    assert_panics(matching: "deadlock") {
+        async.scope {
+            async.spawn(fn() {
+                with Waits { ch: never } as _w {
+                    ready.send(1)
+                    let _ = never.recv()
+                }
+            })
+            let _ = ready.recv()
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+}
