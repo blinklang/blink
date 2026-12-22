@@ -12,7 +12,7 @@ docker pull ghcr.io/blinklang/blink:latest
 docker run --rm -v "$PWD":/workspace ghcr.io/blinklang/blink run myfile.bl
 ```
 
-Tags: `latest`, `0.65`, `0.65.0` (semver). Image is `debian:bookworm-slim` with `gcc`, `zig`, `blink`, and `libgc-dev`.
+Tags: `latest`, `0.66`, `0.66.0` (semver). Image is `debian:bookworm-slim` with `gcc`, `zig`, `blink`, and `libgc-dev`.
 
 ## FFI (Foreign Function Interface)
 
@@ -1412,7 +1412,7 @@ A scoped value must reach exactly one `with`. W0611 `ScopedValueEnteredTwice` wa
 | `std.channel` | `Received[T]` | `import std.channel.{Received}` |
 | `std.db` | The `DB` effect (`DB.Read`, `DB.Write`) with `Template[DB]` queries, `Stmt`, transactions; no driver: the SQLite driver is the package `blinklang/sqlite` | `import std.db` |
 | `std.float` | Float helpers: `is_nan(x)` is `@pure`; `close_to(x, y, tol)` carries an `@ensures` clause. Methods: `x.is_nan()`, `x.close_to(y, t)`. There is no `fabs`: use the built-in `x.abs()`. Float's `==` and `<` are a total order (NaN == NaN, NaN sorts above every other value, -0.0 == 0.0); the built-in `x.ieee_eq(y)` is the IEEE 754 escape, where NaN is unequal to everything | `import std.float` |
-| `std.http` | HTTP client and server. `Request` (`method`, `url`, `body = ""`, `headers`, `timeout_ms = 30000`) and `Response` (`status`, `body`, `headers`) are ordinary types of this module, for client and server. `Request.new(method, url)` makes a request; `RequestOps` has `with_body(s)`, `with_header(name, value)` and `with_timeout(ms)`, and each returns a changed copy; `ResponseOps` has `json()`, `header(name)` and `is_ok()`. Both traits are not sealed. A `net` call, a field read and a method call need no import (`r.is_ok()`); `import std.http.{Request, Response}` only writes the names. `std.net` does not export them. `std.http` also exports `NetError` and `TlsFailure`, and no other name of `std.net`. | `import std.http` |
+| `std.http` | HTTP client and server. `Request` (`method`, `url`, `headers`, `body: Bytes`, `params`, `timeout_ms = 30000`) and `Response` (`status`, `headers`, `body: Bytes`) are ordinary types of this module, for client and server. Their methods are in the topic HTTP Messages. A `net` call, a field read and a method call need no import (`r.is_ok()`); `import std.http.{Request, Response}` only writes the names. `std.net` does not export them. `std.http` also exports `NetError` and `TlsFailure`, and no other name of `std.net`. | `import std.http` |
 | `std.io` | Derived I/O combinators. `read_fully(fd: Int, n: Int) -> Result[Bytes, Errno] ! IO.Read, FS.Read, Net.Connect, Net.Listen, State` loops `libc.read_bytes` until exactly `n` bytes are read or EOF (a short read keeps looping; fewer than `n` is returned only at EOF, still `Ok`) | `import std.io` |
 | `std.digest` | `Sha256`, `Sha512` (digests: `of(Bytes)`, `from_hex(Str) -> Option`, `to_hex`, `to_bytes`; `Eq`, `Clone`, `Debug`), `Sha256State`, `Sha512State` (hashers: `new()`, `update(mut self, Bytes)`, `finish()`), traits `Digest` and `DigestWriter[D]` (`D` is the digest `finish` gives) | `import std.digest.{Sha512, Sha512State}` |
 | `std.mac` | `HmacKey` (`from_bytes(Bytes)`, `generate() ! Crypto.Random`; no `Eq`, no `to_bytes`), `HmacSha256`, `HmacSha512` (tags: `of(key, data)`, `verify(other)` in constant time, `from_hex`, `from_bytes`, `to_hex`, `to_bytes`; no `Eq`), `HmacSha256State`, `HmacSha512State` (`new(key)`, `update(mut self, Bytes)`, `finish()`), free fn `mac.equal(a, b)` for two `Bytes` in constant time. `==` on `Bytes` or `Str` is not constant time | `import std.mac.{HmacKey, HmacSha256}` |
@@ -1931,3 +1931,54 @@ See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
 `std.args` (CLI parsing), `std.db` (the DB effect interface; a driver `connect` takes `pool_timeout`, default 10 s, for each wait for a free connection, and a wait that reaches it gives `Err(DBError.PoolTimeout(msg))`; the SQLite driver is the package `blinklang/sqlite`; the `with` of a connection finalizes each open `Stmt` and closes the database when it exits, also by `?`, `return`, `break` or a caught panic; an uncaught panic skips that exit), `std.http` (HTTP client/server), `std.json` (JSON), `std.net` (TCP and Unix-domain sockets; `wait_any` waits on several Unix handles at once, and on `Os("poll", EBADF)` a loop drops the handles that `is_closed()` reports and waits again; `is_closed()` reports only a close by this program, at the time of the call), `std.channel` (`ch.recv_timeout(wait)` uses the real clock, so mock_clock has no effect; import the type only to write its name; it has no `unwrap`, `ok`, `??` or `?`; a loop that retries after `TimedOut` hides a deadlock that `recv()` reports), `std.panic` (`PanicInfo`), `std.path` (path utilities), `std.random` (`shuffle`, `choice`), `std.semver` (versions), `std.toml` (TOML).
 Prelude (auto-imported): `std.str` (string ops), `std.list` (list HOFs), `std.map` (map HOFs), `std.num`, `std.sb`, `std.bytes`, `std.time`, `std.traits` (core traits).
 Run `blink doc --list` to list modules, `blink doc <module>` for details.
+
+## HTTP Messages (http, request, response, headers)
+
+`import std.http` gives `Request`, `Response` and `Headers`. Each method returns a value or a changed copy; none changes the receiver. The traits `RequestOps`, `ResponseOps` and `HeadersOps` are not sealed.
+
+```blink fragment
+Request.new(method, url)          // no header lines, empty body
+Response.new(status, body: Str)   // sets no header
+Response.ok(s) / bad_request(s) / unauthorized(s) / not_found(s) / internal_error(s)
+                                  // text/plain; charset=utf-8
+Response.json(value)              // 200, value encoded as JSON, application/json
+Headers.new()                     // no lines
+
+req.path()                // path of url as sent: no scheme, host, query, fragment; not decoded; "" is "/"
+req.param(name)           // -> Option[Str]: a route parameter, decoded; only the router sets them
+req.query(name)           // -> Option[Str]: first query value, decoded (+ is a space); a bad escape skips the pair
+req.query_all(name)       // -> List[Str]
+req.header(name)          // -> Option[Str]: first line of this name; same as req.headers.get(name)
+req.cookie(name)          // -> Option[Str]: first cookie of exactly this name, not decoded
+req.json()                // -> Result[JsonValue, JsonError]: Err when the body is not UTF-8 or not JSON
+req.with_body(s)          // text body
+req.with_body_bytes(b)    // body of any bytes
+req.with_header(name, v)  // replaces each line of this name with one line
+req.with_added_header(name, v)  // adds one more line
+req.with_query(name, v)   // encodes the pair and adds it to the query of url
+req.with_param(name, v)   // sets a route parameter; does not change url
+req.with_timeout(ms)
+
+resp.header(name) / resp.json() / resp.with_header(name, v) / resp.with_added_header(name, v)
+resp.is_ok()              // status is 2xx
+
+headers.get(name)         // -> Option[Str]: value of the first line of this name
+headers.get_all(name)     // -> List[Str]: each value of this name, in order
+headers.entries()         // -> List[(Str, Str)]: each line, in order, name as written or received
+```
+
+Header names compare without ASCII case: only A-Z fold.
+
+## DB Sessions (db, session, savepoint, driver)
+
+A driver handler makes a `Session` in `open_session` and ends it in `close_session` (§4.4.4). `Session.new(slot: n)` makes one and `s.slot()` reads the `Int` back; two sessions are equal when their slots are equal. Code that is not a driver uses `db.transaction()`.
+
+```blink fragment
+db.open_session(None)            // -> Result[Session, DBError] (DB.Write): BEGIN on a free connection
+db.open_session(Some(p))         // a savepoint on the connection of p
+db.close_session(s, commit)      // commit or roll back s; then s has ended
+db.query_on(s, t"...") / db.query_one_on(s, ..) / db.prepare_on(s, ..)   // DB.Read
+db.exec_on(s, t"...") / db.execute_on(s, ..)                             // DB.Write
+```
+
+Each `_on` op runs on the connection of `s`, in the session; a `Stmt` from `prepare_on` belongs to `s`. The default body of each `_on` op calls the op without `_on`, and the default `open_session` and `close_session` use `begin`, `commit`, `rollback` and `SAVEPOINT blink_sp`, so a handler that omits them still runs `transaction()`.
