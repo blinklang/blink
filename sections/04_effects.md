@@ -1919,7 +1919,7 @@ fn get_lease(req: Request) -> Response ! IO.Print {
 - **`on_panic`.** The hook (§2.20) does not run for a panic that this frame catches. It runs only for a panic that no frame catches.
 - **Tasks.** A panic in a task that the handler spawned stops the other tasks of its `async.scope`. When they have ended, the panic goes on in the handler, and this frame catches it (§4.13 *A panic in a task*). The client gets the 500 only then, so a long `process.run`, a long `@ffi` call or a loop with no stop point in one of the tasks delays it:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 import std.time.{Duration}
 
