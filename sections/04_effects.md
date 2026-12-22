@@ -2534,7 +2534,7 @@ import std.db.{transaction}      // error[E1023]: std.db has no `transaction`
 
 A fn without `DB.Write` gets E0500, and the fix adds `DB.Write`:
 
-```blink pending
+```blink
 import std.db.{DBError, Transaction}
 
 fn peek() -> Result[Transaction, DBError] ! DB.Read {

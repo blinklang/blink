@@ -1,0 +1,87 @@
+// `transaction` is an operation of DB.Write (sections/04_effects.md §4.4.4): a fn that holds
+// only DB.Read cannot call it, a handler may implement it, a selective import of the name
+// from std.db is an error.
+
+import removed_fn_test_helpers.{probe}
+import diagnostics.{diag_entries, DiagEntry}
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db.{Stmt, Transaction}
+
+fn codes_for(src: Str) -> List[Str] ! FS, Env, IO, Process {
+    let _ = probe("build/tc_db_transaction_op_src.bl", src)
+    let mut out: List[Str] = []
+    for d in diag_entries {
+        if d.severity == "error" { out.push(d.code) }
+    }
+    out
+}
+
+test "a fn with only DB.Read cannot call db.transaction" {
+    let src = #"
+import std.db.{DBError, Transaction}
+
+fn peek() -> Result[Transaction, DBError] ! DB.Read {
+    db.transaction()
+}
+"#
+    assert_eq(codes_for(src), ["E0500"])
+}
+
+test "a selective import of transaction from std.db is an error" {
+    let src = #"
+import std.db.{transaction}
+
+fn main() {
+}
+"#
+    assert_eq(codes_for(src), ["E1023"])
+}
+
+fn db_down() -> Handler[DB.Write ! DB.Write] {
+    handler DB.Write {
+        fn transaction() -> Result[Transaction, DBError] {
+            Err(DBError.ConnectionError("down"))
+        }
+    }
+}
+
+fn add(mut log: List[Str]) -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        log.push("body ran")
+        db.exec("INSERT")?
+    }
+    Ok(())
+}
+
+fn open_driver(mut log: List[Str]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec")
+            Ok(())
+        }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+    }
+}
+
+test "a handler that implements transaction can fail the start of a block" {
+    let mut log: List[Str] = []
+    let r: Result[(), DBError] = with open_driver(log), db_down() { add(log) }
+    match r {
+        Ok(_) => assert(false)
+        Err(e) => assert_eq("{e}", "connection_error: down")
+    }
+    assert_eq(log.join("|"), "")
+}
